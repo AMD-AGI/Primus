@@ -41,11 +41,17 @@ Refused (``ValueError``) where ``training_log`` reports from trackers that the n
 before the deferred call runs: MoE (``num_experts``), MTP (``mtp_num_layers``), the DSA indexer loss and RL
 steps.
 
-If ``train()`` raises anything other than ``SystemExit``, the pending call is dropped rather than run: the
-exception may be this rank's alone, and the deferred ``training_log`` issues collectives (the learning-rate
-reduction, the single-node log forwarding) that the other ranks would never join, turning a crash into a hang
-until the distributed timeout. ``SystemExit`` (Megatron's exit interval, exit signal and duration limit) is
-taken by every rank together, so the last line is written there.
+Hooks that must run at the time of the step's ``training_log`` call rather than when it is written
+(``training_log_args.CALL_TIME_HOOKS``: MLPerf's ``INIT_STOP`` / ``RUN_START``) run at the call.
+
+The last pending call is written when ``checkpoint_and_decide_exit`` decides to leave the training loop or the
+loop reaches ``train_iters``: every rank takes those decisions together (through collectives or the iteration
+count), and Megatron's teardown that follows -- closing the W&B run, shutting down the fault-tolerance client,
+``sys.exit`` -- must not run before the last line is written. As a fallback, it is also written when
+``train()`` returns or exits through ``sys.exit``. If ``train()`` raises anything else, the pending call is
+dropped rather than run: the exception may be this rank's alone, and the deferred ``training_log`` issues
+collectives (the learning-rate reduction, the single-node log forwarding) that the other ranks would never
+join, turning a crash into a hang until the distributed timeout.
 
 Off by default.
 """
@@ -186,6 +192,12 @@ class _DeferredTrainingLog:
             self.run(e)
 
     def __call__(self, bound):
+        from primus.backends.megatron.patches.training_log.training_log_args import (
+            CALL_TIME_HOOKS,
+        )
+
+        for hook in CALL_TIME_HOOKS:
+            hook()
         e = self.capture(bound)
         self.flush()
         self.pending = e
@@ -203,9 +215,31 @@ class _DeferredTrainingLog:
         self.prev_event = None
 
 
-def _flushing_train(orig_train, deferred):
-    """``train`` that writes the last deferred training_log when it returns or leaves through ``sys.exit``.
+def _flushing_decide_exit(orig_decide_exit, deferred, get_megatron_args):
+    """``checkpoint_and_decide_exit`` that writes the last deferred training_log when the training loop ends.
 
+    ``train`` calls it at the end of every step. When it decides to exit (exit interval, exit signal, duration
+    limit: decided on every rank together), or the step was the last one (``train_iters``), the loop ends and
+    Megatron's teardown follows: it flushes the TensorBoard writer, closes the W&B run and, on the exit paths,
+    shuts down the fault-tolerance and one-logger clients and calls ``sys.exit``. The last line is written
+    before that, while every writer is still open.
+    """
+
+    def checkpoint_and_decide_exit(*a, **k):
+        should_exit = orig_decide_exit(*a, **k)
+        iteration = a[3] if len(a) > 3 else k.get("iteration")
+        train_iters = getattr(get_megatron_args(), "train_iters", None)
+        if should_exit or (iteration is not None and train_iters is not None and iteration >= train_iters):
+            deferred.flush()
+        return should_exit
+
+    return checkpoint_and_decide_exit
+
+
+def _flushing_train(orig_train, deferred):
+    """``train`` that writes a deferred training_log still pending when it returns or leaves through ``sys.exit``.
+
+    A fallback: the last call is normally written by ``_flushing_decide_exit`` before Megatron's teardown.
     Megatron leaves ``train`` through ``sys.exit`` for the exit interval, the exit signal and the duration
     limit; every rank decides those together, through a collective. Any other exception may be this rank's
     alone (an out-of-memory error, a bad batch), and the deferred training_log issues collectives that the
@@ -283,6 +317,9 @@ def patch_light_log_sync_events(ctx: PatchContext) -> None:
 
     T.Timer.start, T.Timer.stop = start, stop
 
+    MT.checkpoint_and_decide_exit = _flushing_decide_exit(
+        MT.checkpoint_and_decide_exit, deferred, get_megatron_args
+    )
     MT.train = _flushing_train(MT.train, deferred)
     mark_patched(MT, _KEY)
     log_rank_0(

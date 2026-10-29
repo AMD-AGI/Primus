@@ -16,18 +16,25 @@ forward until all of them have finished.
 
 When enabled, this patch:
 
-* turns a timer barrier on the world group into a gloo barrier (a host-side rendezvous: the same rank
-  alignment, nothing on the GPU queue); a timer given an explicit barrier group keeps it;
-* replaces the timer's ``torch.cuda.synchronize()`` with a sync of the current (compute) stream: the step time
+* turns the barrier of Megatron's ``interval-time`` timer (the per-step timer ``training_log`` reads) from an
+  NCCL barrier on the world group into a gloo barrier (a host-side rendezvous: the same rank alignment, nothing
+  on the GPU queue); a barrier group given explicitly is kept;
+* replaces that timer's ``torch.cuda.synchronize()`` with a sync of the current (compute) stream: the step time
   measures the step's compute, and the optimizer step already waits for its gradient reduce-scatters;
 * forwards the single-node log line over the same gloo group;
 * gives ``training_log`` its per-step zero accumulators without a host-to-device copy. ``training_log`` builds
   ``torch.tensor([0.0], device='cuda')`` every step (a ``dict.get`` default, evaluated on each call, and the
   reset after logging); on ROCm a synchronous copy from pageable host memory waits for the whole device.
   ``megatron.training.training`` gets a ``torch`` proxy that delegates everything to ``torch`` and turns an
-  all-zeros CUDA ``tensor(list)`` into ``torch.zeros`` (an asynchronous fill of the same values and dtype).
+  all-zeros CUDA ``tensor(list)`` with an explicit ``dtype`` into ``torch.zeros`` (an asynchronous fill of the
+  same values and dtype).
 
-The logged values are unchanged. Off by default.
+Every other ``megatron.core.timers.Timer`` -- the per-op timers of ``timing_log_level >= 1``, evaluation and
+checkpoint timers, the zero-bubble schedule timers -- keeps Megatron's barrier and device-wide sync.
+
+The logged loss, learning rate, grad norm and sample counts are unchanged; the interval time ends when the
+compute stream's work ends rather than when every stream's has. Requires the gloo process groups
+(``enable_gloo_process_groups``). Off by default.
 """
 
 import time
@@ -39,6 +46,9 @@ from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 _GLOO = [None]
+_INTERVAL_TIMER = "interval-time"
+# Megatron's Timer.start / Timer.stop, for every timer other than the interval timer.
+_MEGATRON_TIMER = [None, None]
 
 # Set by light_log_sync_events while it runs a deferred training_log: the all-zeros accumulators training_log
 # creates then live on the host, so the loss sums it reads with .item() are host tensors.
@@ -64,7 +74,9 @@ def _barrier(timer):
 
 
 def timer_start(self, barrier=False):
-    """``megatron.core.timers.Timer.start`` with a gloo barrier and a compute-stream sync."""
+    """``megatron.core.timers.Timer.start``; the interval timer gets a gloo barrier and a compute-stream sync."""
+    if self.name != _INTERVAL_TIMER:
+        return _MEGATRON_TIMER[0](self, barrier=barrier)
     assert not self._started, "timer has already been started"
     if barrier:
         _barrier(self)
@@ -74,7 +86,9 @@ def timer_start(self, barrier=False):
 
 
 def timer_stop(self, barrier=False):
-    """``megatron.core.timers.Timer.stop`` with a gloo barrier and a compute-stream sync."""
+    """``megatron.core.timers.Timer.stop``; the interval timer gets a gloo barrier and a compute-stream sync."""
+    if self.name != _INTERVAL_TIMER:
+        return _MEGATRON_TIMER[1](self, barrier=barrier)
     assert self._started, "timer is not started"
     if barrier:
         _barrier(self)
@@ -88,6 +102,9 @@ def timer_stop(self, barrier=False):
 def zeros_tensor(data, *a, **k):
     """``torch.tensor`` that builds an all-zeros CUDA tensor from a list with ``torch.zeros`` (no host copy).
 
+    Only calls with an explicit ``dtype`` are rewritten (``torch.tensor`` infers the dtype from the values, which
+    ``torch.zeros`` would not reproduce); every ``training_log`` accumulator passes one.
+
     While a deferred training_log runs (``HOST_ZEROS``), the zeros are created on the host instead.
     """
     dev = k.get("device")
@@ -96,6 +113,7 @@ def zeros_tensor(data, *a, **k):
         and isinstance(data, list)
         and data
         and all(isinstance(v, (int, float)) and v == 0 for v in data)
+        and k.get("dtype") is not None
         and dev is not None
         and str(dev).startswith("cuda")
     ):
@@ -121,12 +139,26 @@ def make_torch_proxy():
     return proxy
 
 
+def _enabled(ctx: PatchContext) -> bool:
+    args = get_args(ctx)
+    if not getattr(args, "light_log_sync", False):
+        return False
+    if not getattr(args, "enable_gloo_process_groups", True) or not getattr(
+        args, "use_gloo_process_groups", True
+    ):
+        raise ValueError(
+            "light_log_sync moves the per-step timer barrier and log forwarding to a gloo group and requires "
+            "the gloo process groups (enable_gloo_process_groups: true)"
+        )
+    return True
+
+
 @register_patch(
     "megatron.training.light_log_sync",
     backend="megatron",
     phase="before_train",
-    description="Timer barriers on gloo, timer syncs on the compute stream, log forwarding on gloo.",
-    condition=lambda ctx: bool(getattr(get_args(ctx), "light_log_sync", False)),
+    description="Interval-timer barrier on gloo, its syncs on the compute stream, log forwarding on gloo.",
+    condition=_enabled,
 )
 def patch_light_log_sync(ctx: PatchContext) -> None:
     import megatron.training.training as MT
@@ -140,11 +172,12 @@ def patch_light_log_sync(ctx: PatchContext) -> None:
     key = "megatron.training.light_log_sync"
     if is_patched(T, key):
         return
+    _MEGATRON_TIMER[:] = [T.Timer.start, T.Timer.stop]
     T.Timer.start, T.Timer.stop = timer_start, timer_stop
     MT.torch = make_torch_proxy()
     P.FORWARD_LOG_GROUP = gloo_world_group
     mark_patched(T, key)
     log_rank_0(
-        "[Patch:megatron.training.light_log_sync] timer barriers on gloo, compute-stream syncs, "
+        "[Patch:megatron.training.light_log_sync] interval timer: gloo barrier, compute-stream sync; "
         "gloo log forwarding"
     )

@@ -17,6 +17,8 @@ import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -262,7 +264,13 @@ class TestLoggingPatchMonkeyPatching:
 class TestTrainingLogFirstCall:
     """Verify INIT_STOP + RUN_START fire on first post-warmup training_log."""
 
-    def test_first_call_emits_init_stop_run_start(self, monkeypatch):
+    @pytest.mark.parametrize("call_time_hook", [False, True])
+    def test_first_call_emits_init_stop_run_start(self, monkeypatch, call_time_hook):
+        """With call_time_hook, the hook registered for light_log_sync_events (which writes training_log a step
+        late) opens the timed region at the call itself; the deferred training_log must not emit it again."""
+        from primus.backends.megatron.patches.training_log import training_log_args
+
+        monkeypatch.setattr(training_log_args, "CALL_TIME_HOOKS", [])
         mt, args = _install_fake_megatron(monkeypatch)
 
         monkeypatch.setattr(
@@ -334,6 +342,15 @@ class TestTrainingLogFirstCall:
         patch_mlperf_logging(ctx)
 
         emitted_events.clear()
+
+        if call_time_hook:
+            assert len(training_log_args.CALL_TIME_HOOKS) == 1
+            training_log_args.CALL_TIME_HOOKS[0]()
+            assert [e[1] for e in emitted_events][:2] == ["init_stop", "run_start"]
+            training_log_args.CALL_TIME_HOOKS[0]()  # idempotent
+            mt.training_log({"loss": 0.5}, {}, 1e-4, 1, 1.0, False, False, 0.0, None, 0, None)
+            assert [e[1] for e in emitted_events].count("run_start") == 1
+            return
 
         # First call should emit INIT_STOP + RUN_START
         mt.training_log({"loss": 0.5}, {}, 1e-4, 1, 1.0, False, False, 0.0, None, 0, None)

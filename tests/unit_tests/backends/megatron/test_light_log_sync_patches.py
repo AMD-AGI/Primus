@@ -6,9 +6,12 @@
 
 """light_log_sync / light_log_sync_events.
 
-* The deferred training_log is flushed when train() returns or exits through sys.exit (paths every rank takes
-  together); on any other exception it is dropped, never run (its collectives would hold the failing rank
-  until the distributed timeout), and a failing flush does not hide the exit.
+* The deferred training_log is flushed when the loop decides to exit or reaches train_iters, before Megatron's
+  teardown closes the writers, and as a fallback when train() returns or exits through sys.exit (paths every
+  rank takes together); on any other exception it is dropped, never run (its collectives would hold the
+  failing rank until the distributed timeout), and a failing flush does not hide the exit.
+* Call-time hooks (MLPerf's RUN_START) run at the training_log call, not when it is written.
+* light_log_sync changes the interval timer only; every other timer keeps Megatron's start/stop.
 * The configurations whose training_log reads trackers the next step refills are refused.
 * The bound training_log signature matches Megatron's.
 * On one GPU, Megatron's real training_log logs the same losses bit for bit with the patches off, with
@@ -25,9 +28,12 @@ import torch
 
 from primus.backends.megatron.patches import light_log_sync_patches as L
 from primus.backends.megatron.patches.light_log_sync_events_patches import (
+    _DeferredTrainingLog,
     _enabled,
+    _flushing_decide_exit,
     _flushing_train,
 )
+from primus.backends.megatron.patches.training_log import training_log_args
 from primus.backends.megatron.patches.training_log.training_log_args import (
     TRAINING_LOG_SIGNATURE,
     bind_training_log_args,
@@ -82,6 +88,118 @@ def test_no_flush_on_a_rank_local_exception(exc):
     assert d.flushes == 0 and d.pending is None
 
 
+@pytest.mark.parametrize(
+    "should_exit, iteration, flushes",
+    [(True, 3, 1), (False, 3, 0), (False, 10, 1)],
+)
+def test_flush_when_the_loop_ends(should_exit, iteration, flushes):
+    d = _Deferred()
+    args = SimpleNamespace(train_iters=10)
+    decide = _flushing_decide_exit(lambda *a, **k: should_exit, d, lambda: args)
+    assert decide("model", "opt", "sched", iteration, 0.0, None, None) is should_exit
+    assert d.flushes == flushes
+
+
+def test_exit_path_flushes_before_the_teardown():
+    """Megatron's exit path closes W&B and calls sys.exit after the loop: the last line goes out first."""
+    order = []
+
+    class D(_Deferred):
+        def flush(self):  # as _DeferredTrainingLog.flush: a no-op once nothing is pending
+            if self.pending is not None:
+                order.append("flush")
+            self.pending = None
+
+    d = D()
+    args = SimpleNamespace(train_iters=100)
+    decide = _flushing_decide_exit(lambda *a, **k: True, d, lambda: args)
+
+    def train():
+        if decide(None, None, None, 5, 0.0, None, None):
+            order.append("wandb.finish")
+            sys.exit(0)
+
+    with pytest.raises(SystemExit):
+        _flushing_train(train, d)()
+    assert order == ["flush", "wandb.finish"]
+
+
+def test_call_time_hooks_run_at_the_call(monkeypatch):
+    calls = []
+    monkeypatch.setattr(training_log_args, "CALL_TIME_HOOKS", [lambda: calls.append("hook")])
+    d = _DeferredTrainingLog(inner=None, get_megatron_args=None, runtime_state=None, get_timers=None)
+    d.capture = lambda bound: calls.append(("capture", bound)) or bound
+    d.run = lambda e: calls.append(("run", e))
+    d("step1")
+    assert calls == ["hook", ("capture", "step1")]  # nothing written yet, the hook already ran
+    d("step2")
+    assert calls[2:] == ["hook", ("capture", "step2"), ("run", "step1")]
+
+
+# ----------------------------------------------------------------------------------------------------------
+# light_log_sync: only the interval timer changes
+# ----------------------------------------------------------------------------------------------------------
+
+
+def test_only_the_interval_timer_is_changed(monkeypatch):
+    from megatron.core.timers import Timer
+
+    megatron_calls = []
+    monkeypatch.setattr(
+        L,
+        "_MEGATRON_TIMER",
+        [
+            lambda self, barrier=False: megatron_calls.append(("start", self.name, barrier)),
+            lambda self, barrier=False: megatron_calls.append(("stop", self.name, barrier)),
+        ],
+    )
+    stream_syncs = []
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda: SimpleNamespace(synchronize=lambda: stream_syncs.append(1))
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda group=None: None)
+
+    # Per-op timers (timing_log_level >= 1) and the zero-bubble schedule timers keep Megatron's start/stop.
+    for name in ("forward-backward", "optimizer", "zb-f"):
+        t = Timer(name)
+        L.timer_start(t, barrier=True)
+        L.timer_stop(t, barrier=True)
+    assert megatron_calls == [
+        (op, name, True) for name in ("forward-backward", "optimizer", "zb-f") for op in ("start", "stop")
+    ]
+    assert stream_syncs == []
+
+    t = Timer("interval-time")
+    L.timer_start(t, barrier=True)
+    L.timer_stop(t, barrier=True)
+    assert len(megatron_calls) == 6 and stream_syncs == [1, 1]  # compute-stream syncs, not Megatron's
+
+
+def test_zeros_tensor_without_dtype_is_torch_tensor(monkeypatch):
+    seen = []
+    monkeypatch.setattr(torch, "tensor", lambda data, *a, **k: seen.append(("tensor", data, k)) or "t")
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: seen.append(("zeros", a, k)) or "z")
+    assert L.zeros_tensor([0], device="cuda") == "t"  # dtype inferred by torch.tensor (int64), untouched
+    assert L.zeros_tensor([False], device="cuda") == "t"
+    assert L.zeros_tensor([0.0], dtype=torch.float, device="cuda") == "z"
+    assert [s[0] for s in seen] == ["tensor", "tensor", "zeros"]
+
+
+def test_light_log_sync_requires_gloo_groups():
+    def ctx(**kw):
+        return SimpleNamespace(
+            extra={"module_config": SimpleNamespace(params=SimpleNamespace(light_log_sync=True, **kw))}
+        )
+
+    assert L._enabled(ctx()) is True
+    assert L._enabled(ctx(enable_gloo_process_groups=True)) is True
+    with pytest.raises(ValueError, match="gloo process groups"):
+        L._enabled(ctx(enable_gloo_process_groups=False))
+    with pytest.raises(ValueError, match="gloo process groups"):
+        L._enabled(ctx(use_gloo_process_groups=False))
+
+
 # ----------------------------------------------------------------------------------------------------------
 # Enable condition
 # ----------------------------------------------------------------------------------------------------------
@@ -119,6 +237,34 @@ def test_enabled_condition():
 def test_refuses_trackers_the_next_step_refills(kw):
     with pytest.raises(ValueError, match="cannot be used with"):
         _enabled(_ctx(**kw))
+
+
+@pytest.mark.parametrize(
+    ("patch_id", "kw", "match"),
+    [
+        ("megatron.training.light_log_sync", dict(enable_gloo_process_groups=False), "gloo process groups"),
+        ("megatron.training.light_log_sync_events", dict(light_log_sync=False), "requires light_log_sync"),
+        ("megatron.training.light_log_sync_events", dict(num_experts=8), "cannot be used with"),
+    ],
+    ids=["no-gloo", "events-without-light-log-sync", "moe"],
+)
+def test_refusals_stop_the_run_through_run_patches(monkeypatch, patch_id, kw, match):
+    """run_patches evaluates the conditions before its per-patch try, so a refusal is raised, not logged and
+    skipped, and the patch body never runs."""
+    from primus.core.patches import PatchRegistry
+    from primus.core.patches.patch_runner import run_patches
+
+    patch = PatchRegistry.get(patch_id)
+    ran = []
+    monkeypatch.setattr(patch, "handler", lambda ctx: ran.append(ctx))
+    with pytest.raises(ValueError, match=match):
+        run_patches(
+            backend="megatron",
+            phase="before_train",
+            extra=_ctx(**kw).extra,
+            enabled_ids=[patch_id],
+        )
+    assert ran == []
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -177,8 +323,7 @@ def _losses(seed=0):
 
 def _run_training_log(monkeypatch, mode, log_interval):
     """Drive Megatron's training_log as train() does for _STEPS steps; return the TensorBoard scalars, the
-    logged
-    loss strings and the final loss accumulator."""
+    logged loss strings and the final loss accumulator."""
     import megatron.training.global_vars as gv
     import megatron.training.training as MT
     from megatron.core import timers as T
