@@ -258,6 +258,70 @@ def test_eager_direct_param_buffer_is_transferred_once(monkeypatch):
     )
 
 
+def _run_eager_world_probe(monkeypatch, current_device):
+    """Run eager_initialize_runtime with the GPU calls recorded instead of issued."""
+    state = {"current": current_device}
+    events = []
+    original_zeros = torch.zeros
+
+    def fake_set_device(device):
+        state["current"] = torch.device(device).index
+        events.append(("set_device", state["current"]))
+
+    def fake_zeros(*args, **kwargs):
+        device = kwargs.pop("device", None)
+        tensor = original_zeros(*args, **kwargs)
+        if device is not None:
+            events.append(("alloc", torch.device(device).index, state["current"]))
+        return tensor
+
+    def fake_broadcast(_tensor, src):
+        events.append(("broadcast", src, state["current"]))
+
+    def fake_prepare(_group, device):
+        events.append(("prepare_pool", device.index, state["current"]))
+
+    monkeypatch.setattr(rccl_sdma_param_all_gather_patches, "_EAGER_RUNTIME_INITIALIZED", False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: state["current"])
+    monkeypatch.setattr(torch.cuda, "set_device", fake_set_device)
+    monkeypatch.setattr(torch, "zeros", fake_zeros)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "broadcast", fake_broadcast)
+    monkeypatch.setattr(torch.distributed, "group", SimpleNamespace(WORLD=object()))
+    monkeypatch.setattr(rccl_sdma_param_gather, "prepare_direct_param_buffer_pool", fake_prepare)
+
+    assert rccl_sdma_param_all_gather_patches.eager_initialize_runtime()
+    return events
+
+
+def test_eager_world_probe_selects_local_rank_device(monkeypatch):
+    # torch.distributed is up but nothing has selected this rank's GPU yet, so
+    # the current device is still cuda:0 on local rank 3.
+    monkeypatch.setenv("LOCAL_RANK", "3")
+
+    events = _run_eager_world_probe(monkeypatch, current_device=0)
+
+    assert events == [
+        ("set_device", 3),
+        ("alloc", 3, 3),
+        ("broadcast", 0, 3),
+        ("prepare_pool", 3, 3),
+    ]
+
+
+def test_eager_world_probe_keeps_current_device_without_local_rank(monkeypatch):
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+
+    events = _run_eager_world_probe(monkeypatch, current_device=2)
+
+    assert events == [
+        ("set_device", 2),
+        ("alloc", 2, 2),
+        ("broadcast", 0, 2),
+        ("prepare_pool", 2, 2),
+    ]
+
+
 def test_param_buffer_wrapper_rendezvouses_and_marks_buckets(monkeypatch):
     import megatron.core.distributed.param_and_grad_buffer as pgb
 

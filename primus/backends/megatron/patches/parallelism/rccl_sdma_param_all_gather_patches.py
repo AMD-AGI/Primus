@@ -209,6 +209,13 @@ def make_param_and_grad_buffer_init(original):
     return wrapped
 
 
+def _select_local_device() -> torch.device:
+    """Select and return this rank's GPU (``LOCAL_RANK``, else the current device)."""
+    device = torch.device("cuda", int(os.getenv("LOCAL_RANK", torch.cuda.current_device())))
+    torch.cuda.set_device(device)
+    return device
+
+
 def eager_initialize_runtime() -> bool:
     """Reserve WORLD and CE cuMem pools before DDP/optimizer allocations."""
     global _EAGER_RUNTIME_INITIALIZED
@@ -224,7 +231,13 @@ def eager_initialize_runtime() -> bool:
 
     if not dist.is_initialized():
         return False
-    device = torch.device("cuda", torch.cuda.current_device())
+    # torch.distributed may be up before anything has selected this rank's GPU
+    # (Megatron only calls set_device when it creates the process group itself),
+    # so the current device can still be cuda:0 on every local rank. The probe
+    # would then sit on another rank's GPU, and with the register-allocator hook
+    # on, ProcessGroupNCCL asserts "Mismatch between CUDA memory segment device
+    # and current device".
+    device = _select_local_device()
     world_probe = torch.zeros(1, dtype=torch.int32, device=device)
     dist.broadcast(world_probe, src=0)
     prepare_direct_param_buffer_pool(dist.group.WORLD, device)
@@ -273,8 +286,7 @@ def patch_rccl_sdma_param_all_gather(ctx: PatchContext) -> None:
             reserve_direct_param_buffer,
         )
 
-        device = torch.device("cuda", int(os.getenv("LOCAL_RANK", torch.cuda.current_device())))
-        torch.cuda.set_device(device)
+        device = _select_local_device()
         symm_mem.set_backend("NCCL")
         pool = symm_mem.get_mem_pool(device)
         reserve_direct_param_buffer(
