@@ -13,6 +13,8 @@ torch_compile:
   fullgraph: false
   # Inductor options, applied before compiling when torch_compile is enabled. false leaves
   # PyTorch's setting (its default, or TORCHINDUCTOR_* from the environment) unchanged.
+  # A true value sets Inductor's process-wide config, so it also applies to anything else
+  # compiled in the process, such as a compiled optimizer step.
   # coordinate_descent_tuning: tune each generated Triton kernel's launch parameters by
   # coordinate descent. Faster kernels, longer compile time. With Energon and forked DataLoader
   # workers the tuning can abort the workers on ROCm (memory critical error): start the

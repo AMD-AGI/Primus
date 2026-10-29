@@ -22,7 +22,8 @@ def apply_inductor_options(torch_compile_config) -> list:
     """Turn on the Inductor options set to true under ``torch_compile``; return their names.
 
     An option left false is not touched, so PyTorch's own setting (its default, or ``TORCHINDUCTOR_*`` in the
-    environment) stays as it was.
+    environment) stays as it was. Inductor's config is process-wide, so an option turned on here also applies
+    to anything else compiled in the process, such as a compiled optimizer step.
     """
     import torch._inductor.config as inductor_config
 
