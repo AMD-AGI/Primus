@@ -92,6 +92,17 @@ patch_moe_overlap: false
 
 # perf
 pp_warmup: false # set to true to decrease iter-1 time when using pp
+# Per-step logging without NCCL barriers/broadcasts or device-wide syncs: the interval
+# timer's barrier and the single-node log forwarding run on a gloo group, the timer syncs
+# the compute stream only, and training_log's zero accumulators need no host copy.
+# Logged values are unchanged.
+light_log_sync: false
+# Requires light_log_sync. No host sync for logging at all: each training_log call runs
+# one step late from asynchronous device-to-host copies, and the interval time is the
+# GPU time between CUDA events (rank-local, no barrier). Loss, lr and grad norm are
+# unchanged; per-op timers (timing_log_level >= 1) describe the latest step. Not
+# supported with MoE, MTP, the DSA indexer loss or RL (training_log reads their trackers).
+light_log_sync_events: false
 
 # tool
 dump_pp_data: false
