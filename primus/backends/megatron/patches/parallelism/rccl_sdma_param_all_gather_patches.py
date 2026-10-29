@@ -210,8 +210,18 @@ def make_param_and_grad_buffer_init(original):
 
 
 def _select_local_device() -> torch.device:
-    """Select and return this rank's GPU (``LOCAL_RANK``, else the current device)."""
-    device = torch.device("cuda", int(os.getenv("LOCAL_RANK", torch.cuda.current_device())))
+    """Select and return this rank's GPU (``LOCAL_RANK``, else the current device).
+
+    ``LOCAL_RANK`` is taken modulo the visible device count, so a launcher that
+    exposes one GPU per process (per-rank ``CUDA_VISIBLE_DEVICES``) selects
+    ``cuda:0`` instead of an invalid ordinal.
+    """
+    local_rank = os.getenv("LOCAL_RANK")
+    if local_rank is None:
+        index = torch.cuda.current_device()
+    else:
+        index = int(local_rank) % max(torch.cuda.device_count(), 1)
+    device = torch.device("cuda", index)
     torch.cuda.set_device(device)
     return device
 

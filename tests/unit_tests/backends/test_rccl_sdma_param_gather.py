@@ -258,7 +258,7 @@ def test_eager_direct_param_buffer_is_transferred_once(monkeypatch):
     )
 
 
-def _run_eager_world_probe(monkeypatch, current_device):
+def _run_eager_world_probe(monkeypatch, current_device, device_count=8):
     """Run eager_initialize_runtime with the GPU calls recorded instead of issued."""
     state = {"current": current_device}
     events = []
@@ -283,6 +283,7 @@ def _run_eager_world_probe(monkeypatch, current_device):
 
     monkeypatch.setattr(rccl_sdma_param_all_gather_patches, "_EAGER_RUNTIME_INITIALIZED", False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: state["current"])
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: device_count)
     monkeypatch.setattr(torch.cuda, "set_device", fake_set_device)
     monkeypatch.setattr(torch, "zeros", fake_zeros)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
@@ -306,6 +307,21 @@ def test_eager_world_probe_selects_local_rank_device(monkeypatch):
         ("alloc", 3, 3),
         ("broadcast", 0, 3),
         ("prepare_pool", 3, 3),
+    ]
+
+
+def test_eager_world_probe_wraps_local_rank_to_visible_devices(monkeypatch):
+    # One GPU visible per process: LOCAL_RANK 3 must select cuda:0, not an
+    # invalid ordinal.
+    monkeypatch.setenv("LOCAL_RANK", "3")
+
+    events = _run_eager_world_probe(monkeypatch, current_device=0, device_count=1)
+
+    assert events == [
+        ("set_device", 0),
+        ("alloc", 0, 0),
+        ("broadcast", 0, 0),
+        ("prepare_pool", 0, 0),
     ]
 
 
