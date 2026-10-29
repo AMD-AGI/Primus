@@ -235,6 +235,13 @@ overlap_moe_expert_parallel_comm: false
 
 train_iters: null
 eval_iters: 32
+# Evaluation batch shape; null uses global_batch_size / micro_batch_size.
+# eval_global_batch_size must divide by eval_micro_batch_size x data-parallel size
+# (x gtp_weight_remat_size when weight shards are used).
+# With dataloader_type: cyclic the shuffled validation order depends on the
+# microbatch size, so a different eval_micro_batch_size can read other samples.
+eval_global_batch_size: null # int
+eval_micro_batch_size: null # int
 full_validation: false
 multiple_validation_sets: false
 eval_interval: 2000
