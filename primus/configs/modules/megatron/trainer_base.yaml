@@ -156,6 +156,13 @@ async_save: null
 ckpt_fully_parallel_load: false
 ckpt_assume_constant_structure: false
 dist_ckpt_strictness: assume_ok_unexpected
+# Dataloader state across a resume. Megatron saves each data-parallel rank's
+# dataloader state under `dataloader_save` at every checkpoint (dataloaders with
+# save_state(), e.g. Energon). With `require_dataloader_restore: true` a resumed
+# Energon run restores that state and fails if it is missing or was saved under
+# another data-parallel layout; the key needs `dataloader_save`.
+dataloader_save: null # str
+require_dataloader_restore: false
 
 # distributed arguments
 overlap_p2p_comm: true
