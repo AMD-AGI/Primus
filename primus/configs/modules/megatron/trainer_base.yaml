@@ -249,6 +249,16 @@ eval_iters: 32
 # microbatch size, so a different eval_micro_batch_size can read other samples.
 eval_global_batch_size: null # int
 eval_micro_batch_size: null # int
+# Size the evaluation by samples rather than iterations. When set, eval_iters is
+# derived as eval_samples // eval_global_batch_size, so the budget stays correct
+# when the batch size changes. Leave null to keep using eval_iters directly.
+eval_samples: null
+# Dataloader workers for Energon validation only. Energon splits validation data
+# across dp_size x num_workers workers but the batch quota across num_workers
+# alone; the two agree only when each worker's slice is a whole number of
+# batches, and otherwise the tail of each short worker's slice is silently left
+# unread. 0 is always exact; a larger value is checked against the budget.
+val_num_workers: 0
 full_validation: false
 multiple_validation_sets: false
 eval_interval: 2000

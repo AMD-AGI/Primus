@@ -1,0 +1,226 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""How the Energon provider sizes validation, and when it refuses to.
+
+The provider wraps validation-dataloader construction in an
+``except Exception`` that logs, sets ``eval_iters = 0`` and carries on, so a
+check inside that block would turn a refused run into one that evaluates
+nothing and exits 0. The guards run ahead of it.
+
+The last tests build the real validation loaders over a small Energon dataset,
+one simulated data-parallel rank at a time, and count which samples an
+evaluation actually reads.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+import primus.backends.megatron.data.energon_dataset_provider as provider_module
+from primus.backends.megatron.data.energon_dataset_provider import (
+    EnergonDatasetProvider,
+)
+from primus.backends.megatron.training.eval_budget import EvalCoverageError
+
+DATA_PARALLEL_SIZE = 2
+
+
+def _args(**overrides):
+    base = dict(
+        skip_train=True,
+        eval_iters=3,
+        eval_samples=None,
+        micro_batch_size=4,
+        global_batch_size=8,
+        eval_micro_batch_size=None,
+        eval_global_batch_size=None,
+        data_parallel_size=DATA_PARALLEL_SIZE,
+        val_num_workers=0,
+        num_workers=4,
+        prefetch_factor=2,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+@pytest.fixture
+def stub_provider(monkeypatch):
+    """Rank plumbing for create_dataloaders; the budget handling is the real code."""
+    import megatron.training
+
+    def install(args, rank=0):
+        monkeypatch.setattr(megatron.training, "get_args", lambda: args)
+        monkeypatch.setattr(EnergonDatasetProvider, "_is_dataloader_rank", lambda self: True)
+        monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_rank", lambda: rank)
+        monkeypatch.setattr(
+            provider_module.parallel_state, "get_data_parallel_world_size", lambda: DATA_PARALLEL_SIZE
+        )
+        monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_group", lambda: None)
+
+    return install
+
+
+@pytest.fixture
+def recording_energon(monkeypatch, stub_provider):
+    """Stub the Energon entry points and record what the provider asks for."""
+    calls = {"val": [], "limit": []}
+
+    def get_val_datasets(path, **kwargs):
+        calls["val"].append(kwargs)
+        return [("val_ds", None)]
+
+    def limit_dataset(dataset, *, length, worker_config, reset_after_epoch):
+        calls["limit"].append((length, worker_config.num_workers))
+        return dataset
+
+    monkeypatch.setattr(provider_module, "get_val_datasets", get_val_datasets)
+    monkeypatch.setattr(provider_module, "RepeatDataset", lambda dataset, worker_config: dataset)
+    monkeypatch.setattr(provider_module, "LimitDataset", limit_dataset)
+    monkeypatch.setattr(provider_module, "get_loader", lambda dataset, **kwargs: [dataset])
+    monkeypatch.setattr(EnergonDatasetProvider, "_get_data_path", lambda self, args: "/dataset")
+
+    def build(args):
+        stub_provider(args)
+        provider = EnergonDatasetProvider(task_encoder_factory=lambda: object())
+        return provider.create_dataloaders(trainer_config=None, train_val_test_num_samples=[0, 0, 0])
+
+    build.calls = calls
+    return build
+
+
+class TestValidationSizing:
+    def test_sized_from_the_evaluation_batch_shape(self, recording_energon):
+        """Training mbs 4 / gbs 8, evaluation mbs 2 / gbs 16: 4 microbatches of 2 per rank."""
+        args = _args(eval_micro_batch_size=2, eval_global_batch_size=16)
+
+        recording_energon(args)
+
+        assert recording_energon.calls["val"][0]["batch_size"] == 2
+        assert recording_energon.calls["limit"] == [(3 * 4, 0)]
+
+    def test_validation_workers_default_to_zero_not_to_training_workers(self, recording_energon):
+        recording_energon(_args(num_workers=4))
+
+        assert recording_energon.calls["val"][0]["worker_config"].num_workers == 0
+
+    def test_skip_train_builds_no_training_loader(self, recording_energon):
+        train, valid, _ = recording_energon(_args(skip_train=True))
+
+        assert train is None
+        assert valid is not None
+
+
+class TestGuardsRunAheadOfTheSwallow:
+    def test_a_worker_count_that_under_reads_is_refused_before_construction(self, recording_energon):
+        args = _args(val_num_workers=2)
+
+        with pytest.raises(EvalCoverageError, match="silently read fewer"):
+            recording_energon(args)
+
+        assert recording_energon.calls["val"] == []
+        assert args.eval_iters == 3
+
+    def test_an_unapplied_eval_samples_is_refused_before_construction(self, recording_energon):
+        args = _args(eval_samples=48, eval_iters=32)
+
+        with pytest.raises(EvalCoverageError, match="did not take effect"):
+            recording_energon(args)
+
+        assert recording_energon.calls["val"] == []
+
+    def test_a_construction_failure_is_still_swallowed(self, recording_energon, monkeypatch):
+        """A dataset with no validation split degrades rather than aborts, as before."""
+
+        def no_val_split(*args, **kwargs):
+            raise RuntimeError("no val split")
+
+        monkeypatch.setattr(provider_module, "get_val_datasets", no_val_split)
+        args = _args()
+
+        _, valid, _ = recording_energon(args)
+
+        assert valid is None
+        assert args.eval_iters == 0
+
+
+# ---------------------------------------------------------------------------
+# Real Energon loaders: which samples does an evaluation read?
+# ---------------------------------------------------------------------------
+
+VAL_SAMPLES = 24  # 3 iterations x 2 ranks x 1 microbatch x 4
+
+
+@pytest.fixture(scope="module")
+def energon_dataset(tmp_path_factory):
+    """A validation split of 24 text samples over three shards."""
+    webdataset = pytest.importorskip("webdataset")
+    energon = pytest.importorskip("megatron.energon")
+
+    root = tmp_path_factory.mktemp("energon_val")
+    shards = []
+    for shard, count in enumerate([9, 8, 7]):
+        name = f"val_{shard}.tar"
+        with webdataset.TarWriter(str(root / name)) as writer:
+            for index in range(count):
+                writer.write({"__key__": f"v{shard}_{index:02d}", "txt": f"sample {shard} {index}"})
+        shards.append(name)
+    energon.BaseWebdatasetFactory.prepare_dataset(
+        parent_path=str(root),
+        paths=shards,
+        split_parts_patterns=[("train", "val_0.tar"), ("val", "val_.*\\.tar")],
+        workers=1,
+    )
+    (root / ".nv-meta" / "dataset.yaml").write_text(
+        "__module__: megatron.energon\n"
+        "__class__: StandardWebdatasetFactory\n"
+        "sample_type:\n"
+        "  __module__: megatron.energon\n"
+        "  __class__: TextSample\n"
+        "field_map:\n"
+        "  text: txt\n"
+    )
+    return root
+
+
+def _keys_read(energon_dataset, stub_provider, args):
+    """Run one evaluation's worth of batches on every simulated rank."""
+    from megatron.energon import DefaultTaskEncoder
+
+    args.data_path = str(energon_dataset)
+    keys = []
+    for rank in range(DATA_PARALLEL_SIZE):
+        stub_provider(args, rank=rank)
+        provider = EnergonDatasetProvider(task_encoder_factory=DefaultTaskEncoder)
+        _, valid, _ = provider.create_dataloaders(trainer_config=None, train_val_test_num_samples=[0, 0, 0])
+        loader = valid[0]
+        for _ in range(args.eval_iters * 1):
+            keys.extend(next(loader).__key__)
+    return keys
+
+
+def test_default_worker_count_reads_every_validation_sample(energon_dataset, stub_provider):
+    args = _args(eval_samples=VAL_SAMPLES, eval_iters=3)
+
+    keys = _keys_read(energon_dataset, stub_provider, args)
+
+    assert len(keys) == VAL_SAMPLES
+    assert len(set(keys)) == VAL_SAMPLES
+
+
+def test_the_guarded_worker_count_really_under_reads(energon_dataset, stub_provider, monkeypatch):
+    """Why the provider refuses val_num_workers=2 here.
+
+    With the guard bypassed every rank still yields eval_iters batches, so the
+    loop runs to completion, but short batches leave part of the split unread.
+    The evaluator's observed-sample check is the second line of defence.
+    """
+    monkeypatch.setattr(provider_module, "assert_val_worker_divisibility", lambda args, samples: None)
+    args = _args(eval_samples=VAL_SAMPLES, eval_iters=3, val_num_workers=2)
+
+    keys = _keys_read(energon_dataset, stub_provider, args)
+
+    assert len(set(keys)) < VAL_SAMPLES

@@ -31,7 +31,15 @@ from primus.backends.megatron.patches import energon_fork_patches  # noqa: E402
 
 
 def _args(**overrides):
-    base = dict(eval_iters=2, micro_batch_size=4, num_workers=2, prefetch_factor=2, data_path="unused")
+    base = dict(
+        eval_iters=2,
+        micro_batch_size=4,
+        global_batch_size=4,
+        data_parallel_size=1,
+        num_workers=2,
+        prefetch_factor=2,
+        data_path="unused",
+    )
     base.update(overrides)
     return SimpleNamespace(**base)
 
@@ -104,10 +112,10 @@ def test_error_handler_is_on_the_worker_config(run_provider):
         assert config.global_error_handler is log_exception
 
 
-def test_default_seed_offset_shares_one_worker_config(run_provider):
+def test_default_seed_offset_is_zero_for_both_worker_configs(run_provider):
     calls = run_provider(_args())
-    assert calls["train"][0]["worker_config"] is calls["val"][0]["worker_config"]
     assert calls["train"][0]["worker_config"].seed_offset == 0
+    assert calls["val"][0]["worker_config"].seed_offset == 0
 
 
 def test_seed_offset_reorders_training_only(run_provider):
