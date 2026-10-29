@@ -19,9 +19,127 @@ from primus.backends.megatron.training.eval_batch import (
     get_eval_micro_batch_size,
     get_eval_num_microbatches,
 )
+from primus.backends.megatron.training.eval_budget import assert_eval_samples_applied
 from primus.backends.megatron.training.global_vars import get_train_start_time
 from primus.backends.megatron.training.utils import is_pipeline_stage_containing_loss
 from primus.core.utils.module_utils import log_rank_0
+
+# The key under which the diffusion validation path reports
+# (summed per-sample loss, sample count). Its denominator is the only one that
+# is a sample count rather than a microbatch or token count.
+VAL_LOSS_KEY = "loss"
+
+
+def _record_consumed_valid_samples(args, observed_samples, eval_iters, eval_batch_size):
+    """Account for the samples the evaluation actually read, and say so.
+
+    Adding ``eval_batch_size`` per iteration regardless of how wide the batches
+    really were counts a short batch as a full one, so the logged sample count
+    can exceed the count evaluated. Reporting the intended number is worse than
+    reporting nothing, because it is indistinguishable from a correct run.
+    """
+    expected = eval_iters * eval_batch_size
+
+    if observed_samples is None:
+        # No loss-bearing stage on this rank, or a metric that carries token or
+        # microbatch counts rather than sample counts (the LLM path). Keep the
+        # configured budget, as before.
+        args.consumed_valid_samples += expected
+        return
+
+    # The count is reduced over the data-parallel-with-context-parallel group, and
+    # every CP rank of a sample reports it, so the reduced count is cp_size times
+    # the number of samples read.
+    cp_size = parallel_state.get_context_parallel_world_size()
+    if cp_size > 1:
+        observed_samples //= cp_size
+
+    args.consumed_valid_samples += observed_samples
+    if observed_samples == expected:
+        log_rank_0(
+            f"[eval] covered {observed_samples} samples "
+            f"({eval_iters} iterations x {eval_batch_size} per iteration)"
+        )
+        return
+
+    # Under context parallelism the per-rank counts need not split evenly, so a
+    # mismatch is only logged there.
+    detail = (
+        f"Evaluation read {observed_samples} samples but the configuration "
+        f"implies {expected} ({eval_iters} iterations x {eval_batch_size}). "
+        f"Difference: {expected - observed_samples}."
+    )
+    if cp_size == 1:
+        raise RuntimeError(
+            f"{detail}\nSee eval_budget: Energon workers whose batch quota is short "
+            f"leave the tail of their slice unread. Check val_num_workers."
+        )
+    log_rank_0(f"[eval] {detail} (context_parallel_size={cp_size}, not asserting)")
+
+
+def _reduction_device(numerators):
+    """Build the packed buffer where the accumulators already live."""
+    for value in numerators.values():
+        if isinstance(value, torch.Tensor):
+            return value.device
+    return torch.device("cuda")
+
+
+def reduce_eval_losses(numerators, denominators, dp_group):
+    """Reduce every accumulated (numerator, denominator) pair across data parallelism.
+
+    Every numerator and denominator of every key is packed on the device into
+    one fp64 buffer and reduced once; the reduced buffer is read back with a
+    single device-to-host copy, so there is one host sync in all, after the
+    reduction, however many keys there are. The result is identical on
+    every rank, which an early stop on a target evaluation loss relies on: if
+    ranks disagreed near the target, one could leave ``train()`` alone while
+    the others keep training and the next collective would hang.
+
+    Reducing once over the data-parallel-with-context-parallel group also keeps
+    each denominator a true global count. Reducing tensor accumulators over
+    that group and then again over the data-parallel group, as before, gave the
+    right ratio but multiplied both sides by the data-parallel size, so the
+    denominator could not be read as a sample count.
+
+    Returns:
+        ``(total_loss_dict, observed_samples)``, where ``observed_samples`` is
+        the globally reduced ``VAL_LOSS_KEY`` denominator -- a sample count --
+        or None when no such key was reported.
+    """
+    keys = sorted(numerators.keys())
+    device = _reduction_device(numerators)
+    # Tensor accumulators are cast on the device (no .item() / float() per value,
+    # each of which would be its own host sync); Python numbers are copied in.
+    values = [
+        (
+            value.detach().reshape(()).to(device=device, dtype=torch.float64)
+            if isinstance(value, torch.Tensor)
+            else torch.tensor(float(value), dtype=torch.float64, device=device)
+        )
+        for key in keys
+        for value in (numerators[key], denominators[key])
+    ]
+    packed = torch.stack(values) if values else torch.zeros(0, dtype=torch.float64, device=device)
+    torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+
+    reduced = packed.tolist()
+    total_loss_dict = {}
+    observed_samples = None
+    for index, key in enumerate(keys):
+        numerator, denominator = reduced[2 * index], reduced[2 * index + 1]
+        # Keep the result as a 0-dim tensor: downstream Megatron code
+        # (evaluate_and_print_results) and mlperf logging call .item().
+        if denominator > 0:
+            total_loss_dict[key] = torch.tensor(
+                numerator / denominator, dtype=torch.float32, device=packed.device
+            )
+        else:
+            total_loss_dict[key] = torch.zeros((), dtype=torch.float32, device=packed.device)
+        if key == VAL_LOSS_KEY:
+            observed_samples = int(round(denominator))
+
+    return total_loss_dict, observed_samples
 
 
 def primus_evaluate(
@@ -71,7 +189,9 @@ def primus_evaluate(
     total_loss_denominators = {}
 
     # Evaluation's own batch shape (eval_global_batch_size / eval_micro_batch_size),
-    # the training one unless the config overrides it.
+    # the training one unless the config overrides it. Refuse an eval_samples whose
+    # derivation of eval_iters did not take effect before evaluating anything.
+    assert_eval_samples_applied(args)
     eval_batch_size = get_eval_global_batch_size(args)
     eval_micro_batch_size = get_eval_micro_batch_size(args)
     eval_num_microbatches = get_eval_num_microbatches(args)
@@ -148,8 +268,6 @@ def primus_evaluate(
                     total_loss_numerators[key] += numerator
                     total_loss_denominators[key] += denominator
 
-            args.consumed_valid_samples += eval_batch_size
-
             if args.exit_duration_in_mins:
                 train_time = (time.time() - get_train_start_time()) / 60.0
                 done_cuda = torch.tensor(
@@ -162,48 +280,20 @@ def primus_evaluate(
                     log_rank_0("Exiting during evaluation, timelimit reached")
                     return None, None, True
 
-        # DP all-reduce for tuple-path (validation) metrics so that every
-        # rank sees the same globally-averaged loss.  Scalar/legacy metrics
-        # are NOT all-reduced, matching upstream Megatron's evaluate().
         total_loss_dict = {}
+        observed_samples = None
         if is_pipeline_stage_containing_loss():
             from megatron.core import mpu
 
-            dp_group = mpu.get_data_parallel_group(with_context_parallel=True)
-            for key in total_loss_numerators.keys():
-                num = total_loss_numerators[key]
-                den = total_loss_denominators[key]
-                if isinstance(num, torch.Tensor) and isinstance(den, torch.Tensor):
-                    torch.distributed.all_reduce(num, group=dp_group)
-                    torch.distributed.all_reduce(den, group=dp_group)
-
-            for key in total_loss_numerators.keys():
-                # Reduce numerator/denominator across data-parallel ranks so the
-                # validation loss is a TRUE global average, identical on every rank.
-                # Without this, args._eval_val_loss stays a per-rank local value, and
-                # the target-eval-loss early stop (mlperf_pretrain_trainer.py) is then
-                # evaluated inconsistently: near the target one rank's local loss can
-                # dip <= target and exit train() alone while the others keep training,
-                # desyncing collectives (grad-norm all-reduce) -> NCCL hang at ~172k.
-                reduced = torch.tensor(
-                    [float(total_loss_numerators[key]), float(total_loss_denominators[key])],
-                    dtype=torch.float64,
-                    device="cuda",
-                )
-                torch.distributed.all_reduce(
-                    reduced,
-                    op=torch.distributed.ReduceOp.SUM,
-                    group=parallel_state.get_data_parallel_group(),
-                )
-                # Keep the result as a 0-dim tensor: downstream Megatron code
-                # (evaluate_and_print_results) and mlperf logging call .item() on it.
-                if reduced[1].item() > 0:
-                    total_loss_dict[key] = (reduced[0] / reduced[1]).to(torch.float32)
-                else:
-                    total_loss_dict[key] = torch.zeros((), dtype=torch.float32, device="cuda")
+            total_loss_dict, observed_samples = reduce_eval_losses(
+                total_loss_numerators,
+                total_loss_denominators,
+                mpu.get_data_parallel_group(with_context_parallel=True),
+            )
             if "lm loss" in total_loss_dict:
-                val = total_loss_dict["lm loss"]
-                args._eval_val_loss = val.item() if hasattr(val, "item") else float(val)
+                args._eval_val_loss = total_loss_dict["lm loss"].item()
+
+        _record_consumed_valid_samples(args, observed_samples, eval_iters, eval_batch_size)
 
         collected_non_loss_data = None
         if non_loss_data_func is not None:
