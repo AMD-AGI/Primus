@@ -31,7 +31,10 @@ from megatron.energon import (
     log_exception,
 )
 
-from primus.backends.megatron.data.dataloader import MegatronDataloaderWrapper
+from primus.backends.megatron.data.dataloader import (
+    MegatronDataloaderWrapper,
+    restore_dataloader_state_from_checkpoint,
+)
 from primus.backends.megatron.data.dataset_provider import DatasetProvider
 from primus.backends.megatron.training.eval_batch import (
     get_eval_micro_batch_size,
@@ -175,7 +178,12 @@ class EnergonDatasetProvider(DatasetProvider):
         train_dataloader = get_savable_loader(
             train_dataset, worker_config=worker_config, prefetch_factor=prefetch_factor
         )
-        train_dataloader = MegatronDataloaderWrapper(train_dataloader)
+        train_dataloader = MegatronDataloaderWrapper(
+            train_dataloader,
+            data_parallel_rank=parallel_state.get_data_parallel_rank(),
+            data_parallel_world_size=parallel_state.get_data_parallel_world_size(),
+        )
+        self._restore_train_dataloader_state(args, train_dataloader)
         log_rank_0("Created training dataloader")
 
         # Create validation dataloaders if evaluation is enabled
@@ -230,6 +238,65 @@ class EnergonDatasetProvider(DatasetProvider):
         test_dataloader = None
 
         return train_dataloader, valid_dataloaders, test_dataloader
+
+    def _restore_train_dataloader_state(
+        self, args: Any, train_dataloader: MegatronDataloaderWrapper
+    ) -> Optional[str]:
+        """Restore this rank's Energon position when resuming a training run.
+
+        Megatron writes each data-parallel rank's loader state under
+        ``dataloader_save`` at every checkpoint, but nothing reads it back, so
+        a resumed run restarts every rank at the head of its shard. With
+        ``require_dataloader_restore: true`` a resumed run (a non-finetune load
+        with ``iteration > 0``) restores the state saved at that iteration and
+        fails if it is missing, malformed or saved under another data-parallel
+        layout. A run that starts from scratch has nothing to restore and is
+        left alone, so one config can serve every segment of a job. The key
+        also requires ``dataloader_save``, so that every segment leaves the
+        state the next one needs.
+
+        Without the key the behaviour is unchanged: a resumed run logs that
+        the loader position is not restored.
+        """
+        require_restore = getattr(args, "require_dataloader_restore", False)
+        if not isinstance(require_restore, bool):
+            raise TypeError(f"require_dataloader_restore must be a boolean, got {require_restore!r}")
+
+        dataloader_save = getattr(args, "dataloader_save", None)
+        if require_restore and not dataloader_save:
+            raise RuntimeError(
+                "require_dataloader_restore needs dataloader_save: without it Megatron "
+                "writes no dataloader state to restore from"
+            )
+
+        load_path = getattr(args, "load", None)
+        finetune = bool(getattr(args, "finetune", False))
+        iteration = getattr(args, "iteration", 0)
+        resumed = (
+            bool(load_path)
+            and not finetune
+            and isinstance(iteration, int)
+            and not isinstance(iteration, bool)
+            and iteration > 0
+        )
+        if not resumed:
+            return None
+
+        if not require_restore:
+            log_rank_0(
+                f"WARNING: Resuming at iteration {iteration} without require_dataloader_restore; "
+                "the Energon dataloader replays its sample order from the start"
+            )
+            return None
+
+        checkpoint_path = restore_dataloader_state_from_checkpoint(
+            train_dataloader,
+            str(dataloader_save),
+            iteration,
+            parallel_state.get_data_parallel_rank(),
+        )
+        log_rank_0(f"Restored Energon dataloader state from: {checkpoint_path}")
+        return str(checkpoint_path)
 
     @property
     def is_distributed(self) -> bool:

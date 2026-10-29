@@ -329,6 +329,8 @@ models:
 | `ckpt_fully_parallel_load` | `false` | Load shards in parallel. |
 | `ckpt_assume_constant_structure` | `false` | Assume identical layer structure across ranks. |
 | `dist_ckpt_strictness` | `assume_ok_unexpected` | How to handle unexpected keys in distributed ckpt. |
+| `dataloader_save` | `null` | Directory where Megatron writes each data-parallel rank's dataloader state (`train_dataloader_dprankNNN.pt`) at every checkpoint, for dataloaders that can save their state (Energon). Energon states are saved in an envelope that records the data-parallel rank and size. |
+| `require_dataloader_restore` | `false` | *Primus:* a resumed Energon run (a non-finetune load at iteration > 0) restores each rank's dataloader state from `dataloader_save` and fails if it is missing, malformed or saved under another data-parallel layout. Needs `dataloader_save`. Turns off the delayed-scaling HtoD batch prefetch, which reads one batch ahead. Without it a resumed Energon run replays its sample order from the start (with a warning). |
 | `dist_ckpt_save_pre_mcore_014` | `null` | Compatibility flag for older Megatron-Core checkpoints. |
 | `dist_ckpt_optim_fully_reshardable` | `null` | Optimizer state fully reshardable layout. |
 | `auto_continue_train` | `false` | *Primus:* resume from latest checkpoint in the save directory when enabled. |

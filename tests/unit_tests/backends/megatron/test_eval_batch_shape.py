@@ -351,6 +351,8 @@ class TestEnergonProvider:
         monkeypatch.setattr(module, "get_loader", lambda *a, **k: [])
         provider = module.EnergonDatasetProvider(task_encoder_factory=lambda: None)
         monkeypatch.setattr(provider, "_is_dataloader_rank", lambda: True)
+        monkeypatch.setattr(module.parallel_state, "get_data_parallel_rank", lambda: 0)
+        monkeypatch.setattr(module.parallel_state, "get_data_parallel_world_size", lambda: 1)
         monkeypatch.setattr(provider, "_create_worker_config", lambda args, **kwargs: None)
         monkeypatch.setattr(provider, "_get_data_path", lambda args: "unused")
         megatron_args(_args(eval_micro_batch_size=eval_mbs, eval_global_batch_size=eval_gbs, eval_iters=3))

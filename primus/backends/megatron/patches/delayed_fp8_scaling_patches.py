@@ -236,6 +236,16 @@ def patch_grad_zero_and_data_prefetch(ctx: PatchContext):
         return
 
     tp_size = getattr(args, "tensor_model_parallel_size", 1)
+    # The prefetcher pulls one batch ahead of the step that consumes it, so the
+    # dataloader state Megatron checkpoints would already count a batch the
+    # run never trained on, and a resume would skip it. Exact continuation
+    # keeps the HtoD overlap off rather than save that off-by-one state.
+    data_prefetch = not getattr(args, "require_dataloader_restore", False)
+    if not data_prefetch:
+        log_rank_0(
+            "[Patch:grad_zero_and_data_prefetch] Data HtoD prefetch disabled: "
+            "require_dataloader_restore needs the saved dataloader state to match the trained batches."
+        )
 
     _original_train_step = megatron_training.train_step
     _zero_stream = torch.cuda.Stream()
@@ -269,7 +279,7 @@ def patch_grad_zero_and_data_prefetch(ctx: PatchContext):
         iteration=None,
         **train_kwargs,  # pg_collection / p2p_communicator on newer Megatron
     ):
-        if "iter" not in _prefetch_state and tp_size == 1 and data_iterator is not None:
+        if "iter" not in _prefetch_state and tp_size == 1 and data_prefetch and data_iterator is not None:
             if isinstance(data_iterator, (list, tuple)):
                 # Virtual pipeline parallel passes a list of per-chunk iterators,
                 # which the single-stream prefetcher cannot wrap. Skip prefetch
