@@ -14,6 +14,11 @@ matches Megatron's.
 
 import inspect
 
+# Zero-argument callables that must run when train() calls training_log, even when light_log_sync_events
+# writes the call one step later (e.g. MLPerf's INIT_STOP / RUN_START, which open the timed region). A wrapper
+# that registers one also calls it itself; the hook must be idempotent.
+CALL_TIME_HOOKS = []
+
 
 def _training_log_signature(
     loss_dict,
