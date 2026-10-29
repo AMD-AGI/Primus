@@ -303,6 +303,11 @@ class FluxSingleTransformerBlock(TransformerLayer):
         (hidden_states [S, B, H], timestep_emb [B, H]) -> (hidden_states, None)
     """
 
+    # DiffusionTransformerBlock concatenates [context, hidden] before the first single block, so
+    # all single blocks see context=None and share one compiled graph under per-block
+    # torch.compile. forward() still handles a context for direct callers.
+    concat_context_input = True
+
     def __init__(
         self,
         config: TransformerConfig,
