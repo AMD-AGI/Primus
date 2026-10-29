@@ -15,6 +15,7 @@ survive as a true sample count so an under-read can be detected instead of
 being papered over with the count the configuration intended.
 """
 
+import gc
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -283,6 +284,13 @@ class TestPrimusEvaluate:
             yield dist.group.WORLD
         finally:
             dist.destroy_process_group()
+            # destroy_process_group only unregisters the group; its gloo threads stop
+            # when the last reference goes. A reference left in a reference cycle
+            # lives until the next garbage collection, which may then run in a
+            # forked child (Energon's DataLoader workers call gc.collect()), where
+            # the group's destructor waits for threads that were not forked and
+            # hangs. Free it here, in this process.
+            gc.collect()
 
     @staticmethod
     def _args(**overrides):
@@ -320,7 +328,10 @@ class TestPrimusEvaluate:
         ), patch(
             f"{EVALUATOR}.is_pipeline_stage_containing_loss", return_value=True
         ), patch(
-            "megatron.core.mpu.get_data_parallel_group", return_value=process_group
+            # A plain function, not a MagicMock(return_value=...): a mock sits in a
+            # reference cycle and would keep the group alive after the test.
+            "megatron.core.mpu.get_data_parallel_group",
+            new=lambda *args, **kwargs: process_group,
         ), patch(
             f"{EVALUATOR}.parallel_state.get_context_parallel_world_size", return_value=1
         ), patch(
