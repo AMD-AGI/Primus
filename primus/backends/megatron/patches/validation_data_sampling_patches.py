@@ -8,8 +8,10 @@
 Megatron Validation Data Sampling Patches
 
 Patches Megatron's validation data loading to use a fixed, reproducible
-subset of validation samples (eval_iters * global_batch_size) starting
-from offset 0, matching MLPerf evaluation protocol.
+subset of validation samples (eval_iters x the evaluation global batch size)
+starting from offset 0, matching MLPerf evaluation protocol. The evaluation
+batch shape is eval_global_batch_size / eval_micro_batch_size, which default to
+the training values.
 
 Without this patch, Megatron:
   1. Over-allocates validation samples proportional to total training steps
@@ -19,6 +21,10 @@ Without this patch, Megatron:
 
 import os
 
+from primus.backends.megatron.training.eval_batch import (
+    get_eval_global_batch_size,
+    get_eval_micro_batch_size,
+)
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
@@ -54,12 +60,13 @@ def patch_validation_num_samples(ctx: PatchContext):
         else:
             train_samples = args.train_iters * args.global_batch_size
 
+        eval_global_batch_size = get_eval_global_batch_size(args)
         if args.full_validation:
             eval_samples = None
         else:
-            eval_samples = args.eval_iters * args.global_batch_size
+            eval_samples = args.eval_iters * eval_global_batch_size
 
-        test_samples = args.eval_iters * args.global_batch_size
+        test_samples = args.eval_iters * eval_global_batch_size
 
         if hasattr(args, "phase_transition_iterations") and args.phase_transition_iterations:
             phase_transition_samples = (
@@ -134,12 +141,12 @@ def patch_validation_data_loader(ctx: PatchContext):
         is_validation = (split == Split.valid) or (name == "validation")
 
         if is_validation:
-            eval_samples = args.eval_iters * args.global_batch_size
+            eval_samples = args.eval_iters * get_eval_global_batch_size(args)
             total_samples = min(len(dataset), eval_samples)
             batch_sampler = MegatronPretrainingSampler(
                 total_samples=total_samples,
                 consumed_samples=0,
-                micro_batch_size=args.micro_batch_size,
+                micro_batch_size=get_eval_micro_batch_size(args),
                 data_parallel_rank=mpu.get_data_parallel_rank(),
                 data_parallel_size=mpu.get_data_parallel_world_size(),
             )
