@@ -184,15 +184,17 @@ def patch_ddp_head_bucket(ctx: PatchContext) -> None:
 def forward_groups(opt, k):
     """The first ``k`` (-1 = all) bucket groups of each model chunk in forward order, among the groups whose
     params ``opt`` steps. A chained MoE setup has one DistributedOptimizer for the dense buckets and one for
-    the expert buckets of the same chunks; each dispatches only gathers of params it has updated."""
+    the expert buckets of the same chunks; each dispatches only gathers of params it has updated.
+
+    Ownership is decided by the optimizer's buffers, never by ``model_param_gbuf_map``: under the distributed
+    optimizer that map holds only the params with a shard on this rank, so a group whose sampled param lies
+    wholly in another rank's shard would be dropped on some ranks only, and the ranks would dispatch different
+    all-gathers (the DP 8 hang). The result must be the same on every data-parallel rank."""
+    own = {id(b) for buf in opt.buffers for b in buf.buckets}
     out = []
     for chunk in opt.model_chunks:
         for chunk_groups in (chunk.bucket_groups, chunk.expert_parallel_bucket_groups):
-            groups = [
-                g
-                for g in reversed(chunk_groups)
-                if g.params and next(iter(g.params)) in opt.model_param_gbuf_map
-            ]
+            groups = [g for g in reversed(chunk_groups) if any(id(b) in own for b in g.buckets)]
             out += groups if k < 0 else groups[:k]
     return out
 
