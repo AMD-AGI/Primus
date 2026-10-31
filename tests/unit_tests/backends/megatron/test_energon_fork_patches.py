@@ -286,3 +286,95 @@ def test_seed_offset_changes_the_order_not_the_samples(patched, dataset_dir):
             orders.append(_texts(get_loader(dataset), n_batches))
     assert sorted(orders[0]) == sorted(orders[1])
     assert orders[0] != orders[1]
+
+
+# The Flux training path: EncodedDiffusionTaskEncoder on a pre-encoded CrudeWebdataset
+# (subflavor encoding: preencoded), read through get_savable_loader as EnergonDatasetProvider
+# does. On rocm/primus:v26.8 Energon's forked workers abort ("Memory critical error ... Memory
+# in use") once Inductor's coordinate_descent_tuning has run in the parent, so this is the
+# loader that has to start its workers with forkserver.
+
+_FLUX_KEYS = ("latents", "mean", "logvar", "prompt_embeds", "pooled_prompt_embeds")
+
+
+def _write_flux_shard(path, start, stop):
+    """The parts of a resample-encoded Flux sample (as /data/coco_schnell_256_resample_encoded)."""
+    import torch
+
+    with tarfile.open(path, "w") as tar:
+        for i in range(start, stop):
+            g = torch.Generator().manual_seed(i)
+            shapes = {"latents": (4, 4, 4), "mean": (4, 4, 4), "logvar": (4, 4, 4)}
+            shapes.update(prompt_embeds=(8, 16), pooled_prompt_embeds=(16,))
+            for key in _FLUX_KEYS:
+                buf = io.BytesIO()
+                torch.save(torch.randn(*shapes[key], generator=g), buf)
+                info = tarfile.TarInfo(f"{i:06d}.{key}.pth")
+                info.size = buf.tell()
+                buf.seek(0)
+                tar.addfile(info, buf)
+
+
+@pytest.fixture(scope="module")
+def flux_dataset_dir(tmp_path_factory):
+    root = tmp_path_factory.mktemp("energon_flux_ds")
+    half = NUM_SAMPLES // 2
+    _write_flux_shard(root / "000000.tar", 0, half)
+    _write_flux_shard(root / "000001.tar", half, NUM_SAMPLES)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from megatron.energon.cli.main import main; sys.exit(main())",
+            "prepare",
+            str(root),
+            "--non-interactive",
+            "--split-ratio",
+            "1,0,0",
+            "--skip-dataset-yaml",
+            "--no-progress",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    (root / ".nv-meta" / "dataset.yaml").write_text(
+        "__module__: megatron.energon\n__class__: CrudeWebdataset\nsubflavors:\n  encoding: preencoded\n"
+    )
+    return root
+
+
+def _flux_batches(dataset_dir, n_batches):
+    from primus.backends.megatron.data.diffusion.task_encoders import (
+        EncodedDiffusionTaskEncoder,
+    )
+
+    dataset = get_train_dataset(
+        str(dataset_dir),
+        batch_size=BATCH_SIZE,
+        task_encoder=EncodedDiffusionTaskEncoder(worker_config=None),  # as FluxPretrainTrainer
+        worker_config=WorkerConfig(rank=0, world_size=1, num_workers=NUM_WORKERS),
+        shuffle_buffer_size=None,
+        max_samples_per_sequence=2,
+        virtual_epoch_length=0,
+    )
+    loader = get_savable_loader(dataset)
+    batches = [batch for batch, _ in zip(loader, range(n_batches))]
+    return loader.multiprocessing_context.get_start_method(), batches
+
+
+def test_flux_preencoded_batches_are_the_same_under_forkserver(patched, flux_dataset_dir):
+    import torch
+
+    n_batches = NUM_SAMPLES // BATCH_SIZE
+    method, expected = _flux_batches(flux_dataset_dir, n_batches)
+    assert method == "fork"  # Energon's hardcoded context
+    assert set(expected[0]) == set(_FLUX_KEYS)
+
+    with _forkserver_dataloaders():
+        method, got = _flux_batches(flux_dataset_dir, n_batches)
+    assert method == "forkserver"
+    assert len(got) == len(expected) == n_batches
+    for b_got, b_exp in zip(got, expected):
+        assert b_got.keys() == b_exp.keys()
+        for key in b_exp:
+            assert torch.equal(b_got[key], b_exp[key]), key
