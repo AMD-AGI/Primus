@@ -15,6 +15,7 @@
   gathers, which the forward pre-hook then waits (CPU, mocked collectives).
 * On one GPU, a DDP model with the distributed (precision-aware) optimizer trains to bitwise identical
   parameters with the ramp and the after-optimizer gathers on as with both off.
+* Every data-parallel rank dispatches the same after-step gathers (CPU rule; 2-GPU torchrun repro).
 """
 
 import contextlib
@@ -455,3 +456,61 @@ def test_ddp_distopt_training_bitwise(monkeypatch, init_parallel_state):
     for r, g_ in zip(ref, got):
         assert torch.equal(r, g_)
 
+
+# ------------------------------------------------------------------------------------------------------------
+# Data parallel: every rank dispatches the same gathers
+# ------------------------------------------------------------------------------------------------------------
+
+
+def test_forward_groups_rank_invariant():
+    """Which bucket groups an optimizer gathers after its step must not depend on the rank: under the
+    distributed optimizer ``model_param_gbuf_map`` holds only the params with a local shard, so a group whose
+    params all sit in another rank's shard is still this optimizer's (the DP 8 hang)."""
+
+    class _G:
+        def __init__(self, buckets, params):
+            self.buckets, self.params = buckets, set(params)
+
+    b_dense, b_tiny, b_expert = object(), object(), object()
+    p_dense, p_tiny, p_expert = torch.zeros(4), torch.zeros(1), torch.zeros(2)
+    dense, tiny, expert = _G([b_dense], [p_dense]), _G([b_tiny], [p_tiny]), _G([b_expert], [p_expert])
+    chunk = SimpleNamespace(bucket_groups=[dense, tiny], expert_parallel_bucket_groups=[expert])
+    opt = SimpleNamespace(
+        model_chunks=[chunk],
+        buffers=[SimpleNamespace(buckets=[b_dense, b_tiny])],
+        model_param_gbuf_map={p_dense: (0, None, 0)},  # this rank owns no shard of the tiny group
+    )
+    assert P.forward_groups(opt, -1) == [tiny, dense]  # forward order, the tiny group kept
+    assert P.forward_groups(opt, 1) == [tiny]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="needs 2 GPUs")
+def test_ddp_distopt_dp2_dispatch_and_bitwise():
+    """2-GPU torchrun repro: with the ramp and ``ddp_param_gather_after_optimizer -1`` every DP rank dispatches
+    the same after-step gathers and the parameters match the unpatched run bitwise (60 s NCCL timeout)."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    pytest.importorskip("transformer_engine")
+    from tests.utils import isolated_torchrun_env
+
+    root = Path(__file__).resolve().parents[4]
+    worker = Path(__file__).with_name("ddp_head_bucket_dp2_worker.py")
+    env = isolated_torchrun_env()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(root), str(root / "third_party" / "Megatron-LM"), env.get("PYTHONPATH", "")]
+    )
+    env.setdefault("CUDA_VISIBLE_DEVICES", "0,1")
+    torchrun = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", "2"]
+    proc = subprocess.run(
+        torchrun + [str(worker), "--timeout-s", "60"],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0 and "[dp2] PASS" in out, out[-6000:]
