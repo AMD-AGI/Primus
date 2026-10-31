@@ -118,6 +118,12 @@ ddp_head_bucket_ramp: 1.4
 # (forward order, -1 = all) at the end of the optimizer step instead of from the next
 # forward's pre-hooks. 0 = off.
 ddp_param_gather_after_optimizer: 0
+# With ddp_param_gather_after_optimizer: step the params of the first N bucket groups
+# first, dispatch their all-gathers, then step the rest. Helps when the first forward's
+# param all-gathers are exposed right after the optimizer step. Needs
+# ddp_param_gather_after_optimizer -1 or >= N and the precision-aware optimizer (it writes
+# the model params itself). 0 = off.
+optimizer_head_first: 0
 
 # tool
 dump_pp_data: false

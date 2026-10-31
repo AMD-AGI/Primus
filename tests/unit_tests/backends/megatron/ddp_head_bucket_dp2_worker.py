@@ -42,6 +42,7 @@ def _train(on, steps=3):
             ddp_head_bucket_size=16,
             ddp_head_bucket_ramp=1.0,
             ddp_param_gather_after_optimizer=-1,
+            optimizer_head_first=0,
             overlap_param_gather=True,
         )
         ctx = SimpleNamespace(extra={"module_config": SimpleNamespace(params=args)})

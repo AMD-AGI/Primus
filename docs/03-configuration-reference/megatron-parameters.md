@@ -692,6 +692,7 @@ models:
 | `ddp_head_bucket_size` | `0` | *Primus:* > 0 cuts the first-forward parameters into DDP buckets of this many elements, then ×`ddp_head_bucket_ramp` each, up to the bucket size; the remainder bucket lands at the tail. Changes the bucket layout: with the per-bucket distributed-optimizer checkpoint format (default), resume only with the same values, or save with `dist_ckpt_optim_fully_reshardable: true`. |
 | `ddp_head_bucket_ramp` | `1.4` | *Primus:* growth factor of the head-bucket ramp (>= 1). |
 | `ddp_param_gather_after_optimizer` | `0` | *Primus:* with `overlap_param_gather`, dispatch the param all-gathers of the first N bucket groups (forward order, -1 = all) at the end of the optimizer step. |
+| `optimizer_head_first` | `0` | *Primus:* with `ddp_param_gather_after_optimizer`, step the first N bucket groups' params first and dispatch their gathers before stepping the rest, so they run under the rest of the step. Helps when the first forward's parameter all-gathers are exposed right after the optimizer step; where they are already hidden it can cost a little (the optimizer kernels run in two passes). Needs `ddp_param_gather_after_optimizer` -1 or >= N and the precision-aware optimizer writing the model params (no FP8 / NVFP4 main-param handling), with Transformer Engine FusedAdam or torch Adam / AdamW as the inner optimizer and no `optimizer_cpu_offload`. |
 | `dump_pp_data` | `false` | *Primus:* dump PP tensors for debugging. |
 
 ### 11.5 Muse Spark (`models/megatron/muse_spark/muse_spark_base.yaml`)
