@@ -10,12 +10,15 @@
   _compute_per_buffer_param_layout`` and ``_compute_default_per_buffer_param_layout``): every parameter lands
   in exactly one bucket, the first-forward buckets follow the ramp, the remainder lands at the tail, and
   Megatron's ``compute_full_param_layout`` picks the patched function up (CPU).
+* ``split_optimizer_step`` steps every parameter once and each param group's counter once (CPU), and gives
+  TE's FusedAdam the same result bit for bit as one full step (GPU).
+* ``split_optimizer_step`` carries ``PRIMUS_FUSED_ADAM_CLIP``'s per-step gradient norm into the second
+  sub-step (CPU).
 * With virtual pipeline stages and ``align_param_gather``, the interleaved schedule's ``param_sync_func`` after
   the early dispatch: Megatron's bucket ``start_param_sync`` asserts; the patched one skips the outstanding
   gathers, which the forward pre-hook then waits (CPU, mocked collectives).
 * On one GPU, a DDP model with the distributed (precision-aware) optimizer trains to bitwise identical
-  parameters with the ramp and the after-optimizer gathers on as with both off.
-* Every data-parallel rank dispatches the same after-step gathers (CPU rule; 2-GPU torchrun repro).
+  parameters with the ramp, the after-optimizer gathers and head-first stepping on as with all of them off.
 """
 
 import contextlib
@@ -33,6 +36,7 @@ from primus.backends.megatron.patches.ddp_head_bucket_patches import (
     head_cuts,
     quiet_next_dispatched_warning,
     skip_dispatched_after_step,
+    split_optimizer_step,
 )
 
 # ------------------------------------------------------------------------------------------------------------
@@ -177,17 +181,20 @@ def test_patch_reaches_compute_full_param_layout(monkeypatch):
 @pytest.mark.parametrize(
     "kw, match",
     [
+        (dict(optimizer_head_first=2), "needs ddp_param_gather_after_optimizer"),
         (dict(ddp_param_gather_after_optimizer=-1, overlap_param_gather=False), "overlap_param_gather"),
         (
             dict(ddp_param_gather_after_optimizer=-1, overlap_param_gather_with_optimizer_step=True),
             "use one",
         ),
         (dict(ddp_param_gather_after_optimizer=-1, warmup_train_steps=2), "warmup_train_steps"),
+        (dict(ddp_param_gather_after_optimizer=1, optimizer_head_first=2), "-1 or >= N"),
     ],
 )
 def test_gather_after_optimizer_refuses(kw, match):
     base = dict(
         ddp_param_gather_after_optimizer=0,
+        optimizer_head_first=0,
         overlap_param_gather=True,
         overlap_param_gather_with_optimizer_step=False,
         warmup_train_steps=0,
@@ -196,6 +203,103 @@ def test_gather_after_optimizer_refuses(kw, match):
     ctx = SimpleNamespace(extra={"module_config": SimpleNamespace(params=SimpleNamespace(**base))})
     with pytest.raises(ValueError, match=match):
         P._gather_after_optimizer_enabled(ctx)
+
+
+# ------------------------------------------------------------------------------------------------------------
+# Head-first optimizer step
+# ------------------------------------------------------------------------------------------------------------
+
+
+class _GroupStepOpt:
+    """TE FusedAdam bookkeeping: per-group ``step`` advanced on non-empty groups, params updated in place."""
+
+    def __init__(self, groups):
+        self.param_groups = groups
+        self.calls = []
+
+    def step(self):
+        stepped = []
+        for pg in self.param_groups:
+            if not pg["params"]:
+                continue
+            pg["step"] = pg.get("step", 0) + 1
+            for p in pg["params"]:
+                p.add_(1.0)  # one "update" per param and call
+            stepped.append([id(p) for p in pg["params"]])
+        self.calls.append(stepped)
+
+
+@pytest.mark.parametrize(
+    ("config", "make_inner", "match"),
+    [
+        (SimpleNamespace(), lambda ps: torch.optim.Adam(ps), None),
+        (SimpleNamespace(optimizer_cpu_offload=False), lambda ps: torch.optim.AdamW(ps), None),
+        (SimpleNamespace(), lambda ps: torch.optim.SGD(ps, lr=0.1), "SGD"),
+        (
+            SimpleNamespace(optimizer_cpu_offload=True),
+            lambda ps: torch.optim.Adam(ps),
+            "optimizer_cpu_offload",
+        ),
+    ],
+    ids=["adam", "adamw", "sgd", "cpu-offload"],
+)
+def test_head_first_refuses_optimizers_it_cannot_split(config, make_inner, match):
+    inner = make_inner([torch.nn.Parameter(torch.zeros(2))])
+    reason = P.head_first_unsupported_reason(config, inner)
+    if match is None:
+        assert reason == ""
+    else:
+        assert match in reason
+
+
+def test_split_optimizer_step_steps_head_first_once_each():
+    a, b, c, d = (torch.zeros(2) for _ in range(4))
+    groups = [{"params": [a, b], "step": 5}, {"params": [c]}, {"params": [d], "step": 2}, {"params": []}]
+    opt = _GroupStepOpt(groups)
+    order = []
+    split_optimizer_step(opt, opt.step, {id(a), id(d)}, lambda: order.append(len(opt.calls)))
+    assert order == [1]  # between() ran after the head step, before the rest
+    assert opt.calls[0] == [[id(a)], [id(d)]] and opt.calls[1] == [[id(b)], [id(c)]]
+    assert all(torch.equal(p, torch.ones(2)) for p in (a, b, c, d))  # every param updated exactly once
+    assert [pg["params"] for pg in groups] == [[a, b], [c], [d], []]  # groups restored
+    assert [pg.get("step") for pg in groups] == [6, 1, 3, None]  # one full step's worth of counter
+
+
+class _FusedClipOpt(_GroupStepOpt):
+    """As TE FusedAdam under PRIMUS_FUSED_ADAM_CLIP: the device grad norm is set before ``step``, required by
+    it and cleared in its ``finally`` (te_patches/fused_adam_clip_patches.py)."""
+
+    def __init__(self, groups):
+        super().__init__(groups)
+        self._primus_clip_norm, self._primus_clip_max_norm = None, 1.0
+        self.norms = []
+
+    def step(self):
+        try:
+            if self._primus_clip_norm is None:
+                raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP did not receive a device gradient norm")
+            self.norms.append((self._primus_clip_norm, self._primus_clip_max_norm))
+            super().step()
+        finally:
+            self._primus_clip_norm, self._primus_clip_max_norm = None, 1.0
+
+
+def test_split_optimizer_step_carries_the_fused_clip_norm():
+    a, b = torch.zeros(2), torch.zeros(2)
+    norm = torch.tensor([3.0])
+    opt = _FusedClipOpt([{"params": [a, b]}])
+    opt._primus_clip_norm, opt._primus_clip_max_norm = norm, 0.5
+    split_optimizer_step(opt, opt.step, {id(a)}, lambda: None)
+    assert len(opt.norms) == 2 and all(n is norm and m == 0.5 for n, m in opt.norms)
+    assert opt._primus_clip_norm is None  # cleared after the step, as one full step leaves it
+    assert torch.equal(a, torch.ones(2)) and torch.equal(b, torch.ones(2))
+
+    # Without the carry, the second sub-step has no norm (what the head-first step did before).
+    opt = _FusedClipOpt([{"params": [a, b]}])
+    opt._primus_clip_norm = norm
+    opt.step()
+    with pytest.raises(RuntimeError, match="did not receive a device gradient norm"):
+        opt.step()
 
 
 # ------------------------------------------------------------------------------------------------------------
@@ -354,6 +458,35 @@ def test_next_dispatched_warning_scoped_to_early_groups(monkeypatch):
         first.finish_param_sync()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_split_step_te_fused_adam_bitwise():
+    fused_adam = pytest.importorskip("transformer_engine.pytorch.optimizers.fused_adam")
+
+    def make():
+        g = torch.Generator(device="cuda").manual_seed(0)
+        ps = [torch.nn.Parameter(torch.randn(257, device="cuda", generator=g)) for _ in range(6)]
+        for p in ps:
+            p.grad = torch.randn(p.shape, device="cuda", generator=g)
+        opt = fused_adam.FusedAdam(
+            [{"params": ps[:4], "weight_decay": 0.1}, {"params": ps[4:], "weight_decay": 0.0}], lr=1e-2
+        )
+        return ps, opt
+
+    ref_ps, ref_opt = make()
+    got_ps, got_opt = make()
+    head = {id(got_ps[0]), id(got_ps[1]), id(got_ps[5])}
+    for _ in range(3):
+        ref_opt.step()
+        split_optimizer_step(got_opt, got_opt.step, head, lambda: None)
+    for r, g in zip(ref_ps, got_ps):
+        assert torch.equal(r, g)
+        for k in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(ref_opt.state[r][k], got_opt.state[g][k])
+    assert (
+        [pg["step"] for pg in got_opt.param_groups] == [pg["step"] for pg in ref_opt.param_groups] == [3, 3]
+    )
+
+
 # ------------------------------------------------------------------------------------------------------------
 # Real DDP + distributed optimizer (1 GPU): bitwise identical training
 # ------------------------------------------------------------------------------------------------------------
@@ -386,6 +519,7 @@ def _train(monkeypatch, on, steps=4):
             ddp_head_bucket_size=500,
             ddp_head_bucket_ramp=2.0,
             ddp_param_gather_after_optimizer=-1,
+            optimizer_head_first=2,
             overlap_param_gather=True,
         )
         ctx = SimpleNamespace(extra={"module_config": SimpleNamespace(params=args)})
@@ -452,7 +586,7 @@ def test_ddp_distopt_training_bitwise(monkeypatch, init_parallel_state):
     # has a bucket of its own and the remainder moves to the tail.
     assert len(got_buckets) > len(ref_buckets) and sum(got_buckets) == sum(ref_buckets) == 8 * 1056
     assert got_buckets[-1] == 1056 and ref_buckets[-1] != 1056
-    assert dispatched and all(n > 0 for n in dispatched)  # the after-step dispatches ran
+    assert dispatched and all(n > 0 for n in dispatched)  # head-first and after-step dispatches ran
     for r, g_ in zip(ref, got):
         assert torch.equal(r, g_)
 
