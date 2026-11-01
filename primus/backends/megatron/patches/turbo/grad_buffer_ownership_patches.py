@@ -9,7 +9,9 @@
 Megatron zeroes the whole ``_ParamAndGradBuffer.grad_data`` every iteration so
 that the beta=1 gradient accumulation each producer performs starts from zero.
 Turbo's MXFP4 expert wgrad no longer accumulates on the step's first write: it
-runs its epilogue at beta=0 and replaces the whole ``main_grad`` view. Zeroing
+runs its epilogue at beta=0 and replaces the whole ``main_grad`` view. So do the
+MXFP6 local-spec linears (``primus_turbo_mxfp6_local``) with
+``mxfp6_fused_wgrad_accum``. Zeroing
 those slices first is then pure bandwidth. On GPT-OSS 20B the expert weights are
 93% of a 20,488,420,224-element buffer, so almost all of the clear is dead work.
 
@@ -154,12 +156,14 @@ def _writes_per_step(args) -> int:
 
 
 # A claim is recorded by a wgrad fused into ``main_grad`` (with the framework's switch, or with
-# the ones Primus-Turbo's grouped (expert) and quantized dense GEMMs follow) or by the first pass
-# of the grouped hook accumulate.
+# the ones Primus-Turbo's grouped (expert) and quantized dense GEMMs follow, or with the MXFP6
+# local-spec linears' ``mxfp6_fused_wgrad_accum``) or by the first pass of the grouped hook
+# accumulate.
 _WGRAD_ACCUM_FUSION_SWITCHES = (
     "gradient_accumulation_fusion",
     "turbo_grouped_gemm_wgrad_accum_fusion",
     "turbo_gemm_wgrad_accum_fusion",
+    "mxfp6_fused_wgrad_accum",
 )
 
 
