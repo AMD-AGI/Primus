@@ -39,6 +39,10 @@ class BaseDiffusionConfig(TransformerConfig):
         mxfp6_fused_wgrad_accum: MXFP6 linears write their weight gradient into main_grad
             (default: False)
         mxfp6_fused_mlp: MXFP6 MLPs fold the bias + GELU into the packer (default: False)
+        mxfp6_bwd_fp4_dgrad / mxfp6_bwd_fp4_wgrad: MXFP6 linears run dgrad / wgrad in MXFP4
+            (default: False)
+        mxfp6_fwd_fp4_joint_mlp / _parts / mxfp6_fwd_fp4_joint_txt_proj: Flux joint blocks'
+            linears that run the MXFP4 forward (default: off / 'all' / off)
         sensitive_layers_enabled: Enable sensitive layer configuration (default: False)
         sensitive_layers_start: Number of sensitive layers at start (default: 0)
         sensitive_layers_end: Number of sensitive layers at end (default: 0)
@@ -101,6 +105,18 @@ class BaseDiffusionConfig(TransformerConfig):
     # activation applied inside the MXFP6 packer. Raises at build time if an MLP cannot be
     # fused (activation other than tanh GELU, gated linear unit, ...).
     mxfp6_fused_mlp: bool = False
+
+    # Per-direction precision of the MXFP6 linears (the keys of the MXFP6 / MXFP4 Flux recipe: MXFP6
+    # forward, MXFP4 backward). The backward GEMMs in MXFP4 (A4W4), every operand rounded to nearest,
+    # from MXFP4 directions of the same packs.
+    mxfp6_bwd_fp4_dgrad: bool = False
+    mxfp6_bwd_fp4_wgrad: bool = False
+    # The forward in MXFP4 for the Flux joint blocks' stream MLP GEMMs named by _parts ("all" or a comma
+    # list of img_fc1, img_fc2, txt_fc1, txt_fc2) and for the text stream's attention out-projection,
+    # until mxfp6_fwd_fp4_heal_iter (a training argument, see mxfp6_fwd_fp4_heal_patches).
+    mxfp6_fwd_fp4_joint_mlp: bool = False
+    mxfp6_fwd_fp4_joint_mlp_parts: str = "all"
+    mxfp6_fwd_fp4_joint_txt_proj: bool = False
 
     # Sensitive layer configuration (clean naming, maps to Megatron internals)
     sensitive_layers_enabled: bool = False
@@ -191,10 +207,23 @@ class BaseDiffusionConfig(TransformerConfig):
     def _validate_fp6(self):
         """Cross-checks for the Primus-owned MXFP6 fields (before the deferred FP8 settings)."""
         if self.fp6 is None:
-            for key in ("mxfp6_fused_wgrad_accum", "mxfp6_fused_mlp"):
+            for key in (
+                "mxfp6_fused_wgrad_accum",
+                "mxfp6_fused_mlp",
+                "mxfp6_bwd_fp4_dgrad",
+                "mxfp6_bwd_fp4_wgrad",
+                "mxfp6_fwd_fp4_joint_mlp",
+                "mxfp6_fwd_fp4_joint_txt_proj",
+            ):
                 if getattr(self, key):
                     raise ValueError(f"{key}=True needs fp6='mxfp6'.")
             return
+        if self.mxfp6_fwd_fp4_joint_mlp:
+            from primus.backends.megatron.core.extensions.mxfp6_precision import (
+                joint_mlp_parts,
+            )
+
+            joint_mlp_parts(self.mxfp6_fwd_fp4_joint_mlp_parts)  # raises on an unknown part
         if self.fp6 != "mxfp6":
             raise ValueError(f"fp6 must be None or 'mxfp6', got {self.fp6!r}.")
         if self.fp4 is not None:

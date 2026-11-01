@@ -199,3 +199,12 @@ weight_deosc_log_freq: 0
 weight_deosc_fusion: false
 weight_deosc_direct_qdq: false
 weight_deosc_state_slabs: true
+
+# ===== MXFP6 local spec: forward healing (Flux) =====
+# From this iteration on, the forwards that mxfp6_fwd_fp4_joint_mlp / mxfp6_fwd_fp4_joint_txt_proj
+# run in MXFP4 go back to MXFP6 (patches/mxfp6_fwd_fp4_heal_patches.py). 0 = never.
+mxfp6_fwd_fp4_heal_iter: 0
+# transformer layers switched per iteration from mxfp6_fwd_fp4_heal_iter on; 0 = all at once
+mxfp6_fwd_fp4_heal_layers_per_iter: 0
+# order of a gradual switch: deep_to_shallow | shallow_to_deep
+mxfp6_fwd_fp4_heal_order: deep_to_shallow

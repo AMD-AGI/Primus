@@ -539,6 +539,11 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "fp6": getattr(params, "fp6", None),
                 "mxfp6_fused_wgrad_accum": getattr(params, "mxfp6_fused_wgrad_accum", False),
                 "mxfp6_fused_mlp": getattr(params, "mxfp6_fused_mlp", False),
+                "mxfp6_bwd_fp4_dgrad": getattr(params, "mxfp6_bwd_fp4_dgrad", False),
+                "mxfp6_bwd_fp4_wgrad": getattr(params, "mxfp6_bwd_fp4_wgrad", False),
+                "mxfp6_fwd_fp4_joint_mlp": getattr(params, "mxfp6_fwd_fp4_joint_mlp", False),
+                "mxfp6_fwd_fp4_joint_mlp_parts": getattr(params, "mxfp6_fwd_fp4_joint_mlp_parts", "all"),
+                "mxfp6_fwd_fp4_joint_txt_proj": getattr(params, "mxfp6_fwd_fp4_joint_txt_proj", False),
             }
         )
 
@@ -740,6 +745,11 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "fp6",
                 "mxfp6_fused_wgrad_accum",
                 "mxfp6_fused_mlp",
+                "mxfp6_bwd_fp4_dgrad",
+                "mxfp6_bwd_fp4_wgrad",
+                "mxfp6_fwd_fp4_joint_mlp",
+                "mxfp6_fwd_fp4_joint_mlp_parts",
+                "mxfp6_fwd_fp4_joint_txt_proj",
                 "sensitive_layers_enabled",
                 "sensitive_layers_start",
                 "sensitive_layers_end",

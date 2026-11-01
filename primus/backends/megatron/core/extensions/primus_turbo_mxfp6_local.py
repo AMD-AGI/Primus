@@ -33,7 +33,7 @@ where FlyDSL's epilogue rounds once.
 Compared with the MXFP4 sibling (``primus_turbo_mxfp4_local``) there is no configuration
 surface to thread through: the 32-point Hadamard rotation is part of the packer, scales
 are per 1x32 block along the contraction axis, and the GEMM layout is planned per shape,
-so the Functions take only the tensors and three primitives (the layout policy a string).
+so the Functions take only the tensors and three primitives.
 
 What the layers add over calling ``primus_turbo.pytorch.ops.gemm_fp6``:
 
@@ -62,6 +62,20 @@ What the layers add over calling ``primus_turbo.pytorch.ops.gemm_fp6``:
   cleared; the ownership patch also discards every record when a step has more than one
   microbatch.
 
+**Per-direction precision** (opt-in). ``mxfp6_bwd_fp4_dgrad`` / ``mxfp6_bwd_fp4_wgrad`` run a
+linear's dgrad / wgrad in MXFP4 (A4W4): the packers that write the MXFP6 forward operands write
+the backward's directions as MXFP4 (``"fp4_a"`` / ``"fp4_b"``: tilescale MXFP4 with the 32-point
+Hadamard along the contraction axis) from the same read, the gradient is packed MXFP4 both ways,
+and the GEMM runs on Turbo's ``gemm_fp6_impl(layout="fp4")``. A linear can also run its forward in
+MXFP4: the Flux joint blocks mark the linears that ``mxfp6_fwd_fp4_joint_mlp`` (``_parts``) and
+``mxfp6_fwd_fp4_joint_txt_proj`` name (``diffusion/flux/mxfp6_fusions.mark_joint_fp4_forwards``),
+until ``mxfp6_fwd_fp4_heal_iter`` switches them back to MXFP6 (``mxfp6_fwd_fp4_heal_patches``).
+A linear carries its forward choice on the module (``_mxfp6_fwd_fp4``, ``_mxfp6_fwd_fp4_healed``),
+read in the forward, so a compiled block guards it; the backward's formats are fixed by the
+forward that packed for it. These are the keys and numerics of the MXFP6 / MXFP4 Flux recipe
+(MXFP6 forward, MXFP4 dgrad and wgrad rounded to nearest, the joint blocks' text stream forward in
+MXFP4 until a heal step): MXFP4 GEMMs bit for bit as its A4W4 ones on the same packs.
+
 Shape contract: M, N and K of every linear must be multiples of 256 (each is an output
 dimension of one of the three GEMMs). N and K are checked when the layer is built, M by
 Turbo at the first forward.
@@ -74,6 +88,7 @@ Requires tensor_model_parallel_size=1 and sequence_parallel=False, as the MXFP4 
 """
 
 import functools
+import warnings
 
 import torch
 import torch.nn.functional as F
@@ -107,6 +122,11 @@ except ImportError as exc:  # an older Primus-Turbo: the module imports, buildin
     MXFP6Prologue = check_mxfp6_support = None
     quantize_mxfp6_dual = quantize_mxfp6_fused_dual = quantize_mxfp6_row = None
 
+try:  # a Primus-Turbo with MXFP4 directions in the MXFP6 packers (per-direction precision)
+    from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import mxfp6_fp4_gemm_supported
+except ImportError:  # an older one: the mxfp6_*fp4* keys are rejected when a layer is built
+    mxfp6_fp4_gemm_supported = None
+
 _GRAN_VALUE = ScalingGranularity.MX_BLOCKWISE.value
 
 # Every M, N and K of an MXFP6 linear must be a multiple of this.
@@ -117,9 +137,17 @@ WGRAD_RETURN = 0
 WGRAD_ACCUMULATE = 1
 WGRAD_OVERWRITE = 2
 
-# GEMM layouts (``gemm_fp6_impl(layout=...)``): AITER's A6W6 blob or Turbo's tilescale layout.
+# GEMM layouts (``gemm_fp6_impl(layout=...)``): AITER's A6W6 blob, Turbo's tilescale kernels, or
+# MXFP4 (A4W4) on MXFP4 directions of the same packers.
 AITER = "aiter"
 TILESCALE = "tilescale"
+FP4 = "fp4"
+
+# A linear's per-GEMM precision, as bits of one int (plain, so it traces): which of its GEMMs run
+# MXFP4. A fused MLP carries fc1's in bits 0-2 and fc2's in bits 3-5 (``_mlp_precision``).
+FWD_FP4 = 1
+DGRAD_FP4 = 2
+WGRAD_FP4 = 4
 
 
 # ---------------------------------------------------------------------------
@@ -241,35 +269,71 @@ def _operand_layout() -> str:
     return mxfp6_operand_layout(Float6QuantConfig())
 
 
-def _gemm_layout(operand_layout: str, m: int, n: int, k: int, bias: bool = False) -> str:
-    """Layout of the GEMM ``out[m, n] = A[m, k] @ B[n, k]^T``: Turbo's plan (``mxfp6_gemm_layout``).
+def _gemm_layout(
+    operand_layout: str,
+    m: int,
+    n: int,
+    k: int,
+    bias: bool = False,
+    fp4: bool = False,
+    direction: str = "GEMM",
+) -> str:
+    """Layout of the GEMM ``out[m, n] = A[m, k] @ B[n, k]^T``: MXFP4 when asked for (``fp4``) and
+    served, else Turbo's plan for MXFP6 (``mxfp6_gemm_layout``).
 
     Plain arithmetic on the shape (no device query), so it traces inside compiled regions.
     """
+    if fp4:
+        if mxfp6_fp4_gemm_supported(m, n, k):
+            return FP4
+        _warn_fp4_unserved(direction, m, n, k)
     return mxfp6_gemm_layout(m, n, k, bias=bias, operand_layout=operand_layout)
+
+
+_FP4_UNSERVED = set()  # (direction, m, n, k) already reported
+
+
+def _warn_fp4_unserved(direction: str, m: int, n: int, k: int) -> None:
+    """Warn once per (direction, shape) that a GEMM asked for in MXFP4 runs MXFP6: Turbo does not serve the shape.
+
+    Not while torch.compile traces (a warning there would break the graph); an eager forward of the same
+    shapes reports it.
+    """
+    if torch.compiler.is_compiling() or (direction, m, n, k) in _FP4_UNSERVED:
+        return
+    _FP4_UNSERVED.add((direction, m, n, k))
+    warnings.warn(
+        f"MXFP6 linear: the {direction} GEMM out[{m}, {n}] (K={k}) was asked for in MXFP4, but Primus-Turbo "
+        "does not serve that shape in MXFP4; it runs MXFP6.",
+        stacklevel=3,
+    )
 
 
 _role = mxfp6_pack_role  # the pack layout of a GEMM's A (True) or B (False) operand in its layout
 
 
-def _linear_layouts(operand_layout: str, m: int, n: int, k: int, bias: bool):
+def _linear_layouts(operand_layout: str, m: int, n: int, k: int, bias: bool, precision: int = 0):
     """``(forward, dgrad, wgrad)`` layouts of ``Y[M, N] = X[M, K] @ W[N, K]^T (+ b)``.
 
     forward ``[M, N] = X_row @ W_row^T`` (with the bias), dgrad ``[M, K] = G_row @ W_col^T``,
-    wgrad ``[N, K] = G_col @ X_col^T``.
+    wgrad ``[N, K] = G_col @ X_col^T``. ``precision``: the ``*_FP4`` bits of the GEMMs that run
+    MXFP4.
     """
     return (
-        _gemm_layout(operand_layout, m, n, k, bias),
-        _gemm_layout(operand_layout, m, k, n),
-        _gemm_layout(operand_layout, n, k, m),
+        _gemm_layout(operand_layout, m, n, k, bias, bool(precision & FWD_FP4), "forward"),
+        _gemm_layout(operand_layout, m, k, n, False, bool(precision & DGRAD_FP4), "dgrad"),
+        _gemm_layout(operand_layout, n, k, m, False, bool(precision & WGRAD_FP4), "wgrad"),
     )
 
 
-def _mlp_layouts(operand_layout: str, m: int, k: int, f: int, h: int):
+def _mlp_layouts(operand_layout: str, m: int, k: int, f: int, h: int, precision: int = 0):
     """``(fc1, fc2)`` layouts of the fused MLP ``[M, K] -> [M, F] -> [M, H]``, each as
     ``_linear_layouts``; neither forward GEMM carries a bias (fc1's is in the GELU prologue,
-    fc2's goes back to the caller)."""
-    return _linear_layouts(operand_layout, m, f, k, False), _linear_layouts(operand_layout, m, h, f, False)
+    fc2's goes back to the caller). ``precision``: fc1's bits, then fc2's shifted by 3."""
+    return (
+        _linear_layouts(operand_layout, m, f, k, False, precision & 7),
+        _linear_layouts(operand_layout, m, h, f, False, (precision >> 3) & 7),
+    )
 
 
 def _pack(x: torch.Tensor, grad_enabled: bool, row_layout: str = AITER, col_layout: str = AITER):
@@ -325,16 +389,17 @@ class MXFP6LinearFunction(torch.autograd.Function):
     Args (forward): input ``[..., K]``, weight ``[N, K]``, bias ``[N]`` or None,
     ``wgrad_mode`` (``WGRAD_*``), ``grad_enabled`` (sampled by the caller: inside
     ``forward`` grad mode is always off), ``operand_layout`` (``_operand_layout``: the policy
-    Turbo's plan follows per GEMM).
+    Turbo's plan follows per GEMM), ``precision`` (``*_FP4`` bits: the GEMMs that run
+    MXFP4, ``_precision``).
     """
 
     @staticmethod
-    def forward(input, weight, bias, wgrad_mode, grad_enabled, operand_layout):
+    def forward(input, weight, bias, wgrad_mode, grad_enabled, operand_layout, precision=0):
         out_dtype = input.dtype
         input_2d = input.reshape(-1, input.shape[-1])
         m, k = input_2d.shape
         n = weight.shape[0]
-        fwd, dgrad, wgrad = _linear_layouts(operand_layout, m, n, k, bias is not None)
+        fwd, dgrad, wgrad = _linear_layouts(operand_layout, m, n, k, bias is not None, precision)
 
         a_row, a_row_s, a_col, a_col_s = _pack(input_2d, grad_enabled, _role(fwd, True), _role(wgrad, False))
         b_row, b_row_s, b_col, b_col_s = _pack(weight, grad_enabled, _role(fwd, False), _role(dgrad, False))
@@ -346,7 +411,9 @@ class MXFP6LinearFunction(torch.autograd.Function):
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        input, weight, bias, wgrad_mode, grad_enabled, operand_layout = inputs
+        input, weight, bias, wgrad_mode, grad_enabled, operand_layout, *rest = inputs
+        precision = rest[0] if rest else 0
+        ctx.n_inputs = len(inputs)  # ``precision`` may be left to its default
         if not grad_enabled:
             return
         _, a_col, a_col_s, b_col, b_col_s = output
@@ -358,7 +425,7 @@ class MXFP6LinearFunction(torch.autograd.Function):
         # The blobs carry no shape.
         ctx.mnk = (input.numel() // input.shape[-1], weight.shape[0], input.shape[-1])
         # The backward's GEMM layouts, as the forward packed the saved columns for them.
-        ctx.layouts = _linear_layouts(operand_layout, *ctx.mnk, bias is not None)
+        ctx.layouts = _linear_layouts(operand_layout, *ctx.mnk, bias is not None, precision)
         # The weight rides along only when the backward writes its main_grad.
         extra = (weight,) if wgrad_mode != WGRAD_RETURN else ()
         ctx.save_for_backward(a_col, a_col_s, b_col, b_col_s, *extra)
@@ -390,7 +457,7 @@ class MXFP6LinearFunction(torch.autograd.Function):
             ctx.wgrad_mode, weight, g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, wgrad
         )
         grad_bias = bias_sum.to(ctx.bias_dtype) if want_bias_grad else None
-        return grad_input, grad_weight, grad_bias, None, None, None
+        return (grad_input, grad_weight, grad_bias) + (None,) * (ctx.n_inputs - 3)
 
 
 def _check_alignment(name: str, **dims) -> None:
@@ -432,12 +499,42 @@ def _init_mxfp6_linear(module) -> None:
     module._mxfp6_overwrite_allowed = not _uses_cuda_graphs(config)
     _publish_turbo_gemm_backend()
     module._mxfp6_operand_layout = _operand_layout()
+    module._mxfp6_bwd_precision = _backward_precision(config, name)
+    # The forward in MXFP4 (mark_joint_fp4_forwards sets it on the linears the mxfp6_fwd_fp4_* keys
+    # name) until the heal switch (mxfp6_fwd_fp4_heal_patches) sets _mxfp6_fwd_fp4_healed.
+    module._mxfp6_fwd_fp4 = False
+    module._mxfp6_fwd_fp4_healed = False
+
+
+def _backward_precision(config, name: str = "MXFP6 linear") -> int:
+    """The ``DGRAD_FP4`` / ``WGRAD_FP4`` bits of ``mxfp6_bwd_fp4_dgrad`` / ``mxfp6_bwd_fp4_wgrad``."""
+    bits = (DGRAD_FP4 if getattr(config, "mxfp6_bwd_fp4_dgrad", False) else 0) | (
+        WGRAD_FP4 if getattr(config, "mxfp6_bwd_fp4_wgrad", False) else 0
+    )
+    if bits:
+        _require_fp4_turbo(name)
+    return bits
+
+
+def _require_fp4_turbo(name: str) -> None:
+    if mxfp6_fp4_gemm_supported is None:
+        raise RuntimeError(
+            f"{name}: an mxfp6_*fp4* key is set, but this Primus-Turbo has no MXFP4 directions in its MXFP6 "
+            "packers (gemm_fp6_impl(layout='fp4'))."
+        )
+
+
+def _precision(module) -> int:
+    """The ``*_FP4`` bits of a linear's GEMMs for this forward. Read in the forward, so a compiled
+    block guards the module's flags and recompiles when the heal switch flips them."""
+    fwd = module._mxfp6_fwd_fp4 and not module._mxfp6_fwd_fp4_healed
+    return module._mxfp6_bwd_precision | (FWD_FP4 if fwd else 0)
 
 
 def _mxfp6_linear_forward(module, input, weight, bias):
     mode = _select_wgrad_mode(module._mxfp6_fuse_wgrad, module._mxfp6_overwrite_allowed, weight)
     return MXFP6LinearFunction.apply(
-        input, weight, bias, mode, torch.is_grad_enabled(), module._mxfp6_operand_layout
+        input, weight, bias, mode, torch.is_grad_enabled(), module._mxfp6_operand_layout, _precision(module)
     )[0]
 
 
@@ -488,16 +585,17 @@ class MXFP6MLPFunction(torch.autograd.Function):
 
     ``operand_layout``: as for ``MXFP6LinearFunction``, per GEMM (``_mlp_layouts``); the fused
     packer writes the activation and fc1's gradient in the layouts their GEMMs read.
+    ``precision``: the ``*_FP4`` bits of fc1, and of fc2 shifted by 3 (``_mlp_precision``).
     """
 
     @staticmethod
-    def forward(hidden_states, w1, b1, w2, w1_mode, w2_mode, grad_enabled, operand_layout):
+    def forward(hidden_states, w1, b1, w2, w1_mode, w2_mode, grad_enabled, operand_layout, precision=0):
         out_dtype = hidden_states.dtype
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         m, k = x.shape
         f = w1.shape[0]
         h = w2.shape[0]
-        fc1, fc2 = _mlp_layouts(operand_layout, m, k, f, h)
+        fc1, fc2 = _mlp_layouts(operand_layout, m, k, f, h, precision)
 
         x_row, x_row_s, x_col, x_col_s = _pack(x, grad_enabled, _role(fc1[0], True), _role(fc1[2], False))
         w1_row, w1_row_s, w1_col, w1_col_s = _pack(
@@ -526,7 +624,9 @@ class MXFP6MLPFunction(torch.autograd.Function):
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        hidden_states, w1, b1, w2, w1_mode, w2_mode, grad_enabled, operand_layout = inputs
+        hidden_states, w1, b1, w2, w1_mode, w2_mode, grad_enabled, operand_layout, *rest = inputs
+        precision = rest[0] if rest else 0
+        ctx.n_inputs = len(inputs)  # ``precision`` may be left to its default
         if not grad_enabled:
             return
         _, y1, *blobs = output
@@ -541,7 +641,7 @@ class MXFP6MLPFunction(torch.autograd.Function):
             w1.shape[0],
             w2.shape[0],
         )
-        ctx.layouts = _mlp_layouts(operand_layout, *ctx.mkfh)
+        ctx.layouts = _mlp_layouts(operand_layout, *ctx.mkfh, precision)
         weights = tuple(w for w, mode in ((w1, w1_mode), (w2, w2_mode)) if mode != WGRAD_RETURN)
         # b1 is needed to recompute the pre-activation for the GELU derivative.
         ctx.has_b1 = b1 is not None
@@ -590,7 +690,7 @@ class MXFP6MLPFunction(torch.autograd.Function):
         grad_x = grad_x.reshape(ctx.orig_shape)
         grad_w1 = _wgrad(w1_mode, w1, g1_col, g1_col_s, x_col, x_col_s, f, k, m, out_dtype, fc1_wgrad)
         grad_b1 = b1_sum.sum(0).to(ctx.b1_dtype) if want_b1_grad else None
-        return grad_x, grad_w1, grad_b1, grad_w2, None, None, None, None
+        return (grad_x, grad_w1, grad_b1, grad_w2) + (None,) * (ctx.n_inputs - 4)
 
 
 def _is_tanh_gelu(fn) -> bool:
@@ -659,5 +759,11 @@ class MXFP6FusedMLP(MLP):
             w2_mode,
             torch.is_grad_enabled(),
             fc1._mxfp6_operand_layout,
+            _mlp_precision(fc1, fc2),
         )[0]
         return output, fc2.bias
+
+
+def _mlp_precision(fc1, fc2) -> int:
+    """``MXFP6MLPFunction``'s ``precision``: fc1's ``_precision`` bits, fc2's above them."""
+    return _precision(fc1) | (_precision(fc2) << 3)
