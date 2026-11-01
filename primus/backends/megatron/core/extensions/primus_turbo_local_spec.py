@@ -349,6 +349,44 @@ class PrimusTurboMXFP4LocalSpecProvider(LocalSpecProvider):
         return PrimusTurboLocalAttention
 
 
+class PrimusTurboMXFP6LocalSpecProvider(LocalSpecProvider):
+    """
+    Compile-friendly MXFP6 (E2M3) spec: Primus Turbo attention + MXFP6 linear layers.
+    NO TransformerEngine. Requires tensor_model_parallel_size=1 and every linear's M, N
+    and K a multiple of 256.
+
+    ``fused_mlp=True`` (``mxfp6_fused_mlp``) builds MLPs as ``MXFP6FusedMLP``, which folds
+    the bias + GELU(tanh) into the MXFP6 packer; see ``primus_turbo_mxfp6_local``.
+    """
+
+    def __init__(self, fused_mlp: bool = False):
+        super().__init__()
+        self.fused_mlp = fused_mlp
+
+    def column_parallel_linear(self) -> type:
+        from .primus_turbo_mxfp6_local import MXFP6ColumnParallelLinear
+
+        return MXFP6ColumnParallelLinear
+
+    def row_parallel_linear(self) -> type:
+        from .primus_turbo_mxfp6_local import MXFP6RowParallelLinear
+
+        return MXFP6RowParallelLinear
+
+    def core_attention(self) -> type:
+        return PrimusTurboLocalAttention
+
+    def mlp(self) -> type:
+        """The MLP module class for this provider's layers."""
+        if not self.fused_mlp:
+            from megatron.core.transformer.mlp import MLP
+
+            return MLP
+        from .primus_turbo_mxfp6_local import MXFP6FusedMLP
+
+        return MXFP6FusedMLP
+
+
 class PrimusTurboFloat8LocalSpecProvider(LocalSpecProvider):
     """
     Compile-friendly FP8 spec: Primus Turbo attention + FP8 linear layers.

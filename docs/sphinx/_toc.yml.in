@@ -132,6 +132,8 @@ subtrees:
                 title: FP8 training
               - file: 04-technical-guides/diffusion-models/mxfp4_training.md
                 title: MXFP4 training
+              - file: 04-technical-guides/diffusion-models/mxfp6_training.md
+                title: MXFP6 training
               - file: 04-technical-guides/diffusion-models/data_preprocessing.md
                 title: Data preprocessing
               - file: 04-technical-guides/diffusion-models/energon_integration.md

@@ -533,6 +533,15 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             }
         )
 
+        # MXFP6 (E2M3) local-spec linears; validated in BaseDiffusionConfig.
+        config_params.update(
+            {
+                "fp6": getattr(params, "fp6", None),
+                "mxfp6_fused_wgrad_accum": getattr(params, "mxfp6_fused_wgrad_accum", False),
+                "mxfp6_fused_mlp": getattr(params, "mxfp6_fused_mlp", False),
+            }
+        )
+
         # Sensitive layer configuration
         config_params.update(
             {
@@ -728,6 +737,9 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "fp4_recipe",
                 "mxfp4_backward_precision",
                 "mxfp4_gradient_stochastic_rounding",
+                "fp6",
+                "mxfp6_fused_wgrad_accum",
+                "mxfp6_fused_mlp",
                 "sensitive_layers_enabled",
                 "sensitive_layers_start",
                 "sensitive_layers_end",

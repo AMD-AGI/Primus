@@ -82,6 +82,33 @@ try:
 except ImportError:
     PrimusTurboMXFP4LocalSpecProvider = None
 
+# MXFP6 likewise; it also needs a Primus-Turbo with the MXFP6 op layer.
+_MXFP6_IMPORT_ERROR = None
+try:
+    from primus.backends.megatron.core.extensions.primus_turbo_local_spec import (
+        PrimusTurboMXFP6LocalSpecProvider,
+    )
+except ImportError as _err:
+    PrimusTurboMXFP6LocalSpecProvider = None
+    _MXFP6_IMPORT_ERROR = _err
+
+
+def _mlp_spec(backend):
+    """The MLP submodule spec: Megatron's ``MLP``, or the class the backend asks for (``mlp()``).
+
+    ``TransformerLayer`` turns an ``MLP`` ``ModuleSpec`` into the ``as_mlp_submodule`` factory
+    itself, but only for ``MLP`` exactly, so a subclass is handed over as that factory.
+    """
+    submodules = MLPSubmodules(
+        linear_fc1=backend.column_parallel_linear(),
+        linear_fc2=backend.row_parallel_linear(),
+    )
+    mlp = getattr(backend, "mlp", None)
+    module = mlp() if callable(mlp) else MLP
+    if module is MLP:
+        return ModuleSpec(module=MLP, submodules=submodules)
+    return functools.partial(module.as_mlp_submodule, submodules=submodules)
+
 
 class MMDiTLayer(TransformerLayer):
     """
@@ -437,13 +464,7 @@ def get_flux_single_transformer_spec_for_backend(
                     linear_proj=backend.row_parallel_linear(),
                 ),
             ),
-            mlp=ModuleSpec(
-                module=MLP,
-                submodules=MLPSubmodules(
-                    linear_fc1=backend.column_parallel_linear(),
-                    linear_fc2=backend.row_parallel_linear(),
-                ),
-            ),
+            mlp=_mlp_spec(backend),
         ),
     )
 
@@ -480,13 +501,7 @@ def get_flux_double_transformer_spec_for_backend(
                     linear_proj=backend.row_parallel_linear(),
                 ),
             ),
-            mlp=ModuleSpec(
-                module=MLP,
-                submodules=MLPSubmodules(
-                    linear_fc1=backend.column_parallel_linear(),
-                    linear_fc2=backend.row_parallel_linear(),
-                ),
-            ),
+            mlp=_mlp_spec(backend),
         ),
     )
 
@@ -502,7 +517,8 @@ def _sensitive_layer_backend(config) -> Optional[BackendSpecProvider]:
     if config.transformer_impl != "local" or not HAVE_PRIMUS_TURBO_LOCAL:
         return None
     precision = getattr(config, "sensitive_layer_precision", "bf16")
-    if config.fp4 is not None:
+    # MXFP6 runs keep their sensitive layers out of MXFP6 the same way MXFP4 runs do.
+    if config.fp4 is not None or getattr(config, "fp6", None) is not None:
         if precision == "tw_fp8":
             return PrimusTurboFloat8LocalSpecProvider()
         if precision == "bf16":
@@ -561,6 +577,17 @@ def get_flux_layer_spec(
         if config.transformer_impl == "local":
             if config.fp4 is not None and PrimusTurboMXFP4LocalSpecProvider is not None:
                 backend = PrimusTurboMXFP4LocalSpecProvider()
+            elif getattr(config, "fp6", None) is not None:
+                # fp6 is set explicitly, so an unavailable provider is an error rather
+                # than a silent fall-through to another precision.
+                if PrimusTurboMXFP6LocalSpecProvider is None:
+                    raise RuntimeError(
+                        f"config.fp6={config.fp6!r} was requested but PrimusTurboMXFP6LocalSpecProvider "
+                        f"could not be imported ({_MXFP6_IMPORT_ERROR})."
+                    ) from _MXFP6_IMPORT_ERROR
+                backend = PrimusTurboMXFP6LocalSpecProvider(
+                    fused_mlp=getattr(config, "mxfp6_fused_mlp", False)
+                )
             elif (
                 config.fp8 is not None
                 and HAVE_PRIMUS_TURBO_LOCAL

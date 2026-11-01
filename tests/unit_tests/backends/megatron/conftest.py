@@ -86,6 +86,26 @@ def require_bitwise():
     return require
 
 
+def _is_mxfp6_supported():
+    if not torch.cuda.is_available():
+        return False
+    try:
+        from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+            check_mxfp6_support,
+        )
+
+        supported, _ = check_mxfp6_support()
+        return supported
+    except ImportError:
+        return False
+
+
+requires_mxfp6 = pytest.mark.skipif(
+    not _is_mxfp6_supported(),
+    reason="Requires gfx950 (MI355X) and a Primus-Turbo with the MXFP6 op layer",
+)
+
+
 @pytest.fixture(scope="function")
 def init_parallel_state():
     """

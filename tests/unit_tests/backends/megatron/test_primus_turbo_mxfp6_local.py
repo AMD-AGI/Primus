@@ -1,0 +1,952 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""
+Unit tests for the MXFP6 local-spec layers (``primus_turbo_mxfp6_local``).
+
+CPU (no GPU, no MXFP6 kernel needed): the weight-gradient mode rules and their fallbacks,
+the ``main_grad`` ownership bookkeeping against the grad-buffer ownership patch over several
+steps (one and two microbatches, an accumulating neighbour), the fused-MLP eligibility
+rules, the 256-alignment check, config validation, the spec provider and the recipe.
+
+gfx950 (``requires_mxfp6``): bit-identity with Primus-Turbo's ``gemm_fp6`` autograd op,
+accuracy against BF16, bias and bias gradient, the three wgrad modes on real buffers, the
+fused MLP against the unfused one, torch.compile, and the Megatron modules.
+
+Every GEMM shape keeps M, N and K multiples of 256 (MXFP6's training contract).
+"""
+
+import functools
+import os
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+# Imports without Primus-Turbo's MXFP6 op layer too, so the CPU tests run on any Turbo.
+import primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local as mx
+from tests.unit_tests.backends.megatron.conftest import requires_mxfp6
+
+gbo = pytest.importorskip("primus.backends.megatron.patches.turbo.grad_buffer_ownership_patches")
+try:  # Primus-Turbo's grad-buffer ownership log (the ownership bookkeeping tests read it)
+    from primus_turbo.pytorch.core import grad_ownership
+except ImportError:
+    grad_ownership = None
+needs_grad_ownership = pytest.mark.skipif(
+    grad_ownership is None, reason="needs Primus-Turbo's grad_ownership (primus_turbo.pytorch.core)"
+)
+
+M, N, K = 256, 512, 256
+F_HIDDEN = 1024
+
+
+@pytest.fixture(autouse=True)
+def _clean_ownership_state():
+    def reset():
+        gbo._state = {"owned": frozenset(), "seen": set(), "logged": False}
+        gbo._POISON = False
+        if grad_ownership is None:
+            return
+        grad_ownership._written = set()
+        grad_ownership._skipped = set()
+        grad_ownership._previous = frozenset()
+        grad_ownership._ever_recorded = False
+
+    reset()
+    yield
+    reset()
+
+
+def _microbatches(monkeypatch, count):
+    """Pin Megatron's microbatch count as both the layer and the ownership patch read it."""
+    calc = None if count is None else SimpleNamespace(get=lambda: count)
+    monkeypatch.setattr(mx.num_microbatches_calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", calc)
+    monkeypatch.setattr(gbo, "_get_num_microbatches", lambda: count)
+
+
+def _param(shape=(N, K), main_grad_dtype=torch.bfloat16, buffer=None):
+    weight = torch.nn.Parameter(torch.zeros(shape, dtype=torch.bfloat16))
+    if buffer is not None:
+        weight.main_grad = buffer
+    elif main_grad_dtype is not None:
+        weight.main_grad = torch.zeros(shape, dtype=main_grad_dtype)
+    weight.grad_added_to_main_grad = False
+    return weight
+
+
+# ---------------------------------------------------------------------------
+# Weight-gradient mode selection (CPU)
+# ---------------------------------------------------------------------------
+
+
+class TestWgradModeSelection:
+    def test_no_fusion_returns_the_gradient_and_leaves_the_flag(self, monkeypatch):
+        _microbatches(monkeypatch, 1)
+        weight = _param()
+        assert mx._select_wgrad_mode(False, True, weight) == mx.WGRAD_RETURN
+        assert weight.grad_added_to_main_grad is False
+
+    def test_no_grad_forward_returns(self, monkeypatch):
+        _microbatches(monkeypatch, 1)
+        weight = _param()
+        with torch.no_grad():
+            assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_RETURN
+        assert weight.grad_added_to_main_grad is False
+
+    def test_without_main_grad_returns(self, monkeypatch):
+        _microbatches(monkeypatch, 1)
+        weight = _param(main_grad_dtype=None)
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_RETURN
+
+    def test_single_microbatch_first_use_overwrites_and_claims(self, monkeypatch):
+        _microbatches(monkeypatch, 1)
+        weight = _param()
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_OVERWRITE
+        assert weight.grad_added_to_main_grad is True
+
+    def test_multi_microbatch_accumulates_every_microbatch(self, monkeypatch):
+        _microbatches(monkeypatch, 2)
+        weight = _param()
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_ACCUMULATE
+        assert weight.grad_added_to_main_grad is True
+        # The second microbatch sees the claim and still accumulates, without raising.
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_ACCUMULATE
+
+    def test_reads_megatrons_microbatch_calculator(self):
+        """Pins the private name ``_one_microbatch_per_step`` reads on the Megatron pin.
+
+        A rename would leave every weight in accumulate mode (correct, but the overwrite
+        speedup would disappear without an error).
+        """
+        calculators = mx.num_microbatches_calculator
+        assert hasattr(calculators, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR")
+        saved = calculators._GLOBAL_NUM_MICROBATCHES_CALCULATOR
+        try:
+            for global_batch, expected in ((4, True), (8, False)):
+                calculators.unset_num_microbatches_calculator()
+                calculators.init_num_microbatches_calculator(
+                    0, None, global_batch_size=global_batch, micro_batch_size=4, data_parallel_size=1
+                )
+                assert mx._one_microbatch_per_step() is expected
+        finally:
+            calculators._GLOBAL_NUM_MICROBATCHES_CALCULATOR = saved
+
+    def test_uninitialised_calculator_accumulates(self, monkeypatch):
+        _microbatches(monkeypatch, None)
+        assert mx._one_microbatch_per_step() is False
+        assert mx._select_wgrad_mode(True, True, _param()) == mx.WGRAD_ACCUMULATE
+
+    def test_fp32_main_grad_accumulates(self, monkeypatch):
+        _microbatches(monkeypatch, 1)
+        weight = _param(main_grad_dtype=torch.float32)
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_ACCUMULATE
+
+    def test_non_contiguous_main_grad_accumulates(self, monkeypatch):
+        _microbatches(monkeypatch, 1)
+        weight = _param(buffer=torch.zeros(K, N, dtype=torch.bfloat16).t())
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_ACCUMULATE
+
+    def test_overwrite_not_allowed_accumulates_even_when_already_claimed(self, monkeypatch):
+        """CUDA graphs: Megatron leaves the flag set across steps, so it must not raise."""
+        _microbatches(monkeypatch, 1)
+        weight = _param()
+        weight.grad_added_to_main_grad = True
+        assert mx._select_wgrad_mode(True, False, weight) == mx.WGRAD_ACCUMULATE
+
+    def test_second_use_in_a_single_microbatch_step_raises(self, monkeypatch):
+        _microbatches(monkeypatch, 1)
+        weight = _param()
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_OVERWRITE
+        with pytest.raises(RuntimeError, match="used twice"):
+            mx._select_wgrad_mode(True, True, weight)
+
+    @pytest.mark.parametrize(
+        "config, expected",
+        [
+            (SimpleNamespace(), False),
+            (SimpleNamespace(enable_cuda_graph=True), True),
+            (SimpleNamespace(external_cuda_graph=True), True),
+            (SimpleNamespace(cuda_graph_impl="local"), True),
+            (SimpleNamespace(cuda_graph_impl="transformer_engine"), True),
+            (SimpleNamespace(cuda_graph_impl="none"), False),
+            (SimpleNamespace(cuda_graph_impl=None), False),
+        ],
+    )
+    def test_cuda_graph_detection(self, config, expected):
+        assert mx._uses_cuda_graphs(config) is expected
+
+
+# ---------------------------------------------------------------------------
+# main_grad bookkeeping against the ownership patch, several steps (CPU)
+# ---------------------------------------------------------------------------
+
+
+class _FakeGemms:
+    """CPU stand-ins for Turbo's A6W6 GEMMs, following their documented contract.
+
+    ``gemm_fp6_impl`` returns a new tensor; ``gemm_fp6_out_impl`` replaces ``out`` (beta=0)
+    and, with ``record_ownership``, reports it to ``grad_ownership``. The "blobs" passed in
+    are the dense wgrad itself, so the arithmetic is exact.
+    """
+
+    def __init__(self):
+        self.calls = []
+
+    def impl(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None):
+        self.calls.append(("impl", m, n, k))
+        return a.to(out_dtype).clone()
+
+    def out_impl(self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False):
+        self.calls.append(("out", m, n, k, record_ownership))
+        out.copy_(a)
+        if record_ownership:
+            grad_ownership.record_overwrite(out)
+
+
+class _Buffer:
+    """A Megatron-like flat bf16 grad buffer: an MXFP6 weight, padding, an accumulating weight."""
+
+    def __init__(self):
+        self.mx_numel = 4 * 8
+        self.acc_numel = 6
+        self.pad = 2
+        total = self.mx_numel + self.pad + self.acc_numel + self.pad
+        self.grad_data = torch.zeros(total, dtype=torch.bfloat16)
+        self.mx = _param((4, 8), buffer=self.grad_data[: self.mx_numel].view(4, 8))
+        start = self.mx_numel + self.pad
+        self.acc = _param((self.acc_numel,), buffer=self.grad_data[start : start + self.acc_numel])
+        self.param_index_map = {
+            self.mx: (0, self.mx_numel, 0),
+            self.acc: (start, start + self.acc_numel, 0),
+        }
+
+
+def _step(buffer, args, microbatch_grads, fakes, poison=False):
+    """One training step the way Megatron + the ownership patch run it.
+
+    ``zero_grad_buffer`` (rotate the ownership log, reset ``grad_added_to_main_grad``, clear
+    the buffer or its complement), then per microbatch the MXFP6 producer (mode chosen in
+    the forward, written in the backward) and an accumulating producer that adds into its
+    ``main_grad`` as TE / Megatron's accumulate fusion does, then the pre-collective check.
+    """
+    gbo._POISON = poison
+    gbo._state["owned"] = gbo._rotate_ownership(grad_ownership, discard=gbo._discard_ownership_for_step(args))
+    for p in (buffer.mx, buffer.acc):
+        p.grad_added_to_main_grad = False
+    if not gbo._reset_complement(buffer):
+        buffer.grad_data.zero_()
+    for mx_grad, acc_grad in microbatch_grads:
+        mode = mx._select_wgrad_mode(True, True, buffer.mx)
+        mx._wgrad(mode, buffer.mx, mx_grad, None, None, None, 4, 8, 256, torch.bfloat16)
+        buffer.acc.main_grad.add_(acc_grad)
+    grad_ownership.validate_overwritten(
+        [(p.main_grad.data_ptr(), p.main_grad.numel(), p.main_grad.dtype) for p in (buffer.mx, buffer.acc)]
+    )
+    return mode
+
+
+@needs_grad_ownership
+class TestOwnershipBookkeeping:
+    @pytest.fixture(autouse=True)
+    def fakes(self, monkeypatch):
+        fakes = _FakeGemms()
+        monkeypatch.setattr(mx, "gemm_fp6_impl", fakes.impl)
+        monkeypatch.setattr(mx, "gemm_fp6_out_impl", fakes.out_impl)
+        return fakes
+
+    @staticmethod
+    def _grads(seed):
+        g = torch.Generator().manual_seed(seed)
+        return (
+            torch.randn(4, 8, generator=g).to(torch.bfloat16),
+            torch.randn(6, generator=g).to(torch.bfloat16),
+        )
+
+    @pytest.mark.parametrize("poison", [False, True])
+    def test_single_microbatch_skips_only_the_overwritten_slice(self, monkeypatch, fakes, poison):
+        _microbatches(monkeypatch, 1)
+        buffer, args = _Buffer(), SimpleNamespace(curr_iteration=0)
+        buffer.grad_data.fill_(float("nan"))  # stale garbage before the first step
+
+        for step in range(4):
+            mx_grad, acc_grad = self._grads(step)
+            buffer.grad_data[buffer.mx_numel : buffer.mx_numel + buffer.pad].fill_(7.0)  # dirty padding
+            mode = _step(buffer, args, [(mx_grad, acc_grad)], fakes, poison=poison)
+
+            assert mode == mx.WGRAD_OVERWRITE
+            assert torch.equal(buffer.mx.main_grad, mx_grad)
+            assert torch.equal(buffer.acc.main_grad, acc_grad), "the accumulating slice must be cleared"
+            assert not buffer.grad_data[buffer.mx_numel : buffer.mx_numel + buffer.pad].any()
+            # Iteration 0 clears everything; afterwards only the MXFP6 slice is skipped.
+            skipped = grad_ownership._skipped
+            assert (len(skipped) == 1) == (step > 0)
+        assert fakes.calls[-1] == ("out", 4, 8, 256, True)
+
+    def test_two_microbatches_accumulate_and_get_a_full_clear(self, monkeypatch, fakes):
+        _microbatches(monkeypatch, 2)
+        buffer, args = _Buffer(), SimpleNamespace(curr_iteration=0)
+        buffer.grad_data.fill_(3.0)
+
+        for step in range(3):
+            mb = [self._grads(10 * step), self._grads(10 * step + 1)]
+            mode = _step(buffer, args, mb, fakes)
+
+            assert mode == mx.WGRAD_ACCUMULATE
+            assert torch.equal(buffer.mx.main_grad, (mb[0][0] + mb[1][0]).to(torch.bfloat16))
+            assert torch.equal(buffer.acc.main_grad, (mb[0][1] + mb[1][1]).to(torch.bfloat16))
+            assert not grad_ownership._written, "an accumulating producer must not record ownership"
+            assert not grad_ownership._skipped
+        assert all(call[0] == "impl" for call in fakes.calls)
+
+    def test_switch_to_two_microbatches_falls_back_to_a_full_clear(self, monkeypatch, fakes):
+        """Ownership recorded at one microbatch is discarded when the next step has two."""
+        buffer, args = _Buffer(), SimpleNamespace(curr_iteration=0)
+        _microbatches(monkeypatch, 1)
+        _step(buffer, args, [self._grads(0)], fakes)
+        _step(buffer, args, [self._grads(1)], fakes)
+        assert grad_ownership._written
+
+        _microbatches(monkeypatch, 2)
+        mb = [self._grads(2), self._grads(3)]
+        _step(buffer, args, mb, fakes, poison=True)
+        assert torch.equal(buffer.mx.main_grad, (mb[0][0] + mb[1][0]).to(torch.bfloat16))
+        assert not grad_ownership._skipped
+
+    def test_a_skipped_slice_that_is_not_overwritten_fails_before_communication(self, monkeypatch, fakes):
+        _microbatches(monkeypatch, 1)
+        buffer, args = _Buffer(), SimpleNamespace(curr_iteration=0)
+        _step(buffer, args, [self._grads(0)], fakes)
+        _step(buffer, args, [self._grads(1)], fakes)
+
+        # Next step the MXFP6 producer stops overwriting (e.g. fusion switched off mid-run).
+        gbo._state["owned"] = gbo._rotate_ownership(grad_ownership, discard=False)
+        assert gbo._reset_complement(buffer)
+        with pytest.raises(RuntimeError, match="no overwrite"):
+            grad_ownership.validate_overwritten(
+                [(buffer.mx.main_grad.data_ptr(), buffer.mx.main_grad.numel(), torch.bfloat16)]
+            )
+
+    def test_return_mode_hands_the_gradient_to_autograd(self, fakes):
+        weight = _param((4, 8))
+        grad = torch.ones(4, 8, dtype=torch.bfloat16)
+        out = mx._wgrad(mx.WGRAD_RETURN, weight, grad, None, None, None, 4, 8, 256, torch.bfloat16)
+        assert torch.equal(out, grad)
+        assert not weight.main_grad.any()
+
+
+# ---------------------------------------------------------------------------
+# Fused-MLP eligibility, alignment (CPU)
+# ---------------------------------------------------------------------------
+
+
+def _fake_mlp(**config):
+    defaults = dict(gated_linear_unit=False, bias_activation_fusion=False, use_te_activation_func=False)
+    defaults.update(config)
+    fc1 = object.__new__(mx.MXFP6ColumnParallelLinear)
+    fc2 = object.__new__(mx.MXFP6RowParallelLinear)
+    for linear in (fc1, fc2):
+        linear.__dict__["skip_bias_add"] = True
+    return SimpleNamespace(
+        config=SimpleNamespace(**defaults),
+        activation_func=functools.partial(F.gelu, approximate="tanh"),
+        linear_fc1=fc1,
+        linear_fc2=fc2,
+    )
+
+
+class TestFusedMLPEligibility:
+    def test_tanh_gelu_mlp_is_fusable(self):
+        assert mx.fused_mlp_unusable_reason(_fake_mlp()) == ""
+
+    @pytest.mark.parametrize(
+        "config, match",
+        [
+            (dict(gated_linear_unit=True), "gated_linear_unit"),
+            (dict(bias_activation_fusion=True), "bias_activation_fusion"),
+            (dict(use_te_activation_func=True), "use_te_activation_func"),
+        ],
+    )
+    def test_config_paths_it_does_not_reproduce(self, config, match):
+        assert match in mx.fused_mlp_unusable_reason(_fake_mlp(**config))
+
+    @pytest.mark.parametrize(
+        "fn",
+        [F.gelu, functools.partial(F.gelu, approximate="none"), lambda x: x, torch.tanh],
+    )
+    def test_other_activations(self, fn):
+        mlp = _fake_mlp()
+        mlp.activation_func = fn
+        assert "tanh" in mx.fused_mlp_unusable_reason(mlp)
+
+    def test_flux_default_openai_gelu_no_jit_is_rejected(self):
+        from primus.backends.megatron.core.models.diffusion.flux.config import (
+            openai_gelu_no_jit,
+        )
+
+        mlp = _fake_mlp()
+        mlp.activation_func = openai_gelu_no_jit
+        assert mx.fused_mlp_unusable_reason(mlp) != ""
+
+    def test_non_mxfp6_linears(self):
+        mlp = _fake_mlp()
+        mlp.linear_fc2 = SimpleNamespace(skip_bias_add=True)
+        assert "not an MXFP6 linear" in mx.fused_mlp_unusable_reason(mlp)
+
+    def test_linear_that_adds_its_own_bias(self):
+        mlp = _fake_mlp()
+        mlp.linear_fc1.__dict__["skip_bias_add"] = False
+        assert "adds its own bias" in mx.fused_mlp_unusable_reason(mlp)
+
+
+class TestAlignment:
+    def test_aligned_passes(self):
+        mx._check_alignment("L", in_features=3072, out_features=12288)
+
+    def test_names_every_unaligned_dimension(self):
+        with pytest.raises(ValueError, match="in_features=128, out_features=384"):
+            mx._check_alignment("L", in_features=128, out_features=384)
+
+
+# ---------------------------------------------------------------------------
+# Config, spec provider, recipe (CPU)
+# ---------------------------------------------------------------------------
+
+
+def _diffusion_config(**overrides):
+    from primus.backends.megatron.core.models.diffusion.common.config import (
+        BaseDiffusionConfig,
+    )
+
+    defaults = dict(
+        hidden_size=K,
+        num_attention_heads=8,
+        num_layers=1,
+        params_dtype=torch.bfloat16,
+        transformer_impl="local",
+        fp6="mxfp6",
+    )
+    defaults.update(overrides)
+    return BaseDiffusionConfig(**defaults)
+
+
+class TestConfigValidation:
+    def test_defaults_leave_mxfp6_off(self):
+        config = _diffusion_config(fp6=None)
+        assert (config.fp6, config.mxfp6_fused_wgrad_accum, config.mxfp6_fused_mlp) == (None, False, False)
+
+    def test_accepts_mxfp6_with_both_options(self):
+        _diffusion_config(mxfp6_fused_wgrad_accum=True, mxfp6_fused_mlp=True)
+
+    def test_rejects_unknown_format(self):
+        with pytest.raises(ValueError, match="fp6 must be None or 'mxfp6'"):
+            _diffusion_config(fp6="e3m2")
+
+    def test_rejects_fp6_with_fp4(self):
+        with pytest.raises(ValueError, match="fp6 and fp4"):
+            _diffusion_config(fp4="mxfp4", fp4_recipe="mxfp4")
+
+    def test_rejects_fp6_with_fp8(self):
+        with pytest.raises(ValueError, match="fp6 and fp8"):
+            _diffusion_config(fp8="e4m3")
+
+    def test_rejects_fp6_outside_the_local_spec(self):
+        with pytest.raises(ValueError, match="transformer_impl='local'"):
+            _diffusion_config(transformer_impl="transformer_engine")
+
+    @pytest.mark.parametrize("key", ["mxfp6_fused_wgrad_accum", "mxfp6_fused_mlp"])
+    def test_options_need_fp6(self, key):
+        with pytest.raises(ValueError, match=f"{key}=True needs fp6"):
+            _diffusion_config(fp6=None, **{key: True})
+
+
+def _mlp_class(mlp_spec):
+    """The module class of a layer spec's MLP entry: a ModuleSpec, or an as_mlp_submodule factory."""
+    if isinstance(mlp_spec, functools.partial):
+        return mlp_spec.func.__self__
+    return mlp_spec.module
+
+
+class TestSpecProvider:
+    def test_provider_returns_mxfp6_linears_and_the_mlp_class(self):
+        from megatron.core.transformer.mlp import MLP
+
+        from primus.backends.megatron.core.extensions.primus_turbo_local_spec import (
+            PrimusTurboMXFP6LocalSpecProvider,
+        )
+
+        provider = PrimusTurboMXFP6LocalSpecProvider()
+        assert provider.column_parallel_linear() is mx.MXFP6ColumnParallelLinear
+        assert provider.row_parallel_linear() is mx.MXFP6RowParallelLinear
+        assert provider.mlp() is MLP
+        assert PrimusTurboMXFP6LocalSpecProvider(fused_mlp=True).mlp() is mx.MXFP6FusedMLP
+
+    @pytest.mark.parametrize("fused_mlp", [False, True])
+    def test_flux_layer_spec_selects_the_mxfp6_backend(self, fused_mlp):
+        from megatron.core.transformer.mlp import MLP
+
+        from primus.backends.megatron.core.models.diffusion.flux.config import (
+            FluxConfig,
+        )
+        from primus.backends.megatron.core.models.diffusion.flux.layer_spec import (
+            get_flux_layer_spec,
+        )
+
+        config = FluxConfig.flux_535m(transformer_impl="local", fp6="mxfp6", mxfp6_fused_mlp=fused_mlp)
+        specs = get_flux_layer_spec(config, backend=None).layer_specs
+        attn = specs[0].submodules.self_attention.submodules
+        assert attn.linear_qkv is mx.MXFP6ColumnParallelLinear
+        assert attn.linear_proj is mx.MXFP6RowParallelLinear
+        expected_mlp = mx.MXFP6FusedMLP if fused_mlp else MLP
+        assert all(_mlp_class(spec.submodules.mlp) is expected_mlp for spec in specs)
+        # TransformerLayer only rewraps an exact MLP ModuleSpec; a subclass must arrive as the factory.
+        assert all(isinstance(spec.submodules.mlp, functools.partial) == fused_mlp for spec in specs)
+
+    def test_flux_sensitive_layers_keep_their_backend(self):
+        from megatron.core.tensor_parallel import ColumnParallelLinear
+        from megatron.core.transformer.mlp import MLP
+
+        from primus.backends.megatron.core.models.diffusion.flux.config import (
+            FluxConfig,
+        )
+        from primus.backends.megatron.core.models.diffusion.flux.layer_spec import (
+            get_flux_layer_spec,
+        )
+
+        config = FluxConfig.flux_535m(
+            transformer_impl="local",
+            fp6="mxfp6",
+            mxfp6_fused_mlp=True,
+            sensitive_layers_enabled=True,
+            sensitive_layers_start=1,
+            sensitive_layers_end=0,
+        )
+        specs = get_flux_layer_spec(config, backend=None).layer_specs
+        assert specs[0].submodules.self_attention.submodules.linear_qkv is ColumnParallelLinear
+        assert _mlp_class(specs[0].submodules.mlp) is MLP
+        assert _mlp_class(specs[1].submodules.mlp) is mx.MXFP6FusedMLP
+
+
+class TestRecipe:
+    def test_recipe_carries_the_mxfp6_keys(self):
+        import yaml
+
+        path = os.path.join(
+            os.path.dirname(__file__),
+            "../../../../examples/megatron/configs/MI355X/diffusion/"
+            "flux_12b_ddp_energon_schnell_resample_local_spec_mxfp6.yaml",
+        )
+        with open(path) as f:
+            overrides = yaml.safe_load(f)["modules"]["pre_trainer"]["overrides"]
+        assert overrides["fp6"] == "mxfp6"
+        assert overrides["transformer_impl"] == "local"
+        assert overrides["activation_func"] == "openai_gelu"  # the fused MLP's tanh GELU
+        assert "fp4" not in overrides and "fp8" not in overrides
+        assert overrides["mxfp6_fused_wgrad_accum"] is True
+        assert overrides["mxfp6_fused_mlp"] is True
+        assert overrides["main_grads_dtype"] == "bf16"  # the beta=0 store writes bf16
+
+
+# ---------------------------------------------------------------------------
+# GPU (gfx950)
+# ---------------------------------------------------------------------------
+
+
+def _snr_db(got, want):
+    want = want.float()
+    return (10 * torch.log10((want**2).mean() / ((got.float() - want) ** 2).mean())).item()
+
+
+def _apply_linear(x, w, bias=None, mode=mx.WGRAD_RETURN):
+    return mx.MXFP6LinearFunction.apply(x, w, bias, mode, torch.is_grad_enabled())[0]
+
+
+@requires_mxfp6
+class TestLinearGPU:
+    def test_forward_and_gradients_bitwise_equal_turbo_gemm_fp6(self):
+        from primus_turbo.pytorch.ops import gemm_fp6
+
+        torch.manual_seed(0)
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        w = torch.randn(N, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_(True)
+        w_ref = w.detach().clone().requires_grad_(True)
+        g = torch.randn(M, N, dtype=torch.bfloat16, device="cuda")
+
+        out = _apply_linear(x, w)
+        out.backward(g)
+        ref = gemm_fp6(x_ref, w_ref, trans_b=True)
+        ref.backward(g)
+
+        assert torch.equal(out, ref)
+        assert torch.equal(x.grad, x_ref.grad)
+        assert torch.equal(w.grad, w_ref.grad)
+
+    def test_accuracy_against_bf16(self):
+        torch.manual_seed(1)
+        x = torch.randn(2, M // 2, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        w = torch.randn(N, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        g = torch.randn(2, M // 2, N, dtype=torch.bfloat16, device="cuda")
+        out = _apply_linear(x, w)
+        out.backward(g)
+
+        xf, wf, gf = x.detach().float(), w.detach().float(), g.float()
+        assert out.shape == (2, M // 2, N)
+        assert _snr_db(out, xf @ wf.t()) > 24
+        assert _snr_db(x.grad, gf @ wf) > 24
+        assert _snr_db(w.grad, gf.reshape(-1, N).t() @ xf.reshape(-1, K)) > 24
+
+    def test_bias_and_bias_gradient(self):
+        torch.manual_seed(2)
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        w = torch.randn(N, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        b = torch.randn(N, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        g = torch.randn(M, N, dtype=torch.bfloat16, device="cuda")
+
+        out = _apply_linear(x, w, b)
+        out.backward(g)
+        with torch.no_grad():
+            unbiased = _apply_linear(x, w)
+        # Turbo adds the bias in a second bf16 pass (an aiter A6W6 GEMM without the bias epilogue: exactly the
+        # separate add) or in a store epilogue before the one rounding: within a bf16 step (of the larger of the
+        # two results) of the separate add either way
+        mag = torch.maximum(out.float().abs(), unbiased.float().abs()).clamp_min(2**-126)
+        diff = (out.float() - (unbiased.float() + b.float())).abs()
+        assert bool((diff <= torch.finfo(torch.bfloat16).eps * mag).all())
+        assert torch.allclose(b.grad.float(), g.float().sum(0), rtol=1e-2, atol=1e-2)
+
+        # Bias gradient taken from the packer's column sums leaves dgrad / wgrad as they were.
+        x2, w2 = x.detach().clone().requires_grad_(True), w.detach().clone().requires_grad_(True)
+        _apply_linear(x2, w2).backward(g)
+        assert torch.equal(x.grad, x2.grad) and torch.equal(w.grad, w2.grad)
+
+    def test_no_grad_forward_matches_training_forward(self):
+        torch.manual_seed(3)
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+        w = torch.randn(N, K, dtype=torch.bfloat16, device="cuda")
+        with torch.no_grad():
+            eval_out = _apply_linear(x, w)
+        train_out = _apply_linear(x.clone().requires_grad_(True), w.clone().requires_grad_(True))
+        assert torch.equal(eval_out, train_out)
+
+    def _main_grad_run(self, mode, prefill):
+        torch.manual_seed(4)
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        w = torch.nn.Parameter(torch.randn(N, K, dtype=torch.bfloat16, device="cuda"))
+        w.main_grad = torch.full((N, K), prefill, dtype=torch.bfloat16, device="cuda")
+        g = torch.randn(M, N, dtype=torch.bfloat16, device="cuda")
+        out = _apply_linear(x, w, mode=mode)
+        out.backward(g)
+        torch.cuda.synchronize()
+        return x, w, g
+
+    def test_overwrite_mode_replaces_main_grad_and_records_it(self):
+        x, w, g = self._main_grad_run(mx.WGRAD_RETURN, 0.0)
+        reference = w.grad.clone()
+        x_ow, w_ow, _ = self._main_grad_run(mx.WGRAD_OVERWRITE, float("nan"))
+        assert torch.equal(w_ow.main_grad, reference)
+        assert torch.equal(x_ow.grad, x.grad)
+        key = (w_ow.main_grad.data_ptr(), w_ow.main_grad.numel(), w_ow.main_grad.dtype)
+        assert key in grad_ownership._written
+
+    def test_accumulate_mode_adds_into_main_grad_and_records_nothing(self):
+        _, w, _ = self._main_grad_run(mx.WGRAD_RETURN, 0.0)
+        reference = w.grad.clone()
+        _, w_acc, _ = self._main_grad_run(mx.WGRAD_ACCUMULATE, 0.5)
+        assert torch.equal(w_acc.main_grad, torch.full_like(reference, 0.5).add_(reference))
+        assert not grad_ownership._written
+
+    def test_two_microbatches_accumulate_exactly(self):
+        torch.manual_seed(5)
+        w = torch.nn.Parameter(torch.randn(N, K, dtype=torch.bfloat16, device="cuda"))
+        w.main_grad = torch.zeros(N, K, dtype=torch.bfloat16, device="cuda")
+        expected = torch.zeros_like(w.main_grad)
+        for _ in range(2):
+            x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+            g = torch.randn(M, N, dtype=torch.bfloat16, device="cuda")
+            _apply_linear(x, w, mode=mx.WGRAD_ACCUMULATE).backward(g)
+            w_ref = w.detach().clone().requires_grad_(True)
+            _apply_linear(x, w_ref).backward(g)
+            expected.add_(w_ref.grad)
+        assert torch.equal(w.main_grad, expected)
+        assert not grad_ownership._written
+
+    def test_compile_has_no_graph_break_and_matches_eager(self):
+        torch._dynamo.reset()
+        torch.manual_seed(6)
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+        w = torch.randn(N, K, dtype=torch.bfloat16, device="cuda")
+        b = torch.randn(N, dtype=torch.bfloat16, device="cuda")
+        fn = functools.partial(mx.MXFP6LinearFunction.apply)
+        explanation = torch._dynamo.explain(fn)(x, w, b, mx.WGRAD_RETURN, True)
+        assert explanation.graph_break_count == 0, explanation.break_reasons
+
+        def run(f):
+            xx = x.clone().requires_grad_(True)
+            ww = w.clone().requires_grad_(True)
+            out = f(xx, ww, b, mx.WGRAD_RETURN, True)[0]
+            out.float().square().sum().backward()
+            return out, xx.grad, ww.grad
+
+        for eager, compiled in zip(run(fn), run(torch.compile(fn))):
+            assert torch.equal(eager, compiled)
+
+
+def _unfused_mxfp6_mlp(x, w1, b1, w2):
+    y1 = _apply_linear(x, w1)
+    return _apply_linear(F.gelu(y1 + b1, approximate="tanh"), w2)
+
+
+@requires_mxfp6
+class TestCompiledMainGradGPU:
+    """The main_grad modes inside a compiled region, as Flux's per-block compile runs them."""
+
+    @pytest.mark.parametrize("mode", [mx.WGRAD_OVERWRITE, mx.WGRAD_ACCUMULATE])
+    def test_compiled_matches_eager_and_does_not_break_the_graph(self, monkeypatch, mode):
+        _microbatches(monkeypatch, 1)
+        torch._dynamo.reset()
+        torch.manual_seed(11)
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+        g = torch.randn(M, N, dtype=torch.bfloat16, device="cuda")
+        w0 = torch.randn(N, K, dtype=torch.bfloat16, device="cuda")
+        overwrite_allowed = mode == mx.WGRAD_OVERWRITE
+
+        def block(xx, weight):
+            chosen = mx._select_wgrad_mode(True, overwrite_allowed, weight)
+            return mx.MXFP6LinearFunction.apply(xx, weight, None, chosen, torch.is_grad_enabled())[0] * 2
+
+        def run(fn):
+            grad_ownership._written = set()
+            w = torch.nn.Parameter(w0.clone())
+            w.main_grad = torch.full_like(w, 0.25)
+            w.grad_added_to_main_grad = False
+            xx = x.clone().requires_grad_(True)
+            fn(xx, w).backward(g)
+            torch.cuda.synchronize()
+            # The record must name main_grad itself, not a functionalisation copy of it.
+            key = (w.main_grad.data_ptr(), w.main_grad.numel(), w.main_grad.dtype)
+            assert grad_ownership._written <= {key}
+            return xx.grad, w.main_grad, set(grad_ownership._written)
+
+        eager = run(block)
+        compiled = run(torch.compile(block))
+        assert torch.equal(eager[0], compiled[0])
+        assert torch.equal(eager[1], compiled[1])
+        assert (len(eager[2]) == 1) == (mode == mx.WGRAD_OVERWRITE)
+        assert len(compiled[2]) == len(eager[2])
+
+        torch._dynamo.reset()
+        w = torch.nn.Parameter(w0.clone())
+        w.main_grad = torch.zeros_like(w)
+        w.grad_added_to_main_grad = False
+        explanation = torch._dynamo.explain(block)(x.clone().requires_grad_(True), w)
+        assert explanation.graph_break_count == 0, explanation.break_reasons
+
+
+@requires_mxfp6
+class TestFusedMLPGPU:
+    def _operands(self, seed=7):
+        torch.manual_seed(seed)
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+        w1 = torch.randn(F_HIDDEN, K, dtype=torch.bfloat16, device="cuda") * K**-0.5
+        b1 = torch.randn(F_HIDDEN, dtype=torch.bfloat16, device="cuda") * 0.1
+        w2 = torch.randn(K, F_HIDDEN, dtype=torch.bfloat16, device="cuda") * F_HIDDEN**-0.5
+        g = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+        return x, w1, b1, w2, g
+
+    @staticmethod
+    def _grads(fn, x, w1, b1, w2, g):
+        leaves = [t.clone().requires_grad_(True) for t in (x, w1, b1, w2)]
+        out = fn(*leaves)
+        out.backward(g)
+        return [out] + [t.grad for t in leaves]
+
+    def test_matches_unfused_mxfp6_mlp_and_bf16(self):
+        x, w1, b1, w2, g = self._operands()
+
+        def fused(x, w1, b1, w2):
+            return mx.MXFP6MLPFunction.apply(x, w1, b1, w2, mx.WGRAD_RETURN, mx.WGRAD_RETURN, True)[0]
+
+        def bf16(x, w1, b1, w2):
+            xf, w1f, b1f, w2f = (t.float() for t in (x, w1, b1, w2))
+            return F.gelu(xf @ w1f.t() + b1f, approximate="tanh") @ w2f.t()
+
+        got = self._grads(fused, x, w1, b1, w2, g)
+        unfused = self._grads(_unfused_mxfp6_mlp, x, w1, b1, w2, g)
+        truth = self._grads(bf16, x, w1, b1, w2, g)
+        for name, a, b, t in zip(("out", "x", "w1", "b1", "w2"), got, unfused, truth):
+            # Only the prologue's tanh rounding separates fused from unfused.
+            assert _snr_db(a, b) > 35, name
+            assert _snr_db(a, t) > 20, name
+
+    def test_overwrite_mode_writes_both_weights_main_grad(self):
+        x, w1, b1, w2, g = self._operands(8)
+        ref = self._grads(
+            lambda *t: mx.MXFP6MLPFunction.apply(*t, mx.WGRAD_RETURN, mx.WGRAD_RETURN, True)[0],
+            x,
+            w1,
+            b1,
+            w2,
+            g,
+        )
+        p1, p2 = torch.nn.Parameter(w1.clone()), torch.nn.Parameter(w2.clone())
+        for p in (p1, p2):
+            p.main_grad = torch.full_like(p, float("nan"))
+        b1p = b1.clone().requires_grad_(True)
+        xp = x.clone().requires_grad_(True)
+        out = mx.MXFP6MLPFunction.apply(xp, p1, b1p, p2, mx.WGRAD_OVERWRITE, mx.WGRAD_OVERWRITE, True)[0]
+        out.backward(g)
+        assert torch.equal(out, ref[0])
+        assert torch.equal(xp.grad, ref[1])
+        assert torch.equal(p1.main_grad, ref[2])
+        assert torch.equal(b1p.grad, ref[3])
+        assert torch.equal(p2.main_grad, ref[4])
+        assert len(grad_ownership._written) == 2
+
+    def test_no_grad_forward_matches_training_forward(self):
+        x, w1, b1, w2, _ = self._operands(9)
+        with torch.no_grad():
+            eval_out = mx.MXFP6MLPFunction.apply(x, w1, b1, w2, 0, 0, False)[0]
+        train_out = mx.MXFP6MLPFunction.apply(x.requires_grad_(True), w1, b1, w2, 0, 0, True)[0]
+        assert torch.equal(eval_out, train_out)
+
+    def test_compile_has_no_graph_break(self):
+        torch._dynamo.reset()
+        x, w1, b1, w2, _ = self._operands(10)
+        explanation = torch._dynamo.explain(mx.MXFP6MLPFunction.apply)(x, w1, b1, w2, 0, 0, True)
+        assert explanation.graph_break_count == 0, explanation.break_reasons
+
+
+@requires_mxfp6
+class TestModulesGPU:
+    @pytest.fixture(autouse=True)
+    def setup_parallel(self, init_parallel_state):
+        pass
+
+    @staticmethod
+    def _config(**overrides):
+        return _diffusion_config(
+            hidden_size=K,
+            ffn_hidden_size=F_HIDDEN,
+            add_bias_linear=True,
+            activation_func=functools.partial(F.gelu, approximate="tanh"),
+            **overrides,
+        )
+
+    def _column(self, config, bias=True):
+        return mx.MXFP6ColumnParallelLinear(
+            input_size=K,
+            output_size=N,
+            config=config,
+            init_method=torch.nn.init.xavier_uniform_,
+            bias=bias,
+            gather_output=False,
+            skip_bias_add=False,
+            is_expert=False,
+        ).cuda()
+
+    def test_column_and_row_linears_train(self):
+        config = self._config()
+        column = self._column(config)
+        row = mx.MXFP6RowParallelLinear(
+            input_size=N,
+            output_size=K,
+            config=config,
+            init_method=torch.nn.init.xavier_uniform_,
+            bias=True,
+            input_is_parallel=True,
+            skip_bias_add=True,
+            is_expert=False,
+        ).cuda()
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        hidden, _ = column(x)
+        out, out_bias = row(hidden)
+        assert out.shape == (M, K) and out_bias is row.bias
+        (out + out_bias).float().square().mean().backward()
+        for p in (column.weight, column.bias, row.weight, x):
+            assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+
+    def test_fused_wgrad_into_main_grad_through_the_module(self, monkeypatch):
+        _microbatches(monkeypatch, 1)
+        column = self._column(self._config(mxfp6_fused_wgrad_accum=True), bias=False)
+        assert column._mxfp6_fuse_wgrad and column._mxfp6_overwrite_allowed
+        column.weight.main_grad = torch.full_like(column.weight, float("nan"))
+        column.weight.grad_added_to_main_grad = False
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+        g = torch.randn(M, N, dtype=torch.bfloat16, device="cuda")
+        column(x)[0].backward(g)
+        assert column.weight.grad_added_to_main_grad is True
+        reference = column.weight.detach().clone().requires_grad_(True)
+        _apply_linear(x, reference).backward(g)
+        assert torch.equal(column.weight.main_grad, reference.grad)
+
+    def test_rejects_unaligned_features_and_tp(self):
+        with pytest.raises(ValueError, match="multiple of 256"):
+            mx.MXFP6ColumnParallelLinear(
+                input_size=K,
+                output_size=N + 128,
+                config=self._config(),
+                init_method=torch.nn.init.xavier_uniform_,
+                bias=False,
+                gather_output=False,
+                skip_bias_add=False,
+                is_expert=False,
+            )
+
+    def test_fused_mlp_module_matches_the_function(self):
+        from megatron.core.transformer.mlp import MLPSubmodules
+
+        config = self._config(mxfp6_fused_mlp=True)
+        submodules = MLPSubmodules(
+            linear_fc1=mx.MXFP6ColumnParallelLinear, linear_fc2=mx.MXFP6RowParallelLinear
+        )
+        mlp = mx.MXFP6FusedMLP(config=config, submodules=submodules, ffn_hidden_size=F_HIDDEN).cuda()
+        x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        out, out_bias = mlp(x)
+        assert out_bias is mlp.linear_fc2.bias
+        expected = mx.MXFP6MLPFunction.apply(
+            x, mlp.linear_fc1.weight, mlp.linear_fc1.bias, mlp.linear_fc2.weight, 0, 0, True
+        )[0]
+        assert torch.equal(out, expected)
+        out.float().square().mean().backward()
+        assert all(torch.isfinite(p.grad).all() for p in mlp.parameters() if p.grad is not None)
+
+    def test_flux_spec_builds_the_fused_mlp_the_way_transformer_layer_calls_it(self):
+        from megatron.core import parallel_state
+
+        from primus.backends.megatron.core.models.diffusion.flux.config import (
+            FluxConfig,
+        )
+        from primus.backends.megatron.core.models.diffusion.flux.layer_spec import (
+            get_flux_layer_spec,
+        )
+
+        config = FluxConfig.flux_535m(
+            transformer_impl="local",
+            fp6="mxfp6",
+            mxfp6_fused_mlp=True,
+            activation_func=functools.partial(F.gelu, approximate="tanh"),
+            params_dtype=torch.bfloat16,
+        )
+        pg_collection = SimpleNamespace(tp=parallel_state.get_tensor_model_parallel_group())
+        for spec in get_flux_layer_spec(config, backend=None).layer_specs:
+            # TransformerLayer.__init__: submodules.mlp(config=, pg_collection=, is_mtp_layer=, name=)
+            mlp = spec.submodules.mlp(
+                config=config, pg_collection=pg_collection, is_mtp_layer=False, name="mlp"
+            )
+            assert isinstance(mlp, mx.MXFP6FusedMLP)
+            assert isinstance(mlp.linear_fc1, mx.MXFP6ColumnParallelLinear)
+
+    def test_fused_mlp_module_rejects_an_unfusable_activation(self):
+        from megatron.core.transformer.mlp import MLPSubmodules
+
+        config = self._config(mxfp6_fused_mlp=True)
+        config.activation_func = F.silu
+        submodules = MLPSubmodules(
+            linear_fc1=mx.MXFP6ColumnParallelLinear, linear_fc2=mx.MXFP6RowParallelLinear
+        )
+        with pytest.raises(ValueError, match="cannot be fused"):
+            mx.MXFP6FusedMLP(config=config, submodules=submodules, ffn_hidden_size=F_HIDDEN)
