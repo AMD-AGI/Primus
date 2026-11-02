@@ -555,6 +555,10 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "mxfp6_gate_mul_pack_bias": getattr(params, "mxfp6_gate_mul_pack_bias", False),
                 "mxfp6_single_linear2_cat": getattr(params, "mxfp6_single_linear2_cat", False),
                 "mxfp6_joint_proj": getattr(params, "mxfp6_joint_proj", False),
+                "mxfp6_fused_small_grads": getattr(params, "mxfp6_fused_small_grads", False),
+                "mxfp6_ln_mod_strided": getattr(params, "mxfp6_ln_mod_strided", False),
+                "mxfp6_fused_ln_mod_bwd": getattr(params, "mxfp6_fused_ln_mod_bwd", False),
+                "mxfp6_ln_bwd_fused_sum": getattr(params, "mxfp6_ln_bwd_fused_sum", False),
             }
         )
 
@@ -772,6 +776,10 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "mxfp6_gate_mul_pack_bias",
                 "mxfp6_single_linear2_cat",
                 "mxfp6_joint_proj",
+                "mxfp6_fused_small_grads",
+                "mxfp6_ln_mod_strided",
+                "mxfp6_fused_ln_mod_bwd",
+                "mxfp6_ln_bwd_fused_sum",
                 "sensitive_layers_enabled",
                 "sensitive_layers_start",
                 "sensitive_layers_end",

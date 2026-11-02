@@ -67,6 +67,13 @@ class BaseDiffusionConfig(TransformerConfig):
             tilescale GEMM with fc2's bias and the gated residual in its epilogue (default: False)
         mxfp6_joint_proj: Flux joint blocks' two attention out-projections as one MXFP6 Function whose
             dgrads write one dO (default: False)
+        mxfp6_fused_small_grads: the small reduction gradients of the MXFP6 Functions (QK-norm weights,
+            QKV bias, fc1 bias) written into main_grad by the Function (default: False)
+        mxfp6_ln_mod_strided: the fused LN-modulate reads the AdaLN scale / shift chunks in place,
+            no contiguous copies (default: False)
+        mxfp6_fused_ln_mod_bwd: single-pass LN-modulate backward (default: False)
+        mxfp6_ln_bwd_fused_sum: the LN-modulate backward sums its two incoming gradients while loading
+            (an Inductor post-grad pass; default: False)
         sensitive_layers_enabled: Enable sensitive layer configuration (default: False)
         sensitive_layers_start: Number of sensitive layers at start (default: 0)
         sensitive_layers_end: Number of sensitive layers at end (default: 0)
@@ -176,6 +183,22 @@ class BaseDiffusionConfig(TransformerConfig):
     mxfp6_gate_mul_pack_bias: bool = False
     mxfp6_single_linear2_cat: bool = False
     mxfp6_joint_proj: bool = False
+
+    # Small gradients and the LN-modulate backward (opt-in).
+    # mxfp6_fused_small_grads: the MXFP6 Functions write the gradients they reduce themselves -- the
+    # QK-norm weights' and the QKV bias's (fused QKV path) and fc1's bias (fused MLP) -- into main_grad,
+    # under the same rule as their weight gradient (mxfp6_fused_wgrad_accum: a beta=0 overwrite the
+    # grad-buffer ownership patch may skip clearing when the step has one microbatch, else an add), so
+    # they reach neither autograd's .grad nor the DDP hook's add.
+    # mxfp6_ln_mod_strided: the fused LN-modulate reads AdaLN's scale / shift chunks in place.
+    # mxfp6_fused_ln_mod_bwd: the LN-modulate backward as one pass over grad_output and x (dx, dscale,
+    # dshift from one read; 16 sequence slices), and
+    # mxfp6_ln_bwd_fused_sum an Inductor post-grad pass that folds the sum of the norm output's two
+    # incoming gradients (Flux single blocks: attention and MLP) into that pass.
+    mxfp6_fused_small_grads: bool = False
+    mxfp6_ln_mod_strided: bool = False
+    mxfp6_fused_ln_mod_bwd: bool = False
+    mxfp6_ln_bwd_fused_sum: bool = False
 
     # Sensitive layer configuration (clean naming, maps to Megatron internals)
     sensitive_layers_enabled: bool = False
@@ -288,6 +311,15 @@ class BaseDiffusionConfig(TransformerConfig):
                 "mxfp6_gate_mul_pack and mxfp6_shared_grad_pack_bias cannot both be set: the gated Function takes "
                 "fc2's bias gradient from its own pack (mxfp6_gate_mul_pack_bias)."
             )
+        if self.mxfp6_fused_small_grads and not (
+            self.mxfp6_fused_wgrad_accum or getattr(self, "gradient_accumulation_fusion", False)
+        ):
+            raise ValueError(
+                "mxfp6_fused_small_grads writes main_grad like the fused weight gradient does; it needs "
+                "mxfp6_fused_wgrad_accum (or gradient_accumulation_fusion)."
+            )
+        if self.mxfp6_ln_bwd_fused_sum and not self.mxfp6_fused_ln_mod_bwd:
+            raise ValueError("mxfp6_ln_bwd_fused_sum applies to mxfp6_fused_ln_mod_bwd; set it.")
         if self.fp6 is None:
             if self.mxfp6_fused_qkv != "off":
                 raise ValueError("mxfp6_fused_qkv needs fp6='mxfp6'.")
@@ -300,6 +332,7 @@ class BaseDiffusionConfig(TransformerConfig):
                 "mxfp6_fwd_fp4_joint_txt_proj",
                 "mxfp6_shared_grad_pack",
                 "mxfp6_joint_proj",
+                "mxfp6_fused_small_grads",
             ):
                 if getattr(self, key):
                     raise ValueError(f"{key}=True needs fp6='mxfp6'.")

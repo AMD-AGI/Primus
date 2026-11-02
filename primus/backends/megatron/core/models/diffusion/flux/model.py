@@ -396,6 +396,14 @@ class Flux(DiffusionModule):
                 "(preserves eager BF16 precision semantics in fused Triton kernels)"
             )
 
+        if getattr(self.config, "mxfp6_ln_bwd_fused_sum", False):
+            from primus.backends.megatron.core.models.diffusion.common.normalization import (
+                install_ln_bwd_sum_pass,
+            )
+
+            install_ln_bwd_sum_pass()
+            log("  Installed the LN-modulate backward gradient-sum pass (mxfp6_ln_bwd_fused_sum)")
+
         if not self.config.torch_compile_fused_ln_modulate:
             for m in self.modules():
                 if hasattr(m, "use_fused_ln_modulate") and not getattr(m, "_adaln_plain_ops", False):

@@ -457,3 +457,83 @@ class TestCurrentStepEligibility:
         monkeypatch.setattr(gbo, "_get_num_microbatches", unavailable)
 
         assert gbo._discard_ownership_for_step(SimpleNamespace(curr_iteration=3)) is True
+
+
+class _HookParam(_FakeParam):
+    def __init__(self, main_grad, grad):
+        super().__init__(main_grad)
+        self.grad = grad
+        self.grad_added_to_main_grad = False
+
+
+class _BucketGroup:
+    def __init__(self):
+        self.ready = []
+
+    def register_grad_ready(self, param, force_all_reduce):
+        self.ready.append(param)
+
+
+def _ddp_with(param, overlap=True):
+    group = _BucketGroup()
+    ddp = SimpleNamespace(
+        param_to_bucket_group={param: group},
+        ddp_config=SimpleNamespace(overlap_grad_reduce=overlap),
+        force_all_reduce=False,
+    )
+    return ddp, group
+
+
+def _megatron_hook(ddp, param):
+    """Megatron's DDP backward hook (core_v0.19), as the wrapper's fallback."""
+
+    def hook(*unused):
+        if param.grad is not None and not param.grad_added_to_main_grad:
+            param.main_grad.add_(param.grad.data)
+        param.grad = None
+        if ddp.ddp_config.overlap_grad_reduce:
+            ddp.param_to_bucket_group[param].register_grad_ready(param, ddp.force_all_reduce)
+
+    return hook
+
+
+def _wrapped(ddp, param):
+    return gbo._wrap_backward_post_hook(ddp, param, _megatron_hook(ddp, param), grad_ownership, lambda: False)
+
+
+class TestBackwardPostHook:
+    def test_unclaimed_gradient_is_added_and_not_recorded(self):
+        main_grad = torch.full((4,), 1.0)
+        param = _HookParam(main_grad, torch.full((4,), 2.0))
+        ddp, group = _ddp_with(param)
+        _wrapped(ddp, param)()
+        assert torch.equal(main_grad, torch.full((4,), 3.0))
+        assert grad_ownership._written == set() and group.ready == [param] and param.grad is None
+
+    def test_claimed_overwrite_is_recorded_not_added(self):
+        main_grad = torch.full((4,), 3.0)  # written by the producer
+        param = _HookParam(main_grad, torch.empty(4))  # the placeholder autograd got
+        param.grad_added_to_main_grad = True
+        param.main_grad_overwritten = True
+        ddp, _ = _ddp_with(param)
+        _wrapped(ddp, param)()
+        assert torch.equal(main_grad, torch.full((4,), 3.0))
+        assert _slice_of(main_grad) in grad_ownership._written
+
+    def test_claimed_accumulate_is_not_recorded(self):
+        param = _HookParam(torch.full((4,), 3.0), torch.empty(4))
+        param.grad_added_to_main_grad = True
+        ddp, _ = _ddp_with(param)
+        _wrapped(ddp, param)()
+        assert grad_ownership._written == set() and torch.equal(param.main_grad, torch.full((4,), 3.0))
+
+    def test_unknown_param_goes_to_megatrons_hook(self):
+        param = _HookParam(torch.full((4,), 1.0), torch.full((4,), 2.0))
+        other = _HookParam(torch.zeros(4), None)
+        ddp, _ = _ddp_with(other)
+        calls = []
+        wrapped = gbo._wrap_backward_post_hook(
+            ddp, param, lambda *a: calls.append(1), grad_ownership, lambda: False
+        )
+        wrapped()
+        assert calls == [1] and grad_ownership._written == set()

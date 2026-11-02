@@ -21,6 +21,10 @@ only the Flux blocks use:
   as one Function (``mlp_proj_shared``, ``mlp_proj_gated``), a joint block's two out-projections as one
   (``mxfp6_joint_proj``).
 
+With ``mxfp6_fused_small_grads`` these Functions also write the gradients they reduce themselves (the QKV
+bias, the QK-norm weights, the single block's biases) into ``main_grad`` (``_qkv_small_modes``, and the
+generic ``_small_grad_mode`` / ``_small_grad``).
+
 Every key is opt-in (``BaseDiffusionConfig``) and off by default; the Flux attention modules and layer specs
 import this module only when one is set.
 """
@@ -55,6 +59,8 @@ from primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local import (
     _require_fp4_turbo,
     _role,
     _select_wgrad_mode,
+    _small_grad,
+    _small_grad_mode,
     _wgrad,
     gemm_fp6_impl,
     gemm_fp6_out_impl,
@@ -92,6 +98,24 @@ def mark_joint_fp4_forwards(img_mlp, txt_mlp, txt_proj, config) -> list:
     return marked
 
 
+# Packed per-parameter small-gradient modes of one QKV stream (an int, so it traces): the QKV bias, the
+# q norm weight and the k norm weight, two bits each; a joint call carries stream b's six bits above a's.
+_SMALL_BIAS, _SMALL_WQ, _SMALL_WK = 0, 2, 4
+
+
+def _small_mode(modes: int, shift: int) -> int:
+    return (modes >> shift) & 3
+
+
+def _qkv_small_modes(linear, q_norm_weight, k_norm_weight) -> int:
+    """``_small_grad_mode`` of one QKV stream's bias and norm weights, packed (``_SMALL_*``)."""
+    return (
+        (_small_grad_mode(linear, linear.bias) << _SMALL_BIAS)
+        | (_small_grad_mode(linear, q_norm_weight) << _SMALL_WQ)
+        | (_small_grad_mode(linear, k_norm_weight) << _SMALL_WK)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Attention QKV: projection + QK RMSNorm + RoPE as one op (mxfp6_fused_qkv)
 # ---------------------------------------------------------------------------
@@ -113,8 +137,9 @@ def mark_joint_fp4_forwards(img_mlp, txt_mlp, txt_proj, config) -> list:
 # buffer. The backward runs per stream (each has its own norm weights, table and rstd).
 #
 # Same arithmetic, layouts and reductions as the MXFP6 / MXFP4 Flux recipe's MXFP6QKVNormRopeFunction /
-# MXFP6JointQKVFunction with its small-gradient routing off: the norm weights' and the QKV bias's
-# gradients go back through autograd.
+# MXFP6JointQKVFunction. The norm weights' and the QKV bias's gradients go back through autograd, or with
+# mxfp6_fused_small_grads into their main_grad (``small_modes``, ``_qkv_small_modes``) as the recipe's
+# fused_small_grads writes them.
 
 try:  # a Primus-Turbo with the QK-norm + RoPE packer prologue
     from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
@@ -207,8 +232,8 @@ class MXFP6QKVNormRopeFunction(torch.autograd.Function):
 
     Args (forward): hidden_states ``[s, b, K]``, w_qkv ``[N, K]``, b_qkv ``[N]`` or None, wq / wk
     ``[head_dim]``, cos / sin ``[s * b, head_dim]`` (one row per token), eps, wgrad_mode,
-    grad_enabled, operand_layout, precision, strided_v. Extra outputs (non-differentiable) carry what
-    the backward saves.
+    grad_enabled, operand_layout, precision, strided_v, small_modes (``_qkv_small_modes``: where the bias's
+    and the norm weights' gradients go). Extra outputs (non-differentiable) carry what the backward saves.
     """
 
     @staticmethod
@@ -226,6 +251,7 @@ class MXFP6QKVNormRopeFunction(torch.autograd.Function):
         operand_layout,
         precision,
         strided_v,
+        small_modes=0,
     ):
         out_dtype = hidden_states.dtype
         orig_shape = hidden_states.shape
@@ -276,24 +302,33 @@ class MXFP6QKVNormRopeFunction(torch.autograd.Function):
             operand_layout,
             precision,
             _sv,
+            *rest,
         ) = inputs
+        ctx.n_inputs = len(inputs)
         if not grad_enabled:
             return
+        small_modes = rest[0] if rest else 0
         _, _, _, mixed_qkv, q_rstd, k_rstd, *blobs = output
         ctx.mark_non_differentiable(mixed_qkv, q_rstd, k_rstd, *blobs)
         ctx.wgrad_mode = wgrad_mode
+        ctx.small_modes = small_modes
         ctx.out_dtype = hidden_states.dtype
         ctx.orig_shape = hidden_states.shape
         ctx.bias_dtype = None if b_qkv is None else b_qkv.dtype
         ctx.mnk = (hidden_states.numel() // hidden_states.shape[-1], w_qkv.shape[0], hidden_states.shape[-1])
         ctx.layouts = _linear_layouts(operand_layout, *ctx.mnk, b_qkv is not None, precision)
-        extra = (w_qkv,) if wgrad_mode != WGRAD_RETURN else ()
+        ctx.has_weight = wgrad_mode != WGRAD_RETURN
+        # The bias rides along when the backward writes its main_grad (wq / wk are saved anyway).
+        ctx.has_bias = _small_mode(small_modes, _SMALL_BIAS) != WGRAD_RETURN
+        extra = ((w_qkv,) if ctx.has_weight else ()) + ((b_qkv,) if ctx.has_bias else ())
         ctx.save_for_backward(mixed_qkv, wq, wk, cos, sin, q_rstd, k_rstd, *blobs, *extra)
 
     @staticmethod
     def backward(ctx, dq, dk, dv, *_):
         saved = ctx.saved_tensors
-        weight = saved[11] if len(saved) > 11 else None
+        extra = list(saved[11:])
+        weight = extra.pop(0) if ctx.has_weight else None
+        bias = extra.pop(0) if ctx.has_bias else None
         want_bias_grad = ctx.needs_input_grad[2]
         grad_x, grad_w, col_sum, dwq, dwk = _qkv_backward(
             saved[:11],
@@ -306,11 +341,26 @@ class MXFP6QKVNormRopeFunction(torch.autograd.Function):
             want_bias_grad,
         )
         wq, wk = saved[1], saved[2]
-        grad_b = col_sum.sum(0).to(ctx.bias_dtype) if want_bias_grad else None
+        modes = ctx.small_modes
+        grad_b = (
+            _small_grad(_small_mode(modes, _SMALL_BIAS), bias, col_sum, 0, ctx.bias_dtype)
+            if want_bias_grad
+            else None
+        )
         # The norm weight is shared by every head: its gradient reduces over rows and heads.
-        grad_wq = dwq.sum((0, 1)).to(wq.dtype) if ctx.needs_input_grad[3] else None
-        grad_wk = dwk.sum((0, 1)).to(wk.dtype) if ctx.needs_input_grad[4] else None
-        return (grad_x.reshape(ctx.orig_shape), grad_w, grad_b, grad_wq, grad_wk) + (None,) * 8
+        grad_wq = (
+            _small_grad(_small_mode(modes, _SMALL_WQ), wq, dwq, (0, 1), wq.dtype)
+            if ctx.needs_input_grad[3]
+            else None
+        )
+        grad_wk = (
+            _small_grad(_small_mode(modes, _SMALL_WK), wk, dwk, (0, 1), wk.dtype)
+            if ctx.needs_input_grad[4]
+            else None
+        )
+        return (grad_x.reshape(ctx.orig_shape), grad_w, grad_b, grad_wq, grad_wk) + (None,) * (
+            ctx.n_inputs - 5
+        )
 
 
 class MXFP6JointQKVFunction(torch.autograd.Function):
@@ -323,7 +373,8 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
     and the rstd of both streams (stream ``a`` first); v is one strided view over both streams. Each stream keeps its own weights and norm weights;
     the RoPE table is the joint one, stream ``a``'s positions first. The backward runs per stream on the joint
     gradients' halves. Args: per stream ``x``, ``w``, ``b``, ``wq``, ``wk`` (a then b), the joint ``cos`` /
-    ``sin``, then eps, the two wgrad modes, grad_enabled, operand_layout, precision.
+    ``sin``, then eps, the two wgrad modes, grad_enabled, operand_layout, precision, small_modes (stream a's
+    ``_qkv_small_modes``, stream b's shifted by 6).
     """
 
     @staticmethod
@@ -346,6 +397,7 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
         grad_enabled,
         operand_layout,
         precision,
+        small_modes=0,
     ):
         out_dtype = x_a.dtype
         xa = x_a.reshape(-1, x_a.shape[-1])
@@ -422,12 +474,16 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
             grad_enabled,
             operand_layout,
             precision,
+            *small,
         ) = inputs
+        ctx.n_inputs = len(inputs)
         if not grad_enabled:
             return
+        small_modes = small[0] if small else 0
         mixed_qkv, *rest = output[3:]
         ctx.mark_non_differentiable(mixed_qkv, *rest)
         ctx.modes = (mode_a, mode_b)
+        ctx.small_modes = (small_modes & 63, small_modes >> 6)
         ctx.out_dtype = x_a.dtype
         ctx.shapes = (x_a.shape, x_b.shape)
         ctx.s_a = x_a.shape[0]
@@ -440,7 +496,13 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
         )
         ctx.bias_dtypes = (None if b_a is None else b_a.dtype, None if b_b is None else b_b.dtype)
         weights = tuple(w for w, mode in ((w_a, mode_a), (w_b, mode_b)) if mode != WGRAD_RETURN)
-        ctx.save_for_backward(wq_a, wk_a, wq_b, wk_b, cos, sin, mixed_qkv, *rest, *weights)
+        # The biases whose gradient the backward writes into main_grad (_SMALL_BIAS), a then b.
+        biases = tuple(
+            b
+            for b, modes in ((b_a, ctx.small_modes[0]), (b_b, ctx.small_modes[1]))
+            if _small_mode(modes, _SMALL_BIAS) != WGRAD_RETURN
+        )
+        ctx.save_for_backward(wq_a, wk_a, wq_b, wk_b, cos, sin, mixed_qkv, *rest, *weights, *biases)
 
     @staticmethod
     def backward(ctx, dq, dk, dv, *_):
@@ -456,7 +518,7 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
             k_rstd,
             *rest,
         ) = ctx.saved_tensors
-        blobs, weights = rest[:8], list(rest[8:])
+        blobs, weights = rest[:8], list(rest[8:])  # the weights, then the biases (setup_context)
         (ma, n, k), (mb, _, _) = ctx.mnk
         # The op's rstd are [(m_a + m_b) * heads], stream a's rows first.
         heads = n // (3 * wq_a.shape[0])
@@ -481,9 +543,14 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
                 1,
             ),
         )
+        n_weights = sum(mode != WGRAD_RETURN for mode in ctx.modes)
+        biases = weights[n_weights:]
+        weights = weights[:n_weights]
         for seq, rows, wq, wk, cos, sin, q_rstd, k_rstd, packs, i in streams:
             mode = ctx.modes[i]
             weight = weights.pop(0) if mode != WGRAD_RETURN else None
+            small = ctx.small_modes[i]
+            bias = biases.pop(0) if _small_mode(small, _SMALL_BIAS) != WGRAD_RETURN else None
             want_bias_grad = ctx.needs_input_grad[4 + i]
             grad_x, grad_w, col_sum, dwq, dwk = _qkv_backward(
                 (mixed_qkv[rows], wq, wk, cos, sin, q_rstd, k_rstd, *packs),
@@ -499,13 +566,27 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
                 (
                     grad_x.reshape(ctx.shapes[i]),
                     grad_w,
-                    col_sum.sum(0).to(ctx.bias_dtypes[i]) if want_bias_grad else None,
-                    dwq.sum((0, 1)).to(wq.dtype) if ctx.needs_input_grad[6 + 2 * i] else None,
-                    dwk.sum((0, 1)).to(wk.dtype) if ctx.needs_input_grad[7 + 2 * i] else None,
+                    (
+                        _small_grad(_small_mode(small, _SMALL_BIAS), bias, col_sum, 0, ctx.bias_dtypes[i])
+                        if want_bias_grad
+                        else None
+                    ),
+                    (
+                        _small_grad(_small_mode(small, _SMALL_WQ), wq, dwq, (0, 1), wq.dtype)
+                        if ctx.needs_input_grad[6 + 2 * i]
+                        else None
+                    ),
+                    (
+                        _small_grad(_small_mode(small, _SMALL_WK), wk, dwk, (0, 1), wk.dtype)
+                        if ctx.needs_input_grad[7 + 2 * i]
+                        else None
+                    ),
                 )
             )
         (gx_a, gw_a, gb_a, gwq_a, gwk_a), (gx_b, gw_b, gb_b, gwq_b, gwk_b) = outs
-        return (gx_a, gx_b, gw_a, gw_b, gb_a, gb_b, gwq_a, gwk_a, gwq_b, gwk_b) + (None,) * 8
+        return (gx_a, gx_b, gw_a, gw_b, gb_a, gb_b, gwq_a, gwk_a, gwq_b, gwk_b) + (None,) * (
+            ctx.n_inputs - 10
+        )
 
 
 def mxfp6_qkv_norm_rope(linear, hidden_states, q_norm, k_norm, freqs, strided_v: bool):
@@ -529,6 +610,7 @@ def mxfp6_qkv_norm_rope(linear, hidden_states, q_norm, k_norm, freqs, strided_v:
         linear._mxfp6_operand_layout,
         _precision(linear),
         strided_v,
+        _qkv_small_modes(linear, q_norm.weight, k_norm.weight),
     )[:3]
 
 
@@ -573,6 +655,8 @@ def mxfp6_joint_qkv_norm_rope(linear_a, linear_b, x_a, x_b, norms_a, norms_b, fr
         torch.is_grad_enabled(),
         linear_a._mxfp6_operand_layout,
         _precision(linear_a),
+        _qkv_small_modes(linear_a, norms_a[0].weight, norms_a[1].weight)
+        | (_qkv_small_modes(linear_b, norms_b[0].weight, norms_b[1].weight) << 6),
     )[:3]
 
 

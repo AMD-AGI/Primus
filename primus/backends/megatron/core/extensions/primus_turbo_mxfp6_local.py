@@ -68,6 +68,17 @@ What the layers add over calling ``primus_turbo.pytorch.ops.gemm_fp6``:
   cleared; the ownership patch also discards every record when a step has more than one
   microbatch.
 
+**Small gradients into ``main_grad``** (``mxfp6_fused_small_grads``, with the weight-gradient fusion). The
+gradients a Function reduces itself -- fc1's bias (fused MLP, from the GELU-backward pack's column
+sums) and, in the Flux fusions (``diffusion/flux/mxfp6_fusions``), the QK-norm weights' and the QKV bias's
+(fused QKV path, from the packer's partials and column sums) -- go into the parameter's ``main_grad`` under
+the same three modes as its weight (``_small_grad_mode``), so
+autograd never materialises them as ``.grad`` and the DDP hook adds nothing. ``WGRAD_OVERWRITE`` copies
+(``copy_``) and marks the parameter ``main_grad_overwritten``, which the grad-buffer ownership patch turns
+into an ownership record when the parameter's DDP hook runs (the store itself is inside the compiled
+backward, where nothing can be recorded); ``WGRAD_ACCUMULATE`` adds the gradient rounded to the parameter's
+dtype, exactly what the hook would have added.
+
 **Per-direction precision** (opt-in). ``mxfp6_bwd_fp4_dgrad`` / ``mxfp6_bwd_fp4_wgrad`` run a
 linear's dgrad / wgrad in MXFP4 (A4W4): the packers that write the MXFP6 forward operands write
 the backward's directions as MXFP4 (``"fp4_a"`` / ``"fp4_b"``: tilescale MXFP4 with the 32-point
@@ -316,6 +327,41 @@ def _wgrad(mode, weight, g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, lay
             )
         )
     return torch.empty_like(weight)
+
+
+def _small_grad_mode(module, param) -> int:
+    """Where a small reduction gradient of ``param`` goes (``mxfp6_fused_small_grads``), claiming its
+    ``main_grad`` as ``_select_wgrad_mode`` does for a weight. ``module``: the MXFP6 linear whose settings
+    apply (its ``_mxfp6_fused_small_grads``, ``_mxfp6_fuse_wgrad``, ``_mxfp6_overwrite_allowed``).
+
+    ``WGRAD_OVERWRITE`` also sets ``param.main_grad_overwritten``: the backward stores the whole gradient
+    with ``copy_`` inside the compiled region, so the ownership record is left to the parameter's DDP hook
+    (``grad_buffer_ownership_patches``), which runs after that store; ``zero_grad_buffer`` clears the flag.
+    """
+    if param is None or not module._mxfp6_fused_small_grads or not param.requires_grad:
+        return WGRAD_RETURN
+    mode = _select_wgrad_mode(module._mxfp6_fuse_wgrad, module._mxfp6_overwrite_allowed, param)
+    if mode == WGRAD_OVERWRITE:
+        param.main_grad_overwritten = True
+    return mode
+
+
+def _small_grad(mode, param, partial, dims, out_dtype):
+    """A reduction gradient ``partial.sum(dims)`` (bias column sums, norm-weight partials) in ``mode``.
+
+    Returns what autograd gets: the gradient (``WGRAD_RETURN``, in ``out_dtype``), else a placeholder the
+    DDP hook drops unread. ``WGRAD_OVERWRITE``: copied into ``main_grad`` (the MXFP6 / MXFP4 Flux
+    recipe's ``fused_small_grads`` write, bit for bit). ``WGRAD_ACCUMULATE``: rounded to the parameter's
+    dtype and added, as the hook would have added ``.grad``.
+    """
+    if mode == WGRAD_RETURN:
+        return partial.sum(dims).to(out_dtype)
+    main_grad = param.main_grad
+    if mode == WGRAD_OVERWRITE:
+        main_grad.copy_(partial.sum(dims).to(main_grad.dtype))
+    else:
+        main_grad.add_(partial.sum(dims).to(param.dtype))
+    return torch.empty_like(param)
 
 
 # ---------------------------------------------------------------------------
@@ -632,6 +678,10 @@ def _init_mxfp6_linear(module) -> None:
         getattr(config, "mxfp6_fused_wgrad_accum", False)
     )
     module._mxfp6_overwrite_allowed = not _uses_cuda_graphs(config)
+    # mxfp6_fused_small_grads: only with the weight-gradient fusion (BaseDiffusionConfig checks the keys).
+    module._mxfp6_fused_small_grads = module._mxfp6_fuse_wgrad and bool(
+        getattr(config, "mxfp6_fused_small_grads", False)
+    )
     _publish_turbo_gemm_backend()
     set_default_backend(parse_default_backend(getattr(config, "mxfp6_default_backend", "default")))
     module._mxfp6_operand_layout = _operand_layout()
@@ -792,10 +842,13 @@ class MXFP6MLPFunction(torch.autograd.Function):
     ``operand_layout``: as for ``MXFP6LinearFunction``, per GEMM (``_mlp_layouts``); the fused
     packer writes the activation and fc1's gradient in the layouts their GEMMs read.
     ``precision``: the ``*_FP4`` bits of fc1, and of fc2 shifted by 3 (``_mlp_precision``).
+    ``b1_mode``: where fc1's bias gradient goes (``_small_grad_mode``, ``mxfp6_fused_small_grads``).
     """
 
     @staticmethod
-    def forward(hidden_states, w1, b1, w2, w1_mode, w2_mode, grad_enabled, operand_layout, precision=0):
+    def forward(
+        hidden_states, w1, b1, w2, w1_mode, w2_mode, grad_enabled, operand_layout, precision=0, b1_mode=0
+    ):
         out_dtype = hidden_states.dtype
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         m, k = x.shape
@@ -810,7 +863,8 @@ class MXFP6MLPFunction(torch.autograd.Function):
     def setup_context(ctx, inputs, output):
         hidden_states, w1, b1, w2, w1_mode, w2_mode, grad_enabled, operand_layout, *rest = inputs
         precision = rest[0] if rest else 0
-        ctx.n_inputs = len(inputs)  # ``precision`` may be left to its default
+        ctx.b1_mode = rest[1] if len(rest) > 1 else WGRAD_RETURN
+        ctx.n_inputs = len(inputs)  # ``precision`` / ``b1_mode`` may be left to their defaults
         if not grad_enabled:
             return
         _, y1, *blobs = output
@@ -852,7 +906,7 @@ class MXFP6MLPFunction(torch.autograd.Function):
             g2_packs, y1, blobs, b1, w1, w2, ctx.modes, ctx.mkfh, ctx.layouts, out_dtype, want_b1_grad
         )
         grad_x = grad_x.reshape(ctx.orig_shape)
-        grad_b1 = b1_sum.sum(0).to(ctx.b1_dtype) if want_b1_grad else None
+        grad_b1 = _small_grad(ctx.b1_mode, b1, b1_sum, 0, ctx.b1_dtype) if want_b1_grad else None
         return (grad_x, grad_w1, grad_b1, grad_w2) + (None,) * (ctx.n_inputs - 4)
 
 
@@ -923,6 +977,7 @@ class MXFP6FusedMLP(MLP):
             torch.is_grad_enabled(),
             fc1._mxfp6_operand_layout,
             _mlp_precision(fc1, fc2),
+            _small_grad_mode(fc1, fc1.bias),
         )[0]
         return output, fc2.bias
 

@@ -29,6 +29,15 @@ The patch wraps three Megatron methods and modifies none:
     Rejects any skipped slice that the current iteration did not overwrite,
     before its reduce-scatter can consume stale data.
 
+``DistributedDataParallel._make_backward_post_hook``
+    The DDP backward hook of every parameter (wrapped when the DDP wrapper is
+    built), for one more producer: a parameter its producer marked
+    ``main_grad_overwritten`` (the MXFP6 small gradients,
+    ``mxfp6_fused_small_grads``) had its whole ``main_grad`` stored with
+    ``copy_`` inside a compiled backward, where nothing can be recorded. Its
+    hook runs after that store, so the hook records it. Every other gradient
+    goes through Megatron's hook unchanged.
+
 What makes the skip safe:
 
 - A slice is owned only if the producer logged a beta=0 write to it during the
@@ -239,6 +248,29 @@ def _validate_bucket_group_overwrites(bucket_group, grad_ownership) -> None:
     grad_ownership.validate_overwritten(slices)
 
 
+def _wrap_backward_post_hook(ddp, param, hook, grad_ownership, is_graph_capturing):
+    """The DDP backward hook of ``param`` with the ownership producer of the module docstring."""
+
+    def wrapped(*unused):
+        if (
+            is_graph_capturing()
+            or param not in ddp.param_to_bucket_group
+            or getattr(param, "_cudagraph_wgrad_ready_event", None) is not None
+            or getattr(param, "is_gtp_weight_remat", False)
+        ):
+            return hook(*unused)
+        main_grad = getattr(param, "main_grad", None)
+        if main_grad is None:
+            return hook(*unused)
+        if getattr(param, "grad_added_to_main_grad", False):
+            # Already in main_grad; record a whole-slice store (the producer set the flag with its claim).
+            if getattr(param, "main_grad_overwritten", False):
+                grad_ownership.record_overwrite(main_grad)
+        return hook(*unused)
+
+    return wrapped
+
+
 @register_patch(
     "megatron.core.distributed.grad_buffer_ownership",
     backend="megatron",
@@ -255,17 +287,28 @@ def patch_grad_buffer_ownership(ctx: PatchContext) -> None:
         _ParamAndGradBucketGroup,
         _ParamAndGradBuffer,
     )
+    from megatron.core.transformer.cuda_graphs import is_graph_capturing
     from primus_turbo.pytorch.core import grad_ownership
 
     if getattr(_ParamAndGradBuffer.reset, "_primus_grad_ownership", False):
         return
 
     original_zero_grad_buffer = DistributedDataParallel.zero_grad_buffer
+    original_make_hook = DistributedDataParallel._make_backward_post_hook
     original_reset = _ParamAndGradBuffer.reset
     original_start_grad_sync = _ParamAndGradBucketGroup.start_grad_sync
     args = get_args(ctx)
 
+    def _make_backward_post_hook(self, param):
+        return _wrap_backward_post_hook(
+            self, param, original_make_hook(self, param), grad_ownership, is_graph_capturing
+        )
+
     def zero_grad_buffer(self):
+        # The step's producer flag (main_grad_overwritten: set by a claim in the forward) starts
+        # over with the step.
+        for param in getattr(self, "params_with_grad", ()):
+            param.main_grad_overwritten = False
         seen = _state["seen"]
         if id(self) in seen or not seen:
             _state["owned"] = _rotate_ownership(
@@ -289,6 +332,7 @@ def patch_grad_buffer_ownership(ctx: PatchContext) -> None:
 
     reset._primus_grad_ownership = True
     DistributedDataParallel.zero_grad_buffer = zero_grad_buffer
+    DistributedDataParallel._make_backward_post_hook = _make_backward_post_hook
     _ParamAndGradBuffer.reset = reset
     _ParamAndGradBucketGroup.start_grad_sync = start_grad_sync
 
