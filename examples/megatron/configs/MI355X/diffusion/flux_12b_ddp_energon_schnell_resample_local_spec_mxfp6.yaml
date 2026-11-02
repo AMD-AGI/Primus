@@ -21,6 +21,11 @@
 #   - torch.compile enabled (per_block strategy, compatible with local spec)
 #   - Energon pre-encoded dataset with stored VAE mean/logvar (resample mode)
 
+# 4 HIP hardware queues (the runner exports 2, and this value wins over an exported one): with 2, the
+# parameter all-gathers the forward waits on can share a queue with compute and wait behind it.
+env:
+  GPU_MAX_HW_QUEUES: "4"
+
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
 exp_name: ${PRIMUS_EXP_NAME:flux_12b_ddp_local_mxfp6}
