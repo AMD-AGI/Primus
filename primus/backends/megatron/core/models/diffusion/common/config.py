@@ -47,6 +47,14 @@ class BaseDiffusionConfig(TransformerConfig):
             (default: False)
         mxfp6_fwd_fp4_joint_mlp / _parts / mxfp6_fwd_fp4_joint_txt_proj: Flux joint blocks'
             linears that run the MXFP4 forward (default: off / 'all' / off)
+        mxfp6_fused_qk_rope: Flux QK RMSNorm + RoPE as one Triton kernel per direction (Primus-Turbo's
+            dit_qk_norm_rope; default: False)
+        mxfp6_fused_qkv: Flux QKV projection + QK norm + RoPE as one MXFP6 Function whose backward
+            packs d(mixed_qkv) in the packer's prologue, 'off' / 'auto' / 'on' (default: 'off')
+        mxfp6_strided_v: under mxfp6_fused_qkv, V goes to attention as a strided view of the QKV
+            output instead of a contiguous copy (default: False)
+        mxfp6_joint_qkv: under mxfp6_fused_qkv + mxfp6_strided_v, the joint blocks' two streams
+            write one joint QKV, so q / k / v need no concatenation (default: False)
         sensitive_layers_enabled: Enable sensitive layer configuration (default: False)
         sensitive_layers_start: Number of sensitive layers at start (default: 0)
         sensitive_layers_end: Number of sensitive layers at end (default: 0)
@@ -128,6 +136,19 @@ class BaseDiffusionConfig(TransformerConfig):
     mxfp6_fwd_fp4_joint_mlp: bool = False
     mxfp6_fwd_fp4_joint_mlp_parts: str = "all"
     mxfp6_fwd_fp4_joint_txt_proj: bool = False
+
+    # Flux attention prologue fusions (opt-in). mxfp6_fused_qk_rope: the
+    # QK RMSNorm and the interleaved RoPE as one Triton kernel per direction, per stream before the
+    # joint concatenation. mxfp6_fused_qkv ("off" / "auto": fall back with a warning / "on": raise if
+    # unusable): the QKV projection, the norm and RoPE as one MXFP6 autograd Function whose backward
+    # never writes d(mixed_qkv) -- the packer computes it while staging (Primus-Turbo's QK-norm + RoPE
+    # prologue). mxfp6_strided_v: V reaches attention as a strided view of the QKV output, not a copy.
+    # mxfp6_joint_qkv: the joint blocks' streams project into one buffer, so q / k / v are emitted joint.
+    # The mxfp6_ prefix groups the keys with the MXFP6 recipe: mxfp6_fused_qk_rope also works without fp6.
+    mxfp6_fused_qk_rope: bool = False
+    mxfp6_fused_qkv: str = "off"
+    mxfp6_strided_v: bool = False
+    mxfp6_joint_qkv: bool = False
 
     # Sensitive layer configuration (clean naming, maps to Megatron internals)
     sensitive_layers_enabled: bool = False
@@ -217,7 +238,18 @@ class BaseDiffusionConfig(TransformerConfig):
 
     def _validate_fp6(self):
         """Cross-checks for the Primus-owned MXFP6 fields (before the deferred FP8 settings)."""
+        if self.mxfp6_fused_qkv not in ("off", "auto", "on"):
+            raise ValueError(f"mxfp6_fused_qkv must be 'off', 'auto' or 'on', got {self.mxfp6_fused_qkv!r}.")
+        if self.mxfp6_joint_qkv and not (self.mxfp6_strided_v and self.mxfp6_fused_qkv != "off"):
+            raise ValueError(
+                "mxfp6_joint_qkv needs mxfp6_fused_qkv ('auto' or 'on') and mxfp6_strided_v: v is taken as a "
+                "strided view of the joint QKV output."
+            )
+        if self.mxfp6_strided_v and self.mxfp6_fused_qkv == "off":
+            raise ValueError("mxfp6_strided_v applies to the mxfp6_fused_qkv path; set mxfp6_fused_qkv.")
         if self.fp6 is None:
+            if self.mxfp6_fused_qkv != "off":
+                raise ValueError("mxfp6_fused_qkv needs fp6='mxfp6'.")
             for key in (
                 "mxfp6_fused_wgrad_accum",
                 "mxfp6_fused_mlp",

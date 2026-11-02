@@ -18,6 +18,7 @@ Reference:
     - Megatron-Core: megatron.core.transformer.attention
 """
 
+import warnings
 from dataclasses import dataclass
 from typing import Optional, Tuple, Union
 
@@ -39,6 +40,221 @@ try:
     from megatron.core.transformer.custom_layers.transformer_engine import SplitAlongDim
 except ImportError:
     SplitAlongDim = None
+
+try:  # Primus-Turbo's DiT QK-norm + RoPE op (Triton)
+    from primus_turbo.pytorch.ops import dit_qk_norm_rope, dit_qk_norm_rope_cos_sin
+except ImportError:  # a Primus-Turbo without it, or no triton
+    dit_qk_norm_rope = dit_qk_norm_rope_cos_sin = None
+
+
+# ---------------------------------------------------------------------------
+# QK RMSNorm + RoPE fusions (opt-in; the MXFP6 / MXFP4 Flux recipe's keys)
+#
+# The mxfp6_ prefix groups these keys with the MXFP6 recipe; mxfp6_fused_qk_rope does not need fp6 and
+# works in a bf16 run too.
+#
+#   mxfp6_fused_qk_rope  the QK norm and the interleaved RoPE as one Triton kernel per direction
+#                        (Primus-Turbo's dit_qk_norm_rope), per stream before the joint
+#                        concatenation, reading q and k as strided slices of the QKV output; the split
+#                        happens inside the op, so its backward writes d(mixed_qkv) directly.
+#   mxfp6_fused_qkv      MXFP6 only: the QKV projection, the norm and RoPE as one autograd Function
+#                        whose backward packs d(mixed_qkv) in Primus-Turbo's packer prologue instead
+#                        of writing it ("auto": fall back with a warning when unusable, "on": raise).
+#   mxfp6_strided_v      under mxfp6_fused_qkv, v reaches attention as a strided view of the QKV
+#                        output (no copy).
+#   mxfp6_joint_qkv      under mxfp6_fused_qkv + mxfp6_strided_v, the joint blocks project both
+#                        streams into one buffer: q / k / v come out joint, no torch.cat.
+# Every fused path applies the same norm and rotation the unfused path does (rotary_interleaved;
+# the norm in fp32 rounded once, where the unfused path rounds after the norm and again after RoPE).
+# ---------------------------------------------------------------------------
+
+
+_QK_ROPE_OFF_WARNED = set()  # reasons already reported
+
+
+def _can_fuse_qk_norm_rope(attn, *names: str) -> bool:
+    """Whether ``mxfp6_fused_qk_rope`` applies to this module: the key is set, triton is there, and
+    every QK norm (all four in a joint block) is an RMSNorm with a weight. Decided once, at build time,
+    because the getters and the forward have to agree on who applies the norm. When the key is set but
+    the fusion cannot apply, warns once per reason."""
+    if not getattr(attn.config, "mxfp6_fused_qk_rope", False):
+        return False
+    reason = ""
+    if dit_qk_norm_rope is None:
+        reason = "this Primus-Turbo has no dit_qk_norm_rope (primus_turbo.pytorch.ops)"
+    else:
+        for name in names or ("q_layernorm", "k_layernorm"):
+            norm = getattr(attn, name, None)
+            if not isinstance(norm, torch.nn.RMSNorm) or norm.weight is None or norm.eps is None:
+                reason = f"{name} is {type(norm).__name__}, not a torch.nn.RMSNorm with a weight and an eps"
+                break
+    if reason:
+        if reason not in _QK_ROPE_OFF_WARNED:
+            _QK_ROPE_OFF_WARNED.add(reason)
+            warnings.warn(f"mxfp6_fused_qk_rope: the QK norm and RoPE stay unfused: {reason}", stacklevel=3)
+        return False
+    return True
+
+
+def _slice_rope(rotary_pos_emb, lo: int, hi):
+    """Positions [lo, hi) of a (q_pos_emb, k_pos_emb) pair, keeping ``k is q`` when it was (the
+    whole-QKV fusions take one table for both)."""
+    if rotary_pos_emb is None:
+        return None
+    q, k = rotary_pos_emb
+    q_slice = q[lo:hi]
+    return (q_slice, q_slice if k is q else k[lo:hi])
+
+
+def _apply_qk_norm_rope(attn, query, key, q_norm, k_norm, out_dtype, rotary_pos_emb, packed_seq_params):
+    """QK norm then RoPE on separate q and k, unfused (the step's shapes are not the whole-QKV op's: GQA, packed
+    sequences, per-stream tables that differ for q and k).
+
+    Callers that enable the fusion get q and k back from the projection *before* the norm, so
+    every path out of here applies it."""
+    q_pos_emb, k_pos_emb = rotary_pos_emb if rotary_pos_emb is not None else (None, None)
+    cu_q = packed_seq_params.cu_seqlens_q if packed_seq_params is not None else None
+    cu_kv = packed_seq_params.cu_seqlens_kv if packed_seq_params is not None else None
+    query = q_norm(query).to(out_dtype)
+    key = k_norm(key).to(out_dtype)
+    if q_pos_emb is not None:
+        query = apply_rotary_pos_emb(query, q_pos_emb, config=attn.config, cu_seqlens=cu_q)
+        key = apply_rotary_pos_emb(key, k_pos_emb, config=attn.config, cu_seqlens=cu_kv)
+    return query, key
+
+
+def _apply_qkv_norm_rope(attn, mixed_qkv, split_arg_list, q_norm, k_norm, rotary_pos_emb, packed_seq_params):
+    """Split the QKV output into q, k, v with the QK norm and RoPE applied (``mxfp6_fused_qk_rope``).
+
+    The whole-QKV op takes the projection output, so its backward writes d(mixed_qkv) at stride 3D
+    instead of leaving autograd a concatenation of dq / dk / dv."""
+    D = attn.hidden_size_per_attention_head
+    q_pos_emb, k_pos_emb = rotary_pos_emb if rotary_pos_emb is not None else (None, None)
+    fusable = (
+        packed_seq_params is None
+        and q_pos_emb is not None
+        and mixed_qkv.dim() == 4
+        # MHA only: under GQA the q columns are wider than one head and not at 0, D, 2D.
+        and mixed_qkv.shape[-1] == 3 * D
+        and k_pos_emb is q_pos_emb
+        and q_pos_emb.shape[-1] == D
+        and q_norm.eps == k_norm.eps
+        # The op takes norm weights in the activations' dtype (known at run time: a torch.nn.RMSNorm starts fp32).
+        and q_norm.weight.dtype == mixed_qkv.dtype
+        and k_norm.weight.dtype == mixed_qkv.dtype
+        and mixed_qkv.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and 16 <= D <= 256
+        and D & (D - 1) == 0
+        # One table row per position, or per (position, batch element).
+        and q_pos_emb.dim() == 4
+        and q_pos_emb.shape[0] == mixed_qkv.shape[0]
+        and q_pos_emb.shape[1] in (1, mixed_qkv.shape[1])
+    )
+    if fusable:
+        cos, sin = dit_qk_norm_rope_cos_sin(q_pos_emb, mixed_qkv.dtype)
+        # round_normed=False: the norm is rounded once, after the RoPE (the fp32 arithmetic of the unfused
+        # kernels this replaced).
+        return dit_qk_norm_rope(
+            mixed_qkv,
+            q_norm.weight,
+            k_norm.weight,
+            cos,
+            sin,
+            q_norm.eps,
+            layout="sbhd",
+            rope="interleaved" if attn.config.rotary_interleaved else "half",
+            round_normed=False,
+        )
+    query, key, value = torch.split(mixed_qkv, split_arg_list, dim=3)
+    query = query.reshape(query.size(0), query.size(1), -1, D)
+    query, key = _apply_qk_norm_rope(
+        attn, query, key, q_norm, k_norm, value.dtype, rotary_pos_emb, packed_seq_params
+    )
+    return query, key, value
+
+
+def fused_qkv_unusable_reason(attn, linear, q_norm, k_norm) -> str:
+    """Why ``mxfp6_fused_qkv`` cannot be used for this module, or ``""`` if it can. Checked at build
+    time; every branch is a path the fused Function does not reproduce."""
+    if getattr(attn.config, "mxfp6_fused_qkv", "off") == "off":
+        return "mxfp6_fused_qkv is off"
+    try:
+        from primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local import (
+            MXFP6ColumnParallelLinear,
+        )
+        from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+            QKV_PROLOGUE_HEAD_DIM,
+            qkv_prologue_unavailable_reason,
+        )
+    except ImportError as exc:
+        return f"the MXFP6 layers are unavailable ({exc})"
+    reason = qkv_prologue_unavailable_reason()
+    if reason:
+        return reason
+    if not isinstance(linear, MXFP6ColumnParallelLinear):
+        return f"linear_qkv is {type(linear).__name__}, not an MXFP6 column-parallel linear"
+    if linear.skip_bias_add:
+        return "linear_qkv adds its bias outside the GEMM, so the norm's input is not its output"
+    for name, norm in (("q", q_norm), ("k", k_norm)):
+        if not isinstance(norm, torch.nn.RMSNorm) or norm.weight is None or norm.eps is None:
+            return f"the {name} norm is not an RMSNorm with a weight and an eps"
+    if q_norm.eps != k_norm.eps:
+        return "the fused op carries one epsilon for both norms"
+    # The prologue pairs elements 2i and 2i + 1; nothing in the operands shows the convention.
+    if not attn.config.rotary_interleaved:
+        return "the prologue implements interleaved rotary only, and rotary_interleaved is False"
+    d = attn.hidden_size_per_attention_head
+    if d != QKV_PROLOGUE_HEAD_DIM:
+        return f"the prologue's tile width is head_dim, which must be {QKV_PROLOGUE_HEAD_DIM}, got {d}"
+    heads = attn.num_attention_heads_per_partition
+    if heads % 2:
+        return f"the prologue needs an even head count, got {heads}"
+    if attn.num_query_groups_per_partition != heads:
+        return "GQA puts the q / k / v slices off the prologue's stride-3D geometry"
+    return ""
+
+
+def joint_qkv_unusable_reason(attn) -> str:
+    """Why the joint blocks' streams cannot share one QKV Function (``mxfp6_joint_qkv``), or ``""``.
+
+    The joint Function carries one norm epsilon for all four QK norms; ``fused_qkv_unusable_reason``
+    already requires q and k of each stream to agree."""
+    if attn.q_layernorm.eps != attn.added_q_layernorm.eps:
+        return "the two streams' QK norms have different epsilons, and the joint Function carries one"
+    return ""
+
+
+def _init_fused_qkv_mxfp6(attn, reason: str) -> None:
+    """Set ``attn._fused_qkv_mxfp6`` from a reason string, honouring ``mxfp6_fused_qkv``."""
+    mode = getattr(attn.config, "mxfp6_fused_qkv", "off")
+    attn._fused_qkv_mxfp6 = reason == ""
+    attn._mxfp6_strided_v = bool(getattr(attn.config, "mxfp6_strided_v", False))
+    attn._mxfp6_joint_qkv = bool(getattr(attn.config, "mxfp6_joint_qkv", False))
+    if reason and mode == "on":
+        raise RuntimeError(f"mxfp6_fused_qkv='on' but the fused QKV path is unusable: {reason}")
+    if reason and mode == "auto":
+        warnings.warn(f"mxfp6_fused_qkv: falling back to the unfused QKV path: {reason}", stacklevel=3)
+
+
+def _fused_qkv_rope_ok(attn, hidden_states, q_norm, k_norm, rotary_pos_emb, packed_seq_params) -> bool:
+    """Whether this step's tensors suit the fused QKV Function (the runtime half of the check).
+
+    The norm weights must have the activations' dtype -- only knowable at run time (a
+    ``torch.nn.RMSNorm`` starts fp32 and ``Float16Module`` casts it later) -- and the RoPE table one
+    row per (position, batch): the prologue indexes it by packer row."""
+    if rotary_pos_emb is None or packed_seq_params is not None:
+        return False
+    if q_norm.weight.dtype != hidden_states.dtype or k_norm.weight.dtype != hidden_states.dtype:
+        return False
+    q_pos_emb, k_pos_emb = rotary_pos_emb
+    return (
+        q_pos_emb is not None
+        and k_pos_emb is q_pos_emb
+        and q_pos_emb.shape[-1] == attn.hidden_size_per_attention_head
+        and hidden_states.dim() == 3
+        and q_pos_emb.shape[0] == hidden_states.shape[0]
+        and q_pos_emb.shape[1] == hidden_states.shape[1]
+    )
 
 
 @dataclass
@@ -229,12 +445,34 @@ class JointSelfAttention(Attention):
         else:
             self.added_k_layernorm = None
 
-    def _split_qkv(self, mixed_qkv: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        # QK norm + RoPE fusions (module docstring of the fusions above). Both streams qualify
+        # together or neither: the two getters and the concatenation are one dataflow.
+        self._fused_qk_rope = _can_fuse_qk_norm_rope(
+            self, "q_layernorm", "k_layernorm", "added_q_layernorm", "added_k_layernorm"
+        )
+        reasons = [
+            fused_qkv_unusable_reason(self, self.linear_qkv, self.q_layernorm, self.k_layernorm),
+            fused_qkv_unusable_reason(
+                self, getattr(self, "added_linear_qkv", None), self.added_q_layernorm, self.added_k_layernorm
+            ),
+        ]
+        _init_fused_qkv_mxfp6(self, next((r for r in reasons if r), ""))
+        if self._mxfp6_joint_qkv and self._fused_qkv_mxfp6:
+            joint_reason = joint_qkv_unusable_reason(self)
+            if joint_reason:
+                warnings.warn(
+                    f"mxfp6_joint_qkv: the streams project separately: {joint_reason}", stacklevel=2
+                )
+                self._mxfp6_joint_qkv = False
+
+    def _split_qkv(self, mixed_qkv: Tensor, split: bool = True):
         """
         Split mixed QKV tensor into separate Q, K, V tensors.
 
         Args:
             mixed_qkv: Combined QKV tensor [seq, batch, hidden]
+            split: When False, stop after the reshape and return ``(mixed_qkv, split_arg_list)``
+                (``mxfp6_fused_qk_rope``: the fused op splits, so its backward writes d(mixed_qkv)).
 
         Returns:
             Tuple of (query, key, value) tensors
@@ -259,6 +497,8 @@ class JointSelfAttention(Attention):
             self.hidden_size_per_attention_head,
             self.hidden_size_per_attention_head,
         ]
+        if not split:
+            return mixed_qkv, split_arg_list
 
         # Split tensor
         if SplitAlongDim is not None:
@@ -288,6 +528,8 @@ class JointSelfAttention(Attention):
         """
         # Project to QKV: [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn)]
         mixed_qkv, _ = self.linear_qkv(hidden_states)
+        if self._fused_qk_rope:  # the fused op splits and normalizes; see forward
+            return self._split_qkv(mixed_qkv, split=False)
 
         # Split into Q, K, V
         query, key, value = self._split_qkv(mixed_qkv)
@@ -316,6 +558,8 @@ class JointSelfAttention(Attention):
         """
         # Project to QKV
         mixed_qkv, _ = self.added_linear_qkv(added_hidden_states)
+        if self._fused_qk_rope:  # as in get_query_key_value_tensors
+            return self._split_qkv(mixed_qkv, split=False)
 
         # Split into Q, K, V
         query, key, value = self._split_qkv(mixed_qkv)
@@ -328,6 +572,109 @@ class JointSelfAttention(Attention):
             key = self.added_k_layernorm(key)
 
         return query, key, value
+
+    def _joint_qkv(
+        self, hidden_states, additional_hidden_states, rotary_pos_emb, inference_params, packed_seq_params
+    ):
+        """q, k, v over the joint sequence ``[added; main]``, and whether RoPE is already applied.
+
+        Unfused: both getters, then the concatenation. ``mxfp6_fused_qk_rope``: the norm and RoPE per
+        stream on its slice of the table (RoPE is positionwise), then the concatenation.
+        ``mxfp6_fused_qkv``: the MXFP6 Function per stream, or with ``mxfp6_joint_qkv`` one Function for
+        both streams that emits q / k / v joint (no concatenation)."""
+        n_added = additional_hidden_states.shape[0]
+        # Splitting the table per stream needs it laid out over the joint sequence, with nothing
+        # downstream re-indexing it.
+        per_stream_rope = (
+            inference_params is None
+            and packed_seq_params is None
+            and rotary_pos_emb is not None
+            and rotary_pos_emb[0].shape[0] == n_added + hidden_states.shape[0]
+        )
+        added_rope = _slice_rope(rotary_pos_emb, 0, n_added) if per_stream_rope else None
+        main_rope = _slice_rope(rotary_pos_emb, n_added, None) if per_stream_rope else None
+
+        # Both streams or neither.
+        use_mxfp6 = (
+            self._fused_qkv_mxfp6
+            and _fused_qkv_rope_ok(
+                self,
+                additional_hidden_states,
+                self.added_q_layernorm,
+                self.added_k_layernorm,
+                added_rope,
+                packed_seq_params,
+            )
+            and _fused_qkv_rope_ok(
+                self, hidden_states, self.q_layernorm, self.k_layernorm, main_rope, packed_seq_params
+            )
+        )
+        if use_mxfp6:
+            from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                joint_qkv_pair_ok,
+                mxfp6_joint_qkv_norm_rope,
+                mxfp6_qkv_norm_rope,
+            )
+
+            if self._mxfp6_joint_qkv and joint_qkv_pair_ok(
+                self.added_linear_qkv, self.linear_qkv, additional_hidden_states, hidden_states
+            ):
+                query, key, value = mxfp6_joint_qkv_norm_rope(
+                    self.added_linear_qkv,
+                    self.linear_qkv,
+                    additional_hidden_states,
+                    hidden_states,
+                    (self.added_q_layernorm, self.added_k_layernorm),
+                    (self.q_layernorm, self.k_layernorm),
+                    rotary_pos_emb[0],
+                )
+                return query, key, value, True
+            added_query, added_key, added_value = mxfp6_qkv_norm_rope(
+                self.added_linear_qkv,
+                additional_hidden_states,
+                self.added_q_layernorm,
+                self.added_k_layernorm,
+                added_rope[0],
+                self._mxfp6_strided_v,
+            )
+            query, key, value = mxfp6_qkv_norm_rope(
+                self.linear_qkv,
+                hidden_states,
+                self.q_layernorm,
+                self.k_layernorm,
+                main_rope[0],
+                self._mxfp6_strided_v,
+            )
+            fused_rope_applied = True
+        elif self._fused_qk_rope:
+            (main_qkv, main_split) = self.get_query_key_value_tensors(hidden_states)
+            (added_qkv, added_split) = self.get_added_query_key_value_tensors(additional_hidden_states)
+            added_query, added_key, added_value = _apply_qkv_norm_rope(
+                self,
+                added_qkv,
+                added_split,
+                self.added_q_layernorm,
+                self.added_k_layernorm,
+                added_rope,
+                packed_seq_params,
+            )
+            query, key, value = _apply_qkv_norm_rope(
+                self, main_qkv, main_split, self.q_layernorm, self.k_layernorm, main_rope, packed_seq_params
+            )
+            # Without a per-stream table the helpers applied the norm only; RoPE follows the cat.
+            fused_rope_applied = per_stream_rope
+        else:
+            query, key, value = self.get_query_key_value_tensors(hidden_states)
+            added_query, added_key, added_value = self.get_added_query_key_value_tensors(
+                additional_hidden_states
+            )
+            fused_rope_applied = False
+
+        # Concatenate streams: [added; main]
+        query = torch.cat([added_query, query], dim=0)
+        key = torch.cat([added_key, key], dim=0)
+        value = torch.cat([added_value, value], dim=0)
+        return query, key, value, fused_rope_applied
 
     def forward(
         self,
@@ -360,14 +707,9 @@ class JointSelfAttention(Attention):
         if rotary_pos_emb is not None and not isinstance(rotary_pos_emb, tuple):
             rotary_pos_emb = (rotary_pos_emb,) * 2
 
-        # Get Q, K, V for both streams
-        query, key, value = self.get_query_key_value_tensors(hidden_states)
-        added_query, added_key, added_value = self.get_added_query_key_value_tensors(additional_hidden_states)
-
-        # Concatenate streams: [added; main]
-        query = torch.cat([added_query, query], dim=0)
-        key = torch.cat([added_key, key], dim=0)
-        value = torch.cat([added_value, value], dim=0)
+        query, key, value, fused_rope_applied = self._joint_qkv(
+            hidden_states, additional_hidden_states, rotary_pos_emb, inference_params, packed_seq_params
+        )
 
         # Adjust for inference (KV caching, etc.)
         query, key, value, rotary_pos_emb, attn_mask_type, *_ = self._adjust_key_value_for_inference(
@@ -381,7 +723,7 @@ class JointSelfAttention(Attention):
             value = value.squeeze(1)
 
         # Apply RoPE position embeddings
-        if rotary_pos_emb is not None:
+        if rotary_pos_emb is not None and not fused_rope_applied:
             q_pos_emb, k_pos_emb = rotary_pos_emb
 
             cu_seqlens_q = packed_seq_params.cu_seqlens_q if packed_seq_params is not None else None
@@ -513,6 +855,64 @@ class FluxSingleAttention(SelfAttention):
             tp_comm_buffer_name="proj",
         )
 
+        # QK norm + RoPE fusions; decided once, so the getter and the forward agree on who
+        # applies the norm.
+        self._fused_qk_rope = _can_fuse_qk_norm_rope(self)
+        _init_fused_qkv_mxfp6(
+            self, fused_qkv_unusable_reason(self, self.linear_qkv, self.q_layernorm, self.k_layernorm)
+        )
+
+    def get_query_key_value_tensors(self, *args, **kwargs):
+        """Megatron's getter; under ``mxfp6_fused_qk_rope`` it stops before the split and the norm
+        (``(mixed_qkv, split_arg_list)``) and the forward finishes the job."""
+        if self._fused_qk_rope:
+            return super().get_query_key_value_tensors(*args, split_qkv=False, **kwargs)
+        return super().get_query_key_value_tensors(*args, **kwargs)
+
+    def _single_qkv(
+        self, hidden_states, key_value_states, rotary_pos_emb, inference_params, packed_seq_params
+    ):
+        """q, k, v and whether RoPE is already applied (the fusions above)."""
+        # KV caching and packed sequences re-index q and k later, so they keep the original order
+        # and get no rotation folded in here.
+        rope_here = inference_params is None and packed_seq_params is None
+        if self._fused_qkv_mxfp6 and _fused_qkv_rope_ok(
+            self,
+            hidden_states,
+            self.q_layernorm,
+            self.k_layernorm,
+            rotary_pos_emb if rope_here else None,
+            packed_seq_params,
+        ):
+            from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                mxfp6_qkv_norm_rope,
+            )
+
+            query, key, value = mxfp6_qkv_norm_rope(
+                self.linear_qkv,
+                hidden_states,
+                self.q_layernorm,
+                self.k_layernorm,
+                rotary_pos_emb[0],
+                self._mxfp6_strided_v,
+            )
+            return query, key, value, True
+        qkv = self.get_query_key_value_tensors(hidden_states, key_value_states)
+        if self._fused_qk_rope:
+            mixed_qkv, split_arg_list = qkv
+            query, key, value = _apply_qkv_norm_rope(
+                self,
+                mixed_qkv,
+                split_arg_list,
+                self.q_layernorm,
+                self.k_layernorm,
+                rotary_pos_emb if rope_here else None,
+                packed_seq_params,
+            )
+            return query, key, value, rope_here
+        query, key, value = qkv
+        return query, key, value, False
+
     def forward(
         self,
         hidden_states: Tensor,
@@ -543,7 +943,9 @@ class FluxSingleAttention(SelfAttention):
             rotary_pos_emb = (rotary_pos_emb,) * 2
 
         # Get Q, K, V
-        query, key, value = self.get_query_key_value_tensors(hidden_states, key_value_states)
+        query, key, value, fused_rope_applied = self._single_qkv(
+            hidden_states, key_value_states, rotary_pos_emb, inference_params, packed_seq_params
+        )
 
         # Adjust for inference
         query, key, value, rotary_pos_emb, attn_mask_type, *_ = self._adjust_key_value_for_inference(
@@ -557,7 +959,7 @@ class FluxSingleAttention(SelfAttention):
             value = value.squeeze(1)
 
         # Apply RoPE position embeddings
-        if rotary_pos_emb is not None:
+        if rotary_pos_emb is not None and not fused_rope_applied:
             q_pos_emb, k_pos_emb = rotary_pos_emb
 
             cu_seqlens_q = packed_seq_params.cu_seqlens_q if packed_seq_params is not None else None

@@ -89,3 +89,17 @@ Forward healing moves the MXFP4 forwards back to MXFP6 at a preset iteration. Th
 
 The healed set is a function of the iteration only, so every rank switches the same layers at the same step and a
 resumed run lands in the same state. The first step after a switch recompiles the healed variant of each block.
+
+## Attention prologue fusions (Flux)
+
+These keys fuse the Flux attention prologue: the QKV projection, the QK RMSNorm and the interleaved RoPE. They
+need Primus-Turbo's `dit_qk_norm_rope` (`primus_turbo.pytorch.ops`); the MXFP6 ones also need its `return_rstd`
+option and its MXFP6 packer prologue for the QK-norm + RoPE backward. The `mxfp6_` prefix groups the keys with the
+MXFP6 recipe: `mxfp6_fused_qk_rope` also works without `fp6`.
+
+| key | default | needs | what it does |
+|---|---|---|---|
+| `mxfp6_fused_qk_rope` | `false` | Turbo's `dit_qk_norm_rope`; every QK norm a `torch.nn.RMSNorm` | The QK norm and RoPE as one kernel per direction, per stream. When it cannot apply (no op, or a norm that is not an RMSNorm with a weight), a warning gives the reason and the path stays unfused. A step whose shapes the op does not take (grouped-query attention, packed sequences, norm weights of another dtype than the activations) runs the unfused norm and RoPE. |
+| `mxfp6_fused_qkv` | `off` | `fp6` | `auto` / `on`: the QKV projection, norm and RoPE as one MXFP6 autograd Function whose backward packs d(QKV) in the packer's prologue instead of writing it. `auto` falls back with a warning when unusable (non-interleaved RoPE, head_dim other than the prologue's, GQA, odd head count, different q / k norm epsilons, a Turbo without `return_rstd`, ...), `on` raises. |
+| `mxfp6_strided_v` | `false` | `mxfp6_fused_qkv` | v reaches attention as a strided view of the QKV output instead of a copy (in a joint block with `mxfp6_joint_qkv`, one view over both streams). |
+| `mxfp6_joint_qkv` | `false` | `mxfp6_fused_qkv`, `mxfp6_strided_v` | The joint blocks' two streams project into one buffer and one `dit_qk_norm_rope` call writes the joint q / k and a joint v view, so nothing is concatenated. When the two streams' norm epsilons differ, a warning says so and the streams project separately. |
