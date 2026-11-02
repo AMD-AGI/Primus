@@ -68,7 +68,8 @@ class BaseDiffusionConfig(TransformerConfig):
         mxfp6_joint_proj: Flux joint blocks' two attention out-projections as one MXFP6 Function whose
             dgrads write one dO (default: False)
         mxfp6_fused_small_grads: the small reduction gradients of the MXFP6 Functions (QK-norm weights,
-            QKV bias, fc1 bias) written into main_grad by the Function (default: False)
+            QKV bias, fc1 bias; fc2 bias when a single block's Function takes it from its gradient
+            pack) written into main_grad by the Function (default: False)
         mxfp6_ln_mod_strided: the fused LN-modulate reads the AdaLN scale / shift chunks in place,
             no contiguous copies (default: False)
         mxfp6_fused_ln_mod_bwd: single-pass LN-modulate backward (default: False)
@@ -186,7 +187,8 @@ class BaseDiffusionConfig(TransformerConfig):
 
     # Small gradients and the LN-modulate backward (opt-in).
     # mxfp6_fused_small_grads: the MXFP6 Functions write the gradients they reduce themselves -- the
-    # QK-norm weights' and the QKV bias's (fused QKV path) and fc1's bias (fused MLP) -- into main_grad,
+    # QK-norm weights' and the QKV bias's (fused QKV path), fc1's bias (fused MLP) and fc2's when a single
+    # block's Function takes it from its gradient pack (mxfp6_*_pack_bias) -- into main_grad,
     # under the same rule as their weight gradient (mxfp6_fused_wgrad_accum: a beta=0 overwrite the
     # grad-buffer ownership patch may skip clearing when the step has one microbatch, else an add), so
     # they reach neither autograd's .grad nor the DDP hook's add.

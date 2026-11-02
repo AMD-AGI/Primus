@@ -71,8 +71,10 @@ What the layers add over calling ``primus_turbo.pytorch.ops.gemm_fp6``:
 **Small gradients into ``main_grad``** (``mxfp6_fused_small_grads``, with the weight-gradient fusion). The
 gradients a Function reduces itself -- fc1's bias (fused MLP, from the GELU-backward pack's column
 sums) and, in the Flux fusions (``diffusion/flux/mxfp6_fusions``), the QK-norm weights' and the QKV bias's
-(fused QKV path, from the packer's partials and column sums) -- go into the parameter's ``main_grad`` under
-the same three modes as its weight (``_small_grad_mode``), so
+(fused QKV path, from the packer's partials and column sums) and a single block's fc1 and fc2 biases
+(shared-pack / gated Functions, fc2's when taken from the gradient pack's column sums:
+``mxfp6_shared_grad_pack_bias`` / ``mxfp6_gate_mul_pack_bias``) -- go into the parameter's ``main_grad``
+under the same three modes as its weight (``_small_grad_mode``), so
 autograd never materialises them as ``.grad`` and the DDP hook adds nothing. ``WGRAD_OVERWRITE`` copies
 (``copy_``) and marks the parameter ``main_grad_overwritten``, which the grad-buffer ownership patch turns
 into an ownership record when the parameter's DDP hook runs (the store itself is inside the compiled

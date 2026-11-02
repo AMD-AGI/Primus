@@ -15,7 +15,8 @@ GPU: AdaLN's LN-modulate with every option (Primus-Turbo's ``fused_ln_modulate``
 two-kernel ops at ``opts == 0`` (dx and dshift bit for bit, dscale within one bf16 rounding of its fp32 partial
 sums; strided chunks bit for bit the copies), the compiled pass rewriting the add with the same gradients (the
 ops themselves, incl. the gradient-sum op, are tested in Primus-Turbo, ``test_ln_modulate.py``);
-the MXFP6 QKV / joint QKV / MLP Functions writing the bias and norm-weight gradients into ``main_grad`` bit for
+the MXFP6 QKV / joint QKV / MLP Functions and a single block's shared-pack / gated Functions (fc1's bias, fc2's
+from the pack) writing the bias and norm-weight gradients into ``main_grad`` bit for
 bit what autograd returns (overwrite) or added to it (accumulate).
 """
 
@@ -205,6 +206,19 @@ class TestSmallGradMode:
         assert fm._small_mode(modes, fm._SMALL_BIAS) == mx.WGRAD_OVERWRITE
         assert fm._small_mode(modes, fm._SMALL_WQ) == mx.WGRAD_OVERWRITE
         assert fm._small_mode(modes, fm._SMALL_WK) == mx.WGRAD_RETURN
+
+    @pytest.mark.parametrize("b2_from_pack", [False, True])
+    def test_mlp_proj_modes_pack(self, one_microbatch, b2_from_pack):
+        """The single block's pair (mxfp6_shared_grad_pack / mxfp6_gate_mul_pack): fc1's bias always, fc2's only
+        when the Function takes it from the pack (mxfp6_shared_grad_pack_bias / mxfp6_gate_mul_pack_bias)."""
+        fc1 = SimpleNamespace(bias=_Param(8), **vars(_module()))
+        fc2 = SimpleNamespace(bias=_Param(4), **vars(_module()))
+        with torch.enable_grad():
+            modes = fm._mlp_proj_small_modes(SimpleNamespace(linear_fc1=fc1, linear_fc2=fc2), b2_from_pack)
+        assert fm._small_mode(modes, fm._SMALL_B1) == mx.WGRAD_OVERWRITE
+        want = mx.WGRAD_OVERWRITE if b2_from_pack else mx.WGRAD_RETURN
+        assert fm._small_mode(modes, fm._SMALL_B2) == want
+        assert bool(getattr(fc2.bias, "grad_added_to_main_grad", False)) == b2_from_pack
 
 
 class TestSmallGradWrite:
@@ -508,3 +522,61 @@ class TestSmallGradsGPU:
         assert torch.equal(got[2].main_grad, ref[2].grad)
         for i in (0, 1, 3):
             assert torch.equal(got[i].grad, ref[i].grad)
+
+    # The single block's Functions (mxfp6_shared_grad_pack, mxfp6_gate_mul_pack; S, B, K, F, layout policy, precision):
+    # the AITER blob at narrow widths, and tilescale with the MXFP4 backward, also with the two-segment GEMM.
+    @pytest.mark.parametrize(
+        "shape,tilescale,prec,cat",
+        [
+            ((64, 8, 256, 1024), "aiter", 0, False),
+            ((64, 8, 3072, 12288), "auto", mx.DGRAD_FP4 | mx.WGRAD_FP4, False),
+            ((512, 32, 3072, 12288), "auto", mx.DGRAD_FP4 | mx.WGRAD_FP4, True),
+        ],
+    )
+    @pytest.mark.parametrize("gated", [False, True])
+    @pytest.mark.parametrize("mode", [mx.WGRAD_OVERWRITE, mx.WGRAD_ACCUMULATE])
+    def test_mlp_proj_functions(self, shape, tilescale, prec, cat, gated, mode):
+        if cat and not gated:
+            pytest.skip("the two-segment GEMM is the gated Function's")
+        s, b, k, f = shape
+        d = dict(
+            x=_rnd(s, b, k, seed=100),
+            w1=_rnd(f, k, seed=101, scale=k**-0.5),
+            b1=_rnd(f, seed=102, scale=0.1),
+            w2=_rnd(k, f, seed=103, scale=f**-0.5),
+            o=_rnd(s, b, k, seed=104),
+            wp=_rnd(k, k, seed=105, scale=k**-0.5),
+            b2=_rnd(k, seed=106, scale=0.1),
+            gate=_rnd(b, k, seed=107, scale=0.5),
+            res=_rnd(s, b, k, seed=108),
+        )
+        dy = _rnd(s, b, k, seed=109)
+        names = ("x", "w1", "b1", "w2", "o", "wp", "b2", "gate", "res")
+        fargs = (mx.WGRAD_RETURN,) * 3 + (True, tilescale, prec | (prec << 3), prec)
+
+        def run(small):
+            leaves = [d[n].clone().requires_grad_(True) for n in names]
+            for t in (leaves[2], leaves[6]):
+                t.main_grad = (
+                    torch.ones_like(t) if mode == mx.WGRAD_ACCUMULATE else torch.full_like(t, float("nan"))
+                )
+            x, w1, b1, w2, o, wp, b2, gate, res = leaves
+            if gated:  # b2 from the pack (mxfp6_gate_mul_pack_bias)
+                out = fm.MXFP6GatedMLPProjFunction.apply(
+                    x, w1, b1, w2, o, wp, b2, gate, res if cat else None, *fargs, True, small
+                )[0]
+                y = out if cat else res + out
+            else:  # b2 from the pack (mxfp6_shared_grad_pack_bias)
+                out = fm.MXFP6MLPProjFunction.apply(x, w1, b1, w2, o, wp, b2, *fargs, small)
+                y = out[0] + b2.detach() + out[1]
+            y.backward(dy)
+            return leaves
+
+        ref = run(0)
+        got = run((mode << fm._SMALL_B1) | (mode << fm._SMALL_B2))
+        for i, (r, t) in enumerate(zip(ref, got)):
+            if i in (2, 6):  # b1, b2: into main_grad
+                want = r.grad if mode == mx.WGRAD_OVERWRITE else torch.ones_like(r) + r.grad
+                assert torch.equal(t.main_grad, want), names[i]
+            elif r.grad is not None:
+                assert torch.equal(t.grad, r.grad), names[i]

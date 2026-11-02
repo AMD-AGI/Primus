@@ -854,9 +854,17 @@ def _mlp_proj_fwd(x, w1, b1, w2, o, wp, grad_enabled, layouts, out_dtype, run_ge
     return mlp_out, y1, blobs, proj_out, cols
 
 
-def _save_mlp_proj(ctx, x, w1, b1, w2, o, wp, modes, plan, y1, blobs, cols, extra=()):
+def _save_mlp_proj(ctx, x, w1, b1, w2, o, wp, modes, plan, y1, blobs, cols, extra=(), small_modes=0, b2=None):
+    """Saves for ``_mlp_proj_bwd``. ``small_modes``: ``_mlp_proj_small_modes`` (fc1's and fc2's bias gradients,
+    ``mxfp6_fused_small_grads``); ``b2`` is saved (``ctx.saved_b2``) when its gradient goes into ``main_grad``.
+    """
     w1_mode, w2_mode, wp_mode = modes
     ctx.modes = modes
+    ctx.b1_mode = _small_mode(small_modes, _SMALL_B1)
+    ctx.b2_mode = _small_mode(small_modes, _SMALL_B2)
+    ctx.saved_b2 = b2 is not None and ctx.b2_mode != WGRAD_RETURN
+    if ctx.saved_b2:
+        extra = tuple(extra) + (b2,)
     ctx.layouts = plan
     ctx.out_dtype = x.dtype
     ctx.x_shape = x.shape
@@ -885,8 +893,21 @@ def _mlp_proj_bwd(ctx, saved, g_packs):
         g_packs, y1, blobs, b1, w1, w2, (w1_mode, w2_mode), ctx.mkfh, mlp_layouts, ctx.out_dtype, want_b1_grad
     )
     grad_o, grad_wp = _linear_bwd(g_packs, cols, wp_mode, wp, ctx.pmnk, proj_layouts, ctx.out_dtype)
-    grad_b1 = b1_sum.sum(0).to(ctx.b1_dtype) if want_b1_grad else None
+    grad_b1 = _small_grad(ctx.b1_mode, b1, b1_sum, 0, ctx.b1_dtype) if want_b1_grad else None
     return grad_x.reshape(ctx.x_shape), grad_w1, grad_b1, grad_w2, grad_o.reshape(ctx.o_shape), grad_wp
+
+
+# Packed small-gradient modes of a single block's pair (``_small_mode``): fc1's bias, and fc2's when the Function
+# takes its gradient from the pack's column sums (mxfp6_shared_grad_pack_bias / mxfp6_gate_mul_pack_bias).
+_SMALL_B1, _SMALL_B2 = 0, 2
+
+
+def _mlp_proj_small_modes(mlp, b2_from_pack: bool) -> int:
+    """``_small_grad_mode`` of fc1's bias and (``b2_from_pack``) fc2's, packed. Claims what it routes, so it is
+    called only once the Function is sure to run."""
+    fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
+    b2_mode = _small_grad_mode(fc2, fc2.bias) if b2_from_pack else WGRAD_RETURN
+    return (_small_grad_mode(fc1, fc1.bias) << _SMALL_B1) | (b2_mode << _SMALL_B2)
 
 
 class MXFP6MLPProjFunction(torch.autograd.Function):
@@ -901,12 +922,27 @@ class MXFP6MLPProjFunction(torch.autograd.Function):
 
     Args (forward): x ``[s, b, K]``, w1, b1, w2, o ``[s, b, Kp]``, wp, b2 or None, the three wgrad modes
     (fc1, fc2, out-projection), grad_enabled, operand_layout, the MLP's and the out-projection's precision bits
-    (``_mlp_precision`` / ``_precision``).
+    (``_mlp_precision`` / ``_precision``), small_modes (``_mlp_proj_small_modes``: where fc1's and fc2's bias
+    gradients go, ``mxfp6_fused_small_grads``; default all through autograd).
     """
 
     @staticmethod
     def forward(
-        x, w1, b1, w2, o, wp, b2, w1_mode, w2_mode, wp_mode, grad_enabled, operand_layout, mlp_prec, proj_prec
+        x,
+        w1,
+        b1,
+        w2,
+        o,
+        wp,
+        b2,
+        w1_mode,
+        w2_mode,
+        wp_mode,
+        grad_enabled,
+        operand_layout,
+        mlp_prec,
+        proj_prec,
+        small_modes=0,
     ):
         layouts = _mlp_proj_layouts(x, w1, w2, o, wp, operand_layout, mlp_prec, proj_prec)
         mlp_out, y1, blobs, proj_out, cols = _mlp_proj_fwd(
@@ -931,7 +967,9 @@ class MXFP6MLPProjFunction(torch.autograd.Function):
             operand_layout,
             mlp_prec,
             proj_prec,
+            *rest,
         ) = inputs
+        ctx.n_inputs = len(inputs)  # ``small_modes`` may be left to its default
         if not grad_enabled:
             return
         ctx.mark_non_differentiable(*output[2:])
@@ -949,10 +987,16 @@ class MXFP6MLPProjFunction(torch.autograd.Function):
             output[2],
             tuple(output[3:11]),
             tuple(output[11:15]),
+            small_modes=rest[0] if rest else 0,
+            b2=b2,
         )
 
     @staticmethod
     def backward(ctx, grad_mlp, grad_proj, *_):
+        saved = ctx.saved_tensors
+        b2 = None
+        if ctx.saved_b2:
+            *saved, b2 = saved
         h = ctx.mkfh[3]
         g2 = grad_mlp.reshape(-1, h)
         if g2.dtype != ctx.out_dtype:
@@ -962,9 +1006,10 @@ class MXFP6MLPProjFunction(torch.autograd.Function):
         *g_packs, b2_sum = _pack_grad(
             g2.contiguous(), want_b2, _role(fc2_dgrad, True), _role(fc2_wgrad, True)
         )
-        grads = _mlp_proj_bwd(ctx, ctx.saved_tensors, g_packs)
-        grad_b2 = b2_sum.to(ctx.b2_dtype) if want_b2 else None
-        return grads[:6] + (grad_b2,) + (None,) * 7
+        grads = _mlp_proj_bwd(ctx, saved, g_packs)
+        # b2_sum is already the column sum; [None] makes it the one-row partial _small_grad reduces (exactly).
+        grad_b2 = _small_grad(ctx.b2_mode, b2, b2_sum[None], 0, ctx.b2_dtype) if want_b2 else None
+        return grads[:6] + (grad_b2,) + (None,) * (ctx.n_inputs - 7)
 
 
 class MXFP6GatedMLPProjFunction(torch.autograd.Function):
@@ -982,7 +1027,7 @@ class MXFP6GatedMLPProjFunction(torch.autograd.Function):
 
     Args (forward): x ``[s, b, K]``, w1, b1, w2, o ``[s, b, Kp]``, wp, b2 ``[H]``, gate ``[b, H]``, residual
     ``[s, b, H]`` or None, the three wgrad modes, grad_enabled, operand_layout, the MLP's and the out-projection's
-    precision bits, b2_from_pack.
+    precision bits, b2_from_pack, small_modes (``_mlp_proj_small_modes``; fc2's bit only with b2_from_pack).
     """
 
     @staticmethod
@@ -1004,6 +1049,7 @@ class MXFP6GatedMLPProjFunction(torch.autograd.Function):
         mlp_prec,
         proj_prec,
         b2_from_pack,
+        small_modes=0,
     ):
         cat = residual is not None
         layouts = _mlp_proj_layouts(x, w1, w2, o, wp, operand_layout, mlp_prec, proj_prec)
@@ -1057,7 +1103,9 @@ class MXFP6GatedMLPProjFunction(torch.autograd.Function):
             mlp_prec,
             proj_prec,
             b2_from_pack,
+            *rest,
         ) = inputs
+        ctx.n_inputs = len(inputs)  # ``small_modes`` may be left to its default
         if not grad_enabled:
             return
         ctx.mark_non_differentiable(*output[1:])
@@ -1078,11 +1126,17 @@ class MXFP6GatedMLPProjFunction(torch.autograd.Function):
             tuple(output[3:11]),
             tuple(output[11:15]),
             extra=(output[1], gate),
+            small_modes=rest[0] if rest else 0,
+            b2=b2,
         )
 
     @staticmethod
     def backward(ctx, dy, *_):
-        *saved, h, gate = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        b2 = None
+        if ctx.saved_b2:
+            *saved, b2 = saved
+        *saved, h, gate = saved
         if dy.dtype != ctx.out_dtype:
             dy = dy.to(ctx.out_dtype)
         if not dy.is_contiguous():
@@ -1096,13 +1150,13 @@ class MXFP6GatedMLPProjFunction(torch.autograd.Function):
         )
         # What autograd derives from `gate * h` and `mlp + b2 + proj`, as the same tensor ops.
         if b2_from_pack:
-            grad_b2 = b2_sum.sum(0).to(ctx.b2_dtype)
+            grad_b2 = _small_grad(ctx.b2_mode, b2, b2_sum, 0, ctx.b2_dtype)
         else:
             grad_b2 = (dy * gate).sum((0, 1)) if want_b2 else None
         grad_gate = (dy * h).sum(0) if ctx.needs_input_grad[7] else None
         grads = _mlp_proj_bwd(ctx, saved, g_packs)
         grad_res = dy if ctx.cat else None
-        return grads[:6] + (grad_b2, grad_gate, grad_res) + (None,) * 8
+        return grads[:6] + (grad_b2, grad_gate, grad_res) + (None,) * (ctx.n_inputs - 9)
 
 
 def mlp_proj_shared(mlp, proj, x, o):
@@ -1127,6 +1181,7 @@ def mlp_proj_shared(mlp, proj, x, o):
         proj._mxfp6_operand_layout,
         plan[2],
         plan[3],
+        _mlp_proj_small_modes(mlp, b2 is not None),
     )
     # With b2 owned by the Function, the caller's bias add must not open a second gradient path into it.
     return out[0], (b2.detach() if b2 is not None else mlp.linear_fc2.bias), out[1]
@@ -1172,6 +1227,7 @@ def mlp_proj_gated(mlp, proj, x, o, gate, residual):
         cat = not reason
         if reason:
             _warn_cat_off(reason)
+    b2_from_pack = bool(getattr(config, "mxfp6_gate_mul_pack_bias", False))
     out = MXFP6GatedMLPProjFunction.apply(
         x,
         mlp.linear_fc1.weight,
@@ -1187,7 +1243,8 @@ def mlp_proj_gated(mlp, proj, x, o, gate, residual):
         proj._mxfp6_operand_layout,
         plan[2],
         plan[3],
-        bool(getattr(config, "mxfp6_gate_mul_pack_bias", False)),
+        b2_from_pack,
+        _mlp_proj_small_modes(mlp, b2_from_pack),
     )
     return out[0] if cat else residual + out[0]
 
