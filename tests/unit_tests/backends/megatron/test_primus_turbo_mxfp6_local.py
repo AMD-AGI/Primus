@@ -196,11 +196,11 @@ class _FakeGemms:
     def __init__(self):
         self.calls = []
 
-    def impl(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None):
+    def impl(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None, layout="aiter"):
         self.calls.append(("impl", m, n, k))
         return a.to(out_dtype).clone()
 
-    def out_impl(self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False):
+    def out_impl(self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False, layout="aiter"):
         self.calls.append(("out", m, n, k, record_ownership))
         out.copy_(a)
         if record_ownership:
@@ -412,6 +412,207 @@ class TestAlignment:
 
 
 # ---------------------------------------------------------------------------
+# GEMM layout plan (CPU)
+# ---------------------------------------------------------------------------
+
+TS = mx.TILESCALE
+AI = mx.AITER
+AUTO = "auto"  # Turbo's operand_layout policy: tilescale where a kernel serves the GEMM
+
+
+def _pol(tilescale: bool) -> str:
+    """The layers' operand-layout policy for a test that runs both plans: Turbo's ``auto``, or all AITER blobs."""
+    return AUTO if tilescale else AI
+
+
+class _PackGemmLog:
+    """CPU stand-ins for the packers and GEMMs that remember each pack's layout.
+
+    Every pack is a distinct one-byte tensor keyed by its storage, so a GEMM can check the
+    layouts of the operands it is handed against its own layout, whichever path (saved for
+    backward or not) brought them there.
+    """
+
+    def __init__(self):
+        self.layout_of = {}
+        self.keep = []
+        self.gemms = []
+
+    def _blob(self, layout):
+        t = torch.empty(1, dtype=torch.uint8)
+        self.keep.append(t)
+        self.layout_of[t.data_ptr()] = layout
+        return t
+
+    def dual(self, x, row_layout="aiter", col_layout="aiter"):
+        return self._blob(row_layout), self._blob(row_layout), self._blob(col_layout), self._blob(col_layout)
+
+    def row(self, x, layout="aiter"):
+        return self._blob(layout), self._blob(layout)
+
+    def fused(self, x, aux, bias, prologue, want_col_sum, row_layout="aiter", col_layout="aiter"):
+        return (*self.dual(x, row_layout, col_layout), torch.zeros(4, x.shape[1]))
+
+    def _check(self, a, b, m, n, k, layout):
+        got = (self.layout_of[a.data_ptr()], self.layout_of[b.data_ptr()])
+        assert got == (("ts_a", "ts_b") if layout == TS else ("aiter", "aiter")), (m, n, k, layout, got)
+        self.gemms.append(((m, n, k), layout))
+
+    def gemm(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None, layout="aiter"):
+        self._check(a, b, m, n, k, layout)
+        return torch.zeros(m, n, dtype=out_dtype)
+
+    def gemm_out(self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False, layout="aiter"):
+        self._check(a, b, m, n, k, layout)
+
+
+@pytest.fixture
+def pack_gemm_log(monkeypatch):
+    log = _PackGemmLog()
+    monkeypatch.setattr(mx, "quantize_mxfp6_dual", log.dual)
+    monkeypatch.setattr(mx, "quantize_mxfp6_row", log.row)
+    monkeypatch.setattr(mx, "quantize_mxfp6_fused_dual", log.fused)
+    monkeypatch.setattr(mx, "gemm_fp6_impl", log.gemm)
+    monkeypatch.setattr(mx, "gemm_fp6_out_impl", log.gemm_out)
+    return log
+
+
+# The layout plan is Primus-Turbo's: these CPU tests need its MXFP6 op layer (not a GPU).
+needs_turbo_mxfp6 = pytest.mark.skipif(
+    mx._TURBO_MXFP6_ERROR is not None, reason="needs a Primus-Turbo with the MXFP6 op layer"
+)
+
+
+class TestBackendKey:
+    """``turbo_gemm_backend`` reaches Turbo when an MXFP6 layer is built, before the layout policy reads it."""
+
+    @staticmethod
+    def _run(monkeypatch, args):
+        import sys
+
+        import megatron.training.global_vars as global_vars
+
+        calls = []
+        monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
+        monkeypatch.setitem(
+            sys.modules,
+            "primus.backends.megatron.core.extensions.primus_turbo",
+            SimpleNamespace(_apply_turbo_gemm_backend_env=lambda: calls.append(True)),
+        )
+        mx._publish_turbo_gemm_backend()
+        return calls
+
+    def test_publishes_a_set_key(self, monkeypatch):
+        assert self._run(monkeypatch, SimpleNamespace(turbo_gemm_backend="fp6:aiter")) == [True]
+
+    def test_default_key_and_no_megatron_args_publish_nothing(self, monkeypatch):
+        assert self._run(monkeypatch, SimpleNamespace(turbo_gemm_backend="default")) == []
+        assert self._run(monkeypatch, None) == []
+
+
+@needs_turbo_mxfp6
+class TestTilescalePlan:
+    def test_follows_turbos_mxfp6_backend_choice(self):
+        from primus_turbo.pytorch.core.backend import (
+            BackendType,
+            GlobalBackendManager,
+            PrecisionType,
+        )
+
+        GlobalBackendManager.reset()
+        try:
+            assert mx._operand_layout() == AUTO  # Turbo's default for MXFP6
+            GlobalBackendManager.set_gemm_backend(BackendType.AITER, precision=PrecisionType.FP6)
+            assert mx._operand_layout() == AI
+            GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, precision=PrecisionType.FP6)
+            assert mx._operand_layout() == AUTO
+            GlobalBackendManager.set_gemm_backend(BackendType.AITER, precision=PrecisionType.FP8)
+            assert mx._operand_layout() == AUTO  # another precision's choice leaves FP6 alone
+        finally:
+            GlobalBackendManager.reset()
+
+    def test_env_opt_out(self, monkeypatch):
+        from primus_turbo.pytorch.core.backend import GlobalBackendManager
+
+        GlobalBackendManager.reset()  # also drops Primus-Turbo's cached reading of the variable
+        monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp6:aiter")
+        try:
+            assert mx._operand_layout() == AI
+        finally:
+            GlobalBackendManager.reset()
+
+    def test_roles_are_turbos(self):
+        from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import mxfp6_pack_role
+
+        assert mx._role is mxfp6_pack_role
+        assert (mx._role(TS, True), mx._role(TS, False), mx._role(AI, True)) == ("ts_a", "ts_b", "aiter")
+
+    def test_linear_layouts(self):
+        # Flux 12B shapes (MBS 32): every GEMM of a 3072 x 3072 projection is served
+        assert mx._linear_layouts(AUTO, 8192, 3072, 3072, True) == (TS, TS, TS)
+        assert mx._linear_layouts(AI, 8192, 3072, 3072, True) == (AI, AI, AI)
+        # 768 tokens: wgrad contracts M = 768, below every tilescale kernel's K class -- FlyDSL's kblk entry
+        # reads the same layout, so every GEMM stays tilescale
+        assert mx._linear_layouts(AUTO, 768, 3072, 3072, False) == (TS, TS, TS)
+        # K = 1024: no tilescale kernel for the forward either (kblk)
+        assert mx._linear_layouts(AUTO, 2048, 3072, 1024, False) == (TS, TS, TS)
+        # the small shapes the GPU tests below use: kblk for every GEMM
+        assert mx._linear_layouts(AUTO, M, N, K, True) == (TS, TS, TS)
+        # a dimension off 256: AITER's blob
+        assert mx._linear_layouts(AUTO, 2048, 3072, 3200, False) == (AI, AI, AI)
+
+    def test_mlp_layouts(self):
+        fc1, fc2 = mx._mlp_layouts(AUTO, 8192, 3072, 12288, 3072)
+        assert fc1 == fc2 == (TS, TS, TS)
+        assert mx._mlp_layouts(AI, 8192, 3072, 12288, 3072) == ((AI,) * 3, (AI,) * 3)
+
+    @pytest.mark.parametrize("tilescale", [False, True])
+    @pytest.mark.parametrize("m", [2048, 768])
+    @pytest.mark.parametrize("bias", [False, True])
+    @pytest.mark.parametrize("mode", [mx.WGRAD_RETURN, mx.WGRAD_OVERWRITE])
+    def test_linear_packs_each_operand_for_its_gemm(self, pack_gemm_log, tilescale, m, bias, mode):
+        n, k = 3072, 3072
+        x = torch.zeros(m, k, dtype=torch.bfloat16, requires_grad=True)
+        w = _param((n, k))
+        b = torch.zeros(n, dtype=torch.bfloat16, requires_grad=True) if bias else None
+        out = mx.MXFP6LinearFunction.apply(x, w, b, mode, True, _pol(tilescale))[0]
+        out.backward(torch.zeros(m, n, dtype=torch.bfloat16))
+        expected = mx._linear_layouts(_pol(tilescale), m, n, k, bias)
+        assert pack_gemm_log.gemms == list(zip(((m, n, k), (m, k, n), (n, k, m)), expected))
+        assert (TS in expected) == tilescale
+
+    def test_no_grad_forward_packs_rows_in_the_forward_layout(self, pack_gemm_log):
+        with torch.no_grad():
+            mx.MXFP6LinearFunction.apply(
+                torch.zeros(2048, 3072, dtype=torch.bfloat16), _param((3072, 3072)), None, 0, False, AUTO
+            )
+        assert pack_gemm_log.gemms == [((2048, 3072, 3072), TS)]
+
+    @pytest.mark.parametrize("tilescale", [False, True])
+    @pytest.mark.parametrize("m", [2048, 768])
+    def test_fused_mlp_packs_each_operand_for_its_gemm(self, pack_gemm_log, tilescale, m):
+        k, f, h = 3072, 12288, 3072
+        x = torch.zeros(m, k, dtype=torch.bfloat16, requires_grad=True)
+        w1, w2 = _param((f, k)), _param((h, f))
+        b1 = torch.zeros(f, dtype=torch.bfloat16, requires_grad=True)
+        out = mx.MXFP6MLPFunction.apply(
+            x, w1, b1, w2, mx.WGRAD_RETURN, mx.WGRAD_OVERWRITE, True, _pol(tilescale)
+        )[0]
+        out.backward(torch.zeros(m, h, dtype=torch.bfloat16))
+        fc1, fc2 = mx._mlp_layouts(_pol(tilescale), m, k, f, h)
+        shapes_and_layouts = [
+            ((m, f, k), fc1[0]),  # fc1 forward
+            ((m, h, f), fc2[0]),  # fc2 forward, A from the bias + GELU packer
+            ((m, f, h), fc2[1]),  # fc2 dgrad
+            ((h, f, m), fc2[2]),  # fc2 wgrad, B from the bias + GELU packer
+            ((m, k, f), fc1[1]),  # fc1 dgrad, A from the backward GELU packer
+            ((f, k, m), fc1[2]),  # fc1 wgrad, A from the backward GELU packer
+        ]
+        assert pack_gemm_log.gemms == shapes_and_layouts
+        assert (TS in fc1 + fc2) == tilescale
+
+
+# ---------------------------------------------------------------------------
 # Config, spec provider, recipe (CPU)
 # ---------------------------------------------------------------------------
 
@@ -560,8 +761,8 @@ def _snr_db(got, want):
     return (10 * torch.log10((want**2).mean() / ((got.float() - want) ** 2).mean())).item()
 
 
-def _apply_linear(x, w, bias=None, mode=mx.WGRAD_RETURN):
-    return mx.MXFP6LinearFunction.apply(x, w, bias, mode, torch.is_grad_enabled())[0]
+def _apply_linear(x, w, bias=None, mode=mx.WGRAD_RETURN, tilescale=True):
+    return mx.MXFP6LinearFunction.apply(x, w, bias, mode, torch.is_grad_enabled(), _pol(tilescale))[0]
 
 
 @requires_mxfp6
@@ -610,9 +811,8 @@ class TestLinearGPU:
         out.backward(g)
         with torch.no_grad():
             unbiased = _apply_linear(x, w)
-        # Turbo adds the bias in a second bf16 pass (an aiter A6W6 GEMM without the bias epilogue: exactly the
-        # separate add) or in a store epilogue before the one rounding: within a bf16 step (of the larger of the
-        # two results) of the separate add either way
+        # FlyDSL's store epilogue (Turbo's default MXFP6 backend, either layout) adds the bias before the one
+        # rounding: within a bf16 step (of the larger of the two results) of the separate add
         mag = torch.maximum(out.float().abs(), unbiased.float().abs()).clamp_min(2**-126)
         diff = (out.float() - (unbiased.float() + b.float())).abs()
         assert bool((diff <= torch.finfo(torch.bfloat16).eps * mag).all())
@@ -681,13 +881,13 @@ class TestLinearGPU:
         w = torch.randn(N, K, dtype=torch.bfloat16, device="cuda")
         b = torch.randn(N, dtype=torch.bfloat16, device="cuda")
         fn = functools.partial(mx.MXFP6LinearFunction.apply)
-        explanation = torch._dynamo.explain(fn)(x, w, b, mx.WGRAD_RETURN, True)
+        explanation = torch._dynamo.explain(fn)(x, w, b, mx.WGRAD_RETURN, True, AUTO)
         assert explanation.graph_break_count == 0, explanation.break_reasons
 
         def run(f):
             xx = x.clone().requires_grad_(True)
             ww = w.clone().requires_grad_(True)
-            out = f(xx, ww, b, mx.WGRAD_RETURN, True)[0]
+            out = f(xx, ww, b, mx.WGRAD_RETURN, True, AUTO)[0]
             out.float().square().sum().backward()
             return out, xx.grad, ww.grad
 
@@ -716,7 +916,9 @@ class TestCompiledMainGradGPU:
 
         def block(xx, weight):
             chosen = mx._select_wgrad_mode(True, overwrite_allowed, weight)
-            return mx.MXFP6LinearFunction.apply(xx, weight, None, chosen, torch.is_grad_enabled())[0] * 2
+            return (
+                mx.MXFP6LinearFunction.apply(xx, weight, None, chosen, torch.is_grad_enabled(), AUTO)[0] * 2
+            )
 
         def run(fn):
             grad_ownership._written = set()
@@ -768,7 +970,7 @@ class TestFusedMLPGPU:
         x, w1, b1, w2, g = self._operands()
 
         def fused(x, w1, b1, w2):
-            return mx.MXFP6MLPFunction.apply(x, w1, b1, w2, mx.WGRAD_RETURN, mx.WGRAD_RETURN, True)[0]
+            return mx.MXFP6MLPFunction.apply(x, w1, b1, w2, mx.WGRAD_RETURN, mx.WGRAD_RETURN, True, AUTO)[0]
 
         def bf16(x, w1, b1, w2):
             xf, w1f, b1f, w2f = (t.float() for t in (x, w1, b1, w2))
@@ -785,7 +987,7 @@ class TestFusedMLPGPU:
     def test_overwrite_mode_writes_both_weights_main_grad(self):
         x, w1, b1, w2, g = self._operands(8)
         ref = self._grads(
-            lambda *t: mx.MXFP6MLPFunction.apply(*t, mx.WGRAD_RETURN, mx.WGRAD_RETURN, True)[0],
+            lambda *t: mx.MXFP6MLPFunction.apply(*t, mx.WGRAD_RETURN, mx.WGRAD_RETURN, True, AUTO)[0],
             x,
             w1,
             b1,
@@ -797,7 +999,9 @@ class TestFusedMLPGPU:
             p.main_grad = torch.full_like(p, float("nan"))
         b1p = b1.clone().requires_grad_(True)
         xp = x.clone().requires_grad_(True)
-        out = mx.MXFP6MLPFunction.apply(xp, p1, b1p, p2, mx.WGRAD_OVERWRITE, mx.WGRAD_OVERWRITE, True)[0]
+        out = mx.MXFP6MLPFunction.apply(xp, p1, b1p, p2, mx.WGRAD_OVERWRITE, mx.WGRAD_OVERWRITE, True, AUTO)[
+            0
+        ]
         out.backward(g)
         assert torch.equal(out, ref[0])
         assert torch.equal(xp.grad, ref[1])
@@ -809,14 +1013,14 @@ class TestFusedMLPGPU:
     def test_no_grad_forward_matches_training_forward(self):
         x, w1, b1, w2, _ = self._operands(9)
         with torch.no_grad():
-            eval_out = mx.MXFP6MLPFunction.apply(x, w1, b1, w2, 0, 0, False)[0]
-        train_out = mx.MXFP6MLPFunction.apply(x.requires_grad_(True), w1, b1, w2, 0, 0, True)[0]
+            eval_out = mx.MXFP6MLPFunction.apply(x, w1, b1, w2, 0, 0, False, AUTO)[0]
+        train_out = mx.MXFP6MLPFunction.apply(x.requires_grad_(True), w1, b1, w2, 0, 0, True, AUTO)[0]
         assert torch.equal(eval_out, train_out)
 
     def test_compile_has_no_graph_break(self):
         torch._dynamo.reset()
         x, w1, b1, w2, _ = self._operands(10)
-        explanation = torch._dynamo.explain(mx.MXFP6MLPFunction.apply)(x, w1, b1, w2, 0, 0, True)
+        explanation = torch._dynamo.explain(mx.MXFP6MLPFunction.apply)(x, w1, b1, w2, 0, 0, True, AUTO)
         assert explanation.graph_break_count == 0, explanation.break_reasons
 
 
@@ -908,7 +1112,7 @@ class TestModulesGPU:
         out, out_bias = mlp(x)
         assert out_bias is mlp.linear_fc2.bias
         expected = mx.MXFP6MLPFunction.apply(
-            x, mlp.linear_fc1.weight, mlp.linear_fc1.bias, mlp.linear_fc2.weight, 0, 0, True
+            x, mlp.linear_fc1.weight, mlp.linear_fc1.bias, mlp.linear_fc2.weight, 0, 0, True, AUTO
         )[0]
         assert torch.equal(out, expected)
         out.float().square().mean().backward()
@@ -950,3 +1154,222 @@ class TestModulesGPU:
         )
         with pytest.raises(ValueError, match="cannot be fused"):
             mx.MXFP6FusedMLP(config=config, submodules=submodules, ffn_hidden_size=F_HIDDEN)
+
+
+# Shapes every GEMM of which a tilescale kernel serves (K classes from 2048, multiples of 512).
+TM, TN, TK = 2048, 2560, 2048
+TF = 4096
+
+
+class _GemmSpy:
+    """Wraps the module's GEMMs to record the layout each call ran on."""
+
+    def __init__(self, monkeypatch):
+        self.layouts = []
+        impl, out_impl = mx.gemm_fp6_impl, mx.gemm_fp6_out_impl
+
+        def spy_impl(*args, layout=mx.AITER, **kwargs):
+            self.layouts.append(layout)
+            return impl(*args, layout=layout, **kwargs)
+
+        def spy_out(*args, layout=mx.AITER, **kwargs):
+            self.layouts.append(layout)
+            return out_impl(*args, layout=layout, **kwargs)
+
+        monkeypatch.setattr(mx, "gemm_fp6_impl", spy_impl)
+        monkeypatch.setattr(mx, "gemm_fp6_out_impl", spy_out)
+
+
+def _bitwise(a, b):
+    return a is None and b is None or torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+@requires_mxfp6
+class TestTilescaleGPU:
+    """Turbo's ``auto`` plan on gfx950 (tilescale where a kernel serves the GEMM): same results as the all-blob
+    plan (FLYDSL's aiter entry), bit for bit."""
+
+    @staticmethod
+    def _linear(x, w, b, g, tilescale, mode=mx.WGRAD_RETURN, m=None):
+        xx = x.clone().requires_grad_(True)
+        ww = torch.nn.Parameter(w.clone())
+        if mode != mx.WGRAD_RETURN:
+            ww.main_grad = torch.full_like(ww, float("nan"))
+        bb = None if b is None else b.clone().requires_grad_(True)
+        out = _apply_linear(xx, ww, bb, mode=mode, tilescale=tilescale)
+        out.backward(g)
+        wgrad = ww.grad if mode == mx.WGRAD_RETURN else ww.main_grad
+        return out.detach(), xx.grad, wgrad, None if bb is None else bb.grad
+
+    @staticmethod
+    def _operands(m, n, k, seed):
+        torch.manual_seed(seed)
+        x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+        w = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * k**-0.5
+        b = torch.randn(n, dtype=torch.bfloat16, device="cuda") * 0.1
+        g = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+        return x, w, b, g
+
+    @pytest.mark.parametrize("m", [TM, 768])
+    def test_linear_without_bias_equals_the_blob_path(self, monkeypatch, m):
+        """m = 768: forward and dgrad on the tilescale kernels, wgrad (K = M = 768) on FlyDSL's kblk entry."""
+        x, w, _, g = self._operands(m, TN, TK, 20)
+        spy = _GemmSpy(monkeypatch)
+        ts = self._linear(x, w, None, g, True)
+        assert spy.layouts == list(mx._linear_layouts(AUTO, m, TN, TK, False))
+        assert mx.TILESCALE in spy.layouts
+        blob = self._linear(x, w, None, g, False)
+        assert spy.layouts[3:] == [mx.AITER] * 3
+        for name, a, c in zip(("out", "dgrad", "wgrad"), ts, blob):
+            assert _bitwise(a, c), name
+
+    def test_linear_with_bias(self):
+        """Both plans round the forward bias once (the tilescale epilogue; FLYDSL's on AITER's layout, Turbo's
+        default backend), so every output is bit-identical, the bias gradient from the packer included."""
+        x, w, b, g = self._operands(TM, TN, TK, 21)
+        assert mx._linear_layouts(AUTO, TM, TN, TK, True) == (mx.TILESCALE,) * 3
+        ts = self._linear(x, w, b, g, True)
+        blob = self._linear(x, w, b, g, False)
+        for name, a, c in zip(("out", "dgrad", "wgrad", "bias grad"), ts, blob):
+            assert _bitwise(a, c), name
+
+    def test_linear_equals_turbo_gemm_fp6(self):
+        """Turbo's autograd op makes the same per-GEMM choice by default."""
+        from primus_turbo.pytorch.ops import gemm_fp6
+
+        x, w, _, g = self._operands(TM, TN, TK, 22)
+        ours = self._linear(x, w, None, g, True)
+        xr, wr = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        ref = gemm_fp6(xr, wr, trans_b=True)
+        ref.backward(g)
+        for name, a, c in zip(("out", "dgrad", "wgrad"), ours, (ref.detach(), xr.grad, wr.grad)):
+            assert _bitwise(a, c), name
+
+    def test_overwrite_mode_on_tilescale_writes_and_records_main_grad(self, monkeypatch):
+        x, w, _, g = self._operands(TM, TN, TK, 23)
+        spy = _GemmSpy(monkeypatch)
+        ow = self._linear(x, w, None, g, True, mode=mx.WGRAD_OVERWRITE)
+        assert spy.layouts == [mx.TILESCALE] * 3
+        ref = self._linear(x, w, None, g, False)
+        assert _bitwise(ow[2], ref[2]) and _bitwise(ow[1], ref[1])
+        assert len(grad_ownership._written) == 1
+
+    def test_no_grad_forward_matches_training_forward(self):
+        x, w, b, _ = self._operands(TM, TN, TK, 24)
+        with torch.no_grad():
+            eval_out = _apply_linear(x, w, b, tilescale=True)
+        train_out = _apply_linear(x.clone().requires_grad_(True), w.clone().requires_grad_(True), b)
+        assert torch.equal(eval_out, train_out)
+
+    @staticmethod
+    def _mlp(x, w1, b1, w2, g, tilescale, modes=(mx.WGRAD_RETURN, mx.WGRAD_RETURN)):
+        xx = x.clone().requires_grad_(True)
+        p1, p2 = torch.nn.Parameter(w1.clone()), torch.nn.Parameter(w2.clone())
+        for p, mode in zip((p1, p2), modes):
+            if mode != mx.WGRAD_RETURN:
+                p.main_grad = torch.full_like(p, float("nan"))
+        bb = b1.clone().requires_grad_(True)
+        out = mx.MXFP6MLPFunction.apply(xx, p1, bb, p2, *modes, True, _pol(tilescale))[0]
+        out.backward(g)
+        grads = [p.grad if mode == mx.WGRAD_RETURN else p.main_grad for p, mode in zip((p1, p2), modes)]
+        return out.detach(), xx.grad, grads[0], bb.grad, grads[1]
+
+    @staticmethod
+    def _mlp_operands(m, k, f, seed):
+        torch.manual_seed(seed)
+        x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+        w1 = torch.randn(f, k, dtype=torch.bfloat16, device="cuda") * k**-0.5
+        b1 = torch.randn(f, dtype=torch.bfloat16, device="cuda") * 0.1
+        w2 = torch.randn(k, f, dtype=torch.bfloat16, device="cuda") * f**-0.5
+        g = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+        return x, w1, b1, w2, g
+
+    @pytest.mark.parametrize("m", [TM, 768])
+    def test_fused_mlp_equals_the_blob_path(self, monkeypatch, m):
+        x, w1, b1, w2, g = self._mlp_operands(m, TK, TF, 25)
+        spy = _GemmSpy(monkeypatch)
+        ts = self._mlp(x, w1, b1, w2, g, True)
+        fc1, fc2 = mx._mlp_layouts(AUTO, m, TK, TF, TK)
+        assert spy.layouts == [fc1[0], fc2[0], fc2[1], fc2[2], fc1[1], fc1[2]]
+        assert (fc1 + fc2).count(mx.TILESCALE) == 6  # m = 768: the two wgrads on kblk
+        blob = self._mlp(x, w1, b1, w2, g, False)
+        for name, a, c in zip(("out", "dgrad x", "wgrad w1", "grad b1", "wgrad w2"), ts, blob):
+            assert _bitwise(a, c), name
+
+    def test_fused_mlp_overwrite_mode_on_tilescale(self):
+        x, w1, b1, w2, g = self._mlp_operands(TM, TK, TF, 26)
+        ow = self._mlp(x, w1, b1, w2, g, True, (mx.WGRAD_OVERWRITE, mx.WGRAD_OVERWRITE))
+        ref = self._mlp(x, w1, b1, w2, g, False)
+        for name, a, c in zip(("out", "dgrad x", "wgrad w1", "grad b1", "wgrad w2"), ow, ref):
+            assert _bitwise(a, c), name
+        assert len(grad_ownership._written) == 2
+
+    def test_compiled_tilescale_has_no_graph_break_and_matches_eager(self):
+        torch._dynamo.reset()
+        x, w, b, g = self._operands(TM, TN, TK, 27)
+        fn = mx.MXFP6LinearFunction.apply
+        explanation = torch._dynamo.explain(fn)(x, w, b, mx.WGRAD_RETURN, True, AUTO)
+        assert explanation.graph_break_count == 0, explanation.break_reasons
+
+        def run(f):
+            xx, ww = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+            out = f(xx, ww, b, mx.WGRAD_RETURN, True, AUTO)[0]
+            out.backward(g)
+            return out, xx.grad, ww.grad
+
+        for eager, compiled in zip(run(fn), run(torch.compile(fn))):
+            assert torch.equal(eager, compiled)
+
+        torch._dynamo.reset()
+        x1, w1, b1, w2, _ = self._mlp_operands(TM, TK, TF, 28)
+        explanation = torch._dynamo.explain(mx.MXFP6MLPFunction.apply)(x1, w1, b1, w2, 0, 0, True, AUTO)
+        assert explanation.graph_break_count == 0, explanation.break_reasons
+
+
+@requires_mxfp6
+class TestTilescaleModulesGPU:
+    @pytest.fixture(autouse=True)
+    def setup_parallel(self, init_parallel_state):
+        pass
+
+    def _column(self):
+        return mx.MXFP6ColumnParallelLinear(
+            input_size=TK,
+            output_size=TN,
+            config=_diffusion_config(hidden_size=TK, add_bias_linear=False),
+            init_method=torch.nn.init.xavier_uniform_,
+            bias=False,
+            gather_output=False,
+            skip_bias_add=False,
+            is_expert=False,
+        ).cuda()
+
+    def test_module_reads_the_backend_choice_when_built(self, monkeypatch):
+        from primus_turbo.pytorch.core.backend import (
+            BackendType,
+            GlobalBackendManager,
+            PrecisionType,
+        )
+
+        GlobalBackendManager.reset()
+        try:
+            on = self._column()
+            GlobalBackendManager.set_gemm_backend(BackendType.AITER, precision=PrecisionType.FP6)
+            off = self._column()
+        finally:
+            GlobalBackendManager.reset()
+        assert on._mxfp6_operand_layout == AUTO and off._mxfp6_operand_layout == AI
+
+        off.weight.data.copy_(on.weight.data)
+        x = torch.randn(TM, TK, dtype=torch.bfloat16, device="cuda")
+        g = torch.randn(TM, TN, dtype=torch.bfloat16, device="cuda")
+        spy = _GemmSpy(monkeypatch)
+        results = []
+        for module in (on, off):
+            xx = x.clone().requires_grad_(True)
+            out = module(xx)[0]
+            out.backward(g)
+            results.append((out.detach(), xx.grad, module.weight.grad))
+        assert spy.layouts == [mx.TILESCALE] * 3 + [mx.AITER] * 3
+        for a, c in zip(*results):
+            assert _bitwise(a, c)
