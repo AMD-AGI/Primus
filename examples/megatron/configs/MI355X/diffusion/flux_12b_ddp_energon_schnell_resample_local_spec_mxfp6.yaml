@@ -48,7 +48,9 @@ modules:
       # ==========================================
       # Short LR warmup ramp over the first optimizer steps for stability.
       nemo_aligned_lr_warmup: true
-      warmup_train_steps: 2
+      # No synthetic warmup steps: ddp_param_gather_after_optimizer (below) refuses them (the warmup
+      # restores a parameter snapshot while its last step's gathers may still be writing).
+      warmup_train_steps: 0
 
       timestep_sampling_strategy: "direct_uniform"
       activation_func: "openai_gelu"
@@ -137,6 +139,15 @@ modules:
       exp_avg_sq_dtype: bf16
 
       ddp_bucket_size: 256000000
+      # The forward's first parameters in small DDP buckets (128M elements, then x1.4 up to the bucket
+      # size); their param all-gathers dispatched at the end of the optimizer step, and the first two
+      # bucket groups' params stepped first so their gathers run under the rest of the step. On one node
+      # the first forward otherwise waits on these gathers right after the step. Same arithmetic as
+      # with all four keys off; the bucket layout changes (see ddp_head_bucket_size for checkpoints).
+      ddp_head_bucket_size: 128000000
+      ddp_head_bucket_ramp: 1.4
+      ddp_param_gather_after_optimizer: -1
+      optimizer_head_first: 2
       use_fsdp2_fp32_param_optimizer: false
 
       ckpt_format: torch_dist
