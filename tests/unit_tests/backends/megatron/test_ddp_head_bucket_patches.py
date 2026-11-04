@@ -17,6 +17,8 @@
 * With virtual pipeline stages and ``align_param_gather``, the interleaved schedule's ``param_sync_func`` after
   the early dispatch: Megatron's bucket ``start_param_sync`` asserts; the patched one skips the outstanding
   gathers, which the forward pre-hook then waits (CPU, mocked collectives).
+* The Flux recipe that enables ``optimizer_head_first`` (MXFP6 local spec) loads through the real config stack
+  and passes its prerequisite checks; no other shipped recipe enables it (CPU).
 * On one GPU, a DDP model with the distributed (precision-aware) optimizer trains to bitwise identical
   parameters with the ramp, the after-optimizer gathers and head-first stepping on as with all of them off.
 """
@@ -203,6 +205,68 @@ def test_gather_after_optimizer_refuses(kw, match):
     ctx = SimpleNamespace(extra={"module_config": SimpleNamespace(params=SimpleNamespace(**base))})
     with pytest.raises(ValueError, match=match):
         P._gather_after_optimizer_enabled(ctx)
+
+
+# The recipe that turns the head-first step on (the configuration it was measured on): DDP + distributed
+# precision-aware optimizer + overlap_param_gather, gathers after the optimizer step.
+_HEAD_FIRST_RECIPES = [
+    "examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon_schnell_resample_local_spec_mxfp6.yaml",
+]
+
+
+def _repo_root():
+    from pathlib import Path
+
+    return Path(__file__).resolve().parents[4]
+
+
+def test_only_the_mxfp6_flux_recipe_enables_head_first():
+    import re
+
+    root = _repo_root()
+    on = sorted(
+        p.relative_to(root).as_posix()
+        for p in (root / "examples").rglob("*.yaml")
+        if re.search(r"^\s*optimizer_head_first:\s*[1-9]", p.read_text(), re.M)
+    )
+    assert on == sorted(_HEAD_FIRST_RECIPES)
+
+
+@pytest.mark.parametrize("rel_path", _HEAD_FIRST_RECIPES)
+def test_flux_recipe_head_first_prerequisites(rel_path, monkeypatch):
+    from primus.core.config.primus_config import load_primus_config
+    from primus.core.utils import file_utils
+
+    monkeypatch.setattr(file_utils, "create_path_if_not_exists", lambda *a, **kw: None)
+    cfg = load_primus_config(_repo_root() / rel_path, None)
+    (module,) = [m for m in cfg.modules if m.name == "pre_trainer"]
+    args = module.params
+
+    n = int(args.optimizer_head_first)
+    assert n == 2
+    # The checks the patch runs at registration: gathers after the step on, -1 or >= N, overlap_param_gather,
+    # not with overlap_param_gather_with_optimizer_step, no MLPerf warmup steps.
+    assert P._gather_after_optimizer_enabled(SimpleNamespace(extra={"module_config": module}))
+    assert int(args.ddp_param_gather_after_optimizer) == -1
+    assert int(args.ddp_head_bucket_size) > 0  # the head groups are small, not the remainder bucket
+    # The check at the first step: the precision-aware optimizer writes the model params itself.
+    assert args.use_distributed_optimizer and args.use_precision_aware_optimizer
+    assert not getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False)
+    assert not getattr(args, "fp8_param_gather", False)
+    megatron_optim = pytest.importorskip("megatron.core.optimizer")
+    dtypes = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
+    opt_config = megatron_optim.OptimizerConfig(
+        optimizer="adam",
+        bf16=True,
+        use_distributed_optimizer=True,
+        use_precision_aware_optimizer=True,
+        main_params_dtype=dtypes[args.main_params_dtype],
+        main_grads_dtype=dtypes[args.main_grads_dtype],
+        exp_avg_dtype=dtypes[args.exp_avg_dtype],
+        exp_avg_sq_dtype=dtypes[args.exp_avg_sq_dtype],
+        fp8_recipe=getattr(args, "fp8_recipe", None),  # Megatron copies it from args whether fp8 is on or not
+    )
+    assert opt_config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
 
 
 # ------------------------------------------------------------------------------------------------------------
