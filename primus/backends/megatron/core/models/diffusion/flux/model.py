@@ -224,6 +224,16 @@ class Flux(DiffusionModule):
         # distributed wrapping (FSDP/DDP). The training framework will call
         # compile_model() at the appropriate time.
 
+        # flux_last_block_image_only: every output path below keeps only the image rows of the last single block,
+        # so that block may compute its MLP, out-projection, gate and residual on them alone (its text rows come
+        # back as its input's, detached). This is dead-code elimination: the text-row output is discarded
+        # downstream (``hidden_states[:, txt_len:]``). The block reads the text length from ``image_only_txt_rows``, set per
+        # forward.
+        self._image_only_block = None
+        if getattr(config, "flux_last_block_image_only", False) and config.num_single_layers > 0:
+            self._image_only_block = self.transformer.layers[-1]
+            self._image_only_block.image_only_txt_rows = 0
+
         # Stack runner references (replaced with compiled versions by compile_model)
         self._double_block_stack_runner = self._run_double_block_stack
         self._single_block_stack_runner = self._run_single_block_stack
@@ -725,6 +735,9 @@ class Flux(DiffusionModule):
         hidden_states, encoder_hidden_states, vec_emb, rotary_pos_emb, txt_seq_len = self._compute_embeddings(
             img, txt, timesteps, img_ids, txt_ids, guidance, y
         )
+
+        if self._image_only_block is not None:
+            self._image_only_block.image_only_txt_rows = int(txt_seq_len)
 
         strategy = self.config.torch_compile_strategy
 

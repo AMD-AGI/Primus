@@ -423,6 +423,10 @@ class FluxSingleTransformerBlock(TransformerLayer):
             init_method=nn.init.normal_,
         )
 
+        # flux_last_block_image_only: the model sets this on its last single block to the text length (the leading
+        # rows of the stream) when only the block's image rows are read downstream; 0 = every row (default).
+        self.image_only_txt_rows = 0
+
     def forward(
         self,
         hidden_states: Tensor,
@@ -463,6 +467,11 @@ class FluxSingleTransformerBlock(TransformerLayer):
 
         # Apply modulated layer normalization
         norm_hidden_states = self.adaln.modulated_layernorm(hidden_states, shift=shift, scale=scale)
+
+        if self.image_only_txt_rows:
+            return self._forward_image_rows(
+                norm_hidden_states, residual, gate, attention_mask, rotary_pos_emb, self.image_only_txt_rows
+            )
 
         if self._mxfp6_shared_pack:
             from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
@@ -511,6 +520,46 @@ class FluxSingleTransformerBlock(TransformerLayer):
         hidden_states = self.adaln.scale_add(residual, x=hidden_states, gate=gate)
 
         return hidden_states, None
+
+    def _forward_image_rows(self, norm_hidden_states, residual, gate, attention_mask, rotary_pos_emb, t):
+        """The block's output when only its image rows (``t:``, after the ``t`` text rows) are read downstream
+        (``flux_last_block_image_only``). The attention runs over every token (the image queries need the text
+        keys and values); the out-projection, MLP, gate and residual run on the image rows only, as the same
+        modules / Functions on fewer rows. This is dead-code elimination: the text rows return as the incoming ones,
+        detached, because nothing reads the block's text-row output, and a detached tensor sends no gradient
+        back."""
+        core_attn_out = self.self_attention(
+            norm_hidden_states,
+            attention_mask=attention_mask,
+            rotary_pos_emb=rotary_pos_emb,
+            skip_output_proj=True,
+        )
+        txt_out = residual[:t].detach()
+        x, o, residual = norm_hidden_states[t:], core_attn_out[t:], residual[t:]
+        linear_proj = self.self_attention.linear_proj
+        out = shared = None
+        if self._mxfp6_shared_pack:
+            from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                mlp_proj_gated,
+                mlp_proj_shared,
+            )
+
+            if self._mxfp6_gate_mul_pack:
+                out = mlp_proj_gated(self.mlp, linear_proj, x, o, gate, residual)
+            if out is None:
+                shared = mlp_proj_shared(self.mlp, linear_proj, x, o)
+        if out is None:
+            if shared is not None:
+                mlp_hidden_states, mlp_bias, attention_output = shared
+                attention_bias = None
+            else:
+                attention_output, attention_bias = linear_proj(o)
+                mlp_hidden_states, mlp_bias = self.mlp(x)
+            h = mlp_hidden_states + mlp_bias + attention_output
+            if attention_bias is not None:
+                h = h + attention_bias
+            out = self.adaln.scale_add(residual, x=h, gate=gate)
+        return torch.cat([txt_out, out], dim=0), None
 
     def __call__(self, *args, **kwargs):
         """Override call to support CUDA graphs."""

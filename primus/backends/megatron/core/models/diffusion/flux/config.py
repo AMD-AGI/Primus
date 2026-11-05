@@ -78,6 +78,13 @@ class FluxConfig(BaseDiffusionConfig):
         apply_rope_fusion: Whether to apply RoPE fusion optimization (default: False)
         add_qkv_bias: Whether to add bias to QKV projections (default: True)
         single_block_bias: Whether to add bias to single block linear layers (default: True)
+        flux_last_block_image_only: Run the last single block's MLP, out-projection, gate and residual on the
+            image rows only (default: False). This is dead-code elimination: the model discards the last
+            single block's text-row output downstream, so the block's text rows are not computed (they are
+            returned as the incoming ones, detached). The loss and the image rows are mathematically
+            equivalent, and the forward outputs are bitwise equal with the same kernels; weight gradients sum
+            the same nonzero rows in a different order (floating-point reduction order, not bitwise). Opt-in
+            for that reason.
         activation_func: Activation function (default: openai_gelu_no_jit)
         use_te_rng_tracker: Whether to use Transformer Engine RNG tracker (default: False)
     """
@@ -129,6 +136,13 @@ class FluxConfig(BaseDiffusionConfig):
 
     # Single block configuration
     single_block_bias: bool = True  # Whether to add bias to single block linear layers
+    # Opt-in, default False. The model keeps only the image tokens of the last single block, so that block's MLP,
+    # out-projection, gate and residual can run on the image rows alone; its attention still reads every token's
+    # keys and values, and its text rows return as the incoming ones, detached. This is dead-code elimination:
+    # the block's text-row output is discarded downstream, and the image rows are the same computation on fewer
+    # rows (forward outputs bitwise with the same kernels). Weight gradients sum the same nonzero rows in a
+    # different order (floating-point reduction order), so the key stays opt-in.
+    flux_last_block_image_only: bool = False
 
     # Default: non-JIT tanh GELU (ROCm-safe). Override via YAML activation_func:
     # "openai_gelu" -> fused F.gelu(approximate="tanh"); "erf_gelu" -> erf-based GELU.

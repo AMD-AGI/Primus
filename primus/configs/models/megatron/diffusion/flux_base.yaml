@@ -99,6 +99,14 @@ guidance_embed: false      # Set true to enable CFG embedding
 
 # These defaults are compatible with Primus training conventions
 
+# Opt-in: flux_last_block_image_only
+#   Runs the last single block's MLP, out-projection, gate and residual on the image rows only
+#   (the output head keeps only those; its attention still reads every token).
+#   Dead-code elimination: the block's text-row output is discarded downstream. Mathematically equivalent;
+#   forward outputs are bitwise equal with the same kernels, weight gradients differ only in reduction order.
+#   Default: false. Set to true in a recipe to enable it.
+flux_last_block_image_only: false
+
 # ==============================================================================
 # Notes
 # ==============================================================================
