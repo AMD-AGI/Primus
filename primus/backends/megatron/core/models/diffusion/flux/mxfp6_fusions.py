@@ -16,25 +16,41 @@ only the Flux blocks use:
 - The attention prologue (``mxfp6_fused_qkv``, ``mxfp6_strided_v``, ``mxfp6_joint_qkv``): the QKV projection,
   QK RMSNorm and RoPE as one autograd Function per stream (``mxfp6_qkv_norm_rope``) or for both streams of a
   joint block (``mxfp6_joint_qkv_norm_rope``).
+- The out-projection fusions (``mxfp6_shared_grad_pack``, ``mxfp6_gate_mul_pack``,
+  ``mxfp6_single_linear2_cat``, ``mxfp6_joint_proj``): a single block's MLP and attention out-projection
+  as one Function (``mlp_proj_shared``, ``mlp_proj_gated``), a joint block's two out-projections as one
+  (``mxfp6_joint_proj``).
 
 Every key is opt-in (``BaseDiffusionConfig``) and off by default; the Flux attention modules and layer specs
 import this module only when one is set.
 """
 
 import inspect
+import warnings
 
 import torch
 
 from primus.backends.megatron.core.extensions.mxfp6_precision import joint_mlp_parts
 from primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local import (
     _GRAN_VALUE,
+    AITER,
+    MXFP6_ALIGNMENT,
+    TILESCALE,
     WGRAD_RETURN,
     MXFP6ColumnParallelLinear,
+    MXFP6FusedMLP,
     MXFP6RowParallelLinear,
     _forward_gemm,
     _gemm_bias,
+    _linear_bwd,
+    _linear_fwd,
     _linear_layouts,
+    _mlp_bwd,
+    _mlp_fwd,
+    _mlp_layouts,
+    _mlp_precision,
     _pack,
+    _pack_grad,
     _precision,
     _require_fp4_turbo,
     _role,
@@ -558,3 +574,653 @@ def mxfp6_joint_qkv_norm_rope(linear_a, linear_b, x_a, x_b, norms_a, norms_b, fr
         linear_a._mxfp6_operand_layout,
         _precision(linear_a),
     )[:3]
+
+
+# ---------------------------------------------------------------------------
+# Flux block fusions around the out-projections: one gradient pack for a single block's MLP and
+# out-projection, the gated residual inside it, the single block's linear2 as one GEMM, and the joint
+# block's two out-projections writing one dO
+# ---------------------------------------------------------------------------
+#
+# A Flux single block computes ``residual + gate * (mlp(norm) + b2 + proj(attn))``: fc2 and the attention
+# out-projection receive the same gradient ``gate * dy``. As separate Functions each packs it (two identical
+# [M, hidden] packs per block) and Inductor materialises ``gate * dy`` for them. ``mxfp6_shared_grad_pack`` runs
+# the MLP and the out-projection as one Function that packs the gradient once; ``mxfp6_gate_mul_pack`` moves the
+# gate multiply into it, so its backward receives ``dy`` and Primus-Turbo's gate prologue
+# (``quantize_mxfp6_gate_mul``) forms ``gate * dy`` while packing; ``mxfp6_gate_mul_pack_bias`` takes fc2's bias
+# gradient from that pack's column sums. ``mxfp6_single_linear2_cat`` then runs the out-projection and fc2
+# forward GEMMs as one two-segment tilescale GEMM whose epilogue adds fc2's bias, stores h and the block output
+# ``residual + gate * h`` (``gemm_tilescale_cat_out_impl``): proj and fc2 are summed in one fp32 accumulator and
+# rounded once, so that path is not bitwise the separate one.
+#
+# A joint block splits the attention output [txt; img] and projects each slice with its own out-projection; as two
+# Functions autograd reassembles dO with a zero-fill + slice-scatter + add. ``mxfp6_joint_proj`` runs both as one
+# Function whose dgrads store their halves of one dO (beta = 0), so nothing needs zeroing. Same GEMMs, bitwise.
+#
+# Same arithmetic, layouts and reductions as the MXFP6 / MXFP4 Flux recipe's MXFP6MLPProjFunction /
+# MXFP6GatedMLPProjFunction / MXFP6JointProjFunction (with its small-gradient routing off: fc2's bias gradient
+# goes back through autograd). Each linear keeps its own wgrad mode and per-GEMM precision.
+
+try:  # a Primus-Turbo with the gate prologue in the MXFP6 packer
+    from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+        quantize_mxfp6_gate_mul,
+    )
+except ImportError:
+    quantize_mxfp6_gate_mul = None
+try:  # a Primus-Turbo with the two-segment gated-residual tilescale GEMM
+    from primus_turbo.pytorch.kernels.gemm.gemm_tilescale_impl import (
+        gemm_tilescale_cat_out_impl,
+    )
+except ImportError:
+    gemm_tilescale_cat_out_impl = None
+try:  # a Primus-Turbo with the two-segment GEMM's shape rule
+    from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import mxfp6_cat_supported
+except ImportError:  # an older one: no two-segment GEMM
+    mxfp6_cat_supported = None
+try:  # a Primus-Turbo with the shared gradient pack's layout rule
+    from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import mxfp6_shared_pack_layout
+except ImportError:  # an older one: no shared pack (mxfp6_shared_grad_pack refuses the block)
+    mxfp6_shared_pack_layout = None
+
+
+_FALLBACK_WARNED = set()  # (key, reason) already reported
+
+
+def _warn_fallback(key: str, reason: str) -> None:
+    """Say (once per key and reason) that ``key`` is set but this call runs the separate Functions. Not while
+    torch.compile traces: the decision is then made once per graph, and a warning there would break it."""
+    if torch.compiler.is_compiling() or (key, reason) in _FALLBACK_WARNED:
+        return
+    _FALLBACK_WARNED.add((key, reason))
+    warnings.warn(f"{key} is set, but this call runs the separate Functions: {reason}.", stacklevel=3)
+
+
+def _mlp_proj_plan(mlp, proj, x, o):
+    """The single block's (MLP layouts, out-projection layouts, mlp precision, proj precision) for these inputs,
+    or None when the two cannot share one gradient pack: the gradient's row (dgrad) and column (wgrad) packs must
+    be in the same layout for fc2 and for the out-projection. Plain arithmetic on shapes."""
+    fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
+    if o.numel() // o.shape[-1] != x.numel() // x.shape[-1] or proj.weight.shape[0] != fc2.weight.shape[0]:
+        return None
+    mlp_prec = _mlp_precision(fc1, fc2)
+    proj_prec = _precision(proj)
+    mlp_layouts, proj_layouts = _mlp_proj_layouts(
+        x, fc1.weight, fc2.weight, o, proj.weight, fc1._mxfp6_operand_layout, mlp_prec, proj_prec
+    )
+    fc2_l = mlp_layouts[1]
+    # the gradient is dgrad's and wgrad's A operand in both (Turbo's shared-pack rule)
+    if any(mxfp6_shared_pack_layout((fc2_l[i], proj_layouts[i]), True) is None for i in (1, 2)):
+        return None
+    return mlp_layouts, proj_layouts, mlp_prec, proj_prec
+
+
+def mlp_proj_unusable_reason(mlp, proj) -> str:
+    """Why a single block's MLP and out-projection cannot run as one shared-pack Function (``mxfp6_shared_grad_pack``),
+    or ``""``. Properties of the modules only; checked when the block is built."""
+    if mxfp6_shared_pack_layout is None:
+        return "this Primus-Turbo has no shared-pack layout rule (mxfp6_shared_pack_layout)"
+    if not isinstance(mlp, MXFP6FusedMLP):
+        return f"the MLP is {type(mlp).__name__}, not MXFP6FusedMLP (needs mxfp6_fused_mlp)"
+    if not isinstance(proj, MXFP6RowParallelLinear):
+        return f"the out-projection is {type(proj).__name__}, not an MXFP6 row-parallel linear"
+    if proj.bias is not None:
+        return "the out-projection has a bias (the shared pack carries fc2's column sums only)"
+    if proj._mxfp6_operand_layout != mlp.linear_fc1._mxfp6_operand_layout:
+        return "the out-projection and the MLP differ in GEMM layout"
+    return ""
+
+
+def _gate_ok(gate, x) -> bool:
+    b = gate.shape[0]
+    return (
+        gate.dim() == 2
+        and b > 0
+        and not b & (b - 1)
+        and x.dim() == 3
+        and x.shape[1] == b
+        and gate.shape[1] == x.shape[2]
+    )
+
+
+def _linear2_cat_unusable_reason(plan, mlp, x, o, gate, residual) -> str:
+    """Why the out-projection and fc2 forward GEMMs cannot run as one two-segment GEMM here, or ``""``: both MXFP6
+    on the tilescale layout (Turbo's plan), fc2 biased, the residual contiguous and shaped like the output, a gate
+    with unit column stride, and a kernel for the shape (Turbo's ``mxfp6_cat_supported``). Plain arithmetic.
+    """
+    if gemm_tilescale_cat_out_impl is None or mxfp6_cat_supported is None:
+        return "this Primus-Turbo has no two-segment GEMM"
+    if residual is None:
+        return "no residual"
+    if mlp.linear_fc2.bias is None:
+        return "fc2 has no bias"
+    if residual.shape != x.shape or not residual.is_contiguous() or gate.stride(-1) != 1:
+        return (
+            "the residual is not contiguous and shaped like the output, or the gate has no unit column stride"
+        )
+    mlp_layouts, proj_layouts, _, _ = plan
+    m, h = x.numel() // x.shape[-1], mlp.linear_fc2.weight.shape[0]
+    f, pk = mlp.linear_fc1.weight.shape[0], o.shape[-1]
+    # segment 0 the out-projection (K = pk), segment 1 fc2 (K = f): Turbo's cat rule on their planned layouts
+    layouts = (proj_layouts[0], mlp_layouts[1][0])
+    if layouts != (TILESCALE, TILESCALE):
+        return (
+            f"the out-projection and fc2 forward GEMMs plan to the {layouts[0]!r} / {layouts[1]!r} layouts, not "
+            f"tilescale (operand-layout policy {mlp.linear_fc1._mxfp6_operand_layout!r}; an MXFP4 forward, an "
+            "AITER MXFP6 backend or operand_layout='aiter' all take them off it)"
+        )
+    if not mxfp6_cat_supported(m, h, pk, f, gate.shape[0], layouts):
+        return f"no two-segment kernel for {m}x{h}x({pk}+{f}) with {gate.shape[0]} gate rows"
+    return ""
+
+
+def _warn_cat_off(reason: str) -> None:
+    """Say (once per reason) that ``mxfp6_single_linear2_cat`` is set but this call runs without the two-segment
+    GEMM. Not while torch.compile traces: the decision is then made once per graph, and a warning there would
+    break it."""
+    if torch.compiler.is_compiling():
+        return
+    warnings.warn(
+        f"mxfp6_single_linear2_cat is set, but the two-segment GEMM (the gated-residual fusion) is off here: {reason}. "
+        "The out-projection and fc2 run as separate GEMMs and the gated residual as tensor ops (two roundings "
+        "where the fusion rounds once).",
+        stacklevel=3,
+    )
+
+
+def linear2_cat_policy_reason(mlp, proj) -> str:
+    """Why a single block whose config sets ``mxfp6_single_linear2_cat`` can never run the two-segment GEMM, from
+    the modules alone, or ``""``: its MXFP6 GEMMs pack AITER's layout (operand-layout policy ``"aiter"``: Turbo's
+    MXFP6 backend set to AITER). Checked when the block is built; per-shape reasons are warned per call."""
+    for name, lin in (("the out-projection", proj), ("fc2", mlp.linear_fc2)):
+        layout = getattr(lin, "_mxfp6_operand_layout", None)
+        if layout == AITER:
+            return (
+                f"{name}'s MXFP6 GEMMs pack AITER's layout (operand-layout policy 'aiter', e.g. "
+                "PRIMUS_TURBO_GEMM_BACKEND=fp6:aiter); the two-segment GEMM reads the tilescale layout only"
+            )
+    return ""
+
+
+def _modes(*linears):
+    return tuple(
+        _select_wgrad_mode(lin._mxfp6_fuse_wgrad, lin._mxfp6_overwrite_allowed, lin.weight) for lin in linears
+    )
+
+
+def _mlp_proj_layouts(x, w1, w2, o, wp, operand_layout, mlp_prec, proj_prec):
+    """``(MLP layouts, out-projection layouts)`` of a single block's pair (``_mlp_layouts`` / ``_linear_layouts``)."""
+    m, k = x.numel() // x.shape[-1], x.shape[-1]
+    pm, pk = o.numel() // o.shape[-1], o.shape[-1]
+    return (
+        _mlp_layouts(operand_layout, m, k, w1.shape[0], w2.shape[0], mlp_prec),
+        _linear_layouts(operand_layout, pm, wp.shape[0], pk, False, proj_prec),
+    )
+
+
+def _mlp_proj_fwd(x, w1, b1, w2, o, wp, grad_enabled, layouts, out_dtype, run_gemms):
+    """The forwards of the MLP and the out-projection (2-D views). Returns (mlp out or fc2's row packs, y1, mlp
+    blobs, proj out or its row packs, proj cols)."""
+    mlp_layouts, proj_layouts = layouts
+    mlp_out, y1, blobs = _mlp_fwd(
+        x.reshape(-1, x.shape[-1]), w1, b1, w2, grad_enabled, mlp_layouts, out_dtype, run_fc2=run_gemms
+    )
+    proj_out, cols = _linear_fwd(
+        o.reshape(-1, o.shape[-1]), wp, None, grad_enabled, proj_layouts, out_dtype, run_gemms
+    )
+    return mlp_out, y1, blobs, proj_out, cols
+
+
+def _save_mlp_proj(ctx, x, w1, b1, w2, o, wp, modes, plan, y1, blobs, cols, extra=()):
+    w1_mode, w2_mode, wp_mode = modes
+    ctx.modes = modes
+    ctx.layouts = plan
+    ctx.out_dtype = x.dtype
+    ctx.x_shape = x.shape
+    ctx.o_shape = o.shape
+    ctx.has_b1 = b1 is not None
+    ctx.b1_dtype = None if b1 is None else b1.dtype
+    ctx.mkfh = (x.numel() // x.shape[-1], x.shape[-1], w1.shape[0], w2.shape[0])
+    ctx.pmnk = (o.numel() // o.shape[-1], wp.shape[0], o.shape[-1])
+    weights = tuple(w for w, mode in ((w1, w1_mode), (w2, w2_mode), (wp, wp_mode)) if mode != WGRAD_RETURN)
+    ctx.save_for_backward(y1, *blobs, *cols, *((b1,) if b1 is not None else ()), *weights, *extra)
+
+
+def _mlp_proj_bwd(ctx, saved, g_packs):
+    """Both backwards on one gradient pack. ``saved``: the tensors ``_save_mlp_proj`` saved (extras removed).
+    Returns (grad_x, grad_w1, grad_b1, grad_w2, grad_o, grad_wp)."""
+    y1, *rest = saved
+    blobs, cols, rest = tuple(rest[:8]), tuple(rest[8:12]), list(rest[12:])
+    b1 = rest.pop(0) if ctx.has_b1 else None
+    w1_mode, w2_mode, wp_mode = ctx.modes
+    w1 = rest.pop(0) if w1_mode != WGRAD_RETURN else None
+    w2 = rest.pop(0) if w2_mode != WGRAD_RETURN else None
+    wp = rest.pop(0) if wp_mode != WGRAD_RETURN else None
+    mlp_layouts, proj_layouts = ctx.layouts
+    want_b1_grad = ctx.needs_input_grad[2]
+    grad_x, grad_w1, b1_sum, grad_w2 = _mlp_bwd(
+        g_packs, y1, blobs, b1, w1, w2, (w1_mode, w2_mode), ctx.mkfh, mlp_layouts, ctx.out_dtype, want_b1_grad
+    )
+    grad_o, grad_wp = _linear_bwd(g_packs, cols, wp_mode, wp, ctx.pmnk, proj_layouts, ctx.out_dtype)
+    grad_b1 = b1_sum.sum(0).to(ctx.b1_dtype) if want_b1_grad else None
+    return grad_x.reshape(ctx.x_shape), grad_w1, grad_b1, grad_w2, grad_o.reshape(ctx.o_shape), grad_wp
+
+
+class MXFP6MLPProjFunction(torch.autograd.Function):
+    """A Flux single block's MLP and attention out-projection sharing one gradient pack (``mxfp6_shared_grad_pack``).
+
+    The block sums the two outputs (``mlp + b2 + proj``), so both receive the same gradient. Forward runs the
+    fused MLP and the out-projection as ``MXFP6MLPFunction`` / ``MXFP6LinearFunction`` do and returns the two
+    outputs separately (the caller's sum and gated residual stay ordinary tensor ops). Backward packs the gradient
+    once -- with fc2's bias gradient as the pack's column sums when ``b2`` is given (``mxfp6_shared_grad_pack_bias``;
+    the caller then adds ``b2`` detached) -- and runs both backwards on it. Precondition (the caller's): the two
+    outputs are only summed, so ``grad_mlp`` serves both.
+
+    Args (forward): x ``[s, b, K]``, w1, b1, w2, o ``[s, b, Kp]``, wp, b2 or None, the three wgrad modes
+    (fc1, fc2, out-projection), grad_enabled, operand_layout, the MLP's and the out-projection's precision bits
+    (``_mlp_precision`` / ``_precision``).
+    """
+
+    @staticmethod
+    def forward(
+        x, w1, b1, w2, o, wp, b2, w1_mode, w2_mode, wp_mode, grad_enabled, operand_layout, mlp_prec, proj_prec
+    ):
+        layouts = _mlp_proj_layouts(x, w1, w2, o, wp, operand_layout, mlp_prec, proj_prec)
+        mlp_out, y1, blobs, proj_out, cols = _mlp_proj_fwd(
+            x, w1, b1, w2, o, wp, grad_enabled, layouts, x.dtype, True
+        )
+        return (mlp_out.reshape(*x.shape[:-1], -1), proj_out.reshape(*o.shape[:-1], -1), y1) + blobs + cols
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            x,
+            w1,
+            b1,
+            w2,
+            o,
+            wp,
+            b2,
+            w1_mode,
+            w2_mode,
+            wp_mode,
+            grad_enabled,
+            operand_layout,
+            mlp_prec,
+            proj_prec,
+        ) = inputs
+        if not grad_enabled:
+            return
+        ctx.mark_non_differentiable(*output[2:])
+        ctx.b2_dtype = None if b2 is None else b2.dtype
+        _save_mlp_proj(
+            ctx,
+            x,
+            w1,
+            b1,
+            w2,
+            o,
+            wp,
+            (w1_mode, w2_mode, wp_mode),
+            _mlp_proj_layouts(x, w1, w2, o, wp, operand_layout, mlp_prec, proj_prec),
+            output[2],
+            tuple(output[3:11]),
+            tuple(output[11:15]),
+        )
+
+    @staticmethod
+    def backward(ctx, grad_mlp, grad_proj, *_):
+        h = ctx.mkfh[3]
+        g2 = grad_mlp.reshape(-1, h)
+        if g2.dtype != ctx.out_dtype:
+            g2 = g2.to(ctx.out_dtype)
+        _, fc2_dgrad, fc2_wgrad = ctx.layouts[0][1]
+        want_b2 = ctx.b2_dtype is not None and ctx.needs_input_grad[6]
+        *g_packs, b2_sum = _pack_grad(
+            g2.contiguous(), want_b2, _role(fc2_dgrad, True), _role(fc2_wgrad, True)
+        )
+        grads = _mlp_proj_bwd(ctx, ctx.saved_tensors, g_packs)
+        grad_b2 = b2_sum.to(ctx.b2_dtype) if want_b2 else None
+        return grads[:6] + (grad_b2,) + (None,) * 7
+
+
+class MXFP6GatedMLPProjFunction(torch.autograd.Function):
+    """``MXFP6MLPProjFunction`` with the single block's gate multiply inside it (``mxfp6_gate_mul_pack``).
+
+    Forward returns ``gate * h`` with ``h = mlp + b2 + proj`` (the caller's expression, as tensor ops), and ``h``.
+    Its backward receives ``dy`` itself and packs ``gate * dy`` with Primus-Turbo's gate prologue, so the product is
+    never written; fc2's bias gradient is ``(dy * gate).sum((0, 1))`` -- or with ``b2_from_pack``
+    (``mxfp6_gate_mul_pack_bias``) the column sums of that pack, which are summed per 64-row tile over the
+    rounded product, so not bitwise the tensor op -- and the gate's is ``(dy * h).sum(0)``.
+
+    With ``residual`` (``mxfp6_single_linear2_cat``) the out-projection and fc2 run as one two-segment tilescale
+    GEMM whose epilogue adds ``b2`` and stores ``h`` and the block output ``residual + gate * h``
+    (``gemm_tilescale_cat_out_impl``); the Function returns that output and passes ``dy`` to the residual.
+
+    Args (forward): x ``[s, b, K]``, w1, b1, w2, o ``[s, b, Kp]``, wp, b2 ``[H]``, gate ``[b, H]``, residual
+    ``[s, b, H]`` or None, the three wgrad modes, grad_enabled, operand_layout, the MLP's and the out-projection's
+    precision bits, b2_from_pack.
+    """
+
+    @staticmethod
+    def forward(
+        x,
+        w1,
+        b1,
+        w2,
+        o,
+        wp,
+        b2,
+        gate,
+        residual,
+        w1_mode,
+        w2_mode,
+        wp_mode,
+        grad_enabled,
+        operand_layout,
+        mlp_prec,
+        proj_prec,
+        b2_from_pack,
+    ):
+        cat = residual is not None
+        layouts = _mlp_proj_layouts(x, w1, w2, o, wp, operand_layout, mlp_prec, proj_prec)
+        mlp_out, y1, blobs, proj_out, cols = _mlp_proj_fwd(
+            x, w1, b1, w2, o, wp, grad_enabled, layouts, x.dtype, not cat
+        )
+        if cat:
+            hid = residual.shape[-1]
+            out = torch.empty_like(residual)
+            h = torch.empty_like(residual)
+            pa, pa_s, pb, pb_s = proj_out
+            ma, ma_s, mb, mb_s = mlp_out
+            gemm_tilescale_cat_out_impl(
+                pa,
+                pa_s,
+                pb,
+                pb_s,
+                ma,
+                ma_s,
+                mb,
+                mb_s,
+                _gemm_bias(b2, x.dtype),
+                residual.view(-1, hid),
+                gate,
+                out.view(-1, hid),
+                h.view(-1, hid),
+                o.shape[-1],
+                w1.shape[0],
+            )
+            return (out, h, y1) + blobs + cols
+        h = mlp_out.reshape(*x.shape[:-1], -1) + b2 + proj_out.reshape(*o.shape[:-1], -1)
+        return (gate * h, h, y1) + blobs + cols
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (
+            x,
+            w1,
+            b1,
+            w2,
+            o,
+            wp,
+            b2,
+            gate,
+            residual,
+            w1_mode,
+            w2_mode,
+            wp_mode,
+            grad_enabled,
+            operand_layout,
+            mlp_prec,
+            proj_prec,
+            b2_from_pack,
+        ) = inputs
+        if not grad_enabled:
+            return
+        ctx.mark_non_differentiable(*output[1:])
+        ctx.cat = residual is not None
+        ctx.b2_from_pack = b2_from_pack
+        ctx.b2_dtype = b2.dtype
+        _save_mlp_proj(
+            ctx,
+            x,
+            w1,
+            b1,
+            w2,
+            o,
+            wp,
+            (w1_mode, w2_mode, wp_mode),
+            _mlp_proj_layouts(x, w1, w2, o, wp, operand_layout, mlp_prec, proj_prec),
+            output[2],
+            tuple(output[3:11]),
+            tuple(output[11:15]),
+            extra=(output[1], gate),
+        )
+
+    @staticmethod
+    def backward(ctx, dy, *_):
+        *saved, h, gate = ctx.saved_tensors
+        if dy.dtype != ctx.out_dtype:
+            dy = dy.to(ctx.out_dtype)
+        if not dy.is_contiguous():
+            dy = dy.contiguous()
+        g2 = dy.reshape(-1, ctx.mkfh[3])
+        _, fc2_dgrad, fc2_wgrad = ctx.layouts[0][1]
+        want_b2 = ctx.needs_input_grad[6]
+        b2_from_pack = ctx.b2_from_pack and want_b2
+        *g_packs, b2_sum = quantize_mxfp6_gate_mul(
+            g2, gate, b2_from_pack, _role(fc2_dgrad, True), _role(fc2_wgrad, True)
+        )
+        # What autograd derives from `gate * h` and `mlp + b2 + proj`, as the same tensor ops.
+        if b2_from_pack:
+            grad_b2 = b2_sum.sum(0).to(ctx.b2_dtype)
+        else:
+            grad_b2 = (dy * gate).sum((0, 1)) if want_b2 else None
+        grad_gate = (dy * h).sum(0) if ctx.needs_input_grad[7] else None
+        grads = _mlp_proj_bwd(ctx, saved, g_packs)
+        grad_res = dy if ctx.cat else None
+        return grads[:6] + (grad_b2, grad_gate, grad_res) + (None,) * 8
+
+
+def mlp_proj_shared(mlp, proj, x, o):
+    """A single block's MLP and out-projection as one ``MXFP6MLPProjFunction``: ``(mlp_out, mlp_bias, proj_out)``
+    shaped like ``mlp(x)`` and ``proj(o)``, or None when this call cannot share the pack (the caller then runs them
+    separately). The caller guarantees the two outputs are only summed."""
+    plan = _mlp_proj_plan(mlp, proj, x, o)
+    if plan is None:
+        _warn_fallback("mxfp6_shared_grad_pack", _UNSHARED)
+        return None
+    b2 = mlp.linear_fc2.bias if getattr(mlp.config, "mxfp6_shared_grad_pack_bias", False) else None
+    out = MXFP6MLPProjFunction.apply(
+        x,
+        mlp.linear_fc1.weight,
+        mlp.linear_fc1.bias,
+        mlp.linear_fc2.weight,
+        o,
+        proj.weight,
+        b2,
+        *_modes(mlp.linear_fc1, mlp.linear_fc2, proj),
+        torch.is_grad_enabled(),
+        proj._mxfp6_operand_layout,
+        plan[2],
+        plan[3],
+    )
+    # With b2 owned by the Function, the caller's bias add must not open a second gradient path into it.
+    return out[0], (b2.detach() if b2 is not None else mlp.linear_fc2.bias), out[1]
+
+
+_UNSHARED = (
+    "the gradient's packs for fc2 and the out-projection plan to different layouts (or precisions), or the "
+    "two inputs differ in rows"
+)
+
+
+def gate_mul_pack_unusable_reason(mlp) -> str:
+    """Why ``mxfp6_gate_mul_pack`` can never apply to a single block with this MLP, or ``""``; checked when the
+    block is built (``mxfp6_shared_grad_pack_bias`` with it is refused by the config)."""
+    if quantize_mxfp6_gate_mul is None:
+        return "this Primus-Turbo has no gate prologue in its MXFP6 packer (quantize_mxfp6_gate_mul)"
+    if mlp.linear_fc2.bias is None:
+        return "fc2 has no bias"
+    return ""
+
+
+def mlp_proj_gated(mlp, proj, x, o, gate, residual):
+    """``residual + gate * (mlp(x) + b2 + proj(o))`` -- a single block's output -- as one
+    ``MXFP6GatedMLPProjFunction`` (``mxfp6_gate_mul_pack``), the out-projection and fc2 as one two-segment GEMM
+    under ``mxfp6_single_linear2_cat`` when a kernel serves the shape; or None when this call is not eligible
+    (no fc2 bias, a gate that is not ``[b, H]`` with a power-of-two ``b``, no shared plan), and the caller takes
+    the shared or separate path."""
+    config = mlp.config
+    if quantize_mxfp6_gate_mul is None or mlp.linear_fc2.bias is None:
+        return None  # refused when the block is built (gate_mul_pack_unusable_reason)
+    if getattr(config, "mxfp6_shared_grad_pack_bias", False):
+        return None  # the config refuses it with mxfp6_gate_mul_pack: the ungated shared pack
+    if not _gate_ok(gate, x):
+        _warn_fallback("mxfp6_gate_mul_pack", "the gate is not [b, hidden] with a power-of-two b")
+        return None
+    plan = _mlp_proj_plan(mlp, proj, x, o)
+    if plan is None:
+        _warn_fallback("mxfp6_gate_mul_pack", _UNSHARED)
+        return None
+    cat = False
+    if getattr(config, "mxfp6_single_linear2_cat", False):
+        reason = _linear2_cat_unusable_reason(plan, mlp, x, o, gate, residual)
+        cat = not reason
+        if reason:
+            _warn_cat_off(reason)
+    out = MXFP6GatedMLPProjFunction.apply(
+        x,
+        mlp.linear_fc1.weight,
+        mlp.linear_fc1.bias,
+        mlp.linear_fc2.weight,
+        o,
+        proj.weight,
+        mlp.linear_fc2.bias,
+        gate,
+        residual if cat else None,
+        *_modes(mlp.linear_fc1, mlp.linear_fc2, proj),
+        torch.is_grad_enabled(),
+        proj._mxfp6_operand_layout,
+        plan[2],
+        plan[3],
+        bool(getattr(config, "mxfp6_gate_mul_pack_bias", False)),
+    )
+    return out[0] if cat else residual + out[0]
+
+
+class MXFP6JointProjFunction(torch.autograd.Function):
+    """A joint block's two attention out-projections, writing one shared dO in the backward (``mxfp6_joint_proj``).
+
+    The attention output ``o = [txt; img]`` (sbhd, the text rows first) is projected per stream with its own
+    weight. Forward runs ``MXFP6LinearFunction``'s forward on each slice (no bias: both linears are skip_bias_add,
+    the caller adds them). Backward packs each stream's gradient and stores both dgrads into their rows of one
+    ``dO`` (beta = 0), so autograd has no slices to reassemble. Bitwise the two separate Functions.
+
+    Args (forward): o ``[s, b, K]``, txt_rows (the text stream's sequence length), w_img, w_txt, the two wgrad
+    modes, grad_enabled, operand_layout, the two streams' precision bits (the text stream's out-projection may run
+    the MXFP4 forward, ``mxfp6_fwd_fp4_joint_txt_proj``).
+    """
+
+    @staticmethod
+    def forward(
+        o, txt_rows, w_img, w_txt, mode_img, mode_txt, grad_enabled, operand_layout, prec_img, prec_txt
+    ):
+        k = o.shape[-1]
+        outs, cols = [], []
+        for part, w, prec in ((o[txt_rows:], w_img, prec_img), (o[:txt_rows], w_txt, prec_txt)):
+            x = part.reshape(-1, k)
+            layouts = _linear_layouts(operand_layout, x.shape[0], w.shape[0], k, False, prec)
+            out, c = _linear_fwd(x, w, None, grad_enabled, layouts, o.dtype)
+            outs.append(out.reshape(*part.shape[:-1], -1))
+            cols += c
+        return (outs[0], outs[1]) + tuple(cols)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        (o, txt_rows, w_img, w_txt, mode_img, mode_txt, grad_enabled, operand_layout, prec_img, prec_txt) = (
+            inputs
+        )
+        if not grad_enabled:
+            return
+        ctx.mark_non_differentiable(*output[2:])
+        ctx.modes = (mode_img, mode_txt)
+        ctx.out_dtype = o.dtype
+        ctx.o_shape = o.shape
+        k = o.shape[-1]
+        rows_txt = txt_rows * (o.numel() // (o.shape[0] * k))
+        rows_img = o.numel() // k - rows_txt
+        ctx.rows = (slice(rows_txt, rows_txt + rows_img), slice(0, rows_txt))
+        ctx.mnk = ((rows_img, w_img.shape[0], k), (rows_txt, w_txt.shape[0], k))
+        ctx.layouts = (
+            _linear_layouts(operand_layout, *ctx.mnk[0], False, prec_img),
+            _linear_layouts(operand_layout, *ctx.mnk[1], False, prec_txt),
+        )
+        weights = tuple(w for w, mode in ((w_img, mode_img), (w_txt, mode_txt)) if mode != WGRAD_RETURN)
+        ctx.save_for_backward(*output[2:], *weights)
+
+    @staticmethod
+    def backward(ctx, grad_img, grad_txt, *_):
+        saved = ctx.saved_tensors
+        cols, weights = (tuple(saved[0:4]), tuple(saved[4:8])), list(saved[8:])
+        grad_o = torch.empty(ctx.o_shape, dtype=ctx.out_dtype, device=grad_img.device)
+        grad_o_2d = grad_o.view(-1, ctx.o_shape[-1])
+        grads_w = []
+        for i, grad in enumerate((grad_img, grad_txt)):
+            mode = ctx.modes[i]
+            weight = weights.pop(0) if mode != WGRAD_RETURN else None
+            g = grad.reshape(-1, grad.shape[-1])
+            if g.dtype != ctx.out_dtype:
+                g = g.to(ctx.out_dtype)
+            _, dgrad, wgrad = ctx.layouts[i]
+            *g_packs, _ = _pack_grad(g.contiguous(), False, _role(dgrad, True), _role(wgrad, True))
+            _, grad_w = _linear_bwd(
+                g_packs,
+                cols[i],
+                mode,
+                weight,
+                ctx.mnk[i],
+                ctx.layouts[i],
+                ctx.out_dtype,
+                grad_o_2d[ctx.rows[i]],
+            )
+            grads_w.append(grad_w)
+        return (grad_o, None, grads_w[0], grads_w[1]) + (None,) * 6
+
+
+def joint_proj_unusable_reason(proj_img, proj_txt) -> str:
+    """Why a joint block's two out-projections cannot run as one ``MXFP6JointProjFunction``, or ``""``."""
+    for p in (proj_img, proj_txt):
+        if not isinstance(p, MXFP6RowParallelLinear):
+            return f"an out-projection is {type(p).__name__}, not an MXFP6 row-parallel linear"
+    if proj_img.weight.shape != proj_txt.weight.shape:
+        return "the two out-projections differ in shape"
+    if proj_img._mxfp6_operand_layout != proj_txt._mxfp6_operand_layout:
+        return "the two out-projections differ in GEMM layout"
+    return ""
+
+
+def mxfp6_joint_proj(proj_img, proj_txt, o, txt_rows):
+    """``(img_out, txt_out)`` of a joint block's out-projections over ``o = [txt; img]`` (without biases), or None
+    when this call cannot share dO: ``o`` not a contiguous 3-D tensor, or a stream's rows or the hidden size not
+    a multiple of 256 (the dgrads store unpadded row blocks of one buffer)."""
+    if o.dim() != 3 or not o.is_contiguous():
+        _warn_fallback("mxfp6_joint_proj", "the attention output is not a contiguous 3-D tensor")
+        return None
+    batch, k = o.shape[1], o.shape[-1]
+    if any(v % MXFP6_ALIGNMENT for v in (txt_rows * batch, (o.shape[0] - txt_rows) * batch, k)):
+        _warn_fallback(
+            "mxfp6_joint_proj", f"a stream's rows or the hidden size is not a multiple of {MXFP6_ALIGNMENT}"
+        )
+        return None
+    out = MXFP6JointProjFunction.apply(
+        o,
+        txt_rows,
+        proj_img.weight,
+        proj_txt.weight,
+        *_modes(proj_img, proj_txt),
+        torch.is_grad_enabled(),
+        proj_img._mxfp6_operand_layout,
+        _precision(proj_img),
+        _precision(proj_txt),
+    )
+    return out[0], out[1]

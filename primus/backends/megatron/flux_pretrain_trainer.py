@@ -549,6 +549,12 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "mxfp6_fused_qkv": getattr(params, "mxfp6_fused_qkv", "off"),
                 "mxfp6_strided_v": getattr(params, "mxfp6_strided_v", False),
                 "mxfp6_joint_qkv": getattr(params, "mxfp6_joint_qkv", False),
+                "mxfp6_shared_grad_pack": getattr(params, "mxfp6_shared_grad_pack", False),
+                "mxfp6_shared_grad_pack_bias": getattr(params, "mxfp6_shared_grad_pack_bias", False),
+                "mxfp6_gate_mul_pack": getattr(params, "mxfp6_gate_mul_pack", False),
+                "mxfp6_gate_mul_pack_bias": getattr(params, "mxfp6_gate_mul_pack_bias", False),
+                "mxfp6_single_linear2_cat": getattr(params, "mxfp6_single_linear2_cat", False),
+                "mxfp6_joint_proj": getattr(params, "mxfp6_joint_proj", False),
             }
         )
 
@@ -760,6 +766,12 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "mxfp6_fused_qkv",
                 "mxfp6_strided_v",
                 "mxfp6_joint_qkv",
+                "mxfp6_shared_grad_pack",
+                "mxfp6_shared_grad_pack_bias",
+                "mxfp6_gate_mul_pack",
+                "mxfp6_gate_mul_pack_bias",
+                "mxfp6_single_linear2_cat",
+                "mxfp6_joint_proj",
                 "sensitive_layers_enabled",
                 "sensitive_layers_start",
                 "sensitive_layers_end",

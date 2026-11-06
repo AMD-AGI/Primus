@@ -103,3 +103,20 @@ MXFP6 recipe: `mxfp6_fused_qk_rope` also works without `fp6`.
 | `mxfp6_fused_qkv` | `off` | `fp6` | `auto` / `on`: the QKV projection, norm and RoPE as one MXFP6 autograd Function whose backward packs d(QKV) in the packer's prologue instead of writing it. `auto` falls back with a warning when unusable (non-interleaved RoPE, head_dim other than the prologue's, GQA, odd head count, different q / k norm epsilons, a Turbo without `return_rstd`, ...), `on` raises. |
 | `mxfp6_strided_v` | `false` | `mxfp6_fused_qkv` | v reaches attention as a strided view of the QKV output instead of a copy (in a joint block with `mxfp6_joint_qkv`, one view over both streams). |
 | `mxfp6_joint_qkv` | `false` | `mxfp6_fused_qkv`, `mxfp6_strided_v` | The joint blocks' two streams project into one buffer and one `dit_qk_norm_rope` call writes the joint q / k and a joint v view, so nothing is concatenated. When the two streams' norm epsilons differ, a warning says so and the streams project separately. |
+
+## Out-projection fusions (Flux)
+
+A Flux single block computes `residual + gate * (mlp(x) + b2 + proj(attn))`, so fc2 and the attention
+out-projection receive the same gradient. These keys need `fp6` and Primus-Turbo's DiT fusions (its shared-pack
+rule `mxfp6_shared_pack_layout`, the gate prologue `quantize_mxfp6_gate_mul`, the two-segment GEMM
+`gemm_tilescale_cat_out_impl` with `mxfp6_cat_supported`). Each needs the key before it in the chain
+`mxfp6_fused_mlp` -> `mxfp6_shared_grad_pack` -> `mxfp6_gate_mul_pack` -> `mxfp6_single_linear2_cat`.
+
+| key | default | what it does |
+|---|---|---|
+| `mxfp6_shared_grad_pack` | `false` | The single block's MLP and out-projection as one Function that packs their shared gradient once. A block whose modules cannot pair (no fused MLP, a biased out-projection, different layouts, a Turbo without the shared-pack rule) raises when it is built; a call whose gradient packs would need two layouts runs the separate Functions with a warning. |
+| `mxfp6_shared_grad_pack_bias` | `false` | fc2's bias gradient from that pack's column sums. Not with `mxfp6_gate_mul_pack`. |
+| `mxfp6_gate_mul_pack` | `false` | The Function also owns the gate multiply: the packer forms `gate * dy` while packing. Without the gate prologue in Turbo, or without an fc2 bias, the block warns when it is built and runs the ungated shared pack. |
+| `mxfp6_gate_mul_pack_bias` | `false` | fc2's bias gradient from the gated pack's column sums. |
+| `mxfp6_single_linear2_cat` | `false` | The out-projection and fc2 forward GEMMs as one two-segment tilescale GEMM whose epilogue adds fc2's bias and the gated residual (one rounding of `proj + fc2` instead of two, so not bitwise the two-GEMM path). Where Turbo has no kernel for the shape or a GEMM is not on the tilescale layout, a warning says so and the two GEMMs run. |
+| `mxfp6_joint_proj` | `false` | A joint block's two out-projections as one Function whose dgrads write one dO. Bitwise the separate Functions. Modules it cannot pair raise at build time; a call with unaligned rows runs the separate Functions with a warning. |

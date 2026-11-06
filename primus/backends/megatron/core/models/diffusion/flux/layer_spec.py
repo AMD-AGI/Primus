@@ -23,6 +23,7 @@ Reference:
 
 import copy
 import functools
+import warnings
 from typing import Optional, Tuple
 
 import torch
@@ -373,6 +374,43 @@ class FluxSingleTransformerBlock(TransformerLayer):
         if config.enable_cuda_graph and config.cuda_graph_scope != "full_iteration":
             self.cudagraph_manager = CudaGraphManager(config, share_cudagraph_io_buffers=False)
 
+        # MXFP6 (mxfp6_shared_grad_pack and its follow-ups): the MLP and the attention out-projection as one
+        # Function. An explicit request, so modules it cannot pair raise here rather than silently run unfused.
+        self._mxfp6_shared_pack = bool(getattr(config, "mxfp6_shared_grad_pack", False))
+        if self._mxfp6_shared_pack:
+            from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                mlp_proj_unusable_reason,
+            )
+
+            reason = mlp_proj_unusable_reason(self.mlp, self.self_attention.linear_proj)
+            if reason:
+                raise ValueError(
+                    f"mxfp6_shared_grad_pack is set but this single block cannot use it: {reason}"
+                )
+        self._mxfp6_gate_mul_pack = self._mxfp6_shared_pack and bool(
+            getattr(config, "mxfp6_gate_mul_pack", False)
+        )
+        if self._mxfp6_gate_mul_pack:
+            from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                gate_mul_pack_unusable_reason,
+            )
+
+            # Not an error (the block runs the ungated shared pack), but a different program from the one asked for.
+            reason = gate_mul_pack_unusable_reason(self.mlp)
+            if reason:
+                warnings.warn(f"mxfp6_gate_mul_pack is set but this single block cannot use it: {reason}.")
+        if self._mxfp6_gate_mul_pack and getattr(config, "mxfp6_single_linear2_cat", False):
+            from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                linear2_cat_policy_reason,
+            )
+
+            # Not an error (the block runs, unfused), but a different program from the one asked for.
+            reason = linear2_cat_policy_reason(self.mlp, self.self_attention.linear_proj)
+            if reason:
+                warnings.warn(
+                    f"mxfp6_single_linear2_cat is set but this single block cannot use it: {reason}."
+                )
+
         # Adaptive layer normalization
         # n_adaln_chunks=3 for (shift, scale, gate)
         # init_method=nn.init.normal_: see note on FluxTransformerBlock's
@@ -426,15 +464,43 @@ class FluxSingleTransformerBlock(TransformerLayer):
         # Apply modulated layer normalization
         norm_hidden_states = self.adaln.modulated_layernorm(hidden_states, shift=shift, scale=scale)
 
-        # MLP path
-        mlp_hidden_states, mlp_bias = self.mlp(norm_hidden_states)
+        if self._mxfp6_shared_pack:
+            from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                mlp_proj_gated,
+                mlp_proj_shared,
+            )
 
-        # Attention path
-        attention_output, attention_bias = self.self_attention(
-            norm_hidden_states,
-            attention_mask=attention_mask,
-            rotary_pos_emb=rotary_pos_emb,
-        )
+            # fc2 and the out-projection receive the same gradient: one Function packs it once. Per call it
+            # may fall back to the separate modules (a shape the plan cannot share).
+            core_attn_out = self.self_attention(
+                norm_hidden_states,
+                attention_mask=attention_mask,
+                rotary_pos_emb=rotary_pos_emb,
+                skip_output_proj=True,
+            )
+            linear_proj = self.self_attention.linear_proj
+            if self._mxfp6_gate_mul_pack:
+                # The Function also owns the gate multiply (and under mxfp6_single_linear2_cat the residual).
+                out = mlp_proj_gated(self.mlp, linear_proj, norm_hidden_states, core_attn_out, gate, residual)
+                if out is not None:
+                    return out, None
+            shared = mlp_proj_shared(self.mlp, linear_proj, norm_hidden_states, core_attn_out)
+            if shared is not None:
+                mlp_hidden_states, mlp_bias, attention_output = shared
+                attention_bias = None
+            else:
+                attention_output, attention_bias = linear_proj(core_attn_out)
+                mlp_hidden_states, mlp_bias = self.mlp(norm_hidden_states)
+        else:
+            # MLP path
+            mlp_hidden_states, mlp_bias = self.mlp(norm_hidden_states)
+
+            # Attention path
+            attention_output, attention_bias = self.self_attention(
+                norm_hidden_states,
+                attention_mask=attention_mask,
+                rotary_pos_emb=rotary_pos_emb,
+            )
 
         # Combine MLP and attention (parallel paths)
         hidden_states = mlp_hidden_states + mlp_bias + attention_output

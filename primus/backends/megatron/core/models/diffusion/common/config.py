@@ -55,6 +55,18 @@ class BaseDiffusionConfig(TransformerConfig):
             output instead of a contiguous copy (default: False)
         mxfp6_joint_qkv: under mxfp6_fused_qkv + mxfp6_strided_v, the joint blocks' two streams
             write one joint QKV, so q / k / v need no concatenation (default: False)
+        mxfp6_shared_grad_pack: Flux single blocks run the MLP and the attention out-projection as one
+            MXFP6 Function that packs their shared gradient once (default: False)
+        mxfp6_shared_grad_pack_bias: ...and takes fc2's bias gradient from that pack's column sums
+            (default: False)
+        mxfp6_gate_mul_pack: ...and owns the gated residual's multiply, packing gate * dy in the packer's
+            prologue (default: False)
+        mxfp6_gate_mul_pack_bias: ...and takes fc2's bias gradient from that pack's column sums
+            (default: False)
+        mxfp6_single_linear2_cat: ...and runs the out-projection and fc2 forward as one two-segment
+            tilescale GEMM with fc2's bias and the gated residual in its epilogue (default: False)
+        mxfp6_joint_proj: Flux joint blocks' two attention out-projections as one MXFP6 Function whose
+            dgrads write one dO (default: False)
         sensitive_layers_enabled: Enable sensitive layer configuration (default: False)
         sensitive_layers_start: Number of sensitive layers at start (default: 0)
         sensitive_layers_end: Number of sensitive layers at end (default: 0)
@@ -149,6 +161,21 @@ class BaseDiffusionConfig(TransformerConfig):
     mxfp6_fused_qkv: str = "off"
     mxfp6_strided_v: bool = False
     mxfp6_joint_qkv: bool = False
+
+    # Flux out-projection fusions (opt-in). mxfp6_shared_grad_pack: a single
+    # block's MLP and attention out-projection receive the same gradient, so one Function packs it once.
+    # mxfp6_gate_mul_pack: that Function also owns the gate multiply of the gated residual, and the packer forms
+    # gate * dy while staging (Primus-Turbo's gate prologue). *_bias: fc2's bias gradient from the pack's column
+    # sums instead of a separate reduction. mxfp6_single_linear2_cat: the out-projection and fc2 forward GEMMs as
+    # one two-segment tilescale GEMM whose epilogue adds fc2's bias and the gated residual (one rounding of
+    # proj + fc2 instead of two; where Primus-Turbo has the kernel for the shape). mxfp6_joint_proj: a joint
+    # block's two out-projections as one Function whose dgrads store into one dO.
+    mxfp6_shared_grad_pack: bool = False
+    mxfp6_shared_grad_pack_bias: bool = False
+    mxfp6_gate_mul_pack: bool = False
+    mxfp6_gate_mul_pack_bias: bool = False
+    mxfp6_single_linear2_cat: bool = False
+    mxfp6_joint_proj: bool = False
 
     # Sensitive layer configuration (clean naming, maps to Megatron internals)
     sensitive_layers_enabled: bool = False
@@ -247,6 +274,20 @@ class BaseDiffusionConfig(TransformerConfig):
             )
         if self.mxfp6_strided_v and self.mxfp6_fused_qkv == "off":
             raise ValueError("mxfp6_strided_v applies to the mxfp6_fused_qkv path; set mxfp6_fused_qkv.")
+        for key, needs in (
+            ("mxfp6_shared_grad_pack", "mxfp6_fused_mlp"),
+            ("mxfp6_shared_grad_pack_bias", "mxfp6_shared_grad_pack"),
+            ("mxfp6_gate_mul_pack", "mxfp6_shared_grad_pack"),
+            ("mxfp6_gate_mul_pack_bias", "mxfp6_gate_mul_pack"),
+            ("mxfp6_single_linear2_cat", "mxfp6_gate_mul_pack"),
+        ):
+            if getattr(self, key) and not getattr(self, needs):
+                raise ValueError(f"{key} needs {needs}.")
+        if self.mxfp6_gate_mul_pack and self.mxfp6_shared_grad_pack_bias:
+            raise ValueError(
+                "mxfp6_gate_mul_pack and mxfp6_shared_grad_pack_bias cannot both be set: the gated Function takes "
+                "fc2's bias gradient from its own pack (mxfp6_gate_mul_pack_bias)."
+            )
         if self.fp6 is None:
             if self.mxfp6_fused_qkv != "off":
                 raise ValueError("mxfp6_fused_qkv needs fp6='mxfp6'.")
@@ -257,6 +298,8 @@ class BaseDiffusionConfig(TransformerConfig):
                 "mxfp6_bwd_fp4_wgrad",
                 "mxfp6_fwd_fp4_joint_mlp",
                 "mxfp6_fwd_fp4_joint_txt_proj",
+                "mxfp6_shared_grad_pack",
+                "mxfp6_joint_proj",
             ):
                 if getattr(self, key):
                     raise ValueError(f"{key}=True needs fp6='mxfp6'.")

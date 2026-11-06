@@ -465,6 +465,20 @@ class JointSelfAttention(Attention):
                 )
                 self._mxfp6_joint_qkv = False
 
+        # mxfp6_joint_proj: both out-projections as one MXFP6 Function sharing dO. An explicit request, so modules
+        # it cannot pair raise here; a block without the text stream's out-projection has nothing to pair.
+        self._mxfp6_joint_proj = (
+            bool(getattr(self.config, "mxfp6_joint_proj", False)) and not context_pre_only
+        )
+        if self._mxfp6_joint_proj:
+            from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                joint_proj_unusable_reason,
+            )
+
+            reason = joint_proj_unusable_reason(self.linear_proj, self.added_linear_proj)
+            if reason:
+                raise ValueError(f"mxfp6_joint_proj is set but this joint block cannot use it: {reason}")
+
     def _split_qkv(self, mixed_qkv: Tensor, split: bool = True):
         """
         Split mixed QKV tensor into separate Q, K, V tensors.
@@ -795,8 +809,23 @@ class JointSelfAttention(Attention):
             if self.added_linear_proj.bias is not None:
                 encoder_output = encoder_output + self.added_linear_proj.bias
         else:
-            output, bias = self.linear_proj(attention_output)
-            encoder_output, encoder_bias = self.added_linear_proj(encoder_attention_output)
+            pair = None
+            if self._mxfp6_joint_proj and packed_seq_params is None:
+                from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                    mxfp6_joint_proj,
+                )
+
+                # One Function for both out-projections, so their dgrads land in one dO instead of being
+                # reassembled by autograd. None when this call is ineligible.
+                pair = mxfp6_joint_proj(
+                    self.linear_proj, self.added_linear_proj, core_attn_out, additional_hidden_states.shape[0]
+                )
+            if pair is not None:
+                output, encoder_output = pair
+                bias, encoder_bias = self.linear_proj.bias, self.added_linear_proj.bias
+            else:
+                output, bias = self.linear_proj(attention_output)
+                encoder_output, encoder_bias = self.added_linear_proj(encoder_attention_output)
             output = output + bias
             encoder_output = encoder_output + encoder_bias
 
@@ -921,6 +950,7 @@ class FluxSingleAttention(SelfAttention):
         inference_params=None,
         rotary_pos_emb=None,
         packed_seq_params=None,
+        skip_output_proj: bool = False,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """
         Forward pass: Self-attention on image tokens.
@@ -932,11 +962,14 @@ class FluxSingleAttention(SelfAttention):
             inference_params: Parameters for inference (e.g., KV cache)
             rotary_pos_emb: RoPE position embeddings
             packed_seq_params: Parameters for packed sequences
+            skip_output_proj: return the attention output before ``linear_proj`` (the caller projects it,
+                e.g. fused with the MLP under ``mxfp6_shared_grad_pack``)
 
         Returns:
             Tuple of (output, bias):
                 - output: Projected attention output [seq, batch, hidden]
                 - bias: Projection bias (None when linear_proj has bias=False)
+            or with ``skip_output_proj`` the unprojected attention output [seq, batch, hidden].
         """
         # Ensure rotary_pos_emb is a tuple for Q and K
         if rotary_pos_emb is not None and not isinstance(rotary_pos_emb, tuple):
@@ -992,6 +1025,9 @@ class FluxSingleAttention(SelfAttention):
         if packed_seq_params is not None:
             # Reshape: (t, np, hn) -> (t, b=1, h=np*hn)
             core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
+
+        if skip_output_proj:
+            return core_attn_out
 
         # Project output (return both output and bias for skip_bias_add pattern)
         output, bias = self.linear_proj(core_attn_out)

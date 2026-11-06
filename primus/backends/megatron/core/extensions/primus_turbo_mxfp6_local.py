@@ -479,6 +479,54 @@ def _gemm_bias(bias, out_dtype):
 # ---------------------------------------------------------------------------
 
 
+def _linear_fwd(x_2d, weight, bias, grad_enabled, layouts, out_dtype, run_gemm=True):
+    """The forward of ``Y = X @ W^T (+ b)`` on a 2-D input: packs both operands in the layouts the plan
+    ``layouts`` (``_linear_layouts``) reads them in and runs the forward GEMM.
+
+    Returns ``(out, cols)`` with ``cols = (a_col, a_col_s, b_col, b_col_s)`` (None in a no-grad forward), or with
+    ``run_gemm=False`` the forward GEMM's operands ``(a_row, a_row_s, b_row, b_row_s)`` in place of ``out`` (a
+    caller that runs that GEMM fused with another; ``bias`` is then not applied)."""
+    m, k = x_2d.shape
+    n = weight.shape[0]
+    fwd, dgrad, wgrad = layouts
+    a_row, a_row_s, a_col, a_col_s = _pack(x_2d, grad_enabled, _role(fwd, True), _role(wgrad, False))
+    b_row, b_row_s, b_col, b_col_s = _pack(weight, grad_enabled, _role(fwd, False), _role(dgrad, False))
+    cols = (a_col, a_col_s, b_col, b_col_s)
+    if not run_gemm:
+        return (a_row, a_row_s, b_row, b_row_s), cols
+    return (
+        _forward_gemm(a_row, a_row_s, b_row, b_row_s, m, n, k, out_dtype, _gemm_bias(bias, out_dtype), fwd),
+        cols,
+    )
+
+
+def _linear_bwd(g_packs, cols, mode, weight, mnk, layouts, out_dtype, grad_input_out=None):
+    """dgrad and wgrad of ``Y = X @ W^T`` from the gradient's packs ``g_packs = (g_row, g_row_s, g_col,
+    g_col_s)`` (in the roles of ``layouts``' dgrad / wgrad) and the forward's saved ``cols``.
+
+    Returns ``(grad_input_2d, grad_weight)``; with ``grad_input_out`` (a contiguous ``[M, K]`` block) the dgrad
+    GEMM stores into it (beta = 0) and that block is returned."""
+    g_row, g_row_s, g_col, g_col_s = g_packs
+    a_col, a_col_s, b_col, b_col_s = cols
+    m, n, k = mnk
+    _, dgrad, wgrad = layouts
+    # dgrad [M, K] = grad[M, N] @ W[N, K]: grad contracting N (row), W contracting N (col).
+    if grad_input_out is None:
+        grad_input = gemm_fp6_impl(
+            g_row, g_row_s, b_col, b_col_s, m, k, n, out_dtype, _GRAN_VALUE,
+            layout=dgrad, default_backend=_backend_value(),
+        )  # fmt: skip
+    else:
+        gemm_fp6_out_impl(
+            g_row, g_row_s, b_col, b_col_s, grad_input_out, m, k, n, _GRAN_VALUE, None, False,
+            layout=dgrad, default_backend=_backend_value(),
+        )  # fmt: skip
+        grad_input = grad_input_out
+    # wgrad [N, K] = grad^T @ X: both contracting M (col).
+    grad_weight = _wgrad(mode, weight, g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, wgrad)
+    return grad_input, grad_weight
+
+
 class MXFP6LinearFunction(torch.autograd.Function):
     """``Y = X @ W^T (+ b)`` with MXFP6 forward, dgrad and wgrad.
 
@@ -499,15 +547,10 @@ class MXFP6LinearFunction(torch.autograd.Function):
         input_2d = input.reshape(-1, input.shape[-1])
         m, k = input_2d.shape
         n = weight.shape[0]
-        fwd, dgrad, wgrad = _linear_layouts(operand_layout, m, n, k, bias is not None, precision)
-
-        a_row, a_row_s, a_col, a_col_s = _pack(input_2d, grad_enabled, _role(fwd, True), _role(wgrad, False))
-        b_row, b_row_s, b_col, b_col_s = _pack(weight, grad_enabled, _role(fwd, False), _role(dgrad, False))
-        output = _forward_gemm(
-            a_row, a_row_s, b_row, b_row_s, m, n, k, out_dtype, _gemm_bias(bias, out_dtype), fwd
-        )
+        layouts = _linear_layouts(operand_layout, m, n, k, bias is not None, precision)
+        output, cols = _linear_fwd(input_2d, weight, bias, grad_enabled, layouts, out_dtype)
         output = output.reshape(*input.shape[:-1], n)
-        return output, a_col, a_col_s, b_col, b_col_s
+        return (output,) + cols
 
     @staticmethod
     def setup_context(ctx, inputs, output):
@@ -542,30 +585,12 @@ class MXFP6LinearFunction(torch.autograd.Function):
             grad_2d = grad_2d.to(out_dtype)
         grad_2d = grad_2d.contiguous()
         _, dgrad, wgrad = ctx.layouts
-        g_row, g_row_s, g_col, g_col_s, bias_sum = _pack_grad(
-            grad_2d, want_bias_grad, _role(dgrad, True), _role(wgrad, True)
-        )
-
-        # dgrad [M, K] = grad[M, N] @ W[N, K]: grad contracting N (row), W contracting N (col).
-        grad_input = gemm_fp6_impl(
-            g_row,
-            g_row_s,
-            b_col,
-            b_col_s,
-            m,
-            k,
-            n,
-            out_dtype,
-            _GRAN_VALUE,
-            layout=dgrad,
-            default_backend=_backend_value(),
+        *g_packs, bias_sum = _pack_grad(grad_2d, want_bias_grad, _role(dgrad, True), _role(wgrad, True))
+        weight = extra[0] if extra else None
+        grad_input, grad_weight = _linear_bwd(
+            g_packs, (a_col, a_col_s, b_col, b_col_s), ctx.wgrad_mode, weight, ctx.mnk, ctx.layouts, out_dtype
         )
         grad_input = grad_input.reshape(ctx.orig_shape)
-        # wgrad [N, K] = grad^T @ X: both contracting M (col).
-        weight = extra[0] if extra else None
-        grad_weight = _wgrad(
-            ctx.wgrad_mode, weight, g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, wgrad
-        )
         grad_bias = bias_sum.to(ctx.bias_dtype) if want_bias_grad else None
         return (grad_input, grad_weight, grad_bias) + (None,) * (ctx.n_inputs - 3)
 
@@ -684,6 +709,76 @@ class MXFP6RowParallelLinear(RowParallelLinear):
 # ---------------------------------------------------------------------------
 
 
+def _mlp_fwd(x, w1, b1, w2, grad_enabled, layouts, out_dtype, run_fc2=True):
+    """fc1 GEMM -> bias + GELU(tanh) in the packer -> fc2 GEMM on a 2-D input ``x``, each GEMM in the plan
+    ``layouts`` (``_mlp_layouts``). Returns ``(out, y1, blobs)``: ``y1`` the fc1 output (the activation's saved
+    input), ``blobs`` the backward's column packs ``(x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col,
+    w2_col_s)`` (activation / input ones None in a no-grad forward). With ``run_fc2=False`` fc2's operands
+    ``(a_row, a_row_s, w2_row, w2_row_s)`` come back in place of ``out``."""
+    m, k = x.shape
+    f = w1.shape[0]
+    h = w2.shape[0]
+    fc1, fc2 = layouts
+    x_row, x_row_s, x_col, x_col_s = _pack(x, grad_enabled, _role(fc1[0], True), _role(fc1[2], False))
+    w1_row, w1_row_s, w1_col, w1_col_s = _pack(w1, grad_enabled, _role(fc1[0], False), _role(fc1[1], False))
+    y1 = _forward_gemm(x_row, x_row_s, w1_row, w1_row_s, m, f, k, out_dtype, None, fc1[0])
+
+    # The fused packer has no row-only mode, so a no-grad forward still packs both ways.
+    a_row, a_row_s, a_col, a_col_s, _ = quantize_mxfp6_fused_dual(
+        y1,
+        None,
+        _gemm_bias(b1, out_dtype),
+        MXFP6Prologue.BIAS_GELU,
+        False,
+        _role(fc2[0], True),
+        _role(fc2[2], False),
+    )
+    if not grad_enabled:
+        a_col = a_col_s = None
+    w2_row, w2_row_s, w2_col, w2_col_s = _pack(w2, grad_enabled, _role(fc2[0], False), _role(fc2[1], False))
+    blobs = (x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s)
+    if not run_fc2:
+        return (a_row, a_row_s, w2_row, w2_row_s), y1, blobs
+    output = _forward_gemm(a_row, a_row_s, w2_row, w2_row_s, m, h, f, out_dtype, None, fc2[0])
+    return output, y1, blobs
+
+
+def _mlp_bwd(g2_packs, y1, blobs, b1, w1, w2, modes, mkfh, layouts, out_dtype, want_b1_grad):
+    """The fused MLP's backward from fc2's gradient packs ``g2_packs = (g2_row, g2_row_s, g2_col, g2_col_s)``
+    (in the roles of fc2's dgrad / wgrad). Returns ``(grad_x_2d, grad_w1, b1_col_sum or None, grad_w2)``."""
+    x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s = blobs
+    g2_row, g2_row_s, g2_col, g2_col_s = g2_packs
+    w1_mode, w2_mode = modes
+    m, k, f, h = mkfh
+    (_, fc1_dgrad, fc1_wgrad), (_, fc2_dgrad, fc2_wgrad) = layouts
+
+    # fc2 dgrad [M, F] and wgrad [H, F].
+    grad_a = gemm_fp6_impl(
+        g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, out_dtype, _GRAN_VALUE,
+        layout=fc2_dgrad, default_backend=_backend_value(),
+    )  # fmt: skip
+    grad_w2 = _wgrad(w2_mode, w2, g2_col, g2_col_s, a_col, a_col_s, h, f, m, out_dtype, fc2_wgrad)
+
+    # grad_y1 = gelu'(y1 + b1) * grad_a, packed without being assembled.
+    g1_row, g1_row_s, g1_col, g1_col_s, b1_sum = quantize_mxfp6_fused_dual(
+        y1,
+        grad_a,
+        _gemm_bias(b1, out_dtype),
+        MXFP6Prologue.BIAS_GELU_BACKWARD,
+        want_b1_grad,
+        _role(fc1_dgrad, True),
+        _role(fc1_wgrad, True),
+    )
+
+    # fc1 dgrad [M, K] and wgrad [F, K].
+    grad_x = gemm_fp6_impl(
+        g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, out_dtype, _GRAN_VALUE,
+        layout=fc1_dgrad, default_backend=_backend_value(),
+    )  # fmt: skip
+    grad_w1 = _wgrad(w1_mode, w1, g1_col, g1_col_s, x_col, x_col_s, f, k, m, out_dtype, fc1_wgrad)
+    return grad_x, grad_w1, (b1_sum if want_b1_grad else None), grad_w2
+
+
 class MXFP6MLPFunction(torch.autograd.Function):
     """fc1 GEMM -> bias + GELU(tanh) -> fc2 GEMM as one op; the activation never reaches HBM.
 
@@ -706,32 +801,10 @@ class MXFP6MLPFunction(torch.autograd.Function):
         m, k = x.shape
         f = w1.shape[0]
         h = w2.shape[0]
-        fc1, fc2 = _mlp_layouts(operand_layout, m, k, f, h, precision)
-
-        x_row, x_row_s, x_col, x_col_s = _pack(x, grad_enabled, _role(fc1[0], True), _role(fc1[2], False))
-        w1_row, w1_row_s, w1_col, w1_col_s = _pack(
-            w1, grad_enabled, _role(fc1[0], False), _role(fc1[1], False)
-        )
-        y1 = _forward_gemm(x_row, x_row_s, w1_row, w1_row_s, m, f, k, out_dtype, None, fc1[0])
-
-        # The fused packer has no row-only mode, so a no-grad forward still packs both ways.
-        a_row, a_row_s, a_col, a_col_s, _ = quantize_mxfp6_fused_dual(
-            y1,
-            None,
-            _gemm_bias(b1, out_dtype),
-            MXFP6Prologue.BIAS_GELU,
-            False,
-            _role(fc2[0], True),
-            _role(fc2[2], False),
-        )
-        if not grad_enabled:
-            a_col = a_col_s = None
-        w2_row, w2_row_s, w2_col, w2_col_s = _pack(
-            w2, grad_enabled, _role(fc2[0], False), _role(fc2[1], False)
-        )
-        output = _forward_gemm(a_row, a_row_s, w2_row, w2_row_s, m, h, f, out_dtype, None, fc2[0])
+        layouts = _mlp_layouts(operand_layout, m, k, f, h, precision)
+        output, y1, blobs = _mlp_fwd(x, w1, b1, w2, grad_enabled, layouts, out_dtype)
         output = output.reshape(*hidden_states.shape[:-1], h)
-        return output, y1, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s
+        return (output, y1) + blobs
 
     @staticmethod
     def setup_context(ctx, inputs, output):
@@ -760,66 +833,25 @@ class MXFP6MLPFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, *_):
-        y1, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s, *rest = ctx.saved_tensors
+        y1, *rest = ctx.saved_tensors
+        blobs, rest = tuple(rest[:8]), rest[8:]
         b1 = rest.pop(0) if ctx.has_b1 else None
         w1_mode, w2_mode = ctx.modes
         w1 = rest.pop(0) if w1_mode != WGRAD_RETURN else None
         w2 = rest.pop(0) if w2_mode != WGRAD_RETURN else None
-        m, k, f, h = ctx.mkfh
+        h = ctx.mkfh[3]
         out_dtype = ctx.out_dtype
-        (_, fc1_dgrad, fc1_wgrad), (_, fc2_dgrad, fc2_wgrad) = ctx.layouts
+        (_, fc2_dgrad, fc2_wgrad) = ctx.layouts[1]
 
         g2 = grad_output.reshape(-1, h)
         if g2.dtype != out_dtype:
             g2 = g2.to(out_dtype)
-        g2_row, g2_row_s, g2_col, g2_col_s = quantize_mxfp6_dual(
-            g2.contiguous(), _role(fc2_dgrad, True), _role(fc2_wgrad, True)
-        )
-
-        # fc2 dgrad [M, F] and wgrad [H, F].
-        grad_a = gemm_fp6_impl(
-            g2_row,
-            g2_row_s,
-            w2_col,
-            w2_col_s,
-            m,
-            f,
-            h,
-            out_dtype,
-            _GRAN_VALUE,
-            layout=fc2_dgrad,
-            default_backend=_backend_value(),
-        )
-        grad_w2 = _wgrad(w2_mode, w2, g2_col, g2_col_s, a_col, a_col_s, h, f, m, out_dtype, fc2_wgrad)
-
-        # grad_y1 = gelu'(y1 + b1) * grad_a, packed without being assembled.
+        g2_packs = quantize_mxfp6_dual(g2.contiguous(), _role(fc2_dgrad, True), _role(fc2_wgrad, True))
         want_b1_grad = ctx.needs_input_grad[2]
-        g1_row, g1_row_s, g1_col, g1_col_s, b1_sum = quantize_mxfp6_fused_dual(
-            y1,
-            grad_a,
-            _gemm_bias(b1, out_dtype),
-            MXFP6Prologue.BIAS_GELU_BACKWARD,
-            want_b1_grad,
-            _role(fc1_dgrad, True),
-            _role(fc1_wgrad, True),
-        )
-
-        # fc1 dgrad [M, K] and wgrad [F, K].
-        grad_x = gemm_fp6_impl(
-            g1_row,
-            g1_row_s,
-            w1_col,
-            w1_col_s,
-            m,
-            k,
-            f,
-            out_dtype,
-            _GRAN_VALUE,
-            layout=fc1_dgrad,
-            default_backend=_backend_value(),
+        grad_x, grad_w1, b1_sum, grad_w2 = _mlp_bwd(
+            g2_packs, y1, blobs, b1, w1, w2, ctx.modes, ctx.mkfh, ctx.layouts, out_dtype, want_b1_grad
         )
         grad_x = grad_x.reshape(ctx.orig_shape)
-        grad_w1 = _wgrad(w1_mode, w1, g1_col, g1_col_s, x_col, x_col_s, f, k, m, out_dtype, fc1_wgrad)
         grad_b1 = b1_sum.sum(0).to(ctx.b1_dtype) if want_b1_grad else None
         return (grad_x, grad_w1, grad_b1, grad_w2) + (None,) * (ctx.n_inputs - 4)
 
