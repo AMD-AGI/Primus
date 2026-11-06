@@ -75,6 +75,9 @@ class BaseDiffusionConfig(TransformerConfig):
         mxfp6_fused_ln_mod_bwd: single-pass LN-modulate backward (default: False)
         mxfp6_ln_bwd_fused_sum: the LN-modulate backward sums its two incoming gradients while loading
             (an Inductor post-grad pass; default: False)
+        adaln_gemm_backend: AdaLN modulation linear GEMMs, 'hipblaslt' (torch) or 'turbo'
+            (Primus-Turbo's AdaLN GEMMs where they serve the shape) (default: 'hipblaslt')
+        adaln_wgrad_main_grad: AdaLN modulation wgrad into main_grad (default: False)
         sensitive_layers_enabled: Enable sensitive layer configuration (default: False)
         sensitive_layers_start: Number of sensitive layers at start (default: 0)
         sensitive_layers_end: Number of sensitive layers at end (default: 0)
@@ -201,6 +204,13 @@ class BaseDiffusionConfig(TransformerConfig):
     mxfp6_ln_mod_strided: bool = False
     mxfp6_fused_ln_mod_bwd: bool = False
     mxfp6_ln_bwd_fused_sum: bool = False
+    # The AdaLN modulation linear (bf16; not tied to fp6), the MXFP6 / MXFP4 Flux recipe's mxfp6_adaln_* keys
+    # without the mxfp6_ prefix: "turbo" runs its
+    # forward (bias in the epilogue), dgrad and wgrad on Primus-Turbo's AdaLN GEMMs where they serve the shape,
+    # per pass (gfx950; M up to 64, the dgrad up to 32), torch otherwise; adaln_wgrad_main_grad writes its weight
+    # gradient into main_grad by the MXFP6 linears' rules (see diffusion/common/adaln_linear.py).
+    adaln_gemm_backend: str = "hipblaslt"
+    adaln_wgrad_main_grad: bool = False
 
     # Sensitive layer configuration (clean naming, maps to Megatron internals)
     sensitive_layers_enabled: bool = False
@@ -322,6 +332,10 @@ class BaseDiffusionConfig(TransformerConfig):
             )
         if self.mxfp6_ln_bwd_fused_sum and not self.mxfp6_fused_ln_mod_bwd:
             raise ValueError("mxfp6_ln_bwd_fused_sum applies to mxfp6_fused_ln_mod_bwd; set it.")
+        if self.adaln_gemm_backend not in ("hipblaslt", "turbo"):
+            raise ValueError(
+                f"adaln_gemm_backend must be 'hipblaslt' or 'turbo', got {self.adaln_gemm_backend!r}."
+            )
         if self.fp6 is None:
             if self.mxfp6_fused_qkv != "off":
                 raise ValueError("mxfp6_fused_qkv needs fp6='mxfp6'.")

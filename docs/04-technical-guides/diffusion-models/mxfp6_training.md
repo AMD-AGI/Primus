@@ -133,3 +133,15 @@ rule `mxfp6_shared_pack_layout`, the gate prologue `quantize_mxfp6_gate_mul`, th
 The LN-modulate keys change speed only. On a Primus-Turbo without the `fused_ln_modulate` options they warn and AdaLN
 keeps its unfused ops; `mxfp6_ln_bwd_fused_sum` warns and leaves Inductor's `post_grad_custom_post_pass` alone when
 another pass is already installed. They do not need `fp6`.
+
+## AdaLN modulation linear on Primus-Turbo (Flux)
+
+The AdaLN modulation linear is bf16 and does not need `fp6`; the keys carry no `mxfp6_` prefix.
+
+| key | default | what it does |
+|---|---|---|
+| `adaln_gemm_backend` | `hipblaslt` | `turbo` runs the linear's forward (bias in the epilogue), dgrad and wgrad on Primus-Turbo's AdaLN GEMMs (`primus_turbo.pytorch.kernels.gemm.adaln_gemm_impl`, FlyDSL, gfx950) where they serve the shape, decided per pass (M up to 64; the dgrad up to 32); every other pass, shape, a GPU without them or a Turbo without the ops (with a warning) runs on torch. |
+| `adaln_wgrad_main_grad` | `false` | The linear's weight gradient into `main_grad` under the MXFP6 linears' rules (a beta=0 overwrite recorded for the grad-buffer ownership patch when it is the step's single contribution, else an add). |
+
+Both need `tensor_model_parallel_size: 1` and no sequence parallelism on the linear; otherwise the linear keeps
+Megatron's path (with a warning).

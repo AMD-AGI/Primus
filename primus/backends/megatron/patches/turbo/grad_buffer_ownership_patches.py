@@ -11,7 +11,8 @@ that the beta=1 gradient accumulation each producer performs starts from zero.
 Turbo's MXFP4 expert wgrad no longer accumulates on the step's first write: it
 runs its epilogue at beta=0 and replaces the whole ``main_grad`` view. So do the
 MXFP6 local-spec linears (``primus_turbo_mxfp6_local``) with
-``mxfp6_fused_wgrad_accum``. Zeroing
+``mxfp6_fused_wgrad_accum`` and the diffusion AdaLN modulation linears with
+``adaln_wgrad_main_grad`` (``diffusion/common/adaln_linear``). Zeroing
 those slices first is then pure bandwidth. On GPT-OSS 20B the expert weights are
 93% of a 20,488,420,224-element buffer, so almost all of the clear is dead work.
 
@@ -150,10 +151,12 @@ def _is_enabled(ctx: PatchContext) -> bool:
     # The claim this patch trusts is only ever recorded by a fused wgrad path:
     # Megatron's gradient_accumulation_fusion, or the MXFP6 local-spec linears'
     # mxfp6_fused_wgrad_accum (the same producer contract without moving every
-    # other linear onto Megatron's fused kernel).
+    # other linear onto Megatron's fused kernel), or the AdaLN modulation linears'
+    # adaln_wgrad_main_grad (same contract).
     if not (
         bool(getattr(args, "gradient_accumulation_fusion", False))
         or bool(getattr(args, "mxfp6_fused_wgrad_accum", False))
+        or bool(getattr(args, "adaln_wgrad_main_grad", False))
     ):
         return False
     return is_primus_turbo_can_patch(ctx)

@@ -559,6 +559,8 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "mxfp6_ln_mod_strided": getattr(params, "mxfp6_ln_mod_strided", False),
                 "mxfp6_fused_ln_mod_bwd": getattr(params, "mxfp6_fused_ln_mod_bwd", False),
                 "mxfp6_ln_bwd_fused_sum": getattr(params, "mxfp6_ln_bwd_fused_sum", False),
+                "adaln_gemm_backend": getattr(params, "adaln_gemm_backend", "hipblaslt"),
+                "adaln_wgrad_main_grad": getattr(params, "adaln_wgrad_main_grad", False),
             }
         )
 
@@ -780,6 +782,8 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "mxfp6_ln_mod_strided",
                 "mxfp6_fused_ln_mod_bwd",
                 "mxfp6_ln_bwd_fused_sum",
+                "adaln_gemm_backend",
+                "adaln_wgrad_main_grad",
                 "sensitive_layers_enabled",
                 "sensitive_layers_start",
                 "sensitive_layers_end",

@@ -1148,6 +1148,19 @@ class AdaLN(MegatronModule):
         # Mark weight as sequence parallel if needed
         setattr(self.adaLN_modulation[-1].weight, "sequence_parallel", config.sequence_parallel)
 
+        # adaln_gemm_backend / adaln_wgrad_main_grad: the modulation linear through
+        # AdaLNLinearFunction (Primus-Turbo's AdaLN GEMMs, wgrad into main_grad); see adaln_linear.
+        self._adaln_fn = (False, False, False, False)
+        if getattr(config, "adaln_gemm_backend", "hipblaslt") != "hipblaslt" or getattr(
+            config, "adaln_wgrad_main_grad", False
+        ):
+            from primus.backends.megatron.core.models.diffusion.common import (
+                adaln_linear,
+            )
+
+            self._adaln_fn = adaln_linear.adaln_linear_plan(config, self.adaLN_modulation[-1])
+            self._adaln_linear_forward = adaln_linear.adaln_linear_forward
+
         self._adaln_plain_ops = getattr(config, "adaln_plain_ops", False)
         self._use_triton_ops = getattr(config, "use_triton_ops", False)
         self._ln_mod_opts = ln_modulate_opts(config)
@@ -1183,6 +1196,11 @@ class AdaLN(MegatronModule):
         Returns:
             Tuple of n_adaln_chunks tensors, each [B, hidden_size]
         """
+        if self._adaln_fn[0]:
+            output = self._adaln_linear_forward(
+                self.adaLN_modulation[0](timestep_emb), self.adaLN_modulation[-1], *self._adaln_fn[1:]
+            )
+            return output.chunk(self.n_adaln_chunks, dim=-1)
         output, bias = self.adaLN_modulation(timestep_emb)
         if bias is not None:
             output = output + bias
