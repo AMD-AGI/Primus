@@ -173,6 +173,7 @@ Complete configuration class for Flux models, inheriting from `BaseDiffusionConf
 | `layernorm_epsilon` | float | 1e-6 | Epsilon for layer normalization |
 | `hidden_dropout` | float | 0.0 | Hidden layer dropout rate |
 | `attention_dropout` | float | 0.0 | Attention dropout rate |
+| `flux_last_block_image_only` | bool | False | Run the last single block's MLP, out-projection, gate and residual on the image rows only. Dead-code elimination: the block's text-row output is discarded downstream, so its text rows are returned as the incoming ones, detached. Mathematically equivalent for the loss and the image rows (forward outputs bitwise with the same kernels); weight gradients differ only in reduction order. Opt-in |
 
 #### Configuration examples
 
