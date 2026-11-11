@@ -926,6 +926,8 @@ def _ln_bwd_sum_pass_impl(graph) -> int:
     """
     from torch.fx.operator_schemas import normalize_function
 
+    if _turbo_ln_mod_error is not None:  # this Primus-Turbo has no fused_ln_modulate_backward to rewrite to
+        return 0
     aten = torch.ops.aten
     target = torch.ops.primus_turbo.fused_ln_modulate_backward.default
     rewritten = 0
