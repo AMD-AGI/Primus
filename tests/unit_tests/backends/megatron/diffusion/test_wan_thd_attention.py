@@ -129,7 +129,9 @@ def test_packed_and_dense_agree():
     assert packed.shape == (_BATCH * _SEQ, _DIM)
 
     packed_as_sbhd = packed.reshape(_BATCH, _SEQ, _DIM).transpose(0, 1)
-    torch.testing.assert_close(packed_as_sbhd, dense, rtol=0, atol=0)
+    # The dense path may run a different Primus-Turbo attention backend than the varlen path, so compare
+    # to bf16 rounding instead of bitwise.
+    torch.testing.assert_close(packed_as_sbhd, dense, rtol=1.6e-2, atol=1e-2)
 
 
 def test_only_thd_reaches_the_varlen_kernel():
