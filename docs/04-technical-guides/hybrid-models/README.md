@@ -391,7 +391,6 @@ To quickly verify the model runs without real data, the 3B and 8B configs come w
 | `seq_length` | Sequence length | 2048, 4096, 8192 |
 | `lr` | Peak learning rate | 2.0e-4 |
 | `save_interval` | Checkpoint save frequency | 1000 |
-| `auto_continue_train` | Auto-resume from last checkpoint on crash | `true` / `false` |
 | `hybrid_attention_ratio` | Fraction of attention layers (0.0 = pure recurrent) | 0.0, 0.25 |
 
 ---
@@ -456,7 +455,6 @@ load: /path/to/upcycled
 finetune: true
 no_load_optim: true
 no_load_rng: true
-auto_continue_train: false
 ```
 
 The checkpoint `args` must carry the HyLo widths (`q_lora_rank`, `kv_lora_rank`, `qk_head_dim`, `v_head_dim`, and for GDN the `linear_num_*` / `linear_*_head_dim` fields). `upcycle_report.json` lists tensors that were copied, and `hylo_partial` lists GDN slices that were only partly filled. `global_left_initialized`, `attention_left_initialized` and `attention_shape_mismatch` list tensors that kept the hybrid init (for example an untied `output_layer` when the dense model ties its embeddings), and `mixer_layers_left_initialized` lists recurrent mixers no HyLo recipe covers, such as KDA. Start the continued run from a learning rate several times below the dense model's peak, with a short warmup.
@@ -725,7 +723,7 @@ Messages like `Combined length of context and continuation exceeds model's maxim
 
 On MI300X, intermittent RCCL hangs can occur (typically during checkpoint saves). Mitigations:
 
-- Set `auto_continue_train: true` in the pretrain config to auto-resume from the last checkpoint
+- Point `load:` at the save directory so a relaunch picks up the last checkpoint
 - Increase the heartbeat timeout: `export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=7200`
 
 ---
