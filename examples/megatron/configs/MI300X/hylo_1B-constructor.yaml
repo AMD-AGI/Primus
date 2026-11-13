@@ -44,7 +44,6 @@ modules:
       gradient_accumulation_fusion: false
 
       finetune: false
-      auto_continue_train: false
       load: null
       # Any non-null save turns saving on; checkpoints go to <workspace>/<work_group>/<user_name>/<exp_name>/checkpoints.
       save: ./output/hylo-1b-constructor
