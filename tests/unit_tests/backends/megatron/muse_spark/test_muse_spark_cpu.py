@@ -17,6 +17,8 @@
 import json
 import math
 import os
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -164,7 +166,7 @@ def test_derive_fields_from_release_config():
     assert f["window_attn_skip_freq"] == parse_layer_pattern("([1,0,1,1]*15+[1,0])")
     assert f["no_rope_freq"] == parse_layer_pattern("([0,1,0,0]*15+[0,1])")
     assert f["moe_latent_size"] == 4096 and f["num_experts"] == 256 and f["kv_channels"] == 64
-    assert f["rotary_base"] == 500000.0 and f["num_query_groups"] == 16 and f["norm_epsilon"] == 1e-5
+    assert f["rotary_base"] == 500000.0 and f["num_query_groups"] == 16 and f["layernorm_epsilon"] == 1e-5
     # one HF output_multiplier feeds both the router and the LM head
     assert f["moe_router_output_multiplier"] == f["output_logit_multiplier"] == TEXT["output_multiplier"]
 
@@ -510,6 +512,38 @@ def test_build_margs_reads_the_checkpoint_vocab_without_a_passed_config(tmp_path
     margs = conv.build_margs(conv.derive_megatron_fields(cfg), args)  # no hf_cfg passed
     assert margs.vocab_size == margs.padded_vocab_size == TEXT["vocab_size"] == 202048
     assert conv._hf_cfg_of(SimpleNamespace()) is None
+
+
+def test_build_margs_passes_the_hf_norm_epsilon_as_layernorm_epsilon(monkeypatch):
+    # Megatron's `--norm-epsilon` is the `layernorm_epsilon` field: a `norm_epsilon`
+    # attribute on the namespace is read by nothing and leaves the 1e-5 default in place.
+    # A stand-in for Megatron's parser keeps this on CPU; the field name itself is checked
+    # against the submodule in test_native_loader_layernorm_epsilon.py.
+    arguments = types.ModuleType("megatron.training.arguments")
+    arguments.add_megatron_arguments = lambda parser: parser
+    arguments.validate_args = lambda m, *a, **k: m
+    for name, module in (
+        ("megatron", types.ModuleType("megatron")),
+        ("megatron.training", types.ModuleType("megatron.training")),
+        ("megatron.training.arguments", arguments),
+    ):
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+    cfg = {"text_config": dict(TEXT, rms_norm_eps=2.5e-7)}
+    args = SimpleNamespace(
+        hf_dir="hf",
+        save_dir="out",
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        expert_parallel_size=1,
+        dtype="bf16",
+        seq_length=128,
+        make_vocab_size_divisible_by=128,
+        moe_grouped_gemm=True,
+    )
+    margs = conv.build_margs(conv.derive_megatron_fields(cfg), args, cfg)
+    assert margs.layernorm_epsilon == 2.5e-7
+    assert not hasattr(margs, "norm_epsilon")
 
 
 @pytest.mark.parametrize(

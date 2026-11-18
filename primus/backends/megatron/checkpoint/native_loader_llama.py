@@ -82,7 +82,7 @@ def derive_megatron_fields(cfg):
         num_attention_heads=num_heads,
         num_layers=cfg["num_hidden_layers"],
         max_position_embeddings=cfg["max_position_embeddings"],
-        norm_epsilon=cfg.get("rms_norm_eps", 1e-5),
+        layernorm_epsilon=cfg.get("rms_norm_eps", 1e-5),
         rotary_base=cfg.get("rope_theta", 10000.0),
         use_rope_scaling=rope_type == "llama3",
         rope_scaling_factor=float(rope_scaling.get("factor", 8.0)),
@@ -110,7 +110,7 @@ def build_margs(cfg_fields, args):
     m.hidden_size = cfg_fields["hidden_size"]
     m.num_attention_heads = cfg_fields["num_attention_heads"]
     m.num_layers = cfg_fields["num_layers"]
-    m.norm_epsilon = cfg_fields["norm_epsilon"]
+    m.layernorm_epsilon = cfg_fields["layernorm_epsilon"]
     m.ffn_hidden_size = cfg_fields["ffn_hidden_size"]
     m.untie_embeddings_and_output_weights = cfg_fields["untie_embeddings_and_output_weights"]
     m.max_position_embeddings = max(cfg_fields["max_position_embeddings"], args.seq_length)

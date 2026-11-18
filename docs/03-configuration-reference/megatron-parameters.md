@@ -494,7 +494,7 @@ models:
 | `rope_scaling_factor` | `8.0` | Scaling factor for extended contexts (LLaMA-3 style). |
 | `transformer_impl` | `transformer_engine` | Backend library (`transformer_engine`, `local`, …). |
 | `rope_type` | `null` | `rope` or `yarn` style extensions. |
-| `norm_epsilon` | `1.0e-05` | LayerNorm / RMSNorm epsilon. |
+| `layernorm_epsilon` | `1.0e-05` | LayerNorm / RMSNorm epsilon. Megatron's `--norm-epsilon` flag maps to this field. `norm_epsilon` is not read, except by DeepSeek-V4's config class. |
 | `normalization` | `"LayerNorm"` | Norm type (`LayerNorm`, `RMSNorm` with TE, …). |
 | `clone_scatter_output_in_embedding` | `true` | Clone embedding scatter for autograd safety. |
 | `perform_initialization` | `true` | Run weight initialization. |

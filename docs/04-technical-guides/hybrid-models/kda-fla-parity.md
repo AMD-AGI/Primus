@@ -163,7 +163,7 @@ linear_num_value_heads: 8
 untie_embeddings_and_output_weights: false
 add_bias_linear: false
 normalization: RMSNorm
-norm_epsilon: 1.0e-6
+layernorm_epsilon: 1.0e-6
 position_embedding_type: none
 ```
 
