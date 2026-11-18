@@ -51,4 +51,4 @@ rotary_scaling_factor: 4.0
 # onto every query-key product.
 mscale: 1.0
 mscale_all_dim: 0.0
-norm_epsilon: 1.0e-5
+layernorm_epsilon: 1.0e-5
