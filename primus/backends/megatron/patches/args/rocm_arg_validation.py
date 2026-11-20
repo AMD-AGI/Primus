@@ -280,6 +280,42 @@ def _cuda_graphs_enabled(args) -> bool:
     )
 
 
+def validate_moe_routing_replay(args) -> None:
+    """``moe_routing_replay_path``: the router takes recorded routes through Megatron's routing replay."""
+    path = getattr(args, "moe_routing_replay_path", None)
+    if not path:
+        if getattr(args, "moe_routing_replay_layers", None):
+            raise ValueError("moe_routing_replay_layers requires moe_routing_replay_path.")
+        return
+    option = "moe_routing_replay_path"
+    for name in (
+        "disable_primus_topk_router",
+        "moe_router_fusion",
+        "moe_router_force_load_balancing",
+        "moe_use_fused_router_with_aux_score",
+    ):
+        if getattr(args, name, False):
+            raise ValueError(
+                f"{option} requires {name}=False: that router path does not take replayed routes."
+            )
+    if getattr(args, "moe_router_force_biased", None) is not None:
+        raise ValueError(f"{option} requires moe_router_force_biased=None.")
+    pp = getattr(args, "pipeline_model_parallel_size", 1)
+    if pp != 1:
+        raise ValueError(f"{option} requires pipeline_model_parallel_size=1, got {pp}.")
+    if getattr(args, "mtp_num_layers", None):
+        raise ValueError(f"{option} does not replay the MTP layers' routers; set mtp_num_layers to 0.")
+    recompute_modules = getattr(args, "recompute_modules", None) or []
+    if (
+        getattr(args, "recompute_granularity", None) == "full"
+        or getattr(args, "recompute_layer_ids", None)
+        or "moe" in recompute_modules
+    ):
+        raise ValueError(
+            f"{option} does not support recomputing MoE layers: every forward takes the next recorded tokens."
+        )
+
+
 # patch_primus_pipeline schedules verified end to end with replication
 _MOE_REPLICA_PRIMUS_PIPELINES = ("1f1b", "1f1b-interleaved", "zero-bubble", "zbv-formatted")
 
@@ -570,6 +606,7 @@ def validate_args_on_rocm(args):
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)
     validate_moe_replica(args)
+    validate_moe_routing_replay(args)
 
     # turbo deepep
     if args.use_turbo_deepep:
