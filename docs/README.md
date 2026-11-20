@@ -73,6 +73,7 @@ Deep technical topics for advanced users.
 - [DeepEP expert parallelism for JAX MaxText](./04-technical-guides/jax-maxtext-deepep.md): when DeepEP helps, single- and multi-node recipes, configuration keys, limitations
 - [MegaMoE fused MoE layer](./04-technical-guides/mega-moe.md): FlyDSL-based fused MoE layer for EP-only bf16 training, setup and reproduction
 - [CUDA graphs (HIP graphs)](./04-technical-guides/cuda-graphs.md): Megatron graph capture options, measured speedups on MI355X, MoE support and incompatibilities
+- [MoE expert replication](./04-technical-guides/moe-expert-replication.md): copy hot experts to lightly loaded EP ranks for the current routing (dynamic redundant experts)
 - [Data preparation](./04-technical-guides/data-preparation.md): tokenization, data formats, mock data
 - [Checkpoint management](./04-technical-guides/checkpoint-management.md): formats, save/load, distributed checkpointing
 - [Multi-node networking](./04-technical-guides/multi-node-networking.md): InfiniBand, RoCE, AINIC configuration
@@ -139,6 +140,7 @@ Long-form articles on the reasoning behind Primus features, most of them publish
 | Tune training performance | [Performance tuning](./04-technical-guides/performance-tuning.md) |
 | Train a Mixture-of-Experts model | [MoE training deep-dive](./04-technical-guides/moe-training.md); with JAX MaxText: [DeepEP expert parallelism for JAX MaxText](./04-technical-guides/jax-maxtext-deepep.md) |
 | Use the fused MegaMoE layer | [MegaMoE fused MoE layer](./04-technical-guides/mega-moe.md) |
+| Even out an imbalanced expert-parallel MoE layer | [MoE expert replication](./04-technical-guides/moe-expert-replication.md) |
 | Train a diffusion (Flux) model | [Diffusion models](./04-technical-guides/diffusion-models/README.md) |
 | Fine-tune with native SFT / LoRA | [Native SFT and LoRA](./04-technical-guides/native-sft-lora.md) |
 | Auto-tune my training configuration | [Tuning agent](./02-user-guide/tuning-agent.md) |

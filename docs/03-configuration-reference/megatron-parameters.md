@@ -603,6 +603,16 @@ models:
 | `moe_router_force_load_balancing_type` | `even` | *Primus:* Control the force load balancing type for the MoE router. Choices: even, uniform. |
 | `moe_router_triton_gemm` | `false` | *Primus:* run an FP32 router's gating GEMM and its backward on Triton kernels, as accurate as Megatron's FP32 GEMMs (BF16 input and weight, no bias, 16-256 experts, hidden a multiple of 256; other calls keep Megatron's path). Not together with `moe_router_bwd_bf16`. |
 | `moe_router_fwd_flydsl` | `false` | *Primus:* on gfx1250, compute an FP32 router's logits on a FlyDSL WMMA GEMM (BF16 input and weight, no bias, token count, expert count and hidden size multiples of 128; other calls keep Megatron's forward). hipBLASLt's BF16 x BF16 -> FP32 kernels are slow at router shapes on gfx1250: on one GPU, 8,192 tokens x 896 experts x hidden 7,168 take 142 us here and 410 us through hipBLASLt. With 256 or fewer experts `moe_router_triton_gemm` is faster (8,192 x 256 x 7,168: 62 us, this kernel 101 us). The backward stays Megatron's, so `moe_router_bwd_bf16` still applies. Not together with `moe_router_triton_gemm` or `moe_router_grad_merge` (grad merge's join needs Megatron's gating forward, so this one is then not installed, with a warning); not installed off gfx1250 or without FlyDSL. |
+| `moe_replica_planner` | `null` | *Primus:* dynamic expert replication: copy hot experts into replica slots on lightly loaded EP ranks (`ultraep` or `moonep`; `null` is off). Turbo DeepEP and BF16 Turbo grouped GEMM only. See [MoE expert replication](../04-technical-guides/moe-expert-replication.md). |
+| `moe_replica_placement` | `per_step` | *Primus:* plan replicas once per optimizer step (`per_step`) or every micro-batch (`per_microbatch`). |
+| `moe_replica_slots` | `4` | *Primus:* replica slots per rank and expert linear; `moonep` needs at least `num_experts / expert_model_parallel_size`. |
+| `moe_replica_min_rows` | `1024` | *Primus:* `ultraep`: rows a new replica must take. |
+| `moe_replica_min_gain` | `0.1` | *Primus:* `ultraep`: build replicas only if the busiest rank drops by this fraction of the mean load. |
+| `moe_replica_cost` | `0` | *Primus:* `ultraep`: rows a new replica costs its rank. |
+| `moe_replica_block` | `1` | *Primus:* `ultraep`: quotas in multiples of this many rows. |
+| `moe_replica_replan_above` | `0.0` | *Primus:* `per_microbatch`: keep the slots while the busiest rank stays within this multiple of the mean load; `0` plans every micro-batch. |
+| `moe_replica_async_comm` | `true` | *Primus:* push slot weights right after planning and return slot gradients overlapped with the backward. |
+| `moe_replica_log_interval` | `0` | *Primus:* log the busiest rank's load before and after planning every N plans; `0` is off. |
 
 
 ### 10.7 Logit softcapping (Primus / Grok-style)
