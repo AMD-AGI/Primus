@@ -519,13 +519,20 @@ class TestTilescalePlan:
             PrecisionType,
         )
 
+        if not hasattr(BackendType, "FLYDSL_HYBRID"):
+            pytest.skip("needs a Primus-Turbo with the FLYDSL_HYBRID backend")
         GlobalBackendManager.reset()
         try:
             assert mx._operand_layout() == AUTO  # Turbo's default for MXFP6
             GlobalBackendManager.set_gemm_backend(BackendType.AITER, precision=PrecisionType.FP6)
             assert mx._operand_layout() == AI
-            GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, precision=PrecisionType.FP6)
+            # FLYDSL_HYBRID is Turbo's default MXFP6 backend (generated-asm GEMMs, both layouts)
+            GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL_HYBRID, precision=PrecisionType.FP6)
             assert mx._operand_layout() == AUTO
+            # FLYDSL is the native kernel: it reads AITER's layout only, so every GEMM packs that
+            GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, precision=PrecisionType.FP6)
+            assert mx._operand_layout() == AI
+            GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL_HYBRID, precision=PrecisionType.FP6)
             GlobalBackendManager.set_gemm_backend(BackendType.AITER, precision=PrecisionType.FP8)
             assert mx._operand_layout() == AUTO  # another precision's choice leaves FP6 alone
         finally:

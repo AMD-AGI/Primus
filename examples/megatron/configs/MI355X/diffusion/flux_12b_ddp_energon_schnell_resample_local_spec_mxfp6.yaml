@@ -163,6 +163,9 @@ modules:
       use_flash_attn: true
 
       fp6: "mxfp6"
+      # Primus-Turbo's MXFP6 GEMM backend is left at its default, FLYDSL_HYBRID (generated-asm GEMMs; the native
+      # FLYDSL kernel and AITER are its fallbacks). To pin one, set turbo_gemm_backend: fp6:flydsl_hybrid (a GEMM it
+      # cannot take then raises), fp6:flydsl or fp6:aiter (both pack AITER's layout).
       # MXFP6 weight gradients go straight into main_grad (bf16 main_grads_dtype).
       mxfp6_fused_wgrad_accum: true
       # fc1 -> bias + GELU(tanh) -> fc2 as one op; needs activation_func: openai_gelu.
