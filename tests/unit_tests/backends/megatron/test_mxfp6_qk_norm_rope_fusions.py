@@ -235,6 +235,45 @@ class TestHelpers:
         A._apply_qkv_norm_rope(attn, mixed, [128, 128, 128], norm, norm, rope, None)
         assert calls[-1][1]["rope"] == "half"
 
+    def test_joint_qkv_gives_the_op_one_joint_buffer_with_txt_seq_len(self, monkeypatch):
+        """The joint QKV prologue's call shape (Primus-Turbo's ``dit_qk_norm_rope`` refuses two views of one buffer):
+        ONE joint buffer, text rows first, ``txt_seq_len``, the image streams' norm weights as ``w_q`` / ``w_k`` and the
+        text ones as ``w_txt_*``, no ``txt_qkv``, ``v_out="none"``, ``return_rstd=True``."""
+        s_a, s_b, batch, heads, d, k = 4, 6, 2, 2, 128, 256
+        n = 3 * heads * d
+        calls = []
+
+        def op(qkv, wq, wk, cos, sin, eps, **kw):
+            calls.append((qkv, wq, wk, kw))
+            return "q", "k", "v", "q_rstd", "k_rstd"
+
+        monkeypatch.setattr(fm, "dit_qk_norm_rope", op)
+        monkeypatch.setattr(fm, "_linear_layouts", lambda *a: (fm.AITER,) * 3)
+        monkeypatch.setattr(fm, "_pack", lambda x, *a: tuple(torch.zeros(1) for _ in range(4)))
+        monkeypatch.setattr(fm, "gemm_fp6_out_impl", lambda *a, **kw: None)
+        bf = torch.bfloat16
+        x_a, x_b = torch.zeros(s_a, batch, k, dtype=bf), torch.zeros(s_b, batch, k, dtype=bf)
+        w = torch.zeros(n, k, dtype=bf)
+        wq_a, wk_a, wq_b, wk_b = (torch.full((d,), float(i), dtype=bf) for i in range(4))
+        cos = sin = torch.zeros((s_a + s_b) * batch, d, dtype=bf)
+        out = fm.MXFP6JointQKVFunction.forward(
+            x_a, x_b, w, w, None, None, wq_a, wk_a, wq_b, wk_b, cos, sin, 1e-6, 0, 0, False, "auto", 0
+        )
+        ((qkv, wq, wk, kw),) = calls
+        assert qkv.shape == (s_a + s_b, batch, heads, 3 * d)
+        assert qkv.data_ptr() == out[3].data_ptr()  # the buffer both streams' GEMMs wrote, not a copy
+        assert wq is wq_b and wk is wk_b  # the image stream's norm weights are the op's main ones
+        assert kw.pop("w_txt_q") is wq_a and kw.pop("w_txt_k") is wk_a
+        assert kw == dict(
+            layout="sbhd",
+            rope="interleaved",
+            round_normed=False,
+            txt_seq_len=s_a,
+            v_out="none",
+            return_rstd=True,
+        )
+        assert "txt_qkv" not in kw
+
     @pytest.mark.parametrize("case", ["gqa", "weight_dtype", "packed", "table_rows", "different_tables"])
     def test_shapes_the_op_does_not_take_run_the_eager_path(self, monkeypatch, case):
         """The per-tensor fallback is Primus's own eager norm + RoPE (no kernel in Primus)."""

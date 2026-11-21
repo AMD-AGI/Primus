@@ -44,7 +44,6 @@ from primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local import (
     MXFP6ColumnParallelLinear,
     MXFP6FusedMLP,
     MXFP6RowParallelLinear,
-    _backend_kw,
     _forward_gemm,
     _gemm_bias,
     _linear_bwd,
@@ -216,9 +215,7 @@ def _qkv_backward(saved, grads, mode, weight, mnk, layouts, out_dtype, want_bias
         _role(wgrad, True),
     )
     # dgrad [m, k] = d(mixed_qkv) @ W; wgrad [n, k] = d(mixed_qkv)^T @ X.
-    grad_x = gemm_fp6_impl(
-        g_row, g_row_s, b_col, b_col_s, m, k, n, out_dtype, _GRAN_VALUE, layout=dgrad, **_backend_kw()
-    )
+    grad_x = gemm_fp6_impl(g_row, g_row_s, b_col, b_col_s, m, k, n, out_dtype, _GRAN_VALUE, layout=dgrad)
     grad_w = _wgrad(mode, weight, g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, wgrad)
     return grad_x, grad_w, (col_sum if want_bias_grad else None), dwq, dwk
 
@@ -430,17 +427,16 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
                 _gemm_bias(b, out_dtype),
                 False,
                 layout=fwd,
-                **_backend_kw(),
             )
             blobs += [a_col, a_col_s, b_col, b_col_s]
 
         s_a, s_b, batch = x_a.shape[0], x_b.shape[0], x_a.shape[1]
         qkv = mixed_qkv.reshape(s_a + s_b, batch, h, 3 * d)
-        # Both streams in one call: stream a (text) leads the joint sequence, as in the joint attention's cat.
-        # v_out="none": the joint v is one strided view of the joint buffer (the two streams are adjacent slices
-        # of it), so attention reads v in place.
+        # Both streams in one call: stream a (text) leads the joint sequence, as in the joint attention's cat. The
+        # joint buffer holds both streams (text first), which is what ``txt_seq_len`` names: with it
+        # v_out="none" returns the joint v as one strided view of the buffer, so attention reads v in place.
         q, k_out, v, q_rstd, k_rstd = dit_qk_norm_rope(
-            qkv[s_a:],
+            qkv,
             wq_b,
             wk_b,
             cos,
@@ -449,7 +445,7 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
             layout="sbhd",
             rope="interleaved",
             round_normed=False,
-            txt_qkv=qkv[:s_a],
+            txt_seq_len=s_a,
             w_txt_q=wq_a,
             w_txt_k=wk_a,
             v_out="none",
@@ -779,10 +775,10 @@ def _gate_ok(gate, x) -> bool:
 
 def _cat_gemm(*args) -> None:
     """The two-segment GEMM on tilescale operands (``gemm_tilescale_cat_out_impl``'s arguments): through Turbo's
-    dispatcher op where it has one (default FLYDSL_HYBRID, recorded in the dispatch report, the config's
-    ``default_backend`` honoured), the kernel op itself on an older Turbo."""
+    dispatcher op where it has one (default FLYDSL_HYBRID, recorded in the dispatch report), the kernel op itself on
+    an older Turbo."""
     if gemm_fp6_cat_out_impl is not None:
-        gemm_fp6_cat_out_impl(*args, TILESCALE, **_backend_kw())
+        gemm_fp6_cat_out_impl(*args, TILESCALE)
     else:
         gemm_tilescale_cat_out_impl(*args)
 
