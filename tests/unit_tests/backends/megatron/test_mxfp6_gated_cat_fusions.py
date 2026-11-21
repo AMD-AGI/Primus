@@ -786,3 +786,34 @@ class TestFluxModulesGPU:
             assert torch.equal(u, v)
         for p, g in runs[0][1].items():
             assert torch.equal(runs[1][1][p], g), p
+
+
+class TestCatGemmRouting:
+    """The two-segment GEMM goes through Turbo's dispatcher op (FLYDSL_HYBRID by default, a fallback for the same
+    contract, the config's ``default_backend``) where Turbo has it, and through the kernel op on an older Turbo.
+    """
+
+    @staticmethod
+    def _spy(monkeypatch, name):
+        calls = []
+        monkeypatch.setattr(fm, name, lambda *a, **kw: calls.append((a, kw)))
+        return calls
+
+    def test_dispatcher_op_gets_the_tilescale_layout(self, monkeypatch):
+        via_dispatcher = self._spy(monkeypatch, "gemm_fp6_cat_out_impl")
+        via_kernel = self._spy(monkeypatch, "gemm_tilescale_cat_out_impl")
+        monkeypatch.setattr(fm, "_backend_kw", lambda: {})
+        fm._cat_gemm(1, 2, 3)
+        assert via_dispatcher == [((1, 2, 3, fm.TILESCALE), {})] and not via_kernel
+
+    def test_config_default_backend_reaches_it(self, monkeypatch):
+        via_dispatcher = self._spy(monkeypatch, "gemm_fp6_cat_out_impl")
+        monkeypatch.setattr(fm, "_backend_kw", lambda: {"default_backend": 7})
+        fm._cat_gemm(1)
+        assert via_dispatcher == [((1, fm.TILESCALE), {"default_backend": 7})]
+
+    def test_older_turbo_runs_the_kernel_op(self, monkeypatch):
+        via_kernel = self._spy(monkeypatch, "gemm_tilescale_cat_out_impl")
+        monkeypatch.setattr(fm, "gemm_fp6_cat_out_impl", None)
+        fm._cat_gemm(1, 2)
+        assert via_kernel == [((1, 2), {})]
