@@ -19,13 +19,15 @@ fused MLP) packs its operands in the layout Primus-Turbo's plan gives it
 (``mxfp6_gemm_layout``, plain arithmetic on (M, N, K) and the bias): with Turbo's default
 ``Float6QuantConfig.operand_layout="auto"``, the tilescale layout wherever FlyDSL reads it (Turbo's
 tilescale A6W6 kernels where their table serves the GEMM, the A6W6 GEMM's kblk entry elsewhere)
-and AITER's blob otherwise; every GEMM runs on Turbo's MXFP6 backend (FLYDSL by default). The
+and AITER's blob otherwise; every GEMM runs on Turbo's MXFP6 backends (``FLYDSL_HYBRID`` by default: FlyDSL
+kernels whose hot loop is a generated asm block; the native ``FLYDSL`` kernel and AITER are its fallbacks). The
 plan is made in the forward, so every packer writes each direction straight into the layout its
 GEMM reads (``mxfp6_pack_role``: ``"ts_a"`` / ``"ts_b"`` for a tilescale GEMM's A / B operand,
 ``"aiter"`` for the blob); nothing is repacked. The layout policy is resolved once when the layer
-is built (``mxfp6_operand_layout``): Turbo's MXFP6 backend set to ``AITER`` (the YAML key
-``turbo_gemm_backend: fp6:aiter``, or ``PRIMUS_TURBO_GEMM_BACKEND=fp6:aiter``) packs every GEMM in
-AITER's layout; this is the opt-out of the planned layouts. Same codes and
+is built (``mxfp6_operand_layout``): Turbo's MXFP6 backend set to ``AITER`` or to the native ``FLYDSL`` kernel
+(the YAML key ``turbo_gemm_backend: fp6:aiter`` / ``fp6:flydsl``, or ``PRIMUS_TURBO_GEMM_BACKEND=...``) packs every
+GEMM in AITER's layout, which those backends read; this is the opt-out of the planned layouts. ``fp6:flydsl_hybrid``
+pins the default backend (and, unlike the default, raises where it cannot take a GEMM). Same codes and
 scales in either layout and the same fp32 sums, so results do not depend on it -- except a
 forward with a bias on AITER, which an aiter without the bias epilogue adds in a second bf16 pass
 where FlyDSL's epilogue rounds once.

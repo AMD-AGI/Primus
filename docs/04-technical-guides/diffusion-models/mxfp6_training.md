@@ -30,20 +30,28 @@ needs `fp6: mxfp6`; the config raises at start-up otherwise.
 | `mxfp6_fused_wgrad_accum` | `false` | The MXFP6 linears write their weight gradient into `main_grad` themselves: a beta=0 store when the step has a single contribution (one microbatch, first use of the weight, contiguous bf16 `main_grad`, no CUDA graphs), otherwise an add. With `PRIMUS_TURBO_GRAD_OWNERSHIP=1` the grad-buffer clear skips the overwritten slices. Megatron's `gradient_accumulation_fusion` has the same effect on these linears. |
 | `mxfp6_fused_mlp` | `false` | Builds MLPs as `MXFP6FusedMLP`: fc1, bias + GELU(tanh), fc2 as one op, with the activation applied in the MXFP6 packer. Raises at build time for an MLP it cannot fuse (another activation, a gated linear unit, ...). |
 
-## GEMM layouts and the AITER opt-out
+## GEMM backends, layouts and the opt-outs
+
+Primus-Turbo runs the MXFP6 GEMMs on three backends, in this order: `FLYDSL_HYBRID` (the default: FlyDSL kernels whose
+hot loop is a generated asm block), the native `FLYDSL` kernel (the fallback for the same GEMM, no inline assembly)
+and `AITER`. A GEMM the default cannot take runs on the next backend with a warning.
 
 Each GEMM of a layer (forward, dgrad, wgrad; six in the fused MLP) packs its operands in the layout Primus-Turbo
-plans for its shape (`mxfp6_gemm_layout`): the tilescale layout wherever Turbo's FlyDSL backend reads it, AITER's
-blob otherwise. Every packer writes straight into the layout its GEMM reads, so nothing is repacked. The results
-do not depend on the layout (same codes, scales and fp32 sums), except a forward with a bias on AITER, which an
-aiter without a bias epilogue adds in a second bf16 pass.
+plans for its shape (`mxfp6_gemm_layout`): the tilescale layout wherever Turbo's `FLYDSL_HYBRID` backend reads it,
+AITER's blob otherwise. Every packer writes straight into the layout its GEMM reads, so nothing is repacked. The
+results do not depend on the layout (same codes, scales and fp32 sums), except a forward with a bias on AITER, which
+an aiter without a bias epilogue adds in a second bf16 pass.
 
-To pack every GEMM in AITER's layout, set Turbo's MXFP6 backend to AITER, either with the existing Primus key or
-with Turbo's environment variable:
+To pack every GEMM in AITER's layout, pin Turbo's MXFP6 backend to `aiter` or to the native `flydsl` kernel (both
+read that layout only), either with the existing Primus key or with Turbo's environment variable:
 
 ```yaml
-turbo_gemm_backend: fp6:aiter          # or: PRIMUS_TURBO_GEMM_BACKEND=fp6:aiter
+turbo_gemm_backend: fp6:aiter          # or fp6:flydsl; or: PRIMUS_TURBO_GEMM_BACKEND=fp6:aiter
 ```
+
+`fp6:flydsl_hybrid` pins the default backend: the same kernels as with no setting, except that a GEMM it cannot take
+raises instead of falling back. A pinned backend also turns off the two-segment GEMM below (it reads the tilescale
+layout only) when the pin is `aiter` or `flydsl`.
 
 The layers read the policy once, when they are built.
 
