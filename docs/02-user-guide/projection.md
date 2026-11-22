@@ -204,6 +204,7 @@ primus-cli [global-options] <mode> [mode-args] -- projection {memory,performance
 | `--ceiling-levers` | Comma-separated levers the ceiling removes: `overlap`, `fusion`, `launch` (default: all). |
 | `--headroom` | Also print expected vs ceiling, each lever's gain, and a stacked waterfall. |
 | `--headroom-measured` | Measured tokens/s/GPU to place against both bounds in the headroom report. |
+| `--power-report`, `--power-cap-w`, `--power-cap-mode`, `--power-config` | Add a power projection: per-GPU power, throughput under a power cap, node / cluster / facility power and capacity planning. See [Power projection](./power-projection.md). |
 
 ---
 
@@ -243,4 +244,5 @@ primus-cli [global-options] <mode> [mode-args] -- projection {memory,performance
 - [Preflight diagnostics](./preflight.md)
 - [Post-training workflows](./posttraining.md)
 - [Tuning agent](./tuning-agent.md)
+- [Power projection](./power-projection.md)
 - [Megatron parameters](../03-configuration-reference/megatron-parameters.md)
