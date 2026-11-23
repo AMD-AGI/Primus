@@ -220,13 +220,13 @@ def pretend_gfx950(monkeypatch):
     except ImportError:
         yield
         return
-    if not hasattr(impl, "_PLAN_BACKEND"):
+    if not hasattr(impl, "clear_mxfp6_plan_cache"):
         yield
         return
     monkeypatch.setattr(impl, "is_gfx950_device", lambda device: True)
-    impl._PLAN_BACKEND.clear()
+    impl.clear_mxfp6_plan_cache()
     yield
-    impl._PLAN_BACKEND.clear()
+    impl.clear_mxfp6_plan_cache()
 
 
 @pytest.fixture

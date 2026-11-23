@@ -150,7 +150,20 @@ def parse_default_backend(name):
         return None
     if name not in MXFP6_DEFAULT_BACKEND_NAMES:
         raise ValueError(f"mxfp6_default_backend must be one of {MXFP6_DEFAULT_BACKEND_NAMES}, got {name!r}")
-    return BackendType[name.upper()]
+    try:
+        return BackendType[name.upper()]
+    except KeyError:
+        try:
+            import primus_turbo
+
+            version = getattr(primus_turbo, "__version__", "unknown")
+        except ImportError:
+            version = "not installed"
+        raise ValueError(
+            f"mxfp6_default_backend: {name!r} names BackendType.{name.upper()}, which the installed Primus-Turbo "
+            f"(version {version}) does not have; use a Primus-Turbo with the FLYDSL_HYBRID MXFP6 backend or set "
+            "mxfp6_default_backend to 'default'"
+        ) from None
 
 
 def set_default_backend(backend) -> None:

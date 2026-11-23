@@ -534,6 +534,14 @@ class TestDefaultBackendKey:
         with pytest.raises(ValueError, match="mxfp6_default_backend must be one of"):
             mx.parse_default_backend("hipblaslt")
 
+    def test_an_older_turbo_without_the_hybrid_gives_a_clear_error(self, monkeypatch):
+        import enum
+
+        monkeypatch.setattr(mx, "BackendType", enum.Enum("BackendType", {"FLYDSL": 1, "AITER": 2}))
+        with pytest.raises(ValueError, match="FLYDSL_HYBRID.*does not have"):
+            mx.parse_default_backend("flydsl_hybrid")
+        assert mx.parse_default_backend("flydsl").name == "FLYDSL"  # the names it has still parse
+
     def test_off_by_default(self, monkeypatch):
         assert mx._DEFAULT_BACKEND is None and mx._backend_value() is None
 
@@ -645,10 +653,10 @@ class TestTilescalePlan:
                 (BackendType.FLYDSL_HYBRID, TS),
                 (BackendType.FLYDSL, AI),  # the native kernel reads AITER's layout only
             ):
-                impl._PLAN_BACKEND.clear()
+                impl.clear_mxfp6_plan_cache()
                 GlobalBackendManager.set_gemm_backend(pin, precision=PrecisionType.FP6)
                 assert mx._gemm_layout(AUTO, 8192, 3072, 3072) == layout, pin
-            impl._PLAN_BACKEND.clear()
+            impl.clear_mxfp6_plan_cache()
             GlobalBackendManager.set_gemm_backend(BackendType.AITER, precision=PrecisionType.FP8)
             assert (
                 mx._gemm_layout(AUTO, 8192, 3072, 3072) == AI
