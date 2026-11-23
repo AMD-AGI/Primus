@@ -14,21 +14,25 @@ prologue (``quantize_mxfp6_fused_dual``) and the A6W6 GEMM on packed operands
 that boundary, including whether the bias is folded into the GEMM's store epilogue or
 added by a separate pass (the A6W6 GEMM in today's aiter release has no bias epilogue).
 
-**Operand layouts, planned by Turbo.** Each of a layer's GEMMs (forward, dgrad, wgrad; six in the
-fused MLP) packs its operands in the layout Primus-Turbo's plan gives it
-(``mxfp6_gemm_layout``, plain arithmetic on (M, N, K) and the bias): with Turbo's default
-``Float6QuantConfig.operand_layout="auto"``, the tilescale layout wherever FlyDSL reads it (Turbo's
-tilescale A6W6 kernels where their table serves the GEMM, the A6W6 GEMM's kblk entry elsewhere)
-and AITER's blob otherwise; every GEMM runs on Turbo's MXFP6 backends (``FLYDSL_HYBRID`` by default: FlyDSL
-kernels whose hot loop is a generated asm block; the native ``FLYDSL`` kernel and AITER are its fallbacks). The
-plan is made in the forward, so every packer writes each direction straight into the layout its
-GEMM reads (``mxfp6_pack_role``: ``"ts_a"`` / ``"ts_b"`` for a tilescale GEMM's A / B operand,
-``"aiter"`` for the blob); nothing is repacked. The layout policy is resolved once when the layer
-is built (``mxfp6_operand_layout``): Turbo's MXFP6 backend set to ``AITER`` or to the native ``FLYDSL`` kernel
-(the YAML key ``turbo_gemm_backend: fp6:aiter`` / ``fp6:flydsl``, or ``PRIMUS_TURBO_GEMM_BACKEND=...``) packs every
-GEMM in AITER's layout, which those backends read; this is the opt-out of the planned layouts. ``fp6:flydsl_hybrid``
-pins the default backend (and, unlike the default, raises where it cannot take a GEMM). Same codes and
-scales in either layout and the same fp32 sums, so results do not depend on it -- except a
+**Operand layouts, planned by Turbo from the backend it resolves.** Each of a layer's GEMMs (forward, dgrad,
+wgrad; six in the fused MLP) packs its operands in the layout Primus-Turbo's plan gives it (``mxfp6_gemm_layout``):
+Turbo resolves its MXFP6 GEMM backend for the GEMM first (``GEMMFP6KernelDispatcher.resolve``: a pinned backend,
+autotune, ``default_backend``, its built-in default, the warned fallback) and plans the layout from it. By default
+that backend is the native ``FLYDSL`` kernel and every GEMM is in AITER's blob (``"aiter"``). The tilescale layout
+(``"ts_a"`` / ``"ts_b"`` for a tilescale GEMM's A / B operand), which only the ``FLYDSL_HYBRID`` backend (FlyDSL
+kernels whose hot loop is a generated asm block) reads, is planned only where that backend is the resolved one and
+takes the GEMM. The plan is made in the forward, so every packer writes each direction straight into the layout its
+GEMM reads (``mxfp6_pack_role``); nothing is repacked. The hybrid is **opt-in**:
+
+- the YAML key ``mxfp6_default_backend: flydsl_hybrid`` (the Flux MXFP6 recipe's choice) sets
+  ``Float6QuantConfig.default_backend``: a default, handed to every Turbo MXFP6 GEMM and to the layout plan
+  (``_DEFAULT_BACKEND``); where the hybrid cannot take a GEMM Turbo's dispatcher falls back to the native kernel
+  (a warning, a FALLBACK row in the dispatch report, an error under ``PRIMUS_TURBO_STRICT_DISPATCH=1``);
+- ``turbo_gemm_backend: fp6:flydsl_hybrid`` (or ``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid``) pins it: a pin raises
+  where the hybrid cannot take a GEMM; ``fp6:aiter`` / ``fp6:flydsl`` pin the other backends (AITER's layout);
+- Turbo's autotune may pick it (it races the hybrid against the native kernel on AITER's layout).
+
+Same codes and scales in either layout and the same fp32 sums, so results do not depend on it -- except a
 forward with a bias on AITER, which an aiter without the bias epilogue adds in a second bf16 pass
 where FlyDSL's epilogue rounds once.
 
@@ -97,6 +101,7 @@ import torch.nn.functional as F
 from megatron.core import num_microbatches_calculator
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.mlp import MLP
+from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity
 
 try:  # Primus-Turbo's MXFP6 op layer
@@ -105,7 +110,6 @@ try:  # Primus-Turbo's MXFP6 op layer
         gemm_fp6_impl,
         gemm_fp6_out_impl,
         mxfp6_gemm_layout,
-        mxfp6_operand_layout,
         mxfp6_pack_role,
     )
     from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
@@ -120,7 +124,7 @@ try:  # Primus-Turbo's MXFP6 op layer
 except ImportError as exc:  # an older Primus-Turbo: the module imports, building a layer raises
     _TURBO_MXFP6_ERROR = f"{type(exc).__name__}: {exc}"
     Float6QuantConfig = gemm_fp6_impl = gemm_fp6_out_impl = None
-    mxfp6_gemm_layout = mxfp6_operand_layout = mxfp6_pack_role = None
+    mxfp6_gemm_layout = mxfp6_pack_role = None
     MXFP6Prologue = check_mxfp6_support = None
     quantize_mxfp6_dual = quantize_mxfp6_fused_dual = quantize_mxfp6_row = None
 
@@ -130,6 +134,35 @@ except ImportError:  # an older one: the mxfp6_*fp4* keys are rejected when a la
     mxfp6_fp4_gemm_supported = None
 
 _GRAN_VALUE = ScalingGranularity.MX_BLOCKWISE.value
+
+# The backend Turbo's MXFP6 GEMMs try first: ``Float6QuantConfig.default_backend``, set from the ``mxfp6_default_backend``
+# YAML key when a layer is built (``_init_mxfp6_linear``). None leaves Turbo's own default (the native FLYDSL kernel).
+# A default, not a pin: where the backend cannot take a GEMM Turbo's dispatcher falls back (a warning, a FALLBACK row
+# in the dispatch report, an error under PRIMUS_TURBO_STRICT_DISPATCH) -- unlike ``turbo_gemm_backend: fp6:...``.
+_DEFAULT_BACKEND = None
+# ``mxfp6_default_backend`` values: Turbo's MXFP6 backends by name; "default" is Turbo's own default (off).
+MXFP6_DEFAULT_BACKEND_NAMES = ("default", "flydsl", "aiter", "flydsl_hybrid")
+
+
+def parse_default_backend(name):
+    """The ``BackendType`` an ``mxfp6_default_backend`` value names, or None for ``"default"`` (and None)."""
+    if name is None or name == "default":
+        return None
+    if name not in MXFP6_DEFAULT_BACKEND_NAMES:
+        raise ValueError(f"mxfp6_default_backend must be one of {MXFP6_DEFAULT_BACKEND_NAMES}, got {name!r}")
+    return BackendType[name.upper()]
+
+
+def set_default_backend(backend) -> None:
+    """Set the backend (a ``BackendType`` or None) every MXFP6 call below hands Turbo as ``default_backend``."""
+    global _DEFAULT_BACKEND
+    _DEFAULT_BACKEND = backend
+
+
+def _backend_value():
+    """``default_backend`` as the ``BackendType`` value Turbo's GEMM ops take (None: Turbo's default)."""
+    return None if _DEFAULT_BACKEND is None else _DEFAULT_BACKEND.value
+
 
 # Every M, N and K of an MXFP6 linear must be a multiple of this.
 MXFP6_ALIGNMENT = 256
@@ -222,16 +255,52 @@ def _wgrad(mode, weight, g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, lay
     because the hook asserts a gradient when ``overlap_grad_reduce`` is on).
     """
     if mode == WGRAD_RETURN:
-        return gemm_fp6_impl(g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, _GRAN_VALUE, layout=layout)
+        return gemm_fp6_impl(
+            g_col,
+            g_col_s,
+            a_col,
+            a_col_s,
+            n,
+            k,
+            m,
+            out_dtype,
+            _GRAN_VALUE,
+            layout=layout,
+            default_backend=_backend_value(),
+        )
     main_grad = weight.main_grad
     if mode == WGRAD_OVERWRITE:
         # beta=0 store; Turbo records the slice as overwritten (record_ownership).
         gemm_fp6_out_impl(
-            g_col, g_col_s, a_col, a_col_s, main_grad, n, k, m, _GRAN_VALUE, None, True, layout=layout
+            g_col,
+            g_col_s,
+            a_col,
+            a_col_s,
+            main_grad,
+            n,
+            k,
+            m,
+            _GRAN_VALUE,
+            None,
+            True,
+            layout=layout,
+            default_backend=_backend_value(),
         )
     else:
         main_grad.add_(
-            gemm_fp6_impl(g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, _GRAN_VALUE, layout=layout)
+            gemm_fp6_impl(
+                g_col,
+                g_col_s,
+                a_col,
+                a_col_s,
+                n,
+                k,
+                m,
+                out_dtype,
+                _GRAN_VALUE,
+                layout=layout,
+                default_backend=_backend_value(),
+            )
         )
     return torch.empty_like(weight)
 
@@ -262,13 +331,14 @@ def _publish_turbo_gemm_backend() -> None:
 
 
 def _operand_layout() -> str:
-    """The layers' operand-layout policy: Turbo's ``Float6QuantConfig().operand_layout`` (``"auto"``) as
-    ``mxfp6_operand_layout`` resolves it against Turbo's MXFP6 backend setting (``AITER``: ``"aiter"``).
+    """The layers' operand-layout policy: Turbo's ``Float6QuantConfig().operand_layout`` (``"auto"``). Turbo resolves
+    its MXFP6 GEMM backend for each GEMM and plans the layout from it (``_gemm_layout``): AITER's blob unless the
+    FLYDSL_HYBRID backend is the resolved one.
 
     Read when a layer is built, as the MXFP4 layers read theirs, so the traced forward only
     sees a string.
     """
-    return mxfp6_operand_layout(Float6QuantConfig())
+    return Float6QuantConfig(default_backend=_DEFAULT_BACKEND).operand_layout
 
 
 def _gemm_layout(
@@ -281,15 +351,17 @@ def _gemm_layout(
     direction: str = "GEMM",
 ) -> str:
     """Layout of the GEMM ``out[m, n] = A[m, k] @ B[n, k]^T``: MXFP4 when asked for (``fp4``) and
-    served, else Turbo's plan for MXFP6 (``mxfp6_gemm_layout``).
-
-    Plain arithmetic on the shape (no device query), so it traces inside compiled regions.
+    served, else Turbo's plan for MXFP6 (``mxfp6_gemm_layout``): it resolves the dispatcher's backend for the GEMM
+    (``_DEFAULT_BACKEND`` as the default) and picks the layout from it, once per shape (a graph break under
+    torch.compile, answered from Turbo's cache).
     """
     if fp4:
         if mxfp6_fp4_gemm_supported(m, n, k):
             return FP4
         _warn_fp4_unserved(direction, m, n, k)
-    return mxfp6_gemm_layout(m, n, k, bias=bias, operand_layout=operand_layout)
+    return mxfp6_gemm_layout(
+        m, n, k, bias=bias, operand_layout=operand_layout, default_backend=_DEFAULT_BACKEND
+    )
 
 
 _FP4_UNSERVED = set()  # (direction, m, n, k) already reported
@@ -368,7 +440,20 @@ def _forward_gemm(a_row, a_row_s, b_row, b_row_s, m, n, k, out_dtype, bias, layo
     ``layout``: ``TILESCALE`` when the row packs are tilescale (A as ``"ts_a"``, B as
     ``"ts_b"``), ``AITER`` for blobs (Turbo's plan, ``_gemm_layout``).
     """
-    return gemm_fp6_impl(a_row, a_row_s, b_row, b_row_s, m, n, k, out_dtype, _GRAN_VALUE, bias, layout=layout)
+    return gemm_fp6_impl(
+        a_row,
+        a_row_s,
+        b_row,
+        b_row_s,
+        m,
+        n,
+        k,
+        out_dtype,
+        _GRAN_VALUE,
+        bias,
+        layout=layout,
+        default_backend=_backend_value(),
+    )
 
 
 def _gemm_bias(bias, out_dtype):
@@ -450,7 +535,17 @@ class MXFP6LinearFunction(torch.autograd.Function):
 
         # dgrad [M, K] = grad[M, N] @ W[N, K]: grad contracting N (row), W contracting N (col).
         grad_input = gemm_fp6_impl(
-            g_row, g_row_s, b_col, b_col_s, m, k, n, out_dtype, _GRAN_VALUE, layout=dgrad
+            g_row,
+            g_row_s,
+            b_col,
+            b_col_s,
+            m,
+            k,
+            n,
+            out_dtype,
+            _GRAN_VALUE,
+            layout=dgrad,
+            default_backend=_backend_value(),
         )
         grad_input = grad_input.reshape(ctx.orig_shape)
         # wgrad [N, K] = grad^T @ X: both contracting M (col).
@@ -500,6 +595,7 @@ def _init_mxfp6_linear(module) -> None:
     )
     module._mxfp6_overwrite_allowed = not _uses_cuda_graphs(config)
     _publish_turbo_gemm_backend()
+    set_default_backend(parse_default_backend(getattr(config, "mxfp6_default_backend", "default")))
     module._mxfp6_operand_layout = _operand_layout()
     module._mxfp6_bwd_precision = _backward_precision(config, name)
     # The forward in MXFP4 (mark_joint_fp4_forwards sets it on the linears the mxfp6_fwd_fp4_* keys
@@ -669,7 +765,17 @@ class MXFP6MLPFunction(torch.autograd.Function):
 
         # fc2 dgrad [M, F] and wgrad [H, F].
         grad_a = gemm_fp6_impl(
-            g2_row, g2_row_s, w2_col, w2_col_s, m, f, h, out_dtype, _GRAN_VALUE, layout=fc2_dgrad
+            g2_row,
+            g2_row_s,
+            w2_col,
+            w2_col_s,
+            m,
+            f,
+            h,
+            out_dtype,
+            _GRAN_VALUE,
+            layout=fc2_dgrad,
+            default_backend=_backend_value(),
         )
         grad_w2 = _wgrad(w2_mode, w2, g2_col, g2_col_s, a_col, a_col_s, h, f, m, out_dtype, fc2_wgrad)
 
@@ -687,7 +793,17 @@ class MXFP6MLPFunction(torch.autograd.Function):
 
         # fc1 dgrad [M, K] and wgrad [F, K].
         grad_x = gemm_fp6_impl(
-            g1_row, g1_row_s, w1_col, w1_col_s, m, k, f, out_dtype, _GRAN_VALUE, layout=fc1_dgrad
+            g1_row,
+            g1_row_s,
+            w1_col,
+            w1_col_s,
+            m,
+            k,
+            f,
+            out_dtype,
+            _GRAN_VALUE,
+            layout=fc1_dgrad,
+            default_backend=_backend_value(),
         )
         grad_x = grad_x.reshape(ctx.orig_shape)
         grad_w1 = _wgrad(w1_mode, w1, g1_col, g1_col_s, x_col, x_col_s, f, k, m, out_dtype, fc1_wgrad)

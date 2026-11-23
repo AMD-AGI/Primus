@@ -39,6 +39,10 @@ class BaseDiffusionConfig(TransformerConfig):
         mxfp6_fused_wgrad_accum: MXFP6 linears write their weight gradient into main_grad
             (default: False)
         mxfp6_fused_mlp: MXFP6 MLPs fold the bias + GELU into the packer (default: False)
+        mxfp6_default_backend: Primus-Turbo's MXFP6 GEMM backend the linears try first
+            (``Float6QuantConfig.default_backend``): 'default' (Turbo's own: the native FLYDSL kernel), 'flydsl_hybrid'
+            (opt in to the generated-asm GEMMs and the tilescale operand layout; falls back through Turbo's
+            dispatcher where it cannot take a GEMM), 'flydsl' or 'aiter' (default: 'default')
         mxfp6_bwd_fp4_dgrad / mxfp6_bwd_fp4_wgrad: MXFP6 linears run dgrad / wgrad in MXFP4
             (default: False)
         mxfp6_fwd_fp4_joint_mlp / _parts / mxfp6_fwd_fp4_joint_txt_proj: Flux joint blocks'
@@ -105,6 +109,13 @@ class BaseDiffusionConfig(TransformerConfig):
     # activation applied inside the MXFP6 packer. Raises at build time if an MLP cannot be
     # fused (activation other than tanh GELU, gated linear unit, ...).
     mxfp6_fused_mlp: bool = False
+
+    # Primus-Turbo's MXFP6 GEMM backend, as Float6QuantConfig.default_backend: "default" leaves Turbo's own (the
+    # native FLYDSL kernel, AITER's operand layout); "flydsl_hybrid" opts in to the generated-asm GEMMs (and the
+    # tilescale layout where they take the shape). A default, not a pin: where the backend cannot take a GEMM
+    # Turbo's dispatcher falls back (a warning; an error under PRIMUS_TURBO_STRICT_DISPATCH), unlike
+    # turbo_gemm_backend: fp6:... .
+    mxfp6_default_backend: str = "default"
 
     # Per-direction precision of the MXFP6 linears (the keys of the MXFP6 / MXFP4 Flux recipe: MXFP6
     # forward, MXFP4 backward). The backward GEMMs in MXFP4 (A4W4), every operand rounded to nearest,
@@ -217,7 +228,14 @@ class BaseDiffusionConfig(TransformerConfig):
             ):
                 if getattr(self, key):
                     raise ValueError(f"{key}=True needs fp6='mxfp6'.")
+            if self.mxfp6_default_backend != "default":
+                raise ValueError(f"mxfp6_default_backend={self.mxfp6_default_backend!r} needs fp6='mxfp6'.")
             return
+        from primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local import (
+            parse_default_backend,
+        )
+
+        parse_default_backend(self.mxfp6_default_backend)  # raises on an unknown backend name
         if self.mxfp6_fwd_fp4_joint_mlp:
             from primus.backends.megatron.core.extensions.mxfp6_precision import (
                 joint_mlp_parts,

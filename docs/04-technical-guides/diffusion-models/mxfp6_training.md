@@ -28,30 +28,35 @@ needs `fp6: mxfp6`; the config raises at start-up otherwise.
 |---|---|---|
 | `fp6` | `null` | `mxfp6` selects the MXFP6 local spec provider. Cannot be combined with `fp4` or `fp8` (`sensitive_layer_precision: tw_fp8` still works for the sensitive layers). |
 | `mxfp6_fused_wgrad_accum` | `false` | The MXFP6 linears write their weight gradient into `main_grad` themselves: a beta=0 store when the step has a single contribution (one microbatch, first use of the weight, contiguous bf16 `main_grad`, no CUDA graphs), otherwise an add. With `PRIMUS_TURBO_GRAD_OWNERSHIP=1` the grad-buffer clear skips the overwritten slices. Megatron's `gradient_accumulation_fusion` has the same effect on these linears. |
+| `mxfp6_default_backend` | `default` | Turbo's MXFP6 GEMM backend the linears try first (`Float6QuantConfig.default_backend`): `default` (Turbo's native `FLYDSL` kernel), `flydsl_hybrid` (opt in to the generated-asm GEMMs and the tilescale layout), `flydsl`, `aiter`. Needs `fp6: mxfp6`. |
 | `mxfp6_fused_mlp` | `false` | Builds MLPs as `MXFP6FusedMLP`: fc1, bias + GELU(tanh), fc2 as one op, with the activation applied in the MXFP6 packer. Raises at build time for an MLP it cannot fuse (another activation, a gated linear unit, ...). |
 
 ## GEMM backends, layouts and the opt-outs
 
-Primus-Turbo runs the MXFP6 GEMMs on three backends, in this order: `FLYDSL_HYBRID` (the default: FlyDSL kernels whose
-hot loop is a generated asm block), the native `FLYDSL` kernel (the fallback for the same GEMM, no inline assembly)
-and `AITER`. A GEMM the default cannot take runs on the next backend with a warning.
+Primus-Turbo runs the MXFP6 GEMMs on three backends: the native `FLYDSL` kernel (the default: no inline assembly,
+AITER's operand layout), `FLYDSL_HYBRID` (FlyDSL kernels whose hot loop is a generated asm block; **opt-in**) and
+`AITER`. The native kernel and the hybrid return the same bits. A GEMM the default cannot take runs on another
+backend with a warning (an error under `PRIMUS_TURBO_STRICT_DISPATCH=1`).
 
 Each GEMM of a layer (forward, dgrad, wgrad; six in the fused MLP) packs its operands in the layout Primus-Turbo
-plans for its shape (`mxfp6_gemm_layout`): the tilescale layout wherever Turbo's `FLYDSL_HYBRID` backend reads it,
-AITER's blob otherwise. Every packer writes straight into the layout its GEMM reads, so nothing is repacked. The
-results do not depend on the layout (same codes, scales and fp32 sums), except a forward with a bias on AITER, which
-an aiter without a bias epilogue adds in a second bf16 pass.
+plans for it (`mxfp6_gemm_layout`): Turbo first resolves its dispatcher's backend for the GEMM and picks the layout
+from it. With the default that is AITER's blob. The tilescale layout, which only `FLYDSL_HYBRID` reads, is planned
+only where that backend is the resolved one and takes the shape. Every packer writes straight into the layout its
+GEMM reads (and tags its blobs with it, which every Turbo backend checks), so nothing is repacked. The results do not
+depend on the layout (same codes, scales and fp32 sums), except a forward with a bias on AITER, which an aiter
+without a bias epilogue adds in a second bf16 pass.
 
-To pack every GEMM in AITER's layout, pin Turbo's MXFP6 backend to `aiter` or to the native `flydsl` kernel (both
-read that layout only), either with the existing Primus key or with Turbo's environment variable:
+To opt in to the hybrid, set the Primus key (it becomes `Float6QuantConfig.default_backend`, a default that falls back
+through Turbo's dispatcher where the hybrid cannot take a GEMM, as `Float8QuantConfig.default_backend` does):
 
 ```yaml
-turbo_gemm_backend: fp6:aiter          # or fp6:flydsl; or: PRIMUS_TURBO_GEMM_BACKEND=fp6:aiter
+mxfp6_default_backend: flydsl_hybrid   # default: "default" (Turbo's native FLYDSL kernel); "flydsl" / "aiter" also accepted
 ```
 
-`fp6:flydsl_hybrid` pins the default backend: the same kernels as with no setting, except that a GEMM it cannot take
-raises instead of falling back. A pinned backend also turns off the two-segment GEMM below (it reads the tilescale
-layout only) when the pin is `aiter` or `flydsl`.
+Pinning is different: `turbo_gemm_backend: fp6:flydsl_hybrid` (or `PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid`) makes
+a GEMM the hybrid cannot take raise instead of falling back, and `fp6:aiter` / `fp6:flydsl` pin the other backends
+(AITER's layout). A pin beats `mxfp6_default_backend`. A pin to `aiter` or `flydsl` also turns off the two-segment
+GEMM below (it reads the tilescale layout only).
 
 The layers read the policy once, when they are built.
 

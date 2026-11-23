@@ -208,3 +208,46 @@ def init_parallel_state():
     # (In multi-process torchrun tests, the process group persists across tests)
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
+
+
+@pytest.fixture
+def pretend_gfx950(monkeypatch):
+    """A pretend gfx950 for Primus-Turbo's MXFP6 plan, which resolves its dispatcher's backend on placeholder operands
+    (CPU tests): every Turbo backend's ``can_handle`` accepts only a gfx950 device. A no-op on a Turbo without the plan.
+    """
+    try:
+        from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as impl
+    except ImportError:
+        yield
+        return
+    if not hasattr(impl, "_PLAN_BACKEND"):
+        yield
+        return
+    monkeypatch.setattr(impl, "is_gfx950_device", lambda device: True)
+    impl._PLAN_BACKEND.clear()
+    yield
+    impl._PLAN_BACKEND.clear()
+
+
+@pytest.fixture
+def hybrid_opt_in(monkeypatch):
+    """The recipe's opt-in (``mxfp6_default_backend: flydsl_hybrid``): Turbo's FLYDSL_HYBRID backend as the default of
+    the MXFP6 linears (``primus_turbo_mxfp6_local._DEFAULT_BACKEND``). A no-op on a Turbo without that backend.
+    """
+    import primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local as mx
+
+    try:
+        from primus_turbo.pytorch.core.backend import BackendType
+
+        backend = BackendType.FLYDSL_HYBRID
+    except (ImportError, AttributeError):
+        yield None
+        return
+    monkeypatch.setattr(mx, "_DEFAULT_BACKEND", backend)
+    yield backend
+
+
+@pytest.fixture
+def hybrid_plan(pretend_gfx950, hybrid_opt_in):
+    """Both: the tilescale layout is planned where the hybrid backend is the resolved one (opted in), on a pretend
+    gfx950 for the CPU tests. Real gfx950 tests use the same opt-in."""

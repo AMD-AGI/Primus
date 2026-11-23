@@ -196,11 +196,14 @@ class _FakeGemms:
     def __init__(self):
         self.calls = []
 
-    def impl(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None, layout="aiter"):
+    def impl(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None, layout="aiter", default_backend=None):
         self.calls.append(("impl", m, n, k))
         return a.to(out_dtype).clone()
 
-    def out_impl(self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False, layout="aiter"):
+    def out_impl(
+        self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False, layout="aiter",
+        default_backend=None,
+    ):  # fmt: skip
         self.calls.append(("out", m, n, k, record_ownership))
         out.copy_(a)
         if record_ownership:
@@ -437,6 +440,7 @@ class _PackGemmLog:
         self.layout_of = {}
         self.keep = []
         self.gemms = []
+        self.backends = []  # the ``default_backend`` each GEMM was handed
 
     def _blob(self, layout):
         t = torch.empty(1, dtype=torch.uint8)
@@ -458,12 +462,17 @@ class _PackGemmLog:
         assert got == (("ts_a", "ts_b") if layout == TS else ("aiter", "aiter")), (m, n, k, layout, got)
         self.gemms.append(((m, n, k), layout))
 
-    def gemm(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None, layout="aiter"):
+    def gemm(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None, layout="aiter", default_backend=None):
         self._check(a, b, m, n, k, layout)
+        self.backends.append(default_backend)
         return torch.zeros(m, n, dtype=out_dtype)
 
-    def gemm_out(self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False, layout="aiter"):
+    def gemm_out(
+        self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False, layout="aiter",
+        default_backend=None,
+    ):  # fmt: skip
         self._check(a, b, m, n, k, layout)
+        self.backends.append(default_backend)
 
 
 @pytest.fixture
@@ -511,30 +520,139 @@ class TestBackendKey:
 
 
 @needs_turbo_mxfp6
-class TestTilescalePlan:
-    def test_follows_turbos_mxfp6_backend_choice(self):
+class TestDefaultBackendKey:
+    """``mxfp6_default_backend`` (YAML) is ``Float6QuantConfig.default_backend``: reachable from the recipe, handed to
+    every Turbo MXFP6 call, and off by default."""
+
+    def test_names_parse(self):
+        from primus_turbo.pytorch.core.backend import BackendType
+
+        assert mx.parse_default_backend("default") is None and mx.parse_default_backend(None) is None
+        assert mx.parse_default_backend("flydsl_hybrid") is BackendType.FLYDSL_HYBRID
+        assert mx.parse_default_backend("flydsl") is BackendType.FLYDSL
+        assert mx.parse_default_backend("aiter") is BackendType.AITER
+        with pytest.raises(ValueError, match="mxfp6_default_backend must be one of"):
+            mx.parse_default_backend("hipblaslt")
+
+    def test_off_by_default(self, monkeypatch):
+        assert mx._DEFAULT_BACKEND is None and mx._backend_value() is None
+
+    @staticmethod
+    def _module(**config):
+        base = dict(tensor_model_parallel_size=1, mxfp6_fused_wgrad_accum=False)
+        base.update(config)
+        return SimpleNamespace(
+            config=SimpleNamespace(**base),
+            sequence_parallel=False,
+            weight=torch.empty(512, 256),
+            gradient_accumulation_fusion=False,
+        )
+
+    def test_a_layer_reads_the_key_from_its_config(self, monkeypatch):
+        from primus_turbo.pytorch.core.backend import BackendType
+
+        monkeypatch.setattr(mx, "check_mxfp6_support", lambda *a, **k: (True, ""))
+        monkeypatch.setattr(mx, "_publish_turbo_gemm_backend", lambda: None)
+        monkeypatch.setattr(mx, "_DEFAULT_BACKEND", None)
+        mx._init_mxfp6_linear(self._module())  # key absent: off
+        assert mx._DEFAULT_BACKEND is None
+        mx._init_mxfp6_linear(self._module(mxfp6_default_backend="default"))
+        assert mx._DEFAULT_BACKEND is None
+        module = self._module(mxfp6_default_backend="flydsl_hybrid")
+        mx._init_mxfp6_linear(module)
+        assert mx._DEFAULT_BACKEND is BackendType.FLYDSL_HYBRID
+        assert mx._backend_value() == BackendType.FLYDSL_HYBRID.value
+        assert module._mxfp6_operand_layout == "auto"  # the policy is Turbo's; the plan is made per GEMM
+
+    @pytest.mark.parametrize("opt_in", [False, True])
+    def test_every_turbo_gemm_call_receives_it(self, pack_gemm_log, monkeypatch, pretend_gfx950, opt_in):
+        """The forward, dgrad and wgrad GEMMs of a linear (wgrad into main_grad too) and of the fused MLP are handed
+        ``default_backend``: the opt-in's value, or None (Turbo's own default) without the key."""
+        from primus_turbo.pytorch.core.backend import BackendType
+
+        monkeypatch.setattr(mx, "_DEFAULT_BACKEND", BackendType.FLYDSL_HYBRID if opt_in else None)
+        want = BackendType.FLYDSL_HYBRID.value if opt_in else None
+        m, n, k = 2048, 3072, 3072
+        for mode in (mx.WGRAD_RETURN, mx.WGRAD_OVERWRITE):
+            pack_gemm_log.backends.clear()
+            x = torch.zeros(m, k, dtype=torch.bfloat16, requires_grad=True)
+            out = mx.MXFP6LinearFunction.apply(x, _param((n, k)), None, mode, True, "auto")[0]
+            out.backward(torch.zeros(m, n, dtype=torch.bfloat16))
+            assert pack_gemm_log.backends == [want] * 3, mode
+        pack_gemm_log.backends.clear()
+        f = 12288
+        x = torch.zeros(m, k, dtype=torch.bfloat16, requires_grad=True)
+        b1 = torch.zeros(f, dtype=torch.bfloat16, requires_grad=True)
+        out = mx.MXFP6MLPFunction.apply(
+            x, _param((f, k)), b1, _param((k, f)), mx.WGRAD_RETURN, mx.WGRAD_OVERWRITE, True, "auto"
+        )[0]
+        out.backward(torch.zeros(m, k, dtype=torch.bfloat16))
+        assert pack_gemm_log.backends == [want] * 6
+        # the layout plan sees it too: tilescale packs exactly where the hybrid is the default
+        tilescale = TS if opt_in else AI
+        assert {layout for _, layout in pack_gemm_log.gemms} == {tilescale}
+
+    def test_the_plan_gets_it(self, monkeypatch, pretend_gfx950):
+        """``_gemm_layout`` hands Turbo's plan the default: tilescale with the opt-in, AITER's blob without."""
+        from primus_turbo.pytorch.core.backend import BackendType
+
+        monkeypatch.setattr(mx, "_DEFAULT_BACKEND", None)
+        assert mx._gemm_layout("auto", 8192, 3072, 3072) == AI
+        monkeypatch.setattr(mx, "_DEFAULT_BACKEND", BackendType.FLYDSL_HYBRID)
+        assert mx._gemm_layout("auto", 8192, 3072, 3072) == TS
+        assert mx._linear_layouts("auto", 8192, 3072, 3072, True) == (TS, TS, TS)
+
+    def test_a_pin_beats_the_default_not_the_other_way(self, monkeypatch, pretend_gfx950, hybrid_opt_in):
+        """``turbo_gemm_backend: fp6:flydsl`` (a pin) wins over ``mxfp6_default_backend`` in Turbo's dispatcher: the plan
+        is AITER's layout."""
         from primus_turbo.pytorch.core.backend import (
             BackendType,
             GlobalBackendManager,
             PrecisionType,
         )
 
+        GlobalBackendManager.reset()
+        try:
+            GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, precision=PrecisionType.FP6)
+            assert mx._gemm_layout("auto", 8192, 3072, 3072) == AI
+        finally:
+            GlobalBackendManager.reset()
+
+
+@needs_turbo_mxfp6
+class TestTilescalePlan:
+    @pytest.fixture(autouse=True)
+    def _opt_in(self, pretend_gfx950, hybrid_opt_in):
+        """The tilescale layout is planned where Turbo's FLYDSL_HYBRID backend is the resolved one: opted in here."""
+
+    def test_follows_turbos_resolved_backend(self):
+        from primus_turbo.pytorch.core.backend import (
+            BackendType,
+            GlobalBackendManager,
+            PrecisionType,
+        )
+        from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as impl
+
         if not hasattr(BackendType, "FLYDSL_HYBRID"):
             pytest.skip("needs a Primus-Turbo with the FLYDSL_HYBRID backend")
         GlobalBackendManager.reset()
         try:
-            assert mx._operand_layout() == AUTO  # Turbo's default for MXFP6
-            GlobalBackendManager.set_gemm_backend(BackendType.AITER, precision=PrecisionType.FP6)
-            assert mx._operand_layout() == AI
-            # FLYDSL_HYBRID is Turbo's default MXFP6 backend (generated-asm GEMMs, both layouts)
-            GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL_HYBRID, precision=PrecisionType.FP6)
-            assert mx._operand_layout() == AUTO
-            # FLYDSL is the native kernel: it reads AITER's layout only, so every GEMM packs that
-            GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, precision=PrecisionType.FP6)
-            assert mx._operand_layout() == AI
-            GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL_HYBRID, precision=PrecisionType.FP6)
+            assert (
+                mx._operand_layout() == AUTO
+            )  # the policy is Turbo's config field; the plan resolves per GEMM
+            for pin, layout in (
+                (BackendType.AITER, AI),
+                (BackendType.FLYDSL_HYBRID, TS),
+                (BackendType.FLYDSL, AI),  # the native kernel reads AITER's layout only
+            ):
+                impl._PLAN_BACKEND.clear()
+                GlobalBackendManager.set_gemm_backend(pin, precision=PrecisionType.FP6)
+                assert mx._gemm_layout(AUTO, 8192, 3072, 3072) == layout, pin
+            impl._PLAN_BACKEND.clear()
             GlobalBackendManager.set_gemm_backend(BackendType.AITER, precision=PrecisionType.FP8)
-            assert mx._operand_layout() == AUTO  # another precision's choice leaves FP6 alone
+            assert (
+                mx._gemm_layout(AUTO, 8192, 3072, 3072) == AI
+            )  # another precision's choice leaves FP6 alone
         finally:
             GlobalBackendManager.reset()
 
@@ -544,7 +662,7 @@ class TestTilescalePlan:
         GlobalBackendManager.reset()  # also drops Primus-Turbo's cached reading of the variable
         monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp6:aiter")
         try:
-            assert mx._operand_layout() == AI
+            assert mx._gemm_layout(AUTO, 8192, 3072, 3072) == AI
         finally:
             GlobalBackendManager.reset()
 
@@ -670,6 +788,19 @@ class TestConfigValidation:
         with pytest.raises(ValueError, match=f"{key}=True needs fp6"):
             _diffusion_config(fp6=None, **{key: True})
 
+    def test_default_backend_key(self):
+        assert _diffusion_config().mxfp6_default_backend == "default"  # off
+        assert (
+            _diffusion_config(mxfp6_default_backend="flydsl_hybrid").mxfp6_default_backend == "flydsl_hybrid"
+        )
+        for name in ("flydsl", "aiter", "default"):
+            _diffusion_config(mxfp6_default_backend=name)
+        with pytest.raises(ValueError, match="mxfp6_default_backend must be one of"):
+            _diffusion_config(mxfp6_default_backend="hipblaslt")
+        with pytest.raises(ValueError, match="mxfp6_default_backend='flydsl_hybrid' needs fp6"):
+            _diffusion_config(fp6=None, mxfp6_default_backend="flydsl_hybrid")
+        _diffusion_config(fp6=None)  # off without fp6 is fine
+
 
 def _mlp_class(mlp_spec):
     """The module class of a layer spec's MLP entry: a ModuleSpec, or an as_mlp_submodule factory."""
@@ -755,6 +886,9 @@ class TestRecipe:
         assert "fp4" not in overrides and "fp8" not in overrides
         assert overrides["mxfp6_fused_wgrad_accum"] is True
         assert overrides["mxfp6_fused_mlp"] is True
+        # the Flux recipe opts in to Turbo's hybrid MXFP6 backend as a default (Float6QuantConfig.default_backend)
+        assert overrides["mxfp6_default_backend"] == "flydsl_hybrid"
+        assert "turbo_gemm_backend" not in overrides  # a default, not a pin
         assert overrides["main_grads_dtype"] == "bf16"  # the beta=0 store writes bf16
 
 
@@ -1193,8 +1327,13 @@ def _bitwise(a, b):
 
 @requires_mxfp6
 class TestTilescaleGPU:
-    """Turbo's ``auto`` plan on gfx950 (tilescale where a kernel serves the GEMM): same results as the all-blob
-    plan (FLYDSL's aiter entry), bit for bit."""
+    """Turbo's ``auto`` plan on gfx950 with the hybrid opted in (``mxfp6_default_backend: flydsl_hybrid``: tilescale
+    where a kernel serves the GEMM): same results as the all-blob plan (the native FLYDSL kernel on AITER's layout), bit
+    for bit."""
+
+    @pytest.fixture(autouse=True)
+    def _opt_in(self, hybrid_opt_in):
+        pass
 
     @staticmethod
     def _linear(x, w, b, g, tilescale, mode=mx.WGRAD_RETURN, m=None):
@@ -1343,7 +1482,9 @@ class TestTilescaleModulesGPU:
         return mx.MXFP6ColumnParallelLinear(
             input_size=TK,
             output_size=TN,
-            config=_diffusion_config(hidden_size=TK, add_bias_linear=False),
+            config=_diffusion_config(
+                hidden_size=TK, add_bias_linear=False, mxfp6_default_backend="flydsl_hybrid"
+            ),
             init_method=torch.nn.init.xavier_uniform_,
             bias=False,
             gather_output=False,
@@ -1351,7 +1492,7 @@ class TestTilescaleModulesGPU:
             is_expert=False,
         ).cuda()
 
-    def test_module_reads_the_backend_choice_when_built(self, monkeypatch):
+    def test_module_plans_from_the_resolved_backend(self, monkeypatch, hybrid_opt_in):
         from primus_turbo.pytorch.core.backend import (
             BackendType,
             GlobalBackendManager,
@@ -1359,24 +1500,26 @@ class TestTilescaleModulesGPU:
         )
 
         GlobalBackendManager.reset()
-        try:
-            on = self._column()
-            GlobalBackendManager.set_gemm_backend(BackendType.AITER, precision=PrecisionType.FP6)
-            off = self._column()
-        finally:
-            GlobalBackendManager.reset()
-        assert on._mxfp6_operand_layout == AUTO and off._mxfp6_operand_layout == AI
+        on, off = self._column(), self._column()
+        # the layers' policy is Turbo's config field; each GEMM's layout is planned in the forward, from the backend
+        # Turbo's dispatcher resolves then (here: the opted-in hybrid, or a pin to AITER, which beats the default)
+        assert on._mxfp6_operand_layout == AUTO and off._mxfp6_operand_layout == AUTO
 
         off.weight.data.copy_(on.weight.data)
         x = torch.randn(TM, TK, dtype=torch.bfloat16, device="cuda")
         g = torch.randn(TM, TN, dtype=torch.bfloat16, device="cuda")
         spy = _GemmSpy(monkeypatch)
         results = []
-        for module in (on, off):
-            xx = x.clone().requires_grad_(True)
-            out = module(xx)[0]
-            out.backward(g)
-            results.append((out.detach(), xx.grad, module.weight.grad))
+        try:
+            for module, pin in ((on, None), (off, BackendType.AITER)):
+                if pin is not None:
+                    GlobalBackendManager.set_gemm_backend(pin, precision=PrecisionType.FP6)
+                xx = x.clone().requires_grad_(True)
+                out = module(xx)[0]
+                out.backward(g)
+                results.append((out.detach(), xx.grad, module.weight.grad))
+        finally:
+            GlobalBackendManager.reset()
         assert spy.layouts == [mx.TILESCALE] * 3 + [mx.AITER] * 3
         for a, c in zip(*results):
             assert _bitwise(a, c)
