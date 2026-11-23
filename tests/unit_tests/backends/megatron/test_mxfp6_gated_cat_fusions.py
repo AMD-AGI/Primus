@@ -123,6 +123,12 @@ class TestConfig:
             assert f'                "{key}",\n' in src
 
 
+@pytest.fixture(autouse=True)
+def _hybrid_plan(hybrid_plan):
+    """The recipe's opt-in: tilescale (and so the two-segment GEMM) is planned where Turbo's FLYDSL_HYBRID backend is the
+    resolved one."""
+
+
 def _linear(cls, n, k, tilescale="auto", bias=False, prec=0):
     lin = object.__new__(cls)
     torch.nn.Module.__init__(lin)
@@ -789,8 +795,9 @@ class TestFluxModulesGPU:
 
 
 class TestCatGemmRouting:
-    """The two-segment GEMM goes through Turbo's dispatcher op (FLYDSL_HYBRID by default, a fallback for the same
-    contract) where Turbo has it, and through the kernel op on an older Turbo.
+    """The two-segment GEMM goes through Turbo's dispatcher op (its FLYDSL_HYBRID entry, which the plan makes the resolved
+    backend; the recipe's ``mxfp6_default_backend`` reaches it as the op's ``default_backend``) where Turbo has it, and
+    through the kernel op on an older Turbo.
     """
 
     @staticmethod
@@ -799,11 +806,17 @@ class TestCatGemmRouting:
         monkeypatch.setattr(fm, name, lambda *a, **kw: calls.append((a, kw)))
         return calls
 
-    def test_dispatcher_op_gets_the_tilescale_layout(self, monkeypatch):
+    def test_dispatcher_op_gets_the_tilescale_layout(self, monkeypatch, hybrid_opt_in):
         via_dispatcher = self._spy(monkeypatch, "gemm_fp6_cat_out_impl")
         via_kernel = self._spy(monkeypatch, "gemm_tilescale_cat_out_impl")
         fm._cat_gemm(1, 2, 3)
-        assert via_dispatcher == [((1, 2, 3, fm.TILESCALE), {})] and not via_kernel
+        assert via_dispatcher == [((1, 2, 3, fm.TILESCALE, hybrid_opt_in.value), {})] and not via_kernel
+
+    def test_the_dispatcher_op_gets_the_configs_default_backend_only_when_set(self, monkeypatch):
+        calls = self._spy(monkeypatch, "gemm_fp6_cat_out_impl")
+        monkeypatch.setattr(mx, "_DEFAULT_BACKEND", None)
+        fm._cat_gemm(1, 2)
+        assert calls == [((1, 2, fm.TILESCALE, None), {})]  # off: Turbo's own default
 
     def test_older_turbo_runs_the_kernel_op(self, monkeypatch):
         via_kernel = self._spy(monkeypatch, "gemm_tilescale_cat_out_impl")

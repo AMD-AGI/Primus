@@ -44,6 +44,7 @@ from primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local import (
     MXFP6ColumnParallelLinear,
     MXFP6FusedMLP,
     MXFP6RowParallelLinear,
+    _backend_value,
     _forward_gemm,
     _gemm_bias,
     _linear_bwd,
@@ -215,7 +216,19 @@ def _qkv_backward(saved, grads, mode, weight, mnk, layouts, out_dtype, want_bias
         _role(wgrad, True),
     )
     # dgrad [m, k] = d(mixed_qkv) @ W; wgrad [n, k] = d(mixed_qkv)^T @ X.
-    grad_x = gemm_fp6_impl(g_row, g_row_s, b_col, b_col_s, m, k, n, out_dtype, _GRAN_VALUE, layout=dgrad)
+    grad_x = gemm_fp6_impl(
+        g_row,
+        g_row_s,
+        b_col,
+        b_col_s,
+        m,
+        k,
+        n,
+        out_dtype,
+        _GRAN_VALUE,
+        layout=dgrad,
+        default_backend=_backend_value(),
+    )
     grad_w = _wgrad(mode, weight, g_col, g_col_s, a_col, a_col_s, n, k, m, out_dtype, wgrad)
     return grad_x, grad_w, (col_sum if want_bias_grad else None), dwq, dwk
 
@@ -427,6 +440,7 @@ class MXFP6JointQKVFunction(torch.autograd.Function):
                 _gemm_bias(b, out_dtype),
                 False,
                 layout=fwd,
+                default_backend=_backend_value(),
             )
             blobs += [a_col, a_col_s, b_col, b_col_s]
 
@@ -775,10 +789,11 @@ def _gate_ok(gate, x) -> bool:
 
 def _cat_gemm(*args) -> None:
     """The two-segment GEMM on tilescale operands (``gemm_tilescale_cat_out_impl``'s arguments): through Turbo's
-    dispatcher op where it has one (default FLYDSL_HYBRID, recorded in the dispatch report), the kernel op itself on
-    an older Turbo."""
+    dispatcher op where it has one (its FLYDSL_HYBRID entry, which the layout plan makes the resolved backend:
+    ``mxfp6_default_backend: flydsl_hybrid`` or a pin; recorded in the dispatch report), the kernel op itself on an
+    older Turbo. A call the kernel refuses raises: tilescale operands have no other reader."""
     if gemm_fp6_cat_out_impl is not None:
-        gemm_fp6_cat_out_impl(*args, TILESCALE)
+        gemm_fp6_cat_out_impl(*args, TILESCALE, _backend_value())
     else:
         gemm_tilescale_cat_out_impl(*args)
 
@@ -806,8 +821,9 @@ def _linear2_cat_unusable_reason(plan, mlp, x, o, gate, residual) -> str:
     if layouts != (TILESCALE, TILESCALE):
         return (
             f"the out-projection and fc2 forward GEMMs plan to the {layouts[0]!r} / {layouts[1]!r} layouts, not "
-            f"tilescale (operand-layout policy {mlp.linear_fc1._mxfp6_operand_layout!r}; an MXFP4 forward, an "
-            "AITER MXFP6 backend or operand_layout='aiter' all take them off it)"
+            f"tilescale (Turbo plans the tilescale layout only where its FLYDSL_HYBRID backend is the resolved one: "
+            "set mxfp6_default_backend: flydsl_hybrid; the default native FLYDSL backend, an AITER or FLYDSL pin, an "
+            "MXFP4 forward or operand_layout='aiter' all take them off it)"
         )
     if not mxfp6_cat_supported(m, h, pk, f, gate.shape[0], layouts):
         return f"no two-segment kernel for {m}x{h}x({pk}+{f}) with {gate.shape[0]} gate rows"

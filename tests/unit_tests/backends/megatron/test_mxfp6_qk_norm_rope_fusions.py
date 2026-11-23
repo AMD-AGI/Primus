@@ -235,6 +235,32 @@ class TestHelpers:
         A._apply_qkv_norm_rope(attn, mixed, [128, 128, 128], norm, norm, rope, None)
         assert calls[-1][1]["rope"] == "half"
 
+    @pytest.mark.parametrize("opt_in", [False, True])
+    def test_joint_qkv_gemms_get_the_configs_default_backend(self, monkeypatch, opt_in):
+        """The joint QKV Function's GEMMs (``gemm_fp6_out_impl`` into the joint buffer) are handed
+        ``mxfp6_default_backend``'s ``default_backend``: its value with the key, None without."""
+        from primus_turbo.pytorch.core.backend import BackendType
+
+        backend = BackendType.FLYDSL_HYBRID if opt_in else None
+        monkeypatch.setattr(mx, "_DEFAULT_BACKEND", backend)
+        seen = []
+        monkeypatch.setattr(fm, "dit_qk_norm_rope", lambda *a, **kw: ("q", "k", "v", "q_rstd", "k_rstd"))
+        monkeypatch.setattr(fm, "_linear_layouts", lambda *a: (fm.AITER,) * 3)
+        monkeypatch.setattr(fm, "_pack", lambda x, *a: tuple(torch.zeros(1) for _ in range(4)))
+        monkeypatch.setattr(fm, "gemm_fp6_out_impl", lambda *a, **kw: seen.append(kw))
+        s_a, s_b, batch, heads, d, k = 4, 6, 2, 2, 128, 256
+        bf = torch.bfloat16
+        x_a, x_b = torch.zeros(s_a, batch, k, dtype=bf), torch.zeros(s_b, batch, k, dtype=bf)
+        w = torch.zeros(3 * heads * d, k, dtype=bf)
+        wq_a, wk_a, wq_b, wk_b = (torch.ones(d, dtype=bf) for _ in range(4))
+        cos = sin = torch.zeros((s_a + s_b) * batch, d, dtype=bf)
+        fm.MXFP6JointQKVFunction.forward(
+            x_a, x_b, w, w, None, None, wq_a, wk_a, wq_b, wk_b, cos, sin, 1e-6, 0, 0, False, "auto", 0
+        )
+        assert len(seen) == 2 and all(
+            kw["default_backend"] == (None if backend is None else backend.value) for kw in seen
+        )
+
     def test_joint_qkv_gives_the_op_one_joint_buffer_with_txt_seq_len(self, monkeypatch):
         """The joint QKV prologue's call shape (Primus-Turbo's ``dit_qk_norm_rope`` refuses two views of one buffer):
         ONE joint buffer, text rows first, ``txt_seq_len``, the image streams' norm weights as ``w_q`` / ``w_k`` and the
