@@ -54,6 +54,13 @@ KEYS = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _hybrid_plan(hybrid_plan):
+    """The recipe's opt-in: tilescale (and so the two-segment GEMM) is planned where Turbo's FLYDSL_HYBRID backend is the
+    resolved one; without it Turbo plans AITER's layout and these Functions' tilescale packs would not match.
+    """
+
+
 def _diffusion_config(**overrides):
     from primus.backends.megatron.core.models.diffusion.common.config import (
         BaseDiffusionConfig,
