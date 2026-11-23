@@ -613,6 +613,8 @@ class TestFluxModulesGPU:
 
         if bwd4:
             keys = dict(keys, mxfp6_bwd_fp4_dgrad=True, mxfp6_bwd_fp4_wgrad=True)
+        # the recipe's opt-in, through the real config path: the layers read it when they are built
+        keys = dict(keys, mxfp6_default_backend="flydsl_hybrid")
         config = _flux_config(hidden, heads, **keys)
         specs = get_flux_layer_spec(config, backend=None).layer_specs
         spec = next(s for s in specs if (s.module.__name__ == "MMDiTLayer") == (kind == "joint"))
