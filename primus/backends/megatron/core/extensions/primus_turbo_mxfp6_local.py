@@ -352,8 +352,8 @@ def _gemm_layout(
 ) -> str:
     """Layout of the GEMM ``out[m, n] = A[m, k] @ B[n, k]^T``: MXFP4 when asked for (``fp4``) and
     served, else Turbo's plan for MXFP6 (``mxfp6_gemm_layout``): it resolves the dispatcher's backend for the GEMM
-    (``_DEFAULT_BACKEND`` as the default) and picks the layout from it, once per shape (a graph break under
-    torch.compile, answered from Turbo's cache).
+    (``_DEFAULT_BACKEND`` as the default) and picks the layout from it, once per shape and setting (answered from
+    Turbo's cache; under torch.compile the resolution is a constant of the traced graph, no graph break).
     """
     if fp4:
         if mxfp6_fp4_gemm_supported(m, n, k):
