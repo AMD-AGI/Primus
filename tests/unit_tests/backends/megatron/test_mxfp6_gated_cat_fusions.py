@@ -434,7 +434,9 @@ class TestSingleBlockFunctionsGPU:
     def test_two_segment_gemm_is_its_kernel(self):
         """The fused forward is exactly the Turbo op on the forward packs (fc2's bias, the gate view, the residual)."""
         from primus_turbo.pytorch.core.backend import BackendType
-        from primus_turbo.pytorch.kernels.gemm.gemm_fp6_cat_impl import gemm_fp6_cat_out_impl
+        from primus_turbo.pytorch.kernels.gemm.gemm_fp6_cat_impl import (
+            gemm_fp6_cat_out_impl,
+        )
 
         d = _single_inputs(CAT, seed=41)
         s, b, k, f = CAT
@@ -829,4 +831,3 @@ class TestCatGemmRouting:
         monkeypatch.setattr(mx, "_DEFAULT_BACKEND", None)
         fm._cat_gemm(1, 2)
         assert calls == [((1, 2, fm.TILESCALE, None), {})]  # off: Turbo's own default
-

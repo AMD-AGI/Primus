@@ -786,7 +786,8 @@ def _cat_gemm(*args) -> None:
     """The two-segment GEMM on tilescale operands, through Turbo's dispatcher op ``gemm_fp6_cat_out_impl`` (its
     FLYDSL_HYBRID entry, which the layout plan makes the resolved backend: ``mxfp6_default_backend: flydsl_hybrid`` or
     a pin; recorded in the dispatch report). ``args`` are the op's operands (A / B packs and scales of both segments,
-    bias, residual, gate, out, h, K, K2). A call the kernel refuses raises: tilescale operands have no other reader."""
+    bias, residual, gate, out, h, K, K2). A call the kernel refuses raises: tilescale operands have no other reader.
+    """
     gemm_fp6_cat_out_impl(*args, TILESCALE, _backend_value())
 
 
