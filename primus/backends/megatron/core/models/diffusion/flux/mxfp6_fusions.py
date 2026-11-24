@@ -688,7 +688,7 @@ def mxfp6_joint_qkv_norm_rope(linear_a, linear_b, x_a, x_b, norms_a, norms_b, fr
 # (``quantize_mxfp6_gate_mul``) forms ``gate * dy`` while packing; ``mxfp6_gate_mul_pack_bias`` takes fc2's bias
 # gradient from that pack's column sums. ``mxfp6_single_linear2_cat`` then runs the out-projection and fc2
 # forward GEMMs as one two-segment tilescale GEMM whose epilogue adds fc2's bias, stores h and the block output
-# ``residual + gate * h`` (``gemm_tilescale_cat_out_impl``): proj and fc2 are summed in one fp32 accumulator and
+# ``residual + gate * h`` (Turbo's ``gemm_fp6_cat_out_impl``): proj and fc2 are summed in one fp32 accumulator and
 # rounded once, so that path is not bitwise the separate one.
 #
 # A joint block splits the attention output [txt; img] and projects each slice with its own out-projection; as two
@@ -705,14 +705,9 @@ try:  # a Primus-Turbo with the gate prologue in the MXFP6 packer
     )
 except ImportError:
     quantize_mxfp6_gate_mul = None
-try:  # a Primus-Turbo with the two-segment gated-residual tilescale GEMM
-    from primus_turbo.pytorch.kernels.gemm.gemm_tilescale_impl import (
-        gemm_tilescale_cat_out_impl,
-    )
-except ImportError:
-    gemm_tilescale_cat_out_impl = None
 try:  # a Primus-Turbo with the two-segment GEMM behind a backend dispatcher: the kernel is FLYDSL_HYBRID's, and
-    # two ``gemm_fp6`` calls plus a torch epilogue are the fallback for the same contract (FLYDSL)
+    # two ``gemm_fp6`` calls plus a torch epilogue are the FLYDSL entry for the same contract (the kernel op itself is
+    # private to Turbo's hybrid entry: nothing here runs it outside the dispatcher)
     from primus_turbo.pytorch.kernels.gemm.gemm_fp6_cat_impl import (
         gemm_fp6_cat_out_impl,
     )
@@ -788,14 +783,11 @@ def _gate_ok(gate, x) -> bool:
 
 
 def _cat_gemm(*args) -> None:
-    """The two-segment GEMM on tilescale operands (``gemm_tilescale_cat_out_impl``'s arguments): through Turbo's
-    dispatcher op where it has one (its FLYDSL_HYBRID entry, which the layout plan makes the resolved backend:
-    ``mxfp6_default_backend: flydsl_hybrid`` or a pin; recorded in the dispatch report), the kernel op itself on an
-    older Turbo. A call the kernel refuses raises: tilescale operands have no other reader."""
-    if gemm_fp6_cat_out_impl is not None:
-        gemm_fp6_cat_out_impl(*args, TILESCALE, _backend_value())
-    else:
-        gemm_tilescale_cat_out_impl(*args)
+    """The two-segment GEMM on tilescale operands, through Turbo's dispatcher op ``gemm_fp6_cat_out_impl`` (its
+    FLYDSL_HYBRID entry, which the layout plan makes the resolved backend: ``mxfp6_default_backend: flydsl_hybrid`` or
+    a pin; recorded in the dispatch report). ``args`` are the op's operands (A / B packs and scales of both segments,
+    bias, residual, gate, out, h, K, K2). A call the kernel refuses raises: tilescale operands have no other reader."""
+    gemm_fp6_cat_out_impl(*args, TILESCALE, _backend_value())
 
 
 def _linear2_cat_unusable_reason(plan, mlp, x, o, gate, residual) -> str:
@@ -803,7 +795,7 @@ def _linear2_cat_unusable_reason(plan, mlp, x, o, gate, residual) -> str:
     on the tilescale layout (Turbo's plan), fc2 biased, the residual contiguous and shaped like the output, a gate
     with unit column stride, and a kernel for the shape (Turbo's ``mxfp6_cat_supported``). Plain arithmetic.
     """
-    if gemm_tilescale_cat_out_impl is None or mxfp6_cat_supported is None:
+    if gemm_fp6_cat_out_impl is None or mxfp6_cat_supported is None:
         return "this Primus-Turbo has no two-segment GEMM"
     if residual is None:
         return "no residual"
@@ -826,7 +818,11 @@ def _linear2_cat_unusable_reason(plan, mlp, x, o, gate, residual) -> str:
             "MXFP4 forward or operand_layout='aiter' all take them off it)"
         )
     if not mxfp6_cat_supported(m, h, pk, f, gate.shape[0], layouts):
-        return f"no two-segment kernel for {m}x{h}x({pk}+{f}) with {gate.shape[0]} gate rows"
+        return (
+            f"no two-segment kernel for {m}x{h}x({pk}+{f}) with {gate.shape[0]} gate rows, or MXFP6 autotune is on "
+            "with no backend pinned (Turbo then decides the layouts by timing, and the two-segment GEMM, which "
+            "rounds differently, stays off so no rank's numerics depend on a race)"
+        )
     return ""
 
 
@@ -1056,7 +1052,7 @@ class MXFP6GatedMLPProjFunction(torch.autograd.Function):
 
     With ``residual`` (``mxfp6_single_linear2_cat``) the out-projection and fc2 run as one two-segment tilescale
     GEMM whose epilogue adds ``b2`` and stores ``h`` and the block output ``residual + gate * h``
-    (``gemm_tilescale_cat_out_impl``); the Function returns that output and passes ``dy`` to the residual.
+    (Turbo's ``gemm_fp6_cat_out_impl``); the Function returns that output and passes ``dy`` to the residual.
 
     Args (forward): x ``[s, b, K]``, w1, b1, w2, o ``[s, b, Kp]``, wp, b2 ``[H]``, gate ``[b, H]``, residual
     ``[s, b, H]`` or None, the three wgrad modes, grad_enabled, operand_layout, the MLP's and the out-projection's

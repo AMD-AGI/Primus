@@ -109,7 +109,7 @@ MXFP6 recipe: `mxfp6_fused_qk_rope` also works without `fp6`.
 A Flux single block computes `residual + gate * (mlp(x) + b2 + proj(attn))`, so fc2 and the attention
 out-projection receive the same gradient. These keys need `fp6` and Primus-Turbo's DiT fusions (its shared-pack
 rule `mxfp6_shared_pack_layout`, the gate prologue `quantize_mxfp6_gate_mul`, the two-segment GEMM
-`gemm_tilescale_cat_out_impl` with `mxfp6_cat_supported`). Each needs the key before it in the chain
+`gemm_fp6_cat_out_impl` with `mxfp6_cat_supported`). Each needs the key before it in the chain
 `mxfp6_fused_mlp` -> `mxfp6_shared_grad_pack` -> `mxfp6_gate_mul_pack` -> `mxfp6_single_linear2_cat`.
 
 | key | default | what it does |

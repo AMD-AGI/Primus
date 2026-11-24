@@ -433,9 +433,8 @@ class TestSingleBlockFunctionsGPU:
 
     def test_two_segment_gemm_is_its_kernel(self):
         """The fused forward is exactly the Turbo op on the forward packs (fc2's bias, the gate view, the residual)."""
-        from primus_turbo.pytorch.kernels.gemm.gemm_tilescale_impl import (
-            gemm_tilescale_cat_out_impl,
-        )
+        from primus_turbo.pytorch.core.backend import BackendType
+        from primus_turbo.pytorch.kernels.gemm.gemm_fp6_cat_impl import gemm_fp6_cat_out_impl
 
         d = _single_inputs(CAT, seed=41)
         s, b, k, f = CAT
@@ -464,7 +463,7 @@ class TestSingleBlockFunctionsGPU:
                 d["o"].view(-1, k), d["wp"], None, False, proj_l, torch.bfloat16, False
             )
             o2, h2 = torch.empty_like(d["res"]), torch.empty_like(d["res"])
-            gemm_tilescale_cat_out_impl(
+            gemm_fp6_cat_out_impl(
                 *proj_rows,
                 *mlp_rows,
                 d["b2"],
@@ -474,6 +473,8 @@ class TestSingleBlockFunctionsGPU:
                 h2.view(-1, k),
                 k,
                 f,
+                "tilescale",
+                BackendType.FLYDSL_HYBRID.value,
             )
         assert torch.equal(out, o2) and torch.equal(h, h2)
 
@@ -798,8 +799,8 @@ class TestFluxModulesGPU:
 
 class TestCatGemmRouting:
     """The two-segment GEMM goes through Turbo's dispatcher op (its FLYDSL_HYBRID entry, which the plan makes the resolved
-    backend; the recipe's ``mxfp6_default_backend`` reaches it as the op's ``default_backend``) where Turbo has it, and
-    through the kernel op on an older Turbo.
+    backend; the recipe's ``mxfp6_default_backend`` reaches it as the op's ``default_backend``); Primus never runs
+    Turbo's kernel op itself.
     """
 
     @staticmethod
@@ -810,9 +811,18 @@ class TestCatGemmRouting:
 
     def test_dispatcher_op_gets_the_tilescale_layout(self, monkeypatch, hybrid_opt_in):
         via_dispatcher = self._spy(monkeypatch, "gemm_fp6_cat_out_impl")
-        via_kernel = self._spy(monkeypatch, "gemm_tilescale_cat_out_impl")
         fm._cat_gemm(1, 2, 3)
-        assert via_dispatcher == [((1, 2, 3, fm.TILESCALE, hybrid_opt_in.value), {})] and not via_kernel
+        assert via_dispatcher == [((1, 2, 3, fm.TILESCALE, hybrid_opt_in.value), {})]
+
+    def test_primus_does_not_reach_the_kernel_op(self):
+        """Turbo's two-segment kernel op is private to its hybrid entry: Primus has no name for it, and a Turbo without
+        the dispatcher op has no two-segment GEMM at all (the block runs the separate GEMMs)."""
+        assert not hasattr(fm, "gemm_tilescale_cat_out_impl")
+
+    def test_a_turbo_without_the_dispatcher_op_has_no_two_segment_gemm(self, monkeypatch):
+        monkeypatch.setattr(fm, "gemm_fp6_cat_out_impl", None)
+        reason = fm._linear2_cat_unusable_reason(None, None, None, None, None, None)
+        assert reason == "this Primus-Turbo has no two-segment GEMM"
 
     def test_the_dispatcher_op_gets_the_configs_default_backend_only_when_set(self, monkeypatch):
         calls = self._spy(monkeypatch, "gemm_fp6_cat_out_impl")
@@ -820,8 +830,3 @@ class TestCatGemmRouting:
         fm._cat_gemm(1, 2)
         assert calls == [((1, 2, fm.TILESCALE, None), {})]  # off: Turbo's own default
 
-    def test_older_turbo_runs_the_kernel_op(self, monkeypatch):
-        via_kernel = self._spy(monkeypatch, "gemm_tilescale_cat_out_impl")
-        monkeypatch.setattr(fm, "gemm_fp6_cat_out_impl", None)
-        fm._cat_gemm(1, 2)
-        assert via_kernel == [((1, 2), {})]
