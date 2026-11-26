@@ -275,6 +275,42 @@ Under either policy, a configuration that cannot meet the cap even at the minimu
 
 Objectives where lower is better are minimized: `energy_per_token_j`, `avg_power_w`, `iteration_ms`, `capped_iteration_ms` and `memory_per_gpu_gb`. See [`target_cluster_mi355x_4nodes_power_capped.yaml`](https://github.com/AMD-AGI/Primus/blob/main/examples/megatron/guides/tuning_agent/target_cluster_mi355x_4nodes_power_capped.yaml).
 
+### Perf, perf/W and perf/W/$
+
+The agent can also tune for efficiency, with the power cap as one more knob:
+
+```yaml
+target_cluster:
+  gpu_arch: mi355x
+  power_config: my_fitted_profile.yaml
+  power_cap_candidates_w: [800, 1000, 1200, 1400]   # caps the agent may pick (<= power_cap_w)
+
+cost:                          # your prices; there are no built-in GPU prices
+  gpu_hour_usd: 2.0            # hardware cost per GPU-hour, or:
+  # gpu_capex_usd: ...         #   price per GPU, amortized over
+  # amortization_years: 4      #   this many years at
+  # utilization: 1.0           #   this utilization, plus
+  # capex_overhead: 0.0        #   node / network / facility share of capex
+  electricity_usd_per_kwh: 0.10
+  pue: 1.3
+
+optimization:
+  objective: perf_per_watt_per_dollar   # perf | perf_per_watt | perf_per_dollar | perf_per_watt_per_dollar
+```
+
+The objectives map to these result fields:
+
+| Objective | Field | Meaning |
+|-----------|-------|---------|
+| `perf` | `capped_tokens_per_s_per_gpu` | Tokens/s per GPU under the cap. |
+| `perf_per_watt` | `tokens_per_joule_per_gpu` | Tokens/s per W of average board power. |
+| `perf_per_dollar` | `tokens_per_dollar` | Tokens per dollar of GPU-hour cost (hardware plus energy at PUE). |
+| `perf_per_watt_per_dollar` | `perf_per_watt_per_dollar` | Tokens/J per $/GPU-hour. |
+
+Each trial runs one performance projection and solves the power model at every candidate cap (`--power-cap-sweep-w`), which is cheap. For each objective, the trial keeps the cap that scores best and records it in `power_cap_choice_w`, so the same trial can be the throughput winner at one cap and the perf/W winner at another. The per-cap rows are saved in `cap_sweep`. The final report adds a **BEST PER OBJECTIVE** table, also written to `summary.json` as `best_by_objective`.
+
+The perf/W optimum depends on the calibrated profile. With a high frequency exponent, lowering the cap saves more power than it costs throughput. With a near-linear exponent and a large idle share, it does not. Fit the profile on your own telemetry before trusting the chosen cap.
+
 ---
 
 ## Reference
@@ -287,6 +323,7 @@ Objectives where lower is better are minimized: `energy_per_token_j`, `avg_power
 | `--power-config` | Power YAML (`power`, `infrastructure`, `capacity`), or a fitted profile file. |
 | `--power-cap-w` | Per-GPU board power cap in W. Default: published TBP. Also `PRIMUS_POWER_CAP_W`. |
 | `--power-cap-mode` | `instantaneous` (default) or `average`. |
+| `--power-cap-sweep-w` | Also solve power at these per-GPU caps (W); prints one `Cap Sweep` row per cap. With a `cost:` section in `--power-config`, the rows and the report add cost per GPU-hour, tokens/$ and perf/W/$. |
 | `projection power-fit` | Fit a profile to telemetry: `--telemetry`, `--gpu-arch`, `--out`, `--matrix-utilization`, `--tbp-w`, `--peak-clock-mhz`, `--fit-alpha {auto,yes,no}`, plus the load window: `--window` / `--window-file` / `--auto-window`, `--trim-s`, `--max-gap-s`, `--allow-invalid-window`. |
 | `projection power-sample` | Record telemetry from local GPUs: `--device` (one or more), `--command` or `--duration-s`, `--interval-ms`, `--pre-roll-s`, `--out` (plus `<out>.window.json`). |
 | `PRIMUS_POWER_PROFILE_DIR` | Directories of private profile YAMLs. |

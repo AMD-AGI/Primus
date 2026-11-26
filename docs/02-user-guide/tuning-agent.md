@@ -389,7 +389,9 @@ agent:
 | `target_cluster.power_cap_w` | `null` | Per-GPU board power limit the customer runs at (W). Enables power projection on every trial. See [Power projection](./power-projection.md#tuning-agent-under-a-power-cap). |
 | `target_cluster.power_cap_mode` | `instantaneous` | `instantaneous` caps every phase; `average` caps only the iteration average. |
 | `target_cluster.power_config` | `null` | Optional `--power-config` YAML (fitted profile, infrastructure, capacity budget). |
-| `optimization.objective` | `tokens_per_s_per_gpu` (`capped_tokens_per_s_per_gpu` with a power cap) | The scalar optimized by the search. `energy_per_token_j`, `avg_power_w`, `iteration_ms`, `capped_iteration_ms` and `memory_per_gpu_gb` are minimized; everything else is maximized. |
+| `target_cluster.power_cap_candidates_w` | `[]` | Per-GPU caps the agent may choose between (at most `power_cap_w`). Each efficiency objective keeps its best cap per trial. See [Perf, perf/W and perf/W/$](./power-projection.md#perf-perfw-and-perfw). |
+| `cost` | `{}` | GPU-hour cost for the $ objectives: `gpu_hour_usd` or `gpu_capex_usd` (+ `amortization_years`, `utilization`, `capex_overhead`), `electricity_usd_per_kwh`, `pue`. |
+| `optimization.objective` | `tokens_per_s_per_gpu` (`capped_tokens_per_s_per_gpu` with a power cap) | The scalar optimized by the search. `energy_per_token_j`, `avg_power_w`, `iteration_ms`, `capped_iteration_ms` and `memory_per_gpu_gb` are minimized; everything else is maximized. Aliases: `perf`, `perf_per_watt`, `perf_per_dollar`, `perf_per_watt_per_dollar`. |
 | `optimization.power_policy` | `throttle` | `throttle` ranks configs by the throughput left after the cap lowers the clock; `reject` also drops configs whose hottest phase exceeds `power_cap_w`. |
 | `optimization.memory_safety_margin` | `0.10` | Feasibility cap: `projected_mem ≤ HBM × (1 − margin)`. |
 | `optimization.hbm_capacity_gb` | `192.0` | Per-GPU HBM capacity used for the cap. |
