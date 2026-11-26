@@ -1045,6 +1045,13 @@ def _apply_power_policy(result: EvalResult, agent_cfg: AgentConfig) -> EvalResul
     return _apply_efficiency(result, agent_cfg)
 
 
+def _best_row(rows: list[dict], metric: str, rel_tol: float = 1e-4) -> dict:
+    """Highest *metric*; among caps within *rel_tol* of it, the one drawing the least power."""
+    top = max(r[metric] for r in rows)
+    near = [r for r in rows if r[metric] >= top - abs(top) * rel_tol]
+    return min(near, key=lambda r: r["avg_power_w"])
+
+
 def _apply_efficiency(result: EvalResult, agent_cfg: AgentConfig) -> EvalResult:
     """Perf, perf/W and perf/$ objectives, each at the candidate cap that maximizes it.
 
@@ -1056,8 +1063,9 @@ def _apply_efficiency(result: EvalResult, agent_cfg: AgentConfig) -> EvalResult:
     tc = agent_cfg.target_cluster
     cost = CostModel.from_dict(getattr(tc, "cost", None))
     rows = []
-    if result.capped_tokens_per_s_per_gpu is not None and result.avg_power_w:
-        own_cap = result.power_cap_w or getattr(tc, "power_cap_w", None)
+    own_cap = result.power_cap_w or getattr(tc, "power_cap_w", None)
+    swept = {r.get("cap_w") for r in result.cap_sweep}
+    if result.capped_tokens_per_s_per_gpu is not None and result.avg_power_w and own_cap not in swept:
         rows.append(
             {
                 "cap_w": own_cap,
@@ -1081,7 +1089,7 @@ def _apply_efficiency(result: EvalResult, agent_cfg: AgentConfig) -> EvalResult:
         scored = [r for r in rows if r.get(metric) is not None]
         if not scored:
             continue
-        best = max(scored, key=lambda r: r[metric])
+        best = _best_row(scored, metric)
         setattr(result, objective, best[metric])
         result.power_cap_choice_w[objective] = best["cap_w"]
     chosen = result.power_cap_choice_w.get(agent_cfg.optimization.objective)

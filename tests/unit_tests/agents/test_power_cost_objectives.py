@@ -153,6 +153,19 @@ def test_each_objective_picks_its_own_cap(capsys):
     assert r.tokens_per_dollar and r.perf_per_watt_per_dollar and r.gpu_hour_usd
 
 
+def test_ties_go_to_the_cap_drawing_less_power():
+    from primus.agents.tuning_agent.evaluator import _best_row
+
+    rows = [
+        {"cap_w": 1000.0, "tps": 100.0, "avg_power_w": 980.0},
+        {"cap_w": 900.0, "tps": 100.004, "avg_power_w": 890.0},
+        {"cap_w": 800.0, "tps": 90.0, "avg_power_w": 800.0},
+    ]
+    assert _best_row(rows, "tps")["cap_w"] == 900.0
+    rows[1]["tps"] = 99.0
+    assert _best_row(rows, "tps")["cap_w"] == 1000.0
+
+
 def test_best_by_objective_and_config_aliases(tmp_path, capsys):
     out, _ = _sweep_stdout(capsys)
     h = History(path=tmp_path / "trials.jsonl")
