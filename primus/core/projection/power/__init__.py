@@ -13,8 +13,11 @@ Entry points:
   measured telemetry.
 * :func:`measure_window` -- validated GPU power and energy over a load window.
 * :func:`capacity_plan` -- cluster throughput under a facility power budget.
+* :class:`CostModel` / :func:`cap_sweep` -- cost per GPU-hour, tokens/$ and
+  perf/W/$ across candidate power caps.
 """
 
+from primus.core.projection.power.cost import CostModel, cap_sweep
 from primus.core.projection.power.footprint import (
     IterationBreakdown,
     OpRecorder,
@@ -60,6 +63,7 @@ from primus.core.projection.power.window import (
 )
 
 __all__ = [
+    "CostModel",
     "GPUPowerProfile",
     "InfraConfig",
     "IterationBreakdown",
@@ -75,6 +79,7 @@ __all__ = [
     "WorkloadFootprint",
     "available_power_models",
     "build_iteration_phases",
+    "cap_sweep",
     "capacity_plan",
     "cluster_power",
     "fit_power_profile",

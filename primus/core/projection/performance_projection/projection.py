@@ -3849,6 +3849,7 @@ def _power_projection_enabled(args) -> bool:
         getattr(args, "power_report", False)
         or getattr(args, "power_config", None)
         or getattr(args, "power_cap_w", None)
+        or getattr(args, "power_cap_sweep_w", None)
         or os.getenv(POWER_CAP_ENV)
     )
 
@@ -3922,6 +3923,7 @@ def _run_power_projection(
         cap_mode=getattr(args, "power_cap_mode", None),
         hardware_config=hardware_config_dict,
         base_clock_mhz=_projected_base_clock_mhz(args, profiling_results),
+        cap_sweep_w=getattr(args, "power_cap_sweep_w", None),
     )
     return report
 

@@ -58,6 +58,7 @@ class EvalResult:
     # power config).  ``capped_tokens_per_s_per_gpu`` is the throughput after
     # the cap lowers the clock; ``uncapped_peak_power_w`` is the hottest
     # phase's draw before capping.
+    power_cap_w: float | None = None
     avg_power_w: float | None = None
     uncapped_avg_power_w: float | None = None
     uncapped_peak_power_w: float | None = None
@@ -68,6 +69,13 @@ class EvalResult:
     tokens_per_joule_per_gpu: float | None = None
     facility_power_kw: float | None = None
     power_feasible: bool | None = None
+    # Cost objectives (target_cluster cost:) and, with power_cap_candidates_w,
+    # the cap each efficiency objective picked plus the per-cap rows.
+    gpu_hour_usd: float | None = None
+    tokens_per_dollar: float | None = None
+    perf_per_watt_per_dollar: float | None = None
+    power_cap_choice_w: dict = field(default_factory=dict)
+    cap_sweep: list = field(default_factory=list)
     source: str = "memory_only"
     stdout_tail: str = ""
     returncode: int = 0
@@ -337,6 +345,11 @@ _RE_ENERGY_TOKEN = re.compile(rf"Energy/Token \(GPU\):\s*{_FLOAT}\s*J", re.IGNOR
 _RE_TOKENS_PER_J = re.compile(rf"Tokens/J/GPU:\s*{_FLOAT}", re.IGNORECASE)
 _RE_FACILITY_KW = re.compile(rf"Facility Power:\s*{_FLOAT}\s*kW", re.IGNORECASE)
 _RE_POWER_FEASIBLE = re.compile(r"Power Feasible:\s*(yes|no)", re.IGNORECASE)
+_RE_POWER_CAP = re.compile(rf"Power Cap/GPU:\s*{_FLOAT}\s*W", re.IGNORECASE)
+_RE_CAP_SWEEP = re.compile(
+    rf"Cap Sweep: cap {_FLOAT} W \| tok/s/GPU {_FLOAT} \| avg {_FLOAT} W(?P<rest>[^\n]*)",
+    re.IGNORECASE,
+)
 
 
 def _to_float(s: str) -> float | None:
@@ -397,6 +410,19 @@ def _parse_metrics(stdout: str) -> dict:
         out["facility_power_kw"] = _to_float(m.group(1))
     if m := _RE_POWER_FEASIBLE.search(stdout):
         out["power_feasible"] = m.group(1).lower() == "yes"
+    if m := _RE_POWER_CAP.search(stdout):
+        out["power_cap_w"] = _to_float(m.group(1))
+    sweep = [
+        {
+            "cap_w": _to_float(m.group(1)),
+            "tokens_per_s_per_gpu": _to_float(m.group(2)),
+            "avg_power_w": _to_float(m.group(3)),
+            "feasible": "infeasible" not in m.group("rest"),
+        }
+        for m in _RE_CAP_SWEEP.finditer(stdout)
+    ]
+    if sweep:
+        out["cap_sweep"] = sweep
     return out
 
 
@@ -503,11 +529,23 @@ def _build_perf_cmd(
             cmd += ["--power-cap-w", str(tc.power_cap_w)]
         if getattr(tc, "power_cap_mode", None):
             cmd += ["--power-cap-mode", tc.power_cap_mode]
+        caps = _candidate_caps(tc)
+        if caps:
+            cmd += ["--power-cap-sweep-w", *[f"{c:g}" for c in caps]]
     return cmd
 
 
 def _power_enabled(target_cluster: Any) -> bool:
-    return bool(getattr(target_cluster, "power_cap_w", None) or getattr(target_cluster, "power_config", None))
+    return bool(getattr(target_cluster, "power_enabled", False)) or bool(
+        getattr(target_cluster, "power_cap_w", None) or getattr(target_cluster, "power_config", None)
+    )
+
+
+def _candidate_caps(tc: Any) -> list[float]:
+    """Candidate caps the agent may pick, never above the cluster's own cap."""
+    caps = [float(c) for c in getattr(tc, "power_cap_candidates_w", None) or []]
+    limit = getattr(tc, "power_cap_w", None)
+    return sorted({c for c in caps if not limit or c <= float(limit)})
 
 
 def _build_memory_cmd(
@@ -1003,6 +1041,52 @@ def _apply_power_policy(result: EvalResult, agent_cfg: AgentConfig) -> EvalResul
             f"peak phase power {result.uncapped_peak_power_w:.0f} W > cap {tc.power_cap_w:.0f} W "
             f"(power_policy=reject)"
         )
+        return result
+    return _apply_efficiency(result, agent_cfg)
+
+
+def _apply_efficiency(result: EvalResult, agent_cfg: AgentConfig) -> EvalResult:
+    """Perf, perf/W and perf/$ objectives, each at the candidate cap that maximizes it.
+
+    The rows are the cluster's own cap plus every feasible ``Cap Sweep`` cap;
+    ``power_cap_choice_w`` records which cap each objective chose.
+    """
+    from primus.core.projection.power.cost import CostModel
+
+    tc = agent_cfg.target_cluster
+    cost = CostModel.from_dict(getattr(tc, "cost", None))
+    rows = []
+    if result.capped_tokens_per_s_per_gpu is not None and result.avg_power_w:
+        own_cap = result.power_cap_w or getattr(tc, "power_cap_w", None)
+        rows.append(
+            {
+                "cap_w": own_cap,
+                "tokens_per_s_per_gpu": result.capped_tokens_per_s_per_gpu,
+                "avg_power_w": result.avg_power_w,
+                "feasible": result.power_feasible is not False,
+            }
+        )
+    rows += [r for r in result.cap_sweep if r.get("feasible") and r.get("avg_power_w")]
+    rows = [{**r, **cost.metrics(r["tokens_per_s_per_gpu"], r["avg_power_w"])} for r in rows]
+    if not rows:
+        return result
+    result.cap_sweep = rows
+    pick = {
+        "capped_tokens_per_s_per_gpu": "tokens_per_s_per_gpu",
+        "tokens_per_joule_per_gpu": "tokens_per_joule",
+        "tokens_per_dollar": "tokens_per_dollar",
+        "perf_per_watt_per_dollar": "perf_per_watt_per_dollar",
+    }
+    for objective, metric in pick.items():
+        scored = [r for r in rows if r.get(metric) is not None]
+        if not scored:
+            continue
+        best = max(scored, key=lambda r: r[metric])
+        setattr(result, objective, best[metric])
+        result.power_cap_choice_w[objective] = best["cap_w"]
+    chosen = result.power_cap_choice_w.get(agent_cfg.optimization.objective)
+    at = next((r for r in rows if r["cap_w"] == chosen), rows[0])
+    result.gpu_hour_usd = at.get("gpu_hour_usd")
     return result
 
 

@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .config import EFFICIENCY_OBJECTIVES
 from .evaluator import EvalResult
 
 # Objectives where lower is better; every other numeric EvalResult field is maximized.
@@ -124,6 +125,28 @@ class History:
                 f"#{t.idx:03d} [{t.source:9s}] {tag:40s} tps={tps_s:>10s}{power_s} mem={mem_s:>8s} | {cfg_s}"
             )
         return "\n".join(lines) if lines else "(no trials yet)"
+
+
+def best_by_objective(history: History, objectives=EFFICIENCY_OBJECTIVES) -> dict[str, dict]:
+    """Best legal trial and the cap it chose, for each of perf, perf/W, perf/$ and perf/W/$."""
+    out: dict[str, dict] = {}
+    for objective in objectives:
+        rec = history.best(objective)
+        if rec is None:
+            continue
+        cfg = rec.config
+        out[objective] = {
+            "value": rec.result.get(objective),
+            "cap_w": (rec.result.get("power_cap_choice_w") or {}).get(objective),
+            "trial": rec.idx,
+            "signature": (
+                f"TP={cfg.get('tp')} PP={cfg.get('pp')} EP={cfg.get('ep')} CP={cfg.get('cp')} "
+                f"MBS={cfg.get('mbs')} VPP={cfg.get('vpp')} recompute={cfg.get('recompute_granularity')}"
+            ),
+            "config": cfg,
+            "tokens_per_s_per_gpu": rec.result.get("tokens_per_s_per_gpu"),
+        }
+    return out
 
 
 def _sig(config: dict) -> str:

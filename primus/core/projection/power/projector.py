@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from primus.core.projection.power.cost import CostModel, cap_sweep, format_sweep_row
 from primus.core.projection.power.footprint import (
     IterationBreakdown,
     WorkloadFootprint,
@@ -48,6 +49,8 @@ class PowerConfig:
     footprint_overrides: Dict[str, Any] = field(default_factory=dict)
     infrastructure: Dict[str, Any] = field(default_factory=dict)
     capacity: Dict[str, Any] = field(default_factory=dict)
+    cost: Dict[str, Any] = field(default_factory=dict)
+    cap_sweep_w: List[float] = field(default_factory=list)
 
     @classmethod
     def from_yaml(cls, path: Optional[str]) -> "PowerConfig":
@@ -74,6 +77,8 @@ class PowerConfig:
             footprint_overrides=dict(power.get("footprint", {}) or {}),
             infrastructure=dict(doc.get("infrastructure", {}) or {}),
             capacity=dict(doc.get("capacity", {}) or {}),
+            cost=dict(doc.get("cost", {}) or {}),
+            cap_sweep_w=[float(c) for c in power.get("cap_sweep_w", []) or []],
         )
         if doc.get("gpu_power_profiles"):
             # A fitted profile file passed directly as --power-config.
@@ -95,6 +100,8 @@ class PowerReport:
     gpus_per_node: int
     infra: InfraConfig
     capacity: List[Dict[str, Any]] = field(default_factory=list)
+    cost: CostModel = field(default_factory=CostModel)
+    cap_sweep: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def capped_tokens_per_s_per_gpu(self) -> float:
@@ -130,6 +137,9 @@ class PowerReport:
             "tokens_per_joule_per_gpu": self.tokens_per_joule_per_gpu,
             "cluster": cp.as_dict(),
             "capacity": self.capacity,
+            "cost": self.cost.as_dict() if self.cost.configured else None,
+            "efficiency": self.cost.metrics(self.capped_tokens_per_s_per_gpu, self.solution.avg_power_w),
+            "cap_sweep": self.cap_sweep,
         }
 
     def print(self) -> None:
@@ -165,6 +175,12 @@ class PowerReport:
         print(f"   Power-Capped Throughput: {self.capped_tokens_per_s_per_gpu:,.0f} tokens/s per GPU")
         print(f"   Energy/Token (GPU): {self.energy_per_token_j:.4f} J")
         print(f"   Tokens/J/GPU: {self.tokens_per_joule_per_gpu:.3f}")
+        if self.cost.configured:
+            eff = self.cost.metrics(self.capped_tokens_per_s_per_gpu, s.avg_power_w)
+            print(
+                f"   Cost/GPU-hour: ${eff['gpu_hour_usd']:.4f} (energy {eff['energy_share'] * 100:.1f}%) | "
+                f"Tokens/$: {eff['tokens_per_dollar']:,.0f} | Perf/W/$: {eff['perf_per_watt_per_dollar']:.5f}"
+            )
         print(
             f"   Node Power: {cp.node['node_w'] / 1000:.2f} kW | Cluster IT Power: {cp.it_w / 1000:.1f} kW "
             f"({cp.num_nodes} nodes, {cp.switches} switches) | Facility Power: {cp.facility_w / 1000:.1f} kW "
@@ -191,6 +207,10 @@ class PowerReport:
             print(
                 f"   Best cap under budget: {best['gpu_cap_w']:.0f} W/GPU -> {best['cluster_tokens_per_s']:,.0f} tokens/s"
             )
+        if self.cap_sweep:
+            print("   Power cap sweep (per GPU):")
+            for row in self.cap_sweep:
+                print(format_sweep_row(row, prefix="     "))
         print("=" * 100)
 
 
@@ -218,6 +238,7 @@ def project_power(
     cap_mode: Optional[str] = None,
     hardware_config: Optional[Dict[str, Any]] = None,
     base_clock_mhz: Optional[float] = None,
+    cap_sweep_w: Optional[List[float]] = None,
 ) -> Optional[PowerReport]:
     """Per-GPU power for one projected iteration, rolled up to the cluster.
 
@@ -260,7 +281,19 @@ def project_power(
         num_nodes=num_nodes,
         gpus_per_node=gpus_per_node,
         infra=infra,
+        cost=CostModel.from_dict(config.cost, pue=infra.pue),
     )
+
+    sweep_caps = list(cap_sweep_w or config.cap_sweep_w or [])
+    if sweep_caps:
+
+        def at_sweep_cap(c: float) -> Dict[str, Any]:
+            sol = model.solve(phases, cap_w=c, cap_mode=mode, base_clock_fraction=s0)
+            t = sol.iteration_ms
+            tps = tokens_per_iteration * 1000.0 / t / num_gpus if t > 0 and num_gpus else 0.0
+            return {"tokens_per_s_per_gpu": tps, "avg_power_w": sol.avg_power_w, "feasible": sol.feasible}
+
+        report.cap_sweep = cap_sweep(sweep_caps, at_sweep_cap, report.cost)
 
     cap_cfg = config.capacity
     budget_kw = cap_cfg.get("facility_power_kw") or cap_cfg.get("it_power_kw")

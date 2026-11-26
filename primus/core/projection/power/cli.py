@@ -57,6 +57,17 @@ def add_power_projection_args(parser) -> None:
             "iteration; 'average' caps only the iteration-average power.\n"
         ),
     )
+    parser.add_argument(
+        "--power-cap-sweep-w",
+        type=float,
+        nargs="+",
+        default=None,
+        help=(
+            "Also solve the power model at each of these per-GPU caps (W) and print one\n"
+            "'Cap Sweep' line per cap: tokens/s, average power, tokens/J and, with a cost:\n"
+            "section in --power-config, cost per GPU-hour, tokens/$ and perf/W/$.\n"
+        ),
+    )
 
 
 def add_power_fit_args(parser) -> None:

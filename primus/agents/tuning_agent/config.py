@@ -88,10 +88,15 @@ class TargetCluster:
     power_cap_w: float | None = None
     power_config: str | None = None  # path to a projection --power-config yaml
     power_cap_mode: str | None = None  # "instantaneous" (default) | "average"
+    # Per-GPU caps the agent may choose between (the cap becomes a tuned knob:
+    # each efficiency objective keeps the cap that scores best for a config).
+    power_cap_candidates_w: list[float] = field(default_factory=list)
+    # GPU-hour cost for the $ objectives (see primus.core.projection.power.cost).
+    cost: dict[str, Any] = field(default_factory=dict)
 
     @property
     def power_enabled(self) -> bool:
-        return bool(self.power_cap_w or self.power_config)
+        return bool(self.power_cap_w or self.power_config or self.power_cap_candidates_w or self.cost)
 
 
 @dataclass
@@ -156,6 +161,38 @@ class AgentConfig:
     extra_prompt: str = ""
 
 
+OBJECTIVE_ALIASES = {
+    "perf": "capped_tokens_per_s_per_gpu",
+    "perf_per_watt": "tokens_per_joule_per_gpu",
+    "tokens_per_watt": "tokens_per_joule_per_gpu",
+    "perf_per_dollar": "tokens_per_dollar",
+    "perf_per_watt_per_dollar": "perf_per_watt_per_dollar",
+}
+EFFICIENCY_OBJECTIVES = (
+    "capped_tokens_per_s_per_gpu",
+    "tokens_per_joule_per_gpu",
+    "tokens_per_dollar",
+    "perf_per_watt_per_dollar",
+)
+COST_OBJECTIVES = ("tokens_per_dollar", "perf_per_watt_per_dollar")
+
+
+def resolve_objective(objective: str | None, target_cluster: TargetCluster) -> str:
+    """Map a YAML objective (or an alias such as ``perf_per_watt``) to an EvalResult field."""
+    if not objective:
+        # Under a power cap the uncapped throughput is not what the cluster
+        # will deliver; rank by the power-capped throughput instead.
+        return "capped_tokens_per_s_per_gpu" if target_cluster.power_enabled else "tokens_per_s_per_gpu"
+    obj = OBJECTIVE_ALIASES.get(str(objective).strip(), str(objective).strip())
+    if obj == "capped_tokens_per_s_per_gpu" and not target_cluster.power_enabled:
+        return "tokens_per_s_per_gpu"
+    if obj in COST_OBJECTIVES and not (
+        target_cluster.cost.get("gpu_hour_usd") or target_cluster.cost.get("gpu_capex_usd")
+    ):
+        raise ValueError(f"objective '{objective}' needs cost.gpu_hour_usd or cost.gpu_capex_usd")
+    return obj
+
+
 def power_prompt_dict(agent_cfg: AgentConfig) -> dict[str, Any]:
     """Power-constraint fields for the cluster blob the LLM sees (empty when unset)."""
     tc = agent_cfg.target_cluster
@@ -166,11 +203,14 @@ def power_prompt_dict(agent_cfg: AgentConfig) -> dict[str, Any]:
         "power_cap_mode": tc.power_cap_mode or "instantaneous",
         "power_policy": agent_cfg.optimization.power_policy,
         "objective": agent_cfg.optimization.objective,
+        "power_cap_candidates_w": tc.power_cap_candidates_w or None,
+        "cost": tc.cost or None,
         "power_note": (
             "GPUs lower their clock to stay under the cap, so configs that keep the matrix "
             "units busiest draw the most power and lose the most throughput. Rank by "
-            "capped_tokens_per_s_per_gpu; prefer configs with fewer exposed bubbles and "
-            "communication only when the capped number says so."
+            f"{agent_cfg.optimization.objective}; prefer configs with fewer exposed bubbles and "
+            "communication only when that number says so. With power_cap_candidates_w each "
+            "trial reports the cap that scores best per objective (power_cap_choice_w)."
         ),
     }
 
@@ -209,6 +249,8 @@ def load_config(target_cluster_yaml: Path, workload_yaml: Path, out_dir: Path | 
         power_cap_w=float(tc_raw["power_cap_w"]) if tc_raw.get("power_cap_w") else None,
         power_config=tc_raw.get("power_config"),
         power_cap_mode=tc_raw.get("power_cap_mode"),
+        power_cap_candidates_w=[float(c) for c in tc_raw.get("power_cap_candidates_w") or []],
+        cost=dict(raw.get("cost") or tc_raw.get("cost") or {}),
     )
 
     benchmark_host = BenchmarkHost(
@@ -218,11 +260,7 @@ def load_config(target_cluster_yaml: Path, workload_yaml: Path, out_dir: Path | 
     )
 
     budget_raw = (opt_raw.get("budget") or {}) if isinstance(opt_raw, dict) else {}
-    objective = opt_raw.get("objective")
-    if not objective:
-        # Under a power cap the uncapped throughput is not what the cluster
-        # will deliver; rank by the power-capped throughput instead.
-        objective = "capped_tokens_per_s_per_gpu" if target_cluster.power_enabled else "tokens_per_s_per_gpu"
+    objective = resolve_objective(opt_raw.get("objective"), target_cluster)
     power_policy = str(opt_raw.get("power_policy", "throttle"))
     if power_policy not in ("throttle", "reject"):
         raise ValueError(f"optimization.power_policy must be 'throttle' or 'reject', got '{power_policy}'")

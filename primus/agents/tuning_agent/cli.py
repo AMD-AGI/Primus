@@ -35,7 +35,7 @@ from pathlib import Path
 
 from .config import load_config
 from .evaluator import Evaluator
-from .history import History
+from .history import History, best_by_objective
 from .legality import derive_legality
 from .plan import build_seed_plan
 from .plotting import plot_history
@@ -287,6 +287,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"  → energy/token  = {best.result.get('energy_per_token_j')} J")
 
+    by_objective = best_by_objective(history)
+    if by_objective:
+        print("\n=== BEST PER OBJECTIVE ===")
+        for objective, rec in by_objective.items():
+            print(
+                f"  {objective:<28s} = {rec['value']:.6g} at cap {rec['cap_w']} W  trial #{rec['trial']} {rec['signature']}"
+            )
+
     print("\n=== EXPORTS for primus-cli ===")
     print(f"  export PRIMUS_TP={cfg.get('tp')}")
     print(f"  export PRIMUS_PP={cfg.get('pp')}")
@@ -300,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "best": best.as_dict(),
+                    "best_by_objective": by_objective,
                     "trials_total": len(history.trials),
                     **({"op_bringup": op_bringup.summary()} if op_bringup else {}),
                 },
