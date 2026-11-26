@@ -22,7 +22,7 @@ MaxText MoE patches (ROCm/maxtext release/v26.10).
   ``primus.backends.maxtext.kernels.turbo_grouped_gemm``.
 - ``maxtext.moe.turbo_deepep``: Primus-Turbo DeepEP dispatch/combine
   (``use_turbo_deepep_dispatch``) in place of the ``ragged_all_to_all`` exchange of
-  expert parallelism in ``RoutedMoE.sparse_matmul`` (single-node, in-process DeepEP).
+  expert parallelism in ``RoutedMoE.sparse_matmul`` (single node, one GPU per process).
   Ports the idea of ROCm/maxtext 1c5729088 (feature/primus-turbo-gmm-deepep-integration)
   to the current ``route()`` / ``_moe_body()`` structure; the implementation lives in
   ``primus.backends.maxtext.kernels.turbo_deepep``.

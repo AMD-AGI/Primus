@@ -71,8 +71,9 @@ def _new_fields(Field):
             Field(
                 False,
                 description="Use Primus-Turbo DeepEP for the expert-parallel MoE dispatch/combine instead of "
-                "ragged_all_to_all. Requires sparse_matmul=True, bfloat16, and ici_expert_parallelism equal to the "
-                "local device count (in-process DeepEP, one rank per local GPU). The grouped-GEMM buffer is "
+                "ragged_all_to_all. Requires sparse_matmul=True, bfloat16, one node with one GPU per process "
+                "(primus-cli launches MaxText with torchrun when this is on) and ici_expert_parallelism equal to the "
+                "number of processes. The grouped-GEMM buffer is "
                 "ragged_buffer_factor x the balanced size (<= 0: worst case, never drops); pairs over it are "
                 "dropped before the dispatch (moe_dropless_fallback='step' replays such steps dropless).",
             ),
@@ -154,11 +155,15 @@ def _validate_turbo_deepep(config, DType, DecoderBlockType):
         raise ValueError(f"{prefix} supports moe_dropless_fallback None or 'step', not 'layer'.")
     import jax
 
-    local = jax.local_device_count()
-    if config.ici_expert_parallelism != local:
+    if jax.local_device_count() != 1:
         raise ValueError(
-            f"{prefix} requires ici_expert_parallelism == jax.local_device_count() ({local}): Primus-Turbo DeepEP "
-            f"runs in-process with one rank per local GPU. Got ici_expert_parallelism={config.ici_expert_parallelism}."
+            f"{prefix} needs one GPU per process ({jax.local_device_count()} visible): primus-cli launches MaxText "
+            "with torchrun when DeepEP is on (Primus-Turbo's in-process DeepEP mode is not supported)."
+        )
+    if not 1 < config.ici_expert_parallelism <= 8 or config.ici_expert_parallelism != jax.process_count():
+        raise ValueError(
+            f"{prefix} supports one node: ici_expert_parallelism == number of processes (2..8), got "
+            f"ici_expert_parallelism={config.ici_expert_parallelism}, {jax.process_count()} processes."
         )
     if config.num_experts % config.ici_expert_parallelism != 0:
         raise ValueError(f"{prefix} requires num_experts divisible by ici_expert_parallelism.")
@@ -171,6 +176,8 @@ def _validate_turbo_deepep(config, DType, DecoderBlockType):
             raise ValueError("turbo_deepep_fp8_dispatch requires primus_turbo.jax.lax.moe.moe_dispatch_fp8.")
         if config.emb_dim % 128:
             raise ValueError(f"turbo_deepep_fp8_dispatch requires emb_dim % 128 == 0, got {config.emb_dim}.")
+    # DeepEP's setup exchanges IPC handles between the processes, so it must run eagerly, before tracing
+    turbo_deepep.setup(config.emb_dim, config.turbo_deepep_num_cu)
     return config
 
 

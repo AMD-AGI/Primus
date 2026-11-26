@@ -23,26 +23,23 @@ pairs per rank (``ragged_buffer_factor <= 0``: the worst case, never drops). A r
 more pairs drops the excess and raises ``has_overflow``, which ``moe_dropless_fallback: step``
 uses to replay the step with the worst-case buffer, so training stays dropless.
 
-Primus-Turbo runs DeepEP in-process here (one process drives all local GPUs), which requires the
-expert axis to span exactly the local devices, in device order.
+DeepEP runs with one GPU per process (Primus-Turbo PER_PROCESS mode; ``primus-cli`` launches MaxText with
+torchrun when DeepEP is on), on one node: the expert axis spans all processes. RCCL collectives running
+concurrently with the DeepEP kernels intermittently corrupt the received tokens, so the MaxText adapter makes
+XLA's collectives synchronous (on the compute stream) when DeepEP is on.
 """
 
-import functools
 import math
 from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax import struct
 
 # set by the maxtext.moe.turbo_deepep patch once RoutedMoE.sparse_matmul routes through this module
 PATCHED = False
 
 _state = {"setup": False, "logged": False}
-
-# Largest (batch x sequence x min(top_k, EP)) per GPU at which in-process DeepEP training was validated exact (MI355X).
-MAX_VALIDATED_RECV_TOKENS = 262144
 
 
 def _log(msg):
@@ -51,47 +48,17 @@ def _log(msg):
     max_logging.log(msg)
 
 
-def check_mesh(mesh, axis_name):
-    """DeepEP (in-process) ranks are the local device ordinals: the expert axis must be the local devices in order."""
-    if isinstance(axis_name, (tuple, list)):
-        if len(axis_name) != 1:
-            raise ValueError(f"use_turbo_deepep_dispatch supports one expert mesh axis, got {axis_name}.")
-        axis_name = axis_name[0]
-    n_local = jax.local_device_count()
-    if mesh.shape[axis_name] != n_local:
-        raise ValueError(
-            f"use_turbo_deepep_dispatch needs the '{axis_name}' mesh axis ({mesh.shape[axis_name]}) to span the "
-            f"{n_local} local devices: Primus-Turbo DeepEP runs in-process with one rank per local GPU."
-        )
-    devices = mesh.devices
-    axis = mesh.axis_names.index(axis_name)
-    rows = np.moveaxis(np.arange(devices.size).reshape(devices.shape), axis, -1).reshape(-1, n_local)
-    flat = devices.reshape(-1)
-    for row in rows.tolist():
-        group = [flat[i] for i in row]
-        if group[0].process_index != jax.process_index():
-            continue
-        ordinals = [d.local_hardware_id if d.local_hardware_id is not None else d.id for d in group]
-        if ordinals != sorted(ordinals) or len(set(d.process_index for d in group)) != 1:
-            raise ValueError(
-                "use_turbo_deepep_dispatch: the expert mesh axis must hold this process's devices in device order "
-                f"(DeepEP rank = GPU ordinal), got ordinals {ordinals}."
-            )
-
-
-def ensure_setup(mesh, axis_name, emb_dim, num_cu):
-    """One-time per-process Primus-Turbo DeepEP bootstrap (before the first dispatch is traced)."""
+def setup(emb_dim, num_cu):
+    """Bootstrap DeepEP once per process, before any tracing: its setup exchanges IPC handles between processes."""
     if _state["setup"]:
         return
-    from primus_turbo.jax.lax.moe import setup
+    from primus_turbo.jax.lax.moe import setup as turbo_setup
 
-    check_mesh(mesh, axis_name)
-    kwargs = {"hidden_bytes": emb_dim * 2, "num_sms": num_cu}
-    if jax.process_count() > 1:
-        kwargs.update(mesh=mesh, ep_axis_name=axis_name if isinstance(axis_name, str) else axis_name[0])
-    setup(**kwargs)
+    turbo_setup(hidden_bytes=emb_dim * 2, num_sms=num_cu)
     _state["setup"] = True
-    _log(f"Primus-Turbo DeepEP initialized (in-process, {jax.local_device_count()} ranks, num_cu={num_cu})")
+    _log(
+        f"Primus-Turbo DeepEP initialized (one GPU per process, {jax.process_count()} ranks, num_cu={num_cu})"
+    )
 
 
 @struct.dataclass
@@ -110,36 +77,6 @@ class DeepEPRouteMetadata:
     slot_row: jax.Array
     # [num_recv_rows, top_k] routing weights of the received (token, slot) pairs
     slot_weights: jax.Array
-
-
-def _ep_barrier(x, axis_name):
-    """x, released only after every GPU of the expert axis has produced its x (scalar psum + optimization barrier)."""
-    token = jax.lax.psum(x.reshape(-1)[0].astype(jnp.float32) * 0, axis_name)
-    x, _ = jax.lax.optimization_barrier((x, token))
-    return x
-
-
-@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
-def ep_sync(x, axis_name):
-    """Cross-GPU barrier on x in the forward pass and on its cotangent in the backward pass.
-
-    Primus-Turbo's in-process DeepEP intermittently leaves received rows unwritten when the GPUs reach consecutive
-    dispatch/combine calls far apart, as they do in training (seen from ~250k received tokens per GPU and call:
-    garbage rows, NaN after one or two steps). Bracketing every call with this barrier avoids it at no measurable
-    cost; isolated dispatch/combine loops never showed the problem.
-    """
-    return _ep_barrier(x, axis_name)
-
-
-def _ep_sync_fwd(x, axis_name):
-    return _ep_barrier(x, axis_name), None
-
-
-def _ep_sync_bwd(axis_name, _, g):
-    return (_ep_barrier(g, axis_name),)
-
-
-ep_sync.defvjp(_ep_sync_fwd, _ep_sync_bwd)
 
 
 def _take_rows(a, idx):
@@ -262,7 +199,10 @@ def route(
     local_experts = num_experts // num_ep
     expert_shard_id = jax.lax.axis_index(moe._expert_parallelism_name)
 
-    ensure_setup(moe.mesh, moe._expert_parallelism_name, emb_dim, config.turbo_deepep_num_cu)
+    if not _state["setup"]:
+        raise RuntimeError(
+            "use_turbo_deepep_dispatch: DeepEP was not set up (done by the config validation)."
+        )
 
     weights, selected_experts = moe.get_topk(
         logits, pre_bias_logits, rngs, input_ids, forced_routed_experts, per_expert_scale=per_expert_scale
@@ -292,11 +232,9 @@ def route(
 
     # fp8 dispatch: tokens travel as e4m3 with 1x128-block scales and arrive dequantized; gradients stay bf16
     dispatch = turbo_moe.moe_dispatch_fp8 if config.turbo_deepep_fp8_dispatch else turbo_moe.moe_dispatch
-    axis = moe._expert_parallelism_name
     recv_x, recv_idx, recv_weights, handle = dispatch(
-        ep_sync(x_2d, axis), topk_idx=topk_idx, topk_weights=topk_weights, num_experts=num_experts
+        x_2d, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=num_experts
     )
-    recv_x = ep_sync(recv_x, axis)
     # rank_prefix_matrix[-1, r]: tokens rank r received; rows past it are unwritten
     num_recv = handle[0][num_ep - 1, expert_shard_id]
     num_recv_rows = recv_x.shape[0]
@@ -328,13 +266,6 @@ def route(
 
     if not _state["logged"]:
         _state["logged"] = True
-        if num_tokens * min(top_k, num_ep) > MAX_VALIDATED_RECV_TOKENS:
-            _log(
-                f"WARNING: up to {num_tokens * min(top_k, num_ep)} tokens per GPU per DeepEP call (batch x sequence x "
-                f"min(top_k, EP)). In-process DeepEP intermittently corrupted received tokens in training above "
-                f"~250k (NaN or silently wrong loss); it was exact up to {MAX_VALIDATED_RECV_TOKENS}. Lower "
-                f"per_device_batch_size."
-            )
         _log(
             f"Using Primus-Turbo DeepEP dispatch/combine (EP={num_ep}, local experts={local_experts}, "
             f"receive rows={num_recv_rows}, grouped-GEMM rows={rows}, force_dropless={force_dropless})"
@@ -395,6 +326,5 @@ def combine(moe, expert_output, routing, metadata, batch_size, sequence_length):
         metadata.src_row,
         routing.sorted_selected_experts,
     )
-    axis = moe._expert_parallelism_name
-    combined = ep_sync(moe_combine(ep_sync(per_token, axis), metadata.handle), axis)
+    combined = moe_combine(per_token, metadata.handle)
     return combined.reshape(batch_size, sequence_length, -1).astype(moe.dtype)

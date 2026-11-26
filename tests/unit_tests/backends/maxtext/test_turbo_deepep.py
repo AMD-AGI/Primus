@@ -7,10 +7,9 @@
 """Tests for the Primus-Turbo DeepEP helpers used by MaxText MoE expert parallelism.
 
 The fan-out/fan-in VJPs and the sender-side capacity run on any JAX backend (CPU included). The DeepEP
-round trip needs 8 local GPUs and a primus_turbo build with the JAX DeepEP bindings.
+round trip needs 8 GPUs and a primus_turbo build with the JAX DeepEP bindings; it runs 8 one-GPU processes.
 """
 
-import functools
 
 import pytest
 
@@ -132,75 +131,56 @@ def test_buffer_rows():
     assert turbo_deepep.buffer_rows(1000, 8, 8, 2, 10.0, False) == 1000 * 8 * 1
 
 
-def _has_8_gpus_with_deepep():
+def _num_gpus_with_deepep():
+    """GPUs usable by the DeepEP worker processes (probed in a subprocess, so this process never touches them)."""
+    import importlib.util
+    import subprocess
+    import sys
+
+    if importlib.util.find_spec("primus_turbo") is None:
+        return 0
+    probe = "import jax, primus_turbo.jax.lax.moe; print(jax.device_count() if jax.default_backend() == 'gpu' else 0)"
     try:
-        import primus_turbo.jax.lax.moe  # noqa: F401
-    except ImportError:
-        return False
-    return jax.default_backend() == "gpu" and jax.local_device_count() == 8
+        r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=300)
+        return int(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        return 0
 
 
-@pytest.mark.skipif(not _has_8_gpus_with_deepep(), reason="needs 8 local GPUs and Primus-Turbo DeepEP")
+@pytest.mark.skipif(_num_gpus_with_deepep() < 8, reason="needs 8 GPUs and Primus-Turbo DeepEP")
 def test_deepep_layer_matches_dense_reference():
-    """dispatch -> fan_out -> per-expert matmul -> fan_in -> combine equals the dense MoE, forward and backward."""
-    from jax.sharding import Mesh
-    from jax.sharding import PartitionSpec as P
-    from primus_turbo.jax.lax.moe import moe_combine, moe_dispatch
+    """dispatch -> fan_out -> per-expert matmul -> fan_in -> combine equals the dense MoE, forward and backward.
 
-    num_ep, tokens, hidden, num_experts, top_k = 8, 256, 128, 32, 4
-    local_experts = num_experts // num_ep
-    mesh = Mesh(np.array(jax.devices()), ("expert",))
-    turbo_deepep.ensure_setup(mesh, "expert", hidden, 64)
-    keys = jax.random.split(jax.random.key(0), 3)
-    x = jax.random.normal(keys[0], (num_ep * tokens, hidden), jnp.float32).astype(jnp.bfloat16)
-    w, idx = jax.lax.top_k(
-        jax.nn.softmax(jax.random.normal(keys[1], (num_ep * tokens, num_experts)), -1), top_k
-    )
-    idx = idx.astype(jnp.int32)
-    w_exp = (jax.random.normal(keys[2], (num_experts, hidden, hidden), jnp.float32) / 12).astype(jnp.bfloat16)
+    Runs DeepEP the way MaxText uses it: 8 processes with one GPU each.
+    """
+    import os
+    import socket
+    import subprocess
+    import sys
 
-    def body(x, w, idx, w_exp):
-        recv_x, recv_idx, recv_w, handle = moe_dispatch(
-            x, topk_idx=idx, topk_weights=w, num_experts=num_experts
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    here = os.path.dirname(os.path.abspath(__file__))
+    worker = os.path.join(here, "deepep_layer_worker.py")
+    root = os.path.abspath(os.path.join(here, "..", "..", "..", ".."))  # Primus checkout, for `import primus`
+    procs = []
+    for rank in range(8):
+        env = dict(os.environ, HIP_VISIBLE_DEVICES=str(rank), XLA_PYTHON_CLIENT_MEM_FRACTION="0.1")
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [root, env.get("PYTHONPATH")]))
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        procs.append(
+            subprocess.Popen(
+                [sys.executable, worker, str(rank), "8", str(port)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
         )
-        n_recv = handle[0][num_ep - 1, jax.lax.axis_index("expert")]
-        valid = jnp.arange(recv_x.shape[0]) < n_recv
-        slot_expert = jnp.where(valid[:, None] & (recv_idx >= 0), recv_idx, local_experts).reshape(-1)
-        rows = recv_x.shape[0] * top_k
-        order = jnp.argsort(slot_expert, stable=True)
-        row_valid = jnp.arange(rows) < jnp.sum(slot_expert < local_experts)
-        src_row = jnp.where(row_valid, order // top_k, recv_x.shape[0])
-        slot_row = (
-            jnp.full((rows,), rows, jnp.int32)
-            .at[order]
-            .set(jnp.where(row_valid, jnp.arange(rows, dtype=jnp.int32), rows))
-            .reshape(-1, top_k)
-        )
-        xs = turbo_deepep.fan_out(recv_x, src_row, slot_row)
-        expert = jnp.where(row_valid, slot_expert[order], 0)
-        y = jnp.einsum("rh,rhd->rd", xs, w_exp[expert]).astype(jnp.bfloat16)
-        return moe_combine(turbo_deepep.fan_in(y, recv_w, slot_row, src_row, order), handle)
-
-    f = jax.shard_map(body, mesh=mesh, in_specs=(P("expert"),) * 4, out_specs=P("expert"), check_vma=False)
-
-    def ref(x, w, idx, w_exp):
-        y = jnp.einsum("th,ehd->ted", x.astype(jnp.float32), w_exp.astype(jnp.float32))
-        return jnp.einsum("tkd,tk->td", jnp.take_along_axis(y, idx[:, :, None], axis=1), w)
-
-    cot = jax.random.normal(jax.random.key(3), x.shape, jnp.float32)
-    loss = functools.partial(lambda fn, x, w: jnp.sum(fn(x, w, idx, w_exp).astype(jnp.float32) * cot))
-    out = jax.jit(f)(x, w, idx, w_exp)
-    assert _rel_err(out.astype(jnp.float32), ref(x, w, idx, w_exp)) < 2e-2
-    gx, gw = jax.jit(jax.grad(functools.partial(loss, f), argnums=(0, 1)))(x, w)
-    rx, rw = jax.grad(functools.partial(loss, ref), argnums=(0, 1))(x, w)
-    assert _rel_err(gx.astype(jnp.float32), rx) < 2e-2
-    assert _rel_err(gw, rw) < 2e-2
-
-
-def test_ep_sync_is_identity_in_value_and_gradient():
-    x = jax.random.normal(jax.random.key(0), (8, 16, 4), jnp.float32)
-    cot = jax.random.normal(jax.random.key(1), x.shape, jnp.float32)
-    f = jax.vmap(lambda v: turbo_deepep.ep_sync(v, "ep") * 3.0, axis_name="ep")
-    np.testing.assert_array_equal(np.asarray(f(x)), np.asarray(x * 3.0))
-    (gx,) = jax.vjp(f, x)[1](cot)
-    np.testing.assert_array_equal(np.asarray(gx), np.asarray(cot * 3.0))
+    outs = [p.communicate(timeout=600)[0] for p in procs]
+    failed = [
+        f"rank {rank}:\n{out[-4000:]}" for rank, (p, out) in enumerate(zip(procs, outs)) if p.returncode != 0
+    ]
+    if failed:
+        pytest.fail("\n\n".join(failed), pytrace=False)
