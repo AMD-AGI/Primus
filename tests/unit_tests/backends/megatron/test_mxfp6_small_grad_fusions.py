@@ -11,7 +11,7 @@ Small gradients into ``main_grad`` and the LN-modulate backward fusions: ``mxfp6
 CPU: config validation, the trainer passes the keys, the LN-modulate option bits, the small-gradient mode
 (claim, ``main_grad_overwritten``) and write, the post-grad pass on a traced graph.
 
-GPU: AdaLN's LN-modulate with every option (Primus-Turbo's ``fused_ln_modulate`` ops) against Primus's
+GPU: AdaLN's LN-modulate with every option (Primus-Turbo's ``ln_modulate`` ops) against Primus's
 two-kernel ops at ``opts == 0`` (dx and dshift bit for bit, dscale within one bf16 rounding of its fp32 partial
 sums; strided chunks bit for bit the copies), the compiled pass rewriting the add with the same gradients (the
 ops themselves, incl. the gradient-sum op, are tested in Primus-Turbo, ``test_ln_modulate.py``);
@@ -41,9 +41,9 @@ nm = pytest.importorskip(
     reason="needs triton",
 )
 
-# The LN-modulate options run on Primus-Turbo's fused_ln_modulate ops (its LN-modulate options).
+# The LN-modulate options run on Primus-Turbo's ln_modulate op.
 needs_ln_ops = pytest.mark.skipif(
-    nm._turbo_ln_mod_error is not None, reason="needs Primus-Turbo's fused_ln_modulate options"
+    nm._turbo_ln_mod_error is not None, reason="needs Primus-Turbo's ln_modulate op"
 )
 
 KEYS = (
@@ -266,7 +266,7 @@ class TestSumPass:
         add = g.call_function(torch.ops.aten.add.Tensor, (a, b))
         add.meta["val"] = torch.empty(4, 2, 8)
         bwd = g.call_function(
-            torch.ops.primus_turbo.fused_ln_modulate_backward.default, (add, x, mean, rstd, scale, opts)
+            torch.ops.primus_turbo.ln_modulate_backward.default, (add, x, mean, rstd, scale, opts)
         )
         outs = [bwd]
         if extra_user:
@@ -278,7 +278,7 @@ class TestSumPass:
         g = self._graph(nm.LN_MOD_SINGLE_PASS)
         assert nm._ln_bwd_sum_pass_impl(g) == 1
         targets = [n.target for n in g.nodes if n.op == "call_function"]
-        assert torch.ops.primus_turbo.fused_ln_modulate_backward2.default in targets
+        assert torch.ops.primus_turbo.ln_modulate_backward2.default in targets
         assert torch.ops.aten.add.Tensor not in targets
 
     def test_leaves_the_two_kernel_backward(self):
@@ -303,7 +303,7 @@ def _rnd(*shape, seed, scale=1.0):
 
 def _ln(opts, chunks=6, seed=0, s=S):
     """Forward + backward through AdaLN's fused LN-modulate (the opaque ops: Primus's at ``opts == 0``,
-    Primus-Turbo's ``fused_ln_modulate`` otherwise) with scale / shift chunks of one modulation output."""
+    Primus-Turbo's ``ln_modulate`` otherwise) with scale / shift chunks of one modulation output."""
     x = (_rnd(s, B, H, seed=seed, scale=2.0) + 0.5).requires_grad_(True)
     mod = _rnd(B, chunks * H, seed=seed + 1, scale=0.3).requires_grad_(True)
     parts = mod.chunk(chunks, dim=-1)

@@ -878,8 +878,9 @@ _triton_fused_ln_modulate.register_autograd(
 
 # ---------------------------------------------------------------------------
 # LN-modulate options (opt-in; the MXFP6 / MXFP4 Flux recipe's keys) on Primus-Turbo's
-# ``primus_turbo::fused_ln_modulate*`` ops. ``opts`` is an int (so it traces), set per AdaLN from its
-# config by ``ln_modulate_opts``; 0 runs the ops above unchanged.
+# ``primus_turbo::ln_modulate*`` ops (``ln_modulate`` in ``primus_turbo.pytorch.ops.normalization``, a sibling
+# of ``adaln_modulate`` / ``gated_residual_adaln`` for the Megatron [S, B, H] layout). ``opts`` is an int (so it
+# traces), set per AdaLN from its config by ``ln_modulate_opts``; 0 runs the ops above unchanged.
 #   LN_MOD_STRIDED      (mxfp6_ln_mod_strided)   read scale / shift where they are -- AdaLN hands over
 #                        chunks of its modulation output, rows 6H (or 3H / 2H) apart -- instead of
 #                        copying them contiguous first. Same values: the kernels take the row stride.
@@ -889,11 +890,15 @@ _triton_fused_ln_modulate.register_autograd(
 # while loading (install_ln_bwd_sum_pass).
 # ---------------------------------------------------------------------------
 
-try:  # a Primus-Turbo with the LN-modulate options (registers torch.ops.primus_turbo.fused_ln_modulate*)
-    from primus_turbo.pytorch.ops.ln_modulate import LN_MOD_SINGLE_PASS, LN_MOD_STRIDED
+try:  # a Primus-Turbo with ``ln_modulate`` (registers torch.ops.primus_turbo.ln_modulate*)
+    from primus_turbo.pytorch.ops.normalization import (
+        LN_MODULATE_SINGLE_PASS,
+        LN_MODULATE_STRIDED,
+    )
 
+    LN_MOD_STRIDED, LN_MOD_SINGLE_PASS = LN_MODULATE_STRIDED, LN_MODULATE_SINGLE_PASS
     _turbo_ln_mod_error = None
-except ImportError as exc:  # an older one: the keys fall back to the ops above (ln_modulate_opts warns)
+except ImportError as exc:  # no ln_modulate in this Turbo: the keys fall back to the ops above (warned)
     LN_MOD_STRIDED, LN_MOD_SINGLE_PASS = 1, 2  # Primus-Turbo's values
     _turbo_ln_mod_error = exc
 
@@ -901,7 +906,7 @@ except ImportError as exc:  # an older one: the keys fall back to the ops above 
 def ln_modulate_opts(config) -> int:
     """The ``opts`` bits of the fused LN-modulate ops from ``config`` (the keys above; absent keys are off).
 
-    Any bit set needs Primus-Turbo's ``fused_ln_modulate`` options. The keys only change speed, so on a
+    Any bit set needs Primus-Turbo's ``ln_modulate`` op. The keys only change speed, so on a
     Primus-Turbo without them this warns and returns 0 (the ops above, same results).
     """
     opts = (LN_MOD_STRIDED if getattr(config, "mxfp6_ln_mod_strided", False) else 0) | (
@@ -909,8 +914,8 @@ def ln_modulate_opts(config) -> int:
     )
     if opts and _turbo_ln_mod_error is not None:
         warnings.warn(
-            "mxfp6_ln_mod_strided / mxfp6_fused_ln_mod_bwd run on Primus-Turbo's fused_ln_modulate "
-            f"options, which this Primus-Turbo does not have ({_turbo_ln_mod_error}); "
+            "mxfp6_ln_mod_strided / mxfp6_fused_ln_mod_bwd run on Primus-Turbo's ln_modulate op, "
+            f"which this Primus-Turbo does not have ({_turbo_ln_mod_error}); "
             "AdaLN keeps its unfused LN-modulate ops."
         )
         return 0
@@ -926,10 +931,10 @@ def _ln_bwd_sum_pass_impl(graph) -> int:
     """
     from torch.fx.operator_schemas import normalize_function
 
-    if _turbo_ln_mod_error is not None:  # this Primus-Turbo has no fused_ln_modulate_backward to rewrite to
+    if _turbo_ln_mod_error is not None:  # this Primus-Turbo has no ln_modulate_backward to rewrite to
         return 0
     aten = torch.ops.aten
-    target = torch.ops.primus_turbo.fused_ln_modulate_backward.default
+    target = torch.ops.primus_turbo.ln_modulate_backward.default
     rewritten = 0
     for node in list(graph.nodes):
         if node.op != "call_function" or node.target is not target:
@@ -960,7 +965,7 @@ def _ln_bwd_sum_pass_impl(graph) -> int:
             continue
         with graph.inserting_before(node):
             fused = graph.call_function(
-                torch.ops.primus_turbo.fused_ln_modulate_backward2.default,
+                torch.ops.primus_turbo.ln_modulate_backward2.default,
                 (add.args[0], add.args[1], kw["x"], kw["mean"], kw["rstd"], kw["scale"], opts),
             )
         # Not a wholesale copy: node.meta["eager_input_vals"] holds the *old* op's fake
@@ -1020,11 +1025,11 @@ def _fused_eager_ln_modulate(
     intermediate ln_out write/read to DRAM.  Only valid for
     elementwise_affine=False norms (no learnable weight/bias).
     ``opts``: the ``LN_MOD_*`` bits (``ln_modulate_opts``); 0 calls the ops as before, any other value
-    Primus-Turbo's ``fused_ln_modulate`` ops.
+    Primus-Turbo's ``ln_modulate`` ops.
     """
     if opts:
         ops = torch.ops.primus_turbo
-        _turbo_fn = ops.fused_ln_modulate_v2 if use_triton_ops else ops.fused_ln_modulate
+        _turbo_fn = ops.ln_modulate_v2 if use_triton_ops else ops.ln_modulate
         out, _mean, _rstd = _turbo_fn(x, scale, shift, norm_module.eps, opts)
         return out
     _ln_mod_fn = _triton_fused_ln_modulate if use_triton_ops else _opaque_fused_ln_modulate

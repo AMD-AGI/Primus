@@ -126,11 +126,11 @@ rule `mxfp6_shared_pack_layout`, the gate prologue `quantize_mxfp6_gate_mul`, th
 | key | default | needs | what it does |
 |---|---|---|---|
 | `mxfp6_fused_small_grads` | `false` | `fp6`, `mxfp6_fused_wgrad_accum` (or `gradient_accumulation_fusion`) | The MXFP6 Functions write the gradients they reduce themselves into `main_grad`: the QK-norm weights' and the QKV bias's (fused QKV path), fc1's bias (fused MLP), fc2's when a single block's Function takes it from its gradient pack. Same rule as their weight gradient (a beta=0 overwrite with one microbatch per step, else an add). |
-| `mxfp6_ln_mod_strided` | `false` | Turbo's `fused_ln_modulate` options (`LN_MOD_STRIDED`) | AdaLN's fused LN-modulate reads the scale / shift chunks of the modulation output in place instead of copying them. |
-| `mxfp6_fused_ln_mod_bwd` | `false` | Turbo's `fused_ln_modulate` options (`LN_MOD_SINGLE_PASS`) | The LN-modulate backward as one pass over the gradient and x, over 16 sequence slices. |
+| `mxfp6_ln_mod_strided` | `false` | Turbo's `ln_modulate` op (`strided_mod`) | AdaLN's fused LN-modulate reads the scale / shift chunks of the modulation output in place instead of copying them. |
+| `mxfp6_fused_ln_mod_bwd` | `false` | Turbo's `ln_modulate` op (`single_pass_bwd`) | The LN-modulate backward as one pass over the gradient and x, over 16 sequence slices. |
 | `mxfp6_ln_bwd_fused_sum` | `false` | `mxfp6_fused_ln_mod_bwd` | An Inductor post-grad pass folds the sum of the norm output's two incoming gradients (a single block's attention and MLP) into that pass. |
 
-The LN-modulate keys change speed only. On a Primus-Turbo without the `fused_ln_modulate` options they warn and AdaLN
+The LN-modulate keys change speed only. On a Primus-Turbo without `ln_modulate` they warn and AdaLN
 keeps its unfused ops; `mxfp6_ln_bwd_fused_sum` warns and leaves Inductor's `post_grad_custom_post_pass` alone when
 another pass is already installed. They do not need `fp6`.
 
