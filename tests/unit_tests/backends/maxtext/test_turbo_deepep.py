@@ -195,3 +195,12 @@ def test_deepep_layer_matches_dense_reference():
     rx, rw = jax.grad(functools.partial(loss, ref), argnums=(0, 1))(x, w)
     assert _rel_err(gx.astype(jnp.float32), rx) < 2e-2
     assert _rel_err(gw, rw) < 2e-2
+
+
+def test_ep_sync_is_identity_in_value_and_gradient():
+    x = jax.random.normal(jax.random.key(0), (8, 16, 4), jnp.float32)
+    cot = jax.random.normal(jax.random.key(1), x.shape, jnp.float32)
+    f = jax.vmap(lambda v: turbo_deepep.ep_sync(v, "ep") * 3.0, axis_name="ep")
+    np.testing.assert_array_equal(np.asarray(f(x)), np.asarray(x * 3.0))
+    (gx,) = jax.vjp(f, x)[1](cot)
+    np.testing.assert_array_equal(np.asarray(gx), np.asarray(cot * 3.0))

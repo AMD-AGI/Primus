@@ -73,22 +73,13 @@ def _new_fields(Field):
                 description="Use Primus-Turbo DeepEP for the expert-parallel MoE dispatch/combine instead of "
                 "ragged_all_to_all. Requires sparse_matmul=True, bfloat16, and ici_expert_parallelism equal to the "
                 "local device count (in-process DeepEP, one rank per local GPU). The grouped-GEMM buffer is "
-                "ragged_buffer_factor x the balanced size (<= 0: worst case, never drops); combine with "
-                "moe_dropless_fallback='step' to replay overflowing steps dropless.",
+                "ragged_buffer_factor x the balanced size (<= 0: worst case, never drops); pairs over it are "
+                "dropped before the dispatch (moe_dropless_fallback='step' replays such steps dropless).",
             ),
         ),
         "turbo_deepep_num_cu": (
             int,
             Field(64, description="Compute units (channels x 2) the DeepEP dispatch/combine kernels use."),
-        ),
-        "turbo_deepep_comm_stream": (
-            int,
-            Field(
-                0,
-                description="Experimental: run the DeepEP kernels on XLA stream gpu_stream:<n> so XLA can overlap "
-                "them with compute (needs --xla_gpu_experimental_stream_annotation=true and a primus_turbo whose "
-                "setup() takes comm_stream). 0: the compute stream.",
-            ),
         ),
         "turbo_deepep_fp8_dispatch": (
             bool,

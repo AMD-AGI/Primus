@@ -277,6 +277,22 @@ _DEEPEP_COMBINE_NEW = (
 )
 
 
+_DEEPEP_ACT_ANCHOR = """\
+      intermediate_layer = self.apply_ffn_activation(output0, output1)
+"""
+
+_DEEPEP_ACT_NEW = (
+    _DEEPEP_ACT_ANCHOR
+    + """\
+      if isinstance(route_metadata, turbo_deepep.DeepEPRouteMetadata):
+        # The grouped GEMMs leave the buffer-padding rows uninitialized (fp8 forward output, bf16/fp8 lhs
+        # gradient). Zero them here, in the activation fusion: the next GEMM's per-tensor fp8 scale and the
+        # gradient flowing back into the up-projection then never see garbage.
+        intermediate_layer = turbo_deepep.zero_padding_rows(intermediate_layer, routing)
+"""
+)
+
+
 @register_patch(
     patch_id="maxtext.moe.turbo_deepep",
     backend="maxtext",
@@ -299,7 +315,7 @@ def patch_turbo_deepep(ctx: PatchContext) -> None:
     from primus.backends.maxtext.kernels import turbo_deepep
 
     source = get_source(moe.RoutedMoE, "sparse_matmul")
-    if source.count(_DEEPEP_ROUTE_ANCHOR) != 1 or source.count(_DEEPEP_COMBINE_ANCHOR) != 1:
+    if any(source.count(a) != 1 for a in (_DEEPEP_ROUTE_ANCHOR, _DEEPEP_ACT_ANCHOR, _DEEPEP_COMBINE_ANCHOR)):
         # An older MaxText (e.g. the image's ROCm/maxtext fork) without route()/_moe_body(): DeepEP is
         # unavailable there, and the config validation rejects use_turbo_deepep_dispatch=True.
         warning_rank_0(f"{prefix} RoutedMoE.sparse_matmul has no route()/_moe_body() anchors; not patched.")
@@ -309,6 +325,10 @@ def patch_turbo_deepep(ctx: PatchContext) -> None:
     rewrite_source(
         moe.RoutedMoE,
         "sparse_matmul",
-        [(_DEEPEP_ROUTE_ANCHOR, _DEEPEP_ROUTE_NEW), (_DEEPEP_COMBINE_ANCHOR, _DEEPEP_COMBINE_NEW)],
+        [
+            (_DEEPEP_ROUTE_ANCHOR, _DEEPEP_ROUTE_NEW),
+            (_DEEPEP_ACT_ANCHOR, _DEEPEP_ACT_NEW),
+            (_DEEPEP_COMBINE_ANCHOR, _DEEPEP_COMBINE_NEW),
+        ],
     )
     log_rank_0(f"{prefix} RoutedMoE.sparse_matmul supports use_turbo_deepep_dispatch.")

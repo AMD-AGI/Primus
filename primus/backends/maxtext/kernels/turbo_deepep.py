@@ -27,6 +27,7 @@ Primus-Turbo runs DeepEP in-process here (one process drives all local GPUs), wh
 expert axis to span exactly the local devices, in device order.
 """
 
+import functools
 import math
 from typing import Any, Optional
 
@@ -39,6 +40,9 @@ from flax import struct
 PATCHED = False
 
 _state = {"setup": False, "logged": False}
+
+# Largest (batch x sequence x min(top_k, EP)) per GPU at which in-process DeepEP training was validated exact (MI355X).
+MAX_VALIDATED_RECV_TOKENS = 262144
 
 
 def _log(msg):
@@ -75,7 +79,7 @@ def check_mesh(mesh, axis_name):
             )
 
 
-def ensure_setup(mesh, axis_name, emb_dim, num_cu, comm_stream=0):
+def ensure_setup(mesh, axis_name, emb_dim, num_cu):
     """One-time per-process Primus-Turbo DeepEP bootstrap (before the first dispatch is traced)."""
     if _state["setup"]:
         return
@@ -83,16 +87,11 @@ def ensure_setup(mesh, axis_name, emb_dim, num_cu, comm_stream=0):
 
     check_mesh(mesh, axis_name)
     kwargs = {"hidden_bytes": emb_dim * 2, "num_sms": num_cu}
-    if comm_stream:
-        kwargs["comm_stream"] = comm_stream
     if jax.process_count() > 1:
         kwargs.update(mesh=mesh, ep_axis_name=axis_name if isinstance(axis_name, str) else axis_name[0])
     setup(**kwargs)
     _state["setup"] = True
-    _log(
-        f"Primus-Turbo DeepEP initialized (in-process, {jax.local_device_count()} ranks, num_cu={num_cu}, "
-        f"comm_stream={comm_stream or 'compute stream'})"
-    )
+    _log(f"Primus-Turbo DeepEP initialized (in-process, {jax.local_device_count()} ranks, num_cu={num_cu})")
 
 
 @struct.dataclass
@@ -111,6 +110,36 @@ class DeepEPRouteMetadata:
     slot_row: jax.Array
     # [num_recv_rows, top_k] routing weights of the received (token, slot) pairs
     slot_weights: jax.Array
+
+
+def _ep_barrier(x, axis_name):
+    """x, released only after every GPU of the expert axis has produced its x (scalar psum + optimization barrier)."""
+    token = jax.lax.psum(x.reshape(-1)[0].astype(jnp.float32) * 0, axis_name)
+    x, _ = jax.lax.optimization_barrier((x, token))
+    return x
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
+def ep_sync(x, axis_name):
+    """Cross-GPU barrier on x in the forward pass and on its cotangent in the backward pass.
+
+    Primus-Turbo's in-process DeepEP intermittently leaves received rows unwritten when the GPUs reach consecutive
+    dispatch/combine calls far apart, as they do in training (seen from ~250k received tokens per GPU and call:
+    garbage rows, NaN after one or two steps). Bracketing every call with this barrier avoids it at no measurable
+    cost; isolated dispatch/combine loops never showed the problem.
+    """
+    return _ep_barrier(x, axis_name)
+
+
+def _ep_sync_fwd(x, axis_name):
+    return _ep_barrier(x, axis_name), None
+
+
+def _ep_sync_bwd(axis_name, _, g):
+    return (_ep_barrier(g, axis_name),)
+
+
+ep_sync.defvjp(_ep_sync_fwd, _ep_sync_bwd)
 
 
 def _take_rows(a, idx):
@@ -233,13 +262,7 @@ def route(
     local_experts = num_experts // num_ep
     expert_shard_id = jax.lax.axis_index(moe._expert_parallelism_name)
 
-    ensure_setup(
-        moe.mesh,
-        moe._expert_parallelism_name,
-        emb_dim,
-        config.turbo_deepep_num_cu,
-        config.turbo_deepep_comm_stream,
-    )
+    ensure_setup(moe.mesh, moe._expert_parallelism_name, emb_dim, config.turbo_deepep_num_cu)
 
     weights, selected_experts = moe.get_topk(
         logits, pre_bias_logits, rngs, input_ids, forced_routed_experts, per_expert_scale=per_expert_scale
@@ -269,12 +292,14 @@ def route(
 
     # fp8 dispatch: tokens travel as e4m3 with 1x128-block scales and arrive dequantized; gradients stay bf16
     dispatch = turbo_moe.moe_dispatch_fp8 if config.turbo_deepep_fp8_dispatch else turbo_moe.moe_dispatch
+    axis = moe._expert_parallelism_name
     recv_x, recv_idx, recv_weights, handle = dispatch(
-        x_2d, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=num_experts
+        ep_sync(x_2d, axis), topk_idx=topk_idx, topk_weights=topk_weights, num_experts=num_experts
     )
-    num_recv_rows = recv_x.shape[0]
+    recv_x = ep_sync(recv_x, axis)
     # rank_prefix_matrix[-1, r]: tokens rank r received; rows past it are unwritten
     num_recv = handle[0][num_ep - 1, expert_shard_id]
+    num_recv_rows = recv_x.shape[0]
     recv_row_valid = jnp.arange(num_recv_rows) < num_recv
     # local expert of every received (token, slot); local_experts marks "not on this rank" and sorts last
     slot_expert = jnp.where(recv_row_valid[:, None] & (recv_idx >= 0), recv_idx, local_experts).reshape(-1)
@@ -303,6 +328,13 @@ def route(
 
     if not _state["logged"]:
         _state["logged"] = True
+        if num_tokens * min(top_k, num_ep) > MAX_VALIDATED_RECV_TOKENS:
+            _log(
+                f"WARNING: up to {num_tokens * min(top_k, num_ep)} tokens per GPU per DeepEP call (batch x sequence x "
+                f"min(top_k, EP)). In-process DeepEP intermittently corrupted received tokens in training above "
+                f"~250k (NaN or silently wrong loss); it was exact up to {MAX_VALIDATED_RECV_TOKENS}. Lower "
+                f"per_device_batch_size."
+            )
         _log(
             f"Using Primus-Turbo DeepEP dispatch/combine (EP={num_ep}, local experts={local_experts}, "
             f"receive rows={num_recv_rows}, grouped-GEMM rows={rows}, force_dropless={force_dropless})"
@@ -346,6 +378,12 @@ def route(
     return sorted_x, routing, metadata
 
 
+def zero_padding_rows(activations, routing):
+    """Zero the grouped-GEMM buffer rows past the routed (token, expert) pairs; its transpose zeroes their gradient."""
+    rows = jax.lax.broadcasted_iota(jnp.int32, (activations.shape[0], 1), 0)
+    return jnp.where(rows < jnp.sum(routing.group_sizes), activations, jnp.zeros_like(activations))
+
+
 def combine(moe, expert_output, routing, metadata, batch_size, sequence_length):
     """Sum each received token's routing-weighted grouped-GEMM rows and return them home with ``moe_combine``."""
     from primus_turbo.jax.lax.moe import moe_combine
@@ -357,5 +395,6 @@ def combine(moe, expert_output, routing, metadata, batch_size, sequence_length):
         metadata.src_row,
         routing.sorted_selected_experts,
     )
-    combined = moe_combine(per_token, metadata.handle)
+    axis = moe._expert_parallelism_name
+    combined = ep_sync(moe_combine(ep_sync(per_token, axis), metadata.handle), axis)
     return combined.reshape(batch_size, sequence_length, -1).astype(moe.dtype)
