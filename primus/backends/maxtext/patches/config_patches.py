@@ -91,6 +91,23 @@ def _new_fields(Field):
                 "primus_turbo with primus_turbo.jax.lax.moe.moe_dispatch_fp8.",
             ),
         ),
+        "turbo_deepep_recv_token_factor": (
+            float,
+            Field(
+                0.0,
+                description="DeepEP receive-buffer rows per GPU as a multiple of its tokens (0: min(tokens x EP, "
+                "grouped-GEMM rows), which never drops). Smaller saves memory and the work on unused rows; tokens over "
+                "it are dropped before the dispatch. Needs a Primus-Turbo with moe_dispatch(num_worst_tokens).",
+            ),
+        ),
+        "remat_extra_saved_names": (
+            list,
+            Field(
+                default_factory=list,
+                description="Checkpoint names saved in addition to those of the minimal* remat policies, e.g. "
+                "moe_x_sorted, moe_routing_maps, moe_mlpwi_0, moe_mlpwi_1, mla_q, mla_kv.",
+            ),
+        ),
         "jax_distributed_heartbeat_timeout_seconds": (
             int,
             Field(
@@ -171,6 +188,16 @@ def _validate_turbo_deepep(config, DType, DecoderBlockType):
         import primus_turbo.jax.lax.moe as turbo_moe
     except ImportError as e:
         raise ValueError(f"{prefix} requires a primus_turbo build with the DeepEP JAX bindings.") from e
+    if config.turbo_deepep_recv_token_factor:
+        if not 1.0 < config.turbo_deepep_recv_token_factor <= config.ici_expert_parallelism:
+            raise ValueError(
+                f"turbo_deepep_recv_token_factor must be in (1, ici_expert_parallelism], "
+                f"got {config.turbo_deepep_recv_token_factor}."
+            )
+        if not turbo_deepep._sized_recv_api():
+            raise ValueError(
+                "turbo_deepep_recv_token_factor requires a Primus-Turbo with moe_dispatch(num_worst_tokens=...)."
+            )
     if config.turbo_deepep_fp8_dispatch:
         if not hasattr(turbo_moe, "moe_dispatch_fp8"):
             raise ValueError("turbo_deepep_fp8_dispatch requires primus_turbo.jax.lax.moe.moe_dispatch_fp8.")

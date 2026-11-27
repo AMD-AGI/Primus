@@ -24,11 +24,13 @@ more pairs drops the excess and raises ``has_overflow``, which ``moe_dropless_fa
 uses to replay the step with the worst-case buffer, so training stays dropless.
 
 DeepEP runs with one GPU per process (Primus-Turbo PER_PROCESS mode; ``primus-cli`` launches MaxText with
-torchrun when DeepEP is on), on one node: the expert axis spans all processes. RCCL collectives running
-concurrently with the DeepEP kernels intermittently corrupt the received tokens, so the MaxText adapter makes
-XLA's collectives synchronous (on the compute stream) when DeepEP is on.
+torchrun when DeepEP is on), on one node: the expert axis spans all processes. The receive buffers' rows past
+the received tokens must be zero: XLA can read them, and stale memory there (NaN/Inf) corrupted training. A
+Primus-Turbo with ``moe_dispatch(num_worst_tokens=...)`` zeroes them in the kernel; with an older one this module
+zeroes them (and their gradient).
 """
 
+import functools
 import math
 from typing import Any, Optional
 
@@ -59,6 +61,40 @@ def setup(emb_dim, num_cu):
     _log(
         f"Primus-Turbo DeepEP initialized (one GPU per process, {jax.process_count()} ranks, num_cu={num_cu})"
     )
+
+
+def _sized_recv_api():
+    """Whether this Primus-Turbo has sized, fully defined receive buffers (``moe_dispatch(num_worst_tokens=...)``,
+    rows past the received tokens zeroed by the kernel)."""
+    if "sized_recv" not in _state:
+        import inspect
+
+        from primus_turbo.jax.lax import moe as turbo_moe
+
+        _state["sized_recv"] = "num_worst_tokens" in inspect.signature(turbo_moe.moe_dispatch).parameters
+    return _state["sized_recv"]
+
+
+def _zero_rows_from(a, n):
+    """a with the rows from n on set to zero."""
+    return jnp.where((jnp.arange(a.shape[0]) < n)[:, None], a, jnp.zeros((), a.dtype))
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3))
+def _zero_grad_rows_from(x, handle, axis_name, num_ep):
+    """Identity whose gradient has the rows past this rank's received tokens zeroed."""
+    return x
+
+
+def _zero_grad_rows_from_fwd(x, handle, axis_name, num_ep):
+    return x, handle
+
+
+def _zero_grad_rows_from_bwd(axis_name, num_ep, handle, g):
+    return _zero_rows_from(g, handle[0][num_ep - 1, jax.lax.axis_index(axis_name)]), None
+
+
+_zero_grad_rows_from.defvjp(_zero_grad_rows_from_fwd, _zero_grad_rows_from_bwd)
 
 
 @struct.dataclass
@@ -149,6 +185,13 @@ def buffer_rows(num_tokens, num_ep, num_experts, top_k, factor, force_dropless):
     return min(rows, worst)
 
 
+def recv_capacity(num_tokens, num_ep, rows, factor):
+    """DeepEP receive-buffer rows: min(num_tokens * num_ep, rows) (no rank receives more tokens than pairs), or
+    ceil(factor * num_tokens) with factor > 0; always more than num_tokens (DeepEP's requirement)."""
+    cap = min(num_tokens * num_ep, rows if factor <= 0 else math.ceil(factor * num_tokens))
+    return max(cap, num_tokens + 1)
+
+
 def drop_over_capacity(topk_idx, capacity, num_ep, local_experts, axis_name):
     """Sender-side capacity: drop (set to -1) the (token, expert) pairs that would overflow their rank's buffer.
 
@@ -170,6 +213,27 @@ def drop_over_capacity(topk_idx, capacity, num_ep, local_experts, axis_name):
     keep = (dest < num_ep) & (position < jnp.take(allowed, jnp.minimum(dest, num_ep - 1)))
     dropped = jax.lax.pmax(jnp.any(valid.reshape(-1) & ~keep), axis_name)
     return jnp.where(keep.reshape(num_tokens, top_k), topk_idx, -1), dropped
+
+
+def drop_tokens_over_capacity(topk_idx, capacity, num_ep, local_experts, axis_name):
+    """Sender-side token capacity: each rank receives at most `capacity` tokens (DeepEP's receive buffer rows).
+
+    A token is sent once to every rank holding one of its experts. Senders fill a rank's budget in rank order, and
+    within a sender in token order; a token over the budget loses all its pairs to that rank. Deterministic.
+    Returns the new top-k ids and whether any pair was dropped anywhere.
+    """
+    valid = topk_idx >= 0
+    dest = jnp.where(valid, topk_idx // local_experts, num_ep)
+    in_rank = jnp.sum(jax.nn.one_hot(dest, num_ep, dtype=jnp.int32), axis=1) > 0  # [tokens, ep]
+    sent = jnp.sum(in_rank, axis=0, dtype=jnp.int32)  # tokens this rank sends to each destination
+    all_sent = jax.lax.all_gather(sent, axis_name)  # [ep senders, ep destinations]
+    me = jax.lax.axis_index(axis_name)
+    before = jnp.sum(jnp.where(jnp.arange(num_ep)[:, None] < me, all_sent, 0), axis=0)
+    allowed = jnp.clip(capacity - before, 0, sent)  # [ep]
+    keep_tok = in_rank & (jnp.cumsum(in_rank, axis=0) - 1 < allowed[None, :])  # [tokens, ep]
+    keep = valid & jnp.take_along_axis(keep_tok, jnp.minimum(dest, num_ep - 1), axis=1)
+    dropped = jax.lax.pmax(jnp.any(in_rank & ~keep_tok), axis_name)
+    return jnp.where(keep, topk_idx, -1), dropped
 
 
 def route(
@@ -207,6 +271,13 @@ def route(
     weights, selected_experts = moe.get_topk(
         logits, pre_bias_logits, rngs, input_ids, forced_routed_experts, per_expert_scale=per_expert_scale
     )
+    if getattr(config, "expert_balance", False):
+        # Benchmark routing of Megatron's moe_router_force_load_balancing (type "even"): token t -> experts
+        # (t * top_k + k) % num_experts, weighted by the router's probabilities of those experts
+        balanced = (jnp.arange(num_tokens)[:, None] * top_k + jnp.arange(top_k)[None, :]) % num_experts
+        probs = jax.nn.softmax(logits.reshape(num_tokens, num_experts).astype(jnp.float32), axis=-1)
+        weights = jnp.take_along_axis(probs, balanced, axis=-1).reshape(weights.shape).astype(weights.dtype)
+        selected_experts = balanced.reshape(selected_experts.shape).astype(selected_experts.dtype)
     lb_loss = None
     if compute_lb_loss and config.load_balance_loss_weight > 0.0 and not moe.is_hash_routing:
         probs_logits = pre_bias_logits if pre_bias_logits is not None else logits
@@ -225,27 +296,47 @@ def route(
 
     rows = buffer_rows(num_tokens, num_ep, num_experts, top_k, moe.get_ragged_buffer_factor(), force_dropless)
     worst_rows = buffer_rows(num_tokens, num_ep, num_experts, top_k, -1.0, True)
+    dropped = jnp.array(False)
     if rows < worst_rows:
         topk_idx, dropped = drop_over_capacity(
             topk_idx, rows, num_ep, local_experts, moe._expert_parallelism_name
         )
+    # DeepEP receive buffer rows: a rank receives at most `rows` tokens (one per pair at least), or fewer with
+    # turbo_deepep_recv_token_factor (tokens over it dropped before the dispatch)
+    sized_recv = _sized_recv_api()
+    recv_tokens = recv_capacity(
+        num_tokens, num_ep, rows, getattr(config, "turbo_deepep_recv_token_factor", 0.0)
+    )
+    dispatch_kwargs = {}
+    if sized_recv and recv_tokens < num_tokens * num_ep:
+        dispatch_kwargs["num_worst_tokens"] = recv_tokens
+        if recv_tokens < min(rows, num_tokens * num_ep):
+            topk_idx, tokens_dropped = drop_tokens_over_capacity(
+                topk_idx, recv_tokens, num_ep, local_experts, moe._expert_parallelism_name
+            )
+            dropped = dropped | tokens_dropped
 
     # fp8 dispatch: tokens travel as e4m3 with 1x128-block scales and arrive dequantized; gradients stay bf16
     dispatch = turbo_moe.moe_dispatch_fp8 if config.turbo_deepep_fp8_dispatch else turbo_moe.moe_dispatch
     recv_x, recv_idx, recv_weights, handle = dispatch(
-        x_2d, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=num_experts
+        x_2d, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=num_experts, **dispatch_kwargs
     )
     # rank_prefix_matrix[-1, r]: tokens rank r received; rows past it are unwritten
     num_recv = handle[0][num_ep - 1, expert_shard_id]
     num_recv_rows = recv_x.shape[0]
+    if not sized_recv:
+        # this Primus-Turbo leaves the receive rows past num_recv uninitialized; XLA can read them (NaN/Inf from
+        # stale memory corrupted training), so zero them here, and their gradient in combine()
+        recv_x = _zero_rows_from(recv_x, num_recv)
+        recv_weights = _zero_rows_from(recv_weights, num_recv)
     recv_row_valid = jnp.arange(num_recv_rows) < num_recv
     # local expert of every received (token, slot); local_experts marks "not on this rank" and sorts last
     slot_expert = jnp.where(recv_row_valid[:, None] & (recv_idx >= 0), recv_idx, local_experts).reshape(-1)
 
     group_sizes = jnp.sum(jax.nn.one_hot(slot_expert, local_experts, dtype=jnp.int32), axis=0)
     total = jnp.sum(group_sizes)
-    # pairs dropped before the dispatch (capped buffer); the receiver-side cap below then never cuts
-    has_overflow = dropped if rows < worst_rows else total > rows
+    # pairs dropped before the dispatch (capped buffers); the receiver-side cap below then never cuts
+    has_overflow = dropped | (total > rows)
     # Drop the (token, expert) pairs past the buffer, from the last experts on, as the ragged buffer does.
     group_sizes = jnp.diff(jnp.minimum(jnp.cumsum(group_sizes), rows), prepend=0).astype(jnp.int32)
     num_valid = jnp.minimum(total, rows)
@@ -326,5 +417,10 @@ def combine(moe, expert_output, routing, metadata, batch_size, sequence_length):
         metadata.src_row,
         routing.sorted_selected_experts,
     )
+    if not _sized_recv_api():
+        # cached dispatch (combine backward) of an older Primus-Turbo: zero the gradient rows past num_recv
+        per_token = _zero_grad_rows_from(
+            per_token, metadata.handle, moe._expert_parallelism_name, moe.get_expert_parallelism_size()
+        )
     combined = moe_combine(per_token, metadata.handle)
     return combined.reshape(batch_size, sequence_length, -1).astype(moe.dtype)

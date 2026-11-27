@@ -64,8 +64,6 @@ class MaxTextAdapter(BackendAdapter):
     def prepare_backend(self, config: Any):
         _bind_one_gpu_per_process()
         super().prepare_backend(config)
-        if getattr(getattr(config, "params", None), "use_turbo_deepep_dispatch", False):
-            _disable_async_collectives_for_deepep()
 
     def setup_backend_path(self, backend_path=None) -> str:
         """
@@ -168,23 +166,3 @@ def _bind_one_gpu_per_process() -> None:
         f"[Primus:MaxTextAdapter] torchrun launch: one GPU per JAX process ({os.environ['WORLD_SIZE']} processes, "
         f"coordinator {os.environ['JAX_COORDINATOR_IP']}:{os.environ['JAX_COORDINATOR_PORT']})"
     )
-
-
-# XLA collective kinds whose async (separate-stream) execution is turned off for DeepEP
-_DEEPEP_SYNC_COLLECTIVES = (
-    "ALLREDUCE,ALLGATHER,REDUCESCATTER,COLLECTIVEBROADCAST,ALLTOALL,COLLECTIVEPERMUTE,RAGGEDALLTOALL"
-)
-
-
-def _disable_async_collectives_for_deepep() -> None:
-    """Run XLA's collectives on the compute stream when Primus-Turbo DeepEP is on.
-
-    RCCL collectives running concurrently with the DeepEP kernels (XLA's default: async collectives on their own
-    streams) intermittently corrupt the tokens DeepEP delivers (NaN or silently wrong loss). On the compute stream
-    they cannot overlap, which measured no slower with DeepEP. Appended last, so it overrides any XLA_FLAGS setting.
-    """
-    from primus.core.backend.env_registry import append_xla_flags
-
-    flag = f"--xla_gpu_disable_async_collectives={_DEEPEP_SYNC_COLLECTIVES}"
-    os.environ["XLA_FLAGS"] = append_xla_flags(os.environ.get("XLA_FLAGS", ""), flag)
-    log_rank_0(f"[Primus:MaxTextAdapter] use_turbo_deepep_dispatch: XLA collectives synchronous ({flag})")

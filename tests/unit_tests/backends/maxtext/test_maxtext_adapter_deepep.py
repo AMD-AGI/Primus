@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""MaxText adapter environment for Primus-Turbo DeepEP: torchrun GPU binding and synchronous XLA collectives
-(no JAX import; run on the torch CI image)."""
+"""MaxText adapter environment for Primus-Turbo DeepEP: torchrun GPU binding (no JAX import; runs on the torch CI
+image)."""
 
 import os
 
@@ -69,11 +69,3 @@ def test_bind_is_a_noop_without_torchrun(monkeypatch):
     maxtext_adapter._bind_one_gpu_per_process()
     assert os.environ["HIP_VISIBLE_DEVICES"] == "0,1,2,3,4,5,6,7"
     assert os.environ["NNODES"] == "1"
-
-
-def test_deepep_appends_sync_collectives_last(monkeypatch):
-    _set(monkeypatch, {"XLA_FLAGS": "--xla_gpu_disable_async_collectives=ALLREDUCE --foo=1"})
-    maxtext_adapter._disable_async_collectives_for_deepep()
-    flags = os.environ["XLA_FLAGS"].split()
-    assert flags[:2] == ["--xla_gpu_disable_async_collectives=ALLREDUCE", "--foo=1"]
-    assert flags[-1].startswith("--xla_gpu_disable_async_collectives=ALLREDUCE,ALLGATHER,REDUCESCATTER")

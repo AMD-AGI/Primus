@@ -123,6 +123,55 @@ def test_drop_over_capacity_matches_reference(local_experts, num_tokens, top_k, 
     assert bool(dropped[0]) == bool((ref != np.asarray(idx)).any())
 
 
+def _token_capacity_reference(idx, capacity, num_ep, local_experts):
+    """Per destination rank, senders in rank order and their tokens in order take the budget; a token over it
+    loses all its pairs to that rank."""
+    idx = np.asarray(idx).copy()
+    used = np.zeros(num_ep, np.int64)
+    for s in range(idx.shape[0]):
+        for t in range(idx.shape[1]):
+            dests = {e // local_experts for e in idx[s, t] if e >= 0}
+            for r in sorted(dests):
+                if used[r] < capacity:
+                    used[r] += 1
+                else:
+                    idx[s, t][(idx[s, t] >= 0) & (idx[s, t] // local_experts == r)] = -1
+    return idx
+
+
+@pytest.mark.parametrize(
+    "local_experts,num_tokens,top_k,capacity",
+    [(8, 128, 6, 300), (16, 64, 8, 100), (1, 64, 2, 90), (8, 128, 6, 10_000)],
+)
+def test_drop_tokens_over_capacity_matches_reference(local_experts, num_tokens, top_k, capacity):
+    num_ep = 8
+    num_experts = num_ep * local_experts
+    logits = jax.random.normal(jax.random.key(capacity), (num_ep, num_tokens, num_experts))
+    logits = logits - 2.0 * jnp.arange(num_experts) / num_experts  # skewed toward low expert ids
+    idx = jax.lax.top_k(logits, top_k)[1].astype(jnp.int32)
+    idx = jnp.where(jax.random.uniform(jax.random.key(2), idx.shape) < 0.05, -1, idx)
+    kept, dropped = jax.vmap(
+        lambda i: turbo_deepep.drop_tokens_over_capacity(i, capacity, num_ep, local_experts, "ep"),
+        axis_name="ep",
+    )(idx)
+    ref = _token_capacity_reference(idx, capacity, num_ep, local_experts)
+    np.testing.assert_array_equal(np.asarray(kept), ref)
+    tokens_per_rank = np.zeros(num_ep, np.int64)
+    for row in ref.reshape(-1, top_k):
+        for r in {e // local_experts for e in row if e >= 0}:
+            tokens_per_rank[r] += 1
+    assert tokens_per_rank.max() <= capacity
+    assert bool(dropped[0]) == bool((ref != np.asarray(idx)).any())
+
+
+def test_recv_capacity():
+    # min(tokens x EP, grouped-GEMM rows), or factor x tokens; always more than the tokens
+    assert turbo_deepep.recv_capacity(1000, 8, 6000, 0.0) == 6000
+    assert turbo_deepep.recv_capacity(1000, 8, 48000, 0.0) == 8000
+    assert turbo_deepep.recv_capacity(1000, 8, 6000, 2.0) == 2000
+    assert turbo_deepep.recv_capacity(1000, 8, 6000, 1.0) == 1001
+
+
 def test_buffer_rows():
     # factor x balanced (tokens x top_k), rounded up to 128, capped at the worst case
     assert turbo_deepep.buffer_rows(1000, 8, 64, 6, 1.25, False) == 7552

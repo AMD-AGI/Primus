@@ -6,18 +6,22 @@ workspace: ./output
 # Gemma4-26B, near-dropless MoE with expert parallelism 8 over Primus-Turbo DeepEP: each token is sent once to every GPU
 # that holds one of its experts (DeepEP dispatch), the expert matmuls run on the Primus-Turbo FlyDSL grouped GEMM, and
 # DeepEP combine returns the weighted expert outputs.
-# One node, one process per GPU: with use_turbo_deepep_dispatch, primus-cli starts MaxText under torchrun and
-# Primus runs the XLA collectives on the compute stream (RCCL running concurrently with DeepEP corrupts tokens).
+# One node, one process per GPU: with use_turbo_deepep_dispatch, primus-cli starts MaxText under torchrun.
 # Needs Primus-Turbo built for JAX with DeepEP and FlyDSL, and the Primus MaxText patches on a MaxText with
 # RoutedMoE route()/_moe_body() (third_party/maxtext: set MAXTEXT_PATH=<Primus>/third_party/maxtext in the
 # rocm/jax-training image, whose own MaxText fork lacks them).
-# 8x MI355X: 10,933 tokens/s/device; gemma4_26B-bf16-pretrain.yaml (FSDP 8): 16,738.
+# 8x MI355X: 10,969 tokens/s/device; gemma4_26B-bf16-pretrain.yaml (FSDP 8): 16,738.
 env:
+  # Attention backward on CK's v3 kernels with bf16 (not fp32) atomics for dQ, as Megatron's Primus-Turbo
+  # attention: the image sets 1, which picks a ~1.7x slower MLA backward (Primus' default 0 does not override it).
+  NVTE_CK_IS_V3_ATOMIC_FP32: "0"
   # Tuned and measured at XLA GEMM autotune level 1 (Primus's default is 3). Set here, this and XLA_FLAGS_APPEND
   # below take precedence over values exported in the shell or passed with primus-cli --env.
   XLA_GPU_AUTOTUNE_LEVEL: "1"
-  # The executable timeouts leave room for the first steps, which compile and tune the grouped GEMM kernels.
-  XLA_FLAGS_APPEND: "--xla_gpu_first_collective_call_terminate_timeout_seconds=900 --xla_gpu_executable_terminate_timeout=900 --xla_gpu_executable_warn_stuck_timeout=120"
+  # Collectives on the compute stream: with DeepEP on the compute stream too, async collectives gain nothing
+  # (Qwen3: 4.6% slower). The executable timeouts leave room for the first steps, which compile and tune the
+  # grouped GEMM kernels.
+  XLA_FLAGS_APPEND: "--xla_gpu_disable_async_collectives=ALLREDUCE,ALLGATHER,REDUCESCATTER,COLLECTIVEBROADCAST,ALLTOALL,COLLECTIVEPERMUTE,RAGGEDALLTOALL --xla_gpu_first_collective_call_terminate_timeout_seconds=900 --xla_gpu_executable_terminate_timeout=900 --xla_gpu_executable_warn_stuck_timeout=120"
 
 modules:
   pre_trainer:
@@ -61,7 +65,7 @@ modules:
       # The grouped-GEMM buffer holds 2.0x the balanced (token, expert) pairs per GPU: the most loaded GPU needs up to 1.91x here (log_required_ragged_buffer_factor).
       # Pairs over it are dropped before the dispatch, so steps are dropless unless a GPU is that overloaded.
       use_turbo_deepep_dispatch: true
-      turbo_deepep_num_cu: 128
+      turbo_deepep_num_cu: 160
       ragged_buffer_factor: 2.0
 
       attention: "cudnn_flash_te"
