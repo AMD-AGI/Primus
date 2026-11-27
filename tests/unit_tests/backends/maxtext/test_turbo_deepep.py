@@ -197,11 +197,18 @@ def _num_gpus_with_deepep():
 
 
 @pytest.mark.skipif(_num_gpus_with_deepep() < 8, reason="needs 8 GPUs and Primus-Turbo DeepEP")
-def test_deepep_layer_matches_dense_reference():
-    """dispatch -> fan_out -> per-expert matmul -> fan_in -> combine equals the dense MoE, forward and backward.
+@pytest.mark.parametrize("mode", ["fan", "fused"])
+def test_deepep_layer_matches_dense_reference(mode):
+    """dispatch -> fan_out (or Turbo permute) -> per-expert matmul -> fan_in (or unpermute) -> combine equals the
+    dense MoE, forward and backward.
 
     Runs DeepEP the way MaxText uses it: 8 processes with one GPU each.
     """
+    if mode == "fused":
+        from primus_turbo.jax.lax import moe as turbo_moe
+
+        if not hasattr(turbo_moe, "permute_preprocess"):
+            pytest.skip("Primus-Turbo without the JAX permute / unpermute kernels")
     import os
     import socket
     import subprocess
@@ -220,7 +227,7 @@ def test_deepep_layer_matches_dense_reference():
         env.pop("CUDA_VISIBLE_DEVICES", None)
         procs.append(
             subprocess.Popen(
-                [sys.executable, worker, str(rank), "8", str(port)],
+                [sys.executable, worker, str(rank), "8", str(port), mode],
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,

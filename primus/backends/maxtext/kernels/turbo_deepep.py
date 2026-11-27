@@ -75,6 +75,15 @@ def _sized_recv_api():
     return _state["sized_recv"]
 
 
+def _fused_permute_api():
+    """Whether this Primus-Turbo has the fused permute / unpermute kernels (expert sort, gather, weighted sum)."""
+    if "fused_permute" not in _state:
+        from primus_turbo.jax.lax import moe as turbo_moe
+
+        _state["fused_permute"] = hasattr(turbo_moe, "permute_preprocess")
+    return _state["fused_permute"]
+
+
 def _zero_rows_from(a, n):
     """a with the rows from n on set to zero."""
     return jnp.where((jnp.arange(a.shape[0]) < n)[:, None], a, jnp.zeros((), a.dtype))
@@ -108,11 +117,13 @@ class DeepEPRouteMetadata:
     # moe_dispatch handle, consumed by moe_combine
     handle: Any
     # [rows] received-token row of each grouped-GEMM row (padding rows: num_recv_rows, out of range)
-    src_row: jax.Array
+    src_row: Optional[jax.Array]
     # [num_recv_rows, top_k] grouped-GEMM row of each received (token, slot) (none: rows, out of range)
-    slot_row: jax.Array
+    slot_row: Optional[jax.Array]
     # [num_recv_rows, top_k] routing weights of the received (token, slot) pairs
-    slot_weights: jax.Array
+    slot_weights: Optional[jax.Array]
+    # Primus-Turbo permute_preprocess row map (fused permute / unpermute path; the three above are None)
+    row_id_map: Optional[jax.Array] = None
 
 
 def _take_rows(a, idx):
@@ -333,33 +344,52 @@ def route(
     # local expert of every received (token, slot); local_experts marks "not on this rank" and sorts last
     slot_expert = jnp.where(recv_row_valid[:, None] & (recv_idx >= 0), recv_idx, local_experts).reshape(-1)
 
-    group_sizes = jnp.sum(jax.nn.one_hot(slot_expert, local_experts, dtype=jnp.int32), axis=0)
-    total = jnp.sum(group_sizes)
-    # pairs dropped before the dispatch (capped buffers); the receiver-side cap below then never cuts
-    has_overflow = dropped | (total > rows)
-    # Drop the (token, expert) pairs past the buffer, from the last experts on, as the ragged buffer does.
-    group_sizes = jnp.diff(jnp.minimum(jnp.cumsum(group_sizes), rows), prepend=0).astype(jnp.int32)
-    num_valid = jnp.minimum(total, rows)
+    row_id_map = None
+    if getattr(config, "turbo_deepep_fused_permute", True) and _fused_permute_api():
+        # Primus-Turbo kernels: expert-sorted layout (first `rows` pairs kept, overflow flagged), gather of the
+        # tokens and their weights; rows past the kept pairs are zero
+        topk_local = jnp.where(slot_expert < local_experts, slot_expert, -1).reshape(num_recv_rows, top_k)
+        row_id_map, group_sizes, cut = turbo_moe.permute_preprocess(topk_local.astype(jnp.int32), local_experts, rows)
+        has_overflow = dropped | cut
+        sorted_x, row_weights = turbo_moe.permute(recv_x, row_id_map, probs=recv_weights, capacity=rows)
+        sorted_x = sorted_x.astype(moe.dtype)
+        ends = jnp.cumsum(group_sizes)
+        row_ids = jnp.arange(rows, dtype=jnp.int32)
+        row_expert = jnp.where(
+            row_ids < ends[-1], jnp.searchsorted(ends, row_ids, side="right"), 0
+        ).astype(jnp.int32)
+        order = jnp.arange(rows, dtype=jnp.int32)  # unused on this path (only its shape is read)
+        src_row = slot_row = None
+        recv_weights = None
+    else:
+        group_sizes = jnp.sum(jax.nn.one_hot(slot_expert, local_experts, dtype=jnp.int32), axis=0)
+        total = jnp.sum(group_sizes)
+        # pairs dropped before the dispatch (capped buffers); the receiver-side cap below then never cuts
+        has_overflow = dropped | (total > rows)
+        # Drop the (token, expert) pairs past the buffer, from the last experts on, as the ragged buffer does.
+        group_sizes = jnp.diff(jnp.minimum(jnp.cumsum(group_sizes), rows), prepend=0).astype(jnp.int32)
+        num_valid = jnp.minimum(total, rows)
 
-    order = jnp.argsort(slot_expert, stable=True)[:rows]
-    row_valid = jnp.arange(rows) < num_valid
-    src_row = jnp.where(row_valid, order // top_k, num_recv_rows)
-    row_expert = jnp.where(row_valid, slot_expert[order], 0)
-    # inverse of `order` on the slots that got a row; the other slots point past the buffer
-    slot_row = (
-        jnp.full((num_recv_rows * top_k,), rows, jnp.int32)
-        .at[order]
-        .set(jnp.where(row_valid, jnp.arange(rows, dtype=jnp.int32), rows), unique_indices=True)
-        .reshape(num_recv_rows, top_k)
-    )
-    row_weights = jnp.where(row_valid, recv_weights.reshape(-1)[order], 0.0)
-    sorted_x = fan_out(recv_x, src_row, slot_row).astype(moe.dtype)
+        order = jnp.argsort(slot_expert, stable=True)[:rows]
+        row_valid = jnp.arange(rows) < num_valid
+        src_row = jnp.where(row_valid, order // top_k, num_recv_rows)
+        row_expert = jnp.where(row_valid, slot_expert[order], 0)
+        # inverse of `order` on the slots that got a row; the other slots point past the buffer
+        slot_row = (
+            jnp.full((num_recv_rows * top_k,), rows, jnp.int32)
+            .at[order]
+            .set(jnp.where(row_valid, jnp.arange(rows, dtype=jnp.int32), rows), unique_indices=True)
+            .reshape(num_recv_rows, top_k)
+        )
+        row_weights = jnp.where(row_valid, recv_weights.reshape(-1)[order], 0.0)
+        sorted_x = fan_out(recv_x, src_row, slot_row).astype(moe.dtype)
 
     if not _state["logged"]:
         _state["logged"] = True
         _log(
             f"Using Primus-Turbo DeepEP dispatch/combine (EP={num_ep}, local experts={local_experts}, "
-            f"receive rows={num_recv_rows}, grouped-GEMM rows={rows}, force_dropless={force_dropless})"
+            f"receive rows={num_recv_rows}, grouped-GEMM rows={rows}, force_dropless={force_dropless}, "
+            f"fused permute={row_id_map is not None})"
         )
 
     required_rbf = None
@@ -396,6 +426,7 @@ def route(
         src_row=src_row,
         slot_row=slot_row,
         slot_weights=recv_weights,
+        row_id_map=row_id_map,
     )
     return sorted_x, routing, metadata
 
@@ -408,15 +439,18 @@ def zero_padding_rows(activations, routing):
 
 def combine(moe, expert_output, routing, metadata, batch_size, sequence_length):
     """Sum each received token's routing-weighted grouped-GEMM rows and return them home with ``moe_combine``."""
-    from primus_turbo.jax.lax.moe import moe_combine
+    from primus_turbo.jax.lax.moe import moe_combine, unpermute
 
-    per_token = fan_in(
-        expert_output,
-        metadata.slot_weights,
-        metadata.slot_row,
-        metadata.src_row,
-        routing.sorted_selected_experts,
-    )
+    if metadata.row_id_map is not None:
+        per_token = unpermute(expert_output.astype(jnp.bfloat16), metadata.row_id_map, permuted_probs=routing.weights)
+    else:
+        per_token = fan_in(
+            expert_output,
+            metadata.slot_weights,
+            metadata.slot_row,
+            metadata.src_row,
+            routing.sorted_selected_experts,
+        )
     if not _sized_recv_api():
         # cached dispatch (combine backward) of an older Primus-Turbo: zero the gradient rows past num_recv
         per_token = _zero_grad_rows_from(

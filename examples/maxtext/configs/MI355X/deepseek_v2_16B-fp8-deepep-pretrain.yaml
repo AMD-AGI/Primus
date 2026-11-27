@@ -11,7 +11,7 @@ workspace: ./output
 # Needs Primus-Turbo built for JAX with DeepEP and FlyDSL, and the Primus MaxText patches on a MaxText with
 # RoutedMoE route()/_moe_body() (third_party/maxtext: set MAXTEXT_PATH=<Primus>/third_party/maxtext in the
 # rocm/jax-training image, whose own MaxText fork lacks them).
-# 8x MI355X: 31,442 tokens/s/device; deepseek_v2_16B-fp8-pretrain.yaml (FSDP 8): 38,954.
+# 8x MI355X: 33,306 tokens/s/device; deepseek_v2_16B-fp8-pretrain.yaml (FSDP 8): 38,954.
 env:
   # Attention backward on CK's v3 kernels with bf16 (not fp32) atomics for dQ, as Megatron's Primus-Turbo
   # attention: the image sets 1, which picks a ~1.7x slower MLA backward (Primus' default 0 does not override it).
@@ -69,6 +69,7 @@ modules:
       use_turbo_deepep_dispatch: true
       turbo_deepep_num_cu: 160
       ragged_buffer_factor: 1.25
+      turbo_deepep_fp8_dispatch: true   # tokens travel as e4m3 (1x128-block scales), bf16 gradients
 
       sharding_tolerance: 0.05
       # minimal_flash recomputes the expert GEMM inputs (custom calls, not named); keep them

@@ -6,7 +6,8 @@
 
 """One rank of test_turbo_deepep.test_deepep_layer_matches_dense_reference (one GPU per process).
 
-usage: deepep_layer_worker.py <rank> <num_ranks> <coordinator port>; exits non-zero on a mismatch.
+usage: deepep_layer_worker.py <rank> <num_ranks> <coordinator port> [fan|fused]; exits non-zero on a mismatch.
+fan: turbo_deepep.fan_out / fan_in (XLA); fused: Primus-Turbo permute_preprocess / permute / unpermute.
 """
 
 import sys
@@ -23,7 +24,7 @@ def _rel_err(x, ref):
     return np.linalg.norm(x - ref) / max(np.linalg.norm(ref), 1e-30)
 
 
-def _deepep_layer_worker(rank, num_ep, port):
+def _deepep_layer_worker(rank, num_ep, port, mode="fan"):
     """One of num_ep processes (one GPU each): the DeepEP MoE layer vs the dense reference on this rank's tokens."""
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
@@ -55,6 +56,16 @@ def _deepep_layer_worker(rank, num_ep, port):
         valid = jnp.arange(recv_x.shape[0]) < n_recv
         slot_expert = jnp.where(valid[:, None] & (recv_idx >= 0), recv_idx, local_experts).reshape(-1)
         rows = recv_x.shape[0] * top_k
+        if mode == "fused":
+            from primus_turbo.jax.lax.moe import permute, permute_preprocess, unpermute
+
+            topk_local = jnp.where(slot_expert < local_experts, slot_expert, -1).reshape(-1, top_k)
+            row_id_map, group_sizes, _ = permute_preprocess(topk_local, local_experts, rows)
+            xs, row_w = permute(recv_x, row_id_map, probs=recv_w, capacity=rows)
+            ends = jnp.cumsum(group_sizes)
+            expert = jnp.minimum(jnp.searchsorted(ends, jnp.arange(rows), side="right"), local_experts - 1)
+            y = jnp.einsum("rh,rhd->rd", xs, w_exp[expert]).astype(jnp.bfloat16)
+            return moe_combine(unpermute(y, row_id_map, permuted_probs=row_w), handle)
         order = jnp.argsort(slot_expert, stable=True)
         row_valid = jnp.arange(rows) < jnp.sum(slot_expert < local_experts)
         src_row = jnp.where(row_valid, order // top_k, recv_x.shape[0])
@@ -100,4 +111,4 @@ def _deepep_layer_worker(rank, num_ep, port):
 
 
 if __name__ == "__main__":
-    _deepep_layer_worker(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]))
+    _deepep_layer_worker(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:5])

@@ -13,7 +13,7 @@ workspace: ./output
 # Needs Primus-Turbo built for JAX with DeepEP and FlyDSL, and the Primus MaxText patches on a MaxText with
 # RoutedMoE route()/_moe_body() (third_party/maxtext: set MAXTEXT_PATH=<Primus>/third_party/maxtext in the
 # rocm/jax-training image, whose own MaxText fork lacks them).
-# 8x MI355X: 10,045 tokens/s/device; mixtral_8x7B-bf16-pretrain.yaml (EP 8, dense dispatch, capacity_factor 1): 11,195.
+# 8x MI355X: 10,016 tokens/s/device; mixtral_8x7B-bf16-pretrain.yaml (EP 8, dense dispatch, capacity_factor 1): 11,195.
 env:
   # The 8 per-GPU expert weights and their optimizer state are not all-gathered, but the grouped-GEMM
   # activations are large: give the XLA client pool more of the HBM than the image default (0.9).

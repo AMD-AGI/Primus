@@ -14,8 +14,8 @@ so every Primus-only MaxText config key is added here. From ROCm/maxtext release
 - ``jax_distributed_heartbeat_timeout_seconds`` (6d3eab29e)
 - ``use_turbo_grouped_gemm`` / ``turbo_grouped_gemm_backend`` / ``turbo_grouped_gemm_quant``
   plus their validation (a1efcbc98 .. 2fb48f50e)
-- ``use_turbo_deepep_dispatch`` / ``turbo_deepep_num_cu`` / ``turbo_deepep_fp8_dispatch`` (Primus-Turbo DeepEP, see
-  ``maxtext.moe.turbo_deepep``) plus their validation
+- ``use_turbo_deepep_dispatch`` / ``turbo_deepep_num_cu`` / ``turbo_deepep_fp8_dispatch`` /
+  ``turbo_deepep_fused_permute`` (Primus-Turbo DeepEP, see ``maxtext.moe.turbo_deepep``) plus their validation
 
 The fields live on a ``MaxTextConfig`` subclass that becomes the default
 ``config_class`` of ``pyconfig``. Fields that the installed MaxText already
@@ -89,6 +89,15 @@ def _new_fields(Field):
                 description="Send the dispatched tokens as FP8 E4M3 with 1x128-block scales (half the dispatch "
                 "traffic); they arrive dequantized and the gradients stay bfloat16. Needs emb_dim % 128 == 0 and a "
                 "primus_turbo with primus_turbo.jax.lax.moe.moe_dispatch_fp8.",
+            ),
+        ),
+        "turbo_deepep_fused_permute": (
+            bool,
+            Field(
+                True,
+                description="Sort the received tokens into the grouped-GEMM layout and sum the expert outputs back "
+                "with Primus-Turbo's fused permute / unpermute kernels (when the primus_turbo build provides "
+                "primus_turbo.jax.lax.moe.permute_preprocess); False uses XLA sort / gather / reduce.",
             ),
         ),
         "turbo_deepep_recv_token_factor": (
