@@ -287,8 +287,9 @@ _DEEPEP_ACT_NEW = (
       if isinstance(route_metadata, turbo_deepep.DeepEPRouteMetadata):
         # The grouped GEMMs leave the buffer-padding rows uninitialized (fp8 forward output, bf16/fp8 lhs
         # gradient). Zero them here, in the activation fusion: the next GEMM's per-tensor fp8 scale and the
-        # gradient flowing back into the up-projection then never see garbage.
-        intermediate_layer = turbo_deepep.zero_padding_rows(intermediate_layer, routing)
+        # gradient flowing back into the up-projection then never see garbage. On the fused-permute path the
+        # routing weights are applied here too (before the down projection).
+        intermediate_layer = turbo_deepep.activation_epilogue(intermediate_layer, routing, route_metadata)
 """
 )
 

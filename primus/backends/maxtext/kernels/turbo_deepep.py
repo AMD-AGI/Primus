@@ -15,6 +15,8 @@ patch. With ``use_turbo_deepep_dispatch: true`` the expert-parallel token exchan
              pairs are sorted by expert into the grouped-GEMM buffer.
   combine(): the grouped-GEMM rows are weighted by their routing weights and summed per received
              token -> ``moe_combine`` returns and sums the partial outputs on the token's home rank.
+             With Primus-Turbo's fused permute the weights scale the expert activations before the down
+             projection instead (activation_epilogue) and the rows are summed unweighted.
 
 Gradients flow through both exchanges (DeepEP's custom VJPs), including the router weights.
 
@@ -437,12 +439,25 @@ def zero_padding_rows(activations, routing):
     return jnp.where(rows < jnp.sum(routing.group_sizes), activations, jnp.zeros_like(activations))
 
 
+def activation_epilogue(activations, routing, metadata):
+    """The expert activations entering the down projection: padding rows zeroed and, on the fused-permute path,
+    each row scaled by its routing weight (wo(w * h) = w * wo(h)). Weighting the ffn-wide activation instead of
+    the emb-wide output keeps the weights' gradient and its saved operand at the narrower width; combine() then
+    sums the rows unweighted."""
+    activations = zero_padding_rows(activations, routing)
+    if metadata.row_id_map is None:
+        return activations
+    weighted = activations.astype(jnp.float32) * routing.weights[:, None].astype(jnp.float32)
+    return weighted.astype(activations.dtype)
+
+
 def combine(moe, expert_output, routing, metadata, batch_size, sequence_length):
     """Sum each received token's routing-weighted grouped-GEMM rows and return them home with ``moe_combine``."""
     from primus_turbo.jax.lax.moe import moe_combine, unpermute
 
     if metadata.row_id_map is not None:
-        per_token = unpermute(expert_output.astype(jnp.bfloat16), metadata.row_id_map, permuted_probs=routing.weights)
+        # rows already weighted in activation_epilogue()
+        per_token = unpermute(expert_output.astype(jnp.bfloat16), metadata.row_id_map)
     else:
         per_token = fan_in(
             expert_output,
