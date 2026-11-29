@@ -78,6 +78,17 @@ PY
         binds+=(--bind "$DLRM_DATA_SRC:/source-data:ro")
         export APPTAINERENV_DLRM_DATA_SRC=/source-data
     fi
+    if [[ -n "${DLRM_WHEELHOUSE:-}" ]]; then
+        test -d "$DLRM_WHEELHOUSE"
+        local logging_wheels=("$DLRM_WHEELHOUSE"/mlperf_logging-*.whl)
+        [[ ${#logging_wheels[@]} == 1 && -f "${logging_wheels[0]}" ]] || {
+            echo "DLRM_WHEELHOUSE must contain exactly one mlperf_logging wheel" >&2; exit 1;
+        }
+        binds+=(--bind "$DLRM_WHEELHOUSE:/dlrm-wheelhouse:ro")
+        export APPTAINERENV_PIP_NO_INDEX=1 APPTAINERENV_PIP_FIND_LINKS=/dlrm-wheelhouse
+        APPTAINERENV_MLPERF_LOGGING_WHEEL="/dlrm-wheelhouse/$(basename "${logging_wheels[0]}")"
+        export APPTAINERENV_MLPERF_LOGGING_WHEEL
+    fi
     if [[ -n "${DLRM_LOCAL_RANK_HCA_PREFIX:-}" ]]; then
         export APPTAINERENV_DLRM_LOCAL_RANK_HCA_PREFIX=$DLRM_LOCAL_RANK_HCA_PREFIX
         export APPTAINERENV_DLRM_LOCAL_RANK_HCA_PORT=${DLRM_LOCAL_RANK_HCA_PORT:-1}

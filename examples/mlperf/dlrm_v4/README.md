@@ -157,8 +157,8 @@ fixed-seed trials as a submission score.
 
 Prerequisites: an approved eight-node exclusive allocation, eight MI355X GPUs
 visible in their original local order on every node, a shared checkout/results
-directory, sufficient node-local NVMe and pinned-memory headroom, and access to
-the public Python requirements on the first preparation run. Use the site's
+directory, sufficient node-local NVMe and pinned-memory headroom, and the public
+Python requirements prepared as wheels below. Use the site's
 approved account, partition, image conversion and allocation procedures.
 
 First pull/convert the image in a site-permitted preparation allocation with
@@ -168,6 +168,25 @@ enough temporary scratch and RAM (do not convert it on a login node):
 export SIF=/shared/images/primus-v26.10.sif
 mkdir -p "$(dirname "$SIF")"
 apptainer pull "$SIF" docker://rocm/primus:v26.10@sha256:74f3095af3b6c6f0268c16e2d939a692499b00c136cd7dd94eb7847a7427cdcf
+```
+
+Prepare the four public dependency wheels on an Internet-connected preparation
+machine, then copy the wheelhouse to shared storage accessible to every node.
+The download explicitly targets Linux x86_64 / CPython 3.12 in the GA image;
+the MLCommons wheel is built from the immutable commit behind `6.1.0-rc2`.
+Lux compute nodes must not depend on reaching GitHub during preparation.
+
+```bash
+export WHEELHOUSE="$PWD/dlrm-wheelhouse"
+mkdir -p "$WHEELHOUSE"
+python3 -m pip download --only-binary=:all: --no-deps --dest "$WHEELHOUSE" \
+  --platform manylinux_2_27_x86_64 --platform manylinux_2_17_x86_64 \
+  --implementation cp --python-version 3.12 --abi cp312 --abi abi3 --abi none \
+  gin-config==0.5.0 polars-u64-idx==1.33.1 flydsl==0.2.4
+python3 -m pip wheel --no-deps --wheel-dir "$WHEELHOUSE" \
+  git+https://github.com/mlcommons/logging.git@8a0cc0558ab498b3b003b106d7eae0de19801876
+(cd "$WHEELHOUSE" && sha256sum ./*.whl > SHA256SUMS)
+# Copy this directory, including SHA256SUMS, to /shared/dlrm-wheelhouse.
 ```
 
 Then request eight nodes. Replace the two site/account values before running:
@@ -185,6 +204,8 @@ export DLRM_DATA_SRC=/shared/mlperf_dlrm_v4  # Downloaded dataset described abov
 export DATADIR="/mnt/bb/$SLURM_JOB_ID/dlrm-data"
 export DLRM_CACHE_ROOT="/mnt/bb/$SLURM_JOB_ID/dlrm-cache"
 export LOGDIR="$PWD/output/dlrm8x8-$SLURM_JOB_ID"
+export DLRM_WHEELHOUSE=/shared/dlrm-wheelhouse
+(cd "$DLRM_WHEELHOUSE" && sha256sum -c SHA256SUMS)
 export DLRM_LUX_IONIC=1 SEED=701
 bash examples/mlperf/dlrm_v4/run_with_apptainer_slurm.sh --prepare-only
 bash examples/mlperf/dlrm_v4/run_with_apptainer_slurm.sh
@@ -198,6 +219,13 @@ whose links point into this SIF's own ROCm SDK; it does not modify the SIF, writ
 to root-owned `/opt`, or require fakeroot. Dependencies persist within the job;
 each invocation gets separate compiler caches and `/tmp`. Package preparation
 does not execute the model or move model warmup outside native INIT.
+
+With `DLRM_WHEELHOUSE`, all four packages are installed using standard pip
+`--no-index`/`--find-links`; the logging wheel bypasses the hook's normal Git
+clone. Exactly one `mlperf_logging-*.whl` is required. The hook checks its
+installed archive SHA256 before reusing it. Without a wheelhouse, the original
+online installation path remains available and needs Python-index/GitHub
+access. `MLPERF_LOGGING_WHEEL` is the underlying optional hook input.
 
 `DLRM_LUX_IONIC=1` explicitly selects the site's same-index GPU/Ionic-HCA map,
 IB-CAST/QPS2/RO0/GID1 and host verbs providers. The wrapper checks all eight

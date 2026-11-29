@@ -145,6 +145,28 @@ else:
         result = self.run_script("--node", FAKE_RC="23")
         self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
 
+    def test_node_offline_wheelhouse_is_bound_and_selected(self):
+        wheels = self.base / "wheels"
+        wheels.mkdir()
+        (wheels / "mlperf_logging-4.1.67-py3-none-any.whl").touch()
+        result = self.run_script("--node", DLRM_WHEELHOUSE=str(wheels))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        call = self.calls()[0]
+        self.assertIn(str(wheels) + ":/dlrm-wheelhouse:ro", call["argv"])
+        self.assertEqual(call["env"]["APPTAINERENV_PIP_NO_INDEX"], "1")
+        self.assertEqual(
+            call["env"]["APPTAINERENV_MLPERF_LOGGING_WHEEL"],
+            "/dlrm-wheelhouse/mlperf_logging-4.1.67-py3-none-any.whl",
+        )
+
+    def test_node_offline_wheelhouse_rejects_missing_logging_wheel(self):
+        wheels = self.base / "wheels"
+        wheels.mkdir()
+        result = self.run_script("--node", DLRM_WHEELHOUSE=str(wheels))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exactly one mlperf_logging wheel", result.stderr)
+        self.assertFalse(self.capture.exists())
+
     def test_node_rejects_invalid_scheduler_rank_before_runtime(self):
         result = self.run_script("--node", SLURM_NODEID="8")
         self.assertNotEqual(result.returncode, 0)
