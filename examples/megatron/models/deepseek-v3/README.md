@@ -72,8 +72,8 @@ weights too: their wgrads accumulate straight into `main_grad`.
 **MXFP8.** `EXP=examples/megatron/configs/MI455X/deepseek_v3-MXFP8-pretrain.yaml` runs the proxy in MXFP8
 (`fp8: e4m3`, `fp8_recipe: mxfp8`: E4M3 data, one E8M0 scale per 32 values along each GEMM's reduction
 dimension), quantized by Primus-Turbo; TransformerEngine's autocast stays off on gfx1250 and the LM head
-stays BF16. It needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs, through `TURBO_DIR` until the default
-image has one. It quantizes the MLA and shared-expert linears and the routed experts:
+stays BF16. It needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs (Primus-Turbo #668 or later), through
+`TURBO_DIR` until the default image has one. It quantizes the MLA and shared-expert linears and the routed experts:
 
 - MegaMoE (EP 2 to 8, so the 4-GPU defaults): the yaml's `turbo_mega_moe_precision: mxfp8`;
   `--turbo_mega_moe_precision bf16` keeps the routed experts BF16.

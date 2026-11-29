@@ -110,6 +110,8 @@ bumping `_version`.
 
 Not supported on the fp8 path: CUDA-graph capture, which the op itself rejects — the replayed
 forward runs while the op still holds a live symmetric buffer and a cross-rank spin-wait handshake.
+On gfx1250 the mxfp8 experts compute SiLU-SwiGLU without a `glu_linear_offset`: a SiLU config with no
+`activation_func_clamp_value` that sets one raises a `ValueError` when the layer is built.
 
 The following model settings are **required** — MegaMoE asserts on anything else:
 

@@ -97,6 +97,19 @@ def test_mxfp8_consumer_needs_gfx1250_and_turbos_handoff(monkeypatch, gfx1250, t
         assert gather.validate_gather_quant_config(config()) == (True, True)
 
 
+def test_mxfp8_consumer_names_the_fp8_format(monkeypatch):
+    """fp8='hybrid' with the MXFP8 recipe is refused for its format, not sent to the MXFP4 requirements."""
+    import primus.core.utils.gpu_arch as gpu_arch
+
+    monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: True)
+    module = ModuleType("primus_turbo.pytorch.ops.grouped_mlp_fp8")
+    module.CONSUMES_PERMUTE_SEAM_MXFP8 = True
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    hybrid = config(fp4=None, fp4_recipe=None, fp8="hybrid", fp8_recipe="mxfp8")
+    with pytest.raises(ValueError, match="requires fp8='e4m3'"):
+        gather.validate_gather_quant_config(hybrid)
+
+
 def test_backward_requires_forward():
     with pytest.raises(ValueError, match="requires moe_permute_quant_fusion"):
         gather.validate_gather_quant_config(config(moe_permute_quant_fusion=False))

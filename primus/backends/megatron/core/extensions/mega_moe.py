@@ -333,8 +333,8 @@ class MegaMoEFP8Experts(MegaMoEExperts):
     def forward(self, x, topk_idx, topk_weights):
         # only passed when set, so a Primus-Turbo without the argument still runs
         accum = {"fuse_wgrad_accum_pattern": self.wgrad_accum_pattern} if self.wgrad_accum_pattern else {}
-        # A stage1 that takes stage2's activation checks it before its dispatch prologue, so one the stages
-        # cannot compute fails before any rank has sent anything.
+        # stage2 owns the activation. A stage1 that takes it too checks it before its dispatch prologue, so an
+        # activation the stages cannot compute fails before any rank has sent anything.
         act = {"activation": self.activation} if _takes(fused_mega_moe_fp8_stage1, "activation") else {}
         w1, b1 = self.fc1_weight()
         l1_out, dwib, handle, state = fused_mega_moe_fp8_stage1(

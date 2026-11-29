@@ -1,7 +1,8 @@
-# MoE gather and MXFP4 quantization fusion
+# MoE gather and MXFP4 / MXFP8 quantization fusion
 
 This experimental, opt-in path avoids materializing the BF16 expert-ordered
-activation and output-gradient tensors before grouped MXFP4 quantization.
+activation and output-gradient tensors before grouped MXFP4 quantization, or before
+grouped MXFP8 quantization on gfx1250.
 The quantizer reads original token rows through a destination-to-source map.
 Required expert output combination and input-gradient reduction remain unchanged.
 
@@ -34,7 +35,7 @@ moe_permute_quant_fusion: true
 moe_backward_permute_quant_fusion: true
 ```
 
-On MI455X/gfx1250 the fused grouped MXFP8 MLP takes the same handoff: `fp8: e4m3` and
+On gfx1250 the fused grouped MXFP8 MLP takes the same handoff: `fp8: e4m3` and
 `fp8_recipe: mxfp8` replace the `fp4` pair, with a Primus-Turbo whose `grouped_mlp_fp8`
 exports `CONSUMES_PERMUTE_SEAM_MXFP8`. Any other MXFP8 setup is refused.
 

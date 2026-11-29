@@ -48,6 +48,8 @@ def _ctx(params) -> PatchContext:
 
 _NO_GEMM = "quantizes only in Primus-Turbo's GEMMs"
 _OLD_TURBO = "needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs"
+_NOT_E4M3 = "needs fp8='e4m3'"
+_PARAM_GATHER = "does not take --fp8-param-gather"
 
 
 @pytest.mark.parametrize(
@@ -56,6 +58,9 @@ _OLD_TURBO = "needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs"
         ({}, True, True, None),
         (_NO_TURBO_GEMM, True, True, _NO_GEMM),  # nothing would quantize: TE's autocast stays off there
         ({}, True, False, _OLD_TURBO),  # its MXFP8 GEMM would fall back to a backend that is wrong there
+        (dict(fp8="hybrid"), True, True, _NOT_E4M3),  # Primus-Turbo's gfx1250 MXFP8 GEMMs take E4M3 only
+        (dict(fp8_param_gather=True), True, True, _PARAM_GATHER),  # TE would build MXFP8 primary weights
+        (dict(fp8="hybrid", fp8_param_gather=True), False, False, None),  # TE's MXFP8 elsewhere
         (_NO_TURBO_GEMM, False, False, None),  # TE's MXFP8 elsewhere
         (dict(fp8_recipe="tensorwise", **_NO_TURBO_GEMM), True, False, None),
     ],

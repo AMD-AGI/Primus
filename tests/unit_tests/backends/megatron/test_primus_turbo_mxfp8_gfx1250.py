@@ -179,8 +179,10 @@ def _accumulate_mxfp8_wgrad(weight, inputs, grad_outputs, *, fused, group_lens=N
     reason="needs MXFP8 and a Primus-Turbo that reports its MXFP8 wgrad accumulation",
 )
 @pytest.mark.parametrize("grouped", [False, True])
-def test_mxfp8_fused_wgrad_matches_unfused(grouped, main_grad_dtype=torch.bfloat16):
-    """The beta=1 GEMM against the framework's add, on top of an existing gradient, two micro-batches."""
+@pytest.mark.parametrize("main_grad_dtype", [torch.bfloat16, torch.float32])
+def test_mxfp8_fused_wgrad_matches_unfused(grouped, main_grad_dtype):
+    """The beta=1 GEMM against the framework's add, on top of an existing gradient, two micro-batches, into a
+    bf16 ``main_grad`` (the MI455X recipes') and an fp32 one (Megatron's default)."""
     torch.manual_seed(42)
     if grouped:
         G, m, n, k = 4, 256, 512, 384

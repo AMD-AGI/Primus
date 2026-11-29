@@ -27,13 +27,14 @@ def validate_gather_quant_config(args):
         "fp4": "e2m1",
         "fp4_recipe": "mxfp4",
     }
-    if (getattr(args, "fp8", None), getattr(args, "fp8_recipe", None)) == ("e4m3", "mxfp8"):
+    if getattr(args, "fp8", None) and getattr(args, "fp8_recipe", None) == "mxfp8":
         if not _mxfp8_takes_handoff():
             raise ValueError(
                 "moe_permute_quant_fusion with fp8_recipe='mxfp8' needs gfx1250 and a Primus-Turbo whose "
                 "grouped_mlp_fp8 exports CONSUMES_PERMUTE_SEAM_MXFP8"
             )
         del required["fp4"], required["fp4_recipe"]
+        required["fp8"] = "e4m3"  # the format the gfx1250 MXFP8 MLP takes (not hybrid)
     for name, expected in required.items():
         if getattr(args, name, None) != expected:
             raise ValueError(f"moe_permute_quant_fusion requires {name}={expected!r}")
