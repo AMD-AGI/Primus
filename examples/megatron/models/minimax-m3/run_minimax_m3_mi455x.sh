@@ -306,6 +306,25 @@ if [[ -n "${TURBO_DIR}" ]]; then
     )
 fi
 
+# The two switches are passed below from the variables resolved above. Their raw "--name value"
+# tokens are dropped here, so that Primus does not read them a second time (it would take "no" as true).
+strip_switches() {
+    local skip=0 a
+    for a in "$@"; do
+        if ((skip)); then
+            skip=0
+            continue
+        fi
+        case "$a" in
+            --use_turbo_mega_moe | --gradient_accumulation_fusion) skip=1 ;;
+            --use_turbo_mega_moe=* | --gradient_accumulation_fusion=*) ;;
+            *) printf '%s\0' "$a" ;;
+        esac
+    done
+}
+KEPT_ARGS=()
+mapfile -d '' -t KEPT_ARGS < <(strip_switches "$@")
+
 LOG_DIR="${PRIMUS_WORKSPACE:-output}/${PRIMUS_TEAM}/${PRIMUS_USER}/${PRIMUS_EXP_NAME}"
 mkdir -p "${LOG_DIR}"
 ./primus-cli direct "${ENV_ARGS[@]}" -- train pretrain --config "${EXP}" \
@@ -325,4 +344,4 @@ mkdir -p "${LOG_DIR}"
     --use_pytorch_profiler "${PROFILE}" \
     --profile_step_start 6 \
     --profile_step_end 8 \
-    "$@" 2>&1 | tee "${LOG_DIR}/train.log"
+    ${KEPT_ARGS[@]+"${KEPT_ARGS[@]}"} 2>&1 | tee "${LOG_DIR}/train.log"

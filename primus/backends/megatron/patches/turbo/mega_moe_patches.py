@@ -138,8 +138,8 @@ def patch_mega_moe_weight_generation(ctx: PatchContext):
 
 def _bucket_groups(ddp_models):
     for model in ddp_models:
-        yield from model.bucket_groups
-        yield from model.expert_parallel_bucket_groups
+        yield from getattr(model, "bucket_groups", ())
+        yield from getattr(model, "expert_parallel_bucket_groups", ())
 
 
 def finish_issued_grad_reduce(ddp_models) -> int:
@@ -206,7 +206,12 @@ def patch_mega_moe_grad_reduce_order(ctx: PatchContext):
     def is_ordered() -> bool:
         # finish_grad_sync twice in an iteration is only safe with Megatron's own early drain,
         # which keeps this flag on each bucket group
-        if not all(hasattr(group, "grad_reduce_finished") for group in _bucket_groups(ddp_models)):
+        if not all(
+            hasattr(model, "bucket_groups")
+            and hasattr(model, "expert_parallel_bucket_groups")
+            and all(hasattr(group, "grad_reduce_finished") for group in _bucket_groups([model]))
+            for model in ddp_models
+        ):
             warning_rank_0(
                 f"{patch} off: this Megatron cannot finish a reduce-scatter early. MegaMoE with "
                 "overlap_grad_reduce can hang on gfx1250: turn overlap_grad_reduce off"

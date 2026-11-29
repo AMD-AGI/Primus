@@ -184,6 +184,7 @@ def test_probe_is_a_function_of_the_shape(walk):
     """The check's inputs: the same on every call (every rank, a resumed run), and shaped like the
     forward's: -inf exactly on the dead slots of the order the kernel reads, lse their logsumexp,
     block scores +inf on the own block and -inf past it."""
+    pytest.importorskip("flydsl")
     _, O = _mods()
     S, B, G, heads, K = 640, 2, 2, 8, 8
     NB = -(-S // BLOCK)
