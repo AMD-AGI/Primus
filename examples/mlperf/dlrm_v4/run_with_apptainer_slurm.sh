@@ -14,7 +14,7 @@ container_run() {
     export NODE_RANK=$rank MASTER_ADDR=$master MASTER_PORT=$port
     export PRIMUS_PATH=/workspace/Primus DLRM_DATA_PATH=/data DLRM_OUTPUT_DIR=/results
     export PRIMUS_WORKSPACE=/results/workspace MLPERF_LOG_PATH=/results/mlperf_logging.out
-    export TRAIN_LOG_FILE=/results/train.log
+    export TRAIN_LOG_FILE=/results/train.log TRAIN_LOG=/results/primus-cli.log
     export HOME=/dlrm-cache/home TMPDIR=/tmp PRIMUS_CACHE_ROOT=/dlrm-cache/run/primus
     export TRITON_CACHE_DIR=/dlrm-cache/run/triton TORCH_EXTENSIONS_DIR=/dlrm-cache/run/torch
     export FLYDSL_AUTOTUNE_CACHE_DIR=/dlrm-cache/run/flydsl-autotune
