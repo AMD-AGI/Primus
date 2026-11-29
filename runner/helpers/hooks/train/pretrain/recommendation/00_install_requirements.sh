@@ -21,6 +21,17 @@ PRIVATE_REQ_FILE="${SCRIPT_DIR}/requirements-recommendation-private.txt"
 # Set and empty: no private packages (the trainer then uses the image's versions).
 PRIVATE_SITE="${PRIMUS_RECOMMENDATION_SITE-/opt/primus-recommendation/site-packages}"
 MLPERF_LOGGING_REF="${MLPERF_LOGGING_REF:-6.1.0-rc2}"
+# A writable target is needed for non-root SIF runs. The launcher must also put
+# this directory on PYTHONPATH before invoking primus-cli (including its hooks).
+BASE_SITE="${PRIMUS_RECOMMENDATION_BASE_SITE:-}"
+base_install=()
+if [[ -n "$BASE_SITE" ]]; then
+    mkdir -p "$BASE_SITE"
+    export PYTHONPATH="${BASE_SITE}${PYTHONPATH:+:$PYTHONPATH}"
+    base_install=(--target "$BASE_SITE" --upgrade)
+    # execute_hooks.sh propagates this to later hooks and the training process.
+    echo "env.PYTHONPATH=${PYTHONPATH}"
+fi
 
 if [[ ! -e /opt/rocm/bin/hipcc ]]; then
     rocm="${ROCM_PATH:-}"
@@ -87,8 +98,8 @@ for n in ("torch", "torchrec", "fbgemm-gpu", "fbgemm-gpu-nightly-rocm", "triton"
 }
 before=$(stack)
 echo "[+] Installing recommendation dependencies (--no-deps)..."
-pip install --no-deps -r "$REQ_FILE"
-pip install --no-deps --force-reinstall "git+https://github.com/mlcommons/logging.git@${MLPERF_LOGGING_REF}"
+pip install --no-deps "${base_install[@]}" -r "$REQ_FILE"
+pip install --no-deps "${base_install[@]}" --force-reinstall "git+https://github.com/mlcommons/logging.git@${MLPERF_LOGGING_REF}"
 after=$(stack)
 if [[ "$before" != "$after" ]]; then
     echo "[ERROR] recommendation: the install changed the image's stack:" >&2
