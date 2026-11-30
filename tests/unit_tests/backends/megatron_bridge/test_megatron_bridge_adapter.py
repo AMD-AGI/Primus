@@ -299,7 +299,7 @@ def test_install_nvrx_inprocess_stub_when_inprocess_removed(adapter, fake_nvrx):
     stub = sys.modules["nvidia_resiliency_ext.inprocess"]
     assert sys.modules["nvidia_resiliency_ext"].inprocess is stub
 
-    # Bridge's module-level import resolves, and the placeholder works in the
+    # Bridge's module-level import resolves, and the sentinel works in the
     # annotations Bridge uses (Optional[CallWrapper] / CallWrapper | None).
     from nvidia_resiliency_ext.inprocess import CallWrapper
 
@@ -328,7 +328,7 @@ def test_install_nvrx_inprocess_stub_noop_when_inprocess_present(adapter, fake_n
     assert "nvidia_resiliency_ext.inprocess" not in sys.modules
     from nvidia_resiliency_ext.inprocess import CallWrapper
 
-    assert CallWrapper is not adapter._NvrxCallWrapperPlaceholder
+    assert CallWrapper is not adapter._NvrxCallWrapperSentinel
 
 
 def test_install_nvrx_inprocess_stub_noop_when_package_missing(adapter, fake_nvrx, monkeypatch):

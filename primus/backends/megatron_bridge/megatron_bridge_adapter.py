@@ -418,10 +418,6 @@ def _install_bridge_optional_stubs() -> list[str]:
     return stubbed
 
 
-# ---------------------------------------------------------------------------
-# nvidia-resiliency-ext ``inprocess`` compatibility stub
-# ---------------------------------------------------------------------------
-#
 # nvidia-resiliency-ext 0.7.1 removed in-process restart, including the whole
 # ``nvidia_resiliency_ext.inprocess`` package (NVIDIA/nvidia-resiliency-ext#453);
 # NVIDIA's replacement is InJob restart through ``ft_launcher``. Megatron-Bridge
@@ -435,9 +431,13 @@ def _install_bridge_optional_stubs() -> list[str]:
 #
 # The stub is installed only when nvidia-resiliency-ext is present but has no
 # ``inprocess`` subpackage, so it is a no-op on <= 0.7.0. It exposes a
-# ``CallWrapper`` placeholder (valid in annotations, raises if instantiated);
+# ``CallWrapper`` sentinel (valid in annotations, raises if instantiated);
 # any other attribute raises an AttributeError that explains the removal, so
-# enabling in-process restart fails loudly instead of half-working.
+# enabling in-process restart fails loudly instead of half-working. Unlike the
+# permissive stubs above (a sentinel for every name), this stub is strict:
+# Bridge's restart code chains attributes (``inprocess.abort.Abort``), which a
+# per-name sentinel would turn into an unclear "type object has no attribute"
+# error.
 #
 # Remove once the vendored Megatron-Bridge no longer imports
 # ``nvidia_resiliency_ext.inprocess`` at module level.
@@ -453,10 +453,10 @@ _NVRX_INPROCESS_REMOVED_MSG = (
 )
 
 
-class _NvrxCallWrapperPlaceholder:
+class _NvrxCallWrapperSentinel:
     """Stand-in for ``nvidia_resiliency_ext.inprocess.CallWrapper``.
 
-    Megatron-Bridge only uses ``CallWrapper`` in annotations, so the placeholder
+    Megatron-Bridge only uses ``CallWrapper`` in annotations, so the sentinel
     must be a real class (``CallWrapper | None`` and ``Optional[CallWrapper]``
     both need a type). Instantiating it is a hard error: only
     nvidia-resiliency-ext's in-process restart wrapper ever creates one.
@@ -477,7 +477,7 @@ class _NvrxInprocessStub(ModuleType):
         self.__spec__ = None
         self.__package__ = name
         self.__all__ = ["CallWrapper"]
-        self.CallWrapper = _NvrxCallWrapperPlaceholder
+        self.CallWrapper = _NvrxCallWrapperSentinel
 
     def __getattr__(self, name: str) -> Any:
         # Dunders stay plain AttributeErrors: Primus patch infra and importlib
@@ -493,6 +493,10 @@ def _install_nvrx_inprocess_stub() -> bool:
     Acts only when the top-level ``nvidia_resiliency_ext`` package imports and
     has no ``inprocess`` subpackage. When ``inprocess`` exists it is left alone
     (and not imported here), so a broken install still surfaces its real error.
+    That is why detection uses ``find_spec`` instead of the trial import the
+    stubs above use: a trial import can't tell "removed" from "present but
+    failing to import", and stubbing the latter would blame the 0.7.1 removal
+    for an unrelated error.
     When nvidia-resiliency-ext is not installed at all nothing is stubbed
     either; that stays a plain missing-dependency error.
 
