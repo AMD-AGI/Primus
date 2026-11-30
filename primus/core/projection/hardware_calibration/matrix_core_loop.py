@@ -7,8 +7,10 @@
 """Matrix-core loop: the compute clock read from the shader-cycle counter.
 
 A FlyDSL kernel in which every wave loads one A and one B fragment, then
-issues back-to-back bf16 WMMAs on them into independent accumulators -- not a
-GEMM, just matrix-core work with no memory traffic in the loop.  Lane 0 of
+issues back-to-back WMMAs on them into independent accumulators -- not a
+GEMM, just matrix-core work with no memory traffic in the loop.  Two variants:
+``bf16`` (16x16x32 bf16 WMMA) and ``mx8`` (16x16x128 FP8 E4M3 WMMA with E8M0
+block scales, the instruction of MXFP8 GEMMs).  Lane 0 of
 each wave reads the shader-cycle counter and the constant-rate real-time
 counter around the loop.  Two clocks follow from one run:
 
@@ -19,7 +21,10 @@ counter around the loop.  Two clocks follow from one run:
   (see :func:`~primus.core.projection.hardware_calibration.compute_clock.mfma_bound_clock_mhz`),
   i.e. the cycle-counter clock times the loop's matrix-core utilisation.
 
-Runs only where FlyDSL is installed and the part has its 16x16x32 bf16 WMMA.
+Each run also reports the FLOPs per CU per clock it sustained at the cycle-counter clock: the measured matrix
+rate of that instruction, e.g. for a part whose MX8 rate is not known from a table.
+
+Runs only where FlyDSL is installed and the part has the variant's WMMA.
 No ``from __future__ import annotations`` here: FlyDSL reads the kernel's
 ``Constexpr`` annotations at runtime.
 """
@@ -38,15 +43,22 @@ _WMMA_LOOP_ARCHS = ("gfx1250",)
 WAVE_SIZE = 32
 WAVES_PER_CU = 16
 _N_ACC = 8  # independent accumulators per wave, enough to cover the WMMA latency
-_WMMA_M, _WMMA_N, _WMMA_K = 16, 16, 32
-FLOPS_PER_WMMA = 2 * _WMMA_M * _WMMA_N * _WMMA_K
+_WMMA_M, _WMMA_N = 16, 16
+# K per WMMA and the int32 words of one lane's A / B fragment, per variant
+_WMMA_K = {"bf16": 32, "mx8": 128}
+_FRAG_WORDS = {"bf16": 8, "mx8": 16}
+LOOP_DTYPES = tuple(_WMMA_K)
+FLOPS_PER_WMMA = {dt: 2 * _WMMA_M * _WMMA_N * k for dt, k in _WMMA_K.items()}
+_E8M0_ONE = 0x7F  # E8M0 scale byte for 2^0
 
 _TARGET_KERNEL_MS = 100.0
 _PROBE_ITERS = 2000
 
 
-def matrix_loop_unavailable_reason(gcn_arch: Optional[str]) -> Optional[str]:
-    """Why the loop cannot run on *gcn_arch*, or *None* if it can."""
+def matrix_loop_unavailable_reason(gcn_arch: Optional[str], dtype: str = "bf16") -> Optional[str]:
+    """Why the *dtype* loop cannot run on *gcn_arch*, or *None* if it can."""
+    if dtype not in LOOP_DTYPES:
+        return f"no {dtype} matrix-core loop (variants: {', '.join(LOOP_DTYPES)})"
     if gcn_arch not in _WMMA_LOOP_ARCHS:
         return f"no matrix-core loop for {gcn_arch}"
     if importlib.util.find_spec("flydsl") is None:
@@ -55,8 +67,8 @@ def matrix_loop_unavailable_reason(gcn_arch: Optional[str]) -> Optional[str]:
 
 
 @functools.lru_cache(maxsize=None)
-def _build_launcher():
-    """The FlyDSL launcher, built on first use so importing this module never needs FlyDSL."""
+def _build_launcher(dtype: str = "bf16"):
+    """The *dtype* variant's FlyDSL launcher, built on first use so importing this module never needs FlyDSL."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl._mlir import ir
@@ -86,11 +98,31 @@ def _build_launcher():
     def counter(intrinsic):
         return fx.Int64(llvm.call_intrinsic(T.i64, intrinsic, [], [], []))
 
+    words = _FRAG_WORDS[dtype]
+    frag_bytes = 4 * words
+
     def fragment(res, byte_off):
-        lo = Vec(load_b128(res, byte_off))
-        frag = fx.make_rmem_tensor(8, fx.Int32)
-        frag.store(lo.shuffle(Vec(load_b128(res, byte_off + fx.Int32(16))), list(range(8))))
+        v = [Vec(load_b128(res, byte_off + fx.Int32(16 * j))) for j in range(words // 4)]
+        lo8 = list(range(8))
+        joined = v[0].shuffle(v[1], lo8)
+        if words == 16:
+            joined = joined.shuffle(v[2].shuffle(v[3], lo8), list(range(16)))
+        frag = fx.make_rmem_tensor(words, fx.Int32)
+        frag.store(joined)
         return frag
+
+    # Plain helpers, called from the kernel: FlyDSL rewrites control flow inside the kernel body itself.
+    def mma_op():  # built inside the kernel: it needs the MLIR context
+        if dtype == "mx8":
+            f8 = fx.Float8E4M3FN
+            return fx.rocdl.WMMAScale(_WMMA_M, _WMMA_N, _WMMA_K[dtype], f8, f8, fx.Float32)
+        return fx.rocdl.WMMA(_WMMA_M, _WMMA_N, _WMMA_K[dtype], fx.BFloat16, fx.Float32)
+
+    def mma(atom, c, a, b, scale):
+        if dtype == "mx8":
+            fx.gemm(atom, c, a, b, c, scale_a=scale, scale_b=scale)
+        else:
+            fx.gemm(atom, c, a, b, c)
 
     @flyc.jit
     def launch(
@@ -102,15 +134,17 @@ def _build_launcher():
         block: fx.Constexpr[int],
         stream: fx.Stream,
     ):
-        @flyc.kernel(name="primus_calib_matrix_core_loop_bf16", known_block_size=[block, 1, 1])
+        @flyc.kernel(name=f"primus_calib_matrix_core_loop_{dtype}", known_block_size=[block, 1, 1])
         def kernel(arg_src: fx.Tensor, arg_out: fx.Tensor, arg_times: fx.Tensor, n_iter: fx.Int32):
             tid = fx.Int32(fx.thread_idx.x)
             gtid = fx.Int32(fx.block_idx.x) * fx.Int32(block) + tid
             lane = tid % fx.Int32(WAVE_SIZE)
             src, out, times = rsrc(arg_src), rsrc(arg_out), rsrc(arg_times)
-            a = fragment(src, lane * fx.Int32(32))
-            b = fragment(src, lane * fx.Int32(32) + fx.Int32(WAVE_SIZE * 32))
-            atom = fx.make_mma_atom(fx.rocdl.WMMA(_WMMA_M, _WMMA_N, _WMMA_K, fx.BFloat16, fx.Float32))
+            a = fragment(src, lane * fx.Int32(frag_bytes))
+            b = fragment(src, lane * fx.Int32(frag_bytes) + fx.Int32(WAVE_SIZE * frag_bytes))
+            # mx8: one E8M0 scale word per operand (4 bytes of 2^0, read from the source so it is not folded)
+            scale = Vec(load_b128(src, fx.Int32(2 * WAVE_SIZE * frag_bytes)))[0]
+            atom = fx.make_mma_atom(mma_op())
             acc = [fx.make_rmem_tensor(8, fx.Float32) for _ in range_constexpr(_N_ACC)]
             for c in acc:
                 c.store(Vec.filled(8, 0.0, fx.Float32))
@@ -118,7 +152,7 @@ def _build_launcher():
             rt0 = counter("llvm.readsteadycounter")
             for _ in range(n_iter):
                 for c in acc:
-                    fx.gemm(atom, c, a, b, c)
+                    mma(atom, c, a, b, scale)
             cyc1 = counter("llvm.readcyclecounter")
             rt1 = counter("llvm.readsteadycounter")
             # The accumulators are stored so the loop is not dead code.
@@ -188,21 +222,31 @@ def run_matrix_core_loop(
     min_settle_s: float = 1.0,
     trials: int = 5,
     target_kernel_ms: float = _TARGET_KERNEL_MS,
+    dtype: str = "bf16",
 ) -> Dict[str, Any]:
-    """Run the loop on *device* until its clock settles, then time *trials* launches.
+    """Run the *dtype* loop on *device* until its clock settles, then time *trials* launches.
 
-    Returns the median trial: kernel time, achieved TFLOPS, the bf16 FLOPs
-    issued (for the matrix-core-rate clock), and the cycle-counter clock with
-    its per-wave spread.  When a :class:`ClockSampler` is given, the timed
-    launches run inside its window.
+    Returns the median trial: kernel time, achieved TFLOPS, the FLOPs issued
+    (for the matrix-core-rate clock), the cycle-counter clock with its per-wave
+    spread, and the FLOPs per CU per clock sustained at that clock.  When a
+    :class:`ClockSampler` is given, the timed launches run inside its window.
     """
     import torch
 
-    launch = _build_launcher()
+    if dtype not in LOOP_DTYPES:
+        raise ValueError(f"no {dtype} matrix-core loop (variants: {', '.join(LOOP_DTYPES)})")
+    launch = _build_launcher(dtype)
     block = WAVES_PER_CU * WAVE_SIZE
     grid = num_cus
     waves = grid * WAVES_PER_CU
-    src = torch.randn(2 * WAVE_SIZE * 16, dtype=torch.bfloat16, device=device)
+    frag_bytes = 4 * _FRAG_WORDS[dtype]
+    if dtype == "mx8":
+        # small integers as E4M3 bytes for A / B, then a 16-byte block of E8M0 scale bytes
+        ops = torch.randint(-4, 5, (2 * WAVE_SIZE * frag_bytes,), device=device).to(torch.float8_e4m3fn)
+        scales = torch.full((16,), _E8M0_ONE, dtype=torch.uint8, device=device)
+        src = torch.cat([ops.view(torch.uint8), scales])
+    else:
+        src = torch.randn(2 * WAVE_SIZE * frag_bytes // 2 + 8, dtype=torch.bfloat16, device=device)
     out = torch.empty(grid * block * 4, dtype=torch.float32, device=device)
     times = torch.zeros(waves * 4, dtype=torch.int64, device=device)
     stream = torch.cuda.current_stream(device)
@@ -229,13 +273,15 @@ def run_matrix_core_loop(
             ms = timed(n_iter)
             rows.append({"time_ms": ms, **_clock_from_counters(times, ms)})
     row = sorted(rows, key=lambda r: r["clock_mhz"])[len(rows) // 2]
-    flops = float(waves) * n_iter * _N_ACC * FLOPS_PER_WMMA
+    flops = float(waves) * n_iter * _N_ACC * FLOPS_PER_WMMA[dtype]
+    flops_per_s = flops / (row["time_ms"] / 1e3)
     return {
-        "dtype": "bf16",
+        "dtype": dtype,
         "waves_per_cu": WAVES_PER_CU,
         "iterations": n_iter,
         "flops": flops,
-        "achieved_tflops": flops / (row["time_ms"] / 1e3) / 1e12,
+        "achieved_tflops": flops_per_s / 1e12,
+        "flops_per_cu_per_clk": flops_per_s / (num_cus * row["clock_mhz"] * 1e6),
         "settle": settle,
         "trials": trials,
         **row,

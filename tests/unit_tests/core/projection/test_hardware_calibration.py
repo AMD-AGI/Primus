@@ -365,9 +365,37 @@ def test_matrix_loop_failure_is_recorded_not_raised(monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("no kernel")
 
-    monkeypatch.setattr(calibration, "matrix_loop_unavailable_reason", lambda arch: None)
+    monkeypatch.setattr(calibration, "matrix_loop_unavailable_reason", lambda arch, dtype="bf16": None)
     monkeypatch.setattr(calibration, "run_matrix_core_loop", boom)
     assert calibration._run_matrix_loop(None, _unknown_device(), None) == {"error": "RuntimeError: no kernel"}
+
+
+def test_matrix_loop_variants():
+    from primus.core.projection.hardware_calibration import matrix_core_loop
+
+    # mx8 is the 16x16x128 scaled FP8 WMMA: 4x the K of the 16x16x32 bf16 one
+    assert set(matrix_core_loop.LOOP_DTYPES) == {"bf16", "mx8"}
+    assert matrix_core_loop.FLOPS_PER_WMMA["mx8"] == 4 * matrix_core_loop.FLOPS_PER_WMMA["bf16"] == 65536
+    assert "no fp4 matrix-core loop" in matrix_core_loop.matrix_loop_unavailable_reason("gfx1250", "fp4")
+    assert "no matrix-core loop" in matrix_core_loop.matrix_loop_unavailable_reason("gfx942", "mx8")
+    with pytest.raises(ValueError, match="no fp4 matrix-core loop"):
+        matrix_core_loop.run_matrix_core_loop(None, 1, dtype="fp4")
+
+
+def test_run_matrix_loop_passes_the_variant(monkeypatch):
+    from primus.core.projection.hardware_calibration import calibration
+
+    seen = []
+
+    def fake(device, num_cus, sampler=None, min_settle_s=0.0, dtype="bf16"):
+        seen.append((dtype, min_settle_s))
+        return {"dtype": dtype}
+
+    monkeypatch.setattr(calibration, "matrix_loop_unavailable_reason", lambda arch, dtype="bf16": None)
+    monkeypatch.setattr(calibration, "run_matrix_core_loop", fake)
+    assert calibration._run_matrix_loop(None, _unknown_device(), None, dtype="mx8", min_settle_s=1.0)["dtype"] == "mx8"
+    assert calibration._run_matrix_loop(None, _unknown_device(), None)["dtype"] == "bf16"
+    assert seen == [("mx8", 1.0), ("bf16", calibration.DEFAULT_MIN_SETTLE_S)]
 
 
 def _fake_timer(monkeypatch, failing):
@@ -1024,6 +1052,19 @@ def test_report_shows_both_matrix_loop_clocks():
     assert "n/a (no FLOPs/CU/clock rate for this part)" in format_calibration_report(payload)
     payload["compute"]["matrix_loop"] = {"error": "RuntimeError: no kernel"}
     assert "Matrix-core loop failed: RuntimeError: no kernel" in format_calibration_report(payload)
+
+
+def test_report_shows_the_mx8_loop_rate():
+    payload = _payload(clock=1500.0)
+    bf16 = _matrix_loop()
+    bf16.update(flops_per_cu_per_clk=900.0)
+    mx8 = _matrix_loop(rate=2600.0)
+    mx8.update(dtype="mx8", flops_per_cu_per_clk=2340.0, rate_clock_mhz=None)
+    payload["compute"].update(method="matrix-loop-cycle-counter", matrix_loop=bf16, matrix_loop_mx8=mx8)
+    report = format_calibration_report(payload)
+    assert "sustained bf16 rate: 900 FLOPs/CU/clock at the cycle-counter clock" in report
+    assert "Matrix-core loop (mx8 WMMA, 16 waves/CU" in report
+    assert "sustained mx8 rate: 2340 FLOPs/CU/clock at the cycle-counter clock" in report
 
 
 def test_report_shows_gemm_dtype_and_fallback_note():
