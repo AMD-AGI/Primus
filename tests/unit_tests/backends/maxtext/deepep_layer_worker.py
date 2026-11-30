@@ -34,7 +34,7 @@ def _deepep_layer_worker(rank, num_ep, port, mode="fan"):
     tokens, hidden, num_experts, top_k = 256, 128, 32, 4
     local_experts = num_experts // num_ep
     mesh = Mesh(np.array(jax.devices()), ("expert",))
-    turbo_deepep.setup(hidden, 64)
+    turbo_deepep.setup(hidden, 64, num_ep)
 
     rng = np.random.default_rng(0)
     x = rng.standard_normal((num_ep * tokens, hidden), np.float32).astype(jnp.bfloat16)

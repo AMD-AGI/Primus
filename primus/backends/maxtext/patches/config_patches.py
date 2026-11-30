@@ -71,9 +71,9 @@ def _new_fields(Field):
             Field(
                 False,
                 description="Use Primus-Turbo DeepEP for the expert-parallel MoE dispatch/combine instead of "
-                "ragged_all_to_all. Requires sparse_matmul=True, bfloat16, one node with one GPU per process "
-                "(primus-cli launches MaxText with torchrun when this is on) and ici_expert_parallelism equal to the "
-                "number of processes. The grouped-GEMM buffer is "
+                "ragged_all_to_all. Requires sparse_matmul=True, bfloat16 and one GPU per process (primus-cli launches "
+                "MaxText with torchrun when this is on); the DeepEP groups are runs of ici_expert_parallelism "
+                "consecutive processes (8: one node; 16, 32, ...: across nodes). The grouped-GEMM buffer is "
                 "ragged_buffer_factor x the balanced size (<= 0: worst case, never drops); pairs over it are "
                 "dropped before the dispatch (moe_dropless_fallback='step' replays such steps dropless).",
             ),
@@ -175,7 +175,8 @@ def _validate_turbo_deepep(config, DType, DecoderBlockType):
         raise ValueError(f"{prefix} does not support tensor parallelism.")
     if config.dcn_expert_parallelism > 1:
         raise ValueError(
-            f"{prefix} supports intra-node expert parallelism only (dcn_expert_parallelism must be 1)."
+            f"{prefix} takes expert parallelism from ici_expert_parallelism over one-GPU processes "
+            "(dcn_expert_parallelism must be 1; for EP across nodes set ici_expert_parallelism to 16, 32, ...)."
         )
     if config.moe_dropless_fallback == "layer":
         raise ValueError(f"{prefix} supports moe_dropless_fallback None or 'step', not 'layer'.")
@@ -186,10 +187,20 @@ def _validate_turbo_deepep(config, DType, DecoderBlockType):
             f"{prefix} needs one GPU per process ({jax.local_device_count()} visible): primus-cli launches MaxText "
             "with torchrun when DeepEP is on (Primus-Turbo's in-process DeepEP mode is not supported)."
         )
-    if not 1 < config.ici_expert_parallelism <= 8 or config.ici_expert_parallelism != jax.process_count():
+    num_ep, nproc = config.ici_expert_parallelism, jax.process_count()
+    if num_ep < 2 or nproc % num_ep:
         raise ValueError(
-            f"{prefix} supports one node: ici_expert_parallelism == number of processes (2..8), got "
-            f"ici_expert_parallelism={config.ici_expert_parallelism}, {jax.process_count()} processes."
+            f"{prefix} needs ici_expert_parallelism >= 2 dividing the number of processes, got "
+            f"ici_expert_parallelism={num_ep}, {nproc} processes."
+        )
+    if num_ep > 8 and num_ep % 8:
+        raise ValueError(
+            f"{prefix}: expert parallelism across nodes needs whole nodes (a multiple of 8), got {num_ep}."
+        )
+    if config.num_slices > 1:
+        raise ValueError(
+            f"{prefix} lays the mesh out over one-GPU processes as one slice (num_slices: 1, other axes in ici_*), "
+            f"got num_slices={config.num_slices}."
         )
     if config.num_experts % config.ici_expert_parallelism != 0:
         raise ValueError(f"{prefix} requires num_experts divisible by ici_expert_parallelism.")
@@ -213,7 +224,7 @@ def _validate_turbo_deepep(config, DType, DecoderBlockType):
         if config.emb_dim % 128:
             raise ValueError(f"turbo_deepep_fp8_dispatch requires emb_dim % 128 == 0, got {config.emb_dim}.")
     # DeepEP's setup exchanges IPC handles between the processes, so it must run eagerly, before tracing
-    turbo_deepep.setup(config.emb_dim, config.turbo_deepep_num_cu)
+    turbo_deepep.setup(config.emb_dim, config.turbo_deepep_num_cu, config.ici_expert_parallelism)
     return config
 
 

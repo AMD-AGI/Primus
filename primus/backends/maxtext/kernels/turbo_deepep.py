@@ -52,17 +52,58 @@ def _log(msg):
     max_logging.log(msg)
 
 
-def setup(emb_dim, num_cu):
+def ep_group(num_ep):
+    """The DeepEP group of this process: num_ep consecutive process indices (one GPU per process).
+
+    MaxText's expert axis is the innermost mesh axis and the mesh lays devices out in process order, so the expert
+    groups are runs of num_ep consecutive processes: one node for num_ep = 8 (other axes, e.g. FSDP, across nodes),
+    or several whole nodes for num_ep > 8 (internode DeepEP). check_ep_group verifies it against the mesh."""
+    start = jax.process_index() // num_ep * num_ep
+    return list(range(start, start + num_ep))
+
+
+def setup(emb_dim, num_cu, num_ep):
     """Bootstrap DeepEP once per process, before any tracing: its setup exchanges IPC handles between processes."""
     if _state["setup"]:
         return
     from primus_turbo.jax.lax.moe import setup as turbo_setup
 
-    turbo_setup(hidden_bytes=emb_dim * 2, num_sms=num_cu)
-    _state["setup"] = True
-    _log(
-        f"Primus-Turbo DeepEP initialized (one GPU per process, {jax.process_count()} ranks, num_cu={num_cu})"
+    ranks = ep_group(num_ep)
+    turbo_setup(
+        hidden_bytes=emb_dim * 2,
+        num_sms=num_cu,
+        ep_ranks=ranks if num_ep < jax.process_count() else None,
     )
+    _state["setup"] = True
+    _state["ep_ranks"] = ranks
+    _log(
+        f"Primus-Turbo DeepEP initialized (one GPU per process, EP group {ranks[0]}..{ranks[-1]} of "
+        f"{jax.process_count()} processes, num_cu={num_cu})"
+    )
+
+
+def check_ep_group(mesh, axis_name):
+    """Raise unless the processes along this process's expert-axis slot are the DeepEP group set up (once)."""
+    if _state.get("ep_checked"):
+        return
+    import numpy as np
+
+    devices = np.asarray(mesh.devices)
+    axis = list(mesh.axis_names).index(axis_name)
+    mine = [idx for idx, d in np.ndenumerate(devices) if d.process_index == jax.process_index()]
+    if len(mine) != 1:
+        raise RuntimeError(f"use_turbo_deepep_dispatch needs one device per process, found {len(mine)} here.")
+    index = list(mine[0])
+    peers = []
+    for i in range(devices.shape[axis]):
+        index[axis] = i
+        peers.append(int(devices[tuple(index)].process_index))
+    if peers != _state["ep_ranks"]:
+        raise RuntimeError(
+            f"DeepEP group {_state['ep_ranks']} does not match the processes of the mesh's {axis_name!r} axis "
+            f"{peers}: the expert axis must hold consecutive processes."
+        )
+    _state["ep_checked"] = True
 
 
 def _sized_recv_api():
@@ -280,6 +321,7 @@ def route(
         raise RuntimeError(
             "use_turbo_deepep_dispatch: DeepEP was not set up (done by the config validation)."
         )
+    check_ep_group(moe.mesh, moe._expert_parallelism_name)
 
     weights, selected_experts = moe.get_topk(
         logits, pre_bias_logits, rngs, input_ids, forced_routed_experts, per_expert_scale=per_expert_scale
@@ -351,15 +393,17 @@ def route(
         # Primus-Turbo kernels: expert-sorted layout (first `rows` pairs kept, overflow flagged), gather of the
         # tokens and their weights; rows past the kept pairs are zero
         topk_local = jnp.where(slot_expert < local_experts, slot_expert, -1).reshape(num_recv_rows, top_k)
-        row_id_map, group_sizes, cut = turbo_moe.permute_preprocess(topk_local.astype(jnp.int32), local_experts, rows)
+        row_id_map, group_sizes, cut = turbo_moe.permute_preprocess(
+            topk_local.astype(jnp.int32), local_experts, rows
+        )
         has_overflow = dropped | cut
         sorted_x, row_weights = turbo_moe.permute(recv_x, row_id_map, probs=recv_weights, capacity=rows)
         sorted_x = sorted_x.astype(moe.dtype)
         ends = jnp.cumsum(group_sizes)
         row_ids = jnp.arange(rows, dtype=jnp.int32)
-        row_expert = jnp.where(
-            row_ids < ends[-1], jnp.searchsorted(ends, row_ids, side="right"), 0
-        ).astype(jnp.int32)
+        row_expert = jnp.where(row_ids < ends[-1], jnp.searchsorted(ends, row_ids, side="right"), 0).astype(
+            jnp.int32
+        )
         order = jnp.arange(rows, dtype=jnp.int32)  # unused on this path (only its shape is read)
         src_row = slot_row = None
         recv_weights = None
