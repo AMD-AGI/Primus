@@ -350,6 +350,13 @@ jobs:
           WS="${GITHUB_WORKSPACE}"
           CWS="$WS"; [[ "$WS" == /apps/* ]] && CWS="/mnt/apps_proxy${WS#/apps}"
           if [ ! -d "$CWS" ]; then echo "Workspace $CWS not present yet; nothing to clean."; exit 0; fi
+          # A cancelled run's processes stay in the reused containers (both mount this
+          # workspace) and keep files open, so checkout fails with EBUSY on .nfs files.
+          for c in primus_ut_torch primus_ut_torch_fork; do
+            if [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = "true" ]; then
+              docker restart -t 0 "$c" >/dev/null || true
+            fi
+          done
           owner="$(stat -c '%u:%g' "$CWS")"
           echo "Workspace=$CWS owner=$owner root-owned-before=$(find "$CWS" -user 0 2>/dev/null | wc -l)"
           FIX="find '$CWS' -user 0 -exec chown $owner {} + 2>/dev/null; true"
@@ -748,6 +755,9 @@ jobs:
           # chown whatever root-owned files remain back to the runner user so the
           # next checkout can clean them. Artifacts have already been uploaded by the
           # preceding upload steps. The container is left running for reuse.
+          # Cancelling a step only ends `docker exec` here; the test keeps running in
+          # the container, holding the GPUs and files under ut_out/.
+          docker restart -t 0 "${UT_CONTAINER}" >/dev/null || true
           docker exec -i -e GITHUB_WORKSPACE="${CWS}" "${UT_CONTAINER}" bash -s <<'IN' || true
           set +e
           cd "${GITHUB_WORKSPACE}" || exit 0
