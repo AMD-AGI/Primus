@@ -220,6 +220,32 @@ def test_remap_identity_without_replicas():
         assert torch.equal(phys, (topk[r] // L) * (L + B) + topk[r] % L)
 
 
+def test_remap_proportional_splits_this_ranks_rows_in_the_shares():
+    # R 2, L 2, B 1: expert 0 (rank 0's) half on its owner and half in rank 1's slot 0; the rest stay home
+    from primus.backends.megatron.core.transformer.moe.replica.planner import (
+        ReplicaPlan,
+        alloc_fractions,
+        owner_alloc,
+    )
+    from primus.backends.megatron.core.transformer.moe.replica.remap import (
+        remap_proportional,
+    )
+
+    L, B = 2, 1
+    alloc = torch.tensor([[10, 10], [5, 0], [0, 7], [0, 3]])
+    plan = ReplicaPlan(alloc=alloc, slot_expert=torch.tensor([[-1], [0]]))
+    topk = torch.tensor([[0, 1]] * 8 + [[2, 3]] * 2)
+    phys = remap_proportional(topk, alloc_fractions(alloc, L), slot_lookup(plan), L, B)
+    hot = phys[topk == 0]
+    # owner id 0 * (L + B) + 0, slot id 1 * (L + B) + L + 0
+    assert int((hot == 0).sum()) == 4 and int((hot == 5).sum()) == 4
+    assert torch.equal(phys[topk != 0], (topk[topk != 0] // L) * (L + B) + topk[topk != 0] % L)
+    # owner-only shares keep every route home
+    home = owner_alloc(alloc.sum(dim=1), 2)
+    phys = remap_proportional(topk, alloc_fractions(home, L), slot_lookup(plan), L, B)
+    assert torch.equal(phys, (topk // L) * (L + B) + topk % L)
+
+
 @pytest.mark.skipif(not os.environ.get("MOONEP_REF_DIR"), reason="MOONEP_REF_DIR not set")
 @pytest.mark.parametrize("R,S,K,E,alpha", CASES)
 def test_moonep_matches_reference(R, S, K, E, alpha):

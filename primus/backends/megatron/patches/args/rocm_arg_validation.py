@@ -320,11 +320,58 @@ def _validate_moe_replica_flydsl(option: str, groups: int) -> None:
         )
 
 
-def validate_moe_replica(args) -> None:
-    """Dynamic expert replication (``moe_replica_planner``): BF16 Turbo DeepEP and Turbo grouped GEMM, TP 1.
+def _moe_replica_on_mega_moe(args) -> bool:
+    """Whether the MoE layers are the Mega MoE layer (the ``megatron.turbo.mega_moe`` patch's condition)."""
+    ep = getattr(args, "expert_model_parallel_size", 1)
+    return bool(getattr(args, "use_turbo_mega_moe", False) and getattr(args, "bf16", False) and 1 < ep <= 8)
 
-    The replicas live in ``PrimusTurboDeepEPTokenDispatcher`` and ``PrimusTurboGroupedLinear``; a combination
-    they do not handle would silently run without replicas or lose replica gradients, so it is rejected here.
+
+# experts per GPU the MegaMoE dispatch prologue takes: one thread per local expert, at least 256 threads
+_MEGA_MOE_MAX_EXPERTS_PER_GPU = 256
+
+
+def _validate_moe_replica_mega(args, option: str) -> None:
+    """Replication on the Mega MoE layer: gfx1250 (its kernels take the weights in segments), bf16 experts without
+    bias, without the EP communication overlap, and the own experts plus the slots within the prologue's reach.
+    """
+    if not getattr(args, "enable_primus_turbo", False):
+        raise ValueError(f"{option} requires enable_primus_turbo=True.")
+    if not is_gfx1250():
+        raise ValueError(
+            f"{option} with use_turbo_mega_moe needs gfx1250 (only its MegaMoE kernels take weight segments)."
+        )
+    per_gpu = (getattr(args, "num_experts", None) or 0) // max(
+        getattr(args, "expert_model_parallel_size", 1), 1
+    )
+    per_gpu += getattr(args, "moe_replica_slots", 4)
+    if per_gpu > _MEGA_MOE_MAX_EXPERTS_PER_GPU:
+        raise ValueError(
+            f"{option} with use_turbo_mega_moe runs num_experts / expert_model_parallel_size + moe_replica_slots = "
+            f"{per_gpu} experts per GPU, more than the {_MEGA_MOE_MAX_EXPERTS_PER_GPU} MegaMoE takes; lower "
+            "moe_replica_slots."
+        )
+    precision = getattr(args, "turbo_mega_moe_precision", "bf16") or "bf16"
+    unsupported = {
+        "add_bias_linear": "the replica slots carry no expert bias",
+        "overlap_moe_expert_parallel_comm": "the overlap's split forward needs a token dispatcher, which the "
+        "MegaMoE layer does not have",
+    }
+    if precision != "bf16":
+        raise ValueError(
+            f"{option} with use_turbo_mega_moe requires turbo_mega_moe_precision=bf16, got {precision}."
+        )
+    for name, why in unsupported.items():
+        if getattr(args, name, None):
+            raise ValueError(f"{option} with use_turbo_mega_moe does not support {name} ({why}).")
+
+
+def validate_moe_replica(args) -> None:
+    """Dynamic expert replication (``moe_replica_planner``): BF16 Turbo DeepEP and Turbo grouped GEMM, or BF16
+    MegaMoE, TP 1.
+
+    The replicas live in ``PrimusTurboDeepEPTokenDispatcher`` and ``PrimusTurboGroupedLinear``, or in the MegaMoE
+    layer; a combination they do not handle would silently run without replicas or lose replica gradients, so it
+    is rejected here.
     """
     planner = getattr(args, "moe_replica_planner", None)
     if not planner:
@@ -356,8 +403,11 @@ def validate_moe_replica(args) -> None:
     if replan_above > 0 and placement != "per_microbatch":
         raise ValueError("moe_replica_replan_above > 0 requires moe_replica_placement=per_microbatch.")
 
+    mega = _moe_replica_on_mega_moe(args)
+    if mega:
+        _validate_moe_replica_mega(args, option)
     for required in ("enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm", "moe_grouped_gemm"):
-        if not getattr(args, required, False):
+        if not mega and not getattr(args, required, False):
             raise ValueError(f"{option} requires {required}=True.")
     ep = getattr(args, "expert_model_parallel_size", 1)
     if ep <= 1:
@@ -369,10 +419,10 @@ def validate_moe_replica(args) -> None:
             f"expert_model_parallel_size = {num_experts // ep}, got {slots}."
         )
     backend = getattr(args, "turbo_grouped_gemm_backend", "default")
-    bf16_backend = _bf16_grouped_gemm_backend(backend)
+    bf16_backend = None if mega else _bf16_grouped_gemm_backend(backend)
     if bf16_backend == "flydsl":
         _validate_moe_replica_flydsl(option, num_experts // ep + slots)
-    elif bf16_backend not in ("default", "triton"):
+    elif bf16_backend not in (None, "default", "triton"):
         raise ValueError(
             f"{option} runs the experts and their replicas in one Triton (or, on gfx1250, FlyDSL) grouped GEMM; "
             f"turbo_grouped_gemm_backend={backend} picks another BF16 backend, use default or triton for BF16."
@@ -401,6 +451,8 @@ def validate_moe_replica(args) -> None:
         "pinned Megatron when tested); use patch_primus_pipeline",
     }
     for name, why in unsupported.items():
+        if mega and name == "use_turbo_mega_moe":
+            continue
         if getattr(args, name, None):
             raise ValueError(f"{option} does not support {name} ({why}).")
     algorithm = getattr(args, "pp_algorithm", None)

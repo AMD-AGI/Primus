@@ -19,7 +19,7 @@ from .planner import (
     resplit_if_balanced,
     slots_from_alloc,
 )
-from .remap import physical_counts, remap_topk, slot_lookup
+from .remap import physical_counts, remap_proportional, remap_topk, slot_lookup
 from .scheduler import ReplicaConfig, ReplicaScheduler, ReplicaSlots, attach
 from .storage import LayerwiseStorage, SlotStorage
 from .transport import NcclTransport, Pending, SlotTransport
@@ -36,6 +36,7 @@ __all__ = [
     "resplit_if_balanced",
     "slots_from_alloc",
     "physical_counts",
+    "remap_proportional",
     "remap_topk",
     "slot_lookup",
     "ReplicaConfig",

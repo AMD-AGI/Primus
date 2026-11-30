@@ -98,6 +98,32 @@ def remap_alloc(
     return phys.view_as(topk)
 
 
+def remap_proportional(
+    topk: torch.Tensor, cum_frac: torch.Tensor, lut: torch.Tensor, num_local: int, num_slots: int
+) -> torch.Tensor:
+    """Physical expert ids that split every expert's routes of THIS rank among its copies in the shares
+    ``cum_frac`` ``[E, R]`` (inclusive cumulative, ``alloc_fractions``): each source rank sends the same share of
+    its rows of an expert to every copy, so every (source, destination) link carries its share. The global order of
+    ``remap_alloc`` instead sends one source's rows of a hot expert to a single copy, which puts them on one link
+    (Mega MoE's time follows its busiest link). Local only: no counts of other ranks."""
+    L, B = num_local, num_slots
+    dev = topk.device
+    flat = topk.reshape(-1).to(torch.int64)
+    E = cum_frac.shape[0]
+    local = torch.bincount(flat, minlength=E)
+    order = torch.argsort(flat, stable=True)
+    starts = torch.cumsum(local, 0) - local
+    pos = torch.empty_like(flat)
+    pos[order] = torch.arange(flat.numel(), device=dev) - starts[flat[order]]
+    q = (pos.to(torch.float64) + 0.5) / local[flat].to(torch.float64)
+    cum = cum_frac.to(dev)
+    dest = (cum[flat] <= q.unsqueeze(1)).sum(dim=1).clamp(max=cum.shape[1] - 1)
+    owner = flat // L
+    slot = lut.to(dev)[dest, flat]
+    phys = torch.where(dest == owner, dest * (L + B) + flat % L, dest * (L + B) + L + slot)
+    return phys.view_as(topk)
+
+
 def physical_counts(phys_topk: torch.Tensor, num_ranks: int, num_local: int, num_slots: int) -> torch.Tensor:
     """``[R, L + B]`` rows per physical expert from one rank's physical ids."""
     n = num_ranks * (num_local + num_slots)

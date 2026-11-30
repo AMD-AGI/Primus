@@ -63,7 +63,9 @@ def mega_moe():
 @pytest.fixture
 def args(monkeypatch):
     """The Megatron args MegaMoE reads; the layer imports ``get_args`` when it needs it."""
-    args = SimpleNamespace(turbo_mega_moe_precision="bf16", disable_primus_topk_router=False)
+    args = SimpleNamespace(
+        turbo_mega_moe_precision="bf16", disable_primus_topk_router=False, moe_replica_planner=None
+    )
     monkeypatch.setattr(megatron.training, "get_args", lambda: args)
     return args
 

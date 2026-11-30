@@ -32,6 +32,13 @@ pushes as usual and queues its remap; the recompute in the backward replays the 
 of planning again, so both passes route every token to the same rank and slot. The scheduler tells training from
 evaluation by the ``training`` flag of the layer's experts.
 
+Mega MoE (``PrimusTurboMegaMoELayer``) has no token dispatcher: the layer owns the scheduler, attaches its experts
+with ``attach_experts`` and remaps its top-k itself. Its kernels take every expert's rows in one launch over a fixed
+``L + B`` experts per rank (the symmetric buffer is keyed on the count), so the slots are an operand in every
+micro-batch (``ReplicaSlots.fixed_segments``). It splits by proportion (``split="proportional"``, ``remap_proportional``)
+and checks every later micro-batch of a step (``guard``): if the step's shares no longer lower the busiest rank by
+``min_gain`` of the mean load, the micro-batch runs without replicas.
+
 Wiring (the ``megatron.moe.replica_attach`` patch in
 ``primus/backends/megatron/patches/moe_patches/moe_replica_patches.py``): ``attach`` runs once the MoE layer is
 built. It hands the dispatcher's scheduler to the layer's two expert linears, which allocate their slots then, in the
@@ -60,7 +67,7 @@ from .planner import (
     resplit_alloc,
     resplit_if_balanced,
 )
-from .remap import remap_alloc, remap_topk, slot_lookup
+from .remap import remap_alloc, remap_proportional, remap_topk, slot_lookup
 from .storage import LayerwiseStorage
 from .transport import NcclTransport, Pending, SlotTransport
 
@@ -165,7 +172,17 @@ class ReplicaScheduler:
         ep_group,
         num_experts: int,
         transport: Optional[SlotTransport] = None,
+        split: str = "ordinal",
+        guard: bool = False,
     ):
+        """``split``: ``"ordinal"`` (routes in one global order, ``remap_alloc``) or ``"proportional"`` (every
+        source rank splits its rows of an expert in the plan's shares, ``remap_proportional``). ``guard``: with
+        ``per_step``, a later micro-batch whose rows the step's shares no longer balance by ``cfg.min_gain`` of the
+        mean load runs without replicas (decided on the device)."""
+        if split not in ("ordinal", "proportional"):
+            raise ValueError(f"moe replica: split must be ordinal or proportional, got {split!r}")
+        self.split = split
+        self.guard = guard
         self.cfg = cfg
         self.group = ep_group
         self.R = ep_group.size()
@@ -198,6 +215,14 @@ class ReplicaScheduler:
         self.cur_mb = 0  # micro-batch of the forward (or recompute) whose experts run next
         self.next_backward = 0  # micro-batch whose backward ends next (_backward_done)
         self.replay = deque()  # remaps of no-grad training forwards, in order, for their recompute
+
+    def attach_experts(self, experts: torch.nn.Module, moe_layer: torch.nn.Module) -> None:
+        """For a MoE layer that owns this scheduler and remaps its routes itself (Mega MoE): ``experts`` (their
+        training flag, and ``experts.attach_replica`` allocates the slots) and the layer (its layer number).
+        """
+        self.experts = weakref.ref(experts)
+        self.moe_layer = weakref.ref(moe_layer)
+        experts.attach_replica(self)
 
     @property
     def training(self) -> bool:
@@ -305,7 +330,13 @@ class ReplicaScheduler:
             self.use_slots = True
             self.slot_target = (self.plan.slot_expert, self.version)
             alloc = resplit_alloc(self.cum_frac, counts_dev.sum(dim=0))
-            return remap_alloc(topk, counts_dev, self.rank, alloc, self.lut, B)
+            if self.split == "proportional":
+                phys = remap_proportional(topk, self.cum_frac, self.lut, L, B)
+            else:
+                phys = remap_alloc(topk, counts_dev, self.rank, alloc, self.lut, B)
+            if self.guard:
+                phys = self._unless_no_gain(topk, phys, alloc, counts_dev)
+            return phys
         counts = counts_dev.cpu()
         plan = None
         if (
@@ -333,7 +364,7 @@ class ReplicaScheduler:
         self.plan = plan
         self.slot_target = (plan.slot_expert, self.version)
         self.use_slots = plan.num_replicas() > 0
-        if cfg.placement == "per_step":
+        if cfg.placement == "per_step" or self.split == "proportional":
             self.cum_frac = alloc_fractions(plan.alloc, L).to(topk.device)
         self.num_plans += 1
         if cfg.log_interval and self.rank == 0 and (self.num_plans - 1) % cfg.log_interval == 0:
@@ -347,7 +378,18 @@ class ReplicaScheduler:
         if cfg.async_comm:
             for s in self.slots:
                 s.start_sync()
+        if self.split == "proportional" and plan.num_replicas():
+            return remap_proportional(topk, self.cum_frac, self.lut, L, B)
         return remap_topk(topk, counts_dev, self.rank, plan, self.lut)
+
+    def _unless_no_gain(self, topk, phys, alloc, counts_dev):
+        """``phys``, or the owner ids if the shares ``alloc`` ``[E, R]`` (this micro-batch's rows split as the step's
+        plan) lower the busiest rank by less than ``min_gain`` of the mean load than leaving every row on its owner.
+        Every rank decides alike: the counts are all-gathered."""
+        none = counts_dev.sum(dim=0).view(self.R, self.L).sum(dim=1).to(torch.float64)
+        gain = none.max() - alloc.sum(dim=0).max().to(torch.float64)
+        keep = gain >= self.cfg.min_gain * none.mean()
+        return torch.where(keep, phys, self._owner_ids(topk).view_as(phys))
 
     def end_step(self):
         """Return all pending slot gradients; the owners' weights change next, so every slot is pushed again. Runs
@@ -488,6 +530,26 @@ class ReplicaSlots:
 
         w.register_post_accumulate_grad_hook(hook)
         return w
+
+    def fixed_segments(self, weights: torch.Tensor, fused: bool):
+        """The expert operand ``[weights, slots]`` over all ``L + B`` experts in every micro-batch, for kernels that
+        keep the expert count fixed (Mega MoE). With replicas the slots are synced and come as ``leaf``; in a
+        training micro-batch without replicas as a leaf no row reaches (its gradient is zero, so a fused wgrad
+        accumulation adds nothing to the slots' ``main_grad``) that keeps the fused accumulation on for the owners;
+        without grad (evaluation, or the first pass of a recomputed layer) as the slot weights, synced if they hold
+        replicas."""
+        if self.sched.has_replicas:
+            self._check_owner()
+            self.sync()
+        if not torch.is_grad_enabled():
+            return [weights, self.w.detach()]
+        if self.sched.has_replicas:
+            return [weights, self.leaf(fused)]
+        self._check_owner()
+        w = self.w.detach().requires_grad_()
+        w.main_grad = self.main_grad
+        w.grad_added_to_main_grad = False
+        return [weights, w]
 
     def weight_segments(self, weights, m_splits: torch.Tensor, fused: bool):
         """The grouped GEMM operand of the current micro-batch, ``m_splits`` having ``L + B`` groups (the own

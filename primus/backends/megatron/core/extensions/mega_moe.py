@@ -53,6 +53,11 @@ from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (
     fused_mega_moe_fp8_stage2,
 )
 
+from primus.backends.megatron.core.transformer.moe.replica.scheduler import (
+    ReplicaConfig,
+    ReplicaScheduler,
+    ReplicaSlots,
+)
 from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import log_rank_0
 
@@ -171,6 +176,17 @@ def run_before_backward_stage(stage_output: torch.Tensor) -> None:
         stage_output.register_hook(_before_backward_stage_hook)
 
 
+@functools.lru_cache(maxsize=None)
+def _turbo_stages_take_weight_segments() -> bool:
+    """Whether this Primus-Turbo's staged MegaMoE ops take the weights as segments (an MoE layer's own experts
+    and its replica slots, ``moe_replica_planner``): stage1 then takes the further segments as trailing inputs.
+    """
+    from primus_turbo.pytorch.ops.moe.fused_mega_moe import FusedMegaMoEStage1Function
+
+    params = inspect.signature(FusedMegaMoEStage1Function.forward).parameters.values()
+    return any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+
+
 def mega_moe_router(router):
     """The router builder MegaMoE uses: Megatron's ``TopKRouter`` becomes ``PrimusTopKRouter``.
 
@@ -250,6 +266,20 @@ class MegaMoEExperts(MegatronModule):
         expert_parallel = config.expert_model_parallel_size > 1
         for p in self.parameters():
             setattr(p, "allreduce", not expert_parallel)
+        # (fc1, fc2) replica slots, set by attach_replica when the layer replicates experts
+        self._replica_slots: Optional[Tuple[ReplicaSlots, ReplicaSlots]] = None
+
+    def attach_replica(self, sched: ReplicaScheduler) -> None:
+        """These experts also compute the replica slots of ``sched`` (allocated on the device Megatron trains on;
+        the weights may still be on the host). Marks the weights as replica owners for the
+        ``megatron.moe.replica_ddp`` patch."""
+        device = torch.cuda.current_device()
+        self._replica_slots = (
+            ReplicaSlots(sched, self.fc1_weight.weight, device),
+            ReplicaSlots(sched, self.fc2_weight.weight, device),
+        )
+        for module in (self.fc1_weight, self.fc2_weight):
+            module.weight.moe_replica_owner = True
 
     def reset_parameters(self, ep_rank: int) -> None:
         """Init expert weights exactly like Megatron TEGroupedLinear."""
@@ -299,15 +329,27 @@ class MegaMoEExperts(MegatronModule):
         return None
 
     def forward(self, x, topk_idx, topk_weights):
+        pattern = self.wgrad_accum_pattern
+        slots = self._replica_slots
+        # one launch, one accumulation pattern: fuse only if the slots' main_grad can take it too (the slot leaf
+        # then leaves the add to the kernel)
+        if slots is not None and pattern is not None and slots[0].main_grad.dtype != torch.bfloat16:
+            pattern = None
         # only passed when set, so a Primus-Turbo without the argument still runs
-        accum = {"fuse_wgrad_accum_pattern": self.wgrad_accum_pattern} if self.wgrad_accum_pattern else {}
+        accum = {"fuse_wgrad_accum_pattern": pattern} if pattern else {}
         # w2 is fetched only after stage1 so the two weight modules keep their fc1-then-fc2 order.
         w1, b1 = self.fc1_weight()
+        if slots is not None:
+            # topk_idx holds physical experts: this rank's own L, then its B slots
+            w1 = slots[0].fixed_segments(w1, fused=pattern is not None)
         l1_out, dwib, handle = fused_mega_moe_stage1(x, topk_idx, topk_weights, w1, self.ep_group, **accum)
         run_before_backward_stage(l1_out)
         w2, b2 = self.fc2_weight()
+        if slots is not None:
+            l1_out = slots[0].restore_before_backward(l1_out)
+            w2 = slots[1].fixed_segments(w2, fused=pattern is not None)
         # stage2 owns the activation, so fc1's bias, which sits in front of it, is applied there
-        out = fused_mega_moe_stage2(
+        y = fused_mega_moe_stage2(
             l1_out,
             dwib,
             handle,
@@ -320,8 +362,8 @@ class MegaMoEExperts(MegatronModule):
             fc2_bias=b2,
             **accum,
         )
-        run_before_backward_stage(out)
-        return out
+        run_before_backward_stage(y)
+        return y if slots is None else slots[1].restore_before_backward(y)
 
     def backward_dw(self) -> None:
         # match native fc2-then-fc1 order
@@ -387,6 +429,10 @@ class MegaMoEFP8Experts(MegaMoEExperts):
 class PrimusTurboMegaMoELayer(MegatronModule):
     """EP MoE layer: Megatron router -> two-stage experts -> shared expert."""
 
+    # with moe_replica_planner the layer owns the replica scheduler and attaches its experts (the
+    # megatron.moe.replica_attach patch leaves it alone)
+    attaches_replica_itself = True
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -444,6 +490,10 @@ class PrimusTurboMegaMoELayer(MegatronModule):
         if config.perform_initialization:
             self.reset_parameters()
 
+        # dynamic expert replication (moe_replica_planner): the experts compute R * (L + B) physical experts, this
+        # rank's own L and its B replica slots
+        self.replica = self._build_replica(config)
+
         # optional shared expert
         self.use_shared_expert = config.moe_shared_expert_intermediate_size is not None
         if self.use_shared_expert:
@@ -466,6 +516,36 @@ class PrimusTurboMegaMoELayer(MegatronModule):
     def reset_parameters(self) -> None:
         """Init expert weights exactly like Megatron TEGroupedLinear."""
         self.experts.reset_parameters(self.ep_rank)
+
+    def _build_replica(self, config: TransformerConfig) -> Optional[ReplicaScheduler]:
+        """The replica scheduler of this layer, or None without ``moe_replica_planner``. Mega MoE splits every
+        expert's rows by proportion (its time follows the busiest link) and runs a micro-batch the step's plan no
+        longer balances without replicas (see ``ReplicaScheduler``)."""
+        from megatron.training import get_args
+
+        from primus.backends.megatron.patches.moe_patches.moe_replica_patches import (
+            require_replica_ddp_patch,
+        )
+
+        args = get_args()
+        cfg = ReplicaConfig.from_args(args)
+        if cfg is None:
+            return None
+        if isinstance(self.experts, MegaMoEFP8Experts):
+            raise NotImplementedError(
+                f"moe_replica_planner needs the bf16 MegaMoE experts, got {type(self.experts).__name__}"
+            )
+        if not _turbo_stages_take_weight_segments():
+            raise RuntimeError(
+                "moe_replica_planner with use_turbo_mega_moe needs a Primus-Turbo whose staged MegaMoE ops take "
+                "the weights in segments (gfx1250); rebuild Primus-Turbo from a commit that has it, or unset "
+                "moe_replica_planner"
+            )
+        if getattr(args, "overlap_grad_reduce", False) or getattr(args, "overlap_param_gather", False):
+            require_replica_ddp_patch()
+        sched = ReplicaScheduler(cfg, self.ep_group, config.num_moe_experts, split="proportional", guard=True)
+        sched.attach_experts(self.experts, self)
+        return sched
 
     @staticmethod
     def _assert_supported_config(config: TransformerConfig) -> None:
@@ -517,6 +597,11 @@ class PrimusTurboMegaMoELayer(MegatronModule):
         topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
 
         x = hidden_states.reshape(-1, self.hidden_size).to(torch.bfloat16)
+        if self.replica is not None:
+            # logical -> physical experts (collective over the EP group); the step ends in the backward of the
+            # experts' input tokens
+            topk_idx = self.replica.remap(topk_idx)
+            x = self.replica.end_step_after_backward(x)
         y = self.experts(
             x,
             topk_idx,

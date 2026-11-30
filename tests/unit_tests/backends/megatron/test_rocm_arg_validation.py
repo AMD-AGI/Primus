@@ -416,3 +416,47 @@ def test_moe_replica_accepts_supported(overrides):
 def test_moe_replica_rejects_unsupported(overrides, match):
     with pytest.raises(ValueError, match=match):
         validate_moe_replica(_replica_args(**overrides))
+
+
+def _mega_replica_args(**overrides):
+    """Replication on the MegaMoE layer: bf16, 1 < EP <= 8, without the DeepEP dispatcher or the grouped GEMM."""
+    values = dict(
+        use_turbo_mega_moe=True,
+        bf16=True,
+        use_turbo_deepep=False,
+        use_turbo_grouped_gemm=False,
+        moe_grouped_gemm=False,
+        turbo_grouped_gemm_backend="ck",  # the MegaMoE kernels run the experts
+    )
+    values.update(overrides)
+    return _replica_args(**values)
+
+
+def test_moe_replica_accepts_mega_moe(monkeypatch):
+    monkeypatch.setattr(rocm_arg_validation, "is_gfx1250", lambda: True)
+    validate_moe_replica(_mega_replica_args())
+    validate_moe_replica(_mega_replica_args(turbo_mega_moe_precision="bf16", expert_model_parallel_size=4))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"turbo_mega_moe_precision": "mxfp8"}, "turbo_mega_moe_precision=bf16"),
+        ({"add_bias_linear": True}, "add_bias_linear"),
+        ({"overlap_moe_expert_parallel_comm": True}, "overlap_moe_expert_parallel_comm"),
+        # past EP 8 the MegaMoE patch keeps Megatron's MoELayer, which needs the DeepEP dispatcher
+        ({"expert_model_parallel_size": 16}, "requires use_turbo_deepep=True"),
+        # 256 experts over EP 2 = 128 local, plus 129 slots
+        (
+            {"expert_model_parallel_size": 2, "moe_replica_slots": 129},
+            "257 experts per GPU, more than the 256",
+        ),
+        ({"gfx1250": False}, "needs gfx1250"),
+    ],
+)
+def test_moe_replica_rejects_unsupported_on_mega_moe(monkeypatch, overrides, match):
+    overrides = dict(overrides)
+    gfx1250 = overrides.pop("gfx1250", True)
+    monkeypatch.setattr(rocm_arg_validation, "is_gfx1250", lambda: gfx1250)
+    with pytest.raises(ValueError, match=match):
+        validate_moe_replica(_mega_replica_args(**overrides))

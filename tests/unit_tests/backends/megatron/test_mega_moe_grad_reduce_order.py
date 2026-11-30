@@ -82,6 +82,7 @@ def _experts():
         fc1_weight=lambda: (weight, None),
         fc2_weight=lambda: (weight, None),
         wgrad_accum_pattern=None,
+        _replica_slots=None,
         ep_group=None,
         activation=None,
     )
@@ -97,6 +98,42 @@ def test_callback_runs_right_before_each_backward_stage(mega_moe, experts_cls):
     assert mega_moe.events == ["callback", "stage2", "callback", "stage1"]
     # out = 4 x through the two stand-in stages: the hooks leave the gradient alone
     assert torch.allclose(x.grad, 4.0 * torch.full((4,), 4.0).exp() + 1.0)
+
+
+class _Slots:
+    """Stand-in replica slots: the weights pass as they are, and each restore logs its backward."""
+
+    def __init__(self, events):
+        events_ = events
+
+        class Restore(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, t):
+                return t.view_as(t)
+
+            @staticmethod
+            def backward(ctx, grad):
+                events_.append("restore")
+                return grad
+
+        self._restore = Restore.apply
+
+    def fixed_segments(self, w, fused):
+        return w
+
+    def restore_before_backward(self, t):
+        return self._restore(t)
+
+
+def test_callback_runs_after_the_replica_restore(mega_moe):
+    """With replicas the slots restore first, then the callback, then the stage's own backward."""
+    mega_moe.before_backward_stage = lambda: mega_moe.events.append("callback")
+    slots = _Slots(mega_moe.events)
+    experts = _experts()
+    experts._replica_slots = (slots, slots)
+    x = torch.ones(4, requires_grad=True)
+    mega_moe.MegaMoEExperts.forward(experts, x, None, None).sum().backward()
+    assert mega_moe.events == ["restore", "callback", "stage2", "restore", "callback", "stage1"]
 
 
 def test_callback_does_not_change_the_gradient(mega_moe):

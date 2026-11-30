@@ -25,9 +25,11 @@ def reset_moe_replica_schedulers(model):
     them forget it, dropping its slot gradients."""
     for model_chunk in model:
         for m in model_chunk.modules():
-            replica = getattr(getattr(m, "token_dispatcher", None), "replica", None)
-            if replica is not None:
-                replica.reset()
+            # Megatron's MoELayer keeps it on its token dispatcher, the Mega MoE layer on itself
+            for owner in (m, getattr(m, "token_dispatcher", None)):
+                replica = getattr(owner, "replica", None)
+                if replica is not None:
+                    replica.reset()
 
 
 def run_pp_warmup(forward_step_func, model, optimizer, config):

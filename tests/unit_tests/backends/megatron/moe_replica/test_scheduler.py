@@ -375,11 +375,14 @@ def test_pp_warmup_resets_every_replica_scheduler():
             replica=SimpleNamespace(reset=lambda i=i: reset.append(i))
         )
         chunk.attention = torch.nn.Linear(1, 1)
+    chunks.append(torch.nn.Module())  # a Mega MoE layer keeps its scheduler on itself
+    chunks[-1].mlp = torch.nn.Module()
+    chunks[-1].mlp.replica = SimpleNamespace(reset=lambda: reset.append("mega"))
     chunks.append(torch.nn.Module())  # a chunk without MoE layers
     chunks[-1].mlp = torch.nn.Module()
     chunks[-1].mlp.token_dispatcher = SimpleNamespace()  # replication off
     reset_moe_replica_schedulers(chunks)
-    assert reset == [0, 1]
+    assert reset == [0, 1, "mega"]
 
 
 def test_a_backward_out_of_forward_order_is_an_error(group, monkeypatch):
@@ -498,6 +501,56 @@ def test_attach_patch_rejects_moe_layer_subclasses_without_supports_moe_replica(
     assert attached == [layer, supported]
 
 
+def test_attach_patch_leaves_a_layer_that_attaches_itself(monkeypatch):
+    from megatron.core.transformer.moe import moe_layer
+
+    from primus.backends.megatron.patches.moe_patches import moe_replica_patches
+
+    class MegaLikeLayer:
+        attaches_replica_itself = True
+
+        def __init__(self):
+            self.built = True
+
+    attached = []
+    monkeypatch.setattr(moe_layer, "MoELayer", MegaLikeLayer)
+    monkeypatch.setattr(sch, "attach", attached.append)
+    monkeypatch.setattr(moe_replica_patches, "log_rank_0", lambda msg: None)
+    monkeypatch.setattr(moe_replica_patches, "get_args", lambda ctx: SimpleNamespace())
+    moe_replica_patches.patch_moe_replica_attach(None)
+    assert MegaLikeLayer().built and attached == []
+
+
+def test_attach_experts_for_a_layer_that_owns_its_scheduler(group):
+    s, _ = make(group)
+    s.experts = None
+    experts, layer = _FakeLinear(), torch.nn.Module()
+    s.attach_experts(experts, layer)
+    assert experts.sched is s and s.experts() is experts and s.moe_layer() is layer
+
+
+def test_split_must_be_known(group):
+    cfg = sch.ReplicaConfig(planner="ultraep")
+    with pytest.raises(ValueError, match="ordinal or proportional"):
+        sch.ReplicaScheduler(cfg, group, 8, split="random")
+
+
+def test_guard_keeps_the_plan_only_while_it_lowers_the_busiest_rank(group):
+    s, _ = make(group)
+    # the guard's arithmetic for EP 2, L 2, B 1 (the CPU group has one rank)
+    s.R, s.L, s.B = 2, 2, 1
+    s.cfg.min_gain = 0.1
+    topk = torch.tensor([[0], [0], [1], [2]])
+    phys = torch.full((4, 1), 99)
+    counts = torch.tensor([[6, 0, 1, 1], [2, 0, 0, 0]])  # expert 0 hot: rank loads 8 and 2 without replicas
+    balanced = torch.tensor(
+        [[4, 4], [0, 0], [0, 1], [0, 1]]
+    )  # rank loads 4 and 6: the busiest drops by 2 >= 0.5
+    assert torch.equal(s._unless_no_gain(topk, phys, balanced, counts), phys)
+    stale = torch.tensor([[8, 0], [0, 0], [0, 1], [0, 1]])  # rank loads 8 and 2: no gain
+    assert torch.equal(s._unless_no_gain(topk, phys, stale, counts), s._owner_ids(topk).view_as(phys))
+
+
 @pytest.mark.parametrize("kernel_fused", [False, True])
 def test_the_slot_leaf_adds_its_gradient_unless_the_kernel_put_it_in_main_grad(kernel_fused):
     # asked to fuse, the op may still return an ordinary gradient (a main_grad or shape its wgrad cannot take)
@@ -511,6 +564,19 @@ def test_the_slot_leaf_adds_its_gradient_unless_the_kernel_put_it_in_main_grad(k
     if not kernel_fused:
         want[0] = 2.0  # only the used slot
     assert torch.equal(slots.main_grad, want)
+
+
+@pytest.mark.parametrize("has_replicas", [False, True])
+def test_fixed_segments_hand_over_the_slots_in_every_microbatch(has_replicas):
+    slots, sched, transport = slots_with_table([[-1, -1], [0, 1]])
+    sched.has_replicas = has_replicas
+    w = slots.param
+    own, slot = slots.fixed_segments(w, fused=True)
+    assert own is w and slot.shape == (2, 3, 5) and slot.requires_grad and slot.main_grad is slots.main_grad
+    assert bool(transport.calls) == has_replicas  # the slots are synced only when they hold replicas
+    with torch.no_grad():
+        own, slot = slots.fixed_segments(w, fused=False)
+    assert own is w and not slot.requires_grad
 
 
 def test_attach_needs_the_turbo_dispatcher_and_grouped_linears(group):
