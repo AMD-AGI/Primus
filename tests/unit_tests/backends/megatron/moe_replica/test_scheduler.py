@@ -498,6 +498,21 @@ def test_attach_patch_rejects_moe_layer_subclasses_without_supports_moe_replica(
     assert attached == [layer, supported]
 
 
+@pytest.mark.parametrize("kernel_fused", [False, True])
+def test_the_slot_leaf_adds_its_gradient_unless_the_kernel_put_it_in_main_grad(kernel_fused):
+    # asked to fuse, the op may still return an ordinary gradient (a main_grad or shape its wgrad cannot take)
+    slots, _, _ = slots_with_table([[3, -1], [0, 1]])
+    slots.sync()  # rank 0's slot 0 now holds expert 3
+    leaf = slots.leaf(fused=True)
+    leaf.grad_added_to_main_grad = kernel_fused  # what the op sets when its wgrad went into main_grad
+    (leaf * 2.0).sum().backward()
+    assert leaf.grad is None, "the leaf frees its gradient once main_grad has it"
+    want = torch.zeros(2, 3, 5)
+    if not kernel_fused:
+        want[0] = 2.0  # only the used slot
+    assert torch.equal(slots.main_grad, want)
+
+
 def test_attach_needs_the_turbo_dispatcher_and_grouped_linears(group):
     s, _ = make(group)
     layer = torch.nn.Module()

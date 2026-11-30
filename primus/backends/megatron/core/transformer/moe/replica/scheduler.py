@@ -466,7 +466,9 @@ class ReplicaSlots:
 
     def leaf(self, fused: bool) -> torch.Tensor:
         """The slot weights as a fresh autograd leaf whose gradient lands in ``main_grad``: written by the grouped
-        GEMM itself when ``fused`` (its fused wgrad accumulation), added here otherwise."""
+        GEMM itself when ``fused`` (its fused wgrad accumulation), added here otherwise. The kernel's
+        ``grad_added_to_main_grad`` decides: an op asked to fuse may still return an ordinary gradient (a
+        ``main_grad`` or shape its wgrad cannot accumulate into), which is then added here."""
         s = self.sched
         used = max((c + 1 for c, e in enumerate(self.held[s.rank].tolist()) if e >= 0), default=0)
         w = self.w.detach().requires_grad_()
@@ -477,7 +479,7 @@ class ReplicaSlots:
         early = s.cfg.async_comm and s.is_last_microbatch()
 
         def hook(leaf):
-            if not fused and used:
+            if used and not leaf.grad_added_to_main_grad:
                 self.main_grad[:used] += leaf.grad[:used].to(self.main_grad.dtype)
             # main_grad has it now (fused: the GEMM wrote it and returned a dummy); free the [B, out, in] copy
             leaf.grad = None
