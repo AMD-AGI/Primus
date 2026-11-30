@@ -39,6 +39,20 @@ def _enabled(ctx: PatchContext) -> bool:
     return bool(getattr(get_args(ctx), "moe_replica_planner", None))
 
 
+def require_replica_ddp_patch() -> None:
+    """With ``overlap_grad_reduce`` or ``overlap_param_gather`` the replica gradients need the ``replica_ddp``
+    patch; the patch runner logs a failed patch and goes on, so check that it was applied."""
+    from megatron.core.distributed.distributed_data_parallel import (
+        DistributedDataParallel,
+    )
+
+    if not is_patched(DistributedDataParallel, _DDP_KEY):
+        raise RuntimeError(
+            f"moe_replica_planner with overlap_grad_reduce or overlap_param_gather needs the {_DDP_KEY} "
+            "patch, which was not applied (see its error in the patch log)"
+        )
+
+
 @register_patch(
     _ATTACH_KEY,
     backend="megatron",
@@ -67,17 +81,7 @@ def patch_moe_replica_attach(ctx: PatchContext):
                 f"not its subclass {type(self).__name__}"
             )
         if overlap:
-            from megatron.core.distributed.distributed_data_parallel import (
-                DistributedDataParallel,
-            )
-
-            # the patch runner logs a failed patch and goes on: without this one the replica gradients would miss
-            # the overlapped reduction
-            if not is_patched(DistributedDataParallel, _DDP_KEY):
-                raise RuntimeError(
-                    f"moe_replica_planner with overlap_grad_reduce or overlap_param_gather needs the {_DDP_KEY} "
-                    "patch, which was not applied (see its error in the patch log)"
-                )
+            require_replica_ddp_patch()
         attach(self)
 
     cls.__init__ = __init__
