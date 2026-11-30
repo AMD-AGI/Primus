@@ -39,11 +39,7 @@ mkdir -p "${PIP_CACHE_DIR}"
 
 pip install --cache-dir="${PIP_CACHE_DIR}" "onnx==1.20.0rc1"
 pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia-modelopt
-# nvidia-resiliency-ext 0.7.1 removed the `inprocess` subpackage that Megatron-Bridge imports
-# unconditionally (`from nvidia_resiliency_ext.inprocess import CallWrapper`), so an unpinned
-# -U install fails every Megatron-Bridge run with ModuleNotFoundError. Cap at 0.7.0 (the last
-# release that ships it) until Megatron-Bridge supports 0.7.x.
-pip install --cache-dir="${PIP_CACHE_DIR}" -U "nvidia_resiliency_ext<0.7.1"
+pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia_resiliency_ext
 
 pip install --cache-dir="${PIP_CACHE_DIR}" -U "datasets>=2.14.0,<5.1.0"
 

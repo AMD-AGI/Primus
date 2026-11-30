@@ -18,6 +18,7 @@ This is the Megatron-Bridge counterpart of ``MegatronAdapter``. It is responsibl
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import os
 import sys
 from types import ModuleType
@@ -417,6 +418,105 @@ def _install_bridge_optional_stubs() -> list[str]:
     return stubbed
 
 
+# ---------------------------------------------------------------------------
+# nvidia-resiliency-ext ``inprocess`` compatibility stub
+# ---------------------------------------------------------------------------
+#
+# nvidia-resiliency-ext 0.7.1 removed in-process restart, including the whole
+# ``nvidia_resiliency_ext.inprocess`` package (NVIDIA/nvidia-resiliency-ext#453);
+# NVIDIA's replacement is InJob restart through ``ft_launcher``. Megatron-Bridge
+# still imports ``CallWrapper`` from it at the top of
+# ``megatron/bridge/training/pretrain.py``, where it is only a type annotation,
+# so every Bridge pretrain / SFT run fails at import time on
+# nvidia-resiliency-ext >= 0.7.1 even though in-process restart is disabled by
+# default. Bridge's real in-process restart code
+# (``megatron.bridge.training.inprocess_restart``) is imported lazily, only when
+# ``inprocess_restart.enabled`` is set.
+#
+# The stub is installed only when nvidia-resiliency-ext is present but has no
+# ``inprocess`` subpackage, so it is a no-op on <= 0.7.0. It exposes a
+# ``CallWrapper`` placeholder (valid in annotations, raises if instantiated);
+# any other attribute raises an AttributeError that explains the removal, so
+# enabling in-process restart fails loudly instead of half-working.
+#
+# Remove once the vendored Megatron-Bridge no longer imports
+# ``nvidia_resiliency_ext.inprocess`` at module level.
+_NVRX_PACKAGE = "nvidia_resiliency_ext"
+_NVRX_INPROCESS_MODULE = "nvidia_resiliency_ext.inprocess"
+_NVRX_INPROCESS_REMOVED_MSG = (
+    "nvidia-resiliency-ext removed in-process restart (the "
+    "'nvidia_resiliency_ext.inprocess' package) in 0.7.1. Primus stubbed it so "
+    "Megatron-Bridge can be imported, but in-process restart "
+    "(inprocess_restart.enabled) is not available with this nvidia-resiliency-ext. "
+    "Use InJob restart through ft_launcher instead, or install "
+    "nvidia-resiliency-ext<0.7.1 if you need in-process restart."
+)
+
+
+class _NvrxCallWrapperPlaceholder:
+    """Stand-in for ``nvidia_resiliency_ext.inprocess.CallWrapper``.
+
+    Megatron-Bridge only uses ``CallWrapper`` in annotations, so the placeholder
+    must be a real class (``CallWrapper | None`` and ``Optional[CallWrapper]``
+    both need a type). Instantiating it is a hard error: only
+    nvidia-resiliency-ext's in-process restart wrapper ever creates one.
+    """
+
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError(_NVRX_INPROCESS_REMOVED_MSG)
+
+
+class _NvrxInprocessStub(ModuleType):
+    """``nvidia_resiliency_ext.inprocess`` stand-in that only exposes ``CallWrapper``."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.__file__ = os.devnull
+        self.__path__: list[str] = []
+        self.__loader__ = None
+        self.__spec__ = None
+        self.__package__ = name
+        self.__all__ = ["CallWrapper"]
+        self.CallWrapper = _NvrxCallWrapperPlaceholder
+
+    def __getattr__(self, name: str) -> Any:
+        # Dunders stay plain AttributeErrors: Primus patch infra and importlib
+        # probe them on every module in sys.modules.
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        raise AttributeError(f"'{self.__name__}.{name}' is unavailable: {_NVRX_INPROCESS_REMOVED_MSG}")
+
+
+def _install_nvrx_inprocess_stub() -> bool:
+    """Stub ``nvidia_resiliency_ext.inprocess`` if nvidia-resiliency-ext >= 0.7.1 removed it.
+
+    Acts only when the top-level ``nvidia_resiliency_ext`` package imports and
+    has no ``inprocess`` subpackage. When ``inprocess`` exists it is left alone
+    (and not imported here), so a broken install still surfaces its real error.
+    When nvidia-resiliency-ext is not installed at all nothing is stubbed
+    either; that stays a plain missing-dependency error.
+
+    Must be called BEFORE ``megatron.bridge.training.pretrain`` is imported.
+
+    Returns:
+        True if the stub was installed, False otherwise.
+    """
+    if _NVRX_INPROCESS_MODULE in sys.modules:
+        return False
+    try:
+        parent = importlib.import_module(_NVRX_PACKAGE)
+        spec = importlib.util.find_spec(_NVRX_INPROCESS_MODULE)
+    except (ImportError, ValueError):
+        return False
+    if spec is not None:
+        return False
+
+    stub = _NvrxInprocessStub(_NVRX_INPROCESS_MODULE)
+    sys.modules[_NVRX_INPROCESS_MODULE] = stub
+    setattr(parent, "inprocess", stub)
+    return True
+
+
 class MegatronBridgeAdapter(BackendAdapter):
     """
     Complete BackendAdapter implementation for Megatron-Bridge.
@@ -560,6 +660,18 @@ class MegatronBridgeAdapter(BackendAdapter):
                 f"VLM/multimodal package(s): {bridge_optional_stubbed}. "
                 "These flavors are import-only in this environment; "
                 "instantiating any of them raises RuntimeError on purpose."
+            )
+
+        # 7. Stub ``nvidia_resiliency_ext.inprocess`` when nvidia-resiliency-ext
+        # >= 0.7.1 removed it. Bridge's ``training/pretrain.py`` imports
+        # ``CallWrapper`` from it at module level (annotation only), which
+        # otherwise breaks every Bridge pretrain / SFT run. Must happen BEFORE
+        # ``megatron.bridge.training.pretrain`` is imported.
+        if _install_nvrx_inprocess_stub():
+            log_rank_0(
+                "nvidia_resiliency_ext.inprocess stub installed (removed in "
+                "nvidia-resiliency-ext 0.7.1). Megatron-Bridge in-process restart "
+                "is unavailable; enabling it raises an error."
             )
 
         return resolved
