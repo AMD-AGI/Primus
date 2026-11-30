@@ -70,7 +70,9 @@ turbo_fused_grouped_gemm: false
 # The Turbo grouped-GEMM expert wgrads accumulate straight into the weights' main_grad instead of a
 # separate DDP add (Turbo's fuse_bgrad_accum_pattern). null follows gradient_accumulation_fusion;
 # true / false set it for the grouped experts alone, e.g. true with gradient_accumulation_fusion: false
-# keeps the dense wgrads on their separate add.
+# keeps the dense wgrads on their separate add. With turbo_grouped_gemm_backend pinned to FlyDSL on
+# gfx1250, it applies where Primus-Turbo's accumulate gate admits the main_grad (fp32, or bf16 from a
+# Primus-Turbo whose gate takes out_dtype, AMD-AGI/Primus-Turbo#735); other main_grads keep the separate add.
 turbo_grouped_gemm_wgrad_accum_fusion: null
 # Hand the fused grouped MLP its input and output gradient already in FP8 (tensorwise current
 # scaling only): the DeepEP dispatcher quantizes the dispatched tokens before permute, and the
