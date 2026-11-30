@@ -171,6 +171,7 @@ Always-on behavior (no flag; leave the patch id out of `PRIMUS_PATCHES` to disab
 | `maxtext.train.device_info` | Logs every device and writes `<base_output_directory>/device_info.json`. | `maxtext.utils.max_utils.print_system_information`, `maxtext.trainers.pre_train.train.initialize` |
 | `maxtext.moe.routing_maps_remat` | Saves the router top-k ids (`moe_routing_maps`) across remat in the `minimal*` policies. | `maxtext.layers.moe.RoutedMoE.get_topk`, `maxtext.layers.nnx_decoders.NNXDecoder.minimal_policy` |
 | `maxtext.attention.synthetic_causal_mask` | `dataset_type: synthetic` uses a causal mask instead of building the S x S mask in TE attention. | `maxtext.layers.attention_op.AttentionOp.cudnn_flash_attention` |
+| `maxtext.attention.packed_unfused_dense_mask` | Packed real data with a `head_dim` TE's fused attention does not support (over 256, e.g. Gemma4's global layers) builds the dense causal segment mask TE's unfused fallback needs, instead of the THD sequence descriptor it rejects. | `maxtext.layers.attention_op.AttentionOp.cudnn_flash_attention` |
 | `maxtext.models.query_pre_attn_scalar` | `query_pre_attn_scalar=head_dim**-0.5` in the Gemma, Gemma2, Llama2, Mistral and Mixtral decoder layers. | `maxtext.models.{gemma,gemma2,llama2,mistral,mixtral}.*DecoderLayer.__init__` |
 | `maxtext.lora.set_mesh_unbox` | Unboxes restored LoRA params under `jax.set_mesh(mesh)` (flax 0.12.2). | `maxtext.utils.lora_utils.setup_initial_lora_state` |
 
@@ -186,6 +187,7 @@ Patch registry. Every MaxText setup patch, the ROCm/maxtext commits it replaces,
 | `maxtext.train.sync_each_step` | `8d1d43c03` | Benchmark policy | No | Permanent |
 | `maxtext.train.device_info` | `1c275c1e2` | Ops policy | No | Permanent |
 | `maxtext.attention.synthetic_causal_mask` | `0aaedc18c` | Benchmark policy | No | Permanent |
+| `maxtext.attention.packed_unfused_dense_mask` | Primus | General fix | No | MaxText/TE handle packed data on the unfused path |
 | `maxtext.train.sync_before_loop` | `dd8204b2d` | General fix | No | MaxText has the change |
 | `maxtext.distributed.heartbeat_timeout` | `6d3eab29e` | General fix | No | MaxText has the change |
 | `maxtext.moe.routing_maps_remat` | `b2632e16d` | General fix | No | MaxText has the change |
