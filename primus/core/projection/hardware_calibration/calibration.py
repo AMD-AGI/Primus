@@ -23,6 +23,7 @@ from primus.core.projection.hardware_calibration.compute_clock import (
     gemm_dtype_candidates,
     make_backend_predictor,
     make_origami_predictor,
+    mfma_bound_clock_mhz,
     time_gemm_ms,
 )
 from primus.core.projection.hardware_calibration.device_info import (
@@ -212,6 +213,13 @@ def _measure_with_reader(
         model=model["name"] or "origami",
         matrix_loop=_run_matrix_loop(device, info, reader),
     )
+    # The MX8 instruction's own rate, measured right after the bf16 loop (the clock has settled on matrix work).
+    mx8_loop = _run_matrix_loop(device, info, reader, dtype="mx8", min_settle_s=1.0)
+    if mx8_loop and "error" not in mx8_loop:
+        mx8_loop["rate_clock_mhz"] = mfma_bound_clock_mhz(
+            mx8_loop["flops"], mx8_loop["time_ms"], info.gcn_arch, info.num_cus, "mx8", model["matrix_rates"]
+        )
+    compute["matrix_loop_mx8"] = mx8_loop
     for row, (shape, _), settle in zip(compute["gemms"], selected, settles):
         row["settle"] = settle
         row["workload_dtype"] = shape.dtype
@@ -252,21 +260,23 @@ def _measure_with_reader(
     return {"device": info.to_dict(), "compute": compute, "memory": memory}
 
 
-def _run_matrix_loop(device, info, reader) -> Optional[Dict[str, Any]]:
-    """The matrix-core loop's result with the SCLK sampled during it; *None* where it cannot run.
+def _run_matrix_loop(
+    device, info, reader, dtype: str = "bf16", min_settle_s: float = DEFAULT_MIN_SETTLE_S
+) -> Optional[Dict[str, Any]]:
+    """The *dtype* matrix-core loop's result with the SCLK sampled during it; *None* where it cannot run.
 
     A failure is recorded under ``"error"`` rather than raised: the loop is a
     cross-check, and the GEMM-based clock does not depend on it.
     """
     import torch
 
-    if matrix_loop_unavailable_reason(info.gcn_arch) is not None:
+    if matrix_loop_unavailable_reason(info.gcn_arch, dtype) is not None:
         return None
     try:
         with ClockSampler(reader) as loop_clocks:
-            # Full settle: the clock moves when the load switches from GEMMs to matrix cores only.
+            # Full settle by default: the clock moves when the load switches from GEMMs to matrix cores only.
             result = run_matrix_core_loop(
-                device, info.num_cus, sampler=loop_clocks, min_settle_s=DEFAULT_MIN_SETTLE_S
+                device, info.num_cus, sampler=loop_clocks, min_settle_s=min_settle_s, dtype=dtype
             )
     except torch.cuda.OutOfMemoryError:
         raise
@@ -426,6 +436,9 @@ def _matrix_loop_lines(loop: Optional[Dict[str, Any]]) -> List[str]:
         f"(waves {loop['min_wave_mhz']:.0f}-{loop['max_wave_mhz']:.0f}; "
         f"real-time counter {loop['realtime_counter_mhz']:.1f} MHz)",
     ]
+    per_clk = loop.get("flops_per_cu_per_clk")
+    if per_clk:
+        lines.append(f"    sustained {loop['dtype']} rate: {per_clk:.0f} FLOPs/CU/clock at the cycle-counter clock")
     rate = loop.get("rate_clock_mhz")
     if rate:
         lines.append(
@@ -523,6 +536,7 @@ def format_calibration_report(payload: Dict[str, Any]) -> str:
             f"  WARNING: SCLK did not settle within {SETTLE_TIMEOUT_S:g} s for every GEMM; clocks may be unstable"
         )
     lines += _matrix_loop_lines(comp.get("matrix_loop"))
+    lines += _matrix_loop_lines(comp.get("matrix_loop_mx8"))
     if eff and comp.get("method") in _INVERSION_METHODS + ("live-sclk", "matrix-loop-cycle-counter"):
         lines.append(f"  To simulate at this clock: --gpu-clock-mhz {eff:.0f}")
 
