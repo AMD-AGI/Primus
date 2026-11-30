@@ -458,9 +458,11 @@ def _run(name: str, *args):
 
 
 def ops_unsupported_reason(x: Tensor) -> Optional[str]:
-    """``None`` when these kernels take ``[B, T, H, 128]`` rows shaped like ``x``, else why not."""
+    """``None`` when these kernels take bf16 ``[B, T, H, 128]`` rows like ``x``, else why not."""
     if x.dim() != 4 or x.shape[-1] != _D or x.shape[1] % _R:
         return f"needs [B, T, H, {_D}] with T % {_R} == 0; got {tuple(x.shape)}"
+    if x.dtype != torch.bfloat16:
+        return f"needs bf16; got {x.dtype}"
     if x.numel() * 4 > _MAX_VIEW_BYTES:
         return "larger than one 2 GiB buffer view (fp32)"
     if not x.is_cuda:
@@ -618,6 +620,14 @@ def kda_gate(
     z: Tensor, A_log: Tensor, dt_bias: Optional[Tensor] = None, lower_bound: Optional[float] = None
 ) -> Tensor:
     """``kda_gate`` (bounded form) for ``z`` ``[B, T, H, 128]``; fp32 output."""
+    if z.dim() == 4:  # else _check names the shape
+        H = z.shape[2]
+        for name, t, numel in (("A_log", A_log, H), ("dt_bias", dt_bias, H * _D)):
+            if t is not None and (t.numel() != numel or t.device != z.device):
+                raise ValueError(
+                    f"the gfx1250 FlyDSL KDA gate needs {name} of {numel} elements on {z.device} for z of shape "
+                    f"{tuple(z.shape)}; got {t.numel()} on {t.device}"
+                )
     _check(z)
     if lower_bound is None:
         raise ValueError(
@@ -628,5 +638,15 @@ def kda_gate(
 
 def rms_norm_gated(x: Tensor, gate: Tensor, weight: Tensor, eps: float) -> Tensor:
     """``KimiGatedRMSNorm.forward`` for bf16 ``[B, T, H, 128]``."""
+    if gate.shape != x.shape or gate.dtype != x.dtype or gate.device != x.device:
+        raise ValueError(
+            f"the gfx1250 FlyDSL KDA gated RMSNorm needs a gate like x ({tuple(x.shape)}, {x.dtype}, {x.device}); "
+            f"got {tuple(gate.shape)}, {gate.dtype}, {gate.device}"
+        )
+    if weight.numel() != _D or weight.device != x.device:
+        raise ValueError(
+            f"the gfx1250 FlyDSL KDA gated RMSNorm needs a weight of {_D} elements on {x.device}; "
+            f"got {weight.numel()} on {weight.device}"
+        )
     _check(x)
     return _RmsNormGated.apply(x, gate, weight, float(eps))

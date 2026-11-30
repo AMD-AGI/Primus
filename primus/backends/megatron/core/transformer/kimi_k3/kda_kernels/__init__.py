@@ -171,6 +171,8 @@ def load_flydsl_kda_backend():
     """
     try:
         if _flydsl_arch() == "gfx1250":
+            import flydsl  # noqa: F401  (the gfx1250 modules import it only when they build a kernel)
+
             from primus.backends.megatron.core.transformer.kimi_k3.kda_kernels._flydsl_gfx1250 import (
                 flydsl_chunk_kda,
             )
@@ -200,6 +202,8 @@ def load_flydsl_kda_ops():
     try:
         if _flydsl_arch() != "gfx1250":
             return None
+        import flydsl  # noqa: F401  (the gfx1250 modules import it only when they build a kernel)
+
         from primus.backends.megatron.core.transformer.kimi_k3.kda_kernels._flydsl_gfx1250 import (
             flydsl_causal_conv1d_silu,
             ops_kernel,

@@ -12,7 +12,7 @@ algorithm), the L2 norm, gate, gated RMSNorm, chunk-local cumsum and short conv 
 eager forms, in the output and every input gradient. Real defects (a negated ``beta``, a halved
 gate bound, a dropped SiLU) have to fail the same checks. Inputs the kernels do not take raise
 with the ``kda_backend: fla`` hint, and the backend runs without importing fla. Off gfx1250 only
-the option resolution is checked.
+the option resolution, the input checks and the loaders' errors are checked.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from primus.backends.megatron.core.transformer.kimi_k3.kda_kernels import (  # n
 )
 from primus.backends.megatron.core.transformer.kimi_k3.kimi_delta_attention import (  # noqa: E402
     KimiGatedRMSNorm,
+    _kda_forward_segments,
     _resolve_kda_ops,
 )
 
@@ -103,6 +104,60 @@ def test_archs():
 def test_other_backends_keep_their_ops():
     cfg = SimpleNamespace(kda_backend="fla", kda_fla_fused_ops=False, kda_fla_safe_gate=True)
     assert _resolve_kda_ops(cfg, "fla", LOWER_BOUND) == (kda_l2norm, kda_gate, None, {"safe_gate": True})
+
+
+def test_missing_flydsl_fails_at_construction(monkeypatch):
+    """On gfx1250 without the flydsl package both loaders raise their own message, not a bare import error at
+    the first forward (the gfx1250 modules import flydsl only when they build a kernel)."""
+    from primus.backends.megatron.core.transformer.kimi_k3 import kda_kernels
+
+    monkeypatch.setattr(kda_kernels, "_flydsl_arch", lambda: "gfx1250")
+    monkeypatch.setitem(sys.modules, "flydsl", None)  # import flydsl raises ImportError
+    for load in (load_flydsl_kda_backend, load_flydsl_kda_ops):
+        with pytest.raises(ImportError, match="Select a different backend"):
+            load()
+
+
+def test_packed_samples_must_be_multiples_of_64_on_flydsl():
+    """Packed THD input runs one sample at a time; on the gfx1250 flydsl backend an unaligned sample stops the
+    batch before any sample runs, naming the lengths."""
+    ran = []
+
+    def forward(hidden, packed_seq_params):
+        ran.append(hidden.shape[0])
+        return hidden, None
+
+    hidden = torch.zeros(64 + 100 + 128, 1, 8)
+    packed = SimpleNamespace(cu_seqlens_q=torch.tensor([0, 64, 164, 292]))
+    with pytest.raises(ValueError, match=r"multiple of 64.*\[100\]"):
+        _kda_forward_segments(SimpleNamespace(_flydsl_conv=object(), forward=forward), hidden, packed)
+    assert ran == []
+    out, _ = _kda_forward_segments(SimpleNamespace(_flydsl_conv=None, forward=forward), hidden, packed)
+    assert ran == [64, 100, 128] and out.shape == hidden.shape
+
+
+def test_ops_refuse_other_dtypes_and_mis_sized_parameters():
+    """The exported gfx1250 ops raise on what they would otherwise compute wrongly or quietly cast to bf16."""
+    from primus.backends.megatron.core.transformer.kimi_k3.kda_kernels._flydsl_gfx1250 import (
+        ops_kernel as ops,
+    )
+
+    x = torch.zeros(1, 64, 2, D, dtype=torch.bfloat16)
+    w = torch.ones(D)
+    with pytest.raises(ValueError, match="needs bf16"):
+        ops.l2norm(x.float())
+    with pytest.raises(ValueError, match="needs bf16"):
+        ops.rms_norm_gated(x.float(), x.float(), w, 1e-5)
+    with pytest.raises(ValueError, match="a gate like x"):
+        ops.rms_norm_gated(x, x[:, :, :1], w, 1e-5)
+    with pytest.raises(ValueError, match="a gate like x"):
+        ops.rms_norm_gated(x, x.float(), w, 1e-5)
+    with pytest.raises(ValueError, match=f"a weight of {D} elements"):
+        ops.rms_norm_gated(x, x, w[:64], 1e-5)
+    with pytest.raises(ValueError, match="A_log of 2 elements"):
+        ops.kda_gate(x, torch.zeros(3), None, LOWER_BOUND)
+    with pytest.raises(ValueError, match=f"dt_bias of {2 * D} elements"):
+        ops.kda_gate(x, torch.zeros(2), torch.zeros(D), LOWER_BOUND)
 
 
 def test_resolution_on_gfx1250():

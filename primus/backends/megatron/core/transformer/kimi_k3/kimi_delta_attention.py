@@ -303,11 +303,19 @@ def _kda_forward_segments(
     cu = [int(v) for v in packed_seq_params.cu_seqlens_q.detach().to("cpu").tolist()]
     if cu[-1] != hidden_states.shape[0]:
         raise RuntimeError(f"cu_seqlens ends at {cu[-1]} but the token axis is {hidden_states.shape[0]}.")
+    samples = [(start, end) for start, end in zip(cu[:-1], cu[1:]) if end > start]
+    # The sample boundaries are known only here, so the flydsl backend's length rule is checked here, for the whole
+    # batch at once, rather than at model construction.
+    unaligned = sorted({end - start for start, end in samples if (end - start) % 64})
+    if module._flydsl_conv is not None and unaligned:
+        raise ValueError(
+            "kda_backend 'flydsl' on gfx1250 runs each packed sample on its own and needs every sample's length "
+            f"to be a multiple of 64; this batch has lengths {unaligned[:8]}. Pad the samples, or select "
+            "kda_backend: fla."
+        )
     pieces = []
     bias = None
-    for start, end in zip(cu[:-1], cu[1:]):
-        if end <= start:
-            continue
+    for start, end in samples:
         out, bias = module.forward(hidden_states[start:end], packed_seq_params=None)
         pieces.append(out)
     if not pieces:
@@ -767,8 +775,9 @@ class KimiDeltaAttention(MegatronModule):
         import os
 
         if self._flydsl_conv is not None:
-            # flydsl on gfx1250: packed sequences arrive one sample at a time
-            # (_kda_forward_segments) and context parallelism is refused in forward.
+            # flydsl on gfx1250: packed sequences arrive one sample at a time, each a
+            # multiple of 64 long (_kda_forward_segments checks), and context parallelism
+            # is refused in forward.
             channels, kernel = conv.weight.shape[0], conv.weight.shape[-1]
             return self._flydsl_conv(x, conv.weight.view(channels, kernel))[..., :seq_len, :]
 
