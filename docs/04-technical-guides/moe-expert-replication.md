@@ -173,6 +173,7 @@ The router still computes its scores; Megatron's routing replay picks the record
 
 ## Limitations
 
+- With the EP communication overlap, routing whose skew changes from one micro-batch to the next (as in the R1 inference trace) gains nothing from `per_step` replicas: it runs about 3% slower than without replication with the default grouped GEMM schedule, and 0.5-0.7% slower with Primus-Turbo's work-stealing schedule. The overlap already hides part of the wait for the busiest rank, the later micro-batches keep only part of the first one's gain, and planning still gathers the counts every step. Leave replication off for such routing.
 - Small gains with real routing at EP8 (1.6-3.2%). The EP64 rows emulate the busiest node only; a real EP64 run needs multi-node measurements, and the planners do not yet keep replicas within a node.
 - Under pipeline parallelism, `per_microbatch` returns slot gradients and pushes weights once more per expert linear and backward (the restore); `per_step` adds nothing.
 - Planning copies the routed counts to the host (once per step with `per_step`, every micro-batch with `per_microbatch`), which stalls the host while the EP communication overlap would run ahead.
