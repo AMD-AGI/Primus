@@ -349,8 +349,8 @@ def patch_grad_zero_and_data_prefetch(ctx: PatchContext):
     log_rank_0(
         "[Patch:grad_zero_and_data_prefetch] "
         "DDP grad_data.zero_() on secondary stream; "
-        "data HtoD prefetch on secondary stream; "
-        "secondary streams synced before forward_backward_func; "
+        + ("data HtoD prefetch on secondary stream; " if data_prefetch else "")
+        + "secondary streams synced before forward_backward_func; "
         "async amax allreduce launched after forward_backward_func "
         "(awaited at the start of the next train_step)."
     )
