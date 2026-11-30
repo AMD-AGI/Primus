@@ -59,6 +59,10 @@ def _main_func(
     gin_file: str,
     mode: str,
 ) -> None:
+    if os.environ.get("DLRM_LOCAL_RANK_HCA_PREFIX"):
+        from generative_recommenders.dlrm_v4.train.rank_hca import bind_local_rank_hca
+
+        bind_local_rank_hca(local_rank, gpus_per_node, torch.cuda.device_count())
     # `local_rank` is the index handed out by mp.start_processes (0..gpus_per_node-1)
     # and indexes this node's GPUs. The GLOBAL rank is what every downstream
     # consumer wants (data sharding via StreamingWindowSampler, checkpoint I/O,
