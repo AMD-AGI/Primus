@@ -14,7 +14,8 @@ local experts than the cap stops at its first expert weight gradient (MiniMax-M3
 GPU has 128).
 
 On gfx1250 this raises the cap to the local expert count, up to 160. Nothing changes on
-other architectures, with at most 64 local experts, or above 160.
+other architectures, with at most 64 local experts, or above 160, or, on gfx1250, with a
+Primus-Turbo that sets its own gfx1250 cap (``MAX_G_GFX1250``).
 """
 
 from typing import Optional
@@ -62,11 +63,17 @@ def patch_flydsl_grouped_gemm_max_groups(ctx: PatchContext):
 
     tag = "[Patch:megatron.turbo.flydsl_grouped_gemm_max_groups]"
     backend = getattr(grouped_gemm_impl, "GroupedGEMMVariableKFlyDSLBackend", None)
+    n = local_experts(get_args(ctx))
+    own_cap = getattr(backend, "MAX_G_GFX1250", None)
+    if own_cap is not None and is_gfx1250():
+        log_rank_0(f"{tag} this Primus-Turbo caps gfx1250 at {own_cap} experts itself, skipped")
+        if n > own_cap:
+            warning_rank_0(f"{tag} {n} local experts are over this Primus-Turbo's gfx1250 cap of {own_cap}")
+        return
     cap = getattr(backend, "MAX_G", None)
     if cap is None:
         log_rank_0(f"{tag} this Primus-Turbo has no FlyDSL variable-K expert cap, skipped")
         return
-    n = local_experts(get_args(ctx))
     new_cap = raised_max_groups(cap, n, is_gfx1250())
     if new_cap is None:
         if n > cap:
