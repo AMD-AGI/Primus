@@ -31,6 +31,7 @@ from primus.core.projection.power.infrastructure import (
     capacity_plan,
     cluster_power,
 )
+from primus.core.projection.power.kernel_factors import KernelFactor, apply_kernel_factors
 from primus.core.projection.power.model import PowerSolution
 from primus.core.projection.power.registry import get_power_model
 from primus.core.projection.power.specs import GPUPowerProfile, resolve_power_profile
@@ -51,6 +52,7 @@ class PowerConfig:
     capacity: Dict[str, Any] = field(default_factory=dict)
     cost: Dict[str, Any] = field(default_factory=dict)
     cap_sweep_w: List[float] = field(default_factory=list)
+    kernel_factors: List[KernelFactor] = field(default_factory=list)
 
     @classmethod
     def from_yaml(cls, path: Optional[str]) -> "PowerConfig":
@@ -79,6 +81,7 @@ class PowerConfig:
             capacity=dict(doc.get("capacity", {}) or {}),
             cost=dict(doc.get("cost", {}) or {}),
             cap_sweep_w=[float(c) for c in power.get("cap_sweep_w", []) or []],
+            kernel_factors=[KernelFactor.from_dict(k) for k in power.get("kernel_factors", []) or []],
         )
         if doc.get("gpu_power_profiles"):
             # A fitted profile file passed directly as --power-config.
@@ -261,7 +264,7 @@ def project_power(
     model = get_power_model(config.model, profile, {"power": config})
     cap = resolve_cap_w(config, cap_w, profile)
     mode = cap_mode or config.cap_mode
-    phases = build_iteration_phases(breakdown, fp)
+    phases = apply_kernel_factors(build_iteration_phases(breakdown, fp), config.kernel_factors)
     s0 = min(1.0, float(base_clock_mhz) / profile.peak_clock_mhz) if base_clock_mhz else 1.0
     solution = model.solve(phases, cap_w=cap, cap_mode=mode, base_clock_fraction=s0)
 
