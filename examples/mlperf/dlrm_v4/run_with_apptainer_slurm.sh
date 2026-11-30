@@ -90,39 +90,21 @@ PY
         export APPTAINERENV_MLPERF_LOGGING_WHEEL
     fi
     if [[ -n "${DLRM_LOCAL_RANK_HCA_PREFIX:-}" ]]; then
-        export APPTAINERENV_DLRM_LOCAL_RANK_HCA_PREFIX=$DLRM_LOCAL_RANK_HCA_PREFIX
-        export APPTAINERENV_DLRM_LOCAL_RANK_HCA_PORT=${DLRM_LOCAL_RANK_HCA_PORT:-1}
-    fi
-    # This mapping is site-specific and must not affect other RDMA topologies.
-    if [[ "${DLRM_LUX_IONIC:-0}" == 1 ]]; then
         local key value
         for key in ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES GPU_DEVICE_ORDINAL; do
             value=${!key-}
             if [[ -v "$key" && "${value// /}" != 0,1,2,3,4,5,6,7 ]]; then
-                echo "Lux rank/HCA mapping rejects masking/reordering in $key" >&2; exit 1
+                echo "Per-rank HCA binding rejects GPU masking/reordering in $key" >&2; exit 1
             fi
         done
-        local libs=(/usr/lib64/libionic.so.1 /usr/lib64/libibverbs.so /usr/lib64/libibverbs.so.1
-            /usr/lib64/libmlx4.so.1 /usr/lib64/libmlx5.so.1 /usr/lib64/libnl-3.so.200
-            /usr/lib64/libnl-route-3.so.200 /usr/lib64/libibverbs/*.so)
-        local lib i gid
-        for lib in "${libs[@]}"; do test -r "$lib" || { echo "Missing host provider: $lib" >&2; exit 1; }; done
-        libs+=("$(readlink -f /usr/lib64/libionic.so.1)")
-        APPTAINER_CONTAINLIBS="$(IFS=,; echo "${libs[*]}")"
-        export APPTAINER_CONTAINLIBS
-        binds+=(--bind /etc/libibverbs.d:/etc/libibverbs.d:ro)
-        for i in {0..7}; do
-            gid=$(cat "/sys/class/infiniband/ionic_$i/ports/1/gids/1")
-            [[ "$gid" == 0000:0000:0000:0000:0000:ffff:* ]] || { echo "Expected Ionic IPv4 GID1" >&2; exit 1; }
-        done
-        export APPTAINERENV_NCCL_NET=IB-CAST APPTAINERENV_NCCL_IB_QPS_PER_CONNECTION=2
-        export APPTAINERENV_NCCL_IB_PCI_RELAXED_ORDERING=0 APPTAINERENV_NCCL_IB_GID_INDEX=1
-        export APPTAINERENV_NCCL_IB_HCA=ionic APPTAINERENV_DLRM_LOCAL_RANK_HCA_PREFIX=ionic_
+        export APPTAINERENV_DLRM_LOCAL_RANK_HCA_PREFIX=$DLRM_LOCAL_RANK_HCA_PREFIX
+        export APPTAINERENV_DLRM_LOCAL_RANK_HCA_PORT=${DLRM_LOCAL_RANK_HCA_PORT:-1}
     fi
+    # Network transport and provider bindings are supplied by the operator via
+    # standard Apptainer variables; no machine-specific fabric profile is chosen.
     export APPTAINERENV_DLRM_NODE_RANK=$rank APPTAINERENV_DLRM_MASTER_ADDR=$MASTER_ADDR
     export APPTAINERENV_DLRM_MASTER_PORT=$MASTER_PORT APPTAINERENV_DLRM_PREPARE_ONLY=$DLRM_PREPARE_ONLY
     export APPTAINERENV_SEED=$SEED APPTAINERENV_CHECK_COMPLIANCE=${CHECK_COMPLIANCE:-1}
-    export APPTAINERENV_DL_PIN_PREWARM_HEADROOM_GIB=128
     echo "node_rank=$rank source_commit=$(git -C "$PRIMUS_HOST" rev-parse HEAD) image=$SIF" > "$output/launch.txt"
     apptainer exec --cleanenv --writable-tmpfs --rocm "${binds[@]}" "$SIF" \
         bash /workspace/Primus/examples/mlperf/dlrm_v4/run_with_apptainer_slurm.sh --container \

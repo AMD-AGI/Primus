@@ -153,7 +153,7 @@ recipe defaults to seed 701; use the required seed protocol and independently
 validate compliance for any formal submission, rather than treating repeated
 fixed-seed trials as a submission score.
 
-## Lux: Slurm and Apptainer (no Docker)
+## Slurm and Apptainer (no Docker)
 
 Prerequisites: an approved eight-node exclusive allocation, eight MI355X GPUs
 visible in their original local order on every node, a shared checkout/results
@@ -174,7 +174,7 @@ Prepare the four public dependency wheels on an Internet-connected preparation
 machine, then copy the wheelhouse to shared storage accessible to every node.
 The download explicitly targets Linux x86_64 / CPython 3.12 in the GA image;
 the MLCommons wheel is built from the immutable commit behind `6.1.0-rc2`.
-Lux compute nodes must not depend on reaching GitHub during preparation.
+Compute nodes do not need GitHub access when this wheelhouse is provided.
 
 ```bash
 export WHEELHOUSE="$PWD/dlrm-wheelhouse"
@@ -201,12 +201,14 @@ salloc --account="$DLRM_SLURM_ACCOUNT" --partition="$DLRM_SLURM_PARTITION" \
 export PRIMUS_HOST="$PWD"
 export SIF=/shared/images/primus-v26.10.sif
 export DLRM_DATA_SRC=/shared/mlperf_dlrm_v4  # Downloaded dataset described above.
-export DATADIR="/mnt/bb/$SLURM_JOB_ID/dlrm-data"
-export DLRM_CACHE_ROOT="/mnt/bb/$SLURM_JOB_ID/dlrm-cache"
+# Set this to an existing, writable node-local NVMe mount on every node.
+: "${DLRM_NODE_LOCAL_ROOT:?Set the node-local storage root for this allocation}"
+export DATADIR="$DLRM_NODE_LOCAL_ROOT/$SLURM_JOB_ID/dlrm-data"
+export DLRM_CACHE_ROOT="$DLRM_NODE_LOCAL_ROOT/$SLURM_JOB_ID/dlrm-cache"
 export LOGDIR="$PWD/output/dlrm8x8-$SLURM_JOB_ID"
 export DLRM_WHEELHOUSE=/shared/dlrm-wheelhouse
 (cd "$DLRM_WHEELHOUSE" && sha256sum -c SHA256SUMS)
-export DLRM_LUX_IONIC=1 SEED=701
+export SEED=701
 bash examples/mlperf/dlrm_v4/run_with_apptainer_slurm.sh --prepare-only
 bash examples/mlperf/dlrm_v4/run_with_apptainer_slurm.sh
 ```
@@ -227,13 +229,25 @@ installed archive SHA256 before reusing it. Without a wheelhouse, the original
 online installation path remains available and needs Python-index/GitHub
 access. `MLPERF_LOGGING_WHEEL` is the underlying optional hook input.
 
-`DLRM_LUX_IONIC=1` explicitly selects the site's same-index GPU/Ionic-HCA map,
-IB-CAST/QPS2/RO0/GID1 and host verbs providers. The wrapper checks all eight
-Ionic devices. Each spawned worker sets `NCCL_IB_HCA==ionic_<local_rank>:1`
-before communicator initialization. GPU masking/reordering is rejected. This
-is an opt-in site mapping, not a topology inference for other systems. The
-underlying generic controls are `DLRM_LOCAL_RANK_HCA_PREFIX` and optional
-`DLRM_LOCAL_RANK_HCA_PORT` (default 1); unset leaves existing HCA selection alone.
+Network setup is operator supplied. The wrapper does not select a transport,
+HCA family, GID, queue setting or host provider library. Validate connectivity
+and GPU-to-NIC topology for the allocation before training. For example, use
+Apptainer's standard `APPTAINERENV_NCCL_*` / `APPTAINERENV_RCCL_*` variables to
+pass your validated communication settings through `--cleanenv`. When the
+runtime needs host RDMA providers, use `APPTAINER_CONTAINLIBS` for the required
+absolute library paths and `APPTAINER_BINDPATH` for their configuration directory.
+Use only paths and settings supported by the container and your environment.
+
+Optional per-worker binding is available through `DLRM_LOCAL_RANK_HCA_PREFIX`
+and `DLRM_LOCAL_RANK_HCA_PORT` (default port 1). Set the prefix only after
+verifying that physical GPU `i` is paired with device `<prefix><i>` on every
+node; this is an explicit mapping contract, not automatic topology discovery.
+The helper verifies the chosen device/port and rejects GPU masking/reordering.
+Leave the prefix unset to retain the runtime's HCA selection. These optional
+variables can be supplied before the two wrapper calls above; no machine-specific
+profile or provider path is enabled by default. Pinned-data memory headroom
+also follows the native model default; use
+`APPTAINERENV_DL_PIN_PREWARM_HEADROOM_GIB` only after sizing available host memory.
 
 The Slurm wrapper checks eight distinct nodes and launches one task per node,
 each with eight GPUs. It uses `SLURM_NODEID` for node rank and explicitly passes

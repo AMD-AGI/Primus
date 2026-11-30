@@ -145,6 +145,30 @@ else:
         result = self.run_script("--node", FAKE_RC="23")
         self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
 
+    def test_node_generic_hca_binding_preserves_operator_network_settings(self):
+        result = self.run_script(
+            "--node",
+            DLRM_LOCAL_RANK_HCA_PREFIX="adapter_",
+            DLRM_LOCAL_RANK_HCA_PORT="2",
+            HIP_VISIBLE_DEVICES="0,1,2,3,4,5,6,7",
+            APPTAINERENV_NCCL_NET="operator-selected-transport",
+            APPTAINERENV_DL_PIN_PREWARM_HEADROOM_GIB="384",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        env = self.calls()[0]["env"]
+        self.assertEqual(env["APPTAINERENV_DLRM_LOCAL_RANK_HCA_PREFIX"], "adapter_")
+        self.assertEqual(env["APPTAINERENV_DLRM_LOCAL_RANK_HCA_PORT"], "2")
+        self.assertEqual(env["APPTAINERENV_NCCL_NET"], "operator-selected-transport")
+        self.assertEqual(env["APPTAINERENV_DL_PIN_PREWARM_HEADROOM_GIB"], "384")
+
+    def test_node_generic_hca_binding_rejects_host_gpu_reordering(self):
+        result = self.run_script(
+            "--node", DLRM_LOCAL_RANK_HCA_PREFIX="adapter_", HIP_VISIBLE_DEVICES="1,0,2,3,4,5,6,7"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rejects GPU masking/reordering", result.stderr)
+        self.assertFalse(self.capture.exists())
+
     def test_node_offline_wheelhouse_is_bound_and_selected(self):
         wheels = self.base / "wheels"
         wheels.mkdir()
