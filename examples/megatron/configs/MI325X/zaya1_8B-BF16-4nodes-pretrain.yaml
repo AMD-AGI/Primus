@@ -1,7 +1,8 @@
 # Four-node training (32 GPUs, data parallel 32): weak scaling of
 # zaya1_8B-BF16-pretrain.yaml. Same micro batch per GPU (352), so the global
-# batch is 4 times the single-node recipe's. Everything else is unchanged: data
-# parallel only, distributed optimizer, no gradient or parameter-gather overlap.
+# batch is 4 times the single-node recipe's. Besides NCCL_BUFFSIZE (see env: below),
+# everything else is unchanged: data parallel only, distributed optimizer, no
+# gradient or parameter-gather overlap.
 #
 # Measured on rocm/primus:v26.9 with Primus at 82ae0e375, mock data, 50
 # iterations, tokens/s/GPU over iterations 5-30 (harmonic mean), two runs each:
@@ -9,8 +10,14 @@
 #     34,314 and 34,464, median 34,389
 #   4 nodes (this recipe, micro/global batch 352/11264):
 #     33,610 and 34,261, median 33,936 = 98.7% of 1 node (1,085,952 tokens/s)
+# The measurement patched train_iters 50 and eval_interval 50 into a copy of the
+# recipe; the committed train_iters: 30 (as in the single-node recipes) still covers
+# the iteration 5-30 window.
 #
-# Launch, one container per node and one primus-cli direct per container:
+# Launch, one container per node and one primus-cli direct per container. The srun
+# and podman wrapper and the exports listed below are the measurement cluster's
+# (rootless Podman under Slurm); on another system only the inner primus-cli direct
+# command and the env: block matter.
 #   srun -N 4 --ntasks-per-node=1 podman run --rm --network host --ipc host \
 #     --security-opt seccomp=unconfined --cap-add SYS_PTRACE --group-add keep-groups \
 #     --device /dev/kfd --device /dev/dri --device /dev/infiniband --ulimit memlock=-1 \
@@ -19,6 +26,7 @@
 #     'cd /workspace/Primus && NNODES=4 NODE_RANK=$SLURM_NODEID MASTER_ADDR=<node 0 IP> \
 #      MASTER_PORT=29500 GPUS_PER_NODE=8 bash runner/primus-cli direct -- train pretrain \
 #      --config examples/megatron/configs/MI325X/zaya1_8B-BF16-4nodes-pretrain.yaml'
+# No --numa: it gained under 0.1% for BF16 on MI355X. The FP8 recipe uses it.
 # Environment: env: below sets PYTORCH_HIP_ALLOC_CONF, NCCL_BUFFSIZE. The launch
 # script also exported these for the RoCE fabric of the measurement cluster; they
 # are site specific, adjust them to your network: NCCL_SOCKET_IFNAME=eth1
@@ -34,8 +42,9 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 env:
   PYTORCH_HIP_ALLOC_CONF: "expandable_segments:True"
   # RCCL's default 4 MiB per-channel buffers need more device memory than this micro
-  # batch leaves once communicators span nodes: HIP out of memory in the first
-  # collective. 512 KiB fits.
+  # batch leaves once communicators span nodes. For BF16 at micro batch 352 that
+  # failed with HIP out of memory (a 6 MiB RCCL allocation) when the communicators
+  # were created on 2 nodes; 512 KiB fits on 2, 4 and 8 nodes on rocm/primus:v26.9.
   NCCL_BUFFSIZE: "524288"
 
 modules:
@@ -110,7 +119,7 @@ modules:
       cross_entropy_fusion_impl: te
 
       # Average gradients inside the reduce-scatter, so Megatron skips its
-      # separate pass that first scales the gradient buffer by 1/DP. At DP=8
+      # separate pass that first scales the gradient buffer by 1/DP. At DP=32
       # the scale is a power of two, so the gradients come out the same.
       ddp_average_in_collective: true
 

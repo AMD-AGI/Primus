@@ -2,12 +2,24 @@
 # multi-node variables (NNODES=8, NODE_RANK, MASTER_ADDR, MASTER_PORT) and the
 # cluster's RCCL network settings:
 #   GPUS_PER_NODE=8 ./primus-cli direct -- train pretrain \
-#     --config examples/megatron/configs/MI355X/zaya1_8B-BF16-8node-pretrain.yaml
+#     --config examples/megatron/configs/MI355X/zaya1_8B-BF16-8nodes-pretrain.yaml
 # No --numa: it gained under 0.1% for BF16. The FP8 recipe uses it.
 #
 # zaya1_8B-BF16-pretrain.yaml with each GPU's work unchanged (one micro batch
 # of 248 samples per step): only global_batch_size grows with the
 # data-parallel size.
+#
+# Measured on MI355X (Slurm, rootless Podman, RoCE) with rocm/primus:v26.9 and Primus
+# at 6f57deaa, mock data, sequence length 128. The recipe ran as committed (30
+# iterations, one run per point). tokens/s/GPU is global batch times sequence
+# length divided by step time and GPU count, median over steps 11 to 30; peak
+# memory is per GPU, device-wide (sampled); efficiency is against the 1-node recipe.
+# tokens/s/GPU, TFLOP/s/GPU, efficiency, peak GiB:
+#   1 node (reference):    50,220  594.8  100%   207.9
+#   8 nodes (this recipe): 49,326  584.2  98.2%  227.0
+# No NCCL_BUFFSIZE was set (RCCL default buffers). At 8 nodes the peak is about
+# 20 GiB above one node (227.0 GiB of 288 GiB), so a larger micro batch, another
+# image or another RCCL build could need NCCL_BUFFSIZE there too (untested).
 
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
@@ -32,7 +44,8 @@ modules:
       # 248 was sized on one node before the ZAYA1 kernel changes and the
       # settings in this file, as the largest multiple of 8 that completed on
       # MI355X with rocm/primus:v26.8 (282 of 288 GB per GPU; 256 ran out of
-      # memory). It peaks lower now; larger micro batches were not tried. Do
+      # memory). On one node it now peaks at 207.9 GiB per GPU (device-wide,
+      # sampled) on rocm/primus:v26.9; larger micro batches were not tried. Do
       # not edit the model yaml to shrink the architecture.
       train_iters: 30
       micro_batch_size: 248

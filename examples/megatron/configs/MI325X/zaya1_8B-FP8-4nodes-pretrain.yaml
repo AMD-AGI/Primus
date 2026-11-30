@@ -1,7 +1,8 @@
 # Four-node training (32 GPUs, data parallel 32): weak scaling of
 # zaya1_8B-FP8-pretrain.yaml. Same micro batch per GPU (264), so the global
-# batch is 4 times the single-node recipe's. Everything else is unchanged: data
-# parallel only, distributed optimizer, no gradient or parameter-gather overlap.
+# batch is 4 times the single-node recipe's. Besides NCCL_BUFFSIZE (see env: below),
+# everything else is unchanged: data parallel only, distributed optimizer, no
+# gradient or parameter-gather overlap.
 #
 # Measured on rocm/primus:v26.9 with Primus at 82ae0e375, mock data, 50
 # iterations, tokens/s/GPU over iterations 5-30 (harmonic mean), two runs each:
@@ -9,8 +10,14 @@
 #     24,437 and 24,350, median 24,394
 #   4 nodes (this recipe, micro/global batch 264/8448):
 #     23,995 and 24,282, median 24,139 = 99.0% of 1 node (772,448 tokens/s)
+# The measurement patched train_iters 50 and eval_interval 50 into a copy of the
+# recipe; the committed train_iters: 30 (as in the single-node recipes) still covers
+# the iteration 5-30 window.
 #
-# Launch, one container per node and one primus-cli direct per container:
+# Launch, one container per node and one primus-cli direct per container. The srun
+# and podman wrapper and the exports listed below are the measurement cluster's
+# (rootless Podman under Slurm); on another system only the inner primus-cli direct
+# command and the env: block matter.
 #   srun -N 4 --ntasks-per-node=1 podman run --rm --network host --ipc host \
 #     --security-opt seccomp=unconfined --cap-add SYS_PTRACE --group-add keep-groups \
 #     --device /dev/kfd --device /dev/dri --device /dev/infiniband --ulimit memlock=-1 \
@@ -19,12 +26,15 @@
 #     'cd /workspace/Primus && NNODES=4 NODE_RANK=$SLURM_NODEID MASTER_ADDR=<node 0 IP> \
 #      MASTER_PORT=29500 GPUS_PER_NODE=8 bash runner/primus-cli direct --numa -- train pretrain \
 #      --config examples/megatron/configs/MI325X/zaya1_8B-FP8-4nodes-pretrain.yaml'
-# Environment: env: below sets PYTORCH_HIP_ALLOC_CONF, NCCL_BUFFSIZE, NVTE_USE_CAST_TRANSPOSE_TRITON. The launch
-# script also exported these for the RoCE fabric of the measurement cluster; they
-# are site specific, adjust them to your network: NCCL_SOCKET_IFNAME=eth1
-# GLOO_SOCKET_IFNAME=eth1 NCCL_IB_HCA=mlx5 NCCL_IB_GID_INDEX=3 NCCL_IB_TC=104
-# NCCL_CROSS_NIC=0 NCCL_NET_DISABLE_INTRA=1 NCCL_PXN_DISABLE=0 HF_HUB_OFFLINE=1.
-# MASTER_ADDR is the IP of the first node's fabric interface.
+# --numa binds each rank's CPUs and memory to its GPU's NUMA node with numactl,
+# which made FP8 steps faster on MI355X. It is a launcher option, not a config key.
+# Environment: env: below sets PYTORCH_HIP_ALLOC_CONF, NCCL_BUFFSIZE and
+# NVTE_USE_CAST_TRANSPOSE_TRITON. The launch script also exported these for the
+# RoCE fabric of the measurement cluster; they are site specific, adjust them to
+# your network: NCCL_SOCKET_IFNAME=eth1 GLOO_SOCKET_IFNAME=eth1 NCCL_IB_HCA=mlx5
+# NCCL_IB_GID_INDEX=3 NCCL_IB_TC=104 NCCL_CROSS_NIC=0 NCCL_NET_DISABLE_INTRA=1
+# NCCL_PXN_DISABLE=0 HF_HUB_OFFLINE=1. MASTER_ADDR is the IP of the first node's
+# fabric interface.
 
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
@@ -39,8 +49,11 @@ env:
   NVTE_USE_CAST_TRANSPOSE_TRITON: "0"
   PYTORCH_HIP_ALLOC_CONF: "expandable_segments:True"
   # RCCL's default 4 MiB per-channel buffers need more device memory than this micro
-  # batch leaves once communicators span nodes: HIP out of memory in the first
-  # collective. 512 KiB fits.
+  # batch leaves once communicators span nodes. For BF16 at micro batch 352 that
+  # failed with HIP out of memory (a 6 MiB RCCL allocation) when the communicators
+  # were created on 2 nodes; 512 KiB fits on 2, 4 and 8 nodes on rocm/primus:v26.9.
+  # FP8 was only run with 512 KiB; the failure with default buffers was measured for
+  # BF16 only.
   NCCL_BUFFSIZE: "524288"
 
 modules:
@@ -134,8 +147,11 @@ modules:
       disable_last_saving: true
       ckpt_format: torch
 
-      # Off: Turbo's FP8 grouped GEMM isn't wired up for ZAYA1 yet, so with
-      # FP8 the experts stay split.
+      # Off, so the experts run split as TE FP8 linears. Turbo's tensorwise FP8
+      # grouped GEMM (enable_primus_turbo and use_turbo_grouped_gemm) would run them
+      # as grouped GEMMs, but it quantizes all 16 experts with one scale where TE
+      # takes one per expert, and in training the losses drift further from main's
+      # than the split experts' do (measured on MI355X, not on MI325X).
       enable_primus_turbo: false
       use_turbo_attention: false
       use_turbo_grouped_gemm: false

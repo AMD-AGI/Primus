@@ -1,23 +1,28 @@
 # Eight-node training (64 GPUs, data parallel 64): weak scaling of
 # zaya1_8B-FP8-pretrain.yaml. Same micro batch per GPU (264), so the global
-# batch is 8 times the single-node recipe's. Everything else is unchanged: data
-# parallel only, distributed optimizer, no gradient or parameter-gather overlap.
+# batch is 8 times the single-node recipe's. Besides NCCL_BUFFSIZE (see env: below),
+# everything else is unchanged: data parallel only, distributed optimizer, no
+# gradient or parameter-gather overlap.
 #
 # Measured on rocm/primus:v26.9 with Primus at 82ae0e375, mock data, 50
-# iterations, tokens/s/GPU over iterations 5-30 (harmonic mean), two runs each,
-# all in one job on 2026-11-26 (the 4-node recipe's own header quotes an earlier job):
-#   1 node (zaya1_8B-FP8-pretrain.yaml, micro/global batch 264/2112):
-#     24,597 and 24,718, median 24,657
-#   4 nodes (zaya1_8B-FP8-4nodes-pretrain.yaml, micro/global batch 264/8448):
-#     24,670 and 24,567, median 24,618 = 99.8% of 1 node
-#   8 nodes (this recipe, micro/global batch 264/16896):
-#     22,813 and 22,558, median 22,685 = 92.0% of 1 node (1,451,840 tokens/s)
-# 8 nodes is below the 95% target because of isolated single-iteration stalls
-# (6 or 7 iterations per run take 0.2 to 1.5 s longer), not a lower steady rate:
-# typical iterations run at about 98% of the 1-node rate. No network or RCCL
-# error was logged near them.
+# iterations, tokens/s/GPU over iterations 5-30 (harmonic mean), in one job on
+# 2026-11-27 (the 4-node recipe's own header quotes an earlier job):
+#   1 node (zaya1_8B-FP8-pretrain.yaml, micro/global batch 264/2112), two runs:
+#     24,466 and 24,620, median 24,543
+#   8 nodes (this recipe, micro/global batch 264/16896), three runs:
+#     24,118, 23,788 and 23,860, median 23,860 = 97.2% of 1 node (1,527,040 tokens/s)
+# A typical 8-node iteration takes about 1.40 s against 1.38 s on one node (the
+# median iteration rate is 98.6% of 1 node). Two to four iterations per run take
+# 0.2 to 0.7 s longer, with no cause visible in the logs (no network or RCCL
+# error near them).
+# The measurement patched train_iters 50 and eval_interval 50 into a copy of the
+# recipe; the committed train_iters: 30 (as in the single-node recipes) still covers
+# the iteration 5-30 window.
 #
-# Launch, one container per node and one primus-cli direct per container:
+# Launch, one container per node and one primus-cli direct per container. The srun
+# and podman wrapper and the exports listed below are the measurement cluster's
+# (rootless Podman under Slurm); on another system only the inner primus-cli direct
+# command and the env: block matter.
 #   srun -N 8 --ntasks-per-node=1 podman run --rm --network host --ipc host \
 #     --security-opt seccomp=unconfined --cap-add SYS_PTRACE --group-add keep-groups \
 #     --device /dev/kfd --device /dev/dri --device /dev/infiniband --ulimit memlock=-1 \
@@ -26,12 +31,15 @@
 #     'cd /workspace/Primus && NNODES=8 NODE_RANK=$SLURM_NODEID MASTER_ADDR=<node 0 IP> \
 #      MASTER_PORT=29500 GPUS_PER_NODE=8 bash runner/primus-cli direct --numa -- train pretrain \
 #      --config examples/megatron/configs/MI325X/zaya1_8B-FP8-8nodes-pretrain.yaml'
-# Environment: env: below sets PYTORCH_HIP_ALLOC_CONF, NCCL_BUFFSIZE, NVTE_USE_CAST_TRANSPOSE_TRITON. The launch
-# script also exported these for the RoCE fabric of the measurement cluster; they
-# are site specific, adjust them to your network: NCCL_SOCKET_IFNAME=eth1
-# GLOO_SOCKET_IFNAME=eth1 NCCL_IB_HCA=mlx5 NCCL_IB_GID_INDEX=3 NCCL_IB_TC=104
-# NCCL_CROSS_NIC=0 NCCL_NET_DISABLE_INTRA=1 NCCL_PXN_DISABLE=0 HF_HUB_OFFLINE=1.
-# MASTER_ADDR is the IP of the first node's fabric interface.
+# --numa binds each rank's CPUs and memory to its GPU's NUMA node with numactl,
+# which made FP8 steps faster on MI355X. It is a launcher option, not a config key.
+# Environment: env: below sets PYTORCH_HIP_ALLOC_CONF, NCCL_BUFFSIZE and
+# NVTE_USE_CAST_TRANSPOSE_TRITON. The launch script also exported these for the
+# RoCE fabric of the measurement cluster; they are site specific, adjust them to
+# your network: NCCL_SOCKET_IFNAME=eth1 GLOO_SOCKET_IFNAME=eth1 NCCL_IB_HCA=mlx5
+# NCCL_IB_GID_INDEX=3 NCCL_IB_TC=104 NCCL_CROSS_NIC=0 NCCL_NET_DISABLE_INTRA=1
+# NCCL_PXN_DISABLE=0 HF_HUB_OFFLINE=1. MASTER_ADDR is the IP of the first node's
+# fabric interface.
 
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
@@ -46,8 +54,11 @@ env:
   NVTE_USE_CAST_TRANSPOSE_TRITON: "0"
   PYTORCH_HIP_ALLOC_CONF: "expandable_segments:True"
   # RCCL's default 4 MiB per-channel buffers need more device memory than this micro
-  # batch leaves once communicators span nodes: HIP out of memory in the first
-  # collective. 512 KiB fits.
+  # batch leaves once communicators span nodes. For BF16 at micro batch 352 that
+  # failed with HIP out of memory (a 6 MiB RCCL allocation) when the communicators
+  # were created on 2 nodes; 512 KiB fits on 2, 4 and 8 nodes on rocm/primus:v26.9.
+  # FP8 was only run with 512 KiB; the failure with default buffers was measured for
+  # BF16 only.
   NCCL_BUFFSIZE: "524288"
 
 modules:
@@ -141,8 +152,11 @@ modules:
       disable_last_saving: true
       ckpt_format: torch
 
-      # Off: Turbo's FP8 grouped GEMM isn't wired up for ZAYA1 yet, so with
-      # FP8 the experts stay split.
+      # Off, so the experts run split as TE FP8 linears. Turbo's tensorwise FP8
+      # grouped GEMM (enable_primus_turbo and use_turbo_grouped_gemm) would run them
+      # as grouped GEMMs, but it quantizes all 16 experts with one scale where TE
+      # takes one per expert, and in training the losses drift further from main's
+      # than the split experts' do (measured on MI355X, not on MI325X).
       enable_primus_turbo: false
       use_turbo_attention: false
       use_turbo_grouped_gemm: false

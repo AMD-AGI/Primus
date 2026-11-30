@@ -1,8 +1,8 @@
-# Eight-node training (8 x 8 GPUs, DP=64). On every node, with Primus's
-# multi-node variables (NNODES=8, NODE_RANK, MASTER_ADDR, MASTER_PORT) and the
+# Four-node training (4 x 8 GPUs, DP=32). On every node, with Primus's
+# multi-node variables (NNODES=4, NODE_RANK, MASTER_ADDR, MASTER_PORT) and the
 # cluster's RCCL network settings:
 #   GPUS_PER_NODE=8 ./primus-cli direct --numa -- train pretrain \
-#     --config examples/megatron/configs/MI355X/zaya1_8B-FP8-8node-pretrain.yaml
+#     --config examples/megatron/configs/MI355X/zaya1_8B-FP8-4nodes-pretrain.yaml
 # --numa binds each rank's CPUs and memory to its GPU's NUMA node with
 # numactl, which made FP8 steps faster; BF16 gained under 0.1%. It is a
 # launcher option, not a config key; a runner config with direct: numa: true
@@ -11,6 +11,22 @@
 # zaya1_8B-FP8-pretrain.yaml with each GPU's work unchanged (one micro batch
 # of 208 samples per step): only global_batch_size grows with the
 # data-parallel size.
+#
+# Measured on MI355X (Slurm, rootless Podman, RoCE) with rocm/primus:v26.9 and Primus
+# at 6f57deaa, mock data, sequence length 128. The recipe ran as committed (30
+# iterations, one run per point). tokens/s/GPU is global batch times sequence
+# length divided by step time and GPU count, median over steps 11 to 30; peak
+# memory is per GPU, device-wide (sampled); efficiency is against the 1-node recipe.
+# tokens/s/GPU, TFLOP/s/GPU, efficiency, peak GiB:
+#   1 node (reference):    29,728  352.1  100%   240.5
+#   4 nodes (this recipe): 28,834  341.5  97.0%  240.0
+# No NCCL_BUFFSIZE was set (RCCL default buffers). At 8 nodes the peak is about
+# 20 GiB above one node (259.7 GiB of 288 GiB), so this recipe at micro batch 208
+# keeps about 28 GiB free; a larger micro batch, another image or another RCCL
+# build could need NCCL_BUFFSIZE there too (untested).
+# FP8 has slow first steps (2.7 to 14.0 s against about 0.9 s at steady state, up to
+# step 10); the median skips them, a harmonic mean over steps 5 to 30 would read
+# 53.3% (4 nodes) and 64.5% (8 nodes).
 
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
@@ -38,20 +54,20 @@ modules:
       log_avg_skip_iterations: 1
       log_avg_reset_interval: 10
 
-      # 30-step mock-data run for eight 8-GPU nodes (DP=64). FP8 keeps BF16
+      # 30-step mock-data run for four 8-GPU nodes (DP=32). FP8 keeps BF16
       # master weights and adds cached FP8 weight copies, so it fits fewer
       # samples than BF16. micro_batch_size 208 was sized on one node before
       # the ZAYA1 kernel changes as the largest multiple of 8 that completed on
       # MI355X with rocm/primus:v26.8 (284 of 288 GB per GPU; 216 ran out of
-      # memory). On one node it now peaks at 238 GB on rocm/primus:v26.9,
-      # including the fp32 copy of the logits that Megatron's cross-entropy
-      # keeps. Larger micro batches were not tried. Do not edit the model yaml
-      # to shrink the architecture.
+      # memory). On one node it now peaks at 240.5 GiB per GPU (device-wide,
+      # sampled) on rocm/primus:v26.9, including the fp32 copy of the logits that
+      # Megatron's cross-entropy keeps. Larger micro batches were not tried. Do
+      # not edit the model yaml to shrink the architecture.
       train_iters: 30
       micro_batch_size: 208
-      # One micro batch per GPU per step at DP=64: 208 x 64.
+      # One micro batch per GPU per step at DP=32: 208 x 32.
       # Must be divisible by micro_batch_size * data_parallel_size.
-      global_batch_size: 13312
+      global_batch_size: 6656
       seq_length: 128
       max_position_embeddings: 4096
 
