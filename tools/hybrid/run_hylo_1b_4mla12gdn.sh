@@ -9,8 +9,12 @@ set -euo pipefail
 #   HYLO_GDN_UPCYCLED_CKPT         all-GDN from-teacher initialization
 #   HYLO_MLA_UPCYCLED_CKPT         all-MLA from-teacher initialization
 #   HYLO_STAGE2_BASE_CKPT           target 4MLA12GDN from-teacher initialization
-#   HYLO_GDN_ILD_OUTPUT, HYLO_MLA_ILD_OUTPUT  stage-1 checkpoints; a run that already reached
-#                                  HYLO_ILD_TRAIN_ITERS is not trained again
+#   HYLO_GDN_ILD_OUTPUT, HYLO_MLA_ILD_OUTPUT  finished stage-1 checkpoints to reuse; a run that
+#                                  already reached HYLO_ILD_TRAIN_ITERS is not trained again. Set
+#                                  them only for a finished run: training here always saves under
+#                                  ${OUT}/<group>/<user>/{gdn,mla}-ild/checkpoints.
+# The containers mount only the repository root: every path above, a local dataset, and
+# HYLO_OUTPUT_ROOT must be absolute paths inside it.
 # Other optional settings: HYLO_SFT_DATASET, HYLO_TOKENIZER_MODEL, HYLO_OUTPUT_ROOT,
 #   HYLO_ILD_TRAIN_ITERS, HYLO_SFT_TRAIN_ITERS, HYLO_ILD_SEQ_LENGTH, HYLO_SFT_SEQ_LENGTH,
 #   HYLO_SEQ_LENGTH (both stages), HYLO_MICRO_BATCH_SIZE, HYLO_GLOBAL_BATCH_SIZE,
