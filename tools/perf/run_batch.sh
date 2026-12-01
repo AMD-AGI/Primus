@@ -520,7 +520,7 @@ for config_file in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
             RUNS_STARTED=$((RUNS_STARTED + 1))
             PERF_MLPERF_LOGDIR=$(perf_mlperf_logdir "$rep")
             MAX_RUN_SECONDS=$MLPERF_MAX_RUN_SECONDS MAX_IDLE_SECONDS=$MLPERF_MAX_IDLE_SECONDS \
-                PERF_REASON_FN=perf_mlperf_failure_reason PERF_SECTION_FN=perf_mlperf_section FAILING_RANK_OUTPUT=0 \
+                PERF_REASON_FN=perf_mlperf_failure_reason PERF_SECTION_FN=perf_mlperf_section \
                 perf_launch_with_watchdog "$result_file" "$(( $(wc -l < "$result_file") + 1 ))"
             perf_mlperf_finalize "$config_file"
         else
