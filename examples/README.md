@@ -53,7 +53,7 @@ examples/
 │   │   ├── glm5-3-flash/
 │   │   ├── gpt-oss/
 │   │   ├── kimi-k3/
-│   │   ├── kimi-k3.1-pro/
+│   │   ├── kimi-k3.1-pro/ #   hipBLASLt tuning only; the recipe is in configs/MI455X
 │   │   ├── llama3.1-8b/
 │   │   ├── minimax-m3/
 │   │   └── muse-spark/
