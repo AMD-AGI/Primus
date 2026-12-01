@@ -62,7 +62,7 @@ MI355X:
     - examples/maxtext/configs/MI355X/qwen3_14B-bf16-pretrain.yaml
     - examples/maxtext/configs/MI355X/qwen3_14B-fp8-pretrain.yaml
     - examples/maxtext/configs/MI355X/deepseek_v2_16B-bf16-pretrain.yaml
-    - examples/maxtext/configs/MI355X/deepseek_v2_16B-nanoo_fp8-pretrain.yaml
+    - examples/maxtext/configs/MI355X/deepseek_v2_16B-fp8-pretrain.yaml
     - examples/maxtext/configs/MI355X/qwen3_30B_A3B-bf16-pretrain.yaml
     - examples/maxtext/configs/MI355X/qwen3_30B_A3B-fp8-pretrain.yaml
 
