@@ -13,8 +13,8 @@ auto-config, DeepEP restrictions, ...).
 """
 
 import importlib.util
-import inspect
 import os
+import sys
 
 import torch
 
@@ -33,11 +33,10 @@ def print_rank_last(msg):
     """If distributed is initialized, print only on last rank."""
     log_func = logger.info_with_caller
 
-    caller = inspect.stack()[1]
-    caller_frame = caller.frame
+    caller_frame = sys._getframe(1)
     function_name = caller_frame.f_code.co_name
     module_name = caller_frame.f_globals["__name__"].split(".")[-1]
-    line = caller.lineno
+    line = caller_frame.f_lineno
 
     if torch.distributed.is_initialized():
         if is_last_rank():
@@ -210,6 +209,15 @@ def warn_turbo_grouped_gemm_without_expandable_segments(args) -> None:
 
 
 def validate_args_on_rocm(args):
+    if getattr(args, "early_expert_param_gather", False) or getattr(
+        args, "pipeline_forward_prefix_layers", 0
+    ):
+        from primus.backends.megatron.patches.parallelism.forward_prefix_patches import (
+            validate_pipeline_prefetch,
+        )
+
+        validate_pipeline_prefetch(args)
+
     # Primus-Turbo auto-tuning
     use_turbo_autotune = getattr(args, "use_turbo_autotune", False)
     if use_turbo_autotune:
