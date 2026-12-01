@@ -358,6 +358,10 @@ nondeterminism sets that spread. On the test split they score all-GDN 37.061, al
 all-MLA replay in `rocm/primus:v26.8` scores 34.189, so the small all-MLA shift comes with the
 newer image's kernels.
 
+The all-GDN test-split scores above (37.056, 37.061, and HyLo's 37.126) were scored outside the
+tree: `run_hylo_ild_eval.sh` covers all-MLA and all-Mamba-2 only, and no recipe in the repository
+reproduces the all-GDN scores yet.
+
 ## Stage 2 settings
 
 Stage 2 is `hylo_distill_stage: sft`: pure KL(teacher || student) on the logits, with no
@@ -396,6 +400,9 @@ the last 250 of 1000 steps their losses differ by 0.21% on average, the final st
 held-out KL of 0.3388 and 0.3390, and every weight group keeps a cosine of at least 0.998 to
 HyLo's. On Megatron-core 0.19 the same replay gives a first-step KL of 1.693 and a held-out KL of
 0.3384 against HyLo's 0.3390.
+
+These held-out KLs (0.3388, 0.3384, and HyLo's 0.3390) were scored outside the tree; no recipe in
+the repository reproduces them yet.
 
 ## Speed
 
