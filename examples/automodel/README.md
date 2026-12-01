@@ -12,6 +12,7 @@ Experiments live in [`configs/MI355X/diffusion/`](./configs/MI355X/diffusion/):
 | --- | --- |
 | Wan 2.2 T2V A14B | `wan2_2_t2v_a14b-*.yaml` (pretrain, finetune, synthetic, TE FP8) |
 | FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml` |
+| FLUX.3 Image Klein base | `flux_3_klein_base-synthetic.yaml` (synthetic, text-to-image) |
 | Ideogram-4 | `ideogram4-pretrain.yaml` (synthetic), `ideogram4-pretrain-cache.yaml` (encoded cache), `ideogram4-pretrain-ddp.yaml` (DDP + ZeRO-1), `ideogram4-pretrain-ddp-cache.yaml` (DDP + ZeRO-1, encoded cache) |
 
 ## Launch
@@ -35,11 +36,12 @@ Primus pins AutoModel to the commit in `primus/_thirdparty.lock`, which is also 
 `third_party/Automodel` submodule pointer. That commit requires
 `transformers==5.18.0`, `torchao>=0.16.0` and, through its `diffusion` extra,
 `diffusers>=0.39.0`. The prepare hook raises the diffusers floor to 0.42.1: the
-FLUX 3 and Qwen-Image-2.1 recipes import classes first released in 0.42.0, and
+FLUX.3 and Qwen-Image-2.1 recipes import classes first released in 0.42.0, and
 0.42.1 is its security release. So the first launch in an image that ships an
 older diffusers upgrades it, and installs torchao 0.18.0 from PyPI in place of
 the image's ROCm build (its Python API is what diffusers uses; its compiled
-extensions do not load on ROCm). These examples are verified with diffusers 0.42.1.
+extensions do not load on ROCm). These examples are verified with diffusers 0.42.1,
+and FLUX.3 Image Klein with 0.43.0.
 Published Primus images may ship no AutoModel or an older one, so
 initialise the submodule before the first launch:
 
@@ -108,11 +110,11 @@ off by default, and the module that implements it documents its remaining keys.
 | `primus_mfsdp.no_param_reshard` | With `fsdp.backend: megatron_fsdp` below ZeRO-3, gather the parameters once per step instead of releasing them after each block's forward and gathering them again for its backward. |
 | `primus_train.defer_host_sync` | Move the train loop's per-step loss and gradient-norm host syncs to logging steps, so the CPU can queue work ahead of the GPU. Logged values are unchanged; between logging steps the loss and gradient norm stay GPU tensors. If AutoModel's loop no longer matches the rewrite, the patch logs an error naming this setting and the loop runs unchanged. |
 | `primus_train.fast_grad_clip` | Scale clipped gradients with one fused multiply per device and dtype instead of one kernel per tensor, on AutoModel's sharding-aware clip (FSDP2 DTensor gradients, pipeline or expert parallelism); DDP and single-GPU runs are unaffected. Bit-identical to torch's clipping. It rebinds `torch.nn.utils.clip_grads_with_norm_` for the whole process, and the binding calls torch's own function while the setting is off. |
-| `primus_perf.flux_single_block_fresh_outputs` | FLUX: the single-stream blocks return two fresh tensors instead of two slices of one, which removes a fill, a copy and an add at every block boundary in the backward when the blocks are compiled (`fsdp.enable_compile: true`). Without compilation the clones are extra copies. |
-| `primus_perf.flux_fused_gelu` | FLUX: the MLP's up-projection and tanh GELU (both block types), and the single-stream block's concatenation, as Primus-Turbo's `linear_gelu`. Takes stock `nn.Linear` modules in BF16 only. |
-| `primus_perf.flux_fused_qk_norm_rope` | FLUX attention's q/k RMSNorm, RoPE and text/image concatenation as Primus-Turbo's `dit_qk_norm_rope`, which also adds the QKV biases and returns their gradients. Needs fused QKV projections (`model.fuse_qkv_projections`) and head dimension 128. |
-| `primus_perf.flux_fused_adaln` | FLUX single-stream blocks: concatenation, LayerNorm and modulation as Primus-Turbo's `adaln_modulate`. gfx950 only; needs `primus_perf.flux_fused_gelu`. |
-| `primus_perf.flux_fused_adaln_dual` | FLUX dual-stream blocks: the gated residual and the second LayerNorm and modulation of both streams as Primus-Turbo's `gated_residual_adaln`. gfx950 only. |
+| `primus_perf.flux_single_block_fresh_outputs` | FLUX.1: the single-stream blocks return two fresh tensors instead of two slices of one, which removes a fill, a copy and an add at every block boundary in the backward when the blocks are compiled (`fsdp.enable_compile: true`). Without compilation the clones are extra copies. |
+| `primus_perf.flux_fused_gelu` | FLUX.1: the MLP's up-projection and tanh GELU (both block types), and the single-stream block's concatenation, as Primus-Turbo's `linear_gelu`. Takes stock `nn.Linear` modules in BF16 only. |
+| `primus_perf.flux_fused_qk_norm_rope` | FLUX.1 attention's q/k RMSNorm, RoPE and text/image concatenation as Primus-Turbo's `dit_qk_norm_rope`, which also adds the QKV biases and returns their gradients. Needs fused QKV projections (`model.fuse_qkv_projections`) and head dimension 128. |
+| `primus_perf.flux_fused_adaln` | FLUX.1 single-stream blocks: concatenation, LayerNorm and modulation as Primus-Turbo's `adaln_modulate`. gfx950 only; needs `primus_perf.flux_fused_gelu`. |
+| `primus_perf.flux_fused_adaln_dual` | FLUX.1 dual-stream blocks: the gated residual and the second LayerNorm and modulation of both streams as Primus-Turbo's `gated_residual_adaln`. gfx950 only. |
 | `primus_ideogram4.varlen_attention` | Ideogram-4 variable-length packed attention. Its backward is non-deterministic: the deterministic kernel needs far more memory at image-sized sequences. |
 | `primus_ideogram4.ac_every: n` | Ideogram-4: checkpoint every nth block instead of all |
 | `primus_ideogram4.zero1` | ZeRO-1 optimizer sharding on the DDP path. A ZeRO-1 run cannot save or resume: model checkpoint saving (`checkpoint.enabled`, which defaults to true) must be set to false, or the optimizer build raises. Single-rank and FSDP2 runs keep the plain optimizer, with a warning. Tested on a single node only. |
@@ -175,3 +177,31 @@ degree has to divide both the world size and the attention head count, and it
 cannot be combined with `primus_ideogram4.varlen_attention`. The packed sequence
 is left-padded so its length is divisible by the degree; a caption plus grid
 that is not already a multiple still trains.
+
+## FLUX.3 Image Klein setup
+
+The base transformer is randomly initialised from a weightless config directory.
+Both FLUX.3 Image Klein repositories on Hugging Face are gated, their config files
+included, so the tool writes the released base config from values it holds itself
+and downloads nothing. As for Ideogram-4, run the prepare hook once on a fresh
+image so the FLUX.3 diffusers is installed:
+
+```bash
+PYTHONPATH=. python3 runner/helpers/hooks/train/pretrain/automodel/prepare.py \
+    --primus_path . --data_path ./data \
+    --config examples/automodel/configs/MI355X/diffusion/flux_3_klein_base-synthetic.yaml
+python tools/automodel/make_flux3_config_dir.py --out <config_dir>
+```
+
+Then launch with `model.pretrained_model_name_or_path=<config_dir>`. Training uses
+AutoModel's `flux3` adapter unchanged, on synthetic latents and text features.
+`--overrides '{"num_layers": 1, "num_single_layers": 4}'` writes a smaller model
+for a single-GPU smoke run.
+
+The experiment is text-to-image only. FLUX.3's reference-image stream gets no
+gradient in that mode, which FSDP2 accepts because every rank skips it in every
+step; the exported checkpoint carries it untrained. There is no DDP preset, since
+DDP would need `find_unused_parameters`, and context parallelism is not available
+(`fsdp.cp_size` must stay 1). FLUX.3 has not been run on Megatron-FSDP
+(`fsdp.backend: megatron_fsdp`). The step-distilled checkpoint (`flow_map`)
+cannot be trained with this adapter, and the tool refuses it.
