@@ -459,7 +459,7 @@ no_load_rng: true
 auto_continue_train: false
 ```
 
-The checkpoint `args` must carry the HyLo widths (`q_lora_rank`, `kv_lora_rank`, `qk_head_dim`, `v_head_dim`, and for GDN the `linear_num_*` / `linear_*_head_dim` fields). `upcycle_report.json` lists tensors that were copied, and `hylo_partial` lists GDN slices that were only partly filled. Start the continued run from a learning rate several times below the dense model's peak, with a short warmup.
+The checkpoint `args` must carry the HyLo widths (`q_lora_rank`, `kv_lora_rank`, `qk_head_dim`, `v_head_dim`, and for GDN the `linear_num_*` / `linear_*_head_dim` fields). `upcycle_report.json` lists tensors that were copied, and `hylo_partial` lists GDN slices that were only partly filled. `global_left_initialized`, `attention_left_initialized` and `attention_shape_mismatch` list tensors that kept the hybrid init (for example an untied `output_layer` when the dense model ties its embeddings), and `mixer_layers_left_initialized` lists recurrent mixers no HyLo recipe covers, such as KDA. Start the continued run from a learning rate several times below the dense model's peak, with a short warmup.
 
 ---
 
