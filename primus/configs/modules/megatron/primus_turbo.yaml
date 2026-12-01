@@ -53,6 +53,8 @@ use_turbo_fused_qk_rmsnorm_rope: false
 # ===== Parallel Linear =====
 # operator switch
 # use turbo gemm
+# (on gfx1250, fp8_recipe: mxfp8 quantizes only in these linears and in the use_turbo_grouped_gemm experts:
+# TransformerEngine's MXFP8 recipe does not run there)
 use_turbo_gemm: false
 # Fuse the dense SwiGLU MLP chain (fc1 + GLU + fc2) into Primus-Turbo's
 # FlyDSL MXFP4 dense MLP op. Analog of turbo_fused_grouped_gemm for G=1.
@@ -102,11 +104,19 @@ use_turbo_mega_moe: false
 # The op keeps an internal mxfp8 weight cache and the fp8 path advances a separate generation counter
 # at the optimizer-step boundary to invalidate it (the optimizer may not bump w._version).
 turbo_mega_moe_precision: bf16
-# bf16 MegaMoE only: the expert wgrads (dW1, dW2) accumulate straight into the weights' main_grad
+# MegaMoE: the expert wgrads (dW1, dW2) accumulate straight into the weights' main_grad
 # instead of a separate DDP add (Turbo's fuse_wgrad_accum_pattern; gfx1250, bf16 main_grad, Megatron
 # DDP: off under Megatron-FSDP). null follows gradient_accumulation_fusion; true / false set it for
 # the MegaMoE experts alone.
 turbo_mega_moe_wgrad_accum_fusion: null
+# MegaMoE with overlap_grad_reduce (Megatron DDP): each MegaMoE backward stage first waits for the
+# grad reduce-scatters issued before it. Without that the two can deadlock on gfx1250 (MI455X): a
+# stage's kernels keep most of every compute unit's LDS while they wait for the other ranks, so an
+# RCCL kernel cannot run beside them, and whether a rank's GPU starts them before or after a queued
+# reduce-scatter depends on how the runtime shares its hardware queues, which differs between
+# ranks. The wait costs no time. null: on for gfx1250 only; true / false set it for any GPU. No
+# effect with overlap_grad_reduce off.
+turbo_mega_moe_ordered_grad_reduce: null
 
 # ===== MegaUlysses =====
 # Ulysses CP with the QKV / o_proj all-to-alls fused into their GEMMs (GemmA2A / A2AGemm) and, with
@@ -131,7 +141,8 @@ use_turbo_norm_te_linear: false
 turbo_rmsnorm_bwd_config: null
 
 # ===== MoE gather quantization =====
-# EP1/TP1 all-to-all with the fused Turbo MXFP4 grouped MLP only.
+# EP1/TP1 all-to-all with the fused Turbo MXFP4 grouped MLP, or on gfx1250 the fused MXFP8 one
+# when the installed Primus-Turbo takes the permute's handoff.
 moe_permute_quant_fusion: false
 moe_backward_permute_quant_fusion: false
 # Preserve activation storage across identity expert sorting.
