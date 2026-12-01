@@ -14,9 +14,9 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     as torch.compile graphs (359 -> 331 ms with TE attention).
 #   - use_turbo_attention: Primus-Turbo FlyDSL attention for head dim 64 with the causal
 #     sliding window (2047, 0) on the sliding layers (331 -> ~326 ms). Needs a
-#     Primus-Turbo with the gfx1250 head-dim-64 / sliding-window FlyDSL kernels
-#     (lhzhang333/Primus-Turbo dev/lhz/muse_spark_swa, d2c0dab); with an older
-#     Primus-Turbo the dispatcher falls back to AITER, which fails on gfx1250.
+#     Primus-Turbo whose gfx1250 FlyDSL attention takes head dim 64 and the sliding
+#     window (primus_turbo/flydsl/attention/gfx1250); with an older Primus-Turbo
+#     the dispatcher falls back to AITER, which fails on gfx1250.
 #     Primus's launcher resets PYTHONPATH, so install that Primus-Turbo in the image's
 #     site-packages rather than putting a checkout on PYTHONPATH.
 #   - env PRIMUS_FUSED_ADAM_*: Primus's HIP Adam applies the gradient-clip coefficient
@@ -129,6 +129,10 @@ modules:
 
       # Muse Spark on MI455X
       muse_spark_compile_norms: true
+      # gated QKV split + weightless Q / K norms + RoPE as one Primus-Turbo kernel per pass
+      muse_spark_fused_qk_norm_rope: true
+      # the logit soft-cap inside the deferred cross entropy (below), bitwise the separate ops
+      muse_spark_triton_softcap: true
 
       # Primus-Turbo: grouped GEMM experts and FlyDSL sliding-window attention; DeepEP has
       # nothing to dispatch at EP 1. turbo_sync_free_moe_stage stays 0 (the fused router
@@ -144,6 +148,7 @@ modules:
       moe_token_dispatcher_type: alltoall
       moe_permute_fusion: true
 
-      # Fused CE (TE) on the soft-capped logits
+      # Fused CE (TE) on the soft-capped logits, its gradient built in backward
       cross_entropy_loss_fusion: true
       cross_entropy_fusion_impl: te
+      deferred_cross_entropy: true
