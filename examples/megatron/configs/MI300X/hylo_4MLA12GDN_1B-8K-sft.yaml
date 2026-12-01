@@ -27,7 +27,8 @@ modules:
       hylo_kl_chunk_size: 4096
 
       load: ${HYLO_STAGE2_INIT_CKPT:./data/checkpoints/hylo-4mla12gdn-1b-stage2-init}
-      save: ${HYLO_SFT_OUTPUT:./output/hylo-4mla12gdn-1b-8k-sft}
+      # Any non-null save turns saving on; checkpoints go to <workspace>/<work_group>/<user_name>/<exp_name>/checkpoints.
+      save: ./output/hylo-4mla12gdn-1b-8k-sft
       finetune: true
       no_load_optim: true
       no_load_rng: true
