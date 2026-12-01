@@ -132,6 +132,17 @@ def _zero_rows_from(a, n):
     return jnp.where((jnp.arange(a.shape[0]) < n)[:, None], a, jnp.zeros((), a.dtype))
 
 
+def num_received(handle, num_ep, axis_name):
+    """Tokens this rank received in a DeepEP dispatch, from its handle (whose layout depends on intra/internode)."""
+    from primus_turbo.jax.lax import moe as turbo_moe
+
+    if getattr(turbo_moe, "is_internode", lambda: False)():  # older Primus-Turbo: intranode only
+        # internode handle: (is_token_in_rank, ..., recv_gbl_rank_prefix_sum [num_ranks], recv_src_meta, ...)
+        return handle[6][num_ep - 1]
+    # intranode handle: (rank_prefix_matrix [num_ranks, num_ranks], ...); [-1, r] = tokens rank r received
+    return handle[0][num_ep - 1, jax.lax.axis_index(axis_name)]
+
+
 @functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3))
 def _zero_grad_rows_from(x, handle, axis_name, num_ep):
     """Identity whose gradient has the rows past this rank's received tokens zeroed."""
@@ -143,7 +154,7 @@ def _zero_grad_rows_from_fwd(x, handle, axis_name, num_ep):
 
 
 def _zero_grad_rows_from_bwd(axis_name, num_ep, handle, g):
-    return _zero_rows_from(g, handle[0][num_ep - 1, jax.lax.axis_index(axis_name)]), None
+    return _zero_rows_from(g, num_received(handle, num_ep, axis_name)), None
 
 
 _zero_grad_rows_from.defvjp(_zero_grad_rows_from_fwd, _zero_grad_rows_from_bwd)
@@ -376,8 +387,8 @@ def route(
     recv_x, recv_idx, recv_weights, handle = dispatch(
         x_2d, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=num_experts, **dispatch_kwargs
     )
-    # rank_prefix_matrix[-1, r]: tokens rank r received; rows past it are unwritten
-    num_recv = handle[0][num_ep - 1, expert_shard_id]
+    # tokens this rank received; receive rows past it are padding
+    num_recv = num_received(handle, num_ep, moe._expert_parallelism_name)
     num_recv_rows = recv_x.shape[0]
     if not sized_recv:
         # this Primus-Turbo leaves the receive rows past num_recv uninitialized; XLA can read them (NaN/Inf from

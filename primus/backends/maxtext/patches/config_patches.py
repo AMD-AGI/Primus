@@ -197,6 +197,12 @@ def _validate_turbo_deepep(config, DType, DecoderBlockType):
         raise ValueError(
             f"{prefix}: expert parallelism across nodes needs whole nodes (a multiple of 8), got {num_ep}."
         )
+    if num_ep > 8 and config.turbo_deepep_num_cu > 32:
+        # more CUs: the internode kernels stall (160) or fault (48, 64: HSA_STATUS_ERROR_MEMORY_FAULT); Megatron
+        # enforces the same limit
+        raise ValueError(
+            f"{prefix}: DeepEP across nodes needs turbo_deepep_num_cu <= 32, got {config.turbo_deepep_num_cu}."
+        )
     if config.num_slices > 1:
         raise ValueError(
             f"{prefix} lays the mesh out over one-GPU processes as one slice (num_slices: 1, other axes in ici_*), "
