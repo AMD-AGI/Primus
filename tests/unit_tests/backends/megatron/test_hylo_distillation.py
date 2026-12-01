@@ -169,6 +169,20 @@ def test_teacher_args_keep_the_checkpoint_and_fill_newer_megatron_fields():
     assert saved.num_layers == 32 and not hasattr(saved, "fp4_param_gather")
 
 
+def test_teacher_with_rope_scaling_needs_its_own_rope_scaling_factor(monkeypatch):
+    # The run's Megatron default (8.0) must not stand in for Llama-3.2's factor (32).
+    import megatron.training.arguments as megatron_arguments
+
+    saved = Namespace(num_layers=2, use_rope_scaling=True, position_embedding_type="rope")
+    monkeypatch.setattr(hylo_distillation, "_load_teacher_envelope", lambda path: {"args": saved})
+    monkeypatch.setattr(
+        megatron_arguments, "core_transformer_config_from_args", lambda a: SimpleNamespace(num_layers=2)
+    )
+    run = Namespace(hylo_teacher_checkpoint="/tmp/teacher", rope_scaling_factor=8.0)
+    with pytest.raises(ValueError, match="rope_scaling_factor"):
+        hylo_distillation._build_teacher(run, True, True, None)
+
+
 def test_teacher_args_take_this_runs_parallel_layout_and_precision():
     run = Namespace(
         tensor_model_parallel_size=1, sequence_parallel=False, bf16=True, fp16=False, seq_length=2048
