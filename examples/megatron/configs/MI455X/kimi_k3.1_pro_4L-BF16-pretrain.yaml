@@ -9,7 +9,10 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # (on a Triton whose is_expert_scheduling_enabled() honours the variable), and
 # Primus's HIP Adam with the gradient clip applied in the kernel
 # (PRIMUS_FUSED_ADAM_CLIP; the grad norm stays on the device, so the log shows
-# no grad norm; "0" goes back to TE's Adam and Megatron's clip).
+# no grad norm; "0" goes back to TE's Adam and Megatron's clip), which also takes
+# DDP's expert gradient scaling into its clip multiply
+# (PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE; at EP 4 on 4 GPUs that scaling pass was
+# the only work on the expert gradient buffers before their reduce-scatter).
 # These values replace any set in the shell; edit them here to change or drop them.
 # $PRIMUS_PATH is written without braces: the config loader would require
 # ${...} to be set when the file is only parsed; it is expanded at launch.
@@ -18,6 +21,7 @@ env:
   TRITON_HIP_USE_EXPERT_SCHEDULING: "0"
   HIPBLASLT_TUNING_OVERRIDE_FILE: $PRIMUS_PATH/examples/megatron/models/kimi-k3.1-pro/hipblaslt_tuning/kimi_k3.1_pro_4L-gfx1250-hipblaslt_01f6f9c1-rocm_10.2.0a20261013.txt
   PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE: "1"
 
 # Kimi K3.1 Pro official-width 4-layer (~94B) BF16 pretraining proxy for one node
 # of 4 x MI455X (gfx1250, 432 GiB each).
@@ -42,7 +46,9 @@ env:
 #     backend, chunk_kda's safe_gate and disable_recompute (kda_fla_safe_gate,
 #     kda_fla_disable_recompute; MI355X: all off);
 #   - the routed experts on the gfx1250 FlyDSL grouped GEMM (turbo_grouped_gemm_backend:
-#     bf16:flydsl, MI355X: default; PRIMUS_GG_BACKEND=default switches back to Triton).
+#     bf16:flydsl, MI355X: default; PRIMUS_GG_BACKEND=default switches back to Triton);
+#   - TE's cross entropy with its gradient deferred to the backward
+#     (deferred_cross_entropy, MI355X: off).
 # At world 4 / EP 4 the expert-DP size is 1, so the memory recipe below
 # (distributed + precision-aware optimizer, bf16 grads/moments) is required.
 # Synthetic data (mock_data: true).
@@ -170,7 +176,9 @@ modules:
       use_turbo_grouped_gemm: true
       # The routed experts' forward, dgrad and wgrad on the gfx1250 FlyDSL grouped GEMM. Needs
       # Primus-Turbo#735 or newer, whose FlyDSL wgrad takes the 224 local experts of EP 4; with
-      # an older Primus-Turbo set PRIMUS_GG_BACKEND=default (Triton). Where that Primus-Turbo's
+      # an older Primus-Turbo set PRIMUS_GG_BACKEND=default (Triton). Without Primus-Turbo#741
+      # (M tile count bucketing) the kernels recompile for most new routed row counts and the
+      # step is about 8% slower. Where that Primus-Turbo's
       # accumulate gate admits the bf16 main_grad, the wgrad adds straight into it
       # (gradient_accumulation_fusion); otherwise it keeps the separate add. Known defect, from
       # the kernel's notes (primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py):
@@ -217,3 +225,6 @@ modules:
       # Cross entropy flags
       cross_entropy_fusion_impl: "te"
       cross_entropy_loss_fusion: true
+      # TE's cross entropy gradient written in the backward instead of the forward; loss and
+      # gradient stay bitwise TE's.
+      deferred_cross_entropy: true
