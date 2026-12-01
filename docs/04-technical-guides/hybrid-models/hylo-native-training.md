@@ -264,7 +264,7 @@ The HyLo recipe must use `gradient_accumulation_steps: 1`, so that each recorded
 optimizer step. `meta.json` is written only when the run finishes.
 
 The numbers below were recorded against AMD-Hybrid-Models `feat/HyLo` at `84871cc` with
-`tools/hybrid/hylo_primus_parity.patch` applied (`git am`). The patch adds the
+`tools/hybrid/hylo_primus_parity.patch` applied (`git apply`). The patch adds the
 `teacher_rope_from_student` option, which the recordings set to false so the teacher keeps its own
 RoPE scaling as in Primus, and fixes padded-batch Enhanced-ILD.
 
