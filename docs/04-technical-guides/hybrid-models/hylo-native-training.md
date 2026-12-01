@@ -6,7 +6,8 @@ and an all-Mamba-2 student from `meta-llama/Llama-3.2-1B-Instruct` at 4K
 context. The public reference config uses 2K; these recipes start at 4K.
 
 The runtime currently supports TP=PP=CP=1 without activation recompute. It is intended for eight-way data
-parallel training on MI300X with `rocm/primus:v26.9`.
+parallel training on MI300X with `rocm/primus:v26.9`. The recipes are under `MI300X/`, but every
+number on this page was measured on 8x MI355X; their memory fit on MI300X is not checked yet.
 
 The distillation recipes set `model_type: hylo`. That model family builds the
 Mamba-family student through Megatron's model provider, adds the frozen
@@ -205,8 +206,8 @@ match the reference checkpoints.
 
    Checkpoints go to `<workspace>/<work_group>/<user_name>/<exp_name>/checkpoints`,
    `output/amd/root/hylo-m2-ild/checkpoints` with the defaults. A recipe's
-   `save:` value, and the `HYLO_*_OUTPUT` variable in it, only turn saving on:
-   Primus replaces any non-null `save` with that directory.
+   `save:` value only turns saving on: Primus replaces any non-null `save` with
+   that directory.
 
    `hylo_warmup_ratio: 0.01` sets the warmup the way the Trainer's `warmup_ratio` does,
    `ceil(0.01 * train_iters)` steps (70 of 6934), so `HYLO_ILD_TRAIN_ITERS` can change
