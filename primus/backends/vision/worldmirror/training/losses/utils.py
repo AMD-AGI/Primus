@@ -1,13 +1,14 @@
 from math import ceil, floor
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
 
-def check_and_fix_inf_nan(loss_tensor, loss_name, hard_max = 100, label = ""):
+
+def check_and_fix_inf_nan(loss_tensor, loss_name, hard_max=100, label=""):
     """
-    Checks if 'loss_tensor' contains inf or nan. If it does, replace those 
+    Checks if 'loss_tensor' contains inf or nan. If it does, replace those
     values with zero and print the name of the loss tensor.
 
     Args:
@@ -17,14 +18,14 @@ def check_and_fix_inf_nan(loss_tensor, loss_name, hard_max = 100, label = ""):
     Returns:
         torch.Tensor: The checked and fixed loss tensor, with inf/nan replaced by 0.
     """
-        
+
     if torch.isnan(loss_tensor).any() or torch.isinf(loss_tensor).any():
         for _ in range(10):
             print(f"{label}, {loss_name} has inf or nan. Setting those values to 0.")
         loss_tensor = torch.where(
             torch.isnan(loss_tensor) | torch.isinf(loss_tensor),
             torch.tensor(0.0, device=loss_tensor.device),
-            loss_tensor
+            loss_tensor,
         )
     if hard_max is not None:
         loss_tensor = torch.clamp(loss_tensor, min=-hard_max, max=hard_max)
@@ -36,11 +37,11 @@ def check_and_fix_inf_nan(loss_tensor, loss_name, hard_max = 100, label = ""):
 def regression_loss(pred, gt, mask, conf=None, gradient_loss_fn=None, gamma=1.0, alpha=0.2, valid_range=-1):
     """
     Core regression loss function with confidence weighting and optional gradient loss.
-    
+
     Computes:
     1. gamma * ||pred - gt||^2 * conf - alpha * log(conf)
     2. Optional gradient loss
-    
+
     Args:
         pred: (B, S, H, W, C) predicted values
         gt: (B, S, H, W, C) ground truth values
@@ -50,7 +51,7 @@ def regression_loss(pred, gt, mask, conf=None, gradient_loss_fn=None, gamma=1.0,
         gamma: Weight for confidence loss
         alpha: Weight for confidence regularization
         valid_range: Quantile range for outlier filtering
-    
+
     Returns:
         loss_conf: Confidence-weighted loss
         loss_grad: Gradient loss (0 if not specified)
@@ -69,13 +70,13 @@ def regression_loss(pred, gt, mask, conf=None, gradient_loss_fn=None, gamma=1.0,
         loss_conf = check_and_fix_inf_nan(loss_conf, "loss_conf")
     else:
         loss_conf = 0 * loss_reg
-        
+
     # Initialize gradient loss
     loss_grad = 0
 
     # Prepare confidence for gradient loss if needed
     if "conf" in gradient_loss_fn:
-        to_feed_conf = conf.reshape(bb*ss, hh, ww)
+        to_feed_conf = conf.reshape(bb * ss, hh, ww)
     else:
         to_feed_conf = None
 
@@ -83,9 +84,9 @@ def regression_loss(pred, gt, mask, conf=None, gradient_loss_fn=None, gamma=1.0,
     if "normal" in gradient_loss_fn:
         # Surface normal-based gradient loss
         loss_grad = gradient_loss_multi_scale_wrapper(
-            pred.reshape(bb*ss, hh, ww, nc),
-            gt.reshape(bb*ss, hh, ww, nc),
-            mask.reshape(bb*ss, hh, ww),
+            pred.reshape(bb * ss, hh, ww, nc),
+            gt.reshape(bb * ss, hh, ww, nc),
+            mask.reshape(bb * ss, hh, ww),
             gradient_loss_fn=normal_loss,
             scales=3,
             conf=to_feed_conf,
@@ -93,9 +94,9 @@ def regression_loss(pred, gt, mask, conf=None, gradient_loss_fn=None, gamma=1.0,
     elif "grad" in gradient_loss_fn:
         # Standard gradient-based loss
         loss_grad = gradient_loss_multi_scale_wrapper(
-            pred.reshape(bb*ss, hh, ww, nc),
-            gt.reshape(bb*ss, hh, ww, nc),
-            mask.reshape(bb*ss, hh, ww),
+            pred.reshape(bb * ss, hh, ww, nc),
+            gt.reshape(bb * ss, hh, ww, nc),
+            mask.reshape(bb * ss, hh, ww),
             gradient_loss_fn=gradient_loss,
             conf=to_feed_conf,
         )
@@ -103,7 +104,7 @@ def regression_loss(pred, gt, mask, conf=None, gradient_loss_fn=None, gamma=1.0,
     # Process confidence-weighted loss
     if loss_conf.numel() > 0:
         # Filter out outliers using quantile-based thresholding
-        if valid_range>0:
+        if valid_range > 0:
             loss_conf = filter_by_quantile(loss_conf, valid_range)
 
         loss_conf = check_and_fix_inf_nan(loss_conf, f"loss_conf_depth")
@@ -114,7 +115,7 @@ def regression_loss(pred, gt, mask, conf=None, gradient_loss_fn=None, gamma=1.0,
     # Process regular regression loss
     if loss_reg.numel() > 0:
         # Filter out outliers using quantile-based thresholding
-        if valid_range>0:
+        if valid_range > 0:
             loss_reg = filter_by_quantile(loss_reg, valid_range)
 
         loss_reg = check_and_fix_inf_nan(loss_reg, f"loss_reg_depth")
@@ -125,14 +126,14 @@ def regression_loss(pred, gt, mask, conf=None, gradient_loss_fn=None, gamma=1.0,
     return loss_conf, loss_grad, loss_reg
 
 
-def gradient_loss_multi_scale_wrapper(prediction, target, mask, scales=4, gradient_loss_fn = None, conf=None):
+def gradient_loss_multi_scale_wrapper(prediction, target, mask, scales=4, gradient_loss_fn=None, conf=None):
     """
     Multi-scale gradient loss wrapper. Applies gradient loss at multiple scales by subsampling the input.
     This helps capture both fine and coarse spatial structures.
-    
+
     Args:
         prediction: (B, H, W, C) predicted values
-        target: (B, H, W, C) ground truth values  
+        target: (B, H, W, C) ground truth values
         mask: (B, H, W) valid pixel mask
         scales: Number of scales to use
         gradient_loss_fn: Gradient loss function to apply
@@ -146,7 +147,7 @@ def gradient_loss_multi_scale_wrapper(prediction, target, mask, scales=4, gradie
             prediction[:, ::step, ::step],
             target[:, ::step, ::step],
             mask[:, ::step, ::step],
-            conf=conf[:, ::step, ::step] if conf is not None else None
+            conf=conf[:, ::step, ::step] if conf is not None else None,
         )
 
     total = total / scales
@@ -156,7 +157,7 @@ def gradient_loss_multi_scale_wrapper(prediction, target, mask, scales=4, gradie
 def gradient_loss(prediction, target, mask, conf=None, gamma=1.0, alpha=0.2):
     """
     Gradient-based loss. Computes the L1 difference between adjacent pixels in x and y directions.
-    
+
     Args:
         prediction: (B, H, W, C) predicted values
         target: (B, H, W, C) ground truth values
@@ -211,66 +212,66 @@ def gradient_loss(prediction, target, mask, conf=None, gamma=1.0, alpha=0.2):
 def point_map_to_normal(point_map, mask, eps=1e-6):
     """
     Convert 3D point map to surface normal vectors using cross products.
-    
+
     Computes normals by taking cross products of neighboring point differences.
     Uses 4 different cross-product directions for robustness.
-    
+
     Args:
         point_map: (B, H, W, 3) 3D points laid out in a 2D grid
         mask: (B, H, W) valid pixels (bool)
         eps: Epsilon for numerical stability in normalization
-    
+
     Returns:
         normals: (4, B, H, W, 3) normal vectors for each of the 4 cross-product directions
         valids: (4, B, H, W) corresponding valid masks
     """
     with torch.cuda.amp.autocast(enabled=False):
         # Pad inputs to avoid boundary issues
-        padded_mask = F.pad(mask, (1, 1, 1, 1), mode='constant', value=0)
-        pts = F.pad(point_map.permute(0, 3, 1, 2), (1,1,1,1), mode='constant', value=0).permute(0, 2, 3, 1)
+        padded_mask = F.pad(mask, (1, 1, 1, 1), mode="constant", value=0)
+        pts = F.pad(point_map.permute(0, 3, 1, 2), (1, 1, 1, 1), mode="constant", value=0).permute(0, 2, 3, 1)
 
         # Get neighboring points for each pixel
-        center = pts[:, 1:-1, 1:-1, :]   # B,H,W,3
-        up     = pts[:, :-2,  1:-1, :]
-        left   = pts[:, 1:-1, :-2 , :]
-        down   = pts[:, 2:,   1:-1, :]
-        right  = pts[:, 1:-1, 2:,   :]
+        center = pts[:, 1:-1, 1:-1, :]  # B,H,W,3
+        up = pts[:, :-2, 1:-1, :]
+        left = pts[:, 1:-1, :-2, :]
+        down = pts[:, 2:, 1:-1, :]
+        right = pts[:, 1:-1, 2:, :]
 
         # Compute direction vectors from center to neighbors
-        up_dir    = up    - center
-        left_dir  = left  - center
-        down_dir  = down  - center
+        up_dir = up - center
+        left_dir = left - center
+        down_dir = down - center
         right_dir = right - center
 
         # Compute four cross products for different normal directions
-        n1 = torch.cross(up_dir,   left_dir,  dim=-1)  # up x left
-        n2 = torch.cross(left_dir, down_dir,  dim=-1)  # left x down
+        n1 = torch.cross(up_dir, left_dir, dim=-1)  # up x left
+        n2 = torch.cross(left_dir, down_dir, dim=-1)  # left x down
         n3 = torch.cross(down_dir, right_dir, dim=-1)  # down x right
-        n4 = torch.cross(right_dir,up_dir,    dim=-1)  # right x up
+        n4 = torch.cross(right_dir, up_dir, dim=-1)  # right x up
 
         # Validity masks - require both direction pixels to be valid
-        v1 = padded_mask[:, :-2,  1:-1] & padded_mask[:, 1:-1, 1:-1] & padded_mask[:, 1:-1, :-2]
-        v2 = padded_mask[:, 1:-1, :-2 ] & padded_mask[:, 1:-1, 1:-1] & padded_mask[:, 2:,   1:-1]
-        v3 = padded_mask[:, 2:,   1:-1] & padded_mask[:, 1:-1, 1:-1] & padded_mask[:, 1:-1, 2:]
-        v4 = padded_mask[:, 1:-1, 2:  ] & padded_mask[:, 1:-1, 1:-1] & padded_mask[:, :-2,  1:-1]
+        v1 = padded_mask[:, :-2, 1:-1] & padded_mask[:, 1:-1, 1:-1] & padded_mask[:, 1:-1, :-2]
+        v2 = padded_mask[:, 1:-1, :-2] & padded_mask[:, 1:-1, 1:-1] & padded_mask[:, 2:, 1:-1]
+        v3 = padded_mask[:, 2:, 1:-1] & padded_mask[:, 1:-1, 1:-1] & padded_mask[:, 1:-1, 2:]
+        v4 = padded_mask[:, 1:-1, 2:] & padded_mask[:, 1:-1, 1:-1] & padded_mask[:, :-2, 1:-1]
 
         # Stack normals and validity masks
         normals = torch.stack([n1, n2, n3, n4], dim=0)  # shape [4, B, H, W, 3]
-        valids  = torch.stack([v1, v2, v3, v4], dim=0)  # shape [4, B, H, W]
+        valids = torch.stack([v1, v2, v3, v4], dim=0)  # shape [4, B, H, W]
 
         # Normalize normal vectors
         normals = F.normalize(normals, p=2, dim=-1, eps=eps)
 
     return normals, valids
 
-    
+
 def normal_loss(prediction, target, mask, cos_eps=1e-8, conf=None, gamma=1.0, alpha=0.2):
     """
     Surface normal-based loss for geometric consistency.
-    
+
     Computes surface normals from 3D point maps using cross products of neighboring points,
     then measures the angle between predicted and ground truth normals.
-    
+
     Args:
         prediction: (B, H, W, 3) predicted 3D coordinates/points
         target: (B, H, W, 3) ground-truth 3D coordinates/points
@@ -282,7 +283,7 @@ def normal_loss(prediction, target, mask, cos_eps=1e-8, conf=None, gamma=1.0, al
     """
     # Convert point maps to surface normals using cross products
     pred_normals, pred_valids = point_map_to_normal(prediction, mask, eps=cos_eps)
-    gt_normals,   gt_valids   = point_map_to_normal(target,     mask, eps=cos_eps)
+    gt_normals, gt_valids = point_map_to_normal(target, mask, eps=cos_eps)
 
     # Only consider regions where both predicted and GT normals are valid
     all_valid = pred_valids & gt_valids  # shape: (4, B, H, W)
@@ -325,15 +326,15 @@ def normal_loss(prediction, target, mask, cos_eps=1e-8, conf=None, gamma=1.0, al
 def filter_by_quantile(loss_tensor, valid_range, min_elements=1000, hard_max=100):
     """
     Filter loss tensor by keeping only values below a certain quantile threshold.
-    
+
     This helps remove outliers that could destabilize training.
-    
+
     Args:
         loss_tensor: Tensor containing loss values
         valid_range: Float between 0 and 1 indicating the quantile threshold
         min_elements: Minimum number of elements required to apply filtering
         hard_max: Maximum allowed value for any individual loss
-    
+
     Returns:
         Filtered and clamped loss tensor
     """
@@ -364,7 +365,7 @@ def filter_by_quantile(loss_tensor, valid_range, min_elements=1000, hard_max=100
 def torch_quantile(
     input,
     q,
-    dim = None,
+    dim=None,
     keepdim: bool = False,
     *,
     interpolation: str = "nearest",
@@ -438,6 +439,7 @@ class Backprojection(nn.Module):
     Attributes
         xy (Nx3x(HxW)): homogeneous pixel coordinates on regular grid
     """
+
     def __init__(self, height, width):
         """
         Args:
@@ -450,7 +452,7 @@ class Backprojection(nn.Module):
         self.width = width
 
         # generate regular grid
-        meshgrid = np.meshgrid(range(self.width), range(self.height), indexing='xy')
+        meshgrid = np.meshgrid(range(self.width), range(self.height), indexing="xy")
         id_coords = np.stack(meshgrid, axis=0).astype(np.float32)
         id_coords = torch.tensor(id_coords, device="cuda")
 
@@ -458,21 +460,18 @@ class Backprojection(nn.Module):
         # self.ones = nn.Parameter(torch.ones(1, 1, self.height * self.width),
         #                          requires_grad=False)
         ones = torch.ones(1, 1, self.height * self.width, device="cuda")
-        xy = torch.unsqueeze(
-            torch.stack([id_coords[0].view(-1), id_coords[1].view(-1)], 0),
-            0
-            )
+        xy = torch.unsqueeze(torch.stack([id_coords[0].view(-1), id_coords[1].view(-1)], 0), 0)
         xy = torch.cat([xy, ones], 1)
-        #self.xy = nn.Parameter(self.xy, requires_grad=False)
-        self.register_buffer('xy', xy, persistent=False)
-        self.register_buffer('ones', ones, persistent=False)
+        # self.xy = nn.Parameter(self.xy, requires_grad=False)
+        self.register_buffer("xy", xy, persistent=False)
+        self.register_buffer("ones", ones, persistent=False)
 
         # for virtual camera only
-        horizontal_angle_range=[195.0, -15.0]
-        vertical_angle_range=[150.0, 0.0]
-        
-        horizontal_sample_num=641
-        vertical_sample_num=481
+        horizontal_angle_range = [195.0, -15.0]
+        vertical_angle_range = [150.0, 0.0]
+
+        horizontal_sample_num = 641
+        vertical_sample_num = 481
 
         self.horizontal_angle_range = horizontal_angle_range
         self.vertical_angle_range = vertical_angle_range
@@ -480,14 +479,18 @@ class Backprojection(nn.Module):
         self.vertical_sample_num = vertical_sample_num
 
         self.horizontal_step = (self.horizontal_angle_range[1] - self.horizontal_angle_range[0]) / (
-            self.horizontal_sample_num - 1)
+            self.horizontal_sample_num - 1
+        )
         self.vertical_step = (self.vertical_angle_range[1] - self.vertical_angle_range[0]) / (
-            self.vertical_sample_num - 1)
+            self.vertical_sample_num - 1
+        )
 
-        self.horizontal_samples = np.arange(self.horizontal_angle_range[0], self.horizontal_angle_range[1],
-                                            self.horizontal_step)
-        self.vertical_samples = np.arange(self.vertical_angle_range[0], self.vertical_angle_range[1],
-                                          self.vertical_step)
+        self.horizontal_samples = np.arange(
+            self.horizontal_angle_range[0], self.horizontal_angle_range[1], self.horizontal_step
+        )
+        self.vertical_samples = np.arange(
+            self.vertical_angle_range[0], self.vertical_angle_range[1], self.vertical_step
+        )
 
         horizontal_samples_in_rad = self.horizontal_samples / 180.0 * np.pi
         vertical_samples_in_rad = self.vertical_samples / 180.0 * np.pi
@@ -509,7 +512,6 @@ class Backprojection(nn.Module):
         self.dir_in_virt_cam = np.concatenate((x, y, z), axis=0)
         self.dir_in_virt_cam = self.dir_in_virt_cam.reshape(3, self.virt_H * self.virt_W)
 
-
     def forward(self, depth, inv_K, img_like_out=False):
         """
         Args:
@@ -522,8 +524,8 @@ class Backprojection(nn.Module):
         depth = depth.contiguous()
 
         xy = self.xy.repeat(depth.shape[0], 1, 1)
-        ones = self.ones.repeat(depth.shape[0],1,1)
-        
+        ones = self.ones.repeat(depth.shape[0], 1, 1)
+
         points = torch.matmul(inv_K[:, :3, :3], xy)
         points = depth.view(depth.shape[0], 1, -1) * points
         points = torch.cat([points, ones], 1)
@@ -546,24 +548,24 @@ def get_surface_normalv2(xyz, patch_size=5, mask_valid=None):
     half_patch = patch_size // 2
 
     if mask_valid == None:
-        mask_valid = xyz[:, :, :, 2] > 0 # [b, h, w]
+        mask_valid = xyz[:, :, :, 2] > 0  # [b, h, w]
     mask_pad = torch.zeros((b, h + patch_size - 1, w + patch_size - 1), device=mask_valid.device).bool()
     mask_pad[:, half_patch:-half_patch, half_patch:-half_patch] = mask_valid
-    
+
     xyz_pad = torch.zeros((b, h + patch_size - 1, w + patch_size - 1, c), dtype=xyz.dtype, device=xyz.device)
     xyz_pad[:, half_patch:-half_patch, half_patch:-half_patch, :] = xyz
 
-    xyz_left = xyz_pad[:, half_patch:half_patch + h, :w, :]  # p4
-    xyz_right = xyz_pad[:, half_patch:half_patch + h, -w:, :]  # p6
-    xyz_top = xyz_pad[:, :h, half_patch:half_patch + w, :]  # p2
-    xyz_bottom = xyz_pad[:, -h:, half_patch:half_patch + w, :]  # p8
+    xyz_left = xyz_pad[:, half_patch : half_patch + h, :w, :]  # p4
+    xyz_right = xyz_pad[:, half_patch : half_patch + h, -w:, :]  # p6
+    xyz_top = xyz_pad[:, :h, half_patch : half_patch + w, :]  # p2
+    xyz_bottom = xyz_pad[:, -h:, half_patch : half_patch + w, :]  # p8
     xyz_horizon = xyz_left - xyz_right  # p4p6
     xyz_vertical = xyz_top - xyz_bottom  # p2p8
 
-    xyz_left_in = xyz_pad[:, half_patch:half_patch + h, 1:w+1, :]  # p4
-    xyz_right_in = xyz_pad[:, half_patch:half_patch + h, patch_size-1:patch_size-1+w, :]  # p6
-    xyz_top_in = xyz_pad[:, 1:h+1, half_patch:half_patch + w, :]  # p2
-    xyz_bottom_in = xyz_pad[:, patch_size-1:patch_size-1+h, half_patch:half_patch + w, :]  # p8
+    xyz_left_in = xyz_pad[:, half_patch : half_patch + h, 1 : w + 1, :]  # p4
+    xyz_right_in = xyz_pad[:, half_patch : half_patch + h, patch_size - 1 : patch_size - 1 + w, :]  # p6
+    xyz_top_in = xyz_pad[:, 1 : h + 1, half_patch : half_patch + w, :]  # p2
+    xyz_bottom_in = xyz_pad[:, patch_size - 1 : patch_size - 1 + h, half_patch : half_patch + w, :]  # p8
     xyz_horizon_in = xyz_left_in - xyz_right_in  # p4p6
     xyz_vertical_in = xyz_top_in - xyz_bottom_in  # p2p8
 
@@ -576,50 +578,57 @@ def get_surface_normalv2(xyz, patch_size=5, mask_valid=None):
     orient_mask = torch.sum(n_img_2 * xyz, dim=3) > 0
     n_img_2[orient_mask] *= -1
 
-    n_img1_L2 = torch.sqrt(torch.sum(n_img_1 ** 2, dim=3, keepdim=True)  + 1e-4)
+    n_img1_L2 = torch.sqrt(torch.sum(n_img_1**2, dim=3, keepdim=True) + 1e-4)
     n_img1_norm = n_img_1 / (n_img1_L2 + 1e-8)
 
-    n_img2_L2 = torch.sqrt(torch.sum(n_img_2 ** 2, dim=3, keepdim=True)  + 1e-4)
+    n_img2_L2 = torch.sqrt(torch.sum(n_img_2**2, dim=3, keepdim=True) + 1e-4)
     n_img2_norm = n_img_2 / (n_img2_L2 + 1e-8)
 
     # average 2 norms
     n_img_aver = n_img1_norm + n_img2_norm
-    n_img_aver_L2 = torch.sqrt(torch.sum(n_img_aver ** 2, dim=3, keepdim=True) + 1e-4)
+    n_img_aver_L2 = torch.sqrt(torch.sum(n_img_aver**2, dim=3, keepdim=True) + 1e-4)
     n_img_aver_norm = n_img_aver / (n_img_aver_L2 + 1e-8)
     # re-orient normals consistently
     orient_mask = torch.sum(n_img_aver_norm * xyz, dim=3) > 0
     n_img_aver_norm[orient_mask] *= -1
 
     # get mask for normals
-    mask_p4p6 = mask_pad[:, half_patch:half_patch + h, :w] & mask_pad[:, half_patch:half_patch + h, -w:]
-    mask_p2p8 = mask_pad[:, :h, half_patch:half_patch + w] & mask_pad[:, -h:, half_patch:half_patch + w]
+    mask_p4p6 = mask_pad[:, half_patch : half_patch + h, :w] & mask_pad[:, half_patch : half_patch + h, -w:]
+    mask_p2p8 = mask_pad[:, :h, half_patch : half_patch + w] & mask_pad[:, -h:, half_patch : half_patch + w]
     mask_normal = mask_p2p8 & mask_p4p6
     n_img_aver_norm[~mask_normal] = 0
 
-    return n_img_aver_norm.permute(0, 3, 1, 2).contiguous(), mask_normal[:, None, :, :] # [b, h, w, 3]
+    return n_img_aver_norm.permute(0, 3, 1, 2).contiguous(), mask_normal[:, None, :, :]  # [b, h, w, 3]
 
 
 class Depth2Normal(nn.Module):
-    """Layer to compute surface normal from depth map
-    """
-    def __init__(self,):
+    """Layer to compute surface normal from depth map"""
+
+    def __init__(
+        self,
+    ):
         """
         Args:
             height (int): image height
             width (int): image width
         """
         super(Depth2Normal, self).__init__()
-    
+
     def init_img_coor(self, height, width):
         """
         Args:
             height (int): image height
             width (int): image width
         """
-        y, x = torch.meshgrid([torch.arange(0, height, dtype=torch.float32, device="cuda"),
-                               torch.arange(0, width, dtype=torch.float32, device="cuda")], indexing='ij')
+        y, x = torch.meshgrid(
+            [
+                torch.arange(0, height, dtype=torch.float32, device="cuda"),
+                torch.arange(0, width, dtype=torch.float32, device="cuda"),
+            ],
+            indexing="ij",
+        )
         meshgrid = torch.stack((x, y))
-        
+
         # # generate regular grid
         # meshgrid = np.meshgrid(range(width), range(height), indexing='xy')
         # id_coords = np.stack(meshgrid, axis=0).astype(np.float32)
@@ -633,7 +642,7 @@ class Depth2Normal(nn.Module):
         #     )
         xy = meshgrid.reshape(2, -1).unsqueeze(0)
         xy = torch.cat([xy, ones], 1)
-        
+
         return xy
 
     def back_projection(self, depth, inv_K, xy, img_like_out=False, scale=1.0):
@@ -647,17 +656,17 @@ class Depth2Normal(nn.Module):
         """
         B, C, H, W = depth.shape
         depth = depth.contiguous()
-        
+
         points = torch.matmul(inv_K[:, :3, :3], xy)
         points = depth.view(depth.shape[0], 1, -1) * points
         depth_descale = points[:, 2:3, :] / scale
         points = torch.cat((points[:, 0:2, :], depth_descale), dim=1)
-        #points = torch.cat([points, ones], 1)
+        # points = torch.cat([points, ones], 1)
 
         if img_like_out:
             points = points.reshape(depth.shape[0], 3, H, W)
         return points
-    
+
     def forward(self, depth, intrinsics, masks, scale):
         """
         Args:
@@ -671,11 +680,11 @@ class Depth2Normal(nn.Module):
         B, C, H, W = depth.shape
         xy = self.init_img_coor(height=H, width=W)
         inv_K = intrinsics.inverse()
-        
-        xyz = self.back_projection(depth, inv_K, xy, scale=scale) # [N, 4, HxW]
+
+        xyz = self.back_projection(depth, inv_K, xy, scale=scale)  # [N, 4, HxW]
 
         xyz = xyz.view(depth.shape[0], 3, H, W)
-        xyz = xyz[:,:3].permute(0, 2, 3, 1).contiguous() # [b, h, w, c]
+        xyz = xyz[:, :3].permute(0, 2, 3, 1).contiguous()  # [b, h, w, c]
 
         normals, normal_masks = get_surface_normalv2(xyz, mask_valid=masks.squeeze())
         normal_masks = normal_masks & masks

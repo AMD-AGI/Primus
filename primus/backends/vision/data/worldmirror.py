@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 
+
 def _transform(dataset_config: dict) -> str:
     # WM_AUG=0 turns augmentation off so a loss comparison sees the same pixels as the
     # official trainer. The default keeps the WorldMirror color jitter.
@@ -54,8 +55,12 @@ def build_worldmirror_dataset(dataset_config: dict):
         DynamicBatchSampler,
         DynamicDistributedSampler,
     )
-    from primus.backends.vision.worldmirror.training.data.train.hypersim import HyperSim_Multi
-    from primus.backends.vision.worldmirror.training.utils.image import ImageAugmentation
+    from primus.backends.vision.worldmirror.training.data.train.hypersim import (
+        HyperSim_Multi,
+    )
+    from primus.backends.vision.worldmirror.training.utils.image import (
+        ImageAugmentation,
+    )
 
     expression = _train_expression(dataset_config)
     dataset = eval(  # noqa: S307 - same dataset expression WorldMirror resolves from its config

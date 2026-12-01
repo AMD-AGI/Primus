@@ -1,7 +1,7 @@
-from typing import Callable, Optional
+from typing import Optional
 
 import numpy as np
-from torch.utils.data import Sampler, DistributedSampler
+from torch.utils.data import DistributedSampler, Sampler
 
 
 class DynamicDistributedSampler(DistributedSampler):
@@ -9,6 +9,7 @@ class DynamicDistributedSampler(DistributedSampler):
     Extends PyTorch's DistributedSampler to include dynamic aspect_ratio and image_num
     parameters, which can be passed into the dataset's __getitem__ method.
     """
+
     def __init__(
         self,
         dataset,
@@ -19,12 +20,7 @@ class DynamicDistributedSampler(DistributedSampler):
         drop_last: bool = False,
     ):
         super().__init__(
-            dataset,
-            num_replicas=num_replicas,
-            rank=rank,
-            shuffle=shuffle,
-            seed=seed,
-            drop_last=drop_last
+            dataset, num_replicas=num_replicas, rank=rank, shuffle=shuffle, seed=seed, drop_last=drop_last
         )
         self._aspect_ratio = None
         self._view_idxs = None
@@ -40,7 +36,12 @@ class DynamicDistributedSampler(DistributedSampler):
         indices_iter = super().__iter__()
 
         for sample_idxs in indices_iter:
-            yield (sample_idxs, self._aspect_ratio, (self._view_idxs, self._source_view_idxs), self._target_pixels)
+            yield (
+                sample_idxs,
+                self._aspect_ratio,
+                (self._view_idxs, self._source_view_idxs),
+                self._target_pixels,
+            )
 
     def update_parameters(self, aspect_ratio, view_idxs, source_view_idxs, target_pixels):
         """
@@ -59,8 +60,19 @@ class DynamicDistributedSampler(DistributedSampler):
 
 
 class DynamicBatchSampler(Sampler):
-    def __init__(self, sampler, min_view_size, max_view_size, epoch=0, seed=42,
-                 max_img_per_gpu=24, aspect_ratio_range=None, num_pixels_range=[100000, 250000], decay=0.5, allview_p=0.2):
+    def __init__(
+        self,
+        sampler,
+        min_view_size,
+        max_view_size,
+        epoch=0,
+        seed=42,
+        max_img_per_gpu=24,
+        aspect_ratio_range=None,
+        num_pixels_range=[100000, 250000],
+        decay=0.5,
+        allview_p=0.2,
+    ):
         """
         Initializes the dynamic batch sampler.
 
@@ -85,11 +97,12 @@ class DynamicBatchSampler(Sampler):
 
         # Uniformly sample from the range of possible image numbers
         # For any image number, the weight is 1.0 (uniform sampling). You can set any different weights here.
-        self.image_num_weights = {num_images: 1.0 for num_images in range(min_view_size, max_view_size+1)}
+        self.image_num_weights = {num_images: 1.0 for num_images in range(min_view_size, max_view_size + 1)}
 
         # Possible image numbers, e.g., [2, 3, 4, ..., 24]
-        self.possible_nums = np.array([n for n in self.image_num_weights.keys()
-                                       if min_view_size <= n <= max_view_size])
+        self.possible_nums = np.array(
+            [n for n in self.image_num_weights.keys() if min_view_size <= n <= max_view_size]
+        )
 
         # Normalize weights for sampling
         weights = [self.image_num_weights[n] for n in self.possible_nums]
@@ -103,7 +116,7 @@ class DynamicBatchSampler(Sampler):
 
         # Set the epoch for the sampler
         self.set_epoch(epoch + seed)
-    
+
     def _sample_source_view_idxs(self, _view_idxs):
         """
         Sample the number of source views using a weighted distribution.
@@ -111,21 +124,21 @@ class DynamicBatchSampler(Sampler):
         """
         if _view_idxs <= 2 or self.rng.random() < self.allview_p:
             return _view_idxs
-        
+
         # Valid range for source views count
-        min_source = max(self.min_view_size, int(_view_idxs//2 + 0.5))
+        min_source = max(self.min_view_size, int(_view_idxs // 2 + 0.5))
         max_source = min(self.max_view_size - 1, _view_idxs - 1)  # Reserve space for at least 1 novel view
-        
+
         if min_source > max_source:
             return _view_idxs
-        
+
         # Create weights: higher counts have higher weights, but not linear growth
         counts = list(range(min_source, max_source + 1))
-        weights = [(count - min_source + 1)**self.decay for count in counts]
+        weights = [(count - min_source + 1) ** self.decay for count in counts]
 
         # Normalize weights
         weights = np.array(weights) / sum(weights)
-        
+
         return self.rng.choice(counts, p=weights)
 
     def _sample_view_idxs_and_ar_and_tp(self):
@@ -159,11 +172,11 @@ class DynamicBatchSampler(Sampler):
         """
         sampler_iterator = iter(self.sampler)
         remaining = len(self.sampler)
-        
+
         while remaining > 0:
             v, sv, ar, tp = self._sample_view_idxs_and_ar_and_tp()
             bs = self._batch_size_for(v)
-            
+
             # Synchronize dynamic parameters to the underlying sampler (for dataset usage)
             self.sampler.update_parameters(
                 aspect_ratio=ar,
@@ -171,7 +184,7 @@ class DynamicBatchSampler(Sampler):
                 source_view_idxs=sv,
                 target_pixels=tp,
             )
-            
+
             current_batch = []
             for _ in range(bs):
                 try:
@@ -180,7 +193,7 @@ class DynamicBatchSampler(Sampler):
                     remaining -= 1
                 except StopIteration:
                     break
-            
+
             if current_batch:
                 yield current_batch
 

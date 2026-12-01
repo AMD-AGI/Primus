@@ -1,5 +1,6 @@
+from typing import Any, List, Tuple, Union
+
 import numpy as np
-from typing import List, Tuple, Union, Any
 
 
 class BaseDataset:
@@ -22,7 +23,6 @@ class BaseDataset:
 
     def set_epoch(self, epoch: int) -> None:
         """Called before each epoch for datasets requiring reproducible sampling."""
-        pass
 
 
 class AddedDataset(BaseDataset):
@@ -42,23 +42,17 @@ class AddedDataset(BaseDataset):
 
     def __getitem__(self, index: Union[int, Tuple[int, ...]]) -> Any:
         # Extract primary index and optional secondary indices
-        primary_idx, *secondary = (
-            (index, ) if not isinstance(index, tuple) else index
-        )
+        primary_idx, *secondary = (index,) if not isinstance(index, tuple) else index
 
         if not (0 <= primary_idx < len(self)):
-            raise IndexError(
-                f"Index {primary_idx} out of range for dataset of size {len(self)}"
-            )
+            raise IndexError(f"Index {primary_idx} out of range for dataset of size {len(self)}")
 
         # Binary search to find which dataset contains this index
         dataset_idx = int(np.searchsorted(self._cumulative_sizes, primary_idx, "right"))
         dataset = self.datasets[dataset_idx]
 
         # Calculate offset within the selected dataset
-        offset = primary_idx - (
-            int(self._cumulative_sizes[dataset_idx - 1]) if dataset_idx > 0 else 0
-        )
+        offset = primary_idx - (int(self._cumulative_sizes[dataset_idx - 1]) if dataset_idx > 0 else 0)
 
         return dataset[(offset, *secondary)] if secondary else dataset[offset]
 
@@ -69,9 +63,7 @@ class AddedDataset(BaseDataset):
     def _resolutions(self):
         # Verify all datasets have the same resolutions
         resolutions = self.datasets[0]._resolutions
-        assert all(
-            tuple(d._resolutions) == tuple(resolutions) for d in self.datasets[1:]
-        )
+        assert all(tuple(d._resolutions) == tuple(resolutions) for d in self.datasets[1:])
         return resolutions
 
     @property
@@ -105,21 +97,13 @@ class SampledDataset(BaseDataset):
         return self.sample_size
 
     def __getitem__(self, index: Union[int, Tuple[int, ...]]) -> Any:
-        assert (
-            self._indices is not None
-        ), "Call set_epoch() before accessing SampledDataset"
+        assert self._indices is not None, "Call set_epoch() before accessing SampledDataset"
 
         # Extract primary index and remap through shuffled indices
-        primary_idx, *secondary = (
-            (index, ) if not isinstance(index, tuple) else index
-        )
+        primary_idx, *secondary = (index,) if not isinstance(index, tuple) else index
         mapped_idx = int(self._indices[primary_idx])
 
-        return (
-            self.base_dataset[(mapped_idx, *secondary)]
-            if secondary
-            else self.base_dataset[mapped_idx]
-        )
+        return self.base_dataset[(mapped_idx, *secondary)] if secondary else self.base_dataset[mapped_idx]
 
     def __repr__(self) -> str:
         return f"{self.sample_size:_} @ {repr(self.base_dataset)}"
@@ -146,16 +130,10 @@ class RepeatedDataset(BaseDataset):
 
     def __getitem__(self, index: Union[int, Tuple[int, ...]]) -> Any:
         # Map repeated index back to base dataset index
-        primary_idx, *secondary = (
-            (index, ) if not isinstance(index, tuple) else index
-        )
+        primary_idx, *secondary = (index,) if not isinstance(index, tuple) else index
         base_idx = primary_idx // self.repeat_factor
 
-        return (
-            self.base_dataset[(base_idx, *secondary)]
-            if secondary
-            else self.base_dataset[base_idx]
-        )
+        return self.base_dataset[(base_idx, *secondary)] if secondary else self.base_dataset[base_idx]
 
     def __repr__(self) -> str:
         return f"{self.repeat_factor} * {repr(self.base_dataset)}"

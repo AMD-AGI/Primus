@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
-from primus.backends.vision.vggt_model.data.dynamic_dataloader import DynamicTorchDataset
+from primus.backends.vision.vggt_model.data.dynamic_dataloader import (
+    DynamicTorchDataset,
+)
 
 
 def _common_config(dataset_config: dict, training: bool):
@@ -41,15 +43,17 @@ def _common_config(dataset_config: dict, training: bool):
                 "cojitter_ratio": 0.3 if training else 0.5,
                 "scales": [0.8, 1.2] if training else None,
                 "aspects": aspects,
-                "color_jitter": {
-                    "brightness": 0.5,
-                    "contrast": 0.5,
-                    "saturation": 0.5,
-                    "hue": 0.1,
-                    "p": 0.9,
-                }
-                if training
-                else None,
+                "color_jitter": (
+                    {
+                        "brightness": 0.5,
+                        "contrast": 0.5,
+                        "saturation": 0.5,
+                        "hue": 0.1,
+                        "p": 0.9,
+                    }
+                    if training
+                    else None
+                ),
                 "gray_scale": training,
                 "gau_blur": False,
             },

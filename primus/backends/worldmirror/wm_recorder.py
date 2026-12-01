@@ -3,11 +3,10 @@
 Enabled by sitecustomize only when WM_RECORD=1. Read-only: it does not change the model, data or optimizer.
 Prints one "[wm-bench] step=..." line per step on rank 0 and writes recorder_loss.json to WM_BENCH_OUT at the end.
 """
+
 import json
 import os
 import time
-
-import torch
 
 
 class Recorder:
@@ -37,13 +36,16 @@ class Recorder:
                     except Exception:
                         per_gpu = 24
                     gpus = trainer.world_size
-                    line = (f"[wm-bench] step={n}/{trainer.max_steps} loss_all={v:.6f} step_time_s={dt:.3f} "
-                            f"images_per_s={gpus * per_gpu / dt:.2f} images_per_s_per_gpu={per_gpu / dt:.2f} "
-                            f"images_per_gpu={per_gpu}")
+                    line = (
+                        f"[wm-bench] step={n}/{trainer.max_steps} loss_all={v:.6f} step_time_s={dt:.3f} "
+                        f"images_per_s={gpus * per_gpu / dt:.2f} images_per_s_per_gpu={per_gpu / dt:.2f} "
+                        f"images_per_gpu={per_gpu}"
+                    )
                     print(line, flush=True)
                     # the Primus launcher swallows plain prints from rank 0, so also use its logger and a side file
                     try:
                         from primus.core.utils.module_utils import log_rank_0
+
                         log_rank_0(line)
                     except Exception:
                         pass

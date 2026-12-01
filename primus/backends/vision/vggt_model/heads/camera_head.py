@@ -2,16 +2,13 @@
 # Paper: https://arxiv.org/abs/2503.11651
 # Upstream: https://github.com/facebookresearch/vggt/tree/a288dd0
 
-import math
-import numpy as np
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
+from primus.backends.vision.vggt_model.heads.head_act import activate_pose
 from primus.backends.vision.vggt_model.layers import Mlp
 from primus.backends.vision.vggt_model.layers.block import Block
-from primus.backends.vision.vggt_model.heads.head_act import activate_pose
 
 
 class CameraHead(nn.Module):
@@ -66,7 +63,9 @@ class CameraHead(nn.Module):
 
         # Adaptive layer normalization without affine parameters.
         self.adaln_norm = nn.LayerNorm(dim_in, elementwise_affine=False, eps=1e-6)
-        self.pose_branch = Mlp(in_features=dim_in, hidden_features=dim_in // 2, out_features=self.target_dim, drop=0)
+        self.pose_branch = Mlp(
+            in_features=dim_in, hidden_features=dim_in // 2, out_features=self.target_dim, drop=0
+        )
 
     def forward(self, aggregated_tokens_list: list, num_iterations: int = 4) -> list:
         """

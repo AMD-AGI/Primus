@@ -13,7 +13,11 @@ from typing import Any
 
 import torch.distributed as dist
 
-from primus.backends.vision.registry import get_dataset_builder, get_model_builder, get_trainer_builder
+from primus.backends.vision.registry import (
+    get_dataset_builder,
+    get_model_builder,
+    get_trainer_builder,
+)
 from primus.core.trainer.base_trainer import BaseTrainer
 from primus.core.utils.module_utils import log_rank_0
 from primus.core.utils.yaml_utils import nested_namespace_to_dict
@@ -75,8 +79,6 @@ class VisionPretrainTrainer(BaseTrainer):
         log_rank_0(f"[Primus:Vision] attention_backend={backend}")
 
     def init(self):
-        import torch
-
         model_cfg = _as_dict(self.backend_args.model)
         dataset_cfg = _as_dict(self.backend_args.dataset)
         trainer_cfg = _as_dict(self.backend_args.trainer)

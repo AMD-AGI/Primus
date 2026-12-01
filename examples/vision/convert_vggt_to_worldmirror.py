@@ -97,7 +97,9 @@ def main() -> int:
     if reference is not None:
         covered = {new for new, _ in plan}
         missing = sorted(set(reference) - covered)
-        print(f"reference tensors: {len(reference)}  covered by VGGT: {len(covered)}  new in WorldMirror: {len(missing)}")
+        print(
+            f"reference tensors: {len(reference)}  covered by VGGT: {len(covered)}  new in WorldMirror: {len(missing)}"
+        )
         prefixes = sorted({m.split(".")[0] for m in missing})
         print(f"  new tensors live in: {prefixes}")
     print(f"mapped: {len(plan)}  dropped (no WorldMirror counterpart): {len(dropped)}")
@@ -112,7 +114,11 @@ def main() -> int:
     new_header, offset = {}, 0
     for new, entry in plan:
         begin, end = entry["data_offsets"]
-        new_header[new] = {"dtype": entry["dtype"], "shape": entry["shape"], "data_offsets": [offset, offset + end - begin]}
+        new_header[new] = {
+            "dtype": entry["dtype"],
+            "shape": entry["shape"],
+            "data_offsets": [offset, offset + end - begin],
+        }
         offset += end - begin
     if metadata is not None:
         new_header["__metadata__"] = metadata

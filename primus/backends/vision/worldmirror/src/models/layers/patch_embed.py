@@ -2,14 +2,15 @@
 #   https://github.com/facebookresearch/dino/blob/master/vision_transformer.py
 #   https://github.com/rwightman/pytorch-image-models/tree/master/timm/layers/patch_embed.py
 
+import collections.abc
+from itertools import repeat
 from typing import Callable, Optional, Tuple, Union
 
 import torch
-from torch import Tensor
 import torch.nn as nn
 import torch.nn.functional as F
-from itertools import repeat
-import collections.abc
+from torch import Tensor
+
 
 def make_2tuple(x):
     if isinstance(x, tuple):
@@ -77,23 +78,20 @@ class PatchEmbed(nn.Module):
 
 
 class PatchEmbed_Mlp(PatchEmbed):
-    def __init__(self, img_size=224, 
-                 patch_size=16, 
-                 in_chans=3, 
-                 embed_dim=768, 
-                 norm_layer=None, 
-                 flatten_embedding=True):
+    def __init__(
+        self, img_size=224, patch_size=16, in_chans=3, embed_dim=768, norm_layer=None, flatten_embedding=True
+    ):
         super().__init__(img_size, patch_size, in_chans, embed_dim, norm_layer, flatten_embedding)
 
         self.proj = nn.Sequential(
-            PixelUnshuffle(patch_size), 
-            Permute((0,2,3,1)),
-            Mlp(in_chans * patch_size**2, 4*embed_dim, embed_dim),
-            Permute((0,3,1,2)),
-            )
-    
+            PixelUnshuffle(patch_size),
+            Permute((0, 2, 3, 1)),
+            Mlp(in_chans * patch_size**2, 4 * embed_dim, embed_dim),
+            Permute((0, 3, 1, 2)),
+        )
 
-class PixelUnshuffle (nn.Module):
+
+class PixelUnshuffle(nn.Module):
     def __init__(self, downscale_factor):
         super().__init__()
         self.downscale_factor = downscale_factor
@@ -101,15 +99,21 @@ class PixelUnshuffle (nn.Module):
     def forward(self, input):
         if input.numel() == 0:
             # this is not in the original torch implementation
-            C,H,W = input.shape[-3:]
-            assert H and W and H % self.downscale_factor == W%self.downscale_factor == 0
-            return input.view(*input.shape[:-3], C*self.downscale_factor**2, H//self.downscale_factor, W//self.downscale_factor)
+            C, H, W = input.shape[-3:]
+            assert H and W and H % self.downscale_factor == W % self.downscale_factor == 0
+            return input.view(
+                *input.shape[:-3],
+                C * self.downscale_factor**2,
+                H // self.downscale_factor,
+                W // self.downscale_factor,
+            )
         else:
             return F.pixel_unshuffle(input, self.downscale_factor)
-        
+
 
 class Permute(torch.nn.Module):
     dims: tuple[int, ...]
+
     def __init__(self, dims: tuple[int, ...]) -> None:
         super().__init__()
         self.dims = tuple(dims)
@@ -126,12 +130,19 @@ def _ntuple(n):
         if isinstance(x, collections.abc.Iterable) and not isinstance(x, str):
             return x
         return tuple(repeat(x, n))
+
     return parse
+
+
 to_2tuple = _ntuple(2)
 
+
 class Mlp(nn.Module):
-    """ MLP as used in Vision Transformer, MLP-Mixer and related networks"""
-    def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, bias=True, drop=0.):
+    """MLP as used in Vision Transformer, MLP-Mixer and related networks"""
+
+    def __init__(
+        self, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, bias=True, drop=0.0
+    ):
         super().__init__()
         out_features = out_features or in_features
         hidden_features = hidden_features or in_features
@@ -151,5 +162,3 @@ class Mlp(nn.Module):
         x = self.fc2(x)
         x = self.drop2(x)
         return x
-
-

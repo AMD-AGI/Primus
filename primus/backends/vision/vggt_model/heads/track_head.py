@@ -3,6 +3,7 @@
 # Upstream: https://github.com/facebookresearch/vggt/tree/a288dd0
 
 import torch.nn as nn
+
 from .dpt_head import DPTHead
 from .track_modules.base_track_predictor import BaseTrackerPredictor
 
@@ -97,6 +98,8 @@ class TrackHead(nn.Module):
             iters = self.iters
 
         # Perform tracking using the extracted features
-        coord_preds, vis_scores, conf_scores = self.tracker(query_points=query_points, fmaps=feature_maps, iters=iters)
+        coord_preds, vis_scores, conf_scores = self.tracker(
+            query_points=query_points, fmaps=feature_maps, iters=iters
+        )
 
         return coord_preds, vis_scores, conf_scores

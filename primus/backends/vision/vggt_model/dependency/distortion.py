@@ -2,9 +2,10 @@
 # Paper: https://arxiv.org/abs/2503.11651
 # Upstream: https://github.com/facebookresearch/vggt/tree/a288dd0
 
-import torch
-import numpy as np
 from typing import Union
+
+import numpy as np
+import torch
 
 ArrayLike = Union[np.ndarray, torch.Tensor]
 
@@ -46,7 +47,9 @@ def single_undistortion(params, tracks_normalized):
     return torch.stack([u_undist, v_undist], dim=-1)
 
 
-def iterative_undistortion(params, tracks_normalized, max_iterations=100, max_step_norm=1e-10, rel_step_size=1e-6):
+def iterative_undistortion(
+    params, tracks_normalized, max_iterations=100, max_step_norm=1e-10, rel_step_size=1e-6
+):
     """
     Iteratively undistort the normalized tracks using the given distortion parameters.
 
@@ -76,12 +79,22 @@ def iterative_undistortion(params, tracks_normalized, max_iterations=100, max_st
         step_u = torch.clamp(torch.abs(u) * rel_step_size, min=eps)
         step_v = torch.clamp(torch.abs(v) * rel_step_size, min=eps)
 
-        J_00 = (apply_distortion(params, u + step_u, v)[0] - apply_distortion(params, u - step_u, v)[0]) / (2 * step_u)
-        J_01 = (apply_distortion(params, u, v + step_v)[0] - apply_distortion(params, u, v - step_v)[0]) / (2 * step_v)
-        J_10 = (apply_distortion(params, u + step_u, v)[1] - apply_distortion(params, u - step_u, v)[1]) / (2 * step_u)
-        J_11 = (apply_distortion(params, u, v + step_v)[1] - apply_distortion(params, u, v - step_v)[1]) / (2 * step_v)
+        J_00 = (apply_distortion(params, u + step_u, v)[0] - apply_distortion(params, u - step_u, v)[0]) / (
+            2 * step_u
+        )
+        J_01 = (apply_distortion(params, u, v + step_v)[0] - apply_distortion(params, u, v - step_v)[0]) / (
+            2 * step_v
+        )
+        J_10 = (apply_distortion(params, u + step_u, v)[1] - apply_distortion(params, u - step_u, v)[1]) / (
+            2 * step_u
+        )
+        J_11 = (apply_distortion(params, u, v + step_v)[1] - apply_distortion(params, u, v - step_v)[1]) / (
+            2 * step_v
+        )
 
-        J = torch.stack([torch.stack([J_00 + 1, J_01], dim=-1), torch.stack([J_10, J_11 + 1], dim=-1)], dim=-2)
+        J = torch.stack(
+            [torch.stack([J_00 + 1, J_01], dim=-1), torch.stack([J_10, J_11 + 1], dim=-1)], dim=-2
+        )
 
         delta = torch.linalg.solve(J, torch.stack([dx, dy], dim=-1))
 
@@ -153,6 +166,7 @@ def apply_distortion(extra_params, u, v):
 
 if __name__ == "__main__":
     import random
+
     import pycolmap
 
     max_diff = 0
@@ -168,7 +182,9 @@ if __name__ == "__main__":
 
         for b in range(B):
             pycolmap_intri = np.array([1, 0, 0, params[b].item()])
-            pycam = pycolmap.Camera(model="SIMPLE_RADIAL", width=1, height=1, params=pycolmap_intri, camera_id=0)
+            pycam = pycolmap.Camera(
+                model="SIMPLE_RADIAL", width=1, height=1, params=pycolmap_intri, camera_id=0
+            )
 
             undistorted_tracks_pycolmap = pycam.cam_from_img(tracks_normalized[b].numpy())
             diff = (undistorted_tracks[b] - undistorted_tracks_pycolmap).abs().median()

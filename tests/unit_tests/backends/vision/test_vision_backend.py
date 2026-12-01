@@ -125,8 +125,7 @@ def test_vision_package_does_not_import_a_checkout():
     assert "from primus.backends.vision.vggt_model.models.aggregator import Aggregator" in vggt
     worldmirror = (root / "worldmirror" / "src" / "models" / "models" / "worldmirror.py").read_text()
     assert (
-        "from primus.backends.vision.worldmirror.src.models.models.visual_transformer import"
-        in worldmirror
+        "from primus.backends.vision.worldmirror.src.models.models.visual_transformer import" in worldmirror
     )
     assert "GaussianSplatRenderer" not in worldmirror.split("if self.enable_gs:", 1)[0]
 

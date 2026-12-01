@@ -3,7 +3,6 @@
 # Upstream: https://github.com/facebookresearch/vggt/tree/a288dd0
 
 import torch
-import torch.nn as nn
 
 
 def position_grid_to_embed(pos_grid: torch.Tensor, embed_dim: int, omega_0: float = 100) -> torch.Tensor:
@@ -44,7 +43,9 @@ def make_sincos_pos_embed(embed_dim: int, pos: torch.Tensor, omega_0: float = 10
     """
     assert embed_dim % 2 == 0
     device = pos.device
-    omega = torch.arange(embed_dim // 2, dtype=torch.float32 if device.type == "mps" else torch.double, device=device)
+    omega = torch.arange(
+        embed_dim // 2, dtype=torch.float32 if device.type == "mps" else torch.double, device=device
+    )
     omega /= embed_dim / 2.0
     omega = 1.0 / omega_0**omega  # (D/2,)
 
@@ -62,7 +63,11 @@ def make_sincos_pos_embed(embed_dim: int, pos: torch.Tensor, omega_0: float = 10
 
 
 def create_uv_grid(
-    width: int, height: int, aspect_ratio: float = None, dtype: torch.dtype = None, device: torch.device = None
+    width: int,
+    height: int,
+    aspect_ratio: float = None,
+    dtype: torch.dtype = None,
+    device: torch.device = None,
 ) -> torch.Tensor:
     """
     Create a normalized UV grid of shape (width, height, 2).

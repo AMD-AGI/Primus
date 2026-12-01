@@ -1,12 +1,15 @@
-import os.path as osp
 import os
-import cv2
-import numpy as np
+import os.path as osp
 
-from primus.backends.vision.worldmirror.training.data.multiview_dataset import MultiViewDataset
-from primus.backends.vision.worldmirror.training.utils.image import imread_cv2
+import cv2
 import h5py
+import numpy as np
 import torch.distributed as dist
+
+from primus.backends.vision.worldmirror.training.data.multiview_dataset import (
+    MultiViewDataset,
+)
+from primus.backends.vision.worldmirror.training.utils.image import imread_cv2
 
 
 class HyperSim_Multi(MultiViewDataset):
@@ -62,7 +65,7 @@ class HyperSim_Multi(MultiViewDataset):
                 img_ids = list(np.arange(num_imgs, dtype=np.int64) + offset)
                 start_img_ids_ = img_ids[: num_imgs - cut_off + 1]
 
-                scenes.append(scene) 
+                scenes.append(scene)
                 scene_img_list.append(np.array(img_ids, dtype=np.int64))
                 sceneids.extend([j] * num_imgs)
                 images.extend(rgb_paths)
@@ -102,7 +105,7 @@ class HyperSim_Multi(MultiViewDataset):
 
         if dist.is_initialized():
             dist.barrier()
-        
+
         # ---------- try load from cache ----------
         if osp.exists(cache_file):
             print(f"[HyperSim] Loading cached metadata from {cache_file}")
@@ -167,7 +170,7 @@ class HyperSim_Multi(MultiViewDataset):
                     is_video=ordered_video,
                     nvs_sample=True,
                     scale_norm=True,
-                    cam_align=True
+                    cam_align=True,
                 )
             )
         assert len(views) == num_views

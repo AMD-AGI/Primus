@@ -8,6 +8,7 @@ from numbers import Number
 from typing import Tuple, Union
 
 import numpy as np
+
 from primus.backends.vision.worldmirror.src.utils.warnings import no_warnings
 
 
@@ -51,15 +52,11 @@ def angle_diff_vec3_numpy(v1: np.ndarray, v2: np.ndarray, eps: float = 1e-12):
     Returns:
         np.ndarray: Angle differences in radians
     """
-    return np.arctan2(
-        np.linalg.norm(np.cross(v1, v2, axis=-1), axis=-1) + eps, (v1 * v2).sum(axis=-1)
-    )
+    return np.arctan2(np.linalg.norm(np.cross(v1, v2, axis=-1), axis=-1) + eps, (v1 * v2).sum(axis=-1))
 
 
 @no_warnings(category=RuntimeWarning)
-def points_to_normals(
-    point: np.ndarray, mask: np.ndarray = None, edge_threshold: float = None
-) -> np.ndarray:
+def points_to_normals(point: np.ndarray, mask: np.ndarray = None, edge_threshold: float = None) -> np.ndarray:
     """
     Calculate normal map from point map. Value range is [-1, 1].
 
@@ -151,9 +148,9 @@ def sliding_window_1d(x: np.ndarray, window_size: int, stride: int, axis: int = 
         array([[1, 2, 3],
                [3, 4, 5]])
     """
-    assert x.shape[axis] >= window_size, (
-        f"kernel_size ({window_size}) is larger than axis_size ({x.shape[axis]})"
-    )
+    assert (
+        x.shape[axis] >= window_size
+    ), f"kernel_size ({window_size}) is larger than axis_size ({x.shape[axis]})"
     axis = axis % x.ndim
     shape = (
         *x.shape[:axis],
@@ -245,9 +242,7 @@ def sliding_window_2d(
     return sliding_window_nd(x, window_size, stride, axis)
 
 
-def max_pool_1d(
-    x: np.ndarray, kernel_size: int, stride: int, padding: int = 0, axis: int = -1
-):
+def max_pool_1d(x: np.ndarray, kernel_size: int, stride: int, padding: int = 0, axis: int = -1):
     """
     Perform 1D max pooling on the input array.
 
@@ -390,9 +385,9 @@ def depth_edge(
         edge (np.ndarray): shape (..., height, width) of dtype torch.bool
     """
     if mask is None:
-        diff = max_pool_2d(
-            depth, kernel_size, stride=1, padding=kernel_size // 2
-        ) + max_pool_2d(-depth, kernel_size, stride=1, padding=kernel_size // 2)
+        diff = max_pool_2d(depth, kernel_size, stride=1, padding=kernel_size // 2) + max_pool_2d(
+            -depth, kernel_size, stride=1, padding=kernel_size // 2
+        )
     else:
         diff = max_pool_2d(
             np.where(mask, depth, -np.inf),
@@ -433,12 +428,8 @@ def depth_aliasing(
         edge (np.ndarray): shape (..., height, width) of dtype torch.bool
     """
     if mask is None:
-        diff_max = (
-            max_pool_2d(depth, kernel_size, stride=1, padding=kernel_size // 2) - depth
-        )
-        diff_min = (
-            max_pool_2d(-depth, kernel_size, stride=1, padding=kernel_size // 2) + depth
-        )
+        diff_max = max_pool_2d(depth, kernel_size, stride=1, padding=kernel_size // 2) - depth
+        diff_min = max_pool_2d(-depth, kernel_size, stride=1, padding=kernel_size // 2) + depth
     else:
         diff_max = (
             max_pool_2d(
@@ -482,9 +473,7 @@ def normals_edge(
     Returns:
         edge (np.ndarray): shape (..., height, width) of dtype torch.bool
     """
-    assert normals.ndim >= 3 and normals.shape[-1] == 3, (
-        "normal should be of shape (..., height, width, 3)"
-    )
+    assert normals.ndim >= 3 and normals.shape[-1] == 3, "normal should be of shape (..., height, width, 3)"
     normals = normals / (np.linalg.norm(normals, axis=-1, keepdims=True) + 1e-12)
 
     padding = kernel_size // 2
@@ -504,9 +493,7 @@ def normals_edge(
         axis=(-3, -2),
     )
     if mask is None:
-        angle_diff = np.arccos(
-            (normals[..., None, None] * normals_window).sum(axis=-3)
-        ).max(axis=(-2, -1))
+        angle_diff = np.arccos((normals[..., None, None] * normals_window).sum(axis=-3)).max(axis=(-2, -1))
     else:
         mask_window = sliding_window_2d(
             np.pad(
@@ -524,8 +511,6 @@ def normals_edge(
             0,
         ).max(axis=(-2, -1))
 
-    angle_diff = max_pool_2d(
-        angle_diff, kernel_size, stride=1, padding=kernel_size // 2
-    )
+    angle_diff = max_pool_2d(angle_diff, kernel_size, stride=1, padding=kernel_size // 2)
     edge = angle_diff > np.deg2rad(tol)
     return edge

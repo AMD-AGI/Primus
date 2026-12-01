@@ -1,11 +1,13 @@
 import os
 
 os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
+from typing import Dict, Optional
+
 import cv2
-from typing import Optional, Dict
 import torchvision.transforms as tvf
 
 ToTensor = tvf.Compose([tvf.ToTensor()])
+
 
 def imread_cv2(path, options=cv2.IMREAD_COLOR):
     """Open an image or a depthmap with opencv-python."""
@@ -18,11 +20,12 @@ def imread_cv2(path, options=cv2.IMREAD_COLOR):
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     return img
 
+
 def ImageAugmentation(
     apply_aug: bool = False,
     color_jitter: Optional[Dict[str, float]] = None,
     gray_scale: bool = True,
-    gau_blur: bool = False
+    gau_blur: bool = False,
 ) -> Optional[tvf.Compose]:
     """Create a composition of image augmentations.
 
@@ -45,13 +48,7 @@ def ImageAugmentation(
         return tvf.Compose([tvf.Lambda(lambda x: x)])
 
     transform_list = []
-    default_jitter = {
-        "brightness": 0.5,
-        "contrast": 0.5,
-        "saturation": 0.5,
-        "hue": 0.1,
-        "p": 0.9
-    }
+    default_jitter = {"brightness": 0.5, "contrast": 0.5, "saturation": 0.5, "hue": 0.1, "p": 0.9}
 
     # Handle color jitter
     if color_jitter is not None:
@@ -78,10 +75,6 @@ def ImageAugmentation(
         transform_list.append(tvf.RandomGrayscale(p=0.05))
 
     if gau_blur:
-        transform_list.append(
-            tvf.RandomApply(
-                [tvf.GaussianBlur(5, sigma=(0.1, 1.0))], p=0.05
-            )
-        )
+        transform_list.append(tvf.RandomApply([tvf.GaussianBlur(5, sigma=(0.1, 1.0))], p=0.05))
 
     return tvf.Compose(transform_list)

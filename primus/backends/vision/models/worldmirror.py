@@ -14,7 +14,6 @@ the stage-1 and stage-2 parameter groups. It does not start Lightning.
 from __future__ import annotations
 
 import gc
-import os
 import random
 
 import torch
@@ -66,13 +65,17 @@ class WorldMirrorForTraining(VisionModelForTraining):
     def __init__(self, config: dict):
         super().__init__()
         self.config = config
-        from primus.backends.vision.attention import install_aiter_attention
         import primus.backends.vision.worldmirror.src.models.layers.attention as wm_attention
+        from primus.backends.vision.attention import install_aiter_attention
 
         install_aiter_attention(wm_attention)
-        from primus.backends.vision.worldmirror.src.models.models.worldmirror import WorldMirror
+        from primus.backends.vision.worldmirror.src.models.models.worldmirror import (
+            WorldMirror,
+        )
         from primus.backends.vision.worldmirror.training.losses.camera import CameraLoss
-        from primus.backends.vision.worldmirror.training.losses.container import LossContainer
+        from primus.backends.vision.worldmirror.training.losses.container import (
+            LossContainer,
+        )
         from primus.backends.vision.worldmirror.training.losses.depth import DepthLoss
         from primus.backends.vision.worldmirror.training.losses.normal import NormalLoss
         from primus.backends.vision.worldmirror.training.losses.point import PointLoss
@@ -121,7 +124,9 @@ class WorldMirrorForTraining(VisionModelForTraining):
 
         # Official stage 2 replaces the criterion with the four render losses.
         # Stage 1 keeps camera, point, depth, and normal, and drops the render terms.
-        loss_preset = str(config.get("loss_preset") or ("render" if enable_gs else "geometry")).strip().lower()
+        loss_preset = (
+            str(config.get("loss_preset") or ("render" if enable_gs else "geometry")).strip().lower()
+        )
         losses = []
         weights = []
         if loss_preset != "render":
@@ -190,9 +195,7 @@ class WorldMirrorForTraining(VisionModelForTraining):
                 backbone.append(param)
         groups = []
         if pretrained:
-            groups.append(
-                {"params": pretrained, "lr": self._group_lrs["pretrained"], "weight_decay": 0.1}
-            )
+            groups.append({"params": pretrained, "lr": self._group_lrs["pretrained"], "weight_decay": 0.1})
         if backbone:
             groups.append({"params": backbone, "lr": self._group_lrs["backbone"], "weight_decay": 0.1})
         if new:
@@ -210,7 +213,9 @@ class WorldMirrorForTraining(VisionModelForTraining):
         return [random.randint(0, 1) for _ in range(3)]
 
     def forward(self, batch) -> torch.Tensor:
-        from primus.backends.vision.worldmirror.training.utils.misc import compose_batches_from_list
+        from primus.backends.vision.worldmirror.training.utils.misc import (
+            compose_batches_from_list,
+        )
 
         device = next(self.parameters()).device
         if isinstance(batch, dict):

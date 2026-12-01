@@ -7,9 +7,10 @@ References: DUSt3R, MoGe
 from numbers import Number
 from typing import Tuple, Union
 
-import torch
 import einops
 import numpy as np
+import torch
+
 from primus.backends.vision.worldmirror.src.utils.warnings import no_warnings
 
 
@@ -48,9 +49,7 @@ def depthmap_to_camera_coordinates(depthmap, camera_intrinsics, pseudo_focal=Non
     return X_cam, valid_mask
 
 
-def depthmap_to_absolute_camera_coordinates(
-    depthmap, camera_intrs, camera_poses, **kw
-):
+def depthmap_to_absolute_camera_coordinates(depthmap, camera_intrs, camera_poses, **kw):
     """
     Args:
         - depthmap (HxW array):
@@ -65,15 +64,13 @@ def depthmap_to_absolute_camera_coordinates(
     t_cam2world = camera_poses[:3, 3]
 
     # Express in absolute coordinates (invalid depth values)
-    X_world = (
-        np.einsum("ik, vuk -> vui", R_cam2world, X_cam) + t_cam2world[None, None, :]
-    )
+    X_world = np.einsum("ik, vuk -> vui", R_cam2world, X_cam) + t_cam2world[None, None, :]
     return X_world, valid_mask
 
 
 @torch.no_grad()
 def calculate_unprojected_mask(views, target_views):
-    '''Calcuate the loss mask for the target views in the batch'''
+    """Calcuate the loss mask for the target views in the batch"""
     target_depth = torch.stack([torch.from_numpy(view["depthmap"]) for view in target_views], dim=0)
     target_intrinsics = torch.stack([torch.from_numpy(view["camera_intrs"]) for view in target_views], dim=0)
     target_c2w = torch.stack([torch.from_numpy(view["camera_poses"]) for view in target_views], dim=0)
@@ -85,8 +82,12 @@ def calculate_unprojected_mask(views, target_views):
     context_intrinsics = context_intrinsics[..., :3, :3]
 
     mask = calculate_in_frustum_mask(
-        target_depth[None], target_intrinsics[None], target_c2w[None],
-        context_depth[None], context_intrinsics[None], context_c2w[None]
+        target_depth[None],
+        target_intrinsics[None],
+        target_c2w[None],
+        context_depth[None],
+        context_intrinsics[None],
+        context_c2w[None],
     )[0]
     return mask
 
@@ -127,10 +128,7 @@ def calculate_in_frustum_mask(depth_1, intrinsics_1, c2w_1, depth_2, intrinsics_
 
     # Condition 1: Check if the points are in the frustum of any of the v2 views
     in_frustum_mask = (
-        (points_2d[..., 0] > 0) &
-        (points_2d[..., 0] < w) &
-        (points_2d[..., 1] > 0) &
-        (points_2d[..., 1] < h)
+        (points_2d[..., 0] > 0) & (points_2d[..., 0] < w) & (points_2d[..., 1] > 0) & (points_2d[..., 1] < h)
     )  # (b, v1, v2, h, w)
     in_frustum_mask = in_frustum_mask.any(dim=-3)  # (b, v1, h, w)
 
@@ -147,8 +145,8 @@ def calculate_in_frustum_mask(depth_1, intrinsics_1, c2w_1, depth_2, intrinsics_
     for b in range(depth_1.shape[0]):
         for i in range(v1):
             for j in range(v2):
-                depth = einops.rearrange(depth_2[b, j], 'h w -> 1 1 h w')
-                coords = einops.rearrange(points_2d[b, i, j], 'h w c -> 1 h w c')
+                depth = einops.rearrange(depth_2[b, j], "h w -> 1 1 h w")
+                coords = einops.rearrange(points_2d[b, i, j], "h w c -> 1 h w c")
                 sampled_depths = torch.nn.functional.grid_sample(depth, coords, align_corners=False)[0, 0]
                 matching_depth[b, i, j] = torch.isclose(rendered_depth[b, i, j], sampled_depths, atol=1e-1)
 
@@ -159,6 +157,7 @@ def calculate_in_frustum_mask(depth_1, intrinsics_1, c2w_1, depth_2, intrinsics_
 
 
 # --- Projections ---
+
 
 def homogenize_points(points):
     """Append a '1' along the final dimension of the tensor (i.e. convert xyz->xyz1)"""
@@ -183,7 +182,9 @@ def pixel_space_to_camera_space(pixel_space_points, depth, intrinsics):
         torch.Tensor: Camera space points with shape (b, v, h, w, 3).
     """
     pixel_space_points = homogenize_points(pixel_space_points)
-    camera_space_points = torch.einsum('b v i j , h w j -> b v h w i', intrinsics.inverse(), pixel_space_points)
+    camera_space_points = torch.einsum(
+        "b v i j , h w j -> b v h w i", intrinsics.inverse(), pixel_space_points
+    )
     camera_space_points = camera_space_points * depth
     return camera_space_points
 
@@ -200,7 +201,7 @@ def camera_space_to_world_space(camera_space_points, c2w):
         torch.Tensor: World space points with shape (b, v, h, w, 3).
     """
     camera_space_points = homogenize_points(camera_space_points)
-    world_space_points = torch.einsum('b v i j , b v h w j -> b v h w i', c2w, camera_space_points)
+    world_space_points = torch.einsum("b v i j , b v h w j -> b v h w i", c2w, camera_space_points)
     return world_space_points[..., :3]
 
 
@@ -216,9 +217,8 @@ def camera_space_to_pixel_space(camera_space_points, intrinsics):
         torch.Tensor: World space points with shape (b, v1, v2, h, w, 2).
     """
     camera_space_points = normalize_homogenous_points(camera_space_points)
-    pixel_space_points = torch.einsum('b u i j , b v u h w j -> b v u h w i', intrinsics, camera_space_points)
+    pixel_space_points = torch.einsum("b u i j , b v u h w j -> b v u h w i", intrinsics, camera_space_points)
     return pixel_space_points[..., :2]
-
 
 
 def world_space_to_camera_space(world_space_points, c2w):
@@ -233,7 +233,9 @@ def world_space_to_camera_space(world_space_points, c2w):
         torch.Tensor: Camera space points with shape (b, v1, v2, h, w, 3).
     """
     world_space_points = homogenize_points(world_space_points)
-    camera_space_points = torch.einsum('b u i j , b v h w j -> b v u h w i', c2w.inverse(), world_space_points)
+    camera_space_points = torch.einsum(
+        "b u i j , b v h w j -> b v u h w i", c2w.inverse(), world_space_points
+    )
     return camera_space_points[..., :3]
 
 
@@ -255,7 +257,7 @@ def unproject_depth(depth, intrinsics, c2w):
     x_grid, y_grid = torch.meshgrid(
         torch.arange(w, device=depth.device, dtype=torch.float32),
         torch.arange(h, device=depth.device, dtype=torch.float32),
-        indexing='xy'
+        indexing="xy",
     )  # (h, w), (h, w)
 
     # Compute coordinates of pixels in camera space
@@ -308,15 +310,11 @@ def angle_diff_vec3_numpy(v1: np.ndarray, v2: np.ndarray, eps: float = 1e-12):
     Returns:
         np.ndarray: Angle differences in radians
     """
-    return np.arctan2(
-        np.linalg.norm(np.cross(v1, v2, axis=-1), axis=-1) + eps, (v1 * v2).sum(axis=-1)
-    )
+    return np.arctan2(np.linalg.norm(np.cross(v1, v2, axis=-1), axis=-1) + eps, (v1 * v2).sum(axis=-1))
 
 
 @no_warnings(category=RuntimeWarning)
-def points_to_normals(
-    point: np.ndarray, mask: np.ndarray = None, edge_threshold: float = None
-) -> np.ndarray:
+def points_to_normals(point: np.ndarray, mask: np.ndarray = None, edge_threshold: float = None) -> np.ndarray:
     """
     Calculate normal map from point map. Value range is [-1, 1].
 
@@ -408,9 +406,9 @@ def sliding_window_1d(x: np.ndarray, window_size: int, stride: int, axis: int = 
         array([[1, 2, 3],
                [3, 4, 5]])
     """
-    assert x.shape[axis] >= window_size, (
-        f"kernel_size ({window_size}) is larger than axis_size ({x.shape[axis]})"
-    )
+    assert (
+        x.shape[axis] >= window_size
+    ), f"kernel_size ({window_size}) is larger than axis_size ({x.shape[axis]})"
     axis = axis % x.ndim
     shape = (
         *x.shape[:axis],
@@ -502,9 +500,7 @@ def sliding_window_2d(
     return sliding_window_nd(x, window_size, stride, axis)
 
 
-def max_pool_1d(
-    x: np.ndarray, kernel_size: int, stride: int, padding: int = 0, axis: int = -1
-):
+def max_pool_1d(x: np.ndarray, kernel_size: int, stride: int, padding: int = 0, axis: int = -1):
     """
     Perform 1D max pooling on the input array.
 
@@ -647,9 +643,9 @@ def depth_edge(
         edge (np.ndarray): shape (..., height, width) of dtype torch.bool
     """
     if mask is None:
-        diff = max_pool_2d(
-            depth, kernel_size, stride=1, padding=kernel_size // 2
-        ) + max_pool_2d(-depth, kernel_size, stride=1, padding=kernel_size // 2)
+        diff = max_pool_2d(depth, kernel_size, stride=1, padding=kernel_size // 2) + max_pool_2d(
+            -depth, kernel_size, stride=1, padding=kernel_size // 2
+        )
     else:
         diff = max_pool_2d(
             np.where(mask, depth, -np.inf),
@@ -690,12 +686,8 @@ def depth_aliasing(
         edge (np.ndarray): shape (..., height, width) of dtype torch.bool
     """
     if mask is None:
-        diff_max = (
-            max_pool_2d(depth, kernel_size, stride=1, padding=kernel_size // 2) - depth
-        )
-        diff_min = (
-            max_pool_2d(-depth, kernel_size, stride=1, padding=kernel_size // 2) + depth
-        )
+        diff_max = max_pool_2d(depth, kernel_size, stride=1, padding=kernel_size // 2) - depth
+        diff_min = max_pool_2d(-depth, kernel_size, stride=1, padding=kernel_size // 2) + depth
     else:
         diff_max = (
             max_pool_2d(
@@ -739,9 +731,7 @@ def normals_edge(
     Returns:
         edge (np.ndarray): shape (..., height, width) of dtype torch.bool
     """
-    assert normals.ndim >= 3 and normals.shape[-1] == 3, (
-        "normal should be of shape (..., height, width, 3)"
-    )
+    assert normals.ndim >= 3 and normals.shape[-1] == 3, "normal should be of shape (..., height, width, 3)"
     normals = normals / (np.linalg.norm(normals, axis=-1, keepdims=True) + 1e-12)
 
     padding = kernel_size // 2
@@ -761,9 +751,7 @@ def normals_edge(
         axis=(-3, -2),
     )
     if mask is None:
-        angle_diff = np.arccos(
-            (normals[..., None, None] * normals_window).sum(axis=-3)
-        ).max(axis=(-2, -1))
+        angle_diff = np.arccos((normals[..., None, None] * normals_window).sum(axis=-3)).max(axis=(-2, -1))
     else:
         mask_window = sliding_window_2d(
             np.pad(
@@ -781,8 +769,6 @@ def normals_edge(
             0,
         ).max(axis=(-2, -1))
 
-    angle_diff = max_pool_2d(
-        angle_diff, kernel_size, stride=1, padding=kernel_size // 2
-    )
+    angle_diff = max_pool_2d(angle_diff, kernel_size, stride=1, padding=kernel_size // 2)
     edge = angle_diff > np.deg2rad(tol)
     return edge

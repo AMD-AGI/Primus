@@ -1,14 +1,21 @@
-import PIL
-import numpy as np
-import torch
 import itertools
 
-from primus.backends.vision.worldmirror.training.data.base_dataset import BaseDataset
-from primus.backends.vision.worldmirror.training.data.sampler.novelview_sampler import ViewSamplingStrategy
+import numpy as np
+import PIL
+import torch
 
-from primus.backends.vision.worldmirror.training.utils.image import ToTensor, ImageAugmentation
-from primus.backends.vision.worldmirror.training.utils.geometry import depthmap_to_absolute_camera_coordinates
 import primus.backends.vision.worldmirror.src.utils.cropping as cropping
+from primus.backends.vision.worldmirror.training.data.base_dataset import BaseDataset
+from primus.backends.vision.worldmirror.training.data.sampler.novelview_sampler import (
+    ViewSamplingStrategy,
+)
+from primus.backends.vision.worldmirror.training.utils.geometry import (
+    depthmap_to_absolute_camera_coordinates,
+)
+from primus.backends.vision.worldmirror.training.utils.image import (
+    ImageAugmentation,
+    ToTensor,
+)
 
 
 class MultiViewDataset(BaseDataset):
@@ -70,7 +77,7 @@ class MultiViewDataset(BaseDataset):
         block_shuffle=None,
     ):
         """Generate sequence of view positions from a starting reference id with configurable sampling strategies.
-        
+
         Parameters:
             num_views: Total number of views required in output sequence
             id_ref: Starting reference identifier for sequence generation
@@ -81,7 +88,7 @@ class MultiViewDataset(BaseDataset):
             video_prob: Probability of generating temporal video-like sequences
             fix_interval_prob: Probability of using fixed uniform intervals
             block_shuffle: Size of blocks for shuffle operation, None for full shuffle
-            
+
         Returns:
             Tuple of (position_list, is_video_flag) where position_list contains indices
             into ids_all and is_video_flag indicates temporal ordering
@@ -103,10 +110,7 @@ class MultiViewDataset(BaseDataset):
                 assert ids_all[-num_views] == id_ref
                 return [pos_ref + i for i in range(num_views)], True
             max_interval = min(max_interval, 2 * remaining_sum // (num_views - 1))
-            intervals = [
-                rng.choice(range(min_interval, max_interval + 1))
-                for _ in range(num_views - 1)
-            ]
+            intervals = [rng.choice(range(min_interval, max_interval + 1)) for _ in range(num_views - 1)]
 
             if rng.random() < video_prob:
                 if rng.random() < fix_interval_prob:
@@ -124,26 +128,15 @@ class MultiViewDataset(BaseDataset):
             pos = list(itertools.accumulate([pos_ref] + intervals))
             pos = [p for p in pos if p < len(ids_all)]
             pos_candidates = [p for p in all_possible_pos if p not in pos]
-            pos = (
-                pos
-                + rng.choice(
-                    pos_candidates, num_views - len(pos), replace=False
-                ).tolist()
-            )
+            pos = pos + rng.choice(pos_candidates, num_views - len(pos), replace=False).tolist()
 
-            pos = (
-                sorted(pos)
-                if is_video
-                else self.shuffle_in_blocks(pos, rng, block_shuffle)
-            )
+            pos = sorted(pos) if is_video else self.shuffle_in_blocks(pos, rng, block_shuffle)
         else:
             uniq_num = remaining_sum
             new_pos_ref = rng.choice(np.arange(pos_ref + 1))
             new_remaining_sum = len(ids_all) - 1 - new_pos_ref
             new_max_interval = min(max_interval, new_remaining_sum // (uniq_num - 1))
-            new_intervals = [
-                rng.choice(range(1, new_max_interval + 1)) for _ in range(uniq_num - 1)
-            ]
+            new_intervals = [rng.choice(range(1, new_max_interval + 1)) for _ in range(uniq_num - 1)]
 
             revisit_random = rng.random()
             video_random = rng.random()
@@ -156,47 +149,42 @@ class MultiViewDataset(BaseDataset):
             is_video = False
             if revisit_random < 0.5 or video_prob == 1.0:
                 is_video = video_random < video_prob
-                pos = (
-                    self.shuffle_in_blocks(pos, rng, block_shuffle)
-                    if not is_video
-                    else pos
-                )
+                pos = self.shuffle_in_blocks(pos, rng, block_shuffle) if not is_video else pos
                 num_full_repeat = num_views // uniq_num
-                pos = (
-                    pos * num_full_repeat
-                    + pos[: num_views - len(pos) * num_full_repeat]
-                )
+                pos = pos * num_full_repeat + pos[: num_views - len(pos) * num_full_repeat]
             elif revisit_random < 0.9:
                 pos = rng.choice(pos, num_views, replace=True)
             else:
                 pos = sorted(rng.choice(pos, num_views, replace=True))
         assert len(pos) == num_views
         return pos, is_video
-    
+
     def apply_pointcloud_normalization(self, views, norm_mode="avg_dis"):
         """Apply normalization to 3D point clouds and camera parameters across multiple views.
-        
+
         This method normalizes spatial data by computing a scale factor from valid point distances,
         excluding invalid regions from the calculation. The normalization ensures consistent scale
         across different scenes and views.
-        
+
         Parameters:
             views: List of view dictionaries containing pts3d, valid_mask, depthmap, camera_poses
             norm_mode: Normalization strategy string formatted as 'stat_disttype' where stat is
                       the statistical measure (avg, median) and disttype is distance transform
                       (dis, log1p, warp-log1p)
-        
+
         Returns:
             Modified views list with normalized pts3d, depthmap, camera_poses and added norm_factor
         """
         pts_list = np.concatenate([views[i]["pts3d"] for i in range(len(views))], axis=0)
         valid_list = np.concatenate([views[i]["valid_mask"] for i in range(len(views))], axis=0)
         assert pts_list.ndim >= 3 and pts_list.shape[-1] == 3
-        
+
         norm_mode, dis_mode = norm_mode.split("_")
         all_pts = pts_list.reshape(-1, 3)
-        all_valid = valid_list.reshape(-1, )
-        all_pts[all_valid == 0] = float('nan')
+        all_valid = valid_list.reshape(
+            -1,
+        )
+        all_pts[all_valid == 0] = float("nan")
 
         valid_pts = all_pts
 
@@ -220,10 +208,10 @@ class MultiViewDataset(BaseDataset):
             norm_factor = np.nanmedian(dis, axis=-1)
         else:
             raise ValueError(f"Unsupported normalization mode: {norm_mode}")
-        
+
         bad_case = False
         if np.isnan(norm_factor):
-            norm_factor = 1.0 
+            norm_factor = 1.0
             bad_case = True
 
         norm_factor = np.nan_to_num(norm_factor, nan=1.0).clip(min=1e-8)
@@ -236,7 +224,7 @@ class MultiViewDataset(BaseDataset):
             views[i]["bad_case"] = bad_case
 
         return views
-    
+
     def generate_statistics(self):
         """Generate string summary of dataset statistics."""
         return f"{len(self)} groups of views"
@@ -259,13 +247,13 @@ class MultiViewDataset(BaseDataset):
 
     def __getitem__(self, idx):
         """Retrieve and process a batch of multi-view data with optional augmentation and normalization.
-        
+
         This method handles flexible indexing, random number generation setup, view sampling,
         image transformation, coordinate frame alignment, and scale normalization.
-        
+
         Parameters:
             idx: Either integer index or tuple of (index, aspect_ratio, view_counts, pixel_count)
-            
+
         Returns:
             List of processed view dictionaries with images, poses, depth, and metadata
         """
@@ -291,26 +279,30 @@ class MultiViewDataset(BaseDataset):
         views = self._fetch_views(idx, resolution, self._rng, nview)
 
         if self.seq_aug_crop:
-            delta_target_ratio = self._rng.random() * (1. / self.aug_crop - 1.)
+            delta_target_ratio = self._rng.random() * (1.0 / self.aug_crop - 1.0)
             self.delta_target_resolution = (np.array(resolution) * delta_target_ratio).astype("int")
 
         nvs_sample = views[0].get("nvs_sample", False)
         scale_norm = views[0].get("scale_norm", False)
         cam_align = views[0].get("cam_align", True)
-        width, height = views[0]['img'].size
+        width, height = views[0]["img"].size
 
         for v, view in enumerate(views):
             view["img"] = ToTensor(view["img"])
             if "depthmap" in view.keys() and "camera_intrs" in view.keys() and "camera_poses" in view.keys():
-                assert np.isfinite(view["depthmap"]).all(), f"NaN in depthmap for view {construct_view_identifier(view)}"
+                assert np.isfinite(
+                    view["depthmap"]
+                ).all(), f"NaN in depthmap for view {construct_view_identifier(view)}"
                 pts3d, valid_mask = depthmap_to_absolute_camera_coordinates(**view)
                 view["valid_mask"] = valid_mask & np.isfinite(pts3d).all(axis=-1)
 
         if nvs_sample:
             context_views, target_views = self.viewsampler.sample_views(views, nview_source)
             views = context_views + target_views
-        
-        first_view_camera_pose = views[0]["camera_poses"] if "camera_poses" in views[0] else np.eye(4, dtype=np.float32)
+
+        first_view_camera_pose = (
+            views[0]["camera_poses"] if "camera_poses" in views[0] else np.eye(4, dtype=np.float32)
+        )
         for v, view in enumerate(views):
             if cam_align and "camera_poses" in view:
                 view["camera_poses"] = np.linalg.inv(first_view_camera_pose) @ view["camera_poses"]
@@ -330,7 +322,7 @@ class MultiViewDataset(BaseDataset):
 
         if scale_norm:
             views = self.apply_pointcloud_normalization(views)
-        
+
         for view in views:
             view["rng"] = int.from_bytes(self._rng.bytes(4), "big")
 
@@ -338,7 +330,7 @@ class MultiViewDataset(BaseDataset):
 
     def _configure_resolution(self, resolution):
         """Parse and validate resolution specification, storing as width-height tuple.
-        
+
         Parameters:
             resolution: Either integer for square resolution or tuple of (width, height)
         """
@@ -349,23 +341,17 @@ class MultiViewDataset(BaseDataset):
             width = height = resolution
         else:
             width, height = resolution
-        assert isinstance(
-            width, int
-        ), f"Bad type for {width=} {type(width)=}, should be int"
-        assert isinstance(
-            height, int
-        ), f"Bad type for {height=} {type(height)=}, should be int"
+        assert isinstance(width, int), f"Bad type for {width=} {type(width)=}, should be int"
+        assert isinstance(height, int), f"Bad type for {height=} {type(height)=}, should be int"
         self._resolution = (width, height)
 
-    def _apply_crop_and_resize(
-        self, image, depthmap, intrinsics, resolution, rng=None, info=None
-    ):
+    def _apply_crop_and_resize(self, image, depthmap, intrinsics, resolution, rng=None, info=None):
         """Process image through center-crop and resize pipeline with optional augmentation.
-        
+
         This method performs multi-stage image processing: converts to PIL format, crops around
         principal point, applies optional random augmentation, rescales with high-quality
         interpolation, and performs final precision cropping.
-        
+
         Parameters:
             image: Input image as PIL Image or numpy array
             depthmap: Corresponding depth map aligned with image
@@ -373,7 +359,7 @@ class MultiViewDataset(BaseDataset):
             resolution: Target output resolution tuple
             rng: Random generator for augmentation randomness
             info: Debug information string for error messages
-            
+
         Returns:
             Tuple of (processed_image, processed_depthmap, adjusted_intrinsics)
         """
@@ -389,51 +375,39 @@ class MultiViewDataset(BaseDataset):
         l, t = cx - min_margin_x, cy - min_margin_y
         r, b = cx + min_margin_x, cy + min_margin_y
         crop_bbox = (l, t, r, b)
-        image, depthmap, intrinsics = cropping.crop_image_depthmap(
-            image, depthmap, intrinsics, crop_bbox
-        )
+        image, depthmap, intrinsics = cropping.crop_image_depthmap(image, depthmap, intrinsics, crop_bbox)
 
         W, H = image.size
         target_resolution = np.array(resolution)
         if self.aug_crop > 1:
             target_resolution += (
-                rng.integers(0, self.aug_crop)
-                if not self.seq_aug_crop
-                else self.delta_target_resolution
+                rng.integers(0, self.aug_crop) if not self.seq_aug_crop else self.delta_target_resolution
             )
         elif 0 < self.aug_crop < 1:
-            delta_target_ratio = rng.random() * (1. / self.aug_crop - 1.)
+            delta_target_ratio = rng.random() * (1.0 / self.aug_crop - 1.0)
             delta_target_resolution = (np.array(resolution) * delta_target_ratio).astype("int")
             target_resolution += (
-                delta_target_resolution
-                if not self.seq_aug_crop
-                else self.delta_target_resolution
+                delta_target_resolution if not self.seq_aug_crop else self.delta_target_resolution
             )
 
         image, depthmap, intrinsics = cropping.rescale_image_depthmap(
             image, depthmap, intrinsics, target_resolution
         )
 
-        intrinsics2 = cropping.camera_matrix_of_crop(
-            intrinsics, image.size, resolution, offset_factor=0.5
-        )
-        crop_bbox = cropping.bbox_from_intrinsics_in_out(
-            intrinsics, intrinsics2, resolution
-        )
-        image, depthmap, intrinsics2 = cropping.crop_image_depthmap(
-            image, depthmap, intrinsics, crop_bbox
-        )
+        intrinsics2 = cropping.camera_matrix_of_crop(intrinsics, image.size, resolution, offset_factor=0.5)
+        crop_bbox = cropping.bbox_from_intrinsics_in_out(intrinsics, intrinsics2, resolution)
+        image, depthmap, intrinsics2 = cropping.crop_image_depthmap(image, depthmap, intrinsics, crop_bbox)
 
         return image, depthmap, intrinsics2
-    
-    
+
+
 def validate_data_type(key, v):
     """Check if value has acceptable data type for dataset operations.
-    
+
     Parameters:
         key: Dictionary key name for context
         v: Value to validate
-        
+
     Returns:
         Tuple of (is_valid_bool, error_message_or_none)
     """
@@ -446,14 +420,15 @@ def validate_data_type(key, v):
 
 def construct_view_identifier(view, batch_index=None):
     """Build hierarchical identifier string from view metadata fields.
-    
+
     Parameters:
         view: View dictionary containing dataset, label, instance fields
         batch_index: Optional index for selecting from batched data
-        
+
     Returns:
         Formatted identifier string as 'dataset/label/instance'
     """
+
     def sel(x):
         return x[batch_index] if batch_index not in (None, slice(None)) else x
 
@@ -465,16 +440,16 @@ def construct_view_identifier(view, batch_index=None):
 
 def compute_adjusted_resolution(resolution, aspect_ratio, patch_size, npixels):
     """Calculate final resolution from aspect ratio and pixel count constraints.
-    
+
     When npixels is specified, computes resolution satisfying both pixel count and aspect ratio,
     then aligns to patch_size grid. Otherwise returns original resolution unchanged.
-    
+
     Parameters:
         resolution: Base resolution tuple (width, height)
         aspect_ratio: Target width to height ratio
         patch_size: Grid alignment size for dimension snapping
         npixels: Target total pixel count, or None to skip adjustment
-        
+
     Returns:
         Tuple of (adjusted_width, adjusted_height)
     """

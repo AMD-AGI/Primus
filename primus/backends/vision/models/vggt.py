@@ -30,8 +30,8 @@ class VGGTForTraining(VisionModelForTraining):
     def __init__(self, config: dict):
         super().__init__()
         self.config = config
-        from primus.backends.vision.attention import install_aiter_attention
         import primus.backends.vision.vggt_model.layers.attention as vggt_attention
+        from primus.backends.vision.attention import install_aiter_attention
 
         install_aiter_attention(vggt_attention)
         from primus.backends.vision.vggt_model.loss import MultitaskLoss
@@ -65,20 +65,24 @@ class VGGTForTraining(VisionModelForTraining):
 
         self.loss_fn = MultitaskLoss(
             camera={"weight": 5.0, "loss_type": "l1"} if enable_camera else None,
-            depth={
-                "weight": 1.0,
-                "gradient_loss_fn": "grad",
-                "valid_range": 0.98,
-            }
-            if enable_depth
-            else None,
-            point={
-                "weight": 1.0,
-                "gradient_loss_fn": "normal",
-                "valid_range": 0.98,
-            }
-            if enable_point
-            else None,
+            depth=(
+                {
+                    "weight": 1.0,
+                    "gradient_loss_fn": "grad",
+                    "valid_range": 0.98,
+                }
+                if enable_depth
+                else None
+            ),
+            point=(
+                {
+                    "weight": 1.0,
+                    "gradient_loss_fn": "normal",
+                    "valid_range": 0.98,
+                }
+                if enable_point
+                else None
+            ),
             track=None,
         )
         frozen = [str(name) for name in (config.get("frozen_modules") or []) if str(name).strip()]

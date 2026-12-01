@@ -3,14 +3,12 @@
 # Upstream: https://github.com/facebookresearch/vggt/tree/a288dd0
 
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from functools import partial
-from typing import Callable
 import collections
-from torch import Tensor
+from functools import partial
 from itertools import repeat
+from typing import Callable
+
+import torch.nn as nn
 
 
 # From PyTorch internals
@@ -79,7 +77,9 @@ class ResidualBlock(nn.Module):
         if stride == 1:
             self.downsample = None
         else:
-            self.downsample = nn.Sequential(nn.Conv2d(in_planes, planes, kernel_size=1, stride=stride), self.norm3)
+            self.downsample = nn.Sequential(
+                nn.Conv2d(in_planes, planes, kernel_size=1, stride=stride), self.norm3
+            )
 
     def forward(self, x):
         y = x

@@ -2,20 +2,34 @@
 # Paper: https://arxiv.org/abs/2503.11651
 # Upstream: https://github.com/facebookresearch/vggt/tree/a288dd0
 
+import logging
 import os
 
 import cv2
 import numpy as np
 import torch
 
-import logging
+from primus.backends.vision.vggt_model.utils.geometry import (
+    cam_from_img,
+    project_world_points_to_cam,
+)
 
-from primus.backends.vision.vggt_model.utils.geometry import *
 
-
-
-def build_tracks_by_depth(extrinsics, intrinsics, world_points, depths, point_masks, images, pos_rel_thres=0.05, neg_epipolar_thres=16, 
-                          boundary_thres=4, target_track_num=512, neg_ratio = 0.0, neg_sample_size_ratio = 0.5, seq_name=None):
+def build_tracks_by_depth(
+    extrinsics,
+    intrinsics,
+    world_points,
+    depths,
+    point_masks,
+    images,
+    pos_rel_thres=0.05,
+    neg_epipolar_thres=16,
+    boundary_thres=4,
+    target_track_num=512,
+    neg_ratio=0.0,
+    neg_sample_size_ratio=0.5,
+    seq_name=None,
+):
     """
     Args:
         extrinsics: (N, 3, 4)
@@ -36,29 +50,33 @@ def build_tracks_by_depth(extrinsics, intrinsics, world_points, depths, point_ma
         final_pos_masks: (P) bool, indicate if a mask is positive or negative
     """
     # Wait, should we do this before resizing the image?
-    
+
     B, H, W, _ = world_points.shape
 
     # We use the first frame as the query frame, so [0]
     query_world_points = world_points[0]
     query_point_masks = point_masks[0]
 
-
     if (query_point_masks).sum() > 0:
         # at least one point
         valid_query_points = query_world_points[query_point_masks]
-        
+
         # image_points: BxPx2
         # cam_points: Bx3xP (yes 3xP instead of Px3). Probably we can change it in the future
         image_points, cam_points = project_world_points_to_cam(valid_query_points, extrinsics, intrinsics)
-        
+
         # proj_depths: BxP
         proj_depths = cam_points[:, -1]
 
         # floor to get the left top corner
         uv_int = image_points.floor().long().clone()
-        
-        uv_inside_flag = (uv_int[..., 0] >= boundary_thres) & (uv_int[..., 0] < (W - boundary_thres)) & (uv_int[..., 1] >= boundary_thres) & (uv_int[..., 1] < (H - boundary_thres))
+
+        uv_inside_flag = (
+            (uv_int[..., 0] >= boundary_thres)
+            & (uv_int[..., 0] < (W - boundary_thres))
+            & (uv_int[..., 1] >= boundary_thres)
+            & (uv_int[..., 1] < (H - boundary_thres))
+        )
         uv_int[~uv_inside_flag] = 0
         batch_indices = torch.arange(B).view(B, 1).expand(-1, uv_int.shape[1])
 
@@ -66,11 +84,13 @@ def build_tracks_by_depth(extrinsics, intrinsics, world_points, depths, point_ma
         # since we interpolate depths by nearest,
         # so assume the left top corner is (x, y)
         # we want to check for (x,y), (x+1,y), (x,y+1), (x+1,y+1)
-        
+
         depth_inside_flag = None
-        for shift in [(0,0), (1,0), (0,1), (1,1)]:
+        for shift in [(0, 0), (1, 0), (0, 1), (1, 1)]:
             cur_uv_int = uv_int + torch.tensor(shift)
-            cur_depth_inside_flag = get_depth_inside_flag(depths, batch_indices, cur_uv_int, proj_depths, pos_rel_thres)
+            cur_depth_inside_flag = get_depth_inside_flag(
+                depths, batch_indices, cur_uv_int, proj_depths, pos_rel_thres
+            )
             if depth_inside_flag is None:
                 depth_inside_flag = cur_depth_inside_flag
             else:
@@ -84,16 +104,15 @@ def build_tracks_by_depth(extrinsics, intrinsics, world_points, depths, point_ma
         positive_tracks = torch.zeros(B, target_track_num, 2, device=world_points.device, dtype=torch.float32)
         positive_vis_masks = torch.zeros(B, target_track_num, device=world_points.device, dtype=torch.bool)
 
-    
-    sampled_neg_track_num = target_track_num * 4 # we sample more negative tracks to ensure the quality
-    
-    perb_range = [int(W*neg_sample_size_ratio), int(H*neg_sample_size_ratio)]
-    
+    sampled_neg_track_num = target_track_num * 4  # we sample more negative tracks to ensure the quality
+
+    perb_range = [int(W * neg_sample_size_ratio), int(H * neg_sample_size_ratio)]
+
     # sample negative query points
     us = torch.randint(low=0, high=W, size=(1, sampled_neg_track_num), device=world_points.device)
     vs = torch.randint(low=0, high=H, size=(1, sampled_neg_track_num), device=world_points.device)
     neg_query_uvs = torch.stack([us, vs], dim=-1)
-    
+
     # construct negative tracks
     delta_us = torch.rand(size=(B, sampled_neg_track_num), device=world_points.device) * perb_range[0]
     delta_vs = torch.rand(size=(B, sampled_neg_track_num), device=world_points.device) * perb_range[1]
@@ -103,24 +122,27 @@ def build_tracks_by_depth(extrinsics, intrinsics, world_points, depths, point_ma
 
     # Do epipolar check here
     negative_sampson_distances = track_epipolar_check(negative_tracks, extrinsics, intrinsics)
-    negative_epipolar_check = (negative_sampson_distances > neg_epipolar_thres).all(dim=0)   # we set the threshold to 5 px
+    negative_epipolar_check = (negative_sampson_distances > neg_epipolar_thres).all(
+        dim=0
+    )  # we set the threshold to 5 px
     # Filter out those satifsfying epipolar check
     negative_tracks = negative_tracks[:, negative_epipolar_check]
-        
+
     # Prepare for output
     final_tracks = torch.zeros(B, target_track_num, 2, device=world_points.device, dtype=torch.float32)
     final_vis_masks = torch.zeros(B, target_track_num, device=world_points.device, dtype=torch.bool)
     final_pos_masks = torch.zeros(target_track_num, device=world_points.device, dtype=torch.bool)
-    
+
     target_pos_track_num = target_track_num - int(target_track_num * neg_ratio)
     sampled_pos_track_num = 0
 
-    sampled_positive_tracks, sampled_positive_vis_masks = sample_positive_tracks(positive_tracks, positive_vis_masks, target_pos_track_num)
+    sampled_positive_tracks, sampled_positive_vis_masks = sample_positive_tracks(
+        positive_tracks, positive_vis_masks, target_pos_track_num
+    )
     sampled_pos_track_num = sampled_positive_tracks.shape[1]
     final_tracks[:, :sampled_pos_track_num] = sampled_positive_tracks
     final_vis_masks[:, :sampled_pos_track_num] = sampled_positive_vis_masks
     final_pos_masks[:sampled_pos_track_num] = True
-
 
     target_neg_track_num = target_track_num - sampled_pos_track_num
 
@@ -129,84 +151,83 @@ def build_tracks_by_depth(extrinsics, intrinsics, world_points, depths, point_ma
     rand_indices = torch.randperm(negative_tracks.shape[1], device=negative_tracks.device)
     sampled_neg_tracks = negative_tracks[:, rand_indices[:target_neg_track_num]]
     sampled_neg_track_num = sampled_neg_tracks.shape[1]
-    final_tracks[:, sampled_pos_track_num:sampled_pos_track_num+sampled_neg_track_num] = sampled_neg_tracks
-    
-    if sampled_pos_track_num+sampled_neg_track_num!=target_track_num:
-        logging.warning(f"sampled_pos_track_num+sampled_neg_track_num!=target_track_num: {sampled_pos_track_num+sampled_neg_track_num} != {target_track_num}")
+    final_tracks[:, sampled_pos_track_num : sampled_pos_track_num + sampled_neg_track_num] = (
+        sampled_neg_tracks
+    )
+
+    if sampled_pos_track_num + sampled_neg_track_num != target_track_num:
+        logging.warning(
+            f"sampled_pos_track_num+sampled_neg_track_num!=target_track_num: {sampled_pos_track_num+sampled_neg_track_num} != {target_track_num}"
+        )
     # Do not need to set final_vis_masks and final_pos_masks, because they are all False
     # Do not need to check the shape of final_tracks, as it is zeroed out
-    
-        
+
     # NOTE: We need to do some visual checks
 
-    
     return final_tracks, final_vis_masks, final_pos_masks
-
 
 
 def get_depth_inside_flag(depths, batch_indices, uv_int, proj_depths, rel_thres):
     sampled_depths = depths[batch_indices, uv_int[..., 1], uv_int[..., 0]]
     depth_diff = (proj_depths - sampled_depths).abs()
-    depth_inside_flag = torch.logical_and(depth_diff < (proj_depths * rel_thres), depth_diff < (sampled_depths * rel_thres))
+    depth_inside_flag = torch.logical_and(
+        depth_diff < (proj_depths * rel_thres), depth_diff < (sampled_depths * rel_thres)
+    )
     return depth_inside_flag
 
 
-
-
-
-
-
-def sample_positive_tracks(tracks, tracks_mask, track_num, half_top = True, seq_name=None):
+def sample_positive_tracks(tracks, tracks_mask, track_num, half_top=True, seq_name=None):
     # tracks: (B, T, 2)
     # tracks_mask: (B, T)
     # track_num: int
     # half_top: bool
 
     # if the query frame is not valid, then the track is not valid
-    tracks_mask[:, tracks_mask[0]==False] = False
-    
+    tracks_mask[:, tracks_mask[0] == False] = False
+
     track_frame_num = tracks_mask.sum(dim=0)
-    tracks_mask[:, track_frame_num<=1] = False
+    tracks_mask[:, track_frame_num <= 1] = False
     track_frame_num = tracks_mask.sum(dim=0)
-    
+
     _, track_num_sort_idx = track_frame_num.sort(descending=True)
-    
+
     if half_top:
-        if len(track_num_sort_idx)//2 > track_num:
+        if len(track_num_sort_idx) // 2 > track_num:
             # drop those tracks with too small number of valid frames
             # track_num_sort_idx = track_num_sort_idx[:track_num]
-            track_num_sort_idx = track_num_sort_idx[:len(track_num_sort_idx)//2]
+            track_num_sort_idx = track_num_sort_idx[: len(track_num_sort_idx) // 2]
 
     pick_idx = torch.randperm(len(track_num_sort_idx))[:track_num]
     track_num_sort_idx = track_num_sort_idx[pick_idx]
-    
+
     tracks = tracks[:, track_num_sort_idx].clone()
     tracks_mask = tracks_mask[:, track_num_sort_idx].clone()
-    
-    
-    tracks_mask = tracks_mask.bool()    # ensure the type is bool
+
+    tracks_mask = tracks_mask.bool()  # ensure the type is bool
     return tracks, tracks_mask
-    
-    
-    
 
 
 #  Only for Debugging and Visualization
 
-def track_epipolar_check(tracks, extrinsics, intrinsics, use_essential_mat = False):
+
+def track_epipolar_check(tracks, extrinsics, intrinsics, use_essential_mat=False):
     from kornia.geometry.epipolar import sampson_epipolar_distance
 
     B, T, _ = tracks.shape
-    essential_mats = get_essential_matrix(extrinsics[0:1].expand(B-1, -1, -1), extrinsics[1:])
+    essential_mats = get_essential_matrix(extrinsics[0:1].expand(B - 1, -1, -1), extrinsics[1:])
 
     if use_essential_mat:
         tracks_normalized = cam_from_img(tracks, intrinsics)
-        sampson_distances = sampson_epipolar_distance(tracks_normalized[0:1].expand(B-1, -1, -1), tracks_normalized[1:], essential_mats)
+        sampson_distances = sampson_epipolar_distance(
+            tracks_normalized[0:1].expand(B - 1, -1, -1), tracks_normalized[1:], essential_mats
+        )
     else:
-        K1 = intrinsics[0:1].expand(B-1, -1, -1)
-        K2 = intrinsics[1:].expand(B-1, -1, -1)
+        K1 = intrinsics[0:1].expand(B - 1, -1, -1)
+        K2 = intrinsics[1:].expand(B - 1, -1, -1)
         fundamental_mats = K2.inverse().permute(0, 2, 1).matmul(essential_mats).matmul(K1.inverse())
-        sampson_distances = sampson_epipolar_distance(tracks[0:1].expand(B-1, -1, -1), tracks[1:], fundamental_mats)
+        sampson_distances = sampson_epipolar_distance(
+            tracks[0:1].expand(B - 1, -1, -1), tracks[1:], fundamental_mats
+        )
 
     return sampson_distances
 
@@ -216,14 +237,13 @@ def get_essential_matrix(extrinsic1, extrinsic2):
     t1 = extrinsic1[:, :3, 3]
     R2 = extrinsic2[:, :3, :3]
     t2 = extrinsic2[:, :3, 3]
-    
+
     R12 = R2.matmul(R1.permute(0, 2, 1))
     t12 = t2 - R12.matmul(t1[..., None])[..., 0]
     E_R = R12
     E_t = -E_R.permute(0, 2, 1).matmul(t12[..., None])[..., 0]
     E = E_R.matmul(hat(E_t))
     return E
-
 
 
 def hat(v: torch.Tensor) -> torch.Tensor:
@@ -251,7 +271,6 @@ def hat(v: torch.Tensor) -> torch.Tensor:
     return h
 
 
-
 def color_from_xy(x, y, W, H, cmap_name="hsv"):
     """
     Map (x, y) -> color in (R, G, B).
@@ -277,11 +296,7 @@ def color_from_xy(x, y, W, H, cmap_name="hsv"):
 
 
 def get_track_colors_by_position(
-    tracks_b, 
-    vis_mask_b=None,
-    image_width=None,
-    image_height=None,
-    cmap_name="hsv"
+    tracks_b, vis_mask_b=None, image_width=None, image_height=None, cmap_name="hsv"
 ):
     """
     Given all tracks in one sample (b), compute a (N,3) array of RGB color values
@@ -317,27 +332,22 @@ def get_track_colors_by_position(
         x, y = tracks_b[first_s, i].tolist()
 
         # map (x,y) -> (R,G,B) in [0,1]
-        r, g, b = color_from_xy(
-            x, y, 
-            W=image_width, 
-            H=image_height, 
-            cmap_name=cmap_name
-        )
+        r, g, b = color_from_xy(x, y, W=image_width, H=image_height, cmap_name=cmap_name)
         # scale to [0,255]
-        r, g, b = int(r*255), int(g*255), int(b*255)
+        r, g, b = int(r * 255), int(g * 255), int(b * 255)
         track_colors[i] = (r, g, b)
 
     return track_colors
 
 
 def visualize_tracks_on_images(
-    images, 
-    tracks, 
-    track_vis_mask=None, 
+    images,
+    tracks,
+    track_vis_mask=None,
     out_dir="track_visuals_concat_by_xy",
-    image_format="CHW",   # "CHW" or "HWC"
+    image_format="CHW",  # "CHW" or "HWC"
     normalize_mode="[0,1]",
-    cmap_name="hsv"       # e.g. "hsv", "rainbow", "jet"
+    cmap_name="hsv",  # e.g. "hsv", "rainbow", "jet"
 ):
     """
     Visualizes all frames for each sample (b) in ONE horizontal row, saving
@@ -358,7 +368,8 @@ def visualize_tracks_on_images(
         None (saves images in out_dir).
     """
     import matplotlib
-    matplotlib.use('Agg')  # for non-interactive (optional)
+
+    matplotlib.use("Agg")  # for non-interactive (optional)
 
     os.makedirs(out_dir, exist_ok=True)
 
@@ -383,11 +394,11 @@ def visualize_tracks_on_images(
         # Pre-compute the color for each track i based on first visible position
         # in sample b:
         track_colors_rgb = get_track_colors_by_position(
-            tracks[b],                   # shape (S, N, 2)
+            tracks[b],  # shape (S, N, 2)
             vis_mask_b=track_vis_mask[b] if track_vis_mask is not None else None,
             image_width=W,
             image_height=H,
-            cmap_name=cmap_name
+            cmap_name=cmap_name,
         )
         # We'll accumulate each frame’s drawn image in a list
         frame_images = []
@@ -395,7 +406,7 @@ def visualize_tracks_on_images(
         for s in range(S):
             # shape => either (3, H, W) or (H, W, 3)
             img = images[b, s]
-            
+
             # Convert to (H, W, 3)
             if image_format == "CHW":
                 img = img.permute(1, 2, 0)  # (H, W, 3)
@@ -414,10 +425,10 @@ def visualize_tracks_on_images(
             # Convert to uint8
             img = img.astype(np.uint8)
 
-            # For drawing in OpenCV, the image is assumed BGR, 
+            # For drawing in OpenCV, the image is assumed BGR,
             # but *currently* it's in (R,G,B) if your original is truly RGB.
-            # We'll do the color conversion AFTER drawing so that we can call 
-            # cv2.circle(...) with BGR color. 
+            # We'll do the color conversion AFTER drawing so that we can call
+            # cv2.circle(...) with BGR color.
             # That means we need to swap the channels now to get BGR for drawing.
             # If your images are actually BGR, you may skip or adapt.
             img_bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
@@ -436,7 +447,7 @@ def visualize_tracks_on_images(
 
                 # track_colors_rgb[i] is (R,G,B). For OpenCV circle, we need BGR
                 R, G, B = track_colors_rgb[i]
-                color_bgr = (int(B), int(G), int(R))  
+                color_bgr = (int(B), int(G), int(R))
                 cv2.circle(img_bgr, pt, radius=3, color=color_bgr, thickness=-1)
 
             # Convert back to RGB for consistent final saving:

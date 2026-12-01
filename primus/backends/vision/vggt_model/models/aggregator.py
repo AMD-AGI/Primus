@@ -3,16 +3,24 @@
 # Upstream: https://github.com/facebookresearch/vggt/tree/a288dd0
 
 import logging
+from typing import List, Optional, Tuple
+
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
-from typing import Optional, Tuple, Union, List, Dict, Any
 
 from primus.backends.vision.vggt_model.layers import PatchEmbed
 from primus.backends.vision.vggt_model.layers.block import Block
-from primus.backends.vision.vggt_model.layers.rope import RotaryPositionEmbedding2D, PositionGetter
-from primus.backends.vision.vggt_model.layers.vision_transformer import vit_small, vit_base, vit_large, vit_giant2
+from primus.backends.vision.vggt_model.layers.rope import (
+    PositionGetter,
+    RotaryPositionEmbedding2D,
+)
+from primus.backends.vision.vggt_model.layers.vision_transformer import (
+    vit_base,
+    vit_giant2,
+    vit_large,
+    vit_small,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +78,9 @@ class Aggregator(nn.Module):
     ):
         super().__init__()
 
-        self.__build_patch_embed__(patch_embed, img_size, patch_size, num_register_tokens, embed_dim=embed_dim)
+        self.__build_patch_embed__(
+            patch_embed, img_size, patch_size, num_register_tokens, embed_dim=embed_dim
+        )
 
         # Initialize rotary position embedding if frequency > 0
         self.rope = RotaryPositionEmbedding2D(frequency=rope_freq) if rope_freq > 0 else None
@@ -139,7 +149,7 @@ class Aggregator(nn.Module):
         for name, value in (("_resnet_mean", _RESNET_MEAN), ("_resnet_std", _RESNET_STD)):
             self.register_buffer(name, torch.FloatTensor(value).view(1, 1, 3, 1, 1), persistent=False)
 
-        self.use_reentrant = False # hardcoded to False
+        self.use_reentrant = False  # hardcoded to False
 
     def __build_patch_embed__(
         self,
@@ -159,7 +169,9 @@ class Aggregator(nn.Module):
         """
 
         if "conv" in patch_embed:
-            self.patch_embed = PatchEmbed(img_size=img_size, patch_size=patch_size, in_chans=3, embed_dim=embed_dim)
+            self.patch_embed = PatchEmbed(
+                img_size=img_size, patch_size=patch_size, in_chans=3, embed_dim=embed_dim
+            )
         else:
             vit_models = {
                 "dinov2_vitl14_reg": vit_large,
@@ -220,7 +232,9 @@ class Aggregator(nn.Module):
 
         pos = None
         if self.rope is not None:
-            pos = self.position_getter(B * S, H // self.patch_size, W // self.patch_size, device=images.device)
+            pos = self.position_getter(
+                B * S, H // self.patch_size, W // self.patch_size, device=images.device
+            )
 
         if self.patch_start_idx > 0:
             # do not use position embedding for special tokens (camera and register tokens)
@@ -278,7 +292,9 @@ class Aggregator(nn.Module):
         # by default, self.aa_block_size=1, which processes one block at a time
         for _ in range(self.aa_block_size):
             if self.training:
-                tokens = checkpoint(self.frame_blocks[frame_idx], tokens, pos, use_reentrant=self.use_reentrant)
+                tokens = checkpoint(
+                    self.frame_blocks[frame_idx], tokens, pos, use_reentrant=self.use_reentrant
+                )
             else:
                 tokens = self.frame_blocks[frame_idx](tokens, pos=pos)
             frame_idx += 1
@@ -301,7 +317,9 @@ class Aggregator(nn.Module):
         # by default, self.aa_block_size=1, which processes one block at a time
         for _ in range(self.aa_block_size):
             if self.training:
-                tokens = checkpoint(self.global_blocks[global_idx], tokens, pos, use_reentrant=self.use_reentrant)
+                tokens = checkpoint(
+                    self.global_blocks[global_idx], tokens, pos, use_reentrant=self.use_reentrant
+                )
             else:
                 tokens = self.global_blocks[global_idx](tokens, pos=pos)
             global_idx += 1

@@ -91,9 +91,7 @@ def _stage_gsplat_source(source: Path) -> Path:
 def _fetch_gsplat_source() -> Path:
     """Clone gsplat v1.5.3 and return a copy that is not a git checkout."""
     checkout = Path(tempfile.mkdtemp(prefix="gsplat-src-"))
-    subprocess.check_call(
-        ["git", "clone", "--filter=blob:none", "--no-checkout", _GSPLAT_URL, str(checkout)]
-    )
+    subprocess.check_call(["git", "clone", "--filter=blob:none", "--no-checkout", _GSPLAT_URL, str(checkout)])
     subprocess.check_call(["git", "fetch", "--depth", "1", "origin", _GSPLAT_COMMIT], cwd=checkout)
     subprocess.check_call(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=checkout)
     staged = _stage_gsplat_source(checkout)

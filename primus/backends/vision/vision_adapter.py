@@ -50,7 +50,9 @@ class VisionAdapter(BackendAdapter):
 
     def load_trainer_class(self, stage: str = "pretrain", trainer_class: str | None = None):
         if stage in ("pretrain", "posttrain", "sft"):
-            from primus.backends.vision.vision_pretrain_trainer import VisionPretrainTrainer
+            from primus.backends.vision.vision_pretrain_trainer import (
+                VisionPretrainTrainer,
+            )
 
             return VisionPretrainTrainer
         raise ValueError(f"Invalid stage for Vision backend: {stage}")

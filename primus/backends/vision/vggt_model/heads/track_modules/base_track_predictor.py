@@ -4,12 +4,11 @@
 
 import torch
 import torch.nn as nn
-from einops import rearrange, repeat
+from einops import rearrange
 
-
-from .blocks import EfficientUpdateFormer, CorrBlock
-from .utils import sample_features4d, get_2d_embedding, get_2d_sincos_pos_embed
+from .blocks import CorrBlock, EfficientUpdateFormer
 from .modules import Mlp
+from .utils import get_2d_embedding, get_2d_sincos_pos_embed, sample_features4d
 
 
 class BaseTrackerPredictor(nn.Module):
@@ -28,7 +27,7 @@ class BaseTrackerPredictor(nn.Module):
         super(BaseTrackerPredictor, self).__init__()
         """
         The base template to create a track predictor
-        
+
         Modified from https://github.com/facebookresearch/co-tracker/
         and https://github.com/facebookresearch/vggsfm
         """
@@ -144,7 +143,9 @@ class BaseTrackerPredictor(nn.Module):
 
             # 2D positional embed
             # TODO: this can be much simplified
-            pos_embed = get_2d_sincos_pos_embed(self.transformer_dim, grid_size=(HH, WW)).to(query_points.device)
+            pos_embed = get_2d_sincos_pos_embed(self.transformer_dim, grid_size=(HH, WW)).to(
+                query_points.device
+            )
             sampled_pos_emb = sample_features4d(pos_embed.expand(B, -1, -1, -1), coords[:, 0])
 
             sampled_pos_emb = rearrange(sampled_pos_emb, "b n c -> (b n) c").unsqueeze(1)
