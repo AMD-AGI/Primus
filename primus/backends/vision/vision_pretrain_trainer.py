@@ -67,7 +67,7 @@ class VisionPretrainTrainer(BaseTrainer):
 
     def setup(self):
         trainer_args = _as_dict(self.backend_args.trainer).get("args", {})
-        backend = str(trainer_args.get("attention_backend") or "sdpa").strip().lower()
+        backend = str(trainer_args.get("attention_backend") or "aiter").strip().lower()
         if backend in {"flash_attn_aiter", "aiter"}:
             backend = "aiter"
         os.environ["VISION_ATTN_BACKEND"] = backend

@@ -72,7 +72,7 @@ def _aiter_attention(q, k, v):
 
 def install_aiter_attention(attention_module) -> None:
     """Patch ``attention_module.F.scaled_dot_product_attention`` when aiter is requested."""
-    backend = os.environ.get("VISION_ATTN_BACKEND", "sdpa").strip().lower()
+    backend = os.environ.get("VISION_ATTN_BACKEND", "aiter").strip().lower()
     if backend != "aiter":
         return
     if getattr(attention_module, "_primus_vision_aiter", False):
