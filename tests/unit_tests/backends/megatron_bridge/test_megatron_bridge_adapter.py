@@ -274,13 +274,21 @@ def fake_nvrx(tmp_path, monkeypatch):
     for key in _nvrx_keys():
         monkeypatch.delitem(sys.modules, key)
 
-    def _make(with_inprocess: bool) -> None:
+    def _make(inprocess: str | None = None) -> None:
+        """inprocess: None (removed), "ok", "broken" (raises on import) or "leftover" (no __init__.py)."""
         pkg = tmp_path / "nvidia_resiliency_ext"
         pkg.mkdir()
         (pkg / "__init__.py").write_text("")
-        if with_inprocess:
+        if inprocess is not None:
             (pkg / "inprocess").mkdir()
-            (pkg / "inprocess" / "__init__.py").write_text("class CallWrapper:\n    pass\n")
+            init = {
+                "ok": "class CallWrapper:\n    pass\n",
+                "broken": "raise ImportError('real inprocess import error')\n",
+            }.get(inprocess)
+            if init is not None:
+                (pkg / "inprocess" / "__init__.py").write_text(init)
+            else:
+                (pkg / "inprocess" / "__pycache__").mkdir()
         monkeypatch.syspath_prepend(str(tmp_path))
         importlib.invalidate_caches()
 
@@ -293,7 +301,7 @@ def fake_nvrx(tmp_path, monkeypatch):
 def test_install_nvrx_inprocess_stub_when_inprocess_removed(adapter, fake_nvrx):
     from typing import Optional
 
-    fake_nvrx(with_inprocess=False)
+    fake_nvrx()
 
     assert adapter._install_nvrx_inprocess_stub() is True
     stub = sys.modules["nvidia_resiliency_ext.inprocess"]
@@ -316,12 +324,17 @@ def test_install_nvrx_inprocess_stub_when_inprocess_removed(adapter, fake_nvrx):
     with pytest.raises(AttributeError):
         stub.__some_missing_dunder__
 
+    # find_spec() on the stub returns its spec instead of raising ValueError
+    import importlib.util
+
+    assert importlib.util.find_spec("nvidia_resiliency_ext.inprocess") is not None
+
     # second call: already in sys.modules -> no-op
     assert adapter._install_nvrx_inprocess_stub() is False
 
 
 def test_install_nvrx_inprocess_stub_noop_when_inprocess_present(adapter, fake_nvrx):
-    fake_nvrx(with_inprocess=True)
+    fake_nvrx("ok")
 
     assert adapter._install_nvrx_inprocess_stub() is False
     # left alone, and not imported eagerly
@@ -329,6 +342,26 @@ def test_install_nvrx_inprocess_stub_noop_when_inprocess_present(adapter, fake_n
     from nvidia_resiliency_ext.inprocess import CallWrapper
 
     assert CallWrapper is not adapter._NvrxCallWrapperSentinel
+
+
+def test_install_nvrx_inprocess_stub_does_not_mask_broken_inprocess(adapter, fake_nvrx):
+    fake_nvrx("broken")
+
+    assert adapter._install_nvrx_inprocess_stub() is False
+    # the real import error surfaces instead of the 0.7.1 removal message
+    with pytest.raises(ImportError, match="real inprocess import error"):
+        import nvidia_resiliency_ext.inprocess  # noqa: F401
+
+
+def test_install_nvrx_inprocess_stub_when_only_leftover_dir(adapter, fake_nvrx):
+    # an inprocess/ dir with no __init__.py (stale __pycache__) is a namespace
+    # package to find_spec(), but CallWrapper isn't there: treat it as removed
+    fake_nvrx("leftover")
+
+    assert adapter._install_nvrx_inprocess_stub() is True
+    from nvidia_resiliency_ext.inprocess import CallWrapper
+
+    assert CallWrapper is adapter._NvrxCallWrapperSentinel
 
 
 def test_install_nvrx_inprocess_stub_noop_when_package_missing(adapter, fake_nvrx, monkeypatch):

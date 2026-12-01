@@ -418,26 +418,18 @@ def _install_bridge_optional_stubs() -> list[str]:
     return stubbed
 
 
-# nvidia-resiliency-ext 0.7.1 removed in-process restart, including the whole
-# ``nvidia_resiliency_ext.inprocess`` package (NVIDIA/nvidia-resiliency-ext#453);
-# NVIDIA's replacement is InJob restart through ``ft_launcher``. Megatron-Bridge
-# still imports ``CallWrapper`` from it at the top of
-# ``megatron/bridge/training/pretrain.py``, where it is only a type annotation,
-# so every Bridge pretrain / SFT run fails at import time on
-# nvidia-resiliency-ext >= 0.7.1 even though in-process restart is disabled by
-# default. Bridge's real in-process restart code
-# (``megatron.bridge.training.inprocess_restart``) is imported lazily, only when
-# ``inprocess_restart.enabled`` is set.
+# nvidia-resiliency-ext 0.7.1 removed in-process restart, including the
+# ``nvidia_resiliency_ext.inprocess`` package (NVIDIA/nvidia-resiliency-ext#453;
+# the replacement is InJob restart through ``ft_launcher``). Megatron-Bridge still
+# imports ``CallWrapper`` from it at the top of ``training/pretrain.py``, only as a
+# type annotation, so every Bridge pretrain / SFT run fails at import time on
+# >= 0.7.1 even though in-process restart is off by default.
 #
-# The stub is installed only when nvidia-resiliency-ext is present but has no
-# ``inprocess`` subpackage, so it is a no-op on <= 0.7.0. It exposes a
-# ``CallWrapper`` sentinel (valid in annotations, raises if instantiated);
-# any other attribute raises an AttributeError that explains the removal, so
-# enabling in-process restart fails loudly instead of half-working. Unlike the
-# permissive stubs above (a sentinel for every name), this stub is strict:
-# Bridge's restart code chains attributes (``inprocess.abort.Abort``), which a
-# per-name sentinel would turn into an unclear "type object has no attribute"
-# error.
+# Unlike the permissive stubs above, this one is strict: it exposes only a
+# ``CallWrapper`` sentinel and any other attribute raises an AttributeError that
+# explains the removal. Bridge's restart code chains attributes
+# (``inprocess.abort.Abort``), which a per-name sentinel would turn into an
+# unclear "type object has no attribute" error.
 #
 # Remove once the vendored Megatron-Bridge no longer imports
 # ``nvidia_resiliency_ext.inprocess`` at module level.
@@ -474,7 +466,9 @@ class _NvrxInprocessStub(ModuleType):
         self.__file__ = os.devnull
         self.__path__: list[str] = []
         self.__loader__ = None
-        self.__spec__ = None
+        # A real spec (not None) so importlib.util.find_spec() on the stub
+        # returns it instead of raising ValueError.
+        self.__spec__ = importlib.util.spec_from_loader(name, None, is_package=True)
         self.__package__ = name
         self.__all__ = ["CallWrapper"]
         self.CallWrapper = _NvrxCallWrapperSentinel
@@ -491,12 +485,14 @@ def _install_nvrx_inprocess_stub() -> bool:
     """Stub ``nvidia_resiliency_ext.inprocess`` if nvidia-resiliency-ext >= 0.7.1 removed it.
 
     Acts only when the top-level ``nvidia_resiliency_ext`` package imports and
-    has no ``inprocess`` subpackage. When ``inprocess`` exists it is left alone
-    (and not imported here), so a broken install still surfaces its real error.
-    That is why detection uses ``find_spec`` instead of the trial import the
-    stubs above use: a trial import can't tell "removed" from "present but
-    failing to import", and stubbing the latter would blame the 0.7.1 removal
-    for an unrelated error.
+    has no ``inprocess`` subpackage. A leftover ``inprocess/`` directory without
+    ``__init__.py`` (e.g. stale ``__pycache__`` after an in-place upgrade from
+    0.7.0) resolves as a namespace package and also counts as missing. When a
+    real ``inprocess`` exists it is left alone (and not imported here), so a
+    broken install still surfaces its real error. That is why detection uses
+    ``find_spec`` instead of the trial import the stubs above use: a trial
+    import can't tell "removed" from "present but failing to import", and
+    stubbing the latter would blame the 0.7.1 removal for an unrelated error.
     When nvidia-resiliency-ext is not installed at all nothing is stubbed
     either; that stays a plain missing-dependency error.
 
@@ -510,9 +506,10 @@ def _install_nvrx_inprocess_stub() -> bool:
     try:
         parent = importlib.import_module(_NVRX_PACKAGE)
         spec = importlib.util.find_spec(_NVRX_INPROCESS_MODULE)
-    except (ImportError, ValueError):
+    except ImportError:
         return False
-    if spec is not None:
+    # origin is None for a namespace package, i.e. a directory with no __init__.py.
+    if spec is not None and spec.origin is not None:
         return False
 
     stub = _NvrxInprocessStub(_NVRX_INPROCESS_MODULE)
@@ -605,6 +602,11 @@ class MegatronBridgeAdapter(BackendAdapter):
         3. Megatron-Bridge/3rdparty/Megatron-LM/ for base Megatron functionality
         4. Install a modelopt stub if the real package is missing (so SFT
            can import bridge without ``nvidia-modelopt[torch]`` installed).
+        5. Install placeholders for transformers classes Bridge imports but
+           the installed transformers lacks.
+        6. Stub Bridge VLM/multimodal submodules whose deps are NV-only.
+        7. Stub ``nvidia_resiliency_ext.inprocess`` when nvidia-resiliency-ext
+           >= 0.7.1 removed it.
         """
         import os
 
