@@ -86,6 +86,7 @@ class UpcycleReport:
     pattern: str
     num_dense_layers: int
     copied: list[str] = field(default_factory=list)
+    global_left_initialized: list[str] = field(default_factory=list)
     attention_left_initialized: list[str] = field(default_factory=list)
     attention_shape_mismatch: list[str] = field(default_factory=list)
     mixer_layers_left_initialized: list[int] = field(default_factory=list)
@@ -97,6 +98,7 @@ class UpcycleReport:
             "num_dense_layers": self.num_dense_layers,
             "num_copied": len(self.copied),
             "copied": self.copied,
+            "global_left_initialized": self.global_left_initialized,
             "attention_left_initialized": self.attention_left_initialized,
             "attention_shape_mismatch": self.attention_shape_mismatch,
             "mixer_layers_left_initialized": self.mixer_layers_left_initialized,
@@ -497,6 +499,7 @@ def main(argv: Optional[Iterable[str]] = None) -> UpcycleReport:
     ckpt_path = save_upcycle_checkpoint(checkpoint, args.output_dir, report)
     print(f"pattern: {report.pattern}")
     print(f"copied {len(report.copied)} tensors")
+    print(f"embedding/output tensors left at hybrid init: {report.global_left_initialized}")
     print(f"attention tensors left at hybrid init: {len(report.attention_left_initialized)}")
     print(f"attention shape mismatches left at hybrid init: {len(report.attention_shape_mismatch)}")
     print(f"HyLo partial slice copies: {len(report.hylo_partial)}")
@@ -518,7 +521,13 @@ def _copy_global(dense: Mapping, hybrid: dict, report: UpcycleReport) -> None:
         required=True,
     )
     if "output_layer.weight" in hybrid:
-        _assign_matching(dense, hybrid, "output_layer.weight", "output_layer.weight", report, required=False)
+        if "output_layer.weight" in dense:
+            _assign_matching(
+                dense, hybrid, "output_layer.weight", "output_layer.weight", report, required=True
+            )
+        else:
+            # Tied dense embeddings with an untied hybrid head.
+            report.global_left_initialized.append("output_layer.weight")
 
     target_norm = next((key for key in _FINAL_NORM_ALIASES if key in hybrid), None)
     if target_norm is None:
@@ -603,8 +612,8 @@ def _copy_mla_hylo(
     _copy_norm_alias(dense, hybrid, source, target, "input_layernorm.weight", _ATTN_NORM_ALIASES, report)
     if not _mla_ranks_ready(layout) or not layout.qk_rope_head_dim:
         for relative, target_key in sorted(target.items()):
-            if relative.startswith("self_attention.linear_q_") or relative.startswith(
-                "self_attention.linear_kv_"
+            if relative.startswith(
+                ("self_attention.linear_q_", "self_attention.linear_kv_", "self_attention.linear_proj.")
             ):
                 report.attention_left_initialized.append(target_key)
         return
@@ -715,6 +724,8 @@ def _copy_gdn_hylo(
         dense_proj = _dense_proj_key(source)
         if dense_proj is not None:
             _copy_overlapping_columns(hybrid, target["mixer.out_proj.weight"], dense[dense_proj], report)
+        else:
+            report.attention_left_initialized.append(target["mixer.out_proj.weight"])
 
 
 def _copy_mamba_hylo(
@@ -756,11 +767,14 @@ def _copy_mamba_hylo(
         dense, hybrid, source, target, "mixer.in_proj.layer_norm_weight", _MIXER_NORM_ALIASES, report
     )
     if "mixer.out_proj.weight" in target:
+        out_key = target["mixer.out_proj.weight"]
         dense_proj = _dense_proj_key(source)
-        if dense_proj is not None and _same_shape(dense[dense_proj], hybrid[target["mixer.out_proj.weight"]]):
-            _assign_matching(
-                dense, hybrid, dense_proj, target["mixer.out_proj.weight"], report, required=True
-            )
+        if dense_proj is None:
+            report.attention_left_initialized.append(out_key)
+        elif _same_shape(dense[dense_proj], hybrid[out_key]):
+            _assign_matching(dense, hybrid, dense_proj, out_key, report, required=True)
+        else:
+            report.attention_shape_mismatch.append(out_key)
     return True
 
 
@@ -915,6 +929,13 @@ def _mla_kv_heads(kv_up: torch.Tensor, layout: UpcycleLayout) -> int:
 
 
 def _mixer_linear_type(target: Mapping[str, str], layout: UpcycleLayout) -> Optional[str]:
+    # The tensors name the mixer even when the args do not: Megatron gives
+    # every checkpoint GDN head counts, and only KDA has a decay-gate f_b_proj
+    # and only Mamba-2 a D skip.
+    if "mixer.f_b_proj.weight" in target:
+        return "kda"
+    if "mixer.D" in target:
+        return "mamba"
     if layout.linear_type == "kda":
         return "kda"
     if layout.linear_type == "gdn" and None not in (
