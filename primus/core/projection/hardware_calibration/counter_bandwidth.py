@@ -20,8 +20,16 @@ dispatch is the bandwidth the kernel sustained.  The kernels that are bound by m
 lot of data and sustain a bandwidth near the best any kernel reaches; their aggregate (total bytes over total
 time) is the workload bandwidth the projection prices memory traffic with.
 
+Kernels are also grouped by what they do (``kernel_class``): elementwise layer kernels, the loss, the fused
+optimizer, matrix and attention kernels, and parameter initialisation.  Matrix kernels re-read their operands
+and initialisation is not part of a step, so neither counts as memory-bound however much it moves.  The classes
+differ: on MI325X a layer's elementwise kernels run near the STREAM bandwidth and a fused optimizer step at
+about half of it, so the report gives the bandwidth of each class next to the aggregate.
+
 Collecting counters serialises the kernels, so the profiled run is slower than a normal one, but each
-kernel's own bytes and time stay close to what they are in a normal run.
+kernel's own bytes and time stay close to what they are in a normal run.  Bound the profiler with a hard
+timeout (``timeout -s KILL``): if the profiled process aborts, the profiler's signal handler may not return.
+``layer_kernels`` and ``step_kernels`` in this package are workloads made for profiling.
 
 Use
 ---
@@ -53,6 +61,28 @@ _COUNTER_UNIT_BYTES = 1024.0
 DEFAULT_MIN_DISPATCH_MIB = 256.0
 # ... and as memory-bound when it sustains at least this share of the best bandwidth any kernel reaches.
 DEFAULT_MEMORY_BOUND_SHARE = 0.4
+
+# Kernel classes, by name.  The first pattern that matches decides; everything else is an elementwise kernel.
+KERNEL_CLASSES: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
+    ("init", re.compile(r"FillFunctor|distribution_elementwise|normal_and_transform|uniform_and_transform")),
+    ("optimizer", re.compile(r"FusedOptimizer|fused_adam|fused_sgd|fused_adagrad", re.I)),
+    ("loss", re.compile(r"SoftMax|nll_loss|cross_entropy", re.I)),
+    (
+        "matrix",
+        re.compile(r"^Cijk_|gemm|attn_fwd|attn_bwd|bwd_kernel|flash_attn|scaled_dot|miopen|conv", re.I),
+    ),
+)
+ELEMENTWISE_CLASS = "elementwise"
+# Classes whose kernels are never taken as memory-bound.
+NOT_MEMORY_BOUND_CLASSES = frozenset({"init", "matrix"})
+
+
+def kernel_class(name: str) -> str:
+    """What a kernel does, from its name: init, optimizer, loss, matrix or elementwise."""
+    for cls, pattern in KERNEL_CLASSES:
+        if pattern.search(name):
+            return cls
+    return ELEMENTWISE_CLASS
 
 
 @dataclass
@@ -276,12 +306,27 @@ def workload_bandwidth(
         "workload_bandwidth_gbps": None,
         "best_kernel_gbps": None,
         "memory_bound_time_share": 0.0,
+        "classes": {},
         "kernels": [],
     }
     if not kernels:
         return out
-    best = kernels[0].gbps
-    bound = [k for k in kernels if k.gbps >= memory_bound_share * best]
+    eligible = [k for k in kernels if kernel_class(k.kernel) not in NOT_MEMORY_BOUND_CLASSES]
+    best = eligible[0].gbps if eligible else kernels[0].gbps
+    bound = [k for k in eligible if k.gbps >= memory_bound_share * best]
+    classes: Dict[str, Dict[str, Any]] = {}
+    for k in kernels:
+        c = classes.setdefault(
+            kernel_class(k.kernel), {"kernels": 0, "dispatches": 0, "bytes": 0.0, "time_s": 0.0}
+        )
+        c["kernels"] += 1
+        c["dispatches"] += k.dispatches
+        c["bytes"] += k.dispatches * k.bytes_per_dispatch
+        c["time_s"] += k.time_s
+    for c in classes.values():
+        c["gbps"] = c["bytes"] / c["time_s"] / 1e9 if c["time_s"] > 0 else 0.0
+        c["time_share"] = c["time_s"] / total_time if total_time > 0 else 0.0
+        del c["bytes"]
     # Every dispatch of a bound kernel counts with the kernel's bytes per dispatch.
     moved = sum(k.dispatches * k.bytes_per_dispatch for k in bound)
     time_s = sum(k.time_s for k in bound)
@@ -289,7 +334,10 @@ def workload_bandwidth(
         workload_bandwidth_gbps=moved / time_s / 1e9 if time_s > 0 else None,
         best_kernel_gbps=best,
         memory_bound_time_share=time_s / total_time if total_time > 0 else 0.0,
-        kernels=[{**k.as_dict(), "memory_bound": k in bound} for k in kernels],
+        classes=classes,
+        kernels=[
+            {**k.as_dict(), "class": kernel_class(k.kernel), "memory_bound": k in bound} for k in kernels
+        ],
     )
     return out
 
@@ -351,6 +399,11 @@ def format_counter_report(result: Dict[str, Any], stream_gbps: Optional[float] =
     )
     if stream_gbps:
         lines.append(f"  = {bw / stream_gbps:.2f} of the {stream_gbps:.0f} GB/s STREAM result")
+    for name, c in sorted(result.get("classes", {}).items(), key=lambda item: -item[1]["gbps"]):
+        ratio = f", {c['gbps'] / stream_gbps:.2f} of STREAM" if stream_gbps else ""
+        lines.append(
+            f"  {name:<12} {c['gbps']:>6.0f} GB/s{ratio} ({c['kernels']} kernels, {c['time_share']:.0%} of kernel time)"
+        )
     return "\n".join(lines)
 
 

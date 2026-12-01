@@ -615,7 +615,11 @@ def _counter_rows(dispatch, kernel, start_ns, dur_ns, read_gb, write_gb, with_ti
 
 def _counter_profile(tmp_path, with_times=True):
     """A layer-like profile: two streaming kernels, one slower elementwise kernel, a GEMM and small dispatches."""
-    rows, t, trace = [_COUNTER_HEADER], 1_000_000_000, ['"Kind","Dispatch_Id","Kernel_Name","Start_Timestamp","End_Timestamp"']
+    rows, t, trace = (
+        [_COUNTER_HEADER],
+        1_000_000_000,
+        ['"Kind","Dispatch_Id","Kernel_Name","Start_Timestamp","End_Timestamp"'],
+    )
     spec = [
         ("copy_kernel(float*, float const*)", 10, 2.0, 2.0, 1.0e6),  # 4 GB in 1 ms: 4000 GB/s
         ("rms_norm.kd", 10, 3.0, 1.0, 1.25e6),  # 3200 GB/s
@@ -659,6 +663,52 @@ def test_counter_bandwidth_aggregates_the_memory_bound_kernels(tmp_path, with_ti
     assert result["best_kernel_gbps"] == pytest.approx(4000.0, rel=1e-3)
     report = format_counter_report(result, stream_gbps=4000.0)
     assert "Workload HBM bandwidth: 2933 GB/s" in report and "0.73 of the 4000 GB/s STREAM" in report
+    assert kernels["Cijk_Ailk_Bljk_BBH_MT64x64.kd"]["class"] == "matrix"
+    assert result["classes"]["elementwise"]["gbps"] == pytest.approx(110.0 / 37.5e-3, rel=1e-3)
+    assert result["classes"]["matrix"]["gbps"] == pytest.approx(225.0, rel=1e-3)
+
+
+def test_counter_bandwidth_classes_keep_matrix_and_init_kernels_out(tmp_path):
+    """A GEMM or an initialisation fill that moves a lot of data fast is still not a memory-bound step kernel."""
+    from primus.core.projection.hardware_calibration.counter_bandwidth import (
+        Dispatch,
+        kernel_class,
+        workload_bandwidth,
+    )
+
+    assert kernel_class("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x192x64.kd") == "matrix"
+    assert (
+        kernel_class("void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>>")
+        == "init"
+    )
+    assert (
+        kernel_class("multi_tensor_apply_kernel<FusedOptimizerTensorListMetadata<4>, FusedAdamMathFunctor>")
+        == "optimizer"
+    )
+    assert kernel_class("cunn_SoftMaxForward<4, float, float, float, LogSoftMaxForwardEpilogue>") == "loss"
+    assert kernel_class("vectorized_elementwise_kernel<8, silu_backward_kernel>") == "elementwise"
+
+    def run(kernel, n, gb, ns, start):
+        kib = gb * 1e9 / 1024 / 2
+        return [
+            Dispatch(
+                kernel, start + i * 2 * ns, start + i * 2 * ns + ns, {"FETCH_SIZE": kib, "WRITE_SIZE": kib}
+            )
+            for i in range(n)
+        ]
+
+    dispatches = (
+        run("FillFunctor<float>", 4, 4.8, 1_000_000, 0)  # 4800 GB/s, initialisation
+        + run("silu_kernel", 10, 4.0, 1_000_000, 10**9)  # 4000 GB/s
+        + run("FusedOptimizerTensorListMetadata<4>", 10, 2.0, 1_000_000, 2 * 10**9)  # 2000 GB/s
+        + run("Cijk_big_gemm", 10, 2.4, 1_000_000, 3 * 10**9)  # 2400 GB/s but re-reads its operands
+    )
+    result = workload_bandwidth(dispatches)
+    bound = {k["kernel"] for k in result["kernels"] if k["memory_bound"]}
+    assert bound == {"silu_kernel", "FusedOptimizerTensorListMetadata<4>"}
+    assert result["workload_bandwidth_gbps"] == pytest.approx(3000.0, rel=1e-3)
+    assert result["classes"]["optimizer"]["gbps"] == pytest.approx(2000.0, rel=1e-3)
+    assert result["classes"]["elementwise"]["gbps"] == pytest.approx(4000.0, rel=1e-3)
 
 
 def test_counter_profile_joins_one_run_per_counter(tmp_path):
@@ -675,7 +725,11 @@ def test_counter_profile_joins_one_run_per_counter(tmp_path):
         '"Counter_Name","Counter_Value","Start_Timestamp","End_Timestamp"'
     )
     # (kernel, grid, read GB, write GB, ns): the same kernel at two sizes is two entries.
-    spec = [("add.kd", 1 << 28, 2.0, 1.0, 1.0e6), ("add.kd", 1 << 20, 0.002, 0.001, 2.0e3), ("mul.kd", 1 << 27, 1.0, 1.0, 1.0e6)]
+    spec = [
+        ("add.kd", 1 << 28, 2.0, 1.0, 1.0e6),
+        ("add.kd", 1 << 20, 0.002, 0.001, 2.0e3),
+        ("mul.kd", 1 << 27, 1.0, 1.0, 1.0e6),
+    ]
     for run, (counter, col, pid) in enumerate((("FETCH_SIZE", 2, 100), ("WRITE_SIZE", 3, 200))):
         rows, t, d = [header], 5_000_000 * (run + 1), 0
         for item in spec:
@@ -696,8 +750,12 @@ def test_counter_profile_joins_one_run_per_counter(tmp_path):
     kernels = {(k["kernel"], k["grid"]): k for k in result["kernels"]}
     assert set(kernels) == {("add.kd", 1 << 28), ("mul.kd", 1 << 27)}
     # Bytes per dispatch of each counter over the mean time per dispatch of both runs.
-    assert kernels[("add.kd", 1 << 28)]["gbps"] == pytest.approx(3.0 / (1.0e-3 * (8 * 1.0 + 12 * 1.02) / 20), rel=1e-3)
-    assert kernels[("mul.kd", 1 << 27)]["gbps"] == pytest.approx(2.0 / (1.0e-3 * (8 * 1.0 + 12 * 1.02) / 20), rel=1e-3)
+    assert kernels[("add.kd", 1 << 28)]["gbps"] == pytest.approx(
+        3.0 / (1.0e-3 * (8 * 1.0 + 12 * 1.02) / 20), rel=1e-3
+    )
+    assert kernels[("mul.kd", 1 << 27)]["gbps"] == pytest.approx(
+        2.0 / (1.0e-3 * (8 * 1.0 + 12 * 1.02) / 20), rel=1e-3
+    )
     assert 2000.0 < result["workload_bandwidth_gbps"] < 3000.0
     # Half a profile is not a bandwidth.
     with pytest.raises(ValueError, match="WRITE_SIZE"):
