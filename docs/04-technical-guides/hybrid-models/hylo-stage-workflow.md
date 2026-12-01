@@ -68,14 +68,18 @@ window.
 Set the converted checkpoints and invoke the orchestration script:
 
 ```bash
-export HYLO_LLAMA32_1B_MEGATRON_CKPT=/path/to/llama32-1b
-export HYLO_LLAMA31_8B_MEGATRON_CKPT=/path/to/llama31-8b
+export HYLO_LLAMA32_1B_MEGATRON_CKPT="$PWD/data/hylo/megatron/llama32-1b"
+export HYLO_LLAMA31_8B_MEGATRON_CKPT="$PWD/data/hylo/megatron/llama31-8b"
 export HYLO_SFT_DATASET=JunxiongWang/sftdatasetv3
-export HYLO_OUTPUT_ROOT=/path/to/hylo-output
+export HYLO_OUTPUT_ROOT="$PWD/output/hylo-native"
 export PRIMUS_IMAGE=rocm/primus:v26.9
 
 tools/hybrid/run_hylo_1b_4mla12gdn.sh
 ```
+
+The script's containers mount only the repository root, so the checkpoints,
+a local dataset, and `HYLO_OUTPUT_ROOT` must be inside it, given as absolute
+paths.
 
 The execution order is:
 
@@ -86,8 +90,9 @@ construct and upcycle all-MLA ──> all-MLA Enhanced-ILD ──┘
 construct and upcycle target 4MLA12GDN ──────────────────┘
 ```
 
-The native distillation runtime currently requires TP=1 and PP=1. Data
-parallelism may span the eight GPUs on one MI300X node.
+The native distillation runtime currently requires TP=1, PP=1, CP=1, and no
+activation recompute. Data parallelism may span the eight GPUs on one MI300X
+node.
 
 ## Short validation run
 
