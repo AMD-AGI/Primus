@@ -145,6 +145,15 @@ A measured throughput above the ceiling means the model is missing something. `-
 
 Both options need `--profiling-mode simulate` without `--load-benchmark`, because measured layer times cannot be split into the terms the ceiling removes.
 
+### MegaMoE (simulate mode)
+
+With `use_turbo_mega_moe: true` the MoE layer is priced as Primus-Turbo MegaMoE: no token permutation and no separate expert all-to-all. Instead, six stages run the communication inside the expert GEMMs: dispatch with the gate/up GEMM, the down GEMM with the combine, and their backward counterparts. Each fused stage costs `max(T_gemm, T_comm) / eta`, with `eta` the per-stage overlap efficiency published in Primus-Turbo's `docs/features/mega_moe.md`.
+
+For a model that normalizes each expert's output before the routing weight (Muse Spark's `post_expert_norm`), pass `--mega-moe-post-norm serial|deferred`, or set `mega_moe_post_norm` together with `use_turbo_mega_moe: true`. In both modes the norm is priced as memory traffic over the routed rows; the two modes differ in whether the communication stays hidden:
+
+- `serial` models the current Primus-Turbo kernels. No down-GEMM tile is sent before its whole row is normalized, so the down GEMM, the norm and the combine run one after another, as do the dispatch of the output gradient, the norm backward and the down dgrad.
+- `deferred` models a fused design. The down GEMM still sends each tile as it is computed, along with per-row partial sums of squares, and the combine's reduce applies the norm and the routing weight. The output gradient is dispatched in whole rows, so the norm backward runs row by row ahead of the down dgrad. Both stages keep their overlap.
+
 ### Parallelism overrides (environment)
 
 You can override parallelism for what-if analysis:
@@ -197,6 +206,7 @@ primus-cli [global-options] <mode> [mode-args] -- projection {memory,performance
 | `--pipeline-schedule-algorithm` | Pipeline simulation scheduler (`auto`, zero-bubble variants, or `all` for comparison). |
 | `--enable-zero-bubble` | Enable zero-bubble pipeline scheduling for projection. |
 | `--enable-deepep` | Enable DeepEP overlap modeling. |
+| `--mega-moe-post-norm` | `serial` or `deferred`: price the MoE as MegaMoE with a per-expert norm before the routing weight; implies `use_turbo_mega_moe`. See [MegaMoE](#megamoe-simulate-mode). |
 | `--sync-free-stage` | Override Sync-Free MoE stage (`0` off; stages `1`-`3` enable additional modeling assumptions). |
 | `--num-virtual-stages-per-pipeline-rank` | Override virtual pipeline stage count for projection. |
 | `--micro-batch-size`, `--global-batch-size` | Override batch sizes for projection without editing the YAML. |

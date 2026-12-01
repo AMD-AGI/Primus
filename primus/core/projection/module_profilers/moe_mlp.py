@@ -17,6 +17,8 @@ from primus.core.projection.training_config import (
     gemm_dtype_from_config,
 )
 
+from . import collective_model as cm
+from .collective_args import get_default_args
 from .utils import benchmark_layer, benchmark_moe_layer_decomposed
 
 # Efficiency fractions for non-GEMM MoE overhead estimation.
@@ -35,6 +37,75 @@ _ACTIVATION_BW_FRACTION = 0.566
 #
 # Fallback absolute values used when the backend cannot report HBM bandwidth.
 _FALLBACK_HBM_BW_GBPS = 5300.0  # MI300X default
+
+# MegaMoE overlap efficiency of each fused stage, max(T_comm, T_gemm) / T_measured
+# (Primus-Turbo docs/features/mega_moe.md, DeepSeek-V3 shape, EP8). dW2 has no communication.
+_MEGA_MOE_OVERLAP_EFF = {
+    "l1_fwd": 0.905,  # dispatch x + gate/up GEMM
+    "l2_fwd": 0.767,  # down GEMM + combine
+    "l2_dgrad": 0.843,  # dispatch dy + down dgrad
+    "dw2": 1.0,
+    "l1_dgrad": 0.965,  # gate/up dgrad + combine
+    "dw1": 0.915,  # x re-dispatched on a side stream
+}
+_MEGA_MOE_PHASE = {
+    "l1_fwd": "fwd",
+    "l2_fwd": "fwd",
+    "l2_dgrad": "dgrad",
+    "dw2": "wgrad",
+    "l1_dgrad": "dgrad",
+    "dw1": "wgrad",
+}
+
+
+def mega_moe_mode(model_config) -> Optional[str]:
+    """``"standard"`` (MegaMoE, no post-expert norm), ``"serial"`` / ``"deferred"`` (MegaMoE with a
+    post-expert norm, see :meth:`MoEMLPProfiler._mega_moe_stages`) or None (a dispatcher)."""
+    if not getattr(model_config, "use_turbo_mega_moe", False):
+        return None
+    post_norm = getattr(model_config, "mega_moe_post_norm", None)
+    if post_norm in (None, False, "", "false", "none"):
+        return "standard"
+    if post_norm in (True, "true", "serial"):
+        return "serial"
+    if post_norm == "deferred":
+        return "deferred"
+    raise ValueError(f"mega_moe_post_norm must be 'serial' or 'deferred', got {post_norm!r}")
+
+
+def moe_a2a_parts_ms(config, batch_size: int, seq_len: int) -> tuple[float, float]:
+    """``(dispatch, combine)`` EP all-to-all time of one MoE layer in one direction (ms); 0 at EP 1."""
+    ep = getattr(config.model_parallel_config, "expert_model_parallel_size", 1) or 1
+    if ep <= 1:
+        return 0.0, 0.0
+
+    tp = config.model_parallel_config.tensor_model_parallel_size
+    pp = config.model_parallel_config.pipeline_model_parallel_size
+    cp = getattr(config.model_parallel_config, "context_parallel_size", 1) or 1
+    hidden_size = config.model_config.hidden_size
+    moe_router_topk = getattr(config.model_config, "moe_router_topk", 2)
+
+    # A2A message size: each rank sends/receives all routed tokens.
+    # #11: dispatch moves FP8 tokens (quantized expert inputs) under FP8
+    # training; combine moves BF16 (reduced expert outputs).  The two directions
+    # therefore use different element sizes -- matching the permute model, which
+    # already dispatches fp8 -- so the old flat BF16 (*2) over-counted dispatch.
+    tokens_per_batch = batch_size * seq_len
+    disp_bpe = 1 if getattr(config.model_config, "fp8", None) else 2
+    dispatch_size_bytes = tokens_per_batch * hidden_size * moe_router_topk * disp_bpe
+    combine_size_bytes = tokens_per_batch * hidden_size * moe_router_topk * 2
+
+    coll_args = get_default_args(
+        num_nodes=int(os.environ.get("NNODES", "1")),
+        gpus_per_node=int(os.environ.get("GPUS_PER_NODE", "8")),
+        tp=tp,
+        pp=pp,
+        ep=ep,
+        cp=cp,
+    )
+    dispatch_us = cm.alltoall(coll_args, dispatch_size_bytes, ep, groups=["ep"])
+    combine_us = cm.alltoall(coll_args, combine_size_bytes, ep, groups=["ep"])
+    return dispatch_us / 1000.0, combine_us / 1000.0
 
 
 class MoEMLPProfiler(BaseModuleProfiler):
@@ -293,6 +364,65 @@ class MoEMLPProfiler(BaseModuleProfiler):
 
         return fwd_ms, bwd_ms
 
+    def _mega_moe_stages(
+        self,
+        mode: str,
+        gemm: dict,
+        batch_size: int,
+        seq_len: int,
+        routed_rows: int,
+        hidden_size: int,
+        peak_hbm: float,
+    ) -> tuple[float, float]:
+        """MegaMoE's time beyond its expert GEMMs ``gemm`` (per stage), as ``(fwd, bwd)`` ms.
+
+        MegaMoE replaces the token permutation and the EP all-to-all with six stages, each fused
+        stage ``max(T_gemm, T_comm) / eta`` (``_MEGA_MOE_OVERLAP_EFF``):
+
+          fwd  l1: dispatch x + gate/up GEMM        l2: down GEMM + combine
+          bwd  l2 dgrad: dispatch dy + down dgrad    dW2: no communication
+               l1 dgrad: gate/up dgrad + combine     dW1: x re-dispatched on a side stream
+
+        With a post-expert norm (each expert output row normalized before the routing weight) the norm
+        is priced as memory passes over the routed rows, added to l2 forward and l2 dgrad:
+
+        * ``serial``: no down-GEMM tile leaves before its whole row is normalized, so l2 forward runs
+          the down GEMM, the norm and the combine one after another, and l2 dgrad the dispatch of dy,
+          the norm backward and the down dgrad.
+        * ``deferred``: the down GEMM still sends each tile as it is computed, with per-row partial
+          sums of squares, and the combine's reduce applies the norm and the routing weight; the dy
+          dispatch arrives in whole rows, so the norm backward runs per row ahead of the dgrad. Both
+          stages stay fused.
+        """
+        dispatch, combine = moe_a2a_parts_ms(self.config, batch_size, seq_len)
+        comm = {
+            "l1_fwd": dispatch,
+            "l2_fwd": combine,
+            "l2_dgrad": dispatch,
+            "dw2": 0.0,
+            "l1_dgrad": combine,
+            "dw1": dispatch,
+        }
+        norm = {}
+        if mode in ("serial", "deferred"):
+            # bf16 rows: the forward reads the down output and writes the normalized rows, the
+            # backward reads the down output and dy and writes the down output's gradient
+            bw = peak_hbm * _ACTIVATION_BW_FRACTION * 1e6
+            row_bytes = routed_rows * hidden_size * 2
+            norm = {"l2_fwd": 2 * row_bytes / bw, "l2_dgrad": 3 * row_bytes / bw}
+        extra = {"fwd": 0.0, "bwd": 0.0}
+        for stage, gemm_ms in gemm.items():
+            phase = _MEGA_MOE_PHASE[stage]
+            if mode == "serial" and stage in norm:
+                ms = kernel_report.term(f"mega_moe_{stage}", phase, comm[stage], kind="comm")
+            else:
+                fused = max(gemm_ms, comm[stage]) / _MEGA_MOE_OVERLAP_EFF[stage]
+                ms = kernel_report.term(f"mega_moe_{stage}", phase, fused - gemm_ms, kind="comm")
+            if stage in norm:
+                ms += kernel_report.term("mega_moe_post_norm", phase, norm[stage])
+            extra[kernel_report.direction(phase)] += ms
+        return extra["fwd"], extra["bwd"]
+
     def _get_simulated_results(self, batch_size: int, seq_len: int) -> tuple[float, float, int]:
         """Get simulated results from the GEMM simulation backend for MoE MLP.
 
@@ -360,7 +490,9 @@ class MoEMLPProfiler(BaseModuleProfiler):
             _mc, "use_turbo_grouped_mlp", False
         )
         _wants_legacy = getattr(_mc, "moe_use_legacy_grouped_gemm", False)
-        use_turbo = _turbo_on and _turbo_grouped and not _wants_legacy
+        mega_mode = mega_moe_mode(_mc)
+        # MegaMoE's expert GEMMs are grouped over the local experts
+        use_turbo = (_turbo_on and _turbo_grouped and not _wants_legacy) or mega_mode is not None
 
         is_rank_0 = int(os.getenv("RANK", "0")) == 0
         if is_rank_0 and num_local_experts > 1:
@@ -410,6 +542,9 @@ class MoEMLPProfiler(BaseModuleProfiler):
                     + down_dg.forward_time_ms
                     + down_wg.forward_time_ms
                 )
+                l1_fwd = gate_fwd.forward_time_ms + up_fwd.forward_time_ms
+                l1_dgrad = gate_dg.forward_time_ms + up_dg.forward_time_ms
+                dw1 = gate_wg.forward_time_ms + up_wg.forward_time_ms
             else:
                 up_fwd = kernel_report.gemm(
                     self._gemm_backend, "moe_expert_up", "fwd", M, F, H, gemm_dtype, batch=B
@@ -436,9 +571,18 @@ class MoEMLPProfiler(BaseModuleProfiler):
                     + down_dg.forward_time_ms
                     + down_wg.forward_time_ms
                 )
+                l1_fwd, l1_dgrad, dw1 = up_fwd.forward_time_ms, up_dg.forward_time_ms, up_wg.forward_time_ms
 
             expert_fwd = expert_fwd_ms
             expert_bwd = expert_bwd_ms
+            stage_gemm = {
+                "l1_fwd": l1_fwd,
+                "l2_fwd": down_fwd.forward_time_ms,
+                "l2_dgrad": down_dg.forward_time_ms,
+                "dw2": down_wg.forward_time_ms,
+                "l1_dgrad": l1_dgrad,
+                "dw1": dw1,
+            }
         else:
             # ── Legacy model: individual GEMM × num_local_experts ──
             _legacy_rows = kernel_report.mark()
@@ -555,6 +699,13 @@ class MoEMLPProfiler(BaseModuleProfiler):
         expert_fwd += kernel_report.term("moe_expert_overhead", "fwd", ovh_fwd_ms, kind="quantize")
         expert_bwd += kernel_report.term("moe_expert_overhead", "bwd", ovh_bwd_ms, kind="quantize")
 
+        if mega_mode is not None:
+            mega_fwd, mega_bwd = self._mega_moe_stages(
+                mega_mode, stage_gemm, batch_size, seq_len, topk_tokens, hidden_size, _tgt_hbm
+            )
+            expert_fwd += mega_fwd
+            expert_bwd += mega_bwd
+
         fwd_time = expert_fwd
         bwd_time = expert_bwd
 
@@ -629,8 +780,9 @@ class MoEMLPProfiler(BaseModuleProfiler):
             combine_bwd = combine_bytes / (permute_eff_bw_gbps * 1e6)
             dispatch_bwd = combine_fwd = 0.0
 
-        if at_ceiling("fusion"):
-            # Permute / unpermute folded into the dispatch, the combine and the grouped GEMM.
+        if at_ceiling("fusion") or mega_mode is not None:
+            # Permute / unpermute folded into the dispatch, the combine and the grouped GEMM
+            # (MegaMoE writes dispatched rows straight into the peer's expert pool).
             dispatch_fwd = dispatch_bwd = combine_fwd = combine_bwd = 0.0
         dispatch_fwd = kernel_report.term("moe_permute", "fwd", dispatch_fwd, kind="permute")
         dispatch_bwd = kernel_report.term("moe_permute", "bwd", dispatch_bwd, kind="permute")
