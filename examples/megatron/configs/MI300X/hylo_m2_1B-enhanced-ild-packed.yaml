@@ -66,7 +66,8 @@ modules:
       gradient_accumulation_fusion: false
 
       load: ${HYLO_M2_UPCYCLED_CKPT:./data/checkpoints/hylo-m2-1b-upcycled}
-      save: ${HYLO_M2_ILD_OUTPUT:./output/hylo-m2-1b-ild-packed}
+      # Any non-null save turns saving on; checkpoints go to <workspace>/<work_group>/<user_name>/<exp_name>/checkpoints.
+      save: ./output/hylo-m2-1b-ild-packed
       finetune: true
       no_load_optim: true
       no_load_rng: true

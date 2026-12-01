@@ -3,6 +3,11 @@
 #
 # See LICENSE for license information.
 ###############################################################################
+# Copyright (c) 2024, Tri Dao, Albert Gu.
+
+# Some of this code was adopted from https://github.com/jxiw/MambaInLlama/
+# (mamba2/hybrid_mamba_layer.py). That code is licensed under the Apache License,
+# Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
 """Mamba-2 mixer with x and B on the key/value groups (MambaInLlama ``d_xb``).
 
 Adapted from MambaInLlama's ``Mamba2`` (Apache-2.0) as used by Zebra-Llama in
