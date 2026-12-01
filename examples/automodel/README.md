@@ -87,7 +87,7 @@ Context parallelism, LoRA, `fsdp.cpu_offload`, Dion-family optimizers and
 `fsdp.overlap_param_gather: false` below ZeRO-3 are refused. FSDP2-only keys such
 as `fsdp.reshard_after_forward` are dropped with a log line. Unlike FSDP2,
 activation checkpointing stays off unless `fsdp.activation_checkpointing: true`
-turns it on, and then covers FLUX.1 and Ideogram-4 only: Primus checkpoints
+turns it on, and then covers FLUX.1, FLUX.3 and Ideogram-4 only: Primus checkpoints
 their blocks itself, and AutoModel skips its own checkpointing on Megatron-FSDP,
 so any other model stops after wrapping. `selective` is refused. Checkpoint
 saving is untested on this path. Runs so far are on one MI355X node with
