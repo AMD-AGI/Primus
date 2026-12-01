@@ -250,7 +250,7 @@ match the reference checkpoints.
    HYLO_MLA_UPCYCLED_CKPT=/path/to/all-mla-upcycled PRIMUS_EXP_NAME=hylo-mla-ild \
      ./primus-cli direct -- train pretrain \
      --config examples/megatron/configs/MI300X/hylo_mla_1B-enhanced-ild-packed.yaml
-   HYLO_GDN_UPCYCLED_CKPT=/path/to/all-gdn-upcycled HYLO_GDN_ILD_OUTPUT=/path/to/gdn-ild \
+   HYLO_GDN_UPCYCLED_CKPT=/path/to/all-gdn-upcycled PRIMUS_EXP_NAME=hylo-gdn-ild \
      ./primus-cli direct -- train pretrain \
      --config examples/megatron/configs/MI300X/hylo_gdn_1B-enhanced-ild-packed.yaml
    ```

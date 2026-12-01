@@ -92,7 +92,8 @@ construct and upcycle target 4MLA12GDN ─────────────�
 
 The native distillation runtime currently requires TP=1, PP=1, CP=1, and no
 activation recompute. Data parallelism may span the eight GPUs on one MI300X
-node.
+node. The recipes are under `MI300X/`, but every number in these guides was
+measured on 8x MI355X; their memory fit on MI300X is not checked yet.
 
 ## Short validation run
 
