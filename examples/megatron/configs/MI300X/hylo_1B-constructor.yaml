@@ -46,7 +46,8 @@ modules:
       finetune: false
       auto_continue_train: false
       load: null
-      save: ${HYLO_CONSTRUCTOR_OUTPUT:./output/hylo-1b-constructor}
+      # Any non-null save turns saving on; checkpoints go to <workspace>/<work_group>/<user_name>/<exp_name>/checkpoints.
+      save: ./output/hylo-1b-constructor
       save_interval: 1
       disable_last_saving: false
       ckpt_format: torch

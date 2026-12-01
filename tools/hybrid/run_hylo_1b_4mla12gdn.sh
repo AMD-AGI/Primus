@@ -37,7 +37,6 @@ RUN_USER="${PRIMUS_USER:-root}"
 export HYLO_GDN_ILD_OUTPUT="${HYLO_GDN_ILD_OUTPUT:-${OUT}/${RUN_GROUP}/${RUN_USER}/gdn-ild/checkpoints}"
 export HYLO_MLA_ILD_OUTPUT="${HYLO_MLA_ILD_OUTPUT:-${OUT}/${RUN_GROUP}/${RUN_USER}/mla-ild/checkpoints}"
 export HYLO_STAGE2_INIT_CKPT="${OUT}/stage2-init"
-export HYLO_SFT_OUTPUT="${OUT}/${RUN_GROUP}/${RUN_USER}/4mla12gdn-8k-sft/checkpoints"
 
 run_primus() {
   local config="$1"
@@ -68,9 +67,6 @@ run_primus() {
     --env "HYLO_STAGE2_INIT_CKPT=${HYLO_STAGE2_INIT_CKPT}" \
     --env "HYLO_SFT_DATASET=${HYLO_SFT_DATASET:-JunxiongWang/sftdatasetv3}" \
     --env "HYLO_TOKENIZER_MODEL=${HYLO_TOKENIZER_MODEL:-meta-llama/Llama-3.2-1B-Instruct}" \
-    --env "HYLO_GDN_ILD_OUTPUT=${HYLO_GDN_ILD_OUTPUT}" \
-    --env "HYLO_MLA_ILD_OUTPUT=${HYLO_MLA_ILD_OUTPUT}" \
-    --env "HYLO_SFT_OUTPUT=${HYLO_SFT_OUTPUT}" \
     --env "HYLO_ILD_TRAIN_ITERS=${HYLO_ILD_TRAIN_ITERS:-1000}" \
     --env "HYLO_SFT_TRAIN_ITERS=${HYLO_SFT_TRAIN_ITERS:-1000}" \
     "${optional_env[@]}" \
