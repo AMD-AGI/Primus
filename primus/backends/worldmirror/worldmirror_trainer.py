@@ -170,9 +170,8 @@ def launch_worldmirror(repo: Path, overrides: list[str]) -> None:
         cfg = compose(config_name="train.yaml", overrides=primus_hydra_overrides(overrides))
 
     # Optional per-step loss, step time and images/s printout (WM_RECORD=1), same format as the official run.
-    # Needs the benchmark shim directory on PYTHONPATH (provides wm_recorder).
     if os.environ.get("WM_RECORD") == "1":
-        import wm_recorder
+        from primus.backends.worldmirror import wm_recorder
 
         wm_recorder.install()
         log_rank_0("[wm-bench] recorder installed in launch_worldmirror")
