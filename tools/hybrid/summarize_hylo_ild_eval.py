@@ -4,9 +4,9 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""Mean Enhanced-ILD loss per evaluated checkpoint, from ``run_hylo_ild_eval.sh`` logs.
+"""Mean Enhanced-ILD loss, or stage-2 KL, per evaluated checkpoint, from ``run_hylo_ild_eval.sh`` logs.
 
-Reads Megatron's iteration lines (``iteration N/ M | ... | hylo ild: ... |``). The evaluation
+Reads Megatron's iteration lines (``iteration N/ M | ... | hylo ild: ... |``, or ``hylo kl`` for s2). The evaluation
 recipes log every step and train one micro-batch a step, so each line is one evaluated batch.
 Pass one ``name=log`` pair per checkpoint::
 
@@ -16,6 +16,7 @@ Pass one ``name=log`` pair per checkpoint::
 
 from __future__ import annotations
 
+import math
 import re
 import statistics
 import sys
@@ -23,7 +24,7 @@ from typing import Dict, List, Sequence
 
 _ITER = re.compile(r"iteration\s+\d+/\s*\d+ \|(.*)")
 _NUM = re.compile(r"\s*([-+]?[0-9.]+(?:[eE][-+]?[0-9]+)?)")
-_KEYS = ("hylo ild", "hylo hidden ild", "hylo mixer ild")
+_KEYS = ("hylo ild", "hylo hidden ild", "hylo mixer ild", "hylo kl")
 
 
 def parse(path: str) -> Dict[str, List[float]]:
@@ -43,7 +44,7 @@ def parse(path: str) -> Dict[str, List[float]]:
 
 
 def summarize(values: Dict[str, List[float]]) -> Dict[str, float]:
-    total = values.get("hylo ild", [])
+    total = values.get("hylo ild") or values.get("hylo kl") or []
     if not total:
         return {}
     out = {"n": len(total), "median": statistics.median(total), "first": total[0], "last": total[-1]}
@@ -63,7 +64,10 @@ def main(argv: Sequence[str] = None) -> List[tuple]:
         s = summarize(parse(path))
         rows.append((name, s))
         if not s:
-            print(f"{name:18s} no iteration lines with 'hylo ild'")
+            print(f"{name:18s} no iteration lines with 'hylo ild' or 'hylo kl'")
+            continue
+        if math.isnan(s["hylo ild"]):
+            print(f"{name:18s} {s['n']:4d} kl mean {s['hylo kl']:.4f} median {s['median']:.4f}")
             continue
         print(
             f"{name:18s} {s['n']:4d} {s['hylo ild']:9.3f} {s['median']:9.3f} "
