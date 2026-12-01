@@ -27,7 +27,8 @@ modules:
       hylo_teacher_use_rope_scaling: true
 
       load: ${HYLO_MLA_UPCYCLED_CKPT:./data/checkpoints/hylo-mla-1b-upcycled}
-      save: ${HYLO_MLA_ILD_OUTPUT:./output/hylo-mla-1b-ild}
+      # Any non-null save turns saving on; checkpoints go to <workspace>/<work_group>/<user_name>/<exp_name>/checkpoints.
+      save: ./output/hylo-mla-1b-ild
       finetune: true
       no_load_optim: true
       no_load_rng: true
