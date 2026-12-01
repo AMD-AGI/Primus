@@ -393,7 +393,10 @@ def test_run_matrix_loop_passes_the_variant(monkeypatch):
 
     monkeypatch.setattr(calibration, "matrix_loop_unavailable_reason", lambda arch, dtype="bf16": None)
     monkeypatch.setattr(calibration, "run_matrix_core_loop", fake)
-    assert calibration._run_matrix_loop(None, _unknown_device(), None, dtype="mx8", min_settle_s=1.0)["dtype"] == "mx8"
+    assert (
+        calibration._run_matrix_loop(None, _unknown_device(), None, dtype="mx8", min_settle_s=1.0)["dtype"]
+        == "mx8"
+    )
     assert calibration._run_matrix_loop(None, _unknown_device(), None)["dtype"] == "bf16"
     assert seen == [("mx8", 1.0), ("bf16", calibration.DEFAULT_MIN_SETTLE_S)]
 
