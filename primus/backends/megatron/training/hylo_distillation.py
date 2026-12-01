@@ -361,6 +361,7 @@ def _build_teacher(args, pre_process, post_process, pg_collection):
     teacher_args = envelope.get("args")
     if teacher_args is None:
         raise ValueError("teacher checkpoint has no saved Megatron args")
+    saved_rope_factor = getattr(teacher_args, "rope_scaling_factor", None)
     teacher_args = teacher_args_from_checkpoint(args, teacher_args)
     teacher_config = core_transformer_config_from_args(teacher_args)
     requested_layers = getattr(args, "hylo_teacher_num_layers", None)
@@ -382,6 +383,12 @@ def _build_teacher(args, pre_process, post_process, pg_collection):
             int(args.hylo_teacher_yarn_original_max_position_embeddings),
         )
         position_embedding_type, rope_scaling = "yarn", False
+    if rope_scaling and saved_rope_factor is None:
+        # A missing field would take this run's Megatron default (8.0), not the teacher's factor.
+        raise ValueError(
+            "the teacher uses rope scaling but its checkpoint args have no rope_scaling_factor; "
+            "re-convert it with native_loader_llama.py or set hylo_teacher_use_rope_scaling: false"
+        )
     spec = get_gpt_layer_with_transformer_engine_spec(
         num_experts=None,
         moe_grouped_gemm=False,
