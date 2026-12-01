@@ -1,0 +1,172 @@
+# Eight-node training (64 GPUs, data parallel 64): weak scaling of
+# zaya1_8B-FP8-pretrain.yaml. Same micro batch per GPU (264), so the global
+# batch is 8 times the single-node recipe's. Besides NCCL_BUFFSIZE (see env: below),
+# everything else is unchanged: data parallel only, distributed optimizer, no
+# gradient or parameter-gather overlap.
+#
+# Measured on rocm/primus:v26.9 with Primus at 82ae0e375, mock data, 50
+# iterations, tokens/s/GPU over iterations 5-30 (harmonic mean), in one job on
+# 2026-11-27 (the 4-node recipe's own header quotes an earlier job):
+#   1 node (zaya1_8B-FP8-pretrain.yaml, micro/global batch 264/2112), two runs:
+#     24,466 and 24,620, median 24,543
+#   8 nodes (this recipe, micro/global batch 264/16896), three runs:
+#     24,118, 23,788 and 23,860, median 23,860 = 97.2% of 1 node (1,527,040 tokens/s)
+# A typical 8-node iteration takes about 1.40 s against 1.38 s on one node (the
+# median iteration rate is 98.6% of 1 node). Two to four iterations per run take
+# 0.2 to 0.7 s longer, with no cause visible in the logs (no network or RCCL
+# error near them).
+# The measurement patched train_iters 50 and eval_interval 50 into a copy of the
+# recipe; the committed train_iters: 30 (as in the single-node recipes) still covers
+# the iteration 5-30 window.
+#
+# Launch, one container per node and one primus-cli direct per container. The srun
+# and podman wrapper and the exports listed below are the measurement cluster's
+# (rootless Podman under Slurm); on another system only the inner primus-cli direct
+# command and the env: block matter.
+#   srun -N 8 --ntasks-per-node=1 podman run --rm --network host --ipc host \
+#     --security-opt seccomp=unconfined --cap-add SYS_PTRACE --group-add keep-groups \
+#     --device /dev/kfd --device /dev/dri --device /dev/infiniband --ulimit memlock=-1 \
+#     -e ROCR_VISIBLE_DEVICES -e 'NCCL_*' -e GLOO_SOCKET_IFNAME -e HF_HUB_OFFLINE -e SLURM_NODEID \
+#     -v "$PWD":/workspace/Primus docker.io/rocm/primus:v26.9 bash -c \
+#     'cd /workspace/Primus && NNODES=8 NODE_RANK=$SLURM_NODEID MASTER_ADDR=<node 0 IP> \
+#      MASTER_PORT=29500 GPUS_PER_NODE=8 bash runner/primus-cli direct --numa -- train pretrain \
+#      --config examples/megatron/configs/MI325X/zaya1_8B-FP8-8nodes-pretrain.yaml'
+# --numa binds each rank's CPUs and memory to its GPU's NUMA node with numactl,
+# which made FP8 steps faster on MI355X. It is a launcher option, not a config key.
+# Environment: env: below sets PYTORCH_HIP_ALLOC_CONF, NCCL_BUFFSIZE and
+# NVTE_USE_CAST_TRANSPOSE_TRITON. The launch script also exported these for the
+# RoCE fabric of the measurement cluster; they are site specific, adjust them to
+# your network: NCCL_SOCKET_IFNAME=eth1 GLOO_SOCKET_IFNAME=eth1 NCCL_IB_HCA=mlx5
+# NCCL_IB_GID_INDEX=3 NCCL_IB_TC=104 NCCL_CROSS_NIC=0 NCCL_NET_DISABLE_INTRA=1
+# NCCL_PXN_DISABLE=0 HF_HUB_OFFLINE=1. MASTER_ADDR is the IP of the first node's
+# fabric interface.
+
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:zaya1-fp8-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+# The runner enables Transformer Engine's Triton FP8 cast-transpose, which
+# autotunes once per new tensor shape. Expert token counts change every step,
+# so it keeps retuning and FP8 steps stall. The HIP cast kernel has no
+# per-shape cost.
+env:
+  NVTE_USE_CAST_TRANSPOSE_TRITON: "0"
+  PYTORCH_HIP_ALLOC_CONF: "expandable_segments:True"
+  # RCCL's default 4 MiB per-channel buffers need more device memory than this micro
+  # batch leaves once communicators span nodes. For BF16 at micro batch 352 that
+  # failed with HIP out of memory (a 6 MiB RCCL allocation) when the communicators
+  # were created on 2 nodes; 512 KiB fits on 2, 4 and 8 nodes on rocm/primus:v26.9.
+  # FP8 was only run with 512 KiB; the failure with default buffers was measured for
+  # BF16 only.
+  NCCL_BUFFSIZE: "524288"
+
+modules:
+  pre_trainer:
+    framework: megatron
+    config: pre_trainer.yaml
+
+    # Full ZAYA1-base shape lives in zaya1.yaml (80 stages, hidden 2048).
+    model: zaya1.yaml
+    overrides:
+      wandb_project: "Primus_Pretrain"
+      stderr_sink_level: DEBUG
+
+      log_avg_skip_iterations: 1
+      log_avg_reset_interval: 10
+
+      # 30-step mock-data run (data parallel 64). micro_batch_size 264 is the
+      # single-node recipe's; its comment says how it was chosen. The headroom to
+      # the 256 GiB per GPU stays small (about 2.5 GiB on one node) and
+      # NCCL_BUFFSIZE above keeps the multi-node communicators inside it. If
+      # another image, Primus-Turbo or Transformer Engine build, or other
+      # GPU-memory users run out of memory at evaluation, lower micro_batch_size
+      # in steps of 8 and set global_batch_size to micro_batch_size x 64.
+      train_iters: 30
+      micro_batch_size: 264
+      # One micro batch per GPU per step at DP=64.
+      # Must be divisible by micro_batch_size * data_parallel_size.
+      global_batch_size: 16896
+      seq_length: 128
+      max_position_embeddings: 4096
+
+      lr: 1.0e-5
+      min_lr: 0.0
+      lr_warmup_iters: 1
+      lr_decay_iters: null
+      lr_decay_style: cosine
+      weight_decay: 0.1
+      adam_beta1: 0.9
+      adam_beta2: 0.95
+      eod_mask_loss: true
+      init_method_std: 0.02
+
+      # Data parallel only. TP, PP, CP, EP and sequence parallel are rejected
+      # by zaya1_builder.
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 1
+      sequence_parallel: false
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+      gradient_accumulation_fusion: false
+
+      # ZAYA1 kernel paths (Zaya1TransformerConfig fields, off by default in
+      # zaya1_base.yaml): flash attention, the fused norm, CCA and MoE
+      # elementwise chains, and CCA's convolutions as GEMMs.
+      # zaya_router_defer_ar stays off: it gained under 1% on MI355X. The ZAYA1
+      # chunked cross-entropy (zaya_chunked_ce) stays off too: it rounds each
+      # chunk's output-layer weight gradient to bf16 before summing, below
+      # Megatron's own fp32 cross-entropy.
+      zaya_attn_flash: true
+      zaya_fuse_norm: true
+      zaya_fuse_cca: true
+      zaya_conv_gemm: true
+      zaya_fuse_moe: true
+      zaya_sort_dispatch: true
+
+      # Synthetic tokens. The mock-data patch forces NullTokenizer and
+      # clears these paths; vocab_size stays 262272 from zaya1.yaml.
+      mock_data: true
+      # No attention mask from the dataloader. With reset_attention_mask false
+      # it would be plain causal, which ZAYA1's attention applies without one,
+      # and the model would check it on the GPU and wait on the host for the
+      # answer every forward.
+      create_attention_mask_in_dataloader: false
+      train_data_path: null
+      valid_data_path: null
+      test_data_path: null
+      eval_interval: 100
+      eval_iters: 8
+
+      finetune: false
+      auto_continue_train: false
+      load: null
+      no_load_optim: null
+      no_load_rng: null
+      save: null
+      save_interval: 20000
+      no_save_optim: null
+      no_save_rng: null
+      disable_last_saving: true
+      ckpt_format: torch
+
+      # Off, so the experts run split as TE FP8 linears. Turbo's tensorwise FP8
+      # grouped GEMM (enable_primus_turbo and use_turbo_grouped_gemm) would run them
+      # as grouped GEMMs, but it quantizes all 16 experts with one scale where TE
+      # takes one per expert, and in training the losses drift further from main's
+      # than the split experts' do (measured on MI355X, not on MI325X).
+      enable_primus_turbo: false
+      use_turbo_attention: false
+      use_turbo_grouped_gemm: false
+
+      # Hybrid FP8: E4M3 forward, E5M2 backward. CCA Q/K/V/O and expert
+      # SwiGLU run as TE GEMMs. Router, conv, RMSNorm, attention, embeddings,
+      # and the tied logits projection stay in BF16.
+      # Tensorwise (current) scaling takes each scale from the tensor being
+      # cast, so FP8 is correct from the first step, including a cold start
+      # from a fresh or loaded checkpoint. Delayed scaling starts with an
+      # empty amax history and quantizes the first steps with scale 1.
+      fp8: hybrid
+      fp8_recipe: tensorwise
