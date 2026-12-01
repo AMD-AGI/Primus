@@ -438,7 +438,9 @@ def _matrix_loop_lines(loop: Optional[Dict[str, Any]]) -> List[str]:
     ]
     per_clk = loop.get("flops_per_cu_per_clk")
     if per_clk:
-        lines.append(f"    sustained {loop['dtype']} rate: {per_clk:.0f} FLOPs/CU/clock at the cycle-counter clock")
+        lines.append(
+            f"    sustained {loop['dtype']} rate: {per_clk:.0f} FLOPs/CU/clock at the cycle-counter clock"
+        )
     rate = loop.get("rate_clock_mhz")
     if rate:
         lines.append(
