@@ -243,16 +243,21 @@ match the reference checkpoints.
    export HYLO_PACKED_TRAIN_DATA="$PWD/data/hylo/packed/train"
    export HYLO_LLAMA32_1B_MEGATRON_CKPT="$PWD/data/hylo/megatron/llama32-1b"
    export HYLO_TOKENIZER_MODEL=/path/to/Llama-3.2-1B-Instruct
-   HYLO_M2_UPCYCLED_CKPT=/path/to/all-m2-reference-init HYLO_M2_ILD_OUTPUT=/path/to/m2-ild \
+   HYLO_M2_UPCYCLED_CKPT=/path/to/all-m2-reference-init PRIMUS_EXP_NAME=hylo-m2-ild \
      ./primus-cli direct -- train pretrain \
      --config examples/megatron/configs/MI300X/hylo_m2_1B-enhanced-ild-packed.yaml
-   HYLO_MLA_UPCYCLED_CKPT=/path/to/all-mla-upcycled HYLO_MLA_ILD_OUTPUT=/path/to/mla-ild \
+   HYLO_MLA_UPCYCLED_CKPT=/path/to/all-mla-upcycled PRIMUS_EXP_NAME=hylo-mla-ild \
      ./primus-cli direct -- train pretrain \
      --config examples/megatron/configs/MI300X/hylo_mla_1B-enhanced-ild-packed.yaml
    HYLO_GDN_UPCYCLED_CKPT=/path/to/all-gdn-upcycled HYLO_GDN_ILD_OUTPUT=/path/to/gdn-ild \
      ./primus-cli direct -- train pretrain \
      --config examples/megatron/configs/MI300X/hylo_gdn_1B-enhanced-ild-packed.yaml
    ```
+
+   Checkpoints go to `<workspace>/<work_group>/<user_name>/<exp_name>/checkpoints`,
+   `output/amd/root/hylo-m2-ild/checkpoints` with the defaults. A recipe's
+   `save:` value, and the `HYLO_*_OUTPUT` variable in it, only turn saving on:
+   Primus replaces any non-null `save` with that directory.
 
    `hylo_warmup_ratio: 0.01` sets the warmup the way the Trainer's `warmup_ratio` does,
    `ceil(0.01 * train_iters)` steps (70 of 6934), so `HYLO_ILD_TRAIN_ITERS` can change
@@ -281,10 +286,10 @@ match the reference checkpoints.
      --reference /path/to/reference-m2/model.safetensors --output-dir /path/to/reference-m2-megatron
    tools/hybrid/run_hylo_ild_eval.sh m2 reference /path/to/reference-m2-megatron data/hylo/packed/test \
      > eval-reference.log 2>&1
-   tools/hybrid/run_hylo_ild_eval.sh m2 final /path/to/m2-ild data/hylo/packed/test > eval-final.log 2>&1
+   tools/hybrid/run_hylo_ild_eval.sh m2 final output/amd/root/hylo-m2-ild/checkpoints data/hylo/packed/test > eval-final.log 2>&1
    python tools/hybrid/summarize_hylo_ild_eval.py final=eval-final.log reference=eval-reference.log
    python tools/hybrid/compare_hylo_ild_to_reference.py --kind m2 --shared-random-init \
-     --ours /path/to/m2-ild --init /path/to/all-m2-reference-init \
+     --ours output/amd/root/hylo-m2-ild/checkpoints --init /path/to/all-m2-reference-init \
      --reference /path/to/reference-m2/model.safetensors \
      --dense /path/to/Llama-3.2-1B-Instruct/model.safetensors
    ```

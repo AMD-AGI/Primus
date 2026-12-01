@@ -4,7 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import json
 from argparse import Namespace
+from pathlib import Path
 
 import pytest
 import torch
@@ -454,6 +456,93 @@ def test_assemble_ild_takes_extra_states_from_the_source_layer():
     }
     with pytest.raises(ValueError, match="layout mismatch"):
         assemble_ild_state_dict(base, missing_weight, mla, pattern)
+
+
+def test_mla_svd_matches_checked_in_hylo_reference():
+    # Products of HyLo's own re_init_q / re_init_kv factors at small widths:
+    # singular-vector signs vary between LAPACK builds, the products do not.
+    ref = json.loads((Path(__file__).parent / "fixtures" / "hylo_mla_svd_reference.json").read_text())
+    w = ref["widths"]
+    gen = torch.Generator().manual_seed(w["seed"])
+    q = torch.randn(w["heads"] * w["head_dim"], w["hidden"], generator=gen)
+    k = torch.randn(w["kv_heads"] * w["head_dim"], w["hidden"], generator=gen)
+    v = torch.randn(w["kv_heads"] * w["head_dim"], w["hidden"], generator=gen)
+    q_down, q_up = hylo_reinit_q(q, w["q_rank"], w["heads"], w["head_dim"], w["nope"], w["rope"])
+    kv_down, kv_up = hylo_reinit_kv(
+        k, v, w["kv_heads"], w["head_dim"], w["kv_heads"], w["kv_rank"], w["nope"], w["rope"], w["v_head"]
+    )
+    rank = w["kv_rank"]
+    expected = {
+        key: torch.tensor(ref[key], dtype=torch.float64) for key in ref if key not in ("source", "widths")
+    }
+    torch.testing.assert_close(q_up.double() @ q_down.double(), expected["q_b_at_q_a"], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(
+        kv_up.double() @ kv_down[:rank].double(), expected["kv_b_at_kv_a"], rtol=1e-5, atol=1e-5
+    )
+    torch.testing.assert_close(kv_down[rank:].double(), expected["kv_a_rope_rows"], rtol=0, atol=1e-7)
+
+
+def test_report_lists_every_tensor_left_at_hybrid_init():
+    hidden = 4
+    dense = _dense_state(num_layers=3, hidden=hidden, ffn=8, attn_out=1)
+    del dense["output_layer.weight"]
+    for index in (1, 2):
+        dense[f"decoder.layers.{index}.self_attention.linear_qkv.weight"] = torch.ones(12, hidden)
+    del dense["decoder.layers.1.self_attention.linear_proj.weight"]
+    dense["decoder.layers.2.self_attention.linear_proj.weight"] = torch.ones(hidden, hidden)
+    hybrid = _hybrid_state("*-M-M-", hidden=hidden, ffn=8)
+    hybrid["decoder.layers.0.self_attention.linear_q_down_proj.weight"] = torch.zeros(2, hidden)
+    gdn_rows = 2 * 4 + 2 * 4 + 2 * 2
+    hybrid["decoder.layers.2.mixer.in_proj.weight"] = torch.zeros(gdn_rows, hidden)
+    hybrid["decoder.layers.2.mixer.out_proj.weight"] = torch.zeros(hidden, 4)
+    hybrid["decoder.layers.4.mixer.in_proj.weight"] = torch.zeros(2 * 8 + 2 * 8 + 4, hidden)
+    hybrid["decoder.layers.4.mixer.out_proj.weight"] = torch.zeros(hidden, 8)
+    hybrid["decoder.layers.4.mixer.D"] = torch.ones(4)
+    gdn = dict(gdn_num_key_heads=2, gdn_key_head_dim=2, gdn_num_value_heads=2, gdn_value_head_dim=2)
+    layout = UpcycleLayout(
+        num_attention_heads=2,
+        num_query_groups=2,
+        head_dim=2,
+        linear_type="gdn",
+        mamba_d_inner=8,
+        mamba_d_xb=8,
+        mamba_nheads=4,
+        **gdn,
+    )
+    upcycled, report = upcycle_state_dict(dense, hybrid, "*-M-M-", layout)
+
+    # Tied dense embeddings leave an untied hybrid head at its init.
+    assert report.global_left_initialized == ["output_layer.weight"]
+    assert torch.equal(upcycled["output_layer.weight"], hybrid["output_layer.weight"])
+    # MLA without ranks keeps its output projection too.
+    assert "decoder.layers.0.self_attention.linear_proj.weight" in report.attention_left_initialized
+    # GDN without a dense linear_proj, and Mamba-2 whose d_inner != hidden.
+    assert "decoder.layers.2.mixer.out_proj.weight" in report.attention_left_initialized
+    assert report.attention_shape_mismatch == ["decoder.layers.4.mixer.out_proj.weight"]
+    assert torch.equal(
+        upcycled["decoder.layers.4.mixer.out_proj.weight"], hybrid["decoder.layers.4.mixer.out_proj.weight"]
+    )
+    assert report.mixer_layers_left_initialized == []
+
+
+def test_kda_mixer_is_told_from_its_tensors_and_stays_at_hybrid_init():
+    hidden = 4
+    dense = _dense_state(num_layers=1, hidden=hidden, ffn=8, attn_out=1)
+    hybrid = _hybrid_state("M-", hidden=hidden, ffn=8)
+    hybrid["decoder.layers.0.mixer.f_b_proj.weight"] = torch.zeros(4, 2)
+    # KDA configs set the GDN head counts as well.
+    layout = layout_from_args(
+        Namespace(num_attention_heads=2, num_query_groups=2, hidden_size=hidden, kv_channels=2),
+        Namespace(
+            linear_num_key_heads=2, linear_key_head_dim=2, linear_num_value_heads=2, linear_value_head_dim=2
+        ),
+    )
+    assert layout.linear_type == "gdn"
+    upcycled, report = upcycle_state_dict(dense, hybrid, "M-", layout)
+    assert report.mixer_layers_left_initialized == [0]
+    assert torch.equal(
+        upcycled["decoder.layers.0.mixer.in_proj.weight"], hybrid["decoder.layers.0.mixer.in_proj.weight"]
+    )
 
 
 def test_layout_reads_query_groups_only_under_group_query_attention():
