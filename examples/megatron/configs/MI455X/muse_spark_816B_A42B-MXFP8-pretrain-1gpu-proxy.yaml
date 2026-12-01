@@ -7,10 +7,13 @@
 #     FP8 grouped GEMMs are gfx950-only, so these take Turbo's default backend on gfx1250.
 # Master weights, attention, norms and the LM head stay BF16.
 #
-# BLOCKED on gfx1250 for now: Transformer Engine refuses MXFP8 there at startup ("Device arch
-# gfx95x or newer is required for MXFP8 execution"; its check admits gfx950 only, "TODO: enable
-# for gfx1250 when GEMM is available"), and Primus-Turbo runs the same check before its own MXFP8
-# path. Kept so the run can be retried as soon as TE / Turbo enable MXFP8 on gfx1250.
+# DO NOT RUN on gfx1250 for now. Until mi455x_v7 (#1568) this config was refused at startup. It
+# no longer is: an MXFP8 run on gfx1250 goes through when Primus-Turbo quantizes, with Transformer
+# Engine's autocast off (so the dense linears above run BF16) and the expert grouped GEMMs on
+# Primus-Turbo's MXFP8 grouped GEMM. The one end-to-end run at this expert shape (hidden 8192,
+# latent 4096, 64 experts per GPU) hung the GPU in the first training step, about a second after
+# the grouped GEMM's first launch (AMD-AGI/Primus-Turbo#668, Known issues). The cause is not
+# established and the run has not been repeated.
 #
 # Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
