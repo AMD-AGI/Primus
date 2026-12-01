@@ -20,13 +20,16 @@
 # tokens/s/GPU, TFLOP/s/GPU, efficiency, peak GiB:
 #   1 node (reference):    29,728  352.1  100%   240.5
 #   4 nodes (this recipe): 28,834  341.5  97.0%  240.0
-# No NCCL_BUFFSIZE was set (RCCL default buffers). At 8 nodes the peak is about
-# 20 GiB above one node (259.7 GiB of 288 GiB), so this recipe at micro batch 208
-# keeps about 28 GiB free; a larger micro batch, another image or another RCCL
-# build could need NCCL_BUFFSIZE there too (untested).
+# No NCCL_BUFFSIZE was set (RCCL default buffers). At 4 nodes the peak is about the
+# same as on one node (240.0 against 240.5 GiB of 288 GiB), so this recipe at micro
+# batch 208 keeps about 48 GiB free. At 8 nodes the peak is about 20 GiB above one
+# node (259.7 GiB); a larger micro batch, another image or another RCCL build could
+# need NCCL_BUFFSIZE there too (untested).
 # FP8 has slow first steps (2.7 to 14.0 s against about 0.9 s at steady state, up to
 # step 10); the median skips them, a harmonic mean over steps 5 to 30 would read
-# 53.3% (4 nodes) and 64.5% (8 nodes).
+# 53.3% (4 nodes) and 64.5% (8 nodes). Inside steps 11 to 30, step 12 took 4.4 s on
+# 4 nodes; the median ignores it, while the mean step time over steps 11 to 30 gives
+# 81.5% (4 nodes) and 96.2% (8 nodes).
 
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}

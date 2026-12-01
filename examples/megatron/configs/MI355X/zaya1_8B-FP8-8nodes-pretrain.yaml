@@ -26,7 +26,9 @@
 # build could need NCCL_BUFFSIZE there too (untested).
 # FP8 has slow first steps (2.7 to 14.0 s against about 0.9 s at steady state, up to
 # step 10); the median skips them, a harmonic mean over steps 5 to 30 would read
-# 53.3% (4 nodes) and 64.5% (8 nodes).
+# 53.3% (4 nodes) and 64.5% (8 nodes). Inside steps 11 to 30, step 12 took 4.4 s on
+# 4 nodes; the median ignores it, while the mean step time over steps 11 to 30 gives
+# 81.5% (4 nodes) and 96.2% (8 nodes).
 
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
