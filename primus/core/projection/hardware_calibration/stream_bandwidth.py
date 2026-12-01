@@ -31,7 +31,10 @@ STREAM is the ceiling; a training layer's memory-bound kernels (norms, RoPE,
 SwiGLU, residual adds, layout copies) sustain only part of it.  rocprofv3
 FETCH_SIZE / WRITE_SIZE counters on a Llama-3-8B layer (fwd+bwd, MI325X)
 put them at 72 % of STREAM in aggregate (3.41 of 4.76 TB/s), so the workload
-bandwidth is ``STREAM x STREAM_WORKLOAD_DERATE``.
+bandwidth is ``STREAM x STREAM_WORKLOAD_DERATE``.  When the counters of the
+run at hand are available (``PRIMUS_HBM_COUNTER_PROFILE``, see
+``counter_bandwidth``) the workload bandwidth is the one they measured,
+limited to what STREAM reaches on the GPU.
 
 The profilers price memory traffic as ``peak x fraction`` with fractions
 fitted against the spec peak, anchored at ``_ACTIVATION_BW_FRACTION`` (0.566)
@@ -46,8 +49,12 @@ from __future__ import annotations
 
 import contextlib
 import os
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
+from primus.core.projection.hardware_calibration.counter_bandwidth import (
+    COUNTER_PROFILE_ENV,
+    counter_workload_bandwidth_gbps,
+)
 from primus.core.projection.hardware_calibration.device_info import run_until_settled
 from primus.core.projection.module_profilers.moe_mlp import _ACTIVATION_BW_FRACTION
 
@@ -163,17 +170,54 @@ def stream_workload_derate() -> float:
     return derate
 
 
-def derive_model_hbm_bandwidth(sustained_gbps: float, derate: Optional[float] = None) -> Dict[str, float]:
-    """Turn a STREAM result into the workload bandwidth and the model's peak-equivalent."""
+_counter_cache: Dict[tuple, Optional[float]] = {}
+
+
+def counter_profile_bandwidth_gbps() -> Optional[float]:
+    """Workload bandwidth from the ``PRIMUS_HBM_COUNTER_PROFILE`` counters, or *None* without a profile."""
+    path = os.getenv(COUNTER_PROFILE_ENV)
+    if not path:
+        return None
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        key = (path, None)
+    if key not in _counter_cache:
+        _counter_cache.clear()
+        _counter_cache[key] = counter_workload_bandwidth_gbps(path)["workload_bandwidth_gbps"]
+    return _counter_cache[key]
+
+
+def derive_model_hbm_bandwidth(
+    sustained_gbps: float, derate: Optional[float] = None, counter_gbps: Optional[float] = None
+) -> Dict[str, Any]:
+    """Turn a STREAM result into the workload bandwidth and the model's peak-equivalent.
+
+    The workload bandwidth is, in this order: ``STREAM x derate`` for an explicit *derate*; the bandwidth the
+    hardware counters measured on the workload's memory-bound kernels (*counter_gbps*, else the
+    ``PRIMUS_HBM_COUNTER_PROFILE`` profile), limited to this GPU's STREAM result; ``STREAM x`` the default or
+    ``PRIMUS_HBM_STREAM_DERATE`` derate.
+    """
+    source = "stream-derate"
     if derate is None:
-        derate = stream_workload_derate()
+        if counter_gbps is None:
+            counter_gbps = counter_profile_bandwidth_gbps()
+        if counter_gbps and sustained_gbps > 0:
+            derate = min(1.0, counter_gbps / sustained_gbps)
+            source = "counters"
+        else:
+            derate = stream_workload_derate()
     workload = sustained_gbps * derate
-    return {
+    out: Dict[str, Any] = {
         "stream_derate": derate,
         "workload_bandwidth_gbps": workload,
+        "workload_bandwidth_source": source,
         "model_reference_fraction": _ACTIVATION_BW_FRACTION,
         "model_hbm_bandwidth_gbps": workload / _ACTIVATION_BW_FRACTION,
     }
+    if source == "counters":
+        out["counter_bandwidth_gbps"] = counter_gbps
+    return out
 
 
 def analyze_memory_clock(

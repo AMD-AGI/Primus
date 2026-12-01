@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 import yaml
 
 from primus.core.projection.power.cost import CostModel, cap_sweep, format_sweep_row
+from primus.core.projection.power.fleet import FleetConfig, GroupSolution
 from primus.core.projection.power.footprint import (
     IterationBreakdown,
     WorkloadFootprint,
@@ -53,6 +54,7 @@ class PowerConfig:
     cost: Dict[str, Any] = field(default_factory=dict)
     cap_sweep_w: List[float] = field(default_factory=list)
     kernel_factors: List[KernelFactor] = field(default_factory=list)
+    fleet: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_yaml(cls, path: Optional[str]) -> "PowerConfig":
@@ -82,6 +84,7 @@ class PowerConfig:
             cost=dict(doc.get("cost", {}) or {}),
             cap_sweep_w=[float(c) for c in power.get("cap_sweep_w", []) or []],
             kernel_factors=[KernelFactor.from_dict(k) for k in power.get("kernel_factors", []) or []],
+            fleet=dict(power.get("fleet", {}) or {}),
         )
         if doc.get("gpu_power_profiles"):
             # A fitted profile file passed directly as --power-config.
@@ -105,10 +108,25 @@ class PowerReport:
     capacity: List[Dict[str, Any]] = field(default_factory=list)
     cost: CostModel = field(default_factory=CostModel)
     cap_sweep: List[Dict[str, Any]] = field(default_factory=list)
+    # Set when the config describes GPU-to-GPU variation or a thermal limit; the rates and powers below then
+    # describe the group (a synchronous group runs at its slowest GPU), and ``solution`` the nominal GPU.
+    group: Optional[GroupSolution] = None
+
+    @property
+    def iteration_ms(self) -> float:
+        return self.group.iteration_ms if self.group else self.solution.iteration_ms
+
+    @property
+    def avg_power_w(self) -> float:
+        return self.group.avg_power_w if self.group else self.solution.avg_power_w
+
+    @property
+    def feasible(self) -> bool:
+        return self.solution.feasible and (self.group.feasible if self.group else True)
 
     @property
     def capped_tokens_per_s_per_gpu(self) -> float:
-        t = self.solution.iteration_ms
+        t = self.iteration_ms
         return self.tokens_per_iteration * 1000.0 / t / self.num_gpus if t > 0 and self.num_gpus else 0.0
 
     @property
@@ -116,15 +134,15 @@ class PowerReport:
         """GPU energy per token (all GPUs of the job)."""
         if self.tokens_per_iteration <= 0:
             return 0.0
-        return self.solution.energy_per_iteration_j * self.num_gpus / self.tokens_per_iteration
+        return self.avg_power_w * self.iteration_ms / 1000.0 * self.num_gpus / self.tokens_per_iteration
 
     @property
     def tokens_per_joule_per_gpu(self) -> float:
-        p = self.solution.avg_power_w
+        p = self.avg_power_w
         return self.capped_tokens_per_s_per_gpu / p if p > 0 else 0.0
 
     def cluster(self):
-        return cluster_power(self.num_nodes, self.solution.avg_power_w, self.infra)
+        return cluster_power(self.num_nodes, self.avg_power_w, self.infra)
 
     def as_dict(self) -> Dict[str, Any]:
         cp = self.cluster()
@@ -135,13 +153,14 @@ class PowerReport:
             "footprint": self.footprint.as_dict(),
             "breakdown": self.breakdown.as_dict(),
             "solution": self.solution.as_dict(),
+            "group": self.group.as_dict() if self.group else None,
             "capped_tokens_per_s_per_gpu": self.capped_tokens_per_s_per_gpu,
             "energy_per_token_j": self.energy_per_token_j,
             "tokens_per_joule_per_gpu": self.tokens_per_joule_per_gpu,
             "cluster": cp.as_dict(),
             "capacity": self.capacity,
             "cost": self.cost.as_dict() if self.cost.configured else None,
-            "efficiency": self.cost.metrics(self.capped_tokens_per_s_per_gpu, self.solution.avg_power_w),
+            "efficiency": self.cost.metrics(self.capped_tokens_per_s_per_gpu, self.avg_power_w),
             "cap_sweep": self.cap_sweep,
         }
 
@@ -175,11 +194,19 @@ class PowerReport:
         print(f"   Avg Power/GPU: {s.avg_power_w:.1f} W (peak phase {s.peak_phase_power_w:.1f} W)")
         print(f"   Effective Clock: {s.effective_clock_fraction * self.profile.peak_clock_mhz:.0f} MHz")
         print(f"   Power-Capped Step Time: {s.iteration_ms:.3f} ms (slowdown {s.slowdown:.3f}x)")
+        g = self.group
+        if g is not None:
+            clocks = [u.solution.effective_clock_fraction for u in g.units]
+            print(
+                f"   GPU Group ({g.coupling}, {len(g.units)} GPUs): step time {g.iteration_ms:.3f} ms "
+                f"({g.rate_factor:.3f}x the nominal GPU's rate), clock {min(clocks) * 100:.1f}-{max(clocks) * 100:.1f}%, "
+                f"avg power {g.avg_power_w:.1f} W, thermally limited GPUs: {g.thermally_limited_units}"
+            )
         print(f"   Power-Capped Throughput: {self.capped_tokens_per_s_per_gpu:,.0f} tokens/s per GPU")
         print(f"   Energy/Token (GPU): {self.energy_per_token_j:.4f} J")
         print(f"   Tokens/J/GPU: {self.tokens_per_joule_per_gpu:.3f}")
         if self.cost.configured:
-            eff = self.cost.metrics(self.capped_tokens_per_s_per_gpu, s.avg_power_w)
+            eff = self.cost.metrics(self.capped_tokens_per_s_per_gpu, self.avg_power_w)
             print(
                 f"   Cost/GPU-hour: ${eff['gpu_hour_usd']:.4f} (energy {eff['energy_share'] * 100:.1f}%) | "
                 f"Tokens/$: {eff['tokens_per_dollar']:,.0f} | Perf/W/$: {eff['perf_per_watt_per_dollar']:.5f}"
@@ -191,8 +218,8 @@ class PowerReport:
         )
         if cp.racks is not None:
             print(f"   Racks @ {self.infra.rack_power_kw:.0f} kW: {cp.racks}")
-        print(f"   Power Feasible: {'yes' if s.feasible else 'no'}")
-        for w in s.warnings:
+        print(f"   Power Feasible: {'yes' if self.feasible else 'no'}")
+        for w in list(s.warnings) + (list(g.warnings) if g is not None else []):
             print(f"   WARNING: {w}")
         if self.capacity:
             print("   Capacity plan (fixed power budget):")
@@ -242,12 +269,15 @@ def project_power(
     hardware_config: Optional[Dict[str, Any]] = None,
     base_clock_mhz: Optional[float] = None,
     cap_sweep_w: Optional[List[float]] = None,
+    hardware_calibration: Optional[Dict[str, Any]] = None,
 ) -> Optional[PowerReport]:
     """Per-GPU power for one projected iteration, rolled up to the cluster.
 
     *base_clock_mhz* is the compute clock the performance projection's times
     correspond to (``--gpu-clock-mhz``, or the bench GPU's measured effective
-    clock); the profile's peak clock when omitted.
+    clock); the profile's peak clock when omitted.  *hardware_calibration* is
+    the benchmark's calibration payload; with ``power.fleet.from_calibration``
+    its per-GPU clocks describe the GPU-to-GPU variation.
     """
     config = config or PowerConfig()
     arch = config.gpu_arch or gpu_arch
@@ -268,6 +298,21 @@ def project_power(
     s0 = min(1.0, float(base_clock_mhz) / profile.peak_clock_mhz) if base_clock_mhz else 1.0
     solution = model.solve(phases, cap_w=cap, cap_mode=mode, base_clock_fraction=s0)
 
+    fleet = FleetConfig.from_dict(config.fleet)
+    if fleet.from_calibration and not fleet.use_calibration(hardware_calibration) and not fleet.configured:
+        print("[Primus:Power] power.fleet.from_calibration: no per-GPU clocks in the hardware calibration.")
+    if fleet.configured and (config.model or "parametric").lower() != "parametric":
+        print("[Primus:Power] WARNING: power.fleet needs the parametric power model; ignoring it.")
+        fleet = FleetConfig()
+
+    def solve_at(c: float) -> Dict[str, Any]:
+        """Step time, average power and feasibility at cap *c*, for the group when one is configured."""
+        if fleet.configured:
+            grp = fleet.solve(profile, phases, num_gpus, cap_w=c, cap_mode=mode, base_clock_fraction=s0)
+            return {"iteration_ms": grp.iteration_ms, "avg_power_w": grp.avg_power_w, "feasible": grp.feasible}
+        sol = model.solve(phases, cap_w=c, cap_mode=mode, base_clock_fraction=s0)
+        return {"iteration_ms": sol.iteration_ms, "avg_power_w": sol.avg_power_w, "feasible": sol.feasible}
+
     hw = hardware_config or {}
     infra_defaults = {"gpus_per_node": gpus_per_node}
     if hw.get("nics_per_node") is not None:
@@ -286,15 +331,17 @@ def project_power(
         infra=infra,
         cost=CostModel.from_dict(config.cost, pue=infra.pue),
     )
+    if fleet.configured:
+        report.group = fleet.solve(profile, phases, num_gpus, cap_w=cap, cap_mode=mode, base_clock_fraction=s0)
 
     sweep_caps = list(cap_sweep_w or config.cap_sweep_w or [])
     if sweep_caps:
 
         def at_sweep_cap(c: float) -> Dict[str, Any]:
-            sol = model.solve(phases, cap_w=c, cap_mode=mode, base_clock_fraction=s0)
-            t = sol.iteration_ms
+            sol = solve_at(c)
+            t = sol["iteration_ms"]
             tps = tokens_per_iteration * 1000.0 / t / num_gpus if t > 0 and num_gpus else 0.0
-            return {"tokens_per_s_per_gpu": tps, "avg_power_w": sol.avg_power_w, "feasible": sol.feasible}
+            return {"tokens_per_s_per_gpu": tps, "avg_power_w": sol["avg_power_w"], "feasible": sol["feasible"]}
 
         report.cap_sweep = cap_sweep(sweep_caps, at_sweep_cap, report.cost)
 
@@ -304,10 +351,10 @@ def project_power(
         caps = cap_cfg.get("caps_w") or [profile.tbp_w * f for f in (1.0, 0.9, 0.8, 0.7, 0.6)]
 
         def at_cap(c: float) -> Dict[str, float]:
-            sol = model.solve(phases, cap_w=c, cap_mode=mode, base_clock_fraction=s0)
-            t = sol.iteration_ms
+            sol = solve_at(c)
+            t = sol["iteration_ms"]
             tps = tokens_per_iteration * 1000.0 / t / num_gpus if t > 0 and num_gpus else 0.0
-            return {"tokens_per_s_per_gpu": tps, "avg_power_w": sol.avg_power_w}
+            return {"tokens_per_s_per_gpu": tps, "avg_power_w": sol["avg_power_w"]}
 
         options = capacity_plan(
             budget_w=float(budget_kw) * 1000.0,

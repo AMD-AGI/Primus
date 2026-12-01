@@ -111,7 +111,7 @@ export HSA_NO_SCRATCH_RECLAIM=1
 Before the layer benchmark, each bench GPU measures its compute clock and memory bandwidth. Both are printed and saved in the bench artifact.
 
 - **Compute clock.** The workload's largest GEMMs are timed in the workload's precision (bf16, fp8, or native MXFP8/MXFP4 where the GPU supports it, else fp8) once SCLK has settled. The effective clock is the one at which Origami's predicted time matches the measured time; MX GEMMs, which Origami does not model, use the live SCLK. Use the printed `--gpu-clock-mhz` to simulate at that clock.
-- **Memory bandwidth.** STREAM (copy/scale/add/triad on 1 GiB arrays) runs once MCLK has settled, and the best kernel gives the sustained bandwidth. This is derated by 0.72, based on measurements on the earlier generation (MI325X), and the projection's memory-bound terms use the result instead of the spec peak.
+- **Memory bandwidth.** STREAM (copy/scale/add/triad on 1 GiB arrays) runs once MCLK has settled, and the best kernel gives the sustained bandwidth. This is derated by 0.72, based on measurements on the earlier generation (MI325X), and the projection's memory-bound terms use the result instead of the spec peak. With `--hbm-counter-profile` (a `rocprofv3` FETCH_SIZE / WRITE_SIZE profile of the workload, see [power projection](power-projection.md#memory-bandwidth-from-hardware-counters)) the fixed derate is replaced by the bandwidth the workload's memory-bound kernels actually reached.
 
 Opt out with `--skip-hw-calibration`. Override the bandwidth with `--hbm-bandwidth-gbps`.
 
@@ -193,6 +193,7 @@ primus-cli [global-options] <mode> [mode-args] -- projection {memory,performance
 | `--gpu-arch` | Target architecture for simulation (for example `mi300x`, `gfx942`, `mi355x`, `gfx950`); can use `PRIMUS_GPU_ARCH`. |
 | `--gpu-clock-mhz` | Override GPU clock in MHz for simulation; can use `PRIMUS_GPU_CLOCK_MHZ`. |
 | `--hbm-bandwidth-gbps` | Override the peak-equivalent HBM bandwidth (GB/s) for memory-bound terms; takes precedence over the benchmark-mode STREAM calibration and the `--gpu-arch` profile. Can use `PRIMUS_HBM_BANDWIDTH_GBPS`. |
+| `--hbm-counter-profile` | Directory with a `rocprofv3` FETCH_SIZE and WRITE_SIZE profile of the workload. Benchmark mode then takes the workload HBM bandwidth from the bytes its memory-bound kernels moved instead of the fixed STREAM derate. Can use `PRIMUS_HBM_COUNTER_PROFILE`. |
 | `--skip-hw-calibration` | Skip the benchmark-mode compute-clock and STREAM-bandwidth calibration (also `PRIMUS_BENCH_SKIP_HW_CALIB=1`). Accepted by `memory`, `performance`, and `both`. |
 | `--pipeline-schedule-algorithm` | Pipeline simulation scheduler (`auto`, zero-bubble variants, or `all` for comparison). |
 | `--enable-zero-bubble` | Enable zero-bubble pipeline scheduling for projection. |

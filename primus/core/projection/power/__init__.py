@@ -12,6 +12,10 @@ Entry points:
 * :func:`fit_power_profile` / :func:`load_telemetry` -- calibrate the model to
   measured telemetry.
 * :func:`measure_window` -- validated GPU power and energy over a load window.
+* :class:`ThrottleWindow` -- share of a load window the firmware throttled each
+  GPU, by reason (power limit, temperature).
+* :func:`solve_group` -- a group of GPUs that differ in clocked power and
+  cooling, coupled as a synchronous step or as independent replicas.
 * :func:`capacity_plan` -- cluster throughput under a facility power budget.
 * :class:`CostModel` / :func:`cap_sweep` -- cost per GPU-hour, tokens/$ and
   perf/W/$ across candidate power caps.
@@ -56,6 +60,24 @@ from primus.core.projection.power.telemetry import (
     load_telemetry_files,
     make_telemetry_sampler,
 )
+from primus.core.projection.power.fleet import (
+    FleetConfig,
+    GPUUnit,
+    GroupSolution,
+    ThermalPath,
+    clocked_factors,
+    fit_thermal_path,
+    fit_thermal_transient,
+    solve_group,
+    units_from_spread,
+)
+from primus.core.projection.power.throttle import (
+    ThrottleCounters,
+    ThrottleShares,
+    ThrottleWindow,
+    make_throttle_readers,
+    throttle_shares,
+)
 from primus.core.projection.power.window import (
     MeasurementWindow,
     WindowMeasurement,
@@ -64,7 +86,21 @@ from primus.core.projection.power.window import (
 
 __all__ = [
     "CostModel",
+    "FleetConfig",
     "GPUPowerProfile",
+    "GPUUnit",
+    "GroupSolution",
+    "ThermalPath",
+    "ThrottleCounters",
+    "ThrottleShares",
+    "ThrottleWindow",
+    "clocked_factors",
+    "fit_thermal_path",
+    "fit_thermal_transient",
+    "make_throttle_readers",
+    "solve_group",
+    "throttle_shares",
+    "units_from_spread",
     "InfraConfig",
     "IterationBreakdown",
     "MeasurementWindow",

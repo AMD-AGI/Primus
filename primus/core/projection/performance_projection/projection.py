@@ -3924,6 +3924,9 @@ def _run_power_projection(
         hardware_config=hardware_config_dict,
         base_clock_mhz=_projected_base_clock_mhz(args, profiling_results),
         cap_sweep_w=getattr(args, "power_cap_sweep_w", None),
+        hardware_calibration=(
+            profiling_results.get("_hardware_calibration") if isinstance(profiling_results, dict) else None
+        ),
     )
     return report
 
@@ -4482,6 +4485,9 @@ def _launch_projection(args, overrides):
         raise FileNotFoundError(f"[Primus:Performance Projection] Config file '{cfg_path}' not found.")
 
     set_hbm_bandwidth_override(getattr(args, "hbm_bandwidth_gbps", None))
+    if getattr(args, "hbm_counter_profile", None):
+        # Read by the hardware calibration, in this process and in the benchmark ranks it launches.
+        os.environ["PRIMUS_HBM_COUNTER_PROFILE"] = str(args.hbm_counter_profile)
     set_calibrated_hbm_bandwidth(None)
     _POWER_INPUTS.clear()
 

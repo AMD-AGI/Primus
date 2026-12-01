@@ -265,6 +265,11 @@ def window_path_for(out: str) -> str:
 
 def run_power_sample(args) -> int:
     from primus.core.projection.power.telemetry import make_telemetry_sampler
+    from primus.core.projection.power.throttle import (
+        ThrottleWindow,
+        make_throttle_readers,
+        summarize_shares,
+    )
     from primus.core.projection.power.window import MeasurementWindow, measure_window
 
     interval_s = args.interval_ms / 1000.0
@@ -275,16 +280,21 @@ def run_power_sample(args) -> int:
     what = f"'{args.command}'" if args.command else f"{args.duration_s:.0f} s"
     print(f"[Primus:Power] Sampling GPU(s) {', '.join(map(str, args.device))} during {what} ...")
     returncode = 0
+    # Throttle residency over the load window: how much of it the firmware held the clock down, and why.
+    throttle = ThrottleWindow(make_throttle_readers(args.device))
+    throttle_shares = []
     with contextlib.ExitStack() as stack:
         for s in samplers:
             stack.enter_context(s)
         time.sleep(roll)
         start = time.time()
+        throttle.start()
         if args.command:
             argv = args.command if os.name == "nt" else shlex.split(args.command)
             returncode = subprocess.run(argv).returncode
         else:
             time.sleep(args.duration_s)
+        throttle_shares = throttle.stop()
         end = time.time()
         time.sleep(roll)
 
@@ -300,11 +310,18 @@ def run_power_sample(args) -> int:
         "returncode": returncode,
         "measurement": measurement.as_dict(),
     }
+    if throttle_shares:
+        doc["throttle"] = {
+            "summary": summarize_shares(throttle_shares),
+            "devices": [s.as_dict() for s in throttle_shares],
+        }
     window_path = window_path_for(args.out)
     with open(window_path, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2)
     print(f"[Primus:Power] {len(samples)} samples -> {args.out}; window -> {window_path}")
     print(f"  {measurement.describe()}")
+    for s in throttle_shares:
+        print(f"  Throttle GPU {s.device}: {s.describe()}")
     if returncode:
         print(f"  WARNING: command exited with {returncode}")
     return returncode

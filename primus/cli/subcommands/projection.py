@@ -443,6 +443,19 @@ def _add_performance_args(parser):
             "The benchmark-mode report prints the value to reuse here.\n"
         ),
     )
+    parser.add_argument(
+        "--hbm-counter-profile",
+        type=str,
+        required=False,
+        default=None,
+        help=(
+            "rocprofv3 counter profile of the workload: a directory holding the\n"
+            "output of one run with --pmc FETCH_SIZE and one with --pmc WRITE_SIZE\n"
+            "(each with --kernel-trace --output-format csv). Benchmark mode then takes the\n"
+            "workload HBM bandwidth from the bytes its memory-bound kernels moved\n"
+            "instead of the fixed STREAM derate. Also PRIMUS_HBM_COUNTER_PROFILE.\n"
+        ),
+    )
     _add_pipeline_schedule_algorithm_arg(parser)
     # Projection-specific overrides.
     parser.add_argument(

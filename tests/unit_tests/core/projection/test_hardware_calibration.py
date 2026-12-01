@@ -536,6 +536,7 @@ def test_analyze_memory_clock_without_spec():
 def clean_hbm_override(monkeypatch):
     monkeypatch.delenv(HBM_BANDWIDTH_ENV, raising=False)
     monkeypatch.delenv(STREAM_DERATE_ENV, raising=False)
+    monkeypatch.delenv("PRIMUS_HBM_COUNTER_PROFILE", raising=False)
     set_hbm_bandwidth_override(None)
     set_calibrated_hbm_bandwidth(None)
     yield
@@ -589,6 +590,153 @@ def test_calibrated_bandwidth_uses_slowest_healthy_rank(clean_hbm_override, monk
     # A derate set when a saved bench is loaded applies to its STREAM result.
     monkeypatch.setenv(STREAM_DERATE_ENV, "0.36")
     assert calibrated_model_hbm_bandwidth_gbps(payload) == pytest.approx(slowest / 2)
+
+
+# ---------------------------------------------------------------------------
+# Workload bandwidth from hardware counters
+# ---------------------------------------------------------------------------
+
+_COUNTER_HEADER = (
+    '"Correlation_Id","Dispatch_Id","Agent_Id","Queue_Id","Process_Id","Thread_Id","Grid_Size","Kernel_Id",'
+    '"Kernel_Name","Workgroup_Size","LDS_Block_Size","Scratch_Size","Arg_Size","Accum_Arg_Size","Sleep_Time",'
+    '"Start_Timestamp","End_Timestamp","Counter_Name","Counter_Value"'
+)
+
+
+def _counter_rows(dispatch, kernel, start_ns, dur_ns, read_gb, write_gb, with_times=True):
+    """Two CSV rows (FETCH_SIZE, WRITE_SIZE in KiB) of one dispatch."""
+    start, end = (start_ns, start_ns + dur_ns) if with_times else (0, 0)
+    head = f'{dispatch},{dispatch},1,1,4242,4243,1048576,7,"{kernel}",256,0,0,24,24,0,{start},{end}'
+    return [
+        f'{head},"FETCH_SIZE",{read_gb * 1e9 / 1024:.0f}',
+        f'{head},"WRITE_SIZE",{write_gb * 1e9 / 1024:.0f}',
+    ]
+
+
+def _counter_profile(tmp_path, with_times=True):
+    """A layer-like profile: two streaming kernels, one slower elementwise kernel, a GEMM and small dispatches."""
+    rows, t, trace = [_COUNTER_HEADER], 1_000_000_000, ['"Kind","Dispatch_Id","Kernel_Name","Start_Timestamp","End_Timestamp"']
+    spec = [
+        ("copy_kernel(float*, float const*)", 10, 2.0, 2.0, 1.0e6),  # 4 GB in 1 ms: 4000 GB/s
+        ("rms_norm.kd", 10, 3.0, 1.0, 1.25e6),  # 3200 GB/s
+        ("rope_apply.kd", 10, 1.5, 1.5, 1.5e6),  # 2000 GB/s
+        ("Cijk_Ailk_Bljk_BBH_MT64x64.kd", 10, 0.6, 0.3, 4.0e6),  # GEMM: 225 GB/s
+        ("tiny_index.kd", 50, 0.001, 0.001, 2.0e3),  # small: cache traffic
+    ]
+    d = 0
+    for kernel, calls, read_gb, write_gb, dur in spec:
+        for _ in range(calls):
+            d += 1
+            rows += _counter_rows(d, kernel, t, int(dur), read_gb, write_gb, with_times)
+            trace.append(f'"KERNEL_DISPATCH",{d},"{kernel}",{t},{t + int(dur)}')
+            t += int(dur) + 5000
+    out = tmp_path / "prof" / "node" / "4242_counter_collection.csv"
+    out.parent.mkdir(parents=True)
+    out.write_text("\n".join(rows) + "\n")
+    (out.parent / "4242_kernel_trace.csv").write_text("\n".join(trace) + "\n")
+    return tmp_path / "prof"
+
+
+@pytest.mark.parametrize("with_times", [True, False])
+def test_counter_bandwidth_aggregates_the_memory_bound_kernels(tmp_path, with_times):
+    from primus.core.projection.hardware_calibration.counter_bandwidth import (
+        format_counter_report,
+        read_counter_profile,
+        workload_bandwidth,
+    )
+
+    # Without times in the counter file they come from the kernel trace of the same run.
+    dispatches = read_counter_profile(str(_counter_profile(tmp_path, with_times)))
+    assert len(dispatches) == 90
+    result = workload_bandwidth(dispatches)
+    kernels = {k["kernel"]: k for k in result["kernels"]}
+    assert "tiny_index.kd" not in kernels
+    assert kernels["copy_kernel(float*, float const*)"]["gbps"] == pytest.approx(4000.0, rel=1e-3)
+    assert not kernels["Cijk_Ailk_Bljk_BBH_MT64x64.kd"]["memory_bound"]
+    assert kernels["rope_apply.kd"]["memory_bound"]
+    # (40 + 40 + 30) GB over (10 + 12.5 + 15) ms
+    assert result["workload_bandwidth_gbps"] == pytest.approx(110.0 / 37.5e-3, rel=1e-3)
+    assert result["best_kernel_gbps"] == pytest.approx(4000.0, rel=1e-3)
+    report = format_counter_report(result, stream_gbps=4000.0)
+    assert "Workload HBM bandwidth: 2933 GB/s" in report and "0.73 of the 4000 GB/s STREAM" in report
+
+
+def test_counter_profile_joins_one_run_per_counter(tmp_path):
+    """FETCH_SIZE and WRITE_SIZE collected in separate runs (real column order) are joined per kernel and size."""
+    from primus.core.projection.hardware_calibration.counter_bandwidth import (
+        counter_workload_bandwidth_gbps,
+        read_counter_profile,
+        workload_bandwidth,
+    )
+
+    header = (
+        '"Correlation_Id","Dispatch_Id","Agent_Id","Queue_Id","Process_Id","Thread_Id","Grid_Size","Kernel_Id",'
+        '"Kernel_Name","Workgroup_Size","LDS_Block_Size","Scratch_Size","VGPR_Count","Accum_VGPR_Count","SGPR_Count",'
+        '"Counter_Name","Counter_Value","Start_Timestamp","End_Timestamp"'
+    )
+    # (kernel, grid, read GB, write GB, ns): the same kernel at two sizes is two entries.
+    spec = [("add.kd", 1 << 28, 2.0, 1.0, 1.0e6), ("add.kd", 1 << 20, 0.002, 0.001, 2.0e3), ("mul.kd", 1 << 27, 1.0, 1.0, 1.0e6)]
+    for run, (counter, col, pid) in enumerate((("FETCH_SIZE", 2, 100), ("WRITE_SIZE", 3, 200))):
+        rows, t, d = [header], 5_000_000 * (run + 1), 0
+        for item in spec:
+            # The two runs do not issue the same number of dispatches.
+            for _ in range(8 + 4 * run):
+                d += 1
+                dur = int(item[4] * (1.0 + 0.02 * run))
+                rows.append(
+                    f'{d},{d},1,1,{pid},{pid + 1},{item[1]},3,"{item[0]}",256,0,0,8,8,16,"{counter}",'
+                    f"{item[col] * 1e9 / 1024:.0f},{t},{t + dur}"
+                )
+                t += dur + 4000
+        out = tmp_path / "prof" / counter / "node" / f"{pid}_counter_collection.csv"
+        out.parent.mkdir(parents=True)
+        out.write_text("\n".join(rows) + "\n")
+    result = workload_bandwidth(read_counter_profile(str(tmp_path / "prof")))
+    assert result["counters"] == ["FETCH_SIZE", "WRITE_SIZE"]
+    kernels = {(k["kernel"], k["grid"]): k for k in result["kernels"]}
+    assert set(kernels) == {("add.kd", 1 << 28), ("mul.kd", 1 << 27)}
+    # Bytes per dispatch of each counter over the mean time per dispatch of both runs.
+    assert kernels[("add.kd", 1 << 28)]["gbps"] == pytest.approx(3.0 / (1.0e-3 * (8 * 1.0 + 12 * 1.02) / 20), rel=1e-3)
+    assert kernels[("mul.kd", 1 << 27)]["gbps"] == pytest.approx(2.0 / (1.0e-3 * (8 * 1.0 + 12 * 1.02) / 20), rel=1e-3)
+    assert 2000.0 < result["workload_bandwidth_gbps"] < 3000.0
+    # Half a profile is not a bandwidth.
+    with pytest.raises(ValueError, match="WRITE_SIZE"):
+        counter_workload_bandwidth_gbps(str(tmp_path / "prof" / "FETCH_SIZE"))
+
+
+def test_counter_profile_replaces_the_fixed_derate(clean_hbm_override, tmp_path, monkeypatch):
+    from primus.core.projection.hardware_calibration import (
+        COUNTER_PROFILE_ENV,
+        calibrated_model_hbm_bandwidth_gbps,
+        calibration,
+    )
+
+    monkeypatch.delenv(COUNTER_PROFILE_ENV, raising=False)
+    fixed = derive_model_hbm_bandwidth(4000.0)
+    assert fixed["workload_bandwidth_source"] == "stream-derate"
+    monkeypatch.setenv(COUNTER_PROFILE_ENV, str(_counter_profile(tmp_path)))
+    out = derive_model_hbm_bandwidth(4000.0)
+    assert out["workload_bandwidth_source"] == "counters"
+    assert out["workload_bandwidth_gbps"] == pytest.approx(2933.3, abs=0.1)
+    assert out["stream_derate"] == pytest.approx(0.7333, abs=1e-3)
+    # A GPU cannot sustain more on the workload than it reaches on STREAM.
+    assert derive_model_hbm_bandwidth(2500.0)["workload_bandwidth_gbps"] == pytest.approx(2500.0)
+    # An explicit derate still wins.
+    assert derive_model_hbm_bandwidth(4000.0, derate=0.5)["workload_bandwidth_gbps"] == pytest.approx(2000.0)
+    payload = _payload(bw=4000.0)
+    assert calibrated_model_hbm_bandwidth_gbps(payload) == pytest.approx(out["model_hbm_bandwidth_gbps"])
+    payload["memory"].update(out)
+    assert "hardware counters: 2933 GB/s" in calibration.format_calibration_report(payload)
+    # A profile that is given but holds no memory traffic is an error, raised before measuring.
+    empty = tmp_path / "empty_counter_collection.csv"
+    empty.write_text(_COUNTER_HEADER + "\n" + "\n".join(_counter_rows(1, "k", 0, 1000, 1e-6, 1e-6)) + "\n")
+    monkeypatch.setenv(COUNTER_PROFILE_ENV, str(empty))
+    monkeypatch.setattr(calibration, "_measure", lambda *a, **k: pytest.fail("measured with a bad profile"))
+    with pytest.raises(ValueError, match="no kernel dispatch"):
+        calibration.run_hardware_calibration(None, device_index=0)
+    monkeypatch.setenv(COUNTER_PROFILE_ENV, str(tmp_path / "missing"))
+    with pytest.raises(FileNotFoundError):
+        derive_model_hbm_bandwidth(4000.0)
 
 
 def test_hbm_override_replaces_backend_profile_peak(clean_hbm_override, monkeypatch):

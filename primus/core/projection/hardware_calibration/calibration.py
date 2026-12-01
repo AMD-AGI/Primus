@@ -37,6 +37,7 @@ from primus.core.projection.hardware_calibration.gemm_shapes import (
 from primus.core.projection.hardware_calibration.stream_bandwidth import (
     DEFAULT_ARRAY_MIB,
     analyze_memory_clock,
+    counter_profile_bandwidth_gbps,
     derive_model_hbm_bandwidth,
     run_stream,
     stream_workload_derate,
@@ -89,7 +90,9 @@ def run_hardware_calibration(
     """
     import torch
 
-    stream_workload_derate()  # reject a bad PRIMUS_HBM_STREAM_DERATE before measuring
+    # Reject a bad PRIMUS_HBM_STREAM_DERATE or an unusable counter profile before measuring.
+    stream_workload_derate()
+    counter_profile_bandwidth_gbps()
     if device_index is None:
         device_index = _local_device_index()
     torch.cuda.set_device(device_index)
@@ -233,7 +236,8 @@ def calibrated_model_hbm_bandwidth_gbps(payload: Optional[Dict[str, Any]]) -> Op
     """Model HBM bandwidth to project with: the slowest GPU's, since every rank waits on it.
 
     Re-derived from the measured STREAM bandwidth with the current derate, so a
-    ``PRIMUS_HBM_STREAM_DERATE`` set when loading a saved bench still applies.
+    ``PRIMUS_HBM_STREAM_DERATE`` or a counter profile (``PRIMUS_HBM_COUNTER_PROFILE``)
+    set when loading a saved bench still applies.
     """
     if not payload:
         return None
@@ -395,10 +399,14 @@ def format_calibration_report(payload: Dict[str, Any]) -> str:
     eff_peak = f" ({mem['efficiency_vs_peak']:.0%} of {peak:.0f} GB/s peak)" if peak else ""
     lines.append(f"  Sustained HBM bandwidth: {mem['sustained_bandwidth_gbps']:.0f} GB/s{eff_peak}")
     if mem.get("workload_bandwidth_gbps"):
-        lines.append(
-            f"  Workload HBM bandwidth:  {mem['workload_bandwidth_gbps']:.0f} GB/s "
-            f"(STREAM x {mem['stream_derate']:.2f} derate for memory-bound layer kernels)"
-        )
+        if mem.get("workload_bandwidth_source") == "counters":
+            how = (
+                f"(hardware counters: {mem['counter_bandwidth_gbps']:.0f} GB/s over the workload's memory-bound "
+                f"kernels, {mem['stream_derate']:.2f} of STREAM)"
+            )
+        else:
+            how = f"(STREAM x {mem['stream_derate']:.2f} derate for memory-bound layer kernels)"
+        lines.append(f"  Workload HBM bandwidth:  {mem['workload_bandwidth_gbps']:.0f} GB/s {how}")
         lines.append(
             f"  Model HBM bandwidth:     {mem['model_hbm_bandwidth_gbps']:.0f} GB/s peak-equivalent "
             f"(workload / {mem['model_reference_fraction']} sustained fraction the profilers assume); "

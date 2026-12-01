@@ -15,6 +15,7 @@ The built-in model uses only published datasheet numbers. Measured or fitted pro
 - [Quick start](#quick-start)
 - [How it works](#how-it-works)
 - [Calibrating to telemetry](#calibrating-to-telemetry)
+- [GPU-to-GPU variation, temperature and throttling](#gpu-to-gpu-variation-temperature-and-throttling)
 - [Infrastructure and capacity planning](#infrastructure-and-capacity-planning)
 - [Tuning agent under a power cap](#tuning-agent-under-a-power-cap)
 - [Reference](#reference)
@@ -208,6 +209,104 @@ A different model can be plugged in without editing Primus. Either call `registe
 
 ---
 
+## GPU-to-GPU variation, temperature and throttling
+
+GPUs of one model are not identical. At the same power limit and load, one GPU holds a higher clock than its
+neighbour because its silicon needs less power per unit of clock, because it idles lower, or because it sits in
+cooler air. A training step and a tensor-parallel server advance at the pace of their slowest GPU, so the spread
+matters more than the mean.
+
+### Per-GPU terms
+
+Each GPU `g` of a group has its own power curve and its own thermal path:
+
+```text
+P_g(s) = (P_idle + d_g) + k_g * phi(s) * (clocked activity) + (unclocked activity) / stretch
+P_g,avg <= (T_limit - T_inlet,g) / R_g          # what the cooling of that slot can carry
+```
+
+- `k_g` (`clocked_factor`) scales the clocked power; `d_g` (`idle_offset_w`) shifts the idle power. The reference GPU
+  (the one the projected times describe) has `k = 1`, `d = 0`.
+- The thermal path turns a temperature limit into a limit on the GPU's **average** power. It is applied on top of
+  the cap: the cap limits every phase, the temperature limits the average.
+- `coupling: synchronous` (training, tensor parallelism): every GPU is solved with its own curve, the group's
+  iteration time is the slowest GPU's, and the faster GPUs wait at their busy-wait power. `coupling: independent`
+  (single-GPU replicas): the rate is the mean of the GPUs' rates.
+
+```yaml
+power:
+  fleet:
+    coupling: synchronous        # or "independent"
+    group_size: 8                # GPUs that advance together (default: all GPUs of the job)
+    clocked_power_spread: 0.03   # std of log(k_g) over GPUs; the group is built from its expected order statistics
+    thermal: {inlet_c: 35, resistance_c_per_w: 0.06, limit_c: 100}
+    # Measured GPUs instead of a spread, any one of:
+    units:
+      - {name: gpu0, clocked_factor: 0.97}
+      - {name: gpu1, clocked_factor: 1.04, thermal: {inlet_c: 48, resistance_c_per_w: 0.06, limit_c: 100}}
+    unit_clocks_mhz: {gpu0: 2000, gpu1: 1920}   # clocks the GPUs held under the same binding limit and load
+    unit_idle_w: {gpu0: 100, gpu1: 115}         # with the clocks: each GPU's idle power
+    from_calibration: true       # the per-GPU clocks measured by the benchmark's hardware calibration
+    reference: median            # GPU the projected times describe: median, slowest, or a GPU name
+```
+
+With `from_calibration: true`, benchmark mode needs no extra measurement: its hardware calibration already times
+the workload's GEMMs on every benchmark GPU, and the clock each GPU held under that load gives its `k_g`. The
+report then adds one line per group with the slowest GPU, the group's slowdown against the reference GPU, and the
+number of GPUs limited by temperature rather than by the cap.
+
+The numbers in the example are placeholders. Measure them: `clocked_factors()` turns clocks under a common limit
+into `k_g`; `fit_thermal_path()` fits `R_g` and the effective inlet temperature from steady (power, temperature)
+points, and `fit_thermal_transient()` from a heating curve.
+
+### Throttle telemetry
+
+The firmware accumulates, per GPU, the time each throttle was active: the power limit (PPT), the socket, regulator
+(VR) and HBM temperature limits, and PROCHOT. These counters are readable without root. `power-sample` reads them
+at both ends of the load window and reports the share of the window each throttle held the clock down
+(illustrative values):
+
+```text
+  Throttle GPU 3: Throttled: power limit 97% | thermal 0% | 81 C
+  Throttle GPU 5: Throttled: power limit 64% | thermal 31% | clamped to the clock floor 4% | 99 C
+```
+
+- **Power limit** and **socket temperature** are regulated: the clock settles where power or temperature meets the
+  limit. The model covers both, the first with the cap and the second with the thermal path.
+- **VR temperature and PROCHOT** are protective: the clock is clamped to its floor and released with a long
+  hysteresis. A run that shows them is not in a steady state the model describes; fix the cooling or lower the cap
+  until they disappear. `ThrottleShares.state()` returns `clamped`, `thermal`, `power` or `none`.
+
+The shares also tell which regime a measured run was in, which is what a fit needs to know: a sample taken while
+the socket temperature limit was active does not lie on the power-limit curve.
+
+### Memory bandwidth from hardware counters
+
+Benchmark mode measures the GPU's sustained STREAM bandwidth and derates it by a fixed factor to the bandwidth the
+workload's memory-bound kernels reach. With a hardware-counter profile of the workload, the factor is measured
+instead. Collect the bytes read and written by every kernel dispatch with `rocprofv3` (no root needed), one
+counter per run because a GPU may not be able to collect both at once:
+
+```bash
+for c in FETCH_SIZE WRITE_SIZE; do
+  rocprofv3 --pmc $c --kernel-trace --output-format csv -d prof/$c -- <workload command>
+done
+python -m primus.core.projection.hardware_calibration.counter_bandwidth prof --stream-gbps 3000
+
+primus-cli projection performance ... --hbm-counter-profile prof     # or PRIMUS_HBM_COUNTER_PROFILE=prof
+```
+
+For every kernel and problem size, the bytes per dispatch (read plus write) are divided by the time per dispatch.
+Kernels that move at least 256 MiB per dispatch at 40% or more of the best kernel's bandwidth count as
+memory-bound; the workload bandwidth is their total bytes over their total time. Benchmark mode uses the smaller
+of this and the benchmark GPU's own STREAM result. When profiling the training run itself is not practical,
+`python -m primus.core.projection.hardware_calibration.layer_kernels --only layer` runs the memory-bound kernels
+of a transformer layer (RMSNorm, residual add, SwiGLU, RoPE, layout copy, precision cast) at the model's
+activation size as a stand-in workload. The framework in the profiled process must be built against the same
+ROCm as the profiler; a wheel that bundles its own ROCm runtime fails at profiler start-up.
+
+---
+
 ## Infrastructure and capacity planning
 
 ### Node and cluster power
@@ -338,8 +437,8 @@ When enabled, the multinode projection result gains a `power` entry with the pro
 
 1. **Uncalibrated defaults.** Without a fitted profile, absolute watts are only as good as the anchoring assumption (reference load = TBP). Rankings between configurations are more robust than absolute values.
 2. **One exponent for clock and voltage.** A single `alpha` cannot capture every operating region of a real part. Fit it on telemetry that covers the clock range you care about.
-3. **No thermal or transient effects.** Temperature-dependent leakage, power-excursion handling and clock ramp times are not modeled.
-4. **Uniform GPUs.** Every GPU in the job is assumed to run the same phases. Pipeline stages with different loads, and part-to-part variation, are averaged out.
+3. **Steady state only.** With `power.fleet.thermal`, temperature limits the average power a GPU can hold; temperature-dependent leakage, protective throttles (VR temperature, PROCHOT), power-excursion handling and clock ramp times are not modeled.
+4. **Same phases on every GPU.** Every GPU in the job is assumed to run the same phases; pipeline stages with different loads are averaged out. Part-to-part variation is modeled only when `power.fleet` is set, and its per-GPU terms scale the clocked and idle power, not the memory or link terms.
 5. **Footprint in benchmark mode.** Without the simulation recorder, workload activity comes from defaults unless `power.footprint` overrides it.
 
 ## Related documentation
