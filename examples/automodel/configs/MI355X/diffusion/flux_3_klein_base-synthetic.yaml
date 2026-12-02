@@ -44,7 +44,11 @@ modules:
       step_scheduler:
         max_steps: 60            # overfit cap; remove for a longer run
         local_batch_size: 4
-        global_batch_size: 32    # 4 x 8 ranks, so no gradient accumulation
+        # Sized for 8 ranks: 4 x 8, so no gradient accumulation. It is not derived
+        # from the rank count; it must be a multiple of local_batch_size x ranks or
+        # the run stops at startup, so on N nodes set it to 32 x N, and num_samples
+        # to at least that. On fewer ranks it accumulates gradients.
+        global_batch_size: 32
       data:
         dataloader:
           num_samples: 256
