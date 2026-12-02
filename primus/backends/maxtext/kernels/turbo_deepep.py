@@ -38,6 +38,7 @@ from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
+from jax.ad_checkpoint import checkpoint_name
 from flax import struct
 
 # set by the maxtext.moe.turbo_deepep patch once RoutedMoE.sparse_matmul routes through this module
@@ -386,6 +387,10 @@ def route(
     dispatch = turbo_moe.moe_dispatch_fp8 if config.turbo_deepep_fp8_dispatch else turbo_moe.moe_dispatch
     recv_x, recv_idx, recv_weights, handle = dispatch(
         x_2d, topk_idx=topk_idx, topk_weights=topk_weights, num_experts=num_experts, **dispatch_kwargs
+    )
+    # remat_extra_saved_names: [deepep_dispatch] keeps these for the backward pass instead of re-running the dispatch
+    recv_x, recv_idx, recv_weights, handle = checkpoint_name(
+        (recv_x, recv_idx, recv_weights, handle), "deepep_dispatch"
     )
     # tokens this rank received; receive rows past it are padding
     num_recv = num_received(handle, num_ep, moe._expert_parallelism_name)

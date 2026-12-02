@@ -12,7 +12,9 @@ MaxText remat patches.
   ``minimal_flash``, ...). Those policies save the attention projections and the dense MLP outputs only, so the
   MoE tensors (``moe_x_sorted``, ``moe_routing_maps``, ``moe_mlpwi_0`` / ``moe_mlpwi_1`` / ``moe_mlpwo``) and the
   MLA projections (``mla_q``, ``mla_kv``) are recomputed in the backward pass: with expert parallelism that
-  re-runs the dispatch (e.g. DeepEP) and the expert GEMMs.
+  re-runs the dispatch (e.g. DeepEP) and the expert GEMMs. Under ``remat_policy: full`` (which saves nothing) the
+  extra names are the only saved tensors, e.g. ``deepep_dispatch`` (the DeepEP dispatch outputs and handle) so the
+  backward pass does not re-run the dispatch.
 """
 
 import functools
@@ -56,4 +58,30 @@ def patch_remat_extra_saved_names(ctx: PatchContext) -> None:
         )
 
     cls.minimal_policy = minimal_policy
-    log_rank_0(f"{_PREFIX} NNXDecoder.minimal_policy saves remat_extra_saved_names too.")
+
+    if hasattr(cls, "get_remat_policy") and hasattr(cls, "_effective_remat_policy"):
+        orig_get = cls.get_remat_policy
+
+        @functools.wraps(orig_get)
+        def get_remat_policy(self, *args, **kwargs):
+            policy = orig_get(self, *args, **kwargs)
+            extra = list(getattr(self.config, "remat_extra_saved_names", None) or [])
+            if policy is None and extra and self._effective_remat_policy() == "full":
+                # full remat saves nothing (policy None); save only the extra names
+                return jax.checkpoint_policies.save_only_these_names(*extra)
+            return policy
+
+        cls.get_remat_policy = get_remat_policy
+        if hasattr(cls, "_get_scan_safe_remat_policy"):
+            orig_scan = cls._get_scan_safe_remat_policy
+
+            @functools.wraps(orig_scan)
+            def _get_scan_safe_remat_policy(self, *args, **kwargs):
+                policy = orig_scan(self, *args, **kwargs)
+                extra = list(getattr(self.config, "remat_extra_saved_names", None) or [])
+                if policy is None and extra and self._effective_remat_policy() == "full":
+                    return jax.checkpoint_policies.save_only_these_names(*extra)
+                return policy
+
+            cls._get_scan_safe_remat_policy = _get_scan_safe_remat_policy
+    log_rank_0(f"{_PREFIX} NNXDecoder.minimal_policy (and remat_policy full) save remat_extra_saved_names too.")
