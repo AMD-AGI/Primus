@@ -305,14 +305,10 @@ def validate_moe_routing_replay(args) -> None:
         raise ValueError(f"{option} requires pipeline_model_parallel_size=1, got {pp}.")
     if getattr(args, "mtp_num_layers", None):
         raise ValueError(f"{option} does not replay the MTP layers' routers; set mtp_num_layers to 0.")
-    recompute_modules = getattr(args, "recompute_modules", None) or []
-    if (
-        getattr(args, "recompute_granularity", None) == "full"
-        or getattr(args, "recompute_layer_ids", None)
-        or "moe" in recompute_modules
-    ):
+    if getattr(args, "num_microbatches_with_partial_activation_checkpoints", None) is not None:
         raise ValueError(
-            f"{option} does not support recomputing MoE layers: every forward takes the next recorded tokens."
+            f"{option} does not support num_microbatches_with_partial_activation_checkpoints: a recompute replays "
+            "the routes of its layer's forwards without grad, which then run for some micro-batches only."
         )
 
 

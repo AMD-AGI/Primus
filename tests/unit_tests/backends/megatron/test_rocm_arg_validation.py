@@ -407,6 +407,7 @@ def _replay_args(**overrides):
         "recompute_granularity": None,
         "recompute_layer_ids": None,
         "recompute_modules": None,
+        "num_microbatches_with_partial_activation_checkpoints": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -419,6 +420,10 @@ def _replay_args(**overrides):
         {"moe_routing_replay_layers": [10, 30, 44, 23]},
         # moe_act recompute does not route again
         {"recompute_granularity": "selective", "recompute_modules": ["moe_act"]},
+        # a recompute of the MoE layers replays the routes of their first pass
+        {"recompute_granularity": "full"},
+        {"recompute_layer_ids": [0, 1]},
+        {"recompute_granularity": "selective", "recompute_modules": ["moe"]},
     ],
 )
 def test_moe_routing_replay_accepts_supported(overrides):
@@ -440,9 +445,10 @@ def test_moe_routing_replay_accepts_supported(overrides):
         ({"moe_router_force_biased": 0.3}, "moe_router_force_biased=None"),
         ({"pipeline_model_parallel_size": 2}, "pipeline_model_parallel_size=1"),
         ({"mtp_num_layers": 1}, "MTP"),
-        ({"recompute_granularity": "full"}, "recomputing MoE layers"),
-        ({"recompute_layer_ids": [0, 1]}, "recomputing MoE layers"),
-        ({"recompute_granularity": "selective", "recompute_modules": ["moe"]}, "recomputing MoE layers"),
+        (
+            {"recompute_granularity": "full", "num_microbatches_with_partial_activation_checkpoints": 2},
+            "num_microbatches_with_partial_activation_checkpoints",
+        ),
     ],
 )
 def test_moe_routing_replay_rejects_unsupported(overrides, match):
