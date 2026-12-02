@@ -534,7 +534,7 @@ class L11CpuTest(unittest.TestCase):
                     lines.append(f"remark: l11.cu:1:1: {key}: {value} [-Rpass-analysis=kernel-resource-usage]")
             return "\n".join(lines)
 
-        def run_with(spilling_default: bool):
+        def run_with(spilling_default: bool, cache: Optional[str] = None):
             calls = []
 
             def fake_run(cmd, **kwargs):
@@ -543,7 +543,7 @@ class L11CpuTest(unittest.TestCase):
                 sink = "-sink-insts-to-avoid-spills" in cmd
                 return SimpleNamespace(returncode=0, stdout="", stderr=remarks(3 if spilling_default and not sink else 0))
             with tempfile.TemporaryDirectory() as d, \
-                    mock.patch.dict(os.environ, {l11.KNOB + "_CACHE": d}), \
+                    mock.patch.dict(os.environ, {l11.KNOB + "_CACHE": cache or d}), \
                     mock.patch.object(l11, "_toolchain", return_value="AMD clang version 24.0.0git"), \
                     mock.patch.object(l11.subprocess, "run", side_effect=fake_run):
                 _, summary = l11.build()
@@ -562,6 +562,14 @@ class L11CpuTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {l11.SPILL_FALLBACK_KNOB: "0"}):  # knob off: the gate latches as before
             with self.assertRaisesRegex(RuntimeError, "VGPR spill 3"):
                 run_with(spilling_default=True)
+        with tempfile.TemporaryDirectory() as cache:  # ... also when a fallback build is already cached (no compile)
+            run_with(spilling_default=True, cache=cache)
+            with mock.patch.dict(os.environ, {l11.SPILL_FALLBACK_KNOB: "0"}):
+                with self.assertRaisesRegex(RuntimeError, "cached build used the spill fallback .*VGPR spill 3"):
+                    run_with(spilling_default=True, cache=cache)
+            calls, summary = run_with(spilling_default=True, cache=cache)  # knob back on: the cached build, no compile
+            self.assertEqual(len(calls), 0)
+            self.assertIn("spill_fallback", summary)
 
     def test_lines_carry_rank_and_census_tokens(self) -> None:
         l11.set_requested_for_testing(True)

@@ -473,6 +473,10 @@ def build(source: Optional[Path] = None) -> Tuple[Path, Dict[str, Any]]:
     if so.is_file() and meta.is_file():
         summary = json.loads(meta.read_text())
         check_resources(summary["kernels_raw"])
+        # the fallback is not in the cache key: with the knob off, a cached fallback build is refused like a fresh one
+        if summary.get("spill_fallback") and os.environ.get(SPILL_FALLBACK_KNOB, "1").strip() == "0":
+            raise RuntimeError(f"cached build used the spill fallback ({SPILL_FALLBACK_KNOB}=0): "
+                               f"{summary['spill_fallback']}")
         return so, summary
     so.parent.mkdir(parents=True, exist_ok=True)
     # Up to 8 ranks may race here: each compiles to its own file, then renames it into place atomically (identical
