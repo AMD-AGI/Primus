@@ -75,7 +75,7 @@ def run_provider(monkeypatch):
         monkeypatch.setattr(provider_module, "RepeatDataset", lambda ds, **kw: ds)
         monkeypatch.setattr(provider_module, "LimitDataset", lambda ds, **kw: ds)
 
-        provider = EnergonDatasetProvider(task_encoder_factory=lambda: object())
+        provider = EnergonDatasetProvider(task_encoder_factory=object)
         provider.create_dataloaders(trainer_config=None, train_val_test_num_samples=[0, 0, 0])
         assert len(calls["train"]) == 1 and len(calls["val"]) == 1
         return calls
