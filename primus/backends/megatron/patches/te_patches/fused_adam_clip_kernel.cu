@@ -321,6 +321,9 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_param_remainder_ke
 #pragma unroll
     for (int j = 0; j < kIlp; ++j) {
       g[j] *= grad_scale;
+      // Megatron's clip writes bf16(f32(g) * coeff) back into the BF16 gradient before TE's Adam reads it
+      if constexpr (!std::is_same_v<GradT, float>)
+        g[j] = c10::detail::f32_from_bits(c10::detail::round_to_nearest_even(g[j]));
       if constexpr (!AdamW) g[j] += decay * p[j];
       m[j] = beta1 * m[j] + (1.0f - beta1) * g[j];
       v[j] = beta2 * v[j] + (1.0f - beta2) * g[j] * g[j];

@@ -605,9 +605,9 @@ def test_param_remainder_kernel_matches_te_without_clipping():
             assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"{name}[{i}] differs"
 
 
-def test_param_remainder_kernel_clips_like_te_on_scaled_fp32_grads():
-    """A norm above max_norm: the kernel scales each BF16 gradient by max_norm / (norm + 1e-6) in FP32 as it loads
-    it, which is TE's step on those FP32-scaled gradients."""
+def test_param_remainder_kernel_clips_like_megatron_then_te():
+    """A norm above max_norm: the kernel scales each BF16 gradient by max_norm / (norm + 1e-6) and rounds it to BF16,
+    as Megatron's clip writes it back, so the step is TE's on those clipped BF16 gradients, bit for bit."""
     _require_gpu()
     norm, max_norm = 4.0, 1.0
     base = _remainder_state([4096 + 3, 2048 * 32 + 8], seed=1)
@@ -615,11 +615,8 @@ def test_param_remainder_kernel_clips_like_te_on_scaled_fp32_grads():
     _fused_step(got, grad_norm=norm, max_norm=max_norm)
     coeff = torch.tensor(max_norm, dtype=torch.float32) / (torch.tensor(norm, dtype=torch.float32) + 1e-6)
     ref = _clone(base)
-    ref[0] = [g.float() * coeff.cuda() for g in ref[0]]
-    try:
-        _te_step(ref)
-    except RuntimeError as exc:  # a TE build whose remainder op takes BF16 gradients only
-        pytest.skip(f"TE's param-remainder Adam does not take FP32 gradients here: {exc}")
+    ref[0] = [(g.float() * coeff.cuda()).bfloat16() for g in ref[0]]
+    _te_step(ref)
     for name, r, g in zip(("param", "exp_avg", "exp_avg_sq", "remainder"), ref[1:], got[1:]):
         for i, (a, b) in enumerate(zip(r, g)):
             assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"{name}[{i}] differs"
