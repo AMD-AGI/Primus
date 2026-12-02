@@ -7,8 +7,9 @@
 """
 Unit tests for the weightless FLUX.3 Image Klein base config-directory tool.
 
-Needs the diffusers that has FLUX.3. Everything is built on the meta device, so
-nothing is allocated.
+The tests that build a model need the diffusers that has FLUX.3; the refusal
+tests do not, because the tool refuses before it imports diffusers. Everything
+is built on the meta device, so nothing is allocated.
 """
 
 import importlib.util
@@ -17,8 +18,15 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("torch")
-pytest.importorskip("diffusers.models.transformers.transformer_flux3")
+
+def _has_flux3():
+    try:
+        return importlib.util.find_spec("diffusers.models.transformers.transformer_flux3") is not None
+    except ModuleNotFoundError:
+        return False
+
+
+requires_flux3 = pytest.mark.skipif(not _has_flux3(), reason="diffusers has no FLUX.3 transformer")
 
 TOOL = Path(__file__).resolve().parents[4] / "tools" / "automodel" / "make_flux3_config_dir.py"
 
@@ -52,6 +60,7 @@ def _written(out):
     return json.loads((out / "transformer" / "config.json").read_text())
 
 
+@requires_flux3
 def test_it_writes_the_released_base_config(tool, tmp_path):
     out = tmp_path / "cfg"
     assert tool.main(["--out", str(out)]) == 0
@@ -60,6 +69,7 @@ def test_it_writes_the_released_base_config(tool, tmp_path):
     assert config["_class_name"] == "Flux3Transformer2DModel"
 
 
+@requires_flux3
 def test_the_written_config_rebuilds_the_full_size_model(tool, tmp_path):
     import torch
     from diffusers import Flux3Transformer2DModel
@@ -75,6 +85,7 @@ def test_the_written_config_rebuilds_the_full_size_model(tool, tmp_path):
     assert set(model.mode_blocks) == {"image", "image_cond"}
 
 
+@requires_flux3
 def test_overrides_shrink_the_model(tool, tmp_path):
     out = tmp_path / "cfg"
     assert tool.main(["--out", str(out), "--overrides", '{"num_layers": 1, "num_single_layers": 4}']) == 0
@@ -83,7 +94,19 @@ def test_overrides_shrink_the_model(tool, tmp_path):
     assert config["joint_attention_dim"] == 20480
 
 
-@pytest.mark.parametrize("overrides", ['{"not_a_config_key": 1}', '{"flow_map": true}'])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        '{"not_a_config_key": 1}',
+        '{"flow_map": true}',
+        '{"flow_map": "false"}',
+        '{"num_layers": "5"}',
+        '{"num_layers": true}',
+        '{"mlp_ratio": "3"}',
+        '{"axes_dims_rope": [32, 32.0, 32, 32]}',
+        '{"attention_head_dim": 64}',
+    ],
+)
 def test_a_refused_override_fails_without_writing(tool, tmp_path, overrides):
     out = tmp_path / "cfg"
     assert tool.main(["--out", str(out), "--overrides", overrides]) == 2
@@ -92,3 +115,10 @@ def test_a_refused_override_fails_without_writing(tool, tmp_path, overrides):
 
 def test_the_overrides_must_be_a_json_object(tool, tmp_path):
     assert tool.main(["--out", str(tmp_path / "cfg"), "--overrides", "[1]"]) == 2
+
+
+def test_a_consistent_head_size_change_is_accepted(tool):
+    config = tool.resolve_config(
+        {"attention_head_dim": 64, "axes_dims_rope": [16, 16, 16, 16], "mlp_ratio": 2}
+    )
+    assert (config["attention_head_dim"], config["axes_dims_rope"], config["mlp_ratio"]) == (64, [16] * 4, 2)

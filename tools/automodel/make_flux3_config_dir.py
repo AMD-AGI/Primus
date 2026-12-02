@@ -83,19 +83,42 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _has_released_type(released, value) -> bool:
+    if isinstance(released, bool):
+        return isinstance(value, bool)
+    if isinstance(released, int):
+        return _is_int(value)
+    if isinstance(released, float):
+        return _is_int(value) or isinstance(value, float)
+    if isinstance(released, list):
+        return isinstance(value, list) and len(value) > 0 and all(_is_int(v) for v in value)
+    return True
+
+
 def resolve_config(overrides=None) -> dict:
     """The released base config with ``overrides`` applied.
 
     Raises:
-        ValueError: an override names a key the released config does not have, or
-            turns on ``flow_map``. The flow-map variant is the step-distilled
-            checkpoint; it needs a ``target_timestep`` that the ``flux3`` adapter
-            never passes, so a model built with it would fail at its first forward.
+        ValueError: an override names a key the released config does not have,
+            has a different type from the released value, or turns on
+            ``flow_map``; or the result has ``axes_dims_rope`` that do not sum to
+            ``attention_head_dim``, which the model builds but fails on at its
+            first forward. The flow-map variant is the step-distilled checkpoint;
+            it needs a ``target_timestep`` that the ``flux3`` adapter never passes,
+            so a model built with it would fail at its first forward too.
     """
     overrides = dict(overrides or {})
     unknown = sorted(set(overrides) - set(FLUX3_KLEIN_BASE_CONFIG))
     if unknown:
         raise ValueError(f"unknown FLUX.3 config key(s): {', '.join(unknown)}")
+    for key, value in overrides.items():
+        released = FLUX3_KLEIN_BASE_CONFIG[key]
+        if not _has_released_type(released, value):
+            raise ValueError(f"{key}={value!r} does not have the type of the released value {released!r}")
     if overrides.get("flow_map"):
         raise ValueError(
             "flow_map=true describes the step-distilled checkpoint, which the flux3 adapter "
@@ -103,6 +126,12 @@ def resolve_config(overrides=None) -> dict:
         )
     config = dict(FLUX3_KLEIN_BASE_CONFIG)
     config.update(overrides)
+    if sum(config["axes_dims_rope"]) != config["attention_head_dim"]:
+        raise ValueError(
+            f"axes_dims_rope={config['axes_dims_rope']} sum to {sum(config['axes_dims_rope'])}, "
+            f"not attention_head_dim={config['attention_head_dim']}; RoPE rotates the whole head, "
+            "so override both together"
+        )
     return config
 
 
