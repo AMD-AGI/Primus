@@ -246,14 +246,25 @@ perf_mlperf_section() {
 # train logs) and the checkout's output/ (llama2_70b's Primus workspace); hand
 # those files back to the user. Only root-owned files change hands, and in
 # output/ only those changed since <start> (epoch seconds), when the trial
-# began. A trial that logged another seed than MLPERF_SEED gets a warning in
-# the batch summary (the extractor fails it).
+# began. A trial that logged another seed than MLPERF_SEED, or did not
+# converge, gets a warning in the batch summary (the extractor fails it).
 perf_mlperf_finalize() {
-    local result_file="$1" config_file="$2" start="$3" benchmark dir logged mounts=()
+    local result_file="$1" config_file="$2" start="$3" benchmark dir logged status mounts=()
     logged=$(perf_mlperf_mllog "$result_file" | grep -m1 '"key": *"seed"' |
         sed -n 's/.*"value": *\([0-9][0-9]*\).*/\1/p')
     if [ -n "$logged" ] && [ "$logged" != "$MLPERF_SEED" ]; then
         echo "                    [WARN] the trial logged seed $logged, not MLPERF_SEED=$MLPERF_SEED: the recipe ignores SEED" \
+            | tee -a "$SUMMARY_FILE"
+    fi
+    # A trial that stops short of the target exits 0 (the recipe's RESULT line
+    # comes anyway): say so next to its [ OK ].
+    status=$(perf_mlperf_mllog "$result_file" | grep '"key": *"run_stop"' | tail -1 |
+        sed -n 's/.*"status": *"\([^"]*\)".*/\1/p')
+    if [ -n "$status" ] && [ "$status" != success ]; then
+        echo "                    [WARN] did not converge: MLLOG run_stop status $status (results.csv: failed, not_converged)" \
+            | tee -a "$SUMMARY_FILE"
+    elif [ -z "$status" ] && grep -q '^# Exit code *: 0$' "$result_file"; then
+        echo "                    [WARN] no MLLOG run_stop: the trial did not finish (results.csv: failed, no_metrics)" \
             | tee -a "$SUMMARY_FILE"
     fi
 
