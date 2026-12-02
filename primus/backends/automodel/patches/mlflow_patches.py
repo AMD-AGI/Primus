@@ -81,7 +81,12 @@ options.declare(
     _SECTION,
     "enable",
     "per_step",
-    "env_allowlist",
+    # No "env_allowlist" here on purpose. The base allow-list is the
+    # _DEFAULT_ENV_* tuples below and is deliberately not settable from YAML:
+    # collect_env_params' `exact` parameter REPLACES the base rather than
+    # adding to it, so a config could silently stop capturing most of the
+    # provenance, or widen what is shipped to a tracking server. Additions go
+    # through env_allowlist_extra, which can only ever add.
     "env_allowlist_extra",
     "upload_logs",
     "upload_traces",
@@ -1075,7 +1080,6 @@ def install(exp_root: Optional[str] = None) -> bool:
 #
 # So: capture host-side values at the log window, hand them to a queue, and let
 # a daemon thread do the network. Nothing in the training loop ever waits.
-_PER_STEP_INSTALLED = "_primus_mlflow_per_step_installed"
 _per_step_queue: Any = None
 _per_step_thread: Any = None
 _PER_STEP_STOP = object()

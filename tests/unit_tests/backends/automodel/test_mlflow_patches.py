@@ -270,9 +270,8 @@ class TestDerivedPrecision:
 class TestRegistration:
     def test_patch_is_registered_for_before_train(self):
         """`after_train` is never dispatched by AutoModelPretrainTrainer, so a
-        teardown patch registered there would silently never fire."""
-        import primus.backends.automodel.patches  # noqa: F401
-
+        teardown patch registered there would silently never fire.
+        """
         names = [p.id for p in PatchRegistry.iter_patches("automodel", "before_train")]
         assert "automodel.mlflow" in names
 
@@ -934,7 +933,8 @@ class TestPerStepMetrics:
         import tempfile
 
         path = _os.path.join(tempfile.mkdtemp(), "info.log")
-        open(path, "w").write(line + "\n")
+        with open(path, "w") as handle:
+            handle.write(line + "\n")
         summary = mlflow_patches._summarise_from_logs([path])
 
         assert live["perf/iteration_time_ms"] == summary["perf/iteration_time_ms"]
