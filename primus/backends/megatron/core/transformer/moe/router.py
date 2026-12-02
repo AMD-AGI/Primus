@@ -51,7 +51,8 @@ def _routing_records(path: str) -> Dict[int, torch.Tensor]:
 def _replayed_topk(router: "PrimusTopKRouter", num_tokens: int) -> Optional[torch.Tensor]:
     """Benchmark aid (``moe_routing_replay_path``): the next ``num_tokens`` recorded top-k expert ids of this
     router's layer, wrapping around, or None when replay is off or in evaluation (which routes by the router's
-    own scores and leaves the recorded position where training left it).
+    own scores and leaves the recorded position where training left it). Called once per training forward that
+    takes new tokens; the recompute of a checkpointed layer replays its first pass instead (``routing``).
 
     The trace of a decoder layer ``n`` (``decoder.layers.n`` in the trace) drives the MoE layer with
     ``layer_number == n + 1``, or the MoE layers listed in ``moe_routing_replay_layers``, in the order of their
@@ -80,6 +81,7 @@ def _replayed_topk(router: "PrimusTopKRouter", num_tokens: int) -> Optional[torc
         _REPLAY_ROUTERS.append(router)
         router._replay = routes.to(router.weight.device, torch.int64)
         router._replay_pos = 0
+        router._replay_pending = 0  # first passes of a checkpointed layer whose recompute has not run yet
         if router.router_replay is None:
             router.router_replay = RouterReplay()
         log_rank_0(
@@ -163,13 +165,25 @@ class PrimusTopKRouter(TopKRouter):
             # grok2 router logit softcapping
             fused_softcap(logits, args.router_logit_softcapping)
 
-        replay = _replayed_topk(self, logits.view(-1, self.config.num_moe_experts).shape[0])
-        if replay is None and getattr(self, "_replay", None) is not None:
+        recompute = self.training and torch.is_grad_enabled() and getattr(self, "_replay_pending", 0) > 0
+        replay = None if recompute else _replayed_topk(self, logits.view(-1, self.config.num_moe_experts).shape[0])
+        if replay is None and not recompute and getattr(self, "_replay", None) is not None:
             # evaluation of a replaying router: no recorded experts from the last training forward
             self.router_replay.clear_router_replay_action()
-        if replay is not None:
+        if recompute:
+            # Megatron's checkpoint first runs a layer without grad, then recomputes it in the backward with grad;
+            # the recompute takes the routes of its first pass, in order (REPLAY_BACKWARD pops them)
+            self._replay_pending -= 1
+            self.router_replay.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+            scores, routing_map = super().routing(logits, **kwargs)
+        elif replay is not None:
             # Megatron's routing replay picks these experts and gathers their probabilities from this router's scores
-            self.router_replay.target_topk_idx = replay
+            if torch.is_grad_enabled():
+                # not checkpointed: no recompute pops this forward's routes, so keep only the current ones
+                self.router_replay.clear_indices()
+            else:
+                self._replay_pending += 1
+            self.router_replay.set_target_indices(replay)
             self.router_replay.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
             scores, routing_map = super().routing(logits, **kwargs)
         elif args.enable_primus_turbo and args.moe_use_fused_router_with_aux_score:
