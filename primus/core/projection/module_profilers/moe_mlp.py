@@ -59,7 +59,7 @@ _MEGA_MOE_PHASE = {
 
 
 def mega_moe_mode(model_config) -> Optional[str]:
-    """``"standard"`` (MegaMoE, no post-expert norm), ``"serial"`` / ``"deferred"`` (MegaMoE with a
+    """``"standard"`` (MegaMoE, no post-expert norm), ``"serial"`` / ``"fold"`` (MegaMoE with a
     post-expert norm, see :meth:`MoEMLPProfiler._mega_moe_stages`) or None (a dispatcher)."""
     if not getattr(model_config, "use_turbo_mega_moe", False):
         return None
@@ -68,9 +68,9 @@ def mega_moe_mode(model_config) -> Optional[str]:
         return "standard"
     if post_norm in (True, "true", "serial"):
         return "serial"
-    if post_norm == "deferred":
-        return "deferred"
-    raise ValueError(f"mega_moe_post_norm must be 'serial' or 'deferred', got {post_norm!r}")
+    if post_norm == "fold":
+        return "fold"
+    raise ValueError(f"mega_moe_post_norm must be 'serial' or 'fold', got {post_norm!r}")
 
 
 def moe_a2a_parts_ms(config, batch_size: int, seq_len: int) -> tuple[float, float]:
@@ -383,16 +383,15 @@ class MoEMLPProfiler(BaseModuleProfiler):
           bwd  l2 dgrad: dispatch dy + down dgrad    dW2: no communication
                l1 dgrad: gate/up dgrad + combine     dW1: x re-dispatched on a side stream
 
-        With a post-expert norm (each expert output row normalized before the routing weight) the norm
-        is priced as memory passes over the routed rows, added to l2 forward and l2 dgrad:
+        With a post-expert norm (each expert output row normalized before the routing weight) a norm
+        pass is priced as memory passes over the routed rows. The backward is the same in both modes:
+        the norm backward needs whole rows of dy and writes the down output's gradient, which dW2 reads
+        too, so l2 dgrad runs the dispatch of dy, the norm backward and the down dgrad one after another.
 
-        * ``serial``: no down-GEMM tile leaves before its whole row is normalized, so l2 forward runs
-          the down GEMM, the norm and the combine one after another, and l2 dgrad the dispatch of dy,
-          the norm backward and the down dgrad.
-        * ``deferred``: the down GEMM still sends each tile as it is computed, with per-row partial
-          sums of squares, and the combine's reduce applies the norm and the routing weight; the dy
-          dispatch arrives in whole rows, so the norm backward runs per row ahead of the dgrad. Both
-          stages stay fused.
+        * ``serial``: l2 forward runs the down GEMM, a norm pass and the combine one after another.
+        * ``fold``: l2 forward stays fused. The down GEMM stores its tiles locally with per-row partial
+          sums of squares, and the combine, which folds whole rows once their pool block is complete,
+          applies the norm and the routing weight in the read it makes anyway; no norm pass is added.
         """
         dispatch, combine = moe_a2a_parts_ms(self.config, batch_size, seq_len)
         comm = {
@@ -404,16 +403,18 @@ class MoEMLPProfiler(BaseModuleProfiler):
             "dw1": dispatch,
         }
         norm = {}
-        if mode in ("serial", "deferred"):
-            # bf16 rows: the forward reads the down output and writes the normalized rows, the
+        if mode in ("serial", "fold"):
+            # bf16 rows: the forward pass reads the down output and writes the normalized rows, the
             # backward reads the down output and dy and writes the down output's gradient
             bw = peak_hbm * _ACTIVATION_BW_FRACTION * 1e6
             row_bytes = routed_rows * hidden_size * 2
-            norm = {"l2_fwd": 2 * row_bytes / bw, "l2_dgrad": 3 * row_bytes / bw}
+            norm = {"l2_dgrad": 3 * row_bytes / bw}
+            if mode == "serial":
+                norm["l2_fwd"] = 2 * row_bytes / bw
         extra = {"fwd": 0.0, "bwd": 0.0}
         for stage, gemm_ms in gemm.items():
             phase = _MEGA_MOE_PHASE[stage]
-            if mode == "serial" and stage in norm:
+            if stage in norm:
                 ms = kernel_report.term(f"mega_moe_{stage}", phase, comm[stage], kind="comm")
             else:
                 fused = max(gemm_ms, comm[stage]) / _MEGA_MOE_OVERLAP_EFF[stage]

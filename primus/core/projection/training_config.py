@@ -145,7 +145,7 @@ class ModelConfig:
     use_turbo_mega_moe: bool = False
     # MegaMoE for experts normalized before the routing weight (Muse Spark's post_expert_norm):
     # "serial" runs the down GEMM, the norm and the combine one after another (true = "serial");
-    # "deferred" keeps them fused, the norm finished in the combine's reduce
+    # "fold" keeps them fused, the norm applied in the combine's fold of whole rows
     mega_moe_post_norm: object = None
 
     # Fused vocab-parallel cross-entropy (the logits are still materialised by the output layer)

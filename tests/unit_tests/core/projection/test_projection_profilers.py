@@ -247,14 +247,14 @@ def test_mega_moe_mode():
     assert mega_moe_mode(_model_config(moe=True)) is None
     assert mega_moe_mode(_model_config(moe=True, mega_moe_post_norm=True)) is None
     assert mega_moe_mode(_model_config(moe=True, use_turbo_mega_moe=True)) == "standard"
-    for value, mode in ((True, "serial"), ("serial", "serial"), ("deferred", "deferred")):
+    for value, mode in ((True, "serial"), ("serial", "serial"), ("fold", "fold")):
         cfg = _model_config(moe=True, use_turbo_mega_moe=True, mega_moe_post_norm=value)
         assert mega_moe_mode(cfg) == mode
     with pytest.raises(ValueError):
         mega_moe_mode(_model_config(moe=True, use_turbo_mega_moe=True, mega_moe_post_norm="fast"))
 
 
-@pytest.mark.parametrize("mode", ["standard", "serial", "deferred"])
+@pytest.mark.parametrize("mode", ["standard", "serial", "fold"])
 def test_mega_moe_stages(monkeypatch, mode):
     from primus.core.projection.module_profilers import moe_mlp
 
@@ -268,14 +268,13 @@ def test_mega_moe_stages(monkeypatch, mode):
         return max(g, comm) / eff[stage] - g
 
     row_ms = rows * HIDDEN * 2 / (hbm * moe_mlp._ACTIVATION_BW_FRACTION * 1e6)
-    norm_fwd, norm_bwd = (2 * row_ms, 3 * row_ms) if mode != "standard" else (0.0, 0.0)
-    if mode == "serial":
-        # the down GEMM, the norm and the combine (dispatch of dy) run one after another
-        l2_fwd, l2_dgrad = combine, dispatch
-    else:
+    if mode == "standard":
         l2_fwd, l2_dgrad = fused("l2_fwd", combine), fused("l2_dgrad", dispatch)
-    l2_fwd += norm_fwd
-    l2_dgrad += norm_bwd
+    else:
+        # with a post norm the dispatch of dy, the norm backward and the down dgrad run one after another
+        l2_dgrad = dispatch + 3 * row_ms
+        # serial: so do the down GEMM, a norm pass and the combine; fold: the norm rides the combine's fold
+        l2_fwd = combine + 2 * row_ms if mode == "serial" else fused("l2_fwd", combine)
     assert fwd == pytest.approx(fused("l1_fwd", dispatch) + l2_fwd)
     assert bwd == pytest.approx(l2_dgrad + fused("l1_dgrad", combine) + fused("dw1", dispatch))
 
