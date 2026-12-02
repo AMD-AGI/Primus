@@ -23,7 +23,9 @@ pip install --cache-dir="${PIP_CACHE_DIR}" "onnx==1.20.0rc1"
 # The image stub satisfies `import modelopt` but has no modelopt.torch. Install
 # the real package over it. Training calls modelopt.torch.distill at startup.
 pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia-modelopt
-pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia_resiliency_ext
+# 0.7.1 removed nvidia_resiliency_ext.inprocess, which Megatron-Bridge's training/pretrain.py
+# imports (CallWrapper): every Bridge run fails at import with it. 0.7.0 is the last with it.
+pip install --cache-dir="${PIP_CACHE_DIR}" "nvidia_resiliency_ext==0.7.0"
 
 pip install --cache-dir="${PIP_CACHE_DIR}" -U "datasets>=2.14.0,<5.1.0"
 
