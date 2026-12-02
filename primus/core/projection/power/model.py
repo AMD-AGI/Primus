@@ -23,7 +23,11 @@ Board power for a phase at relative clock ``s = f / f_peak`` is::
     P(s) = P_idle + s**alpha * (C_busy*busy + C_matrix*matrix) + C_hbm*hbm' + C_link*link'
 
 where ``hbm'`` and ``link'`` are the memory and link activities after the phase
-has been stretched by the lower clock (same bytes over a longer time).
+has been stretched by the lower clock (same bytes over a longer time).  Below
+the profile's ``clock_knee`` (when it sets one) the clocked factor falls
+linearly with the clock instead of as ``s**alpha``: the supply voltage has
+stopped falling, so only the frequency is left
+(:meth:`GPUPowerProfile.clocked_scale`).
 
 A profile may also describe the memory-side clocks (memory and fabric), which
 a limiter lowers along with the core clock.  Their position is one ``level``
@@ -218,12 +222,18 @@ class ParametricPowerModel:
             low = 1.0 - max(0.0, level)
         t = phase.stretched_time_ms(s, s0, self._memory_speed(level))
         stretch = t / phase.time_ms if phase.time_ms > 0 else 1.0
-        clocked = (c.busy_w * _clamp01(phase.busy) + c.matrix_w * _clamp01(phase.matrix)) * max(phase.power_factor, 0.0)
+        clocked = (c.busy_w * _clamp01(phase.busy) + c.matrix_w * _clamp01(phase.matrix)) * max(
+            phase.power_factor, 0.0
+        )
         hbm_w = c.hbm_w * _clamp01(phase.hbm)
         unclocked = (hbm_w + c.link_w * _clamp01(phase.link)) / stretch
-        power = self.profile.idle_w + (s**self.profile.alpha) * clocked + unclocked
+        power = self.profile.idle_w + self.profile.clocked_scale(s) * clocked + unclocked
         if low > 0.0:
-            saved = mt.idle_drop_w + mt.busy_drop_w * _clamp01(phase.busy) + _clamp01(mt.hbm_drop) * hbm_w / stretch
+            saved = (
+                mt.idle_drop_w
+                + mt.busy_drop_w * _clamp01(phase.busy)
+                + _clamp01(mt.hbm_drop) * hbm_w / stretch
+            )
             power -= low * saved
         return power
 
@@ -236,7 +246,9 @@ class ParametricPowerModel:
         activity = sum(_clamp01(p.hbm) * p.time_ms for p in phases) / total
         return mt.level(cap_w / self.profile.tbp_w, activity)
 
-    def _evaluate(self, phases: List[Phase], clocks: List[float], s0: float, level: float = 1.0) -> List[PhaseResult]:
+    def _evaluate(
+        self, phases: List[Phase], clocks: List[float], s0: float, level: float = 1.0
+    ) -> List[PhaseResult]:
         out = []
         speed = self._memory_speed(level)
         for ph, s in zip(phases, clocks):

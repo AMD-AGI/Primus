@@ -488,7 +488,7 @@ def clocked_factors(
     """Clocked-power factor per GPU from operating points under the same workload.
 
     *points* maps a GPU to ``(power_w, clock_fraction)`` pairs, one per run; every GPU must have run the same
-    workloads.  For each run the clocked power per unit of ``clock ** alpha`` is compared with the median GPU's;
+    workloads.  For each run the clocked power per unit of the clock term is compared with the median GPU's;
     a GPU's factor is its mean ratio over the runs.  *static_w* is the power that does not scale with the clock
     (idle plus memory and link terms); the profile's idle power when omitted.
     """
@@ -503,7 +503,7 @@ def clocked_factors(
         for n in names:
             power, clock = points[n][i]
             if power > static and clock > 0:
-                per[n] = (power - static) / clock**profile.alpha
+                per[n] = (power - static) / profile.clocked_scale(clock)
         if len(per) < 2:
             continue
         vals = sorted(per.values())

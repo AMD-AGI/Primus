@@ -103,6 +103,7 @@ P(s) = P_idle + s^alpha * (C_busy * busy + C_matrix * matrix) + (C_hbm * hbm + C
 
 - `P_idle` is the power with nothing running.
 - The clocked term scales as `s^alpha`. This single exponent stands in for both the frequency and the voltage dependence of dynamic power.
+- A profile may set `clock_knee`, a clock as a fraction of the peak. Below it the clocked term falls linearly with the clock, `knee^alpha * s / knee`, because the supply voltage stops falling there and only the frequency is left. With one exponent over the whole range the model draws too little power at low clocks, so it places the lowest power a workload can reach too low. The default, 0, keeps one exponent; a [fit](#calibrating-to-telemetry) sets the knee when the telemetry reaches low clocks.
 - Memory and link power do not scale with the compute clock. When a lower clock stretches a phase, the same bytes move over a longer time, so their average power drops.
 
 The built-in profiles use only published numbers: total board power (TBP), peak engine clock and peak HBM bandwidth. The coefficients are anchored so that a GPU running a large, well-tuned GEMM stream (busy 1.0, matrix 0.75, HBM 0.5, link 0.5) at its peak clock draws exactly TBP. Idle power (15% of TBP), `alpha` (2.5) and the split of the dynamic headroom are generic defaults, not measurements. [Calibrate](#calibrating-to-telemetry) them for real numbers.
@@ -144,7 +145,7 @@ gpu_power_profiles:
   mi355x:
     # ... idle_w, alpha, coefficients ...
     memory_throttle:
-      speed_min: 0.7          # rate of memory-bound work at the lowest level over the top
+      speed_min: 0.8          # rate of memory-bound work at the lowest level over the top
       idle_drop_w: 20.0       # board power saved at the lowest level, GPU idle
       busy_drop_w: 0.0        # further saving per unit of busy activity
       hbm_drop: 0.5           # share of the HBM term saved at equal traffic
@@ -208,15 +209,69 @@ Choose the load window with one of:
 
 `--trim-s HEAD TAIL` drops warmup and teardown from the window. A window that fails validation stops the fit unless you pass `--allow-invalid-window`. Without a window, every sample is fitted and the command prints a warning. To pin idle power, fit a separate log that includes an idle period.
 
-The fit solves non-negative least squares for idle power and the activity coefficients. When the clock varies by more than 5% across the samples, it also fits `alpha` by grid search. Logging at several power caps gives clock variation for free. Without a matrix-utilization column, pass the MFU the training log reported with `--matrix-utilization`, or the busy and matrix terms are fitted as one.
+The fit solves non-negative least squares for idle power and the activity coefficients. When the clock varies by more than 5% across the samples, it also fits `alpha` by grid search, and `clock_knee` when busy samples reach below about 40% of the peak clock (`--fit-knee`). Logging at several power caps or clock limits gives the clock variation. Without a matrix-utilization column, pass the MFU the training log reported with `--matrix-utilization`, or the busy and matrix terms are fitted as one.
+
+### Fitting from runs with known rates
+
+A firmware log says how busy a GPU was. It does not say how much of that time went to matrix arithmetic, or how much memory traffic the workload moved, and those two activities are what separate the terms of the model. One `--matrix-utilization` for the whole log is enough for a single training job. A calibration from several benchmarks needs more, and the benchmarks already have it: each one prints the FLOP/s or the bytes/s it achieved.
+
+`power-fit --runs` takes a list of *runs*. A run is a log, the load window inside it, and the rates the workload achieved over that window. The rates, divided by the published peak rates, give the matrix and HBM activity of every sample:
+
+```text
+matrix = busy * tflops / (peak_tflops * clock / peak_clock)
+hbm    = busy * gbps / hbm_gbps
+```
+
+`power-sample` writes a run record next to its log when you give it the rates:
+
+```bash
+# The benchmark writes {"tflops": ..., "gbps": ...} when it ends
+primus-cli projection power-sample --device 0 1 2 3 --command "python gemm_bench.py --out rates.json" \
+    --rates-file rates.json --precision bf16 --out gemm.jsonl     # writes gemm.window.json
+
+primus-cli projection power-fit --runs gemm.window.json copy.window.json idle.window.json \
+    --gpu-arch mi355x --out mi355x_power.yaml
+```
+
+For logs recorded some other way, describe the runs in a manifest (JSON or YAML). One firmware log can serve many runs:
+
+```yaml
+peak_tflops: {bf16: 1000.0, fp8: 2000.0}   # published peaks; default: the architecture's
+hbm_gbps: 5000
+telemetry: firmware.csv                    # default log of the runs below
+runs:
+  - {label: gemm, window: [1796178903.8, 1796178913.8], tflops: 600.0, precision: bf16}
+  - {label: copy, window: [1796178950.0, 1796178960.0], gbps: 3000.0}
+  - {label: idle, window: [1796178990.0, 1796179000.0], idle: true}
+  - {label: gemm-700W, window: [1796179100.0, 1796179110.0], tflops: 450.0, precision: bf16, limit_w: 700}
+  - {record: other_host/mix.window.json}   # a record file with its own log
+```
+
+| Key | Meaning |
+|-----|---------|
+| `telemetry` | Log or logs of the run. A record defaults to the log next to it (`<name>.jsonl`, `.samples.jsonl` or `.csv`). |
+| `window`, or `start_unix` / `end_unix` | Load window in Unix seconds; `trim_s: [head, tail]` shrinks it. |
+| `tflops`, `gbps` | Achieved FLOP/s (TFLOP/s) and HBM traffic (GB/s) per GPU. `idle: true` marks a run with neither. |
+| `per_gpu` | Rates per GPU id of the log, `{"0": {tflops: ..., gbps: ...}}`, when the GPUs of a run differ. |
+| `precision` or `peak_tflops` | Which published peak the FLOP rate is measured against. |
+| `limit_w` | Power limit in force, when the log has no limit column. Default: TBP. |
+| `devices` | GPU ids of the log to use. |
+| `group` | Campaign the run belongs to. |
+| `stride` | Keep every N-th sample (also `--stride`). |
+
+Every group has the same total weight in the fit, whatever its number of runs or samples. The runs of one manifest form one group unless they name their own, so keep one manifest per campaign: the kernel sweep at the default limit, the runs under clock limits, the runs under lowered caps. Without this, the campaign with the most settings decides the fit. A record passed on its own is its own group. Runs that failed (`returncode`) or whose record marks the power measurement invalid are skipped with a warning.
+
+A useful set of runs covers the corners of the model: an idle GPU, a large GEMM, a thin GEMM, a copy and a mix of GEMM and copy, each at the default limit and at several lower clocks. Clock limits give the lower clocks on hosts where the power cap cannot be changed. The command prints the mean and the worst error of per-run average power; `--json` lists every run.
 
 ### Memory and fabric clocks in the fit
 
 When the log has the memory and fabric clocks (`uclk` / `fclk` columns, or a `memory_level` column from 0 to 1) and they move, `power-fit` also writes the `memory_throttle` section:
 
 - **Power.** The three drop terms are fitted with the other coefficients. The log has to include both ends: the clocks at their lowest setting and at the top. Clock limits that hold them low give that without a power cap.
-- **Level.** The activity reference is fitted to the GPUs that sat at their power limit, one workload per GPU and log, and needs workloads that differ in HBM activity (for example a copy, a large GEMM and a mix of the two). The cap at which the level reaches 0 is fitted only when the log has runs under lowered caps (a power-limit column gives the cap); otherwise it keeps the base value, 0.5 by default.
-- **Rate.** Power telemetry cannot tell how much slower memory-bound work runs at the lowest level. Time a copy at both levels and pass the ratio with `--memory-speed-min`.
+- **Level.** The activity reference is fitted to the GPUs that sat at their power limit, one workload per GPU and log (per run with `--runs`), and needs workloads that differ in HBM activity (for example a copy, a large GEMM and a mix of the two). The cap at which the level reaches 0 is fitted only when the log has runs under lowered caps (a power-limit column or a run's `limit_w` gives the cap); otherwise it keeps the base value, 0.5 by default.
+- **Rate.** Power telemetry cannot tell how much slower memory-bound work runs at the lowest level. Time a copy at both levels and pass the ratio with `--memory-speed-min`. With `--runs` the ratio is taken from the copy runs themselves, when the manifest has unlimited copies at both settings and about the same core clock.
+- **Logs without the two clocks.** Runs from a host that does not log them can still join the fit, as long as other runs do. A GPU that sat at its power limit gets the level the fitted policy gives for its cap and HBM activity; one below its limit gets the top level.
+- **States set by hand.** A limiter moves the two clocks together. Samples with one clock low and the other at the top (possible with clock limits) are left out, with a count in the warnings: one level cannot describe them, and including them degrades the fit.
 
 ### 3. Use the profile
 
@@ -461,8 +516,8 @@ The perf/W optimum depends on the calibrated profile. With a high frequency expo
 | `--power-cap-w` | Per-GPU board power cap in W. Default: published TBP. Also `PRIMUS_POWER_CAP_W`. |
 | `--power-cap-mode` | `instantaneous` (default) or `average`. |
 | `--power-cap-sweep-w` | Also solve power at these per-GPU caps (W); prints one `Cap Sweep` row per cap. With a `cost:` section in `--power-config`, the rows and the report add cost per GPU-hour, tokens/$ and perf/W/$. |
-| `projection power-fit` | Fit a profile to telemetry: `--telemetry`, `--gpu-arch`, `--out`, `--matrix-utilization`, `--tbp-w`, `--peak-clock-mhz`, `--fit-alpha {auto,yes,no}`, `--memory-speed-min`, plus the load window: `--window` / `--window-file` / `--auto-window`, `--trim-s`, `--max-gap-s`, `--allow-invalid-window`. |
-| `projection power-sample` | Record telemetry from local GPUs: `--device` (one or more), `--command` or `--duration-s`, `--interval-ms`, `--pre-roll-s`, `--out` (plus `<out>.window.json`). |
+| `projection power-fit` | Fit a profile to telemetry: `--telemetry` (raw logs) or `--runs` (run records and manifests, with `--peak-tflops`, `--hbm-gbps`, `--stride`), `--gpu-arch`, `--out`, `--matrix-utilization`, `--tbp-w`, `--peak-clock-mhz`, `--fit-alpha {auto,yes,no}`, `--fit-knee {auto,yes,no}`, `--memory-speed-min`, `--json`, plus, with `--telemetry`, the load window: `--window` / `--window-file` / `--auto-window`, `--trim-s`, `--max-gap-s`, `--allow-invalid-window`. |
+| `projection power-sample` | Record telemetry from local GPUs: `--device` (one or more), `--command` or `--duration-s`, `--interval-ms`, `--pre-roll-s`, `--out` (plus the run record `<out>.window.json`), and what the workload achieved for `power-fit --runs`: `--tflops`, `--gbps` or `--rates-file`, `--precision`, `--limit-w`, `--label`, `--group`. |
 | `PRIMUS_POWER_PROFILE_DIR` | Directories of private profile YAMLs. |
 
 ### Result dictionary
@@ -474,9 +529,9 @@ When enabled, the multinode projection result gains a `power` entry with the pro
 ## Assumptions and limitations
 
 1. **Uncalibrated defaults.** Without a fitted profile, absolute watts are only as good as the anchoring assumption (reference load = TBP). Rankings between configurations are more robust than absolute values.
-2. **One exponent for clock and voltage.** A single `alpha` cannot capture every operating region of a real part. Fit it on telemetry that covers the clock range you care about.
+2. **One exponent and one knee for clock and voltage.** `alpha` above `clock_knee` and a linear law below it cannot capture every operating region of a real part. Fit them on telemetry that covers the clock range you care about: runs at one power limit do not determine `alpha`, and runs that stay above 40% of the peak clock do not show the knee.
 3. **Steady state only.** With `power.fleet.thermal`, temperature limits the average power a GPU can hold; temperature-dependent leakage, protective throttles (VR temperature, PROCHOT), power-excursion handling and clock ramp times are not modeled.
-4. **Same phases on every GPU.** Every GPU in the job is assumed to run the same phases; pipeline stages with different loads are averaged out. Part-to-part variation is modeled only when `power.fleet` is set, and its per-GPU terms scale the clocked and idle power, not the memory or link terms.
+4. **Same phases on every GPU.** Every GPU in the job is assumed to run the same phases; pipeline stages with different loads are averaged out. Part-to-part variation is modeled only when `power.fleet` is set, and its per-GPU terms scale the clocked and idle power, not the memory or link terms. A clock spread between GPUs is converted to power with `alpha` alone, which holds above the knee.
 5. **Footprint in benchmark mode.** Without the simulation recorder, workload activity comes from defaults unless `power.footprint` overrides it.
 6. **Memory and fabric clocks.** Without a `memory_throttle` section the model has no memory clock: under low caps it keeps memory-bound work at full rate and calls caps unreachable that a limiter does hold. With it, the level is one number per workload and falls linearly with the cap, whereas a limiter moves the two clocks separately and in steps; decode under mild caps comes out a few percent slow.
 

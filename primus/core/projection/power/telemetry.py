@@ -14,6 +14,10 @@
 * :func:`fit_power_profile` least-squares fits the parametric surrogate (idle
   power, activity coefficients and the frequency exponent ``alpha``) to the
   samples, starting from a base profile for anything the data cannot identify.
+* :func:`load_runs` reads a run manifest: one entry per measured workload with
+  its telemetry log, its load window and the rates the workload achieved.  A
+  raw log has no matrix signal, so the manifest is what lets a fit tell the
+  matrix term from the busy term.
 
 The fitted profile is written as a ``gpu_power_profiles`` YAML that is meant to
 stay with whoever owns the measurements (``PRIMUS_POWER_PROFILE_DIR``).
@@ -40,6 +44,11 @@ from primus.core.projection.power.specs import (
     PowerCoefficients,
 )
 
+try:  # the fit runs without numpy, slowly; logs of more than a few thousand samples want it
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None
+
 
 @dataclass
 class TelemetrySample:
@@ -57,6 +66,8 @@ class TelemetrySample:
     fclk_mhz: Optional[float] = None
     memory_level: Optional[float] = None
     limit_w: Optional[float] = None
+    # Weight of the sample in a fit (None: 1).  :func:`load_runs` gives every run the same total weight.
+    weight: Optional[float] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -92,7 +103,7 @@ _COLUMN_ALIASES: Dict[str, Sequence[str]] = {
     ),
     "matrix": ("matrix", "matrix_util", "mfma_util", "matrix_utilization", "mfu"),
     "link": ("link", "xgmi_util", "xgmi_activity", "link_util"),
-    "timestamp": ("timestamp", "time", "ts"),
+    "timestamp": ("timestamp", "time", "ts", "t", "unix", "epoch"),
     "device": ("device", "gpu", "gpu_id", "card", "bdf"),
     "uclk_mhz": ("uclk_mhz", "current_uclk", "uclk", "mem_clk", "memclk", "mem_clock"),
     "fclk_mhz": ("fclk_mhz", "current_fclk", "fclk", "fabric_clk"),
@@ -252,9 +263,7 @@ class AmdSmiTelemetryReader:
     """Socket power, clock and activities from amdsmi GPU metrics."""
 
     def __init__(self, device_index: int = 0):
-        from primus.core.projection.hardware_calibration.device_info import (
-            _import_amdsmi,
-        )
+        from primus.core.projection.hardware_calibration.device_info import _import_amdsmi
 
         amdsmi = _import_amdsmi()
         if amdsmi is None:
@@ -382,6 +391,8 @@ class FitReport:
     fitted: List[str] = field(default_factory=list)
     kept: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    # Mean measured and fitted power per GPU id of the samples (per run and GPU with a run manifest).
+    devices: Dict[str, Tuple[float, float]] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -395,13 +406,12 @@ class FitReport:
         }
 
 
-def _lstsq(rows: List[List[float]], y: List[float]) -> Optional[List[float]]:
-    """Ordinary least squares via the normal equations (small, dense)."""
-    n = len(rows[0]) if rows else 0
-    if n == 0 or len(rows) < n:
+def _solve_square(ata: List[List[float]], aty: List[float]) -> Optional[List[float]]:
+    """Solve the normal equations ``ata x = aty`` (small, dense)."""
+    n = len(aty)
+    if n == 0:
         return None
-    ata = [[sum(r[i] * r[j] for r in rows) for j in range(n)] for i in range(n)]
-    aty = [sum(r[i] * yi for r, yi in zip(rows, y)) for i in range(n)]
+    ata = [row[:] for row in ata]
     for i in range(n):  # tiny ridge keeps nearly collinear features solvable
         ata[i][i] += 1e-9 * (ata[i][i] or 1.0)
     # Gaussian elimination with partial pivoting.
@@ -419,31 +429,92 @@ def _lstsq(rows: List[List[float]], y: List[float]) -> Optional[List[float]]:
     return [m[i][n] / m[i][i] for i in range(n)]
 
 
-def _nn_lstsq(rows: List[List[float]], y: List[float], names: List[str]) -> Tuple[Dict[str, float], float]:
-    """Least squares with non-negative coefficients (drop negatives and refit)."""
-    active = list(range(len(names)))
-    while active:
-        sub = [[r[i] for i in active] for r in rows]
-        sol = _lstsq(sub, y)
-        if sol is None:
-            active = active[:-1]
-            continue
-        neg = [active[k] for k, v in enumerate(sol) if v < 0]
-        if not neg:
-            coefs = {names[i]: 0.0 for i in range(len(names))}
-            for k, i in enumerate(active):
-                coefs[names[i]] = sol[k]
-            pred = [sum(coefs[names[i]] * r[i] for i in range(len(names))) for r in rows]
-            sse = sum((p - t) ** 2 for p, t in zip(pred, y))
-            return coefs, sse
-        active = [i for i in active if i not in neg]
-    return {n: 0.0 for n in names}, float("inf")
+def _normal_equations(
+    columns: Sequence[Sequence[float]], y: Sequence[float], w: Sequence[float]
+) -> Tuple[List[List[float]], List[float], float]:
+    """Weighted normal equations ``(X'WX, X'Wy, y'Wy)`` of a design given by its columns."""
+    if _np is not None:
+        x = _np.column_stack([_np.asarray(c, dtype=float) for c in columns])
+        yy = _np.asarray(y, dtype=float)
+        ww = _np.asarray(w, dtype=float)
+        xw = x * ww[:, None]
+        return (xw.T @ x).tolist(), (xw.T @ yy).tolist(), float(ww @ (yy * yy))
+    n = len(columns)
+    ata = [[0.0] * n for _ in range(n)]
+    aty = [0.0] * n
+    for i in range(n):
+        ci = columns[i]
+        aty[i] = sum(wk * a * t for wk, a, t in zip(w, ci, y))
+        for j in range(i, n):
+            ata[i][j] = ata[j][i] = sum(wk * a * b for wk, a, b in zip(w, ci, columns[j]))
+    return ata, aty, sum(wk * t * t for wk, t in zip(w, y))
+
+
+def _nn_solve(
+    ata: List[List[float]], aty: List[float], yty: float, names: List[str]
+) -> Tuple[Dict[str, float], float]:
+    """Non-negative least squares on normal equations (Lawson-Hanson active set); coefficients and SSE."""
+    n = len(names)
+    x = [0.0] * n
+    scale = [math.sqrt(ata[i][i]) if ata[i][i] > 0 else 1.0 for i in range(n)]
+    tol = 1e-9 * math.sqrt(max(yty, 1e-30))
+    passive: List[int] = []
+    for _ in range(4 * n + 8):
+        grad = [aty[j] - sum(ata[j][k] * x[k] for k in passive) for j in range(n)]
+        free = [(grad[j] / scale[j], j) for j in range(n) if j not in passive and grad[j] > tol * scale[j]]
+        if not free:
+            break
+        passive.append(max(free)[1])
+        while passive:
+            sol = _solve_square([[ata[i][j] for j in passive] for i in passive], [aty[i] for i in passive])
+            if sol is None:
+                x[passive.pop()] = 0.0
+                break
+            if all(v > 0 for v in sol):
+                for k, i in enumerate(passive):
+                    x[i] = sol[k]
+                break
+            step = min(x[i] / (x[i] - v) for i, v in zip(passive, sol) if v <= 0)
+            for i, v in zip(passive, sol):
+                x[i] += step * (v - x[i])
+            floor = 1e-12 * max((abs(v) for v in x), default=0.0)
+            for i in passive:
+                if x[i] <= floor:
+                    x[i] = 0.0
+            passive = [i for i in passive if x[i] > 0.0]
+    quad = sum(x[i] * ata[i][j] * x[j] for i in passive for j in passive)
+    sse = yty - 2.0 * sum(x[i] * aty[i] for i in passive) + quad
+    return dict(zip(names, x)), max(sse, 0.0)
+
+
+def _clocked_scale(rel: Any, alpha: float, knee: float) -> Any:
+    """``rel ** alpha``, linear in *rel* below *knee*; *rel* is a list or a numpy array."""
+    if _np is not None and not isinstance(rel, list):
+        if knee <= 0.0:
+            return rel**alpha
+        return _np.where(rel >= knee, rel**alpha, knee**alpha * rel / knee)
+    if knee <= 0.0:
+        return [r**alpha for r in rel]
+    top = knee**alpha / knee
+    return [r**alpha if r >= knee else top * r for r in rel]
+
+
+def _vector(values: Sequence[float]) -> Any:
+    return _np.asarray(values, dtype=float) if _np is not None else list(values)
+
+
+def _product(a: Any, b: Any) -> Any:
+    return a * b if _np is not None and not isinstance(a, list) else [u * v for u, v in zip(a, b)]
 
 
 # A memory-side clock that moves by less than this share of its top reading is taken as fixed.
 MEMORY_CLOCK_MIN_SPAN = 0.02
 # A run is at its power limit when its average power is at least this share of the limit.
 LIMITED_POWER_FRACTION = 0.97
+# The memory and the fabric clock move together under a limiter.  A sample whose two clocks sit further apart
+# than this (as positions between their lowest and top readings) is a state set by hand, which one level
+# cannot describe; the fit leaves it out.
+MEMORY_CLOCK_PATH_TOLERANCE = 0.45
 
 
 def fill_memory_levels(samples: List[TelemetrySample]) -> Dict[str, Tuple[float, float]]:
@@ -469,6 +540,41 @@ def fill_memory_levels(samples: List[TelemetrySample]) -> Dict[str, Tuple[float,
         if pos:
             s.memory_level = min(1.0, max(0.0, sum(pos) / len(pos)))
     return ranges
+
+
+def off_memory_path(sample: TelemetrySample, ranges: Dict[str, Tuple[float, float]]) -> bool:
+    """Whether the sample's memory and fabric clocks sit at clearly different positions of their *ranges*."""
+    if len(ranges) < 2 or not sample.uclk_mhz or not sample.fclk_mhz:
+        return False
+    pos = [(getattr(sample, n) - lo) / (hi - lo) for n, (lo, hi) in ranges.items()]
+    return abs(pos[0] - pos[1]) > MEMORY_CLOCK_PATH_TOLERANCE
+
+
+# Clock knees tried by the fit, as fractions of the peak clock (0: one exponent over the whole range).
+KNEE_GRID = (0.0,) + tuple(round(0.30 + 0.025 * i, 3) for i in range(17))
+# The knee is fitted only when busy samples reach below this fraction of the peak clock.
+KNEE_MIN_CLOCK_FRACTION = 0.4
+
+
+def limit_point(
+    samples: Sequence[TelemetrySample], tbp_w: float, busy_threshold: float = 0.5
+) -> Optional[Tuple[float, float]]:
+    """``(cap fraction, average HBM activity)`` of one run when it was held at its power limit, else ``None``.
+
+    *samples* are one workload on one GPU.  The limit is the log's limit column
+    when it has one, the board power *tbp_w* otherwise.
+    """
+    rows = [
+        s for s in samples if s.power_w and s.hbm is not None and (s.busy is None or s.busy >= busy_threshold)
+    ]
+    if len(rows) < 3:
+        return None
+    limits = sorted(s.limit_w for s in rows if s.limit_w)
+    limit = limits[len(limits) // 2] if limits else tbp_w
+    power = sum(s.power_w for s in rows) / len(rows)
+    if limit <= 0 or power < LIMITED_POWER_FRACTION * limit:
+        return None
+    return (limit / tbp_w, sum(s.hbm for s in rows) / float(len(rows)))
 
 
 def memory_observation(
@@ -540,34 +646,53 @@ def fit_power_profile(
     fit_alpha: Optional[bool] = None,
     alpha_grid: Optional[Sequence[float]] = None,
     memory_speed_min: Optional[float] = None,
+    fit_knee: Optional[bool] = None,
+    knee_grid: Optional[Sequence[float]] = None,
 ) -> FitReport:
-    """Fit idle power, activity coefficients and ``alpha`` to *samples*.
+    """Fit idle power, activity coefficients, ``alpha`` and the clock knee to *samples*.
 
     Args:
-        samples: telemetry rows; rows without a power reading are ignored.
+        samples: telemetry rows; rows without a power reading are ignored.  A
+            sample's ``weight`` scales its squared error (default 1).
         base: profile to start from; anything the data cannot identify is kept.
-        matrix_utilization: matrix utilization to assume when the log has no
-            ``matrix`` column (e.g. the MFU the training log reported).  When
-            given, the matrix term is ``busy * matrix_utilization``.
+        matrix_utilization: matrix utilization to assume when the samples have
+            no ``matrix`` value (e.g. the MFU the training log reported).  When
+            given, the matrix term is ``busy * matrix_utilization``.  Samples
+            from a run manifest (:mod:`.runs`) carry their own.
         fit_alpha: fit the frequency exponent (default: only when the clock
             varies by more than 5% across the samples).
         memory_speed_min: rate of memory-bound work with the memory-side clocks
             at their lowest setting over the rate at the top (a copy timed at
             both).  Power telemetry cannot give it.
+        fit_knee: fit the clock below which the clocked terms are linear in the
+            clock (default: when the exponent is fitted and busy samples reach
+            low enough clocks to tell).
 
     When the log has the memory-side clocks (or a ``memory_level`` column) and
     they move, the profile also gets a memory section: the power saved at the
     lowest level is fitted with the other terms, and the level a limiter holds
     is fitted to the GPUs that sat at their power limit (one workload per GPU
-    and log).
+    id).  GPU ids whose samples have no memory clock then get the level that
+    policy gives: the policy's level when they sat at their limit, the top
+    otherwise.  Samples with the two clocks at clearly different positions
+    (states set by hand rather than by a limiter) are left out.
     """
     pts = [s for s in samples if s.power_w and s.power_w > 0]
     warnings: List[str] = []
     if len(pts) < 3:
         raise ValueError(f"need at least 3 telemetry samples with power, got {len(pts)}")
-    fill_memory_levels(pts)
-    levels = [s.memory_level for s in pts if s.memory_level is not None]
-    has_level = bool(levels) and min(levels) < 0.9
+    ranges = fill_memory_levels(pts)
+    on_path = [s for s in pts if not off_memory_path(s, ranges)]
+    if len(on_path) < len(pts):
+        warnings.append(
+            f"{len(pts) - len(on_path)} of {len(pts)} samples have the memory and the fabric clock at different "
+            "positions (set by hand); left out, the model has one memory level"
+        )
+        if len(on_path) < 3:
+            raise ValueError("fewer than 3 samples with the memory and fabric clocks on a common level")
+        pts = on_path
+    measured = [s.memory_level for s in pts if s.memory_level is not None]
+    has_level = bool(measured) and min(measured) < 0.9
 
     def col(name: str) -> List[Optional[float]]:
         return [getattr(s, name) for s in pts]
@@ -592,45 +717,96 @@ def fit_power_profile(
         )
     peak = base.peak_clock_mhz
 
-    def features(s: TelemetrySample, alpha: float) -> Dict[str, float]:
-        rel = (s.sclk_mhz / peak) if s.sclk_mhz else 1.0
-        sa = rel**alpha
-        busy = s.busy if s.busy is not None else 1.0
-        f = {"idle": 1.0}
-        if has["matrix"]:
-            f["busy"] = sa * busy
-            f["matrix"] = sa * (s.matrix or 0.0)
-        elif matrix_from_util:
-            f["busy"] = sa * busy
-            f["matrix"] = sa * busy * float(matrix_utilization)
+    groups: Dict[Optional[str], List[int]] = {}
+    for i, s in enumerate(pts):
+        groups.setdefault(s.device, []).append(i)
+
+    # Memory level of every sample: measured where the log has the clocks, from the limiter's policy elsewhere.
+    policy = base.memory or MemoryThrottle()
+    level_fitted = False
+    levels = [1.0 if s.memory_level is None else s.memory_level for s in pts]
+    if has_level:
+        obs = [
+            o
+            for o in (memory_observation([pts[i] for i in g], base.tbp_w) for g in groups.values())
+            if o is not None
+        ]
+        if len(obs) >= 2 and max(o[1] for o in obs) - min(o[1] for o in obs) > 0.2:
+            policy = fit_memory_policy(obs, policy)
+            level_fitted = True
         else:
-            # One clocked term: watts at busy=1 and the reference matrix utilization.
-            f["clocked"] = sa * busy
+            warnings.append(
+                "the level a limiter holds needs GPUs at their power limit under workloads with different HBM "
+                f"activity ({len(obs)} found); kept from the base"
+            )
+        for g in groups.values():
+            if any(pts[i].memory_level is not None for i in g):
+                continue
+            point = limit_point([pts[i] for i in g], base.tbp_w)
+            if point is not None:
+                level = policy.level(*point)
+                for i in g:
+                    levels[i] = level
+
+    rel = [(s.sclk_mhz / peak) if s.sclk_mhz else 1.0 for s in pts]
+    busy = [s.busy if s.busy is not None else 1.0 for s in pts]
+    weights = [1.0 if s.weight is None else max(float(s.weight), 0.0) for s in pts]
+    low = [1.0 - lv for lv in levels]
+    y = [s.power_w for s in pts]
+    # Columns that do not depend on the exponent, and the activity each clocked column scales.
+    fixed: Dict[str, List[float]] = {"idle": [1.0] * len(pts)}
+    clocked: Dict[str, List[float]] = {}
+    if has["matrix"]:
+        clocked["busy"] = busy
+        clocked["matrix"] = [s.matrix or 0.0 for s in pts]
+    elif matrix_from_util:
+        clocked["busy"] = busy
+        clocked["matrix"] = [b * float(matrix_utilization) for b in busy]
+    else:
+        # One clocked term: watts at busy=1 and the reference matrix utilization.
+        clocked["clocked"] = busy
+    if has["hbm"]:
+        fixed["hbm"] = [s.hbm or 0.0 for s in pts]
+    if has["link"]:
+        fixed["link"] = [s.link or 0.0 for s in pts]
+    if has_level:
+        # Power saved below the top memory level: columns are negative so the fitted drops are non-negative.
+        fixed["memory_idle"] = [-v for v in low]
+        fixed["memory_busy"] = [-v * b for v, b in zip(low, busy)]
         if has["hbm"]:
-            f["hbm"] = s.hbm or 0.0
-        if has["link"]:
-            f["link"] = s.link or 0.0
-        if has_level:
-            # Power saved below the top memory level: columns are negative so the fitted drops are non-negative.
-            low = 1.0 - (s.memory_level if s.memory_level is not None else 1.0)
-            f["memory_idle"] = -low
-            f["memory_busy"] = -low * busy
-            if has["hbm"]:
-                f["memory_hbm"] = -low * (s.hbm or 0.0)
-        return f
+            fixed["memory_hbm"] = [-v * (s.hbm or 0.0) for v, s in zip(low, pts)]
+    names = ["idle"] + list(clocked) + [n for n in fixed if n != "idle"]
 
     grid = list(alpha_grid) if alpha_grid else [round(1.0 + 0.05 * i, 2) for i in range(61)]
     alphas = grid if fit_alpha else [base.alpha]
+    # A knee is tried only when busy samples sit clearly below it.
+    busy_rel = sorted(r for r, b in zip(rel, busy) if b >= 0.5)
+    low_clock = busy_rel[min(2, len(busy_rel) - 1)] if busy_rel else 1.0
+    if fit_knee is None:
+        fit_knee = bool(fit_alpha) and low_clock < KNEE_MIN_CLOCK_FRACTION
+    if fit_knee:
+        knees = [k for k in (knee_grid or KNEE_GRID) if k <= 0.0 or low_clock < 0.9 * k]
+        if len(knees) < 2:
+            warnings.append("no busy samples at low clocks; the clock knee is poorly identified")
+    else:
+        knees = [base.clock_knee]
+
+    rel_v, y_v, w_v = _vector(rel), _vector(y), _vector(weights)
+    fixed_v = {n: _vector(v) for n, v in fixed.items()}
+    clocked_v = {n: _vector(v) for n, v in clocked.items()}
+
+    def columns(alpha: float, knee: float) -> List[Any]:
+        sa = _clocked_scale(rel_v, alpha, knee)
+        return [fixed_v[n] if n in fixed_v else _product(sa, clocked_v[n]) for n in names]
+
     best = None
-    y = [s.power_w for s in pts]
-    for a in alphas:
-        feats = [features(s, a) for s in pts]
-        names = list(feats[0].keys())
-        rows = [[f[n] for n in names] for f in feats]
-        coefs, sse = _nn_lstsq(rows, y, names)
-        if best is None or sse < best[1]:
-            best = (a, sse, coefs, names, rows)
-    alpha, sse, coefs, names, rows = best
+    for knee in knees:
+        for a in alphas:
+            ata, aty, yty = _normal_equations(columns(a, knee), y_v, w_v)
+            coefs, sse = _nn_solve(ata, aty, yty, names)
+            if best is None or sse < best[1]:
+                best = (a, sse, coefs, knee)
+    alpha, sse, coefs, knee = best
 
     fitted, kept = ["idle_w"], []
     busy_w, matrix_w = c0.busy_w, c0.matrix_w
@@ -647,17 +823,18 @@ def fit_power_profile(
     (fitted if "hbm" in coefs else kept).append("hbm_w")
     (fitted if "link" in coefs else kept).append("link_w")
     (fitted if fit_alpha else kept).append("alpha")
+    (fitted if fit_knee else kept).append("clock_knee")
 
     memory = base.memory
     if has_level:
-        mt = base.memory or MemoryThrottle()
+        mt = policy
         speed = memory_speed_min if memory_speed_min is not None else mt.speed_min
         if memory_speed_min is None and base.memory is None:
             warnings.append(
                 "the log gives the power saved at low memory clocks, not the rate of memory-bound work there; "
                 "pass memory_speed_min (a copy timed at both levels) or the memory section only lowers power"
             )
-        mt = replace(
+        memory = replace(
             mt,
             speed_min=min(1.0, max(1e-3, speed)),
             idle_drop_w=coefs.get("memory_idle", 0.0),
@@ -665,34 +842,32 @@ def fit_power_profile(
             hbm_drop=min(1.0, coefs.get("memory_hbm", 0.0) / hbm_w) if hbm_w > 0 else 0.0,
         )
         fitted.append("memory_throttle (power)")
-        groups: Dict[Optional[str], List[TelemetrySample]] = {}
-        for s in pts:
-            groups.setdefault(s.device, []).append(s)
-        obs = [o for o in (memory_observation(g, base.tbp_w) for g in groups.values()) if o is not None]
-        if len(obs) >= 2 and max(o[1] for o in obs) - min(o[1] for o in obs) > 0.2:
-            mt = fit_memory_policy(obs, mt)
-            fitted.append("memory_throttle (level)")
-        else:
-            kept.append("memory_throttle (level)")
-            warnings.append(
-                "the level a limiter holds needs GPUs at their power limit under workloads with different HBM "
-                f"activity ({len(obs)} found); kept from the base"
-            )
-        memory = mt
+        (fitted if level_fitted else kept).append("memory_throttle (level)")
     elif memory_speed_min is not None:
         warnings.append("no memory-side clock that moves in the log; memory_speed_min is ignored")
 
     profile = base.with_overrides(
         idle_w=coefs.get("idle", base.idle_w),
         alpha=alpha,
+        clock_knee=knee,
         coefficients=PowerCoefficients(busy_w=busy_w, matrix_w=matrix_w, hbm_w=hbm_w, link_w=link_w),
         source="telemetry-fit",
         notes=[f"fitted to {len(pts)} telemetry samples"],
         memory=memory,
     )
-    pred = [sum(coefs[n] * r[i] for i, n in enumerate(names)) for r in rows]
-    rmse = math.sqrt(sse / len(pts))
-    mape = sum(abs(p - t) / t for p, t in zip(pred, y)) / len(pts)
+    cols = columns(alpha, knee)
+    pred = [0.0] * len(pts)
+    for n, c in zip(names, cols):
+        if coefs[n]:
+            pred = [p + coefs[n] * float(v) for p, v in zip(pred, c)]
+    total_w = sum(weights) or 1.0
+    rmse = math.sqrt(sum(w * (p - t) ** 2 for w, p, t in zip(weights, pred, y)) / total_w)
+    mape = sum(w * abs(p - t) / t for w, p, t in zip(weights, pred, y)) / total_w
+    devices = {
+        str(d): (sum(y[i] for i in g) / len(g), sum(pred[i] for i in g) / len(g))
+        for d, g in groups.items()
+        if d is not None
+    }
     return FitReport(
         profile=profile,
         rmse_w=rmse,
@@ -701,6 +876,7 @@ def fit_power_profile(
         fitted=fitted,
         kept=kept,
         warnings=warnings,
+        devices=devices,
     )
 
 

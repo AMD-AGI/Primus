@@ -15,8 +15,8 @@ surrogate (see :mod:`primus.core.projection.power.model`)::
 
 The built-in table holds only what AMD publishes in product datasheets: total
 board power (TBP), peak engine clock and peak HBM bandwidth.  Everything else
-(idle power, the activity coefficients and the frequency exponent ``alpha``)
-starts from generic, architecture-agnostic defaults that are *anchored* to the
+(idle power, the activity coefficients, the frequency exponent ``alpha`` and
+the clock knee) starts from generic, architecture-agnostic defaults that are *anchored* to the
 public TBP and is meant to be replaced by a fit to measured telemetry
 (``primus-cli projection power-fit``).
 
@@ -32,6 +32,8 @@ Fitted or otherwise private profiles are never needed in this tree: point
         hbm_bandwidth_gbps: 8000 # optional
         idle_w: 180              # optional; else idle_fraction * tbp_w
         alpha: 2.5               # optional frequency exponent
+        clock_knee: 0.4          # optional: clock, as a fraction of the peak, below which the
+                                 # clocked term is linear in the clock (default 0: one exponent)
         coefficients:            # optional, watts at full activity / peak clock
           busy_w: ...
           matrix_w: ...
@@ -187,10 +189,21 @@ class GPUPowerProfile:
     notes: List[str] = field(default_factory=list)
     # Memory-side clocks under the limiter; None keeps them at the top (the model without a memory clock).
     memory: Optional[MemoryThrottle] = None
+    # Clock, as a fraction of the peak, below which the clocked terms fall linearly with the clock instead of as
+    # ``s ** alpha`` (the supply voltage stops falling with the clock).  0 keeps one exponent over the whole range.
+    clock_knee: float = 0.0
 
     @property
     def min_clock_fraction(self) -> float:
         return max(1e-3, min(1.0, self.min_clock_mhz / self.peak_clock_mhz))
+
+    def clocked_scale(self, s: float) -> float:
+        """Factor of the clocked terms at relative clock *s*: ``s ** alpha``, linear in *s* below the knee."""
+        s = max(float(s), 0.0)
+        knee = self.clock_knee
+        if knee <= 0.0 or s >= knee:
+            return s**self.alpha
+        return knee**self.alpha * (s / knee)
 
     def with_overrides(self, **kw: Any) -> "GPUPowerProfile":
         return replace(self, **kw)
@@ -208,6 +221,8 @@ class GPUPowerProfile:
             out["hbm_bandwidth_gbps"] = self.hbm_bandwidth_gbps
         if self.memory is not None:
             out["memory_throttle"] = {k: round(v, 4) for k, v in self.memory.as_dict().items()}
+        if self.clock_knee > 0.0:
+            out["clock_knee"] = round(self.clock_knee, 4)
         return out
 
 
@@ -307,6 +322,7 @@ def profile_from_mapping(
         source=str(data.get("source", "profile")),
         notes=list(data.get("notes", []) or []),
         memory=memory,
+        clock_knee=min(1.0, max(0.0, float(data.get("clock_knee", base.clock_knee if base else 0.0)))),
     )
 
 

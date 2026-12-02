@@ -11,6 +11,9 @@ Entry points:
 * :func:`project_power` -- power on top of a performance projection result.
 * :func:`fit_power_profile` / :func:`load_telemetry` -- calibrate the model to
   measured telemetry.
+* :func:`load_runs` / :func:`run_samples` -- telemetry of several workloads
+  with the rates each achieved, which gives the fit the matrix and memory
+  activity that a raw log lacks.
 * :func:`measure_window` -- validated GPU power and energy over a load window.
 * :class:`ThrottleWindow` -- share of a load window the firmware throttled each
   GPU, by reason (power limit, temperature).
@@ -53,6 +56,12 @@ from primus.core.projection.power.specs import (
     MemoryThrottle,
     public_archs,
     resolve_power_profile,
+)
+from primus.core.projection.power.runs import (
+    TelemetryRun,
+    load_runs,
+    memory_speed_from_runs,
+    run_samples,
 )
 from primus.core.projection.power.telemetry import (
     TelemetrySample,
@@ -124,9 +133,13 @@ __all__ = [
     "fit_memory_policy",
     "fit_power_profile",
     "get_power_model",
+    "load_runs",
     "load_telemetry",
     "load_telemetry_files",
     "make_telemetry_sampler",
+    "memory_speed_from_runs",
+    "run_samples",
+    "TelemetryRun",
     "measure_window",
     "project_power",
     "public_archs",

@@ -595,6 +595,10 @@ def register_subcommand(subparsers):
         primus projection power-fit --telemetry amdsmi.csv --gpu-arch mi355x \\
             --out mi355x_power.yaml
 
+        # ... or to several benchmark runs, each with the rate it achieved
+        primus projection power-fit --runs kernels.yaml capped.yaml --gpu-arch mi355x \\
+            --out mi355x_power.yaml
+
     Args:
         subparsers: argparse subparsers object from main.py
 
