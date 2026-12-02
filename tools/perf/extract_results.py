@@ -120,7 +120,8 @@ benchmark's result; lower is better), ``mlperf_status`` (run_stop's status),
 ``mlperf_seed``, ``mlperf_benchmark`` and ``mlperf_compliance`` (the
 compliance checker's verdict). A trial that exited 0 without a successful
 run_stop is ``failed``: ``not_converged`` (another status) or ``no_metrics``
-(no run_stop).
+(no run_stop). One that logged another seed than the runner asked for
+(``# MLPerf seed requested``) is ``failed`` with ``seed_mismatch``.
 """
 
 # Keeps the annotations below unevaluated, so the batch runners can call this
@@ -1210,6 +1211,7 @@ MLPERF_FIELDS = (
 )
 MLLOG_RE = re.compile(r":::MLLOG\s+(\{.*\})\s*$")
 MLPERF_COMPLIANCE_RE = re.compile(r"^# MLPerf compliance \([^)]*\):\s*(.*?)\s*$")
+MLPERF_SEED_REQUESTED_RE = re.compile(r"^# MLPerf seed requested:\s*(\d+)\s*$")
 
 
 def parse_mllog(lines: list[str]) -> list[dict]:
@@ -1264,13 +1266,24 @@ def _populate_mlperf(result: dict, banner: dict, lines: list[str]) -> None:
     result.update(summary)
     # The benchmark (the recipe's folder) names the row, not its YAML.
     result["model_name"] = banner.get("Model") or result["model_name"]
-    for line in reversed(lines[-80:]):
-        m = MLPERF_COMPLIANCE_RE.match(strip_ansi(line.rstrip()))
-        if m:
+    requested = None
+    for line in reversed(lines[-200:]):
+        clean = strip_ansi(line.rstrip())
+        m = MLPERF_COMPLIANCE_RE.match(clean)
+        if m and result["mlperf_compliance"] is None:
             result["mlperf_compliance"] = m.group(1) or None
-            break
+        m = MLPERF_SEED_REQUESTED_RE.match(clean)
+        if m and requested is None:
+            requested = int(m.group(1))
     status = summary["mlperf_status"]
-    if result["status"] == "ok" and status != "success":
+    logged = summary["mlperf_seed"]
+    if result["status"] == "ok" and requested is not None and logged is not None and logged != requested:
+        # The recipe ignored SEED (e.g. a launcher that always passes $RANDOM):
+        # the number is not the one asked for, whatever the outcome.
+        result["status"] = "failed"
+        result["failure_reason"] = "seed_mismatch"
+        result["failure_detail"] = f"the trial logged seed {logged}, the runner asked for {requested}"
+    elif result["status"] == "ok" and status != "success":
         result["status"] = "failed"
         if status:
             result["failure_reason"] = "not_converged"

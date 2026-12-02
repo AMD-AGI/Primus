@@ -1047,6 +1047,10 @@ perf_on_interrupt() {
     if [ "${PERF_DD_ACTIVE:-0}" = 1 ] && declare -F perf_dd_finalize >/dev/null; then
         perf_dd_finalize "${PERF_DD_LOG:-}"
     fi
+    # The same for an MLPerf trial's root-owned files (lib/mlperf.sh).
+    if [ -n "${PERF_MLPERF_ACTIVE:-}" ] && declare -F perf_mlperf_finalize >/dev/null; then
+        perf_mlperf_finalize "${CURRENT_RESULT_FILE:-/dev/null}" $PERF_MLPERF_ACTIVE
+    fi
 
     {
         echo ""

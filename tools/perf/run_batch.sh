@@ -519,10 +519,14 @@ for config_file in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
                 "$launcher_cmd" "$MODULE" "$TRAIN_SUITE"
             RUNS_STARTED=$((RUNS_STARTED + 1))
             PERF_MLPERF_LOGDIR=$(perf_mlperf_logdir "$rep")
+            mlperf_start=$(date +%s)
+            # For the interrupt handler: <config> <start> (lib/control.sh).
+            PERF_MLPERF_ACTIVE="$config_file $mlperf_start"
             MAX_RUN_SECONDS=$MLPERF_MAX_RUN_SECONDS MAX_IDLE_SECONDS=$MLPERF_MAX_IDLE_SECONDS \
                 PERF_REASON_FN=perf_mlperf_failure_reason PERF_SECTION_FN=perf_mlperf_section \
                 perf_launch_with_watchdog "$result_file" "$(( $(wc -l < "$result_file") + 1 ))"
-            perf_mlperf_finalize "$config_file"
+            perf_mlperf_finalize "$result_file" "$config_file" "$mlperf_start"
+            PERF_MLPERF_ACTIVE=""
         else
             print_per_run_banner "$result_file" "$config_file" "$config_name" "$config_hash" \
                 "$FRAMEWORK" "$MODEL" "$MBS" "$GBS" "$SEQ_LEN" "$STEPS" "$rep" "$NUM_REPS" \

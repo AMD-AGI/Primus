@@ -2880,3 +2880,34 @@ def test_mlperf_backend_plans_single_node_only(tmp_path, runner, exit_code):
         assert "4 configs, 4 runs." in out.stdout
         assert "SEED=1234" in out.stdout and "NEXP=1" in out.stdout and "PRIVILEGED=0" in out.stdout
         assert "PRIMUS_TURBO_REF= PRIMUS_REBUILD_RCCL=0" in out.stdout
+
+
+@pytest.mark.parametrize(
+    "requested,status,reason",
+    [
+        pytest.param("731542219", "ok", None, id="seed-as-requested"),
+        # A launcher that always passes $RANDOM (release/v26.9's llama2_70b).
+        pytest.param("1234", "failed", "seed_mismatch", id="recipe-ignored-SEED"),
+    ],
+)
+def test_mlperf_trial_must_log_the_requested_seed(tmp_path, requested, status, reason):
+    body = (
+        MLPERF_LLAMA_START
+        + mllog("run_stop", 1794648629899, status="success", samples_count=184320)
+        + "############################### End Run Output #################################\n\n"
+        + f"# MLPerf seed requested: {requested}\n"
+    )
+    path = mlperf_log(tmp_path, body)
+    text = path.read_text().replace(
+        "############################### End Run Output #################################\n\n"
+        f"# MLPerf seed requested: {requested}\n"
+        "############################### End Run Output #################################\n",
+        "############################### End Run Output #################################\n\n"
+        f"# MLPerf seed requested: {requested}\n",
+    )
+    path.write_text(text)
+    [row] = extract.parse_log(str(path))
+    assert (row["status"], row["failure_reason"]) == (status, reason)
+    assert row["mlperf_seed"] == 731542219
+    if reason:
+        assert "logged seed 731542219" in row["failure_detail"] and "asked for 1234" in row["failure_detail"]

@@ -47,6 +47,7 @@ MLPERF_PRIVILEGED="${MLPERF_PRIVILEGED:-0}"
 MLPERF_CHECK_COMPLIANCE="${MLPERF_CHECK_COMPLIANCE:-1}"
 
 PERF_MLPERF_COUNT=0   # mlperf configs in the batch
+PERF_MLPERF_ACTIVE="" # "<config> <start>" while a trial is in flight (interrupt handler)
 
 # The benchmark of an mlperf config (examples/mlperf/<benchmark>/configs/...),
 # or nothing for any other config.
@@ -207,14 +208,16 @@ perf_mlperf_failure_reason() {
     fi
 }
 
-# PERF_SECTION_FN for these runs: the trial's MLPerf log when its output has
-# none (dlrm_v4 writes it to a file), and the compliance checker's verdict.
-# Printed between the run output and the footer. PERF_MLPERF_LOGDIR is the
-# trial's LOGDIR.
+# PERF_SECTION_FN for these runs: the seed the runner asked for (the extractor
+# fails a trial that logged another one: a recipe that ignores SEED), the
+# trial's MLPerf log when its output has none (dlrm_v4 writes it to a file),
+# and the compliance checker's verdict. Printed between the run output and the
+# footer. PERF_MLPERF_LOGDIR is the trial's LOGDIR.
 PERF_MLPERF_LOGDIR=""
 
 perf_mlperf_section() {
     local result_file="$1" f
+    echo "# MLPerf seed requested: $MLPERF_SEED"
     [ -d "$PERF_MLPERF_LOGDIR" ] || return 0
     if ! grep -q ':::MLLOG ' "$result_file"; then
         for f in "$PERF_MLPERF_LOGDIR"/mlperf_*.log "$PERF_MLPERF_LOGDIR"/mlperf_logging.out; do
@@ -232,20 +235,35 @@ perf_mlperf_section() {
     done
 }
 
-# After a trial: the recipe's container writes as root into its LOGDIR and
-# into the benchmark folder of the checkout; hand those files back to the
-# user. Only root-owned files change hands.
+# After a trial: the recipe's container writes as root into its LOGDIR, the
+# benchmark folder of the checkout (llama3.1_8b, gpt_oss_20b: output/, logs/,
+# train logs) and the checkout's output/ (llama2_70b's Primus workspace); hand
+# those files back to the user. Only root-owned files change hands, and in
+# output/ only those changed since <start> (epoch seconds), when the trial
+# began. A trial that logged another seed than MLPERF_SEED gets a warning in
+# the batch summary (the extractor fails it).
 perf_mlperf_finalize() {
-    local config_file="$1" benchmark dir mounts=()
+    local result_file="$1" config_file="$2" start="$3" benchmark dir logged mounts=()
+    logged=$(perf_mlperf_mllog "$result_file" | grep -m1 '"key": *"seed"' |
+        sed -n 's/.*"value": *\([0-9][0-9]*\).*/\1/p')
+    if [ -n "$logged" ] && [ "$logged" != "$MLPERF_SEED" ]; then
+        echo "                    [WARN] the trial logged seed $logged, not MLPERF_SEED=$MLPERF_SEED: the recipe ignores SEED" \
+            | tee -a "$SUMMARY_FILE"
+    fi
+
     benchmark=$(perf_mlperf_benchmark "$config_file")
     dir="$PRIMUS_PATH/examples/mlperf/$benchmark"
-    [ -n "$(find "$PERF_MLPERF_LOGDIR" "$dir" -user 0 -print -quit 2>/dev/null)" ] || return 0
-    [ -d "$PERF_MLPERF_LOGDIR" ] && mounts+=( -v "$PERF_MLPERF_LOGDIR:/perf/logdir" )
-    mounts+=( -v "$dir:/perf/benchmark" )
+    [ -n "$(find "$PERF_MLPERF_LOGDIR" "$dir" -user 0 -print -quit 2>/dev/null)" ] ||
+        [ -n "$(find "$PRIMUS_PATH/output" -user 0 -newermt "@$start" -print -quit 2>/dev/null)" ] || return 0
+    [ -d "$PERF_MLPERF_LOGDIR" ] && mounts+=( -v "$PERF_MLPERF_LOGDIR:/perf/all/logdir" )
+    mounts+=( -v "$dir:/perf/all/benchmark" )
+    [ -d "$PRIMUS_PATH/output" ] && mounts+=( -v "$PRIMUS_PATH/output:/perf/since/output" )
     # shellcheck disable=SC2016
     if ! timeout -k 10 300 docker run --rm --label "${PERF_LABEL_KEY}=${PERF_LABEL_VALUE}" \
             --entrypoint /bin/bash "${mounts[@]}" "$DOCKER_IMAGE" \
-            -c 'find /perf -user 0 -exec chown -h "$1:$2" {} +' _ "$(id -u)" "$(id -g)" >/dev/null 2>&1; then
+            -c 'find /perf/all -user 0 -exec chown -h "$1:$2" {} +
+                [ -d /perf/since ] && find /perf/since -user 0 -newermt "@$3" -exec chown -h "$1:$2" {} +
+                exit 0' _ "$(id -u)" "$(id -g)" "$start" >/dev/null 2>&1; then
         perf_log "[WARN] mlperf: could not hand the recipe's root-owned files back to $(id -un)."
     fi
 }
