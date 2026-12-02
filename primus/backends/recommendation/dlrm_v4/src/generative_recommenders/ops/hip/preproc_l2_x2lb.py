@@ -556,7 +556,8 @@ def isa_files_sha256() -> Dict[str, str]:
 # 2w + 16u (bits 4-5, disjoint from 2w's, so | == +). Any other operand, constant or composition keeps the kit's
 # semantics (opaque), so a different lane computation still fails C15; C17 checks the lanes concretely on 8 waves.
 # rocm/primus:v26.10 (AMD clang 24 of HIP 7.18) computes those lanes as x2 = (x >> 6) << 1 = 2w, then x2 | k for
-# k = 1, 16, 17, 32, 33, 48, 49 (all four slots, lo and hi): with w <= 7 (the same <= 512-thread metadata condition)
+# k = 1, 16, 17, 32, 33, 48, 49 (all four slots, lo and hi; x2lb_pass<0,*> use s_add_i32 for 17 / 33 / 49, which the
+# kit models): with w <= 7 (the same <= 512-thread metadata condition)
 # 2w occupies bits 1-3 and k only bits 0, 4, 5, so | == +; C15 models 2w | k = 2w + k for exactly those k
 # (_OR_LANES; 10.2's 16 / 32 / 48 among them). Its consumer selects lo / hi with vcc = lanes 32..63 as before, through
 # a v_cndmask chain on v = (lane > 31 ? 1 : 0) that also compares v with 2..7 -- never true, so those v_cndmask
