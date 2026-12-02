@@ -50,11 +50,13 @@ from primus.core.projection.power.registry import (
 )
 from primus.core.projection.power.specs import (
     GPUPowerProfile,
+    MemoryThrottle,
     public_archs,
     resolve_power_profile,
 )
 from primus.core.projection.power.telemetry import (
     TelemetrySample,
+    fit_memory_policy,
     fit_power_profile,
     load_telemetry,
     load_telemetry_files,
@@ -104,6 +106,7 @@ __all__ = [
     "InfraConfig",
     "IterationBreakdown",
     "MeasurementWindow",
+    "MemoryThrottle",
     "WindowMeasurement",
     "OpRecorder",
     "ParametricPowerModel",
@@ -118,6 +121,7 @@ __all__ = [
     "cap_sweep",
     "capacity_plan",
     "cluster_power",
+    "fit_memory_policy",
     "fit_power_profile",
     "get_power_model",
     "load_telemetry",

@@ -36,6 +36,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from primus.core.projection.power.specs import (
     REFERENCE_ACTIVITY,
     GPUPowerProfile,
+    MemoryThrottle,
     PowerCoefficients,
 )
 
@@ -50,6 +51,12 @@ class TelemetrySample:
     link: Optional[float] = None
     timestamp: Optional[float] = None
     device: Optional[str] = None
+    # Memory-side clocks, their position between the lowest (0) and the top setting (1), and the power limit in
+    # force.  All optional: they calibrate the memory section of a profile (see fit_power_profile).
+    uclk_mhz: Optional[float] = None
+    fclk_mhz: Optional[float] = None
+    memory_level: Optional[float] = None
+    limit_w: Optional[float] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -77,6 +84,7 @@ _COLUMN_ALIASES: Dict[str, Sequence[str]] = {
         "mem_activity",
         "memory_activity",
         "mem_util",
+        "dram_util",
         "gpu_memory_use",
         "memory_use",
         "mem_busy",
@@ -85,8 +93,14 @@ _COLUMN_ALIASES: Dict[str, Sequence[str]] = {
     "matrix": ("matrix", "matrix_util", "mfma_util", "matrix_utilization", "mfu"),
     "link": ("link", "xgmi_util", "xgmi_activity", "link_util"),
     "timestamp": ("timestamp", "time", "ts"),
-    "device": ("device", "gpu", "gpu_id", "card"),
+    "device": ("device", "gpu", "gpu_id", "card", "bdf"),
+    "uclk_mhz": ("uclk_mhz", "current_uclk", "uclk", "mem_clk", "memclk", "mem_clock"),
+    "fclk_mhz": ("fclk_mhz", "current_fclk", "fclk", "fabric_clk"),
+    "memory_level": ("memory_level", "mem_level"),
+    "limit_w": ("limit_w", "plimit_w", "power_limit", "power_cap", "cap_w", "socket_power_limit"),
 }
+# Fields whose headers legitimately contain an excluded token.
+_UNFILTERED_FIELDS = ("device", "timestamp", "limit_w")
 _EXCLUDE_TOKENS = ("vram", "allocated", "cap", "limit", "max", "min", "voltage", "temp")
 _NUM_RE = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
 
@@ -105,7 +119,7 @@ def _match_columns(headers: Sequence[str]) -> Dict[str, str]:
             for raw, n in normed.items():
                 if raw in used:
                     continue
-                if field_name not in ("device", "timestamp") and any(t in n for t in _EXCLUDE_TOKENS):
+                if field_name not in _UNFILTERED_FIELDS and any(t in n for t in _EXCLUDE_TOKENS):
                     continue
                 if n == alias or (len(alias) > 3 and alias in n):
                     hit = raw
@@ -167,7 +181,17 @@ def parse_csv_rows(rows: Iterable[Dict[str, Any]], headers: Sequence[str]) -> Li
         if power is None or power <= 0:
             continue
         kw: Dict[str, Any] = {"power_w": power}
-        for name in ("sclk_mhz", "busy", "hbm", "matrix", "link"):
+        for name in (
+            "sclk_mhz",
+            "busy",
+            "hbm",
+            "matrix",
+            "link",
+            "uclk_mhz",
+            "fclk_mhz",
+            "memory_level",
+            "limit_w",
+        ):
             if name in mapping:
                 kw[name] = _to_float(row.get(mapping[name]))
         if "timestamp" in mapping:
@@ -416,12 +440,106 @@ def _nn_lstsq(rows: List[List[float]], y: List[float], names: List[str]) -> Tupl
     return {n: 0.0 for n in names}, float("inf")
 
 
+# A memory-side clock that moves by less than this share of its top reading is taken as fixed.
+MEMORY_CLOCK_MIN_SPAN = 0.02
+# A run is at its power limit when its average power is at least this share of the limit.
+LIMITED_POWER_FRACTION = 0.97
+
+
+def fill_memory_levels(samples: List[TelemetrySample]) -> Dict[str, Tuple[float, float]]:
+    """Set ``memory_level`` from the memory-side clocks on samples that lack it.
+
+    The level of a sample is the mean position of its memory and fabric clocks
+    between the lowest and the highest reading of each clock over *samples*, so
+    the log has to include both ends (the clocks at their lowest setting and at
+    the top).  A clock that does not move is left out.  Returns the range used
+    per clock; empty when no clock moves, and then no level is set.
+    """
+    ranges: Dict[str, Tuple[float, float]] = {}
+    for name in ("uclk_mhz", "fclk_mhz"):
+        vals = [getattr(s, name) for s in samples if getattr(s, name)]
+        if vals and max(vals) - min(vals) > MEMORY_CLOCK_MIN_SPAN * max(vals):
+            ranges[name] = (min(vals), max(vals))
+    if not ranges:
+        return ranges
+    for s in samples:
+        if s.memory_level is not None:
+            continue
+        pos = [(getattr(s, n) - lo) / (hi - lo) for n, (lo, hi) in ranges.items() if getattr(s, n)]
+        if pos:
+            s.memory_level = min(1.0, max(0.0, sum(pos) / len(pos)))
+    return ranges
+
+
+def memory_observation(
+    samples: Sequence[TelemetrySample], tbp_w: float, busy_threshold: float = 0.5
+) -> Optional[Tuple[float, float, float]]:
+    """``(cap fraction, average HBM activity, memory level)`` of one run at its power limit.
+
+    *samples* are one workload on one GPU.  The limit is the log's limit column
+    when it has one, the board power *tbp_w* otherwise.  Returns ``None`` when
+    the run was not held at the limit or the log lacks the HBM activity or the
+    memory level.
+    """
+    rows = [
+        s
+        for s in samples
+        if s.power_w
+        and s.hbm is not None
+        and s.memory_level is not None
+        and (s.busy is None or s.busy >= busy_threshold)
+    ]
+    if len(rows) < 3:
+        return None
+    limits = sorted(s.limit_w for s in rows if s.limit_w)
+    limit = limits[len(limits) // 2] if limits else tbp_w
+    power = sum(s.power_w for s in rows) / len(rows)
+    if limit <= 0 or power < LIMITED_POWER_FRACTION * limit:
+        return None
+    n = float(len(rows))
+    return (limit / tbp_w, sum(s.hbm for s in rows) / n, sum(s.memory_level for s in rows) / n)
+
+
+def fit_memory_policy(
+    observations: Sequence[Tuple[float, float, float]],
+    base: Optional[MemoryThrottle] = None,
+    fit_floor: Optional[bool] = None,
+) -> MemoryThrottle:
+    """Fit the level a limiter holds (see :meth:`MemoryThrottle.level`) to limited runs.
+
+    Args:
+        observations: one ``(cap fraction, average HBM activity, memory level)``
+            per run held at its power limit (:func:`memory_observation`).
+        base: section whose other fields are kept.
+        fit_floor: also fit the cap at which the level reaches 0.  Default:
+            only when some runs were limited below 90% of the board power;
+            runs at the default limit alone identify the activity reference.
+    """
+    base = base or MemoryThrottle()
+    obs = [(float(c), float(h), float(lv)) for c, h, lv in observations]
+    if not obs:
+        return base
+    if fit_floor is None:
+        fit_floor = any(c < 0.9 for c, _, _ in obs)
+    refs = [round(0.05 + 0.01 * i, 2) for i in range(146)]
+    floors = [round(0.2 + 0.01 * i, 2) for i in range(61)] if fit_floor else [base.cap_low_fraction]
+    best = None
+    for floor in floors:
+        for ref in refs:
+            mt = replace(base, hbm_activity_ref=ref, cap_low_fraction=floor)
+            sse = sum((mt.level(c, h) - lv) ** 2 for c, h, lv in obs)
+            if best is None or sse < best[0] - 1e-12:
+                best = (sse, mt)
+    return best[1]
+
+
 def fit_power_profile(
     samples: List[TelemetrySample],
     base: GPUPowerProfile,
     matrix_utilization: Optional[float] = None,
     fit_alpha: Optional[bool] = None,
     alpha_grid: Optional[Sequence[float]] = None,
+    memory_speed_min: Optional[float] = None,
 ) -> FitReport:
     """Fit idle power, activity coefficients and ``alpha`` to *samples*.
 
@@ -433,11 +551,23 @@ def fit_power_profile(
             given, the matrix term is ``busy * matrix_utilization``.
         fit_alpha: fit the frequency exponent (default: only when the clock
             varies by more than 5% across the samples).
+        memory_speed_min: rate of memory-bound work with the memory-side clocks
+            at their lowest setting over the rate at the top (a copy timed at
+            both).  Power telemetry cannot give it.
+
+    When the log has the memory-side clocks (or a ``memory_level`` column) and
+    they move, the profile also gets a memory section: the power saved at the
+    lowest level is fitted with the other terms, and the level a limiter holds
+    is fitted to the GPUs that sat at their power limit (one workload per GPU
+    and log).
     """
     pts = [s for s in samples if s.power_w and s.power_w > 0]
     warnings: List[str] = []
     if len(pts) < 3:
         raise ValueError(f"need at least 3 telemetry samples with power, got {len(pts)}")
+    fill_memory_levels(pts)
+    levels = [s.memory_level for s in pts if s.memory_level is not None]
+    has_level = bool(levels) and min(levels) < 0.9
 
     def col(name: str) -> List[Optional[float]]:
         return [getattr(s, name) for s in pts]
@@ -480,6 +610,13 @@ def fit_power_profile(
             f["hbm"] = s.hbm or 0.0
         if has["link"]:
             f["link"] = s.link or 0.0
+        if has_level:
+            # Power saved below the top memory level: columns are negative so the fitted drops are non-negative.
+            low = 1.0 - (s.memory_level if s.memory_level is not None else 1.0)
+            f["memory_idle"] = -low
+            f["memory_busy"] = -low * busy
+            if has["hbm"]:
+                f["memory_hbm"] = -low * (s.hbm or 0.0)
         return f
 
     grid = list(alpha_grid) if alpha_grid else [round(1.0 + 0.05 * i, 2) for i in range(61)]
@@ -511,12 +648,47 @@ def fit_power_profile(
     (fitted if "link" in coefs else kept).append("link_w")
     (fitted if fit_alpha else kept).append("alpha")
 
+    memory = base.memory
+    if has_level:
+        mt = base.memory or MemoryThrottle()
+        speed = memory_speed_min if memory_speed_min is not None else mt.speed_min
+        if memory_speed_min is None and base.memory is None:
+            warnings.append(
+                "the log gives the power saved at low memory clocks, not the rate of memory-bound work there; "
+                "pass memory_speed_min (a copy timed at both levels) or the memory section only lowers power"
+            )
+        mt = replace(
+            mt,
+            speed_min=min(1.0, max(1e-3, speed)),
+            idle_drop_w=coefs.get("memory_idle", 0.0),
+            busy_drop_w=coefs.get("memory_busy", 0.0),
+            hbm_drop=min(1.0, coefs.get("memory_hbm", 0.0) / hbm_w) if hbm_w > 0 else 0.0,
+        )
+        fitted.append("memory_throttle (power)")
+        groups: Dict[Optional[str], List[TelemetrySample]] = {}
+        for s in pts:
+            groups.setdefault(s.device, []).append(s)
+        obs = [o for o in (memory_observation(g, base.tbp_w) for g in groups.values()) if o is not None]
+        if len(obs) >= 2 and max(o[1] for o in obs) - min(o[1] for o in obs) > 0.2:
+            mt = fit_memory_policy(obs, mt)
+            fitted.append("memory_throttle (level)")
+        else:
+            kept.append("memory_throttle (level)")
+            warnings.append(
+                "the level a limiter holds needs GPUs at their power limit under workloads with different HBM "
+                f"activity ({len(obs)} found); kept from the base"
+            )
+        memory = mt
+    elif memory_speed_min is not None:
+        warnings.append("no memory-side clock that moves in the log; memory_speed_min is ignored")
+
     profile = base.with_overrides(
         idle_w=coefs.get("idle", base.idle_w),
         alpha=alpha,
         coefficients=PowerCoefficients(busy_w=busy_w, matrix_w=matrix_w, hbm_w=hbm_w, link_w=link_w),
         source="telemetry-fit",
         notes=[f"fitted to {len(pts)} telemetry samples"],
+        memory=memory,
     )
     pred = [sum(coefs[n] * r[i] for i, n in enumerate(names)) for r in rows]
     rmse = math.sqrt(sse / len(pts))

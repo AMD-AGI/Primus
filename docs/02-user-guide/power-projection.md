@@ -124,6 +124,36 @@ Two control assumptions are available through `--power-cap-mode`:
 
 The cap defaults to the GPU's published TBP. Override it with `--power-cap-w`, `power.cap_w` or `PRIMUS_POWER_CAP_W`. If even the minimum clock cannot meet the cap, the report says `Power Feasible: no`.
 
+### Memory and fabric clocks under a cap
+
+A power limiter can lower the memory and fabric clocks along with the core clock. The core clock alone does little for memory-bound work: a copy draws most of its power on the memory side, so its rate barely changes with the core clock and its power stops falling well above the lowest caps. A profile with a `memory_throttle` section models these clocks as one *memory level* per workload, from 1 (top) to 0 (lowest):
+
+```text
+t(s, level) = t0 * (b * s0 / s + m / speed(level) + 1 - b - m)
+P(s, level) = P(s) - (1 - level) * (idle_drop_w + busy_drop_w * busy + hbm_drop * C_hbm * hbm')
+level       = min(1, hbm_activity / hbm_activity_ref) * clamp((cap / TBP - cap_low_fraction) / (1 - cap_low_fraction))
+```
+
+- `b` is the clock-bound share of the phase and `m` its memory-bound share: the rest of the phase times its HBM activity, unless the phase sets `memory_sensitivity`.
+- `speed(level)` runs linearly from `speed_min` at level 0 to 1 at the top, so a copy at level 0 runs at `speed_min` of its rate.
+- The level applies only while the limiter binds. A workload that keeps the memory busy holds the top level at the default limit and gives it up as the cap falls; a compute-bound workload drops to the lowest level as soon as it is limited, and the watts saved go to its core clock.
+- There is one level per workload, set by its time-averaged HBM activity, because these clocks move slower than phases change. If the core clock cannot hold the cap at that level, the level drops further.
+
+```yaml
+gpu_power_profiles:
+  mi355x:
+    # ... idle_w, alpha, coefficients ...
+    memory_throttle:
+      speed_min: 0.7          # rate of memory-bound work at the lowest level over the top
+      idle_drop_w: 20.0       # board power saved at the lowest level, GPU idle
+      busy_drop_w: 0.0        # further saving per unit of busy activity
+      hbm_drop: 0.5           # share of the HBM term saved at equal traffic
+      hbm_activity_ref: 0.7   # average HBM activity that keeps the top level at the default limit
+      cap_low_fraction: 0.5   # cap, as a fraction of TBP, at which the level reaches 0
+```
+
+The numbers above are placeholders; [fit them](#memory-and-fabric-clocks-in-the-fit). A profile without the section keeps the level at 1, which is the model of the previous two sections. The solution reports the level as `memory_level`.
+
 ---
 
 ## Calibrating to telemetry
@@ -179,6 +209,14 @@ Choose the load window with one of:
 `--trim-s HEAD TAIL` drops warmup and teardown from the window. A window that fails validation stops the fit unless you pass `--allow-invalid-window`. Without a window, every sample is fitted and the command prints a warning. To pin idle power, fit a separate log that includes an idle period.
 
 The fit solves non-negative least squares for idle power and the activity coefficients. When the clock varies by more than 5% across the samples, it also fits `alpha` by grid search. Logging at several power caps gives clock variation for free. Without a matrix-utilization column, pass the MFU the training log reported with `--matrix-utilization`, or the busy and matrix terms are fitted as one.
+
+### Memory and fabric clocks in the fit
+
+When the log has the memory and fabric clocks (`uclk` / `fclk` columns, or a `memory_level` column from 0 to 1) and they move, `power-fit` also writes the `memory_throttle` section:
+
+- **Power.** The three drop terms are fitted with the other coefficients. The log has to include both ends: the clocks at their lowest setting and at the top. Clock limits that hold them low give that without a power cap.
+- **Level.** The activity reference is fitted to the GPUs that sat at their power limit, one workload per GPU and log, and needs workloads that differ in HBM activity (for example a copy, a large GEMM and a mix of the two). The cap at which the level reaches 0 is fitted only when the log has runs under lowered caps (a power-limit column gives the cap); otherwise it keeps the base value, 0.5 by default.
+- **Rate.** Power telemetry cannot tell how much slower memory-bound work runs at the lowest level. Time a copy at both levels and pass the ratio with `--memory-speed-min`.
 
 ### 3. Use the profile
 
@@ -423,7 +461,7 @@ The perf/W optimum depends on the calibrated profile. With a high frequency expo
 | `--power-cap-w` | Per-GPU board power cap in W. Default: published TBP. Also `PRIMUS_POWER_CAP_W`. |
 | `--power-cap-mode` | `instantaneous` (default) or `average`. |
 | `--power-cap-sweep-w` | Also solve power at these per-GPU caps (W); prints one `Cap Sweep` row per cap. With a `cost:` section in `--power-config`, the rows and the report add cost per GPU-hour, tokens/$ and perf/W/$. |
-| `projection power-fit` | Fit a profile to telemetry: `--telemetry`, `--gpu-arch`, `--out`, `--matrix-utilization`, `--tbp-w`, `--peak-clock-mhz`, `--fit-alpha {auto,yes,no}`, plus the load window: `--window` / `--window-file` / `--auto-window`, `--trim-s`, `--max-gap-s`, `--allow-invalid-window`. |
+| `projection power-fit` | Fit a profile to telemetry: `--telemetry`, `--gpu-arch`, `--out`, `--matrix-utilization`, `--tbp-w`, `--peak-clock-mhz`, `--fit-alpha {auto,yes,no}`, `--memory-speed-min`, plus the load window: `--window` / `--window-file` / `--auto-window`, `--trim-s`, `--max-gap-s`, `--allow-invalid-window`. |
 | `projection power-sample` | Record telemetry from local GPUs: `--device` (one or more), `--command` or `--duration-s`, `--interval-ms`, `--pre-roll-s`, `--out` (plus `<out>.window.json`). |
 | `PRIMUS_POWER_PROFILE_DIR` | Directories of private profile YAMLs. |
 
@@ -440,6 +478,7 @@ When enabled, the multinode projection result gains a `power` entry with the pro
 3. **Steady state only.** With `power.fleet.thermal`, temperature limits the average power a GPU can hold; temperature-dependent leakage, protective throttles (VR temperature, PROCHOT), power-excursion handling and clock ramp times are not modeled.
 4. **Same phases on every GPU.** Every GPU in the job is assumed to run the same phases; pipeline stages with different loads are averaged out. Part-to-part variation is modeled only when `power.fleet` is set, and its per-GPU terms scale the clocked and idle power, not the memory or link terms.
 5. **Footprint in benchmark mode.** Without the simulation recorder, workload activity comes from defaults unless `power.footprint` overrides it.
+6. **Memory and fabric clocks.** Without a `memory_throttle` section the model has no memory clock: under low caps it keeps memory-bound work at full rate and calls caps unreachable that a limiter does hold. With it, the level is one number per workload and falls linearly with the cap, whereas a limiter moves the two clocks separately and in steps; decode under mild caps comes out a few percent slow.
 
 ## Related documentation
 

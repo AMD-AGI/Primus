@@ -108,6 +108,72 @@ class PowerCoefficients:
 
 
 @dataclass(frozen=True)
+class MemoryThrottle:
+    """Memory-side clocks under the power limiter.
+
+    A power limiter can lower the memory and fabric clocks together with the
+    core clock.  ``level`` is their position between the lowest setting (0)
+    and the top one (1); the fields give the lowest setting relative to the top.
+    A profile without this section keeps the memory-side clocks at the top.
+
+    Effect of a level (fitted from telemetry that includes the memory clock):
+
+    ``speed_min``     rate of memory-bound work at level 0 over level 1
+    ``idle_drop_w``   board power saved at level 0 with the GPU idle
+    ``busy_drop_w``   further power saved at level 0 per unit of busy activity
+    ``hbm_drop``      share of the HBM term saved at level 0 at equal traffic
+
+    Level the limiter holds (see :meth:`level`):
+
+    ``hbm_activity_ref``  average HBM activity of a workload at or above which
+                          the level stays at the top at the default limit
+    ``cap_low_fraction``  cap, as a fraction of TBP, at or below which the
+                          level is 0 for every workload
+    """
+
+    speed_min: float = 1.0
+    idle_drop_w: float = 0.0
+    busy_drop_w: float = 0.0
+    hbm_drop: float = 0.0
+    hbm_activity_ref: float = 0.5
+    cap_low_fraction: float = 0.5
+
+    def speed(self, level: float) -> float:
+        """Rate of memory-bound work at *level* relative to the top level."""
+        lv = min(1.0, max(0.0, level))
+        lo = min(1.0, max(1e-3, self.speed_min))
+        return lo + (1.0 - lo) * lv
+
+    def level(self, cap_fraction: float, hbm_activity: float) -> float:
+        """Level a limited workload settles at.
+
+        It falls linearly with the cap, from the level at the default limit to
+        0 at ``cap_low_fraction``.  At the default limit a workload that keeps
+        the memory busy holds the top level and one that hardly uses it drops
+        to the lowest.
+        """
+        lo = min(0.999, max(0.0, self.cap_low_fraction))
+        depth = min(1.0, max(0.0, (cap_fraction - lo) / (1.0 - lo)))
+        ref = max(1e-6, self.hbm_activity_ref)
+        return depth * min(1.0, max(0.0, hbm_activity) / ref)
+
+    def as_dict(self) -> Dict[str, float]:
+        return {
+            "speed_min": self.speed_min,
+            "idle_drop_w": self.idle_drop_w,
+            "busy_drop_w": self.busy_drop_w,
+            "hbm_drop": self.hbm_drop,
+            "hbm_activity_ref": self.hbm_activity_ref,
+            "cap_low_fraction": self.cap_low_fraction,
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Dict[str, Any]) -> "MemoryThrottle":
+        d = cls()
+        return cls(**{k: float(data.get(k, v)) for k, v in d.as_dict().items()})
+
+
+@dataclass(frozen=True)
 class GPUPowerProfile:
     name: str
     tbp_w: float
@@ -119,6 +185,8 @@ class GPUPowerProfile:
     hbm_bandwidth_gbps: Optional[float] = None
     source: str = "public-spec"
     notes: List[str] = field(default_factory=list)
+    # Memory-side clocks under the limiter; None keeps them at the top (the model without a memory clock).
+    memory: Optional[MemoryThrottle] = None
 
     @property
     def min_clock_fraction(self) -> float:
@@ -138,6 +206,8 @@ class GPUPowerProfile:
         }
         if self.hbm_bandwidth_gbps:
             out["hbm_bandwidth_gbps"] = self.hbm_bandwidth_gbps
+        if self.memory is not None:
+            out["memory_throttle"] = {k: round(v, 4) for k, v in self.memory.as_dict().items()}
         return out
 
 
@@ -223,6 +293,8 @@ def profile_from_mapping(
     if min_clock is None:
         min_clock = base.min_clock_mhz if base else DEFAULT_MIN_CLOCK_FRACTION * peak
     hbm = data.get("hbm_bandwidth_gbps", base.hbm_bandwidth_gbps if base else None)
+    mem = data.get("memory_throttle")
+    memory = MemoryThrottle.from_mapping(mem) if mem else (base.memory if base else None)
     return GPUPowerProfile(
         name=_normalize(name),
         tbp_w=tbp_w,
@@ -234,6 +306,7 @@ def profile_from_mapping(
         hbm_bandwidth_gbps=float(hbm) if hbm else None,
         source=str(data.get("source", "profile")),
         notes=list(data.get("notes", []) or []),
+        memory=memory,
     )
 
 
