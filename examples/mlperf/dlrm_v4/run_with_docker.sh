@@ -21,6 +21,7 @@
 #   CHECK_COMPLIANCE=1       run the MLPerf compliance checker on each trial's log
 #   PRIVILEGED=1             --privileged (also flushes the global page cache;
 #                            without it the dataset's own pages are evicted and verified)
+#   CONT_LABEL=KEY=VALUE     a docker label on the container (e.g. for a batch runner's cleanup)
 #   EXTRA_ENV="K=V ..."      extra environment for the trials (e.g. NUM_TRAIN_TS=31)
 
 set -euo pipefail
@@ -89,6 +90,9 @@ if [[ -e /dev/infiniband ]]; then
 fi
 if [[ "${PRIVILEGED}" == "1" ]]; then
     _run_opts+=(--privileged)
+fi
+if [[ -n "${CONT_LABEL:-}" ]]; then
+    _run_opts+=("--label=${CONT_LABEL}")
 fi
 
 cleanup_docker() {
