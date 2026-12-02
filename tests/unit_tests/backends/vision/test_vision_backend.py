@@ -171,5 +171,6 @@ def test_synthetic_model_trains_one_step(tmp_path: Path):
     trainer.train()
     assert trainer.steps == 1
     assert trainer.skipped_steps == 0
-    assert any(not torch.equal(old, param) for old, param in zip(before, model.parameters()))
+    # The trainer moves the model to the GPU in place, so compare on the CPU.
+    assert any(not torch.equal(old, param.detach().cpu()) for old, param in zip(before, model.parameters()))
     assert (tmp_path / "last.pt").is_file()
