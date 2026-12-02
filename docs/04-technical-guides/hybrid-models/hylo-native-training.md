@@ -362,7 +362,7 @@ The all-GDN test-split scores above (37.056, 37.061, and HyLo's 37.126) are held
 the lockstep replays, computed with HyLo's code: the final checkpoints were converted to Hugging
 Face format and scored by HyLo's own model code, Enhanced-ILD against Llama-3.2-1B on 348 packed 2K
 test windows. The in-tree recipe for this score is `run_hylo_ild_eval.sh gdn` with
-`hylo_gdn_1B-ild-eval.yaml`; it has not been checked against 37.061 yet.
+`hylo_gdn_1B-ild-eval.yaml`; it does not reproduce this score yet.
 
 ## Stage 2 settings
 
@@ -407,8 +407,7 @@ These held-out KLs (0.3388, 0.3384, and HyLo's 0.3390) are held-out scores of th
 replays, computed with HyLo's code: the final checkpoints were converted to Hugging Face format and
 scored by HyLo's own model code, KL against Llama-3.1-8B on 32 packed 8K test windows. The
 in-tree recipe for this KL is `run_hylo_ild_eval.sh s2` with `hylo_4MLA12GDN_1B-8K-kl-eval.yaml`
-(set `HYLO_EVAL_ITERS` to the 8K test split's window count); it has not been checked against 0.338
-yet.
+(set `HYLO_EVAL_ITERS` to the 8K test split's window count); it does not reproduce this KL yet.
 
 ## Speed
 
