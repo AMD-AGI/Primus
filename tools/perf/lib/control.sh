@@ -329,6 +329,8 @@ perf_batch_has_diffusion() {
 perf_batch_has_framework() {
     local f
     for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
+        # An MLPerf recipe's YAML runs in the recipe's own container (lib/mlperf.sh).
+        [ -n "$(perf_mlperf_benchmark "$f")" ] && continue
         [ "$(yq -r '.modules.pre_trainer.framework // .modules.post_trainer.framework // ""' "$f" 2>/dev/null)" = "$1" ] &&
             return 0
     done
@@ -705,7 +707,9 @@ perf_preflight() {
 # otherwise "<category>: <detail>" with category timeout, idle, fail_pattern,
 # signal or exit). When the run exits non-zero on its own and PERF_REASON_FN
 # names a function, that function gets the log path and may print a more
-# specific reason (diffusion_dlrm lists its failed steps this way).
+# specific reason (diffusion_dlrm lists its failed steps this way). When
+# PERF_SECTION_FN names a function, what it prints for the log goes between the
+# run output and the footer (the mlperf backend's MLPerf log, lib/mlperf.sh).
 # ---------------------------------------------------------------------------
 
 RUN_PID=""
@@ -714,6 +718,7 @@ CURRENT_RESULT_FILE=""
 CURRENT_RUN_START=0
 FAIL_PATTERN="${FAIL_PATTERN:-}"
 PERF_REASON_FN=""
+PERF_SECTION_FN=""
 
 perf_exit_reason() {
     local code="$1" sig
@@ -836,9 +841,13 @@ perf_launch_with_watchdog() {
     kill -TERM -- "-$group" 2>/dev/null
     RUN_PID=""
 
-    local section=""
+    local section="" extra=""
     if [ "$RUN_FAILURE_REASON" != "none" ]; then
         section=$(perf_failing_rank_section "$result_file" "$start")
+    fi
+    if [ -n "${PERF_SECTION_FN:-}" ]; then
+        extra=$("$PERF_SECTION_FN" "$result_file" 2>/dev/null)
+        [ -n "$extra" ] && section="${section:+$section$'\n\n'}$extra"
     fi
     print_per_run_footer "$result_file" "$RUN_EXIT_CODE" "$RUN_ELAPSED" "$RUN_FAILURE_REASON" "$section"
     CURRENT_RESULT_FILE=""
@@ -1038,6 +1047,11 @@ perf_on_interrupt() {
     if [ "${PERF_DD_ACTIVE:-0}" = 1 ] && declare -F perf_dd_finalize >/dev/null; then
         perf_dd_finalize "${PERF_DD_LOG:-}"
     fi
+    # The same for an MLPerf trial's root-owned files (lib/mlperf.sh).
+    if [ -n "${PERF_MLPERF_ACTIVE:-}" ] && declare -F perf_mlperf_finalize >/dev/null; then
+        # shellcheck disable=SC2086  # "<config> <start>": two arguments
+        perf_mlperf_finalize "${CURRENT_RESULT_FILE:-/dev/null}" $PERF_MLPERF_ACTIVE
+    fi
 
     {
         echo ""
@@ -1074,6 +1088,9 @@ perf_print_plan() {
         prepare_config "$config_file"
         echo "[$n/${#CONFIG_FILES[@]}] ${FRAMEWORK}/${TRAIN_SUITE:-?} ${config_name} [${config_hash}]"
         echo "      MBS=${MBS} GBS=${GBS} seq=${SEQ_LEN} steps=${STEPS} reps=${NUM_REPS}"
+        if [ "$FRAMEWORK" = "$PERF_MLPERF_BACKEND" ]; then
+            echo "      $(perf_mlperf_dgxsystem), seed $MLPERF_SEED, data $(perf_mlperf_data_dirs "$MODEL"); $(perf_mlperf_limits_text)"
+        fi
         if build_launch_argv "$config_file" "$FRAMEWORK" "$TRAIN_SUITE" 2>/dev/null; then
             echo "      log: $(run_log_name 1)"
             echo "      cmd: $(perf_display_argv "${LAUNCH_ARGV[@]}")"

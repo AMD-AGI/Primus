@@ -51,12 +51,16 @@ PRIMUS_HOST="${PRIMUS_HOST:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
 : "${MLPERF_COMMON_REF:=b708a19e8bd8cb33305c72db2487c366d36ddd03}"
 # Primus-Turbo built into the container; the one rocm/primus:v26.9 ships predates the gfx950
 # dense-GEMM race fixes (see README.md). Empty keeps the image's Primus-Turbo.
-: "${PRIMUS_TURBO_REF:=fda6df0b4264c94c4a7dccb645e02facc97c9fca}"
+: "${PRIMUS_TURBO_REF=fda6df0b4264c94c4a7dccb645e02facc97c9fca}"
 : "${PRIMUS_TURBO_GPU_ARCHS:=gfx950}"
 : "${DATESTAMP:=$(date +'%y%m%d%H%M%S')}"
 : "${INTERACTIVE:=0}"
 : "${SUBMISSION_QUIET:=0}"
 : "${RUN_RUNTIME_TUNABLES:=0}"
+# 0 starts the container without --privileged and CAP_SYS_ADMIN (some clusters' docker refuses them).
+: "${PRIVILEGED:=1}"
+# A docker label (KEY=VALUE) on the container, e.g. for a batch runner's cleanup.
+: "${CONT_LABEL:=}"
 
 # Map DGXSYSTEM (e.g. MI355X_1x8x1) -> PRIMUS_GPU_MODEL for primus-env when rocm-smi is unavailable in Docker.
 if [[ -z "${PRIMUS_GPU_MODEL:-}" && "${DGXSYSTEM}" =~ ^(MI[0-9]+[A-Z]*) ]]; then
@@ -219,6 +223,14 @@ echo "[INFO] Results mount:     ${LOGDIR} -> /results"
 echo "[INFO] Experiments:       ${NEXP}"
 echo "[INFO] Container name:    ${_cont_name}"
 
+_cont_opts=()
+if [[ "${PRIVILEGED}" == "1" ]]; then
+    _cont_opts+=(--cap-add=CAP_SYS_ADMIN --privileged)
+fi
+if [[ -n "${CONT_LABEL}" ]]; then
+    _cont_opts+=("--label=${CONT_LABEL}")
+fi
+
 if [[ "${DGXSYSTEM}" == MI* ]]; then
     docker run --rm --init --detach \
         --net=host --uts=host --ipc=host \
@@ -226,8 +238,7 @@ if [[ "${DGXSYSTEM}" == MI* ]]; then
         --security-opt=seccomp=unconfined \
         --group-add=video \
         --cap-add=SYS_PTRACE \
-        --cap-add=CAP_SYS_ADMIN \
-        --privileged \
+        ${_cont_opts[@]+"${_cont_opts[@]}"} \
         --shm-size=128g \
         --ulimit=memlock=-1 \
         --ulimit=stack=67108864 \
@@ -306,7 +317,8 @@ for _experiment_index in $(seq 1 "${NEXP}"); do
         fi
     fi
 
-    _run_env=("${_base_exec_env[@]}" --env="SEED=${RANDOM}")
+    # SEED=<n> from the host: the same seed for every trial (default: random per trial).
+    _run_env=("${_base_exec_env[@]}" --env="SEED=${SEED:-${RANDOM}}")
 
     set +e
     docker exec "${_run_env[@]}" "${_cont_name}" bash -lc "${_run_cmd}" \
