@@ -358,9 +358,11 @@ nondeterminism sets that spread. On the test split they score all-GDN 37.061, al
 all-MLA replay in `rocm/primus:v26.8` scores 34.189, so the small all-MLA shift comes with the
 newer image's kernels.
 
-The all-GDN test-split scores above (37.056, 37.061, and HyLo's 37.126) were scored outside the
-tree: `run_hylo_ild_eval.sh` covers all-MLA and all-Mamba-2 only, and no recipe in the repository
-reproduces the all-GDN scores yet.
+The all-GDN test-split scores above (37.056, 37.061, and HyLo's 37.126) are held-out scores of
+the lockstep replays, computed with HyLo's code: the final checkpoints were converted to Hugging
+Face format and scored by HyLo's own model code, Enhanced-ILD against Llama-3.2-1B on 348 packed 2K
+test windows. `run_hylo_ild_eval.sh` covers all-MLA and all-Mamba-2 only, and no recipe in the
+repository reproduces the all-GDN scores yet.
 
 ## Stage 2 settings
 
@@ -401,7 +403,9 @@ held-out KL of 0.3388 and 0.3390, and every weight group keeps a cosine of at le
 HyLo's. On Megatron-core 0.19 the same replay gives a first-step KL of 1.693 and a held-out KL of
 0.3384 against HyLo's 0.3390.
 
-These held-out KLs (0.3388, 0.3384, and HyLo's 0.3390) were scored outside the tree; no recipe in
+These held-out KLs (0.3388, 0.3384, and HyLo's 0.3390) are held-out scores of the lockstep
+replays, computed with HyLo's code: the final checkpoints were converted to Hugging Face format and
+scored by HyLo's own model code, KL against Llama-3.1-8B on 32 packed 8K test windows. No recipe in
 the repository reproduces them yet.
 
 ## Speed
