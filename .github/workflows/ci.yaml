@@ -442,12 +442,14 @@ jobs:
           else
             echo "Recreating container ${UT_CONTAINER} (running=${running}, cur_id=${cur_id}, target_id=${target_id})."
             docker rm -f "${UT_CONTAINER}" >/dev/null 2>&1 || true
+            # Single-node tests: keep NCCL/Gloo on lo, not the NIC Primus picks from the host's first IP.
             docker run -d --name "${UT_CONTAINER}" \
               --network host --ipc host --privileged \
               --group-add video \
               --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
               --shm-size 128G \
               -e PYTHONDONTWRITEBYTECODE=1 \
+              -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \
               --device /dev/kfd --device /dev/dri --device /dev/infiniband \
               -v /mnt/apps_proxy:/mnt/apps_proxy \
               -w "${CWS}" \
