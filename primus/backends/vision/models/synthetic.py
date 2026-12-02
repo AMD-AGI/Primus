@@ -20,7 +20,9 @@ class SyntheticVisionModel(VisionModelForTraining):
         self.head = torch.nn.Linear(embed_dim, 1)
 
     def forward(self, batch) -> torch.Tensor:
-        images = batch["images"]
+        # The trainer does not move batches. Like the VGGT and WorldMirror models, this
+        # model moves its own input to the device its weights are on.
+        images = batch["images"].to(next(self.parameters()).device)
         if images.ndim != 5:
             raise ValueError(f"synthetic images must be [B, S, 3, H, W], got {tuple(images.shape)}")
         summary = images.mean(dim=(-1, -2))
