@@ -123,6 +123,60 @@ def test_evaluation_routing_does_not_reuse_the_training_replay(trace, monkeypatc
     assert actions == [RouterReplayAction.REPLAY_FORWARD, None]
 
 
+def _primus_router(trace, monkeypatch):
+    """A ``PrimusTopKRouter`` of decoder layer 1 whose Megatron routing returns the experts its ``RouterReplay``
+    hands out (the last call's indices in ``used``)."""
+    from megatron.core.transformer.moe.router import TopKRouter
+
+    args = SimpleNamespace(
+        moe_routing_replay_path=str(trace),
+        moe_routing_replay_layers=None,
+        router_logit_softcapping=None,
+        enable_primus_turbo=False,
+        moe_use_fused_router_with_aux_score=False,
+        moe_router_force_load_balancing=False,
+    )
+    monkeypatch.setattr(router_mod, "get_args", lambda: args)
+    used = []
+
+    def megatron_routing(self, logits, **kwargs):
+        _, idx = self.router_replay.get_replay_topk(logits, self.topk)
+        used.append(idx.tolist())
+        return logits, torch.zeros_like(logits, dtype=torch.bool)
+
+    monkeypatch.setattr(TopKRouter, "routing", megatron_routing)
+    r = router_mod.PrimusTopKRouter.__new__(router_mod.PrimusTopKRouter)
+    torch.nn.Module.__init__(r)
+    r.layer_number, r.topk, r.config = 2, 2, SimpleNamespace(num_moe_experts=8)
+    r.weight, r.router_replay = torch.zeros(1), None
+    return r, used
+
+
+def test_recompute_replays_the_routes_of_its_first_pass(trace, monkeypatch):
+    r, used = _primus_router(trace, monkeypatch)
+    logits = torch.zeros(1, 8)
+    with torch.no_grad():  # the first pass of two checkpointed micro-batches
+        r.routing(logits)
+        r.routing(logits)
+    r.routing(logits)  # their recomputes in the backward, in order
+    r.routing(logits)
+    assert used == [[[4, 5]], [[6, 7]], [[4, 5]], [[6, 7]]]
+    # no recompute is pending any more: a forward with grad takes the next recorded token (the recomputes took none)
+    r.routing(logits)
+    assert used[-1] == [[0, 2]]
+    assert len(r.router_replay.replay_backward_list) == 1
+
+
+def test_forward_without_recompute_keeps_only_its_own_routes(trace, monkeypatch):
+    r, used = _primus_router(trace, monkeypatch)
+    logits = torch.zeros(1, 8)
+    for _ in range(3):
+        r.routing(logits)
+    assert used == [[[4, 5]], [[6, 7]], [[0, 2]]]
+    # nothing pops a forward's routes without a recompute, so the replay list does not grow
+    assert len(r.router_replay.replay_backward_list) == 1
+
+
 def test_replay_layers_pick_the_recorded_layer(trace, monkeypatch):
     _use_args(monkeypatch, trace, layers=[0, 1])
     first, second = _router(layer_number=7), _router(layer_number=9)
