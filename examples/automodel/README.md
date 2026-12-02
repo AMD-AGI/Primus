@@ -10,7 +10,8 @@ Experiments live in [`configs/MI355X/diffusion/`](./configs/MI355X/diffusion/):
 
 | Model | Experiments |
 | --- | --- |
-| Wan 2.2 T2V A14B | `wan2_2_t2v_a14b-*.yaml` (pretrain, finetune, synthetic, TE FP8) |
+| Wan 2.2 T2V A14B | `wan2_2_t2v_a14b-*.yaml` (pretrain, finetune, synthetic, TE FP8, and `-480p29f` on synthetic 480x832 clips) |
+| Wan 2.1 T2V 14B | `wan2_1_t2v_14b-480p29f.yaml` (synthetic 480x832 clips) |
 | FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml` |
 | Ideogram-4 | `ideogram4-pretrain.yaml` (synthetic), `ideogram4-pretrain-cache.yaml` (encoded cache), `ideogram4-pretrain-ddp.yaml` (DDP + ZeRO-1), `ideogram4-pretrain-ddp-cache.yaml` (DDP + ZeRO-1, encoded cache) |
 
@@ -113,6 +114,8 @@ off by default, and the module that implements it documents its remaining keys.
 | `primus_perf.flux_fused_qk_norm_rope` | FLUX attention's q/k RMSNorm, RoPE and text/image concatenation as Primus-Turbo's `dit_qk_norm_rope`, which also adds the QKV biases and returns their gradients. Needs fused QKV projections (`model.fuse_qkv_projections`) and head dimension 128. |
 | `primus_perf.flux_fused_adaln` | FLUX single-stream blocks: concatenation, LayerNorm and modulation as Primus-Turbo's `adaln_modulate`. gfx950 only; needs `primus_perf.flux_fused_gelu`. |
 | `primus_perf.flux_fused_adaln_dual` | FLUX dual-stream blocks: the gated residual and the second LayerNorm and modulation of both streams as Primus-Turbo's `gated_residual_adaln`. gfx950 only. |
+| `primus_wan.compact_cross_kv` | Wan: with `model.fuse_qkv_projections` and `model.compact_fused_qkv_projections`, also remove the cross-attention `to_k` / `to_v` that fusion leaves unused (cross-attention uses `to_q` and `to_kv`). Saves their FSDP all-gathers and optimizer state; the forward is unchanged. |
+| `primus_wan.skip_zero_dropout` | Wan: `nn.Dropout(p=0)` returns its input instead of copying it (ATen's dropout copies even at `p == 0`; outside a compiled region that is a copy of each attention output and FFN gradient). Every other dropout is unchanged. |
 | `primus_ideogram4.varlen_attention` | Ideogram-4 variable-length packed attention. Its backward is non-deterministic: the deterministic kernel needs far more memory at image-sized sequences. |
 | `primus_ideogram4.ac_every: n` | Ideogram-4: checkpoint every nth block instead of all |
 | `primus_ideogram4.zero1` | ZeRO-1 optimizer sharding on the DDP path. A ZeRO-1 run cannot save or resume: model checkpoint saving (`checkpoint.enabled`, which defaults to true) must be set to false, or the optimizer build raises. Single-rank and FSDP2 runs keep the plain optimizer, with a warning. Tested on a single node only. |
