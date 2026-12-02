@@ -148,4 +148,6 @@ def test_catalog_mlperf_entries_are_recipe_configs():
         assert parts[:2] == ("examples", "mlperf") and parts[3] == "configs", f"{gpu}.mlperf: {rel_path}"
         recipe = REPO_ROOT / "examples" / "mlperf" / parts[2]
         assert (recipe / "run_with_docker.sh").is_file(), f"{gpu}.mlperf: no run_with_docker.sh in {recipe}"
-        assert (recipe / f"config_{gpu}_1x8x1.sh").is_file(), f"{gpu}.mlperf: no config_{gpu}_1x8x1.sh in {recipe}"
+        assert (
+            recipe / f"config_{gpu}_1x8x1.sh"
+        ).is_file(), f"{gpu}.mlperf: no config_{gpu}_1x8x1.sh in {recipe}"

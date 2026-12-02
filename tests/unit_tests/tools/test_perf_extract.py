@@ -2843,7 +2843,8 @@ def test_mlperf_log_appended_after_the_run_output_is_read(tmp_path):
             body="training output\n",
             footer=extract_footer.replace(
                 "############################### End Run Output #################################\n\n",
-                "############################### End Run Output #################################\n\n" + section,
+                "############################### End Run Output #################################\n\n"
+                + section,
             ),
             banner_extra="# Model            : dlrm_v4\n",
         )

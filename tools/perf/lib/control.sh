@@ -1049,6 +1049,7 @@ perf_on_interrupt() {
     fi
     # The same for an MLPerf trial's root-owned files (lib/mlperf.sh).
     if [ -n "${PERF_MLPERF_ACTIVE:-}" ] && declare -F perf_mlperf_finalize >/dev/null; then
+        # shellcheck disable=SC2086  # "<config> <start>": two arguments
         perf_mlperf_finalize "${CURRENT_RESULT_FILE:-/dev/null}" $PERF_MLPERF_ACTIVE
     fi
 

@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2034,SC2154  # globals shared with run_batch.sh and lib/run.sh
 ###############################################################################
 # Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 #
@@ -80,7 +81,10 @@ perf_mlperf_missing_data() {
     case "$benchmark" in
         llama3.1_8b|gpt_oss_20b)
             for f in c4-train.en_6_text_document c4-validation-91205-samples.en_text_document; do
-                [ -f "$datadir/$f.bin" ] && [ -f "$datadir/$f.idx" ] || { echo "$datadir/$f.bin/.idx"; return; }
+                if [ ! -f "$datadir/$f.bin" ] || [ ! -f "$datadir/$f.idx" ]; then
+                    echo "$datadir/$f.bin/.idx"
+                    return
+                fi
             done
             [ -n "$(ls -A "$modeldir" 2>/dev/null)" ] || echo "$modeldir (the tokenizer)"
             ;;
@@ -97,7 +101,9 @@ perf_mlperf_missing_data() {
 
 # The experiment YAML <benchmark>'s system config runs (its EXP default), relative to the checkout.
 perf_mlperf_exp() {
-    local cfg="$PRIMUS_PATH/examples/mlperf/$1/config_$(perf_mlperf_dgxsystem).sh"
+    local cfg
+    cfg="$PRIMUS_PATH/examples/mlperf/$1/config_$(perf_mlperf_dgxsystem).sh"
+    # shellcheck disable=SC2016  # the config's literal ${PRIMUS_PATH} / ${EXP:-...}
     sed -n 's/^export EXP=["]*\(\${EXP:-\)*\${PRIMUS_PATH}\/\([^}"]*\)}*["]*$/\2/p' "$cfg" 2>/dev/null | head -1
 }
 

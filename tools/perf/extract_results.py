@@ -1244,7 +1244,12 @@ def mlperf_summary(events: list[dict]) -> dict:
     start, stop = first.get("run_start"), last.get("run_stop")
     meta = (stop or {}).get("metadata") or {}
     minutes = None
-    if start and stop and isinstance(start.get("time_ms"), (int, float)) and isinstance(stop.get("time_ms"), (int, float)):
+    if (
+        start
+        and stop
+        and isinstance(start.get("time_ms"), (int, float))
+        and isinstance(stop.get("time_ms"), (int, float))
+    ):
         minutes = round((stop["time_ms"] - start["time_ms"]) / 60000.0, 3)
     return {
         "mlperf_benchmark": (first.get("submission_benchmark") or {}).get("value"),
