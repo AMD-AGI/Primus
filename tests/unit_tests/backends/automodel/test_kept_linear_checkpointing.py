@@ -14,7 +14,8 @@ WHY THIS TEST EXISTS:
   and one that breaks the linear's backward trains differently, so the tests
   count the routed forwards and compare gradients with an unrouted model, eager
   and with the block compiled inside its checkpoint wrapper (as AutoModel's
-  per-layer compile does).
+  per-layer compile does). A traceable FP8 linear is routed to the FP8 ops
+  (their numerics are checked on GPU in test_fp8_linear_traceable.py).
 
 CPU only; needs torch and AutoModel's activation-checkpointing module.
 """
@@ -199,3 +200,27 @@ def test_a_routed_linear_under_autocast_matches_nn_linear():
     for a, b in zip(grads[1], grads[0]):
         assert a.dtype == b.dtype
         torch.testing.assert_close(a, b, rtol=1e-2, atol=1e-2)
+
+
+def test_traceable_fp8_linears_are_routed_to_the_fp8_ops():
+    from primus.backends.automodel.quantization._fp8_linear_traceable import (
+        TraceableFloat8Linear,
+    )
+
+    def make(delayed_scaling):
+        # Routing reads only the class and delayed_scaling; the constructor needs Primus-Turbo, which
+        # queries the device when it is imported.
+        linear = TraceableFloat8Linear.__new__(TraceableFloat8Linear)
+        nn.Module.__init__(linear)
+        linear.delayed_scaling = delayed_scaling
+        return linear
+
+    dynamic, delayed = make(False), make(True)
+    assert kept_linear.route(dynamic)
+    assert kept_linear.route(delayed)
+    assert dynamic.forward.__func__ is kept_linear._kept_fp8_forward
+    assert delayed.forward.__func__ is kept_linear._kept_fp8_delayed_forward
+
+
+def test_every_kept_op_is_registered_for_the_policy():
+    assert len(ac.resolve_ops(kept_linear.KEPT_LINEAR_OPS)) == len(kept_linear.KEPT_LINEAR_OPS)
