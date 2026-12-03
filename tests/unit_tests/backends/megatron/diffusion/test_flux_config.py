@@ -45,6 +45,15 @@ class TestFluxConfig(PrimusUT):
         config = FluxConfig.flux_535m()
         self.assertTrue(config.hetereogenous_dist_checkpoint)
 
+    def test_megatron_transformer_config_still_has_the_checkpoint_field(self):
+        """FluxConfig redefines the field, so an upstream rename would not fail the tests above."""
+        import dataclasses
+
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
+        names = {f.name for f in dataclasses.fields(TransformerConfig)}
+        self.assertIn("hetereogenous_dist_checkpoint", names)
+
     def test_homogeneous_distributed_checkpoint_is_rejected(self):
         """A homogeneous layer stack cannot represent Flux's parameter schemas."""
         with self.assertRaisesRegex(
