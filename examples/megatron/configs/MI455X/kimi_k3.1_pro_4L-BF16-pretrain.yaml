@@ -51,7 +51,8 @@ env:
 #     (deferred_cross_entropy, MI355X: off).
 # At world 4 / EP 4 the expert-DP size is 1, so the memory recipe below
 # (distributed + precision-aware optimizer, bf16 grads/moments) is required.
-# Synthetic data (mock_data: true).
+# Synthetic data (mock_data: true). For real data set PRIMUS_GG_BACKEND=default: the FlyDSL grouped
+# GEMM has a known silent-wrong-result defect (see turbo_grouped_gemm_backend below).
 
 modules:
   pre_trainer:
@@ -183,7 +184,9 @@ modules:
       # (gradient_accumulation_fusion); otherwise it keeps the separate add. Known defect, from
       # the kernel's notes (primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py):
       # these entry points occasionally return a silently wrong result, about 1 call in 130,000
-      # in steady state for the largest shape and more often early in a process.
+      # in steady state for the largest shape and more often early in a process, with no
+      # detection. Acceptable for this mock-data proxy; train on real data with
+      # PRIMUS_GG_BACKEND=default.
       turbo_grouped_gemm_backend: ${PRIMUS_GG_BACKEND:bf16:flydsl}
       use_turbo_rms_norm: true
       moe_permute_fusion: true
