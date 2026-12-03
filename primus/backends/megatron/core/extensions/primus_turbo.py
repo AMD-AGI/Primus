@@ -3134,6 +3134,10 @@ class PrimusTurboSdmaEpTokenDispatcher(MoETokenDispatcher):
     Tokens land expert-major in a fixed receive region, so there is no permute and no host sync;
     rows past the last expert's are left uninitialized and are not combined. The dispatcher
     keeps one micro-batch in flight, so pipeline parallelism is not supported.
+
+    With --moe-shared-expert-overlap the shared expert runs on the current stream while the copy
+    engines move the rows: fc1 and the activation during the dispatch, fc2 during the combine (and
+    their backward during the gradient combine and the replay of the output gradient).
     """
 
     def __init__(
@@ -3211,7 +3215,14 @@ class PrimusTurboSdmaEpTokenDispatcher(MoETokenDispatcher):
         allocate_on_comm_stream: bool = True,
     ):
         """Sends each token to its experts' ranks; returns the received rows and their probabilities."""
-        return self.sdma_dispatcher._exec_dispatch(hidden_states, probs)
+        self.sdma_dispatcher._exec_dispatch_post(hidden_states, probs)
+        if self.shared_experts is not None:
+            # The copies need no CUs, so the shared expert stays on the current stream: a side
+            # stream would only let the combine's spinning workgroups crowd out its GEMMs.
+            self.shared_experts.stream = torch.cuda.current_stream()
+            self.shared_experts.pre_forward_comm(hidden_states, wait_current_stream=False)
+            self.shared_experts.linear_fc1_forward_and_act()
+        return self.sdma_dispatcher._exec_dispatch_wait()
 
     def dispatch_postprocess(self, hidden_states: torch.Tensor, probs: torch.Tensor):
         """Returns the received rows, the device per-expert row counts, and the permuted probabilities."""
@@ -3232,10 +3243,16 @@ class PrimusTurboSdmaEpTokenDispatcher(MoETokenDispatcher):
         allocate_on_comm_stream: bool = True,
     ):
         """Sums each token's expert outputs back on its source rank."""
-        return self.sdma_dispatcher._exec_combine(hidden_states)
+        self.sdma_dispatcher._exec_combine_post(hidden_states)
+        if self.shared_experts is not None:
+            self.shared_experts.linear_fc2_forward()
+            self.shared_experts.post_forward_comm()
+        return self.sdma_dispatcher._exec_combine_final()
 
     def combine_postprocess(self, hidden_states: torch.Tensor):
         hidden_states = self.sdma_dispatcher._post_combine(hidden_states)
+        if self.shared_experts is not None:
+            hidden_states = hidden_states + self.shared_experts.get_output().view_as(hidden_states)
         return hidden_states.view(self.hidden_shape)
 
 
