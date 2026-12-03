@@ -683,6 +683,53 @@ test_local_ranks_filter_override() {
 }
 
 # ============================================================================
+# Test 18: PRIMUS_PYTHONPATH_FIRST set through --env <file> and direct.env
+# ============================================================================
+test_pythonpath_first_late_inputs() {
+    local_print_section "Test 18: PRIMUS_PYTHONPATH_FIRST from --env <file> and direct.env"
+
+    # Both inputs are applied in STEP 8, after base_env.sh built PYTHONPATH in STEP 5.
+    local env_file="/tmp/test_pythonpath_first_$$.sh"
+    echo 'export PRIMUS_PYTHONPATH_FIRST=/tmp/pythonpath_first_from_file' > "$env_file"
+    local out_file
+    out_file=$(unset PRIMUS_PYTHONPATH_FIRST; timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" \
+        --dry-run --env "$env_file" -- train pretrain 2>&1 || true)
+    rm -f "$env_file"
+    assert_contains "$out_file" "PRIMUS_PYTHONPATH_FIRST applied: PYTHONPATH=/tmp/pythonpath_first_from_file:" \
+        "PRIMUS_PYTHONPATH_FIRST from --env <file> is first on PYTHONPATH"
+
+    local test_config="/tmp/test_pythonpath_first_config_$$.yaml"
+    cat > "$test_config" << 'EOF'
+direct:
+  env:
+    - "PRIMUS_PYTHONPATH_FIRST=/tmp/pythonpath_first_from_config"
+EOF
+    local out_config
+    out_config=$(unset PRIMUS_PYTHONPATH_FIRST; timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" \
+        --config "$test_config" --dry-run -- train pretrain 2>&1 || true)
+    rm -f "$test_config"
+    assert_contains "$out_config" "PRIMUS_PYTHONPATH_FIRST applied: PYTHONPATH=/tmp/pythonpath_first_from_config:" \
+        "PRIMUS_PYTHONPATH_FIRST from direct.env is first on PYTHONPATH"
+
+    # Set before the launch: base_env.sh and STEP 8 both apply it, and it appears once.
+    local out_env applied
+    out_env=$(PRIMUS_PYTHONPATH_FIRST=/tmp/pythonpath_first_env timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" \
+        --dry-run -- train pretrain 2>&1 || true)
+    applied=$(grep -a "PRIMUS_PYTHONPATH_FIRST applied:" <<< "$out_env" || true)
+    if [[ "$applied" == *"PYTHONPATH=/tmp/pythonpath_first_env:"* &&
+          "$applied" != *":/tmp/pythonpath_first_env:"* ]]; then
+        assert_pass "Exported PRIMUS_PYTHONPATH_FIRST is first and appears once"
+    else
+        assert_fail "Exported PRIMUS_PYTHONPATH_FIRST is not first or appears twice: $applied"
+    fi
+
+    local out_unset
+    out_unset=$(unset PRIMUS_PYTHONPATH_FIRST; timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" \
+        --dry-run -- train pretrain 2>&1 || true)
+    assert_not_contains "$out_unset" "PRIMUS_PYTHONPATH_FIRST applied" "Unset PRIMUS_PYTHONPATH_FIRST changes nothing"
+}
+
+# ============================================================================
 # Run all tests
 # ============================================================================
 main() {
@@ -708,6 +755,7 @@ main() {
     test_slurm_entry_direct_dispatch
     test_run_mode_env_override
     test_local_ranks_filter_override
+    test_pythonpath_first_late_inputs
 
     # Print summary
     echo ""
