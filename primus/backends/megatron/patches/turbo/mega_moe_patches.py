@@ -23,6 +23,11 @@ from primus.backends.megatron.patches.turbo.utils import is_primus_turbo_can_pat
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
+#: The architectures ``turbo_mega_moe_ordered_grad_reduce: null`` turns the ordering on for: the
+#: ones where MegaMoE with ``overlap_grad_reduce`` was seen to hang and the ordering to fix it (on
+#: gfx950 with ``overlap_param_gather`` on as well).
+ORDERED_GRAD_REDUCE_ARCHS = ("gfx950", "gfx1250")
+
 
 def _is_turbo_mega_moe_can_patch(ctx: PatchContext) -> bool:
     """
@@ -165,21 +170,24 @@ def finish_issued_grad_reduce(ddp_models) -> int:
     condition=_is_turbo_mega_moe_grad_reduce_ordered,
 )
 def patch_mega_moe_grad_reduce_order(ctx: PatchContext):
-    """Keep ``overlap_grad_reduce`` from deadlocking the MegaMoE backward on gfx1250.
+    """Keep ``overlap_grad_reduce`` from deadlocking the MegaMoE backward on gfx950 and gfx1250.
 
     A MegaMoE backward stage launches kernels that wait for the same kernels on the other ranks.
-    While they wait, each of their workgroups keeps 278528 B of its compute unit's 327680 B of
+    On gfx1250, while they wait, each of their workgroups keeps 278528 B of its compute unit's 327680 B of
     LDS, on every compute unit, so no RCCL workgroup (85472 B) can start on that GPU. A
     reduce-scatter Megatron issued just before needs all ranks as well. The host issues the two
     in the same order on every rank, but which one the GPU starts first is up to how the runtime
     shares its hardware queues between the streams, and that differs from rank to rank and from
     step to step. When one rank starts the MegaMoE kernel first and another the reduce-scatter,
     each waits for the other rank's kernel that cannot start: the job hangs with the GPUs
-    spinning (MiniMax-M3.1-Flash, EP4, 4 x MI455X, ``GPU_MAX_HW_QUEUES=2``).
+    spinning (MiniMax-M3.1-Flash, EP4, 4 x MI455X, ``GPU_MAX_HW_QUEUES=2``). On MI355X (gfx950) the
+    backward hangs as well, in a dispatch kernel waiting for another rank (DeepSeek-V3 with 4
+    layers, EP8, natural or balanced routing, ``overlap_param_gather`` on too).
 
     With this patch the stream waits for the reduce-scatters already issued before each stage,
     so every rank runs them first. Reduce-scatters issued later still overlap the backward. The
-    two could not share the GPU anyway, so the wait costs no time.
+    two could not share the GPU anyway, so on gfx1250 the wait costs no time. On MI355X the run
+    above took the same step time with the ordering as with both overlap options off.
     """
     import torch
     from megatron.core.distributed.distributed_data_parallel import (
@@ -187,7 +195,7 @@ def patch_mega_moe_grad_reduce_order(ctx: PatchContext):
     )
 
     from primus.backends.megatron.core.extensions import mega_moe
-    from primus.core.utils.gpu_arch import is_gfx1250
+    from primus.core.utils.gpu_arch import gfx_arch
 
     patch = "[Patch:megatron.turbo.mega_moe_grad_reduce_order]"
     if mega_moe.before_backward_stage is not None:
@@ -214,11 +222,11 @@ def patch_mega_moe_grad_reduce_order(ctx: PatchContext):
         ):
             warning_rank_0(
                 f"{patch} off: this Megatron cannot finish a reduce-scatter early. MegaMoE with "
-                "overlap_grad_reduce can hang on gfx1250: turn overlap_grad_reduce off"
+                "overlap_grad_reduce can hang on gfx950 and gfx1250: turn overlap_grad_reduce off"
             )
             return False
-        if option is None and not is_gfx1250():
-            log_rank_0(f"{patch} off: not a gfx1250 GPU (turbo_mega_moe_ordered_grad_reduce: null)")
+        if option is None and gfx_arch() not in ORDERED_GRAD_REDUCE_ARCHS:
+            log_rank_0(f"{patch} off: not a gfx950 or gfx1250 GPU (turbo_mega_moe_ordered_grad_reduce: null)")
             return False
         return True
 
@@ -240,5 +248,5 @@ def patch_mega_moe_grad_reduce_order(ctx: PatchContext):
     mega_moe.before_backward_stage = before_backward_stage
     log_rank_0(
         f"{patch} MegaMoE backward stages wait for the grad reduce-scatters issued before them "
-        f"(turbo_mega_moe_ordered_grad_reduce: {option}; null is on for gfx1250 only)"
+        f"(turbo_mega_moe_ordered_grad_reduce: {option}; null is on for gfx950 and gfx1250 only)"
     )

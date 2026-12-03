@@ -232,14 +232,20 @@ def _pending(model):
 
 
 @pytest.mark.parametrize(
-    "option, gfx1250, ordered", [(None, True, True), (None, False, False), (True, False, True)]
+    "option, arch, ordered",
+    [
+        (None, "gfx1250", True),
+        (None, "gfx950", True),
+        (None, "gfx942", False),
+        (True, "gfx942", True),
+    ],
 )
 def test_patch_finishes_issued_reduce_scatters_of_models_built_after_it(
-    monkeypatch, megatron_ddp, option, gfx1250, ordered
+    monkeypatch, megatron_ddp, option, arch, ordered
 ):
     import primus.core.utils.gpu_arch as gpu_arch
 
-    monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: gfx1250)
+    monkeypatch.setattr(gpu_arch, "gfx_arch", lambda: arch)
     patch_mega_moe_grad_reduce_order(_ctx(turbo_mega_moe_ordered_grad_reduce=option))
     callback = megatron_ddp.mega_moe.before_backward_stage
     assert callback is not None

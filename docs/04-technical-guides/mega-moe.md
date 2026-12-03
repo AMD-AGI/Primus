@@ -78,15 +78,26 @@ distributed optimizer wants to overlap, both of which are driven at module / par
 
 The split is purely at the Python/autograd level — the kernels are unchanged.
 
-On MI455X (gfx1250) each MegaMoE backward stage first waits for the reduce-scatters issued before
-it (`turbo_mega_moe_ordered_grad_reduce`, on by default there; no effect with `overlap_grad_reduce`
-off). A stage's kernels wait for the other ranks while each of their workgroups keeps 278528 B of its
-compute unit's 320 KiB of LDS, which leaves no room for an RCCL workgroup (85472 B) on that GPU. A
-reduce-scatter still queued when a stage starts can therefore not run beside it, and whether a
-rank's GPU starts the stage or the reduce-scatter first depends on how the runtime shares its
-hardware queues between the streams, which differs from rank to rank: one rank spinning in the stage
-and another one in the reduce-scatter wait for each other forever. The wait costs no time (the two
+On MI355X (gfx950) and MI455X (gfx1250) each MegaMoE backward stage first waits for the
+reduce-scatters issued before it (`turbo_mega_moe_ordered_grad_reduce`, on by default there; no
+effect with `overlap_grad_reduce` off). On MI455X a stage's kernels wait for the other ranks while
+each of their workgroups keeps 278528 B of its compute unit's 320 KiB of LDS, which leaves no room
+for an RCCL workgroup (85472 B) on that GPU. A reduce-scatter still queued when a stage starts can
+therefore not run beside it, and whether a rank's GPU starts the stage or the reduce-scatter first
+depends on how the runtime shares its hardware queues between the streams, which differs from rank
+to rank: one rank spinning in the stage and another one in the reduce-scatter wait for each other
+forever. The wait costs no time (the two
 cannot share the GPU anyway), and reduce-scatters issued after a stage still overlap the backward.
+
+On MI355X the backward hangs as well, in a dispatch kernel waiting for another rank. With
+DeepSeek-V3 cut to 4 layers, EP8 on 8 x MI355X and both `overlap_grad_reduce` and
+`overlap_param_gather` on, runs without the wait hung with natural routing (5 of 5, within their
+first 4 steps, some of them with debug instrumentation) and with balanced routing (2 of 8, after
+steps 17 and 18). With the wait, none of 9 runs hung (natural, balanced, and natural with
+`overlap_param_gather` off): 8 finished 30 steps and one stopped in step 4 on a host-side segfault
+(no GPU fault) that did not come back. Median step time over steps 11-30, each pair from one
+session: natural 2179-2185 ms with the wait and 2185 ms with both overlap options off; balanced
+2145 ms with the wait and 2148 ms without it.
 
 ## Configuration
 

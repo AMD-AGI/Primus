@@ -114,8 +114,9 @@ turbo_mega_moe_wgrad_accum_fusion: null
 # stage's kernels keep most of every compute unit's LDS while they wait for the other ranks, so an
 # RCCL kernel cannot run beside them, and whether a rank's GPU starts them before or after a queued
 # reduce-scatter depends on how the runtime shares its hardware queues, which differs between
-# ranks. The wait costs no time. null: on for gfx1250 only; true / false set it for any GPU. No
-# effect with overlap_grad_reduce off.
+# ranks. MI355X (gfx950) hangs as well, in a dispatch kernel waiting for another rank. The wait
+# costs no time. null: on for gfx950 and gfx1250 only; true / false set it for any GPU. No effect
+# with overlap_grad_reduce off.
 turbo_mega_moe_ordered_grad_reduce: null
 
 # ===== MegaUlysses =====
