@@ -612,6 +612,77 @@ test_run_mode_env_override() {
 }
 
 # ============================================================================
+# Test 17: PRIMUS_LOCAL_RANKS_FILTER overrides the console rank filter
+# ============================================================================
+test_local_ranks_filter_override() {
+    local_print_section "Test 17: PRIMUS_LOCAL_RANKS_FILTER"
+
+    local out_default
+    out_default=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_default" "--local-ranks-filter 0" "Default filter shows local rank 0 only"
+
+    local out_all
+    out_all=$(PRIMUS_LOCAL_RANKS_FILTER=all timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" \
+        --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_all" "torchrun --nproc_per_node" "PRIMUS_LOCAL_RANKS_FILTER=all keeps the torchrun launch"
+    assert_not_contains "$out_all" "--local-ranks-filter" "PRIMUS_LOCAL_RANKS_FILTER=all drops the filter"
+
+    local out_list
+    out_list=$(PRIMUS_LOCAL_RANKS_FILTER=0,3 timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" \
+        --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_list" "--local-ranks-filter 0,3" "PRIMUS_LOCAL_RANKS_FILTER=0,3 sets the filter"
+
+    # Empty is the same as unset.
+    local out_empty
+    out_empty=$(PRIMUS_LOCAL_RANKS_FILTER="" timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" \
+        --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_empty" "--local-ranks-filter 0 " "Empty PRIMUS_LOCAL_RANKS_FILTER keeps the default filter"
+
+    # The variable is read after env files are sourced (STEP 8), so --env <file> can set it.
+    local env_file="/tmp/test_local_ranks_filter_$$.sh"
+    echo 'export PRIMUS_LOCAL_RANKS_FILTER=all' > "$env_file"
+    local out_file
+    out_file=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run --env "$env_file" -- train pretrain 2>&1 || true)
+    rm -f "$env_file"
+    assert_contains "$out_file" "torchrun --nproc_per_node" "PRIMUS_LOCAL_RANKS_FILTER from --env <file> keeps torchrun"
+    assert_not_contains "$out_file" "--local-ranks-filter" "PRIMUS_LOCAL_RANKS_FILTER=all from --env <file> drops the filter"
+
+    # A --local-ranks-filter already in LOCAL_RANKS would come later on the torchrun line and win: it is dropped,
+    # and the other LOCAL_RANKS options stay.
+    local out_legacy
+    out_legacy=$(LOCAL_RANKS="--local-ranks-filter 0 --redirects 3" PRIMUS_LOCAL_RANKS_FILTER=all timeout 30 \
+        bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- train pretrain 2>&1 || true)
+    assert_not_contains "$out_legacy" "--local-ranks-filter" "PRIMUS_LOCAL_RANKS_FILTER=all drops a filter in LOCAL_RANKS"
+    assert_contains "$out_legacy" "--redirects 3" "The other LOCAL_RANKS options stay"
+    local out_legacy_eq
+    out_legacy_eq=$(LOCAL_RANKS="--local-ranks-filter=0" PRIMUS_LOCAL_RANKS_FILTER=0,3 timeout 30 \
+        bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_legacy_eq" "--local-ranks-filter 0,3" "PRIMUS_LOCAL_RANKS_FILTER=0,3 replaces a filter in LOCAL_RANKS"
+    assert_not_contains "$out_legacy_eq" "--local-ranks-filter=0" "The LOCAL_RANKS filter is gone"
+
+    # The underscore spelling and a multi-line LOCAL_RANKS are handled too.
+    local out_more
+    out_more=$(LOCAL_RANKS=$'--local_ranks_filter=0\n--redirects 3' PRIMUS_LOCAL_RANKS_FILTER=all \
+        timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- train pretrain 2>&1 || true)
+    assert_not_contains "$out_more" "--local_ranks_filter" "PRIMUS_LOCAL_RANKS_FILTER=all drops the underscore spelling"
+    assert_contains "$out_more" "--redirects 3" "Options on a later LOCAL_RANKS line stay"
+
+    # Multi-node launch (the dry-run command is printed on node 0 only).
+    local out_multi
+    out_multi=$(NNODES=2 NODE_RANK=0 GPUS_PER_NODE=8 MASTER_ADDR=localhost PRIMUS_LOCAL_RANKS_FILTER=0,3 timeout 30 \
+        bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_multi" "--nnodes 2 " "Multi-node launch keeps --nnodes"
+    assert_contains "$out_multi" "--local-ranks-filter 0,3 " "PRIMUS_LOCAL_RANKS_FILTER applies to a multi-node launch"
+
+    # A value that is neither "all" nor a list of local ranks stops the launch.
+    local out_bad
+    out_bad=$(PRIMUS_LOCAL_RANKS_FILTER="0;3" timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" \
+        --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_bad" "PRIMUS_LOCAL_RANKS_FILTER must be 'all'" "Invalid PRIMUS_LOCAL_RANKS_FILTER is rejected"
+    assert_not_contains "$out_bad" "Would Execute:" "Invalid PRIMUS_LOCAL_RANKS_FILTER does not launch"
+}
+
+# ============================================================================
 # Run all tests
 # ============================================================================
 main() {
@@ -636,6 +707,7 @@ main() {
     test_silent_flag
     test_slurm_entry_direct_dispatch
     test_run_mode_env_override
+    test_local_ranks_filter_override
 
     # Print summary
     echo ""

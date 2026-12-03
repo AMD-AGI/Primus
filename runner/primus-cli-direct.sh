@@ -720,6 +720,40 @@ elif [[ "$RUN_MODE" == "torchrun" ]]; then
         FILTERS+=($((${GPUS_PER_NODE:-8} - 1)))
     fi
 
+    # PRIMUS_LOCAL_RANKS_FILTER overrides the console filter: "all" shows every local rank (a failure on any rank then
+    # reaches the log), or a list such as "0,3". It is read here, after env files, direct.env and hooks are applied, so
+    # any of them can set it. The same value applies on every node. Unset or empty keeps the filter above.
+    if [[ -n "${PRIMUS_LOCAL_RANKS_FILTER:-}" ]]; then
+        if [[ "$PRIMUS_LOCAL_RANKS_FILTER" == "all" ]]; then
+            FILTERS=()
+        elif [[ "$PRIMUS_LOCAL_RANKS_FILTER" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            IFS=, read -r -a FILTERS <<< "$PRIMUS_LOCAL_RANKS_FILTER"
+        else
+            LOG_ERROR "[direct] PRIMUS_LOCAL_RANKS_FILTER must be 'all' or comma-separated local ranks" \
+                "such as '0,3' (got '$PRIMUS_LOCAL_RANKS_FILTER')"
+            exit 1
+        fi
+        # torchrun also takes its filter from PET_LOCAL_RANKS_FILTER when no option is given ("all" passes none).
+        unset PET_LOCAL_RANKS_FILTER
+        # A rank filter already in LOCAL_RANKS would come later on the torchrun line and win: drop it, in either
+        # spelling torchrun accepts. LOCAL_RANKS is split as the torchrun line splits it (all whitespace, no globbing).
+        if [[ "${LOCAL_RANKS:-}" == *--local[-_]ranks[-_]filter* ]]; then
+            set -f
+            # shellcheck disable=SC2206
+            _local_ranks_words=(${LOCAL_RANKS})
+            set +f
+            _kept_words=()
+            for (( _i = 0; _i < ${#_local_ranks_words[@]}; _i++ )); do
+                case "${_local_ranks_words[_i]}" in
+                    --local-ranks-filter | --local_ranks_filter) _i=$((_i + 1)) ;;
+                    --local-ranks-filter=* | --local_ranks_filter=*) ;;
+                    *) _kept_words+=("${_local_ranks_words[_i]}") ;;
+                esac
+            done
+            LOCAL_RANKS="${_kept_words[*]}"
+            LOG_INFO_RANK0 "[direct] PRIMUS_LOCAL_RANKS_FILTER replaces the rank filter given in LOCAL_RANKS"
+        fi
+
     # Build filter argument (only if FILTERS is non-empty)
     if [ "${#FILTERS[@]}" -gt 0 ]; then
         LOCAL_FILTER=$(IFS=,; echo "${FILTERS[*]}")
