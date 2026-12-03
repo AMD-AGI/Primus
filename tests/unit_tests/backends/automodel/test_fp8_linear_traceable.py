@@ -11,9 +11,13 @@ It must compute what Turbo's Float8Linear computes (same quantization, so the
 forward is bit-identical and the gradients differ only by GEMM accumulation
 order), for both dgrad layouts, and compile without a graph break, which is the
 reason it exists. With delayed scaling it must keep two graphs per block, survive
-activation checkpointing, and share input scales inside a compiled block. Skipped
-without a GPU or primus_turbo.
+activation checkpointing, and share input scales inside a compiled block. Routed
+through the kept FP8 ops (``primus_wan.ac_keep_ffn_up`` / ``ac_keep_qkv``) it must
+compute what the unrouted linear does. Skipped without a GPU or primus_turbo.
 """
+
+import contextlib
+import importlib
 
 import pytest
 
@@ -438,3 +442,209 @@ def test_shared_input_scales_through_a_compiled_block(schedule):
         assert shared.q._fp8_scale_x.item() == pytest.approx(eager.q._fp8_scale_x.item(), rel=1e-6)
         assert eager.k._fp8_scale_x.item() == pytest.approx(eager.q._fp8_scale_x.item(), rel=1e-6)
         x = x * 1.1
+
+
+# --------------------------------------------------------------------------- #
+# Kept through full activation checkpointing (primus_wan.ac_keep_ffn_up)      #
+# --------------------------------------------------------------------------- #
+def test_a_routed_fp8_linear_computes_the_same_bytes():
+    from primus.backends.automodel.models.wan import kept_linear
+
+    _, plain = _pair(True)
+    _, routed = _pair(True)
+    assert kept_linear.route(routed)
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    g = torch.randn(M, N, device="cuda", dtype=torch.bfloat16) * 1e-2
+    for a, b in zip(_run(routed, x, g), _run(plain, x, g)):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("delayed_gradient_scale", [False, True])
+@pytest.mark.parametrize("inductor_cast", [False, True])
+def test_a_routed_delayed_linear_computes_what_the_unrouted_one_does(
+    refresh_state, inductor_cast, delayed_gradient_scale
+):
+    from primus.backends.automodel.models.wan import kept_linear
+
+    kwargs = dict(inductor_cast=inductor_cast, delayed_gradient_scale=delayed_gradient_scale)
+    _, plain = _delayed_pair(**kwargs)
+    _, routed = _delayed_pair(**kwargs)
+    assert kept_linear.route(routed)
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    g = torch.randn(M, N, device="cuda", dtype=torch.bfloat16) * 1e-2
+    for refresh in (True, False, False, True):
+        refresh_state(refresh)
+        for a, b in zip(_run(routed, x, g), _run(plain, x, g)):
+            assert torch.equal(a, b)
+        assert _scales(routed) == _scales(plain)
+        x, g = x * 0.8, g * 1.2
+    routed.eval(), plain.eval()
+    assert torch.equal(routed(x), plain(x))
+
+
+def test_a_compiled_routed_delayed_linear_matches_eager(refresh_state):
+    from primus.backends.automodel.models.wan import kept_linear
+
+    _, eager = _delayed_pair(inductor_cast=True)
+    _, comp = _delayed_pair(inductor_cast=True)
+    assert kept_linear.route(eager) and kept_linear.route(comp)
+    eager_block = torch.nn.Sequential(torch.nn.LayerNorm(K, device="cuda", dtype=torch.bfloat16), eager)
+    comp_block = torch.nn.Sequential(torch.nn.LayerNorm(K, device="cuda", dtype=torch.bfloat16), comp)
+    compiled = torch.compile(comp_block, fullgraph=True)
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    g = torch.randn(M, N, device="cuda", dtype=torch.bfloat16) * 1e-2
+
+    def run(block, linear, x, g):
+        x = x.detach().requires_grad_(True)
+        linear.zero_grad(set_to_none=True)
+        y = block(x)
+        y.backward(g)
+        return y.detach(), x.grad, linear.weight.grad
+
+    for refresh in (True, False, False):
+        refresh_state(refresh)
+        for a, b in zip(run(compiled, comp, x, g), run(eager_block, eager, x, g)):
+            assert _rel(a, b) < 2e-2
+        assert _scales(comp) == pytest.approx(_scales(eager), rel=1e-6)
+        x, g = x * 0.9, g * 0.9
+
+
+@contextlib.contextmanager
+def _counting_fp8_gemms():
+    """Count the FP8 GEMMs the kept ops run; they import ``gemm_fp8_impl`` from its module on every call."""
+    module = importlib.import_module("primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl")
+    calls = {"n": 0}
+    original = module.gemm_fp8_impl
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    module.gemm_fp8_impl = counted
+    try:
+        yield calls
+    finally:
+        module.gemm_fp8_impl = original
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+@pytest.mark.parametrize("frozen", ["input", "weight"])
+def test_a_routed_linear_skips_the_gradient_autograd_does_not_need(refresh_state, delayed, frozen):
+    from primus.backends.automodel.models.wan import kept_linear
+
+    if delayed:
+        _, plain = _delayed_pair()
+        _, routed = _delayed_pair()
+    else:
+        _, plain = _pair(True)
+        _, routed = _pair(True)
+    assert kept_linear.route(routed)
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    g = torch.randn(M, N, device="cuda", dtype=torch.bfloat16) * 1e-2
+
+    def run(mod):
+        mod.zero_grad(set_to_none=True)
+        mod.weight.requires_grad_(frozen != "weight")
+        xi = x.detach().requires_grad_(frozen != "input")
+        mod(xi).backward(g)
+        return xi.grad, mod.weight.grad, mod.bias.grad
+
+    for refresh in (True, False) if delayed else (True,):
+        refresh_state(refresh)
+        ref = run(plain)
+        with _counting_fp8_gemms() as calls:
+            got = run(routed)
+        # The forward GEMM and the one gradient GEMM autograd needs.
+        assert calls["n"] == 2
+        for a, b in zip(got, ref):
+            assert (a is None and b is None) or torch.equal(a, b)
+        assert (got[0] is None) == (frozen == "input") and (got[1] is None) == (frozen == "weight")
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_state, delayed):
+    """Under the keep policy the recompute reuses the kept output: no second forward GEMM, and the gradients
+    and (with delayed scaling, on refresh and scaled steps alike) the stored scales match an unrouted model
+    without checkpointing."""
+    helpers = pytest.importorskip("nemo_automodel.components.distributed.activation_checkpointing")
+    from primus.backends.automodel.distributed import activation_checkpointing as ac
+    from primus.backends.automodel.models.wan import kept_linear
+
+    calls = {"n": 0}
+    original = kept_linear._fp8_gemm
+
+    def counted(*args):
+        calls["n"] += 1
+        return original(*args)
+
+    monkeypatch.setattr(kept_linear, "_fp8_gemm", counted)
+
+    class Proj(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = TraceableFloat8Linear(
+                K,
+                N,
+                fp8_format=Format.HYBRID,
+                dgrad_nt=True,
+                delayed_scaling=delayed,
+                delayed_gradient_scale=delayed,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+
+        def forward(self, x):
+            return torch.nn.functional.gelu(self.proj(x), approximate="tanh")
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn1 = torch.nn.Module()
+            self.ffn = torch.nn.Module()
+            self.ffn.net = torch.nn.ModuleList(
+                [Proj(), torch.nn.Linear(N, K, device="cuda", dtype=torch.bfloat16)]
+            )
+
+        def forward(self, x):
+            return x + self.ffn.net[1](self.ffn.net[0](x))
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+
+        def forward(self, x):
+            for block in self.blocks:
+                x = block(x)
+            return x
+
+    torch.manual_seed(0)
+    reference, keep = Model(), Model()
+    keep.load_state_dict(reference.state_dict())
+    assert kept_linear.install(keep, ffn_up=True, qkv=False, log_prefix="[test]") == 2
+    ac.apply_keeping_self_attention(
+        helpers, keep, ("blocks",), log_prefix="[test]", extra_ops=kept_linear.KEPT_LINEAR_OPS
+    )
+
+    def run(model):
+        x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        model.zero_grad(set_to_none=True)
+        model(x).float().square().sum().backward()
+        return [x.grad] + [p.grad for p in model.parameters()]
+
+    def scales(model):
+        return [_scales(block.ffn.net[0].proj) for block in model.blocks]
+
+    for step, refresh in enumerate((True, False, False, True) if delayed else (True,)):
+        refresh_state(refresh)
+        torch.manual_seed(step + 1)
+        grads_ref = run(reference)
+        calls["n"] = 0
+        torch.manual_seed(step + 1)
+        grads_keep = run(keep)
+        # Two blocks, one routed linear each: once in the forward, not again in the recompute.
+        assert calls["n"] == 2
+        for a, b in zip(grads_keep, grads_ref):
+            assert torch.equal(a, b)
+        if delayed:
+            assert scales(keep) == scales(reference)
