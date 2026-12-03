@@ -222,9 +222,15 @@ class Pod:
         channel.settimeout(120)
         channel.exec_command(command)
         if stdin is not None:
-            for chunk in [stdin] if isinstance(stdin, bytes) else stdin:
-                channel.sendall(chunk)
-            channel.shutdown_write()
+            try:
+                for chunk in [stdin] if isinstance(stdin, bytes) else stdin:
+                    channel.sendall(chunk)
+                channel.shutdown_write()
+            except OSError:
+                # A command that exits early closes the channel too; paramiko reports exit status -1
+                # only when the connection dropped first.
+                if not channel.exit_status_ready() or channel.recv_exit_status() == -1:
+                    raise
         out, err = channel.makefile("rb").read(), channel.makefile_stderr("rb").read()
         return channel.recv_exit_status(), out, err
 
@@ -238,6 +244,13 @@ class Pod:
                 if attempt + 1 < attempts:
                     time.sleep(15)
         return None
+
+
+def counted(stream, sent):
+    """Yields `stream` in 1 MiB chunks; sent[0] counts the bytes of the chunks the consumer is done with."""
+    while chunk := stream.read(1 << 20):
+        yield chunk
+        sent[0] += len(chunk)
 
 
 def start():
@@ -257,6 +270,29 @@ def start():
         f.write(key.strip() + "\n")
     # Refreshed once, not while the workloads that use it are queued.
     secret = image_pull_secret() if os.environ.get("IMAGE_PULL_TOKEN") else None
+    watch, pod = launch(secret)
+    for again in range(2):
+        if again:
+            log(f"♻️ {clock()} Deleting workload {watch.workload} and submitting a new one")
+            try:
+                api("DELETE", f"/{watch.workload}")
+            except RuntimeError as e:
+                log(f"::warning::Could not delete the workload {watch.workload}: {e}")
+            watch, pod = launch(secret)
+        pod, reason = hand_over(watch, pod)
+        if reason is None:
+            break
+    else:
+        fail(f"Could not hand the build to workload {watch.workload} over SSH: {reason}")
+    workload = watch.workload
+    log(f"📦 {clock()} Handed the build to workload {workload}")
+    with open(STATE, "w") as f:
+        json.dump({"workload": workload, "user": pod.user}, f)
+    return workload, pod
+
+
+def launch(secret):
+    """Submits the workload and returns (its Watch, its Pod) once it runs and answers over SSH."""
     # Earlier workloads stay queued when another workspace is added; the first to start runs the job.
     queued = [Watch(submit(0, secret))]
     began = submitted = time.time()
@@ -270,7 +306,6 @@ def start():
             queued.append(Watch(submit(len(queued), secret)))
             submitted = time.time()
     watch, index = running[0], queued.index(running[0])
-    workload = watch.workload
     for other in queued:
         if other is not watch:
             try:
@@ -278,7 +313,9 @@ def start():
             except RuntimeError as e:
                 log(f"::warning::Could not delete the workload {other.workload}: {e}")
     minutes = (time.time() - began) // 60
-    log(f"✅ {clock()} Workload {workload} started in {WORKSPACES[index][0]} after {minutes:.0f} minutes")
+    log(
+        f"✅ {clock()} Workload {watch.workload} started in {WORKSPACES[index][0]} after {minutes:.0f} minutes"
+    )
     for _ in range(10):
         ssh = (watch.check().get("pods") or [{}])[0].get("sshCommand") or ""
         pod = Pod(m.group(1)) if (m := re.search(r"(\S+)@", ssh)) else None
@@ -286,30 +323,57 @@ def start():
             break
         time.sleep(15)
     else:
-        fail(f"Cannot reach workload {workload} over SSH")
-    archive = subprocess.Popen(
-        [
-            "tar",
-            "-C",
-            os.environ["GITHUB_WORKSPACE"],
-            "--exclude=./.git",
-            "--exclude=./build",
-            "-cf",
-            "-",
-            ".",
-        ],
-        stdout=subprocess.PIPE,
-    )
-    code, _, err = pod.run(
-        "mkdir -p /ci/src && touch /ci/env && tar -xf - -C /ci/src",
-        iter(lambda: archive.stdout.read(1 << 20), b""),
-    )
-    if archive.wait() or code:
-        fail(f"Could not hand the build to workload {workload}: {err.decode(errors='replace')[-500:]}")
-    log(f"📦 {clock()} Handed the build to workload {workload}")
-    with open(STATE, "w") as f:
-        json.dump({"workload": workload, "user": pod.user}, f)
-    return workload, pod
+        fail(f"Cannot reach workload {watch.workload} over SSH")
+    return watch, pod
+
+
+def hand_over(watch, pod):
+    """Copies $GITHUB_WORKSPACE into the pod in up to three attempts; returns (pod, failure reason or None)."""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(15)
+        sent, began = [0], time.time()
+        with subprocess.Popen(
+            [
+                "tar",
+                "-C",
+                os.environ["GITHUB_WORKSPACE"],
+                "--exclude=./.git",
+                "--exclude=./build",
+                "-cf",
+                "-",
+                ".",
+            ],
+            stdout=subprocess.PIPE,
+        ) as archive:
+            try:
+                code, _, err = pod.run(
+                    "rm -rf /ci/src && mkdir -p /ci/src && touch /ci/env && tar -xf - -C /ci/src",
+                    counted(archive.stdout, sent),
+                )
+                err = err.decode(errors="replace").strip()[-500:]
+                reason = f"exit code {code}: {err}" if err else f"exit code {code}, no stderr"
+                if code == 1 and not err:
+                    reason += " (how the SaFE gateway reports an interrupted exec stream)"
+            except (paramiko.SSHException, OSError, EOFError) as e:
+                pod.client, code, reason = None, None, type(e).__name__ + (f": {e}" if str(e) else "")
+        if code == 0 and archive.returncode == 0:
+            return pod, None
+        if code == 0:
+            reason = f"tar on the runner exited with {archive.returncode}"
+        reason += f", after sending {sent[0]} bytes in {time.time() - began:.0f} s"
+        log(
+            f"::warning::Attempt {attempt + 1} of 3 to hand the build to workload {watch.workload} failed: {reason}"
+        )
+        if (result := pod.try_run("df -h / /ci; ls -la /ci")) and result[0] != -1:
+            log(f"🔍 Disk and /ci on the pod:\n{(result[1] + result[2]).decode(errors='replace').rstrip()}")
+        ssh = (watch.check().get("pods") or [{}])[0].get("sshCommand") or ""
+        if (m := re.search(r"(\S+)@", ssh)) and m.group(1) != pod.user:
+            log(
+                f"↪️ {clock()} The GPU pod of workload {watch.workload} was replaced; handing the build to the new pod"
+            )
+            pod = Pod(m.group(1))
+    return pod, reason
 
 
 def main(args):
