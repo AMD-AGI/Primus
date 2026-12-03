@@ -57,6 +57,16 @@
 #   GPUS_PER_NODE=8 \
 #   bash ./runner/primus-cli direct -- train pretrain \
 #       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-bf16-synthetic.yaml
+# The two Inductor settings from the launch line above, carried by the recipe
+# itself rather than left to the caller's shell: a runner that invokes this
+# config directly -- Constellation's CI does -- otherwise compiles untuned and
+# reports numbers that do not match the ones measured here.
+# GPU_MAX_HW_QUEUES is deliberately absent: this recipe is slower with the 6 the
+# other examples set, so it keeps the launcher's default.
+env:
+  TORCHINDUCTOR_COORDINATE_DESCENT_TUNING: "1"
+  TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE: "1"
+
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
 exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell-sq256-bf16-synthetic}
