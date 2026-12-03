@@ -273,7 +273,7 @@ match the reference checkpoints.
      the init, the run's checkpoints, and the reference with
      `run_hylo_ild_eval.sh` against the same teacher, and summarize the logs.
      Each evaluation step scores two windows, so set `HYLO_EVAL_ITERS` to half the
-     test split's `windows` count (348 for the public test split).
+     test split's `windows` count (696 windows, so 348, for the public test split).
    - Weights: `compare_hylo_ild_to_reference.py` reports, per tensor group, the
      cosine and relative distance to the reference, and the cosine and norm ratio
      of the student's and the reference's updates from the init. Pass
@@ -360,8 +360,8 @@ newer image's kernels.
 
 The all-GDN test-split scores above (37.056, 37.061, and HyLo's 37.126) are held-out scores of
 the lockstep replays, computed with HyLo's code: the final checkpoints were converted to Hugging
-Face format and scored by HyLo's own model code, Enhanced-ILD against Llama-3.2-1B on 348 packed 2K
-test windows. The in-tree recipe for this score is `run_hylo_ild_eval.sh gdn` with
+Face format and scored by HyLo's own model code, Enhanced-ILD against Llama-3.2-1B on 696 packed 2K
+test windows (348 batches of two). The in-tree recipe for this score is `run_hylo_ild_eval.sh gdn` with
 `hylo_gdn_1B-ild-eval.yaml`; it does not reproduce this score yet.
 
 ## Stage 2 settings
