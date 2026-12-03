@@ -28,6 +28,9 @@ from tests.utils import skip_if_no_cuda
 
 skip_if_no_cuda()
 
+from primus.backends.megatron.core.extensions.primus_turbo_local_spec import (  # noqa: E402
+    InputDtypeRMSNorm,
+)
 from primus.backends.megatron.core.models.diffusion.wan.checkpoint_converter import (  # noqa: E402
     expected_mcore_keys,
 )
@@ -92,9 +95,11 @@ def test_qk_norm_uses_backend_native_kernel(transformer_impl):
     if transformer_impl == "transformer_engine":
         assert origin.startswith("transformer_engine"), origin
     else:
-        # InputDtypeRMSNorm lives in Primus but derives from torch.nn.RMSNorm.
+        # InputDtypeRMSNorm lives in Primus but derives from torch.nn.RMSNorm; plain
+        # torch.nn.RMSNorm would return fp32 under bf16 autocast.
         q_norm = model.decoder.layers[0].self_attention.q_layernorm
-        assert any(c.__module__.startswith("torch.") for c in type(q_norm).__mro__), origin
+        assert isinstance(q_norm, torch.nn.RMSNorm), origin
+        assert type(q_norm) is InputDtypeRMSNorm, origin
 
 
 def test_blocks_are_transformer_layers():
