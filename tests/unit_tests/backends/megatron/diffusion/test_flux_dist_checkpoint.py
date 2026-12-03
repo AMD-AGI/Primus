@@ -11,11 +11,18 @@ from pathlib import Path
 
 import pytest
 import torch
-from megatron.core.dist_checkpointing import load, save
 
-from primus.backends.megatron.core.models.diffusion.flux.config import FluxConfig
-from primus.backends.megatron.core.models.diffusion.flux.model import Flux
-from tests.utils import PrimusUT
+from tests.utils import skip_if_no_cuda
+
+skip_if_no_cuda()
+
+from megatron.core.dist_checkpointing import load, save  # noqa: E402
+
+from primus.backends.megatron.core.models.diffusion.flux.config import (  # noqa: E402
+    FluxConfig,
+)
+from primus.backends.megatron.core.models.diffusion.flux.model import Flux  # noqa: E402
+from tests.utils import PrimusUT  # noqa: E402
 
 
 def _tiny_flux_config() -> FluxConfig:
