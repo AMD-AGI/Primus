@@ -818,3 +818,27 @@ def _drop_turbo_env_cache():
     except ImportError:
         return
     envs.reset_cache("PRIMUS_TURBO_GEMM_BACKEND", "PRIMUS_TURBO_AUTO_TUNE")
+
+
+# ---------------------------------------------------------------------------
+# The preshuffle-off note: a warning, once, only for mxfp4 without preshuffle
+# ---------------------------------------------------------------------------
+
+
+def test_preshuffle_off_note_warns_once_only_for_mxfp4_without_preshuffle(monkeypatch):
+    from primus.backends.megatron.core.extensions import primus_turbo_mxfp4_local as mod
+    from primus.core.utils import module_utils
+
+    calls = []
+    monkeypatch.setattr(module_utils, "warning_rank_0", lambda msg, *a, **k: calls.append(msg))
+    monkeypatch.setattr(mod, "_PRESHUFFLE_OFF_LOGGED", False)
+
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), True)
+    mod._note_preshuffle_off(SimpleNamespace(fp4="e2m1"), False)
+    mod._note_preshuffle_off(SimpleNamespace(), False)
+    assert calls == []
+
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), False)
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), False)
+    assert len(calls) == 1
+    assert "preshuffle fast path is off" in calls[0]

@@ -86,7 +86,7 @@ _PRESHUFFLE_OFF_LOGGED = False
 
 
 def _note_preshuffle_off(config, preshuffle: bool) -> None:
-    """Log once (rank 0) when an MXFP4 layer runs without the AITER preshuffle fast path.
+    """Warn once (rank 0) when an MXFP4 layer runs without the AITER preshuffle fast path.
 
     The fast path is an optimisation of the AITER backend, not a requirement:
     with ``preshuffle=False`` the packers write canonical operands (row-major
@@ -98,9 +98,9 @@ def _note_preshuffle_off(config, preshuffle: bool) -> None:
     if getattr(config, "fp4", None) != "mxfp4" or preshuffle or _PRESHUFFLE_OFF_LOGGED:
         return
     _PRESHUFFLE_OFF_LOGGED = True
-    from primus.core.utils.module_utils import log_rank_0
+    from primus.core.utils.module_utils import warning_rank_0
 
-    log_rank_0(
+    warning_rank_0(
         "MXFP4 linears: the AITER preshuffle fast path is off (it needs "
         "PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER and no autotune); the FP4 GEMMs "
         "take canonical operands on the configured Primus-Turbo FP4 backend."
