@@ -46,7 +46,6 @@ import inspect
 import json
 import logging
 import os
-import socket
 import sys
 import textwrap
 from types import ModuleType, SimpleNamespace
@@ -1210,7 +1209,7 @@ def test_the_root_hook_layout_matches_the_installed_megatron_fsdp():
 # --------------------------------------------------------------------------- #
 # Real megatron-fsdp on two GPUs                                              #
 # --------------------------------------------------------------------------- #
-def _real_mfsdp_worker(rank, port, out_dir):
+def _real_mfsdp_worker(rank, out_dir):
     """One rank: train a toy model on Megatron-FSDP, and record how far its losses are from
     plain SGD on an unsharded copy that sees every rank's batches."""
     import torch.distributed as dist
@@ -1221,10 +1220,10 @@ def _real_mfsdp_worker(rank, port, out_dir):
     )
     from torch.distributed.device_mesh import init_device_mesh
 
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=2)
+    dist.init_process_group(
+        "nccl", store=dist.FileStore(os.path.join(out_dir, "store"), 2), rank=rank, world_size=2
+    )
     try:
         width, depth, batch, steps, lr = 32, 3, 4, 4, 0.5
 
@@ -1323,12 +1322,6 @@ def _real_mfsdp_worker(rank, port, out_dir):
         dist.destroy_process_group()
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 @requires_automodel
 @pytest.mark.skipif(importlib.util.find_spec("megatron_fsdp") is None, reason="needs megatron-fsdp")
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="needs two GPUs")
@@ -1338,7 +1331,7 @@ def test_two_ranks_train_like_an_unsharded_model(tmp_path):
     does not."""
     import torch.multiprocessing as mp
 
-    mp.spawn(_real_mfsdp_worker, args=(_free_port(), str(tmp_path)), nprocs=2, join=True)
+    mp.spawn(_real_mfsdp_worker, args=(str(tmp_path),), nprocs=2, join=True)
 
     for rank in range(2):
         result = json.loads((tmp_path / f"rank{rank}.json").read_text())

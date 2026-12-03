@@ -13,7 +13,6 @@ expert-parallel sizes, and the distributed optimizer must find ``weights`` to sa
 """
 
 import re
-import socket
 from types import SimpleNamespace
 
 import pytest
@@ -169,12 +168,6 @@ def test_torch_dist_moves_between_te_and_turbo(save_turbo, turbo_global_args, tm
         torch.testing.assert_close(state[key], tensor, rtol=0, atol=0, msg=key)
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def _model_and_optimizer(turbo, seed, expert_parallel):
     from megatron.core.distributed import (
         DistributedDataParallel,
@@ -226,7 +219,7 @@ def _plain_tensors(ckpt_dir):
     return {k: v for k, v in state.items() if isinstance(v, torch.Tensor)}
 
 
-def _reshard_worker(rank, port, save_turbo, tmp):
+def _reshard_worker(rank, save_turbo, tmp):
     """Save at EP 4 after one Adam step, load at EP 2 with the other expert implementation, save
     again, and compare the two checkpoints' plain tensors (weights, fp32 master weights, moments)."""
     import os
@@ -236,11 +229,12 @@ def _reshard_worker(rank, port, save_turbo, tmp):
     from megatron.core import parallel_state as ps
     from megatron.training.global_vars import set_args
 
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     for name in TE_ATTENTION_ENVS:
         os.environ.pop(name, None)
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=4)
+    dist.init_process_group(
+        "nccl", store=dist.FileStore(os.path.join(tmp, "store"), 4), rank=rank, world_size=4
+    )
     set_args(SimpleNamespace(**GLOBAL_ARGS))
     first, second = os.path.join(tmp, "ep4"), os.path.join(tmp, "ep2")
 
@@ -292,4 +286,4 @@ def test_optimizer_state_reshards_across_expert_parallel(save_turbo, tmp_path):
     # Both layouts need a chained (dense + expert) optimizer; at EP 1 on 2 GPUs Megatron builds one.
     if torch.cuda.device_count() < 4:
         pytest.skip("needs 4 GPUs")
-    mp.spawn(_reshard_worker, args=(_free_port(), save_turbo, str(tmp_path)), nprocs=4, join=True)
+    mp.spawn(_reshard_worker, args=(save_turbo, str(tmp_path)), nprocs=4, join=True)
