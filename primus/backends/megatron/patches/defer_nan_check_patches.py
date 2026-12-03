@@ -16,7 +16,8 @@ proxy (8 micro-batches), and the GPU idles while the CPU refills the queue after
 tensor only records the rejection flag on the device. The flags are read with one sync after
 ``forward_backward_func`` returns (all micro-batches, gradient reduction included) and before
 ``optimizer.step()``, and after ``evaluate_and_print_results``. A rejected result is then re-validated by the original method,
-which logs it and raises the same ``RuntimeError``, so a NaN / Inf still stops the job before the parameters
+which logs it and raises the same ``RuntimeError`` (or, if the tensor changed since, a ``RuntimeError`` from the
+recorded flag), so a NaN / Inf still stops the job before the parameters
 are updated; it is reported at the end of the step instead of at the micro-batch. Other modes, non-fatal
 checks and other rejection functions run as before.
 """
@@ -31,6 +32,7 @@ from primus.core.utils.module_utils import log_rank_0
 
 # flags held at most this long before a flush (evaluation loops without a train step)
 _MAX_PENDING = 4096
+_PATCHED_ATTR = "_primus_defer_nan_check_patched"
 
 
 def _enabled(ctx: PatchContext) -> bool:
@@ -47,7 +49,16 @@ def _enabled(ctx: PatchContext) -> bool:
 )
 def patch_defer_nan_check(ctx: PatchContext):
     import megatron.training.training as megatron_training
+    from megatron.core._rank_utils import safe_get_rank
     from megatron.core.rerun_state_machine import RerunMode, RerunStateMachine
+    from megatron.training import global_vars
+
+    if getattr(RerunStateMachine.validate_result, _PATCHED_ATTR, False):
+        return
+
+    def deferring():
+        # read per call: a later training run in the same process may have the option off
+        return bool(getattr(global_vars.get_args(), "defer_nan_check", False))
 
     orig_validate = RerunStateMachine.validate_result
     pending = []  # (flag, state machine, result, rejection_func, message)
@@ -62,6 +73,13 @@ def patch_defer_nan_check(ctx: PatchContext):
         for flag, machine, result, rejection_func, message in items:
             if bool(flag):
                 orig_validate(machine, result, rejection_func, message, fatal=True)
+                # the result may have changed since it was flagged (with pipeline parallelism the schedule
+                # frees the loss tensor), so the recorded flag decides
+                raise RuntimeError(
+                    f"Rank {safe_get_rank()}, device {torch.cuda.current_device()}, iteration "
+                    f"{machine.current_iteration + 1}: Unexpected result flagged by the deferred "
+                    f"{rejection_func.__name__} check (message='{message}')"
+                )
 
     @functools.wraps(orig_validate)
     def validate_result(
@@ -73,6 +91,7 @@ def patch_defer_nan_check(ctx: PatchContext):
             and rejection_func in (torch.isnan, torch.isinf)
             and isinstance(result, torch.Tensor)
             and result.is_cuda
+            and deferring()
         ):
             flag = rejection_func(result)
             flag = flag.reshape(()) if flag.numel() == 1 else flag.any()
@@ -100,6 +119,8 @@ def patch_defer_nan_check(ctx: PatchContext):
 
     @functools.wraps(orig_train_step)
     def train_step(*args, **kwargs):
+        if not deferring():
+            return orig_train_step(*args, **kwargs)
         if "forward_backward_func" in kwargs:
             kwargs["forward_backward_func"] = flushing(kwargs["forward_backward_func"])
         else:
@@ -107,6 +128,7 @@ def patch_defer_nan_check(ctx: PatchContext):
             args[fwd_bwd_index] = flushing(args[fwd_bwd_index])
         return orig_train_step(*args, **kwargs)
 
+    setattr(validate_result, _PATCHED_ATTR, True)
     RerunStateMachine.validate_result = validate_result
     megatron_training.train_step = train_step
     # not evaluate itself: the megatron.training.evaluate patch may replace it after this one
