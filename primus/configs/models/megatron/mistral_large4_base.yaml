@@ -32,6 +32,10 @@ mscale_all_dim: 0.0
 # rope through the fused LeRoPE kernel (angles from YaRN x exp(alpha) computed in the kernel; alpha is
 # a frozen buffer loaded from lerope.alpha, not trained); false: the eager path with a precomputed table
 fused_lerope: true
+# the DSA indexer's scores and top-k through the MI355X kernels (dsa_indexer_kernel) inside their
+# limits (bf16, batch 1, sequence past index_topk up to 8192, a multiple of 256); false: Megatron's
+# fused_qk_topk_naive everywhere
+dsa_indexer_kernel: true
 
 # DSA indexer (eager reference path)
 index_norm_eps: 1.0e-06

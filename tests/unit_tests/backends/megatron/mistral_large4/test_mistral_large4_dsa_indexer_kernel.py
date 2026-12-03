@@ -1,0 +1,419 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""DSA indexer kernels (``dsa_indexer_kernel``).
+
+On CPU: the limits, the indexer's dispatch and fallbacks, the shipped files against their checksums and generators.
+On MI355X: the code objects rebuilt from the committed text, and the selection against Megatron's
+``fused_qk_topk_naive`` by the tie rule: where the two selections differ, every key in one and not the other must
+score within 1e-3 x the row's scale of the row's 2048th fp32 score (the scale: the larger of that score's magnitude
+and the row's median magnitude); rows with at most 2048 causal keys must select exactly the naive set."""
+
+import dataclasses
+import hashlib
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    fused_qk_topk_naive,
+)
+
+import primus.backends.megatron.core.transformer.mistral_large4.attention as attention
+import primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel as dsa
+from primus.core.utils.gpu_arch import is_gfx950
+
+from .test_mistral_large4 import build_config
+
+KDIR = Path(dsa.__file__).parent
+TOPK, H, D = 2048, 32, 128
+
+requires_gfx950 = pytest.mark.skipif(
+    not (getattr(torch.version, "hip", None) and is_gfx950()), reason="the kernels are gfx950 code objects"
+)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_state(monkeypatch):
+    """Each test starts with no device marked failed and no length marked out of room."""
+    monkeypatch.setattr(dsa, "_FAILED", set())
+    monkeypatch.setattr(dsa, "_NO_ROOM", set())
+
+
+def _inputs(s, device, seed=0, b=1):
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    q = torch.randn(s, b, H, D, generator=g).to(device=device, dtype=torch.bfloat16)
+    k = torch.randn(s, b, D, generator=g).to(device=device, dtype=torch.bfloat16)
+    w = (torch.randn(s, b, H, generator=g) * (H**-0.5) * (D**-0.5)).to(device=device)
+    return q, k, w
+
+
+# ---- CPU ----------------------------------------------------------------------------------------------------------
+
+
+def test_the_limits(monkeypatch):
+    monkeypatch.setattr(dsa, "dsa_indexer_kernel_available", lambda x: True)
+    q, k, w = _inputs(2304, "cpu")
+    assert dsa.in_regime(q, k, w, TOPK)
+    assert not dsa.in_regime(q, k, w, 1024)  # top-k
+    assert not dsa.in_regime(q, k, w, None) and not dsa.in_regime(
+        q, k, w, 2048.0
+    )  # not an int: outside, no raise
+    assert not dsa.in_regime(q.float(), k, w, TOPK)  # dtype
+    assert not dsa.in_regime(q, k, w.bfloat16(), TOPK)
+    for s in (2048, 2300, 8448):  # at most index_topk (dense), not a multiple of 256, past 8192
+        q, k, w = _inputs(s, "cpu")
+        assert not dsa.in_regime(q, k, w, TOPK), s
+    q, k, w = _inputs(2304, "cpu", b=2)
+    assert not dsa.in_regime(q, k, w, TOPK)  # micro-batch
+    q, k, w = _inputs(2304, "cpu")
+    for args in (
+        (q[..., :64], k, w),  # head dim
+        (q[:, :, :16], k, w[..., :16]),  # 16 index heads
+        (q, k.float(), w),  # key dtype
+        (q, k[:2048], w),  # key length
+        (q, k, w[..., :16]),  # head weights' shape
+        (q[0], k, w),  # dimensions
+    ):
+        assert not dsa.in_regime(*args, TOPK)
+    monkeypatch.undo()
+    q, k, w = _inputs(2304, "cpu")
+    assert not dsa.dsa_indexer_kernel_available(q) and dsa.dsa_indexer_topk(q, k, w, TOPK) is None
+
+
+def _indexer(kernel_on):
+    cfg = build_config()
+    cfg.dsa_indexer_kernel = kernel_on
+    return attention.MistralLarge4Indexer(cfg)
+
+
+@pytest.mark.parametrize("kernel_on", [False, True])
+def test_the_indexer_dispatches_and_falls_back_to_the_naive_path(monkeypatch, kernel_on):
+    seen = []
+
+    def fake(q, k, w, topk):
+        seen.append((tuple(q.shape), q.dtype, k.dtype, w.dtype, topk))
+        return None  # outside the limits: the naive path runs
+
+    monkeypatch.setattr(attention, "dsa_indexer_topk", fake)
+    ix = _indexer(kernel_on)
+    s = 12
+    x = torch.randn(s, 1, ix.config.hidden_size)
+    pos = torch.arange(s)
+    freqs = None
+    ix.use_rope = False
+    got = ix(x, pos, freqs)
+    assert len(seen) == int(kernel_on)
+    if kernel_on:  # q and k as the indexer computed them (no cast), the fp32 head weights, the top-k
+        assert seen[0] == ((s, 1, ix.n_heads, ix.head_dim), x.dtype, x.dtype, torch.float32, ix.topk)
+    monkeypatch.setattr(attention, "dsa_indexer_topk", lambda *a: torch.full((1, s, ix.topk), 7))
+    other = ix(x, pos, freqs)
+    if kernel_on:
+        assert (other == 7).all()  # the kernel's result is the indexer's
+    else:
+        assert torch.equal(other, got)  # switch off: never asked
+
+
+def test_the_switch_reads_strictly():
+    cfg = build_config()
+    assert dataclasses.replace(cfg, dsa_indexer_kernel="off").dsa_indexer_kernel is False
+    assert dataclasses.replace(cfg, dsa_indexer_kernel="true").dsa_indexer_kernel is True
+    assert build_config().dsa_indexer_kernel is False  # off without the preset
+
+
+def test_an_oom_length_and_a_failed_device_fall_back_once(monkeypatch, caplog):
+    monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    calls = []
+
+    def oom(s, device):
+        calls.append(s)
+        raise torch.cuda.OutOfMemoryError("no room")
+
+    monkeypatch.setattr(dsa, "_arm", oom)
+    q, k, w = _inputs(2304, "cpu")
+    with caplog.at_level("WARNING"):
+        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None and dsa.dsa_indexer_topk(q, k, w, TOPK) is None
+    assert calls == [2304] and dsa._NO_ROOM == {(2304, None)} and not dsa._FAILED  # that length only, once
+
+    def broken(s, device):
+        calls.append(s)
+        raise OSError("no code object")
+
+    monkeypatch.setattr(dsa, "_arm", broken)
+    q, k, w = _inputs(2560, "cpu")
+    with caplog.at_level("WARNING"):
+        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None and dsa.dsa_indexer_topk(q, k, w, TOPK) is None
+    assert calls == [2304, 2560] and dsa._FAILED == {
+        None
+    }  # tried once, then the device stays on the naive path
+    msgs = [r.getMessage() for r in caplog.records]
+    assert sum("no room" in m for m in msgs) == 1 and sum("not loaded" in m for m in msgs) == 1
+
+
+def test_a_refused_call_or_a_per_call_oom_does_not_disable_the_kernels(monkeypatch):
+    monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    q, k, w = _inputs(2304, "cpu")
+    for err in (ValueError("inputs"), torch.cuda.OutOfMemoryError("output")):
+
+        def refuse(*a, err=err):
+            raise err
+
+        monkeypatch.setattr(dsa, "_arm", lambda s, d: refuse)
+        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None
+    assert not dsa._FAILED and not dsa._NO_ROOM
+    monkeypatch.setattr(dsa, "_arm", lambda s, d: lambda *a: torch.zeros(1, 2304, TOPK, dtype=torch.int32))
+    assert dsa.dsa_indexer_topk(q, k, w, TOPK).dtype == torch.int64  # the next call runs the kernels
+
+
+def test_the_shipped_files_match_their_checksums():
+    for line in (KDIR / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split()
+        assert hashlib.sha256((KDIR / name).read_bytes()).hexdigest() == digest, name
+
+
+@pytest.mark.parametrize("stem", ["k1v0", "k1c2_select"])
+def test_the_generators_emit_the_committed_text(stem):
+    out = subprocess.run(
+        [sys.executable, str(KDIR / f"gen_{stem}.py")], capture_output=True, text=True, check=True
+    )
+    assert out.stdout == (KDIR / f"{stem}.s").read_text()
+
+
+# ---- MI355X -------------------------------------------------------------------------------------------------------
+
+LLVM = Path(os.environ.get("ROCM_PATH", "/opt/rocm")) / "llvm" / "bin"
+
+
+@requires_gfx950
+@pytest.mark.skipif(not (LLVM / "clang").exists(), reason="no ROCm LLVM to assemble with")
+@pytest.mark.parametrize("stem", ["k1v0", "k1c2_select"])
+def test_the_code_objects_rebuild_from_the_committed_text(tmp_path, stem):
+    o, co = tmp_path / f"{stem}.o", tmp_path / f"{stem}.co"
+    subprocess.run(
+        [
+            str(LLVM / "clang"),
+            "-x",
+            "assembler",
+            "-target",
+            "amdgcn-amd-amdhsa",
+            "-mcpu=gfx950",
+            "-c",
+            str(KDIR / f"{stem}.s"),
+            "-o",
+            str(o),
+        ],
+        check=True,
+    )
+    subprocess.run([str(LLVM / "ld.lld"), "-shared", str(o), "-o", str(co)], check=True)
+    built, shipped = _sections(co.read_bytes()), _sections((KDIR / f"{stem}.co").read_bytes())
+    # every section equal but the toolchain's own identification (.comment: the LLVM version string)
+    assert set(built) == set(shipped)
+    assert [n for n in built if n != ".comment" and built[n] != shipped[n]] == []
+
+
+def _sections(elf):
+    """{name: bytes} of an ELF64 little-endian object's sections (SHT_NOBITS ones empty)."""
+    (shoff,) = struct.unpack_from("<Q", elf, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 0x3A)
+    heads = [struct.unpack_from("<IIQQQQ", elf, shoff + i * shentsize) for i in range(shnum)]
+    names_off = heads[shstrndx][4]
+    out = {}
+    for name, kind, _flags, _addr, off, size in heads:
+        end = elf.index(b"\0", names_off + name)
+        out[elf[names_off + name : end].decode()] = b"" if kind == 8 else elf[off : off + size]
+    return out
+
+
+def _outside_the_tie_rule(q, k, w, base, cand):
+    """Rows whose selections differ by a key that does not score within 1e-3 x the row's scale of its 2048th score."""
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        _compute_index_scores,
+    )
+
+    s = q.size(0)
+    scores = _compute_index_scores(q.float(), w, k.float()) + torch.full(
+        (s, s), float("-inf"), device=q.device
+    ).triu_(1)
+    norm = lambda t: t.long().clamp(min=-1).sort(-1).values  # noqa: E731
+    differ = (norm(base) != norm(cand)).any(-1)[0].nonzero().flatten().tolist()
+    outside = []
+    for i in differ:
+        if i + 1 <= TOPK:
+            outside.append(i)
+            continue
+        row = scores[0, i, : i + 1]
+        kth = torch.topk(row, TOPK).values[-1].item()
+        scale = max(abs(kth), row.abs().median().item())
+        swapped = set(base[0, i].tolist()) ^ set(cand[0, i].tolist())
+        if any(abs(row[j].item() - kth) > 1e-3 * scale for j in swapped):
+            outside.append(i)
+    return differ, outside
+
+
+@requires_gfx950
+@pytest.mark.parametrize("s", [2304, 4096])
+def test_the_selection_is_the_naive_paths_up_to_ties(s):
+    q, k, w = _inputs(s, "cuda", seed=s)
+    got = dsa.dsa_indexer_topk(q, k, w, TOPK)
+    assert got is not None and got.dtype == torch.int64 and tuple(got.shape) == (1, s, TOPK)
+    with torch.no_grad():
+        _, want = fused_qk_topk_naive(
+            q.float(), k.float(), w, TOPK, mask=torch.full((s, s), float("-inf"), device="cuda").triu_(1)
+        )
+    differ, outside = _outside_the_tie_rule(q, k, w, want, got)
+    assert not outside, f"{len(outside)} rows outside the tie rule (of {len(differ)} that differ)"
+    _rows_are_selections(got, s)
+
+
+def _rows_are_selections(got, s):
+    """Every row with at least 2048 causal keys holds 2048 distinct keys from its causal past."""
+    full = got[0, TOPK - 1 :]
+    rows = torch.arange(TOPK - 1, s, device=got.device)[:, None]
+    srt = full.sort(-1).values
+    assert bool(((full >= 0) & (full <= rows)).all())
+    assert not bool((srt[:, 1:] == srt[:, :-1]).any())
+
+
+@requires_gfx950
+def test_a_shorter_length_runs_correctly_on_the_longer_workspace():
+    kernel = dsa._kernel
+    q, k, w = _inputs(4096, "cuda", seed=1)
+    assert dsa.dsa_indexer_topk(q, k, w, TOPK) is not None
+    q, k, w = _inputs(2304, "cuda", seed=2)  # now on the 4096 buffer, at pitch 2304
+    got = dsa.dsa_indexer_topk(q, k, w, TOPK)
+    assert len(kernel._HELD) == 1 and kernel._HELD[torch.cuda.current_device()].numel() >= 4096 * 4096
+    with torch.no_grad():
+        _, want = fused_qk_topk_naive(
+            q.float(),
+            k.float(),
+            w,
+            TOPK,
+            mask=torch.full((2304, 2304), float("-inf"), device="cuda").triu_(1),
+        )
+    differ, outside = _outside_the_tie_rule(q, k, w, want, got)
+    assert not outside, f"{len(outside)} rows outside the tie rule (of {len(differ)} that differ)"
+    _rows_are_selections(got, 2304)
+
+
+@requires_gfx950
+def test_under_graph_capture_the_naive_path_runs(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(dsa, "_arm", lambda *a: pytest.fail("built under capture"))
+    q, k, w = _inputs(2304, "cuda", seed=3)
+    assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None
+
+
+@requires_gfx950
+def test_a_longer_length_that_does_not_fit_keeps_the_shorter_ones_running(monkeypatch):
+    kernel = dsa._kernel
+    q, k, w = _inputs(2304, "cuda", seed=4)
+    first = dsa.dsa_indexer_topk(q, k, w, TOPK)
+    assert first is not None
+    dev = torch.cuda.current_device()
+    held = tuple(kernel._HELD[dev].shape)
+    real = kernel._empty
+
+    def no_room_past(shape, d):
+        if shape[1] > held[1]:
+            raise torch.cuda.OutOfMemoryError("no room")
+        return real(shape, d)
+
+    monkeypatch.setattr(kernel, "_empty", no_room_past)
+    if held[1] < 8192:
+        q8, k8, w8 = _inputs(8192, "cuda", seed=5)
+        assert dsa.dsa_indexer_topk(q8, k8, w8, TOPK) is None and (8192, dev) in dsa._NO_ROOM
+    assert tuple(kernel._HELD[dev].shape) == held  # the shorter buffer is back
+    again = dsa.dsa_indexer_topk(q, k, w, TOPK)  # and the shorter length still runs, with the same selection
+    assert again is not None and not _outside_the_tie_rule(q, k, w, first, again)[1]
+
+
+@requires_gfx950
+def test_when_not_even_the_shorter_buffer_comes_back_the_shorter_length_rebuilds(monkeypatch):
+    kernel = dsa._kernel
+    dev = torch.cuda.current_device()
+    real = kernel._empty
+    # a process that has built only 2304: its buffer and its one cached length (no longer one to run past the buffer)
+    monkeypatch.setattr(dsa, "_ARMS", {})
+    monkeypatch.setattr(kernel, "_HELD", {dev: real((1, 2304, 2304), torch.device("cuda", dev))})
+    q, k, w = _inputs(2304, "cuda", seed=6)
+    assert dsa.dsa_indexer_topk(q, k, w, TOPK) is not None and list(dsa._ARMS) == [(2304, dev)]
+
+    def no_room(shape, d):
+        raise torch.cuda.OutOfMemoryError("no room")
+
+    monkeypatch.setattr(kernel, "_empty", no_room)
+    q8, k8, w8 = _inputs(4096, "cuda", seed=7)
+    assert dsa.dsa_indexer_topk(q8, k8, w8, TOPK) is None
+    assert dev not in kernel._HELD and not [
+        key for key in dsa._ARMS if key[1] == dev
+    ]  # nothing left to launch on
+    monkeypatch.setattr(kernel, "_empty", real)
+    assert dsa.dsa_indexer_topk(q, k, w, TOPK) is not None  # the shorter length builds again
+
+
+@requires_gfx950
+def test_a_call_on_another_stream_is_ordered_after_the_last_use():
+    q, k, w = _inputs(4096, "cuda", seed=8)
+    first = dsa.dsa_indexer_topk(q, k, w, TOPK)
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        again = dsa.dsa_indexer_topk(q, k, w, TOPK)
+    torch.cuda.current_stream().wait_stream(side)
+    assert again is not None and not _outside_the_tie_rule(q, k, w, first, again)[1]
+    assert dsa._kernel._LAST_STREAM[torch.cuda.current_device()] == side
+
+
+@requires_gfx950
+def test_the_indexer_runs_the_kernels_end_to_end(monkeypatch):
+    """The model's indexer at the release's indexer shape (32 heads of 128, top-k 2048), bf16 on MI355X: with the
+    switch on its top-k comes from the kernels and equals the switch-off top-k except at ties."""
+    cfg = dataclasses.replace(
+        build_config(), index_n_heads=H, index_head_dim=D, index_topk=TOPK, params_dtype=torch.bfloat16
+    )
+    ix = attention.MistralLarge4Indexer(cfg).cuda().to(torch.bfloat16)
+    ix.use_rope = False
+    calls = []
+    real = attention.dsa_indexer_topk
+
+    def spy(*a):
+        out = real(*a)
+        calls.append(out is not None)
+        return out
+
+    monkeypatch.setattr(attention, "dsa_indexer_topk", spy)
+    s = 2304
+    x = torch.randn(s, 1, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    pos = torch.arange(s, device="cuda")
+    ix.config.dsa_indexer_kernel = True
+    got = ix(x, pos, None)
+    ix.config.dsa_indexer_kernel = False
+    want = ix(x, pos, None)
+    assert calls == [True]  # the kernels ran, once
+    causal = lambda t, i: {j for j in t[0, i].tolist() if 0 <= j <= i}  # noqa: E731
+    assert all(
+        causal(got, i) == set(range(i + 1)) for i in range(0, TOPK - 1, 97)
+    )  # short rows: every causal key
+    _rows_are_selections(got, s)
+    same = (got.sort(-1).values == want.sort(-1).values).all(-1).float().mean().item()
+    assert same > 0.99  # rows differ only at ties
+
+
+@requires_gfx950
+def test_a_built_length_never_launches_past_a_missing_or_shorter_workspace(monkeypatch):
+    kernel = dsa._kernel
+    dev = torch.cuda.current_device()
+    f = kernel.build(4096, 1, torch.device("cuda", dev))
+    q, k, w = _inputs(4096, "cuda", seed=9)
+    for held in ({}, {dev: kernel._empty((1, 2304, 2304), torch.device("cuda", dev))}):
+        monkeypatch.setattr(kernel, "_HELD", held)
+        with pytest.raises(RuntimeError, match="no workspace"):
+            f(q, k, w)
