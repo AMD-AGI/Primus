@@ -35,7 +35,6 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import gemm_fp4_impl
 from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import gemm_fp8_impl
 
 from .primus_turbo_float8_local import _quantize_fp8_tw
-from .turbo_backend_choice import pinned_backend
 
 # The AITER MXFP4 preshuffle fast path used to be implemented here as a
 # monkey patch on GEMMFP4AITERBackend.execute. It now lives in Primus-Turbo
@@ -68,15 +67,12 @@ def _enable_preshuffle() -> bool:
     preshuffled inputs). Reproduces the removed Primus-Turbo enable_preshuffle()
     (pre Primus-Turbo PR #383) so MXFP4LinearFunction can keep passing a bool
     into its custom ops.
-
-    get_gemm_backend() returns a BackendChoice since AMD-AGI/Primus-Turbo#447 (a
-    bare BackendType before it); pinned_backend() reads either, so
-    PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER is honoured on both. A per-op
-    FP4:AUTOTUNE request pins no backend and leaves the fast path off.
     """
+    # Newer Primus-Turbo returns a BackendChoice(backend, auto_tune) here
+    # rather than a bare BackendType.
     choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
     return (
-        pinned_backend(choice) == BackendType.AITER
+        getattr(choice, "backend", choice) == BackendType.AITER
         and not getattr(choice, "auto_tune", False)
         and not GlobalBackendManager.auto_tune_enabled()
     )

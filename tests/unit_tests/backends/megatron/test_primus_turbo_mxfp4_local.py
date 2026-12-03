@@ -854,6 +854,46 @@ def _drop_turbo_env_cache():
 
 
 # ---------------------------------------------------------------------------
+# _enable_preshuffle() against the installed Primus-Turbo's own env parsing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="importing primus_turbo needs a GPU")
+@pytest.mark.parametrize(
+    "env, auto_tune, expected",
+    [
+        ("FP4:AITER", None, True),
+        ("aiter", None, True),
+        ("FP4:AITER", "1", False),
+        ("FP4:HIPBLASLT", None, False),
+        ("FP4:AUTOTUNE", None, False),
+        (None, None, False),
+    ],
+)
+def test_enable_preshuffle_reads_env(monkeypatch, env, auto_tune, expected):
+    """The AITER pin (and only it, with autotune off) turns the preshuffle fast path on."""
+    from primus_turbo.pytorch.core.backend import GlobalBackendManager
+
+    from primus.backends.megatron.core.extensions.primus_turbo_mxfp4_local import (
+        _enable_preshuffle,
+    )
+
+    monkeypatch.setattr(GlobalBackendManager, "_gemm_backend", None)
+    monkeypatch.setattr(GlobalBackendManager, "_auto_tune", None)
+    for key, value in (("PRIMUS_TURBO_GEMM_BACKEND", env), ("PRIMUS_TURBO_AUTO_TUNE", auto_tune)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    _drop_turbo_env_cache()
+    try:
+        assert _enable_preshuffle() is expected
+    finally:
+        monkeypatch.undo()
+        _drop_turbo_env_cache()
+
+
+# ---------------------------------------------------------------------------
 # The preshuffle-off note: a warning, once, only for mxfp4 without preshuffle
 # ---------------------------------------------------------------------------
 

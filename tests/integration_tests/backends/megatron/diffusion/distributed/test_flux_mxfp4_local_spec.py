@@ -50,8 +50,7 @@ class TestFluxMXFP4LocalSpec(PrimusUT):
         the in-code pin is authoritative.
 
         Pins through ``set_gemm_backend()`` so the table holds whatever this
-        Turbo's dispatcher reads (a ``BackendChoice`` since
-        AMD-AGI/Primus-Turbo#447); other precisions stay unpinned, so the hybrid (FP4 fwd / FP8
+        Turbo's dispatcher reads; other precisions stay unpinned, so the hybrid (FP4 fwd / FP8
         bwd) test's FP8 lookup falls back to the default backend.
         """
         import os
