@@ -92,6 +92,14 @@ use_turbo_deepep: false
 turbo_deepep_num_cu: 32
 turbo_deepep_use_comm_stream: false
 
+# ===== SDMA EP (gfx1250) =====
+# MoE dispatch / combine over the SDMA copy engines (Primus-Turbo SdmaEpTokenDispatcher): sync-free,
+# no permute; EP only (TP 1), bf16, pipeline parallel size 1. Exclusive with use_turbo_deepep.
+use_turbo_sdma_ep: false
+turbo_sdma_ep_num_queues: 16
+# rows of one receive region per rank; 0: the worst case (EP * tokens * min(topk, local experts))
+turbo_sdma_ep_recv_rows: 0
+
 # ===== Sync-Free MoE =====
 turbo_sync_free_moe_stage: 0
 

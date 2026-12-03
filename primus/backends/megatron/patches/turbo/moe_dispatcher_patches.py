@@ -75,3 +75,46 @@ def patch_moe_dispatcher(ctx: PatchContext):
         f"megatron.core.transformer.moe.moe_layer.MoEFlexTokenDispatcher "
         f"-> {PrimusTurboDeepEPTokenDispatcher.__name__}"
     )
+
+
+def _is_turbo_sdma_ep_can_patch(ctx: PatchContext) -> bool:
+    """Whether the PrimusTurbo SDMA EP dispatcher is enabled (use_turbo_sdma_ep)."""
+    args = get_args(ctx)
+    return bool(getattr(args, "use_turbo_sdma_ep", False)) and is_primus_turbo_can_patch(ctx)
+
+
+@register_patch(
+    "megatron.turbo.moe_sdma_ep_dispatcher",
+    backend="megatron",
+    phase="before_train",
+    description="Replace MoE token dispatcher with the PrimusTurbo SDMA EP implementation",
+    condition=_is_turbo_sdma_ep_can_patch,
+)
+def patch_moe_sdma_ep_dispatcher(ctx: PatchContext):
+    """
+    Route MoE tokens over the SDMA copy engines: MoEFlexTokenDispatcher becomes
+    PrimusTurboSdmaEpTokenDispatcher, with the flex dispatcher type as for DeepEP.
+    """
+    from megatron.core.transformer.moe import moe_layer, token_dispatcher
+
+    from primus.backends.megatron.core.extensions.primus_turbo import (
+        PrimusTurboSdmaEpTokenDispatcher,
+    )
+
+    args = get_args(ctx)
+    assert not getattr(
+        args, "use_turbo_deepep", False
+    ), "use_turbo_sdma_ep and use_turbo_deepep are exclusive"
+    assert not getattr(
+        args, "use_turbo_mega_moe", False
+    ), "use_turbo_sdma_ep replaces the token dispatcher; turn use_turbo_mega_moe off"
+
+    log_rank_0("[Patch:megatron.turbo.moe_sdma_ep_dispatcher] Patching MoE token dispatcher...")
+    args.moe_enable_deepep = True
+    args.moe_token_dispatcher_type = "flex"
+    token_dispatcher.MoEFlexTokenDispatcher = PrimusTurboSdmaEpTokenDispatcher
+    moe_layer.MoEFlexTokenDispatcher = PrimusTurboSdmaEpTokenDispatcher
+    log_rank_0(
+        "[Patch:megatron.turbo.moe_sdma_ep_dispatcher]   Set moe_token_dispatcher_type='flex'; "
+        f"MoEFlexTokenDispatcher -> {PrimusTurboSdmaEpTokenDispatcher.__name__}"
+    )
