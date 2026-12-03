@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from tests.utils import skip_if_no_cuda
 
@@ -257,12 +258,11 @@ class TestFluxCfgEmptyEncodingsResident:
         moved = trainer.empty_t5_encodings.to(device="cuda", dtype=torch.bfloat16, non_blocking=True)
         assert moved is trainer.empty_t5_encodings
 
+    @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a second GPU for LOCAL_RANK=1")
     def test_device_comes_from_local_rank_not_the_current_device(self, monkeypatch, tmp_path):
         """Before Megatron's initialize, the current device is cuda:0 on every local rank."""
-        import torch
-
         self._write_encodings(tmp_path / "empty_encodings")
-        monkeypatch.setenv("LOCAL_RANK", "0")
+        monkeypatch.setenv("LOCAL_RANK", "1")
 
         def current_device():
             raise AssertionError("current_device() must not be consulted when LOCAL_RANK is set")
@@ -274,7 +274,7 @@ class TestFluxCfgEmptyEncodingsResident:
             tensor_model_parallel_size=1,
         )
         trainer = _build_flux_trainer(monkeypatch, backend_args)
-        assert trainer.empty_t5_encodings.device == torch.device("cuda", 0)
+        assert trainer.empty_t5_encodings.device == torch.device("cuda", 1)
 
     def test_without_local_rank_the_current_device_is_used(self, monkeypatch, tmp_path):
         import torch
