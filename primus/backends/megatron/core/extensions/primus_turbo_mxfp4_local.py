@@ -91,8 +91,9 @@ def _note_preshuffle_off(config, preshuffle: bool) -> None:
     The fast path is an optimisation of the AITER backend, not a requirement:
     with ``preshuffle=False`` the packers write canonical operands (row-major
     codes, ``[rows, K/32]`` E8M0 scales) that every FP4 GEMM backend reads.
-    Only an AITER pin turns preshuffling on (``_enable_preshuffle``), so a
-    preshuffled operand never reaches another backend. Only for ``config.fp4 == "mxfp4"``.
+    Only an AITER pin turns preshuffling on (``_enable_preshuffle``), so, for
+    the dispatcher state at construction (the flag is cached in ``__init__``; see the
+    header comment), a preshuffled operand does not reach another backend. Only for ``config.fp4 == "mxfp4"``.
     """
     global _PRESHUFFLE_OFF_LOGGED
     if getattr(config, "fp4", None) != "mxfp4" or preshuffle or _PRESHUFFLE_OFF_LOGGED:

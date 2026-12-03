@@ -116,6 +116,8 @@ When **all** of the following are true, MXFP4 GEMMs take the preshuffled fast pa
 - `PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER` (or `AITER`) is set.
 - `PRIMUS_TURBO_AUTO_TUNE` is unset or `0`.
 
+Without these conditions the MXFP4 layers still build and train on the configured FP4 backend with canonical (non-preshuffled) operands; rank 0 logs once that the AITER preshuffle fast path is off.
+
 The `_enable_preshuffle()` helper in `primus/backends/megatron/core/extensions/primus_turbo_mxfp4_local.py` returns `True` under these conditions (FP4 backend pinned to AITER and auto-tune off), and the call becomes `aiter.gemm_a4w4(..., bpreshuffle=True)`. This helper reproduces the upstream `enable_preshuffle()` that Primus-Turbo removed in PR #383 ("refactor preshuffle ..."), which moved per-call preshuffle control onto `Float4QuantConfig.use_preshuffle`; Primus keeps the runtime probe locally because `MXFP4LinearFunction` passes a plain `bool` into its custom ops.
 
 > **Do not combine `PRIMUS_TURBO_AUTO_TUNE=1` with a tuned CSV.** Auto-tune disables the preshuffle fast path, so each call pays the shuffle cost while AITER still picks the same kernel internally. For production runs, leave `PRIMUS_TURBO_AUTO_TUNE` unset.
