@@ -94,9 +94,11 @@ class TestImplOptions:
         assert fp8_linear.resolve_dgrad_layout(traceable=False) == "nn"
         assert fp8_linear.resolve_delayed_gradient_scale(traceable=False, delayed_scaling=False) is False
 
-    def test_traceable_needs_tensorwise(self, set_option):
+    def test_traceable_needs_tensorwise_or_mx_blockwise(self, set_option):
         set_option("primus_turbo.fp8_linear_impl", "traceable")
         assert fp8_linear.resolve_impl(self.TENSORWISE) == "traceable"
+        mx_blockwise = SimpleNamespace(granularity=SimpleNamespace(name="MX_BLOCKWISE"))
+        assert fp8_linear.resolve_impl(mx_blockwise) == "traceable"
         with pytest.raises(ValueError, match="tensorwise"):
             fp8_linear.resolve_impl(self.ROWWISE)
 
