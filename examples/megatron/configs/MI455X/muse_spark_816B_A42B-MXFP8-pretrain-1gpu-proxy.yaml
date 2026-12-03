@@ -1,19 +1,14 @@
 # Muse-Spark-Open-816B-A42B MXFP8 pretraining proxy on ONE MI455X (gfx1250): the precision
 # sibling of muse_spark_816B_A42B-BF16-pretrain-1gpu-proxy.yaml (same shape and MI455X
-# settings; see its header), with MXFP8 (E4M3 data, one E8M0 scale per 32 elements) on the
-# linear GEMMs:
-#   - the dense linears through Transformer Engine;
-#   - the expert grouped GEMMs through Primus-Turbo's MX-blockwise FP8 grouped GEMM. FlyDSL's
-#     FP8 grouped GEMMs are gfx950-only, so these take Turbo's default backend on gfx1250.
-# Master weights, attention, norms and the LM head stay BF16.
+# settings; see its header), with MXFP8 (E4M3 data, one E8M0 scale per 32 elements) in the
+# expert grouped GEMMs, which run on Primus-Turbo's MXFP8 grouped GEMM. Transformer Engine's
+# autocast is off for MXFP8 on gfx1250, so the dense linears run BF16, like the master weights,
+# attention, norms and the LM head.
 #
-# DO NOT RUN on gfx1250 for now. Until mi455x_v7 (#1568) this config was refused at startup. It
-# no longer is: an MXFP8 run on gfx1250 goes through when Primus-Turbo quantizes, with Transformer
-# Engine's autocast off (so the dense linears above run BF16) and the expert grouped GEMMs on
-# Primus-Turbo's MXFP8 grouped GEMM. The one end-to-end run at this expert shape (hidden 8192,
-# latent 4096, 64 experts per GPU) hung the GPU in the first training step, about a second after
-# the grouped GEMM's first launch (AMD-AGI/Primus-Turbo#668, Known issues). The cause is not
-# established and the run has not been repeated.
+# DO NOT RUN on gfx1250. The start-up check lets this config through, but the one end-to-end
+# run at this expert shape (hidden 8192, latent 4096, 64 experts per GPU) hung the GPU in the
+# first training step, about a second after the grouped GEMM's first launch
+# (AMD-AGI/Primus-Turbo#668, Known issues). The cause is not established.
 #
 # Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
