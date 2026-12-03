@@ -61,7 +61,7 @@ def test_loss_summary_reports_ten_step_windows_and_writes_a_csv(tmp_path, capsys
     assert (tmp_path / "loss.csv").read_text().splitlines()[1].startswith("1,99.0,59.0,40.0")
 
 
-@pytest.mark.parametrize("kind", ["m2", "mla"])
+@pytest.mark.parametrize("kind", ["m2", "mla", "gdn"])
 def test_eval_config_scores_fixed_weights_against_the_training_teacher(kind, monkeypatch):
     monkeypatch.setattr(file_utils, "create_path_if_not_exists", lambda *args, **kwargs: None)
     monkeypatch.delenv("HYLO_EVAL_ITERS", raising=False)
@@ -73,4 +73,40 @@ def test_eval_config_scores_fixed_weights_against_the_training_teacher(kind, mon
         assert getattr(evaluation, name) == getattr(training, name), name
     assert (evaluation.lr, evaluation.min_lr, evaluation.weight_decay) == (0.0, 0.0, 0.0)
     assert (evaluation.micro_batch_size, evaluation.global_batch_size, evaluation.train_iters) == (2, 2, 348)
+    assert evaluation.save is None and evaluation.disable_last_saving is True
+
+
+def test_eval_summary_reads_the_stage2_kl(tmp_path):
+    summary = _load("summarize_hylo_ild_eval")
+    log = tmp_path / "kl.log"
+    log.write_text(
+        "".join(
+            f"[2026-01-01 00:00:00] iteration {i:8d}/{2:8d} | hylo kl: {kl:.6E} | grad norm: 1.0 |\n"
+            for i, kl in ((1, 0.3), (2, 0.4))
+        )
+    )
+    s = summary.summarize(summary.parse(str(log)))
+    assert s["n"] == 2 and s["hylo kl"] == pytest.approx(0.35)
+    assert summary.main([f"s2={log}"])[0][1]["median"] == pytest.approx(0.35)
+
+
+def test_stage2_eval_config_scores_fixed_weights_against_the_training_teacher(monkeypatch):
+    monkeypatch.setattr(file_utils, "create_path_if_not_exists", lambda *args, **kwargs: None)
+    monkeypatch.delenv("HYLO_EVAL_ITERS", raising=False)
+    evaluation = load_primus_config(CONFIGS / "hylo_4MLA12GDN_1B-8K-kl-eval.yaml", None).modules[0].params
+    training = load_primus_config(CONFIGS / "hylo_4MLA12GDN_1B-8K-sft-packed.yaml", None).modules[0].params
+    for name in (
+        "spec",
+        "hylo_mla_kv_heads",
+        "hylo_distill_stage",
+        "hylo_teacher_num_layers",
+        "hylo_teacher_use_rope_scaling",
+        "hylo_kl_impl",
+        "seq_length",
+        "use_fla_short_conv",
+        "use_fla_fused_gated_norm",
+    ):
+        assert getattr(evaluation, name) == getattr(training, name), name
+    assert (evaluation.lr, evaluation.min_lr, evaluation.weight_decay) == (0.0, 0.0, 0.0)
+    assert (evaluation.micro_batch_size, evaluation.global_batch_size) == (1, 1)
     assert evaluation.save is None and evaluation.disable_last_saving is True
