@@ -117,9 +117,13 @@ def test_catalog_backend_matches_config_framework():
     """The backend key must agree with the framework the config declares.
 
     Filing a maxtext config under `megatron:` would make BACKEND=megatron
-    select it and then run it with the wrong step-override flag.
+    select it and then run it with the wrong step-override flag. The `mlperf`
+    entries are the experiment YAMLs of examples/mlperf recipes, run through
+    the recipe's own launcher whatever their framework (test below).
     """
     for gpu, backend, rel_path in _entries():
+        if backend == "mlperf":
+            continue
         path = REPO_ROOT / rel_path
         if not path.is_file():
             continue
@@ -131,3 +135,19 @@ def test_catalog_backend_matches_config_framework():
         if framework is None:
             continue
         assert framework == backend, f"{rel_path}: listed under '{backend}' but framework is '{framework}'"
+
+
+def test_catalog_mlperf_entries_are_recipe_configs():
+    """An `mlperf` entry is the YAML its recipe's config_<GPU>_1x8x1.sh runs
+    (run_batch.sh checks the EXP match before launching): it must sit in
+    examples/mlperf/<benchmark>/configs/, next to a run_with_docker.sh."""
+    for gpu, backend, rel_path in _entries():
+        if backend != "mlperf":
+            continue
+        parts = Path(rel_path).parts
+        assert parts[:2] == ("examples", "mlperf") and parts[3] == "configs", f"{gpu}.mlperf: {rel_path}"
+        recipe = REPO_ROOT / "examples" / "mlperf" / parts[2]
+        assert (recipe / "run_with_docker.sh").is_file(), f"{gpu}.mlperf: no run_with_docker.sh in {recipe}"
+        assert (
+            recipe / f"config_{gpu}_1x8x1.sh"
+        ).is_file(), f"{gpu}.mlperf: no config_{gpu}_1x8x1.sh in {recipe}"
