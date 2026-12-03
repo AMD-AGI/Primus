@@ -2743,3 +2743,172 @@ def test_multinode_runner_refuses_the_recommendation_configs(tmp_path, backend, 
         assert "recommendation (DLRMv4) configs are single-node benchmarks" in out.stderr
     else:
         assert "DRY RUN" in out.stdout
+
+
+# --------------------------------------------------------------------------
+# mlperf runs (parser version 10): an MLPerf Training benchmark to its target
+# --------------------------------------------------------------------------
+
+
+def mllog(key: str, time_ms: int, value=None, **metadata) -> str:
+    import json
+
+    event = {"namespace": "", "time_ms": time_ms, "event_type": "POINT_IN_TIME", "key": key, "value": value}
+    event["metadata"] = {"file": "/workspace/Primus/x.py", "lineno": 1, **metadata}
+    return ":::MLLOG " + json.dumps(event) + "\n"
+
+
+# Trimmed from a llama3.1_8b trial on MI355X (seed 731542219): 73.86 min to train.
+MLPERF_LLAMA_START = (
+    mllog("init_start", 1794643857707)
+    + mllog("global_batch_size", 1794643929350, 32)
+    + mllog("seed", 1794643929350, 731542219)
+    + mllog("submission_benchmark", 1794643929351, "llama31_8b")
+    + mllog("run_start", 1794644198299)
+    + "[rank-0/8] some training output\n"
+    + mllog("eval_accuracy", 1794644493816, 5.742475509643555, samples_count=12288)
+    + mllog("eval_accuracy", 1794644789065, 4.505064487457275, samples_count=24576)
+)
+
+
+def mlperf_log(tmp_path, body, **kwargs):
+    kwargs.setdefault("framework", "mlperf")
+    kwargs.setdefault("config_name", "examples/mlperf/llama3.1_8b/configs/MI355X/llama3.1_8B-pretrain-FP4")
+    kwargs.setdefault("banner_extra", "# Model            : llama3.1_8b\n")
+    return write_log(tmp_path, body, **kwargs)
+
+
+def test_mlperf_converged_trial_reports_its_time_to_train(tmp_path):
+    body = (
+        MLPERF_LLAMA_START
+        + mllog("eval_accuracy", 1794648629898, 3.2889, samples_count=184320)
+        + mllog("run_stop", 1794648629899, status="success", samples_count=184320)
+        + "RESULT,LLAMA3.1_8B,,4825,AMD,2026-11-14 08:10:12 AM\n"
+    )
+    [row] = extract.parse_log(str(mlperf_log(tmp_path, body)))
+    assert row["backend"] == "mlperf" and row["status"] == "ok"
+    assert row["model_name"] == "llama3.1_8b"
+    assert row["mlperf_benchmark"] == "llama31_8b" and row["mlperf_seed"] == 731542219
+    assert row["time_to_train_min"] == pytest.approx(73.86, abs=0.01)
+    assert row["mlperf_status"] == "success" and row["mlperf_samples"] == 184320
+    assert row["mlperf_evals"] == 3 and row["mlperf_last_eval"] == pytest.approx(3.2889)
+    assert row["failure_reason"] is None
+
+
+def test_mlperf_trial_that_did_not_converge_failed(tmp_path):
+    body = MLPERF_LLAMA_START + mllog("run_stop", 1794648629899, status="aborted", samples_count=38400000)
+    [row] = extract.parse_log(str(mlperf_log(tmp_path, body)))
+    assert row["status"] == "failed" and row["failure_reason"] == "not_converged"
+    assert "run_stop status aborted" in row["failure_detail"]
+    assert row["failed_at"] == "after 2 evaluations"
+    assert row["time_to_train_min"] is not None
+
+
+def test_mlperf_trial_without_run_stop_has_no_metrics(tmp_path):
+    [row] = extract.parse_log(str(mlperf_log(tmp_path, MLPERF_LLAMA_START)))
+    assert row["status"] == "failed" and row["failure_reason"] == "no_metrics"
+    assert row["time_to_train_min"] is None
+
+
+def test_mlperf_runner_reason_is_kept(tmp_path):
+    body = MLPERF_LLAMA_START + mllog("run_stop", 1794648629899, status="aborted")
+    path = mlperf_log(tmp_path, body, exit_code=1, failure_reason="not_converged: run_stop status aborted")
+    [row] = extract.parse_log(str(path))
+    assert (row["status"], row["failure_reason"]) == ("failed", "not_converged")
+
+
+def test_mlperf_log_appended_after_the_run_output_is_read(tmp_path):
+    """dlrm_v4 writes its MLPerf log to a file; the runner appends it, and the
+    compliance verdict, between the run output and the footer."""
+    section = (
+        "############################ Begin MLPerf Log ##################################\n"
+        "# File: /results/mlperf_x_1.log\n"
+        + mllog("submission_benchmark", 1794643715608, "dlrmv4")
+        + mllog("seed", 1794643715613, 1234)
+        + mllog("run_start", 1794643800000)
+        + mllog("eval_accuracy", 1794644665948, 0.7560271620750427, samples_count=68812800)
+        + mllog("run_stop", 1794644665949, status="success", samples_count=68812800)
+        + "############################# End MLPerf Log ###################################\n"
+        "# MLPerf compliance (compliance_x_1.out): SUCCESS\n\n"
+    )
+    extract_footer = FOOTER_TEMPLATE.format(exit_code=0, failure_line="")
+    path = tmp_path / "dlrm.log"
+    path.write_text(
+        BANNER_TEMPLATE.format(
+            config_name="examples/mlperf/dlrm_v4/configs/MI355X/dlrm_v4-yambda5b-mlperf",
+            framework="mlperf",
+            nnodes=1,
+            world_size=8,
+            config_body="modules:\n  pre_trainer:\n    framework: recommendation\n",
+            body="training output\n",
+            footer=extract_footer.replace(
+                "############################### End Run Output #################################\n\n",
+                "############################### End Run Output #################################\n\n"
+                + section,
+            ),
+            banner_extra="# Model            : dlrm_v4\n",
+        )
+    )
+    [row] = extract.parse_log(str(path))
+    assert row["status"] == "ok" and row["model_name"] == "dlrm_v4"
+    assert row["mlperf_benchmark"] == "dlrmv4" and row["mlperf_seed"] == 1234
+    assert row["time_to_train_min"] == pytest.approx(14.432, abs=0.001)
+    assert row["mlperf_compliance"] == "SUCCESS"
+
+
+@pytest.mark.skipif(not _mikefarah_yq(), reason="needs mikefarah yq v4")
+@pytest.mark.parametrize("runner,exit_code", [("run_batch.sh", 0), ("run_batch_multinode.sh", 2)])
+def test_mlperf_backend_plans_single_node_only(tmp_path, runner, exit_code):
+    env = {**os.environ, "DRY_RUN": "1", "GPU": "MI355X", "BACKEND": "mlperf"}
+    env["RESULT_DIR"] = str(tmp_path / "results")
+    env["MLPERF_DATA_ROOT"] = str(tmp_path / "data")
+    if runner == "run_batch_multinode.sh":
+        env["NNODES"] = "2"
+    for name in ("CONFIG_FILE", "CONFIG_DIR", "TRAIN_STEPS", "EXTRA_ENV"):
+        env.pop(name, None)
+    out = subprocess.run(
+        ["bash", str(MODULE_PATH.parent / runner)],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+        env=env,
+    )
+    assert out.returncode == exit_code, out.stderr
+    if exit_code:
+        assert "mlperf: single node only" in out.stderr
+    else:
+        assert "4 configs, 4 runs." in out.stdout
+        assert "SEED=1234" in out.stdout and "NEXP=1" in out.stdout and "PRIVILEGED=0" in out.stdout
+        assert "PRIMUS_TURBO_REF= PRIMUS_REBUILD_RCCL=0" in out.stdout
+
+
+@pytest.mark.parametrize(
+    "requested,status,reason",
+    [
+        pytest.param("731542219", "ok", None, id="seed-as-requested"),
+        # A launcher that always passes $RANDOM (release/v26.9's llama2_70b).
+        pytest.param("1234", "failed", "seed_mismatch", id="recipe-ignored-SEED"),
+    ],
+)
+def test_mlperf_trial_must_log_the_requested_seed(tmp_path, requested, status, reason):
+    body = (
+        MLPERF_LLAMA_START
+        + mllog("run_stop", 1794648629899, status="success", samples_count=184320)
+        + "############################### End Run Output #################################\n\n"
+        + f"# MLPerf seed requested: {requested}\n"
+    )
+    path = mlperf_log(tmp_path, body)
+    text = path.read_text().replace(
+        "############################### End Run Output #################################\n\n"
+        f"# MLPerf seed requested: {requested}\n"
+        "############################### End Run Output #################################\n",
+        "############################### End Run Output #################################\n\n"
+        f"# MLPerf seed requested: {requested}\n",
+    )
+    path.write_text(text)
+    [row] = extract.parse_log(str(path))
+    assert (row["status"], row["failure_reason"]) == (status, reason)
+    assert row["mlperf_seed"] == 731542219
+    if reason:
+        assert "logged seed 731542219" in row["failure_detail"] and "asked for 1234" in row["failure_detail"]
