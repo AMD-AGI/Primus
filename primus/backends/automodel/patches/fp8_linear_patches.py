@@ -28,6 +28,7 @@ options.declare(
     "fp8_linear_block_size",
     "fp8_linear_impl",
     *fp8_linear.TRACEABLE_ONLY_SETTINGS,
+    *fp8_linear.MX_ONLY_SETTINGS,
     *fp8_linear.DELAYED_SCALING_SETTINGS,
 )
 
