@@ -12,6 +12,19 @@ import torch
 from primus.backends.megatron.patches.turbo import flydsl_grouped_gemm_patches as patch
 
 
+def _import_turbo():
+    """``primus_turbo.pytorch``, or a skip where it is missing or its import needs a GPU (RuntimeError)."""
+    try:
+        import primus_turbo.pytorch as turbo
+    except ImportError as e:
+        pytest.skip(f"Primus-Turbo not importable: {e}")
+    except RuntimeError as e:
+        if torch.cuda.is_available():
+            raise
+        pytest.skip(f"Primus-Turbo not importable without a GPU: {e}")
+    return turbo
+
+
 @pytest.mark.parametrize(
     ("cap", "num_local_experts", "gfx1250", "expected"),
     [
@@ -41,7 +54,7 @@ def test_local_experts():
 def test_leaves_a_turbo_with_its_own_gfx1250_cap_alone(monkeypatch, gfx1250, own_cap, expected, warned):
     """128 local experts: on gfx1250 a Primus-Turbo with MAX_G_GFX1250 keeps its caps (and is warned about when
     128 is over it), one without gets MAX_G raised; elsewhere MAX_G decides, and 128 is over it."""
-    pytest.importorskip("primus_turbo.pytorch")
+    _import_turbo()
     from primus_turbo.pytorch.core import utils as turbo_utils
     from primus_turbo.pytorch.kernels.grouped_gemm import grouped_gemm_impl
 
@@ -61,7 +74,7 @@ def test_leaves_a_turbo_with_its_own_gfx1250_cap_alone(monkeypatch, gfx1250, own
 
 
 def test_flydsl_grouped_gemm_over_64_experts(monkeypatch):
-    turbo = pytest.importorskip("primus_turbo.pytorch")
+    turbo = _import_turbo()
     from primus_turbo.pytorch.core.utils import is_gfx1250
     from primus_turbo.pytorch.kernels.grouped_gemm import grouped_gemm_impl
 

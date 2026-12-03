@@ -11,19 +11,45 @@ wgrad fusion off for it. FlyDSL adds into a ``main_grad`` of whole 256 x 256 til
 gate admits: an fp32 one, and another dtype from the build whose gate takes ``out_dtype``.
 """
 
+import importlib
 import inspect
 import os
+import sys
+import types
 
 import pytest
 import torch
 
-pytest.importorskip("primus_turbo")
-gfx1250 = pytest.importorskip("primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250")
-
-from primus.backends.megatron.core.extensions import primus_turbo as ext  # noqa: E402
+try:
+    from primus.backends.megatron.core.extensions import primus_turbo as ext
+except ImportError as e:
+    pytest.skip(f"Primus-Turbo extensions not importable: {e}", allow_module_level=True)
+except RuntimeError as e:  # Primus-Turbo's import needs a GPU; with one, the error is real
+    if torch.cuda.is_available():
+        raise
+    pytest.skip(f"Primus-Turbo extensions not importable without a GPU: {e}", allow_module_level=True)
 
 SHAPE = (2, 512, 768)
 GATE = "grouped_gemm_bf16_variable_k_accum_supported"
+KERNEL_MODULE = "primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250"
+
+
+def _installed_kernel_module():
+    try:
+        return importlib.import_module(KERNEL_MODULE)
+    except ImportError:
+        return None
+
+
+@pytest.fixture
+def kernel_module(monkeypatch):
+    """The FlyDSL gfx1250 kernel module, or a stand-in where this Primus-Turbo build has none, for the tests
+    that only replace its gate."""
+    module = _installed_kernel_module()
+    if module is None:
+        module = types.ModuleType(KERNEL_MODULE)
+        monkeypatch.setitem(sys.modules, KERNEL_MODULE, module)
+    return module
 
 
 @pytest.fixture
@@ -58,6 +84,9 @@ def flydsl_pinned():
 
 
 def test_installed_turbo_admits_fp32_and_its_own_dtypes(on_gfx1250):
+    gfx1250 = _installed_kernel_module()
+    if gfx1250 is None:
+        pytest.skip("this Primus-Turbo has no FlyDSL gfx1250 grouped GEMM")
     gate = getattr(gfx1250, GATE, None)
     fp32 = ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(SHAPE, dtype=torch.float32))
     bf16 = ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(SHAPE, dtype=torch.bfloat16))
@@ -69,22 +98,22 @@ def test_installed_turbo_admits_fp32_and_its_own_dtypes(on_gfx1250):
     assert bf16 == (takes_dtype and bool(gate(SHAPE[-2], SHAPE[-1], out_dtype=torch.bfloat16)))
 
 
-def test_older_turbo_takes_fp32_only(on_gfx1250, monkeypatch):
-    monkeypatch.setattr(gfx1250, GATE, lambda out_m, out_n, avg_m=0: True, raising=False)
+def test_older_turbo_takes_fp32_only(on_gfx1250, monkeypatch, kernel_module):
+    monkeypatch.setattr(kernel_module, GATE, lambda out_m, out_n, avg_m=0: True, raising=False)
     assert ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(SHAPE, dtype=torch.float32))
     assert not ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(SHAPE, dtype=torch.bfloat16))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("admits", [True, False])
-def test_follows_the_turbo_gate(on_gfx1250, monkeypatch, dtype, admits):
+def test_follows_the_turbo_gate(on_gfx1250, monkeypatch, kernel_module, dtype, admits):
     calls = []
 
     def gate(out_m, out_n, avg_m=0, out_dtype=torch.float32):
         calls.append((out_m, out_n, out_dtype))
         return admits
 
-    monkeypatch.setattr(gfx1250, GATE, gate, raising=False)
+    monkeypatch.setattr(kernel_module, GATE, gate, raising=False)
     assert ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(SHAPE, dtype=dtype)) is admits
     assert calls == [(SHAPE[-2], SHAPE[-1], dtype)]
 
@@ -96,7 +125,7 @@ def test_bf16_main_grad_fused_wgrad_matches_the_separate_add(flydsl_pinned):
     if not torch.cuda.is_available() or not ext._is_gfx1250():
         pytest.skip("needs gfx1250")
     G, rows, n, k = 4, 256, 512, 512
-    gate = getattr(gfx1250, "grouped_gemm_bf16_variable_k_accum_supported", None)
+    gate = getattr(_installed_kernel_module(), GATE, None)
     if gate is None or "out_dtype" not in inspect.signature(gate).parameters:
         pytest.skip("this Primus-Turbo's FlyDSL wgrad does not add into a bf16 main_grad")
     assert ext._bf16_grouped_wgrad_can_accumulate(torch.zeros(G, n, k, dtype=torch.bfloat16, device="cuda"))
