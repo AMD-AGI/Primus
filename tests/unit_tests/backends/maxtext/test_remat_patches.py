@@ -76,7 +76,12 @@ def test_other_named_policies_add_the_extra_names(decoder):
 @pytest.mark.parametrize("policy", ["full", "minimal", "save_qkv_proj", "none"])
 def test_without_extra_names_the_policy_is_unchanged(decoder, policy):
     plain = decoder(policy, [])
-    expected = {"full": None, "none": None, "minimal": ("minimal", False), "save_qkv_proj": ("named", "save_qkv_proj")}
+    expected = {
+        "full": None,
+        "none": None,
+        "minimal": ("minimal", False),
+        "save_qkv_proj": ("named", "save_qkv_proj"),
+    }
     assert plain.get_remat_policy() == expected[policy]
 
 

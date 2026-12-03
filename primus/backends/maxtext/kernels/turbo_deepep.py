@@ -38,8 +38,8 @@ from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
-from jax.ad_checkpoint import checkpoint_name
 from flax import struct
+from jax.ad_checkpoint import checkpoint_name
 
 # set by the maxtext.moe.turbo_deepep patch once RoutedMoE.sparse_matmul routes through this module
 PATCHED = False

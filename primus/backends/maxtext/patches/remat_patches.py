@@ -93,4 +93,6 @@ def patch_remat_extra_saved_names(ctx: PatchContext) -> None:
                 return policy
 
             cls._get_scan_safe_remat_policy = _get_scan_safe_remat_policy
-    log_rank_0(f"{_PREFIX} NNXDecoder remat policies (minimal*, full and the others) save remat_extra_saved_names too.")
+    log_rank_0(
+        f"{_PREFIX} NNXDecoder remat policies (minimal*, full and the others) save remat_extra_saved_names too."
+    )
