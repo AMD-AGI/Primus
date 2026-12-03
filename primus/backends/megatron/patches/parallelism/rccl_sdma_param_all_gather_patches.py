@@ -212,15 +212,33 @@ def make_param_and_grad_buffer_init(original):
 def _select_local_device() -> torch.device:
     """Select and return this rank's GPU (``LOCAL_RANK``, else the current device).
 
-    ``LOCAL_RANK`` is taken modulo the visible device count, so a launcher that
-    exposes one GPU per process (per-rank ``CUDA_VISIBLE_DEVICES``) selects
-    ``cuda:0`` instead of an invalid ordinal.
+    ``LOCAL_RANK`` selects ``cuda:<LOCAL_RANK>`` when it is a valid visible
+    ordinal. When exactly one GPU is visible (a launcher that masks devices per
+    process with ``CUDA_VISIBLE_DEVICES``), the only valid device is ``cuda:0``,
+    so it is selected whatever ``LOCAL_RANK`` is. Any other out-of-range value
+    (more local ranks than visible GPUs, a negative or non-numeric value) raises
+    instead of silently sharing another rank's GPU. An unset or empty
+    ``LOCAL_RANK`` keeps the current device.
     """
     local_rank = os.getenv("LOCAL_RANK")
-    if local_rank is None:
+    if local_rank is None or local_rank.strip() == "":
         index = torch.cuda.current_device()
     else:
-        index = int(local_rank) % max(torch.cuda.device_count(), 1)
+        count = torch.cuda.device_count()
+        try:
+            rank = int(local_rank)
+        except ValueError:
+            raise RuntimeError(f"LOCAL_RANK={local_rank!r} is not an integer") from None
+        if count == 1:
+            index = 0
+        elif 0 <= rank < count:
+            index = rank
+        else:
+            raise RuntimeError(
+                f"LOCAL_RANK={rank} is outside the {count} visible GPU(s); "
+                "RCCL-SDMA needs one visible GPU per local rank "
+                "(fix LOCAL_RANK or the device masking)."
+            )
     device = torch.device("cuda", index)
     torch.cuda.set_device(device)
     return device
