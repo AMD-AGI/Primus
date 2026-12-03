@@ -10,7 +10,7 @@
 # first training step, about a second after the grouped GEMM's first launch
 # (AMD-AGI/Primus-Turbo#668, Known issues). The cause is not established.
 #
-# Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
+# Command, for when the hang is resolved (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
 #     --config examples/megatron/configs/MI455X/muse_spark_816B_A42B-MXFP8-pretrain-1gpu-proxy.yaml
 
@@ -32,7 +32,9 @@ modules:
     overrides:
       fp8: e4m3
       fp8_recipe: mxfp8
-      # the FlyDSL fp32-accumulating expert wgrad is BF16-only
+      # off since this config was written, when the FlyDSL expert wgrad that adds into main_grad
+      # was BF16-only. Primus-Turbo's gfx1250 MXFP8 grouped GEMM now adds its wgrad into main_grad
+      # too (AMD-AGI/Primus-Turbo#668); not switched on here, as this config must not be run.
       turbo_grouped_gemm_wgrad_accum_fusion: false
       # Turbo's grouped GEMMs take the unaligned per-expert token counts as they are. With the
       # default per-expert quantization padding the expert row count changes every micro-batch,
