@@ -357,6 +357,11 @@ class LocalQKRMSNorm:
         normalization: str = "RMSNorm",
     ) -> InputDtypeRMSNorm:
         assert not config.layernorm_zero_centered_gamma, "zero_centered_gamma not supported by torch RMSNorm"
+        assert not config.persist_layer_norm, "persist_layer_norm not supported by torch RMSNorm"
+        assert not config.sequence_parallel, "sequence parallel not supported by torch RMSNorm"
+        assert (
+            not config.memory_efficient_layer_norm
+        ), "memory_efficient_layer_norm not supported by torch RMSNorm"
         return InputDtypeRMSNorm(normalized_shape=hidden_size, eps=eps)
 
 

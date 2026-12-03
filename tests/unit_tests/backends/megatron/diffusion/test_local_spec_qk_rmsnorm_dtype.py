@@ -37,7 +37,12 @@ PROVIDERS = (
     PrimusTurboFloat8LocalSpecProvider,
     PrimusTurboMXFP4LocalSpecProvider,
 )
-CONFIG = SimpleNamespace(layernorm_zero_centered_gamma=False)
+CONFIG = SimpleNamespace(
+    layernorm_zero_centered_gamma=False,
+    persist_layer_norm=False,
+    sequence_parallel=False,
+    memory_efficient_layer_norm=False,
+)
 
 
 @pytest.mark.parametrize("provider", PROVIDERS, ids=lambda p: p.__name__)
@@ -45,6 +50,22 @@ def test_qk_rmsnorm_spec(provider):
     assert provider().layer_norm(rms_norm=True, for_qk=True) is LocalQKRMSNorm
     # Everything else is LocalSpecProvider's choice, unchanged.
     assert provider().layer_norm(rms_norm=True, for_qk=False) is WrappedTorchNorm
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "layernorm_zero_centered_gamma",
+        "persist_layer_norm",
+        "sequence_parallel",
+        "memory_efficient_layer_norm",
+    ],
+)
+def test_unsupported_norm_options_are_rejected(flag):
+    # Same fail-fast asserts as WrappedTorchNorm, which the QK norm replaced.
+    config = SimpleNamespace(**{**vars(CONFIG), flag: True})
+    with pytest.raises(AssertionError):
+        LocalQKRMSNorm(config, hidden_size=128)
 
 
 def _qk_like(head_dim=128):
