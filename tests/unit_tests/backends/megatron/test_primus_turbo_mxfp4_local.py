@@ -755,12 +755,38 @@ class TestMXFP4LinearWithoutAiterPin(PrimusUT):
         monkeypatch.undo()
         _drop_turbo_env_cache()
 
+    # name -> (layer, m, k, n, config overrides). The padded shapes have a K that is no multiple of
+    # 128 and an M that fills no tile (M=200 against 128/256-row tiles).
+    _CASES = {
+        "column": ("column", 256, 512, 512, {}),
+        "row": ("row", 256, 512, 512, {}),
+        "column_fp8_backward": ("column", 256, 512, 512, {"mxfp4_backward_precision": "fp8"}),
+        "row_fp8_backward": ("row", 256, 512, 512, {"mxfp4_backward_precision": "fp8"}),
+        "column_bf16_forward": ("column", 256, 512, 512, {"mxfp4_forward_precision": "bf16"}),
+        "row_bf16_forward": ("row", 256, 512, 512, {"mxfp4_forward_precision": "bf16"}),
+        "column_padded": ("column", 200, 352, 384, {}),
+        "row_padded": ("row", 200, 352, 384, {}),
+    }
+
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
     @requires_mxfp4
     def test_builds_and_trains(self):
-        # PrimusUT is a unittest.TestCase: no pytest parametrization, so the backends run in turn.
-        ref, weight = self._builds_and_trains(None)
-        outs = {backend: self._builds_and_trains(backend, weight)[0] for backend in ("FLYDSL", "HIPBLASLT")}
+        # PrimusUT is a unittest.TestCase: no pytest parametrization, so the cases and backends run in
+        # turn, and every failure is collected so one failing case does not hide the others.
+        failures = []
+        for name, (layer, m, k, n, overrides) in self._CASES.items():
+            try:
+                self._check_case(layer, m, k, n, overrides)
+            except Exception as e:  # noqa: BLE001 - report every case
+                failures.append(f"{name}: {type(e).__name__}: {e}")
+        assert not failures, "\n".join(failures)
+
+    def _check_case(self, layer, m, k, n, overrides):
+        ref, weight = self._builds_and_trains(None, layer, m, k, n, overrides)
+        outs = {
+            backend: self._builds_and_trains(backend, layer, m, k, n, overrides, weight)[0]
+            for backend in ("FLYDSL", "HIPBLASLT")
+        }
         # Same input, same weight, same canonical operands: the backends differ only in the GEMM,
         # so they agree far more closely than MXFP4 agrees with the bf16 product.
         ref = ref.float()
@@ -768,41 +794,48 @@ class TestMXFP4LinearWithoutAiterPin(PrimusUT):
             rel = (out.float() - ref).norm() / ref.norm()
             assert rel < 0.02, f"MXFP4 forward on {backend} differs from the default backend by {rel:.4f}"
 
-    def _builds_and_trains(self, backend, weight=None):
+    def _builds_and_trains(self, backend, layer, m, k, n, overrides, weight=None):
         from primus_turbo.pytorch.core.backend import (
             BackendType,
             GlobalBackendManager,
             PrecisionType,
         )
 
-        from primus.backends.megatron.core.extensions.primus_turbo_mxfp4_local import (
-            MXFP4ColumnParallelLinear,
+        from primus.backends.megatron.core.extensions import (
+            primus_turbo_mxfp4_local as mod,
         )
 
         if backend is not None:
             GlobalBackendManager.set_gemm_backend(BackendType[backend], PrecisionType.FP4)
         config = _make_mxfp4_transformer_config()
-        linear = MXFP4ColumnParallelLinear(
-            input_size=512,
-            output_size=512,
+        for key, value in overrides.items():
+            setattr(config, key, value)
+        common = dict(
+            input_size=k,
+            output_size=n,
             config=config,
             init_method=_init_method(),
             bias=False,
-            gather_output=False,
             skip_bias_add=False,
             is_expert=False,
-        ).cuda()
+        )
+        if layer == "column":
+            linear = mod.MXFP4ColumnParallelLinear(gather_output=False, **common).cuda()
+        else:
+            linear = mod.MXFP4RowParallelLinear(input_is_parallel=True, **common).cuda()
         assert linear._preshuffle is False
         if weight is not None:  # Megatron's init draws from its own RNG tracker: share the first weight
             with torch.no_grad():
                 linear.weight.copy_(weight)
 
         torch.manual_seed(0)
-        x = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         out, _ = linear(x)
+        assert out.shape == (m, n)
         ref = x.detach().float() @ linear.weight.detach().float().t()
         rel = (out.float() - ref).norm() / ref.norm()
-        assert rel < 0.25, f"MXFP4 forward off by {rel:.3f} (relative) on backend {backend}"
+        limit = 0.01 if overrides.get("mxfp4_forward_precision") == "bf16" else 0.25
+        assert rel < limit, f"forward off by {rel:.3f} (relative) on backend {backend}"
         out.float().pow(2).sum().backward()
         assert torch.isfinite(x.grad).all() and x.grad.abs().sum() > 0
         assert torch.isfinite(linear.weight.grad).all() and linear.weight.grad.abs().sum() > 0
