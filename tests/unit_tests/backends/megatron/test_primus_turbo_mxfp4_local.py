@@ -805,8 +805,16 @@ class TestMXFP4LinearWithoutAiterPin(PrimusUT):
             primus_turbo_mxfp4_local as mod,
         )
 
+        # set_gemm_backend keeps its value, so clear the table before every run: otherwise a pin
+        # from an earlier run leaks into the next "default backend" run. (The fixture's
+        # monkeypatch.undo restores the original table.)
+        GlobalBackendManager._gemm_backend = {}
         if backend is not None:
             GlobalBackendManager.set_gemm_backend(BackendType[backend], PrecisionType.FP4)
+        else:
+            assert PrecisionType.FP4 not in (GlobalBackendManager._gemm_backend or {}), "FP4 pin active"
+            choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
+            assert getattr(choice, "backend", choice) is None, f"default run is pinned to {choice}"
         config = _make_mxfp4_transformer_config()
         for key, value in overrides.items():
             setattr(config, key, value)
