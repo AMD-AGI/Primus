@@ -2765,13 +2765,17 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
                 trans_b=True,
                 fuse_bgrad_accum_pattern=fuse_wgrad_accum_pattern,
             )
+            if self._replica_slots is not None:
+                out = self._replica_slots.restore_before_backward(out)
 
         return out, None
 
     def attach_replica(self, sched: ReplicaScheduler) -> None:
         """This expert linear also computes the replica slots of ``sched``'s MoE layer; allocates them on the
-        device Megatron trains on (the weights may still be on the host)."""
+        device Megatron trains on (the weights may still be on the host). Marks the weights as a replica owner
+        for the ``megatron.moe.replica_ddp`` patch."""
         self._replica_slots = ReplicaSlots(sched, self.weights, torch.cuda.current_device())
+        self.weights.moe_replica_owner = True
 
     def _with_replica_segments(self, weights, m_splits, fuse_wgrad_accum_pattern):
         """Dynamic expert replication: the weight operand of this micro-batch with the replica slots
@@ -3056,6 +3060,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             routing_map, probs, token_indices = self.replica.to_physical_routes(
                 routing_map, probs, token_indices, self.config.moe_router_topk
             )
+            hidden_states = self.replica.end_step_after_backward(hidden_states)
 
         hidden_states, probs = self.deepep_dispatcher._pre_dispatch(
             hidden_states, probs, routing_map, token_indices
