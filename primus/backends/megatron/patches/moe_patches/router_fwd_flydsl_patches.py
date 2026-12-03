@@ -10,8 +10,8 @@ Megatron's ``RouterGatingLinearFunction.forward`` computes the FP32 logits with
 :mod:`primus.backends.megatron.core.extensions._flydsl.router_gemm` whenever the kernel takes the operands: an
 FP32 router with BF16 input and weight, no bias, token count, expert count and hidden size multiples of 128.
 Every other call keeps Megatron's forward and logs why once. The saved tensors are Megatron's, so the backward, and
-``moe_router_bwd_bf16`` with it, is unchanged. Not installed together with ``moe_router_triton_gemm``, or off
-gfx1250, or without FlyDSL.
+``moe_router_bwd_bf16`` with it, is unchanged. Not installed together with ``moe_router_triton_gemm`` or
+``moe_router_grad_merge``, or off gfx1250, or without FlyDSL.
 """
 
 import importlib.util
@@ -30,6 +30,8 @@ def _enabled(ctx: PatchContext) -> bool:
 def _not_installed_reason(ctx: PatchContext):
     if getattr(get_args(ctx), "moe_router_triton_gemm", False):
         return "moe_router_triton_gemm is set (the two options are mutually exclusive)"
+    if getattr(get_args(ctx), "moe_router_grad_merge", False):
+        return "moe_router_grad_merge is set (its join needs Megatron's gating forward)"
     if not is_gfx1250():
         return "the GPU is not a gfx1250"
     if importlib.util.find_spec("flydsl") is None:

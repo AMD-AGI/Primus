@@ -141,12 +141,13 @@ def test_patched_function_against_megatron(router_function, monkeypatch, experts
     assert torch.equal(dx, reference[1]) and torch.equal(dw, reference[2])
 
 
-def test_not_installed_with_moe_router_triton_gemm(router_function):
+@pytest.mark.parametrize("other", ["moe_router_triton_gemm", "moe_router_grad_merge"])
+def test_not_installed_with(router_function, other):
     from primus.backends.megatron.patches.moe_patches import (
         router_fwd_flydsl_patches as patch,
     )
 
     forward = router_function.forward
-    patch.patch_router_fwd_flydsl(_patch_context(moe_router_fwd_flydsl=True, moe_router_triton_gemm=True))
+    patch.patch_router_fwd_flydsl(_patch_context(moe_router_fwd_flydsl=True, **{other: True}))
     assert router_function.forward is forward
     assert not getattr(router_function, "_primus_router_fwd_flydsl_patched", False)
