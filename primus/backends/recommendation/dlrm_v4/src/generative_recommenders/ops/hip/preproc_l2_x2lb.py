@@ -555,8 +555,18 @@ def isa_files_sha256() -> Dict[str, str]:
 # workgroup at <= 512 threads (w <= 7: 2w in {0, 2, .., 14}, bits 1-3), (2w + b) & 14 = 2w and 2w | 16 / 32 / 48 =
 # 2w + 16u (bits 4-5, disjoint from 2w's, so | == +). Any other operand, constant or composition keeps the kit's
 # semantics (opaque), so a different lane computation still fails C15; C17 checks the lanes concretely on 8 waves.
+# rocm/primus:v26.10 (AMD clang 24 of HIP 7.18) computes those lanes as x2 = (x >> 6) << 1 = 2w, then x2 | k for
+# k = 1, 16, 17, 32, 33, 48, 49 (all four slots, lo and hi; x2lb_pass<0,*> use s_add_i32 for 17 / 33 / 49, which the
+# kit models): with w <= 7 (the same <= 512-thread metadata condition)
+# 2w occupies bits 1-3 and k only bits 0, 4, 5, so | == +; C15 models 2w | k = 2w + k for exactly those k
+# (_OR_LANES; 10.2's 16 / 32 / 48 among them). Its consumer selects lo / hi with vcc = lanes 32..63 as before, through
+# a v_cndmask chain on v = (lane > 31 ? 1 : 0) that also compares v with 2..7 -- never true, so those v_cndmask
+# have an empty condition in every wave and copy their first operand: C17 sets aside exactly those C15 proved
+# never-true (Events below) and still requires every other consumer v_cndmask to see lanes 32..63. The kit files are
+# unchanged.
 _ISA_CHILD = r"""
 import json, os, re, sys, types
+_OR_LANES = (1, 16, 17, 32, 33, 48, 49)
 d, asm, pinned = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 sys.dont_write_bytecode = True
 sys.path.insert(0, d)
@@ -595,13 +605,65 @@ if not pinned:
                    DF.lin(2, 0) if x.op == "s_and_b32" and w8 and e == half and k == 14 else
                    DF.lin(2, 1) if x.op == "s_or_b32" and e == half and k == 1 else
                    DF.lin(2, k) if (x.op == "s_or_b32" and w8 and DF.as_lin(e) == ("lin", 2, 0)
-                                    and k in (16, 32, 48)) else None)
+                                    and k in _OR_LANES) else None)
             if res is not None:
                 m.s[r[1]] = res
                 return
         kit_s_exec(m, x, line)
 
     DF.s_exec = s_exec
+    # rocm/primus:v26.10 (C15): the consumer's select chain on v = v_cndmask(0, 1, c) (0 / 1 by lane): for such a v,
+    # v_cmp_ne v, 0 and v_cmp_eq v, 1 are c itself; v_cmp_eq v, k (k not 0 / 1) has no lane (never), and a
+    # v_cndmask on a never-condition is its first operand. Exactly that; any other compare keeps the kit's
+    # (opaque) semantics, so D2 still needs mean / rstd = sel(vcc, readlane(2w+16u+1), readlane(2w+16u)).
+    kit_v_exec = DF.v_exec
+    never = DF.mk("x2lb_v2610_no_lane")
+    never_sel = {}  # (kernel, instruction index) -> every C15 evaluation of that v_cndmask had a never condition
+
+    def bit_cond(n):
+        t = DF.NODES[n]
+        return t[1] if t[0] == "sel" and t[2] == DF.K(1) and t[3] == DF.K(0) else None
+
+    def v_exec(m, x, line, events):
+        o = x.ops
+        if x.op in ("v_cmp_eq_u32_e64", "v_cmp_ne_u32_e64") and len(o) == 3:
+            r, k = IC.reg(o[0]), DF.parse_lit(o[1])
+            c = bit_cond(m.operand(o[2])) if (r and r[0] == "s" and k is not None) else None
+            if c is not None:
+                eq = x.op == "v_cmp_eq_u32_e64"
+                res = c if (k == 1 if eq else k == 0) else (never if eq and k not in (0, 1) else None)
+                if res is not None:
+                    m.s[r[1]] = m.s[r[1] + 1] = res
+                    return
+        if x.op == "v_cndmask_b32_e64" and len(o) == 4:
+            rc, rd = IC.reg(o[3]), IC.reg(o[0])
+            is_never = bool(rc and rd and rc[0] == "s" and rd[0] == "v" and m.gets(rc[1]) == never)
+            # C17 may set this select aside only if C15 proved its condition never-true at every evaluation
+            never_sel[(cur[0], x.idx)] = never_sel.get((cur[0], x.idx), True) and is_never
+            if is_never:
+                m.v[rd[1]] = m.operand(o[1])
+                return
+        kit_v_exec(m, x, line, events)
+
+    DF.v_exec = v_exec
+    # rocm/primus:v26.10 (C17): the consumer's half select comes with never-taken selects (see _OR_LANES' note); a
+    # v_cndmask that C15 proved never-true (never_sel: same s_parse of the same lines, so the same instruction index)
+    # and whose condition has no lane in the wave copies its first operand there: set aside. Every other one, an
+    # empty-mask select included, must still see lanes 32..63, and an iteration without one still fails
+    import isa_exec as EX
+    assert os.path.realpath(os.path.dirname(EX.__file__)) == os.path.realpath(d), EX.__file__
+
+    class Events(list):
+        def append(self, e):
+            if e.get("kind") == "cndmask" and e.get("cond") == 0 and never_sel.get((cur[0], e.get("idx"))):
+                e = dict(e, kind="cndmask_no_lane")
+            super().append(e)
+    kit_wave_init = EX.Wave.__init__
+
+    def wave_init(self, *a, **k):
+        kit_wave_init(self, *a, **k)
+        self.events = Events(self.events)
+    EX.Wave.__init__ = wave_init
 per = {}
 for name in list(IC.KERNELS) + [IC.FIN]:
     cur[0] = name

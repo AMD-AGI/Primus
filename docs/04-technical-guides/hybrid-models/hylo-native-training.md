@@ -273,7 +273,7 @@ match the reference checkpoints.
      the init, the run's checkpoints, and the reference with
      `run_hylo_ild_eval.sh` against the same teacher, and summarize the logs.
      Each evaluation step scores two windows, so set `HYLO_EVAL_ITERS` to half the
-     test split's `windows` count (348 for the public test split).
+     test split's `windows` count (696 windows, so 348, for the public test split).
    - Weights: `compare_hylo_ild_to_reference.py` reports, per tensor group, the
      cosine and relative distance to the reference, and the cosine and norm ratio
      of the student's and the reference's updates from the init. Pass
