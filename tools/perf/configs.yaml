@@ -66,7 +66,7 @@
 #           training image carries only one framework stack:
 #             primus_the_rock_ci_* (PyTorch) -> megatron, torchtitan,
 #                                               megatron_bridge, diffusion,
-#                                               recommendation
+#                                               recommendation, mlperf
 #             jax_the_rock_ci_*    (JAX)     -> maxtext, maxdiffusion
 #           Those are the two valid groupings; megatron,maxtext cannot work on
 #           either image, so there is no safe "run them all" default.
@@ -85,6 +85,11 @@
 #   * MaxDiffusion has no MI325X directory upstream, so MI325X runs the
 #     MI300X configs; the copies in the v26.7 result directory are
 #     byte-identical to them.
+#   * mlperf (MLPerf Training to the quality target, through each recipe's
+#     examples/mlperf/<benchmark>/run_with_docker.sh) is on MI355X only, where
+#     the recipes are. Each entry is the YAML the recipe's config_MI355X_1x8x1.sh
+#     runs. Single node (run_batch.sh); the datasets are staged under
+#     MLPERF_DATA_ROOT beforehand (see lib/mlperf.sh).
 ###############################################################################
 
 # ----------------------------------------------------------------------------
@@ -316,6 +321,11 @@ MI355X:
   recommendation:
     - examples/recommendation/configs/MI355X/dlrm_v4-FP8-pretrain.yaml
     - examples/recommendation/configs/MI355X/dlrm_v4-BF16-pretrain.yaml
+  mlperf:
+    - examples/mlperf/llama3.1_8b/configs/MI355X/llama3.1_8B-pretrain-FP4.yaml
+    - examples/mlperf/gpt_oss_20b/configs/MI355/gpt_oss_20B-MXFP4-deosc-mlperf-pretrain.yaml
+    - examples/mlperf/llama2_70b/configs/MI355X/llama2_70b_lora_mlperf_posttrain.yaml
+    - examples/mlperf/dlrm_v4/configs/MI355X/dlrm_v4-yambda5b-mlperf.yaml
 
   # MI355X (gfx950) has native FP8, so the FP8 variants are named `fp8` here
   # where MI300X / MI325X (gfx942) use `nanoo_fp8`.
