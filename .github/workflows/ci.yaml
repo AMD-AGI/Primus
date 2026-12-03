@@ -834,9 +834,8 @@ jobs:
       PASS_ENV: PRIMUS_CI_FULL
     steps:
       - run: echo "🎉 Begin Primus Unit Test (gfx950)."
+      # No submodules: the workload checks out its own copy with them.
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          submodules: recursive
       - name: Decide E2E scope (torch)
         run: |
           # Fail-safe: default to running all E2E (push/release/dispatch, or any

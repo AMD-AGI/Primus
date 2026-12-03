@@ -1,6 +1,6 @@
 """Runs a job's GPU steps in order on one 8-GPU Primus-SaFE workload over the SaFE SSH gateway.
 
-usage: safe_job.py start <script> (submits the workload and hands it $GITHUB_WORKSPACE) | <script> |
+usage: safe_job.py start <script> (submits the workload, which checks out $GITHUB_SHA) | <script> |
        run <command> | fetch <path>... (copies them back into $GITHUB_WORKSPACE) | delete
 Each step returns its script's exit code. GPU_WORKSPACES is "workspace:priority ..."; while the workload
 stays queued, every QUEUE_MINUTES another one is queued in the next workspace, and the first to start
@@ -18,7 +18,6 @@ import os
 import re
 import shlex
 import ssl
-import subprocess
 import sys
 import tarfile
 import time
@@ -43,6 +42,29 @@ LAUNCH = """cd /ci/src && test ! -e /ci/{n}.log && SAFE_ENV=/ci/env setsid nohup
   bash /ci/{n}.sh > /ci/{n}.log 2>&1; echo $? > /ci/{n}.exit' > /dev/null 2>&1 < /dev/null &"""
 POLL = """tail -c +{start} /ci/{n}.log 2> /dev/null; if [ ! -d /ci/src ]; then echo restarted >&2;
   elif [ -s /ci/{n}.exit ]; then echo exit=$(cat /ci/{n}.exit) >&2; fi"""
+# Run as the first step, after the lines setting url, sha and ref. When the SHA cannot be fetched, the
+# ref must still point at it. Each command gets three tries.
+CHECKOUT = """set -u
+retry() {
+  for try in 1 2 3; do
+    began=$SECONDS
+    "$@" && return
+    rc=$?
+    echo "::warning::Try $try of 3 exited with $rc after $((SECONDS - began)) s: $*"
+    [ "$try" = 3 ] || sleep 15
+  done
+  return 1
+}
+fetch() {
+  git fetch -q --depth 1 --no-tags "$url" "$sha" ||
+    { echo "Could not fetch $sha; fetching $ref"; git fetch -q --depth 1 --no-tags "$url" "$ref"; }
+}
+git init -q && retry fetch || exit
+got=$(git rev-parse FETCH_HEAD)
+[ "$got" = "$sha" ] || { echo "::error::$ref is now $got, not $sha"; exit 1; }
+git checkout -q --detach "$sha" && retry git submodule update -q --init --recursive --depth 1 --jobs 8 || exit
+echo "📦 Checked out $sha with its submodules in $SECONDS s: $(du -sh . | cut -f1)"
+"""
 
 
 def log(message):
@@ -196,7 +218,7 @@ class Pod:
     """Runs commands in the workload's pod over the SaFE SSH gateway, reconnecting as needed."""
 
     def __init__(self, user):
-        self.user, self.client = user, None
+        self.user, self.client, self.error = user, None, None
 
     def run(self, command, stdin=None):
         """Returns (exit code, stdout, stderr); `stdin` is bytes or an iterable of byte chunks."""
@@ -226,15 +248,19 @@ class Pod:
                 channel.sendall(chunk)
             channel.shutdown_write()
         out, err = channel.makefile("rb").read(), channel.makefile_stderr("rb").read()
-        return channel.recv_exit_status(), out, err
+        if (code := channel.recv_exit_status()) == -1:
+            # The connection dropped after the command started; the caller cannot tell whether it ran.
+            raise EOFError("the channel closed without an exit status")
+        return code, out, err
 
     def try_run(self, command, stdin=None, attempts=1):
-        """Like run(), retrying a dropped connection; returns None if every attempt fails."""
+        """Like run(), retrying a dropped connection; returns None if every attempt fails, and
+        self.error says why the last one did."""
         for attempt in range(attempts):
             try:
                 return self.run(command, stdin)
-            except (paramiko.SSHException, OSError, EOFError):
-                self.client = None
+            except (paramiko.SSHException, OSError, EOFError) as e:
+                self.client, self.error = None, type(e).__name__ + (f": {e}" if str(e) else "")
                 if attempt + 1 < attempts:
                     time.sleep(15)
         return None
@@ -286,29 +312,20 @@ def start():
             break
         time.sleep(15)
     else:
-        fail(f"Cannot reach workload {workload} over SSH")
-    archive = subprocess.Popen(
-        [
-            "tar",
-            "-C",
-            os.environ["GITHUB_WORKSPACE"],
-            "--exclude=./.git",
-            "--exclude=./build",
-            "-cf",
-            "-",
-            ".",
-        ],
-        stdout=subprocess.PIPE,
-    )
-    code, _, err = pod.run(
-        "mkdir -p /ci/src && touch /ci/env && tar -xf - -C /ci/src",
-        iter(lambda: archive.stdout.read(1 << 20), b""),
-    )
-    if archive.wait() or code:
-        fail(f"Could not hand the build to workload {workload}: {err.decode(errors='replace')[-500:]}")
-    log(f"📦 {clock()} Handed the build to workload {workload}")
+        fail(f"Cannot reach workload {workload} over SSH: {pod.error if pod else 'it has no SSH address'}")
+    if (result := pod.try_run("mkdir -p /ci/src && touch /ci/env", attempts=5)) is None or result[0]:
+        reason = pod.error if result is None else result[2].decode(errors="replace")[-500:]
+        fail(f"Cannot prepare workload {workload}: {reason}")
     with open(STATE, "w") as f:
         json.dump({"workload": workload, "user": pod.user}, f)
+    where = {
+        "url": f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ['GITHUB_REPOSITORY']}",
+        "sha": os.environ["GITHUB_SHA"],
+        "ref": os.environ["GITHUB_REF"],
+    }
+    script = "".join(f"{name}={shlex.quote(value)}\n" for name, value in where.items()) + CHECKOUT
+    if run_step(workload, pod, script.encode()):
+        fail(f"Could not check out {where['sha']} on workload {workload}")
     return workload, pod
 
 
@@ -343,7 +360,11 @@ def main(args):
             script = f.read()
     names = [name for name in os.environ.get("STEP_ENV", "").split() if name in os.environ]
     script = "".join(f"export {name}={shlex.quote(os.environ[name])}\n" for name in names).encode() + script
+    return run_step(workload, pod, script)
 
+
+def run_step(workload, pod, script):
+    """Runs `script` as the workload's next step, streaming its log; returns its exit code."""
     steps = os.path.join(TEMP, "safe-steps")
     n = 1
     if os.path.exists(steps):
@@ -365,7 +386,7 @@ def main(args):
         if result is None:
             failures += 1
             if failures >= 30:
-                fail(f"Lost the SSH connection to workload {workload}")
+                fail(f"Lost the SSH connection to workload {workload}: {pod.error}")
             # A failed node takes the pod and the step with it, and the workload starts again on a new pod.
             status = watch.check()
             if status and f"{pod.user}@" not in ((status.get("pods") or [{}])[0].get("sshCommand") or ""):
