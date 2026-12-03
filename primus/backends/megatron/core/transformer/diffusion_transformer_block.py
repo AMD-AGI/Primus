@@ -187,7 +187,10 @@ class DiffusionTransformerBlock(TransformerBlock):
                     # block) gets them concatenated here instead, so every such layer is called with
                     # context=None and per-block torch.compile builds one graph for all of them
                     # rather than a second one for the first. The same concatenation the layer
-                    # would have done, so the arithmetic is unchanged.
+                    # would have done, so the arithmetic is unchanged. This applies to this
+                    # non-recompute loop only; under recompute_granularity=full
+                    # (_checkpointed_forward_with_conditioning) the first single block still
+                    # concatenates itself, as before.
                     if current_context is not None and getattr(layer, "concat_context_input", False):
                         current_hidden = torch.cat([current_context, current_hidden], dim=0)
                         current_context = None
