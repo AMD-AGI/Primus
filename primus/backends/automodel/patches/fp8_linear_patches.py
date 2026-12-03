@@ -9,8 +9,8 @@ The condition is ``_common.is_active(...)``, not merely "was FP8 requested".
 Exactly one precision can own AutoModel's swap symbol, so the condition has to
 account for a narrower format having been requested at the same time; the
 selector decides, and a losing request is logged rather than silently dropped.
-So are traceable-linear settings changed from their defaults when the swap is not
-applied.
+So are traceable-linear settings, and ``fp8_linear_bf16_names``, changed from their
+defaults when the swap is not applied.
 
 Like every before_train patch it runs before the transformer is built and
 sharded, which is when the swap has to be in place.
@@ -28,6 +28,7 @@ options.declare(
     "fp8_linear_block_size",
     "fp8_linear_impl",
     *fp8_linear.TRACEABLE_ONLY_SETTINGS,
+    *fp8_linear.COMMON_SETTINGS,
     *fp8_linear.DELAYED_SCALING_SETTINGS,
 )
 
