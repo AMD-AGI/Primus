@@ -653,6 +653,16 @@ if [[ -n "${direct_config[env]:-}" ]]; then
     done <<< "${direct_config[env]:-}"
 fi
 
+# PRIMUS_PYTHONPATH_FIRST: base_env.sh (STEP 5) put it first on PYTHONPATH when it was already set then. Env files,
+# direct.env and hooks above can also set it, and STEP 5.5 can put third_party sources ahead of it, so put it first
+# again now that the environment is final; a value they changed or cleared replaces or removes the earlier one.
+if [[ -n "${PRIMUS_PYTHONPATH_FIRST:-}" || -n "${_PRIMUS_PYTHONPATH_FIRST_APPLIED:-}" ]]; then
+    # shellcheck disable=SC1091
+    source "${RUNNER_DIR}/helpers/envs/path_utils.sh"
+    pythonpath_put_first
+    LOG_INFO_RANK0 "[direct] PRIMUS_PYTHONPATH_FIRST applied: PYTHONPATH=${PYTHONPATH}"
+fi
+
 # HipBLASLt stage-2 offline tuning may request skipping main training launch.
 if [[ "${PRIMUS_SKIP_MAIN_LAUNCH:-0}" == "1" ]]; then
     LOG_INFO_RANK0 "[direct] PRIMUS_SKIP_MAIN_LAUNCH=1, skip main training launch."
@@ -753,6 +763,7 @@ elif [[ "$RUN_MODE" == "torchrun" ]]; then
             LOCAL_RANKS="${_kept_words[*]}"
             LOG_INFO_RANK0 "[direct] PRIMUS_LOCAL_RANKS_FILTER replaces the rank filter given in LOCAL_RANKS"
         fi
+    fi
 
     # Build filter argument (only if FILTERS is non-empty)
     if [ "${#FILTERS[@]}" -gt 0 ]; then
