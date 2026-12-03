@@ -110,6 +110,18 @@ the reasons above, a step can be ``timeout`` (diffusion_bench's
 step_timeout), ``killed`` (SIGKILL before it), ``no_metrics`` (succeeded
 without a throughput), ``config_error`` (Hydra rejected the overrides) or
 ``not_run``; a diffusion_dlrm run that failed as a whole has ``steps``.
+
+An ``mlperf`` log (an MLPerf Training benchmark run to its quality target by
+its examples/mlperf recipe) is one row whose numbers come from the MLPerf log
+(``:::MLLOG`` lines): ``time_to_train_min`` from run_start to run_stop (the
+benchmark's result; lower is better), ``mlperf_status`` (run_stop's status),
+``mlperf_samples`` (samples at run_stop), ``mlperf_evals`` and
+``mlperf_last_eval`` (the evaluations and the last eval_accuracy),
+``mlperf_seed``, ``mlperf_benchmark`` and ``mlperf_compliance`` (the
+compliance checker's verdict). A trial that exited 0 without a successful
+run_stop is ``failed``: ``not_converged`` (another status) or ``no_metrics``
+(no run_stop). One that logged another seed than the runner asked for
+(``# MLPerf seed requested``) is ``failed`` with ``seed_mismatch``.
 """
 
 # Keeps the annotations below unevaluated, so the batch runners can call this
@@ -143,7 +155,7 @@ failure = _load_failure_module()
 strip_ansi = failure.strip_ansi
 
 # Bumped whenever a column is added or its meaning changes.
-PARSER_VERSION = 9
+PARSER_VERSION = 10
 
 BANNER_KV_RE = re.compile(r"^#\s*([^:]+?)\s*:\s*(.*?)\s*$")
 PLACEHOLDER_RE = re.compile(r"^\$\{[^:}]+:([^}]*)\}$")
@@ -1182,6 +1194,120 @@ def _spread(values: list[float]) -> dict:
 FAILED_ATTEMPT_RE = re.compile(r"-failed-attempt(\d+)_")
 
 
+# ---------------------------------------------------------------------------
+# mlperf: an MLPerf Training benchmark to its quality target (lib/mlperf.sh)
+# ---------------------------------------------------------------------------
+
+MLPERF_BACKEND = "mlperf"
+MLPERF_FIELDS = (
+    "mlperf_benchmark",
+    "mlperf_seed",
+    "time_to_train_min",
+    "mlperf_status",
+    "mlperf_samples",
+    "mlperf_evals",
+    "mlperf_last_eval",
+    "mlperf_compliance",
+)
+MLLOG_RE = re.compile(r":::MLLOG\s+(\{.*\})\s*$")
+MLPERF_COMPLIANCE_RE = re.compile(r"^# MLPerf compliance \([^)]*\):\s*(.*?)\s*$")
+MLPERF_SEED_REQUESTED_RE = re.compile(r"^# MLPerf seed requested:\s*(\d+)\s*$")
+
+
+def parse_mllog(lines: list[str]) -> list[dict]:
+    """The MLPerf log events in ``lines`` (``:::MLLOG {json}``), in order."""
+    events = []
+    for line in lines:
+        m = MLLOG_RE.search(strip_ansi(line.rstrip()))
+        if not m:
+            continue
+        try:
+            event = json.loads(m.group(1))
+        except ValueError:
+            continue
+        if isinstance(event, dict) and "key" in event:
+            events.append(event)
+    return events
+
+
+def mlperf_summary(events: list[dict]) -> dict:
+    """What a trial's MLPerf log says: benchmark, seed, time to train (run_start
+    to the last run_stop, minutes), run_stop status and samples, evaluations."""
+    first: dict = {}
+    last: dict = {}
+    evals = []
+    for event in events:
+        first.setdefault(event["key"], event)
+        last[event["key"]] = event
+        if event["key"] == "eval_accuracy":
+            evals.append(event.get("value"))
+    start, stop = first.get("run_start"), last.get("run_stop")
+    meta = (stop or {}).get("metadata") or {}
+    minutes = None
+    if (
+        start
+        and stop
+        and isinstance(start.get("time_ms"), (int, float))
+        and isinstance(stop.get("time_ms"), (int, float))
+    ):
+        minutes = round((stop["time_ms"] - start["time_ms"]) / 60000.0, 3)
+    return {
+        "mlperf_benchmark": (first.get("submission_benchmark") or {}).get("value"),
+        "mlperf_seed": (first.get("seed") or {}).get("value"),
+        "time_to_train_min": minutes,
+        "mlperf_status": meta.get("status") if stop else None,
+        "mlperf_samples": meta.get("samples_count"),
+        "mlperf_evals": len(evals),
+        "mlperf_last_eval": evals[-1] if evals else None,
+        "run_started": start is not None,
+    }
+
+
+def _populate_mlperf(result: dict, banner: dict, lines: list[str]) -> None:
+    """Fill an mlperf row from its MLPerf log, and settle its status: a trial
+    that exited 0 passed only with a successful run_stop."""
+    summary = mlperf_summary(parse_mllog(lines))
+    started = summary.pop("run_started")
+    result.update(summary)
+    # The benchmark (the recipe's folder) names the row, not its YAML.
+    result["model_name"] = banner.get("Model") or result["model_name"]
+    requested = None
+    for line in reversed(lines[-200:]):
+        clean = strip_ansi(line.rstrip())
+        m = MLPERF_COMPLIANCE_RE.match(clean)
+        if m and result["mlperf_compliance"] is None:
+            result["mlperf_compliance"] = m.group(1) or None
+        m = MLPERF_SEED_REQUESTED_RE.match(clean)
+        if m and requested is None:
+            requested = int(m.group(1))
+    status = summary["mlperf_status"]
+    logged = summary["mlperf_seed"]
+    if result["status"] == "ok" and requested is not None and logged is not None and logged != requested:
+        # The recipe ignored SEED (e.g. a launcher that always passes $RANDOM):
+        # the number is not the one asked for, whatever the outcome.
+        result["status"] = "failed"
+        result["failure_reason"] = "seed_mismatch"
+        result["failure_detail"] = f"the trial logged seed {logged}, the runner asked for {requested}"
+    elif result["status"] == "ok" and status != "success":
+        result["status"] = "failed"
+        if status:
+            result["failure_reason"] = "not_converged"
+            result["failure_detail"] = (
+                f"run_stop status {status} after {summary['mlperf_samples']} samples, "
+                f"{summary['mlperf_evals']} evaluations (last eval_accuracy {summary['mlperf_last_eval']})"
+            )
+        else:
+            result["failure_reason"] = "no_metrics"
+            result["failure_detail"] = "the trial exited 0 but its MLPerf log has no run_stop"
+    if result["status"] in ("failed", "interrupted", "incomplete") and result["failure_reason"] != "not_run":
+        if summary["mlperf_evals"]:
+            result["failed_at"] = f"after {summary['mlperf_evals']} evaluations"
+        elif started:
+            result["failed_at"] = "training"
+        else:
+            result["failed_at"] = "setup"
+
+
 def parse_log_file(filepath: str) -> dict | None:
     """Parse a single log file and return extracted metadata + statistics."""
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
@@ -1263,6 +1389,7 @@ def parse_log_file(filepath: str) -> dict | None:
         "failed_at": None,
         "failing_rank": None,
         "failing_host": None,
+        **{field: None for field in MLPERF_FIELDS},
     }
 
     config_text = parse_config_section(lines)
@@ -1350,6 +1477,9 @@ def parse_log_file(filepath: str) -> dict | None:
             result["throughput_note"] = RECOMMENDATION_NOTE
     elif backend == DIFFUSION_DLRM_BACKEND:
         # Expanded into one row per model by parse_log.
+        return result
+    elif backend == MLPERF_BACKEND:
+        _populate_mlperf(result, banner or {}, lines)
         return result
     else:
         return None
@@ -1796,6 +1926,8 @@ CSV_FIELDS = [
     # Added in parser version 8.
     "failing_rank",
     "failing_host",
+    # Added in parser version 10, for mlperf rows.
+    *MLPERF_FIELDS,
 ]
 
 

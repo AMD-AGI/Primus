@@ -395,6 +395,28 @@ EXPECTED_ENV_PRIMUS_V26_9: Dict[str, str] = {
 }
 
 
+# ---- ROCm 10.3 / torch 2.16 (rocm/primus:v26.10, HIP 7.18). Another hipBLASLt build (100500-2d3b6e98). The kernel
+# of v26.9's 33058 (Custom_Cijk_Alik_Bljk_F8B8BS_BH_SAB_NTD_UserArgs_shortname0_gfx950) is still shipped, as 34899
+# (its 11 Custom solutions sit 1841 indices up: 33030..33066 -> 34871..34907), but this build refuses every one of
+# them on these problems (matmulIsAlgoSupported status 3 at all three shapes, with getAlgosFromIndex's own record
+# too). The rows run 34870 instead (Cijk_..._MT256x256x128_MI16x16x1_CMS_SN_..., a Tensile kernel, K summed in
+# order): bit for bit 33058's output on v26.9 at every M checked (K 512 / N 256: 16,384 .. 2,492,120, the three
+# X2L-B phase-2 points included; K 1024 / N 512 and K 2048 / N 512: up to 3,000,000; integer-hash operands, so a
+# K-order change shows), except K 2048 at M 16,384, where every candidate differs from 33058 (uvqk's row is a speed
+# pin, not a bitwise one). The fastest of the 219 solutions equal to 33058 at 131,072 / 262,144 rows: 0.430 ms for
+# the three shapes against 0.455 for 33058 on v26.9 and 0.471 for this build's heuristic. Without a table for this
+# stack no pin applied: the heuristic (K loop rotated per tile) ran these dgrads, so the X2L-B phase-2 self-check
+# failed closed ("1767408 of 2356560 gated rows differ") and L11's dy no longer matched the dgrad bit for bit.
+EXPECTED_ENV_PRIMUS_V26_10: Dict[str, str] = {
+    "PT_VERSION": "2.16.0",
+    "HIP_VERSION": "718",
+    "HIPBLASLT_VERSION": "100500-2d3b6e98",
+    "GCN_ARCH_NAME": "gfx950:sramecc+:xnack-",
+    "ROCBLAS_VERSION": "5.9.0.2d3b6e98",
+}
+_SCALED_MM_PINS_PRIMUS_V26_10: List[ScaledMmPin] = [p._replace(solution=34870) for p in _SCALED_MM_PINS_ROCM102]
+
+
 class _Stack(NamedTuple):
     name: str
     env: Dict[str, str]
@@ -408,6 +430,8 @@ _STACKS: List[_Stack] = [
            EXPECTED_ENV_ROCM102, _PINS_ROCM102, _SCALED_MM_PINS_ROCM102),
     _Stack("ROCm 10.2 / torch 2.16 (rocm/primus:v26.9)",
            EXPECTED_ENV_PRIMUS_V26_9, _PINS_ROCM102, _SCALED_MM_PINS_ROCM102),
+    _Stack("ROCm 10.3 / torch 2.16 (rocm/primus:v26.10)",
+           EXPECTED_ENV_PRIMUS_V26_10, _PINS_ROCM102, _SCALED_MM_PINS_PRIMUS_V26_10),
 ]
 
 _active: List[Tuple[str, str, str, str]] = []
