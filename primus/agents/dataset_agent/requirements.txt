@@ -1,0 +1,9 @@
+datasets
+huggingface_hub
+transformers
+pyyaml
+pytest
+black==24.8.0
+isort
+# Optional: LLM layer (--llm on/auto) for ambiguous schemas
+claude-agent-sdk
