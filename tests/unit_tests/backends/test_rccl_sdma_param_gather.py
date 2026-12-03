@@ -338,6 +338,67 @@ def test_eager_world_probe_keeps_current_device_without_local_rank(monkeypatch):
     ]
 
 
+def _select_device(monkeypatch, local_rank, device_count=8, current_device=2):
+    """Call _select_local_device with the GPU calls recorded; return (device, set_calls)."""
+    calls = []
+    if local_rank is None:
+        monkeypatch.delenv("LOCAL_RANK", raising=False)
+    else:
+        monkeypatch.setenv("LOCAL_RANK", local_rank)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current_device)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: device_count)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda d: calls.append(torch.device(d).index))
+    device = rccl_sdma_param_all_gather_patches._select_local_device()
+    return device, calls
+
+
+@pytest.mark.parametrize("local_rank, device_count", [("0", 8), ("3", 8), ("7", 8), (" 5 ", 8)])
+def test_select_local_device_uses_in_range_local_rank(monkeypatch, local_rank, device_count):
+    device, calls = _select_device(monkeypatch, local_rank, device_count)
+
+    assert device == torch.device("cuda", int(local_rank))
+    assert calls == [int(local_rank)]
+
+
+@pytest.mark.parametrize("local_rank", ["0", "3", "-1"])
+def test_select_local_device_single_visible_gpu_uses_device_zero(monkeypatch, local_rank):
+    device, calls = _select_device(monkeypatch, local_rank, device_count=1)
+
+    assert device == torch.device("cuda", 0)
+    assert calls == [0]
+
+
+@pytest.mark.parametrize("local_rank, device_count", [("9", 8), ("8", 8), ("-1", 8), ("2", 2), ("1", 0)])
+def test_select_local_device_rejects_out_of_range_local_rank(monkeypatch, local_rank, device_count):
+    with pytest.raises(RuntimeError, match="LOCAL_RANK") as excinfo:
+        _select_device(monkeypatch, local_rank, device_count)
+
+    assert f"LOCAL_RANK={local_rank}" in str(excinfo.value)
+    assert str(device_count) in str(excinfo.value)
+
+
+def test_select_local_device_rejects_non_integer_local_rank(monkeypatch):
+    with pytest.raises(RuntimeError, match="LOCAL_RANK"):
+        _select_device(monkeypatch, "abc")
+
+
+@pytest.mark.parametrize("local_rank", [None, "", "  "])
+def test_select_local_device_keeps_current_device_when_local_rank_unset(monkeypatch, local_rank):
+    device, calls = _select_device(monkeypatch, local_rank, current_device=2)
+
+    assert device == torch.device("cuda", 2)
+    assert calls == [2]
+
+
+def test_eager_world_probe_rejects_out_of_range_local_rank(monkeypatch):
+    # Both callers go through _select_local_device; the probe must fail loudly
+    # before allocating anything on a wrong GPU.
+    monkeypatch.setenv("LOCAL_RANK", "9")
+
+    with pytest.raises(RuntimeError, match="LOCAL_RANK"):
+        _run_eager_world_probe(monkeypatch, current_device=0)
+
+
 def test_param_buffer_wrapper_rendezvouses_and_marks_buckets(monkeypatch):
     import megatron.core.distributed.param_and_grad_buffer as pgb
 
