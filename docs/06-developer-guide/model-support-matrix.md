@@ -48,8 +48,8 @@ For **TorchTitan**, the MI300X, MI325X, and MI355X example directories carry the
 | `glm5_3_flash.yaml` | `primus/configs/models/megatron/glm5_3_flash.yaml` | Hybrid MoE preset (GLM-5.3-Flash, 45 layers, KDA + DSA with mHC) | MI355X | BF16 |
 | `glm5_3_flash_8L.yaml` | `primus/configs/models/megatron/glm5_3_flash_8L.yaml` | First 8 layers of GLM-5.3-Flash, for smoke tests | MI355X (`PRIMUS_MODEL=glm5_3_flash_8L`) | BF16 |
 | `glm5_next_base.yaml` | `primus/configs/models/megatron/glm5_next_base.yaml` | Base fragment | — | — |
-| `gpt_oss_20B.yaml` | `primus/configs/models/megatron/gpt_oss_20B.yaml` | Model preset | MI300X, MI325X, MI355X, gfx1250 | BF16, FP8 |
-| `gpt_oss_120B.yaml` | `primus/configs/models/megatron/gpt_oss_120B.yaml` | Model preset | MI355X, gfx1250 | BF16, FP8 |
+| `gpt_oss_20B.yaml` | `primus/configs/models/megatron/gpt_oss_20B.yaml` | Model preset | MI300X, MI325X, MI355X, gfx1250 | BF16, FP8 (BF16 only on gfx1250) |
+| `gpt_oss_120B.yaml` | `primus/configs/models/megatron/gpt_oss_120B.yaml` | Model preset | MI355X, gfx1250 | BF16, FP8 (BF16 only on gfx1250) |
 | `grok1.yaml` | `primus/configs/models/megatron/grok1.yaml` | Model preset | MI300X, MI325X, MI355X | BF16, FP8 |
 | `grok2.yaml` | `primus/configs/models/megatron/grok2.yaml` | Model preset | MI300X, MI325X, MI355X | BF16, FP8 |
 | `grok_base.yaml` | `primus/configs/models/megatron/grok_base.yaml` | Base fragment | — | — |
@@ -75,7 +75,7 @@ For **TorchTitan**, the MI300X, MI325X, and MI355X example directories carry the
 | `llama3_8B.yaml` | `primus/configs/models/megatron/llama3_8B.yaml` | Model preset | MI300X, MI325X, MI355X | BF16, FP8 |
 | `llama3_70B.yaml` | `primus/configs/models/megatron/llama3_70B.yaml` | Model preset | MI300X, MI325X, MI355X | BF16, FP8 |
 | `llama3_base.yaml` | `primus/configs/models/megatron/llama3_base.yaml` | Base fragment | — | — |
-| `llama3.1_8B.yaml` | `primus/configs/models/megatron/llama3.1_8B.yaml` | Model preset | MI300X, MI325X, MI355X, gfx1250 | BF16, FP8 |
+| `llama3.1_8B.yaml` | `primus/configs/models/megatron/llama3.1_8B.yaml` | Model preset | MI300X, MI325X, MI355X, gfx1250 | BF16, FP8 (BF16 only on gfx1250) |
 | `llama3.1_70B.yaml` | `primus/configs/models/megatron/llama3.1_70B.yaml` | Model preset | MI300X, MI325X, MI355X | BF16, FP8 |
 | `llama3.1_405B.yaml` | `primus/configs/models/megatron/llama3.1_405B.yaml` | Model preset | MI300X, MI325X, MI355X | BF16, FP8 |
 | `llama3.2_1B.yaml` | `primus/configs/models/megatron/llama3.2_1B.yaml` | Model preset | MI300X, MI325X, MI355X | BF16, FP8 |
@@ -88,8 +88,8 @@ For **TorchTitan**, the MI300X, MI325X, and MI355X example directories carry the
 | `mamba_370M.yaml` | `primus/configs/models/megatron/mamba_370M.yaml` | Model preset | MI300X, MI325X, MI355X | Set in experiment overrides |
 | `mamba_base.yaml` | `primus/configs/models/megatron/mamba_base.yaml` | Base fragment | — | — |
 | `minimax_m2.5.yaml` | `primus/configs/models/megatron/minimax_m2.5.yaml` | MoE model preset | MI355X | BF16, FP8 |
-| `minimax_m3.yaml` | `primus/configs/models/megatron/minimax_m3.yaml` | MoE model preset | MI355X, gfx1250 | BF16, FP8 |
-| `minimax_m3.1_flash.yaml` | `primus/configs/models/megatron/minimax_m3.1_flash.yaml` | MoE model preset (`extends` `minimax_m3.yaml`) | MI355X, gfx1250 | BF16, FP8 |
+| `minimax_m3.yaml` | `primus/configs/models/megatron/minimax_m3.yaml` | MoE model preset | MI355X, gfx1250 | BF16, FP8 (BF16 only on gfx1250) |
+| `minimax_m3.1_flash.yaml` | `primus/configs/models/megatron/minimax_m3.1_flash.yaml` | MoE model preset (`extends` `minimax_m3.yaml`) | MI355X, gfx1250 | BF16, FP8 (BF16 only on gfx1250) |
 | `mixtral_8x7B_v0.1.yaml` | `primus/configs/models/megatron/mixtral_8x7B_v0.1.yaml` | MoE model preset | MI300X, MI325X, MI355X | BF16, FP8 |
 | `mixtral_8x22B_v0.1.yaml` | `primus/configs/models/megatron/mixtral_8x22B_v0.1.yaml` | MoE model preset | MI300X, MI325X, MI355X | BF16, FP8 |
 | `mixtral_base.yaml` | `primus/configs/models/megatron/mixtral_base.yaml` | Base fragment | — | — |
