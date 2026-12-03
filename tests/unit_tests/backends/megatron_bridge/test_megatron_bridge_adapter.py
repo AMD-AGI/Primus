@@ -254,3 +254,119 @@ def test_load_trainer_class_invalid_stage_raises(adapter, monkeypatch):
     a = adapter.MegatronBridgeAdapter()
     with pytest.raises(ValueError, match="Invalid stage"):
         a.load_trainer_class("not-a-real-stage")
+
+
+# ---------------------------------------------------------------------------
+# _install_nvrx_inprocess_stub: nvidia-resiliency-ext 0.7.1 removed the
+# ``inprocess`` subpackage that Megatron-Bridge's pretrain.py imports. Each test
+# builds a throwaway ``nvidia_resiliency_ext`` package under tmp_path so the
+# result doesn't depend on which nvidia-resiliency-ext (if any) is installed.
+# ---------------------------------------------------------------------------
+def _nvrx_keys():
+    return [k for k in sys.modules if k == "nvidia_resiliency_ext" or k.startswith("nvidia_resiliency_ext.")]
+
+
+@pytest.fixture
+def fake_nvrx(tmp_path, monkeypatch):
+    """Factory that puts a throwaway ``nvidia_resiliency_ext`` package on sys.path."""
+    import importlib
+
+    for key in _nvrx_keys():
+        monkeypatch.delitem(sys.modules, key)
+
+    def _make(inprocess: str | None = None) -> None:
+        """inprocess: None (removed), "ok", "broken" (raises on import) or "leftover" (no __init__.py)."""
+        pkg = tmp_path / "nvidia_resiliency_ext"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("")
+        if inprocess is not None:
+            (pkg / "inprocess").mkdir()
+            init = {
+                "ok": "class CallWrapper:\n    pass\n",
+                "broken": "raise ImportError('real inprocess import error')\n",
+            }.get(inprocess)
+            if init is not None:
+                (pkg / "inprocess" / "__init__.py").write_text(init)
+            else:
+                (pkg / "inprocess" / "__pycache__").mkdir()
+        monkeypatch.syspath_prepend(str(tmp_path))
+        importlib.invalidate_caches()
+
+    yield _make
+
+    for key in _nvrx_keys():
+        sys.modules.pop(key, None)
+
+
+def test_install_nvrx_inprocess_stub_when_inprocess_removed(adapter, fake_nvrx):
+    from typing import Optional
+
+    fake_nvrx()
+
+    assert adapter._install_nvrx_inprocess_stub() is True
+    stub = sys.modules["nvidia_resiliency_ext.inprocess"]
+    assert sys.modules["nvidia_resiliency_ext"].inprocess is stub
+
+    # Bridge's module-level import resolves, and the sentinel works in the
+    # annotations Bridge uses (Optional[CallWrapper] / CallWrapper | None).
+    from nvidia_resiliency_ext.inprocess import CallWrapper
+
+    assert isinstance(CallWrapper, type)
+    assert Optional[CallWrapper] == (CallWrapper | None)
+    with pytest.raises(RuntimeError, match="0.7.1"):
+        CallWrapper()
+
+    # Anything else (i.e. actually enabling in-process restart) fails with the
+    # explanation; hasattr() stays False and dunders pass through.
+    with pytest.raises(AttributeError, match="removed in-process restart"):
+        stub.Wrapper
+    assert hasattr(stub, "Wrapper") is False
+    with pytest.raises(AttributeError):
+        stub.__some_missing_dunder__
+
+    # find_spec() on the stub returns its spec instead of raising ValueError
+    import importlib.util
+
+    assert importlib.util.find_spec("nvidia_resiliency_ext.inprocess") is not None
+
+    # second call: already in sys.modules -> no-op
+    assert adapter._install_nvrx_inprocess_stub() is False
+
+
+def test_install_nvrx_inprocess_stub_noop_when_inprocess_present(adapter, fake_nvrx):
+    fake_nvrx("ok")
+
+    assert adapter._install_nvrx_inprocess_stub() is False
+    # left alone, and not imported eagerly
+    assert "nvidia_resiliency_ext.inprocess" not in sys.modules
+    from nvidia_resiliency_ext.inprocess import CallWrapper
+
+    assert CallWrapper is not adapter._NvrxCallWrapperSentinel
+
+
+def test_install_nvrx_inprocess_stub_does_not_mask_broken_inprocess(adapter, fake_nvrx):
+    fake_nvrx("broken")
+
+    assert adapter._install_nvrx_inprocess_stub() is False
+    # the real import error surfaces instead of the 0.7.1 removal message
+    with pytest.raises(ImportError, match="real inprocess import error"):
+        import nvidia_resiliency_ext.inprocess  # noqa: F401
+
+
+def test_install_nvrx_inprocess_stub_when_only_leftover_dir(adapter, fake_nvrx):
+    # an inprocess/ dir with no __init__.py (stale __pycache__) is a namespace
+    # package to find_spec(), but CallWrapper isn't there: treat it as removed
+    fake_nvrx("leftover")
+
+    assert adapter._install_nvrx_inprocess_stub() is True
+    from nvidia_resiliency_ext.inprocess import CallWrapper
+
+    assert CallWrapper is adapter._NvrxCallWrapperSentinel
+
+
+def test_install_nvrx_inprocess_stub_noop_when_package_missing(adapter, fake_nvrx, monkeypatch):
+    # sys.modules[name] = None makes ``import name`` raise ImportError
+    monkeypatch.setitem(sys.modules, "nvidia_resiliency_ext", None)
+
+    assert adapter._install_nvrx_inprocess_stub() is False
+    assert "nvidia_resiliency_ext.inprocess" not in sys.modules
