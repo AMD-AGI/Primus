@@ -3127,7 +3127,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         return hidden_states.view(self.hidden_shape)
 
 
-class PrimusTurboSdmaEpTokenDispatcher(MoETokenDispatcher):
+class PrimusTurboZeroEPTokenDispatcher(MoETokenDispatcher):
     """
     PrimusTurbo token dispatcher over the SDMA copy engines (gfx1250).
 
@@ -3151,30 +3151,30 @@ class PrimusTurboSdmaEpTokenDispatcher(MoETokenDispatcher):
         args = get_args()
 
         if self.ep_size <= 1:
-            raise ValueError("SDMA EP token dispatcher requires EP > 1")
-        assert self.tp_size == 1, "SDMA EP token dispatcher supports tensor parallel size 1 only"
+            raise ValueError("ZeroEP token dispatcher requires EP > 1")
+        assert self.tp_size == 1, "ZeroEP token dispatcher supports tensor parallel size 1 only"
         assert (
             args.pipeline_model_parallel_size == 1
-        ), "SDMA EP token dispatcher keeps one micro-batch in flight: pipeline parallel size must be 1"
+        ), "ZeroEP token dispatcher keeps one micro-batch in flight: pipeline parallel size must be 1"
         assert (
             self.config.moe_pad_expert_input_to_capacity is False
-        ), "SDMA EP token dispatcher does not support --moe-pad-expert-input-to-capacity"
+        ), "ZeroEP token dispatcher does not support --moe-pad-expert-input-to-capacity"
         assert (
             not args.moe_router_padding_for_quantization
-        ), "SDMA EP token dispatcher does not pad expert inputs for quantization"
+        ), "ZeroEP token dispatcher does not pad expert inputs for quantization"
 
         max_tokens = args.seq_length // args.context_parallel_size * args.micro_batch_size
-        self.sdma_dispatcher = primus_turbo_torch.modules.SdmaEpTokenDispatcher(
+        self.zero_ep_dispatcher = primus_turbo_torch.modules.ZeroEPTokenDispatcher(
             num_experts=config.num_moe_experts,
             router_topk=config.moe_router_topk,
             ep_group=self.ep_group,
             hidden_size=config.hidden_size,
             max_tokens=max_tokens,
-            num_queues=args.turbo_sdma_ep_num_queues,
-            recv_rows=args.turbo_sdma_ep_recv_rows or None,
+            num_queues=args.turbo_zero_ep_num_queues,
+            recv_rows=args.turbo_zero_ep_recv_rows or None,
         )
         # Placeholder: may get referenced in some Megatron code paths.
-        self._comm_manager = self.sdma_dispatcher
+        self._comm_manager = self.zero_ep_dispatcher
 
         self.moe_router_force_load_balancing = args.moe_router_force_load_balancing
         self.moe_router_force_load_balancing_type = getattr(
@@ -3205,7 +3205,7 @@ class PrimusTurboSdmaEpTokenDispatcher(MoETokenDispatcher):
                 % self.config.num_moe_experts
             )
 
-        return self.sdma_dispatcher._pre_dispatch(hidden_states, probs, routing_map, token_indices)
+        return self.zero_ep_dispatcher._pre_dispatch(hidden_states, probs, routing_map, token_indices)
 
     def token_dispatch(
         self,
@@ -3215,18 +3215,18 @@ class PrimusTurboSdmaEpTokenDispatcher(MoETokenDispatcher):
         allocate_on_comm_stream: bool = True,
     ):
         """Sends each token to its experts' ranks; returns the received rows and their probabilities."""
-        self.sdma_dispatcher._exec_dispatch_post(hidden_states, probs)
+        self.zero_ep_dispatcher._exec_dispatch_post(hidden_states, probs)
         if self.shared_experts is not None:
             # The copies need no CUs, so the shared expert stays on the current stream: a side
             # stream would only let the combine's spinning workgroups crowd out its GEMMs.
             self.shared_experts.stream = torch.cuda.current_stream()
             self.shared_experts.pre_forward_comm(hidden_states, wait_current_stream=False)
             self.shared_experts.linear_fc1_forward_and_act()
-        return self.sdma_dispatcher._exec_dispatch_wait()
+        return self.zero_ep_dispatcher._exec_dispatch_wait()
 
     def dispatch_postprocess(self, hidden_states: torch.Tensor, probs: torch.Tensor):
         """Returns the received rows, the device per-expert row counts, and the permuted probabilities."""
-        permuted_input, tokens_per_expert, permuted_probs = self.sdma_dispatcher._post_dispatch(
+        permuted_input, tokens_per_expert, permuted_probs = self.zero_ep_dispatcher._post_dispatch(
             hidden_states, probs
         )
         if self.config.moe_router_dtype == "fp64":
@@ -3234,7 +3234,7 @@ class PrimusTurboSdmaEpTokenDispatcher(MoETokenDispatcher):
         return permuted_input, tokens_per_expert, permuted_probs
 
     def combine_preprocess(self, hidden_states: torch.Tensor):
-        return self.sdma_dispatcher._pre_combine(hidden_states)
+        return self.zero_ep_dispatcher._pre_combine(hidden_states)
 
     def token_combine(
         self,
@@ -3243,14 +3243,14 @@ class PrimusTurboSdmaEpTokenDispatcher(MoETokenDispatcher):
         allocate_on_comm_stream: bool = True,
     ):
         """Sums each token's expert outputs back on its source rank."""
-        self.sdma_dispatcher._exec_combine_post(hidden_states)
+        self.zero_ep_dispatcher._exec_combine_post(hidden_states)
         if self.shared_experts is not None:
             self.shared_experts.linear_fc2_forward()
             self.shared_experts.post_forward_comm()
-        return self.sdma_dispatcher._exec_combine_final()
+        return self.zero_ep_dispatcher._exec_combine_final()
 
     def combine_postprocess(self, hidden_states: torch.Tensor):
-        hidden_states = self.sdma_dispatcher._post_combine(hidden_states)
+        hidden_states = self.zero_ep_dispatcher._post_combine(hidden_states)
         if self.shared_experts is not None:
             hidden_states = hidden_states + self.shared_experts.get_output().view_as(hidden_states)
         return hidden_states.view(self.hidden_shape)
