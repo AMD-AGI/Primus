@@ -36,6 +36,10 @@ fused_lerope: true
 # limits (bf16, micro-batch 1, 2 or 4, sequence past index_topk up to 8192, a multiple of 256); false: Megatron's
 # fused_qk_topk_naive everywhere
 dsa_indexer_kernel: true
+# the top-k sparse attention (forward and backward) through the MI355X kernels (dsa_sparse_attention_kernel)
+# inside their limits (8 heads per rank, i.e. TP 8; bf16, batch 1, no attention dropout, sequence past
+# index_topk up to 8192, a multiple of 256); false: the eager keep-mask path everywhere
+dsa_sparse_attention_kernel: true
 
 # DSA indexer (eager reference path)
 index_norm_eps: 1.0e-06

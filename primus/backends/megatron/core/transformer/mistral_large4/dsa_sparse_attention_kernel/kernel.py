@@ -1,0 +1,198 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+"""The top-k sparse attention kernels' wrapper: ``build(s, b, H, device) -> f``; ``f(q, k, v, idx) -> (o, lse)``,
+differentiable in q, k and v.
+
+``build`` loads the four code objects (``k2v0_abi.py`` names them and their argument layouts) through the HIP runtime
+torch has loaded. ``f``'s forward checks its inputs' metadata (shape, dtype, device, contiguity; it reads no value),
+allocates the output, the log-sum-exp and the state its backward needs (the keys' bitmask and the rows' scaled
+log-sum-exp), and launches the mask build and the forward on the current stream; the backward allocates the
+gradients and a row-term scratch and launches the row term (output · output gradient) and one kernel whose
+workgroups compute dk and dv (key-outer) and dq (query-outer). No framework operation computes any part of the op.
+"""
+import ctypes
+import os
+import types
+
+import torch
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_D = 128
+_H = 8
+_TOPK = 2048
+_S_BLOCK = 256
+_S_MAX = 8192
+
+
+def _load_abi():
+    # the table's text, executed into a plain namespace: no import machinery, no cache
+    ns = {"__name__": "k2v0_abi"}
+    with open(os.path.join(_HERE, "k2v0_abi.py")) as fh:
+        exec(compile(fh.read(), "k2v0_abi.py", "exec"), ns)
+    return types.SimpleNamespace(T=ns["T"], KERNELS=ns["KERNELS"])
+
+
+def _mapped_runtime():
+    """The runtime library file the framework has mapped into this process, by its mapped path (never by a bare
+    name: a second copy would be a second runtime)."""
+    paths = set()
+    with open("/proc/self/maps") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) >= 6 and os.path.basename(parts[5]).startswith("libamdhip64.so"):
+                paths.add(parts[5])
+    if len(paths) != 1:
+        raise RuntimeError("k2v0: expected one mapped runtime library, found %d" % len(paths))
+    return ctypes.CDLL(paths.pop())
+
+
+def build(s, b, H, device):
+    if not (isinstance(s, int) and isinstance(b, int) and isinstance(H, int)):
+        raise ValueError("k2v0: s, b and H are Python ints")
+    if b != 1 or H != _H or s < _S_BLOCK or s > _S_MAX or s % _S_BLOCK != 0:
+        raise ValueError("k2v0: refused: b must be 1, H 8, s a multiple of 256 from 256 to 8192")
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError("k2v0: refused: a device of the framework's accelerator kind is required")
+    abi = _load_abi()
+    T = abi.T
+
+    # Load the staged objects inside the framework's own device context manager: it selects the device for the
+    # load, restores the earlier one on exit and sets nothing that outlives build().
+    funcs, keep = {}, []
+    with torch.cuda.device(dev):
+        # maps the runtime, makes the context; dev as the framework resolves it
+        dev = torch.empty(1, device=dev).device
+        hip = _mapped_runtime()
+        hip.hipModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        hip.hipModuleLoadData.restype = ctypes.c_int
+        hip.hipModuleGetFunction.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+        ]
+        hip.hipModuleGetFunction.restype = ctypes.c_int
+        hip.hipModuleLaunchKernel.argtypes = (
+            [ctypes.c_void_p]
+            + [ctypes.c_uint32] * 7
+            + [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        )
+        hip.hipModuleLaunchKernel.restype = ctypes.c_int
+        for name, spec in abi.KERNELS.items():
+            with open(os.path.join(_HERE, spec["file"]), "rb") as fh:
+                image = ctypes.create_string_buffer(fh.read())
+            module, fn = ctypes.c_void_p(), ctypes.c_void_p()
+            if hip.hipModuleLoadData(ctypes.byref(module), image) != 0:
+                raise RuntimeError("k2v0: the runtime refused the code object %s" % spec["file"])
+            if hip.hipModuleGetFunction(ctypes.byref(fn), module, spec["symbol"].encode()) != 0:
+                raise RuntimeError("k2v0: no kernel %s in %s" % (spec["symbol"], spec["file"]))
+            funcs[name] = fn
+            keep.append((image, module))
+
+    stride = b * H * _D  # elements per sequence position
+    words = s // 32
+
+    def _launch(name, grid, values):
+        spec = abi.KERNELS[name]
+        if len(values) != len(spec["args"]):
+            raise RuntimeError("k2v0: argument count of %s" % name)
+        cells = []
+        for (_, kind), val in zip(spec["args"], values):
+            if kind == T:
+                cells.append(ctypes.c_void_p(val.data_ptr()))
+                cells.append(ctypes.c_int32(val.numel()))
+            else:
+                cells.append(ctypes.c_int32(int(val)))
+        params = (ctypes.c_void_p * len(cells))(
+            *[ctypes.cast(ctypes.pointer(c), ctypes.c_void_p) for c in cells]
+        )
+        # the framework's current stream, taken at the call
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        rc = hip.hipModuleLaunchKernel(
+            funcs[name],
+            grid[0],
+            grid[1],
+            grid[2],
+            spec["block"],
+            1,
+            1,
+            0,
+            ctypes.c_void_p(stream),
+            params,
+            None,
+        )
+        if rc != 0:
+            raise RuntimeError("k2v0: the launch of %s failed (%d)" % (name, rc))
+
+    def _guard(t, shape, dtype, what):
+        if (
+            not isinstance(t, torch.Tensor)
+            or tuple(t.shape) != shape
+            or t.dtype != dtype
+            or t.device != dev
+            or not t.is_contiguous()
+        ):
+            raise ValueError(
+                "k2v0: refused: %s must be %s %s, contiguous, on the device" % (what, dtype, shape)
+            )
+
+    qkv_shape = (s, b, H, _D)
+    o_shape = (s, b, H * _D)
+
+    def _forward(q, k, v, idx):
+        _guard(q, qkv_shape, torch.bfloat16, "q")
+        _guard(k, qkv_shape, torch.bfloat16, "k")
+        _guard(v, qkv_shape, torch.bfloat16, "v")
+        _guard(idx, (b, s, _TOPK), torch.int32, "idx")
+        o = torch.empty(o_shape, dtype=torch.bfloat16, device=dev)
+        lse = torch.empty((b, H, s), dtype=torch.float32, device=dev)
+        mask = torch.empty((b, s, words), dtype=torch.int32, device=dev)  # kept state
+        nl2 = torch.empty((b, H, s), dtype=torch.float32, device=dev)  # kept state
+        _launch("mask", (s // 16, 1, 1), [idx, mask, s])
+        _launch(
+            "fwd", (H, s // 128, b), [q, k, v, o, lse, o, o, o, o, o, mask, nl2, s, s, stride, stride, _D, 0]
+        )
+        return o, lse, mask, nl2
+
+    def _backward(g, q, k, v, o, mask, nl2):
+        _guard(g, o_shape, torch.bfloat16, "the output gradient")
+        delta = torch.empty((b, H, s), dtype=torch.float32, device=dev)  # the backward's declared scratch
+        dq = torch.empty(qkv_shape, dtype=torch.bfloat16, device=dev)
+        dk = torch.empty(qkv_shape, dtype=torch.bfloat16, device=dev)
+        dv = torch.empty(qkv_shape, dtype=torch.bfloat16, device=dev)
+        _launch("delta", (b * 4 * (s // 8), 1, 1), [o, g, delta, delta, b, s])
+        _launch(
+            "kvqo",
+            (2 * b * (s // 128) * H, 1, 1),  # the key-outer role's workgroups, then the query-outer's
+            [q, k, v, g, nl2, delta, dk, dv, mask, mask, mask, dq, s, s, s, stride, stride, _D],
+        )
+        return dq, dk, dv
+
+    class _K2V0(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, q, k, v, idx):
+            o, lse, mask, nl2 = _forward(q, k, v, idx)
+            # the kept state too: saved-tensor hooks see all of it
+            ctx.save_for_backward(q, k, v, o, mask, nl2)
+            ctx.mark_non_differentiable(lse)
+            ctx.set_materialize_grads(False)  # no zero tensor for lse's gradient
+            return o, lse
+
+        @staticmethod
+        def backward(ctx, g_o, g_lse):
+            q, k, v, o, mask, nl2 = ctx.saved_tensors
+            try:
+                dq, dk, dv = _backward(g_o, q, k, v, o, mask, nl2)
+            except RuntimeError:  # a launch failure: the caller turns the device off, then it is raised
+                getattr(f, "on_failure", lambda: None)()
+                raise
+            return dq, dk, dv, None
+
+    def f(q, k, v, idx):
+        return _K2V0.apply(q, k, v, idx)
+
+    f._k2v0_keep = keep  # the loaded images and modules live as long as f
+    return f
