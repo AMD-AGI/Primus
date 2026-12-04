@@ -94,8 +94,9 @@ pipeline_forward_prefix_layers: 0
 # (enable_primus_turbo, use_turbo_grouped_gemm, fp8_recipe: tensorwise), the distributed optimizer
 # with overlap_param_gather, and more than one micro-batch a step to have any effect; refused with
 # FSDP, fp8_param_gather / fp4_param_gather, the precision-aware optimizer, log_params_norm,
-# weight_deosc, pp_warmup, first_last_layers_bf16 and the copy-engine gather backends. Adds one uint8
-# copy of the expert weights a rank's stage holds (half their BFloat16 size).
+# weight_deosc, pp_warmup, first_last_layers_bf16 and the copy-engine gather backends (a refused
+# configuration stops the run at start-up). Adds one uint8 copy of the expert weights a rank's stage
+# holds (half their BFloat16 size).
 expert_fp8_param_gather: false
 # Tests only: for the first N steps whose expert gather is the 8-bit one, also run the BFloat16 gather
 # and the whole-tensor quantize, compare the two caches byte for byte on every rank, and raise on a
@@ -192,7 +193,8 @@ weight_deosc_state_slabs: true
 # defer_output_wgrad_microbatches. Requires two or more pipeline stages (non-interleaved, Megatron
 # DDP), tensor parallel size 1, overlap_grad_reduce with align_grad_reduce and
 # untie_embeddings_and_output_weights; refused with gradient_accumulation_fusion,
-# defer_embedding_wgrad_compute, grad_accum_group, fp8_output_proj and multi-token prediction.
+# defer_embedding_wgrad_compute, grad_accum_group, fp8_output_proj, enable_fused_linear_ce and
+# multi-token prediction. A refused configuration stops the run at start-up.
 defer_output_wgrad_compute: false
 # Defer only the last k micro-batches (0: all of them): k micro-batches' operands are kept instead
 # of all, for a proportionally smaller gain.

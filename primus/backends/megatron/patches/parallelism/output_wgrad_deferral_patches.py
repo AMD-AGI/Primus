@@ -19,11 +19,13 @@ is also computed in each backward and accumulated beside; at the drain the two a
 are compared bit for bit, and a difference raises.
 """
 
+import os
 import sys
 
 from primus.core.patches import PatchContext, get_args, get_param, register_patch
-from primus.core.utils.module_utils import log_rank_0
+from primus.core.utils.module_utils import error_rank_0, log_rank_0
 
+_PATCH_KEY = "megatron.pp.output_wgrad_deferral"
 _IMPL = "primus.backends.megatron.core.pipeline_parallel.output_wgrad_deferral"
 _OPTIONS = ("defer_output_wgrad_compute", "defer_output_wgrad_check", "defer_output_wgrad_microbatches")
 
@@ -48,6 +50,13 @@ def is_megatron_method(method, cls, name: str) -> bool:
         getattr(method, "__wrapped__", None) is None
         and getattr(method, "__qualname__", "") == f"{cls.__qualname__}.{name}"
         and getattr(method, "__module__", "") == cls.__module__
+    )
+
+
+def _fused_linear_ce(args) -> bool:
+    """The chunked linear + cross-entropy (fused_linear_ce_patches), by its option or its variable."""
+    return (
+        bool(getattr(args, "enable_fused_linear_ce", False)) or os.environ.get("FUSED_LINEAR_CE", "0") == "1"
     )
 
 
@@ -113,6 +122,11 @@ def validate_output_wgrad_deferral(args):
             ),
             (getattr(args, "fp8_output_proj", False), "a BFloat16 output layer (no fp8_output_proj)"),
             (
+                _fused_linear_ce(args),
+                "no fused linear cross-entropy (enable_fused_linear_ce / FUSED_LINEAR_CE=1: it computes the "
+                "output projection itself, without the output layer's forward, so nothing would be deferred)",
+            ),
+            (
                 bool(getattr(args, "mtp_num_layers", None)),
                 "no multi-token prediction (it reuses the output layer)",
             ),
@@ -132,7 +146,7 @@ def validate_output_wgrad_deferral(args):
 
 
 @register_patch(
-    "megatron.pp.output_wgrad_deferral",
+    _PATCH_KEY,
     backend="megatron",
     phase="before_train",
     # Wraps start_grad_sync outside the reduce-scatter backends (60, 70) and inside
@@ -145,6 +159,22 @@ def validate_output_wgrad_deferral(args):
     "after the expert gradient reduce is issued",
 )
 def patch_output_wgrad_deferral(ctx: PatchContext):
+    # ``run_patches`` logs an exception raised by a patch and goes on (the runtime calls it
+    # without stop_on_error), so a refused configuration would train anyway, without the option
+    # or with what an earlier training of this process left installed. A refusal must stop the
+    # run: like mla_rope_qk_norm_patches and qk_clip_hybrid_patches, escalate to ``SystemExit``,
+    # a ``BaseException`` that ``run_patches`` does not catch. The same validation also runs
+    # from ``validate_args_on_rocm``, where an exception propagates by itself.
+    try:
+        _install_output_wgrad_deferral(ctx)
+    except Exception as exc:
+        if _IMPL in sys.modules:
+            sys.modules[_IMPL].STATE.reset(enabled=False)
+        error_rank_0(f"[Patch:{_PATCH_KEY}] FATAL: {exc}")
+        raise SystemExit(f"[{_PATCH_KEY}] {exc}") from exc
+
+
+def _install_output_wgrad_deferral(ctx: PatchContext):
     args = get_args(ctx)
     # Always, before anything else: also on a second training in one process, and for a side
     # option set without the option.

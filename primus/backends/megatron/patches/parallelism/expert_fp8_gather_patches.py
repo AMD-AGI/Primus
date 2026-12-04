@@ -19,8 +19,9 @@ import os
 import sys
 
 from primus.core.patches import PatchContext, get_args, get_param, register_patch
-from primus.core.utils.module_utils import log_rank_0
+from primus.core.utils.module_utils import error_rank_0, log_rank_0
 
+_PATCH_KEY = "megatron.ddp.expert_fp8_param_gather"
 _IMPL = "primus.backends.megatron.core.distributed.expert_fp8_gather"
 _OPTIONS = ("expert_fp8_param_gather", "expert_fp8_param_gather_check")
 
@@ -109,7 +110,7 @@ def validate_expert_fp8_gather(args):
 
 
 @register_patch(
-    "megatron.ddp.expert_fp8_param_gather",
+    _PATCH_KEY,
     backend="megatron",
     phase="before_train",
     # After megatron.ddp.post_param_sync_fast_path and the other DDP patches (default 50):
@@ -119,6 +120,22 @@ def validate_expert_fp8_gather(args):
     description="All-gather expert weights as FP8 bytes quantized per shard with the group's maximum",
 )
 def patch_expert_fp8_gather(ctx: PatchContext):
+    # ``run_patches`` logs an exception raised by a patch and goes on (the runtime calls it
+    # without stop_on_error), so a refused configuration would train anyway, without the option
+    # or with what an earlier training of this process left installed. A refusal must stop the
+    # run: like mla_rope_qk_norm_patches and qk_clip_hybrid_patches, escalate to ``SystemExit``,
+    # a ``BaseException`` that ``run_patches`` does not catch. The same validation also runs
+    # from ``validate_args_on_rocm``, where an exception propagates by itself.
+    try:
+        _install_expert_fp8_gather(ctx)
+    except Exception as exc:
+        if _IMPL in sys.modules:
+            sys.modules[_IMPL].STATE.reset(enabled=False)
+        error_rank_0(f"[Patch:{_PATCH_KEY}] FATAL: {exc}")
+        raise SystemExit(f"[{_PATCH_KEY}] {exc}") from exc
+
+
+def _install_expert_fp8_gather(ctx: PatchContext):
     args = get_args(ctx)
     # Always, before anything else: also on a second training in one process, and for the check
     # option set without the option.
