@@ -235,6 +235,49 @@ def test_dispatcher_decides_once_per_shape_and_falls_back(monkeypatch):
         bwd._DS_OK.update(saved)
 
 
+def test_forward_takes_the_comparison(monkeypatch):
+    """Through ``msa_attention`` the first forward of a shape decides, also under no_grad (the
+    first pass of full recompute), and the backward builds no probe; inference mode decides
+    nothing. The probe runs the four-token dK/dV kernel under the key of the call's two-token
+    option, so it never holds the two-token check's second dS buffer."""
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl import (
+        msa_token_bwd as bwd,
+    )
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_function import (
+        msa_attention,
+    )
+
+    q, k, v, dout, table = _inputs(512, 1, 2, 4, "local")
+    monkeypatch.setattr(bwd, "_DS_OK", {})
+    probe_two_token = []
+    real_bwd = bwd.msa_token_bwd
+
+    def recording_bwd(*args, **kwargs):
+        # the name _ds_checked calls; the autograd backward holds its own reference
+        probe_two_token.append(kwargs.get("dkdv_two_token_steps", False))
+        return real_bwd(*args, **kwargs)
+
+    monkeypatch.setattr(bwd, "msa_token_bwd", recording_bwd)
+    opts = dict(dq_from_ds=True, dkdv_two_token_steps=True)
+    with torch.inference_mode():
+        msa_attention(q, k, v, table, None, BLOCK, **opts)
+    assert bwd._DS_OK == {} and not probe_two_token
+
+    with torch.no_grad():
+        msa_attention(q, k, v, table, None, BLOCK, **opts)
+    # the key ends with the call's two-token and direct-LSE options
+    assert list(bwd._DS_OK.values()) == [True] and list(bwd._DS_OK)[0][-2:] == (True, False)
+    assert probe_two_token == [False, False, False]  # reference, dq_from_ds, dq_from_ds again
+
+    def no_probe(*a, **kw):
+        pytest.fail("the comparison ran again")
+
+    monkeypatch.setattr(bwd, "_ds_probe", no_probe)
+    qg, kg, vg = (t.clone().requires_grad_(True) for t in (q, k, v))
+    msa_attention(qg, kg, vg, table, None, BLOCK, **opts)[0].backward(dout)
+    assert qg.grad is not None and len(probe_two_token) == 3
+
+
 def test_probe_matches_the_call_shape():
     """The check's inputs: a function of the shape (the same tensors every time), the call's
     shapes, the table causal with each token's own block first."""

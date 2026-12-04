@@ -3,6 +3,7 @@
 
 """Guards for Primus-Turbo fused weight-gradient accumulation."""
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -219,6 +220,30 @@ def test_bf16_grouped_wgrad_can_accumulate(monkeypatch, choice, global_auto_tune
     monkeypatch.setattr(GlobalBackendManager, "get_grouped_gemm_backend", classmethod(lambda cls, p: choice))
     monkeypatch.setattr(GlobalBackendManager, "auto_tune_enabled", classmethod(lambda cls: global_auto_tune))
     assert _bf16_grouped_wgrad_can_accumulate() is can_accumulate
+
+
+@pytest.mark.parametrize(
+    "shape, dtype, can_accumulate",
+    [
+        ((4, 512, 256), torch.bfloat16, True),
+        ((4, 512, 256), torch.float32, True),
+        ((4, 512, 200), torch.bfloat16, False),
+    ],
+)
+def test_bf16_flydsl_wgrad_accumulates_where_turbo_admits_main_grad(
+    monkeypatch, shape, dtype, can_accumulate
+):
+    """A pinned FlyDSL backend adds into the main_grad Primus-Turbo's accumulate gate admits, BF16 included
+    from the gate that takes out_dtype."""
+    kernels = pytest.importorskip("primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250")
+    gate = kernels.grouped_gemm_bf16_variable_k_accum_supported
+    if not primus_turbo_ext._is_gfx1250() or "out_dtype" not in inspect.signature(gate).parameters:
+        pytest.skip("needs gfx1250 and a Primus-Turbo whose accumulate gate takes out_dtype")
+    choice = SimpleNamespace(backend=BackendType.FLYDSL, auto_tune=False)
+    monkeypatch.setattr(GlobalBackendManager, "get_grouped_gemm_backend", classmethod(lambda cls, p: choice))
+    monkeypatch.setattr(GlobalBackendManager, "auto_tune_enabled", classmethod(lambda cls: False))
+    main_grad = torch.zeros(shape, dtype=dtype, device="cuda")
+    assert _bf16_grouped_wgrad_can_accumulate(main_grad) is can_accumulate
 
 
 @pytest.mark.parametrize("can_accumulate", [True, False])
