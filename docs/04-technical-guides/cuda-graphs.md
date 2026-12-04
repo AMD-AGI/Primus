@@ -231,15 +231,19 @@ In short:
 
 ### 5.3 Known gaps
 
-- **FLUX (diffusion)** builds its per-layer graph managers only from the old fields
-  `enable_cuda_graph` and `cuda_graph_scope` (`core/models/diffusion/flux/layer_spec.py`), and
-  `flux_pretrain_trainer.py` selects the graph-safe RNG from `enable_cuda_graph`. Use
-  `enable_cuda_graph: true` for FLUX; `cuda_graph_impl: local` alone does not create FLUX graphs.
-  FLUX graphs were not tested for this guide.
-- **Hybrid and Mamba blocks** (`core/models/hybrid/hybrid_block.py`, `core/models/mamba/mamba_block.py`)
-  test `... in config.cuda_graph_scope`, which Megatron now sets to `None`; with
-  `cuda_graph_impl: local` this raises `TypeError` on the static-batching inference path. Training
-  does not use that path.
+- **FLUX (diffusion)** layers still read the old fields. With `enable_cuda_graph: true`, FLUX
+  replaces each layer's graph manager with its own (`share_cudagraph_io_buffers=False`,
+  `core/models/diffusion/flux/layer_spec.py`); with `cuda_graph_impl: local` alone, the layers keep
+  the manager that Megatron's `TransformerLayer` creates. The NeMo-compatible seed restore in
+  `flux_pretrain_trainer.py` picks the graph-safe RNG from `args.enable_cuda_graph`, which Megatron
+  removes during argument validation. FLUX graphs were not tested for this guide.
+- **Hybrid and Mamba models** (Zebra-Llama, the GDN / KDA / Mamba configs, HyLo hybrids) cannot
+  use `cuda_graph_impl: local` (or `enable_cuda_graph: true`). Their blocks
+  (`core/models/hybrid/hybrid_block.py`, `core/models/mamba/mamba_block.py`) test
+  `CudaGraphScope.full_iteration not in config.cuda_graph_scope` on every forward pass, and
+  Megatron now sets `cuda_graph_scope` to `None`, so the first forward pass raises `TypeError`,
+  in training as well. `transformer_engine` and `full_iteration` do not reach that test. Found by
+  reading the code; not run.
 - `torch.compile` graphs (Inductor `cudagraphs`) are a separate mechanism. FLUX turns them off for
   TE FP8 (`torch_compile_disable_inductor_cudagraphs`), and several Primus kernels compile with
   `mode="max-autotune-no-cudagraphs"`.
@@ -275,6 +279,7 @@ Megatron's argument table shows `cuda_graph_impl`, but (see 2.3) not always the 
 | `hipErrorStreamCaptureUnsupported` / `operation not permitted when stream is capturing` | A host sync (`.item()`, D2H copy) inside the captured region, e.g. MegaMoE dispatch. | Do not capture that module. |
 | `Cannot copy between CPU and CUDA tensors during CUDA graph capture unless the CPU tensor is pinned` | A module copies a host tensor to the GPU inside the graph, e.g. Primus-Turbo grouped GEMM with the `alltoall` dispatcher. | `use_turbo_grouped_gemm: false`, or leave the MoE MLP out of the graph. |
 | `capturing stream has unjoined work` | Work launched on a side stream inside the captured region was not joined back before capture ended. | Leave the module out of the graph (we saw it with drop-and-pad MoE and Turbo grouped GEMM under `full_iteration`). |
+| `TypeError: argument of type 'NoneType' is not iterable` in `hybrid_block.py` or `mamba_block.py` | `cuda_graph_impl: local` on a hybrid or Mamba model (Section 5.3). | Use `transformer_engine` or `full_iteration`. |
 | `moe cuda graph is only supported with drop-padding MoE.` | `moe` in `cuda_graph_modules` with dropless MoE. | Use `moe_router` (where supported) or `attn` only. |
 
 ---
