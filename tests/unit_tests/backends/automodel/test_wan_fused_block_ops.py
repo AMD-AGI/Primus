@@ -121,6 +121,26 @@ class TestQkNormRopeEligibility:
         encoder = torch.zeros(2, 4, 5120) if change == "encoder_states" else None
         assert not f._eligible(attn, hidden, encoder, None if change == "no_rope" else rope)
 
+    @pytest.mark.parametrize("norm", ["norm_q", "norm_k"])
+    @pytest.mark.parametrize("how", ["forward_hook", "pre_hook", "instance_forward"])
+    def test_a_modified_norm_keeps_the_stock_path(self, norm, how):
+        """The op reads the norms' weights without calling them, so a hook or an instance forward would be skipped."""
+        from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
+
+        hidden, rope = self._args()
+        attn = _attn()
+        attn.norm_q = torch.nn.RMSNorm(5120, eps=1e-6)
+        attn.norm_k = torch.nn.RMSNorm(5120, eps=1e-6)
+        assert f._eligible(attn, hidden, None, rope)
+        module = getattr(attn, norm)
+        if how == "forward_hook":
+            module.register_forward_hook(lambda *a: None)
+        elif how == "pre_hook":
+            module.register_forward_pre_hook(lambda *a: None)
+        else:
+            module.forward = module.forward
+        assert not f._eligible(attn, hidden, None, rope)
+
 
 class TestKeptLinearBias:
     def test_a_detached_bias_gets_no_gradient_and_the_weight_gradient_is_unchanged(self):

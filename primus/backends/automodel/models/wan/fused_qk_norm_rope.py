@@ -17,7 +17,9 @@ WHAT (no diffusers fork, no kernel in Primus):
   runs as the module does, so a projection routed through ``primus_automodel::kept_linear`` stays kept.
 
   Applies only to the head layout ``qk_rmsnorm_rope_across_heads`` is written for (see its documentation); a Wan
-  model with another head count or head dimension runs the stock processor everywhere.
+  model with another head count or head dimension runs the stock processor everywhere. The op reads the weights of
+  ``norm_q`` / ``norm_k`` without calling them, so a norm with forward hooks or a forward set on the instance keeps the
+  stock processor too.
 
   Declines with a warning when the installed Primus-Turbo has no ``qk_rmsnorm_rope_across_heads``, or when
   ``WanAttnProcessor.__call__`` is not the diffusers code this re-implements (another release, or another patch
@@ -32,6 +34,7 @@ import logging
 
 from primus.backends.automodel import options
 from primus.backends.automodel.models.flux import pinned_source
+from primus.backends.automodel.models.wan import ffn_down_fused
 from primus.backends.automodel.turbo_ops import turbo_ops
 
 logger = logging.getLogger(__name__)
@@ -70,6 +73,9 @@ def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
         and norm_q_weight.numel() == _CHANNELS
         and norm_k_weight.numel() == _CHANNELS
         and attn.norm_q.eps == attn.norm_k.eps
+        # the fused op reads the norms' weights and never calls the modules
+        and ffn_down_fused.unmodified(attn.norm_q)
+        and ffn_down_fused.unmodified(attn.norm_k)
         and rotary_emb[0].shape[-1] == _HEAD_DIM
         and rotary_emb[0].shape[1] == hidden_states.shape[1]
     )

@@ -140,3 +140,21 @@ def test_a_forward_that_already_calls_the_op_is_left_alone(restore_forward):
     assert ffn_down_fused.ensure() is True
     assert WanTransformerBlock.forward is other  # not replaced: that forward calls the op itself
     assert ffn_down_fused.in_use()
+
+
+@pytest.mark.parametrize(
+    "where, how",
+    [(w, h) for w in ("ffn", "net", "down") for h in ("forward_hook", "pre_hook", "instance_forward")],
+)
+def test_a_modified_module_the_fused_forward_skips_is_not_eligible(where, how):
+    """The fused forward calls ``net[0]`` and ``net[1]`` only, so a hook on ``ffn``, ``ffn.net`` or the down-projection,
+    or a forward set on one of them, would be silently skipped."""
+    block = _block()
+    module = {"ffn": block.ffn, "net": block.ffn.net, "down": block.ffn.net[2]}[where]
+    if how == "forward_hook":
+        module.register_forward_hook(lambda *a: None)
+    elif how == "pre_hook":
+        module.register_forward_pre_hook(lambda *a: None)
+    else:
+        module.forward = module.forward
+    assert not ffn_down_fused.down_projection_ok(block)

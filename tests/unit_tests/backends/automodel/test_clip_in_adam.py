@@ -59,22 +59,24 @@ def _has_cpu_fused_adamw():
 needs_fused = pytest.mark.skipif(not _has_cpu_fused_adamw(), reason="this torch has no CPU fused AdamW")
 
 
-def _params():
+def _params(dtype=torch.float32):
     torch.manual_seed(0)
-    return [torch.nn.Parameter(torch.randn(16, 8)) for _ in range(4)]
+    return [torch.nn.Parameter(torch.randn(16, 8).to(dtype)) for _ in range(4)]
 
 
 def _set_grads(params, step, scale, special=None):
     gen = torch.Generator().manual_seed(100 + step)
     for p in params:
-        p.grad = torch.randn(p.shape, generator=gen) * scale
+        p.grad = (torch.randn(p.shape, generator=gen) * scale).to(p.dtype)
     if special is not None:
         params[1].grad[0, 0] = special
 
 
-def _train(make_optimizers, fold, scale=10.0, special_at=None, special=None, observe=None):
+def _train(
+    make_optimizers, fold, scale=10.0, special_at=None, special=None, observe=None, dtype=torch.float32
+):
     """``STEPS`` clip + step iterations; returns the norms and the final parameters."""
-    params = _params()
+    params = _params(dtype)
     optimizers = make_optimizers(params)
     utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
     if fold:
@@ -264,3 +266,53 @@ class TestPatchCondition:
     def test_on_for_any_model(self, set_option):
         set_option("primus_train.clip_in_adam", True)
         assert self._enabled()(None) is True
+
+
+@needs_fused
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_low_precision_gradients_get_the_usual_clip_bit_for_bit(dtype):
+    """The usual clip rounds ``g * c`` to the gradient's dtype before Adam reads it; the fold would not."""
+    try:
+        torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2, dtype=dtype))], fused=True).step()
+    except (RuntimeError, ValueError, TypeError):
+        pytest.skip(f"this torch has no CPU fused AdamW for {dtype}")
+    _, a = _train(_fused_adamw, fold=False, dtype=dtype)
+    _, b = _train(_fused_adamw, fold=True, dtype=dtype)
+    for x, y in zip(a, b):
+        assert torch.equal(x, y)
+
+
+@needs_fused
+def test_an_optimizer_that_also_owns_unclipped_gradients_gets_the_usual_clip_bit_for_bit():
+    """``grad_scale`` applies to every gradient the optimizer owns, so a gradient outside the clip must not be scaled."""
+    extras = []
+
+    def make(params):
+        extra = torch.nn.Parameter(torch.ones(4))
+        extra.grad = torch.full((4,), 10.0)
+        extras.append(extra)
+        return [torch.optim.AdamW([*params, extra], lr=1e-2, fused=True)]
+
+    _, a = _train(make, fold=False)
+    _, b = _train(make, fold=True)
+    for x, y in zip(a, b):
+        assert torch.equal(x, y)
+    assert torch.equal(extras[0], extras[1])
+
+
+def test_the_fold_needs_fp32_gradients_and_exactly_the_clipped_parameters():
+    params = _params()
+    for p in params:
+        p.grad = torch.zeros_like(p)
+    opt = torch.optim.AdamW(params, lr=1e-2)
+    assert clip_in_adam._fp32_grads(params)
+    assert clip_in_adam._clips_exactly_its_params(opt, params)
+    assert not clip_in_adam._clips_exactly_its_params(opt, params[:2])  # owns gradients outside the clip
+    params[3].grad = None
+    assert clip_in_adam._clips_exactly_its_params(
+        opt, params[:3]
+    )  # a parameter without a gradient does not count
+    assert not clip_in_adam._clips_exactly_its_params(torch.optim.AdamW(params[:2], lr=1e-2), params)
+    low = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+    low.grad = torch.zeros_like(low)
+    assert not clip_in_adam._fp32_grads([*params, low])

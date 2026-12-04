@@ -15,7 +15,8 @@ WHAT (NO diffusers fork, no kernel in Primus):
   residual go through Primus-Turbo's ``adaln_modulate_bsh`` / ``adaln_modulate_bsh_alias`` / ``ln_gated_residual_bsh``
   (forward = the same torch expression Inductor already fuses; backward = one Triton pass). Only the stock bf16 path qualifies (``temb`` of
   rank 3, bf16 CUDA hidden states, ``nn.LayerNorm`` norms: no affine for norm1 / norm3, affine or ``nn.Identity`` for
-  norm2, no DTensor weights); every other call keeps the forward it replaced. When ``primus_wan.ac_keep_ffn_down_fused``
+  norm2, no DTensor weights, and, since the fused forward does not call the three norms, none with forward hooks or a
+  forward set on the instance); every other call keeps the forward it replaced. When ``primus_wan.ac_keep_ffn_down_fused``
   is in use (``ffn_down_fused.in_use()``, decided by the Wan parallelizer), the last step calls that op, so the two
   compose in either install order.
 
@@ -70,6 +71,8 @@ def _eligible(block, hidden_states, temb) -> bool:
         and plain_ln(block.norm3)
         and n2_ok
         and block.norm1.eps == block.norm3.eps
+        # the fused forward reads the norms' parameters and never calls the modules
+        and all(ffn_down_fused.unmodified(m) for m in (block.norm1, n2, block.norm3))
     )
 
 

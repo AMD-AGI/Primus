@@ -144,3 +144,21 @@ def test_composes_with_ac_keep_ffn_down_fused(restore_forward, ffn_first):
             continue
         denom = ref.float().norm().clamp_min(1e-6)
         assert (grads_new[name].float() - ref.float()).norm() / denom < 3e-2, name
+
+
+@pytest.mark.parametrize("norm", ["norm1", "norm2", "norm3"])
+@pytest.mark.parametrize("how", ["forward_hook", "pre_hook", "instance_forward"])
+def test_a_modified_norm_keeps_the_stock_forward(norm, how):
+    """The fused forward reads the norms' parameters without calling them, so a hook or an instance forward on any of
+    the three would be silently skipped."""
+    block = _block()
+    hidden, _, temb, _ = _inputs()
+    assert fused_adaln_ln_bwd._eligible(block, hidden, temb)
+    module = getattr(block, norm)
+    if how == "forward_hook":
+        module.register_forward_hook(lambda *a: None)
+    elif how == "pre_hook":
+        module.register_forward_pre_hook(lambda *a: None)
+    else:
+        module.forward = module.forward
+    assert not fused_adaln_ln_bwd._eligible(block, hidden, temb)

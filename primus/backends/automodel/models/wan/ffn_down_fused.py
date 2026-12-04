@@ -21,7 +21,9 @@ WHAT (no diffusers fork, no kernel in Primus):
   the ``primus_wan.fused_adaln_ln_bwd`` forward is already installed: that forward calls the op itself once ``ensure()``
   has decided for it. Only the stock bf16 path qualifies (``temb`` of rank 3; bf16 hidden states; a ``FeedForward``
   whose dropout is an identity (``nn.Dropout(p=0)`` or ``nn.Identity``) and whose down-projection is a plain bf16
-  ``nn.Linear`` with plain-tensor weights, so not under tensor parallelism); every other call keeps the stock forward.
+  ``nn.Linear`` with plain-tensor weights, so not under tensor parallelism; ``ffn``, ``ffn.net`` and the
+  down-projection, which the fused forward does not call, without forward hooks or a forward set on the instance);
+  every other call keeps the stock forward.
 
   Declines with a warning (the FFN-down output is then not kept) when the installed Primus-Turbo has no
   ``ffn_down_gated_residual``, or when ``WanTransformerBlock.forward`` is not the diffusers code this re-implements
@@ -78,8 +80,20 @@ def is_dtensor(tensor) -> bool:
     return isinstance(tensor, DTensor)
 
 
+def unmodified(module) -> bool:
+    """``module`` has no forward hooks and no forward set on the instance, so a fused path that reads its parameters
+    without calling it computes what calling it would."""
+    return not (
+        getattr(module, "_forward_hooks", None)
+        or getattr(module, "_forward_pre_hooks", None)
+        or "forward" in getattr(module, "__dict__", {})
+    )
+
+
 def down_projection_ok(block) -> bool:
-    """The block's FFN is the stock ``FeedForward`` shape the op re-implements, on plain bf16 tensors."""
+    """The block's FFN is the stock ``FeedForward`` shape the op re-implements, on plain bf16 tensors. The fused
+    forward calls ``net[0]`` and ``net[1]`` but not ``ffn``, ``ffn.net`` or the down-projection, so those three must
+    be unmodified."""
     import torch
     import torch.nn as nn
 
@@ -93,8 +107,9 @@ def down_projection_ok(block) -> bool:
         and type(down) is nn.Linear
         and down.weight.dtype == torch.bfloat16
         and not is_dtensor(down.weight)
-        and not down._forward_hooks
-        and not down._forward_pre_hooks
+        and unmodified(block.ffn)
+        and unmodified(net)
+        and unmodified(down)
     )
 
 

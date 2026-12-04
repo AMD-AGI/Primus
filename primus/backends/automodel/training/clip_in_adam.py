@@ -22,11 +22,12 @@ WHAT (no AutoModel / torch fork):
 
   The clip is kept pending only when the previous step (between the last two clip calls) stepped exactly one
   optimizer, that optimizer is a ``torch.optim.AdamW`` with ``fused=True`` and no ``capturable`` / ``differentiable``
-  group, no ``grad_scale`` / ``found_inf`` of its own (no AMP grad scaler), it owns every clipped parameter, and every
-  recorded call used the same ``max_norm`` and total norm. Anything else (another optimizer, several optimizers, an
-  optimizer outside ``torch.optim`` whose step the hooks do not see, the first step) gets the usual clip right after
-  the norm, as without this patch, so no clip is lost. A pending clip that no step consumed (a skipped step) is
-  dropped at the next clip call.
+  group, no ``grad_scale`` / ``found_inf`` of its own (no AMP grad scaler), the parameters it owns that have a gradient
+  are exactly the clipped ones, every clipped gradient is fp32, and every recorded call used the same ``max_norm`` and
+  total norm. Anything else (another optimizer, several optimizers, an optimizer outside ``torch.optim`` whose step
+  the hooks do not see, an optimizer that also owns unclipped gradients, bf16 / fp16 gradients, the first step) gets
+  the usual clip right after the norm, as without this patch, so no clip is lost. A pending clip that no step consumed
+  (a skipped step) is dropped at the next clip call.
 
 NUMERICS:
   The coefficient is torch's, ``min(1, max_norm / (total_norm + 1e-6))``, kept on the device (no host sync). The fused
@@ -102,9 +103,21 @@ def _unwrap(fn):
     return fn
 
 
-def _owns_all(optimizer, params) -> bool:
-    owned = {id(p) for group in optimizer.param_groups for p in group["params"]}
-    return all(id(p) in owned for p in params)
+def _clips_exactly_its_params(optimizer, params) -> bool:
+    """The optimizer owns every clipped parameter, and every parameter it owns that has a gradient was clipped:
+    ``grad_scale`` applies to the whole optimizer, so it must not reach a gradient the clip left alone."""
+    owned = [p for group in optimizer.param_groups for p in group["params"]]
+    owned_ids = {id(p) for p in owned}
+    clipped_ids = {id(p) for p in params}
+    return clipped_ids <= owned_ids and all(p.grad is None or id(p) in clipped_ids for p in owned)
+
+
+def _fp32_grads(params) -> bool:
+    """Only fp32 gradients: the usual clip rounds a bf16 / fp16 ``g * c`` to the gradient's dtype before Adam reads it,
+    while the fused kernel divides in fp32 without that rounding."""
+    import torch
+
+    return all(p.grad is None or p.grad.dtype == torch.float32 for p in params)
 
 
 def _fold_target(calls):
@@ -115,7 +128,8 @@ def _fold_target(calls):
     _, _, max_norm, total_norm, _ = calls[0]
     if any(c[2] != max_norm or c[3] is not total_norm for c in calls):
         return None
-    if not _owns_all(stepped[0], [p for c in calls for p in c[1]]):
+    params = [p for c in calls for p in c[1]]
+    if not _fp32_grads(params) or not _clips_exactly_its_params(stepped[0], params):
         return None
     return stepped[0]
 
