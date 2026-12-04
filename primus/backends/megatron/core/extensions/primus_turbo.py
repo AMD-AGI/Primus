@@ -133,10 +133,17 @@ except (ImportError, ModuleNotFoundError):
 from primus.backends.megatron.core.extensions._triton.inplace_add import (
     inplace_add_triton_,
 )
+from primus.backends.megatron.core.extensions.xattention_attention import (
+    raise_on_ds_overflow as raise_on_xattention_ds_overflow,
+)
 from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import warning_rank_0
 
 _dummy_wgrads = {}
+
+# Call signatures the xAttention kernels have served, each logged once: use_xattention being
+# set does not show that a model's attention actually goes through this class.
+_xattention_served = set()
 
 # A fused RMSNorm producer attaches raw MXFP4 buffers to its (deliberately
 # unwritten) BF16 autograd carrier. The next ColumnParallelLinear consumes the
@@ -1211,6 +1218,24 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
                 if self.config.context_parallel_size > 1
                 else primus_turbo_torch.ops.flash_attn_func
             )
+        # xAttention kernels instead of Primus-Turbo's (use_xattention). TP only: the op takes
+        # this rank's SBHD q/k/v as they are.
+        self.xattention_op = None
+        if getattr(args, "use_xattention", False):
+            if self.config.context_parallel_size > 1:
+                raise NotImplementedError("use_xattention does not support context parallel (CP > 1)")
+            if self.offload:
+                raise NotImplementedError("use_xattention does not support attention offload")
+            from primus.backends.megatron.core.extensions.xattention_attention import (
+                XAttentionOp,
+            )
+
+            self.xattention_op = XAttentionOp(
+                precision=getattr(args, "xattention_precision", "bf16"),
+                ds_guard=getattr(args, "xattention_fp8_ds_guard", "sync"),
+                ds_headroom=getattr(args, "xattention_fp8_ds_headroom", 8.0),
+                name=f"attention layer {layer_number}",
+            )
         if pg_collection is None:
             # For backward compatibility, remove in v0.14 and raise error
             # raise ValueError("TEDotProductAttention was called without ProcessGroupCollection")
@@ -1356,6 +1381,32 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
         query = query.contiguous()
         key = key.contiguous()
         value = value.contiguous()
+
+        if self.xattention_op is not None:
+            if qkv_format != "sbhd":
+                raise NotImplementedError(f"use_xattention takes sbhd q/k/v, got {qkv_format}")
+            if self.training and self.layer_number == 1:
+                # async dS guard: one device read per step for all layers (no-op otherwise)
+                raise_on_xattention_ds_overflow()
+            served = (tuple(query.shape), tuple(key.shape), causal, tuple(window_size), sink_tensor is not None)
+            if served not in _xattention_served:
+                _xattention_served.add(served)
+                warning_rank_0(
+                    f"xAttention ({self.xattention_op.precision}) serves attention: q {served[0]}, k/v {served[1]} "
+                    f"(sbhd), causal={causal}, window_size={served[3]}, sink={served[4]}; first seen at layer "
+                    f"{self.layer_number}"
+                )
+            o = self.xattention_op(
+                query,
+                key,
+                value,
+                softmax_scale=self.softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                deterministic=self.deterministic_mode,
+                sink=sink_tensor,
+            )
+            return o.view(o.shape[0], o.shape[1], -1)
 
         if qkv_format == "sbhd":
             query = query.permute(1, 0, 2, 3)
