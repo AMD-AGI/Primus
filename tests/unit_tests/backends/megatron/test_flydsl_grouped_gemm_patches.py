@@ -69,6 +69,17 @@ def test_patch_leaves_a_turbo_with_its_own_gfx1250_cap_alone(monkeypatch):
     assert (backend.MAX_G, backend.MAX_G_GFX1250) == (64, 160)
 
 
+@pytest.mark.parametrize("attrs", [{"MAX_G": 64}, {"MAX_G": 64, "MAX_G_GFX1250": 160}])
+def test_other_architectures_still_hear_about_too_many_experts(monkeypatch, attrs):
+    """Off gfx1250 nothing is raised, with or without Primus-Turbo's gfx1250 cap, and the warning stays."""
+    warnings = []
+    monkeypatch.setattr(patch, "warning_rank_0", warnings.append)
+    backend = type("Backend", (), dict(attrs))
+    _run_patch(monkeypatch, backend, gfx1250=False)
+    assert backend.MAX_G == 64
+    assert len(warnings) == 1 and "128 local experts are over the FlyDSL cap of 64" in warnings[0]
+
+
 def test_flydsl_grouped_gemm_over_64_experts(monkeypatch):
     turbo = pytest.importorskip("primus_turbo.pytorch")
     from primus_turbo.pytorch.core.utils import is_gfx1250
