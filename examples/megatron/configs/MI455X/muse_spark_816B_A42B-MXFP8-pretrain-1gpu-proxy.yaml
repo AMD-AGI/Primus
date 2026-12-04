@@ -1,18 +1,16 @@
 # Muse-Spark-Open-816B-A42B MXFP8 pretraining proxy on ONE MI455X (gfx1250): the precision
 # sibling of muse_spark_816B_A42B-BF16-pretrain-1gpu-proxy.yaml (same shape and MI455X
-# settings; see its header), with MXFP8 (E4M3 data, one E8M0 scale per 32 elements) on the
-# linear GEMMs:
-#   - the dense linears through Transformer Engine;
-#   - the expert grouped GEMMs through Primus-Turbo's MX-blockwise FP8 grouped GEMM. FlyDSL's
-#     FP8 grouped GEMMs are gfx950-only, so these take Turbo's default backend on gfx1250.
-# Master weights, attention, norms and the LM head stay BF16.
+# settings; see its header), with MXFP8 (E4M3 data, one E8M0 scale per 32 elements) in the
+# expert grouped GEMMs, which run on Primus-Turbo's MXFP8 grouped GEMM. Transformer Engine's
+# autocast is off for MXFP8 on gfx1250, so the dense linears run BF16, like the master weights,
+# attention, norms and the LM head.
 #
-# BLOCKED on gfx1250 for now: Transformer Engine refuses MXFP8 there at startup ("Device arch
-# gfx95x or newer is required for MXFP8 execution"; its check admits gfx950 only, "TODO: enable
-# for gfx1250 when GEMM is available"), and Primus-Turbo runs the same check before its own MXFP8
-# path. Kept so the run can be retried as soon as TE / Turbo enable MXFP8 on gfx1250.
+# DO NOT RUN on gfx1250. The start-up check lets this config through, but the one end-to-end
+# run at this expert shape (hidden 8192, latent 4096, 64 experts per GPU) hung the GPU in the
+# first training step, about a second after the grouped GEMM's first launch
+# (AMD-AGI/Primus-Turbo#668, Known issues). The cause is not established.
 #
-# Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
+# Command, for when the hang is resolved (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
 #     --config examples/megatron/configs/MI455X/muse_spark_816B_A42B-MXFP8-pretrain-1gpu-proxy.yaml
 
@@ -34,7 +32,9 @@ modules:
     overrides:
       fp8: e4m3
       fp8_recipe: mxfp8
-      # the FlyDSL fp32-accumulating expert wgrad is BF16-only
+      # off since this config was written, when the FlyDSL expert wgrad that adds into main_grad
+      # was BF16-only. Primus-Turbo's gfx1250 MXFP8 grouped GEMM now adds its wgrad into main_grad
+      # too (AMD-AGI/Primus-Turbo#668); not switched on here, as this config must not be run.
       turbo_grouped_gemm_wgrad_accum_fusion: false
       # Turbo's grouped GEMMs take the unaligned per-expert token counts as they are. With the
       # default per-expert quantization padding the expert row count changes every micro-batch,
