@@ -1,0 +1,266 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""
+Unit tests for folding the gradient-clip scale into the fused AdamW step (``primus_train.clip_in_adam``).
+
+WHY THIS TEST EXISTS:
+  The fold moves the clip multiply into the optimizer kernel (``g / grad_scale`` instead of ``g * coef``), so it must
+  (1) return the same total norm, (2) leave the parameters within fp32 rounding of the usual path whether or not the
+  clip is active, (3) never lose the clip: any optimizer other than one fused torch AdamW owning every clipped
+  parameter (another torch optimizer, a plain Optimizer subclass, two optimizers, an optimizer outside torch.optim)
+  gets the usual clip, bit for bit, (4) treat a non-finite norm as torch does, and (5) never leave ``grad_scale``
+  set after the step.
+
+CPU only; uses torch's fused AdamW on CPU (skipped where torch has none) and a stand-in for AutoModel's
+``_clip_grad_norm_impl``.
+"""
+
+import types
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from primus.backends.automodel.training import clip_in_adam  # noqa: E402
+
+STEPS = 3
+
+
+def _impl(parameters, max_norm, **_):
+    """Same shape as AutoModel's _clip_grad_norm_impl: total norm, then clip_grads_with_norm_ per group."""
+    parameters = list(parameters)
+    grads = [p.grad for p in parameters if p.grad is not None]
+    total = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads]))
+    half = len(parameters) // 2  # two "sharding groups", as AutoModel calls it once per group
+    torch.nn.utils.clip_grads_with_norm_(parameters[:half], max_norm, total, True)
+    torch.nn.utils.clip_grads_with_norm_(parameters[half:], max_norm, total, True)
+    return total
+
+
+@pytest.fixture(autouse=True)
+def _uninstall():
+    clip_in_adam.uninstall()
+    yield
+    clip_in_adam.uninstall()
+
+
+def _has_cpu_fused_adamw():
+    try:
+        torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], fused=True)
+    except (RuntimeError, ValueError, TypeError):
+        return False
+    return True
+
+
+needs_fused = pytest.mark.skipif(not _has_cpu_fused_adamw(), reason="this torch has no CPU fused AdamW")
+
+
+def _params():
+    torch.manual_seed(0)
+    return [torch.nn.Parameter(torch.randn(16, 8)) for _ in range(4)]
+
+
+def _set_grads(params, step, scale, special=None):
+    gen = torch.Generator().manual_seed(100 + step)
+    for p in params:
+        p.grad = torch.randn(p.shape, generator=gen) * scale
+    if special is not None:
+        params[1].grad[0, 0] = special
+
+
+def _train(make_optimizers, fold, scale=10.0, special_at=None, special=None, observe=None):
+    """``STEPS`` clip + step iterations; returns the norms and the final parameters."""
+    params = _params()
+    optimizers = make_optimizers(params)
+    utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
+    if fold:
+        assert clip_in_adam.install(utils_module=utils)
+    norms = []
+    try:
+        for step in range(STEPS):
+            _set_grads(params, step, scale, special if step == special_at else None)
+            raw = [p.grad.clone() for p in params]
+            norms.append(utils._clip_grad_norm_impl(params, 1.0))
+            if observe is not None:
+                observe(step, params, raw)
+            for opt in optimizers:
+                opt.step()
+                assert getattr(opt, "grad_scale", None) is None
+    finally:
+        clip_in_adam.uninstall()
+    return norms, [p.detach().clone() for p in params]
+
+
+def _fused_adamw(params):
+    return [torch.optim.AdamW(params, lr=1e-2, weight_decay=0.01, fused=True)]
+
+
+class PlainSGD(torch.optim.Optimizer):
+    """A plain Optimizer subclass with its own step."""
+
+    def __init__(self, params, lr=0.1):
+        super().__init__(params, dict(lr=lr))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None:
+                    p.add_(p.grad, alpha=-group["lr"])
+
+
+class NotATorchOptimizer:
+    """An optimizer outside torch.optim: the global step hooks never see its step."""
+
+    def __init__(self, params, lr=0.1):
+        self.params = list(params)
+        self.lr = lr
+
+    @torch.no_grad()
+    def step(self):
+        for p in self.params:
+            p.add_(p.grad, alpha=-self.lr)
+
+
+OTHER_OPTIMIZERS = {
+    "adam": lambda params: [torch.optim.Adam(params, lr=1e-2)],
+    "adamw_unfused": lambda params: [torch.optim.AdamW(params, lr=1e-2, fused=False)],
+    "plain_subclass": lambda params: [PlainSGD(params)],
+    "outside_torch": lambda params: [NotATorchOptimizer(params)],
+    "two_adamw": lambda params: [
+        torch.optim.AdamW(params[:2], lr=1e-2),
+        torch.optim.AdamW(params[2:], lr=1e-2),
+    ],
+}
+
+
+@pytest.mark.parametrize("name", sorted(OTHER_OPTIMIZERS))
+def test_every_other_optimizer_gets_the_usual_clip_bit_for_bit(name):
+    make = OTHER_OPTIMIZERS[name]
+    norms_a, a = _train(make, fold=False)
+    norms_b, b = _train(make, fold=True)
+    for x, y in zip(norms_a, norms_b):
+        assert torch.equal(x, y)
+    for x, y in zip(a, b):
+        assert torch.equal(x, y), name
+
+
+@needs_fused
+def test_two_fused_adamw_get_the_usual_clip_bit_for_bit():
+    def make(params):
+        return [
+            torch.optim.AdamW(params[:2], lr=1e-2, fused=True),
+            torch.optim.AdamW(params[2:], lr=1e-2, fused=True),
+        ]
+
+    _, a = _train(make, fold=False)
+    _, b = _train(make, fold=True)
+    for x, y in zip(a, b):
+        assert torch.equal(x, y)
+
+
+@needs_fused
+@pytest.mark.parametrize("scale", [10.0, 0.01])  # clip active / inactive
+def test_fused_fold_matches_the_usual_multiply_within_fp32_rounding(scale):
+    norms_a, a = _train(_fused_adamw, fold=False, scale=scale)
+    norms_b, b = _train(_fused_adamw, fold=True, scale=scale)
+    for x, y in zip(norms_a, norms_b):
+        assert torch.equal(x, y)
+    for x, y in zip(a, b):
+        torch.testing.assert_close(x, y, rtol=0, atol=1e-6)
+
+
+@needs_fused
+def test_the_fold_defers_the_multiply_from_the_second_step_on():
+    """The first step clips as usual (no optimizer seen yet); later clip calls leave the gradients raw."""
+    seen = {}
+
+    def observe(step, params, raw):
+        seen[step] = all(torch.equal(p.grad, r) for p, r in zip(params, raw))
+
+    _train(_fused_adamw, fold=True, observe=observe)
+    assert seen == {0: False, **{step: True for step in range(1, STEPS)}}
+
+
+@pytest.mark.parametrize("name", ["adam", "plain_subclass", "outside_torch"])
+def test_other_optimizers_see_clipped_gradients_right_after_the_clip_call(name):
+    seen = {}
+
+    def observe(step, params, raw):
+        seen[step] = all(torch.equal(p.grad, r) for p, r in zip(params, raw))
+
+    _train(OTHER_OPTIMIZERS[name], fold=True, observe=observe)
+    assert not any(seen.values())
+
+
+@needs_fused
+@pytest.mark.parametrize("special", [float("inf"), float("nan")])
+def test_a_non_finite_norm_behaves_as_torchs_clip(special):
+    """The non-finite gradient arrives on a folded step (the second)."""
+    norms_a, a = _train(_fused_adamw, fold=False, special_at=1, special=special)
+    norms_b, b = _train(_fused_adamw, fold=True, special_at=1, special=special)
+    assert not torch.isfinite(norms_a[1])
+    torch.testing.assert_close(norms_a[1], norms_b[1], equal_nan=True)
+    for x, y in zip(a, b):
+        torch.testing.assert_close(x, y, rtol=0, atol=1e-6, equal_nan=True)
+
+
+@needs_fused
+def test_a_clip_no_step_consumed_is_dropped_at_the_next_clip_call():
+    """A skipped step leaves a clip pending; the next clip call drops it and clips its own gradients the usual way."""
+    params = _params()
+    opt = _fused_adamw(params)[0]
+    utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
+    assert clip_in_adam.install(utils_module=utils)
+    _set_grads(params, 0, 10.0)
+    utils._clip_grad_norm_impl(params, 1.0)
+    opt.step()  # the optimizer is now known: the next clip is kept pending
+    _set_grads(params, 1, 10.0)
+    utils._clip_grad_norm_impl(params, 1.0)  # pending, and the step is skipped
+    assert clip_in_adam._state["pending"] is not None
+    stale = clip_in_adam._state["pending"]["coef"]
+    _set_grads(params, 2, 10.0)
+    raw = [p.grad.clone() for p in params]
+    total = utils._clip_grad_norm_impl(params, 1.0)
+    # No step consumed the previous clip, so the next optimizer is unknown again: this clip is applied the usual way
+    # with its own coefficient, and the stale one is gone.
+    assert clip_in_adam._state["pending"] is None
+    fresh = torch.clamp(1.0 / (total + 1e-6), max=1.0)
+    assert not torch.equal(fresh, stale)
+    for p, r in zip(params, raw):
+        torch.testing.assert_close(p.grad, r * fresh)
+
+
+def test_install_is_idempotent():
+    utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
+    assert clip_in_adam.install(utils_module=utils)
+    assert not clip_in_adam.install(utils_module=utils)
+    clip_in_adam.uninstall()
+    assert utils._clip_grad_norm_impl is _impl
+
+
+def test_steps_aside_for_fast_grad_clip(set_option, caplog):
+    set_option("primus_train.fast_grad_clip", True)
+    utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
+    with caplog.at_level("WARNING"):
+        assert clip_in_adam.install(utils_module=utils) is False
+    assert utils._clip_grad_norm_impl is _impl
+    assert any("fast_grad_clip" in r.getMessage() for r in caplog.records)
+
+
+class TestPatchCondition:
+    def _enabled(self):
+        import importlib
+
+        return importlib.import_module("primus.backends.automodel.patches.clip_in_adam_patches")._enabled
+
+    def test_off_by_default(self):
+        assert self._enabled()(None) is False
+
+    def test_on_for_any_model(self, set_option):
+        set_option("primus_train.clip_in_adam", True)
+        assert self._enabled()(None) is True

@@ -27,7 +27,9 @@ except Exception as exc:  # noqa: BLE001
 if not hasattr(_turbo_ops, "ffn_down_gated_residual"):
     pytest.skip("primus_turbo without ffn_down_gated_residual", allow_module_level=True)
 
-from diffusers.models.transformers.transformer_wan import WanTransformerBlock  # noqa: E402
+from diffusers.models.transformers.transformer_wan import (  # noqa: E402
+    WanTransformerBlock,
+)
 
 from primus.backends.automodel.models.wan import ffn_down_fused  # noqa: E402
 

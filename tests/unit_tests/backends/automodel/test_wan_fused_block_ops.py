@@ -124,7 +124,9 @@ class TestQkNormRopeEligibility:
 
 class TestKeptLinearBias:
     def test_a_detached_bias_gets_no_gradient_and_the_weight_gradient_is_unchanged(self):
-        from primus.backends.automodel.models.wan import kept_linear  # noqa: F401  (registers the op)
+        from primus.backends.automodel.models.wan import (  # noqa: F401  (registers the op)
+            kept_linear,
+        )
 
         torch.manual_seed(0)
         lin = torch.nn.Linear(16, 48)

@@ -1,0 +1,229 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+"""Fold the gradient-clip scale into the fused AdamW step instead of multiplying every gradient.
+
+WHY:
+  AutoModel's ``_clip_grad_norm_impl`` ends with ``torch.nn.utils.clip_grads_with_norm_``, which on DTensor
+  gradients launches one ``_foreach_mul_`` kernel per parameter, in the serial tail of the step. The fused AdamW
+  kernel already reads every gradient, and ``torch._fused_adamw_`` takes a ``grad_scale`` tensor it divides the
+  gradient by, so the multiply can ride along.
+
+WHAT (no AutoModel / torch fork):
+  * wraps ``_clip_grad_norm_impl`` so that, while it runs, ``torch.nn.utils.clip_grads_with_norm_`` only RECORDS its
+    calls; the returned total norm is unchanged, so the logged grad_norm is identical. Right after the call the
+    recorded clip is either applied the usual way or kept pending for one optimizer step (below);
+  * a global optimizer step pre-hook (``torch.optim.optimizer.register_optimizer_step_pre_hook``) runs before the step
+    of EVERY torch optimizer: if a clip is pending, it sets ``optimizer.grad_scale = 1 / coef`` for that step when the
+    optimizer is the one the clip was kept for, and otherwise applies the clip the usual way first. A step post-hook
+    clears ``grad_scale`` again.
+
+  The clip is kept pending only when the previous step (between the last two clip calls) stepped exactly one
+  optimizer, that optimizer is a ``torch.optim.AdamW`` with ``fused=True`` and no ``capturable`` / ``differentiable``
+  group, no ``grad_scale`` / ``found_inf`` of its own (no AMP grad scaler), it owns every clipped parameter, and every
+  recorded call used the same ``max_norm`` and total norm. Anything else (another optimizer, several optimizers, an
+  optimizer outside ``torch.optim`` whose step the hooks do not see, the first step) gets the usual clip right after
+  the norm, as without this patch, so no clip is lost. A pending clip that no step consumed (a skipped step) is
+  dropped at the next clip call.
+
+NUMERICS:
+  The coefficient is torch's, ``min(1, max_norm / (total_norm + 1e-6))``, kept on the device (no host sync). The fused
+  kernel divides the gradient by ``grad_scale`` in fp32 (``g / (1/c)`` against the usual ``g * c``: at most 1 fp32 ulp
+  apart). A non-finite norm behaves as torch's clip: a NaN norm gives a NaN scale and NaN updates, an infinite norm a
+  zero coefficient (``grad_scale = inf``, so ``g / inf = 0`` like ``g * 0``, and NaN for an infinite gradient). Between
+  the clip call and the optimizer step ``p.grad`` holds the unclipped gradient, so code that reads the gradients there
+  sees them unclipped.
+
+  Not combined with ``primus_train.fast_grad_clip``, which also takes over ``clip_grads_with_norm_``: with both set,
+  this one steps aside with a warning.
+
+Settings (module config, ``primus_train:`` section):
+  clip_in_adam: false   enable the fold (default off)
+"""
+from __future__ import annotations
+
+import logging
+import weakref
+
+from primus.backends.automodel import options
+
+logger = logging.getLogger(__name__)
+
+_LOG_PREFIX = "[PrimusTrain-ClipInAdam]"
+_MARKER = "_primus_clip_in_adam"
+
+# One training process, one optimizer step at a time.
+#   pending: the clip kept for one optimizer step (calls, coefficient, weakref to that optimizer), or None
+#   stepped: weakrefs to the optimizers that stepped since the last clip call
+#   folded: weakref to the optimizer whose grad_scale this module set, until its step ends
+_state: dict = {"pending": None, "stepped": [], "folded": None, "handles": [], "utils": None, "impl": None}
+
+
+def is_enabled() -> bool:
+    return options.flag("primus_train.clip_in_adam")
+
+
+def _apply(calls) -> None:
+    """The usual clip: torch's (or whatever ``clip_grads_with_norm_`` was) for every recorded call."""
+    for clip, params, max_norm, total_norm, foreach in calls:
+        clip(params, max_norm, total_norm, foreach)
+
+
+def _flush() -> None:
+    pending, _state["pending"] = _state["pending"], None
+    if pending is not None:
+        _apply(pending["calls"])
+
+
+def _foldable(optimizer) -> bool:
+    """A fused, non-capturable ``torch.optim.AdamW`` with torch's own step and no grad scale of its own."""
+    import torch
+
+    if not isinstance(optimizer, torch.optim.AdamW) or _unwrap(type(optimizer).step) is not _unwrap(
+        torch.optim.AdamW.step
+    ):
+        return False
+    if (
+        getattr(optimizer, "grad_scale", None) is not None
+        or getattr(optimizer, "found_inf", None) is not None
+    ):
+        return False
+    return all(
+        g.get("fused") and not g.get("capturable") and not g.get("differentiable")
+        for g in optimizer.param_groups
+    )
+
+
+def _unwrap(fn):
+    while getattr(fn, "__wrapped__", None) is not None:
+        fn = fn.__wrapped__
+    return fn
+
+
+def _owns_all(optimizer, params) -> bool:
+    owned = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    return all(id(p) in owned for p in params)
+
+
+def _fold_target(calls):
+    """The optimizer to fold the clip into, or None for the usual clip (see the module docstring)."""
+    stepped = [ref() for ref in _state["stepped"]]
+    if len(stepped) != 1 or stepped[0] is None or not _foldable(stepped[0]):
+        return None
+    _, _, max_norm, total_norm, _ = calls[0]
+    if any(c[2] != max_norm or c[3] is not total_norm for c in calls):
+        return None
+    if not _owns_all(stepped[0], [p for c in calls for p in c[1]]):
+        return None
+    return stepped[0]
+
+
+def wrap_clip_impl(original_impl, torch_module=None):
+    """``_clip_grad_norm_impl`` with the final scaling recorded, then applied or kept pending. ``torch_module`` is
+    injectable for tests."""
+    import torch as _torch
+
+    torch_mod = torch_module or _torch
+
+    def wrapper(*args, **kwargs):
+        # A clip no optimizer step consumed (the loop skipped the step) is dropped: its gradients were never used, and
+        # applying it now would scale the next step's gradients with a stale coefficient.
+        _state["pending"] = None
+        utils = torch_mod.nn.utils
+        original_clip = utils.clip_grads_with_norm_
+        calls = []
+
+        def record(parameters, max_norm, total_norm, foreach=None):
+            params = [parameters] if isinstance(parameters, torch_mod.Tensor) else list(parameters)
+            calls.append((original_clip, params, max_norm, total_norm, foreach))
+
+        utils.clip_grads_with_norm_ = record
+        try:
+            total = original_impl(*args, **kwargs)
+        finally:
+            utils.clip_grads_with_norm_ = original_clip
+        target = _fold_target(calls) if calls else None
+        _state["stepped"] = []
+        if target is None:
+            _apply(calls)
+        else:
+            _, _, max_norm, total_norm, _ = calls[0]
+            coef = torch_mod.clamp(max_norm / (total_norm + 1e-6), max=1.0)
+            _state["pending"] = {"calls": calls, "coef": coef, "target": weakref.ref(target)}
+        return total
+
+    setattr(wrapper, _MARKER, True)
+    return wrapper
+
+
+def _pre_step(optimizer, args, kwargs):
+    import torch
+
+    folded = _state["folded"]
+    if folded is not None and folded() is optimizer:  # a step that raised left its grad_scale set
+        optimizer.grad_scale = None
+        _state["folded"] = None
+    if not any(ref() is optimizer for ref in _state["stepped"]):
+        _state["stepped"].append(weakref.ref(optimizer))
+    pending = _state["pending"]
+    if pending is None:
+        return None
+    if pending["target"]() is optimizer and _foldable(optimizer):
+        _state["pending"] = None
+        # fused Adam takes a float32 scale; it divides each gradient by it
+        optimizer.grad_scale = (1.0 / pending["coef"]).to(dtype=torch.float32)
+        _state["folded"] = weakref.ref(optimizer)
+    else:
+        _flush()
+    return None
+
+
+def _post_step(optimizer, args, kwargs) -> None:
+    folded = _state["folded"]
+    if folded is not None and folded() is optimizer:
+        optimizer.grad_scale = None
+        _state["folded"] = None
+
+
+def install(utils_module=None) -> bool:
+    """Patch AutoModel's clip implementation and register the global optimizer step hooks. Idempotent;
+    ``utils_module`` is injectable for tests."""
+    from torch.optim.optimizer import (
+        register_optimizer_step_post_hook,
+        register_optimizer_step_pre_hook,
+    )
+
+    if options.flag("primus_train.fast_grad_clip"):
+        logger.warning(
+            "%s primus_train.fast_grad_clip is on and already scales the clipped gradients; "
+            "primus_train.clip_in_adam is not applied.",
+            _LOG_PREFIX,
+        )
+        return False
+    if utils_module is None:
+        from nemo_automodel.components.training import utils as utils_module
+    impl = utils_module._clip_grad_norm_impl
+    if getattr(impl, _MARKER, False):
+        return False
+    utils_module._clip_grad_norm_impl = wrap_clip_impl(impl)
+    _state.update(pending=None, stepped=[], folded=None, utils=utils_module, impl=impl)
+    if not _state["handles"]:
+        _state["handles"] = [
+            register_optimizer_step_pre_hook(_pre_step),
+            register_optimizer_step_post_hook(_post_step),
+        ]
+    logger.info(
+        "%s gradient-clip scale folded into the fused AdamW step (grad_scale) when eligible", _LOG_PREFIX
+    )
+    return True
+
+
+def uninstall() -> None:
+    """Undo ``install()`` (tests, and a later job in the same process)."""
+    for handle in _state["handles"]:
+        handle.remove()
+    if _state["utils"] is not None:
+        _state["utils"]._clip_grad_norm_impl = _state["impl"]
+    _state.update(pending=None, stepped=[], folded=None, handles=[], utils=None, impl=None)

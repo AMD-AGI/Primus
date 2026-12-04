@@ -29,7 +29,9 @@ if not hasattr(_turbo_ops, "adaln_modulate_bsh"):
     pytest.skip("primus_turbo without adaln_modulate_bsh", allow_module_level=True)
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-from diffusers.models.transformers.transformer_wan import WanTransformerBlock  # noqa: E402
+from diffusers.models.transformers.transformer_wan import (  # noqa: E402
+    WanTransformerBlock,
+)
 
 from primus.backends.automodel.models.wan import (  # noqa: E402
     ffn_down_fused,

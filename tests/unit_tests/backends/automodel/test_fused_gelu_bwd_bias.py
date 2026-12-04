@@ -16,7 +16,9 @@ pytest.importorskip("diffusers")
 
 import torch.nn.functional as F  # noqa: E402
 
-from primus.backends.automodel.models.wan import fused_gelu_bwd_bias as mod  # noqa: E402
+from primus.backends.automodel.models.wan import (  # noqa: E402
+    fused_gelu_bwd_bias as mod,
+)
 
 
 def _eager_gelu_bwd_bias(grad, h):
