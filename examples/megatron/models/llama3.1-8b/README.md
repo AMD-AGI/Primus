@@ -9,12 +9,10 @@ FlyDSL kernels and RMSNorm on Primus-Turbo. The config is
 the current container.
 
 The default image is `amdprimus/amdprimus:tas-20261109` (see the DeepSeek-V3 example's README). Its
-Primus-Turbo has the gfx1250 FlyDSL attention for head dim 128
-(Primus-Turbo PR #574, on `main` since PR #580). The default before it, `amdprimus/amdprimus:tas-20261019`,
-has only the MLA one, so with that image this example needs a Primus-Turbo checkout that has it, passed as
-`TURBO_DIR` (see Another Primus-Turbo checkout below); the Reference tables were measured that way, with
-Primus-Turbo `dev/mi455x_v2` 85e85e70. With the backend left at `flydsl`, the launcher stops before training
-when the Primus-Turbo it would use lacks those kernels.
+Primus-Turbo has the gfx1250 FlyDSL attention for head dim 128 (Primus-Turbo PR #574). With the backend left
+at `flydsl`, the launcher stops before training when the Primus-Turbo it would use lacks those kernels; an
+older image then needs a newer Primus-Turbo checkout, passed as `TURBO_DIR` (see Another Primus-Turbo
+checkout below).
 
 ## Run
 
@@ -31,16 +29,13 @@ PRIMUS_LAUNCHER=direct bash examples/megatron/models/llama3.1-8b/run_llama3.1_8b
 
 **Another Primus-Turbo checkout.** Build it in place for the image once (gfx1250 only, OpenMPI off the
 paths so rocSHMEM is not linked), then pass it as `TURBO_DIR`; the launcher puts it first on `PYTHONPATH`
-(inside a container, mount the checkout too). For the Reference tables, with tas-20261019:
+(inside a container, mount the checkout too):
 
 ```bash
-git clone https://github.com/AMD-AGI/Primus-Turbo.git /path/to/Primus-Turbo
-git -C /path/to/Primus-Turbo checkout 85e85e70  # dev/mi455x_v2 with PR #574, the commit measured below
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v /path/to/Primus-Turbo:/path/to/Primus-Turbo \
-    -w /path/to/Primus-Turbo amdprimus/amdprimus:tas-20261019 bash -c \
+    -w /path/to/Primus-Turbo amdprimus/amdprimus:tas-20261109 bash -c \
     'PATH=$(tr : "\n" <<< "$PATH" | grep -v openmpi | paste -sd:) GPU_ARCHS=gfx1250 python3 setup.py build_ext --inplace'
-DOCKER_IMAGE=amdprimus/amdprimus:tas-20261019 TURBO_DIR=/path/to/Primus-Turbo \
-    bash examples/megatron/models/llama3.1-8b/run_llama3.1_8b_mi455x.sh
+TURBO_DIR=/path/to/Primus-Turbo bash examples/megatron/models/llama3.1-8b/run_llama3.1_8b_mi455x.sh
 ```
 
 **Settings** are environment variables:
@@ -92,12 +87,13 @@ like the DeepSeek-V3 example's; see hipBLASLt tuning in its README.
 
 ## Reference
 
-Measured with `amdprimus/amdprimus:tas-20261019` and Primus-Turbo 85e85e70, MBS 4 (one micro-batch of
-4 x 8192 tokens per GPU and iteration), started from the host. ms/iter is Primus's average over iterations
-3–10. The FlyDSL and hipBLASLt tuning rows are the mean of 2 runs that alternated between the two rows; the
-baseline rows are the mean of 3 runs from an earlier set, and the speedup is against them. Peak memory is
-the largest `hip mem usage` in the log, which Primus prints for the last rank in GiB (labelled GB) as the
-device's total minus free memory. Each row adds one step:
+What each step of the default configuration gains, at MBS 4 (one micro-batch of 4 x 8192 tokens per GPU and
+iteration). ms/iter is Primus's average over iterations 3–10, the mean of 2 runs (baseline: 3 runs of an
+earlier set), and the speedup is against the baseline. Peak memory is the largest `hip mem usage` in the
+log, which Primus prints for the last rank in GiB (labelled GB) as the device's total minus free memory. The
+tables were measured with an earlier image, `amdprimus/amdprimus:tas-20261019`, and the Primus-Turbo of
+PR #574 through `TURBO_DIR`, started from the host; the result of the default image is under Default image
+below. Each row adds one step:
 
 - Baseline: Primus-Turbo's Triton attention (`PRIMUS_TURBO_ATTN_BACKEND=triton`), hipBLASLt's own GEMM
   kernels (`HIPBLASLT_TUNING_OVERRIDE_FILE=`).
@@ -120,8 +116,8 @@ device's total minus free memory. Each row adds one step:
 | + FlyDSL | 1117 | 1.74x | 29,300 | 1509 | 276.08 GiB | 8.9683–8.9709 |
 | + hipBLASLt tuning (default) | 1023 | 1.90x | 32,000 | 1649 | 276.03 GiB | 8.9698–8.9745 |
 
-**On tas-20261109.** The launcher's defaults with the default image (no `TURBO_DIR`), on another MI455X
-node than the tables above, inside a container (`PRIMUS_LAUNCHER=direct`), one run at a time:
+**Default image.** The launcher's defaults with the default image and its Primus-Turbo (no `TURBO_DIR`),
+inside a container (`PRIMUS_LAUNCHER=direct`), on another MI455X node than the tables above:
 
 | GPUs | ms/iter | Tokens/s/GPU | TFLOP/s/GPU | Peak memory/GPU | lm loss at iteration 10 |
 | --- | --- | --- | --- | --- | --- |
@@ -157,9 +153,8 @@ Attention alone at this shape (b 4, seq 8192, 32/8 heads, causal; mean of 100 ca
   tensors of at most 1 GiB each (`MBS` <= 16 at seq 8192 with 32 heads per GPU); with the backend set to
   `flydsl`, any other call raises `ValueError`. The fused backward measured here needs causal attention,
   query lengths that are multiples of 64 and KV lengths that are multiples of 128; other calls use the
-  deterministic two-kernel backward. With a
-  Primus-Turbo that lacks those kernels (e.g. that of tas-20261019), every call
-  raises that `ValueError`. Primus-Turbo's Triton attention (`PRIMUS_TURBO_ATTN_BACKEND=triton`) needs
+  deterministic two-kernel backward. With a Primus-Turbo that lacks those kernels, every call raises that
+  `ValueError`. Primus-Turbo's Triton attention (`PRIMUS_TURBO_ATTN_BACKEND=triton`) needs
   Triton's expert scheduling off (see Triton expert scheduling above): with it on, the Triton attention
   forward made illegal memory accesses or gave NaN at this shape. `USE_TURBO_ATTENTION=False` runs TE's
   `DotProductAttention`, not PyTorch SDPA. On gfx1250 TE has neither of its fused attention backends for

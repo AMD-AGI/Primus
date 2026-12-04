@@ -9,14 +9,10 @@ of `DOCKER_IMAGE` from the host and re-runs itself inside it; with `PRIMUS_LAUNC
 the current container.
 
 The default image, `amdprimus/amdprimus:tas-20261109`
-(`sha256:5e287acb708c936ae3a29771c92ceeb2f17c03d686e9a6cb254a0d974a5346cb`), is
-`amdprimus/amdprimus:tas-20261019` with its Primus-Turbo replaced by Primus-Turbo `dev/mi455x_v4` 126a485b
-(Primus-Turbo PR #632: FlyDSL MLA attention, the tuned gfx1250 BF16 grouped GEMM, and MegaMoE, whose expert
-wgrads accumulate into `main_grad`), built for gfx942, gfx950 and gfx1250. `amdprimus/amdprimus:tas-20261019`,
-the default before it, is `amdprimus/amdprimus:tas-20261015` (ROCm 10.2.0a20261011, PyTorch 2.14.0, FlyDSL
-0.3.4.1, aiter 0.1.24.post1) with hipBLASLt built from ROCm/rocm-libraries `develop` e1e7fdcab and
-Primus-Turbo `main` 21588d59 (Primus-Turbo PR #567: FlyDSL MLA attention and the tuned gfx1250 BF16 grouped
-GEMM). Both images have the same hipBLASLt.
+(`sha256:5e287acb708c936ae3a29771c92ceeb2f17c03d686e9a6cb254a0d974a5346cb`), has ROCm 10.2.0a20261011,
+PyTorch 2.14.0, FlyDSL 0.3.4.1, aiter 0.1.24.post1, hipBLASLt built from ROCm/rocm-libraries `develop`
+e1e7fdcab, and the Primus-Turbo of its PR #632 (FlyDSL MLA attention, the tuned gfx1250 BF16 grouped GEMM,
+and MegaMoE, whose expert wgrads accumulate into `main_grad`), built for gfx942, gfx950 and gfx1250.
 
 ## Run
 
@@ -64,10 +60,10 @@ GPUS_PER_NODE=1 PRIMUS_EP=1 PRIMUS_NUM_EXPERTS=32 GBS=16 \
 
 **MegaMoE.** `USE_TURBO_MEGA_MOE=True` runs each MoE layer as Primus-Turbo's fused MegaMoE layer instead
 of the token dispatcher and the grouped GEMM, at EP 2 to 8 (so not in the 1-GPU variant). It needs a
-Primus-Turbo with the gfx1250 MegaMoE kernels (on `main` since b4ad3bcb), which the default image has;
-tas-20261019's predates them. The default, `auto`, turns MegaMoE on when the Primus-Turbo in use has them,
-and `False` keeps it off. With MegaMoE, the yaml's `gradient_accumulation_fusion: true` covers the expert
-weights too: their wgrads accumulate straight into `main_grad`.
+Primus-Turbo with the gfx1250 MegaMoE kernels (Primus-Turbo PR #582 or later), which the default image
+has. The default, `auto`, turns MegaMoE on when the Primus-Turbo in use has them, and `False` keeps it off.
+With MegaMoE, the yaml's `gradient_accumulation_fusion: true` covers the expert weights too: their wgrads
+accumulate straight into `main_grad`.
 
 **MXFP8.** `EXP=examples/megatron/configs/MI455X/deepseek_v3-MXFP8-pretrain.yaml` runs the proxy in MXFP8
 (`fp8: e4m3`, `fp8_recipe: mxfp8`: E4M3 data, one E8M0 scale per 32 values along each GEMM's reduction
@@ -133,11 +129,12 @@ through `HIPBLASLT_TUNING_OVERRIDE_FILE`.
 
 ## Reference
 
-Measured with `amdprimus/amdprimus:tas-20261019` and the image's Primus-Turbo, started from the host.
-ms/iter is Primus's average over iterations 3–10. The FlyDSL and hipBLASLt tuning rows are the mean of 2 runs
-that alternated between the two rows; the baseline rows are the mean of 3 runs from an earlier set, and the
-speedup is against them. Peak memory is the largest `hip mem usage` in the log, which Primus prints for the
-last rank in GiB (labelled GB) as the device's total minus free memory. Each row adds one step:
+What each step of the default configuration gains. ms/iter is Primus's average over iterations 3–10, the
+mean of 2 runs (baseline: 3 runs of an earlier set), and the speedup is against the baseline. Peak memory is
+the largest `hip mem usage` in the log, which Primus prints for the last rank in GiB (labelled GB) as the
+device's total minus free memory. The tables were measured with an earlier image,
+`amdprimus/amdprimus:tas-20261019`, and its Primus-Turbo, started from the host; the result of the default
+image is under Default image below. Each row adds one step:
 
 - Baseline: TE's unfused attention and Primus-Turbo's Triton grouped GEMM
   (`USE_TURBO_ATTENTION=False TURBO_GROUPED_GEMM_BACKEND=default`), hipBLASLt's own GEMM kernels
@@ -149,11 +146,10 @@ last rank in GiB (labelled GB) as the device's total minus free memory. Each row
   hardware queues, with `USE_TURBO_MEGA_MOE=False` on 4 GPUs.
 - MegaMoE: `USE_TURBO_MEGA_MOE=True` (4 GPUs).
 
-The rows after hipBLASLt tuning were measured later, inside a container of the image
-(`PRIMUS_LAUNCHER=direct`) with a newer Primus-Turbo checkout (`TURBO_DIR`) that has the MegaMoE wgrad
-changes, as the mean of 2 runs (on 4 GPUs alternating between the two rows). Part of their gain over the
-hipBLASLt tuning row comes from that Primus-Turbo, which does not depend on the settings. With that
-Primus-Turbo the last row of each table is the launcher's defaults.
+The rows after hipBLASLt tuning ran inside a container of the image (`PRIMUS_LAUNCHER=direct`) with a newer
+Primus-Turbo checkout (`TURBO_DIR`) that has the MegaMoE wgrad changes: part of their gain over the
+hipBLASLt tuning row comes from that Primus-Turbo, not from the settings. With that Primus-Turbo the last
+row of each table is the launcher's defaults.
 
 **1 GPU** (the 1-GPU variant above: 4 layers, 32 experts, GBS 16)
 
@@ -182,18 +178,16 @@ they differed by up to 0.002 from iteration 5 on, and the table shows the first 
 | 1 | 5.292, 5.326, 5.587, 7.069, 12.977, 14.047, 13.663, 14.999, 13.477, 14.189 |
 | 4 | 3.810, 3.777, 3.815, 5.138, 8.843, 10.093, 7.850, 7.170, 6.819, 6.650 |
 
-**On tas-20261109.** The launcher's defaults on 4 GPUs with the default image (Primus-Turbo 126a485b, no
-`TURBO_DIR`), on another MI455X node than the tables above, inside a container (`PRIMUS_LAUNCHER=direct`),
-one run at a time, 2 runs; ms/iter is the average over iterations 3–10:
+**Default image.** The launcher's defaults on 4 GPUs with the default image and its Primus-Turbo (no
+`TURBO_DIR`), inside a container (`PRIMUS_LAUNCHER=direct`), on another MI455X node than the tables above,
+2 runs:
 
 | Variant | ms/iter | Tokens/s/GPU | TFLOP/s/GPU | Peak memory/GPU | lm loss at iteration 10 |
 | --- | --- | --- | --- | --- | --- |
 | Launcher defaults (MegaMoE) | 899.6 (900.8, 898.4) | 72,800 | 1572 | 151.96–152.82 GiB | 5.56301–5.56302 |
 
-- On the same node and tree, Primus-Turbo `dev/mi455x_v4` 24e989fd through `TURBO_DIR` on tas-20261019 ran
-  899.1 ms/iter, so the image's Primus-Turbo needs no checkout and runs at its speed.
-- `USE_TURBO_MEGA_MOE=False USE_TURBO_DEEPEP=True` with `--turbo_deepep_num_cu 64` (Primus-Turbo's FlyDSL
-  DeepEP instead of MegaMoE): 894.3 ms/iter, 153.13 GiB, lm loss 5.56281.
+`USE_TURBO_MEGA_MOE=False USE_TURBO_DEEPEP=True` with `--turbo_deepep_num_cu 64` (Primus-Turbo's FlyDSL
+DeepEP instead of MegaMoE) ran 894.3 ms/iter there, at 153.13 GiB and lm loss 5.56281.
 
 ## Known issues
 
@@ -202,10 +196,10 @@ one run at a time, 2 runs; ms/iter is the average over iterations 3–10:
   `UnfusedDotProductAttention` (`USE_TURBO_ATTENTION=False`). The FlyDSL kernels take BF16 causal MHA
   with sequence lengths that are multiples of 64, fixed-length batches (no varlen) and a q tensor of at
   most 1 GiB (`MBS` <= 5 at seq 4096 with 128 heads per GPU); with the backend set to `flydsl`, any other
-  call raises `ValueError`. A Primus-Turbo without the gfx1250 FlyDSL MLA kernels
-  (they are on its `main` since 21588d59) raises that `ValueError` at the
-  first attention call; with such an image (e.g. `tas-20261011`) or `TURBO_DIR` checkout, set
-  `PRIMUS_TURBO_ATTN_BACKEND=triton` or `USE_TURBO_ATTENTION=False`. Context parallelism (CP > 1) goes
+  call raises `ValueError`. A Primus-Turbo without the gfx1250 FlyDSL MLA kernels (they come with
+  Primus-Turbo PR #567) raises that `ValueError` at the first attention call; with such an image or
+  `TURBO_DIR` checkout, set `PRIMUS_TURBO_ATTN_BACKEND=triton` or `USE_TURBO_ATTENTION=False`. Context
+  parallelism (CP > 1) goes
   through Primus-Turbo's `flash_attn_usp_func`, which ignores `PRIMUS_TURBO_ATTN_BACKEND` and always uses
   aiter/CK, which has no gfx1250 kernels for these head dims, so CP > 1 does not run with Primus-Turbo
   attention on gfx1250.
