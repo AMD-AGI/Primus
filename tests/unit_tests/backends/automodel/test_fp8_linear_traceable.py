@@ -153,9 +153,10 @@ def test_a_refresh_forward_is_the_dynamic_forward_and_stores_the_scales(refresh_
         assert torch.equal(a, b)
     scales = _scales(delayed)
     assert all(s != 1.0 and s > 0 for s in scales)
-    # E4M3 operands and an E5M2 gradient: scale = dtype max / amax.
-    assert scales[0] == pytest.approx(448.0 / x.abs().max().item(), rel=1e-3)
-    assert scales[2] == pytest.approx(57344.0 / g.abs().max().item(), rel=1e-3)
+    # scale = dtype max / amax, with the operand and gradient dtypes Turbo selected (E4M3 / E5M2, or their fnuz forms).
+    fwd_max, bwd_max = torch.finfo(delayed._fwd_dtype).max, torch.finfo(delayed._bwd_dtype).max
+    assert scales[0] == pytest.approx(fwd_max / x.abs().max().item(), rel=1e-3)
+    assert scales[2] == pytest.approx(bwd_max / g.abs().max().item(), rel=1e-3)
 
 
 @pytest.mark.parametrize("inductor_cast", [False, True])

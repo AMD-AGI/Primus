@@ -256,7 +256,9 @@ def discover_shared_inputs(root):
     shared = 0
     num_groups = 0
     for owner, members in groups.items():
-        if len(members) < 2 or any(calls[m] != 1 for m in members):
+        # A linear called more than once is left out, owner included: a twice-called owner can move to another
+        # group, and its scale would then measure that group's input, not this one's.
+        if len(members) < 2 or calls[owner] != 1 or any(calls[m] != 1 for m in members):
             continue
         num_groups += 1
         for member in members:

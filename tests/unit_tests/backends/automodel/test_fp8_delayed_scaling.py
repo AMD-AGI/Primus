@@ -201,6 +201,19 @@ class _Block(torch.nn.Module):
         return self.twice(self.twice(h))
 
 
+class _OwnerCalledTwice(torch.nn.Module):
+    """``a(x), b(x), c(x), d(y), a(y)``: ``a`` owns ``x``'s group, then is called again on ``y``."""
+
+    def __init__(self):
+        super().__init__()
+        self.a, self.b, self.c, self.d = (_ScaledLinear() for _ in range(4))
+
+    def forward(self, x):
+        h = self.a(x) + self.b(x) + self.c(x)
+        y = h * 2
+        return self.d(y) + self.a(y)
+
+
 class TestSharedInputDiscovery:
     def test_linears_reading_one_tensor_share_the_first_ones_scale(self):
         block = _Block()
@@ -218,6 +231,14 @@ class TestSharedInputDiscovery:
             block(torch.randn(2, 4))
         assert block.out._fp8_scale_x_owner and block.twice._fp8_scale_x_owner
         assert block.out._fp8_scale_x is not block.q._fp8_scale_x
+
+    def test_a_twice_called_owner_shares_with_nobody(self):
+        block = _OwnerCalledTwice()
+        with _fp8_delayed_scaling.discover_shared_inputs(block):
+            block(torch.randn(2, 4))
+        scales = [m._fp8_scale_x for m in (block.a, block.b, block.c, block.d)]
+        assert len({id(s) for s in scales}) == 4, "no linear may reuse the scale of a linear called twice"
+        assert all(m._fp8_scale_x_owner for m in (block.a, block.b, block.c, block.d))
 
     def test_the_hooks_are_removed(self):
         block = _Block()
