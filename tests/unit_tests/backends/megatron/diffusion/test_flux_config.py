@@ -40,6 +40,28 @@ class TestBaseDiffusionConfig(PrimusUT):
 class TestFluxConfig(PrimusUT):
     """Tests for FluxConfig class."""
 
+    def test_distributed_checkpoint_is_non_homogeneous(self):
+        """Flux must use per-layer checkpoint keys for its two block families."""
+        config = FluxConfig.flux_535m()
+        self.assertTrue(config.hetereogenous_dist_checkpoint)
+
+    def test_megatron_transformer_config_still_has_the_checkpoint_field(self):
+        """FluxConfig redefines the field, so an upstream rename would not fail the tests above."""
+        import dataclasses
+
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
+        names = {f.name for f in dataclasses.fields(TransformerConfig)}
+        self.assertIn("hetereogenous_dist_checkpoint", names)
+
+    def test_homogeneous_distributed_checkpoint_is_rejected(self):
+        """A homogeneous layer stack cannot represent Flux's parameter schemas."""
+        with self.assertRaisesRegex(
+            ValueError,
+            "Flux requires hetereogenous_dist_checkpoint=True",
+        ):
+            FluxConfig.flux_535m(hetereogenous_dist_checkpoint=False)
+
     def test_validation_positive_joint_layers(self):
         """Test validation fails for non-positive num_joint_layers."""
         with self.assertRaises(ValueError) as cm:
