@@ -167,3 +167,12 @@ weight_deosc_log_freq: 0
 weight_deosc_fusion: false
 weight_deosc_direct_qdq: false
 weight_deosc_state_slabs: true
+
+# Run the last pipeline stage's output-layer weight-gradient products at the step's end (after
+# its last backward's send), with the expert gradient reduce issued before them. Bit-identical
+# gradient. Keeps each deferred micro-batch's output gradient (seq x batch x vocab elements).
+defer_output_wgrad_compute: false
+# Defer only the last k micro-batches (0: all of them): bounds the memory kept.
+defer_output_wgrad_microbatches: 0
+# Tests only: for the first N steps also accumulate today's products and compare bit for bit.
+defer_output_wgrad_check: 0
