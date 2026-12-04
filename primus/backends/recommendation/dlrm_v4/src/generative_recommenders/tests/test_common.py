@@ -23,6 +23,19 @@ from generative_recommenders.common import switch_to_contiguous_if_needed
 
 
 class SwitchToContiguousIfNeededTest(unittest.TestCase):
+    def test_eager_makes_non_contiguous_input_contiguous(self) -> None:
+        x = torch.arange(12).reshape(3, 4).transpose(0, 1)
+
+        out = switch_to_contiguous_if_needed(x)
+
+        self.assertTrue(torch.equal(out, x))
+        self.assertTrue(out.is_contiguous())
+
+    # TorchScript is deprecated and torch 2.16 nightlies no longer export
+    # torch.jit.script; keep checking the scripted branch only where it exists.
+    @unittest.skipUnless(
+        hasattr(torch.jit, "script"), "torch.jit.script is not available in this torch"
+    )
     def test_torchscript_does_not_compile_fx_tracing_helper(self) -> None:
         class ContiguousModule(torch.nn.Module):
             def forward(self, x: torch.Tensor) -> torch.Tensor:
