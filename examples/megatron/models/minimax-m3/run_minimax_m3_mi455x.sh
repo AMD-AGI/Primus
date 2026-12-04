@@ -12,7 +12,8 @@
 #
 # One GPU unless GPUS_PER_NODE is set; extra GPUs are data and expert parallel.
 # From two expert-parallel ranks on, the experts run on Primus-Turbo's MegaMoE with
-# the weight gradients accumulated straight into the gradient buffer (README.md).
+# the weight gradients accumulated straight into the gradient buffer (README.md); on
+# one GPU they accumulate the same way where Primus-Turbo's FlyDSL grouped GEMM can.
 # Settings are the environment variables below. Extra arguments are appended
 # to the Primus command line.
 ###############################################################################
@@ -54,8 +55,8 @@ export PRIMUS_TURBO_ATTN_BACKEND=${PRIMUS_TURBO_ATTN_BACKEND:-}
 export USE_TURBO_GROUPED_GEMM=${USE_TURBO_GROUPED_GEMM:-True}
 # bf16:flydsl (Primus-Turbo's FlyDSL kernels; Primus raises their 64-expert weight-gradient cap to
 # the 128 local experts of one GPU on gfx1250) or default (Primus-Turbo's choice: Triton). Empty:
-# default with gradient accumulation fusion, which FlyDSL's weight-gradient GEMM cannot do,
-# bf16:flydsl otherwise; decided in the container, below.
+# bf16:flydsl, or default with gradient accumulation fusion under MegaMoE or where FlyDSL's
+# weight-gradient GEMM cannot accumulate (Primus-Turbo before 0.7.1); decided in the container, below.
 export TURBO_GROUPED_GEMM_BACKEND=${TURBO_GROUPED_GEMM_BACKEND:-}
 TURBO_GROUPED_GEMM_BACKEND=${TURBO_GROUPED_GEMM_BACKEND,,}
 # MegaMoE (--use_turbo_mega_moe), Primus-Turbo's fused dispatch + expert + combine layer: True, False,
@@ -63,8 +64,9 @@ TURBO_GROUPED_GEMM_BACKEND=${TURBO_GROUPED_GEMM_BACKEND,,}
 # One expert-parallel rank has no dispatch to fuse.
 export USE_TURBO_MEGA_MOE=${USE_TURBO_MEGA_MOE:-auto}
 # Weight gradients accumulated straight into the BF16 gradient buffer (--gradient_accumulation_fusion):
-# True, False, or auto: on with MegaMoE, whose expert weight-gradient kernel accumulates. Without
-# MegaMoE the experts would need the Triton grouped GEMM for it, which costs more than the fusion saves.
+# True, False, or auto: on where the experts' weight-gradient kernel accumulates: MegaMoE's, and on one
+# GPU the FlyDSL grouped GEMM's from Primus-Turbo 0.7.1. Before that the experts would need the Triton
+# grouped GEMM for it, which costs more than the fusion saves.
 export GRADIENT_ACCUMULATION_FUSION=${GRADIENT_ACCUMULATION_FUSION:-auto}
 export MOCK_DATA=${MOCK_DATA:-True}
 export PROFILE=${PROFILE:-False}
@@ -124,13 +126,6 @@ for switch in USE_TURBO_MEGA_MOE GRADIENT_ACCUMULATION_FUSION; do
             ;;
     esac
 done
-# FlyDSL's expert weight-gradient GEMM has no beta=1 epilogue, which gradient_accumulation_fusion
-# needs; Primus-Turbo would raise at the first backward.
-if [[ "${GRADIENT_ACCUMULATION_FUSION}" == True && "${TURBO_GROUPED_GEMM_BACKEND}" == *flydsl* ]]; then
-    echo "gradient accumulation fusion needs TURBO_GROUPED_GEMM_BACKEND=default," \
-        "not '${TURBO_GROUPED_GEMM_BACKEND}'" >&2
-    exit 2
-fi
 if [[ "${PRIMUS_TP}" != 1 ]]; then
     echo "MSA has no tensor parallel; PRIMUS_TP must be 1, not '${PRIMUS_TP}'" >&2
     exit 2
@@ -196,16 +191,37 @@ if [[ "${USE_TURBO_MEGA_MOE}" == auto ]]; then
     TURBO_PKG=$(mi455x_turbo_has --where)
     echo "USE_TURBO_MEGA_MOE=auto: ${USE_TURBO_MEGA_MOE} (EP ${PRIMUS_EP}, Primus-Turbo at ${TURBO_PKG:-none})"
 fi
+# FlyDSL's expert weight-gradient GEMM adds into main_grad (beta=1), fp32 or BF16, from the Primus-Turbo
+# whose accumulate gate takes out_dtype (0.7.1); with an older one gradient_accumulation_fusion needs
+# TURBO_GROUPED_GEMM_BACKEND=default.
+FLYDSL_WGRAD_ACCUM=False
+if grep -A4 '^def grouped_gemm_bf16_variable_k_accum_supported(' \
+    "${TURBO_PKG}/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py" 2>/dev/null | grep -q out_dtype; then
+    FLYDSL_WGRAD_ACCUM=True
+fi
+if [[ "${GRADIENT_ACCUMULATION_FUSION}" == True && "${TURBO_GROUPED_GEMM_BACKEND}" == *flydsl* &&
+    "${FLYDSL_WGRAD_ACCUM}" == False ]]; then
+    echo "gradient accumulation fusion needs TURBO_GROUPED_GEMM_BACKEND=default with the Primus-Turbo at" \
+        "${TURBO_PKG:-none}, not '${TURBO_GROUPED_GEMM_BACKEND}'" >&2
+    exit 2
+fi
 if [[ "${GRADIENT_ACCUMULATION_FUSION}" == auto ]]; then
     GRADIENT_ACCUMULATION_FUSION=False
-    if [[ "${USE_TURBO_MEGA_MOE}" == True && "${TURBO_GROUPED_GEMM_BACKEND}" != *flydsl* ]] &&
-        ((PRIMUS_EP >= 2 && PRIMUS_EP <= 8)); then
+    if [[ "${USE_TURBO_MEGA_MOE}" == True ]]; then
+        if [[ "${TURBO_GROUPED_GEMM_BACKEND}" != *flydsl* ]] && ((PRIMUS_EP >= 2 && PRIMUS_EP <= 8)); then
+            GRADIENT_ACCUMULATION_FUSION=True
+        fi
+    # One GPU only: without MegaMoE on more, the fusion stays off (not measured there).
+    elif [[ "${FLYDSL_WGRAD_ACCUM}" == True && "${USE_TURBO_GROUPED_GEMM,,}" =~ ^(true|1|yes)$ &&
+        ("${TURBO_GROUPED_GEMM_BACKEND}" == "" || "${TURBO_GROUPED_GEMM_BACKEND}" == *flydsl*) ]] &&
+        ((GPUS_PER_NODE == 1)); then
         GRADIENT_ACCUMULATION_FUSION=True
     fi
     echo "GRADIENT_ACCUMULATION_FUSION=auto: ${GRADIENT_ACCUMULATION_FUSION}"
 fi
 if [[ -z "${TURBO_GROUPED_GEMM_BACKEND}" ]]; then
-    if [[ "${GRADIENT_ACCUMULATION_FUSION}" == True ]]; then
+    if [[ "${GRADIENT_ACCUMULATION_FUSION}" == True &&
+        ("${USE_TURBO_MEGA_MOE}" == True || "${FLYDSL_WGRAD_ACCUM}" == False) ]]; then
         TURBO_GROUPED_GEMM_BACKEND=default
     else
         TURBO_GROUPED_GEMM_BACKEND=bf16:flydsl
