@@ -583,6 +583,20 @@ M3.1-Flash on the same tree, image tas-20261109, one GPU, 4 layers, GBS 8, the f
   the same kernels was not checked).
 - Without the fusion the MBS 2 step is 14.5 ms shorter than with it (301.4 against 315.9 ms).
 
+With image tas-20261201 (Primus-Turbo 0.7.1, `PRIMUS_SKIP_PIP=1`) the one-GPU default has the fusion on,
+the experts included (Gradient accumulation fusion on one GPU). One GPU, 4 layers, GBS 8, the launcher's
+defaults, the file given by `HIPBLASLT_TUNING_OVERRIDE_FILE`, ms/iter the mean of the last 8 of 12
+iterations, one run each:
+
+| Model | MBS | 45 rows | 88 rows | lm loss, iteration 12 (45 / 88 rows) |
+| --- | --- | --- | --- | --- |
+| M3.1-Flash | 2 | 312.7 ms | 287.5 ms | 9.89989 / 9.90030 |
+| M3 | 2 | 313.3 ms | 288.9 ms | 9.38259 / 9.38259 |
+| M3.1-Flash | 1 | 329.8 ms | 329.2 ms | 9.89953 / 9.89953 |
+
+- At MBS 2 the rows take 25.2 ms (8.1%) off the M3.1-Flash step and 24.4 ms (7.8%) off the M3 step.
+- At MBS 1 the loss is the same to the last digit in all 12 iterations, as with the older image.
+
 ## Turbo RMSNorm in front of the QKV and dense fc1 GEMMs
 
 The yaml sets `use_turbo_norm_te_linear`, as the M3.1-Flash yaml already did: the input norms of the
