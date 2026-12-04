@@ -100,6 +100,27 @@ def test_an_older_grouped_gemm_module_without_the_accumulate_gate(turbo):
     assert turbo_has(WGRAD) is False
 
 
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        "raise RuntimeError('no device')\n",  # the package does not initialise
+        "FEATURES = ()\n",  # no has()
+        "def has(feature, arch=None):\n    raise KeyError(feature)\n",
+    ],
+)
+def test_a_capabilities_module_that_cannot_answer_is_probed_like_an_older_turbo(turbo, capsys, capabilities):
+    _package(turbo, *OLD_LAYOUT)
+    _write(turbo, "primus_turbo/capabilities.py", capabilities)
+    assert turbo_has(MHA) is True
+    assert turbo_has("attention.flydsl.mla") is False
+    assert turbo_capability.main([MEGA]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "True\n"
+    assert ("probing Primus-Turbo's layout instead" in captured.err) is (
+        "def has" in capabilities or "raise RuntimeError" in capabilities
+    )
+
+
 class _NoTurbo:
     """A meta path finder for an environment without Primus-Turbo."""
 

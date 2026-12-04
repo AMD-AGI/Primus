@@ -11,8 +11,12 @@
 #
 #   source "$(dirname "$(realpath "$0")")/../mi455x_launcher.sh"
 #
-# A launch script calls the functions in the order they are defined here and
-# keeps its model's settings and its `primus-cli direct` command line.
+# A launch script calls mi455x_init first, and mi455x_launch before everything
+# that has to run in the container (mi455x_turbo_has, mi455x_patch_triton,
+# mi455x_env_args, mi455x_log_dir); what mi455x_launch forwards
+# (mi455x_hipblaslt_tuning, mi455x_experiment, the model's settings) is set
+# before it. It keeps its model's settings and its `primus-cli direct` command
+# line.
 # What only these launch scripts choose (Triton expert scheduling off, no core files) is passed by
 # mi455x_env_args; runner/helpers/envs/MI455X.sh, which primus-cli loads for every MI455X run, is not
 # changed by them.
@@ -146,7 +150,8 @@ mi455x_turbo_has() {
 # (mi455x_env_args; the GPT-OSS script exports it) turns it off when a kernel is compiled,
 # but Inductor loads kernels from its own cache without compiling them; changing Triton's default
 # also invalidates that cache. PATCH_TRITON_EXPERT_SCHEDULING=0 skips the patch. The patch script
-# exits 2 when there is nothing to do and 1 when it cannot patch (not root).
+# exits 2 when there is nothing to do (also without an importable Triton) and 1 when it cannot
+# patch (not root).
 mi455x_patch_triton() {
     bash runner/helpers/patches/13_triton_gfx1250_expert_scheduling.sh || [[ $? == 2 ]] || exit 2
 }

@@ -60,6 +60,15 @@ def test_a_triton_without_the_gate_is_left_alone(compiler):
     assert result.stderr == f"no is_expert_scheduling_enabled(arch) in {compiler}; Triton not patched\n"
 
 
+def test_a_triton_that_does_not_import_is_a_skip(compiler):
+    (compiler.parents[2] / "__init__.py").write_text("raise ImportError('broken install')\n")
+    result = run_patch(compiler)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.endswith("cannot import triton; Triton not patched\n")
+    assert compiler.read_text() == STOCK
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can write a read-only directory")
 def test_cannot_patch_without_write_access(compiler):
     compiler.parent.chmod(0o555)

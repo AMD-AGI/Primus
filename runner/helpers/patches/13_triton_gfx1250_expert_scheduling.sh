@@ -24,8 +24,8 @@
 # env passthrough): 1, the default, patches; anything else skips.
 #
 # Exit codes, per runner/helpers/execute_patches.sh: 0 patched; 2 nothing to do
-# (switched off, already patched, or this Triton has no such function); 1 cannot
-# patch.
+# (switched off, already patched, this Triton has no such function, or python3
+# cannot import Triton); 1 cannot patch.
 ###############################################################################
 set -euo pipefail
 
@@ -33,7 +33,10 @@ if [[ "${PRIMUS_PATCH_TRITON_EXPERT_SCHEDULING:-${PATCH_TRITON_EXPERT_SCHEDULING
     exit 2
 fi
 
-TRITON_AMD_COMPILER=$(python3 -c 'import os, triton; print(os.path.join(os.path.dirname(triton.__file__), "backends", "amd", "compiler.py"))')
+if ! TRITON_AMD_COMPILER=$(python3 -c 'import os, triton; print(os.path.join(os.path.dirname(triton.__file__), "backends", "amd", "compiler.py"))' 2>/dev/null); then
+    echo "python3 ($(command -v python3)) cannot import triton; Triton not patched" >&2
+    exit 2
+fi
 if ! grep -q '^def is_expert_scheduling_enabled(arch):' "${TRITON_AMD_COMPILER}"; then
     echo "no is_expert_scheduling_enabled(arch) in ${TRITON_AMD_COMPILER}; Triton not patched" >&2
     exit 2

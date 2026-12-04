@@ -18,6 +18,7 @@ import argparse
 import importlib
 import importlib.util
 import os
+import sys
 from functools import lru_cache
 
 # What a Primus-Turbo without primus_turbo.capabilities is probed for. It has these on gfx1250 only.
@@ -48,8 +49,18 @@ def turbo_package_dir() -> str:
     return os.path.dirname(spec.origin) if spec.origin else ""
 
 
+def _probe_instead(what: str, exc: BaseException) -> None:
+    print(
+        f"[primus] {what} failed ({type(exc).__name__}: {exc}); probing Primus-Turbo's layout instead",
+        file=sys.stderr,
+    )
+
+
 def _capabilities():
-    """``primus_turbo.capabilities``, or None for a Primus-Turbo that predates it (or none at all)."""
+    """``primus_turbo.capabilities``, or None for a Primus-Turbo that predates it (or none at all), and
+    for one whose module does not import or has no ``has()``: that one is probed like an older build,
+    which is what Primus did before this module existed, instead of stopping a launch script with a
+    traceback. A Primus-Turbo that is broken still fails when training imports it."""
     if not turbo_package_dir():
         return None
     try:
@@ -57,7 +68,12 @@ def _capabilities():
             return None
     except (ImportError, ValueError):
         return None
-    return importlib.import_module("primus_turbo.capabilities")
+    try:
+        module = importlib.import_module("primus_turbo.capabilities")
+    except Exception as exc:  # noqa: BLE001  whatever the package raises while it initialises
+        _probe_instead("importing primus_turbo.capabilities", exc)
+        return None
+    return module if callable(getattr(module, "has", None)) else None
 
 
 def _legacy_has(feature: str, arch: str) -> bool:
@@ -81,7 +97,10 @@ def turbo_has(feature: str, arch: str = "gfx1250") -> bool:
     change under a running process (``turbo_has.cache_clear()`` forgets, for tests)."""
     capabilities = _capabilities()
     if capabilities is not None:
-        return bool(capabilities.has(feature, arch))
+        try:
+            return bool(capabilities.has(feature, arch))
+        except Exception as exc:  # noqa: BLE001
+            _probe_instead(f"primus_turbo.capabilities.has({feature!r}, {arch!r})", exc)
     return _legacy_has(feature, arch)
 
 
