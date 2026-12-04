@@ -27,3 +27,8 @@ def gfx_arch() -> str:
 def is_gfx1250() -> bool:
     """Whether the current GPU is a gfx1250 (MI455X). False without a GPU; never raises."""
     return gfx_arch() == "gfx1250"
+
+
+def is_gfx950() -> bool:
+    """Whether the current GPU is a gfx950 (MI355X). False without a GPU; never raises."""
+    return gfx_arch() == "gfx950"

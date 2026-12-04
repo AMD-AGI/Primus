@@ -36,12 +36,14 @@ def test_reads_the_device_arch(monkeypatch, arch, name, expected):
     )
     assert gpu_arch.gfx_arch() == name
     assert gpu_arch.is_gfx1250() is expected
+    assert gpu_arch.is_gfx950() is (name == "gfx950")
 
 
 def test_no_gpu_is_not_gfx1250(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert gpu_arch.gfx_arch() == ""
     assert gpu_arch.is_gfx1250() is False
+    assert gpu_arch.is_gfx950() is False
 
 
 def test_a_device_without_an_arch_name_is_not_gfx1250(monkeypatch):
@@ -50,6 +52,7 @@ def test_a_device_without_an_arch_name_is_not_gfx1250(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: types.SimpleNamespace())
     assert gpu_arch.gfx_arch() == ""
     assert gpu_arch.is_gfx1250() is False
+    assert gpu_arch.is_gfx950() is False
 
 
 def test_a_failing_probe_is_not_gfx1250(monkeypatch):
@@ -61,3 +64,4 @@ def test_a_failing_probe_is_not_gfx1250(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_properties", boom)
     assert gpu_arch.gfx_arch() == ""
     assert gpu_arch.is_gfx1250() is False
+    assert gpu_arch.is_gfx950() is False

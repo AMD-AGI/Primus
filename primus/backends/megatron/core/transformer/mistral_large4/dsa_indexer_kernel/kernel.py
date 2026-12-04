@@ -1,0 +1,251 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The DSA indexer kernels' wrapper: ``build(s, b, device) -> f``; ``f(q, k, w) -> idx`` (int32 ``[1, s, 2048]``).
+
+* The two code objects (``k1v0.co``, the scores; ``k1c2_select.co``, the top-k) are loaded once per device through the
+  HIP runtime torch has loaded, before any memory is allocated for them.
+* One fp32 workspace per device, ``[1, S, S]`` for the longest length ``S`` built in the process, held in ``_HELD``
+  and by nothing else. A longer build frees the held one before allocating (and allocates it again when the longer one
+  does not fit, so the lengths built before keep running). Both kernels address the first
+  ``4 * s * s`` bytes at pitch ``s``, so a shorter length runs on a longer buffer; each launch reads the buffer's
+  address at its own call.
+* ``f``: checks the inputs' metadata, allocates the output, launches the score kernel into the workspace and the select
+  kernel from it into the output, on the current stream, with nothing allocated between the two launches. A row with
+  fewer than 2048 causal keys holds all of them, and its other slots name keys past the query, as ``torch.topk`` over
+  the masked scores does; the attention's causal mask drops those.
+
+A call on another stream than the workspace's last use waits for that stream first and records itself on the buffer,
+so the calls stay ordered and the allocator keeps the buffer while either stream may use it. Not checked here (the
+caller's conditions): one thread (a second thread's score launch between a first call's two launches would give the
+first call the second's result), no CUDA-graph capture.
+"""
+import ctypes
+import os
+
+import torch
+
+TOPK = 2048
+HEADS, HEAD_DIM = 32, 128
+MIN_SEQ, MAX_SEQ, SEQ_STEP = 256, 8192, 256
+SCORE_KEYS, SCORE_QUERIES, SCORE_THREADS = (
+    256,
+    64,
+    256,
+)  # the score kernel: keys and queries per workgroup, threads
+SELECT_THREADS = 64  # the select kernel: one wave per row
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SCORE_OBJECT, _SCORE_KERNEL = "k1v0.co", b"k1v0_score"
+_SELECT_OBJECT, _SELECT_KERNEL = "k1c2_select.co", b"k1c2_select"
+_RUNTIME = "libamdhip64.so"
+
+_HELD = {}  # device index -> the workspace, fp32 [1, S, S]: the only lasting reference to it
+_LAST_STREAM = {}  # device index -> the stream of the workspace's last use
+_LOADED = {}  # device index -> (score function, select function, what keeps the modules alive)
+_HIP = []  # the runtime library, opened once, its prototypes set once
+
+
+def _runtime_library():
+    """The HIP runtime the framework has mapped into this process, opened by its mapped path (never by bare name: a
+    second copy would be a second runtime)."""
+    if _HIP:
+        return _HIP[0]
+    with open("/proc/self/maps") as fh:
+        for line in fh:
+            parts = line.split(None, 5)
+            if len(parts) == 6 and os.path.basename(parts[5].strip()).startswith(_RUNTIME):
+                hip = ctypes.CDLL(parts[5].strip())
+                break
+        else:
+            raise RuntimeError("dsa_indexer_kernel: the HIP runtime library is not mapped in this process")
+    hip.hipModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    hip.hipModuleLoadData.restype = ctypes.c_int
+    hip.hipModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
+    hip.hipModuleGetFunction.restype = ctypes.c_int
+    hip.hipModuleLaunchKernel.argtypes = (
+        [ctypes.c_void_p]
+        + [ctypes.c_uint] * 7
+        + [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+    )
+    hip.hipModuleLaunchKernel.restype = ctypes.c_int
+    _HIP.append(hip)
+    return hip
+
+
+def _load(hip, name, kernel):
+    """One code object, loaded through the module interface; returns what must stay alive."""
+    with open(os.path.join(_HERE, name), "rb") as fh:
+        image = fh.read()
+    image_buf = ctypes.create_string_buffer(image, len(image))
+    module = ctypes.c_void_p()
+    function = ctypes.c_void_p()
+    rc = hip.hipModuleLoadData(ctypes.byref(module), image_buf)
+    if rc != 0:
+        raise RuntimeError("dsa_indexer_kernel: hipModuleLoadData returned %d for %s" % (rc, name))
+    rc = hip.hipModuleGetFunction(ctypes.byref(function), module, kernel)
+    if rc != 0:
+        raise RuntimeError("dsa_indexer_kernel: hipModuleGetFunction returned %d for %s" % (rc, name))
+    return image_buf, module, function
+
+
+def _modules(index, dev):
+    if index not in _LOADED:
+        hip = _runtime_library()
+        with torch.cuda.device(dev):
+            score_keep = _load(hip, _SCORE_OBJECT, _SCORE_KERNEL)
+            select_keep = _load(hip, _SELECT_OBJECT, _SELECT_KERNEL)
+        _LOADED[index] = (score_keep[2], select_keep[2], (score_keep, select_keep))
+    return _LOADED[index]
+
+
+def _empty(shape, dev):
+    return torch.empty(shape, dtype=torch.float32, device=dev)
+
+
+def _grow(index, s, dev):
+    """The device's one workspace, 4 * S * S bytes for the longest length S built so far. A longer length frees the
+    held one before allocating (the dict's entry is the only reference); if the longer one does not fit, the held one
+    is allocated again (its memory was just returned to the allocator) and the out-of-memory error is raised, so the
+    lengths built before keep running; if even that fails, the device holds no buffer."""
+    held = _HELD.get(index)
+    if held is not None and held.numel() >= s * s:
+        return
+    old = tuple(held.shape) if held is not None else None
+    del held
+    _HELD.pop(index, None)
+    try:
+        _HELD[index] = _empty((1, s, s), dev)
+    except torch.cuda.OutOfMemoryError:
+        if old is not None:
+            try:
+                _HELD[index] = _empty(old, dev)
+            except torch.cuda.OutOfMemoryError:
+                pass  # no buffer at all: the caller drops the lengths built on it
+        raise
+
+
+def holds(index):
+    """Whether the device holds a workspace."""
+    return index in _HELD
+
+
+def release(index):
+    """Drop the device's workspace (after a failure: the caller no longer launches on it)."""
+    _HELD.pop(index, None)
+    _LAST_STREAM.pop(index, None)
+
+
+def _order(index, stream):
+    """The workspace's use on `stream` after its last use on another stream (and the allocator told of the new one)."""
+    last = _LAST_STREAM.get(index)
+    if last is not None and last != stream:
+        stream.wait_stream(last)
+        _HELD[index].record_stream(stream)
+    _LAST_STREAM[index] = stream
+
+
+def build(s, b, device):
+    if b != 1:
+        raise ValueError("dsa_indexer_kernel: b must be 1, got %r" % (b,))
+    if not isinstance(s, int) or s < MIN_SEQ or s > MAX_SEQ or s % SEQ_STEP != 0:
+        raise ValueError(
+            "dsa_indexer_kernel: s must be a multiple of %d from %d to %d, got %r"
+            % (SEQ_STEP, MIN_SEQ, MAX_SEQ, s)
+        )
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError("dsa_indexer_kernel: the device must be a GPU device, got %r" % (device,))
+    index = torch.cuda.current_device() if dev.index is None else dev.index
+    dev = torch.device("cuda", index)
+
+    # the code objects first: a failed load leaves no workspace behind
+    score_fn, select_fn, _ = _modules(index, dev)
+    _grow(index, s, dev)
+
+    launch = _runtime_library().hipModuleLaunchKernel
+    score_grid_x = s // SCORE_KEYS
+    score_grid_y = s // SCORE_QUERIES
+    q_shape, k_shape, w_shape = (s, 1, HEADS, HEAD_DIM), (s, 1, HEAD_DIM), (s, 1, HEADS)
+
+    def guard(q, k, w):
+        # metadata only; it refuses and repairs nothing
+        if (
+            tuple(q.shape) != q_shape
+            or q.dtype != torch.bfloat16
+            or q.device != dev
+            or not q.is_contiguous()
+            or tuple(k.shape) != k_shape
+            or k.dtype != torch.bfloat16
+            or k.device != dev
+            or not k.is_contiguous()
+            or tuple(w.shape) != w_shape
+            or w.dtype != torch.float32
+            or w.device != dev
+            or not w.is_contiguous()
+        ):
+            raise ValueError(
+                "dsa_indexer_kernel: q, k, w must be contiguous [s,1,32,128] bf16, [s,1,128] bf16, [s,1,32] f32 "
+                "on the device"
+            )
+
+    def launch_score(q, k, w):
+        # the last argument (full_write) 0: workgroups wholly past the causal diagonal end without writing, as the
+        # select reads only each row's causal keys
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        a_q = ctypes.c_void_p(q.data_ptr())
+        a_k = ctypes.c_void_p(k.data_ptr())
+        a_w = ctypes.c_void_p(w.data_ptr())
+        a_m = ctypes.c_void_p(_HELD[index].data_ptr())
+        a_s = ctypes.c_uint32(s)
+        a_f = ctypes.c_uint32(0)
+        params = (ctypes.c_void_p * 6)(
+            ctypes.addressof(a_q),
+            ctypes.addressof(a_k),
+            ctypes.addressof(a_w),
+            ctypes.addressof(a_m),
+            ctypes.addressof(a_s),
+            ctypes.addressof(a_f),
+        )
+        rc = launch(score_fn, score_grid_x, score_grid_y, 1, SCORE_THREADS, 1, 1, 0, stream, params, None)
+        if rc != 0:
+            raise RuntimeError(
+                "dsa_indexer_kernel: hipModuleLaunchKernel returned %d for the score kernel" % rc
+            )
+
+    def launch_select(idx):
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        a_m = ctypes.c_void_p(_HELD[index].data_ptr())
+        a_o = ctypes.c_void_p(idx.data_ptr())
+        a_s = ctypes.c_uint32(s)
+        params = (ctypes.c_void_p * 3)(ctypes.addressof(a_m), ctypes.addressof(a_o), ctypes.addressof(a_s))
+        rc = launch(select_fn, s, 1, 1, SELECT_THREADS, 1, 1, 0, stream, params, None)
+        if rc != 0:
+            raise RuntimeError(
+                "dsa_indexer_kernel: hipModuleLaunchKernel returned %d for the select kernel" % rc
+            )
+
+    def whole(q, k, w):
+        guard(q, k, w)
+        held = _HELD.get(index)
+        if (
+            held is None or held.numel() < s * s
+        ):  # released, or never grown to this length: no launch past the buffer
+            raise RuntimeError("dsa_indexer_kernel: no workspace of length %d on %s" % (s, dev))
+        del held
+        with torch.cuda.device(dev):  # the launches under the tensors' device, whichever is current
+            _order(index, torch.cuda.current_stream(dev))
+            # the output is allocated before the score launch: nothing is allocated between the two launches
+            idx = torch.empty((1, s, TOPK), dtype=torch.int32, device=dev)
+            launch_score(q, k, w)
+            launch_select(idx)
+        return idx
+
+    return whole

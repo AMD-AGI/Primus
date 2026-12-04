@@ -26,7 +26,10 @@ sparse forward). On top of MLA it adds:
 
 The rope table (YaRN + LeRoPE) is shared by every layer and owned by the decoder block. With
 ``fused_lerope`` the rotation runs the fused LeRoPE kernel (``lerope_kernel``), which computes the
-angles from the positions and the LeRoPE inverse frequencies itself.
+angles from the positions and the LeRoPE inverse frequencies itself. With ``dsa_indexer_kernel`` the
+indexer's scores and top-k run as two kernels on MI355X (``dsa_indexer_kernel``) inside their limits
+(bf16, batch 1, a sequence past ``index_topk`` up to 8192, a multiple of 256); Megatron's
+``fused_qk_topk_naive`` runs otherwise.
 """
 
 from __future__ import annotations
@@ -51,6 +54,9 @@ from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 from megatron.core.utils import make_tp_sharded_tensor_for_checkpoint
 from torch import nn
 
+from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel import (
+    dsa_indexer_topk,
+)
 from primus.backends.megatron.core.transformer.mistral_large4.lerope_kernel import (
     fused_lerope_available,
     lerope_rotary,
@@ -110,7 +116,8 @@ class MistralLarge4Indexer(MegatronModule):
     ``k = LayerNorm(wk(x))``, interleaved rope on the first ``qk_pos_emb_head_dim`` dims of q and k
     on rope layers, no Hadamard rotation,
     ``score = sum_h relu(q_h . k) * index_head_dim^-0.5 * w_h * index_n_heads^-0.5`` with
-    ``w = weights_proj(x)`` in fp32, causal mask, top-k (Megatron's ``fused_qk_topk_naive``).
+    ``w = weights_proj(x)`` in fp32, causal mask, top-k (Megatron's ``fused_qk_topk_naive``, or with
+    ``config.dsa_indexer_kernel`` the MI355X kernels inside their limits: ``dsa_indexer_kernel``).
     The release has ``index_n_heads`` 32, ``qk_pos_emb_head_dim`` 64, ``index_head_dim`` 128.
 
     The reference runs the indexer under ``no_grad`` and trains no indexer loss, so its weights
@@ -204,14 +211,23 @@ class MistralLarge4Indexer(MegatronModule):
             k = torch.cat([_rope(k[..., :r], freqs, self.config, positions, inv_freq), k[..., r:]], dim=-1)
         k = k.reshape(s, b, self.head_dim)
         weights = F.linear(x.float(), self.weights_proj) * self.weight_scale
-        _, topk = fused_qk_topk_naive(
-            q.float(),
-            k.float(),
-            weights,
-            self.topk,
-            mask=causal if causal is not None else _causal_mask(s, s, x.device),
-            use_relu=True,
+        # the kernels apply the plain causal mask themselves: correct because the indexer's only
+        # caller (_keep) passes that mask (packed sequences are refused on the sparse path); a
+        # caller with another mask must run with dsa_indexer_kernel off
+        topk = (
+            dsa_indexer_topk(q, k, weights, self.topk)
+            if getattr(self.config, "dsa_indexer_kernel", False)
+            else None
         )
+        if topk is None:
+            _, topk = fused_qk_topk_naive(
+                q.float(),
+                k.float(),
+                weights,
+                self.topk,
+                mask=causal if causal is not None else _causal_mask(s, s, x.device),
+                use_relu=True,
+            )
         return topk
 
 
