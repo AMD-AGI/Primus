@@ -653,6 +653,16 @@ if [[ -n "${direct_config[env]:-}" ]]; then
     done <<< "${direct_config[env]:-}"
 fi
 
+# PRIMUS_PYTHONPATH_FIRST: base_env.sh (STEP 5) put it first on PYTHONPATH when it was already set then. Env files,
+# direct.env and hooks above can also set it, and STEP 5.5 can put third_party sources ahead of it, so put it first
+# again now that the environment is final; a value they changed or cleared replaces or removes the earlier one.
+if [[ -n "${PRIMUS_PYTHONPATH_FIRST:-}" || -n "${_PRIMUS_PYTHONPATH_FIRST_APPLIED:-}" ]]; then
+    # shellcheck disable=SC1091
+    source "${RUNNER_DIR}/helpers/envs/path_utils.sh"
+    pythonpath_put_first
+    LOG_INFO_RANK0 "[direct] PRIMUS_PYTHONPATH_FIRST applied: PYTHONPATH=${PYTHONPATH}"
+fi
+
 # HipBLASLt stage-2 offline tuning may request skipping main training launch.
 if [[ "${PRIMUS_SKIP_MAIN_LAUNCH:-0}" == "1" ]]; then
     LOG_INFO_RANK0 "[direct] PRIMUS_SKIP_MAIN_LAUNCH=1, skip main training launch."
@@ -718,6 +728,41 @@ elif [[ "$RUN_MODE" == "torchrun" ]]; then
     # Add the last local rank on the last node
     if [ "${NODE_RANK:-0}" -eq "$LAST_NODE" ] && [ "${NNODES:-1}" -ne 1 ]; then
         FILTERS+=($((${GPUS_PER_NODE:-8} - 1)))
+    fi
+
+    # PRIMUS_LOCAL_RANKS_FILTER overrides the console filter: "all" shows every local rank (a failure on any rank then
+    # reaches the log), or a list such as "0,3". It is read here, after env files, direct.env and hooks are applied, so
+    # any of them can set it. The same value applies on every node. Unset or empty keeps the filter above.
+    if [[ -n "${PRIMUS_LOCAL_RANKS_FILTER:-}" ]]; then
+        if [[ "$PRIMUS_LOCAL_RANKS_FILTER" == "all" ]]; then
+            FILTERS=()
+        elif [[ "$PRIMUS_LOCAL_RANKS_FILTER" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            IFS=, read -r -a FILTERS <<< "$PRIMUS_LOCAL_RANKS_FILTER"
+        else
+            LOG_ERROR "[direct] PRIMUS_LOCAL_RANKS_FILTER must be 'all' or comma-separated local ranks" \
+                "such as '0,3' (got '$PRIMUS_LOCAL_RANKS_FILTER')"
+            exit 1
+        fi
+        # torchrun also takes its filter from PET_LOCAL_RANKS_FILTER when no option is given ("all" passes none).
+        unset PET_LOCAL_RANKS_FILTER
+        # A rank filter already in LOCAL_RANKS would come later on the torchrun line and win: drop it, in either
+        # spelling torchrun accepts. LOCAL_RANKS is split as the torchrun line splits it (all whitespace, no globbing).
+        if [[ "${LOCAL_RANKS:-}" == *--local[-_]ranks[-_]filter* ]]; then
+            set -f
+            # shellcheck disable=SC2206
+            _local_ranks_words=(${LOCAL_RANKS})
+            set +f
+            _kept_words=()
+            for (( _i = 0; _i < ${#_local_ranks_words[@]}; _i++ )); do
+                case "${_local_ranks_words[_i]}" in
+                    --local-ranks-filter | --local_ranks_filter) _i=$((_i + 1)) ;;
+                    --local-ranks-filter=* | --local_ranks_filter=*) ;;
+                    *) _kept_words+=("${_local_ranks_words[_i]}") ;;
+                esac
+            done
+            LOCAL_RANKS="${_kept_words[*]}"
+            LOG_INFO_RANK0 "[direct] PRIMUS_LOCAL_RANKS_FILTER replaces the rank filter given in LOCAL_RANKS"
+        fi
     fi
 
     # Build filter argument (only if FILTERS is non-empty)

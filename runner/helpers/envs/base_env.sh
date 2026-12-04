@@ -163,6 +163,9 @@ if [[ -n "$site_packages" ]]; then
 else
     export PYTHONPATH="${PRIMUS_IMPORT_ROOT}:${PYTHONPATH:-}"
 fi
+# PRIMUS_PYTHONPATH_FIRST goes ahead of both (see path_utils.sh). primus-cli-direct.sh applies it again after env
+# files, direct.env and hooks, which can also set it.
+pythonpath_put_first
 
 log_exported_vars "Python Path and Data Paths" \
     PRIMUS_PATH PRIMUS_IMPORT_ROOT DATA_PATH HF_HOME PYTHONPATH
