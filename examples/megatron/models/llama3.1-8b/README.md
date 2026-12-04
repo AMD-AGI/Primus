@@ -14,7 +14,7 @@ Primus-Turbo has the gfx1250 FlyDSL attention for head dim 128
 has only the MLA one, so with that image this example needs a Primus-Turbo checkout that has it, passed as
 `TURBO_DIR` (see Another Primus-Turbo checkout below); the Reference tables were measured that way, with
 Primus-Turbo `dev/mi455x_v2` 85e85e70. With the backend left at `flydsl`, the launcher stops before training
-when the Primus-Turbo it would use lacks that directory.
+when the Primus-Turbo it would use lacks those kernels.
 
 ## Run
 

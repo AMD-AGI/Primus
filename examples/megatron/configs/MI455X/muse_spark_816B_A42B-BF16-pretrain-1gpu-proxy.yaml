@@ -15,7 +15,7 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   - use_turbo_attention: Primus-Turbo FlyDSL attention for head dim 64 with the causal
 #     sliding window (2047, 0) on the sliding layers (331 -> ~326 ms). Needs a
 #     Primus-Turbo whose gfx1250 FlyDSL attention takes head dim 64 and the sliding
-#     window (primus_turbo/flydsl/attention/gfx1250); with an older Primus-Turbo
+#     window (Primus-Turbo #715 or later); with an older Primus-Turbo
 #     the dispatcher falls back to AITER, which fails on gfx1250.
 #     Primus's launcher resets PYTHONPATH, so install that Primus-Turbo in the image's
 #     site-packages rather than putting a checkout on PYTHONPATH.
