@@ -565,7 +565,8 @@ the MSA kernels of #1552, with the 45 rows and with the first 87:
 
 - 26 ms per step on M3.1-Flash (7.6%) and 25 ms on M3 (6.6%). The new rows' GEMMs run at 2.8–3.2
   PFLOP/s forward and 2.1–2.7 PFLOP/s for the weight gradients with beta 1.
-- Not measured at EP4.
+- At EP4 all 88 rows take 40.2 ms (6.5%) off the M3.1-Flash step and 36.4 ms (5.9%) off the M3 step
+  (EP4 with the MBS 2 tuning rows, the norm switch and the dK/dV paths).
 
 M3.1-Flash on the same tree, image tas-20261109, one GPU, 4 layers, GBS 8, the file given by
 `HIPBLASLT_TUNING_OVERRIDE_FILE`, one run each:
@@ -615,6 +616,8 @@ One GPU, 4 layers, MBS 2, GBS 8, `GRADIENT_ACCUMULATION_FUSION=False`, image
 - 32 ms per step, 9.8%.
 - A different norm kernel, so the loss is not bit-identical to TE's. The repeats of each setting
   already differ in the fifth decimal; the two settings differ by about 2e-4.
+- At EP4 (8 layers, MBS 2, GBS 32) the switch takes 9.5 ms (1.6%) off the step: TE's backward kernel
+  takes 0.26 ms per call there (EP4 with the MBS 2 tuning rows, the norm switch and the dK/dV paths).
 
 ## MSA forward: fewer kernel launches
 
@@ -988,6 +991,80 @@ settings alternated, one run at a time, three runs each.
 - The variable-K kernel's tile pick for these shapes is not the fastest for a BF16 `out`: with
   `(128, 256, 64, 2, 2, 3)` the step ran at 430.7, 429.7 and 429.4 ms in the same alternation, the same
   loss to the last digit. It is a Primus-Turbo change, not made here.
+
+## EP4 with the MBS 2 tuning rows, the norm switch and the dK/dV paths
+
+The changes that the sections above measure on one GPU, at the baseline shape (EP4, 8 layers, GBS 32)
+on the four GPUs of node A: the 43 tuning rows added to the 45 (hipBLASLt tuning),
+`use_turbo_norm_te_linear` in the M3 yaml (Turbo RMSNorm in front of the QKV and dense fc1 GEMMs), and
+the MSA paths `msa_dkdv_direct_lse`, `msa_dkdv_k_in_regs` and `msa_index_tile_major`. Image
+tas-20261201 (Primus-Turbo 0.7.1) with `PRIMUS_SKIP_PIP=1`, inside a container, the launcher's
+defaults (MegaMoE, the fusion and `moe_router_triton_gemm` on both trees), one run at a time on the
+four otherwise idle GPUs, the trees alternating. "Before" is 46c6f66ab, the tree before these changes;
+"this" is a82f555f0. ms/iter is the mean of iterations 3–10. Every run finished its 10 iterations with
+0 NaN.
+
+| Model | MBS | Tree | ms/iter | Tokens/s/GPU | TFLOP/s/GPU | Memory/GPU | lm loss, iteration 10 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| M3.1-Flash | 2 | before | 623.0, 624.5, 627.4 | 52,596, 52,474, 52,235 | 1389.1, 1385.8, 1379.5 | 199.53 GB | 8.855727 in all three |
+| M3.1-Flash | 2 | this, with the 45 rows (`HIPBLASLT_TUNING_OVERRIDE_FILE`) | 621.4, 620.9 | 52,739, 52,780 | 1392.8, 1393.9 | 199.53, 199.37 GB | 8.855727 in both |
+| M3.1-Flash | 2 | this | 580.2, 581.8, 580.8 | 56,473, 56,324, 56,416 | 1491.5, 1487.5, 1490.0 | 199.41, 199.38, 199.38 GB | 8.855812 in all three |
+| M3.1-Flash | 1 | before | 666.1, 665.4 | 49,194, 49,249 | 1299.2, 1300.7 | 193.73, 193.71 GB | 8.897882 in both |
+| M3.1-Flash | 1 | this | 666.9, 662.0 | 49,147, 49,501 | 1298.0, 1307.3 | 193.71 GB | 8.897882 in both |
+| M3 | 2 | before | 631.6, 631.0, 632.6 | 51,883, 51,928, 51,804 | 1375.8, 1377.0, 1373.7 | 199.82 GB | 8.141586, 8.141558, 8.141696 |
+| M3 | 2 | this, with the 45 rows | 619.9, 617.4 | 52,867, 53,080 | 1401.8, 1407.5 | 199.82 GB | 8.141760, 8.141736 |
+| M3 | 2 | this, `--use_turbo_norm_te_linear False` | 592.0, 591.5 | 55,351, 55,401 | 1467.7, 1469.1 | 199.83 GB | 8.141604, 8.141615 |
+| M3 | 2 | this | 582.9, 580.6, 583.1 | 56,218, 56,434, 56,206 | 1490.7, 1496.4, 1490.4 | 199.82 GB | 8.141839, 8.141950, 8.141864 |
+
+- M3.1-Flash at MBS 2: 580.9 against 625.0 ms, 7.0% off the step and 7.6% more tokens/s per GPU in the
+  same memory. The 43 rows take 40.2 ms of it (621.1 against 580.9 ms), the three MSA paths 3.8 ms.
+- With the 45 rows this tree repeats the tree before it: the same lm loss, indexer loss and grad norm
+  to the last printed digit at each of the 10 iterations. So the three MSA paths change no bit end to
+  end. Rank 0 logs each of them as bit-identical to the path it replaces in every run, and the profiles
+  below show the new kernels on all four ranks.
+- The 43 rows move the lm loss by at most 2.3e-5 (relative) within the 10 iterations. Over 50
+  iterations (629.9 against 587.9 ms for iterations 3–50, one run each) the two trees differ by at
+  most 4.1e-4 and end at 0.329061 and 0.329063.
+- At MBS 1 the rows change neither the time nor a bit of the loss, as on one GPU.
+- M3 at MBS 2: 582.2 against 631.7 ms, 7.8%. The rows take 36.4 ms (618.6 against 582.2 ms) and
+  `use_turbo_norm_te_linear` 9.5 ms (591.8 against 582.2 ms), 1.6% against the 9.8% of one GPU. Without
+  the switch TE's normalization kernels take 17.8 ms of a profiled step here (132 calls;
+  `rmsnorm_bwd_general_kernel` 0.26 ms per call, against 1.55 ms in the one-GPU profile), with it
+  Primus-Turbo's take 4.9 ms for the same 11 norms. Why that kernel is six times slower per call in
+  the one-GPU run was not looked into.
+- M3's runs differ from each other in the fifth decimal (the dQ atomics of FlyDSL dense attention).
+  Without the switch its loss stays in the range of the tree before; the switch moves it by about
+  2.5e-4 at iteration 10.
+- On both trees the step grows by about 1% over the first 15 iterations and then stays: the median of
+  iterations 21–50 is 630.5 ms before and 587.7 ms with this tree.
+- These numbers are not comparable with MegaMoE and gradient accumulation fusion's 602.6 ms: another
+  node and image tas-20261109. The tree before, with the same defaults, takes 625.0 ms on node A with
+  tas-20261201; how much of the difference is the node and how much the image was not measured.
+
+Where the step goes: GPU kernel time of profiled iteration 7 on all four ranks, in ms, the mean of
+the ranks, at MBS 2. Profiling makes the three steps 664, 626 and 622 ms.
+
+| Kernels | M3.1-Flash, before | M3.1-Flash, this | M3, this |
+| --- | --- | --- | --- |
+| MSA kernels, q/k norm and RoPE, indexer, projection norms | 90.5 | 84.4 | 53.1 |
+| of which the dK/dV kernel | 41.9 | 35.7 | 22.6 |
+| Primus-Turbo FlyDSL dense attention with its q/k norm, RoPE and projection norms | – | – | 31.8 |
+| hipBLASLt GEMMs | 287.0 | 250.0 | 249.0 |
+| MegaMoE's dispatch + fc1, activation and fc2 + combine kernels | 153.6 | 151.6 | 151.0 |
+| router, MegaMoE's dispatch prologue and copies | 25.7 | 24.9 | 25.4 |
+| RCCL gradient reduce-scatter and parameter all-gather | 16.1 | 16.3 | 16.3 |
+| the rest: optimizer, cross entropy, norms, embedding | 46.1 | 46.0 | 46.3 |
+| total kernel time | 618.9 | 573.2 | 573.0 |
+| kernel launches | 4,733 | 4,733 | 4,490 |
+
+- The rows take 37.0 ms off hipBLASLt's GEMMs. Output layer, attention projections, dense FFN and
+  shared expert (599 TFLOP a step) go from 2164 to 2440 TFLOP/s: forward 2280 to 2801, backward 2110
+  to 2292. The indexer projections take 4.3 ms instead of 10.0.
+- The dK/dV kernel takes 1.12 ms per layer call instead of 1.31 (14.7% less; on one GPU 0.91 against
+  1.06 ms). The MSA kernels (forward, dK/dV, dQ) take 63.9 ms for 38.8 TFLOP, 606 TFLOP/s, against
+  70.0 ms before. The indexer's scoring kernel is 1.09 against 1.13 ms a step at this sequence length.
+- MegaMoE's kernels, the router, RCCL and the optimizer do not change. The GPUs are idle for 54 ms of
+  the profiled step, against 47 ms before.
 
 ## How the defaults were chosen
 
