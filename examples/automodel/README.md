@@ -11,7 +11,7 @@ Experiments live in [`configs/MI355X/diffusion/`](./configs/MI355X/diffusion/):
 | Model | Experiments |
 | --- | --- |
 | Wan 2.2 T2V A14B | `wan2_2_t2v_a14b-*.yaml` (pretrain, finetune, synthetic, TE FP8) |
-| FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml` |
+| FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml`, `flux_1_schnell-sq256-bf16.yaml` and `flux_1_schnell-sq256-fp8.yaml` (256x256 encoded cache, BF16 with the FLUX fused ops or FP8 linears), `flux_1_schnell-sq256-bf16-synthetic.yaml` and `flux_1_schnell-sq256-fp8-synthetic.yaml` (the same two recipes on synthetic data, so they need no dataset staged; half the batch), with `-synthetic-bs64` siblings at the cache recipes' batch. These four set their environment in a top-level `env:` block, which overrides the `GPU_MAX_HW_QUEUES=6` of the launch line below |
 | Ideogram-4 | `ideogram4-pretrain.yaml` (synthetic), `ideogram4-pretrain-cache.yaml` (encoded cache), `ideogram4-pretrain-ddp.yaml` (DDP + ZeRO-1), `ideogram4-pretrain-ddp-cache.yaml` (DDP + ZeRO-1, encoded cache) |
 
 ## Launch
@@ -109,6 +109,10 @@ off by default, and the module that implements it documents its remaining keys.
 | `primus_train.defer_host_sync` | Move the train loop's per-step loss and gradient-norm host syncs to logging steps, so the CPU can queue work ahead of the GPU. Logged values are unchanged; between logging steps the loss and gradient norm stay GPU tensors. If AutoModel's loop no longer matches the rewrite, the patch logs an error naming this setting and the loop runs unchanged. |
 | `primus_train.fast_grad_clip` | Scale clipped gradients with one fused multiply per device and dtype instead of one kernel per tensor, on AutoModel's sharding-aware clip (FSDP2 DTensor gradients, pipeline or expert parallelism); DDP and single-GPU runs are unaffected. Bit-identical to torch's clipping. It rebinds `torch.nn.utils.clip_grads_with_norm_` for the whole process, and the binding calls torch's own function while the setting is off. |
 | `primus_perf.flux_single_block_fresh_outputs` | FLUX: the single-stream blocks return two fresh tensors instead of two slices of one, which removes a fill, a copy and an add at every block boundary in the backward when the blocks are compiled (`fsdp.enable_compile: true`). Without compilation the clones are extra copies. |
+| `primus_perf.flux_fused_gelu` | FLUX: the MLP's up-projection and tanh GELU (both block types), and the single-stream block's concatenation, as Primus-Turbo's `linear_gelu`. Takes stock `nn.Linear` modules in BF16 only. |
+| `primus_perf.flux_fused_qk_norm_rope` | FLUX attention's q/k RMSNorm, RoPE and text/image concatenation as Primus-Turbo's `dit_qk_norm_rope`, which also adds the QKV biases and returns their gradients. Needs fused QKV projections (`model.fuse_qkv_projections`) and head dimension 128. |
+| `primus_perf.flux_fused_adaln` | FLUX single-stream blocks: concatenation, LayerNorm and modulation as Primus-Turbo's `adaln_modulate`. gfx950 only; needs `primus_perf.flux_fused_gelu`. |
+| `primus_perf.flux_fused_adaln_dual` | FLUX dual-stream blocks: the gated residual and the second LayerNorm and modulation of both streams as Primus-Turbo's `gated_residual_adaln`. gfx950 only. |
 | `primus_ideogram4.varlen_attention` | Ideogram-4 variable-length packed attention. Its backward is non-deterministic: the deterministic kernel needs far more memory at image-sized sequences. |
 | `primus_ideogram4.ac_every: n` | Ideogram-4: checkpoint every nth block instead of all |
 | `primus_ideogram4.zero1` | ZeRO-1 optimizer sharding on the DDP path. A ZeRO-1 run cannot save or resume: model checkpoint saving (`checkpoint.enabled`, which defaults to true) must be set to false, or the optimizer build raises. Single-rank and FSDP2 runs keep the plain optimizer, with a warning. Tested on a single node only. |
