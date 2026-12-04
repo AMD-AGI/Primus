@@ -135,6 +135,13 @@ add_bias_linear: false                  # no bias in linear layers
 `fc1_latent_proj` / `fc2_latent_proj`, the router and the shared experts see the full hidden state,
 and the experts run at `moe_latent_size` between the two projections.
 
+Kimi K3 (`model_type: kimi_k3`) keeps `MoELayer` and builds `KimiK3MegaMoE` from its own MoE spec
+instead: the Stable Latent MoE (latent projections and the routed-expert norm before the up
+projection) with `situ` experts. It needs a Primus-Turbo whose MegaMoE computes `situ`
+(`GLUActivation.situ`), bf16 experts (`turbo_mega_moe_precision: bf16`), `use_te_activation_func: true`
+(as the Kimi K3 recipes set it, so the grouped experts compute `situ` too), bf16 and
+`1 < expert_model_parallel_size <= 8`; otherwise building the model raises.
+
 Unsupported (each raises an error): sequence-level / global aux loss, z-loss, sinkhorn, and input
 jitter (only the standard `aux_loss` is supported); aux-loss-free expert bias
 (`enable_expert_bias=True` raises `NotImplementedError`).
