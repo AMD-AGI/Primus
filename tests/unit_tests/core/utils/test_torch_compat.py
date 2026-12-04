@@ -36,3 +36,24 @@ def test_alias_is_present_during_the_test_session():
     # tests/conftest.py restores it in pytest_configure, before collection imports
     # test modules that pull in megatron.core (whose jit.py calls torch.jit.script).
     assert callable(getattr(torch.jit, "script", None))
+
+
+def _report_torch_jit_script(queue):
+    import torch.jit
+
+    queue.put(callable(getattr(torch.jit, "script", None)))
+
+
+def test_alias_is_present_in_spawned_workers():
+    # Spawned workers (torch.multiprocessing.spawn, MultiProcessTestCase) never run
+    # tests/conftest.py; tests/__init__.py restores the alias when they re-import
+    # their test module.
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    proc = ctx.Process(target=_report_torch_jit_script, args=(queue,))
+    proc.start()
+    try:
+        assert queue.get(timeout=300) is True
+    finally:
+        proc.join(timeout=60)
+    assert proc.exitcode == 0
