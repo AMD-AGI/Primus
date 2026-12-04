@@ -1218,6 +1218,9 @@ class TestProjectionSimulate(PrimusUT):
             "8",
             "--target-nodes",
             "2",
+            # These tests are here to run the benchmark, not to read an earlier run of it.
+            "--bench-cache",
+            "off",
         ]
         env = isolated_torchrun_env()
         return self._check(subprocess.run(cmd, capture_output=True, text=True, env=env))
