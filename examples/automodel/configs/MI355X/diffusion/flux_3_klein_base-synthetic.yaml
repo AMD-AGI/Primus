@@ -27,6 +27,10 @@
 # 1024 px by default. For 512 px, also pass data.dataloader.grid_h=32
 # data.dataloader.grid_w=32.
 #
+# Activation checkpointing is on (see the module preset). At these settings the
+# model also fits on 8 MI355X GPUs without it: pass
+# fsdp.activation_checkpointing=false to skip the recompute.
+#
 # A small overfit run on a fixed synthetic set: the goal is a clearly decreasing
 # loss, not convergence. For a longer run, remove step_scheduler.max_steps.
 work_group: ${PRIMUS_TEAM:amd}

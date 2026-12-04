@@ -114,11 +114,15 @@ fsdp:
   fsdp2_forward_prefetch_depth: 2
   reduce_dtype: bfloat16
   # AutoModel's per-layer compile covers single_transformer_blocks only; the
-  # per-mode blocks run eager. Off because checkpoint resume and export have been
-  # validated in eager mode only.
+  # per-mode blocks run eager. Setting this to true needs no other change; it is
+  # off only because checkpoint resume and export have been validated in eager
+  # mode only.
   enable_compile: false
   # Checkpoints all four block lists, whole blocks (the FLUX.3 sidecar), not just
-  # the single blocks' attention.
+  # the single blocks' attention. It trades step time for memory: at the example's
+  # 1024 px and local batch 4 the model also fits on an MI355X with it off, which
+  # saves the recompute. Keep it on for larger batches or resolutions, or on GPUs
+  # with less memory.
   activation_checkpointing: true
 
 checkpoint:
