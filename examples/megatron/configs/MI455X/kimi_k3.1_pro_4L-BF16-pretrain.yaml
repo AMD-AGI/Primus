@@ -215,6 +215,9 @@ modules:
       use_turbo_attention: true
       use_turbo_deepep: true
       turbo_deepep_num_cu: 64
+      # Primus-Turbo's fused MegaMoE layer (dispatch, experts with situ, combine) in place of the
+      # dispatcher and grouped experts; needs a Primus-Turbo whose MegaMoE computes situ.
+      use_turbo_mega_moe: ${PRIMUS_MEGA_MOE:false}
       moe_shared_expert_overlap: false
       moe_use_fused_router_with_aux_score: false
       turbo_sync_free_moe_stage: 0
