@@ -265,7 +265,8 @@ def test_forward_takes_the_comparison(monkeypatch):
 
     with torch.no_grad():
         msa_attention(q, k, v, table, None, BLOCK, **opts)
-    assert list(bwd._DS_OK.values()) == [True] and list(bwd._DS_OK)[0][-1] is True
+    # the key ends with the call's two-token and direct-LSE options
+    assert list(bwd._DS_OK.values()) == [True] and list(bwd._DS_OK)[0][-2:] == (True, False)
     assert probe_two_token == [False, False, False]  # reference, dq_from_ds, dq_from_ds again
 
     def no_probe(*a, **kw):
