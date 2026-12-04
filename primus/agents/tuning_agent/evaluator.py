@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -30,6 +31,7 @@ from typing import Any, Callable
 
 import yaml
 
+from . import fork_server
 from .config import AgentConfig
 from .legality import TrialConfig, derived_dp, validate
 from .workload import ArchitectureRecord
@@ -539,7 +541,44 @@ def _build_env(agent_cfg: AgentConfig, primus_root: Path, profiling_mode: str | 
     return env
 
 
+def _warm_run_argv(cmd: list[str], env: dict) -> tuple[str, list[str]] | None:
+    """``(script, argv)`` if *cmd* is a projection that a warm interpreter can run.
+
+    That is ``python primus/cli/main.py projection {memory,performance} ...``
+    in simulate mode: pure analytics, started directly rather than through
+    ``torch.distributed.run``, whose only real cost is importing torch. A
+    benchmark run launches workers and touches GPUs and always gets a process
+    of its own.
+    """
+    if len(cmd) < 4 or cmd[0] != sys.executable or cmd[2] != "projection":
+        return None
+    script = cmd[1]
+    if Path(script).name != "main.py" or Path(script).parent.name != "cli" or not Path(script).is_file():
+        return None
+    # The CLI installs a descriptor-level output filter before its imports when this is set.
+    if str(env.get("PRIMUS_LOG_SUPPRESSION", "")).strip() not in ("", "0"):
+        return None
+    args = cmd[2:]
+
+    def _value(flag: str) -> str | None:
+        return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
+
+    if cmd[3] == "performance" and _value("--profiling-mode") == "simulate":
+        return script, args
+    if cmd[3] == "memory" and _value("--memory-mode") == "simulate" and "--load-benchmark" not in args:
+        return script, args
+    return None
+
+
 def _run(cmd: list[str], cwd: Path, env: dict, timeout: int) -> tuple[int, str, float]:
+    warm = _warm_run_argv(cmd, env)
+    if warm is not None:
+        # Same command, same environment, same output; it just does not pay for
+        # importing torch again. ``None`` means the warm interpreter could not
+        # be used, and the command runs the ordinary way below.
+        done = fork_server.run_python_script(warm[0], warm[1], str(cwd), env, timeout)
+        if done is not None:
+            return done
     started = time.time()
     try:
         proc = subprocess.run(
