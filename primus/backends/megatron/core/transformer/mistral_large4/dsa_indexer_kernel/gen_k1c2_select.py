@@ -13,34 +13,34 @@ and the code object.
 """
 import sys
 
-NOP_FORM = "nop0"     # "nop0": n times s_nop 0 (used); "nopk": one s_nop n-1 (not used)
+NOP_FORM = "nop0"  # "nop0": n times s_nop 0 (used); "nopk": one s_nop n-1 (not used)
 
 # ---- sizes and wait states -----------------------------------------------------------
 TOPK = 2048
-GROUPS = 8            # groups of 16 key registers (1,024 elements each)
+GROUPS = 8  # groups of 16 key registers (1,024 elements each)
 VEC_PER_GROUP = 16
-E_BATCH = 8           # key registers per emit batch
+E_BATCH = 8  # key registers per emit batch
 E_BATCHES = GROUPS * VEC_PER_GROUP // E_BATCH
-W_VS = 5              # chosen; no stated count for this pair
-W_SV = 2              # chosen; no stated count for this pair
-W_MASK = 2            # the ISA guide's VALU write of an SGPR read by a VALU (measured 0 for these forms; kept)
-W_DATA = 2            # the ISA guide's store data write-after-read (stated for wider stores; kept)
-W_DESC = 5            # before the first memory instruction that reads a descriptor written by scalar instructions
-DROPPED = 8192        # the offset of an unselected lane: the first byte past the output row's bound
+W_VS = 5  # chosen; no stated count for this pair
+W_SV = 2  # chosen; no stated count for this pair
+W_MASK = 2  # the ISA guide's VALU write of an SGPR read by a VALU (measured 0 for these forms; kept)
+W_DATA = 2  # the ISA guide's store data write-after-read (stated for wider stores; kept)
+W_DESC = 5  # before the first memory instruction that reads a descriptor written by scalar instructions
+DROPPED = 8192  # the offset of an unselected lane: the first byte past the output row's bound
 
 # ---- registers ----------------------------------------------------------------------
 V_L, V_LLO, V_LHI = 0, 1, 2
-V_A0 = 3              # A_g = v(3 + g), g = 0 .. 7
+V_A0 = 3  # A_g = v(3 + g), g = 0 .. 7
 V_JC, V_JD, V_T0, V_T1, V_DROP = 11, 12, 13, 14, 15
-V_K0 = 16             # K_v = v(16 + v), v = 0 .. 127
-NEXT_FREE_VGPR = V_K0 + GROUPS * VEC_PER_GROUP        # 144
+V_K0 = 16  # K_v = v(16 + v), v = 0 .. 127
+NEXT_FREE_VGPR = V_K0 + GROUPS * VEC_PER_GROUP  # 144
 
-S_I, S_S = 2, 3       # s[0:1] the kernel-argument pointer; s2 the work-group id x
-S_RD, S_WR = 4, 8     # the read descriptor s[4:7], the output descriptor s[8:11]
+S_I, S_S = 2, 3  # s[0:1] the kernel-argument pointer; s2 the work-group id x
+S_RD, S_WR = 4, 8  # the read descriptor s[4:7], the output descriptor s[8:11]
 S_WADDR, S_OADDR = 12, 14
 S_TRIAL, S_T, S_CNT, S_BIT, S_NEED, S_REQ, S_NBEF, S_NG, S_LEN, S_TMP = 16, 17, 18, 19, 20, 21, 22, 23, 24, 25
 S_TP, S_SEL = 26, 28  # working pairs
-S_P0 = 32             # the batch pairs s[32:79]
+S_P0 = 32  # the batch pairs s[32:79]
 NEXT_FREE_SGPR = 80
 
 out = []
@@ -94,12 +94,16 @@ def exit_on_ng(g, label):
 
 
 def generate():
-    emit("// k1c2_select.s: the DSA indexer's select kernel (each row's top 2048 of the score matrix). gfx950.")
+    emit(
+        "// k1c2_select.s: the DSA indexer's select kernel (each row's top 2048 of the score matrix). gfx950."
+    )
     emit("// Emitted by gen_k1c2_select.py; edit the generator, not this text.")
     emit("// Written for this work: no line taken from another kernel's text.")
     emit("// The entry and the descriptor block follow the assembler's public guide.")
     emit("//")
-    emit("// Kernel arguments (24 bytes): the score matrix's address (8), the output's address (8), s (u32), padding.")
+    emit(
+        "// Kernel arguments (24 bytes): the score matrix's address (8), the output's address (8), s (u32), padding."
+    )
     emit("// One workgroup of 64 threads = one wave = one row i (the work-group id x). No LDS, no barrier;")
     emit("// the execution mask is never written. Rows i <= 2047: the short path, no load. Rows i >= 2048:")
     emit("// groups 0 .. ng-1 of 16 key registers, ng = i / 1024 + 1.")
@@ -142,7 +146,10 @@ def generate():
         ins("v_cmp_ge_i32_e64 %s, v%d, s%d" % (pair(0), V_JC, S_LEN))
         nops(W_MASK, "the position compare to the conditional move")
         ins("v_cndmask_b32_e64 v%d, v%d, -1, %s" % (V_T0, V_JC, pair(0)))
-        ins("buffer_store_dword v%d, v%d, s[%d:%d], 0 offen offset:%d" % (V_T0, V_A0 + v // 16, S_WR, S_WR + 3, 256 * (v % 16)))
+        ins(
+            "buffer_store_dword v%d, v%d, s[%d:%d], 0 offen offset:%d"
+            % (V_T0, V_A0 + v // 16, S_WR, S_WR + 3, 256 * (v % 16))
+        )
         nops(W_DATA, "the store to the next write of its data register")
         ins("v_add_u32_e32 v%d, 64, v%d" % (V_JC, V_JC))
     ins("s_waitcnt vmcnt(0)")
@@ -150,7 +157,9 @@ def generate():
 
     # ---------------- the full path ----------------
     emit("label_full:")
-    emit("  // ng = i / 1024 + 1; the read descriptor: base W + 4 s i, num_records 4 (i + 1) bytes, stride field 0")
+    emit(
+        "  // ng = i / 1024 + 1; the read descriptor: base W + 4 s i, num_records 4 (i + 1) bytes, stride field 0"
+    )
     ins("s_lshr_b32 s%d, s%d, 10" % (S_NG, S_I))
     ins("s_add_u32 s%d, s%d, 1" % (S_NG, S_NG))
     ins("s_mul_i32 s%d, s%d, s%d" % (S_TMP, S_S, S_I))
@@ -164,7 +173,10 @@ def generate():
     for g in range(GROUPS):
         emit("label_L_%d:" % g)
         for k in range(VEC_PER_GROUP):
-            ins("buffer_load_dword %s, v%d, s[%d:%d], 0 offen offset:%d" % (key(16 * g + k), V_A0 + g, S_RD, S_RD + 3, 256 * k))
+            ins(
+                "buffer_load_dword %s, v%d, s[%d:%d], 0 offen offset:%d"
+                % (key(16 * g + k), V_A0 + g, S_RD, S_RD + 3, 256 * k)
+            )
         if g >= 2:
             ins("s_waitcnt vmcnt(32)")
         exit_on_ng(g, "label_loaded")
@@ -246,7 +258,10 @@ def generate():
         for k in range(E_BATCH):
             kv = key(E_BATCH * b + k)
             gt, eq, ab = k, E_BATCH + k, 2 * E_BATCH + k
-            emit("  // register %d of the row: remove the absent lanes; the tie rank; the select mask" % (E_BATCH * b + k))
+            emit(
+                "  // register %d of the row: remove the absent lanes; the tie rank; the select mask"
+                % (E_BATCH * b + k)
+            )
             ins("s_andn2_b64 %s, %s, %s" % (pair(eq), pair(eq), pair(ab)))
             ins("s_andn2_b64 %s, %s, %s" % (pair(gt), pair(gt), pair(ab)))
             nops(W_SV, "W_SV: the masks and the running counts to the vector instructions")
@@ -261,7 +276,9 @@ def generate():
             ins("s_bcnt1_i32_b64 s%d, %s" % (S_TMP, pair(eq)))
             ins("s_add_u32 s%d, s%d, s%d" % (S_REQ, S_REQ, S_TMP))
             nops(W_SV, "W_SV: the select mask to the vector instructions")
-            emit("  // the slot = n_before + the selected lanes below l; its byte offset, or the dropped offset")
+            emit(
+                "  // the slot = n_before + the selected lanes below l; its byte offset, or the dropped offset"
+            )
             ins("v_and_b32_e64 v%d, s%d, v%d" % (V_T0, S_SEL, V_LLO))
             ins("v_bcnt_u32_b32_e64 v%d, v%d, s%d" % (V_T1, V_T0, S_NBEF))
             ins("v_and_b32_e64 v%d, s%d, v%d" % (V_T0, S_SEL + 1, V_LHI))
