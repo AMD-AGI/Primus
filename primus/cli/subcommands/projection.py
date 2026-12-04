@@ -55,11 +55,42 @@ def _require_benchmarkable(framework: str, simulate_flag: str) -> None:
     )
 
 
+def _uses_compiled_step_bench(args, framework: str) -> bool:
+    """MaxText benchmarks its compiled step unless the per-layer harness is asked for."""
+    if framework not in ("maxtext", "jax"):
+        return False
+    if getattr(args, "profiling_mode", "benchmark") == "simulate":
+        return False
+    method = getattr(args, "bench_method", None) or os.getenv("PRIMUS_MAXTEXT_BENCH_METHOD", "step")
+    return method == "step"
+
+
 def run(args, overrides):
     """
     Entry point for the 'projection' subcommand.
     """
     framework = _experiment_framework(args)
+
+    if args.suite == "both" and (
+        (getattr(args, "projection_bound", None) or "expected") == "ceiling"
+        or getattr(args, "headroom", False)
+    ):
+        # The both suite benchmarks, and the ceiling only splits simulated layer times.
+        raise ValueError(
+            "--bound ceiling / --headroom need `projection performance --profiling-mode simulate`"
+        )
+    if args.suite == "performance":
+        from primus.core.projection.ceiling import parse_levers
+
+        parse_levers(getattr(args, "ceiling_levers", None))
+
+    if getattr(args, "op_bringup", "off") != "off":
+        # The projection agent adds models for the ops this workload needs and
+        # the projection does not price yet; the run below then picks them up.
+        from primus.agents.projection_agent.cli import agent_from_args
+
+        agent = agent_from_args(args, gpu_arch=getattr(args, "gpu_arch", None))
+        agent.ensure_ops(args.config)
 
     if args.suite == "memory":
         # Benchmark / both modes need the backend on the import path
@@ -80,6 +111,10 @@ def run(args, overrides):
         from primus.core.projection.memory_projection import launch_projection_from_cli
 
         launch_projection_from_cli(args, overrides)
+    elif args.suite in ("performance", "both") and _uses_compiled_step_bench(args, framework):
+        from primus.core.projection.performance_projection.compiled_step import launch
+
+        launch(args, overrides)
     elif args.suite == "performance":
         profiling_mode = getattr(args, "profiling_mode", "benchmark")
         # When running purely from a saved artifact (--load-benchmark), the
@@ -287,6 +322,21 @@ def _add_perf_compute_baseline_arg(parser):
     )
 
 
+def _add_hw_calibration_arg(parser):
+    parser.add_argument(
+        "--skip-hw-calibration",
+        action="store_true",
+        default=False,
+        help=(
+            "Benchmark mode measures each bench GPU's effective compute clock "
+            "(back-calculated from the workload's largest GEMMs) and its STREAM "
+            "memory bandwidth before the layer benchmark, and stores both in the "
+            "bench artifact. This flag skips that step (a few seconds per GPU). "
+            "Equivalent to PRIMUS_BENCH_SKIP_HW_CALIB=1."
+        ),
+    )
+
+
 def _add_topology_args(parser):
     """``--target-nodes`` / ``--benchmark-gpus`` — shared between memory and perf."""
     parser.add_argument(
@@ -372,6 +422,36 @@ def _add_performance_args(parser):
         ),
     )
     parser.add_argument(
+        "--kernel-report",
+        type=str,
+        required=False,
+        default=None,
+        help=(
+            "Write every kernel one training iteration runs, as simulate mode priced it, to this JSON\n"
+            "file (primus.kernel_report). Defaults to PRIMUS_KERNEL_REPORT.\n"
+        ),
+    )
+    parser.add_argument(
+        "--kernel-calibration",
+        type=str,
+        required=False,
+        default=None,
+        help=(
+            "A primus.kernel_calibration JSON built from a profile of the same stack: per-op factors and\n"
+            "the engine's own kernels, applied in simulate mode. Defaults to PRIMUS_KERNEL_CALIBRATION.\n"
+        ),
+    )
+    parser.add_argument(
+        "--kernel-speedups",
+        type=str,
+        required=False,
+        default=None,
+        help=(
+            "A primus.kernel_speedups JSON of measured kernel speedups (per op, optionally per shape),\n"
+            "applied in simulate mode. Defaults to PRIMUS_KERNEL_SPEEDUPS.\n"
+        ),
+    )
+    parser.add_argument(
         "--gpu-clock-mhz",
         type=int,
         required=False,
@@ -382,6 +462,20 @@ def _add_performance_args(parser):
             "given --gpu-arch (e.g. 2100 MHz for MI300X/MI325X).\n"
             "Can also be set via the PRIMUS_GPU_CLOCK_MHZ env var.\n"
             "Example: --gpu-clock-mhz 1500\n"
+        ),
+    )
+    parser.add_argument(
+        "--hbm-bandwidth-gbps",
+        type=float,
+        required=False,
+        default=None,
+        help=(
+            "Override the HBM bandwidth (GB/s) the memory-bound terms are priced at.\n"
+            "Peak-referenced: the profilers still apply their own sustained fractions.\n"
+            "Benchmark mode otherwise uses the bench GPUs' STREAM result, derated\n"
+            "(PRIMUS_HBM_STREAM_DERATE, default 0.72); simulation mode uses the\n"
+            "--gpu-arch profile peak. Can also be set via PRIMUS_HBM_BANDWIDTH_GBPS.\n"
+            "The benchmark-mode report prints the value to reuse here.\n"
         ),
     )
     _add_pipeline_schedule_algorithm_arg(parser)
@@ -446,6 +540,101 @@ def _add_performance_args(parser):
         default=False,
         help=_argparse.SUPPRESS,
     )
+    _add_compiled_step_args(parser)
+    _add_ceiling_args(parser)
+
+
+def _add_compiled_step_args(parser):
+    """Knobs of the MaxText compiled-step bench (see ``compiled_step.py``)."""
+    parser.add_argument(
+        "--bench-method",
+        type=str,
+        default=None,
+        choices=["step", "layer"],
+        help=(
+            "MaxText only. 'step' (default) times the real compiled training step on one node at "
+            "two reduced depths; 'layer' times one decoder layer with the per-layer harness."
+        ),
+    )
+    parser.add_argument(
+        "--bench-depths",
+        type=int,
+        nargs=2,
+        default=None,
+        help="Decoder depths for the compiled-step bench (default: auto).",
+    )
+    parser.add_argument(
+        "--bench-steps", type=int, default=None, help="Training steps per bench run (default 8)."
+    )
+    parser.add_argument("--bench-dir", type=str, default=None, help="Where bench logs are written.")
+    parser.add_argument(
+        "--target-nodes-list",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Project to several node counts from one bench.",
+    )
+    parser.add_argument(
+        "--dcn-overlap",
+        type=str,
+        default="allreduce",
+        choices=["allreduce", "none", "layer", "calibrated"],
+        help="How scale-out traffic overlaps compute: expose the data-parallel gradient all-reduces and hide the rest per layer ('allreduce'), hide everything per layer ('layer'), nothing ('none'), or "
+        "charge the exposed time measured by the overlap microbenchmark ('calibrated'; needs --fabric-calibration).",
+    )
+    parser.add_argument(
+        "--dcn-anchor",
+        type=str,
+        default=None,
+        metavar="NODES:STEP_S",
+        help="Measured step time (s) of one multi-node run of the same config, e.g. 2:5.43. Its excess over the "
+        "single-node projection is scaled to other node counts with the ring factor 2(N-1)/N.",
+    )
+    parser.add_argument(
+        "--fabric-calibration",
+        type=str,
+        default=None,
+        help="DCN collective microbenchmark log/JSON whose measured bus bandwidths price the scale-out traffic.",
+    )
+
+
+def _add_ceiling_args(parser):
+    parser.add_argument(
+        "--bound",
+        dest="projection_bound",
+        type=str,
+        default="expected",
+        choices=["expected", "ceiling"],
+        help=(
+            "Projection bound (simulate mode only):\n"
+            "  expected - what today's stack achieves (default)\n"
+            "  ceiling  - same deployment with --ceiling-levers at their physical best;\n"
+            "             kernels stay Origami's. A measurement above it is a modelling gap.\n"
+        ),
+    )
+    parser.add_argument(
+        "--ceiling-levers",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated levers the ceiling removes (default: all):\n"
+            "  overlap - TP/A2A/grad-reduce/FSDP comm hidden behind compute, PP sends free\n"
+            "  fusion  - norm/residual, MoE permute/activation/quant, mixer gate passes fused\n"
+            "  launch  - zero kernel-launch latency and pipeline bubbles\n"
+        ),
+    )
+    parser.add_argument(
+        "--headroom",
+        action="store_true",
+        default=False,
+        help="Also print expected vs ceiling with each lever's gain and a stacked waterfall.",
+    )
+    parser.add_argument(
+        "--headroom-measured",
+        type=float,
+        default=None,
+        help="Measured tokens/s/GPU to place against the expected and ceiling bounds in the headroom report.",
+    )
 
 
 def register_subcommand(subparsers):
@@ -491,6 +680,7 @@ def register_subcommand(subparsers):
     add_pretrain_parser(memory)
     _add_memory_args(memory)
     _add_topology_args(memory)
+    _add_hw_calibration_arg(memory)
     _add_save_benchmark_arg(memory)
     _add_load_benchmark_arg(memory, include_compute_baseline_alias=True)
 
@@ -501,6 +691,7 @@ def register_subcommand(subparsers):
     add_pretrain_parser(performance)
     _add_topology_args(performance)
     _add_performance_args(performance)
+    _add_hw_calibration_arg(performance)
     _add_save_benchmark_arg(performance)
     # ``--load-benchmark`` skips the bench entirely and runs the perf
     # projection from a saved artifact (timing + reduction info come from
@@ -521,6 +712,7 @@ def register_subcommand(subparsers):
     add_pretrain_parser(both)
     _add_topology_args(both)
     _add_performance_args(both)
+    _add_hw_calibration_arg(both)
     # `both` always runs perf-bench + benchmark-anchored memory projection;
     # --memory-mode is meaningless here, so we only expose the safety
     # margin from the memory side.
@@ -530,6 +722,11 @@ def register_subcommand(subparsers):
     # it should NOT be a memory-load alias here because the orchestrator
     # always runs a fresh bench.
     _add_perf_compute_baseline_arg(both)
+
+    from primus.agents.projection_agent.cli import add_op_bringup_args
+
+    for suite in (memory, performance, both):
+        add_op_bringup_args(suite, default="off")
 
     parser.set_defaults(func=run)
     return parser
