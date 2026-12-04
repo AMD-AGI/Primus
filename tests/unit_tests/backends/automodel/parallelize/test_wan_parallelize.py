@@ -85,6 +85,70 @@ class TestActivationCheckpointing:
         assert automodel.selective == [["b0", "b1"]]
 
 
+class TestKeepSelfAttention:
+    """The ``primus_wan.ac_keep_*`` branches: where they apply, and the warning when a setting is ignored."""
+
+    @pytest.fixture
+    def keeps(self, monkeypatch):
+        calls = {"keep": [], "kept_linear": []}
+        monkeypatch.setattr(
+            wan.ac, "apply_keeping_self_attention", lambda *a, **k: calls["keep"].append(k.get("extra_ops"))
+        )
+        from primus.backends.automodel.models.wan import kept_linear
+
+        monkeypatch.setattr(kept_linear, "install", lambda model, **k: calls["kept_linear"].append(k))
+        return calls
+
+    def test_full_ac_keeps_self_attention(self, automodel, keeps, set_option):
+        set_option("primus_wan.ac_keep_self_attention", True)
+        automodel.sidecar._apply(_model(), activation_checkpointing=True)
+        assert keeps["keep"] == [()] and keeps["kept_linear"] == []
+        assert automodel.apply[-1]["activation_checkpointing"] is False, "parent must not wrap again"
+        assert automodel.full == []
+
+    def test_kept_linears_are_installed_and_their_ops_kept(self, automodel, keeps, set_option):
+        from primus.backends.automodel.models.wan import kept_linear
+
+        set_option("primus_wan.ac_keep_self_attention", True)
+        set_option("primus_wan.ac_keep_ffn_up", True)
+        automodel.sidecar._apply(_model(), activation_checkpointing=True)
+        assert keeps["kept_linear"] == [{"ffn_up": True, "qkv": False, "log_prefix": wan._LOG_PREFIX}]
+        assert keeps["keep"] == [kept_linear.KEPT_LINEAR_OPS]
+
+    def test_tensor_parallelism_falls_back_to_full_ac(self, automodel, keeps, set_option, caplog):
+        set_option("primus_wan.ac_keep_self_attention", True)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), device_mesh=FakeDeviceMesh(2), activation_checkpointing=True)
+        assert keeps["keep"] == []
+        assert automodel.full == [["b0", "b1"]]
+        assert "ac_keep_self_attention is ignored" in caplog.text
+
+    @pytest.mark.parametrize(
+        "value, reason", [(False, "activation checkpointing is off"), ("selective", "is selective")]
+    )
+    def test_keeps_outside_full_ac_are_reported(self, automodel, keeps, set_option, caplog, value, reason):
+        set_option("primus_wan.ac_keep_self_attention", True)
+        set_option("primus_wan.ac_keep_qkv", True)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), activation_checkpointing=value)
+        assert keeps["keep"] == []
+        assert "primus_wan.ac_keep_self_attention, primus_wan.ac_keep_qkv ignored" in caplog.text
+        assert reason in caplog.text
+
+    def test_linear_keeps_without_self_attention_are_reported(self, automodel, keeps, set_option, caplog):
+        set_option("primus_wan.ac_keep_ffn_up", True)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), activation_checkpointing=True)
+        assert keeps["keep"] == [] and keeps["kept_linear"] == []
+        assert automodel.full == [["b0", "b1"]]
+        assert "primus_wan.ac_keep_ffn_up ignored" in caplog.text
+
+    def test_nothing_is_reported_without_keeps(self, automodel, keeps, caplog):
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), activation_checkpointing=False)
+        assert "ignored" not in caplog.text
+
+
 class TestReshardAfterForward:
     @pytest.mark.parametrize("value", [False, True])
     def test_value_reaches_the_sharding_call(self, automodel, value):
