@@ -50,13 +50,19 @@ Delayed scaling assumes:
 Traced code reads ``DELAYED_SCALE_STATE["refresh"]`` as a guarded constant, so each compiled block keeps one
 graph for refresh forwards and one for scaled forwards. The step counter that flips it wraps the transformer's
 forward, outside the per-block compiled regions.
+
+Diagnostic: with ``PRIMUS_FP8_SCALE_LOG=<dir>`` every rank writes the stored scales to
+``<dir>/scales_rank<r>.jsonl``, one line just before each refresh forward (see ``log_scales``). A failed write
+stops the log and leaves training running.
 """
 from __future__ import annotations
 
 import collections
 import contextlib
 import functools
+import json
 import logging
+import os
 import weakref
 from typing import NamedTuple, Optional
 
@@ -218,6 +224,52 @@ def advance_step() -> None:
     logger.debug("%s delayed-scale forward %d: refresh=%s", _LOG_PREFIX, step, DELAYED_SCALE_STATE["refresh"])
 
 
+_SCALE_LOG = {"file": None}
+
+
+def log_scales(module) -> None:
+    """Append the stored scales of ``module``'s FP8 linears (``PRIMUS_FP8_SCALE_LOG=<dir>``), off by default.
+
+    Called just before a refresh forward, so each line holds the scales the previous refresh stored, the ones
+    every forward since then cast with: ``{"forward": n, "x": [...], "w": [...], "g": [...]}``, one entry per
+    FP8 linear in module order, with the names in the file's first line. amax = dtype max / scale, so the ratio
+    of a linear's consecutive entries is how far its amax moved between two refreshes; an amax that grew means
+    the casts in between clipped. With ``fp8_linear_delayed_gradient_scale`` false (the default) the gradient
+    casts are dynamic and ``g`` is only what each refresh measured. A linear that shares another's input scale
+    (``fp8_linear_shared_input_scales``) logs that scale as its ``x``. The scales are copied to the host in one
+    transfer, a device sync once per refresh. The file is created on the first line, replacing one a previous
+    run left in the same directory. Any error stops the log, not the run.
+    """
+    out = os.environ.get("PRIMUS_FP8_SCALE_LOG")
+    step = DELAYED_SCALE_STATE["step"] - 1
+    if not out or not DELAYED_SCALE_STATE["refresh"] or step < 1 or _SCALE_LOG["file"] is False:
+        return
+    linears = [(n, m) for n, m in module.named_modules() if hasattr(m, "_fp8_scale_g")]
+    try:
+        if _SCALE_LOG["file"] is None:
+            from primus.backends.automodel.profiling.torch_profiler import current_rank
+
+            os.makedirs(out, exist_ok=True)
+            _SCALE_LOG["file"] = open(os.path.join(out, f"scales_rank{current_rank()}.jsonl"), "w")
+            _SCALE_LOG["file"].write(json.dumps({"names": [n for n, _ in linears]}) + "\n")
+        keys = ("x", "w", "g")
+        scales = [getattr(m, f"_fp8_scale_{key}").reshape(1) for key in keys for _, m in linears]
+        values = torch.cat(scales).tolist() if scales else []
+        row = {"forward": step}
+        for i, key in enumerate(keys):
+            row[key] = values[i * len(linears) : (i + 1) * len(linears)]
+        _SCALE_LOG["file"].write(json.dumps(row) + "\n")
+        _SCALE_LOG["file"].flush()
+    except Exception as exc:  # noqa: BLE001 -- a diagnostic must not end a training run
+        logger.warning("%s PRIMUS_FP8_SCALE_LOG stopped: %s", _LOG_PREFIX, exc)
+        if _SCALE_LOG["file"]:
+            try:
+                _SCALE_LOG["file"].close()
+            except OSError:
+                pass
+        _SCALE_LOG["file"] = False
+
+
 @contextlib.contextmanager
 def discover_shared_inputs(root):
     """Make FP8 linears that consume the same tensor share one input-scale buffer.
@@ -294,6 +346,7 @@ def install_step_counter(module, *, discover_shared_input_scales: bool = False) 
         if not module.training:
             return original_forward(*args, **kwargs)
         advance_step()
+        log_scales(module)
         if pending_discovery[0]:
             pending_discovery[0] = False
             with torch.no_grad(), torch.compiler.set_stance("force_eager"), discover_shared_inputs(module):

@@ -46,6 +46,9 @@ Settings (module config, ``primus_turbo:`` section):
   fp8_linear_impl: turbo              turbo (Float8Linear) | traceable (tensorwise only, see
                                       _fp8_linear_traceable.py: no graph break, native GEMM layouts)
   fp8_linear_dgrad_layout: nn         traceable only: nn | nt (input-gradient GEMM layout)
+  fp8_linear_bf16_names: ""           regular expression: linears whose name inside the transformer it
+                                      matches (re.search, unanchored) stay in bf16, e.g. "ffn[.]net[.]2$"
+                                      for the FFN down-projection; either fp8_linear_impl
   fp8_linear_delayed_scaling, fp8_linear_amax_warmup_steps, fp8_linear_amax_refresh_interval,
   fp8_linear_inductor_cast, fp8_linear_shared_input_scales, fp8_linear_gemm_backend
                                       traceable only; documented in ``_fp8_delayed_scaling``
@@ -56,6 +59,7 @@ Settings (module config, ``primus_turbo:`` section):
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Optional
 
 from primus.backends.automodel import options
@@ -80,7 +84,8 @@ def should_convert(name: str, linear) -> bool:
     """Whether a Linear is eligible for the FP8 swap.
 
     AutoModel's predicate first, then the Wan conditioning prefix it does not
-    name. A layer the predicate already keeps in bf16 stays in bf16.
+    name, then ``primus_turbo.fp8_linear_bf16_names``. A layer the predicate
+    already keeps in bf16 stays in bf16.
     """
     from nemo_automodel._diffusers.auto_diffusion_pipeline import (
         _is_fp8_training_safe_linear,
@@ -88,7 +93,23 @@ def should_convert(name: str, linear) -> bool:
 
     if name.startswith(_EXTRA_BF16_PREFIXES):
         return False
+    pattern = bf16_names_pattern()
+    if pattern is not None and pattern.search(name):
+        return False
     return _is_fp8_training_safe_linear(name, linear)
+
+
+def bf16_names_pattern() -> Optional["re.Pattern[str]"]:
+    """``primus_turbo.fp8_linear_bf16_names`` compiled, or None when unset."""
+    text = options.string("primus_turbo.fp8_linear_bf16_names", "")
+    if not text:
+        return None
+    try:
+        return re.compile(text)
+    except re.error as exc:
+        raise ValueError(
+            f"primus_turbo.fp8_linear_bf16_names is not a valid regular expression: {exc}"
+        ) from exc
 
 
 def is_enabled() -> bool:
@@ -135,13 +156,18 @@ TRACEABLE_ONLY_SETTINGS = {
 }
 
 
+# Settings that apply to either FP8 linear, and their defaults.
+COMMON_SETTINGS = {"fp8_linear_bf16_names": ""}
+
+
 def warn_if_traceable_settings_unused() -> None:
-    """Report traceable-linear settings changed from their defaults while this swap is not applied.
+    """Report traceable-linear settings, and ``fp8_linear_bf16_names``, changed from their defaults while this
+    swap is not applied.
 
     They are read and checked only when the swap runs, so without this a run that
     set them would show no sign that they did nothing.
     """
-    settings = {**DELAYED_SCALING_SETTINGS, **TRACEABLE_ONLY_SETTINGS}
+    settings = {**DELAYED_SCALING_SETTINGS, **TRACEABLE_ONLY_SETTINGS, **COMMON_SETTINGS}
     unused = [key for key, default in settings.items() if _read_setting(key, default) != default]
     if options.string("primus_turbo.fp8_linear_impl", "turbo").lower() != "turbo":
         unused.insert(0, "fp8_linear_impl")

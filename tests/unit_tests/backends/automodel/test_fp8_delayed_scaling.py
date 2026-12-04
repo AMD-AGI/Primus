@@ -16,7 +16,8 @@ WHAT THESE ARE DEFENDING:
   - the schedule refreshes the warm-up forwards and then every n-th forward, once per training forward of the
     transformer, and never in eval mode;
   - shared-input discovery aliases the input scale of linears that read one tensor, and leaves out a linear
-    called twice in one forward.
+    called twice in one forward;
+  - the scale log writes one line before each refresh, and a failed write stops the log, not the run.
 """
 
 import enum
@@ -179,6 +180,61 @@ class TestSchedule:
         module.eval()
         module(x)
         assert schedule["step"] == 2
+
+
+class _ThreeScaleLinear(torch.nn.Linear):
+    """A linear with the three stored scales the scale log reads."""
+
+    def __init__(self, scale):
+        super().__init__(4, 4)
+        for key in ("x", "w", "g"):
+            self.register_buffer(f"_fp8_scale_{key}", torch.tensor(scale), persistent=False)
+
+
+class TestScaleLog:
+    """``PRIMUS_FP8_SCALE_LOG``: one line per refresh with the scales the previous refresh stored, and a
+    failed write stops the log, not the run."""
+
+    def _model(self):
+        model = torch.nn.Sequential(_ThreeScaleLinear(0.5), _ThreeScaleLinear(0.25))
+        _fp8_delayed_scaling.install_step_counter(model)
+        return model.train()
+
+    def test_one_line_before_each_refresh_after_the_first(self, schedule, monkeypatch, tmp_path):
+        import json
+
+        monkeypatch.setenv("PRIMUS_FP8_SCALE_LOG", str(tmp_path))
+        monkeypatch.setenv("RANK", "3")
+        monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", None)
+        model = self._model()
+        for _ in range(9):
+            model(torch.randn(2, 4))
+        _fp8_delayed_scaling._SCALE_LOG["file"].close()
+        lines = [json.loads(line) for line in (tmp_path / "scales_rank3.jsonl").read_text().splitlines()]
+        assert lines[0] == {"names": ["0", "1"]}
+        # warmup 2, interval 4: refreshes at forwards 0, 1, 4, 8; nothing is stored before forward 0
+        assert [line["forward"] for line in lines[1:]] == [1, 4, 8]
+        assert lines[1]["x"] == [0.5, 0.25] and lines[1]["g"] == [0.5, 0.25]
+
+    def test_nothing_is_written_without_the_variable(self, schedule, monkeypatch, tmp_path):
+        monkeypatch.delenv("PRIMUS_FP8_SCALE_LOG", raising=False)
+        monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", None)
+        model = self._model()
+        for _ in range(5):
+            model(torch.randn(2, 4))
+        assert _fp8_delayed_scaling._SCALE_LOG["file"] is None
+
+    def test_a_failed_write_stops_the_log_not_the_run(self, schedule, monkeypatch, tmp_path, caplog):
+        not_a_directory = tmp_path / "file"
+        not_a_directory.write_text("")
+        monkeypatch.setenv("PRIMUS_FP8_SCALE_LOG", str(not_a_directory))
+        monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", None)
+        model = self._model()
+        for _ in range(9):
+            model(torch.randn(2, 4))
+        assert _fp8_delayed_scaling._SCALE_LOG["file"] is False
+        assert schedule["step"] == 9
+        assert "PRIMUS_FP8_SCALE_LOG stopped" in caplog.text
 
 
 class _ScaledLinear(torch.nn.Linear):
