@@ -49,7 +49,7 @@ def tree(tmp_path):
     (patches / "13_triton_gfx1250_expert_scheduling.sh").write_text('exit "${STUB_PATCH_RC:-2}"\n')
     (tmp_path / "bin").mkdir()
     docker = tmp_path / "bin" / "docker"
-    docker.write_text('#!/bin/bash\nprintf \'%s\\n\' "$@"\n')
+    docker.write_text("#!/bin/bash\nprintf '%s\\n' \"$@\"\n")
     docker.chmod(0o755)
     (tmp_path / "turbo").mkdir()
     return tmp_path
@@ -59,7 +59,9 @@ def launch(tree, *args, **env):
     keep = {k: v for k, v in os.environ.items() if k in ("HOME", "LANG", "LC_ALL")}
     keep.update(PATH=f"{tree / 'bin'}:{os.environ['PATH']}", PRIMUS_USER="tester", UNRELATED="1", **env)
     script = tree / "repo" / "examples" / "megatron" / "models" / "demo" / "run.sh"
-    return subprocess.run(["/bin/bash", str(script), *args], env=keep, text=True, capture_output=True, cwd=tree)
+    return subprocess.run(
+        ["/bin/bash", str(script), *args], env=keep, text=True, capture_output=True, cwd=tree
+    )
 
 
 def test_direct_mode_builds_the_primus_cli_environment(tree):
@@ -97,7 +99,13 @@ def test_container_mode_reruns_the_script_in_docker(tree):
     assert argv[:3] == ["run", "--rm", "--name"] and argv[3].startswith("demo-mi455x-")
     assert argv[-5:] == ["example/image:tag", "bash", str(script), "--seq_length", "2048"]
     forwarded = {argv[i + 1] for i, arg in enumerate(argv) if arg == "-e"}
-    assert {"PRIMUS_LAUNCHER=direct", "GPUS_PER_NODE", "HIP_VISIBLE_DEVICES", "DEMO_SETTING", "TURBO_DIR"} <= forwarded
+    assert {
+        "PRIMUS_LAUNCHER=direct",
+        "GPUS_PER_NODE",
+        "HIP_VISIBLE_DEVICES",
+        "DEMO_SETTING",
+        "TURBO_DIR",
+    } <= forwarded
     assert {"HIPBLASLT_TUNING_OVERRIDE_FILE", "PRIMUS_EXP_NAME", "PRIMUS_USER"} <= forwarded
     assert not {"UNRELATED", "PRIMUS_LAUNCHER", "PATH", "HOME"} & forwarded
     mounts = {argv[i + 1] for i, arg in enumerate(argv) if arg == "-v"}

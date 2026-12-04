@@ -36,7 +36,7 @@ def _package(root, *relpaths):
             _write(root, "primus_turbo/" + relpath + "/__init__.py")
 
 
-# The layout Primus probed before primus_turbo.capabilities existed (Primus-Turbo up to 2026-11).
+# The layout Primus probed before primus_turbo.capabilities existed.
 OLD_LAYOUT = ("flydsl/attention/gfx1250", "flydsl/mega/gfx1250")
 OLD_GROUPED_GEMM = "primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py"
 
