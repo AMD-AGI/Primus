@@ -17,10 +17,16 @@ are held below as constants, the model is built from them on the meta device
 (structure and registered config, no parameter storage), and only the config is
 written.
 
-The values equal the ``Flux3Transformer2DModel`` constructor defaults in
-diffusers 0.43.0. They are constants rather than read from the class so that a
-change to those defaults in a later diffusers cannot silently change the model
-this tool describes.
+The values are the base transformer config Black Forest Labs publishes in its
+public FLUX.3 Image Klein Space (``configs/base/transformer/config.json`` in
+huggingface.co/spaces/black-forest-labs/flux-3-image-klein), which leaves
+``flow_map`` at its default of false. A model built from them has 5,538,458,368
+parameters, the count the Hub reports for the released base weights; the model
+card's 5.6B label refers to this transformer. The values also equal the
+``Flux3Transformer2DModel`` constructor defaults in diffusers 0.42.1 and 0.43.0.
+They are constants rather than read from the class so that a change to those
+defaults in a later diffusers cannot silently change the model this tool
+describes.
 
 USAGE:
     python tools/automodel/make_flux3_config_dir.py --out <dir>
@@ -39,7 +45,7 @@ import json
 import os
 import sys
 
-# The released FLUX.3 Image Klein base transformer (transformer/config.json).
+# Black Forest Labs' published base transformer config; see the module docstring.
 FLUX3_KLEIN_BASE_CONFIG = {
     "in_channels": 128,
     "cond_in_channels": 128,

@@ -1,4 +1,4 @@
-# AutoModel model preset — FLUX.3 Image Klein base, a 5.5B rectified-flow
+# AutoModel model preset — FLUX.3 Image Klein base, a 5.54B rectified-flow
 # text-to-image diffusion transformer (Primus backend: automodel).
 #
 # Merged as the `model:` block into a FLUX.3 module preset by the Primus launcher.

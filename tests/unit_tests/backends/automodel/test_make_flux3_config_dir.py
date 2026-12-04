@@ -79,6 +79,7 @@ def test_the_written_config_rebuilds_the_full_size_model(tool, tmp_path):
     config = Flux3Transformer2DModel.load_config(str(out), subfolder="transformer")
     with torch.device("meta"):
         model = Flux3Transformer2DModel.from_config(config)
+    # The parameter count the Hub reports for the released base weights.
     assert sum(p.numel() for p in model.parameters()) == 5_538_458_368
     assert len(model.single_transformer_blocks) == 28
     assert len(model.txt_mode_blocks) == 5
