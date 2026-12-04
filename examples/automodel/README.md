@@ -41,7 +41,7 @@ FLUX.3 and Qwen-Image-2.1 recipes import classes first released in 0.42.0, and
 older diffusers upgrades it, and installs torchao 0.18.0 from PyPI in place of
 the image's ROCm build (its Python API is what diffusers uses; its compiled
 extensions do not load on ROCm). These examples are verified with diffusers 0.42.1,
-and FLUX.3 Image Klein with 0.43.0.
+and FLUX.3 Image Klein's GPU runs with 0.43.0; its CPU tests pass with both.
 Published Primus images may ship no AutoModel or an older one, so
 initialise the submodule before the first launch:
 
@@ -91,7 +91,8 @@ turns it on, and then covers FLUX.1, FLUX.3 and Ideogram-4 only: Primus checkpoi
 their blocks itself, and AutoModel skips its own checkpointing on Megatron-FSDP,
 so any other model stops after wrapping. `selective` is refused. Checkpoint
 saving is untested on this path. Runs so far are on one MI355X node with
-synthetic data: FLUX.1-schnell and Ideogram-4 on ZeRO-1. ZeRO-1 keeps a full copy
+synthetic data: FLUX.1-schnell and Ideogram-4 on ZeRO-1. FLUX.3 has not been run
+on this path yet. ZeRO-1 keeps a full copy
 of the parameters and gradients on every rank, and a run that does not fit can
 fail on one rank with a hipBLAS allocation error while the others wait in a
 collective until the timeout, which looks like a hang.
