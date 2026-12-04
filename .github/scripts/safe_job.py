@@ -7,7 +7,8 @@ stays queued, every QUEUE_MINUTES another one is queued in the next workspace, a
 runs the job. PASS_ENV names the variables the workload gets and STEP_ENV the ones each step gets,
 kept out of the workload's spec; lines a step appends to $SAFE_ENV are sourced before the later steps.
 With IMAGE_PULL_USER and IMAGE_PULL_TOKEN, the workload pulls IMAGE with them through a SaFE image
-secret.
+secret. WORKLOAD_PREFIX (default primus-ci) starts the workload's name: `delete` removes every workload
+of the run with that prefix, so each job of a run needs its own.
 """
 
 import base64
@@ -31,7 +32,7 @@ CERTS = "https://raw.githubusercontent.com/AMD-AGI/Primus-SaFE/4c3fbd12cc5270938
 GATEWAY = ("global.primus-safe.amd.com", 2222)
 GATEWAY_KEY = "SHA256:B2Q/FSbfxCHf8EySqdPZvOOTqhbZbTHn+slDEBE22Tk"
 TEMP = os.environ["RUNNER_TEMP"]
-NAME = f"primus-ci-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+NAME = f"{os.environ.get('WORKLOAD_PREFIX', 'primus-ci')}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
 STATE = os.path.join(TEMP, "safe-workload.json")
 WORKSPACES = [entry.split(":") for entry in os.environ["GPU_WORKSPACES"].split()]
 # SSH sessions do not inherit the container's environment; take it from its main process. Workloads
