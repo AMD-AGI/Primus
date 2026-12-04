@@ -299,19 +299,21 @@ _BF16_WGRAD_ACCUM_BACKENDS = ("TRITON", "HIPBLASLT")
 
 
 def _flydsl_bf16_wgrad_can_accumulate(main_grad: Optional[torch.Tensor]) -> bool:
-    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, into an fp32 buffer of whole
-    256 x 256 output tiles, from the Primus-Turbo build that exports its accumulate gate."""
-    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor) and main_grad.dtype == torch.float32):
-        return False
-    if main_grad.dim() < 2 or main_grad.shape[-2] % 256 or main_grad.shape[-1] % 256:
+    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, from the Primus-Turbo build that
+    exports its accumulate gate: into an fp32 buffer of whole 256 x 256 output tiles, or, where the gate takes
+    ``out_dtype`` (Primus-Turbo 0.7.1), into any buffer the gate admits, fp32 or BF16."""
+    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor) and main_grad.dim() >= 2):
         return False
     try:
-        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (  # noqa: F401
+        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
             grouped_gemm_bf16_variable_k_accum_supported,
         )
     except ImportError:
         return False
-    return True
+    out_m, out_n = main_grad.shape[-2], main_grad.shape[-1]
+    if "out_dtype" in inspect.signature(grouped_gemm_bf16_variable_k_accum_supported).parameters:
+        return grouped_gemm_bf16_variable_k_accum_supported(out_m, out_n, out_dtype=main_grad.dtype)
+    return main_grad.dtype == torch.float32 and out_m % 256 == 0 and out_n % 256 == 0
 
 
 def _grouped_wgrad_accum_fusion(config) -> bool:
