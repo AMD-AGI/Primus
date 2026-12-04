@@ -495,7 +495,7 @@ jobs:
           bash ./tests/runner/run_all_tests.sh
           echo "Running Primus runner pytest tests..."
           mkdir -p "${GITHUB_WORKSPACE}/test-reports"
-          pytest -q ./tests/runner/ --basetemp="${TMPDIR}/pytest-runner" --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
+          pytest -q ./tests/runner/ --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
           IN
       - name: Run Primus Core Tests
         run: |
@@ -529,11 +529,11 @@ jobs:
             --deselect=tests/unit_tests/core/projection/test_performance_projection.py::test_limit_layers_moe_with_dense_keeps_two
             --deselect=tests/unit_tests/backends/megatron/diffusion/test_te_vs_local_spec_attention.py::TestTEvsLocalSpecAttention::test_single_pass_te_vs_local)
           rc=0
-          pytest -n 8 --dist loadfile "${ARGS[@]}" --cov-report= --basetemp="${TMPDIR}/pytest-core" \
+          pytest -n 8 --dist loadfile "${ARGS[@]}" --cov-report= \
             --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit.xml" || rc=$?
           # The slim tier stops at the first failure, as a single pytest run does.
           if [[ ${rc} -eq 0 || "${PRIMUS_CI_FULL:-0}" == "1" ]]; then
-            pytest -s --dist-only --cov-append "${ARGS[@]}" --cov-report=term-missing:skip-covered --basetemp="${TMPDIR}/pytest-core-dist" \
+            pytest -s --dist-only --cov-append "${ARGS[@]}" --cov-report=term-missing:skip-covered \
               --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit-dist.xml" || rc=$?
           fi
           exit "${rc}"
@@ -634,7 +634,7 @@ jobs:
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_130M_bridge_pretrain \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_370M \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_zebra_mamba_1B_hybrid \
-            --basetemp="${TMPDIR}/pytest-megatron" --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
           IN
       - name: Run Primus Model Tests -- TorchTitan
         env:
@@ -667,7 +667,7 @@ jobs:
           pytest "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_torchtitan_trainer.py "${TIER_ARGS[@]}" \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_671b \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_16b_fp8 \
-            --basetemp="${TMPDIR}/pytest-torchtitan" --junitxml="${GITHUB_WORKSPACE}/test-reports/torchtitan-e2e.xml"
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/torchtitan-e2e.xml"
           IN
       - name: Run Primus CLI tool smoke (benchmark / preflight, E2E coverage)
         if: always()
