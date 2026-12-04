@@ -39,6 +39,11 @@ from primus.backends.automodel.models.wan import (  # noqa: E402
 )
 
 
+@pytest.fixture(autouse=True)
+def _enabled(set_option):
+    set_option("primus_wan.fused_adaln_ln_bwd", True)
+
+
 @pytest.fixture
 def restore_forward(monkeypatch):
     monkeypatch.setattr(WanTransformerBlock, "forward", WanTransformerBlock.forward)
@@ -179,3 +184,30 @@ def test_a_norm_of_another_class_keeps_the_stock_forward(norm):
     affine = old.weight is not None
     setattr(block, norm, _Norm(64, old.eps, elementwise_affine=affine).to("cuda", torch.bfloat16))
     assert not fused_adaln_ln_bwd._eligible(block, hidden, temb)
+
+
+def test_the_option_turned_off_for_a_later_job_keeps_the_forward_it_replaced(
+    restore_forward, monkeypatch, set_option
+):
+    """The option is read per call: a later job in the same process that turns it off gets the stock block, and the
+    fused FFN-down path still applies when that option is in use for its model."""
+    block = _block()
+    inputs = _inputs()
+    out_ref, _ = _run(block, *inputs)
+    assert fused_adaln_ln_bwd.install() is True
+    set_option("primus_wan.fused_adaln_ln_bwd", False)
+    out_off, _ = _run(block, *inputs)
+    assert torch.equal(out_off, out_ref)
+
+    impl = pytest.importorskip("primus_turbo.pytorch.kernels.gated_residual.ffn_down_gated_residual_impl")
+    original = impl._forward_impl
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(impl, "_forward_impl", counted)
+    assert ffn_down_fused.ensure() is True
+    _run(block, *inputs)
+    assert calls  # the disabled adaLN forward falls back to the FFN-down forward, which calls the op

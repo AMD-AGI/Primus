@@ -25,14 +25,17 @@ WHAT (no AutoModel / torch fork):
     clears ``grad_scale`` again and drops the clip; a step that raises keeps it, so a retried step folds it again.
 
   The clip is kept pending only when the caller steps exactly one optimizer after it, that optimizer is a
-  ``torch.optim.AdamW`` with ``fused=True`` and no ``capturable`` / ``differentiable``
-  group, no ``grad_scale`` / ``found_inf`` of its own (no AMP grad scaler), the parameters it owns that have a gradient
-  are exactly the clipped ones, every clipped gradient is fp32, and every recorded call used the same ``max_norm`` and
-  total norm. Anything else (no statement of the optimizers, another optimizer, several optimizers, an optimizer
-  outside ``torch.optim`` whose step the hooks do not see, an optimizer that also owns unclipped gradients, bf16 /
-  fp16 gradients) gets the usual clip right after the norm, as without this patch, so no clip is lost. As a
-  safeguard, a torch optimizer other than the stated one that steps while a clip is pending applies it first. A pending clip that no step consumed
-  (a skipped step) is dropped at the next clip call.
+  ``torch.optim.AdamW`` with ``fused=True`` and no ``capturable`` / ``differentiable`` group, no ``grad_scale`` /
+  ``found_inf`` of its own (no AMP grad scaler), no ``step`` of its own other than a pass-through wrapper of AdamW's
+  (such as torch's LR schedulers install), the parameters it owns that have a gradient are exactly the clipped ones,
+  every clipped gradient is fp32, and every recorded call used the same ``max_norm`` and total norm. Anything else (no
+  statement of the optimizers, another optimizer, several optimizers, an optimizer outside ``torch.optim`` whose step
+  the hooks do not see, an optimizer that also owns unclipped gradients, bf16 / fp16 gradients) gets the usual clip
+  right after the norm, as without this patch, so no clip is lost. As a safeguard, a torch optimizer other than the
+  stated one that steps while a clip is pending applies it first. The settings are read at every clip, so a later job
+  in the same process that turns this off or turns on ``primus_train.fast_grad_clip`` gets the usual clip;
+  ``uninstall()`` clears a scale a failed step left behind. A pending clip that no step consumed (a skipped step) is
+  dropped at the next clip call.
 
 NUMERICS:
   The coefficient is torch's, ``min(1, max_norm / (total_norm + 1e-6))``, kept on the device (no host sync). The fused
@@ -103,9 +106,13 @@ def _foldable(optimizer) -> bool:
     """A fused, non-capturable ``torch.optim.AdamW`` with torch's own step and no grad scale of its own."""
     import torch
 
-    if not isinstance(optimizer, torch.optim.AdamW) or _unwrap(type(optimizer).step) is not _unwrap(
-        torch.optim.AdamW.step
-    ):
+    adamw_step = _unwrap(torch.optim.AdamW.step)
+    if not isinstance(optimizer, torch.optim.AdamW) or _unwrap(type(optimizer).step) is not adamw_step:
+        return False
+    # a step set on the instance (what the caller actually calls) must be a pass-through wrapper of AdamW's, such as
+    # the one torch's LR schedulers install; anything else may update the parameters without the hooked step
+    own_step = vars(optimizer).get("step")
+    if own_step is not None and _unwrap(own_step) is not adamw_step:
         return False
     if (
         getattr(optimizer, "grad_scale", None) is not None
@@ -119,9 +126,14 @@ def _foldable(optimizer) -> bool:
 
 
 def _unwrap(fn):
-    while getattr(fn, "__wrapped__", None) is not None:
-        fn = fn.__wrapped__
-    return fn
+    """Through ``functools.wraps`` wrappers and bound methods, to the function underneath."""
+    while True:
+        if getattr(fn, "__wrapped__", None) is not None:
+            fn = fn.__wrapped__
+        elif getattr(fn, "__func__", None) is not None:
+            fn = fn.__func__
+        else:
+            return fn
 
 
 def _clips_exactly_its_params(optimizer, params) -> bool:
@@ -165,6 +177,10 @@ def _stated_optimizers():
 
 def _fold_target(calls):
     """The optimizer to fold the clip into, or None for the usual clip (see the module docstring)."""
+    # the settings are read per clip, so a later job in the same process that turns the fold off, or turns on
+    # fast_grad_clip, gets the usual clip from the wrapper an earlier job installed
+    if not is_enabled() or options.flag("primus_train.fast_grad_clip"):
+        return None
     optimizers = _stated_optimizers()
     if optimizers is None or len(optimizers) != 1 or not _foldable(optimizers[0]):
         return None
@@ -310,6 +326,12 @@ def install(utils_module=None, recipe_cls=None) -> bool:
 
 def uninstall() -> None:
     """Undo ``install()`` (tests, and a later job in the same process)."""
+    folded = _state["folded"]
+    optimizer = folded() if folded is not None else None
+    if (
+        optimizer is not None
+    ):  # a folded step raised: do not leave its scale on an optimizer that may be reused
+        optimizer.grad_scale = None
     for handle in _state["handles"]:
         handle.remove()
     if _state["utils"] is not None:

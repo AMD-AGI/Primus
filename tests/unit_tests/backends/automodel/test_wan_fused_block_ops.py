@@ -325,8 +325,9 @@ def _rope(seq, head_dim=128):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (the Turbo op)")
-def test_fused_qk_norm_rope_matches_the_stock_processor(monkeypatch):
-    """The replaced processor against diffusers' on the head layout the Turbo op supports, output and gradients."""
+def test_fused_qk_norm_rope_matches_the_stock_processor(monkeypatch, set_option):
+    """The replaced processor against diffusers' on the head layout the Turbo op supports, output and gradients; with
+    the option turned off for a later job, the stock processor again."""
     pytest.importorskip("diffusers")
     try:
         import primus_turbo.pytorch.ops as ops
@@ -359,9 +360,19 @@ def test_fused_qk_norm_rope_matches_the_stock_processor(monkeypatch):
         out.backward(torch.randn_like(out))
         return out.detach(), x.grad, {n: p.grad for n, p in attn.named_parameters() if p.grad is not None}
 
+    calls = []
+    op = ops.qk_rmsnorm_rope_across_heads
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return op(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "qk_rmsnorm_rope_across_heads", counted)
+    set_option("primus_wan.fused_qk_norm_rope", True)
     out_ref, dx_ref, grads_ref = run()
     assert fused_qk_norm_rope.install() is True
     out_new, dx_new, grads_new = run()
+    assert calls
     tol = dict(rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(out_new, out_ref, **tol)
     torch.testing.assert_close(dx_new, dx_ref, **tol)
@@ -369,3 +380,9 @@ def test_fused_qk_norm_rope_matches_the_stock_processor(monkeypatch):
     for name, ref in grads_ref.items():
         denom = ref.float().norm().clamp_min(1e-6)
         assert (grads_new[name].float() - ref.float()).norm() / denom < 3e-2, name
+
+    set_option("primus_wan.fused_qk_norm_rope", False)
+    calls.clear()
+    out_off, _, _ = run()
+    assert not calls
+    assert torch.equal(out_off, out_ref)

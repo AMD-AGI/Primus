@@ -193,6 +193,14 @@ class TestKeepFfnDownFused:
         assert called == [] and keeping == []
         assert "primus_wan.ac_keep_ffn_down_fused ignored: activation checkpointing is off" in caplog.text
 
+    def test_a_later_model_does_not_inherit_the_decision(self, automodel, keeping, monkeypatch):
+        """The decision is made per model: after a model that uses the op, one with AC off runs the stock path."""
+        from primus.backends.automodel.models.wan import ffn_down_fused
+
+        monkeypatch.setattr(ffn_down_fused, "_state", {"in_use": True, "op": object()})
+        automodel.sidecar._apply(_model(), activation_checkpointing=False)
+        assert ffn_down_fused.in_use() is False
+
     def test_not_asked_under_tensor_parallelism(self, automodel, keeping, monkeypatch):
         called, _ = self._ensure(monkeypatch, True)
         automodel.sidecar._apply(_model(), device_mesh=FakeDeviceMesh(2), activation_checkpointing=True)

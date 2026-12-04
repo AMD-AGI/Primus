@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 _LOG_PREFIX = "[PrimusWan-FfnDownFused]"
 _TURBO_TAG = "PrimusWan-FfnDownFused"
 _MARKER = "_primus_ffn_down_fused"
+MARKER = _MARKER
 # set by fused_adaln_ln_bwd on its forward: that forward calls the op itself whenever in_use() is True
 PROVIDED_MARKER = "_primus_ffn_down_fused_in_forward"
 # the forward a replacement stands in for, so the other replacement can check it against the pinned digest
@@ -137,6 +138,12 @@ def matches_stock(fn, log_prefix: str) -> bool:
     return False
 
 
+def reset() -> None:
+    """Forget the decision: called by the Wan parallelizer for each model, before it decides again, so a model whose
+    configuration ignores or disables the option does not inherit an earlier model's fused path."""
+    _state["in_use"] = False
+
+
 def ensure() -> bool:
     """Decide to use the op and make the block forward call it; True when it does (what the checkpoint keep list needs).
 
@@ -163,6 +170,17 @@ def ensure() -> bool:
 def _install(block_cls, original_forward) -> bool:
     if not matches_stock(original_forward, _LOG_PREFIX):
         return False
+    block_cls.forward = make_forward(original_forward)
+    logger.info(
+        "%s WanTransformerBlock FFN down-projection + gated residual run as primus_turbo::ffn_down_gated_residual",
+        _LOG_PREFIX,
+    )
+    return True
+
+
+def make_forward(original_forward):
+    """The block forward that calls the op while ``in_use()`` and the call is eligible, and ``original_forward``
+    otherwise (also the fallback of the fused_adaln_ln_bwd forward when that option is off for a call)."""
 
     def forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
         if not (_state["in_use"] and _eligible(self, hidden_states, temb)):
@@ -190,9 +208,4 @@ def _install(block_cls, original_forward) -> bool:
 
     setattr(forward, _MARKER, True)
     setattr(forward, STOCK_FORWARD_ATTR, original_forward)
-    block_cls.forward = forward
-    logger.info(
-        "%s WanTransformerBlock FFN down-projection + gated residual run as primus_turbo::ffn_down_gated_residual",
-        _LOG_PREFIX,
-    )
-    return True
+    return forward

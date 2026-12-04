@@ -124,7 +124,8 @@ def install() -> bool:
     kept_forward = kept_linear._kept_forward
 
     def forward(self, hidden_states):
-        if not _eligible(self, hidden_states, kept_forward):
+        # the option is read per call, so a later job in the same process that turns it off gets the stock forward
+        if not (is_enabled() and _eligible(self, hidden_states, kept_forward)):
             return original(self, hidden_states)
         proj = self.proj
         bias = proj.bias.detach()

@@ -93,13 +93,18 @@ def install() -> bool:
     stock = getattr(current, ffn_down_fused.STOCK_FORWARD_ATTR, current)
     if not ffn_down_fused.matches_stock(stock, _LOG_PREFIX):
         return False
-    fallback = current
+    # the forward for calls this one does not take (ineligible, or the option off for a later job): the
+    # ffn_down_fused forward, which runs the stock forward unless that option is in use for the model
+    fallback = (
+        current if getattr(current, ffn_down_fused.MARKER, False) else ffn_down_fused.make_forward(current)
+    )
     adaln_modulate_bsh = ops.adaln_modulate_bsh
     adaln_modulate_bsh_alias = ops.adaln_modulate_bsh_alias
     ln_gated_residual_bsh = ops.ln_gated_residual_bsh
 
     def forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
-        if not _eligible(self, hidden_states, temb):
+        # the option is read per call, so a later job in the same process that turns it off gets the replaced forward
+        if not (is_enabled() and _eligible(self, hidden_states, temb)):
             return fallback(self, hidden_states, encoder_hidden_states, temb, rotary_emb)
         eps = self.norm1.eps
         shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (

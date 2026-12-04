@@ -77,6 +77,8 @@ def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
         and norm_k_weight is not None
         and norm_q_weight.numel() == _CHANNELS
         and norm_k_weight.numel() == _CHANNELS
+        and not ffn_down_fused.is_dtensor(norm_q_weight)  # not under tensor parallelism
+        and not ffn_down_fused.is_dtensor(norm_k_weight)
         and norm_q.eps is not None
         and norm_q.eps == norm_k.eps
         # the fused op reads the norms' weights and never calls the modules
@@ -108,7 +110,8 @@ def install() -> bool:
     qk_rmsnorm_rope_across_heads = ops.qk_rmsnorm_rope_across_heads
 
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, rotary_emb=None):
-        if not _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb):
+        # the option is read per call, so a later job in the same process that turns it off gets the stock processor
+        if not (is_enabled() and _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb)):
             return original_call(self, attn, hidden_states, encoder_hidden_states, attention_mask, rotary_emb)
         batch, seq, _ = hidden_states.shape
         qkv = attn.to_qkv(hidden_states).reshape(batch * seq, 3 * _CHANNELS)

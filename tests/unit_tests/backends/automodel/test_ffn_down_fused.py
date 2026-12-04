@@ -176,7 +176,9 @@ class _Blocks(torch.nn.Module):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("with_adaln", [False, True], ids=["ffn_down_fused", "with_fused_adaln_ln_bwd"])
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_the_kept_op_does_not_run_again_in_the_recompute(restore_forward, monkeypatch, with_adaln, compiled):
+def test_the_kept_op_does_not_run_again_in_the_recompute(
+    restore_forward, monkeypatch, set_option, with_adaln, compiled
+):
     """The option's contract: under full activation checkpointing with the keep policy, the fused op runs once per
     block (forward only, its output kept) instead of twice, with the gradients of an unwrapped model; with the block
     compiled inside its checkpoint wrapper and composed with the fused adaLN forward too."""
@@ -196,6 +198,7 @@ def test_the_kept_op_does_not_run_again_in_the_recompute(restore_forward, monkey
 
     monkeypatch.setattr(impl, "_forward_impl", counted)
     if with_adaln:
+        set_option("primus_wan.fused_adaln_ln_bwd", True)
         assert fused_adaln_ln_bwd.install() is True
     assert ffn_down_fused.ensure() is True
 

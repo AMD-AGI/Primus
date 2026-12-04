@@ -57,6 +57,12 @@ def _install(utils):
 
 
 @pytest.fixture(autouse=True)
+def _enabled(set_option):
+    """The fold reads the setting at every clip, as the patch's condition does at install."""
+    set_option("primus_train.clip_in_adam", True)
+
+
+@pytest.fixture(autouse=True)
 def _uninstall():
     clip_in_adam.uninstall()
     yield
@@ -330,7 +336,8 @@ class TestPatchCondition:
 
         return importlib.import_module("primus.backends.automodel.patches.clip_in_adam_patches")._enabled
 
-    def test_off_by_default(self):
+    def test_off_by_default(self, set_option):
+        set_option("primus_train.clip_in_adam", None)  # the module's autouse fixture turns it on
         assert self._enabled()(None) is False
 
     def test_on_for_any_model(self, set_option):
@@ -520,3 +527,60 @@ def _check_the_real_recipe(monkeypatch):
     assert wrapped is not rewritten and wrapped.__wrapped__ is rewritten
     clip_in_adam.uninstall()
     assert recipe_cls.run_train_validation_loop is rewritten
+
+
+@needs_fused
+@pytest.mark.parametrize("setting", ["clip_in_adam_off", "fast_grad_clip_on"])
+def test_a_later_job_that_turns_the_fold_off_gets_the_usual_clip(setting, set_option):
+    """The wrapper an earlier job installed stays; the settings are read at every clip."""
+    params = _params()
+    opt = _fused_adamw(params)[0]
+    utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
+    assert _install(utils)
+    if setting == "clip_in_adam_off":
+        set_option("primus_train.clip_in_adam", False)
+    else:
+        set_option("primus_train.fast_grad_clip", True)
+    with clip_in_adam.steps_after_clip(lambda: [opt]):
+        _set_grads(params, 0, 10.0)
+        raw = [p.grad.clone() for p in params]
+        total = utils._clip_grad_norm_impl(params, 1.0)
+        assert clip_in_adam._state["pending"] is None
+        coef = torch.clamp(1.0 / (total + 1e-6), max=1.0)
+        for p, r in zip(params, raw):
+            torch.testing.assert_close(p.grad, r * coef)
+
+
+@needs_fused
+def test_a_step_replaced_on_the_instance_is_not_folded_unless_it_wraps_adamws():
+    params = _params()
+    opt = _fused_adamw(params)[0]
+    assert clip_in_adam._foldable(opt)
+    opt.step = lambda closure=None: None  # updates nothing through AdamW's hooked step
+    assert not clip_in_adam._foldable(opt)
+
+    opt = _fused_adamw(_params())[0]
+    torch.optim.lr_scheduler.LambdaLR(opt, lambda step: 1.0)  # torch's schedulers wrap the instance's step
+    assert clip_in_adam._foldable(opt)
+
+
+@needs_fused
+def test_uninstall_after_a_failed_folded_step_clears_its_scale():
+    params = _params()
+    opt = _fused_adamw(params)[0]
+
+    def fail(optimizer, args, kwargs):
+        raise RuntimeError("transient")
+
+    handle = opt.register_step_pre_hook(fail)
+    utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
+    assert _install(utils)
+    with clip_in_adam.steps_after_clip(lambda: [opt]):
+        _set_grads(params, 0, 10.0)
+        utils._clip_grad_norm_impl(params, 1.0)
+        with pytest.raises(RuntimeError):
+            opt.step()
+    assert opt.grad_scale is not None
+    clip_in_adam.uninstall()
+    assert getattr(opt, "grad_scale", None) is None
+    handle.remove()

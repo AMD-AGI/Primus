@@ -56,6 +56,11 @@ def test_gradients_match_stock_and_bias_counted_once(dtype):
     torch.testing.assert_close(b.grad, ref_b.grad, **tol)
 
 
+@pytest.fixture(autouse=True)
+def _enabled(set_option):
+    set_option("primus_wan.fused_gelu_bwd_bias", True)
+
+
 @pytest.fixture
 def installed(monkeypatch):
     """``install()`` against a stand-in Primus-Turbo with the op; GELU.forward restored afterwards."""

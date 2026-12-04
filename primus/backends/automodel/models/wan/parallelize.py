@@ -121,6 +121,10 @@ def _forwarding_reshard(base, value):
 def _build(base):
     class PrimusWanParallelizer(base):
         def _apply(self, model, *args, **kwargs):
+            from primus.backends.automodel.models.wan import ffn_down_fused
+
+            # decided again for this model below (only under full AC with the keeps); never inherited from an earlier one
+            ffn_down_fused.reset()
             value = ac.normalize(kwargs.get("activation_checkpointing", False))
             helpers = ac.upstream_helpers()
             if helpers.is_selective_activation_checkpointing(value):
@@ -161,8 +165,6 @@ def _build(base):
                         kept_linear.install(model, ffn_up=ffn_up, qkv=qkv, log_prefix=_LOG_PREFIX)
                         extra_ops = kept_linear.KEPT_LINEAR_OPS
                     if options.flag("primus_wan.ac_keep_ffn_down_fused"):
-                        from primus.backends.automodel.models.wan import ffn_down_fused
-
                         if ffn_down_fused.ensure():
                             extra_ops = tuple(extra_ops) + ffn_down_fused.KEPT_OPS
                         else:
