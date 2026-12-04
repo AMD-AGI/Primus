@@ -43,28 +43,19 @@ LAUNCH = """cd /ci/src && test ! -e /ci/{n}.log && SAFE_ENV=/ci/env setsid nohup
   bash /ci/{n}.sh > /ci/{n}.log 2>&1; echo $? > /ci/{n}.exit' > /dev/null 2>&1 < /dev/null &"""
 POLL = """tail -c +{start} /ci/{n}.log 2> /dev/null; if [ ! -d /ci/src ]; then echo restarted >&2;
   elif [ -s /ci/{n}.exit ]; then echo exit=$(cat /ci/{n}.exit) >&2; fi"""
-# Run as the first step, after the lines setting url, sha and ref. When the SHA cannot be fetched, the
-# ref must still point at it. Each command gets three tries.
+# Run as the first step, after the lines setting url and sha. Each command gets three tries.
 CHECKOUT = """set -u
 retry() {
   for try in 1 2 3; do
-    began=$SECONDS
     "$@" && return
-    rc=$?
-    echo "::warning::Try $try of 3 exited with $rc after $((SECONDS - began)) s: $*"
+    echo "::warning::Try $try of 3 exited with $?: $*"
     [ "$try" = 3 ] || sleep 15
   done
   return 1
 }
-fetch() {
-  git fetch -q --depth 1 --no-tags "$url" "$sha" ||
-    { echo "Could not fetch $sha; fetching $ref"; git fetch -q --depth 1 --no-tags "$url" "$ref"; }
-}
-git init -q && retry fetch || exit
-got=$(git rev-parse FETCH_HEAD)
-[ "$got" = "$sha" ] || { echo "::error::$ref is now $got, not $sha"; exit 1; }
-git checkout -q --detach "$sha" && retry git submodule update -q --init --recursive --depth 1 --jobs 8 || exit
-echo "📦 Checked out $sha with its submodules in $SECONDS s: $(du -sh . | cut -f1)"
+git init -q && retry git fetch -q --depth 1 --no-tags "$url" "$sha" && git checkout -q --detach "$sha" &&
+  retry git submodule update -q --init --recursive --depth 1 --jobs 8 || exit
+echo "📦 Checked out $sha with its submodules"
 """
 
 
@@ -322,7 +313,6 @@ def start():
     where = {
         "url": f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ['GITHUB_REPOSITORY']}",
         "sha": os.environ["GITHUB_SHA"],
-        "ref": os.environ["GITHUB_REF"],
     }
     script = "".join(f"{name}={shlex.quote(value)}\n" for name, value in where.items()) + CHECKOUT
     if run_step(workload, pod, script.encode()):
