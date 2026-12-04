@@ -2,7 +2,7 @@
 # linears, on SYNTHETIC data, AutoModel backend, 8x MI355X.
 #
 # The no-dataset sibling of flux_1_schnell-sq256-fp8.yaml: same model, same
-# batch, same precision, with the encoded cache replaced by the synthetic
+# precision, with the encoded cache replaced by the synthetic
 # dataloader. Intended for nightly CI on a runner with nothing staged, and for
 # bring-up where the data path is not the thing under test.
 #
@@ -20,18 +20,18 @@
 #     this a THROUGHPUT config only: never use it for a convergence or
 #     golden-loss run, which needs share_text_features: false or a real cache.
 #
-# Because of share_text_features and the random latents, throughput here is not
-# directly comparable with the numbers measured on the cache recipe. Compare
-# this file against itself across commits, not against its sibling.
+# TEXT LENGTH: data.dataloader.text_seq_len is 256, FLUX.1-schnell's T5 limit and
+# what the encoded cache holds. The module's default, 512, is FLUX.1-dev's: left
+# at that, every sample would carry 1.5x the tokens of the cache recipe's, cost
+# proportionally more memory and time, and a batch as large as the cache
+# recipe's would not fit. With the text length matched, this recipe tracks the
+# cache recipe's step time and memory at the same batch. It is still a
+# throughput config only (see share_text_features above).
 #
-# BATCH: 32, not the cache recipe's 64, and this is a measured limit rather
-# than a preference. The larger batch does not fit on 8x MI355X and
-# fails in step 0: with activation checkpointing off the peak is dominated by
-# activations, so putting the linear GEMMs in FP8 does not buy enough to fit.
-# Kept at 32 to match flux_1_schnell-sq256-bf16-synthetic.yaml, so the two
-# remain a clean BF16/FP8 pair.
-# global_batch_size is 256 = 32 x dp8, so there is still no gradient
-# accumulation, matching the cache recipe's structure.
+# BATCH: this file is the half-batch variant, 32 per GPU and 256 globally.
+# flux_1_schnell-sq256-fp8-synthetic-bs64.yaml is the same recipe at the
+# cache recipe's batch, 64 per GPU and 512 globally. Either way the global batch
+# is the local batch x dp8, so there is no gradient accumulation.
 #
 # Activation checkpointing off, per-block torch.compile on FSDP2, and:
 #   - FP8: Primus-Turbo's tensorwise Float8Linear swap (primus_turbo.fp8_linear);
@@ -74,13 +74,20 @@ modules:
       # the parameters as it gathers them, so AdamW keeps fp32 master weights.
       step_scheduler:
         max_steps: 25
-        local_batch_size: 32     # see BATCH in the header; 64 does not fit
+        local_batch_size: 32     # see BATCH in the header
         global_batch_size: 256   # 32 x dp8, no gradient accumulation
       data:
         dataloader:
           # res/8, so 32 is 256x256. The module default (128) is 1024x1024.
           latent_h: 32
           latent_w: 32
+          # The schnell T5 limit; the module default (512) is FLUX.1-dev's. See
+          # TEXT LENGTH in the header.
+          text_seq_len: 256
+          # More samples than the run draws, so no epoch boundary falls inside it:
+          # each boundary restarts the DataLoader workers and slows that step.
+          # The module's default (2048) is exhausted within a few steps.
+          num_samples: 16384
           # Already the module's default; set here too so the recipe keeps one
           # shape for torch.compile even if that default changes. A short last
           # batch would recompile.
