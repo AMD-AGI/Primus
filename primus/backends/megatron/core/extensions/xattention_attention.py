@@ -1,0 +1,459 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+"""Attention on xAttention's kernels, for ``PrimusTurboAttention``.
+
+``XAttentionOp`` is one attention layer's call into xAttention. It takes and returns
+Megatron's SBHD tensors as they are (the kernels read and write that layout; ``layout="bshd"``
+is for callers that hold batch-first tensors, diffusers for one), and runs in one of two
+precisions:
+
+``bf16``
+    The model's q/k/v go to ``mha_fwd`` / ``mha_bwd`` unchanged.
+
+``fp8``
+    Per-tensor FP8 (E4M3) inside a 16-bit model. Each call casts q, k and v to FP8 with a
+    scale taken from their own maximum (Primus-Turbo's tensorwise cast); the forward kernel
+    writes the 16-bit output directly. The backward quantizes the output and its gradient
+    the same way and gets 16-bit dq/dk/dv back. The kernel's own
+    intermediate, dS, needs a scale before its values are known; it follows the maximum the
+    previous backward of this layer reported, with ``ds_headroom`` to spare. A dS above the
+    FP8 range turns gradients into NaN, hence ``ds_guard``:
+
+    * ``sync``: read the reported maximum after every backward and redo that backward with
+      a fitting scale if it did not fit. One host/device synchronization per call.
+    * ``async``: no read in the backward. An overflow is recorded on the device and raised
+      at the next ``raise_on_ds_overflow()`` (the first attention layer calls it once per
+      training step), by which time the gradients have been used.
+
+Learned sinks (GPT-OSS): the kernels have no sink input, and none is needed. A sink adds one
+logit ``sink[h]`` to every softmax row of head ``h``, so with ``lse`` the kernel's log-sum-exp
+of a row and ``p = sigmoid(lse - sink[h])`` the share of the row's weight that is not on the
+sink, the attention output is ``p * out``. The backward of that is the kernel's own backward
+called with ``p * dout`` as the output gradient and the scaled output as ``out`` (it reads
+``out`` only for the row sums ``sum(dout * out)``), plus
+``dsink[h] = -sum over rows of (dout . out_scaled) * (1 - p)``.
+
+Nothing here imports Megatron: the module also serves standalone benchmarks and tests.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+import time
+from collections import defaultdict
+from typing import Optional, Tuple
+
+import torch
+
+__all__ = [
+    "XAttentionOp",
+    "load_xattention",
+    "raise_on_ds_overflow",
+    "profile_report",
+    "profile_reset",
+]
+
+FP8_MAX = 448.0  # largest finite E4M3 value
+PRECISIONS = ("bf16", "fp8")
+DS_GUARDS = ("sync", "async")
+LAYOUTS = ("sbhd", "bshd")
+
+_xa = None
+
+
+def load_xattention():
+    """The ``xattention`` Python module.
+
+    ``XATTENTION_ROOT`` names an xAttention checkout built with ``-DBUILD_PYTHON_API=ON``;
+    its scratch and kernel-cache directories default to that build tree, as in the checkout's
+    ``setup_env.sh``. Without the variable, ``xattention`` has to be importable already.
+    """
+    global _xa
+    if _xa is not None:
+        return _xa
+    root = os.environ.get("XATTENTION_ROOT")
+    if root:
+        root = os.path.abspath(root)
+        for var, sub in (("XATT_TMP_DIR", "tmp"), ("XATT_KERNEL_DIR", "kernels")):
+            os.environ.setdefault(var, os.path.join(root, "build", sub))
+            os.makedirs(os.environ[var], exist_ok=True)
+        path = os.path.join(root, "python")
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    try:
+        import xattention
+    except ImportError as e:
+        raise ImportError(
+            "use_xattention needs the xattention Python module: set XATTENTION_ROOT to an "
+            "xAttention checkout built with -DBUILD_PYTHON_API=ON, or put its python/ "
+            f"directory on PYTHONPATH ({e})"
+        ) from e
+    _xa = xattention
+    return _xa
+
+
+# --------------------------------------------------------------------------------------
+# Buffers the kernels write start on a page boundary. At Llama-3.1-8B's shape xAttention's
+# bf16 forward returned garbage for part of one batch entry about once in 4000 calls when
+# `out` or `lse` started off a 4 KiB boundary, and not once in 44000 calls when they started
+# on one; where the inputs start made no difference. torch's allocator hands out
+# 512-byte-aligned blocks, so a plain torch.empty() is not enough.
+#
+# This does not make the op reliable yet: the bf16 backward still returns garbage about
+# once in 1500 calls with every buffer page-aligned (an open xAttention issue).
+# --------------------------------------------------------------------------------------
+_PAGE = 4096
+
+
+def _page_aligned_empty(shape, dtype, device) -> torch.Tensor:
+    """An uninitialized tensor whose first byte is on a 4 KiB boundary (a view into a slightly larger block)."""
+    nbytes = math.prod(shape) * dtype.itemsize
+    block = torch.empty(nbytes + _PAGE, device=device, dtype=torch.uint8)
+    start = -block.data_ptr() % _PAGE
+    return block[start : start + nbytes].view(dtype).view(shape)
+
+
+# Scratch shared by every layer: calls are ordered on the stream and a call's scratch is
+# dead when its kernels finish.
+_workspaces: dict = {}
+
+
+def _workspace(kind: str, nbytes: int, device) -> Optional[torch.Tensor]:
+    if nbytes <= 0:
+        return None
+    key = (kind, str(device))
+    buf = _workspaces.get(key)
+    if buf is None or buf.numel() < nbytes:
+        _workspaces[key] = buf = _page_aligned_empty((nbytes,), torch.uint8, device)
+    return buf
+
+
+# --------------------------------------------------------------------------------------
+# Optional per-stage timing (PRIMUS_XATTENTION_PROFILE=1). Every stage is synchronized, so
+# a profiled run is slower than a normal one; use it for the breakdown, not for the total.
+# --------------------------------------------------------------------------------------
+_PROFILE = os.environ.get("PRIMUS_XATTENTION_PROFILE", "0").lower() in ("1", "true", "yes")
+_prof_ms: dict = defaultdict(float)
+_prof_n: dict = defaultdict(int)
+
+
+class _stage:
+    __slots__ = ("name", "t0")
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def __enter__(self):
+        if _PROFILE:
+            torch.cuda.synchronize()
+            self.t0 = time.perf_counter()
+
+    def __exit__(self, *exc):
+        if _PROFILE:
+            torch.cuda.synchronize()
+            _prof_ms[self.name] += (time.perf_counter() - self.t0) * 1e3
+            _prof_n[self.name] += 1
+
+
+# --------------------------------------------------------------------------------------
+# Optional finiteness checks (PRIMUS_XATTENTION_DEBUG=1): every call's inputs and outputs are
+# checked (one synchronization per check); the first bad call is saved to
+# PRIMUS_XATTENTION_DEBUG_DIR for a standalone replay and raises.
+# --------------------------------------------------------------------------------------
+_DEBUG = os.environ.get("PRIMUS_XATTENTION_DEBUG", "0").lower() in ("1", "true", "yes")
+
+def _debug_check(op, stage, inputs: dict, outputs: dict, meta: dict):
+    def bad(t):
+        return t.dtype.is_floating_point and not bool(torch.isfinite(t.float() if t.dtype == torch.float8_e4m3fn else t).all())
+
+    bad_in = [n for n, t in inputs.items() if t is not None and bad(t)]
+    bad_out = [n for n, t in outputs.items() if t is not None and bad(t)]
+    if not (bad_in or bad_out):
+        return
+    path = os.path.join(os.environ.get("PRIMUS_XATTENTION_DEBUG_DIR", "."), f"xattention_bad_{stage}.pt")
+    torch.save(
+        {"name": op.name, "stage": stage, "precision": op.precision, "meta": meta, "bad_inputs": bad_in,
+         "bad_outputs": bad_out,
+         "inputs": {n: t.detach().cpu() for n, t in inputs.items() if t is not None},
+         "outputs": {n: t.detach().cpu() for n, t in outputs.items() if t is not None}},
+        path,
+    )
+    raise RuntimeError(
+        f"xAttention debug: {op.name} {stage} ({op.precision}): non-finite inputs {bad_in}, outputs {bad_out}; "
+        f"meta {meta}; saved to {path}"
+    )
+
+
+def profile_reset():
+    _prof_ms.clear()
+    _prof_n.clear()
+
+
+def profile_report() -> dict:
+    """``{stage: (calls, total ms, ms per call)}`` since the last ``profile_reset()``."""
+    return {k: (_prof_n[k], _prof_ms[k], _prof_ms[k] / max(_prof_n[k], 1)) for k in sorted(_prof_ms)}
+
+
+# --------------------------------------------------------------------------------------
+# dS overflow bookkeeping for ds_guard="async"
+# --------------------------------------------------------------------------------------
+_async_ops: list = []
+
+
+def raise_on_ds_overflow():
+    """Raise if a backward of an ``async``-guarded layer ran with a dS scale that did not fit.
+
+    One device read for all layers; call it once per training step.
+    """
+    ops = [op for op in _async_ops if op._ds_overflow is not None]
+    if not ops:
+        return
+    hit = torch.stack([op._ds_overflow for op in ops]).tolist()
+    for op in ops:
+        op._ds_overflow = None
+    if any(hit):
+        layers = [op.name for op, h in zip(ops, hit) if h]
+        raise RuntimeError(
+            f"xAttention fp8 backward: dS exceeded the FP8 range in {layers}; the gradients of that step are "
+            "NaN. Use xattention_fp8_ds_guard: sync or a larger xattention_fp8_ds_headroom."
+        )
+
+
+def _quantize_fp8(x: torch.Tensor, scale: Optional[torch.Tensor] = None):
+    """``(x as E4M3, 1 / scale)`` with one per-tensor scale: ``448 / amax(x)`` unless given.
+
+    Primus-Turbo's tensorwise cast: it scales in fp32 and saturates, in one kernel (two passes
+    over ``x`` when it has to measure the maximum, one with a given scale). Writing this as
+    ``(x * scale).to(fp8)`` in torch costs about three times as much with a device-side scale.
+    """
+    from primus_turbo.pytorch.core.low_precision import ScalingGranularity
+    from primus_turbo.pytorch.ops.quantization import quantize_fp8
+
+    return quantize_fp8(x, torch.float8_e4m3fn, ScalingGranularity.TENSORWISE, scale=scale)
+
+
+class XAttentionOp:
+    """One attention layer on xAttention. Call it with q/k/v in ``layout``; returns the output in the same layout."""
+
+    def __init__(
+        self,
+        precision: str = "bf16",
+        ds_guard: str = "sync",
+        ds_headroom: float = 8.0,
+        name: str = "attention",
+        layout: str = "sbhd",
+    ):
+        if layout not in LAYOUTS:
+            raise ValueError(f"xattention layout must be one of {LAYOUTS}, got {layout!r}")
+        if precision not in PRECISIONS:
+            raise ValueError(f"xattention precision must be one of {PRECISIONS}, got {precision!r}")
+        if ds_guard not in DS_GUARDS:
+            raise ValueError(f"xattention fp8 ds guard must be one of {DS_GUARDS}, got {ds_guard!r}")
+        if not ds_headroom >= 1.0:
+            raise ValueError(f"xattention fp8 ds headroom must be >= 1, got {ds_headroom}")
+        self.precision = precision
+        self.ds_guard = ds_guard
+        self.ds_headroom = float(ds_headroom)
+        self.name = name
+        self.xa = load_xattention()
+        self.sbhd = layout == "sbhd"
+        self.layout = self.xa.MHADataLayout.SBHD if self.sbhd else self.xa.MHADataLayout.BSHD
+        # fp8 state, created on first use (device known then)
+        self._scale_ds: Optional[torch.Tensor] = None  # 0-dim fp32, on device
+        self._ds_overflow: Optional[torch.Tensor] = None  # 0-dim bool, on device (async guard)
+        self._amax_bufs = None
+        self._consts = None
+        self.ds_reruns = 0
+        if precision == "fp8" and ds_guard == "async":
+            _async_ops.append(self)
+
+    # ------------------------------------------------------------------ call
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        softmax_scale: Optional[float] = None,
+        causal: bool = True,
+        window_size: Tuple[int, int] = (-1, -1),
+        deterministic: bool = False,
+        sink: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """``sink``: learned sink logits, one per query head (fp32, shape ``(heads,)``), or None."""
+        if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
+            raise ValueError("xAttention expects 4-dimensional q/k/v (SBHD or BSHD)")
+        if q.dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(f"xAttention attention needs bf16 or fp16 q/k/v, got {q.dtype}")
+        if sink is not None and sink.shape != (q.shape[2],):
+            raise ValueError(f"sink must have one value per query head ({q.shape[2]}), got shape {tuple(sink.shape)}")
+        if softmax_scale is None:
+            softmax_scale = q.shape[-1] ** -0.5
+        return _XAttentionFunction.apply(
+            q, k, v, sink, self, float(softmax_scale), bool(causal), int(window_size[0]), int(window_size[1]),
+            bool(deterministic),
+        )
+
+    def _seq_batch(self, q):
+        """(sequence length, batch size) of a q/k/v tensor in this op's layout."""
+        return (q.shape[0], q.shape[1]) if self.sbhd else (q.shape[1], q.shape[0])
+
+    # ------------------------------------------------------------------ fp8 conversions
+    def _quantize_inputs(self, q, k, v):
+        """FP8 q/k/v and the forward's scales
+        ``[descale_q, descale_k, descale_v, scale_s, descale_s, scale_o]`` (the output is 16-bit and unscaled)."""
+        q8, inv_q = _quantize_fp8(q)
+        k8, inv_k = _quantize_fp8(k)
+        v8, inv_v = _quantize_fp8(v)
+        c = self._consts
+        return q8, k8, v8, torch.stack((inv_q.reshape(()), inv_k.reshape(()), inv_v.reshape(()), c[0], c[1], c[2]))
+
+    def _quantize_grad(self, out, dout, fwd_scales):
+        """FP8 out and dout, and the backward's first seven scales
+        ``[descale_q, descale_k, descale_v, descale_o, descale_do, scale_s, descale_s]`` as 0-dim tensors."""
+        inv_q, inv_k, inv_v = fwd_scales[0], fwd_scales[1], fwd_scales[2]
+        # out is a convex combination of rows of v, so v's scale fits it: no pass for its maximum
+        out8, inv_o = _quantize_fp8(out, inv_v.reciprocal().reshape(1))
+        dout8, inv_do = _quantize_fp8(dout)
+        c = self._consts
+        return out8, dout8, (inv_q, inv_k, inv_v, inv_o.reshape(()), inv_do.reshape(()), c[0], c[1])
+
+    # ------------------------------------------------------------------ forward
+    def _forward(self, q, k, v, softmax_scale, causal, wl, wr):
+        xa, L = self.xa, self.layout
+        (S, B), HQ = self._seq_batch(q), q.shape[2]
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        out = _page_aligned_empty(q.shape, q.dtype, q.device)
+        lse = _page_aligned_empty((B, HQ, S), torch.float32, q.device)
+        ws = _workspace("fwd", xa.get_mha_fwd_workspace_size(B, HQ, S), q.device)
+        if self.precision == "bf16":
+            with _stage("fwd.kernel"):
+                xa.mha_fwd(q, k, v, out, lse, softmax_scale, causal, False, L, L, wl, wr, workspace=ws)
+            if _DEBUG:
+                _debug_check(self, "fwd", dict(q=q, k=k, v=v), dict(out=out, lse=lse),
+                             dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr))
+            return out, lse, (q, k, v, None)
+
+        if self._consts is None:
+            # built once: a host-to-device copy synchronizes the stream
+            # six one-element maxima the kernels write: a page each
+            pages = _page_aligned_empty((6, _PAGE // 4), torch.float32, q.device).zero_()
+            self._amax_bufs = [pages[i, :1] for i in range(6)]
+            self._consts = torch.tensor([FP8_MAX, 1.0 / FP8_MAX, 1.0], device=q.device, dtype=torch.float32).unbind()
+        with _stage("fwd.quantize"):
+            q8, k8, v8, fwd_scales = self._quantize_inputs(q, k, v)
+        am = self._amax_bufs
+        with _stage("fwd.kernel"):
+            xa.mha_fwd_quant(q8, k8, v8, fwd_scales, out, lse, am[0], am[1], softmax_scale, causal, False, L, L,
+                             wl, wr, workspace=ws)
+        if _DEBUG:
+            _debug_check(self, "fwd", dict(q=q, k=k, v=v, q8=q8, k8=k8, v8=v8, fwd_scales=fwd_scales),
+                         dict(out=out, lse=lse, amax_s=am[0], amax_o=am[1]),
+                         dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr))
+        return out, lse, (q8, k8, v8, fwd_scales)
+
+    # ------------------------------------------------------------------ backward
+    def _backward(self, dout, saved, out, lse, softmax_scale, causal, wl, wr, deterministic):
+        xa, L = self.xa, self.layout
+        q, k, v, fwd_scales = saved
+        (S, B), HQ, D = self._seq_batch(q), q.shape[2], q.shape[3]
+        (SK, _), HKV = self._seq_batch(k), k.shape[2]
+        dout = dout.contiguous()
+        dq = _page_aligned_empty(q.shape, out.dtype, q.device)
+        dk = _page_aligned_empty(k.shape, out.dtype, q.device)
+        dv = _page_aligned_empty(v.shape, out.dtype, q.device)
+        ws = _workspace("bwd", xa.get_mha_bwd_workspace_size(B, HQ, HKV, S, SK, D), q.device)
+        if self.precision == "bf16":
+            with _stage("bwd.kernel"):
+                xa.mha_bwd(dout, q, k, v, out, lse, dq, dk, dv, None, 0.0, softmax_scale, causal, wl, wr, 0.0,
+                           deterministic, L, L, workspace=ws)
+            if _DEBUG:
+                _debug_check(self, "bwd", dict(dout=dout, q=q, k=k, v=v, out=out, lse=lse), dict(dq=dq, dk=dk, dv=dv),
+                             dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr))
+            return dq, dk, dv
+
+        am, one = self._amax_bufs, self._consts[2]
+        amax_ds = am[5][0]  # written by every backward launch, whatever scale it ran with
+        with _stage("bwd.quantize"):
+            out8, dout8, head = self._quantize_grad(out, dout, fwd_scales)
+
+        def launch(scale_ds):
+            # head + [scale_ds, descale_ds, scale_dq, scale_dk, scale_dv]; dq/dk/dv are 16-bit and unscaled
+            bwd_scales = torch.stack((*head, scale_ds, scale_ds.reciprocal(), one, one, one))
+            xa.mha_bwd_quant(dout8, q, k, v, out8, lse, bwd_scales, dq, dk, dv, am[2], am[3], am[4], am[5], None,
+                             0.0, softmax_scale, causal, wl, wr, 0.0, deterministic, L, L, workspace=ws)
+
+        def fitted():
+            return (FP8_MAX / self.ds_headroom) / amax_ds.clamp_min(1e-30)
+
+        with _stage("bwd.kernel"):
+            if self._scale_ds is None:
+                # first backward of this layer: one pass only to learn amax_ds
+                launch(one)
+                self._scale_ds = fitted()
+            used = self._scale_ds
+            launch(used)
+        with _stage("bwd.ds_scale"):
+            overflow = amax_ds * used > FP8_MAX
+            if self.ds_guard == "sync":
+                if bool(overflow.item()):
+                    self.ds_reruns += 1
+                    used = fitted()
+                    launch(used)
+            else:
+                self._ds_overflow = overflow if self._ds_overflow is None else self._ds_overflow | overflow
+            # a zero gradient reports amax_ds = 0: keep the scale then
+            self._scale_ds = torch.where(amax_ds > 0, fitted(), used)
+        if _DEBUG:
+            _debug_check(self, "bwd", dict(dout=dout, q8=q, k8=k, v8=v, out=out, lse=lse, out8=out8, dout8=dout8,
+                                           head=torch.stack(head), scale_ds_used=used.reshape(1)),
+                         dict(dq=dq, dk=dk, dv=dv, amax_ds=am[5], amax_dq=am[2], amax_dk=am[3], amax_dv=am[4]),
+                         dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr, ds_reruns=self.ds_reruns))
+        return dq, dk, dv
+
+
+def _not_on_sink(lse: torch.Tensor, sink: torch.Tensor, sbhd: bool) -> torch.Tensor:
+    """Share of each softmax row's weight that is not on the sink, fp32, shaped to multiply q-shaped tensors:
+    (S, B, H, 1) or (B, S, H, 1). ``lse`` is (B, H, S)."""
+    p = torch.sigmoid(lse - sink.float().view(1, -1, 1))
+    return (p.permute(2, 0, 1) if sbhd else p.permute(0, 2, 1)).unsqueeze(-1)
+
+
+class _XAttentionFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, sink, op, softmax_scale, causal, wl, wr, deterministic):
+        need_grad = any(ctx.needs_input_grad[:4])
+        out, lse, saved = op._forward(q, k, v, softmax_scale, causal, wl, wr)
+        if sink is not None:
+            with _stage("fwd.sink"):
+                torch.mul(out, _not_on_sink(lse, sink, op.sbhd), out=out)
+        if need_grad:
+            ctx.op = op
+            ctx.args = (softmax_scale, causal, wl, wr, deterministic)
+            ctx.has_scales = saved[3] is not None
+            ctx.has_sink = sink is not None
+            tensors = saved if ctx.has_scales else saved[:3]
+            ctx.save_for_backward(*tensors, out, lse, *((sink,) if ctx.has_sink else ()))
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        t = ctx.saved_tensors
+        n = 4 if ctx.has_scales else 3
+        saved = t[:4] if ctx.has_scales else (*t[:3], None)
+        out, lse = t[n], t[n + 1]
+        dsink = None
+        if ctx.has_sink:
+            sink = t[n + 2]
+            with _stage("bwd.sink"):
+                p = _not_on_sink(lse, sink, ctx.op.sbhd)
+                if ctx.needs_input_grad[3]:
+                    row = torch.einsum("xyhd,xyhd->xyh", dout.float(), out.float())
+                    dsink = -(row * (1.0 - p.squeeze(-1))).sum(dim=(0, 1)).to(sink.dtype)
+                dout = torch.mul(dout, p).to(dout.dtype)
+        dq, dk, dv = ctx.op._backward(dout, saved, out, lse, *ctx.args)
+        return dq, dk, dv, dsink, None, None, None, None, None, None
