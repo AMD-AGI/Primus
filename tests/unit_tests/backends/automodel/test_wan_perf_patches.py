@@ -128,8 +128,12 @@ def _fake_pipeline_module():
     return adp
 
 
-def _attention(fused, cross, dim=4):
-    m = torch.nn.Module()
+class WanAttention(torch.nn.Module):
+    """Named like diffusers' Wan attention, which is all the compaction touches."""
+
+
+def _attention(fused, cross, dim=4, cls=None):
+    m = (cls or WanAttention)()
     m.fused_projections = fused
     for name in ("to_q", "to_k", "to_v"):
         setattr(m, name, torch.nn.Linear(dim, dim))
@@ -210,6 +214,15 @@ def test_a_later_job_with_compaction_off_keeps_cross_attention_k_v(fake_pipeline
     assert compact_cross_kv.install() is True
     set_option("primus_wan.compact_cross_kv", False)
     attn = _attention(fused=True, cross=True)
+    assert fake_pipeline._compact_fused_qkv_projection_modules(attn, "attn") == (0, 0)
+    assert hasattr(attn, "to_k") and hasattr(attn, "to_v")
+
+
+def test_compaction_leaves_other_models_attention_alone(fake_pipeline):
+    from primus.backends.automodel.models.wan import compact_cross_kv
+
+    assert compact_cross_kv.install() is True
+    attn = _attention(fused=True, cross=True, cls=torch.nn.Module)
     assert fake_pipeline._compact_fused_qkv_projection_modules(attn, "attn") == (0, 0)
     assert hasattr(attn, "to_k") and hasattr(attn, "to_v")
 

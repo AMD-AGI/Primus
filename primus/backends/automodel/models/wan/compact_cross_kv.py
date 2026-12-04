@@ -54,7 +54,8 @@ def install() -> bool:
             return removed_modules, removed_parameters
         extra_modules = extra_parameters = 0
         for child in list(module.modules()):
-            if not getattr(child, "fused_projections", False):
+            # Wan's attention only: another model's fused cross-attention may still read to_k / to_v.
+            if type(child).__name__ != "WanAttention" or not getattr(child, "fused_projections", False):
                 continue
             if hasattr(child, "to_qkv") or not hasattr(child, "to_kv"):
                 continue

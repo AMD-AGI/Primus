@@ -277,7 +277,8 @@ def is_self_attention(args: Sequence[Any]) -> bool:
 
     Holds for Turbo's ``[b, s, h, d]`` and SDPA's ``[b, h, s, d]`` alike; cross-attention keys come from another
     sequence (a text prompt), so their length differs. Grouped-query self-attention (fewer key heads) is not
-    recognised and is recomputed as usual.
+    recognised and is recomputed as usual. A cross-attention whose key sequence has exactly the query's length
+    (as many text tokens as video tokens) is also kept; that costs memory, not correctness.
     """
     if len(args) < 2:
         return False
@@ -304,8 +305,10 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
     state = {"regions": 0, "attention_kept": False, "warned": False}
 
     def context_fn():
-        ops = resolved.setdefault("ops", attention_forward_ops())
-        kept = resolved.setdefault("kept", resolve_ops(extra_ops))
+        if not resolved:  # once, at the first checkpointed region
+            resolved["ops"] = attention_forward_ops()
+            resolved["kept"] = resolve_ops(extra_ops)
+        ops, kept = resolved["ops"], resolved["kept"]
         if state["regions"] == 1 and not state["attention_kept"] and not state["warned"]:
             state["warned"] = True
             logger.warning(
