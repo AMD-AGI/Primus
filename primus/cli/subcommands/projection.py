@@ -507,6 +507,14 @@ def _add_performance_args(parser):
         help="Enable DeepEP (async All-to-All overlap with compute).",
     )
     parser.add_argument(
+        "--mega-moe-post-norm",
+        choices=["serial", "fold"],
+        default=None,
+        help="Price the MoE as MegaMoE with a per-expert norm before the routing weight (Muse Spark): "
+        "'serial' runs the down GEMM, the norm and the combine one after another; 'fold' keeps them "
+        "overlapped, the norm applied in the combine's fold of whole rows. Implies use_turbo_mega_moe.",
+    )
+    parser.add_argument(
         "--sync-free-stage",
         type=int,
         required=False,
