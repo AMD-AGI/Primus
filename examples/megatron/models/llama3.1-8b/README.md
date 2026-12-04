@@ -77,6 +77,8 @@ NaN at random. The launcher sets
 container's Triton return `False`, which invalidates Inductor's cache of kernels compiled without the
 variable. The patch needs root and stays in a long-lived container; set
 `PATCH_TRITON_EXPERT_SCHEDULING=0` to skip it.
+The patch is `runner/helpers/patches/13_triton_gfx1250_expert_scheduling.sh`; run as a `primus-cli --patch`
+script it also reads `PRIMUS_PATCH_TRITON_EXPERT_SCHEDULING`, which `primus-cli container` forwards.
 
 **hipBLASLt tuning.** The launcher sets `HIPBLASLT_TUNING_OVERRIDE_FILE` to
 `hipblaslt_tuning/llama3.1_8b-gfx1250-hipblaslt_e1e7fdcab9-rocm_10.2.0a20261011.txt` (empty: hipBLASLt's own
