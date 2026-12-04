@@ -1,0 +1,295 @@
+#!/bin/bash
+# shellcheck disable=SC2034,SC2154  # globals shared with run_batch.sh and lib/run.sh
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+#
+# The mlperf backend of run_batch.sh: MLPerf Training benchmarks to their
+# quality target, each through its own examples/mlperf/<benchmark>/
+# run_with_docker.sh, one trial per repetition. The catalog lists the
+# experiment YAML the benchmark's config_<GPU>_1x8x1.sh runs, e.g.
+#   MI355X:
+#     mlperf:
+#       - examples/mlperf/llama3.1_8b/configs/MI355X/llama3.1_8B-pretrain-FP4.yaml
+# so each benchmark has a unique name in the results. The result is the time
+# to train (MLLOG run_start to run_stop) and whether the run converged.
+#
+# The runner launches the recipe as it is, with:
+#   * one trial (NEXP=1) with the seed MLPERF_SEED (default 1234);
+#   * the image's own Primus-Turbo and RCCL (PRIMUS_TURBO_REF="",
+#     PRIMUS_REBUILD_RCCL=0), no host tuning (RUN_RUNTIME_TUNABLES=0,
+#     CLEAR_CACHES=0);
+#   * the container labelled like every container of the batch, under a
+#     name of its own, and without --privileged unless MLPERF_PRIVILEGED=1;
+#   * the MLPerf compliance checker on the trial's log (MLPERF_CHECK_COMPLIANCE).
+#
+# Data: MLPERF_DATA_ROOT (default <DATA_PATH or checkout/data>/mlperf) holds
+# each benchmark's data, staged beforehand (the datasets are 100-300 GB and
+# are never downloaded by the runner):
+#   c4/data, c4/model   llama3.1_8b, gpt_oss_20b: preprocessed C4 and the
+#                       Llama 3.1 tokenizer (see their README.md)
+#   llama2              llama2_70b: packed GovReport and the Megatron checkpoint
+#   dlrm_data           dlrm_v4: Yambda-5b (mounted read-only)
+# A missing dataset refuses the batch before anything launches.
+#
+# Callers source lib/common.sh, lib/run.sh and lib/control.sh first.
+###############################################################################
+
+PERF_MLPERF_BACKEND="mlperf"
+MLPERF_SEED="${MLPERF_SEED:-1234}"
+MLPERF_DATA_ROOT="${MLPERF_DATA_ROOT:-}"
+# A trial runs to its quality target: about 80 min for llama3.1_8b on MI355X.
+MLPERF_MAX_RUN_SECONDS="${MLPERF_MAX_RUN_SECONDS:-14400}"
+# The recipes log little between evaluations.
+MLPERF_MAX_IDLE_SECONDS="${MLPERF_MAX_IDLE_SECONDS:-3600}"
+MLPERF_PRIVILEGED="${MLPERF_PRIVILEGED:-0}"
+MLPERF_CHECK_COMPLIANCE="${MLPERF_CHECK_COMPLIANCE:-1}"
+
+PERF_MLPERF_COUNT=0   # mlperf configs in the batch
+PERF_MLPERF_ACTIVE="" # "<config> <start>" while a trial is in flight (interrupt handler)
+
+# The benchmark of an mlperf config (examples/mlperf/<benchmark>/configs/...),
+# or nothing for any other config.
+perf_mlperf_benchmark() {
+    local rel="${1#"$PRIMUS_PATH"/}"
+    [[ "$rel" =~ ^examples/mlperf/([^/]+)/configs/ ]] && echo "${BASH_REMATCH[1]}"
+}
+
+perf_mlperf_dgxsystem() {
+    echo "${GPU}_${NNODES}x${GPUS_PER_NODE}x1"
+}
+
+# The data directories of <benchmark>: "DATADIR MODELDIR" (MODELDIR may be empty).
+perf_mlperf_data_dirs() {
+    case "$1" in
+        llama3.1_8b|gpt_oss_20b) echo "$MLPERF_DATA_ROOT/c4/data $MLPERF_DATA_ROOT/c4/model" ;;
+        llama2_70b) echo "$MLPERF_DATA_ROOT/llama2" ;;
+        dlrm_v4) echo "$MLPERF_DATA_ROOT/dlrm_data" ;;
+    esac
+}
+
+# What <benchmark>'s data must contain; prints the first thing missing.
+perf_mlperf_missing_data() {
+    local benchmark="$1" datadir modeldir f
+    read -r datadir modeldir <<< "$(perf_mlperf_data_dirs "$benchmark")"
+    if [ -z "$datadir" ]; then
+        echo "no data layout known for benchmark '$benchmark' (lib/mlperf.sh)"
+        return
+    fi
+    case "$benchmark" in
+        llama3.1_8b|gpt_oss_20b)
+            for f in c4-train.en_6_text_document c4-validation-91205-samples.en_text_document; do
+                if [ ! -f "$datadir/$f.bin" ] || [ ! -f "$datadir/$f.idx" ]; then
+                    echo "$datadir/$f.bin/.idx"
+                    return
+                fi
+            done
+            [ -n "$(ls -A "$modeldir" 2>/dev/null)" ] || echo "$modeldir (the tokenizer)"
+            ;;
+        llama2_70b)
+            for f in train.npy validation.npy megatron_checkpoints/Llama-2-70b-hf/latest_train_state.pt; do
+                [ -e "$datadir/$f" ] || { echo "$datadir/$f"; return; }
+            done
+            ;;
+        dlrm_v4)
+            [ -n "$(ls -A "$datadir" 2>/dev/null)" ] || echo "$datadir"
+            ;;
+    esac
+}
+
+# The experiment YAML <benchmark>'s system config runs (its EXP default), relative to the checkout.
+perf_mlperf_exp() {
+    local cfg
+    cfg="$PRIMUS_PATH/examples/mlperf/$1/config_$(perf_mlperf_dgxsystem).sh"
+    # shellcheck disable=SC2016  # the config's literal ${PRIMUS_PATH} / ${EXP:-...}
+    sed -n 's/^export EXP=["]*\(\${EXP:-\)*\${PRIMUS_PATH}\/\([^}"]*\)}*["]*$/\2/p' "$cfg" 2>/dev/null | head -1
+}
+
+# Checked before anything launches. Sets PERF_MLPERF_COUNT.
+perf_mlperf_prepare() {
+    local f benchmark bad=0 missing exp cfg
+    PERF_MLPERF_COUNT=0
+    for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
+        [ -n "$(perf_mlperf_benchmark "$f")" ] && PERF_MLPERF_COUNT=$((PERF_MLPERF_COUNT + 1))
+    done
+    [ "$PERF_MLPERF_COUNT" -gt 0 ] || return 0
+
+    if ! perf_uses_containers; then
+        echo "[ERROR] mlperf: the recipes start their own docker container, so they need PRIMUS_MODE=container (got '$PRIMUS_MODE')." >&2
+        return 1
+    fi
+    if [ "${PERF_MULTINODE:-0}" = 1 ] || [ "$NNODES" != 1 ]; then
+        echo "[ERROR] mlperf: single node only (NNODES=$NNODES)." >&2
+        return 1
+    fi
+    if [ -z "$MLPERF_DATA_ROOT" ]; then
+        MLPERF_DATA_ROOT="${PERF_DATA_PATH:-$PRIMUS_PATH/data}/mlperf"
+    fi
+    MLPERF_DATA_ROOT=$(realpath -m "$MLPERF_DATA_ROOT")
+    if ! [[ "$MLPERF_SEED" =~ ^[0-9]+$ ]]; then
+        echo "[ERROR] MLPERF_SEED must be a non-negative integer (got '$MLPERF_SEED')." >&2
+        return 1
+    fi
+
+    for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
+        benchmark=$(perf_mlperf_benchmark "$f")
+        [ -n "$benchmark" ] || continue
+        cfg="$PRIMUS_PATH/examples/mlperf/$benchmark/config_$(perf_mlperf_dgxsystem).sh"
+        if [ ! -f "$PRIMUS_PATH/examples/mlperf/$benchmark/run_with_docker.sh" ] || [ ! -f "$cfg" ]; then
+            echo "[ERROR] mlperf/$benchmark: needs examples/mlperf/$benchmark/run_with_docker.sh and $(basename "$cfg") (GPU=$GPU)." >&2
+            bad=$((bad + 1))
+            continue
+        fi
+        # The recipe runs its config's EXP; the catalog must name that YAML,
+        # or the results would carry the wrong name.
+        exp=$(perf_mlperf_exp "$benchmark")
+        if [ "$exp" != "${f#"$PRIMUS_PATH"/}" ]; then
+            echo "[ERROR] mlperf/$benchmark: the catalog lists ${f#"$PRIMUS_PATH"/}, but $(basename "$cfg") runs ${exp:-<no EXP found>}." >&2
+            bad=$((bad + 1))
+            continue
+        fi
+        if [ "$DRY_RUN" != 1 ]; then
+            missing=$(perf_mlperf_missing_data "$benchmark")
+            if [ -n "$missing" ]; then
+                echo "[ERROR] mlperf/$benchmark: data not staged under MLPERF_DATA_ROOT=$MLPERF_DATA_ROOT: missing $missing" >&2
+                bad=$((bad + 1))
+            fi
+        fi
+    done
+    [ "$bad" -eq 0 ] || return 1
+}
+
+# After extract_config_fields: the config's own framework stays in
+# MLPERF_FRAMEWORK, FRAMEWORK becomes mlperf and MODEL the benchmark.
+perf_mlperf_fields() {
+    local benchmark
+    benchmark=$(perf_mlperf_benchmark "$1")
+    [ -n "$benchmark" ] || return 1
+    MLPERF_FRAMEWORK="$FRAMEWORK"
+    FRAMEWORK="$PERF_MLPERF_BACKEND"
+    MODEL="$benchmark"
+    STEPS="to the quality target"
+}
+
+# Where repetition <rep> of the current config keeps the recipe's LOGDIR.
+perf_mlperf_logdir() {
+    echo "$RESULT_DIR/mlperf/${name_safe}-rep${1}_${BATCH_TS}"
+}
+
+# LAUNCH_ARGV for repetition <rep> of mlperf config <config_file>. HF_TOKEN
+# reaches the recipe through the environment.
+perf_mlperf_launch_argv() {
+    local config_file="$1" rep="${2:-1}" benchmark datadir modeldir name env=()
+    benchmark=$(perf_mlperf_benchmark "$config_file")
+    read -r datadir modeldir <<< "$(perf_mlperf_data_dirs "$benchmark")"
+    name=$(sanitize "primus-perf-mlperf-$(id -un)-${BATCH_TS}-$$")
+    env=( CONT="${DOCKER_IMAGE:-}" CONT_NAME="$name" CONT_LABEL="${PERF_LABEL_KEY}=${PERF_LABEL_VALUE}"
+          PRIVILEGED="$MLPERF_PRIVILEGED" DGXSYSTEM="$(perf_mlperf_dgxsystem)" NEXP=1 SEED="$MLPERF_SEED"
+          DATADIR="$datadir" LOGDIR="$(perf_mlperf_logdir "$rep")" DATESTAMP="$BATCH_TS"
+          PRIMUS_HOST="$PRIMUS_PATH" PRIMUS_TURBO_REF= PRIMUS_REBUILD_RCCL=0
+          RUN_RUNTIME_TUNABLES=0 CLEAR_CACHES=0 INTERACTIVE=0 CHECK_COMPLIANCE="$MLPERF_CHECK_COMPLIANCE" )
+    [ -n "$modeldir" ] && env+=( MODELDIR="$modeldir" )
+    LAUNCH_ARGV=( env "${env[@]}" bash "$PRIMUS_PATH/examples/mlperf/$benchmark/run_with_docker.sh" )
+}
+
+perf_mlperf_limits_text() {
+    echo "max run ${MLPERF_MAX_RUN_SECONDS}s, max idle ${MLPERF_MAX_IDLE_SECONDS}s (MLPERF_MAX_*; 0 = no limit)"
+}
+
+# The trial's MLPerf log lines (":::MLLOG {...}").
+perf_mlperf_mllog() {
+    grep -h ':::MLLOG ' "$@" 2>/dev/null
+}
+
+# PERF_REASON_FN for these runs: why a trial that exited non-zero failed,
+# from its MLLOG run_stop, e.g. "not_converged: run_stop status aborted".
+perf_mlperf_failure_reason() {
+    local status
+    status=$(perf_mlperf_mllog "$1" | grep '"key": *"run_stop"' | tail -1 |
+        sed -n 's/.*"status": *"\([^"]*\)".*/\1/p')
+    if [ -n "$status" ] && [ "$status" != success ]; then
+        echo "not_converged: run_stop status $status"
+    fi
+}
+
+# PERF_SECTION_FN for these runs: the seed the runner asked for (the extractor
+# fails a trial that logged another one: a recipe that ignores SEED), the
+# trial's MLPerf log when its output has none (dlrm_v4 writes it to a file),
+# and the compliance checker's verdict. Printed between the run output and the
+# footer. PERF_MLPERF_LOGDIR is the trial's LOGDIR.
+PERF_MLPERF_LOGDIR=""
+
+perf_mlperf_section() {
+    local result_file="$1" f
+    echo "# MLPerf seed requested: $MLPERF_SEED"
+    [ -d "$PERF_MLPERF_LOGDIR" ] || return 0
+    if ! grep -q ':::MLLOG ' "$result_file"; then
+        for f in "$PERF_MLPERF_LOGDIR"/mlperf_*.log "$PERF_MLPERF_LOGDIR"/mlperf_logging.out; do
+            [ -f "$f" ] || continue
+            echo "############################ Begin MLPerf Log ##################################"
+            echo "# File: $f"
+            grep ':::MLLOG ' "$f"
+            echo "############################# End MLPerf Log ###################################"
+            break
+        done
+    fi
+    for f in "$PERF_MLPERF_LOGDIR"/compliance_*.out; do
+        [ -f "$f" ] || continue
+        echo "# MLPerf compliance ($(basename "$f")): $(grep -E 'SUCCESS|FAIL|ERROR' "$f" | tail -1 | sed 's/^[A-Z]* - *//')"
+    done
+}
+
+# After a trial: the recipe's container writes as root into its LOGDIR, the
+# benchmark folder of the checkout (llama3.1_8b, gpt_oss_20b: output/, logs/,
+# train logs) and the checkout's output/ (llama2_70b's Primus workspace); hand
+# those files back to the user. Only root-owned files change hands, and in
+# output/ only those changed since <start> (epoch seconds), when the trial
+# began. A trial that logged another seed than MLPERF_SEED, or did not
+# converge, gets a warning in the batch summary (the extractor fails it).
+perf_mlperf_finalize() {
+    local result_file="$1" config_file="$2" start="$3" benchmark dir logged status mounts=()
+    logged=$(perf_mlperf_mllog "$result_file" | grep -m1 '"key": *"seed"' |
+        sed -n 's/.*"value": *\([0-9][0-9]*\).*/\1/p')
+    if [ -n "$logged" ] && [ "$logged" != "$MLPERF_SEED" ]; then
+        echo "                    [WARN] the trial logged seed $logged, not MLPERF_SEED=$MLPERF_SEED: the recipe ignores SEED" \
+            | tee -a "$SUMMARY_FILE"
+    fi
+    # A trial that stops short of the target exits 0 (the recipe's RESULT line
+    # comes anyway): say so next to its [ OK ].
+    status=$(perf_mlperf_mllog "$result_file" | grep '"key": *"run_stop"' | tail -1 |
+        sed -n 's/.*"status": *"\([^"]*\)".*/\1/p')
+    if [ -n "$status" ] && [ "$status" != success ]; then
+        echo "                    [WARN] did not converge: MLLOG run_stop status $status (results.csv: failed, not_converged)" \
+            | tee -a "$SUMMARY_FILE"
+    elif [ -z "$status" ] && grep -q '^# Exit code *: 0$' "$result_file"; then
+        echo "                    [WARN] no MLLOG run_stop: the trial did not finish (results.csv: failed, no_metrics)" \
+            | tee -a "$SUMMARY_FILE"
+    fi
+
+    benchmark=$(perf_mlperf_benchmark "$config_file")
+    dir="$PRIMUS_PATH/examples/mlperf/$benchmark"
+    [ -n "$(find "$PERF_MLPERF_LOGDIR" "$dir" -user 0 -print -quit 2>/dev/null)" ] ||
+        [ -n "$(find "$PRIMUS_PATH/output" -user 0 -newermt "@$start" -print -quit 2>/dev/null)" ] || return 0
+    [ -d "$PERF_MLPERF_LOGDIR" ] && mounts+=( -v "$PERF_MLPERF_LOGDIR:/perf/all/logdir" )
+    mounts+=( -v "$dir:/perf/all/benchmark" )
+    [ -d "$PRIMUS_PATH/output" ] && mounts+=( -v "$PRIMUS_PATH/output:/perf/since/output" )
+    # shellcheck disable=SC2016
+    if ! timeout -k 10 300 docker run --rm --label "${PERF_LABEL_KEY}=${PERF_LABEL_VALUE}" \
+            --entrypoint /bin/bash "${mounts[@]}" "$DOCKER_IMAGE" \
+            -c 'find /perf/all -user 0 -exec chown -h "$1:$2" {} +
+                [ -d /perf/since ] && find /perf/since -user 0 -newermt "@$3" -exec chown -h "$1:$2" {} +
+                exit 0' _ "$(id -u)" "$(id -g)" "$start" >/dev/null 2>&1; then
+        perf_log "[WARN] mlperf: could not hand the recipe's root-owned files back to $(id -un)."
+    fi
+}
+
+# The batch configuration lines for this backend.
+perf_mlperf_config_lines() {
+    [ "$PERF_MLPERF_COUNT" -gt 0 ] || return 0
+    echo "# MLPerf       : $PERF_MLPERF_COUNT benchmark(s), $(perf_mlperf_dgxsystem), seed $MLPERF_SEED, one trial per rep"
+    echo "#   Data root  : $MLPERF_DATA_ROOT"
+    echo "#   Run limits : $(perf_mlperf_limits_text)"
+    echo "#   Container  : privileged=$MLPERF_PRIVILEGED, image's Primus-Turbo and RCCL, compliance check=$MLPERF_CHECK_COMPLIANCE"
+}
