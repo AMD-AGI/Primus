@@ -6,34 +6,44 @@
 
 """Gather the expert weights in the 8-bit form the expert kernels read.
 
-Nothing on the step's path waits for the device or touches a file: the maxima are taken on
-the device without a magnitude copy and without asking the device for a value.
-
-Today every rank of an expert data-parallel group all-gathers each expert bucket in
+By default every rank of an expert data-parallel group all-gathers each expert bucket in
 BFloat16 and reads the gathered bytes once, to quantize them to FP8 E4M3 (tensorwise) in
 the first micro-batch's forward. With ``expert_fp8_param_gather`` each rank quantizes its
 own shard right after the optimizer step and the all-gather moves uint8.
 
-Bit identity with quantize-after-gather rests on five conditions, kept here:
+For FINITE weights the cache and its scale are bit-identical to quantize-after-gather. That
+rests on five conditions, kept here:
 
 1. the shard is quantized from the bucket's BFloat16 buffer after the optimizer's copy-back
-   (the values today's gather would deliver), never from the FP32 master;
+   (the values the BFloat16 gather would deliver), never from the FP32 master;
 2. the absolute maximum of every expert weight tensor is reduced over the expert
    data-parallel group (one float32 MAX all-reduce a step and model chunk) BEFORE any rank
    quantizes;
 3. the group maximum enters the quantize kernel as its "magnitude partials" input, so the
    scale and its reciprocal come from the kernel's own two float32 divisions;
-4. the local maximum is exact on the BFloat16 values (see ``local_abs_max``; a range that holds
-   a NaN contributes 0, decided on the device);
+4. the local maximum is exact on the BFloat16 values (see ``local_abs_max_and_flag``);
 5. the gathered bytes are unpadded and are placed into the padded layout the consuming op
    expects afterwards; pad positions are zero and never enter the maximum.
 
+Non-finite weights. The whole-tensor quantize's result with a NaN present depends on which
+of the kernel's threads met it, so no rule on shards reproduces it. Each rank therefore also
+reduces a flag (its range holds a NaN or an infinity) in the same all-reduce; when any rank
+of the group raised it, that step's gather is the BFloat16 one and the cache is built by the
+whole-tensor quantize, as with the option off, with a warning.
+
+Host and device. The maxima are taken on the device without a magnitude copy and nothing
+after the optimizer step waits for the device. The one value the host reads per step and
+model chunk is the reduced non-finite flag, when it dispatches the step's first expert
+gather: that gather needs the all-reduce's result on the device in any case.
+
 The BFloat16 buffer stays allocated. With the option on, the other ranks' parts of it are
 stale between forced synchronous gathers; every path that disables the forward pre-hooks
-(evaluation, checkpointing, weight hashes, shutdown) forces a BFloat16 gather as today.
+(evaluation, checkpointing, weight hashes, shutdown) forces a BFloat16 gather, as with the
+option off.
 
 Nothing in this module runs unless the patch in
-``patches/parallelism/expert_fp8_gather_patches.py`` installed it.
+``patches/parallelism/expert_fp8_gather_patches.py`` installed it, and its wrappers pass
+straight through while ``STATE.enabled`` is false.
 """
 
 from __future__ import annotations
@@ -42,6 +52,9 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import torch
+
+from primus.core.utils.bit_compare import first_difference
+from primus.core.utils.module_utils import log_rank_all, warning_rank_all
 
 TAG = "[expert-fp8-gather]"
 
@@ -55,21 +68,29 @@ QUANT_ROW = 2048
 # ---------------------------------------------------------------------------
 # Arithmetic (no Megatron, no device): unit-tested on CPU.
 # ---------------------------------------------------------------------------
-def local_abs_max(flat: torch.Tensor) -> torch.Tensor:
-    """Absolute maximum of a 1-D range as a 0-dim float32 tensor, left on the device.
+def local_abs_max_and_flag(flat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Absolute maximum of a 1-D range and whether the range holds a non-finite value, both
+    0-dim float32 tensors left on the device (the flag is 1.0 or 0.0).
 
     One reduction over the range: no magnitude copy, and no value is asked of the device (the
     host does not wait). The widening of a 16-bit float to float32 is exact and a maximum is
-    exact and order-independent, so for finite and infinite values this equals the kernel's
-    first launch. An empty range gives 0, the kernel's accumulator start. A range that holds a
-    NaN gives 0 (the reduction returns NaN and it is replaced on the device): the kernel's own
-    result with a NaN present depends on which of its threads met it, so no shard rule
-    reproduces it; training has failed by then.
+    exact and order-independent, so for finite values this equals the kernel's first launch.
+    An empty range gives 0, the kernel's accumulator start. The reduction returns NaN when the
+    range holds a NaN and infinity when it holds one: either raises the flag, and the maximum
+    returned beside a NaN is 0 (it is not used: a raised flag sends the step to the BFloat16
+    gather).
     """
     if flat.numel() == 0:
-        return torch.zeros((), dtype=torch.float32, device=flat.device)
+        zero = torch.zeros((), dtype=torch.float32, device=flat.device)
+        return zero, zero.clone()
     amax = torch.linalg.vector_norm(flat, ord=float("inf")).to(torch.float32)
-    return torch.nan_to_num(amax, nan=0.0, posinf=float("inf"))
+    flag = (~torch.isfinite(amax)).to(torch.float32)
+    return torch.nan_to_num(amax, nan=0.0, posinf=float("inf")), flag
+
+
+def local_abs_max(flat: torch.Tensor) -> torch.Tensor:
+    """The maximum of ``local_abs_max_and_flag`` alone."""
+    return local_abs_max_and_flag(flat)[0]
 
 
 def shard_ranges(
@@ -96,7 +117,7 @@ def _turbo_quantize(x: torch.Tensor, amax_partials: torch.Tensor):
         quantize_fp8_tensorwise_pad_impl,
     )
 
-    # float8_e4m3 is the dtype today's cache is quantized to (the dest_dtype of prepare_weights).
+    # float8_e4m3 is the dtype the weight cache is quantized to (the dest_dtype of prepare_weights).
     return quantize_fp8_tensorwise_pad_impl(
         x, float8_e4m3, pad_n=False, k_align=1, amax_partials=amax_partials
     )
@@ -107,10 +128,9 @@ quantize_with_partials = _turbo_quantize
 
 
 def scale_inv_from_group_max(group_max: torch.Tensor) -> torch.Tensor:
-    """``scale_inv`` as the kernel computes it from the partials (condition 3).
-
-    Runs the kernel's scale launch on a 16-element dummy so a rank that holds no element of
-    a tensor still gets the same reciprocal as the ranks that do.
+    """``scale_inv`` as the kernel computes it from the partials (condition 3), for a rank
+    that holds no element of a tensor: the kernel's scale launch on a 16-element dummy gives
+    it the reciprocal the ranks that quantize a part of the tensor get from their own call.
     """
     dummy = _DUMMY.get(group_max.device)
     if dummy is None:
@@ -122,20 +142,30 @@ def scale_inv_from_group_max(group_max: torch.Tensor) -> torch.Tensor:
 _DUMMY: Dict[object, torch.Tensor] = {}
 
 
-def quantize_range_into(flat: torch.Tensor, group_max: torch.Tensor, out_u8: torch.Tensor) -> None:
-    """Quantize a 1-D BFloat16 range with the group maximum into ``out_u8`` (same length)."""
+def quantize_range_into(
+    flat: torch.Tensor, group_max: torch.Tensor, out_u8: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Quantize a 1-D BFloat16 range with the group maximum into ``out_u8`` (same length).
+
+    Returns the ``scale_inv`` the kernel computed from the partials (a function of the
+    partials alone, whatever the range), or None for an empty range, which launches nothing.
+    """
     n = flat.numel()
     assert out_u8.numel() == n and out_u8.dtype == torch.uint8
     if n == 0:
-        return
+        return None
     partials = group_max.reshape(1).contiguous()
     body = (n // QUANT_ROW) * QUANT_ROW
+    scale_inv = None
     if body:
-        q, _ = quantize_with_partials(flat[:body].view(-1, QUANT_ROW), partials)
+        q, scale_inv = quantize_with_partials(flat[:body].view(-1, QUANT_ROW), partials)
         out_u8[:body].copy_(q.reshape(-1).view(torch.uint8))
     if body < n:
-        q, _ = quantize_with_partials(flat[body:], partials)
+        q, tail_scale_inv = quantize_with_partials(flat[body:], partials)
         out_u8[body:].copy_(q.reshape(-1).view(torch.uint8))
+        if scale_inv is None:
+            scale_inv = tail_scale_inv
+    return scale_inv
 
 
 def place_padded(u8_param: torch.Tensor, shape, pad_last: int, pad_penultimate: int) -> torch.Tensor:
@@ -152,13 +182,24 @@ def place_padded(u8_param: torch.Tensor, shape, pad_last: int, pad_penultimate: 
     return out
 
 
-def first_difference(a: torch.Tensor, b: torch.Tensor) -> Optional[int]:
-    """Flat index of the first differing byte of two equally shaped byte tensors, or None."""
-    if a.shape != b.shape:
-        return 0
-    if torch.equal(a, b):
-        return None
-    return int((a.reshape(-1) != b.reshape(-1)).nonzero()[0].item())
+def _as_bytes(t: torch.Tensor) -> torch.Tensor:
+    """The tensor's bytes, flat (a 0-dim tensor's too)."""
+    return t.contiguous().view(torch.uint8).reshape(-1) if t.dim() else t.reshape(1).view(torch.uint8)
+
+
+def read_flag(flag: torch.Tensor) -> bool:
+    """The host's one read per step and model chunk (tests count the calls)."""
+    return bool(flag.item() > 0)
+
+
+def _primus_turbo_extension():
+    from primus.backends.megatron.core.extensions import primus_turbo as ext
+
+    return ext
+
+
+# Tests replace this with stand-ins for Primus's grouped linear and weight cache.
+get_ext = _primus_turbo_extension
 
 
 # ---------------------------------------------------------------------------
@@ -182,14 +223,29 @@ class _Entry:
 @dataclass
 class _BucketPlan:
     bucket: object
+    group: object  # the bucket group the bucket belongs to
     u8: torch.Tensor  # the bucket's uint8 buffer (padded bucket size, as param_data)
     u8_shard: torch.Tensor  # this rank's shard of it (a view)
     entries: List[_Entry] = field(default_factory=list)
 
 
 @dataclass
+class _Chunk:
+    """One model chunk's expert bucket groups that gather in 8 bits, and what is the same for
+    all of them: the process group and the flat list of their tensors (fixed after set-up)."""
+
+    process_group: object
+    groups: List[object]
+    entries: List[_Entry]
+    nonfinite: Optional[torch.Tensor] = None  # the reduced flag of the latest optimizer step, on the device
+    nonfinite_step: int = 0  # the step for which the host has read it
+    nonfinite_host: bool = False
+
+
+@dataclass
 class _GroupState:
     plans: List[_BucketPlan]
+    chunk: Optional[_Chunk] = None
     fresh: bool = False  # the shard was quantized after the latest optimizer step
     inflight_u8: bool = False  # the pending / last non-forced gather was the uint8 one
     with_bf16: bool = False  # ... and the BFloat16 gather was issued beside it (self-check)
@@ -197,99 +253,175 @@ class _GroupState:
 
 class _State:
     def __init__(self):
-        self.enabled = False
-        self.check_steps = 0
+        self.reset()
+
+    def reset(self, enabled: bool = False, check_steps: int = 0) -> None:
+        """Forget every model (a new training in the same process starts clean)."""
+        self.enabled = enabled
+        self.check_steps = check_steps
+        self.check_first_step: Optional[int] = None  # the first step whose gather was 8-bit
         self.step = 1  # 1-based index of the training step whose forward comes next
         self.setup_done = False
         self.by_module: Dict[int, _Entry] = {}
         self.current: Optional[_Entry] = None
         self.rank = -1
         self.owner: Optional[int] = None  # id of the distributed optimizer that owns the expert buffers
-        self.chunks: List[Tuple[object, List[object]]] = []  # (process group, [bucket groups])
+        self.chunks: List[_Chunk] = []
         self.fallback_groups = 0
 
     def checking(self) -> bool:
-        return self.check_steps > 0 and self.step <= self.check_steps
+        """The self-check covers ``check_steps`` steps, counted from the first step whose
+        expert gather is the 8-bit one (the first optimizer step's result; before it there is
+        nothing to compare)."""
+        if self.check_steps <= 0:
+            return False
+        return self.check_first_step is None or self.step < self.check_first_step + self.check_steps
 
 
 STATE = _State()
 
 
-def _log(msg: str) -> None:
-    print(f"{TAG} {msg}", flush=True)
+# ---------------------------------------------------------------------------
+# Set-up (the first optimizer step after which the 8-bit gather can run)
+# ---------------------------------------------------------------------------
+def _plans_of(group, owners, shard_buffer) -> Optional[List[_BucketPlan]]:
+    """The group's buckets as 8-bit plans, or None when the group cannot gather in 8 bits."""
+    size = group.intra_distributed_optimizer_instance_size
+    rank = group.intra_distributed_optimizer_instance_rank
+    if not group.buckets:
+        return None
+    plans = []
+    for bucket in group.buckets:
+        data = bucket.param_data
+        if (
+            data is None
+            or data.dim() != 1
+            or data.dtype != torch.bfloat16
+            or not data.is_contiguous()
+            or data.numel() % size != 0
+            or any(id(p) not in owners for p in bucket.params_list)
+        ):
+            return None
+        u8 = torch.zeros(data.numel(), dtype=torch.uint8, device=data.device)
+        plan = _BucketPlan(bucket=bucket, group=group, u8=u8, u8_shard=shard_buffer(u8, size)[rank])
+        shard = data.numel() // size
+        s0, s1 = rank * shard, (rank + 1) * shard
+        ranges = [bucket.param_to_index[p] for p in bucket.params_list]
+        for param, (start, end), (lo, hi) in zip(bucket.params_list, ranges, shard_ranges(ranges, s0, s1)):
+            module, name = owners[id(param)]
+            plan.entries.append(_Entry(name, param, module, plan, start, end, lo, hi))
+        plans.append(plan)
+    return plans
 
 
-# ---------------------------------------------------------------------------
-# Setup (first optimizer step)
-# ---------------------------------------------------------------------------
+def _agree(process_group, candidates, device) -> List[bool]:
+    """Whether each expert bucket group gathers in 8 bits, agreed over the expert
+    data-parallel group: yes only if every rank of the group says yes. One MAX all-reduce at
+    set-up of [yes..., no...]; a group some ranks accept and others refuse is refused by all
+    (ranks that dispatched different gathers would wait for each other for ever)."""
+    yes = torch.tensor([1.0 if plans is not None else 0.0 for _, plans in candidates], device=device)
+    votes = torch.cat([yes, 1.0 - yes])
+    torch.distributed.all_reduce(votes, op=torch.distributed.ReduceOp.MAX, group=process_group)
+    votes = votes.tolist()
+    n = len(candidates)
+    agreed = []
+    for i in range(n):
+        any_yes, any_no = votes[i] > 0, votes[n + i] > 0
+        if any_yes and any_no:
+            warning_rank_all(
+                f"{TAG} rank={STATE.rank}: the ranks of an expert data-parallel group disagree on whether "
+                f"expert bucket group {i} can gather in 8 bits; it stays on the BFloat16 gather on all of them."
+            )
+        agreed.append(not any_no)
+    return agreed
+
+
 def _setup(optimizer) -> None:
     from megatron.core.distributed.param_and_grad_buffer import shard_buffer
 
-    from primus.backends.megatron.core.extensions import primus_turbo as ext
-
+    ext = get_ext()
     st = STATE
     st.rank = torch.distributed.get_rank()
     total_buckets = 0
-    for chunk in optimizer.model_chunks:
+    expert_groups = 0
+    for model_chunk in optimizer.model_chunks:
         owners = {}
-        for mod_name, module in chunk.module.named_modules():
+        for mod_name, module in model_chunk.module.named_modules():
             if isinstance(module, ext.PrimusTurboGroupedLinear) and isinstance(
                 getattr(module, "weights", None), torch.nn.Parameter
             ):
                 owners[id(module.weights)] = (module, f"{mod_name}.weights")
-        groups = []
-        for group in getattr(chunk, "expert_parallel_bucket_groups", []):
-            size = group.intra_distributed_optimizer_instance_size
-            rank = group.intra_distributed_optimizer_instance_rank
-            plans = []
-            ok = bool(group.buckets)
-            for bucket in group.buckets:
-                data = bucket.param_data
-                if (
-                    data is None
-                    or data.dim() != 1
-                    or data.dtype != torch.bfloat16
-                    or not data.is_contiguous()
-                    or data.numel() % size != 0
-                    or any(id(p) not in owners for p in bucket.params_list)
-                ):
-                    ok = False
-                    break
-                u8 = torch.zeros(data.numel(), dtype=torch.uint8, device=data.device)
-                plan = _BucketPlan(bucket=bucket, u8=u8, u8_shard=shard_buffer(u8, size)[rank])
-                shard = data.numel() // size
-                s0, s1 = rank * shard, (rank + 1) * shard
-                ranges = [bucket.param_to_index[p] for p in bucket.params_list]
-                for param, (start, end), (lo, hi) in zip(
-                    bucket.params_list, ranges, shard_ranges(ranges, s0, s1)
-                ):
-                    module, name = owners[id(param)]
-                    entry = _Entry(name, param, module, plan, start, end, lo, hi)
-                    plan.entries.append(entry)
-                plans.append(plan)
+        candidates = [
+            (group, _plans_of(group, owners, shard_buffer))
+            for group in getattr(model_chunk, "expert_parallel_bucket_groups", [])
+        ]
+        expert_groups += len(candidates)
+        devices = [g.buckets[0].param_data.device for g, _ in candidates if g.buckets]
+        if not devices:
+            st.fallback_groups += len(candidates)
+            continue
+        process_group = candidates[0][0].intra_distributed_optimizer_instance_group
+        agreed = _agree(process_group, candidates, devices[0])
+        chunk = _Chunk(process_group=process_group, groups=[], entries=[])
+        for (group, plans), ok in zip(candidates, agreed):
             if not ok:
                 st.fallback_groups += 1
                 continue
             for plan in plans:
                 for entry in plan.entries:
                     st.by_module[id(entry.module)] = entry
-            group._primus_fp8_gather = _GroupState(plans=plans)
-            groups.append(group)
+                    chunk.entries.append(entry)
+            group._primus_fp8_gather = _GroupState(plans=plans, chunk=chunk)
+            chunk.groups.append(group)
             total_buckets += len(plans)
-        if groups:
-            st.chunks.append((groups[0].intra_distributed_optimizer_instance_group, groups))
+        if chunk.groups:
+            st.chunks.append(chunk)
     st.setup_done = True
-    n_groups = sum(len(g) for _, g in st.chunks)
-    u8_bytes = sum(p.u8.numel() for _, gs in st.chunks for g in gs for p in g._primus_fp8_gather.plans)
-    _log(
-        f"setup rank={st.rank} expert_bucket_groups_8bit={n_groups} buckets={total_buckets} "
+    n_groups = sum(len(c.groups) for c in st.chunks)
+    u8_bytes = sum(p.u8.numel() for c in st.chunks for g in c.groups for p in g._primus_fp8_gather.plans)
+    log_rank_all(
+        f"{TAG} setup rank={st.rank} expert_bucket_groups_8bit={n_groups} buckets={total_buckets} "
         f"tensors={len(st.by_module)} fallback_bf16_groups={st.fallback_groups} "
         f"u8_buffer_bytes={u8_bytes} check_steps={st.check_steps}"
+    )
+    if expert_groups and not n_groups:
+        raise RuntimeError(
+            f"{TAG} expert_fp8_param_gather is on but none of this rank's {expert_groups} expert bucket "
+            "group(s) can gather in 8 bits: a group qualifies when all its buckets are contiguous BFloat16 "
+            "buffers that hold only Primus-Turbo grouped expert weights, on every rank of its expert "
+            "data-parallel group. Turn the option off for this model."
+        )
+    if st.fallback_groups:
+        warning_rank_all(
+            f"{TAG} rank={st.rank}: {st.fallback_groups} of {expert_groups} expert bucket group(s) stay on the "
+            "BFloat16 gather (they hold something other than Primus-Turbo grouped expert weights)."
+        )
+
+
+def _drop_group(group, why: str) -> None:
+    """Take a bucket group off the 8-bit gather for the rest of the run."""
+    st = STATE
+    gs: Optional[_GroupState] = group.__dict__.pop("_primus_fp8_gather", None)
+    if gs is None:
+        return
+    dropped = {id(e) for plan in gs.plans for e in plan.entries}
+    for plan in gs.plans:
+        for e in plan.entries:
+            e.valid = False
+            st.by_module.pop(id(e.module), None)
+    chunk = gs.chunk
+    chunk.groups = [g for g in chunk.groups if g is not group]
+    chunk.entries = [e for e in chunk.entries if id(e) not in dropped]
+    if not chunk.groups:
+        st.chunks = [c for c in st.chunks if c is not chunk]
+    st.fallback_groups += 1
+    warning_rank_all(
+        f"{TAG} rank={st.rank} step={st.step}: an expert bucket group goes back to the BFloat16 gather: {why}"
     )
 
 
 # ---------------------------------------------------------------------------
-# After the optimizer step: local maxima, the MAX all-reduce, the shard quantize.
+# After the optimizer step: local maxima and flags, the MAX all-reduce, the shard quantize.
 # ---------------------------------------------------------------------------
 @torch.no_grad()
 def after_optimizer_step(optimizer) -> None:
@@ -298,24 +430,43 @@ def after_optimizer_step(optimizer) -> None:
     st = STATE
     if not st.setup_done:
         _setup(optimizer)
-    st.step += 1
-    for process_group, groups in st.chunks:
-        entries = [e for g in groups for p in g._primus_fp8_gather.plans for e in p.entries]
-        local = torch.stack(
-            [local_abs_max(e.bucket_plan.bucket.param_data[e.lo : e.hi]) for e in entries]
-        ).contiguous()
-        # Condition 2: the group's maximum, before any rank quantizes. One small tensor for all
-        # the tensors of the stage's expert bucket groups.
-        torch.distributed.all_reduce(local, op=torch.distributed.ReduceOp.MAX, group=process_group)
+    for chunk in st.chunks:
+        entries = chunk.entries
+        pairs = [local_abs_max_and_flag(e.bucket_plan.bucket.param_data[e.lo : e.hi]) for e in entries]
+        local = torch.stack([m for m, _ in pairs] + [f for _, f in pairs])
+        # Condition 2: the group's maximum, before any rank quantizes; and, in the same call,
+        # whether any rank's part of a tensor is not finite. One small tensor for all the
+        # tensors of the stage's expert bucket groups.
+        torch.distributed.all_reduce(local, op=torch.distributed.ReduceOp.MAX, group=chunk.process_group)
+        n = len(entries)
+        chunk.nonfinite = local[n:].amax() if n else None
         for i, e in enumerate(entries):
             group_max = local[i]
-            e.scale_inv = scale_inv_from_group_max(group_max)
             e.valid = False
             e.used = False
             plan = e.bucket_plan
-            quantize_range_into(plan.bucket.param_data[e.lo : e.hi], group_max, plan.u8[e.lo : e.hi])
-        for g in groups:
+            scale_inv = quantize_range_into(
+                plan.bucket.param_data[e.lo : e.hi], group_max, plan.u8[e.lo : e.hi]
+            )
+            e.scale_inv = scale_inv if scale_inv is not None else scale_inv_from_group_max(group_max)
+        for g in chunk.groups:
             g._primus_fp8_gather.fresh = True
+
+
+def _nonfinite(chunk: _Chunk) -> bool:
+    """Whether the latest optimizer step left a non-finite expert weight on some rank of the
+    group. Read from the device once per step and chunk, by whichever gather is dispatched
+    first; every rank of the group reads the same reduced value, so all decide alike."""
+    st = STATE
+    if chunk.nonfinite_step != st.step:
+        chunk.nonfinite_step = st.step
+        chunk.nonfinite_host = chunk.nonfinite is not None and read_flag(chunk.nonfinite)
+        if chunk.nonfinite_host:
+            warning_rank_all(
+                f"{TAG} rank={st.rank} step={st.step}: an expert weight is not finite on a rank of the expert "
+                "data-parallel group; this step's expert gather is the BFloat16 one."
+            )
+    return chunk.nonfinite_host
 
 
 # ---------------------------------------------------------------------------
@@ -327,32 +478,37 @@ def make_start_param_sync(original):
     from torch.distributed.distributed_c10d import _coalescing_manager
 
     def start_param_sync(self, force_sync: bool = False):
-        gs: Optional[_GroupState] = self.__dict__.get("_primus_fp8_gather")
+        gs: Optional[_GroupState] = self.__dict__.get("_primus_fp8_gather") if STATE.enabled else None
         if gs is None:
             return original(self, force_sync=force_sync)
         if force_sync:
             # A caller that turns the hooks off needs the whole BFloat16 buffer (evaluation,
             # checkpoint, weight hash, shutdown). Finish a pending uint8 gather, then run the
-            # synchronous BFloat16 gather exactly as today; the cache of this step is then
-            # rebuilt by today's quantize.
-            if self.param_gather_handle is not None and gs.inflight_u8 and not gs.with_bf16:
-                self.param_gather_handle.wait()
-                self.param_gather_handle = None
+            # synchronous BFloat16 gather unchanged; the cache of this step is then rebuilt by
+            # the whole-tensor quantize.
             if gs.inflight_u8 and not gs.with_bf16:
+                if self.param_gather_handle is not None:
+                    self.param_gather_handle.wait()
+                    self.param_gather_handle = None
                 gs.inflight_u8 = False
                 for plan in gs.plans:
                     for e in plan.entries:
                         e.valid = False
             return original(self, force_sync=True)
-        if not gs.fresh or get_num_microbatches() == 1:
-            # No shard was quantized for this step (first step, or after a forced gather), or
-            # the direct path will read the BFloat16 weights: today's gather.
+        if not gs.fresh or get_num_microbatches() == 1 or _nonfinite(gs.chunk):
+            # No shard was quantized for this step (first step, or after a forced gather), the
+            # direct path will read the BFloat16 weights, or a weight is not finite: the
+            # BFloat16 gather.
+            gs.fresh = False
             gs.inflight_u8 = False
             return original(self, force_sync=False)
 
         assert self.param_gather_handle is None
+        st = STATE
+        if st.check_steps > 0 and st.check_first_step is None:
+            st.check_first_step = st.step
         group = self.intra_distributed_optimizer_instance_group
-        check = STATE.checking()
+        check = st.checking()
         with _coalescing_manager(group, async_ops=True) as cm:
             for idx, plan in enumerate(gs.plans):
                 pgb.dist_all_gather_func(plan.u8, plan.u8_shard, group=group, async_op=True)
@@ -375,6 +531,7 @@ def make_start_param_sync(original):
         gs.fresh = False
         gs.inflight_u8 = True
         gs.with_bf16 = check
+        return None
 
     start_param_sync._primus_expert_fp8_gather = True
     return start_param_sync
@@ -383,13 +540,14 @@ def make_start_param_sync(original):
 def make_post_param_sync(original):
     def _post_param_sync(self):
         original(self)
-        gs: Optional[_GroupState] = self.__dict__.get("_primus_fp8_gather")
+        gs: Optional[_GroupState] = self.__dict__.get("_primus_fp8_gather") if STATE.enabled else None
         if gs is not None and gs.inflight_u8:
             gs.inflight_u8 = False
             for plan in gs.plans:
                 for e in plan.entries:
                     e.valid = True
                     e.used = False
+        return None
 
     _post_param_sync._primus_expert_fp8_gather = True
     return _post_param_sync
@@ -401,7 +559,7 @@ def make_post_param_sync(original):
 def make_prepare_weights(original):
     def prepare_weights(self, x, turbo_op: str = "grouped_gemm", weight_role: str = "b"):
         st = STATE
-        entry = st.by_module.get(id(self))
+        entry = st.by_module.get(id(self)) if st.enabled else None
         if entry is None or not entry.valid or not self.is_first_microbatch:
             return original(self, x, turbo_op, weight_role)
         entry.valid = False
@@ -410,13 +568,19 @@ def make_prepare_weights(original):
             result = original(self, x, turbo_op, weight_role)
         finally:
             st.current = None
-        if not entry.used:
-            raise RuntimeError(
-                f"{TAG} {entry.name}: this step's expert gather moved 8-bit bytes but the "
-                "weight cache was not rebuilt from them; the BFloat16 weights of the other "
-                "ranks are stale. Refusing to go on."
-            )
-        return result
+        if entry.used:
+            return result
+        # This step's gather moved 8-bit bytes, but the layer did not build its weight cache
+        # from them: it runs outside the tensorwise FP8 path (a per-layer override), so it
+        # reads the BFloat16 weights, and the other ranks' parts of those are stale. Every
+        # rank of the expert data-parallel group reaches this point for the same layer: take
+        # the layer's bucket group off the 8-bit gather for good, gather it in BFloat16 now,
+        # and prepare the weights again from the complete buffer.
+        group = entry.bucket_plan.group
+        _drop_group(group, f"{entry.name} does not build its weight cache from the gathered bytes")
+        group.start_param_sync(force_sync=True)
+        self.is_first_microbatch = True
+        return original(self, x, turbo_op, weight_role)
 
     prepare_weights._primus_expert_fp8_gather = True
     return prepare_weights
@@ -427,17 +591,17 @@ def make_create_quantized_weight_buffers(original, ext):
         weight, dest_dtype, quant_config, disable_parameter_transpose_cache, weight_pad=None
     ):
         st = STATE
-        entry = st.current
+        entry = st.current if st.enabled else None
         if entry is None or weight is not entry.param:
             return original(
                 weight, dest_dtype, quant_config, disable_parameter_transpose_cache, weight_pad=weight_pad
             )
         qc = quant_config.data()
         if qc.granularity != ext.ScalingGranularity.TENSORWISE or not weight_pad or weight.dim() != 3:
-            raise NotImplementedError(
-                f"{TAG} {entry.name}: gathered bytes are placed only into the padded "
-                f"tensorwise cache of a [G, N, K] weight (granularity={qc.granularity}, "
-                f"weight_pad={weight_pad}, shape={tuple(weight.shape)})."
+            # Not the cache the gathered bytes fit: leave it unbuilt here; prepare_weights then
+            # sends the layer's bucket group back to the BFloat16 gather.
+            return original(
+                weight, dest_dtype, quant_config, disable_parameter_transpose_cache, weight_pad=weight_pad
             )
         plan = entry.bucket_plan
         data = place_padded(
@@ -476,25 +640,14 @@ def make_create_quantized_weight_buffers(original, ext):
             elif colwise is not None:
                 pairs.append(("data_t", colwise._data, ref_col._data))
             for what, new, ref in pairs:
-                where = first_difference(
-                    (
-                        new.contiguous().view(torch.uint8).reshape(-1)
-                        if new.dim()
-                        else new.reshape(1).view(torch.uint8)
-                    ),
-                    (
-                        ref.contiguous().view(torch.uint8).reshape(-1)
-                        if ref.dim()
-                        else ref.reshape(1).view(torch.uint8)
-                    ),
-                )
+                where = first_difference(_as_bytes(new), _as_bytes(ref))
                 if where is not None:
                     msg = (
                         f"MISMATCH step={st.step} rank={st.rank} tensor={entry.name} what={what} "
                         f"first_differing_byte={where} shape_new={tuple(new.shape)} "
                         f"shape_ref={tuple(ref.shape)}"
                     )
-                    _log(msg)
+                    warning_rank_all(f"{TAG} {msg}")
                     raise RuntimeError(f"{TAG} {msg}")
         return rowwise, colwise
 
@@ -512,12 +665,14 @@ def _owns_expert_buffers(optimizer) -> bool:
 
 
 def make_step_with_ready_grads(original):
+    from megatron.core.num_microbatches_calculator import get_num_microbatches
+
     def step_with_ready_grads(self):
         result = original(self)
         # Megatron builds one DistributedOptimizer for the dense buffers and one for the expert
         # buffers and steps them in turn; only the expert one has just written the expert
         # shards back.
-        if not getattr(self, "is_stub_optimizer", False) and _owns_expert_buffers(self):
+        if STATE.enabled and not getattr(self, "is_stub_optimizer", False) and _owns_expert_buffers(self):
             if STATE.owner is None:
                 STATE.owner = id(self)
             elif STATE.owner != id(self):
@@ -525,7 +680,12 @@ def make_step_with_ready_grads(original):
                     f"{TAG} more than one distributed optimizer owns expert buffers; the 8-bit gather "
                     "handles one."
                 )
-            after_optimizer_step(self)
+            STATE.step += 1
+            # With one micro-batch a step the expert kernels read the BFloat16 weights and the
+            # gather stays the BFloat16 one: no maxima, no all-reduce, no quantize, no buffers.
+            # The count is the same on every rank, so all skip alike.
+            if get_num_microbatches() != 1:
+                after_optimizer_step(self)
         return result
 
     step_with_ready_grads._primus_expert_fp8_gather = True
