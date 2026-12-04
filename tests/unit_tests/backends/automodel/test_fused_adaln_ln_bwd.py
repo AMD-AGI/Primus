@@ -162,3 +162,20 @@ def test_a_modified_norm_keeps_the_stock_forward(norm, how):
     else:
         module.forward = module.forward
     assert not fused_adaln_ln_bwd._eligible(block, hidden, temb)
+
+
+@pytest.mark.parametrize("norm", ["norm1", "norm2", "norm3"])
+def test_a_norm_of_another_class_keeps_the_stock_forward(norm):
+    """The ops compute diffusers' FP32LayerNorm; a subclass with its own forward would be bypassed."""
+    from diffusers.models.normalization import FP32LayerNorm
+
+    class _Norm(FP32LayerNorm):
+        def forward(self, inputs):
+            return super().forward(inputs) * 2
+
+    block = _block()
+    hidden, _, temb, _ = _inputs()
+    old = getattr(block, norm)
+    affine = old.weight is not None
+    setattr(block, norm, _Norm(64, old.eps, elementwise_affine=affine).to("cuda", torch.bfloat16))
+    assert not fused_adaln_ln_bwd._eligible(block, hidden, temb)

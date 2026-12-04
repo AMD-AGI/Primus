@@ -17,9 +17,10 @@ WHAT (no diffusers fork, no kernel in Primus):
   runs as the module does, so a projection routed through ``primus_automodel::kept_linear`` stays kept.
 
   Applies only to the head layout ``qk_rmsnorm_rope_across_heads`` is written for (see its documentation); a Wan
-  model with another head count or head dimension runs the stock processor everywhere. The op reads the weights of
-  ``norm_q`` / ``norm_k`` without calling them, so a norm with forward hooks or a forward set on the instance keeps the
-  stock processor too.
+  model with another head count or head dimension runs the stock processor everywhere. The op computes an RMSNorm
+  with a weight and reads the weights of ``norm_q`` / ``norm_k`` without calling them, so it applies only when both
+  are ``torch.nn.RMSNorm`` (what diffusers builds for ``rms_norm_across_heads``) with a weight and an explicit eps, and
+  without forward hooks or a forward set on the instance; anything else keeps the stock processor.
 
   Declines with a warning when the installed Primus-Turbo has no ``qk_rmsnorm_rope_across_heads``, or when
   ``WanAttnProcessor.__call__`` is not the diffusers code this re-implements (another release, or another patch
@@ -57,8 +58,12 @@ def is_enabled() -> bool:
 def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
     import torch
 
-    norm_q_weight = getattr(getattr(attn, "norm_q", None), "weight", None)
-    norm_k_weight = getattr(getattr(attn, "norm_k", None), "weight", None)
+    norm_q, norm_k = getattr(attn, "norm_q", None), getattr(attn, "norm_k", None)
+    # the op computes an RMSNorm with a weight, as diffusers' torch.nn.RMSNorm for ``rms_norm_across_heads``; another
+    # norm of the same size (a LayerNorm, a subclass with its own forward) keeps the stock processor
+    if type(norm_q) is not torch.nn.RMSNorm or type(norm_k) is not torch.nn.RMSNorm:
+        return False
+    norm_q_weight, norm_k_weight = norm_q.weight, norm_k.weight
     return (
         rotary_emb is not None
         and encoder_hidden_states is None
@@ -72,7 +77,8 @@ def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
         and norm_k_weight is not None
         and norm_q_weight.numel() == _CHANNELS
         and norm_k_weight.numel() == _CHANNELS
-        and attn.norm_q.eps == attn.norm_k.eps
+        and norm_q.eps is not None
+        and norm_q.eps == norm_k.eps
         # the fused op reads the norms' weights and never calls the modules
         and ffn_down_fused.unmodified(attn.norm_q)
         and ffn_down_fused.unmodified(attn.norm_k)

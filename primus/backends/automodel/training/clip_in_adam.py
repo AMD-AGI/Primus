@@ -18,7 +18,7 @@ WHAT (no AutoModel / torch fork):
   * a global optimizer step pre-hook (``torch.optim.optimizer.register_optimizer_step_pre_hook``) runs before the step
     of EVERY torch optimizer: if a clip is pending, it sets ``optimizer.grad_scale = 1 / coef`` for that step when the
     optimizer is the one the clip was kept for, and otherwise applies the clip the usual way first. A step post-hook
-    clears ``grad_scale`` again.
+    clears ``grad_scale`` again and drops the clip; a step that raises keeps it, so a retried step folds it again.
 
   The clip is kept pending only when the previous step (between the last two clip calls) stepped exactly one
   optimizer, that optimizer is a ``torch.optim.AdamW`` with ``fused=True`` and no ``capturable`` / ``differentiable``
@@ -33,7 +33,11 @@ NUMERICS:
   The coefficient is torch's, ``min(1, max_norm / (total_norm + 1e-6))``, kept on the device (no host sync). The fused
   kernel divides the gradient by ``grad_scale`` in fp32 (``g / (1/c)`` against the usual ``g * c``: at most 1 fp32 ulp
   apart). A non-finite norm behaves as torch's clip: a NaN norm gives a NaN scale and NaN updates, an infinite norm a
-  zero coefficient (``grad_scale = inf``, so ``g / inf = 0`` like ``g * 0``, and NaN for an infinite gradient). Between
+  zero coefficient (``grad_scale = inf``, so ``g / inf = 0`` like ``g * 0``, and NaN for an infinite gradient). One
+  limit: a finite total norm above ``max_norm`` times the largest fp32 value gives a coefficient whose
+  fp32 reciprocal overflows, so the step sees zero gradients where the usual clip would leave them at about
+  ``max_norm``. Telling the cases apart would need the norm on the host before every step, the sync this avoids; a
+  norm that large means the run has already diverged. Between
   the clip call and the optimizer step ``p.grad`` holds the unclipped gradient, so code that reads the gradients there
   sees them unclipped.
 
@@ -185,7 +189,7 @@ def _pre_step(optimizer, args, kwargs):
     if pending is None:
         return None
     if pending["target"]() is optimizer and _foldable(optimizer):
-        _state["pending"] = None
+        # the clip stays pending until the step completes (_post_step): a step that raises and is retried folds it again
         # fused Adam takes a float32 scale; it divides each gradient by it
         optimizer.grad_scale = (1.0 / pending["coef"]).to(dtype=torch.float32)
         _state["folded"] = weakref.ref(optimizer)
@@ -199,6 +203,9 @@ def _post_step(optimizer, args, kwargs) -> None:
     if folded is not None and folded() is optimizer:
         optimizer.grad_scale = None
         _state["folded"] = None
+        pending = _state["pending"]
+        if pending is not None and pending["target"]() is optimizer:
+            _state["pending"] = None
 
 
 def install(utils_module=None) -> bool:

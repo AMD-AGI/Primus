@@ -158,3 +158,82 @@ def test_a_modified_module_the_fused_forward_skips_is_not_eligible(where, how):
     else:
         module.forward = module.forward
     assert not ffn_down_fused.down_projection_ok(block)
+
+
+class _Blocks(torch.nn.Module):
+    """Two Wan blocks under ``blocks``, the attribute the Wan keep policy wraps."""
+
+    def __init__(self):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList(_block("cuda", seed) for seed in (0, 3))
+
+    def forward(self, hidden, enc, temb, rot):
+        for block in self.blocks:
+            hidden = block(hidden, enc, temb, rot)
+        return hidden
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("with_adaln", [False, True], ids=["ffn_down_fused", "with_fused_adaln_ln_bwd"])
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_the_kept_op_does_not_run_again_in_the_recompute(restore_forward, monkeypatch, with_adaln, compiled):
+    """The option's contract: under full activation checkpointing with the keep policy, the fused op runs once per
+    block (forward only, its output kept) instead of twice, with the gradients of an unwrapped model; with the block
+    compiled inside its checkpoint wrapper and composed with the fused adaLN forward too."""
+    helpers = pytest.importorskip("nemo_automodel.components.distributed.activation_checkpointing")
+    from torch._dynamo.utils import counters
+
+    from primus.backends.automodel.distributed import activation_checkpointing as ac
+    from primus.backends.automodel.models.wan import fused_adaln_ln_bwd
+
+    impl = pytest.importorskip("primus_turbo.pytorch.kernels.gated_residual.ffn_down_gated_residual_impl")
+    calls = {"n": 0}
+    original = impl._forward_impl
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(impl, "_forward_impl", counted)
+    if with_adaln:
+        assert fused_adaln_ln_bwd.install() is True
+    assert ffn_down_fused.ensure() is True
+
+    torch.manual_seed(0)
+    reference, full, keep = _Blocks(), _Blocks(), _Blocks()
+    full.load_state_dict(reference.state_dict())
+    keep.load_state_dict(reference.state_dict())
+    helpers.apply_full_layer_checkpointing_to_layers(full, list(full.blocks))
+    ac.apply_keeping_self_attention(
+        helpers, keep, ("blocks",), log_prefix="[test]", extra_ops=ffn_down_fused.KEPT_OPS
+    )
+    if compiled:
+        torch._dynamo.reset()
+        counters.clear()
+        for block in reference.blocks:
+            block.compile()
+        for model in (full, keep):
+            for block in model.blocks:
+                block._checkpoint_wrapped_module.compile()
+
+    hidden, enc, temb, rot = _inputs("cuda")
+
+    def run(model):
+        calls["n"] = 0
+        h = hidden.detach().clone().requires_grad_()
+        out = model(h, enc.detach(), temb.detach(), rot)
+        out.float().square().sum().backward()
+        return calls["n"], [h.grad] + [p.grad for p in model.parameters()]
+
+    calls_ref, grads_ref = run(reference)
+    calls_full, grads_full = run(full)
+    calls_keep, grads_keep = run(keep)
+    # two blocks: full AC runs the op in the forward and again in the recompute; the keep policy hands its output back
+    assert (calls_ref, calls_full, calls_keep) == (2, 4, 2)
+    if compiled:
+        assert not counters["graph_break"]
+    for g_ref, g_full, g_keep in zip(grads_ref, grads_full, grads_keep):
+        assert (g_ref is None) == (g_keep is None)
+        if g_ref is not None:
+            torch.testing.assert_close(g_keep, g_ref)
+            torch.testing.assert_close(g_full, g_ref)

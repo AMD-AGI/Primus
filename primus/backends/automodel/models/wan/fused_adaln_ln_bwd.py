@@ -14,7 +14,7 @@ WHAT (NO diffusers fork, no kernel in Primus):
   Replaces ``WanTransformerBlock.forward`` with the stock math in which norm1, norm3 and norm2 + the self-attention gated
   residual go through Primus-Turbo's ``adaln_modulate_bsh`` / ``adaln_modulate_bsh_alias`` / ``ln_gated_residual_bsh``
   (forward = the same torch expression Inductor already fuses; backward = one Triton pass). Only the stock bf16 path qualifies (``temb`` of
-  rank 3, bf16 CUDA hidden states, ``nn.LayerNorm`` norms: no affine for norm1 / norm3, affine or ``nn.Identity`` for
+  rank 3, bf16 CUDA hidden states, diffusers' ``FP32LayerNorm`` norms: no affine for norm1 / norm3, affine or ``nn.Identity`` for
   norm2, no DTensor weights, and, since the fused forward does not call the three norms, none with forward hooks or a
   forward set on the instance); every other call keeps the forward it replaced. When ``primus_wan.ac_keep_ffn_down_fused``
   is in use (``ffn_down_fused.in_use()``, decided by the Wan parallelizer), the last step calls that op, so the two
@@ -49,13 +49,15 @@ def is_enabled() -> bool:
 def _eligible(block, hidden_states, temb) -> bool:
     import torch
     import torch.nn as nn
+    from diffusers.models.normalization import FP32LayerNorm
 
+    # the Turbo ops compute diffusers' FP32LayerNorm (the Wan block's norms); a subclass with its own forward does not
     def plain_ln(m):
-        return isinstance(m, nn.LayerNorm) and m.weight is None and m.bias is None
+        return type(m) is FP32LayerNorm and m.weight is None and m.bias is None
 
     n2 = block.norm2
     n2_ok = type(n2) is nn.Identity or (
-        isinstance(n2, nn.LayerNorm)
+        type(n2) is FP32LayerNorm
         and n2.weight is not None
         and n2.bias is not None
         and not ffn_down_fused.is_dtensor(n2.weight)

@@ -316,3 +316,95 @@ def test_the_fold_needs_fp32_gradients_and_exactly_the_clipped_parameters():
     low = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
     low.grad = torch.zeros_like(low)
     assert not clip_in_adam._fp32_grads([*params, low])
+
+
+@needs_fused
+def test_a_folded_step_that_raises_is_retried_with_the_clip():
+    """A step that raises after the global pre-hook, before Adam reads the gradients, keeps the pending clip, so its
+    retry folds it again instead of using unclipped gradients."""
+
+    def run(fold):
+        params = _params()
+        opt = torch.optim.AdamW(params, lr=1e-2, fused=True)
+        fail = {"once": False}
+
+        def flaky(optimizer, args, kwargs):  # per-optimizer pre-hooks run after the global ones
+            if fail["once"]:
+                fail["once"] = False
+                raise RuntimeError("transient")
+
+        opt.register_step_pre_hook(flaky)
+        utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
+        if fold:
+            assert clip_in_adam.install(utils_module=utils)
+        try:
+            for step in range(STEPS):
+                _set_grads(params, step, 10.0)
+                utils._clip_grad_norm_impl(params, 1.0)
+                if step == STEPS - 1:
+                    fail["once"] = True
+                    with pytest.raises(RuntimeError, match="transient"):
+                        opt.step()
+                opt.step()
+                assert getattr(opt, "grad_scale", None) is None
+        finally:
+            clip_in_adam.uninstall()
+        return [p.detach().clone() for p in params]
+
+    for x, y in zip(run(False), run(True)):
+        torch.testing.assert_close(x, y, rtol=0, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_dtensor_gradients_with_automodels_clip_match_the_usual_clip():
+    """FSDP2's case: CUDA DTensor parameters and gradients, AutoModel's own clip (FP64 norm), fused AdamW; the fold
+    matches the usual clip over several steps and defers the multiply from the second step on."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    fake_pg = pytest.importorskip("torch.testing._internal.distributed.fake_pg")
+    am_utils = pytest.importorskip("nemo_automodel.components.training.utils")
+    if dist.is_initialized():
+        pytest.skip("a process group is already initialized")
+    dist.init_process_group("fake", store=fake_pg.FakeStore(), rank=0, world_size=4)
+    try:
+        mesh = init_device_mesh("cuda", (4,))
+
+        def run(fold):
+            torch.manual_seed(0)
+            local = [torch.randn(16, 8, device="cuda") for _ in range(4)]
+            params = [
+                torch.nn.Parameter(DTensor.from_local(t, mesh, [Shard(0)], run_check=False)) for t in local
+            ]
+            opt = torch.optim.AdamW(params, lr=1e-2, weight_decay=0.01, fused=True)
+            utils = types.SimpleNamespace(_clip_grad_norm_impl=am_utils._clip_grad_norm_impl)
+            if fold:
+                assert clip_in_adam.install(utils_module=utils)
+            deferred, norms = [], []
+            try:
+                for step in range(STEPS):
+                    gen = torch.Generator(device="cuda").manual_seed(100 + step)
+                    for p in params:
+                        g = torch.randn(p.to_local().shape, generator=gen, device="cuda") * 10.0
+                        p.grad = DTensor.from_local(g, mesh, [Shard(0)], run_check=False)
+                    raw = [p.grad.to_local().clone() for p in params]
+                    norm = utils._clip_grad_norm_impl(params, 1.0)
+                    norms.append(norm.full_tensor() if isinstance(norm, DTensor) else norm)
+                    deferred.append(all(torch.equal(p.grad.to_local(), r) for p, r in zip(params, raw)))
+                    opt.step()
+                    assert getattr(opt, "grad_scale", None) is None
+            finally:
+                clip_in_adam.uninstall()
+            return norms, deferred, [p.detach().to_local().clone() for p in params]
+
+        norms_a, deferred_a, a = run(False)
+        norms_b, deferred_b, b = run(True)
+        assert not any(deferred_a)
+        assert deferred_b == [False] + [True] * (STEPS - 1)
+        for x, y in zip(norms_a, norms_b):
+            assert torch.equal(x, y)
+        for x, y in zip(a, b):
+            torch.testing.assert_close(x, y, rtol=0, atol=1e-6)
+    finally:
+        dist.destroy_process_group()

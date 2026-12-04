@@ -74,14 +74,13 @@ class TestPatchConditions:
 
 
 def _attn(heads=40, channels=5120, fused=True, cross=False):
-    norm = SimpleNamespace(weight=torch.ones(channels), eps=1e-6)
     return SimpleNamespace(
         fused_projections=fused,
         is_cross_attention=cross,
         add_k_proj=None,
         heads=heads,
-        norm_q=norm,
-        norm_k=SimpleNamespace(weight=torch.ones(channels), eps=1e-6),
+        norm_q=torch.nn.RMSNorm(channels, eps=1e-6),
+        norm_k=torch.nn.RMSNorm(channels, eps=1e-6),
     )
 
 
@@ -122,6 +121,27 @@ class TestQkNormRopeEligibility:
         assert not f._eligible(attn, hidden, encoder, None if change == "no_rope" else rope)
 
     @pytest.mark.parametrize("norm", ["norm_q", "norm_k"])
+    @pytest.mark.parametrize("other", ["layer_norm", "subclass", "no_weight", "no_eps"])
+    def test_a_norm_that_is_not_the_rms_norm_the_op_computes_keeps_the_stock_path(self, norm, other):
+        from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
+
+        class _RMSNorm(torch.nn.RMSNorm):
+            pass
+
+        hidden, rope = self._args()
+        attn = _attn()
+        replacement = {
+            "layer_norm": lambda: torch.nn.LayerNorm(5120, eps=1e-6),
+            "subclass": lambda: _RMSNorm(5120, eps=1e-6),
+            "no_weight": lambda: torch.nn.RMSNorm(5120, eps=1e-6, elementwise_affine=False),
+            "no_eps": lambda: torch.nn.RMSNorm(5120),
+        }[other]()
+        setattr(attn, norm, replacement)
+        if other == "no_eps":  # both norms without an explicit eps: equal, but the op needs a number
+            attn.norm_q = attn.norm_k = replacement
+        assert not f._eligible(attn, hidden, None, rope)
+
+    @pytest.mark.parametrize("norm", ["norm_q", "norm_k"])
     @pytest.mark.parametrize("how", ["forward_hook", "pre_hook", "instance_forward"])
     def test_a_modified_norm_keeps_the_stock_path(self, norm, how):
         """The op reads the norms' weights without calling them, so a hook or an instance forward would be skipped."""
@@ -129,8 +149,6 @@ class TestQkNormRopeEligibility:
 
         hidden, rope = self._args()
         attn = _attn()
-        attn.norm_q = torch.nn.RMSNorm(5120, eps=1e-6)
-        attn.norm_k = torch.nn.RMSNorm(5120, eps=1e-6)
         assert f._eligible(attn, hidden, None, rope)
         module = getattr(attn, norm)
         if how == "forward_hook":
