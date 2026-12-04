@@ -9,8 +9,10 @@
 The patch module is loaded by path (importing the patches package imports every patch module).
 """
 import ast
+import functools
 import importlib.util
 import os
+import sys
 import types
 
 import pytest
@@ -53,10 +55,15 @@ def args(**changes):
     return types.SimpleNamespace(**{**GOOD, **changes})
 
 
+def patch_function(mod):
+    return getattr(mod.patch_output_wgrad_deferral, "__wrapped__", mod.patch_output_wgrad_deferral)
+
+
 def test_the_supported_configuration_is_accepted(mod):
     mod.validate_output_wgrad_deferral(args())
     mod.validate_output_wgrad_deferral(args(grad_accum_group=0))
     mod.validate_output_wgrad_deferral(args(grad_accum_group=1))
+    mod.validate_output_wgrad_deferral(args(defer_output_wgrad_check=3, defer_output_wgrad_microbatches=2))
     mod.validate_output_wgrad_deferral(args(defer_output_wgrad_compute=False))
 
 
@@ -66,13 +73,27 @@ def test_the_supported_configuration_is_accepted(mod):
         (dict(grad_accum_group=2), "grad_accum_group"),
         (dict(grad_accum_group=8), "grad_accum_group"),
         (dict(pipeline_model_parallel_size=1), "two pipeline stages"),
+        (dict(virtual_pipeline_model_parallel_size=2), "non-interleaved"),
+        (dict(num_layers_per_virtual_pipeline_stage=4), "non-interleaved"),
+        (dict(patch_zero_bubble=True), "non-interleaved"),
+        (dict(patch_primus_pipeline=True), "non-interleaved"),
+        (dict(enable_cuda_graph=True), "non-interleaved"),
+        (dict(external_cuda_graph=True), "non-interleaved"),
+        (dict(cuda_graph_impl="local"), "non-interleaved"),
+        (dict(use_megatron_fsdp=True), "non-interleaved"),
+        (dict(use_torch_fsdp2=True), "non-interleaved"),
         (dict(gradient_accumulation_fusion=True), "gradient_accumulation_fusion"),
         (dict(defer_embedding_wgrad_compute=True), "defer_embedding_wgrad_compute"),
+        (dict(overlap_grad_reduce=False), "overlap_grad_reduce"),
         (dict(align_grad_reduce=False), "align_grad_reduce"),
         (dict(tensor_model_parallel_size=2), "tensor parallel size 1"),
         (dict(fp8_output_proj=True), "fp8_output_proj"),
         (dict(mtp_num_layers=1), "multi-token prediction"),
         (dict(untie_embeddings_and_output_weights=False), "untie_embeddings_and_output_weights"),
+        (dict(defer_output_wgrad_check=-1), "defer_output_wgrad_check must be a non-negative integer"),
+        (dict(defer_output_wgrad_check="3"), "defer_output_wgrad_check must be a non-negative integer"),
+        (dict(defer_output_wgrad_microbatches=-2), "defer_output_wgrad_microbatches must be a non-negative"),
+        (dict(defer_output_wgrad_microbatches=1.5), "defer_output_wgrad_microbatches must be a non-negative"),
     ],
 )
 def test_unsupported_configurations_are_refused(mod, change, word):
@@ -80,9 +101,58 @@ def test_unsupported_configurations_are_refused(mod, change, word):
         mod.validate_output_wgrad_deferral(args(**change))
 
 
-def test_the_side_options_need_the_main_one(mod):
+@pytest.mark.parametrize("side", [dict(defer_output_wgrad_check=2), dict(defer_output_wgrad_microbatches=3)])
+def test_a_side_option_without_the_option_is_refused_from_the_patch_itself(mod, side, monkeypatch):
+    """The refusal is reachable: the patch's condition is true for a side option alone, and the
+    patch validates before it imports or installs anything."""
+    values = {**GOOD, "defer_output_wgrad_compute": False, **side}
+    monkeypatch.setattr(mod, "get_param", lambda ctx, name, default=None: values.get(name, default))
+    monkeypatch.setattr(mod, "get_args", lambda ctx: types.SimpleNamespace(**values))
+    assert mod._needs_patch(None)
     with pytest.raises(ValueError, match="need defer_output_wgrad_compute"):
-        mod.validate_output_wgrad_deferral(args(defer_output_wgrad_compute=False, defer_output_wgrad_check=2))
+        patch_function(mod)(None)
+
+
+def test_the_patch_does_not_run_when_nothing_is_set_and_switches_an_earlier_run_off(mod, monkeypatch):
+    values = {**GOOD, "defer_output_wgrad_compute": False}
+    monkeypatch.setattr(mod, "get_param", lambda ctx, name, default=None: values.get(name, default))
+    monkeypatch.setattr(mod, "get_args", lambda ctx: types.SimpleNamespace(**values))
+    monkeypatch.delitem(sys.modules, mod._IMPL, raising=False)
+    assert not mod._needs_patch(None)
+    # an earlier training of this process left the deferral installed and on
+    state = types.SimpleNamespace(enabled=True, calls=[])
+    state.reset = lambda enabled=False, **kw: (
+        state.calls.append(enabled),
+        setattr(state, "enabled", enabled),
+    )
+    monkeypatch.setitem(sys.modules, mod._IMPL, types.SimpleNamespace(STATE=state))
+    assert mod._needs_patch(None)
+    patch_function(mod)(None)  # option off: nothing is imported or installed
+    assert state.calls == [False] and state.enabled is False and not mod._needs_patch(None)
+
+
+def test_a_wrapper_already_around_start_grad_sync_is_detected(mod):
+    """On the last stage the option replaces DistributedDataParallel.start_grad_sync, so the
+    patch refuses to install over a method that is not the class's own."""
+
+    class DistributedDataParallel:
+        def start_grad_sync(self, *unused):
+            return None
+
+    own = DistributedDataParallel.start_grad_sync
+    assert mod.is_megatron_method(own, DistributedDataParallel, "start_grad_sync")
+
+    def plain_wrapper(self, *a):
+        return own(self, *a)
+
+    @functools.wraps(own)
+    def wraps_wrapper(self, *a):
+        return own(self, *a)
+
+    renamed = lambda self, *a: own(self, *a)  # noqa: E731
+    renamed.__name__ = "start_grad_sync"
+    for wrapper in (plain_wrapper, wraps_wrapper, renamed):
+        assert not mod.is_megatron_method(wrapper, DistributedDataParallel, "start_grad_sync")
 
 
 def test_registration_is_readable_by_the_start_grad_sync_wiring_test(mod):

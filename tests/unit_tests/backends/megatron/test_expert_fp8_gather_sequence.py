@@ -143,7 +143,7 @@ class Bucket:
 
 def make_group_class():
     class Group:
-        """Megatron's _ParamAndGradBucketGroup, the parts read: param_and_grad_buffer.py:378-592."""
+        """Megatron's _ParamAndGradBucketGroup, the parts read."""
 
         def __init__(self, buckets, pg, rank):
             self.buckets = buckets
@@ -202,7 +202,7 @@ class QT:
 def make_ext():
     ext = types.ModuleType("primus.backends.megatron.core.extensions.primus_turbo")
     ext.fp8_enabled = True
-    ext.today_calls = 0
+    ext.whole_calls = 0
 
     class Gran:
         TENSORWISE = "tensorwise"
@@ -212,8 +212,8 @@ def make_ext():
             return types.SimpleNamespace(granularity=Gran.TENSORWISE, block_size=None)
 
     def _maybe_create_quantized_weight_buffers(weight, dest_dtype, quant_config, disable_t, weight_pad=None):
-        ext.today_calls += 1
-        data, sinv = refquant.quantize_today(
+        ext.whole_calls += 1
+        data, sinv = refquant.quantize_whole(
             weight.detach(), weight_pad.get("pad_align_last", 0), weight_pad.get("pad_align_penultimate", 0)
         )
         row = QT(data.view(dest_dtype), sinv)
@@ -254,8 +254,10 @@ class Rank:
         sys.modules[spec.name] = self.impl
         spec.loader.exec_module(self.impl)
         self.impl.quantize_with_partials = refquant.quantize_with_partials
-        self.impl.STATE.enabled, self.impl.STATE.check_steps = True, check_steps
+        self.impl.STATE.reset(enabled=True, check_steps=check_steps)
         self.ext = make_ext()
+        self.impl.get_ext = lambda: self.ext
+        self.all_reduces = 0
         Group = make_group_class()
         Group.start_param_sync = self.impl.make_start_param_sync(Group.start_param_sync)
         Group._post_param_sync = self.impl.make_post_param_sync(Group._post_param_sync)
@@ -350,26 +352,39 @@ def sim(monkeypatch):
         monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
         monkeypatch.setattr(torch.distributed, "get_rank", lambda: _tls.rank)
         ranks = [Rank(r, world, check_steps, chained) for r in range(RANKS)]
-        # each rank's module resolves `ext` through sys.modules at setup time: give each its own
         world.nmb = nmb
         return world, ranks
 
     return build
 
 
-def set_ext(monkeypatch, rank):
-    pkg = types.ModuleType("primus.backends.megatron.core.extensions")
-    pkg.primus_turbo = rank.ext
-    for name in ("primus", "primus.backends", "primus.backends.megatron", "primus.backends.megatron.core"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    monkeypatch.setitem(sys.modules, "primus.backends.megatron.core.extensions", pkg)
-    monkeypatch.setitem(sys.modules, "primus.backends.megatron.core.extensions.primus_turbo", rank.ext)
+def in_threads(ranks, work):
+    """Every rank at once, each in its own thread (a collective needs all of them)."""
+    errors = []
+
+    def run(rank):
+        try:
+            _tls.rank = rank.rank
+            work(rank)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+            rank.world.barrier.abort()
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in ranks]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errors, errors
 
 
-def optimizer_step(monkeypatch, ranks, seed):
-    """All ranks step: dense optimizer, then the expert one (copy-back, then the new path's work)."""
+def optimizer_step(monkeypatch, ranks, seed, plant=None):
+    """All ranks step: dense optimizer, then the expert one (copy-back, then the new path's work).
+    ``plant``: (layer, flat index, value) written into the new weights first."""
     g = torch.Generator().manual_seed(seed)
     masters = [(torch.randn(G * (N1 + N2) * K, generator=g) * 0.02).to(torch.bfloat16) for _ in range(LAYERS)]
+    if plant is not None:
+        masters[plant[0]][plant[1]] = plant[2]
     errors = []
 
     def run(rank):
@@ -382,17 +397,14 @@ def optimizer_step(monkeypatch, ranks, seed):
             errors.append(e)
             rank.world.barrier.abort()
 
-    # setup resolves the extension module by import: one rank at a time for the first step
-    if not ranks[0].impl.STATE.setup_done:
-        for rank in ranks:
-            set_ext(monkeypatch, rank)
-            _tls.rank = rank.rank
-            rank.impl._setup(rank.expert_optimizer)
     threads = [threading.Thread(target=run, args=(r,)) for r in ranks]
     for t in threads:
         t.start()
     for t in threads:
         t.join(30)
+    real = [e for e in errors if not isinstance(e, threading.BrokenBarrierError)]
+    if real:
+        raise real[0]
     assert not errors, errors
     return masters
 
@@ -450,7 +462,7 @@ def end_of_step(ranks):
 def expect(masters, layer, role):
     n2 = G * N2 * K
     w = masters[layer][:n2].view(G, N2, K) if role == "fc2" else masters[layer][n2:].view(G, N1, K)
-    return refquant.quantize_today(
+    return refquant.quantize_whole(
         w, PADS[role].get("pad_align_last", 0), PADS[role].get("pad_align_penultimate", 0)
     )
 
@@ -465,17 +477,17 @@ def assert_caches(used, masters):
 
 
 @pytest.mark.parametrize("chained", [True, False])
-def test_steps_gather_uint8_and_build_today_s_cache(sim, monkeypatch, chained):
+def test_steps_gather_uint8_and_build_the_default_cache(sim, monkeypatch, chained):
     world, ranks = sim(chained=chained)
     masters = optimizer_step(monkeypatch, ranks, 1)  # step 1 ends; hooks are off during step 1
     for step in range(2, 5):
         world.gathered.clear()
-        today_before = [r.ext.today_calls for r in ranks]
+        whole_before = [r.ext.whole_calls for r in ranks]
         used = forward(ranks, early=not chained)  # the last stage's early gather issues first
-        assert_caches(used, masters)  # the cache equals today's, on every rank
+        assert_caches(used, masters)  # the cache equals the default one, on every rank
         assert [d for d, _ in world.gathered] == ["torch.uint8"] * LAYERS  # only 8-bit gathers
         assert sum(b for _, b in world.gathered) == LAYERS * G * (N1 + N2) * K  # half the BFloat16 bytes
-        assert [r.ext.today_calls for r in ranks] == today_before  # today's quantize never ran
+        assert [r.ext.whole_calls for r in ranks] == whole_before  # the whole-tensor quantize never ran
         forward(ranks, first_microbatch=False)  # later micro-batches reuse the cache
         end_of_step(ranks)
         masters = optimizer_step(monkeypatch, ranks, step)
@@ -485,19 +497,22 @@ def test_steps_gather_uint8_and_build_today_s_cache(sim, monkeypatch, chained):
     assert not torch.equal(stale[n // RANKS :], masters[0][n // RANKS :])  # the rest: never gathered
 
 
-def test_self_check_compares_and_passes(sim, monkeypatch):
-    world, ranks = sim(check_steps=3)
+@pytest.mark.parametrize("check_steps", [1, 3])
+def test_self_check_compares_exactly_its_number_of_gathers(sim, monkeypatch, check_steps):
+    """check N compares N steps' gathers, counted from the first 8-bit one (step 2: the first
+    optimizer step's result), not N - 1."""
+    world, ranks = sim(check_steps=check_steps)
     masters = optimizer_step(monkeypatch, ranks, 1)
-    for step in (2, 3, 4):
+    for step in (2, 3, 4, 5):
         world.gathered.clear()
-        before = [r.ext.today_calls for r in ranks]
+        before = [r.ext.whole_calls for r in ranks]
         used = forward(ranks)
         assert_caches(used, masters)
-        checking = step <= 3
+        checking = step <= 1 + check_steps
         kinds = sorted(set(d for d, _ in world.gathered))
         assert kinds == (["torch.bfloat16", "torch.uint8"] if checking else ["torch.uint8"])
-        # while checking, today's quantize runs beside every placement and is compared with it
-        assert [r.ext.today_calls - b for r, b in zip(ranks, before)] == [
+        # while checking, the whole-tensor quantize runs beside every placement and is compared with it
+        assert [r.ext.whole_calls - b for r, b in zip(ranks, before)] == [
             2 * LAYERS if checking else 0
         ] * RANKS
         end_of_step(ranks)
@@ -509,7 +524,6 @@ def test_self_check_fails_on_a_planted_byte(sim, monkeypatch):
     optimizer_step(monkeypatch, ranks, 1)
     plan = ranks[2].groups[1]._primus_fp8_gather.plans[0]
     plan.u8_shard[11] ^= 1  # one byte of rank 2's shard of layer 1
-    G * (N1 + N2) * K
     with pytest.raises(RuntimeError) as err:
         forward(ranks)
     msg = str(err.value)
@@ -517,7 +531,7 @@ def test_self_check_fails_on_a_planted_byte(sim, monkeypatch):
     assert "first_differing_byte=" in msg and "rank=0" in msg  # rank 0 is the first to read layer 1's cache
 
 
-def test_forced_gather_restores_bfloat16_and_today_s_quantize(sim, monkeypatch):
+def test_forced_gather_restores_bfloat16_and_the_whole_tensor_quantize(sim, monkeypatch):
     world, ranks = sim()
     optimizer_step(monkeypatch, ranks, 1)
     forward(ranks)
@@ -527,12 +541,12 @@ def test_forced_gather_restores_bfloat16_and_today_s_quantize(sim, monkeypatch):
     for rank in ranks:
         for layer, master in zip(rank.layers, masters):
             assert torch.equal(layer["bucket"].param_data, master)  # the whole buffer is current
-    before = [r.ext.today_calls for r in ranks]
+    before = [r.ext.whole_calls for r in ranks]
     world.gathered.clear()
-    used = forward(ranks)  # next forward: no gather, today's quantize
+    used = forward(ranks)  # next forward: no gather, the whole-tensor quantize
     assert_caches(used, masters)
     assert world.gathered == []
-    assert [r.ext.today_calls - b for r, b in zip(ranks, before)] == [2 * LAYERS] * RANKS
+    assert [r.ext.whole_calls - b for r, b in zip(ranks, before)] == [2 * LAYERS] * RANKS
     end_of_step(ranks)
     masters = optimizer_step(monkeypatch, ranks, 3)  # and the 8-bit path resumes
     world.gathered.clear()
@@ -549,18 +563,18 @@ def test_forced_gather_while_the_uint8_gather_is_pending(sim, monkeypatch):
     for rank in ranks:
         for layer, master in zip(rank.layers, masters):
             assert torch.equal(layer["bucket"].param_data, master)
-    before = [r.ext.today_calls for r in ranks]
+    before = [r.ext.whole_calls for r in ranks]
     assert_caches(forward(ranks), masters)
-    assert [r.ext.today_calls - b for r, b in zip(ranks, before)] == [2 * LAYERS] * RANKS
+    assert [r.ext.whole_calls - b for r, b in zip(ranks, before)] == [2 * LAYERS] * RANKS
 
 
-def test_first_step_and_one_micro_batch_take_today_s_path(sim, monkeypatch):
+def test_first_step_and_one_micro_batch_take_the_default_path(sim, monkeypatch):
     world, ranks = sim()
     for rank in ranks:  # before any optimizer step: initial weights
         for layer in rank.layers:
             layer["bucket"].param_data.fill_(0.01)
     used = forward(ranks, hooks=False)
-    assert all(r.ext.today_calls == 2 * LAYERS for r in ranks) and world.gathered == []
+    assert all(r.ext.whole_calls == 2 * LAYERS for r in ranks) and world.gathered == []
     masters = optimizer_step(monkeypatch, ranks, 1)
     world.nmb.count = 1  # one micro-batch: the direct path reads BFloat16
     world.gathered.clear()
@@ -570,13 +584,151 @@ def test_first_step_and_one_micro_batch_take_today_s_path(sim, monkeypatch):
         assert torch.equal(rank.layers[0]["bucket"].param_data, masters[0])
 
 
-def test_refuses_when_the_cache_is_not_rebuilt_from_the_gathered_bytes(sim, monkeypatch):
+def threaded_forward(ranks):
+    """One forward of every rank, each in its own thread, layer by layer as the hooks run it."""
+    used = [[] for _ in ranks]
+
+    def work(rank):
+        for layer in range(LAYERS):
+            rank.layers[layer]["group"].finish_param_sync()
+            for role in ("fc1", "fc2"):
+                lin = rank.layers[layer][role]
+                lin.is_first_microbatch = True
+                _, w, _ = lin.prepare_weights(None, "grouped_mlp", role)
+                used[rank.rank].append((layer, role, w))
+
+    in_threads(ranks, work)
+    return used
+
+
+@pytest.mark.parametrize("chained", [True, False])
+def test_a_layer_outside_the_fp8_path_falls_back_to_bfloat16_for_good(sim, monkeypatch, chained):
+    """A covered layer that does not build its cache from the gathered bytes (a per-layer
+    BFloat16 override) reads the BFloat16 weights: its bucket group is gathered in BFloat16 at
+    once, on every rank, and stays on that gather; training goes on with complete weights."""
+    world, ranks = sim(chained=chained)
+    masters = optimizer_step(monkeypatch, ranks, 1)
+    for rank in ranks:
+        rank.ext.fp8_enabled = False  # every expert layer runs outside the FP8 path
+    world.gathered.clear()
+    used = threaded_forward(ranks)
+    n2 = G * N2 * K
+    for per_rank in used:
+        for layer, role, w in per_rank:  # the layer got the BFloat16 parameter, complete
+            want = masters[layer][:n2] if role == "fc2" else masters[layer][n2:]
+            assert torch.equal(w.detach().reshape(-1), want), (layer, role)
+    for rank in ranks:
+        assert rank.impl.STATE.by_module == {} and rank.impl.STATE.chunks == []
+        assert rank.impl.STATE.fallback_groups == len(rank.groups)
+        assert all("_primus_fp8_gather" not in g.__dict__ for g in rank.groups)
+    end_of_step(ranks)
+    masters = optimizer_step(monkeypatch, ranks, 2)  # no chunk is left: no all-reduce, no quantize
+    world.gathered.clear()
+    used = threaded_forward(ranks)
+    assert set(d for d, _ in world.gathered) == {"torch.bfloat16"}  # the BFloat16 gather from now on
+    for per_rank in used:
+        for layer, role, w in per_rank:
+            want = masters[layer][:n2] if role == "fc2" else masters[layer][n2:]
+            assert torch.equal(w.detach().reshape(-1), want), (layer, role)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_a_non_finite_weight_sends_that_step_to_the_bfloat16_gather(sim, monkeypatch, value):
+    """One rank's shard holds a NaN or an infinity after an optimizer step: every rank of the
+    group gathers BFloat16 for that step and builds the cache with the whole-tensor quantize,
+    as with the option off; the next finite step is 8-bit again."""
     world, ranks = sim()
     optimizer_step(monkeypatch, ranks, 1)
+    assert_caches(forward(ranks), ranks[0].masters)
+    end_of_step(ranks)
+    n = G * (N1 + N2) * K
+    masters = optimizer_step(monkeypatch, ranks, 2, plant=(1, n - 7, value))  # in the last rank's shard
+    before = [r.ext.whole_calls for r in ranks]
+    world.gathered.clear()
+    used = forward(ranks)
+    assert [d for d, _ in world.gathered] == ["torch.bfloat16"] * LAYERS  # every layer of the chunk
+    assert [r.ext.whole_calls - b for r, b in zip(ranks, before)] == [2 * LAYERS] * RANKS
+    assert_caches(used, masters)  # the whole-tensor quantize's own result, non-finite or not
     for rank in ranks:
-        rank.ext.fp8_enabled = False  # the forward would read stale BFloat16 weights
-    with pytest.raises(RuntimeError, match="stale"):
+        assert torch.equal(
+            rank.layers[1]["bucket"].param_data.view(torch.int16), masters[1].view(torch.int16)
+        )
+    end_of_step(ranks)
+    masters = optimizer_step(monkeypatch, ranks, 3)
+    world.gathered.clear()
+    assert_caches(forward(ranks), masters)
+    assert [d for d, _ in world.gathered] == ["torch.uint8"] * LAYERS
+
+
+def test_one_micro_batch_a_step_does_no_work_after_the_optimizer_step(sim, monkeypatch):
+    """With one micro-batch the gather stays BFloat16, so nothing is prepared for an 8-bit one:
+    no set-up, no buffers, no all-reduce, no quantize."""
+    world, ranks = sim()
+    world.nmb.count = 1
+    reduces = []
+    real = torch.distributed.all_reduce
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda *a, **k: (reduces.append(1), real(*a, **k))[1]
+    )
+    quantizes = []
+    for rank in ranks:
+        rank.impl.quantize_with_partials = lambda *a, **k: quantizes.append(1)
+    for step in (1, 2):
+        masters = optimizer_step(monkeypatch, ranks, step)
+        world.gathered.clear()
         forward(ranks)
+        assert [d for d, _ in world.gathered] == ["torch.bfloat16"] * LAYERS
+        end_of_step(ranks)
+    assert reduces == [] and quantizes == []
+    for rank in ranks:
+        assert not rank.impl.STATE.setup_done and rank.impl.STATE.chunks == [] and rank.impl.STATE.step == 3
+        assert all("_primus_fp8_gather" not in g.__dict__ for g in rank.groups)
+        assert torch.equal(rank.layers[0]["bucket"].param_data, masters[0])
+
+
+def test_a_group_some_ranks_cannot_cover_is_refused_by_all(sim, monkeypatch):
+    """Whether a bucket group gathers in 8 bits is agreed over the expert data-parallel group at
+    set-up: one rank that cannot (here: a bucket that is not BFloat16) keeps it on the BFloat16
+    gather on every rank, so no rank waits for a gather the others never issue."""
+    world, ranks = sim()
+    odd = ranks[2].layers[1]["bucket"]
+    odd.param_data = odd.param_data.to(torch.float32)  # rank 2 alone cannot cover layer 1's group
+    optimizer_step(monkeypatch, ranks, 1)
+    for rank in ranks:
+        assert rank.impl.STATE.fallback_groups == 1 and len(rank.impl.STATE.by_module) == 2 * (LAYERS - 1)
+        assert "_primus_fp8_gather" not in rank.groups[1].__dict__
+        assert all("_primus_fp8_gather" in rank.groups[i].__dict__ for i in (0, 2))
+
+
+def test_nothing_covered_is_refused_at_set_up(sim, monkeypatch):
+    """The option on a model none of whose expert bucket groups qualifies is an error at the
+    first optimizer step, not a silent no-op."""
+    world, ranks = sim()
+    for rank in ranks:
+        for layer in rank.layers:
+            layer["bucket"].param_data = layer["bucket"].param_data.to(torch.float32)
+    with pytest.raises(
+        RuntimeError, match=r"none of this rank's 3 expert bucket group\(s\) can gather in 8 bits"
+    ):
+        optimizer_step(monkeypatch, ranks, 1)
+
+
+def test_switched_off_the_wrappers_pass_through(sim, monkeypatch):
+    """STATE.enabled is the off switch (a later training of the same process with the option
+    off): the wrappers stay installed and do nothing."""
+    world, ranks = sim()
+    optimizer_step(monkeypatch, ranks, 1)
+    assert_caches(forward(ranks), ranks[0].masters)
+    end_of_step(ranks)
+    for rank in ranks:
+        rank.impl.STATE.reset(enabled=False)
+    masters = optimizer_step(monkeypatch, ranks, 2)
+    before = [r.ext.whole_calls for r in ranks]
+    world.gathered.clear()
+    assert_caches(forward(ranks), masters)
+    assert [d for d, _ in world.gathered] == ["torch.bfloat16"] * LAYERS
+    assert [r.ext.whole_calls - b for r, b in zip(ranks, before)] == [2 * LAYERS] * RANKS
+    assert all(r.impl.STATE.step == 1 and r.impl.STATE.by_module == {} for r in ranks)
 
 
 def test_only_the_expert_optimizer_triggers_the_quantize(sim, monkeypatch):
@@ -586,10 +738,25 @@ def test_only_the_expert_optimizer_triggers_the_quantize(sim, monkeypatch):
     assert all(r.impl.STATE.owner == id(r.expert_optimizer) for r in ranks)
 
 
-def test_no_value_is_asked_of_the_device_during_the_steps(sim, monkeypatch):
-    """Tensor.item / bool / float / int / tolist are refused while two steps run."""
+def test_one_value_is_asked_of_the_device_a_step(sim, monkeypatch):
+    """The host reads the reduced non-finite flag once a step and chunk, when it dispatches the
+    step's first expert gather, and nothing else: Tensor.item / bool / float / int / tolist are
+    refused while two steps run, and the flag's reads are counted."""
     world, ranks = sim()
     masters = optimizer_step(monkeypatch, ranks, 1)
+    item = torch.Tensor.item
+    reads = {r.rank: 0 for r in ranks}
+
+    def counted(rank):
+        def read_flag(flag):
+            reads[rank] += 1
+            assert flag.dim() == 0
+            return item(flag) > 0
+
+        return read_flag
+
+    for rank in ranks:
+        rank.impl.read_flag = counted(rank.rank)
 
     def refuse(*a, **k):
         raise AssertionError("a value was asked of the device inside a step")
@@ -602,5 +769,6 @@ def test_no_value_is_asked_of_the_device_during_the_steps(sim, monkeypatch):
         end_of_step(ranks)
         masters = optimizer_step(monkeypatch, ranks, step)
     monkeypatch.undo()
+    assert reads == {r.rank: 2 for r in ranks}  # one read a rank and step, for LAYERS dispatches
     for caches, their_masters in used:
-        assert_caches(caches, their_masters)  # and the caches were today's
+        assert_caches(caches, their_masters)  # and the caches were the whole-tensor quantize's

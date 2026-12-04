@@ -90,11 +90,11 @@ def new_path(master, ranges, padded, ranks, source="bf16", group_max=True):
     return u8, [impl.scale_inv_from_group_max(gmax[i]) for i in range(len(ranges))]
 
 
-def today(master, ranges):
+def whole(master, ranges):
     bf16 = master.to(torch.bfloat16)
     out = []
     for (name, shape, pl, pp), (lo, hi) in zip(SHAPES, ranges):
-        out.append(refquant.quantize_today(bf16[lo:hi].view(shape), pl, pp))
+        out.append(refquant.quantize_whole(bf16[lo:hi].view(shape), pl, pp))
     return out
 
 
@@ -110,7 +110,7 @@ def test_identity_conditions_2_and_5(ranks, seed):
     """gather(quantize(shard, group max)) placed == quantize(gather(shards)), data and scale_inv."""
     master, ranges, padded = make_bucket(seed, ranks)
     u8, sinv = new_path(master, ranges, padded, ranks)
-    for (ref, ref_sinv), new, s in zip(today(master, ranges), placed(u8, ranges), sinv):
+    for (ref, ref_sinv), new, s in zip(whole(master, ranges), placed(u8, ranges), sinv):
         assert new.shape == ref.shape
         assert impl.first_difference(new, ref) is None
         assert torch.equal(s.reshape(1).view(torch.int32), ref_sinv.reshape(1).view(torch.int32))
@@ -133,7 +133,7 @@ def test_condition_1_fp32_master_differs():
     u8, _ = new_path(master, ranges, padded, 4, source="fp32")
     assert any(
         impl.first_difference(n, r) is not None
-        for (r, _), n in zip(today(master, ranges), placed(u8, ranges))
+        for (r, _), n in zip(whole(master, ranges), placed(u8, ranges))
     )
 
 
@@ -144,17 +144,17 @@ def test_condition_2_local_maximum_differs():
     u8, _ = new_path(master, ranges, padded, 4, group_max=False)
     assert any(
         impl.first_difference(n, r) is not None
-        for (r, _), n in zip(today(master, ranges), placed(u8, ranges))
+        for (r, _), n in zip(whole(master, ranges), placed(u8, ranges))
     )
     u8, _ = new_path(master, ranges, padded, 4)
     assert all(
-        impl.first_difference(n, r) is None for (r, _), n in zip(today(master, ranges), placed(u8, ranges))
+        impl.first_difference(n, r) is None for (r, _), n in zip(whole(master, ranges), placed(u8, ranges))
     )
 
 
 def test_condition_3_scale_inv_comes_from_the_partials():
     """scale_inv is what the kernel's scale launch returns for the group maximum, also for a
-    rank that holds nothing; equal bits to today's whole-tensor scale_inv."""
+    rank that holds nothing; equal bits to the whole-tensor quantize's scale_inv."""
     for value in (0.0, 1e-20, 0.0371, 1.0, 448.0, 3.0e38):
         m = torch.tensor(value, dtype=torch.bfloat16).to(torch.float32)
         s = impl.scale_inv_from_group_max(m)
@@ -205,6 +205,54 @@ def test_place_padded_layout():
     assert tuple(
         impl.place_padded(torch.zeros(1 * 2880 * 2880, dtype=torch.uint8), (1, 2880, 2880), 128, 128).shape
     ) == (1, 2944, 2944)
+
+
+def test_the_flag_beside_the_local_maximum():
+    """One reduction gives the maximum and whether the range holds a non-finite value."""
+    fin = torch.tensor([0.5, -3.25, 2.0], dtype=torch.bfloat16)
+    cases = [
+        (fin, 3.25, 0.0),
+        (fin[:0], 0.0, 0.0),
+        (torch.tensor([0.5, float("nan"), 2.0], dtype=torch.bfloat16), 0.0, 1.0),
+        (torch.tensor([1.0, float("-inf")], dtype=torch.bfloat16), float("inf"), 1.0),
+        (torch.tensor([float("inf"), float("nan")], dtype=torch.bfloat16), 0.0, 1.0),
+    ]
+    for x, want_max, want_flag in cases:
+        amax, flag = impl.local_abs_max_and_flag(x)
+        assert amax.dim() == 0 and flag.dim() == 0 and amax.dtype == flag.dtype == torch.float32
+        assert float(amax) == want_max and float(flag) == want_flag
+        assert impl.read_flag(flag) == bool(want_flag)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a device")
+def test_the_flag_beside_the_local_maximum_on_a_device():
+    """The device's reduction must propagate a NaN and an infinity as the CPU's does: the
+    fall-back to the BFloat16 gather rests on it."""
+    g = torch.Generator().manual_seed(3)
+    base = (torch.randn(1 << 16, generator=g) * 0.02).to(torch.bfloat16)
+    for value, want_flag in ((None, 0.0), (float("nan"), 1.0), (float("inf"), 1.0), (float("-inf"), 1.0)):
+        x = base.clone()
+        if value is not None:
+            x[12345] = value
+        amax, flag = impl.local_abs_max_and_flag(x.cuda())
+        assert amax.is_cuda and flag.is_cuda and float(flag) == want_flag
+        if value is None:
+            assert torch.equal(amax.cpu(), impl.local_abs_max(base))
+
+
+@pytest.mark.parametrize("n", [0, 1, 15, 2047, 2048, 2049, 3 * 2048 + 5])
+def test_range_quantize_returns_the_kernel_s_scale_inv(n):
+    """The scale_inv a rank takes from its own quantize call is the one a rank that holds
+    nothing of the tensor takes from the dummy launch: the same bits, whatever the range."""
+    g = torch.Generator().manual_seed(n + 100)
+    x = (torch.randn(n, generator=g) * 0.02).to(torch.bfloat16)
+    m = torch.tensor(0.0371, dtype=torch.bfloat16).to(torch.float32)
+    got = impl.quantize_range_into(x, m, torch.zeros(n, dtype=torch.uint8))
+    if n == 0:
+        assert got is None
+    else:
+        want = impl.scale_inv_from_group_max(m)
+        assert torch.equal(got.reshape(1).view(torch.int32), want.reshape(1).view(torch.int32))
 
 
 def test_first_difference():
