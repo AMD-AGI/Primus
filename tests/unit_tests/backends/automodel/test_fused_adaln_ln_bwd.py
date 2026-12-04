@@ -1,0 +1,144 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""
+Unit tests for ``primus_wan.fused_adaln_ln_bwd`` (``models/wan/fused_adaln_ln_bwd.py``).
+
+WHY THIS TEST EXISTS:
+  The wrapper routes norm1, norm2 + the self-attention gated residual and norm3 of ``WanTransformerBlock`` through
+  single-pass Primus-Turbo backward operators. The training logs print only three decimals of the grad norm, so this
+  compares the block output (bitwise) and EVERY input and parameter gradient (``scale_shift_table`` carries dscale / dshift /
+  dgate, ``norm2.weight`` / ``bias`` carry dgamma / dbeta) with the stock block, on a small bf16 block, and checks the
+  fallbacks (cross_attn_norm off, fp32 hidden states, idempotence).
+
+Needs a GPU (the Triton kernels), torch, diffusers and primus_turbo.
+"""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("diffusers")
+try:  # primus_turbo initialises the device at import, so without a GPU this is not an ImportError
+    import primus_turbo.pytorch.ops as _turbo_ops
+except Exception as exc:  # noqa: BLE001
+    pytest.skip(f"primus_turbo unavailable: {exc}", allow_module_level=True)
+if not hasattr(_turbo_ops, "adaln_modulate_bsh"):
+    pytest.skip("primus_turbo without adaln_modulate_bsh", allow_module_level=True)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+from diffusers.models.transformers.transformer_wan import WanTransformerBlock  # noqa: E402
+
+from primus.backends.automodel.models.wan import (  # noqa: E402
+    ffn_down_fused,
+    fused_adaln_ln_bwd,
+)
+
+
+@pytest.fixture
+def restore_forward(monkeypatch):
+    monkeypatch.setattr(WanTransformerBlock, "forward", WanTransformerBlock.forward)
+    monkeypatch.setattr(ffn_down_fused, "_state", {"in_use": False, "op": None})
+
+
+def _block(cross_attn_norm=True, seed=0):
+    torch.manual_seed(seed)
+    return WanTransformerBlock(
+        dim=64, ffn_dim=128, num_heads=2, qk_norm="rms_norm_across_heads", cross_attn_norm=cross_attn_norm
+    ).to("cuda", torch.bfloat16)
+
+
+def _inputs(B=2, S=37, T=6, dtype=torch.bfloat16):
+    torch.manual_seed(1)
+    hidden = torch.randn(B, S, 64, dtype=dtype, device="cuda", requires_grad=True)
+    enc = torch.randn(B, T, 64, dtype=dtype, device="cuda", requires_grad=True)
+    temb = torch.randn(B, 6, 64, dtype=dtype, device="cuda", requires_grad=True)
+    rot = (torch.randn(1, S, 1, 32, device="cuda"), torch.randn(1, S, 1, 32, device="cuda"))
+    return hidden, enc, temb, rot
+
+
+def _run(block, hidden, enc, temb, rot):
+    for p in block.parameters():
+        p.grad = None
+    h, e, t = (x.detach().clone().requires_grad_() for x in (hidden, enc, temb))
+    out = block(h, e, t, rot)
+    torch.manual_seed(2)
+    out.backward(torch.randn_like(out))
+    return out.detach(), {
+        "hidden": h.grad,
+        "enc": e.grad,
+        "temb": t.grad,
+        **{n: p.grad for n, p in block.named_parameters()},
+    }
+
+
+@pytest.mark.parametrize("cross_attn_norm", [True, False])
+def test_block_output_and_every_gradient_match_the_stock_block(restore_forward, cross_attn_norm):
+    block, inputs = _block(cross_attn_norm), _inputs()
+    out_ref, grads_ref = _run(block, *inputs)
+    assert fused_adaln_ln_bwd.install() is True
+    out_new, grads_new = _run(block, *inputs)
+    assert torch.equal(out_new, out_ref)
+    for name, ref in grads_ref.items():
+        if ref is None:
+            assert grads_new[name] is None, name
+            continue
+        denom = ref.float().norm().clamp_min(1e-6)
+        assert (grads_new[name].float() - ref.float()).norm() / denom < 3e-2, name
+
+
+def test_install_is_idempotent_and_declines_a_replaced_forward(restore_forward, caplog):
+    assert fused_adaln_ln_bwd.install() is True
+    assert fused_adaln_ln_bwd.install() is False
+
+    def other(*a, **k):
+        return None
+
+    WanTransformerBlock.forward = other
+    with caplog.at_level("WARNING"):
+        assert fused_adaln_ln_bwd.install() is False
+    assert WanTransformerBlock.forward is other
+    assert "not the diffusers code" in caplog.text
+
+
+def test_fp32_hidden_states_keep_the_stock_forward(restore_forward):
+    block = _block().float()
+    hidden, enc, temb, rot = _inputs(dtype=torch.float32)
+    out_ref = block(hidden, enc, temb, rot)
+    assert fused_adaln_ln_bwd.install() is True
+    out_new = block(hidden, enc, temb, rot)
+    assert torch.equal(out_new, out_ref)
+
+
+def test_forward_advertises_that_it_calls_the_ffn_down_op_when_in_use(restore_forward):
+    assert fused_adaln_ln_bwd.install() is True
+    assert getattr(WanTransformerBlock.forward, ffn_down_fused.PROVIDED_MARKER) is True
+
+
+@pytest.mark.skipif(not hasattr(_turbo_ops, "ffn_down_gated_residual"), reason="no ffn_down_gated_residual")
+@pytest.mark.parametrize("ffn_first", [False, True])
+def test_composes_with_ac_keep_ffn_down_fused(restore_forward, ffn_first):
+    """Both orders: the fused-LN forward calls the FFN-down op once ensure() decided for it, and still matches."""
+    block, inputs = _block(), _inputs()
+    out_ref, grads_ref = _run(block, *inputs)
+    if ffn_first:
+        assert ffn_down_fused.ensure() is True
+        assert fused_adaln_ln_bwd.install() is True
+    else:
+        assert fused_adaln_ln_bwd.install() is True
+        assert ffn_down_fused.ensure() is True
+    assert getattr(WanTransformerBlock.forward, fused_adaln_ln_bwd._MARKER)
+    calls = []
+    op = ffn_down_fused._state["op"]
+    ffn_down_fused._state["op"] = lambda *a: calls.append(1) or op(*a)
+    out_new, grads_new = _run(block, *inputs)
+    assert calls, "the FFN-down op was not called"
+    assert torch.equal(out_new, out_ref)
+    for name, ref in grads_ref.items():
+        if ref is None:
+            assert grads_new[name] is None, name
+            continue
+        denom = ref.float().norm().clamp_min(1e-6)
+        assert (grads_new[name].float() - ref.float()).norm() / denom < 3e-2, name
