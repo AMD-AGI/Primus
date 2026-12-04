@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 from megatron.core.transformer.moe.moe_utils import apply_router_token_dropping
@@ -13,6 +13,51 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training import get_args
 
 from primus.backends.megatron.core.extensions.logits_processor import fused_softcap
+from primus.core.utils.module_utils import warning_rank_0
+
+# Score functions Primus-Turbo's fused_group_topk_routing_with_aux_score implements. Its kernel
+# has two branches, sigmoid and "everything else" (softmax), so any other name is run as softmax.
+FUSED_ROUTER_SCORE_FUNCTIONS = ("softmax", "sigmoid")
+
+_warned_fused_router_fallbacks = set()
+
+
+def fused_router_unsupported_reason(config) -> Optional[str]:
+    """Why the fused Primus-Turbo router cannot reproduce Megatron's routing for ``config``
+    (``PrimusTopKRouter.routing`` then uses Megatron's router), or None if it can."""
+    score_function = config.moe_router_score_function
+    if score_function not in FUSED_ROUTER_SCORE_FUNCTIONS:
+        return (
+            f"moe_router_score_function={score_function!r} is not implemented by the fused op "
+            f"(only {', '.join(FUSED_ROUTER_SCORE_FUNCTIONS)}; it would be computed as softmax)"
+        )
+    if score_function == "softmax" and not config.moe_router_pre_softmax and config.moe_router_group_topk:
+        return (
+            "with moe_router_pre_softmax=False Megatron picks the expert groups "
+            "(moe_router_num_groups / moe_router_group_topk) by their logits, the fused op by their "
+            "softmax scores, which selects different experts"
+        )
+    return None
+
+
+def post_softmax_topk_probs(
+    logits: torch.Tensor, routing_map: torch.Tensor, scaling_factor: Optional[float]
+) -> torch.Tensor:
+    """Megatron's ``moe_router_pre_softmax=False`` weights for the experts in ``routing_map``.
+
+    The fused op has no pre/post-softmax switch: for softmax it returns, on each token's top-k
+    experts, the softmax over *all* experts (``moe_router_pre_softmax=True``). Megatron's default
+    is the softmax over the top-k logits only, so that each token's weights sum to 1. The op
+    selects the same experts (softmax is monotonic), so only the weights are recomputed here,
+    the way ``topk_routing_with_score_function`` does: in fp32, cast back to the logits' dtype.
+
+    ``logits`` and ``routing_map`` are ``[num_tokens, num_experts]``; the result is zero off
+    the top-k.
+    """
+    probs = torch.softmax(logits.masked_fill(~routing_map, float("-inf")), dim=-1, dtype=torch.float32)
+    if scaling_factor:
+        probs = probs * scaling_factor
+    return probs.type_as(logits)
 
 
 class PrimusTopKRouter(TopKRouter):
@@ -43,6 +88,10 @@ class PrimusTopKRouter(TopKRouter):
         )
 
         routing_map = routing_map.bool()
+
+        if self.config.moe_router_score_function == "softmax" and not self.config.moe_router_pre_softmax:
+            # The op's weights are pre-softmax ones; see post_softmax_topk_probs.
+            probs = post_softmax_topk_probs(logits, routing_map, self.config.moe_router_topk_scaling_factor)
 
         # Apply token dropping to probs and routing_map.
         if self.config.moe_expert_capacity_factor is not None:
@@ -84,7 +133,19 @@ class PrimusTopKRouter(TopKRouter):
             # grok2 router logit softcapping
             fused_softcap(logits, args.router_logit_softcapping)
 
-        if args.enable_primus_turbo and args.moe_use_fused_router_with_aux_score:
+        use_fused_router = args.enable_primus_turbo and args.moe_use_fused_router_with_aux_score
+        if use_fused_router:
+            reason = fused_router_unsupported_reason(self.config)
+            if reason is not None:
+                use_fused_router = False
+                if reason not in _warned_fused_router_fallbacks:
+                    _warned_fused_router_fallbacks.add(reason)
+                    warning_rank_0(
+                        "moe_use_fused_router_with_aux_score (set by turbo_sync_free_moe_stage >= 1) is "
+                        f"ignored, using Megatron's router: {reason}."
+                    )
+
+        if use_fused_router:
             scores, routing_map = self.fused_router_and_auxiliary_loss(logits)
         else:
             scores, routing_map = super().routing(logits, **kwargs)
