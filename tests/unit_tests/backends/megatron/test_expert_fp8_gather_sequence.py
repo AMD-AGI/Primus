@@ -117,17 +117,21 @@ def all_gather(output, inp, group=None, async_op=False):
 
 
 def all_reduce(tensor, op=None, group=None):
+    """A MAX all-reduce over the four ranks' threads. Each call of a rank is one round, keyed by
+    the rank's own count of calls, so a rank that goes on to its next all-reduce never touches
+    the round the others are still finishing."""
     w = group.world
+    key = (group.key, getattr(group, "reduce_seq", 0))
+    group.reduce_seq = key[1] + 1
     with w.lock:
-        w.reduce[group.rank] = tensor
-    w.barrier.wait()
+        this_round = w.reduce.setdefault(key, {})
+        this_round[group.rank] = tensor
+    w.barrier.wait()  # every rank has put its tensor in
     with w.lock:
-        if "max" not in w.reduce:
-            w.reduce["max"] = torch.stack([w.reduce[r] for r in range(RANKS)]).amax(dim=0)
-    w.barrier.wait()
-    tensor.copy_(w.reduce["max"])
-    if w.barrier.wait() == 0:
-        w.reduce.clear()
+        if "max" not in this_round:
+            this_round["max"] = torch.stack([this_round[r] for r in range(RANKS)]).amax(dim=0)
+        result = this_round["max"]
+    tensor.copy_(result)
 
 
 def shard_buffer(buffer, size):
