@@ -131,6 +131,10 @@ add_bias_linear: false                  # no bias in linear layers
 # gated activation: SwiGLU (SiLU), or quick_geglu (MiniMax-M3's swigluoai)
 ```
 
+`moe_latent_size` works as in Megatron's `MoELayer`: the layer builds the same duplicated
+`fc1_latent_proj` / `fc2_latent_proj`, the router and the shared experts see the full hidden state,
+and the experts run at `moe_latent_size` between the two projections.
+
 Unsupported (each raises an error): sequence-level / global aux loss, z-loss, sinkhorn, and input
 jitter (only the standard `aux_loss` is supported); aux-loss-free expert bias
 (`enable_expert_bias=True` raises `NotImplementedError`).
