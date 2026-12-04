@@ -126,6 +126,8 @@ def build_hydra_overrides(cfg: Mapping[str, Any], env: Mapping[str, str] | None 
         root = dataset_root(cfg, key, env)
         if root:
             overrides.append(f"paths.{key}={root}")
+    # Extra Hydra overrides from the config (e.g. a fixed data shape for benchmarks).
+    overrides += [str(x) for x in (cfg.get("hydra_overrides") or [])]
     if pretrained:
         overrides.append(f"wrapper.pretrained={pretrained}")
     log_every = str(cfg.get("log_every_n_steps") or env.get("LOG_EVERY_N_STEPS") or "").strip()
@@ -166,6 +168,13 @@ def launch_worldmirror(repo: Path, overrides: list[str]) -> None:
     config_dir = str(repo / "training" / "configs")
     with initialize_config_dir(config_dir=config_dir, version_base="1.3"):
         cfg = compose(config_name="train.yaml", overrides=primus_hydra_overrides(overrides))
+
+    # Optional per-step loss, step time and images/s printout (WM_RECORD=1), same format as the official run.
+    if os.environ.get("WM_RECORD") == "1":
+        from primus.backends.worldmirror import wm_recorder
+
+        wm_recorder.install()
+        log_rank_0("[wm-bench] recorder installed in launch_worldmirror")
 
     from training.launch import train as worldmirror_train
 
