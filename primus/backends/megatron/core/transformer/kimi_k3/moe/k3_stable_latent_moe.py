@@ -122,6 +122,7 @@ __all__ = [
     "StableLatentMoE",
     "StableLatentMoESubmodules",
     "QUANTILE_BALANCING_HOOK_SITE",
+    "build_routed_expert_norm",
     "resolve_latent_size",
 ]
 
@@ -184,6 +185,39 @@ def resolve_latent_size(config: TransformerConfig) -> Optional[int]:
     return latent
 
 
+def build_routed_expert_norm(
+    config: TransformerConfig, submodules: StableLatentMoESubmodules, latent: Optional[int]
+) -> Optional[torch.nn.Module]:
+    """Build the norm between the combined routed output and the up-projection, or ``None``.
+
+    ``config`` is the one the MoE layer builds against (its ``layernorm_epsilon`` is the norm's).
+    """
+    use_norm = bool(getattr(config, "latent_moe_use_norm", False))
+    if latent is not None and use_norm:
+        norm_spec = getattr(submodules, "latent_norm", None)
+        assert norm_spec is not None and norm_spec is not IdentityOp, (
+            "config.latent_moe_use_norm is set but submodules.latent_norm is empty. "
+            "The aggregated RMSNorm is the 'stable' half of Stable Latent MoE "
+            "(modeling_kimi_linear.py) -- build the spec with "
+            "build_stable_latent_moe_spec(), or pass latent_norm explicitly."
+        )
+        return build_module(
+            norm_spec,
+            config=config,
+            hidden_size=latent,
+            eps=config.layernorm_epsilon,
+        )
+    if use_norm:
+        # latent_moe_use_norm is meaningless without a bottleneck: HF gates
+        # the norm on use_latent_moe too (modeling_kimi_linear.py).
+        logger.warning(
+            "[Kimi K3] latent_moe_use_norm is set but routed_expert_hidden_size "
+            "is None; there is no bottleneck to normalise, so no norm is built. "
+            "This matches modeling_kimi_linear.py."
+        )
+    return None
+
+
 # Where Quantile Balancing replaces the phase-1 rule, recorded so the
 # location does not have to be re-derived.
 #
@@ -243,7 +277,6 @@ class StableLatentMoE(MoELayer):
     ) -> None:
         assert submodules is not None, "StableLatentMoE requires explicit submodules."
         latent = resolve_latent_size(config)
-        use_norm = bool(getattr(config, "latent_moe_use_norm", False))
 
         super().__init__(
             config=self._latent_config(config, latent),
@@ -254,29 +287,7 @@ class StableLatentMoE(MoELayer):
         )
 
         self.latent_size = latent
-        self.routed_expert_norm = None
-        if latent is not None and use_norm:
-            norm_spec = getattr(submodules, "latent_norm", None)
-            assert norm_spec is not None and norm_spec is not IdentityOp, (
-                "config.latent_moe_use_norm is set but submodules.latent_norm is empty. "
-                "The aggregated RMSNorm is the 'stable' half of Stable Latent MoE "
-                "(modeling_kimi_linear.py) -- build the spec with "
-                "build_stable_latent_moe_spec(), or pass latent_norm explicitly."
-            )
-            self.routed_expert_norm = build_module(
-                norm_spec,
-                config=self.config,
-                hidden_size=latent,
-                eps=self.config.layernorm_epsilon,
-            )
-        elif use_norm:
-            # latent_moe_use_norm is meaningless without a bottleneck: HF gates
-            # the norm on use_latent_moe too (modeling_kimi_linear.py).
-            logger.warning(
-                "[Kimi K3] latent_moe_use_norm is set but routed_expert_hidden_size "
-                "is None; there is no bottleneck to normalise, so no norm is built. "
-                "This matches modeling_kimi_linear.py."
-            )
+        self.routed_expert_norm = build_routed_expert_norm(self.config, submodules, latent)
 
     @staticmethod
     def _latent_config(config: TransformerConfig, latent: Optional[int]) -> TransformerConfig:
