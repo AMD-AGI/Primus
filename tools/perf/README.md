@@ -3,8 +3,10 @@
 Batch-runs Primus training benchmarks across Megatron, Megatron-Bridge,
 TorchTitan, MaxText, MaxDiffusion, the in-tree diffusion backend (the
 AMDiffusionBenchmark workloads) and the recommendation backend (DLRMv4, the
-MLPerf `dlrmv4` model), plus the DLRM benchmarks of
-[`diffusion_bench/`](./diffusion_bench/), and extracts the results into
+MLPerf `dlrmv4` model), the DLRM benchmarks of
+[`diffusion_bench/`](./diffusion_bench/), and the MLPerf Training benchmarks
+of [`examples/mlperf/`](../../examples/mlperf/) to their quality target, and
+extracts the results into
 `results.csv` / `results.json`, which record not just the throughput but the
 settings that produced it and, for a run that failed, why.
 
@@ -430,6 +432,62 @@ bash tools/perf/run_batch.sh
 | `DIFFUSION_DLRM_CONFIG` | `tools/perf/diffusion_bench/config.yaml` | diffusion_bench config for `diffusion_dlrm`. |
 | `DIFFUSION_DLRM_HF_CACHE` | `hf_cache_dir` of that config | Hugging Face cache for the diffusion models. |
 
+### MLPerf Training (`mlperf`)
+
+`BACKEND=mlperf` runs MLPerf Training benchmarks to their quality target, each
+through its recipe's own [`examples/mlperf/<benchmark>/run_with_docker.sh`](../../examples/mlperf/),
+one trial per repetition. The result is the **time to train** (MLLOG
+`run_start` to `run_stop`, minutes; lower is better) and whether the trial
+converged. The catalog lists them on MI355X, where the recipes are:
+
+```bash
+GPU=MI355X BACKEND=mlperf DOCKER_IMAGE=rocm/primus:v26.10 \
+MLPERF_DATA_ROOT=/mnt/nvme/mlperf RESULT_DIR=~/primus-bench/mi355x-mlperf \
+bash tools/perf/run_batch.sh
+```
+
+- **What runs.** Each catalog entry is the experiment YAML the recipe's
+  `config_<GPU>_1x8x1.sh` runs (its `EXP`), so every benchmark has its own name
+  in the results; the runner checks the two match before anything launches.
+  To run another YAML of a recipe, change its config, not the catalog alone.
+- **How it runs.** The recipe as it is, with: `NEXP=1` and the seed
+  `MLPERF_SEED` (default 1234) for every trial; the image's own Primus-Turbo
+  and RCCL (`PRIMUS_TURBO_REF=""`, `PRIMUS_REBUILD_RCCL=0`); no host tuning
+  (`RUN_RUNTIME_TUNABLES=0`, `CLEAR_CACHES=0`); the batch's container label
+  under a container name of its own, so the runner's cleanup finds it and a
+  shared node's other containers are never touched; no `--privileged` unless
+  `MLPERF_PRIVILEGED=1` (some clusters' docker refuses it); and the MLPerf
+  compliance checker on the trial's log (`MLPERF_CHECK_COMPLIANCE=0` skips
+  it). `TRAIN_STEPS` does not apply. `HF_TOKEN` reaches the recipe through the
+  environment.
+- **Data** is staged beforehand under `MLPERF_DATA_ROOT` (default
+  `<DATA_PATH or checkout/data>/mlperf`); the datasets are 100-300 GB, and
+  the runner never downloads them. A missing dataset refuses the batch.
+
+  | Benchmark | Under `MLPERF_DATA_ROOT` |
+  |---|---|
+  | `llama3.1_8b`, `gpt_oss_20b` | `c4/data` (preprocessed C4) and `c4/model` (the Llama 3.1 tokenizer); see their README |
+  | `llama2_70b` | `llama2`: `train.npy`, `validation.npy`, `megatron_checkpoints/Llama-2-70b-hf/` |
+  | `dlrm_v4` | `dlrm_data`: Yambda-5b, e.g. staged by `examples/mlperf/dlrm_v4/data/stage_data_local.sh` (mounted read-only) |
+
+  Keep it on node-local NVMe: the trainers read it at random.
+- **Time limits.** `MLPERF_MAX_RUN_SECONDS` (default 14400) and
+  `MLPERF_MAX_IDLE_SECONDS` (default 3600) replace `MAX_RUN_SECONDS` and
+  `MAX_IDLE_SECONDS` for these runs: a trial runs for over an hour
+  (llama3.1_8b about 80 minutes on MI355X), and the recipes log little
+  between evaluations.
+- **Results.** The runner's log is
+  `mlperf-<yaml>-<hash>-MBS<m>-GBS<g>-rep<r>_<stamp>.log` like any other, with
+  the trial's MLPerf log in it (appended from the recipe's file when its
+  output has none, as for dlrm_v4) and the compliance checker's verdict. The
+  recipe's own files are in `$RESULT_DIR/mlperf/<yaml>-rep<r>_<stamp>/`. A
+  trial that exits 0 without a successful `run_stop` is failed:
+  `not_converged` (another status) or `no_metrics` (no `run_stop`). The
+  recipe's root-owned files in that folder and in its `examples/mlperf/`
+  folder are handed back to the user after each trial.
+- Catalog mode or `CONFIG_DIR`, single node only (`run_batch_multinode.sh`
+  refuses it), `PRIMUS_MODE=container`.
+
 ### Which backends go with which image
 
 Training runs on one of two images, and each carries only one framework stack:
@@ -442,7 +500,7 @@ Training runs on one of two images, and each carries only one framework stack:
 So `BACKEND=megatron,torchtitan` and `BACKEND=maxtext,maxdiffusion` are the
 two valid groupings. Mixing across the split — `BACKEND=megatron,maxtext` —
 cannot work whichever image you pick, because half the runs have no framework
-to execute. `megatron_bridge`, `diffusion`, `recommendation` and `diffusion_dlrm` go with the PyTorch side,
+to execute. `megatron_bridge`, `diffusion`, `recommendation`, `diffusion_dlrm` and `mlperf` go with the PyTorch side,
 on an image that carries them, such as `rocm/primus:v26.8`.
 
 This is why `BACKEND` is required rather than defaulting to every backend
@@ -977,6 +1035,7 @@ files keep working:
 | `hmean_nominal_tflops`, `throughput_note` | Megatron-Bridge post-training without packed sequences: its `MODEL_TFLOP/s/GPU` estimate, kept under this name instead of `hmean_tflops`, and why (see below). DLRMv4: its `tflops_algo` (every sample at the full sequence length), next to `hmean_tflops`. |
 | `failed_at` | For a training run that failed, was interrupted or is incomplete: `setup` when it logged no training step, otherwise `after step N`, the last step it logged, numbered as the backend numbers them (MaxText from 0). Empty for `no_metrics`, which finished. Empty for `diffusion_dlrm` runs and their `diffusion` / `dlrm` rows. |
 | `failing_rank`, `failing_host` | The rank torchrun named as the first to fail, and its node, when the log has its section (see "Time limits and failure reasons"). |
+| `time_to_train_min`, `mlperf_status`, `mlperf_samples`, `mlperf_evals`, `mlperf_last_eval`, `mlperf_seed`, `mlperf_benchmark`, `mlperf_compliance` | `mlperf` rows: the trial's time to train (MLLOG `run_start` to `run_stop`, minutes), `run_stop`'s status (`success` when it converged), the samples at `run_stop`, the number of evaluations and the last `eval_accuracy`, the seed and benchmark it logged, and the compliance checker's verdict. Throughput columns are empty for them. |
 
 Megatron-Bridge's `MODEL_TFLOP/s/GPU` is an estimate, not a measurement:
 global batch × `seq_length` × the FLOPs of one training token, divided by the

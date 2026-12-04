@@ -11,6 +11,8 @@
 #   PRIMUS_LAUNCHER=direct bash examples/megatron/models/minimax-m3/run_minimax_m3_mi455x.sh  # in a container
 #
 # One GPU unless GPUS_PER_NODE is set; extra GPUs are data and expert parallel.
+# From two expert-parallel ranks on, the experts run on Primus-Turbo's MegaMoE with
+# the weight gradients accumulated straight into the gradient buffer (README.md).
 # Settings are the environment variables below. Extra arguments are appended
 # to the Primus command line.
 ###############################################################################
@@ -46,7 +48,10 @@ export PRIMUS_SEQ_LENGTH=${PRIMUS_SEQ_LENGTH:-4096}
 export PRIMUS_MAX_POSITION_EMBEDDINGS=${PRIMUS_MAX_POSITION_EMBEDDINGS:-${PRIMUS_SEQ_LENGTH}}
 # flydsl or eager (the PyTorch reference)
 export PRIMUS_MSA_BACKEND=${PRIMUS_MSA_BACKEND:-flydsl}
-export PRIMUS_RECOMPUTE_NUM_LAYERS=${PRIMUS_RECOMPUTE_NUM_LAYERS:-1}
+# 0: no recomputation. Every proxy shape the launcher allows fits without it (one GPU: 234 of 432 GB),
+# and on M3.1-Flash the recomputed first layer is an MSA layer, so recomputing it repeats its
+# whole forward (projections, indexer, MSA kernels) inside the backward.
+export PRIMUS_RECOMPUTE_NUM_LAYERS=${PRIMUS_RECOMPUTE_NUM_LAYERS:-0}
 # Primus-Turbo attention for the three dense layers. Empty: on with the flydsl backend when the
 # Primus-Turbo in use has the gfx1250 head-dim-128 kernels (see README.md), off otherwise; decided in
 # the container, below. The default backend fails in fmha_bwd here.
@@ -55,9 +60,19 @@ export PRIMUS_TURBO_ATTN_BACKEND=${PRIMUS_TURBO_ATTN_BACKEND:-}
 # Primus-Turbo grouped GEMM for the experts; False: TE's grouped GEMM (one hipBLASLt GEMM per expert)
 export USE_TURBO_GROUPED_GEMM=${USE_TURBO_GROUPED_GEMM:-True}
 # bf16:flydsl (Primus-Turbo's FlyDSL kernels; Primus raises their 64-expert weight-gradient cap to
-# the 128 local experts of one GPU on gfx1250) or default (Primus-Turbo's choice: Triton)
-export TURBO_GROUPED_GEMM_BACKEND=${TURBO_GROUPED_GEMM_BACKEND:-bf16:flydsl}
+# the 128 local experts of one GPU on gfx1250) or default (Primus-Turbo's choice: Triton). Empty:
+# default with gradient accumulation fusion, which FlyDSL's weight-gradient GEMM cannot do,
+# bf16:flydsl otherwise; decided in the container, below.
+export TURBO_GROUPED_GEMM_BACKEND=${TURBO_GROUPED_GEMM_BACKEND:-}
 TURBO_GROUPED_GEMM_BACKEND=${TURBO_GROUPED_GEMM_BACKEND,,}
+# MegaMoE (--use_turbo_mega_moe), Primus-Turbo's fused dispatch + expert + combine layer: True, False,
+# or auto: on with 2 to 8 expert-parallel ranks when the Primus-Turbo in use has its gfx1250 kernels.
+# One expert-parallel rank has no dispatch to fuse.
+export USE_TURBO_MEGA_MOE=${USE_TURBO_MEGA_MOE:-auto}
+# Weight gradients accumulated straight into the BF16 gradient buffer (--gradient_accumulation_fusion):
+# True, False, or auto: on with MegaMoE, whose expert weight-gradient kernel accumulates. Without
+# MegaMoE the experts would need the Triton grouped GEMM for it, which costs more than the fusion saves.
+export GRADIENT_ACCUMULATION_FUSION=${GRADIENT_ACCUMULATION_FUSION:-auto}
 export MOCK_DATA=${MOCK_DATA:-True}
 export PROFILE=${PROFILE:-False}
 # 1: switch Triton's gfx1250 expert scheduling off in the container's Triton (needs root), see below
@@ -74,10 +89,12 @@ if [[ -n "${HIPBLASLT_TUNING_OVERRIDE_FILE}" && ! -r "${HIPBLASLT_TUNING_OVERRID
     echo "cannot read HIPBLASLT_TUNING_OVERRIDE_FILE=${HIPBLASLT_TUNING_OVERRIDE_FILE}" >&2
     exit 2
 fi
-# Primus's HIP Adam applies the clip coefficient in-kernel and writes the BF16 parameters, so the
-# step has no host sync, no separate grad scale and no parameter copy. Megatron then logs no grad
-# norm. The other two need the first.
-export PRIMUS_FUSED_ADAM_CLIP=${PRIMUS_FUSED_ADAM_CLIP:-1}
+# 1: Primus's HIP Adam applies the clip coefficient in-kernel and writes the BF16 parameters, so
+# the step has no host sync, no separate grad scale and no parameter copy. Megatron then logs no
+# grad norm. The other two need the first. The BF16 writeback needs separate FP32 master
+# parameters, which the config's precision-aware optimizer (BF16 grads and moments) does not keep,
+# so the default is 0.
+export PRIMUS_FUSED_ADAM_CLIP=${PRIMUS_FUSED_ADAM_CLIP:-0}
 export PRIMUS_FUSED_ADAM_BF16_WRITEBACK=${PRIMUS_FUSED_ADAM_BF16_WRITEBACK:-${PRIMUS_FUSED_ADAM_CLIP}}
 export PRIMUS_STATIC_BF16_LOSS_SCALE_CPU=${PRIMUS_STATIC_BF16_LOSS_SCALE_CPU:-${PRIMUS_FUSED_ADAM_CLIP}}
 
@@ -95,11 +112,40 @@ case "${PRIMUS_TURBO_ATTN_BACKEND,,}" in
         exit 2
         ;;
 esac
+# The two switches may also come as arguments (--use_turbo_mega_moe, --gradient_accumulation_fusion),
+# which then replace the variables: the last "--name value" or "--name=value" among the arguments.
+arg_value() {
+    local name=$1 value="" i
+    shift
+    for ((i = 1; i <= $#; i++)); do
+        if [[ "${!i}" == "--${name}" && $i -lt $# ]]; then
+            local next=$((i + 1))
+            value=${!next}
+        elif [[ "${!i}" == "--${name}="* ]]; then
+            value=${!i#*=}
+        fi
+    done
+    echo "${value}"
+}
+ARG_VALUE=$(arg_value use_turbo_mega_moe "$@")
+USE_TURBO_MEGA_MOE=${ARG_VALUE:-${USE_TURBO_MEGA_MOE}}
+ARG_VALUE=$(arg_value gradient_accumulation_fusion "$@")
+GRADIENT_ACCUMULATION_FUSION=${ARG_VALUE:-${GRADIENT_ACCUMULATION_FUSION}}
+for switch in USE_TURBO_MEGA_MOE GRADIENT_ACCUMULATION_FUSION; do
+    case "${!switch,,}" in
+        auto) declare "${switch}=auto" ;;
+        true | 1 | yes) declare "${switch}=True" ;;
+        false | 0 | no) declare "${switch}=False" ;;
+        *)
+            echo "${switch} must be True, False or auto, not '${!switch}'" >&2
+            exit 2
+            ;;
+    esac
+done
 # FlyDSL's expert weight-gradient GEMM has no beta=1 epilogue, which gradient_accumulation_fusion
 # needs; Primus-Turbo would raise at the first backward.
-GAF_RE=' --gradient_accumulation_fusion[ =](true|1) '
-if [[ "${TURBO_GROUPED_GEMM_BACKEND}" == *flydsl* && " ${*,,} " =~ ${GAF_RE} ]]; then
-    echo "--gradient_accumulation_fusion True needs TURBO_GROUPED_GEMM_BACKEND=default," \
+if [[ "${GRADIENT_ACCUMULATION_FUSION}" == True && "${TURBO_GROUPED_GEMM_BACKEND}" == *flydsl* ]]; then
+    echo "gradient accumulation fusion needs TURBO_GROUPED_GEMM_BACKEND=default," \
         "not '${TURBO_GROUPED_GEMM_BACKEND}'" >&2
     exit 2
 fi
@@ -142,7 +188,8 @@ case "${PRIMUS_LAUNCHER}" in
             case "${v}" in
                 PRIMUS_LAUNCHER) ;;
                 EXP | TURBO_DIR | GPUS_PER_NODE | HIP_VISIBLE_DEVICES | TRAIN_ITERS | MBS | GBS | USE_TURBO_* | \
-                    TURBO_GROUPED_GEMM_BACKEND | MOCK_DATA | PROFILE | PATCH_TRITON_EXPERT_SCHEDULING | \
+                    TURBO_GROUPED_GEMM_BACKEND | GRADIENT_ACCUMULATION_FUSION | MOCK_DATA | PROFILE | \
+                    PATCH_TRITON_EXPERT_SCHEDULING | \
                     MASTER_ADDR | MASTER_PORT | HF_TOKEN | WANDB_API_KEY | ENABLE_NUMA_BINDING | GPU_MAX_HW_QUEUES | \
                     HSA_* | NVTE_* | PRIMUS_* | NCCL_* | RCCL_* | GLOO_* | IONIC_* | HIPBLASLT_*)
                     ENV_ARGS+=(-e "${v}")
@@ -213,6 +260,31 @@ if [[ "${PATCH_TRITON_EXPERT_SCHEDULING}" == 1 ]]; then
     fi
 fi
 
+# MegaMoE needs Primus-Turbo's gfx1250 kernels (tas-20261019's Primus-Turbo predates them) and 2 to 8
+# expert-parallel ranks; Primus leaves the Megatron MoE layer in place otherwise.
+if [[ "${USE_TURBO_MEGA_MOE}" == auto ]]; then
+    USE_TURBO_MEGA_MOE=False
+    if ((PRIMUS_EP >= 2 && PRIMUS_EP <= 8)) && [[ -d "${TURBO_PKG}/flydsl/mega/gfx1250" ]]; then
+        USE_TURBO_MEGA_MOE=True
+    fi
+    echo "USE_TURBO_MEGA_MOE=auto: ${USE_TURBO_MEGA_MOE} (EP ${PRIMUS_EP}, Primus-Turbo at ${TURBO_PKG:-none})"
+fi
+if [[ "${GRADIENT_ACCUMULATION_FUSION}" == auto ]]; then
+    GRADIENT_ACCUMULATION_FUSION=False
+    if [[ "${USE_TURBO_MEGA_MOE}" == True && "${TURBO_GROUPED_GEMM_BACKEND}" != *flydsl* ]] &&
+        ((PRIMUS_EP >= 2 && PRIMUS_EP <= 8)); then
+        GRADIENT_ACCUMULATION_FUSION=True
+    fi
+    echo "GRADIENT_ACCUMULATION_FUSION=auto: ${GRADIENT_ACCUMULATION_FUSION}"
+fi
+if [[ -z "${TURBO_GROUPED_GEMM_BACKEND}" ]]; then
+    if [[ "${GRADIENT_ACCUMULATION_FUSION}" == True ]]; then
+        TURBO_GROUPED_GEMM_BACKEND=default
+    else
+        TURBO_GROUPED_GEMM_BACKEND=bf16:flydsl
+    fi
+fi
+
 # hipBLASLt takes a set but empty HIPBLASLT_TUNING_OVERRIDE_FILE as an override file named ""
 if [[ -z "${HIPBLASLT_TUNING_OVERRIDE_FILE}" ]]; then
     unset HIPBLASLT_TUNING_OVERRIDE_FILE
@@ -234,6 +306,25 @@ if [[ -n "${TURBO_DIR}" ]]; then
     )
 fi
 
+# The two switches are passed below from the variables resolved above. Their raw "--name value"
+# tokens are dropped here, so that Primus does not read them a second time (it would take "no" as true).
+strip_switches() {
+    local skip=0 a
+    for a in "$@"; do
+        if ((skip)); then
+            skip=0
+            continue
+        fi
+        case "$a" in
+            --use_turbo_mega_moe | --gradient_accumulation_fusion) skip=1 ;;
+            --use_turbo_mega_moe=* | --gradient_accumulation_fusion=*) ;;
+            *) printf '%s\0' "$a" ;;
+        esac
+    done
+}
+KEPT_ARGS=()
+mapfile -d '' -t KEPT_ARGS < <(strip_switches "$@")
+
 LOG_DIR="${PRIMUS_WORKSPACE:-output}/${PRIMUS_TEAM}/${PRIMUS_USER}/${PRIMUS_EXP_NAME}"
 mkdir -p "${LOG_DIR}"
 ./primus-cli direct "${ENV_ARGS[@]}" -- train pretrain --config "${EXP}" \
@@ -246,9 +337,11 @@ mkdir -p "${LOG_DIR}"
     --use_turbo_attention "${USE_TURBO_ATTENTION}" \
     --use_turbo_grouped_gemm "${USE_TURBO_GROUPED_GEMM}" \
     --turbo_grouped_gemm_backend "${TURBO_GROUPED_GEMM_BACKEND}" \
+    --use_turbo_mega_moe "${USE_TURBO_MEGA_MOE}" \
+    --gradient_accumulation_fusion "${GRADIENT_ACCUMULATION_FUSION}" \
     --mock_data "${MOCK_DATA}" \
     --profile "${PROFILE}" \
     --use_pytorch_profiler "${PROFILE}" \
     --profile_step_start 6 \
     --profile_step_end 8 \
-    "$@" 2>&1 | tee "${LOG_DIR}/train.log"
+    ${KEPT_ARGS[@]+"${KEPT_ARGS[@]}"} 2>&1 | tee "${LOG_DIR}/train.log"
