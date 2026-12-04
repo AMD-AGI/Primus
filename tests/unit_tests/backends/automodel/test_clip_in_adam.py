@@ -11,12 +11,12 @@ WHY THIS TEST EXISTS:
   The fold moves the clip multiply into the optimizer kernel (``g / grad_scale`` instead of ``g * coef``), so it must
   (1) return the same total norm, (2) leave the parameters within fp32 rounding of the usual path whether or not the
   clip is active, (3) never lose the clip: any optimizer other than one fused torch AdamW owning every clipped
-  parameter (another torch optimizer, a plain Optimizer subclass, two optimizers, an optimizer outside torch.optim)
-  gets the usual clip, bit for bit, (4) treat a non-finite norm as torch does, and (5) never leave ``grad_scale``
-  set after the step.
+  parameter (another torch optimizer, a plain Optimizer subclass, two optimizers, an optimizer outside torch.optim,
+  a switch to one of those, or a clip made without the caller stating which optimizers it steps) gets the usual clip,
+  bit for bit, (4) treat a non-finite norm as torch does, and (5) never leave ``grad_scale`` set after the step.
 
-CPU only; uses torch's fused AdamW on CPU (skipped where torch has none) and a stand-in for AutoModel's
-``_clip_grad_norm_impl``.
+Uses torch's fused AdamW on CPU (skipped where torch has none), a stand-in for AutoModel's ``_clip_grad_norm_impl`` and
+a stand-in for the diffusion recipe, whose loop clips and then steps ``self.optimizer``; one case needs a GPU.
 """
 
 import types
@@ -39,6 +39,21 @@ def _impl(parameters, max_norm, **_):
     torch.nn.utils.clip_grads_with_norm_(parameters[:half], max_norm, total, True)
     torch.nn.utils.clip_grads_with_norm_(parameters[half:], max_norm, total, True)
     return total
+
+
+class _Recipe:
+    """Stand-in for TrainDiffusionRecipe: its loop clips, then steps exactly ``self.optimizer``."""
+
+    def __init__(self, optimizer, body):
+        self.optimizer = optimizer
+        self.body = body
+
+    def run_train_validation_loop(self):
+        return self.body(self)
+
+
+def _install(utils):
+    return clip_in_adam.install(utils_module=utils, recipe_cls=_Recipe)
 
 
 @pytest.fixture(autouse=True)
@@ -73,25 +88,39 @@ def _set_grads(params, step, scale, special=None):
 
 
 def _train(
-    make_optimizers, fold, scale=10.0, special_at=None, special=None, observe=None, dtype=torch.float32
+    make_optimizers,
+    fold,
+    scale=10.0,
+    special_at=None,
+    special=None,
+    observe=None,
+    dtype=torch.float32,
+    switch_at=None,
+    make_after=None,
 ):
-    """``STEPS`` clip + step iterations; returns the norms and the final parameters."""
+    """``STEPS`` clip + step iterations of the stand-in recipe's loop; from ``switch_at`` on the recipe steps
+    ``make_after(params)`` instead. Returns the norms and the final parameters."""
     params = _params(dtype)
-    optimizers = make_optimizers(params)
     utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
     if fold:
-        assert clip_in_adam.install(utils_module=utils)
+        assert _install(utils)
     norms = []
-    try:
+
+    def body(recipe):
         for step in range(STEPS):
+            if step == switch_at:
+                recipe.optimizer = make_after(params)
             _set_grads(params, step, scale, special if step == special_at else None)
             raw = [p.grad.clone() for p in params]
             norms.append(utils._clip_grad_norm_impl(params, 1.0))
             if observe is not None:
                 observe(step, params, raw)
-            for opt in optimizers:
+            for opt in recipe.optimizer:
                 opt.step()
                 assert getattr(opt, "grad_scale", None) is None
+
+    try:
+        _Recipe(make_optimizers(params), body).run_train_validation_loop()
     finally:
         clip_in_adam.uninstall()
     return norms, [p.detach().clone() for p in params]
@@ -177,15 +206,53 @@ def test_fused_fold_matches_the_usual_multiply_within_fp32_rounding(scale):
 
 
 @needs_fused
-def test_the_fold_defers_the_multiply_from_the_second_step_on():
-    """The first step clips as usual (no optimizer seen yet); later clip calls leave the gradients raw."""
+def test_the_fold_defers_the_multiply_from_the_first_step_on():
+    """The recipe's loop states which optimizer it steps, so every clip call leaves the gradients raw."""
     seen = {}
 
     def observe(step, params, raw):
         seen[step] = all(torch.equal(p.grad, r) for p, r in zip(params, raw))
 
     _train(_fused_adamw, fold=True, observe=observe)
-    assert seen == {0: False, **{step: True for step in range(1, STEPS)}}
+    assert seen == {step: True for step in range(STEPS)}
+
+
+@needs_fused
+@pytest.mark.parametrize("after", ["outside_torch", "adam", "two_adamw"])
+def test_switching_from_fused_adamw_to_another_optimizer_keeps_the_clip(after):
+    """The fold follows the optimizers the loop steps now, not the ones it stepped before: after a switch away from
+    the fused AdamW, the next clip is applied right after the call, including for an optimizer whose step the global
+    hooks never see."""
+    seen = {}
+
+    def observe(step, params, raw):
+        seen[step] = all(torch.equal(p.grad, r) for p, r in zip(params, raw))
+
+    make_after = OTHER_OPTIMIZERS[after]
+    _, a = _train(_fused_adamw, fold=False, switch_at=2, make_after=make_after)
+    _, b = _train(_fused_adamw, fold=True, switch_at=2, make_after=make_after, observe=observe)
+    assert seen == {0: True, 1: True, 2: False}
+    for x, y in zip(a, b):
+        torch.testing.assert_close(x, y, rtol=0, atol=1e-6)
+
+
+@needs_fused
+def test_a_clip_without_a_statement_of_the_optimizers_is_applied_right_away():
+    """Outside the recipe's loop (another caller, another recipe) nothing says which optimizer steps next, so even
+    with one fused AdamW around the clip is the usual one."""
+    params = _params()
+    opt = _fused_adamw(params)[0]
+    utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
+    assert _install(utils)
+    for step in range(2):
+        _set_grads(params, step, 10.0)
+        raw = [p.grad.clone() for p in params]
+        total = utils._clip_grad_norm_impl(params, 1.0)
+        assert clip_in_adam._state["pending"] is None
+        coef = torch.clamp(1.0 / (total + 1e-6), max=1.0)
+        for p, r in zip(params, raw):
+            torch.testing.assert_close(p.grad, r * coef)
+        opt.step()
 
 
 @pytest.mark.parametrize("name", ["adam", "plain_subclass", "outside_torch"])
@@ -213,43 +280,43 @@ def test_a_non_finite_norm_behaves_as_torchs_clip(special):
 
 @needs_fused
 def test_a_clip_no_step_consumed_is_dropped_at_the_next_clip_call():
-    """A skipped step leaves a clip pending; the next clip call drops it and clips its own gradients the usual way."""
+    """A skipped step leaves a clip pending; the next clip call replaces it with its own coefficient."""
     params = _params()
     opt = _fused_adamw(params)[0]
     utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
-    assert clip_in_adam.install(utils_module=utils)
-    _set_grads(params, 0, 10.0)
-    utils._clip_grad_norm_impl(params, 1.0)
-    opt.step()  # the optimizer is now known: the next clip is kept pending
-    _set_grads(params, 1, 10.0)
-    utils._clip_grad_norm_impl(params, 1.0)  # pending, and the step is skipped
-    assert clip_in_adam._state["pending"] is not None
-    stale = clip_in_adam._state["pending"]["coef"]
-    _set_grads(params, 2, 10.0)
-    raw = [p.grad.clone() for p in params]
-    total = utils._clip_grad_norm_impl(params, 1.0)
-    # No step consumed the previous clip, so the next optimizer is unknown again: this clip is applied the usual way
-    # with its own coefficient, and the stale one is gone.
+    assert _install(utils)
+    with clip_in_adam.steps_after_clip(lambda: [opt]):
+        _set_grads(params, 0, 10.0)
+        utils._clip_grad_norm_impl(params, 1.0)  # pending, and the step is skipped
+        stale = clip_in_adam._state["pending"]["coef"]
+        _set_grads(params, 1, 10.0)
+        raw = [p.grad.clone() for p in params]
+        total = utils._clip_grad_norm_impl(params, 1.0)
+        fresh = torch.clamp(1.0 / (total + 1e-6), max=1.0)
+        assert torch.equal(clip_in_adam._state["pending"]["coef"], fresh)
+        assert not torch.equal(fresh, stale)
+        for p, r in zip(params, raw):  # the stale clip was not applied
+            assert torch.equal(p.grad, r)
+        opt.step()
     assert clip_in_adam._state["pending"] is None
-    fresh = torch.clamp(1.0 / (total + 1e-6), max=1.0)
-    assert not torch.equal(fresh, stale)
-    for p, r in zip(params, raw):
-        torch.testing.assert_close(p.grad, r * fresh)
 
 
-def test_install_is_idempotent():
+def test_install_is_idempotent_and_uninstall_restores_the_loop():
     utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
-    assert clip_in_adam.install(utils_module=utils)
-    assert not clip_in_adam.install(utils_module=utils)
+    loop = _Recipe.run_train_validation_loop
+    assert _install(utils)
+    assert _Recipe.run_train_validation_loop is not loop
+    assert not _install(utils)
     clip_in_adam.uninstall()
     assert utils._clip_grad_norm_impl is _impl
+    assert _Recipe.run_train_validation_loop is loop
 
 
 def test_steps_aside_for_fast_grad_clip(set_option, caplog):
     set_option("primus_train.fast_grad_clip", True)
     utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
     with caplog.at_level("WARNING"):
-        assert clip_in_adam.install(utils_module=utils) is False
+        assert _install(utils) is False
     assert utils._clip_grad_norm_impl is _impl
     assert any("fast_grad_clip" in r.getMessage() for r in caplog.records)
 
@@ -336,17 +403,18 @@ def test_a_folded_step_that_raises_is_retried_with_the_clip():
         opt.register_step_pre_hook(flaky)
         utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
         if fold:
-            assert clip_in_adam.install(utils_module=utils)
+            assert _install(utils)
         try:
-            for step in range(STEPS):
-                _set_grads(params, step, 10.0)
-                utils._clip_grad_norm_impl(params, 1.0)
-                if step == STEPS - 1:
-                    fail["once"] = True
-                    with pytest.raises(RuntimeError, match="transient"):
-                        opt.step()
-                opt.step()
-                assert getattr(opt, "grad_scale", None) is None
+            with clip_in_adam.steps_after_clip(lambda: [opt]):
+                for step in range(STEPS):
+                    _set_grads(params, step, 10.0)
+                    utils._clip_grad_norm_impl(params, 1.0)
+                    if step == STEPS - 1:
+                        fail["once"] = True
+                        with pytest.raises(RuntimeError, match="transient"):
+                            opt.step()
+                    opt.step()
+                    assert getattr(opt, "grad_scale", None) is None
         finally:
             clip_in_adam.uninstall()
         return [p.detach().clone() for p in params]
@@ -358,7 +426,7 @@ def test_a_folded_step_that_raises_is_retried_with_the_clip():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_dtensor_gradients_with_automodels_clip_match_the_usual_clip():
     """FSDP2's case: CUDA DTensor parameters and gradients, AutoModel's own clip (FP64 norm), fused AdamW; the fold
-    matches the usual clip over several steps and defers the multiply from the second step on."""
+    matches the usual clip over several steps and defers the multiply on every step."""
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import DTensor, Shard
@@ -380,20 +448,11 @@ def test_dtensor_gradients_with_automodels_clip_match_the_usual_clip():
             opt = torch.optim.AdamW(params, lr=1e-2, weight_decay=0.01, fused=True)
             utils = types.SimpleNamespace(_clip_grad_norm_impl=am_utils._clip_grad_norm_impl)
             if fold:
-                assert clip_in_adam.install(utils_module=utils)
+                assert _install(utils)
             deferred, norms = [], []
             try:
-                for step in range(STEPS):
-                    gen = torch.Generator(device="cuda").manual_seed(100 + step)
-                    for p in params:
-                        g = torch.randn(p.to_local().shape, generator=gen, device="cuda") * 10.0
-                        p.grad = DTensor.from_local(g, mesh, [Shard(0)], run_check=False)
-                    raw = [p.grad.to_local().clone() for p in params]
-                    norm = utils._clip_grad_norm_impl(params, 1.0)
-                    norms.append(norm.full_tensor() if isinstance(norm, DTensor) else norm)
-                    deferred.append(all(torch.equal(p.grad.to_local(), r) for p, r in zip(params, raw)))
-                    opt.step()
-                    assert getattr(opt, "grad_scale", None) is None
+                with clip_in_adam.steps_after_clip(lambda: [opt]):
+                    _dtensor_steps(params, opt, utils, mesh, deferred, norms)
             finally:
                 clip_in_adam.uninstall()
             return norms, deferred, [p.detach().to_local().clone() for p in params]
@@ -401,10 +460,60 @@ def test_dtensor_gradients_with_automodels_clip_match_the_usual_clip():
         norms_a, deferred_a, a = run(False)
         norms_b, deferred_b, b = run(True)
         assert not any(deferred_a)
-        assert deferred_b == [False] + [True] * (STEPS - 1)
+        assert deferred_b == [True] * STEPS
         for x, y in zip(norms_a, norms_b):
             assert torch.equal(x, y)
         for x, y in zip(a, b):
             torch.testing.assert_close(x, y, rtol=0, atol=1e-6)
     finally:
         dist.destroy_process_group()
+
+
+def _dtensor_steps(params, opt, utils, mesh, deferred, norms):
+    from torch.distributed.tensor import DTensor, Shard
+
+    for step in range(STEPS):
+        gen = torch.Generator(device="cuda").manual_seed(100 + step)
+        for p in params:
+            g = torch.randn(p.to_local().shape, generator=gen, device="cuda") * 10.0
+            p.grad = DTensor.from_local(g, mesh, [Shard(0)], run_check=False)
+        raw = [p.grad.to_local().clone() for p in params]
+        norm = utils._clip_grad_norm_impl(params, 1.0)
+        norms.append(norm.full_tensor() if isinstance(norm, DTensor) else norm)
+        deferred.append(all(torch.equal(p.grad.to_local(), r) for p, r in zip(params, raw)))
+        opt.step()
+        assert getattr(opt, "grad_scale", None) is None
+
+
+def test_install_wraps_the_diffusion_recipes_loop_after_the_deferred_host_sync_rewrite(monkeypatch):
+    """On the real recipe class: the loop rewrite of primus_train.defer_host_sync (lower patch priority) reads the
+    loop's source, so it runs first; this wrapper then states the recipe's optimizers around whatever loop is there,
+    and uninstall puts that loop back."""
+    import sys
+
+    before = set(sys.modules)
+    try:
+        _check_the_real_recipe(monkeypatch)
+    finally:  # other tests fake AutoModel's recipes package; leave no real recipe module imported behind
+        for name in set(sys.modules) - before:
+            if name.startswith("nemo_automodel.recipes"):
+                del sys.modules[name]
+
+
+def _check_the_real_recipe(monkeypatch):
+    train = pytest.importorskip("nemo_automodel.components.training.utils")
+    recipe_mod = pytest.importorskip("nemo_automodel.recipes.diffusion.train")
+    from primus.backends.automodel.training import deferred_host_sync
+
+    recipe_cls = recipe_mod.TrainDiffusionRecipe
+    # restored at teardown: the loop, the rewrite's flag on the class, and AutoModel's clip
+    monkeypatch.setattr(recipe_cls, "run_train_validation_loop", recipe_cls.run_train_validation_loop)
+    monkeypatch.setattr(recipe_cls, deferred_host_sync._PATCH_FLAG, False, raising=False)
+    monkeypatch.setattr(train, "_clip_grad_norm_impl", train._clip_grad_norm_impl)
+    deferred_host_sync.patch_recipe(recipe_cls)
+    rewritten = recipe_cls.run_train_validation_loop
+    assert clip_in_adam.install(utils_module=train)
+    wrapped = recipe_cls.run_train_validation_loop
+    assert wrapped is not rewritten and wrapped.__wrapped__ is rewritten
+    clip_in_adam.uninstall()
+    assert recipe_cls.run_train_validation_loop is rewritten

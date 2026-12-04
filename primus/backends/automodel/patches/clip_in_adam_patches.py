@@ -28,7 +28,9 @@ def _enabled(ctx: PatchContext) -> bool:
     description="Gradient-clip scale applied by the fused AdamW grad_scale instead of per-tensor multiplies "
     "(primus_train.clip_in_adam)",
     condition=_enabled,
-    priority=50,
+    # wraps TrainDiffusionRecipe.run_train_validation_loop: after primus_train.defer_host_sync (60), which rewrites
+    # the loop's source, and before the profiler (90), which wraps the loop
+    priority=70,
 )
 def apply(ctx: PatchContext) -> None:
     from primus.backends.automodel.training import clip_in_adam

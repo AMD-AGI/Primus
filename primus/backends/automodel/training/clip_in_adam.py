@@ -15,18 +15,23 @@ WHAT (no AutoModel / torch fork):
   * wraps ``_clip_grad_norm_impl`` so that, while it runs, ``torch.nn.utils.clip_grads_with_norm_`` only RECORDS its
     calls; the returned total norm is unchanged, so the logged grad_norm is identical. Right after the call the
     recorded clip is either applied the usual way or kept pending for one optimizer step (below);
+  * the caller states which optimizers it steps after the clip (``steps_after_clip``). ``install()`` wraps
+    ``TrainDiffusionRecipe.run_train_validation_loop``, whose iterations clip and then step exactly
+    ``self.optimizer``, so that loop states it for every clip it makes. A clip made outside such a statement (another
+    recipe, any other caller) gets the usual clip;
   * a global optimizer step pre-hook (``torch.optim.optimizer.register_optimizer_step_pre_hook``) runs before the step
     of EVERY torch optimizer: if a clip is pending, it sets ``optimizer.grad_scale = 1 / coef`` for that step when the
     optimizer is the one the clip was kept for, and otherwise applies the clip the usual way first. A step post-hook
     clears ``grad_scale`` again and drops the clip; a step that raises keeps it, so a retried step folds it again.
 
-  The clip is kept pending only when the previous step (between the last two clip calls) stepped exactly one
-  optimizer, that optimizer is a ``torch.optim.AdamW`` with ``fused=True`` and no ``capturable`` / ``differentiable``
+  The clip is kept pending only when the caller steps exactly one optimizer after it, that optimizer is a
+  ``torch.optim.AdamW`` with ``fused=True`` and no ``capturable`` / ``differentiable``
   group, no ``grad_scale`` / ``found_inf`` of its own (no AMP grad scaler), the parameters it owns that have a gradient
   are exactly the clipped ones, every clipped gradient is fp32, and every recorded call used the same ``max_norm`` and
-  total norm. Anything else (another optimizer, several optimizers, an optimizer outside ``torch.optim`` whose step
-  the hooks do not see, an optimizer that also owns unclipped gradients, bf16 / fp16 gradients, the first step) gets
-  the usual clip right after the norm, as without this patch, so no clip is lost. A pending clip that no step consumed
+  total norm. Anything else (no statement of the optimizers, another optimizer, several optimizers, an optimizer
+  outside ``torch.optim`` whose step the hooks do not see, an optimizer that also owns unclipped gradients, bf16 /
+  fp16 gradients) gets the usual clip right after the norm, as without this patch, so no clip is lost. As a
+  safeguard, a torch optimizer other than the stated one that steps while a clip is pending applies it first. A pending clip that no step consumed
   (a skipped step) is dropped at the next clip call.
 
 NUMERICS:
@@ -34,12 +39,11 @@ NUMERICS:
   kernel divides the gradient by ``grad_scale`` in fp32 (``g / (1/c)`` against the usual ``g * c``: at most 1 fp32 ulp
   apart). A non-finite norm behaves as torch's clip: a NaN norm gives a NaN scale and NaN updates, an infinite norm a
   zero coefficient (``grad_scale = inf``, so ``g / inf = 0`` like ``g * 0``, and NaN for an infinite gradient). One
-  limit: a finite total norm above ``max_norm`` times the largest fp32 value gives a coefficient whose
-  fp32 reciprocal overflows, so the step sees zero gradients where the usual clip would leave them at about
-  ``max_norm``. Telling the cases apart would need the norm on the host before every step, the sync this avoids; a
-  norm that large means the run has already diverged. Between
-  the clip call and the optimizer step ``p.grad`` holds the unclipped gradient, so code that reads the gradients there
-  sees them unclipped.
+  limit: a finite total norm above ``max_norm`` times the largest fp32 value gives a coefficient whose fp32
+  reciprocal overflows, so the step sees zero gradients where the usual clip would leave them at about ``max_norm``.
+  Telling the cases apart would need the norm on the host before every step, the sync this avoids; a norm that large
+  means the run has already diverged. Between the clip call and the optimizer step ``p.grad`` holds the unclipped
+  gradient, so code that reads the gradients there sees them unclipped.
 
   Not combined with ``primus_train.fast_grad_clip``, which also takes over ``clip_grads_with_norm_``: with both set,
   this one steps aside with a warning.
@@ -49,6 +53,8 @@ Settings (module config, ``primus_train:`` section):
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
 import weakref
 
@@ -58,12 +64,22 @@ logger = logging.getLogger(__name__)
 
 _LOG_PREFIX = "[PrimusTrain-ClipInAdam]"
 _MARKER = "_primus_clip_in_adam"
+_LOOP_MARKER = "_primus_clip_in_adam_loop"
 
 # One training process, one optimizer step at a time.
 #   pending: the clip kept for one optimizer step (calls, coefficient, weakref to that optimizer), or None
-#   stepped: weakrefs to the optimizers that stepped since the last clip call
+#   step_optimizers: the caller's statement (steps_after_clip): a callable returning the optimizers it steps after a
+#     clip, or None
 #   folded: weakref to the optimizer whose grad_scale this module set, until its step ends
-_state: dict = {"pending": None, "stepped": [], "folded": None, "handles": [], "utils": None, "impl": None}
+_state: dict = {
+    "pending": None,
+    "step_optimizers": None,
+    "folded": None,
+    "handles": [],
+    "utils": None,
+    "impl": None,
+    "loop": None,
+}
 
 
 def is_enabled() -> bool:
@@ -124,18 +140,40 @@ def _fp32_grads(params) -> bool:
     return all(p.grad is None or p.grad.dtype == torch.float32 for p in params)
 
 
+@contextlib.contextmanager
+def steps_after_clip(optimizers_fn):
+    """Within this block, every clip is followed by a step of exactly the optimizers ``optimizers_fn()`` returns
+    (called at each clip). Only clips made under such a statement can be folded."""
+    previous = _state["step_optimizers"]
+    _state["step_optimizers"] = optimizers_fn
+    try:
+        yield
+    finally:
+        _state["step_optimizers"] = previous
+
+
+def _stated_optimizers():
+    provider = _state["step_optimizers"]
+    if provider is None:
+        return None
+    optimizers = provider()
+    if optimizers is None:
+        return None
+    return list(optimizers) if isinstance(optimizers, (list, tuple)) else [optimizers]
+
+
 def _fold_target(calls):
     """The optimizer to fold the clip into, or None for the usual clip (see the module docstring)."""
-    stepped = [ref() for ref in _state["stepped"]]
-    if len(stepped) != 1 or stepped[0] is None or not _foldable(stepped[0]):
+    optimizers = _stated_optimizers()
+    if optimizers is None or len(optimizers) != 1 or not _foldable(optimizers[0]):
         return None
     _, _, max_norm, total_norm, _ = calls[0]
     if any(c[2] != max_norm or c[3] is not total_norm for c in calls):
         return None
     params = [p for c in calls for p in c[1]]
-    if not _fp32_grads(params) or not _clips_exactly_its_params(stepped[0], params):
+    if not _fp32_grads(params) or not _clips_exactly_its_params(optimizers[0], params):
         return None
-    return stepped[0]
+    return optimizers[0]
 
 
 def wrap_clip_impl(original_impl, torch_module=None):
@@ -163,7 +201,6 @@ def wrap_clip_impl(original_impl, torch_module=None):
         finally:
             utils.clip_grads_with_norm_ = original_clip
         target = _fold_target(calls) if calls else None
-        _state["stepped"] = []
         if target is None:
             _apply(calls)
         else:
@@ -183,8 +220,6 @@ def _pre_step(optimizer, args, kwargs):
     if folded is not None and folded() is optimizer:  # a step that raised left its grad_scale set
         optimizer.grad_scale = None
         _state["folded"] = None
-    if not any(ref() is optimizer for ref in _state["stepped"]):
-        _state["stepped"].append(weakref.ref(optimizer))
     pending = _state["pending"]
     if pending is None:
         return None
@@ -208,9 +243,32 @@ def _post_step(optimizer, args, kwargs) -> None:
             _state["pending"] = None
 
 
-def install(utils_module=None) -> bool:
-    """Patch AutoModel's clip implementation and register the global optimizer step hooks. Idempotent;
-    ``utils_module`` is injectable for tests."""
+def _optimizer_list(recipe):
+    return getattr(recipe, "optimizer", None)
+
+
+def wrap_loop(recipe_cls) -> bool:
+    """Make ``recipe_cls.run_train_validation_loop`` state that each clip is followed by a step of
+    ``self.optimizer`` (what the diffusion recipe's loop does). Idempotent; ``recipe_cls`` is injectable for tests.
+    """
+    loop = recipe_cls.run_train_validation_loop
+    if getattr(loop, _LOOP_MARKER, False):
+        return False
+
+    @functools.wraps(loop)
+    def run_train_validation_loop(self, *args, **kwargs):
+        with steps_after_clip(lambda: _optimizer_list(self)):
+            return loop(self, *args, **kwargs)
+
+    setattr(run_train_validation_loop, _LOOP_MARKER, True)
+    recipe_cls.run_train_validation_loop = run_train_validation_loop
+    _state["loop"] = (recipe_cls, loop)
+    return True
+
+
+def install(utils_module=None, recipe_cls=None) -> bool:
+    """Patch AutoModel's clip implementation and its diffusion recipe's loop, and register the global optimizer step
+    hooks. Idempotent; ``utils_module`` and ``recipe_cls`` are injectable for tests."""
     from torch.optim.optimizer import (
         register_optimizer_step_post_hook,
         register_optimizer_step_pre_hook,
@@ -228,8 +286,13 @@ def install(utils_module=None) -> bool:
     impl = utils_module._clip_grad_norm_impl
     if getattr(impl, _MARKER, False):
         return False
+    if recipe_cls is None:
+        from nemo_automodel.recipes.diffusion.train import (
+            TrainDiffusionRecipe as recipe_cls,
+        )
     utils_module._clip_grad_norm_impl = wrap_clip_impl(impl)
-    _state.update(pending=None, stepped=[], folded=None, utils=utils_module, impl=impl)
+    _state.update(pending=None, folded=None, utils=utils_module, impl=impl)
+    wrap_loop(recipe_cls)
     if not _state["handles"]:
         _state["handles"] = [
             register_optimizer_step_pre_hook(_pre_step),
@@ -247,4 +310,9 @@ def uninstall() -> None:
         handle.remove()
     if _state["utils"] is not None:
         _state["utils"]._clip_grad_norm_impl = _state["impl"]
-    _state.update(pending=None, stepped=[], folded=None, handles=[], utils=None, impl=None)
+    if _state["loop"] is not None:
+        recipe_cls, loop = _state["loop"]
+        recipe_cls.run_train_validation_loop = loop
+    _state.update(
+        pending=None, step_optimizers=None, folded=None, handles=[], utils=None, impl=None, loop=None
+    )
