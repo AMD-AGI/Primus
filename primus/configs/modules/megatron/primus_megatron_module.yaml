@@ -86,6 +86,14 @@ early_expert_param_gather: false
 # Run this many PP0 decoder layers of microbatch 2 before the first gradient exchange.
 # Requires two non-interleaved stages and activation memory for the additional prefix.
 pipeline_forward_prefix_layers: 0
+# Gather the expert weights in the 8-bit form the expert kernels read: each rank quantizes its own
+# shard after the optimizer step with the expert data-parallel group's absolute maximum, and the
+# all-gather moves uint8 instead of BFloat16 (half the bytes). Bit-identical to quantize-after-gather.
+# Requires the distributed optimizer with overlapped parameter gather and tensorwise Turbo FP8.
+expert_fp8_param_gather: false
+# Tests only: for the first N optimizer steps also run the BFloat16 gather and today's quantize,
+# compare the two caches byte for byte on every rank, and raise on a difference.
+expert_fp8_param_gather_check: 0
 
 # MoE comm & comp Overlap
 patch_moe_overlap: false
