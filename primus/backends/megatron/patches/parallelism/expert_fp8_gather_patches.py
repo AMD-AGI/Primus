@@ -6,19 +6,35 @@
 
 """``expert_fp8_param_gather``: all-gather the expert weights as the FP8 bytes the kernels read.
 
-Off by default; when the option is off nothing here is installed and training
-takes today's path. See ``core/distributed/expert_fp8_gather.py`` for what it does and the
-five conditions its bit identity rests on.
+Off by default; when the option is off nothing here is installed and training takes the
+default path. See ``core/distributed/expert_fp8_gather.py`` for what it does and the five
+conditions its bit identity rests on.
 
-``expert_fp8_param_gather_check: N`` (tests only): for the first N optimizer steps the
-BFloat16 gather and today's quantize also run, and the two caches are compared byte for byte
-on every rank; a difference raises.
+``expert_fp8_param_gather_check: N`` (tests only): for the first N steps whose expert gather is
+the 8-bit one, the BFloat16 gather and the whole-tensor quantize also run, and the two caches
+are compared byte for byte on every rank; a difference raises.
 """
 
 import os
+import sys
 
-from primus.core.patches import PatchContext, get_param, register_patch
+from primus.core.patches import PatchContext, get_args, get_param, register_patch
 from primus.core.utils.module_utils import log_rank_0
+
+_IMPL = "primus.backends.megatron.core.distributed.expert_fp8_gather"
+_OPTIONS = ("expert_fp8_param_gather", "expert_fp8_param_gather_check")
+
+
+def _installed_and_on() -> bool:
+    impl = sys.modules.get(_IMPL)
+    return impl is not None and bool(impl.STATE.enabled)
+
+
+def _needs_patch(ctx: PatchContext) -> bool:
+    """Run when the option or its check option is set (the check without the option is refused,
+    not ignored), or when an earlier training of this process left the 8-bit gather on (it is
+    then switched off)."""
+    return any(get_param(ctx, name, None) for name in _OPTIONS) or _installed_and_on()
 
 
 def validate_expert_fp8_gather(args):
@@ -74,6 +90,10 @@ def validate_expert_fp8_gather(args):
             (getattr(args, "weight_deosc", False), "no weight_deosc (it reads the weights and the cache)"),
             (getattr(args, "pp_warmup", False), "no pp_warmup (it runs forwards outside the step)"),
             (
+                getattr(args, "first_last_layers_bf16", False),
+                "no first_last_layers_bf16 (an expert layer run in BFloat16 reads the whole BFloat16 weights)",
+            ),
+            (
                 os.getenv("MEGATRON_PARAM_GATHER_BACKEND", "").strip() != ""
                 or os.getenv("ENABLE_SDMA_ALLGATHER", "0") == "1",
                 "the native all-gather (no copy-engine parameter gather backend)",
@@ -95,42 +115,43 @@ def validate_expert_fp8_gather(args):
     # After megatron.ddp.post_param_sync_fast_path and the other DDP patches (default 50):
     # this one wraps whatever start_param_sync / _post_param_sync is installed then.
     priority=90,
-    condition=lambda ctx: bool(get_param(ctx, "expert_fp8_param_gather", False)),
+    condition=_needs_patch,
     description="All-gather expert weights as FP8 bytes quantized per shard with the group's maximum",
 )
 def patch_expert_fp8_gather(ctx: PatchContext):
+    args = get_args(ctx)
+    # Always, before anything else: also on a second training in one process, and for the check
+    # option set without the option.
+    validate_expert_fp8_gather(args)
+    if not getattr(args, "expert_fp8_param_gather", False):
+        # Off in this training but installed by an earlier one of this process: the wrappers
+        # stay and pass straight through.
+        if _IMPL in sys.modules:
+            sys.modules[_IMPL].STATE.reset(enabled=False)
+        return
+
     from megatron.core.distributed import param_and_grad_buffer as pgb
     from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 
     from primus.backends.megatron.core.distributed import expert_fp8_gather as impl
     from primus.backends.megatron.core.extensions import primus_turbo as ext
 
-    group_cls = pgb._ParamAndGradBucketGroup
-    if getattr(group_cls.start_param_sync, "_primus_expert_fp8_gather", False):
-        return
-    args = _args_of(ctx)
-    validate_expert_fp8_gather(args)
     if ext.PrimusTurboQuantizedTensor is None:
         raise ValueError("expert_fp8_param_gather requires a Primus-Turbo build with QuantizedTensor.")
 
-    impl.STATE.enabled = True
-    impl.STATE.check_steps = int(get_param(ctx, "expert_fp8_param_gather_check", 0) or 0)
-
-    group_cls.start_param_sync = impl.make_start_param_sync(group_cls.start_param_sync)
-    group_cls._post_param_sync = impl.make_post_param_sync(group_cls._post_param_sync)
-    DistributedOptimizer.step_with_ready_grads = impl.make_step_with_ready_grads(
-        DistributedOptimizer.step_with_ready_grads
-    )
-    ext.PrimusTurboGroupedLinear.prepare_weights = impl.make_prepare_weights(
-        ext.PrimusTurboGroupedLinear.prepare_weights
-    )
-    ext._maybe_create_quantized_weight_buffers = impl.make_create_quantized_weight_buffers(
-        ext._maybe_create_quantized_weight_buffers, ext
-    )
-    log_rank_0("Enabled expert FP8 parameter gather: " f"self-check steps={impl.STATE.check_steps}")
-
-
-def _args_of(ctx: PatchContext):
-    from primus.core.patches import get_args
-
-    return get_args(ctx)
+    # A new training starts clean: no bucket group or module of an earlier model.
+    impl.STATE.reset(enabled=True, check_steps=int(get_param(ctx, "expert_fp8_param_gather_check", 0) or 0))
+    group_cls = pgb._ParamAndGradBucketGroup
+    if not getattr(group_cls.start_param_sync, "_primus_expert_fp8_gather", False):
+        group_cls.start_param_sync = impl.make_start_param_sync(group_cls.start_param_sync)
+        group_cls._post_param_sync = impl.make_post_param_sync(group_cls._post_param_sync)
+        DistributedOptimizer.step_with_ready_grads = impl.make_step_with_ready_grads(
+            DistributedOptimizer.step_with_ready_grads
+        )
+        ext.PrimusTurboGroupedLinear.prepare_weights = impl.make_prepare_weights(
+            ext.PrimusTurboGroupedLinear.prepare_weights
+        )
+        ext._maybe_create_quantized_weight_buffers = impl.make_create_quantized_weight_buffers(
+            ext._maybe_create_quantized_weight_buffers, ext
+        )
+    log_rank_0(f"Enabled expert FP8 parameter gather: self-check steps={impl.STATE.check_steps}")
