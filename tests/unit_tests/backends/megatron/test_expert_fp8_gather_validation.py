@@ -139,8 +139,11 @@ def test_the_check_option_without_the_option_is_refused_from_the_patch_itself(mo
     monkeypatch.setattr(mod, "get_param", lambda ctx, name, default=None: values.get(name, default))
     monkeypatch.setattr(mod, "get_args", lambda ctx: types.SimpleNamespace(**values))
     assert mod._needs_patch(None)
-    with pytest.raises(ValueError, match="expert_fp8_param_gather_check needs expert_fp8_param_gather"):
+    with pytest.raises(
+        SystemExit, match="expert_fp8_param_gather_check needs expert_fp8_param_gather"
+    ) as err:
         patch_function(mod)(None)
+    assert isinstance(err.value.__cause__, ValueError)
 
 
 def test_the_patch_does_not_run_when_nothing_is_set_and_switches_an_earlier_run_off(mod, monkeypatch):
@@ -158,3 +161,105 @@ def test_the_patch_does_not_run_when_nothing_is_set_and_switches_an_earlier_run_
     assert mod._needs_patch(None)
     patch_function(mod)(None)  # option off: nothing is imported or installed
     assert state.calls == [False] and state.enabled is False and not mod._needs_patch(None)
+
+
+@pytest.fixture
+def registry():
+    """The patch registry as it was, restored afterwards (the tests below register patches)."""
+    from primus.core.patches.patch_registry import PatchRegistry
+
+    by_phase = {
+        b: {p: list(v) for p, v in phases.items()}
+        for b, phases in PatchRegistry._patches_by_backend_phase.items()
+    }
+    everything = list(PatchRegistry._all_patches)
+    yield PatchRegistry
+    PatchRegistry._patches_by_backend_phase.clear()
+    for backend, phases in by_phase.items():
+        for phase, patches in phases.items():
+            PatchRegistry._patches_by_backend_phase[backend][phase] = list(patches)
+    PatchRegistry._all_patches[:] = everything
+
+
+def run_through_the_runner(values):
+    """The real path: the registered patch, its condition and its handler, run by run_patches as
+    the training runtime runs it (no stop_on_error), with only this patch enabled."""
+    from primus.core.patches import run_patches
+
+    spec = importlib.util.spec_from_file_location("expert_fp8_gather_patches_registered", PATCHES)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)  # registers the patch under its real id
+    return run_patches(
+        backend="megatron",
+        phase="before_train",
+        enabled_ids=[module._PATCH_KEY],
+        extra={"module_config": types.SimpleNamespace(params=types.SimpleNamespace(**values))},
+    )
+
+
+def test_the_runner_swallows_a_plain_exception_from_a_patch(registry):
+    """Why the patch escalates: run_patches, as the runtime calls it, logs an exception raised
+    by a patch and goes on. If this ever changes the escalation can go."""
+    from primus.core.patches import register_patch, run_patches
+
+    ran = []
+
+    @register_patch(
+        "primus.test.expert_fp8_gather_patches.raises", backend="primus-test-backend", phase="before_train"
+    )
+    def raises(ctx):
+        ran.append(1)
+        raise ValueError("refused")
+
+    assert (
+        run_patches(backend="primus-test-backend", phase="before_train") == 0
+    )  # returned: training would go on
+    assert ran == [1]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [dict(overlap_param_gather=False), dict(first_last_layers_bf16=True), dict(fp8_recipe="delayed")],
+)
+def test_a_refused_configuration_stops_the_run_through_the_runner(registry, change):
+    """A refusal raised inside the registered patch reaches the caller of run_patches as
+    SystemExit, which the runner does not catch: training does not start."""
+    with pytest.raises(SystemExit) as err:
+        run_through_the_runner({**GOOD, **change})
+    assert isinstance(err.value.__cause__, ValueError) and "expert_fp8_param_gather" in str(err.value)
+
+
+def test_a_refusal_also_switches_off_what_an_earlier_training_left_on(registry, monkeypatch):
+    state = types.SimpleNamespace(enabled=True)
+    state.reset = lambda enabled=False, **kw: setattr(state, "enabled", enabled)
+    monkeypatch.setitem(
+        sys.modules,
+        "primus.backends.megatron.core.distributed.expert_fp8_gather",
+        types.SimpleNamespace(STATE=state),
+    )
+    with pytest.raises(SystemExit):
+        run_through_the_runner({**GOOD, **dict(overlap_param_gather=False)})
+    assert state.enabled is False
+
+
+def test_nothing_set_runs_nothing_through_the_runner(registry, monkeypatch):
+    monkeypatch.delitem(
+        sys.modules, "primus.backends.megatron.core.distributed.expert_fp8_gather", raising=False
+    )
+    assert (
+        run_through_the_runner({**GOOD, "expert_fp8_param_gather": False}) == 0
+    )  # the condition is false: not applied
+
+
+def test_argument_validation_refuses_too(monkeypatch):
+    """The same validator runs from validate_args_on_rocm, beside the other options' checks:
+    an exception there stops the run without any help from the patch runner."""
+    rocm = pytest.importorskip("primus.backends.megatron.patches.args.rocm_arg_validation")
+    with pytest.raises(ValueError, match="expert_fp8_param_gather requires"):
+        rocm.validate_args_on_rocm(types.SimpleNamespace(**{**GOOD, **dict(overlap_param_gather=False)}))
+    with pytest.raises(ValueError, match="expert_fp8_param_gather_check needs expert_fp8_param_gather"):
+        rocm.validate_args_on_rocm(
+            types.SimpleNamespace(
+                **{**GOOD, "expert_fp8_param_gather": False, "expert_fp8_param_gather_check": 2}
+            )
+        )

@@ -242,7 +242,7 @@ def make_ext():
             return x, (self.quantized_weight_buffer, self.quantized_weight_t_buffer), None
 
     ext.ScalingGranularity, ext.ScalingRecipe = Gran, (lambda: "recipe")
-    ext.PrimusTurboQuantizedTensor = lambda data, scale_inv, **meta: QT(data, scale_inv, **meta)
+    ext.PrimusTurboQuantizedTensor = QT
     ext.PrimusTurboGroupedLinear = PrimusTurboGroupedLinear
     ext._maybe_create_quantized_weight_buffers = _maybe_create_quantized_weight_buffers
     return ext
@@ -370,7 +370,7 @@ def in_threads(ranks, work):
         try:
             _tls.rank = rank.rank
             work(rank)
-        except BaseException as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             errors.append(e)
             rank.world.barrier.abort()
 
@@ -397,7 +397,7 @@ def optimizer_step(monkeypatch, ranks, seed, plant=None):
             rank.masters = masters
             rank.dense_optimizer.step_with_ready_grads()
             rank.expert_optimizer.step_with_ready_grads()
-        except BaseException as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             errors.append(e)
             rank.world.barrier.abort()
 
@@ -421,7 +421,7 @@ def forced_gather(ranks):
         try:
             for g in rank.groups:
                 g.start_param_sync(force_sync=True)
-        except BaseException as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             errors.append(e)
 
     threads = [threading.Thread(target=run, args=(r,)) for r in ranks]
@@ -523,6 +523,35 @@ def test_self_check_compares_exactly_its_number_of_gathers(sim, monkeypatch, che
         masters = optimizer_step(monkeypatch, ranks, step)
 
 
+def test_a_bfloat16_step_inside_the_window_uses_up_none_of_it(sim, monkeypatch):
+    """check 2: the 8-bit gather of step 2 is compared; step 3 takes the BFloat16 gather (a
+    non-finite weight) and has nothing to compare; step 4's 8-bit gather is the second one
+    compared; step 5's is not. The window counts 8-bit steps, not steps."""
+    world, ranks = sim(check_steps=2)
+    n = G * (N1 + N2) * K
+    masters = optimizer_step(monkeypatch, ranks, 1)
+    seen = []
+    for step in (2, 3, 4, 5):
+        world.gathered.clear()
+        before = [r.ext.whole_calls for r in ranks]
+        assert_caches(forward(ranks), masters)
+        kinds = sorted(set(d for d, _ in world.gathered))
+        whole = sorted(set(r.ext.whole_calls - b for r, b in zip(ranks, before)))
+        seen.append((step, kinds, whole))
+        end_of_step(ranks)
+        masters = optimizer_step(
+            monkeypatch, ranks, step, plant=(1, n - 7, float("nan")) if step == 2 else None
+        )
+    both, u8, bf16 = ["torch.bfloat16", "torch.uint8"], ["torch.uint8"], ["torch.bfloat16"]
+    assert seen == [
+        (2, both, [2 * LAYERS]),  # 8-bit, compared with the whole-tensor quantize: the first of two
+        (3, bf16, [2 * LAYERS]),  # the fall-back step: the whole-tensor quantize builds the cache
+        (4, both, [2 * LAYERS]),  # 8-bit again, compared: the second of two
+        (5, u8, [0]),  # 8-bit, the window is used up
+    ]
+    assert all(r.impl.STATE.u8_steps_checked == 2 for r in ranks)
+
+
 def test_self_check_fails_on_a_planted_byte(sim, monkeypatch):
     world, ranks = sim(check_steps=8)
     optimizer_step(monkeypatch, ranks, 1)
@@ -577,7 +606,7 @@ def test_first_step_and_one_micro_batch_take_the_default_path(sim, monkeypatch):
     for rank in ranks:  # before any optimizer step: initial weights
         for layer in rank.layers:
             layer["bucket"].param_data.fill_(0.01)
-    used = forward(ranks, hooks=False)
+    forward(ranks, hooks=False)
     assert all(r.ext.whole_calls == 2 * LAYERS for r in ranks) and world.gathered == []
     masters = optimizer_step(monkeypatch, ranks, 1)
     world.nmb.count = 1  # one micro-batch: the direct path reads BFloat16
