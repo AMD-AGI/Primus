@@ -9,23 +9,46 @@ at the step's end, after the expert gradient reduce has been issued.
 
 Off by default; when the option is off nothing here is installed. See
 ``core/pipeline_parallel/output_wgrad_deferral.py`` for what it does and why the accumulated
-gradient is bit-identical to today's.
+gradient is bit-identical to the default path's.
 
 ``defer_output_wgrad_microbatches: k`` defers only the last k micro-batches (0: all), which
-bounds the memory kept (one micro-batch's output gradient is seq x batch x vocab elements).
-``defer_output_wgrad_check: N`` (tests only): for the first N steps today's product is also
-computed in each backward and accumulated beside; at the drain the two accumulators are
-compared bit for bit, and a difference raises.
+bounds the memory kept (each deferred micro-batch keeps seq x micro-batch size x
+(vocabulary + hidden) elements until the step's end).
+``defer_output_wgrad_check: N`` (tests only): for the first N steps the default path's product
+is also computed in each backward and accumulated beside; at the drain the two accumulators
+are compared bit for bit, and a difference raises.
 """
+
+import sys
 
 from primus.core.patches import PatchContext, get_args, get_param, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
+_IMPL = "primus.backends.megatron.core.pipeline_parallel.output_wgrad_deferral"
+_OPTIONS = ("defer_output_wgrad_compute", "defer_output_wgrad_check", "defer_output_wgrad_microbatches")
 
-def _is_enabled(ctx: PatchContext) -> bool:
-    # A named function, not a lambda: test_defer_embedding_wgrad_patch_wiring reads the
-    # register_patch call of every patch module that touches start_grad_sync from its source.
-    return bool(get_param(ctx, "defer_output_wgrad_compute", False))
+
+def _installed_and_on() -> bool:
+    impl = sys.modules.get(_IMPL)
+    return impl is not None and bool(impl.STATE.enabled)
+
+
+def _needs_patch(ctx: PatchContext) -> bool:
+    """Run when the option or one of its side options is set (a side option without the option is
+    refused, not ignored), or when an earlier training of this process left the deferral on (it is
+    then switched off). A named function, not a lambda: test_defer_embedding_wgrad_patch_wiring
+    reads the register_patch call of every patch module that touches start_grad_sync from its
+    source."""
+    return any(get_param(ctx, name, None) for name in _OPTIONS) or _installed_and_on()
+
+
+def is_megatron_method(method, cls, name: str) -> bool:
+    """Whether ``method`` is ``cls``'s own ``name``, with no wrapper around it."""
+    return (
+        getattr(method, "__wrapped__", None) is None
+        and getattr(method, "__qualname__", "") == f"{cls.__qualname__}.{name}"
+        and getattr(method, "__module__", "") == cls.__module__
+    )
 
 
 def _grad_accum_group(args) -> int:
@@ -117,11 +140,22 @@ def validate_output_wgrad_deferral(args):
     # to stay the outermost; this option excludes defer_embedding_wgrad_compute, so the two
     # wrappers never both act.
     priority=75,
-    condition=_is_enabled,
+    condition=_needs_patch,
     description="Defer the last stage's output-layer weight-gradient products to the step's end, "
     "after the expert gradient reduce is issued",
 )
 def patch_output_wgrad_deferral(ctx: PatchContext):
+    args = get_args(ctx)
+    # Always, before anything else: also on a second training in one process, and for a side
+    # option set without the option.
+    validate_output_wgrad_deferral(args)
+    if not getattr(args, "defer_output_wgrad_compute", False):
+        # Off in this training but installed by an earlier one of this process: the wrappers
+        # stay and pass straight through.
+        if _IMPL in sys.modules:
+            sys.modules[_IMPL].STATE.reset(enabled=False)
+        return
+
     from megatron.core.distributed.distributed_data_parallel import (
         DistributedDataParallel as DDP,
     )
@@ -131,19 +165,29 @@ def patch_output_wgrad_deferral(ctx: PatchContext):
         output_wgrad_deferral as impl,
     )
 
-    if getattr(DDP.start_grad_sync, "_primus_output_wgrad_deferral", False):
-        return
-    validate_output_wgrad_deferral(get_args(ctx))
-    impl.STATE.enabled = True
-    impl.STATE.check_steps = int(get_param(ctx, "defer_output_wgrad_check", 0) or 0)
-    impl.STATE.keep_last = int(get_param(ctx, "defer_output_wgrad_microbatches", 0) or 0)
-
-    DDP.__init__ = impl.make_ddp_init(DDP.__init__)
-    DDP.start_grad_sync = impl.make_ddp_start_grad_sync(DDP.start_grad_sync)
-    DDP.finish_grad_sync = impl.make_ddp_finish_grad_sync(DDP.finish_grad_sync)
-    _ParamAndGradBucketGroup.start_grad_sync = impl.make_group_start_grad_sync(
-        _ParamAndGradBucketGroup.start_grad_sync
+    installed = getattr(DDP.start_grad_sync, "_primus_output_wgrad_deferral", False)
+    if not installed and not is_megatron_method(DDP.start_grad_sync, DDP, "start_grad_sync"):
+        # On the last stage the method is replaced, not wrapped (the reduces' order cannot be
+        # had by calling it), so a wrapper already around it would silently not run there.
+        raise ValueError(
+            "defer_output_wgrad_compute: DistributedDataParallel.start_grad_sync is already wrapped by "
+            f"{getattr(DDP.start_grad_sync, '__module__', '?')}.{getattr(DDP.start_grad_sync, '__qualname__', '?')}; "
+            "this option replaces that method on the last pipeline stage and the wrapper would not run there."
+        )
+    # A new training starts clean: no site of an earlier model, its own options.
+    impl.STATE.reset(
+        enabled=True,
+        check_steps=int(get_param(ctx, "defer_output_wgrad_check", 0) or 0),
+        keep_last=int(get_param(ctx, "defer_output_wgrad_microbatches", 0) or 0),
     )
+    if not installed:
+        DDP.__init__ = impl.make_ddp_init(DDP.__init__)
+        DDP.zero_grad_buffer = impl.make_ddp_zero_grad_buffer(DDP.zero_grad_buffer)
+        DDP.start_grad_sync = impl.make_ddp_start_grad_sync(DDP.start_grad_sync)
+        DDP.finish_grad_sync = impl.make_ddp_finish_grad_sync(DDP.finish_grad_sync)
+        _ParamAndGradBucketGroup.start_grad_sync = impl.make_group_start_grad_sync(
+            _ParamAndGradBucketGroup.start_grad_sync
+        )
     log_rank_0(
         "Enabled output-layer weight-gradient deferral: "
         f"micro-batches deferred={'all' if impl.STATE.keep_last <= 0 else 'last %d' % impl.STATE.keep_last}, "
