@@ -259,7 +259,9 @@ class _State:
         """Forget every model (a new training in the same process starts clean)."""
         self.enabled = enabled
         self.check_steps = check_steps
-        self.check_first_step: Optional[int] = None  # the first step whose gather was 8-bit
+        self.u8_step = 0  # the latest step whose expert gather was the 8-bit one
+        self.u8_step_checked = False  # ... and whether the self-check covers that step
+        self.u8_steps_checked = 0  # how many steps' 8-bit gathers the self-check has covered
         self.step = 1  # 1-based index of the training step whose forward comes next
         self.setup_done = False
         self.by_module: Dict[int, _Entry] = {}
@@ -269,13 +271,20 @@ class _State:
         self.chunks: List[_Chunk] = []
         self.fallback_groups = 0
 
+    def begin_u8_gather(self) -> None:
+        """An 8-bit gather is being dispatched for the step in progress. The step's first one
+        decides whether the self-check covers the step: it covers the first ``check_steps``
+        steps whose gather IS 8-bit. A step that takes the BFloat16 gather instead (the first
+        step, a non-finite weight, a forced gather) has nothing to compare and uses up none."""
+        if self.u8_step != self.step:
+            self.u8_step = self.step
+            self.u8_step_checked = self.u8_steps_checked < self.check_steps
+            if self.u8_step_checked:
+                self.u8_steps_checked += 1
+
     def checking(self) -> bool:
-        """The self-check covers ``check_steps`` steps, counted from the first step whose
-        expert gather is the 8-bit one (the first optimizer step's result; before it there is
-        nothing to compare)."""
-        if self.check_steps <= 0:
-            return False
-        return self.check_first_step is None or self.step < self.check_first_step + self.check_steps
+        """Whether the self-check covers the step in progress (see ``begin_u8_gather``)."""
+        return self.u8_step_checked and self.u8_step == self.step
 
 
 STATE = _State()
@@ -505,8 +514,7 @@ def make_start_param_sync(original):
 
         assert self.param_gather_handle is None
         st = STATE
-        if st.check_steps > 0 and st.check_first_step is None:
-            st.check_first_step = st.step
+        st.begin_u8_gather()
         group = self.intra_distributed_optimizer_instance_group
         check = st.checking()
         with _coalescing_manager(group, async_ops=True) as cm:
