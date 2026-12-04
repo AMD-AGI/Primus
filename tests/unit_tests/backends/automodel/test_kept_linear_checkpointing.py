@@ -176,3 +176,26 @@ def test_kept_linear_matches_linear_without_bias():
     torch.nn.functional.linear(x, weight).square().sum().backward()
     torch.testing.assert_close(gx, x.grad)
     torch.testing.assert_close(gw, weight.grad)
+
+
+def test_a_routed_linear_under_autocast_matches_nn_linear():
+    """Under bf16 autocast an fp32 routed linear computes in bf16, as nn.Linear does, and its backward runs."""
+    torch.manual_seed(3)
+    ref = nn.Linear(8, 6)
+    routed = nn.Linear(8, 6)
+    routed.load_state_dict(ref.state_dict())
+    assert kept_linear.route(routed)
+    x = torch.randn(4, 8)
+    outs, grads = [], []
+    for lin in (ref, routed):
+        xi = x.clone().requires_grad_(True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            y = lin(xi)
+        y.float().square().sum().backward()
+        outs.append(y)
+        grads.append([xi.grad, lin.weight.grad, lin.bias.grad])
+    assert outs[0].dtype == outs[1].dtype == torch.bfloat16
+    torch.testing.assert_close(outs[1], outs[0], rtol=1e-2, atol=1e-2)
+    for a, b in zip(grads[1], grads[0]):
+        assert a.dtype == b.dtype
+        torch.testing.assert_close(a, b, rtol=1e-2, atol=1e-2)

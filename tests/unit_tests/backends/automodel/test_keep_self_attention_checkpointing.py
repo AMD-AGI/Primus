@@ -167,3 +167,31 @@ def test_is_self_attention():
     assert ac.is_self_attention((q, torch.empty(2, 12, 4, 8)))
     assert not ac.is_self_attention((q, torch.empty(2, 5, 4, 8)))
     assert not ac.is_self_attention((q,))
+
+
+def test_a_run_that_keeps_no_attention_is_reported_once(caplog):
+    """Cross-attention only: nothing is kept, so the run is plain full activation checkpointing, and it says so."""
+    _, _, keep = _models(cross=True)
+    with caplog.at_level("WARNING"):
+        _run(keep)
+        _run(keep)
+    assert sum("kept no attention output" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_a_run_that_keeps_attention_is_not_reported(caplog):
+    _, _, keep = _models(cross=False)
+    with caplog.at_level("WARNING"):
+        _run(keep)
+        _run(keep)
+    assert not any("kept no attention output" in r.getMessage() for r in caplog.records)
+
+
+def test_flash_attn_forwards_are_in_the_save_set():
+    """diffusers' ``flash`` backend calls flash-attn's custom forward ops; they must resolve where flash-attn exists."""
+    for path in ac._FLASH_ATTN_FORWARD_OPS:
+        assert path.startswith("flash_attn.")
+    try:
+        import flash_attn  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"flash_attn unavailable: {exc}")
+    assert ac.resolve_ops(ac._FLASH_ATTN_FORWARD_OPS)

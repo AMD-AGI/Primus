@@ -21,8 +21,9 @@ WHY:
   policy keeps its output. The op runs ``F.linear`` and its backward is the
   linear's.
 
-Plain ``nn.Linear`` modules only; FP8 / MXFP4 linear swaps are left as they are. The op has no autocast rule: it
-computes in the dtype of its inputs, as under FSDP2 mixed precision, not in an autocast region's dtype.
+Plain ``nn.Linear`` modules only; FP8 / MXFP4 linear swaps are left as they are. In an autocast region the routed
+linear casts its inputs to the region's dtype first, as ``nn.Linear`` does, so the op saves tensors of the dtype its
+backward computes in.
 """
 from __future__ import annotations
 
@@ -71,8 +72,18 @@ def _backward(ctx, grad):
 kept_linear.register_autograd(_backward, setup_context=_setup_context)
 
 
+def _autocast(x, weight, bias):
+    """Inputs as ``nn.Linear`` sees them in an autocast region: cast to the region's dtype, so the op computes and
+    saves tensors in that dtype and its backward matches."""
+    device_type = x.device.type
+    if not torch.is_autocast_enabled(device_type):
+        return x, weight, bias
+    dtype = torch.get_autocast_dtype(device_type)
+    return x.to(dtype), weight.to(dtype), None if bias is None else bias.to(dtype)
+
+
 def _kept_forward(self, x):
-    return torch.ops.primus_automodel.kept_linear(x, self.weight, self.bias)
+    return torch.ops.primus_automodel.kept_linear(*_autocast(x, self.weight, self.bias))
 
 
 def route(linear: torch.nn.Module) -> bool:

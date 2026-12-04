@@ -46,7 +46,8 @@ def install() -> bool:
         return False
 
     def forward(self, input):
-        if self.p == 0.0:
+        # The option is read per call, so a later job in the same process that turns it off gets the stock forward.
+        if self.p == 0.0 and is_enabled():
             return input
         return original_forward(self, input)
 

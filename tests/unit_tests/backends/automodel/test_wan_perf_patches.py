@@ -69,9 +69,10 @@ class TestWanPatchConditions:
 
 
 @pytest.fixture
-def stock_dropout(monkeypatch):
-    """nn.Dropout.forward restored after the test."""
+def stock_dropout(monkeypatch, set_option):
+    """nn.Dropout.forward restored after the test; the option on."""
     monkeypatch.setattr(torch.nn.Dropout, "forward", torch.nn.Dropout.forward)
+    set_option("primus_wan.skip_zero_dropout", True)
 
 
 class TestZeroDropout:
@@ -140,7 +141,8 @@ def _attention(fused, cross, dim=4):
 
 
 @pytest.fixture
-def fake_pipeline(monkeypatch):
+def fake_pipeline(monkeypatch, set_option):
+    set_option("primus_wan.compact_cross_kv", True)
     adp = _fake_pipeline_module()
     for name in ("nemo_automodel", "nemo_automodel._diffusers"):
         monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or ModuleType(name))
@@ -149,6 +151,25 @@ def fake_pipeline(monkeypatch):
         sys.modules["nemo_automodel._diffusers"], "auto_diffusion_pipeline", adp, raising=False
     )
     return adp
+
+
+def test_a_later_job_with_zero_dropout_off_gets_the_stock_forward(stock_dropout, set_option, monkeypatch):
+    from primus.backends.automodel.models.wan import zero_dropout
+
+    stock, calls = torch.nn.Dropout.forward, []
+
+    def spy(self, input):
+        calls.append(self.p)
+        return stock(self, input)
+
+    monkeypatch.setattr(torch.nn.Dropout, "forward", spy)
+    assert zero_dropout.install() is True
+    x = torch.randn(4, 8)
+    assert torch.nn.Dropout(p=0.0).train()(x) is x
+    assert calls == [], "skipped while the option is on"
+    set_option("primus_wan.skip_zero_dropout", False)
+    torch.testing.assert_close(torch.nn.Dropout(p=0.0).train()(x), x)
+    assert calls == [0.0], "the stock forward runs once the option is off"
 
 
 class TestCompactCrossKV:
@@ -183,12 +204,24 @@ class TestCompactCrossKV:
         assert compact_cross_kv.install() is False
 
 
-def test_compact_cross_kv_against_the_real_automodel_module(monkeypatch):
+def test_a_later_job_with_compaction_off_keeps_cross_attention_k_v(fake_pipeline, set_option):
+    from primus.backends.automodel.models.wan import compact_cross_kv
+
+    assert compact_cross_kv.install() is True
+    set_option("primus_wan.compact_cross_kv", False)
+    attn = _attention(fused=True, cross=True)
+    assert fake_pipeline._compact_fused_qkv_projection_modules(attn, "attn") == (0, 0)
+    assert hasattr(attn, "to_k") and hasattr(attn, "to_v")
+
+
+def test_compact_cross_kv_against_the_real_automodel_module(monkeypatch, set_option):
     """The patch wraps two private AutoModel functions; this catches an upstream rename or signature change."""
     import inspect
 
     adp = pytest.importorskip("nemo_automodel._diffusers.auto_diffusion_pipeline")
     from primus.backends.automodel.models.wan import compact_cross_kv
+
+    set_option("primus_wan.compact_cross_kv", True)
 
     for name in ("_compact_fused_qkv_projection_modules", "_remove_child_module"):
         assert callable(getattr(adp, name, None)), f"AutoModel no longer has {name}"

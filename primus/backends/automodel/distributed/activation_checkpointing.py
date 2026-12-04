@@ -89,10 +89,17 @@ _SDPA_FORWARD_OPS = (
     "aten._scaled_dot_product_fused_attention_overrideable",
 )
 
+# flash-attn's forwards, as ``torch.ops`` paths: diffusers' ``flash`` attention backend calls ``flash_attn_func``,
+# which dispatches these custom ops (q, k and v in [b, s, h, d], packed [t, h, d] for varlen).
+_FLASH_ATTN_FORWARD_OPS = (
+    "flash_attn._flash_attn_forward",
+    "flash_attn._flash_attn_varlen_forward",
+)
+
 # Attention forwards whose outputs apply_keeping_self_attention keeps. Each is one dispatcher op per call, which is
-# what selective checkpointing can see: Primus-Turbo's attention (a custom op inside its autograd function) and
-# PyTorch's fused SDPA forwards. Ops missing from the running build are skipped.
-ATTENTION_FORWARD_OPS = TURBO_ATTENTION_FORWARD_OPS + _SDPA_FORWARD_OPS
+# what selective checkpointing can see: Primus-Turbo's attention (a custom op inside its autograd function),
+# flash-attn's forwards and PyTorch's fused SDPA forwards. Ops missing from the running build are skipped.
+ATTENTION_FORWARD_OPS = TURBO_ATTENTION_FORWARD_OPS + _FLASH_ATTN_FORWARD_OPS + _SDPA_FORWARD_OPS
 
 
 def _resolve_op(dotted_path: str) -> Any:
@@ -282,7 +289,9 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
     """A ``context_fn`` for non-reentrant checkpointing that keeps self-attention outputs and recomputes the rest.
 
     ``extra_ops`` are further ``torch.ops`` paths whose outputs are always kept. The op sets are resolved at the
-    first checkpointed region, after the attention backend has registered its ops.
+    first checkpointed region, after the attention backend has registered its ops. If the first region keeps no
+    attention output (an attention backend whose forward is not in ``ATTENTION_FORWARD_OPS``), a warning says so
+    once: the run is then plain full activation checkpointing.
     """
     from torch.utils.checkpoint import (
         CheckpointPolicy,
@@ -292,13 +301,26 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
     helpers.ensure_profiler_ops_sac_ignored()
     helpers.ensure_fsdp_ops_sac_ignored()
     resolved = {}
+    state = {"regions": 0, "attention_kept": False, "warned": False}
 
     def context_fn():
         ops = resolved.setdefault("ops", attention_forward_ops())
         kept = resolved.setdefault("kept", resolve_ops(extra_ops))
+        if state["regions"] == 1 and not state["attention_kept"] and not state["warned"]:
+            state["warned"] = True
+            logger.warning(
+                "ac_keep_self_attention: the first checkpointed region kept no attention output, so attention is "
+                "recomputed as under full activation checkpointing. The attention backend's forward is not one of "
+                "%s.",
+                ", ".join(ATTENTION_FORWARD_OPS),
+            )
+        state["regions"] += 1
 
         def policy(ctx, func, *args, **kwargs):
-            if func in kept or (func in ops and is_self_attention(args)):
+            if func in ops and is_self_attention(args):
+                state["attention_kept"] = True
+                return CheckpointPolicy.MUST_SAVE
+            if func in kept:
                 return CheckpointPolicy.MUST_SAVE
             return CheckpointPolicy.PREFER_RECOMPUTE
 

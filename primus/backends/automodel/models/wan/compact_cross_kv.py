@@ -49,6 +49,9 @@ def install() -> bool:
 
     def compact(module, module_name):
         removed_modules, removed_parameters = original(module, module_name)
+        # The option is read per call, so a later job in the same process that turns it off keeps its K/V.
+        if not is_enabled():
+            return removed_modules, removed_parameters
         extra_modules = extra_parameters = 0
         for child in list(module.modules()):
             if not getattr(child, "fused_projections", False):
