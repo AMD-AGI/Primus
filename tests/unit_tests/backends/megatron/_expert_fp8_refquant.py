@@ -54,8 +54,8 @@ def quantize_with_partials(x: torch.Tensor, partials: torch.Tensor):
     return cast(x, scale), scale_inv
 
 
-def quantize_today(w: torch.Tensor, pad_last: int = 0, pad_penultimate: int = 0, amax=None):
-    """Today's cache: the whole [G, N, K] tensor, its own maximum, padded layout. Returns (uint8 data, scale_inv)."""
+def quantize_whole(w: torch.Tensor, pad_last: int = 0, pad_penultimate: int = 0, amax=None):
+    """The default cache: the whole [G, N, K] tensor, its own maximum, padded layout. Returns (uint8 data, scale_inv)."""
     g, n, k = w.shape
     scale, scale_inv = scale_of(amax_bits(w) if amax is None else amax)
     kp = -(-k // pad_last) * pad_last if pad_last > 1 else k
