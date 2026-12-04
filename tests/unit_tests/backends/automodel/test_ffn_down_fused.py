@@ -237,3 +237,19 @@ def test_the_kept_op_does_not_run_again_in_the_recompute(restore_forward, monkey
         if g_ref is not None:
             torch.testing.assert_close(g_keep, g_ref)
             torch.testing.assert_close(g_full, g_ref)
+
+
+def test_a_feed_forward_subclass_is_not_eligible():
+    """The fused forward skips ``FeedForward.forward``; a subclass may compute something else there."""
+    from diffusers.models.attention import FeedForward
+
+    class _FeedForward(FeedForward):
+        def forward(self, hidden_states, *args, **kwargs):
+            return 2 * super().forward(hidden_states, *args, **kwargs)
+
+    block = _block()
+    old = block.ffn
+    new = _FeedForward(64, inner_dim=128, activation_fn="gelu-approximate").to(torch.bfloat16)
+    new.load_state_dict(old.state_dict())
+    block.ffn = new
+    assert not ffn_down_fused.down_projection_ok(block)

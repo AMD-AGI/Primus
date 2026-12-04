@@ -19,11 +19,11 @@ WHAT (no diffusers fork, no kernel in Primus):
   op is used (``in_use()``), and the checkpoint policy keeps the op's output only then. ``ensure()`` replaces
   ``WanTransformerBlock.forward`` with the stock math whose last step (``ffn`` + gated residual) calls the op, unless
   the ``primus_wan.fused_adaln_ln_bwd`` forward is already installed: that forward calls the op itself once ``ensure()``
-  has decided for it. Only the stock bf16 path qualifies (``temb`` of rank 3; bf16 hidden states; a ``FeedForward``
-  whose dropout is an identity (``nn.Dropout(p=0)`` or ``nn.Identity``) and whose down-projection is a plain bf16
-  ``nn.Linear`` with plain-tensor weights, so not under tensor parallelism; ``ffn``, ``ffn.net`` and the
-  down-projection, which the fused forward does not call, without forward hooks or a forward set on the instance);
-  every other call keeps the stock forward.
+  has decided for it. Only the stock bf16 path qualifies (``temb`` of rank 3; bf16 hidden states; diffusers'
+  ``FeedForward`` itself, not a subclass, whose dropout is an identity (``nn.Dropout(p=0)`` or ``nn.Identity``) and
+  whose down-projection is a plain bf16 ``nn.Linear`` with plain-tensor weights, so not under tensor parallelism;
+  ``ffn``, ``ffn.net`` and the down-projection, which the fused forward does not call, without forward hooks or a
+  forward set on the instance); every other call keeps the stock forward.
 
   Declines with a warning (the FFN-down output is then not kept) when the installed Primus-Turbo has no
   ``ffn_down_gated_residual``, or when ``WanTransformerBlock.forward`` is not the diffusers code this re-implements
@@ -96,9 +96,15 @@ def down_projection_ok(block) -> bool:
     be unmodified."""
     import torch
     import torch.nn as nn
+    from diffusers.models.attention import FeedForward
 
-    net = getattr(getattr(block, "ffn", None), "net", None)
-    if net is None or len(net) != 3:
+    ffn = getattr(block, "ffn", None)
+    # the fused forward re-implements diffusers' FeedForward over a ModuleList; a subclass of either may compute
+    # something else in the forward it would skip
+    if type(ffn) is not FeedForward or type(getattr(ffn, "net", None)) is not nn.ModuleList:
+        return False
+    net = ffn.net
+    if len(net) != 3:
         return False
     dropout, down = net[1], net[2]
     identity_dropout = type(dropout) is nn.Identity or (type(dropout) is nn.Dropout and dropout.p == 0)
