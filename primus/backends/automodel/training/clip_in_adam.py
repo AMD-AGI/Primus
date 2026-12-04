@@ -79,6 +79,7 @@ _state: dict = {
     "utils": None,
     "impl": None,
     "loop": None,
+    "reported": False,
 }
 
 
@@ -228,6 +229,9 @@ def _pre_step(optimizer, args, kwargs):
         # fused Adam takes a float32 scale; it divides each gradient by it
         optimizer.grad_scale = (1.0 / pending["coef"]).to(dtype=torch.float32)
         _state["folded"] = weakref.ref(optimizer)
+        if not _state["reported"]:
+            _state["reported"] = True
+            logger.info("%s first gradient clip folded into the fused AdamW step", _LOG_PREFIX)
     else:
         _flush()
     return None
@@ -314,5 +318,12 @@ def uninstall() -> None:
         recipe_cls, loop = _state["loop"]
         recipe_cls.run_train_validation_loop = loop
     _state.update(
-        pending=None, step_optimizers=None, folded=None, handles=[], utils=None, impl=None, loop=None
+        pending=None,
+        step_optimizers=None,
+        folded=None,
+        handles=[],
+        utils=None,
+        impl=None,
+        loop=None,
+        reported=False,
     )

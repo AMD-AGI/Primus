@@ -206,15 +206,18 @@ def test_fused_fold_matches_the_usual_multiply_within_fp32_rounding(scale):
 
 
 @needs_fused
-def test_the_fold_defers_the_multiply_from_the_first_step_on():
-    """The recipe's loop states which optimizer it steps, so every clip call leaves the gradients raw."""
+def test_the_fold_defers_the_multiply_from_the_first_step_on(caplog):
+    """The recipe's loop states which optimizer it steps, so every clip call leaves the gradients raw; the first fold
+    is reported once."""
     seen = {}
 
     def observe(step, params, raw):
         seen[step] = all(torch.equal(p.grad, r) for p, r in zip(params, raw))
 
-    _train(_fused_adamw, fold=True, observe=observe)
+    with caplog.at_level("INFO", logger=clip_in_adam.logger.name):
+        _train(_fused_adamw, fold=True, observe=observe)
     assert seen == {step: True for step in range(STEPS)}
+    assert sum("first gradient clip folded" in r.getMessage() for r in caplog.records) == 1
 
 
 @needs_fused
