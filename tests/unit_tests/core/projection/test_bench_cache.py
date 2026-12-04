@@ -368,9 +368,10 @@ def test_a_stored_measurement_comes_back_as_measured():
     assert results[0]["forward_time_ms"] == RESULTS[0]["forward_time_ms"]
     assert block["bench_seconds"] == 41.0 and block["host"]
 
-    # Without the restore step this is what --load-benchmark sees: string keys.
+    # --load-benchmark reads the same file through the plain loader, which finds them too.
     plain, _ = P._load_profiling_results(str(path))
-    assert 2 not in plain["_tp_allreduce_benchmark"] and "2" in plain["_tp_allreduce_benchmark"]
+    assert bench_cache.same_data(plain, RESULTS)
+    assert plain["_tp_allreduce_benchmark"][2]["measured_median_ms"] == 2.887963056564331
     assert [p.name for p in bench_cache.directory().iterdir()] == [key.filename], "scratch files left behind"
     # A shared store is readable by the team, as far as the umask allows; not owner-only.
     umask = os.umask(0)

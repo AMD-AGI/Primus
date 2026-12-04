@@ -203,6 +203,17 @@ def _save_profiling_results(profiling_results, reduction_info, save_path):
         "profiling_results": serializable,
         "memory_results": memory_results,
     }
+    # JSON turns every dict key into a string.  The layer indices at the top
+    # level are restored by the loader; nested blocks looked up by number (the
+    # TP all-reduce measurements, keyed by group size) are named here so the
+    # loader can restore those too.
+    from primus.core.projection.performance_projection.bench_cache import (
+        int_keyed_paths,
+    )
+
+    nested = int_keyed_paths(serializable)
+    if nested:
+        payload["int_keyed"] = nested
 
     with open(save_path, "w") as f:
         json.dump(payload, f, indent=2)
@@ -252,6 +263,7 @@ def _load_profiling_results(load_path):
             profiling_results[int_key] = value
         except ValueError:
             profiling_results[key] = value
+    _restore_nested_int_keys(profiling_results, payload.get("int_keyed"))
 
     # Re-inject memory_results as a `_memory_benchmark` entry so any
     # consumer that previously read it from profiling_results keeps working.
@@ -260,6 +272,39 @@ def _load_profiling_results(load_path):
         profiling_results["_memory_benchmark"] = mem
 
     return profiling_results, payload.get("metadata", {})
+
+
+# Blocks keyed by number in artifacts written before the artifact named them.
+_INT_KEYED_BLOCKS = ("_tp_allreduce_benchmark",)
+
+
+def _restore_nested_int_keys(profiling_results: Dict[Any, Any], paths) -> None:
+    """Give nested blocks that are looked up by number their int keys back.
+
+    Without this a loaded artifact silently loses those measurements: the TP
+    all-reduce timings are keyed by group size, ``.get(2)`` on the reloaded
+    block finds nothing under ``"2"``, and the projection falls back to the
+    analytical collective model while reporting no error.
+
+    *paths* is what the artifact recorded when it was saved.  An artifact
+    from before that carries none, so the blocks known to be keyed by number
+    are restored when every one of their keys reads as an int.
+    """
+    from primus.core.projection.performance_projection.bench_cache import (
+        restore_int_keys,
+    )
+
+    if paths is None:
+        paths = []
+        for name in _INT_KEYED_BLOCKS:
+            block = profiling_results.get(name)
+            if (
+                isinstance(block, dict)
+                and block
+                and all(isinstance(k, str) and k.lstrip("-").isdigit() for k in block)
+            ):
+                paths.append([name])
+    restore_int_keys(profiling_results, [list(p) for p in paths])
 
 
 def _load_artifact(load_path):
