@@ -326,6 +326,12 @@ jobs:
       # separates: the container is privileged and shares the host network and
       # /mnt/apps_proxy with every other run.
       UT_CONTAINER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'primus_ut_torch_fork' || 'primus_ut_torch' }}
+      # Steps in the container get TMPDIR (-e TMPDIR="${UT_TMPDIR}"): a directory of this job's own on the
+      # container's local disk, removed by the Clean step; nothing else empties /tmp in the reused
+      # container, and RUNNER_TEMP is on /mnt/apps_proxy. The inductor cache stays where it was
+      # (its default follows TMPDIR), so later jobs reuse it.
+      UT_TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_root
     needs: [build-docker]
     # PRs: ci:gpu label, not draft.
     if: >-
@@ -455,11 +461,12 @@ jobs:
               -w "${CWS}" \
               "${IMG}" sleep infinity
           fi
+          docker exec "${UT_CONTAINER}" mkdir -p "${UT_TMPDIR}"
           echo "Container ready:"
-          docker exec "${UT_CONTAINER}" bash -lc 'python3 --version; python3 -c "import triton; print('\''triton'\'', triton.__version__)" 2>/dev/null || true'
+          docker exec -e TMPDIR="${UT_TMPDIR}" "${UT_CONTAINER}" bash -lc 'python3 --version; python3 -c "import triton; print('\''triton'\'', triton.__version__)" 2>/dev/null || true'
       - name: Install Primus
         run: |
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           pip install -r requirements.txt
           IN
@@ -482,13 +489,13 @@ jobs:
           fi
       - name: Run CLI Shell and Runner Tests
         run: |
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           echo "Running Primus CLI shell tests..."
           bash ./tests/runner/run_all_tests.sh
           echo "Running Primus runner pytest tests..."
           mkdir -p "${GITHUB_WORKSPACE}/test-reports"
-          pytest -q ./tests/runner/ --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
+          pytest -q ./tests/runner/ --basetemp="${TMPDIR}/pytest-runner" --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
           IN
       - name: Run Primus Core Tests
         run: |
@@ -501,6 +508,7 @@ jobs:
           docker exec -i \
             -e GITHUB_WORKSPACE="${CWS}" -e HSA_NO_SCRATCH_RECLAIM=1 -e PRIMUS_CI_FULL \
             -e NVTE_CK_IS_V3_ATOMIC_FP32 -e PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32 \
+            -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           echo "Running Primus Core tests..."
@@ -521,11 +529,11 @@ jobs:
             --deselect=tests/unit_tests/core/projection/test_performance_projection.py::test_limit_layers_moe_with_dense_keeps_two
             --deselect=tests/unit_tests/backends/megatron/diffusion/test_te_vs_local_spec_attention.py::TestTEvsLocalSpecAttention::test_single_pass_te_vs_local)
           rc=0
-          pytest -n 8 --dist loadfile "${ARGS[@]}" --cov-report= \
+          pytest -n 8 --dist loadfile "${ARGS[@]}" --cov-report= --basetemp="${TMPDIR}/pytest-core" \
             --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit.xml" || rc=$?
           # The slim tier stops at the first failure, as a single pytest run does.
           if [[ ${rc} -eq 0 || "${PRIMUS_CI_FULL:-0}" == "1" ]]; then
-            pytest -s --dist-only --cov-append "${ARGS[@]}" --cov-report=term-missing:skip-covered \
+            pytest -s --dist-only --cov-append "${ARGS[@]}" --cov-report=term-missing:skip-covered --basetemp="${TMPDIR}/pytest-core-dist" \
               --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit-dist.xml" || rc=$?
           fi
           exit "${rc}"
@@ -534,7 +542,7 @@ jobs:
         if: always()
         continue-on-error: true
         run: |
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set +e
           # .coverage_unit (not .coverage.unit) avoids coverage combine treating it as a .coverage.* shard.
           python -m coverage json -o coverage_unit.json 2>/dev/null || true
@@ -550,7 +558,7 @@ jobs:
           # points it at the rc and COVERAGE_FILE keeps E2E data separate from unit.
           # parallel=true -> one data file per rank; sigterm=true captures ranks
           # killed on teardown. These env vars are passed to the E2E steps via -e.
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           SP=$(python -c "import site; print(site.getsitepackages()[0])")
           echo "import coverage; coverage.process_startup()" > "$SP/primus_e2e_coverage.pth"
@@ -567,7 +575,7 @@ jobs:
           # diff failure). On PRs, narrow to the suites the changed files affect.
           # Computed inside the container (git + select_tests.py), result read back
           # on the runner to export RUN_*_E2E for the (host-side) skip guards.
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           M=1; T=1
           git config --global --add safe.directory "${GITHUB_WORKSPACE}" 2>/dev/null || true
@@ -603,7 +611,7 @@ jobs:
             -e GITHUB_WORKSPACE="${CWS}" -e UT_LOG_PATH -e HF_TOKEN \
             -e COVERAGE_PROCESS_START -e COVERAGE_FILE -e PRIMUS_CI_FULL \
             -e MASTER_PORT=10009 -e DATA_PATH=/mnt/apps_proxy/tas/0_public/data \
-            -e HSA_NO_SCRATCH_RECLAIM=1 \
+            -e HSA_NO_SCRATCH_RECLAIM=1 -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           # Detect the real GPU arch (gfx950 on MI355X, gfx942 on MI300X, ...) so the
@@ -626,7 +634,7 @@ jobs:
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_130M_bridge_pretrain \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_370M \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_zebra_mamba_1B_hybrid \
-            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
+            --basetemp="${TMPDIR}/pytest-megatron" --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
           IN
       - name: Run Primus Model Tests -- TorchTitan
         env:
@@ -637,7 +645,7 @@ jobs:
             -e GITHUB_WORKSPACE="${CWS}" -e UT_LOG_PATH -e HF_TOKEN \
             -e COVERAGE_PROCESS_START -e COVERAGE_FILE -e PRIMUS_CI_FULL \
             -e MASTER_PORT=10009 -e DATA_PATH=/mnt/apps_proxy/tas/0_public/data \
-            -e HSA_NO_SCRATCH_RECLAIM=1 \
+            -e HSA_NO_SCRATCH_RECLAIM=1 -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           echo "Set UT_LOG_PATH: ${UT_LOG_PATH}"
@@ -659,7 +667,7 @@ jobs:
           pytest "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_torchtitan_trainer.py "${TIER_ARGS[@]}" \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_671b \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_16b_fp8 \
-            --junitxml="${GITHUB_WORKSPACE}/test-reports/torchtitan-e2e.xml"
+            --basetemp="${TMPDIR}/pytest-torchtitan" --junitxml="${GITHUB_WORKSPACE}/test-reports/torchtitan-e2e.xml"
           IN
       - name: Run Primus CLI tool smoke (benchmark / preflight, E2E coverage)
         if: always()
@@ -670,7 +678,7 @@ jobs:
           # coverage injection. Never fails CI: coverage is kept up to any exit.
           docker exec -i \
             -e GITHUB_WORKSPACE="${CWS}" -e UT_LOG_PATH -e HSA_NO_SCRATCH_RECLAIM=1 \
-            -e COVERAGE_PROCESS_START -e COVERAGE_FILE \
+            -e COVERAGE_PROCESS_START -e COVERAGE_FILE -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set +e
           OUT="${UT_LOG_PATH}/cli_smoke"; mkdir -p "$OUT"
@@ -697,20 +705,20 @@ jobs:
       - name: Write test summary
         if: always()
         run: |
-          docker exec -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" \
+          docker exec -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" \
             bash -lc 'python tools/ci/junit_summary.py --title torch test-reports/*.xml' >> "$GITHUB_STEP_SUMMARY" || true
       - name: Write runtime summary
         if: always()
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          docker exec -e GITHUB_WORKSPACE="${CWS}" -e GITHUB_TOKEN -e RUNNER_TEMP -w "${CWS}" "${UT_CONTAINER}" \
+          docker exec -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -e GITHUB_TOKEN -e RUNNER_TEMP -w "${CWS}" "${UT_CONTAINER}" \
             bash -lc 'python tools/ci/runtime_summary.py --title torch' >> "$GITHUB_STEP_SUMMARY" || true
       - name: Build torch coverage json (unit + E2E)
         if: always()
         continue-on-error: true
         run: |
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -euo pipefail
           cd "${GITHUB_WORKSPACE}"
           unset COVERAGE_PROCESS_START
@@ -768,8 +776,9 @@ jobs:
           # Cancelling a step only ends `docker exec` here; the test keeps running in
           # the container, holding the GPUs and files under ut_out/.
           docker restart -t 0 "${UT_CONTAINER}" >/dev/null || true
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" "${UT_CONTAINER}" bash -s <<'IN' || true
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e UT_TMPDIR "${UT_CONTAINER}" bash -s <<'IN' || true
           set +e
+          rm -rf "${UT_TMPDIR}"
           cd "${GITHUB_WORKSPACE}" || exit 0
           rm -rf logs test-reports ut_out .pytest_cache .hypothesis \
                  .coverage .coverage.* .coverage_e2e* .coverage_unit .coverage_unit_lines* .coverage_all \
@@ -1097,6 +1106,10 @@ jobs:
     env:
       # PRIMUS_WORKDIR: /wekafs/primus-data/primus_safe_ci/jax
       PRIMUS_WORKDIR: /mnt/apps_proxy/tas/0_public/primus_docker_jax_ci/actions-runner
+      # Temporary files of this job go to a directory of its own on the runner container's local disk,
+      # removed by the Clean step; nothing else empties /tmp in this long-lived container, and
+      # RUNNER_TEMP is on /mnt/apps_proxy.
+      TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
     needs: [code-lint]
     # PRs: ci:gpu label, not draft.
     if: >-
@@ -1105,6 +1118,8 @@ jobs:
        contains(github.event.pull_request.labels.*.name, 'ci:gpu'))
     runs-on: [primus-jax-tas-runner-v26.8] # docker container primus_jax_github_runner_v26.8 (maxtext-v26.8) on tas a16-31
     steps:
+      - name: Create the job's temporary directory
+        run: mkdir -p "${TMPDIR}"
       - run: echo "🎉 Begin Primus Unit Test."
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -1231,6 +1246,7 @@ jobs:
           # Remove E2E coverage artifacts + the injection .pth (persistent runner).
           rm -f "${GITHUB_WORKSPACE}/.coverage_e2e"* "${GITHUB_WORKSPACE}/.coveragerc_e2e" coverage_maxtext_e2e.json || true
           SP=$(python -c "import site; print(site.getsitepackages()[0])" 2>/dev/null) && rm -f "$SP/primus_e2e_coverage.pth" || true
+          rm -rf "${TMPDIR}"
 
   run-unittest-jax-gfx950:
     permissions:
