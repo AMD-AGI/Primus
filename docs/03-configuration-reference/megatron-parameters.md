@@ -852,10 +852,12 @@ The post-training hook `runner/helpers/hooks/train/posttrain/megatron/01_convert
 | `output_bert_embeddings` | `false` | Return BERT pooled embeddings. |
 | `bert_embedder_type` | `megatron` | `megatron` or `huggingface` embedder. |
 | `flash_decode` | `false` | Flash decode kernels for incremental generation. |
-| `enable_cuda_graph` | `false` | Capture CUDA graphs for inference. |
-| `cuda_graph_warmup_steps` | `3` | Warm-up steps before capturing graphs. |
-| `external_cuda_graph` | `false` | External graph provider hooks. |
-| `cuda_graph_scope` | `full` | Graph scope (`full` or `attn`). |
+| `cuda_graph_impl` | `none` | CUDA (HIP) graph implementation for training: `none`, `local`, `transformer_engine`, or `full_iteration`. See [CUDA graphs](../04-technical-guides/cuda-graphs.md). |
+| `cuda_graph_modules` | `[]` | Per-layer capture coverage for `local` / `transformer_engine`: any of `attn`, `mlp`, `moe`, `moe_router`, `moe_preprocess`, `mamba`; empty captures whole layers. Set `cuda_graph_scope: null` when you set this. |
+| `cuda_graph_warmup_steps` | `3` | Eager steps before graphs are captured. |
+| `enable_cuda_graph` | `false` | Deprecated alias for `cuda_graph_impl: local`. |
+| `external_cuda_graph` | `false` | Deprecated alias for `cuda_graph_impl: transformer_engine`. |
+| `cuda_graph_scope` | `full` | Deprecated name of `cuda_graph_modules` (`full` = whole layer). Must be `null` when `cuda_graph_modules` is set. |
 | `inference_max_requests` | `8` | Max concurrent requests. |
 | `inference_max_seq_length` | `2560` | Max prefill + decode tokens per request. |
 
