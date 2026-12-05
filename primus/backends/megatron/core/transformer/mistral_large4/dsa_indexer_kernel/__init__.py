@@ -16,10 +16,10 @@ hand-written kernels, in place of Megatron's ``fused_qk_topk_naive`` (fp32 score
   tokens, every causal key is selected and the model runs dense attention), a multiple of 256, at most 8192.
 
 The kernels run one sequence per call. A micro-batch of 2 or 4 runs them on each batch element in turn (the element's
-slice made contiguous, as the kernels read it) and stacks the results along the batch dimension; batch 1 is one call
-on the inputs as given. Measured on MI355X: the per-element results are bitwise equal to separate batch-1 calls, the
-time is about 3 % over that of the same number of batch-1 calls, and the workspace does not grow with the batch.
-Other micro-batch sizes run the naive path (the reason is logged once).
+slice made contiguous, as the kernels read it) and writes each result into its row of the batch's int64 output;
+batch 1 is one call on the inputs as given. Each element's result is bitwise that of a batch-1 call on it (checked on
+MI355X), and the workspace does not grow with the batch. Other micro-batch sizes run the naive path (the reason is
+logged once).
 
 The scores are ``sum_h relu(q_h . k) * w_h`` in fp32, as the naive path's. The selection is the same set per row as
 ``torch.topk`` over those scores, except where two keys' scores are equal or within rounding of the row's 2048th
@@ -54,7 +54,9 @@ from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel
 __all__ = ["dsa_indexer_topk", "in_regime", "dsa_indexer_kernel_available"]
 
 TOPK, HEADS, HEAD_DIM, MAX_SEQ = _kernel.TOPK, _kernel.HEADS, _kernel.HEAD_DIM, _kernel.MAX_SEQ
-BATCHES = (1, 2, 4)  # the micro-batch sizes run on the kernels, one batch element per call
+# The micro-batch sizes run on the kernels, one batch element per call: the sizes validated on MI355X (bitwise
+# against batch-1 calls, and timed). Others run the naive path until they are measured.
+BATCHES = (1, 2, 4)
 
 log = logging.getLogger(__name__)
 
@@ -140,10 +142,14 @@ def _note_outside(q, k, weights, index_topk):
     if q.dim() == 4 and q.size(1) not in BATCHES:
         _note_once(
             ("batch", q.size(1), str(q.device)),
-            "DSA indexer kernel: micro-batch %d (q %s) on %s is outside its limits (micro-batch %s): "
-            "fused_qk_topk_naive runs",
+            "DSA indexer kernel: micro-batch %d (q %s %s, k %s, weights %s, top-k %s) on %s is outside its limits "
+            "(micro-batch %s): fused_qk_topk_naive runs",
             q.size(1),
             tuple(q.shape),
+            q.dtype,
+            k.dtype,
+            weights.dtype,
+            index_topk,
             q.device,
             ", ".join(str(b) for b in BATCHES),
         )
@@ -180,10 +186,12 @@ def dsa_indexer_topk(
     Batch 1 is one call on the inputs as given. Micro-batch 2 or 4 is one call per batch element, in order on the
     current stream (the device's one workspace is reused, never shared by two calls at once), on the element's slice
     ``x[:, i : i + 1]`` made contiguous (the slice of a ``[s, b, ...]`` tensor is not, and the kernels' wrapper
-    refuses non-contiguous inputs); the per-element results ``[1, s, index_topk]`` are concatenated along the batch
-    dimension. Each element's selection is bitwise that of a batch-1 call on it. A failure in any element's call
-    falls back for the whole call, as for batch 1. Any other error at a call propagates: it is not the kernels' to
-    hide. Slots past a row's causal keys hold -1 (the kernels write it), as the naive path's do.
+    refuses non-contiguous inputs); each element's result ``[1, s, index_topk]`` is copied into its row of the int64
+    output, allocated once before the first call. Each element's selection is bitwise that of a batch-1 call on it.
+    A failure in any element's call falls back for the whole call, by the same rule as at batch 1: a refused call for
+    this call only, a launch the runtime refused for the device. Any other error propagates, an out-of-memory error
+    included: it is not the kernels' to hide. Slots past a row's causal keys hold -1 (the kernels write it), as
+    the naive path's do.
     """
     if not in_regime(q, k, weights, index_topk):
         _note_outside(q, k, weights, index_topk)
@@ -206,11 +214,13 @@ def dsa_indexer_topk(
         with torch.no_grad():
             if q.size(1) == 1:
                 return f(_ready(q), _ready(k), _ready(weights)).long()
-            out = []
-            for i in range(q.size(1)):  # one batch element per call, in order, on the one workspace
+            # one batch element per call, in order, on the one workspace; each element's int32 result is copied
+            # into its row of the int64 output and freed before the next call, so no more than one is held
+            out = torch.empty((q.size(1), s, index_topk), dtype=torch.long, device=q.device)
+            for i in range(q.size(1)):
                 one = slice(i, i + 1)
-                out.append(f(_ready(q[:, one]), _ready(k[:, one]), _ready(weights[:, one])))
-            return torch.cat(out, dim=0).long()
+                out[one].copy_(f(_ready(q[:, one]), _ready(k[:, one]), _ready(weights[:, one])))
+            return out
     except ValueError as e:  # the wrapper's check of this call's inputs: this call only
         _note_once(("refused", str(e)), "DSA indexer kernel refused a call (%s): fused_qk_topk_naive runs", e)
         return None
