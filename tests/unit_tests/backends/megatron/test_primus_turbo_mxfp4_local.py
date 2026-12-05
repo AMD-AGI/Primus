@@ -923,3 +923,51 @@ def test_preshuffle_off_note_warns_once_only_for_mxfp4_without_preshuffle(monkey
     mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), False)
     assert len(calls) == 1
     assert "preshuffle fast path is off" in calls[0]
+
+
+def test_preshuffle_off_note_names_the_backend_in_use(monkeypatch):
+    from primus.backends.megatron.core.extensions import primus_turbo_mxfp4_local as mod
+    from primus.core.utils import module_utils
+
+    calls = []
+    monkeypatch.setattr(module_utils, "warning_rank_0", lambda msg, *a, **k: calls.append(msg))
+    monkeypatch.setattr(mod, "_PRESHUFFLE_OFF_LOGGED", False)
+    monkeypatch.setattr(
+        mod.GlobalBackendManager,
+        "get_gemm_backend",
+        staticmethod(lambda precision: SimpleNamespace(backend=SimpleNamespace(name="HIPBLASLT"))),
+    )
+
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), False)
+    assert len(calls) == 1
+    assert "HIPBLASLT" in calls[0]
+
+
+def _label_warning(monkeypatch, choice, global_auto_tune=False):
+    from primus.backends.megatron.core.extensions import primus_turbo_mxfp4_local as mod
+    from primus.core.utils import module_utils
+
+    calls = []
+    monkeypatch.setattr(module_utils, "warning_rank_0", lambda msg, *a, **k: calls.append(msg))
+    monkeypatch.setattr(mod, "_PRESHUFFLE_OFF_LOGGED", False)
+    monkeypatch.setattr(mod.GlobalBackendManager, "get_gemm_backend", staticmethod(lambda p: choice))
+    monkeypatch.setattr(mod.GlobalBackendManager, "auto_tune_enabled", staticmethod(lambda: global_auto_tune))
+    mod._note_preshuffle_off(SimpleNamespace(fp4="mxfp4"), False)
+    assert len(calls) == 1
+    return calls[0]
+
+
+def test_preshuffle_off_note_names_default_backend_without_pin(monkeypatch):
+    msg = _label_warning(monkeypatch, None)
+    assert "HIPBLASLT" in msg
+    assert "no FP4 pin" in msg
+
+
+def test_preshuffle_off_note_says_autotuned(monkeypatch):
+    # Per-op FP4:AUTOTUNE gives BackendChoice(backend=None, auto_tune=True).
+    msg = _label_warning(monkeypatch, SimpleNamespace(backend=None, auto_tune=True))
+    assert "autotuned" in msg
+    assert "HIPBLASLT" not in msg
+    # Global PRIMUS_TURBO_AUTO_TUNE=1 with no pin at all.
+    msg = _label_warning(monkeypatch, None, global_auto_tune=True)
+    assert "autotuned" in msg

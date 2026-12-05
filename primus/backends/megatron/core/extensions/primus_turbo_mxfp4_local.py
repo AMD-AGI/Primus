@@ -78,6 +78,24 @@ def _enable_preshuffle() -> bool:
     )
 
 
+def _fp4_backend_label() -> str:
+    """Name of the FP4 GEMM backend that will run, for log messages.
+
+    Resolved in the order of Primus-Turbo's AutoKernelDispatcher: a user pin,
+    then auto-tune (per-op or global), then this module's default backend.
+    """
+    try:
+        choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
+        backend = getattr(choice, "backend", choice)
+        if backend is not None:
+            return getattr(backend, "name", str(backend))
+        if getattr(choice, "auto_tune", False) or GlobalBackendManager.auto_tune_enabled():
+            return "autotuned (no FP4 pin)"
+        return f"{BackendType(_DEFAULT_BACKEND).name} (default; no FP4 pin)"
+    except Exception:  # logging aid only; never fail model construction
+        return "unknown"
+
+
 _PRESHUFFLE_OFF_LOGGED = False
 
 
@@ -100,7 +118,8 @@ def _note_preshuffle_off(config, preshuffle: bool) -> None:
     warning_rank_0(
         "MXFP4 linears: the AITER preshuffle fast path is off (it needs "
         "PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER and no autotune); the FP4 GEMMs "
-        "take canonical operands on the configured Primus-Turbo FP4 backend."
+        f"take canonical operands on the FP4 backend in use: {_fp4_backend_label()}. "
+        "This can be slower than the AITER fast path."
     )
 
 
