@@ -84,3 +84,43 @@ def test_no_workers_no_context(forkserver_init):
     DataLoader, seen = forkserver_init
     DataLoader([], num_workers=0, multiprocessing_context="fork")
     assert seen["context"] == "fork"
+
+
+@pytest.fixture
+def patch_calls(monkeypatch):
+    """Run patch_dataloader for 'forkserver' with the given args; record what it installs."""
+    calls = []
+    monkeypatch.setattr(dataloader_patch, "_preload_forkserver_torch", lambda: None)
+    monkeypatch.setattr(dataloader_patch, "_install_dataloader_monkeypatch", lambda mp: None)
+    monkeypatch.setattr(
+        dataloader_patch, "_install_concurrent_forkserver_launch", lambda: calls.append("launch") or True
+    )
+
+    def run(**extra):
+        args = SimpleNamespace(dataloader_mp_context="forkserver", **extra)
+        monkeypatch.setattr(dataloader_patch, "get_args", lambda ctx: args)
+        dataloader_patch.patch_dataloader(None)
+        return calls
+
+    return run
+
+
+def test_concurrent_worker_start_is_off_by_default(patch_calls):
+    assert patch_calls() == []
+    assert patch_calls(dataloader_concurrent_worker_start=False) == []
+
+
+def test_concurrent_worker_start_is_applied_when_enabled(patch_calls):
+    assert patch_calls(dataloader_concurrent_worker_start=True) == ["launch"]
+
+
+def test_concurrent_worker_start_default_in_yaml_is_false():
+    import pathlib
+
+    import yaml
+
+    path = (
+        pathlib.Path(dataloader_patch.__file__).parents[3]
+        / "configs/modules/megatron/primus_megatron_module.yaml"
+    )
+    assert yaml.safe_load(path.read_text())["dataloader_concurrent_worker_start"] is False

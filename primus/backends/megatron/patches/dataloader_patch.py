@@ -34,9 +34,10 @@ Config (YAML module param, mirrors PyTorch's DataLoader argument):
 
 With ``forkserver`` the patch also starts the forkserver daemon (with torch
 preloaded) during initialization instead of at the first worker launch, and
-lets worker processes start concurrently (see
-``_install_concurrent_forkserver_launch``):
-    dataloader_concurrent_worker_start: true | false   (default true)
+can let worker processes start concurrently (see
+``_install_concurrent_forkserver_launch``; opt-in because it replaces CPython's
+private ``popen_forkserver.Popen._launch`` for the whole process):
+    dataloader_concurrent_worker_start: true | false   (default false)
 """
 
 import threading
@@ -289,7 +290,7 @@ def patch_dataloader(ctx: PatchContext) -> None:
 
     if mp_context == "forkserver":
         _preload_forkserver_torch()
-        if getattr(get_args(ctx), "dataloader_concurrent_worker_start", True):
+        if getattr(get_args(ctx), "dataloader_concurrent_worker_start", False):
             if _install_concurrent_forkserver_launch():
                 log_rank_0("[Patch:megatron.dataloader_mp_context] forkserver workers start concurrently.")
     _install_dataloader_monkeypatch(mp_context)
