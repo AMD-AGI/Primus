@@ -6,11 +6,13 @@
 
 """DSA indexer kernels (``dsa_indexer_kernel``).
 
-On CPU: the limits, the indexer's dispatch and fallbacks, the shipped files against their checksums and generators.
+On CPU: the limits, the indexer's dispatch and fallbacks, micro-batch 2 and 4 as per-element batch-1 calls (on a
+stand-in for the kernels), the shipped files against their checksums and generators.
 On MI355X: the code objects rebuilt from the committed text, and the selection against Megatron's
 ``fused_qk_topk_naive`` by the tie rule: where the two selections differ, every key in one and not the other must
 score within 1e-3 x the row's scale of the row's 2048th fp32 score (the scale: the larger of that score's magnitude
-and the row's median magnitude); rows with at most 2048 causal keys must select exactly the naive set."""
+and the row's median magnitude); rows with at most 2048 causal keys must select exactly the naive set. A micro-batch
+of 2 or 4 must equal its elements' batch-1 calls bitwise, on the batch-1 workspace."""
 
 import dataclasses
 import hashlib
@@ -78,8 +80,15 @@ def test_the_limits(monkeypatch):
     for s in (2048, 2300, 8448):  # at most index_topk (dense), not a multiple of 256, past 8192
         q, k, w = _inputs(s, "cpu")
         assert not dsa.in_regime(q, k, w, TOPK), s
+    for b in (2, 4):  # micro-batch 2 and 4: one kernel call per batch element
+        q, k, w = _inputs(2304, "cpu", b=b)
+        assert dsa.in_regime(q, k, w, TOPK), b
+    for b in (3, 8):  # other micro-batch sizes: outside
+        q, k, w = _inputs(2304, "cpu", b=b)
+        assert not dsa.in_regime(q, k, w, TOPK), b
     q, k, w = _inputs(2304, "cpu", b=2)
-    assert not dsa.in_regime(q, k, w, TOPK)  # micro-batch
+    # q's batch not k's or the weights'
+    assert not dsa.in_regime(q, k[:, :1], w, TOPK) and not dsa.in_regime(q, k, w[:, :1], TOPK)
     q, k, w = _inputs(2304, "cpu")
     for args in (
         (q[..., :64], k, w),  # head dim
@@ -462,6 +471,106 @@ def test_the_kernels_run_only_on_the_plain_causal_mask(monkeypatch):
     assert len(seen) == 2  # the naive path ran with the given mask
 
 
+def _fake_batch1(calls):
+    """A stand-in for the kernels' batch-1 wrapper: refuses (asserts) what the wrapper refuses, a non-contiguous
+    input or a batch other than 1, and returns int32 ``[1, s, 2048]`` indices, a deterministic function of its
+    inputs."""
+
+    def f(q, k, w):
+        s = q.size(0)
+        assert q.is_contiguous() and k.is_contiguous() and w.is_contiguous()
+        assert tuple(q.shape) == (s, 1, H, D) and tuple(k.shape) == (s, 1, D) and tuple(w.shape) == (s, 1, H)
+        calls.append((q, k, w))
+        row = q.float().sum((1, 2, 3)) * 3 + k.float().sum((1, 2)) * 5 + w.sum((1, 2)) * 7  # [s]
+        seed = (row * 1000).round().long()[:, None]
+        return ((seed + torch.arange(TOPK)) % s).to(torch.int32)[None]
+
+    return f
+
+
+def _on_the_kernels(monkeypatch, calls):
+    """The real limits and dispatch, with the kernels' batch-1 wrapper replaced by ``_fake_batch1`` (no GPU)."""
+    monkeypatch.setattr(dsa, "dsa_indexer_kernel_available", lambda x: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    built = []
+
+    def arm(s, device):
+        built.append(s)
+        return _fake_batch1(calls)
+
+    monkeypatch.setattr(dsa, "_arm", arm)
+    return built
+
+
+@pytest.mark.parametrize("b", [2, 4])
+def test_micro_batch_2_and_4_run_one_batch_1_call_per_element(monkeypatch, b):
+    calls = []
+    built = _on_the_kernels(monkeypatch, calls)
+    s = 2304
+    q, k, w = _inputs(s, "cpu", seed=b, b=b)
+    assert not q[:, :1].is_contiguous()  # the slice the wrapper gets must be made contiguous
+    got = dsa.dsa_indexer_topk(q, k, w, TOPK)
+    assert got is not None and got.dtype == torch.int64 and tuple(got.shape) == (b, s, TOPK)
+    assert len(calls) == b and built == [s]  # one call per element, on one length's kernels
+    for i, (cq, ck, cw) in enumerate(calls):  # in order, each the element's own slice
+        assert (
+            torch.equal(cq, q[:, i : i + 1])
+            and torch.equal(ck, k[:, i : i + 1])
+            and torch.equal(cw, w[:, i : i + 1])
+        )
+    # equal to separate batch-1 calls on each element
+    want = torch.cat(
+        [
+            dsa.dsa_indexer_topk(
+                q[:, i : i + 1].contiguous(), k[:, i : i + 1].contiguous(), w[:, i : i + 1].contiguous(), TOPK
+            )
+            for i in range(b)
+        ]
+    )
+    assert torch.equal(got, want)
+    assert not torch.equal(got[0], got[1])  # the elements differ: no element's result stands in for another's
+
+
+def test_batch_1_is_one_call_on_the_inputs_as_given(monkeypatch):
+    calls = []
+    _on_the_kernels(monkeypatch, calls)
+    q, k, w = _inputs(2304, "cpu", seed=11)
+    got = dsa.dsa_indexer_topk(q, k, w, TOPK)
+    assert len(calls) == 1 and calls[0][0] is q and calls[0][1] is k and calls[0][2] is w  # no slice, no copy
+    assert torch.equal(got, _fake_batch1([])(q, k, w).long()) and tuple(got.shape) == (1, 2304, TOPK)
+
+
+@pytest.mark.parametrize("b", [3, 8])
+def test_other_micro_batch_sizes_fall_back_and_name_the_batch_once(monkeypatch, caplog, b):
+    calls = []
+    built = _on_the_kernels(monkeypatch, calls)
+    monkeypatch.setattr(dsa, "_NOTED", set())
+    q, k, w = _inputs(2304, "cpu", b=b)
+    with caplog.at_level("INFO", logger=dsa.log.name):
+        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None and dsa.dsa_indexer_topk(q, k, w, TOPK) is None
+    assert not calls and not built  # the kernels never built nor ran
+    msgs = [r.getMessage() for r in caplog.records if r.name == dsa.log.name]
+    assert len(msgs) == 1, msgs  # noted once
+    assert f"micro-batch {b}" in msgs[0] and "micro-batch 1, 2, 4" in msgs[0], msgs[0]  # the reason, named
+    assert "fused_qk_topk_naive runs" in msgs[0]
+
+
+def test_a_failed_element_falls_back_for_the_whole_micro_batch(monkeypatch):
+    calls = []
+    _on_the_kernels(monkeypatch, calls)
+    real = _fake_batch1(calls)
+
+    def second_refused(q, k, w):
+        if len(calls) == 1:  # the second element's call
+            raise ValueError("inputs")
+        return real(q, k, w)
+
+    monkeypatch.setattr(dsa, "_arm", lambda s, d: second_refused)
+    q, k, w = _inputs(2304, "cpu", b=2)
+    assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None and not dsa._FAILED  # this call only
+    assert len(calls) == 1  # the first element ran; its result is dropped with the call
+
+
 def test_the_shipped_files_match_their_checksums():
     for line in (KDIR / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split()
@@ -573,6 +682,28 @@ def _rows_are_selections(got, s):
     srt = full.sort(-1).values
     assert bool(((full >= 0) & (full <= rows)).all())
     assert not bool((srt[:, 1:] == srt[:, :-1]).any())
+
+
+@requires_gfx950
+@pytest.mark.parametrize("b", [2, 4])
+def test_a_micro_batch_is_bitwise_its_elements_batch_1_calls(b):
+    s = 4096
+    q, k, w = _inputs(s, "cuda", seed=100 + b, b=b)
+    dev = torch.cuda.current_device()
+    before = dsa._kernel._HELD[dev].numel() if dev in dsa._kernel._HELD else 0
+    got = dsa.dsa_indexer_topk(q, k, w, TOPK)
+    assert got is not None and got.dtype == torch.int64 and tuple(got.shape) == (b, s, TOPK)
+    held = dsa._kernel._HELD[dev].numel()
+    assert held == max(
+        before, s * s
+    )  # the batch-1 workspace for this length: it does not grow with the batch
+    for i in range(b):
+        one = dsa.dsa_indexer_topk(
+            q[:, i : i + 1].contiguous(), k[:, i : i + 1].contiguous(), w[:, i : i + 1].contiguous(), TOPK
+        )
+        assert one is not None and torch.equal(got[i : i + 1], one), i  # bitwise, not up to ties
+        _rows_are_selections(got[i : i + 1], s)
+    assert dsa._kernel._HELD[dev].numel() == held  # one [1, S, S] workspace, whatever the batch
 
 
 @requires_gfx950

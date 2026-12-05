@@ -79,8 +79,8 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
     fused_lerope: bool = False
 
     # the DSA indexer's scores and top-k through the MI355X kernels
-    # (transformer/mistral_large4/dsa_indexer_kernel): bf16, batch 1, a sequence past index_topk up to
-    # 8192 and a multiple of 256, on gfx950; fused_qk_topk_naive otherwise, and when False
+    # (transformer/mistral_large4/dsa_indexer_kernel): bf16, micro-batch 1, 2 or 4, a sequence past
+    # index_topk up to 8192 and a multiple of 256, on gfx950; fused_qk_topk_naive otherwise, and when False
     dsa_indexer_kernel: bool = False
 
     # final logits: cap * tanh(logits / cap)

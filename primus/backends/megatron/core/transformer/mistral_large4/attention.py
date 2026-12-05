@@ -28,7 +28,7 @@ The rope table (YaRN + LeRoPE) is shared by every layer and owned by the decoder
 ``fused_lerope`` the rotation runs the fused LeRoPE kernel (``lerope_kernel``), which computes the
 angles from the positions and the LeRoPE inverse frequencies itself. With ``dsa_indexer_kernel`` the
 indexer's scores and top-k run as two kernels on MI355X (``dsa_indexer_kernel``) inside their limits
-(bf16, batch 1, a sequence past ``index_topk`` up to 8192, a multiple of 256); Megatron's
+(bf16, micro-batch 1, 2 or 4, a sequence past ``index_topk`` up to 8192, a multiple of 256); Megatron's
 ``fused_qk_topk_naive`` runs otherwise.
 """
 
