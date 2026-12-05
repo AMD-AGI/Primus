@@ -5,8 +5,8 @@ workspace: ./output
 
 # Qwen3-30B-A3B, dropless MoE (no token is dropped): sparse expert matmuls on the Primus-Turbo FlyDSL grouped GEMM, FSDP 8.
 # Needs Primus-Turbo built for JAX and MaxText with the Turbo grouped GEMM (release/v26.10 or later).
-# 8x MI355X: 20232 tokens/s/device; the previous token-dropping recipe, kept as
-# qwen3_30B_A3B-bf16-token_dropping-pretrain.yaml: 10038 tokens/s/device.
+# 8x MI355X: 24440 tokens/s/device (20230 before the routing-weight, remat and sharding settings below); the previous
+# token-dropping recipe, kept as qwen3_30B_A3B-bf16-token_dropping-pretrain.yaml: 10038 tokens/s/device.
 env:
   # Tuned and measured at XLA GEMM autotune level 1 (Primus's default is 3). Set here, this and XLA_FLAGS_APPEND
   # below take precedence over values exported in the shell or passed with primus-cli --env.
@@ -16,6 +16,9 @@ env:
   # leave room for the first steps, which compile and tune the grouped GEMM kernels.
   # The first collective can start >40 s late on one GPU (per-device first-call setup); XLA's default 40 s limit for it then aborts the run.
   XLA_FLAGS_APPEND: "--xla_gpu_all_gather_combine_threshold_bytes=1073741824 --xla_gpu_reduce_scatter_combine_threshold_bytes=1073741824 --xla_gpu_enable_pipelined_all_gather=true --xla_gpu_enable_pipelined_reduce_scatter=true --xla_gpu_enable_pipelined_all_reduce=true --xla_gpu_first_collective_call_terminate_timeout_seconds=900 --xla_gpu_executable_terminate_timeout=900 --xla_gpu_executable_warn_stuck_timeout=120"
+  # The FlyDSL grouped GEMM skips zeroing its output: every row is written when no expert is padded, as in this
+  # dropless layout without expert parallelism.
+  PRIMUS_FLYDSL_ALLOW_NOZERO: "1"
 
 modules:
   pre_trainer:
@@ -57,4 +60,23 @@ modules:
 
       max_target_length: 4096
       per_device_batch_size: 14
-      remat_policy: "minimal"
+      # What "minimal_with_context" saves, plus the routed wi_1 output (moe_mlpwi_1, which the sparse path does not
+      # tag mlpwi_1, so "minimal" recomputes its grouped GEMM in the backward): the memory comes from the wo outputs
+      # moe_weights_on_activation no longer keeps.
+      remat_policy: "custom"
+      context: "device"
+      query_proj: "device"
+      key_proj: "device"
+      value_proj: "device"
+      out_proj: "device"
+      mlpwi_0: "device"
+      mlpwi_1: "device"
+      mlpwo: "device"
+      moe_mlpwi_0: "device"
+      moe_mlpwi_1: "device"
+      moe_routing_maps: "device"
+      # The routing weights scale the expert activations before wo (Primus patch maxtext.moe.weights_on_activation).
+      moe_weights_on_activation: true
+      # The layer axis of the scanned weights first, and the experts sharded over FSDP.
+      param_scan_axis: 0
+      shard_exp_on_fsdp: true

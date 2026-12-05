@@ -12,6 +12,7 @@ so every Primus-only MaxText config key is added here. From ROCm/maxtext release
 
 - ``expert_balance`` (38d321cff)
 - ``jax_distributed_heartbeat_timeout_seconds`` (6d3eab29e)
+- ``moe_weights_on_activation`` (Primus, ``moe_routing_patches.py``)
 - ``use_turbo_grouped_gemm`` / ``turbo_grouped_gemm_backend`` / ``turbo_grouped_gemm_quant``
   plus their validation (a1efcbc98 .. 2fb48f50e)
 
@@ -64,6 +65,15 @@ def _new_fields(Field):
                 "primus_turbo build that provides primus_turbo.jax.lax.grouped_gemm_hipblaslt).",
             ),
         ),
+        "moe_weights_on_activation": (
+            bool,
+            Field(
+                False,
+                description="Dropless MoE with unsharded experts (no expert or tensor parallelism): apply the routing "
+                "weights on each token copy's activation before the wo GEMM instead of on its wo output, so the "
+                "backward keeps no wo output for the weights' gradient (Primus patch maxtext.moe.weights_on_activation).",
+            ),
+        ),
         "jax_distributed_heartbeat_timeout_seconds": (
             int,
             Field(
@@ -110,7 +120,7 @@ def _rebind_default_config_class(pyconfig, old_cls, new_cls) -> None:
     patch_id=_PATCH_ID,
     backend="maxtext",
     phase="setup",
-    description="Add the Primus MaxText config keys (expert_balance, heartbeat timeout, turbo grouped GEMM) to MaxTextConfig",
+    description="Add the Primus MaxText config keys (expert_balance, heartbeat timeout, turbo grouped GEMM, MoE weights on activation) to MaxTextConfig",
     condition=lambda ctx: True,
     priority=10,
 )
