@@ -43,6 +43,15 @@ Settings (module config, ``primus_turbo:`` section):
   fp8_linear_granularity: tensorwise  rowwise|tensorwise|blockwise|mx_blockwise
   fp8_linear_format: e4m3             e4m3|e5m2|hybrid
   fp8_linear_block_size: 128          blockwise only
+  fp8_linear_impl: turbo              turbo (Float8Linear) | traceable (tensorwise only, see
+                                      _fp8_linear_traceable.py: no graph break, native GEMM layouts)
+  fp8_linear_dgrad_layout: nn         traceable only: nn | nt (input-gradient GEMM layout)
+  fp8_linear_delayed_scaling, fp8_linear_amax_warmup_steps, fp8_linear_amax_refresh_interval,
+  fp8_linear_inductor_cast, fp8_linear_shared_input_scales, fp8_linear_gemm_backend
+                                      traceable only; documented in ``_fp8_delayed_scaling``
+  fp8_linear_delayed_gradient_scale: false
+                                      traceable with delayed scaling: true casts the output
+                                      gradient with a stored scale too (see ``_fp8_linear_traceable``)
 """
 from __future__ import annotations
 
@@ -59,6 +68,8 @@ _LOG_PREFIX = "[PrimusTurbo-FP8]"
 
 _GRANULARITIES = ("ROWWISE", "TENSORWISE", "BLOCKWISE", "MX_BLOCKWISE")
 _FORMATS = ("E4M3", "E5M2", "HYBRID")
+_IMPLS = ("turbo", "traceable")
+_DGRAD_LAYOUTS = ("nn", "nt")
 
 # See the module docstring. Same prefix the MXFP4 swap excludes, for the same
 # reason: AutoModel's predicate does not know this name.
@@ -94,6 +105,53 @@ _common.register_backend(
     is_requested=is_enabled,
     description="Primus-Turbo Float8Linear (AITER gemm_fp8)",
 )
+
+
+# The settings of ``_fp8_delayed_scaling`` and their defaults. That module reads them; they are listed here
+# because it imports torch and patch conditions must not.
+DELAYED_SCALING_SETTINGS = {
+    "fp8_linear_delayed_scaling": False,
+    "fp8_linear_amax_warmup_steps": 2,
+    "fp8_linear_amax_refresh_interval": 16,
+    "fp8_linear_inductor_cast": False,
+    "fp8_linear_shared_input_scales": False,
+    "fp8_linear_gemm_backend": "hipblaslt",
+}
+
+
+def _read_setting(key: str, default: Any) -> Any:
+    path = f"primus_turbo.{key}"
+    if isinstance(default, bool):
+        return options.flag(path, default)
+    if isinstance(default, int):
+        return options.integer(path, default)
+    return options.string(path, default).lower()
+
+
+# Traceable-linear settings outside ``DELAYED_SCALING_SETTINGS``, and their defaults.
+TRACEABLE_ONLY_SETTINGS = {
+    "fp8_linear_dgrad_layout": "nn",
+    "fp8_linear_delayed_gradient_scale": False,
+}
+
+
+def warn_if_traceable_settings_unused() -> None:
+    """Report traceable-linear settings changed from their defaults while this swap is not applied.
+
+    They are read and checked only when the swap runs, so without this a run that
+    set them would show no sign that they did nothing.
+    """
+    settings = {**DELAYED_SCALING_SETTINGS, **TRACEABLE_ONLY_SETTINGS}
+    unused = [key for key, default in settings.items() if _read_setting(key, default) != default]
+    if options.string("primus_turbo.fp8_linear_impl", "turbo").lower() != "turbo":
+        unused.insert(0, "fp8_linear_impl")
+    if unused:
+        logger.warning(
+            "%s %s set, but the FP8 linear swap is not applied (primus_turbo.fp8_linear is off or "
+            "another precision takes precedence), so they have no effect and are not checked.",
+            _LOG_PREFIX,
+            ", ".join(f"primus_turbo.{key}" for key in unused),
+        )
 
 
 def resolve_config():
@@ -153,17 +211,92 @@ def resolve_config():
     return Float8QuantConfig(format=fmt, granularity=granularity, **extra)
 
 
+def resolve_impl(cfg) -> str:
+    """The ``fp8_linear_impl`` setting, checked against the granularity it needs."""
+    impl = options.string("primus_turbo.fp8_linear_impl", "turbo").lower()
+    if impl not in _IMPLS:
+        raise ValueError(
+            f"primus_turbo.fp8_linear_impl={impl!r} invalid; expected one of {', '.join(_IMPLS)}"
+        )
+    if impl == "traceable" and getattr(cfg.granularity, "name", None) != "TENSORWISE":
+        raise ValueError(
+            "primus_turbo.fp8_linear_impl=traceable supports fp8_linear_granularity=tensorwise only, "
+            f"got {getattr(cfg.granularity, 'name', cfg.granularity)!r}"
+        )
+    return impl
+
+
+def resolve_dgrad_layout(traceable: bool) -> str:
+    """The ``fp8_linear_dgrad_layout`` setting (traceable linear only).
+
+    ``nt`` without the traceable linear raises: Float8Linear picks its own layouts, so it would be ignored.
+    """
+    layout = options.string("primus_turbo.fp8_linear_dgrad_layout", "nn").lower()
+    if layout not in _DGRAD_LAYOUTS:
+        raise ValueError(
+            f"primus_turbo.fp8_linear_dgrad_layout={layout!r} invalid; expected one of "
+            f"{', '.join(_DGRAD_LAYOUTS)}"
+        )
+    if layout != "nn" and not traceable:
+        raise ValueError(
+            f"primus_turbo.fp8_linear_dgrad_layout: {layout} needs primus_turbo.fp8_linear_impl: traceable"
+        )
+    return layout
+
+
+def resolve_delayed_gradient_scale(traceable: bool, delayed_scaling: bool) -> bool:
+    """The ``fp8_linear_delayed_gradient_scale`` setting (default false).
+
+    True needs the traceable linear and delayed scaling.
+    """
+    delayed_gradient_scale = options.flag("primus_turbo.fp8_linear_delayed_gradient_scale", False)
+    if delayed_gradient_scale and not (traceable and delayed_scaling):
+        raise ValueError(
+            "primus_turbo.fp8_linear_delayed_gradient_scale: true needs fp8_linear_impl: traceable and "
+            "fp8_linear_delayed_scaling: true"
+        )
+    return delayed_gradient_scale
+
+
 def replace_linears(module, module_name: str, *, fp8_safe_only: bool = False) -> int:
-    """Drop-in replacement for AutoModel's TE swap, using Float8Linear.
+    """Drop-in replacement for AutoModel's TE swap, using Float8Linear or TraceableFloat8Linear.
 
     ``fp8_safe_only`` is accepted for signature compatibility with the symbol
     being replaced and is ignored: the skip-list is always applied.
     """
     from primus_turbo.pytorch.modules import Float8Linear
 
+    from primus.backends.automodel.quantization import _fp8_delayed_scaling
+    from primus.backends.automodel.quantization._fp8_linear_traceable import (
+        TraceableFloat8Linear,
+    )
+
     cfg = resolve_config()
+    impl = resolve_impl(cfg)
+    traceable = impl == "traceable"
+    dgrad_layout = resolve_dgrad_layout(traceable)
+    # Validates the delayed-scaling, cast and backend settings, and binds them for the traceable linear.
+    settings = _fp8_delayed_scaling.resolve(traceable)
+    delayed_gradient_scale = resolve_delayed_gradient_scale(
+        traceable, settings is not None and settings.delayed_scaling
+    )
+    gemm_backend = _fp8_delayed_scaling.gemm_backend_id(settings.gemm_backend) if traceable else None
 
     def factory(linear):
+        if traceable:
+            return TraceableFloat8Linear(
+                linear.in_features,
+                linear.out_features,
+                bias=linear.bias is not None,
+                fp8_format=cfg.format,
+                dgrad_nt=dgrad_layout == "nt",
+                delayed_scaling=settings.delayed_scaling,
+                inductor_cast=settings.inductor_cast,
+                delayed_gradient_scale=delayed_gradient_scale,
+                gemm_backend=gemm_backend,
+                device=linear.weight.device,
+                dtype=linear.weight.dtype,
+            )
         return Float8Linear(
             linear.in_features,
             linear.out_features,
@@ -178,13 +311,19 @@ def replace_linears(module, module_name: str, *, fp8_safe_only: bool = False) ->
         module_name,
         factory=factory,
         should_convert=should_convert,
-        already_converted=(Float8Linear,),
+        already_converted=(Float8Linear, TraceableFloat8Linear),
         log_prefix=_LOG_PREFIX,
     )
+    if converted and traceable and settings.delayed_scaling:
+        _fp8_delayed_scaling.install_step_counter(
+            module, discover_shared_input_scales=settings.shared_input_scales
+        )
+    linear_name = f"TraceableFloat8Linear (dgrad {dgrad_layout})" if traceable else "Float8Linear"
     logger.info(
-        "%s replaced %d torch.nn.Linear with Float8Linear in %s; skipped=%d " "(granularity=%s format=%s)",
+        "%s replaced %d torch.nn.Linear with %s in %s; skipped=%d " "(granularity=%s format=%s)",
         _LOG_PREFIX,
         converted,
+        linear_name,
         module_name,
         skipped,
         getattr(cfg.granularity, "name", cfg.granularity),
