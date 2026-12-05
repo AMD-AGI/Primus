@@ -160,7 +160,8 @@ def pytest_configure(config):
     # restore it in ``primus/backends/{megatron,megatron_bridge}/__init__.py``; test
     # modules that import ``megatron.core`` directly never load those, so restore it
     # here, before collection imports them. Runs after the aiter warmup above, so it
-    # can't change that import order.
+    # can't change that import order. Spawned test workers don't run this conftest;
+    # tests/__init__.py covers them.
     from primus.core.utils.torch_compat import ensure_torch_jit_script
 
     ensure_torch_jit_script()
