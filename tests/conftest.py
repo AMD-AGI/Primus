@@ -154,3 +154,14 @@ def pytest_configure(config):
         _warmup_aiter_nondeterministic_mha_bwd()
     else:
         print("[conftest] skipping aiter mha_bwd mitigations (no megatron tests selected)")
+
+    # torch nightlies dropped the public ``torch.jit.script`` (pytorch#203621), but
+    # Megatron-LM's ``megatron/core/jit.py`` still calls it at import. Training runs
+    # restore it in ``primus/backends/{megatron,megatron_bridge}/__init__.py``; test
+    # modules that import ``megatron.core`` directly never load those, so restore it
+    # here, before collection imports them. Runs after the aiter warmup above, so it
+    # can't change that import order. Spawned test workers don't run this conftest;
+    # tests/__init__.py covers them.
+    from primus.core.utils.torch_compat import ensure_torch_jit_script
+
+    ensure_torch_jit_script()
