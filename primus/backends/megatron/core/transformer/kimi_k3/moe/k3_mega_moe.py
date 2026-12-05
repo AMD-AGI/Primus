@@ -44,6 +44,7 @@ from primus.backends.megatron.core.transformer.kimi_k3.moe.k3_stable_latent_moe 
 from primus.backends.megatron.core.transformer.kimi_k3.situ_activation import (
     situ_betas_from_config,
 )
+from primus.core.utils.module_utils import log_rank_0
 
 __all__ = ["KimiK3MegaMoE"]
 
@@ -87,7 +88,11 @@ class KimiK3MegaMoE(PrimusTurboMegaMoELayer):
         )
         self.latent_size = latent
         self.routed_expert_norm = build_routed_expert_norm(self.config, submodules, latent)
-        self.experts.activation = GLUActivation.situ(*situ_betas_from_config(config))
+        betas = situ_betas_from_config(config)
+        self.experts.activation = GLUActivation.situ(*betas)
+        log_rank_0(
+            f"[MegaMoE] KimiK3MegaMoE: experts at width {latent}, situ beta {betas[0]} linear_beta {betas[1]}"
+        )
 
     def postprocess(self, output: torch.Tensor) -> torch.Tensor:
         """Norm the combined routed output in latent space, then lift it back (``StableLatentMoE.postprocess``)."""
