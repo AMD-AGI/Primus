@@ -505,7 +505,7 @@ class WanPretrainTrainer(DiffusionPretrainTrainer):
         # FP4 / MXFP4, local transformer_impl only. ``fp4`` / ``fp4_recipe`` are
         # Megatron TransformerConfig fields; the mxfp4_* knobs are read by the
         # Primus-Turbo MXFP4 local linears. ``fp4`` keeps its YAML value: the
-        # MXFP4 linears only run their preshuffle-contract check when
+        # MXFP4 linears only log the preshuffle-off note when
         # ``config.fp4 == "mxfp4"``.
         fp4 = getattr(params, "fp4", None)
         if fp4:
