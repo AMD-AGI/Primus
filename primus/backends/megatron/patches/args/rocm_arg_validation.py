@@ -257,6 +257,28 @@ def validate_args_on_rocm(args):
 
         validate_pipeline_prefetch(args)
 
+    # The two options' refusals, from here as well as from their patches: an exception raised
+    # here stops the run by itself, whatever the patch runner does with one raised in a patch.
+    if any(
+        getattr(args, name, None)
+        for name in (
+            "defer_output_wgrad_compute",
+            "defer_output_wgrad_check",
+            "defer_output_wgrad_microbatches",
+        )
+    ):
+        from primus.backends.megatron.patches.parallelism.output_wgrad_deferral_patches import (
+            validate_output_wgrad_deferral,
+        )
+
+        validate_output_wgrad_deferral(args)
+    if getattr(args, "expert_fp8_param_gather", None) or getattr(args, "expert_fp8_param_gather_check", None):
+        from primus.backends.megatron.patches.parallelism.expert_fp8_gather_patches import (
+            validate_expert_fp8_gather,
+        )
+
+        validate_expert_fp8_gather(args)
+
     # Primus-Turbo auto-tuning
     use_turbo_autotune = getattr(args, "use_turbo_autotune", False)
     if use_turbo_autotune:
