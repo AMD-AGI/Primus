@@ -43,15 +43,23 @@ Settings (module config, ``primus_turbo:`` section):
   fp8_linear_granularity: tensorwise  rowwise|tensorwise|blockwise|mx_blockwise
   fp8_linear_format: e4m3             e4m3|e5m2|hybrid
   fp8_linear_block_size: 128          blockwise only
-  fp8_linear_impl: turbo              turbo (Float8Linear) | traceable (tensorwise only, see
-                                      _fp8_linear_traceable.py: no graph break, native GEMM layouts)
-  fp8_linear_dgrad_layout: nn         traceable only: nn | nt (input-gradient GEMM layout)
+  fp8_linear_impl: turbo              turbo (Float8Linear) | traceable (tensorwise:
+                                      _fp8_linear_traceable.py, no graph break, native GEMM layouts;
+                                      mx_blockwise: _mx_linear_traceable.py)
+  fp8_linear_mx_backward: mxfp8       traceable mx_blockwise only: mxfp8 | mxfp4, the backward GEMMs' format
+  fp8_linear_mx_chunk: auto           traceable mx_blockwise only: auto | quantize | gemm | off, row slices
+                                      that keep MX operands under 2^30 elements (see _mx_linear_traceable.py)
+  fp8_linear_mx_backend: flydsl       traceable mx_blockwise only: the MXFP8 GEMMs' default Primus-Turbo backend
+  fp8_linear_dgrad_layout: nn         traceable tensorwise only: nn | nt (input-gradient GEMM layout)
   fp8_linear_delayed_scaling, fp8_linear_amax_warmup_steps, fp8_linear_amax_refresh_interval,
   fp8_linear_inductor_cast, fp8_linear_shared_input_scales, fp8_linear_gemm_backend
-                                      traceable only; documented in ``_fp8_delayed_scaling``
+                                      traceable tensorwise only; documented in ``_fp8_delayed_scaling``
   fp8_linear_delayed_gradient_scale: false
                                       traceable with delayed scaling: true casts the output
                                       gradient with a stored scale too (see ``_fp8_linear_traceable``)
+
+  The traceable MX linear refuses every tensorwise-only setting above changed from its default, and
+  the other swaps refuse the ``fp8_linear_mx_*`` settings, rather than ignore them.
 """
 from __future__ import annotations
 
@@ -88,7 +96,16 @@ def should_convert(name: str, linear) -> bool:
 
     if name.startswith(_EXTRA_BF16_PREFIXES):
         return False
+    if _mx_traceable_requested() and (linear.in_features % 32 or linear.out_features % 32):
+        return False  # MX blocks are 32 wide
     return _is_fp8_training_safe_linear(name, linear)
+
+
+def _mx_traceable_requested() -> bool:
+    return (
+        options.string("primus_turbo.fp8_linear_impl", "turbo").lower() == "traceable"
+        and options.string("primus_turbo.fp8_linear_granularity", "tensorwise").upper() == "MX_BLOCKWISE"
+    )
 
 
 def is_enabled() -> bool:
@@ -128,11 +145,24 @@ def _read_setting(key: str, default: Any) -> Any:
     return options.string(path, default).lower()
 
 
-# Traceable-linear settings outside ``DELAYED_SCALING_SETTINGS``, and their defaults.
+# Traceable-linear settings outside ``DELAYED_SCALING_SETTINGS``, and their defaults. Like those, they apply
+# to the tensorwise traceable linear only.
 TRACEABLE_ONLY_SETTINGS = {
     "fp8_linear_dgrad_layout": "nn",
     "fp8_linear_delayed_gradient_scale": False,
 }
+
+# Settings of the traceable MX linear (``_mx_linear_traceable``), and their defaults.
+MX_ONLY_SETTINGS = {
+    "fp8_linear_mx_backward": "mxfp8",
+    "fp8_linear_mx_chunk": "auto",
+    "fp8_linear_mx_backend": "flydsl",
+}
+
+
+def _changed(settings) -> list:
+    """The keys of ``settings`` whose configured value differs from the default."""
+    return [key for key, default in settings.items() if _read_setting(key, default) != default]
 
 
 def warn_if_traceable_settings_unused() -> None:
@@ -141,8 +171,7 @@ def warn_if_traceable_settings_unused() -> None:
     They are read and checked only when the swap runs, so without this a run that
     set them would show no sign that they did nothing.
     """
-    settings = {**DELAYED_SCALING_SETTINGS, **TRACEABLE_ONLY_SETTINGS}
-    unused = [key for key, default in settings.items() if _read_setting(key, default) != default]
+    unused = _changed({**DELAYED_SCALING_SETTINGS, **TRACEABLE_ONLY_SETTINGS, **MX_ONLY_SETTINGS})
     if options.string("primus_turbo.fp8_linear_impl", "turbo").lower() != "turbo":
         unused.insert(0, "fp8_linear_impl")
     if unused:
@@ -218,10 +247,10 @@ def resolve_impl(cfg) -> str:
         raise ValueError(
             f"primus_turbo.fp8_linear_impl={impl!r} invalid; expected one of {', '.join(_IMPLS)}"
         )
-    if impl == "traceable" and getattr(cfg.granularity, "name", None) != "TENSORWISE":
+    if impl == "traceable" and getattr(cfg.granularity, "name", None) not in ("TENSORWISE", "MX_BLOCKWISE"):
         raise ValueError(
-            "primus_turbo.fp8_linear_impl=traceable supports fp8_linear_granularity=tensorwise only, "
-            f"got {getattr(cfg.granularity, 'name', cfg.granularity)!r}"
+            "primus_turbo.fp8_linear_impl=traceable supports fp8_linear_granularity=tensorwise and "
+            f"mx_blockwise only, got {getattr(cfg.granularity, 'name', cfg.granularity)!r}"
         )
     return impl
 
@@ -273,6 +302,14 @@ def replace_linears(module, module_name: str, *, fp8_safe_only: bool = False) ->
 
     cfg = resolve_config()
     impl = resolve_impl(cfg)
+    if impl == "traceable" and cfg.granularity.name == "MX_BLOCKWISE":
+        return _replace_linears_mx(module, module_name, cfg)
+    mx_settings = _changed(MX_ONLY_SETTINGS)
+    if mx_settings:
+        raise ValueError(
+            ", ".join(f"primus_turbo.{key}" for key in mx_settings)
+            + ": only for fp8_linear_impl: traceable with fp8_linear_granularity: mx_blockwise"
+        )
     traceable = impl == "traceable"
     dgrad_layout = resolve_dgrad_layout(traceable)
     # Validates the delayed-scaling, cast and backend settings, and binds them for the traceable linear.
@@ -328,6 +365,72 @@ def replace_linears(module, module_name: str, *, fp8_safe_only: bool = False) ->
         skipped,
         getattr(cfg.granularity, "name", cfg.granularity),
         getattr(cfg.format, "name", cfg.format),
+    )
+    return converted
+
+
+def _replace_linears_mx(module, module_name: str, cfg) -> int:
+    """The swap for ``fp8_linear_impl: traceable`` with MX_BLOCKWISE: TraceableMXLinear."""
+    from primus_turbo.pytorch.modules import Float8Linear
+
+    from primus.backends.automodel.quantization import _fp8_delayed_scaling
+    from primus.backends.automodel.quantization._mx_linear_traceable import (
+        TraceableMXLinear,
+        check_settings,
+    )
+
+    # The delayed-scaling, dgrad-layout and gradient-scale settings belong to the tensorwise linear.
+    refused = _changed({**DELAYED_SCALING_SETTINGS, **TRACEABLE_ONLY_SETTINGS})
+    if refused:
+        raise ValueError(
+            "fp8_linear_impl: traceable with mx_blockwise takes none of the tensorwise traceable linear's "
+            "settings (the GEMM backend is fp8_linear_mx_backend); got "
+            + ", ".join(f"primus_turbo.{key}" for key in refused)
+        )
+    chunk = options.string("primus_turbo.fp8_linear_mx_chunk", "auto").lower()
+    backward = options.string("primus_turbo.fp8_linear_mx_backward", "mxfp8").lower()
+    check_settings(chunk, backward)  # here as well, so a bad value raises even when no linear is swapped
+    backend_name = options.string("primus_turbo.fp8_linear_mx_backend", "flydsl").lower()
+    try:
+        backend = _fp8_delayed_scaling.gemm_backend_id(backend_name)
+    except ValueError as exc:
+        raise ValueError(
+            f"primus_turbo.fp8_linear_mx_backend={backend_name!r} is not available in the installed "
+            "primus_turbo"
+        ) from exc
+
+    def factory(linear):
+        return TraceableMXLinear(
+            linear.in_features,
+            linear.out_features,
+            bias=linear.bias is not None,
+            fp8_format=cfg.format,
+            gemm_backend=backend,
+            chunk=chunk,
+            backward=backward,
+            device=linear.weight.device,
+            dtype=linear.weight.dtype,
+        )
+
+    converted, skipped = _common.replace_linears(
+        module,
+        module_name,
+        factory=factory,
+        should_convert=should_convert,
+        already_converted=(Float8Linear, TraceableMXLinear),
+        log_prefix=_LOG_PREFIX,
+    )
+    logger.info(
+        "%s replaced %d torch.nn.Linear with TraceableMXLinear in %s; skipped=%d (format=%s, backward=%s, "
+        "chunk=%s, backend=%s)",
+        _LOG_PREFIX,
+        converted,
+        module_name,
+        skipped,
+        getattr(cfg.format, "name", cfg.format),
+        backward,
+        chunk,
+        backend_name,
     )
     return converted
 
