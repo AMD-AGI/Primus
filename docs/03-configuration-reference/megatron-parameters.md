@@ -688,7 +688,7 @@ models:
 |-----------|---------|-------------|
 | `pp_warmup` | `false` | *Primus:* warm-up PP stages to reduce first-iteration latency. |
 | `light_log_sync` | `false` | *Primus:* per-step logging off the NCCL queue: the `interval-time` timer's barrier and the single-node log forwarding use a gloo group, that timer syncs the compute stream only, and `training_log`'s zero accumulators need no host copy. Other timers are untouched; logged loss, lr and grad norm are unchanged. Requires `enable_gloo_process_groups`. |
-| `light_log_sync_events` | `false` | *Primus:* requires `light_log_sync`. `training_log` is written one step late from asynchronous device-to-host copies; the interval time is the GPU time between CUDA events (rank-local). Refused with MoE, MTP, the DSA indexer loss and RL steps. |
+| `light_log_sync_events` | `false` | *Primus:* requires `light_log_sync`. `training_log` is written one step late from asynchronous device-to-host copies; the interval time is the GPU time between CUDA events (rank-local). The logging itself adds no host sync, but Megatron's learning-rate reduction over the model-parallel group (`all_reduce` then `.item()`; skipped when TP=PP=1) and `train()`'s per-step `optimizer.get_loss_scale().item()` still do. Refused with MoE, MTP, the DSA indexer loss and RL steps. |
 | `dump_pp_data` | `false` | *Primus:* dump PP tensors for debugging. |
 
 ### 11.5 Muse Spark (`models/megatron/muse_spark/muse_spark_base.yaml`)

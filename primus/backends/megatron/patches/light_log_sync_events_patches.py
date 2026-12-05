@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Per-step logging without host syncs (``light_log_sync_events: true``, on top of ``light_log_sync: true``).
+"""Per-step logging without host syncs of its own (``light_log_sync_events: true``, on top of ``light_log_sync: true``).
 
 ``light_log_sync`` keeps the logging off the NCCL queue, but a logged step still stops the host:
 
@@ -52,6 +52,10 @@ count), and Megatron's teardown that follows -- closing the W&B run, shutting do
 dropped rather than run: the exception may be this rank's alone, and the deferred ``training_log`` issues
 collectives (the learning-rate reduction, the single-node log forwarding) that the other ranks would never
 join, turning a crash into a hang until the distributed timeout.
+
+Megatron's own reads stay: ``training_log`` reduces the learning rate over the model-parallel group (an
+``all_reduce`` then ``.item()``), a host sync unless ``skip_redundant_mp_sync`` removes it (TP=PP=1), and
+``train()`` reads ``optimizer.get_loss_scale().item()`` every step.
 
 Off by default.
 """
