@@ -212,6 +212,13 @@ class _DeferredTrainingLog:
 
     def on_timer_stop(self):
         self.flush()
+        if self.prev_event is not None:
+            # With log_interval > 1 the last logged step is before the stop: the GPU time since then is
+            # part of the interval (total_iterations still counts those steps), so carry it to the next read.
+            stop = torch.cuda.Event(enable_timing=True)
+            stop.record()
+            stop.synchronize()
+            self.carry += self.prev_event.elapsed_time(stop) / 1000.0
         self.prev_event = None
 
 

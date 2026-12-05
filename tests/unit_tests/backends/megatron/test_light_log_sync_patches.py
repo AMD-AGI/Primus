@@ -30,6 +30,7 @@ from primus.backends.megatron.patches import light_log_sync_patches as L
 from primus.backends.megatron.patches.light_log_sync_events_patches import (
     _DeferredTrainingLog,
     _enabled,
+    _Entry,
     _flushing_decide_exit,
     _flushing_train,
 )
@@ -298,6 +299,50 @@ def test_zeros_tensor_matches_torch_tensor():
         assert L.zeros_tensor([0.0], dtype=torch.float, device="cuda").device.type == "cpu"
     finally:
         L.HOST_ZEROS[0] = False
+
+
+class _FakeEvent:
+    def __init__(self, t=0.0):
+        self.t = t
+
+    def synchronize(self):
+        pass
+
+    def elapsed_time(self, other):  # milliseconds
+        return (other.t - self.t) * 1000.0
+
+
+class _FakeTimer:
+    pass
+
+
+def _deferred(inner, timer=None, args=None):
+    args = args or SimpleNamespace(consumed_train_samples=0, skipped_train_samples=0, log_interval=1)
+    timer = timer or _FakeTimer()
+    return _DeferredTrainingLog(inner, lambda: args, None, lambda: (lambda name: timer))
+
+
+def _entry(d, bound, t):
+    e = _Entry()
+    e.bound, e.event, e.host_time = bound, _FakeEvent(t), t
+    e.consumed, e.skipped, e.metrics = 0, 0, None
+    return e
+
+
+def test_timer_stop_carries_the_unlogged_tail(monkeypatch):
+    """log_interval > 1: the GPU time from the last logged step to the timer stop is not lost."""
+    stop = _FakeEvent(2.5)
+    stop.record = lambda: None
+    monkeypatch.setattr(torch.cuda, "Event", lambda enable_timing=False: stop)
+    d = _deferred(lambda *a, **k: None)
+    d.prev_event = _FakeEvent(0.0)
+    d.on_timer_stop()
+    assert d.carry == pytest.approx(2.5)
+    assert d.prev_event is None
+    # The next read (the timer restarted, host time) includes the carried time.
+    d.prev_host_time = 10.0
+    assert d._interval_elapsed(_entry(d, None, 11.0))() == pytest.approx(2.5 + 1.0)
+    assert d.carry == 0.0
 
 
 # ----------------------------------------------------------------------------------------------------------
