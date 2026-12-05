@@ -104,6 +104,11 @@ recompute_layer_ids: null
 
 # dataloader
 dataloader_mp_context: null # "forkserver" | "spawn" | "fork" | null
+# Energon datasets supported with forkserver/spawn: CrudeWebdataset and
+# field_map webdatasets (the tested ones). Not tested: joined metadatasets and
+# MixBatchDataset. Joins with named (dict) inner datasets and MixBatchDataset
+# with its default batch_mix_fn hold a lambda and do not pickle; use "fork" or
+# null for them. The task encoder (and anything it holds) must pickle too.
 # With forkserver: let DataLoader workers unpickle their datasets concurrently
 # rather than one after another. false keeps CPython's stock launch.
 dataloader_concurrent_worker_start: true
