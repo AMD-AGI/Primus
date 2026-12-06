@@ -6,7 +6,8 @@
 # autocast stays off.
 #   - the dense linears (QKV, attention output, latent projections): Primus-Turbo's gfx1250 MXFP8
 #     GEMM (use_turbo_gemm);
-#   - the expert grouped GEMMs: Primus-Turbo's gfx1250 MXFP8 grouped GEMMs.
+#   - the expert grouped GEMMs: Primus-Turbo's gfx1250 MXFP8 grouped GEMMs, as its fused grouped
+#     MLP (SwiGLU fused with the quantization; the forward permute fused into it).
 # Master weights, attention, norms and the LM head stay BF16.
 #
 # Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
@@ -41,3 +42,15 @@ modules:
       # which recompiles the fixed-shape compiled expert SwiGLU until it hits torch.compile's
       # recompile limit, and the padding reads the counts on the host.
       turbo_grouped_gemm_without_padding: true
+      # the experts' fc1 + SwiGLU + fc2 as Primus-Turbo's fused grouped MLP: the SwiGLU (and its
+      # backward) comes out of one pass with both quantized copies of its result, instead of a
+      # separate SwiGLU pass and quantizer pass over the [tokens, intermediate] activation. Muse's
+      # experts run it with unit probs (the routing prob is applied after post_expert_norm).
+      turbo_fused_grouped_gemm: true
+      # the forward permute goes into the fused MLP's quantizer: the permuted rows are quantized
+      # straight from the dispatched tokens, so the topk-times larger permuted bf16 copy is not
+      # written. The backward handoff (moe_backward_permute_quant_fusion) stays off: it gives the
+      # experts' output gradient as a deferred tensor, and post_expert_norm's backward (a Triton
+      # kernel between the experts and the un-permute) reads raw pointers.
+      moe_permute_quant_fusion: true
+      moe_backward_permute_quant_fusion: false
