@@ -14,7 +14,6 @@ import torch
 import torch.distributed as dist
 import torch.distributed.distributed_c10d as c10d
 import transformer_engine_torch as tex
-from hip import hip
 from megatron.core.utils import is_te_min_version
 
 from .comm_overlap_type import CommOverlapType
@@ -34,26 +33,36 @@ def get_backend_stream(size=1, priority=0, prefix=""):
 
 
 def get_stream_priority_range(device_id=-1):
+    """``(least, greatest)`` stream priority of the device (the current one for ``device_id < 0``), as torch
+    reports it: the range of the priorities ``torch.cuda.Stream`` can create, from the HIP runtime torch is bound
+    to. It used to come from hip-python, whose first call can map a second copy of the HIP runtime (its bare
+    ``libamdhip64.so`` resolved through ``LD_LIBRARY_PATH``) and set that copy's current device."""
     global _stream_priorities
 
     if device_id < 0:
-        device_id = hip_check(hip.hipGetDevice())
+        device_id = torch.cuda.current_device()
 
     if device_id not in _stream_priorities.keys():
-        hip_check(hip.hipSetDevice(device_id))
-        _stream_priorities[device_id] = hip_check(hip.hipDeviceGetStreamPriorityRange())
+        with torch.cuda.device(device_id):
+            _stream_priorities[device_id] = tuple(torch.cuda.Stream.priority_range())
 
     return _stream_priorities[device_id]
 
 
-def hip_check(call_result):
-    err = call_result[0]
-    result = call_result[1:]
-    if len(result) == 1:
-        result = result[0]
-    if isinstance(err, hip.hipError_t) and err != hip.hipError_t.hipSuccess:
-        raise RuntimeError(str(err))
-    return result
+def copy_bytes(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Copy ``src``'s bytes into ``dst`` (a view of a Userbuffers buffer, the same byte size) through torch, on
+    torch's current stream, so the copy is ordered with the GEMMs and collectives around it. It used to be a
+    hip-python ``hipMemcpyAsync`` with torch's stream handle and pointers: in a second HIP runtime copy (see
+    ``get_stream_priority_range``) those are foreign handles, and the copy could fail or not be ordered on torch's
+    stream. A non-contiguous ``src`` is copied in its logical order."""
+    nbytes = src.numel() * src.element_size()
+    if dst.numel() * dst.element_size() != nbytes:
+        raise ValueError(
+            f"input and ubuf size do not match! ({nbytes} bytes into {dst.numel() * dst.element_size()})"
+        )
+    if not dst.is_contiguous():
+        raise ValueError("the ubuf view must be contiguous")
+    dst.reshape(-1).view(torch.uint8).copy_(src.reshape(-1).view(torch.uint8))
 
 
 def te_to_torch_dtype(dtype: Union[tex.DType, torch.dtype]) -> torch.dtype:
@@ -191,15 +200,7 @@ if is_te_min_version("2.0"):
             return data
 
         def _copy_inp_to_buffer(self, src_data, dst_data):
-            hip_check(
-                hip.hipMemcpyAsync(
-                    dst_data.data_ptr(),
-                    src_data.data_ptr(),
-                    src_data.nbytes,
-                    hip.hipMemcpyKind.hipMemcpyDeviceToDevice,
-                    torch.cuda.current_stream().cuda_stream,
-                )
-            )
+            copy_bytes(dst_data, src_data)
 
         def _get_buffer_without_quantizer(self, local_chunk: bool = False, shape=None):
             out_shape = shape or self.buf_shape
@@ -319,16 +320,7 @@ else:
             self.copy_into_buffer(input, local_chunk=local_chunk)
 
         def copy_into_buffer(self, input, local_chunk: bool = False):
-            buf = self.get_buffer(local_chunk=local_chunk)
-            hip_check(
-                hip.hipMemcpyAsync(
-                    buf.data_ptr(),
-                    input.data_ptr(),
-                    input.nbytes,
-                    hip.hipMemcpyKind.hipMemcpyDeviceToDevice,
-                    torch.cuda.current_stream().cuda_stream,
-                )
-            )
+            copy_bytes(self.get_buffer(local_chunk=local_chunk), input)
 
         def get_buffer(self, local_chunk: bool = False, shape=None):
             out_shape = shape or self.buf_shape

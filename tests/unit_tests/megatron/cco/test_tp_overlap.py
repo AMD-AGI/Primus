@@ -6,7 +6,6 @@
 import functools
 from contextlib import contextmanager
 
-import pytest
 import torch
 import torch.distributed as dist
 import transformer_engine as te
@@ -23,21 +22,14 @@ from torch.testing._internal.common_utils import (
 )
 from transformer_engine.pytorch import LayerNormLinear, Linear, fp8_autocast
 
-# The Primus TE comm-overlap extension imports the ROCm ``hip`` Python module
-# (``primus.backends.transformer_engine.transformer_engine_torch.comm_overlap``).
-# Skip the whole module when ``hip`` isn't importable (non-ROCm or minimally
-# provisioned host) instead of failing at collection time.
-pytest.importorskip("hip", reason="ROCm 'hip' Python module not available")
-
-from primus.backends.transformer_engine import (  # noqa: E402
-    transformer_engine_torch as ptex,
-)
-from primus.backends.transformer_engine.pytorch.module.base import (  # noqa: E402
+from primus.backends.transformer_engine import transformer_engine_torch as ptex
+from primus.backends.transformer_engine.pytorch.module.base import (
     get_workspace,
     initialize_ub,
 )
-from primus.core.utils import logger  # noqa: E402
-from primus.core.utils.module_utils import set_logging_rank  # noqa: E402
+from primus.backends.transformer_engine.transformer_engine_torch import comm_overlap
+from primus.core.utils import logger
+from primus.core.utils.module_utils import set_logging_rank
 
 
 @contextmanager
@@ -120,8 +112,15 @@ def te_linear(
     ub_bulk_wgrad=False,
     ub_bulk_dgrad=False,
     enable_fp8=False,
+    iters=1,
+    poison_ub=False,
     **cfg,
 ):
+    """``iters`` forward/backward passes of one TE linear, each on fresh inputs; returns every pass's output and
+    input gradient, and the weight gradient accumulated over them. ``poison_ub``: every Userbuffers buffer is filled
+    with 0xFF bytes (NaN in bf16) after initialization, so a GEMM that reads a buffer the copy did not fill (a copy
+    missing or not ordered before it) gives NaN or wrong values instead of stale data that may happen to match.
+    """
     torch.manual_seed(seed)
     tp_size = cfg["tp_size"]
     dtype = cfg.get("params_dtype", torch.bfloat16)
@@ -138,6 +137,9 @@ def te_linear(
             use_fp8=enable_fp8,
             dtype=torch.uint8 if enable_fp8 else dtype,
         )
+        if poison_ub:
+            for ub in (te.pytorch.module.base._ub_communicators or {}).values():
+                ub.buf.fill_(0xFF)
 
     if parallel_mode == "column":
         inp_shape = (batch_size * seqlen // tp_size, in_features)
@@ -158,13 +160,15 @@ def te_linear(
             in_features, out_features, ub_overlap_ag=ub_overlap_ag, ub_overlap_rs=ub_overlap_rs, **cfg
         )
 
-    inp = torch.rand(inp_shape, dtype=dtype, device="cuda", requires_grad=True)
-    grad_output = torch.rand(grad_out_shape, dtype=dtype, device="cuda")
+    results = []
+    for _ in range(iters):
+        inp = torch.rand(inp_shape, dtype=dtype, device="cuda", requires_grad=True)
+        grad_output = torch.rand(grad_out_shape, dtype=dtype, device="cuda")
+        out = model(inp)
+        out.backward(grad_output)
+        results += [out.detach(), inp.grad]
 
-    out = model(inp)
-    out.backward(grad_output)
-
-    return (out, inp.grad, model.weight.grad)
+    return (*results, model.weight.grad)
 
 
 @instantiate_parametrized_tests
@@ -243,6 +247,8 @@ class TPOverlapTestCase(MultiProcessTestCase):
             "params_dtype": torch.bfloat16,
         }
 
+        # two passes on fresh inputs: a buffer left over from the first pass (a copy missing or not ordered on the
+        # current stream) shows in the second; the buffers start poisoned, so it shows in the first too
         base_outputs = te_linear(
             seed,
             batch_size,
@@ -251,26 +257,46 @@ class TPOverlapTestCase(MultiProcessTestCase):
             out_features,
             ub_overlap_ag=False,
             ub_overlap_rs=False,
+            iters=2,
             **cfg,
         )
 
-        with custom_te_patch():
-            patch_outputs = te_linear(
-                seed,
-                batch_size,
-                seqlen,
-                in_features,
-                out_features,
-                ub_overlap_ag=ub_overlap_ag,
-                ub_overlap_rs=ub_overlap_rs,
-                ub_overlap_rs_dgrad=ub_overlap_rs_dgrad,
-                ub_bulk_wgrad=ub_bulk_wgrad,
-                ub_bulk_dgrad=ub_bulk_dgrad,
-                **cfg,
-            )
+        copies = []
+        real_copy = comm_overlap.copy_bytes
 
-        for base_out, patch_out in zip(base_outputs, patch_outputs):
-            torch.testing.assert_close(base_out, patch_out, atol=3e-2, rtol=1e-2)
+        def counted_copy(dst, src):
+            copies.append(src.numel() * src.element_size())
+            real_copy(dst, src)
+
+        comm_overlap.copy_bytes = counted_copy
+        try:
+            with custom_te_patch():
+                patch_outputs = te_linear(
+                    seed,
+                    batch_size,
+                    seqlen,
+                    in_features,
+                    out_features,
+                    ub_overlap_ag=ub_overlap_ag,
+                    ub_overlap_rs=ub_overlap_rs,
+                    ub_overlap_rs_dgrad=ub_overlap_rs_dgrad,
+                    ub_bulk_wgrad=ub_bulk_wgrad,
+                    ub_bulk_dgrad=ub_bulk_dgrad,
+                    iters=2,
+                    poison_ub=True,
+                    **cfg,
+                )
+        finally:
+            comm_overlap.copy_bytes = real_copy
+
+        assert copies, "the overlap path made no Userbuffers copy: the test did not exercise it"
+        torch.cuda.synchronize()
+        names = ("out[0]", "dgrad[0]", "out[1]", "dgrad[1]", "wgrad")
+        for name, base_out, patch_out in zip(names, base_outputs, patch_outputs):
+            assert torch.isfinite(patch_out).all(), f"{name}: non-finite values (a poisoned buffer was read)"
+            torch.testing.assert_close(
+                base_out, patch_out, atol=3e-2, rtol=1e-2, msg=lambda m, n=name: f"{n}: {m}"
+            )
 
     @skip_if_lt_x_gpu(2)
     @parametrize("out_features", [1024])
