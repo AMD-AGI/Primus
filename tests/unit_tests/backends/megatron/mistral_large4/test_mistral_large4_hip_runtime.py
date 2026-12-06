@@ -16,7 +16,6 @@ On MI355X: a fresh process maps a second, initialised copy of torch's own runtim
 The setup is checked first and FAILS, never skips, when two runtimes are not mapped with the second listed first (the
 condition of the original failure), so this test cannot pass without having exercised it."""
 
-import ctypes
 import json
 import os
 import shutil
