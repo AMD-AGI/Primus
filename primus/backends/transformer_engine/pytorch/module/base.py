@@ -6,7 +6,7 @@
 ###############################################################################
 
 
-from typing import Optional, Union
+from typing import List, Optional, Union
 
 import torch
 from megatron.core.utils import is_te_min_version
@@ -14,6 +14,10 @@ from transformer_engine.pytorch.module import base
 
 import primus.backends.transformer_engine.transformer_engine_torch as ptex
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
+
+# TE >= 2.7 keys the Userbuffers communicators by (name, UserBufferQuantizationMode) and its
+# get_ub() looks them up that way; older TE keys them by name only.
+_UB_QUANTIZATION_MODE = getattr(base, "UserBufferQuantizationMode", None)
 
 
 def get_cublas_workspace_size_bytes() -> None:
@@ -24,7 +28,8 @@ def get_cublas_workspace_size_bytes() -> None:
 # NOTE(zhenhuang12): call gemm by torch.mm, blas workspace is useless for now
 def get_workspace() -> torch.Tensor:
     """Returns workspace for cublas."""
-    if base._cublas_workspace is None:
+    # TE >= 2.10 allocates its cuBLAS workspace per call and has no module-level one
+    if getattr(base, "_cublas_workspace", None) is None:
         base._cublas_workspace = torch.Tensor()
     return base._cublas_workspace
 
@@ -33,9 +38,11 @@ def initialize_ub(
     shape: list,
     tp_size: int,
     use_fp8: bool = False,
+    quantization_modes: Optional[List] = None,
     dtype: torch.dtype = torch.bfloat16,
-    ub_cfgs: Optional[dict] = None,
+    ub_cfgs: Optional[Union[dict, List[dict]]] = None,
     bootstrap_backend: Union[str, torch.distributed.Backend] = None,
+    with_cublasmp: bool = False,
 ) -> None:
     r"""
         Initialize the Userbuffers communicator for overlapping tensor-parallel communications with
@@ -51,6 +58,10 @@ def initialize_ub(
                   number of GPUs in the tensor-parallel process group
         use_fp8 : bool = False
                   allocate the communication buffer for FP8 GEMM inputs/outputs
+                  (used only when ``quantization_modes`` is not given)
+        quantization_modes : List[UserBufferQuantizationMode] = None
+                  TE >= 2.7: one set of communicators per mode, registered under
+                  ``(name, mode)`` as TE's ``get_ub()`` looks them up
         dtype : torch.dtype = torch.bfloat16
                 non-FP8 data type of the communication buffer when `use_fp8 = False`
         ub_cfgs: dict = None
@@ -83,7 +94,28 @@ def initialize_ub(
                             not available. Setting `NVTE_UB_WITH_MPI=1` when building TE overrides this
                             option and always initializes Userbuffers with direct MPI calls in C++,
                             which also requires `MPI_HOME=/path/to/mpi/root` to be set at compile time.
+        with_cublasmp : bool = False
+                        TE >= 2.12 cuBLASMp backend; not available in this implementation.
     """
+    if with_cublasmp:
+        raise NotImplementedError(
+            "Primus TP comm overlap has no cuBLASMp backend; call initialize_ub with with_cublasmp=False."
+        )
+    if not quantization_modes:
+        if _UB_QUANTIZATION_MODE is None:
+            quantization_modes = [None]  # TE < 2.7: communicators keyed by name
+        else:
+            quantization_modes = [_UB_QUANTIZATION_MODE.FP8 if use_fp8 else _UB_QUANTIZATION_MODE.NONE]
+    elif _UB_QUANTIZATION_MODE is None:
+        raise ValueError("quantization_modes needs Transformer Engine >= 2.7 (UserBufferQuantizationMode).")
+    if isinstance(ub_cfgs, dict) or ub_cfgs is None:
+        ub_cfgs = [ub_cfgs] * len(quantization_modes)
+    elif len(ub_cfgs) != len(quantization_modes):
+        raise ValueError(
+            f"Number of ub_cfgs ({len(ub_cfgs)}) must match number of quantization_modes "
+            f"({len(quantization_modes)})"
+        )
+
     assert base._ub_communicators is None, "UB communicators are already initialized."
     base._ub_communicators = {}
 
@@ -207,6 +239,7 @@ def initialize_ub(
 
     def add_ub(
         name: str,
+        quantization_mode,
         method: str,
         is_reduce_scatter: int,
         num_sm: int = 16,
@@ -245,7 +278,11 @@ def initialize_ub(
                 if atomic_gemm and method == "ring_exchange":
                     assert rs_ag_pairs[name] in layers_atomic_ring_exchange, assert_message
 
-        buffer_dtype = torch.uint8 if (use_fp8 and fp8_buf) else dtype
+        if quantization_mode is None:
+            fp8_ubuf = use_fp8 and fp8_buf
+        else:
+            fp8_ubuf = quantization_mode == _UB_QUANTIZATION_MODE.FP8 and fp8_buf
+        buffer_dtype = torch.uint8 if fp8_ubuf else dtype
         if method == "ring_exchange":
             ub_obj = ptex.CommOverlapP2P(
                 shape,  # Communication buffer shape
@@ -276,29 +313,50 @@ def initialize_ub(
                 set_sm_margin=set_sm_margin,
                 atomic_gemm=atomic_gemm,
             )
-        base._ub_communicators[name] = ub_obj
-
-    if ub_cfgs is not None:
-        for name in dgrad_reduce_scatter_overlap:
-            if name in ub_cfgs and "method" in ub_cfgs[name] and ub_cfgs[name]["method"] != "bulk":
-                wgrad_name = name.replace("dgrad", "wgrad")
-                assert wgrad_name not in ub_cfgs
-                layers_reduce_scatter_overlap.remove(wgrad_name)
-                layers_all_gather_overlap.remove(name)
-                layers_reduce_scatter_overlap.append(name)
-                methods["bulk"].remove(name)
-                new_method = ub_cfgs[name]["method"]
-                methods[new_method].append(name)
+        base._ub_communicators[name if quantization_mode is None else (name, quantization_mode)] = ub_obj
 
     warning_rank_0(f"tp_comm_overlap only support pipeline algo for now! Defaulting to method=pipeline.")
     warning_rank_0(f"tp_comm_overlap not support atomic_gemm! Defaulting to atomic_gemm=False.")
 
-    for name in methods["ring_exchange"] + methods["pipeline"] + methods["bulk"]:
-        ub_cfg = get_default_config(name)
-        if ub_cfgs is not None and name in ub_cfgs:
-            fp8_buf = (name in layers_all_gather_overlap) or (
-                ub_cfgs[name].get("fp8_buf", False) and name in methods["pipeline"]
-            )
-            ub_cfg.update(ub_cfgs[name])
-            ub_cfg["fp8_buf"] = fp8_buf
-        add_ub(name, **ub_cfg)
+    default_layers = (
+        list(layers_all_gather_overlap),
+        list(layers_reduce_scatter_overlap),
+        {method: list(names) for method, names in methods.items()},
+    )
+    for quantization_mode, mode_ub_cfgs in zip(quantization_modes, ub_cfgs):
+        # each mode starts from the defaults (a user config below may move a dgrad GEMM)
+        layers_all_gather_overlap = list(default_layers[0])
+        layers_reduce_scatter_overlap = list(default_layers[1])
+        methods = {method: list(names) for method, names in default_layers[2].items()}
+
+        if mode_ub_cfgs is not None:
+            for name in dgrad_reduce_scatter_overlap:
+                if (
+                    name in mode_ub_cfgs
+                    and "method" in mode_ub_cfgs[name]
+                    and mode_ub_cfgs[name]["method"] != "bulk"
+                ):
+                    wgrad_name = name.replace("dgrad", "wgrad")
+                    assert wgrad_name not in mode_ub_cfgs
+                    layers_reduce_scatter_overlap.remove(wgrad_name)
+                    layers_all_gather_overlap.remove(name)
+                    layers_reduce_scatter_overlap.append(name)
+                    methods["bulk"].remove(name)
+                    new_method = mode_ub_cfgs[name]["method"]
+                    methods[new_method].append(name)
+
+        for name in methods["ring_exchange"] + methods["pipeline"] + methods["bulk"]:
+            ub_cfg = get_default_config(name)
+            if mode_ub_cfgs is not None and name in mode_ub_cfgs:
+                fp8_buf = (name in layers_all_gather_overlap) or (
+                    mode_ub_cfgs[name].get("fp8_buf", False) and name in methods["pipeline"]
+                )
+                ub_cfg.update(mode_ub_cfgs[name])
+                ub_cfg["fp8_buf"] = fp8_buf
+            add_ub(name, quantization_mode, **ub_cfg)
+
+    # TE >= 2.12: get_ub() and the modules' constructors check these
+    if hasattr(base, "_ub_initialized"):
+        base._ub_initialized = True
+    if hasattr(base, "_ub_with_cublasmp"):
+        base._ub_with_cublasmp = False

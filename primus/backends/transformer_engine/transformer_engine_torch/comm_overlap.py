@@ -405,6 +405,10 @@ class CommOverlap(CommOverlapBase):
     def is_p2p_overlap(self) -> bool:
         return False
 
+    def with_cublasmp(self) -> bool:
+        # TE >= 2.12 modules ask every communicator; this one is never cuBLASMp
+        return False
+
     def split_overlap_rs(
         self,
         A: torch.Tensor,
@@ -528,6 +532,9 @@ class CommOverlapP2P(CommOverlapBase):
 
     def is_p2p_overlap(self) -> bool:
         return True
+
+    def with_cublasmp(self) -> bool:
+        return False
 
     def is_fp8_ubuf(self) -> bool:
         return False

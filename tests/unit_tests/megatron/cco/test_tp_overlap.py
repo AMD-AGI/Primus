@@ -52,7 +52,8 @@ def custom_te_patch():
         prev_gemm = te.pytorch.cpp_extensions.gemm
         prev_fp8_gemm = te.pytorch.cpp_extensions.fp8_gemm
     prev_initialize_ub = te.pytorch.module.base.initialize_ub
-    prev_get_workspace = te.pytorch.module.base.get_workspace
+    # TE >= 2.10 has no module-level get_workspace
+    prev_get_workspace = getattr(te.pytorch.module.base, "get_workspace", None)
     try:
         tex.CommOverlap = ptex.CommOverlap
         tex.CommOverlapP2P = ptex.CommOverlapP2P
@@ -128,6 +129,8 @@ def te_linear(
 
     if ub_overlap_ag or ub_overlap_rs:
         te.pytorch.module.base._ub_communicators = None
+        if hasattr(te.pytorch.module.base, "_ub_initialized"):  # TE >= 2.12
+            te.pytorch.module.base._ub_initialized = False
         input_shape = [seqlen * batch_size, in_features]
         te.pytorch.module.base.initialize_ub(
             shape=input_shape,

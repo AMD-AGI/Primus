@@ -5,7 +5,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-
+import inspect
 from typing import Callable, Iterable, Optional, Tuple, Union
 
 import torch
@@ -42,7 +42,56 @@ if is_te_min_version("2.0"):
     except ModuleNotFoundError:
         from transformer_engine.pytorch.quantized_tensor import Quantizer
 
-    def general_gemm(
+    _ORIG_SIGNATURES = {}
+
+    def _named_args(orig_func: Callable, A, B, args: tuple, kwargs: dict) -> dict:
+        """The arguments of a call to TE's ``general_gemm`` by name, whatever TE's signature is
+        (TE >= 2.10 dropped ``workspace`` and added ``alpha`` / ``beta``)."""
+        if not args:
+            return kwargs
+        signature = _ORIG_SIGNATURES.get(orig_func)
+        if signature is None:
+            signature = _ORIG_SIGNATURES[orig_func] = inspect.signature(orig_func)
+        return signature.bind(A, B, *args, **kwargs).arguments
+
+    def general_gemm(A: torch.Tensor, B: torch.Tensor, *args, orig_func: Callable = None, **kwargs):
+        """TE ``general_gemm`` with Primus' comm+GEMM overlap. A call that passes a Userbuffers
+        communicator (``ub`` and ``ub_type``) runs Primus' overlap; every other call goes to TE's
+        own ``general_gemm`` (``orig_func``) with its arguments unchanged."""
+        if orig_func is None:
+            return _general_gemm_ub(A, B, *args, **kwargs)
+        params = _named_args(orig_func, A, B, args, kwargs)
+        ub, ub_type = params.get("ub"), params.get("ub_type")
+        if ub is None or ub_type is None:
+            return orig_func(A, B, *args, **kwargs)
+        accumulate = params.get("accumulate", False)
+        alpha, beta = params.get("alpha", 1.0), params.get("beta")
+        if alpha != 1.0 or (beta is not None and beta != (1.0 if accumulate else 0.0)):
+            raise NotImplementedError(
+                f"TP comm overlap supports only alpha=1 and the default beta, got {alpha=}, {beta=}"
+            )
+        workspace = params.get("workspace")
+        return _general_gemm_ub(
+            A,
+            B,
+            workspace if workspace is not None else _empty_tensor(),
+            out_dtype=params.get("out_dtype"),
+            quantization_params=params.get("quantization_params"),
+            gelu=params.get("gelu", False),
+            gelu_in=params.get("gelu_in"),
+            accumulate=accumulate,
+            layout=params.get("layout", "TN"),
+            out=params.get("out"),
+            bias=params.get("bias"),
+            use_split_accumulator=params.get("use_split_accumulator", False),
+            grad=params.get("grad", False),
+            ub=ub,
+            ub_type=ub_type,
+            extra_output=params.get("extra_output"),
+            bulk_overlap=params.get("bulk_overlap", False),
+        )
+
+    def _general_gemm_ub(
         A: torch.Tensor,
         B: torch.Tensor,
         workspace: torch.Tensor,
