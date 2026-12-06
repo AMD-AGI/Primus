@@ -33,9 +33,9 @@ modules:
       fp8_recipe: mxfp8
       # the dense linears on Primus-Turbo's GEMMs, which quantize
       use_turbo_gemm: true
-      # the MXFP8 expert wgrad fused into the fp32 main_grad is slower than the wgrad plus the
-      # separate add on gfx1250
-      turbo_grouped_gemm_wgrad_accum_fusion: false
+      # the expert wgrads add straight into the fp32 main_grad (the gfx1250 MXFP8 grouped wgrad's
+      # beta = 1 epilogue): cheaper than the bf16 wgrad plus the separate add over the whole buffer
+      turbo_grouped_gemm_wgrad_accum_fusion: true
       # Turbo's grouped GEMMs take the unaligned per-expert token counts as they are. With the
       # default per-expert quantization padding the expert row count changes every micro-batch,
       # which recompiles the fixed-shape compiled expert SwiGLU until it hits torch.compile's
