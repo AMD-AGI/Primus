@@ -31,8 +31,8 @@ indexer's scores and top-k run as two kernels on MI355X (``dsa_indexer_kernel``)
 (bf16, micro-batch 1, 2 or 4, a sequence past ``index_topk`` up to 8192, a multiple of 256); Megatron's
 ``fused_qk_topk_naive`` runs otherwise. With ``dsa_sparse_attention_kernel`` the top-k sparse
 attention, forward and backward, runs as MI355X kernels from the top-k's indices
-(``dsa_sparse_attention_kernel``) inside their limits (8 heads per rank, bf16, batch 1, no attention
-dropout, the same lengths); the eager mask path runs otherwise.
+(``dsa_sparse_attention_kernel``) inside their limits (8, 16 or 32 heads per rank, bf16, micro-batch
+1, 2 or 4, no attention dropout, the same lengths); the eager mask path runs otherwise.
 """
 
 from __future__ import annotations
@@ -407,7 +407,7 @@ class MistralLarge4Attention(MLASelfAttention):
     def _build_keep(self, ctx, topk, source_idx):
         """The ``[b, s, s]`` bool keep mask of ``topk``, stored as the stage's one live mask; with
         ``dsa_sparse_attention_kernel`` and the kernels able to run, the top-k's index form instead (int32
-        ``[1, s, 2048]``, ``dsa_sparse_attention_kernel.index_form``), which ``_sparse_core`` hands to them.
+        ``[b, s, 2048]``, ``dsa_sparse_attention_kernel.index_form``), which ``_sparse_core`` hands to them.
         """
         s = topk.size(1)
         if getattr(self.config, "dsa_sparse_attention_kernel", False) and index_form_wanted(

@@ -54,9 +54,9 @@ def _topk(s, device, seed=0):
     return scores.topk(TOPK, dim=-1).indices[None].to(device)
 
 
-def _qkv(s, device, seed=1):
+def _qkv(s, device, seed=1, b=1, h=H):
     g = torch.Generator(device="cpu").manual_seed(seed)
-    return [torch.randn(s, 1, H, D, generator=g).to(device=device, dtype=torch.bfloat16) for _ in range(3)]
+    return [torch.randn(s, b, h, D, generator=g).to(device=device, dtype=torch.bfloat16) for _ in range(3)]
 
 
 def _causal(s, device):
@@ -87,14 +87,34 @@ def test_the_limits(monkeypatch):
     assert not k2.in_regime(q, k, v, idx, SCALE, dropout_p=0.1)  # attention dropout
     assert not k2.in_regime(q, k, v, idx, SCALE * 1.1)  # another scale
     assert not k2.in_regime(q, k, v, idx.long(), SCALE)  # the index form is int32
-    q16 = torch.randn(s, 1, 16, D, dtype=torch.bfloat16)
-    assert not k2.in_regime(q16, q16, q16, idx, SCALE)  # 16 heads per rank (TP 4)
+    for h in (16, 32):  # 16 and 32 heads per rank (TP 4 and 2): in, as 8-head groups
+        qh = torch.randn(s, 1, h, D, dtype=torch.bfloat16)
+        assert k2.in_regime(qh, qh, qh, idx, SCALE), h
+    for h in (12, 24, 64):  # not 8, 16 or 32
+        qh = torch.randn(s, 1, h, D, dtype=torch.bfloat16)
+        assert not k2.in_regime(qh, qh, qh, idx, SCALE), h
+    q16, q8 = torch.randn(s, 1, 16, D, dtype=torch.bfloat16), torch.randn(s, 1, 8, D, dtype=torch.bfloat16)
+    assert not k2.in_regime(q16, q8, q16, idx, SCALE)  # key heads other than the query's
+    assert not k2.in_regime(q16, q16, q8, idx, SCALE)  # value heads other than the query's
+    for b in (2, 4):  # micro-batch 2 and 4: in, one call per element
+        qb, kb, vb = _qkv(s, "cpu", b=b)
+        idxb = k2.index_form(torch.cat([_topk(s, "cpu", seed=i) for i in range(b)]), s)
+        assert k2.in_regime(qb, kb, vb, idxb, SCALE), b
+        assert not k2.in_regime(qb, kb, vb, idx, SCALE)  # the index form of another micro-batch
+    qb, kb, vb = _qkv(s, "cpu", b=3)
+    assert not k2.in_regime(qb, kb, vb, torch.zeros(3, s, TOPK, dtype=torch.int32), SCALE)  # micro-batch 3
     assert not k2.in_regime(q.float(), k, v, idx, SCALE)  # dtype
     for n in (2048, 2300, 8448):  # dense, not a multiple of 256, past 8192
         qn, kn, vn = _qkv(n, "cpu")
         assert not k2.in_regime(qn, kn, vn, torch.zeros(1, n, TOPK, dtype=torch.int32), SCALE), n
     t = _topk(s, "cpu")
     assert k2.index_form_wanted(t, s, 8, SCALE, 0.0, True)
+    for h in (16, 32):
+        assert k2.index_form_wanted(t, s, h, SCALE, 0.0, True), h
+    for b in (2, 4):
+        assert k2.index_form_wanted(t.expand(b, -1, -1), s, 16, SCALE, 0.0, True), b
+    assert not k2.index_form_wanted(t.expand(3, -1, -1), s, 8, SCALE, 0.0, True)  # micro-batch 3
+    assert not k2.index_form_wanted(t, s, 12, SCALE, 0.0, True)  # 12 heads per rank
     assert not k2.index_form_wanted(t[..., :64], s, 8, SCALE, 0.0, True)  # top-k
     # 64 heads per rank (TP 1): the cached mask, never rebuilt per call
     assert not k2.index_form_wanted(t, s, 64, SCALE, 0.0, True)
@@ -195,6 +215,223 @@ def test_the_shipped_files_match_their_checksums():
         assert hashlib.sha256((KDIR / name).read_bytes()).hexdigest() == digest, name
 
 
+# ---- CPU: micro-batch 2 and 4, 16 and 32 heads per rank (one 8-head batch-1 call per slice) ------------------------
+
+SLICE_SHAPES = [(8, 2), (16, 1), (16, 2), (32, 1), (8, 4)]  # (heads per rank, micro-batch); 32 x 2 on the GPU
+
+
+def _lse(q, k, keep):
+    """Each row's log-sum-exp of its kept scores, ``[b, h, s]`` fp32."""
+    sc = torch.einsum("sbhd,tbhd->bhst", q.float(), k.float()) * SCALE
+    return sc.masked_fill(~keep[:, None], float("-inf")).logsumexp(-1)
+
+
+class _FakeArm:
+    """A stand-in for the kernels' 8-head batch-1 arm (``kernel.build(s, 1, 8, device)``): the wrapper's guards
+    (contiguous ``[s, 1, 8, 128]`` bf16 q, k, v and ``[s, 1, 1024]`` output gradient, ``[1, s, 2048]`` int32 index
+    form), its ``fwd``/``bwd`` split with kept state, and ``f(q, k, v, idx) -> (o, lse)`` differentiable; the math is
+    the eager attention in fp32 on the slice it is given, so a result depends only on that slice."""
+
+    def __init__(self, s, fail_at=None, error=None):
+        self.s, self.fwds, self.bwds, self.calls = s, [], 0, 0
+        self.fail_at, self.error = fail_at, error
+
+    def _guard(self, t, shape, dtype=torch.bfloat16):
+        assert tuple(t.shape) == shape and t.dtype == dtype and t.is_contiguous(), (
+            tuple(t.shape),
+            t.stride(),
+        )
+
+    def fwd(self, q, k, v, idx):
+        s = self.s
+        for t in (q, k, v):
+            self._guard(t, (s, 1, H, D))
+        self._guard(idx, (1, s, TOPK), torch.int32)
+        if self.fail_at is not None and len(self.fwds) == self.fail_at:
+            raise self.error
+        self.fwds.append((q.data_ptr(), idx.data_ptr()))
+        mask = topk_keep_mask(idx, s, _causal(s, q.device))
+        with torch.no_grad():
+            o = sparse_topk_attention(q.float(), k.float(), v.float(), mask, SCALE).to(torch.bfloat16)
+            lse = _lse(q, k, mask)
+        return o, lse, mask, lse.clone()
+
+    def bwd(self, g, q, k, v, o, mask, nl2):
+        s = self.s
+        self._guard(g, (s, 1, H * D))
+        self._guard(o, (s, 1, H * D))
+        for t in (q, k, v):
+            self._guard(t, (s, 1, H, D))
+        self.bwds += 1
+        with torch.enable_grad():
+            qf, kf, vf = (t.detach().float().requires_grad_() for t in (q, k, v))
+            sparse_topk_attention(qf, kf, vf, mask, SCALE).backward(g.float())
+        return tuple(t.grad.to(torch.bfloat16) for t in (qf, kf, vf))
+
+    def __call__(self, q, k, v, idx):
+        self.calls += 1
+        return _FakeFn.apply(self, q, k, v, idx)
+
+
+class _FakeFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, arm, q, k, v, idx):
+        o, lse, mask, nl2 = arm.fwd(q, k, v, idx)
+        ctx.arm = arm
+        ctx.save_for_backward(q, k, v, o, mask, nl2)
+        ctx.mark_non_differentiable(lse)
+        return o, lse
+
+    @staticmethod
+    def backward(ctx, g, _g_lse):
+        return (None, *ctx.arm.bwd(g.contiguous(), *ctx.saved_tensors), None)
+
+
+def _slices(h, b):
+    return [(i, g) for i in range(b) for g in range(h // H)]
+
+
+def _sl(x, i, g, w):
+    return x[:, i : i + 1, g * w : (g + 1) * w]
+
+
+def _run_on(monkeypatch, arm):
+    monkeypatch.setattr(k2, "_available", lambda x: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(k2, "_arm", lambda n, d: arm)
+
+
+def _batch_inputs(s, h, b, seed=3):
+    q, k, v = _qkv(s, "cpu", seed=seed, b=b, h=h)
+    topk = torch.cat([_topk(s, "cpu", seed=seed + 1 + i) for i in range(b)])
+    g = torch.randn(s, b, h * D, generator=torch.Generator().manual_seed(seed)).to(torch.bfloat16)
+    return q, k, v, topk, g
+
+
+def test_the_index_form_of_a_micro_batch_is_its_elements_index_forms():
+    s = 2304
+    topk = torch.cat([_topk(s, "cpu", seed=i) for i in range(4)])
+    idx = k2.index_form(topk, s)
+    assert idx.shape == (4, s, TOPK) and idx.dtype == torch.int32 and idx.is_contiguous()
+    assert torch.equal(idx, torch.cat([k2.index_form(topk[i : i + 1], s) for i in range(4)]))
+
+
+@pytest.mark.parametrize("h,b", SLICE_SHAPES)
+def test_a_micro_batch_or_more_heads_is_its_slices_8_head_batch_1_calls(monkeypatch, h, b):
+    s = 2304
+    arm = _FakeArm(s)
+    _run_on(monkeypatch, arm)
+    q, k, v, topk, g = _batch_inputs(s, h, b)
+    idx = k2.index_form(topk, s)
+    got = _fwd_bwd(lambda a, bb, c: k2.dsa_sparse_attention(a, bb, c, idx, SCALE), q, k, v, g)
+    n = len(_slices(h, b))
+    assert len(arm.fwds) == n and arm.bwds == n and arm.calls == 0  # one forward and backward per slice
+    assert len({p for _, p in arm.fwds}) == b  # each element's index rows, shared by its head groups
+    assert tuple(got[0].shape) == (s, b, h * D) and got[0].dtype == torch.bfloat16
+    with torch.no_grad():
+        o_ng, lse = k2._Slices.apply(arm, q, k, v, idx)
+    assert torch.equal(o_ng, got[0])  # a no-grad forward gives the same output
+    for i, gi in _slices(h, b):
+        qi, ki, vi = (_sl(t, i, gi, H).contiguous() for t in (q, k, v))
+        want = _fwd_bwd(
+            lambda a, bb, c: arm(a, bb, c, idx[i : i + 1])[0], qi, ki, vi, _sl(g, i, gi, H * D).contiguous()
+        )
+        for name, x, w, width in zip(("o", "dq", "dk", "dv"), got, want, (H * D, H, H, H)):
+            assert torch.equal(_sl(x, i, gi, width), w), (name, i, gi)  # bitwise the batch-1 8-head call's
+        with torch.no_grad():
+            _, lse_i = arm(qi, ki, vi, idx[i : i + 1])
+        assert torch.equal(lse[i : i + 1, gi * H : (gi + 1) * H], lse_i)
+    # the whole call against the eager path on the whole tensors (fp32 reference: the slices are the same math)
+    keep = topk_keep_mask(topk, s, _causal(s, "cpu"))
+    ref = _fwd_bwd(
+        lambda a, bb, c: sparse_topk_attention(a.float(), bb.float(), c.float(), keep, SCALE), q, k, v, g
+    )
+    for name, x, r in zip(("o", "dq", "dk", "dv"), got, ref):
+        assert _err(x, r) <= 1e-2, name  # bf16 rounding of the slices' fp32 results
+
+
+def test_8_heads_at_micro_batch_1_is_one_call_on_the_inputs(monkeypatch):
+    s = 2304
+    arm = _FakeArm(s)
+    _run_on(monkeypatch, arm)
+    q, k, v = _qkv(s, "cpu")
+    idx = k2.index_form(_topk(s, "cpu"), s)
+    o = k2.dsa_sparse_attention(q, k, v, idx, SCALE)
+    assert arm.calls == 1 and len(arm.fwds) == 1 and arm.fwds[0] == (q.data_ptr(), idx.data_ptr())  # no copy
+    assert torch.equal(o, arm(q, k, v, idx)[0].reshape(s, 1, -1))
+
+
+def test_a_strided_value_at_16_heads(monkeypatch):
+    """The value as a view into a wider tensor (as a split of a key-value projection): the slices are copied, and
+    the gradient reaches only the view's half of the parent."""
+    s, h, b = 2304, 16, 2
+    arm = _FakeArm(s)
+    _run_on(monkeypatch, arm)
+    q, k, _, topk, g = _batch_inputs(s, h, b)
+    idx = k2.index_form(topk, s)
+    parent = torch.randn(s, b, h, 2 * D).to(torch.bfloat16).requires_grad_()
+    value = parent[..., D:]
+    assert not value.is_contiguous()
+    o = k2.dsa_sparse_attention(q, k, value, idx, SCALE)
+    o.backward(g)
+    assert torch.equal(parent.grad[..., :D], torch.zeros_like(parent.grad[..., :D]))
+    for i, gi in _slices(h, b):
+        vi = _sl(value.detach(), i, gi, H).contiguous().requires_grad_()
+        oi = arm(_sl(q, i, gi, H).contiguous(), _sl(k, i, gi, H).contiguous(), vi, idx[i : i + 1])[0]
+        oi.backward(_sl(g, i, gi, H * D).contiguous())
+        assert torch.equal(_sl(o.detach(), i, gi, H * D), oi.detach())
+        assert torch.equal(_sl(parent.grad, i, gi, H)[..., D:], vi.grad)
+
+
+@pytest.mark.parametrize(
+    "error,turned_off",
+    [
+        (ValueError("refused"), False),
+        (torch.cuda.OutOfMemoryError("oom"), False),
+        (RuntimeError("launch"), True),
+    ],
+)
+def test_a_failure_on_a_later_slice_falls_back_for_the_call(monkeypatch, error, turned_off):
+    """As at micro-batch 1: a refused call or a per-call out-of-memory error falls back for that call only; a launch
+    failure turns the device off."""
+    s, h, b = 2304, 16, 2
+    arm = _FakeArm(s, fail_at=3, error=error)  # the last of the four slices
+    _run_on(monkeypatch, arm)
+    q, k, v, topk, _ = _batch_inputs(s, h, b)
+    idx = k2.index_form(topk, s)
+    assert k2.dsa_sparse_attention(q, k, v, idx, SCALE) is None
+    assert k2._FAILED == ({0} if turned_off else set())
+    if not turned_off:
+        arm.fail_at = None
+        assert k2.dsa_sparse_attention(q, k, v, idx, SCALE) is not None  # the next call runs the kernels
+
+
+def test_the_attention_keeps_the_index_form_at_micro_batch_2_and_16_heads(monkeypatch):
+    monkeypatch.setattr(k2, "_available", lambda x: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    s = 2304
+    topk = torch.cat([_topk(s, "cpu", seed=i) for i in range(2)])
+    layer = types.SimpleNamespace(
+        config=types.SimpleNamespace(dsa_sparse_attention_kernel=True, attention_dropout=0.0, bf16=True),
+        _cached=attention.MistralLarge4Attention._cached,
+        training=True,
+        num_attention_heads_per_partition=16,
+        softmax_scale=SCALE,
+    )
+    keep = attention.MistralLarge4Attention._build_keep(layer, {"keep": {}}, topk, 0)
+    assert keep.dtype == torch.int32 and tuple(keep.shape) == (2, s, TOPK)
+    # declined by the kernels: the eager path on the mask rebuilt from the index form, as from the top-k
+    q, k, v = _qkv(s, "cpu", b=2, h=16)
+    monkeypatch.setattr(attention, "dsa_sparse_attention", lambda *a: None)
+    got = attention.MistralLarge4Attention._sparse_core(_module(), q, k, v, keep, softmax_scale=SCALE)
+    eager = attention.MistralLarge4Attention._sparse_core(
+        _module(), q, k, v, topk_keep_mask(topk, s, _causal(s, "cpu")), softmax_scale=SCALE
+    )
+    assert torch.equal(got, eager)
+
+
 # ---- MI355X -------------------------------------------------------------------------------------------------------
 
 
@@ -287,3 +524,72 @@ def test_a_failed_backward_launch_turns_the_device_off(monkeypatch):
     assert k2._arm(2304, torch.device("cpu")) is f
     f.on_failure()
     assert k2._FAILED == {0}
+
+
+@requires_gfx950
+@pytest.mark.parametrize("h,b", [(8, 2), (16, 1), (16, 2), (32, 1), (32, 2), (16, 4)])
+def test_a_micro_batch_or_more_heads_is_bitwise_its_slices_kernel_calls(h, b):
+    """The slice loop on the kernels at s=4096: o, lse, dq, dk and dv of every slice bitwise those of the 8-head
+    batch-1 call on it, and the whole call within the accepted error rule against an fp32 reference."""
+    s = 4096
+    q, k, v = _qkv(s, "cuda", seed=10 * h + b, b=b, h=h)
+    topk = torch.cat([_topk(s, "cuda", seed=10 * h + b + 1 + i) for i in range(b)])
+    idx = k2.index_form(topk, s)
+    g = torch.randn(s, b, h * D, device="cuda").to(torch.bfloat16)
+    got = _fwd_bwd(lambda a, bb, c: k2.dsa_sparse_attention(a, bb, c, idx, SCALE), q, k, v, g)
+    assert got[0] is not None and not k2._FAILED
+    f = k2._arm(s, q.device)
+    with torch.no_grad():
+        o_ng, lse = k2._Slices.apply(f, q, k, v, idx)
+    assert torch.equal(o_ng, got[0])
+    for i, gi in _slices(h, b):
+        qi, ki, vi = (_sl(t, i, gi, H).contiguous() for t in (q, k, v))
+        want = _fwd_bwd(
+            lambda a, bb, c: f(a, bb, c, idx[i : i + 1])[0], qi, ki, vi, _sl(g, i, gi, H * D).contiguous()
+        )
+        for name, x, w, width in zip(("o", "dq", "dk", "dv"), got, want, (H * D, H, H, H)):
+            assert torch.equal(_sl(x, i, gi, width), w.reshape(_sl(x, i, gi, width).shape)), (name, i, gi)
+        with torch.no_grad():
+            _, lse_i = f(qi, ki, vi, idx[i : i + 1])
+        assert torch.equal(lse[i : i + 1, gi * H : (gi + 1) * H], lse_i)
+    keep = topk_keep_mask(topk, s, _causal(s, "cuda"))
+    ref = _fwd_bwd(
+        lambda a, bb, c: sparse_topk_attention(a.float(), bb.float(), c.float(), keep, SCALE), q, k, v, g
+    )
+    eager = _fwd_bwd(lambda a, bb, c: sparse_topk_attention(a, bb, c, keep, SCALE), q, k, v, g)
+    for name, x, e, r in zip(("o", "dq", "dk", "dv"), got, eager, ref):
+        assert _err(x, r.float()) <= 2.0 * _err(e, r.float()) + 1e-3, name
+
+
+@requires_gfx950
+@pytest.mark.parametrize("h,b", [(16, 2), (32, 2)])
+def test_the_slice_loop_holds_one_slices_copies_at_a_time(h, b):
+    """Peak memory of one forward and backward over what it returns (o, dq, dk, dv): one slice's copies and results
+    (the backward's: g, q, k, v, o in, dq, dk, dv out, 8 x [s, 1, 8, 128] bf16), every slice's kept state (mask
+    [1, s, s/32] int32 and nl2 [1, 8, s] fp32) and the whole call's lse, plus 16 MiB for the allocator's rounding and
+    the kernels' scratch."""
+    s = 4096
+    q, k, v = (t.requires_grad_() for t in _qkv(s, "cuda", seed=5, b=b, h=h))
+    idx = k2.index_form(torch.cat([_topk(s, "cuda", seed=6 + i) for i in range(b)]), s)
+    g = torch.randn(s, b, h * D, device="cuda").to(torch.bfloat16)
+
+    def unit():
+        o = k2.dsa_sparse_attention(q, k, v, idx, SCALE)
+        o.backward(g)
+        out = (o.detach(), q.grad, k.grad, v.grad)
+        q.grad = k.grad = v.grad = None
+        return out
+
+    unit()  # builds the arm
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    out = unit()
+    torch.cuda.synchronize()
+    extra = torch.cuda.max_memory_allocated() - before - sum(t.numel() * t.element_size() for t in out)
+    n = len(_slices(h, b))
+    one_slice = 8 * s * H * D * 2
+    kept = n * (s * (s // 32) * 4 + H * s * 4)
+    lse = b * h * s * 4
+    assert extra <= one_slice + kept + lse + 16 * 2**20, (extra / 2**20, n)

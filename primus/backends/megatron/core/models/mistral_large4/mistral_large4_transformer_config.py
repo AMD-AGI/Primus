@@ -84,9 +84,9 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
     dsa_indexer_kernel: bool = False
 
     # the top-k sparse attention, forward and backward, through the MI355X kernels
-    # (transformer/mistral_large4/dsa_sparse_attention_kernel): 8 heads per rank (TP 8), bf16, batch 1,
-    # no attention dropout, a sequence past index_topk up to 8192 and a multiple of 256, on gfx950;
-    # the eager mask path otherwise, and when False
+    # (transformer/mistral_large4/dsa_sparse_attention_kernel): 8, 16 or 32 heads per rank (TP 8, 4 or 2),
+    # bf16, micro-batch 1, 2 or 4, no attention dropout, a sequence past index_topk up to 8192 and a
+    # multiple of 256, on gfx950; the eager mask path otherwise, and when False
     dsa_sparse_attention_kernel: bool = False
 
     # final logits: cap * tanh(logits / cap)

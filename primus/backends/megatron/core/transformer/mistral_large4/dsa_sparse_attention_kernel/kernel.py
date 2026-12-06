@@ -6,6 +6,8 @@
 """The top-k sparse attention kernels' wrapper: ``build(s, b, H, device) -> f``; ``f(q, k, v, idx) -> (o, lse)``,
 differentiable in q, k and v.
 
+``f.fwd`` and ``f.bwd`` are the same forward and backward outside autograd, the forward returning its kept state.
+
 ``build`` loads the four code objects (``k2v0_abi.py`` names them and their argument layouts) through the HIP runtime
 torch is bound to (``hip_runtime``: with a second runtime copy mapped, e.g. hip-python's on the TP-overlap path, the
 one torch uses, not the first one mapped). ``f``'s forward checks its inputs' metadata (shape, dtype, device,
@@ -186,6 +188,20 @@ def build(s, b, H, device):
 
     def f(q, k, v, idx):
         return _K2V0.apply(q, k, v, idx)
+
+    def bwd(g, q, k, v, o, mask, nl2):
+        try:
+            return _backward(g, q, k, v, o, mask, nl2)
+        except RuntimeError:  # as _K2V0's backward: the caller turns the device off, then it is raised
+            getattr(f, "on_failure", lambda: None)()
+            raise
+
+    # one call's forward and backward outside autograd, for a caller's own differentiable function (the
+    # micro-batch and head-group loop in __init__.py): f.fwd(q, k, v, idx) -> (o, lse, mask, nl2), the last two
+    # the call's kept state; f.bwd(g, q, k, v, o, mask, nl2) -> (dq, dk, dv). Same guards, allocations and
+    # launches as f's.
+    f.fwd = _forward
+    f.bwd = bwd
 
     f._k2v0_keep = keep  # the loaded images and modules live as long as f
     return f
