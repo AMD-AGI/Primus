@@ -105,6 +105,10 @@ The previous token-dropping recipes (8-way expert parallelism, dense dispatch, a
 
 **Environment set by the recipes.** The dropless recipes set `XLA_GPU_AUTOTUNE_LEVEL: "1"` (the level they were tuned and measured at) and their own `XLA_FLAGS_APPEND` in their `env:` block; these take precedence over values exported in the shell or passed with `primus-cli --env`, so change them in the recipe. The flags lower the collective combine thresholds (256 MiB on MI300X/MI325X, 1 GiB with pipelined collectives on MI355X) so FSDP collectives overlap with compute, and set `--xla_gpu_first_collective_call_terminate_timeout_seconds=900`: the first collective of a run can start more than 40 s late on one GPU, and XLA's default 40 s limit for it would abort the run.
 
+### Unscanned decoder layers (`scan_layers: false`)
+
+MaxText initializes the scanned decoder stack from one RNG stream forked per layer, and unscanned layers from the parent RNG in turn, so `scan_layers: false` used to start training from different weights. Primus patches the unscanned initialization to fork the stream as the scanned path does: layer *i* starts from the weights of slice *i* of the scanned stack, so the two settings train the same model and differ only in how the step is compiled. The MI355X Mixtral 8x7B `bf16` recipe now unrolls its 32 layers this way: 12,307 tokens/s/device instead of 11,326 on 8x MI355X, with 8 GB less peak memory and the same loss curve.
+
 > **Note:** Some models, such as Llama 3, require an external license agreement through a third party (for example, Meta). The only models supported in this workflow are those listed above.
 
 ---
