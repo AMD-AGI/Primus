@@ -1536,6 +1536,24 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
             qkv = (query, key, value)
             if qkv_format == "sbhd":
                 qkv = tuple(t.permute(1, 0, 2, 3) for t in qkv)
+            if _GPTOSS_FP8_ATTN and (window_size[0] >= 0 and _GPTOSS_FP8_ATTN_SWA or window_size[0] < 0 and _GPTOSS_FP8_ATTN_FULL):
+                # FP8 (e4m3, per-tensor scales: current K / V, delayed per-layer Q / dO / dS) GPT-OSS attention
+                from primus_turbo.triton.attention.gptoss_sink_attn_fp8 import (
+                    Fp8AttnState,
+                    gptoss_sink_attn_fp8,
+                    supported as fp8_supported,
+                )
+                if fp8_supported(*qkv, causal, window_size) is None:
+                    if getattr(self, "_fp8_attn_state", None) is None:
+                        # this layer's delayed Q / dO / dS scales
+                        self._fp8_attn_state = Fp8AttnState()
+                    sb = qkv_format == "sbhd"
+                    o = gptoss_sink_attn_fp8(
+                        *qkv, sink_tensor, self.softmax_scale, window_size, out_sbhd=sb, state=self._fp8_attn_state
+                    )
+                    if sb:
+                        o = o.permute(1, 0, 2, 3)
+                    return o.reshape(o.shape[0], o.shape[1], -1)
             if _GPTOSS_FLY_ATTN:
                 # full-causal layers on the FlyDSL gfx1250 generated-schedule kernels (sliding-window layers: below)
                 from primus_turbo.flydsl.attention.gfx1250_oss.interface import (
@@ -1637,6 +1655,12 @@ _EXPERTS_BF16 = os.getenv("PRIMUS_TURBO_EXPERTS_BF16", "0") == "1"
 _GPTOSS_SINK_ATTN = os.getenv("PRIMUS_GPTOSS_SINK_ATTN", "0") == "1"
 # full-causal GPT-OSS layers on primus_turbo/flydsl/attention/gfx1250_oss (needs PRIMUS_GPTOSS_SINK_ATTN=1 too)
 _GPTOSS_FLY_ATTN = os.getenv("PRIMUS_GPTOSS_FLY_ATTN", "0") == "1"
+# FP8 GPT-OSS attention (primus_turbo/triton/attention/gptoss_sink_attn_fp8.py): 1 / all = every layer,
+# full = full-causal layers only, swa = sliding-window layers only (needs PRIMUS_GPTOSS_SINK_ATTN=1 too)
+_GPTOSS_FP8_ATTN_MODE = os.getenv("PRIMUS_GPTOSS_FP8_ATTN", "0")
+_GPTOSS_FP8_ATTN = _GPTOSS_FP8_ATTN_MODE not in ("", "0")
+_GPTOSS_FP8_ATTN_FULL = _GPTOSS_FP8_ATTN_MODE in ("1", "all", "full")
+_GPTOSS_FP8_ATTN_SWA = _GPTOSS_FP8_ATTN_MODE in ("1", "all", "swa")
 
 
 class PrimusTurboLinear(TELinear):
