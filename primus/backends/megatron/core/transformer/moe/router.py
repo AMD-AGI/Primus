@@ -150,12 +150,18 @@ class PrimusTopKRouter(TopKRouter):
 
         # slot[t, k] = deterministic destination expert for token t's k-th slot.
         # topk consecutive experts per token -> distinct while topk <= num_experts.
-        slot = (
-            torch.arange(num_tokens * topk, device=device).view(num_tokens, topk) % num_experts
-        )  # [num_tokens, topk], int64
-
-        new_routing_map = torch.zeros_like(routing_map)
-        new_routing_map.scatter_(1, slot, torch.ones_like(slot, dtype=routing_map.dtype))
+        # slot and the routing map depend only on the shapes: built once and cached (read-only downstream). Building
+        # them per layer cost two bool fills of [tokens, experts] / [tokens, topk] (~0.1 ms each on gfx1250).
+        key = (num_tokens, topk, num_experts, device, routing_map.dtype)
+        cached = _EVEN_ROUTING_CACHE.get(key)
+        if cached is None:
+            slot = (
+                torch.arange(num_tokens * topk, device=device).view(num_tokens, topk) % num_experts
+            )  # [num_tokens, topk], int64
+            new_routing_map = torch.zeros_like(routing_map)
+            new_routing_map.scatter_(1, slot, torch.ones_like(slot, dtype=routing_map.dtype))
+            cached = _EVEN_ROUTING_CACHE[key] = (slot, new_routing_map)
+        slot, new_routing_map = cached
 
         # Carry the real per-token top-k probability magnitudes to the new slots.
         # scores is non-zero only on the real top-k, so topk() extracts exactly them.
@@ -164,6 +170,9 @@ class PrimusTopKRouter(TopKRouter):
         new_scores.scatter_(1, slot, topk_vals.to(scores.dtype))
 
         return new_scores, new_routing_map
+
+
+_EVEN_ROUTING_CACHE = {}
 
 
 def primus_topk_router_for(router):

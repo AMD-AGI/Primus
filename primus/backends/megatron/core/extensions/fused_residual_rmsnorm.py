@@ -82,6 +82,12 @@ def _r3_enabled() -> bool:
     return v in ("1", "true", "yes", "on")
 
 
+def _g90_enabled() -> bool:
+    """PRIMUS_FUSED_RESIDUAL_NORM_G90=1 (osslast): residual RMSNorm on the g90 kernels instead of Turbo's."""
+    v = os.environ.get("PRIMUS_FUSED_RESIDUAL_NORM_G90", "0").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
 def _mxfp4_qkv_enabled() -> bool:
     v = os.environ.get("PRIMUS_FUSED_RMSNORM_MXFP4_QKV", "0").strip().lower()
     return v in ("1", "true", "yes", "on")
@@ -94,6 +100,13 @@ def _run_rmsnorm_residual(x, residual, gamma, eps, skip_y_store=True):
     ``x_prequant``. Final LN feeds the vocab GEMM, which still quantizes
     BF16 ``y`` — that call site passes ``False``.
     """
+    if _g90_enabled() and not _r3_enabled():
+        from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_residual_g90 import (
+            rmsnorm_residual_g90,
+        )
+
+        y, xpr = rmsnorm_residual_g90(x, residual, gamma, eps)
+        return y, xpr, None
     if _r3_enabled():
         from primus_turbo.pytorch.ops.normalization import rmsnorm_residual_mxfp4
 
@@ -210,11 +223,18 @@ def install() -> bool:
         return False
 
     try:
-        from primus_turbo.pytorch.ops.normalization import (  # noqa: F401
-            rmsnorm_residual as triton_rmsnorm_residual,
-        )
+        if _g90_enabled() and not _r3_enabled():
+            from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_residual_g90 import (  # noqa: F401
+                rmsnorm_residual_g90,
+            )
+
+            _log("residual RMSNorm on the g90 kernels (PRIMUS_FUSED_RESIDUAL_NORM_G90)")
+        else:
+            from primus_turbo.pytorch.ops.normalization import (  # noqa: F401
+                rmsnorm_residual as triton_rmsnorm_residual,
+            )
     except ImportError as exc:
-        _log(f"could not import primus_turbo rmsnorm_residual: {exc}; abort install")
+        _log(f"could not import residual rmsnorm op: {exc}; abort install")
         return False
 
     try:

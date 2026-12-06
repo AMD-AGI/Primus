@@ -519,6 +519,69 @@ def _build_fp8blk_metadata(tensor_lists, fp8blk_by_param_ptr, writeback_by_param
     )
 
 
+def _faststep_enabled() -> bool:
+    """PRIMUS_FUSED_ADAM_FASTSTEP=1 (ossother): cut the per-step host work of the fused Adam path, which leaves the
+    GPU idle for ~10 ms per step (GPT-OSS 20B, ~400 tensors): the decoupled-grad views are attached once and re-set
+    from a cache, and after one ordinary TE FusedAdam.step (which records its multi_tensor_adam calls) later steps
+    replay the recorded tensor lists straight into the Primus Adam kernel with cached metadata (no TE Python
+    grouping loop, no per-step metadata key). Falls back to the ordinary step if any param's grad presence changes."""
+    return os.environ.get("PRIMUS_FUSED_ADAM_FASTSTEP", "0") == "1"
+
+
+def _count_decoupled_grads(adam) -> int:
+    return sum(
+        1 for group in adam.param_groups for p in group["params"] if getattr(p, "decoupled_grad", None) is not None
+    )
+
+
+def _make_fast_rec(adam, calls):
+    """Replay record of one ordinary FusedAdam.step: (group index, chunk, tensor lists, mode, bias_correction) per
+    multi_tensor_adam call. None (keep the ordinary step) if the step did anything the replay does not repeat."""
+    groups = adam.param_groups
+    ndt = getattr(adam, "name_to_dtype_map", {})
+    if (
+        not calls
+        or not all("step" in g for g in groups)
+        or ndt.get("master_param", torch.float32) != torch.float32
+        or (ndt.get("exp_avg", torch.float32) != torch.float32 and not getattr(adam, "fuse_unscale", False))
+        or (ndt.get("exp_avg_sq", torch.float32) != torch.float32 and not getattr(adam, "fuse_unscale", False))
+    ):
+        return None
+    ptr2g = {p.data_ptr(): gi for gi, g in enumerate(groups) for p in g["params"]}
+    out, n = [], 0
+    for chunk, lists, mode, bc in calls:
+        gi = ptr2g.get(lists[1][0].data_ptr()) if lists and lists[1] else None
+        meta = adam._primus_fast_meta_pending.get(id(lists))
+        if gi is None or meta is None or len(lists) != 4:
+            return None
+        out.append((gi, chunk, lists, mode, bc))
+        n += len(lists[0])
+    if n != _count_decoupled_grads(adam):
+        return None
+    adam._primus_fast_meta = dict(adam._primus_fast_meta_pending)
+    log_rank_0(f"[Patch:{_PATCH_KEY}] PRIMUS_FUSED_ADAM_FASTSTEP: replaying {len(out)} Adam launch(es), {n} tensors")
+    return {"calls": out, "n_grads": n}
+
+
+def _fast_replay(adam, rec) -> None:
+    """TE FusedAdam.step (non-capturable, FP32 master, fused unscale) reduced to its effects: bump every group's step,
+    then one Primus Adam launch per recorded call with that group's current hyper-parameters."""
+    groups = adam.param_groups
+    for group in groups:
+        group["step"] += 1
+    adam._primus_in_fast = True
+    try:
+        for gi, chunk, lists, mode, bc in rec["calls"]:
+            g = groups[gi]
+            beta1, beta2 = g["betas"]
+            adam.multi_tensor_adam(
+                chunk, adam._dummy_overflow_buf, lists, g["lr"], beta1, beta2, g["eps"], g["step"], mode, bc,
+                g["weight_decay"],
+            )
+    finally:
+        adam._primus_in_fast = False
+
+
 def _copy_model_grads_to_decoupled(distributed_optimizer) -> None:
     """Attach DDP gradient-buffer shards directly to FP32 master parameters."""
 
@@ -526,6 +589,14 @@ def _copy_model_grads_to_decoupled(distributed_optimizer) -> None:
         return
     if distributed_optimizer.ddp_config.use_megatron_fsdp:
         raise RuntimeError("PRIMUS_FUSED_ADAM_BF16_GRAD does not support Megatron FSDP")
+
+    fast = _faststep_enabled()
+    cached = getattr(distributed_optimizer, "_primus_decoupled_grad_cache", None) if fast else None
+    if cached is not None:
+        for shard_main_param, shard_model_grad in cached:
+            shard_main_param.decoupled_grad = shard_model_grad
+        return
+    attached = []
 
     def attach_group_grads(model_groups, shard_main_groups):
         for model_group, shard_main_group in zip(model_groups, shard_main_groups):
@@ -541,6 +612,7 @@ def _copy_model_grads_to_decoupled(distributed_optimizer) -> None:
                         f"got {shard_model_grad.dtype}"
                     )
                 shard_main_param.decoupled_grad = shard_model_grad
+                attached.append((shard_main_param, shard_model_grad))
 
     attach_group_grads(
         distributed_optimizer.model_float16_groups,
@@ -550,6 +622,8 @@ def _copy_model_grads_to_decoupled(distributed_optimizer) -> None:
         distributed_optimizer.model_fp32_groups,
         distributed_optimizer.shard_fp32_groups,
     )
+    if fast:
+        distributed_optimizer._primus_decoupled_grad_cache = attached
 
 
 def _get_decoupled_grads_for_grad_norm(optimizer):
@@ -1015,6 +1089,11 @@ def _install_patch() -> None:
         self._primus_bf16_writeback_tensors = []
         self._primus_fp8blk_by_param_ptr = {}
         self._primus_fp8blk_metadata_cache = {}
+        self._primus_fast_recording = None
+        self._primus_fast_rec = None
+        self._primus_fast_meta = {}
+        self._primus_fast_meta_pending = {}
+        self._primus_in_fast = False
 
         def fused_multi_tensor_adam(
             chunk_size,
@@ -1030,6 +1109,10 @@ def _install_patch() -> None:
             weight_decay,
         ):
             del noop_flag
+            recording = getattr(self, "_primus_fast_recording", None)
+            if recording is not None:
+                recording.append((chunk_size, tensor_lists, mode, bias_correction))
+            fast_meta = self._primus_fast_meta.get(id(tensor_lists)) if self._primus_in_fast else None
             writeback_by_param_ptr = self._primus_bf16_writeback_by_param_ptr
             if self._primus_clip_norm is None:
                 raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP did not receive a device gradient norm")
@@ -1084,15 +1167,19 @@ def _install_patch() -> None:
                     if not tensor_lists[0]:
                         return
             optb_skip = getattr(self, "_primus_optb_chunk_skip", None) or {}
-            key = _metadata_key(chunk_size, tensor_lists, writeback_by_param_ptr)
-            if optb_skip:
-                key = key + (tuple(sorted(optb_skip)),)
-            metadata = self._primus_adam_metadata_cache.get(key)
+            metadata = fast_meta
             if metadata is None:
-                metadata = _build_metadata(
-                    chunk_size, tensor_lists, writeback_by_param_ptr, skip_bf16_ptrs=optb_skip
-                )
-                self._primus_adam_metadata_cache[key] = metadata
+                key = _metadata_key(chunk_size, tensor_lists, writeback_by_param_ptr)
+                if optb_skip:
+                    key = key + (tuple(sorted(optb_skip)),)
+                metadata = self._primus_adam_metadata_cache.get(key)
+                if metadata is None:
+                    metadata = _build_metadata(
+                        chunk_size, tensor_lists, writeback_by_param_ptr, skip_bf16_ptrs=optb_skip
+                    )
+                    self._primus_adam_metadata_cache[key] = metadata
+                if recording is not None and not fp8blk_by_param_ptr:
+                    self._primus_fast_meta_pending[id(recording[-1][1])] = metadata
             (
                 addresses,
                 sizes,
@@ -1138,7 +1225,23 @@ def _install_patch() -> None:
         if grad_scaler is not None:
             raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP does not currently compose with an AMP GradScaler")
         try:
-            return original_adam_step(self, closure=closure, grad_scaler=None)
+            if not (
+                _faststep_enabled() and closure is None and self.use_decoupled_grad and not self.capturable
+            ):
+                return original_adam_step(self, closure=closure, grad_scaler=None)
+            rec = self._primus_fast_rec
+            if rec is not None and rec["n_grads"] == _count_decoupled_grads(self):
+                _fast_replay(self, rec)
+                return None
+            self._primus_fast_recording = []
+            self._primus_fast_meta_pending = {}
+            try:
+                out = original_adam_step(self, closure=closure, grad_scaler=None)
+                calls = self._primus_fast_recording
+            finally:
+                self._primus_fast_recording = None
+            self._primus_fast_rec = _make_fast_rec(self, calls)
+            return out
         finally:
             self._primus_clip_norm = None
             self._primus_clip_max_norm = 1.0

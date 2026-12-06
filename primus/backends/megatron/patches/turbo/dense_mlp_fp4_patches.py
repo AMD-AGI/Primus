@@ -25,6 +25,7 @@ per-token MoE scale.
 from __future__ import annotations
 
 import os
+import sys
 
 import torch
 
@@ -50,10 +51,15 @@ def _fused_dense_mlp_requested(args) -> bool:
     return bool(getattr(args, "turbo_fused_gemm", False) or getattr(args, "use_turbo_fused_dense_mlp", False))
 
 
+def _fp4_mx_env() -> bool:
+    """TE-free Turbo MXFP4 recipe on gfx1250 (rocm_arg_validation sets PRIMUS_TURBO_FP4_MX=1 and clears args.fp4)."""
+    return os.environ.get("PRIMUS_TURBO_FP4_MX", "0").strip().lower() in ("1", "true")
+
+
 def _should_enable(mlp, args) -> bool:
     if not _fused_dense_mlp_requested(args):
         return False
-    if not bool(getattr(args, "fp4", False)):
+    if not (bool(getattr(args, "fp4", False)) or _fp4_mx_env()):
         return False
     if not bool(getattr(args, "use_turbo_gemm", False)):
         return False
@@ -108,6 +114,16 @@ def _apply_fc1_fused_norm(fc1, hidden_states, config):
         return hidden_states
     eps = getattr(fc1, "eps", config.layernorm_epsilon)
     if config.normalization == "RMSNorm":
+        if os.environ.get("PRIMUS_LNLINEAR_RMSNORM_G90", "0") == "1" and hidden_states.dtype in (
+            torch.bfloat16,
+            torch.float16,
+        ):
+            # same choice as PrimusTurboLayerNormColumnParallelLinear.forward_internal
+            from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_g90 import (
+                rmsnorm_g90,
+            )
+
+            return rmsnorm_g90(hidden_states, ln_w, eps)
         from primus_turbo.pytorch.ops.normalization import rmsnorm
 
         return rmsnorm(hidden_states, ln_w, eps)
@@ -205,14 +221,6 @@ class _PrequantSTE(torch.autograd.Function):
 
 
 def _forward_turbo_dense_mlp_fp4(mlp, hidden_states):
-    from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensorPair
-    from primus_turbo.pytorch.ops.mlp_fp4 import mlp_fp4
-
-    from primus.backends.megatron.core.extensions.primus_turbo import (
-        PrimusTurboLowPrecisionGlobalStateManager,
-        _fuse_wgrad_accum_pattern,
-    )
-
     # Same objects DDP registered AccumulateGrad hooks on (not TE aliases).
     w1 = mlp.linear_fc1._parameters["weight"]
     w2 = mlp.linear_fc2._parameters["weight"]
@@ -221,6 +229,24 @@ def _forward_turbo_dense_mlp_fp4(mlp, hidden_states):
     _run_module_forward_pre_hooks(mlp.linear_fc1, (hidden_states,))
     _run_module_forward_pre_hooks(mlp.linear_fc2, (hidden_states,))
     hidden_states = _apply_fc1_fused_norm(mlp.linear_fc1, hidden_states, mlp.config)
+    if _fp4_mx_env():
+        # the TE-free MXFP4 recipe enters its Turbo FP4 state per module (no global autocast)
+        from primus.backends.megatron.core.extensions.primus_turbo import _mx_fp4_precision
+
+        with _mx_fp4_precision():
+            return _run_mlp_fp4(mlp, hidden_states, w1, w2)
+    return _run_mlp_fp4(mlp, hidden_states, w1, w2)
+
+
+def _run_mlp_fp4(mlp, hidden_states, w1, w2):
+    from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensorPair
+    from primus_turbo.pytorch.ops.mlp_fp4 import mlp_fp4
+
+    from primus.backends.megatron.core.extensions.primus_turbo import (
+        PrimusTurboLowPrecisionGlobalStateManager,
+        _fuse_wgrad_accum_pattern,
+    )
+
     leading = hidden_states.shape[:-1]
     x = hidden_states.reshape(-1, hidden_states.shape[-1])
 
@@ -230,6 +256,9 @@ def _forward_turbo_dense_mlp_fp4(mlp, hidden_states):
     pre = getattr(mlp.linear_fc1, "_prequant_x", None)
     if pre is not None:
         x = QuantizedTensorPair(*_PrequantSTE.apply(x, pre, config))
+    pattern = _fuse_wgrad_accum_pattern(mlp.config, w1)
+    if pattern is not None:
+        _fuse_wgrad_accum_pattern(mlp.config, w2)  # same per-weight flags (e.g. _primus_fwd_claim) on w2
     y = mlp_fp4(
         x,
         w1,
@@ -238,7 +267,7 @@ def _forward_turbo_dense_mlp_fp4(mlp, hidden_states):
         trans_w2=True,
         out_dtype=hidden_states.dtype,
         config=config,
-        fuse_wgrad_accum_pattern=_fuse_wgrad_accum_pattern(mlp.config, w1),
+        fuse_wgrad_accum_pattern=pattern,
         activation="silu",
     )
     return y.view(*leading, y.shape[-1]), None
@@ -263,7 +292,11 @@ def _install_dense_mlp_fp4_patch() -> None:
         self._use_turbo_dense_mlp_fp4 = _should_enable(self, _get_args())
 
     def _forward(self, hidden_states, per_token_scale=None, **kwargs):
-        if getattr(self, "_use_turbo_dense_mlp_fp4", False) and per_token_scale is None:
+        if (
+            getattr(self, "_use_turbo_dense_mlp_fp4", False)
+            and per_token_scale is None
+            and not getattr(self.linear_fc1.weight, "_primus_mx8", False)
+        ):
             return _forward_turbo_dense_mlp_fp4(self, hidden_states)
         return orig_forward(self, hidden_states, per_token_scale, **kwargs)
 
@@ -284,7 +317,8 @@ def _install_dense_mlp_fp4_patch() -> None:
 
 def _patch_condition(ctx: PatchContext) -> bool:
     args = get_args(ctx)
-    return _fused_dense_mlp_requested(args) and bool(getattr(args, "fp4", False))
+    argv_mx4 = "--fp4_recipe" in sys.argv and "mxfp4" in sys.argv  # env is set later, by the arg validation
+    return _fused_dense_mlp_requested(args) and (bool(getattr(args, "fp4", False)) or _fp4_mx_env() or argv_mx4)
 
 
 @register_patch(

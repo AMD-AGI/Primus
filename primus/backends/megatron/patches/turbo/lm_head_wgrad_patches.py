@@ -63,6 +63,28 @@ class _TorchWgradShim:
     def __getattr__(self, name):
         return getattr(self._orig, name)
 
+    def wgrad_gemm_accum_fp32(self, total_input, grad_output, main_grad):
+        # fp32 main_grad (no BF16 grads): apex/hipBLASLt runs the fp32-C GEMM on a slow kernel (~4x the BF16 GEMM
+        # for the Llama lm_head). PRIMUS_LM_HEAD_WGRAD_FP32_TORCH=1 (default): BF16 GEMM through torch (tuned,
+        # TunableOp-visible), then one fp32 add (or copy on the first write) -- the numerics of the unfused path.
+        x = total_input.reshape(-1, total_input.shape[-1])
+        g = grad_output.reshape(-1, grad_output.shape[-1])
+        if (
+            os.environ.get("PRIMUS_LM_HEAD_WGRAD_FP32_TORCH", "1") == "0"
+            or main_grad.dtype != torch.float32
+            or x.dtype not in (torch.bfloat16, torch.float16)
+            or g.dtype != x.dtype
+        ):
+            return self._orig.wgrad_gemm_accum_fp32(total_input, grad_output, main_grad)
+        weight = getattr(_cur, "weight", None)
+        if weight is not None and getattr(weight, "main_grad", None) is not main_grad:
+            weight = None
+        gw = torch.mm(g.t(), x)
+        if _first_write(weight):
+            main_grad.copy_(gw)
+        else:
+            main_grad.add_(gw)
+
     def wgrad_gemm_accum_fp16(self, total_input, grad_output, main_grad):
         x = total_input.reshape(-1, total_input.shape[-1])
         g = grad_output.reshape(-1, grad_output.shape[-1])

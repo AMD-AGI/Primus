@@ -167,7 +167,7 @@ ENV_ARGS=(
 if [[ -n "${TURBO_DIR}" ]]; then
     # --env is applied after Primus builds PYTHONPATH, so this checkout comes first.
     ENV_ARGS+=(
-        --env "PYTHONPATH=${TURBO_DIR}:${TURBO_DIR}/build/pydeps:${PWD}:${PWD}/third_party/Megatron-LM"
+        --env "PYTHONPATH=${TRITON_MAIN:+${TRITON_MAIN}:}${TURBO_DIR}:${TURBO_DIR}/build/pydeps:${PWD}:${PWD}/third_party/Megatron-LM"
         --env PYTHONDONTWRITEBYTECODE=1
     )
 fi

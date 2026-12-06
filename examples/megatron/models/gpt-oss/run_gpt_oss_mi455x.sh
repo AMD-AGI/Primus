@@ -104,16 +104,34 @@ case "${MODEL}" in
 esac
 
 export PRIMUS_EXP_NAME=${PRIMUS_EXP_NAME:-gpt_oss_${MODEL}_mi455x_ep${PRIMUS_EP}_mbs${MBS}_gbs${GBS}}
-LOGDIR="${REPO}/output/${PRIMUS_TEAM}/${PRIMUS_USER}/${PRIMUS_EXP_NAME}"
+LOGDIR="${PRIMUS_WORKSPACE:-${REPO}/output}/${PRIMUS_TEAM}/${PRIMUS_USER}/${PRIMUS_EXP_NAME}"
 mkdir -p "${LOGDIR}"
 echo "[gpt-oss] model=${MODEL} gpus=${GPUS_PER_NODE} ep=${PRIMUS_EP} mbs=${MBS} gbs=${GBS} ce=${CE_IMPL} log=${LOGDIR}"
 echo "[gpt-oss] hipBLASLt tuning: ${HIPBLASLT_TUNING_OVERRIDE_FILE:-off}"
 
+# TURBO_DIR: a Primus-Turbo checkout built in place (first on PYTHONPATH); TRITON_MAIN: a Triton
+# 3.9 tree put in front of it (the image's Triton 3.8 turns off the Gluon dsv4up FP8 GEMM).
+ENV_ARGS=()
+if [[ -n "${TURBO_DIR:-}" ]]; then
+  TURBO_DIR=$(realpath -e "${TURBO_DIR}")
+  ENV_ARGS+=(
+    --env "PYTHONPATH=${TRITON_MAIN:+${TRITON_MAIN}:}${TURBO_DIR}:${TURBO_DIR}/build/pydeps:${REPO}:${REPO}/third_party/Megatron-LM"
+    --env PYTHONDONTWRITEBYTECODE=1
+  )
+fi
+# PROFILE=True: torch profiler over iterations 6-7, trace under ${LOGDIR}/../tensorboard
+PROFILE=${PROFILE:-False}
+if [[ "${PROFILE}" == True ]]; then
+  PROF_ARGS=(--profile True --use_pytorch_profiler True --profile_step_start 6 --profile_step_end 8 --disable_tensorboard False)
+else
+  PROF_ARGS=(--profile False --disable_tensorboard True)
+fi
+
 # shellcheck disable=SC2086
-./primus-cli direct -- train pretrain --config "${EXP}" \
+./primus-cli direct "${ENV_ARGS[@]}" -- train pretrain --config "${EXP}" \
   --train_iters "${TRAIN_ITERS:-10}" --mock_data True \
   --micro_batch_size "${MBS}" --global_batch_size "${GBS}" \
   --cross_entropy_fusion_impl "${CE_IMPL}" \
-  --disable_wandb True --disable_tensorboard True \
-  "${MODEL_ARGS[@]}" ${EXTRA_ARGS:-} \
+  --disable_wandb True "${PROF_ARGS[@]}" \
+  "${MODEL_ARGS[@]}" ${EXTRA_ARGS:-} "$@" \
   2>&1 | tee "${LOGDIR}/log_node0.txt"

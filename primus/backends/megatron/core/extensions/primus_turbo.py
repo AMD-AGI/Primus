@@ -476,7 +476,10 @@ def _bridge_weight_grad(
 
 def _gfx1250_dense_fp8_block(quant_config) -> bool:
     """gfx1250 dense block-FP8 path: it reads the optimizer-written FP8 weight cache off the parameter itself, so the
-    per-step QuantizedTensorPair of the multi-micro-batch path would only force the slower Triton fallback."""
+    per-step QuantizedTensorPair of the multi-micro-batch path would only force the slower Triton fallback.
+    (Also True for the gfx1250 dense MXFP8 path, see _gfx1250_dense_mx.)"""
+    if quant_config.mxfp8_scaling():
+        return _gfx1250_dense_mx(quant_config)
     if not quant_config.block_scaling():
         return False
     try:
@@ -551,6 +554,9 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
         # cannot accidentally enter the fused path.
         if getattr(quant_config.data(), "use_preshuffle", True):
             return None
+        if _fp4_mx_mode() and not grouped:
+            # gfx1250 MXFP4 path: Gluon wgrad epilogue into main_grad (beta 1, or beta 0 on the first write)
+            weight._primus_fwd_claim = True
     elif PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
         quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
         if quant_config is None:
@@ -563,6 +569,11 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
             if not _g90_block_wgrad_fuse(weight):
                 return None
             weight._primus_fwd_claim = True  # Turbo flags grad_added_to_main_grad already in forward
+        elif quant_config.mxfp8_scaling() and _gfx1250_dense_mx(quant_config) and not grouped:
+            # gfx1250 MX path: dsv4up wgrad epilogue into main_grad (beta 1, or beta 0 on the first write)
+            if os.environ.get("PRIMUS_TURBO_MXFP8_WGRAD_FUSE", "1").strip().lower() in ("0", "false"):
+                return None
+            weight._primus_fwd_claim = True
         elif not quant_config.current_scaling():
             return None
     elif weight.dtype not in (torch.bfloat16, torch.float16):
@@ -1190,7 +1201,101 @@ def _block_fp8_precision():
         mgr.PRIMUS_TURBO_FP8_ENABLED, mgr.PRIMUS_TURBO_FP4_ENABLED, mgr.PRIMUS_TURBO_QUANT_CONFIG = saved
 
 
+# ---------------------------------------------------------------------------
+# MXFP8 recipe on gfx1250 (OCP MX: 1x32 E8M0 blocks, E4M3), no Transformer Engine.
+#
+# PRIMUS_TURBO_FP8_MX=1 (set by rocm_arg_validation for `--fp8 e4m3 --fp8_recipe mxfp8 --use_turbo_gemm True` on
+# gfx1250, where TE's MXFP8 recipe objects fail their arch check): Megatron runs without --fp8 like the block
+# recipe above; the dense Turbo linears run MX_BLOCKWISE through Turbo's gfx1250 MX path (MX dual quant + dsv4up
+# wmma_scaled GEMM, primus_turbo/pytorch/ops/gemm_mxfp8_gfx1250.py). The output head stays BF16.
+# ---------------------------------------------------------------------------
+@lru_cache(maxsize=None)
+def _fp8_mx_mode() -> bool:
+    mx = os.environ.get("PRIMUS_TURBO_FP8_MX", "0").strip().lower() in ("1", "true")
+    if mx:
+        log_rank_0(f"[precision] Turbo MXFP8 recipe on (gfx1250 dsv4up MX path); primus_turbo from {primus_turbo_torch.__file__}")
+    return mx
+
+
+@lru_cache(maxsize=None)
+def _mx_quant_config() -> PrimusTurboQuantConfig:
+    return PrimusTurboQuantConfig(
+        granularity=ScalingGranularity.MX_BLOCKWISE, format=Format.E4M3, block_size=32, scale_dtype=ScaleDtype.E8M0
+    )
+
+
+@contextmanager
+def _mx_fp8_precision():
+    mgr = PrimusTurboLowPrecisionGlobalStateManager
+    saved = (mgr.PRIMUS_TURBO_FP8_ENABLED, mgr.PRIMUS_TURBO_FP4_ENABLED, mgr.PRIMUS_TURBO_QUANT_CONFIG)
+    mgr.PRIMUS_TURBO_FP8_ENABLED = True
+    mgr.PRIMUS_TURBO_FP4_ENABLED = False
+    mgr.PRIMUS_TURBO_QUANT_CONFIG = _mx_quant_config()
+    try:
+        yield
+    finally:
+        mgr.PRIMUS_TURBO_FP8_ENABLED, mgr.PRIMUS_TURBO_FP4_ENABLED, mgr.PRIMUS_TURBO_QUANT_CONFIG = saved
+
+
+def _gfx1250_dense_mx(quant_config) -> bool:
+    """gfx1250 dense MXFP8 path (Turbo gemm_mxfp8_gfx1250): quantizes the BF16 weight itself, so the multi-micro-batch
+    QuantizedTensorPair path is not used."""
+    if not quant_config.mxfp8_scaling():
+        return False
+    try:
+        from primus_turbo.pytorch.ops import gemm_mxfp8_gfx1250
+    except ImportError:
+        return False
+    return gemm_mxfp8_gfx1250.enabled()
+
+
+# ---------------------------------------------------------------------------
+# MXFP4 recipe on gfx1250 (OCP MX: 1x32 E8M0 blocks, E2M1), no Transformer Engine.
+#
+# PRIMUS_TURBO_FP4_MX=1 (set by rocm_arg_validation for `--fp4 e2m1 --fp4_recipe mxfp4 --use_turbo_gemm True` on
+# gfx1250): Megatron runs without --fp4; the dense Turbo linears run gemm_fp4 (MX_BLOCKWISE E2M1), which Turbo routes to
+# its gfx1250 path (fused MXFP4 dual quant + Gluon wmma_scaled e2m1 GEMM, primus_turbo/pytorch/ops/gemm_mxfp4_gfx1250.py).
+# Same GEMM recipe as the MI355X MLPerf MXFP4 config: fwd / dgrad / wgrad MXFP4, 2D-block weights, 16-point Hadamard on
+# the wgrad operands. The output head, attention and norms stay BF16.
+# ---------------------------------------------------------------------------
+@lru_cache(maxsize=None)
+def _fp4_mx_mode() -> bool:
+    mx = os.environ.get("PRIMUS_TURBO_FP4_MX", "0").strip().lower() in ("1", "true")
+    if mx:
+        log_rank_0(f"[precision] Turbo MXFP4 recipe on (gfx1250 Gluon MXFP4 path); primus_turbo from {primus_turbo_torch.__file__}")
+    return mx
+
+
+@lru_cache(maxsize=None)
+def _mx4_quant_config() -> PrimusTurboQuantConfig:
+    return PrimusTurboQuantConfig(
+        granularity=ScalingGranularity.MX_BLOCKWISE,
+        format=Format.E2M1_X2,
+        block_size=32,
+        scale_dtype=ScaleDtype.E8M0,
+        use_gradient_sr=False,
+    )
+
+
+@contextmanager
+def _mx_fp4_precision():
+    mgr = PrimusTurboLowPrecisionGlobalStateManager
+    saved = (mgr.PRIMUS_TURBO_FP8_ENABLED, mgr.PRIMUS_TURBO_FP4_ENABLED, mgr.PRIMUS_TURBO_QUANT_CONFIG)
+    mgr.PRIMUS_TURBO_FP8_ENABLED = False
+    mgr.PRIMUS_TURBO_FP4_ENABLED = True
+    mgr.PRIMUS_TURBO_QUANT_CONFIG = _mx4_quant_config()
+    try:
+        yield
+    finally:
+        mgr.PRIMUS_TURBO_FP8_ENABLED, mgr.PRIMUS_TURBO_FP4_ENABLED, mgr.PRIMUS_TURBO_QUANT_CONFIG = saved
+
+
 def _dense_precision_context(x: torch.Tensor, weight: torch.Tensor):
+    if _fp4_mx_mode():
+        # PRIMUS_MXFP4_MX8_LAYERS (patches/turbo/mxfp4_mx8_layers_patches.py) tags weights kept on MXFP8
+        return _mx_fp8_precision() if getattr(weight, "_primus_mx8", False) else _mx_fp4_precision()
+    if _fp8_mx_mode():
+        return _mx_fp8_precision()
     return _block_fp8_precision() if _fp8_block_mode() else nullcontext()
 
 
@@ -1413,6 +1518,53 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
                 else:
                     window_size = (self.sink_sliding_window, 0)
 
+        if (
+            use_sink_attn
+            and _GPTOSS_SINK_ATTN
+            and causal
+            and not self.offload
+            and not self.use_fp8_attention
+            and qkv_format in ("sbhd", "bshd")
+        ):
+            # Dedicated GPT-OSS kernels (head dim 64, GQA, sink, band for the window): they read
+            # q/k/v strided (no .contiguous() copies) and write o / grads in the input layout.
+            from primus_turbo.triton.attention.gptoss_sink_attn import (
+                gptoss_sink_attn,
+                supported,
+            )
+
+            qkv = (query, key, value)
+            if qkv_format == "sbhd":
+                qkv = tuple(t.permute(1, 0, 2, 3) for t in qkv)
+            if _GPTOSS_FLY_ATTN:
+                # full-causal layers on the FlyDSL gfx1250 generated-schedule kernels (sliding-window layers: below)
+                from primus_turbo.flydsl.attention.gfx1250_oss.interface import (
+                    gptoss_fly_attn,
+                )
+                from primus_turbo.flydsl.attention.gfx1250_oss.interface import (
+                    supported as fly_supported,
+                )
+
+                ws = window_size if window_size is not None else (-1, 0)
+                # sbhd: o in sbhd storage from the kernels (the reshape below is then free)
+                sb = qkv_format == "sbhd"
+                o = None
+                if fly_supported(*qkv, causal, ws, sink_tensor) is None:
+                    o = gptoss_fly_attn(*qkv, sink_tensor, self.softmax_scale, out_sbhd=sb)
+                elif supported(*qkv, causal, window_size) is None:
+                    o = gptoss_sink_attn(
+                        *qkv, sink_tensor, self.softmax_scale, window_size, out_sbhd=sb, swa_packed=("fwd",)
+                    )
+                if o is not None:
+                    if sb:
+                        o = o.permute(1, 0, 2, 3)
+                    return o.reshape(o.shape[0], o.shape[1], -1)
+            if supported(*qkv, causal, window_size) is None:
+                o = gptoss_sink_attn(*qkv, sink_tensor, self.softmax_scale, window_size)
+                if qkv_format == "sbhd":
+                    o = o.permute(1, 0, 2, 3)
+                return o.reshape(o.shape[0], o.shape[1], -1)
+
         if self.offload:
             OFFLOAD_BUFFER.add_offload_tensor(f"attn_q", query)
             OFFLOAD_BUFFER.add_offload_tensor(f"attn_k", key)
@@ -1422,9 +1574,11 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
         # and let torch allocator can release the original tensor.
         # This must also run under no-grad evaluation: the unified FlyDSL
         # dispatcher relies on the subsequent BSHD view retaining SBHD storage.
-        query = query.contiguous()
-        key = key.contiguous()
-        value = value.contiguous()
+        # sbhd views of bshd-contiguous storage (PRIMUS_QKV_ROPE_BSHD) go to the bshd kernel as they are.
+        query, key, value = (
+            t if qkv_format == "sbhd" and t.transpose(0, 1).is_contiguous() else t.contiguous()
+            for t in (query, key, value)
+        )
 
         if qkv_format == "sbhd":
             query = query.permute(1, 0, 2, 3)
@@ -1461,7 +1615,13 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
             **self.attn_kwargs,
         )
 
-        if qkv_format == "sbhd":
+        if qkv_format == "sbhd" and o.is_contiguous() and _ATTN_OUT_SWAP:
+            # one HBM-speed row-permute copy (and the same for dO in the backward) instead of the
+            # strided .contiguous() copies in linear_proj's forward and the attention backward
+            from primus.backends.megatron.core.fusions.qkv_rope_bshd import Swap01
+
+            o = Swap01.apply(o)
+        elif qkv_format == "sbhd":
             o = o.permute(1, 0, 2, 3)
         elif qkv_format == "bhsd":
             o = o.permute(0, 2, 1, 3)
@@ -1469,6 +1629,14 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
         o = o.view(o.shape[0], o.shape[1], -1)
 
         return o
+
+
+_ATTN_OUT_SWAP = os.getenv("PRIMUS_ATTN_OUT_SWAP", "0") == "1"
+# GPT-OSS sink attention on primus_turbo/triton/attention/gptoss_sink_attn.py (0: Turbo flash_attn_func)
+_EXPERTS_BF16 = os.getenv("PRIMUS_TURBO_EXPERTS_BF16", "0") == "1"
+_GPTOSS_SINK_ATTN = os.getenv("PRIMUS_GPTOSS_SINK_ATTN", "0") == "1"
+# full-causal GPT-OSS layers on primus_turbo/flydsl/attention/gfx1250_oss (needs PRIMUS_GPTOSS_SINK_ATTN=1 too)
+_GPTOSS_FLY_ATTN = os.getenv("PRIMUS_GPTOSS_FLY_ATTN", "0") == "1"
 
 
 class PrimusTurboLinear(TELinear):
@@ -2225,6 +2393,17 @@ class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
             if getattr(self, "_skip_fused_norm", False):
                 # x arrives normalized by fused_residual_rmsnorm, which applies the +1 itself
                 norm_out = x
+            elif (
+                os.environ.get("PRIMUS_LNLINEAR_RMSNORM_G90", "0") == "1"
+                and x.is_cuda
+                and x.dtype in (torch.bfloat16, torch.float16)
+            ):
+                # same Triton RMSNorm as PrimusTurboRMSNorm (rmsnorm_g90): faster bwd than the Turbo op
+                from primus.backends.megatron.core.transformer.v4_attention_kernels._triton_common.rmsnorm_g90 import (
+                    rmsnorm_g90,
+                )
+
+                norm_out = rmsnorm_g90(x, norm_weight, self.eps)
             else:
                 norm_out = rmsnorm(x, norm_weight, self.eps)
         else:
@@ -2809,7 +2988,11 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
 
         x, weights, fuse_wgrad_accum_pattern = self.prepare_weights(x)
 
-        if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
+        # PRIMUS_TURBO_EXPERTS_BF16=1: experts stay BF16 while the dense Turbo linears run FP8 (no fused wgrad
+        # accumulation then, as in the BF16 recipe: the FlyDSL beta=1 wgrad needs an fp32 main_grad)
+        if _EXPERTS_BF16 and PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
+            fuse_wgrad_accum_pattern = None
+        if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled() and not _EXPERTS_BF16:
             quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
             assert (
                 quant_config.mxfp8_scaling() or quant_config.current_scaling() or quant_config.block_scaling()
