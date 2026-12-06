@@ -14,8 +14,9 @@ The resolver must take the runtime the binding's GOT names (also when a lookup t
 another copy), refuse when two copies are mapped and no import is bound yet, and never raise on a binding it cannot
 parse.
 
-On MI355X: a fresh process maps a second, initialised copy of torch's own runtime, then runs the DSA indexer kernels;
-torch's binding's GOT must name torch's runtime (the resolver's check), not the copy.
+On MI355X: a fresh process maps a second, initialised copy of torch's own runtime, then runs the DSA indexer kernels
+(and the sparse attention kernels after them); torch's binding's GOT must name torch's runtime (the resolver's check),
+not the copy.
 The setup is checked first and FAILS, never skips, when two runtimes are not mapped with the second listed first (the
 condition of the original failure), so this test cannot pass without having exercised it."""
 
@@ -467,3 +468,50 @@ def test_a_replaced_runtime_and_a_fresh_copy_at_its_path_are_two_objects(monkeyp
         hr._resolve("test")  # no binding mapped: two objects, never the one-copy fallback
     _maps(monkeypatch, hr, ["7f0000000000-7f0000001000 r--p 00000000 08:01 111 %s" % rt])
     assert hr.mapped(hr.RUNTIME) == [rt]
+
+
+_K2_TAIL = """
+import primus.backends.megatron.core.transformer.mistral_large4.dsa_sparse_attention_kernel as k2
+s = 2304
+g = torch.Generator(device="cpu").manual_seed(s)
+q, k, v = [torch.randn(s, 1, 8, 128, generator=g).to(device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+g = torch.Generator(device="cpu").manual_seed(s + 1)
+scores = torch.rand(s, s, generator=g).masked_fill(torch.ones(s, s, dtype=torch.bool).triu_(1), float("-inf"))
+topk = scores.topk(2048, dim=-1).indices[None].cuda()
+grad = torch.randn(s, 1, 8 * 128, generator=g).to(device="cuda", dtype=torch.bfloat16)
+qg, kg, vg = (t.clone().requires_grad_() for t in (q, k, v))
+o = k2.dsa_sparse_attention(qg, kg, vg, k2.index_form(topk, s), 128 ** -0.5)  # None: the silent eager fallback
+report["k2_ran"] = o is not None and not k2._FAILED
+if o is not None:
+    o.backward(grad)
+    torch.cuda.synchronize()
+    report["k2_ran"] = not k2._FAILED
+    torch.save({"q": q.cpu(), "k": k.cpu(), "v": v.cpu(), "topk": topk.cpu(), "grad": grad.cpu(),
+                "got": [t.detach().cpu() for t in (o, qg.grad, kg.grad, vg.grad)]}, os.path.join(tmp, "k2.pt"))
+"""
+
+
+@requires_gfx950
+@pytest.mark.parametrize("mode", ["copy", "hip-python"])
+def test_the_sparse_attention_kernels_run_with_a_second_runtime_mapped(tmp_path, mode):
+    """K1 and K2 in one process after the second runtime is mapped, as both run in the model."""
+    from primus.backends.megatron.core.transformer.mistral_large4.attention import (
+        sparse_topk_attention,
+        topk_keep_mask,
+    )
+
+    from .test_mistral_large4_dsa_sparse_attention_kernel import _causal, _err, _fwd_bwd
+
+    r = _gpu(tmp_path, mode, _K1_TAIL + _K2_TAIL)
+    assert r["k1_ran"] and r["k2_ran"], r
+    saved = torch.load(tmp_path / "k2.pt")
+    q, k, v, topk, grad = (saved[n].cuda() for n in ("q", "k", "v", "topk", "grad"))
+    s, scale = q.size(0), 128**-0.5
+    keep = topk_keep_mask(topk, s, _causal(s, "cuda"))
+    ref = _fwd_bwd(
+        lambda a, b, c: sparse_topk_attention(a.float(), b.float(), c.float(), keep, scale), q, k, v, grad
+    )
+    eager = _fwd_bwd(lambda a, b, c: sparse_topk_attention(a, b, c, keep, scale), q, k, v, grad)
+    for name, x, e, rf in zip(("o", "dq", "dk", "dv"), saved["got"], eager, ref):
+        x = x.cuda().reshape(e.shape)
+        assert _err(x, rf.float()) <= 2.0 * _err(e, rf.float()) + 1e-3, name  # the K2 GPU test's rule

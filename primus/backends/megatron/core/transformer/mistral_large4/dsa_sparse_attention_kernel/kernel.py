@@ -7,17 +7,23 @@
 differentiable in q, k and v.
 
 ``build`` loads the four code objects (``k2v0_abi.py`` names them and their argument layouts) through the HIP runtime
-torch has loaded. ``f``'s forward checks its inputs' metadata (shape, dtype, device, contiguity; it reads no value),
-allocates the output, the log-sum-exp and the state its backward needs (the keys' bitmask and the rows' scaled
-log-sum-exp), and launches the mask build and the forward on the current stream; the backward allocates the
-gradients and a row-term scratch and launches the row term (output · output gradient) and one kernel whose
-workgroups compute dk and dv (key-outer) and dq (query-outer). No framework operation computes any part of the op.
+torch is bound to (``hip_runtime``: with a second runtime copy mapped, e.g. hip-python's on the TP-overlap path, the
+one torch uses, not the first one mapped). ``f``'s forward checks its inputs' metadata (shape, dtype, device,
+contiguity; it reads no value), allocates the output, the log-sum-exp and the state its backward needs (the keys'
+bitmask and the rows' scaled log-sum-exp), and launches the mask build and the forward on the current stream; the
+backward allocates the gradients and a row-term scratch and launches the row term (output · output gradient) and one
+kernel whose workgroups compute dk and dv (key-outer) and dq (query-outer). No framework operation computes any part
+of the op.
 """
 import ctypes
 import os
 import types
 
 import torch
+
+from primus.backends.megatron.core.transformer.mistral_large4.hip_runtime import (
+    torch_hip_runtime,
+)
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _D = 128
@@ -33,20 +39,6 @@ def _load_abi():
     with open(os.path.join(_HERE, "k2v0_abi.py")) as fh:
         exec(compile(fh.read(), "k2v0_abi.py", "exec"), ns)
     return types.SimpleNamespace(T=ns["T"], KERNELS=ns["KERNELS"])
-
-
-def _mapped_runtime():
-    """The runtime library file the framework has mapped into this process, by its mapped path (never by a bare
-    name: a second copy would be a second runtime)."""
-    paths = set()
-    with open("/proc/self/maps") as fh:
-        for line in fh:
-            parts = line.split()
-            if len(parts) >= 6 and os.path.basename(parts[5]).startswith("libamdhip64.so"):
-                paths.add(parts[5])
-    if len(paths) != 1:
-        raise RuntimeError("k2v0: expected one mapped runtime library, found %d" % len(paths))
-    return ctypes.CDLL(paths.pop())
 
 
 def build(s, b, H, device):
@@ -66,7 +58,8 @@ def build(s, b, H, device):
     with torch.cuda.device(dev):
         # maps the runtime, makes the context; dev as the framework resolves it
         dev = torch.empty(1, device=dev).device
-        hip = _mapped_runtime()
+        # the runtime torch is bound to, not merely the first one mapped (hip_runtime)
+        hip = torch_hip_runtime("k2v0")
         hip.hipModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
         hip.hipModuleLoadData.restype = ctypes.c_int
         hip.hipModuleGetFunction.argtypes = [
