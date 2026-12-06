@@ -7,7 +7,8 @@
 """The DSA indexer kernels' wrapper: ``build(s, b, device) -> f``; ``f(q, k, w) -> idx`` (int32 ``[1, s, 2048]``).
 
 * The two code objects (``k1v0.co``, the scores; ``k1c2_select.co``, the top-k) are loaded once per device through the
-  HIP runtime torch has loaded, before any memory is allocated for them.
+  HIP runtime torch is bound to (``hip_runtime``: not merely the first one mapped), before any memory is allocated
+  for them.
 * One fp32 workspace per device, ``[1, S, S]`` for the longest length ``S`` built in the process, held in ``_HELD``
   and by nothing else. A longer build frees the held one before allocating (and allocates it again when the longer one
   does not fit, so the lengths built before keep running). Both kernels address the first
@@ -28,6 +29,10 @@ import os
 
 import torch
 
+from primus.backends.megatron.core.transformer.mistral_large4.hip_runtime import (
+    torch_hip_runtime,
+)
+
 TOPK = 2048
 HEADS, HEAD_DIM = 32, 128
 MIN_SEQ, MAX_SEQ, SEQ_STEP = 256, 8192, 256
@@ -41,7 +46,6 @@ SELECT_THREADS = 64  # the select kernel: one wave per row
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SCORE_OBJECT, _SCORE_KERNEL = "k1v0.co", b"k1v0_score"
 _SELECT_OBJECT, _SELECT_KERNEL = "k1c2_select.co", b"k1c2_select"
-_RUNTIME = "libamdhip64.so"
 
 _HELD = {}  # device index -> the workspace, fp32 [1, S, S]: the only lasting reference to it
 _LAST_STREAM = {}  # device index -> the stream of the workspace's last use
@@ -50,18 +54,12 @@ _HIP = []  # the runtime library, opened once, its prototypes set once
 
 
 def _runtime_library():
-    """The HIP runtime the framework has mapped into this process, opened by its mapped path (never by bare name: a
-    second copy would be a second runtime)."""
+    """The HIP runtime torch is bound to (``hip_runtime.torch_hip_runtime``), opened once, its prototypes set once.
+    Not the first ``libamdhip64`` in ``/proc/self/maps``: a second copy of the runtime (hip-python's, on the TP-overlap
+    path) can be mapped and listed first, and a code object loaded there is unknown to torch's runtime."""
     if _HIP:
         return _HIP[0]
-    with open("/proc/self/maps") as fh:
-        for line in fh:
-            parts = line.split(None, 5)
-            if len(parts) == 6 and os.path.basename(parts[5].strip()).startswith(_RUNTIME):
-                hip = ctypes.CDLL(parts[5].strip())
-                break
-        else:
-            raise RuntimeError("dsa_indexer_kernel: the HIP runtime library is not mapped in this process")
+    hip = torch_hip_runtime("dsa_indexer_kernel")
     hip.hipModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
     hip.hipModuleLoadData.restype = ctypes.c_int
     hip.hipModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
