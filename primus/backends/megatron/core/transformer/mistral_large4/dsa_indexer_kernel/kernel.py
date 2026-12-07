@@ -48,6 +48,13 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _SCORE_OBJECT, _SCORE_KERNEL = "k1v0.co", b"k1v0_score"
 _SELECT_OBJECT, _SELECT_KERNEL = "k1c2_select.co", b"k1c2_select"
 
+
+class KernelError(RuntimeError):
+    """The kernels' own failure at a call: the runtime refused a launch, or there is no workspace to launch on. The
+    caller turns the kernels off for the device; any other error at a call is not the kernels' and propagates.
+    """
+
+
 _HELD = {}  # device index -> the workspace, fp32 [1, S, S]: the only lasting reference to it
 _LAST_STREAM = {}  # device index -> the stream of the workspace's last use
 _LOADED = {}  # device index -> (score function, select function, what keeps the modules alive)
@@ -221,7 +228,7 @@ def build(s, b, device):
         )
         rc = launch(score_fn, score_grid_x, score_grid_y, 1, SCORE_THREADS, 1, 1, 0, stream, params, None)
         if rc != 0:
-            raise RuntimeError(
+            raise KernelError(
                 "dsa_indexer_kernel: hipModuleLaunchKernel returned %d for the score kernel" % rc
             )
 
@@ -233,7 +240,7 @@ def build(s, b, device):
         params = (ctypes.c_void_p * 3)(ctypes.addressof(a_m), ctypes.addressof(a_o), ctypes.addressof(a_s))
         rc = launch(select_fn, s, 1, 1, SELECT_THREADS, 1, 1, 0, stream, params, None)
         if rc != 0:
-            raise RuntimeError(
+            raise KernelError(
                 "dsa_indexer_kernel: hipModuleLaunchKernel returned %d for the select kernel" % rc
             )
 
@@ -243,7 +250,7 @@ def build(s, b, device):
         if (
             held is None or held.numel() < s * s
         ):  # released, or never grown to this length: no launch past the buffer
-            raise RuntimeError("dsa_indexer_kernel: no workspace of length %d on %s" % (s, dev))
+            raise KernelError("dsa_indexer_kernel: no workspace of length %d on %s" % (s, dev))
         del held
         with torch.cuda.device(dev):  # the launches under the tensors' device, whichever is current
             _order(index, torch.cuda.current_stream(dev))

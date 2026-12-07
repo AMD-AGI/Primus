@@ -180,7 +180,13 @@ def test_a_refused_call_or_a_per_call_oom_does_not_disable_the_kernels(monkeypat
     assert dsa.dsa_indexer_topk(q, k, w, TOPK).dtype == torch.int64  # the next call runs the kernels
 
 
-@pytest.mark.parametrize("error", [RuntimeError("hipModuleLaunchKernel returned 1"), OSError("device fault")])
+@pytest.mark.parametrize(
+    "error",
+    [
+        dsa._kernel.KernelError("dsa_indexer_kernel: hipModuleLaunchKernel returned 1 for the score kernel"),
+        dsa._kernel.KernelError("dsa_indexer_kernel: no workspace of length 2304 on cuda:0"),
+    ],
+)
 def test_a_launch_failure_turns_the_device_off_and_drops_its_workspace(monkeypatch, caplog, error):
     monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -198,6 +204,44 @@ def test_a_launch_failure_turns_the_device_off_and_drops_its_workspace(monkeypat
         assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None  # and the device stays on the naive path
     assert len(calls) == 1 and dsa._FAILED == {None} and released == [None]
     assert sum("failed on" in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize("error", [RuntimeError("HIP error: an illegal memory access"), OSError("mapping")])
+def test_an_error_that_is_not_the_kernels_propagates_and_leaves_them_on(monkeypatch, error):
+    monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    released = []
+
+    def fail(*a):
+        raise error
+
+    monkeypatch.setattr(dsa, "_arm", lambda s, d: fail)
+    monkeypatch.setattr(dsa._kernel, "release", released.append)
+    q, k, w = _inputs(2304, "cpu")
+    with pytest.raises(type(error)):
+        dsa.dsa_indexer_topk(q, k, w, TOPK)  # a fault from elsewhere is not hidden behind the naive path
+    assert not dsa._FAILED and not released
+
+
+def test_the_causal_mask_is_built_only_when_the_naive_path_runs(monkeypatch):
+    built = []
+
+    def causal():
+        built.append(1)
+        return torch.full((12, 12), float("-inf")).triu_(1)
+
+    ix = _indexer(True)
+    ix.use_rope = False
+    x = torch.randn(12, 1, ix.config.hidden_size)
+    pos = torch.arange(12)
+    monkeypatch.setattr(
+        attention, "dsa_indexer_topk", lambda *a: torch.zeros(1, 12, ix.topk, dtype=torch.long)
+    )
+    ix(x, pos, None, causal, causal_is_plain=True)
+    assert built == []  # the kernels ran: no mask
+    monkeypatch.setattr(attention, "dsa_indexer_topk", lambda *a: None)
+    ix(x, pos, None, causal, causal_is_plain=True)
+    assert built == [1]  # the naive path ran: the mask, once
 
 
 def test_the_kernels_run_only_on_the_plain_causal_mask(monkeypatch):

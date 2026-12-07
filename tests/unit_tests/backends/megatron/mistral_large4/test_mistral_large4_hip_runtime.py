@@ -9,14 +9,17 @@ runtime mapped, as on the TP-overlap path: torch's preloaded ``libamdhip64.so.7`
 opens by the bare name ``libamdhip64.so`` through ``LD_LIBRARY_PATH``.
 
 On CPU (a C compiler): stand-in libraries reproduce the layout (a runtime, a byte copy of it found through
-``LD_LIBRARY_PATH``, a ``libc10_hip.so`` linked against the first) in a fresh process; the resolver must take the
-copy torch's binding is linked against, whatever the map order, and refuse when it cannot tell.
+``LD_LIBRARY_PATH``, a ``libc10_hip.so`` linked against the first, with lazy and eager imports) in a fresh process.
+The resolver must take the runtime the binding's GOT names (also when a lookup through the binding's handle finds
+another copy), refuse when two copies are mapped and no import is bound yet, and never raise on a binding it cannot
+parse.
 
 On MI355X: a fresh process maps a second, initialised copy of torch's own runtime, then runs the DSA indexer kernels;
 torch's binding's GOT must name torch's runtime (the resolver's check), not the copy.
 The setup is checked first and FAILS, never skips, when two runtimes are not mapped with the second listed first (the
 condition of the original failure), so this test cannot pass without having exercised it."""
 
+import importlib.util
 import json
 import os
 import shutil
@@ -57,12 +60,23 @@ def _run(script, env=None, args=()):
 _FAKE_RUNTIME = r"""
 static int calls;
 int hipModuleLoadData(void **module, const void *image) { (void)image; calls++; *module = &calls; return 0; }
+int hipGetDevice(int *device) { *device = 0; return 0; }
 int fake_calls(void) { return calls; }
 """
 
+# torch's binding as the dynamic linker sees it: hip* imports through the PLT (lazy JUMP_SLOT entries, bound at their
+# first call, as libc10_hip.so's are), one of them also by address (an eager GLOB_DAT entry)
 _FAKE_BINDING = r"""
 extern int hipModuleLoadData(void **module, const void *image);
+extern int hipGetDevice(int *device);
 void *c10_anchor(void) { return (void *)&hipModuleLoadData; }
+int c10_get_device(void) { int d = -1; return hipGetDevice(&d); }
+"""
+
+# a binding whose hip* imports are all lazy: none bound until it calls them
+_LAZY_BINDING = r"""
+extern int hipGetDevice(int *device);
+int c10_get_device(void) { int d = -1; return hipGetDevice(&d); }
 """
 
 _FOREIGN_BINDING = r"""
@@ -76,25 +90,45 @@ def _cc(src, out, *flags):
     subprocess.run([CC, "-shared", "-fPIC", "-o", str(out), str(c), *flags], check=True)
 
 
+def _linked(core):
+    return (
+        "-L" + str(core),
+        "-l:libamdhip64.so.7",
+        "-Wl,-rpath," + str(core),
+        "-Wl,-z,lazy",
+        "-Wl,-soname,libc10_hip.so",
+    )
+
+
 @pytest.fixture
 def layout(tmp_path):
     """core/: the runtime torch preloads (soname libamdhip64.so.7) and libc10_hip.so linked against it;
     devel/libamdhip64.so: a byte copy of the runtime (another inode), found by its bare name through LD_LIBRARY_PATH;
-    foreign/libc10_hip.so: a binding whose hipModuleLoadData is its own, not a runtime's."""
-    core, devel, foreign = tmp_path / "core", tmp_path / "devel", tmp_path / "foreign"
-    for d in (core, devel, foreign):
+    lazy/libc10_hip.so: a binding whose imports are all lazy; foreign/libc10_hip.so: a binding with no hip* import
+    (its hipModuleLoadData is its own); bare/: a runtime whose soname is the bare name, and bare/libc10_hip.so
+    linked against it (its imports bound to whichever runtime the global scope offers first);
+    broken/libc10_hip.so: a binding cut short (its section headers past the end of the file)."""
+    dirs = {n: tmp_path / n for n in ("core", "devel", "lazy", "foreign", "bare", "broken")}
+    for d in dirs.values():
         d.mkdir()
+    core = dirs["core"]
     _cc(_FAKE_RUNTIME, core / "libamdhip64.so.7", "-Wl,-soname,libamdhip64.so.7")
-    shutil.copyfile(core / "libamdhip64.so.7", devel / "libamdhip64.so")
+    shutil.copyfile(core / "libamdhip64.so.7", dirs["devel"] / "libamdhip64.so")
+    _cc(_FAKE_BINDING, core / "libc10_hip.so", *_linked(core))
+    _cc(_LAZY_BINDING, dirs["lazy"] / "libc10_hip.so", *_linked(core))
+    _cc(_FOREIGN_BINDING, dirs["foreign"] / "libc10_hip.so", "-Wl,-soname,libc10_hip.so")
+    bare = dirs["bare"]
+    _cc(_FAKE_RUNTIME, bare / "libamdhip64.so", "-Wl,-soname,libamdhip64.so")
     _cc(
         _FAKE_BINDING,
-        core / "libc10_hip.so",
-        "-L" + str(core),
-        "-l:libamdhip64.so.7",
-        "-Wl,-rpath," + str(core),
+        bare / "libc10_hip.so",
+        "-L" + str(bare),
+        "-l:libamdhip64.so",
+        "-Wl,-rpath," + str(bare),
         "-Wl,-soname,libc10_hip.so",
     )
-    _cc(_FOREIGN_BINDING, foreign / "libc10_hip.so", "-Wl,-soname,libc10_hip.so")
+    data = (core / "libc10_hip.so").read_bytes()
+    (dirs["broken"] / "libc10_hip.so").write_bytes(data[: len(data) // 2])
     return tmp_path
 
 
@@ -107,18 +141,25 @@ spec.loader.exec_module(hr)
 core = os.path.join(root, "core", "libamdhip64.so.7")
 if case != "foreign":
     ctypes.CDLL(core, mode=ctypes.RTLD_GLOBAL)  # torch's preload (rocm_sdk), by path
-if case in ("binding", "binding_one", "disagree"):
-    ctypes.CDLL(os.path.join(root, "core", "libc10_hip.so"), mode=ctypes.RTLD_GLOBAL)
-if case == "foreign":
-    ctypes.CDLL(os.path.join(root, "foreign", "libc10_hip.so"), mode=ctypes.RTLD_GLOBAL)
-if case in ("binding", "no_binding", "disagree"):
+binding = {"binding": "core", "binding_one": "core", "lazy": "lazy", "lazy_called": "lazy", "foreign": "foreign",
+           "interposed": "bare"}.get(case)
+if binding:
+    path = os.path.join(root, binding, "libc10_hip.so")
+    if case.startswith("lazy"):  # ctypes always binds at load (RTLD_NOW): load it lazily through libc's dlopen
+        libc = ctypes.CDLL(None)
+        libc.dlopen.restype, libc.dlopen.argtypes = ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_int]
+        assert libc.dlopen(path.encode(), os.RTLD_LAZY | os.RTLD_GLOBAL)
+    b = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+if case in ("binding", "lazy_called", "interposed"):
+    b.c10_get_device()  # torch's first device call through the binding: binds that import
+if case in ("binding", "no_binding", "lazy", "lazy_called"):
     ctypes.CDLL("libamdhip64.so")  # hip-python's first call: the bare name, found through LD_LIBRARY_PATH
 copies = hr.mapped(hr.RUNTIME)
 report = {"copies": copies}
-if case in ("binding", "binding_one", "disagree"):
-    report["bound"] = hr.bound_runtimes(os.path.join(root, "core", "libc10_hip.so"))
-if case == "disagree":  # the binding's GOT names the other copy than the lookup finds: the lookup is refused
-    hr.bound_runtimes = lambda path: [os.path.join(root, "devel", "libamdhip64.so")]
+if binding:
+    report["bound"] = hr.bound_runtimes(os.path.join(root, binding, "libc10_hip.so"))
+    # what a lookup through the binding's handle finds (the resolver before the GOT check)
+    report["handle_finds"] = hr._file_of(ctypes.CDLL(os.path.join(root, binding, "libc10_hip.so")).hipModuleLoadData)
 try:
     hip = hr.torch_hip_runtime("test")
 except RuntimeError as e:
@@ -132,54 +173,89 @@ print(json.dumps(report))
 """
 
 
-def _cpu(layout, case):
+def _cpu(layout, case, library_path="devel"):
+    """The CPU script for ``case``; ``LD_LIBRARY_PATH`` lists ``layout/<library_path>`` (none for ``None``), and lazy
+    binding is not overridden (``LD_BIND_NOW`` empty)."""
     return _run(
         _CPU_SCRIPT,
-        env={"LD_LIBRARY_PATH": str(layout / "devel")},
+        env={"LD_LIBRARY_PATH": str(layout / library_path) if library_path else "", "LD_BIND_NOW": ""},
         args=(str(layout), case, str(HIP_RUNTIME)),
     )
 
 
-@pytest.mark.skipif(CC is None, reason="no C compiler for the stand-in libraries")
-def test_two_runtimes_mapped_the_one_torch_is_bound_to_is_taken(layout):
+needs_cc = pytest.mark.skipif(CC is None, reason="no C compiler for the stand-in libraries")
+
+
+@needs_cc
+def test_two_runtimes_mapped_the_one_torchs_binding_is_bound_to_is_taken(layout):
     r = _cpu(layout, "binding")
     core, devel = str(layout / "core" / "libamdhip64.so.7"), str(layout / "devel" / "libamdhip64.so")
     assert sorted(r["copies"]) == sorted([core, devel]), r  # the situation: two runtime copies mapped
     assert "error" not in r, r
+    assert len(r["bound"]) == 1 and os.path.samefile(r["bound"][0], core), r  # the binding's GOT names core
     assert os.path.samefile(r["runtime_file"], core)
     assert r["calls"] == {core: 1, devel: 0}  # the call went to torch's copy, not the other
-    # the binding's GOT names the runtime it was bound to, and that is the one taken
+
+
+@needs_cc
+def test_the_runtime_is_the_one_the_bindings_imports_are_bound_to_not_the_one_its_handle_finds(layout):
+    """The binding links the runtime whose soname is the bare name, but torch's runtime was loaded first into the
+    global scope, so the dynamic linker bound the binding's imports to torch's: its calls go there. A lookup through
+    the binding's handle finds the other copy; the GOT names the one its calls reach."""
+    r = _cpu(layout, "interposed", library_path=None)
+    core, bare = str(layout / "core" / "libamdhip64.so.7"), str(layout / "bare" / "libamdhip64.so")
+    assert sorted(r["copies"]) == sorted([core, bare]), r
+    assert os.path.samefile(r["handle_finds"], bare), r  # the handle's lookup: the copy the binding links
+    assert len(r["bound"]) == 1 and os.path.samefile(r["bound"][0], core), r  # its calls: torch's copy
+    assert os.path.samefile(r["runtime_file"], core) and r["calls"] == {core: 1, bare: 0}, r
+
+
+@needs_cc
+def test_a_lazy_binding_names_its_runtime_once_an_import_is_bound(layout):
+    core = str(layout / "core" / "libamdhip64.so.7")
+    r = _cpu(layout, "lazy")  # no import bound yet, two copies mapped: refused, never guessed
+    assert r["bound"] == [] and len(r["copies"]) == 2, r
+    assert "names none of them" in r.get("error", ""), r
+    r = _cpu(layout, "lazy_called")  # after the binding's first device call
     assert len(r["bound"]) == 1 and os.path.samefile(r["bound"][0], core), r
+    assert os.path.samefile(r["runtime_file"], core), r
 
 
-@pytest.mark.skipif(CC is None, reason="no C compiler for the stand-in libraries")
-def test_a_lookup_that_disagrees_with_the_bindings_got_is_refused(layout):
-    r = _cpu(layout, "disagree")
-    assert "but torch's HIP binding" in r.get("error", "") and "is bound to" in r["error"], r
-
-
-@pytest.mark.skipif(CC is None, reason="no C compiler for the stand-in libraries")
+@needs_cc
 def test_one_runtime_and_a_binding_is_that_runtime(layout):
     r = _cpu(layout, "binding_one")
     core = str(layout / "core" / "libamdhip64.so.7")
     assert r["copies"] == [core] and os.path.samefile(r["runtime_file"], core) and r["calls"] == {core: 1}
-    assert len(r["bound"]) == 1 and os.path.samefile(r["bound"][0], core), r
 
 
-@pytest.mark.skipif(CC is None, reason="no C compiler for the stand-in libraries")
+@needs_cc
 def test_without_torchs_binding_one_runtime_is_taken_and_two_are_refused(layout):
     r = _cpu(layout, "one")
     core = str(layout / "core" / "libamdhip64.so.7")
     assert r["copies"] == [core] and os.path.samefile(r["runtime_file"], core) and r["calls"] == {core: 1}
     r = _cpu(layout, "no_binding")
     assert len(r["copies"]) == 2
-    assert "torch's HIP binding is not mapped and 2 HIP runtime copies are" in r.get("error", ""), r
+    assert "names none of them" in r.get("error", "") and "not mapped" in r["error"], r
 
 
-@pytest.mark.skipif(CC is None, reason="no C compiler for the stand-in libraries")
-def test_a_binding_whose_function_is_not_the_runtimes_is_refused(layout):
+@needs_cc
+def test_a_binding_with_no_hip_import_and_no_runtime_is_refused(layout):
     r = _cpu(layout, "foreign")
-    assert "resolved outside the HIP runtime" in r.get("error", ""), r
+    assert r["bound"] == [] and r["copies"] == [], r
+    assert "0 HIP runtime copies are mapped" in r.get("error", ""), r
+
+
+@needs_cc
+def test_a_binding_that_cannot_be_parsed_names_no_runtime_and_does_not_raise(layout):
+    spec = importlib.util.spec_from_file_location("hip_runtime_parse", HIP_RUNTIME)
+    hr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hr)
+    assert hr._got_imports(str(layout / "broken" / "libc10_hip.so"), "hip") == []
+    assert hr._got_imports(str(layout / "core" / "nothing-here.so"), "hip") == []
+    (layout / "core" / "garbage.so").write_bytes(b"\x7fELF\x02\x01" + b"\xff" * 58)
+    assert hr._got_imports(str(layout / "core" / "garbage.so"), "hip") == []
+    names = [n for n, _ in hr._got_imports(str(layout / "core" / "libc10_hip.so"), "hip")]
+    assert sorted(set(names)) == ["hipGetDevice", "hipModuleLoadData"], names
 
 
 # ---- MI355X: a second copy of torch's own runtime, then the kernels -------------------------------------------------
@@ -281,3 +357,7 @@ def test_the_indexer_kernels_run_with_a_second_runtime_mapped(tmp_path, mode):
     differ, outside = _outside_the_tie_rule(q, k, w, want, got)
     assert not outside, f"{len(outside)} rows outside the tie rule (of {len(differ)} that differ)"
     _rows_are_selections(got, s)
+    # deterministic: this process's selection on the same inputs is bitwise the other process's
+    import primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel as dsa
+
+    assert torch.equal(dsa.dsa_indexer_topk(q, k, w, 2048), got)

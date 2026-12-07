@@ -127,6 +127,7 @@ def dsa_indexer_topk(
     """The top-k indices ``[1, s, index_topk]`` (int64), or ``None``, and the naive path runs: outside the kernels'
     limits (logged once per shape), under CUDA-graph capture, at a length whose workspace did not fit (logged once),
     or once the kernels failed to load or launch on this device (logged; the device then stays on the naive path).
+    Any other error at a call propagates: it is not the kernels' to hide.
     """
     if not in_regime(q, k, weights, index_topk):
         _note_outside(q, k, weights, index_topk)
@@ -163,10 +164,8 @@ def dsa_indexer_topk(
     except ValueError as e:  # the wrapper's check of this call's inputs: this call only
         _note_once(("refused", str(e)), "DSA indexer kernel refused a call (%s): fused_qk_topk_naive runs", e)
         return None
-    except (
-        OSError,
-        RuntimeError,
-    ) as e:  # a launch failure, or a device fault surfacing here: off for this device
+    except _kernel.KernelError as e:  # the runtime refused a launch, or no workspace: off for this device
+        # any other error (a fault of an earlier kernel surfacing here, a failed copy) is not the kernels' to hide
         _FAILED.add(index)
         _kernel.release(index)
         log.warning("DSA indexer kernel failed on %s (%s): fused_qk_topk_naive runs from now on", q.device, e)

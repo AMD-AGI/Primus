@@ -35,7 +35,7 @@ indexer's scores and top-k run as two kernels on MI355X (``dsa_indexer_kernel``)
 from __future__ import annotations
 
 import functools
-from typing import Optional
+from typing import Callable, Optional, Union
 
 import torch
 import torch.nn.functional as F
@@ -190,15 +190,16 @@ class MistralLarge4Indexer(MegatronModule):
         x: torch.Tensor,
         positions: torch.Tensor,
         freqs: Optional[torch.Tensor],
-        causal: Optional[torch.Tensor] = None,
+        causal: Optional[Union[torch.Tensor, Callable[[], torch.Tensor]]] = None,
         log_pos: Optional[torch.Tensor] = None,
         inv_freq: Optional[torch.Tensor] = None,
         causal_is_plain: bool = False,
     ) -> torch.Tensor:
-        """x [s, b, h] (full sequence), positions [s], ``causal`` the [s, s] additive causal mask
-        (built here when not given); returns top-k indices [b, s, k] (-1 = none). The DSA indexer
-        kernels apply the plain causal mask themselves, so they run only when ``causal`` is not given
-        or the caller states it is that mask (``causal_is_plain``); any other mask runs the naive path."""
+        """x [s, b, h] (full sequence), positions [s], ``causal`` the [s, s] additive causal mask, or a
+        function that returns it, called only when the naive path runs (built here when not given);
+        returns top-k indices [b, s, k] (-1 = none). The DSA indexer kernels apply the plain causal mask
+        themselves, so they run only when ``causal`` is not given or the caller states it is that mask
+        (``causal_is_plain``); any other mask runs the naive path."""
         s, b, h = x.shape
         q = F.layer_norm(x, (h,), self.q_norm_weight.to(x.dtype), self.q_norm_bias.to(x.dtype), self.eps)
         q = F.linear(q, self.wq_b.to(x.dtype)).reshape(s, b, self.n_heads, self.head_dim)
@@ -221,12 +222,13 @@ class MistralLarge4Indexer(MegatronModule):
             else None
         )
         if topk is None:
+            mask = causal() if callable(causal) else causal
             _, topk = fused_qk_topk_naive(
                 q.float(),
                 k.float(),
                 weights,
                 self.topk,
-                mask=causal if causal is not None else _causal_mask(s, s, x.device),
+                mask=mask if mask is not None else _causal_mask(s, s, x.device),
                 use_relu=True,
             )
         return topk
@@ -426,7 +428,11 @@ class MistralLarge4Attention(MLASelfAttention):
         if self.has_indexer:
             x = self._sp_gather(hidden_states)
             s = x.size(0)
-            causal = self._cached(ctx, "causal_add", lambda: _causal_mask(s, s, x.device)).to(x.device)
+
+            # the additive mask only if the naive path runs (the kernels apply it themselves): 256 MiB at 8192
+            def causal():
+                return self._cached(ctx, "causal_add", lambda: _causal_mask(s, s, x.device)).to(x.device)
+
             if not getattr(self, "_indexer_checked", False):
                 self._check_indexer_loaded()
             topk = self.indexer(
