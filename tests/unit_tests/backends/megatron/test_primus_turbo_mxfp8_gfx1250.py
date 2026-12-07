@@ -146,9 +146,9 @@ def test_weight_grad_bridge_allocates_no_gradient_for_the_transposed_copy(monkey
     """The transposed weight copy only feeds the forward GEMM: the bridge's backward must not have autograd zero a
     weight-sized gradient for it (it did, on every backward of every bridged weight)."""
     monkeypatch.setattr(primus_turbo_ext, "_is_gfx1250", lambda: False)
-    weight = _weight((24, 40), torch.float32)
-    q, q_t = torch.randn(24, 40), torch.randn(40, 24)
-    x = torch.randn(6, 40, requires_grad=True)
+    weight = _weight((24, 40), torch.float32, device="cuda")  # the bridge's dummy wgrad is on the GPU
+    q, q_t = torch.randn(24, 40, device="cuda"), torch.randn(40, 24, device="cuda")
+    x = torch.randn(6, 40, device="cuda", requires_grad=True)
     bridged_x, pair = _bridge_weight_grad(x, weight, PrimusTurboQuantizedTensorPair(data=q, data_t=q_t))
     out = bridged_x @ pair.data.t()  # the forward GEMM would read pair.data_t; only pair.data gets a gradient
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True) as prof:
