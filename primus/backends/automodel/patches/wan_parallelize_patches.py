@@ -11,8 +11,11 @@ Not gated by a setting, since with ``activation_checkpointing: true`` and no
 when the config names a transformer other than Wan.
 """
 
+from primus.backends.automodel import options
 from primus.backends.automodel.patches._conditions import transformer_is
 from primus.core.patches import PatchContext, register_patch
+
+options.declare("primus_wan", "ac_keep_self_attention", "ac_keep_ffn_up", "ac_keep_qkv")
 
 
 @register_patch(

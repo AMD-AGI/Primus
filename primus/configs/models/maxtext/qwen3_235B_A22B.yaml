@@ -1,0 +1,5 @@
+extends:
+  - model_base.yaml
+
+model_name: "qwen3-235b-a22b"
+tokenizer_path: "Qwen/Qwen3-235B-A22B"
