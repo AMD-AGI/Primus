@@ -31,6 +31,7 @@ import os
 import torch
 
 from primus.backends.megatron.core.transformer.mistral_large4.hip_runtime import (
+    RuntimeChoiceError,
     torch_hip_runtime,
 )
 
@@ -50,9 +51,10 @@ _SELECT_OBJECT, _SELECT_KERNEL = "k1c2_select.co", b"k1c2_select"
 
 
 class KernelError(RuntimeError):
-    """The kernels' own failure at a call: the runtime refused a launch, or there is no workspace to launch on. The
-    caller turns the kernels off for the device; any other error at a call is not the kernels' and propagates.
-    """
+    """The kernels' own failure: no unambiguous runtime, the runtime refused a code object or a launch, or there is no
+    workspace to launch on. The caller turns the kernels off for the device; any other error is not the kernels' and
+    propagates. A refusal by the runtime is cleared from its per-thread last error first, so torch's next launch check
+    does not report it against an unrelated operation."""
 
 
 _HELD = {}  # device index -> the workspace, fp32 [1, S, S]: the only lasting reference to it
@@ -67,7 +69,10 @@ def _runtime_library():
     path) can be mapped and listed first, and a code object loaded there is unknown to torch's runtime."""
     if _HIP:
         return _HIP[0]
-    hip = torch_hip_runtime("dsa_indexer_kernel")
+    try:
+        hip = torch_hip_runtime("dsa_indexer_kernel")
+    except RuntimeChoiceError as e:
+        raise KernelError(str(e)) from None
     hip.hipModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
     hip.hipModuleLoadData.restype = ctypes.c_int
     hip.hipModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
@@ -82,6 +87,8 @@ def _runtime_library():
         ]
     )
     hip.hipModuleLaunchKernel.restype = ctypes.c_int
+    hip.hipGetLastError.argtypes = []
+    hip.hipGetLastError.restype = ctypes.c_int
     _HIP.append(hip)
     return hip
 
@@ -95,11 +102,17 @@ def _load(hip, name, kernel):
     function = ctypes.c_void_p()
     rc = hip.hipModuleLoadData(ctypes.byref(module), image_buf)
     if rc != 0:
-        raise RuntimeError("dsa_indexer_kernel: hipModuleLoadData returned %d for %s" % (rc, name))
+        _refused(hip, "hipModuleLoadData returned %d for %s" % (rc, name))
     rc = hip.hipModuleGetFunction(ctypes.byref(function), module, kernel)
     if rc != 0:
-        raise RuntimeError("dsa_indexer_kernel: hipModuleGetFunction returned %d for %s" % (rc, name))
+        _refused(hip, "hipModuleGetFunction returned %d for %s" % (rc, name))
     return image_buf, module, function
+
+
+def _refused(hip, what):
+    """Raise KernelError for a call the runtime refused, after clearing the runtime's per-thread last error."""
+    hip.hipGetLastError()
+    raise KernelError("dsa_indexer_kernel: " + what)
 
 
 def _modules(index, dev):
@@ -228,9 +241,7 @@ def build(s, b, device):
         )
         rc = launch(score_fn, score_grid_x, score_grid_y, 1, SCORE_THREADS, 1, 1, 0, stream, params, None)
         if rc != 0:
-            raise KernelError(
-                "dsa_indexer_kernel: hipModuleLaunchKernel returned %d for the score kernel" % rc
-            )
+            _refused(_runtime_library(), "hipModuleLaunchKernel returned %d for the score kernel" % rc)
 
     def launch_select(idx):
         stream = torch.cuda.current_stream(dev).cuda_stream
@@ -240,9 +251,7 @@ def build(s, b, device):
         params = (ctypes.c_void_p * 3)(ctypes.addressof(a_m), ctypes.addressof(a_o), ctypes.addressof(a_s))
         rc = launch(select_fn, s, 1, 1, SELECT_THREADS, 1, 1, 0, stream, params, None)
         if rc != 0:
-            raise KernelError(
-                "dsa_indexer_kernel: hipModuleLaunchKernel returned %d for the select kernel" % rc
-            )
+            _refused(_runtime_library(), "hipModuleLaunchKernel returned %d for the select kernel" % rc)
 
     def whole(q, k, w):
         guard(q, k, w)

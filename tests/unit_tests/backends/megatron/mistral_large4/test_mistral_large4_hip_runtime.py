@@ -142,7 +142,7 @@ core = os.path.join(root, "core", "libamdhip64.so.7")
 if case != "foreign":
     ctypes.CDLL(core, mode=ctypes.RTLD_GLOBAL)  # torch's preload (rocm_sdk), by path
 binding = {"binding": "core", "binding_one": "core", "lazy": "lazy", "lazy_called": "lazy", "foreign": "foreign",
-           "interposed": "bare"}.get(case)
+           "interposed": "bare", "replaced": "core"}.get(case)
 if binding:
     path = os.path.join(root, binding, "libc10_hip.so")
     if case.startswith("lazy"):  # ctypes always binds at load (RTLD_NOW): load it lazily through libc's dlopen
@@ -150,10 +150,14 @@ if binding:
         libc.dlopen.restype, libc.dlopen.argtypes = ctypes.c_void_p, [ctypes.c_char_p, ctypes.c_int]
         assert libc.dlopen(path.encode(), os.RTLD_LAZY | os.RTLD_GLOBAL)
     b = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
-if case in ("binding", "lazy_called", "interposed"):
+if case in ("binding", "lazy_called", "interposed", "replaced"):
     b.c10_get_device()  # torch's first device call through the binding: binds that import
-if case in ("binding", "no_binding", "lazy", "lazy_called"):
+if case in ("binding", "no_binding", "lazy", "lazy_called", "replaced"):
     ctypes.CDLL("libamdhip64.so")  # hip-python's first call: the bare name, found through LD_LIBRARY_PATH
+if case == "replaced":  # torch's runtime replaced on disk after it was loaded (an in-place upgrade): a new inode
+    import shutil
+    shutil.copyfile(os.path.join(root, "devel", "libamdhip64.so"), core + ".new")
+    os.replace(core + ".new", core)
 copies = hr.mapped(hr.RUNTIME)
 report = {"copies": copies}
 if binding:
@@ -168,7 +172,8 @@ else:
     module = ctypes.c_void_p()
     hip.hipModuleLoadData(ctypes.byref(module), None)
     report["runtime_file"] = hip.runtime_file
-    report["calls"] = {p: ctypes.CDLL(p).fake_calls() for p in copies}
+    report["copies_after"] = hr.mapped(hr.RUNTIME)
+    report["calls"] = {p: ctypes.CDLL(p, mode=os.RTLD_NOLOAD).fake_calls() for p in copies}
 print(json.dumps(report))
 """
 
@@ -208,6 +213,17 @@ def test_the_runtime_is_the_one_the_bindings_imports_are_bound_to_not_the_one_it
     assert os.path.samefile(r["handle_finds"], bare), r  # the handle's lookup: the copy the binding links
     assert len(r["bound"]) == 1 and os.path.samefile(r["bound"][0], core), r  # its calls: torch's copy
     assert os.path.samefile(r["runtime_file"], core) and r["calls"] == {core: 1, bare: 0}, r
+
+
+@needs_cc
+def test_a_runtime_replaced_on_disk_after_loading_is_not_mapped_again(layout):
+    """An in-place upgrade gives the path a new inode: the resolver opens only what is mapped (RTLD_NOLOAD), so the
+    loaded runtime is used and no third copy is mapped."""
+    r = _cpu(layout, "replaced")
+    core = str(layout / "core" / "libamdhip64.so.7")
+    assert "error" not in r, r
+    assert sorted(r["copies_after"]) == sorted(r["copies"]) and len(r["copies"]) == 2, r  # no third copy
+    assert r["runtime_file"] == core and r["calls"][core] == 1, r  # the call went to the loaded object
 
 
 @needs_cc

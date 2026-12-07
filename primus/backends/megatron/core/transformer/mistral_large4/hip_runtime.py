@@ -22,8 +22,9 @@ binding's GOT when it bound them, and the file those addresses lie in (``dladdr`
 (``bound_runtimes``). Python loads torch's extensions with ``RTLD_NOW``, so the binding's imports are bound when torch
 is imported; a binding loaded lazily has an import bound at its first call. One runtime file found that way is taken. When none can be read (no binding
 mapped, no import bound yet, a binding the parser cannot read, another architecture), the runtime is taken only if
-exactly one copy is mapped; with several, or with imports bound to several files, it refuses (``RuntimeError``),
-never guessing. A runtime handle or a pointer cannot tell two copies apart: the copies are the same code over one
+exactly one copy is mapped; with several, or with imports bound to several objects, it refuses
+(``RuntimeChoiceError``), never guessing. Mapped libraries are opened again only with ``RTLD_NOLOAD``, so a file
+replaced on disk since it was loaded is never mapped as another copy. A runtime handle or a pointer cannot tell two copies apart: the copies are the same code over one
 HSA runtime, so each accepts the other's streams and knows the other's memory. The choice is made once per process.
 """
 
@@ -31,13 +32,18 @@ import ctypes
 import os
 import struct
 
-__all__ = ["torch_hip_runtime", "bound_runtimes", "mapped"]
+__all__ = ["torch_hip_runtime", "bound_runtimes", "mapped", "RuntimeChoiceError"]
 
 RUNTIME = "libamdhip64.so"
 # torch's own HIP binding libraries (ROCm builds): each is linked against the runtime torch uses
 BINDINGS = ("libc10_hip.so", "libtorch_hip.so")
 
 _RESOLVED = []  # (the library path to open, the runtime file), once per process
+
+
+class RuntimeChoiceError(RuntimeError):
+    """No unambiguous HIP runtime: torch_hip_runtime refuses rather than guess (module docstring)."""
+
 
 # ELF64 on x86-64: the relocation types that write a symbol's address into the GOT (R_X86_64_64, GLOB_DAT, JUMP_SLOT)
 _EM_X86_64 = 62
@@ -72,8 +78,8 @@ def mapped(prefix):
     return paths
 
 
-def _file_of(function):
-    """The file a resolved function lives in (``dladdr``), or ``None``."""
+def _object_of(function):
+    """``(file, base)`` of the mapped object a resolved function lives in (``dladdr``), or ``(None, None)``."""
     try:
         dladdr = ctypes.CDLL(None).dladdr
     except AttributeError:
@@ -82,8 +88,23 @@ def _file_of(function):
     dladdr.restype = ctypes.c_int
     info = _DlInfo()
     if dladdr(ctypes.cast(function, ctypes.c_void_p), ctypes.byref(info)) == 0 or not info.dli_fname:
-        return None
-    return os.fsdecode(info.dli_fname)
+        return None, None
+    return os.fsdecode(info.dli_fname), info.dli_fbase
+
+
+def _file_of(function):
+    """The file a resolved function lives in (``dladdr``), or ``None``."""
+    return _object_of(function)[0]
+
+
+def _open(path):
+    """The already-mapped library at ``path``, never a new mapping (``RTLD_NOLOAD``: a file replaced on disk since it
+    was loaded is not loaded again; the loaded one, found by its name, is returned). ``RuntimeChoiceError`` when it is
+    not mapped."""
+    try:
+        return ctypes.CDLL(path, mode=os.RTLD_NOLOAD | os.RTLD_LOCAL)
+    except OSError as e:
+        raise RuntimeChoiceError("%s is not mapped in this process (%s)" % (path, e)) from None
 
 
 class _LinkMap(ctypes.Structure):
@@ -109,8 +130,8 @@ def _load_bias(library):
     dlinfo.restype = ctypes.c_int
     lm = ctypes.POINTER(_LinkMap)()
     try:
-        handle = ctypes.CDLL(library)._handle
-    except OSError:
+        handle = _open(library)._handle
+    except RuntimeChoiceError:
         return None
     if dlinfo(handle, _RTLD_DI_LINKMAP, ctypes.byref(lm)) != 0 or not lm:
         return None
@@ -173,31 +194,29 @@ def _writable_ranges(path):
         return []
 
 
-def bound_runtimes(binding):
-    """The runtime files that the mapped ``binding``'s bound ``hip*`` imports point into: the runtime the dynamic
-    linker bound it to. Empty when none can be read (no such imports, another architecture, a file it cannot parse,
-    or none bound yet: an unbound lazy import still points into the binding's own PLT). Only GOT slots inside the
-    binding's writable segments are read."""
+def bound_objects(binding):
+    """``[(file, base)]``: the mapped runtime objects that the mapped ``binding``'s bound ``hip*`` imports point into,
+    one per load base: the runtime the dynamic linker bound it to. Empty when none can be read (no such imports,
+    another architecture, a file it cannot parse, or none bound yet: an unbound lazy import still points into the
+    binding's own PLT). Only GOT slots inside the binding's writable segments are read."""
     bias = _load_bias(binding)
     if bias is None:
         return []
     writable = _writable_ranges(binding)
-    files = []
+    found = []
     for _, offset in _got_imports(binding, "hip"):
         if not any(lo <= offset and offset + 8 <= hi for lo, hi in writable):
             continue
         target = ctypes.c_void_p.from_address(bias + offset).value
-        where = _file_of(target) if target else None
-        if where and os.path.basename(where).startswith(RUNTIME) and where not in files:
-            files.append(where)
-    return files
+        where, base = _object_of(target) if target else (None, None)
+        if where and os.path.basename(where).startswith(RUNTIME) and base not in [b for _, b in found]:
+            found.append((where, base))
+    return found
 
 
-def _same_file(a, b):
-    try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return False
+def bound_runtimes(binding):
+    """The runtime files of ``bound_objects(binding)``."""
+    return [f for f, _ in bound_objects(binding)]
 
 
 def _resolve(who):
@@ -207,33 +226,30 @@ def _resolve(who):
     bindings = [path for name in BINDINGS for path in mapped(name)]
     bound = []
     for binding in bindings:
-        for f in bound_runtimes(binding):
-            if not any(_same_file(f, b) for b in bound):
-                bound.append(f)
+        for f, base in bound_objects(binding):
+            if base not in [b for _, b in bound]:
+                bound.append((f, base))
     if len(bound) > 1:
-        raise RuntimeError(
-            "%s: torch's HIP bindings %s are bound to %d runtime files %s: cannot tell which one torch calls"
-            % (who, bindings, len(bound), bound)
+        raise RuntimeChoiceError(
+            "%s: torch's HIP bindings %s are bound to %d runtime objects %s: cannot tell which one torch calls"
+            % (who, bindings, len(bound), [f for f, _ in bound])
         )
     if bound:
-        runtime = bound[0]  # the file torch's binding calls
+        runtime, base = bound[0]  # the object torch's binding calls
     elif len(runtimes) == 1:
-        runtime = runtimes[0]  # one copy mapped: no other to confuse it with
+        runtime, base = runtimes[0], None  # one copy mapped: no other to confuse it with
     else:
-        raise RuntimeError(
+        raise RuntimeChoiceError(
             "%s: %d HIP runtime copies are mapped (%s) and torch's HIP binding names none of them (%s): cannot tell "
             "which one torch calls"
             % (who, len(runtimes), runtimes, "no import bound yet" if bindings else "not mapped")
         )
-    if not os.path.exists(runtime):
-        raise RuntimeError(
-            "%s: the HIP runtime torch calls, %r, was replaced on disk after it was loaded" % (who, runtime)
-        )
-    where = _file_of(ctypes.CDLL(runtime).hipModuleLoadData)  # already mapped: the same handle
-    if where is None or not _same_file(where, runtime):
-        raise RuntimeError(
-            "%s: hipModuleLoadData of %r resolved outside it (%r); mapped runtime copies: %s"
-            % (who, runtime, where, runtimes)
+    where, at = _object_of(_open(runtime).hipModuleLoadData)
+    # the handle opened by name must be the object the GOT names (the same load base), never another mapping
+    if where is None or not os.path.basename(where).startswith(RUNTIME) or (base is not None and at != base):
+        raise RuntimeChoiceError(
+            "%s: %r opened by its name is not the runtime object torch's binding calls (hipModuleLoadData in %r at "
+            "%s, the binding's at %s); mapped runtime copies: %s" % (who, runtime, where, at, base, runtimes)
         )
     _RESOLVED.append((runtime, runtime))
     return _RESOLVED[0]
@@ -243,8 +259,8 @@ def torch_hip_runtime(who):
     """A ``ctypes.CDLL`` whose ``hip*`` functions are those of the HIP runtime torch is bound to, NOT the first
     ``libamdhip64`` mapped (module docstring); ``.runtime_file`` names that runtime's file. Each call returns a new
     ``CDLL`` object on the same handle, so each caller sets its own function prototypes. ``who`` prefixes the errors
-    (``RuntimeError``: no unambiguous runtime, or the functions found are not the runtime's)."""
+    (``RuntimeChoiceError``: no unambiguous runtime, or the functions found are not the runtime's)."""
     library, runtime_file = _resolve(who)
-    hip = ctypes.CDLL(library)
+    hip = _open(library)
     hip.runtime_file = runtime_file
     return hip

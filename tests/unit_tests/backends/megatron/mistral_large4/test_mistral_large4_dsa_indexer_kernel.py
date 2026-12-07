@@ -18,6 +18,7 @@ import os
 import struct
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -244,6 +245,81 @@ def test_the_causal_mask_is_built_only_when_the_naive_path_runs(monkeypatch):
     assert built == [1]  # the naive path ran: the mask, once
 
 
+@pytest.mark.parametrize(
+    "error, caught",
+    [
+        (RuntimeError("HIP error at the workspace"), False),
+        (dsa._kernel.KernelError("hipModuleLoadData returned 1"), True),
+    ],
+)
+def test_only_the_loaders_own_failure_turns_the_kernels_off_while_building(monkeypatch, error, caught):
+    monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def build(s, device):
+        raise error
+
+    monkeypatch.setattr(dsa, "_arm", build)
+    q, k, w = _inputs(2304, "cpu")
+    if caught:
+        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None and dsa._FAILED == {None}
+    else:
+        with pytest.raises(RuntimeError, match="workspace"):
+            dsa.dsa_indexer_topk(q, k, w, TOPK)
+        assert not dsa._FAILED
+
+
+def test_a_refused_load_clears_the_runtimes_last_error():
+    cleared = []
+
+    def refuse(module, image):
+        return 1  # hipErrorInvalidValue
+
+    hip = types.SimpleNamespace(hipModuleLoadData=refuse, hipGetLastError=lambda: cleared.append(1) or 1)
+    with pytest.raises(dsa._kernel.KernelError, match="hipModuleLoadData returned 1"):
+        dsa._kernel._load(hip, dsa._kernel._SCORE_OBJECT, dsa._kernel._SCORE_KERNEL)
+    assert cleared == [1]  # torch's next launch check does not see it
+
+
+def test_slots_past_a_rows_causal_keys_hold_minus_one_as_on_the_naive_path(monkeypatch):
+    monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    s = 2304
+    out = (torch.arange(TOPK).view(1, 1, -1) + torch.zeros(1, s, 1, dtype=torch.long)).to(torch.int32)
+    monkeypatch.setattr(
+        dsa, "_arm", lambda n, d: lambda *a: out.clone()
+    )  # row i: keys 0..2047, past i when i < 2047
+    q, k, w = _inputs(s, "cpu")
+    got = dsa.dsa_indexer_topk(q, k, w, TOPK)
+    assert got.dtype == torch.int64
+    assert torch.equal(got[0, 5, :6], torch.arange(6)) and bool((got[0, 5, 6:] == -1).all())
+    assert torch.equal(got[0, TOPK - 1], torch.arange(TOPK))  # a row with 2048 causal keys: all of them
+    assert torch.equal(got[0, s - 1], torch.arange(TOPK))
+
+
+def test_the_attentions_indexer_path_runs_the_kernels_without_building_the_mask(monkeypatch):
+    """MistralLarge4Attention._keep, the kernels' one call site: with the switch on the indexer reaches the kernels
+    (causal_is_plain) and the additive mask is never built."""
+    seen = []
+    monkeypatch.setattr(
+        attention,
+        "dsa_indexer_topk",
+        lambda q, k, w, topk: seen.append(tuple(q.shape))
+        or torch.zeros(1, q.size(0), topk, dtype=torch.long),
+    )
+    ix = _indexer(True)
+    ix.use_rope = False
+    s = 12
+    layer = attention.MistralLarge4Attention.__new__(attention.MistralLarge4Attention)
+    torch.nn.Module.__init__(layer)
+    layer.indexer, layer.has_indexer, layer.layer_idx, layer._indexer_checked = ix, True, 0, True
+    layer._sp_gather = lambda h: h
+    ctx = {"positions": torch.arange(s), "freqs": None, "topk": {}, "keep": {}}
+    keep = layer._keep(torch.randn(s, 1, ix.config.hidden_size), ctx)
+    assert seen == [(s, 1, ix.n_heads, ix.head_dim)]  # the kernels ran, once
+    assert "causal_add" not in ctx and tuple(keep.shape) == (1, s, s)  # no additive mask was built
+
+
 def test_the_kernels_run_only_on_the_plain_causal_mask(monkeypatch):
     seen = []
     monkeypatch.setattr(attention, "dsa_indexer_topk", lambda *a: seen.append(1))
@@ -282,10 +358,10 @@ def test_the_generators_emit_the_committed_text(stem):
 LLVM = Path(os.environ.get("ROCM_PATH", "/opt/rocm")) / "llvm" / "bin"
 
 
-@requires_gfx950
 @pytest.mark.skipif(not (LLVM / "clang").exists(), reason="no ROCm LLVM to assemble with")
 @pytest.mark.parametrize("stem", ["k1v0", "k1c2_select"])
 def test_the_code_objects_rebuild_from_the_committed_text(tmp_path, stem):
+    """Assembling needs only ROCm LLVM, no GPU."""
     o, co = tmp_path / f"{stem}.o", tmp_path / f"{stem}.co"
     subprocess.run(
         [
@@ -304,6 +380,10 @@ def test_the_code_objects_rebuild_from_the_committed_text(tmp_path, stem):
     )
     subprocess.run([str(LLVM / "ld.lld"), "-shared", str(o), "-o", str(co)], check=True)
     built, shipped = _sections(co.read_bytes()), _sections((KDIR / f"{stem}.co").read_bytes())
+    # the ELF header's flags (the target ID: gfx950, xnack, sramecc) equal
+    assert struct.unpack_from("<I", co.read_bytes(), 0x30) == struct.unpack_from(
+        "<I", (KDIR / f"{stem}.co").read_bytes(), 0x30
+    )
     # every section equal but the toolchain's own identification (.comment: the LLVM version string)
     assert set(built) == set(shipped)
     assert [n for n in built if n != ".comment" and built[n] != shipped[n]] == []
@@ -422,7 +502,7 @@ def test_a_longer_length_that_does_not_fit_keeps_the_shorter_ones_running(monkey
         assert dsa.dsa_indexer_topk(q8, k8, w8, TOPK) is None and (8192, dev) in dsa._NO_ROOM
     assert tuple(kernel._HELD[dev].shape) == held  # the shorter buffer is back
     again = dsa.dsa_indexer_topk(q, k, w, TOPK)  # and the shorter length still runs, with the same selection
-    assert again is not None and not _outside_the_tie_rule(q, k, w, first, again)[1]
+    assert again is not None and torch.equal(again, first)  # the kernels against themselves: bitwise
 
 
 @requires_gfx950
@@ -478,14 +558,15 @@ def test_a_call_on_another_stream_is_ordered_after_the_last_use():
     with torch.cuda.stream(side):
         again = dsa.dsa_indexer_topk(q, k, w, TOPK)
     torch.cuda.current_stream().wait_stream(side)
-    assert again is not None and not _outside_the_tie_rule(q, k, w, first, again)[1]
+    assert again is not None and torch.equal(again, first)  # the kernels against themselves: bitwise
     assert dsa._kernel._LAST_STREAM[torch.cuda.current_device()] == side
 
 
 @requires_gfx950
 def test_the_indexer_runs_the_kernels_end_to_end(monkeypatch):
     """The model's indexer at the release's indexer shape (32 heads of 128, top-k 2048), bf16 on MI355X: with the
-    switch on its top-k comes from the kernels and equals the switch-off top-k except at ties."""
+    switch on its top-k comes from the kernels; at least 99% of its rows hold the switch-off top-k's set (the others
+    differ at ties, which the tie-rule tests above check at the kernels' own inputs)."""
     cfg = dataclasses.replace(
         build_config(), index_n_heads=H, index_head_dim=D, index_topk=TOPK, params_dtype=torch.bfloat16
     )

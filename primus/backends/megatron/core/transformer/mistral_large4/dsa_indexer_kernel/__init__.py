@@ -121,13 +121,21 @@ def _note_outside(q, k, weights, index_topk):
     )
 
 
+def _pad(topk):
+    """-1 in the slots past each row's causal keys, as ``fused_qk_topk_naive`` gives them: a row with fewer than
+    ``index_topk`` earlier keys fills its other slots with keys past the query in the kernels' output."""
+    rows = torch.arange(topk.size(1), device=topk.device).view(1, -1, 1)
+    return topk.masked_fill_(topk > rows, -1)
+
+
 def dsa_indexer_topk(
     q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor, index_topk: int
 ) -> Optional[torch.Tensor]:
     """The top-k indices ``[1, s, index_topk]`` (int64), or ``None``, and the naive path runs: outside the kernels'
     limits (logged once per shape), under CUDA-graph capture, at a length whose workspace did not fit (logged once),
     or once the kernels failed to load or launch on this device (logged; the device then stays on the naive path).
-    Any other error at a call propagates: it is not the kernels' to hide.
+    Any other error at a call propagates: it is not the kernels' to hide. Slots past a row's causal keys hold -1, as
+    the naive path's do.
     """
     if not in_regime(q, k, weights, index_topk):
         _note_outside(q, k, weights, index_topk)
@@ -150,7 +158,9 @@ def dsa_indexer_topk(
             q.device,
         )
         return None
-    except (OSError, RuntimeError, ValueError) as e:
+    except (OSError, ValueError, _kernel.KernelError) as e:  # the loader's own: no code object, a refusal
+        # any other error while building (a fault of an earlier kernel surfacing at the workspace's allocation) is
+        # not the kernels' to hide
         _FAILED.add(index)
         log.warning(
             "DSA indexer kernel not loaded on %s (%s): fused_qk_topk_naive runs from now on", q.device, e
@@ -158,7 +168,7 @@ def dsa_indexer_topk(
         return None
     try:
         with torch.no_grad():
-            return f(q.contiguous(), k.contiguous(), weights.contiguous()).long()
+            return _pad(f(q.contiguous(), k.contiguous(), weights.contiguous()).long())
     except torch.cuda.OutOfMemoryError:
         return None  # a per-call allocation (the output, a copy): this call only
     except ValueError as e:  # the wrapper's check of this call's inputs: this call only
