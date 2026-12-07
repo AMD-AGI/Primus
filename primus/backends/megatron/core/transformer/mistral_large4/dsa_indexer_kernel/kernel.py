@@ -16,8 +16,8 @@
   address at its own call.
 * ``f``: checks the inputs' metadata, allocates the output, launches the score kernel into the workspace and the select
   kernel from it into the output, on the current stream, with nothing allocated between the two launches. A row with
-  fewer than 2048 causal keys holds all of them, and its other slots name keys past the query, as ``torch.topk`` over
-  the masked scores does; the attention's causal mask drops those.
+  fewer than 2048 causal keys holds all of them, and its other slots hold -1, as ``fused_qk_topk_naive``'s
+  do.
 
 A call on another stream than the workspace's last use (at first, the stream it was allocated on) waits for that
 stream first and records itself on the buffer, so the calls stay ordered and the allocator keeps the buffer while
@@ -103,15 +103,29 @@ def _load(hip, name, kernel):
     function = ctypes.c_void_p()
     rc = hip.hipModuleLoadData(ctypes.byref(module), image_buf)
     if rc != 0:
-        _refused(hip, "hipModuleLoadData returned %d for %s" % (rc, name))
+        _refused(hip, rc, "hipModuleLoadData returned %d for %s" % (rc, name))
     rc = hip.hipModuleGetFunction(ctypes.byref(function), module, kernel)
     if rc != 0:
-        _refused(hip, "hipModuleGetFunction returned %d for %s" % (rc, name))
+        _refused(hip, rc, "hipModuleGetFunction returned %d for %s" % (rc, name))
     return image_buf, module, function
 
 
-def _refused(hip, what):
-    """Raise KernelError for a call the runtime refused, after clearing the runtime's per-thread last error."""
+# HIP's error codes for a fault of a kernel that ran before (sticky: the context is lost), not a refusal of this call
+# (hip_runtime_api.h): hipErrorECCNotCorrectable 214, hipErrorIllegalAddress 700, hipErrorAssert 710,
+# hipErrorHardwareStackError 714, hipErrorIllegalInstruction 715, hipErrorMisalignedAddress 716,
+# hipErrorInvalidAddressSpace 717, hipErrorInvalidPc 718, hipErrorLaunchFailure 719. The rest of 700-719 are refusals
+# of the call (701 hipErrorLaunchOutOfResources, 702 hipErrorLaunchTimeOut, 704/705 peer access, ...).
+STICKY = frozenset([214, 700, 710, 714, 715, 716, 717, 718, 719])
+
+
+def _refused(hip, rc, what):
+    """Raise KernelError for a call the runtime refused, after clearing the runtime's per-thread last error. A sticky
+    fault (``STICKY``: an earlier kernel's, surfacing at this call) is raised as RuntimeError and not cleared: it is
+    not the kernels' to hide."""
+    if rc in STICKY:
+        raise RuntimeError(
+            "dsa_indexer_kernel: %s: a device fault (HIP error %d) from an earlier kernel" % (what, rc)
+        )
     hip.hipGetLastError()
     raise KernelError("dsa_indexer_kernel: " + what)
 
@@ -227,7 +241,7 @@ def build(s, b, device):
         )
         rc = launch(score_fn, score_grid_x, score_grid_y, 1, SCORE_THREADS, 1, 1, 0, stream, params, None)
         if rc != 0:
-            _refused(_runtime_library(), "hipModuleLaunchKernel returned %d for the score kernel" % rc)
+            _refused(_runtime_library(), rc, "hipModuleLaunchKernel returned %d for the score kernel" % rc)
 
     def launch_select(idx):
         stream = torch.cuda.current_stream(dev).cuda_stream
@@ -237,16 +251,13 @@ def build(s, b, device):
         params = (ctypes.c_void_p * 3)(ctypes.addressof(a_m), ctypes.addressof(a_o), ctypes.addressof(a_s))
         rc = launch(select_fn, s, 1, 1, SELECT_THREADS, 1, 1, 0, stream, params, None)
         if rc != 0:
-            _refused(_runtime_library(), "hipModuleLaunchKernel returned %d for the select kernel" % rc)
+            _refused(_runtime_library(), rc, "hipModuleLaunchKernel returned %d for the select kernel" % rc)
 
     def whole(q, k, w):
         guard(q, k, w)
-        held = _HELD.get(index)
-        if (
-            held is None or held.numel() < s * s
-        ):  # released, or never grown to this length: no launch past the buffer
-            raise KernelError("dsa_indexer_kernel: no workspace of length %d on %s" % (s, dev))
-        del held
+        # released, or replaced by a longer build that ran out of memory: grown again for this length (an
+        # out-of-memory error here is raised), so a failed longer length never turns working ones off
+        _grow(index, s, dev)
         with torch.cuda.device(dev):  # the launches under the tensors' device, whichever is current
             _order(index, torch.cuda.current_stream(dev))
             # the output is allocated before the score launch: nothing is allocated between the two launches

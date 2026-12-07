@@ -281,20 +281,52 @@ def test_a_refused_load_clears_the_runtimes_last_error():
     assert cleared == [1]  # torch's next launch check does not see it
 
 
-def test_slots_past_a_rows_causal_keys_hold_minus_one_as_on_the_naive_path(monkeypatch):
+@pytest.mark.parametrize(
+    "rc", [700, 719, 214, 716]
+)  # illegal address, launch failure, ECC, misaligned address
+def test_a_sticky_fault_surfacing_at_a_load_is_raised_and_not_cleared(rc):
+    cleared = []
+    hip = types.SimpleNamespace(
+        hipModuleLoadData=lambda m, i: rc, hipGetLastError=lambda: cleared.append(1) or rc
+    )
+    with pytest.raises(RuntimeError, match="device fault") as err:
+        dsa._kernel._load(hip, dsa._kernel._SCORE_OBJECT, dsa._kernel._SCORE_KERNEL)
+    assert not isinstance(err.value, dsa._kernel.KernelError) and cleared == []
+
+
+@pytest.mark.parametrize(
+    "rc", [1, 98, 701, 702, 704]
+)  # invalid value, invalid function, out of resources, ...
+def test_a_refusal_code_at_a_load_is_the_kernels_own_failure_and_cleared(rc):
+    """Codes in 700-719 that refuse this call (701 hipErrorLaunchOutOfResources: a launch the kernels' VGPR, LDS or
+    block size does not fit) are KernelError, cleared, as any refusal: the device falls back."""
+    cleared = []
+    hip = types.SimpleNamespace(
+        hipModuleLoadData=lambda m, i: rc, hipGetLastError=lambda: cleared.append(1) or rc
+    )
+    with pytest.raises(dsa._kernel.KernelError):
+        dsa._kernel._load(hip, dsa._kernel._SCORE_OBJECT, dsa._kernel._SCORE_KERNEL)
+    assert cleared == [1]
+
+
+def test_no_unambiguous_runtime_is_the_kernels_own_failure(monkeypatch, caplog):
+    """hip_runtime refuses (RuntimeChoiceError): the loader raises KernelError, and the device falls back once."""
+    from primus.backends.megatron.core.transformer.mistral_large4 import hip_runtime
+
+    def refuse(who):
+        raise hip_runtime.RuntimeChoiceError("%s: 2 HIP runtime copies are mapped" % who)
+
+    monkeypatch.setattr(dsa._kernel, "_HIP", [])
+    monkeypatch.setattr(dsa._kernel, "torch_hip_runtime", refuse)
+    with pytest.raises(dsa._kernel.KernelError, match="2 HIP runtime copies"):
+        dsa._kernel._runtime_library()
     monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    s = 2304
-    out = (torch.arange(TOPK).view(1, 1, -1) + torch.zeros(1, s, 1, dtype=torch.long)).to(torch.int32)
-    monkeypatch.setattr(
-        dsa, "_arm", lambda n, d: lambda *a: out.clone()
-    )  # row i: keys 0..2047, past i when i < 2047
-    q, k, w = _inputs(s, "cpu")
-    got = dsa.dsa_indexer_topk(q, k, w, TOPK)
-    assert got.dtype == torch.int64
-    assert torch.equal(got[0, 5, :6], torch.arange(6)) and bool((got[0, 5, 6:] == -1).all())
-    assert torch.equal(got[0, TOPK - 1], torch.arange(TOPK))  # a row with 2048 causal keys: all of them
-    assert torch.equal(got[0, s - 1], torch.arange(TOPK))
+    monkeypatch.setattr(dsa, "_arm", lambda s, d: dsa._kernel._runtime_library())
+    q, k, w = _inputs(2304, "cpu")
+    with caplog.at_level("WARNING"):
+        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None and dsa.dsa_indexer_topk(q, k, w, TOPK) is None
+    assert dsa._FAILED == {None} and sum("not loaded" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_the_attentions_indexer_path_runs_the_kernels_without_building_the_mask(monkeypatch):
@@ -522,6 +554,10 @@ def test_a_longer_length_that_does_not_fit_raises_out_of_memory(monkeypatch):
     with pytest.raises(torch.cuda.OutOfMemoryError):
         dsa.dsa_indexer_topk(q8, k8, w8, TOPK)
     assert not dsa._FAILED
+    assert (
+        dsa.dsa_indexer_topk(q, k, w, TOPK) is not None
+    )  # the shorter length grows its workspace again and runs
+    assert not dsa._FAILED and tuple(kernel._HELD[dev].shape) == held
 
 
 @requires_gfx950
@@ -588,18 +624,22 @@ def test_the_indexer_runs_the_kernels_end_to_end(monkeypatch):
     assert all(
         causal(got, i) == set(range(i + 1)) for i in range(0, TOPK - 1, 97)
     )  # short rows: every causal key
+    assert all(
+        bool((got[0, i, i + 1 :] == -1).all()) for i in range(0, TOPK - 1, 97)
+    )  # and -1 in their other slots, as the naive path (the kernels write it)
     _rows_are_selections(got, s)
     same = (got.sort(-1).values == want.sort(-1).values).all(-1).float().mean().item()
     assert same > 0.99  # rows differ only at ties
 
 
 @requires_gfx950
-def test_a_built_length_never_launches_past_a_missing_or_shorter_workspace(monkeypatch):
+def test_a_built_length_grows_a_missing_or_shorter_workspace_again(monkeypatch):
+    """A workspace released, or left shorter, is grown again at the call: never a launch past the buffer."""
     kernel = dsa._kernel
     dev = torch.cuda.current_device()
     f = kernel.build(4096, 1, torch.device("cuda", dev))
     q, k, w = _inputs(4096, "cuda", seed=9)
+    first = f(q, k, w)
     for held in ({}, {dev: kernel._empty((1, 2304, 2304), torch.device("cuda", dev))}):
         monkeypatch.setattr(kernel, "_HELD", held)
-        with pytest.raises(RuntimeError, match="no workspace"):
-            f(q, k, w)
+        assert torch.equal(f(q, k, w), first) and kernel._HELD[dev].numel() >= 4096 * 4096

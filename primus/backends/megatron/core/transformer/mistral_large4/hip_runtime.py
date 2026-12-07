@@ -252,12 +252,10 @@ def _resolve(who):
     runtimes = mapped(RUNTIME)
     bindings = [path for name in BINDINGS for path in mapped(name)]
     bound = []
-    for binding in bindings:  # libc10_hip.so first: the first binding that names its runtime answers
+    for binding in bindings:  # every binding: two that name different runtime objects are refused
         for f, base in bound_objects(binding):
             if base not in [b for _, b in bound]:
                 bound.append((f, base))
-        if bound:
-            break
     if len(bound) > 1:
         raise RuntimeChoiceError(
             "%s: torch's HIP bindings %s are bound to %d runtime objects %s: cannot tell which one torch calls"

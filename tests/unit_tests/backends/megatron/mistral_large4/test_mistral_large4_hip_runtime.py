@@ -113,7 +113,9 @@ def layout(tmp_path):
     (its hipModuleLoadData is its own); bare/: a runtime whose soname is the bare name, and bare/libc10_hip.so
     linked against it (its imports bound to whichever runtime the global scope offers first);
     broken/libc10_hip.so: a binding cut short (its section headers past the end of the file)."""
-    dirs = {n: tmp_path / n for n in ("core", "devel", "lazy", "foreign", "bare", "broken", "partial")}
+    dirs = {
+        n: tmp_path / n for n in ("core", "devel", "lazy", "foreign", "bare", "broken", "partial", "second")
+    }
     for d in dirs.values():
         d.mkdir()
     core = dirs["core"]
@@ -133,6 +135,15 @@ def layout(tmp_path):
         "-Wl,-soname,libc10_hip.so",
     )
     _cc(_PARTIAL_RUNTIME, dirs["partial"] / "libamdhip64.so.9", "-Wl,-soname,libamdhip64.so.9")
+    # second/libtorch_hip.so: torch's other binding, linked against the bare-name runtime in bare/
+    _cc(
+        _FAKE_BINDING,
+        dirs["second"] / "libtorch_hip.so",
+        "-L" + str(bare),
+        "-l:libamdhip64.so",
+        "-Wl,-rpath," + str(bare),
+        "-Wl,-soname,libtorch_hip.so",
+    )
     data = (core / "libc10_hip.so").read_bytes()
     (dirs["broken"] / "libc10_hip.so").write_bytes(data[: len(data) // 2])
     return tmp_path
@@ -147,7 +158,10 @@ spec.loader.exec_module(hr)
 core = os.path.join(root, "core", "libamdhip64.so.7")
 if case == "two_bound":  # first in the global scope: the binding's hipModuleLoadData binds here, hipGetDevice to core
     ctypes.CDLL(os.path.join(root, "partial", "libamdhip64.so.9"), mode=ctypes.RTLD_GLOBAL)
-if case != "foreign":
+if case == "two_bindings":  # each binding loaded locally, so each binds to the runtime it links: two objects
+    for b_path in (os.path.join(root, "core", "libc10_hip.so"), os.path.join(root, "second", "libtorch_hip.so")):
+        ctypes.CDLL(b_path, mode=ctypes.RTLD_LOCAL).c10_get_device()
+elif case != "foreign":
     ctypes.CDLL(core, mode=ctypes.RTLD_GLOBAL)  # torch's preload (rocm_sdk), by path
 binding = {"binding": "core", "binding_one": "core", "lazy": "lazy", "lazy_called": "lazy", "foreign": "foreign",
            "interposed": "bare", "replaced": "core", "two_bound": "core", "binding_replaced": "core"}.get(case)
@@ -243,6 +257,13 @@ def test_a_runtime_replaced_on_disk_after_loading_is_not_mapped_again(layout):
 def test_a_binding_bound_to_two_runtime_objects_is_refused(layout):
     r = _cpu(layout, "two_bound")
     assert len(r["bound"]) == 2, r  # hipModuleLoadData in one runtime file, hipGetDevice in the other
+    assert "bound to 2 runtime objects" in r.get("error", ""), r
+
+
+@needs_cc
+def test_two_bindings_bound_to_different_runtime_objects_are_refused(layout):
+    r = _cpu(layout, "two_bindings", library_path=None)
+    assert len(r["copies"]) == 2, r  # core's and bare's runtime, one through each binding
     assert "bound to 2 runtime objects" in r.get("error", ""), r
 
 

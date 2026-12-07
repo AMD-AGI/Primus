@@ -127,13 +127,6 @@ def _ready(t):
     return t if t.data_ptr() % _kernel.ALIGN == 0 else t.clone()
 
 
-def _pad(topk):
-    """-1 in the slots past each row's causal keys, as ``fused_qk_topk_naive`` gives them: a row with fewer than
-    ``index_topk`` earlier keys fills its other slots with keys past the query in the kernels' output."""
-    rows = torch.arange(topk.size(1), device=topk.device).view(1, -1, 1)
-    return topk.masked_fill_(topk > rows, -1)
-
-
 def dsa_indexer_topk(
     q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor, index_topk: int
 ) -> Optional[torch.Tensor]:
@@ -141,7 +134,7 @@ def dsa_indexer_topk(
     limits (logged once per shape), under CUDA-graph capture, or once the kernels failed to load or launch on this
     device (logged; the device then stays on the naive path). Any other error propagates, an out-of-memory error
     included: the naive path needs more memory than the kernels, so it is no fallback for one. Slots past a row's
-    causal keys hold -1, as the naive path's do.
+    causal keys hold -1 (the kernels write it), as the naive path's do.
     """
     if not in_regime(q, k, weights, index_topk):
         _note_outside(q, k, weights, index_topk)
@@ -162,7 +155,7 @@ def dsa_indexer_topk(
         return None
     try:
         with torch.no_grad():
-            return _pad(f(_ready(q), _ready(k), _ready(weights)).long())
+            return f(_ready(q), _ready(k), _ready(weights)).long()
     except ValueError as e:  # the wrapper's check of this call's inputs: this call only
         _note_once(("refused", str(e)), "DSA indexer kernel refused a call (%s): fused_qk_topk_naive runs", e)
         return None
