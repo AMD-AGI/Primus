@@ -245,6 +245,19 @@ class TestScaleLog:
         assert "fp8_linear_scale_log stopped" in caplog.text
 
 
+class TestScaleLogAcrossJobs:
+    """A later swap in the same process starts its own scale log instead of appending to the earlier job's file."""
+
+    @pytest.mark.parametrize("earlier", ["open", "stopped"])
+    def test_resolve_starts_a_new_log(self, set_option, monkeypatch, tmp_path, earlier):
+        set_option("primus_turbo.fp8_linear_delayed_scaling", True)
+        set_option("primus_turbo.fp8_linear_scale_log", str(tmp_path / "second"))
+        state = str(tmp_path / "first" / "scales_rank0.jsonl") if earlier == "open" else False
+        monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", state)
+        _fp8_delayed_scaling.resolve(traceable=True)
+        assert _fp8_delayed_scaling._SCALE_LOG["file"] is None
+
+
 class _ScaledLinear(torch.nn.Linear):
     """A linear with the scale buffer the discovery looks for."""
 

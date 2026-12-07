@@ -152,6 +152,9 @@ def resolve(traceable: bool) -> Optional[Settings]:
     Returns ``None`` without the traceable linear.
     """
     settings = read_settings(traceable)
+    # a new swap (a later job in the same process) starts its own scale log: in its own directory, under its own
+    # names, even when an earlier job's log stopped after an error
+    _SCALE_LOG["file"] = None
     if not traceable:
         return None
     DELAYED_SCALE_STATE.update(step=0, refresh=True)
