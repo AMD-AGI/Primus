@@ -48,6 +48,9 @@ from typing import Optional
 import torch
 
 from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel import (
+    _capturing,
+)
+from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel import (
     dsa_indexer_kernel_available as _available,
 )
 from primus.backends.megatron.core.transformer.mistral_large4.dsa_sparse_attention_kernel.kernel import (
@@ -119,7 +122,7 @@ def index_form_wanted(
             ", ".join(why),
         )
         return False
-    return not torch.cuda.is_current_stream_capturing()
+    return not _capturing(topk)
 
 
 def in_regime(query, key, value, idx, softmax_scale, dropout_p=0.0) -> bool:
@@ -261,7 +264,7 @@ def dsa_sparse_attention(
         )
         return None
     index = _index(query.device)
-    if index in _FAILED or torch.cuda.is_current_stream_capturing():
+    if index in _FAILED or _capturing(query):
         return None
     try:
         f = _arm(query.size(0), query.device)
