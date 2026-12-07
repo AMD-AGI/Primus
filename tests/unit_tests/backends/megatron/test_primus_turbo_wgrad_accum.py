@@ -224,19 +224,19 @@ def test_bf16_grouped_wgrad_can_accumulate(monkeypatch, choice, global_auto_tune
 
 
 @pytest.mark.parametrize(
-    "gfx1250, turbo_has_it, gate_takes_out_dtype, shape, dtype, expected",
+    "gfx1250, turbo_has_it, gate_takes_out_dtype, shape, dtype, asked, expected",
     [
-        (True, True, True, (2, 512, 256), torch.float32, True),
-        (True, True, True, (2, 512, 256), torch.bfloat16, True),  # the gate takes out_dtype (0.7.1)
-        (True, True, True, (2, 512, 200), torch.bfloat16, False),  # not whole 256 x 256 tiles
-        (True, True, False, (2, 512, 256), torch.float32, True),
-        (True, True, False, (2, 512, 256), torch.bfloat16, False),  # an older gate: fp32 only
-        (True, False, True, (2, 512, 256), torch.float32, False),  # a Primus-Turbo without the gate
-        (False, True, True, (2, 512, 256), torch.float32, False),  # other architectures do not ask
+        (True, True, True, (2, 512, 256), torch.float32, True, True),
+        (True, True, True, (2, 512, 256), torch.bfloat16, True, True),  # the gate takes out_dtype (0.7.1)
+        (True, True, True, (2, 512, 200), torch.bfloat16, False, False),  # not whole 256 x 256 tiles
+        (True, True, False, (2, 512, 256), torch.float32, True, True),
+        (True, True, False, (2, 512, 256), torch.bfloat16, True, False),  # an older gate: fp32 only
+        (True, False, True, (2, 512, 256), torch.float32, True, False),  # a Primus-Turbo without the gate
+        (False, True, True, (2, 512, 256), torch.float32, False, False),  # other architectures do not ask
     ],
 )
 def test_flydsl_bf16_wgrad_accumulates_only_where_turbo_admits_main_grad(
-    monkeypatch, gfx1250, turbo_has_it, gate_takes_out_dtype, shape, dtype, expected
+    monkeypatch, gfx1250, turbo_has_it, gate_takes_out_dtype, shape, dtype, asked, expected
 ):
     queries = []
     monkeypatch.setattr(primus_turbo_ext, "_is_gfx1250", lambda: gfx1250)
@@ -245,12 +245,12 @@ def test_flydsl_bf16_wgrad_accumulates_only_where_turbo_admits_main_grad(
     )
     if gate_takes_out_dtype:
 
-        def gate(out_m, out_n, out_dtype):
+        def gate(out_m, out_n, avg_m=0, out_dtype=torch.float32):
             return out_m % 256 == 0 and out_n % 256 == 0
 
     else:
 
-        def gate(out_m, out_n):
+        def gate(out_m, out_n, avg_m=0):
             return out_m % 256 == 0 and out_n % 256 == 0
 
     module = types.ModuleType("primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250")
@@ -258,7 +258,7 @@ def test_flydsl_bf16_wgrad_accumulates_only_where_turbo_admits_main_grad(
     monkeypatch.setitem(sys.modules, module.__name__, module)
     main_grad = torch.zeros(shape, dtype=dtype)
     assert primus_turbo_ext._flydsl_bf16_wgrad_can_accumulate(main_grad) is expected
-    assert queries == ([("grouped_gemm.flydsl.bf16.wgrad_accum", "gfx1250")] if gfx1250 else [])
+    assert queries == ([("grouped_gemm.flydsl.bf16.wgrad_accum", "gfx1250")] if asked else [])
 
 
 @pytest.mark.parametrize("can_accumulate", [True, False])
