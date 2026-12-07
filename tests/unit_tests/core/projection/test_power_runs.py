@@ -196,6 +196,33 @@ def test_fit_keeps_one_exponent_without_low_clocks():
     assert kept.profile.clock_knee == pytest.approx(0.4)
 
 
+def test_fit_lowers_the_minimum_clock_a_limiter_reaches():
+    from dataclasses import replace
+
+    truth = _profile(0.4, None)
+    model = ParametricPowerModel(truth)
+    gemm = WORKLOADS["gemm"]
+    free = [_sample(model, ph, 0.3 + 0.05 * k) for ph in WORKLOADS.values() for k in range(15)]
+
+    def held(s, n=30):
+        one = _sample(model, gemm, s)
+        return [replace(one, limit_w=one.power_w) for _ in range(n)]
+
+    # A limiter that takes busy GPUs to a tenth of the peak clock: the base's minimum (a quarter) moves there.
+    report = fit_power_profile(free + held(0.2) + held(0.1), _base())
+    assert report.profile.min_clock_mhz == pytest.approx(0.1 * truth.peak_clock_mhz)
+    assert "min_clock_mhz" in report.fitted
+    # A limiter that stops near the base's minimum, and logs without a lowered limit, leave it alone.
+    for samples in (free + held(0.23), free):
+        report = fit_power_profile(samples, _base())
+        assert report.profile.min_clock_mhz == pytest.approx(500.0) and "min_clock_mhz" in report.kept
+    # With the minimum from the log, a cap below the old floor is reachable.
+    cap = model.phase_power_w(gemm, 0.15)
+    fitted = fit_power_profile(free + held(0.2) + held(0.1), _base()).profile
+    assert ParametricPowerModel(fitted).solve([gemm], cap_w=cap).avg_power_w == pytest.approx(cap, rel=0.02)
+    assert ParametricPowerModel(truth).solve([gemm], cap_w=cap).avg_power_w > 1.05 * cap
+
+
 def test_fit_honours_sample_weights():
     truth = _profile(0.0, None)
     model = ParametricPowerModel(truth)

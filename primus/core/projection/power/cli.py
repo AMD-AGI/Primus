@@ -340,6 +340,8 @@ def run_power_fit(args) -> int:
         p = report.profile
         print(f"[Primus:Power] Fitted {report.num_samples} samples -> {args.out}")
         knee = f", clock knee {p.clock_knee:.2f} of peak" if p.clock_knee > 0 else ""
+        if "min_clock_mhz" in report.fitted:
+            knee += f", minimum clock {p.min_clock_fraction:.2f} of peak"
         print(f"  idle {p.idle_w:.1f} W, alpha {p.alpha:.2f}{knee}, coefficients {p.coefficients.as_dict()}")
         if run_errors:
             errs = sorted(abs(fit - meas) / meas for _, _, meas, fit in run_errors)

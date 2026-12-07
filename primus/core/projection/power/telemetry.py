@@ -554,6 +554,9 @@ def off_memory_path(sample: TelemetrySample, ranges: Dict[str, Tuple[float, floa
 KNEE_GRID = (0.0,) + tuple(round(0.30 + 0.025 * i, 3) for i in range(17))
 # The knee is fitted only when busy samples reach below this fraction of the peak clock.
 KNEE_MIN_CLOCK_FRACTION = 0.4
+# The minimum clock is lowered to what the log shows when a limiter took busy GPUs this far below the base's.
+MIN_CLOCK_MARGIN = 0.8
+MIN_CLOCK_SAMPLES = 20
 
 
 def limit_point(
@@ -667,6 +670,9 @@ def fit_power_profile(
         fit_knee: fit the clock below which the clocked terms are linear in the
             clock (default: when the exponent is fitted and busy samples reach
             low enough clocks to tell).
+
+    The minimum clock is lowered to the lowest clock of busy samples held at a
+    power limit below the board power, when that is clearly below the base's.
 
     When the log has the memory-side clocks (or a ``memory_level`` column) and
     they move, the profile also gets a memory section: the power saved at the
@@ -825,6 +831,23 @@ def fit_power_profile(
     (fitted if fit_alpha else kept).append("alpha")
     (fitted if fit_knee else kept).append("clock_knee")
 
+    # How far down a limiter takes the clock: busy samples held at a limit below the board power.
+    limited = sorted(
+        r
+        for r, b, smp in zip(rel, busy, pts)
+        if b >= 0.5
+        and smp.sclk_mhz
+        and smp.limit_w
+        and smp.limit_w < 0.99 * base.tbp_w
+        and smp.power_w >= LIMITED_POWER_FRACTION * smp.limit_w
+    )
+    min_clock_mhz = base.min_clock_mhz
+    if len(limited) >= MIN_CLOCK_SAMPLES and limited[len(limited) // 50] < MIN_CLOCK_MARGIN * base.min_clock_fraction:
+        min_clock_mhz = limited[len(limited) // 50] * peak
+        fitted.append("min_clock_mhz")
+    else:
+        kept.append("min_clock_mhz")
+
     memory = base.memory
     if has_level:
         mt = policy
@@ -850,6 +873,7 @@ def fit_power_profile(
         idle_w=coefs.get("idle", base.idle_w),
         alpha=alpha,
         clock_knee=knee,
+        min_clock_mhz=min_clock_mhz,
         coefficients=PowerCoefficients(busy_w=busy_w, matrix_w=matrix_w, hbm_w=hbm_w, link_w=link_w),
         source="telemetry-fit",
         notes=[f"fitted to {len(pts)} telemetry samples"],
