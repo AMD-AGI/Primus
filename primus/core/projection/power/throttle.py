@@ -53,7 +53,8 @@ _GPU_METRICS_KEYS = {
 
 # Firmware metrics table, version 17: (offset, struct format, scale).  Fixed-point fields are Q10; energies are in
 # 2**-16 J.  The offsets were checked on two firmware builds against values known from other interfaces (power
-# limit, socket power, clock range, the amdsmi residencies).
+# limit, socket power, clock range, the amdsmi residencies).  The layout is the metrics table of the Linux amdgpu
+# driver (smu_v13_0_6_pmfw.h), after the 16-byte header of the sysfs file.
 _TABLE_VERSION = 17
 _Q10 = 1.0 / 1024.0
 _EJ = 1.0 / 65536.0
