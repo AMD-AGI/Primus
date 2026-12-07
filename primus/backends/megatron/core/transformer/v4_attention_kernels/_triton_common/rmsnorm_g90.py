@@ -20,6 +20,10 @@ import triton
 import triton.language as tl
 
 
+_BWD_PROGS = int(os.environ.get("PRIMUS_RMSNORM_G90_BWD_PROGS", "256"))
+_BWD_WARPS = int(os.environ.get("PRIMUS_RMSNORM_G90_BWD_WARPS", "8"))
+
+
 def rmsnorm_g90_enabled() -> bool:
     return os.environ.get("PRIMUS_RMSNORM_G90", "1") != "0"
 
@@ -84,6 +88,7 @@ def _rms_bwd_kernel(
     SEQ=1,
     BAT=1,
     DYSB: tl.constexpr = False,
+    SDY=0,
 ):
     pid = tl.program_id(0)
     cols = tl.arange(0, BH)
@@ -101,6 +106,8 @@ def _rms_bwd_kernel(
             dy = tl.load(
                 DY + _sb_row(rows, SEQ, BAT)[:, None].to(tl.int64) * H + cols[None, :], mask=m2, other=0.0
             ).to(tl.float32)
+        elif SDY > 0:  # dy rows at a row stride != H (e.g. the [:, :H] view of a K-padded FP8 dgrad)
+            dy = tl.load(DY + rows[:, None].to(tl.int64) * SDY + cols[None, :], mask=m2, other=0.0).to(tl.float32)
         else:
             dy = tl.load(DY + off, mask=m2, other=0.0).to(tl.float32)
         rstd = tl.load(RSTD + rows, mask=rm, other=0.0)
@@ -211,8 +218,15 @@ class RMSNormG90Fn(torch.autograd.Function):
             dy2 = dy.transpose(0, 1)
             sbk = dict(SEQ=dy.shape[1], BAT=dy.shape[0], DYSB=True)
         else:
-            dy2 = dy.reshape(-1, H)
-            if not dy2.is_contiguous():
+            dy2 = dy.reshape(-1, H) if dy.dim() != 2 else dy
+            if (
+                dy2.dim() == 2
+                and dy2.stride(1) == 1
+                and dy2.stride(0) > H
+                and os.environ.get("PRIMUS_RMSNORM_G90_BWD", "loop") != "split"
+            ):
+                sbk = dict(SDY=dy2.stride(0))  # row-strided dy read in place (no compacting copy)
+            elif not dy2.is_contiguous():
                 dy2 = dy2.contiguous()
         BH = triton.next_power_of_2(H)
         rb = 2 if BH <= 8192 else 1
@@ -227,12 +241,14 @@ class RMSNormG90Fn(torch.autograd.Function):
                 dy2, x2, rstd, dgp, M, H, BC=128, RS=RS, num_warps=4
             )
         else:
-            P = min(256, triton.cdiv(M, rb))
+            # PRIMUS_RMSNORM_G90_BWD_PROGS / _WARPS: programs / warps of the looped bwd (MI455X [32768, 2880]:
+            # 256 / 8 92 us, 512 / 16 59 us)
+            P = min(_BWD_PROGS, triton.cdiv(M, rb))
             rpp = triton.cdiv(triton.cdiv(M, P), rb) * rb
             P = triton.cdiv(M, rpp)
             dgp = torch.empty((P, H), dtype=torch.float32, device=x2.device)
             _rms_bwd_kernel[(P,)](
-                dy2, x2, g, rstd, dx, dgp, M, H, BH=BH, RB=rb, ROWS_PER_PROG=rpp, num_warps=8, **sbk
+                dy2, x2, g, rstd, dx, dgp, M, H, BH=BH, RB=rb, ROWS_PER_PROG=rpp, num_warps=_BWD_WARPS, **sbk
             )
         wparam, ctx.wparam = ctx.wparam, None
         mg = _glue_main_grad(wparam) if wparam is not None else None

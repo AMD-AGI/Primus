@@ -1264,7 +1264,204 @@ void fused_adam_clip_fp8blk_super(
 
 }  // namespace
 
+
+// ---------------------------------------------------------------------------
+// MXQ Adam (ossnext, PRIMUS_OSS_MOE_ADAM_MXQ): the chunk Adam's per-element math (same expressions, contraction
+// off) on whole MegaMoE expert weights [B, N, K], which also emits the MX (16x32 E8M0 blocks) quant of the
+// BF16-rounded updated weight into Turbo's zero-padded expert cache: q [B, NP, KP] fp8 and s [B, NP, KP/32] E8M0
+// bytes, with the rows of each of `split` halves of N (gate || up for w1) at padded offset h * halfp. Bytes of
+// quantization_mx_moe_kernel.mx_w (exponent ue8m0_exp_fly(amax, 8), q = e4m3(w_bf16 * 2^-e)); the padding of q / s
+// is not touched (written once by the cache's first refresh). The cache refresh after the step is then skipped.
+// Work unit = 16 rows x MXQ_W columns, one 32-lane group each (no LDS, no barrier). MXQ_W = 128 (default): lane l
+// takes columns 4l..4l+3 of all 16 rows (each access instruction covers one 128-column row segment), block amax =
+// shuffle max over lanes ^1, ^2, ^4 (32 columns). MXQ_W = 64: lane l takes columns 4 (l % 16).. of rows 2i + l / 16
+// (+ shuffle ^16). Measured on gfx1250 (one GPT-OSS layer, w1 + w2): 1135-1140 us at 14.7 TB/s vs 1132-1149 us
+// for the chunk Adam (17.2 TB/s) + the mx_w q refresh, i.e. break-even; an 8-column-per-lane layout ran 2091 us.
+// ---------------------------------------------------------------------------
+#ifndef MXQ_W
+#define MXQ_W 128  // columns per 32-lane work unit: 64 (2 rows x 64 per access) or 128 (1 row x 128)
+#endif
+constexpr int kMxqUnitsPerBlock = 8;                   // 32-lane groups per block
+constexpr int kMxqBlock = 32 * kMxqUnitsPerBlock;      // 256
+constexpr int kMxqAddrs = 8;                           // grad, master, exp_avg, exp_avg_sq, bf16, q, s, (0)
+constexpr int kMxqDims = 8;                            // N, K, NP, KP, half, halfp, B, (0)
+
+__host__ __device__ __forceinline__ uint32_t mxq_cvt4(const float* q) {
+  const float v[8] = {q[0], q[1], q[2], q[3], 0.0f, 0.0f, 0.0f, 0.0f};
+  return fp8blk_cvt8(v).x;
+}
+
+template <bool AdamW, typename MomentT, typename GradT>
+__global__ __launch_bounds__(kMxqBlock) void fused_adam_clip_mxq_kernel(
+    const int64_t* __restrict__ addresses,
+    const int64_t* __restrict__ dims,
+    const int* __restrict__ block_to_tensor,
+    const int* __restrict__ block_offsets,
+    int total_blocks,
+    float beta1,
+    float beta2,
+    float step_size,
+    float beta2_corr_inv,
+    float epsilon,
+    float lr,
+    float decay,
+    const float* __restrict__ grad_norm,
+    float max_norm,
+    float grad_prescale) {
+  const int gb = blockIdx.x;
+  if (gb >= total_blocks) return;
+  const int ti = block_to_tensor[gb];
+  const int64_t* a = addresses + ti * kMxqAddrs;
+  const int64_t* d = dims + ti * kMxqDims;
+  const int64_t N = d[0], K = d[1], NP = d[2], KP = d[3], half = d[4], halfp = d[5];
+  const int64_t strips = (K + MXQ_W - 1) / MXQ_W;
+  const int64_t units = (d[6] > 0 ? d[6] : 1) * (N / 16) * strips;  // B x row groups x column strips
+  const int64_t u = static_cast<int64_t>(gb - block_offsets[ti]) * kMxqUnitsPerBlock + threadIdx.x / 32;
+  if (u >= units) return;
+  GradT* grad = reinterpret_cast<GradT*>(a[0]);
+  float* param = reinterpret_cast<float*>(a[1]);
+  MomentT* exp_avg = reinterpret_cast<MomentT*>(a[2]);
+  MomentT* exp_avg_sq = reinterpret_cast<MomentT*>(a[3]);
+  c10::BFloat16* model_param = reinterpret_cast<c10::BFloat16*>(a[4]);
+  uint8_t* qout = reinterpret_cast<uint8_t*>(a[5]);
+  uint8_t* sout = reinterpret_cast<uint8_t*>(a[6]);
+  const int lane = threadIdx.x % 32;
+  const int64_t strip = u % strips;
+  const int64_t rg = (u / strips) % (N / 16);
+  const int64_t b = u / (strips * (N / 16));
+  constexpr int kRowsPerLane = MXQ_W == 64 ? 8 : 16;    // W = 64: lanes 16..31 take the odd rows
+  const int64_t col = MXQ_W == 64 ? strip * 64 + (lane % 16) * 4 : strip * 128 + lane * 4;
+  const int64_t r0 = MXQ_W == 64 ? rg * 16 + lane / 16 : rg * 16;
+  constexpr int kRowStep = MXQ_W == 64 ? 2 : 1;
+  const bool live = col < K;  // W = 128: the last strip may be half (K % 128 == 64); groups of 8 lanes agree
+
+  const float clip_coeff = max_norm / (*grad_norm + 1.0e-6f);
+  const float grad_scale = grad_prescale * (clip_coeff < 1.0f ? clip_coeff : 1.0f);
+
+  float pb[kRowsPerLane][4];
+  float amax = 0.0f;
+  if (live) {
+#pragma unroll
+    for (int i = 0; i < kRowsPerLane; ++i) {
+      const int64_t idx = (b * N + r0 + kRowStep * i) * K + col;
+      float g[4], p[4], m[4], v[4];
+      fp8blk_load4(grad + idx, g);
+      fp8blk_load4(param + idx, p);
+      fp8blk_load4(exp_avg + idx, m);
+      fp8blk_load4(exp_avg_sq + idx, v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+#pragma clang fp contract(off)
+        g[j] *= grad_scale;
+        if constexpr (!AdamW) g[j] += decay * p[j];
+        m[j] = beta1 * m[j] + (1.0f - beta1) * g[j];
+        v[j] = beta2 * v[j] + (1.0f - beta2) * g[j] * g[j];
+        const float denom = sqrtf(v[j] * beta2_corr_inv) + epsilon;
+        if constexpr (AdamW) {
+          p[j] = p[j] - step_size * (m[j] / denom) - lr * decay * p[j];
+        } else {
+          p[j] -= step_size * (m[j] / denom);
+        }
+      }
+      fp8blk_store4(param + idx, p);
+      fp8blk_store4(exp_avg + idx, m);
+      fp8blk_store4(exp_avg_sq + idx, v);
+      const uint2 wb = pack_bf16x4_hw(p);
+      if (model_param != nullptr) gst(model_param + idx, wb);
+      unpack_bf16x4(wb, pb[i]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(pb[i][j]));
+    }
+  }
+  amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+  amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+  amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+  if (MXQ_W == 64) amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+  if (!live) return;
+  const int e = fp8blk_mx_exp(amax);
+  const float sc = fp8blk_pow2_neg(e);
+  const uint8_t eb = static_cast<uint8_t>((e + 127) & 0xFF);
+#pragma unroll
+  for (int i = 0; i < kRowsPerLane; ++i) {
+    const int64_t r = r0 + kRowStep * i;
+    const int64_t hh = r / half;
+    const int64_t rp = hh * halfp + (r - hh * half);
+    float q[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) q[j] = pb[i][j] * sc;
+    gst(qout + (b * NP + rp) * KP + col, mxq_cvt4(q));
+    if ((lane & 7) == 0) sout[(b * NP + rp) * (KP / 32) + col / 32] = eb;
+  }
+}
+
+// addresses [T, 8] (grad, FP32 master, exp_avg, exp_avg_sq, BF16 param or 0, q, s, 0), dims [T, 8] (N, K, NP, KP,
+// half, halfp, B, 0); one block per 8 units of 16 x 64: block_to_tensor
+// [total_blocks], block_offsets [T] (in blocks).
+void fused_adam_clip_mxq(
+    torch::Tensor addresses,
+    torch::Tensor dims,
+    torch::Tensor block_to_tensor,
+    torch::Tensor block_offsets,
+    int total_blocks,
+    double lr,
+    double beta1,
+    double beta2,
+    double epsilon,
+    int step,
+    int mode,
+    int bias_correction,
+    double weight_decay,
+    int moment_dtype,
+    int grad_dtype,
+    torch::Tensor grad_norm,
+    double max_norm,
+    double grad_prescale) {
+  TORCH_CHECK(addresses.is_cuda() && dims.is_cuda() && block_to_tensor.is_cuda() && block_offsets.is_cuda(),
+              "fused_adam_clip_mxq metadata must be on GPU");
+  TORCH_CHECK(grad_norm.is_cuda() && grad_norm.scalar_type() == at::kFloat && grad_norm.numel() == 1,
+              "fused_adam_clip_mxq grad_norm must be one FP32 GPU scalar");
+  TORCH_CHECK(mode == 0 || mode == 1, "fused_adam_clip_mxq Adam mode must be 0 or 1");
+  float correction1 = 1.0f;
+  float correction2 = 1.0f;
+  if (bias_correction == 1) {
+    correction1 = 1.0f - std::pow(static_cast<float>(beta1), step);
+    correction2 = 1.0f - std::pow(static_cast<float>(beta2), step);
+  }
+  const float step_size = static_cast<float>(lr) / correction1;
+  const float beta2_corr_inv = 1.0f / correction2;
+  auto stream = at::cuda::getCurrentCUDAStream();
+#define LAUNCH(ADAMW, MOMENT_T, GRAD_T) \
+  fused_adam_clip_mxq_kernel<ADAMW, MOMENT_T, GRAD_T><<<total_blocks, kMxqBlock, 0, stream>>>( \
+      addresses.data_ptr<int64_t>(), dims.data_ptr<int64_t>(), block_to_tensor.data_ptr<int>(), \
+      block_offsets.data_ptr<int>(), total_blocks, static_cast<float>(beta1), static_cast<float>(beta2), \
+      step_size, beta2_corr_inv, static_cast<float>(epsilon), static_cast<float>(lr), \
+      static_cast<float>(weight_decay), grad_norm.data_ptr<float>(), static_cast<float>(max_norm), \
+      static_cast<float>(grad_prescale))
+  if (mode == 1 && moment_dtype == 0 && grad_dtype == 0) {
+    LAUNCH(true, float, float);
+  } else if (mode == 1 && moment_dtype == 0) {
+    LAUNCH(true, float, c10::BFloat16);
+  } else if (mode == 1 && grad_dtype == 0) {
+    LAUNCH(true, c10::BFloat16, float);
+  } else if (mode == 1) {
+    LAUNCH(true, c10::BFloat16, c10::BFloat16);
+  } else if (moment_dtype == 0 && grad_dtype == 0) {
+    LAUNCH(false, float, float);
+  } else if (moment_dtype == 0) {
+    LAUNCH(false, float, c10::BFloat16);
+  } else if (grad_dtype == 0) {
+    LAUNCH(false, c10::BFloat16, float);
+  } else {
+    LAUNCH(false, c10::BFloat16, c10::BFloat16);
+  }
+#undef LAUNCH
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
+  module.def("fused_adam_clip_mxq", &fused_adam_clip_mxq,
+             "fused_adam_clip on whole MegaMoE expert weights that also emits the MX (16x32) FP8 quant of the "
+             "updated BF16 weight into Turbo's zero-padded expert cache (ossnext)");
   module.def("fused_adam_clip", &fused_adam_clip,
              "Fused Adam/AdamW with FP32 or BF16 moments and in-register clipping");
   module.def("fused_adam_clip_fp8blk", &fused_adam_clip_fp8blk,

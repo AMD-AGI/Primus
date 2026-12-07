@@ -6,6 +6,8 @@
 
 from typing import Tuple
 
+import os as _os
+
 import torch
 from megatron.core.transformer.moe.moe_utils import apply_router_token_dropping
 from megatron.core.transformer.moe.router import TopKRouter
@@ -150,12 +152,20 @@ class PrimusTopKRouter(TopKRouter):
 
         # slot[t, k] = deterministic destination expert for token t's k-th slot.
         # topk consecutive experts per token -> distinct while topk <= num_experts.
-        slot = (
-            torch.arange(num_tokens * topk, device=device).view(num_tokens, topk) % num_experts
-        )  # [num_tokens, topk], int64
-
-        new_routing_map = torch.zeros_like(routing_map)
-        new_routing_map.scatter_(1, slot, torch.ones_like(slot, dtype=routing_map.dtype))
+        # slot and the routing map depend only on the shapes: built once and cached (read-only downstream). Building
+        # them per layer cost two bool fills of [tokens, experts] / [tokens, topk] (~0.1 ms each on gfx1250).
+        key = (num_tokens, topk, num_experts, device, routing_map.dtype)
+        cached = _EVEN_ROUTING_CACHE.get(key)
+        if cached is None:
+            slot = (
+                torch.arange(num_tokens * topk, device=device).view(num_tokens, topk) % num_experts
+            )  # [num_tokens, topk], int64
+            new_routing_map = torch.zeros_like(routing_map)
+            new_routing_map.scatter_(1, slot, torch.ones_like(slot, dtype=routing_map.dtype))
+            cached = _EVEN_ROUTING_CACHE[key] = (slot, new_routing_map)
+        slot, new_routing_map = cached
+        if _os.environ.get("PRIMUS_OSS_MOE_VK_KWIN_EVEN", "0") == "1":
+            _note_even(num_tokens, topk, num_experts)
 
         # Carry the real per-token top-k probability magnitudes to the new slots.
         # scores is non-zero only on the real top-k, so topk() extracts exactly them.
@@ -164,6 +174,24 @@ class PrimusTopKRouter(TopKRouter):
         new_scores.scatter_(1, slot, topk_vals.to(scores.dtype))
 
         return new_scores, new_routing_map
+
+
+_EVEN_ROUTING_CACHE = {}
+_EVEN_NOTED = set()
+
+
+def _note_even(num_tokens, topk, num_experts):
+    """PRIMUS_OSS_MOE_VK_KWIN_EVEN (ossnext): tell the padded MegaMoE op that (tokens, top-k, experts) is routed
+    exactly evenly, so its expert wgrad can size kwin_max from the static per-expert window."""
+    key = (num_tokens, topk, num_experts)
+    if key in _EVEN_NOTED:
+        return
+    _EVEN_NOTED.add(key)
+    try:
+        from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8blk_pad import note_even_routing
+    except ImportError:
+        return
+    note_even_routing(*key)
 
 
 def primus_topk_router_for(router):

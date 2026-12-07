@@ -206,6 +206,26 @@ def recipe_enabled() -> bool:
     return _flag("PRIMUS_TURBO_FP8_BLOCK")
 
 
+def mx_recipe_enabled() -> bool:
+    """MXFP8 Turbo recipe on gfx1250: ``PRIMUS_TURBO_FP8_MX=1``, or ``--fp8_recipe mxfp8`` with ``--use_turbo_gemm``
+    on the command line (rocm_arg_validation turns that into PRIMUS_TURBO_FP8_MX=1 later, after the defaults)."""
+    if _flag("PRIMUS_TURBO_FP8_MX") or _flag("PRIMUS_TURBO_FP4_MX"):
+        return True
+    argv = sys.argv
+    pairs = {a: (argv[i + 1] if i + 1 < len(argv) else "") for i, a in enumerate(argv)}
+    turbo_gemm = pairs.get("--use_turbo_gemm", "").lower() in ("true", "1")
+    # the gfx1250 MXFP4 recipe (--fp4_recipe mxfp4, PRIMUS_TURBO_FP4_MX) takes the same tier
+    return (
+        pairs.get("--fp8_recipe", "").lower() == "mxfp8"
+        and turbo_gemm
+        and os.environ.get("PRIMUS_TURBO_FP8_MX_FROM_ARGS", "1") != "0"
+    ) or (
+        pairs.get("--fp4_recipe", "").lower() == "mxfp4"
+        and turbo_gemm
+        and os.environ.get("PRIMUS_TURBO_FP4_MX_FROM_ARGS", "1") != "0"
+    )
+
+
 def bitwise() -> bool:
     return _flag("PRIMUS_DSV4_BITWISE")
 
@@ -272,6 +292,13 @@ def apply_defaults() -> Dict[str, str]:
     if recipe_enabled():
         for n, v in _RECIPE_DEFAULTS.items():
             _set(n, v)
+    elif mx_recipe_enabled():
+        # the MXFP8 recipe takes the model-agnostic recipe tier (first-write wgrad, embedding / lm_head main_grad,
+        # step boundary, overlap) but not the block-FP8 optimizer weight cache (PRIMUS_FP8BLK_ADAM group)
+        skip = set(_KILL_GROUPS["PRIMUS_FP8BLK_ADAM"]) | {"PRIMUS_TURBO_G90_WGRAD_FUSE"}
+        for n, v in _RECIPE_DEFAULTS.items():
+            if n not in skip:
+                _set(n, v)
     return dict(_applied)
 
 

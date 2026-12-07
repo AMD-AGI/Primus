@@ -359,6 +359,35 @@ class MegaMoEFP8BlockExperts(MegaMoEExperts):
 
         w1, _ = self.fc1_weight()
         w2, _ = self.fc2_weight()
+        H, I = w2.shape[1], w2.shape[2]
+        if H % 256 or I % 256:
+            # GPT-OSS (H = I = 2880): zero-padded FP8 caches / pool columns (Turbo fused_mega_moe_fp8blk_pad)
+            from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8blk_pad import (
+                PaddedFP8BlockWeightCache,
+                fused_mega_moe_fp8blk_padded,
+                pad_dim,
+            )
+
+            assert self._ep is None and add is None and routing is None and add_join is None, (
+                "padded fp8_block MegaMoE: EP=1, no fused add / precomputed routing"
+            )
+            if self._caches is None or self._caches[0].weight is not w1 or self._caches[1].weight is not w2:
+                HP, IP = pad_dim(H), pad_dim(I)
+                _log_once(f"[MegaMoE] fp8_block experts padded H {H}->{HP}, I {I}->{IP}")
+                self._caches = (
+                    PaddedFP8BlockWeightCache(w1, 2 * IP, HP, split=2),
+                    PaddedFP8BlockWeightCache(w2, HP, IP),
+                )
+            return fused_mega_moe_fp8blk_padded(
+                x,
+                topk_idx,
+                topk_weights,
+                w1,
+                w2,
+                *self._caches,
+                activation=self.activation,
+                accumulate_wgrad=self.wgrad_accum_pattern is not None,
+            )
         if self._caches is None or self._caches[0].weight is not w1 or self._caches[1].weight is not w2:
             self._caches = (FP8BlockWeightCache(w1), FP8BlockWeightCache(w2))
         if self._ep is not None:

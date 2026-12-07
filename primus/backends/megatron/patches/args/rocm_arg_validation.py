@@ -278,8 +278,47 @@ def validate_args_on_rocm(args):
             "or set fp4_use_native_te_autocast=false to use the Primus-Turbo FP4 path."
         )
 
+    # gfx1250 + Turbo GEMMs: TE's MXFP8 recipe objects stop at their arch check ("gfx95x or newer is required"),
+    # so the mxfp8 recipe runs TE-free like the Turbo block recipe: Megatron in BF16 (no TE fp8_autocast, output
+    # head / attention / norms BF16) and the dense Turbo linears quantize themselves to MXFP8
+    # (PRIMUS_TURBO_FP8_MX=1, see primus_turbo.py _fp8_mx_mode). PRIMUS_TURBO_FP8_MX_FROM_ARGS=0 keeps TE's path.
+    if (
+        args.fp8
+        and args.fp8_recipe == "mxfp8"
+        and use_turbo_gemm
+        and os.getenv("PRIMUS_TURBO_FP8_MX_FROM_ARGS", "1") != "0"
+    ):
+        from primus.core.utils.gpu_arch import is_gfx1250
+
+        if is_gfx1250():
+            os.environ["PRIMUS_TURBO_FP8_MX"] = "1"
+            print_rank_last(
+                "mxfp8 + use_turbo_gemm on gfx1250: TE-free Turbo MXFP8 dense linears (PRIMUS_TURBO_FP8_MX=1), "
+                "args.fp8 cleared so TE's MXFP8 recipe (gfx95x arch check) is never built."
+            )
+            args.fp8 = None
+
+    # The same for the mxfp4 recipe on gfx1250 (TE's MXFP4 recipe and the CDNA4 FlyDSL/AITER FP4 kernels do not run
+    # there): Megatron in BF16, the dense Turbo linears quantize themselves to MXFP4 (PRIMUS_TURBO_FP4_MX=1, see
+    # primus_turbo.py _fp4_mx_mode; Turbo gemm_fp4 -> gemm_mxfp4_gfx1250). PRIMUS_TURBO_FP4_MX_FROM_ARGS=0 keeps TE's path.
+    if (
+        args.fp4
+        and args.fp4_recipe == "mxfp4"
+        and use_turbo_gemm
+        and os.getenv("PRIMUS_TURBO_FP4_MX_FROM_ARGS", "1") != "0"
+    ):
+        from primus.core.utils.gpu_arch import is_gfx1250
+
+        if is_gfx1250():
+            os.environ["PRIMUS_TURBO_FP4_MX"] = "1"
+            print_rank_last(
+                "mxfp4 + use_turbo_gemm on gfx1250: TE-free Turbo MXFP4 dense linears (PRIMUS_TURBO_FP4_MX=1), "
+                "args.fp4 cleared so TE's MXFP4 recipe is never built."
+            )
+            args.fp4 = None
+
     # NOTE: mxfp8 environment variable must be set to 1 to enable mxfp8 recipe on ROCm.
-    if args.fp8_recipe == "mxfp8":
+    if args.fp8 and args.fp8_recipe == "mxfp8":
         assert (
             os.getenv("NVTE_ROCM_ENABLE_MXFP8", "0") == "1"
         ), "Please set `NVTE_ROCM_ENABLE_MXFP8=1` to enable `mxfp8` recipe."

@@ -18,6 +18,8 @@ for both Q and K.  Unsupported calls continue through the original Megatron path
 
 from __future__ import annotations
 
+import os
+
 from primus.backends.megatron.patches.turbo.utils import is_primus_turbo_can_patch
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
@@ -91,6 +93,8 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
         qk_rmsnorm_rope_shape_error,
     )
     from primus_turbo.pytorch.ops.rope import fused_qkv_rmsnorm_rope
+
+    from primus.backends.megatron.core.fusions.qk_norm_rope_bshd import qk_norm_rope_bshd
     from transformer_engine.pytorch.module.rmsnorm import RMSNorm as TERMSNorm
 
     try:
@@ -119,6 +123,20 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
         k_norm = getattr(self, "k_layernorm", None)
         no_rope_freq = getattr(self.config, "no_rope_freq", None)
         no_rope = bool(no_rope_freq and no_rope_freq[self.layer_number - 1])
+        if os.environ.get("PRIMUS_QKRR_DEBUG") == "1" and not getattr(self, "_qkrr_dbg", False):
+            self._qkrr_dbg = True
+            conds = dict(training=self.training, ictx=inference_context is None, psp=packed_seq_params is None,
+                rope=rotary_pos_emb is not None, no_rope=not no_rope, self_attn=self.attention_type == "self",
+                hd=self.hidden_size_per_attention_head in QK_RMSNORM_ROPE_HEAD_DIMS,
+                interleaved=not getattr(self.config, "rotary_interleaved", False),
+                rpct=getattr(self.config, "rotary_percent", 1.0) == 1.0,
+                yarn=attention_module._yarn_get_concentration_factor_from_config(self.config) == 1.0,
+                gate=not getattr(self.config, "attention_output_gate", False), ws=getattr(self, "world_size", 1) == 1,
+                offload=not getattr(self, "offload_qkv_linear", False), qcls=isinstance(q_norm, TERMSNorm), kcls=isinstance(k_norm, TERMSNorm),
+                qhooks=q_norm is not None and _supported_forward_pre_hooks(q_norm) is not None,
+                khooks=k_norm is not None and _supported_forward_pre_hooks(k_norm) is not None,
+                qtype=type(q_norm).__name__, rtype=type(rotary_pos_emb).__name__, hdims=QK_RMSNORM_ROPE_HEAD_DIMS)
+            log_rank_0(f"[qkrr-debug] layer {self.layer_number}: {conds}")
         return bool(
             self.training
             and inference_context is None
@@ -221,6 +239,13 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
             freqs,
             split_sizes,
         )
+        use_triton = (
+            why is not None
+            and why.startswith("fused QK RMSNorm + RoPE requires gfx950")
+            and os.environ.get("PRIMUS_QK_NORM_ROPE_TRITON", "0") == "1"
+        )
+        if use_triton:
+            why = None
         if why is not None:
             if attention_module.SplitAlongDim is not None:
                 query, key, value = attention_module.SplitAlongDim(mixed_qkv, 3, split_sizes)
@@ -250,7 +275,8 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
                 "[Patch:megatron.turbo.qk_rmsnorm_rope] Replayed DDP parameter-gather "
                 f"hooks for fused dispatch: q={len(q_pre_hooks)} k={len(k_pre_hooks)}"
             )
-        query, key, value = fused_qkv_rmsnorm_rope(
+        _fused = qk_norm_rope_bshd if use_triton else fused_qkv_rmsnorm_rope
+        query, key, value = _fused(
             mixed_qkv,
             self.q_layernorm.weight,
             self.k_layernorm.weight,

@@ -37,7 +37,7 @@ from primus.core.patches import PatchContext, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 _PATCH_KEY = "megatron.optimizer.te_fused_adam_clip"
-_EXTENSION_NAME = "primus_te_fused_adam_clip_v2"  # v2: grad_prescale argument
+_EXTENSION_NAME = "primus_te_fused_adam_clip_v2_mxq"  # v2: grad_prescale argument; _mxq: ossnext MXQ Adam
 _extension = None
 
 
@@ -152,6 +152,94 @@ class _MegaMoEAdamTarget:
             if c.weight is model_param:
                 return c
         return None
+
+
+def _mxq_enabled() -> bool:
+    """PRIMUS_OSS_MOE_ADAM_MXQ=1 (ossnext): the MX MegaMoE expert weights (Turbo PaddedFP8BlockWeightCache, MX
+    recipe) are updated by fused_adam_clip_mxq, which also writes the MX quant (q / s) of the updated BF16 weight
+    into the expert cache, so the per-step cache refresh (a full re-read of the BF16 expert weights) is skipped.
+    Same bytes as the refresh; the BF16 weight is still stored (the per-backward W^T quant reads it)."""
+    return os.environ.get("PRIMUS_OSS_MOE_ADAM_MXQ", "0") == "1"
+
+
+def _find_mx_pad_cache(model_param):
+    """The live MX padded MegaMoE cache of ``model_param`` (None if there is none)."""
+    try:
+        from primus_turbo.pytorch.ops.moe import fused_mega_moe_fp8blk as mm
+        from primus_turbo.pytorch.ops.moe import fused_mega_moe_fp8blk_pad as mp
+    except ImportError:
+        return None
+    if not mp._MX:
+        return None
+    for c in list(mm._CACHES):
+        if isinstance(c, mp.PaddedFP8BlockWeightCache) and c.weight is model_param:
+            return c
+    return None
+
+
+def _build_mxq_metadata(tensor_lists, mxq_by_param_ptr):
+    device = tensor_lists[0][0].device
+    grad_dtype, moment_dtype = tensor_lists[0][0].dtype, tensor_lists[2][0].dtype
+    addresses, dims, offsets, caches = [], [], [], []
+    total = 0
+    for idx in range(len(tensor_lists[0])):
+        grad, master, exp_avg, exp_avg_sq = (tensor_lists[j][idx] for j in range(4))
+        model_param, cache, model_buf = mxq_by_param_ptr[master.data_ptr()]
+        E, N, K = model_param.shape
+        if (grad.dtype, exp_avg.dtype, exp_avg_sq.dtype, master.dtype) != (
+            grad_dtype, moment_dtype, moment_dtype, torch.float32
+        ):
+            raise RuntimeError("PRIMUS_OSS_MOE_ADAM_MXQ received mixed optimizer dtypes in one call")
+        dense = (grad, master, exp_avg, exp_avg_sq, model_buf)
+        if any(t.numel() != model_param.numel() or not t.is_contiguous() or t.data_ptr() % 16 for t in dense):
+            raise RuntimeError("PRIMUS_OSS_MOE_ADAM_MXQ: optimizer shard does not cover the whole aligned weight")
+        half = N // cache.split
+        halfp = cache.NP // cache.split
+        if N % 16 or half % 16 or K % 64 or K != cache.K or N != cache.N:
+            raise RuntimeError(f"PRIMUS_OSS_MOE_ADAM_MXQ: unsupported expert weight {tuple(model_param.shape)}")
+        addresses.extend(t.data_ptr() for t in dense)
+        addresses.extend((cache.q.data_ptr(), cache.s.data_ptr(), 0))
+        dims.extend((N, K, cache.NP, cache.KP, half, halfp, E, 0))
+        offsets.append(total)
+        w = int(os.environ.get("PRIMUS_OSS_MOE_ADAM_MXQ_W", "128"))  # = the kernel's MXQ_W
+        total += -(-(E * (N // 16) * (-(-K // w))) // 8)  # blocks of 8 units of 16 rows x w columns
+        caches.append(cache)
+    if total >= 2**31:
+        raise RuntimeError("PRIMUS_OSS_MOE_ADAM_MXQ: too many blocks")
+    t2t = torch.repeat_interleave(
+        torch.arange(len(offsets), dtype=torch.int32),
+        torch.tensor([b - a for a, b in zip(offsets, offsets[1:] + [total])]),
+    )
+    return (
+        torch.tensor(addresses, dtype=torch.int64, device=device),
+        torch.tensor(dims, dtype=torch.int64, device=device),
+        t2t.to(device),
+        torch.tensor(offsets, dtype=torch.int32, device=device),
+        total,
+        0 if moment_dtype == torch.float32 else 1,
+        0 if grad_dtype == torch.float32 else 1,
+        caches,
+    )
+
+
+_MXQ_VERIFY_LEFT = [int(os.environ.get("PRIMUS_OSS_MOE_ADAM_MXQ_VERIFY", "0"))]
+
+
+def _mxq_verify(caches):
+    """Debug (PRIMUS_OSS_MOE_ADAM_MXQ_VERIFY=n, first n steps): the Adam-written q / s must equal mx_w of the
+    updated BF16 weight (costs a sync)."""
+    from primus_turbo.triton.quantization.quantization_mx_moe_kernel import mx_w
+
+    bad = 0
+    for c in caches:
+        q, s = torch.empty_like(c.q), torch.empty_like(c.s)
+        mx_w(c.weight.detach(), q, s, None, None, c.N, c.K, c.NP, c.KP, c.split)
+        if not (torch.equal(q.view(torch.uint8), c.q.view(torch.uint8)) and torch.equal(s, c.s)):
+            bad += 1
+    log_rank_0(f"[Patch:{_PATCH_KEY}] PRIMUS_OSS_MOE_ADAM_MXQ_VERIFY: {len(caches) - bad}/{len(caches)} caches "
+               "byte-equal to mx_w")
+    if bad:
+        raise RuntimeError(f"PRIMUS_OSS_MOE_ADAM_MXQ_VERIFY: {bad} caches differ from mx_w")
 
 
 def _static_bf16_loss_scale_cpu_enabled() -> bool:
@@ -519,6 +607,69 @@ def _build_fp8blk_metadata(tensor_lists, fp8blk_by_param_ptr, writeback_by_param
     )
 
 
+def _faststep_enabled() -> bool:
+    """PRIMUS_FUSED_ADAM_FASTSTEP=1 (ossother): cut the per-step host work of the fused Adam path, which leaves the
+    GPU idle for ~10 ms per step (GPT-OSS 20B, ~400 tensors): the decoupled-grad views are attached once and re-set
+    from a cache, and after one ordinary TE FusedAdam.step (which records its multi_tensor_adam calls) later steps
+    replay the recorded tensor lists straight into the Primus Adam kernel with cached metadata (no TE Python
+    grouping loop, no per-step metadata key). Falls back to the ordinary step if any param's grad presence changes."""
+    return os.environ.get("PRIMUS_FUSED_ADAM_FASTSTEP", "0") == "1"
+
+
+def _count_decoupled_grads(adam) -> int:
+    return sum(
+        1 for group in adam.param_groups for p in group["params"] if getattr(p, "decoupled_grad", None) is not None
+    )
+
+
+def _make_fast_rec(adam, calls):
+    """Replay record of one ordinary FusedAdam.step: (group index, chunk, tensor lists, mode, bias_correction) per
+    multi_tensor_adam call. None (keep the ordinary step) if the step did anything the replay does not repeat."""
+    groups = adam.param_groups
+    ndt = getattr(adam, "name_to_dtype_map", {})
+    if (
+        not calls
+        or not all("step" in g for g in groups)
+        or ndt.get("master_param", torch.float32) != torch.float32
+        or (ndt.get("exp_avg", torch.float32) != torch.float32 and not getattr(adam, "fuse_unscale", False))
+        or (ndt.get("exp_avg_sq", torch.float32) != torch.float32 and not getattr(adam, "fuse_unscale", False))
+    ):
+        return None
+    ptr2g = {p.data_ptr(): gi for gi, g in enumerate(groups) for p in g["params"]}
+    out, n = [], 0
+    for chunk, lists, mode, bc in calls:
+        gi = ptr2g.get(lists[1][0].data_ptr()) if lists and lists[1] else None
+        meta = adam._primus_fast_meta_pending.get(id(lists))
+        if gi is None or meta is None or len(lists) != 4:
+            return None
+        out.append((gi, chunk, lists, mode, bc))
+        n += len(lists[0])
+    if n != _count_decoupled_grads(adam):
+        return None
+    adam._primus_fast_meta = dict(adam._primus_fast_meta_pending)
+    log_rank_0(f"[Patch:{_PATCH_KEY}] PRIMUS_FUSED_ADAM_FASTSTEP: replaying {len(out)} Adam launch(es), {n} tensors")
+    return {"calls": out, "n_grads": n}
+
+
+def _fast_replay(adam, rec) -> None:
+    """TE FusedAdam.step (non-capturable, FP32 master, fused unscale) reduced to its effects: bump every group's step,
+    then one Primus Adam launch per recorded call with that group's current hyper-parameters."""
+    groups = adam.param_groups
+    for group in groups:
+        group["step"] += 1
+    adam._primus_in_fast = True
+    try:
+        for gi, chunk, lists, mode, bc in rec["calls"]:
+            g = groups[gi]
+            beta1, beta2 = g["betas"]
+            adam.multi_tensor_adam(
+                chunk, adam._dummy_overflow_buf, lists, g["lr"], beta1, beta2, g["eps"], g["step"], mode, bc,
+                g["weight_decay"],
+            )
+    finally:
+        adam._primus_in_fast = False
+
+
 def _copy_model_grads_to_decoupled(distributed_optimizer) -> None:
     """Attach DDP gradient-buffer shards directly to FP32 master parameters."""
 
@@ -526,6 +677,14 @@ def _copy_model_grads_to_decoupled(distributed_optimizer) -> None:
         return
     if distributed_optimizer.ddp_config.use_megatron_fsdp:
         raise RuntimeError("PRIMUS_FUSED_ADAM_BF16_GRAD does not support Megatron FSDP")
+
+    fast = _faststep_enabled()
+    cached = getattr(distributed_optimizer, "_primus_decoupled_grad_cache", None) if fast else None
+    if cached is not None:
+        for shard_main_param, shard_model_grad in cached:
+            shard_main_param.decoupled_grad = shard_model_grad
+        return
+    attached = []
 
     def attach_group_grads(model_groups, shard_main_groups):
         for model_group, shard_main_group in zip(model_groups, shard_main_groups):
@@ -541,6 +700,7 @@ def _copy_model_grads_to_decoupled(distributed_optimizer) -> None:
                         f"got {shard_model_grad.dtype}"
                     )
                 shard_main_param.decoupled_grad = shard_model_grad
+                attached.append((shard_main_param, shard_model_grad))
 
     attach_group_grads(
         distributed_optimizer.model_float16_groups,
@@ -550,6 +710,8 @@ def _copy_model_grads_to_decoupled(distributed_optimizer) -> None:
         distributed_optimizer.model_fp32_groups,
         distributed_optimizer.shard_fp32_groups,
     )
+    if fast:
+        distributed_optimizer._primus_decoupled_grad_cache = attached
 
 
 def _get_decoupled_grads_for_grad_norm(optimizer):
@@ -594,6 +756,7 @@ def _prepare_bf16_writeback(distributed_optimizer, fused_adam_type) -> None:
         inner_optimizer._primus_bf16_writeback_by_param_ptr = writeback_by_param_ptr
         inner_optimizer._primus_bf16_writeback_tensors = writeback_tensors
         inner_optimizer._primus_fp8blk_by_param_ptr = fp8blk_by_param_ptr
+        inner_optimizer._primus_mxq_by_param_ptr = getattr(distributed_optimizer, "_primus_mxq_by_param_ptr", {})
         inner_optimizer._primus_optb_chunk_skip = getattr(
             distributed_optimizer, "_primus_optb_chunk_skip", {}
         )
@@ -605,6 +768,7 @@ def _prepare_bf16_writeback(distributed_optimizer, fused_adam_type) -> None:
     fp8blk_by_param_ptr = {}
     megamoe_count = 0
     skip_bf16_count = 0
+    mxq_by_param_ptr = {}  # PRIMUS_OSS_MOE_ADAM_MXQ: FP32 master ptr -> (model param, MX cache, BF16 dest)
     optb_chunk_skip = {}  # EMB_SKIP_BF16: FP32 master ptr -> materializer (chunk Adam BF16 address 0)
     if _fp8blk_enabled():
         from primus_turbo.pytorch.core import fp8blk_weight_cache
@@ -631,6 +795,17 @@ def _prepare_bf16_writeback(distributed_optimizer, fused_adam_type) -> None:
                 raise RuntimeError("PRIMUS_FUSED_ADAM_BF16_WRITEBACK requires a BF16 parameter buffer")
             writeback_by_param_ptr[shard_main_param.data_ptr()] = shard_model_param
             writeback_tensors.append(shard_model_param)
+            if (
+                _mxq_enabled()
+                and model_param.dim() == 3
+                and world_range.size == model_param.numel()
+                and shard_model_param.data_ptr() == model_param.data_ptr()
+            ):
+                mx_cache = _find_mx_pad_cache(model_param)
+                if mx_cache is not None and mx_cache.valid:  # padding already written by its first refresh
+                    mx_cache.adam_managed = True  # refresh_fp8blk_weights() skips it from now on
+                    mxq_by_param_ptr[shard_main_param.data_ptr()] = (model_param, mx_cache, shard_model_param)
+                    continue
             if (
                 _fp8blk_enabled()
                 and fp8blk_weight_cache.wants_cache(model_param)
@@ -704,6 +879,14 @@ def _prepare_bf16_writeback(distributed_optimizer, fused_adam_type) -> None:
     inner_optimizer._primus_bf16_writeback_by_param_ptr = writeback_by_param_ptr
     inner_optimizer._primus_bf16_writeback_tensors = writeback_tensors
     inner_optimizer._primus_fp8blk_by_param_ptr = fp8blk_by_param_ptr
+    distributed_optimizer._primus_mxq_by_param_ptr = mxq_by_param_ptr
+    inner_optimizer._primus_mxq_by_param_ptr = mxq_by_param_ptr
+    if _mxq_enabled():
+        log_rank_0(
+            f"[Patch:{_PATCH_KEY}] PRIMUS_OSS_MOE_ADAM_MXQ: {len(mxq_by_param_ptr)} MX expert weights "
+            f"({sum(p.numel() for p, _, _ in mxq_by_param_ptr.values()) / 1e6:.1f} M params) get their MX cache "
+            "from the Adam step"
+        )
     distributed_optimizer._primus_optb_chunk_skip = optb_chunk_skip
     inner_optimizer._primus_optb_chunk_skip = optb_chunk_skip
     distributed_optimizer._primus_bf16_writeback_active = True
@@ -1015,6 +1198,13 @@ def _install_patch() -> None:
         self._primus_bf16_writeback_tensors = []
         self._primus_fp8blk_by_param_ptr = {}
         self._primus_fp8blk_metadata_cache = {}
+        self._primus_mxq_meta_cache = {}
+        self._primus_mxq_by_param_ptr = {}
+        self._primus_fast_recording = None
+        self._primus_fast_rec = None
+        self._primus_fast_meta = {}
+        self._primus_fast_meta_pending = {}
+        self._primus_in_fast = False
 
         def fused_multi_tensor_adam(
             chunk_size,
@@ -1030,9 +1220,40 @@ def _install_patch() -> None:
             weight_decay,
         ):
             del noop_flag
+            recording = getattr(self, "_primus_fast_recording", None)
+            if recording is not None:
+                recording.append((chunk_size, tensor_lists, mode, bias_correction))
+            fast_meta = self._primus_fast_meta.get(id(tensor_lists)) if self._primus_in_fast else None
             writeback_by_param_ptr = self._primus_bf16_writeback_by_param_ptr
             if self._primus_clip_norm is None:
                 raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP did not receive a device gradient norm")
+            mxq_by_param_ptr = getattr(self, "_primus_mxq_by_param_ptr", None)
+            if mxq_by_param_ptr:
+                sel = [i for i, p in enumerate(tensor_lists[1]) if p.data_ptr() in mxq_by_param_ptr]
+                if sel:
+                    sel_lists = [[lst[i] for i in sel] for lst in tensor_lists]
+                    mkey = ("mxq",) + tuple(t.data_ptr() for lst in sel_lists for t in lst)
+                    mmeta = self._primus_mxq_meta_cache.get(mkey)
+                    if mmeta is None:
+                        mmeta = _build_mxq_metadata(sel_lists, mxq_by_param_ptr)
+                        self._primus_mxq_meta_cache[mkey] = mmeta
+                        log_rank_0(f"[Patch:{_PATCH_KEY}] MXQ Adam: {len(sel)} weights, {mmeta[4]} blocks")
+                    m_addr, m_dims, m_t2t, m_off, m_total, m_mdt, m_gdt, m_caches = mmeta
+                    extension.fused_adam_clip_mxq(
+                        m_addr, m_dims, m_t2t, m_off, m_total, float(lr), float(beta1), float(beta2),
+                        float(epsilon), int(step), int(mode), int(bias_correction), float(weight_decay),
+                        int(m_mdt), int(m_gdt), self._primus_clip_norm, float(self._primus_clip_max_norm),
+                        _grad_prescale(),
+                    )
+                    if _MXQ_VERIFY_LEFT[0] > 0:
+                        _MXQ_VERIFY_LEFT[0] -= 1
+                        _mxq_verify(m_caches)
+                    sel_set = set(sel)
+                    tensor_lists = [[t for i, t in enumerate(lst) if i not in sel_set] for lst in tensor_lists]
+                    if not tensor_lists[0]:
+                        if recording is not None:  # FASTSTEP: this call has no chunk-Adam metadata to cache
+                            self._primus_fast_meta_pending[id(recording[-1][1])] = ()
+                        return
             fp8blk_by_param_ptr = self._primus_fp8blk_by_param_ptr
             if fp8blk_by_param_ptr:
                 sel = [i for i, p in enumerate(tensor_lists[1]) if p.data_ptr() in fp8blk_by_param_ptr]
@@ -1084,15 +1305,19 @@ def _install_patch() -> None:
                     if not tensor_lists[0]:
                         return
             optb_skip = getattr(self, "_primus_optb_chunk_skip", None) or {}
-            key = _metadata_key(chunk_size, tensor_lists, writeback_by_param_ptr)
-            if optb_skip:
-                key = key + (tuple(sorted(optb_skip)),)
-            metadata = self._primus_adam_metadata_cache.get(key)
+            metadata = fast_meta
             if metadata is None:
-                metadata = _build_metadata(
-                    chunk_size, tensor_lists, writeback_by_param_ptr, skip_bf16_ptrs=optb_skip
-                )
-                self._primus_adam_metadata_cache[key] = metadata
+                key = _metadata_key(chunk_size, tensor_lists, writeback_by_param_ptr)
+                if optb_skip:
+                    key = key + (tuple(sorted(optb_skip)),)
+                metadata = self._primus_adam_metadata_cache.get(key)
+                if metadata is None:
+                    metadata = _build_metadata(
+                        chunk_size, tensor_lists, writeback_by_param_ptr, skip_bf16_ptrs=optb_skip
+                    )
+                    self._primus_adam_metadata_cache[key] = metadata
+                if recording is not None and not fp8blk_by_param_ptr:
+                    self._primus_fast_meta_pending[id(recording[-1][1])] = metadata
             (
                 addresses,
                 sizes,
@@ -1138,7 +1363,23 @@ def _install_patch() -> None:
         if grad_scaler is not None:
             raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP does not currently compose with an AMP GradScaler")
         try:
-            return original_adam_step(self, closure=closure, grad_scaler=None)
+            if not (
+                _faststep_enabled() and closure is None and self.use_decoupled_grad and not self.capturable
+            ):
+                return original_adam_step(self, closure=closure, grad_scaler=None)
+            rec = self._primus_fast_rec
+            if rec is not None and rec["n_grads"] == _count_decoupled_grads(self):
+                _fast_replay(self, rec)
+                return None
+            self._primus_fast_recording = []
+            self._primus_fast_meta_pending = {}
+            try:
+                out = original_adam_step(self, closure=closure, grad_scaler=None)
+                calls = self._primus_fast_recording
+            finally:
+                self._primus_fast_recording = None
+            self._primus_fast_rec = _make_fast_rec(self, calls)
+            return out
         finally:
             self._primus_clip_norm = None
             self._primus_clip_max_norm = 1.0
