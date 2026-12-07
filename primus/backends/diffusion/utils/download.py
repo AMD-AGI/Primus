@@ -226,7 +226,12 @@ def _mirror_snapshot(repo_id: str, allow_patterns: list[str] | None) -> str:
         if target.is_file() and _sha256(target) == digest:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(target.name + ".part")
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, prefix=target.name + ".", suffix=".part", delete=False
+        ) as handle:
+            partial = Path(handle.name)
         _log(f"Downloading {repo_id}/{relative} from the mirror")
         with urllib.request.urlopen(_mirror_url(base, f"{repo_id}/{relative}"), timeout=600) as response:
             with partial.open("wb") as handle:
