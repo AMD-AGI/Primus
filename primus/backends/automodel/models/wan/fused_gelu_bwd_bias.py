@@ -77,7 +77,10 @@ def _make_function():
 def _eligible(module, x, kept_forward) -> bool:
     import torch
 
-    from primus.backends.automodel.models.wan.ffn_down_fused import is_dtensor
+    from primus.backends.automodel.models.wan.ffn_down_fused import (
+        has_hooks,
+        is_dtensor,
+    )
 
     proj = getattr(module, "proj", None)
     if type(proj) is not torch.nn.Linear:
@@ -91,8 +94,9 @@ def _eligible(module, x, kept_forward) -> bool:
         and proj.weight.dtype == x.dtype
         and x.is_cuda
         and not is_dtensor(proj.weight)
-        and not proj._forward_hooks
-        and not proj._forward_pre_hooks
+        and not has_hooks(
+            proj
+        )  # forward and backward hooks: the wrapper calls the linear on proj.weight itself
         and (own_forward is None or getattr(own_forward, "__func__", None) is kept_forward)
     )
 

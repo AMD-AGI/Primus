@@ -82,14 +82,19 @@ def is_dtensor(tensor) -> bool:
     return isinstance(tensor, DTensor)
 
 
+_HOOK_ATTRS = ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+
+
+def has_hooks(module) -> bool:
+    """``module`` has forward or backward hooks (full or legacy backward hooks, backward pre-hooks): a fused path that
+    reads its parameters without calling it would skip what they do to the output or to the gradients."""
+    return any(getattr(module, attr, None) for attr in _HOOK_ATTRS)
+
+
 def unmodified(module) -> bool:
-    """``module`` has no forward hooks and no forward set on the instance, so a fused path that reads its parameters
-    without calling it computes what calling it would."""
-    return not (
-        getattr(module, "_forward_hooks", None)
-        or getattr(module, "_forward_pre_hooks", None)
-        or "forward" in getattr(module, "__dict__", {})
-    )
+    """``module`` has no forward or backward hooks and no forward set on the instance, so a fused path that reads its
+    parameters without calling it computes what calling it would, gradients included."""
+    return not (has_hooks(module) or "forward" in getattr(module, "__dict__", {}))
 
 
 def down_projection_ok(block) -> bool:

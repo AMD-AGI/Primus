@@ -613,3 +613,20 @@ def test_a_failed_folded_step_leaves_no_scale_when_the_next_clip_folds_into_anot
         assert getattr(opt_a, "grad_scale", None) is None
         opt_b.step()
     assert getattr(opt_a, "grad_scale", None) is None and getattr(opt_b, "grad_scale", None) is None
+
+
+@needs_fused
+def test_a_pass_through_wrapper_on_the_instance_step_stays_foldable():
+    """The diffusion profiler hooks the optimizer's step with a functools.wraps pass-through, so the fold still sees
+    AdamW's step behind it (and keeps folding with profiling on)."""
+    import functools
+
+    opt = _fused_adamw(_params())[0]
+    orig = opt.step
+
+    @functools.wraps(orig)
+    def step_and_profile(*args, **kwargs):
+        return orig(*args, **kwargs)
+
+    opt.step = step_and_profile
+    assert clip_in_adam._foldable(opt)

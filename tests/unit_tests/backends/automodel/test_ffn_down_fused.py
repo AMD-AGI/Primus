@@ -256,3 +256,16 @@ def test_a_feed_forward_subclass_is_not_eligible():
     new.load_state_dict(old.state_dict())
     block.ffn = new
     assert not ffn_down_fused.down_projection_ok(block)
+
+
+@pytest.mark.parametrize("where", ["ffn", "net", "down"])
+@pytest.mark.parametrize("how", ["full_backward_hook", "backward_pre_hook"])
+def test_a_backward_hook_on_a_skipped_module_is_not_eligible(where, how):
+    """The fused path computes the gradients itself, so a backward hook on a module it skips would be silently dropped."""
+    block = _block()
+    module = {"ffn": block.ffn, "net": block.ffn.net, "down": block.ffn.net[2]}[where]
+    if how == "full_backward_hook":
+        module.register_full_backward_hook(lambda *a: None)
+    else:
+        module.register_full_backward_pre_hook(lambda *a: None)
+    assert not ffn_down_fused.down_projection_ok(block)

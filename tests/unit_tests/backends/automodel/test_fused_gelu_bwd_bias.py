@@ -127,6 +127,16 @@ class TestEligibility:
         assert kept_linear.route(module.proj)
         assert mod._eligible(module, self.X, self._kept_forward())
 
+    @pytest.mark.parametrize("how", ["full_backward_hook", "backward_pre_hook"])
+    def test_a_projection_with_backward_hooks_is_declined(self, how):
+        """The wrapper takes the bias gradient from the fused op, so a backward hook on the projection would be skipped."""
+        module = self._module()
+        if how == "full_backward_hook":
+            module.proj.register_full_backward_hook(lambda *a: None)
+        else:
+            module.proj.register_full_backward_pre_hook(lambda *a: None)
+        assert not mod._eligible(module, self.X, self._kept_forward())
+
     def test_a_projection_with_forward_hooks_is_declined(self):
         module = self._module()
         module.proj.register_forward_pre_hook(lambda *a: None)
