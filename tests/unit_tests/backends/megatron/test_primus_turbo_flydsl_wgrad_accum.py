@@ -44,7 +44,8 @@ def _installed_kernel_module():
 @pytest.fixture
 def kernel_module(monkeypatch):
     """The FlyDSL gfx1250 kernel module, or a stand-in where this Primus-Turbo build has none, for the tests
-    that only replace its gate."""
+    that only replace its gate; the build is taken to have the gate whatever turbo_has cached for it."""
+    monkeypatch.setattr(ext, "turbo_has", lambda feature, arch: True)
     module = _installed_kernel_module()
     if module is None:
         module = types.ModuleType(KERNEL_MODULE)
@@ -96,6 +97,13 @@ def test_installed_turbo_admits_fp32_and_its_own_dtypes(on_gfx1250):
     assert fp32 == bool(gate(SHAPE[-2], SHAPE[-1]))
     takes_dtype = "out_dtype" in inspect.signature(gate).parameters
     assert bf16 == (takes_dtype and bool(gate(SHAPE[-2], SHAPE[-1], out_dtype=torch.bfloat16)))
+
+
+def test_turbo_that_claims_the_gate_without_it_raises(on_gfx1250, monkeypatch):
+    monkeypatch.setattr(ext, "turbo_has", lambda feature, arch: True)
+    monkeypatch.setitem(sys.modules, KERNEL_MODULE, None)
+    with pytest.raises(ImportError):
+        ext._flydsl_bf16_wgrad_can_accumulate(torch.zeros(SHAPE, dtype=torch.float32))
 
 
 def test_older_turbo_takes_fp32_only(on_gfx1250, monkeypatch, kernel_module):

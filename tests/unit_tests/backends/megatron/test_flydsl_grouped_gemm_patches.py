@@ -4,7 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -47,30 +48,55 @@ def test_local_experts():
     assert patch.local_experts(SimpleNamespace(num_experts=None, expert_model_parallel_size=1)) == 0
 
 
-@pytest.mark.parametrize(
-    ("gfx1250", "own_cap", "expected", "warned"),
-    [(True, 256, 64, False), (True, 96, 64, True), (True, None, 128, False), (False, 256, 64, True)],
-)
-def test_leaves_a_turbo_with_its_own_gfx1250_cap_alone(monkeypatch, gfx1250, own_cap, expected, warned):
-    """128 local experts: on gfx1250 a Primus-Turbo with MAX_G_GFX1250 keeps its caps (and is warned about when
-    128 is over it), one without gets MAX_G raised; elsewhere MAX_G decides, and 128 is over it."""
-    _import_turbo()
-    from primus_turbo.pytorch.core import utils as turbo_utils
-    from primus_turbo.pytorch.kernels.grouped_gemm import grouped_gemm_impl
-
-    backend = (
-        SimpleNamespace(MAX_G=64) if own_cap is None else SimpleNamespace(MAX_G=64, MAX_G_GFX1250=own_cap)
-    )
-    warnings = []
-    monkeypatch.setattr(grouped_gemm_impl, "GroupedGEMMVariableKFlyDSLBackend", backend, raising=False)
-    monkeypatch.setattr(turbo_utils, "is_gfx1250", lambda: gfx1250)
-    monkeypatch.setattr(patch, "warning_rank_0", warnings.append)
-    monkeypatch.setattr(
-        patch, "get_args", lambda ctx: SimpleNamespace(num_experts=512, expert_model_parallel_size=4)
-    )
+def _run_patch(monkeypatch, backend, num_experts=128, gfx1250=True):
+    """The patch body against a stand-in for Primus-Turbo's backend class."""
+    impl = ModuleType("primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl")
+    impl.GroupedGEMMVariableKFlyDSLBackend = backend
+    grouped_gemm = ModuleType("primus_turbo.pytorch.kernels.grouped_gemm")
+    grouped_gemm.grouped_gemm_impl = impl
+    utils = ModuleType("primus_turbo.pytorch.core.utils")
+    utils.is_gfx1250 = lambda: gfx1250
+    for name, module in (
+        ("primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl", impl),
+        ("primus_turbo.pytorch.kernels.grouped_gemm", grouped_gemm),
+        ("primus_turbo.pytorch.core.utils", utils),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    args = SimpleNamespace(num_experts=num_experts, expert_model_parallel_size=1)
+    monkeypatch.setattr(patch, "get_args", lambda ctx: args)
     patch.patch_flydsl_grouped_gemm_max_groups(None)
-    assert backend.MAX_G == expected
+
+
+def test_patch_raises_the_cap_of_a_turbo_without_a_gfx1250_cap(monkeypatch):
+    backend = type("Backend", (), {"MAX_G": 64})
+    _run_patch(monkeypatch, backend)
+    assert backend.MAX_G == 128
+    backend = type("Backend", (), {"MAX_G": 64})
+    _run_patch(monkeypatch, backend, gfx1250=False)
+    assert backend.MAX_G == 64
+
+
+@pytest.mark.parametrize(("own_cap", "warned"), [(160, False), (96, True)])
+def test_patch_leaves_a_turbo_with_its_own_gfx1250_cap_alone(monkeypatch, own_cap, warned):
+    warnings = []
+    monkeypatch.setattr(patch, "warning_rank_0", warnings.append)
+    backend = type("Backend", (), {"MAX_G": 64, "MAX_G_GFX1250": own_cap})
+    _run_patch(monkeypatch, backend)
+    assert (backend.MAX_G, backend.MAX_G_GFX1250) == (64, own_cap)
     assert bool(warnings) is warned
+    if warned:
+        assert f"128 local experts are over this Primus-Turbo's gfx1250 cap of {own_cap}" in warnings[0]
+
+
+@pytest.mark.parametrize("attrs", [{"MAX_G": 64}, {"MAX_G": 64, "MAX_G_GFX1250": 160}])
+def test_other_architectures_still_hear_about_too_many_experts(monkeypatch, attrs):
+    """Off gfx1250 nothing is raised, with or without Primus-Turbo's gfx1250 cap, and the warning stays."""
+    warnings = []
+    monkeypatch.setattr(patch, "warning_rank_0", warnings.append)
+    backend = type("Backend", (), dict(attrs))
+    _run_patch(monkeypatch, backend, gfx1250=False)
+    assert backend.MAX_G == 64
+    assert len(warnings) == 1 and "128 local experts are over the FlyDSL cap of 64" in warnings[0]
 
 
 def test_flydsl_grouped_gemm_over_64_experts(monkeypatch):
@@ -83,7 +109,8 @@ def test_flydsl_grouped_gemm_over_64_experts(monkeypatch):
     # Primus-Turbo 4c74631's gfx1250 forward rejects groups that average 64 rows or fewer
     G, rows, K, N = 128, 128, 1024, 1024
     backend = grouped_gemm_impl.GroupedGEMMVariableKFlyDSLBackend
-    monkeypatch.setattr(backend, "MAX_G", patch.raised_max_groups(backend.MAX_G, G, True))
+    if not hasattr(backend, "MAX_G_GFX1250"):  # a Primus-Turbo that needs the patch
+        monkeypatch.setattr(backend, "MAX_G", patch.raised_max_groups(backend.MAX_G, G, True))
     monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_BACKEND", "bf16:flydsl")
 
     gen = torch.Generator(device="cuda").manual_seed(0)
