@@ -34,6 +34,7 @@ kernel files.
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Optional
 
@@ -42,7 +43,6 @@ import torch
 from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel import (
     kernel as _kernel,
 )
-from primus.core.utils.gpu_arch import is_gfx950
 
 __all__ = ["dsa_indexer_topk", "in_regime", "dsa_indexer_kernel_available"]
 
@@ -51,10 +51,27 @@ TOPK, HEADS, HEAD_DIM, MAX_SEQ = _kernel.TOPK, _kernel.HEADS, _kernel.HEAD_DIM, 
 log = logging.getLogger(__name__)
 
 
+@functools.lru_cache(maxsize=None)
+def _arch(index: int) -> str:
+    """The architecture of GPU ``index`` without its feature flags (``"gfx950"``), once per device."""
+    return str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "")).split(":")[0]
+
+
 def dsa_indexer_kernel_available(x: torch.Tensor) -> bool:
-    """Whether the kernels can run for ``x``: a GPU tensor, a ROCm build of torch, a gfx950 device (the process's
-    current device's architecture, as the model's processes each drive one GPU of one kind)."""
-    return bool(x.is_cuda and getattr(torch.version, "hip", None) and is_gfx950())
+    """Whether the kernels can run for ``x``: a GPU tensor, a ROCm build of torch, and ``x``'s own device a gfx950
+    (not the process's current device: a process may hold layers on several devices)."""
+    if not (x.is_cuda and getattr(torch.version, "hip", None)):
+        return False
+    index = x.device.index if x.device.index is not None else torch.cuda.current_device()
+    return _arch(index) == "gfx950"
+
+
+def _capturing(x: torch.Tensor) -> bool:
+    """Whether ``x``'s device's current stream is capturing a CUDA graph (not the current device's)."""
+    if not x.is_cuda:
+        return torch.cuda.is_current_stream_capturing()
+    with torch.cuda.device(x.device):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def in_regime(q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor, index_topk: int) -> bool:
@@ -141,7 +158,7 @@ def dsa_indexer_topk(
         return None
     s = q.size(0)
     index = q.device.index if q.device.index is not None or not q.is_cuda else torch.cuda.current_device()
-    if index in _FAILED or torch.cuda.is_current_stream_capturing():
+    if index in _FAILED or _capturing(q):
         return None
     try:
         f = _arm(s, q.device)

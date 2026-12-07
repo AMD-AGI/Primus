@@ -65,6 +65,7 @@ def _inputs(s, device, seed=0, b=1):
 
 
 def test_the_limits(monkeypatch):
+    real_available = dsa.dsa_indexer_kernel_available
     monkeypatch.setattr(dsa, "dsa_indexer_kernel_available", lambda x: True)
     q, k, w = _inputs(2304, "cpu")
     assert dsa.in_regime(q, k, w, TOPK)
@@ -89,7 +90,8 @@ def test_the_limits(monkeypatch):
         (q[0], k, w),  # dimensions
     ):
         assert not dsa.in_regime(*args, TOPK)
-    monkeypatch.undo()
+    # back to the real check only (monkeypatch.undo would also undo the autouse fixture's state)
+    monkeypatch.setattr(dsa, "dsa_indexer_kernel_available", real_available)
     q, k, w = _inputs(2304, "cpu")
     assert not dsa.dsa_indexer_kernel_available(q) and dsa.dsa_indexer_topk(q, k, w, TOPK) is None
 
@@ -282,8 +284,8 @@ def test_a_refused_load_clears_the_runtimes_last_error():
 
 
 @pytest.mark.parametrize(
-    "rc", [700, 719, 214, 716]
-)  # illegal address, launch failure, ECC, misaligned address
+    "rc", [700, 702, 709, 710, 719, 214, 999]
+)  # illegal address, launch timeout, context destroyed, assert, launch failure, ECC, unknown
 def test_a_sticky_fault_surfacing_at_a_load_is_raised_and_not_cleared(rc):
     cleared = []
     hip = types.SimpleNamespace(
@@ -295,10 +297,10 @@ def test_a_sticky_fault_surfacing_at_a_load_is_raised_and_not_cleared(rc):
 
 
 @pytest.mark.parametrize(
-    "rc", [1, 98, 701, 702, 704]
-)  # invalid value, invalid function, out of resources, ...
+    "rc", [1, 98, 701, 704, 716, 720]
+)  # invalid value, invalid function, out of resources, peer access, (no HIP code), cooperative launch too large
 def test_a_refusal_code_at_a_load_is_the_kernels_own_failure_and_cleared(rc):
-    """Codes in 700-719 that refuse this call (701 hipErrorLaunchOutOfResources: a launch the kernels' VGPR, LDS or
+    """Codes that refuse this call (701 hipErrorLaunchOutOfResources: a launch the kernels' VGPR, LDS or
     block size does not fit) are KernelError, cleared, as any refusal: the device falls back."""
     cleared = []
     hip = types.SimpleNamespace(
@@ -596,8 +598,8 @@ def test_a_call_on_another_stream_is_ordered_after_the_last_use():
 @requires_gfx950
 def test_the_indexer_runs_the_kernels_end_to_end(monkeypatch):
     """The model's indexer at the release's indexer shape (32 heads of 128, top-k 2048), bf16 on MI355X: with the
-    switch on its top-k comes from the kernels; at least 99% of its rows hold the switch-off top-k's set (the others
-    differ at ties, which the tie-rule tests above check at the kernels' own inputs)."""
+    switch on its top-k comes from the kernels, and every row that differs from the switch-off top-k differs only at
+    ties (the tie rule, at the kernels' own inputs)."""
     cfg = dataclasses.replace(
         build_config(), index_n_heads=H, index_head_dim=D, index_topk=TOPK, params_dtype=torch.bfloat16
     )
@@ -606,9 +608,12 @@ def test_the_indexer_runs_the_kernels_end_to_end(monkeypatch):
     calls = []
     real = attention.dsa_indexer_topk
 
+    seen = []
+
     def spy(*a):
         out = real(*a)
         calls.append(out is not None)
+        seen.append(a[:3])  # q, k, w as the kernels got them (the naive path computes from the same)
         return out
 
     monkeypatch.setattr(attention, "dsa_indexer_topk", spy)
@@ -628,8 +633,9 @@ def test_the_indexer_runs_the_kernels_end_to_end(monkeypatch):
         bool((got[0, i, i + 1 :] == -1).all()) for i in range(0, TOPK - 1, 97)
     )  # and -1 in their other slots, as the naive path (the kernels write it)
     _rows_are_selections(got, s)
-    same = (got.sort(-1).values == want.sort(-1).values).all(-1).float().mean().item()
-    assert same > 0.99  # rows differ only at ties
+    q, k, w = seen[0]
+    differ, outside = _outside_the_tie_rule(q, k, w, want, got)
+    assert not outside, f"{len(outside)} rows outside the tie rule (of {len(differ)} that differ)"
 
 
 @requires_gfx950

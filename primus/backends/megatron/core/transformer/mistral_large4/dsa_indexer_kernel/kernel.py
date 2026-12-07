@@ -110,21 +110,20 @@ def _load(hip, name, kernel):
     return image_buf, module, function
 
 
-# HIP's error codes for a fault of a kernel that ran before (sticky: the context is lost), not a refusal of this call
-# (hip_runtime_api.h): hipErrorECCNotCorrectable 214, hipErrorIllegalAddress 700, hipErrorAssert 710,
-# hipErrorHardwareStackError 714, hipErrorIllegalInstruction 715, hipErrorMisalignedAddress 716,
-# hipErrorInvalidAddressSpace 717, hipErrorInvalidPc 718, hipErrorLaunchFailure 719. The rest of 700-719 are refusals
-# of the call (701 hipErrorLaunchOutOfResources, 702 hipErrorLaunchTimeOut, 704/705 peer access, ...).
-STICKY = frozenset([214, 700, 710, 714, 715, 716, 717, 718, 719])
+# HIP's error codes (hip_runtime_api.h) for a fault that leaves the context unusable, not a refusal of this call:
+# hipErrorECCNotCorrectable 214, hipErrorIllegalAddress 700, hipErrorLaunchTimeOut 702, hipErrorContextIsDestroyed 709,
+# hipErrorAssert 710, hipErrorLaunchFailure 719, hipErrorUnknown 999. Other codes refuse the call (701
+# hipErrorLaunchOutOfResources, 704/705 peer access, 708, 712/713 host memory registration, ...).
+STICKY = frozenset([214, 700, 702, 709, 710, 719, 999])
 
 
 def _refused(hip, rc, what):
     """Raise KernelError for a call the runtime refused, after clearing the runtime's per-thread last error. A sticky
-    fault (``STICKY``: an earlier kernel's, surfacing at this call) is raised as RuntimeError and not cleared: it is
-    not the kernels' to hide."""
+    fault (``STICKY``: the context is unusable, often from an earlier kernel) is raised as RuntimeError and not
+    cleared: it is not the kernels' to hide."""
     if rc in STICKY:
         raise RuntimeError(
-            "dsa_indexer_kernel: %s: a device fault (HIP error %d) from an earlier kernel" % (what, rc)
+            "dsa_indexer_kernel: %s: a device fault (HIP error %d): the context is unusable" % (what, rc)
         )
     hip.hipGetLastError()
     raise KernelError("dsa_indexer_kernel: " + what)
