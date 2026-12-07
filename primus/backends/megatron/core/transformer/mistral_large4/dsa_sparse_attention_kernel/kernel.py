@@ -24,8 +24,23 @@ import types
 import torch
 
 from primus.backends.megatron.core.transformer.mistral_large4.hip_runtime import (
+    RuntimeChoiceError,
     torch_hip_runtime,
 )
+
+
+class KernelError(RuntimeError):
+    """The kernels' own failure: no unambiguous runtime, the runtime refused a code object or a launch, or a call that
+    does not match a kernel's arguments. The caller turns the kernels off for the device; any other error is not the
+    kernels' and propagates. A refusal by the runtime is cleared from its per-thread last error first."""
+
+
+# HIP's error codes for a fault of a kernel that ran before (sticky: the context is lost), not a refusal of this call
+# (hip_runtime_api.h): hipErrorECCNotCorrectable 214, hipErrorIllegalAddress 700, hipErrorAssert 710,
+# hipErrorHardwareStackError 714, hipErrorIllegalInstruction 715, hipErrorMisalignedAddress 716,
+# hipErrorInvalidAddressSpace 717, hipErrorInvalidPc 718, hipErrorLaunchFailure 719. The rest of 700-719 are refusals
+# of the call (701 hipErrorLaunchOutOfResources, 702 hipErrorLaunchTimeOut, 704/705 peer access, ...).
+STICKY = frozenset([214, 700, 710, 714, 715, 716, 717, 718, 719])
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _D = 128
@@ -61,7 +76,10 @@ def build(s, b, H, device):
         # maps the runtime, makes the context; dev as the framework resolves it
         dev = torch.empty(1, device=dev).device
         # the runtime torch is bound to, not merely the first one mapped (hip_runtime)
-        hip = torch_hip_runtime("k2v0")
+        try:
+            hip = torch_hip_runtime("k2v0")
+        except RuntimeChoiceError as e:
+            raise KernelError(str(e)) from None
         hip.hipModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
         hip.hipModuleLoadData.restype = ctypes.c_int
         hip.hipModuleGetFunction.argtypes = [
@@ -76,14 +94,28 @@ def build(s, b, H, device):
             + [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
         )
         hip.hipModuleLaunchKernel.restype = ctypes.c_int
+        hip.hipGetLastError.argtypes = []
+        hip.hipGetLastError.restype = ctypes.c_int
+
+        def refused(rc, what):
+            # a sticky fault (an earlier kernel's, surfacing here) is raised and not cleared: not the kernels' to hide
+            if rc in STICKY:
+                raise RuntimeError(
+                    "k2v0: %s: a device fault (HIP error %d) from an earlier kernel" % (what, rc)
+                )
+            hip.hipGetLastError()  # a refusal: cleared first, so torch's next check does not see it
+            raise KernelError("k2v0: " + what)
+
         for name, spec in abi.KERNELS.items():
             with open(os.path.join(_HERE, spec["file"]), "rb") as fh:
                 image = ctypes.create_string_buffer(fh.read())
             module, fn = ctypes.c_void_p(), ctypes.c_void_p()
-            if hip.hipModuleLoadData(ctypes.byref(module), image) != 0:
-                raise RuntimeError("k2v0: the runtime refused the code object %s" % spec["file"])
-            if hip.hipModuleGetFunction(ctypes.byref(fn), module, spec["symbol"].encode()) != 0:
-                raise RuntimeError("k2v0: no kernel %s in %s" % (spec["symbol"], spec["file"]))
+            rc = hip.hipModuleLoadData(ctypes.byref(module), image)
+            if rc != 0:
+                refused(rc, "the runtime refused the code object %s" % spec["file"])
+            rc = hip.hipModuleGetFunction(ctypes.byref(fn), module, spec["symbol"].encode())
+            if rc != 0:
+                refused(rc, "no kernel %s in %s" % (spec["symbol"], spec["file"]))
             funcs[name] = fn
             keep.append((image, module))
 
@@ -93,7 +125,7 @@ def build(s, b, H, device):
     def _launch(name, grid, values):
         spec = abi.KERNELS[name]
         if len(values) != len(spec["args"]):
-            raise RuntimeError("k2v0: argument count of %s" % name)
+            raise KernelError("k2v0: argument count of %s" % name)
         cells = []
         for (_, kind), val in zip(spec["args"], values):
             if kind == T:
@@ -120,7 +152,7 @@ def build(s, b, H, device):
             None,
         )
         if rc != 0:
-            raise RuntimeError("k2v0: the launch of %s failed (%d)" % (name, rc))
+            refused(rc, "the launch of %s failed (%d)" % (name, rc))
 
     def _guard(t, shape, dtype, what):
         if (
@@ -181,7 +213,7 @@ def build(s, b, H, device):
             q, k, v, o, mask, nl2 = ctx.saved_tensors
             try:
                 dq, dk, dv = _backward(g_o, q, k, v, o, mask, nl2)
-            except RuntimeError:  # a launch failure: the caller turns the device off, then it is raised
+            except KernelError:  # a launch failure: the caller turns the device off, then it is raised
                 getattr(f, "on_failure", lambda: None)()
                 raise
             return dq, dk, dv, None
@@ -192,7 +224,7 @@ def build(s, b, H, device):
     def bwd(g, q, k, v, o, mask, nl2):
         try:
             return _backward(g, q, k, v, o, mask, nl2)
-        except RuntimeError:  # as _K2V0's backward: the caller turns the device off, then it is raised
+        except KernelError:  # as _K2V0's backward: the caller turns the device off, then it is raised
             getattr(f, "on_failure", lambda: None)()
             raise
 

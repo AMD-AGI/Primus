@@ -388,13 +388,11 @@ def test_a_strided_value_at_16_heads(monkeypatch):
     "error,turned_off",
     [
         (ValueError("refused"), False),
-        (torch.cuda.OutOfMemoryError("oom"), False),
-        (RuntimeError("launch"), True),
+        (k2.KernelError("launch"), True),
     ],
 )
 def test_a_failure_on_a_later_slice_falls_back_for_the_call(monkeypatch, error, turned_off):
-    """As at micro-batch 1: a refused call or a per-call out-of-memory error falls back for that call only; a launch
-    failure turns the device off."""
+    """As at micro-batch 1: a refused call falls back for that call only; a launch failure turns the device off."""
     s, h, b = 2304, 16, 2
     arm = _FakeArm(s, fail_at=3, error=error)  # the last of the four slices
     _run_on(monkeypatch, arm)
@@ -405,6 +403,44 @@ def test_a_failure_on_a_later_slice_falls_back_for_the_call(monkeypatch, error, 
     if not turned_off:
         arm.fail_at = None
         assert k2.dsa_sparse_attention(q, k, v, idx, SCALE) is not None  # the next call runs the kernels
+
+
+def test_only_the_loaders_own_failure_turns_the_kernels_off_while_building(monkeypatch):
+    s, h, b = 2304, 16, 2
+    _run_on(monkeypatch, None)
+
+    def build(n, d):
+        raise RuntimeError("HIP error at an allocation")  # a fault from elsewhere, surfacing while building
+
+    monkeypatch.setattr(k2, "_arm", build)
+    q, k, v, topk, _ = _batch_inputs(s, h, b)
+    with pytest.raises(RuntimeError, match="allocation"):
+        k2.dsa_sparse_attention(q, k, v, k2.index_form(topk, s), SCALE)
+    assert k2._FAILED == set()
+
+    def refused(n, d):
+        raise k2.KernelError("k2v0: the runtime refused the code object k2v0_fwd.co")
+
+    monkeypatch.setattr(k2, "_arm", refused)
+    assert k2.dsa_sparse_attention(q, k, v, k2.index_form(topk, s), SCALE) is None and k2._FAILED == {0}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("HIP error: an illegal memory access"),
+        OSError("mapping"),
+        torch.cuda.OutOfMemoryError("oom"),
+    ],
+)
+def test_an_error_that_is_not_the_kernels_propagates_and_leaves_them_on(monkeypatch, error):
+    s, h, b = 2304, 16, 2
+    arm = _FakeArm(s, fail_at=3, error=error)
+    _run_on(monkeypatch, arm)
+    q, k, v, topk, _ = _batch_inputs(s, h, b)
+    with pytest.raises(type(error)):
+        k2.dsa_sparse_attention(q, k, v, k2.index_form(topk, s), SCALE)
+    assert k2._FAILED == set()
 
 
 def test_the_attention_keeps_the_index_form_at_micro_batch_2_and_16_heads(monkeypatch):

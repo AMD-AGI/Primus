@@ -50,6 +50,9 @@ import torch
 from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel import (
     dsa_indexer_kernel_available as _available,
 )
+from primus.backends.megatron.core.transformer.mistral_large4.dsa_sparse_attention_kernel.kernel import (
+    KernelError,
+)
 
 __all__ = ["index_form", "index_form_wanted", "dsa_sparse_attention", "in_regime"]
 
@@ -245,7 +248,9 @@ def dsa_sparse_attention(
 ) -> Optional[torch.Tensor]:
     """The attention ``[s, b, H * 128]`` from the index form, differentiable, or ``None`` and the eager path runs:
     outside the kernels' limits (logged once per shape), under CUDA-graph capture, or once the kernels failed to load
-    or launch on this device (logged; the device then stays on the eager path)."""
+    or launch on this device (logged; the device then stays on the eager path). Any other error propagates, an
+    out-of-memory error included: the eager path builds the [b, s, s] keep mask and the full scores, so it needs more
+    memory than the kernels and is no fallback for one."""
     if not in_regime(query, key, value, idx, softmax_scale, dropout_p):
         _note_once(
             ("outside", tuple(query.shape), query.dtype, float(dropout_p)),
@@ -260,9 +265,8 @@ def dsa_sparse_attention(
         return None
     try:
         f = _arm(query.size(0), query.device)
-    except torch.cuda.OutOfMemoryError:
-        return None
-    except (OSError, RuntimeError, ValueError) as e:
+    except (OSError, ValueError, KernelError) as e:  # the loader's own: no code object, a refusal
+        # any other error while building (a fault of an earlier kernel surfacing there) is not the kernels' to hide
         _FAILED.add(index)
         log.warning(
             "DSA sparse attention kernel not loaded on %s (%s): the eager path runs from now on",
@@ -276,15 +280,14 @@ def dsa_sparse_attention(
             o = _ContiguousGrad.apply(o.reshape(query.size(0), query.size(1), -1))
         else:  # one call per (batch element, head group)
             o, _lse = _Slices.apply(f, query, key, value, idx)
-    except torch.cuda.OutOfMemoryError:
-        return None  # a per-call allocation: this call only
     except ValueError as e:  # the wrapper's check of this call's inputs: this call only
         _note_once(
             ("refused", str(e)), "DSA sparse attention kernel refused a call (%s): the eager path runs", e
         )
         return None
-    # a launch failure, or a device fault surfacing here: off for this device
-    except (OSError, RuntimeError) as e:
+    # the runtime refused a launch: off for this device. Any other error (a fault of an earlier kernel surfacing
+    # here, a failed copy) is not the kernels' to hide: it propagates.
+    except KernelError as e:
         _FAILED.add(index)
         log.warning(
             "DSA sparse attention kernel failed on %s (%s): the eager path runs from now on", query.device, e
