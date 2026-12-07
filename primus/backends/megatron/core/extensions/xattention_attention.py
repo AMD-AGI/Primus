@@ -45,6 +45,7 @@ import math
 import os
 import sys
 import time
+import warnings
 from collections import defaultdict
 from typing import Optional, Tuple
 
@@ -52,6 +53,8 @@ import torch
 
 __all__ = [
     "XAttentionOp",
+    "check_head_dims",
+    "check_precision",
     "load_xattention",
     "raise_on_ds_overflow",
     "profile_report",
@@ -62,16 +65,67 @@ FP8_MAX = 448.0  # largest finite E4M3 value
 PRECISIONS = ("bf16", "fp8")
 DS_GUARDS = ("sync", "async")
 LAYOUTS = ("sbhd", "bshd")
+MAX_HEAD_DIM = 128
+
+# What xAttention's kernels cover on each GPU architecture (its include/interface/mha.h and kernel
+# selectors): the precisions of this op and the head dims, None for any head dim up to MAX_HEAD_DIM.
+# CDNA4 has kernels for FP8 q/k/v only. An architecture that is not listed is left to xAttention.
+ARCH_SUPPORT = {
+    "gfx950": (("fp8",), (64, 128)),  # CDNA4, MI355X
+    "gfx1250": (("bf16", "fp8"), None),  # CDNA5, MI455X
+}
+
+# xAttention's core assembles and links a kernel on its first use with the ROCm LLVM tools at this path.
+_ROCM_LLVM_BIN = "/opt/rocm/llvm/bin"
 
 _xa = None
+
+
+def _arch_support():
+    """``(architecture, precisions, head dims)`` of the current GPU; the last two are None if it is not listed."""
+    from primus.core.utils.gpu_arch import gfx_arch
+
+    arch = gfx_arch()
+    precisions, head_dims = ARCH_SUPPORT.get(arch, (None, None))
+    return arch, precisions, head_dims
+
+
+def check_precision(precision: str) -> None:
+    """Raise unless ``precision`` is one of ``PRECISIONS`` and xAttention has its kernels for the current GPU."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"xattention precision must be one of {PRECISIONS}, got {precision!r}")
+    arch, precisions, _ = _arch_support()
+    if precisions is not None and precision not in precisions:
+        raise NotImplementedError(
+            f"xAttention has no {precision} kernels for {arch}: the precision must be one of {precisions}"
+        )
+
+
+def check_head_dims(q_dim: int, k_dim: int, v_dim: int, precision: str) -> None:
+    """Raise unless xAttention has a kernel for these q/k/v head dims on the current GPU."""
+    if not (q_dim == k_dim == v_dim):
+        raise NotImplementedError(
+            f"xAttention takes one head dim for q, k and v, got {q_dim}/{k_dim}/{v_dim} "
+            "(multi-latent attention is not supported)"
+        )
+    if not 0 < q_dim <= MAX_HEAD_DIM:
+        raise NotImplementedError(f"xAttention supports head dims up to {MAX_HEAD_DIM}, got {q_dim}")
+    arch, _, head_dims = _arch_support()
+    if head_dims is not None and q_dim not in head_dims:
+        raise NotImplementedError(f"xAttention supports head dims {head_dims} on {arch}, got {q_dim}")
+    if precision == "fp8" and q_dim % 8:
+        raise NotImplementedError(
+            f"xAttention's fp8 backward needs a head dim that is a multiple of 8, got {q_dim}"
+        )
 
 
 def load_xattention():
     """The ``xattention`` Python module.
 
-    ``XATTENTION_ROOT`` names an xAttention checkout built with ``-DBUILD_PYTHON_API=ON``;
-    its scratch and kernel-cache directories default to that build tree, as in the checkout's
-    ``setup_env.sh``. Without the variable, ``xattention`` has to be importable already.
+    ``XATTENTION_ROOT`` names an xAttention checkout built with ``-DBUILD_PYTHON_API=ON``
+    (and ``-DGPU_ARCH`` for this GPU); its scratch and kernel-cache directories default to that
+    build tree, as in the checkout's ``setup_env.sh``. Without the variable, ``xattention`` has
+    to be importable already.
     """
     global _xa
     if _xa is not None:
@@ -93,6 +147,13 @@ def load_xattention():
             "xAttention checkout built with -DBUILD_PYTHON_API=ON, or put its python/ "
             f"directory on PYTHONPATH ({e})"
         ) from e
+    if not os.path.exists(os.path.join(_ROCM_LLVM_BIN, "clang++")):
+        # e.g. an image whose ROCm SDK is pip-installed: `ln -s "$ROCM_PATH" /opt/rocm`
+        warnings.warn(
+            f"xAttention builds its kernels on first use with {_ROCM_LLVM_BIN}/clang++ and ld.lld, which are "
+            "missing: unless the kernels were prebuilt (-DBUILD_KERNEL=AOT), the first attention call will fail",
+            stacklevel=2,
+        )
     _xa = xattention
     return _xa
 
@@ -167,9 +228,12 @@ class _stage:
 # --------------------------------------------------------------------------------------
 _DEBUG = os.environ.get("PRIMUS_XATTENTION_DEBUG", "0").lower() in ("1", "true", "yes")
 
+
 def _debug_check(op, stage, inputs: dict, outputs: dict, meta: dict):
     def bad(t):
-        return t.dtype.is_floating_point and not bool(torch.isfinite(t.float() if t.dtype == torch.float8_e4m3fn else t).all())
+        return t.dtype.is_floating_point and not bool(
+            torch.isfinite(t.float() if t.dtype == torch.float8_e4m3fn else t).all()
+        )
 
     bad_in = [n for n, t in inputs.items() if t is not None and bad(t)]
     bad_out = [n for n, t in outputs.items() if t is not None and bad(t)]
@@ -177,10 +241,16 @@ def _debug_check(op, stage, inputs: dict, outputs: dict, meta: dict):
         return
     path = os.path.join(os.environ.get("PRIMUS_XATTENTION_DEBUG_DIR", "."), f"xattention_bad_{stage}.pt")
     torch.save(
-        {"name": op.name, "stage": stage, "precision": op.precision, "meta": meta, "bad_inputs": bad_in,
-         "bad_outputs": bad_out,
-         "inputs": {n: t.detach().cpu() for n, t in inputs.items() if t is not None},
-         "outputs": {n: t.detach().cpu() for n, t in outputs.items() if t is not None}},
+        {
+            "name": op.name,
+            "stage": stage,
+            "precision": op.precision,
+            "meta": meta,
+            "bad_inputs": bad_in,
+            "bad_outputs": bad_out,
+            "inputs": {n: t.detach().cpu() for n, t in inputs.items() if t is not None},
+            "outputs": {n: t.detach().cpu() for n, t in outputs.items() if t is not None},
+        },
         path,
     )
     raise RuntimeError(
@@ -250,8 +320,7 @@ class XAttentionOp:
     ):
         if layout not in LAYOUTS:
             raise ValueError(f"xattention layout must be one of {LAYOUTS}, got {layout!r}")
-        if precision not in PRECISIONS:
-            raise ValueError(f"xattention precision must be one of {PRECISIONS}, got {precision!r}")
+        check_precision(precision)
         if ds_guard not in DS_GUARDS:
             raise ValueError(f"xattention fp8 ds guard must be one of {DS_GUARDS}, got {ds_guard!r}")
         if not ds_headroom >= 1.0:
@@ -289,12 +358,23 @@ class XAttentionOp:
             raise ValueError("xAttention expects 4-dimensional q/k/v (SBHD or BSHD)")
         if q.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(f"xAttention attention needs bf16 or fp16 q/k/v, got {q.dtype}")
+        check_head_dims(q.shape[-1], k.shape[-1], v.shape[-1], self.precision)
         if sink is not None and sink.shape != (q.shape[2],):
-            raise ValueError(f"sink must have one value per query head ({q.shape[2]}), got shape {tuple(sink.shape)}")
+            raise ValueError(
+                f"sink must have one value per query head ({q.shape[2]}), got shape {tuple(sink.shape)}"
+            )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** -0.5
         return _XAttentionFunction.apply(
-            q, k, v, sink, self, float(softmax_scale), bool(causal), int(window_size[0]), int(window_size[1]),
+            q,
+            k,
+            v,
+            sink,
+            self,
+            float(softmax_scale),
+            bool(causal),
+            int(window_size[0]),
+            int(window_size[1]),
             bool(deterministic),
         )
 
@@ -305,12 +385,18 @@ class XAttentionOp:
     # ------------------------------------------------------------------ fp8 conversions
     def _quantize_inputs(self, q, k, v):
         """FP8 q/k/v and the forward's scales
-        ``[descale_q, descale_k, descale_v, scale_s, descale_s, scale_o]`` (the output is 16-bit and unscaled)."""
+        ``[descale_q, descale_k, descale_v, scale_s, descale_s, scale_o]`` (the output is 16-bit and unscaled).
+        """
         q8, inv_q = _quantize_fp8(q)
         k8, inv_k = _quantize_fp8(k)
         v8, inv_v = _quantize_fp8(v)
         c = self._consts
-        return q8, k8, v8, torch.stack((inv_q.reshape(()), inv_k.reshape(()), inv_v.reshape(()), c[0], c[1], c[2]))
+        return (
+            q8,
+            k8,
+            v8,
+            torch.stack((inv_q.reshape(()), inv_k.reshape(()), inv_v.reshape(()), c[0], c[1], c[2])),
+        )
 
     def _quantize_grad(self, out, dout, fwd_scales):
         """FP8 out and dout, and the backward's first seven scales
@@ -334,8 +420,13 @@ class XAttentionOp:
             with _stage("fwd.kernel"):
                 xa.mha_fwd(q, k, v, out, lse, softmax_scale, causal, False, L, L, wl, wr, workspace=ws)
             if _DEBUG:
-                _debug_check(self, "fwd", dict(q=q, k=k, v=v), dict(out=out, lse=lse),
-                             dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr))
+                _debug_check(
+                    self,
+                    "fwd",
+                    dict(q=q, k=k, v=v),
+                    dict(out=out, lse=lse),
+                    dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr),
+                )
             return out, lse, (q, k, v, None)
 
         if self._consts is None:
@@ -343,17 +434,39 @@ class XAttentionOp:
             # six one-element maxima the kernels write: a page each
             pages = _page_aligned_empty((6, _PAGE // 4), torch.float32, q.device).zero_()
             self._amax_bufs = [pages[i, :1] for i in range(6)]
-            self._consts = torch.tensor([FP8_MAX, 1.0 / FP8_MAX, 1.0], device=q.device, dtype=torch.float32).unbind()
+            self._consts = torch.tensor(
+                [FP8_MAX, 1.0 / FP8_MAX, 1.0], device=q.device, dtype=torch.float32
+            ).unbind()
         with _stage("fwd.quantize"):
             q8, k8, v8, fwd_scales = self._quantize_inputs(q, k, v)
         am = self._amax_bufs
         with _stage("fwd.kernel"):
-            xa.mha_fwd_quant(q8, k8, v8, fwd_scales, out, lse, am[0], am[1], softmax_scale, causal, False, L, L,
-                             wl, wr, workspace=ws)
+            xa.mha_fwd_quant(
+                q8,
+                k8,
+                v8,
+                fwd_scales,
+                out,
+                lse,
+                am[0],
+                am[1],
+                softmax_scale,
+                causal,
+                False,
+                L,
+                L,
+                wl,
+                wr,
+                workspace=ws,
+            )
         if _DEBUG:
-            _debug_check(self, "fwd", dict(q=q, k=k, v=v, q8=q8, k8=k8, v8=v8, fwd_scales=fwd_scales),
-                         dict(out=out, lse=lse, amax_s=am[0], amax_o=am[1]),
-                         dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr))
+            _debug_check(
+                self,
+                "fwd",
+                dict(q=q, k=k, v=v, q8=q8, k8=k8, v8=v8, fwd_scales=fwd_scales),
+                dict(out=out, lse=lse, amax_s=am[0], amax_o=am[1]),
+                dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr),
+            )
         return out, lse, (q8, k8, v8, fwd_scales)
 
     # ------------------------------------------------------------------ backward
@@ -369,11 +482,36 @@ class XAttentionOp:
         ws = _workspace("bwd", xa.get_mha_bwd_workspace_size(B, HQ, HKV, S, SK, D), q.device)
         if self.precision == "bf16":
             with _stage("bwd.kernel"):
-                xa.mha_bwd(dout, q, k, v, out, lse, dq, dk, dv, None, 0.0, softmax_scale, causal, wl, wr, 0.0,
-                           deterministic, L, L, workspace=ws)
+                xa.mha_bwd(
+                    dout,
+                    q,
+                    k,
+                    v,
+                    out,
+                    lse,
+                    dq,
+                    dk,
+                    dv,
+                    None,
+                    0.0,
+                    softmax_scale,
+                    causal,
+                    wl,
+                    wr,
+                    0.0,
+                    deterministic,
+                    L,
+                    L,
+                    workspace=ws,
+                )
             if _DEBUG:
-                _debug_check(self, "bwd", dict(dout=dout, q=q, k=k, v=v, out=out, lse=lse), dict(dq=dq, dk=dk, dv=dv),
-                             dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr))
+                _debug_check(
+                    self,
+                    "bwd",
+                    dict(dout=dout, q=q, k=k, v=v, out=out, lse=lse),
+                    dict(dq=dq, dk=dk, dv=dv),
+                    dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr),
+                )
             return dq, dk, dv
 
         am, one = self._amax_bufs, self._consts[2]
@@ -384,8 +522,33 @@ class XAttentionOp:
         def launch(scale_ds):
             # head + [scale_ds, descale_ds, scale_dq, scale_dk, scale_dv]; dq/dk/dv are 16-bit and unscaled
             bwd_scales = torch.stack((*head, scale_ds, scale_ds.reciprocal(), one, one, one))
-            xa.mha_bwd_quant(dout8, q, k, v, out8, lse, bwd_scales, dq, dk, dv, am[2], am[3], am[4], am[5], None,
-                             0.0, softmax_scale, causal, wl, wr, 0.0, deterministic, L, L, workspace=ws)
+            xa.mha_bwd_quant(
+                dout8,
+                q,
+                k,
+                v,
+                out8,
+                lse,
+                bwd_scales,
+                dq,
+                dk,
+                dv,
+                am[2],
+                am[3],
+                am[4],
+                am[5],
+                None,
+                0.0,
+                softmax_scale,
+                causal,
+                wl,
+                wr,
+                0.0,
+                deterministic,
+                L,
+                L,
+                workspace=ws,
+            )
 
         def fitted():
             return (FP8_MAX / self.ds_headroom) / amax_ds.clamp_min(1e-30)
@@ -409,10 +572,24 @@ class XAttentionOp:
             # a zero gradient reports amax_ds = 0: keep the scale then
             self._scale_ds = torch.where(amax_ds > 0, fitted(), used)
         if _DEBUG:
-            _debug_check(self, "bwd", dict(dout=dout, q8=q, k8=k, v8=v, out=out, lse=lse, out8=out8, dout8=dout8,
-                                           head=torch.stack(head), scale_ds_used=used.reshape(1)),
-                         dict(dq=dq, dk=dk, dv=dv, amax_ds=am[5], amax_dq=am[2], amax_dk=am[3], amax_dv=am[4]),
-                         dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr, ds_reruns=self.ds_reruns))
+            _debug_check(
+                self,
+                "bwd",
+                dict(
+                    dout=dout,
+                    q8=q,
+                    k8=k,
+                    v8=v,
+                    out=out,
+                    lse=lse,
+                    out8=out8,
+                    dout8=dout8,
+                    head=torch.stack(head),
+                    scale_ds_used=used.reshape(1),
+                ),
+                dict(dq=dq, dk=dk, dv=dv, amax_ds=am[5], amax_dq=am[2], amax_dk=am[3], amax_dv=am[4]),
+                dict(softmax_scale=softmax_scale, causal=causal, wl=wl, wr=wr, ds_reruns=self.ds_reruns),
+            )
         return dq, dk, dv
 
 

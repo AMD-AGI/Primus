@@ -59,10 +59,16 @@ def unsupported(q, k, v, is_causal: bool = False) -> Optional[str]:
     """Why the xAttention kernels cannot serve this call, or None if they can."""
     import torch
 
+    from primus.backends.megatron.core.extensions.xattention_attention import (
+        check_head_dims,
+    )
+
     if q.dtype not in (torch.bfloat16, torch.float16):
         return f"q/k/v are {q.dtype}, and the kernels take bf16 or fp16"
-    if q.shape[-1] > 128 or q.shape[-1] != v.shape[-1]:
-        return f"head dims q {q.shape[-1]} / v {v.shape[-1]}: the kernels take one head dim of at most 128"
+    try:
+        check_head_dims(q.shape[-1], k.shape[-1], v.shape[-1], precision())
+    except NotImplementedError as e:
+        return str(e)
     if q.shape[2] % k.shape[2]:
         return f"{q.shape[2]} query heads do not divide by {k.shape[2]} key heads"
     return None
@@ -93,12 +99,11 @@ def install(configured_backend: Optional[str] = None) -> bool:
     def probe() -> None:
         # Raise before rebinding anything; see install_override's ``probe``.
         from primus.backends.megatron.core.extensions.xattention_attention import (
-            PRECISIONS,
+            check_precision,
             load_xattention,
         )
 
-        if precision() not in PRECISIONS:
-            raise ValueError(f"primus_xattention.precision must be one of {PRECISIONS}, got {precision()!r}")
+        check_precision(precision())
         load_xattention()
 
     return _backend_registry.install_override(

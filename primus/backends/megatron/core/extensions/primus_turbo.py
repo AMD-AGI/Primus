@@ -1228,10 +1228,17 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
                 raise NotImplementedError("use_xattention does not support attention offload")
             from primus.backends.megatron.core.extensions.xattention_attention import (
                 XAttentionOp,
+                check_head_dims,
             )
 
+            xattention_precision = getattr(args, "xattention_precision", "bf16")
+            # Multi-latent attention passes its own k and v head dims; fail here and not in the first forward.
+            if k_channels is not None and v_channels is not None:
+                check_head_dims(k_channels, k_channels, v_channels, xattention_precision)
+            else:
+                check_head_dims(*(self.config.kv_channels,) * 3, xattention_precision)
             self.xattention_op = XAttentionOp(
-                precision=getattr(args, "xattention_precision", "bf16"),
+                precision=xattention_precision,
                 ds_guard=getattr(args, "xattention_fp8_ds_guard", "sync"),
                 ds_headroom=getattr(args, "xattention_fp8_ds_headroom", 8.0),
                 name=f"attention layer {layer_number}",
@@ -1388,7 +1395,13 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
             if self.training and self.layer_number == 1:
                 # async dS guard: one device read per step for all layers (no-op otherwise)
                 raise_on_xattention_ds_overflow()
-            served = (tuple(query.shape), tuple(key.shape), causal, tuple(window_size), sink_tensor is not None)
+            served = (
+                tuple(query.shape),
+                tuple(key.shape),
+                causal,
+                tuple(window_size),
+                sink_tensor is not None,
+            )
             if served not in _xattention_served:
                 _xattention_served.add(served)
                 warning_rank_0(
