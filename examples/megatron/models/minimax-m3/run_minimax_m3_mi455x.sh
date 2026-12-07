@@ -181,6 +181,8 @@ export USE_TURBO_ATTENTION PRIMUS_TURBO_ATTN_BACKEND
 # Triton's gfx1250 expert scheduling off in the container's Triton, unless PATCH_TRITON_EXPERT_SCHEDULING=0
 mi455x_patch_triton
 
+# The Primus-Turbo package in use: named in the message below, and read for the accumulate gate
+TURBO_PKG=$(mi455x_turbo_has --where)
 # MegaMoE needs Primus-Turbo's gfx1250 kernels (tas-20261019's Primus-Turbo predates them) and 2 to 8
 # expert-parallel ranks; Primus leaves the Megatron MoE layer in place otherwise.
 if [[ "${USE_TURBO_MEGA_MOE}" == auto ]]; then
@@ -188,7 +190,6 @@ if [[ "${USE_TURBO_MEGA_MOE}" == auto ]]; then
     if ((PRIMUS_EP >= 2 && PRIMUS_EP <= 8)) && [[ "$(mi455x_turbo_has mega_moe.bf16)" == True ]]; then
         USE_TURBO_MEGA_MOE=True
     fi
-    TURBO_PKG=$(mi455x_turbo_has --where)
     echo "USE_TURBO_MEGA_MOE=auto: ${USE_TURBO_MEGA_MOE} (EP ${PRIMUS_EP}, Primus-Turbo at ${TURBO_PKG:-none})"
 fi
 # FlyDSL's expert weight-gradient GEMM adds into main_grad (beta=1), fp32 or BF16, from the Primus-Turbo
