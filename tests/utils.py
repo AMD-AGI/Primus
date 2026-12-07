@@ -5,9 +5,11 @@
 ###############################################################################
 
 
+import contextlib
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -234,14 +236,18 @@ def run_training_script(
     try:
         logger.info(f"[{tag}] Begin run...")
         start = time.time()
-        subprocess.run(
-            cmd,
-            check=True,
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-            text=True,
-            env=env,
-        )
+        with subprocess.Popen(
+            cmd, stdout=sys.stdout, stderr=sys.stderr, text=True, env=env, start_new_session=True
+        ) as proc:
+            try:
+                returncode = proc.wait()
+            except BaseException:
+                # A test timeout interrupts the wait; the launcher's workers would keep the GPUs and its port.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+        if returncode:
+            raise subprocess.CalledProcessError(returncode, cmd)
         logger.info(f"[{tag}] End run, time={time.time() - start:.3f} s")
         logger.info(f"[{tag}] Training log: {train_log_path}")
 
