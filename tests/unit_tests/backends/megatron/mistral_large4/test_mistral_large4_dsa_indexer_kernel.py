@@ -47,7 +47,6 @@ def _fresh_state(monkeypatch):
     workspace or last stream held. Kept across tests, once per process as in a run: the loaded code objects and the
     HIP runtime they were loaded through (``kernel._LOADED``, ``kernel._HIP``, ``hip_runtime._RESOLVED``)."""
     monkeypatch.setattr(dsa, "_FAILED", set())
-    monkeypatch.setattr(dsa, "_NO_ROOM", set())
     monkeypatch.setattr(dsa, "_ARMS", {})
     monkeypatch.setattr(dsa, "_NOTED", set())
     monkeypatch.setattr(dsa._kernel, "_HELD", {})
@@ -135,20 +134,24 @@ def test_the_switch_reads_strictly():
     assert build_config().dsa_indexer_kernel is False  # off without the preset
 
 
-def test_an_oom_length_and_a_failed_device_fall_back_once(monkeypatch, caplog):
+def test_a_failed_device_falls_back_once_and_an_out_of_memory_error_is_raised(monkeypatch, caplog):
+    """No fallback on out-of-memory: the naive path needs more memory than the kernels' workspace."""
     monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     calls = []
+    q, k, w = _inputs(2304, "cpu")
 
-    def oom(s, device):
-        calls.append(s)
+    def oom(*args):  # as _arm(s, device) while building, as the built f(q, k, w) at a call
+        calls.append(args[0].size(0) if torch.is_tensor(args[0]) else args[0])
         raise torch.cuda.OutOfMemoryError("no room")
 
     monkeypatch.setattr(dsa, "_arm", oom)
-    q, k, w = _inputs(2304, "cpu")
-    with caplog.at_level("WARNING"):
-        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None and dsa.dsa_indexer_topk(q, k, w, TOPK) is None
-    assert calls == [2304] and dsa._NO_ROOM == {(2304, None)} and not dsa._FAILED  # that length only, once
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        dsa.dsa_indexer_topk(q, k, w, TOPK)  # while building the workspace
+    monkeypatch.setattr(dsa, "_arm", lambda s, d: oom)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        dsa.dsa_indexer_topk(q, k, w, TOPK)  # at a call
+    assert not dsa._FAILED  # an out-of-memory error turns nothing off
 
     def broken(s, device):
         calls.append(s)
@@ -158,25 +161,22 @@ def test_an_oom_length_and_a_failed_device_fall_back_once(monkeypatch, caplog):
     q, k, w = _inputs(2560, "cpu")
     with caplog.at_level("WARNING"):
         assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None and dsa.dsa_indexer_topk(q, k, w, TOPK) is None
-    assert calls == [2304, 2560] and dsa._FAILED == {
-        None
-    }  # tried once, then the device stays on the naive path
-    msgs = [r.getMessage() for r in caplog.records]
-    assert sum("no room" in m for m in msgs) == 1 and sum("not loaded" in m for m in msgs) == 1
+    # each tried once; then the device stays on the naive path
+    assert calls == [2304, 2304, 2560] and dsa._FAILED == {None}
+    assert sum("not loaded" in r.getMessage() for r in caplog.records) == 1
 
 
-def test_a_refused_call_or_a_per_call_oom_does_not_disable_the_kernels(monkeypatch):
+def test_a_refused_call_does_not_disable_the_kernels(monkeypatch):
     monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     q, k, w = _inputs(2304, "cpu")
-    for err in (ValueError("inputs"), torch.cuda.OutOfMemoryError("output")):
 
-        def refuse(*a, err=err):
-            raise err
+    def refuse(*a):
+        raise ValueError("inputs")
 
-        monkeypatch.setattr(dsa, "_arm", lambda s, d: refuse)
-        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None
-    assert not dsa._FAILED and not dsa._NO_ROOM
+    monkeypatch.setattr(dsa, "_arm", lambda s, d: refuse)
+    assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None
+    assert not dsa._FAILED
     monkeypatch.setattr(dsa, "_arm", lambda s, d: lambda *a: torch.zeros(1, 2304, TOPK, dtype=torch.int32))
     assert dsa.dsa_indexer_topk(q, k, w, TOPK).dtype == torch.int64  # the next call runs the kernels
 
@@ -504,11 +504,10 @@ def test_under_graph_capture_the_naive_path_runs(monkeypatch):
 
 
 @requires_gfx950
-def test_a_longer_length_that_does_not_fit_keeps_the_shorter_ones_running(monkeypatch):
+def test_a_longer_length_that_does_not_fit_raises_out_of_memory(monkeypatch):
     kernel = dsa._kernel
     q, k, w = _inputs(2304, "cuda", seed=4)
-    first = dsa.dsa_indexer_topk(q, k, w, TOPK)
-    assert first is not None
+    assert dsa.dsa_indexer_topk(q, k, w, TOPK) is not None
     dev = torch.cuda.current_device()
     held = tuple(kernel._HELD[dev].shape)
     real = kernel._empty
@@ -519,36 +518,10 @@ def test_a_longer_length_that_does_not_fit_keeps_the_shorter_ones_running(monkey
         return real(shape, d)
 
     monkeypatch.setattr(kernel, "_empty", no_room_past)
-    if held[1] < 8192:
-        q8, k8, w8 = _inputs(8192, "cuda", seed=5)
-        assert dsa.dsa_indexer_topk(q8, k8, w8, TOPK) is None and (8192, dev) in dsa._NO_ROOM
-    assert tuple(kernel._HELD[dev].shape) == held  # the shorter buffer is back
-    again = dsa.dsa_indexer_topk(q, k, w, TOPK)  # and the shorter length still runs, with the same selection
-    assert again is not None and torch.equal(again, first)  # the kernels against themselves: bitwise
-
-
-@requires_gfx950
-def test_when_not_even_the_shorter_buffer_comes_back_the_shorter_length_rebuilds(monkeypatch):
-    kernel = dsa._kernel
-    dev = torch.cuda.current_device()
-    real = kernel._empty
-    # a process that has built only 2304: its buffer and its one cached length (no longer one to run past the buffer)
-    monkeypatch.setattr(dsa, "_ARMS", {})
-    monkeypatch.setattr(kernel, "_HELD", {dev: real((1, 2304, 2304), torch.device("cuda", dev))})
-    q, k, w = _inputs(2304, "cuda", seed=6)
-    assert dsa.dsa_indexer_topk(q, k, w, TOPK) is not None and list(dsa._ARMS) == [(2304, dev)]
-
-    def no_room(shape, d):
-        raise torch.cuda.OutOfMemoryError("no room")
-
-    monkeypatch.setattr(kernel, "_empty", no_room)
-    q8, k8, w8 = _inputs(4096, "cuda", seed=7)
-    assert dsa.dsa_indexer_topk(q8, k8, w8, TOPK) is None
-    assert dev not in kernel._HELD and not [
-        key for key in dsa._ARMS if key[1] == dev
-    ]  # nothing left to launch on
-    monkeypatch.setattr(kernel, "_empty", real)
-    assert dsa.dsa_indexer_topk(q, k, w, TOPK) is not None  # the shorter length builds again
+    q8, k8, w8 = _inputs(8192, "cuda", seed=5)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        dsa.dsa_indexer_topk(q8, k8, w8, TOPK)
+    assert not dsa._FAILED
 
 
 @requires_gfx950

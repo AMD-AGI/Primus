@@ -23,8 +23,8 @@ its score computation. Rows with at most 2048 earlier keys select exactly the na
 Memory: one fp32 score buffer ``[1, S, S]`` per device for the longest length ``S`` run in the process (64 MiB at
 4096, 256 MiB at 8192), shared by every layer, in place of the naive path's per-call fp32 score matrix. Calls must not
 interleave across threads, as the model's forward runs them; calls on several streams are ordered on the buffer. Under
-CUDA-graph capture the naive path runs (the shared buffer is not graph-safe). A length whose workspace does not fit
-runs the naive path; the lengths built before keep their kernels.
+CUDA-graph capture the naive path runs (the shared buffer is not graph-safe). An out-of-memory error while allocating
+the workspace is raised: the naive path's per-call score matrix is larger, so it is no fallback.
 
 The kernels' sources are ``k1v0.s`` (scores) and ``k1c2_select.s`` (selection), emitted by ``gen_k1v0.py`` and
 ``gen_k1c2_select.py``; ``BUILD.md`` assembles them into the shipped code objects and ``SHA256SUMS`` lists the
@@ -82,7 +82,6 @@ def in_regime(q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor, index_top
 
 _ARMS = {}
 _FAILED = set()  # devices whose kernels could not be loaded or launched: the naive path from then on
-_NO_ROOM = set()  # (length, device) whose workspace did not fit: the naive path at that length
 _NOTED = set()
 
 
@@ -139,32 +138,20 @@ def dsa_indexer_topk(
     q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor, index_topk: int
 ) -> Optional[torch.Tensor]:
     """The top-k indices ``[1, s, index_topk]`` (int64), or ``None``, and the naive path runs: outside the kernels'
-    limits (logged once per shape), under CUDA-graph capture, at a length whose workspace did not fit (logged once),
-    or once the kernels failed to load or launch on this device (logged; the device then stays on the naive path).
-    Any other error at a call propagates: it is not the kernels' to hide. Slots past a row's causal keys hold -1, as
-    the naive path's do.
+    limits (logged once per shape), under CUDA-graph capture, or once the kernels failed to load or launch on this
+    device (logged; the device then stays on the naive path). Any other error propagates, an out-of-memory error
+    included: the naive path needs more memory than the kernels, so it is no fallback for one. Slots past a row's
+    causal keys hold -1, as the naive path's do.
     """
     if not in_regime(q, k, weights, index_topk):
         _note_outside(q, k, weights, index_topk)
         return None
     s = q.size(0)
     index = q.device.index if q.device.index is not None or not q.is_cuda else torch.cuda.current_device()
-    if index in _FAILED or (s, index) in _NO_ROOM or torch.cuda.is_current_stream_capturing():
+    if index in _FAILED or torch.cuda.is_current_stream_capturing():
         return None
     try:
         f = _arm(s, q.device)
-    except torch.cuda.OutOfMemoryError:
-        _NO_ROOM.add((s, index))
-        if not _kernel.holds(index):  # not even the shorter buffer came back: the other lengths rebuild
-            for key in [key for key in _ARMS if key[1] == index]:
-                del _ARMS[key]
-        log.warning(
-            "DSA indexer kernel: no room for its workspace at length %d on %s: fused_qk_topk_naive runs "
-            "at that length",
-            s,
-            q.device,
-        )
-        return None
     except (OSError, ValueError, _kernel.KernelError) as e:  # the loader's own: no code object, a refusal
         # any other error while building (a fault of an earlier kernel surfacing at the workspace's allocation) is
         # not the kernels' to hide
@@ -176,8 +163,6 @@ def dsa_indexer_topk(
     try:
         with torch.no_grad():
             return _pad(f(_ready(q), _ready(k), _ready(weights)).long())
-    except torch.cuda.OutOfMemoryError:
-        return None  # a per-call allocation (the output, a copy): this call only
     except ValueError as e:  # the wrapper's check of this call's inputs: this call only
         _note_once(("refused", str(e)), "DSA indexer kernel refused a call (%s): fused_qk_topk_naive runs", e)
         return None

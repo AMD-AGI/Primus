@@ -10,8 +10,8 @@
   HIP runtime torch is bound to (``hip_runtime``: not merely the first one mapped), before any memory is allocated
   for them.
 * One fp32 workspace per device, ``[1, S, S]`` for the longest length ``S`` built in the process, held in ``_HELD``
-  and by nothing else. A longer build frees the held one before allocating (and allocates it again when the longer one
-  does not fit, so the lengths built before keep running). Both kernels address the first
+  and by nothing else. A longer build frees the held one before allocating; an out-of-memory error there is raised (the
+  naive path needs more memory, so there is nothing to fall back to). Both kernels address the first
   ``4 * s * s`` bytes at pitch ``s``, so a shorter length runs on a longer buffer; each launch reads the buffer's
   address at its own call.
 * ``f``: checks the inputs' metadata, allocates the output, launches the score kernel into the workspace and the select
@@ -132,35 +132,19 @@ def _empty(shape, dev):
 
 def _grow(index, s, dev):
     """The device's one workspace, 4 * S * S bytes for the longest length S built so far. A longer length frees the
-    held one before allocating (the dict's entry is the only reference); if the longer one does not fit, the held one
-    is allocated again (its memory was just returned to the allocator) and the out-of-memory error is raised, so the
-    lengths built before keep running; if even that fails, the device holds no buffer. A buffer's last use starts as
-    the stream it was allocated on, so its first call on another stream waits for that stream and records itself on
-    the buffer (``_order``); the buffer it replaces was recorded on every stream that used it."""
+    held one, then allocates its own (the dict's entry is the only reference). An out-of-memory error there is
+    raised as any allocation's: the naive path would need more (a per-call fp32 [b, s, s] score matrix and the
+    additive mask), so there is nothing to fall back to. A buffer's last use starts as the stream it was allocated
+    on, so its first call on another stream waits for that stream and records itself on the buffer (``_order``);
+    the buffer it replaces was recorded on every stream that used it."""
     held = _HELD.get(index)
     if held is not None and held.numel() >= s * s:
         return
-    old = tuple(held.shape) if held is not None else None
     del held
     _HELD.pop(index, None)
     _LAST_STREAM.pop(index, None)
-    try:
-        _HELD[index] = _empty((1, s, s), dev)
-    except torch.cuda.OutOfMemoryError:
-        if old is not None:
-            try:
-                _HELD[index] = _empty(old, dev)
-            except torch.cuda.OutOfMemoryError:
-                pass  # no buffer at all: the caller drops the lengths built on it
-            else:
-                _LAST_STREAM[index] = torch.cuda.current_stream(dev)
-        raise
+    _HELD[index] = _empty((1, s, s), dev)
     _LAST_STREAM[index] = torch.cuda.current_stream(dev)  # the allocation stream: the buffer's first use
-
-
-def holds(index):
-    """Whether the device holds a workspace."""
-    return index in _HELD
 
 
 def release(index):
