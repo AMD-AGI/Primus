@@ -220,7 +220,9 @@ def _mirror_snapshot(repo_id: str, allow_patterns: list[str] | None) -> str:
         raise FileNotFoundError(f"mirror has no files for {repo_id} matching {allow_patterns}")
     root = huggingface_home() / "mirror" / repo_id
     for digest, relative in entries:
-        target = root / relative
+        target = (root / relative).resolve()
+        if Path(relative).is_absolute() or not target.is_relative_to(root.resolve()):
+            raise ValueError(f"mirror path escapes the repository cache: {relative!r}")
         if target.is_file() and _sha256(target) == digest:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
