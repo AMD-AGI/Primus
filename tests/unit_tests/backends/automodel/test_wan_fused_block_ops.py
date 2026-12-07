@@ -93,10 +93,32 @@ class TestQkNormRopeEligibility:
         attn.norm_q = torch.nn.Identity()
         assert not f._eligible(attn, hidden, None, rope)
 
-    def _args(self, seq=6, dtype=torch.bfloat16):
-        hidden = torch.zeros(2, seq, 5120, dtype=dtype)
-        rope = (torch.zeros(1, seq, 1, 128), torch.zeros(1, seq, 1, 128))
+    def _args(self, seq=6, dtype=torch.bfloat16, channels=5120, head_dim=128):
+        hidden = torch.zeros(2, seq, channels, dtype=dtype)
+        rope = (torch.zeros(1, seq, 1, head_dim), torch.zeros(1, seq, 1, head_dim))
         return hidden, rope
+
+    @pytest.mark.parametrize(
+        "heads, head_dim",
+        [(40, 128), (12, 128), (24, 64), (128, 128)],
+        ids=["40x128", "12x128", "24x64", "128x128"],
+    )
+    def test_any_head_layout_the_op_supports_qualifies(self, heads, head_dim):
+        from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
+
+        channels = heads * head_dim
+        hidden, rope = self._args(channels=channels, head_dim=head_dim)
+        assert f._eligible(_attn(heads=heads, channels=channels), hidden, None, rope)
+
+    @pytest.mark.parametrize(
+        "heads, head_dim", [(40, 127), (136, 128)], ids=["odd_head_dim", "above_the_channel_limit"]
+    )
+    def test_a_head_layout_the_op_does_not_support_keeps_the_stock_path(self, heads, head_dim):
+        from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
+
+        channels = heads * head_dim
+        hidden, rope = self._args(channels=channels, head_dim=head_dim)
+        assert not f._eligible(_attn(heads=heads, channels=channels), hidden, None, rope)
 
     def test_self_attention_on_packed_qkv(self):
         from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
@@ -325,9 +347,10 @@ def _rope(seq, head_dim=128):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU (the Turbo op)")
-def test_fused_qk_norm_rope_matches_the_stock_processor(monkeypatch, set_option):
-    """The replaced processor against diffusers' on the head layout the Turbo op supports, output and gradients; with
-    the option turned off for a later job, the stock processor again."""
+@pytest.mark.parametrize("dim, heads", [(5120, 40), (1536, 12)], ids=["40x128", "12x128"])
+def test_fused_qk_norm_rope_matches_the_stock_processor(monkeypatch, set_option, dim, heads):
+    """The replaced processor against diffusers' on Wan's head layouts, output and gradients; with the option turned
+    off for a later job, the stock processor again."""
     pytest.importorskip("diffusers")
     try:
         import primus_turbo.pytorch.ops as ops
@@ -341,14 +364,14 @@ def test_fused_qk_norm_rope_matches_the_stock_processor(monkeypatch, set_option)
 
     monkeypatch.setattr(tw.WanAttnProcessor, "__call__", tw.WanAttnProcessor.__call__)
     torch.manual_seed(0)
-    attn = tw.WanAttention(dim=5120, heads=40, dim_head=128, eps=1e-6, processor=tw.WanAttnProcessor())
+    attn = tw.WanAttention(dim=dim, heads=heads, dim_head=128, eps=1e-6, processor=tw.WanAttnProcessor())
     attn.fuse_projections()
     attn = attn.to("cuda", torch.bfloat16)
     with torch.no_grad():  # non-trivial norm weights
         attn.norm_q.weight.uniform_(0.5, 1.5)
         attn.norm_k.weight.uniform_(0.5, 1.5)
     seq = 64
-    hidden = torch.randn(2, seq, 5120, dtype=torch.bfloat16, device="cuda")
+    hidden = torch.randn(2, seq, dim, dtype=torch.bfloat16, device="cuda")
     rope = _rope(seq)
 
     def run():

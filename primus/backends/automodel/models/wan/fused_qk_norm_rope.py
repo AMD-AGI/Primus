@@ -11,13 +11,14 @@ WHY:
   intermediates through memory. One pass over the packed QKV does the same work.
 
 WHAT (no diffusers fork, no kernel in Primus):
-  Wraps ``WanAttnProcessor.__call__``. Self-attention calls on packed QKV (fused projections), bf16, in the head
-  layout the Turbo op supports and with a RoPE pair go through Primus-Turbo's ``qk_rmsnorm_rope_across_heads``; every
-  other call (cross attention, I2V, unpacked projections, other dtypes or shapes) keeps the stock path. The fused QKV projection
-  runs as the module does, so a projection routed through ``primus_automodel::kept_linear`` stays kept.
+  Wraps ``WanAttnProcessor.__call__``. Self-attention calls on packed QKV (fused projections), bf16, with a RoPE pair
+  go through Primus-Turbo's ``qk_rmsnorm_rope_across_heads``; every other call (cross attention, I2V, unpacked
+  projections, other dtypes) keeps the stock path. The fused QKV projection runs as the module does, so a projection
+  routed through ``primus_automodel::kept_linear`` stays kept.
 
-  Applies only to the head layout ``qk_rmsnorm_rope_across_heads`` is written for (see its documentation); a Wan
-  model with another head count or head dimension runs the stock processor everywhere. The op computes an RMSNorm
+  Any head count and RoPE head dimension the op supports qualifies (see its documentation): an even head dimension,
+  and at most 16384 channels for q (heads x head dimension); a larger layout runs the stock processor. The op
+  computes an RMSNorm
   with a weight and reads the weights of ``norm_q`` / ``norm_k`` without calling them, so it applies only when both
   are ``torch.nn.RMSNorm`` (what diffusers builds for ``rms_norm_across_heads``) with a weight and an explicit eps, and
   without forward hooks or a forward set on the instance; anything else keeps the stock processor.
@@ -45,10 +46,8 @@ _TURBO_TAG = "PrimusWan-FusedQkNormRope"
 _MARKER = "_primus_fused_qk_norm_rope"
 # ``pinned_source.digest`` of the diffusers ``WanAttnProcessor.__call__`` this re-implements
 PROCESSOR_CALL_DIGEST = "c0610b4e8fe7fa434a89b5cc4349534672cf2bad5f8a41bf3d703265c634938f"
-# The head layout Primus-Turbo's qk_rmsnorm_rope_across_heads supports.
-_HEADS = 40
-_HEAD_DIM = 128
-_CHANNELS = _HEADS * _HEAD_DIM
+# Primus-Turbo's qk_rmsnorm_rope_across_heads holds a row of q (or k) in one program: its documented channel limit.
+_MAX_CHANNELS = 16384
 
 
 def is_enabled() -> bool:
@@ -64,19 +63,22 @@ def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
     if type(norm_q) is not torch.nn.RMSNorm or type(norm_k) is not torch.nn.RMSNorm:
         return False
     norm_q_weight, norm_k_weight = norm_q.weight, norm_k.weight
+    if rotary_emb is None or norm_q_weight is None or norm_k_weight is None:
+        return False
+    head_dim = rotary_emb[0].shape[-1]
+    channels = attn.heads * head_dim
     return (
-        rotary_emb is not None
-        and encoder_hidden_states is None
+        encoder_hidden_states is None
         and getattr(attn, "fused_projections", False)
         and not getattr(attn, "is_cross_attention", True)
         and getattr(attn, "add_k_proj", None) is None
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.dim() == 3
-        and attn.heads == _HEADS
-        and norm_q_weight is not None
-        and norm_k_weight is not None
-        and norm_q_weight.numel() == _CHANNELS
-        and norm_k_weight.numel() == _CHANNELS
+        and head_dim > 0
+        and head_dim % 2 == 0  # interleaved RoPE pairs
+        and channels <= _MAX_CHANNELS
+        and norm_q_weight.numel() == channels  # one RMSNorm across all heads of q, and of k
+        and norm_k_weight.numel() == channels
         and not ffn_down_fused.is_dtensor(norm_q_weight)  # not under tensor parallelism
         and not ffn_down_fused.is_dtensor(norm_k_weight)
         and norm_q.eps is not None
@@ -84,7 +86,6 @@ def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
         # the fused op reads the norms' weights and never calls the modules
         and ffn_down_fused.unmodified(attn.norm_q)
         and ffn_down_fused.unmodified(attn.norm_k)
-        and rotary_emb[0].shape[-1] == _HEAD_DIM
         and rotary_emb[0].shape[1] == hidden_states.shape[1]
     )
 
@@ -114,7 +115,7 @@ def install() -> bool:
         if not (is_enabled() and _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb)):
             return original_call(self, attn, hidden_states, encoder_hidden_states, attention_mask, rotary_emb)
         batch, seq, _ = hidden_states.shape
-        qkv = attn.to_qkv(hidden_states).reshape(batch * seq, 3 * _CHANNELS)
+        qkv = attn.to_qkv(hidden_states).reshape(batch * seq, 3 * attn.norm_q.weight.numel())
         query, key, value = qk_rmsnorm_rope_across_heads(
             qkv, attn.norm_q.weight, attn.norm_k.weight, rotary_emb[0], rotary_emb[1], attn.norm_q.eps
         )
