@@ -1660,7 +1660,8 @@ def msa_token_bwd(
             fn = built.compile(*kv_args)
             _DKDV_CACHE[kv_key] = fn
         fn(*kv_args)
-        return (ws_out, ds_out) if emit else (ws_out,)
+        # always two outputs (ds_out is None without emit), so callers compare like with like
+        return ws_out, ds_out
 
     skip = False
     if step_mask_skip and w32:
