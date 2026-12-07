@@ -35,7 +35,9 @@ WRITTEN = (
 
 def _set(monkeypatch, env, unset=()):
     for k in WRITTEN + tuple(unset):
-        monkeypatch.delenv(k, raising=False)
+        # setenv first: delenv records nothing for an unset variable, so the adapter's write would outlive the test
+        monkeypatch.setenv(k, "")
+        monkeypatch.delenv(k)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
 
