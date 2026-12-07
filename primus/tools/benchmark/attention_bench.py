@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+from datetime import timedelta
 from typing import Any, Dict, List
 
 try:
@@ -113,13 +114,40 @@ def _parse_str_set(s: str) -> set[str]:
     return {t.strip() for t in s.split(",") if t.strip()}
 
 
+# Ranks finish their share at different times. A CPU (gloo) group with a long
+# timeout lets the early ones wait for the slowest without the NCCL watchdog
+# aborting the job.
+RESULT_GATHER_TIMEOUT = timedelta(hours=3)
+
+
+def _result_gather_group():
+    """Gloo group for the final result gather, or None when not distributed."""
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+        return None
+    return dist.new_group(backend="gloo", timeout=RESULT_GATHER_TIMEOUT)
+
+
+def _gather_rows(rows: List[Dict[str, Any]], group) -> List[Dict[str, Any]]:
+    if group is None:
+        return gather_all_results(rows)
+    import torch.distributed as dist
+
+    gathered: List[Any] = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, rows, group=group)
+    return [row for part in gathered if part for row in part]
+
+
 def run_attention_benchmark(args) -> None:
     """
     Attention benchmark runner (ported from benchmark/kernel/attention/benchmark_attention.py).
-    - Shards shape cases across ranks: case_idx % WORLD_SIZE == RANK
+    - Shards (shape, backend, batch size) runs across ranks round-robin.
     - Gathers per-rank result rows and writes a single CSV on rank0.
     """
     rank, world = get_rank_world()
+    # Made before any timed work, while the ranks are still in step.
+    gather_group = _result_gather_group()
 
     if torch is None:
         raise RuntimeError(
@@ -153,13 +181,8 @@ def run_attention_benchmark(args) -> None:
 
     backends = resolve_backend(getattr(args, "backend", "flash"))
 
-    # Shard cases across ranks to avoid duplicated work.
-    local_rows: List[Dict[str, Any]] = []
-    cases_iter = enumerate(shape_dicts)
-    if tqdm is not None and rank == 0:
-        cases_iter = tqdm(list(cases_iter), desc="Attention cases")
-
-    for case_idx, sd in cases_iter:
+    runs = []
+    for sd in shape_dicts:
         model = str(sd.get("model", ""))
         if allow_models and model not in allow_models:
             continue
@@ -172,48 +195,59 @@ def run_attention_benchmark(args) -> None:
         if seqlen_q != seqlen_kv:
             continue
 
-        if world > 1 and (case_idx % world) != rank:
-            continue
+        runs.extend((sd, backend, mbs) for backend in backends for mbs in mbs_list)
 
-        for backend in backends:
-            for mbs in mbs_list:
-                res = profile_one(
-                    backend=backend,
-                    batch_size=int(mbs),
-                    seq_len=seqlen_q,
-                    num_head_q=int(sd["num_head_q"]),
-                    num_head_kv=int(sd["num_head_kv"]),
-                    head_dim_qk=int(sd["head_dim_qk"]),
-                    head_dim_v=int(sd["head_dim_v"]),
-                    causal=bool(sd.get("causal", True)),
-                    dtype=dtype,
-                    device=device,
-                )
+    # Shard single runs, not whole shapes. Six default shapes on eight GPUs
+    # left two ranks idle and gave one rank every Llama3_70B 8K run; the idle
+    # ranks then sat in the result gather until the NCCL watchdog killed the
+    # job (primus_attention_benchmark_mi355, 12-07: timeout after 779 s).
+    mine = [run for i, run in enumerate(runs) if world <= 1 or i % world == rank]
+    local_rows: List[Dict[str, Any]] = []
+    runs_iter = mine
+    if tqdm is not None and rank == 0:
+        runs_iter = tqdm(mine, desc="Attention runs (rank 0)")
 
-                local_rows.append(
-                    {
-                        "host": get_hostname(),
-                        "rank": rank,
-                        "world": world,
-                        "model": model,
-                        "batch_size": int(mbs),
-                        "seqlen_q": seqlen_q,
-                        "seqlen_kv": seqlen_kv,
-                        "num_head_q": int(sd["num_head_q"]),
-                        "num_head_kv": int(sd["num_head_kv"]),
-                        "head_dim_qk": int(sd["head_dim_qk"]),
-                        "head_dim_v": int(sd["head_dim_v"]),
-                        "causal": bool(sd.get("causal", True)),
-                        "fwd_tflops": float(res.fwd_tflops),
-                        "fwd_time": float(res.fwd_time_s),
-                        "bwd_tflops": float(res.bwd_tflops),
-                        "bwd_time": float(res.bwd_time_s),
-                        "backend": backend,
-                        "dtype": str(getattr(args, "dtype", "bf16")),
-                    }
-                )
+    for sd, backend, mbs in runs_iter:
+        model = str(sd.get("model", ""))
+        seqlen_q = int(sd["seqlen_q"])
+        seqlen_kv = int(sd["seqlen_kv"])
+        res = profile_one(
+            backend=backend,
+            batch_size=int(mbs),
+            seq_len=seqlen_q,
+            num_head_q=int(sd["num_head_q"]),
+            num_head_kv=int(sd["num_head_kv"]),
+            head_dim_qk=int(sd["head_dim_qk"]),
+            head_dim_v=int(sd["head_dim_v"]),
+            causal=bool(sd.get("causal", True)),
+            dtype=dtype,
+            device=device,
+        )
 
-    all_rows: List[Dict[str, Any]] = gather_all_results(local_rows)
+        local_rows.append(
+            {
+                "host": get_hostname(),
+                "rank": rank,
+                "world": world,
+                "model": model,
+                "batch_size": int(mbs),
+                "seqlen_q": seqlen_q,
+                "seqlen_kv": seqlen_kv,
+                "num_head_q": int(sd["num_head_q"]),
+                "num_head_kv": int(sd["num_head_kv"]),
+                "head_dim_qk": int(sd["head_dim_qk"]),
+                "head_dim_v": int(sd["head_dim_v"]),
+                "causal": bool(sd.get("causal", True)),
+                "fwd_tflops": float(res.fwd_tflops),
+                "fwd_time": float(res.fwd_time_s),
+                "bwd_tflops": float(res.bwd_tflops),
+                "bwd_time": float(res.bwd_time_s),
+                "backend": backend,
+                "dtype": str(getattr(args, "dtype", "bf16")),
+            }
+        )
+
+    all_rows: List[Dict[str, Any]] = _gather_rows(local_rows, gather_group)
     if rank != 0:
         return
 

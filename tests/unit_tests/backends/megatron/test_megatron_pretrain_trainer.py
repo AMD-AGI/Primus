@@ -45,6 +45,30 @@ def _build_trainer(monkeypatch: pytest.MonkeyPatch) -> MegatronPretrainTrainer:
     return MegatronPretrainTrainer(backend_args=backend_args)
 
 
+def _stub_train_time_megatron(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub the Megatron modules train() imports for its dump_pp_data hook.
+
+    These tests replace ``megatron.core.enums`` with a stub, so a REAL import of
+    ``megatron.core.pipeline_parallel`` inside train() then dies in
+    megatron/core/__init__ with "cannot import name 'Fp4Recipe' from
+    '<unknown module name>'". It only passed when an earlier test in the same
+    worker had already imported the real package, so it broke as soon as those
+    imports stopped happening first.
+
+    ``import megatron.core.pipeline_parallel`` imports its parents first, so
+    those are stubbed too unless a real one is already loaded.
+    """
+    for parent in ("megatron", "megatron.core"):
+        if parent not in sys.modules:
+            monkeypatch.setitem(sys.modules, parent, types.ModuleType(parent))
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.pipeline_parallel",
+        SimpleNamespace(get_forward_backward_func=lambda *args, **kwargs: None),
+    )
+    monkeypatch.setitem(sys.modules, "megatron.training.training", SimpleNamespace())
+
+
 class TestMegatronPretrainTrainer:
     """Tests for MegatronPretrainTrainer wiring and behavior."""
 
@@ -110,6 +134,7 @@ class TestMegatronPretrainTrainer:
         import_utils_mod = types.SimpleNamespace(get_model_provider=fake_get_model_provider)
         monkeypatch.setitem(sys.modules, "primus.core.utils.import_utils", import_utils_mod)
 
+        _stub_train_time_megatron(monkeypatch)
         # Execute training wiring.
         trainer.train()
 
@@ -176,6 +201,7 @@ class TestMegatronPretrainTrainer:
         import_utils_mod = types.SimpleNamespace(get_model_provider=lambda **_: model_provider)
         monkeypatch.setitem(sys.modules, "primus.core.utils.import_utils", import_utils_mod)
 
+        _stub_train_time_megatron(monkeypatch)
         trainer.train()
 
         assert getattr(train_valid_test_datasets_provider, "is_distributed", None) is True
