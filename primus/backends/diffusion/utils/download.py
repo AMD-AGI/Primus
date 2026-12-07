@@ -232,18 +232,20 @@ def _mirror_snapshot(repo_id: str, allow_patterns: list[str] | None) -> str:
             dir=target.parent, prefix=target.name + ".", suffix=".part", delete=False
         ) as handle:
             partial = Path(handle.name)
-        _log(f"Downloading {repo_id}/{relative} from the mirror")
-        with urllib.request.urlopen(_mirror_url(base, f"{repo_id}/{relative}"), timeout=600) as response:
-            with partial.open("wb") as handle:
-                for block in iter(lambda: response.read(16 << 20), b""):
-                    handle.write(block)
-        actual = _sha256(partial)
-        if actual != digest:
-            partial.unlink()
-            raise ValueError(
-                f"mirror copy of {repo_id}/{relative} has sha256 {actual}, manifest says {digest}"
-            )
-        partial.replace(target)
+        try:
+            _log(f"Downloading {repo_id}/{relative} from the mirror")
+            with urllib.request.urlopen(_mirror_url(base, f"{repo_id}/{relative}"), timeout=600) as response:
+                with partial.open("wb") as handle:
+                    for block in iter(lambda: response.read(16 << 20), b""):
+                        handle.write(block)
+            actual = _sha256(partial)
+            if actual != digest:
+                raise ValueError(
+                    f"mirror copy of {repo_id}/{relative} has sha256 {actual}, manifest says {digest}"
+                )
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
     return str(root)
 
 
