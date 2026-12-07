@@ -296,6 +296,73 @@ def test_a_sticky_fault_surfacing_at_a_load_is_raised_and_not_cleared(rc):
     assert not isinstance(err.value, dsa._kernel.KernelError) and cleared == []
 
 
+def test_out_of_memory_at_a_load_is_raised_and_cleared_not_a_fallback():
+    """hipErrorOutOfMemory (2) is no refusal: the naive path needs more memory, so it is raised (cleared first)."""
+    cleared = []
+    hip = types.SimpleNamespace(
+        hipModuleLoadData=lambda m, i: 2, hipGetLastError=lambda: cleared.append(1) or 2
+    )
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="out of memory"):
+        dsa._kernel._load(hip, dsa._kernel._SCORE_OBJECT, dsa._kernel._SCORE_KERNEL)
+    assert cleared == [1]
+
+
+def _two_devices(monkeypatch, archs, current=0):
+    """Stand-ins for a process that sees GPUs of ``archs`` (by index), ``current`` the current device."""
+    monkeypatch.setattr(torch.version, "hip", "7.0", raising=False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+
+    def props(i):
+        if archs[i] is None:
+            raise RuntimeError("probe failed")
+        return types.SimpleNamespace(gcnArchName=archs[i])
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", props)
+    dsa._arch.cache_clear()
+    return lambda index: types.SimpleNamespace(is_cuda=True, device=torch.device("cuda", index))
+
+
+def test_the_arch_check_reads_the_tensors_own_device(monkeypatch):
+    on = _two_devices(monkeypatch, ["gfx942:sramecc+:xnack-", "gfx950:sramecc+:xnack-"], current=0)
+    try:
+        assert dsa.dsa_indexer_kernel_available(on(1))  # a gfx950 device while the current one is not
+        assert not dsa.dsa_indexer_kernel_available(on(0))
+        assert not dsa.dsa_indexer_kernel_available(
+            types.SimpleNamespace(is_cuda=True, device=torch.device("cuda"))
+        )  # no index: the current device
+    finally:
+        dsa._arch.cache_clear()
+
+
+def test_a_failing_arch_probe_is_no_gfx950_and_does_not_raise(monkeypatch):
+    on = _two_devices(monkeypatch, ["gfx950", None])
+    try:
+        assert dsa.dsa_indexer_kernel_available(on(0)) and not dsa.dsa_indexer_kernel_available(on(1))
+    finally:
+        dsa._arch.cache_clear()
+
+
+def test_the_capture_check_asks_the_tensors_own_device(monkeypatch):
+    import contextlib
+
+    current = [0]
+
+    @contextlib.contextmanager
+    def device(d):
+        before, current[0] = current[0], torch.device(d).index
+        try:
+            yield
+        finally:
+            current[0] = before
+
+    monkeypatch.setattr(torch.cuda, "device", device)
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: current[0] == 1
+    )  # device 1 captures
+    on = lambda i: types.SimpleNamespace(is_cuda=True, device=torch.device("cuda", i))  # noqa: E731
+    assert dsa._capturing(on(1)) and not dsa._capturing(on(0)) and current == [0]
+
+
 @pytest.mark.parametrize(
     "rc", [1, 98, 701, 704, 716, 720]
 )  # invalid value, invalid function, out of resources, peer access, (no HIP code), cooperative launch too large

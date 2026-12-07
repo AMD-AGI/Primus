@@ -63,8 +63,11 @@ class _DlInfo(ctypes.Structure):
 
 
 def mapped(prefix):
-    """The files mapped into this process whose name starts with ``prefix``, in map order, each once."""
-    paths = []
+    """The files mapped into this process whose name starts with ``prefix``, in map order, once per mapped object (the
+    path with the device and inode its mapping names). A file replaced on disk after it was loaded and a copy loaded
+    since from the same path are two objects: the path is listed twice, so two copies are never taken for one.
+    """
+    paths, objects = [], []
     with open("/proc/self/maps") as fh:
         for line in fh:
             parts = line.split(None, 5)
@@ -74,7 +77,9 @@ def mapped(prefix):
                     " (deleted)"
                 ):  # replaced on disk after it was loaded: it cannot be opened by name
                     path = path[: -len(" (deleted)")]
-                if os.path.basename(path).startswith(prefix) and path not in paths:
+                key = (path, parts[3], parts[4])
+                if os.path.basename(path).startswith(prefix) and key not in objects:
+                    objects.append(key)
                     paths.append(path)
     return paths
 

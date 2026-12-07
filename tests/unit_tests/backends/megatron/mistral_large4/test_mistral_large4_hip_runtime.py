@@ -427,3 +427,43 @@ def test_the_indexer_kernels_run_with_a_second_runtime_mapped(tmp_path, mode):
     import primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel as dsa
 
     assert torch.equal(dsa.dsa_indexer_topk(q, k, w, 2048), got)
+
+
+def _maps(monkeypatch, hr, lines):
+    import io
+
+    real = open
+    monkeypatch.setattr(
+        hr,
+        "open",
+        lambda p, *a, **k: (
+            io.StringIO("".join(l + "\n" for l in lines)) if p == "/proc/self/maps" else real(p, *a, **k)
+        ),
+        raising=False,
+    )
+
+
+def test_a_replaced_runtime_and_a_fresh_copy_at_its_path_are_two_objects(monkeypatch):
+    """The old object (``(deleted)``) and a copy loaded since from the same path: listed twice, so the 'one copy
+    mapped' rule does not take them for one; segments of one object are listed once."""
+    from primus.backends.megatron.core.transformer.mistral_large4 import (
+        hip_runtime as hr,
+    )
+
+    rt = "/opt/rocm/lib/libamdhip64.so.7"
+    _maps(
+        monkeypatch,
+        hr,
+        [
+            "7f0000000000-7f0000001000 r--p 00000000 08:01 111 %s (deleted)" % rt,
+            "7f0000001000-7f0000002000 r-xp 00001000 08:01 111 %s (deleted)" % rt,
+            "7f0000003000-7f0000004000 r--p 00000000 08:01 222 %s" % rt,
+            "7f0000004000-7f0000005000 r-xp 00001000 08:01 222 %s" % rt,
+        ],
+    )
+    assert hr.mapped(hr.RUNTIME) == [rt, rt]
+    monkeypatch.setattr(hr, "_RESOLVED", [])
+    with pytest.raises(hr.RuntimeChoiceError, match="2 HIP runtime copies are mapped"):
+        hr._resolve("test")  # no binding mapped: two objects, never the one-copy fallback
+    _maps(monkeypatch, hr, ["7f0000000000-7f0000001000 r--p 00000000 08:01 111 %s" % rt])
+    assert hr.mapped(hr.RUNTIME) == [rt]

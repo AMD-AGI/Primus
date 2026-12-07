@@ -53,8 +53,12 @@ log = logging.getLogger(__name__)
 
 @functools.lru_cache(maxsize=None)
 def _arch(index: int) -> str:
-    """The architecture of GPU ``index`` without its feature flags (``"gfx950"``), once per device."""
-    return str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "")).split(":")[0]
+    """The architecture of GPU ``index`` without its feature flags (``"gfx950"``), once per device, or ``""`` when the
+    probe fails: it never raises (as ``primus.core.utils.gpu_arch.gfx_arch`` for the current device)."""
+    try:
+        return str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "")).split(":")[0]
+    except Exception:  # noqa: BLE001 - an arch probe must never abort a run: the naive path runs
+        return ""
 
 
 def dsa_indexer_kernel_available(x: torch.Tensor) -> bool:

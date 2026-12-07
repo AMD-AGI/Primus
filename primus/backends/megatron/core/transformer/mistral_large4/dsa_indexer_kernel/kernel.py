@@ -115,12 +115,17 @@ def _load(hip, name, kernel):
 # hipErrorAssert 710, hipErrorLaunchFailure 719, hipErrorUnknown 999. Other codes refuse the call (701
 # hipErrorLaunchOutOfResources, 704/705 peer access, 708, 712/713 host memory registration, ...).
 STICKY = frozenset([214, 700, 702, 709, 710, 719, 999])
+OUT_OF_MEMORY = 2  # hipErrorOutOfMemory
 
 
 def _refused(hip, rc, what):
     """Raise KernelError for a call the runtime refused, after clearing the runtime's per-thread last error. A sticky
     fault (``STICKY``: the context is unusable, often from an earlier kernel) is raised as RuntimeError and not
-    cleared: it is not the kernels' to hide."""
+    cleared: it is not the kernels' to hide. Out of memory (``OUT_OF_MEMORY``) is cleared and raised as
+    ``torch.cuda.OutOfMemoryError``, never a fallback: the naive path needs more memory."""
+    if rc == OUT_OF_MEMORY:
+        hip.hipGetLastError()
+        raise torch.cuda.OutOfMemoryError("dsa_indexer_kernel: %s: out of memory (HIP error %d)" % (what, rc))
     if rc in STICKY:
         raise RuntimeError(
             "dsa_indexer_kernel: %s: a device fault (HIP error %d): the context is unusable" % (what, rc)
