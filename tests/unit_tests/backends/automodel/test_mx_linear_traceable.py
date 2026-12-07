@@ -372,3 +372,30 @@ def test_unused_mx_settings_are_reported(set_option, caplog):
     with caplog.at_level("WARNING"):
         fp8_linear.warn_if_traceable_settings_unused()
     assert "fp8_linear_mx_backward" in " ".join(r.getMessage() for r in caplog.records)
+
+
+@gpu
+def test_the_large_input_slicing_is_still_needed():
+    """Canary for ``fp8_linear_mx_chunk``: the row slicing exists only because Primus-Turbo's MXFP8 dual-cast quantize
+    gives wrong results once its input has 2^30 elements or more (fixed by AMD-AGI/Primus-Turbo#763). While the pinned
+    Primus-Turbo has the fault, one call on such a tensor differs from the sliced quantize and this test passes. When it
+    starts failing, the pinned Primus-Turbo quantizes such tensors correctly: remove ``fp8_linear_mx_chunk`` and the
+    slicing (``slice_rows``, the ``rows`` arguments of the quantize and GEMM ops), and this test with them."""
+    m, k = 133120, 8192  # 1040 tiles of 128 rows: a little over 2^30 elements, so elements past 2^30 are read
+    assert m * k > LIMIT
+    free, _ = torch.cuda.mem_get_info()
+    if free < 12 * 2**30:
+        pytest.skip("needs about 12 GiB of free GPU memory")
+    torch.manual_seed(5)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    whole = mx._quantize_dual_once(x, torch.float8_e4m3fn, False)
+    sliced = mx._quantize_dual(x, torch.float8_e4m3fn, False, m // 2)  # two slices of 2^29.x elements each
+    same = all(torch.equal(u, v) for u, v in zip(whole, sliced))
+    del x, whole, sliced
+    torch.cuda.empty_cache()
+    if same:
+        pytest.fail(
+            "Primus-Turbo's MXFP8 dual-cast quantize is now correct at 2^30 elements or more "
+            "(AMD-AGI/Primus-Turbo#763 is in the pinned Primus-Turbo): remove fp8_linear_mx_chunk and the row slicing "
+            "of the traceable MX linear, and this test"
+        )
