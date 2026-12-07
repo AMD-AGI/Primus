@@ -19,10 +19,11 @@
   fewer than 2048 causal keys holds all of them, and its other slots name keys past the query, as ``torch.topk`` over
   the masked scores does; the attention's causal mask drops those.
 
-A call on another stream than the workspace's last use waits for that stream first and records itself on the buffer,
-so the calls stay ordered and the allocator keeps the buffer while either stream may use it. Not checked here (the
-caller's conditions): one thread (a second thread's score launch between a first call's two launches would give the
-first call the second's result), no CUDA-graph capture.
+A call on another stream than the workspace's last use (at first, the stream it was allocated on) waits for that
+stream first and records itself on the buffer, so the calls stay ordered and the allocator keeps the buffer while
+any stream that used it may still run on it. Not checked here (the caller's conditions): one thread (a second
+thread's score launch between a first call's two launches would give the first call the second's result), no
+CUDA-graph capture.
 """
 import ctypes
 import os
@@ -112,13 +113,16 @@ def _grow(index, s, dev):
     """The device's one workspace, 4 * S * S bytes for the longest length S built so far. A longer length frees the
     held one before allocating (the dict's entry is the only reference); if the longer one does not fit, the held one
     is allocated again (its memory was just returned to the allocator) and the out-of-memory error is raised, so the
-    lengths built before keep running; if even that fails, the device holds no buffer."""
+    lengths built before keep running; if even that fails, the device holds no buffer. A buffer's last use starts as
+    the stream it was allocated on, so its first call on another stream waits for that stream and records itself on
+    the buffer (``_order``); the buffer it replaces was recorded on every stream that used it."""
     held = _HELD.get(index)
     if held is not None and held.numel() >= s * s:
         return
     old = tuple(held.shape) if held is not None else None
     del held
     _HELD.pop(index, None)
+    _LAST_STREAM.pop(index, None)
     try:
         _HELD[index] = _empty((1, s, s), dev)
     except torch.cuda.OutOfMemoryError:
@@ -127,7 +131,10 @@ def _grow(index, s, dev):
                 _HELD[index] = _empty(old, dev)
             except torch.cuda.OutOfMemoryError:
                 pass  # no buffer at all: the caller drops the lengths built on it
+            else:
+                _LAST_STREAM[index] = torch.cuda.current_stream(dev)
         raise
+    _LAST_STREAM[index] = torch.cuda.current_stream(dev)  # the allocation stream: the buffer's first use
 
 
 def holds(index):

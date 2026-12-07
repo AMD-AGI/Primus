@@ -193,9 +193,12 @@ class MistralLarge4Indexer(MegatronModule):
         causal: Optional[torch.Tensor] = None,
         log_pos: Optional[torch.Tensor] = None,
         inv_freq: Optional[torch.Tensor] = None,
+        causal_is_plain: bool = False,
     ) -> torch.Tensor:
         """x [s, b, h] (full sequence), positions [s], ``causal`` the [s, s] additive causal mask
-        (built here when not given); returns top-k indices [b, s, k] (-1 = none)."""
+        (built here when not given); returns top-k indices [b, s, k] (-1 = none). The DSA indexer
+        kernels apply the plain causal mask themselves, so they run only when ``causal`` is not given
+        or the caller states it is that mask (``causal_is_plain``); any other mask runs the naive path."""
         s, b, h = x.shape
         q = F.layer_norm(x, (h,), self.q_norm_weight.to(x.dtype), self.q_norm_bias.to(x.dtype), self.eps)
         q = F.linear(q, self.wq_b.to(x.dtype)).reshape(s, b, self.n_heads, self.head_dim)
@@ -211,12 +214,10 @@ class MistralLarge4Indexer(MegatronModule):
             k = torch.cat([_rope(k[..., :r], freqs, self.config, positions, inv_freq), k[..., r:]], dim=-1)
         k = k.reshape(s, b, self.head_dim)
         weights = F.linear(x.float(), self.weights_proj) * self.weight_scale
-        # the kernels apply the plain causal mask themselves: correct because the indexer's only
-        # caller (_keep) passes that mask (packed sequences are refused on the sparse path); a
-        # caller with another mask must run with dsa_indexer_kernel off
+        # the kernels apply the plain causal mask themselves: they run only on that mask
         topk = (
             dsa_indexer_topk(q, k, weights, self.topk)
-            if getattr(self.config, "dsa_indexer_kernel", False)
+            if getattr(self.config, "dsa_indexer_kernel", False) and (causal is None or causal_is_plain)
             else None
         )
         if topk is None:
@@ -429,7 +430,13 @@ class MistralLarge4Attention(MLASelfAttention):
             if not getattr(self, "_indexer_checked", False):
                 self._check_indexer_loaded()
             topk = self.indexer(
-                x, ctx["positions"], ctx["freqs"], causal, ctx.get("log_pos"), ctx.get("inv_freq")
+                x,
+                ctx["positions"],
+                ctx["freqs"],
+                causal,
+                ctx.get("log_pos"),
+                ctx.get("inv_freq"),
+                causal_is_plain=True,  # _causal_mask: the plain causal mask
             )
             ctx["topk"].clear()  # shared layers reuse the nearest full layer only: keep one entry
             ctx["topk"][self.layer_idx] = topk

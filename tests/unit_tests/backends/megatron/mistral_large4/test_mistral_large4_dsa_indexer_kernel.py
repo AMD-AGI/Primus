@@ -42,9 +42,15 @@ requires_gfx950 = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _fresh_state(monkeypatch):
-    """Each test starts with no device marked failed and no length marked out of room."""
+    """Each test starts with no device marked failed, no length marked out of room, nothing built or noted, and no
+    workspace or last stream held. Kept across tests, once per process as in a run: the loaded code objects and the
+    HIP runtime they were loaded through (``kernel._LOADED``, ``kernel._HIP``, ``hip_runtime._RESOLVED``)."""
     monkeypatch.setattr(dsa, "_FAILED", set())
     monkeypatch.setattr(dsa, "_NO_ROOM", set())
+    monkeypatch.setattr(dsa, "_ARMS", {})
+    monkeypatch.setattr(dsa, "_NOTED", set())
+    monkeypatch.setattr(dsa._kernel, "_HELD", {})
+    monkeypatch.setattr(dsa._kernel, "_LAST_STREAM", {})
 
 
 def _inputs(s, device, seed=0, b=1):
@@ -172,6 +178,45 @@ def test_a_refused_call_or_a_per_call_oom_does_not_disable_the_kernels(monkeypat
     assert not dsa._FAILED and not dsa._NO_ROOM
     monkeypatch.setattr(dsa, "_arm", lambda s, d: lambda *a: torch.zeros(1, 2304, TOPK, dtype=torch.int32))
     assert dsa.dsa_indexer_topk(q, k, w, TOPK).dtype == torch.int64  # the next call runs the kernels
+
+
+@pytest.mark.parametrize("error", [RuntimeError("hipModuleLaunchKernel returned 1"), OSError("device fault")])
+def test_a_launch_failure_turns_the_device_off_and_drops_its_workspace(monkeypatch, caplog, error):
+    monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    calls, released = [], []
+
+    def fail(*a):
+        calls.append(a)
+        raise error
+
+    monkeypatch.setattr(dsa, "_arm", lambda s, d: fail)
+    monkeypatch.setattr(dsa._kernel, "release", released.append)
+    q, k, w = _inputs(2304, "cpu")
+    with caplog.at_level("WARNING"):
+        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None  # the failing call falls back
+        assert dsa.dsa_indexer_topk(q, k, w, TOPK) is None  # and the device stays on the naive path
+    assert len(calls) == 1 and dsa._FAILED == {None} and released == [None]
+    assert sum("failed on" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_the_kernels_run_only_on_the_plain_causal_mask(monkeypatch):
+    seen = []
+    monkeypatch.setattr(attention, "dsa_indexer_topk", lambda *a: seen.append(1))
+    ix = _indexer(True)
+    ix.use_rope = False
+    s = 12
+    x = torch.randn(s, 1, ix.config.hidden_size)
+    pos = torch.arange(s)
+    plain = torch.full((s, s), float("-inf")).triu_(1)
+    window = plain.clone()
+    window[torch.ones(s, s, dtype=torch.bool).tril_(-4)] = float("-inf")  # a sliding window: another mask
+    ix(x, pos, None)  # no mask given: the plain causal mask
+    ix(x, pos, None, plain, causal_is_plain=True)
+    assert len(seen) == 2
+    ix(x, pos, None, plain)  # a mask not stated plain
+    ix(x, pos, None, window)
+    assert len(seen) == 2  # the naive path ran with the given mask
 
 
 def test_the_shipped_files_match_their_checksums():
@@ -358,6 +403,27 @@ def test_when_not_even_the_shorter_buffer_comes_back_the_shorter_length_rebuilds
     ]  # nothing left to launch on
     monkeypatch.setattr(kernel, "_empty", real)
     assert dsa.dsa_indexer_topk(q, k, w, TOPK) is not None  # the shorter length builds again
+
+
+@requires_gfx950
+def test_a_new_workspace_starts_on_its_allocation_stream(monkeypatch):
+    """The first call after a build, or after a longer build replaces the buffer, on another stream than the one the
+    buffer was allocated on, waits for that stream and records itself on the buffer."""
+    kernel = dsa._kernel
+    dev = torch.cuda.current_device()
+    side = torch.cuda.Stream()
+    recorded = []
+    real = torch.Tensor.record_stream
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda t, st: (recorded.append(st), real(t, st))[1])
+    for s in (2304, 4096):  # the first build, then a longer one that replaces the buffer
+        q, k, w = _inputs(s, "cuda", seed=s)
+        kernel.build(s, 1, torch.device("cuda", dev))
+        assert kernel._LAST_STREAM[dev] == torch.cuda.current_stream()
+        with torch.cuda.stream(side):
+            got = dsa.dsa_indexer_topk(q, k, w, TOPK)
+        torch.cuda.current_stream().wait_stream(side)
+        assert got is not None and recorded[-1] == side and kernel._LAST_STREAM[dev] == side
+    assert len(recorded) == 2
 
 
 @requires_gfx950

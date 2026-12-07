@@ -12,7 +12,8 @@ On CPU (a C compiler): stand-in libraries reproduce the layout (a runtime, a byt
 ``LD_LIBRARY_PATH``, a ``libc10_hip.so`` linked against the first) in a fresh process; the resolver must take the
 copy torch's binding is linked against, whatever the map order, and refuse when it cannot tell.
 
-On MI355X: a fresh process maps a second, initialised copy of torch's own runtime, then runs the DSA indexer kernels.
+On MI355X: a fresh process maps a second, initialised copy of torch's own runtime, then runs the DSA indexer kernels;
+torch's binding's GOT must name torch's runtime (the resolver's check), not the copy.
 The setup is checked first and FAILS, never skips, when two runtimes are not mapped with the second listed first (the
 condition of the original failure), so this test cannot pass without having exercised it."""
 
@@ -106,14 +107,18 @@ spec.loader.exec_module(hr)
 core = os.path.join(root, "core", "libamdhip64.so.7")
 if case != "foreign":
     ctypes.CDLL(core, mode=ctypes.RTLD_GLOBAL)  # torch's preload (rocm_sdk), by path
-if case in ("binding", "binding_one"):
+if case in ("binding", "binding_one", "disagree"):
     ctypes.CDLL(os.path.join(root, "core", "libc10_hip.so"), mode=ctypes.RTLD_GLOBAL)
 if case == "foreign":
     ctypes.CDLL(os.path.join(root, "foreign", "libc10_hip.so"), mode=ctypes.RTLD_GLOBAL)
-if case in ("binding", "no_binding"):
+if case in ("binding", "no_binding", "disagree"):
     ctypes.CDLL("libamdhip64.so")  # hip-python's first call: the bare name, found through LD_LIBRARY_PATH
 copies = hr.mapped(hr.RUNTIME)
 report = {"copies": copies}
+if case in ("binding", "binding_one", "disagree"):
+    report["bound"] = hr.bound_runtimes(os.path.join(root, "core", "libc10_hip.so"))
+if case == "disagree":  # the binding's GOT names the other copy than the lookup finds: the lookup is refused
+    hr.bound_runtimes = lambda path: [os.path.join(root, "devel", "libamdhip64.so")]
 try:
     hip = hr.torch_hip_runtime("test")
 except RuntimeError as e:
@@ -143,6 +148,14 @@ def test_two_runtimes_mapped_the_one_torch_is_bound_to_is_taken(layout):
     assert "error" not in r, r
     assert os.path.samefile(r["runtime_file"], core)
     assert r["calls"] == {core: 1, devel: 0}  # the call went to torch's copy, not the other
+    # the binding's GOT names the runtime it was bound to, and that is the one taken
+    assert len(r["bound"]) == 1 and os.path.samefile(r["bound"][0], core), r
+
+
+@pytest.mark.skipif(CC is None, reason="no C compiler for the stand-in libraries")
+def test_a_lookup_that_disagrees_with_the_bindings_got_is_refused(layout):
+    r = _cpu(layout, "disagree")
+    assert "but torch's HIP binding" in r.get("error", "") and "is bound to" in r["error"], r
 
 
 @pytest.mark.skipif(CC is None, reason="no C compiler for the stand-in libraries")
@@ -150,6 +163,7 @@ def test_one_runtime_and_a_binding_is_that_runtime(layout):
     r = _cpu(layout, "binding_one")
     core = str(layout / "core" / "libamdhip64.so.7")
     assert r["copies"] == [core] and os.path.samefile(r["runtime_file"], core) and r["calls"] == {core: 1}
+    assert len(r["bound"]) == 1 and os.path.samefile(r["bound"][0], core), r
 
 
 @pytest.mark.skipif(CC is None, reason="no C compiler for the stand-in libraries")
@@ -195,6 +209,9 @@ else:
     hip.hipGetDevice()
 after = mapped(RUNTIME)
 report["after"] = after
+# the runtime torch's HIP binding was bound to, read from the binding's GOT: the check the resolver makes
+from primus.backends.megatron.core.transformer.mistral_large4.hip_runtime import BINDINGS, bound_runtimes
+report["bound"] = [f for b in BINDINGS for path in mapped(b) for f in bound_runtimes(path)]
 if len(after) != 2 or after[0] == before[0]:
     print(json.dumps({**report, "setup": "expected two runtime copies with the second listed first"}))
     sys.exit(0)
@@ -232,6 +249,8 @@ def _gpu(tmp_path, mode, tail):
     assert "setup" not in r, "the two-runtime setup failed (the test must not pass without it): %s" % r
     if mode == "copy":
         assert r["second_rc"] == 0, r
+    # torch's binding's GOT names torch's runtime, not the copy listed first: the resolver's check can tell them apart
+    assert r["bound"] and all(os.path.samefile(f, r["before"][0]) for f in r["bound"]), r
     assert len(r["after"]) == 2 and r["after"][1] == r["before"][0], r
     return r
 
