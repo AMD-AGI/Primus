@@ -633,6 +633,10 @@ models:
 | `use_turbo_grouped_mlp` | *(removed)* | Removed—use `use_turbo_grouped_gemm`. Passing this key now raises an assertion error (`use_turbo_grouped_mlp has been removed; please use use_turbo_grouped_gemm instead`). |
 | `moe_use_fused_router_with_aux_score` | `false` | Fused MoE router with auxiliary scores. |
 | `enable_turbo_attention_float8` | `false` | FP8 path inside Turbo attention (spacing in YAML is normalized to this key). |
+| `use_xattention` | `false` | Experimental. Run Turbo attention on xAttention's kernels instead of Primus-Turbo's; needs `enable_primus_turbo`, `use_turbo_attention` and an xAttention build (`XATTENTION_ROOT`, or `BUILD_XATTENTION=1`; see [environment variables](./environment-variables.md)). CP 1, no attention offload, one head dim for q/k/v: up to 128 on MI455X (gfx1250), 64 or 128 on MI355X (gfx950). |
+| `xattention_precision` | `bf16` | `bf16`, or `fp8`: per-tensor FP8 (E4M3) q/k/v, output and output gradient inside the 16-bit model. MI355X (gfx950) has FP8 kernels only: set `fp8` there. |
+| `xattention_fp8_ds_guard` | `sync` | FP8 only. `sync` checks after each attention backward that its dS intermediate fit the FP8 range and redoes the backward if not (one host/device synchronization per backward); `async` does not read, and an overflow raises at the next step. |
+| `xattention_fp8_ds_headroom` | `8.0` | FP8 only. Factor by which dS may grow between two steps before it overflows. |
 | `use_turbo_deepep` | `false` | Turbo DeepEP expert communication. |
 | `turbo_deepep_num_cu` | `32` | DeepEP compute units / channels. |
 | `turbo_deepep_use_comm_stream` | `false` | Use a dedicated communication stream for DeepEP. |
