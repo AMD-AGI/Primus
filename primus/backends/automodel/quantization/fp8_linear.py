@@ -137,6 +137,7 @@ DELAYED_SCALING_SETTINGS = {
     "fp8_linear_inductor_cast": False,
     "fp8_linear_shared_input_scales": False,
     "fp8_linear_gemm_backend": "hipblaslt",
+    "fp8_linear_scale_log": "",
 }
 
 

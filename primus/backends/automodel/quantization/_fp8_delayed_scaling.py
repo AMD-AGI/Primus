@@ -51,7 +51,7 @@ Traced code reads ``DELAYED_SCALE_STATE["refresh"]`` as a guarded constant, so e
 graph for refresh forwards and one for scaled forwards. The step counter that flips it wraps the transformer's
 forward, outside the per-block compiled regions.
 
-Diagnostic: with ``PRIMUS_FP8_SCALE_LOG=<dir>`` every rank writes the stored scales to
+Diagnostic: with ``fp8_linear_scale_log: <dir>`` every rank writes the stored scales to
 ``<dir>/scales_rank<r>.jsonl``, one line just before each refresh forward (see ``log_scales``). A failed write
 stops the log and leaves training running.
 """
@@ -106,6 +106,7 @@ def read_settings(traceable: bool) -> Settings:
     )
     inductor_cast = options.flag("primus_turbo.fp8_linear_inductor_cast")
     shared = options.flag("primus_turbo.fp8_linear_shared_input_scales")
+    scale_log = options.string("primus_turbo.fp8_linear_scale_log", "")
     backend = options.string(
         "primus_turbo.fp8_linear_gemm_backend", defaults["fp8_linear_gemm_backend"]
     ).lower()
@@ -138,6 +139,7 @@ def read_settings(traceable: bool) -> Settings:
         for key, value in (
             ("fp8_linear_inductor_cast", inductor_cast),
             ("fp8_linear_shared_input_scales", shared),
+            ("fp8_linear_scale_log", scale_log),
         ):
             if value:
                 raise ValueError(f"primus_turbo.{key} needs primus_turbo.fp8_linear_delayed_scaling: true")
@@ -224,23 +226,26 @@ def advance_step() -> None:
     logger.debug("%s delayed-scale forward %d: refresh=%s", _LOG_PREFIX, step, DELAYED_SCALE_STATE["refresh"])
 
 
+# None: not started; a path: the file this rank appends to; False: stopped after an error
 _SCALE_LOG = {"file": None}
 
 
 def log_scales(module) -> None:
-    """Append the stored scales of ``module``'s FP8 linears (``PRIMUS_FP8_SCALE_LOG=<dir>``), off by default.
+    """Append the stored scales of ``module``'s FP8 linears (``primus_turbo.fp8_linear_scale_log: <dir>``), off by
+    default.
 
     Called just before a refresh forward, so each line holds the scales the previous refresh stored, the ones
     every forward since then cast with: ``{"forward": n, "x": [...], "w": [...], "g": [...]}``, one entry per
     FP8 linear in module order, with the names in the file's first line. amax = dtype max / scale, so the ratio
-    of a linear's consecutive entries is how far its amax moved between two refreshes; an amax that grew means
-    the casts in between clipped. With ``fp8_linear_delayed_gradient_scale`` false (the default) the gradient
+    of a linear's consecutive entries is how far its amax moved between two refreshes. An amax that grew is a
+    clipping risk, not proof of clipping: the growth may have happened only on the refresh forward (which casts
+    dynamically) or during warm-up. With ``fp8_linear_delayed_gradient_scale`` false (the default) the gradient
     casts are dynamic and ``g`` is only what each refresh measured. A linear that shares another's input scale
     (``fp8_linear_shared_input_scales``) logs that scale as its ``x``. The scales are copied to the host in one
     transfer, a device sync once per refresh. The file is created on the first line, replacing one a previous
-    run left in the same directory. Any error stops the log, not the run.
+    run left in the same directory, and opened for each line only. Any error stops the log, not the run.
     """
-    out = os.environ.get("PRIMUS_FP8_SCALE_LOG")
+    out = options.string("primus_turbo.fp8_linear_scale_log", "")
     step = DELAYED_SCALE_STATE["step"] - 1
     if not out or not DELAYED_SCALE_STATE["refresh"] or step < 1 or _SCALE_LOG["file"] is False:
         return
@@ -250,23 +255,20 @@ def log_scales(module) -> None:
             from primus.backends.automodel.profiling.torch_profiler import current_rank
 
             os.makedirs(out, exist_ok=True)
-            _SCALE_LOG["file"] = open(os.path.join(out, f"scales_rank{current_rank()}.jsonl"), "w")
-            _SCALE_LOG["file"].write(json.dumps({"names": [n for n, _ in linears]}) + "\n")
+            path = os.path.join(out, f"scales_rank{current_rank()}.jsonl")
+            with open(path, "w") as f:
+                f.write(json.dumps({"names": [n for n, _ in linears]}) + "\n")
+            _SCALE_LOG["file"] = path
         keys = ("x", "w", "g")
         scales = [getattr(m, f"_fp8_scale_{key}").reshape(1) for key in keys for _, m in linears]
         values = torch.cat(scales).tolist() if scales else []
         row = {"forward": step}
         for i, key in enumerate(keys):
             row[key] = values[i * len(linears) : (i + 1) * len(linears)]
-        _SCALE_LOG["file"].write(json.dumps(row) + "\n")
-        _SCALE_LOG["file"].flush()
+        with open(_SCALE_LOG["file"], "a") as f:
+            f.write(json.dumps(row) + "\n")
     except Exception as exc:  # noqa: BLE001 -- a diagnostic must not end a training run
-        logger.warning("%s PRIMUS_FP8_SCALE_LOG stopped: %s", _LOG_PREFIX, exc)
-        if _SCALE_LOG["file"]:
-            try:
-                _SCALE_LOG["file"].close()
-            except OSError:
-                pass
+        logger.warning("%s primus_turbo.fp8_linear_scale_log stopped: %s", _LOG_PREFIX, exc)
         _SCALE_LOG["file"] = False
 
 

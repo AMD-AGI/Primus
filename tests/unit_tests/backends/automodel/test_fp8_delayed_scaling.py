@@ -56,9 +56,16 @@ class TestSettings:
         with pytest.raises(ValueError, match="fp8_linear_impl: traceable"):
             _fp8_delayed_scaling.read_settings(traceable=False)
 
-    @pytest.mark.parametrize("key", ["fp8_linear_inductor_cast", "fp8_linear_shared_input_scales"])
-    def test_cast_and_sharing_need_delayed_scaling(self, set_option, key):
-        set_option(f"primus_turbo.{key}", True)
+    @pytest.mark.parametrize(
+        "key,value",
+        [
+            ("fp8_linear_inductor_cast", True),
+            ("fp8_linear_shared_input_scales", True),
+            ("fp8_linear_scale_log", "/tmp/scales"),
+        ],
+    )
+    def test_cast_sharing_and_the_scale_log_need_delayed_scaling(self, set_option, key, value):
+        set_option(f"primus_turbo.{key}", value)
         with pytest.raises(ValueError, match="fp8_linear_delayed_scaling"):
             _fp8_delayed_scaling.read_settings(traceable=True)
 
@@ -192,7 +199,7 @@ class _ThreeScaleLinear(torch.nn.Linear):
 
 
 class TestScaleLog:
-    """``PRIMUS_FP8_SCALE_LOG``: one line per refresh with the scales the previous refresh stored, and a
+    """``primus_turbo.fp8_linear_scale_log``: one line per refresh with the scales the previous refresh stored, and a
     failed write stops the log, not the run."""
 
     def _model(self):
@@ -200,41 +207,42 @@ class TestScaleLog:
         _fp8_delayed_scaling.install_step_counter(model)
         return model.train()
 
-    def test_one_line_before_each_refresh_after_the_first(self, schedule, monkeypatch, tmp_path):
+    def test_one_line_before_each_refresh_after_the_first(self, schedule, monkeypatch, tmp_path, set_option):
         import json
 
-        monkeypatch.setenv("PRIMUS_FP8_SCALE_LOG", str(tmp_path))
+        set_option("primus_turbo.fp8_linear_scale_log", str(tmp_path))
         monkeypatch.setenv("RANK", "3")
         monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", None)
         model = self._model()
         for _ in range(9):
             model(torch.randn(2, 4))
-        _fp8_delayed_scaling._SCALE_LOG["file"].close()
         lines = [json.loads(line) for line in (tmp_path / "scales_rank3.jsonl").read_text().splitlines()]
         assert lines[0] == {"names": ["0", "1"]}
         # warmup 2, interval 4: refreshes at forwards 0, 1, 4, 8; nothing is stored before forward 0
         assert [line["forward"] for line in lines[1:]] == [1, 4, 8]
         assert lines[1]["x"] == [0.5, 0.25] and lines[1]["g"] == [0.5, 0.25]
 
-    def test_nothing_is_written_without_the_variable(self, schedule, monkeypatch, tmp_path):
-        monkeypatch.delenv("PRIMUS_FP8_SCALE_LOG", raising=False)
+    def test_nothing_is_written_without_the_setting(self, schedule, monkeypatch, tmp_path, set_option):
+        set_option("primus_turbo.fp8_linear_scale_log", None)
         monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", None)
         model = self._model()
         for _ in range(5):
             model(torch.randn(2, 4))
         assert _fp8_delayed_scaling._SCALE_LOG["file"] is None
 
-    def test_a_failed_write_stops_the_log_not_the_run(self, schedule, monkeypatch, tmp_path, caplog):
+    def test_a_failed_write_stops_the_log_not_the_run(
+        self, schedule, monkeypatch, tmp_path, caplog, set_option
+    ):
         not_a_directory = tmp_path / "file"
         not_a_directory.write_text("")
-        monkeypatch.setenv("PRIMUS_FP8_SCALE_LOG", str(not_a_directory))
+        set_option("primus_turbo.fp8_linear_scale_log", str(not_a_directory))
         monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", None)
         model = self._model()
         for _ in range(9):
             model(torch.randn(2, 4))
         assert _fp8_delayed_scaling._SCALE_LOG["file"] is False
         assert schedule["step"] == 9
-        assert "PRIMUS_FP8_SCALE_LOG stopped" in caplog.text
+        assert "fp8_linear_scale_log stopped" in caplog.text
 
 
 class _ScaledLinear(torch.nn.Linear):
