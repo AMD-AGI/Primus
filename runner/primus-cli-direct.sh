@@ -242,7 +242,16 @@ while [[ $# -gt 0 ]]; do
                 shift 2
             fi
             ;;
-        --script|--log_file|--patch|--local_ranks_filter|--pythonpath_first)
+        --local_ranks_filter|--pythonpath_first)
+            # Runner options that take a value: a missing one would swallow the next option (--dry-run among them)
+            if [[ -z "${2:-}" || "${2}" == --* ]]; then
+                LOG_ERROR "[direct] $1 needs a value (got '${2:-}')"
+                exit 1
+            fi
+            PRE_PARSE_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --script|--log_file|--patch)
             # Runner options that take a value
             PRE_PARSE_ARGS+=("$1" "${2:-}")
             shift 2

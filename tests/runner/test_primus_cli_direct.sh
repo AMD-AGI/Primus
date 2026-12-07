@@ -681,6 +681,13 @@ test_local_ranks_filter_override() {
         --dry-run -- train pretrain 2>&1 || true)
     assert_contains "$out_bad" "--local_ranks_filter must be 'all'" "An invalid --local_ranks_filter is rejected"
     assert_not_contains "$out_bad" "Would Execute:" "An invalid --local_ranks_filter does not launch"
+
+    # A missing value must not swallow the next option: with --dry-run after it, nothing may launch.
+    local out_missing
+    out_missing=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --local_ranks_filter --dry-run \
+        -- train pretrain 2>&1 || true)
+    assert_contains "$out_missing" "--local_ranks_filter needs a value" "--local_ranks_filter without a value is rejected"
+    assert_not_contains "$out_missing" "Executing:" "--local_ranks_filter without a value does not launch"
 }
 
 # ============================================================================
@@ -697,6 +704,7 @@ test_pythonpath_first() {
 
     # An env file that prepends to PYTHONPATH is applied first, so the option still goes ahead of it.
     local env_file="/tmp/test_pythonpath_first_$$.sh"
+    # shellcheck disable=SC2016  # the env file gets a literal ${PYTHONPATH:-}, expanded when it is sourced
     printf 'export PYTHONPATH="/tmp/pp_from_env_file:${PYTHONPATH:-}"\n' > "$env_file"
     local out_file
     out_file=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --pythonpath_first /tmp/pp_first \
@@ -717,6 +725,13 @@ test_pythonpath_first() {
     local out_unset
     out_unset=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- train pretrain 2>&1 || true)
     assert_not_contains "$out_unset" "--pythonpath_first applied" "Without the option PYTHONPATH is left alone"
+
+    # A missing value must not swallow the next option: with --dry-run after it, nothing may launch.
+    local out_missing
+    out_missing=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --pythonpath_first --dry-run \
+        -- train pretrain 2>&1 || true)
+    assert_contains "$out_missing" "--pythonpath_first needs a value" "--pythonpath_first without a value is rejected"
+    assert_not_contains "$out_missing" "Executing:" "--pythonpath_first without a value does not launch"
 }
 
 # ============================================================================
