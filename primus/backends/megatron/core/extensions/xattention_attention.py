@@ -645,7 +645,9 @@ class _XAttentionFunction(torch.autograd.Function):
             with _stage("bwd.sink"):
                 p = _not_on_sink(lse, sink, ctx.op.sbhd)
                 if ctx.needs_input_grad[3]:
-                    row = torch.einsum("xyhd,xyhd->xyh", dout.float(), out.float())
+                    # row sums of dout * out in fp32, as one product and one reduction; einsum runs
+                    # this as a batched matrix product, 13 ms instead of 1 at GPT-OSS's shape
+                    row = dout.float().mul_(out).sum(-1)
                     dsink = -(row * (1.0 - p.squeeze(-1))).sum(dim=(0, 1)).to(sink.dtype)
                 dout = torch.mul(dout, p).to(dout.dtype)
         dq, dk, dv = ctx.op._backward(dout, saved, out, lse, *ctx.args)
