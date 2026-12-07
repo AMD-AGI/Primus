@@ -1,0 +1,75 @@
+# Primus EXP config: Wan 2.2 T2V A14B on synthetic 480x832 clips of 29 frames, AutoModel backend.
+#
+# Trains one expert, chosen by the preset's model.stage (high_noise -> transformer); set model.stage=low_noise and
+# model.pipeline_spec.subfolder=transformer_2 for the other one.
+#
+# Launch (inside the Primus container, 8 GPUs):
+#   GPUS_PER_NODE=8 \
+#   bash ./runner/primus-cli direct -- train pretrain \
+#       --config examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b-480p29f.yaml
+# The recipe's environment is the env: block below, not the shell: Primus sets it in every rank before the
+# backend starts, and it wins over any value already exported.
+env:
+  # Tune Inductor's generated pointwise and reduction kernels; the first
+  # compile takes longer and is cached.
+  TORCHINDUCTOR_COORDINATE_DESCENT_TUNING: "1"
+  # Run torch's BF16 GEMMs (the linears not handled by Primus-Turbo) on hipBLASLt.
+  USE_HIPBLASLT: "1"
+  TORCH_BLAS_PREFER_HIPBLASLT: "1"
+  # Pass kernel arguments in device memory, which lowers the launch cost of the
+  # many small kernels in a compiled step.
+  HIP_FORCE_DEV_KERNARG: "1"
+  # As the README's launch line exports; the launcher's default is 2.
+  GPU_MAX_HW_QUEUES: "6"
+
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:wan2_2_t2v_a14b-480p29f}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+modules:
+  pre_trainer:
+    framework: automodel
+    config: wan_synthetic_pre_trainer.yaml
+    model: wan2_2_t2v_a14b.yaml
+
+    overrides:
+      model:
+        # The Hugging Face Hub id instead of the preset's local path: fetched automatically wherever the hub is
+        # reachable (pretrain mode reads only the transformer config). Set a local directory to run offline.
+        pretrained_model_name_or_path: Wan-AI/Wan2.2-T2V-A14B-Diffusers
+        fuse_qkv_projections: true
+        compact_fused_qkv_projections: true
+      primus_turbo:
+        nondeterministic_attention: true
+      primus_wan:
+        compact_cross_kv: true
+        skip_zero_dropout: true
+      step_scheduler:
+        max_steps: 40
+        num_epochs: 1000
+        local_batch_size: 2
+        global_batch_size: 16
+      data:
+        dataloader:
+          num_samples: 208
+          latent_t: 8
+          latent_h: 60
+          latent_w: 104
+          text_seq_len: 512
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.0
+        betas: [0.9, 0.999]
+      lr_scheduler:
+        lr_decay_style: constant
+        min_lr: 1.0e-5
+      flow_matching:
+        i2v_prob: 0.0
+        cfg_dropout_prob: 0.0
+        use_loss_weighting: false
+      fsdp:
+        enable_compile: true
+        activation_checkpointing: false
+      checkpoint:
+        enabled: false
