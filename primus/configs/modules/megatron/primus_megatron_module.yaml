@@ -183,6 +183,11 @@ embedding_rows_grad: false
 # whose gradient is accumulated by the GEMM itself (gradient_accumulation_fusion). Checked bit for
 # bit on one GPU only (DP = EP = 1); keep 0 for multi-GPU runs until it is checked there.
 grad_accum_group: 0
+# Same patch: hold the gradients of small parameters (norm weights, residual gates: up to 64K
+# elements) and add them into main_grad with one launch per backward pass (or before a bucket's
+# reduction) instead of one add per parameter; the same additions and roundings, checked bit for
+# bit against add_ on the first use. No memory cost. Alone or together with grad_accum_group.
+grad_accum_batch_small: false
 
 # ===== MXFP4 Weight De-oscillation =====
 # Snap weight elements whose MXFP4-quantized value oscillates while the fp32

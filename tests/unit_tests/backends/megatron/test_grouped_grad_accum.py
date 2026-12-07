@@ -417,3 +417,232 @@ def test_switch_defaults_to_off():
     root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
     with open(os.path.join(root, "primus/configs/modules/megatron/primus_megatron_module.yaml")) as f:
         assert yaml.safe_load(f)["grad_accum_group"] == 0
+
+
+# ----- grad_accum_batch_small: the small parameters' gradients in one launch -----
+
+
+@pytest.mark.parametrize("main_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
+def test_table_kernel_bitwise(require_bitwise, main_dtype, grad_dtype):
+    from primus.backends.megatron.core.fusions.grouped_grad_accum import (
+        _add_loop,
+        _table_kernel,
+        _table_probe,
+    )
+
+    got = _table_probe(main_dtype, grad_dtype, "cuda")
+    want = _table_probe(main_dtype, grad_dtype, "cuda")
+    _table_kernel(got)
+    for main, grads in want:
+        _add_loop(main, grads)
+    ok = True
+    for (a, _), (b, _) in zip(got, want):
+        nan = b.isnan()
+        ok = ok and torch.equal(a.isnan(), nan) and torch.equal(_bits(a)[~nan], _bits(b)[~nan])
+    require_bitwise(ok, f"grouped_grad_accum table {main_dtype} <- {grad_dtype}")
+
+
+def test_can_batch():
+    from primus.backends.megatron.core.fusions.grouped_grad_accum import (
+        MAX_GRADS,
+        MAX_SMALL,
+        can_batch,
+    )
+
+    main = torch.zeros(64, 8, device="cuda")
+    g = torch.randn(64, 8, device="cuda").bfloat16()
+    assert can_batch(main, [g]) and can_batch(main, [g.float()]) and can_batch(main.bfloat16(), [g])
+    assert can_batch(main, [g] * MAX_GRADS) and not can_batch(main, [g] * (MAX_GRADS + 1))
+    assert not can_batch(main, []) and not can_batch(main, [g, g.float()])  # one gradient dtype
+    assert not can_batch(main.double(), [g]) and not can_batch(main, [g.half()])
+    assert not can_batch(main[:, ::2], [g[:, ::2]]) and not can_batch(main, [g[:32]])
+    assert not can_batch(main.cpu(), [g.cpu()])
+    big = torch.zeros(MAX_SMALL + 1, device="cuda")
+    assert can_batch(big[:MAX_SMALL], [big[:MAX_SMALL].bfloat16()]) and not can_batch(big, [big.bfloat16()])
+
+
+def _small_params(gen, main_dtype):
+    """Norm-weight-like BF16 parameters, residual-gate-like FP32 ones, one too large to batch."""
+    params = []
+    for n, dtype in (
+        (1, torch.bfloat16),
+        (1170, torch.bfloat16),
+        (586, torch.float32),
+        (12000, torch.bfloat16),
+    ):
+        p = torch.nn.Parameter(torch.randn(n, 7, device="cuda", generator=gen).to(dtype))
+        p.main_grad = torch.zeros(
+            n, 7, device="cuda", dtype=main_dtype if dtype == torch.bfloat16 else torch.float32
+        )
+        p.grad_added_to_main_grad = False
+        params.append(p)
+    return params
+
+
+def test_flush_many_matches_the_add_loop(clean_checks):
+    from primus.backends.megatron.core.fusions.grouped_grad_accum import (
+        HELD,
+        flush_many,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(61)
+    params = _small_params(gen, torch.float32)
+    want = [p.main_grad.clone() for p in params]
+    for i, p in enumerate(params):
+        grads = [torch.randn(p.shape, device="cuda", generator=gen).to(p.dtype) for _ in range(1 + i % 3)]
+        setattr(p, HELD, grads)
+        for g in grads:
+            want[i].add_(g)
+    flush_many(params + params[:1])  # a repeated parameter is flushed once
+    assert all(torch.equal(_bits(p.main_grad), _bits(w)) for p, w in zip(params, want))
+    assert all(not getattr(p, HELD) for p in params)
+
+
+def test_flush_many_keeps_add_when_the_table_check_fails(monkeypatch, clean_checks):
+    from primus.backends.megatron.core.fusions import grouped_grad_accum as gga
+
+    monkeypatch.setattr(gga, "_table_kernel", lambda entries: [m.zero_() for m, _ in entries])
+    gen = torch.Generator(device="cuda").manual_seed(67)
+    params = _small_params(gen, torch.float32)[1:3] + _small_params(gen, torch.float32)[1:2]
+    want = []
+    for p in params:
+        g = torch.randn(p.shape, device="cuda", generator=gen).to(p.dtype)
+        setattr(p, gga.HELD, [g])
+        want.append(p.main_grad.clone().add_(g))
+    gga.flush_many(params)
+    assert all(torch.equal(_bits(p.main_grad), _bits(w)) for p, w in zip(params, want))
+    assert clean_checks._results[("grouped_grad_accum_table", ("torch.float32", "torch.bfloat16"))] is False
+
+
+class _FakeBucketDDP(_FakeDDP):
+    """_FakeDDP whose registration starts the bucket's reduction through start_grad_sync, as
+    Megatron's register_grad_ready does; the patch wraps that call with its flush."""
+
+    def __init__(self, params, overlap, start_grad_sync):
+        super().__init__(params, overlap)
+        self.start_grad_sync = start_grad_sync
+
+    def megatron_hook_factory(self, param):
+        def hook(*unused):
+            self.original_calls += 1
+            if self.ddp_config.overlap_grad_reduce:
+                assert param.grad is not None
+            if param.grad is not None and (
+                not param.grad_added_to_main_grad or getattr(param, "zero_out_wgrad", False)
+            ):
+                param.main_grad.add_(param.grad.data)
+            param.grad = None
+            if self.ddp_config.overlap_grad_reduce and self.bucket_group.is_last_microbatch:
+                self.start_grad_sync()
+                self.bucket_group.registered.append(param.main_grad.clone())
+
+        return hook
+
+
+def _in_backward(fn):
+    """Run ``fn`` inside a backward pass, as Megatron's hooks run (final callbacks can be queued)."""
+    x = torch.zeros(1, device="cuda", requires_grad=True)
+    y = x * 1.0
+    y.register_hook(lambda g: (fn(), g)[1])
+    y.sum().backward()
+
+
+@pytest.mark.parametrize("group", [0, 2, 4])
+@pytest.mark.parametrize("microbatches", [1, 2, 3])
+@pytest.mark.parametrize("main_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_batch_small_matches_megatron(monkeypatch, group, microbatches, main_dtype, overlap):
+    from primus.backends.megatron.core.fusions import grouped_grad_accum as gga
+    from primus.backends.megatron.patches import grouped_grad_accum_patches as patch
+
+    checked = gga._table_checked(torch.float32, torch.bfloat16, torch.device("cuda", torch.cuda.current_device()))
+    launches = []
+    table_kernel = gga._table_kernel
+    monkeypatch.setattr(
+        gga, "_table_kernel", lambda entries: (launches.append(len(entries)), table_kernel(entries))
+    )
+
+    def run(patched):
+        gen = torch.Generator(device="cuda").manual_seed(71)
+        params = _small_params(gen, main_dtype)
+        grads = [
+            [torch.randn(p.shape, device="cuda", generator=gen).to(p.dtype) for p in params]
+            for _ in range(microbatches)
+        ]
+        if patched:
+            ddp = _FakeBucketDDP(params, overlap, patch.flush_due)
+            factory = patch.make_hook_factory(
+                _FakeBucketDDP.megatron_hook_factory, group, lambda: False, small=True
+            )
+        else:
+            ddp = _FakeBucketDDP(params, overlap, lambda: None)
+            factory = _FakeBucketDDP.megatron_hook_factory
+        hooks = [factory(ddp, p) for p in params]
+        for i, mb in enumerate(grads):
+            ddp.bucket_group.is_last_microbatch = not overlap or i == microbatches - 1
+
+            def backward_hooks():
+                for p, h, g in zip(params, hooks, mb):
+                    p.grad = g.clone()
+                    h()
+                    assert p.grad is None
+
+            _in_backward(backward_hooks)
+        if patched:
+            patch.flush_pending(ddp)
+            assert not patch._due and not any(getattr(ddp, patch._PENDING, {}).values())
+            assert all(p.grad_added_to_main_grad is False for p in params)
+        return [p.main_grad.clone() for p in params], ddp
+
+    want, ref = run(False)
+    got, new = run(True)
+    assert all(torch.equal(_bits(a), _bits(b)) for a, b in zip(got, want))
+    assert new.original_calls == ref.original_calls == 4 * microbatches
+    # under overlap_grad_reduce the buffer is complete when the parameter is registered
+    assert len(new.bucket_group.registered) == len(ref.bucket_group.registered)
+    for a, b in zip(new.bucket_group.registered, ref.bucket_group.registered):
+        assert torch.equal(_bits(a), _bits(b))
+    if group == 0 and not overlap and main_dtype == torch.float32:
+        # each micro-batch: the two BF16 small parameters in one launch at the end of the backward pass
+        assert launches == ([2] * microbatches if checked else [])
+
+
+def test_batch_small_outside_a_backward_pass_adds_at_once():
+    from primus.backends.megatron.patches import grouped_grad_accum_patches as patch
+
+    gen = torch.Generator(device="cuda").manual_seed(73)
+    p = _small_params(gen, torch.float32)[1]
+    ddp = _FakeDDP([p])
+    hook = patch.make_hook_factory(_FakeDDP.megatron_hook_factory, 0, lambda: False, small=True)(ddp, p)
+    g = torch.randn(p.shape, device="cuda", generator=gen).bfloat16()
+    p.grad = g.clone()
+    hook()
+    assert torch.equal(_bits(p.main_grad), _bits(torch.zeros_like(p.main_grad).add_(g)))
+    assert not patch._due and not getattr(ddp, patch._PENDING)[p]
+
+
+@pytest.mark.parametrize(
+    "args, on",
+    [
+        ({}, False),
+        ({"grad_accum_group": 1}, False),
+        ({"grad_accum_batch_small": True}, True),
+        ({"grad_accum_group": 2}, True),
+    ],
+)
+def test_patch_switches(args, on, monkeypatch):
+    from primus.backends.megatron.patches import grouped_grad_accum_patches as patch
+
+    monkeypatch.setattr(patch, "get_args", lambda ctx: SimpleNamespace(**args))
+    assert patch._is_enabled(None) is on
+
+
+def test_batch_small_defaults_to_off():
+    import os
+
+    import yaml
+
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
+    with open(os.path.join(root, "primus/configs/modules/megatron/primus_megatron_module.yaml")) as f:
+        assert yaml.safe_load(f)["grad_accum_batch_small"] is False
