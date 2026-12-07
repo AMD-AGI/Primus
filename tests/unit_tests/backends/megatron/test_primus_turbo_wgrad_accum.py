@@ -235,7 +235,7 @@ def test_bf16_grouped_wgrad_can_accumulate(monkeypatch, choice, global_auto_tune
         ),  # a Primus-Turbo without the accumulate gate
         (False, True, (2, 512, 256), torch.float32, False, False),  # other architectures do not ask
         (True, True, (2, 512, 200), torch.float32, False, False),  # not whole 256 x 256 tiles
-        (True, True, (2, 512, 256), torch.bfloat16, False, False),
+        (True, False, (2, 512, 256), torch.bfloat16, True, False),  # a bf16 main_grad asks too
     ],
 )
 def test_flydsl_bf16_wgrad_accumulates_only_with_the_turbo_capability(
