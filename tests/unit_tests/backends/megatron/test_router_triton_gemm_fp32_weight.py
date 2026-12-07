@@ -1,0 +1,130 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The FP32-weight router GEMMs (``router_gemm.*_fp32_weight``, Muse Spark's ``muse_spark_router_bf16x3_gemm``):
+the FP32 weight and dlogits as three BF16 pieces on the BF16 matrix cores, against FP64 and the FP32 GEMM."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+
+def _rel(a, b):
+    return float((a.double() - b).abs().max() / b.abs().max())
+
+
+def _inputs(tokens, hidden, experts, seed=0):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(tokens, hidden, device="cuda", generator=gen).bfloat16()
+    w = torch.randn(experts, hidden, device="cuda", generator=gen) * hidden**-0.5
+    g = torch.randn(tokens, experts, device="cuda", generator=gen) * 1e-4
+    return x, w, g
+
+
+def test_split3_is_exact():
+    from primus.backends.megatron.core.extensions._triton import router_gemm
+
+    w = torch.randn(64, 8192, device="cuda") * torch.exp2(
+        torch.randint(-20, 20, (64, 8192), device="cuda").float()
+    )
+    p = router_gemm.split3(w)
+    assert p.dtype == torch.bfloat16 and p.shape == (3, 64, 8192)
+    assert torch.equal(p[0].float() + p[1].float() + p[2].float(), w)
+
+
+@pytest.mark.parametrize("tokens, hidden, experts", [(4096, 8192, 64), (1000, 2048, 16), (777, 4096, 256)])
+def test_fp32_weight_kernels_against_fp64(tokens, hidden, experts):
+    from primus.backends.megatron.core.extensions._triton import router_gemm
+
+    x, w, g = _inputs(tokens, hidden, experts)
+    assert router_gemm.supported_fp32_weight(x, w, None)
+    p = router_gemm.split3(w)
+    out = router_gemm.forward_fp32_weight(x, p)
+    ref = x.double() @ w.double().t()
+    # as accurate as the FP32 GEMM (a BF16 weight would be ~1e-3)
+    assert _rel(out, ref) <= 4 * max(_rel(x.float() @ w.t(), ref), 1e-7)
+    dx, dw = router_gemm.backward_fp32_weight(g, x, p)
+    dx_ref, dw_ref = g.double() @ w.double(), g.double().t() @ x.double()
+    assert dx.dtype == torch.bfloat16 and dw.dtype == torch.float32
+    assert (
+        _rel(dx, dx_ref) <= 1.2 * _rel(dx_ref.bfloat16(), dx_ref) + 1e-6
+    )  # the BF16 output rounding dominates
+    assert _rel(dw, dw_ref) <= 4 * max(_rel(g.t() @ x.float(), dw_ref), 1e-7)
+
+
+def test_fp32_weight_kernels_are_deterministic_and_accumulate():
+    from primus.backends.megatron.core.extensions._triton import router_gemm
+
+    x, w, g = _inputs(4096, 8192, 64, seed=1)
+    p = router_gemm.split3(w)
+    assert torch.equal(router_gemm.forward_fp32_weight(x, p), router_gemm.forward_fp32_weight(x, p))
+    dx, dw = router_gemm.backward_fp32_weight(g, x, p)
+    dx2, dw2 = router_gemm.backward_fp32_weight(g, x, p)
+    assert torch.equal(dx, dx2) and torch.equal(dw, dw2)
+    main = torch.full_like(w, 0.5)
+    dx3, none = router_gemm.backward_fp32_weight(g, x, p, main_grad=main)
+    assert none is None and torch.equal(dx3, dx)
+    assert torch.equal(main, dw + 0.5)
+
+
+def test_supported_fp32_weight():
+    from primus.backends.megatron.core.extensions._triton import router_gemm
+
+    x, w, _ = _inputs(64, 2048, 64)
+    assert router_gemm.supported_fp32_weight(x, w, None)
+    assert not router_gemm.supported_fp32_weight(x, w.bfloat16(), None)  # the BF16 kernels' case
+    assert not router_gemm.supported_fp32_weight(x.float(), w, None)
+    assert not router_gemm.supported_fp32_weight(x, w, torch.zeros(64, device="cuda"))
+    assert not router_gemm.supported_fp32_weight(x[:, :2000], w[:, :2000].contiguous(), None)  # hidden % 256
+    assert not router_gemm.supported_fp32_weight(x, w[:48].contiguous(), None)  # not a power of two
+
+
+def _router(flag, experts=64, hidden=2048):
+    from primus.backends.megatron.core.transformer.muse_spark.moe import (
+        MuseSparkTopKRouter,
+    )
+
+    r = MuseSparkTopKRouter.__new__(MuseSparkTopKRouter)
+    torch.nn.Module.__init__(r)
+    r.config = SimpleNamespace(moe_router_dtype="fp32", muse_spark_router_bf16x3_gemm=flag)
+    r.output_multiplier = 0.25
+    r.weight = torch.nn.Parameter(torch.randn(experts, hidden, device="cuda") * hidden**-0.5)
+    r.bias = None
+    return r
+
+
+def test_muse_router_gating_on_the_bf16x3_kernels():
+    plain, fast = _router(False), _router(True)
+    fast.weight.data.copy_(plain.weight.data)
+    x = torch.randn(2, 512, 2048, device="cuda").bfloat16()
+    xa, xb = x.clone().requires_grad_(), x.clone().requires_grad_()
+    want, got = plain.gating(xa), fast.gating(xb)
+    assert got.shape == want.shape and got.dtype == torch.float32
+    assert _rel(got, want.double()) <= 1e-5
+    g = torch.randn_like(want) * 1e-3
+    want.backward(g)
+    got.backward(g)
+    assert _rel(xb.grad, xa.grad.double()) <= 1e-2  # bf16 dX: an ulp here and there
+    assert _rel(fast.weight.grad, plain.weight.grad.double()) <= 1e-5
+
+
+def test_muse_router_adds_dw_into_main_grad():
+    r = _router(True)
+    r.weight.main_grad = torch.zeros_like(r.weight)
+    r.weight.grad_added_to_main_grad = False
+    x = torch.randn(512, 2048, device="cuda").bfloat16().requires_grad_()
+    r.gating(x).sum().backward()
+    assert r.weight.grad_added_to_main_grad is True and torch.count_nonzero(r.weight.main_grad) > 0
+
+
+def test_muse_router_keeps_the_fp32_gemm_for_shapes_the_kernels_do_not_take():
+    r = _router(True, experts=48)
+    x = torch.randn(64, 2048, device="cuda").bfloat16()
+    want = torch.nn.functional.linear(x.float(), r.weight) * 0.25
+    assert torch.equal(r.gating(x), want)
