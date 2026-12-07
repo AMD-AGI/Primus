@@ -1162,8 +1162,8 @@ than `results.csv`:
 | Sheet | Contents |
 |---|---|
 | Overview | One column per batch: outcome (with the errors of a refused batch), timing, image (tag, digest, ID), container ROCm/HIP and Torch, Primus commit and submodule pins, the platform (system description, GPU model, nodes and GPUs, server, BIOS, CPU, memory, GPU settings, host GPU driver, NICs, OS), host settings, run settings (reps, `TRAIN_STEPS`, limits, the `diffusion_dlrm` config), and run counts (planned, started, failed, not started). With `--baseline`, each baseline's image, commit and batches. |
-| Performance | One row per unique backend, model, precision, config hash, sequence length, MBS, GBS, nodes, GPUs and image ID, with runs ok / total and the means over the successful runs of TFLOP/s per GPU and throughput (per GPU, and for all GPUs), with its unit: tokens/s, samples/s, frames/s or recommendations/s. Megatron-Bridge post-training without packed sequences shows nominal TFLOP/s instead of TFLOP/s, in its own column (see "Extracting results"). Also the step counts run, run-to-run CV, GPU memory and minutes per run. |
-| Runs | Every run, with its status, failure reason, where it failed and the detail, throughput note, image, result directory and a link to its log: the table to build your own PivotTable on (Insert > PivotTable). |
+| Performance | One row per unique backend, model, precision, config hash, sequence length, MBS, GBS, nodes, GPUs and image ID, with runs ok / total and the means over the successful runs of TFLOP/s per GPU and throughput (per GPU, and for all GPUs), with its unit: tokens/s, samples/s, frames/s or recommendations/s. MLPerf Training benchmarks (`mlperf`) have the mean time to train instead, in its own column. Megatron-Bridge post-training without packed sequences shows nominal TFLOP/s instead of TFLOP/s, in its own column (see "Extracting results"). Also the step counts run, run-to-run CV, GPU memory and minutes per run. |
+| Runs | Every run, with its status, failure reason, where it failed and the detail, throughput note, for `mlperf` its time to train, `run_stop` status, evaluations, last `eval_accuracy`, seed and compliance verdict, image, result directory and a link to its log: the table to build your own PivotTable on (Insert > PivotTable). |
 | Chart | TFLOP/s per GPU for each config (and the baseline). |
 
 - **Averages.** A config's numbers are the arithmetic mean over its
@@ -1177,7 +1177,8 @@ than `results.csv`:
   when only retried multi-node attempts did.
 - **Baseline.** `--baseline DIR` (repeatable), e.g. the previous release,
   adds the baseline's TFLOP/s and throughput and the change, red or green
-  past `--threshold` percent (default 5). Configs are matched by backend,
+  past `--threshold` percent (default 5). For `mlperf`, the baseline's time
+  to train and the change: lower is better, so a longer time is red. Configs are matched by backend,
   model, precision and GPU count; the Baseline config column says whether
   the config file was the same.
 - **Inputs.** It reads each directory's `results.json` when that is current

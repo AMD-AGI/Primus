@@ -39,6 +39,19 @@ WHY SELECTIVE AC IS TOLD ABOUT PRIMUS-TURBO'S ATTENTION:
   long-sequence block -- would run again in the backward. Turbo's attention
   forward ops are added to the list; keeping their output costs one activation
   per kernel call (under ring context parallelism, one per ring step).
+
+WHY FULL AC CAN KEEP THE SELF-ATTENTION OUTPUT (apply_keeping_self_attention):
+  Under full AC each block's forward runs twice, and on long sequences
+  self-attention is most of it. Selective checkpointing that saves only the
+  self-attention op's outputs (the result and the softmax log-sum-exp) and
+  recomputes everything else removes the second attention forward: the
+  recompute rebuilds Q, K and V from the cheap projections and gets the saved
+  outputs back at the attention op, so the backward sees the same tensors as
+  under full AC. Saving the whole attention call instead, or leaving it out of
+  the checkpoint, would also keep Q, K and V (four times the memory). Cross-
+  attention (keys of another length, e.g. a text prompt) is cheap to recompute
+  and its output is as large, so it is not kept. AutoModel's own selective
+  policy keeps every matmul output as well, which is the memory this avoids.
 """
 from __future__ import annotations
 
@@ -58,6 +71,7 @@ MODE_OFF = "off"
 MODE_FULL = "full"
 MODE_SELECTIVE = "selective"
 MODE_NO_BLOCKS = "no-blocks"
+MODE_KEEP_SELF_ATTENTION = "full-keep-self-attention"
 
 # Primus-Turbo's attention forward ops, as ``torch.ops`` paths. They exist once
 # Turbo is imported, which the attention overrides do when they install.
@@ -65,6 +79,27 @@ TURBO_ATTENTION_FORWARD_OPS = (
     "primus_turbo.attention_aiter_forward_impl.default",
     "primus_turbo.attention_triton_forward_impl.default",
 )
+
+# PyTorch's fused SDPA forwards, as ``torch.ops`` paths.
+_SDPA_FORWARD_OPS = (
+    "aten._scaled_dot_product_flash_attention",
+    "aten._scaled_dot_product_flash_attention_for_cpu",
+    "aten._scaled_dot_product_efficient_attention",
+    "aten._scaled_dot_product_cudnn_attention",
+    "aten._scaled_dot_product_fused_attention_overrideable",
+)
+
+# flash-attn's forwards, as ``torch.ops`` paths: diffusers' ``flash`` attention backend calls ``flash_attn_func``,
+# which dispatches these custom ops (q, k and v in [b, s, h, d], packed [t, h, d] for varlen).
+_FLASH_ATTN_FORWARD_OPS = (
+    "flash_attn._flash_attn_forward",
+    "flash_attn._flash_attn_varlen_forward",
+)
+
+# Attention forwards whose outputs apply_keeping_self_attention keeps. Each is one dispatcher op per call, which is
+# what selective checkpointing can see: Primus-Turbo's attention (a custom op inside its autograd function),
+# flash-attn's forwards and PyTorch's fused SDPA forwards. Ops missing from the running build are skipped.
+ATTENTION_FORWARD_OPS = TURBO_ATTENTION_FORWARD_OPS + _FLASH_ATTN_FORWARD_OPS + _SDPA_FORWARD_OPS
 
 
 def _resolve_op(dotted_path: str) -> Any:
@@ -212,3 +247,137 @@ def apply(
     else:
         logger.info("%s wrapped %d blocks with FULL activation checkpointing", log_prefix, len(chosen))
     return MODE_FULL, len(chosen)
+
+
+def attention_forward_ops() -> frozenset:
+    """Every overload of the ``ATTENTION_FORWARD_OPS`` the running build registers."""
+    return resolve_ops(ATTENTION_FORWARD_OPS)
+
+
+def resolve_ops(paths: Sequence[str]) -> frozenset:
+    """The ops the running build registers among the given ``torch.ops`` paths.
+
+    A path is "namespace.name" (every overload) or "namespace.name.overload" (that one).
+    """
+    import torch
+
+    ops = set()
+    for path in paths:
+        namespace, name, *overload = path.split(".")
+        try:
+            packet = getattr(getattr(torch.ops, namespace), name)
+            ops.update(getattr(packet, o) for o in (overload or packet.overloads()))
+        except (AttributeError, RuntimeError):
+            continue
+    return frozenset(ops)
+
+
+def is_self_attention(args: Sequence[Any]) -> bool:
+    """Whether an attention forward's query and key have the same shape (self-attention).
+
+    Holds for Turbo's ``[b, s, h, d]`` and SDPA's ``[b, h, s, d]`` alike; cross-attention keys come from another
+    sequence (a text prompt), so their length differs. Grouped-query self-attention (fewer key heads) is not
+    recognised and is recomputed as usual. A cross-attention whose key sequence has exactly the query's length
+    (as many text tokens as video tokens) is also kept; that costs memory, not correctness.
+    """
+    if len(args) < 2:
+        return False
+    q, k = args[0], args[1]
+    return hasattr(q, "shape") and hasattr(k, "shape") and tuple(q.shape) == tuple(k.shape)
+
+
+def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] = ()):
+    """A ``context_fn`` for non-reentrant checkpointing that keeps self-attention outputs and recomputes the rest.
+
+    ``extra_ops`` are further ``torch.ops`` paths whose outputs are always kept. The op sets are resolved at the
+    first checkpointed region, after the attention backend has registered its ops. If the first region keeps no
+    attention output (an attention backend whose forward is not in ``ATTENTION_FORWARD_OPS``), a warning says so
+    once: the run is then plain full activation checkpointing.
+    """
+    from torch.utils.checkpoint import (
+        CheckpointPolicy,
+        create_selective_checkpoint_contexts,
+    )
+
+    helpers.ensure_profiler_ops_sac_ignored()
+    helpers.ensure_fsdp_ops_sac_ignored()
+    resolved = {}
+    state = {"regions": 0, "attention_kept": False, "warned": False}
+
+    def context_fn():
+        if not resolved:  # once, at the first checkpointed region
+            resolved["ops"] = attention_forward_ops()
+            resolved["kept"] = resolve_ops(extra_ops)
+        ops, kept = resolved["ops"], resolved["kept"]
+        if state["regions"] == 1 and not state["attention_kept"] and not state["warned"]:
+            state["warned"] = True
+            logger.warning(
+                "ac_keep_self_attention: the first checkpointed region kept no attention output, so attention is "
+                "recomputed as under full activation checkpointing. The attention backend's forward is not one of "
+                "%s.",
+                ", ".join(ATTENTION_FORWARD_OPS),
+            )
+        state["regions"] += 1
+
+        def policy(ctx, func, *args, **kwargs):
+            if func in ops and is_self_attention(args):
+                state["attention_kept"] = True
+                return CheckpointPolicy.MUST_SAVE
+            if func in kept:
+                return CheckpointPolicy.MUST_SAVE
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        return create_selective_checkpoint_contexts(policy)
+
+    return context_fn
+
+
+def apply_keeping_self_attention(
+    helpers: Any,
+    model: Any,
+    block_attrs: Sequence[str],
+    *,
+    log_prefix: str,
+    extra_ops: Sequence[str] = (),
+) -> Tuple[str, int]:
+    """Full activation checkpointing of every block, keeping the self-attention outputs (see the module
+    docstring) and those of ``extra_ops``.
+
+    The wrappers are plain ones, so AutoModel's per-layer compile compiles the block inside each (as under full
+    AC) and the policy runs on the checkpoint around it: the compiled block still calls the attention op through
+    the dispatcher, where the policy keeps its outputs in the forward and hands them back in the recompute.
+    Marking the wrappers for compile-outside instead (AutoModel's selective-AC marker) runs the Wan blocks
+    uncompiled: the checkpointed region does not trace as one graph.
+    """
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        CheckpointImpl,
+        checkpoint_wrapper,
+    )
+
+    block_lists = [getattr(model, attr) for attr in block_attrs if getattr(model, attr, None) is not None]
+    if not block_lists:
+        logger.warning(
+            "%s activation checkpointing requested but the model has none of the block lists %s; "
+            "nothing checkpointed.",
+            log_prefix,
+            ", ".join(block_attrs),
+        )
+        return MODE_NO_BLOCKS, 0
+    context_fn = make_keep_self_attention_context_fn(helpers, extra_ops)
+    count = 0
+    for block_list in block_lists:
+        for index, block in enumerate(block_list):
+            block_list[index] = checkpoint_wrapper(
+                block,
+                checkpoint_impl=CheckpointImpl.NO_REENTRANT,
+                context_fn=context_fn,
+                preserve_rng_state=True,
+            )
+            count += 1
+    logger.info(
+        "%s wrapped %d blocks with FULL activation checkpointing that keeps the self-attention outputs%s",
+        log_prefix,
+        count,
+        f" and those of {', '.join(extra_ops)}" if extra_ops else "",
+    )
+    return MODE_KEEP_SELF_ATTENTION, count
