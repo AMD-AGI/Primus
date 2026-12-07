@@ -139,7 +139,13 @@ def ceiling_document(chars: Iterable[CaseCharacteristics], objective: str, sourc
 
 
 def power_brief_document(
-    chars: Iterable[CaseCharacteristics], objective: str, *, cap_w: float, gpu: str, source: str, notes: Iterable[str] = ()
+    chars: Iterable[CaseCharacteristics],
+    objective: str,
+    *,
+    cap_w: float,
+    gpu: str,
+    source: str,
+    notes: Iterable[str] = (),
 ) -> dict:
     """KernelForge's ``power_brief.json``."""
     return {

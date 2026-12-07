@@ -133,10 +133,14 @@ def main(argv=None) -> int:
     p.add_argument("--dtype", default="bf16", choices=("bf16", "fp16", "fp32"))
     p.add_argument("--seconds", type=float, default=2.0, help="per kernel")
     p.add_argument("--device", type=int, default=0)
-    p.add_argument("--only", default="", help="comma-separated kernel names; 'layer' selects all but the STREAM kernels")
+    p.add_argument(
+        "--only", default="", help="comma-separated kernel names; 'layer' selects all but the STREAM kernels"
+    )
     p.add_argument("--json", default=None)
     args = p.parse_args(argv)
-    rows = run(args.hidden, args.tokens, args.heads, args.ffn, args.dtype, args.seconds, args.device, args.only)
+    rows = run(
+        args.hidden, args.tokens, args.heads, args.ffn, args.dtype, args.seconds, args.device, args.only
+    )
     for r in rows:
         print(
             f"{r['kernel']:<14} {r['calls']:>6} calls  best {r['best_ms']:>8.3f} ms  "

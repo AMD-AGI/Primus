@@ -190,7 +190,11 @@ def add_power_fit_args(parser) -> None:
 
 
 def _resolve_window(args, samples):
-    from primus.core.projection.power.window import MeasurementWindow, auto_window, load_window
+    from primus.core.projection.power.window import (
+        MeasurementWindow,
+        auto_window,
+        load_window,
+    )
 
     if getattr(args, "window", None):
         window = MeasurementWindow(args.window[0], args.window[1], source="--window")
@@ -269,7 +273,11 @@ def run_power_fit(args) -> int:
         load_telemetry_files,
         write_profile_yaml,
     )
-    from primus.core.projection.power.window import MAX_SAMPLE_GAP_S, measure_window, samples_in_window
+    from primus.core.projection.power.window import (
+        MAX_SAMPLE_GAP_S,
+        measure_window,
+        samples_in_window,
+    )
 
     overrides = {}
     if args.tbp_w:
@@ -434,7 +442,11 @@ def window_path_for(out: str) -> str:
 
 def run_power_sample(args) -> int:
     from primus.core.projection.power.telemetry import make_telemetry_sampler
-    from primus.core.projection.power.throttle import ThrottleWindow, make_throttle_readers, summarize_shares
+    from primus.core.projection.power.throttle import (
+        ThrottleWindow,
+        make_throttle_readers,
+        summarize_shares,
+    )
     from primus.core.projection.power.window import MeasurementWindow, measure_window
 
     interval_s = args.interval_ms / 1000.0

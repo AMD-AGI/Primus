@@ -302,7 +302,9 @@ def test_fleet_from_hardware_calibration(capsys):
     }
     assert calibration_clocks_mhz(calib) == {"rank0": 2000.0, "rank1": 1900.0, "rank3": 2040.0}
     # Falls back to the back-calculated clock when a GPU has no live clock.
-    calib2 = {"per_rank": [{"rank": 0, "effective_clock_mhz": 2010.0}, {"rank": 1, "effective_clock_mhz": 1905.0}]}
+    calib2 = {
+        "per_rank": [{"rank": 0, "effective_clock_mhz": 2010.0}, {"rank": 1, "effective_clock_mhz": 1905.0}]
+    }
     assert calibration_clocks_mhz(calib2) == {"rank0": 2010.0, "rank1": 1905.0}
     assert calibration_clocks_mhz(None) == {}
 

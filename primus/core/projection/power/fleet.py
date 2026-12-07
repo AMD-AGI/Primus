@@ -429,7 +429,9 @@ class FleetConfig:
             self.reference = "rank0"
         return True
 
-    def group_units(self, num_gpus: int, alpha: float = 0.0, clocked_budget_w: Optional[float] = None) -> List[GPUUnit]:
+    def group_units(
+        self, num_gpus: int, alpha: float = 0.0, clocked_budget_w: Optional[float] = None
+    ) -> List[GPUUnit]:
         if self.units:
             units = list(self.units)
         elif self.unit_clocks_mhz:
@@ -483,7 +485,9 @@ def calibration_clocks_mhz(calibration: Optional[Dict[str, Any]]) -> Dict[str, f
 
 
 def clocked_factors(
-    points: Dict[str, Sequence[Tuple[float, float]]], profile: GPUPowerProfile, static_w: Optional[float] = None
+    points: Dict[str, Sequence[Tuple[float, float]]],
+    profile: GPUPowerProfile,
+    static_w: Optional[float] = None,
 ) -> Dict[str, float]:
     """Clocked-power factor per GPU from operating points under the same workload.
 
@@ -507,7 +511,9 @@ def clocked_factors(
         if len(per) < 2:
             continue
         vals = sorted(per.values())
-        mid = vals[len(vals) // 2] if len(vals) % 2 else 0.5 * (vals[len(vals) // 2 - 1] + vals[len(vals) // 2])
+        mid = (
+            vals[len(vals) // 2] if len(vals) % 2 else 0.5 * (vals[len(vals) // 2 - 1] + vals[len(vals) // 2])
+        )
         for n, v in per.items():
             ratios[n].append(v / mid)
     return {n: sum(r) / len(r) for n, r in ratios.items() if r}

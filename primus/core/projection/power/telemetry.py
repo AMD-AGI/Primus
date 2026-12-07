@@ -263,7 +263,9 @@ class AmdSmiTelemetryReader:
     """Socket power, clock and activities from amdsmi GPU metrics."""
 
     def __init__(self, device_index: int = 0):
-        from primus.core.projection.hardware_calibration.device_info import _import_amdsmi
+        from primus.core.projection.hardware_calibration.device_info import (
+            _import_amdsmi,
+        )
 
         amdsmi = _import_amdsmi()
         if amdsmi is None:
@@ -842,7 +844,10 @@ def fit_power_profile(
         and smp.power_w >= LIMITED_POWER_FRACTION * smp.limit_w
     )
     min_clock_mhz = base.min_clock_mhz
-    if len(limited) >= MIN_CLOCK_SAMPLES and limited[len(limited) // 50] < MIN_CLOCK_MARGIN * base.min_clock_fraction:
+    if (
+        len(limited) >= MIN_CLOCK_SAMPLES
+        and limited[len(limited) // 50] < MIN_CLOCK_MARGIN * base.min_clock_fraction
+    ):
         min_clock_mhz = limited[len(limited) // 50] * peak
         fitted.append("min_clock_mhz")
     else:

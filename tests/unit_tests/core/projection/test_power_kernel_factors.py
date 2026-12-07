@@ -10,7 +10,12 @@ from __future__ import annotations
 
 import pytest
 
-from primus.core.projection.power import ParametricPowerModel, Phase, PowerConfig, resolve_power_profile
+from primus.core.projection.power import (
+    ParametricPowerModel,
+    Phase,
+    PowerConfig,
+    resolve_power_profile,
+)
 from primus.core.projection.power.kernel_factors import (
     KernelFactor,
     apply_kernel_factors,
@@ -38,7 +43,9 @@ def test_a_faster_kernel_shortens_only_its_share():
 
 
 def test_power_factor_is_time_weighted_over_old_and_new_work():
-    out = apply_kernel_factors(_phases(), [KernelFactor("matrix", share=0.5, time_ratio=1.0, power_ratio=0.8)])
+    out = apply_kernel_factors(
+        _phases(), [KernelFactor("matrix", share=0.5, time_ratio=1.0, power_ratio=0.8)]
+    )
     assert out[0].time_ms == pytest.approx(10.0)
     assert out[0].power_factor == pytest.approx(0.9)
 
@@ -69,6 +76,10 @@ def test_capped_runs_charge_a_kernel_for_the_clock_it_lost():
 
 def test_kernel_factors_load_from_the_power_config():
     cfg = PowerConfig.from_dict(
-        {"power": {"kernel_factors": [{"phase": "vector", "share": 0.2, "time_ratio": 0.6, "power_ratio": 0.9}]}}
+        {
+            "power": {
+                "kernel_factors": [{"phase": "vector", "share": 0.2, "time_ratio": 0.6, "power_ratio": 0.9}]
+            }
+        }
     )
     assert cfg.kernel_factors == [KernelFactor("vector", 0.2, 0.6, 0.9)]

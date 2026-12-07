@@ -32,7 +32,10 @@ from primus.core.projection.power.infrastructure import (
     capacity_plan,
     cluster_power,
 )
-from primus.core.projection.power.kernel_factors import KernelFactor, apply_kernel_factors
+from primus.core.projection.power.kernel_factors import (
+    KernelFactor,
+    apply_kernel_factors,
+)
 from primus.core.projection.power.model import PowerSolution
 from primus.core.projection.power.registry import get_power_model
 from primus.core.projection.power.specs import GPUPowerProfile, resolve_power_profile
@@ -309,7 +312,11 @@ def project_power(
         """Step time, average power and feasibility at cap *c*, for the group when one is configured."""
         if fleet.configured:
             grp = fleet.solve(profile, phases, num_gpus, cap_w=c, cap_mode=mode, base_clock_fraction=s0)
-            return {"iteration_ms": grp.iteration_ms, "avg_power_w": grp.avg_power_w, "feasible": grp.feasible}
+            return {
+                "iteration_ms": grp.iteration_ms,
+                "avg_power_w": grp.avg_power_w,
+                "feasible": grp.feasible,
+            }
         sol = model.solve(phases, cap_w=c, cap_mode=mode, base_clock_fraction=s0)
         return {"iteration_ms": sol.iteration_ms, "avg_power_w": sol.avg_power_w, "feasible": sol.feasible}
 
@@ -332,7 +339,9 @@ def project_power(
         cost=CostModel.from_dict(config.cost, pue=infra.pue),
     )
     if fleet.configured:
-        report.group = fleet.solve(profile, phases, num_gpus, cap_w=cap, cap_mode=mode, base_clock_fraction=s0)
+        report.group = fleet.solve(
+            profile, phases, num_gpus, cap_w=cap, cap_mode=mode, base_clock_fraction=s0
+        )
 
     sweep_caps = list(cap_sweep_w or config.cap_sweep_w or [])
     if sweep_caps:
@@ -341,7 +350,11 @@ def project_power(
             sol = solve_at(c)
             t = sol["iteration_ms"]
             tps = tokens_per_iteration * 1000.0 / t / num_gpus if t > 0 and num_gpus else 0.0
-            return {"tokens_per_s_per_gpu": tps, "avg_power_w": sol["avg_power_w"], "feasible": sol["feasible"]}
+            return {
+                "tokens_per_s_per_gpu": tps,
+                "avg_power_w": sol["avg_power_w"],
+                "feasible": sol["feasible"],
+            }
 
         report.cap_sweep = cap_sweep(sweep_caps, at_sweep_cap, report.cost)
 

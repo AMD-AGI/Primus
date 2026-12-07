@@ -55,7 +55,9 @@ def apply_kernel_factors(phases: List[Phase], factors: Iterable[KernelFactor]) -
             continue
         rest = max(0.0, 1.0 - sum(min(max(f.share, 0.0), 1.0) for f in fs))
         time_units = rest + sum(f.share * f.time_ratio for f in fs)
-        power_units = rest * ph.power_factor + sum(f.share * f.time_ratio * f.power_ratio * ph.power_factor for f in fs)
+        power_units = rest * ph.power_factor + sum(
+            f.share * f.time_ratio * f.power_ratio * ph.power_factor for f in fs
+        )
         out.append(
             Phase(
                 name=ph.name,

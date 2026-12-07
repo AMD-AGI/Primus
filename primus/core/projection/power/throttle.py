@@ -324,7 +324,9 @@ class ThrottleWindow:
             return out
 
 
-def make_throttle_readers(device_indices: Sequence[int]) -> Dict[str, Callable[[], Optional[ThrottleCounters]]]:
+def make_throttle_readers(
+    device_indices: Sequence[int],
+) -> Dict[str, Callable[[], Optional[ThrottleCounters]]]:
     """Counter readers for local GPUs: amdsmi where it exports the residencies, else the firmware table."""
     from primus.core.projection.hardware_calibration.device_info import _import_amdsmi
 

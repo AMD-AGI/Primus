@@ -25,6 +25,17 @@ Entry points:
 """
 
 from primus.core.projection.power.cost import CostModel, cap_sweep
+from primus.core.projection.power.fleet import (
+    FleetConfig,
+    GPUUnit,
+    GroupSolution,
+    ThermalPath,
+    clocked_factors,
+    fit_thermal_path,
+    fit_thermal_transient,
+    solve_group,
+    units_from_spread,
+)
 from primus.core.projection.power.footprint import (
     IterationBreakdown,
     OpRecorder,
@@ -51,17 +62,17 @@ from primus.core.projection.power.registry import (
     get_power_model,
     register_power_model,
 )
-from primus.core.projection.power.specs import (
-    GPUPowerProfile,
-    MemoryThrottle,
-    public_archs,
-    resolve_power_profile,
-)
 from primus.core.projection.power.runs import (
     TelemetryRun,
     load_runs,
     memory_speed_from_runs,
     run_samples,
+)
+from primus.core.projection.power.specs import (
+    GPUPowerProfile,
+    MemoryThrottle,
+    public_archs,
+    resolve_power_profile,
 )
 from primus.core.projection.power.telemetry import (
     TelemetrySample,
@@ -70,17 +81,6 @@ from primus.core.projection.power.telemetry import (
     load_telemetry,
     load_telemetry_files,
     make_telemetry_sampler,
-)
-from primus.core.projection.power.fleet import (
-    FleetConfig,
-    GPUUnit,
-    GroupSolution,
-    ThermalPath,
-    clocked_factors,
-    fit_thermal_path,
-    fit_thermal_transient,
-    solve_group,
-    units_from_spread,
 )
 from primus.core.projection.power.throttle import (
     ThrottleCounters,

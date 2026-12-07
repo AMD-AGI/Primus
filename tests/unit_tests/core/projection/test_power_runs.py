@@ -28,7 +28,11 @@ from primus.core.projection.power.cli import (
     run_power_fit,
     run_power_sample,
 )
-from primus.core.projection.power.runs import load_runs, memory_speed_from_runs, run_samples
+from primus.core.projection.power.runs import (
+    load_runs,
+    memory_speed_from_runs,
+    run_samples,
+)
 from primus.core.projection.power.specs import (
     GPUPowerProfile,
     PowerCoefficients,
@@ -510,9 +514,7 @@ def test_power_fit_cli_with_runs(tmp_path, capsys, monkeypatch):
     assert len(doc["runs"]) == len(load_runs(manifests, _base())[0])
     assert all(abs(r["fitted_w"] - r["measured_w"]) < 0.03 * r["measured_w"] for r in doc["runs"])
     fitted = profile_from_mapping("synthetic", load_profile_file(str(out))["synthetic"])
-    assert fitted.clock_knee == pytest.approx(0.4) and fitted.memory.speed_min == pytest.approx(
-        0.7, rel=1e-3
-    )
+    assert fitted.clock_knee == pytest.approx(0.4) and fitted.memory.speed_min == pytest.approx(0.7, rel=1e-3)
     # The fitted profile predicts a capped workload like the truth does.
     gemm = Phase("gemm", 100.0, busy=1.0, matrix=0.9, hbm=0.05, clock_sensitivity=1.0)
     for cap in (800.0, 500.0, 350.0):
