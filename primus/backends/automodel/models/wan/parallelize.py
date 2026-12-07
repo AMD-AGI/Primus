@@ -25,6 +25,11 @@ WHAT (NO diffusers / AutoModel fork):
     the parent then sees AC off; ``full`` and off pass through unchanged. With
     ``tp_size > 1`` this steps aside (see ``sidecar.py``) and upstream runs full
     AC, with a warning.
+  * with ``primus_wan.ac_keep_self_attention`` and full AC, every block is
+    checkpointed here with the policy that keeps the self-attention outputs
+    (``activation_checkpointing.apply_keeping_self_attention``), and the parent
+    again sees AC off. ``primus_wan.ac_keep_ffn_up`` / ``ac_keep_qkv`` also keep
+    those linears' outputs (``models/wan/kept_linear.py``).
   * ``reshard_after_forward`` is supplied to the parent's per-block sharding call
     when the parent does not pass it. Once upstream passes it, this finds nothing
     to fill, logs that, and can be deleted. The root ``fully_shard`` keeps
@@ -41,6 +46,7 @@ import inspect
 import logging
 import sys
 
+from primus.backends.automodel import options
 from primus.backends.automodel.distributed import activation_checkpointing as ac
 from primus.backends.automodel.distributed import sidecar
 
@@ -116,6 +122,7 @@ def _build(base):
             value = ac.normalize(kwargs.get("activation_checkpointing", False))
             helpers = ac.upstream_helpers()
             if helpers.is_selective_activation_checkpointing(value):
+                _warn_ignored_keeps("activation checkpointing is selective")
                 device_mesh = kwargs.get("device_mesh", args[0] if args else None)
                 tp_size = sidecar.tensor_parallel_size(device_mesh, kwargs.get("tp_mesh_name", "tp"))
                 if tp_size > 1:
@@ -132,11 +139,53 @@ def _build(base):
                         log_prefix=_LOG_PREFIX,
                     )
                     value = False
+            elif value and options.flag("primus_wan.ac_keep_self_attention"):
+                device_mesh = kwargs.get("device_mesh", args[0] if args else None)
+                tp_size = sidecar.tensor_parallel_size(device_mesh, kwargs.get("tp_mesh_name", "tp"))
+                if tp_size > 1:
+                    sidecar.warn_tensor_parallel(
+                        _LOG_PREFIX,
+                        tp_size,
+                        f"primus_wan.ac_keep_self_attention is ignored and {base.__name__} runs full activation "
+                        "checkpointing",
+                    )
+                else:
+                    extra_ops = ()
+                    ffn_up = options.flag("primus_wan.ac_keep_ffn_up")
+                    qkv = options.flag("primus_wan.ac_keep_qkv")
+                    if ffn_up or qkv:
+                        from primus.backends.automodel.models.wan import kept_linear
+
+                        kept_linear.install(model, ffn_up=ffn_up, qkv=qkv, log_prefix=_LOG_PREFIX)
+                        extra_ops = kept_linear.KEPT_LINEAR_OPS
+                    ac.apply_keeping_self_attention(
+                        helpers, model, _WAN_BLOCK_ATTRS, log_prefix=_LOG_PREFIX, extra_ops=extra_ops
+                    )
+                    value = False
+            else:
+                _warn_ignored_keeps("activation checkpointing is off" if not value else None)
             kwargs["activation_checkpointing"] = value
             with _forwarding_reshard(base, kwargs.get(_RESHARD_ARG)):
                 return super()._apply(model, *args, **kwargs)
 
     return PrimusWanParallelizer
+
+
+_KEEP_FLAGS = ("primus_wan.ac_keep_self_attention", "primus_wan.ac_keep_ffn_up", "primus_wan.ac_keep_qkv")
+
+
+def _warn_ignored_keeps(reason) -> None:
+    """Warn about the ``primus_wan.ac_keep_*`` settings that this activation-checkpointing mode does not apply.
+
+    ``reason`` names why none applies (AC off or selective); ``None`` means full AC without
+    ``ac_keep_self_attention``, where only the two linear keeps are ignored.
+    """
+    names = _KEEP_FLAGS if reason else _KEEP_FLAGS[1:]
+    ignored = [name for name in names if options.flag(name)]
+    if not ignored:
+        return
+    why = reason or "they need full activation checkpointing with primus_wan.ac_keep_self_attention"
+    logger.warning("%s %s ignored: %s.", _LOG_PREFIX, ", ".join(ignored), why)
 
 
 def install() -> bool:
