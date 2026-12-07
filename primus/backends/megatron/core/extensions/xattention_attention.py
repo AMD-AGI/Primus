@@ -307,6 +307,20 @@ def _quantize_fp8(x: torch.Tensor, scale: Optional[torch.Tensor] = None):
     return quantize_fp8(x, torch.float8_e4m3fn, ScalingGranularity.TENSORWISE, scale=scale)
 
 
+def check_fp8_quantizer() -> None:
+    """Refuse a Primus-Turbo whose ``quantize_fp8`` has no ``scale``, when the model is built."""
+    import inspect
+
+    from primus_turbo.pytorch.ops.quantization import quantize_fp8
+
+    if "scale" not in inspect.signature(quantize_fp8).parameters:
+        raise ImportError(
+            "xattention_precision: fp8 needs a Primus-Turbo whose quantize_fp8() takes `scale` "
+            "(commit 0ea9ac64f, 2026-11-21, or later); the installed one does not. Rebuild it, "
+            "e.g. with REBUILD_PRIMUS_TURBO=1 and PRIMUS_TURBO_REF"
+        )
+
+
 class XAttentionOp:
     """One attention layer on xAttention. Call it with q/k/v in ``layout``; returns the output in the same layout."""
 
@@ -321,6 +335,8 @@ class XAttentionOp:
         if layout not in LAYOUTS:
             raise ValueError(f"xattention layout must be one of {LAYOUTS}, got {layout!r}")
         check_precision(precision)
+        if precision == "fp8":
+            check_fp8_quantizer()
         if ds_guard not in DS_GUARDS:
             raise ValueError(f"xattention fp8 ds guard must be one of {DS_GUARDS}, got {ds_guard!r}")
         if not ds_headroom >= 1.0:

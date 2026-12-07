@@ -10,6 +10,9 @@ Without an xAttention build: what the op accepts on each GPU architecture, and i
 With one (``XATTENTION_ROOT``) and a GPU: output and gradients against a float32 reference.
 """
 
+import sys
+import types
+
 import pytest
 import torch
 
@@ -72,6 +75,23 @@ def test_head_dims_by_architecture(on_arch, arch, dims, precision, error):
     else:
         with pytest.raises(NotImplementedError, match=error):
             xatt.check_head_dims(*dims, precision)
+
+
+def test_fp8_needs_a_quantizer_that_takes_a_scale(monkeypatch):
+    def install(quantize_fp8):
+        names = ("primus_turbo", "primus_turbo.pytorch", "primus_turbo.pytorch.ops")
+        for name in names:
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        quantization = types.ModuleType(names[-1] + ".quantization")
+        quantization.quantize_fp8 = quantize_fp8
+        monkeypatch.setitem(sys.modules, quantization.__name__, quantization)
+
+    install(lambda x, dtype, granularity, block_size=None, axis=None, scale=None: None)
+    xatt.check_fp8_quantizer()
+
+    install(lambda x, dtype, granularity, block_size=None, axis=None: None)  # before Primus-Turbo 0ea9ac64f
+    with pytest.raises(ImportError, match="quantize_fp8\\(\\) takes `scale`"):
+        xatt.check_fp8_quantizer()
 
 
 @pytest.mark.parametrize("sbhd", [True, False])
