@@ -194,7 +194,11 @@ class Watch:
             log(f"⏳ {clock()} Workload {self.workload} {state}")
             self.last = state
         if status.get("phase") in ("Failed", "Stopped"):
-            fail(f"Workload {self.workload} {status['phase']}")
+            # SaFE leaves `message` empty here; the newest condition says why (stopped by whom or for what).
+            latest = max(status.get("conditions") or [{}], key=lambda c: c.get("lastTransitionTime", ""))
+            fail(
+                f"Workload {self.workload} {status['phase']}: {status.get('message') or latest.get('message')}"
+            )
         return status
 
 
@@ -370,18 +374,24 @@ def run_step(workload, pod, script):
         fail(f"Cannot start the step on workload {workload}: SSH failed")
 
     # Read the step's log and status in short calls, so a dropped connection does not end the step.
-    watch, offset, failures = Watch(workload), 0, 0
+    watch, offset, failures, polls = Watch(workload), 0, 0, 0
     while True:
         time.sleep(10)
+        polls += 1
         result = pod.try_run(POLL.format(start=offset + 1, n=n))
-        if result is None:
-            failures += 1
-            if failures >= 30:
-                fail(f"Lost the SSH connection to workload {workload}: {pod.error}")
-            # A failed node takes the pod and the step with it, and the workload starts again on a new pod.
+        # The gateway answers for a pod it cannot reach with "failed to get pod, ..." as the command's output.
+        lost = result is None or any(s.lstrip().startswith(b"failed to get pod") for s in result[1:])
+        if lost or polls % 30 == 0:
+            # A failed node takes the pod and the step with it, and the workload starts again on a new pod;
+            # SaFE also stops workloads that leave their GPUs idle, which check() fails the step for.
             status = watch.check()
             if status and f"{pod.user}@" not in ((status.get("pods") or [{}])[0].get("sshCommand") or ""):
                 fail(f"The GPU pod of workload {workload} was replaced, and the job's state on it is gone")
+        if lost:
+            failures += 1
+            if failures >= 30:
+                why = pod.error if result is None else (result[1] + result[2]).decode(errors="replace")[-300:]
+                fail(f"Lost the SSH connection to workload {workload}: {why}")
             continue
         failures = 0
         _, out, err = result
