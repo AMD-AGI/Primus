@@ -197,9 +197,14 @@ export GPU_ARCHS=gfx950
 
 Same geometry as Example 1, plus TE full-scope CUDA graph capture
 (`--external_cuda_graph True` maps to `cuda_graph_impl="transformer_engine"`; scope `full` is
-normalized to `[]` by Megatron, i.e. capture the whole layer). MegaMoE is fully sync-free — no
-device-to-host sync or CPU-side wait in the expert path — so it captures cleanly and is
-`torch.compile`-friendly.
+normalized to `[]` by Megatron, i.e. capture the whole layer).
+
+> **Not supported with current Primus-Turbo.** Newer Primus-Turbo builds (0.6.1.dev27, shipped in
+> the 2026-12 Primus images) read the dispatched row count back to the host in the MegaMoE dispatch
+> prologue (`.item()`; the source notes that this "keeps the op out of CUDA graphs"). With them,
+> this example fails at capture with `hipErrorStreamCaptureUnsupported` ("operation not permitted
+> when stream is capturing"), and so do `cuda_graph_impl` `local` and `full_iteration`. See
+> [CUDA graphs](./cuda-graphs.md#4-moe-models).
 
 ```bash
 #!/bin/bash
