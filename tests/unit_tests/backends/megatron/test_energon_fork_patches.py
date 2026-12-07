@@ -17,10 +17,12 @@ rewritten code therefore fails here rather than in a training run.
 import contextlib
 import io
 import multiprocessing
+import os
 import pickle
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 
 import pytest
@@ -153,6 +155,30 @@ def _texts(loader, n_batches):
     return out
 
 
+def _fork_reference(job, *args):
+    """Run one fork-reference read in a fresh interpreter and return its result.
+
+    Energon hardcodes the fork start method. Forking DataLoader workers from the
+    pytest process, which by then has a GPU runtime and many threads, inherits
+    locks held by those threads and the workers block forever. A new process is
+    single-threaded, as it is when this file runs alone. The timeout turns a
+    future hang into a failure.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "result.pkl")
+        subprocess.run(
+            [sys.executable, os.path.abspath(__file__), job, out, *map(str, args)],
+            check=True,
+            timeout=_FORK_REFERENCE_TIMEOUT_S,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
+        )
+        with open(out, "rb") as f:
+            return pickle.load(f)
+
+
+_FORK_REFERENCE_TIMEOUT_S = 300
+
+
 # Captured before any test patches it, for the fork reference run.
 from torch.utils.data import DataLoader  # noqa: E402
 
@@ -260,11 +286,8 @@ def test_forkserver_reads_what_fork_reads(patched, dataset_dir, yaml_name, savab
     make_loader = get_savable_loader if savable else get_loader
     n_batches = NUM_SAMPLES // BATCH_SIZE
 
-    # Reference: Energon's own (hardcoded) fork path.
-    dataset, worker_config = _dataset(dataset_dir, yaml_name)
-    loader = make_loader(dataset)
-    assert loader.multiprocessing_context.get_start_method() == "fork"
-    expected = _texts(loader, n_batches)
+    # Reference: Energon's own (hardcoded) fork path, in a fresh process.
+    expected = _fork_reference("texts", dataset_dir, yaml_name, int(savable))
     assert sorted(expected) == sorted(f"sample {i}" for i in range(NUM_SAMPLES))
 
     # As EnergonDatasetProvider does: the savable loader builds its own
@@ -366,8 +389,8 @@ def test_flux_preencoded_batches_are_the_same_under_forkserver(patched, flux_dat
     import torch
 
     n_batches = NUM_SAMPLES // BATCH_SIZE
-    method, expected = _flux_batches(flux_dataset_dir, n_batches)
-    assert method == "fork"  # Energon's hardcoded context
+    method, expected = _fork_reference("flux", flux_dataset_dir)  # Energon's hardcoded context
+    assert method == "fork"
     assert set(expected[0]) == set(_FLUX_KEYS)
 
     with _forkserver_dataloaders():
@@ -378,3 +401,23 @@ def test_flux_preencoded_batches_are_the_same_under_forkserver(patched, flux_dat
         assert b_got.keys() == b_exp.keys()
         for key in b_exp:
             assert torch.equal(b_got[key], b_exp[key]), key
+
+
+def _fork_reference_main(job, out, dataset_dir, *rest):
+    """Entry point of _fork_reference: energon's own fork path, patch applied as in the tests."""
+    energon_fork_patches.install_picklable_energon()
+    if job == "texts":
+        yaml_name, savable = rest
+        make_loader = get_savable_loader if int(savable) else get_loader
+        dataset, _ = _dataset(dataset_dir, yaml_name)
+        loader = make_loader(dataset)
+        assert loader.multiprocessing_context.get_start_method() == "fork"
+        result = _texts(loader, NUM_SAMPLES // BATCH_SIZE)
+    else:
+        result = _flux_batches(dataset_dir, NUM_SAMPLES // BATCH_SIZE)
+    with open(out, "wb") as f:
+        pickle.dump(result, f)
+
+
+if __name__ == "__main__":
+    _fork_reference_main(*sys.argv[1:])
