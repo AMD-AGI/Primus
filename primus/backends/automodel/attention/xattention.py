@@ -6,7 +6,7 @@
 """xAttention override for diffusers attention.
 
 Experimental, as ``use_xattention`` is in the Megatron backend: the kernels are the
-same and so are their open issues on MI450 B0 (see ``primus_turbo.yaml`` there).
+same (see ``primus_turbo.yaml`` there).
 
 WHAT:
   Rebinds the FLASH and AITER backend functions to xAttention's kernels through

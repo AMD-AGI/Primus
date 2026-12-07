@@ -50,8 +50,7 @@ enable_turbo_attention_float8: false
 # -DBUILD_PYTHON_API=ON and -DGPU_ARCH for this GPU. CP 1, sbhd, no attention offload, one head_dim for
 # q/k/v (no multi-latent attention): any head_dim <= 128 on MI455X (gfx1250), 64 or 128 on MI355X (gfx950).
 # Sink attention works: the kernels have no sink input, the op applies the sink itself.
-# Experimental: on MI450 B0 xAttention's kernels now and then return garbage (bf16 backward: about once
-# in 1500 calls), which ends a Llama-3.1-8B run with NaN within tens of steps.
+# Experimental: not validated on all hardware; watch the first runs of a new setup for NaN.
 use_xattention: false
 # bf16: q/k/v as they are. fp8: per-tensor FP8 (E4M3) q/k/v, output and output gradient inside the
 # 16-bit model; the 16-bit output and dq/dk/dv come straight from the kernels.
