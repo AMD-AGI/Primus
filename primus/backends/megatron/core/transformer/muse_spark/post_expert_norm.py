@@ -170,6 +170,22 @@ if triton is not None:
         if HAS_DW:
             tl.store(DWP + pid.to(tl.int64) * H + cols, acc, mask=cmask)
 
+    @triton.jit
+    def _dw_accum_kernel(DWP, MAIN, n_prog, H, W_TY: tl.constexpr, BLOCK: tl.constexpr):
+        # main_grad += round(sum of the backward programs' dw partials), the partials added in
+        # program order; round: to the weight's dtype, as the param.grad Megatron would add
+        cols = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = cols < H
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        part = DWP + cols
+        for _ in range(0, n_prog):
+            acc += tl.load(part, mask=m, other=0.0)
+            part += H
+        main = tl.load(MAIN + cols, mask=m, other=0.0).to(tl.float32)
+        tl.store(MAIN + cols, (main + acc.to(W_TY).to(tl.float32)).to(MAIN.dtype.element_ty), mask=m)
+
+    _TL_DTYPE = {torch.float32: tl.float32, torch.bfloat16: tl.bfloat16, torch.float16: tl.float16}
+
 
 # Launch tuning (rows of width BLOCK_H):
 _MAX_BWD_ROWS = 4  # most rows one backward program loads per tile
@@ -178,6 +194,7 @@ _MAX_WARPS = 16  # num_warps cap (the hardware limit is 16 wavefronts per block)
 _COLS_PER_WARP = 256  # num_warps = BLOCK_H // this (256 columns per warp / wavefront)
 _BWD_PROGRAMS_PER_SM = 4  # backward grid: this many programs per SM / CU (dw partial sums)
 _FALLBACK_SMS = 4  # SM count when the device has none (the Triton interpreter on CPU)
+_ACCUM_BLOCK = 1024  # columns per program of the dw -> main_grad kernel
 
 
 def _launch_cfg(h):
@@ -197,7 +214,9 @@ def _bwd_programs(t, device):
 
 class _PostExpertNormProbs(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, y, weight, probs, eps):
+    def forward(ctx, y, weight, probs, eps, accum_main_grad=False):
+        # the parameter itself (weight.contiguous() below may be a copy): its main_grad
+        ctx.weight_param = weight if accum_main_grad else None
         y = y.contiguous()
         t, h = y.shape
         has_p = probs is not None
@@ -282,18 +301,37 @@ class _PostExpertNormProbs(torch.autograd.Function):
                 GATHER=gather,
                 num_warps=warps,
             )
-        dw = dwp.sum(0).to(weight.dtype) if has_dw else None
-        return dy, dw, dp.view(ctx.probs_shape) if has_p else None, None
+        main = None
+        if has_dw and ctx.weight_param is not None:
+            # imported here: the module also loads standalone (its unit tests, the Triton interpreter)
+            from primus.backends.megatron.core.transformer.muse_spark.norm_wgrad_accum import (
+                accum_target,
+                hand_over,
+            )
+
+            main = accum_target(ctx.weight_param)
+        if main is not None:
+            if t:
+                _dw_accum_kernel[(triton.cdiv(h, _ACCUM_BLOCK),)](
+                    dwp, main, n_prog, h, W_TY=_TL_DTYPE[weight.dtype], BLOCK=_ACCUM_BLOCK
+                )
+            dw = hand_over(ctx.weight_param)
+        else:
+            dw = dwp.sum(0).to(weight.dtype) if has_dw else None
+        return dy, dw, dp.view(ctx.probs_shape) if has_p else None, None, None
 
 
-def post_expert_norm_probs(y, weight, probs, eps):
+def post_expert_norm_probs(y, weight, probs, eps, accum_main_grad=False):
     """``round(round(InputScaledRMSNorm(y)) * probs)`` per row: the fused kernel on GPU,
     the eager formula elsewhere (CPU, no Triton, width above ``MAX_FUSED_HIDDEN``).
 
     ``y``: ``[T, H]`` expert outputs; ``weight``: ``[H]``; ``probs``: ``[T]`` (or ``[T, 1]``) routing probs,
     or None for unit probs (the norm alone, ``round(InputScaledRMSNorm(y))``: the kernel
     neither loads probs nor computes their gradient).
+
+    ``accum_main_grad`` (``muse_spark_norm_wgrad_accum``): on the fused path, the backward adds the
+    weight gradient into ``weight.main_grad`` when it has one (``norm_wgrad_accum.py``).
     """
     if not fused_rms_norm_available(y):
         return post_expert_norm_probs_reference(y, weight, probs, eps)
-    return _PostExpertNormProbs.apply(y, weight, probs, eps)
+    return _PostExpertNormProbs.apply(y, weight, probs, eps, bool(accum_main_grad))

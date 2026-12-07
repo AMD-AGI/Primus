@@ -225,7 +225,14 @@ class _PostExpertNormMixin:
                 # for the weight's all-gather (as PrimusGroupedMLP does for fc1 / fc2).
                 output = _run_forward_pre_hooks(norm, output)
                 # one Triton kernel per pass, same roundings as below (eager on CPU)
-                output = post_expert_norm_probs(output, norm.weight, permuted_probs, norm.eps)
+                accum = config_flag(self.config, "muse_spark_norm_wgrad_accum", False)
+                output = post_expert_norm_probs(
+                    output,
+                    norm.weight,
+                    permuted_probs,
+                    norm.eps,
+                    **({"accum_main_grad": True} if accum else {}),
+                )
                 return output, output_bias
             output = norm(output)
         # HF rounding order (MuseSparkTextExperts): the norm output is rounded to the model
