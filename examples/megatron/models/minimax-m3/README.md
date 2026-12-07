@@ -1003,7 +1003,7 @@ the MSA paths `msa_dkdv_direct_lse`, `msa_dkdv_k_in_regs` and `msa_index_tile_ma
 tas-20261201 (Primus-Turbo 0.7.1) with `PRIMUS_SKIP_PIP=1`, inside a container, the launcher's
 defaults (MegaMoE, the fusion and `moe_router_triton_gemm` on both trees), one run at a time on the
 four otherwise idle GPUs, the trees alternating. "Before" is 46c6f66ab, the tree before these changes;
-"this" is a82f555f0. ms/iter is the mean of iterations 3–10. Every run finished its 10 iterations with
+"this" is that tree with them. ms/iter is the mean of iterations 3–10. Every run finished its 10 iterations with
 0 NaN.
 
 | Model | MBS | Tree | ms/iter | Tokens/s/GPU | TFLOP/s/GPU | Memory/GPU | lm loss, iteration 10 |
