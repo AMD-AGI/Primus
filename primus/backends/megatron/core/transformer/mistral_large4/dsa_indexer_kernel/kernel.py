@@ -44,6 +44,7 @@ SCORE_KEYS, SCORE_QUERIES, SCORE_THREADS = (
     256,
 )  # the score kernel: keys and queries per workgroup, threads
 SELECT_THREADS = 64  # the select kernel: one wave per row
+ALIGN = 16  # the score kernel reads q, k and w with 16-byte loads (buffer_load_dwordx4)
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SCORE_OBJECT, _SCORE_KERNEL = "k1v0.co", b"k1v0_score"
@@ -215,10 +216,11 @@ def build(s, b, device):
             or w.dtype != torch.float32
             or w.device != dev
             or not w.is_contiguous()
+            or any(t.data_ptr() % ALIGN for t in (q, k, w))
         ):
             raise ValueError(
                 "dsa_indexer_kernel: q, k, w must be contiguous [s,1,32,128] bf16, [s,1,128] bf16, [s,1,32] f32 "
-                "on the device"
+                "on the device, at %d-byte aligned addresses" % ALIGN
             )
 
     def launch_score(q, k, w):

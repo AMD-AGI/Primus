@@ -313,11 +313,33 @@ def test_the_attentions_indexer_path_runs_the_kernels_without_building_the_mask(
     layer = attention.MistralLarge4Attention.__new__(attention.MistralLarge4Attention)
     torch.nn.Module.__init__(layer)
     layer.indexer, layer.has_indexer, layer.layer_idx, layer._indexer_checked = ix, True, 0, True
+    layer.config = ix.config  # the switches _keep and _build_keep read
     layer._sp_gather = lambda h: h
     ctx = {"positions": torch.arange(s), "freqs": None, "topk": {}, "keep": {}}
     keep = layer._keep(torch.randn(s, 1, ix.config.hidden_size), ctx)
     assert seen == [(s, 1, ix.n_heads, ix.head_dim)]  # the kernels ran, once
     assert "causal_add" not in ctx and tuple(keep.shape) == (1, s, s)  # no additive mask was built
+
+
+def test_a_misaligned_view_reaches_the_kernels_as_an_aligned_copy(monkeypatch):
+    """The score kernel reads q, k and w with 16-byte loads: a contiguous view at an offset into a larger buffer
+    (which ``.contiguous()`` returns as it is) is copied before the call."""
+    monkeypatch.setattr(dsa, "in_regime", lambda *a: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    seen = []
+
+    def f(q, k, w):
+        seen.append([t.data_ptr() % dsa._kernel.ALIGN for t in (q, k, w)])
+        return torch.zeros(1, q.size(0), TOPK, dtype=torch.int32)
+
+    monkeypatch.setattr(dsa, "_arm", lambda s, d: f)
+    q, k, w = _inputs(2304, "cpu")
+    big = torch.empty(q.numel() + 1, dtype=q.dtype)
+    view = big[1:].view(q.shape)  # one bf16 element in: contiguous, 2 bytes off
+    view.copy_(q)
+    assert view.is_contiguous() and view.data_ptr() % dsa._kernel.ALIGN
+    assert dsa.dsa_indexer_topk(view, k, w, TOPK) is not None
+    assert seen == [[0, 0, 0]]
 
 
 def test_the_kernels_run_only_on_the_plain_causal_mask(monkeypatch):

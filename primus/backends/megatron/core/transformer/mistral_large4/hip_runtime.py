@@ -29,6 +29,7 @@ HSA runtime, so each accepts the other's streams and knows the other's memory. T
 """
 
 import ctypes
+import mmap
 import os
 import struct
 
@@ -138,16 +139,22 @@ def _load_bias(library):
     return lm.contents.l_addr
 
 
-def _got_imports(path, prefix):
-    """``[(symbol, GOT offset)]``: the binding's imports whose name starts with ``prefix``, as its ELF relocation
-    tables list them (x86-64 only). Empty for another architecture, or a file it cannot read or parse (truncated,
-    no section headers, an index out of range): never raises."""
+def _elf(path, prefix):
+    """``([(symbol, GOT offset)], [(start, end)])``: the file's imports whose name starts with ``prefix``, as its ELF
+    relocation tables list them, and its writable ``PT_LOAD`` segments (where its GOT lives). x86-64 only. The file is
+    mapped read-only, not read into memory: only the headers and the dynamic tables are touched. ``([], [])`` for
+    another architecture, or a file it cannot read or parse (truncated, no section headers, an index out of range):
+    never raises."""
     try:
-        with open(path, "rb") as fh:
-            data = fh.read()
-        return _parse_got_imports(data, prefix)
-    except (OSError, struct.error, IndexError, ValueError, UnicodeError):
-        return []
+        with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _parse_got_imports(data, prefix), _parse_writable(data)
+    except (OSError, struct.error, IndexError, ValueError, OverflowError, UnicodeError):
+        return [], []
+
+
+def _got_imports(path, prefix):
+    """The first part of ``_elf``: ``[(symbol, GOT offset)]``."""
+    return _elf(path, prefix)[0]
 
 
 def _parse_got_imports(data, prefix):
@@ -168,43 +175,63 @@ def _parse_got_imports(data, prefix):
                 continue
             name_at = struct.unpack_from("<I", data, symtab[4] + (r_info >> 32) * symtab[9])[0]
             start = strtab[4] + name_at
-            name = data[start : data.index(b"\0", start)].decode("ascii", "replace")
+            end = data.find(b"\0", start)
+            if end < 0:
+                raise ValueError("an unterminated symbol name")
+            name = data[start:end].decode("ascii", "replace")
             if name.startswith(prefix):
                 found.append((name, r_offset))
     return found
 
 
-def _writable_ranges(path):
-    """``[(start, end)]`` of the writable ``PT_LOAD`` segments of an ELF64 file (where its GOT lives); empty when it
-    cannot be read."""
+def _parse_writable(data):
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    out = []
+    for i in range(phnum):
+        p_type, p_flags, _, p_vaddr, _, _, p_memsz, _ = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + i * phentsize
+        )
+        if p_type == 1 and p_flags & 2:  # PT_LOAD, PF_W
+            out.append((p_vaddr, p_vaddr + p_memsz))
+    return out
+
+
+def _is_mapped_file(path):
+    """Whether the file at ``path`` is the one mapped in this process under that name: it has a ``/proc/self/maps``
+    entry and the entry is not marked `` (deleted)``. A file replaced on disk since it was loaded (a rename over it,
+    as installers do) leaves the mapped one unlinked, marked so; its tables on disk would describe another build.
+    (Device and inode numbers are not compared: on overlay filesystems ``/proc/self/maps`` shows the underlying
+    layer's, which ``stat`` does not.)"""
+    found = False
     try:
-        with open(path, "rb") as fh:
-            data = fh.read()
-        phoff = struct.unpack_from("<Q", data, 32)[0]
-        phentsize, phnum = struct.unpack_from("<HH", data, 54)
-        out = []
-        for i in range(phnum):
-            p_type, p_flags, _, p_vaddr, _, _, p_memsz, _ = struct.unpack_from(
-                "<IIQQQQQQ", data, phoff + i * phentsize
-            )
-            if p_type == 1 and p_flags & 2:  # PT_LOAD, PF_W
-                out.append((p_vaddr, p_vaddr + p_memsz))
-        return out
-    except (OSError, struct.error, IndexError, ValueError):
-        return []
+        with open("/proc/self/maps") as fh:
+            for line in fh:
+                parts = line.split(None, 5)
+                if len(parts) == 6:
+                    name = parts[5].strip()
+                    if name == path + " (deleted)":
+                        return False
+                    found = found or name == path
+    except OSError:
+        return False
+    return found
 
 
 def bound_objects(binding):
     """``[(file, base)]``: the mapped runtime objects that the mapped ``binding``'s bound ``hip*`` imports point into,
     one per load base: the runtime the dynamic linker bound it to. Empty when none can be read (no such imports,
-    another architecture, a file it cannot parse, or none bound yet: an unbound lazy import still points into the
-    binding's own PLT). Only GOT slots inside the binding's writable segments are read."""
+    another architecture, a file it cannot parse, a file replaced on disk since it was loaded, or none bound yet: an
+    unbound lazy import still points into the binding's own PLT). Only GOT slots inside the binding's writable segments
+    are read."""
+    if not _is_mapped_file(binding):
+        return []
     bias = _load_bias(binding)
     if bias is None:
         return []
-    writable = _writable_ranges(binding)
+    imports, writable = _elf(binding, "hip")
     found = []
-    for _, offset in _got_imports(binding, "hip"):
+    for _, offset in imports:
         if not any(lo <= offset and offset + 8 <= hi for lo, hi in writable):
             continue
         target = ctypes.c_void_p.from_address(bias + offset).value
@@ -225,10 +252,12 @@ def _resolve(who):
     runtimes = mapped(RUNTIME)
     bindings = [path for name in BINDINGS for path in mapped(name)]
     bound = []
-    for binding in bindings:
+    for binding in bindings:  # libc10_hip.so first: the first binding that names its runtime answers
         for f, base in bound_objects(binding):
             if base not in [b for _, b in bound]:
                 bound.append((f, base))
+        if bound:
+            break
     if len(bound) > 1:
         raise RuntimeChoiceError(
             "%s: torch's HIP bindings %s are bound to %d runtime objects %s: cannot tell which one torch calls"

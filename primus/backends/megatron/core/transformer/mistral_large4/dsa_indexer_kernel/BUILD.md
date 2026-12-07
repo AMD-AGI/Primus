@@ -15,18 +15,20 @@ on the current stream with nothing allocated between them.
 Rebuild (ROCm's LLVM; nothing here runs on a GPU):
 
 ```bash
+set -e
 cd primus/backends/megatron/core/transformer/mistral_large4/dsa_indexer_kernel
 LLVM=${ROCM_PATH:-/opt/rocm}/llvm/bin
+sha256sum -c SHA256SUMS                 # the shipped files are the ones recorded
 for k in k1v0 k1c2_select; do
-  python3 gen_$k.py | cmp - $k.s && echo "$k.s: emitted by its generator"
+  python3 gen_$k.py | cmp - $k.s        # the source is what its generator emits
   $LLVM/clang -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx950 -c $k.s -o /tmp/$k.o
   $LLVM/ld.lld -shared /tmp/$k.o -o /tmp/$k.co
 done
-sha256sum -c SHA256SUMS
 ```
 
-The shipped objects were assembled with AMD's LLVM 24 (`AMD LLD 24.0.0`). Built with another LLVM version, every
-section comes out equal except `.comment`, which names the toolchain; ROCm 10.0's LLVM was checked on MI355X.
+The rebuilt `/tmp/$k.co` are not byte-equal to the shipped ones: every section is, except `.comment`, which names
+the toolchain (the shipped objects were assembled with AMD's LLVM 24, `AMD LLD 24.0.0`), and the ELF header's flags
+(the target ID) are equal. The test below compares them that way; the training image's ROCm LLVM was checked.
 `tests/unit_tests/backends/megatron/mistral_large4/test_mistral_large4_dsa_indexer_kernel.py` runs this rebuild
 where the LLVM is present and compares the sections.
 

@@ -2462,7 +2462,7 @@ def test_full_recompute_backward_order_restores_shared_topk(monkeypatch):
         att.consumes_kv = att.stores_kv = False
         att.kv_source_idx = idx
         att.has_indexer = src == idx
-        att.indexer = (lambda *a, _i=idx: topks[_i]) if src == idx else None
+        att.indexer = (lambda *a, _i=idx, **kw: topks[_i]) if src == idx else None
         return att
 
     atts = [attention(0, 0), attention(1, 0), attention(2, 2)]  # full, shared, full

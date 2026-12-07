@@ -121,6 +121,13 @@ def _note_outside(q, k, weights, index_topk):
     )
 
 
+def _ready(t):
+    """``t`` as the kernels read it: contiguous and at a 16-byte aligned address. A contiguous view at an offset into
+    a larger buffer (``.contiguous()`` returns it as it is) is copied into storage of its own."""
+    t = t.contiguous()
+    return t if t.data_ptr() % _kernel.ALIGN == 0 else t.clone()
+
+
 def _pad(topk):
     """-1 in the slots past each row's causal keys, as ``fused_qk_topk_naive`` gives them: a row with fewer than
     ``index_topk`` earlier keys fills its other slots with keys past the query in the kernels' output."""
@@ -168,7 +175,7 @@ def dsa_indexer_topk(
         return None
     try:
         with torch.no_grad():
-            return _pad(f(q.contiguous(), k.contiguous(), weights.contiguous()).long())
+            return _pad(f(_ready(q), _ready(k), _ready(weights)).long())
     except torch.cuda.OutOfMemoryError:
         return None  # a per-call allocation (the output, a copy): this call only
     except ValueError as e:  # the wrapper's check of this call's inputs: this call only

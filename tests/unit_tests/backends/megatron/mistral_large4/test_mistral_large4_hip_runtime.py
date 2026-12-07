@@ -79,6 +79,11 @@ extern int hipGetDevice(int *device);
 int c10_get_device(void) { int d = -1; return hipGetDevice(&d); }
 """
 
+# a second runtime file that defines only hipModuleLoadData (soname libamdhip64.so.9)
+_PARTIAL_RUNTIME = r"""
+int hipModuleLoadData(void **module, const void *image) { (void)module; (void)image; return 0; }
+"""
+
 _FOREIGN_BINDING = r"""
 int hipModuleLoadData(void **module, const void *image) { (void)module; (void)image; return 0; }
 """
@@ -108,7 +113,7 @@ def layout(tmp_path):
     (its hipModuleLoadData is its own); bare/: a runtime whose soname is the bare name, and bare/libc10_hip.so
     linked against it (its imports bound to whichever runtime the global scope offers first);
     broken/libc10_hip.so: a binding cut short (its section headers past the end of the file)."""
-    dirs = {n: tmp_path / n for n in ("core", "devel", "lazy", "foreign", "bare", "broken")}
+    dirs = {n: tmp_path / n for n in ("core", "devel", "lazy", "foreign", "bare", "broken", "partial")}
     for d in dirs.values():
         d.mkdir()
     core = dirs["core"]
@@ -127,6 +132,7 @@ def layout(tmp_path):
         "-Wl,-rpath," + str(bare),
         "-Wl,-soname,libc10_hip.so",
     )
+    _cc(_PARTIAL_RUNTIME, dirs["partial"] / "libamdhip64.so.9", "-Wl,-soname,libamdhip64.so.9")
     data = (core / "libc10_hip.so").read_bytes()
     (dirs["broken"] / "libc10_hip.so").write_bytes(data[: len(data) // 2])
     return tmp_path
@@ -139,10 +145,12 @@ spec = importlib.util.spec_from_file_location("hip_runtime", sys.argv[3])
 hr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hr)
 core = os.path.join(root, "core", "libamdhip64.so.7")
+if case == "two_bound":  # first in the global scope: the binding's hipModuleLoadData binds here, hipGetDevice to core
+    ctypes.CDLL(os.path.join(root, "partial", "libamdhip64.so.9"), mode=ctypes.RTLD_GLOBAL)
 if case != "foreign":
     ctypes.CDLL(core, mode=ctypes.RTLD_GLOBAL)  # torch's preload (rocm_sdk), by path
 binding = {"binding": "core", "binding_one": "core", "lazy": "lazy", "lazy_called": "lazy", "foreign": "foreign",
-           "interposed": "bare", "replaced": "core"}.get(case)
+           "interposed": "bare", "replaced": "core", "two_bound": "core", "binding_replaced": "core"}.get(case)
 if binding:
     path = os.path.join(root, binding, "libc10_hip.so")
     if case.startswith("lazy"):  # ctypes always binds at load (RTLD_NOW): load it lazily through libc's dlopen
@@ -152,8 +160,13 @@ if binding:
     b = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
 if case in ("binding", "lazy_called", "interposed", "replaced"):
     b.c10_get_device()  # torch's first device call through the binding: binds that import
-if case in ("binding", "no_binding", "lazy", "lazy_called", "replaced"):
+if case in ("binding", "no_binding", "lazy", "lazy_called", "replaced", "binding_replaced"):
     ctypes.CDLL("libamdhip64.so")  # hip-python's first call: the bare name, found through LD_LIBRARY_PATH
+if case == "binding_replaced":  # torch's binding replaced on disk: its tables there describe another build
+    import shutil
+    b_path = os.path.join(root, "core", "libc10_hip.so")
+    shutil.copyfile(b_path, b_path + ".new")
+    os.replace(b_path + ".new", b_path)
 if case == "replaced":  # torch's runtime replaced on disk after it was loaded (an in-place upgrade): a new inode
     import shutil
     shutil.copyfile(os.path.join(root, "devel", "libamdhip64.so"), core + ".new")
@@ -224,6 +237,22 @@ def test_a_runtime_replaced_on_disk_after_loading_is_not_mapped_again(layout):
     assert "error" not in r, r
     assert sorted(r["copies_after"]) == sorted(r["copies"]) and len(r["copies"]) == 2, r  # no third copy
     assert r["runtime_file"] == core and r["calls"][core] == 1, r  # the call went to the loaded object
+
+
+@needs_cc
+def test_a_binding_bound_to_two_runtime_objects_is_refused(layout):
+    r = _cpu(layout, "two_bound")
+    assert len(r["bound"]) == 2, r  # hipModuleLoadData in one runtime file, hipGetDevice in the other
+    assert "bound to 2 runtime objects" in r.get("error", ""), r
+
+
+@needs_cc
+def test_a_binding_replaced_on_disk_names_no_runtime(layout):
+    """Its file on disk is another build than the mapped one, so its tables are not read: with two copies mapped
+    nothing tells them apart, and the load is refused."""
+    r = _cpu(layout, "binding_replaced")
+    assert r["bound"] == [] and len(r["copies"]) == 2, r
+    assert "names none of them" in r.get("error", ""), r
 
 
 @needs_cc
