@@ -25,8 +25,9 @@ result directory when there is one) with these sheets:
                sequence length, MBS, GBS, nodes, GPUs, image), with the
                averages over its successful runs of TFLOP/s per GPU and
                throughput (tokens, samples or frames per second, or DLRM
-               recommendations). With --baseline, the baseline's numbers and
-               the change.
+               recommendations), or of the time to train of MLPerf Training
+               benchmarks (mlperf). With --baseline, the baseline's numbers
+               and the change.
 * Runs         every run, as an Excel table: the source for PivotTables.
 * Chart        TFLOP/s per GPU for each config.
 
@@ -371,6 +372,13 @@ RUN_FIELDS = (
     "failed_at",
     "failing_rank",
     "failing_host",
+    "time_to_train_min",
+    "mlperf_status",
+    "mlperf_samples",
+    "mlperf_evals",
+    "mlperf_last_eval",
+    "mlperf_seed",
+    "mlperf_compliance",
 )
 
 # One Performance row per distinct combination; the image is its ID (its tag
@@ -505,6 +513,8 @@ def _summarize(group) -> dict:
         good.loc[good["unit"] == unit, "throughput"].astype(float) if unit else good["throughput"].iloc[0:0]
     )
     tflops = pd.to_numeric(good["hmean_tflops"], errors="coerce")
+    # MLPerf Training (mlperf): minutes to the quality target, lower is better.
+    time_to_train = pd.to_numeric(good["time_to_train_min"], errors="coerce")
 
     def mean(series):
         series = pd.to_numeric(series, errors="coerce").dropna()
@@ -519,8 +529,14 @@ def _summarize(group) -> dict:
         "nominal_tflops": mean(good["hmean_nominal_tflops"]),
         "throughput": mean(per_gpu),
         "unit": unit,
-        # Spread between repetitions; of TFLOP/s where there is one.
-        "cv": _cv(tflops) if tflops.notna().any() else _cv(per_gpu),
+        "time_to_train": mean(time_to_train),
+        # Spread between repetitions: of TFLOP/s where there is one, else of
+        # the throughput, else of the time to train.
+        "cv": (
+            _cv(tflops)
+            if tflops.notna().any()
+            else _cv(per_gpu) if per_gpu.notna().any() else _cv(time_to_train)
+        ),
         "memory_gb": mean(good["amean_memory_usage"]),
         "memory_pct": mean(good["amean_memory_usage_pct"]),
         "minutes": mean(pd.to_numeric(good["elapsed_sec"], errors="coerce") / 60),
@@ -781,6 +797,8 @@ class Formats:
         self.pct = add({"num_format": "0.0%", "valign": "top"})
         self.change = add({"num_format": "+0.0%;-0.0%;0.0%", "valign": "top"})
         self.minutes = add({"num_format": "0.0", "valign": "top"})
+        # Two decimals: a 1% change of a 7-minute MLPerf time to train shows.
+        self.time_to_train = add({"num_format": "0.00", "valign": "top"})
         self.by_magnitude = {
             0: add({"num_format": "#,##0", "valign": "top"}),
             1: add({"num_format": "#,##0.0", "valign": "top"}),
@@ -937,6 +955,11 @@ def write_overview(
             "recommendations/s (DLRM). 'All GPUs' multiplies it by the GPU count."
         ),
         (
+            "- MLPerf Training benchmarks (mlperf) have no throughput: their result is the time to train, "
+            "minutes from MLLOG run_start to run_stop (lower is better; a longer one than the baseline's is red). "
+            "A trial that did not converge has failed."
+        ),
+        (
             "- Run-to-run CV is the spread between repetitions (stdev / mean), shown from two successful runs; "
             f"above {CV_WARN:.0%} it is highlighted. Step-to-step CV (Runs sheet) is the spread within one run."
         ),
@@ -954,7 +977,9 @@ def write_overview(
     ws.set_column(1, max(len(batches), 1), 70)
 
 
-def performance_columns(with_image: bool, with_baseline: bool, with_nominal: bool = False) -> list[dict]:
+def performance_columns(
+    with_image: bool, with_baseline: bool, with_nominal: bool = False, with_time_to_train: bool = False
+) -> list[dict]:
     columns = [
         {"header": "Backend", "width": 14},
         {"header": "Model", "width": 22},
@@ -979,6 +1004,10 @@ def performance_columns(with_image: bool, with_baseline: bool, with_nominal: boo
         {"header": "Throughput per GPU", "width": 12},
         {"header": "Throughput unit", "width": 17},
         {"header": "Throughput, all GPUs", "width": 13},
+    ]
+    if with_time_to_train:
+        columns.append({"header": "Time to train (min)", "width": 10, "fmt": "time_to_train"})
+    columns += [
         {"header": "Run-to-run CV", "width": 9, "fmt": "pct"},
         {"header": "GPU memory", "width": 9, "fmt": "tflops"},
         {"header": "GPU memory (%)", "width": 9, "fmt": "tflops"},
@@ -990,8 +1019,13 @@ def performance_columns(with_image: bool, with_baseline: bool, with_nominal: boo
             {"header": "TFLOP/s change", "width": 9, "fmt": "change"},
             {"header": "Baseline throughput per GPU", "width": 12},
             {"header": "Throughput change", "width": 10, "fmt": "change"},
-            {"header": "Baseline config", "width": 22},
         ]
+        if with_time_to_train:
+            columns += [
+                {"header": "Baseline time to train (min)", "width": 10, "fmt": "time_to_train"},
+                {"header": "Time to train change", "width": 10, "fmt": "change"},
+            ]
+        columns.append({"header": "Baseline config", "width": 22})
     columns.append({"header": "Config", "width": 60})
     return columns
 
@@ -1008,7 +1042,8 @@ def write_performance(
     ws = wb.add_worksheet("Performance")
     with_image = len({e["image"] for e in entries}) > 1
     with_nominal = any(e["nominal_tflops"] is not None for e in entries)
-    columns = performance_columns(with_image, baseline is not None, with_nominal)
+    with_time_to_train = any(e["time_to_train"] is not None for e in entries)
+    columns = performance_columns(with_image, baseline is not None, with_nominal, with_time_to_train)
     rows = []
     for e in entries:
         values = [
@@ -1032,6 +1067,10 @@ def write_performance(
             e["throughput"],
             e["unit"],
             e["throughput_total"],
+        ]
+        if with_time_to_train:
+            values.append(e["time_to_train"])
+        values += [
             e["cv"],
             e["memory_gb"],
             e["memory_pct"],
@@ -1045,8 +1084,13 @@ def write_performance(
                 _change(e["tflops"], base["tflops"] if base else None),
                 base["throughput"] if same_unit else None,
                 _change(e["throughput"], base["throughput"]) if same_unit else None,
-                how or "not in baseline",
             ]
+            if with_time_to_train:
+                values += [
+                    base["time_to_train"] if base else None,
+                    _change(e["time_to_train"], base["time_to_train"] if base else None),
+                ]
+            values.append(how or "not in baseline")
         values.append(e["config_path"])
         rows.append(values)
     last = _table(ws, 0, columns, rows, fmts, "PerformanceTable", freeze_cols=3)
@@ -1064,13 +1108,25 @@ def write_performance(
             fmt = fmts.warn_cell if e["only_retries"] else fmts.bad_cell
             ws.write_string(r, col, f"{e['runs_ok']} / {e['runs_total']}", fmt)
     if baseline is not None:
-        for name in ("TFLOP/s change", "Throughput change"):
+        # Higher is better, except for the time to train: a longer one is red.
+        for name, sign in (("TFLOP/s change", 1), ("Throughput change", 1), ("Time to train change", -1)):
+            if name not in headers:
+                continue
             col = headers.index(name)
+            worse, better = ("<", ">") if sign > 0 else (">", "<")
             ws.conditional_format(
-                1, col, last, col, {"type": "cell", "criteria": "<", "value": -threshold, "format": fmts.bad}
+                1,
+                col,
+                last,
+                col,
+                {"type": "cell", "criteria": worse, "value": -sign * threshold, "format": fmts.bad},
             )
             ws.conditional_format(
-                1, col, last, col, {"type": "cell", "criteria": ">", "value": threshold, "format": fmts.good}
+                1,
+                col,
+                last,
+                col,
+                {"type": "cell", "criteria": better, "value": sign * threshold, "format": fmts.good},
             )
     ws.set_row(0, 45)
     _print_setup(ws, title, context)
@@ -1094,6 +1150,12 @@ RUN_COLUMNS = [
     {"header": "Throughput per GPU", "width": 12, "key": "throughput"},
     {"header": "Throughput unit", "width": 17, "key": "unit"},
     {"header": "Throughput note", "width": 30, "key": "throughput_note"},
+    {"header": "Time to train (min)", "width": 10, "key": "time_to_train_min", "fmt": "time_to_train"},
+    {"header": "MLPerf status", "width": 10, "key": "mlperf_status"},
+    {"header": "MLPerf evals", "width": 8, "key": "mlperf_evals", "fmt": "int"},
+    {"header": "MLPerf last eval", "width": 10, "key": "mlperf_last_eval"},
+    {"header": "MLPerf seed", "width": 9, "key": "mlperf_seed"},
+    {"header": "MLPerf compliance", "width": 14, "key": "mlperf_compliance"},
     {"header": "Seq len", "width": 8, "key": "seq_len", "fmt": "int"},
     {"header": "MBS", "width": 7, "key": "micro_batch_size"},
     {"header": "GBS", "width": 8, "key": "global_batch_size"},
