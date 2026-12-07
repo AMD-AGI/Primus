@@ -318,6 +318,15 @@ def _grouped_wgrad_accum_fusion(config) -> bool:
     return bool(getattr(config, "gradient_accumulation_fusion", False) if flag is None else flag)
 
 
+def _low_precision_wgrad_accum_fusion(config) -> bool:
+    """``turbo_gemm_wgrad_accum_fusion``, where null follows ``gradient_accumulation_fusion``."""
+    try:
+        flag = getattr(get_args(), "turbo_gemm_wgrad_accum_fusion", None)
+    except AssertionError:  # Megatron's args are not initialized (e.g. a unit test)
+        flag = None
+    return bool(getattr(config, "gradient_accumulation_fusion", False) if flag is None else flag)
+
+
 def _bf16_grouped_wgrad_can_accumulate(main_grad: Optional[torch.Tensor] = None) -> bool:
     """Whether Primus-Turbo's BF16 grouped-GEMM wgrad can add into ``main_grad``.
 
@@ -498,8 +507,9 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
 
     Fusion has the wgrad GEMM accumulate straight into ``weight.main_grad`` through a
     beta=1 epilogue, replacing the separate elementwise add the framework would run
-    over the whole gradient buffer. It is driven by ``gradient_accumulation_fusion``, and for the
-    grouped-GEMM experts (``grouped``) by ``turbo_grouped_gemm_wgrad_accum_fusion``.
+    over the whole gradient buffer. It is driven by ``gradient_accumulation_fusion``, for the
+    grouped-GEMM experts (``grouped``) by ``turbo_grouped_gemm_wgrad_accum_fusion``, and for the dense
+    GEMMs that quantize (Turbo FP8 / FP4) by ``turbo_gemm_wgrad_accum_fusion``.
 
     Only the BF16/FP16 GEMMs, the FP8 current-scaling (tensorwise) ones, and
     non-preshuffled MXFP4 GEMMs (FlyDSL ``gemm_fp4_accum_impl``) carry that
@@ -512,15 +522,17 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
     forwarded onto the buffer by :func:`_bridge_weight_grad`, which also stands its own
     accumulation down so the two never both write ``main_grad``.
     """
-    enabled = (
-        _grouped_wgrad_accum_fusion(config)
-        if grouped
-        else getattr(config, "gradient_accumulation_fusion", False)
-    )
+    turbo_fp4_enabled = PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
+    low_precision = turbo_fp4_enabled or PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+    if grouped:
+        enabled = _grouped_wgrad_accum_fusion(config)
+    elif low_precision:
+        enabled = _low_precision_wgrad_accum_fusion(config)
+    else:
+        enabled = getattr(config, "gradient_accumulation_fusion", False)
     if not enabled:
         return None
 
-    turbo_fp4_enabled = PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
     if turbo_fp4_enabled:
         quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
         # FlyDSL MXFP4 already has a beta=1 wgrad epilogue. AITER/preshuffled
