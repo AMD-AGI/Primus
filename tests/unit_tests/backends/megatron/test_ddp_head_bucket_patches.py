@@ -502,7 +502,10 @@ def test_ddp_distopt_dp2_dispatch_and_bitwise():
     env["PYTHONPATH"] = os.pathsep.join(
         [str(root), str(root / "third_party" / "Megatron-LM"), env.get("PYTHONPATH", "")]
     )
-    env.setdefault("CUDA_VISIBLE_DEVICES", "0,1")
+    # Only pick two GPUs when the environment has not already selected devices: ROCm aborts when
+    # HIP_VISIBLE_DEVICES (set by CI runners and schedulers) and CUDA_VISIBLE_DEVICES disagree.
+    if not any(k in env for k in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")):
+        env["CUDA_VISIBLE_DEVICES"] = "0,1"
     torchrun = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", "2"]
     proc = subprocess.run(
         torchrun + [str(worker), "--timeout-s", "60"],
