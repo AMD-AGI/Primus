@@ -88,6 +88,7 @@ container:
       - "XATTENTION_ROOT"
       - "XATTENTION_REPO"
       - "XATTENTION_REF"
+      - "XATTENTION_GPU_ARCH"
       - "USING_UEP"
       - "REBUILD_UEP"
       - "USING_AINIC"

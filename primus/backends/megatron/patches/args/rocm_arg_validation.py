@@ -180,6 +180,16 @@ def validate_turbo_fp8_permute(args) -> None:
         raise ValueError(f"{option}=True does not support recompute of moe_act.")
 
 
+def validate_xattention(args) -> None:
+    """``use_xattention`` is a backend of PrimusTurboAttention: without the Turbo attention the run
+    would train with another attention and say nothing."""
+    if not getattr(args, "use_xattention", False):
+        return
+    for required in ("enable_primus_turbo", "use_turbo_attention"):
+        if not getattr(args, required, False):
+            raise ValueError(f"use_xattention=True requires {required}=True.")
+
+
 def validate_mxfp8_on_gfx1250(args) -> None:
     """MXFP8 on gfx1250 runs through Primus-Turbo only: TransformerEngine's MXFP8 recipe does not run there, so
     Primus keeps its autocast off (``fp8_utils.get_fp8_context``). Refuses the cases that are wrong from the
@@ -367,6 +377,7 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_without_padding(args)
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
+    validate_xattention(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)

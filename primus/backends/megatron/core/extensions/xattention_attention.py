@@ -133,10 +133,21 @@ def load_xattention():
     root = os.environ.get("XATTENTION_ROOT")
     if root:
         root = os.path.abspath(root)
+        path = os.path.join(root, "python")
+        if not os.path.isdir(path):
+            raise ImportError(
+                f"use_xattention: XATTENTION_ROOT={root} is not an xAttention checkout (no python/ directory). "
+                "BUILD_XATTENTION=1 builds one there, or clones it with XATTENTION_REPO and XATTENTION_REF"
+            )
         for var, sub in (("XATT_TMP_DIR", "tmp"), ("XATT_KERNEL_DIR", "kernels")):
             os.environ.setdefault(var, os.path.join(root, "build", sub))
-            os.makedirs(os.environ[var], exist_ok=True)
-        path = os.path.join(root, "python")
+            try:
+                os.makedirs(os.environ[var], exist_ok=True)
+            except OSError as e:
+                raise ImportError(
+                    f"use_xattention: cannot create {var}={os.environ[var]} ({e}); xAttention writes the "
+                    f"kernels it builds there, so set {var} to a writable directory"
+                ) from e
         if path not in sys.path:
             sys.path.insert(0, path)
     try:

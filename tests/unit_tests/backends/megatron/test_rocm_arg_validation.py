@@ -15,6 +15,7 @@ from primus.backends.megatron.patches.args.rocm_arg_validation import (
     validate_turbo_fp8_permute,
     validate_turbo_grouped_gemm_with_muon,
     validate_turbo_grouped_gemm_without_padding,
+    validate_xattention,
     warn_turbo_grouped_gemm_without_expandable_segments,
 )
 
@@ -184,6 +185,18 @@ def test_turbo_fp8_permute_disabled_is_noop():
 def test_turbo_fp8_permute_rejects_unsupported_config(overrides, message):
     with pytest.raises(ValueError, match=message):
         validate_turbo_fp8_permute(_fp8_permute_args(**overrides))
+
+
+def test_xattention_needs_turbo_attention():
+    validate_xattention(SimpleNamespace())
+    validate_xattention(SimpleNamespace(use_xattention=False, use_turbo_attention=False))
+    validate_xattention(
+        SimpleNamespace(use_xattention=True, enable_primus_turbo=True, use_turbo_attention=True)
+    )
+    with pytest.raises(ValueError, match="requires enable_primus_turbo=True"):
+        validate_xattention(SimpleNamespace(use_xattention=True, use_turbo_attention=True))
+    with pytest.raises(ValueError, match="requires use_turbo_attention=True"):
+        validate_xattention(SimpleNamespace(use_xattention=True, enable_primus_turbo=True))
 
 
 @pytest.fixture
