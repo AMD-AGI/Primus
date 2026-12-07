@@ -97,33 +97,22 @@ _pythonpath_remove_run() {
     done
 }
 
-# Put PRIMUS_PYTHONPATH_FIRST (one or more paths, separated by ':') at the front of PYTHONPATH, ahead of the Primus
-# import root and site-packages, for example a local build of a dependency to test in place of the installed one. The
-# value an earlier call applied is removed first, so the launcher can call this again after the final environment is
-# resolved: a value changed or cleared by an env file or direct.env replaces or removes the earlier one. Other
-# entries keep their order, empty entries (the working directory) included. Unset or empty, with nothing applied
-# before, leaves PYTHONPATH unchanged.
+# Put the paths in $1 (one or more, separated by ':') at the front of PYTHONPATH, for --pythonpath_first. A run of
+# the same entries already in PYTHONPATH is moved rather than repeated; other entries keep their order, empty entries
+# (the working directory) included. An empty $1 leaves PYTHONPATH unchanged.
 pythonpath_put_first() {
-    local first="${PRIMUS_PYTHONPATH_FIRST:-}" prev="${_PRIMUS_PYTHONPATH_FIRST_APPLIED:-}"
-    [[ -n "$first" || -n "$prev" ]] || return 0
-    # shellcheck disable=SC2034  # drop is filled and read through the name references of the helpers
-    local -a path_entries=() drop=()
-    local value rest
+    local first="${1:-}"
+    [[ -n "$first" ]] || return 0
+    # shellcheck disable=SC2034  # first_entries is read through the name reference of the helper
+    local -a path_entries=() first_entries=()
+    local rest
     _pythonpath_split "${PYTHONPATH:-}" path_entries
-    for value in "$prev" "$first"; do
-        [[ -n "$value" ]] || continue
-        _pythonpath_split "$value" drop
-        _pythonpath_remove_run path_entries drop
-    done
+    _pythonpath_split "$first" first_entries
+    _pythonpath_remove_run path_entries first_entries
     rest=$(IFS=:; printf '%s' "${path_entries[*]}")
-    if [[ -n "$first" ]]; then
-        if (( ${#path_entries[@]} > 0 )); then
-            export PYTHONPATH="${first}:${rest}"
-        else
-            export PYTHONPATH="$first"
-        fi
+    if (( ${#path_entries[@]} > 0 )); then
+        export PYTHONPATH="${first}:${rest}"
     else
-        export PYTHONPATH="$rest"
+        export PYTHONPATH="$first"
     fi
-    export _PRIMUS_PYTHONPATH_FIRST_APPLIED="$first"
 }

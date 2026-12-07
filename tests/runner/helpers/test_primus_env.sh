@@ -449,108 +449,48 @@ test_deterministic_ck_fwd_v3() {
 }
 
 # ============================================================================
-# Test 14: PRIMUS_PYTHONPATH_FIRST goes ahead of the import root and site-packages
+# Test 14: pythonpath_put_first (used by --pythonpath_first)
 # ============================================================================
 test_pythonpath_first() {
-    echo "Test 14: PRIMUS_PYTHONPATH_FIRST"
+    echo "Test 14: pythonpath_put_first"
 
-    local first="/tmp/primus_pythonpath_first_$$"
     local value
-    value=$(bash -c "
-        export MASTER_ADDR=localhost MASTER_PORT=1234 NNODES=1 NODE_RANK=0 GPUS_PER_NODE=8
-        export PRIMUS_SKIP_VALIDATION=1 PRIMUS_PYTHONPATH_FIRST='$first'
-        source '$PROJECT_ROOT/runner/helpers/envs/primus-env.sh' >/dev/null
-        echo \"\$PYTHONPATH\"
-    " 2>/dev/null | tail -n1)
-    if [[ "$value" == "$first:"* ]]; then
-        assert_pass "PRIMUS_PYTHONPATH_FIRST is the first PYTHONPATH entry"
-    else
-        assert_fail "PRIMUS_PYTHONPATH_FIRST is not first: $value"
-    fi
-
-    value=$(bash -c "
-        unset PRIMUS_PYTHONPATH_FIRST
-        export MASTER_ADDR=localhost MASTER_PORT=1234 NNODES=1 NODE_RANK=0 GPUS_PER_NODE=8
-        export PRIMUS_SKIP_VALIDATION=1
-        source '$PROJECT_ROOT/runner/helpers/envs/primus-env.sh' >/dev/null
-        echo \"\$PYTHONPATH\"
-    " 2>/dev/null | tail -n1)
-    if [[ "$value" != "$first"* ]] && [[ "$value" != ":"* ]]; then
-        assert_pass "Without PRIMUS_PYTHONPATH_FIRST the PYTHONPATH is unchanged"
-    else
-        assert_fail "Unexpected PYTHONPATH without PRIMUS_PYTHONPATH_FIRST: $value"
-    fi
-
-    # pythonpath_put_first runs again in primus-cli-direct.sh after the final environment is resolved, when other
-    # entries may have gone ahead of the copy that base_env.sh placed. It moves that copy to the front and keeps the
-    # order of the other entries, including an empty last entry.
+    # Paths go first; a run of the same entries already in PYTHONPATH is moved, not repeated; the other entries keep
+    # their order, an empty last entry included.
     value=$(bash -c "
         source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
-        export PRIMUS_PYTHONPATH_FIRST='/first/a:/first/b' PYTHONPATH='/tp:/first/a:/first/b:/root:/site:'
-        pythonpath_put_first
-        pythonpath_put_first
+        export PYTHONPATH='/tp:/first/a:/first/b:/root:/site:'
+        pythonpath_put_first '/first/a:/first/b'
         echo \"\$PYTHONPATH\"
     ")
     if [[ "$value" == "/first/a:/first/b:/tp:/root:/site:" ]]; then
-        assert_pass "pythonpath_put_first moves an earlier copy to the front without a duplicate"
+        assert_pass "pythonpath_put_first moves an existing copy to the front without a duplicate"
     else
         assert_fail "pythonpath_put_first gave: $value"
     fi
 
     value=$(bash -c "
         source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
-        unset PRIMUS_PYTHONPATH_FIRST
         export PYTHONPATH='/root:/site:'
-        pythonpath_put_first
+        pythonpath_put_first ''
         echo \"\$PYTHONPATH\"
     ")
     if [[ "$value" == "/root:/site:" ]]; then
-        assert_pass "pythonpath_put_first without PRIMUS_PYTHONPATH_FIRST leaves PYTHONPATH unchanged"
+        assert_pass "pythonpath_put_first with no paths leaves PYTHONPATH unchanged"
     else
-        assert_fail "pythonpath_put_first without PRIMUS_PYTHONPATH_FIRST gave: $value"
+        assert_fail "pythonpath_put_first with no paths gave: $value"
     fi
 
-    # A multi-path override moved again leaves no stray empty entry.
     value=$(bash -c "
         source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
-        export PRIMUS_PYTHONPATH_FIRST='/first/a:/first/b'
         unset PYTHONPATH
-        pythonpath_put_first
-        pythonpath_put_first
+        pythonpath_put_first '/first/a:/first/b'
         echo \"\$PYTHONPATH\"
     ")
     if [[ "$value" == "/first/a:/first/b" ]]; then
-        assert_pass "pythonpath_put_first called twice with a multi-path override adds no empty entry"
+        assert_pass "pythonpath_put_first on an empty PYTHONPATH adds no empty entry"
     else
-        assert_fail "pythonpath_put_first twice with a multi-path override gave: $value"
-    fi
-
-    # A value an earlier call applied is removed when the final environment clears or changes it.
-    value=$(bash -c "
-        source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
-        export PRIMUS_PYTHONPATH_FIRST='/old' PYTHONPATH='/root:/site'
-        pythonpath_put_first
-        export PRIMUS_PYTHONPATH_FIRST=''
-        pythonpath_put_first
-        echo \"\$PYTHONPATH\"
-    ")
-    if [[ "$value" == "/root:/site" ]]; then
-        assert_pass "pythonpath_put_first removes the earlier value once PRIMUS_PYTHONPATH_FIRST is cleared"
-    else
-        assert_fail "pythonpath_put_first after clearing gave: $value"
-    fi
-    value=$(bash -c "
-        source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
-        export PRIMUS_PYTHONPATH_FIRST='/old' PYTHONPATH='/root:/site'
-        pythonpath_put_first
-        export PRIMUS_PYTHONPATH_FIRST='/new'
-        pythonpath_put_first
-        echo \"\$PYTHONPATH\"
-    ")
-    if [[ "$value" == "/new:/root:/site" ]]; then
-        assert_pass "pythonpath_put_first replaces the earlier value when PRIMUS_PYTHONPATH_FIRST changes"
-    else
-        assert_fail "pythonpath_put_first after changing gave: $value"
+        assert_fail "pythonpath_put_first on an empty PYTHONPATH gave: $value"
     fi
 
     # An empty entry is the working directory: it survives when the moved copy was the only other entry.
@@ -560,8 +500,8 @@ test_pythonpath_first() {
         expected="${case#*|}"
         value=$(bash -c "
             source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
-            export PRIMUS_PYTHONPATH_FIRST='/first' PYTHONPATH='$input'
-            pythonpath_put_first
+            export PYTHONPATH='$input'
+            pythonpath_put_first '/first'
             echo \"\$PYTHONPATH\"
         ")
         if [[ "$value" == "$expected" ]]; then
@@ -571,6 +511,7 @@ test_pythonpath_first() {
         fi
     done
 }
+
 
 # ============================================================================
 # Run all tests
