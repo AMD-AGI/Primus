@@ -10,6 +10,12 @@
 # import megatron.core directly, and torch.multiprocessing.spawn workers
 # re-import only the test module. Every test module (and every spawned worker
 # that unpickles a test function) imports this package first, so run it here.
-from primus.core.utils.torch_compat import ensure_torch_jit_script
+try:
+    import torch  # noqa: F401
+except ModuleNotFoundError as error:
+    if error.name != "torch":
+        raise
+else:
+    from primus.core.utils.torch_compat import ensure_torch_jit_script
 
-ensure_torch_jit_script()
+    ensure_torch_jit_script()
