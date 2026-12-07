@@ -639,6 +639,7 @@ def main():
 
     else:
         import numpy
+
         DType = _megatron_indexed_dataset().DType
 
         dtype = DType.optimal_dtype(vocab_size)
