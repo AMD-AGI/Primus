@@ -61,12 +61,16 @@ def _stub_train_time_megatron(monkeypatch: pytest.MonkeyPatch) -> None:
     for parent in ("megatron", "megatron.core"):
         if parent not in sys.modules:
             monkeypatch.setitem(sys.modules, parent, types.ModuleType(parent))
-    monkeypatch.setitem(
-        sys.modules,
-        "megatron.core.pipeline_parallel",
-        SimpleNamespace(get_forward_backward_func=lambda *args, **kwargs: None),
-    )
-    monkeypatch.setitem(sys.modules, "megatron.training.training", SimpleNamespace())
+    core = sys.modules["megatron.core"]
+    training = sys.modules["megatron.training"]
+    pipeline = SimpleNamespace(get_forward_backward_func=lambda *args, **kwargs: None)
+    inner_training = SimpleNamespace()
+    monkeypatch.setattr(sys.modules["megatron"], "core", core, raising=False)
+    monkeypatch.setattr(sys.modules["megatron"], "training", training, raising=False)
+    monkeypatch.setattr(core, "pipeline_parallel", pipeline, raising=False)
+    monkeypatch.setattr(training, "training", inner_training, raising=False)
+    monkeypatch.setitem(sys.modules, "megatron.core.pipeline_parallel", pipeline)
+    monkeypatch.setitem(sys.modules, "megatron.training.training", inner_training)
 
 
 class TestMegatronPretrainTrainer:
