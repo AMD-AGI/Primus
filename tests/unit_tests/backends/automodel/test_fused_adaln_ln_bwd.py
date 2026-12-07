@@ -5,7 +5,7 @@
 ###############################################################################
 
 """
-Unit tests for ``primus_wan.fused_adaln_ln_bwd`` (``models/wan/fused_adaln_ln_bwd.py``).
+Unit tests for ``primus_perf.wan_fused_adaln_ln_bwd`` (``models/wan/fused_adaln_ln_bwd.py``).
 
 WHY THIS TEST EXISTS:
   The wrapper routes norm1, norm2 + the self-attention gated residual and norm3 of ``WanTransformerBlock`` through
@@ -41,7 +41,7 @@ from primus.backends.automodel.models.wan import (  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _enabled(set_option):
-    set_option("primus_wan.fused_adaln_ln_bwd", True)
+    set_option("primus_perf.wan_fused_adaln_ln_bwd", True)
 
 
 @pytest.fixture
@@ -195,7 +195,7 @@ def test_the_option_turned_off_for_a_later_job_keeps_the_forward_it_replaced(
     inputs = _inputs()
     out_ref, _ = _run(block, *inputs)
     assert fused_adaln_ln_bwd.install() is True
-    set_option("primus_wan.fused_adaln_ln_bwd", False)
+    set_option("primus_perf.wan_fused_adaln_ln_bwd", False)
     out_off, _ = _run(block, *inputs)
     assert torch.equal(out_off, out_ref)
 

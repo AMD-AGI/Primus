@@ -27,8 +27,8 @@ WHAT (no diffusers fork, no kernel in Primus):
   ``WanAttnProcessor.__call__`` is not the diffusers code this re-implements (another release, or another patch
   wrapped it).
 
-Settings (module config, ``primus_wan:`` section):
-  fused_qk_norm_rope: false        enable the wrapper (default off)
+Settings (module config, ``primus_perf:`` section):
+  wan_fused_qk_norm_rope: false        enable the wrapper (default off)
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ _MAX_CHANNELS = 16384
 
 
 def is_enabled() -> bool:
-    return options.flag("primus_wan.fused_qk_norm_rope")
+    return options.flag("primus_perf.wan_fused_qk_norm_rope")
 
 
 def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:

@@ -3,7 +3,7 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""Single-pass backward of the three Wan block LayerNorms (``primus_wan.fused_adaln_ln_bwd``).
+"""Single-pass backward of the three Wan block LayerNorms (``primus_perf.wan_fused_adaln_ln_bwd``).
 
 WHY:
   Inductor compiles each LayerNorm-modulate backward of a Wan block into two passes over the activations (per-row dx
@@ -16,15 +16,16 @@ WHAT (NO diffusers fork, no kernel in Primus):
   (forward = the same torch expression Inductor already fuses; backward = one Triton pass). Only the stock bf16 path qualifies (``temb`` of
   rank 3, bf16 CUDA hidden states, diffusers' ``FP32LayerNorm`` norms: no affine for norm1 / norm3, affine or ``nn.Identity`` for
   norm2, no DTensor weights, and, since the fused forward does not call the three norms, none with forward hooks or a
-  forward set on the instance); every other call keeps the forward it replaced. When ``primus_wan.ac_keep_ffn_down_fused``
+  forward set on the instance); every other call keeps the forward it replaced. When
+  ``primus_perf.wan_ac_keep_ffn_down_fused``
   is in use (``ffn_down_fused.in_use()``, decided by the Wan parallelizer), the last step calls that op, so the two
   compose in either install order.
 
   Declines with a warning when the installed Primus-Turbo lacks one of the ops, or when the block forward is not the
   diffusers code this re-implements (another release, or another patch already replaced it).
 
-Settings (module config, ``primus_wan:`` section):
-  fused_adaln_ln_bwd: false   (default off)
+Settings (module config, ``primus_perf:`` section):
+  wan_fused_adaln_ln_bwd: false   (default off)
 """
 from __future__ import annotations
 
@@ -43,7 +44,7 @@ _MAX_HIDDEN = 8192  # the widest hidden size the Turbo backward kernels take
 
 
 def is_enabled() -> bool:
-    return options.flag("primus_wan.fused_adaln_ln_bwd")
+    return options.flag("primus_perf.wan_fused_adaln_ln_bwd")
 
 
 def _eligible(block, hidden_states, temb) -> bool:

@@ -5,7 +5,7 @@
 ###############################################################################
 
 """
-CPU tests for the Wan fused-block options (primus_wan.fused_qk_norm_rope, fused_adaln_ln_bwd, fused_gelu_bwd_bias)
+CPU tests for the Wan fused-block options (primus_perf.wan_fused_qk_norm_rope, fused_adaln_ln_bwd, fused_gelu_bwd_bias)
 and the kept linear's detached-bias path they rely on.
 
 WHAT THESE ARE DEFENDING:
@@ -30,9 +30,9 @@ torch = pytest.importorskip("torch")
 from primus.core.patches import PatchContext  # noqa: E402
 
 PATCHES = [
-    ("wan_fused_qk_norm_rope_patches", "primus_wan.fused_qk_norm_rope"),
-    ("wan_fused_adaln_ln_bwd_patches", "primus_wan.fused_adaln_ln_bwd"),
-    ("wan_fused_gelu_bwd_bias_patches", "primus_wan.fused_gelu_bwd_bias"),
+    ("wan_fused_qk_norm_rope_patches", "primus_perf.wan_fused_qk_norm_rope"),
+    ("wan_fused_adaln_ln_bwd_patches", "primus_perf.wan_fused_adaln_ln_bwd"),
+    ("wan_fused_gelu_bwd_bias_patches", "primus_perf.wan_fused_gelu_bwd_bias"),
 ]
 
 
@@ -391,7 +391,7 @@ def test_fused_qk_norm_rope_matches_the_stock_processor(monkeypatch, set_option,
         return op(*args, **kwargs)
 
     monkeypatch.setattr(ops, "qk_rmsnorm_rope_across_heads", counted)
-    set_option("primus_wan.fused_qk_norm_rope", True)
+    set_option("primus_perf.wan_fused_qk_norm_rope", True)
     out_ref, dx_ref, grads_ref = run()
     assert fused_qk_norm_rope.install() is True
     out_new, dx_new, grads_new = run()
@@ -404,7 +404,7 @@ def test_fused_qk_norm_rope_matches_the_stock_processor(monkeypatch, set_option,
         denom = ref.float().norm().clamp_min(1e-6)
         assert (grads_new[name].float() - ref.float()).norm() / denom < 3e-2, name
 
-    set_option("primus_wan.fused_qk_norm_rope", False)
+    set_option("primus_perf.wan_fused_qk_norm_rope", False)
     calls.clear()
     out_off, _, _ = run()
     assert not calls

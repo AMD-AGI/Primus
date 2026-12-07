@@ -3,7 +3,7 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""Wan feed-forward down-projection + gated residual as one kept op (``primus_wan.ac_keep_ffn_down_fused``).
+"""Wan feed-forward down-projection + gated residual as one kept op (``primus_perf.wan_ac_keep_ffn_down_fused``).
 
 WHY:
   Under full activation checkpointing the recompute of a Wan block runs the FFN down-projection GEMM only so that the
@@ -18,7 +18,8 @@ WHAT (no diffusers fork, no kernel in Primus):
   ``primus_wan.ac_keep_self_attention`` and no tensor parallelism; that call is the one place that decides whether the
   op is used (``in_use()``), and the checkpoint policy keeps the op's output only then. ``ensure()`` replaces
   ``WanTransformerBlock.forward`` with the stock math whose last step (``ffn`` + gated residual) calls the op, unless
-  the ``primus_wan.fused_adaln_ln_bwd`` forward is already installed: that forward calls the op itself once ``ensure()``
+  the ``primus_perf.wan_fused_adaln_ln_bwd`` forward is already installed: that forward calls the op itself once
+  ``ensure()``
   has decided for it. Only the stock bf16 path qualifies (``temb`` of rank 3; bf16 hidden states; diffusers'
   ``FeedForward`` itself, not a subclass, whose dropout is an identity (``nn.Dropout(p=0)`` or ``nn.Identity``) and
   whose down-projection is a plain bf16 ``nn.Linear`` with plain-tensor weights, so not under tensor parallelism;
@@ -29,8 +30,8 @@ WHAT (no diffusers fork, no kernel in Primus):
   ``ffn_down_gated_residual``, or when ``WanTransformerBlock.forward`` is not the diffusers code this re-implements
   (another diffusers release, or another patch already replaced it).
 
-Settings (module config, ``primus_wan:`` section):
-  ac_keep_ffn_down_fused: false   enable (default off; needs full AC with ac_keep_self_attention)
+Settings (module config, ``primus_perf:`` section):
+  wan_ac_keep_ffn_down_fused: false   enable (default off; needs full AC with ac_keep_self_attention)
 """
 from __future__ import annotations
 
@@ -60,7 +61,7 @@ _state = {"in_use": False, "op": None}
 
 
 def is_enabled() -> bool:
-    return options.flag("primus_wan.ac_keep_ffn_down_fused")
+    return options.flag("primus_perf.wan_ac_keep_ffn_down_fused")
 
 
 def in_use() -> bool:

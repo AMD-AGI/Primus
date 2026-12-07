@@ -5,7 +5,7 @@
 ###############################################################################
 
 """
-Unit tests for ``primus_wan.ac_keep_ffn_down_fused`` (``models/wan/ffn_down_fused.py``).
+Unit tests for ``primus_perf.wan_ac_keep_ffn_down_fused`` (``models/wan/ffn_down_fused.py``).
 
 WHY THIS TEST EXISTS:
   The wrapper replaces the last step of ``WanTransformerBlock.forward`` (FFN down-projection + gated residual) with a
@@ -198,7 +198,7 @@ def test_the_kept_op_does_not_run_again_in_the_recompute(
 
     monkeypatch.setattr(impl, "_forward_impl", counted)
     if with_adaln:
-        set_option("primus_wan.fused_adaln_ln_bwd", True)
+        set_option("primus_perf.wan_fused_adaln_ln_bwd", True)
         assert fused_adaln_ln_bwd.install() is True
     assert ffn_down_fused.ensure() is True
 

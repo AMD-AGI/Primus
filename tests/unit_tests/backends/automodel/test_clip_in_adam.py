@@ -584,3 +584,32 @@ def test_uninstall_after_a_failed_folded_step_clears_its_scale():
     clip_in_adam.uninstall()
     assert getattr(opt, "grad_scale", None) is None
     handle.remove()
+
+
+@needs_fused
+def test_a_failed_folded_step_leaves_no_scale_when_the_next_clip_folds_into_another_optimizer():
+    """A's folded step raises; the next clip is stated for B and folded into it. A's scale is cleared, so a later step
+    of A (or after uninstall) does not divide fresh gradients by the stale clip scale."""
+    params_a, params_b = _params(), _params()
+    opt_a, opt_b = _fused_adamw(params_a)[0], _fused_adamw(params_b)[0]
+
+    def fail(optimizer, args, kwargs):
+        raise RuntimeError("transient")
+
+    handle = opt_a.register_step_pre_hook(fail)
+    utils = types.SimpleNamespace(_clip_grad_norm_impl=_impl)
+    assert _install(utils)
+    stated = [opt_a]
+    with clip_in_adam.steps_after_clip(lambda: stated):
+        _set_grads(params_a, 0, 10.0)
+        utils._clip_grad_norm_impl(params_a, 1.0)
+        with pytest.raises(RuntimeError):
+            opt_a.step()
+        assert opt_a.grad_scale is not None
+        handle.remove()
+        stated[:] = [opt_b]
+        _set_grads(params_b, 1, 10.0)
+        utils._clip_grad_norm_impl(params_b, 1.0)
+        assert getattr(opt_a, "grad_scale", None) is None
+        opt_b.step()
+    assert getattr(opt_a, "grad_scale", None) is None and getattr(opt_b, "grad_scale", None) is None

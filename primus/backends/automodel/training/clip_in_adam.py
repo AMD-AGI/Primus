@@ -202,8 +202,10 @@ def wrap_clip_impl(original_impl, torch_module=None):
 
     def wrapper(*args, **kwargs):
         # A clip no optimizer step consumed (the loop skipped the step) is dropped: its gradients were never used, and
-        # applying it now would scale the next step's gradients with a stale coefficient.
+        # applying it now would scale the next step's gradients with a stale coefficient. A scale a failed folded step
+        # left on its optimizer goes with it.
         _state["pending"] = None
+        _clear_folded()
         utils = torch_mod.nn.utils
         original_clip = utils.clip_grads_with_norm_
         calls = []
@@ -230,13 +232,20 @@ def wrap_clip_impl(original_impl, torch_module=None):
     return wrapper
 
 
+def _clear_folded() -> None:
+    """Clear the scale this module set on an optimizer whose folded step raised (the only reference to it is here)."""
+    folded, _state["folded"] = _state["folded"], None
+    optimizer = folded() if folded is not None else None
+    if optimizer is not None:
+        optimizer.grad_scale = None
+
+
 def _pre_step(optimizer, args, kwargs):
     import torch
 
-    folded = _state["folded"]
-    if folded is not None and folded() is optimizer:  # a step that raised left its grad_scale set
-        optimizer.grad_scale = None
-        _state["folded"] = None
+    # a step that raised left its grad_scale set: cleared before this step, whichever optimizer it is, so folding
+    # another optimizer never overwrites the only reference to it
+    _clear_folded()
     pending = _state["pending"]
     if pending is None:
         return None
@@ -326,12 +335,7 @@ def install(utils_module=None, recipe_cls=None) -> bool:
 
 def uninstall() -> None:
     """Undo ``install()`` (tests, and a later job in the same process)."""
-    folded = _state["folded"]
-    optimizer = folded() if folded is not None else None
-    if (
-        optimizer is not None
-    ):  # a folded step raised: do not leave its scale on an optimizer that may be reused
-        optimizer.grad_scale = None
+    _clear_folded()  # a folded step raised: do not leave its scale on an optimizer that may be reused
     for handle in _state["handles"]:
         handle.remove()
     if _state["utils"] is not None:

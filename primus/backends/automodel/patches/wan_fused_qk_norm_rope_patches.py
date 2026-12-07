@@ -5,14 +5,14 @@
 ###############################################################################
 """Register the fused QK RMSNorm + RoPE wrapper for Wan self-attention.
 
-Gated on ``primus_wan.fused_qk_norm_rope`` and on the run training WanTransformer3DModel.
+Gated on ``primus_perf.wan_fused_qk_norm_rope`` and on the run training WanTransformer3DModel.
 """
 
 from primus.backends.automodel import options
 from primus.backends.automodel.patches._conditions import transformer_is
 from primus.core.patches import PatchContext, register_patch
 
-options.declare("primus_wan", "fused_qk_norm_rope")
+options.declare("primus_perf", "wan_fused_qk_norm_rope")
 
 _is_wan = transformer_is("WanTransformer3DModel")
 
@@ -27,7 +27,7 @@ def _enabled(ctx: PatchContext) -> bool:
     "automodel.models.wan.fused_qk_norm_rope",
     backend="automodel",
     phase="before_train",
-    description="Wan self-attention QK RMSNorm + RoPE as one Turbo op (primus_wan.fused_qk_norm_rope)",
+    description="Wan self-attention QK RMSNorm + RoPE as one Turbo op (primus_perf.wan_fused_qk_norm_rope)",
     condition=_enabled,
     priority=50,
 )

@@ -30,7 +30,7 @@ WHAT (NO diffusers / AutoModel fork):
     (``activation_checkpointing.apply_keeping_self_attention``), and the parent
     again sees AC off. ``primus_wan.ac_keep_ffn_up`` / ``ac_keep_qkv`` also keep
     those linears' outputs (``models/wan/kept_linear.py``), and
-    ``primus_wan.ac_keep_ffn_down_fused`` the output of the fused FFN
+    ``primus_perf.wan_ac_keep_ffn_down_fused`` the output of the fused FFN
     down-projection + gated residual (``models/wan/ffn_down_fused.py``).
   * ``reshard_after_forward`` is supplied to the parent's per-block sharding call
     when the parent does not pass it. Once upstream passes it, this finds nothing
@@ -164,12 +164,12 @@ def _build(base):
 
                         kept_linear.install(model, ffn_up=ffn_up, qkv=qkv, log_prefix=_LOG_PREFIX)
                         extra_ops = kept_linear.KEPT_LINEAR_OPS
-                    if options.flag("primus_wan.ac_keep_ffn_down_fused"):
+                    if options.flag("primus_perf.wan_ac_keep_ffn_down_fused"):
                         if ffn_down_fused.ensure():
                             extra_ops = tuple(extra_ops) + ffn_down_fused.KEPT_OPS
                         else:
                             logger.warning(
-                                "%s primus_wan.ac_keep_ffn_down_fused is on but the fused op is not used (see the "
+                                "%s primus_perf.wan_ac_keep_ffn_down_fused is on but the fused op is not used (see the "
                                 "warning above); the FFN down-projection is not kept.",
                                 _LOG_PREFIX,
                             )
@@ -190,7 +190,7 @@ _KEEP_FLAGS = (
     "primus_wan.ac_keep_self_attention",
     "primus_wan.ac_keep_ffn_up",
     "primus_wan.ac_keep_qkv",
-    "primus_wan.ac_keep_ffn_down_fused",
+    "primus_perf.wan_ac_keep_ffn_down_fused",
 )
 
 

@@ -4,7 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The carrier trick of ``primus_wan.fused_gelu_bwd_bias``: gelu(linear(x, W, bias.detach())) with the bias gradient taken
+"""The carrier trick of ``primus_perf.wan_fused_gelu_bwd_bias``: gelu(linear(x, W, bias.detach())) with the bias gradient
+taken
 from the GELU backward must give every gradient of the stock ``gelu(linear(x, W, bias))``, and the bias exactly once.
 The CPU tests replace the Turbo op by an eager reference with the same contract; the GPU test runs the real op."""
 from types import SimpleNamespace
@@ -58,7 +59,7 @@ def test_gradients_match_stock_and_bias_counted_once(dtype):
 
 @pytest.fixture(autouse=True)
 def _enabled(set_option):
-    set_option("primus_wan.fused_gelu_bwd_bias", True)
+    set_option("primus_perf.wan_fused_gelu_bwd_bias", True)
 
 
 @pytest.fixture

@@ -150,7 +150,7 @@ class TestKeepSelfAttention:
 
 
 class TestKeepFfnDownFused:
-    """``primus_wan.ac_keep_ffn_down_fused``: the keep list gets the op only when ``ffn_down_fused.ensure()`` says
+    """``primus_perf.wan_ac_keep_ffn_down_fused``: the keep list gets the op only when ``ffn_down_fused.ensure()`` says
     the block forward calls it; otherwise a warning, and full AC keeping self-attention still applies."""
 
     @pytest.fixture
@@ -158,7 +158,7 @@ class TestKeepFfnDownFused:
         from primus.backends.automodel.distributed import activation_checkpointing as ac
 
         set_option("primus_wan.ac_keep_self_attention", True)
-        set_option("primus_wan.ac_keep_ffn_down_fused", True)
+        set_option("primus_perf.wan_ac_keep_ffn_down_fused", True)
         calls = []
         monkeypatch.setattr(
             ac, "apply_keeping_self_attention", lambda helpers, model, attrs, **kw: calls.append(kw)
@@ -191,7 +191,9 @@ class TestKeepFfnDownFused:
         with caplog.at_level("WARNING"):
             automodel.sidecar._apply(_model(), activation_checkpointing=False)
         assert called == [] and keeping == []
-        assert "primus_wan.ac_keep_ffn_down_fused ignored: activation checkpointing is off" in caplog.text
+        assert (
+            "primus_perf.wan_ac_keep_ffn_down_fused ignored: activation checkpointing is off" in caplog.text
+        )
 
     def test_a_later_model_does_not_inherit_the_decision(self, automodel, keeping, monkeypatch):
         """The decision is made per model: after a model that uses the op, one with AC off runs the stock path."""

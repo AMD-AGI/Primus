@@ -3,7 +3,8 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""Wan FFN-up: tanh-GELU backward and the up-projection's bias gradient in one pass (``primus_wan.fused_gelu_bwd_bias``).
+"""Wan FFN-up: tanh-GELU backward and the up-projection's bias gradient in one pass
+(``primus_perf.wan_fused_gelu_bwd_bias``).
 
 WHY:
   Inductor runs the FFN-up backward as a GELU-backward kernel that writes grad_h and a separate column-sum pass over
@@ -23,8 +24,8 @@ WHAT (no diffusers fork, no kernel in Primus):
   Declines with a warning when the installed Primus-Turbo has no ``gelu_tanh_backward_bias``, or when
   ``GELU.forward`` is not the diffusers code this re-implements (another release, or another patch wrapped it).
 
-Settings (module config, ``primus_wan:`` section):
-  fused_gelu_bwd_bias: false   enable the wrapper (default off)
+Settings (module config, ``primus_perf:`` section):
+  wan_fused_gelu_bwd_bias: false   enable the wrapper (default off)
 """
 from __future__ import annotations
 
@@ -47,7 +48,7 @@ _gelu_bwd_bias = None
 
 
 def is_enabled() -> bool:
-    return options.flag("primus_wan.fused_gelu_bwd_bias")
+    return options.flag("primus_perf.wan_fused_gelu_bwd_bias")
 
 
 def _make_function():

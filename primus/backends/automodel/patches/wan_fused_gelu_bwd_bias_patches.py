@@ -3,13 +3,14 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""Register the fused GELU-backward + bias-gradient wrapper for the Wan FFN-up (``primus_wan.fused_gelu_bwd_bias``)."""
+"""Register the fused GELU-backward + bias-gradient wrapper for the Wan FFN-up
+(``primus_perf.wan_fused_gelu_bwd_bias``)."""
 
 from primus.backends.automodel import options
 from primus.backends.automodel.patches._conditions import transformer_is
 from primus.core.patches import PatchContext, register_patch
 
-options.declare("primus_wan", "fused_gelu_bwd_bias")
+options.declare("primus_perf", "wan_fused_gelu_bwd_bias")
 
 _is_wan = transformer_is("WanTransformer3DModel")
 
@@ -24,7 +25,7 @@ def _enabled(ctx: PatchContext) -> bool:
     "automodel.models.wan.fused_gelu_bwd_bias",
     backend="automodel",
     phase="before_train",
-    description="Wan FFN-up tanh-GELU backward + bias gradient in one Turbo pass (primus_wan.fused_gelu_bwd_bias)",
+    description="Wan FFN-up tanh-GELU backward + bias gradient in one Turbo pass (primus_perf.wan_fused_gelu_bwd_bias)",
     condition=_enabled,
     priority=50,
 )
