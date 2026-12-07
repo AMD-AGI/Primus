@@ -290,6 +290,8 @@ prepare_config() {
     config_basename="${config_basename%.yml}"
 
     extract_config_fields "$config_file"
+    # An MLPerf recipe's YAML (lib/mlperf.sh): FRAMEWORK becomes mlperf.
+    perf_mlperf_fields "$config_file" || MLPERF_FRAMEWORK=""
     YAML_STEPS="$STEPS"
     if [ -n "$TRAIN_STEPS" ]; then
         if train_steps_ignored "$FRAMEWORK"; then
@@ -322,8 +324,9 @@ run_log_name() {
 # part of the benchmark's definition (five warmup steps are left out of the
 # throughput), so is the recommendation (DLRMv4) config's num_train_batches
 # (its synthetic data is generated for that length), and diffusion_dlrm's
-# models keep the num_iterations of its diffusion_bench config.
-PERF_TRAIN_STEPS_IGNORED="megatron_bridge diffusion recommendation diffusion_dlrm"
+# models keep the num_iterations of its diffusion_bench config. An MLPerf
+# benchmark trains to its quality target.
+PERF_TRAIN_STEPS_IGNORED="megatron_bridge diffusion recommendation diffusion_dlrm mlperf"
 
 train_steps_ignored() {
     [[ " $PERF_TRAIN_STEPS_IGNORED " == *" $1 "* ]]
@@ -338,7 +341,11 @@ train_steps_text() {
         return 0
     fi
     for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
-        present+="$(yq -r '.modules.pre_trainer.framework // .modules.post_trainer.framework // ""' "$f" 2>/dev/null) "
+        if [ -n "$(perf_mlperf_benchmark "$f")" ]; then
+            present+="$PERF_MLPERF_BACKEND "
+        else
+            present+="$(yq -r '.modules.pre_trainer.framework // .modules.post_trainer.framework // ""' "$f" 2>/dev/null) "
+        fi
     done
     if [ "${PERF_RUN_DIFFUSION_DLRM:-0}" = 1 ]; then
         present+="$PERF_DIFFUSION_DLRM_BACKEND "

@@ -682,11 +682,13 @@ models:
 | `pp_cost_b` | `null` | `zero-bubble-heuristic` only: backward cost per stage (scalar or list; `null` = default 1000). |
 | `pp_cost_w` | `null` | `zero-bubble-heuristic` only: weight-grad cost per stage (scalar or list; `null` = default 1000). |
 
-`pp_warmup` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
+`pp_warmup`, `light_log_sync`, `light_log_sync_events` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `pp_warmup` | `false` | *Primus:* warm-up PP stages to reduce first-iteration latency. |
+| `light_log_sync` | `false` | *Primus:* per-step logging off the NCCL queue: the `interval-time` timer's barrier and the single-node log forwarding use a gloo group, that timer syncs the compute stream only, and `training_log`'s zero accumulators need no host copy. Other timers are untouched; logged loss, lr and grad norm are unchanged. Requires `enable_gloo_process_groups`. |
+| `light_log_sync_events` | `false` | *Primus:* requires `light_log_sync`. `training_log` is written one step late from asynchronous device-to-host copies; the interval time is the GPU time between CUDA events (rank-local). The logging itself adds no host sync, but Megatron's learning-rate reduction over the model-parallel group (`all_reduce` then `.item()`; skipped when TP=PP=1) and `train()`'s per-step `optimizer.get_loss_scale().item()` still do. Refused with MoE, MTP, the DSA indexer loss and RL steps. |
 | `dump_pp_data` | `false` | *Primus:* dump PP tensors for debugging. |
 
 ### 11.5 Muse Spark (`models/megatron/muse_spark/muse_spark_base.yaml`)
@@ -701,7 +703,7 @@ Vocabulary padding: a Muse Spark model does not read `make_vocab_size_divisible_
 | `muse_spark_turbo_deepep_internode` | `false` | *Primus:* Turbo DeepEP (`use_turbo_deepep`) runs only inside one node unless Primus-Turbo is built with rocSHMEM. When an expert group (expert TP x EP consecutive ranks) spans nodes, because it is larger than the ranks of a node or the ranks per node are not a multiple of it (e.g. EP 3 or 6 with 8 ranks per node; ranks per node is `WORLD_SIZE / NNODES`, else `WORLD_SIZE` on one node, else `GPUS_PER_NODE`), Muse Spark turns DeepEP off and uses the `alltoall` dispatcher, with a warning. Set `true` to keep DeepEP across nodes with a rocSHMEM build. At EP >= 16, `turbo_deepep_num_cu` must be <= 32. |
 | `muse_spark_fused_post_expert_norm` | `true` | *Primus:* run the per-expert `post_expert_norm` (input-scaled RMSNorm) and the routing-prob multiply as one Triton kernel per pass (`transformer/muse_spark/post_expert_norm.py`) on GPU, with the eager path's bf16 roundings. It keeps only the expert output, the norm weight, the probs and one fp32 value per row for the backward. The same kernel runs the input-scaled post-MoE norm of the gated residual. `false` runs the eager norm modules and the multiply. |
 | `muse_spark_fused_attn_norm` | `true` | *Primus:* run the weightless attention norms (the attention `post_norm`, the per-head `o_norm` and the Q / K norms) with the same Triton kernel (a constant zero weight, no probs, no weight gradient) on GPU. `false` runs the eager fp32 formula. It is independent of `muse_spark_fused_post_expert_norm`. |
-| `muse_spark_fused_centered_norm` | `true` | *Primus:* run the centered `(1 + w)` RMSNorms (the input and pre-MLP norms and the MoE `pre_expert_norm`) as one Triton forward and one backward kernel (`transformer/muse_spark/centered_norm.py`) on GPU. `false` runs the eager fp32 formula. |
+| `muse_spark_fused_centered_norm` | `true` | *Primus:* run the centered `(1 + w)` RMSNorms (the input and pre-MLP norms and the MoE `pre_expert_norm`) as one forward and one backward kernel on GPU (`transformer/muse_spark/centered_norm.py`): Primus-Turbo's `rmsnorm` (`zero_centered=True`, deterministic weight gradient) when it is installed, else Primus's Triton RMSNorm. `false` runs the eager fp32 formula. |
 
 `muse_spark_skip_memory_check`, `muse_spark_turbo_deepep_internode`, `muse_spark_fused_post_expert_norm`, `muse_spark_fused_attn_norm` and `muse_spark_fused_centered_norm` are booleans. A string is true for `1` / `true` / `yes` / `on` and false for `0` / `false` / `no` / `off` (any case, surrounding whitespace ignored); an empty or unset value means the key's default (so the fused-kernel keys stay on). Any other value (e.g. a `ture` typo, `2`) stops the run with a `ValueError`.
 
@@ -852,10 +854,12 @@ The post-training hook `runner/helpers/hooks/train/posttrain/megatron/01_convert
 | `output_bert_embeddings` | `false` | Return BERT pooled embeddings. |
 | `bert_embedder_type` | `megatron` | `megatron` or `huggingface` embedder. |
 | `flash_decode` | `false` | Flash decode kernels for incremental generation. |
-| `enable_cuda_graph` | `false` | Capture CUDA graphs for inference. |
-| `cuda_graph_warmup_steps` | `3` | Warm-up steps before capturing graphs. |
-| `external_cuda_graph` | `false` | External graph provider hooks. |
-| `cuda_graph_scope` | `full` | Graph scope (`full` or `attn`). |
+| `cuda_graph_impl` | `none` | CUDA (HIP) graph implementation for training: `none`, `local`, `transformer_engine`, or `full_iteration`. See [CUDA graphs](../04-technical-guides/cuda-graphs.md). |
+| `cuda_graph_modules` | `[]` | Per-layer capture coverage for `local` / `transformer_engine`: any of `attn`, `mlp`, `moe`, `moe_router`, `moe_preprocess`, `mamba`; empty captures whole layers. Set `cuda_graph_scope: null` when you set this. |
+| `cuda_graph_warmup_steps` | `3` | Eager steps before graphs are captured. |
+| `enable_cuda_graph` | `false` | Deprecated alias for `cuda_graph_impl: local`. |
+| `external_cuda_graph` | `false` | Deprecated alias for `cuda_graph_impl: transformer_engine`. |
+| `cuda_graph_scope` | `full` | Deprecated name of `cuda_graph_modules` (`full` = whole layer). Must be `null` when `cuda_graph_modules` is set. |
 | `inference_max_requests` | `8` | Max concurrent requests. |
 | `inference_max_seq_length` | `2560` | Max prefill + decode tokens per request. |
 

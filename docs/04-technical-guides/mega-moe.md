@@ -78,6 +78,16 @@ distributed optimizer wants to overlap, both of which are driven at module / par
 
 The split is purely at the Python/autograd level — the kernels are unchanged.
 
+On MI455X (gfx1250) each MegaMoE backward stage first waits for the reduce-scatters issued before
+it (`turbo_mega_moe_ordered_grad_reduce`, on by default there; no effect with `overlap_grad_reduce`
+off). A stage's kernels wait for the other ranks while each of their workgroups keeps 278528 B of its
+compute unit's 320 KiB of LDS, which leaves no room for an RCCL workgroup (85472 B) on that GPU. A
+reduce-scatter still queued when a stage starts can therefore not run beside it, and whether a
+rank's GPU starts the stage or the reduce-scatter first depends on how the runtime shares its
+hardware queues between the streams, which differs from rank to rank: one rank spinning in the stage
+and another one in the reduce-scatter wait for each other forever. The wait costs no time (the two
+cannot share the GPU anyway), and reduce-scatters issued after a stage still overlap the backward.
+
 ## Configuration
 
 Enable the fused MegaMoE layer in the training config:
@@ -110,6 +120,8 @@ bumping `_version`.
 
 Not supported on the fp8 path: CUDA-graph capture, which the op itself rejects — the replayed
 forward runs while the op still holds a live symmetric buffer and a cross-rank spin-wait handshake.
+On gfx1250 the mxfp8 experts compute SiLU-SwiGLU without a `glu_linear_offset`: a SiLU config with no
+`activation_func_clamp_value` that sets one raises a `ValueError` when the layer is built.
 
 The following model settings are **required** — MegaMoE asserts on anything else:
 
@@ -185,9 +197,14 @@ export GPU_ARCHS=gfx950
 
 Same geometry as Example 1, plus TE full-scope CUDA graph capture
 (`--external_cuda_graph True` maps to `cuda_graph_impl="transformer_engine"`; scope `full` is
-normalized to `[]` by Megatron, i.e. capture the whole layer). MegaMoE is fully sync-free — no
-device-to-host sync or CPU-side wait in the expert path — so it captures cleanly and is
-`torch.compile`-friendly.
+normalized to `[]` by Megatron, i.e. capture the whole layer).
+
+> **Not supported with current Primus-Turbo.** Newer Primus-Turbo builds (0.6.1.dev27, shipped in
+> the 2026-12 Primus images) read the dispatched row count back to the host in the MegaMoE dispatch
+> prologue (`.item()`; the source notes that this "keeps the op out of CUDA graphs"). With them,
+> this example fails at capture with `hipErrorStreamCaptureUnsupported` ("operation not permitted
+> when stream is capturing"), and so do `cuda_graph_impl` `local` and `full_iteration`. See
+> [CUDA graphs](./cuda-graphs.md#4-moe-models).
 
 ```bash
 #!/bin/bash

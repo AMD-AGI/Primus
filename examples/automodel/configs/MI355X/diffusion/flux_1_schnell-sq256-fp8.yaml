@@ -1,0 +1,69 @@
+# Primus EXP — FLUX.1-schnell T2I pretrain at 256x256 with Primus-Turbo FP8
+# linears, AutoModel backend, 8x MI355X.
+#
+# Activation checkpointing off, per-block torch.compile on FSDP2, and:
+#   - FP8: Primus-Turbo's tensorwise Float8Linear swap (primus_turbo.fp8_linear);
+#   - non-deterministic attention backward, and train-loop host syncs deferred
+#     to logging steps.
+# The fused FLUX ops of flux_1_schnell-sq256-bf16.yaml take stock BF16
+# nn.Linear modules, so they are not used here.
+#
+# Data: a pre-encoded 256x256 cache, built as in flux_1_dev-pretrain.yaml with
+# --resolution_preset 256p. The model directory needs transformer/config.json
+# with guidance_embeds: false (FLUX.1-schnell); pretraining starts from random
+# weights.
+#
+# Launch (inside the Primus container, 8 GPUs, from the repository root):
+#   bash ./runner/primus-cli direct -- train pretrain \
+#       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-fp8.yaml \
+#       data.dataloader.cache_dir=/path/to/flux_cache_256
+# The recipe's environment is the env: block below, not the shell: Primus sets
+# it in every rank before the backend starts, and it wins over any value
+# already exported, including the README launch line's.
+env:
+  # Tune Inductor's generated pointwise and reduction kernels; the first
+  # compile takes longer and is cached.
+  TORCHINDUCTOR_COORDINATE_DESCENT_TUNING: "1"
+  TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE: "1"
+  # The launcher's default. This recipe runs slower with the 6 that the
+  # README's launch line exports.
+  GPU_MAX_HW_QUEUES: "2"
+
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell-sq256-fp8}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+modules:
+  pre_trainer:
+    framework: automodel
+    config: flux_pre_trainer.yaml
+    model: flux_1_schnell.yaml
+
+    overrides:
+      # The model preset's float32 storage with bfloat16 compute stays: FSDP2 casts
+      # the parameters as it gathers them, so AdamW keeps fp32 master weights.
+      step_scheduler:
+        max_steps: 25
+        local_batch_size: 64
+        global_batch_size: 512
+      data:
+        dataloader:
+          cache_dir: /path/to/flux_cache_256
+          base_resolution: [256, 256]
+          # One shape for torch.compile; a short last batch would recompile.
+          drop_last: true
+      flow_matching:
+        adapter_kwargs:
+          use_guidance_embeds: false
+      fsdp:
+        activation_checkpointing: false
+        enable_compile: true
+      checkpoint:
+        enabled: false
+
+      primus_turbo:
+        fp8_linear: true
+        nondeterministic_attention: true
+      primus_train:
+        defer_host_sync: true

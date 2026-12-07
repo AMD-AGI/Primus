@@ -2404,13 +2404,10 @@ _DROPOUT_MAX_BLOCKS: Dict[int, int] = {}
 _DROPOUT_KEEP_PARAMS: Dict[float, Tuple[int, float]] = {}
 
 
-def _aten_dropout_rng(nelem: int) -> Tuple[int, int, int]:
-    """Replay of aten dropout_cuda's launch geometry and
-    gen->philox_cuda_state(counter_offset) for an nelem-element input on the
-    current device (default CUDA generator, no graph capture): returns
-    (seed, offset, T = grid * 256) and advances the generator exactly as that
-    call does (offset += counter_offset rounded up to a multiple of 4)."""
-    dev = torch.cuda.current_device()
+_DROPOUT_ELEMS: Dict[int, int] = {}
+
+
+def _dropout_max_blocks(dev: int) -> int:
     max_blocks = _DROPOUT_MAX_BLOCKS.get(dev)
     if max_blocks is None:
         props = torch.cuda.get_device_properties(dev)
@@ -2418,8 +2415,53 @@ def _aten_dropout_rng(nelem: int) -> Tuple[int, int, int]:
             props.max_threads_per_multi_processor // 256
         )
         _DROPOUT_MAX_BLOCKS[dev] = max_blocks
+    return max_blocks
+
+
+def _aten_dropout_elems(dev: int) -> int:
+    """Philox values aten's dropout_cuda reserves per thread and grid-stride
+    iteration of fused_dropout_kernel_vec<bf16, ..., VEC=8> (counter_offset =
+    ceil(nelem / (T * elems)) * elems): 4 before PyTorch's vectorized-dropout
+    rewrite (UNROLL = 4 whatever VEC: the v26.9 torch), 8 after it
+    (elems_per_iter(VEC) = max(VEC, 4): the torch of rocm/primus:v26.10, which
+    otherwise draws the same Philox words for the same elements). Measured once
+    per device from aten itself, before RUN_START: one dropout of 4 * T bf16
+    elements reserves 4 under the old rule and 8 under the new one; the
+    generator offset is restored, so the stream is not advanced. Anything else
+    raises (an aten this replica does not know: V2 stays off)."""
+    elems = _DROPOUT_ELEMS.get(dev)
+    if elems is None:
+        n = 4 * 256 * _dropout_max_blocks(dev)
+        gen = torch.cuda.default_generators[dev]
+        off0 = gen.get_offset()
+        try:
+            torch.ops.aten.native_dropout(
+                torch.zeros(n, device=f"cuda:{dev}", dtype=torch.bfloat16), 0.5, True
+            )
+            got = gen.get_offset() - off0
+        finally:
+            gen.set_offset(off0)
+        if got not in (4, 8):
+            raise RuntimeError(
+                f"aten dropout reserved {got} Philox values for {n} bf16 elements "
+                "(want 4: UNROLL rule, or 8: max(VEC, 4) rule)"
+            )
+        elems = _DROPOUT_ELEMS[dev] = got
+    return elems
+
+
+def _aten_dropout_rng(nelem: int) -> Tuple[int, int, int]:
+    """Replay of aten dropout_cuda's launch geometry and
+    gen->philox_cuda_state(counter_offset) for an nelem-element input on the
+    current device (default CUDA generator, no graph capture): returns
+    (seed, offset, T = grid * 256) and advances the generator exactly as that
+    call does (offset += counter_offset rounded up to a multiple of 4;
+    counter_offset per _aten_dropout_elems: the rule of this torch)."""
+    dev = torch.cuda.current_device()
+    max_blocks = _dropout_max_blocks(dev)
     grid = min(max_blocks, (nelem + 255) // 256)
-    counter_offset = ((nelem - 1) // (256 * grid * 4) + 1) * 4
+    elems = _aten_dropout_elems(dev)
+    counter_offset = ((nelem - 1) // (256 * grid * elems) + 1) * elems
     gen = torch.cuda.default_generators[dev]
     seed = gen.initial_seed()
     offset = gen.get_offset()
