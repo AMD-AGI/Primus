@@ -2746,6 +2746,198 @@ def test_multinode_runner_refuses_the_recommendation_configs(tmp_path, backend, 
 
 
 # --------------------------------------------------------------------------
+# automodel configs (AutoModel's diffusion recipe) run through primus-cli
+# --------------------------------------------------------------------------
+
+AUTOMODEL_CONFIG = """\
+env:
+  GPU_MAX_HW_QUEUES: "6"
+modules:
+  pre_trainer:
+    framework: automodel
+    config: wan_synthetic_pre_trainer.yaml
+    model: wan2_1_t2v_14b.yaml
+    overrides:
+%s      step_scheduler:
+        max_steps: ${MAX_STEPS:40}
+        local_batch_size: 2
+        global_batch_size: 16
+      fsdp:
+        enable_compile: true
+"""
+AUTOMODEL_FP8 = "      primus_turbo:\n        fp8_linear: true\n"
+
+
+@pytest.mark.skipif(not _mikefarah_yq(), reason="needs mikefarah yq v4")
+@pytest.mark.parametrize(
+    "extra_env,expected",
+    [
+        pytest.param("", "2|16|40|N/A", id="defaults"),
+        pytest.param("MAX_STEPS=30", "2|16|30|N/A", id="extra-env"),
+    ],
+)
+def test_automodel_config_fields_are_the_values_the_run_uses(tmp_path, extra_env, expected):
+    config = tmp_path / "wan2_1_t2v_14b-480p29f.yaml"
+    config.write_text(AUTOMODEL_CONFIG % "")
+    script = (
+        f"set -uo pipefail\nPRIMUS_PATH={REPO_ROOT}\nPRIMUS_MODE=container\nNNODES=1\nGPUS_PER_NODE=8\n"
+        f"TRAIN_STEPS=20\nEXTRA_ENV='{extra_env}'\n"
+        f"source {MODULE_PATH.parent}/lib/common.sh\nsource {MODULE_PATH.parent}/lib/run.sh\n"
+        f"source {MODULE_PATH.parent}/lib/control.sh\nperf_parse_extra_env || exit 9\n"
+        f'prepare_config {config}; echo "$MBS|$GBS|$YAML_STEPS|$SEQ_LEN|$FRAMEWORK|$TRAIN_SUITE|$STEPS"\n'
+        f'LAUNCH_ARGV=(); append_train_steps_override {config} "$FRAMEWORK"; echo "argv=${{LAUNCH_ARGV[*]}}"\n'
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert out.returncode == 0, out.stderr
+    fields, argv = out.stdout.strip().splitlines()
+    mbs, gbs, steps, seq, framework, suite, shown = fields.split("|")
+    assert "|".join((mbs, gbs, steps, seq)) == expected
+    assert (framework, suite) == ("automodel", "pretrain")
+    # TRAIN_STEPS does not apply: the run length is part of the benchmark.
+    assert shown == f"{steps} (TRAIN_STEPS=20 not applied to automodel)"
+    assert argv == "argv="
+
+
+def automodel_train(step: int, sps_per_gpu: float, mem: float = 101.5) -> str:
+    """A [TRAIN] line of AutoModel's diffusion recipe, as Primus logs it on rank 0."""
+    return (
+        f"[20261207 20:00:49][rank-0/8][INFO]     [---------------------root.py:1228] : [TRAIN] step={step} "
+        f"epoch=0 loss=1.774194 avg_loss=1.953475 lr=1.228e-05 grad_norm=0.382 step_time=0.724s "
+        f"samples_per_sec={sps_per_gpu * 8:.2f} samples_per_sec_per_gpu={sps_per_gpu} mem={mem}GB\n"
+    )
+
+
+def automodel_log(tmp_path, body: str, config_name: str, config_body: str, **kw) -> Path:
+    return write_log(
+        tmp_path,
+        body,
+        framework="automodel",
+        config_name=f"examples/automodel/configs/MI355X/diffusion/{config_name}",
+        config_body=config_body,
+        name=f"automodel-{config_name}-1a2b3c4d-MBS2-GBS16-rep1_20261207-195611.log",
+        **kw,
+    )
+
+
+def test_automodel_skips_the_compile_steps(tmp_path):
+    # Logged every second step, as the FLUX configs do: step 0 holds the
+    # compile, step 2 is still slow; the steps up to 10 are left out.
+    body = automodel_train(0, 0.21, mem=127.5) + automodel_train(2, 29.35)
+    body += "".join(automodel_train(step, 44.0) for step in (4, 6, 8, 10))
+    body += automodel_train(12, 40.0) + automodel_train(14, 60.0)
+    body += "[20261207 20:00:59][rank-0/8][INFO]     [---------------------root.py:1292] : [INFO] Training complete!\n"
+    result = extract.parse_log_file(
+        str(automodel_log(tmp_path, body, "flux_1_schnell-sq256-bf16-synthetic", AUTOMODEL_CONFIG % ""))
+    )
+    assert result["backend"] == "automodel"
+    assert (result["model_name"], result["precision"]) == ("flux_1_schnell-sq256-synthetic", "BF16")
+    assert result["status"] == "ok"
+    assert (result["num_iterations"], result["warmup_steps"], result["num_post_warmup"]) == (8, 10, 2)
+    assert result["hmean_samples_per_gpu"] == pytest.approx(48.0)
+    assert result["amean_memory_usage"] == pytest.approx(101.5)
+    assert result["hmean_tflops"] is None and result["hmean_tps_per_gpu"] is None
+
+
+@pytest.mark.parametrize(
+    "config_name,overrides,precision",
+    [
+        pytest.param("wan2_1_t2v_14b-480p29f-fp8", "", "FP8", id="named"),
+        pytest.param("wan2_1_t2v_14b-480p29f", AUTOMODEL_FP8, "FP8", id="fp8-linear"),
+        pytest.param(
+            "wan2_1_t2v_14b-480p29f",
+            "      model:\n        transformer_engine_fp8: true\n",
+            "FP8",
+            id="te-fp8",
+        ),
+        pytest.param("wan2_1_t2v_14b-480p29f", "", "BF16", id="bf16"),
+    ],
+)
+def test_automodel_precision(tmp_path, config_name, overrides, precision):
+    body = "".join(automodel_train(step, 1.5) for step in range(1, 41))
+    result = extract.parse_log_file(
+        str(automodel_log(tmp_path, body, config_name, AUTOMODEL_CONFIG % overrides))
+    )
+    assert (result["model_name"], result["precision"]) == ("wan2_1_t2v_14b-480p29f", precision)
+    # Logged every step: steps 11-40.
+    assert (result["warmup_steps"], result["num_post_warmup"]) == (10, 30)
+    assert result["hmean_samples_per_gpu"] == pytest.approx(1.5)
+
+
+def test_automodel_run_without_train_lines_has_no_metrics(tmp_path):
+    body = "[20261207 20:00:12][rank-0/8][INFO] : [INFO] Starting T2V training with Flow Matching\n"
+    result = extract.parse_log_file(
+        str(automodel_log(tmp_path, body, "wan2_1_t2v_14b-480p29f", AUTOMODEL_CONFIG % ""))
+    )
+    assert (result["status"], result["failure_reason"]) == ("failed", "no_metrics")
+
+
+@pytest.mark.skipif(not _mikefarah_yq(), reason="needs mikefarah yq v4")
+@pytest.mark.parametrize(
+    "checked_out,extra_env,expected",
+    [
+        pytest.param(True, "", 0, id="checked-out"),
+        pytest.param(False, "", 1, id="missing"),
+        pytest.param(False, "AUTOMODEL_REINSTALL=0", 0, id="image-copy"),
+        pytest.param(False, "AUTOMODEL_PATH=/opt/Automodel", 0, id="other-checkout"),
+        pytest.param(False, "PRIMUS_SKIP_PIP=1", 0, id="skip-pip"),
+        # Values that still install from the submodule.
+        pytest.param(False, "AUTOMODEL_REINSTALL=1", 1, id="reinstall"),
+        pytest.param(False, "PRIMUS_SKIP_PIP=0", 1, id="no-skip-pip"),
+    ],
+)
+def test_automodel_batch_needs_the_automodel_checkout(tmp_path, checked_out, extra_env, expected):
+    primus = tmp_path / "primus"
+    (primus / "third_party" / "Automodel").mkdir(parents=True)
+    if checked_out:
+        (primus / "third_party" / "Automodel" / "pyproject.toml").write_text("")
+    config = tmp_path / "wan.yaml"
+    config.write_text(AUTOMODEL_CONFIG % "")
+    script = (
+        f"PRIMUS_PATH={primus}\nPRIMUS_MODE=container\nNNODES=1\nCONFIG_FILES=('{config}')\n"
+        f"EXTRA_ENV='{extra_env}'\n"
+        f"source {MODULE_PATH.parent}/lib/common.sh\nsource {MODULE_PATH.parent}/lib/control.sh\n"
+        "perf_parse_extra_env || exit 9\nperf_check_automodel_checkout; echo $?\n"
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == str(expected)
+    if expected:
+        assert "submodule update --init third_party/Automodel" in out.stderr
+
+
+def test_automodel_check_ignores_batches_without_automodel(tmp_path):
+    if not _mikefarah_yq():
+        pytest.skip("needs mikefarah yq v4")
+    config = tmp_path / "megatron.yaml"
+    config.write_text(MEGATRON_CONFIG)
+    script = (
+        f"PRIMUS_PATH={tmp_path}\nPRIMUS_MODE=container\nNNODES=1\nCONFIG_FILES=('{config}')\n"
+        f"source {MODULE_PATH.parent}/lib/common.sh\nsource {MODULE_PATH.parent}/lib/control.sh\n"
+        "perf_check_automodel_checkout; echo $?\n"
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert out.stdout.strip().splitlines()[-1] == "0", out.stderr
+
+
+@pytest.mark.skipif(not _mikefarah_yq(), reason="needs mikefarah yq v4")
+def test_multinode_runner_refuses_the_automodel_configs(tmp_path):
+    env = {**os.environ, "DRY_RUN": "1", "NNODES": "2", "GPU": "MI355X", "BACKEND": "automodel"}
+    env["RESULT_DIR"] = str(tmp_path / "results")
+    for name in ("CONFIG_FILE", "CONFIG_DIR", "TRAIN_STEPS", "EXTRA_ENV"):
+        env.pop(name, None)
+    out = subprocess.run(
+        ["bash", str(MODULE_PATH.parent / "run_batch_multinode.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+        env=env,
+    )
+    assert out.returncode == 2, out.stderr
+    assert "automodel configs are single-node benchmarks" in out.stderr
+
+
+# --------------------------------------------------------------------------
 # mlperf runs (parser version 10): an MLPerf Training benchmark to its target
 # --------------------------------------------------------------------------
 
