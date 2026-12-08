@@ -199,3 +199,74 @@ def test_the_fake_has_the_residual_shape():
             a, w, None, resid, gate, torch.float8_e4m3fn, torch.float8_e5m2, 0, False
         )
     assert out.shape == resid.shape and out.dtype == resid.dtype
+
+
+class _CountOp(torch.utils._python_dispatch.TorchDispatchMode):
+    """Counts the FP8 op's real executions: installed outside the checkpoint, it sees a recompute only when the keep
+    policy did not hand back the saved output."""
+
+    def __init__(self):
+        super().__init__()
+        self.n = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if str(func) == "primus_automodel.ffn_down_gated_residual_fp8.default":
+            self.n += 1
+        return func(*args, **(kwargs or {}))
+
+
+@gpu
+def test_the_keep_policy_keeps_the_fp8_op_output_through_the_recompute():
+    """Under full activation checkpointing with the keep policy the FP8 op runs once per block (its output kept)
+    instead of twice, with the gradients of an unwrapped model."""
+    helpers = pytest.importorskip("nemo_automodel.components.distributed.activation_checkpointing")
+    from primus.backends.automodel.distributed import activation_checkpointing as ac
+    from primus.backends.automodel.models.wan import ffn_down_fused_fp8
+
+    d, f = 256, 512
+
+    class _Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.up = torch.nn.Linear(d, f, device="cuda", dtype=torch.bfloat16)
+            self.down = _linear(f, d, dgrad_nt=False)
+            self.gate = torch.nn.Parameter(torch.randn(1, 1, d, device="cuda") * 0.5)
+
+        def forward(self, x):
+            a = torch.nn.functional.gelu(self.up(x), approximate="tanh")
+            gate = self.gate.expand(x.shape[0], 1, d).contiguous()
+            return ffn_down_fused_fp8.call(self.down, a, x, gate)
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList(_Block() for _ in range(2))
+
+        def forward(self, x):
+            for block in self.blocks:
+                x = block(x)
+            return x
+
+    torch.manual_seed(0)
+    reference, full, keep = _Model(), _Model(), _Model()
+    full.load_state_dict(reference.state_dict())
+    keep.load_state_dict(reference.state_dict())
+    helpers.apply_full_layer_checkpointing_to_layers(full, list(full.blocks))
+    ac.apply_keeping_self_attention(
+        helpers, keep, ("blocks",), log_prefix="[test]", extra_ops=ffn_down_fused_fp8.KEPT_OPS
+    )
+    x0 = torch.randn(2, 128, d, device="cuda", dtype=torch.bfloat16)
+
+    def run(model):
+        x = x0.clone().requires_grad_()
+        with _CountOp() as count:
+            model(x).float().square().sum().backward()
+        return count.n, [x.grad] + [p.grad for p in model.parameters()]
+
+    n_ref, grads_ref = run(reference)
+    n_full, grads_full = run(full)
+    n_keep, grads_keep = run(keep)
+    assert (n_ref, n_full, n_keep) == (2, 4, 2)
+    for g_ref, g_full, g_keep in zip(grads_ref, grads_full, grads_keep):
+        torch.testing.assert_close(g_full, g_ref)
+        torch.testing.assert_close(g_keep, g_ref)
