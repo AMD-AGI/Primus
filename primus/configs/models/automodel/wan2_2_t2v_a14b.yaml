@@ -6,9 +6,7 @@
 #   high-noise expert -> transformer        (default; stage: high_noise)
 #   low-noise  expert -> transformer_2      (override stage: low_noise too)
 model:
-  # A Hugging Face Hub id: fetched automatically wherever the hub is reachable (pretrain mode reads only
-  # the transformer config). Set a local directory instead to run offline.
-  pretrained_model_name_or_path: Wan-AI/Wan2.2-T2V-A14B-Diffusers
+  pretrained_model_name_or_path: /models/Wan2.2-T2V-A14B-Diffusers
   mode: pretrain
   stage: high_noise
   # REQUIRED in pretrain mode (the from_config pipeline carries no config to
