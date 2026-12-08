@@ -92,6 +92,22 @@ patch_moe_overlap: false
 
 # perf
 pp_warmup: false # set to true to decrease iter-1 time when using pp
+# Per-step logging without NCCL barriers/broadcasts or device-wide syncs: the interval
+# timer's barrier and the single-node log forwarding run on a gloo group, the interval
+# timer syncs the compute stream only, and training_log's zero accumulators need no host
+# copy. Other timers (per-op, zero-bubble schedule) are untouched. Logged loss, lr and grad
+# norm are unchanged. Requires enable_gloo_process_groups.
+light_log_sync: false
+# Requires light_log_sync. Takes the logged values off the host's critical path: each
+# training_log call runs one step late from asynchronous device-to-host copies, and the
+# interval time is the GPU time between CUDA events (rank-local, no barrier). Megatron's
+# own reads stay: training_log's learning-rate reduction over the model-parallel group
+# (an all_reduce, then .item()) is a host sync unless TP=PP=1, where
+# skip_redundant_mp_sync removes it, and train() reads optimizer.get_loss_scale().item()
+# every step. Loss, lr and grad norm are unchanged; per-op timers (timing_log_level >= 1)
+# describe the latest step. Not supported with MoE, MTP, the DSA indexer loss or RL
+# (training_log reads their trackers).
+light_log_sync_events: false
 
 # tool
 dump_pp_data: false
@@ -104,6 +120,20 @@ recompute_layer_ids: null
 
 # dataloader
 dataloader_mp_context: null # "forkserver" | "spawn" | "fork" | null
+# Energon datasets supported with forkserver/spawn: CrudeWebdataset and
+# field_map webdatasets (the tested ones). Not tested: joined metadatasets and
+# MixBatchDataset. Joins with named (dict) inner datasets and MixBatchDataset
+# with its default batch_mix_fn hold a lambda and do not pickle; use "fork" or
+# null for them. The task encoder (and anything it holds) must pickle too.
+# With forkserver: let DataLoader workers unpickle their datasets concurrently
+# rather than one after another. Opt-in: true replaces CPython's private
+# popen_forkserver.Popen._launch for the whole process (only where its source
+# has the expected shape), and a failed background write then surfaces in a
+# later, unrelated Process.start(). false keeps CPython's stock launch.
+dataloader_concurrent_worker_start: false
+# Energon data order (WorkerConfig.seed_offset) for the training set only;
+# validation always uses 0. 0 is Energon's default and the previous behaviour.
+energon_seed_offset: 0
 
 # Control the force load balancing type for the MoE router.
 # If set to "even", the router will force the load balancing to be even.

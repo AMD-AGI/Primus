@@ -11,6 +11,7 @@ handles timestep embeddings and other conditioning parameters through gradient c
 from contextlib import nullcontext
 from typing import Optional, Union
 
+import torch
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.transformer_block import TransformerBlock
@@ -182,6 +183,17 @@ class DiffusionTransformerBlock(TransformerBlock):
                 per_layer_quantization = uses_per_layer_quantization_context(self.config)
 
                 for layer in self.layers:
+                    # A layer that would concatenate [context, hidden] itself (the first single
+                    # block) gets them concatenated here instead, so every such layer is called with
+                    # context=None and per-block torch.compile builds one graph for all of them
+                    # rather than a second one for the first. The same concatenation the layer
+                    # would have done, so the arithmetic is unchanged. This applies to this
+                    # non-recompute loop only; under recompute_granularity=full
+                    # (_checkpointed_forward_with_conditioning) the first single block still
+                    # concatenates itself, as before.
+                    if current_context is not None and getattr(layer, "concat_context_input", False):
+                        current_hidden = torch.cat([current_context, current_hidden], dim=0)
+                        current_context = None
                     layer_kwargs = {
                         "hidden_states": current_hidden,
                         "attention_mask": attention_mask,

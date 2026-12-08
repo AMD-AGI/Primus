@@ -327,7 +327,7 @@ class HybridStack(MegatronModule):
                 (
                     HAS_CUDA_GRAPH_SCOPE
                     and self.config.cuda_graph_impl == "local"
-                    and CudaGraphScope.full_iteration not in self.config.cuda_graph_scope
+                    and CudaGraphScope.full_iteration not in (self.config.cuda_graph_scope or ())
                 )
                 or self.config.flash_decode
             )
