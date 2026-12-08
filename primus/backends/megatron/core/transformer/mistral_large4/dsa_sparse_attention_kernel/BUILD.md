@@ -38,9 +38,11 @@ calls anything but a device intrinsic (so no device library is linked) or widens
 checks each object against `k2v0_abi.py`, and records the compiler's and toolchain's versions with every object's
 sha256 in `$OUT/BUILD_RECORD.txt`. The new objects replace the four here, with their `SHA256SUMS` lines.
 
-The objects shipped now were built with FlyDSL 0.3.4.1 and AMD LLVM 24 (`AMD LLD 24.0.0`) from these sources as they
-stood before the port to FlyDSL 0.5 and Primus-Turbo `badfdfae`. The port changed what FlyDSL 0.5 needs and nothing
-of the kernels' tiling, launch layout or outputs:
+The objects shipped here were built in the training image with Primus-Turbo `badfdfae`: FlyDSL 0.5.5, linked in
+process, with the ROCm SDK's LLVM (AMD clang 23.0.0git) as the toolchain, from these sources and `BUILD.sh` as they
+stand, seeded from the image's installed Primus-Turbo. A build of the same sources outside the image with FlyDSL
+0.5.5 gives byte-identical objects. The port from FlyDSL 0.3.4.1 changed what FlyDSL 0.5 needs and nothing of the
+kernels' tiling, launch layout or outputs:
 
 - FlyDSL 0.5 gives a conversion without a fast-math flag the module's fast-math hint (0.3 left it unflagged).
   The two-term packs (`k2v0_bwd.py`, `k2v0_qo.py`) take `value - widen(round(value))`; with a flagged widening the
