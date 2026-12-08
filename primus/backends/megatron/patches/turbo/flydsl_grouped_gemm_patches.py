@@ -17,7 +17,7 @@ On gfx1250 this raises the cap to the local expert count, up to 160. Nothing cha
 other architectures, with at most 64 local experts, or above 160.
 
 A Primus-Turbo whose backend has ``MAX_G_GFX1250`` carries the gfx1250 cap itself and needs no
-patch: on gfx1250 this one then does nothing. It stays for the Primus-Turbo builds that predate
+patch: on gfx1250 this one then only reports more local experts than that cap. It stays for the Primus-Turbo builds that predate
 that. On other architectures nothing is raised either way, and more local experts than the cap
 are reported as before.
 """
@@ -73,10 +73,12 @@ def patch_flydsl_grouped_gemm_max_groups(ctx: PatchContext):
         return
     gfx1250 = is_gfx1250()
     own_cap = getattr(backend, "MAX_G_GFX1250", None)
+    n = local_experts(get_args(ctx))
     if gfx1250 and own_cap is not None:
         log_rank_0(f"{tag} this Primus-Turbo has its own gfx1250 expert cap ({own_cap}), skipped")
+        if n > own_cap:
+            warning_rank_0(f"{tag} {n} local experts are over this Primus-Turbo's gfx1250 cap of {own_cap}")
         return
-    n = local_experts(get_args(ctx))
     new_cap = raised_max_groups(cap, n, gfx1250)
     if new_cap is None:
         if n > cap:

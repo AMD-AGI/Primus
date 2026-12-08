@@ -13,6 +13,19 @@ import torch
 from primus.backends.megatron.patches.turbo import flydsl_grouped_gemm_patches as patch
 
 
+def _import_turbo():
+    """``primus_turbo.pytorch``, or a skip where it is missing or its import needs a GPU (RuntimeError)."""
+    try:
+        import primus_turbo.pytorch as turbo
+    except ImportError as e:
+        pytest.skip(f"Primus-Turbo not importable: {e}")
+    except RuntimeError as e:
+        if torch.cuda.is_available():
+            raise
+        pytest.skip(f"Primus-Turbo not importable without a GPU: {e}")
+    return turbo
+
+
 @pytest.mark.parametrize(
     ("cap", "num_local_experts", "gfx1250", "expected"),
     [
@@ -63,10 +76,16 @@ def test_patch_raises_the_cap_of_a_turbo_without_a_gfx1250_cap(monkeypatch):
     assert backend.MAX_G == 64
 
 
-def test_patch_leaves_a_turbo_with_its_own_gfx1250_cap_alone(monkeypatch):
-    backend = type("Backend", (), {"MAX_G": 64, "MAX_G_GFX1250": 160})
+@pytest.mark.parametrize(("own_cap", "warned"), [(160, False), (96, True)])
+def test_patch_leaves_a_turbo_with_its_own_gfx1250_cap_alone(monkeypatch, own_cap, warned):
+    warnings = []
+    monkeypatch.setattr(patch, "warning_rank_0", warnings.append)
+    backend = type("Backend", (), {"MAX_G": 64, "MAX_G_GFX1250": own_cap})
     _run_patch(monkeypatch, backend)
-    assert (backend.MAX_G, backend.MAX_G_GFX1250) == (64, 160)
+    assert (backend.MAX_G, backend.MAX_G_GFX1250) == (64, own_cap)
+    assert bool(warnings) is warned
+    if warned:
+        assert f"128 local experts are over this Primus-Turbo's gfx1250 cap of {own_cap}" in warnings[0]
 
 
 @pytest.mark.parametrize("attrs", [{"MAX_G": 64}, {"MAX_G": 64, "MAX_G_GFX1250": 160}])
@@ -81,7 +100,7 @@ def test_other_architectures_still_hear_about_too_many_experts(monkeypatch, attr
 
 
 def test_flydsl_grouped_gemm_over_64_experts(monkeypatch):
-    turbo = pytest.importorskip("primus_turbo.pytorch")
+    turbo = _import_turbo()
     from primus_turbo.pytorch.core.utils import is_gfx1250
     from primus_turbo.pytorch.kernels.grouped_gemm import grouped_gemm_impl
 
