@@ -180,24 +180,54 @@ def test_missing_runtime_metadata_raises_rather_than_guessing(geometry):
         )
 
 
-def test_counts_model_flops_not_hardware_flops(geometry):
-    """The convention, asserted rather than documented.
+def test_counts_model_flops_not_hardware_flops():
+    """The convention, checked against an independent count: 3x one forward pass.
 
-    The formula's only backward factor is the 3x on the return, giving the
-    familiar 6x once each matmul term's own 2 is counted. If a recompute term
-    were ever added, this ratio would move and the number would stop being
-    comparable to the published model-FLOPs basis.
+    A tiny geometry's forward matmul FLOPs are summed by hand below (2 x m x n x k per
+    GEMM, 4 x S^2 x h for self-attention scores and values). Model FLOPs are exactly
+    3x that (1 forward + 2 backward); a recompute term or a different backward factor
+    in wan_flops would break the equality.
     """
-    kwargs = dict(
-        batch_size=1,
-        seqlen_sum=REFERENCE_QUERY_TOKENS,
-        seqlen_squared_sum=REFERENCE_QUERY_TOKENS**2,
-        cross_seqlen_sum=REFERENCE_CONTEXT_TOKENS,
-        cross_seqlen_product_sum=REFERENCE_QUERY_TOKENS * REFERENCE_CONTEXT_TOKENS,
+    g = WanGeometry(
+        num_layers=2,
+        hidden_size=8,
+        ffn_hidden_size=16,
+        num_attention_heads=2,
+        kv_channels=4,
+        num_query_groups=2,
+        crossattn_emb_size=8,
+        patch_spatial=2,
+        patch_temporal=1,
+        in_channels=4,
+        out_channels=4,
+        text_dim=6,
     )
-    total = wan_flops(geometry, **kwargs)
-    forward_only = total / 3
-    assert total == pytest.approx(3 * forward_only)
+    s, c, h, f, pv = 10, 3, 8, 16, 4  # query tokens, context tokens, hidden, ffn, patch volume
+    per_layer = (
+        2 * s * h * (3 * h)  # self-attention QKV projection
+        + 4 * s * s * h  # self-attention scores and weighted values
+        + 2 * s * h * h  # self-attention output projection
+        + 2 * s * h * h  # cross-attention Q projection
+        + 2 * c * h * (2 * h)  # cross-attention K and V projections of the context
+        + 4 * s * c * h  # cross-attention scores and weighted values
+        + 2 * s * h * h  # cross-attention output projection
+        + 2 * s * h * f * 2  # MLP up and down projections
+    )
+    forward = (
+        2 * per_layer
+        + 2 * s * 4 * pv * h  # patch embedding
+        + 2 * c * (6 * h + h * h)  # text embedding (two-layer projection)
+        + 2 * s * h * 4 * pv  # output head
+    )
+    total = wan_flops(
+        g,
+        batch_size=1,
+        seqlen_sum=s,
+        seqlen_squared_sum=s * s,
+        cross_seqlen_sum=c,
+        cross_seqlen_product_sum=s * c,
+    )
+    assert total == 3 * forward
 
 
 FLUX_SCHNELL_CONFIG = {
@@ -230,14 +260,23 @@ def test_flux_count_is_within_a_few_percent_of_the_measured_reference():
     It is low, not high, which understates our own throughput rather than
     flattering it. If this drifts, the number stops being publishable.
     """
+    # Skip only when nemo_automodel itself is absent: if it is present but flux_flops
+    # has moved or been renamed, the test must fail rather than skip.
+    pytest.importorskip("nemo_automodel")
     geometry = FluxGeometry.from_diffusers(_Config(FLUX_SCHNELL_CONFIG))
     tflop = flux_tflops_per_sample(geometry, image_tokens=4096, text_tokens=512)
-    if tflop is None:
-        pytest.skip("nemo_automodel is not importable in this environment")
+    assert tflop is not None, "nemo_automodel is importable but flux_flops is not"
 
     assert tflop == pytest.approx(218.21, abs=0.01)
     ratio = tflop / FLUX_MEASURED_TFLOP_PER_SAMPLE
     assert 0.95 < ratio < 1.0, f"flux_flops is {ratio:.3f} of the measured count"
+
+
+def test_token_helpers_reject_a_latent_the_patch_does_not_divide(geometry):
+    with pytest.raises(ValueError, match="not a positive multiple"):
+        geometry.query_tokens_per_sample(8, 61, 104)
+    with pytest.raises(ValueError, match="positive even"):
+        FluxGeometry.image_tokens_per_sample(127, 128)
 
 
 def test_non_square_spatial_patch_is_rejected():

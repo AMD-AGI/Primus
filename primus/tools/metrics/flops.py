@@ -83,6 +83,8 @@ class WanGeometry:
           spatial factors separately, and assumes a square spatial patch.
         """
         patch_size = list(getattr(config, "patch_size", (1, 2, 2)))
+        if len(patch_size) != 3:
+            raise ValueError(f"WanGeometry expects patch_size [t, h, w], got {patch_size!r}")
         patch_temporal, patch_h, patch_w = patch_size
         if patch_h != patch_w:
             raise ValueError(f"WanGeometry assumes a square spatial patch, got {patch_h}x{patch_w}")
@@ -110,10 +112,19 @@ class WanGeometry:
     def query_tokens_per_sample(self, latent_t: int, latent_h: int, latent_w: int) -> int:
         """Latent video geometry -> the query-token count one sample executes.
 
-        Patching divides the latent grid: the 14B reference workload's
-        ``24 x 60 x 104`` latent at patch ``[1, 2, 2]`` gives
-        the product of the patchified latent dimensions.
+        Patching divides the latent grid: a ``t x h x w`` latent at patch
+        ``[pt, p, p]`` executes ``(t / pt) * (h / p) * (w / p)`` query tokens. A
+        dimension the patch does not divide raises rather than silently
+        under-counting what the model executes.
         """
+        dims = (
+            (latent_t, self.patch_temporal),
+            (latent_h, self.patch_spatial),
+            (latent_w, self.patch_spatial),
+        )
+        for size, patch in dims:
+            if size <= 0 or size % patch:
+                raise ValueError(f"latent dimension {size} is not a positive multiple of patch {patch}")
         return (
             (latent_t // self.patch_temporal)
             * (latent_h // self.patch_spatial)
@@ -227,6 +238,9 @@ class FluxGeometry:
     @staticmethod
     def image_tokens_per_sample(latent_h: int, latent_w: int) -> int:
         """Latent grid -> image tokens. Flux packs 2x2, so a 128x128 latent is 4096 tokens."""
+        for size in (latent_h, latent_w):
+            if size <= 0 or size % 2:
+                raise ValueError(f"FLUX latent dimension {size} is not a positive even number")
         return (latent_h // 2) * (latent_w // 2)
 
 
@@ -255,10 +269,14 @@ def flux_tflops_per_sample(geometry: FluxGeometry, *, image_tokens: int, text_to
 
     The convention is model FLOPs: the ``6 * gbs`` base factor is 1 forward +
     2 backward, with no recompute term, matching the Wan basis above.
+
+    The count is taken at ``gbs=1``. ``flux_flops`` is not exactly linear in gbs
+    (one term carries a ``/ gbs``), so per-sample count x samples/s differs from the
+    batch count at the real gbs by about 0.02% of the total.
     """
     try:
         from nemo_automodel.components.utils.flops_utils import flux_flops
-    except Exception:
+    except ImportError:
         return None
 
     class _UpstreamConfig:
@@ -271,9 +289,7 @@ def flux_tflops_per_sample(geometry: FluxGeometry, *, image_tokens: int, text_to
     config.model_channels = text_tokens
     config.in_channels = geometry.in_channels
     config.vec_in_dim = geometry.pooled_projection_dim
-    # Per-sample, so gbs=1. Note flux_flops is not exactly linear in gbs: one
-    # term carries a `/ config.gbs`, which at gbs=1 adds a second copy of the
-    # image-embedding projection. That term is ~0.02% of the total.
+    # Per-sample: see the gbs note in the docstring.
     config.gbs = 1
     return flux_flops(config) / TFLOP
 

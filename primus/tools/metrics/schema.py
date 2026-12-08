@@ -15,7 +15,22 @@ This module lives under ``primus/`` rather than next to ``tools/auto_benchmark``
 deliberately. ``pyproject.toml`` ships ``packages = ["primus"]``, so anything in
 ``tools/`` is absent from an installed wheel -- and MAD's extractor consumes
 this from a Primus install, not from a source checkout.
+
+A TFLOP/s figure is meaningless without its convention: model FLOPs and hardware
+FLOPs differ under the activation checkpointing every benchmark config enables, so
+the convention travels as a tag beside the number. The tag, and the ``[PERF]`` line
+that carries it, are defined once in ``automodel_log`` -- the standard-library-only
+module that log readers load on their own -- and re-exported here so this stays the
+one place to look up a name.
 """
+
+from primus.tools.metrics.automodel_log import (  # noqa: F401  (re-exported)
+    PERF_LINE_PREFIX,
+    PERF_TFLOPS_PER_SAMPLE_KEY,
+    TFLOPS_CONVENTION_MODEL,
+    TFLOPS_CONVENTION_TAG,
+    format_perf_line,
+)
 
 # perf/samples_per_sec_per_gpu is the only name diffusion needs that the
 # existing namespace does not already define. It deliberately matches the key
@@ -27,12 +42,6 @@ PERF_TPS_TOKENS_PER_SEC_PER_GPU = "perf/tps_tokens_per_sec_per_gpu"
 PERF_SAMPLES_PER_SEC_PER_GPU = "perf/samples_per_sec_per_gpu"
 PERF_MAX_MEMORY_ALLOCATED_GB = "perf/max_memory_allocated_gb"
 
-# A TFLOP/s figure is meaningless without its convention: model FLOPs and
-# hardware FLOPs differ under the activation checkpointing every
-# benchmark config enables. Published as a tag beside the number so a reader can
-# tell the two apart rather than having to ask which one we meant.
-TFLOPS_CONVENTION_TAG = "tflops_convention"
-TFLOPS_CONVENTION_MODEL = "model_flops"
 
 # Per-backend record key -> canonical perf/* name. Consumers map through this table so
 # each metric is published under one name regardless of which backend produced
@@ -54,6 +63,8 @@ METRIC_SCHEMA = {
     "automodel": {
         "step_time_ms": PERF_ITERATION_TIME_MS,
         "samples_gpu": PERF_SAMPLES_PER_SEC_PER_GPU,
+        # Per-window peak on a parsed record; the run's peak (max over windows) in
+        # compute_averages' summary.
         "mem_gb": PERF_MAX_MEMORY_ALLOCATED_GB,
         # Absent from the recipe's own log line; derived from samples/s and the
         # ported per-sample FLOPs count. See primus/tools/metrics/flops.py.
@@ -78,8 +89,8 @@ def canonical_metrics(backend, stats):
     """Map one backend's stats dict onto the canonical perf/* metric names.
 
     Returns only the metrics the backend actually produced: a key whose value is
-    None is omitted rather than published as an empty metric. This is the single
-    translation point shared by MLflow logging, the release suite and MAD.
+    None is omitted rather than published as an empty metric. Works on a summary
+    from ``automodel_log.compute_averages`` and on a single parsed record alike.
     """
     mapping = METRIC_SCHEMA.get(backend, {})
     if not stats:
