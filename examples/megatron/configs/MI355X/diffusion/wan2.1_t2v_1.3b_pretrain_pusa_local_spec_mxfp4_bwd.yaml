@@ -22,8 +22,9 @@
 # bf16-forward recipe tracks the bf16 loss. Set mxfp4_forward_precision: mxfp4
 # for the pure MXFP4 recipe.
 #
-# Requires PRIMUS_TURBO_GEMM_BACKEND=fp4:AITER, set in the env: block below;
-# otherwise the MXFP4 linears raise on the preshuffle contract check.
+# PRIMUS_TURBO_GEMM_BACKEND=fp4:AITER, set in the env: block below, enables the
+# AITER preshuffle fast path; without it the MXFP4 linears still run, on
+# canonical operands, and rank 0 logs once that the fast path is off.
 #
 # This config and its te_spec / local_spec siblings differ ONLY in the
 # implementation and precision knobs, so their losses are directly comparable.

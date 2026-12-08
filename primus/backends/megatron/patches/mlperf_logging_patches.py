@@ -20,6 +20,7 @@ import os
 import sys
 import time
 
+from primus.backends.megatron.patches.training_log import training_log_args
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
@@ -345,10 +346,16 @@ def patch_mlperf_logging(ctx: PatchContext):
     _orig_training_log = megatron_training.training_log
     _first_training_log_call = [True]
 
-    def _mlperf_training_log(*args_tl, **kwargs_tl):
+    def _start_run():
         if _first_training_log_call[0]:
             _first_training_log_call[0] = False
             mlperf_logger.log_init_stop_run_start()
+
+    # Runs at the first training_log call even when light_log_sync_events writes the call a step later.
+    training_log_args.CALL_TIME_HOOKS.append(_start_run)
+
+    def _mlperf_training_log(*args_tl, **kwargs_tl):
+        _start_run()
 
         result = _orig_training_log(*args_tl, **kwargs_tl)
 

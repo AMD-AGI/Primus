@@ -53,8 +53,9 @@ Not supported here: context parallelism (diffusers' CP needs FSDP2), LoRA,
 ``fsdp.cpu_offload``, ``fsdp.overlap_param_gather: false`` below ZeRO-3 and a
 ``ddp:`` section. Activation checkpointing is off unless
 ``fsdp.activation_checkpointing`` turns it on (FSDP2 defaults it on), and then
-only Primus's whole-block checkpointing applies (FLUX.1, Ideogram-4): AutoModel
-skips its own on Megatron-FSDP. Checkpoint saving is untested on this path.
+only Primus's whole-block checkpointing applies (FLUX.1, FLUX.3, Ideogram-4): AutoModel
+skips its own on Megatron-FSDP. FLUX.3 has not been run on this path yet. Checkpoint
+saving is untested on this path.
 """
 from __future__ import annotations
 
@@ -267,7 +268,8 @@ def check_activation_checkpointing(wrapped, mesh_context) -> None:
     reads a ``MegatronFSDPConfig`` field the recipe's parser leaves unset, and the
     upstream parallelizers checkpoint in ``_apply``, which only FSDP2 calls. Primus's
     whole-block checkpointing runs before the strategy is dispatched, so it does
-    apply, for the models it exists for (FLUX.1, Ideogram-4).
+    apply, for the models it exists for (FLUX.1, FLUX.3, Ideogram-4). FLUX.3 has not
+    been run on this path yet.
     """
     if not getattr(mesh_context, "activation_checkpointing", False):
         return
@@ -281,7 +283,7 @@ def check_activation_checkpointing(wrapped, mesh_context) -> None:
     raise ValueError(
         f"fsdp.activation_checkpointing is on, but nothing in {name} was checkpointed: with "
         "fsdp.backend: megatron_fsdp only Primus's whole-block checkpointing applies (FLUX.1, "
-        "Ideogram-4), and AutoModel skips its own. Turn it off, or use fsdp.backend: fsdp2."
+        "FLUX.3, Ideogram-4), and AutoModel skips its own. Turn it off, or use fsdp.backend: fsdp2."
     )
 
 
