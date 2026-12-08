@@ -14,6 +14,8 @@ so every Primus-only MaxText config key is added here. From ROCm/maxtext release
 - ``jax_distributed_heartbeat_timeout_seconds`` (6d3eab29e)
 - ``use_turbo_grouped_gemm`` / ``turbo_grouped_gemm_backend`` / ``turbo_grouped_gemm_quant``
   plus their validation (a1efcbc98 .. 2fb48f50e)
+- ``use_turbo_deepep_dispatch`` / ``turbo_deepep_num_cu`` / ``turbo_deepep_fp8_dispatch`` /
+  ``turbo_deepep_fused_permute`` (Primus-Turbo DeepEP, see ``maxtext.moe.turbo_deepep``) plus their validation
 
 The fields live on a ``MaxTextConfig`` subclass that becomes the default
 ``config_class`` of ``pyconfig``. Fields that the installed MaxText already
@@ -64,6 +66,57 @@ def _new_fields(Field):
                 "primus_turbo build that provides primus_turbo.jax.lax.grouped_gemm_hipblaslt).",
             ),
         ),
+        "use_turbo_deepep_dispatch": (
+            bool,
+            Field(
+                False,
+                description="Use Primus-Turbo DeepEP for the expert-parallel MoE dispatch/combine instead of "
+                "ragged_all_to_all. Requires sparse_matmul=True, bfloat16 and one GPU per process (primus-cli launches "
+                "MaxText with torchrun when this is on); the DeepEP groups are runs of ici_expert_parallelism "
+                "consecutive processes (8: one node; 16, 32, ...: across nodes). The grouped-GEMM buffer is "
+                "ragged_buffer_factor x the balanced size (<= 0: worst case, never drops); pairs over it are "
+                "dropped before the dispatch (moe_dropless_fallback='step' replays such steps dropless).",
+            ),
+        ),
+        "turbo_deepep_num_cu": (
+            int,
+            Field(64, description="Compute units (channels x 2) the DeepEP dispatch/combine kernels use."),
+        ),
+        "turbo_deepep_fp8_dispatch": (
+            bool,
+            Field(
+                False,
+                description="Send the dispatched tokens as FP8 E4M3 with 1x128-block scales (half the dispatch "
+                "traffic); they arrive dequantized and the gradients stay bfloat16. Needs emb_dim % 128 == 0 and a "
+                "primus_turbo with primus_turbo.jax.lax.moe.moe_dispatch_fp8.",
+            ),
+        ),
+        "turbo_deepep_fused_permute": (
+            bool,
+            Field(
+                True,
+                description="Sort the received tokens into the grouped-GEMM layout and sum the expert outputs back "
+                "with Primus-Turbo's fused permute / unpermute kernels (when the primus_turbo build provides "
+                "primus_turbo.jax.lax.moe.permute_preprocess); False uses XLA sort / gather / reduce.",
+            ),
+        ),
+        "turbo_deepep_recv_token_factor": (
+            float,
+            Field(
+                0.0,
+                description="DeepEP receive-buffer rows per GPU as a multiple of its tokens (0: min(tokens x EP, "
+                "grouped-GEMM rows), which never drops). Smaller saves memory and the work on unused rows; tokens over "
+                "it are dropped before the dispatch. Needs a Primus-Turbo with moe_dispatch(num_worst_tokens).",
+            ),
+        ),
+        "remat_extra_saved_names": (
+            list,
+            Field(
+                default_factory=list,
+                description="Checkpoint names saved in addition to those of the minimal* remat policies, e.g. "
+                "moe_x_sorted, moe_routing_maps, moe_mlpwi_0, moe_mlpwi_1, mla_q, mla_kv.",
+            ),
+        ),
         "jax_distributed_heartbeat_timeout_seconds": (
             int,
             Field(
@@ -98,6 +151,122 @@ def _validate_turbo_grouped_gemm(config, DType):
     return config
 
 
+def _validate_turbo_deepep(config, DType, DecoderBlockType):
+    if not config.use_turbo_deepep_dispatch:
+        return config
+    from primus.backends.maxtext.kernels import turbo_deepep
+
+    prefix = "use_turbo_deepep_dispatch"
+    if not turbo_deepep.PATCHED:
+        raise ValueError(
+            f"{prefix} needs the maxtext.moe.turbo_deepep patch, which this MaxText does not support."
+        )
+    if not config.sparse_matmul:
+        raise ValueError(f"{prefix} requires sparse_matmul=True.")
+    if config.dtype != DType.BFLOAT16:
+        raise ValueError(f"{prefix} requires dtype=bfloat16, got {config.dtype}.")
+    if config.use_ring_of_experts:
+        raise ValueError(f"{prefix} is not compatible with use_ring_of_experts.")
+    if config.num_moe_emb_chunks > 0:
+        raise ValueError(f"{prefix} does not support num_moe_emb_chunks > 0.")
+    if config.decoder_block == DecoderBlockType.LLAMA4:
+        raise ValueError(f"{prefix} does not support the Llama4 MoE routing.")
+    if config.ici_tensor_parallelism * config.dcn_tensor_parallelism > 1:
+        raise ValueError(f"{prefix} does not support tensor parallelism.")
+    if config.dcn_expert_parallelism > 1:
+        raise ValueError(
+            f"{prefix} takes expert parallelism from ici_expert_parallelism over one-GPU processes "
+            "(dcn_expert_parallelism must be 1; for EP across nodes set ici_expert_parallelism to 16, 32, ...)."
+        )
+    if config.moe_dropless_fallback == "layer":
+        raise ValueError(f"{prefix} supports moe_dropless_fallback None or 'step', not 'layer'.")
+    import jax
+
+    if jax.local_device_count() != 1:
+        raise ValueError(
+            f"{prefix} needs one GPU per process ({jax.local_device_count()} visible): primus-cli launches MaxText "
+            "with torchrun when DeepEP is on (Primus-Turbo's in-process DeepEP mode is not supported)."
+        )
+    num_ep, nproc = config.ici_expert_parallelism, jax.process_count()
+    if num_ep < 2 or nproc % num_ep:
+        raise ValueError(
+            f"{prefix} needs ici_expert_parallelism >= 2 dividing the number of processes, got "
+            f"ici_expert_parallelism={num_ep}, {nproc} processes."
+        )
+    if num_ep > 8 and num_ep % 8:
+        raise ValueError(
+            f"{prefix}: expert parallelism across nodes needs whole nodes (a multiple of 8), got {num_ep}."
+        )
+    if num_ep > 8 and config.turbo_deepep_num_cu > 32:
+        # more CUs: the internode kernels stall (160) or fault (48, 64: HSA_STATUS_ERROR_MEMORY_FAULT); Megatron
+        # enforces the same limit
+        raise ValueError(
+            f"{prefix}: DeepEP across nodes needs turbo_deepep_num_cu <= 32, got {config.turbo_deepep_num_cu}."
+        )
+    if config.num_slices > 1:
+        raise ValueError(
+            f"{prefix} lays the mesh out over one-GPU processes as one slice (num_slices: 1, other axes in ici_*), "
+            f"got num_slices={config.num_slices}."
+        )
+    if config.num_experts % config.ici_expert_parallelism != 0:
+        raise ValueError(f"{prefix} requires num_experts divisible by ici_expert_parallelism.")
+    try:
+        import primus_turbo.jax.lax.moe as turbo_moe
+    except ImportError as e:
+        raise ValueError(f"{prefix} requires a primus_turbo build with the DeepEP JAX bindings.") from e
+    if config.turbo_deepep_recv_token_factor:
+        if not 1.0 < config.turbo_deepep_recv_token_factor <= config.ici_expert_parallelism:
+            raise ValueError(
+                f"turbo_deepep_recv_token_factor must be in (1, ici_expert_parallelism], "
+                f"got {config.turbo_deepep_recv_token_factor}."
+            )
+        if not turbo_deepep._sized_recv_api():
+            raise ValueError(
+                "turbo_deepep_recv_token_factor requires a Primus-Turbo with moe_dispatch(num_worst_tokens=...)."
+            )
+    if config.turbo_deepep_fp8_dispatch:
+        if not hasattr(turbo_moe, "moe_dispatch_fp8"):
+            raise ValueError("turbo_deepep_fp8_dispatch requires primus_turbo.jax.lax.moe.moe_dispatch_fp8.")
+        if config.emb_dim % 128:
+            raise ValueError(f"turbo_deepep_fp8_dispatch requires emb_dim % 128 == 0, got {config.emb_dim}.")
+    # DeepEP's setup exchanges IPC handles between the processes, so it must run eagerly, before tracing
+    turbo_deepep.setup(config.emb_dim, config.turbo_deepep_num_cu, config.ici_expert_parallelism)
+    return config
+
+
+def _validate_moe_dropless_fallback_deepep(orig):
+    """MaxText allows moe_dropless_fallback='step' only on the ring-of-experts ragged-sort path; DeepEP supports it too."""
+
+    def validate_moe_dropless_fallback(self):
+        if not (self.use_turbo_deepep_dispatch and self.moe_dropless_fallback == "step"):
+            return orig(self)
+        if self.ragged_buffer_factor <= 0:
+            raise ValueError("moe_dropless_fallback='step' requires ragged_buffer_factor > 0.0.")
+        if self.enable_diloco or self.compiled_trainstep_file:
+            raise ValueError(
+                "moe_dropless_fallback='step' is not supported with enable_diloco or compiled_trainstep_file."
+            )
+        if self.optimizer_memory_host_offload or self.parameter_memory_host_offload:
+            raise ValueError("moe_dropless_fallback='step' is not supported with host offload.")
+
+    return validate_moe_dropless_fallback
+
+
+def _validate_rrbf_probe_deepep(orig):
+    """MaxText allows log_required_ragged_buffer_factor only on the ring-of-experts path; DeepEP reports it too."""
+
+    def validate_retry_dropless_first_steps_and_first_phase_buffer(self):
+        if not (self.use_turbo_deepep_dispatch and self.log_required_ragged_buffer_factor):
+            return orig(self)
+        object.__setattr__(self, "log_required_ragged_buffer_factor", False)
+        try:
+            return orig(self)
+        finally:
+            object.__setattr__(self, "log_required_ragged_buffer_factor", True)
+
+    return validate_retry_dropless_first_steps_and_first_phase_buffer
+
+
 def _rebind_default_config_class(pyconfig, old_cls, new_cls) -> None:
     for name in ("initialize", "initialize_pydantic", "_initialize_pydantic", "_prepare_for_pydantic"):
         fn = getattr(pyconfig, name, None)
@@ -110,7 +279,7 @@ def _rebind_default_config_class(pyconfig, old_cls, new_cls) -> None:
     patch_id=_PATCH_ID,
     backend="maxtext",
     phase="setup",
-    description="Add the Primus MaxText config keys (expert_balance, heartbeat timeout, turbo grouped GEMM) to MaxTextConfig",
+    description="Add the Primus MaxText config keys (expert_balance, heartbeat timeout, turbo grouped GEMM, turbo DeepEP) to MaxTextConfig",
     condition=lambda ctx: True,
     priority=10,
 )
@@ -140,6 +309,11 @@ def patch_maxtext_config_fields(ctx: PatchContext) -> None:
             lambda self: _validate_turbo_grouped_gemm(self, types.DType)
         )
 
+    if "use_turbo_deepep_dispatch" in missing:
+        validators["_primus_validate_turbo_deepep"] = model_validator(mode="after")(
+            lambda self: _validate_turbo_deepep(self, types.DType, types.DecoderBlockType)
+        )
+
     new_cls = create_model(
         "MaxTextConfig",
         __base__=base_cls,
@@ -147,6 +321,16 @@ def patch_maxtext_config_fields(ctx: PatchContext) -> None:
         __validators__=validators,
         **missing,
     )
+    if "use_turbo_deepep_dispatch" in missing and hasattr(base_cls, "validate_moe_dropless_fallback"):
+        new_cls.validate_moe_dropless_fallback = _validate_moe_dropless_fallback_deepep(
+            base_cls.validate_moe_dropless_fallback
+        )
+    if "use_turbo_deepep_dispatch" in missing and hasattr(
+        base_cls, "validate_retry_dropless_first_steps_and_first_phase_buffer"
+    ):
+        new_cls.validate_retry_dropless_first_steps_and_first_phase_buffer = _validate_rrbf_probe_deepep(
+            base_cls.validate_retry_dropless_first_steps_and_first_phase_buffer
+        )
     new_cls.__qualname__ = base_cls.__qualname__
     new_cls.__primus_fields__ = True
     _rebind_default_config_class(pyconfig, base_cls, new_cls)

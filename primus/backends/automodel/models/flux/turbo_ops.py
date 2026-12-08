@@ -11,6 +11,8 @@ import logging
 from types import ModuleType
 from typing import Optional
 
+from primus.backends.automodel import turbo_ops as _shared
+
 logger = logging.getLogger(__name__)
 
 
@@ -18,15 +20,13 @@ def turbo_ops(tag: str, *names: str, gain_on_gfx950_only: bool = False) -> Optio
     """``primus_turbo.pytorch.ops`` if it has every one of ``names``, else None after logging why the
     ``tag`` patch is not applied. With ``gain_on_gfx950_only`` the patch also declines on other GPUs: the ops
     run there too (eager PyTorch arithmetic) but are faster than the unfused path only on gfx950."""
+    ops = _shared.turbo_ops(tag, *names)  # the import and the op check, shared with the Wan patches
+    if ops is None:
+        return None
     try:
-        import primus_turbo.pytorch.ops as ops
         from primus_turbo.pytorch.core.utils import is_gfx950
     except ImportError as exc:
         logger.warning("[%s] Primus-Turbo is not importable (%s); not applied.", tag, exc)
-        return None
-    missing = [name for name in names if not hasattr(ops, name)]
-    if missing:
-        logger.warning("[%s] this Primus-Turbo has no %s; not applied.", tag, ", ".join(missing))
         return None
     if gain_on_gfx950_only and not is_gfx950():
         logger.warning("[%s] Primus-Turbo's %s gain only on gfx950; not applied.", tag, ", ".join(names))
