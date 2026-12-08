@@ -6,22 +6,32 @@
 
 """Top-k sparse attention kernels (``dsa_sparse_attention_kernel``).
 
-On CPU: the index form, the limits, the attention's dispatch (the index form to the kernels, the mask rebuilt for
-the eager path when they cannot take the call), the fallbacks and the shipped files against their checksums.
+On CPU: the index form, the limits, the attention's dispatch (the index form to the kernels, the mask rebuilt once
+for the eager path when they cannot take the call), the fallbacks, the shipped files against their checksums and
+their launch layout against the objects' own notes, and the wrapper (``kernel.py``) on a stand-in HIP runtime: the
+launches it packs, the return codes it classifies, a backward whose launch is refused.
 On MI355X: the kernels against the eager path, forward and backward: each of the output and the three gradients no
 further from an fp32 reference than twice the eager bf16 path's error on the same call (max absolute error over the
 reference's largest magnitude), with a small absolute slack."""
 
+import ctypes
 import dataclasses
 import hashlib
+import logging
+import struct
+import subprocess
+import sys
 import types
+import weakref
 from pathlib import Path
 
 import pytest
 import torch
 
 import primus.backends.megatron.core.transformer.mistral_large4.attention as attention
+import primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel as k1
 import primus.backends.megatron.core.transformer.mistral_large4.dsa_sparse_attention_kernel as k2
+import primus.backends.megatron.core.transformer.mistral_large4.hip_errors as hip_errors
 from primus.backends.megatron.core.transformer.mistral_large4.attention import (
     sparse_topk_attention,
     topk_keep_mask,
@@ -42,6 +52,7 @@ requires_gfx950 = pytest.mark.skipif(
 @pytest.fixture(autouse=True)
 def _fresh_state(monkeypatch):
     monkeypatch.setattr(k2, "_FAILED", set())
+    monkeypatch.setattr(k2, "_NOTED", set())
 
 
 def _topk(s, device, seed=0):
@@ -233,7 +244,7 @@ class _FakeArm:
     the eager attention in fp32 on the slice it is given, so a result depends only on that slice."""
 
     def __init__(self, s, fail_at=None, error=None):
-        self.s, self.fwds, self.bwds, self.calls = s, [], 0, 0
+        self.s, self.fwds, self.bwds, self.calls, self.masks = s, [], 0, 0, []
         self.fail_at, self.error = fail_at, error
 
     def _guard(self, t, shape, dtype=torch.bfloat16):
@@ -242,7 +253,7 @@ class _FakeArm:
             t.stride(),
         )
 
-    def fwd(self, q, k, v, idx):
+    def fwd(self, q, k, v, idx, mask=None):
         s = self.s
         for t in (q, k, v):
             self._guard(t, (s, 1, H, D))
@@ -250,7 +261,9 @@ class _FakeArm:
         if self.fail_at is not None and len(self.fwds) == self.fail_at:
             raise self.error
         self.fwds.append((q.data_ptr(), idx.data_ptr()))
-        mask = topk_keep_mask(idx, s, _causal(s, q.device))
+        if mask is None:  # the key mask is built from idx only: a given one is the same idx's, reused
+            mask = topk_keep_mask(idx, s, _causal(s, q.device))
+            self.masks.append(idx.data_ptr())
         with torch.no_grad():
             o = sparse_topk_attention(q.float(), k.float(), v.float(), mask, SCALE).to(torch.bfloat16)
             lse = _lse(q, k, mask)
@@ -327,6 +340,8 @@ def test_a_micro_batch_or_more_heads_is_its_slices_8_head_batch_1_calls(monkeypa
     got = _fwd_bwd(lambda a, bb, c: k2.dsa_sparse_attention(a, bb, c, idx, SCALE), q, k, v, g)
     n = len(_slices(h, b))
     assert len(arm.fwds) == n and arm.bwds == n and arm.calls == 0  # one forward and backward per slice
+    # one key mask per batch element, built from its own index rows and shared by its head groups
+    assert arm.masks == [idx[i : i + 1].data_ptr() for i in range(b)]
     assert len({p for _, p in arm.fwds}) == b  # each element's index rows, shared by its head groups
     assert tuple(got[0].shape) == (s, b, h * D) and got[0].dtype == torch.bfloat16
     with torch.no_grad():
@@ -468,6 +483,343 @@ def test_the_attention_keeps_the_index_form_at_micro_batch_2_and_16_heads(monkey
     assert torch.equal(got, eager)
 
 
+def _declines_layer(heads=16):
+    return types.SimpleNamespace(
+        config=types.SimpleNamespace(dsa_sparse_attention_kernel=True, attention_dropout=0.0, bf16=True),
+        _cached=attention.MistralLarge4Attention._cached,
+        training=True,
+        num_attention_heads_per_partition=heads,
+        softmax_scale=SCALE,
+    )
+
+
+def test_a_declined_index_form_builds_the_eager_mask_once_for_the_layers_sharing_it(monkeypatch):
+    """The kernels decline every call (a device turned off, a refused call, graph capture): the full layer, its
+    shared layers and a recompute of either, all on the same index form, run the eager path on one mask built once
+    from it, on the stage's cached causal mask; the next full layer's top-k drops it."""
+    s, b = 2304, 2
+    topk = torch.cat([_topk(s, "cpu", seed=i) for i in range(b)])
+    monkeypatch.setattr(attention, "index_form_wanted", lambda *a: True)
+    monkeypatch.setattr(attention, "dsa_sparse_attention", lambda *a: None)
+    built, causal, seen = [], [], []
+    real_mask, real_causal = attention.topk_keep_mask, attention._causal_keep
+    monkeypatch.setattr(attention, "topk_keep_mask", lambda *a: built.append(a[0].dtype) or real_mask(*a))
+    monkeypatch.setattr(attention, "_causal_keep", lambda *a: causal.append(a[0]) or real_causal(*a))
+    marker = torch.zeros(s, b, 16 * D)
+    monkeypatch.setattr(
+        attention, "sparse_topk_attention", lambda q, k, v, keep, sc: seen.append(keep) or marker
+    )
+    core = attention.MistralLarge4Attention._sparse_core
+    layer, ctx = _declines_layer(), {"keep": {}}
+    q = k = v = torch.zeros(s, b, 16, D, dtype=torch.bfloat16)  # read only by the stand-ins
+
+    idx = attention.MistralLarge4Attention._build_keep(layer, ctx, topk, 0)
+    assert idx.dtype == torch.int32 and ctx["keep"] == {0: idx}
+    store = attention._eager_store(ctx)
+    for _ in range(3):  # the full layer and two shared layers
+        assert core(_module(), q, k, v, idx, softmax_scale=SCALE, eager=store) is marker
+    # a checkpointed core attention's recompute: the same index form under another tensor object, the store weak
+    assert core(_module(), q, k, v, idx.detach(), softmax_scale=SCALE, eager=weakref.ref(store)) is marker
+    assert built == [torch.int32] and causal == [s]  # one [b, s, s] mask, one causal mask
+    assert len(seen) == 4 and all(m is seen[0] for m in seen)
+    assert torch.equal(seen[0], real_mask(topk, s, _causal(s, "cpu")))  # the top-k's own keep mask
+
+    # the next full layer's index form: the held mask is dropped first, the next decline builds once more
+    idx2 = attention.MistralLarge4Attention._build_keep(layer, ctx, topk.flip(0), 2)
+    assert store.keep is None and attention._eager_store(ctx) is store
+    core(_module(), q, k, v, idx2, softmax_scale=SCALE, eager=store)
+    core(_module(), q, k, v, idx2, softmax_scale=SCALE, eager=store)
+    assert built == [torch.int32] * 2 and causal == [s]  # the causal mask stays cached
+    assert torch.equal(seen[-1], real_mask(topk.flip(0), s, _causal(s, "cpu")))
+    # a layer that keeps the bool mask uses the same cached causal mask
+    monkeypatch.setattr(attention, "index_form_wanted", lambda *a: False)
+    keep = attention.MistralLarge4Attention._build_keep(layer, ctx, topk, 4)
+    assert keep.dtype == torch.bool and causal == [s] and ctx["causal_keep"] is store.causal(s, "cpu")
+    assert store.keep is None  # one live [b, s, s] mask per stage
+
+    # a recompute whose forward context is gone (the weak store dead), or a direct call: for that call only
+    dead = weakref.ref(attention._EagerKeep())
+    assert dead() is None
+    core(_module(), q, k, v, idx, softmax_scale=SCALE, eager=dead)
+    core(_module(), q, k, v, idx, softmax_scale=SCALE)
+    assert len(built) == 5
+
+
+# ---- CPU: the wrapper (kernel.py) on a stand-in HIP runtime ---------------------------------------------------------
+
+kernel = k2._kernel
+ABI = kernel._load_abi()
+
+
+def _unpack(name, params):
+    """A launch's packed argument block read back: a tensor as (data pointer, element count), a scalar as its int."""
+    out, i = [], 0
+    for _, kind in ABI.KERNELS[name]["args"]:
+        if kind == ABI.T:
+            ptr = ctypes.cast(params[i], ctypes.POINTER(ctypes.c_void_p)).contents.value
+            out.append((ptr, ctypes.cast(params[i + 1], ctypes.POINTER(ctypes.c_int32)).contents.value))
+            i += 2
+        else:
+            out.append(ctypes.cast(params[i], ctypes.POINTER(ctypes.c_int32)).contents.value)
+            i += 1
+    assert i == len(params)
+    return out
+
+
+class _Runtime:
+    """A stand-in for the HIP runtime's module interface: ``hipModuleLaunchKernel`` records each launch (kernel,
+    grid, block, arguments read back) and returns ``codes.get(kernel, 0)``; ``hipGetLastError`` counts the clears.
+    """
+
+    def __init__(self, codes=None):
+        self.codes, self.launches, self.cleared = dict(codes or {}), [], 0
+        self.funcs = {name: ctypes.c_void_p(n + 1) for n, name in enumerate(ABI.KERNELS)}
+        self._names = {fn.value: name for name, fn in self.funcs.items()}
+
+    def hipModuleLaunchKernel(self, fn, gx, gy, gz, bx, by, bz, shared, stream, params, extra):
+        name = self._names[fn.value]
+        assert (by, bz, shared, extra) == (1, 1, 0, None)
+        self.launches.append((name, (gx, gy, gz), bx, _unpack(name, params)))
+        return self.codes.get(name, 0)
+
+    def hipGetLastError(self):
+        self.cleared += 1
+        return 0
+
+    def args(self, name):
+        """Each launch of ``name``: its arguments by the table's names."""
+        names = [a for a, _ in ABI.KERNELS[name]["args"]]
+        return [dict(zip(names, vals)) for n, _, _, vals in self.launches if n == name]
+
+
+def _cpu_arm(monkeypatch, s, rt):
+    """``kernel.build``'s ``f`` for (s, 1, 8) on the CPU, its launches made through ``rt``."""
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda d=None: types.SimpleNamespace(cuda_stream=0))
+    dev = torch.device("cpu")
+    return kernel._wrap(s, 1, H, dev, kernel._launcher(rt, rt.funcs, ABI, dev))
+
+
+def _run_wrapper(monkeypatch, rt):
+    """``dsa_sparse_attention`` on the real ``_arm`` and wrapper, its launches made through ``rt``."""
+    monkeypatch.setattr(k2, "_available", lambda x: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(k2, "_ARMS", {})
+    monkeypatch.setattr(kernel, "build", lambda s, b, h, d: _cpu_arm(monkeypatch, s, rt))
+
+
+def test_both_kernel_packages_share_one_hip_error_rule():
+    assert kernel.KernelError is k1._kernel.KernelError is k2.KernelError is hip_errors.KernelError
+    assert (
+        hip_errors.STICKY == frozenset([214, 700, 702, 709, 710, 719, 999]) and hip_errors.OUT_OF_MEMORY == 2
+    )
+
+
+def _load_hip(rc_load, rc_function=0):
+    cleared = []
+    hip = types.SimpleNamespace(
+        hipModuleLoadData=lambda m, i: rc_load,
+        hipModuleGetFunction=lambda f, m, n: rc_function,
+        hipGetLastError=lambda: cleared.append(1) or rc_load,
+    )
+    return hip, cleared
+
+
+def test_a_refused_load_clears_the_runtimes_last_error():
+    hip, cleared = _load_hip(1)  # hipErrorInvalidValue
+    with pytest.raises(k2.KernelError, match="refused the code object k2v0_mask.co"):
+        kernel._load(hip, ABI.KERNELS["mask"])
+    assert cleared == [1]  # torch's next launch check does not see it
+    hip, cleared = _load_hip(0, rc_function=500)  # hipErrorNotFound
+    with pytest.raises(k2.KernelError, match="no kernel k2v0_mask_kernel"):
+        kernel._load(hip, ABI.KERNELS["mask"])
+    assert cleared == [1]
+
+
+@pytest.mark.parametrize(
+    "rc", [214, 700, 702, 709, 710, 719, 999]
+)  # ECC, illegal address, launch timeout, context destroyed, assert, launch failure, unknown
+def test_a_sticky_fault_surfacing_at_a_load_is_raised_and_not_cleared(rc):
+    hip, cleared = _load_hip(rc)
+    with pytest.raises(RuntimeError, match="device fault") as err:
+        kernel._load(hip, ABI.KERNELS["fwd"])
+    assert not isinstance(err.value, k2.KernelError) and cleared == []
+
+
+def test_out_of_memory_at_a_load_is_raised_and_cleared_not_a_fallback():
+    """hipErrorOutOfMemory (2) is no refusal: the eager path needs more memory, so it is raised (cleared first)."""
+    hip, cleared = _load_hip(2)
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="out of memory"):
+        kernel._load(hip, ABI.KERNELS["fwd"])
+    assert cleared == [1]
+
+
+@pytest.mark.parametrize(
+    "rc,error,cleared",
+    [(1, k2.KernelError, 1), (701, k2.KernelError, 1), (2, torch.cuda.OutOfMemoryError, 1)]
+    + [(rc, RuntimeError, 0) for rc in (700, 719)],
+)
+def test_a_launch_is_classified_as_a_load_is(monkeypatch, rc, error, cleared):
+    s = 256
+    rt = _Runtime({"fwd": rc})
+    f = _cpu_arm(monkeypatch, s, rt)
+    q, k, v = _qkv(s, "cpu")
+    with pytest.raises(error) as err:
+        f.fwd(q, k, v, torch.zeros(1, s, TOPK, dtype=torch.int32))
+    assert (error is not RuntimeError or not isinstance(err.value, k2.KernelError)) and rt.cleared == cleared
+
+
+def test_the_wrapper_packs_each_launch_as_the_table_lays_it_out(monkeypatch):
+    s = 512
+    rt = _Runtime()
+    f = _cpu_arm(monkeypatch, s, rt)
+    q, k, v = (t.requires_grad_() for t in _qkv(s, "cpu"))
+    idx = torch.zeros(1, s, TOPK, dtype=torch.int32)
+    o, lse = f(q, k, v, idx)
+    o.backward(torch.ones_like(o))
+    assert [n for n, *_ in rt.launches] == ["mask", "fwd", "delta", "kvqo"]
+    assert all(block == ABI.KERNELS[n]["block"] for n, _, block, _ in rt.launches)
+    (mask,) = rt.args("mask")
+    (fwd,) = rt.args("fwd")
+    (kvqo,) = rt.args("kvqo")
+    assert mask["idx"] == (idx.data_ptr(), idx.numel()) and mask["seq_len"] == s
+    assert mask["mask"][1] == s * (s // 32)  # [1, s, s/32] int32
+    assert fwd["q"] == (q.data_ptr(), q.numel()) and fwd["o"] == (o.data_ptr(), o.numel())
+    assert fwd["lse"] == (lse.data_ptr(), lse.numel()) and fwd["mask"] == mask["mask"]
+    assert fwd["stride_q_n"] == fwd["stride_kv_n"] == H * D and fwd["head_dim"] == D
+    assert kvqo["mask"] == mask["mask"] and kvqo["nl2"] == fwd["nl2"] and kvqo["dq"][1] == q.numel()
+
+
+@pytest.mark.parametrize("h,b", [(16, 1), (8, 2), (32, 2)])
+def test_the_slice_loop_builds_each_elements_key_bitmask_once(monkeypatch, h, b):
+    """One mask launch per batch element, from that element's index rows; every forward and backward launch of its
+    head groups reads that one bitmask, and the call saves one bitmask per element (and one row term per slice).
+    """
+    s = 256
+    rt = _Runtime()
+    f = _cpu_arm(monkeypatch, s, rt)
+    q, k, v = (t.requires_grad_() for t in _qkv(s, "cpu", b=b, h=h))
+    idx = torch.zeros(b, s, TOPK, dtype=torch.int32)
+    o, _ = k2._Slices.apply(f, q, k, v, idx)
+    n = len(_slices(h, b))
+    assert (
+        len(o.grad_fn.saved_tensors) == 4 + b + n
+    )  # q, k, v, o, a bitmask per element, a row term per slice
+    o.backward(torch.ones_like(o))
+    masks = rt.args("mask")
+    assert [m["idx"][0] for m in masks] == [idx[i : i + 1].data_ptr() for i in range(b)]
+    assert len({m["mask"] for m in masks}) == b
+    fwds, kvqos = rt.args("fwd"), rt.args("kvqo")
+    assert len(fwds) == len(kvqos) == len(rt.args("delta")) == n
+    for (i, _), fw, bw in zip(_slices(h, b), fwds, kvqos):
+        assert fw["mask"] == bw["mask"] == masks[i]["mask"]
+
+
+@pytest.mark.parametrize("h,b", [(8, 1), (16, 2)])  # one call on the inputs; the slice loop
+def test_a_refused_backward_launch_fails_the_step_and_turns_the_device_off(monkeypatch, caplog, h, b):
+    """A backward launch the runtime refuses cannot fall back (the forward ran on the kernels): the error propagates
+    out of backward(), the device is turned off (later forwards return None and the eager path runs), and a warning
+    is logged once, also when a second micro-batch's backward fails the same way."""
+    s = 2304
+    rt = _Runtime({"kvqo": 1})
+    _run_wrapper(monkeypatch, rt)
+    q, k, v = (t.requires_grad_() for t in _qkv(s, "cpu", b=b, h=h))
+    idx = torch.zeros(b, s, TOPK, dtype=torch.int32)
+    outs = [k2.dsa_sparse_attention(q, k, v, idx, SCALE) for _ in range(2)]  # two micro-batches in flight
+    assert all(o is not None for o in outs) and not k2._FAILED
+    with caplog.at_level(logging.INFO, logger=k2.__name__):
+        for o in outs:
+            with pytest.raises(k2.KernelError, match="launch of kvqo"):
+                o.sum().backward()
+    assert k2._FAILED == {0} and rt.cleared == 2
+    warned = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warned) == 1 and "backward launch failed" in warned[0].getMessage(), caplog.records
+    launched = len(rt.launches)
+    assert k2.dsa_sparse_attention(q, k, v, idx, SCALE) is None and len(rt.launches) == launched
+
+
+def _msgpack(data, i=0):
+    """``(value, next offset)``: the MessagePack subset an AMDGPU code object's metadata note uses."""
+    c = data[i]
+    i += 1
+    if c <= 0x7F or c >= 0xE0:
+        return (c if c <= 0x7F else c - 0x100), i
+    if c in (0xC0, 0xC2, 0xC3):
+        return {0xC0: None, 0xC2: False, 0xC3: True}[c], i
+    fixed = {0xCA: ">f", 0xCB: ">d", 0xCC: ">B", 0xCD: ">H", 0xCE: ">I", 0xCF: ">Q"}
+    fixed.update({0xD0: ">b", 0xD1: ">h", 0xD2: ">i", 0xD3: ">q"})
+    if c in fixed:
+        return struct.unpack_from(fixed[c], data, i)[0], i + struct.calcsize(fixed[c])
+    sized = {0xC4: ">B", 0xC5: ">H", 0xC6: ">I", 0xD9: ">B", 0xDA: ">H", 0xDB: ">I"}
+    sized.update({0xDC: ">H", 0xDD: ">I", 0xDE: ">H", 0xDF: ">I"})
+    if c in sized:
+        n = struct.unpack_from(sized[c], data, i)[0]
+        i += struct.calcsize(sized[c])
+    elif 0x80 <= c <= 0x9F:
+        n = c & 0x0F
+    elif 0xA0 <= c <= 0xBF:
+        n = c & 0x1F
+    else:
+        raise ValueError("MessagePack type 0x%02x" % c)
+    if c in (0xC4, 0xC5, 0xC6):
+        return bytes(data[i : i + n]), i + n
+    if 0xA0 <= c <= 0xBF or c in (0xD9, 0xDA, 0xDB):
+        return bytes(data[i : i + n]).decode(), i + n
+    out = []
+    for _ in range(n * (2 if (0x80 <= c <= 0x8F or c in (0xDE, 0xDF)) else 1)):
+        x, i = _msgpack(data, i)
+        out.append(x)
+    return (dict(zip(out[::2], out[1::2])) if (0x80 <= c <= 0x8F or c in (0xDE, 0xDF)) else out), i
+
+
+def _amdgpu_metadata(path):
+    """The code object's ``NT_AMDGPU_METADATA`` note (ELF64 ``SHT_NOTE`` sections), decoded."""
+    data = path.read_bytes()
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    shentsize, shnum = struct.unpack_from("<HH", data, 58)
+    for n in range(shnum):
+        _, kind, _, _, off, size = struct.unpack_from("<IIQQQQ", data, shoff + n * shentsize)
+        j = off
+        while kind == 7 and j < off + size:
+            namesz, descsz, note = struct.unpack_from("<III", data, j)
+            j += 12
+            name = data[j : j + namesz].rstrip(b"\0")
+            j += (namesz + 3) // 4 * 4
+            if name == b"AMDGPU" and note == 32:
+                return _msgpack(data[j : j + descsz])[0]
+            j += (descsz + 3) // 4 * 4
+    raise AssertionError("no AMDGPU metadata note in %s" % path)
+
+
+def _notes(value, indent=0):
+    """The metadata as ``llvm-readelf --notes`` prints it (YAML, the keys in their stored order)."""
+    pad, out = " " * indent, []
+    items = value.items() if isinstance(value, dict) else [("-", x) for x in value]
+    for key, x in items:
+        sep = "" if key == "-" else ":"
+        if isinstance(x, (dict, list)):
+            out.append("%s%s%s\n%s" % (pad, key, sep, _notes(x, indent + 2)))
+        else:
+            out.append("%s%s%s %s\n" % (pad, key, sep, x))
+    return "".join(out)
+
+
+def test_the_launch_layout_matches_the_shipped_objects_notes(tmp_path):
+    """``check_abi.py`` (the build's check of ``k2v0_abi.py``, which the wrapper packs launches by, against each
+    object's notes) on the shipped code objects, their metadata notes read without the ROCm toolchain; a layout
+    that differs from an object's is caught."""
+    for spec in ABI.KERNELS.values():
+        meta = _amdgpu_metadata(KDIR / spec["file"])
+        (tmp_path / spec["file"].replace(".co", ".notes")).write_text(_notes(meta))
+    check = [sys.executable, "-I", "-B", str(KDIR / "check_abi.py"), str(tmp_path)]
+    run = subprocess.run(check, capture_output=True, text=True)
+    assert run.returncode == 0 and run.stdout.count(" OK") == len(ABI.KERNELS), run.stdout + run.stderr
+    notes = tmp_path / "k2v0_mask.notes"
+    notes.write_text(notes.read_text().replace(".kernarg_segment_size: ", ".kernarg_segment_size: 1", 1))
+    run = subprocess.run(check, capture_output=True, text=True)
+    assert run.returncode == 1 and "mask entries" in run.stdout and "DIFFERS" in run.stdout, run.stdout
+
+
 # ---- MI355X -------------------------------------------------------------------------------------------------------
 
 
@@ -550,18 +902,6 @@ def test_the_attention_runs_the_kernels_end_to_end(monkeypatch):
         assert 0 < _err(x, e.float()) < 0.05, name  # the same attention, bf16 apart
 
 
-def test_a_failed_backward_launch_turns_the_device_off(monkeypatch):
-    f = types.SimpleNamespace()
-    monkeypatch.setattr(k2, "_ARMS", {})
-    fake_kernel = types.SimpleNamespace(build=lambda s, b, h, d: f)
-    monkeypatch.setitem(__import__("sys").modules, k2.__name__ + ".kernel", fake_kernel)
-    monkeypatch.setattr(k2, "kernel", fake_kernel, raising=False)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    assert k2._arm(2304, torch.device("cpu")) is f
-    f.on_failure()
-    assert k2._FAILED == {0}
-
-
 @requires_gfx950
 @pytest.mark.parametrize("h,b", [(8, 2), (16, 1), (16, 2), (32, 1), (32, 2), (16, 4)])
 def test_a_micro_batch_or_more_heads_is_bitwise_its_slices_kernel_calls(h, b):
@@ -601,9 +941,9 @@ def test_a_micro_batch_or_more_heads_is_bitwise_its_slices_kernel_calls(h, b):
 @pytest.mark.parametrize("h,b", [(16, 2), (32, 2)])
 def test_the_slice_loop_holds_one_slices_copies_at_a_time(h, b):
     """Peak memory of one forward and backward over what it returns (o, dq, dk, dv): one slice's copies and results
-    (the backward's: g, q, k, v, o in, dq, dk, dv out, 8 x [s, 1, 8, 128] bf16), every slice's kept state (mask
-    [1, s, s/32] int32 and nl2 [1, 8, s] fp32) and the whole call's lse, plus 16 MiB for the allocator's rounding and
-    the kernels' scratch."""
+    (the backward's: g, q, k, v, o in, dq, dk, dv out, 8 x [s, 1, 8, 128] bf16), the kept state (one key bitmask
+    [1, s, s/32] int32 per batch element, shared by its head groups, and one nl2 [1, 8, s] fp32 per slice) and the
+    whole call's lse, plus 16 MiB for the allocator's rounding and the kernels' scratch."""
     s = 4096
     q, k, v = (t.requires_grad_() for t in _qkv(s, "cuda", seed=5, b=b, h=h))
     idx = k2.index_form(torch.cat([_topk(s, "cuda", seed=6 + i) for i in range(b)]), s)
@@ -626,6 +966,6 @@ def test_the_slice_loop_holds_one_slices_copies_at_a_time(h, b):
     extra = torch.cuda.max_memory_allocated() - before - sum(t.numel() * t.element_size() for t in out)
     n = len(_slices(h, b))
     one_slice = 8 * s * H * D * 2
-    kept = n * (s * (s // 32) * 4 + H * s * 4)
+    kept = b * s * (s // 32) * 4 + n * H * s * 4
     lse = b * h * s * 4
     assert extra <= one_slice + kept + lse + 16 * 2**20, (extra / 2**20, n)

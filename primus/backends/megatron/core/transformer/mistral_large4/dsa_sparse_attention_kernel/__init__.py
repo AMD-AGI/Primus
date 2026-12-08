@@ -25,9 +25,11 @@ keep mask, then SDPA with it).
   ``query``, ``key``, ``value`` ``[:, i:i+1, 8g:8g+8]``, the output and its gradient ``[:, i:i+1, 1024g:1024g+1024]``
   and ``idx[i:i+1]`` (shared by the element's head groups; attention is independent per head). The slices of
   ``[s, b, H, d]`` tensors are strided, so each is copied to a contiguous tensor (the kernels take contiguous inputs)
-  and its results copied into the whole call's. Each slice's output and gradients are bitwise those of a batch-1
-  8-head call on it. Between forward and backward the call keeps each slice's kernel state (2.1 MiB at 4096) and the
-  whole call's inputs and output, no copies; one slice's copies are alive at a time.
+  and its results copied into the whole call's. The keys' bitmask depends only on ``idx[i]``: it is built once per
+  batch element, by the element's first head group, and reused by its other head groups, forward and backward. Each
+  slice's output and gradients are bitwise those of a batch-1 8-head call on it. Between forward and backward the
+  call keeps each element's bitmask (``[1, s, s/32]`` int32, 2 MiB at 4096), each slice's row term (``[1, 8, s]``
+  fp32, 128 KiB at 4096) and the whole call's inputs and output, no copies; one slice's copies are alive at a time.
 
 Accuracy: the output and the three gradients carry the eager bf16 path's error against an fp32 reference (each
 tensor's max absolute error over the reference's largest magnitude): on random inputs at most twice the eager path's
@@ -36,12 +38,19 @@ calls above twice the eager path's own (unusually small) error. The first call f
 objects; the caches doing so are not locked, so the first calls should not race across threads. Under CUDA-graph
 capture the eager path runs.
 
+Failures: a code object or a launch the HIP runtime refuses (``KernelError``) turns the kernels off for the device,
+logged once as a warning. In a forward, that call and every later one on the device run the eager path. A launch
+refused in a backward cannot fall back (the forward's saved state is the kernels', the eager path has none to start
+from): the error propagates out of the backward and that step fails; later forwards on the device run the eager path.
+Any other error propagates (``hip_errors``: a sticky device fault, out of memory).
+
 The kernels are four code objects built with FlyDSL from the sources beside this file (``BUILD.md``); ``kernel.py``
 loads them through the HIP runtime torch has loaded and launches them on the current stream.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Optional
 
@@ -53,7 +62,10 @@ from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel
 from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel import (
     dsa_indexer_kernel_available as _available,
 )
-from primus.backends.megatron.core.transformer.mistral_large4.dsa_sparse_attention_kernel.kernel import (
+from primus.backends.megatron.core.transformer.mistral_large4.dsa_sparse_attention_kernel import (
+    kernel as _kernel,
+)
+from primus.backends.megatron.core.transformer.mistral_large4.hip_errors import (
     KernelError,
 )
 
@@ -167,8 +179,9 @@ def _col(x, i, g, w):
 class _Slices(torch.autograd.Function):
     """``b x H/8`` calls of the 8-head batch-1 kernels ``f`` (``f.fwd``, ``f.bwd``) as one differentiable function of
     the ``[s, b, H, 128]`` tensors (module docstring). Returns ``(o, lse)``, ``lse`` ``[b, H, s]`` not
-    differentiable. Every slice's kernel state is saved with the inputs and the output, so saved-tensor hooks see
-    all of it."""
+    differentiable. The kernel state (each element's key bitmask, built by its first head group and reused by the
+    others, and each slice's row term) is saved with the inputs and the output, so saved-tensor hooks see all of
+    it."""
 
     @staticmethod
     def forward(ctx, f, query, key, value, idx):
@@ -176,18 +189,24 @@ class _Slices(torch.autograd.Function):
         w = HEADS * HEAD_DIM
         o = torch.empty((s, b, h * HEAD_DIM), dtype=query.dtype, device=query.device)
         lse = torch.empty((b, h, s), dtype=torch.float32, device=query.device)
-        kept = []
+        masks, rows = [], []
         for i in range(b):
+            mask = None  # the element's key bitmask: built by its first head group, then reused
             for g in range(h // HEADS):
                 oi, lsei, mask, nl2 = f.fwd(
-                    _col(query, i, g, HEADS), _col(key, i, g, HEADS), _col(value, i, g, HEADS), idx[i : i + 1]
+                    _col(query, i, g, HEADS),
+                    _col(key, i, g, HEADS),
+                    _col(value, i, g, HEADS),
+                    idx[i : i + 1],
+                    mask,
                 )
                 o[:, i : i + 1, g * w : (g + 1) * w].copy_(oi)
                 lse[i : i + 1, g * HEADS : (g + 1) * HEADS].copy_(lsei)
-                kept += [mask, nl2]
+                rows.append(nl2)
                 del oi, lsei
+            masks.append(mask)
         ctx.f = f
-        ctx.save_for_backward(query, key, value, o, *kept)
+        ctx.save_for_backward(query, key, value, o, *masks, *rows)
         ctx.mark_non_differentiable(lse)
         ctx.set_materialize_grads(False)  # no zero tensor for lse's gradient
         return o, lse
@@ -197,7 +216,8 @@ class _Slices(torch.autograd.Function):
         if g_o is None:
             return None, None, None, None, None
         query, key, value, o, *kept = ctx.saved_tensors
-        s, b, h = query.size(0), query.size(1), query.size(2)
+        b, h = query.size(1), query.size(2)
+        masks, rows = kept[:b], kept[b:]
         w = HEADS * HEAD_DIM
         dq, dk, dv = (torch.empty(t.shape, dtype=t.dtype, device=t.device) for t in (query, key, value))
         n = 0
@@ -209,8 +229,8 @@ class _Slices(torch.autograd.Function):
                     _col(key, i, g, HEADS),
                     _col(value, i, g, HEADS),
                     _col(o, i, g, w),
-                    kept[2 * n],
-                    kept[2 * n + 1],
+                    masks[i],
+                    rows[n],
                 )
                 for d, di in ((dq, dqi), (dk, dki), (dv, dvi)):
                     d[:, i : i + 1, g * HEADS : (g + 1) * HEADS].copy_(di)
@@ -223,22 +243,31 @@ class _Slices(torch.autograd.Function):
 def _arm(s: int, device: torch.device):
     key = (int(s), _index(device))
     if key not in _ARMS:
-        from primus.backends.megatron.core.transformer.mistral_large4.dsa_sparse_attention_kernel import (
-            kernel,
-        )
-
-        f = kernel.build(int(s), 1, HEADS, device)
-        f.on_failure = lambda index=key[1]: _FAILED.add(
-            index
-        )  # a failed backward launch turns the device off too
+        f = _kernel.build(int(s), 1, HEADS, device)
+        f.on_failure = functools.partial(_backward_failed, key[1])  # called by f's backward before it raises
         _ARMS[key] = f
     return _ARMS[key]
 
 
-def _note_once(key, msg, *args):
+def _backward_failed(index: int, error: Exception) -> None:
+    """A launch refused in a backward (``f.on_failure``): the error then propagates out of the backward and that step
+    fails (its forward ran on the kernels: the eager path has no saved state to take over from); the kernels are off
+    for the device from then on. Logged once per device."""
+    _FAILED.add(index)
+    _note_once(
+        ("backward failed", index),
+        "DSA sparse attention kernel: a backward launch failed on device %s (%s): this step fails (its forward ran "
+        "on the kernels, so the eager path cannot take over its backward); the eager path runs from now on",
+        index,
+        error,
+        level=logging.WARNING,
+    )
+
+
+def _note_once(key, msg, *args, level=logging.INFO):
     if key not in _NOTED:
         _NOTED.add(key)
-        log.info(msg, *args)
+        log.log(level, msg, *args)
 
 
 def dsa_sparse_attention(
@@ -251,9 +280,11 @@ def dsa_sparse_attention(
 ) -> Optional[torch.Tensor]:
     """The attention ``[s, b, H * 128]`` from the index form, differentiable, or ``None`` and the eager path runs:
     outside the kernels' limits (logged once per shape), under CUDA-graph capture, or once the kernels failed to load
-    or launch on this device (logged; the device then stays on the eager path). Any other error propagates, an
-    out-of-memory error included: the eager path builds the [b, s, s] keep mask and the full scores, so it needs more
-    memory than the kernels and is no fallback for one."""
+    or launch on this device (logged; the device then stays on the eager path). A launch refused in the backward of a
+    call this returned is raised out of that backward and fails the step (no fallback there: the forward's saved
+    state is the kernels'); it is logged once as a warning and turns the kernels off for the device, so later calls
+    return ``None``. Any other error propagates, an out-of-memory error included: the eager path builds the [b, s, s]
+    keep mask and the full scores, so it needs more memory than the kernels and is no fallback for one."""
     if not in_regime(query, key, value, idx, softmax_scale, dropout_p):
         _note_once(
             ("outside", tuple(query.shape), query.dtype, float(dropout_p)),
