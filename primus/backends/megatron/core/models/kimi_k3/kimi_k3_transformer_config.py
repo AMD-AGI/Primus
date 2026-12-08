@@ -523,7 +523,7 @@ class KimiK3TransformerConfig(MLATransformerConfig):
         #
         # Same agreement rule as ``StableLatentMoE.resolve_latent_size``: either
         # name may be set, and if both are they must match. With the mapping
-        # done here they always match, so ``_latent_config`` takes its
+        # done here they always match, so ``latent_moe_config`` takes its
         # use-the-config-as-is fast path and makes no copy at all.
         if self.routed_expert_hidden_size is not None:
             latent = int(self.routed_expert_hidden_size)

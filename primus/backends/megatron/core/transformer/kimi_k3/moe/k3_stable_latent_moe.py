@@ -123,6 +123,7 @@ __all__ = [
     "StableLatentMoESubmodules",
     "QUANTILE_BALANCING_HOOK_SITE",
     "build_routed_expert_norm",
+    "latent_moe_config",
     "resolve_latent_size",
 ]
 
@@ -238,6 +239,45 @@ def build_routed_expert_norm(
 QUANTILE_BALANCING_HOOK_SITE = "megatron/core/distributed/finalize_model_grads.py"
 
 
+def latent_moe_config(config: TransformerConfig, latent: Optional[int]) -> TransformerConfig:
+    """Return the config a K3 MoE layer's ``MoELayer`` base should build against.
+
+    Upstream keys the whole latent path off ``config.moe_latent_size``,
+    so K3's ``routed_expert_hidden_size`` has to reach it. When the
+    caller already set ``moe_latent_size`` the config is used as-is;
+    otherwise a shallow copy carries the value, following
+    ``SharedExpertMLP.__init__`` rather than mutating a config the
+    caller shares with the rest of the layer.
+
+    Two things ride along on the copy:
+
+    * ``moe_shared_expert_overlap`` is forced off. Upstream asserts
+      against it in ``preprocess`` (``moe_layer.py``) whenever
+      the latent projections are live, and that assert fires at *forward*
+      time, i.e. after a full model has been built. Kimi K3's family
+      YAML enables the overlap, so leaving it alone turns a config
+      detail into a late crash.
+    * Nothing else. In particular ``hidden_size`` stays at model width,
+      which is what keeps the router at ``[num_experts, hidden_size]``.
+    """
+    if latent is None:
+        return config
+    if getattr(config, "moe_latent_size", None) == latent and not bool(config.moe_shared_expert_overlap):
+        return config
+
+    latent_config = copy(config)
+    latent_config.moe_latent_size = latent
+    if config.moe_shared_expert_overlap:
+        logger.warning(
+            "[Kimi K3] disabling moe_shared_expert_overlap for this MoE layer: "
+            "upstream rejects it whenever the MoE latent projections are active "
+            "(moe_layer.py). Set moe_shared_expert_overlap: false in the "
+            "YAML to make the trade-off explicit."
+        )
+        latent_config.moe_shared_expert_overlap = False
+    return latent_config
+
+
 class StableLatentMoE(MoELayer):
     """Kimi K3 MoE FFN: an :class:`MoELayer` with a norm inside the bottleneck.
 
@@ -279,7 +319,7 @@ class StableLatentMoE(MoELayer):
         latent = resolve_latent_size(config)
 
         super().__init__(
-            config=self._latent_config(config, latent),
+            config=latent_moe_config(config, latent),
             submodules=submodules,
             layer_number=layer_number,
             pg_collection=pg_collection,
@@ -288,45 +328,6 @@ class StableLatentMoE(MoELayer):
 
         self.latent_size = latent
         self.routed_expert_norm = build_routed_expert_norm(self.config, submodules, latent)
-
-    @staticmethod
-    def _latent_config(config: TransformerConfig, latent: Optional[int]) -> TransformerConfig:
-        """Return the config the parent should build against.
-
-        Upstream keys the whole latent path off ``config.moe_latent_size``,
-        so K3's ``routed_expert_hidden_size`` has to reach it. When the
-        caller already set ``moe_latent_size`` the config is used as-is;
-        otherwise a shallow copy carries the value, following
-        ``SharedExpertMLP.__init__`` rather than mutating a config the
-        caller shares with the rest of the layer.
-
-        Two things ride along on the copy:
-
-        * ``moe_shared_expert_overlap`` is forced off. Upstream asserts
-          against it in ``preprocess`` (``moe_layer.py``) whenever
-          the latent projections are live, and that assert fires at *forward*
-          time, i.e. after a full model has been built. Kimi K3's family
-          YAML enables the overlap, so leaving it alone turns a config
-          detail into a late crash.
-        * Nothing else. In particular ``hidden_size`` stays at model width,
-          which is what keeps the router at ``[num_experts, hidden_size]``.
-        """
-        if latent is None:
-            return config
-        if getattr(config, "moe_latent_size", None) == latent and not bool(config.moe_shared_expert_overlap):
-            return config
-
-        latent_config = copy(config)
-        latent_config.moe_latent_size = latent
-        if config.moe_shared_expert_overlap:
-            logger.warning(
-                "[Kimi K3] disabling moe_shared_expert_overlap for this MoE layer: "
-                "upstream rejects it whenever the MoE latent projections are active "
-                "(moe_layer.py). Set moe_shared_expert_overlap: false in the "
-                "YAML to make the trade-off explicit."
-            )
-            latent_config.moe_shared_expert_overlap = False
-        return latent_config
 
     def postprocess(self, output: torch.Tensor, shared_expert_output: Optional[torch.Tensor]):
         """Norm the combined routed output, lift it back, add the shared experts.
