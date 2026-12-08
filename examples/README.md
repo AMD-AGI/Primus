@@ -56,7 +56,8 @@ examples/
 │   │   ├── kimi-k3.1-pro/ #   hipBLASLt tuning only; the recipe is in configs/MI455X
 │   │   ├── llama3.1-8b/
 │   │   ├── minimax-m3/
-│   │   └── muse-spark/
+│   │   ├── muse-spark/
+│   │   └── mi455x_launcher.sh #   sourced by the MI455X launch scripts
 │   └── guides/            #   walkthroughs and packaged workflows
 │       ├── customer_package/
 │       ├── moe_package/
