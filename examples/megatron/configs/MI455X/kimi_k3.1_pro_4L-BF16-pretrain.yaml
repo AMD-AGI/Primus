@@ -6,13 +6,7 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # FlyDSL MLA, the hipBLASLt tuning table for this recipe's 62 GEMM shapes
 # (examples/megatron/models/kimi-k3.1-pro/hipblaslt_tuning/README.md), and
 # Triton's expert scheduling off, which fla's Triton kernels need on gfx1250
-# (on a Triton whose is_expert_scheduling_enabled() honours the variable), and
-# Primus's HIP Adam with the gradient clip applied in the kernel
-# (PRIMUS_FUSED_ADAM_CLIP; the grad norm stays on the device, so the log shows
-# no grad norm; "0" goes back to TE's Adam and Megatron's clip), which also takes
-# DDP's expert gradient scaling into its clip multiply
-# (PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE; at EP 4 on 4 GPUs that scaling pass was
-# the only work on the expert gradient buffers before their reduce-scatter).
+# (on a Triton whose is_expert_scheduling_enabled() honours the variable).
 # These values replace any set in the shell; edit them here to change or drop them.
 # $PRIMUS_PATH is written without braces: the config loader would require
 # ${...} to be set when the file is only parsed; it is expanded at launch.
@@ -20,8 +14,6 @@ env:
   PRIMUS_TURBO_ATTN_BACKEND: flydsl
   TRITON_HIP_USE_EXPERT_SCHEDULING: "0"
   HIPBLASLT_TUNING_OVERRIDE_FILE: $PRIMUS_PATH/examples/megatron/models/kimi-k3.1-pro/hipblaslt_tuning/kimi_k3.1_pro_4L-gfx1250-hipblaslt_01f6f9c1-rocm_10.2.0a20261013.txt
-  PRIMUS_FUSED_ADAM_CLIP: "1"
-  PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE: "1"
 
 # Kimi K3.1 Pro official-width 4-layer (~94B) BF16 pretraining proxy for one node
 # of 4 x MI455X (gfx1250, 432 GiB each).
