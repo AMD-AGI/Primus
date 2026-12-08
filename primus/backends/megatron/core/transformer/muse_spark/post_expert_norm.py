@@ -334,4 +334,6 @@ def post_expert_norm_probs(y, weight, probs, eps, accum_main_grad=False):
     """
     if not fused_rms_norm_available(y):
         return post_expert_norm_probs_reference(y, weight, probs, eps)
-    return _PostExpertNormProbs.apply(y, weight, probs, eps, bool(accum_main_grad))
+    if accum_main_grad:
+        return _PostExpertNormProbs.apply(y, weight, probs, eps, True)
+    return _PostExpertNormProbs.apply(y, weight, probs, eps)
