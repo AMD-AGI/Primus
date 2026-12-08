@@ -23,6 +23,10 @@
 #   the floor form always on; the masked value finite; the causal select replaced by the bit mask (topk_mask, new);
 #   the log-sum-exp by the device's log instruction, in the [b, H, s] layout, with the kept log2-domain copy;
 #   a view of the output gradient for the query-outer backward kernel.
+#   Ported to Primus-Turbo badfdfae / FlyDSL 0.5: no change to the text was needed (it builds as it stands with FlyDSL 0.5.5).
+#   Checked against primus_turbo/flydsl/utils/attn_helper_stock.py at commit
+#   badfdfaefd100a1644062734724c5a32013c287c (sha256 a788c367473474a3cfd0c47c054481b339cc743ff5f11b143b1a495de6bf9d74):
+#   its changes since d7ae81a add callers and head widths this file does not take (MLA, all-gather-KV, Ulysses).
 # The licence the header names is the file LICENSE-APACHE in this directory.
 ###############################################################################
 

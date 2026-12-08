@@ -5,22 +5,28 @@
  */
 hip_4.2 {
   global:
+    hipDeviceSynchronize;
     hipEventCreateWithFlags;
     hipEventDestroy;
     hipEventRecord;
     hipEventSynchronize;
     hipFree;
+    hipGetDevice;
     hipGetErrorName;
+    hipGetLastError;
     hipHostGetDevicePointer;
     hipHostRegister;
     hipHostUnregister;
     hipMalloc;
+    hipMemcpy;
     hipMemcpyAsync;
+    hipMemset;
     hipMemsetD16Async;
     hipMemsetD32Async;
     hipModuleGetFunction;
     hipModuleLaunchKernel;
     hipModuleLoadData;
+    hipModuleOccupancyMaxActiveBlocksPerMultiprocessor;
     hipModuleUnload;
     hipSetDevice;
     hipStreamCreate;

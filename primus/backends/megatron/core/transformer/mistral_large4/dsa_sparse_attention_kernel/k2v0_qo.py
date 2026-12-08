@@ -21,6 +21,11 @@
 # What was changed: this file holds NONE of that file's kernel text: it is a NEW kernel (the query-outer dQ kernel) written by
 #   following that file's module builder and tile loop (a query block in registers, key tiles streaming through
 #   LDS, one barrier-delimited step per tile) and calling the adapted tile-pieces file. See the docstring.
+#   Ported to Primus-Turbo badfdfae / FlyDSL 0.5: the second term's widening of the first is exact (an LLVM fpext with no fast-math flag, _left), as in
+#     k2v0_bwd.py.
+#   Checked against primus_turbo/flydsl/attention/flash_attn_fwd_stock.py at commit
+#   badfdfaefd100a1644062734724c5a32013c287c (sha256 bfa5fcaf13a67abc1932e57f3aaafd361a689524a86a09dfca6b40cf7dd3449b):
+#   its changes since d7ae81a add callers and head widths this file does not take (MLA, all-gather-KV, Ulysses).
 # The licence the header names is the file LICENSE-APACHE in this directory.
 ###############################################################################
 
@@ -56,6 +61,7 @@ slower than the seed's two-tile pipeline and has none of its hand-counted partia
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -213,7 +219,9 @@ def build_k2v0_qo_module(num_heads, head_dim, block_m=128):
             def _left(vals, packs):
                 out = []
                 for pks in range_constexpr(traits.PV_K_STEPS):
-                    wide = Vec(packs[pks]).to(fx.Float32)
+                    # an EXACT widening, with no fast-math flag (FlyDSL 0.5 would give an unflagged conversion
+                    # the module's fast-math hint, and the backend could then take widen(round(dS)) for dS)
+                    wide = Vec(llvm.FPExtOp(Vec.make_type(8, fx.Float32), as_mlir_value(packs[pks])).result)
                     for e in range_constexpr(8):
                         out.append(_fsub(vals[pks * 8 + e], wide[e], fm))
                 return out

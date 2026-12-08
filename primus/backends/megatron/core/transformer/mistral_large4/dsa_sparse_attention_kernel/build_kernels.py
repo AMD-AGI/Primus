@@ -75,7 +75,8 @@ def build_delta(s):
 # The key-outer body's knobs (a role of the two-role kernel): ONE fixed set for every s.
 # Band 128, query block 64, four waves, the query loop
 # not split; the rest are the values the seed's own host derives for this head width and band (its lines
-# 5300-5393 at commit d7ae81a), which is the combination the seed runs; the dQ knobs among them are moot here.
+# 5300-5393 at commit d7ae81a, where these sources were first adapted; the port to badfdfae and FlyDSL 0.5 keeps
+# them), which is the combination the seed runs; the dQ knobs among them are moot here.
 KV_KNOBS = dict(
     sm_scale=float(D) ** -0.5, num_kv_heads=H, q_split=1, block_kv=128, batch_size=1, sbhd=True,
     waves_per_eu=1, g2d=2, dma_grp=1, pf_ring=False, varlen=False, square=True, kv_halves=1,
@@ -130,6 +131,10 @@ def main():
     kernel, s, out_dir = sys.argv[1], int(sys.argv[2]), os.path.abspath(sys.argv[3])
     from importlib.metadata import version
     print("K2V0_COMPILER", version("flydsl"))
+    from flydsl.compiler.backends import rocm as _rocm
+
+    # FlyDSL 0.5 links the code object in process (no ld.lld) when its build has the linker library
+    print("K2V0_LINK", "in-process" if getattr(_rocm, "HAS_INPROCESS_LLD", False) else "external ld.lld")
     KERNELS[kernel](s)
     loaded = k2v0_seedload.check(SEED_ROOT)
     print("K2V0_SEED_MODULES", " ".join(loaded))
@@ -139,7 +144,8 @@ def main():
         raise SystemExit("K2V0_FAIL expected one kernel dump directory, found %d" % len(subdirs))
     d = os.path.join(dump_root, subdirs[0])
     names = sorted(os.listdir(d))
-    binary = [n for n in names if n.endswith("_gpu_module_to_binary.mlir")]
+    # the binary stage: FlyDSL 0.5's own pass (it links in process); earlier FlyDSL ran the upstream pass
+    binary = [n for n in names if n.endswith(("_fly_emit_gpu_binary.mlir", "_gpu_module_to_binary.mlir"))]
     llir = [n for n in names if n.endswith("_llvm_ir.ll")]
     if len(binary) != 1 or len(llir) != 1:
         raise SystemExit("K2V0_FAIL the binary-stage dump or the LLVM IR is missing")
@@ -153,6 +159,11 @@ def main():
     if consts:
         raise SystemExit("K2V0_FAIL a non-finite float constant in the IR (%d lines), first: %s"
                          % (len(consts), consts[0][:160]))
+    # the two-term packs (k2v0_bwd.py, k2v0_qo.py) take value - widen(round(value)): a widening with a fast-math
+    # flag lets the backend fold that difference away (FlyDSL 0.5 flags an unflagged conversion by the module's hint)
+    fast_ext = re.findall(r"= fpext (?:fast|reassoc|nnan|ninf|nsz|arcp|contract|afn)\b", ir_text)
+    if fast_ext:
+        raise SystemExit("K2V0_FAIL %d widenings with a fast-math flag in the IR" % len(fast_ext))
     co = extract_code_object(open(os.path.join(d, binary[0])).read())
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "k2v0_%s.co" % kernel)

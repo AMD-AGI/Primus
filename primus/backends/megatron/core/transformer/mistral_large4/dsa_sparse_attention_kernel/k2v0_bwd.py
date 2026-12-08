@@ -26,6 +26,12 @@
 #   in the main kernel: the dQ product, the hand-off of the score gradient through LDS and the scaled K tile
 #   are removed; the bit mask replaces the position masks at every live element; the masked value is finite;
 #   the query blocks are walked ascending.
+#   Ported to Primus-Turbo badfdfae / FlyDSL 0.5: the second term's widening of the first is exact (an LLVM fpext with no fast-math flag, _k2_pack2):
+#     FlyDSL 0.5 gives an unflagged conversion the module's fast-math hint, and the backend then folded the
+#     second term away (and spilled the body's registers).
+#   Checked against primus_turbo/flydsl/attention/flash_attn_bwd_stock.py at commit
+#   badfdfaefd100a1644062734724c5a32013c287c (sha256 58fc3ca139fdd9d9f69159f84e67487bda2e521ad6a29ded1686ce3828671094):
+#   its changes since d7ae81a add callers and head widths this file does not take (MLA, all-gather-KV, Ulysses).
 # The licence the header names is the file LICENSE-APACHE in this directory.
 ###############################################################################
 
@@ -1356,7 +1362,10 @@ def build_flash_attn_bwd_dkdv_module(
             """K2 v0, written new: the pack of eight f32 values as bf16, and beside it the pack of what
             that rounding left (value - widened first term); returns the first, remembers the second."""
             hi = bf16_trunc_pack_v8(f32_vals)
-            wide = Vec(hi).to(fx.Float32)
+            # K2 v0 (FlyDSL 0.5): the widening is EXACT, with no fast-math flag. FlyDSL 0.5 gives an unflagged
+            # conversion the module's fast-math hint (FlyDSL 0.3 did not); with it on, the backend may treat
+            # widen(round(value)) as the value itself, and the second term is exactly that difference.
+            wide = Vec(llvm.FPExtOp(Vec.make_type(8, fx.Float32), _raw(hi)).result)
             lo = bf16_trunc_pack_v8(
                 [arith.subf(_raw(f32_vals[e]), _raw(wide[e]), fastmath=fm_fast) for e in range_constexpr(8)]
             )

@@ -21,6 +21,10 @@
 # What was changed: each tile's scores are its products of the query as handed times the scale, in f32 (_qk, new, around the seed's own _qk_products);
 #   imports the adapted tile-pieces file directly; two tensor arguments added (the bit mask, the kept
 #   log2-domain log-sum-exp); the mask applied at every key tile of the main loop, not only on the seed's peeled tiles.
+#   Ported to Primus-Turbo badfdfae / FlyDSL 0.5: no change to the kernel text was needed (it builds as it stands with FlyDSL 0.5.5).
+#   Checked against primus_turbo/flydsl/attention/flash_attn_fwd_stock.py at commit
+#   badfdfaefd100a1644062734724c5a32013c287c (sha256 bfa5fcaf13a67abc1932e57f3aaafd361a689524a86a09dfca6b40cf7dd3449b):
+#   its changes since d7ae81a add callers and head widths this file does not take (MLA, all-gather-KV, Ulysses).
 # The licence the header names is the file LICENSE-APACHE in this directory.
 ###############################################################################
 
