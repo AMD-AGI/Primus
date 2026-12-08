@@ -24,13 +24,29 @@ module that log readers load on their own -- and re-exported here so this stays 
 one place to look up a name.
 """
 
-from primus.tools.metrics.automodel_log import (  # noqa: F401  (re-exported)
+from primus.tools.metrics.automodel_log import (
     PERF_LINE_PREFIX,
     PERF_TFLOPS_PER_SAMPLE_KEY,
     TFLOPS_CONVENTION_MODEL,
     TFLOPS_CONVENTION_TAG,
     format_perf_line,
 )
+
+# The first five names are re-exported from automodel_log (see the module docstring).
+__all__ = [
+    "PERF_LINE_PREFIX",
+    "PERF_TFLOPS_PER_SAMPLE_KEY",
+    "TFLOPS_CONVENTION_MODEL",
+    "TFLOPS_CONVENTION_TAG",
+    "format_perf_line",
+    "PERF_ITERATION_TIME_MS",
+    "PERF_THROUGHPUT_TFLOPS_PER_GPU",
+    "PERF_TPS_TOKENS_PER_SEC_PER_GPU",
+    "PERF_SAMPLES_PER_SEC_PER_GPU",
+    "PERF_MAX_MEMORY_ALLOCATED_GB",
+    "METRIC_SCHEMA",
+    "canonical_metrics",
+]
 
 # perf/samples_per_sec_per_gpu is the only name diffusion needs that the
 # existing namespace does not already define. It deliberately matches the key

@@ -184,10 +184,11 @@ def _trainer_with(recipe):
 
 
 def test_trainer_logs_the_line_once_before_the_loop(monkeypatch, set_option):
-    import primus.backends.automodel.automodel_pretrain_trainer as trainer_module
-
     logged, order = [], []
-    monkeypatch.setattr(trainer_module, "log_rank_0", lambda msg, *a, **k: logged.append(msg))
+    monkeypatch.setattr(
+        "primus.backends.automodel.automodel_pretrain_trainer.log_rank_0",
+        lambda msg, *a, **k: logged.append(msg),
+    )
     cfg = {"data.dataloader._target_": mt.WAN_SYNTHETIC_LOADER, **WAN_GEOMETRY}
     recipe = _recipe(WAN_14B, cfg)
     recipe.run_train_validation_loop = lambda: order.append(len([m for m in logged if "[PERF]" in m]))
