@@ -435,7 +435,8 @@ flash_decode: false
 enable_cuda_graph: false
 cuda_graph_warmup_steps: 3 # int
 external_cuda_graph: false
-cuda_graph_scope: full # full, attn
+# deprecated name of cuda_graph_modules; null so that cuda_graph_modules can be set
+cuda_graph_scope: null
 inference_max_requests: 8 # int
 inference_max_seq_length: 2560 # int, (prefill + decode)
 

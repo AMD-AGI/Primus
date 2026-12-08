@@ -1,0 +1,60 @@
+# Primus experiment — FLUX.3 Image Klein base text-to-image pretrain, from
+# scratch, on SYNTHETIC data.
+# =============================================================================
+# The transformer, its adapter and the flow-matching pipeline are AutoModel's;
+# Primus adds the synthetic loader and whole-block activation checkpointing. No
+# upstream source is modified.
+#
+# Text-to-image only: the loader emits no reference image, so the model's
+# reference-image stream is not trained by this run.
+#
+# ONE-TIME SETUP. The transformer is randomly initialised from a local config
+# directory and needs no weights. Write one with
+#
+#   python tools/automodel/make_flux3_config_dir.py --out <dir>
+#
+# and pass model.pretrained_model_name_or_path=<dir> on the command line. The
+# tool needs the diffusers the pinned AutoModel brings in; on a fresh image,
+# run the prepare hook first (see examples/automodel/README.md).
+#
+# LAUNCH (inside the Primus container, 8 GPUs):
+#   USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 GPU_MAX_HW_QUEUES=6 \
+#   GPUS_PER_NODE=8 \
+#   bash ./runner/primus-cli direct -- train pretrain \
+#       --config examples/automodel/configs/MI355X/diffusion/flux_3_klein_base-synthetic.yaml \
+#       model.pretrained_model_name_or_path=<dir>
+#
+# 1024 px by default. For 512 px, also pass data.dataloader.grid_h=32
+# data.dataloader.grid_w=32.
+#
+# Activation checkpointing is on (see the module preset). At these settings the
+# model also fits on 8 MI355X GPUs without it: pass
+# fsdp.activation_checkpointing=false to skip the recompute.
+#
+# A small overfit run on a fixed synthetic set: the goal is a clearly decreasing
+# loss, not convergence. For a longer run, remove step_scheduler.max_steps.
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:flux_3_klein_base-synthetic}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+modules:
+  pre_trainer:
+    framework: automodel
+    config: flux3_synth_pre_trainer.yaml
+    model: flux_3_klein_base.yaml
+
+    overrides:
+      step_scheduler:
+        max_steps: 60            # overfit cap; remove for a longer run
+        local_batch_size: 4
+        # Sized for 8 ranks: 4 x 8, so no gradient accumulation. It is not derived
+        # from the rank count; it must be a multiple of local_batch_size x ranks or
+        # the run stops at startup, so on N nodes set it to 32 x N, and num_samples
+        # to at least that. On fewer ranks it accumulates gradients.
+        global_batch_size: 32
+      data:
+        dataloader:
+          num_samples: 256
+      checkpoint:
+        enabled: false           # set true + checkpoint_dir to save
