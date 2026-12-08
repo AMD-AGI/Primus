@@ -30,6 +30,12 @@ Any config key can be overridden after `--config` as `key=value`, for example
 `step_scheduler.max_steps=10`. Each experiment's header lists what it needs
 before the first launch (model weights, a dataset, or a cache).
 
+Pretraining (`model.mode: pretrain`) builds the transformer with random weights
+from its `config.json`, so for a Hugging Face Hub id it downloads only the
+repository's JSON files, not its weights and encoders (tens of GB per model).
+A config that loads the full pipeline (`pipeline_spec.load_full_pipeline` with a
+`pipeline_cls`), and fine-tuning, download the whole repository as before.
+
 ### The AutoModel pin
 
 Primus pins AutoModel to the commit in `primus/_thirdparty.lock`, which is also the
