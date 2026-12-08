@@ -44,6 +44,7 @@ another. Save with ``dist_ckpt_optim_fully_reshardable: true`` to resume across 
 Both are off by default.
 """
 
+import bisect
 import functools
 import warnings
 
@@ -74,7 +75,7 @@ def close_after(numels, head: int, ramp: float, bucket_size: int):
     Every boundary is a forward-order cut point: the head ramp, then every ``bucket_size`` after it, so the
     partial remainder bucket lands at the tail (gathered last, reduce-scattered first). Megatron's own walk
     would leave the remainder next to the ramp, where the following full-size gather cannot hide behind the
-    small remainder's forward. Returns ``(decide, cuts)``; ``decide(walk_index, fill)`` ignores the fill.
+    small remainder's forward. Returns ``(decide, cuts)``; ``decide(walk_index)``.
     """
     total = sum(numels)
     cuts = head_cuts(total, head, ramp, bucket_size)
@@ -90,16 +91,19 @@ def close_after(numels, head: int, ramp: float, bucket_size: int):
         rem -= n
         after.append(rem)
 
-    def decide(i: int, fill: int) -> bool:
+    def decide(i: int) -> bool:
+        # ``cuts`` ascends: is there one in [after, before)?
         b, a = before[i], after[i]
-        return any(a <= c < b for c in cuts)
+        j = bisect.bisect_left(cuts, a)
+        return j < len(cuts) and cuts[j] < b
 
     return decide, cuts
 
 
 class _HeadRampBucketSize:
     """Stands in for ``bucket_size`` in one layout computation: Megatron evaluates ``fill >= bucket_size``
-    once per parameter in walk order, which Python answers with ``__le__`` here."""
+    once per parameter in walk order, which Python answers with ``__le__`` here. The decision is precomputed
+    per parameter, so the fill is not needed."""
 
     def __init__(self, decide, n_params: int):
         self._decide, self._n, self.calls = decide, n_params, 0
@@ -110,7 +114,7 @@ class _HeadRampBucketSize:
             i < self._n
         ), "ddp_head_bucket: Megatron consulted bucket_size more often than once per parameter"
         self.calls += 1
-        return self._decide(i, int(fill))
+        return self._decide(i)
 
 
 def ramped_layout(compute, head: int, ramp: float, name: str):
@@ -129,7 +133,7 @@ def ramped_layout(compute, head: int, ramp: float, name: str):
             f"in {name}; "
             "Megatron's bucketing loop changed, update this patch"
         )
-        sizes = [n for n in layout.per_bucket_numel_unpadded]
+        sizes = layout.per_bucket_numel_unpadded
         log_rank_0(
             f"[Patch:megatron.ddp.head_bucket] {len(sizes)} buckets (walk order, last = first forward): "
             f"{[round(x / 1e6, 2) for x in sizes]} M elements; ramp and bucket cuts at "
@@ -186,10 +190,9 @@ def forward_groups(opt, k):
     params ``opt`` steps. A chained MoE setup has one DistributedOptimizer for the dense buckets and one for
     the expert buckets of the same chunks; each dispatches only gathers of params it has updated.
 
-    Ownership is decided by the optimizer's buffers, never by ``model_param_gbuf_map``: under the distributed
-    optimizer that map holds only the params with a shard on this rank, so a group whose sampled param lies
-    wholly in another rank's shard would be dropped on some ranks only, and the ranks would dispatch different
-    all-gathers (the DP 8 hang). The result must be the same on every data-parallel rank."""
+    The result must be the same on every data-parallel rank. Ownership therefore comes from the optimizer's
+    buffers (``opt.buffers``), never from ``model_param_gbuf_map``, which under the distributed optimizer holds
+    only the params with a shard on this rank."""
     own = {id(b) for buf in opt.buffers for b in buf.buckets}
     out = []
     for chunk in opt.model_chunks:

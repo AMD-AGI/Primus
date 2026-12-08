@@ -47,12 +47,10 @@ def test_head_cuts_ramp():
 
 
 def _walk_sizes(numels, decide):
-    fill, closes = 0, []
+    closes = []
     for i in range(len(numels)):
-        fill += numels[len(numels) - 1 - i]
-        if decide(i, fill):
+        if decide(i):
             closes.append(i)
-            fill = 0
     sizes, prev = [], -1
     for c in closes:
         sizes.append(sum(numels[len(numels) - 1 - j] for j in range(prev + 1, c + 1)))
@@ -74,8 +72,8 @@ def test_close_after_ramp_then_full_buckets_remainder_at_tail():
 
 
 def test_stand_in_counts_calls():
-    s = _HeadRampBucketSize(lambda i, f: f >= 5, 2)
-    assert (7 >= s) is True and (1 >= s) is False
+    s = _HeadRampBucketSize(lambda i: i == 0, 2)
+    assert (7 >= s) is True and (7 >= s) is False
     with pytest.raises(AssertionError):
         _ = 9 >= s
 
