@@ -54,6 +54,11 @@ def is_enabled() -> bool:
     return options.flag("primus_perf.wan_fused_qk_norm_rope")
 
 
+def _on_gpu(tensor) -> bool:
+    """The Turbo op runs on GPU tensors only; a CPU call keeps the stock processor."""
+    return tensor.is_cuda
+
+
 def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
     import torch
 
@@ -73,6 +78,7 @@ def _eligible(attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
         and not getattr(attn, "is_cross_attention", True)
         and getattr(attn, "add_k_proj", None) is None
         and hidden_states.dtype == torch.bfloat16
+        and _on_gpu(hidden_states)
         and hidden_states.dim() == 3
         and head_dim > 0
         and head_dim % 2 == 0  # interleaved RoPE pairs
