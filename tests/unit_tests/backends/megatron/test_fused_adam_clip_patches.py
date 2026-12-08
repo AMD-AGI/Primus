@@ -160,13 +160,14 @@ def test_deferred_reduce_max_takes_megatron_019_group():
     assert _deferred_passthrough_reduce_max(None, group=None) is None
 
 
-def _chained_optimizer(skip_threshold=float("inf"), grouped=False):
+def _chained_optimizer(skip_threshold=float("inf"), grouped=False, store_param_remainders=False):
     class FakeAdam:
         pass
 
     class FakeChildOptimizer:
         def __init__(self):
             self.optimizer = FakeAdam()
+            self.optimizer.store_param_remainders = store_param_remainders
             self.config = type("Config", (), {"clip_grad": 1.0, "grad_norm_skip_threshold": skip_threshold})()
 
         def get_parameters(self):
@@ -211,6 +212,17 @@ def test_chained_step_rejects_separate_grad_norm_group(monkeypatch):
     optimizer, adam_type = _chained_optimizer(grouped=True)
 
     with pytest.raises(RuntimeError, match="separate grad-norm group"):
+        _chained_step_with_device_clip(optimizer, adam_type)
+
+
+def test_chained_step_rejects_param_remainders(monkeypatch):
+    monkeypatch.setattr(
+        "primus.backends.megatron.patches.te_patches.fused_adam_clip_patches._get_grad_norm_tensor",
+        lambda optimizer: torch.tensor([3.0]),
+    )
+    optimizer, adam_type = _chained_optimizer(store_param_remainders=True)
+
+    with pytest.raises(RuntimeError, match="PRIMUS_FUSED_ADAM_MCORE_MASTER=1"):
         _chained_step_with_device_clip(optimizer, adam_type)
 
 

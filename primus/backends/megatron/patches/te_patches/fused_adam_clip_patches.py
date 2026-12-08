@@ -433,6 +433,18 @@ def _copy_only_fp32_model_groups(distributed_optimizer) -> None:
             shard_model_param.copy_(shard_main_param)
 
 
+def _reject_param_remainders(inner_optimizer) -> None:
+    # TE then steps the BF16 params through multi_tensor_adam_param_remainder, which this patch does
+    # not replace, so the deferred clip would never be applied.
+    if getattr(inner_optimizer, "store_param_remainders", False):
+        raise RuntimeError(
+            "PRIMUS_FUSED_ADAM_CLIP replaces TE's FP32-param Adam only, but this FusedAdam keeps its FP32 "
+            "masters as BF16 params with int16 remainders (store_param_remainders, set by "
+            "use_precision_aware_optimizer); set PRIMUS_FUSED_ADAM_MCORE_MASTER=1 to keep Megatron's FP32 "
+            "masters, or PRIMUS_FUSED_ADAM_CLIP=0"
+        )
+
+
 def _chained_step_with_device_clip(optimizer, fused_adam_type):
     """Run ChainedOptimizer.step while deferring clipping to each fused Adam."""
 
@@ -473,6 +485,7 @@ def _chained_step_with_device_clip(optimizer, fused_adam_type):
                 "PRIMUS_FUSED_ADAM_CLIP requires Transformer Engine FusedAdam, got "
                 f"{type(inner_optimizer).__module__}.{type(inner_optimizer).__name__}"
             )
+        _reject_param_remainders(inner_optimizer)
         inner_optimizer._primus_clip_norm = grad_norm
         inner_optimizer._primus_clip_max_norm = float(child_optimizer.config.clip_grad)
         inner_optimizer._primus_grad_prescale = _grad_prescale(child_optimizer)
@@ -687,6 +700,7 @@ def _install_patch() -> None:
                 "PRIMUS_FUSED_ADAM_CLIP requires Transformer Engine FusedAdam, got "
                 f"{type(inner_optimizer).__module__}.{type(inner_optimizer).__name__}"
             )
+        _reject_param_remainders(inner_optimizer)
         inner_optimizer._primus_clip_norm = grad_norm
         inner_optimizer._primus_clip_max_norm = float(clip_grad)
         inner_optimizer._primus_grad_prescale = _grad_prescale(self)
