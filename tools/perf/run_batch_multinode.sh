@@ -325,6 +325,11 @@ if perf_batch_has_framework recommendation; then
     echo "[ERROR] the recommendation (DLRMv4) configs are single-node benchmarks; use run_batch.sh for them." >&2
     exit "$PERF_EXIT_REFUSED"
 fi
+# The automodel configs fix their global batch at 8 GPUs (local batch x dp8).
+if perf_batch_has_framework automodel; then
+    echo "[ERROR] the automodel configs are single-node benchmarks; use run_batch.sh for them." >&2
+    exit "$PERF_EXIT_REFUSED"
+fi
 
 # ---------------------------- Helper functions -------------------------------
 

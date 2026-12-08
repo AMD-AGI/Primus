@@ -46,13 +46,17 @@ and the material explaining it stay together:
 ```text
 examples/
 ├── megatron/              # framework: megatron
-│   ├── configs/           #   experiment YAMLs, grouped by GPU (MI300X, MI355X, …)
+│   ├── configs/           #   experiment YAMLs, grouped by GPU (MI300X, MI355X, MI455X, …)
 │   ├── models/            #   model-specific launchers and studies
 │   │   ├── deepseek-v3/
 │   │   ├── deepseek-v4/
 │   │   ├── glm5-3-flash/
 │   │   ├── gpt-oss/
-│   │   └── kimi-k3/
+│   │   ├── kimi-k3/
+│   │   ├── kimi-k3.1-pro/ #   hipBLASLt tuning only; the recipe is in configs/MI455X
+│   │   ├── llama3.1-8b/
+│   │   ├── minimax-m3/
+│   │   └── muse-spark/
 │   └── guides/            #   walkthroughs and packaged workflows
 │       ├── customer_package/
 │       ├── moe_package/

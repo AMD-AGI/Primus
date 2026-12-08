@@ -11,3 +11,18 @@ torch_compile:
   backend: "inductor"
   mode: "default"
   fullgraph: false
+  # Inductor options, applied before compiling, and only when torch_compile.enable is true
+  # (they have no effect while it is false). false leaves PyTorch's setting (its default,
+  # or TORCHINDUCTOR_* from the environment) unchanged.
+  # A true value sets Inductor's process-wide config, so it also applies to anything else
+  # compiled in the process, such as a compiled optimizer step.
+  # coordinate_descent_tuning: tune each generated Triton kernel's launch parameters by
+  # coordinate descent. Faster kernels, longer compile time. With Energon (its DataLoader
+  # workers are always forked) the tuning can abort the workers on ROCm (memory critical error).
+  # Inductor's max-autotune modes (mode: "max-autotune" or "max-autotune-no-cudagraphs") also
+  # enable it, regardless of this key.
+  coordinate_descent_tuning: false
+  # combo_kernels: launch independent kernels of a compiled graph (small reductions, casts,
+  # copies) as one combined kernel. Not bit-identical to separate kernels: a combined
+  # reduction can use a different block size and so a different summation order.
+  combo_kernels: false

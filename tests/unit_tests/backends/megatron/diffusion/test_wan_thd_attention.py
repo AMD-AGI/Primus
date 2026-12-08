@@ -45,9 +45,11 @@ from primus.backends.megatron.core.extensions.primus_turbo_local_spec import (
 from primus.backends.megatron.core.models.diffusion.wan.config import WanConfig
 from primus.backends.megatron.core.models.diffusion.wan.model import WanTransformer3D
 
-# head_dim 128 is the size aiter serves from its assembly kernels, dense and
-# packed alike, and the one Wan runs at; seq > 128 keeps the forward off the
-# decode path that prefers CK.
+# head_dim 128 is the size Wan runs at; seq > 128 keeps the forward off the
+# decode path that prefers CK. The dense and the packed (varlen) call may be
+# served by different Primus-Turbo attention kernels (aiter assembly or CK,
+# depending on the Primus-Turbo version), so the two paths are compared to bf16
+# rounding rather than bitwise.
 _DIM = 512
 _HEADS = 4
 _HEAD_DIM = _DIM // _HEADS  # 128
@@ -109,8 +111,9 @@ def test_packed_and_dense_agree():
     """Packing the batch into the token dim does not change the result.
 
     Every sequence here is the same length, so the packed batch describes
-    exactly the same attention problem as the dense one and the two kernels have
-    no licence to disagree.
+    exactly the same attention problem as the dense one. The two paths may be
+    served by different Primus-Turbo attention kernels, so they agree to bf16
+    rounding, not bitwise.
     """
     attention = _build_attention()
     query, key, value = _sbhd_inputs()
@@ -129,7 +132,9 @@ def test_packed_and_dense_agree():
     assert packed.shape == (_BATCH * _SEQ, _DIM)
 
     packed_as_sbhd = packed.reshape(_BATCH, _SEQ, _DIM).transpose(0, 1)
-    torch.testing.assert_close(packed_as_sbhd, dense, rtol=0, atol=0)
+    # The dense path may run a different Primus-Turbo attention backend than the varlen path, so compare
+    # to bf16 rounding instead of bitwise.
+    torch.testing.assert_close(packed_as_sbhd, dense, rtol=1.6e-2, atol=1e-2)
 
 
 def test_only_thd_reaches_the_varlen_kernel():
