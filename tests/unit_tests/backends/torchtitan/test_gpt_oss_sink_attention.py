@@ -127,6 +127,7 @@ class TestSinkAttentionMirror:
         )
 
         attn = Attention(gpt_oss_args)
+        torch.nn.init.normal_(attn.sinks)
         attn._turbo_window = (gpt_oss_args.sliding_window_size, 0)
 
         bsz, seqlen = 2, 4
