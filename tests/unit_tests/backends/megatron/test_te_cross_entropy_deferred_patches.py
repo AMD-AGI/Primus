@@ -106,7 +106,9 @@ def test_falls_back_to_original(monkeypatch, change):
 @pytest.mark.parametrize("round_once", [None, True, False], ids=["installed_te", "once", "twice"])
 def test_bitwise_with_the_te_path_it_replaces(monkeypatch, vocab, round_once, require_bitwise):
     te_ce = pytest.importorskip("transformer_engine.pytorch.cross_entropy")
-    if round_once is None and mod.te_rounds_once() is None and mod.te_defers_gradient():
+    if mod.te_defers_gradient():
+        # The patch stays off, and TE's own backward kernel rounds once, so any forced
+        # rounding is compared against a path the patch never replaces.
         pytest.skip("the installed TE builds the gradient in backward itself; the patch stays off")
     from primus.backends.megatron.core.fusions import bitwise_check
     from primus.backends.megatron.patches.te_patches.cross_entropy_overwrite_patches import (
