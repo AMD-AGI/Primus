@@ -66,7 +66,8 @@
 #           training image carries only one framework stack:
 #             primus_the_rock_ci_* (PyTorch) -> megatron, torchtitan,
 #                                               megatron_bridge, diffusion,
-#                                               recommendation, mlperf
+#                                               recommendation, automodel,
+#                                               mlperf
 #             jax_the_rock_ci_*    (JAX)     -> maxtext, maxdiffusion
 #           Those are the two valid groupings; megatron,maxtext cannot work on
 #           either image, so there is no safe "run them all" default.
@@ -90,6 +91,10 @@
 #     the recipes are. Each entry is the YAML the recipe's config_MI355X_1x8x1.sh
 #     runs. Single node (run_batch.sh); the datasets are staged under
 #     MLPERF_DATA_ROOT beforehand (see lib/mlperf.sh).
+#   * automodel (FLUX.1-schnell and Wan text-to-image / text-to-video pretraining
+#     on synthetic data, AutoModel's diffusion recipe) is on MI355X only, where
+#     the examples/automodel configs are. Single node (run_batch.sh); each run
+#     installs the third_party/Automodel submodule into its container.
 ###############################################################################
 
 # ----------------------------------------------------------------------------
@@ -326,6 +331,16 @@ MI355X:
     - examples/mlperf/gpt_oss_20b/configs/MI355/gpt_oss_20B-MXFP4-deosc-mlperf-pretrain.yaml
     - examples/mlperf/llama2_70b/configs/MI355X/llama2_70b_lora_mlperf_posttrain.yaml
     - examples/mlperf/dlrm_v4/configs/MI355X/dlrm_v4-yambda5b-mlperf.yaml
+
+  # AutoModel's diffusion recipe on synthetic data: FLUX.1-schnell at 256x256,
+  # and Wan 2.1 / 2.2 T2V on 480x832 clips of 29 frames, each BF16 and FP8.
+  automodel:
+    - examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-bf16-synthetic.yaml
+    - examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-fp8-synthetic.yaml
+    - examples/automodel/configs/MI355X/diffusion/wan2_1_t2v_14b-480p29f.yaml
+    - examples/automodel/configs/MI355X/diffusion/wan2_1_t2v_14b-480p29f-fp8.yaml
+    - examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b-480p29f.yaml
+    - examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b-480p29f-fp8.yaml
 
   # MI355X (gfx950) has native FP8, so the FP8 variants are named `fp8` here
   # where MI300X / MI325X (gfx942) use `nanoo_fp8`.
