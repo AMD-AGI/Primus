@@ -17,6 +17,8 @@ with the installed TE's rounding, so loss and gradient match it bit for bit:
   subtracting 1.
 * TE with a separate FP32 gradient buffer (``cross_entropy_kernel`` takes a
   ``grad_input_ptr``) rounds once, after the upstream multiply in backward.
+* TE with ``cross_entropy_backward_kernel`` already builds the gradient in
+  backward itself, so the patch stays off (``te_defers_gradient``).
 
 The first eligible call runs this path and the TE path it replaces (TE's
 ``overwrite_input`` one under ``te_ce_overwrite_input``, where the installed TE has it)
@@ -121,6 +123,24 @@ def te_rounds_once() -> Optional[bool]:
     if not arg_names:
         return None
     return "grad_input_ptr" in arg_names
+
+
+def te_defers_gradient() -> bool:
+    """Whether the installed TE already builds the gradient in backward by itself.
+
+    TE after ce0c960 (rocm10.4 nightly images, 12-2026) split
+    ``cross_entropy_kernel`` into ``cross_entropy_forward_kernel`` (loss and
+    max/denominator stats) and ``cross_entropy_backward_kernel`` (FP32
+    gradient, rounded once). That is what this patch adds, so there is
+    nothing left to defer.
+    """
+    try:
+        from transformer_engine.common.triton.cross_entropy import (  # noqa: F401
+            cross_entropy_backward_kernel,
+        )
+    except ImportError:
+        return False
+    return True
 
 
 class DeferredCrossEntropy(torch.autograd.Function):
@@ -244,6 +264,12 @@ def patch_te_cross_entropy_deferred(ctx: PatchContext) -> None:
 
     original = te_ext.te_parallel_cross_entropy
     if original is None or getattr(original, "_primus_deferred_ce", False):
+        return
+    if te_defers_gradient():
+        log_rank_0(
+            "[Patch:megatron.te.cross_entropy_deferred] skipped: the installed TE already "
+            "builds the cross entropy gradient in backward"
+        )
         return
     round_once = te_rounds_once()
     if round_once is None:
