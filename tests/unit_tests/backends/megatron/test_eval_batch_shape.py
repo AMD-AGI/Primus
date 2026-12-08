@@ -151,7 +151,7 @@ def evaluate_env(init_parallel_state, monkeypatch):
 
     schedule = _Schedule()
     monkeypatch.setattr(evaluator, "get_forward_backward_func", lambda *a, **k: schedule)
-    monkeypatch.setattr(evaluator, "get_timers", lambda: _Timers())
+    monkeypatch.setattr(evaluator, "get_timers", _Timers)
     # One stage, no pipeline: this rank holds the loss.
     monkeypatch.setattr(evaluator, "is_pipeline_stage_containing_loss", lambda: True)
 
