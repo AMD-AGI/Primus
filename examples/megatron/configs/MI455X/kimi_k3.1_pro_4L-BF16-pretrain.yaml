@@ -6,7 +6,17 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # FlyDSL MLA, the hipBLASLt tuning table for this recipe's 62 GEMM shapes
 # (examples/megatron/models/kimi-k3.1-pro/hipblaslt_tuning/README.md), and
 # Triton's expert scheduling off, which fla's Triton kernels need on gfx1250
-# (on a Triton whose is_expert_scheduling_enabled() honours the variable).
+# (on a Triton whose is_expert_scheduling_enabled() honours the variable), and
+# Primus's HIP Adam as the GPT-OSS MLPerf config runs it
+# (examples/mlperf/gpt_oss_20b/config_MI355X_1x8x1.sh): the gradient clip in the
+# kernel (the grad norm stays on the device, so the log shows no grad norm), BF16
+# gradient shards read directly, BF16 weights written back by the kernel, and
+# Megatron's FP32 master shards kept (PRIMUS_FUSED_ADAM_MCORE_MASTER; the clip does
+# not cover TE's BF16-plus-remainder masters), plus DDP's expert gradient scaling
+# moved into the clip multiply (PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE). On 4 x MI455X
+# (300 iterations) this is 2.1% faster than TE's Adam with Megatron's clip, peaks
+# at 389.7 GB instead of 346.2 GB, and its loss runs slightly below TE's Adam's
+# (0.4% over the last 20 iterations); set PRIMUS_FUSED_ADAM_CLIP to "0" for TE's Adam.
 # These values replace any set in the shell; edit them here to change or drop them.
 # $PRIMUS_PATH is written without braces: the config loader would require
 # ${...} to be set when the file is only parsed; it is expanded at launch.
@@ -14,6 +24,11 @@ env:
   PRIMUS_TURBO_ATTN_BACKEND: flydsl
   TRITON_HIP_USE_EXPERT_SCHEDULING: "0"
   HIPBLASLT_TUNING_OVERRIDE_FILE: $PRIMUS_PATH/examples/megatron/models/kimi-k3.1-pro/hipblaslt_tuning/kimi_k3.1_pro_4L-gfx1250-hipblaslt_01f6f9c1-rocm_10.2.0a20261013.txt
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_MCORE_MASTER: "1"
+  PRIMUS_FUSED_ADAM_BF16_GRAD: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE: "1"
 
 # Kimi K3.1 Pro official-width 4-layer (~94B) BF16 pretraining proxy for one node
 # of 4 x MI455X (gfx1250, 432 GiB each).
