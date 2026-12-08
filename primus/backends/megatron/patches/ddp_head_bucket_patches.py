@@ -28,8 +28,9 @@ per parameter, so a change to Megatron's loop fails loudly instead of bucketing 
 **Param gathers after the optimizer** (``ddp_param_gather_after_optimizer: N``). With ``overlap_param_gather``
 the first bucket group's all-gather is dispatched by the next forward's first pre-hook, and each later group
 by the previous group's wait, so the communication stream idles from the end of the optimizer step until the
-host reaches the forward. The first N bucket groups (forward order; -1 = all) are dispatched at the end of
-``DistributedOptimizer.step_with_ready_grads`` instead. The bookkeeping is Megatron's: ``finish_grad_sync``
+host reaches the forward. The first N bucket groups of each model chunk (dense and expert-parallel groups counted separately, in
+forward order; -1 = all) are dispatched at the end of ``DistributedOptimizer.step_with_ready_grads``
+instead. The bookkeeping is Megatron's: ``finish_grad_sync``
 clears ``param_gather_dispatched`` before the step, ``start_param_sync`` sets it, and the forward pre-hook's
 ``finish_param_sync`` waits on the outstanding handle and dispatches the next group only if it is not
 dispatched yet. With virtual pipeline stages and ``align_param_gather``, the interleaved schedule's
@@ -162,9 +163,9 @@ def patch_ddp_head_bucket(ctx: PatchContext) -> None:
 
     args = get_args(ctx)
     head = int(args.ddp_head_bucket_size)
-    ramp = float(getattr(args, "ddp_head_bucket_ramp", 1.4))
-    if ramp < 1.0:
-        raise ValueError(f"ddp_head_bucket_ramp must be >= 1, got {ramp}")
+    ramp = float(getattr(args, "ddp_head_bucket_ramp", None) or 1.4)
+    if ramp <= 1.0:
+        raise ValueError(f"ddp_head_bucket_ramp must be > 1, got {ramp}")
 
     default = pgb._compute_default_per_buffer_param_layout
     if not getattr(default, "_primus_ddp_head_bucket", False):
@@ -281,6 +282,10 @@ def _gather_after_optimizer_enabled(ctx: PatchContext) -> bool:
     n = int(getattr(args, "ddp_param_gather_after_optimizer", 0) or 0)
     if n == 0:
         return False
+    if n < -1:
+        raise ValueError(
+            f"ddp_param_gather_after_optimizer must be -1 (all), 0 (off) or a positive count, got {n}"
+        )
     if not getattr(args, "overlap_param_gather", False):
         raise ValueError("ddp_param_gather_after_optimizer needs overlap_param_gather: true")
     if getattr(args, "overlap_param_gather_with_optimizer_step", False):
@@ -292,6 +297,11 @@ def _gather_after_optimizer_enabled(ctx: PatchContext) -> bool:
         # The MLPerf warmup restores the parameters from a snapshot after its last optimizer step, while that
         # step's param all-gathers may still be writing into the parameter buffer.
         raise ValueError("ddp_param_gather_after_optimizer is not supported with warmup_train_steps > 0")
+    if getattr(args, "qk_clip", False):
+        raise ValueError(
+            "ddp_param_gather_after_optimizer is not supported with qk_clip: clip_qk rewrites the QKV weights "
+            "after the optimizer step, while the early param all-gathers read them"
+        )
     return True
 
 
@@ -339,6 +349,6 @@ def patch_param_gather_after_step(ctx: PatchContext) -> None:
     if not getattr(group_cls.finish_param_sync, "_primus_param_gather_after_step", False):
         group_cls.finish_param_sync = quiet_next_dispatched_warning(group_cls.finish_param_sync)
     log_rank_0(
-        f"[Patch:megatron.optimizer.param_gather_after_step] dispatching {n} head bucket group(s) "
-        "after the step"
+        "[Patch:megatron.optimizer.param_gather_after_step] dispatching "
+        f"{'all' if n < 0 else n} bucket group(s) per model chunk after the step"
     )

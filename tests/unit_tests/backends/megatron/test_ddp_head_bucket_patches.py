@@ -181,6 +181,8 @@ def test_patch_reaches_compute_full_param_layout(monkeypatch):
             "use one",
         ),
         (dict(ddp_param_gather_after_optimizer=-1, warmup_train_steps=2), "warmup_train_steps"),
+        (dict(ddp_param_gather_after_optimizer=-1, qk_clip=True), "qk_clip"),
+        (dict(ddp_param_gather_after_optimizer=-2), "-1 .all., 0 .off."),
     ],
 )
 def test_gather_after_optimizer_refuses(kw, match):
@@ -189,11 +191,40 @@ def test_gather_after_optimizer_refuses(kw, match):
         overlap_param_gather=True,
         overlap_param_gather_with_optimizer_step=False,
         warmup_train_steps=0,
+        qk_clip=False,
     )
     base.update(kw)
     ctx = SimpleNamespace(extra={"module_config": SimpleNamespace(params=SimpleNamespace(**base))})
     with pytest.raises(ValueError, match=match):
         P._gather_after_optimizer_enabled(ctx)
+
+
+def _ramp_ctx(ramp):
+    params = SimpleNamespace(ddp_head_bucket_size=_HEAD, ddp_head_bucket_ramp=ramp)
+    return SimpleNamespace(extra={"module_config": SimpleNamespace(params=params)})
+
+
+@pytest.mark.parametrize("ramp", [0.5, 1.0])
+def test_patch_ramp_must_exceed_one(ramp):
+    pytest.importorskip("megatron.core")
+    with pytest.raises(ValueError, match="ramp"):
+        P.patch_ddp_head_bucket(_ramp_ctx(ramp))
+
+
+def test_patch_null_ramp_uses_the_default(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from megatron.core.distributed import param_and_grad_buffer as pgb
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    monkeypatch.setattr(
+        DistributedOptimizer,
+        "_compute_per_buffer_param_layout",
+        DistributedOptimizer.__dict__["_compute_per_buffer_param_layout"],
+    )
+    monkeypatch.setattr(
+        pgb, "_compute_default_per_buffer_param_layout", pgb._compute_default_per_buffer_param_layout
+    )
+    P.patch_ddp_head_bucket(_ramp_ctx(None))  # a null YAML value must not raise
 
 
 # ------------------------------------------------------------------------------------------------------------

@@ -7,7 +7,7 @@
 """Data-parallel repro for ``ddp_param_gather_after_optimizer`` (run under torchrun, >= 2 GPUs).
 
 A DDP model with the distributed optimizer and ``overlap_param_gather`` trains a few steps without the head-bucket
-patches (reference), then with a head bucket (16 elements, ramp 1.0) and ``ddp_param_gather_after_optimizer
+patches (reference), then with a head bucket (16 elements, ramp 1.0001) and ``ddp_param_gather_after_optimizer
 -1``. The ramp puts every parameter in a bucket of its own, so each 32-element bias bucket (padded) lies wholly
 in DP rank 0's shard and is absent from the other ranks' ``model_param_gbuf_map``. Every rank must dispatch the
 same bucket groups after the step; the patched run must give bitwise the reference parameters.
@@ -40,7 +40,7 @@ def _train(on, steps=3):
     if on:
         args = SimpleNamespace(
             ddp_head_bucket_size=16,
-            ddp_head_bucket_ramp=1.0,
+            ddp_head_bucket_ramp=1.0001,
             ddp_param_gather_after_optimizer=-1,
             overlap_param_gather=True,
         )
