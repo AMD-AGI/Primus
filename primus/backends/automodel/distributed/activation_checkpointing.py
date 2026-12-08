@@ -31,7 +31,7 @@ WHY THERE IS A STRIDE:
   applies to full AC only: selective AC decides per operation inside every
   block, so a per-block stride would compose two granularities.
 
-WHY SELECTIVE AC IS TOLD ABOUT PRIMUS-TURBO'S ATTENTION:
+WHY SELECTIVE AC IS TOLD ABOUT PRIMUS-TURBO'S ATTENTION AND FP8 GEMM:
   AutoModel's selective policy keeps the outputs of the ops it lists (PyTorch's
   own attention ops, matmuls, collectives) and recomputes every other op. The
   attention overrides run Primus-Turbo's attention, a custom op it does not
@@ -39,6 +39,13 @@ WHY SELECTIVE AC IS TOLD ABOUT PRIMUS-TURBO'S ATTENTION:
   long-sequence block -- would run again in the backward. Turbo's attention
   forward ops are added to the list; keeping their output costs one activation
   per kernel call (under ring context parallelism, one per ring step).
+
+  The same holds for the FP8 linear layers (``primus_turbo.fp8_linear``): their
+  GEMM is Turbo's ``gemm_fp8_impl``, also unlisted, so every linear's forward
+  would run again in the backward. Its output is the bf16 tensor the listed
+  matmul keeps in a bf16 run, so memory matches selective AC in bf16. Turbo's
+  input quantize op is deliberately not kept: FP8 copies of every linear's input
+  on top of that do not fit at long sequence lengths.
 
 WHY FULL AC CAN KEEP THE SELF-ATTENTION OUTPUT (apply_keeping_self_attention):
   Under full AC each block's forward runs twice, and on long sequences
@@ -79,6 +86,9 @@ TURBO_ATTENTION_FORWARD_OPS = (
     "primus_turbo.attention_aiter_forward_impl.default",
     "primus_turbo.attention_triton_forward_impl.default",
 )
+# Primus-Turbo's FP8 GEMM, which the FP8 linear swap imports before the model is built.
+TURBO_FP8_GEMM_FORWARD_OPS = ("primus_turbo.gemm_fp8_impl.default",)
+TURBO_SAVED_FORWARD_OPS = TURBO_ATTENTION_FORWARD_OPS + TURBO_FP8_GEMM_FORWARD_OPS
 
 # PyTorch's fused SDPA forwards, as ``torch.ops`` paths.
 _SDPA_FORWARD_OPS = (
@@ -114,8 +124,8 @@ def _resolve_op(dotted_path: str) -> Any:
     return obj
 
 
-def save_attention_under_selective_ac(
-    helpers: Any, names: Sequence[str] = TURBO_ATTENTION_FORWARD_OPS
+def save_turbo_ops_under_selective_ac(
+    helpers: Any, names: Sequence[str] = TURBO_SAVED_FORWARD_OPS
 ) -> List[str]:
     """Add the registered ops among ``names`` to AutoModel's selective-AC save set.
 
@@ -242,12 +252,12 @@ def apply(
         helpers.apply_selective_checkpointing_to_layers(
             model, layers, False, enable_compile=bool(enable_compile)
         )
-        saved = save_attention_under_selective_ac(helpers)
+        saved = save_turbo_ops_under_selective_ac(helpers)
         logger.info(
-            "%s wrapped %d blocks with SELECTIVE (partial) activation checkpointing; attention outputs kept: %s",
+            "%s wrapped %d blocks with SELECTIVE (partial) activation checkpointing; Primus-Turbo outputs kept: %s",
             log_prefix,
             len(layers),
-            ", ".join(saved) if saved else "no Primus-Turbo attention op registered",
+            ", ".join(saved) if saved else "no Primus-Turbo op registered",
         )
         return MODE_SELECTIVE, len(layers)
 

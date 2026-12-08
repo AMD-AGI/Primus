@@ -180,7 +180,7 @@ class TestApply:
 
     def test_selective_without_a_save_set_adds_nothing(self, parallelizer):
         """The stub has no save set; neither would an AutoModel that renamed it."""
-        assert ac.save_attention_under_selective_ac(parallelizer) == []
+        assert ac.save_turbo_ops_under_selective_ac(parallelizer) == []
         mode, _count = ac.apply(
             parallelizer, model_with(blocks=[1]), ("blocks",), "selective", log_prefix="[t]"
         )
@@ -191,8 +191,9 @@ class TestApply:
         parallelizer._SELECTIVE_AC_MUST_SAVE_OPS = frozenset({"mm"})
         monkeypatch.setattr(ac, "_resolve_op", lambda name: f"op:{name}")
         ac.apply(parallelizer, model_with(blocks=[1]), ("blocks",), "selective", log_prefix="[t]")
-        expected = {"mm", *(f"op:{name}" for name in ac.TURBO_ATTENTION_FORWARD_OPS)}
+        expected = {"mm", *(f"op:{name}" for name in ac.TURBO_SAVED_FORWARD_OPS)}
         assert parallelizer._SELECTIVE_AC_MUST_SAVE_OPS == frozenset(expected)
+        assert "op:primus_turbo.gemm_fp8_impl.default" in expected
 
     def test_full_leaves_the_save_set_alone(self, parallelizer, monkeypatch):
         parallelizer._SELECTIVE_AC_MUST_SAVE_OPS = frozenset({"mm"})
@@ -368,6 +369,15 @@ def test_the_listed_turbo_attention_ops_are_registered():
     assert [name for name in ac.TURBO_ATTENTION_FORWARD_OPS if ac._resolve_op(name) is None] == []
 
 
+@requires_turbo
+def test_the_listed_turbo_fp8_gemm_op_is_registered_by_the_fp8_linear_import():
+    """The FP8 linear swap imports primus_turbo.pytorch.modules before the model is built;
+    the GEMM has to be registered by then for apply() to find it."""
+    import primus_turbo.pytorch.modules  # noqa: F401
+
+    assert [name for name in ac.TURBO_FP8_GEMM_FORWARD_OPS if ac._resolve_op(name) is None] == []
+
+
 @requires_automodel
 class TestUpstreamHelpers:
     """The same calls against AutoModel's real helpers, on a CPU model."""
@@ -513,7 +523,7 @@ class TestSelectiveKeepsAttention:
         model.blocks = nn.ModuleList(Block() for _ in range(3))
         helpers = ac.upstream_helpers()
         if save:
-            assert ac.save_attention_under_selective_ac(helpers, (_OP_NAME,)) == [_OP_NAME]
+            assert ac.save_turbo_ops_under_selective_ac(helpers, (_OP_NAME,)) == [_OP_NAME]
         ac.apply(helpers, model, ("blocks",), "selective", log_prefix="[t]")
         x = torch.randn(2, 4, requires_grad=True)
         _OP_CALLS.clear()
@@ -531,7 +541,7 @@ class TestSelectiveKeepsAttention:
     def test_unregistered_names_are_skipped(self):
         helpers = ac.upstream_helpers()
         before = helpers._SELECTIVE_AC_MUST_SAVE_OPS
-        assert ac.save_attention_under_selective_ac(helpers, ("primus_ac_test.no_such_op.default",)) == []
+        assert ac.save_turbo_ops_under_selective_ac(helpers, ("primus_ac_test.no_such_op.default",)) == []
         assert helpers._SELECTIVE_AC_MUST_SAVE_OPS == before
 
 
