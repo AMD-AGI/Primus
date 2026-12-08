@@ -45,8 +45,9 @@
 # The fused ops take stock BF16 nn.Linear modules, so this recipe has no FP8;
 # flux_1_schnell-sq256-fp8-synthetic.yaml is the FP8 one.
 #
-# The model directory needs transformer/config.json with guidance_embeds: false
-# (FLUX.1-schnell); pretraining starts from random weights.
+# The model is the Hugging Face Hub repository, whose transformer/config.json has
+# guidance_embeds: false (FLUX.1-schnell); pretraining starts from random
+# weights. The repository is gated: accept its terms on the Hub and set HF_TOKEN.
 #
 # Launch (inside the Primus container, 8 GPUs, from the repository root):
 #   bash ./runner/primus-cli direct -- train pretrain \
@@ -76,6 +77,9 @@ modules:
 
     overrides:
       model:
+        # The Hugging Face Hub id instead of the preset's local path: fetched automatically wherever the hub is
+        # reachable (pretrain mode reads only the transformer config). Set a local directory to run offline.
+        pretrained_model_name_or_path: black-forest-labs/FLUX.1-schnell
         torch_dtype: bfloat16
         compute_dtype: bfloat16
         # The q/k RMSNorm + RoPE op reads the fused QKV projection's output.
