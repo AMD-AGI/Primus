@@ -171,16 +171,22 @@ if triton is not None:
             tl.store(DWP + pid.to(tl.int64) * H + cols, acc, mask=cmask)
 
     @triton.jit
-    def _dw_accum_kernel(DWP, MAIN, n_prog, H, W_TY: tl.constexpr, BLOCK: tl.constexpr):
-        # main_grad += round(sum of the backward programs' dw partials), the partials added in
-        # program order; round: to the weight's dtype, as the param.grad Megatron would add
+    def _dw_accum_kernel(DWP, MAIN, n_prog, H, W_TY: tl.constexpr, BLOCK: tl.constexpr, ROWS: tl.constexpr):
+        # main_grad += round(sum of the backward programs' dw partials), ROWS partials per step in a
+        # fixed order (a serial walk over hundreds of partials is a long latency chain); round: to the
+        # weight's dtype, as the param.grad Megatron would add
         cols = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         m = cols < H
+        rows = tl.arange(0, ROWS)
         acc = tl.zeros([BLOCK], dtype=tl.float32)
-        part = DWP + cols
-        for _ in range(0, n_prog):
-            acc += tl.load(part, mask=m, other=0.0)
-            part += H
+        for r0 in range(0, n_prog, ROWS):
+            r = r0 + rows
+            tile = tl.load(
+                DWP + r.to(tl.int64)[:, None] * H + cols[None, :],
+                mask=(r < n_prog)[:, None] & m[None, :],
+                other=0.0,
+            )
+            acc += tl.sum(tile, axis=0)
         main = tl.load(MAIN + cols, mask=m, other=0.0).to(tl.float32)
         tl.store(MAIN + cols, (main + acc.to(W_TY).to(tl.float32)).to(MAIN.dtype.element_ty), mask=m)
 
@@ -194,7 +200,7 @@ _MAX_WARPS = 16  # num_warps cap (the hardware limit is 16 wavefronts per block)
 _COLS_PER_WARP = 256  # num_warps = BLOCK_H // this (256 columns per warp / wavefront)
 _BWD_PROGRAMS_PER_SM = 4  # backward grid: this many programs per SM / CU (dw partial sums)
 _FALLBACK_SMS = 4  # SM count when the device has none (the Triton interpreter on CPU)
-_ACCUM_BLOCK = 1024  # columns per program of the dw -> main_grad kernel
+_ACCUM_BLOCK, _ACCUM_ROWS = 256, 32  # dw -> main_grad kernel: columns per program, partials per step
 
 
 def _launch_cfg(h):
@@ -313,7 +319,7 @@ class _PostExpertNormProbs(torch.autograd.Function):
         if main is not None:
             if t:
                 _dw_accum_kernel[(triton.cdiv(h, _ACCUM_BLOCK),)](
-                    dwp, main, n_prog, h, W_TY=_TL_DTYPE[weight.dtype], BLOCK=_ACCUM_BLOCK
+                    dwp, main, n_prog, h, W_TY=_TL_DTYPE[weight.dtype], BLOCK=_ACCUM_BLOCK, ROWS=_ACCUM_ROWS
                 )
             dw = hand_over(ctx.weight_param)
         else:
