@@ -11,8 +11,9 @@ With replication on, replicas of hot experts compute some of their rows on other
 
 - ``megatron.moe.replica_attach``: once a ``MoELayer`` is built, its token dispatcher's scheduler is handed to the
   layer's two expert linears, which allocate their replica slots (``replica.scheduler.attach``). Subclasses of
-  ``MoELayer`` build their own experts or forward and are rejected; ``attach`` also rejects a layer whose
-  dispatcher has no replica scheduler (replication would silently not run).
+  ``MoELayer`` build their own experts or forward and are rejected unless they set ``supports_moe_replica``
+  (their tokens reach the dispatcher's ``dispatch_preprocess`` and their experts are the Turbo grouped linears);
+  ``attach`` also rejects a layer whose dispatcher has no replica scheduler (replication would silently not run).
 - ``megatron.moe.replica_ddp``: DDP's backward hook of a replica owner's weights (``moe_replica_owner``) does not
   mark them ready for the gradient reduction on the last micro-batch: with ``overlap_grad_reduce`` their bucket
   would be scaled and reduced before the replica gradients reach ``main_grad``. ``end_step`` marks them ready
@@ -60,9 +61,10 @@ def patch_moe_replica_attach(ctx: PatchContext):
     @functools.wraps(original)
     def __init__(self, *args, **kwargs):
         original(self, *args, **kwargs)
-        if type(self) is not cls:
+        if type(self) is not cls and not getattr(type(self), "supports_moe_replica", False):
             raise NotImplementedError(
-                f"moe_replica_planner supports Megatron's MoELayer only, not its subclass {type(self).__name__}"
+                f"moe_replica_planner supports Megatron's MoELayer and subclasses that set supports_moe_replica, "
+                f"not its subclass {type(self).__name__}"
             )
         if overlap:
             from megatron.core.distributed.distributed_data_parallel import (

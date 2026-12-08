@@ -468,7 +468,7 @@ def test_the_step_needs_megatrons_microbatch_count(group, monkeypatch):
     assert s.is_last_microbatch()
 
 
-def test_attach_patch_rejects_moe_layer_subclasses(monkeypatch):
+def test_attach_patch_rejects_moe_layer_subclasses_without_supports_moe_replica(monkeypatch):
     from megatron.core.transformer.moe import moe_layer
 
     from primus.backends.megatron.patches.moe_patches import moe_replica_patches
@@ -479,6 +479,9 @@ def test_attach_patch_rejects_moe_layer_subclasses(monkeypatch):
 
     class CustomMoELayer(FakeMoELayer):
         pass
+
+    class SupportedMoELayer(FakeMoELayer):
+        supports_moe_replica = True
 
     attached = []
     monkeypatch.setattr(moe_layer, "MoELayer", FakeMoELayer)
@@ -491,6 +494,8 @@ def test_attach_patch_rejects_moe_layer_subclasses(monkeypatch):
     with pytest.raises(NotImplementedError, match="not its subclass CustomMoELayer"):
         CustomMoELayer()
     assert attached == [layer]
+    supported = SupportedMoELayer()
+    assert attached == [layer, supported]
 
 
 def test_attach_needs_the_turbo_dispatcher_and_grouped_linears(group):
