@@ -17,28 +17,23 @@ shape from here, so the loader and the evaluation loop agree on it.
 
 def get_eval_micro_batch_size(args) -> int:
     """Microbatch size for evaluation; the training ``micro_batch_size`` unless overridden."""
-    return getattr(args, "eval_micro_batch_size", None) or args.micro_batch_size
+    size = getattr(args, "eval_micro_batch_size", None)
+    return args.micro_batch_size if size is None else size
 
 
 def get_eval_global_batch_size(args) -> int:
     """Samples per evaluation iteration; the training ``global_batch_size`` unless overridden."""
-    return getattr(args, "eval_global_batch_size", None) or args.global_batch_size
+    size = getattr(args, "eval_global_batch_size", None)
+    return args.global_batch_size if size is None else size
 
 
 def get_eval_num_microbatches(args) -> int:
     """Microbatches each data-parallel rank runs per evaluation iteration.
 
-    As in Megatron's ``evaluate``: every GTP weight-remat peer reads its own
-    microbatch, so that axis counts towards the sample breadth too.
+    As Megatron's ``evaluate``: the global batch floor-divides by the microbatch
+    size x data-parallel size x GTP weight-remat size (every GTP peer reads its
+    own microbatch). Megatron checks divisibility at startup.
     """
-    micro_batch_size = get_eval_micro_batch_size(args)
-    global_batch_size = get_eval_global_batch_size(args)
     gtp_size = getattr(args, "gtp_weight_remat_size", None) or 1
-    breadth = micro_batch_size * args.data_parallel_size * gtp_size
-    if global_batch_size % breadth != 0:
-        raise ValueError(
-            f"eval global batch size ({global_batch_size}) must be divisible by eval micro batch "
-            f"size ({micro_batch_size}) x data-parallel size ({args.data_parallel_size}) x "
-            f"gtp_weight_remat_size ({gtp_size})"
-        )
-    return global_batch_size // breadth
+    breadth = get_eval_micro_batch_size(args) * args.data_parallel_size * gtp_size
+    return get_eval_global_batch_size(args) // breadth

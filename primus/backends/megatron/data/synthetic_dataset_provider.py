@@ -14,7 +14,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from primus.backends.megatron.data.dataloader import MegatronDataloaderWrapper
 from primus.backends.megatron.data.dataset_provider import DatasetProvider
-from primus.backends.megatron.training.eval_batch import get_eval_micro_batch_size
+from primus.backends.megatron.training.eval_batch import (
+    get_eval_micro_batch_size,
+    get_eval_num_microbatches,
+)
 from primus.core.utils.module_utils import log_rank_0
 
 logger = logging.getLogger(__name__)
@@ -204,7 +207,7 @@ class SyntheticDatasetProvider(DatasetProvider):
         eval_iters = getattr(args, "eval_iters", 0)
         if eval_iters > 0:
             eval_micro_batch_size = get_eval_micro_batch_size(args)
-            val_num_samples = max(256, eval_iters * eval_micro_batch_size)
+            val_num_samples = max(256, eval_iters * get_eval_num_microbatches(args) * eval_micro_batch_size)
             val_params = {**final_params, "is_validation": True, "num_samples": val_num_samples}
             val_dataset = dataset_class(**val_params)
             val_raw_loader = DataLoader(

@@ -59,13 +59,13 @@ class TestShapeHelpers:
     def test_gtp_weight_remat_peers_count_towards_the_breadth(self):
         assert get_eval_num_microbatches(_args(global_batch_size=16, gtp_weight_remat_size=2)) == 2
 
-    def test_indivisible_shape_is_rejected(self):
-        with pytest.raises(ValueError, match="must be divisible"):
-            get_eval_num_microbatches(_args(eval_global_batch_size=10))
+    def test_floor_divides_like_megatron_evaluate(self):
+        # 12 // (4 * 1 * 2) = 1: the remainder is dropped, no error.
+        args = _args(global_batch_size=12, micro_batch_size=4, gtp_weight_remat_size=2)
+        assert get_eval_num_microbatches(args) == 1
 
-    def test_indivisible_message_names_the_gtp_factor(self):
-        with pytest.raises(ValueError, match=r"x gtp_weight_remat_size \(2\)"):
-            get_eval_num_microbatches(_args(global_batch_size=12, gtp_weight_remat_size=2))
+    def test_zero_override_is_not_replaced_by_the_default(self):
+        assert get_eval_micro_batch_size(_args(eval_micro_batch_size=0)) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -143,8 +143,6 @@ class _Timers:
 
 @pytest.fixture
 def evaluate_env(init_parallel_state, monkeypatch):
-    if not torch.cuda.is_available():
-        pytest.skip("primus_evaluate reduces on the GPU")
     from megatron.training.global_vars import set_args
 
     from primus.backends.megatron.training import evaluator
@@ -194,6 +192,7 @@ def _reference_loss(num_samples):
     return (_samples()[:num_samples] ** 2).mean(dim=1).mean().item()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="primus_evaluate reduces on the GPU")
 class TestPrimusEvaluate:
     def test_explicit_training_shape_matches_the_default_bitwise(self, evaluate_env):
         (default, _, _), _, default_calls = evaluate_env(4, 8)
@@ -284,7 +283,7 @@ class TestMlperfValidationSampling:
         monkeypatch.setattr(training_module, "build_pretraining_data_loader", None)
         monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
         monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda: 1)
-        args = megatron_args(
+        megatron_args(
             _args(
                 eval_micro_batch_size=eval_mbs,
                 eval_global_batch_size=eval_gbs,
@@ -299,7 +298,6 @@ class TestMlperfValidationSampling:
         sampler = loader.batch_sampler
         assert (sampler.micro_batch_size, sampler.total_samples) == expected
         assert sampler.consumed_samples == 0
-        assert get_eval_micro_batch_size(args) == expected[0]
 
 
 class TestSyntheticProvider:
@@ -323,6 +321,32 @@ class TestSyntheticProvider:
         megatron_args(_args(eval_micro_batch_size=2))
         _, val_loader, _ = provider.create_dataloaders(SimpleNamespace(seed=1), [0, 0, 0])
         assert next(val_loader).shape == (2, 1)
+
+    def test_validation_size_covers_the_eval_microbatches(self, megatron_args, monkeypatch):
+        from primus.backends.megatron.data.synthetic_dataset_provider import (
+            SyntheticDatasetProvider,
+        )
+
+        sizes = []
+
+        class Dataset(torch.utils.data.Dataset):
+            def __init__(self, num_samples, is_validation=False, **kwargs):
+                if is_validation:
+                    sizes.append(num_samples)
+                self.num_samples = num_samples
+
+            def __len__(self):
+                return self.num_samples
+
+            def __getitem__(self, index):
+                return torch.tensor([index])
+
+        provider = SyntheticDatasetProvider(dataset_config={"class": "unused.Dataset"})
+        monkeypatch.setattr(provider, "_import_dataset_class", lambda: Dataset)
+        # 100 iterations x (8 // 2 = 4 microbatches) x microbatch 2 = 800 samples.
+        megatron_args(_args(eval_micro_batch_size=2, eval_iters=100))
+        provider.create_dataloaders(SimpleNamespace(seed=1), [0, 0, 0])
+        assert sizes == [800]
 
 
 class TestEnergonProvider:
