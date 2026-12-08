@@ -52,10 +52,10 @@ from .primus_turbo_float8_local import _quantize_fp8_tw
 # cache the result on self._preshuffle. If the dispatcher state changes
 # after model construction (env unset, set_gemm_backend(None), autotune
 # flipped on) the cached flag is stale and the forward path will
-# mis-dispatch -- the same caching pattern as before, just now made loud by
-# the module-init contract check below (_assert_preshuffle_contract, which
-# raises RuntimeError). Resolving it at __init__ (not inside forward)
-# also keeps it out of the torch.compile traced region.
+# mis-dispatch. Without the AITER pin the layers run canonical operands on any
+# FP4 backend (_note_preshuffle_off only says so once). Resolving it at
+# __init__ (not inside forward) also keeps it out of the torch.compile traced
+# region.
 
 
 def _enable_preshuffle() -> bool:
@@ -78,36 +78,49 @@ def _enable_preshuffle() -> bool:
     )
 
 
-def _assert_preshuffle_contract(config, preshuffle: bool) -> None:
-    """Fail loudly when MXFP4 was explicitly requested but the upstream
-    AITER preshuffle fast path is unavailable.
+def _fp4_backend_label() -> str:
+    """Name of the FP4 GEMM backend that will run, for log messages.
 
-    Pre-cleanup, the local monkey patch silently consumed preshuffled
-    inputs on the AITER backend regardless of dispatcher state, masking
-    misconfigurations as either a ~5% step-time regression (preshuffle
-    inputs landed on AITER but every GEMM paid the shuffle cost) or, on
-    dispatch paths 2/3/4, silent numerical corruption (HipBLASLt received
-    preshuffled bytes and ran with them). Post-cleanup, both modes become
-    a hard init-time failure with an actionable message.
-
-    Gated on ``config.fp4 == "mxfp4"`` so any speculative-instantiation
-    flow that constructs the class without actually opting into MXFP4 is
-    unaffected (mirrors the precedent of the other ``__init__`` asserts
-    in this file).
+    Resolved in the order of Primus-Turbo's AutoKernelDispatcher: a user pin,
+    then auto-tune (per-op or global), then this module's default backend.
     """
-    if getattr(config, "fp4", None) != "mxfp4":
+    try:
+        choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
+        backend = getattr(choice, "backend", choice)
+        if backend is not None:
+            return getattr(backend, "name", str(backend))
+        if getattr(choice, "auto_tune", False) or GlobalBackendManager.auto_tune_enabled():
+            return "autotuned (no FP4 pin)"
+        return f"{BackendType(_DEFAULT_BACKEND).name} (default; no FP4 pin)"
+    except Exception:  # logging aid only; never fail model construction
+        return "unknown"
+
+
+_PRESHUFFLE_OFF_LOGGED = False
+
+
+def _note_preshuffle_off(config, preshuffle: bool) -> None:
+    """Warn once (rank 0) when an MXFP4 layer runs without the AITER preshuffle fast path.
+
+    The fast path is an optimisation of the AITER backend, not a requirement:
+    with ``preshuffle=False`` the packers write canonical operands (row-major
+    codes, ``[rows, K/32]`` E8M0 scales) that every FP4 GEMM backend reads.
+    Only an AITER pin turns preshuffling on (``_enable_preshuffle``), so, for
+    the dispatcher state at construction (the flag is cached in ``__init__``; see the
+    header comment), a preshuffled operand does not reach another backend. Only for ``config.fp4 == "mxfp4"``.
+    """
+    global _PRESHUFFLE_OFF_LOGGED
+    if getattr(config, "fp4", None) != "mxfp4" or preshuffle or _PRESHUFFLE_OFF_LOGGED:
         return
-    if not preshuffle:
-        raise RuntimeError(
-            "MXFP4 linear requested (config.fp4='mxfp4') but the AITER "
-            "preshuffle fast path is unavailable. Set "
-            "PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER (or call "
-            "GlobalBackendManager.set_gemm_backend(BackendType.AITER, "
-            "PrecisionType.FP4)) and leave PRIMUS_TURBO_AUTO_TUNE unset. "
-            "Without this, every FP4 GEMM pays ~3 extra shuffle kernel "
-            "launches (~5% Flux 12B step-time regression vs the tuned "
-            "baseline) -- and on non-AITER dispatch the call now raises."
-        )
+    _PRESHUFFLE_OFF_LOGGED = True
+    from primus.core.utils.module_utils import warning_rank_0
+
+    warning_rank_0(
+        "MXFP4 linears: the AITER preshuffle fast path is off (it needs "
+        "PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER and no autotune); the FP4 GEMMs "
+        f"take canonical operands on the FP4 backend in use: {_fp4_backend_label()}. "
+        "This can be slower than the AITER fast path."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -784,7 +797,7 @@ class MXFP4ColumnParallelLinear(ColumnParallelLinear):
             raise RuntimeError(f"MXFP4 not supported on this device: {reason}")
 
         self._preshuffle = _enable_preshuffle()
-        _assert_preshuffle_contract(self.config, self._preshuffle)
+        _note_preshuffle_off(self.config, self._preshuffle)
         self._backward_is_fp8 = getattr(self.config, "mxfp4_backward_precision", "mxfp4") == "fp8"
         self._use_gradient_sr = getattr(self.config, "mxfp4_gradient_stochastic_rounding", False)
         self._forward_is_bf16 = _forward_is_bf16(self.config)
@@ -849,7 +862,7 @@ class MXFP4RowParallelLinear(RowParallelLinear):
             raise RuntimeError(f"MXFP4 not supported on this device: {reason}")
 
         self._preshuffle = _enable_preshuffle()
-        _assert_preshuffle_contract(self.config, self._preshuffle)
+        _note_preshuffle_off(self.config, self._preshuffle)
         self._backward_is_fp8 = getattr(self.config, "mxfp4_backward_precision", "mxfp4") == "fp8"
         self._use_gradient_sr = getattr(self.config, "mxfp4_gradient_stochastic_rounding", False)
         self._forward_is_bf16 = _forward_is_bf16(self.config)

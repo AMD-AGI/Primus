@@ -45,6 +45,7 @@ def test_skips_when_te_kernel_cannot_be_inspected(monkeypatch):
 
     monkeypatch.setattr(mod, "get_args", lambda ctx: ctx.extra["args"])
     monkeypatch.setattr(mod, "te_rounds_once", lambda: None)
+    monkeypatch.setattr(mod, "te_defers_gradient", lambda: False)
     monkeypatch.setattr(te_ext, "te_parallel_cross_entropy", original)
     monkeypatch.setattr(language_module, "te_parallel_cross_entropy", original)
     mod.patch_te_cross_entropy_deferred(_ctx())
@@ -52,6 +53,23 @@ def test_skips_when_te_kernel_cannot_be_inspected(monkeypatch):
     assert language_module.te_parallel_cross_entropy is original
     with pytest.raises(RuntimeError, match="rounds"):
         mod.make_deferred_cross_entropy(original)
+
+
+def test_skips_when_te_already_defers_the_gradient(monkeypatch):
+    te_ext = pytest.importorskip("megatron.core.extensions.transformer_engine")
+    from megatron.core.models.common.language_module import language_module
+
+    def original(*a):
+        return "original"
+
+    monkeypatch.setattr(mod, "get_args", lambda ctx: ctx.extra["args"])
+    monkeypatch.setattr(mod, "te_defers_gradient", lambda: True)
+    monkeypatch.setattr(mod, "te_rounds_once", lambda: pytest.fail("no rounding to match"))
+    monkeypatch.setattr(te_ext, "te_parallel_cross_entropy", original)
+    monkeypatch.setattr(language_module, "te_parallel_cross_entropy", original)
+    mod.patch_te_cross_entropy_deferred(_ctx())
+    assert te_ext.te_parallel_cross_entropy is original
+    assert language_module.te_parallel_cross_entropy is original
 
 
 def _eligible_inputs():
@@ -88,6 +106,8 @@ def test_falls_back_to_original(monkeypatch, change):
 @pytest.mark.parametrize("round_once", [None, True, False], ids=["installed_te", "once", "twice"])
 def test_bitwise_with_the_te_path_it_replaces(monkeypatch, vocab, round_once, require_bitwise):
     te_ce = pytest.importorskip("transformer_engine.pytorch.cross_entropy")
+    if round_once is None and mod.te_rounds_once() is None and mod.te_defers_gradient():
+        pytest.skip("the installed TE builds the gradient in backward itself; the patch stays off")
     from primus.backends.megatron.core.fusions import bitwise_check
     from primus.backends.megatron.patches.te_patches.cross_entropy_overwrite_patches import (
         make_overwrite_input_cross_entropy,
