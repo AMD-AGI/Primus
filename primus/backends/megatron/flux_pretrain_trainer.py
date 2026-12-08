@@ -190,6 +190,7 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 f"CFG dropout: loaded real empty encodings from {encodings_dir}, "
                 f"t5={self.empty_t5_encodings.shape}, clip={self.empty_clip_encodings.shape}"
             )
+            self._make_empty_encodings_resident(params)
         elif getattr(params, "mock_data", False):
             image_size = getattr(getattr(params, "mock_dataset", None), "params", None)
             image_size = getattr(image_size, "image_size", 256) if image_size is not None else 256
@@ -200,6 +201,7 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             self.empty_t5_encodings = torch.randn(t5_seq_len, 1, context_dim)
             self.empty_clip_encodings = torch.randn(vec_in_dim)
             log_rank_0("CFG dropout: using torch.randn() empty encodings (mock_data mode)")
+            self._make_empty_encodings_resident(params)
         else:
             data_path = getattr(params, "data_path", "<not set>")
             if isinstance(data_path, list):
@@ -217,6 +219,43 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             )
 
         log_rank_0(f"CFG dropout prob: {self.cfg_dropout_prob}")
+
+    def _make_empty_encodings_resident(self, params):
+        """Move the empty encodings onto the device in their final dtype.
+
+        These are plain trainer attributes rather than registered buffers, so nothing
+        else ever moves them, and the CFG dropout branch in forward_step would
+        otherwise copy them host-to-device on every step. Under CUDA graph capture that
+        copy is fatal: an unpinned host-to-device copy inside the captured region
+        raises "Cannot copy between CPU and CUDA tensors during CUDA graph capture".
+        Landing them here in the compute dtype makes the `.to(...)` in forward_step an
+        identity.
+        """
+        # Same defaults the FluxConfig is built with (bf16 unless the config says
+        # otherwise), so this is forward_step's compute dtype (model.config.bf16 / fp16).
+        if getattr(params, "bf16", True):
+            dtype = torch.bfloat16
+        elif getattr(params, "fp16", False):
+            dtype = torch.float16
+        else:
+            dtype = None
+
+        # This runs in __init__, before Megatron's initialize calls
+        # torch.cuda.set_device(args.local_rank), so the current device is still cuda:0 on every
+        # local rank. Use the device that call will select: on cuda:0 the encodings would be
+        # copied across GPUs every step, and with the tensor-register allocator hook on
+        # (TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK), ProcessGroupNCCL rejects the foreign
+        # segment at communicator init.
+        local_rank = os.environ.get("LOCAL_RANK")
+        device = torch.device(
+            "cuda", int(local_rank) if local_rank is not None else torch.cuda.current_device()
+        )
+        self.empty_t5_encodings = self.empty_t5_encodings.to(device=device, dtype=dtype)
+        self.empty_clip_encodings = self.empty_clip_encodings.to(device=device, dtype=dtype)
+        log_rank_0(
+            f"CFG dropout: empty encodings resident on {self.empty_t5_encodings.device} "
+            f"as {self.empty_t5_encodings.dtype}"
+        )
 
     @staticmethod
     def _discover_empty_encodings(params) -> "str | None":

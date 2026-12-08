@@ -121,6 +121,19 @@ _TINY_QWEN2_TOKENIZER = (
     "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
     "4b10ebee6e13a2669155516652960f50984399fd",
 )
+# Copied from the repo as-is rather than re-saved. transformers 5 saves only
+# tokenizer.json, while the posttrain hook pins transformers 4.57 for
+# Megatron-Bridge, whose Qwen2Tokenizer is the slow class and needs vocab.json
+# and merges.txt ("expected str, bytes or os.PathLike object, not NoneType").
+_TINY_QWEN2_TOKENIZER_FILES = [
+    "added_tokens.json",
+    "chat_template.jinja",
+    "merges.txt",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+]
 
 
 def tiny_qwen2_hf_dir() -> str:
@@ -129,7 +142,12 @@ def tiny_qwen2_hf_dir() -> str:
     The posttrain hook caches its conversion under the dir's name, so the name
     hashes everything that defines the model.
     """
-    spec = dict(_TINY_QWEN2_SHAPE, tokenizer=_TINY_QWEN2_TOKENIZER, seed=0)
+    spec = dict(
+        _TINY_QWEN2_SHAPE,
+        tokenizer=_TINY_QWEN2_TOKENIZER,
+        tokenizer_files=_TINY_QWEN2_TOKENIZER_FILES,
+        seed=0,
+    )
     digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:10]
     data_path = Path(os.environ.get("DATA_PATH", Path(__file__).resolve().parents[2] / "data"))
     path = data_path / "hf_models" / f"primus-tiny-qwen2-{digest}"
@@ -137,6 +155,7 @@ def tiny_qwen2_hf_dir() -> str:
         return str(path)
 
     import torch
+    from huggingface_hub import hf_hub_download
     from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen2Config
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,7 +166,8 @@ def tiny_qwen2_hf_dir() -> str:
         torch.manual_seed(spec["seed"])
         config = Qwen2Config(vocab_size=len(tokenizer), **_TINY_QWEN2_SHAPE)
         AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(tmp)
-        tokenizer.save_pretrained(tmp)
+        for name in _TINY_QWEN2_TOKENIZER_FILES:
+            shutil.copyfile(hf_hub_download(repo, name, revision=revision), tmp / name)
         # mkdtemp makes the dir 0700; DATA_PATH may be shared with other users.
         tmp.chmod(0o755)
         # The rename is atomic, so a dir at `path` is always complete; another run may get there first.

@@ -40,8 +40,9 @@
 # The fused FLUX ops of flux_1_schnell-sq256-bf16-synthetic.yaml take stock
 # BF16 nn.Linear modules, so they are not used here.
 #
-# The model directory needs transformer/config.json with guidance_embeds: false
-# (FLUX.1-schnell); pretraining starts from random weights.
+# The model is the Hugging Face Hub repository, whose transformer/config.json has
+# guidance_embeds: false (FLUX.1-schnell); pretraining starts from random
+# weights. The repository is gated: accept its terms on the Hub and set HF_TOKEN.
 #
 # Launch (inside the Primus container, 8 GPUs, from the repository root):
 #   bash ./runner/primus-cli direct -- train pretrain \
@@ -70,6 +71,10 @@ modules:
     model: flux_1_schnell.yaml
 
     overrides:
+      model:
+        # The Hugging Face Hub id instead of the preset's local path: fetched automatically wherever the hub is
+        # reachable (pretrain mode reads only the transformer config). Set a local directory to run offline.
+        pretrained_model_name_or_path: black-forest-labs/FLUX.1-schnell
       # The model preset's float32 storage with bfloat16 compute stays: FSDP2 casts
       # the parameters as it gathers them, so AdamW keeps fp32 master weights.
       step_scheduler:
