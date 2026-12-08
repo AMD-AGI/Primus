@@ -1,0 +1,58 @@
+# Qwen3-30B-A3B BF16 pre-training on the DeepSpeed backend (HF model + ZeRO).
+# Batch / sequence / optimizer settings mirror
+# examples/megatron/configs/MI300X/qwen3_30B_A3B-BF16-pretrain.yaml so the two
+# backends can be compared on tokens/s/GPU and TFLOP/s/GPU (same FLOPs formula).
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:qwen3_30B_A3B-deepspeed-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+modules:
+  pre_trainer:
+    framework: deepspeed
+    config: pre_trainer.yaml
+
+    # model to run
+    model: ${PRIMUS_MODEL:qwen3_30B_A3B}.yaml
+    overrides:
+      stderr_sink_level: DEBUG
+      log_avg_skip_iterations: 2
+
+      # hyper parameters (same as the Megatron recipe)
+      train_iters: 50
+      micro_batch_size: ${PRIMUS_MBS:4}     # Megatron recipe uses 2; 4 is fastest here (same GBS/tokens per iter)
+      global_batch_size: 256
+      seq_length: ${PRIMUS_SEQ_LENGTH:4096}
+      lr: 1.0e-5
+      min_lr: 0.0
+      lr_warmup_iters: 2
+      lr_decay_iters: null
+      lr_decay_style: cosine
+      weight_decay: 0.1
+      adam_beta1: 0.9
+      adam_beta2: 0.95
+      clip_grad: 1.0
+      init_method_std: 0.008
+
+      # model kernels
+      attn_implementation: ${PRIMUS_ATTN_IMPL:sdpa}
+      experts_implementation: grouped_mm
+      recompute_activations: false
+
+      # parallel: DP over all GPUs with ZeRO + DeepSpeed AutoEP expert parallel
+      # (EP8 like the Megatron recipe; PRIMUS_AUTOEP=false -> pure DP + ZeRO).
+      # Tuned on 8x MI355X: ZeRO-1 + MBS 4 + fused gate/up grouped GEMM +
+      # regional torch.compile of the non-MoE decoder work.
+      zero_stage: ${PRIMUS_ZERO_STAGE:1}
+      autoep_enabled: ${PRIMUS_AUTOEP:true}
+      expert_parallel_size: ${PRIMUS_EP:8}
+      autoep_compile_non_moe: ${PRIMUS_AUTOEP_COMPILE:true}
+      autoep_turbo_deepep: ${PRIMUS_TURBO_DEEPEP:false}
+      turbo_deepep_num_cu: ${PRIMUS_TURBO_DEEPEP_NUM_CU:80}
+      autoep_turbo_grouped_gemm: ${PRIMUS_TURBO_GROUPED_GEMM:false}
+      deepspeed_config:
+        expert_parallel:
+          gate_up_impl: fused   # gate+up projections as one torch._grouped_mm
+
+      # data
+      mock_data: true
