@@ -478,6 +478,11 @@ def _turbo_latent_linear_cls():
 class MuseSparkMoELayer(MoELayer):
     """MoELayer with Muse Spark latent norms."""
 
+    # Expert replication (moe_replica_planner): preprocess hands the latent tokens to the dispatcher's
+    # dispatch_preprocess, which remaps the routes to the replica slots, and the Turbo grouped experts compute
+    # the slots. post_expert_norm is one weight shared by every expert, so a replica needs no copy of it.
+    supports_moe_replica = True
+
     def __init__(self, config, submodules=None, layer_number: Optional[int] = None, *args, **kwargs):
         latent_cls = _turbo_latent_linear_cls()
         if latent_cls is None:
