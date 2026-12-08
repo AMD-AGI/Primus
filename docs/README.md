@@ -70,6 +70,7 @@ Deep technical topics for advanced users.
 - [Performance tuning](./04-technical-guides/performance-tuning.md): HipBLASLt, Primus-Turbo, FP8, MoE optimization
 - [Turbo cross entropy](./features/turbo_cross_entropy.md): TP1 fused loss and configuration
 - [MoE training deep-dive](./04-technical-guides/moe-training.md): bottlenecks and Primus-Turbo optimizations for Mixture-of-Experts models
+- [DeepEP expert parallelism for JAX MaxText](./04-technical-guides/jax-maxtext-deepep.md): when DeepEP helps, single- and multi-node recipes, configuration keys, limitations
 - [MegaMoE fused MoE layer](./04-technical-guides/mega-moe.md): FlyDSL-based fused MoE layer for EP-only bf16 training, setup and reproduction
 - [CUDA graphs (HIP graphs)](./04-technical-guides/cuda-graphs.md): Megatron graph capture options, measured speedups on MI355X, MoE support and incompatibilities
 - [Data preparation](./04-technical-guides/data-preparation.md): tokenization, data formats, mock data
@@ -136,7 +137,7 @@ Long-form articles on the reasoning behind Primus features, most of them publish
 | Understand parallelism strategies | [Parallelism strategies](./04-technical-guides/parallelism-strategies.md) |
 | Configure parallelism for my model | [Parallelism configuration](./04-technical-guides/parallelism-configuration.md) |
 | Tune training performance | [Performance tuning](./04-technical-guides/performance-tuning.md) |
-| Train a Mixture-of-Experts model | [MoE training deep-dive](./04-technical-guides/moe-training.md) |
+| Train a Mixture-of-Experts model | [MoE training deep-dive](./04-technical-guides/moe-training.md); with JAX MaxText: [DeepEP expert parallelism for JAX MaxText](./04-technical-guides/jax-maxtext-deepep.md) |
 | Use the fused MegaMoE layer | [MegaMoE fused MoE layer](./04-technical-guides/mega-moe.md) |
 | Train a diffusion (Flux) model | [Diffusion models](./04-technical-guides/diffusion-models/README.md) |
 | Fine-tune with native SFT / LoRA | [Native SFT and LoRA](./04-technical-guides/native-sft-lora.md) |
