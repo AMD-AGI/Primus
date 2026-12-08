@@ -78,6 +78,11 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
     # False (or a CPU tensor): the eager path with the precomputed table
     fused_lerope: bool = False
 
+    # the DSA indexer's scores and top-k through the MI355X kernels
+    # (transformer/mistral_large4/dsa_indexer_kernel): bf16, batch 1, a sequence past index_topk up to
+    # 8192 and a multiple of 256, on gfx950; fused_qk_topk_naive otherwise, and when False
+    dsa_indexer_kernel: bool = False
+
     # final logits: cap * tanh(logits / cap)
     final_logit_softcapping: Optional[float] = None
 
@@ -103,6 +108,7 @@ class MistralLarge4TransformerConfig(MLATransformerConfig):
         )
         # the same for the rope kernel switch (attention._rope and the block read it as a bool)
         self.fused_lerope = bool_flag(self.fused_lerope, "fused_lerope", False)
+        self.dsa_indexer_kernel = bool_flag(self.dsa_indexer_kernel, "dsa_indexer_kernel", False)
         n = int(self.num_layers)
         self.no_rope_layers = normalize_layer_list(self.no_rope_layers, n, "no_rope_layers", int, 1)
         self.indexer_types = normalize_layer_list(self.indexer_types, n, "indexer_types", str, "full")

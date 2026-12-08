@@ -26,13 +26,16 @@ sparse forward). On top of MLA it adds:
 
 The rope table (YaRN + LeRoPE) is shared by every layer and owned by the decoder block. With
 ``fused_lerope`` the rotation runs the fused LeRoPE kernel (``lerope_kernel``), which computes the
-angles from the positions and the LeRoPE inverse frequencies itself.
+angles from the positions and the LeRoPE inverse frequencies itself. With ``dsa_indexer_kernel`` the
+indexer's scores and top-k run as two kernels on MI355X (``dsa_indexer_kernel``) inside their limits
+(bf16, batch 1, a sequence past ``index_topk`` up to 8192, a multiple of 256); Megatron's
+``fused_qk_topk_naive`` runs otherwise.
 """
 
 from __future__ import annotations
 
 import functools
-from typing import Optional
+from typing import Callable, Optional, Union
 
 import torch
 import torch.nn.functional as F
@@ -51,6 +54,9 @@ from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
 from megatron.core.utils import make_tp_sharded_tensor_for_checkpoint
 from torch import nn
 
+from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel import (
+    dsa_indexer_topk,
+)
 from primus.backends.megatron.core.transformer.mistral_large4.lerope_kernel import (
     fused_lerope_available,
     lerope_rotary,
@@ -110,7 +116,8 @@ class MistralLarge4Indexer(MegatronModule):
     ``k = LayerNorm(wk(x))``, interleaved rope on the first ``qk_pos_emb_head_dim`` dims of q and k
     on rope layers, no Hadamard rotation,
     ``score = sum_h relu(q_h . k) * index_head_dim^-0.5 * w_h * index_n_heads^-0.5`` with
-    ``w = weights_proj(x)`` in fp32, causal mask, top-k (Megatron's ``fused_qk_topk_naive``).
+    ``w = weights_proj(x)`` in fp32, causal mask, top-k (Megatron's ``fused_qk_topk_naive``, or with
+    ``config.dsa_indexer_kernel`` the MI355X kernels inside their limits: ``dsa_indexer_kernel``).
     The release has ``index_n_heads`` 32, ``qk_pos_emb_head_dim`` 64, ``index_head_dim`` 128.
 
     The reference runs the indexer under ``no_grad`` and trains no indexer loss, so its weights
@@ -183,12 +190,16 @@ class MistralLarge4Indexer(MegatronModule):
         x: torch.Tensor,
         positions: torch.Tensor,
         freqs: Optional[torch.Tensor],
-        causal: Optional[torch.Tensor] = None,
+        causal: Optional[Union[torch.Tensor, Callable[[], torch.Tensor]]] = None,
         log_pos: Optional[torch.Tensor] = None,
         inv_freq: Optional[torch.Tensor] = None,
+        causal_is_plain: bool = False,
     ) -> torch.Tensor:
-        """x [s, b, h] (full sequence), positions [s], ``causal`` the [s, s] additive causal mask
-        (built here when not given); returns top-k indices [b, s, k] (-1 = none)."""
+        """x [s, b, h] (full sequence), positions [s], ``causal`` the [s, s] additive causal mask, or a
+        function that returns it, called only when the naive path runs (built here when not given);
+        returns top-k indices [b, s, k] (-1 = none). The DSA indexer kernels apply the plain causal mask
+        themselves, so they run only when ``causal`` is not given or the caller states it is that mask
+        (``causal_is_plain``); any other mask runs the naive path."""
         s, b, h = x.shape
         q = F.layer_norm(x, (h,), self.q_norm_weight.to(x.dtype), self.q_norm_bias.to(x.dtype), self.eps)
         q = F.linear(q, self.wq_b.to(x.dtype)).reshape(s, b, self.n_heads, self.head_dim)
@@ -204,14 +215,22 @@ class MistralLarge4Indexer(MegatronModule):
             k = torch.cat([_rope(k[..., :r], freqs, self.config, positions, inv_freq), k[..., r:]], dim=-1)
         k = k.reshape(s, b, self.head_dim)
         weights = F.linear(x.float(), self.weights_proj) * self.weight_scale
-        _, topk = fused_qk_topk_naive(
-            q.float(),
-            k.float(),
-            weights,
-            self.topk,
-            mask=causal if causal is not None else _causal_mask(s, s, x.device),
-            use_relu=True,
+        # the kernels apply the plain causal mask themselves: they run only on that mask
+        topk = (
+            dsa_indexer_topk(q, k, weights, self.topk)
+            if getattr(self.config, "dsa_indexer_kernel", False) and (causal is None or causal_is_plain)
+            else None
         )
+        if topk is None:
+            mask = causal() if callable(causal) else causal
+            _, topk = fused_qk_topk_naive(
+                q.float(),
+                k.float(),
+                weights,
+                self.topk,
+                mask=mask if mask is not None else _causal_mask(s, s, x.device),
+                use_relu=True,
+            )
         return topk
 
 
@@ -409,11 +428,21 @@ class MistralLarge4Attention(MLASelfAttention):
         if self.has_indexer:
             x = self._sp_gather(hidden_states)
             s = x.size(0)
-            causal = self._cached(ctx, "causal_add", lambda: _causal_mask(s, s, x.device)).to(x.device)
+
+            # the additive mask only if the naive path runs (the kernels apply it themselves): 256 MiB at 8192
+            def causal():
+                return self._cached(ctx, "causal_add", lambda: _causal_mask(s, s, x.device)).to(x.device)
+
             if not getattr(self, "_indexer_checked", False):
                 self._check_indexer_loaded()
             topk = self.indexer(
-                x, ctx["positions"], ctx["freqs"], causal, ctx.get("log_pos"), ctx.get("inv_freq")
+                x,
+                ctx["positions"],
+                ctx["freqs"],
+                causal,
+                ctx.get("log_pos"),
+                ctx.get("inv_freq"),
+                causal_is_plain=True,  # _causal_mask: the plain causal mask
             )
             ctx["topk"].clear()  # shared layers reuse the nearest full layer only: keep one entry
             ctx["topk"][self.layer_idx] = topk
