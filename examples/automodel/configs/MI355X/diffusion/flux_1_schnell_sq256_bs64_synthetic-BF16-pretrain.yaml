@@ -1,17 +1,18 @@
-# Primus EXP — FLUX.1-schnell T2I pretrain at 256x256 with Primus-Turbo FP8
-# linears, on SYNTHETIC data, AutoModel backend, 8x MI355X.
+# Primus EXP — FLUX.1-schnell T2I pretrain at 256x256 in BF16 with every FLUX
+# performance setting on main, on SYNTHETIC data, AutoModel backend, 8x MI355X.
 #
-# The no-dataset sibling of flux_1_schnell-sq256-fp8.yaml: same model, same
-# precision, with the encoded cache replaced by the synthetic
-# dataloader. Intended for nightly CI on a runner with nothing staged, and for
-# bring-up where the data path is not the thing under test.
+# The no-dataset sibling of flux_1_schnell_sq256-BF16-pretrain.yaml: same model, same
+# precision and the same performance settings, with the encoded
+# cache replaced by the synthetic dataloader. Intended for nightly CI on a
+# runner with nothing staged, and for bring-up where the data path is not the
+# thing under test.
 #
 # Everything that differs from the cache recipe is in the data path:
 #   - config: flux_synth_pre_trainer.yaml rather than flux_pre_trainer.yaml,
 #     which swaps build_text_to_image_multiresolution_dataloader for
 #     SyntheticFluxDataloaderConfig. The collate emits the same keys
 #     (image_latents, text_embeddings, pooled_prompt_embeds, data_type), so the
-#     model sees the same batch either way.
+#     model and the fused ops below see the same batch either way.
 #   - resolution comes from latent_h/latent_w, which are res/8 (the VAE latent)
 #     and NOT the res/16 token grid: 32 is 256x256, where the cache recipe sets
 #     base_resolution: [256, 256].
@@ -29,23 +30,27 @@
 # throughput config only (see share_text_features above).
 #
 # BATCH: this file is the cache recipe's batch, 64 per GPU and 512 globally.
-# flux_1_schnell-sq256-fp8-synthetic.yaml is the same recipe at half that
+# flux_1_schnell_sq256_synthetic-BF16-pretrain.yaml is the same recipe at half that
 # batch, for runners with less memory headroom. Either way the global batch is
 # the local batch x dp8, so there is no gradient accumulation.
 #
-# Activation checkpointing off, per-block torch.compile on FSDP2, and:
-#   - FP8: Primus-Turbo's tensorwise Float8Linear swap (primus_turbo.fp8_linear);
-#   - non-deterministic attention backward, and train-loop host syncs deferred
-#     to logging steps.
-# The fused FLUX ops of flux_1_schnell-sq256-bf16-synthetic.yaml take stock
-# BF16 nn.Linear modules, so they are not used here.
+# Activation checkpointing off, per-block torch.compile on FSDP2, bf16 storage
+# and compute, and:
+#   - fused QKV projections, and Primus-Turbo's fused FLUX ops: linear + GELU,
+#     q/k RMSNorm + RoPE, single-stream adaLN and dual-stream gated residual +
+#     adaLN (primus_perf.flux_fused_*); the two adaLN ops are gfx950 only;
+#   - single-stream blocks that return fresh tensors;
+#   - non-deterministic attention backward, train-loop host syncs deferred to
+#     logging steps, and the fused gradient-clip multiply.
+# The fused ops take stock BF16 nn.Linear modules, so this recipe has no FP8;
+# flux_1_schnell_sq256_synthetic-FP8-pretrain.yaml is the FP8 one.
 #
 # The model directory needs transformer/config.json with guidance_embeds: false
 # (FLUX.1-schnell); pretraining starts from random weights.
 #
 # Launch (inside the Primus container, 8 GPUs, from the repository root):
 #   bash ./runner/primus-cli direct -- train pretrain \
-#       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-fp8-synthetic-bs64.yaml
+#       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell_sq256_bs64_synthetic-BF16-pretrain.yaml
 # The recipe's environment is the env: block below, not the shell: Primus sets
 # it in every rank before the backend starts, and it wins over any value
 # already exported, including the README launch line's.
@@ -60,7 +65,7 @@ env:
 
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
-exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell-sq256-fp8-synthetic-bs64}
+exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell_sq256_bs64_synthetic-BF16-pretrain}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
 modules:
@@ -70,8 +75,12 @@ modules:
     model: flux_1_schnell.yaml
 
     overrides:
-      # The model preset's float32 storage with bfloat16 compute stays: FSDP2 casts
-      # the parameters as it gathers them, so AdamW keeps fp32 master weights.
+      model:
+        torch_dtype: bfloat16
+        compute_dtype: bfloat16
+        # The q/k RMSNorm + RoPE op reads the fused QKV projection's output.
+        fuse_qkv_projections: true
+        compact_fused_qkv_projections: true
       step_scheduler:
         max_steps: 25
         local_batch_size: 64     # see BATCH in the header
@@ -102,7 +111,13 @@ modules:
         enabled: false
 
       primus_turbo:
-        fp8_linear: true
         nondeterministic_attention: true
       primus_train:
         defer_host_sync: true
+        fast_grad_clip: true
+      primus_perf:
+        flux_single_block_fresh_outputs: true
+        flux_fused_gelu: true
+        flux_fused_qk_norm_rope: true
+        flux_fused_adaln: true
+        flux_fused_adaln_dual: true

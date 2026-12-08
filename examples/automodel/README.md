@@ -10,9 +10,9 @@ Experiments live in [`configs/MI355X/diffusion/`](./configs/MI355X/diffusion/):
 
 | Model | Experiments |
 | --- | --- |
-| Wan 2.2 T2V A14B | `wan2_2_t2v_a14b-*.yaml` (pretrain, finetune, synthetic, TE FP8, and `-480p29f` on synthetic 480x832 clips; `-480p29f-fp8` with the traceable FP8 linear) |
-| Wan 2.1 T2V 14B | `wan2_1_t2v_14b-480p29f.yaml` (synthetic 480x832 clips); `-fp8` variant with the traceable FP8 linear |
-| FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml`, `flux_1_schnell-sq256-bf16.yaml` and `flux_1_schnell-sq256-fp8.yaml` (256x256 encoded cache, BF16 with the FLUX fused ops or FP8 linears), `flux_1_schnell-sq256-bf16-synthetic.yaml` and `flux_1_schnell-sq256-fp8-synthetic.yaml` (the same two recipes on synthetic data, so they need no dataset staged; half the batch), with `-synthetic-bs64` siblings at the cache recipes' batch. These four set their environment in a top-level `env:` block, which overrides the `GPU_MAX_HW_QUEUES=6` of the launch line below |
+| Wan 2.2 T2V A14B | `wan2_2_t2v_a14b-*.yaml` (pretrain, finetune, synthetic, TE FP8), and `wan2_2_t2v_a14b_480p29f-{BF16,FP8}-pretrain.yaml` (synthetic 480x832 clips; FP8 with the traceable FP8 linear) |
+| Wan 2.1 T2V 14B | `wan2_1_t2v_14b_480p29f-{BF16,FP8}-pretrain.yaml` (synthetic 480x832 clips; FP8 with the traceable FP8 linear) |
+| FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml`, `flux_1_schnell_sq256-{BF16,FP8}-pretrain.yaml` (256x256 encoded cache, BF16 with the FLUX fused ops or FP8 linears), `flux_1_schnell_sq256_synthetic-{BF16,FP8}-pretrain.yaml` (the same two recipes on synthetic data, so they need no dataset staged; half the batch), with `flux_1_schnell_sq256_bs64_synthetic-{BF16,FP8}-pretrain.yaml` siblings at the cache recipes' batch. These four set their environment in a top-level `env:` block, which overrides the `GPU_MAX_HW_QUEUES=6` of the launch line below |
 | FLUX.3 Image Klein base | `flux_3_klein_base-synthetic.yaml` (synthetic, text-to-image) |
 | Ideogram-4 | `ideogram4-pretrain.yaml` (synthetic), `ideogram4-pretrain-cache.yaml` (encoded cache), `ideogram4-pretrain-ddp.yaml` (DDP + ZeRO-1), `ideogram4-pretrain-ddp-cache.yaml` (DDP + ZeRO-1, encoded cache) |
 

@@ -7,13 +7,17 @@
 # therefore run with `use_guidance_embeds: false` (set in flux_1_schnell-synthetic.yaml)
 # so it does not pass a guidance tensor into the transformer forward.
 #
-# `mode: pretrain` builds ONE randomly-initialised FluxTransformer2DModel from the
-# local `transformer/config.json` (no safetensors loaded), so only that file plus
-# model_index.json need to live under the path below. The VAE, CLIP and T5
-# encoders are NOT loaded at train time (the dataloader reads a pre-encoded
-# cache), so this preset never touches them.
+# `mode: pretrain` builds ONE randomly-initialised FluxTransformer2DModel from
+# `transformer/config.json` (no safetensors loaded), so only that file plus
+# model_index.json are needed. The VAE, CLIP and T5 encoders are NOT loaded at
+# train time (the dataloader reads a pre-encoded cache), so this preset never
+# touches them.
 model:
-  pretrained_model_name_or_path: /models/FLUX.1-schnell
+  # A Hugging Face Hub id: fetched automatically wherever the hub is reachable (random-init
+  # pretraining downloads only the config files). The repo is gated, so HF_TOKEN must belong
+  # to an account that has accepted the FLUX.1-schnell license. Set a local directory instead
+  # to run offline.
+  pretrained_model_name_or_path: black-forest-labs/FLUX.1-schnell
   mode: pretrain
   model_type: flux
   # See flux_1_dev.yaml for why `flash` rather than `aiter`.

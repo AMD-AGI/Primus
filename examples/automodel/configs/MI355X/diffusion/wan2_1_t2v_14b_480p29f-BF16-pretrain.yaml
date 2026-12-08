@@ -1,12 +1,9 @@
-# Primus EXP config: Wan 2.2 T2V A14B on synthetic 480x832 clips of 29 frames, AutoModel backend.
-#
-# Trains one expert, chosen by the preset's model.stage (high_noise -> transformer); set model.stage=low_noise and
-# model.pipeline_spec.subfolder=transformer_2 for the other one.
+# Primus EXP config: Wan 2.1 T2V 14B on synthetic 480x832 clips of 29 frames, AutoModel backend.
 #
 # Launch (inside the Primus container, 8 GPUs):
 #   GPUS_PER_NODE=8 \
 #   bash ./runner/primus-cli direct -- train pretrain \
-#       --config examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b-480p29f.yaml
+#       --config examples/automodel/configs/MI355X/diffusion/wan2_1_t2v_14b_480p29f-BF16-pretrain.yaml
 # The recipe's environment is the env: block below, not the shell: Primus sets it in every rank before the
 # backend starts, and it wins over any value already exported.
 env:
@@ -24,20 +21,17 @@ env:
 
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
-exp_name: ${PRIMUS_EXP_NAME:wan2_2_t2v_a14b-480p29f}
+exp_name: ${PRIMUS_EXP_NAME:wan2_1_t2v_14b_480p29f-BF16-pretrain}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
 modules:
   pre_trainer:
     framework: automodel
     config: wan_synthetic_pre_trainer.yaml
-    model: wan2_2_t2v_a14b.yaml
+    model: wan2_1_t2v_14b.yaml
 
     overrides:
       model:
-        # The Hugging Face Hub id instead of the preset's local path: fetched automatically wherever the hub is
-        # reachable (pretrain mode reads only the transformer config). Set a local directory to run offline.
-        pretrained_model_name_or_path: Wan-AI/Wan2.2-T2V-A14B-Diffusers
         fuse_qkv_projections: true
         compact_fused_qkv_projections: true
       primus_turbo:
