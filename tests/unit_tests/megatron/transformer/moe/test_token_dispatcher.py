@@ -18,6 +18,7 @@ from megatron.core import parallel_state
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.moe_utils import get_capacity
+from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.global_vars import set_args
 from megatron.training.initialize import _set_random_seed
@@ -44,6 +45,7 @@ def create_args():
     args.use_turbo_grouped_gemm = True
     args.turbo_deepep_num_cu = 32
     args.turbo_deepep_use_comm_stream = False
+    args.moe_router_padding_for_quantization = False
     return args
 
 
@@ -151,7 +153,7 @@ class MoEModelTestContainer:
         )
         new_config = dataclasses.replace(self.config, **kargs)
         moe_layer = (
-            MoELayer(new_config, transformer_layer_spec.submodules.mlp.submodules)
+            MoELayer(new_config, get_submodules(transformer_layer_spec.submodules.mlp))
             .cuda()
             .to(dtype=self.test_dtype)
         )
