@@ -384,6 +384,141 @@ def test_next_dispatched_warning_scoped_to_early_groups(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------------------------
+# The patched optimizer step (CPU, mocked collectives)
+# ------------------------------------------------------------------------------------------------------------
+
+
+def _patched_step(monkeypatch, pgb, stub, n=-1):
+    """``DistributedOptimizer.step_with_ready_grads`` replaced by ``stub`` and then patched; the class
+    attributes are restored after the test."""
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    cls = pgb._ParamAndGradBucketGroup
+    for name in ("start_param_sync", "finish_param_sync"):
+        monkeypatch.setattr(cls, name, cls.__dict__[name])
+    monkeypatch.setattr(DistributedOptimizer, "step_with_ready_grads", stub)
+    args = SimpleNamespace(ddp_param_gather_after_optimizer=n, overlap_param_gather=True)
+    P.patch_param_gather_after_step(SimpleNamespace(extra={"module_config": SimpleNamespace(params=args)}))
+    return DistributedOptimizer.step_with_ready_grads
+
+
+def _optimizer(monkeypatch, pgb, chunks, **config):
+    """An optimizer that owns every bucket group of ``chunks`` (one stand-in bucket each; the all-gather
+    itself is a no-op)."""
+    monkeypatch.setattr(pgb, "dist_all_gather_func", lambda *a, **k: None)
+    buckets = []
+    for c in chunks:
+        for g in c.bucket_groups:
+            g.buckets = [SimpleNamespace(param_data=torch.zeros(2))]
+            g.cached_param_buffer_shard_list = [None]
+            buckets += g.buckets
+    ddp_config = dict(
+        overlap_param_gather=True, use_megatron_fsdp=False, reuse_grad_buf_for_mxfp8_param_ag=False
+    )
+    ddp_config.update(config.pop("ddp_config", {}))
+    return SimpleNamespace(
+        model_chunks=chunks,
+        buffers=[SimpleNamespace(buckets=buckets)],
+        ddp_config=SimpleNamespace(**ddp_config),
+        is_stub_optimizer=config.pop("is_stub_optimizer", False),
+    )
+
+
+def test_dispatch_waits_a_stale_gather(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from megatron.core.distributed import param_and_grad_buffer as pgb
+
+    (chunk,), log = _vpp_chunks(monkeypatch, pgb, n_chunks=1, groups_per_chunk=1)
+    (g,) = chunk.bucket_groups
+    old = g.param_gather_handle = _Handle(log)
+    g.param_gather_dispatched = False
+    post = []
+    g._post_param_sync = lambda: post.append(1)
+    stale = P._STALE[0]
+    dispatch_param_gathers([g])
+    assert old.waited and len(post) == 1 and P._STALE[0] == stale + 1
+    assert g.param_gather_dispatched and g.param_gather_handle is not old
+
+
+def test_step_drains_a_stale_gather_before_the_optimizer(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from megatron.core.distributed import param_and_grad_buffer as pgb
+
+    (chunk,), log = _vpp_chunks(monkeypatch, pgb, n_chunks=1)
+    opt = _optimizer(monkeypatch, pgb, [chunk])
+    first, second = reversed(chunk.bucket_groups)  # forward order
+    old = first.param_gather_handle = _Handle(log)  # nothing waited on it
+    post = []
+    first._post_param_sync = lambda: post.append(1)
+    for g in chunk.bucket_groups:
+        g.param_gather_dispatched = False  # finish_grad_sync
+    seen = []
+
+    def stub(self):
+        # The optimizer writes the params here: the old gather must be complete by now.
+        seen.append((old.waited, first.param_gather_handle, list(log)))
+        return True
+
+    step = _patched_step(monkeypatch, pgb, stub)
+    stale = P._STALE[0]
+    assert step(opt) is True
+    waited, handle_at_step, log_at_step = seen[0]
+    assert waited and handle_at_step is None and log_at_step == [("wait", old)]
+    assert len(post) == 1 and P._STALE[0] == stale + 1  # drained once; the dispatch guard found nothing
+    assert first.param_gather_dispatched and second.param_gather_dispatched
+    assert first.param_gather_handle is not old and second.param_gather_handle is not None
+
+
+def test_step_without_a_success_dispatches_nothing_new(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from megatron.core.distributed import param_and_grad_buffer as pgb
+
+    (chunk,), log = _vpp_chunks(monkeypatch, pgb, n_chunks=1)
+    opt = _optimizer(monkeypatch, pgb, [chunk])
+    step = _patched_step(monkeypatch, pgb, lambda self: False)
+    assert step(opt) is False
+    assert not any(kind == "all_gather" for kind, _ in log)
+
+
+def test_step_refuses_reuse_grad_buf_for_mxfp8_param_ag(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from megatron.core.distributed import param_and_grad_buffer as pgb
+
+    (chunk,), _ = _vpp_chunks(monkeypatch, pgb, n_chunks=1)
+    opt = _optimizer(monkeypatch, pgb, [chunk], ddp_config=dict(reuse_grad_buf_for_mxfp8_param_ag=True))
+    step = _patched_step(monkeypatch, pgb, lambda self: pytest.fail("the step must not run"))
+    with pytest.raises(RuntimeError, match="mxfp8"):
+        step(opt)
+
+
+@pytest.mark.parametrize(
+    "config", [dict(ddp_config=dict(use_megatron_fsdp=True)), dict(is_stub_optimizer=True)]
+)
+def test_step_passes_through_for_fsdp_and_stub_optimizers(monkeypatch, config):
+    pytest.importorskip("megatron.core")
+    from megatron.core.distributed import param_and_grad_buffer as pgb
+
+    (chunk,), log = _vpp_chunks(monkeypatch, pgb, n_chunks=1)
+    opt = _optimizer(monkeypatch, pgb, [chunk], **config)
+    sentinel = object()
+    step = _patched_step(monkeypatch, pgb, lambda self: sentinel)
+    monkeypatch.setattr(P, "dispatch_param_gathers", lambda gs: pytest.fail("no dispatch expected"))
+    assert step(opt) is sentinel
+    assert not log
+
+
+def test_forward_groups_per_model_chunk(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from megatron.core.distributed import param_and_grad_buffer as pgb
+
+    chunks, _ = _vpp_chunks(monkeypatch, pgb, n_chunks=2, groups_per_chunk=2)
+    opt = _optimizer(monkeypatch, pgb, chunks)
+    got = P.forward_groups(opt, 1)
+    assert got == [list(reversed(c.bucket_groups))[0] for c in chunks]  # one group per chunk, forward order
+    assert P.forward_groups(opt, -1) == [g for c in chunks for g in reversed(c.bucket_groups)]
+
+
+# ------------------------------------------------------------------------------------------------------------
 # Real DDP + distributed optimizer (1 GPU): bitwise identical training
 # ------------------------------------------------------------------------------------------------------------
 
@@ -409,6 +544,9 @@ def _train(monkeypatch, on, steps=4):
     monkeypatch.setattr(
         DistributedOptimizer, "step_with_ready_grads", DistributedOptimizer.step_with_ready_grads
     )
+    # patch_param_gather_after_step assigns these on the class directly.
+    for name in ("start_param_sync", "finish_param_sync"):
+        monkeypatch.setattr(pgb._ParamAndGradBucketGroup, name, pgb._ParamAndGradBucketGroup.__dict__[name])
     dispatched = []
     if on:
         args = SimpleNamespace(

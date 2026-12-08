@@ -206,24 +206,31 @@ def forward_groups(opt, k):
 _STALE = [0]
 
 
+def finish_stale_gather(g):
+    """Finish a param all-gather of the previous params that nothing waited on, as Megatron's force_sync path
+    does, so that it is complete before the params are rewritten or gathered again. Megatron's evaluation and
+    checkpoint paths force-sync, which waits on it, so this is not expected."""
+    if g.param_gather_handle is None:
+        return
+    g.param_gather_handle.wait()
+    g.param_gather_handle = None
+    g._post_param_sync()
+    g._primus_dispatched_after_step = False
+    _STALE[0] += 1
+    if _STALE[0] <= 3:
+        log_rank_0(
+            "[Patch:megatron.optimizer.param_gather_after_step] unexpected: finished a param gather that "
+            f"nothing waited on ({_STALE[0]})"
+        )
+
+
 def dispatch_param_gathers(groups):
     """Start the param all-gather of every group not dispatched yet (Megatron's own ``start_param_sync``)."""
     for g in groups:
         if g.param_gather_dispatched:
             continue
-        if g.param_gather_handle is not None:
-            # A gather of the previous params that nothing waited on: finish it before gathering the updated
-            # ones (Megatron's force_sync path does the same). In a normal step the forward consumes every
-            # dispatch, so this should only occur around evaluation or checkpointing.
-            g.param_gather_handle.wait()
-            g.param_gather_handle = None
-            g._post_param_sync()
-            _STALE[0] += 1
-            if _STALE[0] <= 3:
-                log_rank_0(
-                    "[Patch:megatron.optimizer.param_gather_after_step] waited a stale param gather before "
-                    f"re-dispatch ({_STALE[0]})"
-                )
+        # A guard: the step has drained these already (``step_with_ready_grads``), so nothing is outstanding.
+        finish_stale_gather(g)
         g.start_param_sync()
         g._primus_dispatched_after_step = True
 
@@ -336,6 +343,10 @@ def patch_param_gather_after_step(ctx: PatchContext) -> None:
             return orig(self)
         if not getattr(self, "_primus_param_gather_after_step_checked", False):
             check_supported(self)
+        # The step rewrites the params in place: an earlier gather still in flight (nothing waited on it) must
+        # be complete first, or it could read or write them concurrently.
+        for g in forward_groups(self, -1):
+            finish_stale_gather(g)
         ok = orig(self)
         if ok:
             dispatch_param_gathers(forward_groups(self, n))
