@@ -100,6 +100,34 @@ def build_cu_seqlens(
     return torch.tensor(starts, dtype=torch.int32, device=device)
 
 
+def left_pad_cu_seqlens(cu_seqlens: torch.Tensor, seq_len: int, extra: int) -> torch.Tensor:
+    """The packing of the same batch after ``extra`` pad columns are added on the left.
+
+    ``build_cu_seqlens`` with the wider text region gives the same result, but the
+    caller that pads -- the context-parallel padding -- no longer holds the text
+    lengths. Every row's pad segment grows by ``extra`` and every row starts
+    ``extra`` later per row before it, so entry ``2b`` gains ``b * extra`` and entry
+    ``2b + 1`` gains ``(b + 1) * extra``; the final entry, ``B * seq_len``, gains
+    ``B * extra``. Pure arithmetic on the host tensor.
+
+    Raises:
+        ValueError: if ``cu_seqlens`` is not a two-segments-per-row packing of
+            rows of ``seq_len`` tokens.
+    """
+    entries = cu_seqlens.numel()
+    rows = (entries - 1) // 2
+    if entries % 2 != 1 or rows < 1 or int(cu_seqlens[-1]) != rows * seq_len:
+        raise ValueError(
+            f"expected a 2B+1 packing of rows of {seq_len} tokens, got {entries} entries "
+            f"ending at {int(cu_seqlens[-1]) if entries else None}"
+        )
+    if extra <= 0:
+        return cu_seqlens
+    index = torch.arange(entries, device=cu_seqlens.device)
+    shift = (index // 2 + index % 2) * extra
+    return (cu_seqlens + shift).to(cu_seqlens.dtype)
+
+
 def static_max_seqlen(max_text_tokens: int, num_image_tokens: int) -> int:
     """The STATIC bound to publish alongside the packing.
 

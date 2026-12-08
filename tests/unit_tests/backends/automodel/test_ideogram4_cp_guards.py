@@ -170,18 +170,39 @@ class TestVarlenRefusal:
         model.enable_parallelism(config=cp_config())
         assert len(model.enabled) == 1
 
-    def test_refused_before_the_original_runs(self, monkeypatch):
+    def test_a_requested_processor_with_its_packing_reaches_the_original(self, monkeypatch):
+        """The processor carries its own Ulysses exchange on the packed path, so
+        this is the supported configuration."""
         monkeypatch.setattr(cp, "_varlen_attention_in_use", lambda: "requested")
+        model = stub_model_class()()
+        model.enable_parallelism(config=cp_config(ulysses=2))
+        assert len(model.enabled) == 1
+
+    def test_refused_before_the_original_runs(self, monkeypatch, set_option):
+        monkeypatch.setattr(cp, "_varlen_attention_in_use", lambda: "requested")
+        set_option("primus_ideogram4.precompute_cu_seqlens", False)
         model = stub_model_class()()
         with pytest.raises(ValueError, match="variable-length"):
             model.enable_parallelism(config=cp_config())
         assert model.enabled == []
 
-    def test_a_requested_processor_says_to_turn_the_setting_off(self, monkeypatch):
+    def test_without_the_packing_it_says_to_turn_the_packing_on(self, monkeypatch, set_option):
+        """Only the packed path has the exchange; the mask-derived and dense paths
+        would attend within the shard."""
         monkeypatch.setattr(cp, "_varlen_attention_in_use", lambda: "requested")
-        with pytest.raises(ValueError, match="Turn primus_ideogram4.varlen_attention off") as excinfo:
-            cp._refuse_varlen_combination()
+        set_option("primus_ideogram4.precompute_cu_seqlens", False)
+        with pytest.raises(ValueError, match="Turn primus_ideogram4.precompute_cu_seqlens on") as excinfo:
+            cp._refuse_varlen_combination(cp_config())
         assert "Restart" not in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "config",
+        [cp_config(ulysses=1, ring=2), types.SimpleNamespace(context_parallel_config=cp_config(ring=2))],
+    )
+    def test_a_ring_degree_is_refused(self, monkeypatch, config):
+        monkeypatch.setattr(cp, "_varlen_attention_in_use", lambda: "requested")
+        with pytest.raises(ValueError, match="Ulysses context parallelism only"):
+            cp._refuse_varlen_combination(config)
 
     def test_an_earlier_install_says_to_restart(self, monkeypatch):
         """The setting is already off here, so telling the user to turn it off
@@ -270,6 +291,29 @@ class TestSequencePadding:
     def test_padding_is_off_when_the_degree_is_one(self):
         out = cp.pad_prepared_inputs(_packed(11, 5), 1)
         assert out["hidden_states"].shape[1] == 11
+
+    @pytest.mark.parametrize("degree", [2, 4, 8])
+    def test_the_packing_describes_the_padded_rows(self, degree):
+        """A packing left as the adapter built it is off by the padding at every
+        boundary after the first row, which the model-level test shows as wrong
+        gradients without an error. Rebuilt, it equals the packing the adapter
+        would have built for the wider text region."""
+        from primus.backends.automodel.models.ideogram4.cu_seqlens import (
+            build_cu_seqlens,
+            static_max_seqlen,
+        )
+
+        text_lengths, max_text, grid = [4, 1, 3], 5, (2, 3)
+        batch = _packed(max_text + 6, max_text, grid)
+        batch = {k: (v[:1].expand(3, *v.shape[1:]) if torch.is_tensor(v) else v) for k, v in batch.items()}
+        batch["_cu_seqlens"] = build_cu_seqlens(text_lengths, max_text, 6)
+        batch["_max_seqlen"] = static_max_seqlen(max_text, 6)
+        out = cp.pad_prepared_inputs(batch, degree)
+        padded_text = out["_max_text"]
+        assert (padded_text + 6) % degree == 0
+        assert torch.equal(out["_cu_seqlens"], build_cu_seqlens(text_lengths, padded_text, 6))
+        assert out["_max_seqlen"] == static_max_seqlen(padded_text, 6)
+        assert batch["_cu_seqlens"][-1] == 3 * (max_text + 6), "the input batch is not modified"
 
 
 class TestAdapterForwardPadding:

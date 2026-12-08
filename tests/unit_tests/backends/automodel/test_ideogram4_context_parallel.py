@@ -30,8 +30,9 @@ Four of them are pinned here specifically:
      guarantee, so the absence is asserted here.
 
   3. CP TOGETHER WITH THE VARIABLE-LENGTH PROCESSOR. That processor bypasses the
-     attention dispatch where the all-to-all lives, so each rank would attend only
-     within its own shard -- without raising. The guard has to raise instead, and
+     attention dispatch where the all-to-all lives and carries its own exchange on
+     the packed path only, so without the packing each rank would attend only
+     within its own shard -- without raising. The guard has to raise then, and
      has to key off the processor being INSTALLED rather than merely requested.
 
   4. MODULE KEYS THAT MATCH NOTHING. A typo in a plan key makes diffusers attach
@@ -208,6 +209,7 @@ class TestAShippedPlan:
     def test_the_varlen_combination_is_still_refused(self, installed_plan, tiny_model, set_option):
         cp.install()
         set_option("primus_ideogram4.varlen_attention", True)
+        set_option("primus_ideogram4.precompute_cu_seqlens", False)
         with pytest.raises(ValueError, match="variable-length"):
             tiny_model.enable_parallelism(config=None)
 
@@ -288,11 +290,28 @@ class TestPlanResolvesAgainstARealModel:
 
 
 class TestRefusesTheVarlenCombination:
-    def test_refused_when_requested_by_the_setting(self, installed_plan, tiny_model, set_option):
-        """The combination is silent corruption, so switching CP on has to raise."""
+    def test_refused_when_requested_without_the_packing(self, installed_plan, tiny_model, set_option):
+        """Without the packing the processor has no exchange, which is silent
+        corruption, so switching CP on has to raise."""
         set_option("primus_ideogram4.varlen_attention", True)
-        with pytest.raises(ValueError, match="primus_ideogram4.varlen_attention"):
+        set_option("primus_ideogram4.precompute_cu_seqlens", False)
+        with pytest.raises(ValueError, match="primus_ideogram4.precompute_cu_seqlens"):
             tiny_model.enable_parallelism(config=None)
+
+    def test_requested_with_the_packing_reaches_the_original(
+        self, installed_plan, tiny_model, monkeypatch, set_option
+    ):
+        reached = []
+
+        def original(self, *, config, cp_plan=None):
+            reached.append(config)
+
+        set_option("primus_ideogram4.varlen_attention", True)
+        monkeypatch.setattr(installed_plan, "enable_parallelism", original)
+        monkeypatch.setattr(installed_plan, "_primus_cp_enable_wrapped", False)
+        cp._wrap_enable_parallelism(installed_plan)
+        tiny_model.enable_parallelism(config=None)
+        assert reached == [None]
 
     def test_refused_when_installed_but_no_longer_requested(self, installed_plan, tiny_model, monkeypatch):
         """The guard is about what is TRUE, not what was asked for. The processor

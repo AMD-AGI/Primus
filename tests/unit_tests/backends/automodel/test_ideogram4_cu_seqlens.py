@@ -105,6 +105,29 @@ class TestBuildCuSeqlens:
             cu_seqlens.build_cu_seqlens(*args)
 
 
+class TestLeftPadCuSeqlens:
+    """The context-parallel padding adds columns on the left after the adapter built
+    the packing, and no longer holds the text lengths."""
+
+    @pytest.mark.parametrize("extra", [0, 1, 3, 7])
+    @pytest.mark.parametrize("text_lengths", [[4], [1, 4], [3, 0, 2, 4]])
+    def test_it_equals_building_for_the_wider_region(self, text_lengths, extra):
+        built = cu_seqlens.build_cu_seqlens(text_lengths, 5, 6)
+        shifted = cu_seqlens.left_pad_cu_seqlens(built, 11, extra)
+        assert torch.equal(shifted, cu_seqlens.build_cu_seqlens(text_lengths, 5 + extra, 6))
+        assert shifted.dtype == torch.int32
+
+    @pytest.mark.parametrize("seq_len", [10, 12])
+    def test_a_packing_of_other_rows_is_refused(self, seq_len):
+        built = cu_seqlens.build_cu_seqlens([1, 4], 5, 6)
+        with pytest.raises(ValueError, match="2B\\+1 packing"):
+            cu_seqlens.left_pad_cu_seqlens(built, seq_len, 1)
+
+    def test_an_even_entry_count_is_refused(self):
+        with pytest.raises(ValueError, match="2B\\+1 packing"):
+            cu_seqlens.left_pad_cu_seqlens(torch.tensor([0, 3, 11, 22], dtype=torch.int32), 11, 1)
+
+
 class TestStaticMaxSeqlen:
     def test_it_is_the_worst_case(self):
         """The longest possible segment is a row with the minimum one pad token."""

@@ -64,26 +64,34 @@ WHY segment_ids STAYS WHOLE, since this is the subtle one:
   mask handling, not from anything this module guarantees, so the convention is
   stated here and pinned by a test instead.
 
-WHY THE VARIABLE-LENGTH PROCESSOR IS REFUSED:
+THE VARIABLE-LENGTH PROCESSOR UNDER CP, AND WHEN IT IS STILL REFUSED:
   That processor calls the flash-attention kernel directly and never reaches
-  diffusers' attention dispatch -- which is where the Ulysses all-to-all lives.
-  Combined with CP the result is not an error: the plan's hooks still split the
-  inputs, the processor then attends only WITHIN each rank's shard, the output is
-  gathered, and training proceeds on a loss curve that looks plausible. Its
-  precomputed sequence boundaries describe global segments on top of that, so the
-  segment map is wrong as well. diffusers' own capability check cannot catch any of
-  this, because the dispatch it guards was bypassed. Hence the explicit refusal
-  here. The two remain an either/or until a context-parallel forward and backward
-  pair exists for that kernel.
+  diffusers' attention dispatch -- which is where the Ulysses all-to-all lives. So
+  it carries its own exchange (``varlen_cp.py``) around the kernel, on its
+  precomputed-packing path. Anything else would not be an error: the plan's hooks
+  still split the inputs, the processor attends only WITHIN each rank's shard, the
+  output is gathered, and training proceeds on a loss curve that looks plausible --
+  through the gated residual stream the output moves by about 1.5% while the
+  attention weights' own gradients are off by about 100%. diffusers' own capability
+  check cannot catch any of this, because the dispatch it guards was bypassed.
+  Hence the refusal of the configurations without that path: the packing off, a
+  ring degree, or the processor left on the class with its setting off.
+
+  The packing has to describe the PADDED rows. The adapter builds it before this
+  module's padding runs, so the padding rebuilds it; with the reserved pad column
+  the packed length is odd at both benchmark resolutions, so that happens on every
+  CP run.
 
 CONSTRAINTS WORTH KNOWING BEFORE CONFIGURING A RUN, none of them imposed here:
   * Ulysses only. A ring degree above one is rejected upstream.
   * FSDP2 only. DDP with CP is rejected upstream, so this and the DDP/ZeRO-1 path
     are mutually exclusive.
-  * Ulysses shards HEADS, so the CP degree has to divide both the world size and
-    the attention head count. The head count is not a power of two for this model,
-    which is the binding constraint: on a single eight-GPU node it leaves 2 as the
-    only usable degree above one, alongside a data-parallel degree of 4.
+  * Ulysses shards HEADS, so on the stock attention path the CP degree has to
+    divide both the world size and the attention head count. The head count, 18,
+    is not a power of two, which is the binding constraint: on a single eight-GPU
+    node it leaves 2 as the only usable degree above one. The variable-length
+    processor zero-pads the heads to a multiple of the degree instead (20 at CP 4,
+    24 at CP 8), so with it the degree only has to divide the world size.
   * The packed sequence is equipartitioned, so its length has to be divisible by the
     CP degree. This module left-pads the adapter's packed batch to that multiple
     once CP is switched on; nothing in the config has to be sized by hand.
@@ -172,6 +180,16 @@ def pad_prepared_inputs(inputs, multiple: int):
     padded["indicator"] = _left("indicator", 0)
     padded["segment_ids"] = _left("segment_ids", padding_id)
     padded["_max_text"] = max_text + extra
+    # The adapter built the packing for the unpadded rows. Left as it was, every
+    # boundary after the first row would be off by the padding, without raising.
+    if inputs.get("_cu_seqlens") is not None:
+        from primus.backends.automodel.models.ideogram4.cu_seqlens import (
+            left_pad_cu_seqlens,
+        )
+
+        padded["_cu_seqlens"] = left_pad_cu_seqlens(inputs["_cu_seqlens"], max_text + num_image_tokens, extra)
+        if inputs.get("_max_seqlen") is not None:
+            padded["_max_seqlen"] = int(inputs["_max_seqlen"]) + extra
 
     global _pad_logged
     if not _pad_logged:
@@ -261,36 +279,57 @@ def _varlen_attention_in_use():
     return "installed" if getattr(Ideogram4Attention, "_primus_varlen_installed", False) else None
 
 
-def _refuse_varlen_combination() -> None:
-    """Refuse CP together with the variable-length processor.
+def _ring_degree_of(config) -> int:
+    if config is None:
+        return 1
+    config = getattr(config, "context_parallel_config", None) or config
+    return int(getattr(config, "ring_degree", 1) or 1)
 
-    Raised at the moment CP is switched on rather than at install time, because
-    installing the plan is harmless -- it is enabling CP that makes the combination
-    wrong.
+
+def _refuse_varlen_combination(config=None) -> None:
+    """Refuse the combinations of CP and the variable-length processor that are wrong.
+
+    The processor carries its own Ulysses exchange (``varlen_cp.py``), but only on
+    its precomputed-packing path and only for Ulysses, so CP is refused when the
+    packing is off, when a ring degree is asked for, and when the processor is on
+    the class without the setting (the adapter then builds no packing). Raised at
+    the moment CP is switched on rather than at install time, because installing
+    the plan is harmless -- it is enabling CP that makes the combination wrong.
     """
+    from primus.backends.automodel.models.ideogram4 import _varlen_common
+
     reason = _varlen_attention_in_use()
     if reason is None:
         return
     if reason == "requested":
-        remedy = (
-            "Turn primus_ideogram4.varlen_attention off to run CP on the stock "
-            "attention path, or set the context-parallel degree to 1 to keep the "
-            "variable-length path."
-        )
+        if _ring_degree_of(config) > 1:
+            problem = "supports Ulysses context parallelism only, and a ring degree above one was requested."
+            remedy = "Use cp_ring_degree 1, or turn primus_ideogram4.varlen_attention off."
+        elif not _varlen_common.precompute_cu_seqlens_enabled():
+            problem = (
+                "runs under context parallelism only on the adapter's precomputed packing, "
+                "and primus_ideogram4.precompute_cu_seqlens is off."
+            )
+            remedy = (
+                "Turn primus_ideogram4.precompute_cu_seqlens on, or set the context-parallel degree to 1."
+            )
+        else:
+            return
     else:
+        problem = (
+            "is installed on the attention class, but primus_ideogram4.varlen_attention is off, so "
+            "the adapter publishes no packing for it."
+        )
         remedy = (
-            "primus_ideogram4.varlen_attention is off, but the processor was installed "
-            "earlier in this process and stays on the attention class until the process "
-            "exits, so turning the setting off now changes nothing. Restart with the "
-            "setting off to run CP, or set the context-parallel degree to 1."
+            "The processor stays on the class until the process exits, so turning the setting "
+            "off now changes nothing. Restart with the setting off to run CP on the stock "
+            "path, or turn it back on."
         )
     raise ValueError(
-        "Context parallelism and the Ideogram-4 variable-length attention processor "
-        "cannot be used together. The processor calls the flash-attention kernel "
-        "directly and never reaches diffusers' attention dispatch, which is where the "
-        "Ulysses all-to-all happens, so each rank would attend only within its own "
-        "shard of the sequence and training would produce wrong gradients WITHOUT "
-        "raising anywhere. " + remedy
+        "Context parallelism cannot be used with this configuration of the Ideogram-4 "
+        "variable-length attention processor: it " + problem + " Each rank would otherwise "
+        "attend only within its own shard of the sequence and training would produce wrong "
+        "gradients WITHOUT raising anywhere. " + remedy
     )
 
 
@@ -336,7 +375,7 @@ def _wrap_enable_parallelism(model_cls) -> None:
     original = model_cls.enable_parallelism
 
     def enable_parallelism(self, *args, **kwargs):
-        _refuse_varlen_combination()
+        _refuse_varlen_combination(kwargs.get("config", args[0] if args else None))
         result = original(self, *args, **kwargs)
         # Read back what the original stored rather than the argument: diffusers
         # wraps a bare context-parallel config in its parallel config.
@@ -403,8 +442,8 @@ def install() -> bool:
 
     logger.info(
         "%s context-parallel plan ready for Ideogram-4 (Ulysses). The CP degree has "
-        "to divide both the world size and the attention head count; it is inert "
-        "until a config asks for a degree above one.",
+        "to divide the world size, and on the stock attention path the head count "
+        "too; it is inert until a config asks for a degree above one.",
         _LOG_PREFIX,
     )
     return True

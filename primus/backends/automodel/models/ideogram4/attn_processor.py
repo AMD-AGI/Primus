@@ -39,6 +39,11 @@ WHICH PATH A CALL TAKES, in order:
      precomputed, and retained because it is the reference the tests compare
      against.
 
+  Under Ulysses context parallelism only path 1 runs: ``varlen_cp.py`` exchanges
+  the sequence shards for head shards around the same kernel call, with the same
+  global packing. The other two would attend within each rank's shard, so under
+  CP they raise.
+
 WHY NOT DIFFUSERS' ``flash_varlen`` BACKEND, which AutoModel uses for HunyuanVideo:
   it reduces a 4-D mask to the set of keys anything attends to, and here padding
   attends to itself, so no key would be excluded. It keeps the first ``valid_len``
@@ -60,7 +65,7 @@ import torch
 from torch import Tensor
 
 from primus.backends.automodel import options
-from primus.backends.automodel.models.ideogram4 import varlen_utils
+from primus.backends.automodel.models.ideogram4 import varlen_cp, varlen_utils
 from primus.backends.automodel.models.ideogram4._varlen_common import (
     is_varlen_attn_enabled,
     precompute_cu_seqlens_active,
@@ -221,6 +226,19 @@ class Ideogram4VarlenAttnProcessor:
         query = query.to(compute_dtype)
         key = key.to(compute_dtype)
 
+        # Under Ulysses CP this rank holds L/n tokens of every row, and the packing
+        # describes the full rows. Only the packed path has a CP form; the two below
+        # it would attend within the shard, which is wrong without raising.
+        group = varlen_cp.ulysses_group(self._parallel_config)
+        degree = 1 if group is None else group.size()
+        if group is not None and cu_seqlens is None:
+            raise ValueError(
+                "the Ideogram-4 var-len processor runs under context parallelism only with "
+                "the adapter's precomputed packing (primus_ideogram4.precompute_cu_seqlens), "
+                "and none was published for this call. Without it the processor would attend "
+                "within each rank's shard of the sequence."
+            )
+
         if cu_seqlens is not None:
             # THE PATH THAT MATTERS. Nothing here reads a tensor value, so it is exact
             # on ragged batches and stays in one compiled graph, with no graph break
@@ -245,28 +263,35 @@ class Ideogram4VarlenAttnProcessor:
                     "the adapter -- or the sequence layout no longer has exactly two "
                     "segments per row, in which case this check needs updating with it."
                 )
-            if packed_tokens is not None and packed_tokens != batch * length:
+            full_length = length * degree
+            if packed_tokens is not None and packed_tokens != batch * full_length:
                 raise ValueError(
                     f"the published packing covers {packed_tokens} tokens but this batch has "
-                    f"{batch * length} ({batch} rows of {length}). The packing was published "
-                    "for a different sequence length -- another resolution or text width -- "
-                    "and is now stale; call packing_buffer.clear_packing(model) before "
-                    "running the model outside the adapter."
+                    f"{batch * full_length} ({batch} rows of {full_length}). The packing was "
+                    "published for a different sequence length -- another resolution or text "
+                    "width, or a packing built before the context-parallel padding -- and is "
+                    "now stale; call packing_buffer.clear_packing(model) before running the "
+                    "model outside the adapter."
                 )
 
             # The packing is passed as-is: varlen_flash_attention clones it before the
             # kernel, because the kernel mutates it and the buffer is shared. That is
             # rule 3 in packing_buffer.py, and it lives at the call site so that no
             # caller has to remember it.
-            out = varlen_utils.varlen_flash_attention(
-                varlen_utils.pack_for_varlen(query),
-                varlen_utils.pack_for_varlen(key),
-                varlen_utils.pack_for_varlen(value),
-                cu_seqlens,
-                length if max_seqlen is None else max_seqlen,
-                deterministic=self.deterministic,
-            )
-            return varlen_utils.unpack_from_varlen(out, batch)
+            def attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+                out = varlen_utils.varlen_flash_attention(
+                    varlen_utils.pack_for_varlen(q),
+                    varlen_utils.pack_for_varlen(k),
+                    varlen_utils.pack_for_varlen(v),
+                    cu_seqlens,
+                    full_length if max_seqlen is None else max_seqlen,
+                    deterministic=self.deterministic,
+                )
+                return varlen_utils.unpack_from_varlen(out, batch)
+
+            if group is None:
+                return attend(query, key, value)
+            return varlen_cp.ulysses_varlen_attention(query, key, value, group, attend)
 
         if attention_mask is None:
             # Dense flash. No mask means there is nothing to respect, and the call is

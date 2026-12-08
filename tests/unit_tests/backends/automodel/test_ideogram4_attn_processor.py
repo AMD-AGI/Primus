@@ -338,6 +338,114 @@ class TestStalePackingGuard:
         assert recorder[0]["path"] == "varlen"
 
 
+class _FakeGroup:
+    def __init__(self, degree):
+        self.degree = degree
+
+    def size(self):
+        return self.degree
+
+
+@pytest.fixture
+def ulysses(monkeypatch):
+    """A Ulysses degree on the processor with a single-process stand-in for the
+    exchange: it produces the shapes the all-to-all would, so the guards and the
+    kernel call see what they would see on a real CP rank. The exchange itself is
+    tested on GPUs, against the unsplit model."""
+    from primus.backends.automodel.models.ideogram4 import varlen_cp
+
+    def enable(degree):
+        group = _FakeGroup(degree)
+        monkeypatch.setattr(varlen_cp, "ulysses_group", lambda config: group)
+
+        def seq_to_head(x, g, n):
+            return x.repeat(1, n, 1, 1)[:, :, : x.shape[2] // n]
+
+        def head_to_seq(y, g, n):
+            return y[:, : y.shape[1] // n].repeat(1, 1, n, 1)
+
+        monkeypatch.setattr(varlen_cp, "seq_to_head", seq_to_head)
+        monkeypatch.setattr(varlen_cp, "head_to_seq", head_to_seq)
+
+    return enable
+
+
+class TestContextParallel:
+    """Under Ulysses CP the module holds L/n tokens of every row and the packing
+    describes the full rows. Only the packed path has a CP form."""
+
+    def test_the_packed_path_runs_over_the_full_rows(self, recorder, ulysses):
+        ulysses(2)
+        model = torch.nn.Sequential(FakeAttention())
+        packing = cu_seqlens.build_cu_seqlens([3, 5], max_text_tokens=8, num_image_tokens=4)
+        packing_buffer.publish_packing(model, packing, 11, device=torch.device("cpu"), required=True)
+        out = run(model[0].processor, model[0], batch=2, seq_len=6)
+        assert out.shape == (2, 6, 16)
+        assert recorder[0]["path"] == "varlen"
+        assert recorder[0]["tokens"] == 2 * 12
+        assert recorder[0]["cu_seqlens"] == packing.tolist()
+
+    def test_heads_are_padded_to_a_multiple_of_the_degree(self, recorder, ulysses):
+        """Two heads at degree 4 run as one padded head per rank."""
+        ulysses(4)
+        model = torch.nn.Sequential(FakeAttention())
+        packing = cu_seqlens.build_cu_seqlens([3, 5], max_text_tokens=8, num_image_tokens=4)
+        packing_buffer.publish_packing(model, packing, 11, device=torch.device("cpu"), required=True)
+        out = run(model[0].processor, model[0], batch=2, seq_len=3)
+        assert out.shape == (2, 3, 16)
+        assert recorder[0]["tokens"] == 2 * 12
+
+    def test_a_packing_for_the_local_rows_is_refused(self, recorder, ulysses):
+        """A packing of L/n-token rows would attend within the shard."""
+        ulysses(2)
+        model = torch.nn.Sequential(FakeAttention())
+        local = cu_seqlens.build_cu_seqlens([1, 2], max_text_tokens=3, num_image_tokens=3)
+        packing_buffer.publish_packing(model, local, 5, device=torch.device("cpu"), required=True)
+        with pytest.raises(ValueError, match="covers 12 tokens but this batch has 24"):
+            run(model[0].processor, model[0], batch=2, seq_len=6)
+        assert recorder == []
+
+    @pytest.mark.parametrize("mask", [None, "segments"])
+    def test_without_a_packing_it_raises(self, recorder, ulysses, mask):
+        """The dense and mask-derived paths have no exchange."""
+        ulysses(2)
+        attn = FakeAttention()
+        m = mask_for([3, 5], max_text=8, num_image=4) if mask else None
+        with pytest.raises(ValueError, match="precomputed packing"):
+            run(attn.processor, attn, batch=2, seq_len=6, mask=m)
+        assert recorder == []
+
+
+class TestUlyssesGroup:
+    def test_no_config_or_degree_one_is_no_cp(self):
+        import types
+
+        from primus.backends.automodel.models.ideogram4 import varlen_cp
+
+        assert varlen_cp.ulysses_group(None) is None
+        cfg = types.SimpleNamespace(ring_degree=1, ulysses_degree=1)
+        assert varlen_cp.ulysses_group(types.SimpleNamespace(context_parallel_config=cfg)) is None
+
+    def test_the_group_comes_from_the_ulysses_mesh(self):
+        import types
+
+        from primus.backends.automodel.models.ideogram4 import varlen_cp
+
+        group = object()
+        mesh = types.SimpleNamespace(get_group=lambda: group)
+        cfg = types.SimpleNamespace(ring_degree=1, ulysses_degree=2, _ulysses_mesh=mesh)
+        assert varlen_cp.ulysses_group(types.SimpleNamespace(context_parallel_config=cfg)) is group
+
+    def test_a_ring_degree_is_refused(self):
+        import types
+
+        from primus.backends.automodel.models.ideogram4 import varlen_cp
+
+        cfg = types.SimpleNamespace(ring_degree=2, ulysses_degree=1)
+        with pytest.raises(ValueError, match="Ulysses"):
+            varlen_cp.ulysses_group(types.SimpleNamespace(context_parallel_config=cfg))
+
+
 class TestPackingShapes:
     def test_the_packed_token_count_matches_the_batch(self, recorder):
         attn = FakeAttention()
