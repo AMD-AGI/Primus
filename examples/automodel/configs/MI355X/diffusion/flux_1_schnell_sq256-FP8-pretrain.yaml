@@ -25,8 +25,8 @@ env:
   # compile takes longer and is cached.
   TORCHINDUCTOR_COORDINATE_DESCENT_TUNING: "1"
   TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE: "1"
-  # The launcher's default. This recipe runs slower with the 6 that the
-  # README's launch line exports.
+  # The launcher's default. This recipe runs slower with 6 (the README's
+  # launch line exports 4).
   GPU_MAX_HW_QUEUES: "2"
 
 work_group: ${PRIMUS_TEAM:amd}

@@ -19,7 +19,8 @@ env:
   # Pass kernel arguments in device memory, which lowers the launch cost of the
   # many small kernels in a compiled step.
   HIP_FORCE_DEV_KERNARG: "1"
-  # As the README's launch line exports; the launcher's default is 2.
+  # Kept at 6 for this recipe; the launcher's default is 2 and the README's
+  # launch line exports 4.
   GPU_MAX_HW_QUEUES: "6"
 
 work_group: ${PRIMUS_TEAM:amd}

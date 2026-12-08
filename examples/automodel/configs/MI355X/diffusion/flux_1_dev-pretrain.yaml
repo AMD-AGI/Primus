@@ -23,7 +23,7 @@
 # For a run with no dataset at all, use flux_1_dev-synthetic.yaml instead.
 #
 # Launch (inside the Primus container, 8 GPUs):
-#   USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 GPU_MAX_HW_QUEUES=6 \
+#   USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 GPU_MAX_HW_QUEUES=4 \
 #   GPUS_PER_NODE=8 \
 #   bash ./runner/primus-cli direct -- train pretrain \
 #       --config examples/automodel/configs/MI355X/diffusion/flux_1_dev-pretrain.yaml

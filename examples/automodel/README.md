@@ -12,7 +12,7 @@ Experiments live in [`configs/MI355X/diffusion/`](./configs/MI355X/diffusion/):
 | --- | --- |
 | Wan 2.2 T2V A14B | `wan2_2_t2v_a14b-*.yaml` (pretrain, finetune, synthetic, TE FP8), and `wan2_2_t2v_a14b_480p29f-{BF16,FP8}-pretrain.yaml` (synthetic 480x832 clips; FP8 with the traceable FP8 linear) |
 | Wan 2.1 T2V 14B | `wan2_1_t2v_14b_480p29f-{BF16,FP8}-pretrain.yaml` (synthetic 480x832 clips; FP8 with the traceable FP8 linear) |
-| FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml`, `flux_1_schnell_sq256-{BF16,FP8}-pretrain.yaml` (256x256 encoded cache, BF16 with the FLUX fused ops or FP8 linears), `flux_1_schnell_sq256_synthetic-{BF16,FP8}-pretrain.yaml` (the same two recipes on synthetic data, so they need no dataset staged; half the batch), with `flux_1_schnell_sq256_bs64_synthetic-{BF16,FP8}-pretrain.yaml` siblings at the cache recipes' batch. These four set their environment in a top-level `env:` block, which overrides the `GPU_MAX_HW_QUEUES=6` of the launch line below |
+| FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml`, `flux_1_schnell_sq256-{BF16,FP8}-pretrain.yaml` (256x256 encoded cache, BF16 with the FLUX fused ops or FP8 linears), `flux_1_schnell_sq256_synthetic-{BF16,FP8}-pretrain.yaml` (the same two recipes on synthetic data, so they need no dataset staged; half the batch), with `flux_1_schnell_sq256_bs64_synthetic-{BF16,FP8}-pretrain.yaml` siblings at the cache recipes' batch. These four set their environment in a top-level `env:` block, which overrides the `GPU_MAX_HW_QUEUES=4` of the launch line below |
 | FLUX.3 Image Klein base | `flux_3_klein_base-synthetic.yaml` (synthetic, text-to-image) |
 | Ideogram-4 | `ideogram4-pretrain.yaml` (synthetic), `ideogram4-pretrain-cache.yaml` (encoded cache), `ideogram4-pretrain-ddp.yaml` (DDP + ZeRO-1), `ideogram4-pretrain-ddp-cache.yaml` (DDP + ZeRO-1, encoded cache) |
 
@@ -38,11 +38,22 @@ gated, so `HF_TOKEN` must belong to an account that accepted its license.
 Inside the Primus container, from the repository root:
 
 ```bash
-USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 GPU_MAX_HW_QUEUES=6 \
+USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 GPU_MAX_HW_QUEUES=4 \
 GPUS_PER_NODE=8 \
 bash ./runner/primus-cli direct -- train pretrain \
     --config examples/automodel/configs/MI355X/diffusion/<experiment>.yaml
 ```
+
+`GPU_MAX_HW_QUEUES` is the number of hardware queues HIP spreads a process's
+streams over. Above 4, a busy stream's queue can share a hardware pipe with
+the compute stream's queue and slow its small kernels. Wan training (the Wan
+2.1 T2V 14B transformer through the Wan 2.2 recipe, one expert) is fastest at
+4 (HIP's own default): 6 slows it down, most without context parallelism, and
+with context parallelism every other count from 2 (the runner's default when
+the variable is unset) to 8 is slower. Ideogram-4 and FLUX.1-schnell also run
+faster at 4 than at 6. At 2, Ideogram-4 is slower at 1024² and varies from run
+to run at 2048², and FLUX.1-schnell is as fast as at 4. A recipe with a
+top-level `env:` block sets its own value, which overrides this one.
 
 Any config key can be overridden after `--config` as `key=value`, for example
 `step_scheduler.max_steps=10`. Each experiment's header lists what it needs
