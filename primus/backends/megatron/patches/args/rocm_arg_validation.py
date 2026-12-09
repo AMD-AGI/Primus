@@ -18,6 +18,10 @@ import sys
 
 import torch
 
+from primus.backends.megatron.core.transformer.moe.replica.planner import (
+    PlanPolicy,
+    check_policy,
+)
 from primus.core.utils import logger
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
@@ -331,6 +335,7 @@ def validate_moe_replica(args) -> None:
     min_rows = getattr(args, "moe_replica_min_rows", 1024)
     min_gain = getattr(args, "moe_replica_min_gain", 0.1)
     cost = getattr(args, "moe_replica_cost", 0)
+    cross_node_cost = getattr(args, "moe_replica_cross_node_cost", None)
     block = getattr(args, "moe_replica_block", 1)
     replan_above = getattr(args, "moe_replica_replan_above", 0.0)
     log_interval = getattr(args, "moe_replica_log_interval", 0)
@@ -339,6 +344,12 @@ def validate_moe_replica(args) -> None:
         ("moe_replica_min_rows", min_rows, min_rows >= 0, ">= 0"),
         ("moe_replica_min_gain", min_gain, 0 <= min_gain < 1, "in [0, 1)"),
         ("moe_replica_cost", cost, cost >= 0, ">= 0"),
+        (
+            "moe_replica_cross_node_cost",
+            cross_node_cost,
+            cross_node_cost is None or cross_node_cost >= 0,
+            ">= 0 or null",
+        ),
         ("moe_replica_block", block, block >= 1, ">= 1"),
         ("moe_replica_replan_above", replan_above, replan_above == 0 or replan_above >= 1, "0 or >= 1"),
         ("moe_replica_log_interval", log_interval, log_interval >= 0, ">= 0"),
@@ -347,6 +358,15 @@ def validate_moe_replica(args) -> None:
             raise ValueError(f"{name} must be {want}, got {value}.")
     if replan_above > 0 and placement != "per_microbatch":
         raise ValueError("moe_replica_replan_above > 0 requires moe_replica_placement=per_microbatch.")
+    # the scope and the combinations of planner and node arguments: the planner's rules, as when the layers are built
+    check_policy(
+        PlanPolicy(
+            planner=planner,
+            scope=getattr(args, "moe_replica_scope", "ep"),
+            replica_cost=cost,
+            cross_node_cost=cross_node_cost,
+        )
+    )
 
     for required in ("enable_primus_turbo", "use_turbo_grouped_gemm", "moe_grouped_gemm"):
         if not getattr(args, required, False):

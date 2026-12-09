@@ -85,7 +85,7 @@ def _worker(rank: int, init_file: str, fused: bool, async_comm: bool):
         dy = torch.randn(S * K, N, generator=gen).to(dev, torch.bfloat16)
 
         cfg = sch.ReplicaConfig(
-            planner="ultraep", num_slots=B, min_rows=1, min_gain=0.0, async_comm=async_comm
+            sch.PlanPolicy("ultraep"), num_slots=B, min_rows=1, min_gain=0.0, async_comm=async_comm
         )
         sched = sch.ReplicaScheduler(cfg, dist.group.WORLD, E)
         experts = torch.nn.Module()  # stands in for the MoE layer's experts (their training flag)
