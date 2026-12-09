@@ -349,6 +349,23 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
     return context_fn
 
 
+def _keep_kept_outputs_intact(log_prefix: str) -> None:
+    """Turn off Inductor's in-place and buffer reuse, so no kept output's buffer is overwritten.
+
+    Process-wide: AutoModel's per-layer compile runs after the wrapping, and compiles every block with the
+    same config. Turning both off did not change the step time or peak memory measurably on Wan blocks.
+    """
+    import torch._inductor.config as inductor_config
+
+    if inductor_config.inplace_buffers or inductor_config.allow_buffer_reuse:
+        inductor_config.inplace_buffers = False
+        inductor_config.allow_buffer_reuse = False
+        logger.info(
+            "%s Inductor in-place and buffer reuse turned off: compiled blocks keep the kept outputs intact",
+            log_prefix,
+        )
+
+
 def apply_keeping_self_attention(
     helpers: Any,
     model: Any,
@@ -365,6 +382,12 @@ def apply_keeping_self_attention(
     the dispatcher, where the policy keeps its outputs in the forward and hands them back in the recompute.
     Marking the wrappers for compile-outside instead (AutoModel's selective-AC marker) runs the Wan blocks
     uncompiled: the checkpointed region does not trace as one graph.
+
+    The policy keeps an output by holding the tensor the compiled block's op returned. Inductor sees that
+    tensor die inside the block and may write a later kernel's result into its buffer (an in-place fused
+    kernel, or a new tensor placed in the freed buffer), so the recompute would get the overwritten values
+    back: for a kept projection followed by its bias add, the bias twice. Inductor's in-place and buffer reuse
+    are therefore turned off for the process (``_keep_kept_outputs_intact``) before the blocks are compiled.
     """
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         CheckpointImpl,
@@ -381,6 +404,7 @@ def apply_keeping_self_attention(
         )
         return MODE_NO_BLOCKS, 0
     context_fn = make_keep_self_attention_context_fn(helpers, extra_ops)
+    _keep_kept_outputs_intact(log_prefix)
     count = 0
     for block_list in block_lists:
         for index, block in enumerate(block_list):
