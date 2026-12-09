@@ -133,6 +133,13 @@ modules:
       muse_spark_fused_qk_norm_rope: true
       # the logit soft-cap inside the deferred cross entropy (below), bitwise the separate ops
       muse_spark_triton_softcap: true
+      # The small parameters' gradients into main_grad without one add_ per parameter: the norm weights' and residual
+      # gates' in their backward kernels, the rest batched into one launch per backward pass; and the fp32 router GEMMs
+      # on bf16 matrix cores (the fp32 weight and dlogits as three bf16 pieces each). Together about -1% step time on
+      # the BF16 and MXFP8 proxies; deterministic, last-bit loss differences against the plain paths.
+      muse_spark_norm_wgrad_accum: true
+      grad_accum_batch_small: true
+      muse_spark_router_bf16x3_gemm: true
 
       # Primus-Turbo: grouped GEMM experts and FlyDSL sliding-window attention; DeepEP has
       # nothing to dispatch at EP 1. turbo_sync_free_moe_stage stays 0 (the fused router
