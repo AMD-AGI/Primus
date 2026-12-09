@@ -20,12 +20,31 @@ from __future__ import annotations
 
 import os
 
+import torch
+
 from primus.backends.megatron.patches.turbo.utils import is_primus_turbo_can_patch
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 _DDP_PARAM_GATHER_HOOK_ATTR = "_primus_ddp_param_gather_hook"
 _DDP_HOOK_MARKER_INSTALLED_ATTR = "_primus_qk_rmsnorm_rope_hook_marker_installed"
+
+
+
+def _not_gfx950(t):
+    return str(torch.cuda.get_device_properties(t.device).gcnArchName).split(":", 1)[0] != "gfx950"
+
+
+def _triton_qk_norm_rope_ok(why, qkv, q_gamma, k_gamma, freqs):
+    """True when ``why`` is only the FlyDSL (gfx950) row-tiling limit (B*NG or NG*NPG % 16), which the Triton
+    qk_norm_rope_bshd kernels do not have; the checks after the tiling one are repeated here."""
+    if not why.startswith("qk_rmsnorm_rope: ") or "must be a multiple of" not in why or not _not_gfx950(qkv):
+        return False
+    D = k_gamma.shape[0]
+    return (q_gamma.shape == (D,) and q_gamma.dtype == k_gamma.dtype == torch.bfloat16
+            and q_gamma.is_contiguous() and k_gamma.is_contiguous()
+            and tuple(freqs.shape) == (qkv.shape[0], 1, 1, D) and freqs.dtype == torch.float32
+            and freqs.is_contiguous() and freqs.device == qkv.device == q_gamma.device == k_gamma.device)
 
 
 def _install_ddp_param_gather_hook_marker(ddp_cls) -> None:
@@ -241,8 +260,12 @@ def patch_qk_rmsnorm_rope(_ctx: PatchContext):
         )
         use_triton = (
             why is not None
-            and why.startswith("fused QK RMSNorm + RoPE requires gfx950")
             and os.environ.get("PRIMUS_QK_NORM_ROPE_TRITON", "0") == "1"
+            and (
+                why.startswith("fused QK RMSNorm + RoPE requires gfx950")
+                # the FlyDSL (gfx950) row tiling needs B * NG % 16; the Triton kernels take any batch
+                or _triton_qk_norm_rope_ok(why, mixed_qkv, self.q_layernorm.weight, self.k_layernorm.weight, freqs)
+            )
         )
         if use_triton:
             why = None

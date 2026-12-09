@@ -103,3 +103,28 @@ def router_dgrad(g: torch.Tensor, w: torch.Tensor, block_t: int = 256, block_h: 
     grid = (triton.cdiv(T, block_t), triton.cdiv(H, block_h))
     _router_dgrad_kernel[grid](g, w, dx, T, E, H, BLOCK_E=BLOCK_E, BLOCK_T=block_t, BLOCK_H=block_h, num_warps=8)
     return dx
+
+
+@triton.jit
+def _router_fwd_kernel(X, W, O, T, K, N: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
+    """O [T, N] fp32 = X [T, K] bf16 . W [N, K]^T bf16 (fp32 accumulate), K masked (hidden 2880)."""
+    pid = tl.program_id(0)
+    rm = pid * BM + tl.arange(0, BM)
+    rn = tl.arange(0, N)
+    acc = tl.zeros((BM, N), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        rk = k0 + tl.arange(0, BK)
+        km = rk < K
+        x = tl.load(X + rm.to(tl.int64)[:, None] * K + rk[None, :], mask=(rm < T)[:, None] & km[None, :], other=0.0)
+        w = tl.load(W + rn[:, None] * K + rk[None, :], mask=km[None, :], other=0.0)
+        acc = tl.dot(x, tl.trans(w), acc)
+    tl.store(O + rm.to(tl.int64)[:, None] * N + rn[None, :], acc, mask=(rm < T)[:, None])
+
+
+def router_fwd(x, weight, bm=64, bk=128):
+    """fp32 router logits of bf16 x [T, H] and weight [E, H] (E a power of two, 16..128)."""
+    T, K = x.shape
+    N = weight.shape[0]
+    out = torch.empty((T, N), dtype=torch.float32, device=x.device)
+    _router_fwd_kernel[(triton.cdiv(T, bm),)](x, weight, out, T, K, N=N, BM=bm, BK=bk, num_warps=4)
+    return out

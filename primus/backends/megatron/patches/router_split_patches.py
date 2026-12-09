@@ -78,6 +78,34 @@ def patch_router_split_bf16(ctx: PatchContext):
         return grad_input.to(ctx.input_dtype).view(*inp_shape), grad_weight, None, None
 
     Fn.backward = backward
+    if os.getenv("PRIMUS_ROUTER_FWD_TRITON", "0") == "1":
+        # fp32 router logits on a Triton kernel (hipBLASLt ran the skinny [T, H] x [H, E] GEMM at ~160 us/layer)
+        from primus.backends.megatron.core.fusions.router_gemm_triton import router_fwd
+
+        orig_forward = Fn.forward
+
+        @staticmethod
+        def forward(ctx, inp, weight, bias, router_dtype):
+            E = weight.shape[0]
+            if not (
+                bias is None
+                and router_dtype == torch.float32
+                and inp.dtype == torch.bfloat16
+                and weight.dtype == torch.bfloat16
+                and weight.is_contiguous()
+                and 16 <= E <= 128
+                and E & (E - 1) == 0
+            ):
+                return orig_forward(ctx, inp, weight, bias, router_dtype)
+            ctx.save_for_backward(inp, weight, bias)
+            ctx.router_dtype = router_dtype
+            ctx.input_dtype = inp.dtype
+            ctx.weight_dtype = weight.dtype
+            shape = inp.shape
+            out = router_fwd(inp.reshape(-1, shape[-1]).contiguous(), weight)
+            return out.view(*shape[:-1], -1)
+
+        Fn.forward = forward
     log_rank_0(
         "[Patch:megatron.moe.router_split_bf16] RouterGatingLinearFunction.backward -> 3-term BF16 GEMMs"
         + (" (Triton split-K wgrad + dgrad)" if use_triton else "")
