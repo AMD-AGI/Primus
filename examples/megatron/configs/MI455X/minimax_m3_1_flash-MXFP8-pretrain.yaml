@@ -1,0 +1,40 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+#
+# MiniMax-M3.1-Flash MXFP8 proxy pretraining on MI455X (gfx1250): the precision
+# sibling of minimax_m3_1_flash-BF16-pretrain.yaml (same shape and settings; see
+# its header). Launch with
+#   EXP=examples/megatron/configs/MI455X/minimax_m3_1_flash-MXFP8-pretrain.yaml \
+#       bash examples/megatron/models/minimax-m3/run_minimax_m3_mi455x.sh
+#
+# MXFP8 is E4M3 data with one E8M0 scale per 32 values along each GEMM's
+# reduction dimension. Primus-Turbo quantizes, and it has to be one with the
+# gfx1250 MXFP8 GEMMs. TransformerEngine's MXFP8 recipe does not run on
+# gfx1250, so its autocast stays off and every other module runs BF16: the LM
+# head, the embedding, the router, the norms and the MSA kernels.
+#   - Attention, indexer, dense-MLP and shared-expert linears: MXFP8.
+#   - Routed experts on the grouped GEMMs (one GPU, or MegaMoE off): MXFP8.
+#   - Routed experts in MegaMoE (EP 2 to 8): BF16. Their MXFP8 path
+#     (turbo_mega_moe_precision: mxfp8) needs a Primus-Turbo whose gfx1250 MXFP8
+#     MegaMoE computes this model's swigluoai activation.
+# examples/megatron/models/minimax-m3/README.md (MXFP8 on M3.1-Flash) has the
+# measurements.
+###############################################################################
+
+extends:
+  - minimax_m3_1_flash-BF16-pretrain.yaml
+
+exp_name: ${PRIMUS_EXP_NAME:minimax_m3_1_flash-MXFP8-pretrain}
+
+modules:
+  pre_trainer:
+    overrides:
+      fp8: e4m3
+      fp8_recipe: mxfp8
+      # the attention, indexer, dense-MLP and shared-expert linears on Primus-Turbo's GEMMs, which quantize
+      use_turbo_gemm: true
+      # the expert groups reach the grouped GEMMs as they are, without TransformerEngine's zero-padding
+      turbo_grouped_gemm_without_padding: true
