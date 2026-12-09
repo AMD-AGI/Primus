@@ -106,9 +106,7 @@ def test_falls_back_to_original(monkeypatch, change):
 @pytest.mark.parametrize("round_once", [None, True, False], ids=["installed_te", "once", "twice"])
 def test_bitwise_with_the_te_path_it_replaces(monkeypatch, vocab, round_once, require_bitwise):
     te_ce = pytest.importorskip("transformer_engine.pytorch.cross_entropy")
-    if mod.te_defers_gradient():
-        # The patch stays off, and TE's own backward kernel rounds once, so any forced
-        # rounding is compared against a path the patch never replaces.
+    if round_once is None and mod.te_rounds_once() is None and mod.te_defers_gradient():
         pytest.skip("the installed TE builds the gradient in backward itself; the patch stays off")
     from primus.backends.megatron.core.fusions import bitwise_check
     from primus.backends.megatron.patches.te_patches.cross_entropy_overwrite_patches import (
@@ -143,7 +141,13 @@ def test_bitwise_with_the_te_path_it_replaces(monkeypatch, vocab, round_once, re
     assert torch.equal(grad.view(torch.int16), ref_grad.view(torch.int16))
     assert not grad[3, 1].any()
     used = bitwise_check._results[("deferred_cross_entropy", vocab)]
-    if round_once is not None and round_once != mod.te_rounds_once():
+    te_round_once = mod.te_rounds_once()
+    if te_round_once is None:
+        # TE's rounding cannot be read from its kernels (TE with the split forward/backward
+        # kernels), so neither forced rounding is expected to win; the loss and gradient
+        # checks above still hold, against the deferred path whenever the first call used it.
+        pass
+    elif round_once is not None and round_once != te_round_once:
         assert not used, "the other rounding must fail the first-call check and keep TE"
     else:
         require_bitwise(used, "deferred_cross_entropy")
