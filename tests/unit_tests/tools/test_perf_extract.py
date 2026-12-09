@@ -2777,7 +2777,7 @@ AUTOMODEL_FP8 = "      primus_turbo:\n        fp8_linear: true\n"
     ],
 )
 def test_automodel_config_fields_are_the_values_the_run_uses(tmp_path, extra_env, expected):
-    config = tmp_path / "wan2_1_t2v_14b-480p29f.yaml"
+    config = tmp_path / "wan2_1_t2v_14b_480p29f-BF16-pretrain.yaml"
     config.write_text(AUTOMODEL_CONFIG % "")
     script = (
         f"set -uo pipefail\nPRIMUS_PATH={REPO_ROOT}\nPRIMUS_MODE=container\nNNODES=1\nGPUS_PER_NODE=8\n"
@@ -2827,10 +2827,14 @@ def test_automodel_skips_the_compile_steps(tmp_path):
     body += automodel_train(12, 40.0) + automodel_train(14, 60.0)
     body += "[20261207 20:00:59][rank-0/8][INFO]     [---------------------root.py:1292] : [INFO] Training complete!\n"
     result = extract.parse_log_file(
-        str(automodel_log(tmp_path, body, "flux_1_schnell-sq256-bf16-synthetic", AUTOMODEL_CONFIG % ""))
+        str(
+            automodel_log(
+                tmp_path, body, "flux_1_schnell_sq256_synthetic-BF16-pretrain", AUTOMODEL_CONFIG % ""
+            )
+        )
     )
     assert result["backend"] == "automodel"
-    assert (result["model_name"], result["precision"]) == ("flux_1_schnell-sq256-synthetic", "BF16")
+    assert (result["model_name"], result["precision"]) == ("flux_1_schnell_sq256_synthetic", "BF16")
     assert result["status"] == "ok"
     assert (result["num_iterations"], result["warmup_steps"], result["num_post_warmup"]) == (8, 10, 2)
     assert result["hmean_samples_per_gpu"] == pytest.approx(48.0)
@@ -2841,15 +2845,16 @@ def test_automodel_skips_the_compile_steps(tmp_path):
 @pytest.mark.parametrize(
     "config_name,overrides,precision",
     [
-        pytest.param("wan2_1_t2v_14b-480p29f-fp8", "", "FP8", id="named"),
-        pytest.param("wan2_1_t2v_14b-480p29f", AUTOMODEL_FP8, "FP8", id="fp8-linear"),
+        pytest.param("wan2_1_t2v_14b_480p29f-FP8-pretrain", "", "FP8", id="named"),
+        # No precision token in the name: precision comes from the config body.
+        pytest.param("wan2_1_t2v_14b_480p29f-pretrain", AUTOMODEL_FP8, "FP8", id="fp8-linear"),
         pytest.param(
-            "wan2_1_t2v_14b-480p29f",
+            "wan2_1_t2v_14b_480p29f-pretrain",
             "      model:\n        transformer_engine_fp8: true\n",
             "FP8",
             id="te-fp8",
         ),
-        pytest.param("wan2_1_t2v_14b-480p29f", "", "BF16", id="bf16"),
+        pytest.param("wan2_1_t2v_14b_480p29f-BF16-pretrain", "", "BF16", id="bf16"),
     ],
 )
 def test_automodel_precision(tmp_path, config_name, overrides, precision):
@@ -2857,7 +2862,7 @@ def test_automodel_precision(tmp_path, config_name, overrides, precision):
     result = extract.parse_log_file(
         str(automodel_log(tmp_path, body, config_name, AUTOMODEL_CONFIG % overrides))
     )
-    assert (result["model_name"], result["precision"]) == ("wan2_1_t2v_14b-480p29f", precision)
+    assert (result["model_name"], result["precision"]) == ("wan2_1_t2v_14b_480p29f", precision)
     # Logged every step: steps 11-40.
     assert (result["warmup_steps"], result["num_post_warmup"]) == (10, 30)
     assert result["hmean_samples_per_gpu"] == pytest.approx(1.5)
@@ -2866,9 +2871,27 @@ def test_automodel_precision(tmp_path, config_name, overrides, precision):
 def test_automodel_run_without_train_lines_has_no_metrics(tmp_path):
     body = "[20261207 20:00:12][rank-0/8][INFO] : [INFO] Starting T2V training with Flow Matching\n"
     result = extract.parse_log_file(
-        str(automodel_log(tmp_path, body, "wan2_1_t2v_14b-480p29f", AUTOMODEL_CONFIG % ""))
+        str(automodel_log(tmp_path, body, "wan2_1_t2v_14b_480p29f-BF16-pretrain", AUTOMODEL_CONFIG % ""))
     )
     assert (result["status"], result["failure_reason"]) == ("failed", "no_metrics")
+
+
+def test_every_automodel_catalog_entry_parses_precision():
+    """Each AutoModel entry in the catalog is named `<model>-<PRECISION>-pretrain`.
+
+    Constellation's QA runner reads precision and mode from the same file name,
+    so a catalog entry without a BF16/FP8 token would be reported as BF16.
+    """
+    yaml = pytest.importorskip("yaml")
+    catalog = yaml.safe_load((REPO_ROOT / "tools" / "perf" / "configs.yaml").read_text()) or {}
+    paths = [p for backends in catalog.values() for p in (backends or {}).get("automodel") or []]
+    assert paths, "no automodel entries in tools/perf/configs.yaml"
+    for path in paths:
+        assert (REPO_ROOT / path).is_file(), f"catalog entry does not exist: {path}"
+        stem = Path(path).stem
+        model, precision = extract._split_model_precision(stem)
+        assert precision in ("BF16", "FP8"), f"{stem}: precision {precision!r}"
+        assert stem == f"{model}-{precision}-pretrain", f"{stem}: not <model>-<PRECISION>-pretrain"
 
 
 @pytest.mark.skipif(not _mikefarah_yq(), reason="needs mikefarah yq v4")

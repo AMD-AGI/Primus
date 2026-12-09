@@ -5,7 +5,7 @@
 #   - FP8: Primus-Turbo's tensorwise Float8Linear swap (primus_turbo.fp8_linear);
 #   - non-deterministic attention backward, and train-loop host syncs deferred
 #     to logging steps.
-# The fused FLUX ops of flux_1_schnell-sq256-bf16.yaml take stock BF16
+# The fused FLUX ops of flux_1_schnell_sq256-BF16-pretrain.yaml take stock BF16
 # nn.Linear modules, so they are not used here.
 #
 # Data: a pre-encoded 256x256 cache, built as in flux_1_dev-pretrain.yaml with
@@ -15,7 +15,7 @@
 #
 # Launch (inside the Primus container, 8 GPUs, from the repository root):
 #   bash ./runner/primus-cli direct -- train pretrain \
-#       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-fp8.yaml \
+#       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell_sq256-FP8-pretrain.yaml \
 #       data.dataloader.cache_dir=/path/to/flux_cache_256
 # The recipe's environment is the env: block below, not the shell: Primus sets
 # it in every rank before the backend starts, and it wins over any value
@@ -31,7 +31,7 @@ env:
 
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
-exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell-sq256-fp8}
+exp_name: ${PRIMUS_EXP_NAME:flux_1_schnell_sq256-FP8-pretrain}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
 modules:
