@@ -561,11 +561,15 @@ def test_a_routed_linear_skips_the_gradient_autograd_does_not_need(refresh_state
         assert (got[0] is None) == (frozen == "input") and (got[1] is None) == (frozen == "weight")
 
 
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @pytest.mark.parametrize("delayed", [False, True])
-def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_state, delayed):
+def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_state, delayed, compiled):
     """Under the keep policy the recompute reuses the kept output: no second forward GEMM, and the gradients
     and (with delayed scaling, on refresh and scaled steps alike) the stored scales match an unrouted model
-    without checkpointing."""
+    without checkpointing. Compiled, the checkpointed blocks call both FP8 ops through the dispatcher with no
+    graph break, and the policy still keeps their outputs."""
+    from torch._dynamo.utils import counters
+
     helpers = pytest.importorskip("nemo_automodel.components.distributed.activation_checkpointing")
     from primus.backends.automodel.distributed import activation_checkpointing as ac
     from primus.backends.automodel.models.wan import kept_linear
@@ -625,6 +629,12 @@ def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_stat
     ac.apply_keeping_self_attention(
         helpers, keep, ("blocks",), log_prefix="[test]", extra_ops=kept_linear.KEPT_LINEAR_OPS
     )
+    torch._dynamo.reset()
+    counters.clear()
+    if compiled:
+        for ref_block, keep_block in zip(reference.blocks, keep.blocks):
+            ref_block.compile()
+            keep_block._checkpoint_wrapped_module.compile()
 
     def run(model):
         x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -633,7 +643,7 @@ def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_stat
         return [x.grad] + [p.grad for p in model.parameters()]
 
     def scales(model):
-        return [_scales(block.ffn.net[0].proj) for block in model.blocks]
+        return [s for block in model.blocks for s in _scales(block.ffn.net[0].proj)]
 
     for step, refresh in enumerate((True, False, False, True) if delayed else (True,)):
         refresh_state(refresh)
@@ -645,6 +655,13 @@ def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_stat
         # Two blocks, one routed linear each: once in the forward, not again in the recompute.
         assert calls["n"] == 2
         for a, b in zip(grads_keep, grads_ref):
-            assert torch.equal(a, b)
+            if compiled:  # the checkpointed graphs may fuse the elementwise ops differently
+                torch.testing.assert_close(a, b)
+            else:
+                assert torch.equal(a, b)
         if delayed:
-            assert scales(keep) == scales(reference)
+            assert scales(keep) == (pytest.approx(scales(reference)) if compiled else scales(reference))
+    if compiled:
+        assert counters["stats"]["unique_graphs"] >= 1
+        assert not counters["graph_break"]
+    torch._dynamo.reset()
