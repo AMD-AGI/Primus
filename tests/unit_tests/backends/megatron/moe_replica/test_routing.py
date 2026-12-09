@@ -44,6 +44,8 @@ def args(planner):
         moe_replica_min_rows=1,
         moe_replica_min_gain=0.0,
         moe_replica_cost=0,
+        moe_replica_scope="ep",
+        moe_replica_cross_node_cost=None,
         moe_replica_block=1,
         moe_replica_replan_above=0.0,
         moe_replica_async_comm=False,

@@ -43,6 +43,7 @@ weights: ``end_step`` marks them ready for the gradient reduction after the repl
 ``overlap_param_gather``).
 """
 
+import os
 import weakref
 from collections import deque
 from dataclasses import dataclass
@@ -51,12 +52,16 @@ from typing import List, Optional
 import torch
 import torch.distributed as dist
 
-from primus.core.utils.module_utils import log_rank_0
+from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
 from .planner import (
+    NODE_ARGUMENTS,
+    PlanPolicy,
     ReplicaPlan,
     alloc_fractions,
     make_plan,
+    needs_nodes,
+    prepare,
     resplit_alloc,
     resplit_if_balanced,
 )
@@ -69,17 +74,20 @@ from .transport import NcclTransport, Pending, SlotTransport
 class ReplicaConfig:
     """The ``moe_replica_*`` arguments (see ``primus/configs/models/megatron/language_model.yaml``)."""
 
-    planner: str
+    policy: PlanPolicy  # the planner, where it may place replicas and what they cost
     placement: str = "per_step"
     num_slots: int = 4
     min_rows: int = 1024
     min_gain: float = 0.1
-    replica_cost: int = 0
     block: int = 1
     replan_above: float = 0.0
     async_comm: bool = True
     log_interval: int = 0
     grad_dtype: torch.dtype = torch.float32  # dtype of the owners' main_grad, so of the slots' main_grad
+
+    @property
+    def planner(self) -> str:
+        return self.policy.planner
 
     @classmethod
     def from_args(cls, args) -> Optional["ReplicaConfig"]:
@@ -87,12 +95,16 @@ class ReplicaConfig:
         if not args.moe_replica_planner:
             return None
         return cls(
-            planner=args.moe_replica_planner,
+            policy=PlanPolicy(
+                planner=args.moe_replica_planner,
+                scope=args.moe_replica_scope,
+                replica_cost=args.moe_replica_cost,
+                cross_node_cost=args.moe_replica_cross_node_cost,
+            ),
             placement=args.moe_replica_placement,
             num_slots=args.moe_replica_slots,
             min_rows=args.moe_replica_min_rows,
             min_gain=args.moe_replica_min_gain,
-            replica_cost=args.moe_replica_cost,
             block=args.moe_replica_block,
             replan_above=args.moe_replica_replan_above,
             async_comm=args.moe_replica_async_comm,
@@ -159,6 +171,104 @@ def attach(moe_layer: torch.nn.Module) -> None:
         linear.attach_replica(sched)
 
 
+class _TransferTimes:
+    """CUDA events around the slot transfers of one MoE layer since its last plan: each transfer from its posting to
+    its completion on the current stream, so with ``async_comm`` the span also covers the work it overlaps (with
+    ``async_comm`` off it is the transfer). Reading them adds no synchronization: the plan that logs them has read
+    the counts back to the host, which waited for the stream, and a transfer whose events are still pending (on
+    another stream) is left out."""
+
+    def __init__(self):
+        self.done = {"push": [], "return": []}
+
+    @staticmethod
+    def now():
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        return event
+
+    def add(self, kind: str, posted):
+        self.done[kind].append((posted, self.now()))
+
+    def summary(self) -> str:
+        parts = []
+        for kind, events in self.done.items():
+            ms = [a.elapsed_time(b) for a, b in events if a.query() and b.query()]
+            parts.append(f"{kind} {len(ms)} in {sum(ms):.1f} ms")
+        return ", ".join(parts)
+
+    def reset(self):
+        for events in self.done.values():
+            events.clear()
+
+
+def ranks_per_node() -> int:
+    """Ranks on each node: ``LOCAL_WORLD_SIZE`` (torchrun sets it), else the visible GPU count (0 without GPUs)."""
+    local = os.environ.get("LOCAL_WORLD_SIZE", "").strip()
+    return int(local) if local else torch.cuda.device_count()
+
+
+class RanksPerNodeMismatch(ValueError):
+    """The EP ranks see different numbers of ranks per node."""
+
+
+def ep_ranks_per_node(group, per_node: int) -> int:
+    """``per_node`` once every rank of ``group`` has the same (one all-reduce per call; each MoE layer's scheduler
+    calls it once when it is built), else ``RanksPerNodeMismatch`` on every rank: ranks that see other nodes plan
+    differently, and their transfers then wait on each other."""
+    on_gpu = "nccl" in str(dist.get_backend(group))
+    device = torch.device("cuda", torch.cuda.current_device()) if on_gpu else torch.device("cpu")
+    low_high = torch.tensor([per_node, -per_node], dtype=torch.int64, device=device)
+    dist.all_reduce(low_high, op=dist.ReduceOp.MIN, group=group)
+    low, high = int(low_high[0]), -int(low_high[1])
+    if low != high:
+        raise RanksPerNodeMismatch(
+            f"moe replica: the EP ranks see between {low} and {high} ranks per node (LOCAL_WORLD_SIZE, else the "
+            "visible GPU count); every rank needs the same value: set LOCAL_WORLD_SIZE"
+        )
+    return per_node
+
+
+# (ranks per node, node of every EP rank, node aware) already logged: once per process, not once per MoE layer
+_logged_node_maps = set()
+
+
+def _log_nodes(per_node: int, rank_node: List[int], node_aware: bool):
+    key = (per_node, tuple(rank_node), node_aware)
+    if key in _logged_node_maps:
+        return
+    _logged_node_maps.add(key)
+    log_rank_0(
+        f"[moe_replica] {per_node} ranks per node (LOCAL_WORLD_SIZE, else the visible GPU count; 0: one node), "
+        f"node of every EP rank: {rank_node}"
+    )
+    if node_aware and per_node == 1:
+        warning_rank_0(
+            f"[moe_replica] 1 rank per node: every EP rank counts as its own node, so with {NODE_ARGUMENTS} every "
+            "replica is on another node than its owner. With one GPU visible per process the visible GPU count is 1: "
+            "set LOCAL_WORLD_SIZE to the ranks per node"
+        )
+
+
+def ep_rank_nodes(global_ranks: List[int], per_node: int, check: bool = True) -> List[int]:
+    """Node of every EP rank, ``global rank // per_node`` (launchers put consecutive global ranks on a node); one
+    node for all when ``per_node`` is 0. With ``check``, an EP group that spans nodes must be whole nodes: consecutive
+    global ranks from a multiple of ``per_node``, a multiple of ``per_node`` ranks long."""
+    if per_node <= 0:
+        return [0] * len(global_ranks)
+    nodes = [g // per_node for g in global_ranks]
+    if check and len(set(nodes)) > 1:
+        R, first = len(global_ranks), global_ranks[0]
+        if global_ranks != list(range(first, first + R)) or first % per_node or R % per_node:
+            raise ValueError(
+                f"{NODE_ARGUMENTS} needs an EP group inside one node or made of whole nodes (consecutive global "
+                f"ranks from a multiple of the {per_node} ranks per node, a multiple of {per_node} ranks long; the "
+                f"ranks per node from LOCAL_WORLD_SIZE, else the visible GPU count); the EP group's global ranks are "
+                f"{global_ranks}"
+            )
+    return nodes
+
+
 class ReplicaScheduler:
     def __init__(
         self,
@@ -179,6 +289,28 @@ class ReplicaScheduler:
                 f"moe_replica_planner moonep needs moe_replica_slots >= {self.L} (local experts per rank), "
                 f"got {self.B}"
             )
+        node_aware = needs_nodes(cfg.policy)
+        # node of every EP rank: the planner's when it looks at nodes, and the log's cross-node replica count
+        self.rank_node = None
+        if node_aware or cfg.log_interval:
+            try:
+                per_node = ep_ranks_per_node(ep_group, ranks_per_node())
+            except RanksPerNodeMismatch as e:
+                if node_aware:
+                    raise
+                # only the plan log wanted the nodes: train on, without its cross-node replica count
+                warning_rank_0(f"[moe_replica] {e}; the plan log leaves out the cross-node replica count")
+                per_node = None
+            if per_node is not None:
+                global_ranks = [dist.get_global_rank(ep_group, r) for r in range(self.R)]
+                self.rank_node = ep_rank_nodes(global_ranks, per_node, check=node_aware)
+                _log_nodes(per_node, self.rank_node, node_aware)
+        # what every plan takes besides the counts (the ultraep replica costs); the nodes do not change
+        self.plan_inputs = prepare(cfg.policy, self.rank_node if node_aware else None)
+        # CUDA events around the slot transfers, read at the next plan's log (rank 0 logs)
+        self.timing = (
+            _TransferTimes() if cfg.log_interval and self.rank == 0 and torch.cuda.is_available() else None
+        )
         self.num_physical = self.R * (self.L + self.B)
         self.transport = transport if transport is not None else NcclTransport(ep_group, self.L)
         self.experts = None  # weakref to the layer's experts (their training flag), set by attach()
@@ -214,6 +346,16 @@ class ReplicaScheduler:
     def has_replicas(self) -> bool:
         """The current micro-batch may route to replica slots (the same answer on every rank)."""
         return self.use_slots
+
+    def cross_node_replicas(self, plan: ReplicaPlan) -> int:
+        """Replicas of ``plan`` on a rank outside their owner's node."""
+        node, L = self.rank_node, self.L
+        return sum(
+            1
+            for d, row in enumerate(plan.slot_expert.tolist())
+            for e in row
+            if e >= 0 and node[e // L] != node[d]
+        )
 
     def is_last_microbatch(self) -> bool:
         return self.cur_mb == _num_microbatches() - 1
@@ -325,7 +467,8 @@ class ReplicaScheduler:
                 min_rows=cfg.min_rows,
                 block=cfg.block,
                 min_gain=cfg.min_gain,
-                replica_cost=cfg.replica_cost,
+                replica_cost=cfg.policy.replica_cost,
+                inputs=self.plan_inputs,
             )
         self.new_step = False
         if self.plan is None or not torch.equal(plan.slot_expert, self.plan.slot_expert):
@@ -340,11 +483,17 @@ class ReplicaScheduler:
         if cfg.log_interval and self.rank == 0 and (self.num_plans - 1) % cfg.log_interval == 0:
             mean = counts.sum().item() / self.R
             raw = counts.sum(dim=0).view(self.R, L).sum(dim=1)
+            transfers = f"; since the last plan {self.timing.summary()}" if self.timing is not None else ""
+            cross_node = (
+                f" ({self.cross_node_replicas(plan)} cross-node)" if self.rank_node is not None else ""
+            )
             log_rank_0(
                 f"[moe_replica] layer {self.layer_number} plan {self.num_plans}: rank load max/mean "
                 f"{raw.max().item() / mean:.3f} -> {plan.rank_loads().max().item() / mean:.3f}, "
-                f"replicas {plan.num_replicas()}, kept {self.num_kept}"
+                f"replicas {plan.num_replicas()}{cross_node}, kept {self.num_kept}{transfers}"
             )
+        if self.timing is not None:
+            self.timing.reset()
         if cfg.async_comm:
             for s in self.slots:
                 s.start_sync()
@@ -405,6 +554,9 @@ class ReplicaSlots:
         self.version = -1
         self.pushing: Optional[Pending] = None  # weight push in flight (start_sync)
         self.returning: Optional[Pending] = None  # gradient return in flight
+        self.timing: Optional[_TransferTimes] = getattr(sched, "timing", None)
+        self.push_posted = None  # with timing: CUDA event at the posting of the push / return in flight
+        self.return_posted = None
         sched.slots.append(self)
 
     @property
@@ -432,6 +584,9 @@ class ReplicaSlots:
         if self.pushing is not None:
             pushing, self.pushing = self.pushing, None
             pushing.wait()
+            if self.push_posted is not None:
+                self.timing.add("push", self.push_posted)
+                self.push_posted = None
 
     def start_sync(self, target=None):
         """Post the weight push for ``target`` (see ``sync``) without waiting for it."""
@@ -452,6 +607,8 @@ class ReplicaSlots:
         wait_param_gather = getattr(self.param, "moe_replica_wait_param_gather", None)
         if wait_param_gather is not None:
             wait_param_gather()
+        if self.timing is not None and self._moves_here((table >= 0) & (table != held), table):
+            self.push_posted = self.timing.now()
         self.pushing = s.transport.push_weights(self.param.detach(), self.storage, held, table)
         self.held = table.clone()
         self.version = version
@@ -530,14 +687,25 @@ class ReplicaSlots:
         """Every replica sends its slot gradients to the owner, which adds them in source-rank order. Without
         ``wait`` only post the transfers; ``finish_return`` waits and adds."""
         self.finish_return()
+        if self.timing is not None and self._moves_here(self.held >= 0, self.held):
+            self.return_posted = self.timing.now()
         self.returning = self.sched.transport.return_grads(self.storage, self.held, self._owner_grad)
         if wait:
             self.finish_return()
+
+    def _moves_here(self, moving: torch.Tensor, table: torch.Tensor) -> bool:
+        """Whether this rank sends or receives one of the slots ``moving`` (``[R, B]``) of a transfer: its own
+        slots, or a slot of another rank whose expert in ``table`` it owns."""
+        rank = self.sched.rank
+        return bool(moving[rank].any() or (moving & (table // self.sched.L == rank)).any())
 
     def finish_return(self):
         if self.returning is not None:
             returning, self.returning = self.returning, None
             returning.wait()
+            if self.return_posted is not None:
+                self.timing.add("return", self.return_posted)
+                self.return_posted = None
 
 
 def _num_microbatches() -> int:

@@ -40,7 +40,12 @@ def group(tmp_path_factory):
 
 def make(group, placement="per_step", planner="ultraep", num_slots=2):
     cfg = sch.ReplicaConfig(
-        planner=planner, placement=placement, num_slots=num_slots, min_rows=1, min_gain=0.0, async_comm=False
+        sch.PlanPolicy(planner),
+        placement=placement,
+        num_slots=num_slots,
+        min_rows=1,
+        min_gain=0.0,
+        async_comm=False,
     )
     s = sch.ReplicaScheduler(cfg, group, 8)
     module = torch.nn.Linear(1, 1)
@@ -60,6 +65,8 @@ def replica_args(**overrides):
         moe_replica_min_rows=1024,
         moe_replica_min_gain=0.1,
         moe_replica_cost=0,
+        moe_replica_scope="ep",
+        moe_replica_cross_node_cost=None,
         moe_replica_block=1,
         moe_replica_replan_above=0.0,
         moe_replica_async_comm=True,
@@ -74,7 +81,8 @@ def replica_args(**overrides):
 def test_config_from_args():
     assert sch.ReplicaConfig.from_args(replica_args(moe_replica_planner=None)) is None
     cfg = sch.ReplicaConfig.from_args(replica_args(moe_replica_planner="moonep", moe_replica_slots=8))
-    assert cfg == sch.ReplicaConfig(planner="moonep", num_slots=8, grad_dtype=torch.float32)
+    assert cfg == sch.ReplicaConfig(sch.PlanPolicy("moonep"), num_slots=8, grad_dtype=torch.float32)
+    assert cfg.planner == "moonep"
     # the main_grad dtype of Megatron's DDP: params_dtype unless gradients accumulate in fp32
     bf16 = sch.ReplicaConfig.from_args(replica_args(accumulate_allreduce_grads_in_fp32=False))
     assert bf16.grad_dtype == torch.bfloat16
@@ -584,3 +592,274 @@ def test_weight_segments(has_replicas):
         assert got_weights is weights and torch.equal(got_splits, m_splits[:4]) and calls == []
     with pytest.raises(RuntimeError, match="5 groups for 4 local experts and 2 replica slots"):
         sch.ReplicaSlots.weight_segments(slots, weights, m_splits[:5], fused=False)
+
+
+def test_ranks_per_node(monkeypatch):
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setattr(sch.torch.cuda, "device_count", lambda: 4)
+    assert sch.ranks_per_node() == 8
+    monkeypatch.delenv("LOCAL_WORLD_SIZE")
+    assert sch.ranks_per_node() == 4
+    monkeypatch.setattr(sch.torch.cuda, "device_count", lambda: 0)
+    assert sch.ranks_per_node() == 0
+
+
+def test_ep_rank_nodes():
+    # no LOCAL_WORLD_SIZE and no GPU (0 ranks per node): one node
+    assert sch.ep_rank_nodes([0, 1, 2, 3], 0) == [0, 0, 0, 0]
+    # inside one node, consecutive or not
+    assert sch.ep_rank_nodes(list(range(8)), 8) == [0] * 8
+    assert sch.ep_rank_nodes([8, 10, 12, 14], 8) == [1] * 4
+    # whole nodes of consecutive ranks
+    assert sch.ep_rank_nodes(list(range(8, 24)), 8) == [1] * 8 + [2] * 8
+    # not consecutive, not a multiple of the ranks per node long, not starting on a node boundary
+    for ranks, per_node in (([0, 2, 4, 6, 8, 10, 12, 14], 4), (list(range(12)), 8), (list(range(4, 20)), 8)):
+        with pytest.raises(ValueError, match="inside one node or made of whole nodes"):
+            sch.ep_rank_nodes(ranks, per_node)
+        # without the check (default scope and cost): the nodes for the log only
+        assert sch.ep_rank_nodes(ranks, per_node, check=False) == [g // per_node for g in ranks]
+
+
+POLICY_FIELDS = ("planner", "scope", "replica_cost", "cross_node_cost")
+
+
+def make_node_aware(group, monkeypatch, gpus=0, **cfg):
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.setattr(sch.torch.cuda, "device_count", lambda: gpus)
+    policy = sch.PlanPolicy(**{"planner": "ultraep", **{k: v for k, v in cfg.items() if k in POLICY_FIELDS}})
+    rest = {k: v for k, v in cfg.items() if k not in POLICY_FIELDS}
+    s = sch.ReplicaScheduler(
+        sch.ReplicaConfig(policy, **{"num_slots": 2, "min_rows": 1, "async_comm": False, **rest}),
+        group,
+        8,
+    )
+    module = torch.nn.Linear(1, 1)
+    s.experts = weakref.ref(module)
+    return s, module
+
+
+@pytest.mark.parametrize(
+    "cfg,rank_node,cost",
+    [
+        ({}, None, None),
+        ({"cross_node_cost": 0}, None, None),
+        ({"scope": "node"}, [0], [[0]]),
+        ({"cross_node_cost": 4096}, [0], [[0]]),
+        ({"replica_cost": 64, "cross_node_cost": 64}, None, None),
+    ],
+)
+def test_the_planner_gets_the_nodes_only_when_it_looks_at_them(group, monkeypatch, cfg, rank_node, cost):
+    s, module = make_node_aware(group, monkeypatch, **cfg)
+    module.train()
+    assert s.rank_node == rank_node  # without logging, looked up only for the planner
+    assert s.plan_inputs.cost == cost
+    got, real = [], sch.make_plan
+
+    def make_plan(planner, counts, num_slots, **kwargs):
+        got.append(kwargs)
+        return real(planner, counts, num_slots, **kwargs)
+
+    monkeypatch.setattr(sch, "make_plan", make_plan)
+    s.remap(topk(0))
+    s.end_step()
+    s.remap(topk(1))
+    # the plan inputs of the scheduler, prepared once, for every plan
+    assert len(got) == 2 and all(kw["inputs"] is s.plan_inputs for kw in got)
+    assert all(kw["replica_cost"] == cfg.get("replica_cost", 0) for kw in got)
+
+
+def test_the_cost_matrix_follows_the_nodes(group, monkeypatch):
+    # 2 EP ranks on 2 nodes of 1 rank each (LOCAL_WORLD_SIZE 1, global ranks 0 and 1)
+    monkeypatch.setattr(sch, "ep_ranks_per_node", lambda group, per_node: 1)
+    fake = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    monkeypatch.setattr(sch.dist, "get_global_rank", lambda group, r: r)
+    cfg = sch.ReplicaConfig(sch.PlanPolicy("ultraep", replica_cost=10, cross_node_cost=500), async_comm=False)
+    s = sch.ReplicaScheduler(cfg, fake, 8, transport=RecordingTransport(num_ranks=2))
+    assert s.rank_node == [0, 1] and s.plan_inputs.cost == [[10, 500], [500, 10]]
+    s = sch.ReplicaScheduler(
+        sch.ReplicaConfig(sch.PlanPolicy("ultraep", scope="node"), async_comm=False),
+        fake,
+        8,
+        transport=RecordingTransport(num_ranks=2),
+    )
+    assert s.plan_inputs.cost == [[0, None], [None, 0]]
+
+
+def test_moonep_takes_no_node_scope_or_cross_node_cost(group, monkeypatch):
+    for cfg in ({"scope": "node"}, {"cross_node_cost": 100}):
+        with pytest.raises(ValueError, match="moonep places replicas without costs"):
+            make_node_aware(group, monkeypatch, planner="moonep", num_slots=8, **cfg)
+    make_node_aware(group, monkeypatch, planner="moonep", num_slots=8, cross_node_cost=0)
+
+
+def test_config_reads_the_node_arguments():
+    cfg = sch.ReplicaConfig.from_args(
+        replica_args(moe_replica_scope="node", moe_replica_cross_node_cost=4096)
+    )
+    assert cfg.policy == sch.PlanPolicy("ultraep", scope="node", replica_cost=0, cross_node_cost=4096)
+
+
+def test_cross_node_replicas():
+    plan = sch.ReplicaPlan(
+        alloc=torch.zeros(8, 4, dtype=torch.int64),
+        slot_expert=torch.tensor([[2, 6], [-1, -1], [0, -1], [5, -1]]),
+    )
+    # ranks 0, 1 on one node, 2, 3 on the other; 2 local experts per rank: expert 6 on rank 0 and expert 0 on rank 2
+    # are away from their owners' node
+    sched = SimpleNamespace(rank_node=[0, 0, 1, 1], L=2)
+    assert sch.ReplicaScheduler.cross_node_replicas(sched, plan) == 2
+
+
+class _FakeEvent:
+    """A CUDA event on a clock that advances 1.5 ms per record."""
+
+    clock = 0.0
+
+    def __init__(self, enable_timing=False):
+        assert enable_timing
+        self.t = None
+
+    def record(self):
+        _FakeEvent.clock += 1.5
+        self.t = _FakeEvent.clock
+
+    def query(self):
+        return self.t is not None
+
+    def elapsed_time(self, end):
+        return end.t - self.t
+
+
+def test_slots_time_the_transfers_that_move_something(monkeypatch):
+    monkeypatch.setattr(sch.torch.cuda, "Event", _FakeEvent)
+    slots, sched, _ = slots_with_table([[2, -1], [0, 1]])
+    sched.L = 2
+    slots.timing = timing = sch._TransferTimes()
+    slots.sync()
+    slots.sync()  # same table and version: no push
+    sched.slot_target = (
+        sched.slot_target[0],
+        2,
+    )  # a new version with the same table: a push that moves nothing
+    slots.sync()
+    slots.return_grads()
+    assert [len(timing.done[kind]) for kind in ("push", "return")] == [1, 1]
+    assert timing.summary() == "push 1 in 1.5 ms, return 1 in 1.5 ms"
+    slots.invalidate()
+    slots.return_grads()  # nothing held: nothing moves
+    assert len(timing.done["return"]) == 1
+    timing.done["push"].append(
+        (timing.now(), _FakeEvent(enable_timing=True))
+    )  # still pending: left out, no wait
+    assert timing.summary() == "push 1 in 1.5 ms, return 1 in 1.5 ms"
+    timing.reset()
+    assert timing.summary() == "push 0 in 0.0 ms, return 0 in 0.0 ms"
+
+
+@pytest.mark.parametrize("cuda", [False, True])
+def test_the_plan_log_counts_cross_node_replicas_and_transfers(group, monkeypatch, cuda):
+    monkeypatch.setattr(sch.torch.cuda, "is_available", lambda: cuda)
+    monkeypatch.setattr(sch.torch.cuda, "Event", _FakeEvent)
+    logged = []
+    monkeypatch.setattr(sch, "log_rank_0", logged.append)
+    s, module = make_node_aware(group, monkeypatch, log_interval=1)
+    module.train()
+    assert (s.timing is not None) == cuda
+    s.remap(topk(0))
+    assert "replicas 0 (0 cross-node), kept 0" in logged[-1]
+    assert ("; since the last plan push 0 in 0.0 ms, return 0 in 0.0 ms" in logged[-1]) == cuda
+
+
+def test_slots_time_only_the_transfers_of_their_rank(monkeypatch):
+    # 3 ranks with 2 experts and 1 slot each: rank 0 owns experts 0 and 1
+    monkeypatch.setattr(sch.torch.cuda, "Event", _FakeEvent)
+    sched = SimpleNamespace(
+        R=3,
+        B=1,
+        L=2,
+        rank=0,
+        transport=RecordingTransport(num_ranks=3),
+        slot_target=(torch.tensor([[-1], [4], [2]]), 1),
+        slots=[],
+        cfg=SimpleNamespace(async_comm=False, grad_dtype=torch.float32),
+    )
+    slots = sch.ReplicaSlots(sched, torch.nn.Parameter(torch.zeros(2, 3, 5)), "cpu")
+    slots.timing = timing = sch._TransferTimes()
+    slots.sync()  # between ranks 1 and 2 only
+    sched.slot_target = (torch.tensor([[-1], [4], [3]]), 2)
+    slots.sync()  # the return of experts 4 and 2 and the push of expert 3: ranks 1 and 2 only
+    assert timing.done == {"push": [], "return": []}
+    sched.slot_target = (torch.tensor([[-1], [0], [3]]), 3)
+    slots.sync()  # rank 0 sends expert 0 to rank 1
+    assert [len(timing.done[kind]) for kind in ("push", "return")] == [1, 0]
+    assert [c[0] for c in sched.transport.calls] == ["push", "return", "push", "return", "push"]
+
+
+def fake_all_reduce_over(values):
+    """dist.all_reduce as if the EP ranks had put in ``[v, -v]`` for every ``v`` of ``values`` (MIN only)."""
+
+    def all_reduce(tensor, op=None, group=None):
+        assert op == dist.ReduceOp.MIN
+        tensor.copy_(torch.tensor([[v, -v] for v in values]).min(dim=0).values)
+
+    return all_reduce
+
+
+def test_ep_ranks_per_node_needs_every_rank_to_agree(group, monkeypatch):
+    assert sch.ep_ranks_per_node(group, 8) == 8  # one rank: the real gloo all-reduce
+    monkeypatch.setattr(sch.dist, "all_reduce", fake_all_reduce_over([8, 8, 8]))
+    assert sch.ep_ranks_per_node(group, 8) == 8
+    for values in ([8, 1, 8], [0, 8]):
+        monkeypatch.setattr(sch.dist, "all_reduce", fake_all_reduce_over(values))
+        with pytest.raises(
+            sch.RanksPerNodeMismatch, match=f"between {min(values)} and {max(values)} ranks per node"
+        ):
+            sch.ep_ranks_per_node(group, 8)
+
+
+@pytest.mark.parametrize(
+    "cfg", [{"scope": "node"}, {"cross_node_cost": 64}, {"scope": "node", "log_interval": 1}]
+)
+def test_a_scheduler_that_plans_with_nodes_needs_the_ranks_to_agree(group, monkeypatch, cfg):
+    monkeypatch.setattr(sch.dist, "all_reduce", fake_all_reduce_over([0, 8]))
+    with pytest.raises(sch.RanksPerNodeMismatch, match="between 0 and 8 ranks per node"):
+        make_node_aware(group, monkeypatch, **cfg)
+    # without nodes in the plan or the log there is no collective
+    monkeypatch.setattr(sch.dist, "all_reduce", None)
+    make_node_aware(group, monkeypatch)
+
+
+def test_a_plan_log_alone_warns_and_skips_the_cross_node_count_when_the_ranks_disagree(group, monkeypatch):
+    logged, warnings = [], []
+    monkeypatch.setattr(sch, "log_rank_0", logged.append)
+    monkeypatch.setattr(sch, "warning_rank_0", warnings.append)
+    monkeypatch.setattr(sch, "_logged_node_maps", set())
+    monkeypatch.setattr(sch.dist, "all_reduce", fake_all_reduce_over([0, 8]))
+    s, module = make_node_aware(group, monkeypatch, log_interval=1)
+    assert s.rank_node is None and s.plan_inputs.cost is None
+    assert len(warnings) == 1 and "between 0 and 8 ranks per node" in warnings[0]
+    assert "leaves out the cross-node replica count" in warnings[0]
+    assert not [m for m in logged if "ranks per node" in m]
+    module.train()
+    s.remap(topk(0))
+    assert "replicas 0, kept 0" in logged[-1] and "cross-node" not in logged[-1]
+
+
+@pytest.mark.parametrize(
+    "cfg,warned", [({"scope": "node"}, True), ({"cross_node_cost": 64}, True), ({"log_interval": 1}, False)]
+)
+def test_the_nodes_are_logged_once_and_one_rank_per_node_warns(group, monkeypatch, cfg, warned):
+    logged, warnings = [], []
+    monkeypatch.setattr(sch, "log_rank_0", logged.append)
+    monkeypatch.setattr(sch, "warning_rank_0", warnings.append)
+    monkeypatch.setattr(sch, "_logged_node_maps", set())
+    for gpus in (0, 0, 1, 1):  # two MoE layers each without a GPU and with one GPU visible per process
+        make_node_aware(group, monkeypatch, gpus=gpus, **cfg)
+    nodes = [m for m in logged if "ranks per node" in m]
+    assert nodes == [
+        "[moe_replica] 0 ranks per node (LOCAL_WORLD_SIZE, else the visible GPU count; 0: one node), node of every "
+        "EP rank: [0]",
+        "[moe_replica] 1 ranks per node (LOCAL_WORLD_SIZE, else the visible GPU count; 0: one node), node of every "
+        "EP rank: [0]",
+    ]
+    assert len(warnings) == warned and all("set LOCAL_WORLD_SIZE" in w for w in warnings)

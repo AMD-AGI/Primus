@@ -19,7 +19,14 @@ Planners
             ranks below ``tau`` within the slot budget, a replica getting at least ``min_rows`` rows. With
             ``replica_cost`` every new replica also counts that many rows on its rank (MegaFlux's
             ``max(load_r + lambda * n_r)``: the weight push and the gradient reduce in units of expert rows).
+            Given the node of every rank, a replica outside its owner's node costs ``cross_node_cost`` instead,
+            and ``scope="node"`` keeps every replica inside its owner's node.
 ``fixed``   re-split rows among the replicas of an existing slot table (no new replica, no weight push).
+
+Everything that depends on the replica scope and the node costs is decided here: ``PlanPolicy`` holds them,
+``needs_nodes`` says whether planning needs the node of every rank, ``check_policy`` rejects the combinations a
+planner does not take, and ``prepare`` turns the policy and the nodes into the static inputs every plan of an EP group
+takes (``PlanInputs``), once.
 
 ``alloc_fractions`` / ``resplit_alloc`` keep a plan's per-expert shares and apply them to new counts on the device,
 so later micro-batches of a step reuse the step's slots without a host round trip.
@@ -143,11 +150,89 @@ def plan_moonep(counts: torch.Tensor, cap: Optional[int] = None) -> torch.Tensor
     return _alloc_tensor(own, R, moves)
 
 
-def _shed(cnt, group, R, tau, slots, new_replicas, min_rows, block, replica_cost=0):
+def replica_costs(
+    R: int,
+    replica_cost: int = 0,
+    cross_node_cost: Optional[int] = None,
+    rank_node: Optional[List[int]] = None,
+    scope: str = "ep",
+) -> Optional[List[List[Optional[int]]]]:
+    """``cost[r][c]``: rows a new replica of one of rank ``r``'s experts adds to rank ``c``'s load: ``replica_cost``
+    inside ``r``'s node, ``cross_node_cost`` (default ``replica_cost``) on another node, None where ``scope`` "node"
+    forbids it. ``rank_node``: node of every rank. None when every new replica costs ``replica_cost``. ``scope`` is
+    not checked here: ``prepare`` has passed the policy through ``check_policy``."""
+    cross = replica_cost if cross_node_cost is None else cross_node_cost
+    if scope == "ep" and cross == replica_cost:
+        return None
+    if rank_node is None:
+        raise ValueError("a node scope or a separate cross-node cost needs the node of every rank")
+    if len(rank_node) != R:
+        raise ValueError(f"rank_node has {len(rank_node)} entries for {R} ranks")
+    if scope == "node":
+        cross = None
+    return [[replica_cost if rank_node[r] == rank_node[c] else cross for c in range(R)] for r in range(R)]
+
+
+@dataclass(frozen=True)
+class PlanPolicy:
+    """Where a planner may place replicas and what they cost: ``moe_replica_planner``, ``moe_replica_scope``
+    (``ep`` or ``node``), ``moe_replica_cost`` and ``moe_replica_cross_node_cost`` (None: ``replica_cost``).
+    """
+
+    planner: str
+    scope: str = "ep"
+    replica_cost: int = 0
+    cross_node_cost: Optional[int] = None
+
+
+# the arguments for which planning looks at the nodes (needs_nodes), for messages
+NODE_ARGUMENTS = "moe_replica_scope node or a moe_replica_cross_node_cost other than moe_replica_cost"
+
+
+def needs_nodes(policy: PlanPolicy) -> bool:
+    """Whether plans depend on the node of every rank (and the EP group must then be whole nodes)."""
+    return policy.scope == "node" or policy.cross_node_cost not in (None, policy.replica_cost)
+
+
+def check_policy(policy: PlanPolicy) -> None:
+    """Reject a scope or a combination the planner does not take."""
+    if policy.scope not in ("ep", "node"):
+        raise ValueError(f"moe_replica_scope must be ep or node, got {policy.scope!r}.")
+    if policy.planner == "moonep" and needs_nodes(policy):
+        raise ValueError(
+            "moe_replica_planner moonep places replicas without costs or a scope: it needs moe_replica_scope ep "
+            "and moe_replica_cross_node_cost unset or equal to moe_replica_cost."
+        )
+
+
+@dataclass
+class PlanInputs:
+    """What every plan of one EP group takes besides the counts, from ``prepare`` (the nodes do not change)."""
+
+    # ultraep: rows a new replica of rank r's expert adds to rank c (replica_costs); None: replica_cost everywhere
+    cost: Optional[List[List[Optional[int]]]] = None
+
+
+def prepare(policy: PlanPolicy, rank_node: Optional[List[int]] = None) -> PlanInputs:
+    """The static plan inputs of ``policy``; ``rank_node``: node of every rank, needed when ``needs_nodes``."""
+    check_policy(policy)
+    if not needs_nodes(policy):
+        return PlanInputs()
+    if rank_node is None:
+        raise ValueError(f"{NODE_ARGUMENTS} needs the node of every rank")
+    return PlanInputs(
+        cost=replica_costs(
+            len(rank_node), policy.replica_cost, policy.cross_node_cost, rank_node, policy.scope
+        )
+    )
+
+
+def _shed(cnt, group, R, tau, slots, new_replicas, min_rows, block, replica_cost=0, cost=None):
     """Try to bring every rank to at most ``tau`` rows. ``cnt``: rows per expert; ``group``: rows per owner rank;
-    ``slots``: ``R`` lists of ``B`` already hosted replicas (-1 empty); with ``new_replicas`` a rank may also open a
-    free slot for a new expert, which adds ``replica_cost`` to its load. Returns ``(own, moves, slots)`` or ``None``
-    if some rank stays above ``tau``."""
+    ``slots``: ``R`` lists of ``B`` already hosted replicas (-1 empty); with ``new_replicas`` a rank ``c`` may also
+    open a free slot for a new expert of rank ``r``, which adds ``cost[r][c]`` to its load (``replica_costs``; None:
+    not allowed), ``replica_cost`` without ``cost``. Rows go to the rank with the smallest ``load + cost[r][c]``.
+    Returns ``(own, moves, slots)`` or ``None`` if some rank stays above ``tau``."""
     E = len(cnt)
     L = E // R
     own = list(cnt)
@@ -157,23 +242,26 @@ def _shed(cnt, group, R, tau, slots, new_replicas, min_rows, block, replica_cost
     hosted = [set(e for e in s if e >= 0) for s in slots]
     free = [s.count(-1) for s in slots]
     over = sorted((r for r in range(R) if load[r] > tau), key=lambda r: (-(load[r] - tau), r))
+    uniform = [replica_cost] * R
     for r in over:
         exc = load[r] - tau
+        cost_r = uniform if cost is None else cost[r]
         experts = sorted(range(r * L, (r + 1) * L), key=lambda e: (-own[e], e))
         for e in experts:
             while exc > 0 and own[e] > 0:
                 t, best = -1, None
                 for c in range(R):
-                    if c == r or not (e in hosted[c] or (new_replicas and free[c] > 0)):
+                    if c == r or cost_r[c] is None or not (e in hosted[c] or (new_replicas and free[c] > 0)):
                         continue
-                    if load[c] + (0 if e in hosted[c] else replica_cost) < tau:
-                        if best is None or load[c] < best:
-                            t, best = c, load[c]
+                    if load[c] + (0 if e in hosted[c] else cost_r[c]) < tau:
+                        # with one cost for all ranks this is the least loaded rank, ties to the lower index
+                        if best is None or load[c] + cost_r[c] < best:
+                            t, best = c, load[c] + cost_r[c]
                 if t < 0:
                     break
                 opens = e not in hosted[t]
                 need = max(1, min_rows) if opens else 1
-                room = tau - load[t] - (replica_cost if opens else 0)
+                room = tau - load[t] - (cost_r[t] if opens else 0)
                 delta = min(exc, room, own[e])
                 if delta < need:
                     # shed past the excess rather than leave a remainder below min_rows (which would make the
@@ -187,7 +275,7 @@ def _shed(cnt, group, R, tau, slots, new_replicas, min_rows, block, replica_cost
                     slots[t][slots[t].index(-1)] = e
                     hosted[t].add(e)
                     free[t] -= 1
-                    load[t] += replica_cost
+                    load[t] += cost_r[t]
                 own[e] -= delta
                 moves[(e, t)] = moves.get((e, t), 0) + delta
                 load[r] -= delta
@@ -208,6 +296,7 @@ def _smallest_tau(
     min_rows: int,
     block: int,
     replica_cost: int = 0,
+    cost: Optional[List[List[Optional[int]]]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     cnt = expert_count.tolist()
     L = len(cnt) // R
@@ -215,10 +304,10 @@ def _smallest_tau(
     table = slots.tolist()
     hi = max(group)
     lo = -(-sum(cnt) // R)
-    best = _shed(cnt, group, R, hi, table, new_replicas, min_rows, block, replica_cost)
+    best = _shed(cnt, group, R, hi, table, new_replicas, min_rows, block, replica_cost, cost)
     while lo < hi:
         mid = (lo + hi) // 2
-        res = _shed(cnt, group, R, mid, table, new_replicas, min_rows, block, replica_cost)
+        res = _shed(cnt, group, R, mid, table, new_replicas, min_rows, block, replica_cost, cost)
         if res is None:
             lo = mid + 1
         else:
@@ -234,19 +323,28 @@ def plan_ultraep(
     block: int = 1,
     min_gain: float = 0.0,
     replica_cost: int = 0,
+    cost: Optional[List[List[Optional[int]]]] = None,
 ) -> ReplicaPlan:
-    """UltraEP-style quota plan with ``num_slots`` replica slots per rank. With ``min_gain`` no replica is built
-    unless the plan lowers the busiest rank (counting ``replica_cost`` rows per replica it hosts) by at least
-    ``min_gain`` times the mean load."""
+    """UltraEP-style quota plan with ``num_slots`` replica slots per rank; a new replica of rank ``r``'s expert costs
+    rank ``c`` ``cost[r][c]`` rows (``replica_costs``, built once per EP group; None: ``replica_cost`` everywhere).
+    With ``min_gain`` no replica is built unless the plan lowers the busiest rank (counting each replica it hosts at
+    its cost) by at least ``min_gain`` times the mean load."""
     R, E = counts.shape
+    if cost is not None and len(cost) != R:
+        raise ValueError(f"the replica cost matrix has {len(cost)} rows for {R} ranks")
     expert_count = counts.sum(dim=0).to(torch.int64)
     empty = torch.full((R, num_slots), -1, dtype=torch.int64)
-    alloc, slots = _smallest_tau(expert_count, R, empty, True, min_rows, block, replica_cost)
-    if min_gain > 0 or replica_cost > 0:
+    alloc, slots = _smallest_tau(expert_count, R, empty, True, min_rows, block, replica_cost, cost)
+    costly = replica_cost > 0 if cost is None else max(c for row in cost for c in row if c is not None) > 0
+    if min_gain > 0 or costly:
         L = E // R
         raw = int(expert_count.view(R, L).sum(dim=1).max())
-        cost = alloc.sum(dim=0) + replica_cost * (slots >= 0).sum(dim=1)
-        if raw - int(cost.max()) < max(min_gain * int(expert_count.sum()) / R, 1e-9):
+        loads = alloc.sum(dim=0).tolist()
+        busiest = max(
+            loads[d] + sum(replica_cost if cost is None else cost[e // L][d] for e in row if e >= 0)
+            for d, row in enumerate(slots.tolist())
+        )
+        if raw - busiest < max(min_gain * int(expert_count.sum()) / R, 1e-9):
             return ReplicaPlan(alloc=owner_alloc(expert_count, R), slot_expert=empty)
     return ReplicaPlan(alloc=alloc, slot_expert=slots)
 
@@ -268,15 +366,23 @@ def make_plan(
     slot_expert: Optional[torch.Tensor] = None,
     min_gain: float = 0.0,
     replica_cost: int = 0,
+    inputs: Optional[PlanInputs] = None,
 ) -> ReplicaPlan:
-    """``planner`` in ``moonep`` / ``ultraep`` / ``fixed`` (``fixed`` needs ``slot_expert``; ``min_gain`` and
-    ``replica_cost`` are ultraep's)."""
+    """``planner`` in ``moonep`` / ``ultraep`` / ``fixed`` (``fixed`` needs ``slot_expert``; ``min_gain`` and the
+    costs are ultraep's); ``inputs``: ``prepare``'s for the EP group (None: no node information)."""
+    inputs = inputs if inputs is not None else PlanInputs()
     if planner == "moonep":
         alloc = plan_moonep(counts)
         return ReplicaPlan(alloc=alloc, slot_expert=slots_from_alloc(alloc, num_slots))
     if planner == "ultraep":
         return plan_ultraep(
-            counts, num_slots, min_rows=min_rows, block=block, min_gain=min_gain, replica_cost=replica_cost
+            counts,
+            num_slots,
+            min_rows=min_rows,
+            block=block,
+            min_gain=min_gain,
+            replica_cost=replica_cost,
+            cost=inputs.cost,
         )
     if planner == "fixed":
         if slot_expert is None:
