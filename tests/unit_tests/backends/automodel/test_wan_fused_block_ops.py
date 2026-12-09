@@ -90,13 +90,15 @@ class TestQkNormRopeEligibility:
         """These checks build CPU tensors; count them as GPU inputs, except where a test says otherwise."""
         from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
 
+        self._real_on_gpu = f._on_gpu
         monkeypatch.setattr(f, "_on_gpu", lambda tensor: True)
 
     def test_a_cpu_input_keeps_the_stock_path(self, monkeypatch):
         """The Turbo op takes GPU tensors only, so a CPU call (bf16 included) keeps the stock processor."""
         from primus.backends.automodel.models.wan import fused_qk_norm_rope as f
 
-        monkeypatch.setattr(f, "_on_gpu", lambda tensor: tensor.is_cuda)
+        # The production guard, not a stand-in, so a guard that accepted CPU tensors would fail here.
+        monkeypatch.setattr(f, "_on_gpu", self._real_on_gpu)
         hidden, rope = self._args()
         assert not hidden.is_cuda
         assert not f._eligible(_attn(), hidden, None, rope)
