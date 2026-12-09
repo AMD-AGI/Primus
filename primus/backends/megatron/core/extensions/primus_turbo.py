@@ -135,6 +135,7 @@ from primus.backends.megatron.core.extensions._triton.inplace_add import (
 )
 from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import warning_rank_0
+from primus.core.utils.turbo_capability import turbo_has
 
 _dummy_wgrads = {}
 
@@ -299,25 +300,42 @@ _BF16_WGRAD_ACCUM_BACKENDS = ("TRITON", "HIPBLASLT")
 
 
 def _flydsl_bf16_wgrad_can_accumulate(main_grad: Optional[torch.Tensor]) -> bool:
-    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, into an fp32 buffer of whole
-    256 x 256 output tiles, from the Primus-Turbo build that exports its accumulate gate."""
-    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor) and main_grad.dtype == torch.float32):
+    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, into a buffer of whole
+    256 x 256 output tiles that the Primus-Turbo build's accumulate gate admits: an fp32 one, or another
+    dtype (a bf16 one, added in one rounding) from the build whose gate takes ``out_dtype``."""
+    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor)):
         return False
     if main_grad.dim() < 2 or main_grad.shape[-2] % 256 or main_grad.shape[-1] % 256:
         return False
-    try:
-        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (  # noqa: F401
-            grouped_gemm_bf16_variable_k_accum_supported,
-        )
-    except ImportError:
+    # A build that says it has the gate but does not export it fails here instead of quietly
+    # keeping the separate add.
+    if not turbo_has("grouped_gemm.flydsl.bf16.wgrad_accum", "gfx1250"):
         return False
-    return True
+    from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
+        grouped_gemm_bf16_variable_k_accum_supported as gate,
+    )
+
+    rows, cols = main_grad.shape[-2], main_grad.shape[-1]
+    if main_grad.dtype == torch.float32:
+        return bool(gate(rows, cols))
+    if "out_dtype" not in inspect.signature(gate).parameters:
+        return False
+    return bool(gate(rows, cols, out_dtype=main_grad.dtype))
 
 
 def _grouped_wgrad_accum_fusion(config) -> bool:
     """``turbo_grouped_gemm_wgrad_accum_fusion``, where null follows ``gradient_accumulation_fusion``."""
     try:
         flag = getattr(get_args(), "turbo_grouped_gemm_wgrad_accum_fusion", None)
+    except AssertionError:  # Megatron's args are not initialized (e.g. a unit test)
+        flag = None
+    return bool(getattr(config, "gradient_accumulation_fusion", False) if flag is None else flag)
+
+
+def _low_precision_wgrad_accum_fusion(config) -> bool:
+    """``turbo_gemm_wgrad_accum_fusion``, where null follows ``gradient_accumulation_fusion``."""
+    try:
+        flag = getattr(get_args(), "turbo_gemm_wgrad_accum_fusion", None)
     except AssertionError:  # Megatron's args are not initialized (e.g. a unit test)
         flag = None
     return bool(getattr(config, "gradient_accumulation_fusion", False) if flag is None else flag)
@@ -441,6 +459,9 @@ def _bridge_weight_grad(
         @staticmethod
         def forward(ctx, x, weight, quantized_weight, quantized_weight_trans):
             ctx.save_for_backward(weight)
+            # the transposed copy only feeds the forward GEMM: never a gradient, and autograd would otherwise
+            # allocate and zero a weight-sized one for every backward
+            ctx.set_materialize_grads(False)
             return x, quantized_weight, quantized_weight_trans
 
         @staticmethod
@@ -465,7 +486,9 @@ def _bridge_weight_grad(
                 # the dummy wgrad returned below means they are not recoverable from
                 # param.grad either. The fused path above is immune because its beta=1
                 # epilogue accumulates on every microbatch regardless of the flag.
-                if _is_gfx1250():
+                if grad_quantized_weight is None:
+                    pass
+                elif _is_gfx1250():
                     inplace_add_triton_(weight.main_grad, grad_quantized_weight)
                 else:
                     weight.main_grad.add_(grad_quantized_weight)
@@ -503,8 +526,9 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
 
     Fusion has the wgrad GEMM accumulate straight into ``weight.main_grad`` through a
     beta=1 epilogue, replacing the separate elementwise add the framework would run
-    over the whole gradient buffer. It is driven by ``gradient_accumulation_fusion``, and for the
-    grouped-GEMM experts (``grouped``) by ``turbo_grouped_gemm_wgrad_accum_fusion``.
+    over the whole gradient buffer. It is driven by ``gradient_accumulation_fusion``, for the
+    grouped-GEMM experts (``grouped``) by ``turbo_grouped_gemm_wgrad_accum_fusion``, and for the dense
+    GEMMs that quantize (Turbo FP8 / FP4) by ``turbo_gemm_wgrad_accum_fusion``.
 
     Only the BF16/FP16 GEMMs, the FP8 current-scaling (tensorwise) ones, and
     non-preshuffled MXFP4 GEMMs (FlyDSL ``gemm_fp4_accum_impl``) carry that
@@ -517,15 +541,17 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
     forwarded onto the buffer by :func:`_bridge_weight_grad`, which also stands its own
     accumulation down so the two never both write ``main_grad``.
     """
-    enabled = (
-        _grouped_wgrad_accum_fusion(config)
-        if grouped
-        else getattr(config, "gradient_accumulation_fusion", False)
-    )
+    turbo_fp4_enabled = PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
+    low_precision = turbo_fp4_enabled or PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+    if grouped:
+        enabled = _grouped_wgrad_accum_fusion(config)
+    elif low_precision:
+        enabled = _low_precision_wgrad_accum_fusion(config)
+    else:
+        enabled = getattr(config, "gradient_accumulation_fusion", False)
     if not enabled:
         return None
 
-    turbo_fp4_enabled = PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
     if turbo_fp4_enabled:
         quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
         # FlyDSL MXFP4 already has a beta=1 wgrad epilogue. AITER/preshuffled

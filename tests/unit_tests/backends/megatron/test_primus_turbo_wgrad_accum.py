@@ -3,6 +3,8 @@
 
 """Guards for Primus-Turbo fused weight-gradient accumulation."""
 
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -219,6 +221,44 @@ def test_bf16_grouped_wgrad_can_accumulate(monkeypatch, choice, global_auto_tune
     monkeypatch.setattr(GlobalBackendManager, "get_grouped_gemm_backend", classmethod(lambda cls, p: choice))
     monkeypatch.setattr(GlobalBackendManager, "auto_tune_enabled", classmethod(lambda cls: global_auto_tune))
     assert _bf16_grouped_wgrad_can_accumulate() is can_accumulate
+
+
+@pytest.mark.parametrize(
+    "gfx1250, turbo_has_it, gate_takes_out_dtype, shape, dtype, asked, expected",
+    [
+        (True, True, True, (2, 512, 256), torch.float32, True, True),
+        (True, True, True, (2, 512, 256), torch.bfloat16, True, True),  # the gate takes out_dtype (0.7.1)
+        (True, True, True, (2, 512, 200), torch.bfloat16, False, False),  # not whole 256 x 256 tiles
+        (True, True, False, (2, 512, 256), torch.float32, True, True),
+        (True, True, False, (2, 512, 256), torch.bfloat16, True, False),  # an older gate: fp32 only
+        (True, False, True, (2, 512, 256), torch.float32, True, False),  # a Primus-Turbo without the gate
+        (False, True, True, (2, 512, 256), torch.float32, False, False),  # other architectures do not ask
+    ],
+)
+def test_flydsl_bf16_wgrad_accumulates_only_where_turbo_admits_main_grad(
+    monkeypatch, gfx1250, turbo_has_it, gate_takes_out_dtype, shape, dtype, asked, expected
+):
+    queries = []
+    monkeypatch.setattr(primus_turbo_ext, "_is_gfx1250", lambda: gfx1250)
+    monkeypatch.setattr(
+        primus_turbo_ext, "turbo_has", lambda feature, arch: queries.append((feature, arch)) or turbo_has_it
+    )
+    if gate_takes_out_dtype:
+
+        def gate(out_m, out_n, avg_m=0, out_dtype=torch.float32):
+            return out_m % 256 == 0 and out_n % 256 == 0
+
+    else:
+
+        def gate(out_m, out_n, avg_m=0):
+            return out_m % 256 == 0 and out_n % 256 == 0
+
+    module = types.ModuleType("primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250")
+    module.grouped_gemm_bf16_variable_k_accum_supported = gate
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    main_grad = torch.zeros(shape, dtype=dtype)
+    assert primus_turbo_ext._flydsl_bf16_wgrad_can_accumulate(main_grad) is expected
+    assert queries == ([("grouped_gemm.flydsl.bf16.wgrad_accum", "gfx1250")] if asked else [])
 
 
 @pytest.mark.parametrize("can_accumulate", [True, False])

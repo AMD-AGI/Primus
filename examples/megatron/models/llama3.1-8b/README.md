@@ -9,8 +9,8 @@ FlyDSL kernels and RMSNorm on Primus-Turbo. The config is
 the current container.
 
 The default image is `amdprimus/amdprimus:tas-20261109` (see the DeepSeek-V3 example's README). Its
-Primus-Turbo has the gfx1250 FlyDSL attention for head dim 128 (`primus_turbo/flydsl/attention/gfx1250/`,
-Primus-Turbo PR #574, on `main` since PR #580). The default before it, `amdprimus/amdprimus:tas-20261019`,
+Primus-Turbo has the gfx1250 FlyDSL attention for head dim 128
+(Primus-Turbo PR #574, on `main` since PR #580). The default before it, `amdprimus/amdprimus:tas-20261019`,
 has only the MLA one, so with that image this example needs a Primus-Turbo checkout that has it, passed as
 `TURBO_DIR` (see Another Primus-Turbo checkout below); the Reference tables were measured that way, with
 Primus-Turbo `dev/mi455x_v2` 85e85e70. With the backend left at `flydsl`, the launcher stops before training
@@ -77,6 +77,8 @@ NaN at random. The launcher sets
 container's Triton return `False`, which invalidates Inductor's cache of kernels compiled without the
 variable. The patch needs root and stays in a long-lived container; set
 `PATCH_TRITON_EXPERT_SCHEDULING=0` to skip it.
+The patch is `runner/helpers/patches/13_triton_gfx1250_expert_scheduling.sh`; run as a `primus-cli --patch`
+script it also reads `PRIMUS_PATCH_TRITON_EXPERT_SCHEDULING`, which `primus-cli container` forwards.
 
 **hipBLASLt tuning.** The launcher sets `HIPBLASLT_TUNING_OVERRIDE_FILE` to
 `hipblaslt_tuning/llama3.1_8b-gfx1250-hipblaslt_e1e7fdcab9-rocm_10.2.0a20261011.txt` (empty: hipBLASLt's own
@@ -156,7 +158,7 @@ Attention alone at this shape (b 4, seq 8192, 32/8 heads, causal; mean of 100 ca
   `flydsl`, any other call raises `ValueError`. The fused backward measured here needs causal attention,
   query lengths that are multiples of 64 and KV lengths that are multiples of 128; other calls use the
   deterministic two-kernel backward. With a
-  Primus-Turbo that lacks `primus_turbo/flydsl/attention/gfx1250/` (e.g. that of tas-20261019), every call
+  Primus-Turbo that lacks those kernels (e.g. that of tas-20261019), every call
   raises that `ValueError`. Primus-Turbo's Triton attention (`PRIMUS_TURBO_ATTN_BACKEND=triton`) needs
   Triton's expert scheduling off (see Triton expert scheduling above): with it on, the Triton attention
   forward made illegal memory accesses or gave NaN at this shape. `USE_TURBO_ATTENTION=False` runs TE's
