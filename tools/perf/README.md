@@ -347,9 +347,9 @@ MI355X only). Every config trains on synthetic data, so nothing needs staging:
 
 | Config | Model and data | Batch per GPU (global) | Steps |
 |---|---|---|---|
-| `flux_1_schnell-sq256-{bf16,fp8}-synthetic.yaml` | FLUX.1-schnell, 256x256 images; BF16 with Primus-Turbo's fused FLUX ops, or FP8 linears | 32 (256) | 25 |
-| `wan2_1_t2v_14b-480p29f{,-fp8}.yaml` | Wan 2.1 T2V 14B, 480x832 clips of 29 frames; BF16, or FP8 linears | 2 (16) | 40 |
-| `wan2_2_t2v_a14b-480p29f{,-fp8}.yaml` | Wan 2.2 T2V A14B (one expert), the same clips | 2 (16) | 40 |
+| `flux_1_schnell_sq256_synthetic-{BF16,FP8}-pretrain.yaml` | FLUX.1-schnell, 256x256 images; BF16 with Primus-Turbo's fused FLUX ops, or FP8 linears | 32 (256) | 25 |
+| `wan2_1_t2v_14b_480p29f-{BF16,FP8}-pretrain.yaml` | Wan 2.1 T2V 14B, 480x832 clips of 29 frames; BF16, or FP8 linears | 2 (16) | 40 |
+| `wan2_2_t2v_a14b_480p29f-{BF16,FP8}-pretrain.yaml` | Wan 2.2 T2V A14B (one expert), the same clips | 2 (16) | 40 |
 
 ```bash
 GPU=MI355X BACKEND=automodel DOCKER_IMAGE=rocm/primus:v26.10 \

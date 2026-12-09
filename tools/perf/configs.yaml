@@ -335,12 +335,12 @@ MI355X:
   # AutoModel's diffusion recipe on synthetic data: FLUX.1-schnell at 256x256,
   # and Wan 2.1 / 2.2 T2V on 480x832 clips of 29 frames, each BF16 and FP8.
   automodel:
-    - examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-bf16-synthetic.yaml
-    - examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-fp8-synthetic.yaml
-    - examples/automodel/configs/MI355X/diffusion/wan2_1_t2v_14b-480p29f.yaml
-    - examples/automodel/configs/MI355X/diffusion/wan2_1_t2v_14b-480p29f-fp8.yaml
-    - examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b-480p29f.yaml
-    - examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b-480p29f-fp8.yaml
+    - examples/automodel/configs/MI355X/diffusion/flux_1_schnell_sq256_synthetic-BF16-pretrain.yaml
+    - examples/automodel/configs/MI355X/diffusion/flux_1_schnell_sq256_synthetic-FP8-pretrain.yaml
+    - examples/automodel/configs/MI355X/diffusion/wan2_1_t2v_14b_480p29f-BF16-pretrain.yaml
+    - examples/automodel/configs/MI355X/diffusion/wan2_1_t2v_14b_480p29f-FP8-pretrain.yaml
+    - examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b_480p29f-BF16-pretrain.yaml
+    - examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b_480p29f-FP8-pretrain.yaml
 
   # MI355X (gfx950) has native FP8, so the FP8 variants are named `fp8` here
   # where MI300X / MI325X (gfx942) use `nanoo_fp8`.
