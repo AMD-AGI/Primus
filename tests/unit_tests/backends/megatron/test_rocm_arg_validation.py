@@ -426,3 +426,38 @@ def test_moe_replica_accepts_supported(overrides):
 def test_moe_replica_rejects_unsupported(overrides, match):
     with pytest.raises(ValueError, match=match):
         validate_moe_replica(_replica_args(**overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"moe_replica_scope": "node"},
+        {"moe_replica_cross_node_cost": 4096},
+        {"moe_replica_scope": "node", "moe_replica_cross_node_cost": 0},
+        # equal to moe_replica_cost: the node-unaware plan
+        {"moe_replica_planner": "moonep", "moe_replica_slots": 32, "moe_replica_cross_node_cost": 0},
+    ],
+)
+def test_moe_replica_accepts_node_arguments(overrides):
+    validate_moe_replica(_replica_args(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"moe_replica_scope": "rack"}, "moe_replica_scope must be ep or node"),
+        ({"moe_replica_cross_node_cost": -1}, "moe_replica_cross_node_cost must be >= 0 or null"),
+        ({"moe_replica_cost": -1}, "moe_replica_cost must be >= 0"),
+        (
+            {"moe_replica_planner": "moonep", "moe_replica_slots": 32, "moe_replica_scope": "node"},
+            "moonep places replicas without costs or a scope",
+        ),
+        (
+            {"moe_replica_planner": "moonep", "moe_replica_slots": 32, "moe_replica_cross_node_cost": 100},
+            "moonep places replicas without costs or a scope",
+        ),
+    ],
+)
+def test_moe_replica_rejects_node_arguments(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        validate_moe_replica(_replica_args(**overrides))
