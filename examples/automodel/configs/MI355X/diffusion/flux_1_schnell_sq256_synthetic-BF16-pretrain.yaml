@@ -121,12 +121,7 @@ modules:
         fast_grad_clip: true
       primus_perf:
         flux_single_block_fresh_outputs: true
-        # linear_gelu, adaln_modulate and gated_residual_adaln are off on the ROCm 26.11 pre-RC
-        # image: with its Primus-Turbo (0.7.1.dev60) and AITER (0.1.31.post1) each call spends
-        # ~9-20 ms of host time before launching a tiny kernel, which leaves the GPUs idle and
-        # delays the FSDP collectives (2.8 s/step vs 0.72 s/step with the three off, 8x MI355X).
-        # Turn them back on once Primus-Turbo's launch overhead is fixed.
-        flux_fused_gelu: false
+        flux_fused_gelu: true
         flux_fused_qk_norm_rope: true
-        flux_fused_adaln: false
-        flux_fused_adaln_dual: false
+        flux_fused_adaln: true
+        flux_fused_adaln_dual: true
