@@ -30,6 +30,10 @@ import os
 
 import torch
 
+from primus.backends.megatron.core.transformer.mistral_large4.hip_errors import (
+    KernelError,
+    refused,
+)
 from primus.backends.megatron.core.transformer.mistral_large4.hip_runtime import (
     RuntimeChoiceError,
     torch_hip_runtime,
@@ -49,13 +53,6 @@ ALIGN = 16  # the score kernel reads q, k and w with 16-byte loads (buffer_load_
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SCORE_OBJECT, _SCORE_KERNEL = "k1v0.co", b"k1v0_score"
 _SELECT_OBJECT, _SELECT_KERNEL = "k1c2_select.co", b"k1c2_select"
-
-
-class KernelError(RuntimeError):
-    """The kernels' own failure: no unambiguous runtime, the runtime refused a code object or a launch, or there is no
-    workspace to launch on. The caller turns the kernels off for the device; any other error is not the kernels' and
-    propagates. A refusal by the runtime is cleared from its per-thread last error first, so torch's next launch check
-    does not report it against an unrelated operation."""
 
 
 _HELD = {}  # device index -> the workspace, fp32 [1, S, S]: the only lasting reference to it
@@ -110,28 +107,12 @@ def _load(hip, name, kernel):
     return image_buf, module, function
 
 
-# HIP's error codes (hip_runtime_api.h) for a fault that leaves the context unusable, not a refusal of this call:
-# hipErrorECCNotCorrectable 214, hipErrorIllegalAddress 700, hipErrorLaunchTimeOut 702, hipErrorContextIsDestroyed 709,
-# hipErrorAssert 710, hipErrorLaunchFailure 719, hipErrorUnknown 999. Other codes refuse the call (701
-# hipErrorLaunchOutOfResources, 704/705 peer access, 708, 712/713 host memory registration, ...).
-STICKY = frozenset([214, 700, 702, 709, 710, 719, 999])
-OUT_OF_MEMORY = 2  # hipErrorOutOfMemory
-
-
 def _refused(hip, rc, what):
-    """Raise KernelError for a call the runtime refused, after clearing the runtime's per-thread last error. A sticky
-    fault (``STICKY``: the context is unusable, often from an earlier kernel) is raised as RuntimeError and not
-    cleared: it is not the kernels' to hide. Out of memory (``OUT_OF_MEMORY``) is cleared and raised as
+    """Raise for the runtime's refusal ``rc`` of ``what`` (``hip_errors.refused``, the rule both kernel packages
+    share): ``KernelError`` after clearing the runtime's per-thread last error; a sticky fault (``hip_errors.STICKY``)
+    as RuntimeError, not cleared; out of memory (``hip_errors.OUT_OF_MEMORY``) cleared and raised as
     ``torch.cuda.OutOfMemoryError``, never a fallback: the naive path needs more memory."""
-    if rc == OUT_OF_MEMORY:
-        hip.hipGetLastError()
-        raise torch.cuda.OutOfMemoryError("dsa_indexer_kernel: %s: out of memory (HIP error %d)" % (what, rc))
-    if rc in STICKY:
-        raise RuntimeError(
-            "dsa_indexer_kernel: %s: a device fault (HIP error %d): the context is unusable" % (what, rc)
-        )
-    hip.hipGetLastError()
-    raise KernelError("dsa_indexer_kernel: " + what)
+    refused(hip, rc, "dsa_indexer_kernel", what)
 
 
 def _modules(index, dev):

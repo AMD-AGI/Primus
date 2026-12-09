@@ -29,12 +29,16 @@ The rope table (YaRN + LeRoPE) is shared by every layer and owned by the decoder
 angles from the positions and the LeRoPE inverse frequencies itself. With ``dsa_indexer_kernel`` the
 indexer's scores and top-k run as two kernels on MI355X (``dsa_indexer_kernel``) inside their limits
 (bf16, micro-batch 1, 2 or 4, a sequence past ``index_topk`` up to 8192, a multiple of 256); Megatron's
-``fused_qk_topk_naive`` runs otherwise.
+``fused_qk_topk_naive`` runs otherwise. With ``dsa_sparse_attention_kernel`` the top-k sparse
+attention, forward and backward, runs as MI355X kernels from the top-k's indices
+(``dsa_sparse_attention_kernel``) inside their limits (8, 16 or 32 heads per rank, bf16, micro-batch
+1, 2 or 4, no attention dropout, the same lengths); the eager mask path runs otherwise.
 """
 
 from __future__ import annotations
 
 import functools
+import weakref
 from typing import Callable, Optional, Union
 
 import torch
@@ -57,6 +61,11 @@ from torch import nn
 from primus.backends.megatron.core.transformer.mistral_large4.dsa_indexer_kernel import (
     dsa_indexer_topk,
 )
+from primus.backends.megatron.core.transformer.mistral_large4.dsa_sparse_attention_kernel import (
+    dsa_sparse_attention,
+    index_form,
+    index_form_wanted,
+)
 from primus.backends.megatron.core.transformer.mistral_large4.lerope_kernel import (
     fused_lerope_available,
     lerope_rotary,
@@ -69,6 +78,66 @@ __all__ = ["EagerCoreAttention", "MistralLarge4Attention", "MistralLarge4Indexer
 
 def _causal_mask(sq: int, sk: int, device) -> torch.Tensor:
     return torch.full((sq, sk), float("-inf"), device=device, dtype=torch.float32).triu_(1)
+
+
+def _causal_keep(s: int, device) -> torch.Tensor:
+    """``[s, s]`` bool: each query's causal past (the keep masks' causal part)."""
+    return torch.ones(s, s, dtype=torch.bool, device=device).tril_()
+
+
+def _same_tensor(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether ``b`` is ``a``, or the same unchanged data under another tensor object (as a checkpoint's saved input
+    comes back in its recompute)."""
+    return a is b or (
+        a.data_ptr() == b.data_ptr()
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.dtype == b.dtype
+        and a.device == b.device
+        and a._version == b._version
+    )
+
+
+class _EagerKeep:
+    """A forward context's store (``ctx['keep_eager']``, ``_eager_store``) of the masks the eager path builds:
+
+    * ``causal(s, device)``: the ``[s, s]`` bool causal mask, built once (``ctx['causal_keep']`` is the same tensor);
+    * ``mask(idx)``: the ``[b, s, s]`` bool keep mask of the index form ``idx`` when the kernels decline a call that
+      has it (``_sparse_core``), built once and reused by every layer and recompute that hands the same index form.
+      One such mask is held, the stage's current one, and ``clear()`` drops it when the stage's next mask is built
+      (``_build_keep``): one live mask per stage, as on the eager path.
+
+    A checkpointed core attention holds the store weakly, so its recompute does not keep the forward's context (its
+    top-k, its masks) alive; a recompute that finds it gone builds the mask for that call only."""
+
+    __slots__ = ("idx", "keep", "_causal", "__weakref__")
+
+    def __init__(self):
+        self.idx = self.keep = self._causal = None
+
+    def causal(self, s: int, device) -> torch.Tensor:
+        if self._causal is None or self._causal.size(0) != s:
+            self._causal = _causal_keep(s, device)
+        return self._causal.to(device)
+
+    def clear(self):
+        self.idx = self.keep = None
+
+    def mask(self, idx: torch.Tensor) -> torch.Tensor:
+        if self.idx is not None and _same_tensor(self.idx, idx):
+            return self.keep
+        self.clear()  # the previous mask is freed before the new one is built
+        s = idx.size(1)
+        self.keep = topk_keep_mask(idx, s, self.causal(s, idx.device))
+        self.idx = idx
+        return self.keep
+
+
+def _eager_store(ctx) -> _EagerKeep:
+    """The forward context's ``_EagerKeep``, created by the first layer that needs it."""
+    if "keep_eager" not in ctx:
+        ctx["keep_eager"] = _EagerKeep()
+    return ctx["keep_eager"]
 
 
 def topk_keep_mask(topk: torch.Tensor, sk: int, causal_keep: torch.Tensor) -> torch.Tensor:
@@ -397,13 +466,30 @@ class MistralLarge4Attention(MLASelfAttention):
         return ctx[key]
 
     def _build_keep(self, ctx, topk, source_idx):
-        """The ``[b, s, s]`` bool keep mask of ``topk``, stored as the stage's one live mask."""
+        """The ``[b, s, s]`` bool keep mask of ``topk``, stored as the stage's one live mask; with
+        ``dsa_sparse_attention_kernel`` and the kernels able to run, the top-k's index form instead (int32
+        ``[b, s, 2048]``, ``dsa_sparse_attention_kernel.index_form``), which ``_sparse_core`` hands to them.
+        """
         s = topk.size(1)
-        causal_keep = self._cached(
-            ctx, "causal_keep", lambda: torch.ones(s, s, dtype=torch.bool, device=topk.device).tril_()
-        ).to(topk.device)
+        if getattr(self.config, "dsa_sparse_attention_kernel", False) and index_form_wanted(
+            topk,
+            s,
+            self.num_attention_heads_per_partition,
+            self.softmax_scale,
+            float(self.config.attention_dropout) if self.training else 0.0,
+            bool(getattr(self.config, "bf16", False)),
+        ):
+            keep = index_form(topk, s)
+            ctx["keep"].clear()
+            _eager_store(ctx).clear()  # a mask rebuilt from the previous index form (_sparse_core)
+            ctx["keep"][source_idx] = keep
+            return keep
+        causal_keep = self._cached(ctx, "causal_keep", lambda: _eager_store(ctx).causal(s, topk.device)).to(
+            topk.device
+        )
         keep = topk_keep_mask(topk, s, causal_keep)
         ctx["keep"].clear()  # one [b, s, s] mask alive per stage, not one per full layer
+        _eager_store(ctx).clear()
         ctx["keep"][source_idx] = keep
         return keep
 
@@ -423,7 +509,8 @@ class MistralLarge4Attention(MLASelfAttention):
             )
 
     def _keep(self, hidden_states, ctx):
-        """``[b, s, s]`` keep mask of this layer's top-k: a full-indexer layer runs its indexer;
+        """``[b, s, s]`` keep mask of this layer's top-k (or its int32 index form when the sparse
+        attention kernels will take the call, ``_build_keep``): a full-indexer layer runs its indexer;
         a ``shared`` layer reuses the mask its source layer built (same top-k, built once)."""
         if self.has_indexer:
             x = self._sp_gather(hidden_states)
@@ -491,12 +578,18 @@ class MistralLarge4Attention(MLASelfAttention):
             if packed_seq_params is not None:
                 raise NotImplementedError("Mistral Large 4 sparse attention with packed sequences")
             keep = self._keep(hidden_states, ctx)
+            eager = _eager_store(ctx) if keep.dtype != torch.bool else None  # the mask if the kernels decline
             if self.checkpoint_core_attention and self.training:
                 # selective recompute of core attention (recompute_modules core_attn), as the dense path
                 # softmax_scale is bound, not passed: Megatron's CheckpointFunction saves its
-                # positional args with save_for_backward, which takes tensors only
+                # positional args with save_for_backward, which takes tensors only. The eager store is
+                # bound weakly: the recompute does not keep this forward's context alive (_EagerKeep)
                 core = tensor_parallel.checkpoint(
-                    functools.partial(self._sparse_core, softmax_scale=self.softmax_scale),
+                    functools.partial(
+                        self._sparse_core,
+                        softmax_scale=self.softmax_scale,
+                        eager=None if eager is None else weakref.ref(eager),
+                    ),
                     False,
                     query,
                     key,
@@ -504,7 +597,9 @@ class MistralLarge4Attention(MLASelfAttention):
                     keep,
                 )
             else:
-                core = self._sparse_core(query, key, value, keep, softmax_scale=self.softmax_scale)
+                core = self._sparse_core(
+                    query, key, value, keep, softmax_scale=self.softmax_scale, eager=eager
+                )
         elif self.checkpoint_core_attention and self.training:
             core = self._checkpointed_attention_forward(
                 query, key, value, attention_mask, packed_seq_params=packed_seq_params
@@ -526,11 +621,20 @@ class MistralLarge4Attention(MLASelfAttention):
             self.qkv_up_checkpoint = None
         return self.linear_proj(core)
 
-    def _sparse_core(self, query, key, value, keep, softmax_scale):
+    def _sparse_core(self, query, key, value, keep, softmax_scale, eager=None):
         """``sparse_topk_attention`` with the attention dropout of the dense path
         (``config.attention_dropout`` while training), its random state from the tensor-parallel
-        RNG tracker as TE's core attention takes it (recomputed identically under checkpointing)."""
+        RNG tracker as TE's core attention takes it (recomputed identically under checkpointing).
+        ``keep`` in the index form (``_build_keep``): the MI355X kernels, or the eager path on the mask
+        rebuilt from it when they cannot take the call, once per index form through ``eager`` (the forward
+        context's ``_EagerKeep``, or a weak reference to it); without one, for this call only."""
         p = float(self.config.attention_dropout) if self.training else 0.0
+        if keep.dtype != torch.bool:
+            core = dsa_sparse_attention(query, key, value, keep, softmax_scale, p)
+            if core is not None:
+                return core
+            store = eager() if isinstance(eager, weakref.ref) else eager
+            keep = (store if store is not None else _EagerKeep()).mask(keep)
         if p == 0.0:
             return sparse_topk_attention(query, key, value, keep, softmax_scale)
         with tensor_parallel.get_cuda_rng_tracker().fork():
