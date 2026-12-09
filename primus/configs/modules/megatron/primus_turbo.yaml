@@ -56,6 +56,11 @@ use_turbo_fused_qk_rmsnorm_rope: false
 # (on gfx1250, fp8_recipe: mxfp8 quantizes only in these linears and in the use_turbo_grouped_gemm experts:
 # TransformerEngine's MXFP8 recipe does not run there)
 use_turbo_gemm: false
+# The dense linears' FP8 / FP4 wgrads (the use_turbo_gemm GEMMs that quantize) accumulate straight into the weights'
+# main_grad instead of a separate add. null follows gradient_accumulation_fusion; true / false set it for these GEMMs
+# alone, e.g. true with gradient_accumulation_fusion: false keeps the BF16 linears (an LM head on hipBLASLt) on their
+# separate add.
+turbo_gemm_wgrad_accum_fusion: null
 # Fuse the dense SwiGLU MLP chain (fc1 + GLU + fc2) into Primus-Turbo's
 # FlyDSL MXFP4 dense MLP op. Analog of turbo_fused_grouped_gemm for G=1.
 # Default off; Llama-3.1-8B opts in from the experiment YAML.
@@ -70,7 +75,9 @@ turbo_fused_grouped_gemm: false
 # The Turbo grouped-GEMM expert wgrads accumulate straight into the weights' main_grad instead of a
 # separate DDP add (Turbo's fuse_bgrad_accum_pattern). null follows gradient_accumulation_fusion;
 # true / false set it for the grouped experts alone, e.g. true with gradient_accumulation_fusion: false
-# keeps the dense wgrads on their separate add.
+# keeps the dense wgrads on their separate add. With turbo_grouped_gemm_backend pinned to FlyDSL on
+# gfx1250, it applies where Primus-Turbo's accumulate gate admits the main_grad (fp32, or bf16 from a
+# Primus-Turbo whose gate takes out_dtype, AMD-AGI/Primus-Turbo#735); other main_grads keep the separate add.
 turbo_grouped_gemm_wgrad_accum_fusion: null
 # Hand the fused grouped MLP its input and output gradient already in FP8 (tensorwise current
 # scaling only): the DeepEP dispatcher quantizes the dispatched tokens before permute, and the

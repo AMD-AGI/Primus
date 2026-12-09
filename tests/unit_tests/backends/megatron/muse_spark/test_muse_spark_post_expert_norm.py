@@ -15,6 +15,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -539,6 +540,51 @@ def test_the_kernel_skips_dw_for_a_constant_weight(monkeypatch):
     assert launches == [False, True]
     assert returned[0] is None and returned[1] is not None
     assert torch.equal(ya.grad, yb.grad) and w_grad.grad is not None
+
+
+class _DeferredGatherGrad(torch.Tensor):
+    """Stands in for Primus-Turbo's deferred un-permute gradient: ``_gather_state`` names the un-permuted gradient
+    (``source``) and the permute's ``dest2src`` map; the kernel reads only those."""
+
+
+def _deferred(like, source, d2s):
+    plan = types.SimpleNamespace(d2s=d2s, validate=lambda: None)
+    state = types.SimpleNamespace(source=source, plan=plan, materialized=None, validate_source=lambda: None)
+    out = like.as_subclass(_DeferredGatherGrad)
+    out._gather_state = state
+    return out
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("with_probs", [False, True])
+def test_backward_reads_the_deferred_unpermute_gradient_through_dest2src(with_probs):
+    """moe_backward_permute_quant_fusion hands the experts' output gradient over as rows of the un-permuted gradient;
+    the backward kernel gathers them through dest2src (out of range: a zero row) and gives the same dy / dw / dp as
+    the materialized permuted gradient, bitwise."""
+    m = _load()
+    if not m.fused_rms_norm_available(torch.empty(1, 1024, device="cuda", dtype=torch.bfloat16)):
+        pytest.skip("no fused kernel here")
+    torch.manual_seed(0)
+    tokens, rows, h = 96, 96 * 4, 1024
+    y = torch.randn(rows, h, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = (torch.randn(h, device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(True)
+    p = torch.rand(rows, device="cuda", requires_grad=True) if with_probs else None
+    d2s = torch.randint(0, tokens, (rows,), device="cuda", dtype=torch.int32)
+    d2s[::13] = -1
+    d2s[5] = tokens + 3
+    source = torch.randn(tokens, h, device="cuda", dtype=torch.bfloat16)
+    ok = (d2s >= 0) & (d2s < tokens)
+    dense = torch.where(
+        ok[:, None],
+        source[d2s.clamp(0, tokens - 1).long()],
+        torch.zeros((), dtype=source.dtype, device="cuda"),
+    )
+    inputs = (y, w) + ((p,) if with_probs else ())
+    out = m.post_expert_norm_probs(y, w, p, 1e-6)
+    want = torch.autograd.grad(out, inputs, dense, retain_graph=True)
+    got = torch.autograd.grad(out, inputs, _deferred(dense, source, d2s))
+    for a, b, name in zip(got, want, ("dy", "dw", "dp")):
+        assert torch.equal(a, b), f"{name} differs"
 
 
 def test_reference_takes_probs_as_t_or_t_by_1():
