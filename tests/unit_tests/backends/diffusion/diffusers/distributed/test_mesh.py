@@ -85,3 +85,64 @@ def test_single_rank_group_builds_no_mesh(monkeypatch):
 def test_single_rank_without_a_process_group_builds_no_mesh():
     pytest.importorskip("torch")
     assert build_mesh(ParallelDims()).mesh is None
+
+
+# ---- rank membership of the axes, on a fake process group (one process, no communication) ----
+
+
+@pytest.fixture
+def fake_world():
+    """``init(rank, world)`` starts a fake process group for one rank; torn down after the test."""
+    dist = pytest.importorskip("torch.distributed")
+    fake_pg = pytest.importorskip("torch.testing._internal.distributed.fake_pg")
+
+    def init(rank, world):
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        dist.init_process_group(backend="fake", rank=rank, world_size=world, store=fake_pg.FakeStore())
+
+    yield init
+    if dist.is_initialized():
+        dist.destroy_process_group()
+
+
+def _expected_groups(rep, shard, ring, uly, rank):
+    """Ranks of each group containing ``rank``, from ``rank = ((rep * shard + s) * ring + r) * uly + u``."""
+    u = rank % uly
+    r = rank // uly % ring
+    base_cp = rank - r * uly - u  # first rank of this (replicate, shard) cell
+    cp = list(range(base_cp, base_cp + ring * uly))
+    first = rank // (shard * ring * uly) * shard * ring * uly  # first rank of this replicate
+    dp_shard_cp = list(range(first, first + shard * ring * uly))
+    return {
+        "ulysses": list(range(rank - u, rank - u + uly)),
+        "ring": [base_cp + rr * uly + u for rr in range(ring)],
+        "cp": cp,
+        "dp_shard_cp": dp_shard_cp,
+    }
+
+
+# (dp_replicate, dp_shard, ring, ulysses): Ulysses only, ring only, both, and data parallelism outside each
+LAYOUTS = [(1, 2, 1, 2), (1, 2, 2, 1), (1, 1, 2, 2), (1, 2, 2, 2), (2, 1, 2, 2), (2, 2, 2, 1)]
+
+
+@pytest.mark.parametrize("rep,shard,ring,uly", LAYOUTS)
+def test_ring_ulysses_cp_and_dp_shard_cp_groups_have_the_documented_ranks(fake_world, rep, shard, ring, uly):
+    """``ulysses`` is the innermost axis (consecutive ranks), ``ring`` strides over it, ``cp`` is ring x ulysses of one
+    (replicate, shard) cell and ``dp_shard_cp`` spans the shard axis too; the replicate axis stays outside all of them.
+    """
+    import torch.distributed as dist
+
+    world = rep * shard * ring * uly
+    dims = ParallelDims(rep, shard, ring * uly, cp_ring=ring)
+    for rank in range(world):
+        fake_world(rank, world)
+        pm = build_mesh(dims, "cpu")
+        want = _expected_groups(rep, shard, ring, uly, rank)
+        for name, ranks in want.items():
+            assert dist.get_process_group_ranks(pm.mesh[name].get_group()) == ranks, (rank, name)
+        if dims.cp > 1:
+            assert dist.get_process_group_ranks(pm.cp_group) == want["cp"]
+        assert dist.get_process_group_ranks(pm.dp_group) == [
+            r for r in range(world) if r % dims.cp == rank % dims.cp
+        ]
