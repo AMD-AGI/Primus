@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Worker of ``test_cp_noise.py``: the Wan 2.2 A14B low-noise expert through ``DiffusersTrainer`` on 4 gloo CPU ranks with
-``parallelism.sp_size: 2`` (dp_shard 2 x cp 2, FSDP2), 3 real steps. Each rank hashes what its model saw per step: the timestep
+``parallelism.sp_size: 2`` (dp_shard 2 x cp 2, FSDP2), 3 real steps; with ``tp=2`` it is 8 ranks (dp_shard 2 x cp 2 x tp 2, zero3). Each rank hashes what its model saw per step: the timestep
 and the noised latents (the noise enters ``noisy_latents``); the parent checks CP ranks agree and DP ranks differ."""
 
 import hashlib
@@ -22,7 +22,7 @@ def _h(*tensors):
     return h.hexdigest()[:16]
 
 
-def run(rank, world, port, root, out_file):
+def run(rank, world, port, root, out_file, tp=1):
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
@@ -61,10 +61,17 @@ def run(rank, world, port, root, out_file):
             "optimizer": {"lr": 1e-3},
             "primus_diffusion_objective": {"timestep_scheme": "shifted", "shift": 3.0},
             "primus_diffusion_data": {"prefetch": 0, "shuffle": False},
-            "parallelism": {"sp_size": 2},
-            "primus_diffusion_attention": {"backend": "sdpa"},
+            "parallelism": {"sp_size": 2, **({"tp_size": tp} if tp > 1 else {})},
+            **({"primus_diffusion_parallel": {"sharding": "zero3"}} if tp > 1 else {}),
+            "primus_diffusion_attention": (
+                {"backend": "flash", "deterministic": True} if tp > 1 else {"backend": "sdpa"}
+            ),
         }
     )
+    # Turbo cannot import on CPU; the refusal only needs the options, so stub the hook (CPU attention stays sdpa)
+    from primus.backends.diffusion.diffusers.attention import turbo as _turbo
+
+    _turbo.AttentionBuildHook.apply = lambda self, model, config: model
     t = DiffusersTrainer.__new__(DiffusersTrainer)
     t.backend_args, t.loop, t.engine = builder.finalize(), None, None
     try:
@@ -87,6 +94,7 @@ def run(rank, world, port, root, out_file):
         mine = {
             "dp_rank": t.pmesh.dp_rank,
             "cp": t.pmesh.dims.cp,
+            "tp": t.pmesh.dims.tp,
             "seed": t.loop._seed,
             "hashes": seen,
             "loss": [m["loss"] for m in t.loop.history],
