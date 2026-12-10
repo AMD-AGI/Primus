@@ -133,8 +133,8 @@ except (ImportError, ModuleNotFoundError):
 from primus.backends.megatron.core.extensions._triton.inplace_add import (
     inplace_add_triton_,
 )
+from primus.backends.megatron.core.transformer.moe.replica.routing import ReplicaRouter
 from primus.backends.megatron.core.transformer.moe.replica.scheduler import (
-    ReplicaConfig,
     ReplicaScheduler,
     ReplicaSlots,
 )
@@ -3026,14 +3026,12 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         # dynamic expert replication: the DeepEP dispatcher sees R * (L + B) physical experts, so the
         # experts get tokens_per_expert (m_splits) with L + B groups per rank, the own experts and then
         # the replica slots (ReplicaSlots.weight_segments)
-        self.replica = None
-        replica_cfg = ReplicaConfig.from_args(args)
-        if replica_cfg is not None:
+        if args.moe_replica_planner:
             _require_turbo_grouped_gemm_segments()
-            assert self.tp_size == 1, "moe replica needs expert tensor parallel size 1"
-            self.replica = ReplicaScheduler(replica_cfg, self.ep_group, config.num_moe_experts)
+        self.router = ReplicaRouter.from_args(args, config.num_moe_experts, self.ep_group, self.tp_size)
+        self.replica = self.router.scheduler if self.router is not None else None
         self.deepep_dispatcher = primus_turbo_torch.modules.DeepEPTokenDispatcher(
-            num_experts=self.replica.num_physical if self.replica is not None else config.num_moe_experts,
+            num_experts=self.router.num_physical if self.router is not None else config.num_moe_experts,
             router_topk=config.moe_router_topk,
             ep_group=self.ep_group,
             tp_group=self.tp_group,
@@ -3120,11 +3118,10 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
                 )
                 % self.config.num_moe_experts
             )
-        if self.replica is not None:
-            routing_map, probs, token_indices = self.replica.to_physical_routes(
-                routing_map, probs, token_indices, self.config.moe_router_topk
+        if self.router is not None:
+            hidden_states, routing_map, probs, token_indices = self.router.routes(
+                hidden_states, routing_map, probs, token_indices, self.config.moe_router_topk
             )
-            hidden_states = self.replica.end_step_after_backward(hidden_states)
 
         hidden_states, probs = self.deepep_dispatcher._pre_dispatch(
             hidden_states, probs, routing_map, token_indices
