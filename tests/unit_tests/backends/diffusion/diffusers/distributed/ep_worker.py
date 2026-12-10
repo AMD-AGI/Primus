@@ -928,12 +928,14 @@ def _mesh(rank, world, result_dir):
     assert dist.get_process_group_ranks(pm.ep_shard_mesh.get_group()) == [rank % 2, rank % 2 + 2]
     assert pm.ep_mesh["ep"]._get_root_mesh() is pm.ep_mesh["ep_shard"]._get_root_mesh()
     assert pm.dp_size == 4 and pm.dims.ep == 2
-    # the expert mesh re-uses the data-parallel ranks: with cp > 1 the world is not the dp group, refused
+    # the expert mesh is carved from the dp x cp ranks, so cp > 1 builds (test_ep_cp.py checks the layout); an ep that does not divide dp x cp is refused
+    folded = build_mesh(resolve_dims(4, cp=2, ep=4), _DEVICE)
+    assert folded.ep_mesh.shape == (1, 4) and folded.dp_size == 2
     try:
-        build_mesh(resolve_dims(4, cp=2, ep=2), _DEVICE)
-        raise AssertionError("an expert mesh with cp > 1 must be refused")
+        build_mesh(resolve_dims(4, cp=2, ep=3), _DEVICE)
+        raise AssertionError("an ep that does not divide dp x cp must be refused")
     except ValueError as exc:
-        assert "cp = 1" in str(exc), exc
+        assert "must divide" in str(exc), exc
 
 
 # ------------------------------------------------------------------------------------------------ checkpoint
