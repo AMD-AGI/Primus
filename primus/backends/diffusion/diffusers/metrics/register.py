@@ -22,6 +22,9 @@ from primus.backends.diffusion.diffusers.metrics.profile import (
 from primus.backends.diffusion.diffusers.metrics.summary import RunSummaryCallback
 from primus.backends.diffusion.diffusers.metrics.throughput import ThroughputCallback
 from primus.backends.diffusion.diffusers.metrics.timing import StepTimingCallback
+from primus.backends.diffusion.diffusers.metrics.tp_replica import (
+    TpReplicaCheckCallback,
+)
 from primus.backends.diffusion.diffusers.protocols import (
     BaseStepCallback,
     extension_points,
@@ -49,6 +52,7 @@ class MetricsCallback(BaseStepCallback):
     def on_setup(self, trainer: Any) -> None:
         """Refuse a bad memory / profile option at setup, before the model is built."""
         MemoryCallback.from_options()
+        TpReplicaCheckCallback.from_options()
         cfg = ProfileConfig.from_options()
         if cfg is not None:
             check_window(cfg, trainer.backend_args.sections["training"], world_size(trainer))
@@ -62,6 +66,7 @@ class MetricsCallback(BaseStepCallback):
             timing,
             throughput,
             memory,
+            TpReplicaCheckCallback.from_options(log=_log),
             # after memory: it reads the train-end reduce; its FLOPs per sample come from the throughput part
             RunSummaryCallback(timing, memory, log=_log, throughput=throughput),
             MLflowCallback(),
