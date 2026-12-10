@@ -84,6 +84,12 @@ Var-len packing changes the token count per step and breaks the equal split, so 
 At build time: ``num_experts`` not divisible by ``ep_size``, ``use_grouped_mm: true`` in the model config, a model without
 an ``ep_plan()``.
 
+**Token-choice routing (opt-in).** ``primus_diffusion_moe.router: token_choice`` (default ``expert_choice``) selects the generic
+token-choice mode of ``ep_token_choice.py`` (router, aux loss, aux-loss-free bias, variable-split all-to-all, per-expert loop). It needs
+a model that declares ``Capabilities(ep_routers=("token_choice",))`` (the registry refuses it for an expert-choice-only model, at any
+``ep_size``). All refusals above apply to it unchanged. ``aux_loss_coeff`` / ``bias_update_factor`` / ``expert_backend: loop`` are
+refused with ``router: expert_choice``. Its one host sync (the per-layer counts) is confined to that mode.
+
 Grouped GEMM over experts (``expert_backend: grouped_mm``) is a later Turbo ask (equal-count batches with FP8 / MXFP8
 weights; the hook point is step 3 of ``PrimusEpExperts.forward``). No kernel lives in Primus.
 """
@@ -111,11 +117,15 @@ SECTION = "primus_diffusion_moe"
 options.declare(
     SECTION,
     "router_dtype",  # "float32" (default: router logits in fp32) | "model" (the stock behaviour: compute dtype)
-    "expert_backend",  # "bmm" (default, the only one) | "grouped_mm" (reserved for a Turbo grouped GEMM; refused)
+    "expert_backend",  # "bmm" (default; expert-choice) | "loop" (token-choice) | "grouped_mm" (reserved for Turbo; refused)
+    "router",  # "expert_choice" (default: Nucleus-Image) | "token_choice" (ep_token_choice.py, opt-in)
+    "aux_loss_coeff",  # token_choice: load-balancing loss coefficient (0 = off)
+    "bias_update_factor",  # token_choice: aux-loss-free selection-bias step (0 = off)
 )
 
 ROUTER_DTYPES = ("float32", "model")
-EXPERT_BACKENDS = ("bmm",)
+EXPERT_BACKENDS = ("bmm", "loop")
+ROUTERS = ("expert_choice", "token_choice")
 
 
 def ep_degree(parallelism: Mapping[str, Any]) -> int:
@@ -135,6 +145,9 @@ def ep_degree(parallelism: Mapping[str, Any]) -> int:
 class EpConfig:
     router_dtype: str = "float32"
     expert_backend: str = "bmm"
+    router: str = "expert_choice"
+    aux_loss_coeff: float = 0.0
+    bias_update_factor: float = 0.0
 
     @classmethod
     def from_options(cls) -> "EpConfig":
@@ -147,7 +160,19 @@ class EpConfig:
                 f"{SECTION}.expert_backend must be one of {EXPERT_BACKENDS}, got {backend!r} (grouped_mm is reserved "
                 "for a Turbo grouped GEMM, not built)"
             )
-        return cls(router, backend)
+        kind = options.string(f"{SECTION}.router", "expert_choice").lower()
+        if kind not in ROUTERS:
+            raise ValueError(f"{SECTION}.router must be one of {ROUTERS}, got {kind!r}")
+        aux = float(options.number(f"{SECTION}.aux_loss_coeff", 0.0) or 0.0)
+        bias = float(options.number(f"{SECTION}.bias_update_factor", 0.0) or 0.0)
+        if aux < 0 or bias < 0:
+            raise ValueError(f"{SECTION}.aux_loss_coeff and {SECTION}.bias_update_factor must be >= 0")
+        if kind == "expert_choice" and (aux > 0 or bias > 0 or backend != "bmm"):
+            raise ValueError(
+                f"{SECTION}.aux_loss_coeff / bias_update_factor / expert_backend: {backend} need {SECTION}.router: "
+                "token_choice (expert-choice routing has no auxiliary loss, no selection bias and runs bmm)"
+            )
+        return cls(router, backend, kind, aux, bias)
 
 
 # --------------------------------------------------------------------------------------------- refusals
@@ -417,11 +442,40 @@ def init_experts_by_global_index(
                     param[i].copy_(tmp)
 
 
+def distribute_expert_params(experts: Any, ep_axis: Any, ep: int) -> None:
+    """Replace ``gate_up_proj`` / ``down_proj`` of ``experts`` by ``Shard(0)`` DTensors on the ``ep`` axis: from a full ``[E, ...]``
+    parameter (``distribute_tensor``) or from the local ``[E/ep, ...]`` slice it was built with (``DTensor.from_local``).
+    """
+    from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+
+    for name in ("gate_up_proj", "down_proj"):
+        param = getattr(experts, name)
+        if param.shape[0] == experts.num_experts:
+            # a full tensor, identical on every rank; the scatter takes rank 0 of the group's slices
+            shard = distribute_tensor(param.detach().to(ep_axis.device_type), ep_axis, [Shard(0)])
+        else:
+            # built with the local slice only: wrap it, the global shape is the full expert tensor
+            want = (ep_axis.get_local_rank(), ep)
+            if getattr(experts, "_local_slice", None) != want or param.shape[0] * ep != experts.num_experts:
+                raise ValueError(
+                    f"expert parameter {name} has {param.shape[0]} of {experts.num_experts} experts and was built for "
+                    f"slice {getattr(experts, '_local_slice', None)}, but this rank is {want} of the expert group"
+                )
+            gshape = (experts.num_experts,) + tuple(param.shape[1:])
+            shard = DTensor.from_local(
+                param.detach().to(ep_axis.device_type),
+                ep_axis,
+                [Shard(0)],
+                run_check=False,
+                shape=torch.Size(gshape),
+                stride=torch.empty(gshape, device="meta").stride(),
+            )
+        experts.register_parameter(name, nn.Parameter(shard, requires_grad=param.requires_grad))
+
+
 def apply_ep(model: Any, ep_mesh: Any, cfg: Optional[EpConfig] = None) -> Any:
     """Distribute the experts of every MoE layer over the ``ep`` axis (``Shard(0)`` DTensors), swap the experts' forward and,
     with ``router_dtype: float32``, the router. In place; returns the model."""
-    from torch.distributed.tensor import DTensor, Shard, distribute_tensor
-
     cfg = cfg or EpConfig.from_options()
     ep_axis = ep_mesh["ep"]
     ep = ep_axis.size()
@@ -429,32 +483,7 @@ def apply_ep(model: Any, ep_mesh: Any, cfg: Optional[EpConfig] = None) -> Any:
         experts = layer.experts
         if type(experts) is PrimusEpExperts:
             raise RuntimeError("expert parallelism was already applied to this model")
-        for name in ("gate_up_proj", "down_proj"):
-            param = getattr(experts, name)
-            if param.shape[0] == experts.num_experts:
-                # a full tensor, identical on every rank; the scatter takes rank 0 of the group's slices
-                shard = distribute_tensor(param.detach().to(ep_axis.device_type), ep_axis, [Shard(0)])
-            else:
-                # built with the local slice only: wrap it, the global shape is the full expert tensor
-                want = (ep_axis.get_local_rank(), ep)
-                if (
-                    getattr(experts, "_local_slice", None) != want
-                    or param.shape[0] * ep != experts.num_experts
-                ):
-                    raise ValueError(
-                        f"expert parameter {name} has {param.shape[0]} of {experts.num_experts} experts and was built for "
-                        f"slice {getattr(experts, '_local_slice', None)}, but this rank is {want} of the expert group"
-                    )
-                gshape = (experts.num_experts,) + tuple(param.shape[1:])
-                shard = DTensor.from_local(
-                    param.detach().to(ep_axis.device_type),
-                    ep_axis,
-                    [Shard(0)],
-                    run_check=False,
-                    shape=torch.Size(gshape),
-                    stride=torch.empty(gshape, device="meta").stride(),
-                )
-            experts.register_parameter(name, nn.Parameter(shard, requires_grad=param.requires_grad))
+        distribute_expert_params(experts, ep_axis, ep)
         experts.__class__ = PrimusEpExperts
         experts._ep_group = ep_axis.get_group()
         experts._ep_size = ep
@@ -470,8 +499,8 @@ def apply_fp32_router(model: Any) -> Any:
     swap drops a bias, so a biased gate is refused."""
     for layer in model.ep_plan() or ():
         gate = layer.gate
-        if type(gate) is Fp32Linear:
-            continue
+        if type(gate) is Fp32Linear or not isinstance(gate, nn.Linear):
+            continue  # (a TokenChoiceGate computes its own logits in fp32)
         if getattr(gate, "bias", None) is not None:
             raise ValueError(
                 f"{type(model).__name__}: the MoE router has a bias, which Fp32Linear would ignore "
@@ -495,12 +524,19 @@ def apply_expert_fsdp(model: Any, pmesh: Any, autocast_dtype: Any = None) -> Any
     from primus.backends.diffusion.diffusers.distributed.ddp import (
         sharding_from_options,
     )
+    from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+        TokenChoiceExperts,
+    )
     from primus.backends.diffusion.diffusers.distributed.fsdp import (
         bf16_gather_mode_from_options,
         reduce_dtype_from_options,
     )
 
-    units = [m for m in model.modules() if isinstance(m, PrimusEpExperts)]
+    units = [
+        m
+        for m in model.modules()
+        if isinstance(m, PrimusEpExperts) or (isinstance(m, TokenChoiceExperts) and m._ep_group is not None)
+    ]
     if not units:
         raise RuntimeError("expert FSDP found no expert-parallel experts: apply_ep did not run")
     mesh = pmesh.ep_shard_mesh
@@ -561,6 +597,12 @@ class EpBuildHook:
     def apply(self, model: Any, config: Any) -> Any:
         if hasattr(model, "get_base_model"):
             raise ValueError("parallelism.ep_size > 1 is refused with a PEFT-wrapped model (LoRA)")
+        if EpConfig.from_options().router == "token_choice":
+            from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+                apply_token_choice_ep,
+            )
+
+            return apply_token_choice_ep(model, get_parallel_mesh().ep_mesh)
         return apply_ep(model, get_parallel_mesh().ep_mesh)
 
 
