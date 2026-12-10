@@ -100,18 +100,19 @@ def _router(flag, experts=64, hidden=2048):
 
 
 def test_muse_router_gating_on_the_bf16x3_kernels():
-    plain, fast = _router(False), _router(True)
-    fast.weight.data.copy_(plain.weight.data)
+    # Against FP64, not the FP32 GEMM: an earlier test in the worker may leave TF32 (XF32 on gfx942) on.
+    fast = _router(True)
     x = torch.randn(2, 512, 2048, device="cuda").bfloat16()
-    xa, xb = x.clone().requires_grad_(), x.clone().requires_grad_()
-    want, got = plain.gating(xa), fast.gating(xb)
+    xa, xb = x.double().requires_grad_(), x.clone().requires_grad_()
+    w64 = fast.weight.detach().double().requires_grad_()
+    want, got = torch.nn.functional.linear(xa, w64) * 0.25, fast.gating(xb)
     assert got.shape == want.shape and got.dtype == torch.float32
-    assert _rel(got, want.double()) <= 1e-5
-    g = torch.randn_like(want) * 1e-3
-    want.backward(g)
+    assert _rel(got, want.detach()) <= 1e-5
+    g = torch.randn_like(got) * 1e-3
+    want.backward(g.double())
     got.backward(g)
-    assert _rel(xb.grad, xa.grad.double()) <= 1e-2  # bf16 dX: an ulp here and there
-    assert _rel(fast.weight.grad, plain.weight.grad.double()) <= 1e-5
+    assert _rel(xb.grad, xa.grad) <= 1e-2  # bf16 dX: an ulp here and there
+    assert _rel(fast.weight.grad, w64.grad) <= 1e-5
 
 
 def test_muse_router_adds_dw_into_main_grad():
