@@ -1,0 +1,76 @@
+# End-to-end smoke of the diffusers path on a TINY random-init flux transformer (a few thousand parameters), 1 GPU,
+# 20 steps on a fixed synthetic batch: the loss must fall and a run resumed from step 10 must reproduce steps 11-20.
+# The model is random-init from `arch` (no directory); the GPU test (tests/integration_tests/.../e2e/test_smoke_gpu.py)
+# runs this file's overrides through DiffusersTrainer.
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:tiny_flux_diffusers-smoke}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: flux.1_schnell_diffusers.yaml
+    overrides:
+      model:
+        name: flux
+        impl: diffusers
+        config:
+          # Random init of a tiny architecture (no model directory): ``arch`` overrides the diffusers constructor.
+          variant: schnell
+          init: torchtitan
+          qk_norm_eps: null
+          load_from_pretrained_path: null
+          arch:
+            in_channels: 16
+            num_layers: 1
+            num_single_layers: 1
+            attention_head_dim: 16
+            num_attention_heads: 2
+            joint_attention_dim: 32
+            pooled_projection_dim: 16
+            axes_dims_rope: [4, 6, 6]
+            guidance_embeds: false
+
+      training:
+        steps: ${MAX_STEPS:20}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/smoke/tiny_flux-run}
+        save_steps: 10
+        seed: 10007
+
+      checkpoint:
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      primus_diffusion_data:
+        batch_size: 2
+        seed: 0
+        synthetic:
+          latent_c: 4
+          latent_h: 8
+          latent_w: 8
+          text_len: 6
+          text_dim: 32
+          pooled_dim: 16
+
+      optimizer:
+        lr: 1.0e-3
+        weight_decay: 0.0
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+
+      # The synthetic Flux layout carries the VAE posterior (mean / logvar): the MLPerf Flux objective samples it.
+      primus_diffusion_objective:
+        name: flux_mlperf

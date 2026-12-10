@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Wan on the diffusers path: hooks, registry, conditioning (CPU, tiny); native parity is checked separately."""
+"""Wan on the diffusers path: hooks, registry, conditioning (CPU, tiny); the native block parity lives in tools/diffusion_parity."""
 
 import pytest
 
