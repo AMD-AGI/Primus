@@ -261,7 +261,7 @@ class _GroupStepOpt:
         self.param_groups = groups
         self.calls = []
 
-    def step(self):
+    def step(self, closure=None):
         stepped = []
         for pg in self.param_groups:
             if not pg["params"]:
@@ -289,14 +289,14 @@ def _torch_opt(cls, **kw):
 @pytest.mark.parametrize(
     ("config", "make_inner", "match"),
     [
-        (SimpleNamespace(), lambda: _te_fused_adam(), None),
-        (SimpleNamespace(optimizer_cpu_offload=False), lambda: _te_fused_adam(), None),
+        (SimpleNamespace(), _te_fused_adam, None),
+        (SimpleNamespace(optimizer_cpu_offload=False), _te_fused_adam, None),
         (SimpleNamespace(), lambda: _torch_opt(torch.optim.Adam), "FusedAdam"),
         (SimpleNamespace(), lambda: _torch_opt(torch.optim.AdamW), "AdamW"),
         (SimpleNamespace(), lambda: _torch_opt(torch.optim.SGD, lr=0.1), "SGD"),
-        (SimpleNamespace(optimizer_cpu_offload=True), lambda: _te_fused_adam(), "optimizer_cpu_offload"),
+        (SimpleNamespace(optimizer_cpu_offload=True), _te_fused_adam, "optimizer_cpu_offload"),
         (SimpleNamespace(), lambda: _te_fused_adam(capturable=True), "capturable"),
-        (SimpleNamespace(optimizer_cuda_graph=True), lambda: _te_fused_adam(), "capturable"),
+        (SimpleNamespace(optimizer_cuda_graph=True), _te_fused_adam, "capturable"),
     ],
     ids=["fused", "fused-no-offload", "adam", "adamw", "sgd", "cpu-offload", "capturable", "cuda-graph"],
 )
@@ -331,7 +331,7 @@ class _FusedClipOpt(_GroupStepOpt):
         self._primus_grad_prescale = 1.0
         self.norms = []
 
-    def step(self):
+    def step(self, closure=None):
         try:
             if self._primus_clip_norm is None:
                 raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP did not receive a device gradient norm")
