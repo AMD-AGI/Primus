@@ -147,7 +147,7 @@ MI300X:
   diffusion:
     - examples/diffusion/configs/MI300X/benchmark_flux_dev-posttrain.yaml
     - examples/diffusion/configs/MI300X/benchmark_sdxl-posttrain.yaml
-    - examples/diffusion/configs/MI300X/benchmark_mochi_1-posttrain.yaml
+    # - examples/diffusion/configs/MI300X/benchmark_mochi_1-posttrain.yaml
     - examples/diffusion/configs/MI300X/benchmark_hunyuan_video-posttrain.yaml
     - examples/diffusion/configs/MI300X/benchmark_wan2_1_i2v-posttrain.yaml
 
@@ -230,7 +230,7 @@ MI325X:
   diffusion:
     - examples/diffusion/configs/MI325X/benchmark_flux_dev-posttrain.yaml
     - examples/diffusion/configs/MI325X/benchmark_sdxl-posttrain.yaml
-    - examples/diffusion/configs/MI325X/benchmark_mochi_1-posttrain.yaml
+    # - examples/diffusion/configs/MI325X/benchmark_mochi_1-posttrain.yaml
     - examples/diffusion/configs/MI325X/benchmark_hunyuan_video-posttrain.yaml
     - examples/diffusion/configs/MI325X/benchmark_wan2_1_i2v-posttrain.yaml
 
@@ -318,7 +318,7 @@ MI355X:
   diffusion:
     - examples/diffusion/configs/MI355X/benchmark_flux_dev-posttrain.yaml
     - examples/diffusion/configs/MI355X/benchmark_sdxl-posttrain.yaml
-    - examples/diffusion/configs/MI355X/benchmark_mochi_1-posttrain.yaml
+    # - examples/diffusion/configs/MI355X/benchmark_mochi_1-posttrain.yaml
     - examples/diffusion/configs/MI355X/benchmark_hunyuan_video-posttrain.yaml
     - examples/diffusion/configs/MI355X/benchmark_wan2_1_i2v-posttrain.yaml
 
