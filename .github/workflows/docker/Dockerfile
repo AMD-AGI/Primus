@@ -130,6 +130,42 @@ RUN if [ "$PRIMUS_TURBO_FRAMEWORK" != "JAX" ]; then \
     rm -rf /tmp/rocm-libraries; \
     fi
 
+# ---------------------------------------------------------------------------
+# Hugging Face packages for the diffusers backend
+# ---------------------------------------------------------------------------
+# Temporary: delete this block once BASE_IMAGE ships these versions. The v26.8 base
+# carries diffusers 0.38, torchao 0.15 (dev build) and peft 0.21.2, which are too old
+# for primus/backends/diffusion/diffusers. The pins below mirror that directory's
+# requirements.txt (not in the docker build context, so they are repeated here;
+# keep them in sync): diffusers==0.43.0, torchao>=0.16.0, peft>=0.22.0. The base
+# already ships transformers 5.10. --no-deps keeps torch, triton, aiter and
+# Primus-Turbo as installed above; huggingface_hub, accelerate and safetensors come
+# from the base image.
+# torchao is built from source, as in the release image: the PyPI wheel carries CUDA
+# extensions that do not load on ROCm. The two sed edits are the release image's
+# (fp8 pad_inner_dim default; hipBLASLt vector-extension path off); each is followed
+# by a grep that fails the build if the expected text is not there, so a different
+# TORCHAO_COMMIT cannot silently ship without them. Skipped for JAX, which has no torch.
+# TORCHAO_COMMIT is the commit of the v0.18.0 tag of pytorch/ao.
+ARG TORCHAO_COMMIT=5f2baf9d575cf732362594c998c399902942531f
+RUN if [ "$PRIMUS_TURBO_FRAMEWORK" != "JAX" ]; then \
+    cd /opt && \
+    git clone --filter=blob:none https://github.com/pytorch/ao.git && \
+    cd ao && \
+    git checkout -f ${TORCHAO_COMMIT} && \
+    sed -i 's/pad_inner_dim: bool = False/pad_inner_dim: bool = True/g' torchao/float8/config.py && \
+    grep -q 'pad_inner_dim: bool = True' torchao/float8/config.py && \
+    if [ -f torchao/csrc/rocm/swizzle/swizzle.cpp ]; then \
+        grep -q 'if defined(HIPBLASLT_VEC_EXT)' torchao/csrc/rocm/swizzle/swizzle.cpp && \
+        sed -i 's/if defined(HIPBLASLT_VEC_EXT)/if false/g' torchao/csrc/rocm/swizzle/swizzle.cpp && \
+        ! grep -q 'if defined(HIPBLASLT_VEC_EXT)' torchao/csrc/rocm/swizzle/swizzle.cpp; \
+    fi && \
+    pip3 install --no-cache-dir --no-build-isolation --no-deps . && \
+    cd /opt && rm -rf /opt/ao && \
+    pip3 install --no-cache-dir --no-deps "diffusers==0.43.0" "peft==0.22.0" && \
+    python3 -c "import torch, torchao, diffusers, transformers, peft; import diffusers.models.modeling_utils; from torchao.quantization import FqnToConfig; print(torch.__version__, torchao.__version__, diffusers.__version__, transformers.__version__, peft.__version__)"; \
+    fi
+
 # Set the default working directory
 WORKDIR /opt
 
