@@ -101,9 +101,51 @@ def patch_deferred_grad_nan_check(ctx: PatchContext):
     original_finish = DistributedDataParallel.finish_grad_sync
     state = {"acc": None, "exact": True}
 
+    fold = os.environ.get("PRIMUS_GRAD_CHECK_FOLD", "0") == "1" and use_triton
+    fold_plans = {}
+
+    def _check_folded(group):
+        """PRIMUS_GRAD_CHECK_FOLD=1 (atsmall): the in-backward check takes the same bucket cut as the NaN-check-off
+        path: params whose wgrad epilogue produced the sum of squares of their final main_grad this step (fresh
+        ``_primus_main_grad_sumsq``, e.g. Turbo PRIMUS_OSS_MOE_MX8_WG_SUMSQ) are not re-read, their partials are
+        added instead; the remaining ranges + partials reduce in two launches (MultiSumsq plan per cut). Same
+        NaN/Inf detection; the value (= the clip norm's sum of squares) differs only in fp32 summation order.
+        Returns None when nothing is folded (caller keeps the per-bucket path)."""
+        ranges, folded = [], []
+        for b in group.buckets:
+            g = b.grad_data
+            if g is None or g.numel() == 0:
+                continue
+            if not (g.is_cuda and g.is_contiguous()):
+                return None
+            rr, fb = _bucket_ranges(b, g.numel())
+            folded += fb
+            ranges += [g[lo:hi] for lo, hi in rr]
+        if not folded:
+            return None
+        key = (tuple((r.data_ptr(), r.numel()) for r in ranges), tuple((f.data_ptr(), f.numel()) for f in folded))
+        plan = fold_plans.get(key)
+        if plan is None and not torch.cuda.is_current_stream_capturing():
+            from primus.backends.megatron.core.distributed.grad_sumsq import MultiSumsq
+
+            plan = fold_plans[key] = MultiSumsq(ranges, folded) if ranges else None
+        if plan is not None and plan.ok:
+            return plan().clone()
+        acc = None
+        for r in ranges:
+            n = grad_sumsq(r)
+            acc = n if acc is None else acc + n
+        n = torch.cat(folded).sum()
+        return n if acc is None else acc + n
+
     def check_grads(self, check_for_nan_or_inf, check_for_large):
         if check_for_large or not check_for_nan_or_inf:
             return original_check(self, check_for_nan_or_inf, check_for_large)
+        if fold:
+            part = _check_folded(self)
+            if part is not None:
+                state["acc"] = part if state["acc"] is None else state["acc"] + part
+                return
         grads = [b.grad_data for b in self.buckets if b.grad_data is not None and b.grad_data.numel() > 0]
         if not grads:
             return

@@ -228,6 +228,45 @@ _CFG = {"TOK_F": 1, "TOK_B": 2, "warps_f": 1, "warps_b": 1,
         "v2_warps": int(os.environ.get("PRIMUS_QKNR_BWD_V2_WARPS", "2"))}
 
 
+# PRIMUS_GLUE_QKNORM=1 (atsmall): the q / k RMSNorm dgamma goes straight into gamma.main_grad (claimed in forward, as
+# PRIMUS_GLUE_RMSNORM does for the g90 norms): main_grad.copy_(fp32 sum) is the same RNE bf16 rounding as
+# .to(bf16), so the bits are unchanged; the .to cast, autograd's AccumulateGrad copy and the DDP hook's main_grad
+# add (2 launches per gamma, 4 per layer) go away.
+_GLUE = os.environ.get("PRIMUS_GLUE_QKNORM", "0") == "1"
+
+
+def _glue_mg(gamma):
+    mg = getattr(gamma, "main_grad", None)
+    if (
+        _GLUE
+        and isinstance(gamma, torch.nn.Parameter)
+        and hasattr(gamma, "grad_added_to_main_grad")
+        and isinstance(mg, torch.Tensor)
+        and mg.is_cuda
+        and mg.shape == gamma.shape
+        and mg.is_contiguous()
+        and gamma.dim() == 1
+        and not getattr(gamma, "shared", False)
+    ):
+        return mg
+    return None
+
+
+def _dgamma_out(ctx, i, gamma, part):
+    """dgamma = part.sum(0) as gamma's grad, or written into gamma.main_grad (glued) -> dummy grad."""
+    w = ctx.glue[i] if ctx.glue is not None else None
+    if w is None:
+        return part.sum(0).to(gamma.dtype)
+    from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, main_grad_first_write
+
+    mg = w.main_grad
+    if main_grad_first_write(w):
+        mg.copy_(part.sum(0))
+    else:
+        mg.add_(part.sum(0).to(gamma.dtype))
+    return _get_dummy_wgrad(list(gamma.shape), gamma.dtype)
+
+
 class QKNormRoPEBSHD(torch.autograd.Function):
     @staticmethod
     def forward(ctx, qkv, q_gamma, k_gamma, freqs, split_sizes, eps):
@@ -248,6 +287,13 @@ class QKNormRoPEBSHD(torch.autograd.Function):
                                      NG=NG, R=R, D=D, TOK=tok, num_warps=_CFG["warps_f"])
         ctx.save_for_backward(qkv, q_gamma, k_gamma, f)
         ctx.dims = (S, B, NG, R, D, float(eps))
+        ctx.glue = None
+        if _GLUE:
+            ctx.glue = [g if _glue_mg(g) is not None else None for g in (q_gamma, k_gamma)]
+            for g in ctx.glue:
+                if g is not None:
+                    g.grad_added_to_main_grad = True
+                    g._primus_fwd_claim = True
         q = buf[:nq].view(B, S, NG * R, D)
         k = buf[nq:nq + nk].view(B, S, NG, D)
         v = buf[nq + nk:].view(B, S, NG, D)
@@ -271,7 +317,9 @@ class QKNormRoPEBSHD(torch.autograd.Function):
             _bwd_kernel2[(P,)](dq, dk, dv, dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1),
                                dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), qkv, f, q_gamma, k_gamma,
                                dqkv, dgq, dgk, B, eps, S * B // P, NG=NG, R=R, D=D, num_warps=_CFG["v2_warps"])
-            return dqkv, dgq.sum(0).to(q_gamma.dtype), dgk.sum(0).to(k_gamma.dtype), None, None, None
+            dgq_, dgk_ = _dgamma_out(ctx, 0, q_gamma, dgq), _dgamma_out(ctx, 1, k_gamma, dgk)
+            ctx.glue = None
+            return dqkv, dgq_, dgk_, None, None, None
         tok = _CFG["TOK_B"]
         if (S * B) % tok:
             tok = 1
@@ -281,7 +329,9 @@ class QKNormRoPEBSHD(torch.autograd.Function):
         _bwd_kernel[(nprog,)](dq, dk, dv, dq.stride(0), dq.stride(1), dq.stride(2), dk.stride(0), dk.stride(1),
                               dk.stride(2), dv.stride(0), dv.stride(1), dv.stride(2), qkv, f, q_gamma, k_gamma,
                               dqkv, dgq, dgk, B, eps, NG=NG, R=R, D=D, TOK=tok, num_warps=_CFG["warps_b"])
-        return dqkv, dgq.sum(0).to(q_gamma.dtype), dgk.sum(0).to(k_gamma.dtype), None, None, None
+        dgq_, dgk_ = _dgamma_out(ctx, 0, q_gamma, dgq), _dgamma_out(ctx, 1, k_gamma, dgk)
+        ctx.glue = None
+        return dqkv, dgq_, dgk_, None, None, None
 
 
 def qk_norm_rope_bshd(qkv, q_gamma, k_gamma, freqs, split_sizes, eps):

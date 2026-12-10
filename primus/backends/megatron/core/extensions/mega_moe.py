@@ -562,7 +562,11 @@ class PrimusTurboMegaMoELayer(MegatronModule):
         probs = probs.reshape(-1, self.config.num_moe_experts)
 
         # dense -> sparse top-k
-        topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
+        even_topk = self.router.__dict__.pop("_primus_even_topk", None)  # PRIMUS_OSS_EVEN_TOPK_DIRECT
+        if even_topk is not None and even_topk[0].shape[0] == probs.shape[0]:
+            topk_weights, topk_idx = even_topk
+        else:
+            topk_weights, topk_idx = probs.topk(self.router.topk, dim=-1)
 
         x = hidden_states.reshape(-1, self.hidden_size).to(torch.bfloat16)
         y = self.experts(

@@ -170,6 +170,14 @@ class PrimusTopKRouter(TopKRouter):
         # Carry the real per-token top-k probability magnitudes to the new slots.
         # scores is non-zero only on the real top-k, so topk() extracts exactly them.
         topk_vals, _ = torch.topk(scores, topk, dim=1)  # [num_tokens, topk]
+        if _EVEN_TOPK_DIRECT:
+            # PRIMUS_OSS_EVEN_TOPK_DIRECT=1 (atsmall): MegaMoE takes (topk_vals, slot) as its sparse top-k directly
+            # instead of re-deriving them with probs.topk() from the dense scattered scores (zeros_like + scatter_ +
+            # topk here, zeros + scatter + gather in the backward). topk_vals is sorted descending and slot[t] is
+            # ascending, so probs.topk(K) of the scattered row returns exactly (topk_vals[t], slot[t]): same values,
+            # same indices, same gradient (the scatter / gather pair is an identity on topk_vals' grad).
+            self._primus_even_topk = (topk_vals, slot)
+            return scores, new_routing_map
         new_scores = torch.zeros_like(scores)
         new_scores.scatter_(1, slot, topk_vals.to(scores.dtype))
 
@@ -177,6 +185,17 @@ class PrimusTopKRouter(TopKRouter):
 
 
 _EVEN_ROUTING_CACHE = {}
+_EVEN_TOPK_DIRECT = _os.environ.get("PRIMUS_OSS_EVEN_TOPK_DIRECT", "0") == "1"
+if _EVEN_TOPK_DIRECT:
+    # same flag: the force-load-balancing RandomSTE draws its random logits into an empty tensor instead of a clone
+    # of the logits that normal_() overwrites entirely (same Philox stream, same values; one copy kernel less)
+    from megatron.core.transformer.moe import moe_utils as _mu
+
+    def _random_ste_fwd(ctx, logits):
+        with _mu.get_cuda_rng_tracker().fork(_mu.get_expert_parallel_rng_tracker_name()):
+            return torch.empty_like(logits).normal_()
+
+    _mu.RandomSTE.forward = staticmethod(_random_ste_fwd)
 _EVEN_NOTED = set()
 
 
