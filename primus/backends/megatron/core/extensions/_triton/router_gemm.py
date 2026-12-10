@@ -40,6 +40,10 @@ _DX_TILES, _DX_WARPS = ((128, 128), (64, 64)), 4
 # stages must fit in LDS, so the k-step shrinks as the expert count grows.
 _FWD_STAGES, _FWD_LDS_BUDGET = 3, 256 * 1024
 
+# The FP32-weight forward elsewhere: its x tile and three bf16 W tiles stage through LDS, so with 256 experts
+# a 64 KiB LDS (gfx942) takes a k-step of 32.
+_FWD_W3_BLOCK_KS = (_FWD_BLOCK_K, 32, 16)
+
 
 def _fwd_launch(k: int, n: int, gfx1250: bool):
     """(BLOCK_K, launch kwargs) of the forward for K = ``k`` and ``n`` experts."""
@@ -506,20 +510,23 @@ def split3(t: torch.Tensor):
     return pieces
 
 
-def _fwd_w3_launch(k: int, n: int, gfx1250: bool):
+def _fwd_w3_launch(k: int, n: int, gfx1250: bool, device: int):
     """(BLOCK_K, launch kwargs) of the three-piece forward: the stages hold x's tile and three of W's."""
     if gfx1250:
         for block_k in (256, 128):
             if k % block_k == 0 and _FWD_STAGES * (_FWD_BLOCK_M + 3 * n) * block_k * 2 <= _FWD_LDS_BUDGET:
                 return block_k, {"num_warps": 4, "num_stages": _FWD_STAGES}
-    return _FWD_BLOCK_K, {"num_warps": 4}
+    for block_k in _FWD_W3_BLOCK_KS:
+        if (_FWD_BLOCK_M + 3 * n) * block_k * 2 <= _lds_bytes(device):
+            return block_k, {"num_warps": 4}
+    return _FWD_W3_BLOCK_KS[-1], {"num_warps": 4}
 
 
 def forward_fp32_weight(x: torch.Tensor, w_pieces: torch.Tensor) -> torch.Tensor:
     """FP32 logits [M, N] = BF16 ``x`` [M, K] @ W^T for the FP32 weight W given as :func:`split3` pieces."""
     n, k = w_pieces.shape[1], w_pieces.shape[2]
     out = torch.empty(x.shape[0], n, dtype=torch.float32, device=x.device)
-    block_k, launch = _fwd_w3_launch(k, n, is_gfx1250())
+    block_k, launch = _fwd_w3_launch(k, n, is_gfx1250(), x.device.index)
     _router_fwd_w3_kernel[(triton.cdiv(x.shape[0], _FWD_BLOCK_M),)](
         x,
         w_pieces[0],
