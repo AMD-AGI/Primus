@@ -170,7 +170,8 @@ class PrimusTopKRouter(TopKRouter):
         # Carry the real per-token top-k probability magnitudes to the new slots.
         # scores is non-zero only on the real top-k, so topk() extracts exactly them.
         topk_vals, _ = torch.topk(scores, topk, dim=1)  # [num_tokens, topk]
-        if _EVEN_TOPK_DIRECT:
+        if _EVEN_TOPK_DIRECT and getattr(get_args(), "use_turbo_mega_moe", False):
+            # Only MegaMoE consumes _primus_even_topk; any other dispatcher needs the scattered new_scores below.
             # PRIMUS_OSS_EVEN_TOPK_DIRECT=1 (atsmall): MegaMoE takes (topk_vals, slot) as its sparse top-k directly
             # instead of re-deriving them with probs.topk() from the dense scattered scores (zeros_like + scatter_ +
             # topk here, zeros + scatter + gather in the backward). topk_vals is sorted descending and slot[t] is
