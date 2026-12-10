@@ -891,17 +891,6 @@ jobs:
           printf '%s\n' "GITHUB_WORKSPACE=${PWD}" "UT_LOG_PATH=${PWD}/ut_out" \
             "DATA_PATH=/shared_nfs/github-runners/_data-primus" >> "$SAFE_ENV"
           pip install -r requirements.txt
-      - name: Run CLI Shell and Runner Tests
-        shell: bash .github/scripts/safe_job.sh {0}
-        env:
-          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
-        run: |
-          set -e
-          echo "Running Primus CLI shell tests..."
-          bash ./tests/runner/run_all_tests.sh
-          echo "Running Primus runner pytest tests..."
-          mkdir -p "${GITHUB_WORKSPACE}/test-reports"
-          pytest -q ./tests/runner/ --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
       - name: Run Primus Core Tests
         shell: bash .github/scripts/safe_job.sh {0}
         env:
@@ -916,8 +905,9 @@ jobs:
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] && TIER_ARGS=(--run-slow)
           MAXFAIL_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
-          # The tests that need at most one GPU run one per GPU, then the others (tests/conftest.py).
-          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
+          # The tests that need at most one GPU run one per GPU, then the others (tests/conftest.py); the ones that
+          # need none run on MI300X only.
+          ARGS=(--skip-cpu-only "${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_fp8_te_linear
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_te_linear
             --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward
@@ -977,9 +967,9 @@ jobs:
           MAXFAIL_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
           # The tests that need at most one GPU run side by side, one per GPU (tests/conftest.py).
-          pytest -n 2 --gpu-lane single "${MAXFAIL_ARGS[@]}" ./tests/trainer/test_megatron_trainer.py "${TIER_ARGS[@]}" \
+          pytest -n 2 --gpu-lane single --skip-cpu-only "${MAXFAIL_ARGS[@]}" ./tests/trainer/test_megatron_trainer.py "${TIER_ARGS[@]}" \
             --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e-single.xml" || [[ $? -eq 5 ]]
-          pytest --gpu-lane multi "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_megatron_trainer.py "${TIER_ARGS[@]}" \
+          pytest --gpu-lane multi --skip-cpu-only "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_megatron_trainer.py "${TIER_ARGS[@]}" \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_130M_bridge_pretrain \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_370M \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_zebra_mamba_1B_hybrid \
