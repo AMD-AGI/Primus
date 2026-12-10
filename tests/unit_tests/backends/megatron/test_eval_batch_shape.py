@@ -78,9 +78,13 @@ class TestEvalMicroBatchSizeScope:
 
     def test_restores_on_exception(self):
         args = _args(eval_micro_batch_size=2)
-        with pytest.raises(RuntimeError):
+        raised = False
+        try:
             with eval_micro_batch_size_scope(args):
                 raise RuntimeError("boom")
+        except RuntimeError:
+            raised = True
+        assert raised
         assert args.micro_batch_size == 4
 
     @pytest.mark.parametrize("eval_size", [None, 4])
