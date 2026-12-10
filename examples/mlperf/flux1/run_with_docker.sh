@@ -16,13 +16,18 @@
 #
 # Optional:
 #   PRIMUS_HOST=<checkout>   mount that Primus checkout over the image's /workspace/Primus
-#   SEED=<n>                 the same seed for every trial (default: derived from ROOT_SEED per trial)
+#   SEED=<n>                 the seed of a single trial (NEXP=1); with NEXP>1 every trial keeps its own
+#                            seed, derived from ROOT_SEED
 #   CONT_LABEL=KEY=VALUE     a docker label on the container (e.g. for a batch runner's cleanup)
 #   RUN_RUNTIME_TUNABLES=0   skip runtime_tunables.sh (host tuning, needs sudo) before the trials
 
 set -euxo pipefail
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+# Before the cd below, so a relative path means what the caller meant.
+if [[ -n "${PRIMUS_HOST:-}" ]]; then
+    PRIMUS_HOST=$(readlink -f "${PRIMUS_HOST}")
+fi
 cd "$SCRIPT_DIR"
 
 : "${DGXSYSTEM:?DGXSYSTEM not set}"
@@ -42,7 +47,15 @@ cd "$SCRIPT_DIR"
 : "${ROOT_SEED:=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}"
 echo "ROOT SEED IS: ${ROOT_SEED}"
 # The config below sets a default SEED, so keep the caller's before sourcing it.
-_fixed_seed="${SEED:-}"
+# Only a single trial takes it: the trials of a set need seeds of their own.
+_fixed_seed=""
+if [[ -n "${SEED:-}" ]]; then
+    if [[ "${NEXP}" == 1 ]]; then
+        _fixed_seed="${SEED}"
+    else
+        echo "[flux1] SEED=${SEED} ignored: NEXP=${NEXP} trials take their seeds from ROOT_SEED"
+    fi
+fi
 
 : "${CONT_NAME:=mlperf_flux1_primus}"
 : "${HF_TOKEN:=""}"
@@ -152,7 +165,7 @@ if [[ "${DGXSYSTEM}" == MI* ]]; then
         --group-add video \
         --ulimit memlock=-1:-1 \
         --ulimit nofile=1048576:1048576 \
-        --name="${_cont_name}" "${_cont_mounts[@]}" "${_cont_opts[@]}" \
+        --name="${_cont_name}" "${_cont_mounts[@]}" ${_cont_opts[@]+"${_cont_opts[@]}"} \
         -e IMAGE_NAME="${CONT}" \
         "${CONT}" sleep infinity
 else
@@ -164,7 +177,7 @@ else
         --ulimit stack=67108864 \
         --device=/dev/infiniband \
         --security-opt=seccomp=unconfined \
-        --name="${_cont_name}" "${_cont_mounts[@]}" "${_cont_opts[@]}" \
+        --name="${_cont_name}" "${_cont_mounts[@]}" ${_cont_opts[@]+"${_cont_opts[@]}"} \
         -e IMAGE_NAME="${CONT}" \
         "${CONT}" sleep infinity
 fi

@@ -84,7 +84,7 @@ Optional settings of `run_with_docker.sh`:
 | Variable | Effect |
 |----------|--------|
 | `PRIMUS_HOST=<checkout>` | Mount that Primus checkout over the image's `/workspace/Primus` (default: the image's Primus) |
-| `SEED=<n>` | The same seed for every trial (default: a seed per trial, derived from `ROOT_SEED`) |
+| `SEED=<n>` | The seed of a single trial (`NEXP=1`). With more trials, each keeps its own seed, derived from `ROOT_SEED` |
 | `CONT_LABEL=KEY=VALUE` | A docker label on the container |
 | `RUN_RUNTIME_TUNABLES=0` | Skip `runtime_tunables.sh` (host tuning through `sudo`) |
 

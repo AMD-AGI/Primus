@@ -74,7 +74,7 @@ perf_mlperf_benchmark() {
 # for flux1), or <n> = 1 when it has none.
 perf_mlperf_dgxsystem() {
     local base="${GPU}_${NNODES}x${GPUS_PER_NODE}x" cfg
-    for cfg in "$PRIMUS_PATH/examples/mlperf/$1/config_$base"*.sh; do
+    for cfg in "$PRIMUS_PATH/examples/mlperf/${1:-}/config_$base"*.sh; do
         [ -f "$cfg" ] || continue
         cfg="${cfg##*/config_}"
         echo "${cfg%.sh}"
@@ -94,14 +94,19 @@ perf_mlperf_data_dirs() {
 }
 
 # Whether <dir> holds a whole Hugging Face Arrow dataset: its state.json and
-# every data-<i>-of-<n>.arrow shard.
+# one set of shards, data-<i>-of-<n>.arrow for every i < n, none of them empty.
+# A shard cut short mid-file is not caught here (the stage script copies to
+# .part first, so it leaves none).
 perf_mlperf_arrow_complete() {
-    local dir="$1" shards total
+    local dir="$1" shards total expected i
     [ -f "$dir/state.json" ] || return 1
-    shards=$(find "$dir" -maxdepth 1 -name 'data-*-of-*.arrow' 2>/dev/null)
-    [ -n "$shards" ] || return 1
-    total=$(sed -n '1s/.*-of-0*\([0-9][0-9]*\)\.arrow$/\1/p' <<< "$shards")
-    [ "$(wc -l <<< "$shards")" = "$total" ]
+    shards=$(find "$dir" -maxdepth 1 -name 'data-*-of-*.arrow' -size +0 -printf '%f\n' 2>/dev/null | sort)
+    total=$(sed -n '1s/^data-[0-9]*-of-\([0-9][0-9]*\)\.arrow$/\1/p' <<< "$shards")
+    [ -n "$total" ] || return 1
+    expected=$(for ((i = 0; i < 10#$total; i++)); do
+        printf 'data-%0*d-of-%s.arrow\n' "${#total}" "$i" "$total"
+    done)
+    [ "$shards" = "$expected" ]
 }
 
 # What <benchmark>'s data must contain; prints the first thing missing.
@@ -141,21 +146,23 @@ perf_mlperf_missing_data() {
     esac
 }
 
-# Fill <benchmark>'s missing data once, for this batch and the later ones:
-# flux1 only, from MLPERF_FLUX1_SOURCE or with MLPERF_FLUX1_DOWNLOAD=1 (see
-# the top). Returns non-zero when there is nothing to fill it from.
+# Whether the runner can fill <benchmark>'s missing data: flux1 only, from
+# MLPERF_FLUX1_SOURCE or with MLPERF_FLUX1_DOWNLOAD=1 (see the top).
+perf_mlperf_can_fill() {
+    [ "$1" = flux1 ] && { [ -n "$MLPERF_FLUX1_SOURCE" ] || [ "$MLPERF_FLUX1_DOWNLOAD" = 1 ]; }
+}
+
+# Fill <benchmark>'s missing data once, for this batch and the later ones.
+# Returns the copy's or download's exit status.
 perf_mlperf_fill_data() {
     local benchmark="$1" datadir scripts="$PRIMUS_PATH/examples/mlperf/$1/scripts"
-    [ "$benchmark" = flux1 ] || return 1
     datadir=$(perf_mlperf_data_dirs "$benchmark")
     if [ -n "$MLPERF_FLUX1_SOURCE" ]; then
         echo "[INFO] mlperf/flux1: copying the dataset from $MLPERF_FLUX1_SOURCE to $datadir (once; resumable)"
         DATADIR="$MLPERF_FLUX1_SOURCE" FLUX_LOCAL_DATADIR="$datadir" bash "$scripts/stage_dataset_local.sh"
-    elif [ "$MLPERF_FLUX1_DOWNLOAD" = 1 ]; then
+    else
         echo "[INFO] mlperf/flux1: downloading the dataset (2.4 TB) to $datadir (once)"
         PREPROCESSED_PATH="$datadir" bash "$scripts/download_ref_data.sh"
-    else
-        return 1
     fi
 }
 
@@ -175,7 +182,7 @@ perf_mlperf_exp() {
 
 # Checked before anything launches. Sets PERF_MLPERF_COUNT.
 perf_mlperf_prepare() {
-    local f benchmark bad=0 missing exp cfg
+    local f benchmark bad=0 missing exp cfg rc to_fill=()
     PERF_MLPERF_COUNT=0
     for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
         [ -n "$(perf_mlperf_benchmark "$f")" ] && PERF_MLPERF_COUNT=$((PERF_MLPERF_COUNT + 1))
@@ -218,15 +225,26 @@ perf_mlperf_prepare() {
         fi
         if [ "$DRY_RUN" != 1 ]; then
             missing=$(perf_mlperf_missing_data "$benchmark")
-            if [ -n "$missing" ] && perf_mlperf_fill_data "$benchmark"; then
-                missing=$(perf_mlperf_missing_data "$benchmark")
-            fi
-            if [ -n "$missing" ]; then
+            if [ -n "$missing" ] && perf_mlperf_can_fill "$benchmark"; then
+                to_fill+=( "$benchmark" )
+            elif [ -n "$missing" ]; then
                 echo "[ERROR] mlperf/$benchmark: data not staged under MLPERF_DATA_ROOT=$MLPERF_DATA_ROOT: missing $missing" >&2
                 [ "$benchmark" = flux1 ] &&
                     echo "        Set MLPERF_FLUX1_SOURCE=<a complete copy> to copy it there, or MLPERF_FLUX1_DOWNLOAD=1 to download it (2.4 TB), once." >&2
                 bad=$((bad + 1))
             fi
+        fi
+    done
+    [ "$bad" -eq 0 ] || return 1
+
+    # The fills take minutes to hours: only once every other check passed.
+    for benchmark in ${to_fill[@]+"${to_fill[@]}"}; do
+        perf_mlperf_fill_data "$benchmark"
+        rc=$?
+        missing=$(perf_mlperf_missing_data "$benchmark")
+        if [ "$rc" -ne 0 ] || [ -n "$missing" ]; then
+            echo "[ERROR] mlperf/$benchmark: filling $(perf_mlperf_data_dirs "$benchmark") failed (exit $rc)${missing:+; still missing $missing}. The next batch tries again." >&2
+            bad=$((bad + 1))
         fi
     done
     [ "$bad" -eq 0 ] || return 1
