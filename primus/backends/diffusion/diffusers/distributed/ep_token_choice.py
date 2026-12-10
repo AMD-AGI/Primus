@@ -47,9 +47,10 @@ at EP2, EP4 and EP8 with and without activation checkpointing, and the EP x CP c
 the mutant tests ran on CPU only.
 
 **Load-balance metrics** (``primus_diffusion_moe.metrics: off | brief | detailed``, ``metrics_interval``; default off). Names:
-``moe_load_max_over_mean`` (worst layer), ``moe_load_cv``, ``moe_empty_expert_frac``, ``moe_aux_loss`` (with ``aux_loss_coeff``),
-``moe_bias_abs_max`` / ``moe_bias_std`` (with ``bias_update_factor``); ``detailed`` adds ``moe_l<i>_<stat>``, ``moe_l<i>_tokens`` and the busiest / least
-busy ``DETAILED_K`` experts per layer (``moe_l<i>_top<j>_expert`` / ``_tokens``, ``..._bottom<j>_...``), a bounded key count
+``moe/load_max_over_mean`` (worst layer), ``moe/cv_mean``, ``moe/dead_expert_frac_mean`` (the two AutoModel names), ``moe/aux_loss`` (with ``aux_loss_coeff``),
+``moe/bias_abs_max`` / ``moe/bias_std`` (with ``bias_update_factor``); ``detailed`` adds ``moe/layer_<i>/<stat>`` (``cv``, ``dead_expert_frac``,
+``load_max_over_mean``, ...), ``moe/layer_<i>/tokens`` and the busiest / least
+busy ``DETAILED_K`` experts per layer (``moe/layer_<i>/top<j>_expert`` / ``_tokens``, ``.../bottom<j>_...``), a bounded key count
 ``L * (7 + 4 * DETAILED_K)`` independent of the number of experts. Counts are tokens x top-k of the step, summed over micro-batches and over the dp x cp group (one packed
 all-reduce shared with the bias update); the aux value is averaged. One host read (``.tolist()``) per report step, in ``on_step_end``.
 
@@ -684,7 +685,20 @@ def routed_checkpoint(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 
 # --------------------------------------------------------------------------------------------- load-balance metrics
 
-METRIC_PREFIX = "moe_"
+METRIC_PREFIX = "moe/"
+
+#: logged names follow AutoModel's ``moe/...`` vocabulary where the statistic is the same (CV, dead-expert fraction); the rest live in the
+#: same ``moe/`` namespace. This is the single place that spells the names.
+_BRIEF_NAME = {"load_cv": "cv_mean", "empty_expert_frac": "dead_expert_frac_mean"}
+_LAYER_STAT_NAME = {"load_cv": "cv", "empty_expert_frac": "dead_expert_frac"}
+
+
+def brief_metric_name(stat: str) -> str:
+    return f"{METRIC_PREFIX}{_BRIEF_NAME.get(stat, stat)}"
+
+
+def layer_metric_name(layer: int, stat: str) -> str:
+    return f"{METRIC_PREFIX}layer_{layer}/{_LAYER_STAT_NAME.get(stat, stat)}"
 
 
 def balance_stats(
@@ -735,16 +749,16 @@ DETAILED_K = 3
 def metrics_vector(
     stats: Dict[str, torch.Tensor], loads: torch.Tensor, mode: str
 ) -> Tuple[List[str], torch.Tensor]:
-    """Names and one packed device vector (one host read at report steps) of the metrics of ``mode``: ``brief`` = ``moe_<stat>`` folded
-    over layers; ``detailed`` adds, per layer ``i``, ``moe_l<i>_<stat>``, the layer's token total ``moe_l<i>_tokens`` and the
-    ``DETAILED_K`` busiest / least busy experts ``moe_l<i>_top<j>_expert`` / ``_tokens`` and ``moe_l<i>_bottom<j>_expert`` / ``_tokens``.
+    """Names and one packed device vector (one host read at report steps) of the metrics of ``mode``: ``brief`` = ``moe/<stat>`` folded
+    over layers; ``detailed`` adds, per layer ``i``, ``moe/layer_<i>/<stat>``, the layer's token total ``moe/layer_<i>/tokens`` and the
+    ``DETAILED_K`` busiest / least busy experts ``moe/layer_<i>/top<j>_expert`` / ``_tokens`` and ``moe/layer_<i>/bottom<j>_expert`` / ``_tokens``.
     """
     names: List[str] = []
     parts: List[torch.Tensor] = []
     for key, fold in _BRIEF_FOLD.items():
         if key in stats:
             v = stats[key]
-            names.append(f"{METRIC_PREFIX}{key}")
+            names.append(brief_metric_name(key))
             parts.append((v.max() if fold == "max" else v.mean()).reshape(1))
     if mode == "detailed":
         loads = loads.float()
@@ -755,15 +769,15 @@ def metrics_vector(
         total = loads.sum(dim=1)
         for layer in range(loads.shape[0]):
             for key, v in stats.items():
-                names.append(f"{METRIC_PREFIX}l{layer}_{key}")
+                names.append(layer_metric_name(layer, key))
                 parts.append(v[layer].reshape(1))
-            names.append(f"{METRIC_PREFIX}l{layer}_tokens")
+            names.append(layer_metric_name(layer, "tokens"))
             parts.append(total[layer].reshape(1))
             for tag, vals, idx in (("top", top_v, top_i), ("bottom", bot_v, bot_i)):
                 for r in range(k):
-                    names.append(f"{METRIC_PREFIX}l{layer}_{tag}{r}_expert")
+                    names.append(layer_metric_name(layer, f"{tag}{r}_expert"))
                     parts.append(idx[layer, r].float().reshape(1))
-                    names.append(f"{METRIC_PREFIX}l{layer}_{tag}{r}_tokens")
+                    names.append(layer_metric_name(layer, f"{tag}{r}_tokens"))
                     parts.append(vals[layer, r].reshape(1))
     return names, torch.cat(parts)
 

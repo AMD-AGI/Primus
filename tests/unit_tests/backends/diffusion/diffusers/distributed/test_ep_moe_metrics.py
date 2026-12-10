@@ -58,12 +58,21 @@ def test_brief_vector_folds_the_worst_layer_for_imbalance_and_the_mean_for_the_r
     got = dict(zip(names, vec.tolist()))
     assert got == pytest.approx(
         {
-            "moe_load_max_over_mean": 2.0,
-            "moe_load_cv": 0.5,
-            "moe_empty_expert_frac": 0.25,
-            "moe_aux_loss": 1.25,
+            "moe/load_max_over_mean": 2.0,
+            "moe/cv_mean": 0.5,
+            "moe/dead_expert_frac_mean": 0.25,
+            "moe/aux_loss": 1.25,
         }
     )
+
+
+def test_detailed_names_follow_automodel_cv_and_dead_fraction_vocabulary():
+    loads = torch.tensor([[4.0, 0.0], [2.0, 2.0]])
+    names, vec = tc.metrics_vector(tc.balance_stats(loads, None, None), loads, "detailed")
+    got = dict(zip(names, vec.tolist()))
+    assert got["moe/layer_0/cv"] == pytest.approx(1.0) and got["moe/layer_1/cv"] == 0.0
+    assert got["moe/layer_0/dead_expert_frac"] == 0.5 and got["moe/layer_1/dead_expert_frac"] == 0.0
+    assert not [n for n in names if not n.startswith("moe/")]
 
 
 def test_detailed_vector_adds_per_layer_values_and_the_busiest_and_least_busy_experts():
@@ -71,16 +80,18 @@ def test_detailed_vector_adds_per_layer_values_and_the_busiest_and_least_busy_ex
     names, vec = tc.metrics_vector(tc.balance_stats(loads, None, None), loads, "detailed")
     got = dict(zip(names, vec.tolist()))
     assert (
-        got["moe_l0_tokens"] == 4.0 and got["moe_l0_top0_expert"] == 0.0 and got["moe_l0_top0_tokens"] == 3.0
+        got["moe/layer_0/tokens"] == 4.0
+        and got["moe/layer_0/top0_expert"] == 0.0
+        and got["moe/layer_0/top0_tokens"] == 3.0
     )
     assert (
-        got["moe_l0_bottom0_expert"] == 1.0
-        and got["moe_l0_bottom0_tokens"] == 1.0
-        and got["moe_l1_top1_tokens"] == 2.0
+        got["moe/layer_0/bottom0_expert"] == 1.0
+        and got["moe/layer_0/bottom0_tokens"] == 1.0
+        and got["moe/layer_1/top1_tokens"] == 2.0
     )
-    assert got["moe_l0_load_max_over_mean"] == 1.5 and got["moe_l1_load_max_over_mean"] == 1.0
+    assert got["moe/layer_0/load_max_over_mean"] == 1.5 and got["moe/layer_1/load_max_over_mean"] == 1.0
     assert (
-        got["moe_load_max_over_mean"] == 1.5 and "moe_aux_loss" not in got and "moe_bias_abs_max" not in got
+        got["moe/load_max_over_mean"] == 1.5 and "moe/aux_loss" not in got and "moe/bias_abs_max" not in got
     )
 
 
@@ -92,7 +103,7 @@ def test_the_detailed_key_count_does_not_grow_with_the_number_of_experts():
         counts[experts] = len(names)
         assert len(names) == len(vec) == len(set(names))
         got = dict(zip(names, vec.tolist()))
-        assert got["moe_l3_top0_expert"] == experts - 1 and got["moe_l3_bottom0_expert"] == 0
+        assert got["moe/layer_3/top0_expert"] == experts - 1 and got["moe/layer_3/bottom0_expert"] == 0
     assert (
         counts[8] == counts[128] == counts[256]
     )  # the old L * E table was 24 * 256 = 6144 keys at 256 experts
@@ -171,11 +182,11 @@ def test_brief_metrics_equal_a_manual_count_of_the_routing(fresh_options):
             loads[i] += torch.bincount(idx.flatten(), minlength=8).float()
             x = x + layer(x)[0]
     want = tc.balance_stats(loads, None, None)
-    assert metrics["moe_load_max_over_mean"] == pytest.approx(float(want["load_max_over_mean"].max()))
-    assert metrics["moe_load_cv"] == pytest.approx(float(want["load_cv"].mean()))
-    assert metrics["moe_empty_expert_frac"] == pytest.approx(float(want["empty_expert_frac"].mean()))
-    assert metrics["moe_aux_loss"] > 0 and "moe_bias_abs_max" in metrics
-    assert metrics["moe_bias_abs_max"] == pytest.approx(0.1)  # one update of +-factor after the first step
+    assert metrics["moe/load_max_over_mean"] == pytest.approx(float(want["load_max_over_mean"].max()))
+    assert metrics["moe/cv_mean"] == pytest.approx(float(want["load_cv"].mean()))
+    assert metrics["moe/dead_expert_frac_mean"] == pytest.approx(float(want["empty_expert_frac"].mean()))
+    assert metrics["moe/aux_loss"] > 0 and "moe/bias_abs_max" in metrics
+    assert metrics["moe/bias_abs_max"] == pytest.approx(0.1)  # one update of +-factor after the first step
     assert torch.equal(
         cb.last_loads.float(), loads
     )  # counts are the tokens x k over both micro-batches, not a mean
@@ -189,8 +200,8 @@ def test_the_report_interval_and_the_detailed_keys(fresh_options):
     cb.on_train_begin(trainer)
     assert _step(cb, trainer, net, 1) == {}
     got = _step(cb, trainer, net, 2)
-    assert "moe_l1_top0_tokens" in got and "moe_l0_load_max_over_mean" in got
-    assert got["moe_l0_tokens"] == 2 * 30 * 2
+    assert "moe/layer_1/top0_tokens" in got and "moe/layer_0/load_max_over_mean" in got
+    assert got["moe/layer_0/tokens"] == 2 * 30 * 2
     assert _step(cb, trainer, net, 3) == {}
     assert cb._pending is None  # nothing left to read between report steps
 

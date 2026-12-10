@@ -210,12 +210,12 @@ def _case(rank, world, result_dir, spec):
         hist = t.loop.history
         if metrics != "off":
             for h in hist:
-                assert h["moe_load_cv"] >= 0 and 0 <= h["moe_empty_expert_frac"] <= 1
+                assert h["moe/cv_mean"] >= 0 and 0 <= h["moe/dead_expert_frac_mean"] <= 1
                 # tokens x top-k of the step, summed over micro-batches (2) and the dp x cp group
-                assert h["moe_l0_tokens"] == 2 * 2 * ep_worker.N_TOKENS * world, h["moe_l0_tokens"]
-                assert h["moe_l0_top0_tokens"] >= h["moe_l0_bottom0_tokens"]
+                assert h["moe/layer_0/tokens"] == 2 * 2 * ep_worker.N_TOKENS * world, h["moe/layer_0/tokens"]
+                assert h["moe/layer_0/top0_tokens"] >= h["moe/layer_0/bottom0_tokens"]
             if aux:
-                assert all("moe_aux_loss" in h for h in hist)
+                assert all("moe/aux_loss" in h for h in hist)
         else:
             assert not any(k.startswith("moe_") for h in hist for k in h)
         allv = [None] * world
