@@ -17,7 +17,8 @@ figures instead (host time would be enqueue time), resolved a step late. The fir
 
 Samples per step = this rank's micro-batch sizes (all of the step's ``trainer.step_batches``, each counted with its
 own shapes) x data-parallel size; FLOPs per GPU divide the whole job's model FLOPs by the world size, so
-context-parallel ranks (which share samples) count correctly. Other data-parallel ranks are assumed to see the same
+context-parallel and tensor-parallel ranks (which share samples; the data-parallel size excludes both, the world size
+includes them, so each GPU is credited 1/(cp x tp) of a sample's model FLOPs) count correctly. Other data-parallel ranks are assumed to see the same
 shapes: with bucketed or variable-size data the figure is an estimate. The peak is the device's dense peak for
 the precision of the linears (``primus_diffusion_precision.linear``: bf16, fp8 or fp4 row) unless ``peak_dtype`` or
 ``peak_tflops`` is set.
