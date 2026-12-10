@@ -7,10 +7,9 @@
 #
 # Build the HyperSim 20% folder and its train / held-out split for the WorldMirror benchmark.
 #
-#   MANIFEST=/data/hywm-3dwm-subset20/_subset_manifest_hypersim.dryrun.json \
-#   FRAME_CACHE=/data/hywm-3dwm-sub20/hypersim \
-#   OUT=/data/hypersim_sub20 \
-#   bash examples/vision/benchmark/prepare_hypersim.sh
+#   OUT=/data/hypersim_sub20 bash examples/vision/benchmark/prepare_hypersim.sh
+#
+# MANIFEST and FRAME_CACHE default to the copies in examples/vision/benchmark/subset/ (no download needed).
 #
 # Step 1 downloads only the needed frames of the 131 HyperSim scenes from Apple (range requests, nothing large is
 #        stored) and converts them to <OUT>/hypersim/<scene>/<cam>/NNNNNN_{rgb.png,depth.npy,cam.npz}.
@@ -20,13 +19,16 @@
 #
 # Then train with HYPERSIM_TRAIN_DIR=<OUT>/split/train and HYPERSIM_VAL_DIR=<OUT>/split/val.
 #
-# MANIFEST is the subset manifest from https://huggingface.co/datasets/amd/hywm-3dwm-subset20.
-# FRAME_CACHE is a folder that holds that subset's cached_metadata_hypersim_{train,test}.h5 (the frame ids).
+# MANIFEST: the HyperSim part of the 20% subset manifest (the 152 selected sub-scenes). Copied from the
+#           HunyuanWorld-Mirror 20% subset (amd/hywm-3dwm-subset20) into subset/hypersim_manifest.json.
+# FRAME_CACHE: the frame ids of every sub-scene, as subset/frame_lists.json (made by subset/make_frame_lists.py
+#           from the subset's cached_metadata_hypersim_{train,test}.h5).
 
 set -euo pipefail
 
-MANIFEST=${MANIFEST:?set MANIFEST}
-FRAME_CACHE=${FRAME_CACHE:?set FRAME_CACHE}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+MANIFEST=${MANIFEST:-$HERE/subset/hypersim_manifest.json}
+FRAME_CACHE=${FRAME_CACHE:-$HERE/subset/frame_lists.json}
 OUT=${OUT:?set OUT}
 WORKERS=${WORKERS:-8}
 

@@ -7,8 +7,8 @@
 """Build the HyperSim 20% training folder from Apple's public scene zips.
 
     python -m primus.backends.vision.data_prep.hypersim \
-        --manifest /data/hywm-3dwm-subset20/_subset_manifest_hypersim.dryrun.json \
-        --frame-cache /data/hywm-3dwm-sub20/hypersim \
+        --manifest examples/vision/benchmark/subset/hypersim_manifest.json \
+        --frame-cache examples/vision/benchmark/subset/frame_lists.json \
         --out /data/hypersim_sub20 --workers 8
 
 What it builds
@@ -19,8 +19,9 @@ What it builds
 Which scenes and frames
     ``--manifest`` is the HunyuanWorld-Mirror 20% subset manifest (``selected_scenes`` is a list of
     ``<scene>/<cam>``; 152 sub-scenes in 131 scenes, chosen with seed 42 by the subset authors).
-    ``--frame-cache`` is the folder holding the subset's ``cached_metadata_hypersim_{train,test}.h5``. Those
-    files list the exact frame ids of every sub-scene, so the rebuilt folder has the same frames.
+    ``--frame-cache`` is ``subset/frame_lists.json`` (or a folder with the subset's
+    ``cached_metadata_hypersim_{train,test}.h5``). Both list the exact frame ids of every sub-scene, so the rebuilt
+    folder has the same frames.
 
 Where the pixels come from
     Apple's scene zips (``SCENE_URL``, 2 to 8 GB each, entries stored uncompressed). The zip is opened over
@@ -227,11 +228,26 @@ def convert_scene(src: str, scene: str, frames_by_cam: dict, out_root: str, came
     ]
 
 
-def frames_from_cache(cache_dir: str) -> dict:
-    """``{scene: {cam: {frame ids}}}`` from the subset's ``cached_metadata_hypersim_{train,test}.h5``."""
+def frames_from_cache(cache: str) -> dict:
+    """``{scene: {cam: {frame ids}}}`` for the frame lists of the subset.
+
+    ``cache`` is either a ``frame_lists.json`` file (what the repo ships, see ``subset/make_frame_lists.py``) or a
+    folder with the subset's ``cached_metadata_hypersim_{train,test}.h5`` files.
+    """
+    by_scene: dict = collections.defaultdict(lambda: collections.defaultdict(set))
+    if cache.endswith(".json"):
+        with open(cache) as handle:
+            sub_scenes = json.load(handle)["sub_scenes"]
+        for key, frame_ids in sub_scenes.items():
+            scene, cam = key.split("/")  # "<scene>/<cam>"
+            by_scene[scene][cam].update(int(f) for f in frame_ids)
+        if not by_scene:
+            raise FileNotFoundError(f"No sub-scenes in {cache}")
+        return by_scene
+
     import h5py
 
-    by_scene: dict = collections.defaultdict(lambda: collections.defaultdict(set))
+    cache_dir = cache
     for split in ("train", "test"):
         path = os.path.join(cache_dir, f"cached_metadata_hypersim_{split}.h5")
         if not os.path.exists(path):
@@ -265,7 +281,11 @@ def plan_jobs(manifest_path: str, cache_dir: str, only_scenes: list[str] | None 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--manifest", required=True, help="_subset_manifest_hypersim*.json")
-    parser.add_argument("--frame-cache", required=True, help="folder with cached_metadata_hypersim_*.h5")
+    parser.add_argument(
+        "--frame-cache",
+        required=True,
+        help="frame_lists.json, or a folder with cached_metadata_hypersim_*.h5",
+    )
     parser.add_argument("--out", required=True)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--scenes", nargs="*", default=None, help="only these scenes (for a test)")

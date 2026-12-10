@@ -147,3 +147,18 @@ def test_scene_with_skew_is_excluded(tmp_path):
         "unused.zip", "ai_002_002", {"cam_00": [0]}, str(tmp_path / "o"), str(csv_path)
     )
     assert stats[0]["excluded"] is True
+
+
+def test_frame_lists_json_gives_the_same_plan_as_the_h5_cache(tmp_path):
+    for split, items in {"train": [(0, 0), (0, 1)], "test": [(1, 5)]}.items():
+        with h5py.File(tmp_path / f"cached_metadata_hypersim_{split}.h5", "w") as handle:
+            handle["scenes"] = np.array([b"ai_001_001/cam_00", b"ai_001_001/cam_01"])
+            handle["sceneids"] = np.array([sid for sid, _ in items])
+            handle["images"] = np.array([f"{fid:06d}_rgb.png".encode() for _, fid in items])
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"selected_scenes": ["ai_001_001/cam_00", "ai_009_009/cam_00"]}))
+    from_h5 = hypersim.plan_jobs(str(manifest), str(tmp_path))
+
+    lists = tmp_path / "frame_lists.json"
+    lists.write_text(json.dumps({"sub_scenes": {"ai_001_001/cam_00": [1, 0], "ai_001_001/cam_01": [5]}}))
+    assert hypersim.plan_jobs(str(manifest), str(lists)) == from_h5 == {"ai_001_001": {"cam_00": [0, 1]}}

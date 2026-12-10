@@ -167,15 +167,14 @@ Run everything from the Primus root, inside the Primus container, on a node with
 GPUs. `h5py`, `Pillow` and `numpy` must be importable (the vision requirements
 install them). Stage 2 also needs `VISION_BUILD_GSPLAT=1` once.
 
-**Step 1. Build the data (once, about 57 GB).** `MANIFEST` is the HyperSim
-manifest of the 20% subset, and `FRAME_CACHE` is the folder with its
-`cached_metadata_hypersim_{train,test}.h5` frame lists. Both come from the
-[`amd/hywm-3dwm-subset20`](https://huggingface.co/datasets/amd/hywm-3dwm-subset20)
-subset.
+**Step 1. Build the data (once, about 57 GB).** The script needs two small
+files from the 20% subset, and the repo already has both in
+`examples/vision/benchmark/subset/`: the HyperSim manifest (the 152 sub-scenes) and
+`frame_lists.json` (the frame ids of each sub-scene). They come from
+[`amd/hywm-3dwm-subset20`](https://huggingface.co/datasets/amd/hywm-3dwm-subset20),
+which may need access. You don't need that page to build the data.
 
 ```bash
-MANIFEST=/data/hywm-3dwm-subset20/_subset_manifest_hypersim.dryrun.json \
-FRAME_CACHE=/data/hywm-3dwm-sub20/hypersim \
 OUT=/data/hypersim_sub20 \
 bash examples/vision/benchmark/prepare_hypersim.sh
 ```

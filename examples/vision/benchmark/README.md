@@ -17,9 +17,7 @@ stage, with no checkpoint selection. Each run writes its loss curves to `metrics
 ## Run it
 
 ```bash
-# 1. Build the data and the train / held-out split (section 1).
-MANIFEST=/data/hywm-3dwm-subset20/_subset_manifest_hypersim.dryrun.json \
-FRAME_CACHE=/data/hywm-3dwm-sub20/hypersim \
+# 1. Build the data and the train / held-out split (section 1). The manifest and frame lists are in subset/.
 OUT=/data/hypersim_sub20 \
 bash examples/vision/benchmark/prepare_hypersim.sh
 
@@ -69,10 +67,11 @@ angles it has not been shown.
 ### 1.1 What the 20% subset is
 
 The HunyuanWorld-Mirror authors published a stratified 20% subset of their 12-dataset training mixture
-([`amd/hywm-3dwm-subset20`](https://huggingface.co/datasets/amd/hywm-3dwm-subset20); its README describes how it was
-chosen, with seed 42). The HyperSim part is 152 of the 759 HyperSim sub-scenes. They belong to 131 scenes. The exact
-list is `selected_scenes` in the subset's `_subset_manifest_hypersim*.json`, and the frames of each sub-scene are
-listed in its `cached_metadata_hypersim_{train,test}.h5`.
+([`amd/hywm-3dwm-subset20`](https://huggingface.co/datasets/amd/hywm-3dwm-subset20), which may need access; its README
+describes how it was chosen, with seed 42). The HyperSim part is 152 of the 759 HyperSim sub-scenes. They belong to
+131 scenes. The exact list is `selected_scenes` in `subset/hypersim_manifest.json`, and the frames of each sub-scene
+are listed in `subset/frame_lists.json`. Both files are in the repo, and `subset/make_frame_lists.py` writes the JSON
+from the subset's original `.h5` files.
 
 ### 1.2 How the folder is built
 
