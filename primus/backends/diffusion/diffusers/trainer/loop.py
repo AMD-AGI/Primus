@@ -617,6 +617,8 @@ class TrainerLoop:
                     metrics["grad_norm"] = float("nan")
                 else:
                     grad_norm = self.engine.optimizer_step()
+                    # token-choice gate bias update: after the optimizer step
+                    self.ext.fire_if_present("on_optimizer_step", self, self.step + 1)
                     if sf:
                         ok = self.engine.last_step_ok
                     else:
