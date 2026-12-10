@@ -4,11 +4,15 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The parallel layout of the diffusers path: ``(dp_replicate, dp_shard, ring, ulysses, tp)``, with ``cp`` = ring x ulysses.
+"""The parallel layout of the diffusers path: ``([pp,] dp_replicate, dp_shard, ring, ulysses, tp)``, with ``cp`` = ring x ulysses.
 
-Rank layout (innermost last): ``rank = ((replicate * dp_shard + shard) * cp + cp_rank) * tp + tp_rank``, so the
-ranks of one tensor-parallel group are consecutive and share a node first. With ``tp = 1`` (the default) this is
-the four-axis ``(dp_replicate, dp_shard, ring, ulysses)`` layout, rank for rank. ``ring`` (outer) and ``ulysses``
+Rank layout (innermost last): ``rank = (((pp_rank * dp_replicate + replicate) * dp_shard + shard) * cp + cp_rank) * tp +
+tp_rank``, so the ranks of one tensor-parallel group are consecutive and share a node first. With ``pp = 1`` (the
+default) the mesh is the five-axis ``(dp_replicate, dp_shard, ring, ulysses, tp)`` mesh, rank for rank; with ``tp = 1``
+as well it is the four-axis layout without ``tp``. The pipeline axis ``pp`` is the outermost one (pipeline stages
+exchange a few activation tensors point to point, so that hop is the one that should cross nodes; tp and cp collectives
+stay innermost) and exists in the mesh only when ``pp > 1``. The ranks of one stage form the sub-layout above; the
+peers of a rank on the other stages share its ``dp_rank`` (same samples, same noise). ``ring`` (outer) and ``ulysses``
 (inner) are real axes of this one mesh; ``cp`` and ``dp_shard_cp`` are flattened from them, and the same mesh goes
 to diffusers' ``ContextParallelConfig`` (no second CP mesh exists). The CP ranks of a group are strided by ``tp``.
 
@@ -43,9 +47,12 @@ class ParallelDims:
         1  #: ring-attention part of ``cp`` (the rest, ``cp // cp_ring``, is Ulysses); the mesh axis ``ring``
     )
     tp: int = 1  #: tensor-parallel degree, the innermost mesh dimension
+    pp: int = (
+        1  #: pipeline-parallel degree (stages), the outermost mesh dimension; present in the mesh only when > 1
+    )
 
     def __post_init__(self) -> None:
-        for name in ("dp_replicate", "dp_shard", "cp", "cp_ring", "tp"):
+        for name in ("dp_replicate", "dp_shard", "cp", "cp_ring", "tp", "pp"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
         if self.cp % self.cp_ring:
@@ -56,6 +63,11 @@ class ParallelDims:
 
     @property
     def world_size(self) -> int:
+        return self.pp * self.stage_size
+
+    @property
+    def stage_size(self) -> int:
+        """Ranks of one pipeline stage (the whole world when ``pp == 1``)."""
         return self.dp_replicate * self.dp_shard * self.cp * self.tp
 
     @property
@@ -64,22 +76,39 @@ class ParallelDims:
         return self.dp_replicate * self.dp_shard
 
     def coords(self, rank: int) -> Tuple[int, int, int, int]:
-        """``(replicate, shard, cp_rank, tp_rank)`` of a global rank."""
+        """``(replicate, shard, cp_rank, tp_rank)`` of a global rank within its pipeline stage (``pp_rank`` is separate)."""
         if not 0 <= rank < self.world_size:
             raise ValueError(f"rank {rank} outside world of {self.world_size}")
+        rank = rank % self.stage_size
         tp_rank = rank % self.tp
         cp_rank = (rank // self.tp) % self.cp
         dp_index = rank // (self.tp * self.cp)
         return dp_index // self.dp_shard, dp_index % self.dp_shard, cp_rank, tp_rank
 
-    def is_mp_src(self, rank: int) -> bool:
-        """True on one rank per model-parallel (CP x TP) group: the peers hold the same outputs and provider state."""
+    def pp_rank(self, rank: int) -> int:
+        """The pipeline stage of a global rank (0 when ``pp == 1``)."""
+        if not 0 <= rank < self.world_size:
+            raise ValueError(f"rank {rank} outside world of {self.world_size}")
+        return rank // self.stage_size
+
+    def _is_cp_tp_src(self, rank: int) -> bool:
         return rank % self.tp == 0 and (rank // self.tp) % self.cp == 0
 
+    def is_mp_src(self, rank: int) -> bool:
+        """True on one rank per model-parallel (CP x TP x PP) group: the peers hold the same provider state (noise
+        generator, data position), so one of them writes it. Under PP that is the rank of stage 0; the rank that holds
+        the loss is on the last stage (:meth:`is_loss_holder`)."""
+        return self._is_cp_tp_src(rank % self.stage_size) and self.pp_rank(rank) == 0
+
+    def is_loss_holder(self, rank: int) -> bool:
+        """True on one rank per model-parallel group that holds the step's outputs: the last pipeline stage's
+        CP/TP source rank (the same rank as :meth:`is_mp_src` when ``pp == 1``)."""
+        return self._is_cp_tp_src(rank % self.stage_size) and self.pp_rank(rank) == self.pp - 1
+
     def dp_rank(self, rank: int) -> int:
-        """Index among the data-parallel ranks (the sample stream this rank reads): the CP and TP peers of a rank
-        share it."""
-        return rank // (self.cp * self.tp)
+        """Index among the data-parallel ranks (the sample stream this rank reads): the CP and TP peers of a rank, and
+        its pipeline peers on the other stages, share it."""
+        return (rank % self.stage_size) // (self.cp * self.tp)
 
 
 def resolve_dims(
@@ -89,21 +118,22 @@ def resolve_dims(
     dp_shard: Optional[int] = None,
     cp_ring: int = 1,
     tp: int = 1,
+    pp: int = 1,
 ) -> ParallelDims:
     """Fill in ``dp_shard`` (the remainder of the world) and check the product."""
-    if dp_replicate < 1 or cp < 1 or tp < 1:
-        raise ValueError("dp_replicate, cp and tp must be >= 1")
+    if dp_replicate < 1 or cp < 1 or tp < 1 or pp < 1:
+        raise ValueError("dp_replicate, cp, tp and pp must be >= 1")
     if dp_shard is None or dp_shard <= 0:
-        if world_size % (dp_replicate * cp * tp):
+        if world_size % (dp_replicate * cp * tp * pp):
             raise ValueError(
                 f"world size {world_size} is not divisible by dp_replicate ({dp_replicate}) x cp ({cp}) "
-                f"x tp ({tp})"
+                f"x tp ({tp}) x pp ({pp})"
             )
-        dp_shard = world_size // (dp_replicate * cp * tp)
-    dims = ParallelDims(dp_replicate, dp_shard, cp, cp_ring, tp)
+        dp_shard = world_size // (dp_replicate * cp * tp * pp)
+    dims = ParallelDims(dp_replicate, dp_shard, cp, cp_ring, tp, pp)
     if dims.world_size != world_size:
         raise ValueError(
-            f"dp_replicate ({dp_replicate}) x dp_shard ({dp_shard}) x cp ({cp}) x tp ({tp}) = "
+            f"dp_replicate ({dp_replicate}) x dp_shard ({dp_shard}) x cp ({cp}) x tp ({tp}) x pp ({pp}) = "
             f"{dims.world_size} does not match the world size {world_size}"
         )
     return dims
@@ -112,7 +142,7 @@ def resolve_dims(
 @dataclass
 class ParallelMesh:
     dims: ParallelDims
-    mesh: Any  # DeviceMesh with dims (dp_replicate, dp_shard, ring, ulysses, tp) and the flattened cp, dp_shard_cp, dp; None for one rank
+    mesh: Any  # DeviceMesh with dims ([pp,] dp_replicate, dp_shard, ring, ulysses, tp) and the flattened cp, dp_shard_cp, dp; None for one rank
     rank: int = 0
 
     @property
@@ -122,6 +152,28 @@ class ParallelMesh:
     @property
     def dp_size(self) -> int:
         return self.dims.dp_size
+
+    @property
+    def pp_rank(self) -> int:
+        return self.dims.pp_rank(self.rank)
+
+    @property
+    def is_first_stage(self) -> bool:
+        return self.pp_rank == 0
+
+    @property
+    def is_last_stage(self) -> bool:
+        return self.pp_rank == self.dims.pp - 1
+
+    @property
+    def pp_mesh(self) -> Any:
+        """The 1-D pipeline sub-mesh (``None`` without PP or on one rank)."""
+        return None if self.mesh is None or self.dims.pp == 1 else self.mesh["pp"]
+
+    @property
+    def pp_group(self) -> Any:
+        """The process group of this rank's pipeline peers (same replica, cp and tp coordinates, one rank per stage)."""
+        return None if self.mesh is None or self.dims.pp == 1 else self.mesh["pp"].get_group()
 
     @property
     def fsdp_mesh(self) -> Any:
@@ -165,11 +217,11 @@ def build_mesh(dims: ParallelDims, device_type: str = "cuda") -> ParallelMesh:
         return ParallelMesh(dims, None, rank)
     if not initialized:
         raise RuntimeError("torch.distributed must be initialized before building the mesh")
-    mesh = init_device_mesh(
-        device_type,
-        (dims.dp_replicate, dims.dp_shard, dims.cp_ring, dims.cp // dims.cp_ring, dims.tp),
-        mesh_dim_names=("dp_replicate", "dp_shard", "ring", "ulysses", "tp"),
-    )
+    shape = (dims.dp_replicate, dims.dp_shard, dims.cp_ring, dims.cp // dims.cp_ring, dims.tp)
+    names = ("dp_replicate", "dp_shard", "ring", "ulysses", "tp")
+    if dims.pp > 1:  # the pipeline axis is outermost; with pp = 1 the mesh is the one it always was
+        shape, names = (dims.pp,) + shape, ("pp",) + names
+    mesh = init_device_mesh(device_type, shape, mesh_dim_names=names)
     # ``ring`` and ``ulysses`` are real axes (diffusers' ContextParallelConfig indexes mesh["ring"] and
     # mesh["ulysses"] on the mesh it is given); ``cp`` and ``dp_shard_cp`` are flattened views of them.
     mesh["ring", "ulysses"]._flatten("cp")
