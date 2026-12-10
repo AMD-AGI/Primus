@@ -72,7 +72,11 @@ def test_an_omitted_global_step_records_the_loop_step(tmp_path):
 # ------------------------------------------------------------------ resume on more data-parallel ranks
 def _pmesh(dp_rank, dp_size=2):
     return SimpleNamespace(
-        dp_rank=dp_rank, rank=dp_rank, dp_size=dp_size, dims=SimpleNamespace(cp=1), dp_group=None
+        dp_rank=dp_rank,
+        rank=dp_rank,
+        dp_size=dp_size,
+        dims=SimpleNamespace(cp=1, is_mp_src=lambda rank: True),
+        dp_group=None,
     )
 
 
