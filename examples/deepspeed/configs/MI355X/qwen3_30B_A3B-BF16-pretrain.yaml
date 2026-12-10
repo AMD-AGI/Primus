@@ -50,6 +50,7 @@ modules:
       autoep_turbo_deepep: ${PRIMUS_TURBO_DEEPEP:false}
       turbo_deepep_num_cu: ${PRIMUS_TURBO_DEEPEP_NUM_CU:80}
       autoep_turbo_grouped_gemm: ${PRIMUS_TURBO_GROUPED_GEMM:false}
+      autoep_grouped_gemm_impl: ${PRIMUS_GROUPED_GEMM_IMPL:turbo}
       deepspeed_config:
         expert_parallel:
           gate_up_impl: fused   # gate+up projections as one torch._grouped_mm

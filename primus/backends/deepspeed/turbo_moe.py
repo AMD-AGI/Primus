@@ -81,6 +81,36 @@ def turbo_grouped_swiglu_mlp(
     return turbo.ops.grouped_gemm(h, experts.w2.to(dtype), group_lens, trans_b=True)
 
 
+def gmm_grouped_swiglu_mlp(
+    experts: Any, x: torch.Tensor, tokens_per_expert: torch.Tensor, probs: torch.Tensor
+) -> torch.Tensor:
+    """Same math as :func:`turbo_grouped_swiglu_mlp`, using ``grouped_gemm.ops.gmm``.
+
+    That is the per-expert hipBLASLt path of Megatron's legacy grouped GEMM. It needs host
+    group sizes (one sync per call, as in Megatron) and handles experts with zero rows
+    correctly. Turbo's HIPBLASLT grouped-GEMM backend gives wrong fwd/dgrad results there, and
+    skewed routing produces such experts regularly.
+    """
+    from grouped_gemm.ops import gmm
+
+    from primus.backends.deepspeed.swiglu_probs import swiglu_with_probs
+
+    dtype = x.dtype
+    w13 = torch.cat([experts.w1.to(dtype), experts.w3.to(dtype)], dim=1)  # [E, 2I, H]: [gate | up]
+    w2 = experts.w2.to(dtype)  # [E, H, I]
+    if x.shape[0] == 0:
+        # gmm rejects all-zero group sizes. Keep the weights in the graph so they get (zero) grads.
+        h = swiglu_with_probs(x @ w13[0].t(), probs.float())
+        return h @ w2[0].t()
+    batch_sizes = tokens_per_expert.to(device="cpu", dtype=torch.int64)
+    gate_up = gmm(x, w13, batch_sizes, trans_b=True)
+    h = swiglu_with_probs(gate_up, probs.float())
+    return gmm(h, w2, batch_sizes, trans_b=True)
+
+
+_EXPERT_MLP = {"turbo": turbo_grouped_swiglu_mlp, "gmm": gmm_grouped_swiglu_mlp}
+
+
 def _turbo_forward(self, hidden_states: torch.Tensor):
     """Replacement for ``AutoEPMoELayer.forward`` (bound per instance)."""
     from deepspeed.module_inject.auto_ep_layer import RouterOutput
@@ -99,7 +129,7 @@ def _turbo_forward(self, hidden_states: torch.Tensor):
     disp = self._primus_turbo_dispatcher
     rows, tokens_per_expert, row_probs = disp.token_dispatch(x, probs, indices=ro.selected_experts)
     if self._primus_turbo_grouped_gemm:
-        out = turbo_grouped_swiglu_mlp(self.experts, rows, tokens_per_expert, row_probs)
+        out = _EXPERT_MLP[self._primus_grouped_gemm_impl](self.experts, rows, tokens_per_expert, row_probs)
     else:
         counts = tokens_per_expert.to(device=rows.device, dtype=torch.int64)
         out = self.experts(rows, counts)
@@ -108,10 +138,19 @@ def _turbo_forward(self, hidden_states: torch.Tensor):
     return self._finalize_output(output, x, hidden_states, hdim)
 
 
-def enable_turbo_moe(module: torch.nn.Module, num_cu: int = 80, grouped_gemm: bool = False) -> int:
-    """Switch every AutoEP layer under ``module`` to the Turbo route; returns the layer count."""
+def enable_turbo_moe(
+    module: torch.nn.Module, num_cu: int = 80, grouped_gemm: bool = False, grouped_gemm_impl: str = "turbo"
+) -> int:
+    """Switch every AutoEP layer under ``module`` to the Turbo route; returns the layer count.
+
+    ``grouped_gemm_impl`` picks the expert GEMMs when ``grouped_gemm`` is set: ``"turbo"``
+    (Primus-Turbo grouped GEMM, device group sizes) or ``"gmm"`` (``grouped_gemm.ops.gmm``,
+    host group sizes).
+    """
     import primus_turbo.pytorch as turbo
 
+    if grouped_gemm_impl not in _EXPERT_MLP:
+        raise ValueError(f"grouped_gemm_impl must be one of {sorted(_EXPERT_MLP)}, got {grouped_gemm_impl!r}")
     layers = _autoep_layers(module)
     for layer in layers:
         check_supported(layer)
@@ -122,12 +161,13 @@ def enable_turbo_moe(module: torch.nn.Module, num_cu: int = 80, grouped_gemm: bo
             ep_group=layer.ep_group,
             deepep_use_comm_stream=False,
             deepep_num_use_cu=int(num_cu),
-            # The Turbo grouped GEMM takes device counts; DeepSpeed's experts take either.
-            deepep_use_cuda_num_tokens_per_expert=bool(grouped_gemm),
+            # The Turbo grouped GEMM takes device counts, gmm host counts; DeepSpeed's experts take either.
+            deepep_use_cuda_num_tokens_per_expert=bool(grouped_gemm) and grouped_gemm_impl == "turbo",
             deepep_async_finish=True,
             deepep_allocate_on_comm_stream=True,
         )
         layer._primus_turbo_grouped_gemm = bool(grouped_gemm)
+        layer._primus_grouped_gemm_impl = grouped_gemm_impl
         # Eager like AutoEP's own forward: regional compile must not trace into the EP path.
         layer.forward = torch.compiler.disable(types.MethodType(_turbo_forward, layer))
     return len(layers)

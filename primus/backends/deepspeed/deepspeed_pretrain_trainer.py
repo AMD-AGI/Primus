@@ -182,10 +182,12 @@ class DeepSpeedPretrainTrainer(BaseTrainer):
                     self.engine.module,
                     num_cu=int(args.turbo_deepep_num_cu),
                     grouped_gemm=bool(args.autoep_turbo_grouped_gemm),
+                    grouped_gemm_impl=getattr(args, "autoep_grouped_gemm_impl", "turbo"),
                 )
                 log_rank_0(
                     f"[DeepSpeedPretrainTrainer] AutoEP: Primus-Turbo DeepEP dispatch/combine on {n} layers "
-                    f"(num_cu={args.turbo_deepep_num_cu}, turbo grouped GEMM={bool(args.autoep_turbo_grouped_gemm)})"
+                    f"(num_cu={args.turbo_deepep_num_cu}, grouped GEMM={bool(args.autoep_turbo_grouped_gemm)}, "
+                    f"impl={getattr(args, 'autoep_grouped_gemm_impl', 'turbo')})"
                 )
             if getattr(args, "autoep_compile_non_moe", False):
                 t1 = time.time()

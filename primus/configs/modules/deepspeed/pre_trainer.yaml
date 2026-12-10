@@ -63,7 +63,10 @@ autoep_compile_non_moe: false  # regional torch.compile of non-MoE decoder work 
 # backend): intranode DeepEP dispatch/combine + fused permute instead of RCCL all-to-all.
 autoep_turbo_deepep: false
 turbo_deepep_num_cu: 80           # CUs for DeepEP kernels (64-80 best for EP8)
-autoep_turbo_grouped_gemm: false  # experts as Turbo grouped GEMMs (needs autoep_turbo_deepep)
+autoep_turbo_grouped_gemm: false  # experts as grouped GEMMs (needs autoep_turbo_deepep)
+# grouped GEMM implementation: turbo (Primus-Turbo, device group sizes) or gmm (grouped_gemm.ops.gmm,
+# per-expert hipBLASLt, host group sizes; correct with zero-row experts and fast under skewed routing)
+autoep_grouped_gemm_impl: turbo
 # other AutoEP options: deepspeed_config.expert_parallel.<option>
 deepspeed_config: {}
 

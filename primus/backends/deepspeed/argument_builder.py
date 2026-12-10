@@ -170,6 +170,10 @@ def _validate_autoep(p: Dict[str, Any], dp: int, stage: int) -> None:
     p["turbo_deepep_num_cu"] = int(p.get("turbo_deepep_num_cu", 80) or 80)
     if p["autoep_turbo_grouped_gemm"] and not p["autoep_turbo_deepep"]:
         raise ValueError("[deepspeed] autoep_turbo_grouped_gemm requires autoep_turbo_deepep: true")
+    impl = str(p.get("autoep_grouped_gemm_impl", "turbo") or "turbo").strip().lower()
+    if impl not in ("turbo", "gmm"):
+        raise ValueError(f"[deepspeed] autoep_grouped_gemm_impl must be 'turbo' or 'gmm', got {impl!r}")
+    p["autoep_grouped_gemm_impl"] = impl
     if ep < 1:
         raise ValueError(f"[deepspeed] expert_parallel_size must be >= 1, got {ep}")
     if ep > 1 and not p["autoep_enabled"]:

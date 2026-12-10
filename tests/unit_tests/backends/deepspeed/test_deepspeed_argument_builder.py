@@ -265,6 +265,7 @@ def test_autoep_enabled_accepts_env_substituted_strings(raw, expected):
         ({"autoep_enabled": True, "expert_parallel_size": 1, "autoep_turbo_deepep": True}, "expert_parallel_size > 1"),
         ({"autoep_enabled": True, "expert_parallel_size": 8, "autoep_turbo_grouped_gemm": True}, "requires autoep_turbo_deepep"),
         ({"profile": True, "profile_step_start": 5, "profile_step_end": 5}, "profile_step_start < profile_step_end"),
+        ({"autoep_grouped_gemm_impl": "cutlass"}, "'turbo' or 'gmm'"),
     ],
 )
 def test_autoep_validation(kw, match):
@@ -283,11 +284,13 @@ def test_turbo_moe_and_profile_options_parsed():
             autoep_turbo_deepep="true",
             autoep_turbo_grouped_gemm="1",
             turbo_deepep_num_cu="64",
+            autoep_grouped_gemm_impl=" GMM ",
             profile="true",
         ),
         world_size=8,
     )
     assert args.autoep_turbo_deepep is True and args.autoep_turbo_grouped_gemm is True
+    assert args.autoep_grouped_gemm_impl == "gmm"
     assert args.turbo_deepep_num_cu == 64
     assert args.profile is True and (args.profile_step_start, args.profile_step_end) == (10, 12)
     # Turbo routing is applied after deepspeed.initialize; the DeepSpeed AutoEP config is untouched.
@@ -297,4 +300,5 @@ def test_turbo_moe_and_profile_options_parsed():
 def test_turbo_moe_off_by_default():
     args = build_deepspeed_args(_params(), world_size=8)
     assert args.autoep_turbo_deepep is False and args.autoep_turbo_grouped_gemm is False
+    assert args.autoep_grouped_gemm_impl == "turbo"
     assert args.profile is False
