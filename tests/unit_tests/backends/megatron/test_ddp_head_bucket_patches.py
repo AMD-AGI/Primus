@@ -189,6 +189,19 @@ def test_patch_reaches_compute_full_param_layout(monkeypatch):
         (dict(ddp_param_gather_after_optimizer=1, optimizer_head_first=2), "-1 or >= N"),
         (dict(ddp_param_gather_after_optimizer=-1, qk_clip=True), "qk_clip"),
         (dict(ddp_param_gather_after_optimizer=-2), "-1 .all., 0 .off."),
+        (dict(ddp_param_gather_after_optimizer=-1, optimizer_head_first=-1), "optimizer_head_first must be"),
+        (
+            dict(ddp_param_gather_after_optimizer=-1, optimizer_head_first=2, optimizer_cpu_offload=True),
+            "optimizer_cpu_offload",
+        ),
+        (
+            dict(
+                ddp_param_gather_after_optimizer=-1,
+                optimizer_head_first=2,
+                use_precision_aware_optimizer=False,
+            ),
+            "use_precision_aware_optimizer",
+        ),
     ],
 )
 def test_gather_after_optimizer_refuses(kw, match):
@@ -199,6 +212,8 @@ def test_gather_after_optimizer_refuses(kw, match):
         overlap_param_gather_with_optimizer_step=False,
         warmup_train_steps=0,
         qk_clip=False,
+        optimizer_cpu_offload=False,
+        use_precision_aware_optimizer=True,
     )
     base.update(kw)
     ctx = SimpleNamespace(extra={"module_config": SimpleNamespace(params=SimpleNamespace(**base))})
@@ -258,23 +273,35 @@ class _GroupStepOpt:
         self.calls.append(stepped)
 
 
+def _te_fused_adam(**attrs):
+    """A Transformer Engine FusedAdam without running its (GPU) constructor."""
+    fused_adam = pytest.importorskip("transformer_engine.pytorch.optimizers.fused_adam")
+    inner = object.__new__(fused_adam.FusedAdam)
+    inner.capturable = False
+    inner.__dict__.update(attrs)
+    return inner
+
+
+def _torch_opt(cls, **kw):
+    return cls([torch.nn.Parameter(torch.zeros(2))], **kw)
+
+
 @pytest.mark.parametrize(
     ("config", "make_inner", "match"),
     [
-        (SimpleNamespace(), lambda ps: torch.optim.Adam(ps), None),
-        (SimpleNamespace(optimizer_cpu_offload=False), lambda ps: torch.optim.AdamW(ps), None),
-        (SimpleNamespace(), lambda ps: torch.optim.SGD(ps, lr=0.1), "SGD"),
-        (
-            SimpleNamespace(optimizer_cpu_offload=True),
-            lambda ps: torch.optim.Adam(ps),
-            "optimizer_cpu_offload",
-        ),
+        (SimpleNamespace(), lambda: _te_fused_adam(), None),
+        (SimpleNamespace(optimizer_cpu_offload=False), lambda: _te_fused_adam(), None),
+        (SimpleNamespace(), lambda: _torch_opt(torch.optim.Adam), "FusedAdam"),
+        (SimpleNamespace(), lambda: _torch_opt(torch.optim.AdamW), "AdamW"),
+        (SimpleNamespace(), lambda: _torch_opt(torch.optim.SGD, lr=0.1), "SGD"),
+        (SimpleNamespace(optimizer_cpu_offload=True), lambda: _te_fused_adam(), "optimizer_cpu_offload"),
+        (SimpleNamespace(), lambda: _te_fused_adam(capturable=True), "capturable"),
+        (SimpleNamespace(optimizer_cuda_graph=True), lambda: _te_fused_adam(), "capturable"),
     ],
-    ids=["adam", "adamw", "sgd", "cpu-offload"],
+    ids=["fused", "fused-no-offload", "adam", "adamw", "sgd", "cpu-offload", "capturable", "cuda-graph"],
 )
 def test_head_first_refuses_optimizers_it_cannot_split(config, make_inner, match):
-    inner = make_inner([torch.nn.Parameter(torch.zeros(2))])
-    reason = P.head_first_unsupported_reason(config, inner)
+    reason = P.head_first_unsupported_reason(config, make_inner())
     if match is None:
         assert reason == ""
     else:
@@ -301,26 +328,31 @@ class _FusedClipOpt(_GroupStepOpt):
     def __init__(self, groups):
         super().__init__(groups)
         self._primus_clip_norm, self._primus_clip_max_norm = None, 1.0
+        self._primus_grad_prescale = 1.0
         self.norms = []
 
     def step(self):
         try:
             if self._primus_clip_norm is None:
                 raise RuntimeError("PRIMUS_FUSED_ADAM_CLIP did not receive a device gradient norm")
-            self.norms.append((self._primus_clip_norm, self._primus_clip_max_norm))
+            self.norms.append(
+                (self._primus_clip_norm, self._primus_clip_max_norm, self._primus_grad_prescale)
+            )
             super().step()
         finally:
             self._primus_clip_norm, self._primus_clip_max_norm = None, 1.0
+            self._primus_grad_prescale = 1.0
 
 
 def test_split_optimizer_step_carries_the_fused_clip_norm():
     a, b = torch.zeros(2), torch.zeros(2)
     norm = torch.tensor([3.0])
     opt = _FusedClipOpt([{"params": [a, b]}])
-    opt._primus_clip_norm, opt._primus_clip_max_norm = norm, 0.5
+    opt._primus_clip_norm, opt._primus_clip_max_norm, opt._primus_grad_prescale = norm, 0.5, 4.0
     split_optimizer_step(opt, opt.step, {id(a)}, lambda: None)
-    assert len(opt.norms) == 2 and all(n is norm and m == 0.5 for n, m in opt.norms)
-    assert opt._primus_clip_norm is None  # cleared after the step, as one full step leaves it
+    # Both sub-steps see the same norm, clip value and gradient prescale.
+    assert len(opt.norms) == 2 and all(n is norm and m == 0.5 and k == 4.0 for n, m, k in opt.norms)
+    assert opt._primus_clip_norm is None and opt._primus_grad_prescale == 1.0  # cleared, as one full step
     assert torch.equal(a, torch.ones(2)) and torch.equal(b, torch.ones(2))
 
     # Without the carry, the second sub-step has no norm (what the head-first step did before).
@@ -329,6 +361,57 @@ def test_split_optimizer_step_carries_the_fused_clip_norm():
     opt.step()
     with pytest.raises(RuntimeError, match="did not receive a device gradient norm"):
         opt.step()
+
+
+def test_split_optimizer_step_failure_leaves_params_and_steps_unchanged():
+    a, b, c = (torch.zeros(2) for _ in range(3))
+    groups = [{"params": [a, b], "step": 5}, {"params": [c]}, {"params": []}]
+    opt = _GroupStepOpt(groups)
+    real_step, calls = opt.step, []
+
+    def failing_second():
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("boom")
+        return real_step()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        split_optimizer_step(opt, failing_second, {id(a)}, lambda: None)
+    # The head half ran, the rest did not: the structure and the step counters are what they were before.
+    assert [pg["params"] for pg in groups] == [[a, b], [c], []]
+    assert [pg.get("step") for pg in groups] == [5, None, None]
+
+    def failing_first():
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        split_optimizer_step(opt, failing_first, {id(a)}, lambda: None)
+    assert [pg["params"] for pg in groups] == [[a, b], [c], []]
+    assert [pg.get("step") for pg in groups] == [5, None, None]
+
+
+def test_split_optimizer_step_passes_arguments_and_returns_the_result():
+    a, b = torch.zeros(2), torch.zeros(2)
+    opt = _GroupStepOpt([{"params": [a, b]}])
+    seen = []
+
+    def inner(*args, **kwargs):
+        seen.append((args, kwargs))
+        return len(seen)
+
+    result = split_optimizer_step(opt, inner, {id(a)}, lambda: None, "closure", scale=2)
+    assert seen == [(("closure",), {"scale": 2})] * 2 and result == 2  # the second sub-step's result
+
+
+def test_split_optimizer_step_caches_the_partition():
+    a, b = torch.zeros(2), torch.zeros(2)
+    opt = _GroupStepOpt([{"params": [a, b]}])
+    cache = {}
+    for _ in range(2):
+        split_optimizer_step(opt, opt.step, {id(a)}, lambda: None, partition=cache)
+    ((_, _, head, rest),) = cache.values()
+    assert head == [a] and rest == [b]
+    assert opt.calls[2] == [[id(a)]] and opt.calls[3] == [[id(b)]]  # the second step used the cached lists
 
 
 # ------------------------------------------------------------------------------------------------------------
@@ -521,7 +604,7 @@ def test_split_step_te_fused_adam_bitwise():
 # ------------------------------------------------------------------------------------------------------------
 
 
-def _patched_step(monkeypatch, pgb, stub, n=-1):
+def _patched_step(monkeypatch, pgb, stub, n=-1, head_first=0):
     """``DistributedOptimizer.step_with_ready_grads`` replaced by ``stub`` and then patched; the class
     attributes are restored after the test."""
     from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
@@ -530,7 +613,9 @@ def _patched_step(monkeypatch, pgb, stub, n=-1):
     for name in ("start_param_sync", "finish_param_sync"):
         monkeypatch.setattr(cls, name, cls.__dict__[name])
     monkeypatch.setattr(DistributedOptimizer, "step_with_ready_grads", stub)
-    args = SimpleNamespace(ddp_param_gather_after_optimizer=n, overlap_param_gather=True)
+    args = SimpleNamespace(
+        ddp_param_gather_after_optimizer=n, optimizer_head_first=head_first, overlap_param_gather=True
+    )
     P.patch_param_gather_after_step(SimpleNamespace(extra={"module_config": SimpleNamespace(params=args)}))
     return DistributedOptimizer.step_with_ready_grads
 
@@ -554,6 +639,8 @@ def _optimizer(monkeypatch, pgb, chunks, **config):
         buffers=[SimpleNamespace(buckets=buckets)],
         ddp_config=SimpleNamespace(**ddp_config),
         is_stub_optimizer=config.pop("is_stub_optimizer", False),
+        config=config.pop("config", SimpleNamespace()),
+        optimizer=config.pop("optimizer", None),
     )
 
 
@@ -625,6 +712,31 @@ def test_step_refuses_reuse_grad_buf_for_mxfp8_param_ag(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "config, inner, match",
+    [
+        (dict(use_precision_aware_optimizer_no_fp8_or_ds_fp8=False), "fused", "precision-aware"),
+        (
+            dict(use_precision_aware_optimizer_no_fp8_or_ds_fp8=True, optimizer_cpu_offload=True),
+            "fused",
+            "cpu_offload",
+        ),
+        (dict(use_precision_aware_optimizer_no_fp8_or_ds_fp8=True), "adam", "FusedAdam"),
+    ],
+    ids=["not-precision-aware", "cpu-offload", "not-fused-adam"],
+)
+def test_head_first_step_refuses_unsupported_setups(monkeypatch, config, inner, match):
+    pytest.importorskip("megatron.core")
+    from megatron.core.distributed import param_and_grad_buffer as pgb
+
+    (chunk,), _ = _vpp_chunks(monkeypatch, pgb, n_chunks=1)
+    optimizer = _te_fused_adam() if inner == "fused" else _torch_opt(torch.optim.Adam)
+    opt = _optimizer(monkeypatch, pgb, [chunk], config=SimpleNamespace(**config), optimizer=optimizer)
+    step = _patched_step(monkeypatch, pgb, lambda self: pytest.fail("the step must not run"), head_first=2)
+    with pytest.raises(RuntimeError, match=match):
+        step(opt)
+
+
+@pytest.mark.parametrize(
     "config", [dict(ddp_config=dict(use_megatron_fsdp=True)), dict(is_stub_optimizer=True)]
 )
 def test_step_passes_through_for_fsdp_and_stub_optimizers(monkeypatch, config):
@@ -688,6 +800,7 @@ def _train(monkeypatch, on, steps=4):
             ddp_param_gather_after_optimizer=-1,
             optimizer_head_first=2,
             overlap_param_gather=True,
+            use_precision_aware_optimizer=True,
         )
         ctx = SimpleNamespace(extra={"module_config": SimpleNamespace(params=args)})
         P.patch_ddp_head_bucket(ctx)
@@ -736,24 +849,30 @@ def _train(monkeypatch, on, steps=4):
         assert ok
     model(torch.zeros(1, 32, device="cuda", dtype=torch.bfloat16))  # the last step's gathers land
     torch.cuda.synchronize()
-    return [p.detach().clone() for p in module.parameters()], bucket_sizes, dispatched
+    return (
+        [p.detach().clone() for p in module.parameters()],
+        bucket_sizes,
+        dispatched,
+        len(model.bucket_groups),
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_ddp_distopt_training_bitwise(monkeypatch, init_parallel_state):
     pytest.importorskip("transformer_engine")
     with monkeypatch.context() as m:
-        ref, ref_buckets, _ = _train(m, on=False)
+        ref, ref_buckets, _, _ = _train(m, on=False)
     stale = P._STALE[0]
     with monkeypatch.context() as m:
-        got, got_buckets, dispatched = _train(m, on=True)
+        got, got_buckets, dispatched, n_groups = _train(m, on=True)
     assert P._STALE[0] == stale  # every early gather was consumed by the next forward
     # 8 layers of 32*32 + 32 = 1056 elements, buckets of 4000: Megatron's first-forward bucket is the
     # remainder; with a 500-element head and ramp 2 (cuts at 500, 1500, 3500, then every 4000) the first layer
     # has a bucket of its own and the remainder moves to the tail.
     assert len(got_buckets) > len(ref_buckets) and sum(got_buckets) == sum(ref_buckets) == 8 * 1056
     assert got_buckets[-1] == 1056 and ref_buckets[-1] != 1056
-    assert dispatched and all(n > 0 for n in dispatched)  # head-first and after-step dispatches ran
+    # Every step dispatches the two head groups between the two halves of the optimizer step, then all groups.
+    assert n_groups > 2 and dispatched == [2, n_groups] * 4
     for r, g_ in zip(ref, got):
         assert torch.equal(r, g_)
 

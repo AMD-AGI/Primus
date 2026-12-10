@@ -198,66 +198,84 @@ def patch_ddp_head_bucket(ctx: PatchContext) -> None:
 
 # Attributes of the inner optimizer set before ``step`` and cleared by it: TE FusedAdam under
 # PRIMUS_FUSED_ADAM_CLIP (te_patches/fused_adam_clip_patches.py) takes the device gradient norm this way.
-_CARRIED_STEP_STATE = ("_primus_clip_norm", "_primus_clip_max_norm")
+_CARRIED_STEP_STATE = ("_primus_clip_norm", "_primus_clip_max_norm", "_primus_grad_prescale")
 
 
-def split_optimizer_step(opt, inner_step, head_ids, between):
-    """One optimizer step as two: ``inner_step()`` on the params whose ``id`` is in ``head_ids``,
-    ``between()``, then ``inner_step()`` on the rest. Adam is elementwise, so the result is the same as one
-    full step. Each param group's step counter (TE FusedAdam keeps it per group and skips empty groups)
-    advances once, as in one full step.
+def split_optimizer_step(opt, inner_step, head_ids, between, *args, partition=None, **kwargs):
+    """One optimizer step as two: ``inner_step(*args, **kwargs)`` on the params whose ``id`` is in
+    ``head_ids``, ``between()``, then ``inner_step(*args, **kwargs)`` on the rest; returns the second call's
+    result. Adam is elementwise, so the result is the same as one full step. Each param group's step counter
+    (TE FusedAdam keeps it per group and skips empty groups) advances once, as in one full step, and only if
+    both halves returned: a step that raises leaves the counters as they were.
 
     Per-step state an optimizer consumes and clears in its ``step`` (``PRIMUS_FUSED_ADAM_CLIP``'s device
-    gradient norm and clip value, ``_CARRIED_STEP_STATE``) is restored before the second sub-step, so both
-    halves clip with the same global norm, as one full step would.
+    gradient norm, clip value and gradient prescale, ``_CARRIED_STEP_STATE``) is restored before the second
+    sub-step, so both halves see the same values, as one full step would.
+
+    ``partition`` is an optional dict that keeps each group's head / rest param lists between calls (the
+    groups' param lists do not change from step to step).
     """
-    assert not getattr(opt, "capturable", False), "optimizer_head_first: capturable Adam is not supported"
     saved = [(pg, pg["params"], pg.get("step")) for pg in opt.param_groups]
     carried = {k: vars(opt)[k] for k in _CARRIED_STEP_STATE if k in vars(opt)}
+    parts = []
+    for pg, ps, _ in saved:
+        cached = partition.get(id(pg)) if partition is not None else None
+        if cached is None or cached[0] is not ps or cached[1] != len(ps):
+            cached = (
+                ps,
+                len(ps),
+                [p for p in ps if id(p) in head_ids],
+                [p for p in ps if id(p) not in head_ids],
+            )
+            if partition is not None:
+                partition[id(pg)] = cached
+        parts.append(cached)
+    done = False
     try:
-        for pg, ps, _ in saved:
-            pg["params"] = [p for p in ps if id(p) in head_ids]
-        inner_step()
+        for (pg, _, _), part in zip(saved, parts):
+            pg["params"] = part[2]
+        inner_step(*args, **kwargs)
         between()
         for k, v in carried.items():
             setattr(opt, k, v)
-        for pg, ps, st in saved:
-            pg["params"] = [p for p in ps if id(p) not in head_ids]
+        for (pg, _, st), part in zip(saved, parts):
+            pg["params"] = part[3]
             if st is None:
                 pg.pop("step", None)
             else:
                 pg["step"] = st
-        inner_step()
+        result = inner_step(*args, **kwargs)
+        done = True
+        return result
     finally:
         for pg, ps, st in saved:
             pg["params"] = ps
-            if ps:
+            if done and ps:
                 pg["step"] = (st or 0) + 1
+            elif st is None:
+                pg.pop("step", None)
+            else:
+                pg["step"] = st
 
 
 def head_first_unsupported_reason(config, inner) -> str:
     """Why :func:`split_optimizer_step` cannot split this optimizer's step, or ``""``.
 
-    The split rewrites the inner optimizer's ``param_groups`` and per-group ``step`` between two calls, which is
-    right for Transformer Engine's FusedAdam (per-group step) and torch Adam / AdamW (per-param step), not for an
-    optimizer that keeps its step state elsewhere (e.g. the CPU-offload hybrid optimizer).
+    The split rewrites the inner optimizer's ``param_groups`` and per-group ``step`` between two calls, which
+    is right for Transformer Engine's FusedAdam (a per-group step that skips empty groups). Torch Adam / AdamW
+    keep a per-param step and are not supported, nor is an optimizer that keeps its step state elsewhere (e.g.
+    the CPU-offload hybrid optimizer) or one that captures the step in a CUDA graph.
     """
     if getattr(config, "optimizer_cpu_offload", False):
         return "optimizer_cpu_offload (the hybrid CPU/GPU optimizer keeps its own step state)"
-    import torch
-
-    supported = (torch.optim.Adam, torch.optim.AdamW)
+    if getattr(inner, "capturable", False) or getattr(config, "optimizer_cuda_graph", False):
+        return "a capturable optimizer step (optimizer_cuda_graph)"
     try:
         from transformer_engine.pytorch.optimizers import FusedAdam
-
-        supported += (FusedAdam,)
     except Exception:  # pylint: disable=broad-except
-        pass
-    if not isinstance(inner, supported):
-        return (
-            f"inner optimizer {type(inner).__name__} (supported: Transformer Engine FusedAdam, "
-            "torch Adam / AdamW)"
-        )
+        return "an optimizer without Transformer Engine (only its FusedAdam is supported)"
+    if not isinstance(inner, FusedAdam):
+        return f"inner optimizer {type(inner).__name__} (supported: Transformer Engine FusedAdam)"
     return ""
 
 
@@ -378,6 +396,8 @@ def _gather_after_optimizer_enabled(ctx: PatchContext) -> bool:
     args = get_args(ctx)
     n = int(getattr(args, "ddp_param_gather_after_optimizer", 0) or 0)
     head_first = int(getattr(args, "optimizer_head_first", 0) or 0)
+    if head_first < 0:
+        raise ValueError(f"optimizer_head_first must be 0 (off) or a positive count, got {head_first}")
     if n == 0:
         if head_first > 0:
             raise ValueError("optimizer_head_first needs ddp_param_gather_after_optimizer (-1 or >= N)")
@@ -399,6 +419,11 @@ def _gather_after_optimizer_enabled(ctx: PatchContext) -> bool:
         raise ValueError("ddp_param_gather_after_optimizer is not supported with warmup_train_steps > 0")
     if head_first > 0 and 0 < n < head_first:
         raise ValueError("optimizer_head_first: N needs ddp_param_gather_after_optimizer -1 or >= N")
+    if head_first > 0:
+        if getattr(args, "optimizer_cpu_offload", False):
+            raise ValueError("optimizer_head_first is not supported with optimizer_cpu_offload")
+        if not getattr(args, "use_precision_aware_optimizer", False):
+            raise ValueError("optimizer_head_first needs use_precision_aware_optimizer: true")
     if getattr(args, "qk_clip", False):
         raise ValueError(
             "ddp_param_gather_after_optimizer is not supported with qk_clip: clip_qk rewrites the QKV weights "
@@ -457,6 +482,8 @@ def patch_param_gather_after_step(ctx: PatchContext) -> None:
         if head_first > 0:
             if getattr(self, "_primus_head_shard_ids", None) is None:
                 self._primus_head_shard_ids = head_shard_ids(self, head_first)
+                self._primus_head_groups = forward_groups(self, head_first)
+                self._primus_head_partition = {}
             opt = self.optimizer
             own = vars(opt).get("step")  # an instance-level step (e.g. a compiled one) is restored as it was
             inner_step = opt.step
@@ -464,7 +491,10 @@ def patch_param_gather_after_step(ctx: PatchContext) -> None:
                 opt,
                 inner_step,
                 self._primus_head_shard_ids,
-                lambda: dispatch_param_gathers(forward_groups(self, head_first)),
+                lambda: dispatch_param_gathers(self._primus_head_groups),
+                *a,
+                partition=self._primus_head_partition,
+                **kw,
             )
             try:
                 ok = orig(self)
