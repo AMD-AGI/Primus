@@ -79,6 +79,17 @@ bash examples/mlperf/flux1/run_with_docker.sh
 
 Each trial writes `${LOGDIR}/<DATESTAMP>_<N>.log`. The MLPerf log is `${LOGDIR}/mlperf_logging.out`.
 
+Optional settings of `run_with_docker.sh`:
+
+| Variable | Effect |
+|----------|--------|
+| `PRIMUS_HOST=<checkout>` | Mount that Primus checkout over the image's `/workspace/Primus` (default: the image's Primus) |
+| `SEED=<n>` | The same seed for every trial (default: a seed per trial, derived from `ROOT_SEED`) |
+| `CONT_LABEL=KEY=VALUE` | A docker label on the container |
+| `RUN_RUNTIME_TUNABLES=0` | Skip `runtime_tunables.sh` (host tuning through `sudo`) |
+
+`tools/perf` runs this recipe as its `mlperf` benchmark `flux1` (see [tools/perf/README.md](../../../tools/perf/README.md)).
+
 | Host | Container |
 |------|-----------|
 | this example directory | `/workspace/code` |
