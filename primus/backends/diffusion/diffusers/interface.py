@@ -134,6 +134,29 @@ class TpHeadPlan:
 
 
 @dataclass(frozen=True)
+class PpPlan:
+    """How a model is cut into pipeline stages (a plain description; the splitting code is ``distributed/pp.py``).
+
+    ``blocks`` names the ``nn.ModuleList`` of repeated blocks; the stage that owns blocks ``i..j`` keeps them in a
+    ``nn.ModuleDict`` under their original index, so every parameter keeps its full-model name. ``prologue`` names the
+    submodules and parameters only the first stage keeps (embedders), ``epilogue`` the ones only the last stage keeps
+    (output norm and projection). Everything else (parameter-free modules such as rotary tables) stays on every stage.
+
+    ``forward(model, blocks, carry, shape, first, last)`` is the stage forward: the model's own non-block glue around
+    the given ``blocks``, with the arithmetic of the stock forward. ``carry`` is the tuple the previous stage returned
+    (the first stage gets ``first_args``); a non-last stage returns the tuple the next stage takes, the last stage
+    returns the prediction. ``first_args(model, latents, timestep, conditioning)`` is what ``predict`` would pass to
+    the stock forward, as the first stage's positional arguments. ``shape`` is the latent shape (a per-stage kwarg).
+    """
+
+    blocks: str
+    prologue: Sequence[str]
+    epilogue: Sequence[str]
+    forward: Any
+    first_args: Any
+
+
+@dataclass(frozen=True)
 class QuantFilters:
     """Which ``nn.Linear`` modules a quantization swap may touch, by fully qualified name.
 
@@ -234,6 +257,10 @@ class PrimusDiffusionModel:
 
     def tp_head_plan(self) -> Optional[TpHeadPlan]:
         """Head-sharding metadata for a ``tp_plan()`` that shards attention (default ``None``: attention replicated)."""
+        return None
+
+    def pp_plan(self) -> "Optional[PpPlan]":
+        """Pipeline-parallel plan, or ``None`` (default; ``capabilities.pp`` must then be False)."""
         return None
 
     def quant_filters(self) -> QuantFilters:
