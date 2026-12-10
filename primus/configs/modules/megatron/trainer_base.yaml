@@ -240,6 +240,9 @@ eval_iters: 32
 # (Megatron checks this at startup).
 # With dataloader_type: cyclic the shuffled validation order depends on the
 # microbatch size, so a different eval_micro_batch_size can read other samples.
+# An eval_micro_batch_size different from micro_batch_size is rejected at startup
+# with turbo_sync_free_moe_stage >= 2, tp_comm_overlap or cuda_graph_impl local /
+# transformer_engine (their buffers are sized from micro_batch_size at init).
 eval_global_batch_size: null # int
 eval_micro_batch_size: null # int
 full_validation: false

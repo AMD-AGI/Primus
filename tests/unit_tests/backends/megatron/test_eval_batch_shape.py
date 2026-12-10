@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from primus.backends.megatron.training.eval_batch import (
+    eval_micro_batch_size_scope,
     get_eval_global_batch_size,
     get_eval_micro_batch_size,
     get_eval_num_microbatches,
@@ -68,6 +69,105 @@ class TestShapeHelpers:
         assert get_eval_micro_batch_size(_args(eval_micro_batch_size=0)) == 0
 
 
+class TestEvalMicroBatchSizeScope:
+    def test_sets_the_eval_value_and_restores_the_training_value(self):
+        args = _args(eval_micro_batch_size=2)
+        with eval_micro_batch_size_scope(args):
+            assert args.micro_batch_size == 2
+        assert args.micro_batch_size == 4
+
+    def test_restores_on_exception(self):
+        args = _args(eval_micro_batch_size=2)
+        with pytest.raises(RuntimeError):
+            with eval_micro_batch_size_scope(args):
+                raise RuntimeError("boom")
+        assert args.micro_batch_size == 4
+
+    @pytest.mark.parametrize("eval_size", [None, 4])
+    def test_no_change_when_unset_or_equal(self, eval_size):
+        args = _args(eval_micro_batch_size=eval_size)
+        with eval_micro_batch_size_scope(args):
+            assert args.micro_batch_size == 4
+        assert args.micro_batch_size == 4
+
+    def test_missing_eval_attribute_is_a_no_op(self):
+        args = SimpleNamespace(micro_batch_size=3)
+        with eval_micro_batch_size_scope(args):
+            assert args.micro_batch_size == 3
+        assert args.micro_batch_size == 3
+
+
+class TestEvalMicroBatchSizeStartupCheck:
+    @staticmethod
+    def _validate(**overrides):
+        from primus.backends.megatron.patches.args.rocm_arg_validation import (
+            validate_eval_micro_batch_size,
+        )
+
+        validate_eval_micro_batch_size(
+            _args(
+                eval_micro_batch_size=2,
+                turbo_sync_free_moe_stage=0,
+                tp_comm_overlap=False,
+                cuda_graph_impl="none",
+                **overrides,
+            )
+        )
+
+    def test_plain_run_passes(self):
+        self._validate()
+
+    @pytest.mark.parametrize(
+        "overrides, option",
+        [
+            (dict(turbo_sync_free_moe_stage=2), "turbo_sync_free_moe_stage"),
+            (dict(turbo_sync_free_moe_stage=3), "turbo_sync_free_moe_stage"),
+            (dict(tp_comm_overlap=True), "tp_comm_overlap"),
+            (dict(cuda_graph_impl="local"), "cuda_graph_impl=local"),
+            (dict(cuda_graph_impl="transformer_engine"), "cuda_graph_impl=transformer_engine"),
+        ],
+    )
+    def test_init_sized_buffers_are_rejected(self, overrides, option):
+        from primus.backends.megatron.patches.args.rocm_arg_validation import (
+            validate_eval_micro_batch_size,
+        )
+
+        base = dict(turbo_sync_free_moe_stage=0, tp_comm_overlap=False, cuda_graph_impl="none")
+        base.update(overrides)
+        with pytest.raises(ValueError, match=option):
+            validate_eval_micro_batch_size(_args(eval_micro_batch_size=2, **base))
+
+    @pytest.mark.parametrize("eval_size", [None, 4])
+    def test_same_micro_batch_size_passes_with_the_options_on(self, eval_size):
+        from primus.backends.megatron.patches.args.rocm_arg_validation import (
+            validate_eval_micro_batch_size,
+        )
+
+        validate_eval_micro_batch_size(
+            _args(
+                eval_micro_batch_size=eval_size,
+                turbo_sync_free_moe_stage=3,
+                tp_comm_overlap=True,
+                cuda_graph_impl="local",
+            )
+        )
+
+    @pytest.mark.parametrize("stage, impl", [(1, "none"), (0, "full_iteration")])
+    def test_stage_one_and_full_iteration_graphs_pass(self, stage, impl):
+        from primus.backends.megatron.patches.args.rocm_arg_validation import (
+            validate_eval_micro_batch_size,
+        )
+
+        validate_eval_micro_batch_size(
+            _args(
+                eval_micro_batch_size=2,
+                turbo_sync_free_moe_stage=stage,
+                tp_comm_overlap=False,
+                cuda_graph_impl=impl,
+            )
+        )
+
+
 # ---------------------------------------------------------------------------
 # primus_evaluate
 # ---------------------------------------------------------------------------
@@ -109,6 +209,10 @@ class _Schedule:
         **kwargs,
     ):
         self.calls.append((num_microbatches, micro_batch_size, collect_non_loss_data))
+        # Megatron's get_batch sizes the TP receive buffers from this.
+        from megatron.training import get_args
+
+        assert get_args().micro_batch_size == micro_batch_size
         losses = []
         for _ in range(num_microbatches):
             batch = next(data_iterator)
@@ -182,6 +286,7 @@ def evaluate_env(init_parallel_state, monkeypatch):
             config=SimpleNamespace(timers=None),
             verbose=False,
         )
+        assert args.micro_batch_size == train_mbs
         return result, args, list(schedule.calls)
 
     return run

@@ -15,6 +15,7 @@ from megatron.training import ft_integration, get_args, get_timers
 from megatron.training.utils import is_last_rank
 
 from primus.backends.megatron.training.eval_batch import (
+    eval_micro_batch_size_scope,
     get_eval_global_batch_size,
     get_eval_micro_batch_size,
     get_eval_num_microbatches,
@@ -86,7 +87,9 @@ def primus_evaluate(
     if eval_iters is None:
         eval_iters = args.eval_iters
 
-    with torch.no_grad():
+    # Megatron's get_batch sizes the TP receive buffers from args.micro_batch_size, so
+    # it must read the evaluation value for the whole pass.
+    with torch.no_grad(), eval_micro_batch_size_scope(args):
         iteration = 0
         if verbose:
             log_rank_0(f"Evaluating on {eval_iters * eval_batch_size} samples")

@@ -14,6 +14,8 @@ values. Every Primus path that sizes or reads the validation set takes the
 shape from here, so the loader and the evaluation loop agree on it.
 """
 
+from contextlib import contextmanager
+
 
 def get_eval_micro_batch_size(args) -> int:
     """Microbatch size for evaluation; the training ``micro_batch_size`` unless overridden."""
@@ -37,3 +39,22 @@ def get_eval_num_microbatches(args) -> int:
     gtp_size = getattr(args, "gtp_weight_remat_size", None) or 1
     breadth = get_eval_micro_batch_size(args) * args.data_parallel_size * gtp_size
     return get_eval_global_batch_size(args) // breadth
+
+
+@contextmanager
+def eval_micro_batch_size_scope(args):
+    """Run the body with ``args.micro_batch_size`` set to the evaluation microbatch size.
+
+    Megatron's ``pretrain_gpt.get_batch`` passes ``args.micro_batch_size`` to
+    ``get_batch_on_this_tp_rank``: tensor-parallel ranks other than 0 size their
+    receive buffers from it, while rank 0 broadcasts tensors of the size the data
+    iterator yields. When evaluation uses its own microbatch size the two must agree,
+    or the broadcast hangs. The training value is restored on exit, including on error.
+    No-op when ``eval_micro_batch_size`` is unset or equals the training value.
+    """
+    training_size = args.micro_batch_size
+    args.micro_batch_size = get_eval_micro_batch_size(args)
+    try:
+        yield
+    finally:
+        args.micro_batch_size = training_size
