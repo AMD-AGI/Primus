@@ -74,7 +74,7 @@ FSDP hook wraps each experts module as its own FSDP unit over ``ep_shard`` befor
 (FSDP2 leaves already wrapped children out of the parent's group).
 
 Refusals (``validate_ep``, at setup, one test each): a model without ``Capabilities.ep`` (the registry), context
-parallelism, HSDP (``dp_replicate > 1``), ``ddp`` / ``zero1`` sharding, quantization, LoRA, any objective but ``flow_matching``,
+parallelism (expert-choice only), HSDP (``dp_replicate > 1``), ``ddp`` / ``zero1`` sharding, quantization, LoRA, any objective but ``flow_matching``,
 explicit compile, in-loop validation sampling (sampling runs the whole model on one rank, and the experts need every EP
 rank), ``keep_*`` selective AC, ``optimizer.impl: fused`` (DTensor parameters),
 an explicit folded clip, ``drop_last: false`` and a data index with several latent shapes (the equal-split contract: every EP
@@ -83,6 +83,13 @@ Var-len packing changes the token count per step and breaks the equal split, so 
 ``validate_router`` (any ``ep_size``): ``bf16_all_gather`` with the fp32 router.
 At build time: ``num_experts`` not divisible by ``ep_size``, ``use_grouped_mm: true`` in the model config, a model without
 an ``ep_plan()``.
+
+**EP x CP.** The expert mesh is carved from the data-parallel **and context-parallel** ranks (layout table and gradient rules in
+``distributed/mesh.py``): ``ep_size`` may exceed ``dp_shard`` when CP ranks are folded in, and EP groups may mix samples and sequence shards.
+It is allowed for ``router: token_choice`` only (every token is routed on its own, so each rank routes its local sequence shard);
+expert-choice x CP stays refused. ``ep_size`` must divide ``world`` (= dp x cp). The expert FSDP divide factor is
+``dp_size`` in every layout (the sum over ep and ep_shard is the sum over every rank's tokens; a rank's loss already carries the
+``1 / (full sequence)`` weight, see the mesh docstring).
 
 **Token-choice routing (opt-in).** ``primus_diffusion_moe.router: token_choice`` (default ``expert_choice``) selects the generic
 token-choice mode of ``ep_token_choice.py`` (router, aux loss, aux-loss-free bias, variable-split all-to-all, per-expert loop). It needs
@@ -187,17 +194,25 @@ def validate_ep(
     quantized: bool,
     objective: str = "flow_matching",
     optimizer_impl: str = "",
+    world_size: Optional[int] = None,
 ) -> None:
     """The refusals of the module docstring, at setup. Does nothing for ``ep == 1``. (The capability check is the registry's:
-    ``Capabilities.ep``.) ``dp % ep`` is checked by ``ParallelDims``."""
+    ``Capabilities.ep``.) ``world_size`` (when known and > 1; a one-process setup is checked when the mesh is built) checks that ``ep`` divides the folded rank count ``dp x cp``; ``ParallelDims``
+    checks it again when the mesh is built."""
     if ep <= 1:
         return
     where = f"parallelism.ep_size: {ep}"
-    EpConfig.from_options()  # a bad primus_diffusion_moe value fails here
-    if cp > 1:
+    router = EpConfig.from_options().router  # a bad primus_diffusion_moe value fails here
+    if cp > 1 and router != "token_choice":
         raise ValueError(
-            f"{where} is refused with context parallelism (parallelism.sp_size {cp}): expert-choice routing picks the "
-            "top tokens over a sample's whole sequence; a sequence shard would change which tokens an expert takes"
+            f"{where} is refused with context parallelism (parallelism.sp_size {cp}) and primus_diffusion_moe.router: "
+            f"{router}: expert-choice routing picks the top tokens over a sample's whole sequence; a sequence shard would "
+            "change which tokens an expert takes (token_choice routes every token on its own and is allowed with CP)"
+        )
+    if world_size is not None and world_size > 1 and world_size % ep:
+        raise ValueError(
+            f"{where} must divide the folded rank count dp_replicate x dp_shard x cp = {world_size} (the expert-parallel "
+            "group is carved from the data-parallel and context-parallel ranks)"
         )
     if dp_replicate > 1:
         raise ValueError(
@@ -602,7 +617,8 @@ class EpBuildHook:
                 apply_token_choice_ep,
             )
 
-            return apply_token_choice_ep(model, get_parallel_mesh().ep_mesh)
+            pmesh = get_parallel_mesh()
+            return apply_token_choice_ep(model, pmesh.ep_mesh, pmesh.cp_group)
         return apply_ep(model, get_parallel_mesh().ep_mesh)
 
 

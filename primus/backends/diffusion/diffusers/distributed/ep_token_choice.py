@@ -48,6 +48,13 @@ by expert (``counts`` a host list). ``loop`` (default) does one ``torch.matmul``
 expert still runs (zero rows) so its weight gets a zero gradient and not ``None``. A grouped GEMM backend (Primus-Turbo) plugs in
 here; no kernel lives in Primus.
 
+**EP x CP.** Under context parallelism a rank holds a sequence shard of its sample and routes just that shard (token-choice routing is
+per token, so the routing equals the unsharded one); the dispatch runs over the EP group, which may mix samples and shards
+(``distributed/mesh.py``). The aux loss is a whole-sequence statistic: the gate sums the expert loads and the score sums over its CP
+group (``gate.cp_group``; loads with no gradient, scores with an identity backward) and uses ``T * cp`` tokens, so every shard injects the
+gradient of the sample's aux loss into its own scores. The bias update sums the loads over every data-parallel and context-parallel
+rank (``ParallelMesh.data_cp_group``), so all CP ranks keep the same bias.
+
 **Gradients under EP.** Each rank routes its own samples with the replicated router; the experts' gradients arrive from every ep rank
 through the backward all-to-all (summed), the replicated parameters (router, shared expert, attention, ...) are averaged over the
 data-parallel group by FSDP2 like any dense parameter, and the expert unit divides by ``dp`` (``apply_expert_fsdp``), exactly as for
@@ -95,6 +102,22 @@ def set_aux_loss_scale(scale: float) -> None:
     AuxLossAutoScaler.scale = float(scale)
 
 
+class _SumOverGroup(torch.autograd.Function):
+    """Sum of ``x`` over ``group`` in forward; the backward is the identity. The aux loss of a sequence-sharded sample is a function of
+    the sum of every shard's scores; each shard's rank injects the gradient of that one aux value into its own local scores only (the
+    other shards inject theirs), so a summing backward would count each shard's contribution ``cp`` times."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, group: Any):
+        out = x.clone()
+        dist.all_reduce(out, op=dist.ReduceOp.SUM, group=group)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        return grad, None
+
+
 # --------------------------------------------------------------------------------------------- router
 
 
@@ -129,6 +152,9 @@ class TokenChoiceGate(nn.Module):
         self.register_buffer("e_score_correction_bias", torch.zeros(cfg.num_experts, dtype=torch.float32))
         self._cumulative_load: Optional[torch.Tensor] = None
         self.last_aux_loss: Optional[torch.Tensor] = None
+        #: the context-parallel group when the rank holds a sequence shard of its sample (equal shards): the aux-loss statistics are
+        #: then those of the whole sequence. ``None`` without CP. Set by ``apply_token_choice_ep`` / ``TokenChoiceCallback``.
+        self.cp_group: Any = None
 
     def scores(self, x: torch.Tensor) -> torch.Tensor:
         with torch.autocast(device_type=x.device.type, enabled=False):
@@ -163,15 +189,24 @@ class TokenChoiceGate(nn.Module):
         return weights, indices, aux
 
     def aux_loss(self, scores: torch.Tensor, load: torch.Tensor) -> torch.Tensor:
-        """``sum_i f_i P_i`` (see the module docstring), fp32, over the rank's tokens."""
+        """``sum_i f_i P_i`` (see the module docstring), fp32, over the rank's tokens; over the whole sequence of the sample when the
+        rank holds a CP shard (loads and score sums are summed over the CP group, the token count is ``T * cp``).
+        """
         n_tokens = max(scores.shape[0], 1)
-        f = load.float() * self.cfg.num_experts / (self.cfg.top_k * n_tokens)
-        p = scores.float().sum(dim=0) / n_tokens
-        return (f * p).sum()
+        load = load.float()
+        score_sum = scores.float().sum(dim=0)
+        if self.cp_group is not None and dist.is_initialized():
+            n_tokens *= dist.get_world_size(self.cp_group)
+            load = load.clone()
+            dist.all_reduce(load, op=dist.ReduceOp.SUM, group=self.cp_group)
+            score_sum = _SumOverGroup.apply(score_sum, self.cp_group)
+        f = load * self.cfg.num_experts / (self.cfg.top_k * n_tokens)
+        return (f * (score_sum / n_tokens)).sum()
 
     @torch.no_grad()
     def update_bias(self, group: Any = None) -> None:
-        """After the optimizer step: sum the step's expert counts over ``group`` (the data-parallel group; ``None`` = this process only)
+        """After the optimizer step: sum the step's expert counts over ``group`` (every rank holding tokens of the batch: data-parallel x
+        context-parallel, ``ParallelMesh.data_cp_group``; ``None`` = this process only)
         and do ``bias += factor * sign(mean(load) - load)``. The counts are cleared."""
         if self.cfg.bias_update_factor <= 0:
             return
@@ -358,9 +393,10 @@ def token_choice_moes(model: nn.Module) -> List[TokenChoiceMoE]:
     return [m for m in model.modules() if isinstance(m, TokenChoiceMoE)]
 
 
-def apply_token_choice_ep(model: nn.Module, ep_mesh: Any) -> nn.Module:
+def apply_token_choice_ep(model: nn.Module, ep_mesh: Any, cp_group: Any = None) -> nn.Module:
     """Distribute the experts of every ``TokenChoiceMoE`` over the ``ep`` axis (``Shard(0)`` DTensors, full or local-slice
-    parameters, as ``ep.apply_ep``) and switch the dispatch on. In place; returns the model."""
+    parameters, as ``ep.apply_ep``) and switch the dispatch on. ``cp_group``: the context-parallel group of the ranks (the gates then
+    take their aux-loss statistics over the whole sequence). In place; returns the model."""
     from primus.backends.diffusion.diffusers.distributed.ep import (
         distribute_expert_params,
     )
@@ -381,6 +417,7 @@ def apply_token_choice_ep(model: nn.Module, ep_mesh: Any) -> nn.Module:
         distribute_expert_params(experts, ep_axis, ep)
         experts._ep_group = ep_axis.get_group()
         experts._ep_size = ep
+        moe.gate.cp_group = cp_group
     return model
 
 
@@ -399,6 +436,16 @@ class TokenChoiceCallback:
 
     def on_train_begin(self, trainer: Any) -> None:
         self._gates = self._find(trainer)
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            get_parallel_mesh,
+        )
+
+        pmesh = get_parallel_mesh()
+        cp_group = (
+            None if pmesh is None else pmesh.cp_group
+        )  # a CP shard's gate sees the whole sequence's statistics
+        for gate in self._gates:
+            gate.cp_group = cp_group
 
     def on_step_begin(self, trainer: Any, step: int) -> None:
         if self._gates:
@@ -412,7 +459,7 @@ class TokenChoiceCallback:
         )
 
         pmesh = get_parallel_mesh()
-        group = None if pmesh is None else pmesh.dp_group
+        group = None if pmesh is None else pmesh.data_cp_group  # the loads of every dp AND cp rank
         for gate in self._gates:
             gate.update_bias(group)
 
