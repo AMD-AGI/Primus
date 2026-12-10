@@ -350,8 +350,57 @@ def test_model_without_stock_plan_supplies_its_own():
     assert "blocks.0" in cp.resolve_plan(Mochi(**tm.QWEN_CONFIG))
 
 
-def test_cp_mesh_none_without_process_group():
-    assert cp.build_cp_mesh(2, 1) is None
+def test_cp_uses_the_main_mesh_only_and_has_no_private_cp_mesh():
+    assert not hasattr(cp, "build_cp_mesh")
+    assert (
+        cp._parallel_root_mesh(2, 1) is None
+    )  # no process group, no layout: diffusers builds its own (ring, ulysses)
+
+
+@pytest.fixture
+def no_parallel_mesh():
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+
+    set_parallel_mesh(None)
+    yield set_parallel_mesh
+    set_parallel_mesh(None)
+
+
+def test_parallel_root_mesh_returns_the_main_mesh_when_the_degrees_match(no_parallel_mesh):
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
+
+    mesh = object()
+    no_parallel_mesh(ParallelMesh(ParallelDims(2, 1, 4, cp_ring=2), mesh))
+    assert cp._parallel_root_mesh(2, 2) is mesh  # ulysses 2, ring 2
+
+
+@pytest.mark.parametrize("ulysses,ring", [(4, 1), (1, 4), (2, 1)])
+def test_parallel_root_mesh_refuses_degrees_that_differ_from_the_layout(no_parallel_mesh, ulysses, ring):
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
+
+    no_parallel_mesh(ParallelMesh(ParallelDims(1, 1, 4, cp_ring=2), object()))
+    with pytest.raises(ValueError, match="differ from the parallel layout"):
+        cp._parallel_root_mesh(ulysses, ring)
+
+
+def test_parallel_root_mesh_refuses_a_world_that_differs_from_the_cp_group_without_the_main_mesh(
+    no_parallel_mesh, monkeypatch
+):
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda *a, **k: 8)
+    with pytest.raises(ValueError, match="differs from the context-parallel size 2"):
+        cp._parallel_root_mesh(2, 1)
+    monkeypatch.setattr(dist, "get_world_size", lambda *a, **k: 2)
+    assert cp._parallel_root_mesh(2, 1) is None  # the world is the CP group: diffusers builds its own mesh
 
 
 def test_enable_cp_degree_one_is_noop_and_capability_checked():
