@@ -7,10 +7,14 @@
 """Data-parallel repro for ``ddp_param_gather_after_optimizer`` (run under torchrun, >= 2 GPUs).
 
 A DDP model with the distributed optimizer and ``overlap_param_gather`` trains a few steps without the head-bucket
-patches (reference), then with a head bucket (16 elements, ramp 1.0001) and ``ddp_param_gather_after_optimizer
--1``. The ramp puts every parameter in a bucket of its own, so each 32-element bias bucket (padded) lies wholly
-in DP rank 0's shard and is absent from the other ranks' ``model_param_gbuf_map``. Every rank must dispatch the
-same bucket groups after the step; the patched run must give bitwise the reference parameters.
+patches (reference), then with a head bucket (16 elements, ramp just above 1) and
+``ddp_param_gather_after_optimizer -1``. The ramp puts every parameter in a bucket of its own, so each
+32-element bias bucket (padded) lies wholly in DP rank 0's shard and is absent from the other ranks'
+``model_param_gbuf_map``. Every rank must dispatch the same bucket groups after the step; the patched run must
+give bitwise the reference parameters.
+
+A second arm does the same with the precision-aware (Transformer Engine FusedAdam) optimizer and
+``optimizer_head_first: 2``, against an unpatched precision-aware reference.
 
   torchrun --nproc_per_node 2 tests/unit_tests/backends/megatron/ddp_head_bucket_dp2_worker.py
 
@@ -27,7 +31,25 @@ from types import SimpleNamespace
 import torch
 
 
-def _train(on, steps=3):
+def _snapshot():
+    from megatron.core.distributed import param_and_grad_buffer as pgb
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    cls = pgb._ParamAndGradBucketGroup
+    return [
+        (pgb, "_compute_default_per_buffer_param_layout", pgb._compute_default_per_buffer_param_layout),
+        (
+            DistributedOptimizer,
+            "_compute_per_buffer_param_layout",
+            DistributedOptimizer.__dict__["_compute_per_buffer_param_layout"],
+        ),
+        (DistributedOptimizer, "step_with_ready_grads", DistributedOptimizer.step_with_ready_grads),
+        (cls, "start_param_sync", cls.__dict__["start_param_sync"]),
+        (cls, "finish_param_sync", cls.__dict__["finish_param_sync"]),
+    ]
+
+
+def _train(on, steps=3, head_first=0, precision_aware=False):
     from megatron.core.distributed import (
         DistributedDataParallel,
         DistributedDataParallelConfig,
@@ -42,8 +64,9 @@ def _train(on, steps=3):
             ddp_head_bucket_size=16,
             ddp_head_bucket_ramp=1.0001,
             ddp_param_gather_after_optimizer=-1,
-            optimizer_head_first=0,
+            optimizer_head_first=head_first,
             overlap_param_gather=True,
+            use_precision_aware_optimizer=precision_aware,
         )
         ctx = SimpleNamespace(extra={"module_config": SimpleNamespace(params=args)})
         P.patch_ddp_head_bucket(ctx)
@@ -62,8 +85,19 @@ def _train(on, steps=3):
     model = DistributedDataParallel(
         TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, module
     )
+    extra = {}
+    if precision_aware:
+        extra = dict(
+            use_precision_aware_optimizer=True,
+            main_params_dtype=torch.float32,
+            main_grads_dtype=torch.float32,
+            exp_avg_dtype=torch.float32,
+            exp_avg_sq_dtype=torch.float32,
+        )
     opt = get_megatron_optimizer(
-        OptimizerConfig(optimizer="adam", lr=1e-2, bf16=True, use_distributed_optimizer=True, clip_grad=0.0),
+        OptimizerConfig(
+            optimizer="adam", lr=1e-2, bf16=True, use_distributed_optimizer=True, clip_grad=0.0, **extra
+        ),
         [model],
     )
     dp = torch.distributed.get_world_size()
@@ -120,14 +154,24 @@ def main():
     ps.initialize_model_parallel(distributed_timeout_minutes=max(1, timeout_s // 60))
     tp_random.model_parallel_cuda_manual_seed(123)
 
-    ref = _train(on=False)
-    got = _train(on=True)
-    bad = [i for i, (r, g) in enumerate(zip(ref, got)) if not torch.equal(r, g)]
-    flags = [None] * torch.distributed.get_world_size()
-    torch.distributed.all_gather_object(flags, bad, group=_GLOO[0])
-    if torch.distributed.get_rank() == 0:
-        print(f"[dp2] params differing from the reference, per rank: {flags}", flush=True)
-    assert not any(flags), f"patched run differs from the reference: {flags}"
+    original = _snapshot()
+    arms = [
+        ("after-step gathers", dict(), dict()),
+        ("head-first (precision-aware FusedAdam)", dict(precision_aware=True), dict(head_first=2)),
+    ]
+    for name, ref_kw, on_kw in arms:
+        ref = _train(on=False, **ref_kw)
+        try:
+            got = _train(on=True, **ref_kw, **on_kw)
+        finally:
+            for owner, attr, value in original:  # the patches assign class attributes: undo them per arm
+                setattr(owner, attr, value)
+        bad = [i for i, (r, g) in enumerate(zip(ref, got)) if not torch.equal(r, g)]
+        flags = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(flags, bad, group=_GLOO[0])
+        if torch.distributed.get_rank() == 0:
+            print(f"[dp2] {name}: params differing from the reference, per rank: {flags}", flush=True)
+        assert not any(flags), f"{name}: patched run differs from the reference: {flags}"
     if torch.distributed.get_rank() == 0:
         print("[dp2] PASS", flush=True)
     torch.distributed.barrier(group=_GLOO[0])
