@@ -344,7 +344,8 @@ def main(args):
             f"cd /ci/src && tar -cf - --files-from=/dev/null $(ls -d {paths} 2> /dev/null)", attempts=5
         )
         if result is None or result[0]:
-            fail(f"Could not fetch {' '.join(args[1:])} from workload {workload}")
+            why = pod.error if result is None else result[2].decode(errors="replace")[-500:]
+            fail(f"Could not fetch {' '.join(args[1:])} from workload {workload}: {why}")
         with tarfile.open(fileobj=io.BytesIO(result[1])) as archive:
             archive.extractall(os.environ["GITHUB_WORKSPACE"], filter="data")
         return 0
@@ -374,7 +375,7 @@ def run_step(workload, pod, script):
         fail(f"Cannot start the step on workload {workload}: SSH failed")
 
     # Read the step's log and status in short calls, so a dropped connection does not end the step.
-    watch, offset, failures, polls = Watch(workload), 0, 0, 0
+    watch, offset, failures, polls, shown = Watch(workload), 0, 0, 0, set()
     while True:
         time.sleep(10)
         polls += 1
@@ -398,6 +399,22 @@ def run_step(workload, pod, script):
         sys.stdout.buffer.write(out)
         sys.stdout.flush()
         offset += len(out)
+        # Validation only: the GPU sampler's minutes and the audit's lines, kept in the job log in case the
+        # workload is gone before its files are fetched.
+        if polls % 6 == 0 and (minutes := pod.try_run("tail -n 3 /ci/src/gpu-util/minutes.csv")):
+            for line in minutes[1].decode(errors="replace").split()[-3:]:
+                if line[:1].isdigit() and line not in shown:
+                    shown.add(line)
+                    log(f"📈 {line}")
+        if polls % 6 == 3:
+            offset_file = os.path.join(TEMP, "gpu-audit-offset")
+            done = int(open(offset_file).read()) if os.path.exists(offset_file) else 0
+            audit = pod.try_run(f"tail -c +{done + 1} /ci/src/gpu-audit/log.txt 2> /dev/null")
+            if audit and (lines := audit[1][: audit[1].rfind(b"\n") + 1]):
+                sys.stdout.buffer.write(lines)
+                sys.stdout.flush()
+                with open(offset_file, "w") as f:
+                    f.write(str(done + len(lines)))
         status = err.decode(errors="replace").strip()
         if status == "restarted":
             fail("The GPU pod restarted and lost its state")

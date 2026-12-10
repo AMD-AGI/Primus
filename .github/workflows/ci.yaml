@@ -334,10 +334,8 @@ jobs:
       TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_root
     needs: [build-docker]
     # PRs: ci:gpu label, not draft.
-    if: >-
-      github.event_name != 'pull_request' ||
-      (!github.event.pull_request.draft &&
-       contains(github.event.pull_request.labels.*.name, 'ci:gpu'))
+    # Validation only: this run checks run-unittest-torch-gfx950.
+    if: false
     # runs-on: [primus-lm-cicd-torch-j8knc]
     runs-on: [primus-lm-cicd-v26.3-tas8n-a16-40]
     # runs-on: [primus-lm-cicd-v26.3-crusoe-m2m-321]
@@ -879,6 +877,12 @@ jobs:
           IMAGE_PULL_TOKEN: ${{ secrets.PRIMUS_DOCKER_HUB_TOKEN }}
         run: |
           set -e
+          # Validation only: sample the GPUs and audit each test's GPU use until the workload is deleted.
+          mkdir -p gpu-util gpu-audit
+          setsid nohup python3 tools/ci/gpu_util.py sample gpu-util > gpu-util/sampler.log 2>&1 < /dev/null &
+          setsid nohup python3 tools/ci/gpu_audit.py sample gpu-audit > gpu-audit/sampler.log 2>&1 < /dev/null &
+          cp tools/ci/gpu_audit_plugin.py "$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/"
+          printf '%s\n' "GPU_AUDIT_DIR=${PWD}/gpu-audit" "PYTEST_ADDOPTS=-p gpu_audit_plugin" >> "$SAFE_ENV"
           [[ $(rocminfo) == *gfx950* ]] || { echo "::error::No gfx950 GPU in the workload"; exit 1; }
           # Triton and FlyDSL kernel caches shared by the MI355X workloads, one per image toolchain.
           base='${{ env.BASE_IMAGE }}' turbo='${{ env.PRIMUS_TURBO_COMMIT }}' triton='${{ env.TRITON_COMMIT }}'
@@ -914,7 +918,7 @@ jobs:
           TIER_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] && TIER_ARGS=(--run-slow)
           MAXFAIL_ARGS=()
-          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          # Validation only: every test runs.
           # The tests that need at most one GPU run one per GPU, then the others (tests/conftest.py); the ones that
           # need none run on MI300X only.
           ARGS=(--skip-cpu-only "${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
@@ -927,8 +931,7 @@ jobs:
           rc=0
           pytest -n 8 --dist loadfile --gpu-lane single "${ARGS[@]}" --cov-report= \
             --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit.xml" || rc=$?
-          # The slim tier stops at the first failure, as a single pytest run does.
-          if [[ ${rc} -eq 0 || "${PRIMUS_CI_FULL:-0}" == "1" ]]; then
+          if true; then
             pytest -s --gpu-lane multi --cov-append "${ARGS[@]}" --cov-report=term-missing:skip-covered \
               --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit-dist.xml" || rc=$?
           fi
@@ -958,7 +961,7 @@ jobs:
           printf '[run]\nparallel = true\nsource = primus\nsigterm = true\n' > .coveragerc_e2e
           printf '%s\n' "COVERAGE_PROCESS_START=${PWD}/.coveragerc_e2e" "COVERAGE_FILE=${PWD}/.coverage_e2e" >> "$SAFE_ENV"
       - name: Run Primus Model Tests -- Megatron-LM
-        if: env.RUN_MEGATRON_E2E == '1'
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' && env.RUN_MEGATRON_E2E == '1' }}
         shell: bash .github/scripts/safe_job.sh {0}
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
@@ -975,17 +978,21 @@ jobs:
           TIER_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || TIER_ARGS=(-m "not weekly")
           MAXFAIL_ARGS=()
-          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          # Validation only: every test runs.
           # The tests that need at most one GPU run side by side, one per GPU (tests/conftest.py).
           pytest -n 2 --gpu-lane single --skip-cpu-only "${MAXFAIL_ARGS[@]}" ./tests/trainer/test_megatron_trainer.py "${TIER_ARGS[@]}" \
-            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e-single.xml" || [[ $? -eq 5 ]]
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e-single.xml" || { r=$?; [[ ${r} -eq 5 ]] || rc=${r}; }
           pytest --gpu-lane multi --skip-cpu-only "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_megatron_trainer.py "${TIER_ARGS[@]}" \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_130M_bridge_pretrain \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_370M \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_zebra_mamba_1B_hybrid \
-            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml" || rc=$?
+          # Validation only: the test #964 isolated the caches for, after the others filled the shared Triton cache.
+          pytest -s ./tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_qwen3_5_35B_A3B \
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e-qwen3_5.xml" || rc=$?
+          exit "${rc:-0}"
       - name: Run Primus Model Tests -- TorchTitan
-        if: env.RUN_TORCHTITAN_E2E == '1'
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' && env.RUN_TORCHTITAN_E2E == '1' }}
         shell: bash .github/scripts/safe_job.sh {0}
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
@@ -1000,7 +1007,7 @@ jobs:
           TIER_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || TIER_ARGS=(-m "not weekly")
           MAXFAIL_ARGS=()
-          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          # Validation only: every test runs.
           pytest "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_torchtitan_trainer.py "${TIER_ARGS[@]}" \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_671b \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_16b_fp8 \
@@ -1066,6 +1073,26 @@ jobs:
             echo "Keeping $(basename "${so}")"
             cp "${so}" "${AITER_JIT_CACHE}/.$(basename "${so}").$$" && mv "${AITER_JIT_CACHE}/.$(basename "${so}").$$" "${AITER_JIT_CACHE}/$(basename "${so}")"
           done
+      - name: Stop the GPU samplers
+        if: always()
+        continue-on-error: true
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: >-
+          bash .github/scripts/safe_job.sh run
+          'pkill -f "tools/ci/gpu_(util|audit)[.]py sample" || true; sleep 3; du -sh gpu-util gpu-audit'
+      - name: Fetch GPU utilization samples
+        if: always()
+        continue-on-error: true
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh fetch gpu-util
+      - name: Fetch test GPU audit
+        if: always()
+        continue-on-error: true
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh fetch gpu-audit
       - name: Fetch test reports and coverage
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
         env:
@@ -1081,6 +1108,30 @@ jobs:
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
         run: bash .github/scripts/safe_job.sh delete
+      - name: Upload GPU utilization samples
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gpu-util-gfx950
+          path: gpu-util/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Write GPU utilization and audit summary
+        if: always()
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/ci/gpu_util.py analyze gpu-util/samples.csv --current-job >> "$GITHUB_STEP_SUMMARY" || true
+          python3 tools/ci/gpu_audit.py analyze gpu-audit >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload test GPU audit
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gpu-audit-gfx950
+          path: gpu-audit/
+          if-no-files-found: warn
+          retention-days: 14
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1129,10 +1180,7 @@ jobs:
       TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
     needs: [code-lint]
     # PRs: ci:gpu label, not draft.
-    if: >-
-      github.event_name != 'pull_request' ||
-      (!github.event.pull_request.draft &&
-       contains(github.event.pull_request.labels.*.name, 'ci:gpu'))
+    if: false
     runs-on: [primus-jax-tas-runner-v26.8] # docker container primus_jax_github_runner_v26.8 (maxtext-v26.8) on tas a16-31
     steps:
       - name: Create the job's temporary directory
@@ -1272,13 +1320,7 @@ jobs:
     needs: [code-lint, gfx950-scope]
     # Keep the test step's scope and env in sync with run-unittest-jax.
     # PRs: ci:gpu label, not draft; fork PRs get no SaFE secrets and skip it.
-    if: >-
-      needs.gfx950-scope.outputs.run == '1' &&
-      (github.event_name != 'pull_request' ||
-       (!github.event.pull_request.draft &&
-        contains(github.event.pull_request.labels.*.name, 'ci:gpu') &&
-        github.event.pull_request.head.repo.full_name == github.repository))
-    # As run-unittest-torch-gfx950, on an MI355X workload started from the JAX image run-unittest-jax uses.
+    if: false
     runs-on: primus-safe-mi355
     # Includes the wait for a GPU node.
     timeout-minutes: 480
@@ -1414,11 +1456,7 @@ jobs:
     # one unit-vs-E2E table, as the union of their executed lines per file.
     needs: [run-unittest-torch, run-unittest-torch-gfx950, run-unittest-jax, run-unittest-jax-gfx950]
     # Same ci:gpu gate as GPU UT.
-    if: >-
-      always() &&
-      (github.event_name != 'pull_request' ||
-       (!github.event.pull_request.draft &&
-        contains(github.event.pull_request.labels.*.name, 'ci:gpu')))
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
