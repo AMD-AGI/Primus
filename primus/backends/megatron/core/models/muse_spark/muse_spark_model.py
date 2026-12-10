@@ -19,21 +19,51 @@
 
 The decoder layers come from the layer spec (see ``muse_spark_layer_specs``);
 the final norm is the plain weighted RMSNorm set in the block spec.
+
+With ``muse_spark_vision`` the first pipeline stage also holds the vision tower and its
+projector (``self.vision``, ``muse_spark_vision_model.MuseSparkVisionEncoder``);
+:meth:`MuseSparkModel.get_image_features` is HF ``get_image_features``'s ``pooler_output``.
+:meth:`MuseSparkModel.forward_with_images` is HF ``MuseSparkModel.forward`` with images:
+the placeholder ids become token 0 before the embedding lookup, and the image features
+replace the image placeholders (``masked_scatter``, batch-major as HF). The training
+``forward`` stays text-only and the tower is frozen. A model with the tower must load its
+weights: a load that leaves a ``vision.*`` parameter missing raises (a load-state-dict
+post hook), so the random init is never used as if converted.
 """
+
+import re
 
 import torch
 from megatron.core.models.common.embeddings.language_model_embedding import (
     LanguageModelEmbedding,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.tensor_parallel.mappings import (
+    gather_from_tensor_model_parallel_region,
+)
 
 from primus.backends.megatron.core.models.muse_spark.model_types import config_flag
-from primus.backends.megatron.core.models.muse_spark.number_utils import parse_softcap
+from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_config import (
+    vision_config_from_text_config,
+)
+from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_model import (
+    MuseSparkVisionEncoder,
+)
+from primus.backends.megatron.core.models.muse_spark.number_utils import (
+    PLACEHOLDER_ID_FIELDS,
+    check_placeholder_ids,
+    parse_softcap,
+)
+from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+    check_vision_fields,
+    check_vision_tp,
+    cut_for_text_config,
+)
 from primus.backends.megatron.core.transformer.muse_spark.norms import (
     link_next_norm,
     weightless_rms,
 )
-from primus.core.utils.module_utils import log_rank_0
+from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
 __all__ = ["MuseSparkModel", "MuseSparkNormedEmbedding", "softcap_logits", "softcap_value"]
 
@@ -72,7 +102,8 @@ class MuseSparkNormedEmbedding(LanguageModelEmbedding):
 
     def forward(self, *args, **kwargs):
         out = super().forward(*args, **kwargs)
-        return weightless_rms(out, self.muse_embed_norm_eps)
+        # a weightless norm like the attention ones: the same flag (muse_spark_fused_attn_norm)
+        return weightless_rms(out, self.muse_embed_norm_eps, getattr(self, "muse_embed_norm_fused", True))
 
 
 def built_module_summary(model) -> str:
@@ -103,6 +134,47 @@ def built_module_summary(model) -> str:
     return " ".join(f"{k}={v}" for k, v in parts.items())
 
 
+def _build_vision(config, pg_collection, fields=None):
+    """The frozen vision tower + projector beside the text model (see the module docstring).
+    ``fields``: its sizes (None: the config's, ``resolve_vision_fields``)."""
+    vision = MuseSparkVisionEncoder(
+        vision_config_from_text_config(config, fields), pg_collection=pg_collection
+    )
+    for p in vision.parameters():
+        # no gradient: the training forward is text-only, so no loss reaches the tower, and
+        # an unused trainable parameter would stall the grad-reduce buckets
+        p.requires_grad_(False)
+    vision.eval()
+    n = sum(p.numel() for p in vision.parameters())  # this rank's share (TP splits linears)
+    warning_rank_0(
+        f"[Primus:muse_spark] muse_spark_vision is EXPERIMENTAL: it builds the vision tower and projector "
+        f"({vision.config.num_layers} layers, {n / 1e9:.2f}B parameters on this rank) FROZEN on the first "
+        "pipeline stage. The training forward takes text only (forward_with_images merges image features, "
+        "for inference), so it is not trained. "
+        "Its weights must come from a checkpoint with the vision.* tensors (a conversion with the tower): "
+        "a run without a checkpoint is refused before the build, and a load that leaves a vision.* "
+        "parameter missing raises. get_image_features / forward_with_images run it"
+    )
+    return vision
+
+
+# the vision weights: a ``vision.`` module path part (the model's own keys, or under a wrapper)
+_VISION_KEY = re.compile(r"(^|\.)vision\.")
+
+
+def _require_vision_weights(module, incompatible_keys):
+    """Load-state-dict post hook of a model with the vision tower: a load that leaves a
+    ``vision.*`` parameter missing raises, under any strictness (the frozen tower would keep
+    its random init and look converted in every later save)."""
+    missing = [k for k in incompatible_keys.missing_keys if _VISION_KEY.search(k) and "_extra_state" not in k]
+    if missing:
+        raise RuntimeError(
+            f"Muse Spark: the loaded state dict has no weights for {len(missing)} vision tower parameters "
+            f"(first: {missing[:3]}). Convert the checkpoint with the tower (muse_spark_vision: true in the "
+            "fine-tune config, or convert(vision=True)), or set muse_spark_vision: false"
+        )
+
+
 class MuseSparkModel(GPTModel):
     """GPTModel with the Muse Spark embedding norm and logit soft-cap."""
 
@@ -113,6 +185,7 @@ class MuseSparkModel(GPTModel):
             # hidden_dropout == 0 is checked by MuseSparkTransformerConfig.__post_init__ (every rank)
             self.embedding.__class__ = MuseSparkNormedEmbedding
             self.embedding.muse_embed_norm_eps = float(config.layernorm_epsilon)
+            self.embedding.muse_embed_norm_fused = config_flag(config, "muse_spark_fused_attn_norm", True)
         if config_flag(config, "muse_spark_compile_norms", False) and config_flag(
             config, "muse_spark_compile_fuse_next_norm", False
         ):
@@ -123,9 +196,191 @@ class MuseSparkModel(GPTModel):
                 link_next_norm(layer.self_attn_bda, layer.pre_mlp_layernorm)
             for layer, nxt in zip(layers, layers[1:]):
                 link_next_norm(layer.mlp_bda, nxt.input_layernorm)
+        self.vision = None
+        if self.pre_process and config_flag(config, "muse_spark_vision", False):
+            self.vision = _build_vision(config, self.pg_collection)
+            self.register_load_state_dict_post_hook(_require_vision_weights)
         self.triton_softcap = config_flag(config, "muse_spark_triton_softcap", False)
         self._muse_defer_softcap = False
         log_rank_0(f"[Primus:muse_spark] built modules: {built_module_summary(self)}")
+
+    def add_vision_tower(self, fields: dict, state_dict, placeholder_ids=None, device=None, dtype=None):
+        """Give a model built without the tower (``muse_spark_vision`` off) the frozen vision
+        tower, as ``__init__`` builds it with ``muse_spark_vision``, with its weights:
+        ``fields`` are its sizes (``vision_fields.vision_fields_from_hf``), cut to the config's
+        ``muse_spark_vision_num_layers``; ``state_dict`` holds the tower's weights (keys
+        relative to the tower, e.g. ``vision_model.patch_embed.weight``; the converter's image
+        hooks map them from the HF checkpoint), required: every parameter must get a weight,
+        so a random init is never attached; ``placeholder_ids`` ({config field: id}) are the
+        checkpoint's placeholder ids; ``device`` / ``dtype`` place the tower before the load.
+        Everything is checked, built and loaded first; the model and its config change only
+        when all of it succeeded, so a failed call leaves the model as it was. The model then
+        also refuses a later load without ``vision.*`` weights (the post hook ``__init__``
+        registers). Returns the tower."""
+        if not self.pre_process:
+            raise RuntimeError("the vision tower lives on the first pipeline stage (it has the embedding)")
+        if self.vision is not None:
+            raise RuntimeError("this MuseSparkModel already has a vision tower")
+        if state_dict is None or not hasattr(state_dict, "keys"):
+            raise ValueError(
+                "add_vision_tower needs the tower's weights (a state dict): a random tower is never attached"
+            )
+        cfg = self.config
+        fields = check_vision_fields(fields)
+        tp = getattr(getattr(self, "pg_collection", None), "tp", None)
+        check_vision_tp(cut_for_text_config(fields, cfg), tp.size() if tp is not None else 1)
+        ids = {name: getattr(cfg, name) for name in PLACEHOLDER_ID_FIELDS}
+        for name in placeholder_ids or {}:
+            if name not in ids:
+                raise ValueError(f"unknown placeholder id field {name!r} (one of {PLACEHOLDER_ID_FIELDS})")
+        ids = check_placeholder_ids({**ids, **(placeholder_ids or {})})
+        vision = _build_vision(cfg, self.pg_collection, fields)
+        if device is not None or dtype is not None:
+            vision.to(device=device, dtype=dtype)
+        missing, unexpected = vision.load_state_dict(state_dict, strict=False)
+        missing = [k for k in missing if "_extra_state" not in k]
+        if missing or unexpected:
+            raise RuntimeError(
+                f"Muse Spark: the vision weights do not fit the tower: missing {missing[:3]}, "
+                f"unexpected {list(unexpected)[:3]}"
+            )
+        vision.eval()
+        # commit: the config records the tower, the model holds it and guards its weights
+        cfg.muse_spark_vision_fields = fields
+        cfg.muse_spark_vision = True
+        for name, value in ids.items():
+            setattr(cfg, name, value)
+        self.vision = vision
+        self.register_load_state_dict_post_hook(_require_vision_weights)
+        return vision
+
+    def train(self, mode: bool = True):
+        """``nn.Module.train``, with the frozen vision tower kept in eval mode."""
+        super().train(mode)
+        if self.vision is not None:
+            self.vision.eval()
+        return self
+
+    def get_image_features(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor):
+        """The normed features of each image / video (HF ``get_image_features(...).pooler_output``):
+        a list of ``(patches / merge**2, hidden_size)`` tensors."""
+        if self.vision is None:
+            raise RuntimeError(
+                "this MuseSparkModel has no vision tower: set muse_spark_vision (built on the first "
+                "pipeline stage only)"
+            )
+        return self.vision.get_image_features(pixel_values, grid_thw)
+
+    @torch.no_grad()
+    def embed_with_images(self, input_ids, pixel_values=None, image_grid_thw=None):
+        """The decoder input ``[s, b, h]`` of HF ``MuseSparkModel.forward`` with images, for
+        inference (no gradient: it runs under ``torch.no_grad()``): the image placeholder ids
+        become token 0 before the lookup, then the image features replace them in batch-major
+        order (HF ``masked_scatter`` on ``[b, s, h]``). It runs in eval mode (the caller's mode
+        is restored). Video and audio placeholders raise NotImplementedError (not ported)."""
+        if not self.pre_process:
+            raise RuntimeError("embed_with_images runs on the first pipeline stage (it has the embedding)")
+        # inference: the embedding in eval mode (as forward_with_images), the caller's mode restored
+        was_training = self.training
+        self.eval()
+        try:
+            return self._embed_with_images(input_ids, pixel_values, image_grid_thw)
+        finally:
+            self.train(was_training)
+
+    def _embed_with_images(self, input_ids, pixel_values, image_grid_thw):
+        cfg = self.config
+        if cfg.sequence_parallel or int(getattr(cfg, "context_parallel_size", 1) or 1) > 1:
+            # the decoder input here is the whole sequence; SP / CP would need it sharded
+            raise RuntimeError(
+                "embed_with_images builds the full sequence: run it without sequence_parallel and "
+                "with context_parallel_size 1"
+            )
+        image_id, video_id, audio_id = (
+            int(cfg.muse_spark_image_token_id),
+            int(cfg.muse_spark_video_token_id),
+            int(cfg.muse_spark_audio_token_id),
+        )
+        if bool(((input_ids == video_id) | (input_ids == audio_id)).any()):
+            raise NotImplementedError(
+                f"Muse Spark: video ({video_id}) and audio ({audio_id}) placeholders are not ported; "
+                "only image placeholders are merged"
+            )
+        image_mask = input_ids == image_id  # [b, s]
+        embeds = self.embedding(input_ids=input_ids.masked_fill(image_mask, 0), position_ids=None)
+        n = int(image_mask.sum())
+        if pixel_values is None:
+            if n:
+                raise ValueError(f"{n} image placeholders but no pixel_values")
+            return embeds
+        if image_grid_thw is None:
+            raise ValueError("Muse Spark images need image_grid_thw (frames, rows, columns in patches)")
+        per_image = self.get_image_features(pixel_values, image_grid_thw)
+        # no image in the batch (image_grid_thw of shape (0, 3)): no features
+        feats = torch.cat(per_image, dim=0) if per_image else embeds.new_zeros(0, embeds.shape[-1])
+        if feats.shape[0] != n:
+            raise ValueError(
+                f"Image features and image tokens do not match: tokens {n}, features {feats.shape[0]}"
+            )
+        if feats.dim() != 2 or feats.shape[-1] != embeds.shape[-1]:
+            # masked_scatter reads the source flat: another width would misalign silently
+            raise ValueError(
+                f"image features have shape {tuple(feats.shape)}, the embeddings' width is {embeds.shape[-1]}"
+            )
+        merged = embeds.transpose(0, 1).masked_scatter(image_mask.unsqueeze(-1), feats.to(embeds.dtype))
+        return merged.transpose(0, 1).contiguous()
+
+    def forward_with_images(self, input_ids, pixel_values=None, image_grid_thw=None, vocab_size=None):
+        """The logits ``[b, s, vocab]`` of the text after its images (HF
+        ``MuseSparkForConditionalGeneration.forward`` without an attention mask), for inference:
+        unpadded sequences with positions ``0 .. s-1`` (the RoPE positions come from the
+        sequence length, as in training). :meth:`embed_with_images`, then the text decoder.
+
+        * Inference only: it runs under ``torch.no_grad()`` with the model in eval mode (MoE
+          routing and the aux-loss tracker as in evaluation); the caller's mode is restored.
+        * At TP > 1 the vocab-parallel logits are gathered, so every rank gets the whole
+          vocabulary. The width is the model's padded vocabulary (``padded_vocab_size``);
+          ``vocab_size`` (HF's ``vocab_size``) cuts the padding rows off, so the logits match
+          HF's ``[b, s, vocab_size]``. (The released 202048 is a multiple of 64: no padding.)
+        * One pipeline stage (the logits need the last one), no sequence or context parallelism.
+        """
+        if not (self.pre_process and self.post_process):
+            raise RuntimeError("forward_with_images needs the whole model on one pipeline stage")
+        # checked before the forward: a bad value costs no decoder pass. The head (or, with tied
+        # embeddings, the embedding table) is vocab-parallel: this rank holds rows / TP of the
+        # vocabulary, and the logits this method returns are the whole vocabulary (gathered
+        # here with parallel_output, by the output layer without it)
+        head = getattr(getattr(self, "output_layer", None), "weight", None)
+        if head is None:
+            # tied embeddings: the head is the (vocab-parallel) embedding table
+            head = getattr(getattr(getattr(self, "embedding", None), "word_embeddings", None), "weight", None)
+        tp = getattr(getattr(self, "pg_collection", None), "tp", None)
+        if vocab_size is not None and head is not None:
+            self._check_vocab_size(vocab_size, head.shape[0] * (tp.size() if tp is not None else 1))
+        was_training = self.training
+        try:
+            self.eval()
+            with torch.no_grad():
+                s = input_ids.shape[1]
+                position_ids = torch.arange(s, device=input_ids.device).unsqueeze(0).expand_as(input_ids)
+                decoder_input = self.embed_with_images(input_ids, pixel_values, image_grid_thw)
+                logits = self(input_ids, position_ids, None, decoder_input=decoder_input)
+                if self.parallel_output and tp is not None and tp.size() > 1:
+                    logits = gather_from_tensor_model_parallel_region(logits, group=tp)
+        finally:
+            self.train(was_training)
+        if vocab_size is not None:
+            self._check_vocab_size(vocab_size, logits.shape[-1])
+            logits = logits[..., :vocab_size]
+        return logits
+
+    @staticmethod
+    def _check_vocab_size(vocab_size, columns):
+        """``vocab_size`` must be an int in ``1..columns`` (the logits' columns)."""
+        if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or not 0 < vocab_size <= columns:
+            raise ValueError(
+                f"vocab_size must be an int in 1..{columns} (the logits' columns), got {vocab_size!r}"
+            )
 
     def _softcap_into_loss(self) -> bool:
         """Whether this forward's loss is the deferred TE cross entropy, which then takes the soft-cap fused:

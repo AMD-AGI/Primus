@@ -16,7 +16,9 @@ precision-aware optimizer args, divided over data parallel ranks with the distri
 optimizer, minus the CPU-offloaded fraction). Activations, the TE workspace, RCCL
 buffers and allocator fragmentation are not counted, and the parameter count is
 approximate (norms and biases are left out). The most loaded pipeline stage is used:
-the embedding is on the first stage, the output layer and MTP blocks on the last. It is
+the embedding (and, with ``muse_spark_vision``, the frozen vision tower and projector:
+weights only, no grads or optimizer states) is on the first stage, the output layer and
+MTP blocks on the last. It is
 an estimate, not a strict bound:
 passing does not guarantee a fit, and a layout slightly over the limit can still fit.
 """
@@ -32,6 +34,11 @@ from primus.backends.megatron.core.models.muse_spark.model_types import (
 from primus.backends.megatron.core.models.muse_spark.number_utils import (
     parse_positive_int,
 )
+from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+    resolve_vision_fields,
+    vision_param_count,
+    vision_param_split,
+)
 
 __all__ = [
     "DEFAULT_GPUS_PER_NODE",
@@ -44,10 +51,13 @@ __all__ = [
     "WARN_FRACTION",
     "param_parts",
     "param_split",
+    "total_params",
     "stage_layers",
     "state_bytes_per_gpu",
     "suggest_layout",
     "vocab_size_of",
+    "vision_params_of",
+    "vision_weight_bytes",
     "expert_ffn_size",
     "required_state_bytes_or_raise",
     "skip_requested",
@@ -136,6 +146,28 @@ def expert_mlp_matrices(a) -> int:
     return 2 if gated is False else 3
 
 
+def vision_params_of(a) -> int:
+    """Parameters of the vision tower and projector when ``a`` builds them
+    (``muse_spark_vision``), else 0. Sizes: ``vision_fields.resolve_vision_fields`` (the
+    chain the build uses)."""
+    if not config_flag(a, "muse_spark_vision", False):
+        return 0
+    return vision_param_count(resolve_vision_fields(a))
+
+
+def vision_weight_bytes(a):
+    """``(tp_split, replicated)`` bytes of the frozen vision tower's weights: the parameters
+    TP splits and those every TP rank holds whole (``vision_fields.vision_param_split``),
+    times the weight dtype's width; no grads and no optimizer states (the tower is frozen).
+    The distributed optimizer does not shard frozen weights; FSDP would shard them too, which
+    this estimate ignores (an upper bound under FSDP). ``(0, 0)`` without the tower."""
+    if not config_flag(a, "muse_spark_vision", False):
+        return 0, 0
+    width = _weight_and_grad_bytes(a)[0]
+    split, replicated = vision_param_split(resolve_vision_fields(a))
+    return split * width, replicated * width
+
+
 def param_parts(a, vocab_size=None):
     """Parameter counts by placement from Megatron args ``a`` (linear weights only).
 
@@ -143,7 +175,8 @@ def param_parts(a, vocab_size=None):
     embedding, first pipeline stage), ``output`` (untied output layer, last stage; with
     tied weights Megatron keeps a copy of the embedding there when PP > 1), ``mtp``
     (``mtp_num_layers`` MTP blocks on the last stage: a layer plus the 2h -> h
-    projection each) and ``mtp_expert`` (their experts).
+    projection each), ``mtp_expert`` (their experts) and ``vision`` (the frozen vision
+    tower and projector on the first stage, :func:`vision_params_of`).
 
     The latent projections are counted only when ``moe_latent_size`` is set, the output
     gate only with ``attention_output_gate``. An expert has :func:`expert_mlp_matrices`
@@ -172,16 +205,27 @@ def param_parts(a, vocab_size=None):
         "output": vocab * h if untied else 0,
         "mtp": n_mtp * (layer_dense + 2 * h * h),
         "mtp_expert": n_mtp * layer_expert,
+        "vision": vision_params_of(a),
     }
 
 
 def param_split(a, vocab_size=None, parts=None):
-    """(dense, expert) parameter counts of the whole model (one copy of each weight).
+    """(dense, expert) counts of the trainable text model's parameters (one copy of each
+    weight). The frozen vision tower is not counted (:func:`total_params` adds it).
     ``parts``: :func:`param_parts` of ``a`` when the caller has it already (not rebuilt)."""
     p = parts if parts is not None else param_parts(a, vocab_size)
     L = int(a.num_layers)
     dense = L * p["layer_dense"] + p["embedding"] + p["output"] + p["mtp"]
     return dense, L * p["layer_expert"] + p["mtp_expert"]
+
+
+def total_params(a, vocab_size=None, parts=None):
+    """Every parameter of the model built from ``a``: the trainable text model
+    (:func:`param_split`) plus the frozen vision tower and projector (``parts['vision']``, 0
+    without the tower). The vision tower is not in :func:`param_split`, whose (dense, expert)
+    counts are trained (charged grads and optimizer states)."""
+    p = parts if parts is not None else param_parts(a, vocab_size)
+    return sum(param_split(a, parts=p)) + p["vision"]
 
 
 def stage_layers(a):
@@ -307,16 +351,18 @@ def _bytes_per_param(a):
     return weight + grad, float(opt)
 
 
-def state_bytes_per_gpu(a, world_size, vocab_size=None, per_param=None, stage_params=None):
+def state_bytes_per_gpu(a, world_size, vocab_size=None, per_param=None, stage_params=None, vision_bytes=None):
     """Bytes of weights + grads + optimizer states on the most loaded GPU (approximate).
 
-    Takes the most loaded pipeline stage: the word embedding sits on the first stage,
-    the output layer and the MTP blocks on the last (not spread over the stages).
+    Takes the most loaded pipeline stage: the word embedding (and the frozen vision tower's
+    weights) sit on the first stage, the output layer and the MTP blocks on the last (not
+    spread over the stages).
 
     ``per_param``: a precomputed
     :func:`_bytes_per_param` result (it does not depend on the layout).
     ``stage_params``: a precomputed :func:`_stage_params` result for ``a``'s pipeline
     layout (it depends on PP, not on TP / EP / the world size).
+    ``vision_bytes``: a precomputed :func:`vision_weight_bytes` pair (layout-independent).
     """
     tp = int(getattr(a, "tensor_model_parallel_size", 1) or 1)
     pp = int(getattr(a, "pipeline_model_parallel_size", 1) or 1)
@@ -333,7 +379,16 @@ def state_bytes_per_gpu(a, world_size, vocab_size=None, per_param=None, stage_pa
     wg, opt = per_param if per_param is not None else _bytes_per_param(a)  # FSDP shards weights + grads too
     per_dense = (wg / dp if fsdp else wg) + (opt / dp if dist_opt else opt)
     per_expert = (wg / edp if fsdp else wg) + (opt / edp if dist_opt else opt)
-    return max(dense / tp * per_dense + expert / (ep * etp) * per_expert for dense, expert in stage_params)
+    # the frozen vision tower on the first stage: its weights only (no grads, no optimizer
+    # states; about 3.6 GiB in bf16 at the released sizes); TP splits the parallel linears,
+    # every rank holds the rest whole. Its activations are not counted: only the
+    # inference-only forward_with_images runs it, never the training step
+    split, replicated = vision_bytes if vision_bytes is not None else vision_weight_bytes(a)
+    vision = split / tp + replicated
+    return max(
+        dense / tp * per_dense + expert / (ep * etp) * per_expert + (vision if i == 0 else 0)
+        for i, (dense, expert) in enumerate(stage_params)
+    )
 
 
 def suggest_layout(
@@ -368,6 +423,7 @@ def suggest_layout(
     ).items():
         setattr(b, k, v)
     per_param = _bytes_per_param(b)  # dtypes / optimizer only: the same for every candidate
+    vision_bytes = vision_weight_bytes(b)  # the frozen tower: the same for every candidate
     stage_p = {}  # per-stage (dense, expert) params: depend on PP only
     for pp in pps:
         b.pipeline_model_parallel_size = pp
@@ -385,7 +441,9 @@ def suggest_layout(
                     if per_stage % ep:
                         continue
                     b.expert_model_parallel_size = ep
-                    need = state_bytes_per_gpu(b, world, per_param=per_param, stage_params=stage_p[pp])
+                    need = state_bytes_per_gpu(
+                        b, world, per_param=per_param, stage_params=stage_p[pp], vision_bytes=vision_bytes
+                    )
                     if need <= limit and (best is None or (tp, need) < best[:2]):
                         best = (tp, need, dict(nodes=nodes, world=world, tp=tp, pp=pp, ep=ep))
         if best:
