@@ -738,3 +738,98 @@ def test_load_refuses_an_arch_whose_prediction_is_wider_than_the_packed_latents(
     del arch["out_channels"]  # the stock default: out_channels = in_channels, a 4 x wider prediction
     with pytest.raises(ValueError, match="the flow-matching target would not match"):
         M.load({"arch": arch, "seed": 0})
+
+
+# ---------------------------------------------------------------- local expert slice
+
+
+def _expert_params(model):
+    return {
+        n: p
+        for n, p in model.named_parameters()
+        if n.endswith((".experts.gate_up_proj", ".experts.down_proj"))
+    }
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_a_local_build_holds_the_expert_share_and_equals_the_sliced_full_init(size):
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer as M,
+    )
+
+    full = _model(3)
+    full_experts = _expert_params(full)
+    per = ep_worker.EXPERTS // size
+    for rank in range(size):
+        local = M.load({"arch": dict(ep_worker.ARCH), "seed": 3}, ep_slice=(rank, size))
+        mine = _expert_params(local)
+        assert mine.keys() == full_experts.keys() and mine
+        assert sum(p.numel() for p in mine.values()) * size == sum(p.numel() for p in full_experts.values())
+        for name, p in mine.items():
+            assert p.shape[0] == per and not p.is_meta
+            assert torch.equal(p, full_experts[name][rank * per : (rank + 1) * per]), (name, rank)
+        full_dense = dict(full.named_parameters())
+        for name, p in local.named_parameters():
+            if name not in mine:
+                assert torch.equal(p, full_dense[name]), name
+        assert all(layer.experts.num_experts == ep_worker.EXPERTS for layer in local.ep_plan())
+
+
+def test_expert_init_depends_on_the_global_expert_index_not_the_local_one():
+    assert ep.expert_seed(0, 1, "down_proj", 5) == ep.expert_seed(0, 1, "down_proj", 5)
+    seeds = {
+        ep.expert_seed(0, layer, w, e)
+        for layer in range(3)
+        for w in ("gate_up_proj", "down_proj")
+        for e in range(8)
+    }
+    assert len(seeds) == 3 * 2 * 8
+    full = _model(0)
+    rows = [layer.experts.gate_up_proj for layer in full.ep_plan()][0]
+    assert not torch.equal(rows[0], rows[1])  # distinct experts draw distinct values
+
+
+def test_ep_slice_of_one_is_the_full_model_and_a_bad_division_is_refused():
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer as M,
+    )
+
+    full, one = _model(2), M.load({"arch": dict(ep_worker.ARCH), "seed": 2}, ep_slice=(0, 1))
+    for (n, p), (_, q) in zip(full.named_parameters(), one.named_parameters()):
+        assert torch.equal(p, q), n
+    with pytest.raises(ValueError, match="not divisible"):
+        M.load({"arch": dict(ep_worker.ARCH), "seed": 2}, ep_slice=(0, 3))
+
+
+def test_the_stock_experts_constructor_is_restored_after_a_local_build():
+    from diffusers.models.transformers.transformer_nucleusmoe_image import SwiGLUExperts
+
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        local_experts,
+    )
+
+    before = SwiGLUExperts.__init__
+    with pytest.raises(RuntimeError):
+        with local_experts(0, 2):
+            raise RuntimeError("boom")
+    assert SwiGLUExperts.__init__ is before
+
+
+def test_apply_ep_refuses_a_local_slice_built_for_another_rank():
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer as M,
+    )
+
+    local = M.load({"arch": dict(ep_worker.ARCH), "seed": 0}, ep_slice=(1, 2))
+
+    class Axis:
+        device_type = "cpu"
+
+        def size(self):
+            return 2
+
+        def get_local_rank(self):
+            return 0
+
+    with pytest.raises(ValueError, match="built for slice"):
+        ep.apply_ep(local, {"ep": Axis()}, ep.EpConfig())

@@ -75,6 +75,9 @@ WORLDS = {
     "trainer_shapes": 2,
     "dispatch": 4,
     "init": 4,
+    "local_init_ep2": 4,
+    "local_init_ep4": 4,
+    "local_ckpt": 4,
     "shape": 2,
     "mesh": 4,
     "ckpt_a": 2,
@@ -122,6 +125,9 @@ def run(rank, world, port, case, result_dir, device="cpu"):
                     "trainer_shapes": _trainer_shapes,
                     "dispatch": _dispatch,
                     "init": _init,
+                    "local_init_ep2": lambda r, w, d: _local_init(r, w, d, 2),
+                    "local_init_ep4": lambda r, w, d: _local_init(r, w, d, 4),
+                    "local_ckpt": lambda r, w, d: _local_ckpt(r, w, d, 2),
                     "shape": _shape,
                     "mesh": _mesh,
                     "ckpt_a": _ckpt_a,
@@ -635,6 +641,101 @@ def _init(rank, world, result_dir):
         assert torch.equal(local, want)  # contiguous placement: rank r owns experts [r*E/ep, (r+1)*E/ep)
         down = layer.experts.down_proj.to_local()
         assert torch.equal(down, b.chunk(2, dim=0)[ep_rank].to(down.device))
+
+
+def _is_expert(name):
+    return name.endswith((".experts.gate_up_proj", ".experts.down_proj"))
+
+
+def _local_init(rank, world, result_dir, ep):
+    """a rank built with ``ep_slice`` holds only its ``[E/ep, ...]`` experts (asserted on parameter shapes, no meta tensor
+    left, numel == 1/ep of the full set), those values equal the same rows of the full-model init (fp32 exact), the dense
+    parameters equal the full model's, and after ``apply_ep`` the DTensors have the full global shape and gather to the full
+    tensors."""
+    from torch.distributed.tensor import DTensor
+
+    from primus.backends.diffusion.diffusers.distributed.ep import apply_ep
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer as M,
+    )
+
+    _load_options({"ep": ep})
+    pm = _mesh_for(world, ep)
+    ep_rank = dist.get_rank(pm.ep_group)
+    full = M.load({"arch": dict(ARCH), "seed": 0})
+    local = M.load({"arch": dict(ARCH), "seed": 0}, ep_slice=(ep_rank, ep))
+    per = EXPERTS // ep
+    full_sd, local_sd = dict(full.named_parameters()), dict(local.named_parameters())
+    assert full_sd.keys() == local_sd.keys()
+    full_experts = local_experts = 0
+    for name, p in local_sd.items():
+        assert not p.is_meta, name
+        if _is_expert(name):
+            assert p.shape[0] == per and p.shape[1:] == full_sd[name].shape[1:], (name, tuple(p.shape))
+            assert torch.equal(p, full_sd[name][ep_rank * per : (ep_rank + 1) * per]), name
+            local_experts += p.numel()
+            full_experts += full_sd[name].numel()
+        else:
+            assert torch.equal(p, full_sd[name]), name
+    assert full_experts > 0 and local_experts * ep == full_experts
+    gathered = [None] * world
+    dist.all_gather_object(gathered, ep_rank)  # the rows really differ between the ranks of a group
+    assert len(set(gathered)) == ep
+    apply_ep(local, pm.ep_mesh)
+    for layer, ref in zip(local.ep_plan(), full.ep_plan()):
+        for w in ("gate_up_proj", "down_proj"):
+            dt = getattr(layer.experts, w)
+            assert isinstance(dt, DTensor) and tuple(dt.shape) == tuple(getattr(ref.experts, w).shape)
+            assert dt.to_local().shape[0] == per
+            assert torch.equal(dt.full_tensor(), getattr(ref.experts, w))
+
+
+def _local_ckpt(rank, world, result_dir, ep):
+    """From a checkpoint: a diffusers safetensors directory with full-tensor keys; a rank reads only its expert rows
+    (recorded), the model equals the full ``from_pretrained`` model sliced, and exports the full tensors unchanged.
+    """
+    from primus.backends.diffusion.diffusers.distributed.ep import apply_ep
+    from primus.backends.diffusion.diffusers.models.nucleus_image import (
+        model as model_mod,
+    )
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer as M,
+    )
+
+    _load_options({"ep": ep})
+    pm = _mesh_for(world, ep)
+    ep_rank = dist.get_rank(pm.ep_group)
+    path = os.path.join(result_dir, "pretrained")
+    if rank == 0:
+        _module().save_pretrained(path)
+    dist.barrier()
+    full = M.load({"load_from_pretrained_path": path, "subfolder": ""}, torch_dtype=torch.float32)
+    reads = []
+    original = model_mod._read_rows
+    model_mod._read_rows = lambda handle, key, lo, hi: (
+        reads.append((key, lo, hi)),
+        original(handle, key, lo, hi),
+    )[1]
+    try:
+        local = M.load(
+            {"load_from_pretrained_path": path, "subfolder": ""},
+            torch_dtype=torch.float32,
+            ep_slice=(ep_rank, ep),
+        )
+    finally:
+        model_mod._read_rows = original
+    per = EXPERTS // ep
+    assert len(reads) == 2 * (LAYERS - 1) and all(
+        lo == ep_rank * per and hi == (ep_rank + 1) * per for _, lo, hi in reads
+    )
+    full_sd = dict(full.named_parameters())
+    for name, p in local.named_parameters():
+        want = full_sd[name][ep_rank * per : (ep_rank + 1) * per] if _is_expert(name) else full_sd[name]
+        assert not p.is_meta and torch.equal(p, want), name
+    apply_ep(local, pm.ep_mesh)
+    for name, v in local.state_dict().items():
+        got = v.full_tensor() if hasattr(v, "full_tensor") else v
+        assert torch.equal(got, full.state_dict()[name]), name  # export-visible tensors are the non-EP ones
 
 
 # ------------------------------------------------------------------------------------------------ trainer end to end
