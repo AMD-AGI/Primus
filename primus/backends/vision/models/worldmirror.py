@@ -65,6 +65,8 @@ class WorldMirrorForTraining(VisionModelForTraining):
     def __init__(self, config: dict):
         super().__init__()
         self.config = config
+        # The trainer sets this during eval only: PSNR/SSIM/LPIPS on the target views, not on every train step.
+        self.nvs_metrics_enabled = False
         import primus.backends.vision.worldmirror.src.models.layers.attention as wm_attention
         from primus.backends.vision.attention import install_aiter_attention
 
@@ -230,9 +232,53 @@ class WorldMirrorForTraining(VisionModelForTraining):
         for key, value in loss_dict.items():
             if torch.is_tensor(value):
                 metrics[key] = value.detach()
+            elif isinstance(value, (int, float)):
+                # The render losses report plain floats (render_mse, render_lpips).
+                metrics[key] = float(value)
+        if self.nvs_metrics_enabled and "rendered_colors" in predictions:
+            metrics.update(self._novel_view_metrics(views, predictions))
         metrics["loss"] = loss.detach()
         self.last_metrics = metrics
         return loss
+
+    def _novel_view_metrics(self, views, predictions) -> dict[str, float]:
+        """PSNR, SSIM and LPIPS on the target (novel) views of each batch item.
+
+        Uses the same renders as the loss: the Gaussian head renders every view with the ground-truth cameras,
+        so these are the novel-view renders the 3DGS head is trained to produce. Views with ``is_target`` set
+        are the novel views. Runs in float32 even under bf16 autocast, since SSIM's variances are small.
+        """
+        from primus.backends.vision.models.nvs_metrics import novel_view_metrics
+
+        rendered = predictions["rendered_colors"]  # [B, V, H, W, 3]
+        gt = predictions["gt_colors"]
+        valid_all = predictions.get("valid_masks")
+        B, V = rendered.shape[:2]
+        if "is_target" not in views:
+            return {}
+        is_target = torch.as_tensor(views["is_target"]).bool().to(rendered.device).reshape(B, V)
+        lpips_module = None
+        for fn in getattr(self.criterion, "losses", []):
+            if getattr(fn, "name", "") == "RenderPerceptualLoss":
+                lpips_module = fn.lpips
+        preds, gts, valids = [], [], []
+        for b in range(B):
+            idx = is_target[b].nonzero(as_tuple=True)[0]
+            if idx.numel() == 0:
+                continue
+            preds.append(rendered[b, idx].permute(0, 3, 1, 2))
+            gts.append(gt[b, idx].permute(0, 3, 1, 2))
+            if valid_all is not None:
+                valids.append(valid_all[b, idx][:, None])
+        if not preds:
+            return {}
+        with torch.amp.autocast(device_type=rendered.device.type, enabled=False):
+            return novel_view_metrics(
+                torch.cat(preds),
+                torch.cat(gts),
+                torch.cat(valids) if valids else None,
+                lpips_module,
+            )
 
 
 def _construct_worldmirror(model_cls, flags: dict):

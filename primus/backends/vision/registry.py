@@ -83,6 +83,23 @@ TRAINER_BUILDERS: dict[str, Callable[..., Any]] = {
 }
 
 
+def _build_worldmirror_eval_dataset(dataset_config: dict, num_batches: int):
+    from primus.backends.vision.data.worldmirror import build_worldmirror_eval_dataset
+
+    return build_worldmirror_eval_dataset(dataset_config, num_batches)
+
+
+# Optional: datasets that can provide a fixed list of held-out batches for in-training eval.
+# Each builder takes (dataset_config, num_batches) and returns a list of batches, or None.
+EVAL_DATASET_BUILDERS: dict[str, Callable[[dict, int], Any]] = {
+    "worldmirror": _build_worldmirror_eval_dataset,
+}
+
+
+def get_eval_dataset_builder(name: str) -> Callable[[dict, int], Any] | None:
+    return EVAL_DATASET_BUILDERS.get(name)
+
+
 def get_model_builder(name: str) -> Callable[[dict], Any]:
     try:
         return MODEL_BUILDERS[name]

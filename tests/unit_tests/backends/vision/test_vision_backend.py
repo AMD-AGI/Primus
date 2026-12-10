@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import json
 from pathlib import Path
 
 import pytest
@@ -174,3 +175,119 @@ def test_synthetic_model_trains_one_step(tmp_path: Path):
     # The trainer moves the model to the GPU in place, so compare on the CPU.
     assert any(not torch.equal(old, param.detach().cpu()) for old, param in zip(before, model.parameters()))
     assert (tmp_path / "last.pt").is_file()
+
+
+def test_eval_and_logging_keys_reach_the_trainer_and_dataset_args():
+    args = _build(
+        {
+            "model": {"name": "worldmirror", "config": {}},
+            "training": {"steps": 10, "logging_steps": 1, "eval_steps": 4, "eval_batches": 3},
+            "data": {"hypersim_dir": "/train", "val_hypersim_dir": "/val"},
+        }
+    )
+    assert args.trainer["args"]["eval_steps"] == 4
+    assert args.trainer["args"]["eval_batches"] == 3
+    assert args.trainer["args"]["logging_steps"] == 1
+    assert args.dataset["config"]["hypersim_dir"] == "/train"
+    assert args.dataset["config"]["val_hypersim_dir"] == "/val"
+    # Off by default, so existing configs behave as before.
+    default = _build({"model": {"name": "worldmirror", "config": {}}})
+    assert default.trainer["args"]["eval_steps"] == 0
+
+
+def test_eval_builder_registry_and_no_validation_data():
+    pytest.importorskip("torch")
+    from primus.backends.vision.registry import get_eval_dataset_builder
+
+    assert get_eval_dataset_builder("worldmirror") is not None
+    assert get_eval_dataset_builder("synthetic") is None
+    # No val_hypersim_dir, so there is nothing to evaluate on.
+    assert get_eval_dataset_builder("worldmirror")({"hypersim_dir": "/x"}, 2) is None
+
+
+def _synthetic_trainer(tmp_path, eval_dataset, **overrides):
+    from primus.backends.vision.registry import get_dataset_builder, get_trainer_builder
+
+    model = get_model_builder("synthetic")({"embed_dim": 8})
+    dataset, processor = get_dataset_builder("synthetic")(
+        {"length": 8, "views": 2, "image_size": 8, "batch_size": 1, "num_workers": 0}
+    )
+    args = {
+        "max_steps": 4,
+        "num_train_epochs": 10,
+        "gradient_accumulation_steps": 1,
+        "learning_rate": 1.0e-2,
+        "weight_decay": 0.0,
+        "adam_beta1": 0.9,
+        "adam_beta2": 0.95,
+        "adam_epsilon": 1.0e-8,
+        "max_grad_norm": 1.0,
+        "lr_scheduler_type": "constant",
+        "warmup_steps": 0,
+        "eta_min_ratio": 0.1,
+        "bf16": False,
+        "gradient_checkpointing": False,
+        "compile_transformer_blocks": False,
+        "logging_steps": 1,
+        "save_steps": 0,
+        "save_total_limit": 1,
+        "seed": 0,
+        "output_dir": str(tmp_path),
+        "parallelism_mode": "ddp",
+        "profile": False,
+    }
+    args.update(overrides)
+    return get_trainer_builder("fsdp2")(
+        model=model,
+        dataset=dataset,
+        processor=processor,
+        trainer_args=args,
+        eval_dataset=eval_dataset,
+    )
+
+
+def test_trainer_logs_every_step_and_evals_every_n_steps(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    eval_batches = [
+        {"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(i))} for i in range(2)
+    ]
+    trainer = _synthetic_trainer(tmp_path, eval_batches, eval_steps=2, max_steps=4)
+    trainer.train()
+    records = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    train_steps = [r["step"] for r in records if r["type"] == "train"]
+    eval_steps = [r["step"] for r in records if r["type"] == "eval"]
+    assert train_steps == [1, 2, 3, 4]  # train loss on every step
+    assert eval_steps == [0, 2, 4]  # baseline, then every 2 steps (the last step is also a multiple)
+    assert all("eval_loss_all" in r for r in records if r["type"] == "eval")
+
+
+def test_eval_is_repeatable_and_does_not_touch_the_training_rng(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    import random
+
+    eval_batches = [{"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(7))}]
+    trainer = _synthetic_trainer(tmp_path, eval_batches, eval_steps=1)
+    device = torch.device("cpu")
+    trainer.model = trainer.model.to(device)
+    trainer._metrics_path = tmp_path / "metrics.jsonl"
+    random.seed(5)
+    torch.manual_seed(5)
+    expected = (random.random(), torch.rand(1).item())
+    random.seed(5)
+    torch.manual_seed(5)
+    trainer._evaluate(trainer.model, device, False, 10)
+    trainer._evaluate(trainer.model, device, False, 10)
+    # Eval restored the RNG, so the next draws are what they would have been without it.
+    assert (random.random(), torch.rand(1).item()) == expected
+    lines = (tmp_path / "metrics.jsonl").read_text().splitlines()
+    first, second = [json.loads(line)["eval_loss_all"] for line in lines]
+    assert first == second
+
+
+def test_eval_without_data_is_switched_off(tmp_path: Path):
+    pytest.importorskip("torch")
+    trainer = _synthetic_trainer(tmp_path, None, eval_steps=2, max_steps=2)
+    trainer.train()
+    assert trainer.steps == 2
+    text = (tmp_path / "metrics.jsonl").read_text()
+    assert '"type": "eval"' not in text

@@ -13,18 +13,27 @@ from primus.backends.vision.worldmirror.training.utils.image import imread_cv2
 
 
 class HyperSim_Multi(MultiViewDataset):
-    def __init__(self, *args, split, ROOT, **kwargs):
+    """Multi-view loader for the CUT3R-style per-frame layout.
+
+    ``ROOT/<scene>/<sequence>/{NNNNNN_rgb.png, NNNNNN_depth.npy, NNNNNN_cam.npz}``, where the cam file
+    holds ``intrinsics`` (3x3) and ``pose`` (4x4 camera to world, OpenCV axes). The defaults are the
+    Hypersim ones. ``dataset_name``, ``is_metric`` and ``max_interval`` let ``FrameFolder_Multi`` reuse
+    the loader for any dataset converted to this layout.
+    """
+
+    def __init__(self, *args, split, ROOT, dataset_name="hypersim", is_metric=True, max_interval=4, **kwargs):
         self.ROOT = ROOT
         self.video = True
-        self.is_metric = True
-        self.max_interval = 4
+        self.dataset_name = dataset_name
+        self.is_metric = is_metric
+        self.max_interval = max_interval
         super().__init__(*args, **kwargs)
         self.split = split
 
         self.loaded_data = self._load_data()
 
     def _load_data(self):
-        cache_file = osp.join(self.ROOT, f"cached_metadata_hypersim_{self.split}.h5")
+        cache_file = osp.join(self.ROOT, f"cached_metadata_{self.dataset_name}_{self.split}.h5")
         rank = dist.get_rank() if dist.is_initialized() else 0
 
         # ---------- build from filesystem ----------
@@ -59,7 +68,7 @@ class HyperSim_Multi(MultiViewDataset):
 
                 cut_off = self.num_views if not self.allow_repeat else max(self.num_views // 3, 3)
                 if num_imgs < cut_off:
-                    print(f"[HyperSim] Skipping {scene} (imgs={num_imgs} < cut_off={cut_off})")
+                    print(f"[{self.dataset_name}] Skipping {scene} (imgs={num_imgs} < cut_off={cut_off})")
                     continue
 
                 img_ids = list(np.arange(num_imgs, dtype=np.int64) + offset)
@@ -101,14 +110,14 @@ class HyperSim_Multi(MultiViewDataset):
                 ds = hf.create_dataset("scene_img_list", (len(self.scene_img_list),), dtype=vlen_i64)
                 for i, arr in enumerate(self.scene_img_list):
                     ds[i] = arr
-            print(f"[HyperSim] Cached metadata written to {cache_file}")
+            print(f"[{self.dataset_name}] Cached metadata written to {cache_file}")
 
         if dist.is_initialized():
             dist.barrier()
 
         # ---------- try load from cache ----------
         if osp.exists(cache_file):
-            print(f"[HyperSim] Loading cached metadata from {cache_file}")
+            print(f"[{self.dataset_name}] Loading cached metadata from {cache_file}")
             with h5py.File(cache_file, "r") as hf:
                 self.scenes = [s.decode("utf-8") for s in hf["scenes"][:]]
                 self.sceneids = hf["sceneids"][:].astype(np.int64)
@@ -163,7 +172,7 @@ class HyperSim_Multi(MultiViewDataset):
                     depthmap=depthmap.astype(np.float32),
                     camera_poses=camera_pose.astype(np.float32),
                     camera_intrs=intrinsics.astype(np.float32),
-                    dataset="hypersim",
+                    dataset=self.dataset_name,
                     label=self.scenes[scene_id] + "_" + rgb_path,
                     instance=f"{str(idx)}_{str(view_idx)}",
                     is_metric=self.is_metric,

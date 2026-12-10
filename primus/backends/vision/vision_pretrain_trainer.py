@@ -15,6 +15,7 @@ import torch.distributed as dist
 
 from primus.backends.vision.registry import (
     get_dataset_builder,
+    get_eval_dataset_builder,
     get_model_builder,
     get_trainer_builder,
 )
@@ -101,11 +102,21 @@ class VisionPretrainTrainer(BaseTrainer):
         )
         model = get_model_builder(model_name)(model_cfg["config"])
         dataset, processor = get_dataset_builder(dataset_name)(dataset_cfg["config"])
+        eval_dataset = None
+        if int(trainer_args.get("eval_steps", 0) or 0) > 0:
+            eval_builder = get_eval_dataset_builder(dataset_name)
+            if eval_builder is None:
+                log_rank_0(f"[Primus:Vision] dataset {dataset_name!r} has no eval data builder")
+            else:
+                eval_dataset = eval_builder(dataset_cfg["config"], int(trainer_args.get("eval_batches", 2)))
+                if eval_dataset is None:
+                    log_rank_0("[Primus:Vision] eval_steps is set but no validation data is configured")
         self.vision_trainer = get_trainer_builder(trainer_name)(
             model=model,
             dataset=dataset,
             processor=processor,
             trainer_args=trainer_args,
+            eval_dataset=eval_dataset,
         )
 
     def train(self):

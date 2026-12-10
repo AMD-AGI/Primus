@@ -13,7 +13,10 @@ parallel wrapper, the optimizer, the schedule, the checkpoint, and the log.
 from __future__ import annotations
 
 import contextlib
+import json
+import math
 import os
+import random
 import time
 from pathlib import Path
 from typing import Any
@@ -64,6 +67,37 @@ def _images_per_gpu(batch: Any) -> int:
 
 def _unwrap(model: torch.nn.Module) -> torch.nn.Module:
     return model.module if isinstance(model, DDP) else model
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _read_metrics(module: torch.nn.Module) -> dict[str, float]:
+    """Scalar entries of ``module.last_metrics`` as plain floats."""
+    metrics: dict[str, float] = {}
+    for key, value in getattr(module, "last_metrics", {}).items():
+        if torch.is_tensor(value):
+            if value.numel() == 1:
+                metrics[key] = float(value.detach().float().cpu())
+        elif isinstance(value, (int, float)):
+            metrics[key] = float(value)
+    return metrics
+
+
+def _mean_across_ranks(values: dict[str, float]) -> dict[str, float]:
+    """Average each key over the ranks that report it. Every rank must call this."""
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+        return dict(values)
+    gathered: list[Any] = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, dict(values))
+    merged: dict[str, float] = {}
+    for key in sorted({key for item in gathered for key in item}):
+        reported = [item[key] for item in gathered if key in item]
+        merged[key] = sum(reported) / len(reported)
+    return merged
 
 
 def _plain_state(module: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -135,6 +169,11 @@ class VisionFSDP2Trainer:
         save_every = int(args.get("save_steps", 0) or 0)
         use_autocast = bool(args.get("bf16", False)) and device.type == "cuda"
         profiler = self._start_profiler(output_dir)
+        eval_every = int(args.get("eval_steps", 0) or 0)
+        if eval_every > 0 and not self.eval_dataset:
+            _log("[Primus:Vision] eval_steps is set but there is no eval data. Evaluation is off.")
+            eval_every = 0
+        self._metrics_path = output_dir / "metrics.jsonl"
 
         _log(
             "[Primus:Vision] "
@@ -149,6 +188,9 @@ class VisionFSDP2Trainer:
         # the previous optimizer step, after a device sync, including the loader.
         step_started = time.perf_counter()
         step_images = 0
+        if eval_every > 0 and self.steps == 0 and _as_bool(args.get("eval_at_start", True)):
+            # Baseline before any update, so the eval curve starts from the initial weights.
+            self._evaluate(model, device, use_autocast, max_steps)
         if _rank() == 0:
             _sync_device()
             step_started = time.perf_counter()
@@ -192,6 +234,11 @@ class VisionFSDP2Trainer:
                 if self.steps % log_every == 0:
                     self._log_step(loss_value, batch, max_steps, step_time, step_images)
                 step_images = 0
+                if eval_every > 0 and (self.steps % eval_every == 0 or self.steps >= max_steps):
+                    self._evaluate(model, device, use_autocast, max_steps)
+                    # Keep eval time out of the next training step's step_time_s.
+                    _sync_device()
+                    step_started = time.perf_counter()
                 if save_every > 0 and self.steps % save_every == 0:
                     self._save_checkpoint(output_dir / f"step_{self.steps}.pt")
                 if self.steps >= max_steps:
@@ -347,15 +394,13 @@ class VisionFSDP2Trainer:
         images_per_gpu: int,
     ) -> None:
         module = _unwrap(self.model)
-        metrics = {}
-        for key, value in getattr(module, "last_metrics", {}).items():
-            if torch.is_tensor(value):
-                if value.numel() == 1:
-                    metrics[key] = float(value.detach().float().cpu())
-            elif isinstance(value, (int, float)):
-                metrics[key] = float(value)
+        metrics = _read_metrics(module)
+        metrics["loss"] = float(loss_value)
+        # Mean over all ranks, so the logged loss is the loss of the whole global batch and
+        # not just rank 0's share of it. Every rank takes part in this collective.
+        metrics = _mean_across_ranks(metrics)
         # WorldMirror's training_step logs this same weighted total as train/loss_all.
-        loss_all = metrics.get("total_loss", metrics.get("objective", loss_value))
+        loss_all = metrics.get("total_loss", metrics.get("objective", metrics["loss"]))
         world = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
         if images_per_gpu <= 0 and "num_images" in metrics:
             images_per_gpu = int(metrics["num_images"])
@@ -372,11 +417,122 @@ class VisionFSDP2Trainer:
             f"lr={learning_rate:.3e}",
             f"skipped={self.skipped_steps}",
         ]
-        for key in sorted(metrics):
-            if key in {"loss", "num_images", "objective", "total_loss"}:
-                continue
-            parts.append(f"{key}={metrics[key]:.4f}")
+        components = {
+            key: value
+            for key, value in sorted(metrics.items())
+            if key not in {"loss", "num_images", "objective", "total_loss"}
+        }
+        for key, value in components.items():
+            parts.append(f"{key}={value:.4f}")
         _log("[Primus:Vision] " + " ".join(parts))
+        self._write_metrics(
+            {
+                "type": "train",
+                "step": self.steps,
+                "loss_all": loss_all,
+                "step_time_s": step_time_s,
+                "lr": learning_rate,
+                "skipped": self.skipped_steps,
+                **components,
+            }
+        )
+
+    def _write_metrics(self, record: dict[str, Any]) -> None:
+        """Append one JSON line to ``<output_dir>/metrics.jsonl`` (rank 0 only)."""
+        path = getattr(self, "_metrics_path", None)
+        if path is None or _rank() != 0:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as handle:
+            handle.write(json.dumps(record) + "\n")
+
+    def _evaluate(
+        self,
+        model: torch.nn.Module,
+        device: torch.device,
+        use_autocast: bool,
+        max_steps: int,
+    ) -> None:
+        """Mean loss over the fixed eval batches. Every rank must call this.
+
+        The module stays in train mode on purpose: WorldMirror's Gaussian renderer renders the
+        ground-truth cameras only when ``self.training`` is set, so train mode keeps the eval loss
+        the same quantity as the train loss. Gradients are off. The RNG state is saved and restored
+        and the condition flags are re-seeded, so an eval never changes the training run and every
+        eval sees the same batches and the same flags.
+        """
+        batches = self.eval_dataset
+        if not batches:
+            return
+        module = _unwrap(model)
+        started = time.perf_counter()
+        python_state = random.getstate()
+        torch_state = torch.get_rng_state()
+        cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        seed = int(self.args.get("eval_seed", 1234))
+        random.seed(seed)
+        torch.manual_seed(seed)
+        sums: dict[str, float] = {}
+        used = 0
+        nonfinite = 0
+        # Novel-view PSNR/SSIM/LPIPS are computed only while evaluating (models without them ignore this).
+        has_nvs = hasattr(module, "nvs_metrics_enabled")
+        if has_nvs:
+            module.nvs_metrics_enabled = True
+        try:
+            with torch.no_grad():
+                for batch in batches:
+                    with torch.amp.autocast(
+                        device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast
+                    ):
+                        loss = module(batch)
+                    value = float(loss.detach().float().item())
+                    if not math.isfinite(value):
+                        nonfinite += 1
+                        continue
+                    metrics = _read_metrics(module)
+                    metrics["loss"] = value
+                    for key, item in metrics.items():
+                        sums[key] = sums.get(key, 0.0) + item
+                    used += 1
+        finally:
+            if has_nvs:
+                module.nvs_metrics_enabled = False
+            random.setstate(python_state)
+            torch.set_rng_state(torch_state)
+            if cuda_state is not None:
+                torch.cuda.set_rng_state_all(cuda_state)
+        local = {key: total / used for key, total in sums.items()} if used else {}
+        local["nonfinite_batches"] = float(nonfinite)
+        metrics = _mean_across_ranks(local)
+        eval_time = time.perf_counter() - started
+        if "loss" not in metrics:
+            _log(f"[Primus:Vision] eval step={self.steps}/{max_steps} produced no finite batch")
+            return
+        loss_all = metrics.get("total_loss", metrics.get("objective", metrics["loss"]))
+        components = {
+            key: value
+            for key, value in sorted(metrics.items())
+            if key not in {"loss", "num_images", "objective", "total_loss", "nonfinite_batches"}
+        }
+        parts = [
+            f"step={self.steps}/{max_steps}",
+            f"eval_loss_all={loss_all:.6f}",
+            f"eval_batches_per_rank={len(batches)}",
+            f"eval_nonfinite={metrics.get('nonfinite_batches', 0.0):.2f}",
+            f"eval_time_s={eval_time:.2f}",
+        ]
+        parts.extend(f"eval_{key}={value:.4f}" for key, value in components.items())
+        _log("[Primus:Vision] eval " + " ".join(parts))
+        self._write_metrics(
+            {
+                "type": "eval",
+                "step": self.steps,
+                "eval_loss_all": loss_all,
+                "eval_time_s": eval_time,
+                **{f"eval_{key}": value for key, value in components.items()},
+            }
+        )
 
     def _checkpoint_blocks(self, model: torch.nn.Module) -> None:
         from torch.utils.checkpoint import checkpoint

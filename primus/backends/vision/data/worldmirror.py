@@ -48,12 +48,10 @@ def _train_expression(dataset_config: dict) -> str:
     )
 
 
-def build_worldmirror_dataset(dataset_config: dict):
-    from torch.utils.data import DataLoader
-
-    from primus.backends.vision.worldmirror.training.data.sampler.dynamic_sampler import (
-        DynamicBatchSampler,
-        DynamicDistributedSampler,
+def _expression_namespace() -> dict:
+    """Names a dataset expression can use (HyperSim_Multi, FrameFolder_Multi, ImageAugmentation)."""
+    from primus.backends.vision.worldmirror.training.data.train.frame_folder import (
+        FrameFolder_Multi,
     )
     from primus.backends.vision.worldmirror.training.data.train.hypersim import (
         HyperSim_Multi,
@@ -62,14 +60,25 @@ def build_worldmirror_dataset(dataset_config: dict):
         ImageAugmentation,
     )
 
+    return {
+        "__builtins__": __builtins__,
+        "HyperSim_Multi": HyperSim_Multi,
+        "FrameFolder_Multi": FrameFolder_Multi,
+        "ImageAugmentation": ImageAugmentation,
+    }
+
+
+def build_worldmirror_dataset(dataset_config: dict):
+    from torch.utils.data import DataLoader
+
+    from primus.backends.vision.worldmirror.training.data.sampler.dynamic_sampler import (
+        DynamicBatchSampler,
+        DynamicDistributedSampler,
+    )
+
     expression = _train_expression(dataset_config)
     dataset = eval(  # noqa: S307 - same dataset expression WorldMirror resolves from its config
-        expression,
-        {
-            "__builtins__": __builtins__,
-            "HyperSim_Multi": HyperSim_Multi,
-            "ImageAugmentation": ImageAugmentation,
-        },
+        expression, _expression_namespace()
     )
     # Pass the replica count explicitly so a single process does not need torch.distributed.
     sampler = DynamicDistributedSampler(
@@ -98,3 +107,69 @@ def build_worldmirror_dataset(dataset_config: dict):
     if hasattr(dataset, "set_epoch"):
         dataset.set_epoch(0)
     return loader, None
+
+
+def _eval_expression(dataset_config: dict) -> str | None:
+    """Dataset expression for the held-out set, or None when no validation data is configured."""
+    configured = dataset_config.get("val_datasets")
+    if configured:
+        if isinstance(configured, (list, tuple)):
+            return " + ".join(str(item) for item in configured)
+        return str(configured)
+    root = str(dataset_config.get("val_hypersim_dir") or "").strip()
+    if not root:
+        return None
+    views = int(dataset_config.get("max_images_per_gpu", 24))
+    seed = dataset_config.get("seed", os.environ.get("DATA_SEED") or None)
+    seed_arg = f", seed={int(seed)}" if seed not in (None, "") else ""
+    # No augmentation and no random crop, so a validation sample is the same on every pass.
+    return (
+        f"HyperSim_Multi(split='test', num_views={views}, "
+        f"transform=ImageAugmentation(apply_aug=False), ROOT={root!r}{seed_arg})"
+    )
+
+
+def build_worldmirror_eval_dataset(dataset_config: dict, num_batches: int):
+    """Fixed list of validation batches for this rank, or None without validation data.
+
+    The batches are read once, up front, with the same dynamic sampler the training loader uses
+    (views 2 to ``max_images_per_gpu``, the same aspect and pixel ranges). The sampler is unshuffled
+    and seeded, so every run and every rank-by-rank pass draws the same batches, and the trainer
+    reuses them at every eval step. The held-out directory must not share scenes with the
+    training directory.
+    """
+    import itertools
+
+    from torch.utils.data import DataLoader
+
+    expression = _eval_expression(dataset_config)
+    if expression is None or num_batches <= 0:
+        return None
+
+    from primus.backends.vision.worldmirror.training.data.sampler.dynamic_sampler import (
+        DynamicBatchSampler,
+        DynamicDistributedSampler,
+    )
+
+    dataset = eval(expression, _expression_namespace())  # noqa: S307 - same mechanism as training
+    sampler = DynamicDistributedSampler(
+        dataset,
+        num_replicas=int(os.environ.get("WORLD_SIZE", "1")),
+        rank=int(os.environ.get("RANK", "0")),
+        shuffle=False,
+    )
+    max_images = int(dataset_config.get("max_images_per_gpu", 24))
+    batch_sampler = DynamicBatchSampler(
+        sampler,
+        int(dataset_config.get("min_num_of_views", 2)),
+        max_images,
+        max_img_per_gpu=max_images,
+        aspect_ratio_range=list(dataset_config.get("aspect_ratios") or [0.5, 2.0]),
+        num_pixels_range=list(dataset_config.get("num_pixels_range") or [100000, 250000]),
+    )
+    workers = int(dataset_config.get("val_num_workers", min(int(dataset_config.get("num_workers", 4)), 4)))
+    loader = DataLoader(dataset, batch_sampler=batch_sampler, num_workers=workers, pin_memory=False)
+    batches = list(itertools.islice(loader, int(num_batches)))
+    if not batches:
+        raise RuntimeError(f"Validation data produced no batches: {expression}")
+    return batches
