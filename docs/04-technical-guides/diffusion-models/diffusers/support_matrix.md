@@ -14,8 +14,8 @@ Model interface version 1. Rows: `model.name` in a config; the diffusers class i
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `flux` | `PrimusFluxTransformer` | `FluxTransformer2DModel` | yes | yes | - | - | yes | yes | all | yes | - | - |
 | `qwen_image` | `PrimusQwenImageTransformer` | `QwenImageTransformer2DModel` | yes | yes | - | - | yes | - | - | yes | - | - |
-| `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | yes | all | yes | - | yes |
-| `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | yes | - | - | yes | yes | all | yes | - | - |
+| `wan` | `PrimusWanTransformer` | `WanTransformer3DModel` | yes | yes | - | yes | yes | yes | all | yes | - | yes |
+| `wan2_2_a14b` | `PrimusWan22A14BTransformer` | `WanTransformer3DModel` | yes | yes | - | yes | yes | yes | all | yes | - | - |
 
 <!-- END GENERATED: capabilities -->
 
@@ -25,7 +25,8 @@ linears / attention, `mx` MXFP8 / MXFP4 linears, `mx_formats` the MX formats `mx
 them: `mx` with `mx_formats=("mxfp8",)` is MXFP8 only), `lora` PEFT LoRA, `varlen` packed variable-length batches,
 `reference_objective_profiles` the `wan_reference` objective profile (Wan 2.1 T2V only). A column that is `-` in every row
 is a declared slot nobody fills yet. `tp` is experimental: it is validated on CPU and on tiny models on GPU only (see
-[tensor_parallel.md](tensor_parallel.md)).
+[tensor_parallel.md](tensor_parallel.md)). `pp` is experimental: it is validated on CPU and on tiny models on GPU only (see
+[pipeline_parallel.md](pipeline_parallel.md)).
 
 ## Features every model has (not capability-gated)
 

@@ -12,6 +12,7 @@ native diffusion backend is untouched and remains the default; the package is
 | [dependencies.md](dependencies.md) | pinned versions, how they are installed, who owns what |
 | [context_parallel.md](context_parallel.md) | Ulysses / ring context parallelism: modes, YAML keys, constraints, supported models |
 | [tensor_parallel.md](tensor_parallel.md) | tensor parallelism (EXPERIMENTAL): models, plans, composition, refusals, evidence |
+| [pipeline_parallel.md](pipeline_parallel.md) | pipeline parallelism (EXPERIMENTAL, GPU validation pending): mesh axis, stages, refusals, evidence |
 | `primus/backends/diffusion/diffusers/README.md` | every option section, defaults and limits |
 | `examples/diffusion/configs/` | runnable configs per hardware (`MI355X/` recipes, `smoke/generate/` a generation example) |
 
