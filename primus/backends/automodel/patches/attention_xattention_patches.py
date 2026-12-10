@@ -5,10 +5,11 @@
 ###############################################################################
 """Register the xAttention attention override.
 
-Gated on ``primus_xattention.enabled``. Runs before the Primus-Turbo FP8 (30) and
-non-deterministic (31) overrides, which claim the same diffusers registry entries:
-the registry lets the first one in and refuses the others, so asking for xAttention
-is what decides the kernel when more than one is set.
+Gated on ``primus_turbo.attention_backend: xattention``. ``primus_turbo.fp8_attention``
+then selects xAttention's fp8 kernels, and the Primus-Turbo FP8 override (30) steps
+aside. The non-deterministic override (31) claims the same diffusers registry entries:
+the registry lets the first one in and refuses the others, so this patch runs before
+it and asking for xAttention is what decides the kernel when both are set.
 
 Like every before_train patch it runs before the transformer is built, so the
 override is in place for its first forward.
@@ -17,7 +18,7 @@ override is in place for its first forward.
 from primus.backends.automodel import options
 from primus.core.patches import PatchContext, get_param, register_patch
 
-options.declare("primus_xattention", "enabled", "precision", "fp8_ds_headroom")
+options.declare("primus_turbo", "attention_backend", "xattention_fp8_ds_headroom")
 
 
 def _enabled(ctx: PatchContext) -> bool:
@@ -30,9 +31,10 @@ def _enabled(ctx: PatchContext) -> bool:
     "automodel.attention.xattention",
     backend="automodel",
     phase="before_train",
-    description="Override diffusers attention with xAttention's kernels (primus_xattention.enabled)",
+    description="Override diffusers attention with xAttention's kernels "
+    "(primus_turbo.attention_backend: xattention)",
     condition=_enabled,
-    # Before the Primus-Turbo FP8 (30) and non-deterministic (31) overrides, which it excludes.
+    # Before the non-deterministic override (31), which it excludes; the FP8 one (30) steps aside.
     priority=29,
 )
 def apply(ctx: PatchContext) -> None:

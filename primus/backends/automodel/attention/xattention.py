@@ -16,7 +16,9 @@ WHAT:
   mutual exclusion with the other attention overrides.
 
 PRECISION:
-  ``bf16`` runs the model's q/k/v as they are. ``fp8`` quantizes them per tensor
+  Follows ``primus_turbo.fp8_attention``, the setting that otherwise installs
+  Primus-Turbo's FP8 override (``fp8.py``), which steps aside for this one.
+  Off, the model's q/k/v run as they are (bf16). On, they are quantized per tensor
   inside the call, as the Megatron backend's xAttention does for fp8 attention.
   diffusers' dispatch does not say which layer is calling, so every layer of one
   shape shares one op, and with it the op's memory of the backward's dS range
@@ -24,10 +26,10 @@ PRECISION:
   fit, so sharing costs a rerun now and then and never a wrong gradient; ``async``
   would need a per-step check this backend has no place for, and is not offered.
 
-Settings (module config):
-  primus_xattention.enabled: false      enable the override (default off = no-op)
-  primus_xattention.precision: bf16     bf16 | fp8
-  primus_xattention.fp8_ds_headroom: 8  see XAttentionOp
+Settings (module config, ``primus_turbo:`` section):
+  attention_backend: default       ``xattention`` enables the override (default = no-op)
+  fp8_attention: false             with xattention: true = fp8 kernels, false = bf16
+  xattention_fp8_ds_headroom: 8    see XAttentionOp
 """
 from __future__ import annotations
 
@@ -41,18 +43,39 @@ logger = logging.getLogger(__name__)
 
 OVERRIDE_NAME = "xattention"
 _LOG_PREFIX = "[xAttention]"
+_BACKEND_KEY = "primus_turbo.attention_backend"
+# The section this override was configured in before it moved under ``primus_turbo``.
+_REMOVED_SECTION = "primus_xattention"
 
 # One op per (precision, q shape, k shape): see PRECISION above.
 _ops: dict = {}
 
 
 def is_enabled() -> bool:
-    """Whether the xAttention override was requested."""
-    return options.flag("primus_xattention.enabled")
+    """Whether ``primus_turbo.attention_backend`` asks for xAttention.
+
+    Raises on a backend it does not know and on the removed ``primus_xattention``
+    section: either would otherwise train on another kernel than the one asked for.
+    The patch conditions call this, and the patch runner does not catch what a
+    condition raises, so the run stops before the model is built.
+    """
+    if options.get(_REMOVED_SECTION) is not None:
+        raise ValueError(
+            f"{_REMOVED_SECTION}.* has been removed; set {_BACKEND_KEY}={OVERRIDE_NAME}, with "
+            "primus_turbo.fp8_attention=true for fp8 and false for bf16 "
+            f"({_REMOVED_SECTION}.fp8_ds_headroom is now primus_turbo.xattention_fp8_ds_headroom)."
+        )
+    backend = options.string(_BACKEND_KEY, "default").lower()
+    if backend not in ("default", OVERRIDE_NAME):
+        raise ValueError(
+            f"{_BACKEND_KEY}={backend!r} invalid; expected default or {OVERRIDE_NAME}. "
+            "Primus-Turbo's own attention backends are selected with PRIMUS_TURBO_ATTN_BACKEND."
+        )
+    return backend == OVERRIDE_NAME
 
 
 def precision() -> str:
-    return str(options.get("primus_xattention.precision", "bf16")).strip().lower()
+    return "fp8" if options.flag("primus_turbo.fp8_attention") else "bf16"
 
 
 def unsupported(q, k, v, is_causal: bool = False) -> Optional[str]:
@@ -86,7 +109,7 @@ def xattention_bshd(q, k, v, softmax_scale=None, causal: bool = False):
         op = _ops[key] = XAttentionOp(
             precision=key[0],
             ds_guard="sync",
-            ds_headroom=float(options.get("primus_xattention.fp8_ds_headroom", 8.0)),
+            ds_headroom=float(options.get("primus_turbo.xattention_fp8_ds_headroom", 8.0)),
             name=f"diffusers attention {tuple(q.shape)}",
             layout="bshd",
         )
@@ -110,7 +133,7 @@ def install(configured_backend: Optional[str] = None) -> bool:
             check_fp8_quantizer()
         load_xattention()
 
-    return _backend_registry.install_override(
+    installed = _backend_registry.install_override(
         kernel=xattention_bshd,
         override_name=OVERRIDE_NAME,
         log_prefix=_LOG_PREFIX,
@@ -119,3 +142,11 @@ def install(configured_backend: Optional[str] = None) -> bool:
         configured_backend=configured_backend,
         unsupported=unsupported,
     )
+    if installed and precision() == "bf16":
+        logger.warning(
+            "%s runs bf16 attention (primus_turbo.fp8_attention is off). xAttention's bf16 backward has an "
+            "open issue that returns wrong gradients in a small share of calls (see xattention_attention.py): "
+            "watch the loss and the NaN count of this run.",
+            _LOG_PREFIX,
+        )
+    return installed

@@ -585,23 +585,70 @@ class TestXAttention:
         )
 
         assert xattention.is_enabled() is False and xattention.precision() == "bf16"
-        set_option("primus_xattention.enabled", True)
-        set_option("primus_xattention.precision", " FP8 ")
+        set_option("primus_turbo.attention_backend", "default")
+        assert xattention.is_enabled() is False
+        set_option("primus_turbo.attention_backend", " XAttention ")
+        assert xattention.is_enabled() is True and xattention.precision() == "bf16"
+        # the precision is the one Primus-Turbo's attention is asked for
+        set_option("primus_turbo.fp8_attention", True)
         assert xattention.is_enabled() is True and xattention.precision() == "fp8"
         assert xattention.OVERRIDE_NAME not in (fp8.OVERRIDE_NAME, nondeterministic.OVERRIDE_NAME)
 
-    def test_the_patch_runs_first_and_is_gated_by_its_setting(self, set_option):
+    def test_a_backend_it_does_not_know_is_refused(self, set_option):
+        """Read as "not xattention", it would train on the default kernels without a word."""
+        from primus.backends.automodel.attention import xattention
+
+        set_option("primus_turbo.attention_backend", "flydsl")
+        with pytest.raises(
+            ValueError, match="attention_backend='flydsl' invalid; expected default or xattention"
+        ):
+            xattention.is_enabled()
+
+    @staticmethod
+    def _attention_patches():
         import primus.backends.automodel.patches  # noqa: F401
         from primus.core.patches.patch_registry import PatchRegistry
 
         by_id = {p.id: p for p in PatchRegistry.iter_patches(backend="automodel", phase="before_train")}
-        patch = by_id["automodel.attention.xattention"]
+        return (
+            by_id["automodel.attention.xattention"],
+            by_id["automodel.attention.fp8"],
+            by_id["automodel.attention.nondeterministic"],
+        )
+
+    def test_the_patch_runs_first_and_is_gated_by_its_setting(self, set_option):
+        patch, turbo_fp8, nondet = self._attention_patches()
         # the first override in owns the registry entries: asking for xAttention decides the kernel
-        assert patch.priority < by_id["automodel.attention.fp8"].priority
-        assert patch.priority < by_id["automodel.attention.nondeterministic"].priority
+        assert patch.priority < turbo_fp8.priority
+        assert patch.priority < nondet.priority
         assert patch.condition(None) is False
-        set_option("primus_xattention.enabled", True)
+        set_option("primus_turbo.attention_backend", "xattention")
         assert patch.condition(None) is True
+
+    def test_the_turbo_fp8_override_steps_aside(self, set_option):
+        """fp8_attention picks the precision of whichever backend serves attention, not a second override."""
+        patch, turbo_fp8, _ = self._attention_patches()
+
+        set_option("primus_turbo.fp8_attention", True)
+        assert (patch.condition(None), turbo_fp8.condition(None)) == (False, True)
+        set_option("primus_turbo.attention_backend", "xattention")
+        assert (patch.condition(None), turbo_fp8.condition(None)) == (True, False)
+
+    @pytest.mark.parametrize("section", [{"enabled": True}, {"enabled": False}, {"precision": "fp8"}, {}])
+    def test_the_removed_settings_stop_the_run(self, section):
+        """They were this override's switch: ignored, the run would train without xAttention and exit 0."""
+        from types import SimpleNamespace
+
+        from primus.backends.automodel import options
+        from primus.core.patches import run_patches
+
+        options.load({"primus_xattention": section})
+        args = SimpleNamespace()
+        extra = {"module_config": SimpleNamespace(params=args), "backend_args": args}
+        with pytest.raises(
+            ValueError, match="primus_xattention.* has been removed; set primus_turbo.attention"
+        ):
+            run_patches(backend="automodel", phase="before_train", extra=extra)
 
     def test_what_the_kernels_cannot_serve_falls_back(self, core, on_arch, set_option):
         import torch
@@ -620,17 +667,26 @@ class TestXAttention:
 
         # the limits are the precision's and the GPU's
         assert xattention.unsupported(*self._qkv(head_dim=100)) is None
-        set_option("primus_xattention.precision", "fp8")
+        set_option("primus_turbo.fp8_attention", True)
         assert "multiple of 8" in xattention.unsupported(*self._qkv(head_dim=100))
         on_arch("gfx950")
         assert "on gfx950" in xattention.unsupported(*self._qkv(head_dim=96))
 
-    def test_install_rebinds_the_target_backends(self, core, fake_diffusers):
+    @pytest.mark.parametrize("fp8_attention", [False, True])
+    def test_install_rebinds_the_target_backends(
+        self, core, fake_diffusers, set_option, monkeypatch, caplog, fp8_attention
+    ):
         from primus.backends.automodel.attention import xattention
 
-        assert xattention.install("flash") is True
+        monkeypatch.setattr(core, "check_fp8_quantizer", lambda: None)
+        set_option("primus_turbo.fp8_attention", fp8_attention)
+        with caplog.at_level("WARNING"):
+            assert xattention.install("flash") is True
         for backend in fake_diffusers._backends:
             assert getattr(fake_diffusers._backends[backend], _backend_registry.MARKER) == "xattention"
+        # bf16 is what a run gets by leaving fp8_attention off, and its backward is not reliable yet
+        warned = any("runs bf16 attention" in r.getMessage() for r in caplog.records)
+        assert warned is not fp8_attention
 
     def test_a_precision_without_kernels_is_refused_before_rebinding(self, core, on_arch, fake_diffusers):
         from primus.backends.automodel.attention import xattention
@@ -653,7 +709,7 @@ class TestXAttention:
         assert xattention.install("flash") is True  # bf16 does not need it
         _backend_registry.uninstall_override(xattention.OVERRIDE_NAME)
 
-        set_option("primus_xattention.precision", "fp8")
+        set_option("primus_turbo.fp8_attention", True)
         with pytest.raises(ImportError, match="takes no `scale`"):
             xattention.install("flash")
         assert fake_diffusers._backends == fake_diffusers.originals
@@ -683,8 +739,8 @@ class TestXAttention:
 
         monkeypatch.setattr(core, "XAttentionOp", FakeOp)
         monkeypatch.setattr(xattention, "_ops", {})
-        set_option("primus_xattention.precision", "fp8")
-        set_option("primus_xattention.fp8_ds_headroom", 4)
+        set_option("primus_turbo.fp8_attention", True)
+        set_option("primus_turbo.xattention_fp8_ds_headroom", 4)
 
         q, k, v = self._qkv()
         assert xattention.xattention_bshd(q, k, v, softmax_scale=0.5, causal=True) == ("out", 0.5, True)
