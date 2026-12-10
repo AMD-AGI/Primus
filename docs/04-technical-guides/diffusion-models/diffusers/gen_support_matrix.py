@@ -29,6 +29,13 @@ END = "<!-- END GENERATED: capabilities -->"
 TARGET = Path(__file__).resolve().parent / "support_matrix.md"
 
 
+def _cell(value, has_ep: bool, name: str) -> str:
+    """``yes`` / ``-`` for a flag; the router names for ``ep_routers`` (only meaningful when ``ep`` is declared)."""
+    if isinstance(value, tuple):
+        return ", ".join(value) if has_ep and value else "-"
+    return "yes" if value else "-"
+
+
 def render() -> str:
     """The generated block (markers included), from the live registry."""
     from primus.backends.diffusion.diffusers import components, models, registry
@@ -49,7 +56,7 @@ def render() -> str:
                 if not caps.mx
                 else "all" if caps.mx_formats is None else ", ".join(declared_mx_formats(caps))
             )
-        return "yes" if getattr(caps, name) else "-"
+        return _cell(getattr(caps, name), getattr(caps, "ep", False), name)
 
     lines = [
         BEGIN,
