@@ -110,6 +110,7 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
     capabilities = Capabilities(
         cp=True,
         tp=True,
+        pp=True,
         fp8=True,
         mx=True,
         lora=True,
