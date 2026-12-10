@@ -120,6 +120,7 @@ class Facts:
     sharding: str = (
         "zero3"  #: ``primus_diffusion_parallel.sharding`` on a multi-rank run (zero3 | zero2 | zero1 | ddp)
     )
+    tp: int = 1  #: ``parallelism.tp_size``
 
 
 @dataclass
@@ -297,6 +298,11 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
         reason = None
         if facts.cp > 1:
             reason = f"parallelism.sp_size {facts.cp} > 1: compile is refused with context parallelism"
+        elif facts.tp > 1:
+            reason = (
+                f"parallelism.tp_size {facts.tp} > 1: tp: not validated (per-block compile of DTensor parameters has "
+                "no evidence; an explicit primus_diffusion_compile.enable: true is refused at setup)"
+            )
         elif facts.sharding in ("ddp", "zero1"):
             reason = (
                 f"sharding {facts.sharding}: compile is not validated with DDP (no compile evidence; "
