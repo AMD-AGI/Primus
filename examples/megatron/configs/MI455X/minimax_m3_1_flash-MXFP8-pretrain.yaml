@@ -15,7 +15,9 @@
 # gfx1250 MXFP8 GEMMs. TransformerEngine's MXFP8 recipe does not run on
 # gfx1250, so its autocast stays off and every other module runs BF16: the LM
 # head, the embedding, the router, the norms and the MSA kernels.
-#   - Attention, indexer, dense-MLP and shared-expert linears: MXFP8.
+#   - Attention, dense-MLP and shared-expert linears: MXFP8.
+#   - The indexer's two projections: BF16. They pick the blocks each query
+#     reads, and at their width quantizing costs more than the GEMM saves.
 #   - Routed experts on the grouped GEMMs (one GPU, or MegaMoE off): MXFP8.
 #   - Routed experts in MegaMoE (EP 2 to 8): BF16. Their MXFP8 path
 #     (turbo_mega_moe_precision: mxfp8) needs a Primus-Turbo whose gfx1250 MXFP8
@@ -34,7 +36,7 @@ modules:
     overrides:
       fp8: e4m3
       fp8_recipe: mxfp8
-      # the attention, indexer, dense-MLP and shared-expert linears on Primus-Turbo's GEMMs, which quantize
+      # the attention, dense-MLP and shared-expert linears on Primus-Turbo's GEMMs, which quantize
       use_turbo_gemm: true
       # the expert groups reach the grouped GEMMs as they are, without TransformerEngine's zero-padding
       turbo_grouped_gemm_without_padding: true

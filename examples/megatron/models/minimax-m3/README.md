@@ -1082,11 +1082,19 @@ values. Primus-Turbo quantizes the inputs and weights of the linears and runs th
 MXFP8 GEMMs. Transformer Engine's MXFP8 does not run on gfx1250, so its FP8 autocast stays off and
 the rest of the model is BF16:
 
-- MXFP8: the attention, indexer, dense-MLP and shared-expert linears, and the routed experts on the
-  grouped GEMM (one GPU, or MegaMoE off).
-- BF16: the LM head, the embedding, the router, the norms and the MSA kernels, and under MegaMoE
-  (EP 2 to 8) the routed experts too. `turbo_mega_moe_precision: mxfp8` needs a Primus-Turbo whose
-  gfx1250 MXFP8 MegaMoE computes this model's `swigluoai` activation; the images used here have none.
+- MXFP8: the attention, dense-MLP and shared-expert linears, and the routed experts on the grouped
+  GEMM (one GPU, or MegaMoE off).
+- BF16: the indexer's two projections, the LM head, the embedding, the router, the norms and the MSA
+  kernels, and under MegaMoE (EP 2 to 8) the routed experts too. `turbo_mega_moe_precision: mxfp8`
+  needs a Primus-Turbo whose gfx1250 MXFP8 MegaMoE computes this model's `swigluoai` activation; the
+  images used here have none.
+- The indexer's projections pick the blocks each query reads, so their error changes the selection
+  instead of perturbing a value, and at their width (512 and 128 outputs) quantizing the input costs
+  more than the GEMM saves. In this recipe on gfx1250 they stay Transformer Engine's linear, as in
+  the BF16 run. Their input is detached, and TE's backward leaves out the input-gradient GEMM that
+  Primus-Turbo's linear computes anyway.
+- The dense and shared-expert MLPs keep the `fused_clamped_geglu` kernel of the BF16 run: with TE's
+  autocast off, `linear_fc1` hands the activation a BF16 tensor.
 
 The experiment needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs. The tas-20261201 and tas-20261208
 images have one; the default image was not run.
@@ -1097,38 +1105,45 @@ precisions alternated, one run at a time.
 
 | MBS | Precision | ms/iter | Tokens/s/GPU | Memory | lm loss, iteration 30 |
 | --- | --- | --- | --- | --- | --- |
-| 2 | BF16 | 290.6, 290.1 | 112,760, 112,954 | 159.4 GB | 4.531038 in both |
-| 2 | MXFP8 | 249.5, 248.9 | 131,335, 131,651 | 211.3 GB | 4.619335 in both |
-| 1 | BF16 | 330.6 | 99,117 | 156.5 GB | 4.536699 |
-| 1 | MXFP8 | 293.3 | 111,722 | 203.9 GB | 4.624766 |
+| 2 | BF16 | 290.1, 289.9 | 112,935, 113,042 | 159.4 GB | 4.531038 in both |
+| 2 | MXFP8 | 235.8, 235.1 | 138,995, 139,379 | 206.2 GB | 4.617343 in both |
+| 1 | BF16 | 330.5 | 99,139 | 156.5 GB | 4.536699 |
+| 1 | MXFP8 | 276.4 | 118,547 | 203.0 GB | 4.623917 |
 
-- MXFP8 takes 41.2 ms (14.2%) off the step at MBS 2 and 37.3 ms (11.3%) at MBS 1: 16.5% and 12.7%
-  more tokens/s, for 51.8 and 47.4 GB more memory.
+- MXFP8 takes 54.6 ms (18.8%) off the step at MBS 2 and 54.1 ms (16.4%) at MBS 1: 23.2% and 19.6%
+  more tokens/s, for 46.8 and 46.5 GB more memory.
 - Each precision repeats its loss to the last digit. After 30 iterations of mock data MXFP8's loss is
-  0.088 above BF16's; the convergence runs below compare the two on real data.
+  0.086 above BF16's; the convergence runs below compare the two on real data.
+- With Megatron's eager activation in the dense and shared-expert MLPs and the indexer's projections
+  in MXFP8, the MBS 2 step takes 249.8, 249.2 ms and 211.3 GB. The fused activation alone makes it
+  236.5, 236.8 ms and 206.3 GB, with the loss unchanged to the last digit (4.619335).
+- With the indexer's projections in BF16 on Primus-Turbo's linear, the MBS 2 step takes 236.9,
+  236.7 ms and 210.8 GB, and 278.9 ms at MBS 1, with the losses of the table: of their 4.0 ms a
+  step there, 1.9 ms are the input-gradient GEMMs. On TE's linear they take 2.0 ms, as in the BF16
+  run (2.1 ms); in MXFP8 they took 3.6 ms with their quantization.
 
-Where the step goes: GPU kernel time of one profiled iteration at MBS 2, in ms. This profile and the
-convergence runs below ran on the kernels of PR #1619 before its merge, with image tas-20261201,
-where the two precisions ran at 285.8 and 254.2 ms unprofiled.
+Where the step goes: GPU kernel time of one profiled iteration at MBS 2, in ms. The unprofiled
+iterations of the two profiling runs took 286 and 231 ms. BF16's profile is a day older, on the same
+image and on this tree before the two MXFP8 changes above, which a BF16 run does not take.
 
 | Kernels | BF16 | MXFP8 |
 | --- | --- | --- |
-| hipBLASLt GEMMs | 176.2 | 79.3 |
-| Primus-Turbo MXFP8 dense GEMMs | – | 41.8 |
-| expert grouped GEMM (FlyDSL) | 26.9 | 20.5 |
-| MXFP8 quantization | – | 7.0 |
-| torch elementwise kernels, copies and fills | 8.3 | 28.8 |
-| FlyDSL MSA and indexer | 32.5 | 30.4 |
-| optimizer | 18.1 | 17.2 |
-| the other Primus-Turbo and TE kernels | 17.6 | 16.0 |
-| total kernel time | 279.7 | 241.0 |
+| hipBLASLt GEMMs | 176.1 | 82.8 |
+| Primus-Turbo MXFP8 dense GEMMs | – | 36.1 |
+| expert grouped GEMM (FlyDSL) | 26.9 | 19.9 |
+| MXFP8 quantization | – | 6.4 |
+| torch elementwise kernels, copies and fills | 8.2 | 7.9 |
+| FlyDSL MSA and indexer | 32.5 | 31.1 |
+| optimizer | 17.8 | 17.6 |
+| the other Primus-Turbo and TE kernels | 17.6 | 17.1 |
+| total kernel time | 279.1 | 219.0 |
 
-- The 79.3 ms left on hipBLASLt are the LM head's three GEMMs. The other linears' 97.0 ms become
-  41.8 ms of MXFP8 GEMMs.
-- The experts' forward and input-gradient GEMMs take 6.5 ms instead of 12.3. Their weight-gradient
-  GEMM, which accumulates into the BF16 `main_grad`, takes 14.1 ms instead of 14.6.
-- Quantization costs 7.0 ms, and the torch kernels around it 20.5 ms more in 384 more launches. The
-  GPU is idle for 35.0 ms of the profiled step against 18.5.
+- The 82.8 ms left on hipBLASLt are the LM head's three GEMMs (80.8 ms) and the indexer's
+  projections (2.0 ms). The other linears' 90.0 ms become 36.1 ms of MXFP8 GEMMs.
+- The experts' forward and input-gradient GEMMs take 5.5 ms instead of 12.3. Their weight-gradient
+  GEMM, which accumulates into the BF16 `main_grad`, takes 14.3 ms instead of 14.6.
+- Quantization costs 6.4 ms in 162 launches; the torch kernels are BF16's 822 launches. The GPU is
+  idle for 31.7 ms of the profiled step against 19.2.
 
 Convergence on real data: fineweb-edu tokenized with the model's tokenizer, real routing, learning
 rate 1.5e-4 with warmup and cosine decay, gradient clipping 1.0, 1500 iterations, 4 layers, MBS 2,
@@ -1137,11 +1152,16 @@ same model and data on different arithmetic, the spread MXFP8's difference is ju
 
 | Validation loss at iteration | 500 | 1000 | 1500 |
 | --- | --- | --- | --- |
-| BF16 | 5.4508 | 4.8357 | 4.5900 |
-| MXFP8 | 5.4486 | 4.8300 | 4.6054 |
-| BF16, gradient accumulation fusion off | 5.4288 | 4.8013 | 4.5704 |
+| BF16 | 5.4508 | 4.8357 | 4.5901 |
+| MXFP8 | 5.4478 | 4.8252 | 4.6040 |
+| BF16, gradient accumulation fusion off | 5.4288 | 4.8013 | 4.5705 |
 
-- MXFP8 ends 0.015 above BF16, and the two BF16 runs end 0.020 apart.
+- MXFP8 ends 0.014 above BF16, and the two BF16 runs end 0.020 apart.
+- The MXFP8 run had the indexer's BF16 projections on Primus-Turbo's linear. On TE's linear the
+  30-iteration losses of the table above are the same to the last digit, so it was not repeated.
+- With the indexer's projections in MXFP8 and Megatron's eager activation, on the kernels of PR
+  #1619 before its merge and image tas-20261201, MXFP8 read 5.4486, 4.8300 and 4.6054, and the two
+  BF16 runs 4.5900 and 4.5704 at iteration 1500.
 - Not run on more than one GPU. There the launcher turns MegaMoE on, so this experiment would run
   the linears in MXFP8 and the routed experts in BF16.
 
