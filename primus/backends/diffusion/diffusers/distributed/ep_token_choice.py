@@ -48,6 +48,12 @@ by expert (``counts`` a host list). ``loop`` (default) does one ``torch.matmul``
 expert still runs (zero rows) so its weight gets a zero gradient and not ``None``. A grouped GEMM backend (Primus-Turbo) plugs in
 here; no kernel lives in Primus.
 
+``grouped_mm`` (``primus_diffusion_moe.expert_backend: grouped_mm``, token-choice only, any ``ep_size`` including 1) runs both expert
+GEMMs as one Turbo ``primus_turbo.pytorch.ops.grouped_gemm`` call each over the expert-major rows (``group_lens`` = the host counts as an
+int64 device tensor, ``group_offs`` = their exclusive prefix sum, ``b = [L, K, N]``, ``trans_b=False``). The Turbo import is lazy
+(``turbo_grouped_gemm``) and the option is refused at setup when Turbo or the op is missing (``require_grouped_mm``); Turbo takes
+bf16 / fp16 only, so an fp32 activation raises. Expert-choice routing keeps ``bmm`` (equal counts: grouped GEMM has nothing to add).
+
 **EP x CP.** Under context parallelism a rank holds a sequence shard of its sample and routes just that shard (token-choice routing is
 per token, so the routing equals the unsharded one); the dispatch runs over the EP group, which may mix samples and shards
 (``distributed/mesh.py``). The aux loss is a whole-sequence statistic: the gate sums the expert loads and the score sums over its CP
@@ -237,8 +243,51 @@ def experts_loop(
     return torch.cat(outs, dim=0)
 
 
-#: the backend seam: ``name -> fn(x_expert_major, counts, w_up, w_down)``. ``grouped_mm`` (Primus-Turbo grouped GEMM) joins here.
-EXPERT_COMPUTE: Dict[str, Callable[..., torch.Tensor]] = {"loop": experts_loop}
+def turbo_grouped_gemm() -> Callable[..., torch.Tensor]:
+    """Primus-Turbo's public ``grouped_gemm(a, b, group_lens, group_offs, trans_b)`` wrapped with the dtype check. Raises
+    ``ImportError`` when Turbo or the op is missing (tests replace this function with a reference)."""
+    from primus_turbo.pytorch.ops import grouped_gemm  # noqa: PLC0415
+
+    def run(a, b, group_lens, group_offs):
+        if a.dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(
+                f"expert_backend: grouped_mm needs bf16 / fp16 expert inputs (Turbo grouped_gemm), got {a.dtype}; "
+                "run under bf16 or use expert_backend: loop"
+            )
+        return grouped_gemm(a, b.to(a.dtype), group_lens, group_offs, trans_b=False)
+
+    return run
+
+
+def require_grouped_mm() -> None:
+    """The setup refusal: ``expert_backend: grouped_mm`` without a usable Primus-Turbo ``grouped_gemm``."""
+    try:
+        turbo_grouped_gemm()
+    except ImportError as exc:
+        raise ValueError(
+            "primus_diffusion_moe.expert_backend: grouped_mm needs Primus-Turbo's grouped_gemm "
+            f"(primus_turbo.pytorch.ops.grouped_gemm), which is not importable here ({exc}); use expert_backend: loop"
+        ) from exc
+
+
+def experts_grouped_mm(
+    x: torch.Tensor, counts: List[int], w_up: torch.Tensor, w_down: torch.Tensor
+) -> torch.Tensor:
+    """Same contract as ``experts_loop`` with two Turbo grouped GEMMs (up, then down after the SwiGLU). An empty group is passed
+    through as a zero-length group (the gradient of its weight is then Turbo's to produce; not validated on a GPU here).
+    """
+    gg = turbo_grouped_gemm()
+    lens = torch.tensor(counts, dtype=torch.int64, device=x.device)
+    offs = torch.cat([lens.new_zeros(1), torch.cumsum(lens, 0)])
+    gate, up = gg(x, w_up, lens, offs).chunk(2, dim=-1)
+    return gg(F.silu(gate) * up, w_down, lens, offs)
+
+
+#: the backend seam: ``name -> fn(x_expert_major, counts, w_up, w_down)``.
+EXPERT_COMPUTE: Dict[str, Callable[..., torch.Tensor]] = {
+    "loop": experts_loop,
+    "grouped_mm": experts_grouped_mm,
+}
 
 
 # --------------------------------------------------------------------------------------------- variable-split all-to-all
@@ -309,6 +358,8 @@ class TokenChoiceExperts(nn.Module):
             raise ValueError(
                 f"expert compute backend must be one of {sorted(EXPERT_COMPUTE)}, got {backend!r}"
             )
+        if backend == "grouped_mm":
+            require_grouped_mm()
         self.num_experts, self.backend = num_experts, backend
         self.gate_up_proj = nn.Parameter(torch.empty(num_experts, hidden, 2 * inter))
         self.down_proj = nn.Parameter(torch.empty(num_experts, inter, hidden))
