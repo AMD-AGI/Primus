@@ -17,6 +17,9 @@ _BASE_TMPDIR = tempfile.gettempdir()
 
 _CACHE_VARS = ("TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR")
 
+# One Triton cache for the session's tests, e.g. one per toolchain; Inductor's stays per test.
+_SHARED_TRITON_CACHE = os.environ.get("PRIMUS_TEST_TRITON_CACHE_DIR")
+
 
 @pytest.fixture(autouse=True)
 def isolated_compile_caches():
@@ -32,13 +35,15 @@ def isolated_compile_caches():
     that address at 107 bytes.
 
     The caches are deleted afterwards, since the container outlives the job and
-    each test writes a few hundred MB.
+    each test writes a few hundred MB. With PRIMUS_TEST_TRITON_CACHE_DIR set, the
+    tests share that Triton cache, so a kernel one test compiled is not compiled
+    again by the next.
     """
     cache_root = tempfile.mkdtemp(prefix="primus-ut-cache-", dir=_BASE_TMPDIR)
     saved = {var: os.environ.get(var) for var in _CACHE_VARS}
 
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(cache_root, "torchinductor")
-    os.environ["TRITON_CACHE_DIR"] = os.path.join(cache_root, "triton")
+    os.environ["TRITON_CACHE_DIR"] = _SHARED_TRITON_CACHE or os.path.join(cache_root, "triton")
     try:
         yield cache_root
     finally:
