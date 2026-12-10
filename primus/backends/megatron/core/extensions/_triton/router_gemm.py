@@ -40,6 +40,10 @@ _DX_TILES, _DX_WARPS = ((128, 128), (64, 64)), 4
 # stages must fit in LDS, so the k-step shrinks as the expert count grows.
 _FWD_STAGES, _FWD_LDS_BUDGET = 3, 256 * 1024
 
+# The FP32-weight forward elsewhere: its x tile and three bf16 W tiles stage through LDS, so with 256 experts
+# a 64 KiB LDS (gfx942) takes a k-step of 32.
+_FWD_W3_BLOCK_KS = (_FWD_BLOCK_K, 32, 16)
+
 
 def _fwd_launch(k: int, n: int, gfx1250: bool):
     """(BLOCK_K, launch kwargs) of the forward for K = ``k`` and ``n`` experts."""
@@ -345,3 +349,259 @@ def _dw_split(hi: torch.Tensor, lo: torch.Tensor, x: torch.Tensor) -> torch.Tens
         num_stages=_DW_SPLIT_STAGES,
     )
     return p.sum(0)
+
+
+# ---- FP32 router weight (Muse Spark keeps the router weight in FP32, as HF does) ----
+#
+# The FP32 weight W enters the BF16 MMAs as three BF16 pieces W = W1 + W2 + W3 (each the BF16 rounding of what
+# the previous ones left: 3 x 8 mantissa bits cover FP32's 24, and BF16 has FP32's exponent range), the FP32
+# dlogits as three pieces G1 + G2 + G3 likewise. x is BF16, so every product is exact; only the FP32 summation
+# order differs from an FP32 GEMM. Forward: all three weight pieces. dX (rounded to BF16): G1 W1 + G1 W2 + G2 W1,
+# the dropped terms being ~2^-16 relative. dW (FP32): G1^T x + G2^T x + G3^T x over token splits, the partials
+# summed in split order (into ``main_grad`` when given).
+
+
+@triton.jit
+def _split3_kernel(T, P1, P2, P3, numel, BLOCK: tl.constexpr):
+    """P1 + P2 + P3 (bf16) = T (fp32): each piece the bf16 rounding of what the previous ones left."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    t = tl.load(T + offs, mask=mask)
+    p1 = t.to(tl.bfloat16)
+    r = t - p1.to(tl.float32)
+    p2 = r.to(tl.bfloat16)
+    tl.store(P1 + offs, p1, mask=mask)
+    tl.store(P2 + offs, p2, mask=mask)
+    tl.store(P3 + offs, (r - p2.to(tl.float32)).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _router_fwd_w3_kernel(
+    X,
+    W1,
+    W2,
+    W3,
+    O,
+    M,
+    sxm,
+    swn,
+    som,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """O[M, N] (fp32) = X[M, K] @ (W1 + W2 + W3)[N, K]^T; N is the whole expert dimension."""
+    pid = tl.program_id(0)
+    rm = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = tl.arange(0, N)
+    rk = tl.arange(0, BLOCK_K)
+    mmask = rm < M
+    acc = tl.zeros((BLOCK_M, N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        x = tl.load(X + rm[:, None] * sxm + (k0 + rk)[None, :], mask=mmask[:, None], other=0.0)
+        wo = rn[None, :] * swn + (k0 + rk)[:, None]
+        acc += tl.dot(x, tl.load(W1 + wo))
+        acc += tl.dot(x, tl.load(W2 + wo))
+        acc += tl.dot(x, tl.load(W3 + wo))
+    tl.store(O + rm[:, None] * som + rn[None, :], acc, mask=mmask[:, None])
+
+
+@triton.jit
+def _router_dx_w2_kernel(
+    G1, G2, W1, W2, DX, M, sgm, swn, sdm, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_H: tl.constexpr
+):
+    """DX[M, H] (bf16) = G1 W1 + G1 W2 + G2 W1 (G: the fp32 dlogits' pieces, W: the fp32 weight's)."""
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rh = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    rn = tl.arange(0, N)
+    mmask = rm < M
+    go = rm[:, None] * sgm + rn[None, :]
+    g1 = tl.load(G1 + go, mask=mmask[:, None], other=0.0)
+    g2 = tl.load(G2 + go, mask=mmask[:, None], other=0.0)
+    wo = rn[:, None] * swn + rh[None, :]
+    w1 = tl.load(W1 + wo)
+    acc = tl.dot(g1, w1)
+    acc += tl.dot(g1, tl.load(W2 + wo))
+    acc += tl.dot(g2, w1)
+    tl.store(DX + rm[:, None] * sdm + rh[None, :], acc.to(tl.bfloat16), mask=mmask[:, None])
+
+
+@triton.jit
+def _router_dw_g3_kernel(
+    G1,
+    G2,
+    G3,
+    X,
+    P,
+    M,
+    sgm,
+    sxm,
+    sps,
+    spn,
+    N: tl.constexpr,
+    M_PER_SPLIT,
+    BLOCK_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """P[s, N, H] (fp32) = (G1 + G2 + G3)[rows of split s, N]^T @ X[rows of split s, H]."""
+    pid_h = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    rn = tl.arange(0, N)
+    rh = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    acc = tl.zeros((N, BLOCK_H), dtype=tl.float32)
+    m_start = pid_s * M_PER_SPLIT
+    for m0 in range(m_start, m_start + M_PER_SPLIT, BLOCK_M):
+        rm = m0 + tl.arange(0, BLOCK_M)
+        mmask = rm < M
+        go = rm[None, :] * sgm + rn[:, None]
+        x = tl.load(X + rm[:, None] * sxm + rh[None, :], mask=mmask[:, None], other=0.0)
+        acc += tl.dot(tl.load(G1 + go, mask=mmask[None, :], other=0.0), x)
+        acc += tl.dot(tl.load(G2 + go, mask=mmask[None, :], other=0.0), x)
+        acc += tl.dot(tl.load(G3 + go, mask=mmask[None, :], other=0.0), x)
+    tl.store(P + pid_s * sps + rn[:, None] * spn + rh[None, :], acc)
+
+
+@triton.jit
+def _router_dw_finish_kernel(P, OUT, splits, numel, ACCUM: tl.constexpr, BLOCK: tl.constexpr):
+    """OUT (fp32) = (or +=, with ACCUM) the sum of P[0..splits) in split order."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    part = P + offs
+    for _ in range(0, splits):
+        acc += tl.load(part, mask=mask, other=0.0)
+        part += numel
+    if ACCUM:
+        acc += tl.load(OUT + offs, mask=mask, other=0.0)
+    tl.store(OUT + offs, acc, mask=mask)
+
+
+_FINISH_BLOCK = 4096
+
+
+def supported_fp32_weight(inp: torch.Tensor, weight: torch.Tensor, bias) -> bool:
+    """Whether the FP32-weight kernels take the FP32 router GEMM of BF16 ``inp`` [..., hidden] and FP32
+    ``weight`` [N, hidden] (the shapes of :func:`supported`)."""
+    n, k = weight.shape
+    return (
+        inp.dtype == torch.bfloat16
+        and weight.dtype == torch.float32
+        and bias is None
+        and inp.is_cuda
+        and weight.is_cuda
+        and weight.is_contiguous()
+        and inp.shape[-1] == k
+        and 16 <= n <= 256
+        and n & (n - 1) == 0
+        and k % 256 == 0
+        and inp.numel() < 2**31
+    )
+
+
+def split3(t: torch.Tensor):
+    """The three BF16 pieces of the contiguous FP32 tensor ``t``: P1 + P2 + P3 == t."""
+    pieces = torch.empty((3,) + tuple(t.shape), dtype=torch.bfloat16, device=t.device)
+    _split3_kernel[(triton.cdiv(t.numel(), _SPLIT_BLOCK),)](
+        t, pieces[0], pieces[1], pieces[2], t.numel(), BLOCK=_SPLIT_BLOCK
+    )
+    return pieces
+
+
+def _fwd_w3_launch(k: int, n: int, gfx1250: bool, device: int):
+    """(BLOCK_K, launch kwargs) of the three-piece forward: the stages hold x's tile and three of W's."""
+    if gfx1250:
+        for block_k in (256, 128):
+            if k % block_k == 0 and _FWD_STAGES * (_FWD_BLOCK_M + 3 * n) * block_k * 2 <= _FWD_LDS_BUDGET:
+                return block_k, {"num_warps": 4, "num_stages": _FWD_STAGES}
+    for block_k in _FWD_W3_BLOCK_KS:
+        if (_FWD_BLOCK_M + 3 * n) * block_k * 2 <= _lds_bytes(device):
+            return block_k, {"num_warps": 4}
+    return _FWD_W3_BLOCK_KS[-1], {"num_warps": 4}
+
+
+def forward_fp32_weight(x: torch.Tensor, w_pieces: torch.Tensor) -> torch.Tensor:
+    """FP32 logits [M, N] = BF16 ``x`` [M, K] @ W^T for the FP32 weight W given as :func:`split3` pieces."""
+    n, k = w_pieces.shape[1], w_pieces.shape[2]
+    out = torch.empty(x.shape[0], n, dtype=torch.float32, device=x.device)
+    block_k, launch = _fwd_w3_launch(k, n, is_gfx1250(), x.device.index)
+    _router_fwd_w3_kernel[(triton.cdiv(x.shape[0], _FWD_BLOCK_M),)](
+        x,
+        w_pieces[0],
+        w_pieces[1],
+        w_pieces[2],
+        out,
+        x.shape[0],
+        x.stride(0),
+        w_pieces.stride(1),
+        out.stride(0),
+        K=k,
+        N=n,
+        BLOCK_M=_FWD_BLOCK_M,
+        BLOCK_K=block_k,
+        **launch,
+    )
+    return out
+
+
+def _dx_w2_tile(n: int, device: int):
+    """(BLOCK_M, BLOCK_H) of the dX kernel: the widest tile whose operands (g's two pieces, W's two) fit in LDS."""
+    for block_m, block_h in _DX_TILES:
+        if 4 * (block_m + block_h) * n <= _lds_bytes(device):
+            return block_m, block_h
+    return _DX_TILES[-1]
+
+
+def backward_fp32_weight(g: torch.Tensor, x: torch.Tensor, w_pieces: torch.Tensor, main_grad=None):
+    """(dX [M, K] bf16, dW [N, K] fp32) for FP32 dlogits ``g`` [M, N] of :func:`forward_fp32_weight`. With
+    ``main_grad`` (the weight's FP32 [N, K] buffer) dW is added into it instead, and None is returned for it.
+    """
+    g = g.contiguous()
+    m, n = g.shape
+    k = w_pieces.shape[2]
+    gp = split3(g)
+    dx = torch.empty(m, k, dtype=torch.bfloat16, device=g.device)
+    block_m, block_h = _dx_w2_tile(n, g.device.index)
+    _router_dx_w2_kernel[(triton.cdiv(m, block_m), k // block_h)](
+        gp[0],
+        gp[1],
+        w_pieces[0],
+        w_pieces[1],
+        dx,
+        m,
+        gp.stride(1),
+        w_pieces.stride(1),
+        dx.stride(0),
+        N=n,
+        BLOCK_M=block_m,
+        BLOCK_H=block_h,
+        num_warps=_DX_WARPS,
+    )
+    dw_block_m, dw_block_h, splits, warps = _dw_config(n)
+    per = triton.cdiv(triton.cdiv(m, splits), dw_block_m) * dw_block_m
+    p = torch.empty(splits, n, k, dtype=torch.float32, device=g.device)
+    _router_dw_g3_kernel[(k // dw_block_h, splits)](
+        gp[0],
+        gp[1],
+        gp[2],
+        x,
+        p,
+        m,
+        gp.stride(1),
+        x.stride(0),
+        p.stride(0),
+        p.stride(1),
+        N=n,
+        M_PER_SPLIT=per,
+        BLOCK_M=dw_block_m,
+        BLOCK_H=dw_block_h,
+        num_warps=warps,
+    )
+    accum = main_grad is not None
+    dw = main_grad if accum else torch.empty(n, k, dtype=torch.float32, device=g.device)
+    _router_dw_finish_kernel[(triton.cdiv(n * k, _FINISH_BLOCK),)](
+        p, dw, splits, n * k, ACCUM=accum, BLOCK=_FINISH_BLOCK
+    )
+    return dx, (None if accum else dw)

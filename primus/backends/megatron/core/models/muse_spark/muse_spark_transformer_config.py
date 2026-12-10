@@ -88,6 +88,21 @@ class MuseSparkTransformerConfig(TransformerConfig):
     sigmoid output gate, the Q / K norms, the centered norms and the expert SwiGLU. Takes
     precedence over the ``muse_spark_fused_*`` flags for those regions (not the per-expert
     ``post_expert_norm``). Parsed strictly (``bool_flag``)."""
+    muse_spark_norm_wgrad_accum: bool = False
+    """Add the norm weights' and residual gates' gradients into ``main_grad`` in the backward kernels that
+    reduce them, instead of one ``add_`` per parameter in Megatron's DDP hook
+    (``transformer/muse_spark/norm_wgrad_accum.py``): the Triton ``post_expert_norm`` backward (per-expert and
+    post-MoE input-scaled norms on the fused path) and, under ``muse_spark_compile_norms``, the centered norms and
+    the gated residuals (not with ``muse_spark_compile_fuse_next_norm``). Needs Megatron DDP's ``main_grad``;
+    parameters without one take the usual path. Deterministic, but the weight-gradient sums run in another order
+    than the paths they replace (last-bit differences). Parsed strictly (``bool_flag``)."""
+    muse_spark_router_bf16x3_gemm: bool = False
+    """Compute the FP32 router logits of the FP32 router weight on BF16 matrix cores: the weight and the FP32
+    dlogits enter Triton MMAs as three BF16 pieces each (exact products; only the FP32 summation order differs
+    from the FP32 GEMM), forward and backward, and the weight gradient is added into its FP32 ``main_grad``
+    (``extensions/_triton/router_gemm.py``, ``transformer/muse_spark/moe.py``). Shapes the kernels do not tile
+    (expert count not a power of two in 16..256, hidden not a multiple of 256) keep the FP32 GEMM. Parsed
+    strictly (``bool_flag``)."""
     muse_spark_compile_fuse_next_norm: bool = False
     """With ``muse_spark_compile_norms``: compute each centered norm in the graph of the gated
     residual before it (attention residual -> ``pre_mlp_layernorm``; MoE residual -> the next
@@ -150,6 +165,8 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_fused_centered_norm",
             "muse_spark_compile_norms",
             "muse_spark_compile_fuse_next_norm",
+            "muse_spark_norm_wgrad_accum",
+            "muse_spark_router_bf16x3_gemm",
             "muse_spark_fused_qk_norm_rope",
             "muse_spark_triton_softcap",
             "embedding_norm",
