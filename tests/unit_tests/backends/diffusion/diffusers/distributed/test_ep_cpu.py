@@ -70,6 +70,17 @@ def test_experts_are_initialised_identically_and_placed_contiguously():
     _spawn("init")
 
 
+@pytest.mark.parametrize("case", ["local_init_ep2", "local_init_ep4"])
+def test_local_expert_init_equals_the_sliced_full_init(case):
+    """per-rank constructed experts are the E/ep share and equal the same rows of the full-model init (fp32 exact)."""
+    _spawn(case)
+
+
+def test_local_checkpoint_load_reads_only_the_local_expert_rows():
+    """a safetensors checkpoint read per rank; the gathered tensors equal the full (non-EP) load."""
+    _spawn("local_ckpt")
+
+
 def test_a_mixed_local_batch_makes_every_rank_raise_together():
     _spawn("shape")
 
