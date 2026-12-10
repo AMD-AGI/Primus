@@ -97,8 +97,10 @@ a model that declares ``Capabilities(ep_routers=("token_choice",))`` (the regist
 ``ep_size``). All refusals above apply to it unchanged. ``aux_loss_coeff`` / ``bias_update_factor`` / ``expert_backend: loop`` are
 refused with ``router: expert_choice``. Its one host sync (the per-layer counts) is confined to that mode.
 
-Grouped GEMM over experts (``expert_backend: grouped_mm``) is a later Turbo ask (equal-count batches with FP8 / MXFP8
-weights; the hook point is step 3 of ``PrimusEpExperts.forward``). No kernel lives in Primus.
+**Grouped GEMM experts.** ``primus_diffusion_moe.expert_backend: grouped_mm`` (token-choice only, any ``ep_size`` including 1) runs the
+expert GEMMs through Primus-Turbo's public ``grouped_gemm`` (``ep_token_choice.experts_grouped_mm``). ``validate_expert_backend`` refuses it at
+setup when Turbo is not importable. Expert-choice keeps ``bmm`` (equal counts per expert; the option is refused with it). FP8 / MXFP8 expert
+weights stay a later step. No kernel lives in Primus.
 """
 
 from __future__ import annotations
@@ -124,14 +126,14 @@ SECTION = "primus_diffusion_moe"
 options.declare(
     SECTION,
     "router_dtype",  # "float32" (default: router logits in fp32) | "model" (the stock behaviour: compute dtype)
-    "expert_backend",  # "bmm" (default; expert-choice) | "loop" (token-choice) | "grouped_mm" (reserved for Turbo; refused)
+    "expert_backend",  # "bmm" (default; expert-choice) | "loop" | "grouped_mm" (Turbo grouped_gemm) (both token-choice)
     "router",  # "expert_choice" (default: Nucleus-Image) | "token_choice" (ep_token_choice.py, opt-in)
     "aux_loss_coeff",  # token_choice: load-balancing loss coefficient (0 = off)
     "bias_update_factor",  # token_choice: aux-loss-free selection-bias step (0 = off)
 )
 
 ROUTER_DTYPES = ("float32", "model")
-EXPERT_BACKENDS = ("bmm", "loop")
+EXPERT_BACKENDS = ("bmm", "loop", "grouped_mm")
 ROUTERS = ("expert_choice", "token_choice")
 
 
@@ -163,10 +165,7 @@ class EpConfig:
             raise ValueError(f"{SECTION}.router_dtype must be one of {ROUTER_DTYPES}, got {router!r}")
         backend = options.string(f"{SECTION}.expert_backend", "bmm").lower()
         if backend not in EXPERT_BACKENDS:
-            raise ValueError(
-                f"{SECTION}.expert_backend must be one of {EXPERT_BACKENDS}, got {backend!r} (grouped_mm is reserved "
-                "for a Turbo grouped GEMM, not built)"
-            )
+            raise ValueError(f"{SECTION}.expert_backend must be one of {EXPERT_BACKENDS}, got {backend!r}")
         kind = options.string(f"{SECTION}.router", "expert_choice").lower()
         if kind not in ROUTERS:
             raise ValueError(f"{SECTION}.router must be one of {ROUTERS}, got {kind!r}")
@@ -277,6 +276,16 @@ def validate_ep(
             f"{where} is refused with primus_diffusion_data.drop_last: false: a short last batch breaks the equal-split "
             "all-to-all (every expert-parallel rank must run the same local batch shape)"
         )
+
+
+def validate_expert_backend() -> None:
+    """``expert_backend: grouped_mm`` needs Primus-Turbo's ``grouped_gemm`` (any ``ep_size``); refused at setup without it."""
+    if EpConfig.from_options().expert_backend == "grouped_mm":
+        from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+            require_grouped_mm,
+        )
+
+        require_grouped_mm()
 
 
 def validate_router(has_router: bool) -> None:
