@@ -4,7 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Token-choice EP (``ep_token_choice.py``) on gloo / CPU / fp32 against an independent single-process reference.
+"""Token-choice EP (``ep_token_choice.py``) on gloo / CPU / fp32 (the unit tests) or nccl / RCCL / fp32 (``--device cuda``, see ``main``)
+against an independent single-process reference.
 
 Net: ``Linear -> L x (x + TokenChoiceMoE(x)) -> Linear`` with a per-token MSE loss. The reference (``_reference``) never uses the module's
 dispatch: a naive router and a per-(token, slot) python loop over the unsharded weights, with the auxiliary loss added to the loss
@@ -15,10 +16,14 @@ cases, runs the real ``apply_expert_fsdp`` + ``fully_shard`` path. Compared at e
 (through the bias, which moves it), the gate bias; at step 0 every gradient; at the end every weight.
 """
 
+import argparse
+import json
 import os
 import socket
+import sys
 import tempfile
 import time
+from collections import Counter
 
 import torch
 import torch.distributed as dist
@@ -30,6 +35,15 @@ from primus.backends.diffusion.diffusers.distributed import ep_token_choice as t
 H, INTER, E, TOK, LAYERS = 16, 12, 8, 24, 2
 LR = 0.05
 RTOL = 1e-5
+_DEVICE = (
+    "cpu"  #: the run device of this process: set by ``run`` (a worker argument, never an environment switch)
+)
+
+
+def set_device(device):
+    global _DEVICE
+    _DEVICE = device
+
 
 CASES = {
     "ep2": dict(world=2, ep=2),
@@ -50,6 +64,17 @@ CASES = {
     "ep4_grouped_all_one": dict(world=4, ep=4, backend="grouped_mm", force=(0, 1), bias=0.01, steps=2),
     "ep2_fsdp_shard2": dict(world=4, ep=2, fsdp=True, aux=0.2, M=2, shared=True, norm=True),
     "ep2_ckpt_resume": dict(world=2, ep=2, bias=0.05, aux=0.1, M=2, steps=4, resume=2),
+    # world 8 (GPU smoke; also run on gloo): one local expert per rank at ep 8, and the expert FSDP shard over 2
+    "ep8": dict(world=8, ep=8, M=2),
+    "ep8_aux_bias_shared": dict(world=8, ep=8, aux=0.2, bias=0.05, M=2, steps=3, shared=True, norm=True),
+    "ep4_fsdp_shard2_w8": dict(world=8, ep=4, fsdp=True, aux=0.2, bias=0.05, M=2, steps=3),
+    # collective and host-sync counts of one forward + backward of a micro-batch, per MoE layer (``_counts``); ac = routed_checkpoint
+    "count_ep2": dict(world=2, ep=2, count=True),
+    "count_ep2_ac": dict(world=2, ep=2, count=True, ac=True),
+    "count_ep4": dict(world=4, ep=4, count=True),
+    "count_ep4_ac": dict(world=4, ep=4, count=True, ac=True),
+    "count_ep8": dict(world=8, ep=8, count=True),
+    "count_ep8_ac": dict(world=8, ep=8, count=True, ac=True),
     # mutants: each must make the run fail
     "mut_swapped_splits_fwd": dict(world=2, ep=2, mutant="swap_fwd"),
     "mut_swapped_splits_bwd": dict(world=2, ep=2, mutant="swap_bwd"),
@@ -69,11 +94,13 @@ _DEFAULT = dict(
     force=None,
     route_scale=1.0,
     backend="loop",
+    ac=False,
+    count=False,
 )
 
 
 def case_world(case):
-    return CASES[case]["world"]
+    return CASES[case]["world"] if case in CASES else RESHARD[case]["world"]
 
 
 def _spec(case):
@@ -127,6 +154,7 @@ class Net(nn.Module):
             for _ in range(LAYERS)
         )
         self.out = nn.Linear(H, H)
+        self.ac = False  #: checkpoint every MoE block with the saved routing (set for the EP run only)
         with torch.no_grad():
             for moe in self.layers:  # larger than the default init so routing and experts matter
                 moe.gate.weight.normal_(0, 0.5)
@@ -135,18 +163,19 @@ class Net(nn.Module):
                 if spec["force"]:  # a selection bias that sends every token to these experts
                     for rank, e in enumerate(spec["force"]):
                         moe.gate.e_score_correction_bias[e] = 100.0 - rank
+        self.to(_DEVICE)  # the values above are drawn on the host: the same on every device
 
     def forward(self, x):
         h = self.inp(x)
         for moe in self.layers:
-            y, _ = moe(h)
+            y = tc.routed_checkpoint(lambda t, moe=moe: moe(t)[0], h) if self.ac else moe(h)[0]
             h = h + y
         return self.out(h)
 
 
 def _batch(d, m, step):
     g = torch.Generator().manual_seed(1000 + 97 * d + 13 * m + 7919 * step)
-    return torch.randn(TOK, H, generator=g), torch.randn(TOK, H, generator=g)
+    return torch.randn(TOK, H, generator=g).to(_DEVICE), torch.randn(TOK, H, generator=g).to(_DEVICE)
 
 
 def _naive_moe(moe, x, bias):
@@ -170,9 +199,7 @@ def _naive_moe(moe, x, bias):
             y[t] = y[t] + w[t, j] * ((F.silu(gate) * upv) @ down[e])
     aux = None
     if cfg.aux_loss_coeff > 0:
-        load = torch.zeros(E)
-        for e in idx.flatten().tolist():
-            load[e] += 1
+        load = torch.bincount(idx.flatten(), minlength=E).float()
         f = load * E / (cfg.top_k * x.shape[0])
         aux = (f * scores.mean(0)).sum()
     if moe.shared_expert is not None:
@@ -200,7 +227,7 @@ def _reference(spec, dp):
         for p in net.parameters():
             p.grad = None
         step_loss, step_aux = 0.0, [[None] * spec["M"] for _ in range(dp)]
-        loads = [torch.zeros(E) for _ in range(LAYERS)]
+        loads = [torch.zeros(E, device=_DEVICE) for _ in range(LAYERS)]
         for d in range(dp):
             for m in range(spec["M"]):
                 x, target = _batch(d, m, step)
@@ -234,7 +261,7 @@ def _reference(spec, dp):
 
 
 def _close(a, b, what):
-    a, b = a.detach().float(), b.detach().float()
+    a, b = a.detach().float(), b.detach().float().to(a.device)
     scale = max(float(b.abs().max()), 1e-12)
     if not torch.allclose(a, b, rtol=RTOL, atol=1e-6 * scale):
         raise AssertionError(f"{what}: max abs diff {float((a - b).abs().max()):.3e} (scale {scale:.3e})")
@@ -261,7 +288,9 @@ def _apply_mutant(name):
 
         def backward(ctx, grad):
             grad = grad.contiguous()
-            out = torch.empty((sum(ctx.out_splits),) + tuple(grad.shape[1:]), dtype=grad.dtype)
+            out = torch.empty(
+                (sum(ctx.out_splits),) + tuple(grad.shape[1:]), dtype=grad.dtype, device=grad.device
+            )
             dist.all_to_all_single(
                 out, grad, output_split_sizes=ctx.out_splits, input_split_sizes=ctx.in_splits, group=ctx.group
             )
@@ -285,7 +314,7 @@ def _mesh(world, ep):
         resolve_dims,
     )
 
-    return build_mesh(resolve_dims(world, ep=ep), "cpu")
+    return build_mesh(resolve_dims(world, ep=ep), _DEVICE)
 
 
 def _train(net, spec, pm, rank, world, steps, first_step, rec, check, fsdp, group, early_bias=False):
@@ -323,7 +352,7 @@ def _train(net, spec, pm, rank, world, steps, first_step, rec, check, fsdp, grou
                 else:
                     dist.all_reduce(p.grad, op=dist.ReduceOp.SUM, group=group)
                     p.grad.div_(dp)
-        loss = torch.tensor(main_sum / dp)
+        loss = torch.tensor(main_sum / dp, device=_DEVICE)
         dist.all_reduce(loss, group=group)
         if check:
             _close(loss, torch.tensor(rec["loss"][step]), f"step {step} loss")
@@ -361,12 +390,17 @@ class _PM:
     ep_rank = 0
 
 
-def run(rank, world, port, case, result_dir):
-    if CASES[case].get("backend") == "grouped_mm":
+def run(rank, world, port, case, result_dir, device="cpu"):
+    set_device(device)
+    if CASES.get(case, {}).get("backend") == "grouped_mm":
+        if device != "cpu":
+            raise RuntimeError(
+                "the grouped_mm cases use the CPU stand-in of Turbo; the real op is checked by the grouped_mm script"
+            )
         tc.turbo_grouped_gemm = fake_turbo_grouped_gemm  # the spawned process has no Turbo
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
-    if CASES[case].get("mutant"):
+    init_process_group(rank, world, device)
+    if CASES.get(case, {}).get("mutant"):
         # a mutant must be caught: an exception (a check, or a collective that no longer matches) is the pass; reaching the end is not
         try:
             _case(rank, world, case, result_dir)
@@ -380,9 +414,22 @@ def run(rank, world, port, case, result_dir):
         open(os.path.join(result_dir, f"survived_{rank}"), "w").close()
         os._exit(0)
     try:
-        _case(rank, world, case, result_dir)
+        (_reshard_case if case in RESHARD else _case)(rank, world, case, result_dir)
     finally:
         dist.destroy_process_group()
+
+
+def init_process_group(rank, world, device):
+    """gloo on the host, nccl (RCCL on ROCm) with one device per rank on ``cuda`` (fp32 without TF32, so a GPU run is held to the same
+    tolerance as the gloo run)."""
+    if device == "cuda":
+        torch.cuda.set_device(rank)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        dist.init_process_group("nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank))
+    else:
+        dist.init_process_group("gloo", rank=rank, world_size=world)
 
 
 def _case(rank, world, case, result_dir):
@@ -400,6 +447,8 @@ def _case(rank, world, case, result_dir):
     )
     if spec["mutant"]:
         _apply_mutant(spec["mutant"])
+    if spec["count"]:
+        return _counts(rank, world, case, spec, ep, result_dir)
     rec = _reference(spec, world)
     pm = _mesh(world, ep)
     set_parallel_mesh(pm)
@@ -424,6 +473,7 @@ def _case(rank, world, case, result_dir):
         return net
 
     net = build(0)
+    net.ac = spec["ac"]
     resume = spec.get("resume")
     early = spec["mutant"] == "bias_early"
     if resume:
@@ -463,6 +513,270 @@ def _checkpoint_roundtrip(net, build, spec, result_dir, rank, world, ep, info, r
         _close(_full(p), rec["final"][n], f"resumed final weight {n}")
 
 
+def _all_threads_census():
+    """``SyncCensus`` counts only the thread that entered it (the loop's data-prefetch thread has its own, allowed, syncs). The backward of
+    a CUDA tensor runs on the autograd engine's device thread, where the recompute of an activation-checkpointed MoE block makes its
+    ``tolist``: this subclass counts every thread (a backward on another thread would otherwise not be counted).
+    """
+    import threading
+
+    from primus.backends.diffusion.diffusers.sync_free.census import SyncCensus
+
+    class AllThreadsCensus(SyncCensus):
+        def _count(self, *args, **kwargs):
+            entered, self._thread = self._thread, threading.get_ident()
+            try:
+                super()._count(*args, **kwargs)
+            finally:
+                self._thread = entered
+
+        def _showwarning(self, *args, **kwargs):
+            entered, self._thread = self._thread, threading.get_ident()
+            try:
+                super()._showwarning(*args, **kwargs)
+            finally:
+                self._thread = entered
+
+    return AllThreadsCensus
+
+
+def _counts(rank, world, case, spec, ep, result_dir):
+    """Collectives and host syncs of ONE micro-batch (forward, then backward) of the EP net, per MoE layer, with or without the routed
+    activation checkpoint (``spec["ac"]``: the backward then also re-runs the forward of every MoE block). ``torch.distributed``'s
+    ``all_to_all_single`` / ``all_reduce`` / ``all_gather`` / ``reduce_scatter_tensor`` are wrapped; host syncs are counted by the repo's
+    ``SyncCensus`` (``tolist`` / ``item`` / ``cpu`` ... plus, on a GPU, PyTorch's own sync-debug warnings, counted not raised). A warm-up
+    micro-batch runs first (lazy init); the counted one is the second. Writes ``counts_<case>_rank<r>.json`` to ``result_dir``.
+    """
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+
+    pm = _mesh(world, ep)
+    set_parallel_mesh(pm)
+    net = Net(spec, 0)
+    tc.apply_token_choice_ep(net, pm.ep_mesh)
+    net.ac = spec["ac"]
+    net.train()
+    calls = Counter()
+    phase = ["fwd"]
+    names = (
+        "all_to_all_single",
+        "all_reduce",
+        "all_gather",
+        "all_gather_into_tensor",
+        "reduce_scatter_tensor",
+        "broadcast",
+    )
+    originals = {n: getattr(dist, n) for n in names}
+
+    def wrap(n):
+        def counted(*a, **k):
+            calls[(phase[0], n)] += 1
+            return originals[n](*a, **k)
+
+        return counted
+
+    for n in names:
+        setattr(dist, n, wrap(n))
+    try:
+        x, target = _batch(rank, 0, 0)
+        out = net(x)
+        F.mse_loss(out, target).backward()  # warm-up
+        for p in net.parameters():
+            p.grad = None
+        calls.clear()
+        # on a GPU the debug mode reports in-op syncs; on the host every tensor read counts (the call sites are the same)
+        census = _all_threads_census()(
+            mode="warn" if _DEVICE == "cuda" else "count", count_cpu=_DEVICE == "cpu"
+        )
+        host = {}
+        with census:
+            phase[0] = "fwd"
+            out = net(x)
+            host["fwd"] = dict(census.violations)
+            loss = F.mse_loss(out, target)
+            phase[0] = "bwd"
+            loss.backward()
+            host["total"] = dict(census.violations)
+        if _DEVICE == "cuda":
+            torch.cuda.synchronize()
+    finally:
+        for n in names:
+            setattr(dist, n, originals[n])
+    host["bwd"] = {
+        k: v - host["fwd"].get(k, 0) for k, v in host["total"].items() if v - host["fwd"].get(k, 0)
+    }
+    record = dict(
+        case=case,
+        device=_DEVICE,
+        world=world,
+        ep=ep,
+        ac=spec["ac"],
+        layers=LAYERS,
+        collectives_per_phase={f"{ph}.{n}": c for (ph, n), c in sorted(calls.items())},
+        host_reads_per_phase=host,
+    )
+    with open(os.path.join(result_dir, f"counts_{case}_rank{rank}.json"), "w") as f:
+        json.dump(record, f, indent=1, sort_keys=True)
+    if rank == 0:
+        print("COUNTS " + json.dumps(record, sort_keys=True), flush=True)
+
+
+def per_layer(record):
+    """``{phase: {name: count per MoE layer}}`` of a ``_counts`` record (every count must be a whole multiple of the layers)."""
+    out = {}
+    for key, c in record["collectives_per_phase"].items():
+        ph, n = key.split(".", 1)
+        assert c % record["layers"] == 0, (key, c)
+        out.setdefault(ph, {})[n] = c // record["layers"]
+    for ph in ("fwd", "bwd"):
+        for n, c in record["host_reads_per_phase"][ph].items():
+            assert c % record["layers"] == 0, (ph, n, c)
+            out.setdefault(ph, {})["host:" + n] = c // record["layers"]
+    return out
+
+
+#: the expected collectives and ``tolist`` reads per MoE layer and micro-batch (token choice, no CP, no aux / bias): the forward has the
+#: count all-to-all and the two dispatch all-to-alls and ONE ``tolist``; the backward the two dispatch all-to-alls; with the routed
+#: checkpoint the backward also re-runs that whole forward (3 + 1 ``tolist``)
+EXPECTED_PER_LAYER = {
+    False: {"fwd": {"all_to_all_single": 3, "host:tolist": 1}, "bwd": {"all_to_all_single": 2}},
+    True: {
+        "fwd": {"all_to_all_single": 3, "host:tolist": 1},
+        "bwd": {"all_to_all_single": 5, "host:tolist": 1},
+    },
+}
+
+
+def check_counts(record):
+    got = per_layer(record)
+    want = EXPECTED_PER_LAYER[record["ac"]]
+    for ph in ("fwd", "bwd"):
+        subset = {
+            k: v
+            for k, v in got.get(ph, {}).items()
+            if k in ("all_to_all_single", "host:tolist") or k.startswith("all_")
+        }
+        for k in set(subset) | set(want[ph]):
+            if k.startswith("host:") and k != "host:tolist":
+                continue  # other host reads (the CUDA sync-debug warnings, ``bincount`` ...) are recorded, not asserted
+            if subset.get(k, 0) != want[ph].get(k, 0):
+                raise AssertionError(
+                    f"{record['case']}: {ph} {k} per layer is {subset.get(k, 0)}, expected {want[ph].get(k, 0)} ({got})"
+                )
+
+
+def _opt_step(net, opt, group, dp, batch):
+    """One Adam step of the toy (what ``_train`` does by hand, with an optimizer): the dense gradients are averaged over the group, the
+    expert gradients divided by ``dp`` (EP group = the whole group here, no expert shard)."""
+    x, target = batch
+    opt.zero_grad(set_to_none=True)
+    tc.set_aux_loss_scale(1.0)
+    F.mse_loss(net(x), target).backward()
+    for name, p in net.named_parameters():
+        if "experts." in name:
+            _local(p.grad).div_(dp)
+        else:
+            dist.all_reduce(p.grad, op=dist.ReduceOp.SUM, group=group)
+            p.grad.div_(dp)
+    opt.step()
+
+
+def _full_state(net, opt):
+    """Weights, gate bias buffers and Adam state by name, as full host tensors (DTensors gathered)."""
+    out = {("param", n): _full(p).detach().cpu().clone() for n, p in net.named_parameters()}
+    out.update({("buffer", n): _full(b).detach().cpu().clone() for n, b in net.named_buffers()})
+    for n, p in net.named_parameters():
+        for k, v in opt.state.get(p, {}).items():
+            if torch.is_tensor(v):
+                out[("opt:" + k, n)] = _full(v).detach().cpu().clone()
+    return out
+
+
+RESHARD = {
+    "ckpt_tc_a": dict(
+        world=4, ep=4, role="save"
+    ),  # EP4: train 2 steps (bias moves), save, then take the uninterrupted step 3
+    "ckpt_tc_b": dict(world=2, ep=2, role="load"),  # EP2: resume from it (other expert placement, other dp)
+}
+RESUME_TC = ["ckpt_tc_a", "ckpt_tc_b"]  #: run in this order in ONE directory
+
+
+def reshard_world(case):
+    return RESHARD[case]["world"]
+
+
+def _reshard_case(rank, world, case, result_dir):
+    """Token-choice checkpoint resharded EP4 -> EP2 through DCP (what the engine's checkpoint does with the model + optimizer state):
+    the loaded weights, the gate bias buffers and Adam's ``exp_avg`` / ``exp_avg_sq`` / ``step`` equal the saved ones exactly, and one more step
+    on a batch that is the same on every rank equals the uninterrupted EP4 step (the data-parallel mean is then the gradient of that one
+    sample whatever the dp size: equal up to the reduction order)."""
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
+
+    from primus.backends.diffusion.diffusers import components, options
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+
+    components.load_all()
+    options.load(
+        {
+            "primus_diffusion_parallel": {"sharding": "zero3"},
+            "primus_diffusion_moe": {"router": "token_choice", "expert_backend": "loop"},
+        }
+    )
+    info = RESHARD[case]
+    spec = {**_DEFAULT, "mutant": None, "aux": 0.1, "bias": 0.05}
+    pm = _mesh(world, info["ep"])
+    set_parallel_mesh(pm)
+    net = Net(
+        spec, 0 if info["role"] == "save" else 5
+    )  # the loader starts from other weights and a zero bias
+    tc.apply_token_choice_ep(net, pm.ep_mesh)
+    net.train()
+    opt = torch.optim.Adam(net.parameters(), lr=0.01, foreach=False)
+    group = dist.group.WORLD
+    uniform = _batch(0, 0, 99)  # the same on every rank
+    path = os.path.join(result_dir, "ckpt_tc")
+    if info["role"] == "save":
+        for step in range(2):
+            _opt_step(net, opt, group, world, _batch(rank, 0, step))
+            for moe in net.layers:
+                moe.gate.update_bias(group)
+        if not any(float(m.gate.e_score_correction_bias.abs().sum()) > 0 for m in net.layers):
+            raise AssertionError("the bias never moved: the case would not test the bias resume")
+        model_sd, opt_sd = get_state_dict(net, opt)
+        dcp.save({"model": model_sd, "optim": opt_sd}, checkpoint_id=path)
+        dist.barrier()
+        saved = _full_state(net, opt)
+        _opt_step(net, opt, group, world, uniform)  # the uninterrupted next step
+        after = _full_state(net, opt)
+        if rank == 0:
+            torch.save(dict(saved=saved, after=after), os.path.join(result_dir, "tc_state.pt"))
+        dist.barrier()
+        return
+    for m in net.layers:
+        assert float(m.gate.e_score_correction_bias.abs().sum()) == 0.0
+    model_sd, opt_sd = get_state_dict(net, opt)
+    state = {"model": model_sd, "optim": opt_sd}
+    dcp.load(state, checkpoint_id=path)
+    set_state_dict(net, opt, model_state_dict=state["model"], optim_state_dict=state["optim"])
+    ref = torch.load(os.path.join(result_dir, "tc_state.pt"), map_location="cpu")
+    got = _full_state(net, opt)
+    assert set(got) == set(ref["saved"]), set(got) ^ set(ref["saved"])
+    assert any(
+        k[0] == "buffer" and bool(v.abs().sum() > 0) for k, v in got.items()
+    ), "no non-zero bias was loaded"
+    assert any(k[0] == "opt:exp_avg" and "experts" in k[1] for k in got), "no expert Adam state was loaded"
+    for k, v in got.items():
+        assert torch.equal(v, ref["saved"][k]), ("resumed", k)
+    _opt_step(net, opt, group, world, uniform)
+    after = _full_state(net, opt)
+    for k, v in after.items():
+        w = ref["after"][k]
+        if k[0] == "opt:step":
+            assert torch.equal(v, w), ("step counter", k)
+        else:
+            _close(v, w, f"one step after the resume {k}")
+
+
 # ------------------------------------------------------------------------------------------------ spawn
 
 
@@ -472,14 +786,14 @@ def _free_port():
         return sock.getsockname()[1]
 
 
-def spawn_case(case, root=None, timeout_s=300):
+def spawn_case(case, root=None, timeout_s=300, device="cpu"):
     import torch.multiprocessing as mp
 
     if root is None:
         with tempfile.TemporaryDirectory() as d:
-            return spawn_case(case, d, timeout_s)
+            return spawn_case(case, d, timeout_s, device)
     ctx = mp.spawn(
-        run, args=(case_world(case), _free_port(), case, root), nprocs=case_world(case), join=False
+        run, args=(case_world(case), _free_port(), case, root, device), nprocs=case_world(case), join=False
     )
     deadline = time.monotonic() + timeout_s
     try:
@@ -491,3 +805,74 @@ def spawn_case(case, root=None, timeout_s=300):
             if proc.is_alive():
                 proc.terminate()
                 proc.join(timeout=10)
+
+
+# ------------------------------------------------------------------------------------------------ the GPU launcher
+
+#: ``--cases gpu`` (default): the fp32 equivalence cases on RCCL (every non-mutant, non-grouped_mm, non-count case; mutants are proven on
+#: gloo and a killed rank would leave its peers in an NCCL collective until the watchdog), then the collective / sync counts
+GPU_EQUIV = [
+    c
+    for c, v in CASES.items()
+    if not v.get("mutant") and v.get("backend") != "grouped_mm" and not v.get("count")
+]
+GPU_COUNTS = [c for c, v in CASES.items() if v.get("count")]
+
+
+def main(argv=None):
+    """``python -m tests.unit_tests.backends.diffusion.diffusers.distributed.ep_token_choice_worker --device cuda [--cases gpu|equiv|counts|resume|all|a,b] [--out DIR]``
+
+    Runs the cases on ``--device`` (``cuda`` = nccl / RCCL, one GPU per rank, fp32 without TF32; the same ``RTOL`` as gloo). ``equiv``: the
+    equivalence cases; ``counts``: the per-layer collective / host-sync counts, with and without activation checkpointing (asserted against
+    ``EXPECTED_PER_LAYER``, written to ``--out`` as ``counts_<case>_rank<r>.json`` and ``COUNTS_SUMMARY.json``); ``resume``: the token-choice
+    checkpoint resharded EP4 -> EP2 (``ckpt_tc_a`` then ``ckpt_tc_b``, one shared directory); ``gpu`` = equiv + counts + resume. Cases that need
+    more GPUs than visible are SKIPped. Exit 0 when every selected case passed. The device is a worker argument, not an environment switch.
+    """
+    ap = argparse.ArgumentParser(
+        description=main.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    ap.add_argument("--cases", default="gpu")
+    ap.add_argument("--timeout-s", type=int, default=600, help="per case")
+    ap.add_argument("--out", default=None, help="directory kept after the run (default: a temporary one)")
+    args = ap.parse_args(argv)
+    device = args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
+    groups = {
+        "equiv": GPU_EQUIV,
+        "counts": GPU_COUNTS,
+        "resume": RESUME_TC,
+        "gpu": GPU_EQUIV + GPU_COUNTS + RESUME_TC,
+        "all": list(CASES) + RESUME_TC,
+    }
+    names = groups.get(args.cases) or args.cases.split(",")
+    if args.out:
+        os.makedirs(args.out, exist_ok=True)
+    failed, summary = [], {}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = args.out or tmp
+        for case in names:
+            world = case_world(case)
+            if device == "cuda" and torch.cuda.device_count() < world:
+                print(f"SKIP {case}: needs {world} GPUs, {torch.cuda.device_count()} visible", flush=True)
+                continue
+            t0 = time.monotonic()
+            try:
+                spawn_case(case, root, args.timeout_s, device)
+                if CASES.get(case, {}).get("count"):
+                    with open(os.path.join(root, f"counts_{case}_rank0.json")) as f:
+                        record = json.load(f)
+                    check_counts(record)
+                    summary[case] = per_layer(record)
+                print(f"PASS {case} ({device}, {world} procs, {time.monotonic() - t0:.0f} s)", flush=True)
+            except BaseException as exc:  # noqa: BLE001 - one failing case must not hide the others
+                failed.append(case)
+                print(f"FAIL {case} ({device}): {type(exc).__name__}: {exc}", flush=True)
+        if summary and args.out:
+            with open(os.path.join(root, "COUNTS_SUMMARY.json"), "w") as f:
+                json.dump(summary, f, indent=1, sort_keys=True)
+    print(f"TC_RESULT device={device} failed={failed}", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
