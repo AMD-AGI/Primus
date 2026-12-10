@@ -556,7 +556,9 @@ def test_batch_small_matches_megatron(monkeypatch, group, microbatches, main_dty
     from primus.backends.megatron.core.fusions import grouped_grad_accum as gga
     from primus.backends.megatron.patches import grouped_grad_accum_patches as patch
 
-    checked = gga._table_checked(torch.float32, torch.bfloat16, torch.device("cuda", torch.cuda.current_device()))
+    checked = gga._table_checked(
+        torch.float32, torch.bfloat16, torch.device("cuda", torch.cuda.current_device())
+    )
     launches = []
     table_kernel = gga._table_kernel
     monkeypatch.setattr(
