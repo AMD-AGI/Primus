@@ -50,11 +50,19 @@ class ParallelDims:
     pp: int = (
         1  #: pipeline-parallel degree (stages), the outermost mesh dimension; present in the mesh only when > 1
     )
+    ep: int = (
+        1  #: expert-parallel degree: not an axis of the main mesh; the ``(ep_shard, ep)`` expert mesh re-uses the data-parallel ranks
+    )
 
     def __post_init__(self) -> None:
-        for name in ("dp_replicate", "dp_shard", "cp", "cp_ring", "tp", "pp"):
+        for name in ("dp_replicate", "dp_shard", "cp", "cp_ring", "tp", "pp", "ep"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
+        if self.ep > 1 and self.dp_size % self.ep:
+            raise ValueError(
+                f"parallelism.ep_size ({self.ep}) must divide the data-parallel size dp_replicate x dp_shard "
+                f"({self.dp_size}): the expert-parallel group is a subset of the data-parallel ranks"
+            )
         if self.cp % self.cp_ring:
             raise ValueError(
                 f"parallelism.ring_degree ({self.cp_ring}) must divide parallelism.sp_size ({self.cp}); "
@@ -119,8 +127,10 @@ def resolve_dims(
     cp_ring: int = 1,
     tp: int = 1,
     pp: int = 1,
+    ep: int = 1,
 ) -> ParallelDims:
-    """Fill in ``dp_shard`` (the remainder of the world) and check the product."""
+    """Fill in ``dp_shard`` (the remainder of the world) and check the product (``ep`` re-uses the data-parallel ranks and
+    does not enter it)."""
     if dp_replicate < 1 or cp < 1 or tp < 1 or pp < 1:
         raise ValueError("dp_replicate, cp, tp and pp must be >= 1")
     if dp_shard is None or dp_shard <= 0:
@@ -130,7 +140,7 @@ def resolve_dims(
                 f"x tp ({tp}) x pp ({pp})"
             )
         dp_shard = world_size // (dp_replicate * cp * tp * pp)
-    dims = ParallelDims(dp_replicate, dp_shard, cp, cp_ring, tp, pp)
+    dims = ParallelDims(dp_replicate, dp_shard, cp, cp_ring, tp, pp, ep)
     if dims.world_size != world_size:
         raise ValueError(
             f"dp_replicate ({dp_replicate}) x dp_shard ({dp_shard}) x cp ({cp}) x tp ({tp}) x pp ({pp}) = "
@@ -144,6 +154,9 @@ class ParallelMesh:
     dims: ParallelDims
     mesh: Any  # DeviceMesh with dims ([pp,] dp_replicate, dp_shard, ring, ulysses, tp) and the flattened cp, dp_shard_cp, dp; None for one rank
     rank: int = 0
+    ep_mesh: Any = (
+        None  #: 2-D DeviceMesh ``(ep_shard, ep)`` over the data-parallel ranks (``ep`` innermost); only when ``ep > 1``
+    )
 
     @property
     def dp_rank(self) -> int:
@@ -202,6 +215,16 @@ class ParallelMesh:
     def dp_group(self) -> Any:
         return None if self.mesh is None else self.mesh["dp"].get_group()
 
+    @property
+    def ep_shard_mesh(self) -> Any:
+        """The 1-D ``ep_shard`` slice of the expert mesh (FSDP2 shards the experts over it); ``None`` without EP."""
+        return None if self.ep_mesh is None else self.ep_mesh["ep_shard"]
+
+    @property
+    def ep_group(self) -> Any:
+        """The process group of this rank's expert-parallel peers (consecutive data-parallel ranks)."""
+        return None if self.ep_mesh is None else self.ep_mesh["ep"].get_group()
+
 
 def build_mesh(dims: ParallelDims, device_type: str = "cuda") -> ParallelMesh:
     import torch.distributed as dist
@@ -227,4 +250,17 @@ def build_mesh(dims: ParallelDims, device_type: str = "cuda") -> ParallelMesh:
     mesh["ring", "ulysses"]._flatten("cp")
     mesh["dp_shard", "ring", "ulysses"]._flatten("dp_shard_cp")
     mesh["dp_replicate", "dp_shard"]._flatten("dp")
-    return ParallelMesh(dims, mesh, rank)
+    ep_mesh = None
+    if dims.ep > 1:
+        if dims.world_size != dims.dp_size:
+            raise ValueError(
+                "the expert mesh re-uses the data-parallel ranks: expert parallelism needs cp = 1 "
+                f"(world {dims.world_size}, data-parallel size {dims.dp_size})"
+            )
+        # ``ep_shard`` and ``ep`` are slices of ONE 2-D mesh: FSDP2 concatenates the expert parameters' ``ep`` placement
+        # with its own ``ep_shard`` mesh, which needs a common root. ``ep`` is the inner axis, so an expert-parallel
+        # group is made of consecutive ranks (node-local up to 8).
+        ep_mesh = init_device_mesh(
+            device_type, (dims.dp_size // dims.ep, dims.ep), mesh_dim_names=("ep_shard", "ep")
+        )
+    return ParallelMesh(dims, mesh, rank, ep_mesh)

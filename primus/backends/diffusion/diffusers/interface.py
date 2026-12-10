@@ -263,6 +263,12 @@ class PrimusDiffusionModel:
         """Pipeline-parallel plan, or ``None`` (default; ``capabilities.pp`` must then be False)."""
         return None
 
+    def ep_plan(self) -> "Optional[Sequence[nn.Module]]":
+        """Expert-parallel plan: the mixture-of-experts layers of the model (each exposing ``.experts``, the packed expert
+        weights, and ``.gate``, the router), or ``None`` (default; ``capabilities.ep`` must then be False). The generic
+        placement, dispatch and sharding code is ``distributed/ep.py``."""
+        return None
+
     def quant_filters(self) -> QuantFilters:
         """Which linears quantization swaps may touch."""
         return QuantFilters()
