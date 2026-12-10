@@ -1,0 +1,92 @@
+#!/bin/bash
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+#
+# One WorldMirror benchmark run: one seed, both stages, then the score. Run it from the Primus root inside the
+# Primus container, on one node with 8 GPUs.
+#
+#   SEED=1 \
+#   HYPERSIM_TRAIN_DIR=/data/hypersim_split/train \
+#   HYPERSIM_VAL_DIR=/data/hypersim_split/val \
+#   PRETRAINED_PATH=/data/vggt_as_worldmirror.safetensors \
+#   OUT=./output/worldmirror-benchmark/seed1 \
+#   bash examples/vision/benchmark/run_worldmirror_benchmark.sh
+#
+# Steps
+#   1. Stage 1: STAGE1_STEPS (1500), train loss every step, held-out eval every EVAL_STEPS (10),
+#      one checkpoint at the last step.
+#   2. Stage 2 starts from that Stage 1 checkpoint of the same seed: STAGE2_STEPS (400), only the Gaussian head trains.
+#   3. Score: examples/vision/benchmark/score_worldmirror.py writes $OUT/score.json.
+#   4. Delete every checkpoint and exported weight (set KEEP_CHECKPOINTS=1 to keep them).
+# Kept in $OUT: stage1/metrics.jsonl, stage2/metrics.jsonl, logs/, score.json. A failed run keeps all its files.
+#
+# Other settings: MASTER_PORT (29531 for Stage 1, +1 for Stage 2), ATTENTION_BACKEND, VISION_BUILD_GSPLAT=1 on the
+# first run so the install hook builds gsplat for Stage 2.
+
+set -uo pipefail
+
+SEED=${SEED:?set SEED}
+HYPERSIM_TRAIN_DIR=${HYPERSIM_TRAIN_DIR:?set HYPERSIM_TRAIN_DIR (the train half of the volume split)}
+HYPERSIM_VAL_DIR=${HYPERSIM_VAL_DIR:?set HYPERSIM_VAL_DIR (the held-out half of the volume split)}
+PRETRAINED_PATH=${PRETRAINED_PATH:?set PRETRAINED_PATH (VGGT-1B renamed by convert_vggt_to_worldmirror.py)}
+OUT=${OUT:-./output/worldmirror-benchmark/seed${SEED}}
+STAGE1_STEPS=${STAGE1_STEPS:-1500}
+STAGE2_STEPS=${STAGE2_STEPS:-400}
+EVAL_STEPS=${EVAL_STEPS:-10}
+KEEP_CHECKPOINTS=${KEEP_CHECKPOINTS:-0}
+BASE_PORT=${MASTER_PORT:-29531}
+CONFIG_DIR=examples/vision/configs/MI355X/benchmark
+
+export SEED EVAL_STEPS HYPERSIM_TRAIN_DIR HYPERSIM_VAL_DIR
+export GPUS_PER_NODE=${GPUS_PER_NODE:-8} NNODES=${NNODES:-1} NODE_RANK=${NODE_RANK:-0} MASTER_ADDR=${MASTER_ADDR:-localhost}
+
+LOGS=$OUT/logs
+mkdir -p "$LOGS"
+say() { echo "[$(date +%F_%T)] $*" | tee -a "$LOGS/phase.log"; }
+
+# run_stage <1|2> <steps> <port> <pretrained key> <pretrained file>
+run_stage() {
+    local stage=$1 steps=$2 port=$3 key=$4 file=$5
+    mkdir -p "$OUT/stage$stage"
+    say "stage$stage start: seed=$SEED steps=$steps eval_steps=$EVAL_STEPS $key=$file"
+    env MASTER_PORT="$port" MAX_STEPS="$steps" SAVE_STEPS="$steps" "$key=$file" \
+        OUTPUT_DIR="$OUT/stage$stage" PRIMUS_WORKSPACE="$OUT/ws$stage" \
+        ./primus-cli direct -- train posttrain --config "$CONFIG_DIR/stage$stage-posttrain.yaml" \
+        >"$LOGS/stage$stage.log" 2>&1
+    local rc=$?
+    say "stage$stage done rc=$rc"
+    return $rc
+}
+
+delete_checkpoints() { # delete_checkpoints <dir>: only the known checkpoint file names
+    find "$1" -maxdepth 1 -type f \( -name 'step_*.pt' -o -name 'last.pt' -o -name 'model.safetensors' \) -print -delete |
+        sed 's/^/  removed /' | tee -a "$LOGS/phase.log"
+}
+
+say "bench start: seed=$SEED stage1=$STAGE1_STEPS stage2=$STAGE2_STEPS host=$(hostname)"
+
+run_stage 1 "$STAGE1_STEPS" "$BASE_PORT" PRETRAINED_PATH "$PRETRAINED_PATH" || exit 1
+STAGE1_WEIGHTS=$OUT/stage1/model.safetensors
+[ -s "$STAGE1_WEIGHTS" ] || {
+    say "no Stage 1 weights at $STAGE1_WEIGHTS"
+    exit 1
+}
+
+run_stage 2 "$STAGE2_STEPS" "$((BASE_PORT + 1))" PRETRAINED_CKPT "$STAGE1_WEIGHTS" || exit 1
+
+if [ "$KEEP_CHECKPOINTS" != 1 ]; then
+    say "deleting checkpoints and exported weights"
+    delete_checkpoints "$OUT/stage1"
+    delete_checkpoints "$OUT/stage2"
+fi
+
+say "done."
+if python3 examples/vision/benchmark/score_worldmirror.py "$OUT" --seed "$SEED" >"$LOGS/score.log" 2>&1; then
+    say "scored: $OUT/score.json"
+else
+    say "scoring failed, see $LOGS/score.log"
+    exit 1
+fi

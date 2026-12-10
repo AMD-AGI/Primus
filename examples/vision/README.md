@@ -81,3 +81,158 @@ MAX_STEPS=20 \
 
 `PARALLELISM_MODE=fsdp2` shards each transformer block, then the rest of the
 model. On one process the trainer leaves the model unsharded.
+
+## WorldMirror benchmark
+
+`examples/vision/benchmark/` holds a two-hour WorldMirror benchmark on a 20%
+subset of HyperSim, built to be repeated with different seeds. Stage 1 runs 1500
+steps and Stage 2 runs 400, and each stage has one score on rooms held out from
+training:
+
+- **Geometry score** (Stage 1, lower is better): the held-out Stage 1 loss with
+  the two confidence terms removed. Pilot mean over 5 seeds: 0.4540.
+- **Novel-view PSNR** (Stage 2, higher is better): the PSNR of rendered target
+  photos against the real ones. Pilot mean over 5 seeds: 20.34 dB.
+
+The [benchmark README](benchmark/README.md) has the full detail: how both scores
+are calculated and why they were chosen, how the data was built, what a training
+step looks like in each stage, the loss curves, and the pilot results. The two
+parts below are the short version for trying the example.
+
+### Dataset structure
+
+**The words used for the data**
+
+- **Scene** = one room (a 3D environment). HyperSim has many.
+- **Volume** = a shelf of related rooms that share furniture and layouts. Rooms on
+  the same shelf are named with the same prefix, like `ai_004_006` and `ai_004_001`
+  both on shelf `ai_004`.
+- **Sub-scene** = one walk-through of a room by a camera. Each room can have several
+  walk-throughs.
+- **Frame** = one snapshot from a walk-through. Each snapshot has a color photo, a
+  depth map (how far each pixel is from the camera), and the camera's position and
+  direction.
+
+**The benchmark's dataset.** It uses a 20% sample of HyperSim. That is 152
+walk-throughs from 131 rooms, with 14,571 snapshots in total.
+
+**The split.** Whole shelves go either to training or to testing, never both. This
+keeps test rooms from sharing furniture with training rooms.
+
+| | Shelves (volumes) | Rooms (scenes) | Walk-throughs | Snapshots |
+|---|---|---|---|---|
+| Training | 44 | 118 | 137 | 13,171 |
+| Testing (held-out) | 5 | 13 | 15 | 1,400 |
+
+**How training uses it.** The model is shown a few snapshots from one walk-through
+and asked to predict some of the ones it has not seen. Stage 1 learns the 3D shape
+of the scene. Stage 2 learns to draw new views from the camera angles it has not
+been shown.
+
+**On disk.** The data goes through three forms. Each is made by one script, and the trainer
+only reads the last one.
+
+```text
+Apple's HyperSim scene zips            131 scenes, 2 to 8 GB each, read over HTTP,
+ (docs-assets.developer.apple.com)     only the needed frames are fetched
+        |   data_prep/hypersim.py        (needs the subset manifest and frame lists)
+        v
+<OUT>/hypersim/                        one folder per scene, 14,571 frames, about 57 GB
+  ai_001_005/                            a scene (HyperSim names: ai_<volume>_<scene>)
+    cam_01/                              a sub-scene: one camera path, about 100 frames
+      000000_rgb.png                     8-bit color photo
+      000000_depth.npy                   planar depth in meters, float32
+      000000_cam.npz                     intrinsics (3x3) and pose (4x4, camera to world)
+      000001_rgb.png ...
+  ai_001_010/ ...
+        |   data_prep/split.py --group-by-volume
+        v
+<OUT>/split/                           symlinks only, nothing is copied
+  train/   ai_001_005 -> ...             44 volumes, 118 scenes, 13,171 frames
+  val/     ai_002_001 -> ...             5 held-out volumes, 13 scenes, 1,400 frames
+  split.json                             which volumes went where (seed 42)
+```
+
+- The held-out volumes (shelves) are `ai_002`, `ai_008`, `ai_019`, `ai_046` and
+  `ai_054`.
+- The trainer takes `data.hypersim_dir` (`split/train`) and `data.val_hypersim_dir`
+  (`split/val`). On first use it writes `cached_metadata_hypersim_<split>.h5` into
+  each folder, an index of the photos that it rebuilds when missing.
+- Any other dataset in the same `<scene>/<sequence>/NNNNNN_{rgb.png,depth.npy,cam.npz}`
+  layout can be read with `frame_folder.py` (see `data_prep/tartanair.py` and
+  `data_prep/tum_rgbd.py` for two converters).
+
+### Try the example, step by step
+
+Run everything from the Primus root, inside the Primus container, on a node with 8
+GPUs. `h5py`, `Pillow` and `numpy` must be importable (the vision requirements
+install them). Stage 2 also needs `VISION_BUILD_GSPLAT=1` once.
+
+**Step 1. Build the data (once, about 57 GB).** `MANIFEST` is the HyperSim
+manifest of the 20% subset, and `FRAME_CACHE` is the folder with its
+`cached_metadata_hypersim_{train,test}.h5` frame lists. Both come from the
+[`amd/hywm-3dwm-subset20`](https://huggingface.co/datasets/amd/hywm-3dwm-subset20)
+subset.
+
+```bash
+MANIFEST=/data/hywm-3dwm-subset20/_subset_manifest_hypersim.dryrun.json \
+FRAME_CACHE=/data/hywm-3dwm-sub20/hypersim \
+OUT=/data/hypersim_sub20 \
+bash examples/vision/benchmark/prepare_hypersim.sh
+```
+
+It converts the frames, then makes `split/train` and `split/val`. If it stops,
+run it again: finished frames are skipped.
+
+**Step 2. Rename the VGGT weights** to WorldMirror names. Stage 1 starts from them.
+
+```bash
+python3 examples/vision/convert_vggt_to_worldmirror.py \
+  /path/to/VGGT-1B/model.safetensors /data/vggt_as_worldmirror.safetensors
+```
+
+**Step 3. Check the whole flow with a short run** (20 steps per stage, about 10
+minutes including start-up):
+
+```bash
+SEED=1 STAGE1_STEPS=20 STAGE2_STEPS=20 \
+HYPERSIM_TRAIN_DIR=/data/hypersim_sub20/split/train \
+HYPERSIM_VAL_DIR=/data/hypersim_sub20/split/val \
+PRETRAINED_PATH=/data/vggt_as_worldmirror.safetensors \
+OUT=./output/worldmirror-benchmark/smoke \
+VISION_BUILD_GSPLAT=1 \
+bash examples/vision/benchmark/run_worldmirror_benchmark.sh
+```
+
+**Step 4. Run the benchmark** with the same command and without `STAGE1_STEPS`
+and `STAGE2_STEPS` (defaults 1500 and 400, about two hours). Change `SEED` and
+`OUT` for each seed.
+
+**What the run script does:**
+
+```text
+run_worldmirror_benchmark.sh
+ 1. Stage 1   primus-cli train posttrain  --config .../benchmark/stage1-posttrain.yaml
+                loads  PRETRAINED_PATH (VGGT-1B as WorldMirror)
+                trains 1500 steps, logs the train loss every step, evaluates on the
+                held-out volumes every 10 steps, writes stage1/metrics.jsonl and the
+                weights stage1/model.safetensors at the last step
+ 2. Stage 2   primus-cli train posttrain  --config .../benchmark/stage2-posttrain.yaml
+                loads  stage1/model.safetensors, freezes the geometry modules,
+                trains 400 steps (Gaussian head only), same logging and evaluation,
+                writes stage2/metrics.jsonl
+ 3. Cleanup   deletes every checkpoint and exported weight (KEEP_CHECKPOINTS=1 keeps them)
+ 4. Score     score_worldmirror.py  ->  score.json
+```
+
+**Step 5. Read the result.** In `OUT`:
+
+| File | Content |
+|---|---|
+| `score.json` | `stage1.geometry_score` and `stage2.nvs_psnr` (plus SSIM, LPIPS, the plateau check, and run checks such as skipped steps) |
+| `stage1/metrics.jsonl`, `stage2/metrics.jsonl` | One JSON line per train step (`"type": "train"`) and per evaluation (`"type": "eval"`, keys start with `eval_`). Plot these for the loss curves. |
+| `logs/stage1.log`, `logs/stage2.log`, `logs/phase.log` | Trainer output and the run script's timeline |
+
+A run is clean when `score.json` shows no skipped steps, all values finite and
+`complete: true` for both stages. Compare `geometry_score` and `nvs_psnr` with the
+pilot means above.
