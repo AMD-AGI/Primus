@@ -3093,9 +3093,12 @@ def test_mlperf_backend_plans_single_node_only(tmp_path, runner, exit_code):
     if exit_code:
         assert "mlperf: single node only" in out.stderr
     else:
-        assert "4 configs, 4 runs." in out.stdout
+        assert "5 configs, 5 runs." in out.stdout
         assert "SEED=1234" in out.stdout and "NEXP=1" in out.stdout and "PRIVILEGED=0" in out.stdout
         assert "PRIMUS_TURBO_REF= PRIMUS_REBUILD_RCCL=0" in out.stdout
+        # flux1: its 1x8x32 system config, EXP from config_common.sh, batch from the system config.
+        assert "DGXSYSTEM=MI355X_1x8x32" in out.stdout and "MBS=32 GBS=512" in out.stdout
+        assert "examples/mlperf/flux1/run_with_docker.sh" in out.stdout
 
 
 @pytest.mark.parametrize(
