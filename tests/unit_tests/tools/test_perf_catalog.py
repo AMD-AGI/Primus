@@ -151,4 +151,6 @@ def test_catalog_mlperf_entries_are_recipe_configs():
         ), f"{gpu}.mlperf: {rel_path}"
         recipe = REPO_ROOT / "examples" / "mlperf" / parts[2]
         assert (recipe / "run_with_docker.sh").is_file(), f"{gpu}.mlperf: no run_with_docker.sh in {recipe}"
-        assert list(recipe.glob(f"config_{gpu}_1x8x*.sh")), f"{gpu}.mlperf: no config_{gpu}_1x8x<n>.sh in {recipe}"
+        assert list(
+            recipe.glob(f"config_{gpu}_1x8x*.sh")
+        ), f"{gpu}.mlperf: no config_{gpu}_1x8x<n>.sh in {recipe}"
