@@ -84,3 +84,11 @@ def test_routes_are_physical(group):
 def test_replication_needs_tp1(group):
     with pytest.raises(AssertionError, match="expert tensor parallel size 1"):
         ReplicaRouter.from_args(args("ultraep"), E, group, tp_size=2)
+
+
+def test_phys_routing_map(group):
+    router = ReplicaRouter.from_args(args("ultraep"), E, group, tp_size=1)
+    phys = torch.tensor([[0, 9], [3, 8]])
+    want = torch.zeros(2, E + SLOTS, dtype=torch.bool)
+    want[0, [0, 9]] = want[1, [3, 8]] = True
+    assert torch.equal(router.phys_routing_map(phys), want)

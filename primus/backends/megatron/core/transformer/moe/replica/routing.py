@@ -17,6 +17,8 @@ The dispatcher holds a ``ReplicaRouter`` (None without replication) and keeps it
 
 from typing import Optional
 
+import torch
+
 from .scheduler import ReplicaConfig, ReplicaScheduler
 
 
@@ -40,10 +42,19 @@ class ReplicaRouter:
     def routes(self, hidden_states, routing_map, probs, token_indices, topk: int):
         """Logical routes -> physical ones (``ReplicaScheduler.to_physical_routes``), and the input tokens through
         ``end_step_after_backward``. Returns ``(hidden_states, None, probs, token_indices)``: ``probs`` per
-        physical expert ``[S, R * (L + B)]``, each token's physical experts ``[S, topk]``. Collective over the EP
-        group."""
+        physical expert ``[S, R * (L + B)]``, each token's physical experts ``[S, topk]``; a dispatcher that takes a
+        routing map builds it with ``phys_routing_map``. Collective over the EP group."""
         routing_map, probs, token_indices = self.scheduler.to_physical_routes(
             routing_map, probs, token_indices, topk
         )
         hidden_states = self.scheduler.end_step_after_backward(hidden_states)
         return hidden_states, routing_map, probs, token_indices
+
+    def phys_routing_map(self, token_indices: torch.Tensor) -> torch.Tensor:
+        """bool ``[S, R * (L + B)]``: the physical routes ``token_indices`` of ``routes`` as a routing map, for the
+        dispatchers that take one (Megatron's alltoall). A token's physical experts are distinct, so every route
+        is kept."""
+        rmap = torch.zeros(
+            token_indices.shape[0], self.num_physical, dtype=torch.bool, device=token_indices.device
+        )
+        return rmap.scatter_(1, token_indices, True)

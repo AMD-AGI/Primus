@@ -142,8 +142,9 @@ def attach(moe_layer: torch.nn.Module) -> None:
     if sched is None:
         raise RuntimeError(
             f"moe_replica_planner is set but the MoE layer's token dispatcher ({type(dispatcher).__name__}) has "
-            "no replica scheduler: replication needs the Primus-Turbo DeepEP dispatcher (use_turbo_deepep), "
-            "check that the Primus-Turbo patches were applied"
+            "no replica scheduler: replication needs the Primus-Turbo DeepEP dispatcher (use_turbo_deepep) or the "
+            "alltoall one (moe_token_dispatcher_type alltoall), check that the Primus-Turbo and "
+            "megatron.moe.replica_alltoall patches were applied"
         )
     experts = moe_layer.experts
     linears = [getattr(experts, name, None) for name in ("linear_fc1", "linear_fc2")]
