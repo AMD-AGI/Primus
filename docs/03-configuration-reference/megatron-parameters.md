@@ -211,6 +211,9 @@ models:
 | `overlap_grad_reduce` | `false` | Overlap gradient all-reduce with backward. |
 | `overlap_param_gather` | `false` | Overlap param all-gather (distributed optimizer). |
 | `overlap_param_gather_with_optimizer_step` | `false` | Overlap param gather with optimizer step. |
+| `ddp_head_bucket_size` | `0` | *Primus:* 0 = off. > 0 cuts the first-forward parameters into DDP buckets of this many elements, then ×`ddp_head_bucket_ramp` each, up to the bucket size; the remainder bucket lands at the tail. Any value > 0 changes the layout (the remainder moves to the tail even without a ramp), and a first parameter larger than this size absorbs the ramp cuts. With the per-bucket distributed-optimizer checkpoint format (default), resume only with the same values, or save with `dist_ckpt_optim_fully_reshardable: true`. |
+| `ddp_head_bucket_ramp` | `1.4` | *Primus:* growth factor of the head-bucket ramp (> 1; values near 1 give many small buckets). Used with `ddp_head_bucket_size`; the gather option below works without it. |
+| `ddp_param_gather_after_optimizer` | `0` | *Primus:* 0 = off. With `overlap_param_gather`, dispatch the param all-gathers of the first N bucket groups of each model chunk (dense and expert-parallel groups counted separately), in forward order, at the end of the optimizer step; -1 = all. Refused without `overlap_param_gather` and with `overlap_param_gather_with_optimizer_step`, `warmup_train_steps` > 0, `qk_clip` or `reuse_grad_buf_for_mxfp8_param_ag`. |
 | `align_param_gather` | `true` | Align param gather for distributed optimizer. |
 | `use_ring_exchange_p2p` | `false` | Ring-exchange P2P for PP. |
 | `local_rank` | `null` | Local rank override (normally from launcher). |

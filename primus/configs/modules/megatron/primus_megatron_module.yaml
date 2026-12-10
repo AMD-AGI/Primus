@@ -112,6 +112,22 @@ light_log_sync: false
 # describe the latest step. Not supported with MoE, MTP, the DSA indexer loss or RL
 # (training_log reads their trackers).
 light_log_sync_events: false
+# DDP head buckets (all off by default).
+# ddp_head_bucket_size > 0: cut the first-forward parameters into DDP buckets of
+# ddp_head_bucket_size, *ramp, *ramp^2, ... elements up to the bucket size, then full
+# buckets, so the partial remainder bucket lands at the tail. ramp must be > 1. Only the
+# bucket boundaries move. The per-bucket distributed-optimizer checkpoint format (the default,
+# dist_ckpt_optim_fully_reshardable unset) records bucket sizes: a checkpoint saved with
+# other ddp_head_bucket_size / ddp_head_bucket_ramp values (or ddp_bucket_size) fails to
+# load. Set dist_ckpt_optim_fully_reshardable: true to resume across a change.
+ddp_head_bucket_size: 0
+ddp_head_bucket_ramp: 1.4
+# With overlap_param_gather: dispatch the param all-gathers of the first N bucket groups
+# of each model chunk (dense and expert-parallel groups counted separately), in forward
+# order; -1 = all; 0 = off. They start at the end of the optimizer step instead of from
+# the next forward's pre-hooks. Refused with overlap_param_gather_with_optimizer_step,
+# warmup_train_steps > 0, qk_clip and reuse_grad_buf_for_mxfp8_param_ag.
+ddp_param_gather_after_optimizer: 0
 
 # tool
 dump_pp_data: false
