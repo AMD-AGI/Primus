@@ -28,6 +28,13 @@ END = "<!-- END GENERATED: capabilities -->"
 TARGET = Path(__file__).resolve().parent / "support_matrix.md"
 
 
+def _cell(value, has_ep: bool, name: str) -> str:
+    """``yes`` / ``-`` for a flag; the router names for ``ep_routers`` (only meaningful when ``ep`` is declared)."""
+    if isinstance(value, tuple):
+        return ", ".join(value) if has_ep and value else "-"
+    return "yes" if value else "-"
+
+
 def render() -> str:
     """The generated block (markers included), from the live registry."""
     from primus.backends.diffusion.diffusers import components, models, registry
@@ -54,7 +61,7 @@ def render() -> str:
         if not reg.primus_cls.__module__.startswith(in_tree):
             continue  # a plugin model registered in this process
         caps = reg.primus_cls.capabilities
-        cells = " | ".join("yes" if getattr(caps, n) else "-" for n in fields)
+        cells = " | ".join(_cell(getattr(caps, n), getattr(caps, "ep", False), n) for n in fields)
         lines.append(f"| `{name}` | `{reg.primus_cls.__name__}` | `{reg.diffusers_cls.__name__}` | {cells} |")
     lines += ["", END]
     return "\n".join(lines)
