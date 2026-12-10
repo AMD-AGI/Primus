@@ -62,9 +62,13 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
     # ``_check_cp_inputs``.
     capabilities = Capabilities(
         cp=True,
+        tp=True,
         fp8=True,
         lora=True,
     )
+    # TP: no setup refusal. Fixed-length (all-ones mask) text reaches attention with ``attn_mask=None`` and runs the
+    # head-sharded Turbo kernel; a real prompt mask falls back, and ``refuse_fallback_under_tp`` raises at that first
+    # masked call with a readable error (attention/diffusers_backend.py).
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter.
@@ -152,6 +156,35 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
     # ---- hooks -----------------------------------------------------------------------------------
     def fsdp_wrap_units(self):
         return list(self.transformer_blocks)
+
+    def tp_plan(self):
+        """the diffusers 0.43.0 ``_tp_plan`` read as data (``read_diffusers_tp_plan``): both streams' attention
+        (``to_q/k/v``, ``add_q/k/v_proj`` column-parallel, ``to_out.0`` / ``to_add_out`` row-parallel) and both FFNs.
+        AdaLN modulation (``img_mod`` / ``txt_mod``), the embedders and ``proj_out`` stay replicated. See
+        :meth:`tp_head_plan` for the per-head QK norms."""
+        from primus.backends.diffusion.diffusers.distributed.tp_packed import (
+            read_diffusers_tp_plan,
+        )
+
+        return read_diffusers_tp_plan(self)[0]
+
+    def tp_head_plan(self):
+        """Head-sharded attention. The QK norms are per head (``RMSNorm(head_dim)``, replicated weight): each rank
+        applies them to its own heads, so their weight gradients are partial sums over ``tp`` (summed by
+        ``sync_tp_replicated_grads``, not averaged). ``attn.heads`` stays the full count: the stock processor derives
+        ``head_dim = inner_dim // attn.heads`` and unflattens the local projection with it."""
+        from primus.backends.diffusion.diffusers.interface import TpHeadPlan
+
+        attention = [f"transformer_blocks.{i}.attn" for i in range(len(self.transformer_blocks))]
+        norms = [
+            f"{a}.{leaf}" for a in attention for leaf in ("norm_q", "norm_k", "norm_added_q", "norm_added_k")
+        ]
+        return TpHeadPlan(
+            heads=self.config.num_attention_heads,
+            attention=attention,
+            rewrite_heads=False,
+            partial_grad_norms=norms,
+        )
 
     def grad_free_prefixes(self):
         """Modules of the last block whose output stock diffusers drops: no gradient reaches them."""
