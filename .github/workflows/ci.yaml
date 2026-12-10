@@ -334,8 +334,11 @@ jobs:
       TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_root
     needs: [build-docker]
     # PRs: ci:gpu label, not draft.
-    # Validation only: this run checks run-unittest-torch-gfx950.
-    if: false
+    # PRs: ci:gpu label, not draft.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft &&
+       contains(github.event.pull_request.labels.*.name, 'ci:gpu'))
     # runs-on: [primus-lm-cicd-torch-j8knc]
     runs-on: [primus-lm-cicd-v26.3-tas8n-a16-40]
     # runs-on: [primus-lm-cicd-v26.3-crusoe-m2m-321]
@@ -468,6 +471,14 @@ jobs:
           set -e
           pip install -r requirements.txt
           IN
+      - name: Start the GPU samplers (validation only)
+        run: |
+          docker exec -i -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          mkdir -p gpu-util gpu-audit
+          cp tools/ci/gpu_audit_plugin.py "$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/"
+          IN
+          docker exec -d -w "${CWS}" "${UT_CONTAINER}" bash -c 'python3 tools/ci/gpu_util.py sample gpu-util > gpu-util/sampler.log 2>&1'
+          docker exec -d -w "${CWS}" "${UT_CONTAINER}" bash -c 'python3 tools/ci/gpu_audit.py sample gpu-audit > gpu-audit/sampler.log 2>&1'
       - name: Set UT_LOG_PATH
         run: |
           ts="$(date +%Y%m%d-%H%M%S)"
@@ -507,6 +518,7 @@ jobs:
             -e GITHUB_WORKSPACE="${CWS}" -e HSA_NO_SCRATCH_RECLAIM=1 -e PRIMUS_CI_FULL \
             -e NVTE_CK_IS_V3_ATOMIC_FP32 -e PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32 \
             -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
+            -e GPU_AUDIT_DIR="${CWS}/gpu-audit" -e PYTEST_ADDOPTS="-p gpu_audit_plugin" \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           echo "Running Primus Core tests..."
@@ -517,7 +529,7 @@ jobs:
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] && TIER_ARGS=(--run-slow)
           # The full run keeps going past a failure so one failure does not hide the rest.
           MAXFAIL_ARGS=()
-          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          # Validation only: every test runs.
           # The tests that need at most one GPU run one per GPU, then the others (tests/conftest.py).
           ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
             --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_fp8_te_linear
@@ -529,8 +541,7 @@ jobs:
           rc=0
           pytest -n 8 --dist loadfile --gpu-lane single "${ARGS[@]}" --cov-report= \
             --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit.xml" || rc=$?
-          # The slim tier stops at the first failure, as a single pytest run does.
-          if [[ ${rc} -eq 0 || "${PRIMUS_CI_FULL:-0}" == "1" ]]; then
+          if true; then
             pytest -s --gpu-lane multi --cov-append "${ARGS[@]}" --cov-report=term-missing:skip-covered \
               --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit-dist.xml" || rc=$?
           fi
@@ -601,6 +612,7 @@ jobs:
             echo "**Test tier:** slim — one model E2E per architecture (\`-m 'not weekly'\`); the siblings run in the weekend scheduled build." >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Run Primus Model Tests -- Megatron-LM
+        if: ${{ !cancelled() }}
         env:
           HF_TOKEN: ${{secrets.HF_TOKEN}}
         run: |
@@ -610,6 +622,7 @@ jobs:
             -e COVERAGE_PROCESS_START -e COVERAGE_FILE -e PRIMUS_CI_FULL \
             -e MASTER_PORT=10009 -e DATA_PATH=/mnt/apps_proxy/tas/0_public/data \
             -e HSA_NO_SCRATCH_RECLAIM=1 -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
+            -e GPU_AUDIT_DIR="${CWS}/gpu-audit" -e PYTEST_ADDOPTS="-p gpu_audit_plugin" \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           # Detect the real GPU arch (gfx950 on MI355X, gfx942 on MI300X, ...) so the
@@ -627,17 +640,19 @@ jobs:
           TIER_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || TIER_ARGS=(-m "not weekly")
           MAXFAIL_ARGS=()
-          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          # Validation only: every test runs.
           # The tests that need at most one GPU run side by side, one per GPU (tests/conftest.py).
           pytest -n 2 --gpu-lane single "${MAXFAIL_ARGS[@]}" ./tests/trainer/test_megatron_trainer.py "${TIER_ARGS[@]}" \
-            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e-single.xml" || [[ $? -eq 5 ]]
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e-single.xml" || { r=$?; [[ ${r} -eq 5 ]] || rc=${r}; }
           pytest --gpu-lane multi "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_megatron_trainer.py "${TIER_ARGS[@]}" \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_130M_bridge_pretrain \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_370M \
             --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_zebra_mamba_1B_hybrid \
-            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml" || rc=$?
+          exit "${rc:-0}"
           IN
       - name: Run Primus Model Tests -- TorchTitan
+        if: ${{ !cancelled() }}
         env:
           HF_TOKEN: ${{secrets.HF_TOKEN}}
         run: |
@@ -647,6 +662,7 @@ jobs:
             -e COVERAGE_PROCESS_START -e COVERAGE_FILE -e PRIMUS_CI_FULL \
             -e MASTER_PORT=10009 -e DATA_PATH=/mnt/apps_proxy/tas/0_public/data \
             -e HSA_NO_SCRATCH_RECLAIM=1 -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
+            -e GPU_AUDIT_DIR="${CWS}/gpu-audit" -e PYTEST_ADDOPTS="-p gpu_audit_plugin" \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           echo "Set UT_LOG_PATH: ${UT_LOG_PATH}"
@@ -664,7 +680,7 @@ jobs:
           TIER_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || TIER_ARGS=(-m "not weekly")
           MAXFAIL_ARGS=()
-          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          # Validation only: every test runs.
           pytest "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_torchtitan_trainer.py "${TIER_ARGS[@]}" \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_671b \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_16b_fp8 \
@@ -695,6 +711,34 @@ jobs:
           [ "$NGPU" -ge 2 ] && torchrun --nproc_per_node="$NGPU" -m primus.cli.main benchmark rccl --op all_reduce all_gather --min-bytes 1K --max-bytes 256K --num-sizes 2 --iters 3 --warmup 1 --output-file "$OUT/rccl.md" || true
           [ "$NGPU" -ge 8 ] && torchrun --nproc_per_node=8 -m primus.cli.main benchmark strided-allgather --sizes-mb 8 --iters 3 --warmup 1 || true
           IN
+      - name: Stop the GPU samplers (validation only)
+        if: always()
+        continue-on-error: true
+        run: |
+          docker exec -i -w "${CWS}" -e GITHUB_TOKEN="${{ secrets.GITHUB_TOKEN }}" -e GITHUB_REPOSITORY -e GITHUB_RUN_ID \
+            -e GITHUB_JOB -e RUNNER_NAME "${UT_CONTAINER}" bash -s <<'IN' >> "$GITHUB_STEP_SUMMARY"
+          pkill -f "tools/ci/gpu_(util|audit)[.]py sample" || true
+          sleep 3
+          rm -f "$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/gpu_audit_plugin.py"
+          python3 tools/ci/gpu_util.py analyze gpu-util/samples.csv --current-job || true
+          python3 tools/ci/gpu_audit.py analyze gpu-audit || true
+          IN
+      - name: Upload GPU utilization samples (validation only)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gpu-util-mi300x
+          path: gpu-util/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload test GPU audit (validation only)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gpu-audit-mi300x
+          path: gpu-audit/
+          if-no-files-found: warn
+          retention-days: 14
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -825,12 +869,7 @@ jobs:
     needs: [build-docker, gfx950-scope]
     # Keep the test steps' tier args and deselects in sync with run-unittest-torch.
     # PRs: ci:gpu label, not draft; fork PRs get neither the image nor the SaFE secrets and skip it.
-    if: >-
-      needs.gfx950-scope.outputs.run == '1' &&
-      (github.event_name != 'pull_request' ||
-       (!github.event.pull_request.draft &&
-        contains(github.event.pull_request.labels.*.name, 'ci:gpu') &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+    if: false
     # A CPU-only runner runs the test steps on an MI355X workload it submits, over the SaFE SSH gateway.
     runs-on: primus-safe-mi355
     # Includes the wait for a GPU node.
