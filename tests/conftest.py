@@ -4,9 +4,29 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import functools
 import os
+import re
 import sys
 from pathlib import Path
+
+import pytest
+
+_TESTS_DIR = Path(__file__).resolve().parent
+
+# Each xdist worker gets its own GPU; this runs before pytest_configure below first touches HIP.
+_XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER")
+if _XDIST_WORKER:
+    os.environ["HIP_VISIBLE_DEVICES"] = str(
+        int(_XDIST_WORKER[2:]) % int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", 8))
+    )
+
+# A module that is not in tests/gpu_requirements.txt and starts processes, opens a process group or
+# reaches past one GPU gets the whole node.
+_MULTI_PROCESS = re.compile(
+    r"torchrun|torch\.distributed\.run|mp\.spawn|multiprocessing|subprocess|MultiProcessTestCase"
+    r"|init_process_group|device_count\(\)|cuda:[1-9]|MASTER_PORT"
+)
 
 
 def _warmup_aiter_nondeterministic_mha_bwd() -> None:
@@ -104,6 +124,98 @@ def _selection_includes_megatron(config) -> bool:
         return True
 
 
+@functools.lru_cache(maxsize=None)
+def _listed_gpus():
+    needs = {}
+    for line in (_TESTS_DIR / "gpu_requirements.txt").read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            need, module = line.split()
+            needs[module] = 0 if need == "cpu_only" else int(need)
+    return needs
+
+
+@functools.lru_cache(maxsize=None)
+def _module_gpus(path):
+    try:
+        module = Path(path).resolve().relative_to(_TESTS_DIR.parent).as_posix()
+    except ValueError:
+        module = path
+    if module in _listed_gpus():
+        return _listed_gpus()[module]
+    if module.startswith("tests/trainer/"):
+        return 8
+    return 8 if _MULTI_PROCESS.search(Path(path).read_text(errors="replace")) else 1
+
+
+def gpus_needed(item):
+    """GPUs a test needs: its gpus(n) or cpu_only marker, else its module's."""
+    marker = item.get_closest_marker("gpus")
+    if marker:
+        return marker.args[0]
+    return 0 if item.get_closest_marker("cpu_only") else _module_gpus(str(item.path))
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--gpu-lane",
+        choices=("single", "multi"),
+        default="single" if _XDIST_WORKER else None,
+        help="run only the tests that need at most one GPU (single; one GPU per xdist worker) or the rest",
+    )
+    parser.addoption("--skip-cpu-only", action="store_true", help="leave out the tests that need no GPU")
+
+
+def pytest_ignore_collect(collection_path, config):
+    if config.getoption("--skip-cpu-only") and collection_path.suffix == ".py":
+        try:
+            module = collection_path.resolve().relative_to(_TESTS_DIR.parent).as_posix()
+        except ValueError:
+            return None
+        if _listed_gpus().get(module) == 0:
+            return True
+    return None
+
+
+def pytest_collection_modifyitems(config, items):
+    lane, skip_cpu_only = config.getoption("--gpu-lane"), config.getoption("--skip-cpu-only")
+    kept, dropped = [], []
+    for item in items:
+        need = gpus_needed(item)
+        if need == 0 and not item.get_closest_marker("cpu_only"):
+            item.add_marker(pytest.mark.cpu_only)
+        if (skip_cpu_only and need == 0) or (lane and (need <= 1) != (lane == "single")):
+            dropped.append(item)
+        else:
+            kept.append(item)
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = kept
+
+
+def _allocated_gpu_bytes():
+    torch = sys.modules.get("torch")
+    if torch is None or not torch.cuda.is_initialized():
+        return 0
+    return sum(
+        torch.cuda.memory_stats(d).get("allocated_bytes.all.allocated", 0)
+        for d in range(torch.cuda.device_count())
+    )
+
+
+@pytest.fixture(autouse=True)
+def _cpu_only_guard(request):
+    """Fails a cpu_only test that allocates GPU memory in this process; CI skips them on MI355X."""
+    if not request.node.get_closest_marker("cpu_only"):
+        yield
+        return
+    before = _allocated_gpu_bytes()
+    yield
+    if _allocated_gpu_bytes() > before:
+        pytest.fail(
+            f"{request.node.nodeid} is cpu_only but allocated GPU memory: see tests/gpu_requirements.txt"
+        )
+
+
 def pytest_configure(config):
     project_root = Path(__file__).resolve().parent.parent
     if str(project_root) not in sys.path:
@@ -118,6 +230,8 @@ def pytest_configure(config):
             "PR/push CI via -m 'not weekly'; run by the weekend scheduled CI run."
         ),
     )
+    config.addinivalue_line("markers", "cpu_only: needs no GPU (see tests/gpu_requirements.txt)")
+    config.addinivalue_line("markers", "gpus(n): needs n GPUs; 2 or more run in the --gpu-lane multi pass")
 
     megatron_path = os.environ.get("MEGATRON_PATH")
     if megatron_path is None or not os.path.exists(megatron_path):

@@ -818,6 +818,7 @@ class TestMegatronTrainer(PrimusUT):
             markers=("window=(511, 0)", "experts=MuseSparkTurboGroupedMLP"),
         )
 
+    @pytest.mark.gpus(1)
     def test_zaya1_8B_bf16(self):
         # Own architecture: alternating CCA and a nonlinear MoE router.
         # The tag includes the platform so the MI300X and MI355X logs stay
@@ -841,6 +842,7 @@ class TestMegatronTrainer(PrimusUT):
             ],
         )
 
+    @pytest.mark.gpus(1)
     def test_zaya1_8B_fp8(self):
         # Same shrink as the BF16 test. The recipe sets fp8: hybrid with
         # tensorwise scaling, so step 1 runs FP8 without an amax history.
@@ -1202,19 +1204,24 @@ class TestProjectionSimulate(PrimusUT):
         env = isolated_torchrun_env()
         return self._check(subprocess.run(cmd, capture_output=True, text=True, env=env))
 
+    @pytest.mark.cpu_only
     def test_performance_simulate_dense(self):
         self._run_simulate("performance", "--profiling-mode", self._DENSE)
 
+    @pytest.mark.cpu_only
     def test_memory_simulate_dense(self):
         self._run_simulate("memory", "--memory-mode", self._DENSE)
 
+    @pytest.mark.cpu_only
     def test_performance_simulate_moe(self):
         # --target-ep-size drives the expert-parallel projection path.
         self._run_simulate("performance", "--profiling-mode", self._MOE, extra=["--target-ep-size", "8"])
 
+    @pytest.mark.cpu_only
     def test_memory_simulate_moe(self):
         self._run_simulate("memory", "--memory-mode", self._MOE)
 
+    @pytest.mark.cpu_only
     def test_performance_simulate_pp(self):
         # PP>1 is the only thing that runs the pipeline-scheduler simulator
         # (simulator.py); the PP=1 configs all skip pipeline simulation.
