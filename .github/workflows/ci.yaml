@@ -882,11 +882,19 @@ jobs:
           [[ $(rocminfo) == *gfx950* ]] || { echo "::error::No gfx950 GPU in the workload"; exit 1; }
           # Triton and FlyDSL kernel caches shared by the MI355X workloads, one per image toolchain.
           base='${{ env.BASE_IMAGE }}' turbo='${{ env.PRIMUS_TURBO_COMMIT }}' triton='${{ env.TRITON_COMMIT }}'
+          aiter='${{ env.PRIMUS_TURBO_AITER_COMMIT }}'
           CACHE_DIR=/shared_nfs/github-runners/_cache-primus/${base##*:}-turbo-${turbo:0:12}-triton-${triton:0:12}-gfx950
-          mkdir -p "${CACHE_DIR}"
+          mkdir -p "${CACHE_DIR}/aiter-jit-${aiter:0:12}"
           touch "${CACHE_DIR}"
           find "$(dirname "${CACHE_DIR}")" -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} + || true
           printf '%s\n' "TRITON_CACHE_DIR=${CACHE_DIR}/triton" "FLYDSL_RUNTIME_CACHE_DIR=${CACHE_DIR}/flydsl" >> "$SAFE_ENV"
+          # aiter builds the flash-attention modules tests/conftest.py warms up on first use, about 4
+          # minutes in a new workload; the ones an earlier workload built are reused.
+          AITER_JIT="$(python3 -c 'import importlib.util as u, os; print(os.path.join(u.find_spec("aiter").submodule_search_locations[0], "jit"))')"
+          touch /ci/aiter-jit-restored
+          cp -n -p "${CACHE_DIR}/aiter-jit-${aiter:0:12}"/*.so "${AITER_JIT}/" 2> /dev/null || true
+          echo "Reused $(find "${CACHE_DIR}/aiter-jit-${aiter:0:12}" -name '*.so' | wc -l) aiter modules"
+          printf '%s\n' "AITER_JIT=${AITER_JIT}" "AITER_JIT_CACHE=${CACHE_DIR}/aiter-jit-${aiter:0:12}" >> "$SAFE_ENV"
           # E2E tokenizers and HF assets, downloaded by the prepare hooks on first use.
           printf '%s\n' "GITHUB_WORKSPACE=${PWD}" "UT_LOG_PATH=${PWD}/ut_out" \
             "DATA_PATH=/shared_nfs/github-runners/_data-primus" >> "$SAFE_ENV"
@@ -1045,6 +1053,17 @@ jobs:
           COVERAGE_FILE=.coverage_all python -m coverage combine --keep "${parts[@]}"
           COVERAGE_FILE=.coverage_all python -m coverage json -o coverage_combined.json
           test -s coverage_combined.json
+      - name: Keep the aiter modules this workload built
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          find "${AITER_JIT}" -maxdepth 1 -name '*.so' -newer /ci/aiter-jit-restored | while read -r so; do
+            echo "Keeping $(basename "${so}")"
+            cp "${so}" "${AITER_JIT_CACHE}/.$(basename "${so}").$$" && mv "${AITER_JIT_CACHE}/.$(basename "${so}").$$" "${AITER_JIT_CACHE}/$(basename "${so}")"
+          done
       - name: Fetch test reports and coverage
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
         env:
