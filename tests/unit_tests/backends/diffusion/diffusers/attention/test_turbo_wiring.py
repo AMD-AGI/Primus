@@ -6,8 +6,9 @@
 
 """Turbo attention wiring on CPU: the override seam, fallbacks, processors, hooks, CP plumbing.
 
-The kernels themselves need a GPU and Primus-Turbo. Where a test needs Primus-Turbo's import it installs a fake
-``primus_turbo.pytorch.ops`` (``fake_turbo``).
+The kernels themselves need a GPU and Primus-Turbo; those checks are in
+tests/integration_tests/backends/diffusion/diffusers/attention/. Where a test needs Primus-Turbo's import it installs a
+fake ``primus_turbo.pytorch.ops`` (``fake_turbo``).
 """
 
 import logging
