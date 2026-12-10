@@ -4,7 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""EP folded over data-parallel x context-parallel ranks, token-choice routing, on gloo / CPU / fp32.
+"""EP folded over data-parallel x context-parallel ranks, token-choice routing, on gloo / CPU / fp32 (the unit tests) or nccl / RCCL /
+fp32 (``--device cuda``, see ``main``).
 
 Net: ``Linear -> L x (x + Attn(x); x + TokenChoiceMoE(x)) -> Linear`` with a per-token MSE loss, ``world = dp x cp`` ranks
 (``rank = dp_rank * cp + cp_rank``). Every sample is a full sequence of ``TOK`` tokens; under CP a rank holds its contiguous shard of
@@ -20,9 +21,11 @@ summed over the world and divided by ``dp``; expert gradients summed over the ``
 rank-layout table of ``distributed/mesh.py``.
 """
 
+import argparse
 import math
 import os
 import socket
+import sys
 import tempfile
 import time
 
@@ -32,6 +35,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from primus.backends.diffusion.diffusers.distributed import ep_token_choice as tc
+from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+    ep_token_choice_worker as tcw,
+)
 from tests.unit_tests.backends.diffusion.diffusers.distributed.ep_token_choice_worker import (
     INTER,
     LAYERS,
@@ -71,6 +77,11 @@ CASES = {
     "dp2_cp4_ep8_fsdp": dict(world=8, cp=4, ep=8, fsdp=True, sigmoid=True, norm=True),
     "dp2_cp4_ep2_fsdp": dict(world=8, cp=4, ep=2, fsdp=True),
     # mutants: each must make the run fail
+    # GPU smoke (world 8, dp 2 x cp 4) with activation checkpointing around the MoE blocks
+    "dp2_cp4_ep8_aux_bias_ac": dict(
+        world=8, cp=4, ep=8, aux=0.2, bias=0.05, M=2, steps=3, shared=True, ac=True
+    ),
+    "dp2_cp4_ep4_fsdp_aux_ac": dict(world=8, cp=4, ep=4, fsdp=True, aux=0.2, M=2, ac=True),
     "mut_no_attn_gather": dict(world=4, cp=2, ep=4, mutant="no_attn_gather"),
     "mut_expert_no_ep_shard_reduce": dict(world=4, cp=2, ep=2, mutant="no_ep_shard_reduce"),
     "mut_expert_reduce_dp_only": dict(world=4, cp=4, ep=2, mutant="reduce_same_cp_only"),
@@ -191,6 +202,7 @@ class Net(nn.Module):
                 moe.gate.weight.normal_(0, 0.5)
                 moe.experts.gate_up_proj.normal_(0, 0.3)
                 moe.experts.down_proj.normal_(0, 0.3)
+        self.to(tcw._DEVICE)  # the values above are drawn on the host: the same on every device
 
     def forward(self, x):
         h = self.inp(x)
@@ -203,7 +215,7 @@ class Net(nn.Module):
 
 def _batch(d, m, step):
     g = torch.Generator().manual_seed(1000 + 97 * d + 13 * m + 7919 * step)
-    return torch.randn(TOK, H, generator=g), torch.randn(TOK, H, generator=g)
+    return torch.randn(TOK, H, generator=g).to(tcw._DEVICE), torch.randn(TOK, H, generator=g).to(tcw._DEVICE)
 
 
 def _reference(spec):
@@ -216,7 +228,7 @@ def _reference(spec):
         for p in net.parameters():
             p.grad = None
         step_loss, step_aux = 0.0, [[None] * M for _ in range(dp)]
-        loads = [torch.zeros(E) for _ in range(LAYERS)]
+        loads = [torch.zeros(E, device=tcw._DEVICE) for _ in range(LAYERS)]
         for d in range(dp):
             for m in range(M):
                 x, target = _batch(d, m, step)
@@ -260,7 +272,7 @@ def _mesh(world, cp, ep):
         resolve_dims,
     )
 
-    return build_mesh(resolve_dims(world, cp=cp, ep=ep), "cpu")
+    return build_mesh(resolve_dims(world, cp=cp, ep=ep), tcw._DEVICE)
 
 
 def _check_layout(pm, rank, world, cp, ep):
@@ -331,7 +343,7 @@ def _train(net, spec, pm, rank, rec, groups):
                     group = groups["same_cp"] if mutant == "dense_same_cp_only" else dist.group.WORLD
                     dist.all_reduce(p.grad, op=dist.ReduceOp.SUM, group=group)
                     p.grad.div_(dp)
-        loss = torch.tensor(main_sum / dp)
+        loss = torch.tensor(main_sum / dp, device=tcw._DEVICE)
         dist.all_reduce(loss)
         _close(loss, torch.tensor(rec["loss"][step]), f"step {step} loss")
         for m in range(M):
@@ -429,9 +441,10 @@ def _apply_mutant_globals(spec):
         torch.topk = flaky_topk
 
 
-def run(rank, world, port, case, result_dir):
+def run(rank, world, port, case, result_dir, device="cpu"):
+    tcw.set_device(device)
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+    tcw.init_process_group(rank, world, device)
     if CASES[case].get("mutant"):
         try:
             _case(rank, world, case)
@@ -532,14 +545,14 @@ def _free_port():
         return sock.getsockname()[1]
 
 
-def spawn_case(case, root=None, timeout_s=400):
+def spawn_case(case, root=None, timeout_s=400, device="cpu"):
     import torch.multiprocessing as mp
 
     if root is None:
         with tempfile.TemporaryDirectory() as d:
-            return spawn_case(case, d, timeout_s)
+            return spawn_case(case, d, timeout_s, device)
     ctx = mp.spawn(
-        run, args=(case_world(case), _free_port(), case, root), nprocs=case_world(case), join=False
+        run, args=(case_world(case), _free_port(), case, root, device), nprocs=case_world(case), join=False
     )
     deadline = time.monotonic() + timeout_s
     try:
@@ -551,3 +564,46 @@ def spawn_case(case, root=None, timeout_s=400):
             if proc.is_alive():
                 proc.terminate()
                 proc.join(timeout=10)
+
+
+# ------------------------------------------------------------------------------------------------ the GPU launcher
+
+GPU_CASES = [
+    c for c, v in CASES.items() if not v.get("mutant")
+]  #: mutants are proven on gloo (a killed rank would leave NCCL peers hanging)
+
+
+def main(argv=None):
+    """``python -m tests.unit_tests.backends.diffusion.diffusers.distributed.ep_cp_worker --device cuda [--cases gpu|a,b]``: the EP x CP
+    equivalence cases (including the activation-checkpoint ones) on nccl / RCCL, fp32 without TF32, against the same unsharded reference and
+    tolerance as gloo. Cases that need more GPUs than visible are SKIPped. Exit 0 when every selected case passed. The device is a worker
+    argument, not an environment switch.
+    """
+    ap = argparse.ArgumentParser(description=main.__doc__)
+    ap.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    ap.add_argument(
+        "--cases", default="gpu", help="gpu (every non-mutant case, default) or a comma list of case names"
+    )
+    ap.add_argument("--timeout-s", type=int, default=600, help="per case")
+    args = ap.parse_args(argv)
+    device = args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
+    names = GPU_CASES if args.cases == "gpu" else args.cases.split(",")
+    failed = []
+    for case in names:
+        world = case_world(case)
+        if device == "cuda" and torch.cuda.device_count() < world:
+            print(f"SKIP {case}: needs {world} GPUs, {torch.cuda.device_count()} visible", flush=True)
+            continue
+        t0 = time.monotonic()
+        try:
+            spawn_case(case, None, args.timeout_s, device)
+            print(f"PASS {case} ({device}, {world} procs, {time.monotonic() - t0:.0f} s)", flush=True)
+        except BaseException as exc:  # noqa: BLE001 - one failing case must not hide the others
+            failed.append(case)
+            print(f"FAIL {case} ({device}): {type(exc).__name__}: {exc}", flush=True)
+    print(f"EP_CP_RESULT device={device} failed={failed}", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
