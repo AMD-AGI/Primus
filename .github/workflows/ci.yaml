@@ -887,7 +887,9 @@ jobs:
           mkdir -p "${CACHE_DIR}/aiter-jit-${aiter:0:12}"
           touch "${CACHE_DIR}"
           find "$(dirname "${CACHE_DIR}")" -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} + || true
-          printf '%s\n' "TRITON_CACHE_DIR=${CACHE_DIR}/triton" "FLYDSL_RUNTIME_CACHE_DIR=${CACHE_DIR}/flydsl" >> "$SAFE_ENV"
+          # The E2E tests share this Triton cache instead of one per test (tests/trainer/conftest.py).
+          printf '%s\n' "TRITON_CACHE_DIR=${CACHE_DIR}/triton" "FLYDSL_RUNTIME_CACHE_DIR=${CACHE_DIR}/flydsl" \
+            "PRIMUS_TEST_TRITON_CACHE_DIR=${CACHE_DIR}/triton" >> "$SAFE_ENV"
           # aiter builds the flash-attention modules tests/conftest.py warms up on first use, about 4
           # minutes in a new workload; the ones an earlier workload built are reused.
           AITER_JIT="$(python3 -c 'import importlib.util as u, os; print(os.path.join(u.find_spec("aiter").submodule_search_locations[0], "jit"))')"
