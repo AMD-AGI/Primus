@@ -1,4 +1,4 @@
-# Muse Spark on MI455X (gfx1250): 4-GPU EP 4 proxy
+# Muse Spark on MI455X (gfx1250): 4-GPU EP 4 proxy and 1-GPU MXFP8 proxy
 
 BF16 pretraining proxy of Muse-Spark-Open-816B-A42B on one MI455X node (4 GPUs, mock data): the first 4 layers
 (sliding, full / NoPE, sliding, sliding) with all 256 experts, top-8, EP 4 (64 experts per GPU), DP 4, sequence
@@ -31,6 +31,32 @@ Inside an already running container, add `PRIMUS_LAUNCHER=direct`. The log is wr
 The three paths share everything else in the yaml: Turbo FlyDSL grouped GEMM experts with the wgrads added into
 the fp32 `main_grad`, the expert gradient scaling inside the fused Adam (`PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE`),
 `ddp_average_in_collective`, compiled norms and Turbo FlyDSL sliding-window attention.
+
+## 1-GPU MXFP8 proxy
+
+`examples/megatron/configs/MI455X/muse_spark_816B_A42B-MXFP8-pretrain-1gpu-proxy.yaml` is the MXFP8 sibling of the
+1-GPU BF16 proxy (the first 4 layers, 64 experts, EP 1, sequence 4096). Inside the container:
+
+```bash
+GPUS_PER_NODE=1 MBS=1 GBS=2 bash ./runner/primus-cli direct -- train pretrain \
+  --config examples/megatron/configs/MI455X/muse_spark_816B_A42B-MXFP8-pretrain-1gpu-proxy.yaml
+```
+
+TransformerEngine's MXFP8 recipe does not run on gfx1250, so Primus-Turbo does all the quantization:
+
+- the dense linears, including the MoE latent projections, on Primus-Turbo's MXFP8 GEMM (`use_turbo_gemm`); Megatron
+  builds the latent projections as `TELinear`, and Muse Spark builds them on Primus-Turbo's linear instead when
+  `use_turbo_gemm` is on;
+- the experts on Primus-Turbo's fused grouped MXFP8 MLP (`turbo_fused_grouped_gemm`): the SwiGLU and its backward come
+  out of one pass with both quantized copies;
+- the permute fused into the experts' quantizer, forward and backward (`moe_permute_quant_fusion`,
+  `moe_backward_permute_quant_fusion`; see `docs/04-technical-guides/moe-gather-quantization.md`);
+- the expert and dense MXFP8 wgrads added straight into the fp32 `main_grad`
+  (`turbo_grouped_gemm_wgrad_accum_fusion`, `turbo_gemm_wgrad_accum_fusion`); `gradient_accumulation_fusion` stays
+  off for the BF16 LM head.
+
+It needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs and the fused grouped MXFP8 MLP that takes the permute handoff
+(`grouped_mlp_fp8.CONSUMES_PERMUTE_SEAM_MXFP8`).
 
 ## Notes (2026-11-26)
 

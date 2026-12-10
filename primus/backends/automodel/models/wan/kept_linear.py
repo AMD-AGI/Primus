@@ -56,7 +56,9 @@ def _kept_linear_fake(x, weight, bias):
 def _setup_context(ctx, inputs, output):
     x, weight, bias = inputs
     ctx.save_for_backward(x, weight)
-    ctx.has_bias = bias is not None
+    # The bias gradient is produced only when the bias asks for one: a caller that passes a detached bias and takes
+    # its gradient elsewhere (a fused op's backward) must not pay a column-sum pass over the output gradient.
+    ctx.has_bias = bias is not None and bias.requires_grad
 
 
 def _backward(ctx, grad):

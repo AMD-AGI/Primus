@@ -58,6 +58,26 @@ def _model_rotary(model):
     return rotary if callable(rotary) else None
 
 
+_MEGA_ULYSSES_PATCHES = "primus.backends.megatron.patches.turbo.mega_ulysses_patches"
+
+
+def _runs_mega_ulysses(module) -> bool:
+    """True when MegaUlysses has replaced this layer's (or attention's) forward.
+
+    MegaUlysses (``use_turbo_mega_ulysses``) swaps the attention class's
+    ``forward`` for one that takes this rank's ``seq_len / cp`` slice, gathers
+    the whole sequence with a fused all-to-all, then applies RoPE over the FULL
+    sequence (its patch keeps ``get_pos_emb_on_this_cp_rank`` from slicing the
+    freqs). Feeding it the whole sequence instead makes q ``cp`` times longer
+    than the freqs: TE then fails with "expected freqs tensor has a longer
+    sequence length than input" (every qwen3_30B_A3B cp4-mega-ulysses
+    projection run since MegaUlysses landed in #1514).
+    """
+    attention = getattr(module, "self_attention", module)
+    forward = getattr(type(attention), "forward", None)
+    return getattr(forward, "__module__", None) == _MEGA_ULYSSES_PATCHES
+
+
 def _forward_params(module):
     try:
         return inspect.signature(module.forward).parameters
@@ -169,16 +189,20 @@ class MegatronBenchAdapter(BenchModelAdapter):
                 kwargs={"position_ids": None, "attention_mask": None},
             )
 
+        # MegaUlysses takes the per-rank slice and gathers the rest itself; the
+        # RoPE freqs stay full-length either way (see _runs_mega_ulysses).
+        hidden_seq = ctx.seq_len_per_cp if _runs_mega_ulysses(module) else ctx.seq_len
+
         if kind == LAYER:
             return BenchInputs(
-                args=[(ctx.seq_len, ctx.batch_size, ctx.hidden_size)],
+                args=[(hidden_seq, ctx.batch_size, ctx.hidden_size)],
                 kwargs=self._rotary_kwargs(module, ctx.seq_len),
             )
 
         if kind == ATTENTION:
             return BenchInputs(
                 args=[
-                    (ctx.seq_len, ctx.batch_size, ctx.hidden_size),
+                    (hidden_seq, ctx.batch_size, ctx.hidden_size),
                     ((1, 1, ctx.seq_len_per_cp, ctx.seq_len), torch.bool),
                 ],
                 kwargs=self._rotary_kwargs(module, ctx.seq_len),

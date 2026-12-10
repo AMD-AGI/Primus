@@ -487,6 +487,11 @@ def build_dq_w32(
     return launch
 
 
+# msa_dkdv_k_in_regs: K fragments of a wave kept in registers by the two-token direct-LSE kernel
+# (what fits in 256 VGPRs beside the batched softmax arithmetic; see build_dkdv_w32)
+DKDV_K_IN_REGS = 2
+
+
 def build_dkdv_w32(
     num_kv_heads: int,
     block_size: int,
@@ -496,8 +501,41 @@ def build_dkdv_w32(
     step_mask_skip: bool = False,
     emit_ds: bool = False,
     ds_chunk_store: bool = False,
+    direct_lse: bool = False,
+    k_in_regs: int = 0,
 ):
     """dK/dV with the Q / dO rows of each step staged by the Tensor Data Mover.
+
+    ``k_in_regs`` (``msa_dkdv_k_in_regs``, with ``direct_lse``): the first ``k_in_regs`` of the
+    wave's ``D / 32`` K fragments (the B operands of the step's S WMMAs, loaded once before the
+    loop) stay in the registers they were loaded into instead of being parked in the wave's LDS
+    tile and read back by every step: 2 LDS loads per fragment and step go, the operand values
+    and every operation on them are the same, so the fp32 chunk partials and dS keep their
+    bits. ``DKDV_K_IN_REGS`` (2) is what fits beside the step's batched softmax arithmetic:
+    252 of 256 VGPRs, no scratch, the instruction order of the kernel without it (counted in
+    the compiled ISA); with three or more the compiler leaves that order for a slower one. The
+    fragments' LDS slots are not written (nothing else reads them). Nothing
+    that waits changes: the loop, its trip count, both barriers, the copies and the wave's
+    ``tensor_wait`` are those of the kernel without it.
+
+    ``direct_lse`` (``msa_dkdv_direct_lse``): two changes to where the step's values come from,
+    none to the arithmetic, so the fp32 chunk partials and dS keep their bits.
+    (1) Every lane loads the LSE and delta of its lane half's 8 heads of each token of the step
+    straight from the ``LSE`` / ``DELTA`` buffers (two 4-float ``buffer_load``s per tensor and
+    token; the lanes of a half read the same 32 bytes), instead of one value per thread loaded a
+    step ahead, stored to an LDS table and read back by every lane: per step 8 LDS loads and 2
+    LDS stores go (80 LDS loads instead of 88), and so does the table (2 KB of LDS).
+    (2) The source and destination of the wave's TDM tile are computed from the wave's scalar id
+    instead of per-lane copies of the same wave-uniform values (same tile, same LDS bytes).
+    236 of 256 VGPRs, no scratch (counted in the compiled ISA). The K / V fragments stay in the
+    wave's LDS tile, except those of ``k_in_regs`` below.
+
+    Why it cannot deadlock or hang the GPU. The loop, its trip count (the chunk record's ``t_end
+    - t_begin``, read by every wave of the workgroup with the same scalar loads; no early exit),
+    the wave's own ``tensor_wait(0)``, the barrier after it and the wave-uniform issue branch are
+    those of the kernel without ``direct_lse``; nothing is added that waits.
+    The step's first barrier (it ordered the LDS table's stores behind the previous step's
+    reads) is kept although the table is gone, so the lockstep structure is unchanged.
 
     ``emit_ds`` (``msa_dq_from_ds``): the bf16 dS operand of every live (token, block) entry is
     also written to ``DS`` (see ``build_dq_ds_w32``), each lane its 16 heads of one key; each
@@ -532,6 +570,8 @@ def build_dkdv_w32(
     waves = block_size // TK
     threads = WAVE * waves
     tps = tokens_per_step
+    if k_in_regs and not (direct_lse and 0 < k_in_regs <= KS):
+        raise NotImplementedError(f"k_in_regs={k_in_regs} needs direct_lse and at most {KS} fragments")
     rows = tps * HPW
     if tps % 2 or 2 * tps > waves or rows > threads:
         # one TDM tile per issuing wave per step: 2 * tokens_per_step of the block's waves of TK keys
@@ -543,17 +583,20 @@ def build_dkdv_w32(
     T_BYTES = rows * STRIDE * 2
     STAGE = 2 * T_BYTES  # Q rows then dO rows
     LSE_OFF = NBUF * STAGE
-    KV_OFF = LSE_OFF + 2 * threads * 4
+    KV_OFF = LSE_OFF + (0 if direct_lse else 2 * threads * 4)  # no LSE / delta table with direct_lse
     KV_W = 2 * TK * STRIDE * 2  # per wave: K tile then V tile, 16 keys x STRIDE bf16
     LDS_BYTES = KV_OFF + waves * KV_W
     ISSUERS = 2 * tps  # waves that stage a tile each step
     DS_BYTES = block_size * HPW * 2  # one (token, slot) record of the dS buffer
     CHUNK_DS = bool(emit_ds) and bool(ds_chunk_store)
     NTK = 2 * tps if CHUNK_DS else tps  # loop-state values per step: tokens (+ their entry ids)
+    NLS = 0 if direct_lse else 2  # loop-state values per step: this thread's LSE and delta
     name = kernel_name(
         "msa_bwd_dkdv_w32",
         "" if tps == 4 else f"step{tps}",
         "lean" if step_mask_skip else "",
+        "dlse" if direct_lse else "",
+        f"kreg{k_in_regs}" if k_in_regs else "",
         "ds" if emit_ds else "",
         "dschunk" if CHUNK_DS else "",
     )
@@ -681,6 +724,8 @@ def build_dkdv_w32(
         kv_lane = kv_lds + fx.Int32(lo) * fx.Int32(STRIDE * 2) + fx.Int32(half) * fx.Int32(32)
         for ks in range_constexpr(KS):
             for which, ops in ((0, k_ops), (1, v_ops)):
+                if const_expr(which == 0 and ks < k_in_regs):
+                    continue  # k_in_regs: this K fragment stays in its registers
                 addr = kv_lane + fx.Int32(which * TK * STRIDE * 2 + ks * 64)
                 llvm.store(_raw(ops[ks]), lds_ptr(addr), alignment=16)
 
@@ -723,18 +768,34 @@ def build_dkdv_w32(
         w_do = ArithValue(wave % fx.Index(2) == fx.Index(1))
         q_iter = fx.get_iter(Q)
         do_delta = (fx.Int64(fx.ptrtoint(fx.get_iter(DO))) - fx.Int64(fx.ptrtoint(q_iter))) // fx.Int64(2)
-        src_shift = fx.Int64(ArithValue(w_do).select(_raw(do_delta), _raw(fx.Int64(0))))
-        dst_shift = fx.Int32(ArithValue(w_do).select(_raw(fx.Int32(T_BYTES)), _raw(fx.Int32(0)))) + fx.Int32(
-            w_tok
-        ) * fx.Int32(HPW * STRIDE * 2)
+        if const_expr(direct_lse):
+            wave_u = uniform(fx.Int32(wave))
+            # the same source / destination of the wave's tile from the wave's scalar id (the
+            # wave's lanes agree on them): no per-lane copies of wave-uniform values in VGPRs
+            w_do_u = wave_u % fx.Int32(2)
+            w_tok_u = wave_u // fx.Int32(2)
+            src_shift = do_delta * fx.Int64(w_do_u)
+            dst_shift = w_do_u * fx.Int32(T_BYTES) + w_tok_u * fx.Int32(HPW * STRIDE * 2)
+        else:
+            src_shift = fx.Int64(ArithValue(w_do).select(_raw(do_delta), _raw(fx.Int64(0))))
+            dst_shift = fx.Int32(
+                ArithValue(w_do).select(_raw(fx.Int32(T_BYTES)), _raw(fx.Int32(0)))
+            ) + fx.Int32(w_tok) * fx.Int32(HPW * STRIDE * 2)
 
         def stage_base(i_step):
             return lds_base + fx.Int32(i_step % fx.Index(2)) * fx.Int32(STAGE)
 
-        wave_u = uniform(fx.Int32(wave))
+        if const_expr(not direct_lse):
+            wave_u = uniform(fx.Int32(wave))
 
         def issue_tile(i_step, tok):
-            t_w = uniform(pick(tok, w_tok))
+            if const_expr(direct_lse):
+                t_w = tok[0]
+                for jj in range_constexpr(tps - 1):
+                    mine = ArithValue(w_tok_u == fx.Int32(jj + 1))
+                    t_w = fx.Int32(mine.select(_raw(tok[jj + 1]), _raw(t_w)))
+            else:
+                t_w = uniform(pick(tok, w_tok))
             off = fx.Int64(fx.Int32(head_row(t_w, fx.Index(0)) * fx.Index(D))) + src_shift
             gbase = fx.add_offset(q_iter, off)
             g_view = fx.Tensor(fx.make_view(gbase, fx.make_layout((HPW, D), (D, 1))))
@@ -769,11 +830,10 @@ def build_dkdv_w32(
         NA = 2 * DT
         tok_0 = load_tokens(t_begin)
         issue(fx.Index(0), tok_0)
-        lse_0, dl_0 = load_lse(tok_0)
         init = (
             [c_zero_v8 for _ in range_constexpr(NA)]
             + tok_0
-            + [lse_0, dl_0]
+            + ([] if direct_lse else list(load_lse(tok_0)))
             + load_tokens(t_begin + fx.Int32(tps))
         )
         results = init
@@ -782,20 +842,19 @@ def build_dkdv_w32(
             dv_acc = [it[DT + dt] for dt in range_constexpr(DT)]
             r0 = t_begin + fx.Int32(i)
             tok = [it[NA + j] for j in range_constexpr(tps)]
-            lse_st = it[NA + NTK]
-            dl_st = it[NA + NTK + 1]
-            tok_n = [it[NA + NTK + 2 + j] for j in range_constexpr(NTK)]
+            tok_n = [it[NA + NTK + NLS + j] for j in range_constexpr(NTK)]
             valid = [ArithValue(r0 + fx.Int32(j) < t_end) for j in range_constexpr(tps)]
             istep = i // fx.Index(tps)
 
-            gpu.barrier()  # WAR: the previous step's lse / delta reads are done
-            lds_st_f32(lse_lds + fx.Int32(tid) * fx.Int32(4), lse_st)
-            lds_st_f32(dl_lds + fx.Int32(tid) * fx.Int32(4), dl_st)
+            gpu.barrier()  # WAR: the previous step's lse / delta reads are done (kept with direct_lse)
+            if const_expr(not direct_lse):
+                lds_st_f32(lse_lds + fx.Int32(tid) * fx.Int32(4), it[NA + NTK])
+                lds_st_f32(dl_lds + fx.Int32(tid) * fx.Int32(4), it[NA + NTK + 1])
             tdm_ops.tensor_wait(0)  # this wave's tile of the step
             gpu.barrier()  # every wave's tile and the lse / delta stores are visible
             # the next step's tiles go to the other stage, read by the previous step (done: the barrier)
             issue(istep + fx.Index(1), tok_n)
-            lse_n, dl_n = load_lse(tok_n)
+            lse_dl_n = [] if direct_lse else list(load_lse(tok_n))
             tok_nn = load_tokens(r0 + fx.Int32(2 * tps))
             sb = stage_base(istep)
             qa = sb + a_lane
@@ -808,9 +867,13 @@ def build_dkdv_w32(
                     o_ = fx.Int32((j * HPW * STRIDE + ks * 32) * 2)
                     ka = kv_lane + fx.Int32(ks * 64)
                     va = ka + fx.Int32(TK * STRIDE * 2)
+                    if const_expr(ks < k_in_regs):
+                        k_op = k_ops[ks]  # the fragment loaded before the loop
+                    else:
+                        k_op = cat_bf16_16(lds_b128(ka), lds_b128(ka + fx.Int32(16)))
                     s_acc = wmma_f32_16x16x32_bf16(
                         cat_bf16_16(lds_b128(qa + o_), lds_b128(qa + o_ + fx.Int32(16))),
-                        cat_bf16_16(lds_b128(ka), lds_b128(ka + fx.Int32(16))),
+                        k_op,
                         s_acc,
                     )
                     dp_acc = wmma_f32_16x16x32_bf16(
@@ -818,11 +881,23 @@ def build_dkdv_w32(
                         cat_bf16_16(lds_b128(va), lds_b128(va + fx.Int32(16))),
                         dp_acc,
                     )
-                lb = fx.Int32((j * HPW) * 4) + fx.Int32(half) * fx.Int32(32)
-                lse0 = lds_f32x4(lse_lds + lb)
-                lse1 = lds_f32x4(lse_lds + lb + fx.Int32(16))
-                dl0 = lds_f32x4(dl_lds + lb)
-                dl1 = lds_f32x4(dl_lds + lb + fx.Int32(16))
+                if const_expr(direct_lse):
+                    # heads half * 8 .. + 7 of token j, the values the LDS table holds for this lane
+                    hrow = head_row(tok[j], half * fx.Index(8))
+                    lse0 = Vec(buffer_ops.buffer_load(lse_rsrc, hrow, vec_width=4, dtype=fx.Float32))
+                    lse1 = Vec(
+                        buffer_ops.buffer_load(lse_rsrc, hrow + fx.Index(4), vec_width=4, dtype=fx.Float32)
+                    )
+                    dl0 = Vec(buffer_ops.buffer_load(dl_rsrc, hrow, vec_width=4, dtype=fx.Float32))
+                    dl1 = Vec(
+                        buffer_ops.buffer_load(dl_rsrc, hrow + fx.Index(4), vec_width=4, dtype=fx.Float32)
+                    )
+                else:
+                    lb = fx.Int32((j * HPW) * 4) + fx.Int32(half) * fx.Int32(32)
+                    lse0 = lds_f32x4(lse_lds + lb)
+                    lse1 = lds_f32x4(lse_lds + lb + fx.Int32(16))
+                    dl0 = lds_f32x4(dl_lds + lb)
+                    dl1 = lds_f32x4(dl_lds + lb + fx.Int32(16))
                 lse8 = [lse0[0], lse0[1], lse0[2], lse0[3], lse1[0], lse1[1], lse1[2], lse1[3]]
                 dl8 = [dl0[0], dl0[1], dl0[2], dl0[3], dl1[0], dl1[1], dl1[2], dl1[3]]
                 probs, dpd = [], []
@@ -920,7 +995,7 @@ def build_dkdv_w32(
                     new_dv.append(wmma_f32_16x16x32_bf16(a_dot, pB, dv_acc[dt]))
                     new_dk.append(wmma_f32_16x16x32_bf16(a_qt, dsB, dk_acc[dt]))
                 dk_acc, dv_acc = new_dk, new_dv
-            results = yield dk_acc + dv_acc + tok_n + [lse_n, dl_n] + tok_nn
+            results = yield dk_acc + dv_acc + tok_n + lse_dl_n + tok_nn
         tdm_ops.tensor_wait(0)
 
         ws_row = (chunk * fx.Index(2 * block_size) + wave * fx.Index(TK) + lo) * fx.Index(D)

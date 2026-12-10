@@ -61,7 +61,7 @@ gets captured, so this script computes its own harmonic mean over the
 post-warmup window.
 
 Per-iteration metrics are parsed for megatron, megatron_bridge, torchtitan,
-maxtext, maxdiffusion, diffusion and recommendation (DLRMv4) backends. Megatron-Bridge only logs TFLOP/s/GPU,
+maxtext, maxdiffusion, diffusion, recommendation (DLRMv4) and automodel backends. Megatron-Bridge only logs TFLOP/s/GPU,
 as the number immediately before ``MODEL_TFLOP/s/GPU`` (no space between
 the value and the unit). That number is an estimate that counts every sample
 as ``seq_length`` tokens, which post-training without packed sequences does
@@ -73,8 +73,10 @@ first three unique logged steps are always dropped before aggregates
 when it leaves some steps behind. For
 megatron the warmup prefers ``log_avg_skip_iterations`` (the steps the
 throughput patch itself skips) over ``lr_warmup_iters``; for diffusion it is
-the five steps AMDiffusionBenchmark skips, and for recommendation the first
-20 (kernel builds and FP8 calibration). DLRMv4 logs samples/s per GPU, and
+the five steps AMDiffusionBenchmark skips, for recommendation the first
+20 (kernel builds and FP8 calibration), and for automodel the first
+10 (torch.compile and its autotuning). AutoModel logs samples/s per GPU and
+its peak memory in GiB, and no TFLOP/s. DLRMv4 logs samples/s per GPU, and
 TFLOP/s both as executed on its sequences and as nominal TFLOP/s at the full
 sequence length (``hmean_nominal_tflops``, with a ``throughput_note``). Throughput metrics
 use the harmonic mean, and memory metrics use the arithmetic mean. Results
@@ -752,6 +754,50 @@ def parse_recommendation_iterations(lines: list[str]) -> list[dict]:
     return iterations
 
 
+# AutoModel's diffusion recipe (backend automodel) logs a [TRAIN] line on rank 0
+# every step_scheduler.log_remote_every_steps steps, with the throughput of the
+# steps since the previous one. The first steps hold torch.compile and its
+# autotuning; the steps up to AUTOMODEL_WARMUP_STEPS are left out.
+AUTOMODEL_WARMUP_STEPS = 10
+AUTOMODEL_TRAIN_RE = re.compile(r"\[TRAIN\] step=(\d+)\s(.*)$")
+AUTOMODEL_LOW_PRECISION_RE = re.compile(
+    r"^\s*(?:(fp8|mxfp4)_linear|transformer_engine_(fp8)):\s*true\b", re.MULTILINE | re.IGNORECASE
+)
+
+
+def parse_automodel_iterations(lines: list[str], keep_rank: int | None = None) -> list[dict]:
+    """Parse the ``[TRAIN]`` lines of AutoModel's diffusion recipe (backend automodel)::
+
+        [TRAIN] step=24 epoch=0 loss=0.512345 avg_loss=0.523456 lr=2.000e-05
+            grad_norm=0.123 step_time=0.873s samples_per_sec=293.21
+            samples_per_sec_per_gpu=36.65 mem=101.23GB
+
+    Each covers the optimizer steps since the previous one: ``step_time`` is
+    their mean, ``samples_per_sec_per_gpu`` the samples (images or clips) per
+    second per GPU over them. ``mem`` is the peak memory PyTorch allocated, the
+    maximum over the ranks, in GiB.
+    """
+    iterations = []
+    for line in lines:
+        clean = strip_ansi(line)
+        m = AUTOMODEL_TRAIN_RE.search(clean)
+        if not m or not _line_matches_rank(clean, keep_rank):
+            continue
+        it = {"step": int(m.group(1))}
+        fields = m.group(2)
+        mm = re.search(r"samples_per_sec_per_gpu=([\d.]+)", fields)
+        if mm:
+            it["samples_per_gpu"] = float(mm.group(1))
+        mm = re.search(r"step_time=([\d.]+)s", fields)
+        if mm:
+            it["seconds"] = float(mm.group(1))
+        mm = re.search(r"\bmem=([\d.]+)GB", fields)
+        if mm:
+            it["memory_usage"] = float(mm.group(1))
+        iterations.append(it)
+    return iterations
+
+
 # Precision tokens as they appear in config names. Order matters: the longer
 # spellings must be tried first so ``nanoo_fp8`` is not truncated to ``fp8``
 # and ``mxfp8`` / ``mxfp4`` not to ``fp8`` / ``fp4``.
@@ -1017,6 +1063,16 @@ def _populate_from_new_banner(result: dict, banner: dict, config_text: str) -> N
     elif backend == "recommendation":
         # MBS (per GPU), GBS and the step count come from the banner.
         result["warmup_steps"] = RECOMMENDATION_WARMUP_STEPS
+
+    elif backend == "automodel":
+        # MBS (per GPU), GBS and the step count come from the banner. Every
+        # AutoModel model preset computes in bf16; the FP8 / MXFP4 linears are
+        # Primus settings (primus_turbo / primus_te sections) or AutoModel's
+        # model.transformer_engine_fp8.
+        result["warmup_steps"] = AUTOMODEL_WARMUP_STEPS
+        if result["precision"] is None:
+            m = AUTOMODEL_LOW_PRECISION_RE.search(config_text)
+            result["precision"] = (m.group(1) or m.group(2)).upper() if m else "BF16"
 
     elif backend == "maxdiffusion":
         # Diffusion configs have no sequence length / GBS in the banner
@@ -1471,6 +1527,9 @@ def parse_log_file(filepath: str) -> dict | None:
     elif backend == "diffusion":
         keep_rank = _detect_iter_logging_rank(lines, "peak_mem=")
         iterations = parse_diffusion_iterations(lines, keep_rank=keep_rank)
+    elif backend == "automodel":
+        keep_rank = _detect_iter_logging_rank(lines, "[TRAIN] step=")
+        iterations = parse_automodel_iterations(lines, keep_rank=keep_rank)
     elif backend == "recommendation":
         iterations = parse_recommendation_iterations(lines)
         if any("nominal_tflops" in it for it in iterations):
@@ -2027,6 +2086,12 @@ def _describe(result: dict) -> str:
         )
     if result["num_iterations"] == 0:
         return text + " | no iteration metrics found"
+    if result["backend"] == "automodel":
+        samples = result["hmean_samples_per_gpu"]
+        return (
+            f"{text} | warmup={result['warmup_steps']} | "
+            f"hmean_samples_per_gpu={f'{samples:.3f}' if samples else 'N/A'}"
+        )
     if result["throughput_note"]:
         samples = result["hmean_samples_per_gpu"]
         nominal = result["hmean_nominal_tflops"]
