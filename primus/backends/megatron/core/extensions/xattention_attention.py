@@ -11,7 +11,7 @@ is for callers that hold batch-first tensors, diffusers for one), and runs in on
 precisions:
 
 ``bf16``
-    The model's q/k/v go to ``mha_fwd`` / ``mha_bwd`` unchanged.
+    The model's 16-bit q/k/v (bf16, or fp16) go to ``mha_fwd`` / ``mha_bwd`` unchanged.
 
 ``fp8``
     Per-tensor FP8 (E4M3) inside a 16-bit model. Each call casts q, k and v to FP8 with a
@@ -23,10 +23,16 @@ precisions:
     FP8 range turns gradients into NaN, hence ``ds_guard``:
 
     * ``sync``: read the reported maximum after every backward and redo that backward with
-      a fitting scale if it did not fit. One host/device synchronization per call.
-    * ``async``: no read in the backward. An overflow is recorded on the device and raised
-      at the next ``raise_on_ds_overflow()`` (the first attention layer calls it once per
-      training step), by which time the gradients have been used.
+      a fitting scale if it did not fit. One host/device synchronization per call. A
+      maximum that is not finite (non-finite inputs) is counted and warned about once.
+    * ``async``: no read in the backward (but for a layer's first). An overflow, or a dS
+      that is not finite, is recorded on the device and raised by
+      ``raise_on_ds_overflow()``, which the first guarded layer to run a forward after a
+      backward calls: one host/device synchronization per forward pass (per microbatch
+      with gradient accumulation) for all layers, on every rank. The gradients have been
+      used by then, and with one microbatch per step the optimizer has applied them: the
+      run has to go back to a checkpoint from before. The backwards after the last forward
+      of a run are not checked.
 
 Learned sinks (GPT-OSS): the kernels have no sink input, and none is needed. A sink adds one
 logit ``sink[h]`` to every softmax row of head ``h``, so with ``lse`` the kernel's log-sum-exp
@@ -46,6 +52,7 @@ import os
 import sys
 import time
 import warnings
+import weakref
 from collections import defaultdict
 from typing import Optional, Tuple
 
@@ -136,7 +143,7 @@ def load_xattention():
         path = os.path.join(root, "python")
         if not os.path.isdir(path):
             raise ImportError(
-                f"use_xattention: XATTENTION_ROOT={root} is not an xAttention checkout (no python/ directory). "
+                f"xAttention: XATTENTION_ROOT={root} is not an xAttention checkout (no python/ directory). "
                 "BUILD_XATTENTION=1 builds one there, or clones it with XATTENTION_REPO and XATTENTION_REF"
             )
         for var, sub in (("XATT_TMP_DIR", "tmp"), ("XATT_KERNEL_DIR", "kernels")):
@@ -145,7 +152,7 @@ def load_xattention():
                 os.makedirs(os.environ[var], exist_ok=True)
             except OSError as e:
                 raise ImportError(
-                    f"use_xattention: cannot create {var}={os.environ[var]} ({e}); xAttention writes the "
+                    f"xAttention: cannot create {var}={os.environ[var]} ({e}); xAttention writes the "
                     f"kernels it builds there, so set {var} to a writable directory"
                 ) from e
         if path not in sys.path:
@@ -154,7 +161,7 @@ def load_xattention():
         import xattention
     except ImportError as e:
         raise ImportError(
-            "use_xattention needs the xattention Python module: set XATTENTION_ROOT to an "
+            "xAttention needs the xattention Python module: set XATTENTION_ROOT to an "
             "xAttention checkout built with -DBUILD_PYTHON_API=ON, or put its python/ "
             f"directory on PYTHONPATH ({e})"
         ) from e
@@ -283,13 +290,15 @@ def profile_report() -> dict:
 # --------------------------------------------------------------------------------------
 # dS overflow bookkeeping for ds_guard="async"
 # --------------------------------------------------------------------------------------
-_async_ops: list = []
+_async_ops: weakref.WeakSet = weakref.WeakSet()  # the async-guarded ops that are alive
 
 
 def raise_on_ds_overflow():
-    """Raise if a backward of an ``async``-guarded layer ran with a dS scale that did not fit.
+    """Raise if a backward of an ``async``-guarded layer ran with a dS that did not fit its scale or was not finite.
 
-    One device read for all layers; call it once per training step.
+    One device read for all layers that ran a backward since the last call, none if there is no such
+    layer. ``XAttentionOp`` calls it itself (see ``ds_guard`` in the module docstring); a caller that
+    wants the last backwards of a run checked calls it once more at the end.
     """
     ops = [op for op in _async_ops if op._ds_overflow is not None]
     if not ops:
@@ -298,10 +307,11 @@ def raise_on_ds_overflow():
     for op in ops:
         op._ds_overflow = None
     if any(hit):
-        layers = [op.name for op, h in zip(ops, hit) if h]
+        layers = sorted(op.name for op, h in zip(ops, hit) if h)
         raise RuntimeError(
-            f"xAttention fp8 backward: dS exceeded the FP8 range in {layers}; the gradients of that step are "
-            "NaN. Use xattention_fp8_ds_guard: sync or a larger xattention_fp8_ds_headroom."
+            f"xAttention fp8 backward: dS exceeded the FP8 range or was not finite in {layers}; the gradients "
+            "of that pass are not usable. Use xattention_fp8_ds_guard: sync or a larger "
+            "xattention_fp8_ds_headroom."
         )
 
 
@@ -326,7 +336,7 @@ def check_fp8_quantizer() -> None:
 
     if "scale" not in inspect.signature(quantize_fp8).parameters:
         raise ImportError(
-            "xattention_precision: fp8 needs a Primus-Turbo whose quantize_fp8() takes `scale` "
+            "xAttention fp8 needs a Primus-Turbo whose quantize_fp8() takes `scale` "
             "(commit 0ea9ac64f, 2026-11-21, or later); the installed one does not. Rebuild it, "
             "e.g. with REBUILD_PRIMUS_TURBO=1 and PRIMUS_TURBO_REF"
         )
@@ -365,8 +375,9 @@ class XAttentionOp:
         self._amax_bufs = None
         self._consts = None
         self.ds_reruns = 0
+        self.ds_nonfinite = 0
         if precision == "fp8" and ds_guard == "async":
-            _async_ops.append(self)
+            _async_ops.add(self)
 
     # ------------------------------------------------------------------ call
     def __call__(
@@ -385,13 +396,37 @@ class XAttentionOp:
             raise ValueError("xAttention expects 4-dimensional q/k/v (SBHD or BSHD)")
         if q.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(f"xAttention attention needs bf16 or fp16 q/k/v, got {q.dtype}")
+        # The fp8 path casts q, k and v one by one, so the kernels' own checks would not see these.
+        for name, t in (("k", k), ("v", v)):
+            if t.dtype != q.dtype or t.device != q.device:
+                raise ValueError(
+                    f"xAttention needs q, k and v of one dtype on one device, got q {q.dtype} on {q.device} "
+                    f"and {name} {t.dtype} on {t.device}"
+                )
         check_head_dims(q.shape[-1], k.shape[-1], v.shape[-1], self.precision)
+        if k.shape != v.shape:
+            raise ValueError(
+                f"xAttention needs k and v of one shape, got {tuple(k.shape)} and {tuple(v.shape)}"
+            )
+        if self._seq_batch(q)[1] != self._seq_batch(k)[1]:
+            raise ValueError(
+                f"xAttention needs q and k/v of one batch size, got q {tuple(q.shape)} and k/v {tuple(k.shape)} "
+                f"({'sbhd' if self.sbhd else 'bshd'})"
+            )
+        if q.shape[2] % k.shape[2]:
+            raise ValueError(
+                f"xAttention needs a number of query heads that is a multiple of the key/value heads, "
+                f"got {q.shape[2]} and {k.shape[2]}"
+            )
         if sink is not None and sink.shape != (q.shape[2],):
             raise ValueError(
                 f"sink must have one value per query head ({q.shape[2]}), got shape {tuple(sink.shape)}"
             )
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** -0.5
+        if self._ds_overflow is not None:
+            # async guard: this layer ran a backward since the last check, so a new pass begins here
+            raise_on_ds_overflow()
         return _XAttentionFunction.apply(
             q,
             k,
@@ -408,6 +443,18 @@ class XAttentionOp:
     def _seq_batch(self, q):
         """(sequence length, batch size) of a q/k/v tensor in this op's layout."""
         return (q.shape[0], q.shape[1]) if self.sbhd else (q.shape[1], q.shape[0])
+
+    def _count_nonfinite_ds(self, amax_ds: float) -> None:
+        """Count a backward whose dS maximum, read on the host, is not finite, and say so once per layer."""
+        if math.isfinite(amax_ds):
+            return
+        self.ds_nonfinite += 1
+        if self.ds_nonfinite == 1:
+            warnings.warn(
+                f"xAttention fp8 backward of {self.name}: dS is not finite (maximum {amax_ds}), so q/k/v, the "
+                "output or its gradient were not finite; the gradients of this call are not usable",
+                stacklevel=2,
+            )
 
     # ------------------------------------------------------------------ fp8 conversions
     def _quantize_inputs(self, q, k, v):
@@ -581,23 +628,42 @@ class XAttentionOp:
             return (FP8_MAX / self.ds_headroom) / amax_ds.clamp_min(1e-30)
 
         with _stage("bwd.kernel"):
-            if self._scale_ds is None:
-                # first backward of this layer: one pass only to learn amax_ds
+            probed = self._scale_ds is None
+            if probed:
+                # This layer has no scale yet: one pass with scale 1 only to learn amax_ds, and one host
+                # read of it (in a layer's first backward alone, whatever the guard).
                 launch(one)
-                self._scale_ds = fitted()
-            used = self._scale_ds
-            launch(used)
-        with _stage("bwd.ds_scale"):
-            overflow = amax_ds * used > FP8_MAX
-            if self.ds_guard == "sync":
-                if bool(overflow.item()):
-                    self.ds_reruns += 1
-                    used = fitted()
-                    launch(used)
-            else:
-                self._ds_overflow = overflow if self._ds_overflow is None else self._ds_overflow | overflow
-            # a zero gradient reports amax_ds = 0: keep the scale then
-            self._scale_ds = torch.where(amax_ds > 0, fitted(), used)
+                first = amax_ds.item()
+                if first > 0 and math.isfinite(first):
+                    self._scale_ds = fitted()
+                    probed = False
+            used = one if probed else self._scale_ds
+            if not probed:
+                launch(used)
+        if probed:
+            # Nothing to fit a scale to. For a zero dS (56 / 1e-30 would overflow on the next backward)
+            # the pass with scale 1 is exact; a non-finite one comes from non-finite inputs, which no
+            # scale repairs. That pass stands, and the next backward looks again.
+            self._count_nonfinite_ds(first)
+        else:
+            with _stage("bwd.ds_scale"):
+                # NaN and inf are not overflows: a rerun with another scale does not make them finite
+                finite = torch.isfinite(amax_ds)
+                overflow = finite & (amax_ds * used > FP8_MAX)
+                if self.ds_guard == "sync":
+                    seen, did_overflow = torch.stack((amax_ds, overflow.float())).tolist()
+                    self._count_nonfinite_ds(seen)
+                    if did_overflow:
+                        self.ds_reruns += 1
+                        used = fitted()
+                        launch(used)
+                else:
+                    unusable = overflow | ~finite
+                    self._ds_overflow = (
+                        unusable if self._ds_overflow is None else self._ds_overflow | unusable
+                    )
+                # the next backward's scale follows this one's dS; a zero or non-finite dS keeps the scale
+                self._scale_ds = torch.where(finite & (amax_ds > 0), fitted(), used)
         if _DEBUG:
             _debug_check(
                 self,

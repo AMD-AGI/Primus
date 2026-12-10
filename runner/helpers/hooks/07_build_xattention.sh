@@ -5,7 +5,7 @@
 # See LICENSE for license information.
 ###############################################################################
 #
-# System hook: get and build xAttention for use_xattention before the main command.
+# System hook: get and build xAttention for turbo_attention_backend: xattention before the main command.
 #
 # Trigger:
 #   export BUILD_XATTENTION=1
@@ -22,8 +22,10 @@
 #     A checkout it did not clone is never moved: the hook fails if that one is at another revision;
 #   - builds the checkout's Python API for this node's GPU (gfx950 -> cdna4, gfx1250 -> cdna5;
 #     XATTENTION_GPU_ARCH overrides). A checkout it cloned is rebuilt only when the revision, the
-#     architecture or the Python/torch it was built against changes; a checkout it did not clone
-#     goes through an incremental build on every launch, so local edits are picked up;
+#     files in the tree, the architecture or the Python/torch it was built against change; a
+#     checkout it did not clone goes through an incremental build on every launch. Local edits,
+#     committed or not, are picked up either way: the kernels xAttention compiled at run time
+#     (cached by name in build/kernels) are dropped whenever one of those changes;
 #   - links /opt/rocm to $ROCM_PATH when /opt/rocm is missing: xAttention's core runs
 #     /opt/rocm/llvm/bin/clang++ and ld.lld to build a kernel on its first use;
 #   - exports XATTENTION_ROOT to the main command.
@@ -36,7 +38,9 @@
 # that is cloned beforehand and mounted (XATTENTION_ROOT).
 #
 # Everything is serialized with a lock on the checkout directory, so launches sharing one checkout
-# do not work on it at the same time. One checkout serves one architecture at a time.
+# do not work on it at the same time. One checkout serves one architecture at a time, and the lock
+# ends with the hook: a rebuild replaces the library and the run-time kernels of a job that is
+# still running on the checkout, so do not change a checkout that a job is using.
 ###############################################################################
 
 set -euo pipefail
@@ -221,8 +225,13 @@ git_log="${root}/.primus_git.log"
         fail "/opt/rocm/llvm/bin/clang++ and ld.lld are missing: xAttention cannot build its kernels at run time. Link /opt/rocm to the ROCm SDK (ROCM_PATH=${ROCM_PATH:-unset})"
     fi
 
+    # The files of the tree, as one digest: a commit does not say what was edited since, and an
+    # unversioned tree has no commit. Without what the build and Python write there.
+    tree="$(cd "${root}" && find . \( -path ./build -o -path ./.git -o -name '.primus_*' -o -name __pycache__ \) -prune \
+        -o -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha1sum | sha1sum | cut -c1-16)"
+
     # one line: what the finished build was made of
-    built="${arch} ${have:-unversioned} ${soabi} torch-${torch_version}"
+    built="${arch} ${have:-unversioned} tree-${tree} ${soabi} torch-${torch_version}"
     stamp="${build_dir}/.primus_built"
     was="$(cat "${stamp}" 2>/dev/null || true)"
     shown="${arch} ${have:0:12}"
@@ -238,6 +247,7 @@ git_log="${root}/.primus_git.log"
     mkdir -p "${build_dir}" || fail "cannot write to ${build_dir}"
     if [[ -n "${was}" && "${was}" != "${built}" ]]; then
         # kernels compiled at run time are cached by name: another build's are not this one's
+        LOG_INFO_RANK0 "[hook system] the xAttention tree, GPU architecture or Python/torch changed since the last build: dropping its run-time kernels"
         rm -rf "${build_dir}/kernels" "${build_dir}/tmp"
     fi
     log="${build_dir}/.primus_build.log"

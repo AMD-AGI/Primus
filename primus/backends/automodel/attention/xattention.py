@@ -5,8 +5,8 @@
 ###############################################################################
 """xAttention override for diffusers attention.
 
-Experimental, as ``use_xattention`` is in the Megatron backend: the kernels are the
-same (see ``primus_turbo.yaml`` there).
+Experimental, as ``turbo_attention_backend: xattention`` is in the Megatron backend: the
+kernels are the same (see ``primus_turbo.yaml`` there).
 
 WHAT:
   Rebinds the FLASH and AITER backend functions to xAttention's kernels through
@@ -17,7 +17,7 @@ WHAT:
 
 PRECISION:
   ``bf16`` runs the model's q/k/v as they are. ``fp8`` quantizes them per tensor
-  inside the call, like ``xattention_precision: fp8`` in the Megatron backend.
+  inside the call, as the Megatron backend's xAttention does for fp8 attention.
   diffusers' dispatch does not say which layer is calling, so every layer of one
   shape shares one op, and with it the op's memory of the backward's dS range
   (see ``XAttentionOp``). The ``sync`` guard redoes a backward whose scale did not
@@ -99,11 +99,15 @@ def install(configured_backend: Optional[str] = None) -> bool:
     def probe() -> None:
         # Raise before rebinding anything; see install_override's ``probe``.
         from primus.backends.megatron.core.extensions.xattention_attention import (
+            check_fp8_quantizer,
             check_precision,
             load_xattention,
         )
 
         check_precision(precision())
+        if precision() == "fp8":
+            # the ops are built at the first attention call: an older Primus-Turbo would fail there
+            check_fp8_quantizer()
         load_xattention()
 
     return _backend_registry.install_override(

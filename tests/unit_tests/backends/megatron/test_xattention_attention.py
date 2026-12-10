@@ -4,9 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``XAttentionOp`` (``use_xattention``).
+"""``XAttentionOp`` (``turbo_attention_backend: xattention``).
 
-Without an xAttention build: what the op accepts on each GPU architecture, and its sink arithmetic.
+Without an xAttention build: what the op accepts on each GPU architecture, its sink arithmetic, and,
+on stand-in kernels, the inputs it refuses and how the fp8 backward follows and guards its dS scale.
 With one (``XATTENTION_ROOT``) and a GPU: output and gradients against a float32 reference.
 """
 
@@ -115,6 +116,208 @@ def test_page_aligned_empty():
         t = xatt._page_aligned_empty(shape, dtype, "cpu")
         assert t.shape == shape and t.dtype == dtype and t.is_contiguous()
         assert t.data_ptr() % 4096 == 0
+
+
+# ----------------------------------------------------------------------------------------
+# On stand-in kernels: the op's own logic around the calls
+# ----------------------------------------------------------------------------------------
+class FakeKernels:
+    """Stands in for the ``xattention`` module. The outputs are zeros; the fp8 backward reports the
+    dS maximum the test sets in ``amax_ds`` and records the dS scale of every launch."""
+
+    class MHADataLayout:
+        SBHD, BSHD = "sbhd", "bshd"
+
+    def __init__(self):
+        self.amax_ds = 2.0
+        self.ds_scales = []  # of every backward launch, in order
+        self.forwards = 0
+
+    def get_mha_fwd_workspace_size(self, *args):
+        return 0
+
+    def get_mha_bwd_workspace_size(self, *args):
+        return 0
+
+    def mha_fwd(self, q, k, v, out, lse, *args, **kwargs):
+        self.forwards += 1
+        out.zero_()
+        lse.zero_()
+
+    def mha_fwd_quant(self, q, k, v, scales, out, lse, amax_s, amax_o, *args, **kwargs):
+        self.mha_fwd(q, k, v, out, lse)
+
+    def mha_bwd(self, dout, q, k, v, out, lse, dq, dk, dv, *args, **kwargs):
+        for grad in (dq, dk, dv):
+            grad.zero_()
+
+    def mha_bwd_quant(
+        self, dout, q, k, v, out, lse, scales, dq, dk, dv, amax_dq, amax_dk, amax_dv, amax_ds, *a, **kw
+    ):
+        self.ds_scales.append(scales[7].item())  # after the seven scales of _quantize_grad
+        amax_ds.fill_(self.amax_ds)
+        for grad in (dq, dk, dv):
+            grad.zero_()
+
+
+@pytest.fixture
+def kernels(monkeypatch, on_arch):
+    """An ``XAttentionOp`` factory on ``FakeKernels``, with a stand-in for Primus-Turbo's FP8 cast."""
+    on_arch("gfx1250")
+    fake = FakeKernels()
+    monkeypatch.setattr(xatt, "_xa", fake)
+    monkeypatch.setattr(xatt, "check_fp8_quantizer", lambda: None)
+    monkeypatch.setattr(xatt, "_quantize_fp8", lambda x, scale=None: (x, torch.ones(1)))
+    monkeypatch.setattr(xatt, "_async_ops", type(xatt._async_ops)())
+    return fake
+
+
+def _qkv(seq=6, batch=2, heads=4, groups=2, head_dim=16, dtype=torch.bfloat16):
+    q = torch.randn(seq, batch, heads, head_dim, dtype=dtype, requires_grad=True)
+    k = torch.randn(seq, batch, groups, head_dim, dtype=dtype, requires_grad=True)
+    return q, k, torch.randn_like(k).requires_grad_()
+
+
+def _backward(op, fake, amax_ds):
+    """One forward and backward of ``op`` whose dS maximum is ``amax_ds``; the dS scales it launched with."""
+    fake.amax_ds = amax_ds
+    launched = len(fake.ds_scales)
+    op(*_qkv()).sum().backward()
+    return fake.ds_scales[launched:]
+
+
+def test_bf16_call_reaches_the_kernels_and_keeps_the_layout(kernels):
+    q, k, v = _qkv()
+    out = xatt.XAttentionOp(precision="bf16")(q, k, v)
+    assert out.shape == q.shape and out.dtype == q.dtype and kernels.forwards == 1
+    out.sum().backward()
+    assert q.grad.shape == q.shape and k.grad.shape == k.shape and v.grad.shape == v.shape
+
+
+@pytest.mark.parametrize(
+    "change, error",
+    [
+        (lambda q, k, v: (q.float(), k, v), "needs bf16 or fp16"),
+        (lambda q, k, v: (q, k.float(), v), "one dtype on one device.*k torch.float32"),
+        (lambda q, k, v: (q, k, v.half()), "one dtype on one device.*v torch.float16"),
+        (lambda q, k, v: (q, k, v[:-1]), "k and v of one shape"),
+        (lambda q, k, v: (q, k[:, :1], v[:, :1]), "one batch size"),
+        (lambda q, k, v: (q[:, :, :3], k, v), "multiple of the key/value heads, got 3 and 2"),
+        (lambda q, k, v: (q[0], k, v), "4-dimensional"),
+    ],
+    ids=["q_fp32", "k_dtype", "v_dtype", "kv_shape", "batch", "head_ratio", "rank"],
+)
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+def test_mismatched_inputs_are_refused_before_the_kernels(kernels, precision, change, error):
+    op = xatt.XAttentionOp(precision=precision)
+    with pytest.raises(ValueError, match=error):
+        op(*change(*_qkv()))
+    assert kernels.forwards == 0
+
+
+def test_a_longer_key_sequence_is_accepted(kernels):
+    q, k, v = _qkv()
+    k2, v2 = torch.cat((k, k)), torch.cat((v, v))  # sbhd: twice the keys
+    assert xatt.XAttentionOp(precision="bf16")(q, k2, v2).shape == q.shape
+
+
+def test_fp8_backward_follows_the_ds_maximum(kernels):
+    op = xatt.XAttentionOp(precision="fp8", ds_guard="sync", ds_headroom=8.0)
+    # the first backward learns the maximum with scale 1, then runs with 448 / 8 / amax
+    assert _backward(op, kernels, 2.0) == [1.0, 28.0]
+    assert _backward(op, kernels, 4.0) == [28.0]  # 4 * 28 fits in 448
+    assert _backward(op, kernels, 4.0) == [14.0]  # and the scale has followed
+    assert op.ds_reruns == 0
+
+
+def test_sync_guard_reruns_a_backward_whose_ds_did_not_fit(kernels):
+    op = xatt.XAttentionOp(precision="fp8", ds_guard="sync", ds_headroom=8.0)
+    _backward(op, kernels, 2.0)
+    assert _backward(op, kernels, 100.0) == pytest.approx([28.0, 0.56])  # 100 * 28 > 448: again with 56 / 100
+    assert op.ds_reruns == 1
+    assert _backward(op, kernels, 100.0) == pytest.approx([0.56])
+
+
+@pytest.mark.parametrize("guard", ["sync", "async"])
+def test_a_zero_first_backward_leaves_no_scale_behind(kernels, guard):
+    op = xatt.XAttentionOp(precision="fp8", ds_guard=guard)
+    assert _backward(op, kernels, 0.0) == [1.0]  # exact for a zero dS; nothing to fit a scale to
+    assert _backward(op, kernels, 0.0) == [1.0]
+    assert _backward(op, kernels, 2.0) == [1.0, 28.0]  # the first usable maximum sets it
+    assert _backward(op, kernels, 2.0) == [28.0]
+    assert op.ds_reruns == 0
+    xatt.raise_on_ds_overflow()
+
+
+def test_a_zero_later_backward_keeps_the_scale(kernels):
+    op = xatt.XAttentionOp(precision="fp8", ds_guard="sync")
+    _backward(op, kernels, 2.0)
+    assert _backward(op, kernels, 0.0) == [28.0]
+    assert _backward(op, kernels, 2.0) == [28.0]
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+def test_sync_guard_does_not_fit_a_scale_to_a_non_finite_ds(kernels, bad):
+    op = xatt.XAttentionOp(precision="fp8", ds_guard="sync", name="layer 3")
+    _backward(op, kernels, 2.0)
+    with pytest.warns(UserWarning, match="layer 3: dS is not finite"):
+        assert _backward(op, kernels, bad) == [28.0]  # no rerun: no scale makes it finite
+    assert (op.ds_nonfinite, op.ds_reruns) == (1, 0)
+    assert _backward(op, kernels, 2.0) == [28.0]  # and the scale is still the last usable one
+
+
+def test_a_non_finite_first_backward_leaves_no_scale_behind(kernels):
+    op = xatt.XAttentionOp(precision="fp8", ds_guard="sync")
+    with pytest.warns(UserWarning, match="dS is not finite"):
+        assert _backward(op, kernels, float("nan")) == [1.0]
+    assert _backward(op, kernels, 2.0) == [1.0, 28.0]
+
+
+def test_async_guard_raises_at_the_next_forward_on_any_layer(kernels):
+    # a pipeline stage that does not hold the model's first layer
+    ops = [xatt.XAttentionOp(precision="fp8", ds_guard="async", name=f"layer {n}") for n in (17, 18)]
+    for op in ops:
+        _backward(op, kernels, 2.0)
+    assert _backward(ops[0], kernels, 2.0) == [28.0]
+    assert _backward(ops[1], kernels, 100.0) == [28.0]  # no read, so no rerun
+    assert ops[1].ds_reruns == 0
+
+    with pytest.raises(RuntimeError, match=r"dS exceeded the FP8 range or was not finite in \['layer 18'\]"):
+        ops[0](*_qkv())  # the next pass begins on the stage's first layer
+    assert all(op._ds_overflow is None for op in ops)  # reported once
+    for op in ops:
+        op(*_qkv())
+
+
+def test_async_guard_reads_once_per_pass(kernels, monkeypatch):
+    ops = [xatt.XAttentionOp(precision="fp8", ds_guard="async", name=f"layer {n}") for n in (1, 2)]
+    for op in ops:
+        _backward(op, kernels, 2.0)
+    reads = []
+    check = xatt.raise_on_ds_overflow
+    monkeypatch.setattr(xatt, "raise_on_ds_overflow", lambda: reads.append(1) or check())
+    for _ in range(3):  # three microbatches
+        outs = [op(*_qkv()) for op in ops]
+        for out in outs:
+            out.sum().backward()
+    assert len(reads) == 3
+
+
+def test_async_guard_reports_a_non_finite_ds(kernels):
+    op = xatt.XAttentionOp(precision="fp8", ds_guard="async", name="layer 5")
+    _backward(op, kernels, 2.0)
+    _backward(op, kernels, float("nan"))
+    with pytest.raises(RuntimeError, match="not finite in \\['layer 5'\\]"):
+        xatt.raise_on_ds_overflow()
+    xatt.raise_on_ds_overflow()  # cleared
+    assert _backward(op, kernels, 2.0) == [28.0]
+
+
+def test_async_ops_are_dropped_with_their_model(kernels):
+    op = xatt.XAttentionOp(precision="fp8", ds_guard="async")
+    assert len(xatt._async_ops) == 1
+    del op
+    assert len(xatt._async_ops) == 0
 
 
 # ----------------------------------------------------------------------------------------
