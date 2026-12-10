@@ -15,6 +15,7 @@ PRIMUS_ROOT = Path(__file__).resolve().parents[6]
 if str(PRIMUS_ROOT) not in sys.path:
     sys.path.insert(0, str(PRIMUS_ROOT))
 
+from primus.backends.diffusion.diffusers import uses_diffusers_impl
 from primus.backends.diffusion.diffusion_adapter import DiffusionAdapter
 from primus.core.config.primus_config import get_module_config, load_primus_config
 from primus.core.utils.yaml_utils import nested_namespace_to_dict
@@ -216,6 +217,20 @@ def _validate_benchmark_model(
         _validate_local_or_hf_id(encoder_cfg.get("clip"), "HunyuanVideo CLIP encoder")
 
 
+def _validate_diffusers_impl(selected_module: str, module_cfg: Any) -> None:
+    """Refuse ``model.impl: diffusers`` while the diffusers trainer is a placeholder.
+
+    The run is refused before ``convert_config``, before any diffusers-specific install or download and before
+    ``env.PREPARED`` is printed; nothing from ``diffusers/requirements.txt`` is installed. (The unchanged
+    ``00_install_requirements.sh`` hook runs earlier and installs the native ``requirements-diffusion.txt``.)
+    The native model-name and weight-path checks do not apply to this path.
+    """
+    _fail(
+        f"module {selected_module}: model.impl: diffusers is not available yet (the trainer has not landed yet); "
+        "remove model.impl or set model.impl: native"
+    )
+
+
 def validate_diffusion_config(config_path: Path, module_name: str | None = None) -> None:
     cfg = load_primus_config(config_path)
     selected_module = _select_module_name(cfg, module_name)
@@ -223,6 +238,14 @@ def validate_diffusion_config(config_path: Path, module_name: str | None = None)
 
     if getattr(module_cfg, "framework", None) != "diffusion":
         _log(f"module {selected_module} framework is not diffusion; skipping")
+        return
+
+    try:
+        diffusers_impl = uses_diffusers_impl(module_cfg.params)
+    except ValueError as exc:
+        _fail(str(exc))
+    if diffusers_impl:
+        _validate_diffusers_impl(selected_module, module_cfg)
         return
 
     backend_args = DiffusionAdapter().convert_config(module_cfg.params)
