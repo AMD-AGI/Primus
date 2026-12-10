@@ -524,6 +524,26 @@ def test_tensor_parallelism_is_refused_in_mlperf_mode(
         assert cb.disclosure is not None
 
 
+@pytest.mark.parametrize("pp,refused", [(1, False), (2, True)])
+def test_pipeline_parallelism_is_refused_in_mlperf_mode(
+    train_ds, val_ds, fresh_options, monkeypatch, pp, refused
+):
+    from primus.backends.diffusion.diffusers.distributed import state
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        ParallelDims,
+        ParallelMesh,
+    )
+
+    loop, cb, *_ = build(train_ds, val_ds)
+    monkeypatch.setattr(state, "_current", ParallelMesh(ParallelDims(dp_shard=1, pp=pp), mesh=None))
+    if refused:
+        with pytest.raises(ValueError, match=r"does not support pipeline parallelism .*pp_size 2"):
+            cb.on_train_begin(loop)
+    else:
+        cb.on_train_begin(loop)
+        assert cb.disclosure is not None
+
+
 def test_a_non_bfloat16_compute_dtype_is_refused(train_ds, val_ds, fresh_options):
     loop, cb, *_ = build(train_ds, val_ds)
     loop.engine.config.autocast_dtype = torch.float32
