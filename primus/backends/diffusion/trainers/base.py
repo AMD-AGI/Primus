@@ -1377,7 +1377,10 @@ _FLUX_H2D_STREAMS: dict = {}
 
 
 def _flux_h2d_prefetch(loader, device):
-    """Yield loader's batches with the next batch's pinned tensors already on device."""
+    """Yield loader's batches with the next batch's pinned tensors already on device.
+
+    Copies run on one persistent per-device stream, ordered after the compute stream by wait_stream.
+    """
     device = torch.device(device)
     if os.getenv("FLUX_BATCH_PREFETCH", "0") != "1" or device.type != "cuda" or not torch.cuda.is_available():
         yield from loader
@@ -1392,12 +1395,11 @@ def _flux_h2d_prefetch(loader, device):
     def stage(batch):
         if not isinstance(batch, dict):
             return batch, None
-        # The wait matters when this stream shares a pool slot with another stream (for example the FSDP
-        # reduce-scatter stream): the allocator then hands out blocks that the compute stream freed on the host
-        # but may still be using on the device, so order the copy after the work queued so far.
-        # Residual limit: torch.cuda.Stream() is round-robin over 32 pool streams per priority, so a stream
-        # created 32 or more requests after this one can still share its slot. The wait protects only memory
-        # used by the compute stream, not memory used by such a third stream.
+        # The caching allocator reuses a freed block only on the stream it was allocated on. If this stream
+        # shares a pool slot with another component's stream (e.g. the FSDP reduce-scatter stream; same
+        # physical stream), the copies can get blocks that the host freed while the compute stream may still
+        # use them, so order the copies after the compute stream. Residual limit, not fixed here: the wait
+        # covers only the compute stream; a block of the shared pool still in use on any other stream is not.
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
             staged = {
