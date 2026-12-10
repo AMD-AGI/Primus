@@ -608,7 +608,7 @@ models:
 | `moe_router_force_load_balancing_type` | `even` | *Primus:* Control the force load balancing type for the MoE router. Choices: even, uniform. |
 | `moe_router_triton_gemm` | `false` | *Primus:* run an FP32 router's gating GEMM and its backward on Triton kernels, as accurate as Megatron's FP32 GEMMs (BF16 input and weight, no bias, 16-256 experts, hidden a multiple of 256; other calls keep Megatron's path). Not together with `moe_router_bwd_bf16`. |
 | `moe_router_fwd_flydsl` | *(removed)* | Removed with its gfx1250 FlyDSL kernel; an FP32 router's logits GEMM is Megatron's again unless `moe_router_triton_gemm` is set. Primus no longer reads this key. |
-| `moe_replica_planner` | `null` | *Primus:* dynamic expert replication: copy hot experts into replica slots on lightly loaded EP ranks (`ultraep` or `moonep`; `null` is off). Turbo DeepEP and BF16 Turbo grouped GEMM only. See [MoE expert replication](../04-technical-guides/moe-expert-replication.md). |
+| `moe_replica_planner` | `null` | *Primus:* dynamic expert replication: copy hot experts into replica slots on lightly loaded EP ranks (`ultraep` or `moonep`; `null` is off). Turbo DeepEP or Megatron's alltoall dispatcher, BF16 Turbo grouped GEMM only. See [MoE expert replication](../04-technical-guides/moe-expert-replication.md). |
 | `moe_replica_placement` | `per_step` | *Primus:* plan replicas once per optimizer step (`per_step`) or every micro-batch (`per_microbatch`). |
 | `moe_replica_slots` | `4` | *Primus:* replica slots per rank and expert linear; `moonep` needs at least `num_experts / expert_model_parallel_size`. |
 | `moe_replica_min_rows` | `1024` | *Primus:* `ultraep`: rows a new replica must take. |
