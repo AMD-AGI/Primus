@@ -232,9 +232,7 @@ def test_grouped_mm_is_still_refused(fresh_options):
 @pytest.mark.parametrize(
     "kw,match",
     [
-        (dict(cp=2), "context parallelism"),
-        (dict(tp=2), "tensor parallelism"),
-        (dict(pp=2), "pipeline parallelism"),
+        # cp=2 is no longer refused for token_choice (test_ep_cp.py); it stays refused for expert_choice (test_ep_unit.py)
         (dict(dp_replicate=2), "HSDP"),
         (dict(sharding="ddp"), "sharding: ddp"),
         (dict(sharding="zero1"), "sharding: zero1"),
@@ -249,7 +247,7 @@ def test_the_ep_refusal_list_is_unchanged_for_token_choice(fresh_options, kw, ma
         primus_diffusion_parallel={"sharding": "zero3"},
         primus_diffusion_moe={"router": "token_choice", "expert_backend": "loop"},
     )
-    base = dict(ep=2, sharding="zero3", dp_replicate=1, cp=1, tp=1, pp=1, lora=False, quantized=False)
+    base = dict(ep=2, sharding="zero3", dp_replicate=1, cp=1, lora=False, quantized=False)
     ep.validate_ep(**base)
     with pytest.raises(ValueError, match=match):
         ep.validate_ep(**{**base, **kw})

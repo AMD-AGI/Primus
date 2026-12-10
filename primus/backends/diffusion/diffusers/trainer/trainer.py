@@ -445,6 +445,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             or options.string("primus_diffusion_attention.backend", "sdpa") == "fp8",
             objective=getattr(self, "objective_name", "flow_matching"),
             optimizer_impl=str(args.sections.get("optimizer", {}).get("impl") or "").strip().lower(),
+            world_size=self._world_size(),
         )
 
     @staticmethod
