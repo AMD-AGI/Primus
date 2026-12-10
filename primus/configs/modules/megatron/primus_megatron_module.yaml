@@ -129,7 +129,7 @@ ddp_head_bucket_ramp: 1.4
 # warmup_train_steps > 0, qk_clip and reuse_grad_buf_for_mxfp8_param_ag.
 ddp_param_gather_after_optimizer: 0
 # With ddp_param_gather_after_optimizer: step the params of the first N bucket groups
-# first, dispatch their all-gathers, then step the rest. Helps when the first forward's
+# of each model chunk (dense and expert groups counted separately) first, dispatch their all-gathers, then step the rest. Helps when the first forward's
 # param all-gathers are exposed right after the optimizer step. Needs
 # ddp_param_gather_after_optimizer -1 or >= N and the precision-aware optimizer (it writes
 # the model params itself) with Transformer Engine FusedAdam as the inner optimizer (the
