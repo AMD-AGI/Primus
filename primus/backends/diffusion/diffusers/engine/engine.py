@@ -473,7 +473,7 @@ class DiffusersEngine:
         return torch.distributed.group.WORLD if torch.distributed.is_initialized() else None
 
     def is_mp_src_rank_with_outputs(self) -> bool:
-        """True on one rank per model-parallel group: the ranks of a CP group hold the same outputs."""
+        """True on one rank per model-parallel group: the ranks of a CP x TP group hold the same outputs."""
         pm = self._pmesh()
         return pm is None or pm.rank % pm.dims.cp == 0
 
