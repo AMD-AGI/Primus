@@ -161,7 +161,7 @@ def test_expert_backend_seam_and_unknown_backend():
         tc.TokenChoiceExperts(8, 16, 12, backend="bogus")
     calls = []
 
-    def spy(x, counts, w_up, w_down):
+    def spy(x, counts, w_up, w_down, lens=None):
         calls.append(list(counts))
         return tc.experts_loop(x, counts, w_up, w_down)
 
@@ -373,6 +373,96 @@ def test_the_loop_fires_on_optimizer_step_after_the_update_and_not_for_a_dropped
     ext.add_step_guard(StopAt())
     build_loop(10, ext=ext).run(resume=False)
     assert spy.log == [(1, True), (2, True)]  # after the weights moved; none for the stopped step 3
+
+
+def _flag_trainer(moe, ok):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        engine=SimpleNamespace(module=torch.nn.Sequential(moe), last_step_ok=ok), grad_accum=1
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "brief"])
+def test_the_sync_free_device_flag_gates_the_bias_update_without_a_host_read(mode, fresh_options):
+    """A sync-free step whose update was dropped (``last_step_ok`` False) leaves the bias alone; an applied one moves it."""
+    _load(primus_diffusion_moe={"router": "token_choice", "bias_update_factor": 0.1, "metrics": mode})
+    for ok, moves in ((torch.tensor(False), False), (torch.tensor(True), True), (None, True)):
+        moe = _moe(bias_update_factor=0.1)
+        trainer = _flag_trainer(moe, ok)
+        cb = tc.TokenChoiceCallback()
+        cb.on_train_begin(trainer)
+        cb.on_step_begin(trainer, 1)
+        moe.gate(torch.randn(30, 16))
+        before = moe.gate.e_score_correction_bias.clone()
+        cb.on_optimizer_step(trainer, 1)
+        assert (not torch.equal(moe.gate.e_score_correction_bias, before)) == moves
+
+
+def test_mutant_a_callback_that_ignores_the_device_flag_moves_the_bias_on_a_dropped_step(
+    monkeypatch, fresh_options
+):
+    monkeypatch.setattr(
+        tc.TokenChoiceGate,
+        "apply_bias_update",
+        lambda self, load, ok=None: self.e_score_correction_bias.add_(
+            torch.sign(load.float().mean() - load.float()) * self.cfg.bias_update_factor
+        ),
+    )
+    _load(primus_diffusion_moe={"router": "token_choice", "bias_update_factor": 0.1, "metrics": "brief"})
+    moe = _moe(bias_update_factor=0.1)
+    trainer = _flag_trainer(moe, torch.tensor(False))
+    cb = tc.TokenChoiceCallback()
+    cb.on_train_begin(trainer)
+    cb.on_step_begin(trainer, 1)
+    moe.gate(torch.randn(30, 16))
+    before = moe.gate.e_score_correction_bias.clone()
+    cb.on_optimizer_step(trainer, 1)
+    assert not torch.equal(moe.gate.e_score_correction_bias, before)  # the bug the flag fixes
+
+
+def _hook_probe(sync_free):
+    from primus.backends.diffusion.diffusers.protocols import (
+        BaseStepCallback,
+        ExtensionPoints,
+    )
+
+    class Spy(BaseStepCallback):
+        def __init__(self):
+            self.fired, self.bias = [], torch.zeros(4)
+
+        def on_optimizer_step(self, trainer, step):
+            self.fired.append(step)
+            ok = trainer.engine.last_step_ok  # device flag in the sync-free loop, None in the sync loop
+            self.bias += 1.0 if ok is None else ok.float()
+
+    ext = ExtensionPoints()
+    spy = Spy()
+    ext.add_step_callback(spy)
+    return ext, spy
+
+
+def test_the_sync_loop_does_not_fire_the_hook_for_a_skipped_step():
+    from tests.unit_tests.backends.diffusion.diffusers.sync_free.test_loop_sync_free import (
+        loop,
+    )
+
+    ext, spy = _hook_probe(False)
+    lp = loop(6, False, ext=ext, poison=(2,))  # a non-finite gradient at step 3
+    lp.run(resume=False)
+    assert lp.engine.skipped_steps == 1 and spy.fired == [1, 2, 4, 5, 6]
+
+
+def test_the_sync_free_loop_exposes_the_flag_at_the_hook_and_the_gated_update_skips_the_bad_step():
+    from tests.unit_tests.backends.diffusion.diffusers.sync_free.test_loop_sync_free import (
+        loop,
+    )
+
+    ext, spy = _hook_probe(True)
+    lp = loop(6, True, ext=ext, poison=(2,), lag=True)
+    lp.run(resume=False)
+    assert spy.fired == [1, 2, 3, 4, 5, 6]  # the host cannot know: the hook fires every step
+    assert float(spy.bias[0]) == 5.0  # and the device flag removed the dropped step from the update
 
 
 # ---------------------------------------------------------------- multi-process (gloo)

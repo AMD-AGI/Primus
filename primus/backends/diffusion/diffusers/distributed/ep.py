@@ -50,7 +50,8 @@ meta device and replaced by real ``[E/ep, ...]`` tensors (``local_experts`` cont
 holds the full expert set; the dense parameters are built normally (and still in full on every rank before FSDP2 shards them).
 The expert init draws each global expert from its own generator seeded by ``(seed, layer, weight, global expert index)``
 (``init_experts_by_global_index``), so a rank's slice equals the same rows of the full-model init (EP1 uses the same function)
-and the dense parameters see the same RNG stream with or without the experts. A diffusers safetensors checkpoint is read with
+and the dense parameters see the same RNG stream with or without the experts. **The expert init values for a given seed come from these per-expert generators, not from the global RNG stream, so a stored
+expert-init baseline made with another construction is not comparable.** A diffusers safetensors checkpoint is read with
 ``safe_open(...).get_slice(key)[lo:hi]`` for the expert tensors (only the local rows leave the disk); keys and the exported full
 tensors are unchanged (the parameters are DTensors with the global shape; export gathers them as before). A pretrained path
 that is not a local safetensors directory (hub id, ``.bin``) falls back to the full build and ``apply_ep`` slices it as before.
@@ -62,8 +63,12 @@ change of the local batch shape raises on the rank that sees it, **before** its 
 collective: ``primus_diffusion_resilience.collective_timeout_s`` is the backstop (an RCCL size mismatch would otherwise hang or
 corrupt memory). Setup refuses what it can see (``drop_last: false``, a multi-shape index).
 
-**Perf comparison.** EP1 runs the diffusers per-expert loop (a ``.tolist()`` host sync per MoE layer); EP>1 runs ``bmm``.
-Step-time differences between an EP1 and an EP>1 run are therefore not pure all-to-all cost.
+**Perf comparison.** By default EP1 runs the diffusers per-expert loop (a ``.tolist()`` host sync per MoE layer); EP>1 runs ``bmm``.
+Step-time differences between an EP1 and an EP>1 run are therefore not pure all-to-all cost. **EP1 bmm (opt-in):**
+``primus_diffusion_moe.expert_backend: bmm`` set explicitly at ``ep_size`` 1 swaps the experts to ``PrimusBmmExperts`` (one ``torch.bmm`` over
+all experts, no host sync, no kernel in Primus; CPU equivalence with the diffusers loop is tested, GPU speed is not measured). It is not the default
+because it changes the EP1 arithmetic order of the Nucleus-Image default path without GPU evidence; with it on both runs an EP1 vs EPn
+comparison is like for like.
 
 Under ``ep_size > 1`` the objective must be ``flow_matching`` (an allowlist: a future RL or sampling objective is refused until
 it is validated; ``dpo`` needs several forwards before one backward).
@@ -78,7 +83,7 @@ parallelism (expert-choice only), HSDP (``dp_replicate > 1``), ``ddp`` / ``zero1
 explicit compile, in-loop validation sampling (sampling runs the whole model on one rank, and the experts need every EP
 rank), ``keep_*`` selective AC, ``optimizer.impl: fused`` (DTensor parameters),
 an explicit folded clip, ``drop_last: false`` and a data index with several latent shapes (the equal-split contract: every EP
-rank runs the same local batch shape; a first-call check agrees on it as the belt), ``expert_backend`` other than ``bmm``.
+rank runs the same local batch shape; a first-call check agrees on it as the belt), ``expert_backend`` other than ``bmm`` with expert-choice routing.
 Var-len packing changes the token count per step and breaks the equal split, so it must not be combined with EP.
 ``validate_router`` (any ``ep_size``): ``bf16_all_gather`` with the fp32 router.
 At build time: ``num_experts`` not divisible by ``ep_size``, ``use_grouped_mm: true`` in the model config, a model without
@@ -95,7 +100,13 @@ expert-choice x CP stays refused. ``ep_size`` must divide ``world`` (= dp x cp).
 token-choice mode of ``ep_token_choice.py`` (router, aux loss, aux-loss-free bias, variable-split all-to-all, per-expert loop). It needs
 a model that declares ``Capabilities(ep_routers=("token_choice",))`` (the registry refuses it for an expert-choice-only model, at any
 ``ep_size``). All refusals above apply to it unchanged. ``aux_loss_coeff`` / ``bias_update_factor`` / ``expert_backend: loop`` are
-refused with ``router: expert_choice``. Its one host sync (the per-layer counts) is confined to that mode.
+refused with ``router: expert_choice``; ``expert_backend`` defaults to ``loop`` with it and ``bmm`` is refused. Its one host sync (the
+per-layer counts) is confined to that mode. At ``ep_size`` 1 ``validate_token_choice`` refuses what is not validated (non-flow_matching
+objectives, compile, selective AC, tp x cp) and the perf policy pins sync-free / compile / the folded clip off (``Facts.token_choice``).
+**Notes:** the local safetensors fast path bypasses diffusers' key conversions and ``_keep_in_fp32_modules`` (strict
+key / shape check), and ``local_experts`` patches ``SwiGLUExperts.__init__`` class-wide (not thread-safe); the AC recompute of a token-choice
+block re-issues its count all-to-all and ``.tolist()`` (correct, symmetric; replaying the split lists is a possible optimisation, needs a
+GPU collective count).
 
 **Grouped GEMM experts.** ``primus_diffusion_moe.expert_backend: grouped_mm`` (token-choice only, any ``ep_size`` including 1) runs the
 expert GEMMs through Primus-Turbo's public ``grouped_gemm`` (``ep_token_choice.experts_grouped_mm``). ``validate_expert_backend`` refuses it at
@@ -126,15 +137,18 @@ SECTION = "primus_diffusion_moe"
 options.declare(
     SECTION,
     "router_dtype",  # "float32" (default: router logits in fp32) | "model" (the stock behaviour: compute dtype)
-    "expert_backend",  # "bmm" (default; expert-choice) | "loop" | "grouped_mm" (Turbo grouped_gemm) (both token-choice)
+    "expert_backend",  # "bmm" (default for expert-choice) | "loop" (default for token-choice) | "grouped_mm" (Turbo grouped_gemm; token-choice)
     "router",  # "expert_choice" (default: Nucleus-Image) | "token_choice" (ep_token_choice.py, opt-in)
     "aux_loss_coeff",  # token_choice: load-balancing loss coefficient (0 = off)
     "bias_update_factor",  # token_choice: aux-loss-free selection-bias step (0 = off)
+    "metrics",  # token_choice: load-balance metrics "off" (default) | "brief" | "detailed" (ep_token_choice.py)
+    "metrics_interval",  # token_choice: report the load-balance metrics every N steps (default 1)
 )
 
 ROUTER_DTYPES = ("float32", "model")
 EXPERT_BACKENDS = ("bmm", "loop", "grouped_mm")
 ROUTERS = ("expert_choice", "token_choice")
+MOE_METRICS = ("off", "brief", "detailed")
 
 
 def ep_degree(parallelism: Mapping[str, Any]) -> int:
@@ -157,6 +171,8 @@ class EpConfig:
     router: str = "expert_choice"
     aux_loss_coeff: float = 0.0
     bias_update_factor: float = 0.0
+    metrics: str = "off"
+    metrics_interval: int = 1
 
     @classmethod
     def from_options(cls) -> "EpConfig":
@@ -169,6 +185,14 @@ class EpConfig:
         kind = options.string(f"{SECTION}.router", "expert_choice").lower()
         if kind not in ROUTERS:
             raise ValueError(f"{SECTION}.router must be one of {ROUTERS}, got {kind!r}")
+        if kind == "token_choice":
+            if not options.explicit(f"{SECTION}.expert_backend"):
+                backend = "loop"  # the token-choice default: bmm is the expert-choice backend (equal counts per expert)
+            elif backend == "bmm":
+                raise ValueError(
+                    f"{SECTION}.expert_backend: bmm is the expert-choice backend; with {SECTION}.router: token_choice use "
+                    "loop (default) or grouped_mm"
+                )
         aux = float(options.number(f"{SECTION}.aux_loss_coeff", 0.0) or 0.0)
         bias = float(options.number(f"{SECTION}.bias_update_factor", 0.0) or 0.0)
         if aux < 0 or bias < 0:
@@ -178,7 +202,18 @@ class EpConfig:
                 f"{SECTION}.aux_loss_coeff / bias_update_factor / expert_backend: {backend} need {SECTION}.router: "
                 "token_choice (expert-choice routing has no auxiliary loss, no selection bias and runs bmm)"
             )
-        return cls(router, backend, kind, aux, bias)
+        metrics = options.string(f"{SECTION}.metrics", "off").lower()
+        if metrics not in MOE_METRICS:
+            raise ValueError(f"{SECTION}.metrics must be one of {MOE_METRICS}, got {metrics!r}")
+        interval = options.integer(f"{SECTION}.metrics_interval", 1)
+        if interval < 1:
+            raise ValueError(f"{SECTION}.metrics_interval must be >= 1, got {interval}")
+        if kind == "expert_choice" and metrics != "off":
+            raise ValueError(
+                f"{SECTION}.metrics: {metrics} needs {SECTION}.router: token_choice (the load-balance metrics are those of "
+                "the token-choice router; expert-choice loads are constant by construction)"
+            )
+        return cls(router, backend, kind, aux, bias, metrics, interval)
 
 
 # --------------------------------------------------------------------------------------------- refusals
@@ -199,6 +234,8 @@ def validate_ep(
     ``Capabilities.ep``.) ``world_size`` (when known and > 1; a one-process setup is checked when the mesh is built) checks that ``ep`` divides the folded rank count ``dp x cp``; ``ParallelDims``
     checks it again when the mesh is built."""
     if ep <= 1:
+        if EpConfig.from_options().router == "token_choice":
+            validate_token_choice(objective)
         return
     where = f"parallelism.ep_size: {ep}"
     router = EpConfig.from_options().router  # a bad primus_diffusion_moe value fails here
@@ -275,6 +312,35 @@ def validate_ep(
         raise ValueError(
             f"{where} is refused with primus_diffusion_data.drop_last: false: a short last batch breaks the equal-split "
             "all-to-all (every expert-parallel rank must run the same local batch shape)"
+        )
+
+
+def validate_token_choice(objective: str = "flow_matching") -> None:
+    """The refusals of ``primus_diffusion_moe.router: token_choice`` that do not depend on ``ep_size`` (``validate_ep`` covers the rest at
+    ``ep_size > 1``; it calls nothing here). Token-choice at ``ep_size`` 1 has the same data-dependent dispatch (a ``.tolist()`` per layer
+    for the ``loop`` backend), the router replay under activation checkpointing and the ``_current_graph_task_id`` recompute detection,
+    none of which is validated with compile, a multi-forward objective or selective AC (the sync-free loop is refused by the perf
+    policy: ``perf.policy.Facts.token_choice``)."""
+    where = f"{SECTION}.router: token_choice"
+    if objective != "flow_matching":
+        raise ValueError(
+            f"{where} is refused with the {objective!r} objective: only flow_matching (one forward per backward) is validated"
+        )
+    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    if CompileConfig.from_options().enable:
+        raise ValueError(
+            f"{where} is refused with {COMPILE}.enable: true: the dispatch (.tolist(), the recompute detection) is not "
+            "validated under compile"
+        )
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    keep_attention, keep_ffn_up = selective_ac.keep_options()
+    if keep_attention or keep_ffn_up:
+        raise ValueError(
+            f"{where} is refused with keep_self_attention_outputs / keep_ffn_up_outputs: the router's saved top-k and the "
+            "selective-AC policy are not combined (plain activation checkpointing is allowed)"
         )
 
 
@@ -404,6 +470,36 @@ class PrimusEpExperts(nn.Module):
             )
         self._shape_agreed = True
         self._agreed_rows = rows
+
+
+class PrimusBmmExperts(nn.Module):
+    """``SwiGLUExperts`` at ``ep_size`` 1 with one batched matmul over all experts (a class swap in place: same parameters, names and
+    keys): expert-choice routing hands every expert the same number of rows, so ``bmm`` replaces the diffusers per-expert loop and its
+    ``.tolist()`` host sync per MoE layer. Same arithmetic as ``PrimusEpExperts`` without the all-to-all; plain ``torch.bmm``, no
+    kernel in Primus. Opt-in (``primus_diffusion_moe.expert_backend: bmm`` set explicitly with expert-choice routing, ``ep_size`` 1).
+    """
+
+    def forward(self, x: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
+        experts = self.num_experts
+        if x.shape[0] % experts:
+            raise ValueError(
+                f"expert_backend: bmm needs expert-major input with equal tokens per expert, got {x.shape[0]} rows for "
+                f"{experts} experts"
+            )
+        up, down = self.gate_up_proj, self.down_proj
+        up = up.to_local() if hasattr(up, "to_local") else up
+        down = down.to_local() if hasattr(down, "to_local") else down
+        batch = x.reshape(experts, x.shape[0] // experts, x.shape[-1])
+        gate, upv = torch.bmm(batch, up).chunk(2, dim=-1)
+        out = torch.bmm(F.silu(gate) * upv, down)
+        return out.reshape(x.shape[0], x.shape[-1]).type_as(x)
+
+
+def apply_bmm_experts(model: Any) -> Any:
+    """Swap the experts of every ``ep_plan()`` layer to ``PrimusBmmExperts`` (``ep_size`` 1)."""
+    for layer in moe_layers(model, 1):
+        layer.experts.__class__ = PrimusBmmExperts
+    return model
 
 
 class Fp32Linear(nn.Linear):
@@ -608,6 +704,66 @@ class Fp32RouterBuildHook:
 
     def apply(self, model: Any, config: Any) -> Any:
         return apply_fp32_router(model)
+
+
+class BmmExpertsBuildHook:
+    """``expert_backend: bmm`` set explicitly with expert-choice routing at ``ep_size`` 1: the batched-matmul experts instead of the diffusers
+    per-expert loop (the EP>1 arithmetic without the all-to-all). Not applied by default: the default EP1 path stays the diffusers loop.
+    Order 272: before the experts could be distributed (it does not apply at ``ep_size > 1``, where ``EpBuildHook`` swaps the class).
+    """
+
+    name = "expert_choice_bmm_ep1"
+    order = EP_HOOK_ORDER - 3
+
+    def applies(self, model: Any, config: Any) -> bool:
+        pmesh = get_parallel_mesh()
+        if pmesh is not None and pmesh.ep_mesh is not None:
+            return False
+        cfg = EpConfig.from_options()
+        return (
+            cfg.router == "expert_choice"
+            and options.explicit(f"{SECTION}.expert_backend")
+            and cfg.expert_backend == "bmm"
+            and callable(getattr(model, "ep_plan", None))
+            and not hasattr(model, "get_base_model")
+            and bool(model.ep_plan())
+        )
+
+    def apply(self, model: Any, config: Any) -> Any:
+        return apply_bmm_experts(model)
+
+
+class TokenChoiceBackendHook:
+    """Applies ``primus_diffusion_moe.expert_backend`` (``loop`` | ``grouped_mm``) to the ``TokenChoiceExperts`` of a model at any
+    ``ep_size`` and ``aux_loss_coeff`` / ``bias_update_factor`` (when set) to their gates (the blocks are built by the model, which does not
+    read the YAML). Order 273: before the experts are distributed."""
+
+    name = "token_choice_expert_backend"
+    order = EP_HOOK_ORDER - 2
+
+    def applies(self, model: Any, config: Any) -> bool:
+        return EpConfig.from_options().router == "token_choice"
+
+    def apply(self, model: Any, config: Any) -> Any:
+        from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+            set_expert_backend,
+            set_gate_options,
+            token_choice_moes,
+        )
+
+        layers = token_choice_moes(model)
+        if not layers:
+            raise ValueError(
+                f"{SECTION}.router: token_choice, but {type(model).__name__} has no TokenChoiceMoE block"
+            )
+        cfg = EpConfig.from_options()
+        set_expert_backend(model, cfg.expert_backend)
+        # the YAML values win over the block's own when the user set them
+        return set_gate_options(
+            model,
+            cfg.aux_loss_coeff if options.explicit(f"{SECTION}.aux_loss_coeff") else None,
+            cfg.bias_update_factor if options.explicit(f"{SECTION}.bias_update_factor") else None,
+        )
 
 
 class EpBuildHook:

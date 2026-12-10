@@ -251,6 +251,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             pp=pp_degree(args.sections["parallelism"]),
             ep=ep_degree(args.sections["parallelism"]),
             moe_router=bool(registry.capabilities_of(registration.primus_cls).ep),
+            token_choice=EpConfig.from_options().router == "token_choice",
             quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
             # every model subclasses PrimusDiffusionModel, whose fsdp_wrap_units raises: it is implemented if overridden
             has_wrap_units=registration.primus_cls.fsdp_wrap_units
