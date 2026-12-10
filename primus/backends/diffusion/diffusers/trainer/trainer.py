@@ -636,6 +636,11 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         device = self.device_type  # chosen with the mesh in setup()
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
+        # the device, for a model whose load takes one (see _load_kwargs)
+        load_kwargs = _load_kwargs(self.registration.primus_cls, device)
+        if self.pmesh.ep_mesh is not None and self.registration.primus_cls.capabilities.ep:
+            ep_axis = self.pmesh.ep_mesh["ep"]  # this rank builds only its experts
+            load_kwargs["ep_slice"] = (ep_axis.get_local_rank(), ep_axis.size())
         # ``load`` may draw the random init from the global generators. A process starts with generators seeded at random,
         # per process and per rank: seed first, with the same seed on every rank, so the init is the same on every rank and
         # in every process
@@ -643,7 +648,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         model = self.registration.primus_cls.load(
             args.model["config"],
             torch_dtype=torch.float32,  # fp32 masters
-            **_load_kwargs(self.registration.primus_cls, device),
+            **load_kwargs,
         )
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
