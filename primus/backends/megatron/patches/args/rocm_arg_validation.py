@@ -183,7 +183,16 @@ def validate_turbo_fp8_permute(args) -> None:
 def validate_turbo_attention_backend(args) -> None:
     """``turbo_attention_backend: xattention`` is served by PrimusTurboAttention itself: without the Turbo
     attention the run would train with another attention and say nothing. It is one backend for the whole
-    run, with the precision ``enable_turbo_attention_float8`` selects, so it has no per-precision form."""
+    run, with the precision ``enable_turbo_attention_float8`` selects, so it has no per-precision form.
+
+    ``use_xattention`` and ``xattention_precision`` selected xAttention while this backend was in review.
+    They are no longer read, and a run that still passes them would train on another attention."""
+    for removed in ("use_xattention", "xattention_precision"):
+        if getattr(args, removed, None) is not None:
+            raise ValueError(
+                f"{removed} has been removed; set turbo_attention_backend=xattention, with "
+                "enable_turbo_attention_float8=true for fp8 and false for bf16."
+            )
     backend = str(getattr(args, "turbo_attention_backend", None) or "default").strip().lower()
     if "xattention" not in backend:
         return

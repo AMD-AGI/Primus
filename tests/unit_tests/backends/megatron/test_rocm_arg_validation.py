@@ -203,6 +203,10 @@ def test_xattention_backend_needs_turbo_attention():
         validate_turbo_attention_backend(
             SimpleNamespace(turbo_attention_backend="xattention", enable_primus_turbo=True)
         )
+    # the keys this backend had in review select nothing now, so they are refused rather than ignored
+    for removed in (dict(use_xattention=True), dict(use_xattention=False), dict(xattention_precision="fp8")):
+        with pytest.raises(ValueError, match="has been removed; set turbo_attention_backend=xattention"):
+            validate_turbo_attention_backend(SimpleNamespace(**removed, **turbo))
     # one backend for the run: its precision is enable_turbo_attention_float8's
     with pytest.raises(ValueError, match="cannot be combined with other backends"):
         validate_turbo_attention_backend(
