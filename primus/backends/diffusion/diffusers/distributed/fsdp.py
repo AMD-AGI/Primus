@@ -139,12 +139,29 @@ def apply_activation_checkpointing(model: Any) -> Any:
         : len(all_units) - skip
     ]  # the last ``skip`` units stay unwrapped (no recompute, more memory)
     unit_ids = {id(u) for u in units}
+    from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+        has_token_choice_gate,
+        require_backward_detection,
+        routed_checkpoint,
+    )
+
+    routed = {
+        id(u) for u in units if has_token_choice_gate(u)
+    }  # a token-choice router saves its top-k in its checkpoint frame
+    if routed:
+        require_backward_detection()  # the recompute test must exist in this torch: an error here, not a silent fallback
+    if routed and extra:
+        raise ValueError(
+            "a token-choice MoE under activation checkpointing is refused with keep_self_attention_outputs / "
+            "keep_ffn_up_outputs: the router's saved top-k and the selective-AC policy are not combined"
+        )
     parents = [m for m in model.modules() if any(id(c) in unit_ids for c in m.children())]
     for parent in parents:
         for name, child in list(parent.named_children()):
             if id(child) in unit_ids:
+                kwargs = {"checkpoint_fn": routed_checkpoint} if id(child) in routed else extra
                 parent.register_module(
-                    name, checkpoint_wrapper(child, checkpoint_impl=CheckpointImpl.NO_REENTRANT, **extra)
+                    name, checkpoint_wrapper(child, checkpoint_impl=CheckpointImpl.NO_REENTRANT, **kwargs)
                 )
     if extra:
         extra["context_fn"].blocks = len(units)

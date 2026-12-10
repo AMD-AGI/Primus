@@ -617,8 +617,11 @@ class TrainerLoop:
                     metrics["grad_norm"] = float("nan")
                 else:
                     grad_norm = self.engine.optimizer_step()
-                    # token-choice gate bias update: after the optimizer step
-                    self.ext.fire_if_present("on_optimizer_step", self, self.step + 1)
+                    # token-choice gate bias update: after an optimizer step that moved the parameters. The sync loop knows a step
+                    # the engine skipped (non-finite gradient) and does not fire; the sync-free loop cannot know without a host
+                    # read, the hook reads the engine's device ``last_step_ok`` flag and gates its update with it.
+                    if not getattr(self.engine, "_skipped", False):
+                        self.ext.fire_if_present("on_optimizer_step", self, self.step + 1)
                     if sf:
                         ok = self.engine.last_step_ok
                     else:

@@ -243,6 +243,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             pp=pp_degree(args.sections["parallelism"]),
             ep=ep_degree(args.sections["parallelism"]),
             moe_router=bool(registry.capabilities_of(registration.primus_cls).ep),
+            token_choice=EpConfig.from_options().router == "token_choice",
             quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
             has_wrap_units=hasattr(registration.primus_cls, "fsdp_wrap_units"),
             spike_skip=(lambda c: c.spike_factor > 0 and c.spike_action == "skip")(

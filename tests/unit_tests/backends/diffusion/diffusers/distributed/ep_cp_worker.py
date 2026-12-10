@@ -82,9 +82,29 @@ CASES = {
     "mut_fsdp_expert_factor_world": dict(world=4, cp=2, ep=4, fsdp=True, mutant="fsdp_factor_world"),
     "mut_fsdp_expert_factor_ep_shard": dict(world=4, cp=4, ep=2, fsdp=True, mutant="fsdp_factor_ep_shard"),
     "mut_fsdp_sum_mode_on_size1_group": dict(world=4, cp=2, ep=4, fsdp=True, mutant="fsdp_sum_size1"),
+    # activation checkpointing (the recompute re-issues the CP aux all-reduces and the EP all-to-alls) and two more CP mutants
+    "dp2_cp2_ep4_aux_bias_ac": dict(
+        world=4, cp=2, ep=4, aux=0.3, bias=0.05, M=2, steps=3, shared=True, ac=True
+    ),
+    "dp1_cp4_ep4_aux_ac": dict(world=4, cp=4, ep=4, aux=0.3, ac=True),
+    "mut_sum_over_group_backward_sums": dict(world=4, cp=4, ep=4, aux=0.3, mutant="sum_backward"),
+    "mut_aux_tokens_not_times_cp": dict(world=4, cp=4, ep=4, aux=0.3, mutant="aux_no_cp_tokens"),
+    "mut_ac_recompute_routes_again": dict(
+        world=4, cp=2, ep=4, aux=0.3, bias=0.05, steps=2, ac=True, mutant="ac_no_replay"
+    ),
 }
 _DEFAULT = dict(
-    topk=2, sigmoid=False, norm=False, shared=False, aux=0.0, bias=0.0, M=1, steps=1, fsdp=False, mutant=None
+    topk=2,
+    sigmoid=False,
+    norm=False,
+    shared=False,
+    aux=0.0,
+    bias=0.0,
+    M=1,
+    steps=1,
+    fsdp=False,
+    mutant=None,
+    ac=False,
 )
 
 
@@ -163,6 +183,9 @@ class Net(nn.Module):
             for _ in range(LAYERS)
         )
         self.out = nn.Linear(H, H)
+        self.ac = (
+            False  #: checkpoint every MoE block (set for the EP run only, the reference does not checkpoint)
+        )
         with torch.no_grad():
             for moe in self.layers:
                 moe.gate.weight.normal_(0, 0.5)
@@ -173,7 +196,7 @@ class Net(nn.Module):
         h = self.inp(x)
         for attn, moe in zip(self.attn, self.layers):
             h = h + attn(h)
-            y, _ = moe(h)
+            y = tc.routed_checkpoint(lambda t, moe=moe: moe(t)[0], h) if self.ac else moe(h)[0]
             h = h + y
         return self.out(h)
 
@@ -349,6 +372,61 @@ def _apply_mutant_globals(spec):
             return orig(model, ep_mesh, None)
 
         tc.apply_token_choice_ep = no_cp
+    elif mutant == "sum_backward":
+
+        def forward(ctx, x, group):
+            ctx.group = group
+            out = x.clone()
+            dist.all_reduce(out, op=dist.ReduceOp.SUM, group=group)
+            return out
+
+        def backward(ctx, grad):
+            grad = grad.clone()
+            dist.all_reduce(
+                grad, op=dist.ReduceOp.SUM, group=ctx.group
+            )  # wrong: counts each shard's gradient cp times
+            return grad, None
+
+        tc._SumOverGroup.forward = staticmethod(forward)
+        tc._SumOverGroup.backward = staticmethod(backward)
+    elif mutant == "aux_no_cp_tokens":
+
+        def aux_loss(self, scores, load):
+            n_tokens = max(scores.shape[0], 1)  # wrong: the local shard's token count, not T * cp
+            load = load.float()
+            score_sum = scores.float().sum(dim=0)
+            if self.cp_group is not None and dist.is_initialized():
+                load = load.clone()
+                dist.all_reduce(load, op=dist.ReduceOp.SUM, group=self.cp_group)
+                score_sum = tc._SumOverGroup.apply(score_sum, self.cp_group)
+            f = load * self.cfg.num_experts / (self.cfg.top_k * n_tokens)
+            return (f * (score_sum / n_tokens)).sum()
+
+        tc.TokenChoiceGate.aux_loss = aux_loss
+    elif mutant == "ac_no_replay":
+        import torch.utils.checkpoint as _ckpt
+
+        # a checkpoint without the saved routing: the recompute routes again, and a bias change between the forward and the backward
+        # (the update of an earlier micro-batch of the step is not applied before the step ends, so emulate a non-deterministic
+        # recompute by perturbing the scores) changes the per-expert counts
+        def plain(fn, *a, **k):
+            def run(*aa, **kk):
+                out = fn(*aa, **kk)
+                if tc.in_backward():
+                    out = out * 1.0
+                return out
+
+            return _ckpt.checkpoint(run, *a, use_reentrant=False, **k)
+
+        tc.routed_checkpoint = plain
+        orig_topk = torch.topk
+
+        def flaky_topk(x, k, *a, **kw):
+            if tc.in_backward():
+                x = x.flip(-1)  # the recompute disagrees with the forward
+            return orig_topk(x, k, *a, **kw)
+
+        torch.topk = flaky_topk
 
 
 def run(rank, world, port, case, result_dir):
@@ -408,6 +486,7 @@ def _case(rank, world, case):
     )
     net = Net(spec, 0)
     tc.apply_token_choice_ep(net, pm.ep_mesh, pm.cp_group)
+    net.ac = spec["ac"]
     for attn in net.attn:
         attn.cp_group = None if spec["mutant"] == "no_attn_gather" else pm.cp_group
     if spec["fsdp"]:
