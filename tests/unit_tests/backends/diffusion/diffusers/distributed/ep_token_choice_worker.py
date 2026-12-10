@@ -45,6 +45,9 @@ CASES = {
     ),  # every token to experts 0 and 1: ranks 1-3 get nothing
     "ep2_zero_experts": dict(world=2, ep=2, force=(6, 7), bias=0.01, steps=2),  # experts 0..5 get nothing
     "ep4_top1_uneven": dict(world=4, ep=4, topk=1),
+    "ep2_grouped": dict(world=2, ep=2, backend="grouped_mm"),
+    "ep4_grouped_aux_shared": dict(world=4, ep=4, backend="grouped_mm", aux=0.3, M=2, shared=True),
+    "ep4_grouped_all_one": dict(world=4, ep=4, backend="grouped_mm", force=(0, 1), bias=0.01, steps=2),
     "ep2_fsdp_shard2": dict(world=4, ep=2, fsdp=True, aux=0.2, M=2, shared=True, norm=True),
     "ep2_ckpt_resume": dict(world=2, ep=2, bias=0.05, aux=0.1, M=2, steps=4, resume=2),
     # mutants: each must make the run fail
@@ -65,6 +68,7 @@ _DEFAULT = dict(
     steps=1,
     force=None,
     route_scale=1.0,
+    backend="loop",
 )
 
 
@@ -77,6 +81,23 @@ def _spec(case):
 
 
 # ------------------------------------------------------------------------------------------------ model and reference
+
+
+def fake_turbo_grouped_gemm():
+    """Stand-in for ``tc.turbo_grouped_gemm`` on CPU: the documented contract of Turbo ``grouped_gemm(a, b [G, K, N], group_lens, group_offs)``,
+    slicing by ``group_offs`` only (so wrong offsets give wrong rows) and checking the arguments Turbo requires.
+    """
+
+    def run(a, b, group_lens, group_offs):
+        assert group_lens.dtype == torch.int64 and group_offs.dtype == torch.int64
+        assert group_offs.numel() == group_lens.numel() + 1 and b.shape[0] == group_lens.numel()
+        assert int(group_offs[0]) == 0 and int(group_offs[-1]) == a.shape[0] == int(group_lens.sum())
+        assert bool((group_offs[1:] - group_offs[:-1] == group_lens).all())
+        offs = group_offs.tolist()
+        outs = [a[offs[g] : offs[g + 1]] @ b[g] for g in range(b.shape[0])]
+        return torch.cat(outs, dim=0)
+
+    return run
 
 
 class Net(nn.Module):
@@ -101,6 +122,7 @@ class Net(nn.Module):
                 shared_expert=(
                     nn.Sequential(nn.Linear(H, H), nn.SiLU(), nn.Linear(H, H)) if spec["shared"] else None
                 ),
+                backend=spec["backend"],
             )
             for _ in range(LAYERS)
         )
@@ -340,6 +362,8 @@ class _PM:
 
 
 def run(rank, world, port, case, result_dir):
+    if CASES[case].get("backend") == "grouped_mm":
+        tc.turbo_grouped_gemm = fake_turbo_grouped_gemm  # the spawned process has no Turbo
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=world)
     if CASES[case].get("mutant"):

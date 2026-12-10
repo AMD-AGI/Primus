@@ -26,6 +26,9 @@ from primus.backends.diffusion.diffusers.distributed.ep import (
     validate_ep as ep_validate,
 )
 from primus.backends.diffusion.diffusers.distributed.ep import (
+    validate_expert_backend as ep_validate_expert_backend,
+)
+from primus.backends.diffusion.diffusers.distributed.ep import (
     validate_router as ep_validate_router,
 )
 from primus.backends.diffusion.diffusers.distributed.pp import pp_degree
@@ -431,6 +434,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         parallelism = args.sections["parallelism"]
         precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
         model = getattr(args, "model", None)
+        ep_validate_expert_backend()
         if model:  # the fp32 router applies to every model with an ep_plan(), at any ep_size
             ep_validate_router(
                 bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).ep)

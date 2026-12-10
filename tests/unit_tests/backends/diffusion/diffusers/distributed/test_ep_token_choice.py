@@ -156,9 +156,9 @@ def test_the_bias_is_not_updated_by_forward_or_backward():
 
 
 def test_expert_backend_seam_and_unknown_backend():
-    assert "loop" in tc.EXPERT_COMPUTE
+    assert "loop" in tc.EXPERT_COMPUTE and "grouped_mm" in tc.EXPERT_COMPUTE
     with pytest.raises(ValueError, match="expert compute backend"):
-        tc.TokenChoiceExperts(8, 16, 12, backend="grouped_mm")
+        tc.TokenChoiceExperts(8, 16, 12, backend="bogus")
     calls = []
 
     def spy(x, counts, w_up, w_down):
@@ -223,8 +223,8 @@ def test_token_choice_only_options_are_refused_with_expert_choice(fresh_options,
         ep.EpConfig.from_options()
 
 
-def test_grouped_mm_is_still_refused(fresh_options):
-    _load(primus_diffusion_moe={"router": "token_choice", "expert_backend": "grouped_mm"})
+def test_an_unknown_expert_backend_is_refused(fresh_options):
+    _load(primus_diffusion_moe={"router": "token_choice", "expert_backend": "bogus"})
     with pytest.raises(ValueError, match="expert_backend must be one of"):
         ep.EpConfig.from_options()
 
