@@ -40,7 +40,8 @@ if [[ -n "${DATA_PATH:-}" && "${DATA_PATH}" != /* ]]; then
     DATA_PATH="${PWD}/${DATA_PATH}"
 fi
 DATA_PATH="${DATA_PATH:-./data/}"
-PATCH_ARGS="/tmp/primus_patch_args.txt"
+# One file per launch: launches on one host run side by side.
+PATCH_ARGS="${TMPDIR:-/tmp}/primus_patch_args.$$.txt"
 BACKEND_PATH=""
 BACKEND_OVERRIDE=""
 EXTRA_ARGS=()
