@@ -95,7 +95,8 @@ def _run_cp(world, backend, tmp_path, cp=None):
 @pytest.mark.gpu
 @pytest.mark.multi_gpu(4)
 def test_dp_times_cp_mesh(tmp_path):
-    """DP=2 x CP=2 on 4 GPUs: the hook must build a (dp, ring, ulysses) mesh, not require world == cp."""
+    """DP=2 x CP=2 on 4 GPUs: the worker builds the main mesh ``(dp_replicate, dp_shard, ring, ulysses)`` and sets it first
+    (the CP groups are axes of that mesh; the hook refuses a world larger than the CP group without it)."""
     require_gpus(4)
     r = _run_cp(4, "sdpa", tmp_path, cp=2)
     assert r["out_max_abs"] / max(r["out_ref_absmean"], 1e-6) < 0.05, r

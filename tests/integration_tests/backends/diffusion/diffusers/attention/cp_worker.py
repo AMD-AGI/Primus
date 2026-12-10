@@ -56,7 +56,21 @@ def main():
         return y.detach().float(), loss.item(), xi.grad.float(), m.blocks[0].attn1.to_q.weight.grad.float()
 
     ref = run(model)  # every rank computes the 1-device reference redundantly, before CP is enabled
+    pm = None
     if cp_degree > 1:
+        if world > cp_degree:
+            # DP x CP: the CP groups are axes of the trainer's main mesh, which must exist before the hook (the hook
+            # refuses a world larger than the CP group without it)
+            from primus.backends.diffusion.diffusers.distributed.mesh import (
+                build_mesh,
+                resolve_dims,
+            )
+            from primus.backends.diffusion.diffusers.distributed.state import (
+                set_parallel_mesh,
+            )
+
+            pm = build_mesh(resolve_dims(world, cp=cp_degree), "cuda")
+            set_parallel_mesh(pm)
         cp.enable_context_parallel(model, ulysses_degree=cp_degree)
     y, loss, gx, gw = run(model)
     loss_cp = float(cp.cp_mean(torch.tensor(loss, device=dev)))
@@ -64,11 +78,7 @@ def main():
     # gradients each rank holds are partial sums over its shard: DP-style all-reduce(sum) recovers the full
     # gradient (the trainer does this when it wraps CP).
     # (the sum is over the CP group only; DP replicas hold identical data here, so use the CP subgroup)
-    cp_group = None
-    if world > cp_degree:
-        cp_group = dist.new_subgroups_by_enumeration(
-            [list(range(i, i + cp_degree)) for i in range(0, world, cp_degree)]
-        )[0]
+    cp_group = pm.cp_group if pm is not None else None
     gw_sum, gx_sum = gw.clone(), gx.clone()
     dist.all_reduce(gw_sum, group=cp_group)
     dist.all_reduce(gx_sum, group=cp_group)
@@ -88,6 +98,12 @@ def main():
     }
     if rank == 0:
         json.dump(res, open(out_path, "w"))
+    if pm is not None:
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            set_parallel_mesh,
+        )
+
+        set_parallel_mesh(None)
     dist.destroy_process_group()
 
 
