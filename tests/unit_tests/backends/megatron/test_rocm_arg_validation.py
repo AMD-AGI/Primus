@@ -363,6 +363,8 @@ def test_moe_replica_off_is_noop():
         {"pipeline_model_parallel_size": 2, "patch_primus_pipeline": True, "pp_algorithm": "zero-bubble"},
         # the end of the step and the slot restores sit on the split path of the EP communication overlap
         {"overlap_moe_expert_parallel_comm": True},
+        # Megatron's alltoall dispatcher, built for the physical experts (megatron.moe.replica_alltoall)
+        {"use_turbo_deepep": False, "moe_token_dispatcher_type": "alltoall"},
     ],
 )
 def test_moe_replica_accepts_supported(overrides):
@@ -379,7 +381,40 @@ def test_moe_replica_accepts_supported(overrides):
         ({"moe_replica_block": 0}, "moe_replica_block must be >= 1"),
         ({"moe_replica_placement": "per_microbatch", "moe_replica_replan_above": 0.5}, "0 or >= 1"),
         ({"moe_replica_replan_above": 1.08}, "requires moe_replica_placement=per_microbatch"),
-        ({"use_turbo_deepep": False}, "requires use_turbo_deepep=True"),
+        ({"use_turbo_deepep": False}, "requires use_turbo_deepep=True or moe_token_dispatcher_type=alltoall"),
+        (
+            {"use_turbo_deepep": False, "moe_token_dispatcher_type": "allgather"},
+            "requires use_turbo_deepep=True or moe_token_dispatcher_type=alltoall",
+        ),
+        (
+            {
+                "use_turbo_deepep": False,
+                "moe_token_dispatcher_type": "alltoall",
+                "overlap_moe_expert_parallel_comm": True,
+            },
+            "alltoall does not support overlap_moe_expert_parallel_comm",
+        ),
+        (
+            {
+                "use_turbo_deepep": False,
+                "moe_token_dispatcher_type": "alltoall",
+                "moe_router_padding_for_quantization": True,
+            },
+            "alltoall does not support moe_router_padding_for_quantization",
+        ),
+        (
+            {
+                "use_turbo_deepep": False,
+                "moe_token_dispatcher_type": "alltoall",
+                "moe_shared_expert_overlap": True,
+            },
+            "alltoall does not support moe_shared_expert_overlap",
+        ),
+        # the alltoall checks follow the dispatcher type, like the megatron.moe.replica_alltoall patch
+        (
+            {"moe_token_dispatcher_type": "alltoall", "overlap_moe_expert_parallel_comm": True},
+            "alltoall does not support overlap_moe_expert_parallel_comm",
+        ),
         ({"expert_model_parallel_size": 1}, "expert_model_parallel_size > 1"),
         ({"moe_replica_planner": "moonep"}, "moe_replica_slots >= num_experts"),
         ({"turbo_grouped_gemm_backend": "ck"}, "turbo_grouped_gemm_backend=ck"),

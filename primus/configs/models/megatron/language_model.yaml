@@ -155,8 +155,9 @@ moe_use_upcycling: false
 moe_permute_fusion: false
 delay_wgrad_compute: false
 # Dynamic expert replication: copy hot experts into replica slots on lightly loaded EP ranks for the
-# current routing; the copies' weight gradients go back to the owners. Turbo DeepEP and the BF16 Turbo
-# grouped GEMM only, with a Primus-Turbo whose grouped_gemm takes weight segments. null: off.
+# current routing; the copies' weight gradients go back to the owners. Turbo DeepEP or the alltoall
+# dispatcher, and the BF16 Turbo grouped GEMM only, with a Primus-Turbo whose grouped_gemm takes weight
+# segments. null: off.
 moe_replica_planner: null # str: ultraep, moonep
 # per_step: plan at the first micro-batch of a step and keep the slots for the step;
 # per_microbatch: plan every micro-batch.

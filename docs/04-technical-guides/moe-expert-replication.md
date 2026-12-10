@@ -8,11 +8,11 @@ Design discussion and the alternatives considered: [AMD-AGI/Primus#1502](https:/
 
 ## Prerequisites
 
-- MoE layers on Primus-Turbo: the DeepEP token dispatcher (`use_turbo_deepep: true`) and the Turbo grouped GEMM (`use_turbo_grouped_gemm: true`, `moe_grouped_gemm: true`), `turbo_grouped_gemm_backend` `default` or `triton`; on MI455X (gfx1250) also `flydsl` (`bf16:flydsl`), which needs a Primus-Turbo whose FlyDSL grouped GEMM takes weight segments and at most 64 local experts plus slots per GPU (its wgrad's group cap: a pinned backend does not fall back to Triton).
+- MoE layers on Primus-Turbo: the DeepEP token dispatcher (`use_turbo_deepep: true`) or Megatron's alltoall dispatcher (`moe_token_dispatcher_type: alltoall` with `use_turbo_deepep: false`), and the Turbo grouped GEMM (`use_turbo_grouped_gemm: true`, `moe_grouped_gemm: true`), `turbo_grouped_gemm_backend` `default` or `triton`; on MI455X (gfx1250) also `flydsl` (`bf16:flydsl`), which needs a Primus-Turbo whose FlyDSL grouped GEMM takes weight segments and at most 64 local experts plus slots per GPU (its wgrad's group cap: a pinned backend does not fall back to Triton).
 - A Primus-Turbo whose `grouped_gemm` takes the weights as a list of segments ([AMD-AGI/Primus-Turbo#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675)). With an older Primus-Turbo, enabling replication raises an error at startup; rebuild Primus-Turbo from a commit that has it (the Primus CI image is built from the commit pinned as `PRIMUS_TURBO_COMMIT` in `.github/workflows/ci.yaml`).
-- BF16 experts, tensor and expert tensor parallel size 1, no token dropping. Pipeline parallelism, also interleaved (virtual stages), and the EP communication overlap (`overlap_moe_expert_parallel_comm`, with Megatron's schedules) work with both placements ([Pipeline parallelism](#pipeline-parallelism)).
+- BF16 experts, tensor and expert tensor parallel size 1, no token dropping. Pipeline parallelism, also interleaved (virtual stages), and, with the Turbo DeepEP dispatcher, the EP communication overlap (`overlap_moe_expert_parallel_comm`, with Megatron's schedules) work with both placements ([Pipeline parallelism](#pipeline-parallelism)).
 
-Combinations that are rejected at startup (`rocm_arg_validation.py`), each with the reason in the error message: MegaMoE (`use_turbo_mega_moe`), FP8 / FP4 experts and the fused grouped MLP (`turbo_fused_grouped_gemm`), `moe_expert_capacity_factor`, `moe_router_force_load_balancing_type: even`, `delay_wgrad_compute`, Megatron FSDP and torch FSDP2, CUDA graphs, the deprecated MoE layer (`use_deprecated_20241209_moe_layer`), `moe_router_grad_merge`, `mlp_chunks_for_training` above 1 (several MoE calls per micro-batch), `num_microbatches_with_partial_activation_checkpoints`, Primus's zero-bubble runtime (`patch_zero_bubble`), the `patch_primus_pipeline` schedules together with `overlap_moe_expert_parallel_comm`, `tensor_parallel_num_weight_shards` above 1, `num_distributed_optimizer_instances` above 1, and `overlap_param_gather` without the distributed optimizer. Models whose MoE layer subclasses Megatron's `MoELayer` (their own experts or forward) raise an error when the layer is built unless the subclass sets `supports_moe_replica = True` (its tokens still go through the dispatcher's `dispatch_preprocess` and its experts are the Primus-Turbo grouped linears; Muse Spark's `MuseSparkMoELayer` does), and so does a MoE layer without the Primus-Turbo DeepEP dispatcher (for example when the Primus-Turbo patches did not apply), instead of running without replicas. Activation recompute (also with `overlap_grad_reduce`) and `turbo_sync_free_moe_stage` 2 and 3 (tested with the overlap off) work with it (planning still reads the routed counts on the host once per plan).
+Combinations that are rejected at startup (`rocm_arg_validation.py`), each with the reason in the error message: MegaMoE (`use_turbo_mega_moe`), FP8 / FP4 experts and the fused grouped MLP (`turbo_fused_grouped_gemm`), `moe_expert_capacity_factor`, `moe_router_force_load_balancing_type: even`, `delay_wgrad_compute`, Megatron FSDP and torch FSDP2, CUDA graphs, the deprecated MoE layer (`use_deprecated_20241209_moe_layer`), `moe_router_grad_merge`, `mlp_chunks_for_training` above 1 (several MoE calls per micro-batch), `num_microbatches_with_partial_activation_checkpoints`, Primus's zero-bubble runtime (`patch_zero_bubble`), the `patch_primus_pipeline` schedules together with `overlap_moe_expert_parallel_comm`, `tensor_parallel_num_weight_shards` above 1, `num_distributed_optimizer_instances` above 1, and `overlap_param_gather` without the distributed optimizer; with the alltoall dispatcher also `overlap_moe_expert_parallel_comm`, `moe_shared_expert_overlap` and `moe_router_padding_for_quantization`. Models whose MoE layer subclasses Megatron's `MoELayer` (their own experts or forward) raise an error when the layer is built unless the subclass sets `supports_moe_replica = True` (its tokens still go through the dispatcher's `dispatch_preprocess` and its experts are the Primus-Turbo grouped linears; Muse Spark's `MuseSparkMoELayer` does), and so does a MoE layer whose dispatcher does not replicate (for example when the Primus-Turbo patches did not apply), instead of running without replicas. Activation recompute (also with `overlap_grad_reduce`) and `turbo_sync_free_moe_stage` 2 and 3 (tested with the overlap off) work with it (planning still reads the routed counts on the host once per plan).
 
 ## Design
 
@@ -20,7 +20,7 @@ Combinations that are rejected at startup (`rocm_arg_validation.py`), each with 
 router: top-k over E logical experts (aux loss, expert bias and their counts stay logical)
   |
   v
-ReplicaScheduler (one per MoE layer, in the DeepEP token dispatcher)
+ReplicaScheduler (one per MoE layer, held by the token dispatcher's ReplicaRouter)
   |-- planner     per-rank counts [R, E] -> slot table [R, B] + rows each replica takes
   |-- transport   push slot weights to the replicas, return slot gradients to the owners (NCCL point to point)
   '-- storage     B slots per rank and expert linear: weights, and a main_grad in the owners' dtype
@@ -29,18 +29,18 @@ ReplicaScheduler (one per MoE layer, in the DeepEP token dispatcher)
 remap: logical expert e -> physical expert p; each rank owns L = E / R experts followed by B slots
   |
   v
-DeepEP dispatch over R * (L + B) physical experts (destination rank p // (L + B); kernels unchanged)
+dispatch over R * (L + B) physical experts (Turbo DeepEP or Megatron alltoall; destination rank p // (L + B), unchanged)
   |
   v
 expert GEMMs: one segmented grouped_gemm over [own experts (L), slots (B)]
   |
   v
-DeepEP combine (unchanged)
+combine (unchanged)
 ```
 
 ### Physical experts and the remap
 
-Each rank owns `L = E / R` experts and holds `B` slots, so DeepEP is built for `R * (L + B)` physical experts and finds a token's destination rank as `p // (L + B)`, without kernel changes. After the router picks its top-k logical experts, the scheduler rewrites each `(token, expert)` route to the owner's copy or to one replica, following the plan. Probabilities stay attached to their routes, so the combine is unchanged. When a plan builds no replica, every route stays on its owner.
+Each rank owns `L = E / R` experts and holds `B` slots, so the dispatcher is built for `R * (L + B)` physical experts and finds a token's destination rank as `p // (L + B)`, without changes to its communication. Turbo DeepEP takes each token's physical top-k as it is; Megatron's alltoall dispatcher (`PrimusReplicaAlltoAllTokenDispatcher`, installed by the `megatron.moe.replica_alltoall` patch) takes them as a routing map over the physical experts, with `L + B` local experts per rank. After the router picks its top-k logical experts, the scheduler rewrites each `(token, expert)` route to the owner's copy or to one replica, following the plan. Probabilities stay attached to their routes, so the combine is unchanged. When a plan builds no replica, every route stays on its owner.
 
 The split of an expert's routes among its owner and replicas is deterministic: routes are numbered in a global order (source rank, then token) and cut at the planned row counts. Every rank computes the same split from the same counts, with no extra communication (as MoonEP and UltraEP do).
 

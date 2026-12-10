@@ -4,8 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""A Megatron MoE layer with replicas on 2 GPUs (EP 2), through the real Primus-Turbo DeepEP dispatcher and grouped
-linears, against the same layer without replicas.
+"""A Megatron MoE layer with replicas on 2 GPUs (EP 2), through the real Primus-Turbo DeepEP dispatcher or Megatron's
+alltoall one (``PrimusReplicaAlltoAllTokenDispatcher``, with and without the fused permute) and the Primus-Turbo
+grouped linears, against the same layer without replicas.
 
 Two micro-batches of one step with per-micro-batch planning: the hot experts move from rank 0 to rank 1 between
 them, so slots are reassigned and emptied mid-step. Outputs, input gradients and the experts' weight gradients right
@@ -97,7 +98,15 @@ CASES = {
 }
 
 
-def _moe_layer(planner, ep=WORLD, **args):
+# name -> (moe_token_dispatcher_type, moe_permute_fusion)
+DISPATCHERS = {
+    "deepep": ("flex", False),
+    "alltoall": ("alltoall", False),
+    "alltoall_fused": ("alltoall", True),
+}
+
+
+def _moe_layer(planner, ep=WORLD, dispatcher="deepep", **args):
     from megatron.core.models.gpt import gpt_layer_specs
     from megatron.core.transformer import TransformerConfig
     from megatron.core.transformer.moe import moe_layer
@@ -110,9 +119,20 @@ def _moe_layer(planner, ep=WORLD, **args):
     from primus.backends.megatron.core.extensions.primus_turbo import (
         PrimusTurboDeepEPTokenDispatcher,
     )
+    from primus.backends.megatron.core.transformer.moe.replica.alltoall import (
+        PrimusReplicaAlltoAllTokenDispatcher,
+    )
+    from primus.backends.megatron.patches.moe_patches.moe_alltoall_dtoh_patches import (
+        patch_moe_alltoall_dtoh,
+    )
 
     set_args(SimpleNamespace(**{**GLOBAL_ARGS, **args}, moe_replica_planner=planner))
+    # what the Primus-Turbo DeepEP and megatron.moe.replica_alltoall patches do
     moe_layer.MoEFlexTokenDispatcher = PrimusTurboDeepEPTokenDispatcher
+    moe_layer.MoEAlltoAllTokenDispatcher = PrimusReplicaAlltoAllTokenDispatcher
+    # as in training with the Turbo grouped GEMM: tokens_per_expert stays on the GPU
+    patch_moe_alltoall_dtoh(None)
+    dispatcher_type, permute_fusion = DISPATCHERS[dispatcher]
     cfg = SimpleNamespace(
         **{
             **vars(spec_provider._build_default_primus_args()),
@@ -144,8 +164,9 @@ def _moe_layer(planner, ep=WORLD, **args):
         moe_router_topk=TOPK,
         moe_router_dtype="fp32",
         moe_grouped_gemm=True,
-        moe_token_dispatcher_type="flex",
-        moe_enable_deepep=True,
+        moe_token_dispatcher_type=dispatcher_type,
+        moe_enable_deepep=dispatcher_type == "flex",
+        moe_permute_fusion=permute_fusion,
         moe_aux_loss_coeff=0.0,
         expert_model_parallel_size=ep,
         add_bias_linear=False,
@@ -167,7 +188,7 @@ def _skew_router(*layers):
             w[0], w[1], w[6], w[7] = 0.05, 0.04, -0.05, -0.04
 
 
-def _worker(rank: int, init_file: str, case: str):
+def _worker(rank: int, init_file: str, case: str, dispatcher: str):
     import primus_turbo.pytorch as primus_turbo_torch
     from megatron.core import parallel_state as ps
     from torch.utils.checkpoint import checkpoint
@@ -180,8 +201,8 @@ def _worker(rank: int, init_file: str, case: str):
     try:
         ps.initialize_model_parallel(expert_model_parallel_size=WORLD)
         torch.manual_seed(0)
-        ref = _moe_layer(None)
-        rep = _moe_layer("ultraep", **replica_args)
+        ref = _moe_layer(None, dispatcher=dispatcher)
+        rep = _moe_layer("ultraep", dispatcher=dispatcher, **replica_args)
         rep.load_state_dict(ref.state_dict())
         sch.attach(rep)  # what the megatron.moe.replica_attach patch does once the layer is built
         sch._num_microbatches = lambda: len(signs)
@@ -283,9 +304,15 @@ def test_replica_segments_need_bf16(monkeypatch):
         pt.PrimusTurboGroupedLinear._with_replica_segments(linear, object(), torch.zeros(6), None)
 
 
+@pytest.mark.parametrize("dispatcher", ["deepep", "alltoall"])
 @pytest.mark.parametrize("case", list(CASES))
-def test_moe_layer_with_replicas_matches_without(tmp_path, case):
-    mp.spawn(_worker, args=(str(tmp_path / "pg_init"), case), nprocs=WORLD, join=True)
+def test_moe_layer_with_replicas_matches_without(tmp_path, case, dispatcher):
+    mp.spawn(_worker, args=(str(tmp_path / "pg_init"), case, dispatcher), nprocs=WORLD, join=True)
+
+
+@pytest.mark.parametrize("case", ["replicas", "pipelined_recompute"])
+def test_alltoall_fused_permute_with_replicas_matches_without(tmp_path, case):
+    mp.spawn(_worker, args=(str(tmp_path / "pg_init"), case, "alltoall_fused"), nprocs=WORLD, join=True)
 
 
 class _Node:
@@ -420,7 +447,7 @@ def test_ep_overlap_split_path_with_replicas_matches_without(tmp_path, case):
     mp.spawn(_split_worker, args=(str(tmp_path / "pg_init"), case), nprocs=WORLD, join=True)
 
 
-def _ddp_worker(rank: int, init_file: str, world: int, ep: int, aligned: bool):
+def _ddp_worker(rank: int, init_file: str, world: int, ep: int, aligned: bool, dispatcher: str):
     """The layer with and without replicas, each wrapped in Megatron's DDP with overlap_grad_reduce: two steps of
     two micro-batches (the first in no_sync); the experts' main_grad after finish_grad_sync of the second step must
     match, and the expert buckets' reduction must have started in the backward (overlapped). The second step is the
@@ -445,8 +472,8 @@ def _ddp_worker(rank: int, init_file: str, world: int, ep: int, aligned: bool):
         ps.initialize_model_parallel(expert_model_parallel_size=ep)
         moe_replica_patches.patch_moe_replica_ddp(None)  # applied before Megatron wraps the model in DDP
         torch.manual_seed(0)
-        ref = _moe_layer(None, ep=ep)
-        rep = _moe_layer("ultraep", ep=ep)
+        ref = _moe_layer(None, ep=ep, dispatcher=dispatcher)
+        rep = _moe_layer("ultraep", ep=ep, dispatcher=dispatcher)
         rep.load_state_dict(ref.state_dict())
         sch.attach(rep)
         sch._num_microbatches = lambda: 2
@@ -498,11 +525,15 @@ def _ddp_worker(rank: int, init_file: str, world: int, ep: int, aligned: bool):
 
 
 @pytest.mark.parametrize(
-    ("world", "ep", "aligned"),
-    [(2, 2, False), (4, 2, False), (2, 2, True)],
-    ids=["expert_dp1", "expert_dp2", "pipeline_aligned"],
+    ("world", "ep", "aligned", "dispatcher"),
+    [(2, 2, False, "deepep"), (4, 2, False, "deepep"), (2, 2, True, "deepep"), (4, 2, False, "alltoall")],
+    ids=["expert_dp1", "expert_dp2", "pipeline_aligned", "alltoall_expert_dp2"],
 )
-def test_overlapped_ddp_gradient_reduction_includes_the_replica_gradients(tmp_path, world, ep, aligned):
+def test_overlapped_ddp_gradient_reduction_includes_the_replica_gradients(
+    tmp_path, world, ep, aligned, dispatcher
+):
     if torch.cuda.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
-    mp.spawn(_ddp_worker, args=(str(tmp_path / "pg_init"), world, ep, aligned), nprocs=world, join=True)
+    mp.spawn(
+        _ddp_worker, args=(str(tmp_path / "pg_init"), world, ep, aligned, dispatcher), nprocs=world, join=True
+    )

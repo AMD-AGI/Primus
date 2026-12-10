@@ -2838,6 +2838,7 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
         """This expert linear also computes the replica slots of ``sched``'s MoE layer; allocates them on the
         device Megatron trains on (the weights may still be on the host). Marks the weights as a replica owner
         for the ``megatron.moe.replica_ddp`` patch."""
+        _require_turbo_grouped_gemm_segments()
         self._replica_slots = ReplicaSlots(sched, self.weights, torch.cuda.current_device())
         self.weights.moe_replica_owner = True
 
@@ -3026,8 +3027,6 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         # dynamic expert replication: the DeepEP dispatcher sees R * (L + B) physical experts, so the
         # experts get tokens_per_expert (m_splits) with L + B groups per rank, the own experts and then
         # the replica slots (ReplicaSlots.weight_segments)
-        if args.moe_replica_planner:
-            _require_turbo_grouped_gemm_segments()
         self.router = ReplicaRouter.from_args(args, config.num_moe_experts, self.ep_group, self.tp_size)
         self.replica = self.router.scheduler if self.router is not None else None
         self.deepep_dispatcher = primus_turbo_torch.modules.DeepEPTokenDispatcher(

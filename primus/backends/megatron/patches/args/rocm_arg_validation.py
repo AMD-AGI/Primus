@@ -321,10 +321,12 @@ def _validate_moe_replica_flydsl(option: str, groups: int) -> None:
 
 
 def validate_moe_replica(args) -> None:
-    """Dynamic expert replication (``moe_replica_planner``): BF16 Turbo DeepEP and Turbo grouped GEMM, TP 1.
+    """Dynamic expert replication (``moe_replica_planner``): BF16 Turbo grouped GEMM, TP 1, with the Turbo DeepEP
+    or Megatron's alltoall token dispatcher.
 
-    The replicas live in ``PrimusTurboDeepEPTokenDispatcher`` and ``PrimusTurboGroupedLinear``; a combination
-    they do not handle would silently run without replicas or lose replica gradients, so it is rejected here.
+    The replicas live in the dispatcher (``PrimusTurboDeepEPTokenDispatcher`` or
+    ``PrimusReplicaAlltoAllTokenDispatcher``) and ``PrimusTurboGroupedLinear``; a combination they do not handle
+    would silently run without replicas or lose replica gradients, so it is rejected here.
     """
     planner = getattr(args, "moe_replica_planner", None)
     if not planner:
@@ -356,9 +358,23 @@ def validate_moe_replica(args) -> None:
     if replan_above > 0 and placement != "per_microbatch":
         raise ValueError("moe_replica_replan_above > 0 requires moe_replica_placement=per_microbatch.")
 
-    for required in ("enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm", "moe_grouped_gemm"):
+    for required in ("enable_primus_turbo", "use_turbo_grouped_gemm", "moe_grouped_gemm"):
         if not getattr(args, required, False):
             raise ValueError(f"{option} requires {required}=True.")
+    # the same condition as the megatron.moe.replica_alltoall patch
+    alltoall = getattr(args, "moe_token_dispatcher_type", None) == "alltoall"
+    if not alltoall and not getattr(args, "use_turbo_deepep", False):
+        raise ValueError(f"{option} requires use_turbo_deepep=True or moe_token_dispatcher_type=alltoall.")
+    if alltoall:
+        for name, why in (
+            ("overlap_moe_expert_parallel_comm", "verified with the Turbo DeepEP dispatcher only"),
+            ("moe_shared_expert_overlap", "verified with the Turbo DeepEP dispatcher only"),
+            ("moe_router_padding_for_quantization", "it pads the routes of the logical experts"),
+        ):
+            if getattr(args, name, False):
+                raise ValueError(
+                    f"{option} with moe_token_dispatcher_type=alltoall does not support {name} ({why})."
+                )
     ep = getattr(args, "expert_model_parallel_size", 1)
     if ep <= 1:
         raise ValueError(f"{option} requires expert_model_parallel_size > 1.")
