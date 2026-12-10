@@ -45,9 +45,17 @@ The fp32 router needs the gate weight gathered in fp32, so ``bf16_all_gather`` (
 ``router_dtype: model`` and a ``bf16_all_gather`` policy the experts are gathered in bf16 (``param_dtype``): allowed, not
 validated.
 
-**Memory at init.** ``load()`` builds the whole model in fp32 on the host of **every rank** before the experts are
-sharded, so size the host memory for the full model (experimental). ``distribute_tensor`` then moves one full packed
-weight to the device at a time.
+**Memory at init.** Under EP the model is built with only the local expert slice: the experts are constructed on the
+meta device and replaced by real ``[E/ep, ...]`` tensors (``local_experts`` context, ``models/nucleus_image``), so a rank never
+holds the full expert set; the dense parameters are built normally (and still in full on every rank before FSDP2 shards them).
+The expert init draws each global expert from its own generator seeded by ``(seed, layer, weight, global expert index)``
+(``init_experts_by_global_index``), so a rank's slice equals the same rows of the full-model init (EP1 uses the same function)
+and the dense parameters see the same RNG stream with or without the experts. A diffusers safetensors checkpoint is read with
+``safe_open(...).get_slice(key)[lo:hi]`` for the expert tensors (only the local rows leave the disk); keys and the exported full
+tensors are unchanged (the parameters are DTensors with the global shape; export gathers them as before). A pretrained path
+that is not a local safetensors directory (hub id, ``.bin``) falls back to the full build and ``apply_ep`` slices it as before.
+``apply_ep`` accepts both a full ``[E, ...]`` parameter (``distribute_tensor``) and a local ``[E/ep, ...]`` one
+(``DTensor.from_local``, checked against the slice it was built for).
 
 **Shape drift.** The first expert call of every layer agrees on the row count over the EP group (one ``all_reduce``). A later
 change of the local batch shape raises on the rank that sees it, **before** its all-to-all, but its peers then wait in the
@@ -82,6 +90,7 @@ weights; the hook point is step 3 of ``PrimusEpExperts.forward``). No kernel liv
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional
@@ -380,10 +389,38 @@ def moe_layers(model: Any, ep: int) -> List[Any]:
     return layers
 
 
+def expert_seed(seed: int, layer: int, weight: str, expert: int) -> int:
+    """Seed of one global expert's weight: a hash of ``(seed, layer, weight, global expert index)``, so the value does not
+    depend on the EP degree or on which rank builds it."""
+    digest = hashlib.blake2b(f"{int(seed)}:{layer}:{weight}:{expert}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little") >> 1  # < 2**63
+
+
+def init_experts_by_global_index(
+    layers: List[Any], seed: int, std: float, names: tuple = ("gate_up_proj", "down_proj")
+) -> None:
+    """Draw every held expert of ``layers`` (``ep_plan()`` order) from ``N(0, std)``, one generator per **global** expert.
+    A layer built with the local slice (``experts._local_slice == (ep_rank, ep)``, parameters ``[E/ep, ...]``) holds the global
+    experts ``[rank * E/ep, ...)``; a full layer holds all of them. Both give the same values for the same global expert.
+    """
+    with torch.no_grad():
+        for li, layer in enumerate(layers):
+            experts = layer.experts
+            rank = getattr(experts, "_local_slice", (0, 1))[0]
+            for name in names:
+                param = getattr(experts, name)
+                start = rank * param.shape[0]
+                for i in range(param.shape[0]):
+                    gen = torch.Generator().manual_seed(expert_seed(seed, li, name, start + i))
+                    tmp = torch.empty(param.shape[1:], dtype=torch.float32)
+                    tmp.normal_(0.0, std, generator=gen)
+                    param[i].copy_(tmp)
+
+
 def apply_ep(model: Any, ep_mesh: Any, cfg: Optional[EpConfig] = None) -> Any:
     """Distribute the experts of every MoE layer over the ``ep`` axis (``Shard(0)`` DTensors), swap the experts' forward and,
     with ``router_dtype: float32``, the router. In place; returns the model."""
-    from torch.distributed.tensor import Shard, distribute_tensor
+    from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
     cfg = cfg or EpConfig.from_options()
     ep_axis = ep_mesh["ep"]
@@ -394,8 +431,29 @@ def apply_ep(model: Any, ep_mesh: Any, cfg: Optional[EpConfig] = None) -> Any:
             raise RuntimeError("expert parallelism was already applied to this model")
         for name in ("gate_up_proj", "down_proj"):
             param = getattr(experts, name)
-            # every rank holds the same full tensor (same seed); the scatter takes rank 0 of the group's slices
-            shard = distribute_tensor(param.detach().to(ep_axis.device_type), ep_axis, [Shard(0)])
+            if param.shape[0] == experts.num_experts:
+                # a full tensor, identical on every rank; the scatter takes rank 0 of the group's slices
+                shard = distribute_tensor(param.detach().to(ep_axis.device_type), ep_axis, [Shard(0)])
+            else:
+                # built with the local slice only: wrap it, the global shape is the full expert tensor
+                want = (ep_axis.get_local_rank(), ep)
+                if (
+                    getattr(experts, "_local_slice", None) != want
+                    or param.shape[0] * ep != experts.num_experts
+                ):
+                    raise ValueError(
+                        f"expert parameter {name} has {param.shape[0]} of {experts.num_experts} experts and was built for "
+                        f"slice {getattr(experts, '_local_slice', None)}, but this rank is {want} of the expert group"
+                    )
+                gshape = (experts.num_experts,) + tuple(param.shape[1:])
+                shard = DTensor.from_local(
+                    param.detach().to(ep_axis.device_type),
+                    ep_axis,
+                    [Shard(0)],
+                    run_check=False,
+                    shape=torch.Size(gshape),
+                    stride=torch.empty(gshape, device="meta").stride(),
+                )
             experts.register_parameter(name, nn.Parameter(shard, requires_grad=param.requires_grad))
         experts.__class__ = PrimusEpExperts
         experts._ep_group = ep_axis.get_group()

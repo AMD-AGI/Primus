@@ -14,12 +14,22 @@ Qwen-Image's (same VAE layout) with the flat ``img_shapes`` the Nucleus pipeline
 **Random init and expert init.** ``load`` builds a reduced model from ``model.config.arch`` (constructor overrides) with a
 required ``seed`` (every rank draws the same weights), or loads a diffusers-format checkpoint. diffusers creates the packed
 expert weights (``SwiGLUExperts.gate_up_proj`` / ``down_proj``) with ``torch.empty`` and never initialises them, so a random
-init model would hold garbage that differs per rank; ``init_experts`` draws them from ``N(0, 0.02)`` under the seed.
+init model would hold garbage that differs per rank; ``init_experts`` draws them from ``N(0, 0.02)``, one generator per global
+expert seeded by ``(seed, layer, weight, expert index)``, so the values do not depend on the expert-parallel degree.
+
+**Local experts.** ``load(config, torch_dtype, ep_slice=(ep_rank, ep_size))`` (the trainer passes it under ``ep_size > 1``)
+builds the packed experts with only the local ``[E/ep, ...]`` rows (``local_experts``: meta construction, then real empty
+tensors); the checkpoint path reads only those rows of a local safetensors directory. ``distributed/ep.py`` documents the rest.
 
 No weights, no licence question: the reduced configs here are random-init. ``flops_per_sample`` is not defined.
 """
 
 from __future__ import annotations
+
+import contextlib
+import glob
+import json
+import os
 
 import torch
 from diffusers import NucleusMoEImageTransformer2DModel
@@ -27,6 +37,7 @@ from diffusers.models.transformers.transformer_nucleusmoe_image import (
     NucleusMoELayer,
     SwiGLUExperts,
 )
+from torch import nn
 
 from primus.backends.diffusion.diffusers.interface import (
     Capabilities,
@@ -39,6 +50,101 @@ from primus.backends.diffusion.diffusers.models.qwen_image.conditioning import (
 from primus.backends.diffusion.diffusers.registry import register_model
 
 EXPERT_INIT_STD = 0.02
+EXPERT_WEIGHTS = ("gate_up_proj", "down_proj")
+
+
+@contextlib.contextmanager
+def local_experts(ep_rank: int, ep_size: int):
+    """Inside the context every ``SwiGLUExperts`` is built with only the experts ``[r*E/ep, (r+1)*E/ep)`` (parameters
+    ``[E/ep, ...]``, uninitialised; ``num_experts`` stays the global count). The stock constructor runs on the meta device, so
+    no full-size tensor is ever allocated; it draws no random numbers (``torch.empty``), so the dense parameters see the same
+    RNG stream as in a full build."""
+    original = SwiGLUExperts.__init__
+
+    def init(self, *args, **kwargs):
+        with torch.device("meta"):
+            original(self, *args, **kwargs)
+        if self.num_experts % ep_size:
+            raise ValueError(
+                f"num_experts {self.num_experts} is not divisible by parallelism.ep_size {ep_size}"
+            )
+        for name in EXPERT_WEIGHTS:
+            full = getattr(self, name)
+            shape = (self.num_experts // ep_size,) + tuple(full.shape[1:])
+            self.register_parameter(name, nn.Parameter(torch.empty(shape, dtype=full.dtype)))
+        self._local_slice = (ep_rank, ep_size)
+
+    SwiGLUExperts.__init__ = init
+    try:
+        yield
+    finally:
+        SwiGLUExperts.__init__ = original
+
+
+def _checkpoint_files(directory: str):
+    """``{tensor key: safetensors file}`` of a local diffusers directory, or ``None`` when it holds no safetensors."""
+    index = os.path.join(directory, "diffusion_pytorch_model.safetensors.index.json")
+    if os.path.isfile(index):
+        with open(index) as f:
+            return {k: os.path.join(directory, v) for k, v in json.load(f)["weight_map"].items()}
+    files = sorted(glob.glob(os.path.join(directory, "*.safetensors")))
+    if not files:
+        return None
+    from safetensors import safe_open
+
+    table = {}
+    for path in files:
+        with safe_open(path, framework="pt") as f:
+            table.update({k: path for k in f.keys()})
+    return table
+
+
+def _read_rows(handle, key: str, lo: int, hi: int) -> torch.Tensor:
+    """Rows ``[lo, hi)`` of a tensor in a safetensors file (only those bytes are read)."""
+    return handle.get_slice(key)[lo:hi]
+
+
+def load_local_checkpoint(model, directory: str, ep_slice, files) -> None:
+    """Copy a diffusers safetensors checkpoint into ``model`` (built with ``local_experts``): full tensors for the dense
+    parameters, rows ``[rank*E/ep, (rank+1)*E/ep)`` of the packed expert tensors. Strict on keys and shapes.
+    """
+    from safetensors import safe_open
+
+    rank, size = ep_slice
+    state = {**dict(model.named_parameters()), **dict(model.named_buffers())}
+    persistent = set(model.state_dict().keys())
+    expert_keys = {
+        f"{name}.{w}": mod
+        for name, mod in model.named_modules()
+        if isinstance(mod, SwiGLUExperts)
+        for w in EXPERT_WEIGHTS
+    }
+    missing = sorted(persistent - set(files))
+    unexpected = sorted(set(files) - persistent)
+    if missing or unexpected:
+        raise ValueError(
+            f"checkpoint {directory!r} does not match the model: missing {missing[:4]}, unexpected {unexpected[:4]}"
+        )
+    handles = {}
+    try:
+        with torch.no_grad():
+            for key, path in sorted(files.items()):
+                if path not in handles:
+                    handles[path] = safe_open(path, framework="pt")
+                handle = handles[path]
+                target = state[key]
+                if key in expert_keys:
+                    local = target.shape[0]
+                    tensor = _read_rows(handle, key, rank * local, (rank + 1) * local)
+                else:
+                    tensor = handle.get_tensor(key)
+                if tuple(tensor.shape) != tuple(target.shape):
+                    raise ValueError(
+                        f"checkpoint tensor {key} has shape {tuple(tensor.shape)}, the model wants {tuple(target.shape)}"
+                    )
+                target.copy_(tensor)
+    finally:
+        handles.clear()
 
 
 class NucleusConditioningAdapter(QwenImageConditioningAdapter):
@@ -98,18 +204,19 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         return [m for m in self.modules() if isinstance(m, NucleusMoELayer)]
 
     def init_experts(self, seed=None) -> None:
-        """Draw every packed expert weight from ``N(0, 0.02)`` (diffusers leaves them as ``torch.empty``). ``seed`` seeds the
-        CPU generator first (``None``: the current state); call before any expert-parallel sharding."""
-        if seed is not None:
-            torch.manual_seed(int(seed))
-        with torch.no_grad():
-            for module in self.modules():
-                if isinstance(module, SwiGLUExperts):
-                    for param in (module.gate_up_proj, module.down_proj):
-                        param.normal_(0.0, EXPERT_INIT_STD)
+        """Draw every packed expert weight from ``N(0, 0.02)``, one generator per global expert (``seed``, layer, weight,
+        expert index): a local-slice build (``local_experts``) gets the same values as the same rows of the full build.
+        ``seed`` ``None``: drawn from the current CPU generator state."""
+        from primus.backends.diffusion.diffusers.distributed.ep import (
+            init_experts_by_global_index,
+        )
+
+        if seed is None:
+            seed = int(torch.randint(0, 2**31 - 1, (1,)))
+        init_experts_by_global_index(self.ep_plan(), int(seed), EXPERT_INIT_STD, EXPERT_WEIGHTS)
 
     @classmethod
-    def load(cls, config, torch_dtype=None) -> "PrimusNucleusMoEImageTransformer":
+    def load(cls, config, torch_dtype=None, ep_slice=None) -> "PrimusNucleusMoEImageTransformer":
         """Build the model from ``model.config``.
 
         * ``load_from_pretrained_path`` set: ``from_pretrained`` on a diffusers-format directory or hub id (``arch`` and
@@ -126,6 +233,16 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 )
             subfolder = resolve_subfolder(path, config.get("subfolder"))
             kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
+            if ep_slice is not None:
+                directory = os.path.join(path, subfolder) if subfolder else path
+                files = _checkpoint_files(directory) if os.path.isdir(directory) else None
+                if files is not None:
+                    model_config = cls.load_config(path, subfolder=subfolder)
+                    with local_experts(*ep_slice):
+                        model = cls.from_config(model_config)
+                    load_local_checkpoint(model, directory, ep_slice, files)
+                    return model.to(torch_dtype) if torch_dtype is not None else model
+            # a hub id or a .bin checkpoint: the full build; apply_ep slices it
             return cls.from_pretrained(path, subfolder=subfolder, **kwargs)
         seed = config.get("seed")
         if seed is None:
@@ -134,7 +251,8 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 "weights, the experts included)"
             )
         torch.manual_seed(int(seed))
-        model = cls(**dict(config.get("arch") or {}))
+        with local_experts(*ep_slice) if ep_slice is not None else contextlib.nullcontext():
+            model = cls(**dict(config.get("arch") or {}))
         if model.proj_out.out_features != model.img_in.in_features:
             raise ValueError(
                 f"model.config.arch: the prediction is {model.proj_out.out_features} wide per token "
@@ -142,7 +260,7 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 f"are in_channels = {model.img_in.in_features}: the flow-matching target would not match (set out_channels "
                 f"to in_channels / patch_size^2 = {model.img_in.in_features // model.config.patch_size ** 2})"
             )
-        model.init_experts()
+        model.init_experts(int(seed))
         if torch_dtype is not None:
             model = model.to(torch_dtype)
         return model
