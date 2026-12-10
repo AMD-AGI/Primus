@@ -87,6 +87,7 @@ K_FOLD = f"{SECTION}.fold_grad_clip"
 K_COMPILE = "primus_diffusion_compile.enable"
 K_SYNC = f"{SECTION}.sync_free"
 K_RESHARD = "primus_diffusion_parallel.reshard_after_forward"  # a pipeline run only (see ``resolve``)
+EP_SECTION = "primus_diffusion_moe"  # declared by ``distributed/ep.py``
 
 #: What the code did before this section existed: the value of every knob under ``conservative``.
 LEGACY = {
@@ -123,6 +124,10 @@ class Facts:
     )
     tp: int = 1  #: ``parallelism.tp_size``
     pp: int = 1  #: ``parallelism.pp_size``
+    ep: int = 1  #: ``parallelism.ep_size``
+    moe_router: bool = (
+        False  #: the model declares an ``ep_plan()``: the fp32 router applies at any ``ep_size``
+    )
 
 
 @dataclass
@@ -208,6 +213,9 @@ def _explicit(path: str, public: Optional[Dict[str, Any]] = None) -> Any:
 def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> ResolvedPerf:
     """The effective value of every knob for the loaded options and ``facts``. Pure: nothing is injected here
     (:func:`apply` does that), so tests can compare the tables."""
+    from primus.backends.diffusion.diffusers.distributed import (  # noqa: F401  (declares primus_diffusion_moe)
+        ep as _ep,
+    )
     from primus.backends.diffusion.diffusers.distributed.fsdp import (
         bf16_gather_mode,
         no_reshard_units_from_options,
@@ -242,7 +250,13 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             "a quantized linear / fp8 attention backend reads the parameters directly: the bf16 gather is not "
             "validated with it"
             if facts.quantized
-            else None
+            else (
+                f"the model's MoE router runs in fp32 ({EP_SECTION}.router_dtype float32): the router weight must be "
+                "gathered in fp32 (a bf16 gather would round it)"
+                if facts.moe_router
+                and options.string(f"{EP_SECTION}.router_dtype", "float32").lower() == "float32"
+                else None
+            )
         ),
     )
     knob(K_ROOT, False, LEGACY[K_ROOT], lambda v: options.flag(K_ROOT))
@@ -275,6 +289,11 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
                 f"{K_FOLD}: true is refused with parallelism.pp_size > 1: a pipeline run clips with the global norm "
                 "(all-reduced over the stages) explicitly"
             )
+        if want and facts.ep > 1:
+            raise ValueError(
+                f"{K_FOLD}: true is refused with parallelism.ep_size > 1: the folded clip is not validated with the "
+                "expert parameters on a second mesh (the clip runs explicitly with the global norm)"
+            )
         if want and impl == "torch":
             raise ValueError(
                 f"{K_FOLD}: true needs optimizer.impl auto, local_shard or fused: the foreach AdamW (impl: torch) "
@@ -289,6 +308,8 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             pin_reason=(
                 f"parallelism.pp_size {facts.pp} > 1: a pipeline run clips with the global norm explicitly"
                 if facts.pp > 1
+                else f"parallelism.ep_size {facts.ep} > 1: the folded clip is not validated with expert parameters on a second mesh"
+                if facts.ep > 1
                 else (
                     "optimizer.impl is torch (foreach AdamW), which does not honour grad_scale"
                     if impl == "torch"
@@ -318,6 +339,11 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             reason = (
                 f"parallelism.tp_size {facts.tp} > 1: tp: not validated (per-block compile of DTensor parameters has "
                 "no evidence; an explicit primus_diffusion_compile.enable: true is refused at setup)"
+            )
+        elif facts.ep > 1:
+            reason = (
+                f"parallelism.ep_size {facts.ep} > 1: ep: the expert all-to-all and DTensor expert weights are not "
+                "validated under compile (an explicit primus_diffusion_compile.enable: true is refused at setup)"
             )
         elif facts.sharding in ("ddp", "zero1"):
             reason = (
@@ -376,6 +402,10 @@ def _resolve_sync_free(facts: Facts, impl: str, perf: bool, compile_on: bool = F
     if facts.pp > 1:
         blockers.append(
             "parallelism.pp_size > 1: the loss lives on the last pipeline stage and the schedule owns the step"
+        )
+    if facts.ep > 1:
+        blockers.append(
+            "parallelism.ep_size > 1: the device-side gate is not validated with expert parameters on a second mesh"
         )
     if impl == "torch":
         blockers.append(

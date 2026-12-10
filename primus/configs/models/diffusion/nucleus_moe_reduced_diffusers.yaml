@@ -1,0 +1,18 @@
+# Nucleus-Image MoE (diffusers NucleusMoEImageTransformer2DModel) at REDUCED size, random init, for expert parallelism on the
+# diffusers path (model.impl: diffusers). No weights, no licence question. 12 layers (8 MoE blocks with the default dense/MoE
+# strategy), dim 2048 (16 heads x 128), 64 experts (divisible by ep 2/4/8), expert width 1024, about 4B parameters (arithmetic:
+# 3 x 2048 x 1024 x 64 = 0.4B per MoE block x 8 plus dense). `seed` is required: every rank draws the same weights,
+# the experts included (diffusers leaves them as torch.empty; the model class initialises them from N(0, 0.02)).
+model:
+  name: nucleus_moe
+  impl: diffusers
+  config:
+    seed: 10007
+    arch:
+      # the trainer trains on packed latents [B, N, 4 x 16 = in_channels 64]: the prediction must be as wide, which needs
+      # patch_size^2 x out_channels = in_channels (the stock default out_channels = in_channels would predict 256 wide)
+      out_channels: 16
+      num_layers: 12
+      num_experts: 64
+      moe_intermediate_dim: 1024
+      capacity_factors: 4.0

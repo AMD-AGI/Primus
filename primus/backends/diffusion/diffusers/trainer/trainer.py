@@ -21,6 +21,13 @@ from primus.backends.diffusion.diffusers.args import (
 from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
     config as _data_config,
 )
+from primus.backends.diffusion.diffusers.distributed.ep import ep_degree
+from primus.backends.diffusion.diffusers.distributed.ep import (
+    validate_ep as ep_validate,
+)
+from primus.backends.diffusion.diffusers.distributed.ep import (
+    validate_router as ep_validate_router,
+)
 from primus.backends.diffusion.diffusers.distributed.pp import pp_degree
 from primus.backends.diffusion.diffusers.distributed.pp import (
     validate_pp as pp_validate,
@@ -183,6 +190,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         self._validate_sharding(args)
         self._validate_tp(args)
         self._validate_pp(args)
+        self._validate_ep(args)
         extension_points.validate_setup(self)  # callbacks refuse their bad options here (MLPerf mode)
         self.registration = registry.get_by_name(args.model["name"])
         self.profile = self._resolve_profile()
@@ -198,6 +206,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             "lora": (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
             "tp": tp_degree(args.sections["parallelism"]),
             "pp": pp_degree(args.sections["parallelism"]),
+            "ep": ep_degree(args.sections["parallelism"]),
         }
         # what the registered hooks need (precision -> fp8/mx, attention backend fp8 -> fp8); a bad value fails here
         for key, value in extension_points.capability_requests(None).items():
@@ -228,6 +237,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
             tp=tp_degree(args.sections["parallelism"]),
             pp=pp_degree(args.sections["parallelism"]),
+            ep=ep_degree(args.sections["parallelism"]),
+            moe_router=bool(registry.capabilities_of(registration.primus_cls).ep),
             quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
             has_wrap_units=hasattr(registration.primus_cls, "fsdp_wrap_units"),
             spike_skip=(lambda c: c.spike_factor > 0 and c.spike_action == "skip")(
@@ -411,6 +422,30 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             data_source=str(args.sections.get("data", {}).get("source", "unset")),
         )
 
+    def _validate_ep(self, args) -> None:
+        """``parallelism.ep_size`` against sharding, CP, HSDP, quantization, LoRA, compile, the objective, the optimizer
+        and the data shape contract (EP v1)."""
+        from primus.backends.diffusion.diffusers.distributed import ddp
+
+        parallelism = args.sections["parallelism"]
+        precision = options.string("primus_diffusion_precision.linear", "bf16").lower()
+        model = getattr(args, "model", None)
+        if model:  # the fp32 router applies to every model with an ep_plan(), at any ep_size
+            ep_validate_router(
+                bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).ep)
+            )
+        ep_validate(
+            ep_degree(parallelism),
+            ddp.sharding_from_options(),
+            int(parallelism.get("dp_replicate", 1) or 1),
+            int(parallelism.get("sp_size", 1) or 1),
+            lora=(options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
+            quantized=precision != "bf16"
+            or options.string("primus_diffusion_attention.backend", "sdpa") == "fp8",
+            objective=getattr(self, "objective_name", "flow_matching"),
+            optimizer_impl=str(args.sections.get("optimizer", {}).get("impl") or "").strip().lower(),
+        )
+
     @staticmethod
     def _validate_run_options(args) -> None:
         """Option combinations that fail here, at setup, rather than hours in (export) or silently (ignored)."""
@@ -520,6 +555,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             cp_ring=int(parallelism.get("ring_degree", 1)),
             tp=tp_degree(parallelism),
             pp=pp_degree(parallelism),
+            ep=ep_degree(parallelism),
         )
         self.device_type = self._select_device_type()
         if world > 1 and not dist.is_initialized():
@@ -611,6 +647,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             )
 
             check_single_shape(data)  # every rank reads the same index: all refuse alike, at setup
+        if self.pmesh.dims.ep > 1:
+            from primus.backends.diffusion.diffusers.distributed.ep import (
+                check_single_shape as ep_check_single_shape,
+            )
+
+            ep_check_single_shape(data)  # the equal-split all-to-all: every EP rank runs the same local shape
         ckpt = sections.get("checkpoint") or {}
         retention = resilience_config.ResilienceConfig.from_options()
         self.loop = TrainerLoop(
