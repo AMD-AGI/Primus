@@ -7,6 +7,7 @@
 """Token-choice MoE (``primus_diffusion_moe.router: token_choice``): router, aux loss, gate bias, options and refusals in one process;
 the multi-process equivalence cases and mutants run ``ep_token_choice_worker.py`` on gloo / CPU / fp32."""
 
+import json
 import os
 import tempfile
 
@@ -505,6 +506,80 @@ def test_token_choice_ep2_x_ep_shard2_through_the_real_fsdp_path():
 def test_the_gate_bias_survives_a_checkpoint_save_load_and_resume():
     with tempfile.TemporaryDirectory() as d:
         _spawn("ep2_ckpt_resume", d)
+
+
+@pytest.mark.parametrize("case", ["ep8", "ep8_aux_bias_shared", "ep4_fsdp_shard2_w8"])
+def test_token_choice_ep8_and_ep4_x_shard2_on_eight_ranks(case):
+    """The world-8 cases of the GPU smoke, on gloo: one local expert per rank at ep 8; ep 4 x expert shard 2 through the real FSDP path."""
+    _spawn(case, timeout_s=420)
+
+
+def _counts(case):
+    with tempfile.TemporaryDirectory() as d:
+        _spawn(case, d)
+        return json.load(open(os.path.join(d, f"counts_{case}_rank0.json")))
+
+
+@pytest.mark.parametrize("case", ["count_ep2", "count_ep2_ac", "count_ep4", "count_ep4_ac"])
+def test_collective_and_host_sync_counts_per_moe_layer(case):
+    """Per MoE layer and micro-batch: forward 1 count all-to-all + 2 dispatch all-to-alls + 1 ``tolist``; backward 2 all-to-alls, and with
+    the routed activation checkpoint 3 + 2 all-to-alls and one more ``tolist`` (the recompute re-issues the forward). The numbers the GPU
+    run records for the report (``COUNTS_SUMMARY.json``)."""
+    record = _counts(case)
+    worker.check_counts(record)
+    got = worker.per_layer(record)
+    ac = record["ac"]
+    assert got["fwd"]["all_to_all_single"] == 3 and got["bwd"]["all_to_all_single"] == (5 if ac else 2), got
+    assert got["fwd"]["host:tolist"] == 1 and got["bwd"].get("host:tolist", 0) == (1 if ac else 0), got
+
+
+def test_the_count_census_sees_host_reads_on_other_threads():
+    """The recompute of an AC block on CUDA runs in the backward on the autograd device thread: the plain census (entering thread only)
+    would miss its ``tolist`` (the count would be 0 instead of 1 per layer)."""
+    import threading
+
+    from primus.backends.diffusion.diffusers.sync_free.census import SyncCensus
+
+    def read():
+        t = threading.Thread(target=lambda: torch.ones(3).tolist())
+        t.start()
+        t.join()
+
+    plain = SyncCensus(mode="count", count_cpu=True)
+    with plain:
+        read()
+    mine = worker._all_threads_census()(mode="count", count_cpu=True)
+    with mine:
+        read()
+    assert plain.violations.get("tolist", 0) == 0 and mine.violations["tolist"] == 1
+
+
+def test_the_count_check_catches_a_changed_collective_count():
+    record = _counts("count_ep2_ac")
+    record["collectives_per_phase"]["bwd.all_to_all_single"] += record[
+        "layers"
+    ]  # one more all-to-all per layer
+    with pytest.raises(AssertionError, match="all_to_all_single per layer is 6"):
+        worker.check_counts(record)
+
+
+def test_the_token_choice_checkpoint_reshards_from_ep4_to_ep2():
+    """Gate bias, weights and Adam state saved under EP4 (4 ranks) load exactly under EP2 (2 ranks); one more uniform step agrees."""
+    with tempfile.TemporaryDirectory() as d:
+        for case in worker.RESUME_TC:
+            _spawn(case, d)
+
+
+def test_the_resume_case_fails_without_its_checkpoint():
+    with tempfile.TemporaryDirectory() as d:
+        with pytest.raises(Exception):  # noqa: B017 - the loader rank raises (no checkpoint, no saved state)
+            _spawn("ckpt_tc_b", d, timeout_s=120)
+
+
+def test_the_cpu_launcher_runs_selected_cases_and_returns_zero(capsys):
+    assert worker.main(["--device", "cpu", "--cases", "ep2,count_ep2"]) == 0
+    out = capsys.readouterr().out
+    assert "PASS ep2" in out and "PASS count_ep2" in out and "failed=[]" in out
 
 
 @pytest.mark.parametrize(

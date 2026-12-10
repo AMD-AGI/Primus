@@ -150,3 +150,8 @@ def test_mutants_are_killed(case):
         survived = [r for r in range(world) if os.path.exists(os.path.join(root, f"survived_{r}"))]
         killed = [r for r in range(world) if os.path.exists(os.path.join(root, f"killed_{r}"))]
         assert killed and not survived, f"mutant {case}: killed on {killed}, survived on {survived}"
+
+
+def test_the_cpu_launcher_runs_selected_cases_and_returns_zero(capsys):
+    assert worker.main(["--device", "cpu", "--cases", "dp1_cp4_ep4"]) == 0
+    assert "PASS dp1_cp4_ep4" in capsys.readouterr().out
