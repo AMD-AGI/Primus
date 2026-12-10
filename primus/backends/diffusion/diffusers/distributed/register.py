@@ -6,7 +6,7 @@
 
 """Registers the wrapping hooks with the trainer (imported by ``components.load_all``)."""
 
-from primus.backends.diffusion.diffusers.distributed import ddp, fsdp, tp
+from primus.backends.diffusion.diffusers.distributed import ddp, fsdp, pp, tp
 from primus.backends.diffusion.diffusers.protocols import (
     extension_points,
     register_model_build_hook,
@@ -15,6 +15,7 @@ from primus.backends.diffusion.diffusers.protocols import (
 for _hook in (
     tp.TpBuildHook(),
     fsdp.ActivationCheckpointBuildHook(),
+    pp.PpBuildHook(),
     fsdp.FsdpBuildHook(),
     ddp.DdpBuildHook(),
 ):
