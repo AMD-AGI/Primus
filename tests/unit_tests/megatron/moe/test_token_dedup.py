@@ -179,6 +179,65 @@ class TestBuildArgsPatch:
 
 
 # --------------------------------------------------------------------------- #
+# Experts accept permuted_probs=None (weighted combine, CPU)
+# --------------------------------------------------------------------------- #
+
+_EXPERTS_PROBS_KEY = "megatron.moe.token_dedup_experts_probs"
+
+
+def test_experts_probs_patch_wraps_primus_grouped_mlp():
+    """The registered patch must wrap PrimusGroupedMLP.forward (Turbo grouped GEMM).
+
+    Regression: the idempotency guard read TEGroupedMLP's marker through inheritance
+    and skipped PrimusGroupedMLP, which then crashed on ``permuted_probs=None``.
+    """
+    from megatron.core.transformer.moe import experts as experts_mod
+
+    from primus.backends.megatron.core.transformer.experts import PrimusGroupedMLP
+    from primus.backends.megatron.patches import _patch_guard
+    from primus.backends.megatron.patches._patch_guard import is_patched
+    from primus.backends.megatron.patches.moe_patches.token_dedup_patches import (
+        patch_token_dedup_experts_probs,
+    )
+
+    classes = (experts_mod.TEGroupedMLP, experts_mod.SequentialMLP, PrimusGroupedMLP)
+    saved = []
+    for cls in classes:
+        keys = vars(cls).get(_patch_guard._SENTINEL_ATTR, set())
+        saved.append((cls, cls.__dict__["forward"], _EXPERTS_PROBS_KEY in keys))
+        keys.discard(_EXPERTS_PROBS_KEY)
+    try:
+        patch_token_dedup_experts_probs(None)
+        for cls, original, _ in saved:
+            assert is_patched(cls, _EXPERTS_PROBS_KEY), cls.__name__
+            assert cls.__dict__["forward"] is not original, cls.__name__
+
+        # The wrapper substitutes unit weights before PrimusGroupedMLP.forward runs.
+        seen = {}
+
+        def fake_forward(self, hidden, tokens_per_expert, permuted_probs):
+            seen["probs"] = permuted_probs
+            return hidden, None
+
+        wrapper = PrimusGroupedMLP.__dict__["forward"]
+        cell = next(c for c in wrapper.__closure__ if callable(c.cell_contents))
+        original_cell = cell.cell_contents
+        cell.cell_contents = fake_forward
+        try:
+            hidden = torch.zeros(5, 4)
+            PrimusGroupedMLP.forward(object(), hidden, torch.tensor([5]), None)
+        finally:
+            cell.cell_contents = original_cell
+        assert torch.equal(seen["probs"], torch.ones(5))
+    finally:
+        for cls, original, was_patched in saved:
+            cls.forward = original
+            keys = vars(cls).get(_patch_guard._SENTINEL_ATTR)
+            if keys is not None and not was_patched:
+                keys.discard(_EXPERTS_PROBS_KEY)
+
+
+# --------------------------------------------------------------------------- #
 # EP8 GPU parity tests
 # --------------------------------------------------------------------------- #
 
