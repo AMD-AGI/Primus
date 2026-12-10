@@ -75,6 +75,7 @@ The `cp` column of [the support matrix](support_matrix.md) lists which models de
 ## Tests
 
 CPU tests (gloo, fp32, tiny models) compare the forward output and the summed parameter gradients of CP runs against a single
-process for Flux and Qwen-Image (Ulysses 2 and 4, ring 2, Ulysses 2 x ring 2, padded and unmasked uneven prompts) and data parallel x CP on the main mesh. The
+process for Flux and Qwen-Image (Ulysses 2 and 4, ring 2, Ulysses 2 x ring 2, padded and unmasked uneven prompts),
+data parallel x CP on the main mesh, FSDP2 x CP, and equal noise inside a CP group in the trainer. The
 rank membership of the mesh axes is checked on a fake process group. GPU runs with the Primus-Turbo ring kernel and HSDP x CP are
 not covered by these tests.
