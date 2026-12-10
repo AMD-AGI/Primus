@@ -87,16 +87,35 @@ def flux_ids(
 @register_model(FluxTransformer2DModel, name="flux")
 class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
     INTERFACE_VERSION = 1
-    # Declare only what is tested. Context parallelism splits image and text tokens evenly (256 + 256 at 256px) and
-    # is added with the PR that tests it. ``fp8`` / ``mx``: the 418 unfused block linears swap to the Turbo FP8 /
-    # MXFP8 / MXFP4 linears (CPU-tested with a fake Turbo; the GPU numerics check is open). ``lora``: PEFT on the
+    # Declare only what is tested. ``cp``: diffusers' stock ``_cp_plan`` splits the image tokens and the text tokens
+    # (and their ids) evenly over the context-parallel ranks and gathers the output of ``proj_out``; Ulysses and ring,
+    # CPU-tested against one process (``tests/.../flux/test_cp_flux.py``), not yet checked against one GPU. ``fp8`` / ``mx``: the
+    # 418 unfused block linears swap to the Turbo FP8 / MXFP8 / MXFP4 linears (CPU-tested with a fake Turbo; the GPU
+    # numerics check is open). ``lora``: PEFT on the
     # unfused diffusers linears (CPU-tested: adapter-only training, diffusers-format adapter export loaded by a stock
     # ``FluxTransformer2DModel``, FSDP2, adapter-off reference; ``tests/.../flux/test_flux_lora.py``).
     capabilities = Capabilities(
+        cp=True,
         fp8=True,
         mx=True,
         lora=True,
     )
+
+    def cp_plan(self):
+        """The stock diffusers plan, unfused layout only: ``fuse_qkv_projections`` is refused under context parallelism.
+        This is a conservative plan default (the stock plan is written for the unfused layout), not a known breakage: a fused
+        QKV projection is per-token, so CP would probably work. The refusal only fires when fusion happens before the CP hook.
+        """
+        from primus.backends.diffusion.diffusers.attention.cp import (
+            ContextParallelUnsupported,
+        )
+
+        if any(getattr(m, "fused_projections", False) for m in self.modules()):
+            raise ContextParallelUnsupported(
+                "Flux context parallelism is supported on the unfused attention layout only; "
+                "the attention projections were fused (fuse_qkv_projections)"
+            )
+        return super().cp_plan()
 
     # ---- forward ---------------------------------------------------------------------------------
     def predict(self, latents, timestep, conditioning, guidance=None):
@@ -105,6 +124,9 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             raise ValueError("this Flux variant has a guidance embedder: pass `guidance`")
         txt = conditioning["encoder_hidden_states"]
         img_ids, txt_ids = self._ids(latents, conditioning, txt.shape[1])
+        from primus.backends.diffusion.diffusers.attention.cp import require_even_split
+
+        require_even_split(self, image_tokens=latents.shape[1], text_tokens=txt.shape[1])
         return self(
             hidden_states=latents,
             timestep=timestep,

@@ -403,6 +403,32 @@ def test_parallel_root_mesh_refuses_a_world_that_differs_from_the_cp_group_witho
     assert cp._parallel_root_mesh(2, 1) is None  # the world is the CP group: diffusers builds its own mesh
 
 
+def test_ulysses_degree_must_divide_the_head_count():
+    model = tm.tiny_wan()
+    heads = model.config.num_attention_heads
+    with pytest.raises(cp.ContextParallelUnsupported, match="must divide the number of attention heads"):
+        cp.enable_context_parallel(model, heads + 1)  # refused before any process group or mesh is needed
+
+
+@pytest.mark.parametrize(
+    "degree,divides", [(2, True), (3, True), (6, True), (4, False), (5, False), (7, False)]
+)
+def test_ulysses_degree_against_a_six_head_model(monkeypatch, degree, divides):
+    """6 heads: degrees 2, 3 and 6 divide; 4 and 5 (below the head count) and 7 (above it) do not."""
+    model = tm.TinyWan(**{**tm.WAN_CONFIG, "num_attention_heads": 6, "num_layers": 1})
+
+    def past_the_head_check(*args, **kwargs):
+        raise RuntimeError("reached the mesh")
+
+    monkeypatch.setattr(cp, "_parallel_root_mesh", past_the_head_check)
+    if divides:
+        with pytest.raises(RuntimeError, match="reached the mesh"):
+            cp.enable_context_parallel(model, degree)
+    else:
+        with pytest.raises(cp.ContextParallelUnsupported, match="must divide the number of attention heads"):
+            cp.enable_context_parallel(model, degree)
+
+
 def test_enable_cp_degree_one_is_noop_and_capability_checked():
     model = tm.tiny_wan()
     assert cp.enable_context_parallel(model, 1) is model
