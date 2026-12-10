@@ -24,7 +24,7 @@ raises with a did-you-mean hint and the accepted list):
 |---|---|
 | `training` | `steps`, `gradient_accumulation_steps`, `output_dir`, `save_steps`, `seed` |
 | `data` | `source`, `path`, `rejected_path` (`preference_pairs` only) |
-| `parallelism` | `dp_replicate` (HSDP groups), `sp_size` (context-parallel degree), `ring_degree` (ring part of `sp_size`, default 1) |
+| `parallelism` | `dp_replicate` (HSDP groups), `sp_size` (context-parallel degree), `ring_degree` (ring part of `sp_size`, default 1), `tp_size` (tensor-parallel degree, default 1; experimental, see `docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md`) |
 | `optimizer` | `lr`, `weight_decay`, `betas`, `eps`, `max_grad_norm`, `impl` (`torch` default: `torch.optim.AdamW`; `local_shard`: fused AdamW run on each FSDP2 shard's local tensor, a port of native `LocalShardAdamW`, same `state_dict`; `fused`: `AdamW(fused=True)` on plain tensors; `auto`: `local_shard` when every parameter is a Shard/Replicate DTensor, else `fused`, else `torch` with the reason logged; the impl is re-applied after a checkpoint load, so a resume under the other impl runs the configured one) |
 | `lr_scheduler` | `type`, `warmup_steps` |
 | `checkpoint` | `resume` |
@@ -32,7 +32,8 @@ raises with a did-you-mean hint and the accepted list):
 * Context parallelism is configured in one place: `parallelism.sp_size` is the total degree, `parallelism.ring_degree` the ring part
   (Ulysses degree = `sp_size / ring_degree`). `primus_diffusion_attention.cp_ulysses_degree` / `cp_ring_degree` do not exist (use the
   two keys above); they fail validation as unknown keys.
-* TP, PP and EP are not supported on this path: `tp_size`, `pp_size`, `ep_size` (and the Megatron long names) raise.
+* PP and EP are not supported on this path: `pp_size`, `ep_size` (and the Megatron long names) raise. TP is `parallelism.tp_size` only
+  (experimental, opt-in); other tensor-parallel keys raise.
 * `runtime` and `metrics` top-level sections were never read and are rejected; use `primus_diffusion_resilience.*` and
   `primus_diffusion_metrics.*`.
 * A component that reads a new public key declares it at import with `args.declare_public_keys(section, key)` (a data source
