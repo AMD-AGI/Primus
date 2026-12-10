@@ -201,8 +201,9 @@ def test_precision_section_validates_and_requests_reach_the_capability_check(fre
 
     for linear in ("fp8", "mxfp8", "mxfp4"):  # Flux declares fp8 and mx
         registry.validate_requests(PrimusFluxTransformer, requests(linear))
+    registry.validate_requests(PrimusFluxTransformer, {"cp": 2, **requests("fp8")})  # and cp
     with pytest.raises(registry.RegistryError):  # but not what it has not tested
-        registry.validate_requests(PrimusFluxTransformer, {"cp": 2, **requests("fp8")})
+        registry.validate_requests(PrimusFluxTransformer, {"ep": 2, **requests("fp8")})
     registry.validate_requests(PrimusWanTransformer, {"cp": 2, "lora": True, **requests("mxfp4")})
     registry.validate_requests(PrimusWanTransformer, requests("fp8"))
     registry.validate_requests(PrimusQwenImageTransformer, requests("fp8"))
