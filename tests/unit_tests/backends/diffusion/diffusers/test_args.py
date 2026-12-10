@@ -146,16 +146,26 @@ def test_unknown_public_key_raises_with_a_hint(clean_options, section, key, hint
     "key",
     [
         "tp_degree",
-        "ep_size",
         "tensor_model_parallel_size",
-        "expert_model_parallel_size",
+        "etp_size",
+        "expert_tensor_parallel_size",
     ],
 )
-def test_ep_and_other_tensor_keys_are_rejected_as_unsupported(clean_options, key):
+def test_etp_and_other_tensor_keys_are_rejected_as_unsupported(clean_options, key):
     with pytest.raises(
         ValueError,
-        match="expert parallelism \\(EP\\), interleaved pipeline schedules and tensor-parallel keys other than tp_size",
+        match="expert-tensor parallelism \\(ETP\\), interleaved pipeline schedules and tensor-parallel keys other than tp_size",
     ):
+        _build(_params(parallelism={key: 2}))
+
+
+def test_ep_size_is_a_public_parallelism_key(clean_options):
+    _validated(_params(parallelism={"ep_size": 2}))
+
+
+@pytest.mark.parametrize("key", ["expert_parallel_size", "expert_model_parallel_size", "ep_degree"])
+def test_expert_aliases_point_at_ep_size(clean_options, key):
+    with pytest.raises(ValueError, match=f"parallelism.{key}: not a setting of this path; use"):
         _build(_params(parallelism={key: 2}))
 
 

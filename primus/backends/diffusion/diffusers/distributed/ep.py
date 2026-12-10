@@ -1,0 +1,523 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""``parallelism.ep_size``: expert parallelism (EP v1) for expert-choice mixture-of-experts models, in plain torch.
+
+Built for the diffusers Nucleus-Image MoE class (``models/nucleus_image``); another model joins by declaring
+``Capabilities(ep=True)`` and ``ep_plan()`` (its MoE layers, each with ``.experts`` and ``.gate``).
+
+**Why one equal-split all-to-all is enough.** Expert-choice routing gives every expert exactly ``B * capacity`` tokens (the
+layer's ``num_tokens_per_expert`` is constant), laid out expert-major. EP therefore does not change the routing (it is
+computed on each rank's own tokens with a replicated router); it only moves where the expert matmuls run. The experts'
+forward is replaced, not the model's: ``PrimusEpExperts`` (a class swap in place, same parameters and names) sends the
+tokens of expert ``e`` to the EP rank that owns it with ``all_to_all_single`` (no split sizes, no host sync), runs a batched
+matmul over the local experts (``torch.bmm``: every local expert has the same count), and sends the results back. The
+backward of an equal-split all-to-all is the same all-to-all, so the autograd function is 12 lines.
+
+**Placement.** Contiguous: EP rank ``r`` of ``ep`` owns experts ``[r*E/ep, (r+1)*E/ep)`` (``E % ep == 0``). The packed weights
+``gate_up_proj`` / ``down_proj`` become DTensors ``Shard(0)`` on the ``ep`` axis; FSDP2 shards them again over ``ep_shard``
+(dimension 1, so ``ep_shard`` may exceed the experts per rank). The router, shared expert, attention and embedders stay
+replicated and are sharded as dense parameters over the whole data-parallel group.
+
+**Mesh.** EP re-uses the data-parallel ranks (AutoModel ``_create_moe_mesh``): ``ep_shard = dp / ep``; a 2-D mesh
+``(ep_shard, ep)`` with ``ep`` innermost (``distributed/mesh.py``; ``ep_shard`` and ``ep`` are slices of one mesh, which
+FSDP2 needs to concatenate the placements). The EP ranks of a group read **different samples** (they are data-parallel
+ranks), which is what makes the dispatch uniform.
+
+**Gradients.** An expert's weight gradient on EP rank ``g`` is the sum over the ``ep`` ranks' contributions (the backward
+all-to-all returns token gradients to their source ranks), each the gradient of that rank's own per-sample mean loss. FSDP2
+then reduces over ``ep_shard``. To end with the mean over all ``dp`` samples, the expert unit divides by ``dp``, not by
+``ep_shard`` (``set_gradient_divide_factor(dp)``). On gloo (CPU tests) FSDP2's ``PREMUL_SUM`` reduce is not available, so
+the hook switches the unit to a plain sum (``set_force_sum_reduction_for_comms``) when its group's backend is gloo and the group
+has more than one rank (a size-1 group needs no switch, and torch 2.14 would divide twice with it); on RCCL
+the shipped ``PREMUL_SUM`` path runs (experimental: this path has not been validated on a GPU).
+
+**Router in fp32 (independent of ``ep_size``).** diffusers computes the router ``Linear`` in the compute dtype and only the
+softmax in fp32; top-k boundaries flip on bf16 logits (and the scores handed to top-k are cast back to bf16). ``router_dtype:
+float32`` (default) computes the logits in fp32 and keeps the scores in fp32 (``Fp32Linear``, the same parameter object). It
+applies to **every** model that declares an ``ep_plan()``, including ``ep_size: 1`` (``Fp32RouterBuildHook``, order 274), so the
+routing of an EP1 run and an EP>1 run is the same by construction; ``router_dtype: model`` keeps the stock router everywhere.
+The fp32 router needs the gate weight gathered in fp32, so ``bf16_all_gather`` (``blocks`` / ``true``) is refused with it
+(``validate_router``, at setup, for any ``ep_size``) and the performance policy pins it off (``Facts.moe_router``). With
+``router_dtype: model`` and a ``bf16_all_gather`` policy the experts are gathered in bf16 (``param_dtype``): allowed, not
+validated.
+
+**Memory at init.** ``load()`` builds the whole model in fp32 on the host of **every rank** before the experts are
+sharded, so size the host memory for the full model (experimental). ``distribute_tensor`` then moves one full packed
+weight to the device at a time.
+
+**Shape drift.** The first expert call of every layer agrees on the row count over the EP group (one ``all_reduce``). A later
+change of the local batch shape raises on the rank that sees it, **before** its all-to-all, but its peers then wait in the
+collective: ``primus_diffusion_resilience.collective_timeout_s`` is the backstop (an RCCL size mismatch would otherwise hang or
+corrupt memory). Setup refuses what it can see (``drop_last: false``, a multi-shape index).
+
+**Perf comparison.** EP1 runs the diffusers per-expert loop (a ``.tolist()`` host sync per MoE layer); EP>1 runs ``bmm``.
+Step-time differences between an EP1 and an EP>1 run are therefore not pure all-to-all cost.
+
+Under ``ep_size > 1`` the objective must be ``flow_matching`` (an allowlist: a future RL or sampling objective is refused until
+it is validated; ``dpo`` needs several forwards before one backward).
+
+Order: attention 100 < quantization 200 < LoRA 250 < context parallelism 260 < **EP 275** < activation
+checkpointing 300 < **expert FSDP 390** < FSDP 400. ``EpBuildHook`` distributes the experts and swaps the classes; the expert
+FSDP hook wraps each experts module as its own FSDP unit over ``ep_shard`` before the block units and the root are wrapped
+(FSDP2 leaves already wrapped children out of the parent's group).
+
+Refusals (``validate_ep``, at setup, one test each): a model without ``Capabilities.ep`` (the registry), context
+parallelism, HSDP (``dp_replicate > 1``), ``ddp`` / ``zero1`` sharding, quantization, LoRA, any objective but ``flow_matching``,
+explicit compile, in-loop validation sampling (sampling runs the whole model on one rank, and the experts need every EP
+rank), ``keep_*`` selective AC, ``optimizer.impl: fused`` (DTensor parameters),
+an explicit folded clip, ``drop_last: false`` and a data index with several latent shapes (the equal-split contract: every EP
+rank runs the same local batch shape; a first-call check agrees on it as the belt), ``expert_backend`` other than ``bmm``.
+Var-len packing changes the token count per step and breaks the equal split, so it must not be combined with EP.
+``validate_router`` (any ``ep_size``): ``bf16_all_gather`` with the fp32 router.
+At build time: ``num_experts`` not divisible by ``ep_size``, ``use_grouped_mm: true`` in the model config, a model without
+an ``ep_plan()``.
+
+Grouped GEMM over experts (``expert_backend: grouped_mm``) is a later Turbo ask (equal-count batches with FP8 / MXFP8
+weights; the hook point is step 3 of ``PrimusEpExperts.forward``). No kernel lives in Primus.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any, List, Mapping, Optional
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import nn
+
+from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
+
+_LOG = logging.getLogger(__name__)
+
+EP_HOOK_ORDER = 275
+EP_FSDP_HOOK_ORDER = 390
+SECTION = "primus_diffusion_moe"
+options.declare(
+    SECTION,
+    "router_dtype",  # "float32" (default: router logits in fp32) | "model" (the stock behaviour: compute dtype)
+    "expert_backend",  # "bmm" (default, the only one) | "grouped_mm" (reserved for a Turbo grouped GEMM; refused)
+)
+
+ROUTER_DTYPES = ("float32", "model")
+EXPERT_BACKENDS = ("bmm",)
+
+
+def ep_degree(parallelism: Mapping[str, Any]) -> int:
+    value = parallelism.get("ep_size", 1)
+    if value is None:
+        return 1
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"parallelism.ep_size must be an integer >= 1 (1 = no expert parallelism), got {value!r}"
+        )
+    if value < 1:
+        raise ValueError(f"parallelism.ep_size must be >= 1 (1 = no expert parallelism), got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class EpConfig:
+    router_dtype: str = "float32"
+    expert_backend: str = "bmm"
+
+    @classmethod
+    def from_options(cls) -> "EpConfig":
+        router = options.string(f"{SECTION}.router_dtype", "float32").lower()
+        if router not in ROUTER_DTYPES:
+            raise ValueError(f"{SECTION}.router_dtype must be one of {ROUTER_DTYPES}, got {router!r}")
+        backend = options.string(f"{SECTION}.expert_backend", "bmm").lower()
+        if backend not in EXPERT_BACKENDS:
+            raise ValueError(
+                f"{SECTION}.expert_backend must be one of {EXPERT_BACKENDS}, got {backend!r} (grouped_mm is reserved "
+                "for a Turbo grouped GEMM, not built)"
+            )
+        return cls(router, backend)
+
+
+# --------------------------------------------------------------------------------------------- refusals
+
+
+def validate_ep(
+    ep: int,
+    sharding: str,
+    dp_replicate: int,
+    cp: int,
+    lora: bool,
+    quantized: bool,
+    objective: str = "flow_matching",
+    optimizer_impl: str = "",
+) -> None:
+    """The refusals of the module docstring, at setup. Does nothing for ``ep == 1``. (The capability check is the registry's:
+    ``Capabilities.ep``.) ``dp % ep`` is checked by ``ParallelDims``."""
+    if ep <= 1:
+        return
+    where = f"parallelism.ep_size: {ep}"
+    EpConfig.from_options()  # a bad primus_diffusion_moe value fails here
+    if cp > 1:
+        raise ValueError(
+            f"{where} is refused with context parallelism (parallelism.sp_size {cp}): expert-choice routing picks the "
+            "top tokens over a sample's whole sequence; a sequence shard would change which tokens an expert takes"
+        )
+    if dp_replicate > 1:
+        raise ValueError(
+            f"{where} is refused with HSDP (parallelism.dp_replicate {dp_replicate}): the expert mesh covers the "
+            "data-parallel ranks as (ep_shard, ep) and has no replicate axis in v1"
+        )
+    if sharding in ("ddp", "zero1"):
+        raise ValueError(
+            f"{where} is refused with primus_diffusion_parallel.sharding: {sharding}: the expert weights are DTensors "
+            "(use zero2 / zero3)"
+        )
+    if quantized:
+        raise ValueError(
+            f"{where} is refused with a low-precision linear or attention backend (primus_diffusion_precision / "
+            "primus_diffusion_attention.backend: fp8): the 3-D expert weights are not touched by the linear swap and the "
+            "combination is not validated"
+        )
+    if lora:
+        raise ValueError(f"{where} is refused with LoRA (primus_diffusion_lora.rank > 0): not validated")
+    if objective != "flow_matching":
+        raise ValueError(
+            f"{where} is refused with the {objective!r} objective: only flow_matching is validated with the expert "
+            "all-to-all (dpo runs several forwards before one backward; others are not validated)"
+        )
+    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    if CompileConfig.from_options().enable:
+        raise ValueError(
+            f"{where} is refused with {COMPILE}.enable: true: the expert all-to-all and DTensor weights are not "
+            "validated under compile (the performance default is pinned off with EP)"
+        )
+    if (options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0:
+        raise ValueError(
+            f"{where} is refused with in-loop validation sampling (primus_diffusion_validation.every_n_steps): "
+            "sampling runs the whole model on one rank, and every expert-parallel rank must take part in the all-to-all"
+        )
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    keep_attention, keep_ffn_up = selective_ac.keep_options()
+    if keep_attention or keep_ffn_up:
+        raise ValueError(
+            f"{where} is refused with keep_self_attention_outputs / keep_ffn_up_outputs: the selective-AC rule is not "
+            "validated with the expert all-to-all (plain activation checkpointing is allowed)"
+        )
+    if optimizer_impl == "fused":
+        raise ValueError(
+            f"{where} is refused with optimizer.impl: fused: the parameters are DTensors on two meshes (use auto or "
+            "local_shard)"
+        )
+    from primus.backends.diffusion.diffusers.perf import policy as perf_policy
+
+    if options.explicit(perf_policy.K_FOLD) and options.flag(perf_policy.K_FOLD):
+        raise ValueError(
+            f"{where} is refused with {perf_policy.K_FOLD}: true: the folded clip is not validated with the expert "
+            "parameters on a second mesh (the clip runs explicitly with the global norm)"
+        )
+    from primus.backends.diffusion.diffusers.data.config import DataConfig
+
+    if not DataConfig.from_options().drop_last:
+        raise ValueError(
+            f"{where} is refused with primus_diffusion_data.drop_last: false: a short last batch breaks the equal-split "
+            "all-to-all (every expert-parallel rank must run the same local batch shape)"
+        )
+
+
+def validate_router(has_router: bool) -> None:
+    """The fp32 router (any ``ep_size``, for a model with an ``ep_plan()``) needs the gate weight gathered in fp32: refuse
+    ``bf16_all_gather`` with it."""
+    if not has_router or EpConfig.from_options().router_dtype != "float32":
+        return
+    from primus.backends.diffusion.diffusers.distributed.fsdp import (
+        bf16_gather_mode_from_options,
+    )
+
+    mode = bf16_gather_mode_from_options()
+    if mode != "off":
+        raise ValueError(
+            f"{SECTION}.router_dtype: float32 is refused with primus_diffusion_parallel.bf16_all_gather ({mode}): the "
+            "router weight would be gathered in bf16, so the fp32 router would use bf16-rounded weights (turn "
+            f"bf16_all_gather off, or set {SECTION}.router_dtype: model)"
+        )
+
+
+def check_single_shape(source: Any) -> None:
+    """Refuse, at setup and on every rank alike, a data source that lists more than one latent shape: every
+    expert-parallel rank must run the same local batch shape (the equal-split all-to-all). The shapes are the batch plan's
+    (``source.plan.shapes``, one entry per non-empty bucket) or, without a plan, the index's shape table. Sources with
+    neither (synthetic, callables) are covered by the first-call check in ``PrimusEpExperts``."""
+    listed = getattr(getattr(source, "plan", None), "shapes", None)
+    if listed is None:
+        listed = getattr(getattr(source, "index", None), "table", None)
+    shapes = sorted({tuple(s) for s in listed}) if listed else []
+    if len(shapes) > 1:
+        raise ValueError(
+            f"parallelism.ep_size > 1 needs exactly one latent shape per run (every expert-parallel rank runs the same "
+            f"local batch shape), but the data source lists {len(shapes)}: {shapes[:4]}{' ...' if len(shapes) > 4 else ''}"
+            "; use a dataset (or a directory subset) with a single height x width"
+        )
+
+
+# --------------------------------------------------------------------------------------------- dispatch
+
+
+class _EqualSplitAllToAll(torch.autograd.Function):
+    """``all_to_all_single`` with equal splits along dim 0. Its backward is the same all-to-all (the transpose of an
+    equal-split exchange is itself)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, group: Any, out_shape: Any) -> torch.Tensor:
+        ctx.group, ctx.in_shape = group, tuple(x.shape)
+        x = x.contiguous()
+        out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+        dist.all_to_all_single(out, x, group=group)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        grad = grad.contiguous()
+        out = torch.empty(ctx.in_shape, dtype=grad.dtype, device=grad.device)
+        dist.all_to_all_single(out, grad, group=ctx.group)
+        return out, None, None
+
+
+def all_to_all(x: torch.Tensor, group: Any, out_shape: Any = None) -> torch.Tensor:
+    """Equal-split all-to-all along dim 0. ``out_shape`` (same element count; default ``x.shape``) lets the caller receive
+    straight into the shape it needs, so the result is the autograd function's own output and not a view of it (FSDP2 warns
+    about a wrapped module that returns a view)."""
+    return _EqualSplitAllToAll.apply(x, group, tuple(x.shape) if out_shape is None else tuple(out_shape))
+
+
+class PrimusEpExperts(nn.Module):
+    """``SwiGLUExperts`` with the experts spread over an expert-parallel group (a class swap in place: same parameters, same
+    names, same checkpoint keys). ``forward(x, num_tokens_per_expert)`` is the call diffusers' ``NucleusMoELayer`` makes;
+    ``x`` is ``[E * n, H]`` expert-major with ``n`` tokens per expert (expert-choice routing)."""
+
+    # set by ``apply_ep``: ``_ep_group``, ``_ep_size``, ``_shape_agreed``, ``_agreed_rows``
+
+    def forward(self, x: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
+        ep, experts = self._ep_size, self.num_experts
+        local = experts // ep
+        if x.shape[0] % experts:
+            raise ValueError(
+                f"expert parallelism needs expert-major input with equal tokens per expert, got {x.shape[0]} rows for "
+                f"{experts} experts"
+            )
+        if not self._shape_agreed:
+            self._agree_on_shape(x.shape[0], x.device)
+        elif x.shape[0] != self._agreed_rows:
+            raise ValueError(
+                f"expert parallelism: the local batch shape changed after the first call ({x.shape[0]} rows, agreed "
+                f"{self._agreed_rows}): every expert-parallel rank must keep one shape (the peers wait in the all-to-all "
+                "until primus_diffusion_resilience.collective_timeout_s)"
+            )
+        n, hidden = x.shape[0] // experts, x.shape[-1]
+        # chunk g of the send buffer: the experts of EP rank g (expert-major layout)
+        send = x.reshape(ep, local, n, hidden)
+        recv = all_to_all(send, self._ep_group)  # [source, local experts, n, H]
+        batch = recv.permute(1, 0, 2, 3).reshape(local, ep * n, hidden)
+        w_up, w_down = self.gate_up_proj.to_local(), self.down_proj.to_local()
+        gate_up = torch.bmm(batch, w_up)
+        gate, up = gate_up.chunk(2, dim=-1)
+        out = torch.bmm(F.silu(gate) * up, w_down)
+        back = out.reshape(local, ep, n, hidden).permute(1, 0, 2, 3)
+        # [owner, local experts, n, H] = experts in global order, received flat as [E * n, H] (not a view)
+        result = all_to_all(back, self._ep_group, (experts * n, hidden))
+        return result.type_as(x)
+
+    def _agree_on_shape(self, rows: int, device: Any) -> None:
+        """The first call: every rank of the group must hold the same row count (the equal-split contract). A mismatch
+        raises on every rank alike; a later change of shape is not caught here (setup refuses what it can see).
+        """
+        bounds = torch.tensor([rows, -rows], dtype=torch.int64, device=device)
+        dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=self._ep_group)
+        hi, lo = int(bounds[0]), -int(bounds[1])
+        if hi != lo:
+            raise ValueError(
+                f"expert parallelism needs the same local batch shape on every expert-parallel rank: row counts between "
+                f"{lo} and {hi} (set one latent shape per run and drop_last: true)"
+            )
+        self._shape_agreed = True
+        self._agreed_rows = rows
+
+
+class Fp32Linear(nn.Linear):
+    """The router ``Linear`` with the logits computed in fp32 (the same parameter object; a class swap in place)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return F.linear(x.float(), self.weight.float())
+
+
+def moe_layers(model: Any, ep: int) -> List[Any]:
+    """The model's ``ep_plan()`` checked against ``ep``: every layer has packed experts, divisible by ``ep``."""
+    plan = model.ep_plan()
+    if not plan:
+        raise ValueError(
+            f"{type(model).__name__} has no ep_plan(): it cannot run with parallelism.ep_size > 1"
+        )
+    layers = list(plan)
+    for layer in layers:
+        experts = layer.experts
+        count = experts.num_experts
+        if count % ep:
+            raise ValueError(
+                f"{type(model).__name__}: num_experts {count} is not divisible by parallelism.ep_size {ep} "
+                "(contiguous expert placement)"
+            )
+        if getattr(experts, "use_grouped_mm", False):
+            raise ValueError(
+                "model config use_grouped_mm: true is refused with expert parallelism: the expert forward is replaced "
+                "by the batched matmul and would silently ignore it (set use_grouped_mm: false)"
+            )
+    return layers
+
+
+def apply_ep(model: Any, ep_mesh: Any, cfg: Optional[EpConfig] = None) -> Any:
+    """Distribute the experts of every MoE layer over the ``ep`` axis (``Shard(0)`` DTensors), swap the experts' forward and,
+    with ``router_dtype: float32``, the router. In place; returns the model."""
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    cfg = cfg or EpConfig.from_options()
+    ep_axis = ep_mesh["ep"]
+    ep = ep_axis.size()
+    for layer in moe_layers(model, ep):
+        experts = layer.experts
+        if type(experts) is PrimusEpExperts:
+            raise RuntimeError("expert parallelism was already applied to this model")
+        for name in ("gate_up_proj", "down_proj"):
+            param = getattr(experts, name)
+            # every rank holds the same full tensor (same seed); the scatter takes rank 0 of the group's slices
+            shard = distribute_tensor(param.detach().to(ep_axis.device_type), ep_axis, [Shard(0)])
+            experts.register_parameter(name, nn.Parameter(shard, requires_grad=param.requires_grad))
+        experts.__class__ = PrimusEpExperts
+        experts._ep_group = ep_axis.get_group()
+        experts._ep_size = ep
+        experts._shape_agreed = False
+        experts._agreed_rows = None
+    if cfg.router_dtype == "float32":
+        apply_fp32_router(model)
+    return model
+
+
+def apply_fp32_router(model: Any) -> Any:
+    """Swap the router ``Linear`` of every MoE layer of ``model.ep_plan()`` to ``Fp32Linear`` (idempotent, in place). The
+    swap drops a bias, so a biased gate is refused."""
+    for layer in model.ep_plan() or ():
+        gate = layer.gate
+        if type(gate) is Fp32Linear:
+            continue
+        if getattr(gate, "bias", None) is not None:
+            raise ValueError(
+                f"{type(model).__name__}: the MoE router has a bias, which Fp32Linear would ignore "
+                f"(set {SECTION}.router_dtype: model)"
+            )
+        gate.__class__ = Fp32Linear
+    return model
+
+
+def _shard_dim1(param: Any) -> Any:
+    from torch.distributed.tensor import Shard
+
+    return Shard(1)  # dim 0 is the expert dimension, already split over ``ep``; dim 1 may exceed ep_shard
+
+
+def apply_expert_fsdp(model: Any, pmesh: Any, autocast_dtype: Any = None) -> Any:
+    """``fully_shard`` every ``PrimusEpExperts`` over ``ep_shard`` as its own unit, with the gradient divide factor set to
+    the data-parallel size (see the module docstring)."""
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    from primus.backends.diffusion.diffusers.distributed.ddp import (
+        sharding_from_options,
+    )
+    from primus.backends.diffusion.diffusers.distributed.fsdp import (
+        bf16_gather_mode_from_options,
+        reduce_dtype_from_options,
+    )
+
+    units = [m for m in model.modules() if isinstance(m, PrimusEpExperts)]
+    if not units:
+        raise RuntimeError("expert FSDP found no expert-parallel experts: apply_ep did not run")
+    mesh = pmesh.ep_shard_mesh
+    group = mesh.get_group()
+    # gloo has no PREMUL_SUM, which FSDP2 uses when the factor differs from the group size. A group of size 1 needs no switch:
+    # FSDP2 copies and divides by the factor itself (and, with the sum mode forced, would divide a second time: torch 2.14
+    # divides in ``foreach_reduce`` for a size-1 group and again after it when the sum mode is on, found while testing)
+    gloo_sum = dist.get_backend(group) == "gloo" and mesh.size() > 1
+    bf16 = bf16_gather_mode_from_options() in ("blocks", "all")
+    policy = MixedPrecisionPolicy(
+        param_dtype=autocast_dtype if bf16 else None,
+        reduce_dtype=getattr(torch, reduce_dtype_from_options()),
+        cast_forward_inputs=False,
+    )
+    zero2 = sharding_from_options() == "zero2"
+    reshard = False if zero2 else options.flag("primus_diffusion_parallel.reshard_after_forward", True)
+    for module in units:
+        fully_shard(
+            module,
+            mesh=mesh,
+            shard_placement_fn=_shard_dim1,
+            mp_policy=policy,
+            reshard_after_forward=reshard,
+        )
+        module.set_gradient_divide_factor(float(pmesh.dp_size))
+        if gloo_sum:
+            module.set_force_sum_reduction_for_comms(True)
+    return model
+
+
+class Fp32RouterBuildHook:
+    """The fp32 router for every model with an ``ep_plan()``, whatever ``ep_size`` (the routing must not depend on the
+    expert-parallel degree). Order 274: before the experts are distributed."""
+
+    name = "moe_router_fp32"
+    order = EP_HOOK_ORDER - 1
+
+    def applies(self, model: Any, config: Any) -> bool:
+        return (
+            callable(getattr(model, "ep_plan", None))
+            and not hasattr(model, "get_base_model")
+            and bool(model.ep_plan())
+            and EpConfig.from_options().router_dtype == "float32"
+        )
+
+    def apply(self, model: Any, config: Any) -> Any:
+        return apply_fp32_router(model)
+
+
+class EpBuildHook:
+    name = "expert_parallel"
+    order = EP_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        pmesh = get_parallel_mesh()
+        return pmesh is not None and pmesh.ep_mesh is not None
+
+    def apply(self, model: Any, config: Any) -> Any:
+        if hasattr(model, "get_base_model"):
+            raise ValueError("parallelism.ep_size > 1 is refused with a PEFT-wrapped model (LoRA)")
+        return apply_ep(model, get_parallel_mesh().ep_mesh)
+
+
+class EpFsdpBuildHook:
+    name = "expert_parallel_fsdp"
+    order = EP_FSDP_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        from primus.backends.diffusion.diffusers.distributed.ddp import (
+            FSDP_SHARDINGS,
+            sharding_from_options,
+        )
+
+        pmesh = get_parallel_mesh()
+        return pmesh is not None and pmesh.ep_mesh is not None and sharding_from_options() in FSDP_SHARDINGS
+
+    def apply(self, model: Any, config: Any) -> Any:
+        return apply_expert_fsdp(model, get_parallel_mesh(), getattr(config, "autocast_dtype", None))

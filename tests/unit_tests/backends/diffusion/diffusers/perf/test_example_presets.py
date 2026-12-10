@@ -31,6 +31,11 @@ EXPECTED = {
     "wan2.1_t2v_14b_diffusers-synthetic-37440tok-pretrain.yaml": "conservative",
     "flux.1_schnell_t2i_diffusers-pretrain-bench.yaml": "conservative",
     "wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml": "conservative",
+    # reduced Nucleus-Image MoE expert-parallel recipes
+    "nucleus_moe_reduced_diffusers-ep1_dp8.yaml": "conservative",
+    "nucleus_moe_reduced_diffusers-ep2_dp8.yaml": "conservative",
+    "nucleus_moe_reduced_diffusers-ep4_dp8.yaml": "conservative",
+    "nucleus_moe_reduced_diffusers-ep8_dp8.yaml": "conservative",
 }
 
 
