@@ -22,8 +22,10 @@ Mesh: the CP groups are the ``ring`` and ``ulysses`` axes of the trainer's main 
 (``distributed/mesh.py``: ``(dp_replicate, dp_shard, ring, ulysses)``), which is passed to diffusers' ``ContextParallelConfig``;
 there is no private CP mesh, so a further mesh axis (for example tensor parallelism) can compose with CP.
 
-Loss scaling: with the sequence split, each CP rank sees ``1/cp`` of the tokens, so a mean loss over
-local tokens must be averaged over the CP group (``cp_mean``) to equal the 1-GPU loss.
+Loss scaling: the three stock plans (Wan, Qwen-Image, Flux) gather the output before the loss, so every CP rank
+computes the full-sequence loss and no ``cp_mean`` is needed; parameter gradients are partial sums over the sequence
+shards (summed over CP, averaged over data-parallel ranks by the FSDP divide factor). A plan that leaves the loss on a
+sequence shard would have to average it over the CP group (``cp_mean``).
 """
 
 from __future__ import annotations
@@ -52,6 +54,60 @@ def resolve_plan(model: Any) -> Any:
     return plan
 
 
+def active_cp_degree(model: Any) -> int:
+    """The context-parallel degree ``enable_context_parallel`` applied to ``model`` (1 when none)."""
+    target = model.get_base_model() if hasattr(model, "get_base_model") else model
+    cfg = getattr(getattr(target, "_parallel_config", None), "context_parallel_config", None)
+    if cfg is None:
+        return 1
+    return (getattr(cfg, "ulysses_degree", 1) or 1) * (getattr(cfg, "ring_degree", 1) or 1)
+
+
+def active_ring_degree(model: Any) -> int:
+    """The ring part of the context-parallel degree ``enable_context_parallel`` applied to ``model`` (1 when none)."""
+    target = model.get_base_model() if hasattr(model, "get_base_model") else model
+    cfg = getattr(getattr(target, "_parallel_config", None), "context_parallel_config", None)
+    return (getattr(cfg, "ring_degree", 1) or 1) if cfg is not None else 1
+
+
+def require_even_split(model: Any, **lengths: int) -> None:
+    """Under context parallelism, fail with a readable message when a sequence axis does not split evenly.
+
+    diffusers' split hook asserts divisibility (an unlabelled ``AssertionError`` deep in a hook); the Primus models
+    call this first with the axes their ``_cp_plan`` splits (for example ``image_tokens=..., text_tokens=...``).
+    This function only checks; it never pads. A model that can pad to an even split without changing the attention
+    result (Qwen-Image text under Ulysses, with a mask) does so before calling it.
+    """
+    degree = active_cp_degree(model)
+    if degree == 1:
+        return
+    bad = {name: n for name, n in lengths.items() if n % degree}
+    if bad:
+        detail = ", ".join(f"{name}={n}" for name, n in bad.items())
+        raise ContextParallelUnsupported(
+            f"context parallelism splits these sequence axes evenly over {degree} ranks, but {detail} "
+            f"is not divisible by {degree}; choose a resolution / text length that divides by {degree}"
+        )
+
+
+def require_sdpa_for_mask(model: Any) -> None:
+    """Under context parallelism, refuse an attention mask on a configured attention backend that cannot take one.
+
+    A masked call is served by the diffusers kernel behind ``primus_diffusion_attention.backend`` ``flash`` / ``fp8``
+    (the Primus-Turbo kernels take no mask), and that kernel raises an opaque ``attn_mask is not supported``
+    ``ValueError`` from inside attention. Only the default ``sdpa`` backend runs a masked call under CP.
+    """
+    from primus.backends.diffusion.diffusers import options
+
+    backend = options.string("primus_diffusion_attention.backend", "sdpa")
+    if backend != "sdpa":
+        raise ContextParallelUnsupported(
+            f"{type(model).__name__} needs an attention mask under context parallelism (a prompt mask, or the "
+            f"padding of a text length that does not divide by the CP degree), and primus_diffusion_attention.backend="
+            f"{backend!r} cannot run a masked call; set primus_diffusion_attention.backend to 'sdpa'"
+        )
+
+
 def enable_context_parallel(
     model: Any, ulysses_degree: int, ring_degree: int = 1, mesh: Optional[Any] = None
 ) -> Any:
@@ -67,6 +123,12 @@ def enable_context_parallel(
     # (LoRA-wrapped) submodules the hooks attach to.
     target = model.get_base_model() if hasattr(model, "get_base_model") else model
     plan = resolve_plan(target)
+    heads = getattr(getattr(target, "config", None), "num_attention_heads", None)
+    if ulysses_degree > 1 and isinstance(heads, int) and heads % ulysses_degree:
+        raise ContextParallelUnsupported(
+            f"the Ulysses degree ({ulysses_degree}) must divide the number of attention heads ({heads}); "
+            f"choose parallelism.sp_size / ring_degree accordingly"
+        )
     from diffusers import ContextParallelConfig, ParallelConfig
 
     if mesh is None:
@@ -110,9 +172,9 @@ def _parallel_root_mesh(ulysses_degree: int, ring_degree: int) -> Optional[Any]:
 
 def cp_mean(value: Any, group: Any = None) -> Any:
     """Average a per-rank mean over ``group`` (pass the CP group; the default is the whole world, which also
-    averages data-parallel ranks). For logging: the result is detached. Needed only when the loss is computed
-    on a sequence shard; the Wan/Qwen/Flux plans gather the output before the loss, so every rank already
-    holds the full-sequence loss."""
+    averages data-parallel ranks). For logging: the result is detached. Needed only for a plan that computes
+    the loss on a sequence shard; the Wan/Qwen/Flux plans gather the output before the loss, so every rank
+    already holds the full-sequence loss and nothing in the trainer calls this."""
     import torch
     import torch.distributed as dist
 

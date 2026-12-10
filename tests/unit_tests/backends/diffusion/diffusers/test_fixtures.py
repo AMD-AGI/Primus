@@ -66,13 +66,13 @@ def test_fixtures_are_the_real_classes_with_no_hook_overridden(fixture_cls, real
 
 
 @pytest.mark.parametrize(
-    "make_model, cp", [(tm.tiny_wan, True), (tm.tiny_qwen_image, False)], ids=["wan", "qwen_image"]
+    "make_model, cp", [(tm.tiny_wan, True), (tm.tiny_qwen_image, True)], ids=["wan", "qwen_image"]
 )
 def test_hooks(make_model, cp):
     model = make_model()
     units = model.fsdp_wrap_units()
     assert len(units) == 2 and model.activation_checkpoint_units() == units
-    assert model.capabilities.cp is cp  # the real Qwen-Image class does not offer cp (token padding)
+    assert model.capabilities.cp is cp  # Qwen-Image offers cp (tests/qwen_image/test_cp_qwen_image.py)
     assert model.capabilities.lora
     assert model.export_map() is None
     assert model.cp_plan() is not None  # stock diffusers _cp_plan is exposed through the hook
