@@ -132,7 +132,9 @@ ddp_param_gather_after_optimizer: 0
 # first, dispatch their all-gathers, then step the rest. Helps when the first forward's
 # param all-gathers are exposed right after the optimizer step. Needs
 # ddp_param_gather_after_optimizer -1 or >= N and the precision-aware optimizer (it writes
-# the model params itself). 0 = off.
+# the model params itself) with Transformer Engine FusedAdam as the inner optimizer (the
+# only one supported); refused with optimizer_cpu_offload and a capturable optimizer
+# step. 0 = off; negative values are refused.
 optimizer_head_first: 0
 
 # tool
