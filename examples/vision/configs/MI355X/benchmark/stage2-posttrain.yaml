@@ -3,7 +3,7 @@ user_name: ${PRIMUS_USER:local}
 exp_name: ${PRIMUS_EXP_NAME:worldmirror-benchmark-stage2}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
-# WorldMirror benchmark, Stage 2 (Gaussian-splatting head). 400 steps on 8 GPUs, about 30 minutes.
+# WorldMirror benchmark, Stage 2 (Gaussian-splatting head). 400 steps on 8 GPUs.
 # Loads the Stage 1 weights (PRETRAINED_CKPT), freezes the geometry modules and trains only the Gaussian head.
 # Score: held-out novel-view PSNR, see examples/vision/README.md ("WorldMirror benchmark").
 # Needs gsplat: set VISION_BUILD_GSPLAT=1 on the first run.

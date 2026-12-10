@@ -9,7 +9,7 @@
 
 Scores (each is the mean of the last W held-out evals; W=10, i.e. the last 100 steps at eval every 10):
   stage1.geometry_score  held-out loss_all minus the two confidence terms (loss_conf_depth, loss_conf_point). Lower is better.
-                         = 5*(R + T + 0.5*FL) + depth(reg+grad) + point(reg+grad) + normal   (verified exact on ref2)
+                         = 5*(R + T + 0.5*FL) + depth(reg+grad) + point(reg+grad) + normal
   stage2.nvs_psnr        held-out novel-view PSNR on target views, dB. Higher is better. SSIM and LPIPS reported too.
 Convergence evidence:
   plateau   mean of the last 20% of held-out evals vs the mean of the preceding 20% (relative change, percent)

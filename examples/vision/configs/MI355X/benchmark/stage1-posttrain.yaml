@@ -3,7 +3,7 @@ user_name: ${PRIMUS_USER:local}
 exp_name: ${PRIMUS_EXP_NAME:worldmirror-benchmark-stage1}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
-# WorldMirror benchmark, Stage 1 (geometry). 1500 steps on 8 GPUs, about 90 minutes.
+# WorldMirror benchmark, Stage 1 (geometry). 1500 steps on 8 GPUs.
 # Score: held-out geometry score, see examples/vision/README.md ("WorldMirror benchmark").
 # Start from VGGT-1B weights renamed with examples/vision/convert_vggt_to_worldmirror.py (PRETRAINED_PATH).
 

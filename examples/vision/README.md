@@ -84,20 +84,19 @@ model. On one process the trainer leaves the model unsharded.
 
 ## WorldMirror benchmark
 
-`examples/vision/benchmark/` holds a two-hour WorldMirror benchmark on a 20%
-subset of HyperSim, built to be repeated with different seeds. Stage 1 runs 1500
-steps and Stage 2 runs 400, and each stage has one score on rooms held out from
-training:
+`examples/vision/benchmark/` holds a WorldMirror benchmark on a 20% subset of
+HyperSim, built to be repeated with different seeds. Stage 1 runs 1500 steps and
+Stage 2 runs 400, and each stage has one score on rooms held out from training:
 
 - **Geometry score** (Stage 1, lower is better): the held-out Stage 1 loss with
-  the two confidence terms removed. Pilot mean over 5 seeds: 0.4540.
+  the two confidence terms removed.
 - **Novel-view PSNR** (Stage 2, higher is better): the PSNR of rendered target
-  photos against the real ones. Pilot mean over 5 seeds: 20.34 dB.
+  photos against the real ones.
 
 The [benchmark README](benchmark/README.md) has the full detail: how both scores
-are calculated and why they were chosen, how the data was built, what a training
-step looks like in each stage, the loss curves, and the pilot results. The two
-parts below are the short version for trying the example.
+are calculated and why they were chosen, how the data was built, and what a
+training step looks like in each stage. The two parts below are the short version
+for trying the example.
 
 ### Dataset structure
 
@@ -191,8 +190,7 @@ python3 examples/vision/convert_vggt_to_worldmirror.py \
   /path/to/VGGT-1B/model.safetensors /data/vggt_as_worldmirror.safetensors
 ```
 
-**Step 3. Check the whole flow with a short run** (20 steps per stage, about 10
-minutes including start-up):
+**Step 3. Check the whole flow with a short run** (20 steps per stage):
 
 ```bash
 SEED=1 STAGE1_STEPS=20 STAGE2_STEPS=20 \
@@ -205,8 +203,7 @@ bash examples/vision/benchmark/run_worldmirror_benchmark.sh
 ```
 
 **Step 4. Run the benchmark** with the same command and without `STAGE1_STEPS`
-and `STAGE2_STEPS` (defaults 1500 and 400, about two hours). Change `SEED` and
-`OUT` for each seed.
+and `STAGE2_STEPS` (defaults 1500 and 400). Change `SEED` and `OUT` for each seed.
 
 **What the run script does:**
 
@@ -234,5 +231,4 @@ run_worldmirror_benchmark.sh
 | `logs/stage1.log`, `logs/stage2.log`, `logs/phase.log` | Trainer output and the run script's timeline |
 
 A run is clean when `score.json` shows no skipped steps, all values finite and
-`complete: true` for both stages. Compare `geometry_score` and `nvs_psnr` with the
-pilot means above.
+`complete: true` for both stages.
