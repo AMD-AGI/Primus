@@ -30,7 +30,7 @@ def test_resolve_infers_the_shard_dimension(rep, shard, cp):
 def test_coordinates_cover_the_world_once_and_keep_cp_consecutive(rep, shard, cp):
     dims = ParallelDims(rep, shard, cp)
     seen = {dims.coords(r) for r in range(dims.world_size)}
-    assert seen == set(itertools.product(range(rep), range(shard), range(cp)))
+    assert seen == set(itertools.product(range(rep), range(shard), range(cp), range(1)))
     for r in range(dims.world_size):
         assert dims.coords(r)[2] == r % cp  # CP ranks are consecutive
         assert dims.dp_rank(r) == r // cp
@@ -146,3 +146,53 @@ def test_ring_ulysses_cp_and_dp_shard_cp_groups_have_the_documented_ranks(fake_w
         assert dist.get_process_group_ranks(pm.dp_group) == [
             r for r in range(world) if r % dims.cp == rank % dims.cp
         ]
+
+
+# ---------------------------------------------------------------- tensor parallelism (tp innermost)
+def test_tp_is_the_innermost_dimension_and_peers_share_a_sample_stream():
+    """Golden layout for (replicate, shard, cp, tp) = (2, 1, 2, 2): rank = ((rep*1 + shard)*2 + cp)*2 + tp."""
+    dims = ParallelDims(2, 1, 2, tp=2)
+    assert dims.world_size == 8 and dims.dp_size == 2
+    assert [dims.coords(r) for r in range(8)] == [
+        (0, 0, 0, 0),
+        (0, 0, 0, 1),
+        (0, 0, 1, 0),
+        (0, 0, 1, 1),
+        (1, 0, 0, 0),
+        (1, 0, 0, 1),
+        (1, 0, 1, 0),
+        (1, 0, 1, 1),
+    ]
+    assert [dims.dp_rank(r) for r in range(8)] == [
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+    ]  # CP and TP peers read the same sample
+
+
+@pytest.mark.parametrize(
+    "rep,shard,cp,tp", [(1, 4, 1, 2), (2, 2, 1, 2), (1, 2, 2, 2), (1, 1, 1, 8), (2, 1, 2, 2)]
+)
+def test_tp_coordinates_cover_the_world_once(rep, shard, cp, tp):
+    dims = resolve_dims(rep * shard * cp * tp, dp_replicate=rep, cp=cp, tp=tp)
+    assert (dims.dp_shard, dims.tp) == (shard, tp)
+    seen = {dims.coords(r) for r in range(dims.world_size)}
+    assert seen == set(itertools.product(range(rep), range(shard), range(cp), range(tp)))
+    for r in range(dims.world_size):
+        assert dims.coords(r)[3] == r % tp  # a TP group is consecutive ranks
+    assert len({dims.dp_rank(r) for r in range(dims.world_size)}) == dims.dp_size
+
+
+def test_tp_infers_the_shard_dimension_and_checks_the_world():
+    assert resolve_dims(8, tp=2).dp_shard == 4
+    with pytest.raises(ValueError, match="not divisible"):
+        resolve_dims(8, tp=3)
+    with pytest.raises(ValueError, match="does not match"):
+        resolve_dims(8, dp_replicate=2, cp=2, dp_shard=3, tp=2)
+    with pytest.raises(ValueError, match=">= 1"):
+        resolve_dims(8, tp=0)
