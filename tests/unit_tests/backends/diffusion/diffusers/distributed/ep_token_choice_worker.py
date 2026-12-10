@@ -253,8 +253,8 @@ def _apply_mutant(name):
         orig = tc.exchange_counts
 
         def swapped(counts, group, ep):
-            send, recv, matrix = orig(counts, group, ep)
-            return recv, send, matrix
+            send, recv, matrix, lens = orig(counts, group, ep)
+            return recv, send, matrix, lens
 
         tc.exchange_counts = swapped
     elif name == "swap_bwd":
@@ -274,7 +274,7 @@ def _apply_mutant(name):
             local = counts.numel() // ep
             send = counts.view(ep, local).sum(1).tolist()
             matrix = [counts.view(ep, local)[0].tolist() for _ in range(ep)]  # "the peers send what I send"
-            return send, send, matrix
+            return send, send, matrix, counts.view(ep, local)[0]
 
         tc.exchange_counts = no_exchange
 

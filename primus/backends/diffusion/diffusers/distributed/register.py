@@ -18,6 +18,8 @@ from primus.backends.diffusion.diffusers.protocols import (
 
 for _hook in (
     ep.Fp32RouterBuildHook(),
+    ep.BmmExpertsBuildHook(),
+    ep.TokenChoiceBackendHook(),
     ep.EpBuildHook(),
     tp.TpBuildHook(),
     fsdp.ActivationCheckpointBuildHook(),

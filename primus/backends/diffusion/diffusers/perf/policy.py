@@ -128,6 +128,14 @@ class Facts:
     moe_router: bool = (
         False  #: the model declares an ``ep_plan()``: the fp32 router applies at any ``ep_size``
     )
+    token_choice: bool = (
+        False  #: ``primus_diffusion_moe.router: token_choice`` (any ``ep_size``): data-dependent dispatch, router replay under AC
+    )
+
+    @property
+    def moe_dispatch(self) -> bool:
+        """The expert all-to-all / token-choice dispatch is in play (what ``ep > 1`` meant before token-choice at ``ep_size`` 1)."""
+        return self.ep > 1 or self.token_choice
 
 
 @dataclass
@@ -289,9 +297,9 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
                 f"{K_FOLD}: true is refused with parallelism.pp_size > 1: a pipeline run clips with the global norm "
                 "(all-reduced over the stages) explicitly"
             )
-        if want and facts.ep > 1:
+        if want and facts.moe_dispatch:
             raise ValueError(
-                f"{K_FOLD}: true is refused with parallelism.ep_size > 1: the folded clip is not validated with the "
+                f"{K_FOLD}: true is refused with parallelism.ep_size > 1 or router: token_choice: the folded clip is not validated with the "
                 "expert parameters on a second mesh (the clip runs explicitly with the global norm)"
             )
         if want and impl == "torch":
@@ -308,8 +316,8 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             pin_reason=(
                 f"parallelism.pp_size {facts.pp} > 1: a pipeline run clips with the global norm explicitly"
                 if facts.pp > 1
-                else f"parallelism.ep_size {facts.ep} > 1: the folded clip is not validated with expert parameters on a second mesh"
-                if facts.ep > 1
+                else f"parallelism.ep_size {facts.ep} > 1 or router: token_choice: the folded clip is not validated with expert parameters on a second mesh"
+                if facts.moe_dispatch
                 else (
                     "optimizer.impl is torch (foreach AdamW), which does not honour grad_scale"
                     if impl == "torch"
@@ -340,9 +348,9 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
                 f"parallelism.tp_size {facts.tp} > 1: tp: not validated (per-block compile of DTensor parameters has "
                 "no evidence; an explicit primus_diffusion_compile.enable: true is refused at setup)"
             )
-        elif facts.ep > 1:
+        elif facts.moe_dispatch:
             reason = (
-                f"parallelism.ep_size {facts.ep} > 1: ep: the expert all-to-all and DTensor expert weights are not "
+                f"parallelism.ep_size {facts.ep} > 1 / router: token_choice: ep: the expert all-to-all and DTensor expert weights are not "
                 "validated under compile (an explicit primus_diffusion_compile.enable: true is refused at setup)"
             )
         elif facts.sharding in ("ddp", "zero1"):
@@ -403,9 +411,10 @@ def _resolve_sync_free(facts: Facts, impl: str, perf: bool, compile_on: bool = F
         blockers.append(
             "parallelism.pp_size > 1: the loss lives on the last pipeline stage and the schedule owns the step"
         )
-    if facts.ep > 1:
+    if facts.moe_dispatch:
         blockers.append(
-            "parallelism.ep_size > 1: the device-side gate is not validated with expert parameters on a second mesh"
+            "parallelism.ep_size > 1 or primus_diffusion_moe.router: token_choice: the device-side gate is not validated with expert "
+            "parameters on a second mesh, and the token-choice dispatch reads the expert counts on the host"
         )
     if impl == "torch":
         blockers.append(
