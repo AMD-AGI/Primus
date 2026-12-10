@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import fnmatch
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, Mapping, Optional, Sequence, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover
     import torch
@@ -64,6 +64,8 @@ class Capabilities:
     cp: bool = False  #: context (sequence) parallelism
     tp: bool = False  #: tensor parallelism
     ep: bool = False  #: expert parallelism
+    #: router kinds the model's MoE layers support under ``primus_diffusion_moe.router``
+    ep_routers: Tuple[str, ...] = ("expert_choice",)
     pp: bool = False  #: pipeline parallelism
     fp8: bool = False  #: FP8 linears / attention
     mx: bool = False  #: MXFP8 / MXFP4 linears

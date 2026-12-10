@@ -268,8 +268,13 @@ def _degree(value: Any) -> bool:
     return as_degree(value) > 1
 
 
-#: Config key -> test "is it requested". Keys are ``Capabilities`` fields.
-_CAPABILITY_REQUESTS = {**{k: _degree for k in DEGREE_REQUESTS}, **{k: as_flag for k in FLAG_REQUESTS}}
+#: Config key -> test "is it requested". Keys are ``Capabilities`` fields (``ep_router`` is checked against
+#: ``Capabilities.ep_routers`` in ``validate_requests``, at any ``ep_size``).
+_CAPABILITY_REQUESTS = {
+    **{k: _degree for k in DEGREE_REQUESTS},
+    **{k: as_flag for k in FLAG_REQUESTS},
+    "ep_router": lambda v: False,
+}
 
 
 def validate_requests(model_or_cls: Any, requests: Mapping[str, Any]) -> None:
@@ -289,6 +294,9 @@ def validate_requests(model_or_cls: Any, requests: Mapping[str, Any]) -> None:
         for key, value in requests.items()
         if value is not None and _CAPABILITY_REQUESTS[key](value) and not getattr(caps, key)
     ]
+    router = requests.get("ep_router")
+    if router is not None and router not in caps.ep_routers:
+        missing.append(f"primus_diffusion_moe.router: {router} (supports {list(caps.ep_routers)})")
     if missing:
         declared = ", ".join(declared_capabilities(caps)) or "none"
         raise RegistryError(

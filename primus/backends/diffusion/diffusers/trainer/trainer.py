@@ -21,7 +21,7 @@ from primus.backends.diffusion.diffusers.args import (
 from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
     config as _data_config,
 )
-from primus.backends.diffusion.diffusers.distributed.ep import ep_degree
+from primus.backends.diffusion.diffusers.distributed.ep import EpConfig, ep_degree
 from primus.backends.diffusion.diffusers.distributed.ep import (
     validate_ep as ep_validate,
 )
@@ -207,6 +207,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             "tp": tp_degree(args.sections["parallelism"]),
             "pp": pp_degree(args.sections["parallelism"]),
             "ep": ep_degree(args.sections["parallelism"]),
+            "ep_router": EpConfig.from_options().router,
         }
         # what the registered hooks need (precision -> fp8/mx, attention backend fp8 -> fp8); a bad value fails here
         for key, value in extension_points.capability_requests(None).items():
