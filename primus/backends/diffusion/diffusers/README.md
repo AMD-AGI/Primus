@@ -32,9 +32,9 @@ raises with a did-you-mean hint and the accepted list):
 * Context parallelism is configured in one place: `parallelism.sp_size` is the total degree, `parallelism.ring_degree` the ring part
   (Ulysses degree = `sp_size / ring_degree`). `primus_diffusion_attention.cp_ulysses_degree` / `cp_ring_degree` do not exist (use the
   two keys above); they fail validation as unknown keys.
-* EP is not supported on this path: `ep_size` (and the Megatron long names) raises. TP is `parallelism.tp_size` only (experimental,
-  opt-in) and PP is `parallelism.pp_size` only (experimental, opt-in, no interleaved schedules); other tensor- and
-  pipeline-parallel keys raise.
+* TP is `parallelism.tp_size` only (experimental, opt-in), PP is `parallelism.pp_size` only (experimental, opt-in, no
+  interleaved schedules) and EP is `parallelism.ep_size` only (experimental, opt-in; see
+  `docs/04-technical-guides/diffusion-models/diffusers/expert_parallel.md`); other tensor- and pipeline-parallel keys raise.
 * `runtime` and `metrics` top-level sections were never read and are rejected; use `primus_diffusion_resilience.*` and
   `primus_diffusion_metrics.*`.
 * A component that reads a new public key declares it at import with `args.declare_public_keys(section, key)` (a data source
