@@ -141,7 +141,10 @@ def test_bitwise_with_the_te_path_it_replaces(monkeypatch, vocab, round_once, re
     assert torch.equal(grad.view(torch.int16), ref_grad.view(torch.int16))
     assert not grad[3, 1].any()
     used = bitwise_check._results[("deferred_cross_entropy", vocab)]
-    if round_once is not None and round_once != mod.te_rounds_once():
+    te_round_once = mod.te_rounds_once()
+    if te_round_once is None and mod.te_defers_gradient():
+        te_round_once = True  # TE's split backward kernel builds the gradient in FP32 and rounds once
+    if round_once is not None and round_once != te_round_once:
         assert not used, "the other rounding must fail the first-call check and keep TE"
     else:
         require_bitwise(used, "deferred_cross_entropy")
