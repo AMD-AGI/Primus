@@ -16,6 +16,10 @@ Cases (``run(case=...)``):
   gradient all-reduce per step (counted by a comm hook) and trains like one micro-batch of 4x the size.
 * ``ddp_ac_skip``: DDP with ``activation_checkpointing`` and ``activation_checkpointing_skip_last_blocks: 1`` trains 3
   steps with the data-parallel mean loss equal to the single-process run's (``rtol 1e-5``).
+* ``ddp_options``: DDP with the hygiene defaults (``gradient_as_bucket_view``, ``parameters_as_bucket_view`` for zero1)
+  gives bit-identical losses and weights to the previous DDP (those kwargs dropped) and equals the single-process run;
+  a tiny ``ddp_bucket_cap_mb`` splits the reduce into several buckets without changing the result.
+* ``ddp_bf16_hook``: ``reduce_dtype: bfloat16`` makes every DDP gradient bucket go through ``bf16_compress_hook``.
 * ``zero1_resume``: a zero1 checkpoint at step 5 (consolidated on rank 0, written synchronously) restores exactly:
   steps 6-10 of a fresh engine are bit-equal to the uninterrupted run.
 """
@@ -34,6 +38,7 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models a
 
 LR = 1e-3
 STEPS = 10
+BF16_LOSS_RTOL = 1e-3  # bf16 gradient rounding: close, not identical (CPU noise margin; the bf16 mean is asserted exactly elsewhere)
 VARIANTS = (("ddp", "torch"), ("ddp", "auto"), ("zero1", "torch"), ("zero2", "torch"), ("zero3", "torch"))
 
 
@@ -58,6 +63,10 @@ def run(rank, world, port, case, result_dir):
                 "accumulation": _accumulation,
                 "zero1_resume": _zero1_resume,
                 "ddp_ac_skip": _ddp_ac_skip,
+                "ddp_options": _ddp_options,
+                "ddp_bf16_hook": _ddp_bf16_hook,
+                "ddp_bf16_matrix": _ddp_bf16_matrix,
+                "ddp_engine_to_guard": _ddp_engine_to_guard,
             }[case](rank, world, pm, result_dir)
         finally:
             set_parallel_mesh(None)
@@ -312,3 +321,249 @@ def _ddp_ac_skip(rank, world, pm, result_dir):
             out["loss"],
             ref_losses[step],
         )
+
+
+@contextlib.contextmanager
+def _previous_ddp():
+    """``DistributedDataParallel`` as it was built before the hygiene change: no bucket-view kwargs (DDP and ZeroRedundancyOptimizer)."""
+    import torch.nn.parallel as nnp
+
+    from primus.backends.diffusion.diffusers.distributed import ddp as ddp_mod
+
+    real = nnp.DistributedDataParallel
+
+    class Previous(real):
+        def __init__(self, *a, **k):
+            k.pop("gradient_as_bucket_view")
+            k.pop("bucket_cap_mb", None)  # unset in the defaults: not passed at all
+            super().__init__(*a, **k)
+
+    import torch.distributed.optim as dopt
+
+    real_zero = dopt.ZeroRedundancyOptimizer
+
+    class PreviousZero(real_zero):
+        def __init__(self, *a, **k):
+            k["parameters_as_bucket_view"] = False  # the previous zero1: per-parameter broadcast
+            super().__init__(*a, **k)
+
+    nnp.DistributedDataParallel = Previous
+    dopt.ZeroRedundancyOptimizer = PreviousZero
+    try:
+        yield ddp_mod
+    finally:
+        nnp.DistributedDataParallel = real
+        dopt.ZeroRedundancyOptimizer = real_zero
+
+
+def _run_steps(engine, rank, world, steps):
+    out_losses = []
+    for step in range(steps):
+        engine.optimizer_zero_grad()
+        out = engine.forward_backward_batch(_sample(step * world + rank), _loss)
+        engine.optimizer_step()
+        out_losses.append(out["loss"])
+    return out_losses
+
+
+def _ddp_options(rank, world, pm, result_dir):
+    from primus.backends.diffusion.diffusers.distributed.ddp import ddp_of
+
+    steps = 5
+    for sharding in ("ddp", "zero1"):
+        with _previous_ddp():
+            old = _engine(sharding, "torch", pm)
+            old_losses = _run_steps(old, rank, world, steps)
+            old_params = _params(old)
+        new = _engine(sharding, "torch", pm)
+        assert ddp_of(new.module).gradient_as_bucket_view is True
+        assert getattr(new.optimizer, "parameters_as_bucket_view", None) == (
+            True if sharding == "zero1" else None
+        )
+        new_losses = _run_steps(new, rank, world, steps)
+        assert new_losses == old_losses, (sharding, new_losses, old_losses)
+        new_params = _params(new)
+        assert all(torch.equal(new_params[n], old_params[n]) for n in new_params), sharding
+
+        small = _engine(sharding, "torch", pm, parallel_extra={"ddp_bucket_cap_mb": 0.001})
+        counter = _count_allreduces(small)
+        small_losses = _run_steps(small, rank, world, steps)
+        assert counter.calls > steps, (sharding, counter.calls)  # more than one bucket per step
+        for a, b in zip(small_losses, old_losses):
+            assert abs(a - b) <= 1e-5 * abs(b), (sharding, a, b)
+        sp = _params(small)
+        assert all(torch.allclose(sp[n], old_params[n], rtol=1e-4, atol=1e-5) for n in sp), sharding
+
+
+def _ddp_bf16_hook(rank, world, pm, result_dir):
+    from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+
+    steps = 4
+    seen = []
+    real = default_hooks.bf16_compress_hook
+
+    def spy(state, bucket):
+        seen.append(bucket.buffer().dtype)
+        return real(state, bucket)
+
+    default_hooks.bf16_compress_hook = spy
+    try:
+        engine = _engine("ddp", "torch", pm, parallel_extra={"reduce_dtype": "bfloat16"})
+        bf16_losses = _run_steps(engine, rank, world, steps)
+    finally:
+        default_hooks.bf16_compress_hook = real
+    assert len(seen) == steps and set(seen) == {torch.float32}, seen
+    assert all(p.grad is None or p.grad.dtype == torch.float32 for p in engine.module.parameters())
+    ref = _engine("ddp", "torch", pm)  # default reduce_dtype: fp32 all-reduce, bf16 hook not registered
+    ref_losses = _run_steps(ref, rank, world, steps)
+    for a, b in zip(bf16_losses, ref_losses):
+        assert abs(a - b) <= BF16_LOSS_RTOL * abs(b), (a, b)  # bf16 gradient rounding: close, not identical
+
+
+def _spy_bf16_hook(seen):
+    """Replace torch's ``bf16_compress_hook`` by a spy that records the bucket dtypes; returns the restore function."""
+    from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+
+    real = default_hooks.bf16_compress_hook
+
+    def spy(state, bucket):
+        seen.append(bucket.buffer().dtype)
+        return real(state, bucket)
+
+    default_hooks.bf16_compress_hook = spy
+
+    def restore():
+        default_hooks.bf16_compress_hook = real
+
+    return restore
+
+
+def _bf16_mean(local_grads, world):
+    """The bf16 hook by hand, in torch's order (``_compress_hook``): each gradient is cast to bf16, then divided by the
+    world size in bf16; the parts are summed in bf16. Valid at any world size."""
+    total = None
+    for g in local_grads:
+        part = g.to(torch.bfloat16).div_(world)
+        total = part if total is None else total + part
+    return total.to(torch.float32)
+
+
+def _gather_local(grad):
+    out = [torch.zeros_like(grad) for _ in range(dist.get_world_size())]
+    dist.all_gather(out, grad.contiguous())
+    return out
+
+
+def _ddp_bf16_matrix(rank, world, pm, result_dir):
+    """The bf16 hook with zero1 and with gradient accumulation (``no_sync``): one reduce per step, fp32 buckets and
+    gradients, and the reduced gradient equals the bf16 mean of the ranks' fp32 local gradients computed by hand.
+    """
+    extra = {"reduce_dtype": "bfloat16"}
+    accum = 3
+    for sharding in ("ddp", "zero1"):
+        # reduced gradients of one step of `accum` micro-batches, no_sync on all but the last
+        seen = []
+        restore = _spy_bf16_hook(seen)
+        try:
+            engine = _engine(sharding, "torch", pm, parallel_extra=extra)
+            engine.optimizer_zero_grad()
+            for micro in range(accum):
+                ctx = engine.no_sync() if micro < accum - 1 else contextlib.nullcontext()
+                with ctx:
+                    engine.forward_backward_batch(
+                        _sample(micro * world + rank), _loss, loss_scale=1.0 / accum
+                    )
+        finally:
+            restore()
+        assert seen == [torch.float32], (
+            sharding,
+            seen,
+        )  # one bucket, one bf16 reduce per step (not per micro-batch)
+        reduced = {
+            n: p.grad.detach().clone() for n, p in engine.module.named_parameters() if p.grad is not None
+        }
+        assert reduced and all(g.dtype == torch.float32 for g in reduced.values()), sharding
+
+        # reference: the same micro-batches with no reduce at all (every micro-batch under no_sync): local fp32 grads
+        ref = _engine(sharding, "torch", pm)
+        ref.optimizer_zero_grad()
+        for micro in range(accum):
+            with ref.no_sync():
+                ref.forward_backward_batch(_sample(micro * world + rank), _loss, loss_scale=1.0 / accum)
+        for n, p in ref.module.named_parameters():
+            if p.grad is None:
+                continue
+            expected = _bf16_mean(_gather_local(p.grad.detach().clone()), world)
+            assert torch.equal(reduced[n], expected), (sharding, n, (reduced[n] - expected).abs().max())
+
+        # optimizer step on the reduced grads, then a few more steps: every rank keeps identical weights (zero1
+        # broadcasts each partition's update) and the loss stays close to the fp32-reduce run
+        engine.optimizer_step()
+        for n, t in _params(engine).items():
+            gathered = _gather_local(t)
+            assert all(torch.equal(gathered[0], g) for g in gathered), (sharding, n)
+
+    # training: zero1 + bf16 hook is called once per step and tracks the zero1 fp32-reduce run
+    seen = []
+    restore = _spy_bf16_hook(seen)
+    try:
+        bf16 = _engine("zero1", "torch", pm, parallel_extra=extra)
+        bf16_losses = _run_steps(bf16, rank, world, 4)
+    finally:
+        restore()
+    assert seen == [torch.float32] * 4, seen
+    fp32 = _engine("zero1", "torch", pm)
+    fp32_losses = _run_steps(fp32, rank, world, 4)
+    for a, b in zip(bf16_losses, fp32_losses):
+        assert abs(a - b) <= BF16_LOSS_RTOL * abs(b), (a, b)
+
+
+def _ddp_engine_to_guard(rank, world, pm, result_dir):
+    """``DiffusersEngine.to`` (a device move rebinds ``param.data``) is refused under ddp / zero1; zero1 also refuses
+    trainable parameters of mixed dtypes (the flat per-rank bucket assumes one)."""
+    import pytest
+
+    for sharding in ("ddp", "zero1"):
+        engine = _engine(sharding, "torch", pm)
+        before = {n: p.data_ptr() for n, p in engine.module.named_parameters()}
+        with pytest.raises(NotImplementedError, match=f"sharding {sharding}"):
+            engine.to("cpu")
+        with pytest.raises(NotImplementedError, match="not supported"):
+            engine.to("cpu", model=True, optimizer=False, grad=False)
+        assert {n: p.data_ptr() for n, p in engine.module.named_parameters()} == before  # nothing was moved
+        engine.to("cpu", model=False, optimizer=True, grad=False)  # optimizer-state-only moves stay allowed
+
+    # the move must reach the state that exists: zero1's lives in ``optimizer.optim``, not in ``optimizer.state``
+    # (device "meta" differs from the cpu run, so a no-op move is visible)
+    for sharding in ("ddp", "zero1"):
+        engine = _engine(sharding, "torch", pm)
+        _run_steps(engine, rank, world, 1)
+        inner = getattr(engine.optimizer, "optim", engine.optimizer)
+        tensors = [v for st in inner.state.values() for v in st.values() if torch.is_tensor(v)]
+        assert tensors and all(t.device.type == "cpu" for t in tensors), sharding
+        engine.to("meta", model=False, optimizer=True, grad=False)
+        assert all(
+            v.device.type == "meta" for st in inner.state.values() for v in st.values() if torch.is_tensor(v)
+        ), sharding
+
+    from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+    from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
+
+    for sharding, raises in (("ddp", False), ("zero1", True)):
+        options.load(
+            {
+                "primus_diffusion_parallel": {"sharding": sharding},
+                "primus_diffusion_attention": {"backend": "sdpa"},
+            }
+        )
+        set_parallel_mesh(pm)
+        model = tm.TinyWan(**dict(tm.WAN_CONFIG, num_attention_heads=2))
+        first = next(model.parameters())
+        first.data = first.data.to(torch.bfloat16)
+        engine = DiffusersEngine(model, EngineConfig(lr=LR, device="cpu", optimizer_impl="torch"))
+        if raises:
+            with pytest.raises(ValueError, match="one dtype"):
+                engine.initialize()
+        else:
+            engine.initialize()
