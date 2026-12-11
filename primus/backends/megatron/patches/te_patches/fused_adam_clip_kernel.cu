@@ -83,6 +83,11 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
   if (model_param != nullptr) model_param += elem_offset;
   const int n_this = static_cast<int>(
       min(sizes[tensor_idx] - elem_offset, static_cast<int64_t>(chunk_size)));
+  // Optimizer shards can be views at any element offset of a flat buffer; the 16-byte vector path needs every
+  // operand 16-byte aligned (as TE's kernels check), else this chunk takes the per-element path.
+  const bool aligned = ((reinterpret_cast<uintptr_t>(grad) | reinterpret_cast<uintptr_t>(param) |
+                         reinterpret_cast<uintptr_t>(exp_avg) | reinterpret_cast<uintptr_t>(exp_avg_sq)) &
+                        15) == 0;
   __shared__ float grad_scale_shared;
   if (threadIdx.x == 0) {
     const float clip_coeff = max_norm / (*grad_norm + 1.0e-6f);
@@ -98,7 +103,7 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
     float p[kIlp] = {};
     float m[kIlp] = {};
     float v[kIlp] = {};
-    const bool vectorized = i + kIlp <= n_this;
+    const bool vectorized = aligned && i + kIlp <= n_this;
 
     if (vectorized) {
       const float4 p0 = *reinterpret_cast<const float4*>(param + i);
