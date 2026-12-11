@@ -432,10 +432,11 @@ class KimiK3Layer(TransformerLayer):
         check against ``(MoELayer, TEGroupedMLP, SequentialMLP)``
         (``transformer_layer.py``), so ``StableLatentMoE`` -- a
         ``MoELayer`` subclass -- does not match and silently falls back to
-        ``get_default_pg_collection()`` (``moe_layer.py``). A
-        ``issubclass`` test is what makes the explicitly-threaded groups
-        reach it. The adjacent ``isinstance`` does match, so
-        ``is_moe_layer`` would have come out right either way.
+        ``get_default_pg_collection()`` (``moe_layer.py``).
+        :func:`_is_moe_layer_class` is what makes the explicitly-threaded
+        groups reach it, and reach ``KimiK3MegaMoE``, which subclasses
+        ``PrimusTurboMegaMoELayer`` rather than ``MoELayer``; ``is_moe_layer``
+        uses the same test.
         """
         kwargs = {}
         module = getattr(mlp_spec, "module", mlp_spec)

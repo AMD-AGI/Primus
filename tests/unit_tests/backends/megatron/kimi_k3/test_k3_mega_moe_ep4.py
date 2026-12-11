@@ -17,30 +17,39 @@ from copy import copy
 from types import SimpleNamespace
 
 import pytest
-import torch
-import torch.distributed as dist
-from megatron.core import parallel_state
-from megatron.core.extensions.transformer_engine import TENorm
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
-from megatron.core.transformer.mlp import MLPSubmodules
-from megatron.core.transformer.moe.experts import SequentialMLP
-from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
-from megatron.core.transformer.spec_utils import ModuleSpec
-from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.training.global_vars import set_args
-from megatron.training.initialize import _set_random_seed
-from torch.testing._internal.common_distributed import (
+
+torch = pytest.importorskip("torch")
+pytest.importorskip(
+    "megatron.core.transformer.module",
+    reason="megatron.core is not importable in this environment",
+)
+
+import torch.distributed as dist  # noqa: E402
+from megatron.core import parallel_state  # noqa: E402
+from megatron.core.extensions.transformer_engine import TENorm  # noqa: E402
+from megatron.core.process_groups_config import ProcessGroupCollection  # noqa: E402
+from megatron.core.tensor_parallel.layers import (  # noqa: E402
+    ColumnParallelLinear,
+    RowParallelLinear,
+)
+from megatron.core.transformer.mlp import MLPSubmodules  # noqa: E402
+from megatron.core.transformer.moe.experts import SequentialMLP  # noqa: E402
+from megatron.core.transformer.moe.shared_experts import SharedExpertMLP  # noqa: E402
+from megatron.core.transformer.spec_utils import ModuleSpec  # noqa: E402
+from megatron.core.transformer.transformer_config import TransformerConfig  # noqa: E402
+from megatron.training.global_vars import set_args  # noqa: E402
+from megatron.training.initialize import _set_random_seed  # noqa: E402
+from torch.testing._internal.common_distributed import (  # noqa: E402
     MultiProcessTestCase,
     skip_if_lt_x_gpu,
 )
-from torch.testing._internal.common_utils import (
+from torch.testing._internal.common_utils import (  # noqa: E402
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
 )
 
-from primus.core.utils.gpu_arch import is_gfx1250
+from primus.core.utils.gpu_arch import is_gfx1250  # noqa: E402
 
 if not torch.cuda.is_available() or not is_gfx1250():
     pytest.skip("Kimi K3 MegaMoE (situ) is gfx1250 only", allow_module_level=True)
@@ -65,7 +74,7 @@ from primus.backends.megatron.core.transformer.kimi_k3.situ_activation import (
 
 # Kimi K3.1 Pro (primus/configs/models/megatron/kimi_k3.yaml, kimi_k3_base.yaml)
 HIDDEN, LATENT, FFN, SHARED_FFN, EXPERTS, TOPK = 7168, 3584, 3072, 6144, 896, 16
-# the recipe's micro-batch: MBS 2 x seq 4096 tokens per rank
+# the token count of the recipe's micro-batch (MBS 2 x seq 4096) per rank, as one sequence at batch 1
 SEQ, BATCH = 8192, 1
 COS_FLOOR, REL_CEIL = 0.99, 2e-2
 

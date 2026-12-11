@@ -220,7 +220,8 @@ modules:
       # Primus-Turbo's fused MegaMoE layer (dispatch, experts with situ, combine) in place of the
       # dispatcher and grouped experts. Needs a Primus-Turbo whose MegaMoE computes situ (building
       # the model raises otherwise) and has the gather fix; Primus-Turbo#793 has both (without
-      # the fix the experts can read wrong rows, with no error).
+      # the fix the experts can read wrong rows, with no error). Its routed-expert checkpoint keys
+      # differ from the grouped experts', so checkpoints do not load across a PRIMUS_MEGA_MOE switch.
       use_turbo_mega_moe: ${PRIMUS_MEGA_MOE:true}
       moe_shared_expert_overlap: false
       moe_use_fused_router_with_aux_score: false

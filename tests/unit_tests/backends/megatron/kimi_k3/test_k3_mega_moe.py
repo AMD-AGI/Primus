@@ -27,6 +27,7 @@ pytest.importorskip(
 )
 
 import megatron.training  # noqa: E402
+from megatron.core.transformer.mlp import MLP  # noqa: E402
 from megatron.core.transformer.spec_utils import ModuleSpec  # noqa: E402
 from megatron.core.transformer.transformer_config import TransformerConfig  # noqa: E402
 
@@ -152,6 +153,9 @@ class _Router(torch.nn.Module):
         assert hidden_states.shape[-1] == HIDDEN  # the router scores the full-width hidden state
         return torch.rand(hidden_states.shape[0] * hidden_states.shape[1], EXPERTS), None
 
+    def set_layer_number(self, layer_number):
+        self.layer_number = layer_number
+
 
 class _UnitNorm(torch.nn.Module):
     """A norm that a linear layer cannot commute with, so its place before fc2 shows."""
@@ -261,6 +265,31 @@ def test_layer_refuses_mxfp8_experts(k3_mega_moe, args):
     args.turbo_mega_moe_precision = "mxfp8"
     with pytest.raises(ValueError, match="turbo_mega_moe_precision"):
         _build(k3_mega_moe)
+
+
+def test_kimi_k3_layer_builds_mega_moe_as_an_moe_layer(k3_mega_moe, args):
+    """``KimiK3Layer`` finds the MegaMoE layer class by its module name (importing the module imports Primus-Turbo);
+    were the name stale, ``KimiK3MegaMoE`` would be built as a dense FFN without the expert-parallel group."""
+    from primus.backends.megatron.core.models.kimi_k3 import kimi_k3_block
+
+    assert kimi_k3_block._MEGA_MOE_MODULE == k3_mega_moe.PrimusTurboMegaMoELayer.__module__
+    assert kimi_k3_block._is_moe_layer_class(k3_mega_moe.KimiK3MegaMoE)
+    assert kimi_k3_block._is_moe_layer_class(StableLatentMoE)
+    assert not kimi_k3_block._is_moe_layer_class(MLP)
+
+    submodules = StableLatentMoESubmodules(
+        experts=None, shared_experts=_shared_experts, router=_Router, latent_norm=ModuleSpec(module=_UnitNorm)
+    )
+    pg_collection = SimpleNamespace(ep=_EPGroup())
+    owner = SimpleNamespace(config=_config(), is_mtp_layer=True, layer_number=3)
+    mlp = kimi_k3_block.KimiK3Layer._build_mlp(
+        owner,
+        ModuleSpec(module=k3_mega_moe.KimiK3MegaMoE, submodules=submodules),
+        pg_collection=pg_collection,
+    )
+    assert mlp.ep_group is pg_collection.ep
+    assert mlp.is_mtp_layer
+    assert mlp.layer_number == mlp.router.layer_number == 3
 
 
 @pytest.mark.parametrize("model_type, patched", [("kimi_k3", False), ("deepseek_v3", True)])

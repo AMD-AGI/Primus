@@ -61,6 +61,7 @@ models:
 | `rampup_batch_size` | `null` | Optional batch-size ramp schedule string / config. |
 | `decrease_batch_size_if_needed` | `false` | Allow shrinking batch if memory is insufficient. |
 | `check_for_nan_in_loss_and_grad` | `true` | Abort on NaNs in loss or gradients. |
+| `defer_nan_check` | *(removed)* | Removed with its patch; Megatron's own NaN / Inf checks (`check_for_nan_in_loss_and_grad`) still run. Primus no longer reads this key. |
 | `check_for_spiky_loss` | `false` | Detect abnormal loss spikes. |
 | `check_for_large_grads` | `false` | Detect abnormally large gradients. |
 | `make_vocab_size_divisible_by` | `128` | Pads vocabulary size for efficient kernels / partitioning. |
@@ -598,6 +599,7 @@ models:
 | `use_deprecated_20241209_moe_layer` | `false` | *Primus:* legacy MoE layer implementation. |
 | `moe_router_force_load_balancing_type` | `even` | *Primus:* Control the force load balancing type for the MoE router. Choices: even, uniform. |
 | `moe_router_triton_gemm` | `false` | *Primus:* run an FP32 router's gating GEMM and its backward on Triton kernels, as accurate as Megatron's FP32 GEMMs (BF16 input and weight, no bias, 16-256 experts, hidden a multiple of 256; other calls keep Megatron's path). Not together with `moe_router_bwd_bf16`. |
+| `moe_router_fwd_flydsl` | *(removed)* | Removed with its gfx1250 FlyDSL kernel; an FP32 router's logits GEMM is Megatron's again unless `moe_router_triton_gemm` is set. Primus no longer reads this key. |
 
 
 ### 10.7 Logit softcapping (Primus / Grok-style)

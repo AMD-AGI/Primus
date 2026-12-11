@@ -500,3 +500,84 @@ def test_kernel_grad_prescale_matches_prescaled_grad():
 
     for got, want in zip(step(grad, 0.25), step(grad * 0.25, 1.0)):
         torch.testing.assert_close(got, want, rtol=1e-6, atol=1e-7)
+
+
+_ADAM = dict(lr=3e-4, beta1=0.9, beta2=0.95, eps=1e-8, step=7, mode=1, bias_correction=1, weight_decay=0.1)
+
+
+def _four_list_state(sizes, seed):
+    """BF16 grads and moments with FP32 params (TE's four-list path) for tensors of ``sizes``."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    lists = [[], [], [], []]
+    for n in sizes:
+        lists[0].append((1e-3 * torch.randn(n, generator=g)).to("cuda", torch.bfloat16))
+        lists[1].append((0.02 * torch.randn(n, generator=g)).cuda())
+        lists[2].append((1e-4 * torch.randn(n, generator=g)).to("cuda", torch.bfloat16))
+        lists[3].append((1e-8 * torch.rand(n, generator=g)).to("cuda", torch.bfloat16))
+    return lists
+
+
+def _te_step(lists):
+    # transformer_engine_torch is importable only once transformer_engine.pytorch has loaded it
+    pytest.importorskip("transformer_engine.pytorch")
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.optimizers import multi_tensor_applier
+
+    noop = torch.zeros(1, dtype=torch.int, device="cuda")
+    a = _ADAM
+    multi_tensor_applier(
+        tex.multi_tensor_adam, noop, lists, a["lr"], a["beta1"], a["beta2"], a["eps"], a["step"], a["mode"],
+        a["bias_correction"], a["weight_decay"],
+    )  # fmt: skip
+
+
+def _fused_step(lists, grad_norm, max_norm=1.0, chunk_size=2048 * 32):
+    metadata = _build_metadata(chunk_size, lists)
+    a = _ADAM
+    _load_extension().fused_adam_clip(
+        *metadata[:5], chunk_size, a["lr"], a["beta1"], a["beta2"], a["eps"], a["step"], a["mode"],
+        a["bias_correction"], a["weight_decay"], *metadata[5:],
+        torch.tensor([grad_norm], dtype=torch.float32, device="cuda"), max_norm, 1.0,
+    )  # fmt: skip
+
+
+def _clone(lists):
+    return [[t.clone() for t in tensors] for tensors in lists]
+
+
+def _assert_same_bits(ref, got):
+    for name, r, g in zip(("grad", "param", "exp_avg", "exp_avg_sq"), ref, got):
+        for i, (a, b) in enumerate(zip(r, g)):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"{name}[{i}] differs"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernel_matches_te_without_clipping():
+    """A norm below max_norm: coefficient 1, so every output must equal TE's ``multi_tensor_adam`` bit for bit;
+    sizes cover the 8-wide vector path, its tail and a tensor over one chunk."""
+    ref = _four_list_state([8, 13, 4096 + 5, 2048 * 32 + 24], seed=0)
+    got = _clone(ref)
+    _te_step(ref)
+    _fused_step(got, grad_norm=0.5)
+    _assert_same_bits(ref, got)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernel_matches_te_on_misaligned_shards():
+    """Distributed-optimizer shards are views at any element offset of a flat buffer: views 1 and 3 elements in
+    (2 and 6 bytes past a 16-byte boundary for BF16, 4 and 12 for FP32) must still match TE's
+    ``multi_tensor_adam`` bit for bit."""
+    sizes = [4096 + 7, 2048 * 32 + 3]
+    full = _four_list_state([n + 3 for n in sizes], seed=2)
+    ref = _clone(full)
+    got = _clone(full)
+
+    def views(lists, offset):
+        return [[t[offset : offset + n] for t, n in zip(tensors, sizes)] for tensors in lists]
+
+    for offset in (1, 3):
+        ref_v, got_v = views(ref, offset), views(got, offset)
+        assert all(t.data_ptr() % 16 for tensors in got_v for t in tensors)
+        _te_step(ref_v)
+        _fused_step(got_v, grad_norm=0.5)
+    _assert_same_bits(ref, got)

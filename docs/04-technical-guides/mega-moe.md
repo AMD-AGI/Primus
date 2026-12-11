@@ -143,9 +143,14 @@ projection) with `situ` experts. It needs a Primus-Turbo whose MegaMoE computes 
 (as the Kimi K3 recipes set it, so the grouped experts compute `situ` too), bf16 and
 `1 < expert_model_parallel_size <= 8`; otherwise building the model raises.
 
-Unsupported (each raises an error): sequence-level / global aux loss, z-loss, sinkhorn, and input
-jitter (only the standard `aux_loss` is supported); aux-loss-free expert bias
-(`enable_expert_bias=True` raises `NotImplementedError`).
+MegaMoE checkpoints the routed experts as one `experts.fc1_weight.weight` and one
+`experts.fc2_weight.weight` tensor, sharded on the expert axis, whereas the grouped experts of the
+DeepEP / alltoall path save a `linear_fc1` / `linear_fc2` weight per expert. A checkpoint saved with
+`use_turbo_mega_moe` on does not load with it off, or the other way round (Kimi K3 included).
+
+Routing features (the load-balancing loss type, z-loss, input jitter, aux-loss-free expert bias) are
+left to the router, as in Megatron's `MoELayer`; of these the layer rejects only sinkhorn load
+balancing (`moe_router_load_balancing_type: sinkhorn`).
 
 ### Router force load balancing (`moe_router_force_load_balancing_type`)
 
