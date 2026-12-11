@@ -165,7 +165,8 @@ def vision_weight_bytes(a):
     this estimate ignores (an upper bound under FSDP). ``(0, 0)`` without the tower."""
     if not config_flag(a, "muse_spark_vision", False):
         return 0, 0
-    width = _weight_and_grad_bytes(a)[0]
+    # muse_spark_vision_fp32 keeps the tower's weights fp32 in a bf16 model
+    width = 4 if config_flag(a, "muse_spark_vision_fp32", False) else _weight_and_grad_bytes(a)[0]
     split, replicated = vision_param_split(resolve_vision_fields(a))
     return split * width, replicated * width
 

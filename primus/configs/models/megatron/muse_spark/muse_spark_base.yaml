@@ -99,6 +99,7 @@ expert_tensor_parallel_size: 1     # post_expert_norm needs the full expert outp
 muse_spark_vision: false
 muse_spark_vision_num_layers: null       # a depth cut of the tower (its first layers); null: all
 muse_spark_vision_trainable: false      # train the tower and projector (SFT image_qa); false: frozen
+muse_spark_vision_fp32: false        # keep the tower fp32 in a bf16 model (its bf16 gradients are noise)
 muse_spark_vision_linear_backend: local  # local (Megatron's parallel linears, torch LayerNorm) or te
 muse_spark_vision_fields: null           # the tower's sizes; null: the loaded checkpoint's record (required then)
 muse_spark_image_token_id: 200092        # image placeholder (forward_with_images merges features there)

@@ -30,7 +30,7 @@ from tests.unit_tests.backends.megatron.muse_spark.test_muse_spark_vision import
 IMAGE, VIDEO, AUDIO = 100, 101, 102
 
 
-def _model(monkeypatch, fields, trainable):
+def _model(monkeypatch, fields, trainable, **extra):
     """MuseSparkModel's own __init__ with the GPT build stubbed (as test_muse_spark_vision's
     _model_with_vision), the tower trainable or not."""
     import importlib.util
@@ -59,6 +59,7 @@ def _model(monkeypatch, fields, trainable):
         muse_spark_vision=True,
         muse_spark_vision_fields=fields,
         muse_spark_vision_trainable=trainable,
+        **extra,
     )
     m = msm.MuseSparkModel(cfg)
     m.config.sequence_parallel = False
@@ -146,6 +147,24 @@ def test_the_tower_is_trained_only_when_asked(_one_rank, monkeypatch):
     assert all(p.requires_grad for p in trained.vision.parameters()) and trained.vision.training
     trained.eval()
     assert not trained.vision.training
+
+
+def test_an_fp32_tower_stays_fp32_in_a_bf16_model(_one_rank, monkeypatch):
+    hf, cfg = _hf_model()
+    fields = vision_fields_from_hf(cfg.to_dict())
+    model = _model(monkeypatch, fields, trainable=True, muse_spark_vision_fp32=True)
+    model.bfloat16()  # Float16Module's blanket cast
+    assert all(p.dtype == torch.float32 for p in model.vision.parameters())
+    model.train()
+    px = torch.randn(int(GRID.prod(-1).sum()), 24).bfloat16()  # Float16Module casts the inputs too
+    feats = model.vision(px, GRID)
+    assert feats.dtype == torch.float32
+    feats.sum().backward()
+    assert all(p.grad is not None and p.grad.dtype == torch.float32 for p in model.vision.parameters())
+    # without the flag the tower follows the cast
+    plain = _model(monkeypatch, fields, trainable=True)
+    plain.bfloat16()
+    assert all(p.dtype == torch.bfloat16 for p in plain.vision.parameters())
 
 
 def test_the_config_refuses_a_trainable_tower_without_the_tower():

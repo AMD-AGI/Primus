@@ -177,6 +177,13 @@ class MuseSparkTransformerConfig(TransformerConfig):
     the training ``forward`` as ``pixel_values`` / ``image_grid_thw`` (the SFT image-QA path);
     a micro-batch without images still runs a zero-weight pass through the tower so its
     gradient buckets reduce. False (the default): the tower is frozen."""
+    muse_spark_vision_fp32: bool = False
+    """Keep the vision tower and its projector in fp32 (with ``muse_spark_vision``): their
+    parameters, compute and gradients, through ``Float16Module``'s bf16 cast; the features are
+    cast to the decoder's dtype where they are merged. The released tower is numerically
+    fragile in bf16: against fp32, HF's own bf16 tower gives 13 % feature error and a median
+    92 % error in the tower's parameter gradients, so training it in bf16 trains it on rounding
+    noise. About 1.9B parameters: weights 4 instead of 2 bytes each."""
 
     muse_spark_vision_linear_backend: str = "local"
     """The vision tower's linears and norms: ``local`` (Megatron's column / row parallel
@@ -211,6 +218,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_triton_softcap",
             "muse_spark_vision",
             "muse_spark_vision_trainable",
+            "muse_spark_vision_fp32",
             "embedding_norm",
             "window_size_is_hf_sliding_window",
         ):
@@ -250,6 +258,8 @@ class MuseSparkTransformerConfig(TransformerConfig):
         else:
             self.muse_spark_vision_fields = check_vision_fields(vf) if vision_fields_set(vf) else None
             self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
+        if self.muse_spark_vision_fp32 and not self.muse_spark_vision:
+            raise ValueError("muse_spark_vision_fp32 needs muse_spark_vision: true (the tower is not built)")
         if self.muse_spark_vision_trainable and not self.muse_spark_vision:
             raise ValueError(
                 "muse_spark_vision_trainable needs muse_spark_vision: true (the tower is not built)"
