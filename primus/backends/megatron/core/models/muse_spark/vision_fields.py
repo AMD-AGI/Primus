@@ -24,6 +24,7 @@ import socket
 import warnings
 
 from primus.backends.megatron.core.models.muse_spark.number_utils import (
+    check_placeholder_ids,
     parse_int,
     require_positive_int,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "VISION_RECORD",
     "check_vision_fields",
     "same_vision_sizes",
+    "read_record_placeholder_ids",
     "read_vision_record",
     "remove_vision_record",
     "write_vision_record",
@@ -194,7 +196,8 @@ def vision_fields_from_hf(cfg: dict) -> dict:
 
 def _coerce(name, value, kind, where):
     """``value`` as ``kind`` (int: ``number_utils.parse_int``, an integral number, not a bool;
-    float: any finite number, not a bool), or ValueError naming ``name`` and ``where``."""
+    float: any finite number, not a bool, or its text: PyYAML's SafeLoader reads ``1e-5``
+    without a dot as a string), or ValueError naming ``name`` and ``where``."""
     bad = (
         f"Muse Spark vision ({where}): {name}={value!r} must be {'an integer' if kind is int else 'a number'}"
     )
@@ -202,6 +205,11 @@ def _coerce(name, value, kind, where):
         if not isinstance(value, (int, float)):  # a JSON number: no strings in a record
             raise ValueError(bad)
         return parse_int(value, bad)
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            raise ValueError(bad) from None
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(bad)
     return float(value)
@@ -214,8 +222,9 @@ def check_vision_fields(fields, where="muse_spark_vision_fields") -> dict:
     = ``hidden_size * merge_size**2`` (the pixel shuffle), the head width
     ``hidden_size / num_attention_heads`` a multiple of 4 (the 2D axial RoPE), and
     ``vision_layer_types`` with one supported entry per layer (only the released depth may
-    omit them: :func:`released_layer_types`; an empty list is refused). Raises ValueError
-    naming the key; returns a new dict."""
+    omit them: :func:`released_layer_types`; an empty list is refused). ``text_hidden_size``
+    and ``perception_norm_eps`` may be left out: the text model's width and eps replace them
+    (:func:`cut_for_text_config`). Raises ValueError naming the key; returns a new dict."""
     if isinstance(fields, str):
         try:
             fields = json.loads(fields)
@@ -225,6 +234,9 @@ def check_vision_fields(fields, where="muse_spark_vision_fields") -> dict:
         raise ValueError(
             f"Muse Spark vision ({where}): expected a dict of vision sizes, got {type(fields).__name__}"
         )
+    # the projector's output width and eps are the text model's (cut_for_text_config sets
+    # them): optional here, the released values standing in until the text model's replace them
+    fields = {**{k: RELEASED_VISION[k] for k in _TEXT_SIDE_FIELDS if k not in fields}, **fields}
     missing = sorted(set(RELEASED_VISION) - set(fields))
     if missing:
         raise ValueError(f"Muse Spark vision ({where}): missing keys {missing}")
@@ -382,19 +394,25 @@ def cut_for_text_config(fields: dict, text_config) -> dict:
 VISION_RECORD = "muse_spark_vision.json"
 
 
-def write_vision_record(checkpoint_dir, vision_fields: dict) -> str:
+def write_vision_record(checkpoint_dir, vision_fields: dict, placeholder_ids=None) -> str:
     """Write ``<checkpoint_dir>/muse_spark_vision.json`` with the vision fields the converted
-    tower has (:func:`vision_fields_from_hf`, cut); returns the path."""
+    tower has (:func:`vision_fields_from_hf`, cut) and, when given, the checkpoint's
+    placeholder ids (``{config field: id}``, the image / video / audio ids the converter took
+    from the HF config), so training merges image features where the checkpoint expects
+    them; returns the path."""
     # checked before it is written, with the rule read_vision_record applies: a bad record
     # fails in the job that writes it, not in a later one that reads it
     vision_fields = check_vision_fields(vision_fields, VISION_RECORD)
+    data = {"muse_spark_vision_fields": vision_fields}
+    if placeholder_ids:
+        data["placeholder_ids"] = check_placeholder_ids(dict(placeholder_ids))
     path = os.path.join(str(checkpoint_dir), VISION_RECORD)
     # atomic: a per-process temp file, then a rename, so a reader never sees a partial
     # record and a killed writer never leaves one; ranks writing the same record do not collide
     tmp = f"{path}.tmp.{socket.gethostname()}.{os.getpid()}"
     try:
         with open(tmp, "w") as f:
-            json.dump({"muse_spark_vision_fields": vision_fields}, f, indent=1, sort_keys=True)
+            json.dump(data, f, indent=1, sort_keys=True)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -433,6 +451,24 @@ def read_vision_record(checkpoint_dir):
             f"'num_layers', got {fields!r})"
         )
     return check_vision_fields(fields, path)
+
+
+def read_record_placeholder_ids(checkpoint_dir):
+    """The placeholder ids recorded with the converted checkpoint in ``checkpoint_dir``
+    (``{config field: id}``, checked), or None: no record, or a record without them."""
+    if not checkpoint_dir:
+        return None
+    path = os.path.join(str(checkpoint_dir), VISION_RECORD)
+    if not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        data = json.load(f)
+    ids = data.get("placeholder_ids") if isinstance(data, dict) else None
+    if ids is None:
+        return None
+    if not isinstance(ids, dict):
+        raise ValueError(f"{path}: placeholder_ids must be a dict of config field: id, got {ids!r}")
+    return check_placeholder_ids(ids)
 
 
 def vision_param_split(f: dict):

@@ -35,6 +35,7 @@ from primus.backends.megatron.core.models.muse_spark.number_utils import (
     parse_positive_int,
 )
 from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+    check_vision_tp,
     resolve_vision_fields,
     vision_param_count,
     vision_param_split,
@@ -391,6 +392,15 @@ def state_bytes_per_gpu(a, world_size, vocab_size=None, per_param=None, stage_pa
     )
 
 
+def _vision_tp_ok(fields, tp):
+    """Whether the vision tower's sizes ``fields`` split into ``tp`` (``check_vision_tp``)."""
+    try:
+        check_vision_tp(fields, tp)
+    except ValueError:
+        return False
+    return True
+
+
 def suggest_layout(
     a, total_bytes, n_gpus_per_node=DEFAULT_GPUS_PER_NODE, budget=DEFAULT_BUDGET, max_nodes=DEFAULT_MAX_NODES
 ):
@@ -399,7 +409,8 @@ def suggest_layout(
 
     Each candidate uses an even pipeline split (the user's first/last-stage layer counts
     and pipeline-split options are dropped: they belong to the user's PP).
-    TP in (1, ``n_gpus_per_node``) (within a node), PP dividing ``num_layers`` (up to 8), EP a power of two
+    TP in (1, ``n_gpus_per_node``) (within a node; with ``muse_spark_vision`` only a TP the
+    vision tower's sizes divide by), PP dividing ``num_layers`` (up to 8), EP a power of two
     dividing ``num_experts`` and ``world / PP``; the distributed optimizer is assumed. At the
     smallest node count TP 1 is preferred, then the lowest memory.
     """
@@ -408,6 +419,10 @@ def suggest_layout(
     eps = [e for e in EP_CANDIDATES if not n_exp or n_exp % e == 0]
     pps = [p for p in PP_CANDIDATES if L % p == 0]
     tps = sorted({1, int(n_gpus_per_node)})
+    if config_flag(a, "muse_spark_vision", False):
+        # only a TP the vision tower can split (MuseSparkTransformerConfig refuses the others)
+        fields = resolve_vision_fields(a)
+        tps = [tp for tp in tps if _vision_tp_ok(fields, tp)]
     parts = param_parts(a)
     limit = budget * total_bytes
     # one copy with the overrides that do not depend on the candidate; the user's uneven

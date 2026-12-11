@@ -80,8 +80,7 @@ def weighted_rms_norm(x, weight32, eps):
 def centered_rms_norm_reference(x, weight, eps):
     """The eager path: fp32 ``norm(x) * (1 + w)``, rounded once to ``x.dtype``."""
     xf = x.float()
-    # HF MuseSparkTextCenteredRMSNorm: rsqrt (its weightless norm uses pow)
-    out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    out = xf * torch.pow(xf.pow(2).mean(-1, keepdim=True) + eps, -0.5)
     # cast before adding 1: ``1 + w`` in bf16 would round the small learned w
     return (out * (1.0 + weight.float())).type_as(x)
 

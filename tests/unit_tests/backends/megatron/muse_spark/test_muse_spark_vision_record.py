@@ -83,8 +83,9 @@ def test_only_local_rank_0_writes_the_record(tmp_path, warned, monkeypatch):
     monkeypatch.delenv("LOCAL_RANK")
     run_patch(pretrained_checkpoint=str(converted), save=str(save2))
     assert read_vision_record(save2) == SMALL
-    # a non-zero local rank still checks the record already in save
+    # a non-zero local rank still checks the record already in a save that holds checkpoints
     write_vision_record(save, RELEASED_VISION)
+    (save / TRACKER_FILENAME).write_text("1")
     monkeypatch.setenv("LOCAL_RANK", "1")
     with pytest.raises(SystemExit, match="another vision tower"):
         run_patch(pretrained_checkpoint=str(converted), save=str(save))
@@ -93,10 +94,11 @@ def test_only_local_rank_0_writes_the_record(tmp_path, warned, monkeypatch):
 def test_a_save_with_checkpoints_but_no_record_is_not_relabelled(tmp_path, warned):
     converted = ckpt_dir(tmp_path / "converted", SMALL)
     old = ckpt_dir(tmp_path / "old_save")  # Megatron checkpoints, no record
-    a = run_patch(pretrained_checkpoint=str(converted), save=str(old))
-    assert a.muse_spark_vision_fields == SMALL
+    # refused up front (review of #1659): recording the tower would relabel those checkpoints,
+    # and without it a resume from them would not know the tower's sizes
+    with pytest.raises(SystemExit, match="already holds checkpoints without"):
+        run_patch(pretrained_checkpoint=str(converted), save=str(old))
     assert read_vision_record(old) is None
-    assert str(old) in warned[-1] and "relabel" in warned[-1]
 
 
 def test_the_mismatch_names_the_keys_that_differ(tmp_path, warned):
@@ -127,10 +129,10 @@ def test_a_matching_override_stores_the_checked_record(tmp_path, warned):
 def test_a_resume_reads_only_the_loaded_checkpoint(tmp_path, warned):
     converted = ckpt_dir(tmp_path / "converted", SMALL)
     run = ckpt_dir(tmp_path / "run")  # the run's own checkpoint, no record
-    # Megatron loads `run`: pretrained_checkpoint's record is not read, released sizes
-    a = run_patch(pretrained_checkpoint=str(converted), load=str(run), save=str(run))
-    assert a.muse_spark_vision_fields is None
-    assert str(run) in warned[-1] and "released sizes" in warned[-1]
+    # Megatron loads `run`: pretrained_checkpoint's record is not read; without a record of its
+    # own the sizes are not known, so the run is refused up front (review of #1659)
+    with pytest.raises(SystemExit, match="has no muse_spark_vision.json"):
+        run_patch(pretrained_checkpoint=str(converted), load=str(run), save=str(run))
     assert read_vision_record(run) is None  # nothing written into save
     # an override that describes `run` is kept (not checked against converted's record)
     warned.clear()
@@ -169,9 +171,8 @@ def test_the_record_comes_from_a_checkpoint_megatron_loads(tmp_path, warned):
 
     converted, run, bare = at("converted", small), at("run"), at("bare")
     warned.clear()
-    c = run_patch(pretrained_checkpoint=str(bare), load=str(run))
-    assert c.muse_spark_vision_fields is None
-    assert len(warned) == 1 and str(run) in warned[0] and "released sizes" in warned[0]
+    with pytest.raises(SystemExit, match="has no muse_spark_vision.json"):
+        run_patch(pretrained_checkpoint=str(bare), load=str(run))
     # a stray record in a `load` without a checkpoint does not decide the sizes
     stray = at("stray", dict(RELEASED_VISION), tracker=False)
     assert fields_of(run_patch(pretrained_checkpoint=str(converted), load=str(stray))) == (6, 768)
@@ -223,3 +224,38 @@ def test_the_log_names_the_cut_depth(tmp_path, warned, monkeypatch):
     converted = ckpt_dir(tmp_path / "converted", check_vision_fields(RELEASED_VISION))
     run_patch(pretrained_checkpoint=str(converted), muse_spark_vision_num_layers=4)
     assert "50 layers (built: the first 4" in logged[-1]
+
+
+def test_explicit_fields_of_a_checkpoint_without_a_record_are_recorded_in_save(tmp_path, warned):
+    # review of #1659: a later resume from save (load = save) then builds the same tower
+    bare = ckpt_dir(tmp_path / "bare")
+    save = tmp_path / "save"
+    a = run_patch(pretrained_checkpoint=str(bare), save=str(save), muse_spark_vision_fields=dict(SMALL))
+    assert a.muse_spark_vision_fields == SMALL and read_vision_record(save) == SMALL
+
+
+def test_a_stale_record_without_checkpoints_is_rewritten(tmp_path, warned):
+    # review of #1659: a run that stopped before its first save left only a record
+    converted = ckpt_dir(tmp_path / "converted", SMALL)
+    save = tmp_path / "save"
+    save.mkdir()
+    write_vision_record(save, RELEASED_VISION)
+    run_patch(pretrained_checkpoint=str(converted), save=str(save))
+    assert read_vision_record(save) == SMALL
+
+
+def test_the_recorded_placeholder_ids_reach_the_run_and_its_saves(tmp_path, warned):
+    # review of #1659: the converter's ids (from the HF config) are recorded and used
+    from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+        read_record_placeholder_ids,
+    )
+
+    converted = ckpt_dir(tmp_path / "converted")
+    ids = {"muse_spark_image_token_id": 7, "muse_spark_video_token_id": 8, "muse_spark_audio_token_id": 9}
+    write_vision_record(converted, SMALL, ids)
+    save = tmp_path / "save"
+    a = run_patch(pretrained_checkpoint=str(converted), save=str(save))
+    assert {k: getattr(a, k) for k in ids} == ids
+    assert read_record_placeholder_ids(save) == ids and read_vision_record(save) == SMALL
+    # a record without ids (an older conversion) leaves the run's ids as they are
+    assert read_record_placeholder_ids(ckpt_dir(tmp_path / "old", SMALL)) is None

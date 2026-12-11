@@ -696,25 +696,6 @@ def check_convert_args(args, hf_cfg):
     return vocab_size
 
 
-def _te_permute_fusion_available():
-    """Whether Megatron finds Transformer Engine's fused MoE permute kernels (the same check
-    as ``TransformerConfig.__post_init__`` for ``moe_permute_fusion``) and a GPU runs them."""
-    if not torch.cuda.is_available():
-        return False
-    try:
-        from megatron.core.transformer.moe import moe_utils
-    except ImportError:
-        return False
-    names = (
-        "fused_permute",
-        "fused_permute_with_probs",
-        "fused_sort_chunks_by_index",
-        "fused_sort_chunks_by_index_with_probs",
-        "fused_unpermute",
-    )
-    return all(getattr(moe_utils, n, None) is not None for n in names)
-
-
 def build_margs(cfg_fields, args, hf_cfg=None):
     """Megatron args for a single-process build.
 
@@ -777,18 +758,7 @@ def build_margs(cfg_fields, args, hf_cfg=None):
     # convert() saves with grouped-GEMM experts (the training layout, moe_grouped_gemm: true).
     # Without the arg (e.g. the logprob-parity harness), SequentialMLP experts keep exact fp32 math.
     m.moe_grouped_gemm = bool_flag(getattr(args, "moe_grouped_gemm", None), "moe_grouped_gemm", False)
-    # TE's fused permute / unpermute where Transformer Engine has them (the experiments'
-    # moe_permute_fusion: true): the unpermute adds each token's expert outputs in expert
-    # order, as HF's index_add_ does, with no atomics, so the parity forward is deterministic
-    # without torch's global deterministic flag. Megatron's unfused unpermute uses atomic
-    # scatter_add_ unless that flag is on. Without TE or a GPU (CPU tests) the unfused path.
-    m.moe_permute_fusion = _te_permute_fusion_available()
-    # Parity build: run HF's eager fp32 norm formulas. The fused Triton kernels reduce in
-    # another order, and the last-bit difference can flip near-tied MoE routes. The
-    # conversion runs no forward, so the saved weights are unaffected.
-    m.muse_spark_fused_attn_norm = False
-    m.muse_spark_fused_centered_norm = False
-    m.muse_spark_fused_post_expert_norm = False
+    m.moe_permute_fusion = False
 
     # the Muse fields (per-layer patterns expanded, scalars as is), built once: set here and set again after validate_args
     muse_fields = {k: _per_layer(cfg_fields.get(k), m.num_layers) for k in MUSE_FIELDS}
@@ -887,8 +857,10 @@ def build_model(margs):
 
 @contextlib.contextmanager
 def deterministic_algorithms():
-    """``torch.use_deterministic_algorithms(True, warn_only=True)`` for the block, then the
-    caller's setting (mode and ``warn_only``) again, also when the block raises. Only the image
+    """Torch's deterministic algorithms for the block, then the caller's setting (mode and
+    ``warn_only``) again, also when the block raises. A caller in strict deterministic mode
+    stays strict (a nondeterministic kernel raises); otherwise the block runs with
+    ``warn_only=True`` (it warns). Only the image
     hooks (:func:`image_features`, :func:`vision_tower_states`, :func:`logits_with_images`)
     enter it, around their own calls; ``model.forward`` itself is not patched. The scope is the
     hook's whole call: for :func:`logits_with_images` that includes the text decoder's forward
@@ -898,7 +870,8 @@ def deterministic_algorithms():
         torch.are_deterministic_algorithms_enabled(),
         torch.is_deterministic_algorithms_warn_only_enabled(),
     )
-    torch.use_deterministic_algorithms(True, warn_only=True)
+    strict = saved[0] and not saved[1]
+    torch.use_deterministic_algorithms(True, warn_only=not strict)
     try:
         yield
     finally:
@@ -955,16 +928,40 @@ def attach_vision(model, hf_dir=None):
     # the tower's weights, mapped from the HF checkpoint before anything is built: the tower
     # is attached (add_vision_tower) only with every weight loaded
     store = common.SafetensorsStore(hf_dir)  # read once per attach; released below
+    read = set()
+
+    def get(name):
+        read.add(name)
+        return store.get(name, ref.dtype)
+
     try:
-        prefix = vision_hf_prefix(detect_hf_prefix(store.all_keys()))
+        keys = store.all_keys()
+        prefix = vision_hf_prefix(detect_hf_prefix(keys))
+        n = int(built["num_layers"])
         sd = map_vision_state_dict(
-            lambda name: store.get(name, ref.dtype),
+            get,
             prefix,
-            int(built["num_layers"]),
+            n,
             int(built["num_attention_heads"]),
             target="",
             hidden_size=int(built["hidden_size"]),
         )
+        # the converter's exact-mapping check, for the tower: every vision / adapter /
+        # projection tensor of the checkpoint is mapped, except layers past a depth cut; an
+        # unknown tensor (another adapter variant, extra projector weights) is refused, never
+        # left out silently
+        left = sorted(
+            k
+            for k in keys
+            if k.startswith(tuple(prefix + m for m in VISION_MODULES))
+            and k not in read
+            and not _at_or_past(vision_layer_index(k, prefix), n)
+        )
+        if left:
+            raise ValueError(
+                f"Muse Spark: the image hooks need the vision tower, but {hf_dir} holds vision tensors "
+                f"the port does not map ({len(left)}, e.g. {left[:3]})"
+            )
     finally:
         _release_store(store)
     ids = {name: fields[name] for name in PLACEHOLDER_IDS.values() if name in fields}
@@ -996,6 +993,8 @@ def _grid(image_grid_thw, pixel_values):
         raise ValueError("Muse Spark images need image_grid_thw (frames, rows, columns in patches)")
     if not torch.is_tensor(image_grid_thw):
         image_grid_thw = torch.as_tensor(image_grid_thw)
+    if image_grid_thw.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"Muse Spark image_grid_thw must be int32 or int64, got {image_grid_thw.dtype}")
     if image_grid_thw.dim() != 2 or image_grid_thw.shape[-1] != 3:
         # one (frames, rows, columns) row per image: a flat or mis-shaped grid is refused,
         # never reinterpreted as rows (check_vision_grid's (n, 3) contract)
@@ -2092,7 +2091,11 @@ class MuseSparkConverter:
                 # vision_config is not the released one loads into a tower of its own sizes.
                 # A text-only conversion removes a record a killed vision conversion left.
                 if fields.get("muse_spark_vision"):
-                    write_vision_record(save_dir, fields["muse_spark_vision_fields"])
+                    write_vision_record(
+                        save_dir,
+                        fields["muse_spark_vision_fields"],
+                        {name: fields[name] for name in PLACEHOLDER_ID_FIELDS if name in fields},
+                    )
                     self.log(f"vision sizes recorded in {os.path.join(save_dir, VISION_RECORD)}")
                 else:
                     remove_vision_record(save_dir)

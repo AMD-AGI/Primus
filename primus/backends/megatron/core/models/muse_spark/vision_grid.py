@@ -48,13 +48,10 @@ def check_vision_grid(grid_thw: torch.Tensor, merge: int = 1) -> list:
     ``(n, 3)``, every t, h, w at least 1, and h, w multiples of ``merge``. Raises ValueError
     naming the bad row. The helpers below call it unless the caller passes ``checked=True``
     (``MuseSparkVisionModel.forward`` checks its grid once)."""
-    if (
-        not isinstance(grid_thw, torch.Tensor)
-        or grid_thw.dtype.is_floating_point
-        or grid_thw.dtype.is_complex
-    ):
+    if not isinstance(grid_thw, torch.Tensor) or grid_thw.dtype not in (torch.int32, torch.int64):
+        # bool and uint8 are refused too: a bool grid would read as 1x1x1
         raise ValueError(
-            f"image_grid_thw must be an integer tensor, got {getattr(grid_thw, 'dtype', type(grid_thw).__name__)}"
+            f"image_grid_thw must be an int32 or int64 tensor, got {getattr(grid_thw, 'dtype', type(grid_thw).__name__)}"
         )
     if grid_thw.dim() != 2 or grid_thw.shape[1] != 3:
         raise ValueError(f"image_grid_thw must have shape (n, 3), got {tuple(grid_thw.shape)}")

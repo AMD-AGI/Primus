@@ -102,8 +102,7 @@ class MuseSparkNormedEmbedding(LanguageModelEmbedding):
 
     def forward(self, *args, **kwargs):
         out = super().forward(*args, **kwargs)
-        # a weightless norm like the attention ones: the same flag (muse_spark_fused_attn_norm)
-        return weightless_rms(out, self.muse_embed_norm_eps, getattr(self, "muse_embed_norm_fused", True))
+        return weightless_rms(out, self.muse_embed_norm_eps)
 
 
 def built_module_summary(model) -> str:
@@ -185,7 +184,6 @@ class MuseSparkModel(GPTModel):
             # hidden_dropout == 0 is checked by MuseSparkTransformerConfig.__post_init__ (every rank)
             self.embedding.__class__ = MuseSparkNormedEmbedding
             self.embedding.muse_embed_norm_eps = float(config.layernorm_epsilon)
-            self.embedding.muse_embed_norm_fused = config_flag(config, "muse_spark_fused_attn_norm", True)
         if config_flag(config, "muse_spark_compile_norms", False) and config_flag(
             config, "muse_spark_compile_fuse_next_norm", False
         ):
@@ -216,7 +214,10 @@ class MuseSparkModel(GPTModel):
         Everything is checked, built and loaded first; the model and its config change only
         when all of it succeeded, so a failed call leaves the model as it was. The model then
         also refuses a later load without ``vision.*`` weights (the post hook ``__init__``
-        registers). Returns the tower."""
+        registers). Inference only: the Megatron args still say ``muse_spark_vision`` is off, so
+        a checkpoint of this model would hold ``vision.*`` weights its args do not build;
+        :meth:`sharded_state_dict` refuses to save it (build the model with
+        ``muse_spark_vision: true`` to train or save the tower). Returns the tower."""
         if not self.pre_process:
             raise RuntimeError("the vision tower lives on the first pipeline stage (it has the embedding)")
         if self.vision is not None:
@@ -251,8 +252,21 @@ class MuseSparkModel(GPTModel):
         for name, value in ids.items():
             setattr(cfg, name, value)
         self.vision = vision
+        self.muse_spark_vision_attached = True  # by an image hook, for inference (not saved)
         self.register_load_state_dict_post_hook(_require_vision_weights)
         return vision
+
+    def sharded_state_dict(self, *args, **kwargs):
+        """``GPTModel.sharded_state_dict``; refused for a tower :meth:`add_vision_tower`
+        attached for inference, whose args do not build it (a rebuild would fail on the
+        ``vision.*`` keys)."""
+        if getattr(self, "muse_spark_vision_attached", False):
+            raise RuntimeError(
+                "Muse Spark: this model's vision tower was attached by an image hook for inference "
+                "(add_vision_tower); its args say muse_spark_vision is false, so it is not saved. "
+                "Build the model with muse_spark_vision: true to train or save the tower."
+            )
+        return super().sharded_state_dict(*args, **kwargs)
 
     def train(self, mode: bool = True):
         """``nn.Module.train``, with the frozen vision tower kept in eval mode."""

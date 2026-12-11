@@ -37,6 +37,7 @@ With ``muse_spark_vision`` the same config also carries the vision tower's setti
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Optional
 
@@ -227,8 +228,24 @@ class MuseSparkTransformerConfig(TransformerConfig):
         # builds), so a bad value stops every rank at once instead of PP stage 0 alone
         # unset is None or a blank string; any other value (also {}) is checked
         vf = self.muse_spark_vision_fields
-        self.muse_spark_vision_fields = check_vision_fields(vf) if vision_fields_set(vf) else None
-        self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
+        if not self.muse_spark_vision:  # a bool by now (bool_flag above)
+            # the tower is off: its sizes and depth cut are not read, so a leftover value does not
+            # stop a text-only run (said once, not checked)
+            left = [
+                name
+                for name, value in (
+                    ("muse_spark_vision_fields", vf),
+                    ("muse_spark_vision_num_layers", self.muse_spark_vision_num_layers),
+                )
+                if vision_fields_set(value)
+            ]
+            if left:
+                warnings.warn(f"Muse Spark: muse_spark_vision is false, so {', '.join(left)} is ignored")
+            self.muse_spark_vision_fields = None
+            self.muse_spark_vision_num_layers = None
+        else:
+            self.muse_spark_vision_fields = check_vision_fields(vf) if vision_fields_set(vf) else None
+            self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
         if self.muse_spark_vision:
             # the sizes the build uses (unset: RELEASED_VISION; in training the record patch
             # sets muse_spark_vision_fields from the checkpoint record before this runs), cut:

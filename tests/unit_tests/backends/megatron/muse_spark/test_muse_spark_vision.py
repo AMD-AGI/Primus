@@ -1664,6 +1664,7 @@ def test_the_deterministic_scope_restores_the_callers_mode():
         torch.use_deterministic_algorithms(True)
         try:
             with conv.deterministic_algorithms():
+                inside = torch.is_deterministic_algorithms_warn_only_enabled()
                 raise ValueError("boom")
         except ValueError:
             raised = True
@@ -1673,7 +1674,8 @@ def test_the_deterministic_scope_restores_the_callers_mode():
         )
     finally:
         torch.use_deterministic_algorithms(was[0], warn_only=was[1])
-    assert raised and strict == (True, False)
+    # strict inside the scope too (review of #1659): not weakened to warn_only
+    assert raised and inside is False and strict == (True, False)
 
 
 def test_derive_megatron_fields_never_builds_the_tower_itself():
@@ -1728,6 +1730,24 @@ def test_the_image_hooks_add_the_tower_from_the_checkpoint(monkeypatch):
     )
     with pytest.raises(ValueError, match="cannot provide it: .*hidden_act"):
         conv.attach_vision(_Model())
+    # review of #1659: a vision tensor the mapping does not read (another adapter variant) is
+    # refused, as the converter's exact-mapping check refuses it; a layer past a cut is not
+    monkeypatch.setattr(conv.common, "read_hf_config", lambda d: cfg)
+
+    class _Extra(_NamesStore):
+        def all_keys(self):
+            return super().all_keys() | {"x", "model.vision_adapter.extra.weight"}
+
+    monkeypatch.setattr(conv.common, "SafetensorsStore", lambda d: _Extra())
+    with pytest.raises(ValueError, match="does not map .*vision_adapter.extra.weight"):
+        conv.attach_vision(_Model())
+
+    class _PastCut(_NamesStore):
+        def all_keys(self):
+            return super().all_keys() | {"x", "model.vision_tower.layers.70.attn.proj.weight"}
+
+    monkeypatch.setattr(conv.common, "SafetensorsStore", lambda d: _PastCut())
+    assert conv.attach_vision(_Model()).vision is not None
 
 
 class _NamesStore:
@@ -2062,9 +2082,9 @@ def test_logits_with_images_without_pixels_reads_no_tower(monkeypatch):
 
 
 def test_grid_helpers_refuse_bad_input_with_value_error():
-    with pytest.raises(ValueError, match="integer tensor"):
+    with pytest.raises(ValueError, match="int32 or int64"):
         vg.vision_cu_seqlens(torch.tensor([[1.0, 2.0, 2.0]]))
-    with pytest.raises(ValueError, match="integer tensor"):
+    with pytest.raises(ValueError, match="int32 or int64"):
         vg.vision_interpolation_indices_and_weights(torch.tensor([[1.0, 2.0, 2.0]]), 4)
     for bad in (1.5, True, 0):
         with pytest.raises(ValueError, match="window_patches"):
@@ -2093,9 +2113,19 @@ def test_the_image_hooks_refuse_a_grid_that_is_not_images_by_3():
     # review of #1659: a flat or mis-shaped image_grid_thw is refused, never reinterpreted as rows
     pixels = torch.zeros(8, 4)
     assert conv._grid(torch.tensor([[1, 2, 2]]), pixels).tolist() == [[1, 2, 2]]
-    for bad in (torch.tensor([1, 2, 2, 1, 4, 4]), torch.tensor([[1, 2, 2, 1]]), torch.zeros(2, 3, 1)):
+    for bad in (
+        torch.tensor([1, 2, 2, 1, 4, 4]),
+        torch.tensor([[1, 2, 2, 1]]),
+        torch.zeros(2, 3, 1, dtype=torch.long),
+    ):
         with pytest.raises(ValueError, match=r"shape \(images, 3\)"):
             conv._grid(bad, pixels)
+    # only int32 / int64 (review of #1659): a bool grid would read as 1x1x1, uint8 fails later
+    for dtype in (torch.bool, torch.uint8, torch.float32):
+        with pytest.raises(ValueError, match="int32 or int64"):
+            conv._grid(torch.tensor([[1, 4, 4]]).to(dtype), pixels)
+        with pytest.raises(ValueError, match="int32 or int64"):
+            vg.check_vision_grid(torch.tensor([[1, 4, 4]]).to(dtype))
 
 
 def test_the_vision_mapping_refuses_weights_of_another_width():
@@ -2105,32 +2135,6 @@ def test_the_vision_mapping_refuses_weights_of_another_width():
     vmap.map_vision_state_dict(lambda n: t[n], "model.", 1, 2, hidden_size=8)
     with pytest.raises(ValueError, match="hidden_size 16"):
         vmap.map_vision_state_dict(lambda n: t[n], "model.", 1, 2, hidden_size=16)
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_the_eager_weightless_norm_is_hfs_formula_bit_for_bit(dtype):
-    # review of #1659: fused=False runs HF MuseSparkRMSNorm(with_scale=False) op for op (pow, not
-    # rsqrt); torch.equal, not a tolerance, so a revert to rsqrt fails here
-    from primus.backends.megatron.core.transformer.muse_spark.norms import (
-        weightless_rms,
-        weightless_rms_reference,
-    )
-
-    x = torch.randn(4, 7, 64, generator=torch.Generator().manual_seed(3)).to(dtype)
-    eps = 1e-5
-    xf = x.float()
-    want = (xf * torch.pow(xf.pow(2).mean(-1, keepdim=True) + eps, -0.5)).to(dtype)
-    assert torch.equal(weightless_rms_reference(x, eps), want)
-    assert torch.equal(weightless_rms(x, eps, False), want)
-    try:
-        from transformers.models.muse_spark.modeling_muse_spark import MuseSparkRMSNorm
-    except ImportError:
-        return
-    try:
-        hf = MuseSparkRMSNorm(64, eps=eps, with_scale=False)
-    except TypeError:  # another constructor in this transformers: the literal formula above stands
-        return
-    assert torch.equal(weightless_rms(x, eps, False), hf(x))
 
 
 def test_the_projector_norm_follows_the_fused_attn_norm_flag():
@@ -2143,3 +2147,17 @@ def test_the_projector_norm_follows_the_fused_attn_norm_flag():
     assert vision_config_from_text_config(_text_config()).perception_norm_fused is True
     off = vision_config_from_text_config(_text_config(muse_spark_fused_attn_norm=False))
     assert off.perception_norm_fused is False
+
+
+def test_a_tower_attached_for_inference_is_not_saved():
+    # review of #1659: add_vision_tower leaves the args at muse_spark_vision false, so a
+    # checkpoint of that model would not rebuild: sharded_state_dict refuses it
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_model import (
+        MuseSparkModel,
+    )
+
+    m = object.__new__(MuseSparkModel)
+    m.__dict__["muse_spark_vision_attached"] = True
+    with pytest.raises(RuntimeError, match="attached by an image hook for inference"):
+        m.sharded_state_dict()

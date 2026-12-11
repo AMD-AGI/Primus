@@ -156,8 +156,12 @@ def test_the_text_config_checks_the_vision_tp_split():
 def test_the_text_config_refuses_empty_vision_fields():
     cls = _config_cls()
     with pytest.raises(ValueError, match="missing keys"):
-        cls(**KW, muse_spark_vision_fields={})
-    assert cls(**KW, muse_spark_vision_fields="  ").muse_spark_vision_fields is None
+        cls(**KW, muse_spark_vision=True, muse_spark_vision_fields={})
+    assert cls(**KW, muse_spark_vision=True, muse_spark_vision_fields="  ").muse_spark_vision_fields is None
+    # the tower off (review of #1659): leftover vision settings are ignored, with a warning
+    with pytest.warns(UserWarning, match="muse_spark_vision is false"):
+        off = cls(**KW, muse_spark_vision_fields={}, muse_spark_vision_num_layers=51)
+    assert off.muse_spark_vision_fields is None and off.muse_spark_vision_num_layers is None
     # the depth cut is still checked against the released tower when the fields are unset
     with pytest.raises(ValueError, match="has 50 layers"):
         cls(**KW, muse_spark_vision=True, muse_spark_vision_num_layers=51)
@@ -171,3 +175,19 @@ def test_the_text_config_placeholder_ids_use_parse_token_id():
         ):
             cls(**KW, muse_spark_audio_token_id=bad)
     assert cls(**KW, muse_spark_audio_token_id="5").muse_spark_audio_token_id == 5
+
+
+def test_vision_fields_take_yaml_floats_and_the_text_side_keys_are_optional():
+    # review of #1659: PyYAML reads 1e-5 (no dot) as a string; the projector's width and eps
+    # are the text model's, so a user's fields may leave them out
+    from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+        RELEASED_VISION,
+        check_vision_fields,
+    )
+
+    f = check_vision_fields(dict(RELEASED_VISION, layernorm_epsilon="1e-5", perception_norm_eps=" 1e-6 "))
+    assert f["layernorm_epsilon"] == 1e-5 and f["perception_norm_eps"] == 1e-6
+    with pytest.raises(ValueError, match="must be a number"):
+        check_vision_fields(dict(RELEASED_VISION, layernorm_epsilon="tiny"))
+    short = {k: v for k, v in RELEASED_VISION.items() if k not in ("text_hidden_size", "perception_norm_eps")}
+    assert check_vision_fields(short) == check_vision_fields(RELEASED_VISION)

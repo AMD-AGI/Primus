@@ -21,24 +21,30 @@ is not loaded is ignored. The tower is then built with the checkpoint's sizes.
   ``finetune``, ``no_load_*`` and ``ckpt_step`` do not change which directory is read
   (they change only what is restored from it).
 * The loaded checkpoint without a record (also a resume whose ``load`` has none; the record of
-  ``pretrained_checkpoint`` is then not read, Megatron does not load it): the released
-  sizes, with a warning naming that directory (a checkpoint of other sizes then stops the
-  load with a shape error, never a silent mismatch).
+  ``pretrained_checkpoint`` is then not read, Megatron does not load it), and no explicit
+  ``muse_spark_vision_fields``: refused up front, naming that directory and the remedy
+  (``muse_spark_vision_fields``, or the converted directory's record), instead of building the
+  released sizes and failing later inside the checkpoint load.
+* The recorded placeholder ids (image / video / audio, the converter's from the HF config) set
+  the run's ``muse_spark_*_token_id``, so training merges image features where the
+  checkpoint expects them.
 * No checkpoint at all: refused. The frozen tower is never trained, so a run without
   converted vision weights would only carry random ones (and save them as ``vision.*``).
 * An explicit ``muse_spark_vision_fields`` (a dict, or its JSON text; any set value, also
   ``{}``, is checked by ``check_vision_fields``: a ValueError naming the key) must build the
   same tower as the loaded checkpoint's record, both cut to ``muse_spark_vision_num_layers``;
   then the record is used. A mismatch raises ValueError naming the keys that differ. Against
-  a checkpoint without a record it describes that checkpoint and is kept, with a warning.
+  a checkpoint without a record it describes that checkpoint, is kept (with a warning), and is
+  what the patch records in ``save``.
 
 The record is the converter's (one file, written beside the converted checkpoint before its
 tracker). Megatron's own saves do not carry it, so when the loaded checkpoint has a record the
-patch copies that record into ``save`` (:func:`carry_record_to_save`): a later resume from the
-run's own saves (``load`` = ``save``) then builds the same tower. Only local rank 0 of each
-node writes it. Nothing else is written; a ``save`` that already records another tower is
-refused, and a ``save`` that already holds checkpoints without a record is left as it is
-(with a warning), so those checkpoints are not relabelled.
+patch copies that record (or the explicit fields that described a checkpoint without one) into
+``save`` (:func:`carry_record_to_save`): a later resume from the run's own saves (``load`` =
+``save``) then builds the same tower. Only local rank 0 of each node writes it (atomic; the
+nodes write the same record). A ``save`` with another tower's record is refused when it holds
+checkpoints and rewritten when it holds none (a run that stopped before its first save); a
+``save`` that holds checkpoints without a record is refused (the record would relabel them).
 """
 
 import os
@@ -55,6 +61,7 @@ from primus.backends.megatron.core.models.muse_spark.vision_fields import (
     check_vision_fields,
     cut_vision_fields,
     parse_vision_num_layers,
+    read_record_placeholder_ids,
     read_vision_record,
     same_vision_sizes,
 )
@@ -164,16 +171,14 @@ def patch_muse_spark_vision_record(ctx: PatchContext):
     elif record is not None:
         fields, where = record, loaded
     else:
-        # the released sizes: a checkpoint converted with other vision sizes then stops the
-        # load with a shape error
-        warning_rank_0(
-            f"{_TAG} {loaded} has no {VISION_RECORD}: the vision tower is built with the "
-            "released sizes. A checkpoint converted with other vision sizes does not load into "
-            f"them: set muse_spark_vision_fields, or copy the converted directory's {VISION_RECORD} "
-            "next to the checkpoint (Megatron's own saves do not carry it)"
+        # refused up front: the released sizes would only fail later, inside the checkpoint
+        # load, with a shape or missing-key error far from the cause
+        raise ValueError(
+            f"{_TAG} {loaded}, the checkpoint this run loads, has no {VISION_RECORD}: the vision "
+            "tower's sizes are not known. Set muse_spark_vision_fields to the tower it holds, or "
+            f"copy the converted directory's {VISION_RECORD} next to the checkpoint (Megatron's own "
+            "saves do not carry it)"
         )
-        args.muse_spark_vision_fields = None  # unset (None or blank): normalised
-        return
     args.muse_spark_vision_fields = fields
     cut = getattr(args, "muse_spark_vision_num_layers", None)
     built = cut_vision_fields(fields, parse_vision_num_layers(cut))["num_layers"]
@@ -186,23 +191,32 @@ def patch_muse_spark_vision_record(ctx: PatchContext):
         )
         + f", hidden {fields['hidden_size']}"
     )
-    if record is not None:
-        carry_record_to_save(args, loaded, record)
+    ids = read_record_placeholder_ids(loaded) if record is not None else None
+    for name, value in (ids or {}).items():
+        if getattr(args, name, None) != value:
+            log_rank_0(
+                f"{_TAG} {name}={value} from {loaded}/{VISION_RECORD} (was {getattr(args, name, None)})"
+            )
+        setattr(args, name, value)
+    # the record, or the explicit fields that describe a checkpoint without one, into save
+    carry_record_to_save(args, loaded, fields, ids)
 
 
-def carry_record_to_save(args, loaded, record):
-    """Copy the loaded checkpoint's record into ``save``, so a resume from the run's own saves
-    (which Megatron writes without it) builds the same tower instead of the released one.
-    Only a record read from the loaded checkpoint is copied (never one made up from defaults
-    or from an explicit override). Every rank checks ``save``; only local rank 0 of each node
-    writes (atomic, ``write_vision_record``). A ``save`` that already has the same record is
-    left as it is; a different one is refused (the directory holds another tower's
-    checkpoints). A ``save`` that already holds checkpoints without a record is left as it is,
-    with a warning: the record would relabel checkpoints it was not read from."""
+def carry_record_to_save(args, loaded, record, placeholder_ids=None):
+    """Write the tower this run builds (the loaded checkpoint's record, or the explicit
+    ``muse_spark_vision_fields`` that describe a checkpoint without one) and its placeholder ids
+    into ``save``, so a resume from the run's own saves (which Megatron writes without it)
+    builds the same tower. Every rank checks ``save``; only local rank 0 of each node writes
+    (atomic, ``write_vision_record``). A ``save`` with the same record is left as it is; one
+    with another tower's record is refused when it holds checkpoints (they are that tower's) and
+    rewritten when it holds none; a ``save`` that holds checkpoints without a record is refused:
+    the record would relabel checkpoints it was not read from."""
     save = getattr(args, "save", None)
     if not save or os.path.abspath(str(save)) == os.path.abspath(str(loaded)):
         return
     existing = read_vision_record(save) if os.path.isdir(str(save)) else None
+    if existing is not None and not same_vision_sizes(existing, record) and not _has_checkpoint(save):
+        existing = None  # a record without checkpoints (a run that stopped before saving): rewritten
     if existing is not None:
         if not same_vision_sizes(existing, record):
             raise ValueError(
@@ -212,17 +226,16 @@ def carry_record_to_save(args, loaded, record):
             )
         return
     if _has_checkpoint(save):
-        warning_rank_0(
-            f"{_TAG} save={save!r} already holds checkpoints without {VISION_RECORD}: the record of "
-            f"{loaded} is not copied there (it would relabel those checkpoints). A resume from "
-            "this save needs muse_spark_vision_fields, or the right record copied by hand"
+        raise ValueError(
+            f"{_TAG} save={save!r} already holds checkpoints without {VISION_RECORD}: the tower "
+            f"of {loaded} cannot be recorded there (it would relabel those checkpoints), and a resume "
+            "from it would not know the tower's sizes. Use another save directory"
         )
-        return
     if _local_rank() != 0:
         return
     try:
         os.makedirs(str(save), exist_ok=True)
-        write_vision_record(save, record)
+        write_vision_record(save, record, placeholder_ids)
     except OSError as e:
         warning_rank_0(
             f"{_TAG} could not copy {VISION_RECORD} from {loaded} into save={save!r} ({e}): a resume "

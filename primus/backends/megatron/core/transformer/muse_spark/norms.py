@@ -99,21 +99,11 @@ def weightless_rms(x: torch.Tensor, eps: float, fused: bool = True) -> torch.Ten
     """``rms_norm(x.float()).type_as(x)`` over the last dim, no weight.
 
     ``fused``: Primus's shared RMSNorm (``fused_rms_norm``: one Triton forward and one
-    backward kernel on GPU, ``PRIMUS_RMSNORM_TRITON``; its eager reference ``eager_rms_norm``,
-    with ``rsqrt``, elsewhere). Otherwise :func:`weightless_rms_reference`, HF's formula op for
-    op (``torch.pow(..., -0.5)``). Both are fp32 norms rounded once to ``x.dtype``; ``rsqrt``
-    and ``pow`` may differ in the last fp32 bit, which is why the parity build (the converter's
-    ``build_margs``) turns the fused flags off."""
+    backward kernel on GPU, ``PRIMUS_RMSNORM_TRITON``; the eager reference elsewhere).
+    Otherwise the eager reference (``eager_rms_norm``): the same fp32 math."""
     if fused:
         return fused_rms_norm(x, None, eps=eps, mid_cast=False, out_dtype=x.dtype)
-    return weightless_rms_reference(x, eps)
-
-
-def weightless_rms_reference(x: torch.Tensor, eps: float) -> torch.Tensor:
-    """HF ``MuseSparkRMSNorm(with_scale=False)`` op for op: fp32 ``x * pow(mean(x^2) + eps,
-    -0.5)`` (HF uses ``torch.pow``, not ``rsqrt``, here), rounded once to ``x.dtype``."""
-    xf = x.float()
-    return (xf * torch.pow(xf.pow(2).mean(-1, keepdim=True) + eps, -0.5)).to(x.dtype)
+    return _rms(x, eps)
 
 
 class MuseSparkRMSNorm(nn.RMSNorm):

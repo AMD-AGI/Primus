@@ -72,8 +72,7 @@ moe_shared_expert_intermediate_size: null
 # per-expert post_expert_norm + routing prob (and the post-MoE norm) as one Triton kernel
 # per pass (GPU); false: eager
 muse_spark_fused_post_expert_norm: true
-# every weightless norm (the attention post_norm / o_norm / Q-K norms and the embedding norm)
-# with the same kernel; false: HF's eager formula for all of them
+# the weightless attention post_norm / o_norm / Q-K norms with the same kernel; false: eager
 muse_spark_fused_attn_norm: true
 # the centered (1 + w) pre-norms and the MoE pre_expert_norm as one Triton kernel; false: eager
 muse_spark_fused_centered_norm: true
