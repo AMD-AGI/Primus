@@ -25,7 +25,8 @@ and stops at the first token of that end of turn.
 The loss covers the supervised tokens only, with the conventions of the text SFT path
 (``preprocessing.tokenize_formatted_sft_sample``): ``labels[i] = input_ids[i + 1]``,
 ``loss_mask`` in label space, everything padded to ``max_seq_length``. A sample longer than
-``max_seq_length`` is refused (its image tokens cannot be cut).
+``max_seq_length`` is refused (its image tokens cannot be cut); ``max_image_tokens``
+(``sft_image_max_tokens``) caps an image's tokens, the processor resizing a larger image down.
 
 So that PyTorch's default collate stacks the samples, the image is returned at a fixed shape:
 ``pixel_values`` zero-padded to ``max_image_patches`` rows, with ``image_patches`` (the real
@@ -78,6 +79,7 @@ class ImageQASFTDataset(Dataset):
         pad_token_id: Optional[int] = None,
         chat_template_kwargs=None,
         shuffle_seed: Optional[int] = None,
+        max_image_tokens: Optional[int] = None,
     ):
         super().__init__()
         if not (
@@ -102,6 +104,7 @@ class ImageQASFTDataset(Dataset):
         self.processor = AutoProcessor.from_pretrained(processor_path)
         self.template_kwargs = parse_template_kwargs(chat_template_kwargs)
         self.shuffle_seed = shuffle_seed
+        self.max_image_tokens = int(max_image_tokens) if max_image_tokens else None
         self._orders = {}
         tok = self.processor.tokenizer
         self.eos_id = tok.eos_token_id
@@ -158,7 +161,8 @@ class ImageQASFTDataset(Dataset):
         the processor's encoding of the prompt with its image (training and generation)."""
         row = self.rows[idx % len(self.rows)]
         prompt, _ = self._template_parts(row["question"])
-        enc = self.processor(images=[self._image(row["image"])], text=[prompt], return_tensors="pt")
+        kw = {"max_image_tokens": self.max_image_tokens} if self.max_image_tokens else {}
+        enc = self.processor(images=[self._image(row["image"])], text=[prompt], return_tensors="pt", **kw)
         pv = enc["pixel_values"]
         return (
             enc["input_ids"][0],
@@ -215,6 +219,7 @@ def build_image_qa_datasets(
     valid_dataset_name=None,
     chat_template_kwargs=None,
     shuffle_seed=None,
+    max_image_tokens=None,
 ):
     """``(train, valid, test)``: the image-QA dataset for training, the validation file's when
     given (else None), no test set."""
@@ -229,6 +234,7 @@ def build_image_qa_datasets(
             max_image_patches,
             chat_template_kwargs=chat_template_kwargs,
             shuffle_seed=seed,
+            max_image_tokens=max_image_tokens,
         )
 
     train = build(dataset_name, train_samples, shuffle_seed) if train_samples > 0 else None

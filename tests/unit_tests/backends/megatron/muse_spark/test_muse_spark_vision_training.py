@@ -212,7 +212,8 @@ class _FakeProcessor:
             text += msgs[1]["content"][0]["text"] + "|"
         return text
 
-    def __call__(self, images, text, return_tensors="pt"):
+    def __call__(self, images, text, return_tensors="pt", **kw):
+        self.call_kwargs = kw
         t = text[0].replace(self.image_token, "\x01\x01")
         ids = [IMAGE if ch == "\x01" else self.tokenizer(ch)["input_ids"][0] for ch in t]
         return {
@@ -264,6 +265,9 @@ def test_the_image_qa_dataset_supervises_the_answer_and_the_end_of_turn(tmp_path
     assert p_ids.tolist() == ids[:prompt] and row["answers"] == ["ok"] and ds.end_of_turn_ids() == [3]
     with pytest.raises(ValueError, match="cannot be cut"):
         ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", max_seq_length=8, num_samples=1)[0]
+    assert proc.call_kwargs == {}  # no cap: the processor's own default
+    ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", 16, 1, 10, max_image_tokens=1600).encode_prompt(0)
+    assert proc.call_kwargs == {"max_image_tokens": 1600}
 
 
 def test_the_training_order_is_a_seeded_permutation_per_epoch(tmp_path, monkeypatch):
