@@ -10,8 +10,14 @@
 * ``zero2``: FSDP2 with ``reshard_after_forward: false`` on every unit and the root (parameters stay gathered
   between forward and backward; gradients and optimizer state stay sharded).
 * ``ddp``: ``DistributedDataParallel`` over the data-parallel group, replicated parameters and optimizer.
-* ``zero1``: ``ddp`` plus ``ZeroRedundancyOptimizer`` (the engine builds it): optimizer state is partitioned,
-  parameters and gradients are replicated. Its checkpoint is a consolidated state saved by rank 0 (synchronous).
+* ``zero1``: ``ddp`` plus ``ZeroRedundancyOptimizer`` (the engine builds it; ``parameters_as_bucket_view=True``):
+  optimizer state is partitioned, parameters and gradients are replicated. This is optimizer-state sharding only,
+  not Megatron's ``DistributedOptimizer`` (``zero2`` + ``bf16_all_gather`` + ``reduce_dtype: bfloat16`` is the closest
+  equivalent, not an identical one). Its checkpoint is a consolidated state saved by rank 0 (synchronous).
+
+DDP options (YAML only): ``ddp_bucket_cap_mb`` (positive; unset: not passed, torch's own default incl. its small first bucket), ``gradient_as_bucket_view`` is always on,
+``reduce_dtype: bfloat16`` registers torch's ``bf16_compress_hook`` (the gradient all-reduce moves bf16; the
+optimizer still sees fp32 gradients; rank 0 logs it; the key was ignored under ddp / zero1 before).
 
 ``ddp`` / ``zero1`` are small-model modes (a replica of the fp32 masters plus Adam state per rank). They are
 refused with ``dp_replicate > 1`` (HSDP has no meaning here) and with ``sp_size > 1`` (the CP gradients are partial
@@ -28,7 +34,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import Any
+import math
+from typing import Any, Optional
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
@@ -37,12 +44,43 @@ _LOG = logging.getLogger(__name__)
 
 DDP_HOOK_ORDER = 400  # same slot as FSDP: the two hooks are mutually exclusive
 
-options.declare("primus_diffusion_parallel", "sharding")
+options.declare("primus_diffusion_parallel", "sharding", "ddp_bucket_cap_mb")
 
 SHARDINGS = ("zero3", "zero2", "zero1", "ddp")
 REPLICATED = ("zero1", "ddp")
 FSDP_SHARDINGS = ("zero3", "zero2")
 KEY = "primus_diffusion_parallel.sharding"
+BUCKET_CAP_KEY = "primus_diffusion_parallel.ddp_bucket_cap_mb"
+
+
+def _is_rank0() -> bool:
+    """True on rank 0 of the launched job (or when no process group exists)."""
+    import torch.distributed as dist
+
+    return not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0
+
+
+def bucket_cap_mb_from_options() -> Optional[float]:
+    """``primus_diffusion_parallel.ddp_bucket_cap_mb``; ``None`` when unset (torch keeps its own default, including the
+    small first bucket, only when ``bucket_cap_mb`` is not passed); raises unless set to a finite positive number.
+    """
+    value = options.number(BUCKET_CAP_KEY, None)
+    if value is None:
+        return None
+    if not (math.isfinite(value) and value > 0):  # also rejects nan and inf
+        raise ValueError(
+            f"{BUCKET_CAP_KEY} must be a finite positive number of MiB, got {options.get(BUCKET_CAP_KEY)!r}"
+        )
+    return float(value)
+
+
+def ddp_reduce_dtype() -> str:
+    """``primus_diffusion_parallel.reduce_dtype`` (float32 | bfloat16), shared with the FSDP2 path."""
+    from primus.backends.diffusion.diffusers.distributed.fsdp import (
+        reduce_dtype_from_options,
+    )
+
+    return reduce_dtype_from_options()
 
 
 def sharding_from_options() -> str:
@@ -57,7 +95,8 @@ def sharding_from_options() -> str:
 
 
 def validate_sharding(sharding: str, world: int, dp_replicate: int, cp: int, async_checkpoint: bool) -> None:
-    """The composition rules , enforced at setup. ``world`` is the launched world size."""
+    """The composition rules, enforced at setup. ``world`` is the launched world size."""
+    bucket_cap_mb_from_options()  # a non-positive / malformed ddp_bucket_cap_mb fails at setup, for every sharding
     if sharding == "zero2":
         for key in ("reshard_after_forward", "reshard_root_after_forward"):
             path = f"primus_diffusion_parallel.{key}"
@@ -68,6 +107,7 @@ def validate_sharding(sharding: str, world: int, dp_replicate: int, cp: int, asy
                 )
     if sharding not in REPLICATED:
         return
+    ddp_reduce_dtype()  # a bad reduce_dtype fails at setup under ddp / zero1 too (FSDP validates it when it applies)
     if dp_replicate > 1:
         raise ValueError(
             f"{KEY}: {sharding} is refused with parallelism.dp_replicate > 1 (HSDP exists for zero2 / zero3 only; "
@@ -167,6 +207,11 @@ def apply_ddp(model: Any, pmesh: Any, device: Any = None) -> Any:
     unused = bool(grad_free()) if callable(grad_free) else False  # e.g. Qwen-Image's dropped last text stream
     shim = _make_shim(model, model.predict)
     kwargs = {}
+    bucket_cap = bucket_cap_mb_from_options()
+    if (
+        bucket_cap is not None
+    ):  # unset: do not pass it, so torch keeps its default (including its small first bucket)
+        kwargs["bucket_cap_mb"] = bucket_cap
     if torch.device(device or "cpu").type == "cuda" or (device is None and next(model.parameters()).is_cuda):
         kwargs["device_ids"] = [torch.cuda.current_device()]
     ddp = DistributedDataParallel(
@@ -174,8 +219,20 @@ def apply_ddp(model: Any, pmesh: Any, device: Any = None) -> Any:
         process_group=pmesh.dp_group,
         broadcast_buffers=False,  # like FSDP2: ranks start identical (the constructor syncs from rank 0)
         find_unused_parameters=unused,
+        gradient_as_bucket_view=True,  # .grad aliases the reducer bucket: one gradient copy less per step
         **kwargs,
     )
+    if (
+        ddp_reduce_dtype() == "bfloat16"
+    ):  # the DDP counterpart of FSDP2's reduce_dtype (Megatron grad_reduce_in_bf16)
+        from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+
+        ddp.register_comm_hook(pmesh.dp_group, default_hooks.bf16_compress_hook)
+        if _is_rank0():
+            _LOG.info(
+                "%s: reduce_dtype bfloat16 registers the bf16 gradient all-reduce hook (rounding differs from fp32)",
+                KEY,
+            )
     object.__setattr__(
         model, "_primus_ddp", ddp
     )  # not an nn.Module child: state_dict and parameters unchanged
@@ -207,7 +264,13 @@ class DdpBuildHook:
 
     def applies(self, model: Any, config: Any) -> bool:
         pmesh = get_parallel_mesh()
-        return pmesh is not None and pmesh.mesh is not None and sharding_from_options() in REPLICATED
+        applies = pmesh is not None and pmesh.mesh is not None and sharding_from_options() in REPLICATED
+        if not applies and options.explicit(BUCKET_CAP_KEY) and _is_rank0():
+            _LOG.warning(
+                "%s ignored: DDP is not applied (sharding is not ddp / zero1, or no device mesh)",
+                BUCKET_CAP_KEY,
+            )
+        return applies
 
     def apply(self, model: Any, config: Any) -> Any:
         pmesh = get_parallel_mesh()

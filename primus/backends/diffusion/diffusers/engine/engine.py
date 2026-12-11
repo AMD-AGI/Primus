@@ -328,10 +328,19 @@ class DiffusersEngine:
         if self._is_zero1():
             from torch.distributed.optim import ZeroRedundancyOptimizer
 
+            dtypes = {p.dtype for p in params}
+            if (
+                len(dtypes) != 1
+            ):  # torch's flat per-rank bucket assumes one dtype and would silently cast the rest
+                raise ValueError(
+                    f"sharding zero1 (parameters_as_bucket_view) needs one dtype across the trainable parameters, "
+                    f"got {sorted(str(d) for d in dtypes)}"
+                )
             self.optimizer = ZeroRedundancyOptimizer(
                 params,
                 optimizer_class=optimizer_cls,
                 process_group=self._pmesh().dp_group,
+                parameters_as_bucket_view=True,  # one flat bucket per rank: the post-step broadcast moves views
                 lr=cfg.lr,
                 betas=cfg.betas,
                 eps=cfg.eps,
@@ -767,6 +776,13 @@ class DiffusersEngine:
             return sampler.sample(fn, batch["noise"], batch["conditioning"], **kwargs)
 
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True) -> None:
+        if model and self._is_ddp():
+            raise NotImplementedError(
+                f"DiffusersEngine.to() is not supported with sharding {self._sharding()}: moving a DDP-wrapped model "
+                "rebinds its parameter storage, which breaks the reducer buckets (and ZeroRedundancyOptimizer's "
+                "parameter buckets, so ranks would silently stop receiving each other's updates); use zero2 / zero3 "
+                "or keep the model on the device"
+            )
         if grad and not model:
             raise ValueError("gradients can only be moved together with the model")
         if model:
@@ -777,7 +793,9 @@ class DiffusersEngine:
                     if p.grad is not None:
                         p.grad = p.grad.to(device)
         if optimizer and self.optimizer is not None:
-            for state in self.optimizer.state.values():
+            # ZeroRedundancyOptimizer keeps its (sharded) state in the wrapped local optimizer, not in its own ``state``
+            inner = getattr(self.optimizer, "optim", self.optimizer)
+            for state in inner.state.values():
                 for k, v in state.items():
                     if torch.is_tensor(v):
                         state[k] = v.to(device)

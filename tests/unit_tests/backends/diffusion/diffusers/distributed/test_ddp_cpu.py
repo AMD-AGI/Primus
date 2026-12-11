@@ -50,6 +50,22 @@ def test_ddp_with_activation_checkpointing_and_skip_last_blocks_equals_the_singl
     _spawn("ddp_ac_skip")
 
 
+def test_ddp_hygiene_defaults_equal_the_previous_ddp_bitwise_and_a_small_bucket_cap_splits_the_reduce():
+    _spawn("ddp_options")
+
+
+def test_reduce_dtype_bfloat16_routes_every_ddp_gradient_bucket_through_the_bf16_compress_hook():
+    _spawn("ddp_bf16_hook")
+
+
+def test_bf16_hook_with_zero1_and_gradient_accumulation_reduces_once_and_equals_the_hand_computed_bf16_mean():
+    _spawn("ddp_bf16_matrix")
+
+
+def test_engine_to_is_refused_under_ddp_and_zero1_and_zero1_refuses_mixed_parameter_dtypes():
+    _spawn("ddp_engine_to_guard")
+
+
 # ------------------------------------------------------------------ the loop's no_sync wiring (one process)
 def test_the_loop_skips_the_sync_on_all_but_the_last_micro_batch():
     import contextlib
