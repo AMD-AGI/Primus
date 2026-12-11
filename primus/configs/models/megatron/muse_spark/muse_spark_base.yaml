@@ -85,6 +85,7 @@ muse_spark_compile_fuse_next_norm: false
 # (post_expert_norm; the compiled centered norms and gated residuals) instead of Megatron's add_
 muse_spark_norm_wgrad_accum: false
 # the fp32 router GEMMs (fp32 weight) on bf16 matrix cores, the weight and the dlogits as three bf16 pieces
+# (gfx1250 only; elsewhere the fp32 GEMM runs)
 muse_spark_router_bf16x3_gemm: false
 # gated QKV split + weightless Q / K norms + RoPE as one Primus-Turbo kernel per pass (TP=1, CP=1)
 muse_spark_fused_qk_norm_rope: false
