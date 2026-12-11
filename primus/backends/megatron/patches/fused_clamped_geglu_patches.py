@@ -13,6 +13,11 @@ With ``fused_clamped_geglu`` Megatron ``MLP``'s eager clamped quick-GEGLU branch
 Only MLPs that reach Megatron's eager GLU branch with ``quick_gelu`` and a clamp bound
 are affected (no TE activation module, no bias-activation fusion, no FP8 / FP4, no
 per-token scale); everything else runs Megatron's forward.
+
+MXFP8 that Primus-Turbo's GEMMs quantize on gfx1250 (``turbo_quantizes_mxfp8``) is the
+exception to "no FP8": TransformerEngine's autocast stays off there and ``linear_fc1`` hands
+the activation a BF16 tensor as in a BF16 run, so the dense and shared-expert MLPs take the
+kernel too.
 """
 
 from __future__ import annotations
@@ -26,6 +31,9 @@ from primus.core.utils.module_utils import log_rank_0
 
 _PATCH_KEY = "megatron.mlp.fused_clamped_geglu"
 _DECISION_LOGGED = False
+# Whether this run's FP8 is MXFP8 quantized by Primus-Turbo's GEMMs on gfx1250, where
+# TransformerEngine's autocast stays off; set when the patch is applied.
+_TURBO_MXFP8 = False
 
 
 def _mlp_eligible(mlp) -> bool:
@@ -42,7 +50,7 @@ def _mlp_eligible(mlp) -> bool:
         and getattr(cfg, "activation_func_clamp_value", None) is not None
         and not getattr(cfg, "use_te_activation_func", False)
         and not cfg.bias_activation_fusion
-        and not getattr(cfg, "fp8", None)
+        and (not getattr(cfg, "fp8", None) or _TURBO_MXFP8)
         and not getattr(cfg, "fp4", None)
     )
     return mlp._primus_fused_clamped_geglu
@@ -110,6 +118,10 @@ def _install() -> None:
     condition=lambda ctx: bool(getattr(get_args(ctx), "fused_clamped_geglu", False)),
 )
 def patch_fused_clamped_geglu(ctx: PatchContext) -> None:
-    del ctx
+    global _TURBO_MXFP8
+    from primus.backends.megatron.patches.turbo.utils import turbo_quantizes_mxfp8
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    _TURBO_MXFP8 = turbo_quantizes_mxfp8(get_args(ctx)) and is_gfx1250()
     _install()
     log_rank_0(f"[Patch:{_PATCH_KEY}] installed; the first eligible MLP logs which path it takes")
