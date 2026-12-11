@@ -1,0 +1,74 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""FLUX.2 conditioning: VAE latents and text-encoder embeddings -> ``(packed latents, conditioning)``.
+
+The batch holds ``latents`` ``[B, C, H, W]`` (or ``[B, C, 1, H, W]`` as the in-tree data sources emit; T > 1 is refused) and ``prompt_embeds`` ``[B, L, joint_attention_dim]`` (Mistral for
+FLUX.2 dev, Qwen3 for Klein; the encoder runs outside this path). ``C`` is either ``in_channels`` (the model-space
+layout: 2x2-patchified and batch-norm normalized, ``H x W`` is the token grid) or ``in_channels // 4`` (the VAE
+layout: ``H`` and ``W`` even, patchified here). The batch-norm statistics live in the VAE, not in the transformer,
+so no normalization happens here: a dataset must hold normalized latents (a raw-posterior dataset is not supported yet).
+
+``conditioning`` carries what ``Flux2Transformer2DModel.forward`` reads: ``encoder_hidden_states``, ``img_ids``
+``[B, N, 4]`` (t, h, w, l = 0, row, col, 0) and ``txt_ids`` ``[B, L, 4]`` (0, 0, 0, token), both 3-D as the pipeline
+builds them (the diffusers context-parallel plan splits them along dim 1).
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Mapping
+
+import torch
+
+from primus.backends.diffusion.diffusers.interface import ConditioningAdapter
+
+
+def flux2_ids(batch: int, height: int, width: int, text_len: int, device=None):
+    """``(img_ids [B, h*w, 4], txt_ids [B, L, 4])`` as ``Flux2Pipeline._prepare_latent_ids`` / ``_prepare_text_ids``."""
+    rows = torch.arange(height, device=device).repeat_interleave(width)
+    cols = torch.arange(width, device=device).repeat(height)
+    zeros = torch.zeros_like(rows)
+    img = torch.stack([zeros, rows, cols, zeros], dim=-1)
+    tok = torch.arange(text_len, device=device)
+    z = torch.zeros_like(tok)
+    txt = torch.stack([z, z, z, tok], dim=-1)
+    return (
+        img.unsqueeze(0).expand(batch, -1, -1).contiguous(),
+        txt.unsqueeze(0).expand(batch, -1, -1).contiguous(),
+    )
+
+
+class Flux2ConditioningAdapter(ConditioningAdapter):
+    def __init__(self, pack_fn: Callable[[torch.Tensor], torch.Tensor], in_channels: int, text_dim: int):
+        self.pack_fn = pack_fn  # the model's pack_latents
+        self.in_channels = in_channels
+        self.text_dim = text_dim
+
+    def adapt(self, batch: Mapping[str, Any]):
+        latents = batch["latents"]
+        if latents.ndim == 5:  # the in-tree sources emit [B, C, T, H, W]; an image has T == 1
+            if latents.shape[2] != 1:
+                raise ValueError(
+                    f"FLUX.2 is text-to-image: latents [B, C, T, H, W] need T == 1, got T={latents.shape[2]}"
+                )
+            latents = latents[:, :, 0]
+        if latents.ndim != 4:
+            raise ValueError(f"FLUX.2 latents must be [B, C, H, W], got {tuple(latents.shape)}")
+        channels = latents.shape[1]
+        if channels not in (self.in_channels, self.in_channels // 4):
+            raise ValueError(
+                f"latent channels {channels} are neither in_channels={self.in_channels} (model space) "
+                f"nor in_channels // 4 = {self.in_channels // 4} (VAE layout)"
+            )
+        text = batch["prompt_embeds"]
+        if text.ndim != 3 or text.shape[-1] != self.text_dim:
+            raise ValueError(f"prompt_embeds must be [B, L, {self.text_dim}], got {tuple(text.shape)}")
+        packed = self.pack_fn(latents)
+        height, width = latents.shape[-2:]
+        if channels != self.in_channels:  # patchified: the token grid is half the VAE grid
+            height, width = height // 2, width // 2
+        img_ids, txt_ids = flux2_ids(latents.shape[0], height, width, text.shape[1], device=latents.device)
+        return packed, {"encoder_hidden_states": text, "img_ids": img_ids, "txt_ids": txt_ids}
