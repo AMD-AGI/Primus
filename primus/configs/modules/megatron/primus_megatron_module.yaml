@@ -128,6 +128,14 @@ ddp_head_bucket_ramp: 1.4
 # the next forward's pre-hooks. Refused with overlap_param_gather_with_optimizer_step,
 # warmup_train_steps > 0, qk_clip and reuse_grad_buf_for_mxfp8_param_ag.
 ddp_param_gather_after_optimizer: 0
+# With ddp_param_gather_after_optimizer: step the params of the first N bucket groups
+# of each model chunk (dense and expert groups counted separately) first, dispatch their all-gathers, then step the rest. Helps when the first forward's
+# param all-gathers are exposed right after the optimizer step. Needs
+# ddp_param_gather_after_optimizer -1 or >= N and the precision-aware optimizer (it writes
+# the model params itself) with Transformer Engine FusedAdam as the inner optimizer (the
+# only one supported); refused with optimizer_cpu_offload and a capturable optimizer
+# step. 0 = off; negative values are refused.
+optimizer_head_first: 0
 
 # tool
 dump_pp_data: false
