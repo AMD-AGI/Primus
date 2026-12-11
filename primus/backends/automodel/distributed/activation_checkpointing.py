@@ -102,12 +102,21 @@ _FLASH_ATTN_FORWARD_OPS = (
 ATTENTION_FORWARD_OPS = TURBO_ATTENTION_FORWARD_OPS + _FLASH_ATTN_FORWARD_OPS + _SDPA_FORWARD_OPS
 
 
-def _resolve_op(dotted_path: str) -> Any:
+def _op_path_parts(path: str) -> List[str]:
+    """``namespace``, ``name`` and the overload if any, from torch's ``"namespace::name[.overload]"`` (the form
+    Primus-Turbo exports its keep lists in) or a ``torch.ops`` path ``"namespace.name[.overload]"``."""
+    if "::" in path:
+        namespace, rest = path.split("::", 1)
+        return [namespace, *rest.split(".")]
+    return path.split(".")
+
+
+def _resolve_op(path: str) -> Any:
     import torch
 
     obj = torch.ops
     try:
-        for part in dotted_path.split("."):
+        for part in _op_path_parts(path):
             obj = getattr(obj, part)
     except (AttributeError, RuntimeError):
         return None
@@ -271,21 +280,31 @@ def attention_forward_ops() -> frozenset:
     return resolve_ops(ATTENTION_FORWARD_OPS)
 
 
-def resolve_ops(paths: Sequence[str]) -> frozenset:
-    """The ops the running build registers among the given ``torch.ops`` paths.
+def resolve_ops(paths: Sequence[str], *, warn_missing: bool = False) -> frozenset:
+    """The ops the running build registers among the given op names.
 
-    A path is "namespace.name" (every overload) or "namespace.name.overload" (that one).
+    A name is ``"namespace::name"`` / ``"namespace.name"`` (every overload) or ``"namespace::name.overload"`` /
+    ``"namespace.name.overload"`` (that one). A name that does not resolve is skipped; with ``warn_missing``, a
+    warning names it (for a keep list, a missing name silently turns that keep off).
     """
     import torch
 
     ops = set()
     for path in paths:
-        namespace, name, *overload = path.split(".")
+        parts = _op_path_parts(path)
         try:
+            if not 2 <= len(parts) <= 3:
+                raise ValueError(path)
+            namespace, name, *overload = parts
             packet = getattr(getattr(torch.ops, namespace), name)
             ops.update(getattr(packet, o) for o in (overload or packet.overloads()))
-        except (AttributeError, RuntimeError):
-            continue
+        except (AttributeError, RuntimeError, ValueError):
+            if warn_missing:
+                logger.warning(
+                    "ac_keep_self_attention: %r is not a registered torch op in this build; its output is "
+                    "recomputed, not kept",
+                    path,
+                )
     return frozenset(ops)
 
 
@@ -306,7 +325,7 @@ def is_self_attention(args: Sequence[Any]) -> bool:
 def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] = ()):
     """A ``context_fn`` for non-reentrant checkpointing that keeps self-attention outputs and recomputes the rest.
 
-    ``extra_ops`` are further ``torch.ops`` paths whose outputs are always kept. The op sets are resolved at the
+    ``extra_ops`` are further op names (see ``resolve_ops``) whose outputs are always kept. The op sets are resolved at the
     first checkpointed region, after the attention backend has registered its ops. If the first region keeps no
     attention output (an attention backend whose forward is not in ``ATTENTION_FORWARD_OPS``), a warning says so
     once: the run is then plain full activation checkpointing.
@@ -324,7 +343,7 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
     def context_fn():
         if not resolved:  # once, at the first checkpointed region
             resolved["ops"] = attention_forward_ops()
-            resolved["kept"] = resolve_ops(extra_ops)
+            resolved["kept"] = resolve_ops(extra_ops, warn_missing=True)
         ops, kept = resolved["ops"], resolved["kept"]
         if state["regions"] == 1 and not state["attention_kept"] and not state["warned"]:
             state["warned"] = True
@@ -349,6 +368,40 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
     return context_fn
 
 
+# Inductor options under which a compiled block cannot overwrite a tensor the keep policy holds.
+KEEP_SAFE_INDUCTOR_OPTIONS = {"inplace_buffers": False, "allow_buffer_reuse": False}
+
+
+def compile_keeping_outputs_intact(module: Any) -> None:
+    """Make ``module.compile()`` pass ``KEEP_SAFE_INDUCTOR_OPTIONS`` to Inductor, for this module only.
+
+    The keep policy holds the tensor a kept op returned inside the compiled block. When the block's backward
+    does not need that tensor, it is an intermediate of the compiled forward: Inductor may write a fused
+    kernel's result into it (``inplace_buffers``) or give its buffer to a later allocation
+    (``allow_buffer_reuse``) while the policy still holds an alias, and the recompute then gets the overwritten
+    values back. SAC's mutation check cannot see either, since Inductor's writes do not bump the tensor's
+    version counter. A kept output the block's backward saves is never reused, so it is safe either way.
+
+    AutoModel's per-layer compile calls ``compile()`` on the module inside each plain checkpoint wrapper, after
+    the wrapping. Compile is lazy, so a config patch around that call would not reach Inductor; an instance
+    ``compile`` that adds the options does, and leaves the process-wide Inductor config alone. A backend other
+    than Inductor gets no options, and ``mode`` (which torch.compile does not take with ``options``) raises.
+    """
+    compile_module = type(module).compile
+
+    def compile(*args: Any, **kwargs: Any) -> None:
+        if kwargs.get("backend", "inductor") == "inductor":
+            if kwargs.get("mode") is not None:
+                raise ValueError(
+                    "a block under the keep policy compiles with Inductor options, which torch.compile does not "
+                    f"take together with mode={kwargs['mode']!r}"
+                )
+            kwargs["options"] = {**(kwargs.get("options") or {}), **KEEP_SAFE_INDUCTOR_OPTIONS}
+        compile_module(module, *args, **kwargs)
+
+    module.compile = compile
+
+
 def apply_keeping_self_attention(
     helpers: Any,
     model: Any,
@@ -365,6 +418,12 @@ def apply_keeping_self_attention(
     the dispatcher, where the policy keeps its outputs in the forward and hands them back in the recompute.
     Marking the wrappers for compile-outside instead (AutoModel's selective-AC marker) runs the Wan blocks
     uncompiled: the checkpointed region does not trace as one graph.
+
+    The policy keeps an output by holding the tensor the compiled block's op returned. A kept output the
+    block's backward does not need is an intermediate of the compiled forward, which Inductor's in-place and
+    buffer reuse may overwrite while the policy still holds it: for a kept projection whose bias is added
+    outside the op, the recompute then adds the bias twice. Each wrapped block therefore compiles with both
+    reuses off (``compile_keeping_outputs_intact``); other compiled code keeps Inductor's settings.
     """
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         CheckpointImpl,
@@ -384,6 +443,7 @@ def apply_keeping_self_attention(
     count = 0
     for block_list in block_lists:
         for index, block in enumerate(block_list):
+            compile_keeping_outputs_intact(block)
             block_list[index] = checkpoint_wrapper(
                 block,
                 checkpoint_impl=CheckpointImpl.NO_REENTRANT,
@@ -392,7 +452,8 @@ def apply_keeping_self_attention(
             )
             count += 1
     logger.info(
-        "%s wrapped %d blocks with FULL activation checkpointing that keeps the self-attention outputs%s",
+        "%s wrapped %d blocks with FULL activation checkpointing that keeps the self-attention outputs%s; "
+        "these blocks compile with Inductor's in-place and buffer reuse off, the process-wide config unchanged",
         log_prefix,
         count,
         f" and those of {', '.join(extra_ops)}" if extra_ops else "",
