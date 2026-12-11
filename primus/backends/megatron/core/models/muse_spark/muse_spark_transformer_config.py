@@ -148,9 +148,9 @@ class MuseSparkTransformerConfig(TransformerConfig):
     """Build the vision tower and its projector (``MuseSparkModel.vision``, a
     :class:`MuseSparkVisionEncoder`) on the first pipeline stage. Its features come from
     ``MuseSparkModel.get_image_features``, and ``forward_with_images`` merges them into the
-    text (the image hooks, inference only). The training ``forward`` takes text only, so
-    no loss reaches the tower: its parameters are frozen (``requires_grad=False``) and it
-    runs in eval mode. The converter sets it when it maps a checkpoint's vision tower.
+    text (the image hooks). The training ``forward`` merges them too when the batch carries
+    ``pixel_values`` / ``image_grid_thw`` (SFT ``image_qa``). The tower is frozen
+    (``requires_grad=False``, eval mode) unless ``muse_spark_vision_trainable``. The converter sets it when it maps a checkpoint's vision tower.
     Parsed strictly (``bool_flag``)."""
     muse_spark_vision_fields: Optional[dict] = None
     """The vision sizes (``vision_fields.vision_fields_from_hf``); None: the released sizes.
@@ -171,6 +171,13 @@ class MuseSparkTransformerConfig(TransformerConfig):
     muse_spark_audio_token_id: int = 200038
     """The audio placeholder id (HF ``audio_token_id``). Audio is not ported:
     ``embed_with_images`` raises NotImplementedError on an input with this id."""
+    muse_spark_vision_trainable: bool = False
+    """Train the vision tower and its projector (with ``muse_spark_vision``): the tower's
+    parameters take gradients and the tower follows the model's train / eval mode. Images reach
+    the training ``forward`` as ``pixel_values`` / ``image_grid_thw`` (the SFT image-QA path);
+    a micro-batch without images still runs a zero-weight pass through the tower so its
+    gradient buckets reduce. False (the default): the tower is frozen."""
+
     muse_spark_vision_linear_backend: str = "local"
     """The vision tower's linears and norms: ``local`` (Megatron's column / row parallel
     linears, torch LayerNorm) or ``te`` (Transformer Engine's); the same parameter names."""
@@ -203,6 +210,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_fused_qk_norm_rope",
             "muse_spark_triton_softcap",
             "muse_spark_vision",
+            "muse_spark_vision_trainable",
             "embedding_norm",
             "window_size_is_hf_sliding_window",
         ):
@@ -242,6 +250,10 @@ class MuseSparkTransformerConfig(TransformerConfig):
         else:
             self.muse_spark_vision_fields = check_vision_fields(vf) if vision_fields_set(vf) else None
             self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
+        if self.muse_spark_vision_trainable and not self.muse_spark_vision:
+            raise ValueError(
+                "muse_spark_vision_trainable needs muse_spark_vision: true (the tower is not built)"
+            )
         if self.muse_spark_vision:
             # the sizes the build uses (unset: RELEASED_VISION; in training the record patch
             # sets muse_spark_vision_fields from the checkpoint record before this runs), cut:

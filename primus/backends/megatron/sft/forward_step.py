@@ -20,6 +20,28 @@ import torch
 _PRE_FORWARD_CANARY_DONE = False
 
 
+def _image_inputs(batch) -> dict:
+    """``{"pixel_values", "image_grid_thw"}`` of an image-QA batch (``sft/image_qa_dataset.py``),
+    or ``{}`` for a text batch. Each sample carries at most one image as fixed-shape tensors so
+    the default collate stacks them: ``pixel_values`` ``[b, max_patches, dim]`` (zero-padded),
+    ``image_patches`` ``[b]`` (its real patch count, 0 for no image) and ``image_grid_thw``
+    ``[b, 3]``. The padding is dropped and the images are concatenated in batch order, which
+    is the order the model fills the image placeholders (batch-major, as HF)."""
+    pv = batch.get("pixel_values")
+    if pv is None:
+        return {}
+    counts = batch["image_patches"].reshape(-1).tolist()
+    grid = batch["image_grid_thw"].reshape(-1, 3)
+    keep = [i for i, n in enumerate(counts) if n]
+    if not keep:
+        return {"pixel_values": None, "image_grid_thw": None}
+    pixel_values = torch.cat([pv[i, : int(counts[i])] for i in keep], dim=0)
+    return {
+        "pixel_values": _move_to_runtime_device(pixel_values),
+        "image_grid_thw": grid[keep].long().cpu(),
+    }
+
+
 def _unwrap_to_base(m: Any) -> Any:
     """Strip DDP / Float16Module / ``.module`` wrappers down to the unwrapped
     GPT/Megatron model object so we can introspect ``decoder.layers[0]``.
@@ -294,6 +316,7 @@ def create_sft_forward_step() -> Callable:
             loss_mask = loss_mask.unsqueeze(0)
 
         batch_size, seq_len = tokens.size()
+        images = _image_inputs(batch)
 
         # Sequence-packing attention isolation:
         #   The "correct" way to keep attention from leaking across packed
@@ -350,6 +373,8 @@ def create_sft_forward_step() -> Callable:
         # slicing the 0..seq_len-1 stream is exactly what RoPE and the window-validity mask
         # need on this rank.
         cp_group = _sft_get_cp_group()
+        if cp_group is not None and images:
+            raise NotImplementedError("image-QA SFT (pixel_values) needs context_parallel_size 1")
         if cp_group is not None:
             cp_size, cp_rank = cp_group.size(), cp_group.rank()
             if seq_len % cp_size != 0:
@@ -451,6 +476,7 @@ def create_sft_forward_step() -> Callable:
         model_kwargs = {
             "labels": labels,
             "loss_mask": loss_mask,
+            **images,
         }
         if packed_seq_params is not None:
             model_kwargs["packed_seq_params"] = packed_seq_params

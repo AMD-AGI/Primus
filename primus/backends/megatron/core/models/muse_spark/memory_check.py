@@ -16,8 +16,9 @@ precision-aware optimizer args, divided over data parallel ranks with the distri
 optimizer, minus the CPU-offloaded fraction). Activations, the TE workspace, RCCL
 buffers and allocator fragmentation are not counted, and the parameter count is
 approximate (norms and biases are left out). The most loaded pipeline stage is used:
-the embedding (and, with ``muse_spark_vision``, the frozen vision tower and projector:
-weights only, no grads or optimizer states) is on the first stage, the output layer and
+the embedding (and, with ``muse_spark_vision``, the vision tower and projector: weights
+only when frozen, weights, grads and optimizer states with ``muse_spark_vision_trainable``)
+is on the first stage, the output layer and
 MTP blocks on the last. It is
 an estimate, not a strict bound:
 passing does not guarantee a fit, and a layout slightly over the limit can still fit.
@@ -355,8 +356,9 @@ def _bytes_per_param(a):
 def state_bytes_per_gpu(a, world_size, vocab_size=None, per_param=None, stage_params=None, vision_bytes=None):
     """Bytes of weights + grads + optimizer states on the most loaded GPU (approximate).
 
-    Takes the most loaded pipeline stage: the word embedding (and the frozen vision tower's
-    weights) sit on the first stage, the output layer and the MTP blocks on the last (not
+    Takes the most loaded pipeline stage: the word embedding (and the vision tower: its weights
+    when frozen, weights + grads + optimizer states with ``muse_spark_vision_trainable``) sit on
+    the first stage, the output layer and the MTP blocks on the last (not
     spread over the stages).
 
     ``per_param``: a precomputed
@@ -380,12 +382,18 @@ def state_bytes_per_gpu(a, world_size, vocab_size=None, per_param=None, stage_pa
     wg, opt = per_param if per_param is not None else _bytes_per_param(a)  # FSDP shards weights + grads too
     per_dense = (wg / dp if fsdp else wg) + (opt / dp if dist_opt else opt)
     per_expert = (wg / edp if fsdp else wg) + (opt / edp if dist_opt else opt)
-    # the frozen vision tower on the first stage: its weights only (no grads, no optimizer
-    # states; about 3.6 GiB in bf16 at the released sizes); TP splits the parallel linears,
-    # every rank holds the rest whole. Its activations are not counted: only the
-    # inference-only forward_with_images runs it, never the training step
-    split, replicated = vision_bytes if vision_bytes is not None else vision_weight_bytes(a)
-    vision = split / tp + replicated
+    # the vision tower on the first stage; TP splits the parallel linears, every rank holds
+    # the rest whole. Its activations are not counted
+    if config_flag(a, "muse_spark_vision", False) and config_flag(a, "muse_spark_vision_trainable", False):
+        # a trainable tower: its parameters cost what the text model's dense ones do (weights,
+        # main grads, optimizer states sharded over DP); its activations are not counted
+        split_p, replicated_p = vision_param_split(resolve_vision_fields(a))
+        vision = (split_p / tp + replicated_p) * per_dense
+    else:
+        # frozen: its weights only (no grads, no optimizer states; about 3.6 GiB in bf16 at
+        # the released sizes)
+        split, replicated = vision_bytes if vision_bytes is not None else vision_weight_bytes(a)
+        vision = split / tp + replicated
     return max(
         dense / tp * per_dense + expert / (ep * etp) * per_expert + (vision if i == 0 else 0)
         for i, (dense, expert) in enumerate(stage_params)
@@ -438,7 +446,7 @@ def suggest_layout(
     ).items():
         setattr(b, k, v)
     per_param = _bytes_per_param(b)  # dtypes / optimizer only: the same for every candidate
-    vision_bytes = vision_weight_bytes(b)  # the frozen tower: the same for every candidate
+    vision_bytes = vision_weight_bytes(b)  # a frozen tower: the same for every candidate
     stage_p = {}  # per-stage (dense, expert) params: depend on PP only
     for pp in pps:
         b.pipeline_model_parallel_size = pp

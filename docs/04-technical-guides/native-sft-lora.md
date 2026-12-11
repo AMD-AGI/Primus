@@ -20,6 +20,7 @@ primus/backends/megatron/
 │   ├── forward_step.py               # SFT-specific forward (per-token loss masking)
 │   ├── formatters.py                 # squad / alpaca / openai prompt templates
 │   ├── gpt_sft_chat_dataset.py       # Multi-turn conversation dataset
+│   ├── image_qa_dataset.py           # Image question answering (sft_conversation_format: image_qa)
 │   ├── packing.py                    # Sequence packing (FFD + cu_seqlens)
 │   ├── mlperf_packed_dataset.py      # Direct loader for mlperf .npy artifacts
 │   ├── preprocessing.py              # Tokenization + on-disk cache
@@ -35,6 +36,15 @@ primus/backends/megatron/
 ```
 
 Entry point: `primus/backends/megatron/megatron_sft_trainer.py` (`MegatronSFTTrainer`) + the stage-based `BackendRegistry`.
+
+### Image question answering (`sft_conversation_format: image_qa`)
+
+For a model with a vision tower (Muse Spark with `muse_spark_vision: true`), SFT on image questions:
+
+- **Data:** `sft_dataset_name` is a local `.json` / `.jsonl` file of `{"image": <path>, "question": <text>, "answer": <text>}` rows (an image path relative to the file, or absolute); `sft_valid_dataset_name` an optional validation file of the same form.
+- **Tokens:** the model's own Hugging Face processor (`sft_image_processor_path`, else `tokenizer_model`) builds each sample: its chat template with the image and the question in the user turn and the answer in the assistant turn; the processor expands the image placeholder to the image's tokens and returns `pixel_values` / `image_grid_thw`. The loss covers the answer and a closing EOS, with the text path's conventions (`labels[i] = input_ids[i + 1]`, `loss_mask` in label space, padded to `seq_length`). A sample longer than `seq_length` is refused (image tokens cannot be cut).
+- **Batches:** one image per sample, padded to `sft_max_image_patches` patch rows (default 16384) so the default collate stacks it; the forward step drops the padding and passes the images to the model in batch order. Not supported yet: sequence packing and context parallelism.
+- **Training the tower:** `muse_spark_vision_trainable: true` trains the vision tower and projector with the language model (see the parameters reference).
 
 ---
 

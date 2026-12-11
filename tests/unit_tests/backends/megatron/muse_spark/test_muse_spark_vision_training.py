@@ -1,0 +1,254 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Muse Spark's vision tower in training: images through the training forward
+(``MuseSparkModel.forward(pixel_values=, image_grid_thw=)``), the trainable tower
+(``muse_spark_vision_trainable``), the SFT image-QA data path and the memory check.
+
+The gradient test compares the port with HF on a small config: the same images and the same
+loss on the merged decoder input give the same gradients for every tower weight (the
+converter's mapping is linear, so HF's gradients map to the port's names as its weights do)."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from primus.backends.megatron.checkpoint import muse_spark_vision_mapping as vmap
+from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+    vision_fields_from_hf,
+)
+from tests.unit_tests.backends.megatron.muse_spark.test_muse_spark_vision import (  # noqa: F401 - a fixture
+    _hf_model,
+    _one_rank,
+    _text_config,
+)
+
+IMAGE, VIDEO, AUDIO = 100, 101, 102
+
+
+def _model(monkeypatch, fields, trainable):
+    """MuseSparkModel's own __init__ with the GPT build stubbed (as test_muse_spark_vision's
+    _model_with_vision), the tower trainable or not."""
+    import importlib.util
+
+    if importlib.util.find_spec("transformer_engine") is not None and not torch.cuda.is_available():
+        pytest.skip("Transformer Engine is installed but no GPU is visible (TE's import needs a device)")
+    from megatron.core.models.common.embeddings.language_model_embedding import (
+        LanguageModelEmbedding,
+    )
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    from primus.backends.megatron.core.models.muse_spark import muse_spark_model as msm
+
+    def fake_gpt_init(self, config, *args, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.config = config
+        self.pre_process = True
+        self.pg_collection = None
+        self.embedding = object.__new__(LanguageModelEmbedding)
+        torch.nn.Module.__init__(self.embedding)
+
+    monkeypatch.setattr(GPTModel, "__init__", fake_gpt_init)
+    cfg = _text_config(
+        embedding_norm=True,
+        hidden_dropout=0.0,
+        muse_spark_vision=True,
+        muse_spark_vision_fields=fields,
+        muse_spark_vision_trainable=trainable,
+    )
+    m = msm.MuseSparkModel(cfg)
+    m.config.sequence_parallel = False
+    m.config.muse_spark_image_token_id, m.config.muse_spark_video_token_id = IMAGE, VIDEO
+    m.config.muse_spark_audio_token_id = AUDIO
+    return m
+
+
+def _hf_embed(hf, cfg):
+    table = hf.language_model.embed_tokens.weight.detach()
+    eps = cfg.text_config.rms_norm_eps
+
+    class _Embed(torch.nn.Module):  # Megatron's [s, b, h] layout, HF's normed lookup
+        def forward(self, input_ids, position_ids=None):
+            x = torch.nn.functional.embedding(input_ids, table)
+            x = x * torch.pow(x.pow(2).mean(-1, keepdim=True) + eps, -0.5)
+            return x.transpose(0, 1)
+
+    return _Embed()
+
+
+GRID = torch.tensor([[1, 2, 4], [1, 4, 2]])  # 2 + 2 merged tokens
+IDS = torch.tensor([[5, IMAGE, IMAGE, 7, IMAGE, 9], [IMAGE, 3, 4, 5, 6, 8]])
+
+
+def test_the_tower_gradients_match_hf(_one_rank, monkeypatch):
+    hf, cfg = _hf_model()
+    hf.config.image_token_id, hf.config.video_token_id, hf.config.audio_token_id = IMAGE, VIDEO, AUDIO
+    fields = vision_fields_from_hf(cfg.to_dict())
+    model = _model(monkeypatch, fields, trainable=True)
+    sd = {"model." + k: v for k, v in hf.state_dict().items()}
+    model.load_state_dict(
+        vmap.map_vision_state_dict(lambda n: sd[n], "model.", 3, 4, target="vision."), strict=False
+    )
+    model.embedding = _hf_embed(hf, cfg)
+    model.train()
+    hf.train()
+    px = torch.randn(int(GRID.prod(-1).sum()), 24, generator=torch.Generator().manual_seed(5))
+    w = torch.randn(2, 6, 32, generator=torch.Generator().manual_seed(6))  # a fixed loss on [b, s, h]
+
+    # HF: the inputs_embeds its language model receives, with the gradient kept
+    seen = {}
+    hf.language_model.register_forward_pre_hook(
+        lambda m, a, k: seen.update(x=k["inputs_embeds"]), with_kwargs=True
+    )
+    hf(input_ids=IDS, pixel_values=px, image_grid_thw=GRID)
+    (seen["x"] * w).sum().backward()
+    hf_grads = {
+        "model." + n: p.grad
+        for n, p in hf.named_parameters()
+        if n.startswith("vision") and p.grad is not None
+    }
+
+    # the port: the training decoder input [s, b, h]
+    x = model._training_decoder_input(IDS, px, GRID)
+    torch.testing.assert_close(x.transpose(0, 1), seen["x"].detach(), rtol=0, atol=1e-5)
+    (x.transpose(0, 1) * w).sum().backward()
+    want = vmap.map_vision_state_dict(lambda n: hf_grads[n], "model.", 3, 4, target="vision.")
+    got = {"vision." + n: p.grad for n, p in model.vision.named_parameters()}
+    assert set(want) <= set(got)
+    for k, g in want.items():
+        assert got[k] is not None, k
+        torch.testing.assert_close(got[k], g, rtol=1e-4, atol=1e-5, msg=lambda m, k=k: f"{k}: {m}")
+
+
+def test_a_micro_batch_without_images_reduces_zero_tower_gradients(_one_rank, monkeypatch):
+    hf, cfg = _hf_model()
+    model = _model(monkeypatch, vision_fields_from_hf(cfg.to_dict()), trainable=True)
+    model.embedding = _hf_embed(hf, cfg)
+    model.train()
+    x = model._training_decoder_input(torch.tensor([[5, 6, 7]]), None, None)
+    x.sum().backward()
+    for n, p in model.vision.named_parameters():
+        assert p.grad is not None and not p.grad.any(), n  # a (zero) gradient: its buckets reduce
+
+
+def test_the_tower_is_trained_only_when_asked(_one_rank, monkeypatch):
+    hf, cfg = _hf_model()
+    fields = vision_fields_from_hf(cfg.to_dict())
+    frozen = _model(monkeypatch, fields, trainable=False)
+    frozen.train()
+    assert all(not p.requires_grad for p in frozen.vision.parameters()) and not frozen.vision.training
+    trained = _model(monkeypatch, fields, trainable=True)
+    trained.train()
+    assert all(p.requires_grad for p in trained.vision.parameters()) and trained.vision.training
+    trained.eval()
+    assert not trained.vision.training
+
+
+def test_the_config_refuses_a_trainable_tower_without_the_tower():
+    pytest.importorskip("megatron.core")
+    from tests.unit_tests.backends.megatron.muse_spark.test_muse_spark_vision_fields import (
+        KW,
+        _config_cls,
+    )
+
+    cls = _config_cls()
+    with pytest.raises(ValueError, match="needs muse_spark_vision"):
+        cls(**KW, muse_spark_vision_trainable=True)
+    assert (
+        cls(**KW, muse_spark_vision=True, muse_spark_vision_trainable=True).muse_spark_vision_trainable
+        is True
+    )
+
+
+def test_the_forward_step_drops_the_image_padding():
+    from primus.backends.megatron.sft.forward_step import _image_inputs
+
+    pv = torch.zeros(3, 10, 4)
+    pv[0, :6] = 1.0
+    pv[2, :4] = 3.0
+    batch = {
+        "pixel_values": pv,
+        "image_patches": torch.tensor([6, 0, 4]),
+        "image_grid_thw": torch.tensor([[1, 2, 3], [0, 0, 0], [1, 2, 2]]),
+    }
+    out = _image_inputs(batch)
+    assert out["pixel_values"].shape == (10, 4)
+    assert out["pixel_values"][:6].eq(1).all() and out["pixel_values"][6:].eq(3).all()
+    assert out["image_grid_thw"].tolist() == [[1, 2, 3], [1, 2, 2]]
+    assert _image_inputs({"input_ids": torch.zeros(1)}) == {}
+    none = _image_inputs(
+        {"pixel_values": pv, "image_patches": torch.zeros(3), "image_grid_thw": torch.zeros(3, 3)}
+    )
+    assert none == {"pixel_values": None, "image_grid_thw": None}
+
+
+class _FakeProcessor:
+    """Two image tokens per image; text tokens are the characters' codes (pad 0, eos 2)."""
+
+    image_token = "<|patch|>"
+
+    def __init__(self):
+        self.tokenizer = SimpleNamespace(eos_token_id=2, pad_token_id=0)
+
+    def apply_chat_template(self, msgs, add_generation_prompt=True, tokenize=False):
+        return f"U:<|patch|>{msgs[0]['content'][1]['text']}|A:"
+
+    def __call__(self, images, text, return_tensors="pt"):
+        t = text[0].replace(self.image_token, "\x01\x01")
+        ids = [IMAGE if ch == "\x01" else 10 + ord(ch) % 50 for ch in t]
+        return {
+            "input_ids": torch.tensor([ids]),
+            "pixel_values": torch.ones(8, 6),
+            "image_grid_thw": torch.tensor([[1, 2, 4]]),
+        }
+
+
+def test_the_image_qa_dataset_supervises_the_answer_only(tmp_path, monkeypatch):
+    import transformers
+    from PIL import Image
+
+    from primus.backends.megatron.sft.image_qa_dataset import ImageQASFTDataset
+
+    Image.new("RGB", (8, 8)).save(tmp_path / "a.png")
+    (tmp_path / "d.jsonl").write_text('{"image": "a.png", "question": "q?", "answer": "ok"}\n')
+    monkeypatch.setattr(
+        transformers.AutoProcessor, "from_pretrained", staticmethod(lambda p: _FakeProcessor())
+    )
+    ds = ImageQASFTDataset(
+        str(tmp_path / "d.jsonl"), "/hf", max_seq_length=16, num_samples=3, max_image_patches=10
+    )
+    assert len(ds) == 3  # repeated up to the requested samples
+    s = ds[2]
+    prompt = len("U:") + 2 + len("q?|A:")  # the image's 2 tokens in the prompt
+    ids = s["input_ids"].tolist()
+    assert ids[prompt : prompt + 3] == [10 + ord("o") % 50, 10 + ord("k") % 50, 2]  # answer + eos
+    assert ids[prompt + 3 :] == [0] * (16 - prompt - 3)
+    assert s["labels"][:-1].tolist() == ids[1:]
+    # label space: positions whose next token is the answer or the eos
+    assert [i for i, v in enumerate(s["loss_mask"].tolist()) if v] == list(range(prompt - 1, prompt + 2))
+    assert (
+        s["pixel_values"].shape == (10, 6)
+        and int(s["image_patches"]) == 8
+        and s["pixel_values"][8:].eq(0).all()
+    )
+    assert s["image_grid_thw"].tolist() == [1, 2, 4]
+    with pytest.raises(ValueError, match="cannot be cut"):
+        ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", max_seq_length=8, num_samples=1)[0]
+
+
+def test_the_memory_check_counts_a_trainable_tower():
+    from primus.backends.megatron.core.models.muse_spark.memory_check import (
+        state_bytes_per_gpu,
+    )
+    from tests.unit_tests.backends.megatron.muse_spark.test_muse_spark_memory_check import (
+        _a,
+    )
+
+    frozen = state_bytes_per_gpu(_a(muse_spark_vision=True), 8)
+    trained = state_bytes_per_gpu(_a(muse_spark_vision=True, muse_spark_vision_trainable=True), 8)
+    plain = state_bytes_per_gpu(_a(), 8)
+    assert plain < frozen < trained
