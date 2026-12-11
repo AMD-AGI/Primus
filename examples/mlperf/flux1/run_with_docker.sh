@@ -13,10 +13,21 @@
 #   export LOGDIR=/path/to/results
 #   export NEXP=1
 #   bash examples/mlperf/flux1/run_with_docker.sh
+#
+# Optional:
+#   PRIMUS_HOST=<checkout>   mount that Primus checkout over the image's /workspace/Primus
+#   SEED=<n>                 the seed of a single trial (NEXP=1); with NEXP>1 every trial keeps its own
+#                            seed, derived from ROOT_SEED
+#   CONT_LABEL=KEY=VALUE     a docker label on the container (e.g. for a batch runner's cleanup)
+#   RUN_RUNTIME_TUNABLES=0   skip runtime_tunables.sh (host tuning, needs sudo) before the trials
 
 set -euxo pipefail
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+# Before the cd below, so a relative path means what the caller meant.
+if [[ -n "${PRIMUS_HOST:-}" ]]; then
+    PRIMUS_HOST=$(readlink -f "${PRIMUS_HOST}")
+fi
 cd "$SCRIPT_DIR"
 
 : "${DGXSYSTEM:?DGXSYSTEM not set}"
@@ -29,9 +40,22 @@ cd "$SCRIPT_DIR"
 : "${CLEAR_CACHES:=1}"
 : "${CHECK_COMPLIANCE:=1}"
 : "${MLPERF_RULESET:=6.1.0}"
+: "${RUN_RUNTIME_TUNABLES:=1}"
+: "${PRIMUS_HOST:=}"
+: "${CONT_LABEL:=}"
 
 : "${ROOT_SEED:=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}"
 echo "ROOT SEED IS: ${ROOT_SEED}"
+# The config below sets a default SEED, so keep the caller's before sourcing it.
+# Only a single trial takes it: the trials of a set need seeds of their own.
+_fixed_seed=""
+if [[ -n "${SEED:-}" ]]; then
+    if [[ "${NEXP}" == 1 ]]; then
+        _fixed_seed="${SEED}"
+    else
+        echo "[flux1] SEED=${SEED} ignored: NEXP=${NEXP} trials take their seeds from ROOT_SEED"
+    fi
+fi
 
 : "${CONT_NAME:=mlperf_flux1_primus}"
 : "${HF_TOKEN:=""}"
@@ -44,6 +68,18 @@ _cont_mounts=(
     "--volume=${SCRIPT_DIR}:/workspace/code"
     "--volume=${LOGDIR}:/results"
 )
+if [[ -n "${PRIMUS_HOST}" ]]; then
+    if [[ ! -x "${PRIMUS_HOST}/primus-cli" || ! -d "${PRIMUS_HOST}/primus" ]]; then
+        echo "[ERROR] PRIMUS_HOST must be a Primus source checkout: ${PRIMUS_HOST}" >&2
+        exit 1
+    fi
+    echo "[flux1] Primus from ${PRIMUS_HOST} (over the image's /workspace/Primus)"
+    _cont_mounts+=("--volume=${PRIMUS_HOST}:/workspace/Primus")
+fi
+_cont_opts=()
+if [[ -n "${CONT_LABEL}" ]]; then
+    _cont_opts+=("--label=${CONT_LABEL}")
+fi
 
 mkdir -p "${LOGDIR}"
 mkdir -p "${LOGDIR}/artifacts/"
@@ -129,7 +165,7 @@ if [[ "${DGXSYSTEM}" == MI* ]]; then
         --group-add video \
         --ulimit memlock=-1:-1 \
         --ulimit nofile=1048576:1048576 \
-        --name="${_cont_name}" "${_cont_mounts[@]}" \
+        --name="${_cont_name}" "${_cont_mounts[@]}" ${_cont_opts[@]+"${_cont_opts[@]}"} \
         -e IMAGE_NAME="${CONT}" \
         "${CONT}" sleep infinity
 else
@@ -141,13 +177,13 @@ else
         --ulimit stack=67108864 \
         --device=/dev/infiniband \
         --security-opt=seccomp=unconfined \
-        --name="${_cont_name}" "${_cont_mounts[@]}" \
+        --name="${_cont_name}" "${_cont_mounts[@]}" ${_cont_opts[@]+"${_cont_opts[@]}"} \
         -e IMAGE_NAME="${CONT}" \
         "${CONT}" sleep infinity
 fi
 
 sleep 5
-if [[ -f "${SCRIPT_DIR}/runtime_tunables.sh" ]]; then
+if [[ "${RUN_RUNTIME_TUNABLES}" == "1" && -f "${SCRIPT_DIR}/runtime_tunables.sh" ]]; then
     echo "[flux1] sourcing ${SCRIPT_DIR}/runtime_tunables.sh"
     set +e
     # shellcheck disable=SC1091
@@ -159,7 +195,7 @@ docker exec "${_cont_name}" true
 RANDOM=$(( ROOT_SEED % 2147483648 ))
 _seeds=()
 for (( _i = 0; _i < NEXP; _i++ )); do
-  _seeds+=( $(( (RANDOM << 15) | RANDOM )) )
+  _seeds+=( "${_fixed_seed:-$(( (RANDOM << 15) | RANDOM ))}" )
 done
 echo "TRIAL SEEDS: ${_seeds[*]}"
 
