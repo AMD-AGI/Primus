@@ -128,9 +128,9 @@ def apply_activation_checkpointing(model: Any) -> Any:
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
     keep_attention, keep_ffn_up = selective_ac.keep_options()
-    extra = {}
-    if keep_attention or keep_ffn_up:
-        extra["context_fn"] = selective_ac.prepare(model, keep_attention, keep_ffn_up)
+    # The Wan option primus_diffusion_wan.ffn_down_fused (declared in models/wan/ffn_down_fused.py) is applied here
+    # with the AC wrap, because it needs the selective-AC context.
+    keep_ffn_down = selective_ac.ffn_down_fused_option()
     all_units = _units(model, "activation_checkpoint_units")
     skip = skip_last_blocks_from_options()
     if skip > len(all_units):
@@ -138,6 +138,12 @@ def apply_activation_checkpointing(model: Any) -> Any:
     units = all_units[
         : len(all_units) - skip
     ]  # the last ``skip`` units stay unwrapped (no recompute, more memory)
+    extra = {}
+    if keep_attention or keep_ffn_up or keep_ffn_down:
+        # route / fuse only the checkpointed units: a skipped block has nothing to keep and keeps the stock forward
+        extra["context_fn"] = selective_ac.prepare(
+            model, keep_attention, keep_ffn_up, keep_ffn_down, checkpointed=len(units), units=units
+        )
     unit_ids = {id(u) for u in units}
     parents = [m for m in model.modules() if any(id(c) in unit_ids for c in m.children())]
     for parent in parents:
@@ -148,7 +154,7 @@ def apply_activation_checkpointing(model: Any) -> Any:
                 )
     if extra:
         extra["context_fn"].blocks = len(units)
-        selective_ac.log_options(len(units), keep_attention, keep_ffn_up)
+        selective_ac.log_options(len(units), keep_attention, keep_ffn_up, keep_ffn_down)
     if skip:
         selective_ac._log(f"AC: {skip} of {len(all_units)} blocks run without checkpointing")
     return model

@@ -391,6 +391,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers.distributed import selective_ac
 
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
+        if selective_ac.ffn_down_fused_option() and int(parallelism.get("sp_size", 1) or 1) > 1:
+            # without AC or without the Turbo op the call above fails; context parallelism is refused here
+            raise ValueError(
+                "primus_diffusion_wan.ffn_down_fused is not supported with context parallelism "
+                "(parallelism.sp_size > 1)"
+            )
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping

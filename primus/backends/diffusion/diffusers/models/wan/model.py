@@ -63,6 +63,11 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` ``[B, C, F, H, W]``; ``timestep`` ``[B]`` in [0, 1] (or ``[B, seq]`` per token, for
         TI2V's separated timestep); ``conditioning["encoder_hidden_states"]`` ``[B, L, text_dim]``."""
+        if getattr(self, "_ffn_down_fused", False) and timestep.ndim >= 2:
+            raise ValueError(
+                "primus_diffusion_wan.ffn_down_fused takes one timestep per sample ([B]); a per-token timestep "
+                f"(shape {tuple(timestep.shape)}, Wan 2.2 TI2V) has a per-token gate the fused op does not support"
+            )
         return self(
             hidden_states=latents,
             timestep=timestep * self.timestep_scale,
@@ -100,6 +105,18 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
     def ac_ffn_up_linears(self):
         """Each block's FFN up-projection (``dim -> ffn_dim``), whose output selective AC can keep."""
         return [block.ffn.net[0].proj for block in self.blocks]
+
+    def use_ffn_down_fused(self, limit=None) -> int:
+        """Run each block's FFN down-projection + gated residual as one Primus-Turbo op whose output selective AC keeps
+        (``primus_diffusion_wan.ffn_down_fused``; ``models/wan/ffn_down_fused.py``). Refuses a DTensor, frozen or non-plain
+        FFN-down; fp32 parameters need bf16 autocast at run time; a per-token timestep (TI2V) is refused when it
+        reaches the model. ``limit``: switch only the first ``limit`` blocks (the checkpointed ones; the rest keep the
+        stock forward). Returns the blocks switched."""
+        from primus.backends.diffusion.diffusers.models.wan import ffn_down_fused
+
+        count = ffn_down_fused.enable(list(self.blocks)[:limit])
+        self._ffn_down_fused = True
+        return count
 
     def quant_filters(self) -> QuantFilters:
         # The transformer-block linears; embeddings, modulation tables, norms and the output projection stay
