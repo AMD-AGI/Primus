@@ -217,7 +217,7 @@ def _coerce(name, value, kind, where):
 
 
 def check_vision_fields(fields, where="muse_spark_vision_fields") -> dict:
-    """``fields`` (a dict, or its JSON text from a CLI override) checked and normalised: every
+    """``fields`` (a dict, its JSON text from a CLI override, or a namespace of it) checked and normalised: every
     ``RELEASED_VISION`` key present with a number of the right kind (sizes positive integers,
     no fractions), ``hidden_size`` divisible by ``num_attention_heads``, ``out_hidden_size``
     = ``hidden_size * merge_size**2`` (the pixel shuffle), the head width
@@ -231,6 +231,10 @@ def check_vision_fields(fields, where="muse_spark_vision_fields") -> dict:
             fields = json.loads(fields)
         except ValueError:
             raise ValueError(f"Muse Spark vision ({where}): not a JSON object: {fields!r}") from None
+    if not isinstance(fields, (dict, str, list, tuple)) and hasattr(fields, "__dict__"):
+        # Primus's module config holds a nested dict as a namespace (a value the record patch
+        # set during build_args reaches the Megatron args that way)
+        fields = dict(vars(fields))
     if not isinstance(fields, dict):
         raise ValueError(
             f"Muse Spark vision ({where}): expected a dict of vision sizes, got {type(fields).__name__}"

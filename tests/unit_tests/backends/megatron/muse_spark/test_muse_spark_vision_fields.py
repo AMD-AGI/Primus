@@ -192,3 +192,18 @@ def test_vision_fields_take_yaml_floats_and_the_text_side_keys_are_optional():
         check_vision_fields(dict(RELEASED_VISION, layernorm_epsilon="tiny"))
     short = {k: v for k, v in RELEASED_VISION.items() if k not in ("text_hidden_size", "perception_norm_eps")}
     assert check_vision_fields(short) == check_vision_fields(RELEASED_VISION)
+
+
+def test_check_vision_fields_takes_the_namespace_of_a_module_config():
+    # the record patch sets a dict during build_args; Primus's module config hands it to the
+    # Megatron args as a namespace
+    from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+        RELEASED_VISION,
+        check_vision_fields,
+    )
+
+    assert check_vision_fields(SimpleNamespace(**RELEASED_VISION)) == check_vision_fields(
+        dict(RELEASED_VISION)
+    )
+    with pytest.raises(ValueError, match="expected a dict"):
+        check_vision_fields([1, 2])
