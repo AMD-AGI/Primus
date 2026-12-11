@@ -16,21 +16,28 @@ import torch
 from primus.backends.megatron.core.models.muse_spark import vision_grid as vg
 
 
-def _tower_cls():
+def _import_or_skip(module, name):
+    """``module.name``, or a skip: no Megatron, or (on a host with Transformer Engine / aiter but
+    no visible GPU) an import that fails in its GPU detection. With a GPU, an import error fails."""
     pytest.importorskip("megatron.core")
-    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_model import (
-        MuseSparkVisionModel,
-    )
+    try:
+        return getattr(__import__(module, fromlist=[name]), name)
+    except (ImportError, RuntimeError) as e:
+        if torch.cuda.is_available():
+            raise
+        pytest.skip(f"{module} needs a GPU to import here: {e}")
 
-    return MuseSparkVisionModel
+
+def _tower_cls():
+    return _import_or_skip(
+        "primus.backends.megatron.core.models.muse_spark.muse_spark_vision_model", "MuseSparkVisionModel"
+    )
 
 
 def segment_attention(*args, **kwargs):
-    pytest.importorskip("megatron.core")
-    from primus.backends.megatron.core.transformer.muse_spark.vision_attention import (
-        segment_attention as fn,
+    fn = _import_or_skip(
+        "primus.backends.megatron.core.transformer.muse_spark.vision_attention", "segment_attention"
     )
-
     return fn(*args, **kwargs)
 
 
@@ -136,3 +143,12 @@ def test_segment_attention_checked_matches_unchecked():
     a = segment_attention(q, k, v, [0, 2, 4], 0.5, checked=True)
     b = segment_attention(q, k, v, torch.tensor([0, 2, 4]), 0.5)
     torch.testing.assert_close(a, b)
+
+
+def test_segment_attention_checks_key_value_shapes_on_both_paths():
+    # fifth review of #1659: the unchecked path no longer slices a key / value of another length
+    q = torch.zeros(8, 1, 2, 4)
+    kv = torch.zeros(6, 1, 2, 4)
+    for checked in (False, True):
+        with pytest.raises(ValueError, match="key / value are"):
+            segment_attention(q, kv, kv, [0, 4, 8], 0.5, checked=checked)

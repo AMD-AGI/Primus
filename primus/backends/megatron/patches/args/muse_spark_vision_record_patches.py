@@ -202,12 +202,16 @@ def patch_muse_spark_vision_record(ctx: PatchContext):
     ids = read_record_placeholder_ids(loaded) if record is not None else None
     for name, value in (ids or {}).items():
         if getattr(args, name, None) != value:
-            log_rank_0(
-                f"{_TAG} {name}={value} from {loaded}/{VISION_RECORD} (was {getattr(args, name, None)})"
+            # the checkpoint's ids decide where image features merge: they win, said loudly
+            warning_rank_0(
+                f"{_TAG} {name}={getattr(args, name, None)!r} is replaced by {value} from "
+                f"{loaded}/{VISION_RECORD} (the checkpoint's placeholder id)"
             )
         setattr(args, name, value)
-    # the record, or the explicit fields that describe a checkpoint without one, into save
-    carry_record_to_save(args, loaded, fields, ids)
+    # the record, or the explicit fields that describe a checkpoint without one, into save, as
+    # this run builds the tower (cut to muse_spark_vision_num_layers): a resume from save then
+    # builds the same depth
+    carry_record_to_save(args, loaded, cut_vision_fields(fields, parse_vision_num_layers(cut)), ids)
 
 
 def carry_record_to_save(args, loaded, record, placeholder_ids=None):

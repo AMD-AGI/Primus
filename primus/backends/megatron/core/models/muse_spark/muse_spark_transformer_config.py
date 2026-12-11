@@ -229,20 +229,16 @@ class MuseSparkTransformerConfig(TransformerConfig):
         # unset is None or a blank string; any other value (also {}) is checked
         vf = self.muse_spark_vision_fields
         if not self.muse_spark_vision:  # a bool by now (bool_flag above)
-            # the tower is off: its sizes and depth cut are not read, so a leftover value does not
-            # stop a text-only run (said once, not checked)
-            left = [
-                name
-                for name, value in (
-                    ("muse_spark_vision_fields", vf),
-                    ("muse_spark_vision_num_layers", self.muse_spark_vision_num_layers),
+            # the tower is off: its sizes are not read, so a leftover value does not stop a
+            # text-only run (said once, not checked). The depth cut is kept, parsed: an image
+            # hook that attaches the tower to this text model for inference cuts it the same
+            # way (add_vision_tower, attach_vision)
+            if vision_fields_set(vf):
+                warnings.warn(
+                    "Muse Spark: muse_spark_vision is false, so muse_spark_vision_fields is ignored"
                 )
-                if vision_fields_set(value)
-            ]
-            if left:
-                warnings.warn(f"Muse Spark: muse_spark_vision is false, so {', '.join(left)} is ignored")
             self.muse_spark_vision_fields = None
-            self.muse_spark_vision_num_layers = None
+            self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
         else:
             self.muse_spark_vision_fields = check_vision_fields(vf) if vision_fields_set(vf) else None
             self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)

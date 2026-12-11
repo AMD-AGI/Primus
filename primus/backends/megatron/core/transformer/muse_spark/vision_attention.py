@@ -88,17 +88,18 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False):
         raise ValueError(
             f"vision attention: {nh} query heads but {key.shape[2]} / {value.shape[2]} key / value heads"
         )
+    # the key / value shapes on both paths: SDPA would accept another length and slice silently
+    if key.shape[0] != s or value.shape[0] != s or key.shape[1] != b or value.shape[1] != b:
+        raise ValueError(
+            f"vision attention: query is {s}x{b} (s x b), key / value are "
+            f"{tuple(key.shape[:2])} / {tuple(value.shape[:2])}"
+        )
+    if key.shape[3] != hd or value.shape[3] != hd:
+        raise ValueError(
+            f"vision attention: query head_dim {hd}, key / value head_dim {key.shape[3]} / {value.shape[3]}"
+        )
     if checked:
         bounds = cu_seqlens
-        if key.shape[0] != s or value.shape[0] != s or key.shape[1] != b or value.shape[1] != b:
-            raise ValueError(
-                f"vision attention: query is {s}x{b} (s x b), key / value are "
-                f"{tuple(key.shape[:2])} / {tuple(value.shape[:2])}"
-            )
-        if key.shape[3] != hd or value.shape[3] != hd:
-            raise ValueError(
-                f"vision attention: query head_dim {hd}, key / value head_dim {key.shape[3]} / {value.shape[3]}"
-            )
         if not bounds:
             raise ValueError("vision attention segments are empty: need at least [0]")
         if bounds[-1] != s:

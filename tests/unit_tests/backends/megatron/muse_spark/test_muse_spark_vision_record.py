@@ -319,3 +319,25 @@ def test_the_recorded_ids_are_read_strictly(tmp_path):
     )
     with pytest.raises(ValueError, match="unknown placeholder id fields"):
         read_record_placeholder_ids(odd)
+
+
+def test_save_records_the_depth_the_run_builds(tmp_path, warned):
+    # fifth review of #1659: with muse_spark_vision_num_layers the save's record holds the cut
+    # tower, so a resume from save builds the same depth
+    converted = ckpt_dir(tmp_path / "converted", dict(RELEASED_VISION))
+    save = tmp_path / "save"
+    run_patch(pretrained_checkpoint=str(converted), save=str(save), muse_spark_vision_num_layers=4)
+    assert read_vision_record(save)["num_layers"] == 4
+
+
+def test_a_recorded_id_that_replaces_the_runs_is_warned(tmp_path, warned):
+    # fifth review of #1659: the checkpoint's ids win, said as a warning
+    converted = ckpt_dir(tmp_path / "converted")
+    write_vision_record(
+        converted,
+        SMALL,
+        {"muse_spark_image_token_id": 7, "muse_spark_video_token_id": 8, "muse_spark_audio_token_id": 9},
+    )
+    a = run_patch(pretrained_checkpoint=str(converted), muse_spark_image_token_id=200092)
+    assert a.muse_spark_image_token_id == 7
+    assert any("muse_spark_image_token_id=200092 is replaced by 7" in w for w in warned)

@@ -180,7 +180,8 @@ def _without_attached_vision(model, state_dict):
     (``MuseSparkModel.add_vision_tower``); as it is otherwise."""
     if not getattr(model, "muse_spark_vision_attached", False):
         return state_dict
-    return type(state_dict)((k, v) for k, v in state_dict.items() if not k.startswith("vision."))
+    # prefix-aware (a wrapped model's keys are e.g. module.vision.*)
+    return type(state_dict)((k, v) for k, v in state_dict.items() if not _VISION_KEY.search(k))
 
 
 class MuseSparkModel(GPTModel):
@@ -223,7 +224,8 @@ class MuseSparkModel(GPTModel):
         Everything is checked, built and loaded first; the model and its config change only
         when all of it succeeded, so a failed call leaves the model as it was. The model then
         also refuses a later load without ``vision.*`` weights (the post hook ``__init__``
-        registers). Inference only: the Megatron args still say ``muse_spark_vision`` is off, so
+        registers on a model built with the tower; an attached tower is kept across loads
+        instead, :meth:`load_state_dict`). Inference only: the Megatron args still say ``muse_spark_vision`` is off, so
         the tower is left out of the model's checkpoints (:meth:`sharded_state_dict`,
         :meth:`state_dict_for_save_checkpoint`), which stay text-only as a rebuild from those args
         expects; build the model with ``muse_spark_vision: true`` to train or save the tower. The
@@ -266,9 +268,21 @@ class MuseSparkModel(GPTModel):
             setattr(cfg, name, value)
         self.config = cfg
         self.vision = vision
-        self.muse_spark_vision_attached = True  # by an image hook, for inference (not saved)
-        self.register_load_state_dict_post_hook(_require_vision_weights)
+        # by an image hook, for inference: not saved (sharded_state_dict), and kept across loads
+        # (load_state_dict): its checkpoints are text-only, so no load may require vision.* weights
+        self.muse_spark_vision_attached = True
         return vision
+
+    def load_state_dict(self, state_dict, strict: bool = True, *args, **kwargs):
+        """``nn.Module.load_state_dict``; with a tower :meth:`add_vision_tower` attached for
+        inference, the tower keeps its weights for every ``vision.*`` key the state dict lacks
+        (the model's own checkpoints are text-only, :meth:`sharded_state_dict`)."""
+        if getattr(self, "muse_spark_vision_attached", False) and self.vision is not None:
+            merged = type(state_dict)(state_dict)
+            for key, value in self.vision.state_dict(prefix="vision.").items():
+                merged.setdefault(key, value)
+            state_dict = merged
+        return super().load_state_dict(state_dict, strict, *args, **kwargs)
 
     def sharded_state_dict(self, *args, **kwargs):
         """``GPTModel.sharded_state_dict``, without a tower :meth:`add_vision_tower` attached for

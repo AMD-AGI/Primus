@@ -2519,13 +2519,13 @@ def _cut_record_check(layers, vision=False, vision_layers=None, planned_fields=N
         except ValueError as e:
             return f"{path}/{VISION_RECORD} is not a valid vision record ({e}): {redo}"
         if record is None:
-            if got is None:
-                return (
-                    f"{path} has no conversion record ({cut_record_path(path)}) and no "
-                    f"{VISION_RECORD}: it cannot be shown to hold the vision tower this fine-tune "
-                    f"(muse_spark_vision: true) needs; {redo}"
-                )
-            return None  # the depth record names the tower (got == want)
+            # training reads the tower from this record (muse_spark_vision_record_patches) and
+            # refuses a checkpoint without it, so a conversion that lost it is not reused, also
+            # when its depth record names the tower
+            return (
+                f"{path} has no {VISION_RECORD}: the training build cannot know the vision tower this "
+                f"fine-tune (muse_spark_vision: true) needs; {redo}"
+            )
         return vision_mismatch(path, record)
 
     return check

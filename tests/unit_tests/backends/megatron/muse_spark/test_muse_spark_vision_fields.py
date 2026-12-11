@@ -158,10 +158,11 @@ def test_the_text_config_refuses_empty_vision_fields():
     with pytest.raises(ValueError, match="missing keys"):
         cls(**KW, muse_spark_vision=True, muse_spark_vision_fields={})
     assert cls(**KW, muse_spark_vision=True, muse_spark_vision_fields="  ").muse_spark_vision_fields is None
-    # the tower off (review of #1659): leftover vision settings are ignored, with a warning
-    with pytest.warns(UserWarning, match="muse_spark_vision is false"):
-        off = cls(**KW, muse_spark_vision_fields={}, muse_spark_vision_num_layers=51)
-    assert off.muse_spark_vision_fields is None and off.muse_spark_vision_num_layers is None
+    # the tower off (review of #1659): leftover vision sizes are ignored, with a warning; the
+    # depth cut is kept (parsed), for an image hook that attaches the tower for inference
+    with pytest.warns(UserWarning, match="muse_spark_vision_fields is ignored"):
+        off = cls(**KW, muse_spark_vision_fields={}, muse_spark_vision_num_layers="4")
+    assert off.muse_spark_vision_fields is None and off.muse_spark_vision_num_layers == 4
     # the depth cut is still checked against the released tower when the fields are unset
     with pytest.raises(ValueError, match="has 50 layers"):
         cls(**KW, muse_spark_vision=True, muse_spark_vision_num_layers=51)

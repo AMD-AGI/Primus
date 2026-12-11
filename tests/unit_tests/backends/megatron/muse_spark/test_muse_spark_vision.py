@@ -425,6 +425,11 @@ def test_the_prepare_step_converts_the_tower_when_the_fine_tune_builds_it(tmp_pa
     out = tmp_path / "ckpt_vision2"
     cut.before_convert(out)
     assert (tmp_path / "ckpt_vision2.muse_spark_layers").read_text().strip() == "all+vision2"
+    # the depth record alone is not enough: training reads the tower from muse_spark_vision.json
+    # (fifth review of #1659), which the conversion writes beside its checkpoint
+    assert "has no muse_spark_vision.json" in cut.check_existing(out)
+    out.mkdir()
+    conv.write_vision_record(out, conv.cut_vision_fields(conv.vision_fields_from_hf(RELEASED), 2))
     assert cut.check_existing(out) is None
     # a text-only fine-tune does not reuse a checkpoint converted with the tower
     assert "with the first 2 vision tower layer(s)" in plain.check_existing(out)
@@ -437,7 +442,7 @@ def test_the_prepare_step_converts_the_tower_when_the_fine_tune_builds_it(tmp_pa
     old = tmp_path / "old"
     old.mkdir()
     assert plain.check_existing(old) is None
-    assert "no conversion record" in plan.check_existing(old)
+    assert "has no muse_spark_vision.json" in plan.check_existing(old)
     write_vision_record(old, conv.vision_fields_from_hf(RELEASED))
     assert plan.check_existing(old) is None
 
@@ -1918,9 +1923,10 @@ def test_a_matching_cut_record_still_checks_the_vision_sizes(tmp_path):
     assert "records a vision tower of 49 layers" in check(path)
     write_vision_record(path, released)
     assert check(path) is None
-    # a depth record that names the tower without a vision record: reused (converted by us)
+    # a depth record that names the tower without a vision record: not reused, since training
+    # refuses a checkpoint without muse_spark_vision.json (fifth review of #1659)
     os.unlink(os.path.join(path, conv.VISION_RECORD))
-    assert check(path) is None
+    assert "has no muse_spark_vision.json" in check(path)
 
 
 def test_a_corrupt_vision_record_is_a_refusal_not_a_crash(tmp_path):
@@ -1972,8 +1978,11 @@ def test_add_vision_tower_guards_the_weights_like_init(_one_rank, monkeypatch):
         if v is not None and "_extra_state" not in k:
             assert torch.equal(v, sd[k])  # the given weights, not a random init
     assert model.config.muse_spark_vision is True and model.vision is not None
-    with pytest.raises(RuntimeError, match="no weights for .* vision tower parameters"):
-        model.load_state_dict({}, strict=False)
+    # an attached (inference) tower is kept across a load without vision.* weights: the model's
+    # own checkpoints are text-only (fifth review of #1659)
+    kept = {k: v.detach().clone() for k, v in model.vision.state_dict().items() if torch.is_tensor(v)}
+    model.load_state_dict({}, strict=False)
+    assert all(torch.equal(v, kept[k]) for k, v in model.vision.state_dict().items() if torch.is_tensor(v))
 
 
 def test_a_failed_add_vision_tower_leaves_the_model_as_it_was(_one_rank, monkeypatch):
@@ -2166,6 +2175,31 @@ def test_a_tower_attached_for_inference_is_left_out_of_checkpoints():
     attached = SimpleNamespace(muse_spark_vision_attached=True)
     out = _without_attached_vision(attached, sd)
     assert list(out) == ["embedding.w", "decoder.x"] and type(out) is OrderedDict
+    # a wrapped model's keys (module.vision.*) are left out too (fifth review)
+    wrapped = OrderedDict([("module.embedding.w", 1), ("module.vision.x", 2)])
+    assert list(_without_attached_vision(attached, wrapped)) == ["module.embedding.w"]
+
+
+def test_an_attached_tower_is_kept_across_a_text_only_load():
+    # fifth review of #1659: the model's own (text-only) checkpoints load into it again, and the
+    # attached tower keeps its weights
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_model import (
+        MuseSparkModel,
+    )
+
+    class _M(MuseSparkModel):
+        def __init__(self):  # only the module state the load uses, not a GPT model
+            torch.nn.Module.__init__(self)
+            self.emb = torch.nn.Linear(2, 2)
+            self.vision = torch.nn.Linear(2, 2)
+            self.muse_spark_vision_attached = True
+
+    m = _M()
+    before = m.vision.weight.detach().clone()
+    text_only = {k: torch.ones_like(v) for k, v in m.state_dict().items() if not k.startswith("vision.")}
+    m.load_state_dict(text_only)  # strict: the tower's keys come from the tower itself
+    assert torch.equal(m.vision.weight, before) and torch.equal(m.emb.weight, torch.ones(2, 2))
 
 
 def test_the_image_hooks_move_pixels_to_the_tower():
@@ -2213,3 +2247,15 @@ def test_the_model_path_refuses_a_bool_grid_too():
     for dtype in (torch.bool, torch.uint8):
         with pytest.raises(ValueError, match="int32 or int64"):
             vg.check_vision_grid(_cpu_grid(torch.tensor([[1, 4, 4]]).to(dtype)))
+
+
+def test_a_conversion_without_its_vision_record_is_not_reused(tmp_path):
+    # fifth review of #1659: training refuses a checkpoint without muse_spark_vision.json, so the
+    # converter's reuse check does too, also when the depth record names the tower
+    d = tmp_path / "conv"
+    d.mkdir()
+    want = conv._cut_record_value(None, True, None)
+    with open(conv.cut_record_path(str(d)), "w") as f:
+        f.write(want)
+    msg = conv._cut_record_check(None, vision=True)(str(d))
+    assert msg is not None and "has no muse_spark_vision.json" in msg
