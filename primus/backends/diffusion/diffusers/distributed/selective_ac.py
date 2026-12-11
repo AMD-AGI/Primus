@@ -17,17 +17,23 @@ Every checkpointed block is still recomputed in the backward, except for the out
 Everything else is ``PREFER_RECOMPUTE``, so the backward sees the same tensors as under full AC (keeping an output is
 not approximating it). This is what AutoModel's ``primus_wan.ac_keep_self_attention`` / ``ac_keep_ffn_up`` do.
 
-Eager FFN-up keeping: the up-projection is a plain ``nn.Linear`` whose forward is marked (a depth counter) while it
-runs, and the policy saves the ``aten.addmm`` / ``aten.mm`` it dispatches under the mark. Compiled blocks dispatch no
-per-op aten calls, so under ``primus_diffusion_compile`` only the attention outputs can be kept (a Turbo
-``kept_linear`` custom op would be needed for the linear; not implemented); the combination is refused at build time.
+FFN-up keeping: each plain ``nn.Linear`` up-projection is routed through ``primus_automodel::kept_linear`` (the
+functional custom op the AutoModel backend uses, ``primus.backends.automodel.models.wan.kept_linear``; no Turbo
+needed) and the policy saves the op's output by op identity (nothing thread-local). A custom op stays one dispatcher
+call under ``torch.compile`` (Inductor emits a fallback kernel for it), so this also works under
+``primus_diffusion_compile``.
+
+``primus_diffusion_wan.ffn_down_fused`` (Wan only) replaces each block's FFN down-projection plus gated residual by
+Turbo's ``primus_turbo::ffn_down_gated_residual`` and keeps its output, the next block's checkpoint input (same storage:
+zero extra memory); the recompute then skips the down-projection GEMM. See ``models/wan/ffn_down_fused.py``.
 """
 
 from __future__ import annotations
 
 import logging
-import threading
-from typing import Any, Callable, Sequence
+import os
+import types
+from typing import Any, Optional, Sequence
 
 from primus.backends.diffusion.diffusers import options
 
@@ -36,6 +42,8 @@ _LOG = logging.getLogger(__name__)
 SECTION = "primus_diffusion_parallel"
 KEEP_ATTENTION_KEY = f"{SECTION}.keep_self_attention_outputs"
 KEEP_FFN_UP_KEY = f"{SECTION}.keep_ffn_up_outputs"
+WAN_SECTION = "primus_diffusion_wan"
+FFN_DOWN_FUSED_KEY = f"{WAN_SECTION}.ffn_down_fused"
 
 #: attention forwards whose outputs are kept, as ``torch.ops`` paths: Primus-Turbo's aiter flash attention (a custom op
 #: inside its autograd function) and PyTorch's fused SDPA forwards. Ops missing from the running build are skipped.
@@ -47,10 +55,11 @@ ATTENTION_FORWARD_OPS = (
     "aten._scaled_dot_product_cudnn_attention",
     "aten._scaled_dot_product_fused_attention_overrideable",
 )
-#: the GEMMs ``F.linear`` dispatches (with / without bias); kept only while a marked linear runs
-LINEAR_GEMM_OPS = ("aten.addmm", "aten.mm")
-
-_state = threading.local()
+#: the AutoModel backend's registered linear (``primus_automodel::kept_linear``, no Turbo): the output of each routed FFN
+#: up-projection is kept by identity
+KEPT_LINEAR_OPS = ("primus_automodel.kept_linear",)
+#: Primus-Turbo's gated-residual FFN down-projection (``ops.ffn_down_gated_residual``): its output is kept by identity
+FFN_DOWN_OPS = ("primus_turbo.ffn_down_gated_residual",)
 
 
 def _log(message: str) -> None:
@@ -64,6 +73,17 @@ def _log(message: str) -> None:
         _LOG.debug("rank-0 log line not written", exc_info=True)
 
 
+def _warn(message: str) -> None:
+    """Rank-0 warning (never fails the run)."""
+    _LOG.warning(message)
+    try:
+        from primus.core.utils.module_utils import log_rank_0
+
+        log_rank_0(f"[Primus:Diffusion] WARNING {message}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def keep_options() -> "tuple[bool, bool]":
     """``(keep_self_attention_outputs, keep_ffn_up_outputs)``, both default off. Raises when either is set without
     ``primus_diffusion_parallel.activation_checkpointing`` (nothing would be checkpointed, so nothing kept).
@@ -75,16 +95,97 @@ def keep_options() -> "tuple[bool, bool]":
             f"{KEEP_ATTENTION_KEY} / {KEEP_FFN_UP_KEY} keep outputs of a checkpointed block: set "
             f"{SECTION}.activation_checkpointing: true"
         )
-    if ffn_up:
-        from primus.backends.diffusion.diffusers.compile.config import CompileConfig
-
-        if CompileConfig.from_options().enable:
-            raise ValueError(
-                f"{KEEP_FFN_UP_KEY} is not supported with primus_diffusion_compile: a compiled block runs the GEMM as "
-                "one fused graph the policy cannot see (needs a Turbo kept-linear op). Keep the attention outputs "
-                f"only ({KEEP_ATTENTION_KEY}) or turn compile off."
-            )
     return attention, ffn_up
+
+
+_turbo_import_error: "Exception | None" = None
+
+
+def _pin_device_before_import() -> None:
+    """Select this rank's GPU before Primus-Turbo is imported, so the import cannot open a CUDA context on GPU 0 in
+    every rank (the perf policy and the option validation import Turbo before ``_build_parallel_mesh`` calls
+    ``torch.cuda.set_device``). Uses the launcher's ``LOCAL_RANK`` exactly like the trainer; without it (one process)
+    device 0 is already this process's device. Never fails: a device that cannot be selected is left to the trainer.
+    """
+    local = os.environ.get("LOCAL_RANK")
+    if local is None:
+        return
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.set_device(int(local))
+    except Exception:  # noqa: BLE001 - the trainer's own set_device reports a real problem
+        pass
+
+
+def _import_turbo_ops() -> None:
+    import primus_turbo.pytorch.ops  # noqa: F401
+
+
+def load_turbo_ops(strict: bool = True) -> bool:
+    """Import ``primus_turbo.pytorch.ops`` (this registers its ``torch.ops.primus_turbo`` operators) and say whether it
+    imported. Must run before the first checkpointed region: an op resolved earlier is silently missing.
+
+    Only a missing ``primus_turbo`` package counts as "absent" (returns False, kept in :func:`turbo_import_error`).
+    Any other import failure (ABI or undefined symbol, Triton mismatch, ``_C`` load error) means Turbo is installed but
+    broken: it raises ``RuntimeError`` when a GPU is present and ``strict`` (a broken GPU image must not silently lose
+    the kept ops or pin compile off). On a host without a GPU the import of Turbo itself fails with "No CUDA GPUs are
+    available" (a ``RuntimeError``): that stays "absent" (returns False, error recorded), so CPU-only runs and tests
+    work. ``strict=False`` (the attention-only keep, which uses Turbo only when its backend is selected) records and
+    returns False on any failure."""
+    global _turbo_import_error
+    _pin_device_before_import()
+    try:
+        _import_turbo_ops()
+    except ModuleNotFoundError as exc:
+        # a missing dependency of Turbo (not primus_turbo itself) is a broken install
+        if not (exc.name or "").startswith("primus_turbo"):
+            return _broken_turbo(exc, strict)
+        _turbo_import_error = exc
+        return False
+    except Exception as exc:  # noqa: BLE001 - ImportError (ABI, symbol), or a CPU-only host's RuntimeError
+        return _broken_turbo(exc, strict)
+    _turbo_import_error = None
+    return True
+
+
+def _broken_turbo(exc: Exception, strict: bool) -> bool:
+    global _turbo_import_error
+    _turbo_import_error = exc
+    import torch
+
+    if strict and torch.cuda.is_available():
+        raise RuntimeError(
+            f"import of primus_turbo.pytorch.ops failed on a GPU host ({type(exc).__name__}: {exc}): Primus-Turbo is "
+            "installed but broken (ABI / symbol / Triton / _C load); the kept Turbo ops would silently be lost"
+        ) from exc
+    return False
+
+
+def turbo_import_error() -> str:
+    """Why the last :func:`load_turbo_ops` failed, for error messages ("" when it did not)."""
+    exc = _turbo_import_error
+    return f" (import of primus_turbo.pytorch.ops failed: {type(exc).__name__}: {exc})" if exc else ""
+
+
+def ffn_down_fused_option() -> bool:
+    """``primus_diffusion_wan.ffn_down_fused`` (default off). On, it needs activation checkpointing (the op exists to
+    keep an output of a checkpointed block) and a Turbo that registers ``primus_turbo::ffn_down_gated_residual``;
+    otherwise it raises (never a silent fallback). It is allowed under compile (a custom op)."""
+    if not options.flag(FFN_DOWN_FUSED_KEY, False):
+        return False
+    if not options.flag(f"{SECTION}.activation_checkpointing", False):
+        raise ValueError(
+            f"{FFN_DOWN_FUSED_KEY} keeps the fused FFN-down output of a checkpointed block: set "
+            f"{SECTION}.activation_checkpointing: true"
+        )
+    if not (load_turbo_ops() and resolve_ops(FFN_DOWN_OPS)):
+        raise ValueError(
+            f"{FFN_DOWN_FUSED_KEY} needs Primus-Turbo >= v0.8.0 with primus_turbo::ffn_down_gated_residual "
+            f"(primus_turbo.pytorch.ops.ffn_down_gated_residual): not registered in this build{turbo_import_error()}"
+        )
+    return True
 
 
 def resolve_ops(paths: Sequence[str]) -> frozenset:
@@ -111,33 +212,46 @@ def is_self_attention(args: Sequence[Any]) -> bool:
     return hasattr(q, "shape") and hasattr(k, "shape") and tuple(q.shape) == tuple(k.shape)
 
 
-def _marked(linear: Any) -> Callable:
-    inner = linear.forward
-
-    def forward(*args, **kwargs):
-        _state.depth = getattr(_state, "depth", 0) + 1
-        try:
-            return inner(*args, **kwargs)
-        finally:
-            _state.depth -= 1
-
-    return forward
+_kept_linear: Any = None  # primus.backends.automodel.models.wan.kept_linear, imported at the first route
 
 
-def mark_linears(linears: Sequence[Any]) -> int:
-    """Mark each plain ``nn.Linear`` so the policy can recognise its GEMM; returns how many were marked (a quantized
-    or LoRA-wrapped linear is left as it is: its output is recomputed)."""
+def _routed_forward(self, x):
+    """Instance ``forward`` of a routed linear (bound with ``types.MethodType``: a deepcopy computes with its own
+    weights). The inputs are cast as ``nn.Linear`` sees them under autocast, then run through the kept op."""
     import torch
 
-    marked = 0
+    return torch.ops.primus_automodel.kept_linear(*_kept_linear._autocast(x, self.weight, self.bias))
+
+
+def route_linears(linears: Sequence[Any]) -> int:
+    """Route each plain ``nn.Linear`` (not a quantized / LoRA-wrapped one, not a DTensor-weight TP shard) through
+    ``primus_automodel::kept_linear`` so its output is a kept-by-identity op; returns how many are routed. The
+    forward reads ``self.weight`` at call time (FSDP2's unsharded parameter, the same for the recompute). This imports
+    across backends (``primus.backends.automodel``); the import pulls no NeMo / AutoModel."""
+    global _kept_linear
+    import torch
+
+    from primus.backends.automodel.models.wan import kept_linear
+
+    _kept_linear = kept_linear
+    routed = 0
     for linear in linears:
-        if type(linear) is torch.nn.Linear and not getattr(linear, "_primus_ac_marked", False):
-            linear.forward = _marked(linear)  # an instance attribute: the bound original runs inside the mark
-            linear._primus_ac_marked = True
-            marked += 1
-        elif getattr(linear, "_primus_ac_marked", False):
-            marked += 1
-    return marked
+        if getattr(linear, "_primus_ac_routed", False):
+            routed += 1
+        elif type(linear) is torch.nn.Linear and not _is_dtensor(linear.weight):
+            # an instance attribute
+            linear.forward = types.MethodType(_routed_forward, linear)
+            linear._primus_ac_routed = True
+            routed += 1
+    return routed
+
+
+def _is_dtensor(t: Any) -> bool:
+    try:
+        from torch.distributed.tensor import DTensor
+    except ImportError:
+        return False
+    return isinstance(t, DTensor)
 
 
 class SelectiveContext:
@@ -146,73 +260,183 @@ class SelectiveContext:
     (the number of wrapped blocks, set by the wrapping code) lets it report, once, what the first forward kept.
     """
 
-    def __init__(self, keep_attention: bool, keep_ffn_up: bool):
+    def __init__(
+        self,
+        keep_attention: bool,
+        keep_ffn_up: bool,
+        keep_ffn_down: bool = False,
+        routed_ffn_up: bool = False,
+    ):
         self.keep_attention = keep_attention
         self.keep_ffn_up = keep_ffn_up
+        self.keep_ffn_down = keep_ffn_down
+        self.routed_ffn_up = routed_ffn_up  # the up-projections run through kept_linear (kept by op identity)
+        self.turbo_ops: "frozenset | None" = None
         self.blocks: "int | None" = None
         self.attention_ops: "frozenset | None" = None
-        self.gemm_ops: "frozenset | None" = None
-        self.kept = {"attention": 0, "ffn_up": 0}  # saved outputs of the first forward
+        self.kept_linear_ops: frozenset = frozenset()
+        self.ffn_down_ops: frozenset = frozenset()
+        self.kept = {"attention": 0, "ffn_up": 0, "ffn_down": 0}  # saved outputs of the first forward
         self.regions = 0
         self.reported = False
+
+    @staticmethod
+    def _resolve(paths: Sequence[str], strict: bool = True) -> frozenset:
+        # Turbo registers its ops at import: before the first checkpointed region, never later
+        load_turbo_ops(strict)
+        return resolve_ops(paths)
 
     def _report_first_forward(self) -> None:
         self.reported = True
         _log(
             f"selective AC: the first forward kept {self.kept['attention']} self-attention output(s) and "
-            f"{self.kept['ffn_up']} FFN-up output(s) over {self.blocks} block(s) (0 for an enabled kind means the "
+            f"{self.kept['ffn_up']} FFN-up output(s) and {self.kept['ffn_down']} FFN-down output(s) over "
+            f"{self.blocks} block(s) (0 for an enabled kind means the "
             "policy does not match the running ops: nothing is saved for it)"
         )
+        # routed FFN-up and the fused FFN-down keep exactly one output per checkpointed block: any other count is a miss
+        for kind, enabled in (("ffn_up", self.routed_ffn_up), ("ffn_down", self.keep_ffn_down)):
+            if enabled and self.blocks is not None and self.kept[kind] != self.blocks:
+                _warn(
+                    f"selective AC: expected {self.blocks} kept {kind} output(s) (one per checkpointed block) but the "
+                    f"first training forward kept {self.kept[kind]}: the kept op is not reached by the blocks"
+                )
 
     def __call__(self):
+        import torch
         from torch.utils.checkpoint import (
             CheckpointPolicy,
             create_selective_checkpoint_contexts,
         )
 
         if self.attention_ops is None:
-            self.attention_ops = resolve_ops(ATTENTION_FORWARD_OPS) if self.keep_attention else frozenset()
-            self.gemm_ops = resolve_ops(LINEAR_GEMM_OPS) if self.keep_ffn_up else frozenset()
-        self.regions += 1
-        if not self.reported and self.blocks is not None and self.regions > self.blocks:
-            self._report_first_forward()  # a block's region opens again: the first forward is complete
+            self.attention_ops = (
+                self._resolve(ATTENTION_FORWARD_OPS, strict=False) if self.keep_attention else frozenset()
+            )
+            # the op is registered by importing kept_linear (done by route_linears): no Turbo import for this kind
+            self.kept_linear_ops = resolve_ops(KEPT_LINEAR_OPS) if self.routed_ffn_up else frozenset()
+            self.ffn_down_ops = self._resolve(FFN_DOWN_OPS) if self.keep_ffn_down else frozenset()
+            if self.routed_ffn_up and not self.kept_linear_ops:
+                raise RuntimeError(
+                    f"{KEEP_FFN_UP_KEY}: the FFN up-projections are routed through kept_linear but "
+                    "primus_automodel::kept_linear is not registered: nothing would be kept"
+                )
+            if self.keep_ffn_down and not self.ffn_down_ops:
+                raise RuntimeError(
+                    f"{FFN_DOWN_FUSED_KEY}: primus_turbo::ffn_down_gated_residual is not registered: "
+                    "nothing would be kept"
+                )
+        # a no_grad forward (rollout, reference, validation) is not a training forward
+        grad = torch.is_grad_enabled()
+        if grad:
+            self.regions += 1
+        if grad and not self.reported and self.blocks is not None and self.regions > self.blocks:
+            self._report_first_forward()  # a block's region opens again: the first training forward is complete
 
         def policy(ctx, func, *args, **kwargs):
-            counting = not self.reported and not ctx.is_recompute
+            counting = grad and not self.reported and not ctx.is_recompute
             if func in self.attention_ops and is_self_attention(args):
                 if counting:
                     self.kept["attention"] += 1
                 return CheckpointPolicy.MUST_SAVE
-            if func in self.gemm_ops and getattr(_state, "depth", 0) > 0:
+            # op identity only: every kept_linear in a block is an FFN up-projection
+            if func in self.kept_linear_ops:
                 if counting:
                     self.kept["ffn_up"] += 1
+                return CheckpointPolicy.MUST_SAVE
+            if func in self.ffn_down_ops:
+                if counting:
+                    self.kept["ffn_down"] += 1
                 return CheckpointPolicy.MUST_SAVE
             return CheckpointPolicy.PREFER_RECOMPUTE
 
         return create_selective_checkpoint_contexts(policy)
 
 
-def make_context_fn(keep_attention: bool, keep_ffn_up: bool) -> SelectiveContext:
-    return SelectiveContext(keep_attention, keep_ffn_up)
+def make_context_fn(
+    keep_attention: bool, keep_ffn_up: bool, keep_ffn_down: bool = False, routed_ffn_up: bool = False
+) -> SelectiveContext:
+    return SelectiveContext(keep_attention, keep_ffn_up, keep_ffn_down, routed_ffn_up)
 
 
-def log_options(blocks: int, keep_attention: bool, keep_ffn_up: bool) -> None:
+def log_options(blocks: int, keep_attention: bool, keep_ffn_up: bool, keep_ffn_down: bool = False) -> None:
     """One rank-0 line at build time: how many blocks are checkpointed selectively and which outputs are kept."""
     _log(
         f"selective AC: {blocks} checkpointed block(s), keep_self_attention_outputs={keep_attention}, "
-        f"keep_ffn_up_outputs={keep_ffn_up}"
+        f"keep_ffn_up_outputs={keep_ffn_up}, ffn_down_fused={keep_ffn_down}"
     )
 
 
-def prepare(model: Any, keep_attention: bool, keep_ffn_up: bool) -> SelectiveContext:
-    """Mark the model's FFN-up linears (``ac_ffn_up_linears()``) when asked and return the ``context_fn``."""
+def _check_prefix_of_units(
+    units: Optional[Sequence[Any]], items: Sequence[Any], what: str, owned: bool
+) -> None:
+    """The count-based slicing of :func:`prepare` assumes ``items`` are the first ``len(items)`` checkpoint units' own
+    modules, in order (``owned``: each item is inside its unit; otherwise each item is the unit). Raise when not.
+    """
+    if units is None or not items:
+        return
+    ok = len(items) <= len(units)
+    for item, unit in zip(items, units):
+        ok = ok and (any(m is item for m in unit.modules()) if owned else item is unit)
+    if not ok:
+        raise ValueError(
+            f"selective AC: the model's {what} are not the first checkpointed units, in the order of "
+            "activation_checkpoint_units(); routing / fusing the first N of them would pick the wrong blocks"
+        )
+
+
+def prepare(
+    model: Any,
+    keep_attention: bool,
+    keep_ffn_up: bool,
+    keep_ffn_down: bool = False,
+    checkpointed: Optional[int] = None,
+    units: Optional[Sequence[Any]] = None,
+) -> SelectiveContext:
+    """Route or mark the model's FFN-up linears (``ac_ffn_up_linears()``), switch on the fused FFN-down block
+    (``use_ffn_down_fused()``) when asked, and return the ``context_fn``.
+
+    ``checkpointed``: how many leading blocks are checkpointed (``activation_checkpointing_skip_last_blocks`` leaves the
+    rest unwrapped). Only those are routed / marked / fused: a skipped block has nothing to keep, so it keeps the stock
+    forward (the kept_linear and fused-FFN-down backwards are slower than stock where nothing is recomputed). ``None``
+    means all blocks. The model lists its FFN-up linears and blocks in the order of ``activation_checkpoint_units()``;
+    ``units`` (the checkpointed units, when given) lets this function check that contract: the first ``checkpointed``
+    linears / blocks must belong to the first units, in order, and a model that breaks it is refused.
+    """
+    routed_up = False
+    if checkpointed == 0:
+        _log("selective AC: every block is skipped (no checkpointed block): nothing to route or fuse")
+        return make_context_fn(keep_attention, False, False, False)
     if keep_ffn_up:
         getter = getattr(model, "ac_ffn_up_linears", None)
         if getter is None:
             raise ValueError(f"{KEEP_FFN_UP_KEY}: {type(model).__name__} has no ac_ffn_up_linears()")
         linears = list(getter())
-        marked = mark_linears(linears)
-        _log(f"selective AC: keeping the outputs of {marked} of {len(linears)} FFN up-projections")
-        if not marked:
+        if checkpointed is not None:
+            linears = linears[:checkpointed]
+        _check_prefix_of_units(units, linears, "FFN up-projections (ac_ffn_up_linears())", owned=True)
+        done = route_linears(linears)
+        routed_up = True
+        _log(
+            f"selective AC: keeping the outputs of {done} of {len(linears)} FFN up-projections, "
+            "routed through primus_automodel::kept_linear"
+        )
+        if not done:
+            if linears and all(_is_dtensor(getattr(m, "weight", None)) for m in linears):
+                raise ValueError(
+                    f"{KEEP_FFN_UP_KEY}: the FFN up-projection weights are DTensors (tensor parallelism); "
+                    "keeping FFN-up outputs is not supported with tensor parallelism"
+                )
             raise ValueError(f"{KEEP_FFN_UP_KEY}: none of the FFN up-projections is a plain nn.Linear")
-    return make_context_fn(keep_attention, keep_ffn_up)
+    if keep_ffn_down:
+        enable = getattr(model, "use_ffn_down_fused", None)
+        if enable is None:
+            raise ValueError(f"{FFN_DOWN_FUSED_KEY}: {type(model).__name__} has no use_ffn_down_fused()")
+        _check_prefix_of_units(
+            units, list(getattr(model, "blocks", []))[:checkpointed], "blocks", owned=False
+        )
+        blocks = enable() if checkpointed is None else enable(checkpointed)
+        _log(
+            f"selective AC: {blocks} block(s) run the fused FFN down-projection + gated residual (output kept)"
+        )
+    return make_context_fn(keep_attention, keep_ffn_up, keep_ffn_down, routed_up)
