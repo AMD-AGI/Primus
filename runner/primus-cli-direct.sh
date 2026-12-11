@@ -31,6 +31,14 @@ Options:
     --env KEY=VALUE      Set environment variable before execution
     --patch <file>       Apply a patch script before execution (can specify multiple times)
     --log_file PATH      Save log to a specific file (default: logs/log_TIMESTAMP.txt)
+    --local_ranks_filter all|R[,R...]
+                         Local ranks whose output reaches the console (default: local rank 0 on the
+                         first node and the last local rank on the last node). 'all' shows every
+                         local rank, so an error raised on any rank reaches the log. Same on every node.
+    --pythonpath_first DIR[:DIR...]
+                         Put these paths first on PYTHONPATH, ahead of the Primus import root,
+                         site-packages and synced third_party sources (e.g. a local build of a
+                         dependency to run in place of the installed one).
     --numa               Force enable NUMA binding for processes
     --no-numa            Force disable NUMA binding for processes
     --silent             Suppress all launcher and python tool stdout (back-pocket option).
@@ -234,6 +242,15 @@ while [[ $# -gt 0 ]]; do
                 shift 2
             fi
             ;;
+        --local_ranks_filter|--pythonpath_first)
+            # Runner options that take a value: a missing one would swallow the next option (--dry-run among them)
+            if [[ -z "${2:-}" || "${2}" == --* ]]; then
+                LOG_ERROR "[direct] $1 needs a value (got '${2:-}')"
+                exit 1
+            fi
+            PRE_PARSE_ARGS+=("$1" "$2")
+            shift 2
+            ;;
         --script|--log_file|--patch)
             # Runner options that take a value
             PRE_PARSE_ARGS+=("$1" "${2:-}")
@@ -423,7 +440,7 @@ fi
 ###############################################################################
 
 # For non-cumulative parameters with multiple values (config + CLI), use only the last value
-for param in "script" "log_file"; do
+for param in "script" "log_file" "local_ranks_filter" "pythonpath_first"; do
     if [[ -n "${direct_config[$param]:-}" && "${direct_config[$param]}" == *$'\n'* ]]; then
         # Has newlines, take last value (CLI overrides config)
         last_value=$(echo "${direct_config[$param]}" | tail -1)
@@ -653,6 +670,15 @@ if [[ -n "${direct_config[env]:-}" ]]; then
     done <<< "${direct_config[env]:-}"
 fi
 
+# --pythonpath_first: applied once the environment is final (after env files, direct.env, hooks and the third_party
+# sync above), so nothing they add goes ahead of it.
+if [[ -n "${direct_config[pythonpath_first]:-}" ]]; then
+    # shellcheck disable=SC1091
+    source "${RUNNER_DIR}/helpers/envs/path_utils.sh"
+    pythonpath_put_first "${direct_config[pythonpath_first]}"
+    LOG_INFO_RANK0 "[direct] --pythonpath_first applied: PYTHONPATH=${PYTHONPATH}"
+fi
+
 # HipBLASLt stage-2 offline tuning may request skipping main training launch.
 if [[ "${PRIMUS_SKIP_MAIN_LAUNCH:-0}" == "1" ]]; then
     LOG_INFO_RANK0 "[direct] PRIMUS_SKIP_MAIN_LAUNCH=1, skip main training launch."
@@ -718,6 +744,41 @@ elif [[ "$RUN_MODE" == "torchrun" ]]; then
     # Add the last local rank on the last node
     if [ "${NODE_RANK:-0}" -eq "$LAST_NODE" ] && [ "${NNODES:-1}" -ne 1 ]; then
         FILTERS+=($((${GPUS_PER_NODE:-8} - 1)))
+    fi
+
+    # --local_ranks_filter overrides the console filter: "all" shows every local rank (a failure on any rank then
+    # reaches the log), or a list such as "0,3". The same value applies on every node.
+    ranks_filter="${direct_config[local_ranks_filter]:-}"
+    if [[ -n "$ranks_filter" ]]; then
+        if [[ "$ranks_filter" == "all" ]]; then
+            FILTERS=()
+        elif [[ "$ranks_filter" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            IFS=, read -r -a FILTERS <<< "$ranks_filter"
+        else
+            LOG_ERROR "[direct] --local_ranks_filter must be 'all' or comma-separated local ranks" \
+                "such as '0,3' (got '$ranks_filter')"
+            exit 1
+        fi
+        # torchrun also takes its filter from PET_LOCAL_RANKS_FILTER when no option is given ("all" passes none).
+        unset PET_LOCAL_RANKS_FILTER
+        # A rank filter already in LOCAL_RANKS would come later on the torchrun line and win: drop it, in either
+        # spelling torchrun accepts. LOCAL_RANKS is split as the torchrun line splits it (all whitespace, no globbing).
+        if [[ "${LOCAL_RANKS:-}" == *--local[-_]ranks[-_]filter* ]]; then
+            set -f
+            # shellcheck disable=SC2206
+            _local_ranks_words=(${LOCAL_RANKS})
+            set +f
+            _kept_words=()
+            for (( _i = 0; _i < ${#_local_ranks_words[@]}; _i++ )); do
+                case "${_local_ranks_words[_i]}" in
+                    --local-ranks-filter | --local_ranks_filter) _i=$((_i + 1)) ;;
+                    --local-ranks-filter=* | --local_ranks_filter=*) ;;
+                    *) _kept_words+=("${_local_ranks_words[_i]}") ;;
+                esac
+            done
+            LOCAL_RANKS="${_kept_words[*]}"
+            LOG_INFO_RANK0 "[direct] --local_ranks_filter replaces the rank filter given in LOCAL_RANKS"
+        fi
     fi
 
     # Build filter argument (only if FILTERS is non-empty)

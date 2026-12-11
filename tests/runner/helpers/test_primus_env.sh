@@ -449,6 +449,71 @@ test_deterministic_ck_fwd_v3() {
 }
 
 # ============================================================================
+# Test 14: pythonpath_put_first (used by --pythonpath_first)
+# ============================================================================
+test_pythonpath_first() {
+    echo "Test 14: pythonpath_put_first"
+
+    local value
+    # Paths go first; a run of the same entries already in PYTHONPATH is moved, not repeated; the other entries keep
+    # their order, an empty last entry included.
+    value=$(bash -c "
+        source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
+        export PYTHONPATH='/tp:/first/a:/first/b:/root:/site:'
+        pythonpath_put_first '/first/a:/first/b'
+        echo \"\$PYTHONPATH\"
+    ")
+    if [[ "$value" == "/first/a:/first/b:/tp:/root:/site:" ]]; then
+        assert_pass "pythonpath_put_first moves an existing copy to the front without a duplicate"
+    else
+        assert_fail "pythonpath_put_first gave: $value"
+    fi
+
+    value=$(bash -c "
+        source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
+        export PYTHONPATH='/root:/site:'
+        pythonpath_put_first ''
+        echo \"\$PYTHONPATH\"
+    ")
+    if [[ "$value" == "/root:/site:" ]]; then
+        assert_pass "pythonpath_put_first with no paths leaves PYTHONPATH unchanged"
+    else
+        assert_fail "pythonpath_put_first with no paths gave: $value"
+    fi
+
+    value=$(bash -c "
+        source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
+        unset PYTHONPATH
+        pythonpath_put_first '/first/a:/first/b'
+        echo \"\$PYTHONPATH\"
+    ")
+    if [[ "$value" == "/first/a:/first/b" ]]; then
+        assert_pass "pythonpath_put_first on an empty PYTHONPATH adds no empty entry"
+    else
+        assert_fail "pythonpath_put_first on an empty PYTHONPATH gave: $value"
+    fi
+
+    # An empty entry is the working directory: it survives when the moved copy was the only other entry.
+    local input expected
+    for case in "/first:|/first:" ":/first|/first:" ":/a|/first::/a" "/first|/first" "|/first"; do
+        input="${case%%|*}"
+        expected="${case#*|}"
+        value=$(bash -c "
+            source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
+            export PYTHONPATH='$input'
+            pythonpath_put_first '/first'
+            echo \"\$PYTHONPATH\"
+        ")
+        if [[ "$value" == "$expected" ]]; then
+            assert_pass "pythonpath_put_first keeps empty entries: '$input' -> '$expected'"
+        else
+            assert_fail "pythonpath_put_first: '$input' gave '$value', expected '$expected'"
+        fi
+    done
+}
+
+
+# ============================================================================
 # Run all tests
 # ============================================================================
 echo "=========================================="
@@ -469,6 +534,7 @@ test_env_defaults
 test_mi350x_env_file
 test_hip_visible_devices
 test_deterministic_ck_fwd_v3
+test_pythonpath_first
 
 echo ""
 echo "=========================================="
