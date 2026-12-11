@@ -124,6 +124,33 @@ def validate_turbo_grouped_gemm_without_padding(args) -> None:
         raise ValueError(f"{option}=True requires moe_router_padding_for_quantization=False.")
 
 
+def validate_eval_micro_batch_size(args) -> None:
+    """Reject an evaluation microbatch size that init-time buffers cannot follow.
+
+    Evaluation swaps ``args.micro_batch_size`` to ``eval_micro_batch_size`` (so the
+    tensor-parallel batch broadcast agrees), but buffers sized from the training
+    microbatch at init are not rebuilt: Turbo sync-free MoE stages 2 and 3, TP
+    communication overlap and per-layer CUDA graphs.
+    """
+    eval_size = getattr(args, "eval_micro_batch_size", None)
+    if eval_size is None or eval_size == args.micro_batch_size:
+        return
+    conflicts = []
+    if (getattr(args, "turbo_sync_free_moe_stage", 0) or 0) >= 2:
+        conflicts.append("turbo_sync_free_moe_stage >= 2")
+    if getattr(args, "tp_comm_overlap", False):
+        conflicts.append("tp_comm_overlap=True")
+    if getattr(args, "cuda_graph_impl", "none") in ("local", "transformer_engine"):
+        conflicts.append(f"cuda_graph_impl={args.cuda_graph_impl}")
+    if conflicts:
+        raise ValueError(
+            f"eval_micro_batch_size={eval_size} differs from micro_batch_size={args.micro_batch_size}, "
+            f"which is incompatible with {', '.join(conflicts)}: their buffers are sized from the "
+            "training microbatch at init. Set eval_micro_batch_size to null (or equal to "
+            "micro_batch_size), or turn the option off."
+        )
+
+
 def _primus_turbo_installed() -> bool:
     return importlib.util.find_spec("primus_turbo") is not None
 
@@ -313,6 +340,7 @@ def validate_args_on_rocm(args):
 
     validate_fsdp2_optimizer_exclusivity(args)
     validate_cross_entropy_exclusivity(args)
+    validate_eval_micro_batch_size(args)
 
     use_turbo_gemm = getattr(args, "use_turbo_gemm", False)
     # Turbo FP8 linear check

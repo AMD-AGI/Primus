@@ -15,7 +15,6 @@ import multiprocessing
 from typing import Any, Callable, List, Optional, Tuple
 
 from megatron.core import parallel_state
-from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.parallel_state import (
     get_pipeline_model_parallel_rank,
     get_pipeline_model_parallel_world_size,
@@ -34,6 +33,10 @@ from megatron.energon import (
 
 from primus.backends.megatron.data.dataloader import MegatronDataloaderWrapper
 from primus.backends.megatron.data.dataset_provider import DatasetProvider
+from primus.backends.megatron.training.eval_batch import (
+    get_eval_micro_batch_size,
+    get_eval_num_microbatches,
+)
 from primus.core.utils.module_utils import log_rank_0
 
 
@@ -182,16 +185,17 @@ class EnergonDatasetProvider(DatasetProvider):
                 log_rank_0("Creating validation dataloaders...")
                 val_datasets = get_val_datasets(
                     data_path,
-                    batch_size=args.micro_batch_size,
+                    batch_size=get_eval_micro_batch_size(args),
                     task_encoder=task_encoder,
                     worker_config=val_worker_config,
                 )
 
-                # Limit validation datasets to eval_iters * num_microbatches
+                # Limit validation datasets to the batches one evaluation reads per rank:
+                # eval_iters x evaluation microbatches.
                 val_datasets_limited = [
                     LimitDataset(
                         RepeatDataset(val_ds, worker_config=val_worker_config),
-                        length=args.eval_iters * get_num_microbatches(),
+                        length=args.eval_iters * get_eval_num_microbatches(args),
                         worker_config=val_worker_config,
                         reset_after_epoch=True,
                     )

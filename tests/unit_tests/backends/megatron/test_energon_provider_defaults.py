@@ -49,7 +49,7 @@ def run_provider(monkeypatch):
         monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_rank", lambda: 0)
         monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_world_size", lambda: 1)
         monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_group", lambda: None)
-        monkeypatch.setattr(provider_module, "get_num_microbatches", lambda: 1)
+        monkeypatch.setattr(provider_module, "get_eval_num_microbatches", lambda args: 1)
 
         real_worker_config = provider_module.WorkerConfig
 
