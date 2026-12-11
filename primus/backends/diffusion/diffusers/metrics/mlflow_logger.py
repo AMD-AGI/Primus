@@ -15,11 +15,17 @@ for how the Megatron path starts its run; the same calls are used here.
 from __future__ import annotations
 
 import logging
-import math
 from typing import Any, Dict, Optional
 
 from primus.backends.diffusion.diffusers import options
-from primus.backends.diffusion.diffusers.metrics.config import SECTION
+from primus.backends.diffusion.diffusers.metrics import vocabulary
+from primus.backends.diffusion.diffusers.metrics.config import SECTION, mlflow_enabled
+from primus.backends.diffusion.diffusers.metrics.sinks import (  # noqa: F401 - registers the TensorBoard / W&B sinks
+    callback as _sinks_callback,
+)
+from primus.backends.diffusion.diffusers.metrics.sinks.base import host_numeric
+from primus.backends.diffusion.diffusers.metrics.sinks.base import rank as _rank
+from primus.backends.diffusion.diffusers.metrics.sinks.base import run_params
 from primus.backends.diffusion.diffusers.protocols import BaseStepCallback
 
 _LOG = logging.getLogger(__name__)
@@ -41,17 +47,20 @@ class MLflowCallback(BaseStepCallback):
         self._mlflow: Any = None
         self._started_run = False
         self._interval = 1
+        self._world: Optional[int] = None
 
     @property
     def active(self) -> bool:
         return self._mlflow is not None
 
     def on_train_begin(self, trainer: Any) -> None:
-        self._mlflow, self._started_run = None, False
+        self._mlflow, self._started_run, self._world = None, False, None
         self._interval = int(options.integer(SECTION + ".mlflow_log_interval", 1) or 1)
-        enabled = options.flag(SECTION + ".mlflow", False) if self._enabled is None else self._enabled
+        enabled = mlflow_enabled() if self._enabled is None else self._enabled
         if not enabled or _rank() != 0:
             return
+        if vocabulary.enabled():
+            self._world = vocabulary.world(trainer)
         mlflow = self._module if self._module is not None else _import_mlflow()
         if mlflow is None:
             _LOG.warning(
@@ -76,16 +85,7 @@ class MLflowCallback(BaseStepCallback):
 
     @staticmethod
     def params(trainer: Any) -> Dict[str, Any]:
-        params: Dict[str, Any] = {
-            "steps": trainer.steps,
-            "grad_accum": trainer.grad_accum,
-            "save_steps": trainer.save_steps,
-            "output_dir": trainer.output_dir,
-        }
-        for section, values in options.loaded_sections().items():
-            for key, value in values.items():
-                params[f"{section}.{key}"] = value
-        return {k: v for k, v in params.items() if v is not None}
+        return run_params(trainer)
 
     def on_step_end(self, trainer: Any, step: int, metrics) -> None:
         if getattr(trainer, "lagged", None) is not None:
@@ -98,15 +98,9 @@ class MLflowCallback(BaseStepCallback):
     def _log(self, step: int, metrics) -> None:
         if self._mlflow is None or step % max(1, self._interval):
             return
-        tensors = [k for k, v in metrics.items() if hasattr(v, "device") and hasattr(v, "item")]
-        if tensors:  # a device tensor would be silently dropped by the numeric filter below: say so instead
-            raise TypeError(
-                f"MLflow got device tensors for {tensors} at step {step}: metrics must be host floats (the sync-free "
-                "loop delivers them through on_metrics)"
-            )
-        numeric = {
-            k: float(v) for k, v in metrics.items() if isinstance(v, (int, float)) and math.isfinite(v)
-        }
+        numeric = host_numeric(metrics, step, "MLflow")
+        if self._world is not None:
+            numeric.update(vocabulary.canonical(numeric, self._world))
         try:
             try:
                 self._mlflow.log_metrics(
@@ -136,9 +130,3 @@ class MLflowCallback(BaseStepCallback):
         except Exception:  # noqa: BLE001
             _LOG.exception("MLflow finalization failed")
         self._mlflow = None
-
-
-def _rank() -> int:
-    import torch
-
-    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0

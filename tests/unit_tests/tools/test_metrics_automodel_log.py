@@ -226,3 +226,10 @@ def test_canonical_metrics_maps_a_single_record_including_step_time():
     assert schema.PERF_THROUGHPUT_TFLOPS_PER_GPU not in got
     assert schema.canonical_metrics("unknown-backend", {"x": 1}) == {}
     assert schema.canonical_metrics("automodel", None) == {}
+
+
+def test_diffusers_backend_is_in_the_schema():
+    from primus.tools.metrics.schema import canonical_metrics
+
+    got = canonical_metrics("diffusers", {"step_time_ms": 10.0, "samples_gpu": 2.0, "tflops_gpu": None})
+    assert got == {"perf/iteration_time_ms": 10.0, "perf/samples_per_sec_per_gpu": 2.0}
