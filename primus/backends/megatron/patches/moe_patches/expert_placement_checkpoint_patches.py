@@ -32,7 +32,9 @@ from __future__ import annotations
 import os
 
 from primus.backends.megatron.patches._patch_guard import is_patched, mark_patched
-from primus.backends.megatron.patches._source_patch_utils import patch_method_source_multi
+from primus.backends.megatron.patches._source_patch_utils import (
+    patch_method_source_multi,
+)
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
@@ -60,7 +62,9 @@ def _rewrite_expert_keys() -> None:
     from megatron.core.extensions import transformer_engine as te_mod
     from megatron.core.transformer.moe import experts as experts_mod
 
-    from primus.backends.megatron.core.transformer.moe.expert_placement import resolve_global_expert_ids
+    from primus.backends.megatron.core.transformer.moe.expert_placement import (
+        resolve_global_expert_ids,
+    )
 
     # A method can only be source-rewritten once (inspect cannot read an exec'd function).
     if is_patched(experts_mod.TEGroupedMLP, _KEY):

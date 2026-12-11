@@ -613,9 +613,17 @@ if triton is not None:
 
     @triton.jit
     def _pack_rowwise_kernel(
-        hidden_ptr, prob_ptr, token_ptr, expert_ptr, output_ptr, hidden_stride,
-        hidden_size: tl.constexpr, topk: tl.constexpr, output_width: tl.constexpr,
-        hidden_pow2: tl.constexpr, meta_pow2: tl.constexpr,
+        hidden_ptr,
+        prob_ptr,
+        token_ptr,
+        expert_ptr,
+        output_ptr,
+        hidden_stride,
+        hidden_size: tl.constexpr,
+        topk: tl.constexpr,
+        output_width: tl.constexpr,
+        hidden_pow2: tl.constexpr,
+        meta_pow2: tl.constexpr,
     ):
         """One program per wire row: copy the token's activation row, then write the
         expert-id | probability | zero-padding metadata columns."""
@@ -639,8 +647,16 @@ if triton is not None:
 
     @triton.jit
     def _gather_sum_rowwise_kernel(
-        src_ptr, rows_ptr, out_ptr, src_stride_0, src_stride_1, out_stride_0, num_src_rows,
-        hidden_size: tl.constexpr, topk: tl.constexpr, hidden_pow2: tl.constexpr,
+        src_ptr,
+        rows_ptr,
+        out_ptr,
+        src_stride_0,
+        src_stride_1,
+        out_stride_0,
+        num_src_rows,
+        hidden_size: tl.constexpr,
+        topk: tl.constexpr,
+        hidden_pow2: tl.constexpr,
     ):
         """out[row] = sum over the row's up to ``topk`` source rows (-1 / out of range = skip)."""
         row = tl.program_id(0).to(tl.int64)
@@ -656,9 +672,18 @@ if triton is not None:
 
     @triton.jit
     def _pack_bwd_rowwise_kernel(
-        grad_output_ptr, token_wire_rows_ptr, slot_wire_rows_ptr, grad_hidden_ptr, grad_prob_ptr,
-        go_stride_0, go_stride_1, num_go_rows,
-        hidden_size: tl.constexpr, topk: tl.constexpr, hidden_pow2: tl.constexpr, topk_pow2: tl.constexpr,
+        grad_output_ptr,
+        token_wire_rows_ptr,
+        slot_wire_rows_ptr,
+        grad_hidden_ptr,
+        grad_prob_ptr,
+        go_stride_0,
+        go_stride_1,
+        num_go_rows,
+        hidden_size: tl.constexpr,
+        topk: tl.constexpr,
+        hidden_pow2: tl.constexpr,
+        topk_pow2: tl.constexpr,
     ):
         """One program per token: sum of its wire rows' activation gradients plus the
         per-slot probability gradients (each slot occurs in exactly one wire row)."""
@@ -670,14 +695,17 @@ if triton is not None:
             wr = tl.load(token_wire_rows_ptr + token * topk + slot)
             valid = (wr >= 0) & (wr < num_go_rows)
             safe = tl.where(valid, wr, 0)
-            acc += tl.load(grad_output_ptr + safe * go_stride_0 + cols * go_stride_1, mask=hmask & valid, other=0.0)
+            acc += tl.load(
+                grad_output_ptr + safe * go_stride_0 + cols * go_stride_1, mask=hmask & valid, other=0.0
+            )
         tl.store(grad_hidden_ptr + token * hidden_size + cols, acc, mask=hmask)
         ks = tl.arange(0, topk_pow2)
         kmask = ks < topk
         swr = tl.load(slot_wire_rows_ptr + token * topk + ks, mask=kmask, other=0)
         pg = tl.load(
             grad_output_ptr + swr * go_stride_0 + (hidden_size + topk + ks) * go_stride_1,
-            mask=kmask & (swr >= 0) & (swr < num_go_rows), other=0.0,
+            mask=kmask & (swr >= 0) & (swr < num_go_rows),
+            other=0.0,
         )
         tl.store(grad_prob_ptr + token * topk + ks, pg, mask=kmask)
 
@@ -689,14 +717,30 @@ def _gather_sum_rows(src, rows, out, hidden_size: int, topk: int):
         return out
     if _rowwise_ok(hidden_size):
         _gather_sum_rowwise_kernel[(num_rows,)](
-            src, rows, out, src.stride(0), src.stride(1), out.stride(0), src.shape[0],
-            hidden_size=hidden_size, topk=topk, hidden_pow2=triton.next_power_of_2(hidden_size),
+            src,
+            rows,
+            out,
+            src.stride(0),
+            src.stride(1),
+            out.stride(0),
+            src.shape[0],
+            hidden_size=hidden_size,
+            topk=topk,
+            hidden_pow2=triton.next_power_of_2(hidden_size),
         )
     else:
         block_size = 1024
         _unpack_token_dedup_grad_kernel[(num_rows, triton.cdiv(hidden_size, block_size))](
-            src, rows, out, src.stride(0), src.stride(1), out.stride(0), src.shape[0],
-            hidden_size=hidden_size, topk=topk, block_size=block_size,
+            src,
+            rows,
+            out,
+            src.stride(0),
+            src.stride(1),
+            out.stride(0),
+            src.shape[0],
+            hidden_size=hidden_size,
+            topk=topk,
+            block_size=block_size,
         )
     return out
 
@@ -746,8 +790,15 @@ class _PackTokenDedup(torch.autograd.Function):
         output = hidden_states.new_empty((num_wire_rows, output_width))
         if _rowwise_ok(hidden_size):
             _pack_rowwise_kernel[(num_wire_rows,)](
-                hidden_states, probs, wire_tokens, wire_experts, output, hidden_states.stride(0),
-                hidden_size=hidden_size, topk=topk, output_width=output_width,
+                hidden_states,
+                probs,
+                wire_tokens,
+                wire_experts,
+                output,
+                hidden_states.stride(0),
+                hidden_size=hidden_size,
+                topk=topk,
+                output_width=output_width,
                 hidden_pow2=triton.next_power_of_2(hidden_size),
                 meta_pow2=max(triton.next_power_of_2(output_width - hidden_size), 16),
             )
@@ -809,9 +860,17 @@ class _PackTokenDedup(torch.autograd.Function):
         if _rowwise_ok(hidden_size) and num_tokens:
             topk = token_wire_rows.shape[1]
             _pack_bwd_rowwise_kernel[(num_tokens,)](
-                grad_output, token_wire_rows, slot_wire_rows, grad_hidden, grad_prob,
-                grad_output.stride(0), grad_output.stride(1), grad_output.shape[0],
-                hidden_size=hidden_size, topk=topk, hidden_pow2=triton.next_power_of_2(hidden_size),
+                grad_output,
+                token_wire_rows,
+                slot_wire_rows,
+                grad_hidden,
+                grad_prob,
+                grad_output.stride(0),
+                grad_output.stride(1),
+                grad_output.shape[0],
+                hidden_size=hidden_size,
+                topk=topk,
+                hidden_pow2=triton.next_power_of_2(hidden_size),
                 topk_pow2=triton.next_power_of_2(topk),
             )
             return grad_hidden, grad_prob, None, None, None, None
@@ -880,7 +939,9 @@ def _expanded_token_dedup_grad(
     grad_received = grad_output.new_empty((num_wire_rows, hidden_size))
     # Every output row is written by exactly one program, so multiple peer
     # sources can be gathered without atomics.
-    return _gather_sum_rows(grad_output, wire_to_expert_rows, grad_received, hidden_size, wire_to_expert_rows.shape[1])
+    return _gather_sum_rows(
+        grad_output, wire_to_expert_rows, grad_received, hidden_size, wire_to_expert_rows.shape[1]
+    )
 
 
 class _PermuteTokenDedup(torch.autograd.Function):

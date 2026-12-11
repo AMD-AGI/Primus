@@ -44,6 +44,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
+
 def _winner_first(expert_paths: torch.Tensor, routing_probs: Optional[torch.Tensor]) -> torch.Tensor:
     """Order each captured top-k list by descending routing probability."""
     if routing_probs is None:
@@ -64,15 +65,14 @@ def resolve_capture_files(capture_dir: str, iters: Sequence[int]) -> List[str]:
     prefixes = tuple(f"iter_{iteration:08d}" for iteration in iters)
     names = sorted(name for name in os.listdir(capture_dir) if name.startswith(prefixes))
     if not names:
-        raise FileNotFoundError(
-            f"No capture shards for iters {list(iters)} in {capture_dir}"
-        )
+        raise FileNotFoundError(f"No capture shards for iters {list(iters)} in {capture_dir}")
     return [os.path.join(capture_dir, name) for name in names]
 
 
 # ---------------------------------------------------------------------------
 # 1. Co-activation counts (mirrors the notebook's `coactivation`)
 # ---------------------------------------------------------------------------
+
 
 def coactivation_counts(paths: torch.Tensor, layer: int, n_experts: int) -> np.ndarray:
     """counts[e1, e2] = # tokens whose top-k at ``layer`` contains BOTH e1 and e2.
@@ -104,9 +104,7 @@ def build_coactivation(
         paths = load_expert_paths(f)
         cap_experts = int(paths.max().item()) + 1
         if cap_experts < num_experts:
-            raise ValueError(
-                f"{f}: capture has {cap_experts} experts, < --num-experts {num_experts}."
-            )
+            raise ValueError(f"{f}: capture has {cap_experts} experts, < --num-experts {num_experts}.")
         if ref_layers is None:
             ref_layers = layers or list(range(paths.shape[2]))
             counts = np.zeros((paths.shape[2], num_experts, num_experts), np.int64)
@@ -128,6 +126,7 @@ def build_coactivation(
 # 2. Balanced affinity partition -> rank-major permutation
 # ---------------------------------------------------------------------------
 
+
 def kl_partition(coact: np.ndarray, ep_size: int, max_iter: Optional[int] = None) -> np.ndarray:
     """Kernighan-Lin balanced partition of the co-activation graph.
 
@@ -147,7 +146,7 @@ def kl_partition(coact: np.ndarray, ep_size: int, max_iter: Optional[int] = None
         max_iter = 3 * E
 
     W = coact.astype(np.float64).copy()
-    np.fill_diagonal(W, 0.0)             # self-count must not drive grouping
+    np.fill_diagonal(W, 0.0)  # self-count must not drive grouping
     rank = (np.arange(E) // cap).copy()
     mem = {r: list(np.where(rank == r)[0]) for r in range(ep_size)}
     # WR[e, r] = total co-activation weight from expert e to experts on rank r.
@@ -160,9 +159,11 @@ def kl_partition(coact: np.ndarray, ep_size: int, max_iter: Optional[int] = None
             for rb in range(ra + 1, ep_size):
                 B = mem[rb]
                 # gain of swapping a in A with b in B (|A| x |B| matrix)
-                G = ((WR[np.ix_(A, [rb])] - WR[np.ix_(A, [ra])])
-                     + (WR[np.ix_(B, [ra])] - WR[np.ix_(B, [rb])]).T
-                     - 2 * W[np.ix_(A, B)])
+                G = (
+                    (WR[np.ix_(A, [rb])] - WR[np.ix_(A, [ra])])
+                    + (WR[np.ix_(B, [ra])] - WR[np.ix_(B, [rb])]).T
+                    - 2 * W[np.ix_(A, B)]
+                )
                 i, j = np.unravel_index(np.argmax(G), G.shape)
                 if G[i, j] > best_gain:
                     best_gain, best = G[i, j], (A[i], B[j], ra, rb)
@@ -170,8 +171,10 @@ def kl_partition(coact: np.ndarray, ep_size: int, max_iter: Optional[int] = None
             break
         a, b, ra, rb = best
         rank[a], rank[b] = rb, ra
-        mem[ra].remove(a); mem[ra].append(b)
-        mem[rb].remove(b); mem[rb].append(a)
+        mem[ra].remove(a)
+        mem[ra].append(b)
+        mem[rb].remove(b)
+        mem[rb].append(a)
         WR[:, ra] += W[:, b] - W[:, a]
         WR[:, rb] += W[:, a] - W[:, b]
 
@@ -242,6 +245,7 @@ def placement_quality(coact: np.ndarray, order: List[int], ep_size: int) -> floa
 # 3. Build the JSON
 # ---------------------------------------------------------------------------
 
+
 def build_placement_json(
     capture_dir: str,
     iters: Sequence[int],
@@ -256,8 +260,11 @@ def build_placement_json(
     out: Dict[str, object] = {"num_experts": num_experts, "layers": {}}
     if nodes > 1:
         out["nodes"] = nodes
-    print(f"\nper-layer placement (quality = intra-rank co-activation kept"
-          + (f"; node = intra-node kept, {nodes} nodes" if nodes > 1 else "") + "):")
+    print(
+        f"\nper-layer placement (quality = intra-rank co-activation kept"
+        + (f"; node = intra-node kept, {nodes} nodes" if nodes > 1 else "")
+        + "):"
+    )
     for m in range(n_moe):
         order = coactivation_placement(counts[m], ep_size, nodes)
         q = placement_quality(counts[m], order, ep_size)
@@ -270,8 +277,9 @@ def build_placement_json(
         agg = counts.sum(axis=0)
         default = coactivation_placement(agg, ep_size, nodes)
         out["default"] = default
-        print(f"  default (all layers summed): quality "
-              f"{placement_quality(agg, default, ep_size)*100:5.1f}%")
+        print(
+            f"  default (all layers summed): quality " f"{placement_quality(agg, default, ep_size)*100:5.1f}%"
+        )
     return out
 
 
@@ -294,20 +302,29 @@ def _cli(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--ep-size", type=int, required=True, help="expert-model-parallel-size")
     ap.add_argument("--out", required=True, help="output .json path")
     ap.add_argument("--no-default", action="store_true", help="omit the 'default' fallback perm")
-    ap.add_argument("--nodes", type=int, default=1,
-                    help="node-aware two-level partition: optimise intra-node co-activation first "
-                         "(EP ranks node-major, ep_size/nodes ranks per node)")
+    ap.add_argument(
+        "--nodes",
+        type=int,
+        default=1,
+        help="node-aware two-level partition: optimise intra-node co-activation first "
+        "(EP ranks node-major, ep_size/nodes ranks per node)",
+    )
     args = ap.parse_args(argv)
 
     obj = build_placement_json(
-        args.capture_dir, _parse_iters(args.iters),
-        args.num_experts, args.ep_size, emit_default=not args.no_default,
+        args.capture_dir,
+        _parse_iters(args.iters),
+        args.num_experts,
+        args.ep_size,
+        emit_default=not args.no_default,
         nodes=args.nodes,
     )
     with open(args.out, "w") as f:
         json.dump(obj, f, indent=2)
-    print(f"\nsaved -> {args.out}  "
-          f"({len(obj['layers'])} layers, num_experts={args.num_experts}, ep_size={args.ep_size})")
+    print(
+        f"\nsaved -> {args.out}  "
+        f"({len(obj['layers'])} layers, num_experts={args.num_experts}, ep_size={args.ep_size})"
+    )
 
 
 if __name__ == "__main__":

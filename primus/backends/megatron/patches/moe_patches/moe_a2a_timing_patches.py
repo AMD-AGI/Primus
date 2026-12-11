@@ -48,7 +48,9 @@ def _flush_and_log():
 
     torch.cuda.synchronize()
     cats = sorted(_EVENTS)
-    vals = torch.tensor([sum(s.elapsed_time(e) for s, e in _EVENTS[c]) for c in cats], dtype=torch.float64, device="cuda")
+    vals = torch.tensor(
+        [sum(s.elapsed_time(e) for s, e in _EVENTS[c]) for c in cats], dtype=torch.float64, device="cuda"
+    )
     _EVENTS.clear()
     if not cats:
         return
@@ -59,7 +61,9 @@ def _flush_and_log():
     mean /= dist.get_world_size()
     if dist.get_rank() == 0:
         parts = [f"{c}={mean[i].item():.1f}/{mx[i].item():.1f}" for i, c in enumerate(cats)]
-        print(f"[moe-timing] iteration {_ITER[0]} | mean/max ms over ranks | " + " | ".join(parts), flush=True)
+        print(
+            f"[moe-timing] iteration {_ITER[0]} | mean/max ms over ranks | " + " | ".join(parts), flush=True
+        )
 
 
 def _enabled(ctx: PatchContext) -> bool:
@@ -78,24 +82,55 @@ def patch_moe_a2a_timing(ctx: PatchContext):
     import megatron.training.training as training
     from megatron.core.transformer.moe import token_dispatcher as core_td
 
-    from primus.backends.megatron.core.transformer.moe import token_dedup, token_dedup_dispatcher as ptd
+    from primus.backends.megatron.core.transformer.moe import token_dedup
+    from primus.backends.megatron.core.transformer.moe import (
+        token_dedup_dispatcher as ptd,
+    )
 
-    phases = ["dispatch_preprocess", "token_dispatch", "dispatch_postprocess", "combine_preprocess", "token_combine", "combine_postprocess"]
-    classes = [core_td.MoEAlltoAllTokenDispatcher] + [getattr(ptd, n) for n in dir(ptd) if n.endswith("TokenDispatcher") and isinstance(getattr(ptd, n), type)]
+    phases = [
+        "dispatch_preprocess",
+        "token_dispatch",
+        "dispatch_postprocess",
+        "combine_preprocess",
+        "token_combine",
+        "combine_postprocess",
+    ]
+    classes = [core_td.MoEAlltoAllTokenDispatcher] + [
+        getattr(ptd, n)
+        for n in dir(ptd)
+        if n.endswith("TokenDispatcher") and isinstance(getattr(ptd, n), type)
+    ]
     _wrap_autograd_fn(mappings._AllToAll, "a2a")
     fine = os.environ.get("PRIMUS_MOE_A2A_TIMING_FINE", "0") == "1"
-    for name in ["_PackTokenDedup", "_ExpandTokenDedup", "_PermuteTokenDedup", "_ReduceTokenDedup",
-                 "_RestoreTokenDedup", "_WeightedReduceTokenDedup", "_UnpackTokenDedupPayload"]:
+    for name in [
+        "_PackTokenDedup",
+        "_ExpandTokenDedup",
+        "_PermuteTokenDedup",
+        "_ReduceTokenDedup",
+        "_RestoreTokenDedup",
+        "_WeightedReduceTokenDedup",
+        "_UnpackTokenDedupPayload",
+    ]:
         if hasattr(token_dedup, name):
-            _wrap_autograd_fn(getattr(token_dedup, name), "dedup" if not fine else "dd" + name.replace("TokenDedup", "").replace("Payload", ""))
+            _wrap_autograd_fn(
+                getattr(token_dedup, name),
+                "dedup" if not fine else "dd" + name.replace("TokenDedup", "").replace("Payload", ""),
+            )
     if fine:
         # forward-only index-build helpers (called by name from the dispatcher module)
-        for fn in ["routing_counts", "build_wire_send_index", "build_wire_recv_index", "column_prefix_sum", "segment_ranks"]:
+        for fn in [
+            "routing_counts",
+            "build_wire_send_index",
+            "build_wire_recv_index",
+            "column_prefix_sum",
+            "segment_ranks",
+        ]:
             if hasattr(ptd, fn):
                 setattr(ptd, fn, _timed("ix_" + fn, getattr(ptd, fn)))
         # baseline dispatcher permutation kernels (what dedup's pack/unpack/reduce/restore replace)
         try:
             from megatron.core.transformer.moe import moe_utils
+
             for fn in ["permute", "unpermute", "sort_chunks_by_idxs"]:
                 if hasattr(moe_utils, fn):
                     timed = _timed("ix_" + fn, getattr(moe_utils, fn))
@@ -120,4 +155,6 @@ def patch_moe_a2a_timing(ctx: PatchContext):
         return orig_training_log(*args, **kwargs)
 
     training.training_log = training_log_timed
-    log_rank_0(f"[Patch:megatron.moe.a2a_timing] wrapped _AllToAll, {len(classes)} dispatcher classes, dedup autograd fns; logging per iteration")
+    log_rank_0(
+        f"[Patch:megatron.moe.a2a_timing] wrapped _AllToAll, {len(classes)} dispatcher classes, dedup autograd fns; logging per iteration"
+    )
