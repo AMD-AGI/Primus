@@ -5,7 +5,8 @@
 ###############################################################################
 
 """The FP32-weight router GEMMs (``router_gemm.*_fp32_weight``, Muse Spark's ``muse_spark_router_bf16x3_gemm``):
-the FP32 weight and dlogits as three BF16 pieces on the BF16 matrix cores, against FP64 and the FP32 GEMM."""
+the FP32 weight and dlogits as three BF16 pieces on the BF16 matrix cores, against FP64 and the FP32 GEMM.
+gfx1250 only; elsewhere the router keeps the FP32 GEMM."""
 
 from types import SimpleNamespace
 
@@ -13,6 +14,13 @@ import pytest
 import torch
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+
+def _gfx1250():
+    return torch.cuda.is_available() and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
+
+
+needs_gfx1250 = pytest.mark.skipif(not _gfx1250(), reason="the FP32-weight kernels serve gfx1250 only")
 
 
 def _rel(a, b):
@@ -38,6 +46,7 @@ def test_split3_is_exact():
     assert torch.equal(p[0].float() + p[1].float() + p[2].float(), w)
 
 
+@needs_gfx1250
 @pytest.mark.parametrize("tokens, hidden, experts", [(4096, 8192, 64), (1000, 2048, 16), (777, 4096, 256)])
 def test_fp32_weight_kernels_against_fp64(tokens, hidden, experts):
     from primus.backends.megatron.core.extensions._triton import router_gemm
@@ -58,6 +67,7 @@ def test_fp32_weight_kernels_against_fp64(tokens, hidden, experts):
     assert _rel(dw, dw_ref) <= 4 * max(_rel(g.t() @ x.float(), dw_ref), 1e-7)
 
 
+@needs_gfx1250
 def test_fp32_weight_kernels_are_deterministic_and_accumulate():
     from primus.backends.megatron.core.extensions._triton import router_gemm
 
@@ -73,6 +83,7 @@ def test_fp32_weight_kernels_are_deterministic_and_accumulate():
     assert torch.equal(main, dw + 0.5)
 
 
+@needs_gfx1250
 def test_supported_fp32_weight():
     from primus.backends.megatron.core.extensions._triton import router_gemm
 
@@ -99,6 +110,7 @@ def _router(flag, experts=64, hidden=2048):
     return r
 
 
+@needs_gfx1250
 def test_muse_router_gating_on_the_bf16x3_kernels():
     # Against FP64, not the FP32 GEMM: an earlier test in the worker may leave TF32 (XF32 on gfx942) on.
     fast = _router(True)
@@ -115,6 +127,7 @@ def test_muse_router_gating_on_the_bf16x3_kernels():
     assert _rel(fast.weight.grad, w64.grad) <= 1e-5
 
 
+@needs_gfx1250
 def test_muse_router_adds_dw_into_main_grad():
     r = _router(True)
     r.weight.main_grad = torch.zeros_like(r.weight)
@@ -127,5 +140,16 @@ def test_muse_router_adds_dw_into_main_grad():
 def test_muse_router_keeps_the_fp32_gemm_for_shapes_the_kernels_do_not_take():
     r = _router(True, experts=48)
     x = torch.randn(64, 2048, device="cuda").bfloat16()
+    want = torch.nn.functional.linear(x.float(), r.weight) * 0.25
+    assert torch.equal(r.gating(x), want)
+
+
+@pytest.mark.skipif(_gfx1250(), reason="checks the other GPUs")
+def test_muse_router_keeps_the_fp32_gemm_off_gfx1250():
+    from primus.backends.megatron.core.extensions._triton import router_gemm
+
+    r = _router(True)
+    x = torch.randn(64, 2048, device="cuda").bfloat16()
+    assert not router_gemm.supported_fp32_weight(x, r.weight, None)
     want = torch.nn.functional.linear(x.float(), r.weight) * 0.25
     assert torch.equal(r.gating(x), want)
