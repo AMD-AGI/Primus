@@ -18,6 +18,9 @@ expert dimension:
 :func:`supported` says which operands they take. On gfx1250 the forward has its own launch config and the
 backward forms the hi + lo pair once, in a kernel both GEMMs read; both give the bits of the default
 kernels, as each output sums the same products in the same order.
+
+The FP32-weight kernels (``*_fp32_weight``, below) serve gfx1250 only; :func:`supported_fp32_weight` says
+which operands they take.
 """
 
 import functools
@@ -347,7 +350,7 @@ def _dw_split(hi: torch.Tensor, lo: torch.Tensor, x: torch.Tensor) -> torch.Tens
     return p.sum(0)
 
 
-# ---- FP32 router weight (Muse Spark keeps the router weight in FP32, as HF does) ----
+# ---- FP32 router weight (Muse Spark keeps the router weight in FP32, as HF does); gfx1250 only ----
 #
 # The FP32 weight W enters the BF16 MMAs as three BF16 pieces W = W1 + W2 + W3 (each the BF16 rounding of what
 # the previous ones left: 3 x 8 mantissa bits cover FP32's 24, and BF16 has FP32's exponent range), the FP32
@@ -518,6 +521,7 @@ def _fwd_w3_launch(k: int, n: int):
 
 def forward_fp32_weight(x: torch.Tensor, w_pieces: torch.Tensor) -> torch.Tensor:
     """FP32 logits [M, N] = BF16 ``x`` [M, K] @ W^T for the FP32 weight W given as :func:`split3` pieces."""
+    assert is_gfx1250(), "the FP32-weight router kernels serve gfx1250 only (see supported_fp32_weight)"
     n, k = w_pieces.shape[1], w_pieces.shape[2]
     out = torch.empty(x.shape[0], n, dtype=torch.float32, device=x.device)
     block_k, launch = _fwd_w3_launch(k, n)
@@ -541,7 +545,8 @@ def forward_fp32_weight(x: torch.Tensor, w_pieces: torch.Tensor) -> torch.Tensor
 
 
 def _dx_w2_tile(n: int, device: int):
-    """(BLOCK_M, BLOCK_H) of the dX kernel: the widest tile whose operands (g's two pieces, W's two) fit in LDS."""
+    """(BLOCK_M, BLOCK_H) of the gfx1250 dX kernel: the widest tile whose operands (g's two pieces, W's two) fit
+    in LDS."""
     for block_m, block_h in _DX_TILES:
         if 4 * (block_m + block_h) * n <= _lds_bytes(device):
             return block_m, block_h
@@ -552,6 +557,7 @@ def backward_fp32_weight(g: torch.Tensor, x: torch.Tensor, w_pieces: torch.Tenso
     """(dX [M, K] bf16, dW [N, K] fp32) for FP32 dlogits ``g`` [M, N] of :func:`forward_fp32_weight`. With
     ``main_grad`` (the weight's FP32 [N, K] buffer) dW is added into it instead, and None is returned for it.
     """
+    assert is_gfx1250(), "the FP32-weight router kernels serve gfx1250 only (see supported_fp32_weight)"
     g = g.contiguous()
     m, n = g.shape
     k = w_pieces.shape[2]

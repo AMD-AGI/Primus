@@ -13,14 +13,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from primus.core.utils.gpu_arch import is_gfx1250
+
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-
-def _gfx1250():
-    return torch.cuda.is_available() and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
-
-
-needs_gfx1250 = pytest.mark.skipif(not _gfx1250(), reason="the FP32-weight kernels serve gfx1250 only")
+needs_gfx1250 = pytest.mark.skipif(not is_gfx1250(), reason="the FP32-weight kernels serve gfx1250 only")
 
 
 def _rel(a, b):
@@ -137,6 +134,7 @@ def test_muse_router_adds_dw_into_main_grad():
     assert r.weight.grad_added_to_main_grad is True and torch.count_nonzero(r.weight.main_grad) > 0
 
 
+@needs_gfx1250
 def test_muse_router_keeps_the_fp32_gemm_for_shapes_the_kernels_do_not_take():
     r = _router(True, experts=48)
     x = torch.randn(64, 2048, device="cuda").bfloat16()
@@ -144,7 +142,7 @@ def test_muse_router_keeps_the_fp32_gemm_for_shapes_the_kernels_do_not_take():
     assert torch.equal(r.gating(x), want)
 
 
-@pytest.mark.skipif(_gfx1250(), reason="checks the other GPUs")
+@pytest.mark.skipif(is_gfx1250(), reason="checks the other GPUs")
 def test_muse_router_keeps_the_fp32_gemm_off_gfx1250():
     from primus.backends.megatron.core.extensions._triton import router_gemm
 
