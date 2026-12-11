@@ -713,6 +713,7 @@ repository's third-party attribution, not here.
 | `objectives/timesteps.py` (formulas) | diffusers `training_utils.compute_density_for_timestep_sampling` | https://github.com/huggingface/diffusers |
 | `models/flux/convert.py` | diffusers `scripts/convert_flux_to_diffusers.py` (key mapping), The HuggingFace Team | https://github.com/huggingface/diffusers |
 | `models/flux/init.py` | TorchTitan `experiments/flux` (`init_weights` rules), Meta Platforms, Inc. and affiliates, BSD 3-Clause License; TorchTitan's own comment on these rules reads "Adapted from DiT weight initialization" | https://github.com/pytorch/torchtitan |
+| `models/wan/model.py` (`wan_stage_forward`: prologue and epilogue glue of the pipeline-stage forward) | diffusers `models/transformers/transformer_wan.py` (`WanTransformer3DModel.forward`), The Wan Team and The HuggingFace Team, Apache License 2.0 | https://github.com/huggingface/diffusers |
 | `objectives/profiles.py` (the Wan time-shifted timestep weighting lines) | DiffSynth-Studio v1.1.8 `diffsynth/schedulers/flow_match.py`, Zhongjie Duan, Apache License 2.0 | https://github.com/modelscope/DiffSynth-Studio |
 | `objectives/dpo.py` | diffusers `train_diffusion_dpo.py` (loss form), The HuggingFace Team | https://github.com/huggingface/diffusers |
 | `tests/unit_tests/backends/diffusion/diffusers/samplers/verl_flow_match_sde_oracle.py` | vendored VeRL-Omni file with its original Apache header (test oracle only) | https://github.com/verl-project/verl-omni |

@@ -4,6 +4,25 @@
 # See LICENSE for license information.
 ###############################################################################
 
+# Adapted from Hugging Face diffusers
+# (src/diffusers/models/transformers/transformer_wan.py) (Apache License 2.0),
+# https://github.com/huggingface/diffusers
+# Modified by Advanced Micro Devices, Inc.
+#
+# Copyright 2025 The Wan Team and The HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Wan 2.1 T2V on the diffusers path: a subclass of ``WanTransformer3DModel`` with the Primus hooks.
 
 ``predict`` takes the contract's ``timestep`` in ``[0, 1]`` and scales it by ``timestep_scale`` (default 1000, the
@@ -51,7 +70,8 @@ def wan_stage_forward(model, blocks, carry, shape, first, last):
     The model's own non-block glue, in the stock order and with the stock arithmetic, around the ``blocks`` this stage
     owns: the first stage runs the preamble (rotary table, patch embedding, condition embedder, image/text context
     concat), a middle stage only the block loop, the last stage the block loop and the epilogue (output norm,
-    projection, unpatchify). No block, attention or processor code is copied. ``carry`` is ``(latents, timestep, text
+    projection, unpatchify). The block, attention and processor code is not copied; the prologue/epilogue glue is
+    adapted from diffusers (see the file header). ``carry`` is ``(latents, timestep, text
     [, image])`` for the first stage and the previous stage's ``(hidden_states, encoder_hidden_states, timestep_proj,
     temb)`` otherwise; a non-last stage returns the 4-tuple, the last stage the prediction. ``shape`` is the latent
     shape ``(B, C, F, H, W)``: the rotary table reads only it, so every stage recomputes the table locally. The stage-glue test
