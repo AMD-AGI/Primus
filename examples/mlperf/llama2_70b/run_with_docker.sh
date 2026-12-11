@@ -108,6 +108,7 @@ if [[ -z "${HF_TOKEN:-}" ]]; then
     echo "[ERROR] HF_TOKEN is required (meta-llama/Llama-2-70b-hf + MLPerf dataset)." >&2
     exit 1
 fi
+export HF_TOKEN
 
 if [[ ! -d "${PRIMUS_HOST}" ]]; then
     echo "[ERROR] Primus repo not found: ${PRIMUS_HOST} (set PRIMUS_HOST)" >&2
@@ -139,7 +140,7 @@ _extra_env=(
     "--env=VENV_ACTIVATE=/opt/venv/bin/activate"
     "--env=PRIMUS_AUTO_INSTALL=0"
     "--env=PRIMUS_GPU_MODEL=${PRIMUS_GPU_MODEL:-MI355X}"
-    "--env=HF_TOKEN=${HF_TOKEN}"
+    "--env=HF_TOKEN"   # by name: docker takes the (exported) value, never on a command line or in a log
     "--env=PRIMUS_PATH=${_primus_mount}"
     "--env=DATADIR=/data"
     "--env=DATA_PATH=/data"
