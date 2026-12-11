@@ -90,6 +90,20 @@ mtp_num_layers: null
 expert_model_parallel_size: 1
 expert_tensor_parallel_size: 1     # post_expert_norm needs the full expert output row
 
+# ---- vision tower (perception encoder + projector; MuseSparkModel.vision) ----
+# true builds the vision tower and its projector on the first pipeline stage
+# (MuseSparkModel.get_image_features; forward_with_images merges the image features into
+# the text, for inference). The training forward is text-only, so the tower is frozen
+# (no grads, eval mode; the memory check counts its weights). A posttrain conversion then maps the checkpoint's vision tower too
+# (the hook passes convert(vision=True, vision_num_layers=...)); false converts text only.
+muse_spark_vision: false
+muse_spark_vision_num_layers: null       # a depth cut of the tower (its first layers); null: all
+muse_spark_vision_linear_backend: local  # local (Megatron's parallel linears, torch LayerNorm) or te
+muse_spark_vision_fields: null           # the tower's sizes; null: the loaded checkpoint's record (required then)
+muse_spark_image_token_id: 200092        # image placeholder (forward_with_images merges features there)
+muse_spark_video_token_id: 200091        # video placeholder (not ported: an input with it raises)
+muse_spark_audio_token_id: 200038        # audio placeholder (not ported: an input with it raises)
+
 # ---- runtime checks / ROCm (Primus-only args, read by the Muse Spark before_train patches) ----
 muse_spark_skip_memory_check: false  # true skips the fail-fast weights + grads + optimizer memory check
 # Turbo DeepEP across nodes needs a Primus-Turbo build with rocSHMEM; false turns DeepEP off

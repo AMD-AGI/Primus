@@ -17,6 +17,7 @@
 import json
 import math
 import os
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -458,6 +459,19 @@ def test_training_patch_and_converter_share_one_padding_helper():
     assert p.padded_vocab_of(args) == 202048
 
 
+def _megatron_arguments():
+    """``megatron.training.arguments``, or a skip: absent (ImportError), or an optional
+    dependency it imports needs a GPU at import (``mamba_ssm`` queries the device: RuntimeError
+    "No CUDA GPUs are available" in a CPU-only job)."""
+    try:
+        return pytest.importorskip("megatron.training.arguments")
+    except RuntimeError as e:
+        # only the no-GPU error of a device query skips; any other import error is a failure
+        if torch.cuda.is_available() or not re.search(r"no (cuda|hip) gpus are available", str(e), re.I):
+            raise
+        raise pytest.skip.Exception(f"megatron.training.arguments needs a GPU to import here: {e}")
+
+
 @pytest.mark.parametrize(
     "vocab, padded", [(202048, 202048), (201856, 201856), (201857, 201920), (202049, 202112)]
 )
@@ -465,7 +479,7 @@ def test_build_margs_pads_the_checkpoint_vocab_to_64_whatever_the_args_say(monke
     # the converter pads to the model's 64 (as the muse_spark_vocab training patch), never
     # to the args' make_vocab_size_divisible_by (the module config's 128): other rows would
     # not load into training
-    arguments = pytest.importorskip("megatron.training.arguments")
+    arguments = _megatron_arguments()
     monkeypatch.setattr(arguments, "validate_args", lambda m, *a, **k: m)
     args = SimpleNamespace(
         hf_dir="hf",
@@ -492,7 +506,7 @@ def test_build_margs_reads_the_checkpoint_vocab_without_a_passed_config(tmp_path
     # convert() passes the loaded config; the two-argument build_margs form (the
     # logprob-parity harness) reads <hf_dir>/config.json, so neither falls back to the
     # tokenizer's vocab (201856 rows instead of the checkpoint's 202048)
-    arguments = pytest.importorskip("megatron.training.arguments")
+    arguments = _megatron_arguments()
     monkeypatch.setattr(arguments, "validate_args", lambda m, *a, **k: m)
     cfg = {"text_config": dict(TEXT)}
     (tmp_path / "config.json").write_text(json.dumps(cfg))
@@ -887,11 +901,12 @@ def test_an_unknown_tensor_is_not_set_aside_and_fails_the_mapping_check(extra):
 
 
 def test_the_converter_skips_the_audio_and_vision_towers(monkeypatch):
-    # the converter maps the text decoder only: the audio / vision tower tensors are
-    # skipped (logged), so the exact-mapping check holds without them
+    # without the vision tower (vision=False) the converter maps the text decoder only: the
+    # audio / vision tower tensors are skipped (logged), so the exact-mapping check holds
+    # without them
     logs = []
     monkeypatch.setattr(conv.common, "SafetensorsStore", lambda d: _Store(_tiny_checkpoint()[0]))
-    store = conv.MuseSparkConverter(log=logs.append).open_store("hf")
+    store = conv.MuseSparkConverter(log=logs.append, vision=False).open_store("hf")
     assert not any(k.startswith(("model.audio_tower.", "model.vision_")) for k in store.all_keys())
     assert "model.audio_tower.proj.weight" in store.skipped
     assert any("not ported, skipped" in m and "model.audio_tower.*" in m for m in logs)
@@ -2066,7 +2081,7 @@ def test_a_shallower_fine_tune_converts_a_cut_of_the_released_checkpoint(tmp_pat
     # the full depth: no cut, and a checkpoint converted at 4 layers is not reused for it
     full = conv.hook_prepare(_train_ctx(62, skip, []))
     assert full.convert_kwargs == {} and full.path_suffix == ""
-    assert "converted with 4 decoder layer(s)" in full.check_existing(out)
+    assert "converted as 4 decoder layer(s), without the vision tower" in full.check_existing(out)
     # a checkpoint without the record (converted elsewhere) is reused as before
     assert full.check_existing(tmp_path / "elsewhere") is None
 
@@ -2076,7 +2091,7 @@ def test_the_hook_passes_the_cut_to_convert(monkeypatch):
     seen = {}
 
     class _Conv:
-        def __init__(self, log=None, num_layers=None):
+        def __init__(self, log=None, num_layers=None, **kwargs):
             seen["num_layers"] = num_layers
 
         def convert(self, *a, **kw):

@@ -27,11 +27,17 @@ Upstream fields carry the rest: ``softmax_scale`` (= ``qk_scale_factor`` /
 sqrt(head_dim)), ``attention_output_gate``, ``window_size`` /
 ``window_attn_skip_freq``, ``no_rope_freq``, ``moe_latent_size``,
 ``layernorm_zero_centered_gamma``.
+
+With ``muse_spark_vision`` the same config also carries the vision tower's settings
+(``muse_spark_vision_fields``, ``muse_spark_vision_num_layers``,
+``muse_spark_vision_linear_backend``), checked here on every rank; the tower's own config is
+``muse_spark_vision_config.MuseSparkVisionTransformerConfig``, built from them.
 """
 
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Optional
 
@@ -49,14 +55,27 @@ from primus.backends.megatron.core.models.muse_spark.layer_patterns import (
     parse_window_size,
 )
 from primus.backends.megatron.core.models.muse_spark.model_types import bool_flag
-from primus.backends.megatron.core.models.muse_spark.number_utils import parse_softcap
+from primus.backends.megatron.core.models.muse_spark.number_utils import (
+    PLACEHOLDER_ID_FIELDS,
+    check_placeholder_ids,
+    parse_softcap,
+)
+from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+    VISION_LINEAR_BACKENDS,
+    check_vision_fields,
+    check_vision_tp,
+    parse_vision_num_layers,
+    resolve_vision_fields,
+    vision_fields_set,
+)
 
-__all__ = ["MuseSparkTransformerConfig"]
+__all__ = ["MuseSparkTransformerConfig", "PLACEHOLDER_ID_FIELDS"]
 
 
 @dataclass
 class MuseSparkTransformerConfig(TransformerConfig):
-    """Config for the Muse Spark text backbone."""
+    """Config for the Muse Spark text backbone, and the settings of the optional vision tower
+    (``muse_spark_vision*``)."""
 
     # HF has no dropout, and the embedding norm runs after Megatron's embedding dropout:
     # 0.0 here (Megatron's default is 0.1); a non-zero value with embedding_norm is rejected
@@ -125,6 +144,37 @@ class MuseSparkTransformerConfig(TransformerConfig):
     # weightless RMSNorm after the embedding lookup (eps = layernorm_epsilon).
     embedding_norm: bool = True
 
+    muse_spark_vision: bool = False
+    """Build the vision tower and its projector (``MuseSparkModel.vision``, a
+    :class:`MuseSparkVisionEncoder`) on the first pipeline stage. Its features come from
+    ``MuseSparkModel.get_image_features``, and ``forward_with_images`` merges them into the
+    text (the image hooks, inference only). The training ``forward`` takes text only, so
+    no loss reaches the tower: its parameters are frozen (``requires_grad=False``) and it
+    runs in eval mode. The converter sets it when it maps a checkpoint's vision tower.
+    Parsed strictly (``bool_flag``)."""
+    muse_spark_vision_fields: Optional[dict] = None
+    """The vision sizes (``vision_fields.vision_fields_from_hf``); None: the released sizes.
+    The converter sets them from the checkpoint's ``vision_config``; training reads them from
+    the loaded checkpoint's ``muse_spark_vision.json`` (``muse_spark_vision_record_patches``).
+    Set explicitly, they are checked (``vision_fields.check_vision_fields``) and must match
+    that record."""
+    muse_spark_vision_num_layers: Optional[int] = None
+    """A depth cut of the vision tower (its first layers), applied to
+    ``muse_spark_vision_fields`` or the released sizes; None: every layer of those fields."""
+    muse_spark_image_token_id: int = 200092
+    """The image placeholder id (HF ``image_token_id``): ``MuseSparkModel.embed_with_images``
+    (called by ``forward_with_images``) puts the image features there. Parsed as an int
+    (>= 0) in ``__post_init__``."""
+    muse_spark_video_token_id: int = 200091
+    """The video placeholder id (HF ``video_token_id``). Video is not ported:
+    ``embed_with_images`` raises NotImplementedError on an input with this id."""
+    muse_spark_audio_token_id: int = 200038
+    """The audio placeholder id (HF ``audio_token_id``). Audio is not ported:
+    ``embed_with_images`` raises NotImplementedError on an input with this id."""
+    muse_spark_vision_linear_backend: str = "local"
+    """The vision tower's linears and norms: ``local`` (Megatron's column / row parallel
+    linears, torch LayerNorm) or ``te`` (Transformer Engine's); the same parameter names."""
+
     window_size_is_hf_sliding_window: bool = True
     """``window_size[0]`` is HF ``sliding_window`` (keys incl. the query), as in the presets.
 
@@ -152,12 +202,52 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_compile_fuse_next_norm",
             "muse_spark_fused_qk_norm_rope",
             "muse_spark_triton_softcap",
+            "muse_spark_vision",
             "embedding_norm",
             "window_size_is_hf_sliding_window",
         ):
             # unset (None / blank) takes the field's own default, not False
             default = self.__dataclass_fields__[name].default
             setattr(self, name, bool_flag(getattr(self, name), name, default))
+        # the vision tower's linear backend: checked here (every rank), not only when the
+        # first stage builds the tower; an unset / blank value is the default
+        backend = self.muse_spark_vision_linear_backend
+        backend = "local" if backend is None or not str(backend).strip() else str(backend).strip().lower()
+        if backend not in VISION_LINEAR_BACKENDS:
+            raise ValueError(
+                f"muse_spark_vision_linear_backend must be one of {VISION_LINEAR_BACKENDS}, "
+                f"got {self.muse_spark_vision_linear_backend!r}"
+            )
+        self.muse_spark_vision_linear_backend = backend
+        # the placeholder ids (a CLI / env override may give a string): ints >= 0, checked on
+        # every rank, so embed_with_images compares them with the input ids as numbers
+        ids = check_placeholder_ids({name: getattr(self, name) for name in PLACEHOLDER_ID_FIELDS})
+        for name, value in ids.items():
+            setattr(self, name, value)
+        # the vision sizes and depth cut: checked here too (every rank, before any stage
+        # builds), so a bad value stops every rank at once instead of PP stage 0 alone
+        # unset is None or a blank string; any other value (also {}) is checked
+        vf = self.muse_spark_vision_fields
+        if not self.muse_spark_vision:  # a bool by now (bool_flag above)
+            # the tower is off: its sizes are not read, so a leftover value does not stop a
+            # text-only run (said once, not checked). The depth cut is kept, parsed: an image
+            # hook that attaches the tower to this text model for inference cuts it the same
+            # way (add_vision_tower, attach_vision)
+            if vision_fields_set(vf):
+                warnings.warn(
+                    "Muse Spark: muse_spark_vision is false, so muse_spark_vision_fields is ignored"
+                )
+            self.muse_spark_vision_fields = None
+            self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
+        else:
+            self.muse_spark_vision_fields = check_vision_fields(vf) if vision_fields_set(vf) else None
+            self.muse_spark_vision_num_layers = parse_vision_num_layers(self.muse_spark_vision_num_layers)
+        if self.muse_spark_vision:
+            # the sizes the build uses (unset: RELEASED_VISION; in training the record patch
+            # sets muse_spark_vision_fields from the checkpoint record before this runs), cut:
+            # a cut above the tower's depth and a size TP cannot split are refused here, not
+            # when the first stage builds
+            check_vision_tp(resolve_vision_fields(self), self.tensor_model_parallel_size)
         # Yaml / CLI may give the per-layer patterns as Python-list strings, or the
         # full pattern for a depth-reduced proxy: parse (no eval) and cut to num_layers.
         for name in ("window_attn_skip_freq", "no_rope_freq"):
