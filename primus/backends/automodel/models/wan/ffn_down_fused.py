@@ -51,7 +51,7 @@ MARKER = _MARKER
 PROVIDED_MARKER = "_primus_ffn_down_fused_in_forward"
 # the forward a replacement stands in for, so the other replacement can check it against the pinned digest
 STOCK_FORWARD_ATTR = "_primus_stock_forward"
-KEPT_OPS = ("primus_turbo.ffn_down_gated_residual.default",)
+KEPT_OPS = ("primus_turbo::ffn_down_gated_residual.default",)
 
 # ``pinned_source.digest`` of the diffusers ``WanTransformerBlock.forward`` this re-implements
 BLOCK_FORWARD_DIGEST = "a093a1899b5854b6133a0295e5d388721d69a4dafafc928c3e6ac8e58f28584e"
