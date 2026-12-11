@@ -143,14 +143,27 @@ def resolve_adapter(model: Any, mode: str, normalize_latents: bool = False):
                 "normalize_latents needs a conditioning_adapter(normalize_latents=...) on the model"
             )
         kwargs["normalize_latents"] = True
+    adapter = None
     if factory is not None:
         try:
-            return factory(**kwargs)
+            adapter = factory(**kwargs)
         except NotImplementedError:
             pass
-    if mode == "model":
+    if adapter is None and mode == "model":
         raise ValueError("data adapter 'model' needs a model with conditioning_adapter()")
-    return None
+    from primus.backends.diffusion.diffusers.attention import varlen
+
+    if (
+        varlen.enabled()
+    ):  # packed variable-length batches: add the host-built text packing to the conditioning
+        if adapter is None:
+            raise ValueError(
+                "primus_diffusion_varlen.enable needs the model's conditioning adapter (data adapter != none)"
+            )
+        from primus.backends.diffusion.diffusers.data.packing import VarlenAdapter
+
+        adapter = VarlenAdapter(adapter)
+    return adapter
 
 
 def finish_batch(raw: dict, adapter) -> dict:
@@ -218,6 +231,9 @@ class LatentsSource(BatchSource):
             "text_mask": mask,
             "prompts": [str(s.get("prompt", "")) for s in samples],
             "video_paths": [str(s.get("video_path", "")) for s in samples],
+            "sample_paths": [
+                self.index.path(i) for i in indices
+            ],  # read by the varlen adapter's error messages
             "bucket": self.index.shape(indices[0]),
         }
         return finish_batch(raw, self.adapter)

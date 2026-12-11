@@ -108,6 +108,7 @@ class PrimusWan22A14BTransformer(PrimusWanTransformer):
         fp8=True,
         mx=True,
         lora=True,
+        varlen=True,
         reference_objective_profiles=False,
     )
     stage: Optional[str] = None

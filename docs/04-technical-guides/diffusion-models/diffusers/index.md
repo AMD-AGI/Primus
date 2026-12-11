@@ -10,6 +10,7 @@ native diffusion backend is untouched and remains the default; the package is
 |---|---|
 | [support_matrix.md](support_matrix.md) | which model declares which capability (generated from the registry) |
 | [dependencies.md](dependencies.md) | pinned versions, how they are installed, who owns what |
+| [varlen.md](varlen.md) | packed variable-length text batches: what changes, limits, refusals |
 | `primus/backends/diffusion/diffusers/README.md` | every option section, defaults and limits |
 | `examples/diffusion/configs/` | runnable configs per hardware (`MI355X/` recipes, `smoke/generate/` a generation example) |
 

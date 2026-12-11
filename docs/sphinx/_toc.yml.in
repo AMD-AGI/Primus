@@ -148,6 +148,8 @@ subtrees:
                 title: Diffusers path support matrix
               - file: 04-technical-guides/diffusion-models/diffusers/dependencies.md
                 title: Diffusers path dependencies
+              - file: 04-technical-guides/diffusion-models/diffusers/varlen.md
+                title: Diffusers path packed variable-length batches
       - file: 04-technical-guides/recommendation/README.md
         title: Recommendation models
         subtrees:

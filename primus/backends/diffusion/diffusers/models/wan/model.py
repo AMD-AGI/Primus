@@ -50,6 +50,7 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         fp8=True,
         mx=True,
         lora=True,
+        varlen=True,
         reference_objective_profiles=True,
     )
     #: the model input is ``sigma * timestep_scale``; the trainer sets it from the objective profile. Saved in the
