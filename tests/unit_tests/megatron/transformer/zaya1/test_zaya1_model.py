@@ -12,7 +12,6 @@ training entry point: ``get_model_provider("zaya1")`` -> ``zaya1_builder`` ->
 """
 
 import os
-import socket
 from types import SimpleNamespace
 
 import pytest
@@ -127,7 +126,7 @@ def _fp8_config(fp8_recipe: str) -> Zaya1TransformerConfig:
 
 
 @pytest.fixture(scope="module")
-def parallel_state():
+def parallel_state(tmp_path_factory):
     """TP=1 process group so ``Zaya1Model`` can build its embedding and logits."""
     _ensure_logger()
     if not torch.cuda.is_available():
@@ -139,14 +138,9 @@ def parallel_state():
 
     torch.cuda.set_device(0)
     if not dist.is_initialized():
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ["MASTER_PORT"] = str(port)
         dist.init_process_group(
             backend="nccl",
-            init_method=f"tcp://127.0.0.1:{port}",
+            store=dist.FileStore(str(tmp_path_factory.mktemp("pg") / "store"), 1),
             world_size=1,
             rank=0,
         )

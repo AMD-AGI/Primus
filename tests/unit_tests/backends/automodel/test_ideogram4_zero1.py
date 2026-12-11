@@ -34,7 +34,6 @@ installed.
 
 import json
 import os
-import socket
 
 import pytest
 
@@ -506,19 +505,18 @@ class TestGating:
 # --------------------------------------------------------------------------- #
 # Real torch: ZeroRedundancyOptimizer over AdamW on two CPU ranks             #
 # --------------------------------------------------------------------------- #
-def _real_zero_worker(rank, port, out_dir):
+def _real_zero_worker(rank, out_dir):
     """One rank: wrap a real AdamW, step it, and record what came out."""
     from datetime import timedelta
 
     import torch
     import torch.distributed as dist
 
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
     # Both ranks are local; without this gloo picks the interface the hostname
     # resolves to, which a sandboxed runner may not have.
     os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
-    dist.init_process_group("gloo", rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    store = dist.FileStore(os.path.join(out_dir, "store"), 2)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=60))
     try:
         from torch.distributed.optim import ZeroRedundancyOptimizer
 
@@ -573,12 +571,6 @@ def _real_zero_worker(rank, port, out_dir):
         dist.destroy_process_group()
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 class TestRealTorch:
     """The stubs above pin the wiring; these pin it against the real classes."""
 
@@ -609,7 +601,7 @@ class TestRealTorch:
         if not dist.is_available() or not dist.is_gloo_available():
             pytest.skip("needs torch.distributed with gloo")
 
-        mp.spawn(_real_zero_worker, args=(_free_port(), str(tmp_path)), nprocs=2, join=True)
+        mp.spawn(_real_zero_worker, args=(str(tmp_path),), nprocs=2, join=True)
 
         for rank in range(2):
             result = json.loads((tmp_path / f"rank{rank}.json").read_text())

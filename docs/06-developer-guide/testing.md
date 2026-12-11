@@ -153,10 +153,11 @@ From `.github/workflows/ci.yaml`:
 - **`run-unittest-torch`:** Self-hosted GPU runner. Installs `requirements.txt`, runs `bash ./tests/runner/run_all_tests.sh`, then `pytest tests/unit_tests/` under coverage (`--cov=primus --cov-report=term-missing`), the single-process test modules on one GPU per pytest-xdist worker (`-n 8`) and then the multi-process ones (`--dist-only`) with specific tests `--deselect`ed (currently some `megatron/cco` TP-overlap and `megatron/transformer/moe` dispatcher cases—see the workflow file). Trainer steps set `MASTER_PORT`, `DATA_PATH`, `HSA_NO_SCRATCH_RECLAIM=1`, and `HF_TOKEN` for Megatron and TorchTitan trainer tests. A follow-up **coverage** step combines unit and E2E coverage.
 - **`run-unittest-torch-gfx950`:** CPU-only runner. Submits an 8-GPU MI355X (gfx950) workload to Primus-SaFE with the image `build-docker` built, then runs the same tests, tiers and coverage steps as `run-unittest-torch` on it over the SaFE SSH gateway. Skipped for fork PRs and for PRs that change only docs, other workflows or MI300X/MI325X-only configs and envs (`gfx950-scope`).
 - **`run-unittest-jax`:** JAX runner. Installs `requirements-jax.txt`, runs the same shell test script, then `python ./tests/run_unit_tests.py --jax` with CI environment variables (for example `JAX_SKIP_UT=1` and `DATA_PATH` as defined in the workflow).
+- **`run-unittest-jax-gfx950`:** CPU-only runner. When the PR touches MaxText or shared code (the same scope `run-unittest-jax` uses for its MaxText tests), submits an 8-GPU MI355X (gfx950) workload to Primus-SaFE from the same JAX image and runs `python ./tests/run_unit_tests.py --jax` on it, with the MI355X recipes and `fp8` instead of `nanoo_fp8`. Skipped for fork PRs and on the same `gfx950-scope` as `run-unittest-torch-gfx950`.
 
 The torch job picks its tier from `PRIMUS_CI_FULL` and prints the resolved tier in the job summary. See [Test tiers](#test-tiers-slim-on-prs-full-on-weekends).
 
-The **`build-docker`** job builds images after lint passes. **`run-unittest-torch`** and **`run-unittest-torch-gfx950`** depend on **`build-docker`** and run inside the image it built; **`run-unittest-jax`** depends only on **`code-lint`**.
+The **`build-docker`** job builds images after lint passes. **`run-unittest-torch`** and **`run-unittest-torch-gfx950`** depend on **`build-docker`** and run inside the image it built; **`run-unittest-jax`** depends only on **`code-lint`**, and **`run-unittest-jax-gfx950`** on **`code-lint`** and `gfx950-scope`.
 
 ## 6. Pre-commit hooks
 

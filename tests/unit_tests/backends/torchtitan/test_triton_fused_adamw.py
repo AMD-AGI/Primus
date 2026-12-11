@@ -278,7 +278,7 @@ def test_dcp_state_dict_round_trip():
 
 
 @pytest.fixture
-def single_rank_mesh():
+def single_rank_mesh(tmp_path):
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
     import torch.distributed as dist
@@ -286,10 +286,10 @@ def single_rank_mesh():
 
     created = not dist.is_initialized()
     if created:
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", "29517")
         try:
-            dist.init_process_group("nccl", rank=0, world_size=1)
+            dist.init_process_group(
+                "nccl", store=dist.FileStore(str(tmp_path / "store"), 1), rank=0, world_size=1
+            )
         except Exception as exc:  # noqa: BLE001
             pytest.skip(f"cannot initialize a single-rank process group: {exc}")
     yield init_device_mesh("cuda", (1,))
