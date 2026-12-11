@@ -561,6 +561,8 @@ class TestAccuracyTarget:
 
         megatron_args.train_iters = 300
         patch_mlperf_logging(_make_ctx(mlperf_mode=True, mlperf_target_accuracy=0.9))
+        # pipeline parallel: rank 0 sees no loss; the throughput still counts the consumed samples
+        mt.training_log({}, {}, 1e-5, 100)
         for _ in range(2):  # the last eval step, then Megatron's evaluation after the loop
             mt.evaluate_and_print_results("p", None, None, [MagicMock()], 300, None, MagicMock())
         acc = [c for c in mllogger.event.call_args_list if c.kwargs.get("key") == "eval_accuracy"]
@@ -568,6 +570,12 @@ class TestAccuracyTarget:
             c.kwargs.get("value") for c in mllogger.end.call_args_list if c.kwargs.get("key") == "run_stop"
         ]
         assert len(acc) == 1 and stops == ["aborted"] and megatron_args.train_iters == 300
+        thr = [
+            c.kwargs.get("value")
+            for c in mllogger.event.call_args_list
+            if c.kwargs.get("key") == "throughput"
+        ]
+        assert thr and thr[0] > 0
 
 
 # ============================================================================

@@ -213,6 +213,9 @@ class FluxMLPerfLogger:
         )
 
     def log_init_stop_run_start(self):
+        # the throughput clock starts with the run, on every rank (with pipeline parallelism rank 0,
+        # which logs, never sees a loss: on_train_batch_end alone would never start it)
+        self.timer.mark_training_start()
         if int(os.environ.get("RANK", "0")) == 0:
             self._end(key=self._constants.INIT_STOP)
             self._start(key=self._constants.RUN_START)
@@ -403,6 +406,7 @@ def patch_mlperf_logging(ctx: PatchContext):
             learning_rate = args_tl[2] if len(args_tl) > 2 else kwargs_tl.get("learning_rate", 0.0)
             # Upstream Megatron: training_log(loss_dict, total_loss_dict, learning_rate, iteration, ...)
             iteration = args_tl[3] if len(args_tl) > 3 else kwargs_tl.get("iteration", 0)
+            mlperf_logger.timer.update_samples(iteration)  # every rank, with or without a loss here
 
             if loss_dict:
                 loss_val = next(iter(loss_dict.values()))

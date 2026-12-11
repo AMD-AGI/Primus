@@ -32,6 +32,11 @@ for f in "${MUSE_SPARK_HF_PATH}/config.json" "${TEXTVQA_DIR}/train.jsonl" "${TEX
     fi
 done
 
+# one run per MLLOG file (run_with_docker.sh copies it after each trial)
+if [[ -n "${MLLOG_OUTPUT_FILE:-}" && -f "${MLLOG_OUTPUT_FILE}" && "${NODE_RANK:-0}" == 0 ]]; then
+    rm -f "${MLLOG_OUTPUT_FILE}"
+fi
+
 start=$(date +%s)
 start_fmt=$(date +%Y-%m-%d\ %r)
 echo "STARTING TIMING RUN AT $start_fmt"
