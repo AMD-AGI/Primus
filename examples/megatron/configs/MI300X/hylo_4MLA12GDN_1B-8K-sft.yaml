@@ -32,7 +32,6 @@ modules:
       finetune: true
       no_load_optim: true
       no_load_rng: true
-      auto_continue_train: false
       ckpt_format: torch
       save_interval: 1000
       disable_last_saving: ${HYLO_DISABLE_LAST_SAVING:false}
