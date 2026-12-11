@@ -29,6 +29,7 @@ EXPECTED = {
     # the measurement recipes: conservative base; the `performance` variant is the same file with policy: performance
     "wan2.1_t2v_14b_diffusers-synthetic-12480tok-pretrain.yaml": "conservative",
     "wan2.1_t2v_14b_diffusers-synthetic-37440tok-pretrain.yaml": "conservative",
+    "wan2.1_t2v_14b_diffusers-synthetic-75600tok-cp16-pretrain.yaml": "conservative",
     "flux.1_schnell_t2i_diffusers-pretrain-bench.yaml": "conservative",
     "wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml": "conservative",
 }
@@ -63,6 +64,7 @@ def test_the_measurement_bases_default_the_output_dir_and_leave_compile_unset():
     for name in (
         "wan2.1_t2v_14b_diffusers-synthetic-12480tok-pretrain.yaml",
         "wan2.1_t2v_14b_diffusers-synthetic-37440tok-pretrain.yaml",
+        "wan2.1_t2v_14b_diffusers-synthetic-75600tok-cp16-pretrain.yaml",
         "wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml",
         "flux.1_schnell_t2i_diffusers-pretrain-bench.yaml",
     ):

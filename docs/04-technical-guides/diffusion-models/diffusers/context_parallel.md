@@ -45,7 +45,8 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 | `primus_diffusion_compile.enable` with `sp_size > 1` | `ValueError` at setup (`torch.compile` with CP is not supported) |
 | Ulysses degree does not divide the number of attention heads | `ContextParallelUnsupported` when CP is enabled |
 | Flux and Qwen-Image: an image or text sequence length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis, before the forward. Image tokens are never padded; choose a resolution whose token count divides. (Qwen-Image text is padded under Ulysses, see below.) |
-| Wan: a video token count that does not divide by `sp_size` | Not checked by Primus: diffusers' split hook fails with its own unlabelled assertion. Choose sizes that divide. The text context is not split, so its length is unconstrained. |
+| Wan: a video token count that does not divide by `sp_size` | `ContextParallelUnsupported` naming `video_tokens` and the degree, at the first forward (after model build and weight load; the token count is known at setup only for `synthetic_latents`, so `predict` is the check of record). Video tokens are never padded. At 81 frames, 1280x720 (75,600 tokens) divides by 8 and 16 but not by 32; 832x480 (32,760 tokens) divides by 8 but not by 16. The text context is not split, so its length is unconstrained. |
+| Wan 14B and A14B (40 attention heads): a Ulysses degree (`sp_size / ring_degree`) that does not divide 40 | `ContextParallelUnsupported` when CP is enabled. 2, 4, 5, 8, 10, 20 and 40 fit; Wan 1.3B has 12 heads. |
 | Qwen-Image: a prompt mask, or an uneven text length that would need one, with `ring_degree > 1` | `ContextParallelUnsupported` (the ring loop has no mask path); use Ulysses only |
 | The model does not declare CP support | `ContextParallelUnsupported` |
 | CP degrees in the model hook differ from the parallel layout, or the launched world differs from the CP group without the parallel mesh | `ValueError` |
@@ -76,6 +77,6 @@ The `cp` column of [the support matrix](support_matrix.md) lists which models de
 
 CPU tests (gloo, fp32, tiny models) compare the forward output and the summed parameter gradients of CP runs against a single
 process for Flux and Qwen-Image (Ulysses 2 and 4, ring 2, Ulysses 2 x ring 2, padded and unmasked uneven prompts),
-tiny-Wan per-parameter gradients, data parallel x CP on the main mesh, FSDP2 x CP, and equal noise inside a CP group in the trainer. The
-rank membership of the mesh axes is checked on a fake process group. GPU runs with the Primus-Turbo ring kernel and HSDP x CP are
+tiny-Wan per-parameter gradients (Ulysses 2, ring 2, Ulysses 2 x ring 2; plain and FSDP2), weight export under CP (the CP export cases force sum reduction, because gloo has no PREMUL_SUM, so they check the exported tensors, not the CP gradient scale; the FSDP2 gradient tests above check the scale, and carry controls that must fail on a wrong divide factor and a wrong ring log-sum-exp), data parallel x CP on the main mesh, FSDP2 x CP, and equal noise inside a CP group in the trainer. The
+rank membership of the mesh axes is checked on a fake process group. On CPU, attention is the native math (the ring cases through test-only log-sum-exp stand-ins, since the Primus-Turbo kernels do not run there). GPU runs with the Primus-Turbo ring kernel and HSDP x CP are
 not covered by these tests.
