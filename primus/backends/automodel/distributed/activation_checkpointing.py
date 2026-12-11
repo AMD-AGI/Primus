@@ -349,21 +349,38 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
     return context_fn
 
 
-def _keep_kept_outputs_intact(log_prefix: str) -> None:
-    """Turn off Inductor's in-place and buffer reuse, so no kept output's buffer is overwritten.
+# Inductor options under which a compiled block cannot overwrite a tensor the keep policy holds.
+KEEP_SAFE_INDUCTOR_OPTIONS = {"inplace_buffers": False, "allow_buffer_reuse": False}
 
-    Process-wide: AutoModel's per-layer compile runs after the wrapping, and compiles every block with the
-    same config. Turning both off did not change the step time or peak memory measurably on Wan blocks.
+
+def compile_keeping_outputs_intact(module: Any) -> None:
+    """Make ``module.compile()`` pass ``KEEP_SAFE_INDUCTOR_OPTIONS`` to Inductor, for this module only.
+
+    The keep policy holds the tensor a kept op returned inside the compiled block. When the block's backward
+    does not need that tensor, it is an intermediate of the compiled forward: Inductor may write a fused
+    kernel's result into it (``inplace_buffers``) or give its buffer to a later allocation
+    (``allow_buffer_reuse``) while the policy still holds an alias, and the recompute then gets the overwritten
+    values back. SAC's mutation check cannot see either, since Inductor's writes do not bump the tensor's
+    version counter. A kept output the block's backward saves is never reused, so it is safe either way.
+
+    AutoModel's per-layer compile calls ``compile()`` on the module inside each plain checkpoint wrapper, after
+    the wrapping. Compile is lazy, so a config patch around that call would not reach Inductor; an instance
+    ``compile`` that adds the options does, and leaves the process-wide Inductor config alone. A backend other
+    than Inductor gets no options, and ``mode`` (which torch.compile does not take with ``options``) raises.
     """
-    import torch._inductor.config as inductor_config
+    compile_module = type(module).compile
 
-    if inductor_config.inplace_buffers or inductor_config.allow_buffer_reuse:
-        inductor_config.inplace_buffers = False
-        inductor_config.allow_buffer_reuse = False
-        logger.info(
-            "%s Inductor in-place and buffer reuse turned off: compiled blocks keep the kept outputs intact",
-            log_prefix,
-        )
+    def compile(*args: Any, **kwargs: Any) -> None:
+        if kwargs.get("backend", "inductor") == "inductor":
+            if kwargs.get("mode") is not None:
+                raise ValueError(
+                    "a block under the keep policy compiles with Inductor options, which torch.compile does not "
+                    f"take together with mode={kwargs['mode']!r}"
+                )
+            kwargs["options"] = {**(kwargs.get("options") or {}), **KEEP_SAFE_INDUCTOR_OPTIONS}
+        compile_module(module, *args, **kwargs)
+
+    module.compile = compile
 
 
 def apply_keeping_self_attention(
@@ -383,11 +400,11 @@ def apply_keeping_self_attention(
     Marking the wrappers for compile-outside instead (AutoModel's selective-AC marker) runs the Wan blocks
     uncompiled: the checkpointed region does not trace as one graph.
 
-    The policy keeps an output by holding the tensor the compiled block's op returned. Inductor sees that
-    tensor die inside the block and may write a later kernel's result into its buffer (an in-place fused
-    kernel, or a new tensor placed in the freed buffer), so the recompute would get the overwritten values
-    back: for a kept projection followed by its bias add, the bias twice. Inductor's in-place and buffer reuse
-    are therefore turned off for the process (``_keep_kept_outputs_intact``) before the blocks are compiled.
+    The policy keeps an output by holding the tensor the compiled block's op returned. A kept output the
+    block's backward does not need is an intermediate of the compiled forward, which Inductor's in-place and
+    buffer reuse may overwrite while the policy still holds it: for a kept projection whose bias is added
+    outside the op, the recompute then adds the bias twice. Each wrapped block therefore compiles with both
+    reuses off (``compile_keeping_outputs_intact``); other compiled code keeps Inductor's settings.
     """
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         CheckpointImpl,
@@ -404,10 +421,10 @@ def apply_keeping_self_attention(
         )
         return MODE_NO_BLOCKS, 0
     context_fn = make_keep_self_attention_context_fn(helpers, extra_ops)
-    _keep_kept_outputs_intact(log_prefix)
     count = 0
     for block_list in block_lists:
         for index, block in enumerate(block_list):
+            compile_keeping_outputs_intact(block)
             block_list[index] = checkpoint_wrapper(
                 block,
                 checkpoint_impl=CheckpointImpl.NO_REENTRANT,
@@ -416,7 +433,8 @@ def apply_keeping_self_attention(
             )
             count += 1
     logger.info(
-        "%s wrapped %d blocks with FULL activation checkpointing that keeps the self-attention outputs%s",
+        "%s wrapped %d blocks with FULL activation checkpointing that keeps the self-attention outputs%s; "
+        "these blocks compile with Inductor's in-place and buffer reuse off, the process-wide config unchanged",
         log_prefix,
         count,
         f" and those of {', '.join(extra_ops)}" if extra_ops else "",
