@@ -211,6 +211,8 @@ files under `models/<name>/`, a preset, an example config and tests.
    ```
 
 2. Import it from `models/<name>/__init__.py` (`from . import model  # noqa: F401`). `models.load_all()` discovers every subpackage, so no shared file is edited.
+   A model in another package is registered through the `primus.diffusion.models` entry-point group instead (see
+   `docs/04-technical-guides/diffusion-models/diffusers/model_api.md`); it must set `capabilities` in its own class body.
 3. Attention needs nothing from the model: the stock diffusers attention modules go through diffusers' dispatch, and
    `primus_diffusion_attention.backend` makes the build hook rebind it to Primus-Turbo and call
    `set_attention_backend`. A model with its own attention module calls `attention.base.get_processor(name)` by name
