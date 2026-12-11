@@ -10,7 +10,7 @@
     python docs/04-technical-guides/diffusion-models/diffusers/gen_support_matrix.py --check    # exit 1 when the committed block is stale
 
 The block sits between the BEGIN / END markers in ``support_matrix.md``; text outside it is hand-written. One row per
-registered model name, one column per ``Capabilities`` field (a field added to the dataclass appears as a new column).
+in-tree model name (plugins are never listed), one column per ``Capabilities`` field (a field added to the dataclass appears as a new column).
 A cell is ``yes`` when the model declares it and ``-`` when it does not: a declaration is a promise that the config
 validator accepts the request, not a performance or convergence claim (see the evidence section of the page).
 Run it from the repository root, with the diffusers pins importable.
@@ -37,7 +37,7 @@ def render() -> str:
     )
 
     components.load_all(strict=True)
-    models.load_all(strict=True)
+    models.load_all(strict=True, plugins=False)  # in-tree models only: the matrix must not depend on installs
     fields = [f.name for f in dataclasses.fields(Capabilities)]
     lines = [
         BEGIN,
@@ -48,8 +48,11 @@ def render() -> str:
         "| `model.name` | Primus class | diffusers class | " + " | ".join(f"`{n}`" for n in fields) + " |",
         "|---|---|---|" + "---|" * len(fields),
     ]
+    in_tree = models.__name__ + "."
     for name in registry.registered_names():
         reg = registry.get_by_name(name)
+        if not reg.primus_cls.__module__.startswith(in_tree):
+            continue  # a plugin model registered in this process
         caps = reg.primus_cls.capabilities
         cells = " | ".join("yes" if getattr(caps, n) else "-" for n in fields)
         lines.append(f"| `{name}` | `{reg.primus_cls.__name__}` | `{reg.diffusers_cls.__name__}` | {cells} |")
