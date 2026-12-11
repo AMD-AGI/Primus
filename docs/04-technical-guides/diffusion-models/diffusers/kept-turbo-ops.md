@@ -1,0 +1,91 @@
+# Kept Primus-Turbo ops in selective activation checkpointing (diffusers backend)
+
+Two custom ops let selective AC keep an output by op identity instead of recomputing it in the backward.
+Primus only wires them; the FFN-down kernel lives in Primus-Turbo, the FFN-up op is the AutoModel backend's.
+
+| Option | Op | What is kept | Needs |
+|---|---|---|---|
+| `primus_diffusion_parallel.keep_ffn_up_outputs` | `primus_automodel::kept_linear` (shared with the AutoModel backend; no Turbo version needed) | the FFN up-projection output of each block | AC on; works under `primus_diffusion_compile` (a custom op stays one dispatcher call) |
+| `primus_diffusion_wan.ffn_down_fused` (Wan only) | `primus_turbo::ffn_down_gated_residual` | the block output (= the next block's checkpoint input: zero extra memory) | AC on; **Primus-Turbo >= v0.8.0** (the public fused FFN-down op, AMD-AGI/Primus-Turbo#745) |
+
+Dependencies: `ffn_down_fused` needs Primus-Turbo >= v0.8.0, whose public `primus_turbo.pytorch.ops.ffn_down_gated_residual` it calls (AMD-AGI/Primus-Turbo#745); it raises at setup on an older Turbo (the v26.8 and v26.10 images ship Turbo 0.5.1 and 0.6.1, which lack it). Primus calls no aiter API: the only Turbo names it uses are that public op and the registered op names it matches in the checkpoint policy.
+The op's `wgrad_dtype` argument stays at its fp32 default (not an option). `keep_ffn_up_outputs` needs no Turbo: it
+imports `primus.backends.automodel.models.wan.kept_linear`, which registers `primus_automodel::kept_linear` (measured on
+CPU: the import pulls no NeMo / AutoModel; it only registers the automodel adapter). This import crosses backends; moving `kept_linear.py` to a shared module is a possible follow-up. There is no compile refusal and no compile pin for
+`keep_ffn_up_outputs`.
+
+Scope with `activation_checkpointing_skip_last_blocks`: only the checkpointed blocks are routed through `kept_linear` /
+switched to the fused block. A skipped block has nothing to keep and keeps the stock forward. DTensor-weight linears
+(tensor parallelism) are not routed (AutoModel's own `route()` has no such exclusion). `ffn_down_fused` has no
+fallback: it raises when the op is missing.
+
+## Precision
+
+* The trainer loads fp32 master parameters and runs the step under bf16 autocast. The fused block casts the FFN-down
+  weight and bias to bf16 inside its forward (what autocast does for the stock `F.linear`); the gradient returns to the
+  fp32 master. With bf16 parameters (`bf16_all_gather`, or a bf16 model) the cast is a no-op. fp32 parameters without
+  bf16 autocast are refused at the first forward. The modulation gate stays fp32.
+* The backward of the fused op differs from the stock block by design (fp32 weight-gradient products, Triton residual):
+  the loss is not bit-identical after step 1.
+
+## Refusals (build time unless noted)
+
+`ffn_down_fused` refuses: no activation checkpointing; the Turbo op missing; a non-plain (quantized / LoRA-wrapped)
+FFN-down linear; a DTensor weight (tensor parallelism); context parallelism (`parallelism.sp_size > 1`: the fused forward would replace the context-parallel input split on the first block, so setup and the build refuse it); a frozen FFN-down weight (LoRA: the op's backward computes
+the weight gradient regardless, so it would be slower than stock until Turbo honours `needs_input_grad`); an FFN with
+dropout or other than three stages; a per-token timestep (Wan 2.2 TI2V, refused at the first forward).
+
+## Turbo import
+
+* Only a missing `primus_turbo` package counts as "absent". Any other import failure (ABI, symbol, Triton, `_C`) raises
+  `RuntimeError` on a GPU host. On a host without a GPU, Turbo's import fails with "No CUDA GPUs are available" and is
+  treated as absent (recorded; the message of the refusals includes it).
+* The import happens during option validation (`ffn_down_fused_option`) and at the first checkpointed region, before `torch.cuda.set_device`. To keep it
+  from opening a context on GPU 0 in every rank, the loader first selects the launcher's `LOCAL_RANK` device (the
+  trainer does the same later). The pin is a precaution (it reads the launcher's `LOCAL_RANK`, as the trainer does): an earlier measurement without the pin showed no GPU-0 context either.
+
+## Logging
+
+The first training forward (no-grad forwards are ignored) logs how many outputs each kind kept. For `keep_ffn_up_outputs`
+(routed) and `ffn_down_fused` the expected count is the number of checkpointed blocks; any other count logs a WARNING.
+
+## Where the option is applied
+
+The option is declared in `models/wan/ffn_down_fused.py`. `distributed/fsdp.py` calls the option and
+`selective_ac.prepare` because the fused block needs the selective-AC context.
+
+## Performance
+
+Both options are opt-in and neither carries a performance claim. On an 8-GPU FSDP2 Wan 2.2 A14B run with compile,
+`ffn_down_fused` kept 12 of 12 outputs, left the torch peak memory unchanged (as designed: the kept output is the next
+block's checkpoint input) and its step time was within the run-to-run spread of the unfused run, so it is not a
+measured speed-up. `keep_ffn_up_outputs` costs one bf16 output per checkpointed block; the memory is usually better
+spent on `activation_checkpointing_skip_last_blocks`, so it is not recommended for a production config. No matched-skip
+comparison exists.
+
+## What ran, what did not
+
+* Ran on GPU: `ffn_down_fused` on 8-GPU FSDP2 with compile (12 outputs kept) and Primus-Turbo v0.8.0's own GPU tests
+  of the op. The FFN-up keep ran on GPU only through an earlier routing (a Turbo-local op, not part of v0.8.0).
+* CPU tests: the `ffn_down_fused` tests run against an in-repo `torch.library` fake of
+  `primus_turbo::ffn_down_gated_residual` when the installed Turbo does not register it (the real op is used when it
+  does), so they run without Turbo installed. The fake enforces the public v0.8.0 entry checks (bf16 `a` / `weight` /
+  `resid`, shapes, gate size, `wgrad_dtype` in {fp32, bf16}). The `kept_linear` tests run against the real op on CPU
+  (eager and compiled, kept-not-recomputed counts, deepcopy, fp32 masters under autocast, mutants).
+* Not run: `kept_linear` on GPU on this backend, a long convergence run with the fused block, a real tensor-parallel
+  run, the v26.10 image.
+
+## Interaction with other parallel modes
+
+`ffn_down_fused` and `keep_ffn_up_outputs` are not validated with tensor or pipeline parallelism. When those modes land
+in this backend, each should refuse `ffn_down_fused` (the fused op takes plain bf16 weights; a pipeline-stage forward
+walks `model.blocks`, which may hold placeholders) and say that the kept linear is not validated on DTensor weights.
+
+## Changes to existing behaviour
+
+* `keep_ffn_up_outputs` no longer pins `primus_diffusion_compile` off and no longer refuses an explicit
+  `compile.enable: true`: compile is on by default under the performance policy, and the FFN up-projections go through
+  the `kept_linear` custom op instead of the eager marks. `kept_linear` under compile has not run on a GPU on this
+  backend.
+* `keep_self_attention_outputs` now resolves the Turbo attention op at the first checkpointed region (it never raises
+  there). An earlier same-image GPU run showed no time effect (n=1).
