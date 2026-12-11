@@ -21,22 +21,48 @@ WHY:
   policy keeps its output. The op runs ``F.linear`` and its backward is the
   linear's.
 
-Plain ``nn.Linear`` modules only; FP8 / MXFP4 linear swaps are left as they are. In an autocast region the routed
-linear casts its inputs to the region's dtype first, as ``nn.Linear`` does, so the op saves tensors of the dtype its
-backward computes in.
+FP8:
+  A traceable FP8 linear (``primus_turbo.fp8_linear_impl: traceable``) is routed through
+  ``primus_automodel::kept_fp8_linear`` instead: the same tensorwise quantize and FP8 GEMM, as one op
+  whose output the policy keeps. Its backward quantizes the input and the weight again (the recompute
+  no longer does) and runs the linear's two FP8 gradient GEMMs, so the recompute loses the forward GEMM
+  and the gradients are computed from the same FP8 operands. The bias add stays outside the op, where
+  Inductor fuses it into the next kernel.
+
+  With delayed scaling (``primus_turbo.fp8_linear_delayed_scaling``) the linear goes through
+  ``primus_automodel::kept_fp8_linear_delayed``, which takes the stored scales: a refresh forward
+  quantizes dynamically and returns the inverse scales for the module to store, any other forward casts
+  with the stored scales, and the backward does the same for the operands it quantizes again (and stores
+  the gradient scale on a refresh; the gradient follows ``fp8_linear_delayed_gradient_scale``), so it
+  computes what the unrouted linear does. Eval-mode forwards use the dynamic op, as the unrouted linear
+  does. The checkpoint recompute gets the kept outputs back, inverse scales included, so it stores the same
+  scales again rather than new ones. The op's forward casts are opaque to the compiler, so
+  ``fp8_linear_inductor_cast`` and the deduplication of shared input scales apply only to the casts in its
+  backward; the forward casts run Primus-Turbo's scaled cast, which gives the same bytes.
+
+  The FP8 ops take no autocast rule, like the unrouted FP8 linear: they quantize both operands and return
+  the input's dtype.
+
+Other linears (``Float8Linear``, MXFP4) are left as they are. In an autocast region a routed plain linear casts its
+inputs to the region's dtype first, as ``nn.Linear`` does, so the op saves tensors of the dtype its backward computes
+in.
 """
 from __future__ import annotations
 
 import logging
 import types
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
-KEPT_LINEAR_OPS = ("primus_automodel.kept_linear.default",)
+KEPT_LINEAR_OPS = (
+    "primus_automodel.kept_linear.default",
+    "primus_automodel.kept_fp8_linear.default",
+    "primus_automodel.kept_fp8_linear_delayed.default",
+)
 
 
 def _linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> torch.Tensor:
@@ -88,12 +114,238 @@ def _kept_forward(self, x):
     return torch.ops.primus_automodel.kept_linear(*_autocast(x, self.weight, self.bias))
 
 
+def _quantize(t, fp8_dtype, scale=None, inductor_cast=False):
+    """Tensorwise FP8 cast of ``t`` as a 2D operand: dynamic without ``scale``, else with the stored scale."""
+    from primus.backends.automodel.quantization._fp8_linear_traceable import (
+        cast_scaled,
+        quantize,
+    )
+
+    t_2d = t.reshape(-1, t.shape[-1])
+    if scale is None:
+        return quantize(t_2d, fp8_dtype)
+    return cast_scaled(t_2d, fp8_dtype, scale, inductor_cast)
+
+
+def _fp8_gemm(x_fp8, x_scale_inv, w_fp8, w_scale_inv, out_dtype, granularity, backend):
+    from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import gemm_fp8_impl
+
+    return gemm_fp8_impl(
+        x_fp8,
+        x_scale_inv,
+        False,
+        w_fp8,
+        w_scale_inv,
+        True,
+        out_dtype,
+        False,
+        granularity=granularity,
+        default_backend=backend,
+    )
+
+
+def _fp8_gradients(ctx, x, weight, g_fp8, g_scale_inv, scale_x=None, scale_w=None, inductor_cast=False):
+    """The linear's input and weight gradients (dgrad NN or NT, wgrad TN), each only if autograd needs it.
+
+    The input and weight are quantized again here, dynamically or with ``scale_x`` / ``scale_w``: the kept
+    forward did not run in the recompute.
+    """
+    from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import gemm_fp8_impl
+
+    fwd_dtype, _, granularity, backend, dgrad_nt = ctx.fp8[:5]
+    need_x, need_weight = ctx.needs_input_grad[:2]
+    opts = dict(granularity=granularity, default_backend=backend)
+    grad_x = grad_w = None
+    if need_x:
+        w_fp8, w_scale_inv = _quantize(weight, fwd_dtype, scale_w, inductor_cast)
+        if dgrad_nt:
+            w_t = w_fp8.t().contiguous()
+            grad_x = gemm_fp8_impl(g_fp8, g_scale_inv, False, w_t, w_scale_inv, True, x.dtype, False, **opts)
+        else:
+            grad_x = gemm_fp8_impl(
+                g_fp8, g_scale_inv, False, w_fp8, w_scale_inv, False, x.dtype, False, **opts
+            )
+        grad_x = grad_x.reshape(x.shape)
+    if need_weight:
+        x_fp8, x_scale_inv = _quantize(x, fwd_dtype, scale_x, inductor_cast)
+        grad_w = gemm_fp8_impl(g_fp8, g_scale_inv, True, x_fp8, x_scale_inv, False, x.dtype, False, **opts)
+    return grad_x, grad_w
+
+
+@torch.library.custom_op("primus_automodel::kept_fp8_linear", mutates_args=())
+def kept_fp8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    fwd_dtype: torch.dtype,
+    bwd_dtype: torch.dtype,
+    granularity: int,
+    backend: int,
+    dgrad_nt: bool,
+) -> torch.Tensor:
+    """``x @ weight^T`` as ``TraceableFloat8Linear`` computes it with dynamic scales, without the bias."""
+    x_fp8, x_scale_inv = _quantize(x, fwd_dtype)
+    w_fp8, w_scale_inv = _quantize(weight, fwd_dtype)
+    out = _fp8_gemm(x_fp8, x_scale_inv, w_fp8, w_scale_inv, x.dtype, granularity, backend)
+    return out.reshape(*x.shape[:-1], out.shape[-1])
+
+
+@kept_fp8_linear.register_fake
+def _kept_fp8_linear_fake(x, weight, fwd_dtype, bwd_dtype, granularity, backend, dgrad_nt):
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+def _fp8_setup_context(ctx, inputs, output):
+    x, weight = inputs[:2]
+    ctx.save_for_backward(x, weight)
+    ctx.fp8 = inputs[2:]
+
+
+def _fp8_backward(ctx, grad):
+    """The linear's FP8 backward with dynamic scales."""
+    x, weight = ctx.saved_tensors
+    bwd_dtype = ctx.fp8[1]
+    g_fp8, g_scale_inv = _quantize(grad, bwd_dtype)
+    grad_x, grad_w = _fp8_gradients(ctx, x, weight, g_fp8, g_scale_inv)
+    return grad_x, grad_w, None, None, None, None, None
+
+
+kept_fp8_linear.register_autograd(_fp8_backward, setup_context=_fp8_setup_context)
+
+
+def _kept_fp8_forward(self, x):
+    out = torch.ops.primus_automodel.kept_fp8_linear(
+        x, self.weight, self._fwd_dtype, self._bwd_dtype, self._granularity, self._backend, self.dgrad_nt
+    )
+    if self.bias is not None:
+        out = out + self.bias
+    return out
+
+
+@torch.library.custom_op("primus_automodel::kept_fp8_linear_delayed", mutates_args=())
+def kept_fp8_linear_delayed(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale_x: torch.Tensor,
+    scale_w: torch.Tensor,
+    scale_g: torch.Tensor,
+    fwd_dtype: torch.dtype,
+    bwd_dtype: torch.dtype,
+    granularity: int,
+    backend: int,
+    dgrad_nt: bool,
+    refresh: bool,
+    flags: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``kept_fp8_linear`` with delayed scaling: (x @ weight^T, input inverse scale, weight inverse scale)."""
+    # Turbo's scaled cast, not the plain-op one: this body runs eagerly, where the plain ops would be
+    # several passes.
+    x_fp8, x_scale_inv = _quantize(x, fwd_dtype, None if refresh else scale_x)
+    w_fp8, w_scale_inv = _quantize(weight, fwd_dtype, None if refresh else scale_w)
+    out = _fp8_gemm(x_fp8, x_scale_inv, w_fp8, w_scale_inv, x.dtype, granularity, backend)
+    return out.reshape(*x.shape[:-1], out.shape[-1]), x_scale_inv, w_scale_inv
+
+
+@kept_fp8_linear_delayed.register_fake
+def _kept_fp8_linear_delayed_fake(
+    x, weight, scale_x, scale_w, scale_g, fwd_dtype, bwd_dtype, granularity, backend, dgrad_nt, refresh, flags
+):
+    scalar = torch.empty((), dtype=torch.float32, device=x.device)
+    return x.new_empty((*x.shape[:-1], weight.shape[0])), scalar, torch.empty_like(scalar)
+
+
+def _fp8_delayed_setup_context(ctx, inputs, output):
+    x, weight, scale_x, scale_w, scale_g = inputs[:5]
+    ctx.fp8 = inputs[5:]
+    refresh = ctx.fp8[5]
+    if refresh:
+        # A refresh backward quantizes dynamically; the module rewrites the input and weight scales
+        # right after this forward, so they must not be saved.
+        ctx.save_for_backward(x, weight, scale_g)
+    else:
+        ctx.save_for_backward(x, weight, scale_g, scale_x, scale_w)
+
+
+def _fp8_delayed_backward(ctx, grad, *_):
+    from primus.backends.automodel.quantization._fp8_linear_traceable import (
+        FLAG_DYNAMIC_GRADIENT,
+        FLAG_INDUCTOR_CAST,
+        stash_scale,
+    )
+
+    bwd_dtype, refresh, flags = ctx.fp8[1], ctx.fp8[5], ctx.fp8[6]
+    inductor_cast = bool(flags & FLAG_INDUCTOR_CAST)
+    if refresh:
+        x, weight, scale_g = ctx.saved_tensors
+        g_fp8, g_scale_inv = _quantize(grad, bwd_dtype)
+        stash_scale(scale_g, g_scale_inv)
+        grad_x, grad_w = _fp8_gradients(ctx, x, weight, g_fp8, g_scale_inv)
+    else:
+        x, weight, scale_g, scale_x, scale_w = ctx.saved_tensors
+        if flags & FLAG_DYNAMIC_GRADIENT:
+            g_fp8, g_scale_inv = _quantize(grad, bwd_dtype)
+        else:
+            g_fp8, g_scale_inv = _quantize(grad, bwd_dtype, scale_g, inductor_cast)
+        grad_x, grad_w = _fp8_gradients(ctx, x, weight, g_fp8, g_scale_inv, scale_x, scale_w, inductor_cast)
+    return (grad_x, grad_w) + (None,) * 10
+
+
+kept_fp8_linear_delayed.register_autograd(_fp8_delayed_backward, setup_context=_fp8_delayed_setup_context)
+
+
+def _kept_fp8_delayed_forward(self, x):
+    if not self.training:
+        out = torch.ops.primus_automodel.kept_fp8_linear(
+            x, self.weight, self._fwd_dtype, self._bwd_dtype, self._granularity, self._backend, self.dgrad_nt
+        )
+    else:
+        from primus.backends.automodel.quantization import _fp8_delayed_scaling
+        from primus.backends.automodel.quantization._fp8_linear_traceable import (
+            stash_scale,
+        )
+
+        refresh = _fp8_delayed_scaling.DELAYED_SCALE_STATE["refresh"]
+        out, x_scale_inv, w_scale_inv = torch.ops.primus_automodel.kept_fp8_linear_delayed(
+            x,
+            self.weight,
+            self._fp8_scale_x,
+            self._fp8_scale_w,
+            self._fp8_scale_g,
+            self._fwd_dtype,
+            self._bwd_dtype,
+            self._granularity,
+            self._backend,
+            self.dgrad_nt,
+            refresh,
+            self._flags,
+        )
+        if refresh:
+            # Detached: the op's outputs are differentiable, and a scale buffer that carried this
+            # forward's graph would drag it into every later backward.
+            if self._fp8_scale_x_owner:
+                stash_scale(self._fp8_scale_x, x_scale_inv.detach())
+            stash_scale(self._fp8_scale_w, w_scale_inv.detach())
+    if self.bias is not None:
+        out = out + self.bias
+    return out
+
+
 def route(linear: torch.nn.Module) -> bool:
-    """Make a plain ``nn.Linear`` call ``primus_automodel::kept_linear``; False for anything else."""
-    if type(linear) is not torch.nn.Linear:
-        return False
-    linear.forward = types.MethodType(_kept_forward, linear)
-    return True
+    """Make a plain ``nn.Linear`` call ``primus_automodel::kept_linear`` and a ``TraceableFloat8Linear``
+    call ``primus_automodel::kept_fp8_linear`` (``kept_fp8_linear_delayed`` with delayed scaling); False
+    for anything else.
+    """
+    if type(linear) is torch.nn.Linear:
+        linear.forward = types.MethodType(_kept_forward, linear)
+        return True
+    from primus.backends.automodel.quantization._fp8_linear_traceable import (
+        TraceableFloat8Linear,
+    )
+
+    if type(linear) is TraceableFloat8Linear:
+        forward = _kept_fp8_delayed_forward if linear.delayed_scaling else _kept_fp8_forward
+        linear.forward = types.MethodType(forward, linear)
+        return True
+    return False
 
 
 def install(model, *, ffn_up: bool, qkv: bool, log_prefix: str) -> int:
@@ -115,8 +367,9 @@ def install(model, *, ffn_up: bool, qkv: bool, log_prefix: str) -> int:
             else:
                 skipped += 1
     logger.info(
-        "%s routed %d Wan linears through primus_automodel::kept_linear (ffn_up=%s, qkv=%s); %d left as they are "
-        "(not a plain nn.Linear, or no fused to_qkv)",
+        "%s routed %d Wan linears through primus_automodel::kept_linear / kept_fp8_linear "
+        "(ffn_up=%s, qkv=%s); %d left as they are (neither a plain nn.Linear nor a traceable FP8 linear, "
+        "or no fused to_qkv)",
         log_prefix,
         routed,
         ffn_up,
