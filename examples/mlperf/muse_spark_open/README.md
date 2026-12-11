@@ -118,6 +118,7 @@ Useful overrides (environment, read by the config scripts):
 | `PRIMUS_EVAL_INTERVAL`, `PRIMUS_EVAL_SAMPLES` (0: all 5,000) | evaluation cadence and size |
 | `TARGET_ACCURACY` | the quality target (the run stops at the first evaluation that reaches it) |
 | `PRIMUS_TP`, `PRIMUS_PP`, `PRIMUS_EP`, `PRIMUS_SP` | layout |
+| `PRIMUS_PRETRAINED_CHECKPOINT` | a Megatron conversion made beforehand (`config_MI355X_16x8x1.sh` sets it; empty: the posttrain hook converts `MUSE_SPARK_HF_PATH` first). The hook reads it from the experiment file, so a `--pretrained_checkpoint` in `EXTRA_ARGS` does not stop the conversion |
 | `EXTRA_ARGS` | more Primus CLI overrides, e.g. `--sft_eval_predictions_dir /results/predictions`, `--skip_train true` (evaluation only: the zero-shot baseline), `--save <dir> --save_interval N` |
 
 ## 3. Evaluation

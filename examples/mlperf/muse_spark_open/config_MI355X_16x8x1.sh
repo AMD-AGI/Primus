@@ -17,9 +17,10 @@ export EXP=${PRIMUS_PATH}/examples/mlperf/muse_spark_open/configs/MI355X/muse_sp
 export DATA_PATH=${DATA_PATH:-/data}
 
 # the released checkpoint (all 62 layers); convert it once with the vision tower before timing
-# (README.md: "Full model") and point the run at the conversion with
-#   EXTRA_ARGS="--pretrained_checkpoint <dir>"
+# (README.md: "Full model") and point the run at the conversion (the posttrain hook reads it from
+# the experiment, so it is set here, not in EXTRA_ARGS)
 export MUSE_SPARK_HF_PATH=${MUSE_SPARK_HF_PATH:-/data/Muse-Spark-Open-816B-A42B}
+export PRIMUS_PRETRAINED_CHECKPOINT=${PRIMUS_PRETRAINED_CHECKPOINT:-/data/megatron_checkpoints/Muse-Spark-Open-816B-A42B_native_torch_dist_vision}
 export TEXTVQA_DIR=${TEXTVQA_DIR:-/data/textvqa}
 export PRIMUS_NUM_LAYERS=62
 

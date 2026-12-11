@@ -110,6 +110,9 @@ modules:
       auto_detect_ckpt_format: true
       auto_continue_train: false
       load: null
+      # a conversion made beforehand (the full model: README.md); empty: the posttrain hook converts
+      # MUSE_SPARK_HF_PATH first. The hook reads it from this file only (not a CLI override)
+      pretrained_checkpoint: ${PRIMUS_PRETRAINED_CHECKPOINT:}
       save: null
       save_interval: 1000000
       disable_last_saving: true
