@@ -4,6 +4,24 @@
 # See LICENSE for license information.
 ###############################################################################
 
+# Adapted from Hugging Face diffusers (src/diffusers/models/transformers/transformer_wan.py)
+# (Apache License 2.0), https://github.com/huggingface/diffusers
+# Modified by Advanced Micro Devices, Inc.
+#
+# Copyright 2025 The Wan Team and The HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Wan block forward whose FFN down-projection and gated residual are one Primus-Turbo op (``primus_diffusion_wan.ffn_down_fused``).
 
 Stock diffusers ends a ``WanTransformerBlock`` with ``hidden_states = (hidden_states.float() + ff_output.float() *

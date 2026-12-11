@@ -713,4 +713,5 @@ repository's third-party attribution, not here.
 | `models/flux/init.py` | TorchTitan `experiments/flux` (`init_weights` rules), Meta Platforms, Inc. and affiliates, BSD 3-Clause License; TorchTitan's own comment on these rules reads "Adapted from DiT weight initialization" | https://github.com/pytorch/torchtitan |
 | `objectives/profiles.py` (the Wan time-shifted timestep weighting lines) | DiffSynth-Studio v1.1.8 `diffsynth/schedulers/flow_match.py`, Zhongjie Duan, Apache License 2.0 | https://github.com/modelscope/DiffSynth-Studio |
 | `objectives/dpo.py` | diffusers `train_diffusion_dpo.py` (loss form), The HuggingFace Team | https://github.com/huggingface/diffusers |
+| `models/wan/ffn_down_fused.py` (`fused_block_forward`) | diffusers `models/transformers/transformer_wan.py` (`WanTransformerBlock.forward`, up to the FFN tail), The Wan Team and The HuggingFace Team, Apache License 2.0 | https://github.com/huggingface/diffusers |
 | `tests/unit_tests/backends/diffusion/diffusers/samplers/verl_flow_match_sde_oracle.py` | vendored VeRL-Omni file with its original Apache header (test oracle only) | https://github.com/verl-project/verl-omni |
