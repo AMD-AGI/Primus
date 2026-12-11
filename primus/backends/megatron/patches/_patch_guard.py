@@ -32,13 +32,14 @@ _SENTINEL_ATTR = "_primus_applied_patch_keys"
 
 def is_patched(target: Any, key: str) -> bool:
     """Return True if ``key`` has already been applied to ``target``."""
-    applied = getattr(target, _SENTINEL_ATTR, None)
+    # Own attributes only: a class must not see the marker a parent class carries.
+    applied = vars(target).get(_SENTINEL_ATTR)
     return applied is not None and key in applied
 
 
 def mark_patched(target: Any, key: str) -> None:
     """Record that ``key`` has been applied to ``target``."""
-    applied = getattr(target, _SENTINEL_ATTR, None)
+    applied = vars(target).get(_SENTINEL_ATTR)
     if applied is None:
         applied = set()
         setattr(target, _SENTINEL_ATTR, applied)
