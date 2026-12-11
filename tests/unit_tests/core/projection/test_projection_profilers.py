@@ -23,7 +23,10 @@ from primus.core.projection.module_profilers.language_model import (
     build_profiler,
     get_language_model_profiler_spec,
 )
-from primus.core.projection.module_profilers.moe_mlp import MoEMLPProfiler
+from primus.core.projection.module_profilers.moe_mlp import (
+    MoEMLPProfiler,
+    mega_moe_mode,
+)
 from primus.core.projection.module_profilers.output_layer import OutputLayerProfiler
 from primus.core.projection.training_config import (
     ModelConfig,
@@ -225,6 +228,68 @@ def test_moe_mlp_simulated_path(turbo):
     # routed experts + router + permute + activation overheads -> strictly positive
     assert p.measured_forward_time(1, 128) > 0
     assert p.measured_backward_time(1, 128) > 0
+
+
+# ----------------------- MegaMoE -----------------------
+
+
+def _mega_profiler(monkeypatch, **overrides):
+    monkeypatch.setenv("NNODES", "1")
+    monkeypatch.setenv("GPUS_PER_NODE", "8")
+    cfg = _training_config(moe=True, use_turbo_mega_moe=True, **overrides)
+    cfg.model_parallel_config.expert_model_parallel_size = 4
+    p = MoEMLPProfiler(cfg)
+    p.set_gemm_backend(_FakeGemmBackend())
+    return p
+
+
+def test_mega_moe_mode():
+    assert mega_moe_mode(_model_config(moe=True)) is None
+    assert mega_moe_mode(_model_config(moe=True, mega_moe_post_norm=True)) is None
+    assert mega_moe_mode(_model_config(moe=True, use_turbo_mega_moe=True)) == "standard"
+    for value, mode in ((True, "serial"), ("serial", "serial"), ("fold", "fold")):
+        cfg = _model_config(moe=True, use_turbo_mega_moe=True, mega_moe_post_norm=value)
+        assert mega_moe_mode(cfg) == mode
+    with pytest.raises(ValueError):
+        mega_moe_mode(_model_config(moe=True, use_turbo_mega_moe=True, mega_moe_post_norm="fast"))
+
+
+@pytest.mark.parametrize("mode", ["standard", "serial", "fold"])
+def test_mega_moe_stages(monkeypatch, mode):
+    from primus.core.projection.module_profilers import moe_mlp
+
+    dispatch, combine, g, rows, hbm = 0.3, 0.4, 0.1, 1024, 5300.0
+    monkeypatch.setattr(moe_mlp, "moe_a2a_parts_ms", lambda *args: (dispatch, combine))
+    p = _mega_profiler(monkeypatch)
+    eff = moe_mlp._MEGA_MOE_OVERLAP_EFF
+    fwd, bwd = p._mega_moe_stages(mode, dict.fromkeys(eff, g), 1, 128, rows, HIDDEN, hbm)
+
+    def fused(stage, comm):
+        return max(g, comm) / eff[stage] - g
+
+    row_ms = rows * HIDDEN * 2 / (hbm * moe_mlp._ACTIVATION_BW_FRACTION * 1e6)
+    if mode == "standard":
+        l2_fwd, l2_dgrad = fused("l2_fwd", combine), fused("l2_dgrad", dispatch)
+    else:
+        # with a post norm the dispatch of dy, the norm backward and the down dgrad run one after another
+        l2_dgrad = dispatch + 3 * row_ms
+        # serial: so do the down GEMM, a norm pass and the combine; fold: the norm rides the combine's fold
+        l2_fwd = combine + 2 * row_ms if mode == "serial" else fused("l2_fwd", combine)
+    assert fwd == pytest.approx(fused("l1_fwd", dispatch) + l2_fwd)
+    assert bwd == pytest.approx(l2_dgrad + fused("l1_dgrad", combine) + fused("dw1", dispatch))
+
+
+def test_mega_moe_drops_permute_and_layer_a2a(monkeypatch):
+    from primus.core.projection.module_profilers.transformer_layer import (
+        _estimate_moe_a2a_time_ms,
+    )
+
+    p = _mega_profiler(monkeypatch)
+    assert _estimate_moe_a2a_time_ms(p.config, 1, 128) == 0.0
+    assert p.measured_forward_time(1, 128) > 0
+    assert p.measured_backward_time(1, 128) > 0
+    p.config.model_config.use_turbo_mega_moe = False
+    assert _estimate_moe_a2a_time_ms(p.config, 1, 128) > 0
 
 
 def test_output_layer_simulated_path():
