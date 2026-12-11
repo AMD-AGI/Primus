@@ -122,6 +122,92 @@ def test_megatron_line_still_parses(tmp_path):
     assert valid == [{"iteration": 1, "loss": 11.0}]
 
 
+def test_megatron_diffusion_reduced_train_loss_parses(tmp_path):
+    # Synthetic lines in Megatron's training_log format; Flux / Wan log
+    # "reduced_train_loss:" instead of "lm loss:".
+    log = tmp_path / "debug.log"
+    log.write_text(
+        " iteration        1/      10 | consumed samples: 128 | learning rate: 1.000000E-04 | "
+        "global batch size: 128 | reduced_train_loss: 2.000000E+00 | loss scale: 1.0 | grad norm: 1.0 | "
+        "number of skipped iterations: 0 | number of nan iterations: 0 |\n"
+        " iteration        2/      10 | consumed samples: 256 | learning rate: 1.000000E-04 | "
+        "global batch size: 128 | reduced_train_loss: 1.500000E+00 | loss scale: 1.0 | grad norm: 1.0 | "
+        "number of skipped iterations: 0 | number of nan iterations: 0 |\n"
+    )
+
+    ((train, valid),) = plot_loss.parse_log(log)
+
+    assert [r["iteration"] for r in train] == [1, 2]
+    assert train[0]["total_iters"] == 10
+    assert train[0]["loss"] == pytest.approx(2.0)
+    assert train[1]["consumed_samples"] == 256
+    assert valid == []
+
+
+_ESC = "\x1b"
+_NATIVE_LINES = (
+    f"[{_ESC}[32m20250101 00:00:00{_ESC}[0m][{_ESC}[36mrank-0/1{_ESC}[0m]{_ESC}[1m[INFO]     {_ESC}[0m{_ESC}[1m"
+    f"step=1 loss=2.5 mem=1.00/2.00GB peak_mem=1.50GB gnorm=1.0 step_time=1.00s{_ESC}[0m\n"
+    f"[{_ESC}[32m20250101 00:00:01{_ESC}[0m][{_ESC}[36mrank-0/1{_ESC}[0m]{_ESC}[1m[INFO]     {_ESC}[0m{_ESC}[1m"
+    f"step=2 loss=1.5 mem=1.00/2.00GB peak_mem=1.50GB gnorm=1.0 step_time=1.00s{_ESC}[0m\n"
+)
+
+
+def test_native_diffusion_step_loss_parses(tmp_path):
+    # Synthetic lines in the native trainer's log format
+    # (primus/backends/diffusion/trainers/base.py), ANSI colours included.
+    log = tmp_path / "log.txt"
+    log.write_text(
+        _NATIVE_LINES + "[20250101 00:00:02][rank-0/1][INFO] mlperf_validation step=20 loss=0.5 target=0.6\n"
+        "[20250101 00:00:02][rank-0/1][INFO] [step-timing] rank=0 step=2 n=1 loss_ms=1.0\n"
+        "global_step=77 loss=9.9999 noise\n"
+        "max_step=5 loss=8.0 noise\n"
+        "step=3 loss=n/a\n"
+    )
+
+    ((train, valid),) = plot_loss.parse_log(log)
+
+    assert [(r["iteration"], r["loss"]) for r in train] == [(1, 2.5), (2, 1.5)]
+    assert valid == []
+
+
+def test_native_diffusion_loss_followed_by_punctuation(tmp_path):
+    log = tmp_path / "log.txt"
+    log.write_text("step=1 loss=0.43, mem=1/2GB\nstep=2 loss=0.42| x\n")
+
+    ((train, _),) = plot_loss.parse_log(log)
+
+    assert [r["loss"] for r in train] == [0.43, 0.42]
+
+
+def test_native_diffusion_nan_loss_is_kept(tmp_path):
+    log = tmp_path / "log.txt"
+    log.write_text("[INFO] step=1 loss=1.0 mem=1/2GB\n[INFO] step=2 loss=nan mem=1/2GB\n")
+
+    ((train, _),) = plot_loss.parse_log(log)
+
+    assert train[1]["loss"] != train[1]["loss"]
+
+
+def test_directory_input_finds_diffusion_logs(tmp_path):
+    native = tmp_path / "native"
+    native.mkdir()
+    (native / "run.log").write_text(_NATIVE_LINES)
+    megatron = tmp_path / "megatron" / "rank-1"
+    megatron.mkdir(parents=True)
+    (megatron / "debug.log").write_text(
+        " iteration        1/      10 | consumed samples: 128 | reduced_train_loss: 2.000000E+00 | grad norm: 1.0 |\n"
+    )
+
+    assert plot_loss.resolve_log(native) == native / "run.log"
+    assert plot_loss.resolve_log(tmp_path / "megatron") == megatron / "debug.log"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "x.log").write_text("nothing here\n")
+    with pytest.raises(plot_loss.NoIterations):
+        plot_loss.resolve_log(empty)
+
+
 def test_megatron_end_of_training_evaluation(tmp_path):
     """Megatron evaluates again after the last iteration. A probe has only that
     evaluation; a full run keeps its in-run point at the same iteration."""

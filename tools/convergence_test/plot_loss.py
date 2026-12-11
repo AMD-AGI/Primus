@@ -65,6 +65,14 @@ VALID_RE = re.compile(
 MEM_RE = re.compile(r"max mem usage/usage_ratio:\s*([\d.]+)GB/([\d.]+)%")
 NUM_RE = re.compile(r"[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?")
 
+# Native diffusion base trainer: "step=N loss=X mem=...". The lookbehind keeps
+# "global_step=", "max_step=" and "train.step=" fields out; mlperf_validation
+# lines (validation loss) are skipped in parse_diffusion_line. The loss capture
+# is numeric (or nan/inf) so "loss=0.43," is kept and "loss=n/a" is skipped.
+DIFF_RE = re.compile(
+    r"(?<![\w.])step=(\d+)\s+loss=([-+]?(?:\d*\.?\d+(?:[Ee][-+]?\d+)?|nan|inf))", re.IGNORECASE
+)
+
 # MaxText
 MT_TRAIN_RE = re.compile(r"completed (?:profiler activation/deactivation )?step: (\d+),(.*)")
 MT_EVAL_RE = re.compile(r"Completed eval after train step (\d+), loss=([^,\s]+)")
@@ -74,6 +82,7 @@ MT_STEPS_RE = re.compile(r"Config param steps: (\d+)")
 # are kept; everything else in the line is log-framing noise.
 FIELDS = {
     "lm loss": "loss",
+    "reduced_train_loss": "loss",  # Megatron Flux / Wan diffusion trainers
     "learning rate": "lr",
     "grad norm": "grad_norm",
     "global batch size": "global_batch_size",
@@ -135,7 +144,12 @@ class NoIterations(Exception):
 
 def _count_iteration_lines(path):
     with open(path, errors="ignore") as handle:
-        return sum(1 for line in handle if "lm loss:" in line or "completed step:" in line)
+        return sum(
+            1
+            for raw in handle
+            if (line := ANSI_RE.sub("", raw))
+            and (parse_megatron_line(line) or parse_maxtext_line(line) or parse_diffusion_line(line))
+        )
 
 
 def resolve_log(path):
@@ -170,7 +184,7 @@ def _float(text):
 
 def parse_megatron_line(line):
     match = ITER_RE.search(line)
-    if not match or "lm loss:" not in line:
+    if not match or ("lm loss:" not in line and "reduced_train_loss:" not in line):
         return None
     record = {"iteration": int(match.group(1)), "total_iters": int(match.group(2))}
     for segment in line.split("|"):
@@ -206,6 +220,16 @@ def parse_maxtext_line(line):
     return record if "loss" in record else None
 
 
+def parse_diffusion_line(line):
+    if "mlperf_validation" in line:
+        return None
+    match = DIFF_RE.search(line)
+    loss = _float(match.group(2)) if match else None
+    if loss is None:
+        return None
+    return {"iteration": int(match.group(1)), "loss": loss}
+
+
 def parse_log(path):
     """Return a list of runs; each run is (train_records, valid_records).
 
@@ -227,7 +251,7 @@ def parse_log(path):
     with open(path, errors="ignore") as handle:
         for raw in handle:
             line = ANSI_RE.sub("", raw)
-            record = parse_megatron_line(line) or parse_maxtext_line(line)
+            record = parse_megatron_line(line) or parse_maxtext_line(line) or parse_diffusion_line(line)
             if record:
                 if record["iteration"] <= last_iteration and train:
                     flush()
