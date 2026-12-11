@@ -36,6 +36,11 @@ def main():
     ap.add_argument("--predictions", default=None, help="JSONL of the predictions")
     ap.add_argument("--attn", default="eager")
     ap.add_argument("--max-image-tokens", type=int, default=1600, help="the recipe's sft_image_max_tokens")
+    ap.add_argument(
+        "--question-suffix",
+        default="\nAnswer the question using a single word or phrase.",
+        help="the recipe's sft_image_qa_question_suffix",
+    )
     a = ap.parse_args()
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
@@ -53,6 +58,7 @@ def main():
         1 << 20,
         chat_template_kwargs=a.template_kwargs,
         max_image_tokens=a.max_image_tokens,
+        question_suffix=a.question_suffix,
     )
     tok = ds.processor.tokenizer
     stops = [ds.end_of_turn_ids()[0]] + ([int(ds.eos_id)] if ds.eos_id is not None else [])

@@ -48,6 +48,9 @@ modules:
       sft_image_processor_path: ${MUSE_SPARK_HF_PATH:/path/to/Muse-Spark-Open-816B-A42B}
       # the template's environment inputs, pinned (its default date is today's)
       sft_chat_template_kwargs: '{"current_date": "2026-01-04", "reasoning_effort": "low"}'
+      # the answer format, in training and evaluation (the usual instruction for TextVQA with chat
+      # models): without it the released model answers in sentences that never match the human answers
+      sft_image_qa_question_suffix: "\nAnswer the question using a single word or phrase."
       # an image's tokens are capped at 1600 (the processor resizes the 0.03 % of TextVQA images
       # that would take more), so system prompt + image + question + answer fit in 2048
       sft_image_max_tokens: 1600

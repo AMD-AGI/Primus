@@ -51,6 +51,7 @@ def _eval_dataset(args):
         int(getattr(args, "sft_max_image_patches", 16384) or 16384),
         chat_template_kwargs=getattr(args, "sft_chat_template_kwargs", None),
         max_image_tokens=getattr(args, "sft_image_max_tokens", None),
+        question_suffix=getattr(args, "sft_image_qa_question_suffix", None) or "",
     )
     missing = [i for i, r in enumerate(ds.rows) if not r.get("answers")]
     if missing:

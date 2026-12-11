@@ -25,7 +25,9 @@ and stops at the first token of that end of turn.
 The loss covers the supervised tokens only, with the conventions of the text SFT path
 (``preprocessing.tokenize_formatted_sft_sample``): ``labels[i] = input_ids[i + 1]``,
 ``loss_mask`` in label space, everything padded to ``max_seq_length``. A sample longer than
-``max_seq_length`` is refused (its image tokens cannot be cut); ``max_image_tokens``
+``max_seq_length`` is refused (its image tokens cannot be cut). ``question_suffix``
+(``sft_image_qa_question_suffix``) is appended to every question, in training and evaluation alike
+(e.g. an answer-format instruction); ``max_image_tokens``
 (``sft_image_max_tokens``) caps an image's tokens, the processor resizing a larger image down.
 
 So that PyTorch's default collate stacks the samples, the image is returned at a fixed shape:
@@ -80,6 +82,7 @@ class ImageQASFTDataset(Dataset):
         chat_template_kwargs=None,
         shuffle_seed: Optional[int] = None,
         max_image_tokens: Optional[int] = None,
+        question_suffix: str = "",
     ):
         super().__init__()
         if not (
@@ -105,6 +108,7 @@ class ImageQASFTDataset(Dataset):
         self.template_kwargs = parse_template_kwargs(chat_template_kwargs)
         self.shuffle_seed = shuffle_seed
         self.max_image_tokens = int(max_image_tokens) if max_image_tokens else None
+        self.question_suffix = str(question_suffix or "").replace("\\n", "\n")
         self._orders = {}
         tok = self.processor.tokenizer
         self.eos_id = tok.eos_token_id
@@ -129,7 +133,8 @@ class ImageQASFTDataset(Dataset):
 
     def _template_parts(self, question):
         """(prompt text, end-of-turn text after the answer) of the chat template for ``question``."""
-        user = {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": str(question)}]}
+        text = str(question) + self.question_suffix
+        user = {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": text}]}
         bot = {"role": "assistant", "content": [{"type": "text", "text": _SENTINEL}]}
         text = self.processor.apply_chat_template([user, bot], tokenize=False, **self.template_kwargs)
         if text.count(_SENTINEL) != 1:
@@ -220,6 +225,7 @@ def build_image_qa_datasets(
     chat_template_kwargs=None,
     shuffle_seed=None,
     max_image_tokens=None,
+    question_suffix="",
 ):
     """``(train, valid, test)``: the image-QA dataset for training, the validation file's when
     given (else None), no test set."""
@@ -235,6 +241,7 @@ def build_image_qa_datasets(
             chat_template_kwargs=chat_template_kwargs,
             shuffle_seed=seed,
             max_image_tokens=max_image_tokens,
+            question_suffix=question_suffix,
         )
 
     train = build(dataset_name, train_samples, shuffle_seed) if train_samples > 0 else None

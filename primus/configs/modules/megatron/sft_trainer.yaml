@@ -74,6 +74,7 @@ sft_image_processor_path: null    # the model's HF directory (null: tokenizer_mo
 sft_max_image_patches: 16384
 sft_valid_dataset_name: null      # an image_qa validation file (null: no validation set)
 sft_chat_template_kwargs: null    # JSON object passed to the processor's chat template (pin its date inputs)
+sft_image_qa_question_suffix: ""   # appended to every question (training and evaluation), e.g. an answer-format instruction
 sft_image_max_tokens: null        # cap on an image's tokens (the processor resizes it down; null: its default)
 # image_qa evaluation by generation (patches/image_qa_eval_patches.py): after every evaluation,
 # greedy answers for the sft_valid_dataset_name rows and their TextVQA accuracy.

@@ -75,7 +75,12 @@ shard checksums, the row counts and the JSONL checksums. Expected:
 the image and the question, the assistant turn the answer, ended by the template's `<|eot|>`.
 The template's inputs from the environment are pinned
 (`sft_chat_template_kwargs: {"current_date": "2026-01-04", "reasoning_effort": "low"}`; its
-default date is the day of the run), so the tokens are the same every day. Image tokens: Muse Spark's processor gives an image up to 4,096
+default date is the day of the run), so the tokens are the same every day. Every question ends
+with the usual short-answer instruction for TextVQA with chat models
+(`sft_image_qa_question_suffix: "\nAnswer the question using a single word or phrase."`), in
+training and in evaluation: without it the released model answers in sentences ("The camera in
+the image is a **Dakota Digital Single-Use Camera**"), which never match the human answers
+(0 % zero-shot on 1,000 validation questions). Image tokens: Muse Spark's processor gives an image up to 4,096
 tokens (14-pixel patches, merged 2 x 2). 99 % of TextVQA's images are at most 1 MP (at most about
 1,340 tokens), but a few are up to 24 MP; `sft_image_max_tokens: 1600` caps an image's tokens (the
 processor resizes it down: 7 training and 4 validation images), so the system prompt, the image,

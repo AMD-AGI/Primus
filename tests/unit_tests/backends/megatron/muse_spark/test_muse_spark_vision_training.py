@@ -289,6 +289,31 @@ def test_the_image_qa_dataset_supervises_the_answer_and_the_end_of_turn(tmp_path
     assert proc.call_kwargs == {"max_image_tokens": 1600}
 
 
+def test_the_question_suffix_is_appended_in_training_and_generation(tmp_path, monkeypatch):
+    import transformers
+    from PIL import Image
+
+    from primus.backends.megatron.sft.image_qa_dataset import ImageQASFTDataset
+
+    Image.new("RGB", (8, 8)).save(tmp_path / "a.png")
+    (tmp_path / "d.jsonl").write_text('{"image": "a.png", "question": "q?", "answer": "ok"}\n')
+    proc = _FakeProcessor()
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", staticmethod(lambda p: proc))
+    tok = proc.tokenizer
+    # a yaml or shell value may carry the newline escaped: it is the same suffix
+    for suffix in ("\nOne word.", "\\nOne word."):
+        ds = ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", 32, 1, 10, question_suffix=suffix)
+        want = tok("U:")["input_ids"] + [IMAGE, IMAGE] + tok("q?\nOne word. A:")["input_ids"]
+        assert ds.encode_prompt(0)[0].tolist() == want
+        ids = ds[0]["input_ids"].tolist()
+        assert ids[: len(want)] == want and ids[len(want) : len(want) + 3] == tok("ok|")["input_ids"]
+    plain = ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", 32, 1, 10)
+    assert (
+        plain.encode_prompt(0)[0].tolist()
+        == tok("U:")["input_ids"] + [IMAGE, IMAGE] + tok("q? A:")["input_ids"]
+    )
+
+
 def test_the_training_order_is_a_seeded_permutation_per_epoch(tmp_path, monkeypatch):
     import transformers
     from PIL import Image
