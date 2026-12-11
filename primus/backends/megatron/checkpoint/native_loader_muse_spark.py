@@ -971,6 +971,24 @@ def attach_vision(model, hf_dir=None):
     return m
 
 
+def check_vision_tensors(hf_dir):
+    """Raise ValueError when the HF checkpoint in ``hf_dir`` has no vision tower, adapter or
+    projection tensors (a text-only checkpoint whose config keeps a ``vision_config``, or
+    vision shards not downloaded). Reads the weight index only."""
+    store = common.SafetensorsStore(hf_dir)
+    try:
+        keys = store.all_keys()
+        prefix = vision_hf_prefix(detect_hf_prefix(keys))
+        missing = [m for m in VISION_MODULES if not any(k.startswith(prefix + m) for k in keys)]
+    finally:
+        _release_store(store)
+    if missing:
+        raise ValueError(
+            f"Muse Spark: convert(vision=True), but {hf_dir} has no {', '.join(prefix + m for m in missing)} "
+            "tensors (a text-only checkpoint, or vision shards not downloaded)"
+        )
+
+
 def _release_store(store):
     """Release a ``native_convert_common.SafetensorsStore`` after its last read: drop the shard
     handles and the loaded ``.bin`` dict it caches (the shared store has no ``close``)."""
@@ -984,6 +1002,15 @@ def _release_store(store):
 def _vision_model(model):
     """The unwrapped model with its vision tower (:func:`attach_vision` adds it on first use)."""
     return attach_vision(model)
+
+
+def _to_tower(m, pixel_values):
+    """``pixel_values`` on the tower's device and in its dtype (HF moves them the same way), so a
+    CPU tensor reaches a tower on the GPU."""
+    if pixel_values is None:
+        return None
+    w = m.vision.vision_model.patch_embed.weight
+    return pixel_values.to(device=w.device, dtype=w.dtype)
 
 
 def _grid(image_grid_thw, pixel_values):
@@ -1025,15 +1052,20 @@ def image_features(model, pixel_values, image_grid_thw=None):
     (the signature is the ADR 0061 hook's). A model without the tower gets it here
     (:func:`attach_vision`)."""
     m = _vision_model(model)
+    pixel_values = _to_tower(m, pixel_values)
     grid = _grid(image_grid_thw, pixel_values)
     with _image_scope(m):
         feats = m.get_image_features(pixel_values, grid)
-    return torch.cat(feats, dim=0) if feats else pixel_values.new_zeros(0, m.config.hidden_size)
+    if feats:
+        return torch.cat(feats, dim=0)
+    w = m.embedding.word_embeddings.weight  # no image: the empty result as the features would be
+    return torch.zeros(0, m.config.hidden_size, device=w.device, dtype=w.dtype)
 
 
 def vision_tower_states(model, pixel_values, image_grid_thw=None):
     """The tower's output before the adapter (HF ``vision_tower(...).last_hidden_state``)."""
     m = _vision_model(model)
+    pixel_values = _to_tower(m, pixel_values)
     grid = _grid(image_grid_thw, pixel_values)
     with _image_scope(m):
         return m.vision.vision_model(pixel_values, grid)
@@ -1050,6 +1082,7 @@ def logits_with_images(model, input_ids, pixel_values, image_grid_thw=None):
         grid = None
     else:
         m = _vision_model(model)
+        pixel_values = _to_tower(m, pixel_values)
         grid = _grid(image_grid_thw, pixel_values)
     vocab = getattr(m, "muse_spark_vocab_size", None)
     with _image_scope(m):
@@ -2066,6 +2099,8 @@ class MuseSparkConverter:
         fields = self.fields(cfg)
         check_convert_args(args, cfg)  # build_margs' import-free checks, before the claim
         check_convert_size(fields, cfg, max_params=max_params, dtype=dtype)
+        if fields.get("muse_spark_vision"):
+            check_vision_tensors(hf_dir)  # before the claim and the build, not hours into the stream
         # every refusal is above: only now remove a killed run's own leftover and mark the
         # directory as this conversion's (a second conversion into it is refused)
         claim_output(save_dir, log=self.log)

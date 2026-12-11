@@ -31,6 +31,7 @@ weights: a load that leaves a ``vision.*`` parameter missing raises (a load-stat
 post hook), so the random init is never used as if converted.
 """
 
+import copy
 import re
 
 import torch
@@ -174,6 +175,14 @@ def _require_vision_weights(module, incompatible_keys):
         )
 
 
+def _without_attached_vision(model, state_dict):
+    """``state_dict`` without the ``vision.*`` entries when the tower was attached for inference
+    (``MuseSparkModel.add_vision_tower``); as it is otherwise."""
+    if not getattr(model, "muse_spark_vision_attached", False):
+        return state_dict
+    return type(state_dict)((k, v) for k, v in state_dict.items() if not k.startswith("vision."))
+
+
 class MuseSparkModel(GPTModel):
     """GPTModel with the Muse Spark embedding norm and logit soft-cap."""
 
@@ -215,9 +224,11 @@ class MuseSparkModel(GPTModel):
         when all of it succeeded, so a failed call leaves the model as it was. The model then
         also refuses a later load without ``vision.*`` weights (the post hook ``__init__``
         registers). Inference only: the Megatron args still say ``muse_spark_vision`` is off, so
-        a checkpoint of this model would hold ``vision.*`` weights its args do not build;
-        :meth:`sharded_state_dict` refuses to save it (build the model with
-        ``muse_spark_vision: true`` to train or save the tower). Returns the tower."""
+        the tower is left out of the model's checkpoints (:meth:`sharded_state_dict`,
+        :meth:`state_dict_for_save_checkpoint`), which stay text-only as a rebuild from those args
+        expects; build the model with ``muse_spark_vision: true`` to train or save the tower. The
+        model's config becomes a copy with the tower's settings; the shared one is unchanged.
+        Returns the tower."""
         if not self.pre_process:
             raise RuntimeError("the vision tower lives on the first pipeline stage (it has the embedding)")
         if self.vision is not None:
@@ -226,7 +237,9 @@ class MuseSparkModel(GPTModel):
             raise ValueError(
                 "add_vision_tower needs the tower's weights (a state dict): a random tower is never attached"
             )
-        cfg = self.config
+        # the attach-time state lives on a copy of the config: the original is shared with the
+        # decoder layers (and any model rebuilt from it), which must stay text-only
+        cfg = copy.copy(self.config)
         fields = check_vision_fields(fields)
         tp = getattr(getattr(self, "pg_collection", None), "tp", None)
         check_vision_tp(cut_for_text_config(fields, cfg), tp.size() if tp is not None else 1)
@@ -246,27 +259,29 @@ class MuseSparkModel(GPTModel):
                 f"unexpected {list(unexpected)[:3]}"
             )
         vision.eval()
-        # commit: the config records the tower, the model holds it and guards its weights
+        # commit: the model's own config copy records the tower, the model holds it and guards its weights
         cfg.muse_spark_vision_fields = fields
         cfg.muse_spark_vision = True
         for name, value in ids.items():
             setattr(cfg, name, value)
+        self.config = cfg
         self.vision = vision
         self.muse_spark_vision_attached = True  # by an image hook, for inference (not saved)
         self.register_load_state_dict_post_hook(_require_vision_weights)
         return vision
 
     def sharded_state_dict(self, *args, **kwargs):
-        """``GPTModel.sharded_state_dict``; refused for a tower :meth:`add_vision_tower`
-        attached for inference, whose args do not build it (a rebuild would fail on the
-        ``vision.*`` keys)."""
-        if getattr(self, "muse_spark_vision_attached", False):
-            raise RuntimeError(
-                "Muse Spark: this model's vision tower was attached by an image hook for inference "
-                "(add_vision_tower); its args say muse_spark_vision is false, so it is not saved. "
-                "Build the model with muse_spark_vision: true to train or save the tower."
-            )
-        return super().sharded_state_dict(*args, **kwargs)
+        """``GPTModel.sharded_state_dict``, without a tower :meth:`add_vision_tower` attached for
+        inference: the model's args say ``muse_spark_vision`` is off, so its checkpoints (and
+        the load template) are text-only, as a rebuild from those args expects."""
+        sd = super().sharded_state_dict(*args, **kwargs)
+        return _without_attached_vision(self, sd)
+
+    def state_dict_for_save_checkpoint(self, *args, **kwargs):
+        """The legacy (``ckpt_format: torch``) save's state dict, without an attached tower
+        (:meth:`sharded_state_dict`)."""
+        sd = super().state_dict_for_save_checkpoint(*args, **kwargs)
+        return _without_attached_vision(self, sd)
 
     def train(self, mode: bool = True):
         """``nn.Module.train``, with the frozen vision tower kept in eval mode."""
@@ -341,7 +356,9 @@ class MuseSparkModel(GPTModel):
             raise ValueError(
                 f"image features have shape {tuple(feats.shape)}, the embeddings' width is {embeds.shape[-1]}"
             )
-        merged = embeds.transpose(0, 1).masked_scatter(image_mask.unsqueeze(-1), feats.to(embeds.dtype))
+        merged = embeds.transpose(0, 1).masked_scatter(
+            image_mask.unsqueeze(-1), feats.to(device=embeds.device, dtype=embeds.dtype)
+        )
         return merged.transpose(0, 1).contiguous()
 
     def forward_with_images(self, input_ids, pixel_values=None, image_grid_thw=None, vocab_size=None):

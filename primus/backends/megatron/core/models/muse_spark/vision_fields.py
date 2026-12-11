@@ -24,6 +24,7 @@ import socket
 import warnings
 
 from primus.backends.megatron.core.models.muse_spark.number_utils import (
+    PLACEHOLDER_ID_FIELDS,
     check_placeholder_ids,
     parse_int,
     require_positive_int,
@@ -463,11 +464,16 @@ def read_record_placeholder_ids(checkpoint_dir):
         return None
     with open(path) as f:
         data = json.load(f)
-    ids = data.get("placeholder_ids") if isinstance(data, dict) else None
+    if not isinstance(data, dict):  # as read_vision_record: not a record
+        raise ValueError(f"{path}: not a Muse Spark vision record (expected a JSON object, got {data!r})")
+    ids = data.get("placeholder_ids")
     if ids is None:
         return None
     if not isinstance(ids, dict):
         raise ValueError(f"{path}: placeholder_ids must be a dict of config field: id, got {ids!r}")
+    unknown = sorted(set(ids) - set(PLACEHOLDER_ID_FIELDS))
+    if unknown:
+        raise ValueError(f"{path}: unknown placeholder id fields {unknown} (one of {PLACEHOLDER_ID_FIELDS})")
     return check_placeholder_ids(ids)
 
 

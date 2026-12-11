@@ -237,7 +237,14 @@ def carry_record_to_save(args, loaded, record, placeholder_ids=None):
         saved_ids = read_record_placeholder_ids(save)
         if not placeholder_ids or saved_ids == dict(placeholder_ids):
             return
-        if saved_ids is not None and _has_checkpoint(save):
+        if saved_ids is None and _has_checkpoint(save):
+            # never rewritten over checkpoints: they were saved under that record
+            warning_rank_0(
+                f"{_TAG} {save}/{VISION_RECORD} has no placeholder ids and save holds checkpoints: "
+                f"left as it is (a resume from it uses the run's muse_spark_*_token_id)"
+            )
+            return
+        if _has_checkpoint(save):
             raise ValueError(
                 f"{_TAG} {save}/{VISION_RECORD} records other placeholder ids than {loaded}, the "
                 f"checkpoint this run loads (save {saved_ids} vs loaded {dict(placeholder_ids)}): "

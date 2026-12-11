@@ -1161,6 +1161,7 @@ def test_the_converter_writes_the_vision_record(tmp_path, monkeypatch):
     monkeypatch.setattr(conv.common, "read_hf_config", lambda d: cfg)
     monkeypatch.setattr(conv.common, "ensure_megatron_on_path", lambda: "")
     monkeypatch.setattr(conv, "check_convert_size", lambda *a, **k: 0)
+    monkeypatch.setattr(conv, "check_vision_tensors", lambda d: None)  # the weight index (its own test)
     monkeypatch.setattr(conv, "build_margs", lambda fields, args, hf: SimpleNamespace(num_layers=4))
     monkeypatch.setattr(conv.common, "init_megatron_single_process", lambda m, *a, **k: m)
     monkeypatch.setattr(conv, "build_model", lambda m: SimpleNamespace(state_dict=lambda: {}))
@@ -2149,18 +2150,55 @@ def test_the_projector_norm_follows_the_fused_attn_norm_flag():
     assert off.perception_norm_fused is False
 
 
-def test_a_tower_attached_for_inference_is_not_saved():
-    # review of #1659: add_vision_tower leaves the args at muse_spark_vision false, so a
-    # checkpoint of that model would not rebuild: sharded_state_dict refuses it
+def test_a_tower_attached_for_inference_is_left_out_of_checkpoints():
+    # review of #1659: add_vision_tower leaves the args at muse_spark_vision false, so the
+    # model's checkpoints (and the dist-checkpoint load template) stay text-only
     pytest.importorskip("megatron.core")
+    from collections import OrderedDict
+
     from primus.backends.megatron.core.models.muse_spark.muse_spark_model import (
-        MuseSparkModel,
+        _without_attached_vision,
     )
 
-    m = object.__new__(MuseSparkModel)
-    m.__dict__["muse_spark_vision_attached"] = True
-    with pytest.raises(RuntimeError, match="attached by an image hook for inference"):
-        m.sharded_state_dict()
+    sd = OrderedDict([("embedding.w", 1), ("vision.vision_model.patch_embed.weight", 2), ("decoder.x", 3)])
+    plain = SimpleNamespace()
+    assert _without_attached_vision(plain, sd) is sd
+    attached = SimpleNamespace(muse_spark_vision_attached=True)
+    out = _without_attached_vision(attached, sd)
+    assert list(out) == ["embedding.w", "decoder.x"] and type(out) is OrderedDict
+
+
+def test_the_image_hooks_move_pixels_to_the_tower():
+    # review of #1659: pixel_values reach the tower's device and dtype (HF moves them too)
+    w = torch.zeros(2, 2, dtype=torch.bfloat16)
+    m = SimpleNamespace(
+        vision=SimpleNamespace(vision_model=SimpleNamespace(patch_embed=SimpleNamespace(weight=w)))
+    )
+    out = conv._to_tower(m, torch.ones(3, 4, dtype=torch.float32))
+    assert out.dtype == torch.bfloat16 and out.device == w.device
+    assert conv._to_tower(m, None) is None
+
+
+def test_a_vision_conversion_of_a_checkpoint_without_vision_tensors_stops_first(monkeypatch):
+    # review of #1659: refused from the weight index, before the output is claimed
+    class _Store:
+        def __init__(self, keys):
+            self._keys = keys
+
+        def all_keys(self):
+            return set(self._keys)
+
+    text = ["model.language_model.embed_tokens.weight", "lm_head.weight"]
+    monkeypatch.setattr(conv.common, "SafetensorsStore", lambda d: _Store(text))
+    with pytest.raises(ValueError, match="has no .*vision_tower"):
+        conv.check_vision_tensors("/hf")
+    full = text + [
+        "model.vision_tower.ln_pre.weight",
+        "model.vision_adapter.fc1.weight",
+        "model.vision_projection.weight",
+    ]
+    monkeypatch.setattr(conv.common, "SafetensorsStore", lambda d: _Store(full))
+    conv.check_vision_tensors("/hf")
 
 
 def test_the_model_path_refuses_a_bool_grid_too():

@@ -13,6 +13,7 @@ import pytest
 from primus.backends.megatron.checkpoint.native_convert_common import TRACKER_FILENAME
 from primus.backends.megatron.core.models.muse_spark.vision_fields import (
     RELEASED_VISION,
+    VISION_RECORD,
     check_vision_fields,
     cut_vision_fields,
     default_vision_layer_types,
@@ -282,9 +283,11 @@ def test_the_placeholder_ids_in_save_must_match_too(tmp_path, warned):
     write_vision_record(fresh, SMALL, other)
     run_patch(pretrained_checkpoint=str(converted), save=str(fresh))
     assert read_record_placeholder_ids(fresh) == ids
+    # a record without ids over existing checkpoints is never rewritten (they were saved under it)
     old = ckpt_dir(tmp_path / "old", SMALL)
     run_patch(pretrained_checkpoint=str(converted), save=str(old))
-    assert read_record_placeholder_ids(old) == ids and read_vision_record(old) == SMALL
+    assert read_record_placeholder_ids(old) is None and read_vision_record(old) == SMALL
+    assert "left as it is" in warned[-1]
 
 
 def test_a_save_that_is_the_loaded_directory_by_another_path_is_left_alone(tmp_path, warned):
@@ -294,3 +297,25 @@ def test_a_save_that_is_the_loaded_directory_by_another_path_is_left_alone(tmp_p
     link.symlink_to(run)
     a = run_patch(load=str(run), save=str(link), muse_spark_vision_fields=dict(SMALL))
     assert a.muse_spark_vision_fields == SMALL and read_vision_record(run) is None
+
+
+def test_the_recorded_ids_are_read_strictly(tmp_path):
+    # review of #1659: a record that is not an object, and unknown id names, are refused
+    import json
+
+    from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+        read_record_placeholder_ids,
+    )
+
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / VISION_RECORD).write_text("[1, 2]")
+    with pytest.raises(ValueError, match="not a Muse Spark vision record"):
+        read_record_placeholder_ids(bad)
+    odd = tmp_path / "odd"
+    odd.mkdir()
+    (odd / VISION_RECORD).write_text(
+        json.dumps({"muse_spark_vision_fields": SMALL, "placeholder_ids": {"foo": 1}})
+    )
+    with pytest.raises(ValueError, match="unknown placeholder id fields"):
+        read_record_placeholder_ids(odd)
