@@ -58,8 +58,18 @@ def released_layout(cfg, seed=0):
     def norm(*shape):
         return 1.0 + 0.3 * torch.randn(*shape, generator=g)
 
-    H, nh, kv, hd = cfg["hidden_size"], cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
-    E, I, S, D = cfg["num_experts"], cfg["moe_intermediate_size"], cfg["shared_intermediate_size"], cfg["first_dense_intermediate_size"]
+    H, nh, kv, hd = (
+        cfg["hidden_size"],
+        cfg["num_attention_heads"],
+        cfg["num_key_value_heads"],
+        cfg["head_dim"],
+    )
+    E, I, S, D = (
+        cfg["num_experts"],
+        cfg["moe_intermediate_size"],
+        cfg["shared_intermediate_size"],
+        cfg["first_dense_intermediate_size"],
+    )
     V = cfg["vocab_size"]
     sd = {"tok_embeddings.weight": r(V, H, scale=1.0), "norm.weight": norm(H), "output.weight": r(V, H)}
     for L in range(cfg["num_hidden_layers"]):
@@ -120,6 +130,7 @@ def cpu_megatron():
 def build_cpu_model(hf_dir, monkeypatch, num_layers=None, params_dtype=torch.float32):
     """The Megatron ErgoModel for the checkpoint at ``hf_dir``, built on the CPU (local spec
     provider, sequential experts) from the converter's fields, with the weights mapped in."""
+    import megatron.core.fusions.fused_softmax as fused_softmax
     import megatron.core.transformer.moe.router as router_mod
     from megatron.core.models.backends import LocalSpecProvider
     from megatron.core.transformer.spec_utils import import_module  # noqa: F401
@@ -131,8 +142,6 @@ def build_cpu_model(hf_dir, monkeypatch, num_layers=None, params_dtype=torch.flo
     from primus.backends.megatron.core.models.ergo.ergo_transformer_config import (
         ErgoTransformerConfig,
     )
-
-    import megatron.core.fusions.fused_softmax as fused_softmax
 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
     # Megatron's unfused masks are built on "cuda"; the same masks on the CPU
@@ -164,9 +173,16 @@ def build_cpu_model(hf_dir, monkeypatch, num_layers=None, params_dtype=torch.flo
     fields = conv.derive_megatron_fields(cfg)
     if num_layers is not None:
         fields["num_layers"] = num_layers
-    args = SimpleNamespace(hf_dir=hf_dir, save_dir="/tmp/unused", dtype="fp32", tensor_parallel_size=1,
-                           pipeline_parallel_size=1, expert_parallel_size=1, seq_length=64,
-                           make_vocab_size_divisible_by=128)
+    args = SimpleNamespace(
+        hf_dir=hf_dir,
+        save_dir="/tmp/unused",
+        dtype="fp32",
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        expert_parallel_size=1,
+        seq_length=64,
+        make_vocab_size_divisible_by=128,
+    )
     margs = conv.build_margs(fields, args)
     margs.params_dtype = params_dtype
     margs.moe_token_dispatcher_type = "allgather"  # the alltoall dispatcher creates CUDA streams

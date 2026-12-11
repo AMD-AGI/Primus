@@ -104,7 +104,9 @@ def test_layer_patterns():
 
 # ---------------------------------------------------------------- pieces
 def test_residual_gate_matches_hf_formula_over_a_wide_range():
-    from primus.backends.megatron.core.transformer.ergo.norms import residual_gate_coeffs
+    from primus.backends.megatron.core.transformer.ergo.norms import (
+        residual_gate_coeffs,
+    )
 
     w = torch.linspace(-20, 20, 401)
     alpha, beta = residual_gate_coeffs(w)
@@ -140,8 +142,13 @@ def test_fp32_parameters_survive_the_bf16_cast():
         ErgoRMSNorm,
     )
 
-    cfg = SimpleNamespace(hidden_size=8, layernorm_epsilon=1e-12, params_dtype=torch.bfloat16,
-                          ergo_residual_gate_init=0.0, ergo_keep_fp32_params=True)
+    cfg = SimpleNamespace(
+        hidden_size=8,
+        layernorm_epsilon=1e-12,
+        params_dtype=torch.bfloat16,
+        ergo_residual_gate_init=0.0,
+        ergo_keep_fp32_params=True,
+    )
     mod = torch.nn.ModuleDict({"n": ErgoRMSNorm(cfg, 8), "g": ErgoGatedResidual(cfg)})
     with torch.no_grad():
         mod["n"].weight.fill_(1.0 + 2**-12)  # not representable in bf16
@@ -163,7 +170,8 @@ def _megatron_training_importable():
 
 
 needs_megatron_training = pytest.mark.skipif(
-    not _megatron_training_importable(), reason="megatron.training does not import here (no GPU for its kernels)"
+    not _megatron_training_importable(),
+    reason="megatron.training does not import here (no GPU for its kernels)",
 )
 
 
@@ -197,7 +205,8 @@ def test_mapping_is_exact(tiny_dir, monkeypatch):
     torch.testing.assert_close(group1[3 * hd :], v[hd:])
     # the router and shared expert are stored (in, out) and transposed
     torch.testing.assert_close(
-        sd["decoder.layers.1.mlp.router.weight"], store.get("layers.1.feed_forward.gate_kernel", torch.float32).t()
+        sd["decoder.layers.1.mlp.router.weight"],
+        store.get("layers.1.feed_forward.gate_kernel", torch.float32).t(),
     )
     assert sd["decoder.layers.1.mlp.router.weight"].dtype == torch.float32
 
@@ -230,11 +239,18 @@ def test_optimizer_patch_selects_only_ergo_params():
     )
 
     try:
-        from primus.backends.megatron.patches import ergo_optimizer_ckpt_patches as patch
+        from primus.backends.megatron.patches import (
+            ergo_optimizer_ckpt_patches as patch,
+        )
     except Exception as e:  # noqa: BLE001 - the patch package imports Megatron training code
         pytest.skip(f"patch module does not import here: {e}")
-    cfg = SimpleNamespace(hidden_size=4, layernorm_epsilon=1e-12, params_dtype=torch.bfloat16,
-                          ergo_residual_gate_init=0.0, ergo_keep_fp32_params=True)
+    cfg = SimpleNamespace(
+        hidden_size=4,
+        layernorm_epsilon=1e-12,
+        params_dtype=torch.bfloat16,
+        ergo_residual_gate_init=0.0,
+        ergo_keep_fp32_params=True,
+    )
     mod = ErgoGatedResidual(cfg)
     assert mark_fp32_params(mod) == 2
     ergo_opt = SimpleNamespace(float16_groups=[[mod.weight]])
@@ -252,7 +268,9 @@ def test_optimizer_patch_selects_only_ergo_params():
 
 def test_main_param_groups_roundtrip_through_a_dict():
     try:
-        from primus.backends.megatron.patches import ergo_optimizer_ckpt_patches as patch
+        from primus.backends.megatron.patches import (
+            ergo_optimizer_ckpt_patches as patch,
+        )
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"patch module does not import here: {e}")
     groups = [["a", "b"], [], ["c"]]

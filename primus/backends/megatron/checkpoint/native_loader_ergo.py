@@ -259,14 +259,21 @@ def _expert_key_style(keys, num_layers):
 def iter_mcore_state_dict(model, store, margs, cfg_fields, log):
     """Yield ``(chunk, consumed)``: the non-layer tensors first, then one chunk per decoder layer.
     A chunk maps mcore keys to tensors (views of the checkpoint's where possible)."""
-    nh, ng, hd, hidden = margs.num_attention_heads, margs.num_query_groups, margs.kv_channels, margs.hidden_size
+    nh, ng, hd, hidden = (
+        margs.num_attention_heads,
+        margs.num_query_groups,
+        margs.kv_channels,
+        margs.hidden_size,
+    )
     if nh % ng:
         raise ValueError(f"num_attention_heads={nh} is not a multiple of num_query_groups={ng}")
     keys = set(model.state_dict().keys())
     padded_vocab = model.state_dict()["embedding.word_embeddings.weight"].shape[0]
     num_experts = int(cfg_fields.get("num_experts") or 0)
     first_dense = int(cfg_fields["ergo_first_k_dense_layers"]) if num_experts else margs.num_layers
-    style = _expert_key_style(keys, margs.num_layers) if num_experts and margs.num_layers > first_dense else None
+    style = (
+        _expert_key_style(keys, margs.num_layers) if num_experts and margs.num_layers > first_dense else None
+    )
     if num_experts and margs.num_layers > first_dense and style is None:
         raise RuntimeError("could not detect the MoE expert key layout on the built model")
     consumed = set()
@@ -290,7 +297,9 @@ def iter_mcore_state_dict(model, store, margs, cfg_fields, log):
         sd = {}
         wqkv = get(h + "attention.wqkv.weight")
         if wqkv.shape[0] != (nh + 2 * ng) * hd:
-            raise ValueError(f"{h}attention.wqkv.weight has {wqkv.shape[0]} rows, expected {(nh + 2 * ng) * hd}")
+            raise ValueError(
+                f"{h}attention.wqkv.weight has {wqkv.shape[0]} rows, expected {(nh + 2 * ng) * hd}"
+            )
         q, k, v = wqkv.split([nh * hd, ng * hd, ng * hd], dim=0)
         sd[p + "self_attention.linear_qkv.weight"] = torch.cat(
             [q.reshape(ng, q_rows, hidden), k.reshape(ng, hd, hidden), v.reshape(ng, hd, hidden)], dim=1
@@ -319,7 +328,9 @@ def iter_mcore_state_dict(model, store, margs, cfg_fields, log):
         sd[p + "mlp.shared_experts.output_norm.weight"] = get(f + "shared_expert_output_norm.scale")
         up, down = get(f + "up_proj"), get(f + "down_proj")  # [E, H, I], [E, I, H]
         if up.shape[0] != num_experts or down.shape[0] != num_experts:
-            raise ValueError(f"{f}up_proj / down_proj have {up.shape[0]} / {down.shape[0]} experts, config {num_experts}")
+            raise ValueError(
+                f"{f}up_proj / down_proj have {up.shape[0]} / {down.shape[0]} experts, config {num_experts}"
+            )
         for e in range(num_experts):
             if style == "grouped":
                 k1, k2 = f"{p}mlp.experts.linear_fc1.weight{e}", f"{p}mlp.experts.linear_fc2.weight{e}"
@@ -345,7 +356,9 @@ def stream_into_model(model, store, margs, cfg_fields, log):
         for chunk, consumed in iter_mcore_state_dict(model, store, margs, cfg_fields, log):
             unexpected = sorted(k for k in chunk if k not in own)
             if unexpected:
-                raise RuntimeError(f"Ergo mapping: {len(unexpected)} keys the model does not have: {unexpected[:8]}")
+                raise RuntimeError(
+                    f"Ergo mapping: {len(unexpected)} keys the model does not have: {unexpected[:8]}"
+                )
             for k, v in chunk.items():
                 dst = own[k]
                 if tuple(dst.shape) != tuple(v.shape):

@@ -165,9 +165,15 @@ class ErgoSharedExpertMLP(SharedExpertMLP):
         if gate:
             raise ValueError("Ergo's shared expert has no gate (moe_shared_expert_gate must be false)")
         if config.moe_shared_expert_overlap:
-            raise ValueError("Ergo: moe_shared_expert_overlap is not supported (the shared expert has an output norm)")
-        super().__init__(config=config, submodules=submodules, gate=False, pg_collection=pg_collection, name=name)
-        self.output_norm = ErgoRMSNorm(self.config, self.config.hidden_size, eps=self.config.layernorm_epsilon)
+            raise ValueError(
+                "Ergo: moe_shared_expert_overlap is not supported (the shared expert has an output norm)"
+            )
+        super().__init__(
+            config=config, submodules=submodules, gate=False, pg_collection=pg_collection, name=name
+        )
+        self.output_norm = ErgoRMSNorm(
+            self.config, self.config.hidden_size, eps=self.config.layernorm_epsilon
+        )
 
     def forward(self, hidden_states):
         output = super().forward(hidden_states)
