@@ -33,7 +33,7 @@ from primus.backends.automodel.distributed import (  # noqa: E402
     activation_checkpointing as ac,
 )
 
-KEPT_OPS = ("primus_ac_reuse_test.two_output_linear.default",)
+KEPT_OPS = ("primus_ac_reuse_test::two_output_linear.default",)  # torch's name form, as Turbo exports
 
 
 @torch.library.custom_op("primus_ac_reuse_test::two_output_linear", mutates_args=())
@@ -226,3 +226,51 @@ def test_a_compiled_block_hands_back_the_kept_output_it_computed(monkeypatch, va
         "canary: without the fix the gradients are right too, so Inductor no longer overwrites the kept output "
         "in this block; find a block that still triggers it"
     )
+
+
+@pytest.mark.parametrize("form", ["::", "."])
+def test_resolve_ops_reads_both_name_forms(form):
+    mm, custom = torch.ops.aten.mm, torch.ops.primus_ac_reuse_test.two_output_linear
+    every_mm = frozenset(getattr(mm, o) for o in mm.overloads())
+    assert ac.resolve_ops([f"aten{form}mm"]) == every_mm
+    assert ac.resolve_ops([f"aten{form}mm.default"]) == {mm.default}
+    assert ac.resolve_ops([f"primus_ac_reuse_test{form}two_output_linear"]) == {custom.default}
+
+
+def test_resolve_ops_warns_for_a_missing_kept_op(caplog):
+    names = ["primus_turbo::no_such_op", "no_such_namespace.op", "aten::mm.no_such_overload", "aten"]
+    with caplog.at_level("WARNING"):
+        assert ac.resolve_ops(names) == frozenset()
+    assert not caplog.records
+    with caplog.at_level("WARNING"):
+        assert ac.resolve_ops(names, warn_missing=True) == frozenset()
+    assert len(caplog.records) == len(names)
+    assert all(repr(n) in r.getMessage() for n, r in zip(names, caplog.records))
+
+
+def _exported_keep_lists():
+    """Every keep-list constant Primus defines, and those of the installed Primus-Turbo (``*_KEPT_OPS``)."""
+    lists = {}
+    from primus.backends.automodel.models.wan import ffn_down_fused, kept_linear
+
+    lists["kept_linear.KEPT_LINEAR_OPS"] = kept_linear.KEPT_LINEAR_OPS
+    lists["ffn_down_fused.KEPT_OPS"] = ffn_down_fused.KEPT_OPS
+    try:
+        import primus_turbo.pytorch.ops as turbo_ops
+    except ImportError:
+        return lists
+    for attr in dir(turbo_ops):
+        if attr.endswith("_KEPT_OPS"):
+            lists[f"primus_turbo.pytorch.ops.{attr}"] = getattr(turbo_ops, attr)
+    return lists
+
+
+@pytest.mark.parametrize("constant", sorted(_exported_keep_lists()))
+def test_every_exported_keep_list_resolves(constant):
+    names = _exported_keep_lists()[constant]
+    if constant == "ffn_down_fused.KEPT_OPS" and not hasattr(
+        torch.ops.primus_turbo, "ffn_down_gated_residual"
+    ):
+        pytest.skip("the installed Primus-Turbo predates ffn_down_gated_residual")
+    for name in names:
+        assert ac.resolve_ops([name]), f"{constant}: {name!r} does not resolve"
