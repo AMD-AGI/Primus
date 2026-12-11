@@ -8,7 +8,6 @@
 ###############################################################################
 """Fused payload and route-metadata packing for MoE token dedup."""
 
-import os
 
 import torch
 
@@ -32,9 +31,7 @@ def dedup_payload_width(hidden_size: int, topk: int, element_size: int) -> int:
     # inside the padding already required by the 16-byte RCCL alignment.
     payload_bytes = (hidden_size + 2 * topk) * element_size
     aligned_bytes = (
-        (payload_bytes + _PAYLOAD_ALIGNMENT_BYTES - 1)
-        // _PAYLOAD_ALIGNMENT_BYTES
-        * _PAYLOAD_ALIGNMENT_BYTES
+        (payload_bytes + _PAYLOAD_ALIGNMENT_BYTES - 1) // _PAYLOAD_ALIGNMENT_BYTES * _PAYLOAD_ALIGNMENT_BYTES
     )
     return (aligned_bytes + element_size - 1) // element_size
 
@@ -68,18 +65,14 @@ if triton is not None:
         )
 
         expert_column = columns - hidden_size
-        expert_mask = (columns >= hidden_size) & (
-            columns < hidden_size + topk
-        )
+        expert_mask = (columns >= hidden_size) & (columns < hidden_size + topk)
         expert = tl.load(
             expert_ptr + row * topk + expert_column,
             mask=expert_mask,
             other=0,
         )
         prob_column = columns - hidden_size - topk
-        prob_mask = (columns >= hidden_size + topk) & (
-            columns < hidden_size + 2 * topk
-        )
+        prob_mask = (columns >= hidden_size + topk) & (columns < hidden_size + 2 * topk)
         prob_expert = tl.load(
             expert_ptr + row * topk + prob_column,
             mask=prob_mask,
@@ -116,14 +109,10 @@ if triton is not None:
 
         for slot in tl.static_range(0, topk):
             wire_row = tl.load(token_wire_rows_ptr + token * topk + slot)
-            valid_wire_row = (wire_row >= 0) & (
-                wire_row < num_grad_output_rows
-            )
+            valid_wire_row = (wire_row >= 0) & (wire_row < num_grad_output_rows)
             safe_wire_row = tl.where(valid_wire_row, wire_row, 0)
             value = tl.load(
-                grad_output_ptr
-                + safe_wire_row * grad_output_stride_0
-                + columns * grad_output_stride_1,
+                grad_output_ptr + safe_wire_row * grad_output_stride_0 + columns * grad_output_stride_1,
                 mask=hidden_mask & valid_wire_row,
                 other=0.0,
             )
@@ -179,14 +168,10 @@ if triton is not None:
 
         for slot in tl.static_range(0, topk):
             wire_row = tl.load(token_wire_rows_ptr + token * topk + slot)
-            valid_wire_row = (wire_row >= 0) & (
-                wire_row < num_grad_output_rows
-            )
+            valid_wire_row = (wire_row >= 0) & (wire_row < num_grad_output_rows)
             safe_wire_row = tl.where(valid_wire_row, wire_row, 0)
             value = tl.load(
-                grad_output_ptr
-                + safe_wire_row * grad_output_stride_0
-                + columns * grad_output_stride_1,
+                grad_output_ptr + safe_wire_row * grad_output_stride_0 + columns * grad_output_stride_1,
                 mask=hidden_mask & valid_wire_row,
                 other=0.0,
             )
@@ -233,9 +218,7 @@ if triton is not None:
         blocks = tl.arange(0, blocks_pow2)
         rank = tl.zeros((block,), dtype=tl.int32)
         for key in tl.static_range(num_keys):
-            prior = tl.sum(
-                tl.load(counts_ptr + blocks * num_keys + key, mask=blocks < pid, other=0), axis=0
-            )
+            prior = tl.sum(tl.load(counts_ptr + blocks * num_keys + key, mask=blocks < pid, other=0), axis=0)
             is_key = (keys == key).to(tl.int32)
             exclusive = tl.cumsum(is_key, axis=0) - is_key
             rank = tl.where(keys == key, prior + exclusive, rank)
@@ -314,9 +297,7 @@ if triton is not None:
         token = tl.program_id(0)
         cols = tl.arange(0, experts_pow2)
         emask = cols < num_experts
-        bits = tl.load(
-            routing_map_ptr + token * num_experts + cols, mask=emask, other=0
-        ).to(tl.int32)
+        bits = tl.load(routing_map_ptr + token * num_experts + cols, mask=emask, other=0).to(tl.int32)
         set_mask = emask & (bits != 0)
         # Conditional top-1 leaves unused slots in the fixed-width top-2
         # payload. Initialize only those slots; their backward maps must be -1.
@@ -373,11 +354,11 @@ if triton is not None:
         rows = pid * block + tl.arange(0, block)
         cols = tl.arange(0, experts_pow2)
         mask = (rows[:, None] < num_tokens) & (cols[None, :] < num_experts)
-        bits = tl.load(routing_ptr + rows[:, None] * num_experts + cols[None, :], mask=mask, other=0).to(tl.int32)
-        width = num_experts + ep_size
-        tl.store(
-            partial_ptr + pid * width + cols, tl.sum(bits, axis=0).to(tl.int64), mask=cols < num_experts
+        bits = tl.load(routing_ptr + rows[:, None] * num_experts + cols[None, :], mask=mask, other=0).to(
+            tl.int32
         )
+        width = num_experts + ep_size
+        tl.store(partial_ptr + pid * width + cols, tl.sum(bits, axis=0).to(tl.int64), mask=cols < num_experts)
         dest = cols // num_local_experts
         for d in tl.static_range(ep_size):
             hit = tl.sum(tl.where(dest[None, :] == d, bits, 0), axis=1) > 0
@@ -453,9 +434,7 @@ if triton is not None:
         experts = tl.arange(0, experts_pow2)
         expert_counts = tl.load(expert_counts_ptr + experts, mask=experts < num_local_experts, other=0)
         safe_expert = tl.where(valid, expert, 0)
-        base = tl.sum(
-            tl.where(experts[None, :] < safe_expert[:, None], expert_counts[None, :], 0), axis=1
-        )
+        base = tl.sum(tl.where(experts[None, :] < safe_expert[:, None], expert_counts[None, :], 0), axis=1)
         expert_row = base + rank.to(tl.int64)
         flat = row * topk + slot
         tl.store(wire_to_expert_rows_ptr + flat, tl.where(valid, expert_row, -1), mask=in_rows)
@@ -497,9 +476,7 @@ if triton is not None:
         rank = tl.load(rank_ptr + flat, mask=valid, other=0).to(tl.int64)
         experts = tl.arange(0, experts_pow2)
         expert_counts = tl.load(expert_counts_ptr + experts, mask=experts < num_local_experts, other=0)
-        base_e = tl.sum(
-            tl.where(experts[None, :] < safe_expert[:, None], expert_counts[None, :], 0), axis=1
-        )
+        base_e = tl.sum(tl.where(experts[None, :] < safe_expert[:, None], expert_counts[None, :], 0), axis=1)
         expert_row = base_e + rank
         tl.store(
             wire_to_expert_rows_ptr + flat,
@@ -507,9 +484,7 @@ if triton is not None:
             mask=kmask,
         )
         tl.store(expert_wire_rows_ptr + expert_row, row.to(tl.int64), mask=valid)
-        prob = tl.load(
-            probs_ptr + row * probs_stride_0 + ks * probs_stride_1, mask=valid, other=0.0
-        )
+        prob = tl.load(probs_ptr + row * probs_stride_0 + ks * probs_stride_1, mask=valid, other=0.0)
         tl.store(expert_probs_ptr + expert_row, prob.to(tl.float32), mask=valid)
 
     @triton.jit
@@ -539,9 +514,7 @@ if triton is not None:
                 mask=hidden_mask & valid,
                 other=0.0,
             )
-            probability = tl.load(
-                wire_prob_ptr + wire_row * wire_prob_stride + slot, mask=valid, other=0.0
-            )
+            probability = tl.load(wire_prob_ptr + wire_row * wire_prob_stride + slot, mask=valid, other=0.0)
             # Round each weighted product to the activation dtype before the sum,
             # matching the eager expression the stock dispatcher produces.
             product = (expert_value * probability).to(output_ptr.dtype.element_ty)
@@ -570,9 +543,7 @@ if triton is not None:
         expert_row = tl.load(wire_to_expert_rows_ptr + assignment)
         valid = expert_row >= 0
         safe_expert_row = tl.where(valid, expert_row, 0)
-        probability = tl.load(
-            wire_prob_ptr + wire_row * wire_prob_stride + slot, mask=valid, other=0.0
-        )
+        probability = tl.load(wire_prob_ptr + wire_row * wire_prob_stride + slot, mask=valid, other=0.0)
         accumulator = tl.zeros((block_size,), dtype=tl.float32)
         columns = tl.arange(0, block_size)
         for block in tl.static_range(0, (hidden_size + block_size - 1) // block_size):
@@ -592,9 +563,7 @@ if triton is not None:
                 mask=hidden_mask & valid,
             )
             accumulator += (grad_output * expert_value).to(tl.float32)
-        tl.store(
-            grad_prob_ptr + wire_row * grad_prob_stride + slot, tl.sum(accumulator, axis=0), mask=valid
-        )
+        tl.store(grad_prob_ptr + wire_row * grad_prob_stride + slot, tl.sum(accumulator, axis=0), mask=valid)
 
     @triton.jit
     def _restore_token_dedup_kernel(
@@ -645,9 +614,7 @@ class _PackTokenDedup(torch.autograd.Function):
         num_wire_rows = wire_tokens.numel()
         hidden_size = hidden_states.shape[1]
         topk = wire_experts.shape[1]
-        output_width = dedup_payload_width(
-            hidden_size, topk, hidden_states.element_size()
-        )
+        output_width = dedup_payload_width(hidden_size, topk, hidden_states.element_size())
         ctx.hidden_shape = hidden_states.shape
         ctx.prob_shape = probs.shape
         ctx.prob_dtype = probs.dtype
@@ -670,9 +637,7 @@ class _PackTokenDedup(torch.autograd.Function):
                 dim=1,
             )
             if payload.shape[1] != output_width:
-                payload = torch.nn.functional.pad(
-                    payload, (0, output_width - payload.shape[1])
-                )
+                payload = torch.nn.functional.pad(payload, (0, output_width - payload.shape[1]))
             return payload
 
         output = hidden_states.new_empty((num_wire_rows, output_width))
@@ -829,9 +794,7 @@ class _PermuteTokenDedup(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (expert_row_to_wire_rank,) = ctx.saved_tensors
-        grad_expert_output = grad_output.index_select(
-            0, expert_row_to_wire_rank
-        )
+        grad_expert_output = grad_output.index_select(0, expert_row_to_wire_rank)
         return grad_expert_output, None, None
 
 
@@ -910,8 +873,14 @@ class _WeightedReduceTokenDedup(torch.autograd.Function):
             block_size = 1024
             grid = (num_wire_rows, triton.cdiv(hidden_size, block_size))
             _weighted_reduce_token_dedup_kernel[grid](
-                expert_output, wire_to_expert_rows, wire_probs, output, wire_probs.stride(0),
-                hidden_size=hidden_size, topk=topk, block_size=block_size,
+                expert_output,
+                wire_to_expert_rows,
+                wire_probs,
+                output,
+                wire_probs.stride(0),
+                hidden_size=hidden_size,
+                topk=topk,
+                block_size=block_size,
             )
         return output
 
@@ -925,9 +894,17 @@ class _WeightedReduceTokenDedup(torch.autograd.Function):
         if num_wire_rows:
             grad_output = grad_output.contiguous()
             _weighted_reduce_token_dedup_backward_kernel[(num_wire_rows * topk,)](
-                grad_output, expert_output, wire_to_expert_rows, wire_probs, grad_expert, grad_prob,
-                wire_probs.stride(0), grad_prob.stride(0),
-                hidden_size=hidden_size, topk=topk, block_size=1024,
+                grad_output,
+                expert_output,
+                wire_to_expert_rows,
+                wire_probs,
+                grad_expert,
+                grad_prob,
+                wire_probs.stride(0),
+                grad_prob.stride(0),
+                hidden_size=hidden_size,
+                topk=topk,
+                block_size=1024,
             )
         return grad_expert, None, grad_prob
 
@@ -997,7 +974,11 @@ class _UnpackTokenDedupPayload(torch.autograd.Function):
         elif grad_expert_probs is not None and num_rows:
             valid = wire_to_expert_rows >= 0
             grad = grad_expert_probs.index_select(0, wire_to_expert_rows.clamp(min=0).reshape(-1))
-            grad = torch.where(valid, grad.view_as(wire_to_expert_rows), torch.zeros((), dtype=grad.dtype, device=grad.device))
+            grad = torch.where(
+                valid,
+                grad.view_as(wire_to_expert_rows),
+                torch.zeros((), dtype=grad.dtype, device=grad.device),
+            )
             grad_payload[:, hidden_size + topk : hidden_size + 2 * topk].copy_(grad)
         return grad_payload, None, None, None, None, None, None
 
@@ -1015,7 +996,12 @@ def unpack_token_dedup_payload(
     backward into the payload gradient. ``probs`` is the per-expert-row probability
     vector, or with ``return_wire_probs`` the ``[R, K]`` wire-row probabilities."""
     return _UnpackTokenDedupPayload.apply(
-        payload, expert_wire_rows, wire_to_expert_rows, expert_probs, hidden_size, topk,
+        payload,
+        expert_wire_rows,
+        wire_to_expert_rows,
+        expert_probs,
+        hidden_size,
+        topk,
         return_wire_probs,
     )
 
@@ -1054,9 +1040,7 @@ def permute_token_dedup_expert_output(
     expert_row_to_wire_rank: torch.Tensor,
 ) -> torch.Tensor:
     """Restore wire order without the atomic backward of ``index_select``."""
-    return _PermuteTokenDedup.apply(
-        expert_output, wire_to_expert_row, expert_row_to_wire_rank
-    )
+    return _PermuteTokenDedup.apply(expert_output, wire_to_expert_row, expert_row_to_wire_rank)
 
 
 def reduce_token_dedup_expert_output(
@@ -1083,9 +1067,7 @@ def fused_index_build_available(device: torch.device) -> bool:
     return triton is not None and device.type == "cuda"
 
 
-def column_prefix_sum(
-    x: torch.Tensor, counts: torch.Tensor | None = None, block: int = 1024
-) -> torch.Tensor:
+def column_prefix_sum(x: torch.Tensor, counts: torch.Tensor | None = None, block: int = 1024) -> torch.Tensor:
     """Inclusive prefix sum over rows of a row-major bool/uint8 ``[n_rows, ncols]``
     matrix, as int32, with a two-pass block scan (no global scan kernel).
     ``counts`` may supply the per-``block`` column sums (``[num_blocks, ncols]``,
@@ -1102,7 +1084,14 @@ def column_prefix_sum(
                 x8, counts, n_rows, ncols=ncols, cols_pow2=cols_pow2, block=block
             )
         _column_scan_kernel[(num_blocks,)](
-            x8, counts, out, n_rows, counts.stride(0), ncols=ncols, cols_pow2=cols_pow2, block=block,
+            x8,
+            counts,
+            out,
+            n_rows,
+            counts.stride(0),
+            ncols=ncols,
+            cols_pow2=cols_pow2,
+            block=block,
             blocks_pow2=triton.next_power_of_2(num_blocks),
         )
     return out
@@ -1145,7 +1134,12 @@ def segment_ranks(keys: torch.Tensor, num_keys: int) -> torch.Tensor:
     if n:
         _segment_count_kernel[(num_blocks,)](keys, counts, n, num_keys=num_keys, block=block)
         _segment_rank_kernel[(num_blocks,)](
-            keys, counts, rank, n, num_keys=num_keys, block=block,
+            keys,
+            counts,
+            rank,
+            n,
+            num_keys=num_keys,
+            block=block,
             blocks_pow2=triton.next_power_of_2(num_blocks),
         )
     return rank
@@ -1241,15 +1235,28 @@ def build_wire_recv_index(
             block_pow2=triton.next_power_of_2(rows_per_block * topk),
         )
         _recv_count_kernel[(num_blocks,)](
-            received_experts, counts, num_rows,
-            received_experts.stride(0), received_experts.stride(1), **common,
+            received_experts,
+            counts,
+            num_rows,
+            received_experts.stride(0),
+            received_experts.stride(1),
+            **common,
         )
         _recv_rank_index_kernel[(num_blocks,)](
-            received_experts, counts, tokens_per_local_expert, received_probs,
-            wire_to_expert_rows, expert_wire_rows, expert_probs, num_rows,
-            received_experts.stride(0), received_experts.stride(1),
-            received_probs.stride(0), received_probs.stride(1),
+            received_experts,
+            counts,
+            tokens_per_local_expert,
+            received_probs,
+            wire_to_expert_rows,
+            expert_wire_rows,
+            expert_probs,
+            num_rows,
+            received_experts.stride(0),
+            received_experts.stride(1),
+            received_probs.stride(0),
+            received_probs.stride(1),
             experts_pow2=triton.next_power_of_2(num_local_experts),
-            blocks_pow2=triton.next_power_of_2(num_blocks), **common,
+            blocks_pow2=triton.next_power_of_2(num_blocks),
+            **common,
         )
     return wire_to_expert_rows, expert_wire_rows, expert_probs

@@ -165,7 +165,9 @@ class TestBuildArgsPatch:
         ],
     )
     def test_rejects_unsupported_settings(self, params, backend_override):
-        from primus.backends.megatron.patches.moe_patches.token_dedup_patches import patch_token_dedup_args
+        from primus.backends.megatron.patches.moe_patches.token_dedup_patches import (
+            patch_token_dedup_args,
+        )
 
         ctx = _fake_ctx(params, {**_MEGATRON_DEFAULTS, **backend_override})
         with pytest.raises(ValueError):
@@ -173,7 +175,9 @@ class TestBuildArgsPatch:
 
     def test_reads_dispatcher_type_from_backend_defaults(self):
         """Keys the YAML never set must come from the Megatron defaults, not fail closed."""
-        from primus.backends.megatron.patches.moe_patches.token_dedup_patches import patch_token_dedup_args
+        from primus.backends.megatron.patches.moe_patches.token_dedup_patches import (
+            patch_token_dedup_args,
+        )
 
         patch_token_dedup_args(_fake_ctx(dict(moe_token_dedup=True), _MEGATRON_DEFAULTS))
 
@@ -250,8 +254,14 @@ if torch.cuda.is_available():
     from megatron.core.transformer.transformer_config import TransformerConfig
     from megatron.training.global_vars import set_args
     from megatron.training.initialize import _set_random_seed
-    from torch.testing._internal.common_distributed import MultiProcessTestCase, skip_if_lt_x_gpu
-    from torch.testing._internal.common_utils import instantiate_parametrized_tests, parametrize
+    from torch.testing._internal.common_distributed import (
+        MultiProcessTestCase,
+        skip_if_lt_x_gpu,
+    )
+    from torch.testing._internal.common_utils import (
+        instantiate_parametrized_tests,
+        parametrize,
+    )
 
     from primus.backends.megatron.core.transformer.moe.token_dedup_dispatcher import (
         PrimusDedupAlltoAllTokenDispatcher,
