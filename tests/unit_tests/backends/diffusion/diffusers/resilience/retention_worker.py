@@ -18,6 +18,7 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models a
 from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (
     build_loop,
     make_batch,
+    sharded_ext,
 )
 
 CRASH_AT = 4  # micro-batch index at which the "crash" run raises (after the saves of steps 1..4 were started)
@@ -52,7 +53,6 @@ def _run(rank, world, out, mode, steps, device):
     )
     from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
     from primus.backends.diffusion.diffusers.engine import DiffusersEngine, EngineConfig
-    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
     from primus.backends.diffusion.diffusers.resilience.checkpoint import (
         AsyncCheckpointCallback,
     )
@@ -64,9 +64,12 @@ def _run(rank, world, out, mode, steps, device):
     try:
         torch.manual_seed(0)
         engine = DiffusersEngine(
-            tm.tiny_wan(0), EngineConfig(lr=3e-3, device=device), extension_points=ExtensionPoints()
+            tm.tiny_wan(0), EngineConfig(lr=3e-3, device=device), extension_points=sharded_ext()
         )
         engine.initialize()
+        assert (
+            world == 1 or engine._is_fsdp()
+        ), "the engine must shard the model for these tests to mean anything"
         engine.async_checkpoint = True
         ext = engine.extension_points
         ext.add_step_callback(AsyncCheckpointCallback(True, log=lambda m: None))
