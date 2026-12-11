@@ -93,6 +93,8 @@ def create_sft_datasets_provider() -> Callable:
                 train_val_test_num_samples=train_val_test_num_samples,
                 max_image_patches=int(getattr(args, "sft_max_image_patches", 16384) or 16384),
                 valid_dataset_name=getattr(args, "sft_valid_dataset_name", None),
+                chat_template_kwargs=getattr(args, "sft_chat_template_kwargs", None),
+                shuffle_seed=getattr(args, "seed", None),
             )
 
         return build_train_valid_test_datasets(

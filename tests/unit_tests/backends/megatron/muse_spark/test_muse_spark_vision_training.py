@@ -186,20 +186,35 @@ def test_the_forward_step_drops_the_image_padding():
     assert none == {"pixel_values": None, "image_grid_thw": None}
 
 
+class _FakeTokenizer:
+    """Characters as tokens (code % 50 + 10); ``|`` is the end of turn (id 3)."""
+
+    eos_token_id, pad_token_id = 2, 0
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [3 if ch == "|" else 10 + ord(ch) % 50 for ch in text]}
+
+
 class _FakeProcessor:
-    """Two image tokens per image; text tokens are the characters' codes (pad 0, eos 2)."""
+    """Muse Spark's layout in miniature: ``U:<image>question A:answer|`` (``|`` ends the turn);
+    two image tokens per image."""
 
     image_token = "<|patch|>"
 
     def __init__(self):
-        self.tokenizer = SimpleNamespace(eos_token_id=2, pad_token_id=0)
+        self.tokenizer = _FakeTokenizer()
+        self.seen_kwargs = []
 
-    def apply_chat_template(self, msgs, add_generation_prompt=True, tokenize=False):
-        return f"U:<|patch|>{msgs[0]['content'][1]['text']}|A:"
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, **kw):
+        self.seen_kwargs.append(kw)
+        text = f"U:<|patch|>{msgs[0]['content'][1]['text']} A:"
+        if len(msgs) > 1:
+            text += msgs[1]["content"][0]["text"] + "|"
+        return text
 
     def __call__(self, images, text, return_tensors="pt"):
         t = text[0].replace(self.image_token, "\x01\x01")
-        ids = [IMAGE if ch == "\x01" else 10 + ord(ch) % 50 for ch in t]
+        ids = [IMAGE if ch == "\x01" else self.tokenizer(ch)["input_ids"][0] for ch in t]
         return {
             "input_ids": torch.tensor([ids]),
             "pixel_values": torch.ones(8, 6),
@@ -207,37 +222,85 @@ class _FakeProcessor:
         }
 
 
-def test_the_image_qa_dataset_supervises_the_answer_only(tmp_path, monkeypatch):
+def test_the_image_qa_dataset_supervises_the_answer_and_the_end_of_turn(tmp_path, monkeypatch):
     import transformers
     from PIL import Image
 
     from primus.backends.megatron.sft.image_qa_dataset import ImageQASFTDataset
 
     Image.new("RGB", (8, 8)).save(tmp_path / "a.png")
-    (tmp_path / "d.jsonl").write_text('{"image": "a.png", "question": "q?", "answer": "ok"}\n')
-    monkeypatch.setattr(
-        transformers.AutoProcessor, "from_pretrained", staticmethod(lambda p: _FakeProcessor())
+    (tmp_path / "d.jsonl").write_text(
+        '{"image": "a.png", "question": "q?", "answer": "ok", "answers": ["ok"]}\n'
     )
+    proc = _FakeProcessor()
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", staticmethod(lambda p: proc))
     ds = ImageQASFTDataset(
-        str(tmp_path / "d.jsonl"), "/hf", max_seq_length=16, num_samples=3, max_image_patches=10
+        str(tmp_path / "d.jsonl"),
+        "/hf",
+        max_seq_length=16,
+        num_samples=3,
+        max_image_patches=10,
+        chat_template_kwargs='{"current_date": "2026-01-04"}',
     )
     assert len(ds) == 3  # repeated up to the requested samples
     s = ds[2]
-    prompt = len("U:") + 2 + len("q?|A:")  # the image's 2 tokens in the prompt
+    tok = proc.tokenizer
+    prompt = len("U:") + 2 + len("q? A:")  # the image's 2 tokens in the prompt
     ids = s["input_ids"].tolist()
-    assert ids[prompt : prompt + 3] == [10 + ord("o") % 50, 10 + ord("k") % 50, 2]  # answer + eos
+    assert ids[prompt : prompt + 3] == tok("ok|")["input_ids"]  # the answer and the end of turn
     assert ids[prompt + 3 :] == [0] * (16 - prompt - 3)
     assert s["labels"][:-1].tolist() == ids[1:]
-    # label space: positions whose next token is the answer or the eos
+    # label space: positions whose next token is the answer or the end of turn
     assert [i for i, v in enumerate(s["loss_mask"].tolist()) if v] == list(range(prompt - 1, prompt + 2))
     assert (
         s["pixel_values"].shape == (10, 6)
         and int(s["image_patches"]) == 8
         and s["pixel_values"][8:].eq(0).all()
     )
-    assert s["image_grid_thw"].tolist() == [1, 2, 4]
+    assert s["image_grid_thw"].tolist() == [1, 2, 4] and int(s["index"]) == 0
+    assert all(kw == {"current_date": "2026-01-04"} for kw in proc.seen_kwargs)
+    # generation: the same prompt, stopping at the end of turn
+    p_ids, pv, grid, row = ds.encode_prompt(0)
+    assert p_ids.tolist() == ids[:prompt] and row["answers"] == ["ok"] and ds.end_of_turn_ids() == [3]
     with pytest.raises(ValueError, match="cannot be cut"):
         ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", max_seq_length=8, num_samples=1)[0]
+
+
+def test_the_training_order_is_a_seeded_permutation_per_epoch(tmp_path, monkeypatch):
+    import transformers
+    from PIL import Image
+
+    from primus.backends.megatron.sft.image_qa_dataset import ImageQASFTDataset
+
+    Image.new("RGB", (8, 8)).save(tmp_path / "a.png")
+    rows = "".join(f'{{"image": "a.png", "question": "q{i}", "answer": "a"}}\n' for i in range(7))
+    (tmp_path / "d.jsonl").write_text(rows)
+    monkeypatch.setattr(
+        transformers.AutoProcessor, "from_pretrained", staticmethod(lambda p: _FakeProcessor())
+    )
+
+    def order(seed, epochs=3):
+        ds = ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", 32, 21, 10, shuffle_seed=seed)
+        return [ds.row_index(i) for i in range(7 * epochs)]
+
+    plain = order(None)
+    assert plain == list(range(7)) * 3
+    a, b = order(1234), order(1234)
+    assert a == b  # reproducible from the seed
+    epochs = [a[i * 7 : (i + 1) * 7] for i in range(3)]
+    assert all(sorted(e) == list(range(7)) for e in epochs)  # every row once per epoch
+    assert len({tuple(e) for e in epochs}) > 1 and a != order(4321)
+    ds = ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", 32, 21, 10, shuffle_seed=1234)
+    assert int(ds[3]["index"]) == a[3]  # the sample carries its file row
+
+
+def test_the_template_kwargs_take_a_namespace_json_or_nothing():
+    from primus.backends.megatron.sft.image_qa_dataset import parse_template_kwargs
+
+    assert parse_template_kwargs(None) == {} and parse_template_kwargs(" ") == {}
+    assert parse_template_kwargs('{"a": 1}') == {"a": 1} == parse_template_kwargs(SimpleNamespace(a=1))
+    with pytest.raises(ValueError, match="must be a dict"):
+        parse_template_kwargs("[1]")
 
 
 def test_the_memory_check_counts_a_trainable_tower():

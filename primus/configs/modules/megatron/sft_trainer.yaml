@@ -73,6 +73,7 @@ sft_dataset_split: "train"
 sft_image_processor_path: null    # the model's HF directory (null: tokenizer_model)
 sft_max_image_patches: 16384
 sft_valid_dataset_name: null      # an image_qa validation file (null: no validation set)
+sft_chat_template_kwargs: null    # JSON object passed to the processor's chat template (pin its date inputs)
 
 # Sequence packing: concatenate multiple short samples into a single
 # max_seq_length sequence. Big throughput win on short-sample datasets such
