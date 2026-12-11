@@ -1,0 +1,183 @@
+# Muse Spark Open TextVQA SFT (MLPerf Training reference, Primus)
+
+Reference implementation of the proposed MLPerf Training benchmark: supervised fine-tuning of
+**meta-models/Muse-Spark-Open-816B-A42B** on **TextVQA** image question answering, on Primus's
+native Megatron backend.
+
+| | |
+|---|---|
+| Model | `meta-models/Muse-Spark-Open-816B-A42B` @ `0fb02478b02565b2ce7fc57e6051c91172774ac9` (822B parameters, MoE text decoder + 50-layer vision tower; the audio tower is not built) |
+| Trained | the language model, the vision tower and its projector (`muse_spark_vision_trainable: true`) |
+| Data | `facebook/textvqa` (CC BY 4.0), parquet conversion @ `adeddaaa993f9f09c7ba460762c03628f37aa298`: 34,602 train / 5,000 validation questions |
+| Loss | cross entropy on the answer tokens and the end of the assistant turn |
+| Optimizer | AdamW (Megatron `adam`, decoupled weight decay 0.1, betas 0.9 / 0.95), cosine schedule |
+| Quality metric | TextVQA accuracy (the standard soft VQA accuracy, TextVQA's answer normalization) of greedy answers on the validation set |
+| Target | **not set yet** (after the convergence pilots); `TARGET_ACCURACY` |
+
+## Status
+
+| Piece | State |
+|---|---|
+| Single node, 4-layer cut (`config_MI355X_1x8x1_cut4.sh`) | **Runs end to end** (tested on 8x MI325X): conversion with the vision tower, trainable tower, TextVQA data, evaluation by generation, MLLOG |
+| Full model, 16 nodes (`config_MI355X_16x8x1.sh`) | **Provisional, not run**: layout from the memory check, schedule and target wait for the pilots |
+| Quality target | not set; the zero-shot accuracy of the released model and the pilots decide it |
+
+The checks behind the implementation (each against Hugging Face `transformers` 5.20, the
+numerical reference) are listed under [Validation](#validation).
+
+## Files
+
+- `configs/MI355X/muse_spark_open_textvqa_sft.yaml`: the experiment (`post_trainer`, native Megatron
+  SFT, `sft_conversation_format: image_qa`). Values that differ between systems come from the
+  config script's environment.
+- `config_MI355X_1x8x1_cut4.sh`: one node, a 4-layer cut of the checkpoint (development and CI size).
+- `config_MI355X_16x8x1.sh`: the full model on 16 nodes (provisional).
+- `run_with_docker.sh`: host-side launcher, N timed trials in one container (as the other recipes).
+- `run_and_time.sh`: the timed run inside the container (`primus-cli direct -- train posttrain`).
+- `runtime_tunables.sh`: optional host tuning before each trial (`RUN_RUNTIME_TUNABLES=1`).
+- `scripts/prepare_textvqa.py`: downloads and checks the pinned TextVQA, writes images and JSONL.
+- `scripts/make_hf_cut.py`: a depth cut of the checkpoint, downloading only the kept tensors.
+- `scripts/hf_textvqa_eval.py`: the same evaluation with Hugging Face (zero-shot baseline, cross-check).
+
+The code it uses: `primus/backends/megatron/sft/image_qa_dataset.py` (data),
+`sft/image_qa_eval.py` and `patches/image_qa_eval_patches.py` (evaluation by generation),
+`sft/vqa_metric.py` (metric and answer rule), `patches/mlperf_logging_patches.py` (MLLOG), and the
+Muse Spark model with its vision tower (`primus/backends/megatron/core/models/muse_spark/`).
+
+## 1. Data and model
+
+Everything goes under one host directory, mounted at `/data` in the container.
+
+```bash
+export DATADIR=/data/mlperf_muse_spark_open
+# TextVQA: ~7 GB of parquet, checked against the pinned sha256s; ~7 GB of images and JSONL
+python examples/mlperf/muse_spark_open/scripts/prepare_textvqa.py --out ${DATADIR}/textvqa
+# single node: a 4-layer cut (~116 GB of the 1.6 TB checkpoint; HF_TOKEN with access to the model)
+HF_TOKEN=... python examples/mlperf/muse_spark_open/scripts/make_hf_cut.py \
+    --out ${DATADIR}/Muse-Spark-Open-816B-A42B-cut4 --layers 4
+```
+
+The scripts need `huggingface_hub`, `pyarrow`, `requests` and Pillow (all in `rocm/primus:v26.9`).
+
+**TextVQA preparation.** Each question becomes one row
+`{question_id, image, question, answer, answers}`: `answers` are the 10 human answers (for the
+accuracy), `answer` is the training target, chosen by a fixed rule
+(`vqa_metric.training_answer`): the most frequent answer after TextVQA's normalization, ties to
+the earliest, written as its first raw occurrence. `manifest.json` records the revision, the
+shard checksums, the row counts and the JSONL checksums. Expected:
+
+| split | rows | images | `jsonl_sha256` (first 16) |
+|---|---|---|---|
+| train | 34,602 | 21,953 | `efedf97b0e4fb953` |
+| validation | 5,000 | 3,166 | `5439f4eda788568e` |
+
+**Prompt.** Muse Spark's own processor and chat template build every sample: the user turn holds
+the image and the question, the assistant turn the answer, ended by the template's `<|eot|>`.
+The template's inputs from the environment are pinned
+(`sft_chat_template_kwargs: {"current_date": "2026-01-04", "reasoning_effort": "low"}`; its
+default date is the day of the run), so the tokens are the same every day. Image tokens: Muse Spark's processor gives an image up to 4,096
+tokens (14-pixel patches, merged 2 x 2). 99 % of TextVQA's images are at most 1 MP (at most about
+1,340 tokens), but a few are up to 24 MP; `sft_image_max_tokens: 1600` caps an image's tokens (the
+processor resizes it down: 7 training and 4 validation images), so the system prompt, the image,
+the question and the answer always fit in `seq_length` 2048.
+
+**Data order.** The training rows are read in a seeded permutation per epoch (seed: the run's
+`SEED`), the validation rows in file order.
+
+## 2. Run
+
+```bash
+export DATADIR=/data/mlperf_muse_spark_open
+export LOGDIR=${DATADIR}/results
+export DGXSYSTEM=MI355X_1x8x1_cut4          # or MI355X_16x8x1 (multi-node launcher: not provided yet)
+export CONT=rocm/primus:v26.9
+export NEXP=1                               # timed trials
+# export SEED=1234                          # same seed for every trial (default: random per trial)
+bash examples/mlperf/muse_spark_open/run_with_docker.sh
+```
+
+The first trial converts the checkpoint (the posttrain hook, with the vision tower) into
+`${DATADIR}/megatron_checkpoints/`; later trials reuse that conversion. The container gets
+`transformers==5.20.0` (Muse Spark support) and `mlperf-logging` (`MLPERF_LOGGING_REF`).
+
+Inside an existing container (as `run_with_docker.sh` does):
+
+```bash
+source /workspace/Primus/examples/mlperf/muse_spark_open/config_MI355X_1x8x1_cut4.sh
+MUSE_SPARK_HF_PATH=/data/Muse-Spark-Open-816B-A42B-cut4 TEXTVQA_DIR=/data/textvqa \
+    bash /workspace/Primus/examples/mlperf/muse_spark_open/run_and_time.sh
+```
+
+Useful overrides (environment, read by the config scripts):
+
+| Variable | Meaning |
+|---|---|
+| `PRIMUS_TRAIN_ITERS`, `PRIMUS_GLOBAL_BATCH_SIZE`, `PRIMUS_LR`, `PRIMUS_MIN_LR`, `PRIMUS_LR_WARMUP_ITERS` | schedule |
+| `PRIMUS_EVAL_INTERVAL`, `PRIMUS_EVAL_SAMPLES` (0: all 5,000) | evaluation cadence and size |
+| `TARGET_ACCURACY` | the quality target (the run stops at the first evaluation that reaches it) |
+| `PRIMUS_TP`, `PRIMUS_PP`, `PRIMUS_EP`, `PRIMUS_SP` | layout |
+| `EXTRA_ARGS` | more Primus CLI overrides, e.g. `--sft_eval_predictions_dir /results/predictions`, `--skip_train true` (evaluation only: the zero-shot baseline), `--save <dir> --save_interval N` |
+
+## 3. Evaluation
+
+After every evaluation step (`eval_interval`), the training model answers the validation
+questions by greedy decoding (at most 16 new tokens, stopping at `<|eot|>` or EOS) through
+Megatron's forward-only pipeline schedule, so any TP / PP / EP layout the training uses works.
+The answers are scored with TextVQA's soft accuracy (`min(#matching human answers / 3, 1)`,
+averaged over the 10 leave-one-out subsets, after TextVQA's answer normalization) and logged as
+`eval_accuracy`; the teacher-forced validation loss is logged too. The run stops at the first
+evaluation that reaches `TARGET_ACCURACY` (`run_stop` `success`), else at `train_iters`
+(`run_stop` `aborted`).
+
+`scripts/hf_textvqa_eval.py` runs the same evaluation with Hugging Face `transformers` (same
+prompts, stops, limit and metric), for the zero-shot baseline of the released model and as a
+cross-check of the Primus evaluation:
+
+```bash
+python examples/mlperf/muse_spark_open/scripts/hf_textvqa_eval.py \
+    --model /data/Muse-Spark-Open-816B-A42B-cut4 --data /data/textvqa/validation.jsonl \
+    --samples 128 --predictions hf.jsonl
+```
+
+## 4. MLPerf logging
+
+`mlperf_mode: true` installs `patches/mlperf_logging_patches.py`: `:::MLLOG` lines on stdout and
+in `MLLOG_OUTPUT_FILE` (`/results/mlperf_logging.out`): `init_start`, `submission_*`
+(`submission_benchmark: muse_spark_open`), `target_accuracy`, `seed`, the hyperparameters,
+`init_stop` / `run_start`, `tracked_stats` (train loss), `block_*`, `eval_start` /
+`eval_accuracy` / `eval_stop`, `throughput`, and `run_stop`. MLPerf's compliance checker has no
+ruleset for this benchmark yet (`CHECK_COMPLIANCE=1` runs it, non-blocking).
+
+## Validation
+
+On 8x MI325X, `rocm/primus:v26.9`, transformers 5.20, the 4-layer cut of the released checkpoint
+unless stated:
+
+- **Vision tower against HF** (`get_image_features`): 50 TextVQA validation images, fp32 median
+  relative error 2.0e-5 (HF's own eager-vs-sdpa floor 1.8e-5), bf16 within HF's bf16 floor.
+- **Image-conditioned log-probabilities** against HF: max abs error 1.7e-5, 85/85 top-5.
+- **Training forward against HF**: the iteration-1 loss of 8 TextVQA samples is 15.07680 in
+  Primus and 15.07500 in HF fp32 (15.07264 in HF bf16); the same loss at TP 1, TP 2 + SP, TP 4,
+  PP 2.
+- **Vision-tower gradients against HF** (small config, 2–4 GPUs): every gradient shard equal to
+  HF's (≤ 1.5e-6 relative) at TP 1 / 2 / 4, with and without sequence parallelism, with the
+  `local` and `te` linear backends.
+- **Checkpoint save and resume** with optimizer states (TP 1, and TP 2 + PP 2 + EP 4): the
+  resumed steps equal the original run's.
+- **Evaluation by generation against HF** (128 validation rows, the untrained cut, 16 new
+  tokens): against HF fp32, Primus bf16 decodes as closely as HF's own bf16 (first token equal on
+  117 / 128 rows vs HF bf16's 119; mean common prefix 8.8 of 16 tokens, the same as HF bf16's);
+  PP 2 decodes token for token as TP 1. (An untrained cut's top tokens are near ties, so bf16
+  rounding alone changes some answers.)
+- **The recipe** (`config_MI355X_1x8x1_cut4.sh`, the full TextVQA training set, GBS 32,
+  100 steps): train loss 13.5 -> 5.0; TextVQA accuracy on 512 validation rows 5.4 % at step 50,
+  5.8 % at step 100 (a 4-layer cut learns the answer prior: mostly "yes"); one `eval_accuracy` per
+  evaluation, `run_stop` `aborted` at `train_iters`. With `TARGET_ACCURACY=0.03` the run stops at
+  the first evaluation that reaches it (step 25, `run_stop` `success`).
+- **The launcher**: `run_with_docker.sh` on the host (container, pinned packages, conversion on
+  the first trial, the timed run, `RESULT` line, MLLOG artifacts, the host's `SEED`).
+- **Data and cut scripts**: `prepare_textvqa.py` reproduces the counts and checksums above;
+  `make_hf_cut.py --layers 1` gives the expected config and tensors, byte-identical to the same
+  tensors of the 4-layer cut.
+
+The full model has not been trained or evaluated in Primus yet (it needs the 16-node allocation).

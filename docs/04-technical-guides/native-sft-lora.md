@@ -46,6 +46,7 @@ For a model with a vision tower (Muse Spark with `muse_spark_vision: true`), SFT
 - **Order:** the training rows are read in a new seeded permutation every epoch (the run's `seed`), the validation rows in file order.
 - **Batches:** one image per sample, padded to `sft_max_image_patches` patch rows (default 16384) so the default collate stacks it; the forward step drops the padding and passes the images to the model in batch order. Not supported yet: sequence packing and context parallelism.
 - **Training the tower:** `muse_spark_vision_trainable: true` trains the vision tower and projector with the language model (see the parameters reference).
+- **Evaluation by generation:** with `sft_eval_generation: true`, every evaluation (the periodic one, the one after training, and a `skip_train` run's) is followed by greedy decoding of the validation rows (`sft_eval_generation_samples`, 0: all; at most `sft_eval_max_new_tokens`; stopping at the template's end of turn or EOS) through Megatron's forward-only pipeline schedule (any TP / PP / EP layout), and their TextVQA accuracy (`sft/vqa_metric.py`: TextVQA's answer normalization and soft accuracy; the rows need the human `answers`). `sft_eval_predictions_dir` keeps the answers as JSONL. With `mlperf_mode: true` and `mlperf_target_accuracy`, the MLPerf logging patch logs it as `eval_accuracy` and stops the run at the target. The MLPerf recipe is `examples/mlperf/muse_spark_open/`.
 
 ---
 

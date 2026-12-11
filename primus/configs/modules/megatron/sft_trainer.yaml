@@ -75,6 +75,12 @@ sft_max_image_patches: 16384
 sft_valid_dataset_name: null      # an image_qa validation file (null: no validation set)
 sft_chat_template_kwargs: null    # JSON object passed to the processor's chat template (pin its date inputs)
 sft_image_max_tokens: null        # cap on an image's tokens (the processor resizes it down; null: its default)
+# image_qa evaluation by generation (patches/image_qa_eval_patches.py): after every evaluation,
+# greedy answers for the sft_valid_dataset_name rows and their TextVQA accuracy.
+sft_eval_generation: false
+sft_eval_generation_samples: 0    # rows decoded (0: all)
+sft_eval_max_new_tokens: 16
+sft_eval_predictions_dir: null    # per-rank predictions as JSONL (null: none)
 
 # Sequence packing: concatenate multiple short samples into a single
 # max_seq_length sequence. Big throughput win on short-sample datasets such

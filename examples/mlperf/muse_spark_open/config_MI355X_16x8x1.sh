@@ -1,0 +1,58 @@
+#!/bin/bash
+# MLPerf Muse Spark Open TextVQA SFT: the full model on 16 nodes x 8 MI355X (128 GPUs).
+# PROVISIONAL: not run yet (no multi-node allocation so far). The layout is the smallest the
+# Muse Spark memory check fits with the trainable vision tower: TP 8, PP 2, EP 64 (DP 8), about
+# 124 GB of model states per GPU (weights, grads, distributed-optimizer states; activations
+# not counted). The schedule (GBS, LR, iterations, eval cadence) and TARGET_ACCURACY wait for
+# the convergence pilots (README.md, "Status").
+export DGXSYSTEM=${DGXSYSTEM:-MI355X_16x8x1}
+export GPUS_PER_NODE=8
+export NNODES=${NNODES:-16}
+export NODE_RANK=${NODE_RANK:-0}
+export MASTER_ADDR=${MASTER_ADDR:-localhost}
+export MASTER_PORT=${MASTER_PORT:-29512}
+export PRIMUS_PATH=${PRIMUS_PATH:-/workspace/Primus}
+export PYTHONPATH="${PRIMUS_PATH}:${PRIMUS_PATH}/third_party/Megatron-LM:${PYTHONPATH:-}"
+export EXP=${PRIMUS_PATH}/examples/mlperf/muse_spark_open/configs/MI355X/muse_spark_open_textvqa_sft.yaml
+export DATA_PATH=${DATA_PATH:-/data}
+
+# the released checkpoint (all 62 layers); convert it once with the vision tower before timing
+# (README.md: "Full model") and point the run at the conversion with
+#   EXTRA_ARGS="--pretrained_checkpoint <dir>"
+export MUSE_SPARK_HF_PATH=${MUSE_SPARK_HF_PATH:-/data/Muse-Spark-Open-816B-A42B}
+export TEXTVQA_DIR=${TEXTVQA_DIR:-/data/textvqa}
+export PRIMUS_NUM_LAYERS=62
+
+# schedule (pilot values): one TextVQA epoch is 34,602 samples = 270 steps at GBS 128
+export PRIMUS_TRAIN_ITERS=${PRIMUS_TRAIN_ITERS:-540}
+export PRIMUS_MICRO_BATCH_SIZE=1
+export PRIMUS_GLOBAL_BATCH_SIZE=${PRIMUS_GLOBAL_BATCH_SIZE:-128}
+export PRIMUS_LR=${PRIMUS_LR:-5.0e-6}
+export PRIMUS_MIN_LR=${PRIMUS_MIN_LR:-0.0}
+export PRIMUS_LR_WARMUP_ITERS=${PRIMUS_LR_WARMUP_ITERS:-10}
+export PRIMUS_EVAL_INTERVAL=${PRIMUS_EVAL_INTERVAL:-54}
+export PRIMUS_EVAL_ITERS=${PRIMUS_EVAL_ITERS:-1}
+export PRIMUS_EVAL_SAMPLES=${PRIMUS_EVAL_SAMPLES:-0}   # the whole validation set (5,000)
+export TARGET_ACCURACY=${TARGET_ACCURACY:-1.0}        # set after the pilots
+
+# parallelism
+export PRIMUS_TP=${PRIMUS_TP:-8}
+export PRIMUS_PP=${PRIMUS_PP:-2}
+export PRIMUS_EP=${PRIMUS_EP:-64}
+export PRIMUS_SP=${PRIMUS_SP:-true}
+export EXTRA_ARGS=${EXTRA_ARGS:-}
+
+# MLPerf logging (mlperf_logging_patches.py)
+export ENABLE_MLLOG=1
+export MLLOG_OUTPUT_FILE=${MLLOG_OUTPUT_FILE:-/results/mlperf_logging.out}
+export MLLOG_SUBMISSION_BENCHMARK=muse_spark_open
+export MLLOG_SUBMISSION_DIVISION=closed
+export MLLOG_SUBMISSION_ORG=AMD
+export MLLOG_SUBMISSION_PLATFORM=MI355X
+MLLOG_CONFIG_FILENAME=$(basename "${BASH_SOURCE[0]}")
+export MLLOG_CONFIG_FILENAME
+
+export CUDA_DEVICE_MAX_CONNECTIONS=1
+export TOKENIZERS_PARALLELISM=false
+export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
+export TRANSFORMERS_OFFLINE=${TRANSFORMERS_OFFLINE:-1}
