@@ -128,6 +128,14 @@ MODEL_FAMILIES = {
         prepare_args="muse_spark_builders:check_builder_args",
         model_kwargs="muse_spark_builders:muse_spark_model_kwargs",
     ),
+    "ergo": ModelFamily(
+        package="primus.backends.megatron.core.models.ergo",
+        config_class="ergo_transformer_config:ErgoTransformerConfig",
+        model_class="ergo_model:ErgoModel",
+        decoder_spec="ergo_layer_specs:get_ergo_decoder_block_spec",
+        prepare_args="ergo_builders:check_builder_args",
+        model_kwargs="ergo_builders:ergo_model_kwargs",
+    ),
     "zaya1": ModelFamily(
         package="primus.backends.megatron.core.models.zaya1",
         config_class="zaya1_transformer_config:Zaya1TransformerConfig",
