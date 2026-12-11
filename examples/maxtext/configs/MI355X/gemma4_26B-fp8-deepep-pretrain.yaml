@@ -77,4 +77,8 @@ modules:
       per_device_batch_size: 8
       # keep the DeepEP dispatch outputs and handle for the backward pass: no second dispatch per layer
       remat_extra_saved_names: [deepep_dispatch]
-      remat_policy: "minimal_with_context"
+      # Full remat, as the other gemma4 recipes. Not minimal_with_context: saving the shared expert's mlpwi_0 makes XLA
+      # fuse its GELU into the GEMM as a GELU_AUX epilogue, which hipBLASLt on gfx950 has no kernel for ("No supported
+      # configs found" at compile, jax_ci_becb83b_20261211). The 13,069 tokens/s/device in the header was measured with
+      # minimal_with_context; full remat projected 14,191 (Primus projection, 2026-12-11), not yet measured.
+      remat_policy: "full"
