@@ -259,3 +259,38 @@ def test_the_recorded_placeholder_ids_reach_the_run_and_its_saves(tmp_path, warn
     assert read_record_placeholder_ids(save) == ids and read_vision_record(save) == SMALL
     # a record without ids (an older conversion) leaves the run's ids as they are
     assert read_record_placeholder_ids(ckpt_dir(tmp_path / "old", SMALL)) is None
+
+
+def test_the_placeholder_ids_in_save_must_match_too(tmp_path, warned):
+    # third review of #1659: the same tower with other placeholder ids is not "the same record"
+    from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+        read_record_placeholder_ids,
+    )
+
+    ids = {"muse_spark_image_token_id": 7, "muse_spark_video_token_id": 8, "muse_spark_audio_token_id": 9}
+    other = dict(ids, muse_spark_image_token_id=99)
+    converted = ckpt_dir(tmp_path / "converted")
+    write_vision_record(converted, SMALL, ids)
+    # a save with checkpoints and other ids: refused
+    held = ckpt_dir(tmp_path / "held")
+    write_vision_record(held, SMALL, other)
+    with pytest.raises(SystemExit, match="other placeholder ids"):
+        run_patch(pretrained_checkpoint=str(converted), save=str(held))
+    # a save without checkpoints, or a record without ids: this run's ids are written
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    write_vision_record(fresh, SMALL, other)
+    run_patch(pretrained_checkpoint=str(converted), save=str(fresh))
+    assert read_record_placeholder_ids(fresh) == ids
+    old = ckpt_dir(tmp_path / "old", SMALL)
+    run_patch(pretrained_checkpoint=str(converted), save=str(old))
+    assert read_record_placeholder_ids(old) == ids and read_vision_record(old) == SMALL
+
+
+def test_a_save_that_is_the_loaded_directory_by_another_path_is_left_alone(tmp_path, warned):
+    # third review of #1659: a symlink to the loaded directory is the loaded directory
+    run = ckpt_dir(tmp_path / "run")
+    link = tmp_path / "link"
+    link.symlink_to(run)
+    a = run_patch(load=str(run), save=str(link), muse_spark_vision_fields=dict(SMALL))
+    assert a.muse_spark_vision_fields == SMALL and read_vision_record(run) is None

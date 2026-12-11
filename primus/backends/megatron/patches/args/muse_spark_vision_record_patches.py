@@ -109,6 +109,14 @@ def vision_differences(a: dict, b: dict) -> str:
     return ", ".join(f"{k}: {x!r} vs {y!r}" for k, x, y in field_differences(a, b))
 
 
+def _same_dir(a, b) -> bool:
+    """Whether paths ``a`` and ``b`` name the same directory (symlinks and aliases resolved)."""
+    try:
+        return os.path.samefile(str(a), str(b))
+    except OSError:  # one of them does not exist (yet)
+        return os.path.realpath(str(a)) == os.path.realpath(str(b))
+
+
 def _local_rank() -> int:
     """This process's rank on its node (``LOCAL_RANK``, 0 when unset)."""
     return int(os.environ.get("LOCAL_RANK", "0") or 0)
@@ -212,7 +220,7 @@ def carry_record_to_save(args, loaded, record, placeholder_ids=None):
     rewritten when it holds none; a ``save`` that holds checkpoints without a record is refused:
     the record would relabel checkpoints it was not read from."""
     save = getattr(args, "save", None)
-    if not save or os.path.abspath(str(save)) == os.path.abspath(str(loaded)):
+    if not save or _same_dir(save, loaded):
         return
     existing = read_vision_record(save) if os.path.isdir(str(save)) else None
     if existing is not None and not same_vision_sizes(existing, record) and not _has_checkpoint(save):
@@ -224,8 +232,18 @@ def carry_record_to_save(args, loaded, record, placeholder_ids=None):
                 f"checkpoint this run loads (save vs loaded: {vision_differences(existing, record)}): "
                 "use another save directory"
             )
-        return
-    if _has_checkpoint(save):
+        # the same tower: its placeholder ids must match too (they decide where image features
+        # merge); a record without ids, or a save without checkpoints, gets this run's
+        saved_ids = read_record_placeholder_ids(save)
+        if not placeholder_ids or saved_ids == dict(placeholder_ids):
+            return
+        if saved_ids is not None and _has_checkpoint(save):
+            raise ValueError(
+                f"{_TAG} {save}/{VISION_RECORD} records other placeholder ids than {loaded}, the "
+                f"checkpoint this run loads (save {saved_ids} vs loaded {dict(placeholder_ids)}): "
+                "use another save directory"
+            )
+    if existing is None and _has_checkpoint(save):
         raise ValueError(
             f"{_TAG} save={save!r} already holds checkpoints without {VISION_RECORD}: the tower "
             f"of {loaded} cannot be recorded there (it would relabel those checkpoints), and a resume "

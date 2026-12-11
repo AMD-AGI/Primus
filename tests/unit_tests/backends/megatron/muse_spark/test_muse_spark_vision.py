@@ -2161,3 +2161,17 @@ def test_a_tower_attached_for_inference_is_not_saved():
     m.__dict__["muse_spark_vision_attached"] = True
     with pytest.raises(RuntimeError, match="attached by an image hook for inference"):
         m.sharded_state_dict()
+
+
+def test_the_model_path_refuses_a_bool_grid_too():
+    # third review of #1659: the tower's own grid copy keeps the dtype, so check_vision_grid
+    # refuses a bool grid there as well (cast to long it would read as 1x1x1)
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_model import (
+        _cpu_grid,
+    )
+
+    assert _cpu_grid(torch.tensor([[1, 4, 4]], dtype=torch.int32)).dtype == torch.long
+    for dtype in (torch.bool, torch.uint8):
+        with pytest.raises(ValueError, match="int32 or int64"):
+            vg.check_vision_grid(_cpu_grid(torch.tensor([[1, 4, 4]]).to(dtype)))

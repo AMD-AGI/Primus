@@ -176,10 +176,11 @@ def _layer_norm(config, hidden_size):
 
 
 def _cpu_grid(grid_thw: torch.Tensor) -> torch.Tensor:
-    """The grid as a CPU tensor (one copy); an integer grid becomes long, a float one stays
-    float so :func:`check_vision_grid` refuses it."""
+    """The grid as a CPU tensor (one copy): an int32 grid becomes long; any other dtype is kept
+    as it is, so :func:`check_vision_grid` refuses it (a bool grid cast to long would read as
+    1x1x1)."""
     grid = grid_thw.cpu()
-    return grid if grid.dtype.is_floating_point else grid.to(torch.long)
+    return grid.to(torch.long) if grid.dtype == torch.int32 else grid
 
 
 class MuseSparkVisionModel(MegatronModule):

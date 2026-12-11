@@ -99,7 +99,7 @@ expert_tensor_parallel_size: 1     # post_expert_norm needs the full expert outp
 muse_spark_vision: false
 muse_spark_vision_num_layers: null       # a depth cut of the tower (its first layers); null: all
 muse_spark_vision_linear_backend: local  # local (Megatron's parallel linears, torch LayerNorm) or te
-muse_spark_vision_fields: null           # the tower's sizes; null: the loaded checkpoint's record, else released
+muse_spark_vision_fields: null           # the tower's sizes; null: the loaded checkpoint's record (required then)
 muse_spark_image_token_id: 200092        # image placeholder (forward_with_images merges features there)
 muse_spark_video_token_id: 200091        # video placeholder (not ported: an input with it raises)
 muse_spark_audio_token_id: 200038        # audio placeholder (not ported: an input with it raises)
