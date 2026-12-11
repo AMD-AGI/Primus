@@ -73,9 +73,11 @@ random-init configs and synthetic data; there are no released weights, no real s
   control with a wrong FSDP divide factor gives errors of 0.5 or more, so the check can fail.
 * FLUX.2 with Primus-Turbo flash attention in bf16 autocast: Ulysses 2 (`flash_attn_usp_func`) matches one GPU within the
   bf16 noise of the single-GPU run (gradient-norm relative difference 3.7e-5).
-* Not a result: bf16 with the native sdpa backend under CP fails in the backward pass inside diffusers 0.40.0
-  (`_native_attention_backward_op` rejects mixed float and bfloat16 inputs). It is library code, was not worked around
-  and was not re-run.
+* Known limitation, not a result: FLUX.2 with Ulysses 2 on 2 GPUs, fp32 parameters under bf16 autocast and the native
+  sdpa backend, fails in the backward pass, in diffusers code (`_native_attention_backward_op` rejects mixed float and
+  bfloat16 q, k, v). Seen on diffusers 0.40.0 and reproduced on 0.43.0. The fp32 native path and the Primus-Turbo flash
+  path above pass. Primus does not refuse this combination at setup: it fails at runtime, at the first backward. It has
+  not been worked around; use the Primus-Turbo flash backend for bf16 CP. Mochi declares no CP, so it is not covered.
 * Still not validated: fp8 on GPU for both models; Mochi CP (the model declares none); released weights; diffusers 0.43
   on GPU; ring CP and CP4; real shapes and memory (Klein 4B, Mochi-1 10B); the sync-free limit and any performance.
 
