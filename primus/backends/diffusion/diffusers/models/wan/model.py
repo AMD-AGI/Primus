@@ -62,7 +62,17 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` ``[B, C, F, H, W]``; ``timestep`` ``[B]`` in [0, 1] (or ``[B, seq]`` per token, for
-        TI2V's separated timestep); ``conditioning["encoder_hidden_states"]`` ``[B, L, text_dim]``."""
+        TI2V's separated timestep); ``conditioning["encoder_hidden_states"]`` ``[B, L, text_dim]``.
+
+        Under context parallelism the video tokens are split evenly over the CP ranks (the text context is not
+        split); a latent shape whose token count does not divide by the CP degree is refused here, by name."""
+        from primus.backends.diffusion.diffusers.attention.cp import require_even_split
+
+        require_even_split(
+            self,
+            video_tokens=self.video_tokens(latents),
+            hint="the text is not split, so change the resolution or frame count so that the video token count divides",
+        )
         return self(
             hidden_states=latents,
             timestep=timestep * self.timestep_scale,
@@ -70,6 +80,13 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
             encoder_hidden_states_image=conditioning.get("encoder_hidden_states_image"),
             return_dict=False,
         )[0]
+
+    def video_tokens(self, latents) -> int:
+        """Sequence length of one sample after the patch embedding: ``(F/pf) * (H/ph) * (W/pw)`` for latents
+        ``[B, C, F, H, W]``."""
+        pf, ph, pw = self.config.patch_size
+        _, _, f, h, w = latents.shape
+        return (f // pf) * (h // ph) * (w // pw)
 
     def copy_runtime_settings(self, other: "PrimusWanTransformer") -> None:
         """Copy the settings that live outside the diffusers config onto ``other`` (a model rebuilt from this one's

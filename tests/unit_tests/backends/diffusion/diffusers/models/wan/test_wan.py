@@ -163,3 +163,87 @@ def test_raw_posterior_latents_option_is_removed():
             options.validate()
     finally:
         options.reset_for_tests()
+
+
+# ---- context parallelism: sequence and head divisibility at real Wan shapes ----------------------------------
+
+
+def _pretend_cp(model, ulysses=2, ring=1):
+    """What ``enable_parallelism`` records on the model, without a process group."""
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(ulysses_degree=ulysses, ring_degree=ring)
+    model._parallel_config = SimpleNamespace(context_parallel_config=cfg)
+    return model
+
+
+def _latents(frames, height, width):
+    """Latent shape of a ``frames``-frame ``height`` x ``width`` video: ``(f-1)/4+1`` frames, ``/8`` spatial."""
+    return torch.empty(1, 4, (frames - 1) // 4 + 1, height // 8, width // 8)
+
+
+@pytest.mark.parametrize(
+    "frames,height,width,tokens,cp,accepted",
+    [
+        (81, 480, 832, 32_760, 8, True),
+        (81, 480, 832, 32_760, 16, False),
+        (81, 720, 1280, 75_600, 16, True),
+        (81, 720, 1280, 75_600, 8, True),
+        (81, 720, 1280, 75_600, 32, False),
+    ],
+    ids=["480p81f-cp8", "480p81f-cp16", "720p81f-cp16", "720p81f-cp8", "720p81f-cp32"],
+)
+def test_wan_video_tokens_against_the_cp_degree(frames, height, width, tokens, cp, accepted):
+    from primus.backends.diffusion.diffusers.attention import cp as cpmod
+
+    m = _pretend_cp(tiny(), ulysses=cp)
+    latents = _latents(frames, height, width)
+    assert m.video_tokens(latents) == tokens
+    if accepted:
+        cpmod.require_even_split(m, video_tokens=m.video_tokens(latents))
+        return
+    cond = {"encoder_hidden_states": torch.randn(1, TEXT_LEN, CFG["text_dim"])}
+    with pytest.raises(cpmod.ContextParallelUnsupported, match=rf"video_tokens={tokens} .*divisible by {cp}"):
+        m.predict(latents, torch.rand(1), cond)  # refused before the forward runs
+
+
+def test_wan_ring_and_ulysses_degrees_multiply_in_the_sequence_check():
+    """2D CP: the sequence splits over ulysses x ring ranks."""
+    from primus.backends.diffusion.diffusers.attention import cp as cpmod
+
+    m = _pretend_cp(tiny(), ulysses=8, ring=2)
+    cond = {"encoder_hidden_states": torch.randn(1, TEXT_LEN, CFG["text_dim"])}
+    with pytest.raises(cpmod.ContextParallelUnsupported, match=r"video_tokens=32760 .*divisible by 16"):
+        m.predict(_latents(81, 480, 832), torch.rand(1), cond)
+
+
+def test_wan_without_cp_any_token_count_runs():
+    m = tiny()
+    cond = {"encoder_hidden_states": torch.randn(1, TEXT_LEN, CFG["text_dim"])}
+    out = m.predict(torch.randn(1, 4, 1, 6, 6), torch.rand(1), cond)  # 9 tokens
+    assert out.shape == (1, 4, 1, 6, 6)
+
+
+@pytest.mark.parametrize(
+    "ulysses,divides", [(2, True), (4, True), (5, True), (8, True), (16, False), (3, False)]
+)
+def test_ulysses_degree_against_a_forty_head_wan(monkeypatch, ulysses, divides):
+    """Wan 14B and A14B have 40 heads: Ulysses 8 fits, 16 does not (the head check runs before any mesh)."""
+    from primus.backends.diffusion.diffusers.attention import cp as cpmod
+
+    cfg = {**CFG, "num_attention_heads": 40, "attention_head_dim": 2, "num_layers": 1}
+    m = PrimusWanTransformer(**cfg)
+
+    def past_the_head_check(*args, **kwargs):
+        raise RuntimeError("reached the mesh")
+
+    monkeypatch.setattr(cpmod, "_parallel_root_mesh", past_the_head_check)
+    if divides:
+        with pytest.raises(RuntimeError, match="reached the mesh"):
+            cpmod.enable_context_parallel(m, ulysses)
+    else:
+        with pytest.raises(
+            cpmod.ContextParallelUnsupported,
+            match=rf"Ulysses degree \({ulysses}\) must divide .*heads \(40\)",
+        ):
+            cpmod.enable_context_parallel(m, ulysses)

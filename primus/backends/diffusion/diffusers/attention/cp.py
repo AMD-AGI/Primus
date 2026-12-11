@@ -70,12 +70,14 @@ def active_ring_degree(model: Any) -> int:
     return (getattr(cfg, "ring_degree", 1) or 1) if cfg is not None else 1
 
 
-def require_even_split(model: Any, **lengths: int) -> None:
+def require_even_split(
+    model: Any, *, hint: str = "choose a resolution / text length that divides", **lengths: int
+) -> None:
     """Under context parallelism, fail with a readable message when a sequence axis does not split evenly.
 
     diffusers' split hook asserts divisibility (an unlabelled ``AssertionError`` deep in a hook); the Primus models
     call this first with the axes their ``_cp_plan`` splits (for example ``image_tokens=..., text_tokens=...``).
-    This function only checks; it never pads. A model that can pad to an even split without changing the attention
+    ``hint`` is the remedy named in the error (a model whose text is not split says so). This function only checks; it never pads. A model that can pad to an even split without changing the attention
     result (Qwen-Image text under Ulysses, with a mask) does so before calling it.
     """
     degree = active_cp_degree(model)
@@ -86,7 +88,7 @@ def require_even_split(model: Any, **lengths: int) -> None:
         detail = ", ".join(f"{name}={n}" for name, n in bad.items())
         raise ContextParallelUnsupported(
             f"context parallelism splits these sequence axes evenly over {degree} ranks, but {detail} "
-            f"is not divisible by {degree}; choose a resolution / text length that divides by {degree}"
+            f"is not divisible by {degree}; {hint} by {degree}"
         )
 
 
