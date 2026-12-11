@@ -154,6 +154,10 @@ def test_an_option_the_derivation_does_not_know_is_refused(section, key):
     )
 
 
+def test_the_ddp_bucket_cap_is_understood():
+    ml.check_understood({"primus_diffusion_parallel": {"ddp_bucket_cap_mb": 50}})  # precision-neutral
+
+
 def test_disclosure_keys_and_order_match_the_native_launcher_helper():
     d = ml.disclosure(
         precisions={"linear": "mxfp4", "attn": "bfloat16", "comm": "bfloat16"},
