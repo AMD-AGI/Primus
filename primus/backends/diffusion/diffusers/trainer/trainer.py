@@ -19,6 +19,7 @@ from primus.backends.diffusion.diffusers.args import (
     normalize_backend_args,
     validate_public_keys,
 )
+from primus.backends.diffusion.diffusers.attention import varlen
 from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
     config as _data_config,
 )
@@ -202,6 +203,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             else:
                 requests[key] = max(as_degree(requests.get(key, 0)), as_degree(value))
         registry.validate_requests(self.registration.primus_cls, requests)
+        # packed variable-length batches need Capabilities.varlen
+        varlen.validate_model(self.registration.primus_cls)
         self.pmesh = self._build_parallel_mesh()
 
     def _resolve_perf_policy(self, args):
@@ -229,6 +232,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             spike_skip=(lambda c: c.spike_factor > 0 and c.spike_action == "skip")(
                 resilience_config.ResilienceConfig.from_options()
             ),
+            varlen=varlen.enabled(),
         )
         res = perf_policy.resolve(facts, args.sections)
         perf_policy.apply(res)
@@ -428,6 +432,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers.distributed import selective_ac
 
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
+        # packed variable-length batches: the v1 refusals (CP, PP/EP, compile, fp8, sources without a text mask)
+        varlen.validate_options(args.sections)
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping

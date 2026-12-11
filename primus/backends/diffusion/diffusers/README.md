@@ -84,6 +84,11 @@ block-scales the gathered sequence, so a gathered length that is not a multiple 
 (`flash_attn_usp_func`) with the same one-time warning, and an FP8 context-parallel call needs both USP functions in
 Primus-Turbo to be served by it at all.
 
+**`primus_diffusion_varlen.enable`** (default `false`): packed variable-length text batches for Wan 2.1 / 2.2 A14B and Qwen-Image (Flux is refused at setup); the
+text padding of a batch is ignored by attention. For Wan this changes the model function against the stock
+padding behaviour. Refused with context, tensor, pipeline and expert parallelism, `torch.compile`, fp8 attention and
+validation sampling. See `docs/04-technical-guides/diffusion-models/diffusers/varlen.md`.
+
 | Profile | What it does |
 |---|---|
 | `generic` (default) | `timestep_scheme` (`logit_normal` default, `uniform`, ...), `shift` (default 1), `logit_mean` / `logit_std` and `weighting` (`none` or `shift_linear`) are yours to set. One continuous timestep per sample, noise and target in the latents' dtype, the model's own timestep convention (sigma x 1000 for Wan). |
