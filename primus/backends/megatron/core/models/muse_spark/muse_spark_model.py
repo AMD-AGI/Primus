@@ -26,7 +26,8 @@ projector (``self.vision``, ``muse_spark_vision_model.MuseSparkVisionEncoder``);
 :meth:`MuseSparkModel.forward_with_images` is HF ``MuseSparkModel.forward`` with images:
 the placeholder ids become token 0 before the embedding lookup, and the image features
 replace the image placeholders (``masked_scatter``, batch-major as HF). The training
-``forward`` stays text-only and the tower is frozen. A model with the tower must load its
+``forward`` takes images too (``pixel_values`` / ``image_grid_thw``, the same merge on the
+first stage); the tower is frozen unless ``muse_spark_vision_trainable``. A model with the tower must load its
 weights: a load that leaves a ``vision.*`` parameter missing raises (a load-state-dict
 post hook), so the random init is never used as if converted.
 """
@@ -40,7 +41,9 @@ from megatron.core.models.common.embeddings.language_model_embedding import (
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.tensor_parallel.mappings import (
+    gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region,
+    scatter_to_sequence_parallel_region,
 )
 
 from primus.backends.megatron.core.models.muse_spark.model_types import config_flag
@@ -134,23 +137,32 @@ def built_module_summary(model) -> str:
     return " ".join(f"{k}={v}" for k, v in parts.items())
 
 
-def _build_vision(config, pg_collection, fields=None):
-    """The frozen vision tower + projector beside the text model (see the module docstring).
-    ``fields``: its sizes (None: the config's, ``resolve_vision_fields``)."""
+def _build_vision(config, pg_collection, fields=None, trainable=False):
+    """The vision tower + projector beside the text model (see the module docstring), frozen
+    unless ``trainable`` (``muse_spark_vision_trainable``). ``fields``: its sizes (None: the
+    config's, ``resolve_vision_fields``)."""
     vision = MuseSparkVisionEncoder(
         vision_config_from_text_config(config, fields), pg_collection=pg_collection
     )
+    if trainable:
+        n = sum(p.numel() for p in vision.parameters())
+        warning_rank_0(
+            f"[Primus:muse_spark] muse_spark_vision_trainable: the vision tower and projector "
+            f"({vision.config.num_layers} layers, {n / 1e9:.2f}B parameters on this rank) are TRAINED on the "
+            "first pipeline stage; images reach the training forward as pixel_values / image_grid_thw"
+        )
+        return vision
     for p in vision.parameters():
-        # no gradient: the training forward is text-only, so no loss reaches the tower, and
-        # an unused trainable parameter would stall the grad-reduce buckets
+        # no gradient: the tower is frozen, and an unused trainable parameter would stall the
+        # grad-reduce buckets
         p.requires_grad_(False)
     vision.eval()
     n = sum(p.numel() for p in vision.parameters())  # this rank's share (TP splits linears)
     warning_rank_0(
         f"[Primus:muse_spark] muse_spark_vision is EXPERIMENTAL: it builds the vision tower and projector "
         f"({vision.config.num_layers} layers, {n / 1e9:.2f}B parameters on this rank) FROZEN on the first "
-        "pipeline stage. The training forward takes text only (forward_with_images merges image features, "
-        "for inference), so it is not trained. "
+        "pipeline stage (muse_spark_vision_trainable: false): images in the training forward pass through "
+        "it, but it is not trained. "
         "Its weights must come from a checkpoint with the vision.* tensors (a conversion with the tower): "
         "a run without a checkpoint is refused before the build, and a load that leaves a vision.* "
         "parameter missing raises. get_image_features / forward_with_images run it"
@@ -205,8 +217,12 @@ class MuseSparkModel(GPTModel):
             for layer, nxt in zip(layers, layers[1:]):
                 link_next_norm(layer.mlp_bda, nxt.input_layernorm)
         self.vision = None
+        self.vision_trainable = bool(
+            config_flag(config, "muse_spark_vision", False)
+            and config_flag(config, "muse_spark_vision_trainable", False)
+        )
         if self.pre_process and config_flag(config, "muse_spark_vision", False):
-            self.vision = _build_vision(config, self.pg_collection)
+            self.vision = _build_vision(config, self.pg_collection, trainable=self.vision_trainable)
             self.register_load_state_dict_post_hook(_require_vision_weights)
         self.triton_softcap = config_flag(config, "muse_spark_triton_softcap", False)
         self._muse_defer_softcap = False
@@ -298,9 +314,10 @@ class MuseSparkModel(GPTModel):
         return _without_attached_vision(self, sd)
 
     def train(self, mode: bool = True):
-        """``nn.Module.train``, with the frozen vision tower kept in eval mode."""
+        """``nn.Module.train``, with a frozen vision tower kept in eval mode (a trainable one
+        follows the model)."""
         super().train(mode)
-        if self.vision is not None:
+        if self.vision is not None and not getattr(self, "vision_trainable", False):
             self.vision.eval()
         return self
 
@@ -444,7 +461,81 @@ class MuseSparkModel(GPTModel):
             and getattr(cfg, "cuda_graph_impl", None) != "full_iteration"
         )
 
-    def forward(self, *args, **kwargs):
+    def _training_decoder_input(self, input_ids, pixel_values, image_grid_thw):
+        """The decoder input ``[s(/tp), b, h]`` of a training step with images, on the first
+        pipeline stage: the embedding of ``input_ids`` (image placeholders looked up as token 0),
+        with the image features in place of the placeholders (batch-major, as HF), and gradients
+        through both. Under sequence parallelism the embedding is gathered, merged and scattered
+        back. Without images, a trainable tower still takes part with zero weight, so its
+        gradient buckets reduce. Context parallelism is not supported with images yet."""
+        cfg = self.config
+        if int(getattr(cfg, "context_parallel_size", 1) or 1) > 1:
+            raise NotImplementedError(
+                "Muse Spark: images in the training forward need context_parallel_size 1"
+            )
+        image_id, video_id, audio_id = (
+            int(cfg.muse_spark_image_token_id),
+            int(cfg.muse_spark_video_token_id),
+            int(cfg.muse_spark_audio_token_id),
+        )
+        if bool(((input_ids == video_id) | (input_ids == audio_id)).any()):
+            raise NotImplementedError(
+                f"Muse Spark: video ({video_id}) and audio ({audio_id}) placeholders are not ported"
+            )
+        image_mask = input_ids == image_id  # [b, s]
+        embeds = self.embedding(input_ids=input_ids.masked_fill(image_mask, 0), position_ids=None)
+        n = int(image_mask.sum())
+        if pixel_values is None or n == 0:
+            if n:
+                raise ValueError(f"{n} image placeholders but no pixel_values")
+            if self.vision_trainable:
+                # zero-weight pass: every trainable tower parameter gets a (zero) gradient
+                zero = sum(p.sum() for p in self.vision.parameters() if p.requires_grad) * 0.0
+                embeds = embeds + zero.to(embeds.dtype)
+            return embeds
+        if image_grid_thw is None:
+            raise ValueError("Muse Spark images need image_grid_thw (frames, rows, columns in patches)")
+        per_image = self.get_image_features(pixel_values, image_grid_thw)
+        feats = torch.cat(per_image, dim=0)
+        if feats.shape[0] != n or feats.shape[-1] != embeds.shape[-1]:
+            raise ValueError(
+                f"image features {tuple(feats.shape)} do not fit {n} image tokens of width {embeds.shape[-1]}"
+            )
+        sp = bool(getattr(cfg, "sequence_parallel", False))
+        tp_group = getattr(getattr(self, "pg_collection", None), "tp", None)
+        if sp:
+            # the merged sequence is the same on every TP rank, so the backward splits the
+            # gradient (tensor_parallel_output_grad=False) instead of summing it across ranks
+            embeds = gather_from_sequence_parallel_region(
+                embeds, tensor_parallel_output_grad=False, group=tp_group
+            )
+        merged = (
+            embeds.transpose(0, 1)
+            .masked_scatter(image_mask.unsqueeze(-1), feats.to(device=embeds.device, dtype=embeds.dtype))
+            .transpose(0, 1)
+            .contiguous()
+        )
+        if sp:
+            merged = scatter_to_sequence_parallel_region(merged, group=tp_group)
+        return merged
+
+    def forward(self, *args, pixel_values=None, image_grid_thw=None, **kwargs):
+        """``GPTModel.forward``; with ``pixel_values`` / ``image_grid_thw`` (or a trainable tower)
+        the first stage's decoder input is the text embedding with the image features merged in
+        (:meth:`_training_decoder_input`). Later pipeline stages ignore them."""
+        decoder_given = kwargs.get("decoder_input") is not None or (len(args) > 3 and args[3] is not None)
+        if (
+            self.pre_process
+            and self.vision is not None
+            and not decoder_given
+            and (pixel_values is not None or self.vision_trainable)
+        ):
+            input_ids = args[0] if args else kwargs.get("input_ids")
+            kwargs["decoder_input"] = self._training_decoder_input(input_ids, pixel_values, image_grid_thw)
+        elif pixel_values is not None and self.pre_process and self.vision is None:
+            raise RuntimeError(
+                "pixel_values given, but this MuseSparkModel has no vision tower (muse_spark_vision)"
+            )
         labels = kwargs.get("labels", args[4] if len(args) > 4 else None)
         self._muse_defer_softcap = labels is not None and self._softcap_into_loss()
         try:

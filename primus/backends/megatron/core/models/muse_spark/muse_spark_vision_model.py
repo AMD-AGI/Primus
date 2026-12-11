@@ -66,7 +66,10 @@ from primus.backends.megatron.core.models.muse_spark.vision_grid import (
     vision_position_ids,
     vision_window_index,
 )
-from primus.backends.megatron.core.transformer.muse_spark.norms import weightless_rms
+from primus.backends.megatron.core.transformer.muse_spark.norms import (
+    casts_to_half,
+    weightless_rms,
+)
 from primus.backends.megatron.core.transformer.muse_spark.vision_attention import (
     MuseSparkVisionCoreAttention,
     MuseSparkVisionPackedSeqParams,
@@ -344,6 +347,7 @@ class MuseSparkVisionEncoder(MegatronModule):
 
     def __init__(self, config: MuseSparkVisionTransformerConfig, pg_collection=None):
         super().__init__(config=config)
+        self.keep_fp32 = bool(getattr(config, "vision_fp32", False))
         self.vision_model = MuseSparkVisionModel(config, pg_collection=pg_collection)
         self.vision_projection = MuseSparkVisionProjector(config, tp_group=getattr(pg_collection, "tp", None))
 
@@ -356,7 +360,16 @@ class MuseSparkVisionEncoder(MegatronModule):
         if grid_thw.shape[0] == 0:
             w = self.vision_model.patch_embed.weight
             return w.new_zeros((0, self.config.text_hidden_size))
+        if self.keep_fp32:
+            pixel_values = pixel_values.float()  # Float16Module casts the inputs to bf16
         return self.vision_projection(self.vision_model(pixel_values, grid_thw))
+
+    def _apply(self, fn, *args, **kwargs):
+        # muse_spark_vision_fp32: the tower skips half casts (Float16Module's blanket .bfloat16());
+        # device moves and fp32 casts apply as usual
+        if self.keep_fp32 and casts_to_half(fn):
+            return self
+        return super()._apply(fn, *args, **kwargs)
 
     def get_image_features(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> List[torch.Tensor]:
         """HF ``get_image_features(...).pooler_output``: the features split per image / video."""
