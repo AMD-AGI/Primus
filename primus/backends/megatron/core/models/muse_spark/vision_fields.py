@@ -138,10 +138,18 @@ def vision_fields_from_hf(cfg: dict) -> dict:
     """The vision config fields of an HF Muse Spark config dict (the top-level
     ``MuseSparkConfig``). Raises ValueError on a vision layout the port does not build, or
     when the config has no ``vision_config``."""
+    if not isinstance(cfg, dict):
+        raise ValueError(f"the HF config must be a dict, got {type(cfg).__name__}")
     v = cfg.get("vision_config")
     if not v:
         raise ValueError("the HF config has no vision_config (a text-only Muse Spark checkpoint)")
+    if not isinstance(v, dict):
+        raise ValueError(f"the HF vision_config must be a dict, got {type(v).__name__}")
     rope = v.get("rope_parameters") or {}
+    if not isinstance(rope, dict):
+        raise ValueError(f"the HF vision_config.rope_parameters must be a dict, got {type(rope).__name__}")
+    if not isinstance(cfg.get("text_config") or {}, dict):
+        raise ValueError(f"the HF text_config must be a dict, got {type(cfg.get('text_config')).__name__}")
     if _get(rope, "rope_type", "axial") != "axial":
         raise ValueError(f"Muse Spark vision: only axial 2D RoPE is supported, got {rope.get('rope_type')!r}")
     for key, act in (

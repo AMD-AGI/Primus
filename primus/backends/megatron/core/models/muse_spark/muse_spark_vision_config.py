@@ -28,6 +28,7 @@ from typing import List, Optional
 import torch.nn.functional as F
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+from primus.backends.megatron.core.models.muse_spark.model_types import config_flag
 from primus.backends.megatron.core.models.muse_spark.vision_fields import (
     RELEASED_VISION,
     VISION_IN_CHANNELS,
@@ -92,6 +93,9 @@ class MuseSparkVisionTransformerConfig(TransformerConfig):
     projector_hidden_size: int = RELEASED_VISION["projector_hidden_size"]
     text_hidden_size: int = RELEASED_VISION["text_hidden_size"]
     perception_norm_eps: float = RELEASED_VISION["perception_norm_eps"]  # the text rms_norm_eps
+    # the weightless perception_emb_norm follows the text model's muse_spark_fused_attn_norm
+    # (every weightless norm does): True runs the fused kernel, False HF's eager pow formula
+    perception_norm_fused: bool = True
 
     def __post_init__(self):
         if self.vision_layer_types is None:
@@ -164,6 +168,7 @@ def vision_config_from_text_config(text_config, fields: Optional[dict] = None, *
     else:
         fields = cut_for_text_config(fields, text_config)  # the text model's width and eps
     kw.update(fields)
+    kw["perception_norm_fused"] = config_flag(text_config, "muse_spark_fused_attn_norm", True)
     backend = getattr(text_config, "muse_spark_vision_linear_backend", None)
     if backend:
         kw["vision_linear_backend"] = backend

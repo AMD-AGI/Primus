@@ -68,13 +68,19 @@ def vision_layer_index(name: str, prefix: str):
     return int(part) if part.isascii() and part.isdecimal() else None
 
 
-def map_vision_state_dict(get, prefix: str, num_layers: int, num_heads: int, target: str = "vision."):
+def map_vision_state_dict(
+    get, prefix: str, num_layers: int, num_heads: int, target: str = "vision.", hidden_size: int = None
+):
     """The Megatron state dict of the vision tower and projector.
 
     ``get(name)`` reads one HF tensor (and records it as consumed); ``prefix`` is the
     wrapper prefix (:func:`vision_hf_prefix`); ``num_layers`` the vision layers to map (a
     depth cut maps the first ones); ``num_heads`` the vision attention heads (the QKV rows
-    are interleaved per head: q, k, v). Both must be positive integers (ValueError)."""
+    are interleaved per head: q, k, v). Both must be positive integers (ValueError).
+    ``hidden_size``: the config's vision width; the q / k / v weights must be ``hidden_size``
+    square, so each head is ``hidden_size // num_heads`` rows. The weights do not record the
+    head count (8 and 16 heads give the same shapes), so the config is its only source: a
+    width that does not match it, or does not split into ``num_heads`` heads, is refused."""
     for name, value in (("num_layers", num_layers), ("num_heads", num_heads)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"map_vision_state_dict: {name} must be a positive integer, got {value!r}")
@@ -99,6 +105,11 @@ def map_vision_state_dict(get, prefix: str, num_layers: int, num_heads: int, tar
                 f"do not split into {num_heads} equal heads"
             )
         hidden = q.shape[1]
+        if hidden_size is not None and (q.shape[0] != hidden_size or hidden != hidden_size):
+            raise ValueError(
+                f"{h}attn: q_proj weight {tuple(q.shape)} does not match the vision config's "
+                f"hidden_size {hidden_size} (expected ({hidden_size}, {hidden_size}))"
+            )
         hd = q.shape[0] // num_heads
         sd[d + "self_attention.linear_qkv.weight"] = (
             torch.stack([x.reshape(num_heads, hd, hidden) for x in (q, k, v)], dim=1)

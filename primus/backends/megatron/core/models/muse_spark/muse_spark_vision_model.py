@@ -333,7 +333,9 @@ class MuseSparkVisionProjector(MegatronModule):
         x = gather_from_tensor_model_parallel_region(
             x, group=getattr(self.projection, "tp_group", None) or self.tp_group
         )
-        return weightless_rms(x, self.config.perception_norm_eps)
+        return weightless_rms(
+            x, self.config.perception_norm_eps, getattr(self.config, "perception_norm_fused", True)
+        )
 
 
 class MuseSparkVisionEncoder(MegatronModule):

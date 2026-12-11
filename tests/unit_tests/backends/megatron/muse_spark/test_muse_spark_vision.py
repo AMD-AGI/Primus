@@ -1655,15 +1655,25 @@ def test_the_deterministic_scope_restores_the_callers_mode():
         with conv.deterministic_algorithms():
             assert torch.are_deterministic_algorithms_enabled()
         assert torch.are_deterministic_algorithms_enabled() is False
-        # a caller in strict deterministic mode keeps strict mode (not warn_only)
-        torch.use_deterministic_algorithms(True)
-        with pytest.raises(ValueError, match="boom"):
-            with conv.deterministic_algorithms():
-                raise ValueError("boom")
-        assert torch.are_deterministic_algorithms_enabled() is True
-        assert torch.is_deterministic_algorithms_warn_only_enabled() is False
     finally:
         torch.use_deterministic_algorithms(was[0], warn_only=was[1])
+    # a caller in strict deterministic mode keeps strict mode (not warn_only), also when the
+    # scope's body raises
+    raised = False
+    try:
+        torch.use_deterministic_algorithms(True)
+        try:
+            with conv.deterministic_algorithms():
+                raise ValueError("boom")
+        except ValueError:
+            raised = True
+        strict = (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+    finally:
+        torch.use_deterministic_algorithms(was[0], warn_only=was[1])
+    assert raised and strict == (True, False)
 
 
 def test_derive_megatron_fields_never_builds_the_tower_itself():
@@ -1706,7 +1716,9 @@ def test_the_image_hooks_add_the_tower_from_the_checkpoint(monkeypatch):
 
     monkeypatch.setattr(conv.common, "read_hf_config", lambda d: cfg)
     monkeypatch.setattr(conv.common, "SafetensorsStore", lambda d: _NamesStore())
-    monkeypatch.setattr(conv, "map_vision_state_dict", lambda get, prefix, n, h, target: {"k": get("x")})
+    monkeypatch.setattr(
+        conv, "map_vision_state_dict", lambda get, prefix, n, h, target, **kw: {"k": get("x")}
+    )
     m = _Model()
     assert conv.attach_vision(m) is m and added == [50] and m.config.muse_spark_image_token_id == 200092
     assert set(m.vision.loaded) == {"k"}  # the HF vision weights, loaded into the tower
@@ -1800,6 +1812,31 @@ def test_planned_vision_refuses_a_malformed_vision_config():
     )
     with pytest.raises(conv.registry.NativeConvertRefused, match="cannot provide it"):
         conv.planned_vision(ctx, a)
+    # a vision_config, or its rope_parameters, of the wrong type: refused, never a raw AttributeError
+    for vision in ("oops", [1], dict(RELEASED["vision_config"], rope_parameters="axial")):
+        odd = SimpleNamespace(hf_config=dict(RELEASED, vision_config=vision), hf_path="/hf")
+        with pytest.raises(conv.registry.NativeConvertRefused, match="must be a dict"):
+            conv.planned_vision(odd, a)
+    # a user-set muse_spark_vision_fields: the checkpoint's sizes are accepted, other sizes and a
+    # malformed value are refused
+    good = SimpleNamespace(hf_config=RELEASED, hf_path="/hf")
+    fields = conv.hf_vision_fields(RELEASED)[0]
+    same = SimpleNamespace(
+        muse_spark_vision=True, muse_spark_vision_num_layers=None, muse_spark_vision_fields=dict(fields)
+    )
+    assert conv.planned_vision(good, same) == (True, None)
+    other = SimpleNamespace(
+        muse_spark_vision=True,
+        muse_spark_vision_num_layers=None,
+        muse_spark_vision_fields=dict(fields, num_attention_heads=12),
+    )
+    with pytest.raises(conv.registry.NativeConvertRefused, match="differ from the vision_config"):
+        conv.planned_vision(good, other)
+    junk = SimpleNamespace(
+        muse_spark_vision=True, muse_spark_vision_num_layers=None, muse_spark_vision_fields="[1, 2]"
+    )
+    with pytest.raises(conv.registry.NativeConvertRefused):
+        conv.planned_vision(good, junk)
     bad_id = SimpleNamespace(hf_config=dict(RELEASED, image_token_id=-3), hf_path="/hf")
     with pytest.raises(conv.registry.NativeConvertRefused, match="image_token_id"):
         conv.planned_vision(bad_id, a)
@@ -1971,7 +2008,9 @@ def test_attach_vision_attaches_only_after_the_weights_load(monkeypatch):
     opened = []
     monkeypatch.setattr(conv.common, "read_hf_config", lambda d: cfg)
     monkeypatch.setattr(conv.common, "SafetensorsStore", lambda d: _Failing())
-    monkeypatch.setattr(conv, "map_vision_state_dict", lambda get, prefix, n, h, target: {"k": get("x")})
+    monkeypatch.setattr(
+        conv, "map_vision_state_dict", lambda get, prefix, n, h, target, **kw: {"k": get("x")}
+    )
     m = _Model()
     for _ in range(2):
         with pytest.raises(KeyError):
@@ -2048,3 +2087,59 @@ def test_vision_fields_from_hf_warns_on_a_defaulted_size():
     cfg = dict(RELEASED, vision_config=dict(RELEASED["vision_config"], num_hidden_layers=None))
     with pytest.warns(UserWarning, match="num_hidden_layers=50"):
         assert vision_fields_from_hf(cfg)["num_layers"] == 50
+
+
+def test_the_image_hooks_refuse_a_grid_that_is_not_images_by_3():
+    # review of #1659: a flat or mis-shaped image_grid_thw is refused, never reinterpreted as rows
+    pixels = torch.zeros(8, 4)
+    assert conv._grid(torch.tensor([[1, 2, 2]]), pixels).tolist() == [[1, 2, 2]]
+    for bad in (torch.tensor([1, 2, 2, 1, 4, 4]), torch.tensor([[1, 2, 2, 1]]), torch.zeros(2, 3, 1)):
+        with pytest.raises(ValueError, match=r"shape \(images, 3\)"):
+            conv._grid(bad, pixels)
+
+
+def test_the_vision_mapping_refuses_weights_of_another_width():
+    # review of #1659: the q / k / v weights must be the config's hidden_size square (the weights
+    # do not record the head count; the config is its only source)
+    t = _hf_vision_tensors(layers=1, h=8)
+    vmap.map_vision_state_dict(lambda n: t[n], "model.", 1, 2, hidden_size=8)
+    with pytest.raises(ValueError, match="hidden_size 16"):
+        vmap.map_vision_state_dict(lambda n: t[n], "model.", 1, 2, hidden_size=16)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_the_eager_weightless_norm_is_hfs_formula_bit_for_bit(dtype):
+    # review of #1659: fused=False runs HF MuseSparkRMSNorm(with_scale=False) op for op (pow, not
+    # rsqrt); torch.equal, not a tolerance, so a revert to rsqrt fails here
+    from primus.backends.megatron.core.transformer.muse_spark.norms import (
+        weightless_rms,
+        weightless_rms_reference,
+    )
+
+    x = torch.randn(4, 7, 64, generator=torch.Generator().manual_seed(3)).to(dtype)
+    eps = 1e-5
+    xf = x.float()
+    want = (xf * torch.pow(xf.pow(2).mean(-1, keepdim=True) + eps, -0.5)).to(dtype)
+    assert torch.equal(weightless_rms_reference(x, eps), want)
+    assert torch.equal(weightless_rms(x, eps, False), want)
+    try:
+        from transformers.models.muse_spark.modeling_muse_spark import MuseSparkRMSNorm
+    except ImportError:
+        return
+    try:
+        hf = MuseSparkRMSNorm(64, eps=eps, with_scale=False)
+    except TypeError:  # another constructor in this transformers: the literal formula above stands
+        return
+    assert torch.equal(weightless_rms(x, eps, False), hf(x))
+
+
+def test_the_projector_norm_follows_the_fused_attn_norm_flag():
+    # review of #1659: muse_spark_fused_attn_norm reaches the projector's weightless norm too
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.models.muse_spark.muse_spark_vision_config import (
+        vision_config_from_text_config,
+    )
+
+    assert vision_config_from_text_config(_text_config()).perception_norm_fused is True
+    off = vision_config_from_text_config(_text_config(muse_spark_fused_attn_norm=False))
+    assert off.perception_norm_fused is False

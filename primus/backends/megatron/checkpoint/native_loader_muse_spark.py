@@ -943,7 +943,7 @@ def attach_vision(model, hf_dir=None):
         built = cut_vision_fields(
             fields["muse_spark_vision_fields"], getattr(m.config, "muse_spark_vision_num_layers", None)
         )
-    except ValueError as e:
+    except (ValueError, TypeError, KeyError) as e:  # as planned_vision: a malformed config is refused
         raise ValueError(
             f"Muse Spark: the image hooks need the vision tower, but {hf_dir} cannot provide it: {e}"
         ) from None
@@ -963,6 +963,7 @@ def attach_vision(model, hf_dir=None):
             int(built["num_layers"]),
             int(built["num_attention_heads"]),
             target="",
+            hidden_size=int(built["hidden_size"]),
         )
     finally:
         _release_store(store)
@@ -993,7 +994,15 @@ def _grid(image_grid_thw, pixel_values):
         raise ValueError("Muse Spark image hooks need pixel_values")
     if image_grid_thw is None:
         raise ValueError("Muse Spark images need image_grid_thw (frames, rows, columns in patches)")
-    return image_grid_thw.to(device=pixel_values.device, dtype=torch.long).reshape(-1, 3)
+    if not torch.is_tensor(image_grid_thw):
+        image_grid_thw = torch.as_tensor(image_grid_thw)
+    if image_grid_thw.dim() != 2 or image_grid_thw.shape[-1] != 3:
+        # one (frames, rows, columns) row per image: a flat or mis-shaped grid is refused,
+        # never reinterpreted as rows (check_vision_grid's (n, 3) contract)
+        raise ValueError(
+            f"Muse Spark image_grid_thw must have shape (images, 3), got {tuple(image_grid_thw.shape)}"
+        )
+    return image_grid_thw.to(device=pixel_values.device, dtype=torch.long)
 
 
 @contextlib.contextmanager
@@ -1120,7 +1129,11 @@ def iter_mcore_state_dict(model, store, margs, cfg_fields, log):
         t0 = time.monotonic()
         vcfg = vision.config
         yield map_vision_state_dict(
-            get, vision_hf_prefix(prefix), vcfg.num_layers, vcfg.num_attention_heads
+            get,
+            vision_hf_prefix(prefix),
+            vcfg.num_layers,
+            vcfg.num_attention_heads,
+            hidden_size=getattr(vcfg, "hidden_size", None),
         ), consumed
         log(f"vision tower ({vcfg.num_layers} layers) and projector mapped in {time.monotonic() - t0:.1f} s")
 

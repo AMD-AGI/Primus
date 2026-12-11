@@ -469,7 +469,7 @@ def _megatron_arguments():
         # only the no-GPU error of a device query skips; any other import error is a failure
         if torch.cuda.is_available() or not re.search(r"no (cuda|hip) gpus are available", str(e), re.I):
             raise
-        pytest.skip(f"megatron.training.arguments needs a GPU to import here: {e}")
+        raise pytest.skip.Exception(f"megatron.training.arguments needs a GPU to import here: {e}")
 
 
 @pytest.mark.parametrize(
