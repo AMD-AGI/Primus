@@ -534,7 +534,11 @@ one-shot iterator or restarts at the epoch start cannot roll back; without a `da
 skipping the step. Rollback advances the iterator by reading the skipped batches.
 
 `primus_diffusion_metrics`: `throughput` (true), `peak_tflops` (override), `peak_dtype` (`bf16`|`fp8`|`fp4`),
-`mlflow` (false), `mlflow_experiment`, `mlflow_run_name`, `mlflow_tracking_uri`, `mlflow_log_interval` (1). Each
+`mlflow` (false), `mlflow_experiment`, `mlflow_run_name`, `mlflow_tracking_uri`, `mlflow_log_interval` (1),
+`sinks` (list of `mlflow`|`tensorboard`|`wandb`, default none), `sinks_log_interval` (1), `canonical_names` (false),
+`tensorboard_dir` (`<output_dir>/tensorboard`), `wandb_project`, `wandb_entity`, `wandb_run_name`, `wandb_dir`
+(`<output_dir>`), `wandb_mode` (`online`|`offline`|`disabled`); see
+`docs/04-technical-guides/diffusion-models/diffusers/logging.md`. Each
 step's metrics gain `step_time_s`, `samples_per_s` and, when the model reports FLOPs, `tflops_per_gpu` and `mfu`
 (achieved / peak). **Peak:** unless `peak_tflops` or `peak_dtype` is set, the row follows
 `primus_diffusion_precision.linear` (fp8/mxfp8 -> fp8, mxfp4 -> fp4, else bf16). The table (`metrics/flops.py`):
