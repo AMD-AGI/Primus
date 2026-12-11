@@ -36,7 +36,7 @@ import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
-KEPT_LINEAR_OPS = ("primus_automodel.kept_linear.default",)
+KEPT_LINEAR_OPS = ("primus_automodel::kept_linear.default",)
 
 
 def _linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> torch.Tensor:
