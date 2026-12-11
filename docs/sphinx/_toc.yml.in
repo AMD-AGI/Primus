@@ -148,6 +148,8 @@ subtrees:
                 title: Diffusers path support matrix
               - file: 04-technical-guides/diffusion-models/diffusers/dependencies.md
                 title: Diffusers path dependencies
+              - file: 04-technical-guides/diffusion-models/diffusers/model_api.md
+                title: Diffusers path model API (out-of-tree models)
       - file: 04-technical-guides/recommendation/README.md
         title: Recommendation models
         subtrees:
