@@ -88,6 +88,7 @@ def test_hook_orders_and_discovery(fresh_options):
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=ROOT)
     assert ast.literal_eval(out.stdout.strip().splitlines()[-1]) == [
         ("attention", 100),
+        ("varlen", 110),
         ("quantization", 200),
         ("context_parallel", 260),
         ("compile_prepare", 290),
