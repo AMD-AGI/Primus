@@ -266,6 +266,9 @@ def test_autoep_enabled_accepts_env_substituted_strings(raw, expected):
         ({"autoep_enabled": True, "expert_parallel_size": 8, "autoep_turbo_grouped_gemm": True}, "requires autoep_turbo_deepep"),
         ({"profile": True, "profile_step_start": 5, "profile_step_end": 5}, "profile_step_start < profile_step_end"),
         ({"autoep_grouped_gemm_impl": "cutlass"}, "'turbo' or 'gmm'"),
+        ({"hf_config": None, "hf_load_pretrained_weights": True}, "model config needs"),
+        ({"hf_load_pretrained_weights": True}, "needs hf_model_name_or_path"),
+        ({"hf_model_name_or_path": "Qwen/x", "hf_load_pretrained_weights": True, "zero_stage": 3}, "not supported with zero_stage 3"),
     ],
 )
 def test_autoep_validation(kw, match):

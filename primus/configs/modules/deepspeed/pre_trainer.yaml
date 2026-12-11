@@ -33,6 +33,9 @@ init_method_std: null          # -> HF config initializer_range when set
 # model (HF transformers). The model YAML (primus/configs/models/deepspeed/) sets
 #   hf_config:             dict passed to AutoConfig (needs model_type), and/or
 #   hf_model_name_or_path: HF id/path to load the config from (random init, no weights).
+#   hf_load_pretrained_weights: true -> also load its weights (vocab trimmed/padded to hf_config.vocab_size like
+#     Megatron's HF converter; ZeRO stages 0-2). AutoEP copies the loaded experts into its EP-sharded layers.
+#     (Default false, set by the argument builder.)
 # They are intentionally NOT defaulted here: module keys take precedence over
 # model-preset keys when the two are merged, so a default would mask the model.
 attn_implementation: sdpa         # sdpa | primus_turbo (Turbo flash attn, ROCm) | flash_attention_2 | eager

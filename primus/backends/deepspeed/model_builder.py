@@ -68,19 +68,73 @@ def build_hf_model(cfg: Any, args: Any, device: Any, ds_config: Dict[str, Any]):
     if getattr(args, "experts_implementation", None) and _is_moe(cfg):
         kwargs["experts_implementation"] = args.experts_implementation
 
-    if int(args.zero_stage) == 3:
-        import deepspeed
-
-        ctx = deepspeed.zero.Init(config_dict_or_path=ds_config, dtype=dtype)
+    if getattr(args, "hf_load_pretrained_weights", False):
+        model = _load_pretrained(cfg, args, device, kwargs)
     else:
-        ctx = contextlib.nullcontext()
-    with ctx, torch.device(device):
-        model = AutoModelForCausalLM.from_config(cfg, **kwargs)
+        if int(args.zero_stage) == 3:
+            import deepspeed
+
+            ctx = deepspeed.zero.Init(config_dict_or_path=ds_config, dtype=dtype)
+        else:
+            ctx = contextlib.nullcontext()
+        with ctx, torch.device(device):
+            model = AutoModelForCausalLM.from_config(cfg, **kwargs)
 
     if getattr(args, "recompute_activations", False):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.config.use_cache = False
     return model
+
+
+def resize_vocab_like_megatron(t: Any, rows: int) -> Any:
+    """Trim or pad the vocab dim (dim 0) to ``rows`` the way Primus' HF->Megatron converter does
+    (``native_convert_common.pad_vocab``): trimming keeps the first rows (every real token; only HF
+    pad rows go), padding replicates the last row."""
+    import torch
+
+    v = t.shape[0]
+    if v == rows:
+        return t
+    if v > rows:
+        return t[:rows].contiguous()
+    return torch.cat([t, t[-1:].expand(rows - v, -1)], dim=0).contiguous()
+
+
+def _load_pretrained(cfg: Any, args: Any, device: Any, kwargs: Dict[str, Any]):
+    """Load the HF checkpoint at ``hf_model_name_or_path`` (weights included), then trim/pad the
+    vocabulary to ``cfg.vocab_size`` like Megatron does, so both backends compute the same logits.
+
+    AutoEP copies the loaded router and expert weights into its EP-sharded layers inside
+    ``deepspeed.initialize``. Each rank loads the full checkpoint first (ZeRO-3 is not supported here).
+    """
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    name = args.hf_model_name_or_path
+    ckpt_cfg = AutoConfig.from_pretrained(name)
+    load_cfg = AutoConfig.from_pretrained(name)
+    # Everything except the vocab size comes from the run's config (attention impl, use_cache, ...).
+    for k, v in cfg.to_dict().items():
+        if k not in ("vocab_size", "architectures", "_name_or_path", "transformers_version"):
+            setattr(load_cfg, k, v)
+    load_cfg.vocab_size = ckpt_cfg.vocab_size
+    model = AutoModelForCausalLM.from_pretrained(name, config=load_cfg, low_cpu_mem_usage=True, **kwargs)
+
+    rows = int(cfg.vocab_size)
+    if rows != int(ckpt_cfg.vocab_size):
+        emb = model.get_input_embeddings()
+        new_emb = torch.nn.Embedding(rows, emb.weight.shape[1], dtype=emb.weight.dtype)
+        new_emb.weight.data = resize_vocab_like_megatron(emb.weight.data, rows)
+        model.set_input_embeddings(new_emb)
+        head = model.get_output_embeddings()
+        if head is not None and head.weight is not emb.weight:
+            new_head = torch.nn.Linear(head.weight.shape[1], rows, bias=False, dtype=head.weight.dtype)
+            new_head.weight.data = resize_vocab_like_megatron(head.weight.data, rows)
+            model.set_output_embeddings(new_head)
+        model.config.vocab_size = rows
+    if getattr(model.config, "tie_word_embeddings", False):
+        model.tie_weights()
+    return model.to(device)
 
 
 def weight_decay_param_groups(model: Any, weight_decay: float) -> List[Dict[str, Any]]:

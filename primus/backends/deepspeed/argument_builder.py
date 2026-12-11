@@ -246,10 +246,15 @@ def build_deepspeed_args(params: Any, world_size: Optional[int] = None) -> Simpl
     if p.get("hf_config") and not p.get("hf_model_name_or_path") and "model_type" not in p["hf_config"]:
         raise ValueError("[deepspeed] 'hf_config' must contain 'model_type' when 'hf_model_name_or_path' is unset")
 
+    p["hf_load_pretrained_weights"] = _as_bool(p.get("hf_load_pretrained_weights", False), "hf_load_pretrained_weights")
+    if p["hf_load_pretrained_weights"] and not p.get("hf_model_name_or_path"):
+        raise ValueError("[deepspeed] hf_load_pretrained_weights needs hf_model_name_or_path (an HF id or local checkpoint dir)")
     stage = int(p.get("zero_stage", 2))
     if stage not in VALID_ZERO_STAGES:
         raise ValueError(f"[deepspeed] zero_stage must be one of {VALID_ZERO_STAGES}, got {stage}")
     p["zero_stage"] = stage
+    if p["hf_load_pretrained_weights"] and stage == 3:
+        raise ValueError("[deepspeed] hf_load_pretrained_weights is not supported with zero_stage 3")
 
     impl = p.get("optimizer_impl", "deepspeed")
     if impl not in VALID_OPTIMIZER_IMPLS:
