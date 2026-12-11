@@ -59,6 +59,7 @@ class PrimusQwenImageTransformer(PrimusDiffusionModel, QwenImageTransformer2DMod
     capabilities = Capabilities(
         fp8=True,
         lora=True,
+        varlen=True,
     )
 
     def predict(self, latents, timestep, conditioning, guidance=None):
