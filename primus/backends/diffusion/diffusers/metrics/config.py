@@ -25,11 +25,56 @@ options.declare(
     "mlflow_run_name",
     "mlflow_tracking_uri",
     "mlflow_log_interval",  # log metrics every N steps (default 1)
+    "sinks",  # metric sinks to enable: list of mlflow | tensorboard | wandb (default: none; ``mlflow: true`` still works)
+    "sinks_log_interval",  # TensorBoard / W&B: log metrics every N steps (default 1)
+    "canonical_names",  # also log the shared perf/* names (primus.tools.metrics) beside the keys below (default false)
+    "tensorboard_dir",  # event-file directory (default: <output_dir>/tensorboard)
+    "wandb_project",
+    "wandb_entity",
+    "wandb_run_name",
+    "wandb_dir",  # local W&B files (default: <output_dir>)
+    "wandb_mode",  # online | offline | disabled (default: wandb's own default)
     "log_interval",  # sync-free loop: pack and read the step metrics every N steps (default 1), one collective per window
     "memory",  # report the peak allocated / reserved GPU memory (max over ranks) at log steps (default off)
     "memory_interval",  # memory metrics every N steps (default 1)
     "profile",  # torch.profiler window: {start_step, num_steps, ranks, warmup_steps}; off when unset
 )
+
+SINK_NAMES = ("mlflow", "tensorboard", "wandb")
+_WANDB_MODES = ("online", "offline", "disabled")
+
+
+def parse_sinks() -> Tuple[str, ...]:
+    """The enabled sinks from ``sinks`` and the legacy ``mlflow`` flag, validated; raises ``ValueError`` on a bad value."""
+    key = f"{SECTION}.sinks"
+    raw = options.get(key, [])
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{key} must be a list of {', '.join(SINK_NAMES)}, got {raw!r}")
+    unknown = sorted({str(n) for n in raw if n not in SINK_NAMES})
+    if unknown:
+        raise ValueError(
+            f"unknown {key} entr{'y' if len(unknown) == 1 else 'ies'}: {', '.join(unknown)}; known: {list(SINK_NAMES)}"
+        )
+    if len(set(raw)) != len(raw):
+        raise ValueError(f"{key} lists a sink twice: {list(raw)}")
+    if (
+        "mlflow" in raw
+        and options.explicit(SECTION + ".mlflow")
+        and not options.flag(SECTION + ".mlflow", False)
+    ):
+        raise ValueError(f"{key} has mlflow but {SECTION}.mlflow is false: drop one of them")
+    mode = options.get(SECTION + ".wandb_mode")
+    if mode is not None and mode not in _WANDB_MODES:
+        raise ValueError(f"{SECTION}.wandb_mode must be one of {list(_WANDB_MODES)}, got {mode!r}")
+    # a bad value raises here, at setup on every rank, not later on rank 0 only
+    options.flag(SECTION + ".canonical_names", False)
+    return tuple(raw)
+
+
+def mlflow_enabled() -> bool:
+    """MLflow is on by the legacy flag or by listing it in ``sinks``."""
+    return options.flag(SECTION + ".mlflow", False) or "mlflow" in parse_sinks()
+
 
 _PROFILE_KEYS = ("start_step", "num_steps", "ranks", "warmup_steps")
 
