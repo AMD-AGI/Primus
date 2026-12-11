@@ -20,6 +20,13 @@ it silently: ``bitwise_check`` compares it, before its first use for a group siz
 dtype, with the ``add_`` loop on probes holding every BF16 bit pattern and sums whose
 intermediate rounding matters, and the caller keeps ``add_`` on a mismatch.
 
+``flush_many`` adds the held gradients of many parameters at once: small ones (at most
+``MAX_SMALL`` elements, BF16 or FP32 gradients) with one launch per dtype pair from a table of
+their addresses, one program per parameter, with the same additions and roundings; the
+rest through ``accumulate_``. For norm weights and residual gates that is one launch instead of
+one ``add_`` per parameter (``grad_accum_batch_small``). The table kernel has its own
+``bitwise_check`` against the ``add_`` loop.
+
 What the caller that holds gradients (``grouped_grad_accum_patches.py``) assumes beyond that:
 a held gradient is not a tensor that a later backward node of the same micro-batch overwrites in
 place (the hook's ``data_ptr`` guard only sees a storage that comes back in a later micro-batch;
@@ -31,7 +38,7 @@ held gradients added after that write unless the fused path flushes them first, 
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Dict, Iterable, List, Sequence, Tuple
 
 import torch
 import triton
@@ -169,3 +176,122 @@ def flush_held(param: torch.Tensor) -> None:
     if held:
         accumulate_(param.main_grad, held)
         held.clear()
+
+
+# Largest parameter the table kernel takes (elements): one program walks a whole tensor, so a
+# large one would serialize on one compute unit.
+MAX_SMALL = 65536
+_TABLE_BLOCK = 1024
+_ROW = 3 + MAX_GRADS  # main address, element count, gradient count, gradient addresses
+_TL = {torch.float32: tl.float32, torch.bfloat16: tl.bfloat16}
+
+
+@triton.jit
+def _accum_table(TABLE, ROW: tl.constexpr, MAIN_TY: tl.constexpr, GRAD_TY: tl.constexpr, BLOCK: tl.constexpr):
+    row = TABLE + tl.program_id(0) * ROW
+    main = tl.load(row).to(tl.pointer_type(MAIN_TY))
+    n = tl.load(row + 1)
+    k = tl.load(row + 2)
+    for start in range(0, n, BLOCK):
+        off = start + tl.arange(0, BLOCK)
+        m = off < n
+        acc = tl.load(main + off, mask=m, other=0.0).to(tl.float32)
+        for j in range(0, k):
+            g = tl.load(row + 3 + j).to(tl.pointer_type(GRAD_TY))
+            acc = (acc + tl.load(g + off, mask=m, other=0.0).to(tl.float32)).to(MAIN_TY).to(tl.float32)
+        tl.store(main + off, acc.to(MAIN_TY), mask=m)
+
+
+def can_batch(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> bool:
+    """1 to ``MAX_GRADS`` contiguous gradients of one dtype (BF16 / FP32) for a contiguous BF16 /
+    FP32 CUDA buffer view of their size, at most ``MAX_SMALL`` elements."""
+    return (
+        0 < len(grads) <= MAX_GRADS
+        and main.is_cuda
+        and main.dtype in _TL
+        and 0 < main.numel() <= MAX_SMALL
+        and main.is_contiguous()
+        and all(
+            g.device == main.device
+            and g.dtype == grads[0].dtype
+            and g.dtype in _TL
+            and g.numel() == main.numel()
+            and g.is_contiguous()
+            for g in grads
+        )
+    )
+
+
+def _table_kernel(entries: Sequence[Tuple[torch.Tensor, Sequence[torch.Tensor]]]) -> None:
+    """One launch for ``(main, grads)`` entries that share the main dtype, the gradient dtype and
+    the device."""
+    rows = []
+    for main, grads in entries:
+        rows += [main.data_ptr(), main.numel(), len(grads)] + [g.data_ptr() for g in grads]
+        rows += [0] * (MAX_GRADS - len(grads))
+    main0, grads0 = entries[0]
+    table = torch.tensor(rows, dtype=torch.int64, pin_memory=True).to(main0.device, non_blocking=True)
+    _accum_table[(len(entries),)](
+        table,
+        ROW=_ROW,
+        MAIN_TY=_TL[main0.dtype],
+        GRAD_TY=_TL[grads0[0].dtype],
+        BLOCK=_TABLE_BLOCK,
+        num_warps=4,
+    )
+
+
+def _table_probe(main_dtype, grad_dtype, device):
+    """Entries of every gradient count and of the sizes the kernel walks (one element, a partial
+    block, several blocks, the largest taken), with every BF16 bit pattern in an operand."""
+    main_bf16, grads_bf16 = _probe(MAX_GRADS, torch.bfloat16, device)
+    entries = []
+    for k in range(1, MAX_GRADS + 1):
+        n = (MAX_SMALL, 1, 1000, 4097)[k % 4]
+        lo = (k * 4099) % (main_bf16.numel() - n)
+        main = main_bf16[lo : lo + n].to(main_dtype, copy=True)
+        if k == MAX_GRADS:
+            main[1::2] = 0.0  # a freshly zeroed buffer
+        grads = [g[lo : lo + n].to(grad_dtype, copy=True) for g in grads_bf16[:k]]
+        entries.append((main, grads))
+    return entries
+
+
+def _table_checked(main_dtype, grad_dtype, device) -> bool:
+    def run(fn):
+        entries = _table_probe(main_dtype, grad_dtype, device)
+        fn(entries)
+        return [m for m, _ in entries]
+
+    def loop(entries):
+        for main, grads in entries:
+            _add_loop(main, grads)
+
+    return bitwise_check.passed(
+        "grouped_grad_accum_table",
+        lambda: run(_table_kernel),
+        lambda: run(loop),
+        key=(str(main_dtype), str(grad_dtype)),
+    )
+
+
+def flush_many(params: Iterable[torch.Tensor]) -> None:
+    """``flush_held`` for each of ``params``: the small ones with one launch per dtype pair once
+    the table kernel has matched the ``add_`` loop for that pair, the rest one at a time."""
+    groups: Dict[tuple, List[Tuple[torch.Tensor, List[torch.Tensor]]]] = {}
+    for param in dict.fromkeys(params):
+        held = getattr(param, HELD, None)
+        if not held:
+            continue
+        main, grads = param.main_grad, list(held)
+        held.clear()
+        if can_batch(main, grads):
+            groups.setdefault((main.dtype, grads[0].dtype, main.device), []).append((main, grads))
+        else:
+            accumulate_(main, grads)
+    for (main_dtype, grad_dtype, device), entries in groups.items():
+        if len(entries) > 1 and _table_checked(main_dtype, grad_dtype, device):
+            _table_kernel(entries)
+        else:
+            for main, grads in entries:
+                accumulate_(main, grads)
