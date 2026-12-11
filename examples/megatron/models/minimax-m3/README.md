@@ -1105,12 +1105,12 @@ precisions alternated, one run at a time.
 
 | MBS | Precision | ms/iter | Tokens/s/GPU | Memory | lm loss, iteration 30 |
 | --- | --- | --- | --- | --- | --- |
-| 2 | BF16 | 290.1, 289.9 | 112,935, 113,042 | 159.4 GB | 4.531038 in both |
-| 2 | MXFP8 | 235.8, 235.1 | 138,995, 139,379 | 206.2 GB | 4.617343 in both |
-| 1 | BF16 | 330.5 | 99,139 | 156.5 GB | 4.536699 |
-| 1 | MXFP8 | 276.4 | 118,547 | 203.0 GB | 4.623917 |
+| 2 | BF16 | 289.3, 289.9 | 113,252, 113,027 | 159.4 GB | 4.531038 in both |
+| 2 | MXFP8 | 235.0, 234.9 | 139,468, 139,505 | 206.2 GB | 4.617343 in both |
+| 1 | BF16 | 330.4 | 99,184 | 156.5 GB | 4.536699 |
+| 1 | MXFP8 | 277.5 | 118,094 | 203.0 GB | 4.623917 |
 
-- MXFP8 takes 54.6 ms (18.8%) off the step at MBS 2 and 54.1 ms (16.4%) at MBS 1: 23.2% and 19.6%
+- MXFP8 takes 54.7 ms (18.9%) off the step at MBS 2 and 52.9 ms (16.0%) at MBS 1: 23.3% and 19.1%
   more tokens/s, for 46.8 and 46.5 GB more memory.
 - Each precision repeats its loss to the last digit. After 30 iterations of mock data MXFP8's loss is
   0.086 above BF16's; the convergence runs below compare the two on real data.
