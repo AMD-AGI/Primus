@@ -59,6 +59,7 @@ fi
 
 : "${CONT_NAME:=mlperf_flux1_primus}"
 : "${HF_TOKEN:=""}"
+export HF_TOKEN   # passed to the container by name (see _base_config_env)
 
 readonly _config_file="./config_${DGXSYSTEM}.sh"
 readonly _logfile_base="${LOGDIR}/${DATESTAMP}"
@@ -136,7 +137,13 @@ done
 _base_config_env=()
 for v in "${_config_env[@]}"; do
     [[ -n "$v" && "$v" != SEED ]] || continue
-    _base_config_env+=("--env=$v=${!v-}")
+    if [[ "$v" == HF_TOKEN ]]; then
+        # By name: docker takes the value from this environment, so it is never on a command line (ps), in this
+        # script's xtrace, or in the trial log, which prints the --env list below.
+        _base_config_env+=("--env=$v")
+    else
+        _base_config_env+=("--env=$v=${!v-}")
+    fi
 done
 
 cleanup_docker() {
