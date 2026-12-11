@@ -18,7 +18,7 @@ export DATA_PATH=${DATA_PATH:-/data}
 # model and data (under /data: run_with_docker.sh mounts DATADIR there)
 export MUSE_SPARK_HF_PATH=${MUSE_SPARK_HF_PATH:-/data/Muse-Spark-Open-816B-A42B-cut4}
 export TEXTVQA_DIR=${TEXTVQA_DIR:-/data/textvqa}
-export PRIMUS_NUM_LAYERS=4
+export PRIMUS_NUM_LAYERS=${PRIMUS_NUM_LAYERS:-4}
 
 # schedule: a short run that shows the loss falling and the accuracy moving
 export PRIMUS_TRAIN_ITERS=${PRIMUS_TRAIN_ITERS:-100}

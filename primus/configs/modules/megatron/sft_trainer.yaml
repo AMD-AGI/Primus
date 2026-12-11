@@ -80,6 +80,7 @@ sft_image_max_tokens: null        # cap on an image's tokens (the processor resi
 sft_eval_generation: false
 sft_eval_generation_samples: 0    # rows decoded (0: all)
 sft_eval_max_new_tokens: 16
+sft_eval_micro_batch_size: 0      # generation micro-batch (0: micro_batch_size)
 sft_eval_predictions_dir: null    # per-rank predictions as JSONL (null: none)
 
 # Sequence packing: concatenate multiple short samples into a single

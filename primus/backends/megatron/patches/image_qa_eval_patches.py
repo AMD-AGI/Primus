@@ -15,7 +15,8 @@ it for ``eval_accuracy`` and ``mlperf_target_accuracy``; this patch installs fir
 so that patch's wrapper encloses it.
 
 Keys (``sft_trainer.yaml``): ``sft_eval_generation``, ``sft_eval_generation_samples`` (0: every
-row), ``sft_eval_max_new_tokens``, ``sft_eval_predictions_dir`` (per-rank predictions as JSONL,
+row), ``sft_eval_max_new_tokens``, ``sft_eval_micro_batch_size`` (0: the training
+micro-batch size), ``sft_eval_predictions_dir`` (per-rank predictions as JSONL,
 null: none).
 """
 
@@ -97,7 +98,7 @@ def patch_image_qa_generation_eval(ctx: PatchContext):
             limit=int(getattr(args, "sft_eval_generation_samples", 0) or 0),
             max_new_tokens=int(getattr(args, "sft_eval_max_new_tokens", 16) or 16),
             seq_length=int(args.seq_length),
-            micro_batch_size=int(args.micro_batch_size),
+            micro_batch_size=int(getattr(args, "sft_eval_micro_batch_size", 0) or args.micro_batch_size),
             vocab_size=len(state["dataset"].processor.tokenizer),
             predictions_path=os.path.join(out_dir, f"iter{iteration:07d}") if out_dir else None,
         )

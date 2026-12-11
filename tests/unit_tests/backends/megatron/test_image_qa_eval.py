@@ -27,6 +27,13 @@ def test_rows_are_split_evenly_and_padded():
     assert ev.shard_rows(10, 0, 0, 4, 2) == [0, 4, 8, -1]  # 3 per rank, rounded up to the micro-batch
 
 
+def test_a_step_runs_the_longest_sequence_rounded_up():
+    assert (
+        ev.step_length(1, 2048) == 64 and ev.step_length(64, 2048) == 64 and ev.step_length(65, 2048) == 128
+    )
+    assert ev.step_length(2040, 2048) == 2048 and ev.step_length(5, 2048, multiple=8) == 8
+
+
 def test_the_padded_vocabulary_never_wins():
     logits = torch.tensor([[0.0, -1.0, -2.0, 5.0], [-3.0, 1.0, 0.0, 9.0]])
     assert ev.pick_next_tokens(logits, 3).tolist() == [0, 1]
@@ -80,7 +87,7 @@ def _schedule(calls):
         for _ in range(num_microbatches):
             o, collect = forward_step_func(data_iterator, model[0])
             out.append(collect(o, non_loss_data=True))
-        calls.append(num_microbatches)
+        calls.append((num_microbatches, kw["seq_length"]))
         return out
 
     return fb
@@ -103,18 +110,21 @@ def test_greedy_decoding_stops_at_the_end_of_turn_and_scores(monkeypatch, tmp_pa
     ).items():
         monkeypatch.setattr(ps, name, lambda *a, value=value, **k: value)
     model = [_Model()]
+    monkeypatch.setattr(ev, "LENGTH_MULTIPLE", 4)
     res = ev.generate_and_score(
         model,
         _Dataset(3),
         limit=0,
         max_new_tokens=8,
-        seq_length=16,
+        seq_length=64,
         micro_batch_size=2,
         vocab_size=30,
         predictions_path=str(tmp_path / "pred"),
     )
     # row 2 needs 3 tokens + EOT: 4 steps; 2 micro-batches (3 rows + 1 padding row) per step
-    assert res == {"accuracy": 1.0, "samples": 3, "steps": 4} and calls == [2, 2, 2, 2]
+    assert res == {"accuracy": 1.0, "samples": 3, "steps": 4} and [c[0] for c in calls] == [2, 2, 2, 2]
+    # each step runs the longest sequence (prompt 2 + tokens so far) rounded up to 4, not seq_length 64
+    assert [c[1] for c in calls] == [4, 4, 4, 8]
     lines = (tmp_path / "pred.dp0.jsonl").read_text().splitlines()
     assert [__import__("json").loads(x)["prediction"] for x in lines] == ["b", "bb", "bbb"]
     assert not model[0].training  # the caller (the patch) puts it back in train mode

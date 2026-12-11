@@ -82,7 +82,9 @@ processor resizes it down: 7 training and 4 validation images), so the system pr
 the question and the answer always fit in `seq_length` 2048.
 
 **Data order.** The training rows are read in a seeded permutation per epoch (seed: the run's
-`SEED`), the validation rows in file order.
+`SEED`), in order (`dataloader_type: single`), so the global order is the same at any layout;
+Megatron's random sampler (`cyclic`, the SFT default) would shard the rows per data-parallel rank
+and make it depend on the number of ranks. The validation rows are read in file order.
 
 ## 2. Run
 

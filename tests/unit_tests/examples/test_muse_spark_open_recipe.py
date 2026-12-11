@@ -64,6 +64,7 @@ def test_the_experiment_resolves_for_the_single_node_cut(monkeypatch):
         and o["mlperf_eval_samples"] == 512 == o["sft_eval_generation_samples"]
     )
     assert o["sft_image_max_tokens"] == 1600
+    assert o["dataloader_type"] == "single"  # the order is the dataset's seeded permutation, any layout
     assert o["expert_model_parallel_size"] == 8 and o["tensor_model_parallel_size"] == 1
     assert o["sequence_parallel"] is False and o["train_iters"] == 100 and o["global_batch_size"] == 32
     # no ${VAR:null} defaults: Primus's loader would keep "null" as a string

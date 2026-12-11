@@ -10,8 +10,10 @@ Greedy decoding of short answers with the training model, through Megatron's own
 pipeline schedule (so any TP / PP / EP / DP layout the training uses works), then the TextVQA
 accuracy (:mod:`vqa_metric`) against each row's human ``answers``.
 
-Each decoding step runs the prompt plus the tokens generated so far, padded to ``seq_length``
-(no KV cache: the answers are a few tokens). The last pipeline stage gathers the vocab-parallel
+Each decoding step runs the prompt plus the tokens generated so far (no KV cache: the answers
+are a few tokens), padded to the longest such sequence over all ranks rounded up to a multiple of
+:data:`LENGTH_MULTIPLE` (at most ``seq_length``): every rank of a step uses that one length, which
+the pipeline's stage-to-stage shapes need. The last pipeline stage gathers the vocab-parallel
 logits of each sample's last position, masks the padded vocabulary, takes the argmax and
 broadcasts it over the pipeline group. A sample stops at the template's end of turn (or EOS, or
 ``max_new_tokens``). Every rank runs the same number of steps over the same number of
@@ -28,6 +30,14 @@ from typing import List, Optional
 import torch
 
 from primus.backends.megatron.sft.vqa_metric import vqa_accuracy
+
+LENGTH_MULTIPLE = 64  # a decoding step's sequence length is rounded up to this (and divides by TP)
+
+
+def step_length(longest: int, seq_length: int, multiple: Optional[int] = None) -> int:
+    """The sequence length of a decoding step whose longest sequence has ``longest`` tokens."""
+    multiple = int(multiple or LENGTH_MULTIPLE)
+    return min(int(seq_length), -(-int(longest) // multiple) * multiple)
 
 
 def shard_rows(n_rows: int, limit: Optional[int], dp_rank: int, dp_size: int, micro_batch_size: int):
@@ -75,24 +85,25 @@ class _Decoder:
         self.generated = [[] for _ in rows]
         self.done = [r < 0 for r in rows]
 
-    def micro_batches(self):
+    def longest(self) -> int:
+        return max(len(p) + len(g) for p, g in zip(self.prompts, self.generated))
+
+    def micro_batches(self, length: int):
         for start in range(0, len(self.rows), self.mbs):
             idx = list(range(start, start + self.mbs))
-            tokens = torch.full((self.mbs, self.seq_length), int(self.dataset.pad_id), dtype=torch.long)
+            tokens = torch.full((self.mbs, length), int(self.dataset.pad_id), dtype=torch.long)
             last = torch.zeros(self.mbs, dtype=torch.long)
             for j, i in enumerate(idx):
                 seq = self.prompts[i] + self.generated[i]
-                if len(seq) > self.seq_length:
-                    raise ValueError(f"image_qa eval: {len(seq)} tokens exceed seq_length {self.seq_length}")
+                if len(seq) > length:
+                    raise ValueError(f"image_qa eval: {len(seq)} tokens exceed the step's length {length}")
                 tokens[j, : len(seq)] = torch.tensor(seq)
                 last[j] = len(seq) - 1
             pv = torch.cat([self.images[i][0] for i in idx], dim=0)
             grid = torch.stack([self.images[i][1] for i in idx], dim=0)
             yield {
                 "tokens": tokens.to(self.device),
-                "position_ids": torch.arange(self.seq_length, device=self.device)
-                .unsqueeze(0)
-                .expand(self.mbs, -1),
+                "position_ids": torch.arange(length, device=self.device).unsqueeze(0).expand(self.mbs, -1),
                 "pixel_values": pv.to(self.device),
                 "image_grid_thw": grid.to(self.device),
                 "last": last.to(self.device),
@@ -160,12 +171,16 @@ def generate_and_score(
     steps = 0
     for _ in range(max_new_tokens):
         n_micro = len(rows) // micro_batch_size
+        longest = torch.tensor([dec.longest()], device=device)
+        if not single:
+            dist.all_reduce(longest, op=dist.ReduceOp.MAX)
+        length = step_length(int(longest), seq_length)
         data = fb(
             forward_step_func=partial(_step, vocab_size),
-            data_iterator=dec.micro_batches(),
+            data_iterator=dec.micro_batches(length),
             model=model,
             num_microbatches=n_micro,
-            seq_length=seq_length,
+            seq_length=length,
             micro_batch_size=micro_batch_size,
             forward_only=True,
             collect_non_loss_data=True,

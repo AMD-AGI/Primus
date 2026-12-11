@@ -33,6 +33,8 @@ modules:
       num_layers: ${PRIMUS_NUM_LAYERS:62}
       muse_spark_vision: true
       muse_spark_vision_trainable: true
+      # the tower in fp32 (bf16 tower gradients are mostly rounding noise: README.md, "Validation")
+      muse_spark_vision_fp32: true
       hidden_dropout: 0.0
       attention_dropout: 0.0
 
@@ -50,6 +52,10 @@ modules:
       # that would take more), so system prompt + image + question + answer fit in 2048
       sft_image_max_tokens: 1600
       sft_max_image_patches: 8192
+      # the data order: the dataset's seeded permutation per epoch (seed), read in order. Megatron's
+      # random sampler (sft_trainer.yaml's cyclic) shards the rows per data-parallel rank, so its
+      # order would depend on the layout
+      dataloader_type: single
       seq_length: ${PRIMUS_SEQ_LENGTH:2048}
       max_position_embeddings: ${PRIMUS_MAX_POSITION_EMBEDDINGS:4096}
 
