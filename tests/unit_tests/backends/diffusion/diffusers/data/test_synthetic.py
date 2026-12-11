@@ -252,13 +252,14 @@ def _bench_examples():
 TOKENS = {
     "12480tok": 12480,
     "37440tok": 37440,
+    "75600tok": 75600,
     "480p29f": 12480,
     "flux.1_schnell_t2i_diffusers-synthetic": 256,
 }
 
 
 def test_bench_examples_exist():
-    assert len(_bench_examples()) == 5
+    assert len(_bench_examples()) == 6
 
 
 @pytest.mark.parametrize("path", _bench_examples(), ids=lambda p: p.name)
@@ -300,7 +301,9 @@ def test_bench_examples_validate_and_give_the_documented_shapes(path, tmp_path, 
         want = next(v for k, v in TOKENS.items() if k in path.name)
         assert cfg.tokens_per_sample() == want
         assert options.integer(SECTION + ".batch_size", 1) == (
-            32 if cfg.image_layout else (8 if "12480tok" in path.name else 2)
+            32
+            if cfg.image_layout
+            else (8 if "12480tok" in path.name else (1 if "75600tok" in path.name else 2))
         )
     else:
         assert args.sections["data"]["source"] == "flux_precomputed"
