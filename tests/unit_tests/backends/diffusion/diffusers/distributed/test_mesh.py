@@ -272,3 +272,167 @@ def test_pp_one_builds_the_same_mesh_as_before_without_a_pp_axis(fake_world):
     pm = build_mesh(ParallelDims(1, 2, 1, tp=2), "cpu")
     assert pm.mesh.mesh_dim_names == ("dp_replicate", "dp_shard", "ring", "ulysses", "tp")
     assert pm.pp_group is None and pm.pp_mesh is None
+
+
+# ---------------------------------------------------------------- expert mesh: per (pp_rank, tp_rank) coordinate
+# (world, pp, tp, replicate, shard, cp, ep). The ranks of one stage and TP coordinate are the fold; the expert mesh
+# ``(ep_shard, ep)`` is carved from it, ``ep`` inner.
+EP_LAYOUTS = [
+    (4, 2, 1, 1, 2, 1, 2),  # pp2 ep2
+    (4, 1, 2, 1, 2, 1, 2),  # tp2 ep2
+    (4, 1, 1, 2, 2, 1, 4),  # HSDP fold (the validator refuses it; the mesh is still right)
+    (8, 2, 1, 1, 4, 1, 2),  # pp2 ep2, ep_shard 2
+    (8, 2, 1, 1, 4, 1, 4),  # pp2 ep4
+    (8, 4, 1, 1, 2, 1, 2),  # pp4 ep2
+    (8, 1, 2, 1, 4, 1, 2),  # tp2 ep2
+    (8, 1, 2, 1, 4, 1, 4),  # tp2 ep4
+    (8, 2, 2, 1, 2, 1, 2),  # pp2 tp2 ep2
+    (8, 1, 1, 1, 4, 2, 4),  # cp2 ep4 (fold = dp x cp)
+    (8, 1, 1, 1, 8, 1, 4),  # ep4
+    (8, 1, 1, 1, 8, 1, 8),  # ep8
+    (16, 2, 2, 1, 2, 2, 2),  # pp2 tp2 cp2 ep2
+]
+
+
+def _expected_expert_groups(world, pp, tp, rep, shard, cp, ep, rank):
+    """From the layout formula ``rank = p * stage + f * tp + t`` with fold index ``f``: EP group = ``ep`` consecutive
+    fold indices, ``ep_shard`` group = stride ``ep``, both at the rank's own ``(p, t)``."""
+    stage = world // pp
+    fold = rep * shard * cp
+    p, rem = divmod(rank, stage)
+    f, t = divmod(rem, tp)
+    at = lambda idx: p * stage + idx * tp + t  # noqa: E731
+    first = f // ep * ep
+    return (
+        [at(first + e) for e in range(ep)],
+        [at(f % ep + j * ep) for j in range(fold // ep)],
+        f % ep,
+        [at(i) for i in range(fold)],
+    )
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["unflatten", "public_api"])
+@pytest.mark.parametrize("world,pp,tp,rep,shard,cp,ep", EP_LAYOUTS)
+def test_expert_mesh_groups_for_every_rank(
+    fake_world, monkeypatch, fallback, world, pp, tp, rep, shard, cp, ep
+):
+    """Every rank is in its own EP and ``ep_shard`` groups; both stay inside one stage and one TP coordinate and
+    partition it; the local EP rank is the fold index mod ``ep``; ``data_cp_group`` is the fold group."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+
+    if fallback:  # the public-API construction a reviewer may prefer: same groups
+        monkeypatch.delattr(DeviceMesh, "_unflatten")
+    dims = ParallelDims(rep, shard, cp, cp_ring=1, tp=tp, pp=pp, ep=ep)
+    assert dims.world_size == world
+    stage = world // pp
+    seen_ep, seen_shard = {}, {}
+    for rank in range(world):
+        fake_world(rank, world)
+        pm = build_mesh(dims, "cpu")
+        want_ep, want_shard, want_ep_rank, want_fold = _expected_expert_groups(
+            world, pp, tp, rep, shard, cp, ep, rank
+        )
+        ep_ranks = dist.get_process_group_ranks(pm.ep_group)
+        shard_ranks = dist.get_process_group_ranks(pm.ep_shard_mesh.get_group())
+        assert ep_ranks == want_ep and shard_ranks == want_shard, rank
+        assert rank in ep_ranks and rank in shard_ranks
+        assert pm.ep_mesh["ep"].get_local_rank() == want_ep_rank
+        assert pm.ep_mesh["ep_shard"].get_local_rank() == want_shard.index(rank)
+        assert dist.get_process_group_ranks(pm.data_cp_group) == want_fold
+        for r in ep_ranks + shard_ranks:  # one stage, one TP coordinate
+            assert r // stage == rank // stage and (r % stage) % tp == (rank % stage) % tp
+        # the expert mesh is the whole fold, ``ep_shard`` outer
+        assert sorted(pm.ep_mesh.mesh.flatten().tolist()) == want_fold
+        seen_ep.setdefault(tuple(ep_ranks), set()).add(rank)
+        seen_shard.setdefault(tuple(shard_ranks), set()).add(rank)
+    # the groups partition the world: every group is made of exactly the ranks that reported it
+    for groups in (seen_ep, seen_shard):
+        assert all(set(g) == members for g, members in groups.items())
+        assert sorted(r for g in groups for r in g) == list(range(world))
+
+
+FROZEN_PRE_FIX = {  # world 8, pp = tp = 1: (ep) -> (EP groups, ep_shard groups) of the mesh before this fix
+    2: ([(0, 1), (2, 3), (4, 5), (6, 7)], [(0, 2, 4, 6), (1, 3, 5, 7)]),
+    4: ([(0, 1, 2, 3), (4, 5, 6, 7)], [(0, 4), (1, 5), (2, 6), (3, 7)]),
+    8: ([(0, 1, 2, 3, 4, 5, 6, 7)], [(0,), (1,), (2,), (3,), (4,), (5,), (6,), (7,)]),
+}
+
+
+@pytest.mark.parametrize("ep", [2, 4, 8])
+def test_the_expert_groups_at_pp1_tp1_equal_the_pre_fix_layout(fake_world, ep):
+    import torch.distributed as dist
+
+    dims = ParallelDims(1, 8, 1, ep=ep)
+    eps, shards = set(), set()
+    for rank in range(8):
+        fake_world(rank, 8)
+        pm = build_mesh(dims, "cpu")
+        eps.add(tuple(dist.get_process_group_ranks(pm.ep_group)))
+        shards.add(tuple(dist.get_process_group_ranks(pm.ep_shard_mesh.get_group())))
+        assert dist.get_process_group_ranks(pm.data_cp_group) == list(range(8))  # the whole world, as before
+    assert (sorted(eps), sorted(shards)) == (sorted(FROZEN_PRE_FIX[ep][0]), sorted(FROZEN_PRE_FIX[ep][1]))
+
+
+def test_fsdp2_accepts_a_shard0_expert_dtensor_on_the_new_ep_slice(fake_world):
+    """``fully_shard`` over ``ep_shard`` of a ``Shard(0)`` DTensor on ``ep`` gives a 2-D parameter mesh over the fold."""
+    import torch
+    from torch import nn
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.tensor import DTensor, Shard
+
+    dims = ParallelDims(1, 4, 1, pp=2, ep=2)
+    for rank in range(8):
+        fake_world(rank, 8)
+        pm = build_mesh(dims, "cpu")
+        experts, h, i = 8, 4, 6
+        module = nn.Module()
+        param = DTensor.from_local(
+            torch.zeros(experts // 2, h, i),
+            pm.ep_mesh["ep"],
+            [Shard(0)],
+            run_check=False,
+            shape=torch.Size((experts, h, i)),
+            stride=torch.empty((experts, h, i), device="meta").stride(),
+        )
+        module.register_parameter("w", nn.Parameter(param))
+        fully_shard(module, mesh=pm.ep_shard_mesh, shard_placement_fn=lambda p: Shard(1))
+        assert sorted(module.w.device_mesh.mesh.flatten().tolist()) == sorted(
+            pm.ep_mesh.mesh.flatten().tolist()
+        )
+        assert rank in module.w.device_mesh.mesh.flatten().tolist()
+
+
+@pytest.mark.parametrize(
+    "dims", [ParallelDims(1, 8, 1), ParallelDims(1, 4, 2, cp_ring=2), ParallelDims(2, 4, 1)]
+)
+def test_no_fold_group_without_ep_pp_or_tp(fake_world, dims, monkeypatch):
+    """At pp = tp = 1 and no EP the fold is the world: ``dp_cp`` is not flattened (no extra group), ``data_cp_group`` is WORLD."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import DeviceMesh
+
+    flattened = []
+    original = DeviceMesh._flatten
+    monkeypatch.setattr(
+        DeviceMesh,
+        "_flatten",
+        lambda self, name=None, *a, **k: (flattened.append(name), original(self, name, *a, **k))[1],
+    )
+    fake_world(0, 8)
+    pm = build_mesh(dims, "cpu")
+    assert "dp_cp" not in flattened and sorted(flattened) == ["cp", "dp", "dp_shard_cp"]
+    assert pm.dp_cp_mesh is None and pm.ep_mesh is None and pm.data_cp_group is dist.group.WORLD
+
+
+def test_the_fold_group_is_built_with_pp_tp_or_ep_and_kept_on_the_mesh(fake_world):
+    import torch.distributed as dist
+
+    for dims, want in [
+        (ParallelDims(1, 4, 1, pp=2), [0, 1, 2, 3]),
+        (ParallelDims(1, 4, 1, tp=2), [0, 2, 4, 6]),
+        (ParallelDims(1, 8, 1, ep=2), list(range(8))),
+    ]:
+        fake_world(0, 8)
+        pm = build_mesh(dims, "cpu")
+        assert pm.dp_cp_mesh is not None
+        assert dist.get_process_group_ranks(pm.data_cp_group) == want
