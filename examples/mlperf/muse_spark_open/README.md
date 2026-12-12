@@ -212,7 +212,8 @@ checkpoint converted once with the vision tower:
 - **Save and reload**: the step-270 save, loaded into an evaluation-only run, answers the 1,000
   questions exactly as the training run did at step 270.
 - **HF export of the trained model** (`muse_spark_hf_export`, all 2,000 tensors): HF
-  `transformers` on the export scores 87.60 % on the first 500 questions.
+  `transformers` on the export scores 87.60 % on the first 500 questions (Primus 87.24 %), the
+  same answer on 489 of 500.
 - **Time**: about 10 s per step; evaluation of 1,000 questions about 6.5 min (eval micro-batch
   4), of 5,000 about 28 min; checkpoint load 3 min, save without optimizer states 54 s.
 
