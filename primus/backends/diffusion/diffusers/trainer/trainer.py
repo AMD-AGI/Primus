@@ -440,6 +440,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             ep_validate_router(
                 bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).ep)
             )
+        tp, pp = tp_degree(parallelism), pp_degree(parallelism)
+        world = self._world_size()
         ep_validate(
             ep_degree(parallelism),
             ddp.sharding_from_options(),
@@ -450,7 +452,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             or options.string("primus_diffusion_attention.backend", "sdpa") == "fp8",
             objective=getattr(self, "objective_name", "flow_matching"),
             optimizer_impl=str(args.sections.get("optimizer", {}).get("impl") or "").strip().lower(),
-            world_size=self._world_size(),
+            # the fold: the dp x cp ranks of one stage and TP coordinate (the experts' world)
+            world_size=world // (pp * tp) if world % (pp * tp) == 0 else None,
+            tp=tp,
+            pp=pp,
         )
 
     @staticmethod
