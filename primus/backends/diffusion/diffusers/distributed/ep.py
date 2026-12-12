@@ -238,6 +238,12 @@ def validate_ep(
     ``pp = tp = 1``). When known and > 1 (a one-process setup is checked when the mesh is built) it checks that ``ep`` divides
     it; ``ParallelDims`` checks it again when the mesh is built. ``tp`` and ``pp`` are the tensor- and pipeline-parallel degrees.
     """
+    if pp > 1 and EpConfig.from_options().router == "token_choice":
+        raise ValueError(
+            f"primus_diffusion_moe.router: token_choice is refused with pipeline parallelism (parallelism.pp_size {pp}): not "
+            "validated (the gate statistics are stage-local and the auxiliary-loss scale is applied on top of the pipeline "
+            "schedule's own micro-batch division); use the expert-choice router"
+        )
     if ep <= 1:
         if EpConfig.from_options().router == "token_choice":
             validate_token_choice(objective)
@@ -259,10 +265,6 @@ def validate_ep(
         raise ValueError(
             f"{where} is refused with tensor parallelism (parallelism.tp_size {tp}): the experts would run on every "
             "tensor-parallel rank, and no expert-parallel model has a tensor-parallel plan (see expert_parallel.md)"
-        )
-    if pp > 1:
-        raise ValueError(
-            f"{where} is refused with pipeline parallelism (parallelism.pp_size {pp}): not supported yet"
         )
     if dp_replicate > 1:
         raise ValueError(
@@ -672,6 +674,12 @@ def apply_expert_fsdp(model: Any, pmesh: Any, autocast_dtype: Any = None) -> Any
         if isinstance(m, PrimusEpExperts) or (isinstance(m, TokenChoiceExperts) and m._ep_group is not None)
     ]
     if not units:
+        plan = getattr(model, "ep_plan", None)
+        if pmesh.dims.pp > 1 and plan is not None and not plan():
+            # a pipeline stage whose blocks are all dense has no MoE layer and no expert unit (a stage with MoE layers that
+            # apply_ep did not reach is still an error)
+            _LOG.info("expert FSDP: this pipeline stage holds no MoE layer, no expert unit to wrap")
+            return model
         raise RuntimeError("expert FSDP found no expert-parallel experts: apply_ep did not run")
     mesh = pmesh.ep_shard_mesh
     group = mesh.get_group()

@@ -36,6 +36,9 @@ EXPECTED = {
     "nucleus_moe_reduced_diffusers-ep2_dp8.yaml": "conservative",
     "nucleus_moe_reduced_diffusers-ep4_dp8.yaml": "conservative",
     "nucleus_moe_reduced_diffusers-ep8_dp8.yaml": "conservative",
+    # the pipeline x expert pair (4 GPUs) and its no-pipeline reference (2 GPUs)
+    "nucleus_moe_reduced_diffusers-pp2_ep2_dp2_m2.yaml": "conservative",
+    "nucleus_moe_reduced_diffusers-ref_ep2_dp2_m2.yaml": "conservative",
 }
 
 

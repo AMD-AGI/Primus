@@ -10,13 +10,14 @@ refusals), `distributed/ep_token_choice.py` (token-choice routing) and `models/n
 ## What it does
 
 * Model: the Nucleus-Image MoE (`nucleus_moe`, diffusers `NucleusMoEImageTransformer2DModel`) declares
-  `Capabilities(ep=True)` and an `ep_plan()` (its MoE layers). Another model joins the same way.
+  `Capabilities(ep=True, pp=True)`, an `ep_plan()` (its MoE layers). Another model joins the same way.
 * Experts: the packed expert weights become DTensors `Shard(0)` on an `ep` mesh axis. FSDP2 shards them again over
   `ep_shard = dp * cp / ep` and divides their gradients by the data-parallel size, so the result is the mean over all
   samples. Every other parameter (router, shared expert, attention, embedders) stays replicated and is sharded as a
   dense parameter.
-* Mesh: `ep` re-uses the data-parallel ranks (and the context-parallel ranks when the token-choice router is used);
-  an EP group is `ep` consecutive ranks. `ep` must divide `dp_replicate * dp_shard * sp_size`.
+* Mesh: `ep` re-uses the data-parallel ranks (and the context-parallel ranks when the token-choice router is used) of each
+  pipeline stage; an EP group is `ep` consecutive ranks of one stage. `ep` must divide `dp_replicate * dp_shard * sp_size`, the
+  ranks of one stage (the whole world without pipeline parallelism).
 * Expert-choice routing (default, Nucleus-Image): every expert takes the same number of tokens, so one equal-split
   all-to-all in each direction per MoE layer and a batched matmul over the local experts are enough: no split sizes and no
   host synchronisation.
@@ -53,9 +54,42 @@ in-loop validation sampling, selective AC (`keep_*`), `optimizer.impl: fused`, a
 `flow_matching`, `drop_last: false`, and a data index with several latent shapes (the equal-split contract: every
 expert-parallel rank runs the same local batch shape). Context parallelism is refused with expert-choice routing (it picks the
 top tokens over a sample's whole sequence) and allowed with token-choice. Tensor parallelism is refused with a named setup error (the experts would run on every tensor-parallel rank, and no
-expert-parallel model has a tensor-parallel plan), and pipeline parallelism is refused for now. The MLPerf mode refuses `ep_size > 1`. Var-len packing changes the token count per step and must not be
+expert-parallel model has a tensor-parallel plan; see "What EP x TP would take" below). Pipeline parallelism is allowed with
+expert-choice routing and refused with token-choice (see "Pipeline parallelism"). The MLPerf mode refuses `ep_size > 1`. Var-len packing changes the token count per step and must not be
 combined with EP. A local batch shape that changes after the first call is caught on the rank that sees it, but its peers then
 wait in the all-to-all: `primus_diffusion_resilience.collective_timeout_s` is the backstop.
+
+## Pipeline parallelism (EP x PP)
+
+`parallelism.pp_size > 1` together with `ep_size > 1` is supported for the Nucleus-Image MoE with the expert-choice router
+(experimental: CPU-tested only, no GPU run yet, see the status below).
+
+* The expert mesh is built per pipeline stage and per tensor-parallel coordinate (the flattened `dp x cp` ranks of one stage,
+  unflattened into `(ep_shard, ep)`), so every EP group and every `ep_shard` group stays inside one stage. Each stage holds the
+  experts of its own MoE layers, split over its own `(ep_shard, ep)`. The expert init is the full-model one at any `pp_size` and
+  `ep_size`, so a run starts from the same weights.
+* A stage with no MoE layer (for example stage 0 of a 4-stage cut when the first blocks are dense) holds no experts and has no
+  expert FSDP unit; the check that a run has experts applies only without pipeline parallelism.
+* `ep_size` must divide the ranks of one stage (`world / pp_size`), not the world. `ep_size` 8 with `pp_size` 2 on 8 ranks is
+  refused.
+* The Nucleus rotary table needs the image shapes and the text mask on every stage, which the carried activations do not give.
+  The model's `PpPlan` therefore sets the generic `stage_kwargs` hook: per-micro-batch, non-carried inputs that every stage
+  computes from its own copy of the micro-batch.
+* Refused: `router: token_choice` with `pp_size > 1` (stage-local gate statistics and the aux-loss scale under the pipeline
+  schedule are not validated). Everything refused with PP alone (see [pipeline_parallel.md](pipeline_parallel.md)) stays refused.
+* Example configs: `examples/diffusion/configs/MI355X/nucleus_moe_reduced_diffusers-pp2_ep2_dp2_m2.yaml` (4 GPUs) and its
+  reference `...-ref_ep2_dp2_m2.yaml` (2 GPUs, dp 2, the same two micro-batches per step, no pipeline).
+
+## What EP x TP would take (refused today)
+
+* The expert mesh is already correct for tensor parallelism (an EP group is per tensor-parallel coordinate), so the refusal is
+  a product decision, not a mesh limit.
+* The model needs a `tp_plan()` and a `tp_head_plan()` for grouped-query attention, the per-block text projection, the dense
+  FFN and the shared expert; the router and the packed experts stay replicated over TP.
+* As designed the MoE input is replicated across TP after a row-parallel output, so every TP rank would dispatch the same
+  tokens and run the same experts: `tp` times the expert compute and expert memory.
+* The efficient design splits the tokens over TP before the dispatch (sequence parallel into EP, or an expert-tensor axis). That
+  is a new design, not a flag.
 
 ## Token-choice routing (opt-in)
 
@@ -89,6 +123,10 @@ all-to-all, one `.tolist()` per MoE layer and variable-split all-to-alls. It wor
   EP4 and EP8 passed on a GPU, on an earlier revision of this branch; they were not repeated on this base. Not run on a GPU:
   `grouped_mm` inside the EP trainer or the workers (the workers refuse it on a GPU), the `ep_band_gate.py` band at trainer
   level, real model sizes, multi-node, step time and convergence.
+* EP x PP: CPU (gloo, fp32) equivalence of PP2 x dp2 x EP2 (1F1B and GPipe, with activation checkpointing), PP2 x dp4 x EP2 and EP4,
+  and PP4 with a dense-only first stage against one-process gradient accumulation (loss, global norm, every gradient, weights,
+  noise state), the Nucleus stage glue against the stock forward bit for bit, checkpoint resume, export, a trainer run, and the
+  expert mesh membership of every rank for 13 layouts. **Not yet run: any GPU run of EP x PP**, real model size, step time, memory and convergence.
 * In bf16, EP versus EP1 is not bit-identical (all-to-all reduction order, `scatter_add_` atomics, top-k ties). Judge a trainer
   run with `tools/diffusion_parity/ep_band_gate.py`, which compares per-step grad-norm and loss differences against the
   run-to-run band of two identical EP1 runs instead of a fixed first-step tolerance.
