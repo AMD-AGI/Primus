@@ -229,10 +229,15 @@ def validate_ep(
     objective: str = "flow_matching",
     optimizer_impl: str = "",
     world_size: Optional[int] = None,
+    tp: int = 1,
+    pp: int = 1,
 ) -> None:
     """The refusals of the module docstring, at setup. Does nothing for ``ep == 1``. (The capability check is the registry's:
-    ``Capabilities.ep``.) ``world_size`` (when known and > 1; a one-process setup is checked when the mesh is built) checks that ``ep`` divides the folded rank count ``dp x cp``; ``ParallelDims``
-    checks it again when the mesh is built."""
+    ``Capabilities.ep``.) ``world_size`` is the **fold size**, the number of ranks the expert mesh is carved from in one pipeline
+    stage and tensor-parallel coordinate: ``dp_replicate x dp_shard x cp = world / (pp x tp)`` (the whole world when
+    ``pp = tp = 1``). When known and > 1 (a one-process setup is checked when the mesh is built) it checks that ``ep`` divides
+    it; ``ParallelDims`` checks it again when the mesh is built. ``tp`` and ``pp`` are the tensor- and pipeline-parallel degrees.
+    """
     if ep <= 1:
         if EpConfig.from_options().router == "token_choice":
             validate_token_choice(objective)
@@ -248,7 +253,16 @@ def validate_ep(
     if world_size is not None and world_size > 1 and world_size % ep:
         raise ValueError(
             f"{where} must divide the folded rank count dp_replicate x dp_shard x cp = {world_size} (the expert-parallel "
-            "group is carved from the data-parallel and context-parallel ranks)"
+            "group is carved from the data-parallel and context-parallel ranks of each pipeline stage)"
+        )
+    if tp > 1:
+        raise ValueError(
+            f"{where} is refused with tensor parallelism (parallelism.tp_size {tp}): the experts would run on every "
+            "tensor-parallel rank, and no expert-parallel model has a tensor-parallel plan (see expert_parallel.md)"
+        )
+    if pp > 1:
+        raise ValueError(
+            f"{where} is refused with pipeline parallelism (parallelism.pp_size {pp}): not supported yet"
         )
     if dp_replicate > 1:
         raise ValueError(

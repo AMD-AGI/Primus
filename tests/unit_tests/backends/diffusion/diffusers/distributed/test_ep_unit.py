@@ -103,6 +103,64 @@ def test_ep_refusals(fresh_options, kw, match):
     _validate()  # and the plain request is accepted
 
 
+def test_ep_refuses_tensor_parallelism_naming_both_keys(fresh_options):
+    _load()
+    with pytest.raises(ValueError, match=r"parallelism\.ep_size: 2.*parallelism\.tp_size 2"):
+        _validate(tp=2)
+    _validate(tp=1)
+
+
+def test_ep_refuses_pipeline_parallelism_for_now(fresh_options):
+    _load()
+    with pytest.raises(
+        ValueError, match=r"parallelism\.ep_size: 2.*pipeline parallelism.*parallelism\.pp_size 2"
+    ):
+        _validate(pp=2)
+
+
+def test_the_divisibility_check_uses_the_fold_size(fresh_options):
+    """``world_size`` is the fold (world / (pp x tp)): ep 8 does not divide a fold of 4, ep 4 does."""
+    _load()
+    with pytest.raises(ValueError, match="must divide the folded rank count .* = 4"):
+        _validate(ep=8, world_size=4)
+    _validate(ep=4, world_size=4)
+
+
+@pytest.mark.parametrize(
+    "world,pp,tp,ep,match",
+    [
+        (8, 2, 1, 8, "folded rank count .* = 4"),  # fold 4: ep 8 does not divide it
+        (8, 4, 1, 4, "folded rank count .* = 2"),
+        (
+            8,
+            2,
+            1,
+            4,
+            "pipeline parallelism",
+        ),  # fold 4: the divisibility check passes, the interim pp refusal fires
+        (8, 1, 2, 4, "tensor parallelism"),  # fold 4
+        (8, 1, 1, 8, None),  # fold 8: accepted
+    ],
+)
+def test_the_trainer_passes_the_fold_not_the_world(fresh_options, monkeypatch, world, pp, tp, ep, match):
+    """Under pp x tp the divisibility check runs on the fold ``world / (pp x tp)``, not on the whole world."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    _load()
+    monkeypatch.setenv("WORLD_SIZE", str(world))
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    args = SimpleNamespace(
+        sections={"parallelism": {"ep_size": ep, "pp_size": pp, "tp_size": tp}, "optimizer": {}}
+    )
+    if match is None:
+        trainer._validate_ep(args)
+    else:
+        with pytest.raises(ValueError, match=match):
+            trainer._validate_ep(args)
+
+
 def test_ep_accepts_the_plain_request(fresh_options):
     _load()
     _validate()
