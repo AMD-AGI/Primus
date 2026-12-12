@@ -12,7 +12,8 @@ the checkpoint (the converter's ``release`` or a training save, ``iter_NNNNNNN``
 it with Megatron's ``dist_checkpointing``, and every converter mapping is inverted: the gated
 QKV split back into ``q / gate / k / v_proj``, the experts stacked back into ``gate_up_proj`` /
 ``down_proj``, the vocabulary padding dropped, the vision QKV split back per head. Each tensor
-gets the dtype it has in the source checkpoint. The tensors the converter does not map (the
+gets the dtype it has in the source checkpoint, except the tensors the model holds in fp32 where the
+source has 16 bits (the residual gates): those stay fp32, so the trained values are not rounded. The tensors the converter does not map (the
 audio tower; the vision layers past a vision depth cut) are copied from the source, and so are
 the config (cut to the exported depth), tokenizer, processor and chat template files.
 
@@ -167,6 +168,16 @@ def layer_to_hf(sd, L, prefix, margs, num_experts, fc1_key, fc2_key):
     return out
 
 
+def export_dtype(value, source_dtype):
+    """The dtype a tensor is written in: the source checkpoint's, except that a tensor the model
+    holds in fp32 where the source has a 16-bit float stays fp32 (the residual gates and router
+    are trained in fp32, and HF computes them in fp32: ``_keep_in_fp32_modules_strict``), so the
+    trained values are not rounded."""
+    if value.dtype == torch.float32 and source_dtype in (torch.bfloat16, torch.float16):
+        return torch.float32
+    return source_dtype
+
+
 def _save(tensors, path, dtypes):
     from safetensors.torch import save_file
 
@@ -174,7 +185,7 @@ def _save(tensors, path, dtypes):
     for k, v in tensors.items():
         if k not in dtypes:
             raise KeyError(f"{k}: not in the source checkpoint (the export would invent a tensor)")
-        out[k] = v.detach().to(dtypes[k]).contiguous()
+        out[k] = v.detach().to(export_dtype(v, dtypes[k])).contiguous()
     save_file(out, path, metadata={"format": "pt"})
     return list(out)
 

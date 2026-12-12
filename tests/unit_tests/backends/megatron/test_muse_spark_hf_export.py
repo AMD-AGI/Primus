@@ -89,3 +89,22 @@ def test_the_tracker_names_the_iteration_directory(tmp_path):
     assert ex.checkpoint_iteration_dir(str(tmp_path)).endswith("/release")
     (tmp_path / "latest_checkpointed_iteration.txt").write_text("30\n")
     assert ex.checkpoint_iteration_dir(str(tmp_path)).endswith("/iter_0000030")
+
+
+def test_an_fp32_tensor_is_not_rounded_to_the_source_dtype(tmp_path):
+    from safetensors.torch import load_file
+
+    gate = torch.tensor([1.0 + 2**-12, 0.5], dtype=torch.float32)  # not representable in bf16
+    w = torch.randn(2, 2).to(torch.bfloat16)
+    dtypes = {"gate": torch.bfloat16, "w": torch.bfloat16, "bias": torch.float32}
+    ex._save(
+        {"gate": gate, "w": w, "bias": torch.ones(2, dtype=torch.bfloat16)},
+        str(tmp_path / "a.safetensors"),
+        dtypes,
+    )
+    back = load_file(str(tmp_path / "a.safetensors"))
+    assert back["gate"].dtype == torch.float32 and torch.equal(back["gate"], gate)
+    assert back["w"].dtype == torch.bfloat16 and torch.equal(back["w"], w)
+    assert back["bias"].dtype == torch.float32  # the source's dtype when it is wider
+    with pytest.raises(KeyError, match="invent"):
+        ex._save({"new": gate}, str(tmp_path / "b.safetensors"), dtypes)
