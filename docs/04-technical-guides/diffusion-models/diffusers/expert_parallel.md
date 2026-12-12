@@ -52,8 +52,8 @@ Expert-parallel runs are refused with: HSDP (`dp_replicate > 1`), `ddp` / `zero1
 in-loop validation sampling, selective AC (`keep_*`), `optimizer.impl: fused`, an explicit folded clip, any objective but
 `flow_matching`, `drop_last: false`, and a data index with several latent shapes (the equal-split contract: every
 expert-parallel rank runs the same local batch shape). Context parallelism is refused with expert-choice routing (it picks the
-top tokens over a sample's whole sequence) and allowed with token-choice. Tensor and pipeline parallelism are not supported on
-this path at all. The MLPerf mode refuses `ep_size > 1`. Var-len packing changes the token count per step and must not be
+top tokens over a sample's whole sequence) and allowed with token-choice. Tensor parallelism is refused with a named setup error (the experts would run on every tensor-parallel rank, and no
+expert-parallel model has a tensor-parallel plan), and pipeline parallelism is refused for now. The MLPerf mode refuses `ep_size > 1`. Var-len packing changes the token count per step and must not be
 combined with EP. A local batch shape that changes after the first call is caught on the rank that sees it, but its peers then
 wait in the all-to-all: `primus_diffusion_resilience.collective_timeout_s` is the backstop.
 
