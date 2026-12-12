@@ -526,10 +526,13 @@ def test_the_trainer_reads_the_installed_attention_backend_for_the_fp8_refusal(f
     trainer._validate_pp(args)
 
 
-def test_only_wan_21_and_a14b_declare_pp():
+def test_only_wan_21_a14b_and_nucleus_declare_pp():
     from primus.backends.diffusion.diffusers import registry
     from primus.backends.diffusion.diffusers.models.flux.model import (
         PrimusFluxTransformer,
+    )
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer,
     )
     from primus.backends.diffusion.diffusers.models.wan.a14b import (
         PrimusWan22A14BTransformer,
@@ -537,6 +540,9 @@ def test_only_wan_21_and_a14b_declare_pp():
 
     registry.validate_requests(tm.TinyWan, {"pp": 2})
     registry.validate_requests(PrimusWan22A14BTransformer, {"pp": 2})
+    registry.validate_requests(
+        PrimusNucleusMoEImageTransformer, {"pp": 2}
+    )  # with ep: see test_nucleus_pp_unit
     registry.validate_requests(tm.TinyWan, {"pp": 1})
     with pytest.raises(registry.RegistryError, match="pp"):
         registry.validate_requests(PrimusFluxTransformer, {"pp": 2})
@@ -697,3 +703,16 @@ def test_the_fsdp_root_guard_names_the_problem():
 
     with pytest.raises(RuntimeError, match="not an FSDPModule"):
         require_fsdp_root(torch.nn.Linear(2, 2))
+
+
+def test_wrap_units_must_be_modules():
+    """A unit list of non-modules would be matched against ``model.modules()`` by identity and wrap nothing, silently."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.distributed.fsdp import _units
+
+    model = SimpleNamespace(fsdp_wrap_units=lambda: ["transformer_blocks.0"])
+    with pytest.raises(TypeError, match="must return nn.Module"):
+        _units(model, "fsdp_wrap_units")
+    ok = SimpleNamespace(fsdp_wrap_units=lambda: [torch.nn.Linear(1, 1)])
+    assert len(_units(ok, "fsdp_wrap_units")) == 1

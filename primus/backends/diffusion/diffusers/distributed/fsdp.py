@@ -113,7 +113,14 @@ def no_reshard_units_from_options() -> frozenset:
 
 
 def _units(model: Any, name: str):
-    return list(getattr(model, name)())
+    import torch.nn as nn
+
+    units = list(getattr(model, name)())
+    bad = [type(u).__name__ for u in units if not isinstance(u, nn.Module)]
+    if bad:
+        # units are matched by identity among model.modules(): a non-module entry would silently wrap nothing
+        raise TypeError(f"{type(model).__name__}.{name}() must return nn.Module objects, got {bad}")
+    return units
 
 
 def apply_activation_checkpointing(model: Any) -> Any:
