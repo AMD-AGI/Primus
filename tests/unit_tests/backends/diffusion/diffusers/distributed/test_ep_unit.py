@@ -110,14 +110,6 @@ def test_ep_refuses_tensor_parallelism_naming_both_keys(fresh_options):
     _validate(tp=1)
 
 
-def test_ep_refuses_pipeline_parallelism_for_now(fresh_options):
-    _load()
-    with pytest.raises(
-        ValueError, match=r"parallelism\.ep_size: 2.*pipeline parallelism.*parallelism\.pp_size 2"
-    ):
-        _validate(pp=2)
-
-
 def test_the_divisibility_check_uses_the_fold_size(fresh_options):
     """``world_size`` is the fold (world / (pp x tp)): ep 8 does not divide a fold of 4, ep 4 does."""
     _load()
@@ -131,13 +123,7 @@ def test_the_divisibility_check_uses_the_fold_size(fresh_options):
     [
         (8, 2, 1, 8, "folded rank count .* = 4"),  # fold 4: ep 8 does not divide it
         (8, 4, 1, 4, "folded rank count .* = 2"),
-        (
-            8,
-            2,
-            1,
-            4,
-            "pipeline parallelism",
-        ),  # fold 4: the divisibility check passes, the interim pp refusal fires
+        (8, 2, 1, 4, None),  # fold 4: ep 4 divides it, pipeline parallelism is accepted with expert-choice
         (8, 1, 2, 4, "tensor parallelism"),  # fold 4
         (8, 1, 1, 8, None),  # fold 8: accepted
     ],
@@ -465,7 +451,9 @@ def test_expert_fsdp_without_applied_ep_is_an_error():
     from types import SimpleNamespace
 
     with pytest.raises(RuntimeError, match="found no expert-parallel experts"):
-        ep.apply_expert_fsdp(_model(), SimpleNamespace(ep_shard_mesh=None, dp_size=2))
+        ep.apply_expert_fsdp(
+            _model(), SimpleNamespace(dims=SimpleNamespace(pp=1), ep_shard_mesh=None, dp_size=2)
+        )
 
 
 def test_the_build_hook_refuses_a_peft_wrapped_model(fresh_options):
@@ -678,7 +666,7 @@ def test_predict_returns_the_packed_shape_and_fsdp_units_are_the_blocks():
     out = m.predict(batch["latents"], torch.rand(2), batch["conditioning"])
     assert out.shape == batch["latents"].shape
     assert m.fsdp_wrap_units() == list(m.transformer_blocks)
-    assert m.capabilities.ep and not m.capabilities.pp
+    assert m.capabilities.ep and m.capabilities.pp
 
 
 def test_the_stock_experts_forward_is_untouched_at_ep_1():
@@ -713,7 +701,7 @@ def test_ep_example_configs_load_and_pass_the_ep_refusals(fresh_options):
             return {k: res(v) for k, v in o.items()}
         return o
 
-    files = sorted(glob.glob(os.path.join(root, "examples/diffusion/configs/MI355X/nucleus_moe_*.yaml")))
+    files = sorted(glob.glob(os.path.join(root, "examples/diffusion/configs/MI355X/nucleus_moe_*_dp8.yaml")))
     assert [int(re.search(r"ep(\d+)_dp8", f).group(1)) for f in files] == [1, 2, 4, 8]
     preset = yaml.safe_load(
         open(os.path.join(root, "primus/configs/models/diffusion/nucleus_moe_reduced_diffusers.yaml"))
@@ -807,7 +795,7 @@ def test_the_reduced_preset_predicts_as_wide_as_the_packed_latents_it_trains_on(
         model.img_in.in_features,
     )
     files = sorted(glob.glob(os.path.join(root, "examples/diffusion/configs/MI355X/nucleus_moe_*.yaml")))
-    assert len(files) == 4
+    assert len(files) == 6  # ep1/2/4/8 on 8 GPUs, and the pipeline x expert pair
     for f in files:
         ov = yaml.safe_load(open(f))["modules"]["pre_trainer"]["overrides"]
         syn = ov["primus_diffusion_data"]["synthetic"]

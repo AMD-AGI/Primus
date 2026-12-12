@@ -2,8 +2,8 @@
 
 > **Status: experimental. GPU validation pending for real model sizes and the shipped example configs.** Pipeline parallelism (PP) splits the transformer blocks of a model into
 > stages, one stage per rank of the `pp` mesh axis, to fit models whose parameters, gradients and optimizer state do not fit
-> next to FSDP2 alone. It is tested on CPU (gloo). On MI355X GPUs (RCCL) the GPU smoke of the worker cases and the `pp4_uneven` case passed on the tiny Wan model with 2 and 4 GPUs; the other worker cases, Wan 2.2 A14B, real model sizes and the example configs below have not been run on a GPU. Only Wan 2.1 and Wan 2.2 A14B declare
-> it. No speedup and no memory saving is claimed; per-GPU memory is expected to be higher than FSDP over the same GPUs.
+> next to FSDP2 alone. It is tested on CPU (gloo). On MI355X GPUs (RCCL) the GPU smoke of the worker cases and the `pp4_uneven` case passed on the tiny Wan model with 2 and 4 GPUs; the other worker cases, Wan 2.2 A14B, real model sizes and the example configs below have not been run on a GPU. Only Wan 2.1, Wan 2.2 A14B and the Nucleus-Image MoE (`nucleus_moe`, with expert parallelism: see
+> [expert_parallel.md](expert_parallel.md)) declare it. No speedup and no memory saving is claimed; per-GPU memory is expected to be higher than FSDP over the same GPUs.
 > MLPerf mode refuses `parallelism.pp_size > 1`.
 
 ## Configuration

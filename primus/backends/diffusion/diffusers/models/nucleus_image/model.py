@@ -36,11 +36,13 @@ from diffusers import NucleusMoEImageTransformer2DModel
 from diffusers.models.transformers.transformer_nucleusmoe_image import (
     NucleusMoELayer,
     SwiGLUExperts,
+    _compute_text_seq_len_from_mask,
 )
 from torch import nn
 
 from primus.backends.diffusion.diffusers.interface import (
     Capabilities,
+    PpPlan,
     PrimusDiffusionModel,
 )
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
@@ -156,13 +158,78 @@ class NucleusConditioningAdapter(QwenImageConditioningAdapter):
         return latents, cond
 
 
+def nucleus_stage_forward(
+    model, blocks, carry, shape, first, last, *, img_shapes, encoder_hidden_states_mask=None
+):
+    """One pipeline stage of ``NucleusMoEImageTransformer2DModel.forward`` (``distributed/pp.py`` installs it).
+
+    The model's own non-block glue, in the stock order and with the stock arithmetic, around the ``blocks`` this stage owns:
+    the first stage runs the prologue (``img_in``, ``txt_norm``, the timestep embedding), every stage rebuilds the rotary table
+    and the joint attention mask locally, the last stage runs the epilogue (``norm_out``, ``proj_out``). The block, attention
+    and router code is not copied; the glue is adapted from diffusers (the stock forward, diffusers 0.43). ``carry`` is
+    ``(latents, timestep, text)`` for the first stage and the previous stage's ``(hidden_states, encoder_hidden_states, temb)``
+    otherwise (``encoder_hidden_states`` is the normalised text, which a block reads but does not update, and the MoE gate
+    reads ``temb``); a non-last stage returns that 3-tuple, the last stage the prediction. ``img_shapes`` and the text mask
+    arrive as the plan's ``stage_kwargs`` (they are the micro-batch's conditioning, not carried; the packed ``shape`` does not
+    give the image height and width). The stage-glue test compares the composed stages with the stock forward bit for bit, so a
+    diffusers change to the glue fails there.
+    """
+    if first:
+        hidden_states, timestep, encoder_hidden_states = carry
+        hidden_states = model.img_in(hidden_states)
+        timestep = timestep.to(hidden_states.dtype)
+        encoder_hidden_states = model.txt_norm(encoder_hidden_states)
+        temb = model.time_text_embed(timestep, hidden_states)
+    else:
+        hidden_states, encoder_hidden_states, temb = carry
+    text_seq_len, _, encoder_hidden_states_mask = _compute_text_seq_len_from_mask(
+        encoder_hidden_states, encoder_hidden_states_mask
+    )
+    image_rotary_emb = model.pos_embed(img_shapes, max_txt_seq_len=text_seq_len, device=hidden_states.device)
+    block_attention_kwargs = {}
+    if encoder_hidden_states_mask is not None:
+        batch_size, image_seq_len = hidden_states.shape[:2]
+        image_mask = torch.ones((batch_size, image_seq_len), dtype=torch.bool, device=hidden_states.device)
+        block_attention_kwargs["attention_mask"] = torch.cat([image_mask, encoder_hidden_states_mask], dim=1)
+    for block in blocks:
+        hidden_states = block(
+            hidden_states=hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            temb=temb,
+            image_rotary_emb=image_rotary_emb,
+            attention_kwargs=block_attention_kwargs,
+        )
+    if not last:
+        return hidden_states, encoder_hidden_states, temb
+    hidden_states = model.norm_out(hidden_states, temb)
+    return model.proj_out(hidden_states)
+
+
+def nucleus_first_args(model, latents, timestep, conditioning):
+    """The first stage's positional arguments: what ``PrimusNucleusMoEImageTransformer.predict`` passes to the stock forward."""
+    return (latents, timestep, conditioning["encoder_hidden_states"])
+
+
+def nucleus_stage_kwargs(model, latents, timestep, conditioning):
+    """What every stage needs from its own copy of the micro-batch: the image shapes (rotary table) and the text mask."""
+    return {
+        "img_shapes": conditioning["img_shapes"],
+        "encoder_hidden_states_mask": conditioning.get("encoder_hidden_states_mask"),
+    }
+
+
 @register_model(NucleusMoEImageTransformer2DModel, name="nucleus_moe")
 class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTransformer2DModel):
     INTERFACE_VERSION = 1
-    capabilities = Capabilities(ep=True)
+    capabilities = Capabilities(ep=True, pp=True)
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter."""
+        if getattr(self, "pp_stage", None) is not None:
+            raise RuntimeError(
+                "this rank holds pipeline stage %d of %d: the model cannot predict on its own (use the pipeline engine)"
+                % self.pp_stage
+            )
         return self(
             hidden_states=latents,
             timestep=timestep,
@@ -196,7 +263,22 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
 
     # ---- hooks -----------------------------------------------------------------------------------
     def fsdp_wrap_units(self):
-        return list(self.transformer_blocks)
+        # a pipeline stage keeps its blocks in an nn.ModuleDict (original index keys): iterate the modules, not the keys
+        blocks = self.transformer_blocks
+        return list(blocks.values()) if isinstance(blocks, nn.ModuleDict) else list(blocks)
+
+    def pp_plan(self) -> PpPlan:
+        """Pipeline stages: blocks split contiguously, the embedders (``img_in``, ``txt_norm``, ``time_text_embed``) on the first
+        stage, the output norm and projection on the last, the parameter-free ``pos_embed`` on every stage (it rebuilds the
+        rotary table from ``stage_kwargs``)."""
+        return PpPlan(
+            blocks="transformer_blocks",
+            prologue=("img_in", "txt_norm", "time_text_embed"),
+            epilogue=("norm_out", "proj_out"),
+            forward=nucleus_stage_forward,
+            first_args=nucleus_first_args,
+            stage_kwargs=nucleus_stage_kwargs,
+        )
 
     def ep_plan(self):
         """The MoE layers (``img_mlp`` of every block the dense/MoE strategy made a MoE block), found by type so an
