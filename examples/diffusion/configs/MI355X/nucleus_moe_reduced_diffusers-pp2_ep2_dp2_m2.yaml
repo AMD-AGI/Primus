@@ -1,0 +1,90 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:nucleus_moe_reduced_diffusers-pp2_ep2_dp2_m2}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+# Nucleus-Image MoE reduced (random init, synthetic latents): pipeline parallelism x expert parallelism, PP2 x dp2 (4 GPUs),
+# ep_size 2 inside each stage (ep_shard 1), M2, 1F1B; the 12 blocks are cut 6 + 6, each stage holds its own MoE layers.
+# Launch on 4 GPUs. The matching reference is nucleus_moe_reduced_diffusers-ref_ep2_dp2_m2.yaml (2 GPUs, no pipeline).
+# Experimental: pipeline x expert parallelism has not run on a GPU (CPU gloo tests only); it is not validated at real model size, for performance or
+# for convergence. Options flow from this YAML only (no environment switches). The expert-choice router is the only router
+# validated with pipeline parallelism. The data are the same in both configs of the pair (synthetic latents, same seed,
+# 2 micro-batches per step of 1 sample, drop_last true), so the pair is a "no breakage" check, not a convergence claim.
+# Common to the pair: bf16 autocast over fp32 masters, sdpa attention, conservative perf policy, zero3, activation checkpointing,
+# router_dtype: model (the stock bf16-autocast router in both runs), collective timeout 600 s.
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: nucleus_moe_reduced_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:50}
+        gradient_accumulation_steps: 2
+        output_dir: ${OUTPUT_DIR:./output/nucleus_moe_reduced_diffusers-pp2_ep2_dp2_m2}
+        save_steps: 0
+        seed: 10007
+
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.01
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+        pp_size: 2
+        ep_size: 2
+
+      primus_diffusion_pp:
+        schedule: 1f1b
+
+      primus_diffusion_moe:
+        router_dtype: model
+
+      primus_diffusion_objective:
+        name: flow_matching
+
+      primus_diffusion_attention:
+        backend: sdpa
+
+      primus_diffusion_data:
+        batch_size: 1
+        seed: 0
+        drop_last: true
+        synthetic:
+          latent_c: 16
+          latent_t: 1  # the video layout with one frame: [B, C, 1, H, W] is what the Nucleus adapter packs (pooled_dim would select the Flux layout)
+          latent_h: 64
+          latent_w: 64
+          text_len: 128
+          text_dim: 3584
+          per_step: true  # a new draw per step: the routing sees different tokens
+
+      primus_diffusion_perf:
+        policy: conservative
+
+      primus_diffusion_parallel:
+        sharding: zero3
+        activation_checkpointing: true
+
+      primus_diffusion_compile:
+        enable: false
+
+      primus_diffusion_resilience:
+        collective_timeout_s: 600
+
+      primus_diffusion_metrics:
+        memory: true
