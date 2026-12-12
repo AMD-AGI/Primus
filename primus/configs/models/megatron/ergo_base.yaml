@@ -1,0 +1,59 @@
+###############################################################################
+# Amazon Ergo (ergo) base: the text decoder of Amazon-FMR/Ergo-bf16.
+#
+# GQA decoder with a 3:1 sliding-window / global attention pattern (interleaved RoPE on the
+# sliding layers, NoPE on the global ones), weighted QK RMSNorm, sandwich RMSNorms with learned
+# residual gates on an fp32 residual stream, a leading dense ReLU^2 MLP and sigmoid top-k MoE
+# layers (non-gated ReLU^2 experts, each with its own output RMSNorm, plus a normed shared expert).
+# Generic: no sizes and no tokenizer model (ergo_bf16.yaml sets them).
+# Model code: primus/backends/megatron/core/models/ergo/.
+###############################################################################
+
+extends:
+  - llama3_base.yaml
+# Inherited unchanged from llama3_base / llama_base: RMSNorm, GQA, no linear or QKV bias,
+# untied embeddings, RoPE, no dropout.
+
+model_type: ergo
+
+tokenizer_type: HuggingFaceTokenizer
+rotary_base: 1000000.0
+norm_epsilon: 1.0e-12
+layernorm_epsilon: 1.0e-12          # the TransformerConfig field every Ergo norm reads (eps of HF rms_norm_eps)
+
+# ---- attention ----
+qk_layernorm: true                  # weighted per-head RMSNorm (fp32 weights)
+rotary_interleaved: true            # GPT-J pairs; applied in fp32 from float64 angles
+apply_rope_fusion: false
+# The window and the per-layer patterns are derived by ErgoTransformerConfig: every
+# ergo_global_attention_every_n_layers-th layer is global (full context, NoPE), the others
+# slide over ergo_sliding_window keys (HF count, TE left window W - 1). window_size stays unset.
+ergo_sliding_window: 512
+ergo_global_attention_every_n_layers: 4
+
+# ---- MLP / MoE ----
+# config.json has no hidden_act; Ergo's MLPs are non-gated ReLU^2 whatever swiglu says
+# (ErgoTransformerConfig sets squared_relu). swiglu stays llama_base's value.
+bias_swiglu_fusion: false
+ergo_first_k_dense_layers: 1
+ergo_dense_ffn_hidden_size: 32768
+moe_router_score_function: sigmoid
+moe_router_enable_expert_bias: true
+# The released checkpoint's selection bias stays frozen (rate 0) for fine-tuning; a
+# pretraining run from random weights sets a rate in its experiment config.
+moe_router_bias_update_rate: 0.0
+moe_router_topk_scaling_factor: 2.8284271247461903   # sqrt(8), HF moe_routed_scaling_factor
+moe_router_load_balancing_type: none
+moe_aux_loss_coeff: 0.0
+moe_router_dtype: fp32
+moe_token_dispatcher_type: alltoall
+moe_grouped_gemm: true
+moe_shared_expert_overlap: false
+moe_shared_expert_gate: false
+expert_tensor_parallel_size: 1      # the per-expert output norm needs full rows
+
+# ---- numerics ----
+fp32_residual_connection: true      # HF keeps the residual stream fp32
+ergo_keep_fp32_params: true         # embedding, norms, residual gates, router, expert norms stay fp32
+ergo_residual_gate_init: 0.0
+mtp_num_layers: null

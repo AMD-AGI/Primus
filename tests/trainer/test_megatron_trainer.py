@@ -838,6 +838,20 @@ class TestMegatronTrainer(PrimusUT):
             markers=("window=(511, 0)", "experts=MuseSparkTurboGroupedMLP"),
         )
 
+    @pytest.mark.weekly
+    def test_ergo_bf16(self):
+        # Own architecture (model_type ergo): fp32 residual stream with gated sandwich norms,
+        # interleaved RoPE + NoPE layers, sigmoid MoE with a per-expert output norm. Layer 0 is
+        # dense, layers 1-3 MoE (layer 3 global NoPE); EP 8 on one node. The experiment exists for
+        # every platform detect_gpu_platform maps to ({"gfx942": "MI300X", "gfx950": "MI355X"}).
+        run_script(
+            self.__class__.__name__,
+            f"ergo_bf16_{GPU_PLATFORM.lower()}",
+            exp_path=f"examples/megatron/configs/{GPU_PLATFORM}/ergo_bf16-BF16-pretrain.yaml",
+            env_override={},
+            extra_args=["--num_layers", "4", "--train_iters", "3"],
+        )
+
     def test_zaya1_8B_bf16(self):
         # Own architecture: alternating CCA and a nonlinear MoE router.
         # The tag includes the platform so the MI300X and MI355X logs stay
