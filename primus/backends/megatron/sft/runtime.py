@@ -96,6 +96,7 @@ def create_sft_datasets_provider() -> Callable:
                 chat_template_kwargs=getattr(args, "sft_chat_template_kwargs", None),
                 shuffle_seed=getattr(args, "seed", None),
                 max_image_tokens=getattr(args, "sft_image_max_tokens", None),
+                question_suffix=getattr(args, "sft_image_qa_question_suffix", None) or "",
             )
 
         return build_train_valid_test_datasets(

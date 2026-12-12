@@ -465,6 +465,119 @@ class TestConvergenceDetection:
         assert megatron_args.train_iters == 512
 
 
+class TestAccuracyTarget:
+    """mlperf_target_accuracy: eval_accuracy is the evaluation patch's args._eval_accuracy and the
+    run converges when it reaches the target; mlperf_benchmark names the benchmark."""
+
+    def test_accuracy_target_and_benchmark(self, monkeypatch):
+        import sys as _sys
+
+        mt, megatron_args = _install_fake_megatron(monkeypatch)
+        monkeypatch.setattr(
+            "primus.backends.megatron.patches.mlperf_logging_patches.log_rank_0", lambda *a, **k: None
+        )
+        mllogger = MagicMock()
+        mllog = MagicMock()
+        mllog.get_mllogger.return_value = mllogger
+        mllog.constants = SimpleNamespace(
+            **{
+                k: k.lower()
+                for k in (
+                    "INIT_START INIT_STOP RUN_START RUN_STOP SUBMISSION_BENCHMARK SUBMISSION_ORG "
+                    "SUBMISSION_DIVISION SUBMISSION_PLATFORM SUBMISSION_STATUS SEED GLOBAL_BATCH_SIZE "
+                    "TRAIN_SAMPLES EVAL_SAMPLES GRADIENT_ACCUMULATION_STEPS OPT_NAME OPT_BASE_LR "
+                    "EVAL_ACCURACY EVAL_START EVAL_STOP EPOCH_START BLOCK_START BLOCK_STOP"
+                ).split()
+            }
+        )
+        pkg = MagicMock()
+        pkg.mllog = mllog
+        monkeypatch.setitem(_sys.modules, "mlperf_logging", pkg)
+        monkeypatch.setitem(_sys.modules, "mlperf_logging.mllog", mllog)
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setenv("MLLOG_OUTPUT_FILE", "")
+        accuracies = iter([0.3, 0.55])
+
+        def inner_eval(*a, **k):  # the image-QA eval patch, inside the logger's wrapper
+            megatron_args._eval_accuracy = next(accuracies)
+
+        mt.evaluate_and_print_results = inner_eval
+        from primus.backends.megatron.patches.mlperf_logging_patches import (
+            patch_mlperf_logging,
+        )
+
+        megatron_args.train_iters = 5000
+        patch_mlperf_logging(
+            _make_ctx(
+                mlperf_mode=True,
+                mlperf_target_accuracy=0.5,
+                mlperf_benchmark="muse_spark_open",
+                mlperf_train_samples=34602,
+                mlperf_eval_samples=5000,
+                data_parallel_size=4,
+            )
+        )
+        events = lambda key: [
+            c.kwargs.get("value") for c in mllogger.event.call_args_list if c.kwargs.get("key") == key
+        ]
+        assert events("submission_benchmark") == ["muse_spark_open"] and events("target_accuracy") == [0.5]
+        assert events("train_samples") == [34602] and events("eval_samples") == [5000]
+        assert events("gradient_accumulation_steps") == [2]  # 512 / (64 x 4 data-parallel ranks)
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 100, None, MagicMock())
+        assert megatron_args.train_iters == 5000 and events("eval_accuracy") == [0.3]
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 200, None, MagicMock())
+        assert megatron_args.train_iters == 200 and events("eval_accuracy") == [0.3, 0.55]
+        assert [
+            c.kwargs.get("value") for c in mllogger.end.call_args_list if c.kwargs.get("key") == "run_stop"
+        ] == ["success"]
+        # nothing after run_stop (Megatron's evaluation after the loop)
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 200, None, MagicMock())
+        assert events("eval_accuracy") == [0.3, 0.55]
+
+    def test_the_last_step_without_the_target_aborts_once(self, monkeypatch):
+        import sys as _sys
+
+        mt, megatron_args = _install_fake_megatron(monkeypatch)
+        monkeypatch.setattr(
+            "primus.backends.megatron.patches.mlperf_logging_patches.log_rank_0", lambda *a, **k: None
+        )
+        mllogger, mllog, pkg = MagicMock(), MagicMock(), MagicMock()
+        mllog.get_mllogger.return_value = mllogger
+        mllog.constants = MagicMock()
+        mllog.constants.EVAL_ACCURACY, mllog.constants.RUN_STOP = "eval_accuracy", "run_stop"
+        pkg.mllog = mllog
+        monkeypatch.setitem(_sys.modules, "mlperf_logging", pkg)
+        monkeypatch.setitem(_sys.modules, "mlperf_logging.mllog", mllog)
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setenv("MLLOG_OUTPUT_FILE", "")
+
+        def inner_eval(*a, **k):
+            megatron_args._eval_accuracy = 0.1
+
+        mt.evaluate_and_print_results = inner_eval
+        from primus.backends.megatron.patches.mlperf_logging_patches import (
+            patch_mlperf_logging,
+        )
+
+        megatron_args.train_iters = 300
+        patch_mlperf_logging(_make_ctx(mlperf_mode=True, mlperf_target_accuracy=0.9))
+        # pipeline parallel: rank 0 sees no loss; the throughput still counts the consumed samples
+        mt.training_log({}, {}, 1e-5, 100)
+        for _ in range(2):  # the last eval step, then Megatron's evaluation after the loop
+            mt.evaluate_and_print_results("p", None, None, [MagicMock()], 300, None, MagicMock())
+        acc = [c for c in mllogger.event.call_args_list if c.kwargs.get("key") == "eval_accuracy"]
+        stops = [
+            c.kwargs.get("value") for c in mllogger.end.call_args_list if c.kwargs.get("key") == "run_stop"
+        ]
+        assert len(acc) == 1 and stops == ["aborted"] and megatron_args.train_iters == 300
+        thr = [
+            c.kwargs.get("value")
+            for c in mllogger.event.call_args_list
+            if c.kwargs.get("key") == "throughput"
+        ]
+        assert thr and thr[0] > 0
+
+
 # ============================================================================
 # Level 4: Helper function unit tests (CPU-only, no GPU required)
 # ============================================================================

@@ -5,7 +5,7 @@
 ###############################################################################
 
 """
-MLPerf Logging Patches for Flux Training.
+MLPerf Logging Patches (written for Flux; also the Muse Spark Open image-QA SFT).
 
 Installs MLPerf-compliant logging into Megatron's training loop by wrapping:
   - training_log: emit INIT_STOP, RUN_START, tracked_stats, train_loss
@@ -13,6 +13,12 @@ Installs MLPerf-compliant logging into Megatron's training loop by wrapping:
   - print_rank_last / get_tensorboard_writer / get_wandb_writer: suppress
 
 Uses mlperf_logging.mllog library for structured event output.
+
+The benchmark name is ``mlperf_benchmark`` (default ``flux1``). The quality target is
+``target_val_loss`` (an eval loss, lower is better) unless ``mlperf_target_accuracy`` is set:
+then ``eval_accuracy`` is ``args._eval_accuracy``, which an evaluation patch sets (the image-QA
+generation eval, ``image_qa_eval_patches.py``), and the run converges when it reaches the target
+(higher is better).
 """
 
 import logging
@@ -75,6 +81,19 @@ class ThroughputTimer:
         return self.consumed_samples / wall
 
 
+def _data_parallel_size(args) -> int:
+    """Data-parallel ranks: ``args.data_parallel_size`` when Megatron set it, else the world size
+    over TP x PP x CP (the module config, before Megatron's arguments exist)."""
+    dp = getattr(args, "data_parallel_size", None)
+    if dp:
+        return int(dp)
+    world = int(os.environ.get("WORLD_SIZE", "1") or 1)
+    model = 1
+    for key in ("tensor_model_parallel_size", "pipeline_model_parallel_size", "context_parallel_size"):
+        model *= int(getattr(args, key, 1) or 1)
+    return max(world // model, 1)
+
+
 class FluxMLPerfLogger:
     """MLPerf logger using mlperf_logging.mllog directly."""
 
@@ -84,14 +103,23 @@ class FluxMLPerfLogger:
         micro_batch_size: int,
         target_val_loss: float = 0.586,
         log_every_n_steps: int = 10,
+        benchmark: str = "flux1",
+        target_accuracy=None,
     ):
         from mlperf_logging import mllog
 
+        output_file = os.environ.get("MLLOG_OUTPUT_FILE")
+        if output_file and int(os.environ.get("RANK", "0")) == 0:
+            # the MLPerf log file the recipes collect (stdout keeps the :::MLLOG lines too)
+            os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
+            mllog.config(filename=output_file)
         self._mllogger = mllog.get_mllogger()
         self._constants = mllog.constants
         self.gbs = global_batch_size
         self.mbs = micro_batch_size
         self.target_val_loss = target_val_loss
+        self.benchmark = benchmark
+        self.target_accuracy = target_accuracy
         self.log_every_n_steps = log_every_n_steps
         self.timer = ThroughputTimer(global_batch_size)
         self._converged = False
@@ -124,7 +152,7 @@ class FluxMLPerfLogger:
     def log_init(self, seed: int):
         if int(os.environ.get("RANK", "0")) == 0:
             self._start(key=self._constants.INIT_START)
-            self._event(key=self._constants.SUBMISSION_BENCHMARK, value="flux1")
+            self._event(key=self._constants.SUBMISSION_BENCHMARK, value=self.benchmark)
             self._event(
                 key=self._constants.SUBMISSION_ORG,
                 value=os.environ.get("MLLOG_SUBMISSION_ORG", "AMD"),
@@ -138,22 +166,29 @@ class FluxMLPerfLogger:
                 value=os.environ.get("MLLOG_SUBMISSION_PLATFORM", "MI355X"),
             )
             self._event(key=self._constants.SUBMISSION_STATUS, value="onprem")
-            self._event(key="target_accuracy", value=self.target_val_loss)
+            self._event(
+                key="target_accuracy",
+                value=self.target_val_loss if self.target_accuracy is None else self.target_accuracy,
+            )
             self._event(key=self._constants.SEED, value=seed)
 
     def log_hyperparams(self, args):
         if int(os.environ.get("RANK", "0")) != 0:
             return
         self._event(key=self._constants.GLOBAL_BATCH_SIZE, value=self.gbs)
+        # the training set's and the evaluation's sample counts (mlperf_train_samples /
+        # mlperf_eval_samples; an iteration-based run has no train_samples)
+        train_samples = getattr(args, "mlperf_train_samples", None) or getattr(args, "train_samples", None)
         self._event(
             key=self._constants.TRAIN_SAMPLES,
-            value=getattr(args, "train_samples", 1099776),
+            value=int(train_samples) if train_samples else 1099776,
         )
+        eval_samples = getattr(args, "mlperf_eval_samples", None) or getattr(args, "eval_samples", None)
         self._event(
             key=self._constants.EVAL_SAMPLES,
-            value=getattr(args, "eval_samples", 29696),
+            value=int(eval_samples) if eval_samples else 29696,
         )
-        gas = max(self.gbs // self.mbs, 1)
+        gas = max(self.gbs // (self.mbs * _data_parallel_size(args)), 1)
         self._event(key=self._constants.GRADIENT_ACCUMULATION_STEPS, value=gas)
         self._event(key=self._constants.OPT_NAME, value="adamw")
         self._event(
@@ -178,6 +213,9 @@ class FluxMLPerfLogger:
         )
 
     def log_init_stop_run_start(self):
+        # the throughput clock starts with the run, on every rank (with pipeline parallelism rank 0,
+        # which logs, never sees a loss: on_train_batch_end alone would never start it)
+        self.timer.mark_training_start()
         if int(os.environ.get("RANK", "0")) == 0:
             self._end(key=self._constants.INIT_STOP)
             self._start(key=self._constants.RUN_START)
@@ -324,12 +362,16 @@ def patch_mlperf_logging(ctx: PatchContext):
     mbs = getattr(args, "micro_batch_size", 64)
     target_val_loss = getattr(args, "target_val_loss", 0.586)
     log_interval = getattr(args, "log_interval", 10)
+    target_accuracy = getattr(args, "mlperf_target_accuracy", None)
+    target_accuracy = None if target_accuracy is None else float(target_accuracy)
 
     mlperf_logger = FluxMLPerfLogger(
         global_batch_size=gbs,
         micro_batch_size=mbs,
         target_val_loss=target_val_loss,
         log_every_n_steps=log_interval,
+        benchmark=str(getattr(args, "mlperf_benchmark", None) or "flux1"),
+        target_accuracy=target_accuracy,
     )
 
     mlperf_logger.log_init(seed=seed)
@@ -364,6 +406,7 @@ def patch_mlperf_logging(ctx: PatchContext):
             learning_rate = args_tl[2] if len(args_tl) > 2 else kwargs_tl.get("learning_rate", 0.0)
             # Upstream Megatron: training_log(loss_dict, total_loss_dict, learning_rate, iteration, ...)
             iteration = args_tl[3] if len(args_tl) > 3 else kwargs_tl.get("iteration", 0)
+            mlperf_logger.timer.update_samples(iteration)  # every rank, with or without a loss here
 
             if loss_dict:
                 loss_val = next(iter(loss_dict.values()))
@@ -388,10 +431,16 @@ def patch_mlperf_logging(ctx: PatchContext):
 
     # --- Wrap evaluate_and_print_results ---
     _orig_eval = megatron_training.evaluate_and_print_results
+    _evaluated = set()
 
     def _mlperf_evaluate_and_print_results(*eval_args, **eval_kwargs):
         # evaluate_and_print_results(prefix, fwd, data, model, iteration[4], ...)
         iteration = eval_kwargs.get("iteration", eval_args[4] if len(eval_args) > 4 else 0)
+        if iteration in _evaluated or mlperf_logger.converged:
+            # Megatron evaluates again after the loop when the last step was an eval step (and
+            # after an early stop): one eval_accuracy per step, nothing after run_stop
+            return None
+        _evaluated.add(iteration)
 
         mlperf_logger.on_validation_start(iteration)
 
@@ -424,6 +473,37 @@ def patch_mlperf_logging(ctx: PatchContext):
             torch.cuda.empty_cache()
         except Exception:
             pass
+
+        if target_accuracy is not None:
+            # an accuracy target: the evaluation patch inside this wrapper set it, the same on
+            # every rank (it reduces over the data-parallel group itself)
+            from megatron.training import get_args as megatron_get_args
+
+            accuracy = getattr(megatron_get_args(), "_eval_accuracy", None)
+            if accuracy is None:
+                raise RuntimeError(
+                    "mlperf_target_accuracy is set but no evaluation patch set args._eval_accuracy "
+                    "(image_qa: set sft_eval_generation: true)"
+                )
+            mlperf_logger.on_validation_end(iteration, float(accuracy))
+            log_rank_0(
+                f"[MLPerf] eval_accuracy at step {iteration}: {accuracy:.6f} (target: {target_accuracy:.6f})"
+            )
+            if accuracy >= target_accuracy:
+                log_rank_0(
+                    f"[MLPerf] Convergence reached! accuracy={accuracy:.6f} >= target={target_accuracy:.6f}"
+                )
+                mlperf_logger.log_run_stop(success=True, global_step=iteration)
+                megatron_get_args().train_iters = iteration
+            elif iteration >= int(megatron_get_args().train_iters):
+                # the last step without the target: the run ends here
+                log_rank_0(f"[MLPerf] train_iters reached without the target (accuracy={accuracy:.6f})")
+                mlperf_logger.log_run_stop(success=False, global_step=iteration)
+            elif int(os.environ.get("RANK", "0")) == 0:
+                mlperf_logger._start(
+                    key=mlperf_logger._constants.BLOCK_START, metadata={"first_epoch_num": 0}
+                )
+            return result
 
         val_loss = _extract_val_loss(_loss_capture)
         if val_loss is not None:
@@ -488,5 +568,5 @@ def patch_mlperf_logging(ctx: PatchContext):
 
     log_rank_0(
         f"[Patch:mlperf_logging] Installed MLPerf logging (gbs={gbs}, "
-        f"target_val_loss={target_val_loss}, log_interval={log_interval})"
+        f"target_val_loss={target_val_loss}, target_accuracy={target_accuracy}, log_interval={log_interval})"
     )
