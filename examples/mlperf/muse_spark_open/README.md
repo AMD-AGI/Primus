@@ -12,15 +12,15 @@ native Megatron backend.
 | Loss | cross entropy on the answer tokens and the end of the assistant turn |
 | Optimizer | AdamW (Megatron `adam`, decoupled weight decay 0.1, betas 0.9 / 0.95), cosine schedule |
 | Quality metric | TextVQA accuracy (the standard soft VQA accuracy, TextVQA's answer normalization) of greedy answers on the validation set |
-| Target | **not set yet** (after the convergence pilots); `TARGET_ACCURACY` |
+| Target | **not set yet**; the pilots so far point to about 0.87 on the whole validation set (see [Full model](#full-model-16-nodes)); `TARGET_ACCURACY` |
 
 ## Status
 
 | Piece | State |
 |---|---|
 | Single node, 4-layer cut (`config_MI355X_1x8x1_cut4.sh`) | **Runs end to end** (tested on 8x MI325X): conversion with the vision tower, trainable tower, TextVQA data, evaluation by generation, MLLOG |
-| Full model, 16 nodes (`config_MI355X_16x8x1.sh`) | **Provisional, not run**: layout from the memory check, schedule and target wait for the pilots |
-| Quality target | not set; the zero-shot accuracy of the released model and the pilots decide it |
+| Full model, 16 nodes (`config_MI355X_16x8x1.sh`) | **Runs** on 16 x 8 MI355X: zero-shot evaluation, three one-epoch pilots, save and reload, HF export of the trained model |
+| Quality target | not set yet: zero-shot 78.96 %, one epoch at LR 5e-6 87.83 % (5,000 questions); more seeds decide it |
 
 The checks behind the implementation (each against Hugging Face `transformers` 5.20, the
 numerical reference) are listed under [Validation](#validation).
@@ -31,7 +31,7 @@ numerical reference) are listed under [Validation](#validation).
   SFT, `sft_conversation_format: image_qa`). Values that differ between systems come from the
   config script's environment.
 - `config_MI355X_1x8x1_cut4.sh`: one node, a 4-layer cut of the checkpoint (development and CI size).
-- `config_MI355X_16x8x1.sh`: the full model on 16 nodes (provisional).
+- `config_MI355X_16x8x1.sh`: the full model on 16 nodes.
 - `run_with_docker.sh`: host-side launcher, N timed trials in one container (as the other recipes).
 - `run_and_time.sh`: the timed run inside the container (`primus-cli direct -- train posttrain`).
 - `runtime_tunables.sh`: optional host tuning before each trial (`RUN_RUNTIME_TUNABLES=1`).
@@ -188,4 +188,33 @@ unless stated:
   `make_hf_cut.py --layers 1` gives the expected config and tensors, byte-identical to the same
   tensors of the 4-layer cut.
 
-The full model has not been trained or evaluated in Primus yet (it needs the 16-node allocation).
+### Full model, 16 nodes
+
+On 16 x 8 MI355X (TP 8, PP 2, EP 64, DP 8; GBS 128, MBS 1, `rocm/primus:v26.9`), the released
+checkpoint converted once with the vision tower:
+
+- **Zero-shot** (evaluation only, `--skip_train true`): TextVQA accuracy **78.96 %** on the 5,000
+  validation questions (79.63 % on the first 1,000). The same evaluation in HF `transformers`
+  (bf16, one node) on the first 500: 79.94 %, Primus 80.50 %, the same answer on 472 of 500
+  (the rest bf16 near ties: "KICKER" / "Kicker", "5" / "Five"). Without the short-answer
+  instruction the model answers in sentences: 0 %.
+- **One epoch** (270 steps, cosine LR to 0, 10 warmup steps), accuracy on the first 1,000
+  validation questions every 54 steps:
+
+  | LR, seed | 54 | 108 | 162 | 216 | 270 |
+  |---|---|---|---|---|---|
+  | 5e-6, 1234 | 82.6 | 85.8 | 87.8 | 88.5 | 88.3 |
+  | 5e-6, 4321 | 83.9 | 82.2 | 87.6 | 87.9 | 87.5 |
+  | 1e-5, 1234 | 79.7 | 84.2 | 83.6 | 85.4 | 86.6 |
+
+  Train loss 2.77 at step 1, 0.21 over the last 27 steps (LR 5e-6). The seed 4321 run at
+  step 270: **87.83 %** on all 5,000 questions.
+- **Save and reload**: the step-270 save, loaded into an evaluation-only run, answers the 1,000
+  questions exactly as the training run did at step 270.
+- **HF export of the trained model** (`muse_spark_hf_export`, all 2,000 tensors): HF
+  `transformers` on the export scores 87.60 % on the first 500 questions.
+- **Time**: about 10 s per step; evaluation of 1,000 questions about 6.5 min (eval micro-batch
+  4), of 5,000 about 28 min; checkpoint load 3 min, save without optimizer states 54 s.
+
+`--save` is routed to `$PRIMUS_WORKSPACE/<team>/<user>/<exp>/checkpoints`: on several nodes
+point `PRIMUS_WORKSPACE` at storage every node shares, or each node keeps only its own shards.

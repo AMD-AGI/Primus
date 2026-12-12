@@ -1,10 +1,10 @@
 #!/bin/bash
 # MLPerf Muse Spark Open TextVQA SFT: the full model on 16 nodes x 8 MI355X (128 GPUs).
-# PROVISIONAL: not run yet (no multi-node allocation so far). The layout is the smallest the
+# Run on 16 x 8 MI355X (README.md, "Full model, 16 nodes"). The layout is the smallest the
 # Muse Spark memory check fits with the trainable vision tower: TP 8, PP 2, EP 64 (DP 8), about
 # 124 GB of model states per GPU (weights, grads, distributed-optimizer states; activations
-# not counted). The schedule (GBS, LR, iterations, eval cadence) and TARGET_ACCURACY wait for
-# the convergence pilots (README.md, "Status").
+# not counted). The schedule is the pilots' (LR 5e-6 beat 1e-5); TARGET_ACCURACY waits for more
+# seeds.
 export DGXSYSTEM=${DGXSYSTEM:-MI355X_16x8x1}
 export GPUS_PER_NODE=8
 export NNODES=${NNODES:-16}
