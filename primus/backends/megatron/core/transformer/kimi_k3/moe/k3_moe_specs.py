@@ -67,7 +67,8 @@ def build_stable_latent_moe_spec(
             by ``resolve_k3_provider``.
 
     Returns:
-        A ``ModuleSpec`` for :class:`StableLatentMoE`, carrying no
+        A ``ModuleSpec`` for :class:`StableLatentMoE`, or for ``KimiK3MegaMoE``
+        (``k3_mega_moe.py``) under ``use_turbo_mega_moe``, carrying no
         ``params``: the parent's ``__init__`` takes ``layer_number``, which
         Megatron threads through ``set_layer_number`` after the build
         (``transformer_layer.py``), not through the spec.
@@ -120,4 +121,36 @@ def build_stable_latent_moe_spec(
     if quantile_balancing_enabled(config):
         submodules.router = resolve_quantile_balancing_router()
 
+    if _mega_moe_requested():
+        # what the megatron.turbo.mega_moe_* patches the layer relies on require (mega_moe_patches.py)
+        ep_size = int(config.expert_model_parallel_size)
+        if not (config.bf16 and 1 < ep_size <= 8):
+            raise ValueError(
+                "use_turbo_mega_moe with Kimi K3 needs bf16 and 1 < expert_model_parallel_size <= 8, got "
+                f"bf16={config.bf16}, expert_model_parallel_size={ep_size}"
+            )
+        # imports Primus-Turbo, so only when asked for
+        from primus.backends.megatron.core.transformer.kimi_k3.moe.k3_mega_moe import (
+            KimiK3MegaMoE,
+        )
+
+        return ModuleSpec(module=KimiK3MegaMoE, submodules=submodules)
     return ModuleSpec(module=StableLatentMoE, submodules=submodules)
+
+
+def _mega_moe_requested() -> bool:
+    """Whether ``use_turbo_mega_moe`` asks for the fused MegaMoE layer.
+
+    Read off the Megatron ``args`` namespace like ``DeepseekV4MoE._mega_moe_requested``
+    (``v4_moe.py``); ``get_args`` raises before Megatron is initialized, which is the CPU
+    unit-test path, so that counts as "not requested".
+    """
+    try:
+        from megatron.training import get_args
+
+        args = get_args()
+    except Exception:
+        return False
+    return bool(getattr(args, "enable_primus_turbo", False)) and bool(
+        getattr(args, "use_turbo_mega_moe", False)
+    )

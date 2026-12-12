@@ -220,6 +220,79 @@ def test_router_gets_only_the_routing_inputs_it_is_given(mega_moe, args):
     assert router_kwargs["packed_seq_params"] is packed_seq_params
 
 
+class _StubTELinear(torch.nn.Linear):
+    """``TELinear`` as the latent projections call it, on the CPU; records its arguments."""
+
+    built = []
+
+    def __init__(self, input_size, output_size, **kwargs):
+        super().__init__(input_size, output_size, bias=kwargs["bias"], dtype=torch.bfloat16)
+        self.built.append((input_size, output_size, kwargs))
+
+    def forward(self, x):
+        return super().forward(x), None
+
+
+@pytest.mark.parametrize("name", ["decoder.layers.3.mlp", None])
+def test_latent_layer_runs_the_experts_between_megatrons_projections(mega_moe, args, monkeypatch, name):
+    """With ``moe_latent_size`` the experts are built and run at that width, between the two duplicated
+    projections ``MoELayer`` builds (``moe_layer.py``); the router and shared experts stay at hidden_size."""
+    te = ModuleType("megatron.core.extensions.transformer_engine")
+    te.TELinear = _StubTELinear
+    monkeypatch.setitem(sys.modules, te.__name__, te)
+    monkeypatch.setattr(_StubTELinear, "built", [])
+    record = {}
+
+    def stage1(x, *args, **kwargs):
+        record["expert_input"] = x.shape
+        return x, None, None
+
+    monkeypatch.setattr(mega_moe, "fused_mega_moe_stage1", stage1)
+    monkeypatch.setattr(mega_moe, "fused_mega_moe_stage2", lambda l1_out, *args, **kwargs: l1_out)
+
+    class Router(torch.nn.Module):
+        topk = 2
+
+        def __init__(self, **kwargs):
+            super().__init__()
+
+        def forward(self, hidden_states, padding_mask=None, **kwargs):
+            record["router_width"] = hidden_states.shape[-1]
+            return torch.rand(hidden_states.shape[0] * hidden_states.shape[1], 4), None
+
+    config = _config(moe_latent_size=16)
+    submodules = MoESubmodules(experts=None, shared_experts=_stub_shared_experts(record), router=Router)
+    layer = _build(mega_moe, submodules, config, name=name)
+
+    assert layer.experts.fc1_weight.weight.shape == (4, 2 * 8, 16)  # [experts, 2 * ffn, latent]
+    assert layer.experts.fc2_weight.weight.shape == (4, 16, 8)
+    (fc1_in, fc1_out, fc1_kwargs), (fc2_in, fc2_out, fc2_kwargs) = _StubTELinear.built
+    assert (fc1_in, fc1_out, fc2_in, fc2_out) == (32, 16, 16, 32)
+    for kwargs, init_method, suffix in (
+        (fc1_kwargs, config.init_method, ".fc1_latent_proj"),
+        (fc2_kwargs, config.output_layer_init_method, ".fc2_latent_proj"),
+    ):
+        assert kwargs["parallel_mode"] == "duplicated" and kwargs["is_expert"] is False
+        assert kwargs["init_method"] is init_method
+        assert kwargs["name"] == (None if name is None else name + suffix)
+
+    hidden_states = torch.randn(5, 3, 32, dtype=torch.bfloat16)  # [seq, batch, hidden]
+    out, _ = layer(hidden_states)
+    assert record["router_width"] == 32
+    assert record["expert_input"] == (15, 16)  # the experts get the down-projected tokens
+    expected = layer.fc2_latent_proj(layer.fc1_latent_proj(hidden_states.reshape(15, 32))[0])[0]
+    torch.testing.assert_close(
+        out, expected.reshape(5, 3, 32) + hidden_states
+    )  # + the Identity shared experts
+
+
+def test_latent_layer_refuses_mxfp8_experts(mega_moe, args):
+    args.turbo_mega_moe_precision = "mxfp8"
+    submodules = MoESubmodules(experts=None, shared_experts=_stub_shared_experts({}), router=_stub_router({}))
+    with pytest.raises(NotImplementedError, match="moe_latent_size"):
+        _build(mega_moe, submodules, _config(moe_latent_size=16))
+
+
 @pytest.mark.parametrize(
     "flag, fusion, expected",
     [(None, False, False), (None, True, True), (True, False, True), (False, True, False)],
