@@ -149,6 +149,20 @@ modules:
 
       # Muse Spark on MI455X
       muse_spark_compile_norms: true
+      # gated QKV split + weightless Q / K norms + RoPE as one Primus-Turbo kernel per pass
+      muse_spark_fused_qk_norm_rope: true
+      # the logit soft-cap inside the deferred cross entropy (below), bitwise the separate ops
+      muse_spark_triton_softcap: true
+      # The small parameters' gradients into main_grad without one add_ per parameter: the norm weights' and residual
+      # gates' in their backward kernels, the rest batched into one launch per backward pass; and the fp32 router GEMMs
+      # on bf16 matrix cores (the fp32 weight and dlogits as three bf16 pieces each), as on the 1-GPU proxies.
+      muse_spark_norm_wgrad_accum: true
+      grad_accum_batch_small: true
+      muse_spark_router_bf16x3_gemm: true
+      # The routed experts as Primus-Turbo Mega MoE (dispatch / combine fused with the expert GEMMs, the post-norm
+      # stage2) instead of DeepEP + the grouped GEMM experts; needs a Primus-Turbo with the gfx1250 post-norm stage2.
+      # bf16 experts in both recipes. PRIMUS_MUSE_MEGA_MOE=true to compare the two MoE paths.
+      muse_spark_mega_moe: ${PRIMUS_MUSE_MEGA_MOE:false}
 
       # Primus-Turbo: grouped GEMM experts, FlyDSL sliding-window attention and DeepEP for the
       # all-to-all (see the header). turbo_sync_free_moe_stage stays 0 (the fused router

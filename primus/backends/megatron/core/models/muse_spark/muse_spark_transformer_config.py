@@ -139,6 +139,13 @@ class MuseSparkTransformerConfig(TransformerConfig):
     With the deferred TE cross entropy (``deferred_cross_entropy``) the soft-cap runs inside the cross entropy:
     the soft-capped logits are never written. Each path checks itself once against the eager one and keeps the
     eager one on a mismatch. Parsed strictly (``bool_flag``)."""
+    muse_spark_mega_moe: bool = False
+    """Run the routed experts as Primus-Turbo's Mega MoE (gfx1250, bf16): stage1 (dispatch + fc1 grouped GEMM)
+    and the post-norm stage2 (SwiGLU + fc2 grouped GEMM + ``post_expert_norm`` with the routing prob + combine),
+    on the experts' own ``linear_fc1`` / ``linear_fc2`` weights, in place of the token dispatcher and the
+    grouped MLP. The router, the latent projections and ``pre_expert_norm`` stay as they are. Needs
+    Primus-Turbo grouped GEMM experts, expert parallelism within one node and bf16 parameters. Parsed strictly
+    (``bool_flag``)."""
     residual_gate_init_value: float = -0.9
     """Initial value of every residual gate ``g`` for a run from random weights (a checkpoint
     load overwrites it). HF initialises ``g ~ N(0, 0.02)`` (beta = 0.5, alpha = 0.87): the
@@ -236,6 +243,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_vision",
             "muse_spark_vision_trainable",
             "muse_spark_vision_fp32",
+            "muse_spark_mega_moe",
             "embedding_norm",
             "window_size_is_hf_sliding_window",
         ):
