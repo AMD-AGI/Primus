@@ -38,7 +38,7 @@ STAGE2_STEPS=${STAGE2_STEPS:-400}
 EVAL_STEPS=${EVAL_STEPS:-10}
 KEEP_CHECKPOINTS=${KEEP_CHECKPOINTS:-0}
 BASE_PORT=${MASTER_PORT:-29531}
-CONFIG_DIR=examples/vision/configs/MI355X/benchmark
+CONFIG_DIR=examples/vision/configs/MI355X
 
 export SEED EVAL_STEPS HYPERSIM_TRAIN_DIR HYPERSIM_VAL_DIR
 export GPUS_PER_NODE=${GPUS_PER_NODE:-8} NNODES=${NNODES:-1} NODE_RANK=${NODE_RANK:-0} MASTER_ADDR=${MASTER_ADDR:-localhost}
@@ -54,7 +54,7 @@ run_stage() {
     say "stage$stage start: seed=$SEED steps=$steps eval_steps=$EVAL_STEPS $key=$file"
     env MASTER_PORT="$port" MAX_STEPS="$steps" SAVE_STEPS="$steps" "$key=$file" \
         OUTPUT_DIR="$OUT/stage$stage" PRIMUS_WORKSPACE="$OUT/ws$stage" \
-        ./primus-cli direct -- train posttrain --config "$CONFIG_DIR/stage$stage-posttrain.yaml" \
+        ./primus-cli direct -- train posttrain --config "$CONFIG_DIR/worldmirror-stage$stage-posttrain.yaml" \
         >"$LOGS/stage$stage.log" 2>&1
     local rc=$?
     say "stage$stage done rc=$rc"

@@ -1,7 +1,13 @@
 work_group: ${PRIMUS_TEAM:local}
 user_name: ${PRIMUS_USER:local}
-exp_name: ${PRIMUS_EXP_NAME:worldmirror-stage2}
+exp_name: ${PRIMUS_EXP_NAME:worldmirror-benchmark-stage2}
 workspace: ${PRIMUS_WORKSPACE:./output}
+tags: ["world_mirror"]
+
+# WorldMirror benchmark, Stage 2 (Gaussian-splatting head). 400 steps on 8 GPUs.
+# Loads the Stage 1 weights (PRETRAINED_CKPT), freezes the geometry modules and trains only the Gaussian head.
+# Score: held-out novel-view PSNR, see examples/vision/README.md ("WorldMirror benchmark").
+# Needs gsplat: set VISION_BUILD_GSPLAT=1 on the first run.
 
 platform:
   config: platform_local.yaml
@@ -18,30 +24,35 @@ modules:
 
       model:
         config:
-          pretrained: ${PRETRAINED_CKPT:}
+          pretrained: ${PRETRAINED_CKPT:}   # the Stage 1 weights of the same seed
 
       training:
-        steps: ${MAX_STEPS:100000}
+        steps: ${MAX_STEPS:400}
         gradient_accumulation_steps: 1
-        output_dir: ${OUTPUT_DIR:./output/vision-worldmirror-stage2}
-        save_steps: ${SAVE_STEPS:1000}
-        run_name: vision-worldmirror-stage2
+        output_dir: ${OUTPUT_DIR:./output/worldmirror-benchmark/stage2}
+        run_name: worldmirror-benchmark-stage2
+        logging_steps: 1
+        eval_steps: ${EVAL_STEPS:10}
+        eval_batches: 2
+        eval_at_start: true
+        eval_seed: 1234
+        save_steps: ${SAVE_STEPS:400}
+        save_total_limit: 1
 
       data:
-        hypersim_dir: ${HYPERSIM_DIR:/shared_nfs/3dwm/hywm-3dwm-sub20/hypersim}
+        hypersim_dir: ${HYPERSIM_TRAIN_DIR:}
+        val_hypersim_dir: ${HYPERSIM_VAL_DIR:}
         max_images_per_gpu: 24
         min_num_of_views: 2
-        num_workers: 0
+        num_workers: 4
         aspect_ratios: [0.5, 2.0]
         num_pixels_range: [100000, 250000]
-        augment: false
-        seed: 42
+        augment: true
+        seed: ${SEED:42}
 
       parallelism:
         mode: ${PARALLELISM_MODE:ddp}
 
-      # The official WorldMirror trainer sets no gradient clipping and uses its own
-      # cosine schedule, so these match it.
       optimizer:
         max_grad_norm: 0
 

@@ -9,7 +9,7 @@ scores.
 | What it trains | The geometry: camera, depth, 3D points, normals. Starts from VGGT-1B. | The Gaussian-splatting head only. Starts from the same seed's Stage 1 weights. |
 | Steps | 1500 | 400 |
 | Score | **Geometry score**, lower is better | **Novel-view PSNR**, higher is better |
-| Config | `configs/MI355X/benchmark/stage1-posttrain.yaml` | `configs/MI355X/benchmark/stage2-posttrain.yaml` |
+| Config | `configs/MI355X/worldmirror-stage1-posttrain.yaml` | `configs/MI355X/worldmirror-stage2-posttrain.yaml` |
 
 Both scores are measured on 5 held-out HyperSim volumes. Each is the mean of the last 10 held-out evaluations of its
 stage, with no checkpoint selection. Each run writes its loss curves to `metrics.jsonl` (see [section 5](#5-loss-curves-and-convergence)).
@@ -253,7 +253,7 @@ finite values, `complete`, and the plateau check) say whether the run is usable.
 
 | Path | What it is |
 |---|---|
-| `configs/MI355X/benchmark/stage1-posttrain.yaml`, `stage2-posttrain.yaml` | The benchmark configs (1500 and 400 steps). |
+| `configs/MI355X/worldmirror-stage1-posttrain.yaml`, `worldmirror-stage2-posttrain.yaml` | The benchmark configs (1500 and 400 steps). |
 | `benchmark/prepare_hypersim.sh` | Builds the HyperSim folder and the volume split. |
 | `benchmark/run_worldmirror_benchmark.sh` | One seed, both stages, score, checkpoint cleanup. |
 | `benchmark/score_worldmirror.py` | Reads the two metrics files and writes `score.json`. |

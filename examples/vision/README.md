@@ -62,7 +62,9 @@ is a fine-tune of the final model rather than the paper recipe.
 
 ```bash
 PRETRAINED_PATH=/path/to/vggt_as_worldmirror.safetensors \
-MAX_STEPS=20 \
+HYPERSIM_TRAIN_DIR=/path/to/hypersim_split/train \
+HYPERSIM_VAL_DIR=/path/to/hypersim_split/val \
+MAX_STEPS=20 SAVE_STEPS=20 \
 ./primus-cli direct -- train posttrain \
   --config examples/vision/configs/MI355X/worldmirror-stage1-posttrain.yaml
 ```
@@ -73,8 +75,10 @@ builds the renderer.
 
 ```bash
 VISION_BUILD_GSPLAT=1 \
-PRETRAINED_CKPT=./output/vision-worldmirror-stage1/model.safetensors \
-MAX_STEPS=20 \
+PRETRAINED_CKPT=./output/worldmirror-benchmark/stage1/model.safetensors \
+HYPERSIM_TRAIN_DIR=/path/to/hypersim_split/train \
+HYPERSIM_VAL_DIR=/path/to/hypersim_split/val \
+MAX_STEPS=20 SAVE_STEPS=20 \
 ./primus-cli direct -- train posttrain \
   --config examples/vision/configs/MI355X/worldmirror-stage2-posttrain.yaml
 ```
@@ -208,12 +212,12 @@ and `STAGE2_STEPS` (defaults 1500 and 400). Change `SEED` and `OUT` for each see
 
 ```text
 run_worldmirror_benchmark.sh
- 1. Stage 1   primus-cli train posttrain  --config .../benchmark/stage1-posttrain.yaml
+ 1. Stage 1   primus-cli train posttrain  --config .../MI355X/worldmirror-stage1-posttrain.yaml
                 loads  PRETRAINED_PATH (VGGT-1B as WorldMirror)
                 trains 1500 steps, logs the train loss every step, evaluates on the
                 held-out volumes every 10 steps, writes stage1/metrics.jsonl and the
                 weights stage1/model.safetensors at the last step
- 2. Stage 2   primus-cli train posttrain  --config .../benchmark/stage2-posttrain.yaml
+ 2. Stage 2   primus-cli train posttrain  --config .../MI355X/worldmirror-stage2-posttrain.yaml
                 loads  stage1/model.safetensors, freezes the geometry modules,
                 trains 400 steps (Gaussian head only), same logging and evaluation,
                 writes stage2/metrics.jsonl
