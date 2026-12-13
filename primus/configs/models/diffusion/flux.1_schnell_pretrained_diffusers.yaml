@@ -1,0 +1,14 @@
+# FLUX.1-schnell on the diffusers path (model.impl: diffusers), fine-tuning stock weights.
+# load_from_pretrained_path defaults to the hub id black-forest-labs/FLUX.1-schnell, like the Wan and Qwen presets;
+# override it (PRETRAINED_PATH, or model.config.load_from_pretrained_path in an experiment YAML) with a diffusers-format
+# transformer directory (config.json at its root), a pipeline directory (transformer/config.json) or another hub id.
+# Setting it to null is a silent random init (torchtitan init, seed from training.seed, qk_norm_eps 1e-6), which is not
+# the MLPerf from-scratch setup; use flux.1_schnell_diffusers.yaml for random init.
+# The random-init keys of flux.1_schnell_diffusers.yaml (variant, init, seed, arch, init_device) are rejected next to a
+# pretrained path, so this preset has none. qk_norm_eps is unset, which keeps the stock diffusers 1e-6 (or the
+# primus_flux.json sidecar of a checkpoint saved by this path).
+model:
+  name: flux
+  impl: diffusers
+  config:
+    load_from_pretrained_path: ${PRETRAINED_PATH:black-forest-labs/FLUX.1-schnell}

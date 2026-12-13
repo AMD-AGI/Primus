@@ -289,6 +289,34 @@ def test_flux_preset_seeds_torchtitan_init_from_training_seed(example, clean_opt
     assert args.model["config"]["seed"] == args.sections["training"]["seed"]
 
 
+def _schnell_pretrained_model_config(monkeypatch, pretrained_path=None):
+    from pathlib import Path
+
+    from primus.core.config.yaml_loader import parse_yaml
+
+    if pretrained_path is None:
+        monkeypatch.delenv("PRETRAINED_PATH", raising=False)
+    else:
+        monkeypatch.setenv("PRETRAINED_PATH", pretrained_path)
+    root = Path(__file__).resolve().parents[5]
+    return parse_yaml(str(root / "primus/configs/models/diffusion/flux.1_schnell_pretrained_diffusers.yaml"))[
+        "model"
+    ]["config"]
+
+
+def test_schnell_pretrained_preset_defaults_to_hub_weights(monkeypatch):
+    pytest.importorskip("yaml")
+    assert _schnell_pretrained_model_config(monkeypatch) == {
+        "load_from_pretrained_path": "black-forest-labs/FLUX.1-schnell"
+    }
+
+
+def test_schnell_pretrained_preset_path_is_overridable(monkeypatch):
+    pytest.importorskip("yaml")
+    config = _schnell_pretrained_model_config(monkeypatch, "/models/flux1_schnell_transformer")
+    assert config["load_from_pretrained_path"] == "/models/flux1_schnell_transformer"
+
+
 def test_explicit_model_seed_wins_over_training_seed(clean_options):
     args = _build(
         {
