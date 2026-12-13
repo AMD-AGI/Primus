@@ -8,7 +8,7 @@ Design discussion and the alternatives considered: [AMD-AGI/Primus#1502](https:/
 
 ## Prerequisites
 
-- MoE layers on Primus-Turbo: the DeepEP token dispatcher (`use_turbo_deepep: true`) or Megatron's alltoall dispatcher (`moe_token_dispatcher_type: alltoall` with `use_turbo_deepep: false`), and the Turbo grouped GEMM (`use_turbo_grouped_gemm: true`, `moe_grouped_gemm: true`), `turbo_grouped_gemm_backend` `default` or `triton`.
+- MoE layers on Primus-Turbo: the DeepEP token dispatcher (`use_turbo_deepep: true`) or Megatron's alltoall dispatcher (`moe_token_dispatcher_type: alltoall` with `use_turbo_deepep: false`), and the Turbo grouped GEMM (`use_turbo_grouped_gemm: true`, `moe_grouped_gemm: true`), `turbo_grouped_gemm_backend` `default` or `triton`; on MI455X (gfx1250) also `flydsl` (`bf16:flydsl`), which needs a Primus-Turbo whose FlyDSL grouped GEMM takes weight segments and at most 64 local experts plus slots per GPU (its wgrad's group cap: a pinned backend does not fall back to Triton).
 - A Primus-Turbo whose `grouped_gemm` takes the weights as a list of segments ([AMD-AGI/Primus-Turbo#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675)). With an older Primus-Turbo, enabling replication raises an error at startup; rebuild Primus-Turbo from a commit that has it (the Primus CI image is built from the commit pinned as `PRIMUS_TURBO_COMMIT` in `.github/workflows/ci.yaml`).
 - BF16 experts, tensor and expert tensor parallel size 1, no token dropping. Pipeline parallelism, also interleaved (virtual stages), and, with the Turbo DeepEP dispatcher, the EP communication overlap (`overlap_moe_expert_parallel_comm`, with Megatron's schedules) work with both placements ([Pipeline parallelism](#pipeline-parallelism)).
 
@@ -222,7 +222,7 @@ Forced skew (mock data, `moe_router_force_biased: -1.4` with the expert bias off
 - Planning copies the routed counts to the host (once per step with `per_step`, every micro-batch with `per_microbatch`), which stalls the host while the EP communication overlap would run ahead.
 - Not with MegaMoE, tensor parallelism, FP8 / FP4 experts or token dropping.
 - The step ends in the backward of the tokens each MoE layer's dispatcher takes (the layer's input), so in training that input must require a gradient: with every parameter before the MoE layers frozen, replication raises an error.
-- MI455X is not covered here; replication with the MegaMoE layer and then with the FlyDSL DeepEP and grouped GEMM follows in separate PRs.
+- MI455X with a FlyDSL BF16 grouped GEMM takes at most 64 local experts plus slots per GPU (the FlyDSL wgrad's group cap), so EP2 runs of a 128-expert model replicate on `default` / `triton` only. Replication with the MegaMoE layer follows in a separate PR.
 
 ## References
 
