@@ -888,8 +888,8 @@ def test_the_nodes_are_logged_once_and_one_rank_per_node_warns(group, monkeypatc
     nodes = [m for m in logged if "ranks per node" in m]
     assert nodes == [
         "[moe_replica] 0 ranks per node (LOCAL_WORLD_SIZE, else the visible GPU count; 0: one node), node of every "
-        "EP rank: [0]",
+        + "EP rank: [0]",
         "[moe_replica] 1 ranks per node (LOCAL_WORLD_SIZE, else the visible GPU count; 0: one node), node of every "
-        "EP rank: [0]",
+        + "EP rank: [0]",
     ]
     assert len(warnings) == warned and all("set LOCAL_WORLD_SIZE" in w for w in warnings)
