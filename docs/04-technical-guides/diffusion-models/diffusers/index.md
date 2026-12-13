@@ -10,7 +10,7 @@ native diffusion backend is untouched and remains the default; the package is
 |---|---|
 | [support_matrix.md](support_matrix.md) | which model declares which capability (generated from the registry) |
 | [dependencies.md](dependencies.md) | pinned versions, how they are installed, who owns what |
-| [kept-turbo-ops.md](kept-turbo-ops.md) | keeping FFN outputs in selective AC (`keep_ffn_up_outputs`, `ffn_down_fused`; the latter needs Primus-Turbo >= v0.8.0) |
+| [kept-turbo-ops.md](kept-turbo-ops.md) | keeping FFN outputs in selective AC (`keep_ffn_up_outputs`, `keep_qkv_outputs`, `ffn_down_fused`; the latter needs Primus-Turbo >= v0.8.0) |
 | `primus/backends/diffusion/diffusers/README.md` | every option section, defaults and limits |
 | `examples/diffusion/configs/` | runnable configs per hardware (`MI355X/` recipes, `smoke/generate/` a generation example) |
 
