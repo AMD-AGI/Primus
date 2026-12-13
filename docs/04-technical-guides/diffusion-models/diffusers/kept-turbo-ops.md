@@ -6,7 +6,7 @@ Primus only wires them; the FFN-down kernel lives in Primus-Turbo, the FFN-up op
 | Option | Op | What is kept | Needs |
 |---|---|---|---|
 | `primus_diffusion_parallel.keep_ffn_up_outputs` | `primus_automodel::kept_linear` (shared with the AutoModel backend; no Turbo version needed) | the FFN up-projection output of each block | AC on; accepted under `primus_diffusion_compile` (a custom op stays one dispatcher call), CPU-tested only: the pair has not run on a GPU on this backend |
-| `primus_diffusion_parallel.keep_qkv_outputs` (Wan only) | `primus_automodel::kept_linear`, as above | the outputs of each block's self-attention `to_q`, `to_k`, `to_v` (three per block; the diffusers attention has no fused qkv) | AC on; works under `primus_diffusion_compile`; refused with DTensor (tensor parallelism) or non-plain linears; refused together with `keep_ffn_up_outputs` when the q/k/v and FFN up weights have the same shape (the kept outputs could not be counted per kind) |
+| `primus_diffusion_parallel.keep_qkv_outputs` (Wan only) | `primus_automodel::kept_linear`, as above | the outputs of each block's self-attention `to_q`, `to_k`, `to_v` (three per block, or one `to_qkv` per block with `primus_diffusion_wan.fused_qkv`) | AC on; works under `primus_diffusion_compile`; refused with context parallelism (`sp_size > 1`), DTensor (tensor parallelism) or non-plain linears; refused together with `keep_ffn_up_outputs` when the q/k/v and FFN up weights have the same shape (with `fused_qkv`: when `ffn_dim` is three times the model width; the kept outputs could not be counted per kind) |
 | `primus_diffusion_wan.fused_qkv` (Wan only) | none (pure PyTorch; no Turbo) | not a kept output: it fuses each block's self-attention `to_q/to_k/to_v` into one `to_qkv` and cross-attention `to_k/to_v` into one `to_kv` (originals removed), so `keep_qkv_outputs` keeps one output per block instead of three | no AC needed; refused with LoRA, context parallelism (`sp_size > 1`), tensor-parallel (DTensor) or non-plain projections, a diffusers-fused model and I2V `added_kv_proj_dim`; diffusers-format save and export are split back to stock names; a resume needs the same value; not bit-identical to unfused (accumulation order only; FP8 tensorwise shares one weight scale over q/k/v) |
 | `primus_diffusion_wan.ffn_down_fused` (Wan only) | `primus_turbo::ffn_down_gated_residual` | the block output (= the next block's checkpoint input: zero extra memory) | AC on; **Primus-Turbo >= v0.8.0** (the public fused FFN-down op, AMD-AGI/Primus-Turbo#745) |
 
@@ -55,7 +55,7 @@ dropout or other than three stages; a per-token timestep (Wan 2.2 TI2V, refused 
 
 The first training forward (no-grad forwards are ignored) logs how many outputs each kind kept. For `keep_ffn_up_outputs`
 (routed) and `ffn_down_fused` the expected count is the number of checkpointed blocks, for `keep_qkv_outputs` three times
-that; any other count logs a WARNING. The kinds of `kept_linear` are told apart by the weight shape.
+that (once with `fused_qkv`); any other count logs a WARNING. The kinds of `kept_linear` are told apart by the weight shape.
 
 ## Where the option is applied
 

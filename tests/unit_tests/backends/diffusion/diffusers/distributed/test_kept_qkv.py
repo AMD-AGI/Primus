@@ -142,6 +142,19 @@ def test_trainer_setup_refuses_keep_qkv_without_activation_checkpointing(fresh_o
         DiffusersTrainer._validate_run_options(_trainer_args())
 
 
+def test_trainer_setup_refuses_keep_qkv_with_context_parallelism(load):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+    from tests.unit_tests.backends.diffusion.diffusers.distributed.test_kept_turbo_ops import (
+        _trainer_args,
+    )
+
+    load(keep_qkv_outputs=True)
+    with pytest.raises(ValueError, match="keep_qkv_outputs is not supported with context parallelism"):
+        DiffusersTrainer._validate_run_options(_trainer_args(sp_size=2))
+    DiffusersTrainer._validate_run_options(_trainer_args(sp_size=1))  # sp_size 1 passes
+    DiffusersTrainer._validate_run_options(_trainer_args())  # the default layout (no sp_size key) passes
+
+
 def test_default_path_routes_and_keeps_nothing(load, spy):
     load()
     model = fsdp.apply_activation_checkpointing(wan())
@@ -214,6 +227,25 @@ def test_qkv_with_ffn_up_keeps_both_kinds_and_counts_them_per_kind(load, spy, ge
         f"{n} FFN-up output(s) and 0 FFN-down output(s) and {QKV * n} qkv output(s) over {n} block(s)" in text
     )
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_attention_keep_and_qkv_keep_together_match_full_ac(load, spy, caplog):
+    n = CFG["num_layers"]
+    caplog.set_level(logging.INFO)
+    load(keep_self_attention_outputs=True, keep_qkv_outputs=True)
+    model = fsdp.apply_activation_checkpointing(wan())
+    grads = step(model)
+    attention = [k for k, _ in spy if "scaled_dot_product" in k]
+    qkv = [k for k, _ in spy if "kept_linear" in k]
+    assert len(attention) == n and len(qkv) == QKV * n and len(spy) == n + QKV * n, spy
+    step(model)  # the second forward reopens the first region: the report is emitted
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    load()  # full AC: the reference gradients
+    reference = step(fsdp.apply_activation_checkpointing(wan()))
+    assert len(grads) == len(reference) > 10
+    for g, r in zip(grads, reference):
+        assert torch.equal(g, r)
 
 
 def test_report_warns_when_qkv_kept_a_different_count(caplog):
