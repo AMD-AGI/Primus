@@ -75,6 +75,10 @@ def _check(attn: nn.Module, parts: Sequence[str], where: str) -> List[nn.Linear]
         raise ValueError(
             f"{KEY}: {where} has an image key/value projection (added_kv_proj_dim, I2V); fusing it is not supported"
         )
+    if getattr(attn, "fused_projections", False):
+        raise ValueError(
+            f"{KEY}: {where} is already fused (diffusers fuse_projections?); its original projections are kept"
+        )
     mods = []
     for name in parts:
         mod = attn._modules.get(name)
