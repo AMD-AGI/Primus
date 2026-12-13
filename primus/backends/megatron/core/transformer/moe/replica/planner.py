@@ -112,17 +112,25 @@ def plan_moonep(counts: torch.Tensor, cap: Optional[int] = None) -> torch.Tensor
     """MoonEP's allocation. ``counts``: ``[R, E]`` rows per source rank and expert; ``cap``: rows each rank computes
     (default: total / R, which must divide evenly)."""
     R, E = counts.shape
-    L = E // R
     cnt = counts.sum(dim=0).tolist()
     total = sum(cnt)
     if cap is None:
         if total % R:
             raise ValueError("moonep needs the same number of routed rows on every rank")
         cap = total // R
-    balance = [sum(cnt[h * L : (h + 1) * L]) - cap for h in range(R)]
+    own, moves = _moonep_alloc(cnt, R, cap)
+    return _alloc_tensor(own, R, moves)
+
+
+def _moonep_alloc(cnt: List[int], G: int, cap: int) -> Tuple[List[int], Dict[Tuple[int, int], int]]:
+    """MoonEP's fill of ``G`` ranks with ``cap`` rows each (``cap * G`` at least the rows of ``cnt``): ``cnt`` holds
+    the rows of each of their ``G * L`` experts, rank ``h`` owning ``[h * L, (h + 1) * L)``. Returns the rows left on
+    each owner and the moved ``(expert, rank) -> rows``."""
+    L = len(cnt) // G
+    balance = [sum(cnt[h * L : (h + 1) * L]) - cap for h in range(G)]
     # each receiver is filled at once from the most overloaded home group (which may overshoot and receive later),
     # so a receiver's remote experts all come from one group and fit in L slots
-    quota = [[0] * R for _ in range(R)]
+    quota = [[0] * G for _ in range(G)]
     while True:
         h, u = _argmax(balance), _argmin(balance)
         if balance[h] <= 0:
@@ -133,7 +141,7 @@ def plan_moonep(counts: torch.Tensor, cap: Optional[int] = None) -> torch.Tensor
         balance[u] = 0
     own = list(cnt)
     moves: Dict[Tuple[int, int], int] = {}
-    for h in range(R):
+    for h in range(G):
         remaining = cnt[h * L : (h + 1) * L]
         q = list(quota[h])
         while True:
@@ -147,7 +155,7 @@ def plan_moonep(counts: torch.Tensor, cap: Optional[int] = None) -> torch.Tensor
             own[e] -= take
             remaining[le] -= take
             q[d] -= take
-    return _alloc_tensor(own, R, moves)
+    return own, moves
 
 
 def replica_costs(
