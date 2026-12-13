@@ -457,7 +457,9 @@ class ReplicaScheduler:
             and not self.new_step
             and self.plan is not None
         ):
-            plan = resplit_if_balanced(counts, self.plan.slot_expert, B, cfg.block, cfg.replan_above)
+            plan = resplit_if_balanced(
+                counts, self.plan.slot_expert, B, cfg.block, cfg.replan_above, inputs=self.plan_inputs
+            )
             self.num_kept += plan is not None
         if plan is None:
             plan = make_plan(
