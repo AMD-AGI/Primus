@@ -17,6 +17,7 @@ import torch
 import torch.distributed as dist
 
 from primus.backends.megatron.core.transformer.moe.replica import scheduler as sch
+from primus.backends.megatron.core.transformer.moe.replica.planner import PlanInputs
 
 _MEGATRON_NUM_MICROBATCHES = sch._num_microbatches
 
@@ -685,11 +686,24 @@ def test_the_cost_matrix_follows_the_nodes(group, monkeypatch):
     assert s.plan_inputs.cost == [[0, None], [None, 0]]
 
 
-def test_moonep_takes_no_node_scope_or_cross_node_cost(group, monkeypatch):
-    for cfg in ({"scope": "node"}, {"cross_node_cost": 100}):
+def test_moonep_takes_a_node_scope_but_no_cross_node_cost(group, monkeypatch):
+    for cfg in ({"cross_node_cost": 100}, {"scope": "node", "cross_node_cost": 100}):
         with pytest.raises(ValueError, match="moonep places replicas without costs"):
             make_node_aware(group, monkeypatch, planner="moonep", num_slots=8, **cfg)
     make_node_aware(group, monkeypatch, planner="moonep", num_slots=8, cross_node_cost=0)
+    # one EP rank, so one node: the node scope plans as ep
+    s, _ = make_node_aware(group, monkeypatch, planner="moonep", num_slots=8, scope="node")
+    assert s.rank_node == [0] and s.plan_inputs == PlanInputs()
+
+
+def test_moonep_node_scope_follows_the_nodes(monkeypatch):
+    # 4 EP ranks on 2 nodes of 2 ranks (global ranks 0-3), 8 experts: 2 per rank
+    monkeypatch.setattr(sch, "ep_ranks_per_node", lambda group, per_node: 2)
+    monkeypatch.setattr(sch.dist, "get_global_rank", lambda group, r: r)
+    fake = SimpleNamespace(size=lambda: 4, rank=lambda: 0)
+    cfg = sch.ReplicaConfig(sch.PlanPolicy("moonep", scope="node"), num_slots=2, async_comm=False)
+    s = sch.ReplicaScheduler(cfg, fake, 8, transport=RecordingTransport(num_ranks=4))
+    assert s.rank_node == [0, 0, 1, 1] and s.plan_inputs == PlanInputs(cost=None, node_ranks=2)
 
 
 def test_config_reads_the_node_arguments():
