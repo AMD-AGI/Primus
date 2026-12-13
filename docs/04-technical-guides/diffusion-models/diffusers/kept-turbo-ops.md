@@ -6,6 +6,7 @@ Primus only wires them; the FFN-down kernel lives in Primus-Turbo, the FFN-up op
 | Option | Op | What is kept | Needs |
 |---|---|---|---|
 | `primus_diffusion_parallel.keep_ffn_up_outputs` | `primus_automodel::kept_linear` (shared with the AutoModel backend; no Turbo version needed) | the FFN up-projection output of each block | AC on; accepted under `primus_diffusion_compile` (a custom op stays one dispatcher call), CPU-tested only: the pair has not run on a GPU on this backend |
+| `primus_diffusion_parallel.keep_qkv_outputs` (Wan only) | `primus_automodel::kept_linear`, as above | the outputs of each block's self-attention `to_q`, `to_k`, `to_v` (three per block; the diffusers attention has no fused qkv) | AC on; works under `primus_diffusion_compile`; refused with DTensor (tensor parallelism) or non-plain linears; refused together with `keep_ffn_up_outputs` when the q/k/v and FFN up weights have the same shape (the kept outputs could not be counted per kind) |
 | `primus_diffusion_wan.ffn_down_fused` (Wan only) | `primus_turbo::ffn_down_gated_residual` | the block output (= the next block's checkpoint input: zero extra memory) | AC on; **Primus-Turbo >= v0.8.0** (the public fused FFN-down op, AMD-AGI/Primus-Turbo#745) |
 
 Dependencies: `ffn_down_fused` needs Primus-Turbo >= v0.8.0, whose public `primus_turbo.pytorch.ops.ffn_down_gated_residual` it calls (AMD-AGI/Primus-Turbo#745); it raises at setup on an older Turbo (the v26.8 and v26.10 images ship Turbo 0.5.1 and 0.6.1, which lack it). Primus calls no aiter API: the only Turbo names it uses are that public op and the registered op names it matches in the checkpoint policy.
@@ -52,7 +53,8 @@ dropout or other than three stages; a per-token timestep (Wan 2.2 TI2V, refused 
 ## Logging
 
 The first training forward (no-grad forwards are ignored) logs how many outputs each kind kept. For `keep_ffn_up_outputs`
-(routed) and `ffn_down_fused` the expected count is the number of checkpointed blocks; any other count logs a WARNING.
+(routed) and `ffn_down_fused` the expected count is the number of checkpointed blocks, for `keep_qkv_outputs` three times
+that; any other count logs a WARNING. The kinds of `kept_linear` are told apart by the weight shape.
 
 ## Where the option is applied
 

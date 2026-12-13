@@ -391,6 +391,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers.distributed import selective_ac
 
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
+        selective_ac.keep_qkv_option()
         if selective_ac.ffn_down_fused_option() and int(parallelism.get("sp_size", 1) or 1) > 1:
             # without AC or without the Turbo op the call above fails; context parallelism is refused here
             raise ValueError(
