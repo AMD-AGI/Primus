@@ -474,6 +474,28 @@ def test_k3_keeps_one_qkv_output_per_block_and_gradients_equal_full_ac(load, spy
     assert len(grads) == len(reference) > 10 and all(torch.equal(g, r) for g, r in zip(grads, reference))
 
 
+@pytest.mark.parametrize("cls", [PrimusWanTransformer, PrimusWan22A14BTransformer])
+def test_k3_with_attention_keep_keeps_both_and_gradients_equal_full_ac(load, spy, caplog, cls):
+    """The K3 + fused GPU configuration: attention keep, qkv keep and fused_qkv together (fusion through the hook)."""
+    caplog.set_level(logging.INFO)
+    n = CFG["num_layers"]
+    keep = {"activation_checkpointing": True, "keep_self_attention_outputs": True, "keep_qkv_outputs": True}
+    load(**{SEC: keep, WAN: {"fused_qkv": True}})
+    model = fsdp.apply_activation_checkpointing(ProjectionFusionBuildHook().apply(wan(cls=cls), None))
+    _step(model)
+    attention = [k for k, _ in spy if "scaled_dot_product" in k]
+    qkv = [s for k, s in spy if "kept_linear" in k]
+    assert len(attention) == n and qkv == [(3 * DIM, DIM)] * n and len(spy) == 2 * n, spy
+    grads = [p.grad.clone() for p in model.parameters()]
+    _step(model)  # the second forward reports the first one
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    load(**{SEC: {"activation_checkpointing": True}, WAN: {"fused_qkv": True}})
+    ref = fsdp.apply_activation_checkpointing(ProjectionFusionBuildHook().apply(wan(cls=cls), None))
+    _step(ref)
+    reference = [p.grad.clone() for p in ref.parameters()]
+    assert len(grads) == len(reference) > 10 and all(torch.equal(g, r) for g, r in zip(grads, reference))
+
+
 def test_k3_skip_last_blocks_slices_by_blocks(load, spy):
     load(**{SEC: {"activation_checkpointing": True, "keep_qkv_outputs": True,
                   "activation_checkpointing_skip_last_blocks": 1}})  # fmt: skip
