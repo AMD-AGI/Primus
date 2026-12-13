@@ -69,6 +69,66 @@ def test_moonep_exact(R, S, K, E, alpha):
     assert int((plan.slot_expert >= 0).sum(dim=1).max()) <= E // R
 
 
+# plan_moonep before its fill loop moved into _moonep_alloc (copied, _argmax / _argmin inlined): the plans must stay
+# bit-identical
+def _reference_plan_moonep(counts, cap=None):
+    R, E = counts.shape
+    L = E // R
+    cnt = counts.sum(dim=0).tolist()
+    total = sum(cnt)
+    if cap is None:
+        if total % R:
+            raise ValueError("moonep needs the same number of routed rows on every rank")
+        cap = total // R
+    balance = [sum(cnt[h * L : (h + 1) * L]) - cap for h in range(R)]
+    quota = [[0] * R for _ in range(R)]
+    while True:
+        h = max(range(R), key=balance.__getitem__)
+        u = min(range(R), key=balance.__getitem__)
+        if balance[h] <= 0:
+            break
+        move = -balance[u]
+        quota[h][u] = move
+        balance[h] -= move
+        balance[u] = 0
+    own = list(cnt)
+    moves = {}
+    for h in range(R):
+        remaining = cnt[h * L : (h + 1) * L]
+        q = list(quota[h])
+        while True:
+            d = max(range(R), key=q.__getitem__)
+            if q[d] <= 0:
+                break
+            le = max(range(L), key=remaining.__getitem__)
+            take = min(remaining[le], q[d])
+            e = h * L + le
+            moves[(e, d)] = moves.get((e, d), 0) + take
+            own[e] -= take
+            remaining[le] -= take
+            q[d] -= take
+    return _alloc_tensor(own, R, moves)
+
+
+@pytest.mark.parametrize("R,S,K,E,alpha", CASES + [(16, 4096, 8, 256, 0.9), (16, 2048, 8, 128, 1.2)])
+@pytest.mark.parametrize("seed", [1, 2])
+def test_moonep_matches_the_planner_before_the_split(R, S, K, E, alpha, seed):
+    counts = counts_of(zipf_topk(R, S, K, E, alpha, seed=seed), E)
+    want = _reference_plan_moonep(counts)
+    assert torch.equal(plan_moonep(counts), want)
+    assert torch.equal(make_plan("moonep", counts, num_slots=E // R).alloc, want)
+    # an explicit cap above the mean: some ranks stay below it
+    cap = S * K + S
+    assert torch.equal(plan_moonep(counts, cap), _reference_plan_moonep(counts, cap))
+
+
+def test_moonep_rejects_uneven_rows():
+    counts = torch.ones(4, 8, dtype=torch.int64)
+    counts[0, 0] += 1
+    with pytest.raises(ValueError, match="same number of routed rows on every rank"):
+        plan_moonep(counts)
+
+
 @pytest.mark.parametrize("R,S,K,E,alpha", CASES)
 @pytest.mark.parametrize("slots,min_rows,block", [(2, 1, 1), (4, 64, 1), (4, 1, 32)])
 def test_ultraep_budget(R, S, K, E, alpha, slots, min_rows, block):
