@@ -566,3 +566,73 @@ def test_cross_impl_resume_is_close_to_staying_in_one_impl(tmp_path, saved, load
     _, stay = run_loop(build(impl=saved), 8, out=None, save_steps=0, resume=False)
     for a, b in zip(tail, stay[4:]):
         assert a["loss"] == pytest.approx(b["loss"], rel=1e-4)
+
+
+# ---- fused qkv (primus_diffusion_wan.fused_qkv): save_pretrained writes stock names, resume needs the same value ----
+def build_fused(fused=True, seed=0, lr=3e-3, ext=None):
+    model = tm.tiny_wan(seed)
+    if fused:
+        model.fuse_qkv_for_training()
+    eng = DiffusersEngine(model, EngineConfig(lr=lr), extension_points=ext or ExtensionPoints())
+    eng.initialize()
+    return eng
+
+
+@pytest.mark.parametrize("dtype", [None, torch.bfloat16], ids=["no_dtype", "bf16"])
+def test_fused_full_checkpoint_loads_in_stock_diffusers(tmp_path, dtype):
+    """Even without a dtype cast and without sharding (the branch that would call the model's own save) the files carry
+    the stock names."""
+    from diffusers import WanTransformer3DModel
+
+    eng = build_fused()
+    run_loop(eng, 3)
+    eng.save_pretrained(str(tmp_path), dtype=dtype)
+    stock = WanTransformer3DModel.from_pretrained(tmp_path, torch_dtype=dtype or torch.float32)
+    state = stock.state_dict()
+    assert not any("to_qkv" in k or "to_kv" in k for k in state)
+    live = eng.module.stock_state_dict(eng.module.state_dict())
+    assert set(state) == set(live)
+    for k, v in live.items():
+        assert torch.equal(state[k], v.to(dtype or torch.float32)), k
+    assert (tmp_path / "primus_wan.json").exists()
+
+
+def test_fused_save_pretrained_does_not_depend_on_the_models_own_save(tmp_path):
+    """The engine always writes through an unfused meta copy for a fused model: a model whose ``save_pretrained`` is the
+    stock one (fused-unaware) must still produce stock names."""
+    from diffusers import WanTransformer3DModel
+
+    class RawSave(tm.TinyWan):
+        def save_pretrained(self, save_directory, *args, **kwargs):
+            return WanTransformer3DModel.save_pretrained(self, save_directory, *args, **kwargs)
+
+    torch.manual_seed(0)
+    model = RawSave(**tm.WAN_CONFIG)
+    model.fuse_qkv_for_training()
+    eng = DiffusersEngine(model, EngineConfig(lr=3e-3), extension_points=ExtensionPoints())
+    eng.initialize()
+    eng.save_pretrained(str(tmp_path))
+    from safetensors.torch import load_file
+
+    files = sorted(tmp_path.glob("*.safetensors"))
+    saved = {k: v for f in files for k, v in load_file(str(f)).items()}
+    live = eng.module.stock_state_dict(eng.module.state_dict())
+    assert set(saved) == set(live) and not any("to_qkv" in k or "to_kv" in k for k in saved)  # names on disk
+    assert all(torch.equal(saved[k], live[k]) for k in live)
+
+
+def test_fused_resume_matches_uninterrupted_and_mismatch_is_refused(tmp_path):
+    def loop(eng, steps, out=None, save_steps=0, resume=True):
+        return run_loop(eng, steps, out=out, save_steps=save_steps, resume=resume)
+
+    _, full = loop(build_fused(), 6)
+    out = str(tmp_path / "ckpt")
+    loop(build_fused(), 3, out=out, save_steps=3, resume=False)
+    _, tail = loop(build_fused(), 6, out=out, resume=True)
+    assert [m["loss"] for m in tail] == [m["loss"] for m in full[3:]]  # fused -> fused: bit-exact on CPU
+    with pytest.raises(ValueError, match="fused_qkv=true, this run has false"):
+        loop(build_fused(fused=False), 6, out=out, resume=True)
+    out2 = str(tmp_path / "plain")
+    loop(build_fused(fused=False), 3, out=out2, save_steps=3, resume=False)
+    with pytest.raises(ValueError, match="fused_qkv=false, this run has true"):
+        loop(build_fused(), 6, out=out2, resume=True)

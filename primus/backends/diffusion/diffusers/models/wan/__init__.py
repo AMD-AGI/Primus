@@ -9,5 +9,6 @@
 from primus.backends.diffusion.diffusers.models.wan import (  # noqa: F401
     a14b,
     ffn_down_fused,
+    fused_qkv,
     model,
 )

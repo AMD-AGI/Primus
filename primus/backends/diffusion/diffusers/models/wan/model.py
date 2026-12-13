@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from diffusers import WanTransformer3DModel
 
@@ -29,6 +29,7 @@ from primus.backends.diffusion.diffusers.interface import (
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
+from primus.backends.diffusion.diffusers.models.wan import fused_qkv
 from primus.backends.diffusion.diffusers.models.wan.conditioning import (
     WanConditioningAdapter,
     wan_latent_stats,
@@ -45,6 +46,8 @@ NUM_TRAIN_TIMESTEPS = 1000
 @register_model(WanTransformer3DModel, name="wan")
 class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
     INTERFACE_VERSION = 1
+    #: the projection-fusion build hook (``distributed/projection_fusion.py``) fuses this model on this key
+    projection_fusion_key = fused_qkv.KEY
     capabilities = Capabilities(
         cp=True,
         fp8=True,
@@ -82,7 +85,19 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         other.timestep_scale, other.objective_profile = self.timestep_scale, self.objective_profile
 
     def save_pretrained(self, save_directory, *args, **kwargs):
-        """Stock ``save_pretrained`` plus the ``primus_wan.json`` sidecar (timestep scale, objective profile)."""
+        """Stock ``save_pretrained`` plus the ``primus_wan.json`` sidecar (timestep scale, objective profile). A model
+        with fused qkv/kv projections (``primus_diffusion_wan.fused_qkv``) is saved through an unfused meta copy, so the
+        files carry the stock diffusers names."""
+        if getattr(self, "_primus_fused_qkv", False):
+            import torch
+
+            with torch.device("meta"):
+                plain = type(self).from_config(self.config)
+            self.copy_runtime_settings(plain)
+            plain.load_state_dict(self.stock_state_dict(self.state_dict()), assign=True)
+            return plain.save_pretrained(
+                save_directory, *args, **kwargs
+            )  # unfused: no recursion; writes the sidecar
         out = super().save_pretrained(save_directory, *args, **kwargs)
         if kwargs.get("is_main_process", True):
             with open(os.path.join(save_directory, SIDECAR), "w") as f:
@@ -107,11 +122,68 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         return [block.ffn.net[0].proj for block in self.blocks]
 
     def ac_qkv_linears(self):
-        """Each block's self-attention ``to_q``, ``to_k``, ``to_v`` (three per block, in block order), whose outputs
-        selective AC can keep (``primus_diffusion_parallel.keep_qkv_outputs``)."""
+        """Each block's self-attention ``to_q``, ``to_k``, ``to_v`` (three per block, in block order; the one fused
+        ``to_qkv`` when ``primus_diffusion_wan.fused_qkv`` is on), whose outputs selective AC can keep
+        (``primus_diffusion_parallel.keep_qkv_outputs``)."""
+        if getattr(self, "_primus_fused_qkv", False):
+            return [block.attn1.to_qkv for block in self.blocks]
         return [
             lin for block in self.blocks for lin in (block.attn1.to_q, block.attn1.to_k, block.attn1.to_v)
         ]
+
+    def ac_qkv_linears_per_block(self) -> int:
+        """How many linears :meth:`ac_qkv_linears` lists per block: 3, or 1 when the projections are fused."""
+        return 1 if getattr(self, "_primus_fused_qkv", False) else 3
+
+    def fuse_qkv_for_training(self) -> int:
+        """Fuse each block's self-attention ``to_q/to_k/to_v`` into ``to_qkv`` and cross-attention ``to_k/to_v`` into
+        ``to_kv``, deleting the originals (``primus_diffusion_wan.fused_qkv``; ``models/wan/fused_qkv.py``). Run before
+        quantization, LoRA, AC, FSDP and the optimizer. Idempotent; refuses a partially fused model. Returns the
+        blocks fused."""
+        count, _ = fused_qkv.fuse_blocks(list(self.blocks))
+        self._primus_fused_qkv = True
+        fused_qkv.log(f"fused qkv: {count} self-attention to_qkv, {count} cross-attention to_kv")
+        return count
+
+    def export_splits(self):
+        """``{fused name: [(stock name, row offset, rows), ...]}`` while the projections are fused, else ``None``."""
+        if not getattr(self, "_primus_fused_qkv", False):
+            return None
+        return fused_qkv.split_table(self)
+
+    def stock_state_dict(self, state: Mapping[str, Any]) -> dict:
+        """``state`` (a state dict of this model, full tensors) with the fused entries split back to the stock diffusers
+        names (cloned row blocks); every other entry is passed through. Returns ``state`` unchanged when not fused.
+        """
+        from primus.backends.diffusion.diffusers.export.names import clean_name
+
+        splits = self.export_splits()
+        if not splits:
+            return dict(state)
+        out = {}
+        for key, value in state.items():
+            pieces = splits.get(clean_name(key))
+            if pieces is None:
+                out[key] = value
+            else:
+                out.update(fused_qkv.split_rows(value.detach(), pieces))
+        return out
+
+    def runtime_state(self) -> Mapping[str, Any]:
+        state = dict(super().runtime_state())
+        if getattr(self, "_primus_fused_qkv", False):
+            state["wan_fused_qkv"] = True  # recorded only when fused: unfused checkpoints stay byte-identical
+        return state
+
+    def check_resume_state(self, saved) -> None:
+        super().check_resume_state(saved)
+        was = bool(dict(saved or {}).get("wan_fused_qkv", False))  # a missing record means unfused
+        now = bool(getattr(self, "_primus_fused_qkv", False))
+        if was != now:
+            raise ValueError(
+                f"the checkpoint was written with primus_diffusion_wan.fused_qkv={str(was).lower()}, this run has "
+                f"{str(now).lower()}: set it to match (resume needs the same parameter names)"
+            )
 
     def use_ffn_down_fused(self, limit=None) -> int:
         """Run each block's FFN down-projection + gated residual as one Primus-Turbo op whose output selective AC keeps
@@ -142,6 +214,10 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         rules = [  # first match wins; unlisted layers see the image tokens
             ("blocks.*.attn2.to_k", txt),
             ("blocks.*.attn2.to_v", txt),
+            (
+                "blocks.*.attn2.to_kv",
+                txt,
+            ),  # fused k/v (primus_diffusion_wan.fused_qkv): text tokens, not image
             ("blocks.*.attn2.add_k_proj", ctx_img),
             ("blocks.*.attn2.add_v_proj", ctx_img),
             ("condition_embedder.text_embedder", txt),
