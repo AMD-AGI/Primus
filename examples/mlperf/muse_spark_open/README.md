@@ -211,6 +211,13 @@ checkpoint converted once with the vision tower:
   step 270: **87.83 %** on all 5,000 questions.
 - **Save and reload**: the step-270 save, loaded into an evaluation-only run, answers the 1,000
   questions exactly as the training run did at step 270.
+- **Save and resume** with optimizer states (20 steps, saved at step 10 to Lustre in 2.6 min;
+  resumed with `--load <save> --finetune false`): the resumed step 11 has the uninterrupted run's
+  loss exactly (0.2429), the LR schedule and sample count continue, and steps 12-20 stay within
+  the run-to-run spread of two uninterrupted runs (training is not bitwise deterministic here:
+  two fresh runs agree on steps 1-2 and differ by up to 44 % by step 6). The recipe sets
+  `finetune: true` (a fine-tune starts at iteration 0 from the converted weights), so a resume
+  must pass `--finetune false`, else it restarts at iteration 0 without optimizer states.
 - **HF export of the trained model** (`muse_spark_hf_export --verify`, all 2,000 tensors; the
   round trip back to Megatron exact in all 33,162 tensors, the fp32 residual gates kept fp32):
   HF `transformers` on the export scores 87.60 % on the first 500 questions (Primus 87.24 %),
