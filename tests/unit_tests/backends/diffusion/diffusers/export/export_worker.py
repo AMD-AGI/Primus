@@ -76,6 +76,11 @@ def _run(rank, world, dims_kw, device, variant, result_dir):
         torch.manual_seed(0)
         model = tm.TinyWan(**tm.WAN_CONFIG)
         init_state = {k: v.clone() for k, v in model.state_dict().items()}
+        if variant == "fused":  # fused qkv/kv: every export path must still produce the stock names
+            model.fuse_qkv_for_training()
+        n_tensors = len(
+            model.state_dict()
+        )  # gathers: one per live tensor (a fused tensor is gathered once, then split)
         lora = variant.startswith("lora") or variant == "dpo"
         engine = DiffusersEngine(
             model, EngineConfig(lr=1e-2, device=device, lora=LoraConfig(rank=4) if lora else LoraConfig())
@@ -124,7 +129,7 @@ def _run(rank, world, dims_kw, device, variant, result_dir):
             if not lora:
                 gen, _ = engine.get_per_tensor_param()
                 got = {n: tensor.detach().cpu().clone() for n, tensor in gen}
-                assert len(gathers) == len(got)
+                assert len(gathers) == n_tensors
                 stock = WanTransformer3DModel(**tm.WAN_CONFIG).eval()
                 stock.load_state_dict(got)
                 with torch.no_grad():
@@ -173,9 +178,28 @@ def _run(rank, world, dims_kw, device, variant, result_dir):
                     torch.testing.assert_close(have, want, rtol=1e-4, atol=1e-5)
         finally:
             DTensor.full_tensor = orig
+            if variant == "fused":
+                _check_fused_save(engine, rank, result_dir, want, x0, t, cond)
         dist.barrier()
     finally:
         set_parallel_mesh(None)
+
+
+def _check_fused_save(engine, rank, result_dir, want, x0, t, cond):
+    """``engine.save_pretrained`` of a sharded fused model (a collective) loads in stock diffusers, same outputs."""
+    from diffusers import WanTransformer3DModel
+
+    path = os.path.join(result_dir, "final")
+    engine.save_pretrained(path)
+    if rank == 0:
+        stock = WanTransformer3DModel.from_pretrained(path).eval()
+        assert not any("to_qkv" in k or "to_kv" in k for k in stock.state_dict())
+        with torch.no_grad():
+            have = stock(
+                hidden_states=x0.cpu(), timestep=t.cpu() * 1000,
+                encoder_hidden_states=cond["encoder_hidden_states"].cpu(), return_dict=False,
+            )[0]  # fmt: skip
+        torch.testing.assert_close(have, want, rtol=1e-4, atol=1e-5)
 
 
 def _check_rank0(engine, rank, init_state):

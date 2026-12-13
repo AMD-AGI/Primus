@@ -294,7 +294,9 @@ class SelectiveContext:
         routed_ffn_up: bool = False,
         routed_qkv: bool = False,
         linear_kinds: Optional[dict] = None,
+        qkv_per_block: int = QKV_LINEARS_PER_BLOCK,
     ):
+        self.qkv_per_block = qkv_per_block  # kept qkv outputs per checkpointed block: 3, or 1 with fused qkv
         self.keep_attention = keep_attention
         self.keep_ffn_up = keep_ffn_up
         self.keep_ffn_down = keep_ffn_down
@@ -332,12 +334,12 @@ class SelectiveContext:
             + f" over {self.blocks} block(s) (0 for an enabled kind means the "
             "policy does not match the running ops: nothing is saved for it)"
         )
-        # routed FFN-up and the fused FFN-down keep exactly one output per checkpointed block, qkv three: any other
-        # count is a miss
+        # routed FFN-up and the fused FFN-down keep exactly one output per checkpointed block, qkv three (one when
+        # fused): any other count is a miss
         for kind, enabled, per_block in (
             ("ffn_up", self.routed_ffn_up, 1),
             ("ffn_down", self.keep_ffn_down, 1),
-            ("qkv", self.routed_qkv, QKV_LINEARS_PER_BLOCK),
+            ("qkv", self.routed_qkv, self.qkv_per_block),
         ):
             if enabled and self.blocks is not None and self.kept[kind] != per_block * self.blocks:
                 _warn(
@@ -406,9 +408,10 @@ def make_context_fn(
     routed_ffn_up: bool = False,
     routed_qkv: bool = False,
     linear_kinds: Optional[dict] = None,
+    qkv_per_block: int = QKV_LINEARS_PER_BLOCK,
 ) -> SelectiveContext:
     return SelectiveContext(
-        keep_attention, keep_ffn_up, keep_ffn_down, routed_ffn_up, routed_qkv, linear_kinds
+        keep_attention, keep_ffn_up, keep_ffn_down, routed_ffn_up, routed_qkv, linear_kinds, qkv_per_block
     )
 
 
@@ -466,6 +469,7 @@ def prepare(
     """
     routed_up = False
     routed_qkv = False
+    qkv_per_block = QKV_LINEARS_PER_BLOCK
     kinds: dict = {}
     if checkpointed == 0:
         _log("selective AC: every block is skipped (no checkpointed block): nothing to route or fuse")
@@ -499,11 +503,12 @@ def prepare(
         if getter is None:
             raise ValueError(f"{KEEP_QKV_KEY}: {type(model).__name__} has no ac_qkv_linears()")
         linears = list(getter())
+        per_block = int(getattr(model, "ac_qkv_linears_per_block", lambda: QKV_LINEARS_PER_BLOCK)())
         if checkpointed is not None:
-            linears = linears[: QKV_LINEARS_PER_BLOCK * checkpointed]
-        # QKV_LINEARS_PER_BLOCK linears per unit, in order: the unit list is repeated to match
+            linears = linears[: per_block * checkpointed]
+        # per_block linears per unit (3, or 1 for fused qkv), in order: the unit list is repeated to match
         _check_prefix_of_units(
-            None if units is None else [u for u in units for _ in range(QKV_LINEARS_PER_BLOCK)],
+            None if units is None else [u for u in units for _ in range(per_block)],
             linears,
             "self-attention q/k/v projections (ac_qkv_linears())",
             owned=True,
@@ -525,6 +530,7 @@ def prepare(
             )
         done = route_linears(linears)
         routed_qkv = True
+        qkv_per_block = per_block
         _log(
             f"selective AC: keeping the outputs of {done} of {len(linears)} self-attention q/k/v projections, "
             "routed through primus_automodel::kept_linear"
@@ -542,4 +548,6 @@ def prepare(
         _log(
             f"selective AC: {blocks} block(s) run the fused FFN down-projection + gated residual (output kept)"
         )
-    return make_context_fn(keep_attention, keep_ffn_up, keep_ffn_down, routed_up, routed_qkv, kinds)
+    return make_context_fn(
+        keep_attention, keep_ffn_up, keep_ffn_down, routed_up, routed_qkv, kinds, qkv_per_block=qkv_per_block
+    )
