@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import os
 
+_EVAL_DATA_SEED = 1234
+
 
 def _transform(dataset_config: dict) -> str:
     # WM_AUG=0 turns augmentation off so a loss comparison sees the same pixels as the
@@ -68,27 +70,22 @@ def _expression_namespace() -> dict:
     }
 
 
-def build_worldmirror_dataset(dataset_config: dict):
-    from torch.utils.data import DataLoader
-
+def _batch_sampler(dataset, dataset_config: dict, shuffle: bool):
+    """The WorldMirror dynamic batch sampler, shared by the training and the held-out loader."""
     from primus.backends.vision.worldmirror.training.data.sampler.dynamic_sampler import (
         DynamicBatchSampler,
         DynamicDistributedSampler,
     )
 
-    expression = _train_expression(dataset_config)
-    dataset = eval(  # noqa: S307 - same dataset expression WorldMirror resolves from its config
-        expression, _expression_namespace()
-    )
     # Pass the replica count explicitly so a single process does not need torch.distributed.
     sampler = DynamicDistributedSampler(
         dataset,
         num_replicas=int(os.environ.get("WORLD_SIZE", "1")),
         rank=int(os.environ.get("RANK", "0")),
-        shuffle=True,
+        shuffle=shuffle,
     )
     max_images = int(dataset_config.get("max_images_per_gpu", 24))
-    batch_sampler = DynamicBatchSampler(
+    return DynamicBatchSampler(
         sampler,
         int(dataset_config.get("min_num_of_views", 2)),
         max_images,
@@ -96,6 +93,16 @@ def build_worldmirror_dataset(dataset_config: dict):
         aspect_ratio_range=list(dataset_config.get("aspect_ratios") or [0.5, 2.0]),
         num_pixels_range=list(dataset_config.get("num_pixels_range") or [100000, 250000]),
     )
+
+
+def build_worldmirror_dataset(dataset_config: dict):
+    from torch.utils.data import DataLoader
+
+    expression = _train_expression(dataset_config)
+    dataset = eval(  # noqa: S307 - same dataset expression WorldMirror resolves from its config
+        expression, _expression_namespace()
+    )
+    batch_sampler = _batch_sampler(dataset, dataset_config, shuffle=True)
     workers = int(dataset_config.get("num_workers", 4))
     loader = DataLoader(
         dataset,
@@ -120,12 +127,12 @@ def _eval_expression(dataset_config: dict) -> str | None:
     if not root:
         return None
     views = int(dataset_config.get("max_images_per_gpu", 24))
-    seed = dataset_config.get("seed", os.environ.get("DATA_SEED") or None)
-    seed_arg = f", seed={int(seed)}" if seed not in (None, "") else ""
+    # Its own seed, not data.seed, so runs with different training seeds score on the same frames.
+    seed = int(dataset_config.get("val_seed", _EVAL_DATA_SEED))
     # No augmentation and no random crop, so a validation sample is the same on every pass.
     return (
         f"HyperSim_Multi(split='test', num_views={views}, "
-        f"transform=ImageAugmentation(apply_aug=False), ROOT={root!r}{seed_arg})"
+        f"transform=ImageAugmentation(apply_aug=False), ROOT={root!r}, seed={seed})"
     )
 
 
@@ -146,27 +153,8 @@ def build_worldmirror_eval_dataset(dataset_config: dict, num_batches: int):
     if expression is None or num_batches <= 0:
         return None
 
-    from primus.backends.vision.worldmirror.training.data.sampler.dynamic_sampler import (
-        DynamicBatchSampler,
-        DynamicDistributedSampler,
-    )
-
     dataset = eval(expression, _expression_namespace())  # noqa: S307 - same mechanism as training
-    sampler = DynamicDistributedSampler(
-        dataset,
-        num_replicas=int(os.environ.get("WORLD_SIZE", "1")),
-        rank=int(os.environ.get("RANK", "0")),
-        shuffle=False,
-    )
-    max_images = int(dataset_config.get("max_images_per_gpu", 24))
-    batch_sampler = DynamicBatchSampler(
-        sampler,
-        int(dataset_config.get("min_num_of_views", 2)),
-        max_images,
-        max_img_per_gpu=max_images,
-        aspect_ratio_range=list(dataset_config.get("aspect_ratios") or [0.5, 2.0]),
-        num_pixels_range=list(dataset_config.get("num_pixels_range") or [100000, 250000]),
-    )
+    batch_sampler = _batch_sampler(dataset, dataset_config, shuffle=False)
     workers = int(dataset_config.get("val_num_workers", min(int(dataset_config.get("num_workers", 4)), 4)))
     loader = DataLoader(dataset, batch_sampler=batch_sampler, num_workers=workers, pin_memory=False)
     batches = list(itertools.islice(loader, int(num_batches)))

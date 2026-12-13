@@ -35,13 +35,14 @@ VISION_BUILD_GSPLAT=1 \
 bash examples/vision/benchmark/run_worldmirror_benchmark.sh
 ```
 
-Change `SEED` for each run. The seed sets the data order, the choice of photos, the augmentation and the random
-start of the new modules. `STAGE1_STEPS`, `STAGE2_STEPS` and `EVAL_STEPS` change the schedule, and so the scores.
-The defaults in this file are 1500, 400 and 10.
+Change `SEED` for each run. The seed sets the choice of photos inside each training clip, the augmentation and the
+random start of the new modules. It does not change the held-out batches. `STAGE1_STEPS`, `STAGE2_STEPS` and
+`EVAL_STEPS` change the schedule, and so the scores. The defaults in this file are 1500, 400 and 10.
 
-The run script keeps `stage1/metrics.jsonl`, `stage2/metrics.jsonl`, `logs/` and `score.json`, and deletes every
-checkpoint and exported weight once the next step no longer needs it. Set `KEEP_CHECKPOINTS=1` to keep them.
-`score_worldmirror.py <run_dir>` recomputes `score.json` from the two metrics files.
+The run script keeps `stage1/metrics.jsonl`, `stage2/metrics.jsonl`, `logs/` and `score.json`. Once `score.json` is
+written it deletes every checkpoint and exported weight; if scoring fails they are kept. Set `KEEP_CHECKPOINTS=1` to
+keep them always. `score_worldmirror.py <run_dir> --stage1-steps N --stage2-steps M` recomputes `score.json` from the
+two metrics files (the step counts default to 1500 and 400).
 
 ## 1. The data
 
@@ -143,8 +144,9 @@ Both stages use the same sampler and the same data settings.
   bf16 autocast, DDP on 8 GPUs.
 
 **Held-out evaluation** runs every 10 steps with no gradients, on **16 fixed batches** (2 per GPU, evaluation seed
-1234) of the held-out volumes. The batches are the same at every evaluation and in every run, so scores compare
-fairly across steps and seeds. The training loss is logged at every step.
+1234) of the held-out volumes. The held-out loader has its own seed (`data.val_seed`, default 1234), so the batches
+are the same at every evaluation and in every run whatever the training seed, and scores compare fairly across steps
+and seeds. The training loss is logged at every step.
 
 ## 3. The two stages
 
@@ -210,7 +212,9 @@ score = mean of PSNR over the target photos of the held-out batches
 ```
 
 `primus/backends/vision/models/nvs_metrics.py` computes it (`psnr`, together with `ssim` with an 11x11 Gaussian
-window, and `lpips_per_image`). SSIM and LPIPS are reported next to it and are not the pass number.
+window averaged over the windows that hold only valid pixels, and `lpips_per_image`). A target photo with no valid
+pixel is left out of the mean. Each metric is averaged over the held-out batches that have target photos. SSIM and
+LPIPS are reported next to it and are not the pass number.
 
 *Why it is the right number.* Stage 2 exists to render views the model has not seen, and PSNR is measured only on
 those target photos, from the same renders the render loss uses, on rooms that were never trained on. It is also
@@ -229,7 +233,9 @@ Each run writes every train step and every held-out evaluation to `stage1/metric
 
 `score_worldmirror.py` also reports a plateau check: the mean of the last 20% of evaluations against the mean of the
 preceding 20%. "Flat" means within 5%. It also reports the mean train loss over the last 200 steps, the number of
-logged steps and evaluations, skipped steps, and whether every logged value is finite.
+logged steps and evaluations, skipped steps, whether every logged value is finite, and `complete` (the log reaches
+the expected step count). A fresh run in a used output directory moves the old log to `metrics.prev.jsonl`. A
+resumed run appends, and the scorer keeps the last row of any step logged twice.
 
 ## 6. Results
 
@@ -240,7 +246,9 @@ finite values, `complete`, and the plateau check) say whether the run is usable.
 
 - **Pass thresholds.** There is no numeric pass line yet. A possible rule is the mean plus or minus 3 standard
   deviations over several reference seeds, with a run passing when both scores meet their lines. The thresholds
-  need more reference runs first.
+  need more reference runs first, and those runs must be made with `run_worldmirror_benchmark.sh` as shipped. The
+  earlier reference runs (next item) used a helper that is not in this repo, so they cannot be reproduced from it
+  and must not be used to set a pass line.
 - **Schedule length.** The scores depend on the schedule. A different `STAGE1_STEPS` gives a different geometry score,
   so compare runs only with the same steps and `EVAL_STEPS`.
 - **How the reference runs were launched.** Those runs used seed-specific starting weights built with a helper

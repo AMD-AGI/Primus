@@ -45,7 +45,7 @@ modules:
         aspect_ratios: [0.5, 2.0]
         num_pixels_range: [100000, 250000]
         augment: true
-        seed: ${SEED:42}   # data order, photo choice and augmentation follow the benchmark seed
+        seed: ${SEED:42}   # photo choice inside each clip and augmentation follow the benchmark seed
 
       parallelism:
         mode: ${PARALLELISM_MODE:ddp}

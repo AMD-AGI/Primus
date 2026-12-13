@@ -49,15 +49,28 @@ class RemoteFile(io.RawIOBase):
         return self.pos
 
     def _fetch(self, start: int, end: int) -> bytes:
+        """Bytes ``start..end`` (inclusive). A server that ignores the range or sends a short body is an error."""
         request = urllib.request.Request(self.url, headers={"Range": f"bytes={start}-{end}"})
+        expected = end - start + 1
         for attempt in range(self.retries):
             try:
                 with urllib.request.urlopen(request, timeout=120) as response:
-                    return response.read()
+                    status = response.status
+                    data = response.read()
             except Exception:
                 if attempt + 1 == self.retries:
                     raise
                 time.sleep(2**attempt)
+                continue
+            if status != 206:
+                raise OSError(f"{self.url}: range request bytes={start}-{end} got HTTP {status}, not 206")
+            if len(data) == expected:
+                return data
+            if attempt + 1 == self.retries:
+                raise OSError(
+                    f"{self.url}: range bytes={start}-{end} returned {len(data)} of {expected} bytes"
+                )
+            time.sleep(2**attempt)
         raise RuntimeError("unreachable")
 
     def read(self, size: int = -1) -> bytes:

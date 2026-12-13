@@ -261,14 +261,31 @@ def test_trainer_logs_every_step_and_evals_every_n_steps(tmp_path: Path):
     assert all("eval_loss_all" in r for r in records if r["type"] == "eval")
 
 
+def _random_loss_model():
+    """Its loss draws from the Python and torch RNGs, the way WorldMirror's condition flags do."""
+    torch = pytest.importorskip("torch")
+    import random
+
+    class RandomLoss(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(1))
+
+        def forward(self, batch):
+            self.last_metrics = dict(batch.get("metrics", {}))
+            return (self.weight * (torch.rand(1) + random.random())).sum()
+
+    return RandomLoss()
+
+
 def test_eval_is_repeatable_and_does_not_touch_the_training_rng(tmp_path: Path):
     torch = pytest.importorskip("torch")
     import random
 
-    eval_batches = [{"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(7))}]
-    trainer = _synthetic_trainer(tmp_path, eval_batches, eval_steps=1)
+    trainer = _synthetic_trainer(tmp_path, [{}], eval_steps=1)
     device = torch.device("cpu")
-    trainer.model = trainer.model.to(device)
+    # Without the eval seed the two evals would differ, and without the restore the draws below would.
+    trainer.model = _random_loss_model()
     trainer._metrics_path = tmp_path / "metrics.jsonl"
     random.seed(5)
     torch.manual_seed(5)
@@ -282,6 +299,73 @@ def test_eval_is_repeatable_and_does_not_touch_the_training_rng(tmp_path: Path):
     lines = (tmp_path / "metrics.jsonl").read_text().splitlines()
     first, second = [json.loads(line)["eval_loss_all"] for line in lines]
     assert first == second
+
+
+def test_eval_averages_each_metric_over_the_batches_that_report_it(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+
+    # Novel-view metrics exist only on batches with target views.
+    batches = [{"metrics": {"nvs_psnr": 20.0}}, {"metrics": {"nvs_psnr": 30.0}}, {}]
+    trainer = _synthetic_trainer(tmp_path, batches, eval_steps=1)
+    trainer.model = _random_loss_model()
+    trainer._metrics_path = tmp_path / "metrics.jsonl"
+    trainer._evaluate(trainer.model, torch.device("cpu"), False, 10)
+    record = json.loads((tmp_path / "metrics.jsonl").read_text())
+    assert record["eval_nvs_psnr"] == pytest.approx(25.0)
+
+
+def test_skipped_step_still_runs_the_scheduled_eval_and_save(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+
+    eval_batches = [{"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(3))}]
+    trainer = _synthetic_trainer(
+        tmp_path, eval_batches, eval_steps=2, save_steps=2, save_total_limit=0, max_steps=4
+    )
+    original = trainer.model.forward
+    calls = {"train": 0}
+
+    def forward(batch):
+        loss = original(batch)
+        if torch.is_grad_enabled():  # eval runs without gradients
+            calls["train"] += 1
+            if calls["train"] == 2:
+                return loss * float("nan")
+        return loss
+
+    trainer.model.forward = forward
+    trainer.train()
+    assert trainer.skipped_steps == 1
+    records = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in records if r["type"] == "train"] == [1, 3, 4]
+    assert [r["step"] for r in records if r["type"] == "eval"] == [0, 2, 4]
+    assert (tmp_path / "step_2.pt").is_file()
+
+
+def test_fresh_run_starts_a_new_metrics_log(tmp_path: Path):
+    pytest.importorskip("torch")
+    (tmp_path / "metrics.jsonl").write_text('{"type": "train", "step": 99}\n')
+    trainer = _synthetic_trainer(tmp_path, None, max_steps=2)
+    trainer.train()
+    steps = [json.loads(line)["step"] for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert steps == [1, 2]
+    assert '"step": 99' in (tmp_path / "metrics.prev.jsonl").read_text()
+
+
+def test_eval_batches_are_cut_to_the_smallest_rank(monkeypatch):
+    pytest.importorskip("torch")
+    from primus.backends.vision.trainers import fsdp2
+
+    def gather(counts, local, other):
+        counts[:] = [local, other]
+
+    monkeypatch.setattr(fsdp2.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(fsdp2.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(fsdp2.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(fsdp2.dist, "all_gather_object", lambda counts, local: gather(counts, local, 2))
+    assert fsdp2.VisionFSDP2Trainer._common_eval_batches(["a", "b", "c"]) == ["a", "b"]
+    # Another rank has no eval data, so evaluation is off everywhere.
+    monkeypatch.setattr(fsdp2.dist, "all_gather_object", lambda counts, local: gather(counts, local, 0))
+    assert fsdp2.VisionFSDP2Trainer._common_eval_batches(["a", "b", "c"]) is None
 
 
 def test_eval_without_data_is_switched_off(tmp_path: Path):

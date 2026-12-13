@@ -20,8 +20,9 @@
 #      one checkpoint at the last step.
 #   2. Stage 2 starts from that Stage 1 checkpoint of the same seed: STAGE2_STEPS (400), only the Gaussian head trains.
 #   3. Score: examples/vision/benchmark/score_worldmirror.py writes $OUT/score.json.
-#   4. Delete every checkpoint and exported weight (set KEEP_CHECKPOINTS=1 to keep them).
-# Kept in $OUT: stage1/metrics.jsonl, stage2/metrics.jsonl, logs/, score.json. A failed run keeps all its files.
+#   4. After a successful score, delete every checkpoint and exported weight (set KEEP_CHECKPOINTS=1 to keep them).
+# Kept in $OUT: stage1/metrics.jsonl, stage2/metrics.jsonl, logs/, score.json. A failed run, or a run whose
+# scoring fails, keeps all its files.
 #
 # Other settings: MASTER_PORT (29531 for Stage 1, +1 for Stage 2), ATTENTION_BACKEND, VISION_BUILD_GSPLAT=1 on the
 # first run so the install hook builds gsplat for Stage 2.
@@ -77,16 +78,17 @@ STAGE1_WEIGHTS=$OUT/stage1/model.safetensors
 
 run_stage 2 "$STAGE2_STEPS" "$((BASE_PORT + 1))" PRETRAINED_CKPT "$STAGE1_WEIGHTS" || exit 1
 
+say "done."
+if python3 examples/vision/benchmark/score_worldmirror.py "$OUT" --seed "$SEED" \
+    --stage1-steps "$STAGE1_STEPS" --stage2-steps "$STAGE2_STEPS" >"$LOGS/score.log" 2>&1; then
+    say "scored: $OUT/score.json"
+else
+    say "scoring failed, see $LOGS/score.log. Checkpoints are kept."
+    exit 1
+fi
+
 if [ "$KEEP_CHECKPOINTS" != 1 ]; then
     say "deleting checkpoints and exported weights"
     delete_checkpoints "$OUT/stage1"
     delete_checkpoints "$OUT/stage2"
-fi
-
-say "done."
-if python3 examples/vision/benchmark/score_worldmirror.py "$OUT" --seed "$SEED" >"$LOGS/score.log" 2>&1; then
-    say "scored: $OUT/score.json"
-else
-    say "scoring failed, see $LOGS/score.log"
-    exit 1
 fi

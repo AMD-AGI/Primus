@@ -221,8 +221,9 @@ run_worldmirror_benchmark.sh
                 loads  stage1/model.safetensors, freezes the geometry modules,
                 trains 400 steps (Gaussian head only), same logging and evaluation,
                 writes stage2/metrics.jsonl
- 3. Cleanup   deletes every checkpoint and exported weight (KEEP_CHECKPOINTS=1 keeps them)
- 4. Score     score_worldmirror.py  ->  score.json
+ 3. Score     score_worldmirror.py  ->  score.json
+ 4. Cleanup   after a successful score, deletes every checkpoint and exported weight
+              (KEEP_CHECKPOINTS=1 keeps them; a failed score keeps them too)
 ```
 
 **Step 5. Read the result.** In `OUT`:

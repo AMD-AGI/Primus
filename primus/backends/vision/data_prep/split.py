@@ -11,7 +11,8 @@
 
 Makes ``<out>/train`` and ``<out>/val``. Each holds one symlink per top-level scene directory of
 ``--src``, so a scene (with all its cameras or trajectories) is entirely in one split and nothing is
-copied. Re-running removes the symlinks of an earlier run first (only symlinks, never real files).
+copied. Re-running removes the symlinks of an earlier run first, and the loader's ``cached_metadata_*.h5``
+scene index in ``train`` and ``val`` so it is rebuilt for the new split. No other file is touched.
 
 ``--group-by-volume`` keeps every scene of one Hypersim volume (``ai_004_006`` belongs to volume
 ``ai_004``) in the same split, because scenes of one volume share their 3D assets and a scene-level
@@ -56,12 +57,18 @@ def split_scenes(
 
 
 def _clear_links(directory: str) -> None:
-    """Remove the symlinks of an earlier run. Anything that is not a symlink is left alone."""
+    """Remove the symlinks and the loader's scene index of an earlier run. Other files are left alone.
+
+    The Hypersim loader caches its scene list as ``cached_metadata_*.h5`` in the split directory, so an index
+    left from an earlier split would still list that split's scenes.
+    """
     if not os.path.isdir(directory):
         return
     for name in os.listdir(directory):
         path = os.path.join(directory, name)
         if os.path.islink(path):
+            os.remove(path)
+        elif os.path.isfile(path) and name.startswith("cached_metadata_") and name.endswith(".h5"):
             os.remove(path)
 
 

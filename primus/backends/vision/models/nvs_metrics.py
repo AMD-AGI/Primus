@@ -8,8 +8,9 @@
 
 Images are float tensors in [0, 1], layout ``[N, 3, H, W]``. ``valid`` is ``[N, 1, H, W]`` (1 where the ground
 truth is defined). PSNR is computed over valid pixels only. SSIM uses an 11x11 Gaussian window (sigma 1.5,
-the standard setting) and is computed on images with invalid pixels set to zero, since the window cannot skip
-pixels. LPIPS is the VGG perceptual distance that the render loss already uses, computed on the full images.
+the standard setting) and is averaged over the windows that hold only valid pixels. LPIPS is the VGG perceptual
+distance that the render loss already uses, computed on the full images. A view with no valid pixel (or no fully
+valid SSIM window) scores NaN and is left out of the batch mean.
 """
 
 from __future__ import annotations
@@ -27,12 +28,13 @@ def _valid_or_full(valid, like: torch.Tensor) -> torch.Tensor:
 
 
 def psnr(pred: torch.Tensor, gt: torch.Tensor, valid=None) -> torch.Tensor:
-    """Per-image PSNR in dB over valid pixels. Returns ``[N]``."""
+    """Per-image PSNR in dB over valid pixels, NaN for an image with no valid pixel. Returns ``[N]``."""
     mask = _valid_or_full(valid, gt)
     sq = ((pred - gt) ** 2) * mask
-    denom = (mask.sum(dim=(1, 2, 3)) * pred.shape[1]).clamp_min(1.0)
-    mse = sq.sum(dim=(1, 2, 3)) / denom
-    return -10.0 * torch.log10(mse.clamp_min(1e-10))
+    count = mask.sum(dim=(1, 2, 3)) * pred.shape[1]
+    mse = sq.sum(dim=(1, 2, 3)) / count.clamp_min(1.0)
+    value = -10.0 * torch.log10(mse.clamp_min(1e-10))
+    return torch.where(count > 0, value, torch.full_like(value, float("nan")))
 
 
 def _gaussian_window(size: int, sigma: float, channels: int, like: torch.Tensor) -> torch.Tensor:
@@ -44,10 +46,9 @@ def _gaussian_window(size: int, sigma: float, channels: int, like: torch.Tensor)
 
 
 def ssim(pred: torch.Tensor, gt: torch.Tensor, valid=None) -> torch.Tensor:
-    """Per-image mean SSIM with an 11x11 Gaussian window. Returns ``[N]``."""
+    """Per-image mean SSIM with an 11x11 Gaussian window, over fully valid windows. Returns ``[N]``."""
     mask = _valid_or_full(valid, gt)
-    x = pred * mask
-    y = gt * mask
+    x, y = pred, gt
     size = min(11, pred.shape[-1], pred.shape[-2])
     if size % 2 == 0:
         size -= 1
@@ -60,7 +61,12 @@ def ssim(pred: torch.Tensor, gt: torch.Tensor, valid=None) -> torch.Tensor:
     c1, c2 = 0.01**2, 0.03**2
     num = (2 * mu_x * mu_y + c1) * (2 * sigma_xy + c2)
     den = (mu_x * mu_x + mu_y * mu_y + c1) * (sigma_xx + sigma_yy + c2)
-    return (num / den).flatten(1).mean(dim=1)
+    ssim_map = (num / den).mean(dim=1, keepdim=True)
+    box = torch.ones(1, 1, size, size, dtype=mask.dtype, device=mask.device)
+    full = (F.conv2d((mask > 0.5).to(mask.dtype), box) >= size * size - 0.5).to(ssim_map.dtype)
+    count = full.sum(dim=(1, 2, 3))
+    value = (ssim_map * full).sum(dim=(1, 2, 3)) / count.clamp_min(1.0)
+    return torch.where(count > 0, value, torch.full_like(value, float("nan")))
 
 
 def lpips_per_image(lpips_module, pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
@@ -76,8 +82,8 @@ def novel_view_metrics(pred: torch.Tensor, gt: torch.Tensor, valid, lpips_module
     pred = pred.float().clamp(0.0, 1.0)
     gt = gt.float().clamp(0.0, 1.0)
     out = {
-        "nvs_psnr": float(psnr(pred, gt, valid).mean().item()),
-        "nvs_ssim": float(ssim(pred, gt, valid).mean().item()),
+        "nvs_psnr": float(torch.nanmean(psnr(pred, gt, valid)).item()),
+        "nvs_ssim": float(torch.nanmean(ssim(pred, gt, valid)).item()),
     }
     if lpips_module is not None:
         out["nvs_lpips"] = float(lpips_per_image(lpips_module, pred, gt).mean().item())

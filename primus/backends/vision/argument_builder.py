@@ -232,6 +232,7 @@ class VisionArgBuilder:
             "val_hypersim_dir",
             "val_datasets",
             "val_num_workers",
+            "val_seed",
             "max_images_per_gpu",
             "min_num_of_views",
             "num_workers",

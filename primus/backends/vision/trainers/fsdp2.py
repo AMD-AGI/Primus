@@ -170,10 +170,15 @@ class VisionFSDP2Trainer:
         use_autocast = bool(args.get("bf16", False)) and device.type == "cuda"
         profiler = self._start_profiler(output_dir)
         eval_every = int(args.get("eval_steps", 0) or 0)
+        if eval_every > 0:
+            self.eval_dataset = self._common_eval_batches(self.eval_dataset)
         if eval_every > 0 and not self.eval_dataset:
             _log("[Primus:Vision] eval_steps is set but there is no eval data. Evaluation is off.")
             eval_every = 0
         self._metrics_path = output_dir / "metrics.jsonl"
+        if not resume and _rank() == 0 and self._metrics_path.exists():
+            # A fresh run starts a new log. The previous run's log is kept beside it.
+            self._metrics_path.replace(output_dir / "metrics.prev.jsonl")
 
         _log(
             "[Primus:Vision] "
@@ -208,6 +213,10 @@ class VisionFSDP2Trainer:
                     self.skipped_steps += 1
                     self.steps += 1
                     step_images = 0
+                    if eval_every > 0 and (self.steps % eval_every == 0 or self.steps >= max_steps):
+                        self._evaluate(model, device, use_autocast, max_steps)
+                    if save_every > 0 and self.steps % save_every == 0:
+                        self._save_checkpoint(output_dir / f"step_{self.steps}.pt")
                     if _rank() == 0:
                         _sync_device()
                         step_started = time.perf_counter()
@@ -233,6 +242,9 @@ class VisionFSDP2Trainer:
                     step_started = finished
                 if self.steps % log_every == 0:
                     self._log_step(loss_value, batch, max_steps, step_time, step_images)
+                    # The log averages over ranks; keep that collective out of the next step_time_s.
+                    if _rank() == 0:
+                        step_started = time.perf_counter()
                 step_images = 0
                 if eval_every > 0 and (self.steps % eval_every == 0 or self.steps >= max_steps):
                     self._evaluate(model, device, use_autocast, max_steps)
@@ -437,6 +449,25 @@ class VisionFSDP2Trainer:
             }
         )
 
+    @staticmethod
+    def _common_eval_batches(batches):
+        """Cut every rank's eval batches to the smallest count. Every rank must call this.
+
+        Under FSDP2 each eval forward is a collective, so a rank with fewer batches would hang the rest.
+        A rank without eval data turns evaluation off on every rank.
+        """
+        if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+            return batches
+        counts: list[Any] = [None] * dist.get_world_size()
+        dist.all_gather_object(counts, len(batches) if batches else 0)
+        common = min(counts)
+        if common == 0:
+            return None
+        if len(batches) != common:
+            print(f"[Primus:Vision] rank {_rank()}: eval uses {common} of {len(batches)} batches", flush=True)
+            batches = list(batches)[:common]
+        return batches
+
     def _write_metrics(self, record: dict[str, Any]) -> None:
         """Append one JSON line to ``<output_dir>/metrics.jsonl`` (rank 0 only)."""
         path = getattr(self, "_metrics_path", None)
@@ -473,7 +504,7 @@ class VisionFSDP2Trainer:
         random.seed(seed)
         torch.manual_seed(seed)
         sums: dict[str, float] = {}
-        used = 0
+        counts: dict[str, int] = {}
         nonfinite = 0
         # Novel-view PSNR/SSIM/LPIPS are computed only while evaluating (models without them ignore this).
         has_nvs = hasattr(module, "nvs_metrics_enabled")
@@ -494,7 +525,7 @@ class VisionFSDP2Trainer:
                     metrics["loss"] = value
                     for key, item in metrics.items():
                         sums[key] = sums.get(key, 0.0) + item
-                    used += 1
+                        counts[key] = counts.get(key, 0) + 1
         finally:
             if has_nvs:
                 module.nvs_metrics_enabled = False
@@ -502,7 +533,8 @@ class VisionFSDP2Trainer:
             torch.set_rng_state(torch_state)
             if cuda_state is not None:
                 torch.cuda.set_rng_state_all(cuda_state)
-        local = {key: total / used for key, total in sums.items()} if used else {}
+        # Novel-view keys appear only on batches with target views, so each key has its own count.
+        local = {key: total / counts[key] for key, total in sums.items()}
         local["nonfinite_batches"] = float(nonfinite)
         metrics = _mean_across_ranks(local)
         eval_time = time.perf_counter() - started

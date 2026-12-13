@@ -58,10 +58,93 @@ def test_volume_split_keeps_volumes_together_and_rerun_replaces_links(tmp_path):
     assert sorted(record["train"] + record["val"]) == sorted(scenes)
     # A re-run with another seed leaves exactly the new split on disk, and real files are untouched.
     (out / "train" / "keep.txt").write_text("x")
+    # The loader's scene index from the first split would still list the old scenes.
+    (out / "train" / "cached_metadata_hypersim_train.h5").write_text("stale")
+    (out / "val" / "cached_metadata_hypersim_test.h5").write_text("stale")
     record2 = make_split(str(src), str(out), 0.2, seed=4, by_volume=True)
     assert sorted(n for n in os.listdir(out / "val")) == record2["val"]
     assert sorted(n for n in os.listdir(out / "train") if n != "keep.txt") == record2["train"]
     assert (out / "train" / "keep.txt").exists()
+
+
+class _FakeResponse:
+    def __init__(self, status, body=b"", length=0):
+        self.status = status
+        self.headers = {"Content-Length": str(length)}
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_remote_zip_rejects_ignored_ranges_and_short_reads(monkeypatch):
+    from primus.backends.vision.data_prep import remote_zip
+
+    replies = []
+
+    def fake_urlopen(request, timeout=0):
+        if request.get_method() == "HEAD":
+            return _FakeResponse(200, length=1000)
+        return replies.pop(0)
+
+    monkeypatch.setattr(remote_zip.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(remote_zip.time, "sleep", lambda seconds: None)
+    remote = remote_zip.RemoteFile("http://example.invalid/a.zip", readahead=4, retries=2)
+    replies[:] = [_FakeResponse(206, b"abcd")]
+    assert remote.read(4) == b"abcd"
+    # A server that ignores Range sends the whole file with 200.
+    remote.seek(100)
+    replies[:] = [_FakeResponse(200, b"x" * 1000)]
+    with pytest.raises(OSError, match="not 206"):
+        remote.read(4)
+    # A short body is retried, then reported.
+    replies[:] = [_FakeResponse(206, b"ab"), _FakeResponse(206, b"ab")]
+    with pytest.raises(OSError, match="2 of 4"):
+        remote.read(4)
+    replies[:] = [_FakeResponse(206, b"ab"), _FakeResponse(206, b"wxyz")]
+    assert remote.read(4) == b"wxyz"
+
+
+def test_tum_cleanup_removes_only_what_the_run_created(tmp_path, monkeypatch):
+    pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from primus.backends.vision.data_prep import tum_rgbd
+
+    work = tmp_path / "scratch"
+    work.mkdir()
+    (work / "mine.txt").write_text("user file")
+    (work / "rgbd_dataset_freiburg3_b").mkdir()  # extracted before this run
+
+    def fake_convert(name, out_root, work_dir, **kwargs):
+        (tmp_path / "scratch" / f"{name}.tgz").write_text("archive")
+        (tmp_path / "scratch" / name).mkdir(exist_ok=True)
+        return 1
+
+    monkeypatch.setattr(tum_rgbd, "convert_sequence", fake_convert)
+    argv = ["tum_rgbd", "--out", str(tmp_path / "out"), "--work-dir", str(work)]
+    monkeypatch.setattr(
+        "sys.argv", argv + ["--sequences", "rgbd_dataset_freiburg3_a,rgbd_dataset_freiburg3_b"]
+    )
+    tum_rgbd.main()
+    assert sorted(os.listdir(work)) == ["mine.txt", "rgbd_dataset_freiburg3_b"]
+
+    # The default scratch folder under --out is removed once it is empty.
+    monkeypatch.setattr(
+        "sys.argv", ["tum_rgbd", "--out", str(tmp_path / "out2"), "--sequences", "x_freiburg3"]
+    )
+    monkeypatch.setattr(
+        tum_rgbd,
+        "convert_sequence",
+        lambda name, out_root, work_dir, **kwargs: os.makedirs(os.path.join(work_dir, name)) or 1,
+    )
+    tum_rgbd.main()
+    assert not (tmp_path / "out2" / "_raw").exists()
 
 
 def test_tartanair_pose_maps_the_forward_axis_to_opencv_z():

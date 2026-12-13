@@ -18,6 +18,7 @@ The ground-truth pose is the camera pose in the motion-capture frame, with the O
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import shutil
 import tarfile
@@ -136,11 +137,17 @@ def main() -> None:
     parser.add_argument("--stride", type=int, default=5, help="keep every Nth matched frame")
     parser.add_argument("--max-frames", type=int, default=240)
     parser.add_argument("--max-depth", type=float, default=8.0, help="depth above this is marked invalid")
-    parser.add_argument("--keep-raw", action="store_true", help="keep the downloaded archives")
+    parser.add_argument(
+        "--keep-raw", action="store_true", help="keep the archives and extracted folders this run created"
+    )
     args = parser.parse_args()
     work_dir = args.work_dir or os.path.join(args.out, "_raw")
+    work_dir_existed = os.path.isdir(work_dir)
+    created: list[str] = []
     total = 0
     for name in [s.strip() for s in args.sequences.split(",") if s.strip()]:
+        raw = [os.path.join(work_dir, f"{name}.tgz"), os.path.join(work_dir, name)]
+        created += [path for path in raw if not os.path.exists(path)]
         total += convert_sequence(
             name,
             args.out,
@@ -150,7 +157,15 @@ def main() -> None:
             max_depth=args.max_depth,
         )
     if not args.keep_raw:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        # Only what this run downloaded or extracted. Files already in --work-dir are never removed.
+        for path in created:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            elif os.path.isfile(path):
+                os.remove(path)
+        if not work_dir_existed:
+            with contextlib.suppress(OSError):
+                os.rmdir(work_dir)
     print(f"[tum] wrote {total} frames under {args.out}")
 
 
