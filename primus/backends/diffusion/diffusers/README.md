@@ -290,7 +290,7 @@ attention backend, before quantization, LoRA, CP, AC and FSDP). Each block's sel
 takes its packed path. `save_pretrained` and the weight export write the stock diffusers names (the fused rows are split
 back); a DCP resume checkpoint keeps the fused names, so a resume needs the same value (a mismatch is refused at
 resume). `keep_qkv_outputs` then keeps one output per block. Refused at setup or build: LoRA, DTensor or non-plain
-projections, I2V (`added_kv_proj_dim`), a partially fused model. Numerics: the weights round-trip bitwise; the GEMM
+projections, I2V (`added_kv_proj_dim`), a model already fused by diffusers' `fuse_projections()`, a partially fused model, and context parallelism (`sp_size > 1`; lifted only with a CP2 parity test). Numerics: the weights round-trip bitwise; the GEMM
 regrouping changes accumulation order only, and FP8 tensorwise scaling shares one weight scale over q/k/v. See
 `kept-turbo-ops.md` for the options table.
 

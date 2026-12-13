@@ -91,10 +91,16 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         if getattr(self, "_primus_fused_qkv", False):
             import torch
 
+            state = self.state_dict()  # a fresh dict: stock_state_dict may consume it
+            if any(fused_qkv._is_dtensor(t) for t in state.values()):
+                raise ValueError(
+                    "a sharded (DTensor) fused-qkv model cannot be saved directly: use DiffusersEngine.save_pretrained"
+                )
+            state = {k: v.detach().cpu() for k, v in state.items()}
             with torch.device("meta"):
                 plain = type(self).from_config(self.config)
             self.copy_runtime_settings(plain)
-            plain.load_state_dict(self.stock_state_dict(self.state_dict()), assign=True)
+            plain.load_state_dict(self.stock_state_dict(state), assign=True)
             return plain.save_pretrained(
                 save_directory, *args, **kwargs
             )  # unfused: no recursion; writes the sidecar
@@ -152,8 +158,10 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         return fused_qkv.split_table(self)
 
     def stock_state_dict(self, state: Mapping[str, Any]) -> dict:
-        """``state`` (a state dict of this model, full tensors) with the fused entries split back to the stock diffusers
-        names (cloned row blocks); every other entry is passed through. Returns ``state`` unchanged when not fused.
+        """``state`` (a mutable state dict of this model, full tensors) with the fused entries split back to the stock
+        diffusers names (cloned row blocks); every other entry is passed through uncopied under its clean name. This
+        **consumes and empties** ``state`` (each fused tensor is popped before it is split), so the host never holds a
+        fused tensor and its split copy together. Not fused: returns a copy of ``state`` and leaves it intact.
         """
         from primus.backends.diffusion.diffusers.export.names import clean_name
 
@@ -161,12 +169,15 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         if not splits:
             return dict(state)
         out = {}
-        for key, value in state.items():
-            pieces = splits.get(clean_name(key))
+        for key in list(state):
+            name = clean_name(key)
+            pieces = splits.get(name)
+            value = state.pop(key)
             if pieces is None:
-                out[key] = value
+                out[name] = value
             else:
                 out.update(fused_qkv.split_rows(value.detach(), pieces))
+                del value
         return out
 
     def runtime_state(self) -> Mapping[str, Any]:

@@ -331,6 +331,50 @@ def test_model_save_pretrained_writes_stock_names_and_sidecar(tmp_path):
     assert hasattr(model.blocks[0].attn1, "to_qkv")  # the live model is untouched
 
 
+def test_model_save_pretrained_refuses_a_dtensor_like_weight(tmp_path, monkeypatch):
+    model = wan(fused=True)
+    monkeypatch.setattr(fused_qkv, "_is_dtensor", lambda t: True)  # a stand-in for a Shard(0) DTensor weight
+    with pytest.raises(ValueError, match="DiffusersEngine.save_pretrained"):
+        model.save_pretrained(tmp_path)
+
+    class FakeDTensor:
+        def full_tensor(self):
+            return None
+
+    assert fused_qkv._is_dtensor(FakeDTensor())  # the duck-type the refusal relies on
+
+
+def test_stock_state_dict_consumes_its_input_and_leaves_no_fused_reference():
+    import weakref
+
+    model = wan(seed=11, fused=True)
+    want = wan(seed=11).state_dict()
+    state = model.state_dict()
+    refs = {}
+    for k, v in list(state.items()):
+        if "to_qkv" in k or "to_kv" in k:
+            state[k] = v = v.detach().clone()  # a tensor only `state` references
+            refs[k] = weakref.ref(v)
+        del v
+    assert refs
+    out = model.stock_state_dict(state)
+    assert state == {}  # consumed
+    assert all(r() is None for r in refs.values())  # the fused sources are gone
+    assert set(out) == set(want) and all(torch.equal(out[k], want[k]) for k in want)
+
+
+def test_stock_state_dict_cleans_wrapper_prefixes_of_passed_through_keys():
+    model = wan(seed=12, fused=True)
+    state = {
+        k.replace("blocks.1.", "blocks.1._checkpoint_wrapped_module."): v
+        for k, v in model.state_dict().items()
+    }
+    assert any("_checkpoint_wrapped_module." in k for k in state)
+    out = model.stock_state_dict(state)
+    assert not any("_checkpoint_wrapped_module" in k for k in out)
+    assert set(out) == set(wan(seed=12).state_dict())
+
+
 # ---- 9: resume guard -------------------------------------------------------------------------------------------
 
 
@@ -482,6 +526,28 @@ def test_lora_is_refused_by_option_check_and_hook(load):
         ProjectionFusionBuildHook().apply(wan(), None)
     load(**{WAN: {"fused_qkv": True}})  # without LoRA the setup check passes
     DiffusersTrainer._validate_run_options(_trainer_args())
+
+
+def test_engine_lora_rank_alone_is_refused_by_the_hook(load):
+    from types import SimpleNamespace
+
+    load(**{WAN: {"fused_qkv": True}})  # primus_diffusion_lora.rank unset
+    model = wan()
+    with pytest.raises(ValueError, match="not supported with LoRA"):
+        ProjectionFusionBuildHook().apply(model, SimpleNamespace(lora=SimpleNamespace(rank=4)))
+    assert not hasattr(model.blocks[0].attn1, "to_qkv")
+    ProjectionFusionBuildHook().apply(model, SimpleNamespace(lora=SimpleNamespace(rank=0)))  # rank 0 fuses
+    assert hasattr(model.blocks[0].attn1, "to_qkv")
+
+
+def test_diffusers_fuse_projections_model_is_refused_untouched():
+    model = wan()
+    model.blocks[1].attn1.fuse_projections()  # diffusers' own fusion keeps the originals
+    assert model.blocks[1].attn1.fused_projections
+    with pytest.raises(ValueError, match="already fused"):
+        model.fuse_qkv_for_training()
+    assert not hasattr(model.blocks[0].attn1, "to_qkv")  # block 0 untouched
+    assert hasattr(model.blocks[0].attn1, "to_q")
 
 
 def test_dtensor_weight_is_refused(monkeypatch):

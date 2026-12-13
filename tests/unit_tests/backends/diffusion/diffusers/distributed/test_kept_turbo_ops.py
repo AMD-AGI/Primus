@@ -811,6 +811,15 @@ def test_trainer_setup_refuses_ffn_down_fused_with_context_parallelism(load):
         DiffusersTrainer._validate_run_options(_trainer_args(sp_size=2))
 
 
+def test_trainer_setup_refuses_fused_qkv_with_context_parallelism(load):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    load(wan_opts={"fused_qkv": True})
+    with pytest.raises(ValueError, match="fused_qkv is not supported with context parallelism"):
+        DiffusersTrainer._validate_run_options(_trainer_args(sp_size=2))
+    DiffusersTrainer._validate_run_options(_trainer_args(sp_size=1))  # sp_size 1 passes
+
+
 @pytest.mark.usefixtures("ffn_down_turbo")
 def test_fused_ffn_down_refuses_a_four_stage_ffn():
     model = wan(torch.bfloat16)
