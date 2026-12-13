@@ -706,6 +706,22 @@ def test_moonep_node_scope_follows_the_nodes(monkeypatch):
     assert s.rank_node == [0, 0, 1, 1] and s.plan_inputs == PlanInputs(cost=None, node_ranks=2)
 
 
+@pytest.mark.parametrize("cfg", [{}, {"scope": "node"}])
+def test_the_replan_threshold_gets_the_plan_inputs(group, monkeypatch, cfg):
+    s, module = make_node_aware(group, monkeypatch, placement="per_microbatch", replan_above=1.5, **cfg)
+    module.train()
+    got, real = [], sch.resplit_if_balanced
+
+    def resplit_if_balanced(*args, **kwargs):
+        got.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sch, "resplit_if_balanced", resplit_if_balanced)
+    s.remap(topk(0))
+    s.remap(topk(1))
+    assert len(got) == 1 and got[0]["inputs"] is s.plan_inputs
+
+
 def test_config_reads_the_node_arguments():
     cfg = sch.ReplicaConfig.from_args(
         replica_args(moe_replica_scope="node", moe_replica_cross_node_cost=4096)

@@ -435,13 +435,22 @@ def make_plan(
 
 
 def resplit_if_balanced(
-    counts: torch.Tensor, slot_expert: torch.Tensor, num_slots: int, block: int, replan_above: float
+    counts: torch.Tensor,
+    slot_expert: torch.Tensor,
+    num_slots: int,
+    block: int,
+    replan_above: float,
+    inputs: Optional[PlanInputs] = None,
 ) -> Optional[ReplicaPlan]:
     """The ``fixed`` re-split of ``counts`` among the replicas of ``slot_expert`` if it leaves the busiest rank at
-    most ``replan_above`` times the mean load, else None (plan anew)."""
+    most ``replan_above`` times the mean load, else None (plan anew). With a node scope over several nodes
+    (``inputs.node_ranks``) the mean is the busiest node's: replicas inside nodes cannot bring a rank below it, so the
+    global mean would make every micro-batch plan anew."""
     kept = make_plan("fixed", counts, num_slots, block=block, slot_expert=slot_expert)
     loads = kept.rank_loads().to(torch.float64)
-    return kept if loads.max().item() <= replan_above * loads.mean().item() else None
+    G = inputs.node_ranks if inputs is not None else 0
+    mean = loads.view(-1, G).mean(dim=1).max() if G else loads.mean()
+    return kept if loads.max().item() <= replan_above * mean.item() else None
 
 
 def alloc_fractions(alloc: torch.Tensor, num_local: int) -> torch.Tensor:
