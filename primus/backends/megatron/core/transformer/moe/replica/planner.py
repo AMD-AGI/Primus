@@ -14,7 +14,8 @@ Every rank computes the same plan from the same all-gathered counts, so no plan 
 Planners
 --------
 ``moonep``  every rank computes exactly ``cap`` rows (MoonEP: fill each receiver from one home group, then split
-            the largest remaining experts). Needs ``B >= L``.
+            the largest remaining experts). Needs ``B >= L``. With ``scope="node"`` each node is filled on its own,
+            every rank computing at most the busiest node's mean load.
 ``ultraep`` quota placement (UltraEP): the smallest per-rank load ``tau`` for which overloaded ranks can shed rows to
             ranks below ``tau`` within the slot budget, a replica getting at least ``min_rows`` rows. With
             ``replica_cost`` every new replica also counts that many rows on its rank (MegaFlux's
@@ -108,11 +109,26 @@ def _argmin(v: List[int]) -> int:
     return min(range(len(v)), key=v.__getitem__)
 
 
-def plan_moonep(counts: torch.Tensor, cap: Optional[int] = None) -> torch.Tensor:
+def plan_moonep(counts: torch.Tensor, cap: Optional[int] = None, node_ranks: int = 0) -> torch.Tensor:
     """MoonEP's allocation. ``counts``: ``[R, E]`` rows per source rank and expert; ``cap``: rows each rank computes
-    (default: total / R, which must divide evenly)."""
+    (default: total / R, which must divide evenly). With ``node_ranks`` G, every node of G consecutive ranks is filled
+    on its own, so no replica leaves its owner's node, with one cap for all nodes (default: the busiest node's mean
+    load, rounded up): a rank computes at most ``cap`` rows, and a node whose ranks are all below it moves nothing.
+    """
     R, E = counts.shape
     cnt = counts.sum(dim=0).tolist()
+    if node_ranks:
+        G, width = node_ranks, node_ranks * (E // R)
+        nodes = [cnt[n * width : (n + 1) * width] for n in range(R // G)]
+        if cap is None:
+            cap = max(-(-sum(rows) // G) for rows in nodes)
+        own: List[int] = []
+        moves: Dict[Tuple[int, int], int] = {}
+        for n, rows in enumerate(nodes):
+            node_own, node_moves = _moonep_alloc(rows, G, cap)
+            own += node_own
+            moves.update({(n * width + e, n * G + d): m for (e, d), m in node_moves.items()})
+        return _alloc_tensor(own, R, moves)
     total = sum(cnt)
     if cap is None:
         if total % R:
@@ -206,11 +222,26 @@ def check_policy(policy: PlanPolicy) -> None:
     """Reject a scope or a combination the planner does not take."""
     if policy.scope not in ("ep", "node"):
         raise ValueError(f"moe_replica_scope must be ep or node, got {policy.scope!r}.")
-    if policy.planner == "moonep" and needs_nodes(policy):
+    if policy.planner == "moonep" and policy.cross_node_cost not in (None, policy.replica_cost):
         raise ValueError(
-            "moe_replica_planner moonep places replicas without costs or a scope: it needs moe_replica_scope ep "
-            "and moe_replica_cross_node_cost unset or equal to moe_replica_cost."
+            "moe_replica_planner moonep places replicas without costs: it needs moe_replica_cross_node_cost unset "
+            "or equal to moe_replica_cost."
         )
+
+
+def _node_ranks(rank_node: List[int]) -> int:
+    """Ranks per node of EP ranks that are whole nodes of consecutive ranks; 0 for one node."""
+    R = len(rank_node)
+    G = rank_node.count(rank_node[0])
+    if G == R:
+        return 0
+    blocks = [rank_node[i : i + G] for i in range(0, R, G)]
+    if R % G or any(len(set(b)) != 1 for b in blocks) or len({b[0] for b in blocks}) != len(blocks):
+        raise ValueError(
+            f"moe_replica_scope node needs every node to hold the same number of consecutive EP ranks, got the "
+            f"nodes {rank_node}"
+        )
+    return G
 
 
 @dataclass
@@ -219,6 +250,9 @@ class PlanInputs:
 
     # ultraep: rows a new replica of rank r's expert adds to rank c (replica_costs); None: replica_cost everywhere
     cost: Optional[List[List[Optional[int]]]] = None
+    # scope node over several nodes: the ranks per node (nodes are blocks of consecutive ranks), which moonep plans
+    # one by one; 0 otherwise
+    node_ranks: int = 0
 
 
 def prepare(policy: PlanPolicy, rank_node: Optional[List[int]] = None) -> PlanInputs:
@@ -228,11 +262,12 @@ def prepare(policy: PlanPolicy, rank_node: Optional[List[int]] = None) -> PlanIn
         return PlanInputs()
     if rank_node is None:
         raise ValueError(f"{NODE_ARGUMENTS} needs the node of every rank")
-    return PlanInputs(
-        cost=replica_costs(
+    cost = None
+    if policy.planner == "ultraep":
+        cost = replica_costs(
             len(rank_node), policy.replica_cost, policy.cross_node_cost, rank_node, policy.scope
         )
-    )
+    return PlanInputs(cost=cost, node_ranks=_node_ranks(rank_node) if policy.scope == "node" else 0)
 
 
 def _shed(cnt, group, R, tau, slots, new_replicas, min_rows, block, replica_cost=0, cost=None):
@@ -380,7 +415,7 @@ def make_plan(
     costs are ultraep's); ``inputs``: ``prepare``'s for the EP group (None: no node information)."""
     inputs = inputs if inputs is not None else PlanInputs()
     if planner == "moonep":
-        alloc = plan_moonep(counts)
+        alloc = plan_moonep(counts, node_ranks=inputs.node_ranks)
         return ReplicaPlan(alloc=alloc, slot_expert=slots_from_alloc(alloc, num_slots))
     if planner == "ultraep":
         return plan_ultraep(
