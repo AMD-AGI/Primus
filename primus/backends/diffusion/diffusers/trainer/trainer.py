@@ -430,7 +430,11 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             # refuses a compile mode with a keep key and LoRA (the hook needs Inductor options, which a mode excludes)
             selective_ac.kept_output_compile_kwargs(compile_config.compile_kwargs())
         selective_ac.keep_options()  # keep_* without activation_checkpointing (ignored by the hook) fails here
-        selective_ac.keep_qkv_option()
+        if selective_ac.keep_qkv_option() and int(parallelism.get("sp_size", 1) or 1) > 1:
+            raise ValueError(
+                "primus_diffusion_parallel.keep_qkv_outputs is not supported with context parallelism "
+                "(parallelism.sp_size > 1)"
+            )
         if selective_ac.ffn_down_fused_option() and int(parallelism.get("sp_size", 1) or 1) > 1:
             # without AC or without the Turbo op the call above fails; context parallelism is refused here
             raise ValueError(

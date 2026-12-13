@@ -15,8 +15,9 @@ Every checkpointed block is still recomputed in the backward, except for the out
   recompute skips that GEMM.
 * ``keep_qkv_outputs`` (Wan only): the outputs of each block's self-attention ``to_q`` / ``to_k`` / ``to_v``
   (``model.ac_qkv_linears()``), routed like the FFN up-projection, so the recompute skips the three projection GEMMs.
-  The diffusers attention has three separate 5120-wide linears (no fused ``to_qkv`` as in AutoModel), so this keeps
-  three outputs per block; the first-forward report counts them per kind.
+  The diffusers attention has three separate 5120-wide linears, so this keeps three outputs per block, or one
+  (``to_qkv``) with ``primus_diffusion_wan.fused_qkv``; the first-forward report counts them per kind. Refused with
+  context parallelism (``sp_size > 1``).
 
 Everything else is ``PREFER_RECOMPUTE``, so the backward sees the same tensors as under full AC (keeping an output is
 not approximating it). This is what AutoModel's ``primus_wan.ac_keep_self_attention`` / ``ac_keep_ffn_up`` do.
