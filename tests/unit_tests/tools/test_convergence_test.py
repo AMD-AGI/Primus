@@ -208,6 +208,102 @@ def test_directory_input_finds_diffusion_logs(tmp_path):
         plot_loss.resolve_log(empty)
 
 
+# Lines in the diffusers backend log format, logger prefix included.
+_DIFFUSERS_LINES = (
+    "[INFO] [---------trainer.py:521] : [diffusers] step 1 loss=2.3338 sigma_mean=0.46435 grad_norm=1.6816 "
+    "lr=0.001 data_wait_ms=0.1 step_time_ms=100.0 tokens_per_s=1.0 step_time_s=0.1 mfu=1.0e-06\n"
+    "[INFO] [---------trainer.py:521] : [diffusers] step 2 loss=2.4155 sigma_mean=0.36603 grad_norm=1.8914 "
+    "lr=0.001 data_wait_ms=0.1 step_time_ms=10.0 step_period_ms=100.0 step_period_step=1 mfu=1.0e-06\n"
+)
+
+
+def test_diffusers_backend_step_loss_parses(tmp_path):
+    log = tmp_path / "log.txt"
+    log.write_text(
+        _DIFFUSERS_LINES
+        + "[INFO] mlperf_validation step=20 loss=0.5 target=0.6\n"
+        + "[INFO] [diffusers] step 3 loss=n/a grad_norm=1.0\n"
+        + "[INFO] [diffusers] step 4 loss=nan grad_norm=nan lr=0.001\n"
+    )
+
+    ((train, valid),) = plot_loss.parse_log(log)
+
+    assert [r["iteration"] for r in train] == [1, 2, 4]
+    assert [r["loss"] for r in train[:2]] == [2.3338, 2.4155]
+    assert train[0]["grad_norm"] == pytest.approx(1.6816)
+    assert train[0]["lr"] == pytest.approx(0.001)
+    assert set(train[0]) == {"iteration", "loss", "grad_norm", "lr"}
+    assert train[2]["loss"] != train[2]["loss"]
+    assert valid == []
+
+
+def test_diffusers_backend_restart_starts_a_new_run(tmp_path):
+    log = tmp_path / "log.txt"
+    log.write_text(_DIFFUSERS_LINES + _DIFFUSERS_LINES)
+
+    runs = plot_loss.parse_log(log)
+
+    assert [len(t) for t, _ in runs] == [2, 2]
+
+
+_DIFFUSERS_SYNC_LINES = (
+    "[INFO] [trainer.py:436] : [diffusers] step 1 grad_norm=0.76682 lr=0.0002 loss=1.2798 "
+    "data_wait_ms=0.1 step_time_s=0.1 mfu=1.0e-06\n"
+    "[INFO] [trainer.py:436] : [diffusers] step 2 grad_norm=0.68587 lr=0.0002 skipped=1.0 loss=1.2207 "
+    "data_wait_ms=0.005 step_time_ms=59960 step_period_ms=59960 step_period_step=1 step_time_s=1.1\n"
+)
+
+
+def test_diffusers_backend_sync_order_parses(tmp_path):
+    log = tmp_path / "log.txt"
+    log.write_text(_DIFFUSERS_SYNC_LINES)
+
+    ((train, _),) = plot_loss.parse_log(log)
+
+    assert [r["iteration"] for r in train] == [1, 2]
+    assert [r["loss"] for r in train] == [1.2798, 1.2207]
+    assert train[1]["grad_norm"] == pytest.approx(0.68587)
+    assert train[1]["lr"] == pytest.approx(0.0002)
+    assert set(train[1]) == {"iteration", "loss", "grad_norm", "lr"}
+
+
+def test_diffusers_backend_untagged_step_line_is_skipped(tmp_path):
+    log = tmp_path / "log.txt"
+    log.write_text("[INFO] step 3 loss=1.0\n" + _DIFFUSERS_LINES)
+
+    ((train, _),) = plot_loss.parse_log(log)
+
+    assert [r["iteration"] for r in train] == [1, 2]
+
+
+def test_diffusers_backend_repeated_last_step_starts_a_new_run(tmp_path):
+    log = tmp_path / "log.txt"
+    lines = [f"[INFO] [diffusers] step {n} loss=1.0 grad_norm=1.0 lr=0.001\n" for n in (1, 2, 2, 3)]
+    log.write_text("".join(lines))
+
+    runs = plot_loss.parse_log(log)
+
+    assert [[r["iteration"] for r in t] for t, _ in runs] == [[1, 2], [2, 3]]
+
+
+def test_diffusers_backend_continued_resume_is_one_run(tmp_path):
+    log = tmp_path / "log.txt"
+    lines = [f"[INFO] [diffusers] step {n} loss=1.0\n" for n in (1, 2, 3)]
+    log.write_text("".join(lines))
+
+    runs = plot_loss.parse_log(log)
+
+    assert [len(t) for t, _ in runs] == [3]
+
+
+def test_diffusers_backend_directory_input(tmp_path):
+    run = tmp_path / "logs" / "pre_trainer" / "rank-0"
+    run.mkdir(parents=True)
+    (run / "info.log").write_text(_DIFFUSERS_LINES)
+
+    assert plot_loss.resolve_log(tmp_path / "logs") == run / "info.log"
+
+
 def test_megatron_end_of_training_evaluation(tmp_path):
     """Megatron evaluates again after the last iteration. A probe has only that
     evaluation; a full run keeps its in-run point at the same iteration."""

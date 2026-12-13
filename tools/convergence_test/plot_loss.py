@@ -73,6 +73,13 @@ DIFF_RE = re.compile(
     r"(?<![\w.])step=(\d+)\s+loss=([-+]?(?:\d*\.?\d+(?:[Ee][-+]?\d+)?|nan|inf))", re.IGNORECASE
 )
 
+# Diffusers backend trainer: "[diffusers] step N key=value ...", N counted from 1.
+# The field order depends on the trainer path (loss first with sync-free on, grad_norm
+# and lr before loss with it off), so the fields are read by name. The "[diffusers] "
+# tag keeps the validation lines of other emitters out.
+DIFFUSERS_RE = re.compile(r"\[diffusers\]\s+step\s+(\d+)\b", re.IGNORECASE)
+DIFFUSERS_FIELD_RE = re.compile(r"(?<![\w.])(loss|grad_norm|lr)=([-+\w.]+)")
+
 # MaxText
 MT_TRAIN_RE = re.compile(r"completed (?:profiler activation/deactivation )?step: (\d+),(.*)")
 MT_EVAL_RE = re.compile(r"Completed eval after train step (\d+), loss=([^,\s]+)")
@@ -148,7 +155,12 @@ def _count_iteration_lines(path):
             1
             for raw in handle
             if (line := ANSI_RE.sub("", raw))
-            and (parse_megatron_line(line) or parse_maxtext_line(line) or parse_diffusion_line(line))
+            and (
+                parse_megatron_line(line)
+                or parse_maxtext_line(line)
+                or parse_diffusers_line(line)
+                or parse_diffusion_line(line)
+            )
         )
 
 
@@ -230,12 +242,30 @@ def parse_diffusion_line(line):
     return {"iteration": int(match.group(1)), "loss": loss}
 
 
+def parse_diffusers_line(line):
+    match = DIFFUSERS_RE.search(line)
+    if not match:
+        return None
+    # Step time is not read: with sync-free steps step_time_s is the host enqueue
+    # time, not the step period (step_period_ms, which lags by one step).
+    fields = {}
+    for key, value in DIFFUSERS_FIELD_RE.findall(line[match.end() :]):
+        number = _float(value)
+        if number is not None:
+            fields.setdefault(key, number)
+    if "loss" not in fields:
+        return None
+    return {"iteration": int(match.group(1)), **fields}
+
+
 def parse_log(path):
     """Return a list of runs; each run is (train_records, valid_records).
 
     A run ends when the iteration counter goes backwards. MaxText logs an
     evaluation *before* the step it follows, so an evaluation that lands behind
-    the current run's last step also starts a new run.
+    the current run's last step also starts a new run. A step equal to the last
+    one also starts a new run (a resume from a checkpoint older than the last
+    logged step); a resume that continues right after it is one run.
     """
     runs = []
     train, valid = [], []
@@ -251,7 +281,12 @@ def parse_log(path):
     with open(path, errors="ignore") as handle:
         for raw in handle:
             line = ANSI_RE.sub("", raw)
-            record = parse_megatron_line(line) or parse_maxtext_line(line) or parse_diffusion_line(line)
+            record = (
+                parse_megatron_line(line)
+                or parse_maxtext_line(line)
+                or parse_diffusers_line(line)
+                or parse_diffusion_line(line)
+            )
             if record:
                 if record["iteration"] <= last_iteration and train:
                     flush()
