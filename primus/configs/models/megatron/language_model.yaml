@@ -166,7 +166,7 @@ moe_replica_slots: 4 # int, replica slots per rank; moonep needs at least num_ex
 moe_replica_min_rows: 1024 # int, ultraep: rows a new replica must take
 moe_replica_min_gain: 0.1 # float, ultraep: replicate only if the busiest rank drops by this fraction of the mean load
 moe_replica_cost: 0 # int, ultraep: rows a new replica costs its rank
-# ultraep: ep places replicas anywhere in the EP group, node only inside the owner's node
+# ep places replicas anywhere in the EP group, node only inside the owner's node
 moe_replica_scope: ep
 moe_replica_cross_node_cost: null # int, ultraep: rows a new replica outside its owner's node costs; null: moe_replica_cost
 moe_replica_block: 1 # int, ultraep: quotas in multiples of this many rows

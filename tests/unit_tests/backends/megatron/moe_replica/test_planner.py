@@ -476,6 +476,142 @@ def test_ultraep_node_scope_cannot_fix_an_imbalance_between_nodes():
     assert cross_node(anywhere, nodes) == anywhere.num_replicas() > 0
 
 
+def assert_inside_nodes(alloc, rank_node):
+    L = alloc.shape[0] // len(rank_node)
+    for e, d in (alloc > 0).nonzero().tolist():
+        assert rank_node[e // L] == rank_node[d], (e, d)
+
+
+def node_scope(planner, rank_node):
+    return prepare(PlanPolicy(planner, scope="node"), rank_node)
+
+
+@pytest.mark.parametrize("seed", [30, 31])
+@pytest.mark.parametrize(
+    "R,E,alpha,num_nodes", [(8, 64, 1.2, 2), (8, 64, 0.6, 4), (16, 256, 0.9, 2), (16, 256, 1.2, 4)]
+)
+def test_moonep_node_scope(R, E, alpha, num_nodes, seed):
+    L, G = E // R, R // num_nodes
+    counts = counts_of(zipf_topk(R, 2048, 8, E, alpha, seed=seed), E)
+    nodes = [r // G for r in range(R)]
+    plan = make_plan("moonep", counts, num_slots=L, inputs=node_scope("moonep", nodes))
+    check_alloc(plan.alloc, counts)
+    assert_inside_nodes(plan.alloc, nodes)
+    assert cross_node(plan, nodes) == 0
+    assert int((plan.slot_expert >= 0).sum(dim=1).max()) <= L
+    # one cap for every node: the busiest node's mean load, rounded up
+    width = G * L
+    node_rows = [int(counts[:, n * width : (n + 1) * width].sum()) for n in range(num_nodes)]
+    cap = max(-(-rows // G) for rows in node_rows)
+    raw = owner_alloc(counts.sum(dim=0), R).sum(dim=0).view(num_nodes, G)
+    loads = plan.rank_loads().view(num_nodes, G)
+    assert int(loads.max()) <= cap
+    for n in range(num_nodes):
+        block = plan.alloc[n * width : (n + 1) * width, n * G : (n + 1) * G]
+        if int(raw[n].max()) <= cap:
+            # no rank of the node above the cap: nothing moves there
+            assert torch.equal(
+                block, owner_alloc(counts.sum(dim=0), R)[n * width : (n + 1) * width, n * G : (n + 1) * G]
+            )
+        else:
+            assert int(loads[n].max()) == cap
+        # each node is MoonEP's fill of its G ranks with the common cap
+        alone = torch.zeros(G, width, dtype=torch.int64)
+        alone[0] = counts[:, n * width : (n + 1) * width].sum(dim=0)
+        assert torch.equal(block, plan_moonep(alone, cap))
+
+
+def test_moonep_node_scope_by_hand():
+    # 2 nodes of 2 ranks, 2 experts per rank; rows per expert over the sources: [5, 3, 1, 1 | 1, 1, 4, 2]
+    counts = torch.tensor(
+        [
+            [3, 1, 0, 1, 0, 0, 2, 0],
+            [2, 2, 1, 0, 0, 0, 0, 1],
+            [0, 0, 0, 0, 1, 0, 1, 1],
+            [0, 0, 0, 0, 0, 1, 1, 0],
+        ]
+    )
+    # rank loads [8, 2 | 2, 6], node rows 10 and 8: common cap max(ceil(10 / 2), ceil(8 / 2)) = 5
+    # node 0: rank 0 is 3 above the cap, rank 1 3 below: 3 rows of expert 0 (rank 0's largest) go to rank 1
+    # node 1: rank 3 is 1 above, rank 2 3 below; rank 2 is filled at once from rank 3, so 3 rows of expert 6 go
+    # there and leave rank 3 at 3 (a node cap of 4 would move 2 rows instead)
+    want = torch.tensor(
+        [
+            [2, 3, 0, 0],
+            [3, 0, 0, 0],
+            [0, 1, 0, 0],
+            [0, 1, 0, 0],
+            [0, 0, 1, 0],
+            [0, 0, 1, 0],
+            [0, 0, 3, 1],
+            [0, 0, 0, 2],
+        ]
+    )
+    assert torch.equal(plan_moonep(counts, node_ranks=2), want)
+    plan = make_plan("moonep", counts, num_slots=2, inputs=node_scope("moonep", [0, 0, 1, 1]))
+    assert torch.equal(plan.alloc, want)
+    assert plan.rank_loads().tolist() == [5, 5, 5, 3]
+    assert plan.slot_expert.tolist() == [[-1, -1], [0, -1], [6, -1], [-1, -1]]
+
+
+def test_moonep_node_scope_with_a_cap_that_does_not_divide():
+    # 2 nodes of 2 ranks, 2 experts per rank: node 0 has 7 rows (all on rank 0), node 1 has 4; cap = ceil(7 / 2) = 4
+    counts = torch.zeros(4, 8, dtype=torch.int64)
+    counts[0] = torch.tensor([7, 0, 0, 0, 1, 1, 1, 1])
+    plan = make_plan("moonep", counts, num_slots=2, inputs=node_scope("moonep", [0, 0, 1, 1]))
+    check_alloc(plan.alloc, counts)
+    assert plan.rank_loads().tolist() == [3, 4, 2, 2]
+    assert plan.slot_expert.tolist() == [[-1, -1], [0, -1], [-1, -1], [-1, -1]]
+    # the ep path still needs the rows to divide evenly
+    with pytest.raises(ValueError, match="same number of routed rows on every rank"):
+        make_plan("moonep", counts, num_slots=2)
+
+
+def test_moonep_node_scope_leaves_a_node_below_the_cap_alone():
+    # node 0: 20 rows, all on rank 0 (cap 10); node 1: rank 2 has 9 rows and rank 3 one, 1.8 times their mean of 5
+    # but below the common cap, so node 1 builds no replica
+    counts = torch.zeros(4, 8, dtype=torch.int64)
+    counts[0] = torch.tensor([10, 10, 0, 0, 5, 4, 0, 1])
+    plan = make_plan("moonep", counts, num_slots=2, inputs=node_scope("moonep", [0, 0, 1, 1]))
+    assert plan.rank_loads().tolist() == [10, 10, 9, 1]
+    assert plan.slot_expert.tolist() == [[-1, -1], [0, -1], [-1, -1], [-1, -1]]
+    assert torch.equal(plan.alloc[4:], owner_alloc(counts.sum(dim=0), 4)[4:])
+
+
+@pytest.mark.parametrize("R,S,K,E,alpha", CASES)
+def test_moonep_node_scope_inside_one_node_is_the_ep_plan(R, S, K, E, alpha):
+    counts = counts_of(zipf_topk(R, S, K, E, alpha, seed=3), E)
+    want = make_plan("moonep", counts, num_slots=E // R)
+    inputs = node_scope("moonep", [5] * R)
+    assert inputs == PlanInputs()
+    plan = make_plan("moonep", counts, num_slots=E // R, inputs=inputs)
+    assert torch.equal(plan.alloc, want.alloc) and torch.equal(plan.slot_expert, want.slot_expert)
+    # one node of all R ranks through the node path: the same cap, the same fill
+    assert torch.equal(plan_moonep(counts, node_ranks=R), want.alloc)
+
+
+@pytest.mark.parametrize("planner,slots", [("moonep", 8), ("ultraep", 4)])
+def test_node_scope_holds_for_later_microbatches(planner, slots):
+    # per_step re-splits later micro-batches in the first plan's shares, per_microbatch with replan_above re-splits
+    # among the existing slots (fixed): neither may route a row out of its owner's node
+    R, S, K, E = 8, 2048, 8, 64
+    nodes = two_nodes(R)
+    first = counts_of(zipf_topk(R, S, K, E, 1.2, seed=40), E)
+    plan = make_plan(planner, first, num_slots=slots, min_rows=64, inputs=node_scope(planner, nodes))
+    assert plan.num_replicas() > 0 and cross_node(plan, nodes) == 0
+    cum = alloc_fractions(plan.alloc, E // R)
+    for seed in (41, 42, 43):
+        later = counts_of(zipf_topk(R, S, K, E, 1.0, seed=seed), E)
+        resplit = resplit_alloc(cum, later.sum(dim=0))
+        check_alloc(resplit, later)
+        assert_inside_nodes(resplit, nodes)
+        fixed = make_plan("fixed", later, num_slots=slots, slot_expert=plan.slot_expert)
+        check_alloc(fixed.alloc, later)
+        assert_inside_nodes(fixed.alloc, nodes)
+        kept = resplit_if_balanced(later, plan.slot_expert, slots, 1, float(R))
+        assert kept is not None and torch.equal(kept.alloc, fixed.alloc)
+
+
 CROSS_NODE_COSTS = (0, 500, 1000, 2000, 4000, 8000, 16000, 10**9)
 
 
@@ -608,6 +744,8 @@ def test_replica_costs():
         (PlanPolicy("ultraep", scope="node"), True),
         (PlanPolicy("ultraep", cross_node_cost=4096), True),
         (PlanPolicy("ultraep", replica_cost=64, cross_node_cost=None, scope="node"), True),
+        (PlanPolicy("moonep", scope="node"), True),
+        (PlanPolicy("moonep", replica_cost=64, cross_node_cost=64, scope="node"), True),
     ],
 )
 def test_needs_nodes_and_prepare(policy, nodes):
@@ -619,20 +757,32 @@ def test_needs_nodes_and_prepare(policy, nodes):
         return
     with pytest.raises(ValueError, match="needs the node of every rank"):
         prepare(policy)
-    want = replica_costs(4, policy.replica_cost, policy.cross_node_cost, [0, 0, 1, 1], policy.scope)
-    assert prepare(policy, [0, 0, 1, 1]).cost == want is not None
+    got = prepare(policy, [0, 0, 1, 1])
+    if policy.planner == "ultraep":
+        want = replica_costs(4, policy.replica_cost, policy.cross_node_cost, [0, 0, 1, 1], policy.scope)
+        assert got.cost == want is not None
+    else:
+        assert got.cost is None  # moonep has no cost model
+    # the node blocks for a node scope over several nodes; none inside one node, where node is ep
+    assert got.node_ranks == (2 if policy.scope == "node" else 0)
+    assert prepare(policy, [0, 0, 0, 0]).node_ranks == 0
+    assert prepare(policy, [0] * 2 + [1] * 2 + [2] * 2).node_ranks == (2 if policy.scope == "node" else 0)
+
+
+@pytest.mark.parametrize("rank_node", [[0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 1, 0, 0], [0, 0, 1, 1, 1, 1]])
+def test_a_node_scope_needs_whole_nodes_of_consecutive_ranks(rank_node):
+    for planner in ("ultraep", "moonep"):
+        with pytest.raises(ValueError, match="same number of consecutive EP ranks"):
+            prepare(PlanPolicy(planner, scope="node"), rank_node)
 
 
 @pytest.mark.parametrize(
     "policy,match",
     [
         (PlanPolicy("ultraep", scope="rack"), "moe_replica_scope must be ep or node"),
-        (PlanPolicy("moonep", scope="node"), "moonep places replicas without costs or a scope"),
-        (PlanPolicy("moonep", cross_node_cost=100), "moonep places replicas without costs or a scope"),
-        (
-            PlanPolicy("moonep", replica_cost=5, cross_node_cost=0),
-            "moonep places replicas without costs or a scope",
-        ),
+        (PlanPolicy("moonep", cross_node_cost=100), "moonep places replicas without costs"),
+        (PlanPolicy("moonep", scope="node", cross_node_cost=100), "moonep places replicas without costs"),
+        (PlanPolicy("moonep", replica_cost=5, cross_node_cost=0), "moonep places replicas without costs"),
     ],
 )
 def test_check_policy_rejects(policy, match):
