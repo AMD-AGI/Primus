@@ -66,6 +66,8 @@ The ranks per node come from `LOCAL_WORLD_SIZE` (set by `torchrun`), else from t
 
 The cost is charged to the receiving rank only. The owner sends the weights and receives the gradients of every replica of its experts, so a hot expert replicated to k ranks on other nodes costs its owner's network link k transfers; the planner does not count that.
 
+On two nodes `moe_replica_scope: node` was 2.9-5.7% faster than `ep` with the same planner in the EP64 emulation (one run per arm; 0.3% with `ultraep` at the level 2.6, within the noise). On real data it was tied with or slightly ahead of `ep`: 0.2-2.6% faster with `ultraep` over two jobs and 1.3-2.4% with `moonep` in one, differences of the order of the run-to-run spread of the replicating arms (up to 2.4%; DeepEP up to 4.7%). Under a forced skew it was 2.3% slower, leaving the busiest GPU at 1.19 times the mean (node scope cannot move load between nodes) ([Node scope on two nodes](#node-scope-on-two-nodes)). A likely reason for the emulation result, not measured separately, is that the cross-node transfers that `ep` makes cost more there than the imbalance node scope leaves. Whether node scope helps therefore depends on how much of the imbalance lies between nodes; it was measured on two nodes only, and the default stays `ep` (node scope is opt-in).
+
 ### When to plan: placement
 
 - **`per_step`** (default): plan at the first micro-batch of each optimizer step and keep the slots for the step. Later micro-batches re-split each expert's rows among its owner and replicas in the first plan's proportions, on the device, so no count goes back to the host. Weights move once per layer and step.
@@ -180,10 +182,41 @@ overrides:
 - Off by default, and off it costs nothing: 1342.2 ms against 1342.0 ms on `main` (`a4775075b`) with the same Primus-Turbo, 3 interleaved 30-step rounds (+0.01%). The loss is identical to `main` for the first 2 steps and then within the spread between runs of `main` (6.1e-5 against 5.0e-5 relative over 30 steps).
 - Loss and grad norm with replicas stay within the spread between two runs without them (relative, maximum over 100 steps). Two runs without replicas: loss 1.7e-4, grad norm 2.6e-3. `ultraep` per step 2.4e-4 and 1.3e-3; `ultraep` per micro-batch 2.0e-4 and 5.7e-3 (one step where the logged grad norm, printed to 3 significant digits, differs in its last digit); `moonep` per micro-batch 2.4e-4 and 2.8e-3; with the expert bias on, `moonep` per micro-batch 2.3e-4 and 1.3e-3 against 3.2e-4 and 2.8e-3 between two runs without replicas. With the real routes, `moonep` per micro-batch differs by 7.5e-4 in loss against 2.3e-4 between two runs without replicas, with the grad norm within the spread. All 4 layers recomputed: 3.2e-5 and 2.1e-4 over 20 steps; sync-free stage 2 / 3: 1.7e-5 / 1.9e-4 and 4.3e-5 / 7.8e-4.
 
+### Node scope on two nodes
+
+Setup as in the Two-node EP64 emulation item above: 2 x 8 MI355X, EP16 (expert data parallel size 1), TP1, PP1, BF16 with Primus-Turbo's Triton grouped GEMM, a 4-layer Muse Spark proxy (256 experts, top-8), sequence 4096, MBS 1, GBS 64 (4 micro-batches per step), lr 3e-4 (minimum 3e-5, 50 warmup steps), Turbo DeepEP at 32 CUs, `NCCL_IB_QPS_PER_CONNECTION=1 NCCL_MAX_P2P_NCHANNELS=16`, `per_step`; `ultraep` with 4 slots, `min_rows` 1024 and `min_gain` 0.1; `moonep` with 16 slots (one per local expert). Primus: the node-aware changes applied to an earlier revision of [AMD-AGI/Primus#1508](https://github.com/AMD-AGI/Primus/pull/1508); Primus-Turbo [#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675) at `891624c1`. Tokens/s/GPU = 64 x 4096 tokens / step time / 16 GPUs.
+
+Step times from different jobs on these nodes are not compared: DeepEP on real data differed by about 22% between two jobs, while the EP64 emulation reproduced between two jobs within about 1.2% with replication and 0.1% with DeepEP. Every comparison below is between runs inside one job.
+
+EP64 emulation in a second job, mean of steps 201-300 (not comparable with the steps 51-150 of the Two-node EP64 emulation item above), same routing tables, mock data, one 300-step run per arm (not repeated). The level is the busiest EP64 rank's load over the mean on layer 0 (2.614, 5.835 and 7.844; the other three layers are lower: 2.080-2.155, 3.675-5.433 and 4.567-6.926). Each cell is ms per step / tokens/s/GPU; in parentheses node scope against `ep` with the same planner:
+
+| Busiest EP64 rank / mean, layer 0 | DeepEP | `ultraep`, `ep` | `ultraep`, `node` | `moonep`, `ep` | `moonep`, `node` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2.6 | 1161.9 / 14101 | 1037.7 / 15789 | 1035.0 / 15829 (-0.3%) | 1144.2 / 14319 | 1098.8 / 14911 (-4.0%) |
+| 5.8 | 1753.3 / 9344 | 1105.5 / 14820 | 1049.5 / 15611 (-5.1%) | 1200.8 / 13644 | 1165.6 / 14056 (-2.9%) |
+| 7.8 | 2069.5 / 7917 | 1097.0 / 14935 | 1057.6 / 15491 (-3.6%) | 1207.5 / 13568 | 1138.5 / 14391 (-5.7%) |
+
+Real data, FineWeb-Edu, no forced skew, 600 steps, two jobs. In each job arms A (DeepEP, no replicas), B (`ultraep`, `ep`) and C (`ultraep`, `node`) ran in the order A B C C B A; means of the two runs per arm, ms per step / tokens/s/GPU; in parentheses against DeepEP in the same job. The two jobs are not compared with each other:
+
+| Job | Arm | Steps 201-400 | Steps 401-600 | Cross-node replicas per plan (median) |
+| --- | --- | ---: | ---: | ---: |
+| 1 | A: DeepEP, no replicas | 1089.2 / 15042 | 1021.8 / 16034 | |
+| 1 | B: `ultraep`, `ep` | 987.9 / 16585 (-9.3%) | 984.6 / 16640 (-3.6%) | 5-7 |
+| 1 | C: `ultraep`, `node` | 985.9 / 16618 (-9.5%) | 976.9 / 16771 (-4.4%) | 0 |
+| 2 | A: DeepEP, no replicas | 1053.1 / 15558 | 987.4 / 16593 | |
+| 2 | B: `ultraep`, `ep` | 984.0 / 16650 (-6.6%) | 988.8 / 16570 (+0.1%) | 5-6 |
+| 2 | C: `ultraep`, `node` | 975.0 / 16804 (-7.4%) | 963.3 / 17008 (-2.4%) | 0 |
+
+`moonep` on real data (job 2, order `ep` `node` `node` `ep`): node scope 993.6 / 16490 and 988.8 / 16570 against 1006.3 / 16281 and 1013.0 / 16174 with `ep` (steps 201-400 and 401-600), 1.3% and 2.4% faster, at the edge of the run-to-run noise.
+
+Forced skew (mock data, `moe_router_force_biased: -1.4` with the expert bias off, busiest GPU at 2.5 times the mean before planning; `ultraep`, order B C C B, steps 201-300): node scope 1024.6 / 15991 against 1001.7 / 16356 with `ep`, 2.3% slower, leaving the busiest GPU at 1.187 times the mean after planning against 1.003.
+
+`moe_replica_cross_node_cost` under the same skew (`ultraep`, `ep`, one run per arm): 1024, 4096 and 16384 rows cut the cross-node replicas per plan from 10 to 8, 6.5 and 2.5 and moved the step time by -0.4%, +0.5% and +0.5%; no gain measured.
+
 ## Limitations
 
 - With the EP communication overlap, routing whose skew changes from one micro-batch to the next (as in the R1 inference trace) gains nothing from `per_step` replicas: it runs about 3% slower than without replication with the default grouped GEMM schedule. The overlap already hides part of the wait for the busiest rank, the later micro-batches keep only part of the first one's gain, and planning still gathers the counts every step. Leave replication off for such routing.
-- Small gains with real routing at EP8 (1.6-3.2%). EP64 is emulated only (one node replaying the busiest node's real routes, or two nodes with synthetic EP64 loads); a real EP64 run is not measured. `moe_replica_scope` and `moe_replica_cross_node_cost` keep replicas inside a node or make cross-node ones cost more, but neither has been measured across nodes yet.
+- Small gains with real routing at EP8 (1.6-3.2%). EP64 is emulated only (one node replaying the busiest node's real routes, or two nodes with synthetic EP64 loads); a real EP64 run is not measured. `moe_replica_scope` and `moe_replica_cross_node_cost` were measured on two nodes only (EP16, [Node scope on two nodes](#node-scope-on-two-nodes)), not on more nodes, where the imbalance between nodes that node scope cannot remove is expected to be larger (an expectation, not measured).
 - Multi-node replication with the Primus-Turbo DeepEP dispatcher on `ionic` RoCE NICs fails within the first steps with `ibv_reg_mr` EINVAL (from RCCL or rocSHMEM) under the default NCCL settings ([#1666](https://github.com/AMD-AGI/Primus/issues/1666)). Set `NCCL_IB_QPS_PER_CONNECTION=1 NCCL_MAX_P2P_NCHANNELS=16` for the whole job. It limits only the channels of point-to-point (send / recv) operations and leaves the collectives alone, so it costs almost nothing: on two MI355X nodes (EP16, a 4-layer Muse Spark proxy with 256 experts and top-8, skewed routing), DeepEP without replication took 1119.5 ms per step against 1119.9 ms with the defaults, and replication 987.5 ms (-11.8%; means of two runs each, in opposite order); on one MI355X node (EP8, same model) it changes either by less than 2%. `NCCL_BUFFSIZE=1048576` (alone or with `NCCL_IB_QPS_PER_CONNECTION=1`) also passes, `NCCL_IB_QPS_PER_CONNECTION=1 NCCL_NCHANNELS_PER_NET_PEER=1` does not, and limiting only the replication traffic does not help. Avoid `NCCL_MAX_NCHANNELS`: it limits every communicator, and the widest passing value (16, with `NCCL_IB_QPS_PER_CONNECTION=1`) costs DeepEP 4% on two nodes and 14% on one node.
 - Under pipeline parallelism, `per_microbatch` returns slot gradients and pushes weights once more per expert linear and backward (the restore); `per_step` adds nothing.
 - Planning copies the routed counts to the host (once per step with `per_step`, every micro-batch with `per_microbatch`), which stalls the host while the EP communication overlap would run ahead.
