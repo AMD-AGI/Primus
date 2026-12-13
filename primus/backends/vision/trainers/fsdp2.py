@@ -544,9 +544,14 @@ class VisionFSDP2Trainer:
         loss_all = metrics.get("total_loss", metrics.get("objective", metrics["loss"]))
         components = {
             key: value
-            for key, value in sorted(metrics.items())
+            for key, value in metrics.items()
             if key not in {"loss", "num_images", "objective", "total_loss", "nonfinite_batches"}
         }
+        # Same number the benchmark scorer reports: the held-out loss without the two confidence terms.
+        # Printed as eval_geometry_score, the way Stage 2 prints eval_nvs_psnr.
+        if "loss_conf_depth" in metrics and "loss_conf_point" in metrics:
+            components["geometry_score"] = loss_all - metrics["loss_conf_depth"] - metrics["loss_conf_point"]
+        components = dict(sorted(components.items()))
         parts = [
             f"step={self.steps}/{max_steps}",
             f"eval_loss_all={loss_all:.6f}",

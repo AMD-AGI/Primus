@@ -312,6 +312,26 @@ def test_eval_averages_each_metric_over_the_batches_that_report_it(tmp_path: Pat
     trainer._evaluate(trainer.model, torch.device("cpu"), False, 10)
     record = json.loads((tmp_path / "metrics.jsonl").read_text())
     assert record["eval_nvs_psnr"] == pytest.approx(25.0)
+    assert "eval_geometry_score" not in record
+
+
+def test_eval_records_the_geometry_score(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+
+    batches = [
+        {"metrics": {"loss_conf_depth": -0.30, "loss_conf_point": -0.20}},
+        {"metrics": {"loss_conf_depth": -0.10, "loss_conf_point": -0.40}},
+    ]
+    trainer = _synthetic_trainer(tmp_path, batches, eval_steps=1)
+    trainer.model = _random_loss_model()
+    trainer._metrics_path = tmp_path / "metrics.jsonl"
+    trainer._evaluate(trainer.model, torch.device("cpu"), False, 10)
+    record = json.loads((tmp_path / "metrics.jsonl").read_text())
+    # The scorer's definition: held-out loss_all minus the two confidence terms.
+    expected = record["eval_loss_all"] - record["eval_loss_conf_depth"] - record["eval_loss_conf_point"]
+    assert record["eval_geometry_score"] == pytest.approx(expected)
+    assert record["eval_loss_conf_depth"] == pytest.approx(-0.20)
+    assert record["eval_loss_conf_point"] == pytest.approx(-0.30)
 
 
 def test_skipped_step_still_runs_the_scheduled_eval_and_save(tmp_path: Path):
