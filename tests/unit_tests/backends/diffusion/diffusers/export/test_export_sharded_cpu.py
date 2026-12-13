@@ -47,6 +47,7 @@ def _spawn(world, dims_kw, variant):
         (2, {}, "lora"),
         (2, {}, "lora_ac"),
         (2, {}, "dpo"),
+        (2, {}, "fused"),
     ],
     ids=[
         "fsdp2",
@@ -55,6 +56,7 @@ def _spawn(world, dims_kw, variant):
         "fsdp2_lora",
         "fsdp2_lora_ac",
         "fsdp2_dpo_lora_off_reference",
+        "fsdp2_fused_qkv",
     ],
 )
 def test_sharded_export_gathers_per_tensor_and_loads_in_stock(world, dims_kw, variant):
