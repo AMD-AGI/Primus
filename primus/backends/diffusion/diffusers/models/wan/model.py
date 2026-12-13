@@ -106,6 +106,13 @@ class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
         """Each block's FFN up-projection (``dim -> ffn_dim``), whose output selective AC can keep."""
         return [block.ffn.net[0].proj for block in self.blocks]
 
+    def ac_qkv_linears(self):
+        """Each block's self-attention ``to_q``, ``to_k``, ``to_v`` (three per block, in block order), whose outputs
+        selective AC can keep (``primus_diffusion_parallel.keep_qkv_outputs``)."""
+        return [
+            lin for block in self.blocks for lin in (block.attn1.to_q, block.attn1.to_k, block.attn1.to_v)
+        ]
+
     def use_ffn_down_fused(self, limit=None) -> int:
         """Run each block's FFN down-projection + gated residual as one Primus-Turbo op whose output selective AC keeps
         (``primus_diffusion_wan.ffn_down_fused``; ``models/wan/ffn_down_fused.py``). Refuses a DTensor, frozen or non-plain

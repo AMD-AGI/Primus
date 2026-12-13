@@ -13,6 +13,10 @@ Every checkpointed block is still recomputed in the backward, except for the out
   length, a text prompt) is cheap to recompute and not kept: query and key shapes must match.
 * ``keep_ffn_up_outputs``: the output of each block's FFN up-projection (``model.ac_ffn_up_linears()``), so the
   recompute skips that GEMM.
+* ``keep_qkv_outputs`` (Wan only): the outputs of each block's self-attention ``to_q`` / ``to_k`` / ``to_v``
+  (``model.ac_qkv_linears()``), routed like the FFN up-projection, so the recompute skips the three projection GEMMs.
+  The diffusers attention has three separate 5120-wide linears (no fused ``to_qkv`` as in AutoModel), so this keeps
+  three outputs per block; the first-forward report counts them per kind.
 
 Everything else is ``PREFER_RECOMPUTE``, so the backward sees the same tensors as under full AC (keeping an output is
 not approximating it). This is what AutoModel's ``primus_wan.ac_keep_self_attention`` / ``ac_keep_ffn_up`` do.
@@ -42,6 +46,9 @@ _LOG = logging.getLogger(__name__)
 SECTION = "primus_diffusion_parallel"
 KEEP_ATTENTION_KEY = f"{SECTION}.keep_self_attention_outputs"
 KEEP_FFN_UP_KEY = f"{SECTION}.keep_ffn_up_outputs"
+KEEP_QKV_KEY = f"{SECTION}.keep_qkv_outputs"
+#: ``to_q`` / ``to_k`` / ``to_v`` of each block: kept outputs per checkpointed block for ``keep_qkv_outputs``
+QKV_LINEARS_PER_BLOCK = 3
 WAN_SECTION = "primus_diffusion_wan"
 FFN_DOWN_FUSED_KEY = f"{WAN_SECTION}.ffn_down_fused"
 
@@ -96,6 +103,19 @@ def keep_options() -> "tuple[bool, bool]":
             f"{SECTION}.activation_checkpointing: true"
         )
     return attention, ffn_up
+
+
+def keep_qkv_option() -> bool:
+    """``primus_diffusion_parallel.keep_qkv_outputs`` (default off). Raises without ``activation_checkpointing``
+    (nothing would be checkpointed, so nothing kept). Separate from :func:`keep_options` so that function keeps its
+    two-value contract."""
+    if not options.flag(KEEP_QKV_KEY, False):
+        return False
+    if not options.flag(f"{SECTION}.activation_checkpointing", False):
+        raise ValueError(
+            f"{KEEP_QKV_KEY} keeps outputs of a checkpointed block: set {SECTION}.activation_checkpointing: true"
+        )
+    return True
 
 
 _turbo_import_error: "Exception | None" = None
@@ -272,17 +292,28 @@ class SelectiveContext:
         keep_ffn_up: bool,
         keep_ffn_down: bool = False,
         routed_ffn_up: bool = False,
+        routed_qkv: bool = False,
+        linear_kinds: Optional[dict] = None,
     ):
         self.keep_attention = keep_attention
         self.keep_ffn_up = keep_ffn_up
         self.keep_ffn_down = keep_ffn_down
         self.routed_ffn_up = routed_ffn_up  # the up-projections run through kept_linear (kept by op identity)
+        self.routed_qkv = routed_qkv  # self-attention to_q / to_k / to_v run through kept_linear
+        # weight shape ``(out, in)`` -> "ffn_up" | "qkv": tells the two kinds of kept_linear apart in the policy (empty:
+        # every kept_linear counts as an FFN up-projection)
+        self.linear_kinds: dict = dict(linear_kinds or {})
         self.turbo_ops: "frozenset | None" = None
         self.blocks: "int | None" = None
         self.attention_ops: "frozenset | None" = None
         self.kept_linear_ops: frozenset = frozenset()
         self.ffn_down_ops: frozenset = frozenset()
-        self.kept = {"attention": 0, "ffn_up": 0, "ffn_down": 0}  # saved outputs of the first forward
+        self.kept = {
+            "attention": 0,
+            "ffn_up": 0,
+            "ffn_down": 0,
+            "qkv": 0,
+        }  # saved outputs of the first forward
         self.regions = 0
         self.reported = False
 
@@ -296,16 +327,23 @@ class SelectiveContext:
         self.reported = True
         _log(
             f"selective AC: the first forward kept {self.kept['attention']} self-attention output(s) and "
-            f"{self.kept['ffn_up']} FFN-up output(s) and {self.kept['ffn_down']} FFN-down output(s) over "
-            f"{self.blocks} block(s) (0 for an enabled kind means the "
+            f"{self.kept['ffn_up']} FFN-up output(s) and {self.kept['ffn_down']} FFN-down output(s)"
+            + (f" and {self.kept['qkv']} qkv output(s)" if self.routed_qkv else "")
+            + f" over {self.blocks} block(s) (0 for an enabled kind means the "
             "policy does not match the running ops: nothing is saved for it)"
         )
-        # routed FFN-up and the fused FFN-down keep exactly one output per checkpointed block: any other count is a miss
-        for kind, enabled in (("ffn_up", self.routed_ffn_up), ("ffn_down", self.keep_ffn_down)):
-            if enabled and self.blocks is not None and self.kept[kind] != self.blocks:
+        # routed FFN-up and the fused FFN-down keep exactly one output per checkpointed block, qkv three: any other
+        # count is a miss
+        for kind, enabled, per_block in (
+            ("ffn_up", self.routed_ffn_up, 1),
+            ("ffn_down", self.keep_ffn_down, 1),
+            ("qkv", self.routed_qkv, QKV_LINEARS_PER_BLOCK),
+        ):
+            if enabled and self.blocks is not None and self.kept[kind] != per_block * self.blocks:
                 _warn(
-                    f"selective AC: expected {self.blocks} kept {kind} output(s) (one per checkpointed block) but the "
-                    f"first training forward kept {self.kept[kind]}: the kept op is not reached by the blocks"
+                    f"selective AC: expected {per_block * self.blocks} kept {kind} output(s) ({per_block} per "
+                    f"checkpointed block) but the first training forward kept {self.kept[kind]}: the kept op is not "
+                    "reached by the blocks"
                 )
 
     def __call__(self):
@@ -320,11 +358,12 @@ class SelectiveContext:
                 self._resolve(ATTENTION_FORWARD_OPS, strict=False) if self.keep_attention else frozenset()
             )
             # the op is registered by importing kept_linear (done by route_linears): no Turbo import for this kind
-            self.kept_linear_ops = resolve_ops(KEPT_LINEAR_OPS) if self.routed_ffn_up else frozenset()
+            routed = self.routed_ffn_up or self.routed_qkv
+            self.kept_linear_ops = resolve_ops(KEPT_LINEAR_OPS) if routed else frozenset()
             self.ffn_down_ops = self._resolve(FFN_DOWN_OPS) if self.keep_ffn_down else frozenset()
-            if self.routed_ffn_up and not self.kept_linear_ops:
+            if routed and not self.kept_linear_ops:
                 raise RuntimeError(
-                    f"{KEEP_FFN_UP_KEY}: the FFN up-projections are routed through kept_linear but "
+                    f"{KEEP_FFN_UP_KEY} / {KEEP_QKV_KEY}: the kept linears are routed through kept_linear but "
                     "primus_automodel::kept_linear is not registered: nothing would be kept"
                 )
             if self.keep_ffn_down and not self.ffn_down_ops:
@@ -345,10 +384,11 @@ class SelectiveContext:
                 if counting:
                     self.kept["attention"] += 1
                 return CheckpointPolicy.MUST_SAVE
-            # op identity only: every kept_linear in a block is an FFN up-projection
+            # op identity only: every routed kept_linear is kept; the kind (for the report) is the weight's shape
             if func in self.kept_linear_ops:
                 if counting:
-                    self.kept["ffn_up"] += 1
+                    shape = tuple(args[1].shape) if len(args) > 1 and hasattr(args[1], "shape") else None
+                    self.kept[self.linear_kinds.get(shape, "ffn_up")] += 1
                 return CheckpointPolicy.MUST_SAVE
             if func in self.ffn_down_ops:
                 if counting:
@@ -360,16 +400,30 @@ class SelectiveContext:
 
 
 def make_context_fn(
-    keep_attention: bool, keep_ffn_up: bool, keep_ffn_down: bool = False, routed_ffn_up: bool = False
+    keep_attention: bool,
+    keep_ffn_up: bool,
+    keep_ffn_down: bool = False,
+    routed_ffn_up: bool = False,
+    routed_qkv: bool = False,
+    linear_kinds: Optional[dict] = None,
 ) -> SelectiveContext:
-    return SelectiveContext(keep_attention, keep_ffn_up, keep_ffn_down, routed_ffn_up)
+    return SelectiveContext(
+        keep_attention, keep_ffn_up, keep_ffn_down, routed_ffn_up, routed_qkv, linear_kinds
+    )
 
 
-def log_options(blocks: int, keep_attention: bool, keep_ffn_up: bool, keep_ffn_down: bool = False) -> None:
+def log_options(
+    blocks: int,
+    keep_attention: bool,
+    keep_ffn_up: bool,
+    keep_ffn_down: bool = False,
+    keep_qkv: bool = False,
+) -> None:
     """One rank-0 line at build time: how many blocks are checkpointed selectively and which outputs are kept."""
     _log(
         f"selective AC: {blocks} checkpointed block(s), keep_self_attention_outputs={keep_attention}, "
         f"keep_ffn_up_outputs={keep_ffn_up}, ffn_down_fused={keep_ffn_down}"
+        + (f", keep_qkv_outputs={keep_qkv}" if keep_qkv else "")
     )
 
 
@@ -398,6 +452,7 @@ def prepare(
     keep_ffn_down: bool = False,
     checkpointed: Optional[int] = None,
     units: Optional[Sequence[Any]] = None,
+    keep_qkv: bool = False,
 ) -> SelectiveContext:
     """Route or mark the model's FFN-up linears (``ac_ffn_up_linears()``), switch on the fused FFN-down block
     (``use_ffn_down_fused()``) when asked, and return the ``context_fn``.
@@ -410,6 +465,8 @@ def prepare(
     linears / blocks must belong to the first units, in order, and a model that breaks it is refused.
     """
     routed_up = False
+    routed_qkv = False
+    kinds: dict = {}
     if checkpointed == 0:
         _log("selective AC: every block is skipped (no checkpointed block): nothing to route or fuse")
         return make_context_fn(keep_attention, False, False, False)
@@ -434,6 +491,46 @@ def prepare(
                     "keeping FFN-up outputs is not supported with tensor parallelism"
                 )
             raise ValueError(f"{KEEP_FFN_UP_KEY}: none of the FFN up-projections is a plain nn.Linear")
+        kinds[tuple(linears[0].weight.shape)] = "ffn_up"
+    if keep_qkv:
+        import torch
+
+        getter = getattr(model, "ac_qkv_linears", None)
+        if getter is None:
+            raise ValueError(f"{KEEP_QKV_KEY}: {type(model).__name__} has no ac_qkv_linears()")
+        linears = list(getter())
+        if checkpointed is not None:
+            linears = linears[: QKV_LINEARS_PER_BLOCK * checkpointed]
+        # QKV_LINEARS_PER_BLOCK linears per unit, in order: the unit list is repeated to match
+        _check_prefix_of_units(
+            None if units is None else [u for u in units for _ in range(QKV_LINEARS_PER_BLOCK)],
+            linears,
+            "self-attention q/k/v projections (ac_qkv_linears())",
+            owned=True,
+        )
+        if linears and any(_is_dtensor(getattr(m, "weight", None)) for m in linears):
+            raise ValueError(
+                f"{KEEP_QKV_KEY}: the q/k/v projection weights are DTensors (tensor parallelism); "
+                "keeping qkv outputs is not supported with tensor parallelism"
+            )
+        if linears and any(type(m) is not torch.nn.Linear for m in linears):
+            raise ValueError(
+                f"{KEEP_QKV_KEY}: a q/k/v projection is not a plain nn.Linear (quantized / LoRA)"
+            )
+        qkv_shape = tuple(linears[0].weight.shape) if linears else None
+        if qkv_shape is not None and qkv_shape in kinds:
+            raise ValueError(
+                f"{KEEP_QKV_KEY} with {KEEP_FFN_UP_KEY}: the q/k/v and FFN up-projection weights have the same shape "
+                f"{qkv_shape}, so the kept outputs cannot be counted per kind; keep one of them"
+            )
+        done = route_linears(linears)
+        routed_qkv = True
+        _log(
+            f"selective AC: keeping the outputs of {done} of {len(linears)} self-attention q/k/v projections, "
+            "routed through primus_automodel::kept_linear"
+        )
+        if qkv_shape is not None:
+            kinds[qkv_shape] = "qkv"
     if keep_ffn_down:
         enable = getattr(model, "use_ffn_down_fused", None)
         if enable is None:
@@ -445,4 +542,4 @@ def prepare(
         _log(
             f"selective AC: {blocks} block(s) run the fused FFN down-projection + gated residual (output kept)"
         )
-    return make_context_fn(keep_attention, keep_ffn_up, keep_ffn_down, routed_up)
+    return make_context_fn(keep_attention, keep_ffn_up, keep_ffn_down, routed_up, routed_qkv, kinds)
