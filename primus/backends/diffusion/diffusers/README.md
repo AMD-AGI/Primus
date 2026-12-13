@@ -282,6 +282,18 @@ the stock names) and start a new run with the other value and `model.config.load
 directory; the optimizer state and the data position are not carried over. The three op keys do not change the checkpoint
 layout.
 
+## Fused Wan attention projections (`primus_diffusion_wan.fused_qkv`)
+
+Opt-in, default off (`models/wan/fused_qkv.py`; the build hook is `distributed/projection_fusion.py`, order 150: after the
+attention backend, before quantization, LoRA, CP, AC and FSDP). Each block's self-attention `to_q/to_k/to_v` become one
+`to_qkv` and its cross-attention `to_k/to_v` one `to_kv`; the originals are deleted and the stock diffusers processor
+takes its packed path. `save_pretrained` and the weight export write the stock diffusers names (the fused rows are split
+back); a DCP resume checkpoint keeps the fused names, so a resume needs the same value (a mismatch is refused at
+resume). `keep_qkv_outputs` then keeps one output per block. Refused at setup or build: LoRA, DTensor or non-plain
+projections, I2V (`added_kv_proj_dim`), a partially fused model. Numerics: the weights round-trip bitwise; the GEMM
+regrouping changes accumulation order only, and FP8 tensorwise scaling shares one weight scale over q/k/v. See
+`kept-turbo-ops.md` for the options table.
+
 ## Wan 2.2 A14B (two timestep experts)
 
 `models/wan/a14b.py`, model name `wan2_2_a14b` (T2V; subclass of the Wan 2.1 model, same VAE, UMT5 conditioning, FSDP

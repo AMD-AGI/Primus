@@ -462,6 +462,15 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             from primus.backends.diffusion.diffusers.models.flux import fused_ops
 
             fused_ops.check_keys_at_setup()
+        from primus.backends.diffusion.diffusers.models.wan import fused_qkv
+
+        if fused_qkv.option() and lora_on:  # also refused by the build hook; this fails at setup
+            from primus.backends.diffusion.diffusers.distributed.projection_fusion import (
+                active_key,
+                lora_message,
+            )
+
+            raise ValueError(lora_message(active_key()))
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
