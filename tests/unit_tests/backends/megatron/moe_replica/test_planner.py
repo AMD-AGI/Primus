@@ -612,6 +612,30 @@ def test_node_scope_holds_for_later_microbatches(planner, slots):
         assert kept is not None and torch.equal(kept.alloc, fixed.alloc)
 
 
+@pytest.mark.parametrize("planner", ["moonep", "ultraep"])
+def test_replan_threshold_with_node_scope_is_against_the_busiest_node(planner):
+    # 2 nodes of 2 ranks, 2 experts per rank, no replicas: node 0's ranks are hot
+    nodes = [0, 0, 1, 1]
+    table = torch.full((4, 1), -1, dtype=torch.int64)
+    even = torch.zeros(4, 8, dtype=torch.int64)
+    even[0] = torch.tensor(
+        [20, 20, 20, 20, 5, 5, 5, 5]
+    )  # loads 40, 40, 10, 10: 1.6 times the mean, 1.0 the node's
+    skewed = torch.zeros(4, 8, dtype=torch.int64)
+    skewed[0] = torch.tensor([30, 30, 10, 10, 5, 5, 5, 5])  # loads 60, 20, 10, 10: 2.4 and 1.5
+    inside = node_scope(planner, nodes)
+    assert inside.node_ranks == 2
+    for counts, threshold, keep_ep, keep_node in ((even, 1.2, False, True), (skewed, 1.2, False, False)):
+        for inputs, keep in ((None, keep_ep), (PlanInputs(), keep_ep), (inside, keep_node)):
+            kept = resplit_if_balanced(counts, table, 1, 1, threshold, inputs=inputs)
+            assert (kept is not None) == keep, (counts[0].tolist(), inputs)
+    assert resplit_if_balanced(skewed, table, 1, 1, 1.5, inputs=inside) is not None
+    assert resplit_if_balanced(skewed, table, 1, 1, 1.5) is None
+    # a cross-node cost without a node scope keeps the global mean
+    costly = prepare(PlanPolicy("ultraep", cross_node_cost=4096), nodes)
+    assert costly.node_ranks == 0 and resplit_if_balanced(even, table, 1, 1, 1.2, inputs=costly) is None
+
+
 CROSS_NODE_COSTS = (0, 500, 1000, 2000, 4000, 8000, 16000, 10**9)
 
 

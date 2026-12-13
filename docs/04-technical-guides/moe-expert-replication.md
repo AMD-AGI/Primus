@@ -69,7 +69,7 @@ The cost is charged to the receiving rank only. The owner sends the weights and 
 ### When to plan: placement
 
 - **`per_step`** (default): plan at the first micro-batch of each optimizer step and keep the slots for the step. Later micro-batches re-split each expert's rows among its owner and replicas in the first plan's proportions, on the device, so no count goes back to the host. Weights move once per layer and step.
-- **`per_microbatch`**: plan every micro-batch (MoonEP's original use). It follows routing that changes every micro-batch but moves weights much more often. `moe_replica_replan_above` makes it sticky: a micro-batch first re-splits its rows among the current replicas and keeps them while the busiest rank stays within that multiple of the mean load; above it, it plans again and pushes only the changed slots.
+- **`per_microbatch`**: plan every micro-batch (MoonEP's original use). It follows routing that changes every micro-batch but moves weights much more often. `moe_replica_replan_above` makes it sticky: a micro-batch first re-splits its rows among the current replicas and keeps them while the busiest rank stays within that multiple of the mean load (with `moe_replica_scope: node` over several nodes, of the busiest node's mean load, the least replicas inside nodes can reach); above it, it plans again and pushes only the changed slots.
 
 ### Weights, gradients and the expert GEMM
 
@@ -114,7 +114,7 @@ Replication is off by default. Arguments (in the model's `overrides`, defaults i
 | `moe_replica_scope` | `ep` | `ep` places replicas anywhere in the EP group, `node` only inside the owner's node ([Inside a node or across nodes](#inside-a-node-or-across-nodes)) |
 | `moe_replica_cross_node_cost` | `null` | `ultraep`: rows a new replica on a rank outside its owner's node costs that rank; `null` is `moe_replica_cost` |
 | `moe_replica_block` | `1` | `ultraep`: quotas in multiples of this many rows (GEMM tile rows) |
-| `moe_replica_replan_above` | `0` | `per_microbatch`: keep the slots while the re-split busiest rank stays within this multiple of the mean load; `0` plans every micro-batch |
+| `moe_replica_replan_above` | `0` | `per_microbatch`: keep the slots while the re-split busiest rank stays within this multiple of the mean load (with `moe_replica_scope: node`, of the busiest node's mean load); `0` plans every micro-batch |
 | `moe_replica_async_comm` | `true` | Overlap the weight push and the gradient return; `false` makes both synchronous at their point of use |
 | `moe_replica_log_interval` | `0` | Every N plans, log on rank 0 the busiest rank's load before and after planning, the replicas and how many of them are on another node than their owner (when every EP rank sees the same ranks per node), and on GPUs rank 0's slot transfers since the previous plan |
 
