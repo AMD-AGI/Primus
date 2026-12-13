@@ -784,7 +784,8 @@ def test_needs_nodes_and_prepare(policy, nodes):
     got = prepare(policy, [0, 0, 1, 1])
     if policy.planner == "ultraep":
         want = replica_costs(4, policy.replica_cost, policy.cross_node_cost, [0, 0, 1, 1], policy.scope)
-        assert got.cost == want is not None
+        assert want is not None
+        assert got.cost == want
     else:
         assert got.cost is None  # moonep has no cost model
     # the node blocks for a node scope over several nodes; none inside one node, where node is ep
