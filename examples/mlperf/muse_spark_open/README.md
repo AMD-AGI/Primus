@@ -12,7 +12,7 @@ native Megatron backend.
 | Loss | cross entropy on the answer tokens and the end of the assistant turn, **averaged per question**: the mean over the global batch's questions of each answer's mean token loss, at any micro-batch size ([Loss](#loss)) |
 | Optimizer | AdamW (Megatron `adam`, decoupled weight decay 0.1, betas 0.9 / 0.95), cosine schedule |
 | Quality metric | TextVQA accuracy (the standard soft VQA accuracy, TextVQA's answer normalization) of greedy answers on the validation set |
-| Target | **not set yet**; the pilots so far point to about 0.87 on the whole validation set (see [Full model](#full-model-16-nodes)); `TARGET_ACCURACY` |
+| Target | **not set yet**; proposed: 0.900 on the first 1,000 validation questions at LR 1.25e-6 (every seed reaches it in 0.4-0.8 epoch; see [Full model](#full-model-16-nodes)); `TARGET_ACCURACY` |
 
 ## Status
 
@@ -20,7 +20,7 @@ native Megatron backend.
 |---|---|
 | Single node, 4-layer cut (`config_MI355X_1x8x1_cut4.sh`) | **Runs end to end** (tested on 8x MI325X): conversion with the vision tower, trainable tower, TextVQA data, evaluation by generation, MLLOG |
 | Full model, 16 nodes (`config_MI355X_16x8x1.sh`) | **Runs** on 16 x 8 MI355X: zero-shot evaluation, three one-epoch pilots, save and reload, HF export of the trained model |
-| Quality target | not set yet: zero-shot 78.96 %, one epoch at LR 5e-6 87.83 % (5,000 questions); more seeds decide it |
+| Quality target | not set yet: zero-shot 79.6 %, one epoch at LR 1.25e-6 90.0-90.8 % (4 seeds, 1,000 questions); proposed 0.900 |
 
 The checks behind the implementation (each against Hugging Face `transformers` 5.20, the
 numerical reference) are listed under [Validation](#validation).
@@ -209,17 +209,22 @@ checkpoint converted once with the vision tower:
   (bf16, one node) on the first 500: 79.94 %, Primus 80.50 %, the same answer on 472 of 500
   (the rest bf16 near ties: "KICKER" / "Kicker", "5" / "Five"). Without the short-answer
   instruction the model answers in sentences: 0 %.
-- **One epoch** (270 steps, cosine LR to 0, 10 warmup steps), accuracy on the first 1,000
-  validation questions every 54 steps:
+- **LR sweep, one epoch each** (270 steps, cosine LR to 0, 10 warmup steps, MBS 1): TextVQA
+  accuracy on the first 1,000 validation questions (zero-shot 79.6 %), every 27 or 54 steps:
 
-  | LR, seed | 54 | 108 | 162 | 216 | 270 |
-  |---|---|---|---|---|---|
-  | 5e-6, 1234 | 82.6 | 85.8 | 87.8 | 88.5 | 88.3 |
-  | 5e-6, 4321 | 83.9 | 82.2 | 87.6 | 87.9 | 87.5 |
-  | 1e-5, 1234 | 79.7 | 84.2 | 83.6 | 85.4 | 86.6 |
+  | LR | seeds | step 27 | step 54 | step 108 | step 162 | step 216 | step 270 |
+  |---|---|---|---|---|---|---|---|
+  | 1e-5 | 1234 | | 79.7 | 84.2 | 83.6 | 85.4 | 86.6 |
+  | 5e-6 | 1234, 4321, 101, 202, 303 | | 82.6-85.4 | 82.2-87.0 | 86.8-88.5 | 87.9-89.2 | 87.5-89.4 |
+  | 2.5e-6 | 1234, 4321, 101, 202 | 88.7-89.3 | 87.4-88.8 | 88.1-89.4 | 88.8-89.7 | 88.9-90.2 | 89.4-90.3 |
+  | **1.25e-6** | 1234, 4321, 101, 202 | 88.9-89.6 | 89.3-89.8 | 89.7-90.0 | 89.5-90.5 | 90.0-91.0 | **90.0-90.8** |
+  | 6.25e-7 | 1234 | 88.1 | 89.8 | 89.5 | 90.0 | 90.3 | 90.3 |
 
-  Train loss 2.77 at step 1, 0.21 over the last 27 steps (LR 5e-6). The seed 4321 run at
-  step 270: **87.83 %** on all 5,000 questions.
+  LR 1.25e-6 is the highest and the steadiest (no dip below 88.9 % after step 27, where 2.5e-6
+  dips to 87.2 %); 6.25e-7 is no better. Every 1.25e-6 seed first reaches 0.900 between steps
+  108 and 216 (0.4-0.8 epoch) and 0.895 between steps 27 and 81. Train loss at 5e-6: 2.77 at
+  step 1, 0.21 over the last 27 steps. A 5e-6 run (seed 4321) at step 270: **87.83 %** on all
+  5,000 questions, against 87.49 % on the first 1,000.
 - **Save and reload**: the step-270 save, loaded into an evaluation-only run, answers the 1,000
   questions exactly as the training run did at step 270.
 - **Save and resume** with optimizer states (20 steps, saved at step 10 to Lustre in 2.6 min;
