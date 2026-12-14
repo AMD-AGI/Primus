@@ -119,6 +119,16 @@ turbo_fp8_permute: false
 # turbo_fp8_permute, moe_router_padding_for_quantization, moe_apply_probs_on_input, expert_fc1
 # offload or moe_act recompute. docs/features/turbo_deepep_fp8_dispatch.md
 turbo_deepep_fp8_dispatch: false
+# Backward mirror of turbo_deepep_fp8_dispatch: the combine's backward casts the output gradient
+# once on the source rows (tensorwise, e5m2 under hybrid, one amax all-reduced over the EP group),
+# DeepEP dispatches the FP8 rows, they are permuted as FP8 bytes, and the experts' fc2 dgrad and
+# wgrad take them without their own amax and cast. The gradient scale becomes the EP group's.
+# Requires turbo_deepep_fp8_dispatch.
+turbo_deepep_fp8_dispatch_bwd: false
+# Start turbo_deepep_fp8_dispatch's EP amax all-reduce asynchronously on the MoE layer's input,
+# before the router, and wait for it just before the FP8 cast. Same value. Requires
+# turbo_deepep_fp8_dispatch.
+turbo_deepep_fp8_early_amax: false
 # let Turbo grouped GEMMs consume non-aligned expert token counts directly,
 # without TE Fp8Padding/Fp8Unpadding
 turbo_grouped_gemm_without_padding: false

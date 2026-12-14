@@ -137,6 +137,7 @@ from primus.backends.megatron.core.extensions.deepep_fp8_dispatch_utils import (
     FP8_DISPATCH_TURBO_KWARGS,
     FP8_DISPATCH_TURBO_SYMBOLS,
     ep_amax,
+    local_amax,
     require_turbo_internals,
 )
 from primus.core.utils.gpu_arch import is_gfx1250
@@ -2640,6 +2641,8 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
         args = get_args()
         self.offload = args.offload and "column_parallel_gemm" in args.offload_ops
         assert not self.offload, "gemm offload still have some problems"
+        # The output gradient may arrive as tensorwise FP8 (turbo_deepep_fp8_dispatch_bwd).
+        self.turbo_deepep_fp8_dispatch_bwd = getattr(args, "turbo_deepep_fp8_dispatch_bwd", False)
 
         super().__init__(
             num_gemms,
@@ -2882,14 +2885,20 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
             assert (
                 quant_config.mxfp8_scaling() or quant_config.current_scaling() or quant_config.block_scaling()
             ), "Turbo FP8 is enabled but quant config is not mxfp8, current scaling, or block scaling."
-            out = primus_turbo_torch.ops.grouped_gemm_fp8(
-                x,
-                weights,
-                m_splits,
-                trans_b=True,
-                config=quant_config.data(),
-                fuse_bgrad_accum_pattern=fuse_wgrad_accum_pattern,
-            )
+            if self.turbo_deepep_fp8_dispatch_bwd and quant_config.current_scaling():
+                # Its backward takes the FP8 output gradient the dispatcher hands it as-is.
+                out = grouped_gemm_fp8_tensorwise_fp8_grad(
+                    x, weights, m_splits, quant_config.data(), fuse_wgrad_accum_pattern
+                )
+            else:
+                out = primus_turbo_torch.ops.grouped_gemm_fp8(
+                    x,
+                    weights,
+                    m_splits,
+                    trans_b=True,
+                    config=quant_config.data(),
+                    fuse_bgrad_accum_pattern=fuse_wgrad_accum_pattern,
+                )
         elif PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled():
             quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
             assert quant_config.mxfp4_scaling(), "Turbo FP4 is enabled but quant config is not mxfp4."
@@ -3003,6 +3012,30 @@ class PrimusTurboRowParallelGroupedLinear(PrimusTurboGroupedLinear):
         """Same as TERowParallelGroupedLinear: one key per weight, experts on the EP axis."""
         tp_axis_map = {f"{gemm_idx}.weight": 1 for gemm_idx in range(self.num_gemms)}
         return super()._sharded_state_dict_grouped(tp_axis_map, prefix, sharded_offsets, metadata)
+
+
+def _fp8_cast_rows(x: torch.Tensor, amax: torch.Tensor, quantize_dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Tensorwise FP8 cast of ``x`` with the scale of ``amax``; hidden zero-padded to the grouped-GEMM K pitch."""
+    from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
+        quantize_fp8_tensorwise_pad_impl,
+    )
+
+    return quantize_fp8_tensorwise_pad_impl(
+        x, quantize_dtype, k_align=_TURBO_FP8_PAD_ALIGN, amax_partials=amax
+    )
+
+
+def _tensorwise_fp8(data, scale_inv, rows, hidden_size, orig_dtype, dest_dtype):
+    """Tensorwise ``QuantizedTensor`` over FP8 rows whose K padding runs past ``hidden_size``."""
+    return PrimusTurboQuantizedTensor(
+        data,
+        scale_inv,
+        shape=torch.Size((rows, hidden_size)),
+        orig_dtype=orig_dtype,
+        dest_dtype=dest_dtype,
+        granularity=ScalingGranularity.TENSORWISE,
+        quantized_axis=-1,
+    )
 
 
 class _FP8DeepEPDispatch(torch.autograd.Function):
@@ -3198,6 +3231,236 @@ class _FP8Permute(torch.autograd.Function):
         return grad_tokens, grad_probs, None, None, None, None, None
 
 
+class _FP8GradDeepEPCombine(torch.autograd.Function):
+    """DeepEP combine whose backward dispatches the output gradient as tensorwise FP8 rows.
+
+    Forward is Turbo's BF16 combine. Backward (the mirror of ``_FP8DeepEPDispatch``): the abs-max
+    of the source gradient rows is all-reduced (MAX) over the EP group, the rows are cast once to
+    ``grad_dtype`` with that scale, and DeepEP dispatches the FP8 bytes with the forward's cached
+    handle. The received rows reach the unpermute's backward as a tensorwise ``QuantizedTensor``.
+    """
+
+    @staticmethod
+    def forward(ctx, x, group, handle, async_finish, allocate_on_comm_stream, grad_dtype):
+        from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
+            moe_combine_impl,
+        )
+
+        combined, _ = moe_combine_impl(
+            x, group, handle, async_finish=async_finish, allocate_on_comm_stream=allocate_on_comm_stream
+        )
+        ctx.group = group
+        ctx.handle = handle
+        ctx.async_finish = async_finish
+        ctx.allocate_on_comm_stream = allocate_on_comm_stream
+        ctx.grad_dtype = grad_dtype
+        return combined
+
+    @staticmethod
+    def backward(ctx, grad_combined):
+        from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
+            moe_dispatch_impl,
+        )
+
+        grad_combined = grad_combined.contiguous()
+        amax = ep_amax(grad_combined, ctx.group)
+        grad_fp8, scale_inv = _fp8_cast_rows(grad_combined, amax, ctx.grad_dtype)
+        recv_fp8, _, _, _, _ = moe_dispatch_impl(
+            grad_fp8,
+            ctx.group,
+            ctx.handle,
+            async_finish=ctx.async_finish,
+            allocate_on_comm_stream=ctx.allocate_on_comm_stream,
+        )
+        grad_x = _tensorwise_fp8(
+            recv_fp8,
+            scale_inv,
+            recv_fp8.shape[0],
+            grad_combined.shape[-1],
+            grad_combined.dtype,
+            ctx.grad_dtype,
+        )
+        return grad_x, None, None, None, None, None
+
+
+class _FP8GradUnpermute(torch.autograd.Function):
+    """TURBO unpermute whose backward permutes an FP8 gradient as bytes.
+
+    Forward is the BF16 unpermute (Turbo's ``moe_unpermute`` without probs). Backward takes the
+    tensorwise ``QuantizedTensor`` that ``_FP8GradDeepEPCombine`` dispatched and returns the
+    permuted FP8 rows (byte copies, padding rows zero) as a ``QuantizedTensor`` under the same
+    scale, which the experts' FP8 grouped GEMM (``_FP8GroupedGemmTensorGradFunc``) or fused grouped
+    MLP take as their output gradient without an amax or a cast. A BF16 gradient takes the BF16
+    permute, as in Turbo.
+    """
+
+    @staticmethod
+    def forward(ctx, permuted, row_id_map, restore_shape, num_local_experts, pad_multiple):
+        from primus_turbo.pytorch.core.backend import BackendType
+        from primus_turbo.pytorch.kernels.moe.moe_permute_impl import moe_unpermute_impl
+
+        num_dispatched, hidden_size = int(restore_shape[0]), int(restore_shape[1])
+        out, _ = moe_unpermute_impl(
+            BackendType.TURBO,
+            permuted,
+            row_id_map,
+            None,
+            num_dispatched,
+            num_local_experts,
+            hidden_size,
+            None,
+            0,
+            None,
+        )
+        ctx.save_for_backward(row_id_map)
+        ctx.num_permuted = permuted.shape[0]
+        ctx.hidden_size = hidden_size
+        ctx.num_local_experts = num_local_experts
+        ctx.pad_multiple = pad_multiple
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        from primus_turbo.pytorch.core.backend import BackendType
+        from primus_turbo.pytorch.kernels.moe.moe_permute_impl import moe_permute_impl
+
+        (row_id_map,) = ctx.saved_tensors
+        is_fp8 = isinstance(grad_out, PrimusTurboQuantizedTensor)
+        tokens = grad_out._data if is_fp8 else grad_out.contiguous()
+        permuted, _, _ = moe_permute_impl(
+            BackendType.TURBO,
+            tokens,
+            row_id_map,
+            None,  # num_dispatched_tokens
+            ctx.num_permuted,
+            ctx.num_local_experts,
+            int(tokens.shape[-1]),
+            ctx.pad_multiple,
+            None,  # scaling_factor
+            None,  # probs
+            0,  # scales_per_token
+            is_fp8,  # use_fp8
+            0,  # probs_topk_stride
+        )
+        if is_fp8:
+            permuted = _tensorwise_fp8(
+                permuted,
+                grad_out._scale_inv,
+                ctx.num_permuted,
+                ctx.hidden_size,
+                grad_out.dtype,
+                grad_out._dest_dtype,
+            )
+        return permuted, None, None, None, None
+
+
+def _fp8_grouped_gemm_tensor_grad_func():
+    """Turbo's tensorwise FP8 grouped GEMM whose backward also takes a tensorwise FP8 ``grad_out``.
+
+    Forward is Turbo's ``FP8GroupedGemmTensorFunc.forward``. Backward is Turbo's, except that a
+    ``QuantizedTensor`` gradient (from ``_FP8GradUnpermute``) is used as-is for dgrad and the
+    variable-K wgrad instead of being quantized (amax + cast) again. Built on first use, since
+    Turbo builds without the class keep the module importable.
+    """
+    global _FP8_GROUPED_GEMM_TENSOR_GRAD_FUNC
+    if _FP8_GROUPED_GEMM_TENSOR_GRAD_FUNC is not None:
+        return _FP8_GROUPED_GEMM_TENSOR_GRAD_FUNC
+
+    from primus_turbo.pytorch.core.backend import BackendType
+    from primus_turbo.pytorch.core.quantized_tensor import check_quantized_tensor
+    from primus_turbo.pytorch.core.utils import is_gfx950
+    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp8_impl import (
+        grouped_gemm_fp8_impl,
+    )
+    from primus_turbo.pytorch.ops.grouped_gemm_fp8 import (
+        FP8GroupedGemmTensorFunc,
+        _grouped_gemm_fp8_variable_k_impl_wrapper,
+    )
+    from primus_turbo.pytorch.ops.utils import _get_fp8_dtype
+
+    class _FP8GroupedGemmTensorGradFunc(FP8GroupedGemmTensorFunc):
+        @staticmethod
+        def backward(ctx, grad_out):
+            if not isinstance(grad_out, PrimusTurboQuantizedTensor):
+                return FP8GroupedGemmTensorFunc.backward(ctx, grad_out)
+
+            a_fp8, b_fp8, a_scale_inv, b_scale_inv, group_lens, group_offs = ctx.saved_tensors
+            k_real, n_real = ctx.k_real, ctx.n_real
+            k_pitch = a_fp8.shape[-1]
+            n_pitch = b_fp8.shape[-2] if ctx.trans_b else b_fp8.shape[-1]
+            default_backend = BackendType.FLYDSL.value if is_gfx950() else BackendType.TRITON.value
+
+            check_quantized_tensor(grad_out, ctx.config)
+            expected = _get_fp8_dtype(ctx.config.format, False)
+            assert grad_out.real_dtype == expected, f"FP8 grad_out dtype {grad_out.real_dtype} != {expected}"
+            go_qdata, go_scale_inv = grad_out._data, grad_out._scale_inv
+            assert go_qdata.shape[-1] == n_pitch, f"FP8 grad_out pitch {go_qdata.shape[-1]} != {n_pitch}"
+
+            grad_a = grouped_gemm_fp8_impl(
+                go_qdata,
+                b_fp8,
+                go_scale_inv,
+                b_scale_inv,
+                group_lens,
+                group_offs,
+                trans_a=False,
+                trans_b=not ctx.trans_b,
+                out_dtype=ctx.out_dtype,
+                granularity=ctx.config.granularity.value,
+                num_cu=ctx.num_cu,
+                default_backend=default_backend,
+                n_real=(k_real if k_real != k_pitch else None),
+            )
+            grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
+                a_fp8,
+                go_qdata,
+                a_scale_inv,
+                go_scale_inv,
+                group_lens,
+                group_offs,
+                trans_a=not ctx.trans_a,
+                trans_b=False,
+                trans_c=ctx.trans_b,
+                out_dtype=ctx.out_dtype,
+                granularity=ctx.config.granularity.value,
+                num_cu=ctx.num_cu,
+                default_backend=default_backend,
+                inplace_add_to_out=ctx.fuse_bgrad_accum,
+                out=ctx.main_grad,
+                m_real=(n_real if n_real != n_pitch else None),
+                n_real=(k_real if k_real != k_pitch else None),
+            )
+            return grad_a, grad_b, None, None, None, None, None, None, None, None, None
+
+    _FP8_GROUPED_GEMM_TENSOR_GRAD_FUNC = _FP8GroupedGemmTensorGradFunc
+    return _FP8GroupedGemmTensorGradFunc
+
+
+_FP8_GROUPED_GEMM_TENSOR_GRAD_FUNC = None
+
+
+def grouped_gemm_fp8_tensorwise_fp8_grad(x, weights, group_lens, config, fuse_bgrad_accum_pattern=None):
+    """``primus_turbo.ops.grouped_gemm_fp8`` (tensorwise, ``trans_b``) whose backward takes an FP8 grad_out."""
+    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
+        group_offs_from_lens,
+    )
+
+    w = weights.data if isinstance(weights, PrimusTurboQuantizedTensorPair) else weights
+    return _fp8_grouped_gemm_tensor_grad_func().apply(
+        x,
+        w,
+        None,
+        None,
+        group_lens,
+        group_offs_from_lens(group_lens),
+        True,
+        torch.promote_types(x.dtype, w.dtype),
+        config,
+        None,
+        fuse_bgrad_accum_pattern,
+    )
+
+
 class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
     """
     PrimusTurbo token dispatcher using DeepEP.
@@ -3301,6 +3564,10 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
                 raise ValueError(
                     f"turbo_deepep_fp8_dispatch permutes with the TURBO backend; the dispatcher uses {permute_backend}."
                 )
+        self.turbo_deepep_fp8_dispatch_bwd = getattr(args, "turbo_deepep_fp8_dispatch_bwd", False)
+        self.turbo_deepep_fp8_early_amax = getattr(args, "turbo_deepep_fp8_early_amax", False)
+        # (amax, work) of the EP amax all-reduce started in start_fp8_dispatch_amax, or None
+        self._pending_fp8_amax = None
 
     @staticmethod
     def _tensorwise_fp8_dtypes(enabled: bool):
@@ -3326,6 +3593,35 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         """FP8 dtype of the dispatched tokens under ``turbo_deepep_fp8_dispatch``, or None (a layer
         outside Turbo FP8 tensorwise keeps the BF16 dispatch)."""
         return self._tensorwise_fp8_dtypes(self.turbo_deepep_fp8_dispatch)[0]
+
+    def _fp8_grad_dispatch_dtype(self):
+        """FP8 dtype of the dispatched output gradient under ``turbo_deepep_fp8_dispatch_bwd``, or None.
+
+        Only when this layer call dispatched FP8 in the forward (same recipe condition): the
+        gradient takes the recipe's backward dtype (e5m2 under the hybrid recipe).
+        """
+        if not self.turbo_deepep_fp8_dispatch_bwd or self._fp8_dispatch_dtype() is None:
+            return None
+        from primus_turbo.pytorch.ops.utils import _get_fp8_dtype
+
+        quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
+        return _get_fp8_dtype(quant_config.data().format, False)
+
+    def start_fp8_dispatch_amax(self, hidden_states: torch.Tensor) -> None:
+        """Start the EP amax all-reduce of the tokens ``token_dispatch`` will cast, asynchronously.
+
+        Called with the MoE layer's input before the router (``turbo_deepep_fp8_early_amax``), so the
+        all-reduce runs on the communication stream while the router and the dispatch preprocessing
+        run; ``token_dispatch`` waits on it just before the cast. The value is the same as the
+        all-reduce ``token_dispatch`` issues itself: the tokens are this input, only reshaped.
+        """
+        if not self.turbo_deepep_fp8_early_amax or self._fp8_dispatch_dtype() is None:
+            return
+        amax = local_amax(hidden_states)
+        work = dist.all_reduce(
+            amax, op=dist.ReduceOp.MAX, group=self.deepep_dispatcher.tp_ep_group, async_op=True
+        )
+        self._pending_fp8_amax = (hidden_states.data_ptr(), hidden_states.numel(), amax, work)
 
     def dispatch_preprocess(
         self,
@@ -3403,7 +3699,14 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             return self.deepep_dispatcher._exec_dispatch(hidden_states, probs)
 
         dd = self.deepep_dispatcher
-        amax = ep_amax(hidden_states, dd.tp_ep_group)
+        pending, self._pending_fp8_amax = self._pending_fp8_amax, None
+        if pending is not None and pending[:2] == (hidden_states.data_ptr(), hidden_states.numel()):
+            amax, work = pending[2:]
+            work.wait()
+        else:
+            if pending is not None:
+                pending[3].wait()
+            amax = ep_amax(hidden_states, dd.tp_ep_group)
         (
             dispatched_tokens,
             dd.dispatched_indices,
@@ -3494,6 +3797,16 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         This method restores the hidden states to their original ordering before expert processing
         by using the communication manager's restoration function.
         """
+        if self._fp8_grad_dispatch_dtype() is not None:
+            # FP8 output-gradient dispatch (turbo_deepep_fp8_dispatch_bwd): backward permutes FP8 bytes.
+            dd = self.deepep_dispatcher
+            return _FP8GradUnpermute.apply(
+                hidden_states,
+                dd.row_id_map,
+                dd.hidden_shape_before_permute,
+                dd.num_local_experts,
+                dd.pad_multiple,
+            )
         _, grad_quantize_dtype = self._fp8_permute_dtypes()
         if grad_quantize_dtype is None:
             hidden_states = self.deepep_dispatcher._pre_combine(hidden_states)
@@ -3521,7 +3834,25 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         Returns:
             Combined tokens after fused un-permutation and communication.
         """
-        combined_tokens = self.deepep_dispatcher._exec_combine(hidden_states)
+        grad_dtype = self._fp8_grad_dispatch_dtype()
+        if grad_dtype is None:
+            return self.deepep_dispatcher._exec_combine(hidden_states)
+
+        # turbo_deepep_fp8_dispatch_bwd: the combine's backward dispatches the gradient as FP8 rows.
+        dd = self.deepep_dispatcher
+        combined_tokens = _FP8GradDeepEPCombine.apply(
+            hidden_states,
+            dd.tp_ep_group,
+            dd.handle,
+            dd.deepep_async_finish,
+            dd.deepep_allocate_on_comm_stream,
+            grad_dtype,
+        )
+        # As Turbo's _exec_combine: a second combine without re-dispatch must fail loudly.
+        dd.handle = None
+        dd.row_id_map = None
+        dd.dispatched_indices = None
+        dd.token_indices = None
         return combined_tokens
 
     def combine_postprocess(self, hidden_states: torch.Tensor):
