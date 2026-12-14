@@ -36,7 +36,7 @@ def _load():
 
 def _eager(y, w, p, eps):
     # independent of the module: scale, round, normalize in fp32, round, prob, round
-    s = (y.double() * (1 + w.double())).to(y.dtype).double()
+    s = (y.double() * (w.double() + 1).to(w.dtype).double()).to(y.dtype).double()  # 1 + w in w's dtype (HF)
     n = (s / torch.sqrt((s * s).mean(-1, keepdim=True) + eps)).to(y.dtype).double()
     return (n * p.double()[:, None]).to(y.dtype)
 

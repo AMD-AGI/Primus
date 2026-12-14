@@ -164,6 +164,24 @@ def _router_bf16x3_logits(x, weight, bias):
     return _RouterBF16x3.apply(x, weight)
 
 
+# HF normalizes the top-k sigmoid weights by ``sum + 1e-15`` (``norm_topk_prob_eps``; also
+# torchtitan's 816B flavor, ``route_norm_epsilon``); Megatron's
+# ``topk_routing_with_score_function`` adds 1e-20.
+HF_TOPK_NORM_EPS = 1e-15
+MEGATRON_TOPK_NORM_EPS = 1e-20
+
+
+def hf_topk_norm_eps(logits: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor) -> torch.Tensor:
+    """Megatron's sigmoid top-k probs ``s / (S + 1e-20)`` as HF's ``s / (S + 1e-15)``: times
+    ``(S + 1e-20) / (S + 1e-15)``, ``S`` the token's sum of its selected sigmoid scores. In fp32
+    the factor is exactly 1.0 unless ``S`` is below ~1e-8 (every selected expert's logit below
+    about -20), so the probs are unchanged bit for bit in practice; the formula is HF's."""
+    scores = torch.sigmoid(logits.float())
+    total = (scores * routing_map).sum(dim=-1, keepdim=True)
+    factor = (total + MEGATRON_TOPK_NORM_EPS) / (total + HF_TOPK_NORM_EPS)
+    return (probs.float() * factor).type_as(probs)
+
+
 class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
     """Sigmoid top-k router; logits = linear * ``moe_router_output_multiplier``, computed in
     fp32 (fp64 when ``moe_router_dtype == 'fp64'``; bf16 / unset run fp32, like HF).
@@ -199,8 +217,16 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
                 self.__dict__["_use_primus_routing"] = use_primus
         if PrimusTopKRouter is not None and not use_primus:
             # skip PrimusTopKRouter in the MRO: the upstream TopKRouter.routing
-            return super(PrimusTopKRouter, self).routing(logits, **kwargs)
-        return super().routing(logits, **kwargs)
+            probs, routing_map = super(PrimusTopKRouter, self).routing(logits, **kwargs)
+        else:
+            probs, routing_map = super().routing(logits, **kwargs)
+        if (
+            getattr(self, "score_function", None) == "sigmoid"
+            and getattr(self, "topk", 1) > 1
+            and routing_map.shape == logits.shape
+        ):
+            probs = hf_topk_norm_eps(logits, probs, routing_map)
+        return probs, routing_map
 
     def _router_dtype(self):
         # HF computes the router logits in fp32; fp64 is honoured, bf16 / None fall back to fp32.

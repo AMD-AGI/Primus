@@ -11,7 +11,7 @@
 * vocab padding of the converter = Megatron's training padding;
 * the HF -> mcore weight mapping on a tiny random checkpoint (gated qkv packing,
   grouped expert keys, every text tensor consumed, the vision and audio towers skipped);
-* the norms (cast before ``1 + w``) and the residual gate against plain formulas.
+* the norms (``1 + w`` in the weight's dtype, as HF) and the residual gate against plain formulas.
 """
 
 import json
@@ -919,14 +919,18 @@ def test_unknown_hf_prefix_is_rejected():
 
 
 # ---------------------------------------------------------------- norms and gate
-def test_centered_norm_casts_weight_before_adding_one():
+def test_centered_norm_forms_one_plus_w_in_the_weight_dtype():
+    # HF: (1.0 + self.weight).float(); in a bf16 model 1 + 1e-3 rounds to 1.0
+    x = torch.randn(2, 4)
+    plain = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5)
     norm = MuseSparkCenteredRMSNorm(hidden_size=4, eps=1e-5).to(torch.bfloat16)
     with torch.no_grad():
-        norm.weight.fill_(1e-3)  # 1 + 1e-3 rounds to 1.0 in bf16
-    x = torch.randn(2, 4)
-    ref = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * (1 + norm.weight.float())
-    torch.testing.assert_close(norm(x), ref)
-    assert not torch.allclose(norm(x), x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5))
+        norm.weight.fill_(1e-3)
+    torch.testing.assert_close(norm(x), plain)
+    norm32 = MuseSparkCenteredRMSNorm(hidden_size=4, eps=1e-5)  # fp32 weight: 1 + 1e-3 kept
+    with torch.no_grad():
+        norm32.weight.fill_(1e-3)
+    torch.testing.assert_close(norm32(x), plain * (1 + 1e-3))
 
 
 def test_input_scaled_norm():

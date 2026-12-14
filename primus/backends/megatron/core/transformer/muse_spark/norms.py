@@ -30,6 +30,7 @@ from primus.backends.megatron.core.models.muse_spark.model_types import (
     mark_muse_spark_param,
 )
 from primus.backends.megatron.core.transformer.muse_spark.centered_norm import (
+    centered_gain,
     centered_rms_norm,
     weighted_rms_norm,
 )
@@ -190,12 +191,13 @@ class MuseSparkCenteredRMSNorm(_ZeroInitRMSNorm):
                 out = centered_norm_accum(x, self.weight, self.eps)
                 if out is not None:
                     return out
-            return compiled(centered_norm_math)(x, self.weight, self.eps)
+            return compiled(centered_norm_math)(x, centered_gain(self.weight), self.eps)
         return centered_rms_norm(x, self.weight, self.eps, self.fused)
 
 
 class MuseSparkInputScaledRMSNorm(_ZeroInitRMSNorm):
     """``norm(round(x * (1 + w)))``: scale first, round to the input dtype, then normalize.
+    ``1 + w`` is formed in the weight's dtype as in HF (``centered_gain``).
 
     On GPU this runs as the fused post-expert-norm Triton kernel without routing probs
     (``probs=None``: the norm alone), one forward and one backward kernel instead of about six
@@ -215,7 +217,7 @@ class MuseSparkInputScaledRMSNorm(_ZeroInitRMSNorm):
                 # probs=None: the norm alone (no ones tensor, no prob load, no dp in backward)
                 accum = {"accum_main_grad": True} if self.wgrad_accum else {}
                 return post_expert_norm_probs(rows, self.weight, None, self.eps, **accum).view(x.shape)
-        out = (x.float() * (1.0 + self.weight.float())).type_as(x)
+        out = (x.float() * centered_gain(self.weight)).type_as(x)
         return _rms(out, self.eps)  # out is in x.dtype; _rms normalizes in fp32 and rounds back
 
 
@@ -302,16 +304,17 @@ class MuseSparkGatedResidual(nn.Module):
     def gated(self, branch: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
         if self.compile and branch.is_cuda:
             post_weight = getattr(self.post_norm, "weight", None)
+            post_gain = None if post_weight is None else centered_gain(post_weight)
             nxt = self.__dict__.get("_next_norm")
             if nxt is not None and _next_norm_weight_ready(nxt, residual):
                 h, y = compiled(gated_residual_norm_math)(
                     branch,
                     residual,
                     self.gate,
-                    post_weight,
+                    post_gain,
                     self.temperature,
                     self.post_norm.eps,
-                    nxt.weight,
+                    centered_gain(nxt.weight),
                     nxt.eps,
                 )
                 nxt.__dict__["_handed_output"] = (h, y)
@@ -323,7 +326,7 @@ class MuseSparkGatedResidual(nn.Module):
                 if out is not None:
                     return out
             return compiled(gated_residual_math)(
-                branch, residual, self.gate, post_weight, self.temperature, self.post_norm.eps
+                branch, residual, self.gate, post_gain, self.temperature, self.post_norm.eps
             )
         branch = self.post_norm(branch)
         alpha, beta = residual_gate_coeffs(self.gate, self.temperature)
