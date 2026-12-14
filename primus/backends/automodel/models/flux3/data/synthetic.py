@@ -1,0 +1,252 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+"""Synthetic FLUX.3 Image Klein text-to-image dataloader.
+
+WHY A DATACLASS AND NOT A REGISTRY ENTRY:
+  The AutoModel diffusion recipe resolves ``data.dataloader`` through a closed
+  registry keyed by the builder's dotted path. Anything not in that registry falls
+  through to the target itself, and is accepted if and only if it is a dataclass
+  exposing ``build()`` with the expected signature. Every field has to be a plain
+  YAML scalar, because the recipe validates the config keys against the fields.
+
+WHAT IT PRODUCES -- the keys the ``flux3`` adapter reads from the post-collate
+batch of AutoModel's text-to-image cache loader for a FLUX.3 cache, at matched
+shapes and dtypes:
+
+  - ``image_latents``    ``[B, 128, grid_h, grid_w]``  fp32, the x0 the pipeline noises
+  - ``text_embeddings``  ``[B, text_seq_len, 20480]``  fp16 Qwen3-VL features
+  - ``data_type``        ``"image"``
+
+  The stock batch also carries ``text_attention_mask`` and ``metadata``, which
+  nothing in training reads, so they are left out.
+
+  The FLUX.3 latent is already 2x2-patchified and normalized by the processor, so
+  ``grid_h`` and ``grid_w`` are the res/16 token grid itself (64 x 64 at 1024 px),
+  unlike FLUX.1's res/8 latent. The adapter packs and builds the position ids.
+
+WHY THE TEXT LENGTH IS A MULTIPLE OF 80:
+  The FLUX.3 text encoding right-pads every caption to a multiple of 80 tokens and
+  leaves the padding visible to the transformer (no attention mask reaches it), so
+  the text width is one of those multiples and only the width changes the work.
+
+WHY THE DATASET IS FIXED RATHER THAN RANDOM PER STEP:
+  Each index generates the same tensors every epoch from a per-index seed, and
+  each sample gets its own conditioning, so a correctly wired model memorizes the
+  samples and the loss trends down. ``share_text_features`` gives every sample the
+  same text buffer, which removes that signal; it exists for throughput runs only.
+
+WHY A STATEFUL DATALOADER:
+  The recipe checkpoints a dataloader's position only when it is a torchdata
+  ``StatefulDataLoader``; the step scheduler itself keeps just the step and the
+  epoch. With a plain ``DataLoader`` a run resumed mid-epoch starts that epoch's
+  batches from the beginning, and from then on trains on a different sequence
+  than the run it continues.
+
+This loader is text-to-image only: it never emits ``context_latents``, so the
+model's reference-image stream receives no gradient in a run that uses it.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+
+import torch
+from torch.utils.data import Dataset, DistributedSampler
+from torchdata.stateful_dataloader import StatefulDataLoader
+
+logger = logging.getLogger(__name__)
+
+# The Qwen3-VL feature width the transformer expects (joint_attention_dim) and
+# the token block the text encoding pads to.
+TEXT_FEATURES_DIM = 20480
+TEXT_TOKEN_MULTIPLE = 80
+LATENT_CHANNELS = 128
+
+
+def _dataloader_build(**kwargs):
+    """AutoModel's build result, imported here so the module loads without AutoModel."""
+    from nemo_automodel.components.datasets.diffusion.loader import (
+        DiffusionDataloaderBuild,
+    )
+
+    return DiffusionDataloaderBuild(**kwargs)
+
+
+class SyntheticFlux3Dataset(Dataset):
+    """Deterministic synthetic samples: token-grid latents plus text features."""
+
+    def __init__(
+        self,
+        *,
+        num_samples: int,
+        in_channels: int,
+        grid_h: int,
+        grid_w: int,
+        text_seq_len: int,
+        text_dim: int,
+        feature_scale: float,
+        latent_scale: float,
+        seed: int,
+        share_text_features: bool = False,
+    ) -> None:
+        sizes = {
+            "num_samples": num_samples,
+            "in_channels": in_channels,
+            "grid_h": grid_h,
+            "grid_w": grid_w,
+            "text_seq_len": text_seq_len,
+            "text_dim": text_dim,
+        }
+        for name, value in sizes.items():
+            if int(value) < 1:
+                raise ValueError(f"{name} must be at least 1, got {value}")
+        if int(text_seq_len) % TEXT_TOKEN_MULTIPLE:
+            raise ValueError(
+                f"text_seq_len={text_seq_len} is not a multiple of {TEXT_TOKEN_MULTIPLE}; the FLUX.3 "
+                "text encoding pads every caption to one, so no real cache has this width"
+            )
+        self.num_samples = int(num_samples)
+        self.in_channels = int(in_channels)
+        self.grid_h = int(grid_h)
+        self.grid_w = int(grid_w)
+        self.text_seq_len = int(text_seq_len)
+        self.text_dim = int(text_dim)
+        self.feature_scale = float(feature_scale)
+        self.latent_scale = float(latent_scale)
+        self.seed = int(seed)
+        self.share_text_features = bool(share_text_features)
+        self._shared_text: Optional[torch.Tensor] = None
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def _text(self, generator: torch.Generator) -> torch.Tensor:
+        features = self.feature_scale * torch.randn(
+            self.text_seq_len, self.text_dim, dtype=torch.float32, generator=generator
+        )
+        return features.to(torch.float16)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        generator = torch.Generator().manual_seed(self.seed + int(idx))
+        image_latents = self.latent_scale * torch.randn(
+            self.in_channels, self.grid_h, self.grid_w, dtype=torch.float32, generator=generator
+        )
+        if self.share_text_features:
+            if self._shared_text is None:
+                self._shared_text = self._text(torch.Generator().manual_seed(self.seed))
+            text_embeddings = self._shared_text
+        else:
+            text_embeddings = self._text(generator)
+        return {"image_latents": image_latents, "text_embeddings": text_embeddings}
+
+
+def _collate(batch: List[Dict[str, torch.Tensor]]) -> Dict[str, object]:
+    return {
+        "image_latents": torch.stack([b["image_latents"] for b in batch], dim=0),
+        "text_embeddings": torch.stack([b["text_embeddings"] for b in batch], dim=0),
+        "data_type": "image",
+    }
+
+
+@dataclass
+class SyntheticFlux3DataloaderConfig:
+    """Construction-time config, selected from YAML by dotted path::
+
+        data:
+          dataloader:
+            _target_: primus.backends.automodel.models.flux3.data.synthetic.SyntheticFlux3DataloaderConfig
+            num_samples: 2048
+            grid_h: 64            # the res/16 token grid: 64 at 1024 px
+            grid_w: 64
+            text_seq_len: 160     # a multiple of 80
+
+    The runtime values -- data-parallel rank, world size and batch size -- are
+    arguments to :meth:`build`, not fields, because the recipe supplies them.
+    """
+
+    num_samples: int = 2048
+    in_channels: int = LATENT_CHANNELS
+    grid_h: int = 64
+    grid_w: int = 64
+    text_seq_len: int = 160
+    text_dim: int = TEXT_FEATURES_DIM
+    feature_scale: float = 0.1
+    latent_scale: float = 1.0
+    seed: int = 1234
+    shuffle: bool = True
+    # A short final batch changes the shapes and recompiles.
+    drop_last: bool = True
+    num_workers: int = 2
+    pin_memory: bool = True
+    # One text buffer for every sample. At 20480 features a fresh one per sample
+    # costs more CPU than the step costs GPU, so a throughput run would measure the
+    # loader. It removes the overfit signal; never set it for a run that reads the loss.
+    share_text_features: bool = False
+
+    def build(self, *, dp_rank: int, dp_world_size: int, batch_size: int):
+        dataset = SyntheticFlux3Dataset(
+            num_samples=self.num_samples,
+            in_channels=self.in_channels,
+            grid_h=self.grid_h,
+            grid_w=self.grid_w,
+            text_seq_len=self.text_seq_len,
+            text_dim=self.text_dim,
+            feature_scale=self.feature_scale,
+            latent_scale=self.latent_scale,
+            seed=self.seed,
+            share_text_features=self.share_text_features,
+        )
+
+        sampler = None
+        if dp_world_size > 1:
+            sampler = DistributedSampler(
+                dataset,
+                num_replicas=dp_world_size,
+                rank=dp_rank,
+                shuffle=self.shuffle,
+                drop_last=self.drop_last,
+            )
+
+        dataloader = StatefulDataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=(sampler is None and self.shuffle),
+            sampler=sampler,
+            num_workers=self.num_workers,
+            collate_fn=_collate,
+            pin_memory=self.pin_memory,
+            drop_last=self.drop_last,
+        )
+        if len(dataloader) == 0:
+            raise ValueError(
+                f"the synthetic loader gives rank {dp_rank} no batch: {len(dataset)} samples "
+                f"over {dp_world_size} rank(s) at batch size {batch_size} with "
+                f"drop_last={self.drop_last}. Raise num_samples to at least "
+                f"{dp_world_size * batch_size}."
+            )
+        logger.info(
+            "[SyntheticFlux3] %d samples, latents %dx%dx%d (%d image tokens), text %dx%d "
+            "(rank %d/%d, batch %d, %d batches per rank)",
+            len(dataset),
+            self.in_channels,
+            self.grid_h,
+            self.grid_w,
+            self.grid_h * self.grid_w,
+            self.text_seq_len,
+            self.text_dim,
+            dp_rank,
+            dp_world_size,
+            batch_size,
+            len(dataloader),
+        )
+        if self.share_text_features:
+            logger.warning(
+                "[SyntheticFlux3] share_text_features is on, so every sample has identical "
+                "conditioning. The overfit loss-decrease signal is not meaningful in this "
+                "configuration."
+            )
+        return _dataloader_build(dataloader=dataloader, sampler=sampler)

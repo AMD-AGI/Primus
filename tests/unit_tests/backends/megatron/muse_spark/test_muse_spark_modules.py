@@ -52,6 +52,53 @@ def test_router_weight_built_in_bf16_is_promoted():
     assert r.weight.dtype == torch.float32
 
 
+@pytest.mark.parametrize("use_turbo_gemm", [False, True])
+def test_latent_projection_class_follows_use_turbo_gemm(monkeypatch, use_turbo_gemm):
+    """The MoE latent projections are built on Primus-Turbo's linear when the dense linears are (use_turbo_gemm):
+    Megatron hard-codes TELinear for them, which stays BF16 where only Primus-Turbo quantizes (MXFP8 on gfx1250).
+    """
+    import megatron.training
+
+    from primus.backends.megatron.core.transformer.muse_spark import moe
+
+    monkeypatch.setattr(megatron.training, "get_args", lambda: SimpleNamespace(use_turbo_gemm=use_turbo_gemm))
+    if not use_turbo_gemm:
+        assert moe._turbo_latent_linear_cls() is None
+        return
+    pytest.importorskip("primus_turbo")
+    try:
+        cls = moe._turbo_latent_linear_cls()
+    except ImportError as e:  # the extension needs TransformerEngine / a GPU stack
+        pytest.skip(f"Primus-Turbo extension not importable: {e}")
+    assert cls.__name__ == "PrimusTurboLinear"
+
+
+def test_moe_layer_build_swaps_te_linear_only_while_it_builds(monkeypatch):
+    """MoELayer.__init__ sees the Turbo class for the latent projections; moe_layer.TELinear is restored after the
+    build, also when the build raises."""
+    import megatron.core.transformer.moe.moe_layer as moe_layer_module
+
+    from primus.backends.megatron.core.transformer.muse_spark import moe
+
+    class _Turbo:
+        pass
+
+    seen = []
+
+    def fake_init(self, *args, **kwargs):
+        seen.append(moe_layer_module.TELinear)
+        raise RuntimeError("stop after the latent projections")
+
+    te_linear = moe_layer_module.TELinear
+    monkeypatch.setattr(moe, "_turbo_latent_linear_cls", lambda: _Turbo)
+    monkeypatch.setattr(moe_layer_module.MoELayer, "__init__", fake_init)
+    layer = moe.MuseSparkMoELayer.__new__(moe.MuseSparkMoELayer)
+    with pytest.raises(RuntimeError, match="stop after"):
+        moe.MuseSparkMoELayer.__init__(layer, SimpleNamespace(moe_latent_size=4))
+    assert seen == [_Turbo]
+    assert moe_layer_module.TELinear is te_linear
+
+
 def _gated_residual(kind="attn", init=0.0):
     cfg = SimpleNamespace(
         hidden_size=8,

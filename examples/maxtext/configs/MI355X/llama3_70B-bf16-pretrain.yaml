@@ -41,4 +41,4 @@ modules:
 
       remat_policy: "full"
       max_target_length: 8192
-      per_device_batch_size: 10
+      per_device_batch_size: 12

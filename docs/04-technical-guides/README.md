@@ -7,6 +7,7 @@ Deep technical topics for advanced users.
 - [Collective operations](collective-operations.md): NCCL/RCCL operations and their role in each parallelism strategy
 - [Performance tuning](performance-tuning.md): HipBLASLt, Primus-Turbo, FP8, MoE optimization
 - [MoE training deep-dive](moe-training.md): bottlenecks and Primus-Turbo optimizations for Mixture-of-Experts models
+- [DeepEP expert parallelism for JAX MaxText](jax-maxtext-deepep.md): when DeepEP helps, single- and multi-node recipes, configuration keys, limitations
 - [MegaMoE fused MoE layer](mega-moe.md): FlyDSL-based fused MoE layer for EP-only bf16 training, setup and reproduction
 - [CUDA graphs (HIP graphs)](cuda-graphs.md): Megatron graph capture options, measured speedups on MI355X, MoE support and incompatibilities
 - [Data preparation](data-preparation.md): tokenization, data formats, mock data
