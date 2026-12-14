@@ -59,6 +59,43 @@ def _force_even_routing_hook(_mod, _inp, out):
     return (vals, slot, new_counts)  # AutoEP's router returns a plain tuple
 
 
+def prepare_replay(d: dict, n_micro: int, mbs: int, seq: int, eod: int, vocab: int, source: str = "replay"):
+    """Megatron batch dump (``megatron.dump_batches``) -> (input_ids, shift_labels) int64 [n, mbs, seq].
+
+    Positions Megatron excludes from the loss get label -100. With ``eod_mask_loss`` that is every
+    position whose *input* token is EOD. Dumps that also recorded Megatron's ``loss_mask`` are checked
+    against that rule, so a replay never silently trains on different targets. Returns
+    ``(x, y, loss_mask_checked)``.
+    """
+    import torch
+
+    x, y = d["input_ids"], d["labels"]
+    if y is None:
+        raise ValueError(f"{source}: no labels recorded")
+    if x.shape[0] < n_micro or tuple(x.shape[1:]) != (mbs, seq):
+        raise ValueError(f"{source}: have {tuple(x.shape)}, need >= {n_micro} micro-batches of [{mbs}, {seq}]")
+    x = x[:n_micro].to(torch.int64)
+    y = y[:n_micro].to(torch.int64)
+    ignore = x == eod
+    mask = d.get("loss_mask")
+    if mask is not None:
+        mask = mask[:n_micro]
+        if tuple(mask.shape) != tuple(x.shape):
+            raise ValueError(f"{source}: loss_mask shape {tuple(mask.shape)} != input_ids {tuple(x.shape)}")
+        diff = (mask == 0) != ignore
+        if bool(diff.any()):
+            k = int(diff.nonzero()[0, 0])
+            raise ValueError(
+                f"{source}: Megatron loss_mask differs from the EOD rule (input == {eod}) at "
+                f"{int(diff.sum())} positions (first in micro-batch {k}); the replay would train on "
+                "different targets"
+            )
+    y = y.masked_fill(ignore, -100)
+    if int(x.max()) >= vocab:
+        raise ValueError(f"replay token id {int(x.max())} >= model vocab_size {vocab}")
+    return x, y, mask is not None
+
+
 class _RandomSTE:
     """Megatron ``RandomSTE`` semantics: forward returns the given random logits exactly
     (fp32), backward passes the gradient straight through to the real logits."""
@@ -112,6 +149,7 @@ class DeepSpeedPretrainTrainer(BaseTrainer):
             build_hf_config,
             build_hf_model,
             count_parameters,
+            hf_checkpoint_revision,
             num_floating_point_operations,
             weight_decay_param_groups,
         )
@@ -136,6 +174,12 @@ class DeepSpeedPretrainTrainer(BaseTrainer):
             f"params total={counts['total_b']:.2f}B active={counts['active_b']:.2f}B "
             f"attn={args.attn_implementation} experts={getattr(args, 'experts_implementation', None)}"
         )
+        if getattr(args, "hf_model_name_or_path", None):
+            log_rank_0(
+                f"[DeepSpeedPretrainTrainer] hf checkpoint {args.hf_model_name_or_path} "
+                f"revision={hf_checkpoint_revision(args.hf_model_name_or_path) or 'unknown'} "
+                f"load_weights={bool(getattr(args, 'hf_load_pretrained_weights', False))}"
+            )
 
         t0 = time.time()
         model = build_hf_model(self.hf_config, args, self.device, args.ds_config)
@@ -403,21 +447,16 @@ class DeepSpeedPretrainTrainer(BaseTrainer):
         import torch
 
         path = os.path.join(args.mock_data_replay_dir, f"rank{self.rank}.pt")
-        d = torch.load(path, map_location="cpu")
-        x, y = d["input_ids"], d["labels"]
-        if y is None:
-            raise ValueError(f"{path}: no labels recorded")
-        if x.shape[0] < n_micro or tuple(x.shape[1:]) != (mbs, seq):
-            raise ValueError(f"{path}: have {tuple(x.shape)}, need >= {n_micro} micro-batches of [{mbs}, {seq}]")
-        x = x[:n_micro].to(self.device, torch.int64)
-        y = y[:n_micro].to(self.device, torch.int64)
-        # Megatron eod_mask_loss: no loss where the *input* token is EOD.
-        y = y.masked_fill(x == int(args.mock_data_eod_token), -100)
-        vocab = int(self.hf_config.vocab_size)
-        if int(x.max()) >= vocab:
-            raise ValueError(f"replay token id {int(x.max())} >= model vocab_size {vocab}")
-        log_rank_0(f"[DeepSpeedPretrainTrainer] replaying {n_micro} Megatron micro-batches per rank from {args.mock_data_replay_dir}")
-        return x, y
+        x, y, checked = prepare_replay(
+            torch.load(path, map_location="cpu"), n_micro, mbs, seq,
+            eod=int(args.mock_data_eod_token), vocab=int(self.hf_config.vocab_size), source=path,
+        )
+        log_rank_0(
+            f"[DeepSpeedPretrainTrainer] replaying {n_micro} Megatron micro-batches per rank from "
+            f"{args.mock_data_replay_dir} (loss mask: "
+            f"{'matches the recorded Megatron loss_mask' if checked else 'EOD rule; no loss_mask recorded'})"
+        )
+        return x.to(self.device), y.to(self.device)
 
     # ------------------------------------------------------------------ #
     # profiling (Megatron names: profile, profile_step_start/end, profile_ranks)

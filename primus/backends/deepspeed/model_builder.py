@@ -100,6 +100,57 @@ def resize_vocab_like_megatron(t: Any, rows: int) -> Any:
     return torch.cat([t, t[-1:].expand(rows - v, -1)], dim=0).contiguous()
 
 
+def check_vocab_covers_tokenizer(name: str, rows: int) -> None:
+    """Refuse a vocabulary smaller than the checkpoint's tokenizer: trimming would drop rows of real
+    tokens (``resize_vocab_like_megatron`` keeps the first ``rows``), and the model would then index
+    past the embedding on those ids. Warns if the checkpoint ships no loadable tokenizer."""
+    import os
+    import warnings
+
+    tok_files = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "tokenizer.model")
+    if os.path.isdir(name) and not any(os.path.exists(os.path.join(name, f)) for f in tok_files):
+        # transformers would build an empty tokenizer from config.json alone and the check would pass vacuously
+        warnings.warn(f"hf_load_pretrained_weights: cannot load the tokenizer of {name} to check "
+                      f"vocab_size={rows} against it (no tokenizer files)")
+        return
+    try:
+        from transformers import AutoTokenizer
+
+        n = len(AutoTokenizer.from_pretrained(name))
+    except Exception as e:  # noqa: BLE001 - any failure means "cannot verify"
+        warnings.warn(f"hf_load_pretrained_weights: cannot load the tokenizer of {name} to check "
+                      f"vocab_size={rows} against it ({type(e).__name__}: {e})")
+        return
+    if rows < n:
+        raise ValueError(f"vocab_size={rows} is smaller than the tokenizer of {name} ({n} tokens); "
+                         f"trimming the embedding would drop real tokens")
+
+
+def hf_checkpoint_revision(name: str) -> str | None:
+    """Commit hash of an HF checkpoint, for run provenance: from a hub-cache snapshot path, from the
+    ``.cache/huggingface/download`` metadata a ``hf download --local-dir`` leaves, or from the hub
+    cache for a repo id. None if unknown (e.g. a checkpoint saved locally with save_pretrained)."""
+    import os
+
+    if os.path.isdir(name):
+        parts = os.path.normpath(os.path.abspath(name)).split(os.sep)
+        if len(parts) >= 2 and parts[-2] == "snapshots":
+            return parts[-1]
+        meta = os.path.join(name, ".cache", "huggingface", "download", "config.json.metadata")
+        try:
+            with open(meta) as f:
+                rev = f.readline().strip()
+            return rev or None
+        except OSError:
+            return None
+    try:
+        from transformers import AutoConfig
+
+        return getattr(AutoConfig.from_pretrained(name), "_commit_hash", None)
+    except Exception:  # noqa: BLE001 - provenance only
+        return None
+
+
 def _load_pretrained(cfg: Any, args: Any, device: Any, kwargs: Dict[str, Any]):
     """Load the HF checkpoint at ``hf_model_name_or_path`` (weights included), then trim/pad the
     vocabulary to ``cfg.vocab_size`` like Megatron does, so both backends compute the same logits.
@@ -121,6 +172,7 @@ def _load_pretrained(cfg: Any, args: Any, device: Any, kwargs: Dict[str, Any]):
     model = AutoModelForCausalLM.from_pretrained(name, config=load_cfg, low_cpu_mem_usage=True, **kwargs)
 
     rows = int(cfg.vocab_size)
+    check_vocab_covers_tokenizer(name, rows)
     if rows != int(ckpt_cfg.vocab_size):
         emb = model.get_input_embeddings()
         new_emb = torch.nn.Embedding(rows, emb.weight.shape[1], dtype=emb.weight.dtype)
