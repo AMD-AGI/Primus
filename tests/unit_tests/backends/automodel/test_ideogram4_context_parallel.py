@@ -49,9 +49,10 @@ import types
 import pytest
 
 torch = pytest.importorskip("torch")
-# The submodules, not the package: an older diffusers (CI's image ships 0.33.1)
-# imports fine but has neither, and a module-scope ImportError stops collection.
-pytest.importorskip("nemo_automodel")
+# These tests import nemo_automodel, so skip the module on an image without it.
+pytest.importorskip("nemo_automodel", reason="nemo_automodel is not installed")
+# The submodules, not the package: an older diffusers imports fine but has neither, and a
+# module-scope ImportError stops collection.
 pytest.importorskip("diffusers.models._modeling_parallel")
 pytest.importorskip("diffusers.models.transformers.transformer_ideogram4")
 
