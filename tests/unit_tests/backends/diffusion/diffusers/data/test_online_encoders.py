@@ -135,8 +135,8 @@ def test_online_config_validation():
         ({"route": "hunyuan"}, "route"),
         ({"route": "wan", "modle": "m"}, "unknown"),
         ({"route": "wan", "text_dtype": "int8"}, "text_dtype"),
-        ({"route": "flux", "t5_max_length": -1}, "non-negative"),
-        ({"route": "flux", "size": True}, "non-negative"),
+        ({"route": "flux", "t5_max_length": -1}, ">= 1"),
+        ({"route": "flux", "size": True}, ">= 1"),
     ):
         with pytest.raises(ValueError, match=msg):
             OnlineEncoderConfig.from_mapping(bad)
@@ -186,13 +186,14 @@ def test_wan_vae_sample_is_seeded_and_frozen(pipelines, log):
 
 
 def test_wan_route_through_the_online_source(pipelines, clips, opts, log):
-    from primus.backends.diffusion.diffusers.data.register import build_online
+    from primus.backends.diffusion.diffusers.data.online import OnlineEncodingSource
 
     opts(
-        batch_size=2, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False,
+        normalize_latents=True, batch_size=2, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False,
         online=route("wan", pipelines["wan"], clips, frames=5, height=16, width=16, text_max_length=9),
     )  # fmt: skip
-    src = build_online(config={})
+    dc = DataConfig.from_options()
+    src = OnlineEncodingSource(*build_parts(dc, {}, "cpu", route="wan"), dc, device="cpu")
     it = iter(src)
     b1, b2 = next(it), next(it)
     assert b1["latents"].shape == (2, 16, 5, 8, 8)
@@ -329,7 +330,7 @@ def test_text_encoder_device_cpu_is_honoured(pipelines, clips, opts, monkeypatch
     monkeypatch.setitem(encoders._ROLES["wan"], "text_encoder", Spy)
     monkeypatch.setitem(encoders._ROLES["wan"], "vae", lambda cfg, device: None)
     opts(online=route("wan", pipelines["wan"], clips))
-    build_parts(DataConfig(text_encoder_device="cpu"), {}, "cuda:0", route="wan")
+    build_parts(DataConfig(text_encoder_device="cpu", normalize_latents=True), {}, "cuda:0", route="wan")
     assert seen["device"] == "cpu"
 
 
@@ -359,8 +360,8 @@ def test_announce_falls_back_to_logging(monkeypatch, caplog):
     assert "hello encoders" in caplog.text
 
 
-# ---------------------------------------------------------------------------------------------- AutoModel parity
-def test_flux_text_equals_the_automodel_processor_calls(pipelines):
+# ---------------------------------------------------------------------------------------------- AutoModel calls (restated, not imported)
+def test_flux_text_restates_the_automodel_processor_calls(pipelines):
     """AutoModel ``FluxProcessor.encode_text`` (tools/diffusion/processors/flux.py), re-stated on the same components:
     tokenizer ``model_max_length`` padding, T5 last hidden state, CLIP pooled output."""
     enc = FluxText(OnlineEncoderConfig(route="flux", model=pipelines["flux"]), "cpu")
@@ -386,7 +387,7 @@ def test_flux_text_equals_the_automodel_processor_calls(pipelines):
         torch.testing.assert_close(t5[i], to.last_hidden_state[0])
 
 
-def test_wan_text_equals_the_automodel_processor_calls(pipelines):
+def test_wan_text_restates_the_automodel_processor_calls(pipelines):
     """AutoModel ``WanProcessor.encode_text``: clean, tokenize to MAX_SEQUENCE_LENGTH, encode with the mask, trim to the
     prompt length, zero-pad back."""
     L = 9
@@ -447,3 +448,46 @@ def test_flux_online_batch_with_the_conditioning_adapter(pipelines, clips, opts)
         b["latents"], (b["mean"] * 2).flatten(2).transpose(1, 2)
     )  # packed, normalized mean
     assert set(b["conditioning"]) == {"encoder_hidden_states", "pooled_projections"}
+
+
+# ---------------------------------------------------------------------------------------------- review fixes
+def test_wan_route_refuses_unnormalized_latents(pipelines, clips, opts):
+    opts(online=route("wan", pipelines["wan"], clips))
+    with pytest.raises(ValueError, match="normalize_latents: true"):
+        build_parts(DataConfig(), {}, "cpu", route="wan")
+    opts(online=route("wan", pipelines["wan"], clips), normalize_latents=True)
+    build_parts(DataConfig(normalize_latents=True), {}, "cpu", route="wan")
+
+
+def test_sizes_must_be_positive_and_wan_frames_4k_plus_1():
+    for k in ("text_max_length", "t5_max_length", "clip_max_length", "frames", "height", "width", "size"):
+        with pytest.raises(ValueError, match=k):
+            OnlineEncoderConfig.from_mapping({"route": "flux", k: 0})
+    assert OnlineEncoderConfig.from_mapping({"route": "flux", "n_clips": 0}).n_clips == 0
+    with pytest.raises(ValueError, match="4k"):
+        OnlineEncoderConfig.from_mapping({"route": "wan", "frames": 80})
+    assert OnlineEncoderConfig.from_mapping({"route": "flux", "frames": 4}).frames == 4  # only Wan is 4k + 1
+
+
+def test_route_is_not_checked_when_callables_replace_every_role(opts, pipelines, clips):
+    opts(online=route("flux", pipelines["flux"], clips))
+    spec = "tests.unit_tests.backends.diffusion.diffusers.data.test_online_encoders:fake_vae"
+    build_parts(DataConfig(reader=spec, vae=spec, text_encoder=spec), {}, "cpu", route="wan")
+
+
+def test_flux_online_refuses_prompt_dropout(pipelines, clips, opts):
+    from primus.backends.diffusion.diffusers.models.flux.online import build_flux_online
+
+    opts(prompt_dropout=0.1, online=route("flux", pipelines["flux"], clips, size=16))
+    with pytest.raises(ValueError, match="prompt_dropout"):
+        build_flux_online(config={})
+
+
+def test_vae_first_call_lines(pipelines, log):
+    FluxVae(OnlineEncoderConfig(route="flux", model=pipelines["flux"]), "cpu").posterior(
+        torch.zeros(1, 3, 16, 16)
+    )
+    WanVae(OnlineEncoderConfig(route="wan", model=pipelines["wan"]), "cpu").encode(
+        torch.zeros(1, 3, 5, 16, 16)
+    )
+    assert any("first call: FluxVae" in m for m in log) and any("first call: WanVae" in m for m in log)

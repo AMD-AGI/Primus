@@ -9,26 +9,47 @@
 
     data: {source: online}                       # wan;  flux: source: flux_online
     primus_diffusion_data:
+      normalize_latents: true                    # wan: required (the VAE returns raw samples), checked
       online:
         route: wan                               # wan | flux
-        model: Wan-AI/Wan2.1-T2V-14B-Diffusers   # pipeline dir or Hub id; components are read from its subfolders
+        model: /models/Wan2.1-T2V-14B-Diffusers  # local pipeline dir (not a Hub id on multi-rank runs); components
+                                                 # are read from its subfolders
         clips_dir: /data/clips                   # reader: media files + captions jsonl ({"file": ..., "caption": ...})
         captions: /data/clips/captions.jsonl
 
-AutoModel parity. AutoModel has no online route: its ``tools/diffusion/processors`` encode offline into a cache. These
-routes call the same models the same way, so an online batch equals a cache entry of that tool:
+AutoModel alignment. AutoModel has no online route: its ``tools/diffusion/processors`` encode offline into a cache. These
+routes call the same models in the same way for the text and VAE forward, but an online batch is **not** a cache entry
+of that tool; the differences are deliberate and listed here.
 
-* both load the components from the pipeline's subfolders (``vae``, ``text_encoder``, ``tokenizer`` and for FLUX
-  ``text_encoder_2``, ``tokenizer_2``), a Hub id or a local directory;
-* Wan: UMT5 in bfloat16 (float32 on CPU), VAE float16 on CUDA (float32 on CPU), the prompt cleaned as the Wan pipeline
-  does (ftfy when installed, HTML unescape, whitespace), tokenized to 226 tokens with the attention mask, the embedding
-  trimmed to the prompt length and zero-padded back; the VAE returns a posterior *sample* (a seeded generator, see
-  ``online.py``) and ``primus_diffusion_data.normalize_latents: true`` applies the Wan 2.1 channel mean / std;
-* FLUX: both encoders bfloat16, T5 and CLIP tokenized with ``padding="max_length"``, ``truncation`` and the tokenizer's
-  ``model_max_length`` (override: ``t5_max_length``, ``clip_max_length``), the T5 last hidden state and the CLIP pooled
-  output. Differences: the VAE returns the posterior ``mean`` / ``logvar`` (the MLPerf Flux contract, the objective
-  samples each step) where AutoModel caches one scaled sample, and the CLIP penultimate hidden state AutoModel also
-  caches is not computed (Flux.1 does not read it).
+Same as AutoModel:
+
+* the components are loaded from the pipeline's subfolders (``vae``, ``text_encoder``, ``tokenizer`` and for FLUX
+  ``text_encoder_2``, ``tokenizer_2``), a local directory or a Hub id (see the multi-rank note below);
+* Wan text: UMT5 in bfloat16 (float32 on CPU), the prompt cleaned as the Wan pipeline does (ftfy when installed, HTML
+  unescape, whitespace), tokenized to 226 tokens with the attention mask, trimmed to the prompt length and zero-padded
+  back; Wan VAE float16 on CUDA (float32 on CPU); ``primus_diffusion_data.normalize_latents: true`` (required, checked)
+  applies the Wan 2.1 channel mean / std;
+* FLUX: both encoders bfloat16, tokenizers with ``padding="max_length"``, ``truncation`` and the tokenizer's
+  ``model_max_length``, the T5 last hidden state and the CLIP pooled output.
+
+Differences from AutoModel (not options; change them by passing ``reader`` / ``vae`` / ``text_encoder`` callables):
+
+* Wan VAE: a posterior *sample* from a seeded generator (see ``online.py``); AutoModel caches the posterior *mean* by
+  default (``encode_video(deterministic=True)``);
+* Wan frames: the first ``frames`` consecutive frames of a clip (a shorter clip repeats its last frame); AutoModel takes
+  ``num_frames`` frames spread evenly over the whole clip (``np.linspace``);
+* resizing: ``torch`` bilinear with antialiasing, scale to cover and centre crop; AutoModel resizes with cv2
+  ``INTER_LINEAR``;
+* FLUX VAE: the posterior ``mean`` / ``logvar`` (the MLPerf Flux contract, the objective samples each step) where
+  AutoModel caches one scaled sample; the CLIP penultimate hidden state AutoModel also caches is not computed (Flux.1
+  does not read it).
+
+Defaults to know. FLUX ``t5_max_length`` defaults to the T5 tokenizer's ``model_max_length`` (512 for FLUX.1), as
+AutoModel; the MLPerf Flux data (``flux_precomputed``) use 256, so set ``t5_max_length: 256`` to match it. Wan
+``text_max_length`` defaults to 226 (AutoModel), the harness-style 512 is not the default.
+
+Multi-rank runs. Every rank loads its own copy of the components. Give ``model`` as a local directory: with a Hub id all
+ranks call ``from_pretrained`` at the same time and race on the Hub cache (download once, or point at the snapshot).
 
 Each route logs one INFO line when its encoders are loaded and :class:`~.online.OnlineEncodingSource` one on the first
 encode call. The in-tree Wan route does not change the options of the generic source: ``reader`` / ``vae`` /
@@ -41,6 +62,7 @@ import html
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass, fields
 from typing import Any, Mapping, Optional, Tuple
 
@@ -112,9 +134,15 @@ class OnlineEncoderConfig:
             "width",
             "size",
         ):
-            if k in out and (isinstance(out[k], bool) or not isinstance(out[k], int) or out[k] < 0):
-                raise ValueError(f"{KEY}.{k} must be a non-negative integer, got {out[k]!r}")
-        return cls(**out)
+            low = 0 if k == "n_clips" else 1  # n_clips 0 = all
+            if k in out and (isinstance(out[k], bool) or not isinstance(out[k], int) or out[k] < low):
+                raise ValueError(f"{KEY}.{k} must be an integer >= {low}, got {out[k]!r}")
+        cfg = cls(**out)
+        if cfg.route == "wan" and cfg.frames % 4 != 1:
+            raise ValueError(
+                f"{KEY}.frames must be 4k + 1 for the Wan VAE (temporal stride 4), got {cfg.frames}"
+            )
+        return cfg
 
     @classmethod
     def from_options(cls) -> Optional["OnlineEncoderConfig"]:
@@ -216,7 +244,7 @@ class MediaReader:
             from PIL import Image
 
             return (
-                torch.from_numpy(np.asarray(Image.open(path).convert("RGB")))
+                torch.from_numpy(np.array(Image.open(path).convert("RGB")))
                 .unsqueeze(0)
                 .expand(self.frames, -1, -1, -1)
             )
@@ -273,7 +301,9 @@ class WanVae:
     @torch.no_grad()
     def encode(self, pixels: torch.Tensor, generator: Optional[torch.Generator] = None) -> torch.Tensor:
         dist = self.vae.encode(pixels.to(device=self.vae.device, dtype=self.vae.dtype)).latent_dist
-        return dist.sample(generator=generator).float()
+        out = dist.sample(generator=generator).float()
+        _logged_once(self, f"WanVae pixels={tuple(pixels.shape)} -> latents={tuple(out.shape)} {out.dtype}")
+        return out
 
 
 class WanText:
@@ -286,6 +316,8 @@ class WanText:
 
         self.dtype = _dtype(cfg.text_dtype, torch.bfloat16, device)  # UMT5 overflows in float16
         self.max_len = cfg.text_max_length
+        # a fast tokenizer raises "Already borrowed" when two threads use it at once
+        self._lock = threading.Lock()
         tname, tkw = cfg.component("tokenizer", "tokenizer")
         ename, ekw = cfg.component("text_encoder", "text_encoder")
         self.tok = AutoTokenizer.from_pretrained(tname, **tkw)
@@ -304,12 +336,13 @@ class WanText:
 
     @torch.no_grad()
     def encode(self, prompts) -> Tuple[torch.Tensor, torch.Tensor]:
-        t = self.tok(
-            [prompt_clean(p) for p in prompts], padding="max_length", max_length=self.max_len, truncation=True,
-            add_special_tokens=True, return_attention_mask=True, return_tensors="pt",
-        )  # fmt: skip
-        ids, mask = t.input_ids.to(self.enc.device), t.attention_mask.to(self.enc.device)
-        h = self.enc(input_ids=ids, attention_mask=mask).last_hidden_state
+        with self._lock:
+            t = self.tok(
+                [prompt_clean(p) for p in prompts], padding="max_length", max_length=self.max_len, truncation=True,
+                add_special_tokens=True, return_attention_mask=True, return_tensors="pt",
+            )  # fmt: skip
+            ids, mask = t.input_ids.to(self.enc.device), t.attention_mask.to(self.enc.device)
+            h = self.enc(input_ids=ids, attention_mask=mask).last_hidden_state
         h = h * mask.unsqueeze(-1).to(h.dtype)  # == trim to the prompt length and zero-pad back
         _logged_once(
             self,
@@ -337,6 +370,9 @@ class FluxVae:
     @torch.no_grad()
     def posterior(self, pixels: torch.Tensor):
         d = self.vae.encode(pixels.to(device=self.vae.device, dtype=self.vae.dtype)).latent_dist
+        _logged_once(
+            self, f"FluxVae pixels={tuple(pixels.shape)} -> mean={tuple(d.mean.shape)} {d.mean.dtype}, logvar"
+        )
         return d.mean, d.logvar
 
     @torch.no_grad()
@@ -352,6 +388,7 @@ class FluxText:
         from transformers import AutoTokenizer, CLIPTextModel, T5EncoderModel
 
         self.dtype = _dtype(cfg.text_dtype, torch.bfloat16, device)
+        self._lock = threading.Lock()
         ck, ckw = cfg.component("tokenizer", "tokenizer")
         tk, tkw = cfg.component("tokenizer_2", "tokenizer_2")
         self.clip_tok, self.t5_tok = AutoTokenizer.from_pretrained(ck, **ckw), AutoTokenizer.from_pretrained(
@@ -379,14 +416,15 @@ class FluxText:
     @torch.no_grad()
     def encode_flux(self, prompts) -> Tuple[torch.Tensor, torch.Tensor]:
         prompts = list(prompts)
-        a = self.t5_tok(
-            prompts, padding="max_length", max_length=self.t5_len, truncation=True, return_tensors="pt"
-        )
-        b = self.clip_tok(
-            prompts, padding="max_length", max_length=self.clip_len, truncation=True, return_tensors="pt"
-        )
-        t5 = self.t5(a.input_ids.to(self.t5.device), output_hidden_states=False).last_hidden_state
-        pooled = self.clip(b.input_ids.to(self.clip.device)).pooler_output
+        with self._lock:
+            a = self.t5_tok(
+                prompts, padding="max_length", max_length=self.t5_len, truncation=True, return_tensors="pt"
+            )
+            b = self.clip_tok(
+                prompts, padding="max_length", max_length=self.clip_len, truncation=True, return_tensors="pt"
+            )
+            t5 = self.t5(a.input_ids.to(self.t5.device), output_hidden_states=False).last_hidden_state
+            pooled = self.clip(b.input_ids.to(self.clip.device)).pooler_output
         _logged_once(
             self,
             f"FluxText prompts={len(prompts)} t5={tuple(t5.shape)} {t5.dtype}, pooled={tuple(pooled.shape)} {pooled.dtype}",
@@ -411,8 +449,14 @@ def build_parts(
     (``'pkg.module:callable'``, called ``callable(config=<data section>, device=<str>)``), else the in-tree route of
     ``primus_diffusion_data.online``. ``route`` (the source's own) must match the configured one."""
     enc = OnlineEncoderConfig.from_options()
-    if enc is not None and route is not None and enc.route != route:
+    in_tree = enc is not None and not all(getattr(cfg, r) for r in ("reader", "vae", "text_encoder"))
+    if in_tree and route is not None and enc.route != route:  # a route no role uses is not checked
         raise ValueError(f"{KEY}.route is {enc.route!r} but this data source needs {route!r}")
+    if in_tree and enc.route == "wan" and not cfg.vae and not cfg.normalize_latents:
+        raise ValueError(
+            f"{KEY}.route: wan returns the raw posterior sample: set {SECTION}.normalize_latents: true "
+            "(the model's Wan 2.1 channel mean / std), else the model trains on unnormalized latents"
+        )
     out = []
     for role in ("reader", "vae", "text_encoder"):
         spec = getattr(cfg, role)
