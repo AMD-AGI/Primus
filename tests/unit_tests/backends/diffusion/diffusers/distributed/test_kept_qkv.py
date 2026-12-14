@@ -155,6 +155,40 @@ def test_trainer_setup_refuses_keep_qkv_with_context_parallelism(load):
     DiffusersTrainer._validate_run_options(_trainer_args())  # the default layout (no sp_size key) passes
 
 
+@pytest.mark.parametrize("axis, name", [("tp_size", "tensor"), ("pp_size", "pipeline")])
+@pytest.mark.parametrize("keep_qkv, fused", [(True, False), (False, True), (True, True)])
+def test_trainer_setup_refuses_projection_keys_with_tensor_or_pipeline_parallelism(
+    fresh_options, axis, name, keep_qkv, fused
+):
+    """Read by name, like sp_size: the tp_size / pp_size keys are declared by the TP / PP backends, not here."""
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+    from tests.unit_tests.backends.diffusion.diffusers.distributed.test_kept_turbo_ops import (
+        _trainer_args,
+    )
+
+    sections = {SEC: {"activation_checkpointing": True, "keep_qkv_outputs": keep_qkv}}
+    if fused:
+        sections["primus_diffusion_wan"] = {"fused_qkv": True}
+    options.load(sections)
+    with pytest.raises(ValueError, match=f"not supported with {name} parallelism"):
+        DiffusersTrainer._validate_run_options(_trainer_args(**{axis: 2}))
+    DiffusersTrainer._validate_run_options(_trainer_args(**{axis: 1}))  # degree 1 passes
+    DiffusersTrainer._validate_run_options(_trainer_args())  # the default layout (no key) passes
+    with pytest.raises(ValueError, match="not supported with"):  # both axes at once
+        DiffusersTrainer._validate_run_options(_trainer_args(tp_size=2, pp_size=2))
+
+
+def test_trainer_setup_accepts_tensor_or_pipeline_parallelism_without_the_projection_keys(load):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+    from tests.unit_tests.backends.diffusion.diffusers.distributed.test_kept_turbo_ops import (
+        _trainer_args,
+    )
+
+    load()  # AC on, both projection keys off
+    DiffusersTrainer._validate_run_options(_trainer_args(tp_size=2))
+    DiffusersTrainer._validate_run_options(_trainer_args(pp_size=2, tp_size=2))
+
+
 def test_default_path_routes_and_keeps_nothing(load, spy):
     load()
     model = fsdp.apply_activation_checkpointing(wan())
