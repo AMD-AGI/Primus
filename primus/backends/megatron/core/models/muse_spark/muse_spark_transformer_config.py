@@ -100,9 +100,9 @@ class MuseSparkTransformerConfig(TransformerConfig):
     """Compute the FP32 router logits of the FP32 router weight on BF16 matrix cores: the weight and the FP32
     dlogits enter Triton MMAs as three BF16 pieces each (exact products; only the FP32 summation order differs
     from the FP32 GEMM), forward and backward, and the weight gradient is added into its FP32 ``main_grad``
-    (``extensions/_triton/router_gemm.py``, ``transformer/muse_spark/moe.py``). Shapes the kernels do not tile
-    (expert count not a power of two in 16..256, hidden not a multiple of 256) keep the FP32 GEMM. Parsed
-    strictly (``bool_flag``)."""
+    (``extensions/_triton/router_gemm.py``, ``transformer/muse_spark/moe.py``). gfx1250 only; other GPUs and
+    shapes the kernels do not tile (expert count not a power of two in 16..256, hidden not a multiple of 256)
+    keep the FP32 GEMM. Parsed strictly (``bool_flag``)."""
     muse_spark_compile_fuse_next_norm: bool = False
     """With ``muse_spark_compile_norms``: compute each centered norm in the graph of the gated
     residual before it (attention residual -> ``pre_mlp_layernorm``; MoE residual -> the next
