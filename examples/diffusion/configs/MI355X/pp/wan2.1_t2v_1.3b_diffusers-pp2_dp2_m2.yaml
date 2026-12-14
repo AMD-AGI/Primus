@@ -9,10 +9,10 @@ platform:
 # Pipeline-parallel run: PP2 x dp2 (FSDP2 inside each stage), M2, 1F1B, Wan 2.1 1.3B, 480p 81f, 30 steps
 # Experimental: GPU validation pending, this config has not run on a GPU. Options flow from this YAML only (no environment switches).
 # Launch on 4 GPUs (pp 2 x dp_shard 2). Exercises FSDP2 inside a stage on RCCL.
-# Common to every config here: bf16, sdpa attention, compile off, conservative perf policy (a reference and its PP run
-# differ only in the pipeline and the FSDP2 reshard default), fixed seed, ONE latent shape (480x832x81f), drop_last
-# true, zero3, activation checkpointing, collective timeout 600 s (a hang becomes an error), peak memory in the step
-# metrics.
+# Common to every config here: bf16, the default attention backend (Primus-Turbo flash), compile off, conservative perf
+# policy (a reference and its PP run differ only in the pipeline and the FSDP2 reshard default), fixed seed, ONE latent
+# shape (480x832x81f), drop_last true, zero3, activation checkpointing, collective timeout 600 s (a hang becomes an
+# error), peak memory in the step metrics.
 modules:
   pre_trainer:
     framework: diffusion
@@ -52,9 +52,6 @@ modules:
       primus_diffusion_objective:
         name: flow_matching
         profile: wan_reference
-
-      primus_diffusion_attention:
-        backend: sdpa
 
       primus_diffusion_parallel:
         sharding: zero3

@@ -9,10 +9,10 @@ platform:
 # Reference (no pipeline): 2 GPUs, dp2 x M2, Wan 2.1 1.3B, 480p 81f, 30 steps
 # Experimental: GPU validation pending, this config has not run on a GPU. Options flow from this YAML only (no environment switches).
 # Launch on 2 GPUs. The pipeline run is wan2.1_t2v_1.3b_diffusers-pp2_dp2_m2.yaml.
-# Common to every config here: bf16, sdpa attention, compile off, conservative perf policy (a reference and its PP run
-# differ only in the pipeline and the FSDP2 reshard default), fixed seed, ONE latent shape (480x832x81f), drop_last
-# true, zero3, activation checkpointing, collective timeout 600 s (a hang becomes an error), peak memory in the step
-# metrics.
+# Common to every config here: bf16, the default attention backend (Primus-Turbo flash), compile off, conservative perf
+# policy (a reference and its PP run differ only in the pipeline and the FSDP2 reshard default), fixed seed, ONE latent
+# shape (480x832x81f), drop_last true, zero3, activation checkpointing, collective timeout 600 s (a hang becomes an
+# error), peak memory in the step metrics.
 modules:
   pre_trainer:
     framework: diffusion
@@ -48,9 +48,6 @@ modules:
       primus_diffusion_objective:
         name: flow_matching
         profile: wan_reference
-
-      primus_diffusion_attention:
-        backend: sdpa
 
       primus_diffusion_parallel:
         sharding: zero3
