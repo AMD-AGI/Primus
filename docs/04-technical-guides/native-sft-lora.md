@@ -37,6 +37,22 @@ primus/backends/megatron/
 
 Entry point: `primus/backends/megatron/megatron_sft_trainer.py` (`MegatronSFTTrainer`) + the stage-based `BackendRegistry`.
 
+### Loss averaging (`sft_loss_average`)
+
+The loss covers the supervised tokens only (`loss_mask`). How it is averaged over a global batch is part of the training objective, so it should not depend on the parallel layout or the micro-batch size:
+
+| `sft_loss_average` | Objective | Needs |
+|---|---|---|
+| `micro_batch` | Megatron's default with `calculate_per_token_loss: false`: each micro-batch's summed loss divided by its own token count, then averaged over micro-batches and data-parallel ranks. At `micro_batch_size: 1` this is the per-sample mean below; at a larger micro-batch it becomes a token mean inside each micro-batch, so **the objective changes with `micro_batch_size`**. | `calculate_per_token_loss: false` |
+| `token` | The global batch's summed loss divided by its total supervised-token count: every token weighs the same, at any micro-batch size, DP size or number of micro-batches. Samples with longer answers weigh more. | `calculate_per_token_loss: true` |
+| `sample` | The mean over the global batch's samples of each sample's mean token loss: every sample weighs the same, whatever its answer length, at any micro-batch size, DP size or number of micro-batches. At `micro_batch_size: 1` it is exactly the `micro_batch` objective. | `calculate_per_token_loss: true`; no MoE auxiliary or z-loss, no MTP, no sequence packing |
+
+Unset (`null`, the default), it is what `calculate_per_token_loss` gives: `micro_batch` when false, `token` when true (the behavior before the option). A value that contradicts `calculate_per_token_loss` is refused.
+
+`sample` normalizes each sample by its own token count in the loss function and returns the number of samples (with at least one supervised token) as the count, so Megatron's per-token path (`calculate_per_token_loss: true`: the summed loss divided by the count summed over micro-batches and data-parallel ranks) divides by the number of samples. Under context parallelism a sample's token count is summed over the context-parallel group first. The logged `lm loss` stays the token-weighted mean in every mode. Megatron scales a MoE auxiliary loss, a router z-loss and an MTP loss for a token count under `calculate_per_token_loss: true`, so `sample` refuses them; it also refuses sequence packing (a packed row holds several samples).
+
+Why `sample` exists: a benchmark whose quality metric is scored per sample (TextVQA accuracy is the mean over questions) wants every sample to weigh the same, and a reference implementation must let submitters raise `micro_batch_size` for throughput without changing the objective. Before it, the only per-sample objective was `micro_batch` at `micro_batch_size: 1`.
+
 ### Image question answering (`sft_conversation_format: image_qa`)
 
 For a model with a vision tower (Muse Spark with `muse_spark_vision: true`), SFT on image questions:
