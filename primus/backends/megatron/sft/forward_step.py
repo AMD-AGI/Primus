@@ -258,6 +258,72 @@ def _build_packed_seq_params(
     )
 
 
+LOSS_AVERAGES = ("micro_batch", "token", "sample")
+
+
+def check_loss_average(args) -> str:
+    """``sft_loss_average`` (docs/04-technical-guides/native-sft-lora.md, "Loss averaging"), checked
+    against the settings it needs; returns it."""
+    per_token = bool(getattr(args, "calculate_per_token_loss", False))
+    # unset: what calculate_per_token_loss gives (the behavior before the option)
+    average = getattr(args, "sft_loss_average", None) or ("token" if per_token else "micro_batch")
+    if average not in LOSS_AVERAGES:
+        raise ValueError(f"sft_loss_average: {average!r}, expected one of {', '.join(LOSS_AVERAGES)}")
+    if (average == "micro_batch") == per_token:
+        need = "false" if average == "micro_batch" else "true"
+        raise ValueError(f"sft_loss_average: {average} needs calculate_per_token_loss: {need}")
+    if average == "sample":
+        # Megatron scales these for a token count under calculate_per_token_loss; the sample mean
+        # divides by a sample count, so they would be weighted wrong
+        extra = [
+            name
+            for name, on in (
+                ("moe_aux_loss_coeff", float(getattr(args, "moe_aux_loss_coeff", 0) or 0) > 0),
+                ("moe_z_loss_coeff", float(getattr(args, "moe_z_loss_coeff", 0) or 0) > 0),
+                ("mtp_num_layers", int(getattr(args, "mtp_num_layers", 0) or 0) > 0),
+                ("enable_packed_sequences", bool(getattr(args, "enable_packed_sequences", False))),
+            )
+            if on
+        ]
+        if extra:
+            raise ValueError(f"sft_loss_average: sample does not support {', '.join(extra)}")
+    return average
+
+
+def masked_loss(losses: torch.Tensor, loss_mask: torch.Tensor, average: str = "micro_batch", cp_group=None):
+    """The masked loss of one micro-batch, as Megatron's loss function returns it: ``(loss, count,
+    report)``. ``losses`` are the per-token losses and ``loss_mask`` the supervised tokens
+    (``[batch, seq]``, or flat). ``micro_batch`` / ``token``: ``loss`` is the summed token loss and
+    ``count`` the token count (Megatron divides by it per micro-batch, or by its global sum).
+    ``sample``: ``loss`` is the sum over samples of each sample's mean token loss and ``count`` the
+    number of samples with a supervised token, so Megatron's per-token path divides by the global
+    sample count. ``report`` is ``[summed token loss, token count]`` in every mode (the logged
+    ``lm loss``). With context parallelism (``cp_group``), each rank holds a shard of the sequence:
+    counts and reports are summed over the group and ``loss`` is scaled by its size, to cancel the
+    averaging Megatron's DDP does over the data-parallel-with-context-parallel group."""
+    mask = loss_mask.float()
+    losses = losses.float().view(mask.shape)
+    token_loss = losses * mask
+    tokens = mask.sum().to(torch.int)
+    report = torch.stack([token_loss.sum().detach(), tokens.float()])
+    if cp_group is not None:
+        torch.distributed.all_reduce(report, group=cp_group)
+    if average == "sample":
+        rows = mask.view(mask.shape[0], -1) if mask.dim() > 1 else mask.view(1, -1)
+        sums = token_loss.view(rows.shape).sum(1)
+        counts = rows.sum(1).detach()
+        if cp_group is not None:
+            torch.distributed.all_reduce(counts, group=cp_group)  # a sample's tokens on every shard
+        loss = (sums / counts.clamp(min=1)).sum()
+        count = (counts > 0).sum().to(torch.int)
+    else:
+        loss = token_loss.sum()
+        count = report[1].to(torch.int)
+    if cp_group is not None:
+        loss = loss * cp_group.size()
+    return loss, count, report
+
+
 def create_sft_forward_step() -> Callable:
     """
     Create and return the forward_step function for SFT training.
@@ -391,6 +457,8 @@ def create_sft_forward_step() -> Callable:
         # attention_mask: None for causal mask (standard GPT autoregressive)
         attention_mask = None
 
+        loss_average = getattr(args, "sft_loss_average", None) or "micro_batch"
+
         # Create loss function following Megatron-Bridge pattern
         def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model=None) -> Tuple:
             """
@@ -406,7 +474,8 @@ def create_sft_forward_step() -> Callable:
             Returns:
                 Tuple of (loss, num_tokens, metrics_dict):
                 - loss: Summed loss for backpropagation
-                - num_tokens: Number of non-masked tokens for proper averaging
+                - num_tokens: Number of non-masked tokens for proper averaging (the
+                  number of samples under sft_loss_average: sample)
                 - metrics_dict: Dictionary with reporting metrics for logging
 
             Note:
@@ -414,42 +483,15 @@ def create_sft_forward_step() -> Callable:
                 The training loop will use num_tokens to properly average loss
                 across different micro-batches and data-parallel ranks.
             """
-            # Model returns per-token losses, flatten for processing
-            losses = output_tensor.view(-1).float()
-            loss_mask = loss_mask.view(-1).float()
-
-            # Apply mask: only compute loss on response tokens (mask=1)
-            # Instruction tokens (mask=0) are ignored
-            loss = torch.sum(losses * loss_mask)
-
-            # Count number of non-masked tokens
-            # This is crucial for proper loss averaging across micro-batches
-            num_tokens = loss_mask.sum().clone().detach().to(torch.int)
-
-            # Context parallel: each rank saw only its shard. Sum both the loss and the
-            # token count across the CP group so every rank reports the FULL sequence's
-            # numbers -- otherwise the logged loss is a per-shard partial and the
-            # normalisation by num_tokens is wrong. The gradient is unaffected by this
-            # reduction: it is applied to detached copies for reporting, while `loss`
-            # itself is scaled by cp_size to cancel the averaging that Megatron's DDP
-            # performs over the data-parallel-with-context-parallel group.
-            cp_group_loss = _sft_get_cp_group()
-            if cp_group_loss is not None:
-                summed = torch.stack([loss.detach().float(), num_tokens.float()])
-                torch.distributed.all_reduce(summed, group=cp_group_loss)
-                loss_report, tokens_report = summed[0], summed[1].to(torch.int)
-                loss = loss * cp_group_loss.size()
-            else:
-                loss_report, tokens_report = loss.clone().detach(), num_tokens
-
-            # Create reporting loss for logging
-            # Format: [loss_value, num_tokens] concatenated
-            # This allows Megatron to compute proper weighted average across DP ranks
-            reporting_loss = torch.cat([loss_report.view(1), tokens_report.view(1)])
-
-            # Return standard Megatron loss function signature
-            # (loss, num_tokens, metrics_dict)
-            return (loss, tokens_report, {"lm loss": reporting_loss})
+            # Mask to the response tokens and average as sft_loss_average says (masked_loss): the
+            # count is the divisor Megatron uses (tokens, or samples for "sample"); the reported
+            # [loss, tokens] gives the token-weighted lm loss across micro-batches and DP ranks.
+            # Under context parallelism the counts and the report are summed over the CP group and
+            # the loss scaled by its size (masked_loss).
+            loss, count, reporting_loss = masked_loss(
+                output_tensor, loss_mask, loss_average, _sft_get_cp_group()
+            )
+            return (loss, count, {"lm loss": reporting_loss})
 
         _pre_forward_canary(model)
 
