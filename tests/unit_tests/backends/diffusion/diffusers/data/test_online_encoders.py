@@ -1,0 +1,449 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+# requires-diffusers
+"""In-tree real-encoder routes of the online sources (Wan 2.1 and FLUX.1) on tiny random models written to disk in the
+pipeline layout (subfolders ``vae``, ``text_encoder``, ``tokenizer``, ...): config, component loading, the encoder
+outputs, the load / first-call log lines, the ``online`` source end to end (CPU, no download)."""
+
+import json
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("diffusers")
+pytest.importorskip("transformers")
+tokenizers = pytest.importorskip("tokenizers")
+
+from primus.backends.diffusion.diffusers.data import encoders, online  # noqa: E402
+from primus.backends.diffusion.diffusers.data.config import (  # noqa: E402
+    SECTION,
+    DataConfig,
+)
+from primus.backends.diffusion.diffusers.data.encoders import (  # noqa: E402
+    FluxText,
+    FluxVae,
+    OnlineEncoderConfig,
+    WanText,
+    WanVae,
+    build_parts,
+    prompt_clean,
+)
+
+VOCAB = {"<pad>": 0, "</s>": 1, "<unk>": 2, **{f"w{i}": 3 + i for i in range(20)}}
+PROMPTS = ["w1 w2 w3", "w4 &amp;  w5", "w6"]
+
+
+def _tokenizer(path, max_len):
+    from transformers import PreTrainedTokenizerFast
+
+    t = tokenizers.Tokenizer(tokenizers.models.WordLevel(VOCAB, unk_token="<unk>"))
+    t.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    PreTrainedTokenizerFast(
+        tokenizer_object=t, pad_token="<pad>", eos_token="</s>", unk_token="<unk>", model_max_length=max_len
+    ).save_pretrained(path)
+
+
+@pytest.fixture(scope="module")
+def pipelines(tmp_path_factory):
+    """``{"flux": dir, "wan": dir}``: tiny pipelines in the released layout."""
+    from diffusers import AutoencoderKL, AutoencoderKLWan
+    from transformers import (
+        CLIPTextConfig,
+        CLIPTextModel,
+        T5Config,
+        T5EncoderModel,
+        UMT5Config,
+        UMT5EncoderModel,
+    )
+
+    t5 = {"vocab_size": 32, "d_model": 16, "d_kv": 4, "d_ff": 32, "num_layers": 1, "num_heads": 2}
+    flux = tmp_path_factory.mktemp("flux_pipe")
+    _tokenizer(str(flux / "tokenizer"), 7)  # CLIP-like (the real one is 77)
+    _tokenizer(str(flux / "tokenizer_2"), 12)  # T5-like (the real one is 512)
+    T5EncoderModel(T5Config(**t5)).save_pretrained(flux / "text_encoder_2")
+    CLIPTextModel(
+        CLIPTextConfig(
+            vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+            num_attention_heads=2, max_position_embeddings=16, projection_dim=8,
+            bos_token_id=0, eos_token_id=1,
+        )
+    ).save_pretrained(flux / "text_encoder")  # fmt: skip
+    AutoencoderKL(
+        in_channels=3, out_channels=3, down_block_types=("DownEncoderBlock2D",) * 2,
+        up_block_types=("UpDecoderBlock2D",) * 2, block_out_channels=(8, 8), layers_per_block=1,
+        latent_channels=4, norm_num_groups=4,
+    ).save_pretrained(flux / "vae")  # fmt: skip
+    wan = tmp_path_factory.mktemp("wan_pipe")
+    _tokenizer(str(wan / "tokenizer"), 9)
+    UMT5EncoderModel(UMT5Config(**t5)).save_pretrained(wan / "text_encoder")
+    AutoencoderKLWan(
+        base_dim=8, z_dim=16, dim_mult=[1, 2], num_res_blocks=1, temperal_downsample=[False]
+    ).save_pretrained(wan / "vae")
+    return {"flux": str(flux), "wan": str(wan)}
+
+
+@pytest.fixture
+def clips(tmp_path):
+    """Four captioned PNG images (the reader takes frame 0 of an image)."""
+    import numpy as np
+    from PIL import Image
+
+    with open(tmp_path / "captions.jsonl", "w") as f:
+        for i in range(4):
+            Image.fromarray(np.full((20, 30, 3), 40 * i, dtype=np.uint8)).save(tmp_path / f"c{i}.png")
+            f.write(json.dumps({"file": f"/orig/c{i}.png", "caption": f"w{i + 1} w{i + 2}"}) + "\n")
+    return str(tmp_path)
+
+
+@pytest.fixture
+def log(monkeypatch):
+    lines = []
+    monkeypatch.setattr(online, "announce", lines.append)
+    monkeypatch.setattr(encoders, "announce", lines.append)
+    return lines
+
+
+@pytest.fixture
+def opts(clean_options):
+    from primus.backends.diffusion.diffusers.data import config  # noqa: F401
+
+    clean_options.declare(SECTION, *DataConfig.__dataclass_fields__, "online")
+
+    def load(**data):
+        clean_options.load({SECTION: data})
+        return clean_options
+
+    return load
+
+
+def route(kind, pipe, clips, **kw):
+    base = {"route": kind, "model": pipe, "clips_dir": clips, "captions": clips + "/captions.jsonl"}
+    return {**base, **kw}
+
+
+# ---------------------------------------------------------------------------------------------- config
+def test_online_config_validation():
+    assert OnlineEncoderConfig.from_mapping(None) is None
+    c = OnlineEncoderConfig.from_mapping({"route": "wan", "model": "m", "text_max_length": 100})
+    assert (c.route, c.text_max_length, c.t5_max_length) == ("wan", 100, None)
+    for bad, msg in (
+        ({"model": "m"}, "route"),
+        ({"route": "hunyuan"}, "route"),
+        ({"route": "wan", "modle": "m"}, "unknown"),
+        ({"route": "wan", "text_dtype": "int8"}, "text_dtype"),
+        ({"route": "flux", "t5_max_length": -1}, "non-negative"),
+        ({"route": "flux", "size": True}, "non-negative"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            OnlineEncoderConfig.from_mapping(bad)
+    with pytest.raises(ValueError, match="model"):
+        OnlineEncoderConfig(route="wan").component("vae", "vae")
+    assert OnlineEncoderConfig(route="wan", vae_path="/x/vae").component("vae", "vae") == ("/x/vae", {})
+
+
+def test_prompt_clean_matches_the_wan_pipeline():
+    assert prompt_clean("  a &amp;&amp;  b \n c ") == "a && b c"
+
+
+# ---------------------------------------------------------------------------------------------- Wan
+def test_wan_text_trims_and_pads_with_zero_and_logs(pipelines, log):
+    cfg = OnlineEncoderConfig(route="wan", model=pipelines["wan"], text_max_length=9)
+    enc = WanText(cfg, "cpu")
+    assert any("online encoder loaded: text_encoder UMT5EncoderModel" in m and "float32" in m for m in log)
+    embeds, mask = enc.encode(PROMPTS)
+    assert embeds.shape == (3, 9, 16) and mask.shape == (3, 9) and mask.dtype == torch.bool
+    assert mask.sum(1).tolist() == [
+        3,
+        3,
+        1,
+    ]  # words of the cleaned prompt ("&amp;" -> "&"; no eos in this tokenizer)
+    assert embeds[~mask].abs().sum() == 0 and embeds[mask].abs().sum() > 0  # rows past the prompt are zero
+    enc.encode(PROMPTS)
+    assert sum("online encoder first call: WanText" in m for m in log) == 1  # once, not per call
+
+
+def test_wan_text_respects_dtype_on_a_non_cuda_device(pipelines):
+    cfg = OnlineEncoderConfig(route="wan", model=pipelines["wan"], text_dtype="bfloat16")
+    assert WanText(cfg, "cpu").enc.dtype == torch.float32  # half precision only on the GPU, as AutoModel
+    assert WanVae(cfg, "cpu").vae.dtype == torch.float32
+
+
+def test_wan_vae_sample_is_seeded_and_frozen(pipelines, log):
+    vae = WanVae(OnlineEncoderConfig(route="wan", model=pipelines["wan"]), "cpu")
+    assert any("online encoder loaded: vae AutoencoderKLWan" in m and "/vae" in m for m in log)
+    assert not any(p.requires_grad for p in vae.vae.parameters()) and not vae.vae.training
+    px = torch.randn(2, 3, 5, 16, 16)
+    a = vae.encode(px, generator=torch.Generator().manual_seed(1))
+    b = vae.encode(px, generator=torch.Generator().manual_seed(1))
+    c = vae.encode(px, generator=torch.Generator().manual_seed(2))
+    assert a.shape == (2, 16, 5, 8, 8) and a.dtype == torch.float32
+    assert torch.equal(a, b) and not torch.equal(a, c)
+    assert online._accepts_generator(vae.encode)
+
+
+def test_wan_route_through_the_online_source(pipelines, clips, opts, log):
+    from primus.backends.diffusion.diffusers.data.register import build_online
+
+    opts(
+        batch_size=2, prefetch=0, shuffle=False, bucketing="none", sync_shapes=False,
+        online=route("wan", pipelines["wan"], clips, frames=5, height=16, width=16, text_max_length=9),
+    )  # fmt: skip
+    src = build_online(config={})
+    it = iter(src)
+    b1, b2 = next(it), next(it)
+    assert b1["latents"].shape == (2, 16, 5, 8, 8)
+    assert (
+        b1["conditioning"]["text_embeds"].shape == (2, 9, 16)
+        and b1["conditioning"]["text_mask"].dtype == torch.bool
+    )
+    assert b1["video_paths"] == ["c0.png", "c1.png"] and b2["video_paths"] == ["c2.png", "c3.png"]
+    first = [m for m in log if "online source first encode call" in m]
+    assert len(first) == 1 and "AutoencoderKLWan" in first[0] and "UMT5EncoderModel" in first[0]
+    assert "device=cpu" in first[0] and "dtype=torch.float32" in first[0]
+    assert sum("online encoder loaded" in m for m in log) == 2  # vae, text_encoder
+
+
+# ---------------------------------------------------------------------------------------------- Flux
+def test_flux_text_uses_the_tokenizer_max_length_like_automodel(pipelines, log):
+    enc = FluxText(OnlineEncoderConfig(route="flux", model=pipelines["flux"]), "cpu")
+    assert (enc.t5_len, enc.clip_len) == (12, 7)  # tokenizer.model_max_length of tokenizer_2 / tokenizer
+    t5, pooled = enc.encode_flux(PROMPTS)
+    assert t5.shape == (3, 12, 16) and pooled.shape == (3, 8)
+    assert sum("online encoder loaded" in m for m in log) == 2
+    assert any("CLIPTextModel" in m for m in log) and any("T5EncoderModel" in m for m in log)
+    assert sum("online encoder first call: FluxText" in m for m in log) == 1
+    short = FluxText(
+        OnlineEncoderConfig(route="flux", model=pipelines["flux"], t5_max_length=5, clip_max_length=4), "cpu"
+    )
+    assert short.encode_flux(PROMPTS)[0].shape == (3, 5, 16)
+    embeds, mask = enc.encode(PROMPTS)  # the generic call: all-true mask
+    assert mask.all() and embeds.shape == (3, 12, 16)
+
+
+def test_flux_vae_returns_the_posterior_parameters(pipelines):
+    vae = FluxVae(OnlineEncoderConfig(route="flux", model=pipelines["flux"]), "cpu")
+    mean, logvar = vae.posterior(torch.randn(2, 3, 16, 16))
+    assert mean.shape == logvar.shape == (2, 4, 8, 8)
+    assert torch.equal(vae.encode(torch.zeros(1, 3, 16, 16)), vae.posterior(torch.zeros(1, 3, 16, 16))[0])
+
+
+def test_flux_route_through_flux_online_source(pipelines, clips, opts, log):
+    from primus.backends.diffusion.diffusers.models.flux.online import (  # noqa: F401
+        build_flux_online,
+    )
+
+    opts(batch_size=2, prefetch=2, shuffle=False, bucketing="none", sync_shapes=False,
+         online=route("flux", pipelines["flux"], clips, size=16))  # fmt: skip
+    src = build_flux_online(config={})
+    b = next(iter(src))
+    assert b["requires_posterior_sampling"] is True
+    assert (
+        b["mean"].shape == b["logvar"].shape == b["latents"].shape == (2, 4, 8, 8)
+    )  # no adapter: latents = mean
+    assert b["conditioning"]["encoder_hidden_states"].shape == (2, 12, 16)
+    assert b["conditioning"]["pooled_projections"].shape == (2, 8)
+    first = [m for m in log if "online source first encode call" in m]
+    assert len(first) == 1 and "T5EncoderModel+CLIPTextModel" in first[0] and "t5_len=12" in first[0]
+    assert "conditioning.encoder_hidden_states" in first[0]
+
+
+def test_flux_online_is_registered_and_needs_a_flux_encoder_pair():
+    from primus.backends.diffusion.diffusers.models import flux  # noqa: F401
+    from primus.backends.diffusion.diffusers.models.flux.online import FluxOnlineSource
+    from primus.backends.diffusion.diffusers.trainer.data_source import _SOURCES
+    from tests.unit_tests.backends.diffusion.diffusers.data.test_sources import (
+        FakeReader,
+        FakeText,
+        FakeVae,
+    )
+
+    assert "flux_online" in _SOURCES
+    src = FluxOnlineSource(
+        FakeReader([(8, 8, 1)] * 4),
+        FakeVae(),
+        FakeText(),
+        DataConfig(batch_size=2, prefetch=0, bucketing="none", sync_shapes=False),
+    )
+    with pytest.raises(ValueError, match="posterior"):
+        next(iter(src))
+
+
+def test_flux_online_follows_the_device_the_trainer_hands_it(opts, monkeypatch):
+    from primus.backends.diffusion.diffusers.models.flux import online as flux_online
+    from tests.unit_tests.backends.diffusion.diffusers.data.test_sources import (
+        FakeReader,
+        FakeText,
+        FakeVae,
+    )
+
+    seen = []
+
+    def parts(cfg, config, device, route):
+        seen.append(device)
+        return FakeReader([(8, 8, 1)] * 4), FakeVae(), FakeText()
+
+    monkeypatch.setattr(flux_online, "build_parts", parts)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)  # a GPU node
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    opts(batch_size=2, prefetch=0, bucketing="none", sync_shapes=False)
+    src = flux_online.build_flux_online(config={"device": "cpu"})  # a gloo run on a GPU node
+    assert src.device == "cpu" and seen == ["cpu"]
+
+
+# ---------------------------------------------------------------------------------------------- build_parts
+def test_route_mismatch_and_missing_route_are_refused(pipelines, clips, opts):
+    opts(online=route("flux", pipelines["flux"], clips))
+    with pytest.raises(ValueError, match="needs 'wan'"):
+        build_parts(DataConfig(), {}, "cpu", route="wan")
+    opts()
+    with pytest.raises(ValueError, match="route: wan | flux"):
+        build_parts(DataConfig(), {}, "cpu")
+
+
+def test_a_callable_still_replaces_its_role(pipelines, clips, opts):
+    opts(online=route("wan", pipelines["wan"], clips, frames=5, height=16, width=16))
+    cfg = DataConfig(vae="tests.unit_tests.backends.diffusion.diffusers.data.test_online_encoders:fake_vae")
+    reader, vae, text = build_parts(cfg, {}, "cpu", route="wan")
+    assert isinstance(vae, FakeVaeObj) and isinstance(text, WanText) and reader.names[0] == "c0.png"
+
+
+class FakeVaeObj:
+    pass
+
+
+def fake_vae(config=None, device=None):
+    return FakeVaeObj()
+
+
+def test_text_encoder_device_cpu_is_honoured(pipelines, clips, opts, monkeypatch):
+    seen = {}
+
+    class Spy:
+        def __init__(self, cfg, device):
+            seen["device"] = device
+
+    monkeypatch.setitem(encoders._ROLES["wan"], "text_encoder", Spy)
+    monkeypatch.setitem(encoders._ROLES["wan"], "vae", lambda cfg, device: None)
+    opts(online=route("wan", pipelines["wan"], clips))
+    build_parts(DataConfig(text_encoder_device="cpu"), {}, "cuda:0", route="wan")
+    assert seen["device"] == "cpu"
+
+
+def test_media_reader_scales_crops_and_fingerprints(clips):
+    r = encoders.MediaReader(clips, clips + "/captions.jsonl", 3, 16, 16, n_clips=2)
+    s = r.read(1)
+    assert len(r.names) == 2 and r.shapes == [(16, 16, 3)] * 2
+    assert s["pixels"].shape == (3, 3, 16, 16) and s["pixels"].min() >= -1 and s["pixels"].max() <= 1
+    assert (
+        s["prompt"] == "w2 w3"
+        and s["video_path"] == "c1.png"
+        and r.fingerprint.startswith("media:2:c0.png:c1.png")
+    )
+    with pytest.raises(FileNotFoundError):
+        encoders.MediaReader(clips + "/none", clips + "/captions.jsonl", 1, 8, 8)
+
+
+def test_announce_falls_back_to_logging(monkeypatch, caplog):
+    import primus.core.utils.module_utils as mu
+
+    def boom(msg):
+        raise RuntimeError("logger not initialised")
+
+    monkeypatch.setattr(mu, "log_rank_0", boom)
+    with caplog.at_level("INFO"):
+        online.announce("hello encoders")
+    assert "hello encoders" in caplog.text
+
+
+# ---------------------------------------------------------------------------------------------- AutoModel parity
+def test_flux_text_equals_the_automodel_processor_calls(pipelines):
+    """AutoModel ``FluxProcessor.encode_text`` (tools/diffusion/processors/flux.py), re-stated on the same components:
+    tokenizer ``model_max_length`` padding, T5 last hidden state, CLIP pooled output."""
+    enc = FluxText(OnlineEncoderConfig(route="flux", model=pipelines["flux"]), "cpu")
+    t5, pooled = enc.encode_flux(PROMPTS)
+    for i, p in enumerate(PROMPTS):  # AutoModel encodes one prompt at a time
+        ct = enc.clip_tok(
+            p,
+            padding="max_length",
+            max_length=enc.clip_tok.model_max_length,
+            truncation=True,
+            return_tensors="pt",
+        )
+        co = enc.clip(ct.input_ids, output_hidden_states=True)
+        tt = enc.t5_tok(
+            p,
+            padding="max_length",
+            max_length=enc.t5_tok.model_max_length,
+            truncation=True,
+            return_tensors="pt",
+        )
+        to = enc.t5(tt.input_ids, output_hidden_states=False)
+        torch.testing.assert_close(pooled[i], co.pooler_output[0])
+        torch.testing.assert_close(t5[i], to.last_hidden_state[0])
+
+
+def test_wan_text_equals_the_automodel_processor_calls(pipelines):
+    """AutoModel ``WanProcessor.encode_text``: clean, tokenize to MAX_SEQUENCE_LENGTH, encode with the mask, trim to the
+    prompt length, zero-pad back."""
+    L = 9
+    enc = WanText(OnlineEncoderConfig(route="wan", model=pipelines["wan"], text_max_length=L), "cpu")
+    got, _ = enc.encode(PROMPTS)
+    for i, p in enumerate(PROMPTS):
+        x = enc.tok(
+            prompt_clean(p),
+            max_length=L,
+            padding="max_length",
+            truncation=True,
+            return_tensors="pt",
+            return_attention_mask=True,
+        )
+        n = int(x["attention_mask"].gt(0).sum())
+        h = enc.enc(input_ids=x["input_ids"], attention_mask=x["attention_mask"]).last_hidden_state[0][:n]
+        ref = torch.cat([h, h.new_zeros(L - n, h.size(1))])
+        torch.testing.assert_close(got[i], ref)
+
+
+def test_flux_online_batch_with_the_conditioning_adapter(pipelines, clips, opts):
+    from primus.backends.diffusion.diffusers.models.flux.conditioning import (
+        FluxConditioningAdapter,
+    )
+    from primus.backends.diffusion.diffusers.models.flux.online import FluxOnlineSource
+
+    opts(
+        batch_size=2,
+        prefetch=0,
+        bucketing="none",
+        sync_shapes=False,
+        shuffle=False,
+        online=route("flux", pipelines["flux"], clips, size=16),
+    )
+    cfg = OnlineEncoderConfig.from_options()
+    adapter = FluxConditioningAdapter(
+        lambda m: m * 2, lambda m: m.flatten(2).transpose(1, 2), text_dim=16, pooled_dim=8
+    )
+    reader, vae, text = build_parts(
+        DataConfig(batch_size=2, prefetch=0, bucketing="none", sync_shapes=False, shuffle=False),
+        {},
+        "cpu",
+        route="flux",
+    )
+    b = next(
+        iter(
+            FluxOnlineSource(
+                reader,
+                vae,
+                text,
+                DataConfig(batch_size=2, prefetch=0, bucketing="none", sync_shapes=False, shuffle=False),
+                adapter=adapter,
+            )
+        )
+    )
+    assert cfg.route == "flux"
+    torch.testing.assert_close(
+        b["latents"], (b["mean"] * 2).flatten(2).transpose(1, 2)
+    )  # packed, normalized mean
+    assert set(b["conditioning"]) == {"encoder_hidden_states", "pooled_projections"}
