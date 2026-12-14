@@ -135,13 +135,13 @@ RUN if [ "$PRIMUS_TURBO_FRAMEWORK" != "JAX" ]; then \
 # ---------------------------------------------------------------------------
 # Temporary: delete this block once BASE_IMAGE ships these versions. The v26.8 base
 # carries diffusers 0.38, torchao 0.15 (dev build) and peft 0.21.2, which are too old
-# for primus/backends/diffusion/diffusers. The exact pins below are the ones that
-# directory's requirements.txt specifies; that file lands with the diffusers backend
-# and is not in the docker build context, so they are repeated here (keep them in
-# sync): diffusers==0.43.0, torchao v0.18.0 (TORCHAO_COMMIT), peft==0.22.0. The base
-# already ships transformers 5.10. --no-deps keeps torch, triton, aiter and
-# Primus-Turbo as installed above; huggingface_hub, accelerate and safetensors come
-# from the base image.
+# for primus/backends/diffusion/diffusers. The pins below satisfy that directory's
+# requirements.txt (diffusers==0.43.0, torchao>=0.16.0, peft>=0.22.0); that file lands
+# with the diffusers backend and is not in the docker build context, so keep the two
+# in step. Installed here: diffusers==0.43.0, torchao v0.18.0 (TORCHAO_COMMIT),
+# peft==0.22.0. The base already ships transformers 5.10. --no-deps keeps torch,
+# triton, aiter and Primus-Turbo as installed above; huggingface_hub, accelerate and
+# safetensors come from the base image.
 # torchao is built from source, as in the release image: the PyPI wheel carries CUDA
 # extensions that do not load on ROCm. The two sed edits are the release image's
 # (fp8 pad_inner_dim default; hipBLASLt vector-extension path off); each is followed
