@@ -226,3 +226,36 @@ def test_canonical_metrics_maps_a_single_record_including_step_time():
     assert schema.PERF_THROUGHPUT_TFLOPS_PER_GPU not in got
     assert schema.canonical_metrics("unknown-backend", {"x": 1}) == {}
     assert schema.canonical_metrics("automodel", None) == {}
+
+
+def test_series_name_derives_every_perf_metric():
+    """Every canonical perf/* name has a train/* twin, and they never collide.
+
+    Derived rather than listed twice, so a metric added to the schema gets its
+    series name for free. Asserted over EVERY PERF_* constant, not just the ones
+    a backend happens to publish today.
+    """
+    from primus.tools.metrics import schema
+
+    perf_names = [
+        getattr(schema, n) for n in dir(schema) if n.startswith("PERF_") and n not in ("PERF_PREFIX",)
+    ]
+    perf_names = [n for n in perf_names if isinstance(n, str) and n.startswith(schema.PERF_PREFIX)]
+    assert perf_names, "no canonical perf/* names found"
+
+    series = {schema.series_name(n) for n in perf_names}
+    # Same leaf, different namespace, and no key is ever written by both paths.
+    assert all(s.startswith(schema.SERIES_PREFIX) for s in series)
+    assert series.isdisjoint(set(perf_names))
+    assert len(series) == len(perf_names)  # the mapping is one-to-one
+    for name in perf_names:
+        assert schema.series_name(name).split("/", 1)[1] == name.split("/", 1)[1]
+
+
+def test_series_name_rejects_a_non_canonical_name():
+    """A silent passthrough would let a train/* key be minted from anything."""
+    from primus.tools.metrics import schema
+
+    for bad in ("iteration_time_ms", "train/iteration_time_ms", "mem/allocated_gb", ""):
+        with pytest.raises(ValueError):
+            schema.series_name(bad)
