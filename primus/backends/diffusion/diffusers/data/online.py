@@ -6,10 +6,8 @@
 
 """``online`` source: raw samples encoded on the fly by frozen encoders.
 
-Scope: this is the mechanism (frozen roles, a dedicated stream, a dedicated generator, exact resume) with duck-typed
-contracts, tested with fake encoders. **No real-model route ships in this PR.** The Megatron-side ``AutoencoderKL``
-is the 2D Flux image VAE and its ``T5XXLEncoder`` returns no attention mask, so neither fits the callable contract
-below or Wan video; the Wan route (``AutoencoderKLWan`` + UMT5 with the tokenizer attention mask) is a follow-up.
+Scope: the mechanism (frozen roles, a dedicated stream, a dedicated generator, exact resume) with duck-typed
+contracts, tested with fake encoders; the real-model routes (Wan 2.1, FLUX.1) are in :mod:`.encoders`.
 
 Contracts:
 
@@ -22,6 +20,11 @@ Contracts:
   without it (its values are then not bit-equal after a resume; the order still is).
 * text encoder: ``encode(list[str]) -> (embeds [B, L, D], mask [B, L])`` where ``mask`` is the tokenizer attention
   mask. A bare tensor is refused: "non-zero rows" is not a mask for an encoder that pads with non-zero values.
+
+The in-tree routes (:mod:`.encoders`, ``primus_diffusion_data.online.route: wan | flux``) implement these contracts
+for the released Wan 2.1 / FLUX.1 pipelines; ``reader`` / ``vae`` / ``text_encoder`` callables still override any role.
+Every route logs one INFO line when its encoders are loaded (model, dtype, device) and the source logs one on its
+first encode call, so a run log shows whether encoders were in the loop.
 
 The encoders are frozen roles (:func:`freeze`: eval, no gradients, on their device, ``no_grad`` around every call); a
 caller holding the engine can register them with ``engine.add_frozen_role(name, module)``, which does the same.
@@ -41,6 +44,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import inspect
+import logging
 from typing import Any, List, Mapping, Optional
 
 import numpy as np
@@ -50,6 +54,27 @@ from primus.backends.diffusion.diffusers.data.config import DataConfig
 from primus.backends.diffusion.diffusers.data.latents import finish_batch
 from primus.backends.diffusion.diffusers.data.sampler import compact_shapes
 from primus.backends.diffusion.diffusers.data.source import BatchSource, fingerprint_of
+
+_LOG = logging.getLogger(__name__)
+
+
+def announce(msg: str) -> None:
+    """One INFO line in the run log (rank 0, as the other ``[Primus:Diffusion]`` notices); plain logging as a fallback."""
+    try:
+        from primus.core.utils.module_utils import log_rank_0
+
+        log_rank_0(msg)
+    except Exception:  # noqa: BLE001  # logging must never fail a data thread
+        _LOG.info(msg)
+
+
+def describe(obj: Any) -> str:
+    """``Type(dtype, device)`` of an encoder: its own ``describe()`` when it has one, else the first parameter."""
+    own = getattr(obj, "describe", None)
+    if callable(own):
+        return own()
+    p = next(iter(obj.parameters()), None) if isinstance(obj, torch.nn.Module) else None
+    return type(obj).__name__ + (f"(dtype={p.dtype}, device={p.device})" if p is not None else "")
 
 
 def freeze(module: Any, device: Optional[str] = None) -> Any:
@@ -88,6 +113,14 @@ def _tensors(obj: Any):
             yield from _tensors(v)
 
 
+def _flat(batch: Mapping[str, Any], prefix: str = ""):
+    for k, v in batch.items():
+        if torch.is_tensor(v):
+            yield prefix + k, v
+        elif isinstance(v, Mapping):
+            yield from _flat(v, prefix + k + ".")
+
+
 class OnlineEncodingSource(BatchSource):
     def __init__(
         self,
@@ -106,6 +139,7 @@ class OnlineEncodingSource(BatchSource):
         self.vae, self.text_encoder = freeze(vae, device), freeze(text_encoder, text_device)
         self._vae_takes_generator = _accepts_generator(getattr(self.vae, "encode", None))
         self._cuda_stream = None
+        self._announced = False
         ids, table = compact_shapes(reader.shapes)
         fp = getattr(reader, "fingerprint", None) or fingerprint_of(ids, extra=repr(table))
         super().__init__(ids, table, cfg, dp_rank, dp_size, str(fp))
@@ -148,25 +182,39 @@ class OnlineEncodingSource(BatchSource):
         with stream, torch.no_grad():
             if self.device is not None:
                 pixels = pixels.to(self.device)
-            kw = {"generator": self._generator(indices)} if self._vae_takes_generator else {}
-            latents = self.vae.encode(pixels, **kw)
-            out = self.text_encoder.encode(prompts)
-            if not (isinstance(out, (tuple, list)) and len(out) == 2):
-                raise ValueError(
-                    "the text encoder must return (embeds, attention_mask): the non-zero rows of a bare tensor "
-                    "are not a mask for an encoder that pads with non-zero values"
-                )
-            text, mask = out
-            if self.device is not None:
-                text, mask = text.to(self.device), mask.to(self.device).bool()
-            raw = {
-                "latents": latents, "text_embeds": text, "text_mask": mask, "prompts": prompts,
-                "video_paths": [str(s.get("video_path", "")) for s in samples],
-                "bucket": tuple(self.reader.shapes[indices[0]]),
-            }  # fmt: skip
-            batch = finish_batch(raw, self.adapter)  # the adapter runs on the same stream
+            batch = self._encode(pixels, prompts, indices, samples)
         if self._cuda_stream is not None:
             ev = torch.cuda.Event()
             ev.record(self._cuda_stream)
             ev.synchronize()
+        if not self._announced:
+            self._announced = True
+            announce(
+                f"[Primus:Diffusion] online source first encode call: vae={describe(self.vae)}, "
+                f"text_encoder={describe(self.text_encoder)}, pixels={tuple(pixels.shape)} {pixels.dtype}, "
+                f"batch={ {k: tuple(v.shape) for k, v in _flat(batch)} }"
+            )
         return batch
+
+    def _encode(
+        self, pixels: torch.Tensor, prompts: List[str], indices: List[int], samples: list
+    ) -> Mapping[str, Any]:
+        """Encoders and adapter on the (already device-side) pixels, inside the source's stream and ``no_grad``. A
+        subclass with another batch contract (Flux: posterior ``mean`` / ``logvar``) overrides this."""
+        kw = {"generator": self._generator(indices)} if self._vae_takes_generator else {}
+        latents = self.vae.encode(pixels, **kw)
+        out = self.text_encoder.encode(prompts)
+        if not (isinstance(out, (tuple, list)) and len(out) == 2):
+            raise ValueError(
+                "the text encoder must return (embeds, attention_mask): the non-zero rows of a bare tensor "
+                "are not a mask for an encoder that pads with non-zero values"
+            )
+        text, mask = out
+        if self.device is not None:
+            text, mask = text.to(self.device), mask.to(self.device).bool()
+        raw = {
+            "latents": latents, "text_embeds": text, "text_mask": mask, "prompts": prompts,
+            "video_paths": [str(s.get("video_path", "")) for s in samples],
+            "bucket": tuple(self.reader.shapes[indices[0]]),
+        }  # fmt: skip
+        return finish_batch(raw, self.adapter)  # the adapter runs on the same stream
