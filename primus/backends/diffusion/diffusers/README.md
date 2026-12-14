@@ -296,6 +296,19 @@ regrouping changes accumulation order only, and FP8 tensorwise scaling shares on
 three separate outputs (`fused_qkv` changes the count, not the size; see "Memory" there). GPU: not run for `fused_qkv` and
 `keep_qkv_outputs`; both are CPU-tested only.
 
+## Wan head and tail (`primus_diffusion_wan.patch_embed_linear`, `compile_head_tail`)
+
+Opt-in, default off (`models/wan/head_tail.py`; the build hook is `wan_head_tail`, order 270: after quantization, LoRA and
+context parallelism, before AC, FSDP and compile). `patch_embed_linear` runs the stride-equals-kernel patch-embedding
+`Conv3d` as a reshape plus one `F.linear` (no flatten/transpose/contiguous copies of the convolution output; values match
+to rounding, parameters and state dict unchanged). `compile_head_tail` runs the output head (shift/scale, fp32 LayerNorm,
+modulation, `proj_out`, unpatchify) through `torch.compile` (`primus_diffusion_compile` backend, `dynamic: false`; the
+per-block compile covers the blocks only). With either key the model's `forward` is replaced on the instance by a copy of
+the diffusers 0.43 forward (a test compares it with the installed one, so a diffusers bump fails the test); a per-token
+timestep (`[B, S]`, TI2V) runs the stock forward, logged once. Neither key: the stock forward, untouched. Refused at setup
+or build: context, tensor and pipeline parallelism, and a patch embedding or `proj_out` that is not the plain module
+(quantized, LoRA-wrapped, DTensor). The first forward logs which path ran. No kernels, no environment variables.
+
 ## Wan 2.2 A14B (two timestep experts)
 
 `models/wan/a14b.py`, model name `wan2_2_a14b` (T2V; subclass of the Wan 2.1 model, same VAE, UMT5 conditioning, FSDP
@@ -764,5 +777,6 @@ repository's third-party attribution, not here.
 | `models/flux/init.py` | TorchTitan `experiments/flux` (`init_weights` rules), Meta Platforms, Inc. and affiliates, BSD 3-Clause License; TorchTitan's own comment on these rules reads "Adapted from DiT weight initialization" | https://github.com/pytorch/torchtitan |
 | `objectives/profiles.py` (the Wan time-shifted timestep weighting lines) | DiffSynth-Studio v1.1.8 `diffsynth/schedulers/flow_match.py`, Zhongjie Duan, Apache License 2.0 | https://github.com/modelscope/DiffSynth-Studio |
 | `objectives/dpo.py` | diffusers `train_diffusion_dpo.py` (loss form), The HuggingFace Team | https://github.com/huggingface/diffusers |
+| `models/wan/head_tail.py` (`build_forward`, `tail`) | diffusers `models/transformers/transformer_wan.py` (`WanTransformer3DModel.forward`), The Wan Team and The HuggingFace Team, Apache License 2.0 | https://github.com/huggingface/diffusers |
 | `models/wan/ffn_down_fused.py` (`fused_block_forward`) | diffusers `models/transformers/transformer_wan.py` (`WanTransformerBlock.forward`, up to the FFN tail), The Wan Team and The HuggingFace Team, Apache License 2.0 | https://github.com/huggingface/diffusers |
 | `tests/unit_tests/backends/diffusion/diffusers/samplers/verl_flow_match_sde_oracle.py` | vendored VeRL-Omni file with its original Apache header (test oracle only) | https://github.com/verl-project/verl-omni |

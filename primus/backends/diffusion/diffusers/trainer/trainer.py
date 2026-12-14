@@ -530,6 +530,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             from primus.backends.diffusion.diffusers.models.flux import fused_ops
 
             fused_ops.check_keys_at_setup()
+        if options.flag("primus_diffusion_wan.patch_embed_linear", False) or options.flag(
+            "primus_diffusion_wan.compile_head_tail", False
+        ):  # read by name: no Wan import for other models
+            from primus.backends.diffusion.diffusers.models.wan import head_tail
+
+            head_tail.check_run(parallelism)
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
