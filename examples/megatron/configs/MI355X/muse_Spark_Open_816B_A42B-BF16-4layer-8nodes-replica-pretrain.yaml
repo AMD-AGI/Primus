@@ -1,0 +1,23 @@
+# Expert replication arm of the 8-node Muse Spark 4-layer test
+# (docs/04-technical-guides/moe-expert-replication-ep64-test.md): the DeepEP arm plus `ultraep` replication with
+# 4 slots per GPU, planned once per step, replicas anywhere in the EP group (moe_replica_scope ep, the default).
+# Replicas only inside each node: add --moe_replica_scope node on the command line.
+# Not run at any node count; only loaded with Primus's config loader on CPU. The same arguments on two nodes are in
+# docs/04-technical-guides/moe-expert-replication.md, "Node scope on two nodes".
+extends:
+  - muse_Spark_Open_816B_A42B-BF16-4layer-8nodes-deepep-pretrain.yaml
+exp_name: ${PRIMUS_EXP_NAME:muse_spark_4layer-8nodes-replica}
+
+modules:
+  pre_trainer:
+    overrides:
+      moe_replica_planner: ultraep
+      moe_replica_placement: per_step
+      moe_replica_slots: 4
+      moe_replica_min_rows: 1024
+      moe_replica_min_gain: 0.1
+      moe_replica_cost: 0
+      moe_replica_async_comm: true
+      # rank 0 logs every MoE layer's plan at plans 1, 11, 21, ... (one plan per step with per_step): 4 lines every
+      # 10 steps instead of 4 per step, still 10 plans per layer in a 100-step window and 2 in a 20-step check
+      moe_replica_log_interval: 10
