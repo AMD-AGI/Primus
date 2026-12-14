@@ -62,6 +62,12 @@ use_distributed_optimizer: true
 # SFT-specific settings
 # Note: These are typically overridden in the experiment config
 sft_dataset_name: "tatsu-lab/alpaca"
+# How the masked loss is averaged over a global batch (docs/04-technical-guides/native-sft-lora.md,
+# "Loss averaging"): micro_batch (Megatron's default, calculate_per_token_loss: false; changes with
+# micro_batch_size), token (calculate_per_token_loss: true), or sample (each sample's mean token
+# loss, averaged over samples at any micro_batch_size; calculate_per_token_loss: true).
+# null: what calculate_per_token_loss gives (micro_batch or token)
+sft_loss_average: null
 sft_conversation_format: "alpaca"
 # HuggingFace dataset split to load. Some datasets have no "train" split (e.g.
 # SWE-bench/SWE-smith-trajectories use tool/xml/ticks); override here.

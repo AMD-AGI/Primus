@@ -44,6 +44,9 @@ def create_sft_datasets_provider() -> Callable:
 
         args = get_args()
         tokenizer = get_tokenizer()
+        from primus.backends.megatron.sft.forward_step import check_loss_average
+
+        log_rank_0(f"SFT loss average: {check_loss_average(args)}")
 
         dataset_name = getattr(args, "sft_dataset_name", "tatsu-lab/alpaca")
         conversation_format = getattr(args, "sft_conversation_format", "alpaca")
