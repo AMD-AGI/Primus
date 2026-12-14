@@ -1,0 +1,434 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""In-tree real-encoder routes of the ``online`` data sources: Wan 2.1 (``AutoencoderKLWan`` + UMT5) and FLUX.1
+(``AutoencoderKL`` + T5-XXL + CLIP-L), selected by ``primus_diffusion_data.online`` (no environment variable)::
+
+    data: {source: online}                       # wan;  flux: source: flux_online
+    primus_diffusion_data:
+      online:
+        route: wan                               # wan | flux
+        model: Wan-AI/Wan2.1-T2V-14B-Diffusers   # pipeline dir or Hub id; components are read from its subfolders
+        clips_dir: /data/clips                   # reader: media files + captions jsonl ({"file": ..., "caption": ...})
+        captions: /data/clips/captions.jsonl
+
+AutoModel parity. AutoModel has no online route: its ``tools/diffusion/processors`` encode offline into a cache. These
+routes call the same models the same way, so an online batch equals a cache entry of that tool:
+
+* both load the components from the pipeline's subfolders (``vae``, ``text_encoder``, ``tokenizer`` and for FLUX
+  ``text_encoder_2``, ``tokenizer_2``), a Hub id or a local directory;
+* Wan: UMT5 in bfloat16 (float32 on CPU), VAE float16 on CUDA (float32 on CPU), the prompt cleaned as the Wan pipeline
+  does (ftfy when installed, HTML unescape, whitespace), tokenized to 226 tokens with the attention mask, the embedding
+  trimmed to the prompt length and zero-padded back; the VAE returns a posterior *sample* (a seeded generator, see
+  ``online.py``) and ``primus_diffusion_data.normalize_latents: true`` applies the Wan 2.1 channel mean / std;
+* FLUX: both encoders bfloat16, T5 and CLIP tokenized with ``padding="max_length"``, ``truncation`` and the tokenizer's
+  ``model_max_length`` (override: ``t5_max_length``, ``clip_max_length``), the T5 last hidden state and the CLIP pooled
+  output. Differences: the VAE returns the posterior ``mean`` / ``logvar`` (the MLPerf Flux contract, the objective
+  samples each step) where AutoModel caches one scaled sample, and the CLIP penultimate hidden state AutoModel also
+  caches is not computed (Flux.1 does not read it).
+
+Each route logs one INFO line when its encoders are loaded and :class:`~.online.OnlineEncodingSource` one on the first
+encode call. The in-tree Wan route does not change the options of the generic source: ``reader`` / ``vae`` /
+``text_encoder`` callables, when given, still replace the role.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+from dataclasses import dataclass, fields
+from typing import Any, Mapping, Optional, Tuple
+
+import torch
+
+from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.data.config import SECTION, DataConfig
+from primus.backends.diffusion.diffusers.data.online import announce, load_callable
+
+KEY = SECTION + ".online"
+ROUTES = ("wan", "flux")
+VIDEO_EXT = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp")
+_DTYPES = {
+    "bfloat16": torch.bfloat16, "bf16": torch.bfloat16, "float16": torch.float16, "fp16": torch.float16,
+    "float32": torch.float32, "fp32": torch.float32,
+}  # fmt: skip
+
+
+@dataclass(frozen=True)
+class OnlineEncoderConfig:
+    route: str  # wan | flux
+    model: Optional[str] = None  # pipeline dir or Hub id: components come from its subfolders
+    vae_path: Optional[str] = None  # a component directory instead of <model>/<subfolder>
+    text_encoder_path: Optional[str] = None
+    tokenizer_path: Optional[str] = None
+    text_encoder_2_path: Optional[str] = None  # flux: T5 (the pipeline's text_encoder_2 / tokenizer_2)
+    tokenizer_2_path: Optional[str] = None
+    vae_dtype: Optional[str] = (
+        None  # default: wan float16, flux bfloat16 (float32 on CPU), as the AutoModel processors
+    )
+    text_dtype: Optional[str] = None  # default bfloat16 (float32 on CPU)
+    text_max_length: int = 226  # wan: AutoModel's MAX_SEQUENCE_LENGTH
+    t5_max_length: Optional[int] = None  # flux: default the T5 tokenizer's model_max_length
+    clip_max_length: Optional[int] = None  # flux: default the CLIP tokenizer's model_max_length
+    clips_dir: Optional[str] = None  # reader
+    captions: Optional[str] = (
+        None  # reader: jsonl, one {"file": <name in clips_dir>, "caption": <str>} per line
+    )
+    n_clips: int = 0  # reader: use the first N media files (sorted by name), 0 = all
+    frames: int = 81  # wan reader
+    height: int = 480  # wan reader
+    width: int = 832  # wan reader
+    size: int = 256  # flux reader: square side
+
+    @classmethod
+    def from_mapping(cls, raw: Optional[Mapping[str, Any]]) -> Optional["OnlineEncoderConfig"]:
+        if raw is None:
+            return None
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"{KEY} must be a mapping, got {raw!r}")
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(raw) - known)
+        if unknown:
+            raise ValueError(f"unknown {KEY} option(s): {', '.join(unknown)}; known: {sorted(known)}")
+        if raw.get("route") not in ROUTES:
+            raise ValueError(f"{KEY}.route must be one of {ROUTES}, got {raw.get('route')!r}")
+        for k in ("vae_dtype", "text_dtype"):
+            if raw.get(k) is not None and raw[k] not in _DTYPES:
+                raise ValueError(f"{KEY}.{k} must be one of {sorted(_DTYPES)}, got {raw[k]!r}")
+        out = {k: v for k, v in raw.items() if v is not None}
+        for k in (
+            "text_max_length",
+            "t5_max_length",
+            "clip_max_length",
+            "n_clips",
+            "frames",
+            "height",
+            "width",
+            "size",
+        ):
+            if k in out and (isinstance(out[k], bool) or not isinstance(out[k], int) or out[k] < 0):
+                raise ValueError(f"{KEY}.{k} must be a non-negative integer, got {out[k]!r}")
+        return cls(**out)
+
+    @classmethod
+    def from_options(cls) -> Optional["OnlineEncoderConfig"]:
+        return cls.from_mapping(options.get(KEY))
+
+    def component(self, role: str, subfolder: str) -> Tuple[str, dict]:
+        """``(name_or_dir, from_pretrained kwargs)`` of one component: the explicit ``<role>_path`` or ``model`` + subfolder."""
+        path = getattr(self, role + "_path")
+        if path:
+            return path, {}
+        if not self.model:
+            raise ValueError(f"{KEY} needs model (a pipeline dir or Hub id) or {role}_path")
+        return self.model, {"subfolder": subfolder}
+
+    def where(self, role: str, subfolder: str) -> str:
+        name, kw = self.component(role, subfolder)
+        return name + ("/" + kw["subfolder"] if kw else "")
+
+
+# ------------------------------------------------------------------------------------------------------ helpers
+def _on_cuda(device: Optional[str]) -> bool:
+    return device is not None and torch.device(device).type == "cuda"
+
+
+def _dtype(name: Optional[str], default: torch.dtype, device: Optional[str]) -> torch.dtype:
+    if not _on_cuda(device):
+        return torch.float32  # as the AutoModel processors: half precision only on the GPU
+    return _DTYPES[name] if name else default
+
+
+def _frozen(module: torch.nn.Module, device: Optional[str]) -> torch.nn.Module:
+    module = module.eval().requires_grad_(False)
+    return module.to(device) if device else module
+
+
+def _params(module: torch.nn.Module) -> str:
+    return f"{sum(p.numel() for p in module.parameters()) / 1e9:.2f}B params"
+
+
+def _loaded(
+    role: str, module: torch.nn.Module, source: str, dtype: torch.dtype, device: Optional[str]
+) -> None:
+    announce(
+        f"[Primus:Diffusion] online encoder loaded: {role} {type(module).__name__} from {source}, "
+        f"dtype={dtype}, device={device or 'default'}, {_params(module)}"
+    )
+
+
+def _logged_once(obj: Any, what: str) -> None:
+    if not getattr(obj, "_first_call_done", False):
+        obj._first_call_done = True
+        announce(f"[Primus:Diffusion] online encoder first call: {what}")
+
+
+def _basic_clean(text: str) -> str:
+    try:
+        import ftfy
+
+        text = ftfy.fix_text(text)
+    except ImportError:
+        pass
+    return html.unescape(html.unescape(text)).strip()
+
+
+def prompt_clean(text: str) -> str:
+    """The Wan pipeline's prompt cleaning (whitespace collapsed after ``ftfy`` and HTML unescape)."""
+    return re.sub(r"\s+", " ", _basic_clean(text)).strip()
+
+
+# ------------------------------------------------------------------------------------------------------ reader
+class MediaReader:
+    """Raw samples from a directory of clips / images and a captions jsonl; ``read(i)`` -> ``{"pixels": [3, T, H, W] in
+    [-1, 1], "prompt", "video_path"}``. Scale to cover and centre crop to ``(height, width)``; a clip shorter than
+    ``frames`` repeats its last frame; ``frames: 1`` takes the first frame (the FLUX image)."""
+
+    def __init__(self, directory: str, captions: str, frames: int, height: int, width: int, n_clips: int = 0):
+        caps = {}
+        with open(captions) as f:
+            for line in f:
+                if line.strip():
+                    r = json.loads(line)
+                    caps[os.path.basename(r["file"])] = r["caption"]
+        ext = VIDEO_EXT + IMAGE_EXT
+        names = sorted(n for n in os.listdir(directory) if n.lower().endswith(ext) and n in caps)
+        if n_clips:
+            names = names[:n_clips]
+        if not names:
+            raise FileNotFoundError(f"no media file with a caption under {directory} (captions: {captions})")
+        self.dir, self.names, self.caps = directory, names, caps
+        self.frames, self.h, self.w = int(frames), int(height), int(width)
+        self.shapes = [(self.h, self.w, self.frames)] * len(names)
+        self.fingerprint = f"media:{len(names)}:{names[0]}:{names[-1]}:{self.h}x{self.w}x{self.frames}"
+
+    def _load(self, i: int) -> torch.Tensor:
+        """[T, H, W, 3] uint8."""
+        path = os.path.join(self.dir, self.names[i])
+        if path.lower().endswith(IMAGE_EXT):
+            import numpy as np
+            from PIL import Image
+
+            return (
+                torch.from_numpy(np.asarray(Image.open(path).convert("RGB")))
+                .unsqueeze(0)
+                .expand(self.frames, -1, -1, -1)
+            )
+        import decord
+
+        vr = decord.VideoReader(path, num_threads=1)
+        idx = [min(k, len(vr) - 1) for k in range(self.frames)]
+        return torch.from_numpy(vr.get_batch(idx).asnumpy())
+
+    def _fit(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.permute(3, 0, 1, 2).float() / 127.5 - 1.0  # [3, T, H, W]
+        _, _, h, w = x.shape
+        s = max(self.h / h, self.w / w)
+        nh, nw = max(self.h, round(h * s)), max(self.w, round(w * s))
+        y = torch.nn.functional.interpolate(
+            x.permute(1, 0, 2, 3), size=(nh, nw), mode="bilinear", align_corners=False, antialias=True
+        ).permute(1, 0, 2, 3)
+        top, left = (nh - self.h) // 2, (nw - self.w) // 2
+        return y[:, :, top : top + self.h, left : left + self.w].contiguous()
+
+    def read(self, i: int) -> Mapping[str, Any]:
+        return {
+            "pixels": self._fit(self._load(i)),
+            "prompt": self.caps[self.names[i]],
+            "video_path": self.names[i],
+        }
+
+
+def media_reader(cfg: OnlineEncoderConfig) -> MediaReader:
+    if not cfg.clips_dir or not cfg.captions:
+        raise ValueError(f"{KEY} needs clips_dir and captions (or a primus_diffusion_data.reader callable)")
+    if cfg.route == "flux":
+        return MediaReader(cfg.clips_dir, cfg.captions, 1, cfg.size, cfg.size, cfg.n_clips)
+    return MediaReader(cfg.clips_dir, cfg.captions, cfg.frames, cfg.height, cfg.width, cfg.n_clips)
+
+
+# ------------------------------------------------------------------------------------------------------ Wan
+class WanVae:
+    """``encode(pixels [B,3,T,H,W], generator=None)`` -> raw posterior sample ``[B,16,T',H/8,W/8]`` float32 (the
+    data option ``normalize_latents: true`` applies the Wan 2.1 mean / std, as AutoModel's ``encode_video``).
+    """
+
+    def __init__(self, cfg: OnlineEncoderConfig, device: Optional[str]):
+        from diffusers import AutoencoderKLWan
+
+        self.dtype = _dtype(cfg.vae_dtype, torch.float16, device)
+        name, kw = cfg.component("vae", "vae")
+        self.vae = _frozen(AutoencoderKLWan.from_pretrained(name, torch_dtype=self.dtype, **kw), device)
+        _loaded("vae", self.vae, cfg.where("vae", "vae"), self.dtype, device)
+
+    def describe(self) -> str:
+        return f"{type(self.vae).__name__}(dtype={self.dtype}, device={self.vae.device})"
+
+    @torch.no_grad()
+    def encode(self, pixels: torch.Tensor, generator: Optional[torch.Generator] = None) -> torch.Tensor:
+        dist = self.vae.encode(pixels.to(device=self.vae.device, dtype=self.vae.dtype)).latent_dist
+        return dist.sample(generator=generator).float()
+
+
+class WanText:
+    """``encode(list[str])`` -> ``(embeds [B, L, 4096], mask [B, L] bool)``: UMT5 last hidden state of the cleaned prompt,
+    each row trimmed to its prompt length and zero-padded back to ``L`` (``text_max_length``), as the Wan pipeline and
+    AutoModel's ``encode_text``; the mask is the tokenizer attention mask."""
+
+    def __init__(self, cfg: OnlineEncoderConfig, device: Optional[str]):
+        from transformers import AutoTokenizer, UMT5EncoderModel
+
+        self.dtype = _dtype(cfg.text_dtype, torch.bfloat16, device)  # UMT5 overflows in float16
+        self.max_len = cfg.text_max_length
+        tname, tkw = cfg.component("tokenizer", "tokenizer")
+        ename, ekw = cfg.component("text_encoder", "text_encoder")
+        self.tok = AutoTokenizer.from_pretrained(tname, **tkw)
+        enc = UMT5EncoderModel.from_pretrained(ename, torch_dtype=self.dtype, **ekw)
+        shared = getattr(enc, "shared", None)
+        embed = getattr(getattr(enc, "encoder", None), "embed_tokens", None)
+        if shared is not None and embed is not None and embed.weight.data_ptr() != shared.weight.data_ptr():
+            embed.weight = (
+                shared.weight
+            )  # transformers >= 5 no longer ties them: the embeddings would be all zero
+        self.enc = _frozen(enc, device)
+        _loaded("text_encoder", self.enc, cfg.where("text_encoder", "text_encoder"), self.dtype, device)
+
+    def describe(self) -> str:
+        return f"{type(self.enc).__name__}(dtype={self.dtype}, device={self.enc.device}, max_length={self.max_len})"
+
+    @torch.no_grad()
+    def encode(self, prompts) -> Tuple[torch.Tensor, torch.Tensor]:
+        t = self.tok(
+            [prompt_clean(p) for p in prompts], padding="max_length", max_length=self.max_len, truncation=True,
+            add_special_tokens=True, return_attention_mask=True, return_tensors="pt",
+        )  # fmt: skip
+        ids, mask = t.input_ids.to(self.enc.device), t.attention_mask.to(self.enc.device)
+        h = self.enc(input_ids=ids, attention_mask=mask).last_hidden_state
+        h = h * mask.unsqueeze(-1).to(h.dtype)  # == trim to the prompt length and zero-pad back
+        _logged_once(
+            self,
+            f"WanText prompts={len(prompts)} ids={tuple(ids.shape)} -> embeds={tuple(h.shape)} {h.dtype}",
+        )
+        return h, mask.bool()
+
+
+# ------------------------------------------------------------------------------------------------------ Flux
+class FluxVae:
+    """``posterior(pixels [B,3,H,W])`` -> ``(mean, logvar)`` ``[B,16,H/8,W/8]``: the raw posterior parameters, as the
+    MLPerf ``mean`` / ``logvar`` columns. ``encode`` (the generic call) returns the mean."""
+
+    def __init__(self, cfg: OnlineEncoderConfig, device: Optional[str]):
+        from diffusers import AutoencoderKL
+
+        self.dtype = _dtype(cfg.vae_dtype, torch.bfloat16, device)
+        name, kw = cfg.component("vae", "vae")
+        self.vae = _frozen(AutoencoderKL.from_pretrained(name, torch_dtype=self.dtype, **kw), device)
+        _loaded("vae", self.vae, cfg.where("vae", "vae"), self.dtype, device)
+
+    def describe(self) -> str:
+        return f"{type(self.vae).__name__}(dtype={self.dtype}, device={self.vae.device})"
+
+    @torch.no_grad()
+    def posterior(self, pixels: torch.Tensor):
+        d = self.vae.encode(pixels.to(device=self.vae.device, dtype=self.vae.dtype)).latent_dist
+        return d.mean, d.logvar
+
+    @torch.no_grad()
+    def encode(self, pixels: torch.Tensor, generator: Optional[torch.Generator] = None) -> torch.Tensor:
+        return self.posterior(pixels)[0]
+
+
+class FluxText:
+    """``encode_flux(list[str])`` -> ``(t5 [B, L, 4096], clip pooled [B, 768])``. ``encode`` is the generic
+    ``(embeds, mask)`` call (an all-true mask: Flux attends to every T5 row)."""
+
+    def __init__(self, cfg: OnlineEncoderConfig, device: Optional[str]):
+        from transformers import AutoTokenizer, CLIPTextModel, T5EncoderModel
+
+        self.dtype = _dtype(cfg.text_dtype, torch.bfloat16, device)
+        ck, ckw = cfg.component("tokenizer", "tokenizer")
+        tk, tkw = cfg.component("tokenizer_2", "tokenizer_2")
+        self.clip_tok, self.t5_tok = AutoTokenizer.from_pretrained(ck, **ckw), AutoTokenizer.from_pretrained(
+            tk, **tkw
+        )
+        self.clip_len = cfg.clip_max_length or self.clip_tok.model_max_length
+        self.t5_len = cfg.t5_max_length or self.t5_tok.model_max_length
+        cn, cnkw = cfg.component("text_encoder", "text_encoder")
+        tn, tnkw = cfg.component("text_encoder_2", "text_encoder_2")
+        self.clip = _frozen(CLIPTextModel.from_pretrained(cn, torch_dtype=self.dtype, **cnkw), device)
+        self.t5 = _frozen(T5EncoderModel.from_pretrained(tn, torch_dtype=self.dtype, **tnkw), device)
+        _loaded(
+            "text_encoder (CLIP-L)", self.clip, cfg.where("text_encoder", "text_encoder"), self.dtype, device
+        )
+        _loaded(
+            "text_encoder_2 (T5)", self.t5, cfg.where("text_encoder_2", "text_encoder_2"), self.dtype, device
+        )
+
+    def describe(self) -> str:
+        return (
+            f"{type(self.t5).__name__}+{type(self.clip).__name__}(dtype={self.dtype}, device={self.t5.device}, "
+            f"t5_len={self.t5_len}, clip_len={self.clip_len})"
+        )
+
+    @torch.no_grad()
+    def encode_flux(self, prompts) -> Tuple[torch.Tensor, torch.Tensor]:
+        prompts = list(prompts)
+        a = self.t5_tok(
+            prompts, padding="max_length", max_length=self.t5_len, truncation=True, return_tensors="pt"
+        )
+        b = self.clip_tok(
+            prompts, padding="max_length", max_length=self.clip_len, truncation=True, return_tensors="pt"
+        )
+        t5 = self.t5(a.input_ids.to(self.t5.device), output_hidden_states=False).last_hidden_state
+        pooled = self.clip(b.input_ids.to(self.clip.device)).pooler_output
+        _logged_once(
+            self,
+            f"FluxText prompts={len(prompts)} t5={tuple(t5.shape)} {t5.dtype}, pooled={tuple(pooled.shape)} {pooled.dtype}",
+        )
+        return t5, pooled
+
+    def encode(self, prompts) -> Tuple[torch.Tensor, torch.Tensor]:
+        t5, _ = self.encode_flux(prompts)
+        return t5, torch.ones(t5.shape[:2], dtype=torch.bool, device=t5.device)
+
+
+_ROLES = {
+    "wan": {"reader": media_reader, "vae": WanVae, "text_encoder": WanText},
+    "flux": {"reader": media_reader, "vae": FluxVae, "text_encoder": FluxText},
+}
+
+
+def build_parts(
+    cfg: DataConfig, config: Mapping[str, Any], device: Optional[str], route: Optional[str] = None
+) -> Tuple[Any, Any, Any]:
+    """``(reader, vae, text_encoder)``: a ``primus_diffusion_data.reader|vae|text_encoder`` callable per role when given
+    (``'pkg.module:callable'``, called ``callable(config=<data section>, device=<str>)``), else the in-tree route of
+    ``primus_diffusion_data.online``. ``route`` (the source's own) must match the configured one."""
+    enc = OnlineEncoderConfig.from_options()
+    if enc is not None and route is not None and enc.route != route:
+        raise ValueError(f"{KEY}.route is {enc.route!r} but this data source needs {route!r}")
+    out = []
+    for role in ("reader", "vae", "text_encoder"):
+        spec = getattr(cfg, role)
+        if spec:
+            out.append(load_callable(spec)(config=config, device=device))
+        elif enc is None:
+            raise ValueError(
+                f"the online data sources need {KEY} (route: wan | flux) or primus_diffusion_data.{role} "
+                "('pkg.module:callable')"
+            )
+        elif role == "reader":
+            out.append(media_reader(enc))
+        else:
+            out.append(
+                _ROLES[enc.route][role](
+                    enc, "cpu" if role == "text_encoder" and cfg.text_encoder_device == "cpu" else device
+                )
+            )
+    return tuple(out)
