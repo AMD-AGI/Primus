@@ -1242,7 +1242,7 @@ perf_print_plan() {
         echo "[$n/${#CONFIG_FILES[@]}] ${FRAMEWORK}/${TRAIN_SUITE:-?} ${config_name} [${config_hash}]"
         echo "      MBS=${MBS} GBS=${GBS} seq=${SEQ_LEN} steps=${STEPS} reps=${NUM_REPS}"
         if [ "$FRAMEWORK" = "$PERF_MLPERF_BACKEND" ]; then
-            echo "      $(perf_mlperf_dgxsystem), seed $MLPERF_SEED, data $(perf_mlperf_data_dirs "$MODEL"); $(perf_mlperf_limits_text)"
+            echo "      $(perf_mlperf_dgxsystem "$MODEL"), seed $MLPERF_SEED, data $(perf_mlperf_data_dirs "$MODEL"); $(perf_mlperf_limits_text)"
         fi
         if build_launch_argv "$config_file" "$FRAMEWORK" "$TRAIN_SUITE" 2>/dev/null; then
             echo "      log: $(run_log_name 1)"
