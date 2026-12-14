@@ -59,11 +59,12 @@ the recipe that draws the timestep and builds the noise, target and loss weight.
 model; the Wan 2.1 example presets set `wan_reference`, so a config that extends one of them (the 14B preset, a
 measurement recipe) inherits it.
 
-**`primus_diffusion_attention.backend`** (`sdpa` | `flash` | `fp8`, default `sdpa`): `sdpa` leaves the Turbo hook off and runs
-torch SDPA. The Flux and all Wan 2.1 diffusers example presets set `flash` (Primus-Turbo bf16 flash attention, rebinding
-diffusers' FLASH backend). `flash` requires Primus-Turbo: if it does not import, or another attention override owns the
-diffusers backends, model build fails with an error (there is no silent fallback to SDPA; individual calls Turbo cannot
-serve do fall back). To run a preset on SDPA, set `backend: sdpa` in the config.
+**`primus_diffusion_attention.backend`** (`sdpa` | `flash` | `fp8`, default `flash`): `flash` is Primus-Turbo bf16 flash
+attention, rebinding diffusers' FLASH backend; calls Turbo cannot serve (masks, odd shapes) fall back to SDPA, and it is
+refused under tensor parallelism. It is the default because torch SDPA's backward runs AOTriton kernels, which are much
+slower than the aiter backward behind Turbo flash for Wan 2.1 14B self-attention. `sdpa` leaves the Turbo hook off and runs plain torch
+SDPA. With the key unset, a Primus-Turbo that does not import or finds no GPU (or another override owning the diffusers backends) logs a
+warning and runs SDPA; an explicit `flash` / `fp8` raises at model build instead (there is no silent fallback).
 
 | Profile | What it does |
 |---|---|
