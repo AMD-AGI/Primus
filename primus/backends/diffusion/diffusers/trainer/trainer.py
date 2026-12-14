@@ -396,6 +396,26 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "primus_diffusion_parallel.keep_qkv_outputs is not supported with context parallelism "
                 "(parallelism.sp_size > 1)"
             )
+        for axis, name, why in (
+            ("tp_size", "tensor", "tensor parallelism shards the q/k/v weights these keys keep or fuse"),
+            (
+                "pp_size",
+                "pipeline",
+                "pipeline stages run only a slice of the blocks and are not tested with them",
+            ),
+        ):
+            # read by name, like sp_size: the tensor and pipeline-parallel keys exist only once those backends
+            # are merged, so on a base without them this check is inert; the refusal lifts only together with a
+            # CPU parity test of the projection keys under that axis
+            if int(parallelism.get(axis, 1) or 1) > 1:
+                for key, on in (
+                    ("primus_diffusion_parallel.keep_qkv_outputs", selective_ac.keep_qkv_option()),
+                    ("primus_diffusion_wan.fused_qkv", options.flag("primus_diffusion_wan.fused_qkv", False)),
+                ):
+                    if on:
+                        raise ValueError(
+                            f"{key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet: {why}"
+                        )
         if selective_ac.ffn_down_fused_option() and int(parallelism.get("sp_size", 1) or 1) > 1:
             # without AC or without the Turbo op the call above fails; context parallelism is refused here
             raise ValueError(
