@@ -14,7 +14,7 @@ Experiments live in [`configs/MI355X/diffusion/`](./configs/MI355X/diffusion/):
 | Wan 2.1 T2V 14B | `wan2_1_t2v_14b-480p29f.yaml` (synthetic 480x832 clips); `-fp8` variant with the traceable FP8 linear |
 | FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml`, `flux_1_schnell-sq256-bf16.yaml` and `flux_1_schnell-sq256-fp8.yaml` (256x256 encoded cache, BF16 with the FLUX fused ops or FP8 linears), `flux_1_schnell-sq256-bf16-synthetic.yaml` and `flux_1_schnell-sq256-fp8-synthetic.yaml` (the same two recipes on synthetic data, so they need no dataset staged; half the batch), with `-synthetic-bs64` siblings at the cache recipes' batch. These four set their environment in a top-level `env:` block, which overrides the `GPU_MAX_HW_QUEUES=6` of the launch line below |
 | FLUX.3 Image Klein base | `flux_3_klein_base-synthetic.yaml` (synthetic, text-to-image) |
-| Ideogram-4 | `ideogram4-pretrain.yaml` (synthetic), `ideogram4-pretrain-cache.yaml` (encoded cache), `ideogram4-pretrain-ddp.yaml` (DDP + ZeRO-1), `ideogram4-pretrain-ddp-cache.yaml` (DDP + ZeRO-1, encoded cache) |
+| Ideogram-4 | `ideogram4-pretrain.yaml` (synthetic), `ideogram4-pretrain-cache.yaml` (encoded cache), `ideogram4-pretrain-ddp.yaml` (DDP + ZeRO-1), `ideogram4-pretrain-ddp-cache.yaml` (DDP + ZeRO-1, encoded cache), `ideogram4-pretrain-varlen-cp.yaml` (synthetic, 2048x2048, var-len attention + context parallelism) |
 
 ## Launch
 
@@ -191,10 +191,14 @@ fsdp:
 ```
 
 Context parallelism (`fsdp.cp_size` above 1) is available on the FSDP2 path. The
-degree has to divide both the world size and the attention head count, and it
-cannot be combined with `primus_ideogram4.varlen_attention`. The packed sequence
-is left-padded so its length is divisible by the degree; a caption plus grid
-that is not already a multiple still trains.
+degree has to divide the world size. On the stock attention path it also has to
+divide the attention head count. With `primus_ideogram4.varlen_attention`, the
+processor runs its own Ulysses exchange and zero-pads the heads to a multiple of
+the degree instead (Ideogram-4's 18 heads become 20 at degree 4 and 24 at 8).
+The packed sequence is left-padded so its length is divisible by the degree; a
+caption plus grid that is not already a multiple still trains.
+`ideogram4-pretrain-varlen-cp.yaml` is an example at 2048x2048 with var-len
+attention, compilation and degree 2.
 
 ## FLUX.3 Image Klein setup
 

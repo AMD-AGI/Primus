@@ -1,0 +1,69 @@
+# Primus experiment — Ideogram-4 pretrain at 2048x2048 with variable-length attention and
+# Ulysses context parallelism, from scratch on synthetic data.
+# =============================================================================
+# ideogram4-pretrain.yaml with the settings a long-sequence run needs:
+#   - primus_ideogram4.varlen_attention: the packed var-len processor (Primus-Turbo),
+#     which skips the padding the stock masked attention computes;
+#   - fsdp.enable_compile: the per-layer compilation the processor is designed for;
+#   - fsdp.cp_size: 2, Ulysses context parallelism inside the var-len processor. Each
+#     rank holds 1/cp_size of the sequence's activations, which is what lets longer
+#     sequences fit; it does not make a step faster per GPU.
+#
+# Setup is as in ideogram4-pretrain.yaml (prepare hook, weightless config directory).
+#
+# LAUNCH (inside the Primus container, 8 GPUs):
+#   USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 GPU_MAX_HW_QUEUES=6 \
+#   GPUS_PER_NODE=8 \
+#   bash ./runner/primus-cli direct -- train pretrain \
+#       --config examples/automodel/configs/MI355X/diffusion/ideogram4-pretrain-varlen-cp.yaml \
+#       model.pretrained_model_name_or_path=<config_dir>
+#
+# CHOOSING THE DEGREE. cp_size must divide the world size. Ulysses splits the attention
+# heads, and Ideogram-4 has 18, so the processor zero-pads them to a multiple of the
+# degree: none at 2, 20 heads at 4 and 24 at 8 (11% and 33% more attention work). Keep
+# cp_size at 1 for sequences that fit without it; the global batch follows the
+# data-parallel ranks (world size / cp_size).
+#
+# MULTIPLE NODES. Add NNODES, NODE_RANK and MASTER_ADDR to the launch. The Ulysses
+# exchange is fastest inside a node, so keep cp_size at or below the GPUs per node; the
+# data-parallel ranks then span the nodes. Plain FSDP2 shards over all ranks
+# (fsdp.dp_replicate_size: 1); for HSDP, set dp_replicate_size to the number of nodes.
+#
+# Check a new configuration against a cp_size: 1 run before relying on it: with the same
+# seed both start from the same weights at any world size, so their losses can be compared
+# step by step.
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:ideogram4-pretrain-varlen-cp}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+modules:
+  pre_trainer:
+    framework: automodel
+    config: ideogram4_pre_trainer.yaml
+    model: ideogram4.yaml
+
+    overrides:
+      step_scheduler:
+        max_steps: 40            # remove for a real pretrain run
+        local_batch_size: 2
+        global_batch_size: 8     # 2 x (8 ranks / cp_size 2), so no gradient accumulation
+        log_remote_every_steps: 1
+      optimizer:
+        lr: 1.0e-4
+      primus_ideogram4:
+        varlen_attention: true
+      fsdp:
+        cp_size: 2
+        activation_checkpointing: true
+        enable_compile: true
+      data:
+        dataloader:
+          num_samples: 400
+          grid_h: 128            # 2048x2048 images: 16,384 image tokens
+          grid_w: 128
+          max_text_tokens: 1024
+          min_text_tokens: 960
+          share_text_features: true
+      checkpoint:
+        enabled: false           # set true + checkpoint_dir for a real run
