@@ -9,7 +9,7 @@ native Megatron backend.
 | Model | `meta-models/Muse-Spark-Open-816B-A42B` @ `0fb02478b02565b2ce7fc57e6051c91172774ac9` (822B parameters, MoE text decoder + 50-layer vision tower; the audio tower is not built) |
 | Trained | the language model, the vision tower and its projector (`muse_spark_vision_trainable: true`) |
 | Data | `facebook/textvqa` (CC BY 4.0), parquet conversion @ `adeddaaa993f9f09c7ba460762c03628f37aa298`: 34,602 train / 5,000 validation questions |
-| Loss | cross entropy on the answer tokens and the end of the assistant turn |
+| Loss | cross entropy on the answer tokens and the end of the assistant turn, **averaged per question**: the mean over the global batch's questions of each answer's mean token loss, at any micro-batch size ([Loss](#loss)) |
 | Optimizer | AdamW (Megatron `adam`, decoupled weight decay 0.1, betas 0.9 / 0.95), cosine schedule |
 | Quality metric | TextVQA accuracy (the standard soft VQA accuracy, TextVQA's answer normalization) of greedy answers on the validation set |
 | Target | **not set yet**; the pilots so far point to about 0.87 on the whole validation set (see [Full model](#full-model-16-nodes)); `TARGET_ACCURACY` |
@@ -85,6 +85,17 @@ tokens (14-pixel patches, merged 2 x 2). 99 % of TextVQA's images are at most 1 
 1,340 tokens), but a few are up to 24 MP; `sft_image_max_tokens: 1600` caps an image's tokens (the
 processor resizes it down: 7 training and 4 validation images), so the system prompt, the image,
 the question and the answer always fit in `seq_length` 2048.
+
+<a id="loss"></a>**Loss.** Each question's answer-token cross entropy is averaged over its own tokens, and
+those means are averaged over the global batch's questions (`sft_loss_average: sample` with
+`calculate_per_token_loss: true`; docs/04-technical-guides/native-sft-lora.md, "Loss averaging").
+Every question weighs the same, as in the metric (TextVQA accuracy is a mean over questions),
+whatever its answer length (1 to about 10 tokens plus `<|eot|>`), and the objective does not change
+with the micro-batch size, the DP size or the number of micro-batches: a submission may raise
+`micro_batch_size` for throughput without changing what is trained. At micro-batch size 1 this is
+exactly what the pilots and the validation below ran (Megatron's default averaging,
+`calculate_per_token_loss: false`, at micro-batch size 1); the default averaging was not kept
+because at a larger micro-batch size it becomes a token mean inside each micro-batch.
 
 **Data order.** The training rows are read in a seeded permutation per epoch (seed: the run's
 `SEED`), in order (`dataloader_type: single`), so the global order is the same at any layout;
