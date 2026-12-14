@@ -363,7 +363,7 @@ synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base vari
 `wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain.yaml` is the same cell with the settings of the AutoModel recipe
 (`performance` policy, full AC of all blocks keeping the self-attention, fused qkv, FFN-up and fused FFN-down outputs,
 `reshard_after_forward: false`, bf16 reduce and all-gather incl. the root, `fused_qkv`, `patch_embed_linear`,
-`compile_head_tail`; opt-in keys, no other preset changes). Both presets set
+`compile_head_tail`; opt-in keys, no other preset changes). All three presets set
 `primus_diffusion_parallel.activation_checkpointing: true`. AC is expected to be needed for Wan 2.2 A14B on one 288 GB
 GPU (no run with AC off has been made); it costs some step time.
 
