@@ -66,6 +66,8 @@ def test_the_experiment_resolves_for_the_single_node_cut(monkeypatch):
     assert o["sft_image_max_tokens"] == 1600
     # the short-answer instruction: the released model otherwise answers TextVQA in sentences
     assert o["sft_image_qa_question_suffix"] == "\nAnswer the question using a single word or phrase."
+    # per-question loss mean, independent of the micro-batch size (README.md, "Loss")
+    assert o["calculate_per_token_loss"] is True and o["sft_loss_average"] == "sample"
     assert o["dataloader_type"] == "single"  # the order is the dataset's seeded permutation, any layout
     assert o["expert_model_parallel_size"] == 8 and o["tensor_model_parallel_size"] == 1
     assert o["sequence_parallel"] is False and o["train_iters"] == 100 and o["global_batch_size"] == 32

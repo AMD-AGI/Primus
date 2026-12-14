@@ -64,6 +64,10 @@ modules:
 
       # schedule: AdamW (Megatron's adam with decoupled weight decay)
       train_iters: ${PRIMUS_TRAIN_ITERS:1000}
+      # the loss: each question's mean answer-token loss, averaged over questions, the same at any
+      # micro_batch_size (README.md, "Loss"); Megatron's default averaging changes with it
+      calculate_per_token_loss: true
+      sft_loss_average: sample
       micro_batch_size: ${PRIMUS_MICRO_BATCH_SIZE:1}
       global_batch_size: ${PRIMUS_GLOBAL_BATCH_SIZE:128}
       optimizer: adam
