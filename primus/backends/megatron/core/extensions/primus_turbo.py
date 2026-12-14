@@ -2999,6 +2999,203 @@ class PrimusTurboRowParallelGroupedLinear(PrimusTurboGroupedLinear):
         return super()._sharded_state_dict_grouped(tp_axis_map, prefix, sharded_offsets, metadata)
 
 
+def _fp8_dispatch_amax(hidden_states: torch.Tensor, group) -> torch.Tensor:
+    """Abs-max of ``hidden_states`` over every rank of ``group``, as a one-element float32 tensor."""
+    lo, hi = torch.aminmax(hidden_states)
+    amax = torch.maximum(hi, lo.neg()).float().reshape(1)
+    dist.all_reduce(amax, op=dist.ReduceOp.MAX, group=group)
+    return amax
+
+
+class _FP8DeepEPDispatch(torch.autograd.Function):
+    """Tensorwise-FP8 cast of the router-ordered tokens with one EP-group scale, then DeepEP dispatch.
+
+    Forward returns the received rows as a (non-grouped) tensorwise ``QuantizedTensor`` whose
+    FP8 rows keep the K padding the grouped GEMM operands use. Backward is the BF16 combine, as
+    in Turbo's ``MoEDispatch``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states,
+        token_indices,
+        token_probs,
+        amax,
+        quantize_dtype,
+        num_experts,
+        group,
+        async_finish,
+        allocate_on_comm_stream,
+        num_worst_tokens,
+    ):
+        from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
+            moe_dispatch_impl,
+        )
+        from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
+            quantize_fp8_tensorwise_pad_impl,
+        )
+
+        hidden_size = hidden_states.shape[-1]
+        # amax_partials: the cast takes the EP-wide amax instead of measuring its own input.
+        x_fp8, scale_inv = quantize_fp8_tensorwise_pad_impl(
+            hidden_states, quantize_dtype, k_align=_TURBO_FP8_PAD_ALIGN, amax_partials=amax
+        )
+        recv_fp8, recv_indices, recv_probs, tokens_per_expert, handle = moe_dispatch_impl(
+            x_fp8,
+            group,
+            None,
+            topk_idx=token_indices,
+            token_weights=token_probs,
+            num_experts=num_experts,
+            async_finish=async_finish,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+            num_worst_tokens=num_worst_tokens,
+        )
+        ctx.group = group
+        ctx.handle = handle
+        ctx.async_finish = async_finish
+        ctx.allocate_on_comm_stream = allocate_on_comm_stream
+        recv = PrimusTurboQuantizedTensor(
+            recv_fp8,
+            scale_inv,
+            shape=torch.Size((recv_fp8.shape[0], hidden_size)),
+            orig_dtype=hidden_states.dtype,
+            dest_dtype=quantize_dtype,
+            granularity=ScalingGranularity.TENSORWISE,
+            quantized_axis=-1,
+        )
+        ctx.mark_non_differentiable(recv_indices)
+        return recv, recv_indices, recv_probs, torch.tensor(tokens_per_expert), handle
+
+    @staticmethod
+    def backward(ctx, grad_recv, grad_indices, grad_probs, grad_tokens_per_expert, grad_handle):
+        from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
+            moe_combine_impl,
+        )
+
+        grad_x, grad_token_probs = moe_combine_impl(
+            grad_recv.contiguous(),
+            ctx.group,
+            ctx.handle,
+            grad_probs,
+            ctx.async_finish,
+            ctx.allocate_on_comm_stream,
+        )
+        return grad_x, None, grad_token_probs, None, None, None, None, None, None, None
+
+
+class _FP8Permute(torch.autograd.Function):
+    """TURBO permute of FP8 rows that are already quantized under one tensorwise scale.
+
+    Forward returns the permuted rows as a grouped ``QuantizedTensor`` over ``tokens_per_expert``
+    (the form Turbo's FP8 grouped GEMM / grouped MLP take for their input); the rows are copied
+    byte for byte. Backward is the BF16 unpermute, as in Turbo's ``moe_permute``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx, tokens, probs, topk_indices, num_local_experts, num_topk, pad_multiple, num_permuted_tokens
+    ):
+        from primus_turbo.pytorch.core.backend import BackendType
+        from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
+            group_offs_from_lens,
+        )
+        from primus_turbo.pytorch.kernels.moe.moe_permute_impl import (
+            moe_permute_impl,
+            moe_permute_process_impl,
+        )
+
+        tokens_fp8, scale_inv = tokens._data, tokens._scale_inv
+        num_dispatched, hidden_size = tokens.shape
+        (
+            row_id_map,
+            tokens_per_expert,
+            _,
+            num_dispatched_tokens,
+            num_permuted,
+            backend_probs,
+            backend_probs_topk_stride,
+            indices_position_map,
+        ) = moe_permute_process_impl(
+            BackendType.TURBO,
+            None,
+            topk_indices,
+            num_dispatched,
+            num_local_experts,
+            num_topk,
+            pad_multiple,
+            num_permuted_tokens,
+            probs,
+            num_topk,
+        )
+        permuted_fp8, _, permuted_probs = moe_permute_impl(
+            BackendType.TURBO,
+            tokens_fp8,
+            row_id_map,
+            num_dispatched_tokens,
+            num_permuted,
+            num_local_experts,
+            int(tokens_fp8.shape[-1]),
+            pad_multiple,
+            None,  # scaling_factor
+            backend_probs,
+            0,  # scales_per_token
+            True,  # use_fp8
+            backend_probs_topk_stride,
+        )
+        group_offs = group_offs_from_lens(tokens_per_expert)
+        permuted = PrimusTurboQuantizedTensor(
+            permuted_fp8,
+            scale_inv,
+            shape=torch.Size((num_permuted, hidden_size)),
+            orig_dtype=tokens.dtype,
+            dest_dtype=tokens._dest_dtype,
+            granularity=ScalingGranularity.TENSORWISE,
+            orig_group_lens=tokens_per_expert,
+            orig_group_offs=group_offs,
+            group_lens=tokens_per_expert,
+            group_offs=group_offs,
+            is_grouped_tensor=True,
+            quantized_axis=-1,
+        )
+        ctx.num_dispatched = num_dispatched
+        ctx.hidden_size = hidden_size
+        ctx.num_local_experts = num_local_experts
+        ctx.num_permuted = num_permuted
+        ctx.probs_topk_stride = num_topk
+        ctx.tokens_dtype = tokens.dtype
+        ctx.save_for_backward(row_id_map, num_dispatched_tokens, indices_position_map)
+        ctx.mark_non_differentiable(row_id_map, tokens_per_expert)
+        return permuted, row_id_map, tokens_per_expert, permuted_probs
+
+    @staticmethod
+    def backward(ctx, grad_permuted, grad_row_id_map, grad_tokens_per_expert, grad_permuted_probs):
+        from primus_turbo.pytorch.core.backend import BackendType
+        from primus_turbo.pytorch.kernels.moe.moe_permute_impl import moe_unpermute_impl
+
+        row_id_map, num_dispatched_tokens, indices_position_map = ctx.saved_tensors
+        if grad_permuted is None:
+            grad_permuted = torch.zeros(
+                (ctx.num_permuted, ctx.hidden_size), dtype=ctx.tokens_dtype, device=row_id_map.device
+            )
+        if grad_permuted_probs is not None:
+            grad_permuted_probs = grad_permuted_probs.contiguous()
+        grad_tokens, grad_probs = moe_unpermute_impl(
+            BackendType.TURBO,
+            grad_permuted.contiguous(),
+            row_id_map,
+            num_dispatched_tokens,
+            ctx.num_dispatched,
+            ctx.num_local_experts,
+            ctx.hidden_size,
+            grad_permuted_probs,
+            ctx.probs_topk_stride,
+            indices_position_map,
+        )
+        return grad_tokens, grad_probs, None, None, None, None, None
+
+
 class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
     """
     PrimusTurbo token dispatcher using DeepEP.
@@ -3088,6 +3285,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             args, "moe_router_force_load_balancing_type", "uniform"
         )
         self.turbo_fp8_permute = getattr(args, "turbo_fp8_permute", False)
+        self.turbo_deepep_fp8_dispatch = getattr(args, "turbo_deepep_fp8_dispatch", False)
 
     def _fp8_permute_dtypes(self):
         """(input, grad) FP8 dtypes the fused grouped MLP expects, or (None, None).
@@ -3104,6 +3302,24 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
 
         fmt = quant_config.data().format
         return _get_fp8_dtype(fmt, True), _get_fp8_dtype(fmt, False)
+
+    def _fp8_dispatch_dtype(self):
+        """FP8 dtype of the dispatched tokens under ``turbo_deepep_fp8_dispatch``, or None.
+
+        Only tensorwise current scaling: one scale for the whole expert input is what lets the
+        cast move before dispatch (the scale is shared by every rank of the EP group).
+        """
+        if (
+            not self.turbo_deepep_fp8_dispatch
+            or not PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+        ):
+            return None
+        quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
+        if not quant_config.current_scaling():
+            return None
+        from primus_turbo.pytorch.ops.utils import _get_fp8_dtype
+
+        return _get_fp8_dtype(quant_config.data().format, True)
 
     def dispatch_preprocess(
         self,
@@ -3176,8 +3392,65 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         Returns:
             A tuple of dispatched tokens and probabilities.
         """
-        dispatched_tokens, dispatched_probs = self.deepep_dispatcher._exec_dispatch(hidden_states, probs)
+        quantize_dtype = self._fp8_dispatch_dtype()
+        if quantize_dtype is None:
+            return self.deepep_dispatcher._exec_dispatch(hidden_states, probs)
+
+        dd = self.deepep_dispatcher
+        amax = _fp8_dispatch_amax(hidden_states, dd.tp_ep_group)
+        (
+            dispatched_tokens,
+            dd.dispatched_indices,
+            dispatched_probs,
+            dd.tokens_per_expert,
+            dd.handle,
+        ) = _FP8DeepEPDispatch.apply(
+            hidden_states,
+            dd.token_indices,
+            probs.float(),
+            amax,
+            quantize_dtype,
+            dd.tp_expanded_num_experts,
+            dd.tp_ep_group,
+            dd.deepep_async_finish,
+            dd.deepep_allocate_on_comm_stream,
+            dd.deepep_num_worst_tokens,
+        )
         return dispatched_tokens, dispatched_probs
+
+    def _fp8_post_dispatch(self, hidden_states, probs):
+        """Turbo's ``DeepEPTokenDispatcher._post_dispatch`` for the FP8-dispatched rows."""
+        dd = self.deepep_dispatcher
+        if dd.tokens_per_expert.numel() > 0:
+            if dd.pad_multiple > 0:
+                dd.tokens_per_expert = (
+                    (dd.tokens_per_expert + dd.pad_multiple - 1) // dd.pad_multiple
+                ) * dd.pad_multiple
+            num_permuted_tokens = int(dd.tokens_per_expert.sum().item())
+        elif dd.permute_max_token_num > 0:
+            num_permuted_tokens = dd.permute_max_token_num
+            if dd.pad_multiple > 0:
+                num_permuted_tokens += dd.num_local_experts * (dd.pad_multiple - 1)
+        else:
+            num_permuted_tokens = -1
+
+        dd.hidden_shape_before_permute = hidden_states.shape
+        permuted, dd.row_id_map, tokens_per_expert, permuted_probs = _FP8Permute.apply(
+            hidden_states,
+            probs,
+            dd.dispatched_indices,
+            dd.num_local_experts,
+            dd.router_topk,
+            dd.pad_multiple,
+            num_permuted_tokens,
+        )
+        if not dd.deepep_use_cuda_num_tokens_per_expert:
+            if dd.tokens_per_expert.numel() > 0:
+                tokens_per_expert = dd.tokens_per_expert
+            else:
+                tokens_per_expert = tokens_per_expert.cpu()
+        dd.tokens_per_expert = None
+        return permuted, tokens_per_expert, permuted_probs
 
     def dispatch_postprocess(self, hidden_states: torch.Tensor, probs: torch.Tensor):
         """Converts dispatched tokens to a per-expert format for expert processing.
@@ -3193,7 +3466,10 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             A tuple of permuted tokens, token counts per expert, and permuted probabilities.
         """
         quantize_dtype, _ = self._fp8_permute_dtypes()
-        if quantize_dtype is None:
+        if isinstance(hidden_states, PrimusTurboQuantizedTensor):
+            # FP8-dispatched rows (turbo_deepep_fp8_dispatch): permute the FP8 bytes.
+            permuted_input, tokens_per_expert, permuted_probs = self._fp8_post_dispatch(hidden_states, probs)
+        elif quantize_dtype is None:
             permuted_input, tokens_per_expert, permuted_probs = self.deepep_dispatcher._post_dispatch(
                 hidden_states, probs
             )

@@ -233,6 +233,30 @@ def validate_turbo_attention_backend(args) -> None:
             raise ValueError(f"turbo_attention_backend=xattention requires {required}=True.")
 
 
+def validate_turbo_deepep_fp8_dispatch(args) -> None:
+    """The FP8 dispatch hands the experts a grouped FP8 tensor: only Turbo's FP8 grouped GEMM
+    (unpadded) or fused grouped MLP take it, and only under one tensorwise scale."""
+    option = "turbo_deepep_fp8_dispatch"
+    if not getattr(args, option, False):
+        return
+    for required in ("enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm"):
+        if not getattr(args, required, False):
+            raise ValueError(f"{option}=True requires {required}=True.")
+    if not (
+        getattr(args, "turbo_grouped_gemm_without_padding", False)
+        or getattr(args, "turbo_fused_grouped_gemm", False)
+    ):
+        raise ValueError(
+            f"{option}=True requires turbo_grouped_gemm_without_padding=True or turbo_fused_grouped_gemm=True "
+            "(TE's Fp8Padding cannot pad FP8 rows)."
+        )
+    if getattr(args, "turbo_fp8_permute", False):
+        raise ValueError(f"{option}=True replaces turbo_fp8_permute's forward; set turbo_fp8_permute=False.")
+    recompute_modules = getattr(args, "recompute_modules", None) or []
+    if getattr(args, "recompute_granularity", None) == "selective" and "moe_act" in recompute_modules:
+        raise ValueError(f"{option}=True does not support recompute of moe_act.")
+
+
 def validate_mxfp8_on_gfx1250(args) -> None:
     """MXFP8 on gfx1250 runs through Primus-Turbo only: TransformerEngine's MXFP8 recipe does not run there, so
     Primus keeps its autocast off (``fp8_utils.get_fp8_context``). Refuses the cases that are wrong from the
@@ -422,6 +446,7 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
     validate_turbo_attention_backend(args)
+    validate_turbo_deepep_fp8_dispatch(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)

@@ -110,6 +110,13 @@ turbo_grouped_gemm_wgrad_accum_fusion: null
 # combine gradient before un-permute's backward, instead of their topk-times larger permuted
 # copies. Bit-identical. Requires turbo_fused_grouped_gemm and use_turbo_deepep.
 turbo_fp8_permute: false
+# Quantize the router-ordered tokens to FP8 (tensorwise, one amax all-reduced over the EP group)
+# before the DeepEP dispatch, dispatch and permute FP8 bytes, and hand the experts a grouped FP8
+# tensor, so the permuted-row quantize is skipped. The expert-input scale becomes the EP group's
+# instead of this rank's permuted rows'. Backward unchanged (BF16 combine and unpermute).
+# Requires use_turbo_deepep, use_turbo_grouped_gemm, fp8_recipe tensorwise and either
+# turbo_grouped_gemm_without_padding or turbo_fused_grouped_gemm.
+turbo_deepep_fp8_dispatch: false
 # let Turbo grouped GEMMs consume non-aligned expert token counts directly,
 # without TE Fp8Padding/Fp8Unpadding
 turbo_grouped_gemm_without_padding: false
