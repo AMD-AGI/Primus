@@ -1,7 +1,12 @@
 work_group: ${PRIMUS_TEAM:local}
 user_name: ${PRIMUS_USER:local}
-exp_name: ${PRIMUS_EXP_NAME:worldmirror-stage1}
+exp_name: ${PRIMUS_EXP_NAME:worldmirror-benchmark-stage1}
 workspace: ${PRIMUS_WORKSPACE:./output}
+tags: ["world_mirror"]
+
+# WorldMirror benchmark, Stage 1 (geometry). 1500 steps on 8 GPUs.
+# Score: held-out geometry score, see examples/vision/README.md ("WorldMirror benchmark").
+# Start from VGGT-1B weights renamed with examples/vision/convert_vggt_to_worldmirror.py (PRETRAINED_PATH).
 
 platform:
   config: platform_local.yaml
@@ -17,27 +22,34 @@ modules:
       stderr_sink_level: INFO
 
       training:
-        steps: ${MAX_STEPS:100000}
+        steps: ${MAX_STEPS:1500}
         gradient_accumulation_steps: 1
-        output_dir: ${OUTPUT_DIR:./output/vision-worldmirror-stage1}
-        save_steps: ${SAVE_STEPS:1000}
-        run_name: vision-worldmirror-stage1
+        output_dir: ${OUTPUT_DIR:./output/worldmirror-benchmark/stage1}
+        run_name: worldmirror-benchmark-stage1
+        logging_steps: 1              # train loss every step (mean over the 8 GPUs)
+        eval_steps: ${EVAL_STEPS:10}  # held-out loss every 10 steps
+        eval_batches: 2               # per GPU, so 16 fixed held-out batches
+        eval_at_start: true           # step-0 baseline
+        eval_seed: 1234               # the same 16 held-out batches in every run
+        save_steps: ${SAVE_STEPS:1500}  # one checkpoint, at the last step. There is no checkpoint selection.
+        save_total_limit: 1
 
+      # Dynamic sampler: 2 to 24 photos per sample, at most 24 photos per GPU per step.
+      # Training and held-out data are separate HyperSim volumes (data_prep/split.py --group-by-volume).
       data:
-        hypersim_dir: ${HYPERSIM_DIR:/shared_nfs/3dwm/hywm-3dwm-sub20/hypersim}
+        hypersim_dir: ${HYPERSIM_TRAIN_DIR:}   # required: <split>/train
+        val_hypersim_dir: ${HYPERSIM_VAL_DIR:} # required: <split>/val
         max_images_per_gpu: 24
         min_num_of_views: 2
-        num_workers: 0
+        num_workers: 4
         aspect_ratios: [0.5, 2.0]
         num_pixels_range: [100000, 250000]
-        augment: false
-        seed: 42
+        augment: true
+        seed: ${SEED:42}   # photo choice inside each clip and augmentation follow the benchmark seed
 
       parallelism:
         mode: ${PARALLELISM_MODE:ddp}
 
-      # The official WorldMirror trainer sets no gradient clipping and uses its own
-      # cosine schedule, so these match it.
       optimizer:
         max_grad_norm: 0
 
