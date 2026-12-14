@@ -371,21 +371,50 @@ def test_fresh_run_starts_a_new_metrics_log(tmp_path: Path):
     assert '"step": 99' in (tmp_path / "metrics.prev.jsonl").read_text()
 
 
-def test_eval_batches_are_cut_to_the_smallest_rank(monkeypatch):
+def test_eval_list_is_split_over_ranks_and_padded_with_weight_zero():
     pytest.importorskip("torch")
+    from primus.backends.vision.trainers.fsdp2 import VisionFSDP2Trainer
+
+    shard = VisionFSDP2Trainer._shard_eval_batches
+    assert shard(list("abcde"), 0, 2) == [(0, "a", 1.0), (2, "c", 1.0), (4, "e", 1.0)]
+    # Rank 1 runs out first and repeats a batch with weight 0, so both ranks run three forwards.
+    assert shard(list("abcde"), 1, 2) == [(1, "b", 1.0), (3, "d", 1.0), (0, "a", 0.0)]
+    for world in (1, 2, 3, 8):
+        counted = sorted(i for r in range(world) for i, _, w in shard(list("abcde"), r, world) if w)
+        assert counted == [0, 1, 2, 3, 4]
+        assert len({len(shard(list("abcde"), r, world)) for r in range(world)}) == 1
+    assert shard(None, 0, 2) == []
+
+
+def test_eval_result_does_not_depend_on_the_number_of_ranks(tmp_path: Path, monkeypatch):
+    torch = pytest.importorskip("torch")
     from primus.backends.vision.trainers import fsdp2
 
-    def gather(counts, local, other):
-        counts[:] = [local, other]
+    batches = [{} for _ in range(5)]
 
-    monkeypatch.setattr(fsdp2.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(fsdp2.dist, "get_world_size", lambda: 2)
-    monkeypatch.setattr(fsdp2.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(fsdp2.dist, "all_gather_object", lambda counts, local: gather(counts, local, 2))
-    assert fsdp2.VisionFSDP2Trainer._common_eval_batches(["a", "b", "c"]) == ["a", "b"]
-    # Another rank has no eval data, so evaluation is off everywhere.
-    monkeypatch.setattr(fsdp2.dist, "all_gather_object", lambda counts, local: gather(counts, local, 0))
-    assert fsdp2.VisionFSDP2Trainer._common_eval_batches(["a", "b", "c"]) is None
+    def run(rank, world):
+        trainer = _synthetic_trainer(tmp_path / f"{world}_{rank}", batches, eval_steps=1)
+        trainer.model = _random_loss_model()
+        trainer._metrics_path = tmp_path / f"{world}_{rank}" / "metrics.jsonl"
+        monkeypatch.setattr(fsdp2, "_rank", lambda: rank)
+        monkeypatch.setattr(fsdp2, "_world", lambda: world)
+        captured = {}
+
+        def keep_local(sums, counts):
+            captured["sums"], captured["counts"] = dict(sums), dict(counts)
+            return sums, counts
+
+        monkeypatch.setattr(fsdp2, "_sum_across_ranks", keep_local)
+        trainer._evaluate(trainer.model, torch.device("cpu"), False, 10)
+        return captured
+
+    single = run(0, 1)
+    parts = [run(r, 3) for r in range(3)]
+    merged = sum(p["sums"]["loss"] for p in parts)
+    count = sum(p["counts"]["loss"] for p in parts)
+    # Each batch is seeded from its global index, so the random loss is the same whichever rank runs it.
+    assert count == single["counts"]["loss"] == 5
+    assert merged / count == pytest.approx(single["sums"]["loss"] / 5)
 
 
 def test_eval_without_data_is_switched_off(tmp_path: Path):
@@ -395,3 +424,149 @@ def test_eval_without_data_is_switched_off(tmp_path: Path):
     assert trainer.steps == 2
     text = (tmp_path / "metrics.jsonl").read_text()
     assert '"type": "eval"' not in text
+
+
+def _records(path: Path) -> list[dict]:
+    return [json.loads(line) for line in (path / "metrics.jsonl").read_text().splitlines()]
+
+
+def test_training_stops_at_the_first_eval_that_meets_the_target(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    eval_batches = [{"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(1))}]
+    trainer = _synthetic_trainer(
+        tmp_path,
+        eval_batches,
+        eval_steps=1,
+        eval_at_start=False,
+        max_steps=4,
+        target_metric="eval_loss_all",
+        target_value=1.0e9,
+        target_mode="min",
+    )
+    trainer.train()
+    assert trainer.converged and trainer.steps == 1
+    records = _records(tmp_path)
+    assert [r["step"] for r in records if r["type"] == "eval"] == [1]
+    stop = [r for r in records if r["type"] == "run_stop"]
+    assert stop == [{"type": "run_stop", "status": "success", "step": 1, "samples": stop[0]["samples"]}]
+    assert stop[0]["samples"] > 0
+
+
+def test_a_run_that_never_meets_the_target_is_aborted(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    eval_batches = [{"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(1))}]
+    trainer = _synthetic_trainer(
+        tmp_path, eval_batches, eval_steps=2, max_steps=4, target_metric="eval_loss_all", target_value=-1.0e9
+    )
+    trainer.train()
+    assert not trainer.converged and trainer.steps == 4
+    assert [r["status"] for r in _records(tmp_path) if r["type"] == "run_stop"] == ["aborted"]
+
+
+def test_target_without_value_is_rejected():
+    with pytest.raises(ValueError, match="target_value"):
+        _build({"model": {"name": "synthetic", "config": {}}, "training": {"target_metric": "eval_loss_all"}})
+    with pytest.raises(ValueError, match="target_mode"):
+        _build(
+            {
+                "model": {"name": "synthetic", "config": {}},
+                "training": {"target_metric": "eval_loss_all", "target_value": 1.0, "target_mode": "lowest"},
+            }
+        )
+
+
+def test_schedule_length_is_separate_from_max_steps(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    trainer = _synthetic_trainer(
+        tmp_path, None, max_steps=2, lr_scheduler_type="cosine", lr_schedule_steps=100, eta_min_ratio=0.0
+    )
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.ones(1))], lr=1.0)
+    scheduler = trainer._scheduler(optimizer)
+    for _ in range(2):
+        optimizer.step()
+        scheduler.step()
+    # Two steps into a 100-step cosine, not the end of a 2-step one.
+    expected = lr_factor(2, scheduler_type="cosine", warmup_steps=0, total_steps=100, eta_min_ratio=0.0)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(expected)
+    assert optimizer.param_groups[0]["lr"] > 0.99
+
+
+def test_dynamic_sampler_draws_follow_the_seed():
+    pytest.importorskip("torch")
+    from primus.backends.vision.worldmirror.training.data.sampler.dynamic_sampler import (
+        DynamicBatchSampler,
+        DynamicDistributedSampler,
+    )
+
+    def draws(seed, epoch):
+        sampler = DynamicDistributedSampler(list(range(200)), num_replicas=1, rank=0, shuffle=True, seed=seed)
+        batches = DynamicBatchSampler(sampler, 2, 24, seed=seed, aspect_ratio_range=[0.5, 2.0])
+        batches.set_epoch(epoch)
+        return [(len(b), b[0][0], b[0][2][0]) for b in batches]
+
+    assert draws(1, 0) == draws(1, 0)
+    assert draws(1, 0) != draws(2, 0)
+    assert draws(1, 0) != draws(1, 1)
+
+
+def test_worldmirror_new_module_names_exist_in_the_model():
+    root = Path(__file__).resolve().parents[4] / "primus/backends/vision"
+    source = (root / "worldmirror/src/models/models/worldmirror.py").read_text() + (
+        root / "worldmirror/src/models/models/visual_transformer.py"
+    ).read_text()
+    wrapper = (root / "models/worldmirror.py").read_text()
+    defaults = wrapper.split('config.get("new_params")', 1)[1].split("]", 1)[0]
+    names = [part.strip().strip('"') for part in defaults.split("[", 1)[1].split(",")]
+    assert names
+    for name in names:
+        assert (
+            f"self.{name} =" in source
+        ), f"{name} is not a module of WorldMirror, so it would get the backbone rate"
+
+
+def test_worldmirror_needs_an_explicit_starting_checkpoint():
+    pytest.importorskip("torch")
+    pytest.importorskip("lightning_utilities")
+    from primus.backends.vision.models.worldmirror import WorldMirrorForTraining
+
+    with pytest.raises(ValueError, match="pretrained"):
+        WorldMirrorForTraining({"enable_gs": False})
+
+
+def test_mlperf_log_records_the_run(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("mlperf_logging")
+    from primus.backends.vision.trainers import mlperf_log
+
+    log_file = tmp_path / "mlperf_result.log"
+    eval_batches = [{"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(1))}]
+    overrides = dict(
+        eval_steps=1,
+        eval_at_start=False,
+        max_steps=3,
+        target_metric="eval_loss_all",
+        target_value=1.0e9,
+        mlperf_logging=True,
+        mlperf_log_file=str(log_file),
+    )
+    trainer = _synthetic_trainer(tmp_path, eval_batches, **overrides)
+    mlperf_log.configure(trainer.args)
+    try:
+        trainer.train()
+    finally:
+        mlperf_log.configure({})
+    events = [json.loads(line.split(":::MLLOG ", 1)[1]) for line in log_file.read_text().splitlines()]
+    keys = [event["key"] for event in events]
+    for key in (
+        "run_start",
+        "block_start",
+        "block_stop",
+        "eval_start",
+        "eval_accuracy",
+        "eval_stop",
+        "run_stop",
+    ):
+        assert key in keys
+    assert keys.index("run_start") < keys.index("eval_accuracy") < keys.index("run_stop")
+    stop = next(event for event in events if event["key"] == "run_stop")
+    assert stop["metadata"]["status"] == "success"

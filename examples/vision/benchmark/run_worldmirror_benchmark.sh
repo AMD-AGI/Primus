@@ -8,7 +8,6 @@
 # One WorldMirror benchmark run: one seed, both stages, then the score. Run it from the Primus root inside the
 # Primus container, on one node with 8 GPUs.
 #
-#   SEED=1 \
 #   HYPERSIM_TRAIN_DIR=/data/hypersim_split/train \
 #   HYPERSIM_VAL_DIR=/data/hypersim_split/val \
 #   PRETRAINED_PATH=/data/vggt_as_worldmirror.safetensors \
@@ -24,16 +23,24 @@
 # Kept in $OUT: stage1/metrics.jsonl, stage2/metrics.jsonl, logs/, score.json. A failed run, or a run whose
 # scoring fails, keeps all its files.
 #
+# SEED: unset (the default) draws a random seed for the run and logs it, as MLPerf requires. Set it only to
+# repeat a run.
+# STAGE1_TARGET / STAGE2_TARGET: quality targets for eval_geometry_score (lower is better) and eval_nvs_psnr
+# (higher is better). With a target, a stage stops at the first eval that meets it (MAX steps become a cap) and
+# logs run_stop success; without one it runs its full step count. MLPERF_LOGGING=1 writes
+# <stage>/mlperf_result.log (needs the mlperf-logging package).
 # Other settings: MASTER_PORT (29531 for Stage 1, +1 for Stage 2), ATTENTION_BACKEND, VISION_BUILD_GSPLAT=1 on the
 # first run so the install hook builds gsplat for Stage 2.
 
 set -uo pipefail
 
-SEED=${SEED:?set SEED}
+SEED=${SEED:-$(python3 -c 'import secrets; print(secrets.randbelow(2**31 - 1))')}
 HYPERSIM_TRAIN_DIR=${HYPERSIM_TRAIN_DIR:?set HYPERSIM_TRAIN_DIR (the train half of the volume split)}
 HYPERSIM_VAL_DIR=${HYPERSIM_VAL_DIR:?set HYPERSIM_VAL_DIR (the held-out half of the volume split)}
 PRETRAINED_PATH=${PRETRAINED_PATH:?set PRETRAINED_PATH (VGGT-1B renamed by convert_vggt_to_worldmirror.py)}
 OUT=${OUT:-./output/worldmirror-benchmark/seed${SEED}}
+STAGE1_TARGET=${STAGE1_TARGET:-}
+STAGE2_TARGET=${STAGE2_TARGET:-}
 STAGE1_STEPS=${STAGE1_STEPS:-1500}
 STAGE2_STEPS=${STAGE2_STEPS:-400}
 EVAL_STEPS=${EVAL_STEPS:-10}
@@ -48,12 +55,13 @@ LOGS=$OUT/logs
 mkdir -p "$LOGS"
 say() { echo "[$(date +%F_%T)] $*" | tee -a "$LOGS/phase.log"; }
 
-# run_stage <1|2> <steps> <port> <pretrained key> <pretrained file>
+# run_stage <1|2> <steps> <port> <pretrained key> <pretrained file> <target metric> <target value>
 run_stage() {
-    local stage=$1 steps=$2 port=$3 key=$4 file=$5
+    local stage=$1 steps=$2 port=$3 key=$4 file=$5 metric=$6 target=$7
     mkdir -p "$OUT/stage$stage"
-    say "stage$stage start: seed=$SEED steps=$steps eval_steps=$EVAL_STEPS $key=$file"
-    env MASTER_PORT="$port" MAX_STEPS="$steps" SAVE_STEPS="$steps" "$key=$file" \
+    say "stage$stage start: seed=$SEED steps=$steps eval_steps=$EVAL_STEPS $key=$file target=${target:-none}"
+    env MASTER_PORT="$port" MAX_STEPS="$steps" SAVE_STEPS="$steps" LR_SCHEDULE_STEPS="$steps" "$key=$file" \
+        TARGET_METRIC="${target:+$metric}" TARGET_VALUE="$target" \
         OUTPUT_DIR="$OUT/stage$stage" PRIMUS_WORKSPACE="$OUT/ws$stage" \
         ./primus-cli direct -- train posttrain --config "$CONFIG_DIR/worldmirror-stage$stage-posttrain.yaml" \
         >"$LOGS/stage$stage.log" 2>&1
@@ -69,14 +77,14 @@ delete_checkpoints() { # delete_checkpoints <dir>: only the known checkpoint fil
 
 say "bench start: seed=$SEED stage1=$STAGE1_STEPS stage2=$STAGE2_STEPS host=$(hostname)"
 
-run_stage 1 "$STAGE1_STEPS" "$BASE_PORT" PRETRAINED_PATH "$PRETRAINED_PATH" || exit 1
+run_stage 1 "$STAGE1_STEPS" "$BASE_PORT" PRETRAINED_PATH "$PRETRAINED_PATH" eval_geometry_score "$STAGE1_TARGET" || exit 1
 STAGE1_WEIGHTS=$OUT/stage1/model.safetensors
 [ -s "$STAGE1_WEIGHTS" ] || {
     say "no Stage 1 weights at $STAGE1_WEIGHTS"
     exit 1
 }
 
-run_stage 2 "$STAGE2_STEPS" "$((BASE_PORT + 1))" PRETRAINED_CKPT "$STAGE1_WEIGHTS" || exit 1
+run_stage 2 "$STAGE2_STEPS" "$((BASE_PORT + 1))" PRETRAINED_CKPT "$STAGE1_WEIGHTS" eval_nvs_psnr "$STAGE2_TARGET" || exit 1
 
 say "done."
 if python3 examples/vision/benchmark/score_worldmirror.py "$OUT" --seed "$SEED" \

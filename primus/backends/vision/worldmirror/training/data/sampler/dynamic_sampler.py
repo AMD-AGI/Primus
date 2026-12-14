@@ -89,6 +89,7 @@ class DynamicBatchSampler(Sampler):
             allview_p: Probability of using all views as source views (no novel views).
         """
         self.sampler = sampler
+        self.seed = int(seed)
         self.min_view_size = min_view_size
         self.max_view_size = max_view_size
         self.rng = np.random.default_rng(seed=seed)
@@ -115,7 +116,7 @@ class DynamicBatchSampler(Sampler):
         self.allview_p = allview_p
 
         # Set the epoch for the sampler
-        self.set_epoch(epoch + seed)
+        self.set_epoch(epoch)
 
     def _sample_source_view_idxs(self, _view_idxs):
         """
@@ -163,7 +164,8 @@ class DynamicBatchSampler(Sampler):
     def set_epoch(self, epoch):
         self.sampler.set_epoch(epoch)
         self.epoch = epoch
-        self.rng = np.random.default_rng(seed=epoch + 777)
+        # Every rank draws the same view count and shape per step, and the draws follow the run seed.
+        self.rng = np.random.default_rng(seed=(self.seed, epoch))
 
     def __iter__(self):
         """

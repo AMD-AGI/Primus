@@ -25,19 +25,27 @@ bash examples/vision/benchmark/prepare_hypersim.sh
 python3 examples/vision/convert_vggt_to_worldmirror.py \
   /path/to/VGGT-1B/model.safetensors /data/vggt_as_worldmirror.safetensors
 
-# 3. One seed, both stages, then the score. Writes $OUT/score.json.
-SEED=1 \
+# 3. One run (random seed), both stages, then the score. Writes $OUT/score.json.
 HYPERSIM_TRAIN_DIR=/data/hypersim_sub20/split/train \
 HYPERSIM_VAL_DIR=/data/hypersim_sub20/split/val \
 PRETRAINED_PATH=/data/vggt_as_worldmirror.safetensors \
-OUT=./output/worldmirror-benchmark/seed1 \
+OUT=./output/worldmirror-benchmark/run1 \
 VISION_BUILD_GSPLAT=1 \
 bash examples/vision/benchmark/run_worldmirror_benchmark.sh
 ```
 
-Change `SEED` for each run. The seed sets the choice of photos inside each training clip, the augmentation and the
-random start of the new modules. It does not change the held-out batches. `STAGE1_STEPS`, `STAGE2_STEPS` and
-`EVAL_STEPS` change the schedule, and so the scores. The defaults in this file are 1500, 400 and 10.
+Each run draws a random seed and logs it (`phase.log`, and `seed` in the MLPerf log); set `SEED` only to repeat a run.
+The seed sets the training data order, the view counts and shapes the dynamic sampler draws, the choice of photos
+inside each training clip, the augmentation and the random start of the new modules. It does not change the held-out
+batches. `STAGE1_STEPS`, `STAGE2_STEPS` and `EVAL_STEPS` change the schedule, and so the scores. The defaults in this
+file are 1500, 400 and 10.
+
+**Quality targets and MLPerf logging.** `STAGE1_TARGET` (a geometry score, lower is better) and `STAGE2_TARGET` (a PSNR
+in dB, higher is better) make a stage stop at the first evaluation that meets its target; the step count becomes a cap
+and the learning-rate schedule keeps its full length. The stage writes a `run_stop` row (`success` or `aborted`) to its
+`metrics.jsonl`. `MLPERF_LOGGING=1` also writes `<stage>/mlperf_result.log` in the MLPerf Training mllog format
+(`init_start` .. `run_stop`, `eval_accuracy` with `samples_count`), which needs the `mlperf-logging` package. No target
+value is decided yet (section 7).
 
 The run script keeps `stage1/metrics.jsonl`, `stage2/metrics.jsonl`, `logs/` and `score.json`. Once `score.json` is
 written it deletes every checkpoint and exported weight; if scoring fails they are kept. Set `KEEP_CHECKPOINTS=1` to
@@ -143,10 +151,14 @@ Both stages use the same sampler and the same data settings.
   1e-4 for the backbone and 2e-4 for new modules, with a cosine decay to 0.1x and no warmup. No gradient clipping.
   bf16 autocast, DDP on 8 GPUs.
 
-**Held-out evaluation** runs every 10 steps with no gradients, on **16 fixed batches** (2 per GPU, evaluation seed
-1234) of the held-out volumes. The held-out loader has its own seed (`data.val_seed`, default 1234), so the batches
-are the same at every evaluation and in every run whatever the training seed, and scores compare fairly across steps
-and seeds. The training loss is logged at every step.
+**Held-out evaluation** runs every 10 steps with no gradients, on **one fixed list of 16 batches**
+(`training.eval_total_batches`) of the held-out volumes. Every GPU builds the same list with the held-out loader's own
+seed (`data.val_seed`, default 1234), runs batches `rank, rank + world, ...` of it, and the metrics are summed over all
+GPUs and divided by 16. Each batch is seeded from its position in the list (`eval_seed + index`), so the random
+condition flags of a batch are the same whichever GPU runs it; `training.eval_condition_flags` can fix them instead.
+The score is therefore the same on 1, 8 or 64 GPUs, at every evaluation and in every run whatever the training seed.
+Evaluation batches whose loss is not finite are counted (`eval_nonfinite_batches`) and an evaluation with any of them
+cannot meet the quality target. The training loss is logged at every step.
 
 ## 3. The two stages
 
@@ -234,7 +246,8 @@ Each run writes every train step and every held-out evaluation to `stage1/metric
 `score_worldmirror.py` also reports a plateau check: the mean of the last 20% of evaluations against the mean of the
 preceding 20%. "Flat" means within 5%. It also reports the mean train loss over the last 200 steps, the number of
 logged steps and evaluations, skipped steps, whether every logged value is finite, and `complete` (the log reaches
-the expected step count). A fresh run in a used output directory moves the old log to `metrics.prev.jsonl`. A
+the expected step count, or the stage stopped at its quality target; `converged_step` and `converged_samples` say
+when). A fresh run in a used output directory moves the old log to `metrics.prev.jsonl`. A
 resumed run appends, and the scorer keeps the last row of any step logged twice.
 
 ## 6. Results
@@ -249,8 +262,10 @@ finite values, `complete`, and the plateau check) say whether the run is usable.
   need more reference runs first, and those runs must be made with `run_worldmirror_benchmark.sh` as shipped. The
   earlier reference runs (next item) used a helper that is not in this repo, so they cannot be reproduced from it
   and must not be used to set a pass line.
+- **Quality target values.** The trainer can stop at a target (`STAGE1_TARGET`, `STAGE2_TARGET`), but the values are
+  not chosen. They should come from reference runs at several batch sizes, as MLPerf reference convergence points.
 - **Schedule length.** The scores depend on the schedule. A different `STAGE1_STEPS` gives a different geometry score,
-  so compare runs only with the same steps and `EVAL_STEPS`.
+  so compare runs only with the same steps and `EVAL_STEPS`. The run script sets `LR_SCHEDULE_STEPS` to the step count.
 - **How the reference runs were launched.** Those runs used seed-specific starting weights built with a helper
   outside this repo (the VGGT tensors fixed, the new modules and the Gaussian head drawn from the seed). The run
   script uses the documented loading path instead (`PRETRAINED_PATH` for Stage 1, `PRETRAINED_CKPT` for Stage 2),

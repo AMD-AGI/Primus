@@ -14,10 +14,12 @@ Scores (each is the mean of the last W held-out evals; W=10, i.e. the last 100 s
 Convergence evidence:
   plateau   mean of the last 20% of held-out evals vs the mean of the preceding 20% (relative change, percent)
   train     mean train loss over the last 200 steps (stage 2: loss_all; stage 1: conf-free geometry loss)
-A stage is complete when its log reaches the expected step count (--stage1-steps, --stage2-steps).
+A stage is complete when its log reaches the expected step count (--stage1-steps, --stage2-steps), or when it
+stopped early at its quality target (a run_stop row with status success; converged_step/converged_samples say when).
 A score whose metric is missing from the log is null. If a step was logged twice (a resumed run), the last row counts.
 usage: score_worldmirror.py <run_dir> [--seed N] [--window 10] [--stage1-steps 1500] [--stage2-steps 400]
 """
+
 import argparse
 import json
 import math
@@ -36,7 +38,12 @@ def load(path):
                     row = json.loads(line)
                     rows[(row.get("type"), row.get("step"))] = row
     ordered = sorted(rows.values(), key=lambda r: r.get("step", 0))
-    return [r for r in ordered if r.get("type") == "train"], [r for r in ordered if r.get("type") == "eval"]
+    stops = [r for r in ordered if r.get("type") == "run_stop"]
+    return (
+        [r for r in ordered if r.get("type") == "train"],
+        [r for r in ordered if r.get("type") == "eval"],
+        stops[-1] if stops else None,
+    )
 
 
 def values(rows, f):
@@ -81,10 +88,14 @@ def geometry(r, p=""):
     return r[p + "loss_all"] - r[p + "loss_conf_depth"] - r[p + "loss_conf_point"]
 
 
-def stage_checks(train, ev, steps_expected):
+def stage_checks(train, ev, steps_expected, run_stop=None):
     finite = all(math.isfinite(v) for r in train + ev for v in r.values() if isinstance(v, (int, float)))
     last_step = max([r["step"] for r in train + ev], default=None)
+    converged = bool(run_stop and run_stop.get("status") == "success")
     return {
+        "run_stop_status": run_stop.get("status") if run_stop else None,
+        "converged_step": run_stop.get("step") if converged else None,
+        "converged_samples": run_stop.get("samples") if converged else None,
         "train_steps_logged": len(train),
         "last_train_step": train[-1]["step"] if train else None,
         "last_eval_step": ev[-1]["step"] if ev else None,
@@ -92,7 +103,7 @@ def stage_checks(train, ev, steps_expected):
         "steps_expected": steps_expected,
         "skipped_steps": max((r.get("skipped", 0) for r in train), default=0),
         "all_values_finite": finite,
-        "complete": last_step is not None and last_step >= steps_expected,
+        "complete": converged or (last_step is not None and last_step >= steps_expected),
     }
 
 
@@ -136,8 +147,8 @@ def main():
     parser.add_argument("--stage2-steps", type=positive_int, default=400)
     args = parser.parse_args()
     run, W = args.run, args.window
-    t1, e1 = load(f"{run}/stage1/metrics.jsonl")
-    t2, e2 = load(f"{run}/stage2/metrics.jsonl")
+    t1, e1, stop1 = load(f"{run}/stage1/metrics.jsonl")
+    t2, e2, stop2 = load(f"{run}/stage2/metrics.jsonl")
     if not (t1 or e1) or not (t2 or e2):
         parser.error(f"{run}: stage1/metrics.jsonl and stage2/metrics.jsonl must both have rows")
     comp = lambda r: {  # noqa: E731
@@ -157,7 +168,7 @@ def main():
             "train_geometry_loss_last200": tail_mean(t1, geometry, 200),
             "plateau": plateau(e1, lambda r: geometry(r, "eval_")),
             "steps": args.stage1_steps,
-            "checks": stage_checks(t1, e1, args.stage1_steps),
+            "checks": stage_checks(t1, e1, args.stage1_steps, stop1),
         },
         "stage2": {
             "nvs_psnr": tail_mean(e2, lambda r: r["eval_nvs_psnr"], W),
@@ -168,7 +179,7 @@ def main():
             "plateau_psnr": plateau(e2, lambda r: r["eval_nvs_psnr"]),
             "plateau_heldout_total_loss": plateau(e2, lambda r: r["eval_loss_all"]),
             "steps": args.stage2_steps,
-            "checks": stage_checks(t2, e2, args.stage2_steps),
+            "checks": stage_checks(t2, e2, args.stage2_steps, stop2),
         },
         "timing": {
             "stage1_step_time_sum_min": round(sum(values(t1, lambda r: r["step_time_s"])) / 60, 2),
