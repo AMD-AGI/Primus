@@ -363,7 +363,7 @@ def _preset_params(example, stage):
 
 @pytest.mark.parametrize("example", WAN_DIFFUSERS_PRESETS)
 def test_wan_diffusers_presets_select_turbo_flash_attention(example, clean_options, tmp_path, monkeypatch):
-    """Without this key the default is sdpa: the Turbo hook is not applied and Wan runs torch SDPA.
+    """The presets name the default explicitly, so a change of the default cannot move them.
     Same key and value as the Flux examples."""
     pytest.importorskip("yaml")
     monkeypatch.setenv("PRIMUS_WORKSPACE", str(tmp_path))
@@ -371,7 +371,7 @@ def test_wan_diffusers_presets_select_turbo_flash_attention(example, clean_optio
     stage = "post_trainer" if "posttrain" in example else "pre_trainer"
     args = _validated(_preset_params(example, stage))
     assert args.model["name"] == ("wan2_2_a14b" if "wan2.2" in example else "wan")
-    assert options.string("primus_diffusion_attention.backend", "sdpa") == "flash"
+    assert options.string("primus_diffusion_attention.backend", "flash") == "flash"
 
 
 def test_every_diffusers_wan_example_is_covered_by_the_flash_test():

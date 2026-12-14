@@ -21,8 +21,10 @@ model runs on ``sdpa`` and on Turbo without edits. With ``fp8``, a call whose ke
 the bf16 Turbo kernel instead (the FP8 kernel cannot take it); under Ulysses context parallelism the length that
 counts is the gathered one (the local length times the Ulysses degree).
 
-Options (``primus_diffusion_attention``): ``backend`` (``sdpa`` | ``flash`` | ``fp8``, default ``sdpa``),
-``deterministic`` (default false).
+Options (``primus_diffusion_attention``): ``backend`` (``sdpa`` | ``flash`` | ``fp8``, default ``flash``),
+``deterministic`` (default false). ``sdpa`` leaves the hook off and runs plain torch SDPA. With the default (key not
+set) a missing or unusable Primus-Turbo (no import, no GPU) falls back to SDPA with a warning; an explicit ``flash`` /
+``fp8`` raises instead.
 
 Which backend runs is answered in one place. :func:`configured_backend` is the choice the options make (the hook's own
 decision) and :func:`installed_backend` is what the hook installed once it has run; setup code that needs to know
@@ -44,8 +46,9 @@ logger = logging.getLogger(__name__)
 options.declare("primus_diffusion_attention", "backend", "deterministic")
 
 BACKENDS = ("sdpa", "flash", "fp8")
-#: The backend when ``primus_diffusion_attention.backend`` is not set.
-DEFAULT_BACKEND = "sdpa"
+#: The backend when ``primus_diffusion_attention.backend`` is not set. Torch SDPA's backward runs AOTriton kernels,
+#: much slower than the aiter backward behind Turbo flash on Wan 2.1 14B self-attention.
+DEFAULT_BACKEND = "flash"
 _BACKEND_KEY = "primus_diffusion_attention.backend"
 #: Build-hook order: attention runs first (see ``ExtensionPoints.build_model``).
 ATTENTION_HOOK_ORDER = 100
