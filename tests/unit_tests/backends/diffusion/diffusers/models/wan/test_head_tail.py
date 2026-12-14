@@ -81,6 +81,18 @@ def test_patchify_linear_equals_conv3d_fp32(patch):
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("patch", [(1, 2, 2), (2, 2, 2), (2, 3, 3)])
+def test_patchify_linear_drops_the_remainder_like_conv3d(patch):
+    """F / H / W that are not a multiple of the patch size: Conv3d drops the remainder, the linear must too."""
+    torch.manual_seed(0)
+    conv = nn.Conv3d(4, 8, kernel_size=patch, stride=patch)
+    x = torch.randn(2, 4, 5, 9, 11)
+    ref = conv(x).flatten(2).transpose(1, 2)
+    out = head_tail.patchify_linear(conv, x)
+    assert out.shape == ref.shape
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+
+
 def test_patchify_linear_equals_conv3d_bf16_to_rounding():
     torch.manual_seed(0)
     conv = nn.Conv3d(4, 8, kernel_size=(1, 2, 2), stride=(1, 2, 2)).bfloat16()
@@ -167,13 +179,42 @@ def test_compiled_tail_with_inductor_equals_eager(fresh_options, linear):
 
 
 def test_output_with_the_image_context_path_equals_stock(fresh_options):
-    """encoder_hidden_states_image is None for T2V; the copy keeps the concat for I2V models."""
-    model = installed(True, False)
+    """encoder_hidden_states_image is None for T2V; the copy keeps the concat for I2V models (run it with an image)."""
+    setup_keys(True, False)
+    model = head_tail.install(wan(image_dim=16, added_kv_proj_dim=32))
     ref = copy.deepcopy(model)
     del ref.forward
     kw = inputs(batch=1)
+    kw["encoder_hidden_states_image"] = torch.randn(1, 5, 16, generator=torch.Generator().manual_seed(2))
     with torch.no_grad():
         torch.testing.assert_close(model(**kw)[0], stock(ref, **kw), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("linear,compile_", combos())
+def test_gradient_checkpointing_branch_equals_stock(fresh_options, linear, compile_):
+    model = installed(linear, compile_)
+    model.enable_gradient_checkpointing()
+    model.train()
+    assert model.gradient_checkpointing
+    ref = copy.deepcopy(model)
+    del ref.forward
+    out = model(**inputs())[0]
+    out.square().mean().backward()
+    stock(ref, **inputs()).square().mean().backward()
+    for (name, p), (_, q) in zip(model.named_parameters(), ref.named_parameters()):
+        assert p.grad is not None, name
+        torch.testing.assert_close(p.grad, q.grad, atol=2e-5, rtol=1e-4, msg=name)
+
+
+def test_forward_with_odd_latent_size_equals_stock(fresh_options):
+    model = installed(True, False)
+    ref = copy.deepcopy(model)
+    del ref.forward
+    kw = inputs(height=9, width=11)
+    with torch.no_grad():
+        got, want = model(**kw)[0], stock(ref, **kw)
+    assert got.shape == want.shape
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
 
 
 def test_return_dict_matches(fresh_options):
@@ -286,6 +327,53 @@ def test_refuses_context_tensor_and_pipeline_parallelism(fresh_options):
         head_tail.check_run({"sp_size": 2})
     setup_keys(False, False)
     head_tail.check_run({"sp_size": 2, "tp_size": 2})  # off: not this feature's business
+
+
+def test_refuses_lora(fresh_options):
+    options.load({WAN: {"patch_embed_linear": True}, "primus_diffusion_lora": {"rank": 4}})
+    with pytest.raises(ValueError, match="LoRA"):
+        head_tail.check_run({"sp_size": 1})
+    with pytest.raises(ValueError, match="LoRA"):
+        head_tail.HeadTailBuildHook().apply(wan(), None)
+    setup_keys(True, False)  # rank unset: fine
+    head_tail.check_run({"sp_size": 1})
+    from types import SimpleNamespace
+
+    with pytest.raises(
+        ValueError, match="LoRA"
+    ):  # the engine's rank (not the option) is refused by the hook too
+        head_tail.HeadTailBuildHook().apply(wan(), SimpleNamespace(lora=SimpleNamespace(rank=4)))
+
+
+@pytest.mark.parametrize("sharding", ["ddp", "zero1"])
+def test_refuses_compile_head_tail_under_replicated_sharding(fresh_options, sharding):
+    options.load({WAN: {"compile_head_tail": True}})
+    with pytest.raises(ValueError, match="not validated with compile"):
+        head_tail.check_sharding(sharding, 8)
+    head_tail.check_sharding(sharding, 1)  # a single process has no DDP wrapper
+    head_tail.check_sharding("zero3", 8)
+    head_tail.check_sharding("zero2", 8)
+    options.load({WAN: {"patch_embed_linear": True}})
+    head_tail.check_sharding(sharding, 8)  # the linear alone has no compile
+
+
+def test_the_trainer_refuses_compile_head_tail_under_ddp(fresh_options):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    options.load({WAN: {"compile_head_tail": True}, "primus_diffusion_parallel": {"sharding": "ddp"}})
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    trainer.module_world_size = 8
+    args = type("A", (), {"sections": {"parallelism": {}}})()
+    with pytest.raises(ValueError, match="not validated with compile"):
+        trainer._validate_sharding(args)
+
+
+def test_compile_head_tail_warns_once_about_the_shared_recompile_budget(fresh_options, caplog, monkeypatch):
+    monkeypatch.setattr(head_tail, "_warned", False)
+    with caplog.at_level(logging.WARNING):
+        installed(False, True)
+        installed(False, True, seed=1)
+    assert sum("recompile budget" in r.getMessage() for r in caplog.records) == 1
 
 
 def test_refuses_the_hook_under_a_cp_mesh(fresh_options, monkeypatch):
