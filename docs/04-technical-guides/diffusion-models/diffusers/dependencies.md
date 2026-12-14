@@ -55,9 +55,9 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
 
 ## Other requirements
 
-* **Primus-Turbo**: needed for `primus_diffusion_attention.backend: flash` (the Flux and Wan 2.1 presets set it) and for
-  the FP8 / MX linears. Setup fails, with a message, when it is requested and does not import; there is no silent fallback
-  to SDPA. It is imported by two modules, `quantization/turbo.py` and `attention/diffusers_backend.py`; `distributed/selective_ac.py` refers to a Turbo op by name only. Kernels live in Primus-Turbo, never in Primus.
+* **Primus-Turbo**: needed for `primus_diffusion_attention.backend: flash` (the default; the Flux and Wan 2.1 presets also
+  set it) and for the FP8 / MX linears. Setup fails, with a message, when `flash` / `fp8` is set explicitly and does not
+  import (or finds no GPU); with the key unset it logs a warning and runs torch SDPA. It is imported by two modules, `quantization/turbo.py` and `attention/diffusers_backend.py`; `distributed/selective_ac.py` refers to a Turbo op by name only. Kernels live in Primus-Turbo, never in Primus.
 * **GPU**: the recipes target MI355X (gfx950); the CI GPU runner is gfx942. The CPU unit suite needs no GPU.
 * **No environment variables** configure the backend: options come from the YAML sections.
 
