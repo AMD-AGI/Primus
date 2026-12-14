@@ -348,6 +348,7 @@ WAN_DIFFUSERS_PRESETS = [
     "wan2.1_t2v_14b_diffusers-synthetic-37440tok-pretrain.yaml",
     "wan2.2_t2v_a14b_diffusers-pretrain.yaml",
     "wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml",
+    "wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain.yaml",
 ]
 
 
