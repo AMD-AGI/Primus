@@ -9,10 +9,10 @@ FlyDSL kernels and RMSNorm on Primus-Turbo. The config is
 the current container.
 
 The default image is `amdprimus/amdprimus:tas-20261109` (see the DeepSeek-V3 example's README). Its
-Primus-Turbo has the gfx1250 FlyDSL attention for head dim 128 (Primus-Turbo PR #574). With the backend left
-at `flydsl`, the launcher stops before training when the Primus-Turbo it would use lacks those kernels; an
-older image then needs a newer Primus-Turbo checkout, passed as `TURBO_DIR` (see Another Primus-Turbo
-checkout below).
+Primus-Turbo has the gfx1250 FlyDSL attention for head dim 128 (AMD-AGI/Primus-Turbo#574, on `main` since
+#580). With the backend left at `flydsl`, the launcher stops before training when the Primus-Turbo it would
+use lacks those kernels; an older image then needs a newer Primus-Turbo checkout, passed as `TURBO_DIR` (see
+Another Primus-Turbo checkout below).
 
 ## Run
 
@@ -27,16 +27,19 @@ GPUS_PER_NODE=1 bash examples/megatron/models/llama3.1-8b/run_llama3.1_8b_mi455x
 PRIMUS_LAUNCHER=direct bash examples/megatron/models/llama3.1-8b/run_llama3.1_8b_mi455x.sh
 ```
 
-**Another Primus-Turbo checkout.** Build it in place for the image once (gfx1250 only, OpenMPI off the
-paths so rocSHMEM is not linked), then pass it as `TURBO_DIR`; the launcher puts it first on `PYTHONPATH`
-(inside a container, mount the checkout too):
+**Another Primus-Turbo checkout.** Build it in place once, in the image the run uses (gfx1250 only, OpenMPI
+off the paths so rocSHMEM is not linked), then pass it as `TURBO_DIR`; the launcher puts it first on
+`PYTHONPATH` (inside a container, mount the checkout too). With the default image:
 
 ```bash
+git clone https://github.com/AMD-AGI/Primus-Turbo.git /path/to/Primus-Turbo
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v /path/to/Primus-Turbo:/path/to/Primus-Turbo \
     -w /path/to/Primus-Turbo amdprimus/amdprimus:tas-20261109 bash -c \
     'PATH=$(tr : "\n" <<< "$PATH" | grep -v openmpi | paste -sd:) GPU_ARCHS=gfx1250 python3 setup.py build_ext --inplace'
 TURBO_DIR=/path/to/Primus-Turbo bash examples/megatron/models/llama3.1-8b/run_llama3.1_8b_mi455x.sh
 ```
+
+With another image, name it in the `docker run` line and pass it to the launcher as `DOCKER_IMAGE`.
 
 **Settings** are environment variables:
 
@@ -91,9 +94,9 @@ What each step of the default configuration gains, at MBS 4 (one micro-batch of 
 iteration). ms/iter is Primus's average over iterations 3–10, the mean of 2 runs (baseline: 3 runs of an
 earlier set), and the speedup is against the baseline. Peak memory is the largest `hip mem usage` in the
 log, which Primus prints for the last rank in GiB (labelled GB) as the device's total minus free memory. The
-tables were measured with an earlier image, `amdprimus/amdprimus:tas-20261019`, and the Primus-Turbo of
-PR #574 through `TURBO_DIR`, started from the host; the result of the default image is under Default image
-below. Each row adds one step:
+tables were measured with an earlier image, `amdprimus/amdprimus:tas-20261019`, and a Primus-Turbo checkout
+with AMD-AGI/Primus-Turbo#574 through `TURBO_DIR`, started from the host; the result of the default image
+is under Default image below. Each row adds one step:
 
 - Baseline: Primus-Turbo's Triton attention (`PRIMUS_TURBO_ATTN_BACKEND=triton`), hipBLASLt's own GEMM
   kernels (`HIPBLASLT_TUNING_OVERRIDE_FILE=`).
@@ -117,7 +120,8 @@ below. Each row adds one step:
 | + hipBLASLt tuning (default) | 1023 | 1.90x | 32,000 | 1649 | 276.03 GiB | 8.9698–8.9745 |
 
 **Default image.** The launcher's defaults with the default image and its Primus-Turbo (no `TURBO_DIR`),
-inside a container (`PRIMUS_LAUNCHER=direct`), on another MI455X node than the tables above:
+inside a container (`PRIMUS_LAUNCHER=direct`), on another MI455X node than the tables above, one run at a
+time:
 
 | GPUs | ms/iter | Tokens/s/GPU | TFLOP/s/GPU | Peak memory/GPU | lm loss at iteration 10 |
 | --- | --- | --- | --- | --- | --- |

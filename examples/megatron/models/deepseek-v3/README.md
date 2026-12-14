@@ -11,8 +11,11 @@ the current container.
 The default image, `amdprimus/amdprimus:tas-20261109`
 (`sha256:5e287acb708c936ae3a29771c92ceeb2f17c03d686e9a6cb254a0d974a5346cb`), has ROCm 10.2.0a20261011,
 PyTorch 2.14.0, FlyDSL 0.3.4.1, aiter 0.1.24.post1, hipBLASLt built from ROCm/rocm-libraries `develop`
-e1e7fdcab, and the Primus-Turbo of its PR #632 (FlyDSL MLA attention, the tuned gfx1250 BF16 grouped GEMM,
-and MegaMoE, whose expert wgrads accumulate into `main_grad`), built for gfx942, gfx950 and gfx1250.
+e1e7fdcab, and Primus-Turbo as of AMD-AGI/Primus-Turbo#632 (FlyDSL MLA attention, the tuned gfx1250 BF16
+grouped GEMM, and MegaMoE, whose expert wgrads accumulate into `main_grad`), built for gfx942, gfx950 and
+gfx1250. `amdprimus/amdprimus:tas-20261019`, which other examples and the Reference tables below name,
+differs from it only in its Primus-Turbo, that of AMD-AGI/Primus-Turbo#567 (FlyDSL MLA attention and the
+tuned gfx1250 BF16 grouped GEMM, no MegaMoE): both images have the same hipBLASLt.
 
 ## Run
 
@@ -60,10 +63,10 @@ GPUS_PER_NODE=1 PRIMUS_EP=1 PRIMUS_NUM_EXPERTS=32 GBS=16 \
 
 **MegaMoE.** `USE_TURBO_MEGA_MOE=True` runs each MoE layer as Primus-Turbo's fused MegaMoE layer instead
 of the token dispatcher and the grouped GEMM, at EP 2 to 8 (so not in the 1-GPU variant). It needs a
-Primus-Turbo with the gfx1250 MegaMoE kernels (Primus-Turbo PR #582 or later), which the default image
-has. The default, `auto`, turns MegaMoE on when the Primus-Turbo in use has them, and `False` keeps it off.
-With MegaMoE, the yaml's `gradient_accumulation_fusion: true` covers the expert weights too: their wgrads
-accumulate straight into `main_grad`.
+Primus-Turbo with the gfx1250 MegaMoE kernels (they come with AMD-AGI/Primus-Turbo#582), which the default
+image has. The default, `auto`, turns MegaMoE on when the Primus-Turbo in use has them, and `False` keeps it
+off. With MegaMoE, the yaml's `gradient_accumulation_fusion: true` covers the expert weights too: their
+wgrads accumulate straight into `main_grad`.
 
 **MXFP8.** `EXP=examples/megatron/configs/MI455X/deepseek_v3-MXFP8-pretrain.yaml` runs the proxy in MXFP8
 (`fp8: e4m3`, `fp8_recipe: mxfp8`: E4M3 data, one E8M0 scale per 32 values along each GEMM's reduction
@@ -180,7 +183,7 @@ they differed by up to 0.002 from iteration 5 on, and the table shows the first 
 
 **Default image.** The launcher's defaults on 4 GPUs with the default image and its Primus-Turbo (no
 `TURBO_DIR`), inside a container (`PRIMUS_LAUNCHER=direct`), on another MI455X node than the tables above,
-2 runs:
+one run at a time, 2 runs:
 
 | Variant | ms/iter | Tokens/s/GPU | TFLOP/s/GPU | Peak memory/GPU | lm loss at iteration 10 |
 | --- | --- | --- | --- | --- | --- |
@@ -197,12 +200,11 @@ DeepEP instead of MegaMoE) ran 894.3 ms/iter there, at 153.13 GiB and lm loss 5.
   with sequence lengths that are multiples of 64, fixed-length batches (no varlen) and a q tensor of at
   most 1 GiB (`MBS` <= 5 at seq 4096 with 128 heads per GPU); with the backend set to `flydsl`, any other
   call raises `ValueError`. A Primus-Turbo without the gfx1250 FlyDSL MLA kernels (they come with
-  Primus-Turbo PR #567) raises that `ValueError` at the first attention call; with such an image or
+  AMD-AGI/Primus-Turbo#567) raises that `ValueError` at the first attention call; with such an image or
   `TURBO_DIR` checkout, set `PRIMUS_TURBO_ATTN_BACKEND=triton` or `USE_TURBO_ATTENTION=False`. Context
-  parallelism (CP > 1) goes
-  through Primus-Turbo's `flash_attn_usp_func`, which ignores `PRIMUS_TURBO_ATTN_BACKEND` and always uses
-  aiter/CK, which has no gfx1250 kernels for these head dims, so CP > 1 does not run with Primus-Turbo
-  attention on gfx1250.
+  parallelism (CP > 1) goes through Primus-Turbo's `flash_attn_usp_func`, which ignores
+  `PRIMUS_TURBO_ATTN_BACKEND` and always uses aiter/CK, which has no gfx1250 kernels for these head dims, so
+  CP > 1 does not run with Primus-Turbo attention on gfx1250.
 - **FlyDSL grouped GEMM.** It takes at most 64 local experts; with the backend set to `bf16:flydsl`,
   other calls raise `ValueError`. It cannot accumulate its weight gradients into `main_grad`, so with
   `gradient_accumulation_fusion: true` (the yaml's setting) Primus leaves those to DDP's separate add,
