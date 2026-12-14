@@ -225,6 +225,11 @@ checkpoint converted once with the vision tower:
   108 and 216 (0.4-0.8 epoch) and 0.895 between steps 27 and 81. Train loss at 5e-6: 2.77 at
   step 1, 0.21 over the last 27 steps. A 5e-6 run (seed 4321) at step 270: **87.83 %** on all
   5,000 questions, against 87.49 % on the first 1,000.
+- **Micro-batch size** (`sft_loss_average: sample`, seed 1234, the 5e-6 warmup): at MBS 2 and at
+  MBS 4 the losses of steps 1 and 2 are exactly the MBS-1 pilot's (2.7674, 2.7376; step 2 follows
+  step 1's update), so a larger micro-batch trains the same objective. MBS 4 fits (TP 8, PP 2,
+  EP 64). Throughput over 12 steps: 13.4 samples/s at both MBS 2 and MBS 4 (no MBS-1 number on the
+  same footing yet).
 - **Save and reload**: the step-270 save, loaded into an evaluation-only run, answers the 1,000
   questions exactly as the training run did at step 270.
 - **Save and resume** with optimizer states (20 steps, saved at step 10 to Lustre in 2.6 min;
