@@ -278,6 +278,18 @@ moe_unpermute_index_map_forward.register_autograd(
 )
 
 
+# PRIMUS_BFS_STATIC_ROUTE=1 (bfsmall): the forced-even routing map (moe/router.py) is built once and never changes,
+# so its row_id_map is built once too and kept on it (same kernels, same values; read-only downstream).
+def _static_row_id_map(routing_map, num_tokens, num_experts):
+    if not getattr(routing_map, "_bfs_static", False):
+        return None
+    rim = getattr(routing_map, "_bfs_row_id_map", None)
+    if rim is None:
+        rim = triton_permutation.make_row_id_map(routing_map, num_tokens, num_experts)
+        routing_map._bfs_row_id_map = rim
+    return rim
+
+
 # ===================== _moe_permute_mask_map custom ops =====================
 
 
@@ -315,7 +327,9 @@ def moe_permute_mask_map_forward(
     num_tokens, hidden_size = inp.size()
     num_experts = routing_map.size(1)
 
-    row_id_map = triton_permutation.make_row_id_map(routing_map, num_tokens, num_experts)
+    row_id_map = _static_row_id_map(routing_map, num_tokens, num_experts)
+    if row_id_map is None:
+        row_id_map = triton_permutation.make_row_id_map(routing_map, num_tokens, num_experts)
 
     # FP8 handling
     fp8 = isinstance(inp, QuantizedTensor)
@@ -1074,10 +1088,43 @@ def moe_permute_with_probs(
         )
         return output, permuted_probs, row_id_map
 
+    if getattr(probs, "_bfs_even_topk", False) and getattr(routing_map, "_bfs_static", False):
+        # PRIMUS_BFS_EVEN_PROBS=1 (bfsmall): probs are the [num_tokens, topk] top-k values of the forced-even
+        # routing; permute the activations alone and lay the probs out in permuted order directly.
+        from primus.backends.megatron.core.fusions.bfs_resnorm import take_perm
+
+        output = take_perm(inp, routing_map, num_out_tokens)  # PRIMUS_BFS_PERM_NORM: the norm wrote it already
+        if output is not None:
+            row_id_map = _static_row_id_map(routing_map, inp.size(0), routing_map.size(1))
+        else:
+            output, row_id_map, _ = torch.ops.te_moe.permute_mask_map_fwd(
+                inp, routing_map, num_out_tokens, None, None
+            )
+        return output, _BfsEvenProbsFn.apply(probs, routing_map.size(1)), row_id_map
+
     output, row_id_map, permuted_probs = torch.ops.te_moe.permute_mask_map_fwd(
         inp, routing_map, num_out_tokens, probs, None
     )
     return output, permuted_probs, row_id_map
+
+
+class _BfsEvenProbsFn(torch.autograd.Function):
+    """Forced-even routing sends slot k of token t to expert e = (t * K + k) % E = G' * K + k with
+    G' = t % G (G = E / K); the permutation orders rows expert-major, tokens ascending, so expert e's row j is
+    token G' + G * j. The permuted probs are therefore topk_vals.view(T / G, G, K) laid out as (G, K, T / G):
+    exactly the values the mask-map permute gathers from the dense scattered scores."""
+
+    @staticmethod
+    def forward(ctx, topk_vals, num_experts):
+        T, K = topk_vals.shape
+        G = num_experts // K
+        ctx.shape = (T, K, G)
+        return topk_vals.view(T // G, G, K).permute(1, 2, 0).reshape(-1)
+
+    @staticmethod
+    def backward(ctx, grad):
+        T, K, G = ctx.shape
+        return grad.reshape(G, K, T // G).permute(2, 0, 1).reshape(T, K), None
 
 
 def moe_permute_and_pad_with_probs(

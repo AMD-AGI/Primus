@@ -1,0 +1,9 @@
+9434cf09c5878a44ba77412c5dc43fca  data/c4-train.en_6_sub_text_document.bin
+85944abe86263a9a12f283b34af10a2b  data/c4-validation-91205-samples.en_text_document.bin
+21f57bda2babf12813352c6e48748991  data/c4-train.en_6_sub_text_document.idx
+32d3afd6f81d320ca88c6675c27cf26f  data/c4-validation-91205-samples.en_text_document.idx
+2131dc32d5494dd600afe4fd2bbed70c  tokenizer/config.json
+97963caba5c84a44f77b1e8df5b03142  tokenizer/generation_config.json
+7dce6de50917697885e722a430a72073  tokenizer/special_tokens_map.json
+53cf4cf12df1da52a733f02170292cbd  tokenizer/tokenizer_config.json
+c78db1e4b2b306efca2b39555ee69106  tokenizer/tokenizer.json

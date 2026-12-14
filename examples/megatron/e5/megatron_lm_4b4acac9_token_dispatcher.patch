@@ -1,0 +1,14 @@
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -534,7 +534,10 @@
+             return num_tokens_per_local_expert
+ 
+         # [num_experts], number of tokens assigned to each expert from the current rank's input.
+-        num_local_tokens_per_expert = routing_map.sum(dim=0).long()
++        # PRIMUS_BFS_STATIC_ROUTE=1: a static (forced-even) routing map carries its precomputed counts.
++        num_local_tokens_per_expert = getattr(routing_map, "_bfs_tpe", None)
++        if num_local_tokens_per_expert is None:
++            num_local_tokens_per_expert = routing_map.sum(dim=0).long()
+ 
+         if (
+             self.config.moe_expert_capacity_factor is not None

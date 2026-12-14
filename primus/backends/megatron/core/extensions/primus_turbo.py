@@ -653,6 +653,20 @@ def _turbo_fp8_weight_pad(op: str, role: str, granularity, weight_shape) -> dict
     return {arg: align for arg, align in spec.items() if weight_shape[_PAD_ARG_DIM[arg]] % align}
 
 
+def _numbug_s3_wstash() -> bool:
+    """Fused Scheme 3 (NUMBUG_S3_FUSED=1): with several micro-batches the grouped GEMM gets the bf16 expert weights
+    and quantizes them with producer signs once per step (Turbo scheme2 weight stash, byte-identical to this cache);
+    later micro-batches re-sign that copy. Turbo trees without WSTASH_ON keep the cache below."""
+    try:
+        from primus_turbo.pytorch.ops import scheme2 as _nb_s2
+    except ImportError:
+        return False
+    if not getattr(_nb_s2, "WSTASH_ON", False):
+        return False
+    _nb_s2.WSTASH_GA[0] = True  # only reached with > 1 micro-batch
+    return True
+
+
 def _maybe_create_quantized_weight_buffers(
     weight: torch.Tensor,
     dest_dtype: torch.dtype,
@@ -1300,6 +1314,9 @@ def _dense_precision_context(x: torch.Tensor, weight: torch.Tensor):
 
 
 def _grouped_precision_context():
+    # Sign-scheme instrumentation: NUMBUG_MX_EXPERTS=1 runs the grouped experts on the Turbo MXFP8 grouped GEMM (no mega-MoE)
+    if _fp8_mx_mode() and os.environ.get("NUMBUG_MX_EXPERTS", "0") == "1":
+        return _mx_fp8_precision()
     return _block_fp8_precision() if _fp8_block_mode() else nullcontext()
 
 
@@ -2933,7 +2950,7 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
 
         if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
             quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
-            if get_num_microbatches() == 1:
+            if get_num_microbatches() == 1 or (turbo_op == "grouped_gemm" and _numbug_s3_wstash()):
                 return x, weights, fuse_wgrad_accum_pattern
             if is_first_microbatch:
                 (
@@ -3045,11 +3062,45 @@ class PrimusTurboGroupedLinear(TEGroupedLinear):
                 x,
                 weights,
                 m_splits,
+                _bfs_static_group_offs(m_splits),
                 trans_b=True,
                 fuse_bgrad_accum_pattern=fuse_wgrad_accum_pattern,
             )
 
+        if self.use_bias:
+            # E5 (GPT-OSS add_bias_linear): per-expert biases, applied to the GEMM output after the GEMM
+            # returns (any S3 output sign is already removed inside the GEMM wrapper). skip_bias_add
+            # (fc2): hand the per-expert list back; PrimusGroupedMLP._apply_bias adds b_e * prob per row,
+            # as Megatron TEGroupedMLP does. Otherwise (fc1): add b_e to the rows of expert e, as TE
+            # GroupedLinear does. Both are plain autograd ops: deterministic bias grads.
+            biases = [getattr(self, f"bias{i}") for i in range(self.num_gemms)]
+            if self.te_return_bias:
+                return out, biases
+            splits = m_splits.tolist() if torch.is_tensor(m_splits) else list(m_splits)
+            out = torch.cat(
+                [t + b.to(t.dtype) for t, b in zip(torch.split(out, splits), biases)]
+            )
         return out, None
+
+
+def _bfs_static_group_offs(m_splits):
+    """PRIMUS_BFS_STATIC_ROUTE=1 (bfsmall): group offsets of the static forced-even tokens-per-expert tensor
+    (moe/router.py), built once and kept on it, so every grouped GEMM of every layer gets the same offsets object
+    and the FlyDSL m-tile map / expert table caches keyed on it hit. Same values as group_offs_from_lens. None
+    (computed per call, as before) for any other m_splits."""
+    if not getattr(m_splits, "_bfs_static", False):
+        return None
+    offs = getattr(m_splits, "_bfs_offs", None)
+    if offs is None:
+        from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
+            group_offs_from_lens,
+        )
+
+        offs = group_offs_from_lens(m_splits)
+        offs._bfs_static = True
+        offs._bfs_rows = getattr(m_splits, "_bfs_rows", -1)
+        m_splits._bfs_offs = offs
+    return offs
 
 
 class PrimusTurboColumnParallelGroupedLinear(PrimusTurboGroupedLinear):

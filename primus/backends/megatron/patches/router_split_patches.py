@@ -22,6 +22,27 @@ from primus.core.patches import PatchContext, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 
+_BFS_SKIP = []
+
+
+def _bfs_skip_logits() -> bool:
+    """PRIMUS_BFS_ROUTER_NOFWD=1 and the router logits are certain to be overwritten by RandomSTE before use."""
+    if not _BFS_SKIP:
+        ok = False
+        if os.getenv("PRIMUS_BFS_ROUTER_NOFWD", "0") == "1":
+            from megatron.training import get_args
+
+            a = get_args()
+            ok = (
+                bool(getattr(a, "moe_router_force_load_balancing", False))
+                and getattr(a, "moe_router_force_biased", None) is None
+                and not getattr(a, "moe_input_jitter_eps", None)
+            )
+            log_rank_0(f"[Patch:megatron.moe.router_split_bf16] bfsmall: skip dead router logits GEMM = {ok}")
+        _BFS_SKIP.append(ok)
+    return _BFS_SKIP[0]
+
+
 @register_patch(
     "megatron.moe.router_split_bf16",
     backend="megatron",
@@ -102,6 +123,11 @@ def patch_router_split_bf16(ctx: PatchContext):
             ctx.input_dtype = inp.dtype
             ctx.weight_dtype = weight.dtype
             shape = inp.shape
+            if _bfs_skip_logits():
+                # PRIMUS_BFS_ROUTER_NOFWD=1 (bfsmall): with moe_router_force_load_balancing the router replaces
+                # these logits by random values (RandomSTE) without reading them, and its backward only needs the
+                # saved input and weight: the forward GEMM result is dead, so it is not computed.
+                return torch.empty((*shape[:-1], E), dtype=torch.float32, device=inp.device)
             out = router_fwd(inp.reshape(-1, shape[-1]).contiguous(), weight)
             return out.view(*shape[:-1], -1)
 

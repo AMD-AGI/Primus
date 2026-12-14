@@ -1,0 +1,162 @@
+###############################################################################
+# E5: GPT-OSS-20B with the HPE MLPerf Training v6.0 setup (nemo_arm_ngc26.04,
+# config_GB300_2x4x3xtp1pp1cp1ep1_mxfp8.sh + MBS 3 / GBS 24 on 1 node x 4 GPUs),
+# ported to Primus/Megatron on 4x MI455X (gfx1250).
+# Values marked "dump" come from the GB300 resolved config (env overrides in run_e5.sh).
+###############################################################################
+
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:gpt_oss_20B-e5}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+env:
+  PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+
+modules:
+  pre_trainer:
+    framework: megatron
+    config: pre_trainer.yaml
+    model: gpt_oss_20B.yaml
+    overrides:
+      stderr_sink_level: DEBUG
+      log_avg_skip_iterations: 2
+      log_avg_reset_interval: 50
+      wandb_project: "Primus_GPT_OSS_20B_E5"
+
+      # ---------------- model (pretrain.py GPTModelProvider) ----------------
+      num_layers: ${E5_NUM_LAYERS:24}
+      hidden_size: 2880
+      ffn_hidden_size: 2880
+      num_attention_heads: 64
+      group_query_attention: true
+      num_query_groups: 8
+      kv_channels: 64
+      multi_latent_attention: false
+      normalization: RMSNorm
+      layernorm_epsilon: ${E5_LN_EPS:1.0e-05}        # dump (TransformerConfig default 1e-5)
+      norm_epsilon: ${E5_LN_EPS:1.0e-05}             # inert on this path; kept equal
+      qk_layernorm: ${E5_QK_LN:false}                # dump (GPTModelProvider default False)
+      init_method_std: ${E5_INIT_STD:0.02}           # dump (TransformerConfig default 0.02)
+      untie_embeddings_and_output_weights: true
+      vocab_size: 128256
+      make_vocab_size_divisible_by: ${E5_VOCAB_DIV:128}
+      hidden_dropout: 0.0
+      attention_dropout: 0.0
+      # activation: quick_gelu GLU, clamp 7.0, linear offset 1.0, linear biases
+      swiglu: false
+      quick_geglu: true
+      glu_linear_offset: 1.0
+      activation_func_clamp_value: 7.0
+      add_bias_linear: true
+      add_qkv_bias: true
+      bias_gelu_fusion: true          # -> TransformerConfig.bias_activation_fusion (HPE True)
+      bias_swiglu_fusion: false
+      bias_dropout_fusion: false      # HPE False
+      # position embedding: HPE resolves to position_embedding_type=rope (no YaRN, no mscale), base 150000
+      position_embedding_type: rope
+      rotary_base: 150000
+      rotary_percent: 1.0
+      rotary_interleaved: false
+      use_rope_scaling: false
+      apply_rope_fusion: true
+      # attention: learnable sinks (Primus sinks == softmax_type learnable), causal window (127, 0) on
+      # layers with layer_number % 2 != 0 (window_attn_skip_freq 2)
+      softmax_type: vanilla
+      use_sink_attention: true
+      sink_sliding_window: 0
+      window_size: [127, 0]
+      window_attn_skip_freq: 2
+      attention_softmax_in_fp32: false
+      # MoE
+      num_experts: 32
+      moe_router_topk: 4
+      moe_ffn_hidden_size: 2880
+      moe_layer_freq: 1
+      moe_shared_expert_intermediate_size: null
+      moe_router_load_balancing_type: none
+      moe_aux_loss_coeff: 0.0
+      moe_z_loss_coeff: null
+      moe_router_pre_softmax: false
+      moe_router_score_function: softmax
+      moe_router_topk_scaling_factor: null
+      moe_router_num_groups: null
+      moe_router_group_topk: null
+      moe_router_enable_expert_bias: false
+      moe_router_force_load_balancing: false
+      moe_router_dtype: null                # dump; set on the CLI by run_e5.sh (E5_ROUTER_DTYPE, default None = BF16 as HPE)
+      moe_router_fusion: false
+      moe_use_fused_router_with_aux_score: false
+      moe_router_padding_for_quantization: false
+      moe_token_dispatcher_type: alltoall
+      moe_grouped_gemm: true
+      moe_use_legacy_grouped_gemm: false
+      moe_permute_fusion: true
+      moe_shared_expert_overlap: false
+      moe_expert_capacity_factor: null
+
+      # ---------------- optimizer / schedule ----------------
+      optimizer: adam
+      lr: 5.0e-4
+      min_lr: 5.0e-5
+      lr_warmup_iters: 256
+      lr_decay_iters: 1199744          # OPT_LR_DECAY_STEPS (1,200,000) - warmup 256, independent of train_iters
+      lr_decay_style: cosine
+      weight_decay: 0.1
+      weight_decay_incr_style: constant
+      adam_beta1: 0.9
+      adam_beta2: 0.95
+      adam_eps: 1.0e-5
+      clip_grad: 1.0
+      use_distributed_optimizer: true
+      use_precision_aware_optimizer: false   # FP32 master weights and FP32 Adam moments (HPE OptimizerConfig defaults)
+      grad_reduce_in_bf16: true              # HPE grad_reduce_in_fp32=False: BF16 grad buffer
+      accumulate_allreduce_grads_in_fp32: false
+      ddp_average_in_collective: true
+      overlap_grad_reduce: true
+      overlap_param_gather: true
+      check_for_nan_in_loss_and_grad: false
+
+      # ---------------- batch / data ----------------
+      micro_batch_size: 3
+      global_batch_size: 24
+      seq_length: 8192
+      max_position_embeddings: 8192
+      eod_mask_loss: false
+      reset_position_ids: false
+      reset_attention_mask: false
+      create_attention_mask_in_dataloader: false
+      dataloader_type: single               # dump (GB300 cfg.dataset.dataloader_type='single'): sequential sampler over the shuffled index for train AND valid; Primus pre_trainer default is 'cyclic' = random sampler
+      mock_data: false
+      tokenizer_type: HuggingFaceTokenizer
+
+      # ---------------- parallel ----------------
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 1
+      expert_tensor_parallel_size: 1
+      sequence_parallel: false
+      recompute_granularity: null
+
+      # ---------------- misc ----------------
+      cross_entropy_loss_fusion: true
+      cross_entropy_fusion_impl: "te"
+      finetune: false
+      auto_continue_train: false
+      load: null
+      save: null
+      save_interval: 1000000
+      disable_last_saving: true
+      ckpt_format: torch
+
+      # ---------------- primus-turbo ----------------
+      enable_primus_turbo: true
+      use_turbo_attention: true
+      use_turbo_grouped_gemm: true
+      use_turbo_fused_qk_rmsnorm_rope: false
+      use_turbo_norm_te_linear: true
+      use_turbo_rms_norm: true
+      use_turbo_deepep: false
+      use_turbo_fused_act_with_probs: false
+      turbo_fused_grouped_gemm: false

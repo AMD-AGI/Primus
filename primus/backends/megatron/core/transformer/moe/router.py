@@ -163,6 +163,15 @@ class PrimusTopKRouter(TopKRouter):
             new_routing_map = torch.zeros_like(routing_map)
             new_routing_map.scatter_(1, slot, torch.ones_like(slot, dtype=routing_map.dtype))
             cached = _EVEN_ROUTING_CACHE[key] = (slot, new_routing_map)
+            if _BFS_STATIC_ROUTE:
+                # PRIMUS_BFS_STATIC_ROUTE=1 (bfsmall): the cached map never changes, so everything derived from it
+                # alone is built once here and read by the dispatcher / permutation / grouped GEMM: tokens per
+                # expert, the TE row_id_map (lazily, by the permute op) and the grouped GEMM offsets. Same values
+                # as recomputing them every layer. The tensors live as long as this cache (the whole run).
+                new_routing_map._bfs_static = True
+                new_routing_map._bfs_tpe = new_routing_map.sum(dim=0).long()
+                new_routing_map._bfs_tpe._bfs_static = True
+                new_routing_map._bfs_tpe._bfs_rows = num_tokens * topk
         slot, new_routing_map = cached
         if _os.environ.get("PRIMUS_OSS_MOE_VK_KWIN_EVEN", "0") == "1":
             _note_even(num_tokens, topk, num_experts)
@@ -170,6 +179,18 @@ class PrimusTopKRouter(TopKRouter):
         # Carry the real per-token top-k probability magnitudes to the new slots.
         # scores is non-zero only on the real top-k, so topk() extracts exactly them.
         topk_vals, _ = torch.topk(scores, topk, dim=1)  # [num_tokens, topk]
+        if (
+            _BFS_EVEN_PROBS
+            and getattr(new_routing_map, "_bfs_static", False)
+            and num_experts % topk == 0
+            and num_tokens % (num_experts // topk) == 0
+        ):
+            # PRIMUS_BFS_EVEN_PROBS=1 (bfsmall): hand the [num_tokens, topk] top-k values to the permutation
+            # directly (primus TE permutation.moe_permute_with_probs lays them out in permuted order) instead of
+            # scattering them into dense [num_tokens, num_experts] scores that the permute gathers back. Same
+            # values in the same permuted rows; the backward hands topk() the same gradient.
+            topk_vals._bfs_even_topk = True
+            return topk_vals, new_routing_map
         if _EVEN_TOPK_DIRECT and getattr(get_args(), "use_turbo_mega_moe", False):
             # Only MegaMoE consumes _primus_even_topk; any other dispatcher needs the scattered new_scores below.
             # PRIMUS_OSS_EVEN_TOPK_DIRECT=1 (atsmall): MegaMoE takes (topk_vals, slot) as its sparse top-k directly
@@ -186,6 +207,8 @@ class PrimusTopKRouter(TopKRouter):
 
 
 _EVEN_ROUTING_CACHE = {}
+_BFS_STATIC_ROUTE = _os.environ.get("PRIMUS_BFS_STATIC_ROUTE", "0") == "1"
+_BFS_EVEN_PROBS = _BFS_STATIC_ROUTE and _os.environ.get("PRIMUS_BFS_EVEN_PROBS", "0") == "1"
 _EVEN_TOPK_DIRECT = _os.environ.get("PRIMUS_OSS_EVEN_TOPK_DIRECT", "0") == "1"
 if _EVEN_TOPK_DIRECT:
     # same flag: the force-load-balancing RandomSTE draws its random logits into an empty tensor instead of a clone
