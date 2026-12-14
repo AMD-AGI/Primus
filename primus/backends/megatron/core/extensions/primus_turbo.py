@@ -139,6 +139,10 @@ from primus.core.utils.turbo_capability import turbo_has
 
 _dummy_wgrads = {}
 
+# Call signatures the xAttention kernels have served, each logged once: turbo_attention_backend
+# being xattention does not show that a model's attention actually goes through this class.
+_xattention_served = set()
+
 # A fused RMSNorm producer attaches raw MXFP4 buffers to its (deliberately
 # unwritten) BF16 autograd carrier. The next ColumnParallelLinear consumes the
 # payload exactly once. Keeping this on the tensor, rather than in an id-keyed
@@ -283,6 +287,38 @@ def _apply_turbo_grouped_gemm_backend_env() -> None:
     if backend != "default":
         _set_turbo_env("PRIMUS_TURBO_GROUPED_GEMM_BACKEND", backend)
         warning_rank_0(f"Primus-Turbo grouped gemm backend is set to {backend}")
+
+
+# turbo_attention_backend value that PrimusTurboAttention serves itself, on xAttention's kernels: it
+# is not (yet) one of Primus-Turbo's attention backends.
+XATTENTION_BACKEND = "xattention"
+
+
+def _turbo_attention_backend() -> str:
+    """``turbo_attention_backend`` as configured, ``default`` when unset."""
+    return str(getattr(get_args(), "turbo_attention_backend", None) or "default").strip()
+
+
+@lru_cache(maxsize=1)
+def _apply_turbo_attention_backend_env() -> None:
+    """Publish ``turbo_attention_backend``; see :func:`_apply_turbo_gemm_backend_env`.
+
+    ``default`` leaves ``PRIMUS_TURBO_ATTN_BACKEND`` as the environment has it, and so does
+    ``xattention``, which Primus-Turbo does not dispatch.
+    """
+    backend = _turbo_attention_backend()
+    if backend.lower() not in ("default", XATTENTION_BACKEND):
+        _set_turbo_env("PRIMUS_TURBO_ATTN_BACKEND", backend)
+        warning_rank_0(f"Primus-Turbo attention backend is set to {backend}")
+
+
+@lru_cache(maxsize=1)
+def _warn_xattention_bf16() -> None:
+    warning_rank_0(
+        "turbo_attention_backend: xattention runs bf16 attention (enable_turbo_attention_float8 is off). "
+        "xAttention's bf16 backward has an open issue that returns wrong gradients in a small share of calls "
+        "(see xattention_attention.py): watch the loss and the NaN count of this run."
+    )
 
 
 def _is_gfx1250() -> bool:
@@ -1237,6 +1273,44 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
                 if self.config.context_parallel_size > 1
                 else primus_turbo_torch.ops.flash_attn_func
             )
+        # turbo_attention_backend: one of Primus-Turbo's own backends (published to the env var it
+        # dispatches on), or xattention, which runs here: the op takes this rank's SBHD q/k/v as
+        # they are (TP only), bf16 or, with enable_turbo_attention_float8, per-tensor FP8.
+        _apply_turbo_attention_backend_env()
+        self.xattention_op = None
+        if _turbo_attention_backend().lower() == XATTENTION_BACKEND:
+            option = f"turbo_attention_backend: {XATTENTION_BACKEND}"
+            if self.config.context_parallel_size > 1:
+                raise NotImplementedError(f"{option} does not support context parallel (CP > 1)")
+            if self.offload:
+                raise NotImplementedError(f"{option} does not support attention offload")
+            from primus.backends.megatron.core.extensions.xattention_attention import (
+                XAttentionOp,
+                check_head_dims,
+                check_precision,
+            )
+
+            xattention_precision = "fp8" if self.use_fp8_attention else "bf16"
+            try:
+                check_precision(xattention_precision)
+            except NotImplementedError as e:
+                raise NotImplementedError(
+                    f"{option} with enable_turbo_attention_float8: {bool(self.use_fp8_attention)} asks for "
+                    f"{xattention_precision} attention: {e}"
+                ) from e
+            # Multi-latent attention passes its own k and v head dims; fail here and not in the first forward.
+            if k_channels is not None and v_channels is not None:
+                check_head_dims(k_channels, k_channels, v_channels, xattention_precision)
+            else:
+                check_head_dims(*(self.config.kv_channels,) * 3, xattention_precision)
+            if xattention_precision == "bf16":
+                _warn_xattention_bf16()
+            self.xattention_op = XAttentionOp(
+                precision=xattention_precision,
+                ds_guard=getattr(args, "xattention_fp8_ds_guard", "sync"),
+                ds_headroom=getattr(args, "xattention_fp8_ds_headroom", 8.0),
+                name=f"attention layer {layer_number}",
+            )
         if pg_collection is None:
             # For backward compatibility, remove in v0.14 and raise error
             # raise ValueError("TEDotProductAttention was called without ProcessGroupCollection")
@@ -1382,6 +1456,37 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
         query = query.contiguous()
         key = key.contiguous()
         value = value.contiguous()
+
+        if self.xattention_op is not None:
+            if qkv_format != "sbhd":
+                raise NotImplementedError(
+                    f"turbo_attention_backend: {XATTENTION_BACKEND} takes sbhd q/k/v, got {qkv_format}"
+                )
+            served = (
+                tuple(query.shape),
+                tuple(key.shape),
+                causal,
+                tuple(window_size),
+                sink_tensor is not None,
+            )
+            if served not in _xattention_served:
+                _xattention_served.add(served)
+                warning_rank_0(
+                    f"xAttention ({self.xattention_op.precision}) serves attention: q {served[0]}, k/v {served[1]} "
+                    f"(sbhd), causal={causal}, window_size={served[3]}, sink={served[4]}; first seen at layer "
+                    f"{self.layer_number}"
+                )
+            o = self.xattention_op(
+                query,
+                key,
+                value,
+                softmax_scale=self.softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                deterministic=self.deterministic_mode,
+                sink=sink_tensor,
+            )
+            return o.view(o.shape[0], o.shape[1], -1)
 
         if qkv_format == "sbhd":
             query = query.permute(1, 0, 2, 3)

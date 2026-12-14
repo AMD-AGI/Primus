@@ -180,6 +180,32 @@ def validate_turbo_fp8_permute(args) -> None:
         raise ValueError(f"{option}=True does not support recompute of moe_act.")
 
 
+def validate_turbo_attention_backend(args) -> None:
+    """``turbo_attention_backend: xattention`` is served by PrimusTurboAttention itself: without the Turbo
+    attention the run would train with another attention and say nothing. It is one backend for the whole
+    run, with the precision ``enable_turbo_attention_float8`` selects, so it has no per-precision form.
+
+    ``use_xattention`` and ``xattention_precision`` selected xAttention while this backend was in review.
+    They are no longer read, and a run that still passes them would train on another attention."""
+    for removed in ("use_xattention", "xattention_precision"):
+        if getattr(args, removed, None) is not None:
+            raise ValueError(
+                f"{removed} has been removed; set turbo_attention_backend=xattention, with "
+                "enable_turbo_attention_float8=true for fp8 and false for bf16."
+            )
+    backend = str(getattr(args, "turbo_attention_backend", None) or "default").strip().lower()
+    if "xattention" not in backend:
+        return
+    if backend != "xattention":
+        raise ValueError(
+            f"turbo_attention_backend={backend}: xattention cannot be combined with other backends; "
+            "set turbo_attention_backend=xattention."
+        )
+    for required in ("enable_primus_turbo", "use_turbo_attention"):
+        if not getattr(args, required, False):
+            raise ValueError(f"turbo_attention_backend=xattention requires {required}=True.")
+
+
 def validate_mxfp8_on_gfx1250(args) -> None:
     """MXFP8 on gfx1250 runs through Primus-Turbo only: TransformerEngine's MXFP8 recipe does not run there, so
     Primus keeps its autocast off (``fp8_utils.get_fp8_context``). Refuses the cases that are wrong from the
@@ -367,6 +393,7 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_without_padding(args)
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
+    validate_turbo_attention_backend(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)
