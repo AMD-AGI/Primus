@@ -51,6 +51,12 @@ modules:
       primus_diffusion_attention:
         backend: flash
 
+      # Activation checkpointing ON (the unset default is off). At 480x832, 81 frames (32,760 tokens/sample) the
+      # activations of the 40 blocks do not fit on one MI355X GPU without it (the Wan 2.2 A14B preset, same block
+      # shape, sets it for the same reason); AC on fits at some step-time cost.
+      primus_diffusion_parallel:
+        activation_checkpointing: true
+
       # Perf-safe defaults (bf16 gather for the blocks with an fp32 root, root and last unit not resharded,
       # optimizer.impl auto, the clip folded into the fused step). `conservative` restores the old behaviour; an option set
       # below always wins over the policy. A run without this key is `conservative`; this preset uses `performance`.

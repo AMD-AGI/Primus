@@ -109,12 +109,13 @@ def test_the_user_presets_pin_sync_free_off_and_resolve_it_so(fresh_options, nam
 @pytest.mark.parametrize(
     "name",
     [
+        "wan2.1_t2v_14b_diffusers-pretrain.yaml",
         "wan2.2_t2v_a14b_diffusers-pretrain.yaml",
         "wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml",
     ],
 )
-def test_the_wan22_presets_resolve_with_activation_checkpointing_on(fresh_options, name):
-    # AC is expected to be needed for Wan 2.2 A14B on one 288 GB GPU (no run with AC off has been made)
+def test_the_wan_14b_presets_resolve_with_activation_checkpointing_on(fresh_options, name):
+    # the 14B presets keep AC on (expected to be needed on one 288 GB GPU; no run with AC off has been made)
     models.load_all()
     components.load_all()
     sections = {k: v for k, v in overrides(EXAMPLES / name).items() if k.startswith("primus_diffusion_")}
