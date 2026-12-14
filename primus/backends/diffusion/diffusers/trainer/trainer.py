@@ -423,6 +423,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 f"{ddp.KEY}: {ddp.sharding_from_options()} is refused with objective dpo (several forwards with "
                 "gradient before one backward do not work through the DDP wrapper); use sharding: zero2 or zero3"
             )
+        if options.flag(
+            "primus_diffusion_wan.compile_head_tail", False
+        ):  # read by name: no Wan import otherwise
+            from primus.backends.diffusion.diffusers.models.wan import head_tail
+
+            head_tail.check_sharding(ddp.sharding_from_options(), self._world_size())
         ddp.validate_sharding(
             ddp.sharding_from_options(),
             self._world_size(),

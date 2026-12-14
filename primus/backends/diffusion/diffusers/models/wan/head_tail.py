@@ -41,8 +41,9 @@ untouched. A per-token timestep (``[B, S]``, Wan 2.2 TI2V) is handled by the sto
 no module-level variant: a module-level linear would have to hand back the convolution's layout and lose the saving.
 
 Refused at setup: context parallelism (the CP hooks sit on the patch embedding input and ``proj_out``), tensor or
-pipeline parallelism, and a patch embedding or ``proj_out`` that is not the plain module (quantized, LoRA-wrapped,
-DTensor). No kernels live here: ``F.linear`` and ``torch.compile`` only.
+pipeline parallelism, LoRA (``primus_diffusion_lora.rank > 0``), ``compile_head_tail`` under ``sharding: ddp | zero1``
+on several ranks (compile is not validated with DDP), and, when the build hook runs, a patch embedding or ``proj_out``
+that is not the plain module (quantized, LoRA-wrapped, DTensor). No kernels live here: ``F.linear`` and ``torch.compile`` only.
 """
 
 from __future__ import annotations
@@ -72,6 +73,22 @@ _MARKER = "_primus_head_tail"
 _TP_PP_KEYS = ("tp_size", "tensor_parallel_size", "pp_size", "pipeline_parallel_size")
 
 
+_RECOMPILE_NOTE = (
+    "[compile_head_tail] the compiled output head is one function shared by every model instance in the process: they "
+    "share its code object and dynamo's recompile budget (8 entries per code object; each distinct input shape, "
+    "stride layout and grad mode is one entry, and with fullgraph=True reaching the limit raises). Keep shapes static "
+    "and check TORCH_LOGS=recompiles."
+)
+_warned = False
+
+
+def _warn_recompile_budget_once() -> None:
+    global _warned
+    if not _warned:
+        _warned = True
+        _LOG.warning(_RECOMPILE_NOTE)
+
+
 def linear_option() -> bool:
     return options.flag(LINEAR_KEY, False)
 
@@ -96,10 +113,13 @@ def log(message: str) -> None:
 
 
 def check_run(parallelism: Mapping[str, Any]) -> None:
-    """Setup-time refusal of the parallelism the head/tail override does not support (called by the trainer)."""
+    """Setup-time refusal of the parallelism, LoRA and sharding the head/tail override does not support (called by the
+    trainer)."""
     if not enabled():
         return
     keys = ", ".join(k for k, on in ((LINEAR_KEY, linear_option()), (COMPILE_KEY, compile_option())) if on)
+    if (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0:
+        raise ValueError(f"{keys} is not supported with LoRA (primus_diffusion_lora.rank > 0)")
     if int(parallelism.get("sp_size", 1) or 1) > 1:
         raise ValueError(f"{keys} is not supported with context parallelism (parallelism.sp_size > 1)")
     for name in _TP_PP_KEYS:
@@ -107,6 +127,20 @@ def check_run(parallelism: Mapping[str, Any]) -> None:
             raise ValueError(
                 f"{keys} is not supported with tensor or pipeline parallelism (parallelism.{name})"
             )
+
+
+def check_sharding(sharding: str, world_size: int) -> None:
+    """``compile_head_tail`` is refused under ``sharding: ddp | zero1`` on several ranks (as ``compile.enable`` is: the
+    perf policy pins compile off there)."""
+    if not compile_option() or world_size <= 1:
+        return
+    from primus.backends.diffusion.diffusers.distributed import ddp
+
+    if sharding in ddp.REPLICATED:
+        raise ValueError(
+            f"{COMPILE_KEY}: sharding {sharding} is not validated with compile (no compile evidence for DDP, as for "
+            "primus_diffusion_compile.enable); leave compile_head_tail off"
+        )
 
 
 def _is_dtensor(t: Any) -> bool:
@@ -167,8 +201,14 @@ def conv_is_patchify(conv: nn.Conv3d) -> bool:
 
 def patchify_linear(conv: nn.Conv3d, hidden_states: torch.Tensor) -> torch.Tensor:
     """``conv(hidden_states).flatten(2).transpose(1, 2)`` for a patchify ``Conv3d``: ``[B, L, C_out]`` (L = F'H'W')."""
-    b, c, f, h, w = hidden_states.shape
     kt, kh, kw = conv.kernel_size
+    b, c, f, h, w = hidden_states.shape
+    f, h, w = (
+        (f // kt) * kt,
+        (h // kh) * kh,
+        (w // kw) * kw,
+    )  # Conv3d drops a remainder smaller than the kernel
+    hidden_states = hidden_states[..., :f, :h, :w]
     x = hidden_states.reshape(b, c, f // kt, kt, h // kh, kh, w // kw, kw)
     x = x.permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(b, (f // kt) * (h // kh) * (w // kw), c * kt * kh * kw)
     return F.linear(x, conv.weight.reshape(conv.out_channels, -1), conv.bias)
@@ -195,6 +235,7 @@ def build_forward(
 
     run_tail = tail
     if use_compile:
+        _warn_recompile_budget_once()
         kwargs = dict(compile_kwargs or {})
         kwargs["dynamic"] = False
         run_tail = torch.compile(tail, **kwargs)
@@ -298,6 +339,10 @@ class HeadTailBuildHook:
         pmesh = get_parallel_mesh()
         if pmesh is not None and pmesh.dims.cp > 1:
             raise ValueError(f"{LINEAR_KEY} / {COMPILE_KEY} is not supported with context parallelism")
+        if (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0 or int(
+            getattr(getattr(config, "lora", None), "rank", 0) or 0
+        ) > 0:
+            raise ValueError(f"{LINEAR_KEY} / {COMPILE_KEY} is not supported with LoRA")
         cfg = CompileConfig.from_options()
         kwargs = {"backend": cfg.backend, "fullgraph": cfg.fullgraph, "mode": cfg.compile_kwargs()["mode"]}
         return install(model, kwargs)
