@@ -11,7 +11,8 @@ only the batch contract differs: the ``flux_precomputed`` one, ``{requires_poste
 mean), conditioning, mean, logvar}``, so the ``flux_mlperf`` objective is unchanged. The encoders are the in-tree
 ``primus_diffusion_data.online: {route: flux, ...}`` route (:mod:`..data.encoders`) or ``reader`` / ``vae`` /
 ``text_encoder`` callables; a VAE must offer ``posterior(pixels) -> (mean, logvar)`` and a text encoder
-``encode_flux(prompts) -> (t5, pooled)``.
+``encode_flux(prompts) -> (t5, pooled)``. ``primus_diffusion_data.prompt_dropout`` is not implemented here and is
+refused when set (use ``flux_precomputed``).
 """
 
 from __future__ import annotations
@@ -20,7 +21,8 @@ from typing import Any, List, Mapping, Optional
 
 import torch
 
-from primus.backends.diffusion.diffusers.data.config import DataConfig
+from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.data.config import SECTION, DataConfig
 from primus.backends.diffusion.diffusers.data.encoders import build_parts
 from primus.backends.diffusion.diffusers.data.online import OnlineEncodingSource
 from primus.backends.diffusion.diffusers.data.register import _adapter
@@ -62,6 +64,12 @@ class FluxOnlineSource(OnlineEncodingSource):
 def build_flux_online(model: Any = None, config: Optional[Mapping[str, Any]] = None) -> FluxOnlineSource:
     config = config or {}
     cfg = DataConfig.from_options()
+    dropout = options.number(f"{SECTION}.prompt_dropout", 0.0) or 0.0
+    if dropout > 0:
+        raise ValueError(
+            f"{SECTION}.prompt_dropout is not supported by flux_online (it would be dropped silently): "
+            "use flux_precomputed, or leave it unset"
+        )
     device = config.get("device")  # the trainer's device (a gloo run on a GPU node is on the CPU)
     if device is None:
         device = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
