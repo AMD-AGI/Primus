@@ -53,7 +53,8 @@ data:
     # the overfit signal.
     share_text_features: false
     shuffle: true
-    # Keep the batch size constant so torch.compile sees one shape.
+    # Every step gets a full batch, so all ranks make the same number of
+    # transformer calls.
     drop_last: true
     num_workers: 2
     pin_memory: true
@@ -79,7 +80,8 @@ lr_scheduler:
 # The values of AutoModel's Qwen-Image-2.1 finetune recipe, set explicitly. The
 # shift is the released scheduler config's dynamic exponential shift at 1024 px
 # (exp(mu) = 2.0 at 4096 image tokens, from its base 0.5 / max 0.9 shift over 256
-# to 8192 tokens); other resolutions sample at a different shift.
+# to 8192 tokens). Other resolutions sample at a different shift, so override it
+# with the grid: 1.71 at 512 px (1024 image tokens).
 flow_matching:
   adapter_type: qwen_image_21
   timestep_sampling: logit_normal
@@ -88,7 +90,9 @@ flow_matching:
   flow_shift: 2.0
   mix_uniform_ratio: 0.0
   # Qwen-Image-2.1 is sampled without classifier-free guidance. If this is ever
-  # raised, the adapter drops the text of the whole local batch at once.
+  # raised, the adapter drops the text of the whole local batch at once and keeps
+  # each prompt's length and mask, so a dropped sample is a run of zero tokens at
+  # its prompt's length, not the empty prompt of unconditional inference.
   cfg_dropout_prob: 0.0
   sigma_min: 0.0
   sigma_max: 1.0

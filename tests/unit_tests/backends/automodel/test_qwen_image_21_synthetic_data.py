@@ -72,10 +72,14 @@ class TestSyntheticDataset:
         return synthetic.SyntheticQwenImage21Dataset(**kwargs)
 
     def test_an_index_yields_the_same_sample_every_time(self):
-        first, second = self.make(min_text_seq_len=3), self.make(min_text_seq_len=3)
-        for idx in range(8):
+        dataset = self.make(min_text_seq_len=3)
+        forward = [dataset[idx] for idx in range(8)]
+        backward = [dataset[idx] for idx in reversed(range(8))][::-1]
+        fresh = self.make(min_text_seq_len=3)
+        for idx in (5, 0, 7, 2, 6, 1, 4, 3):
             for key in ("image_latents", "text_embeddings", "text_attention_mask"):
-                assert torch.equal(first[idx][key], second[idx][key])
+                assert torch.equal(forward[idx][key], backward[idx][key])
+                assert torch.equal(forward[idx][key], fresh[idx][key])
 
     def test_different_indices_get_different_conditioning(self):
         dataset = self.make()
@@ -120,8 +124,22 @@ class TestSyntheticDataset:
         "field", ["num_samples", "in_channels", "grid_h", "grid_w", "text_seq_len", "text_dim"]
     )
     def test_a_non_positive_size_is_refused(self, field):
-        with pytest.raises(ValueError, match=f"{field} must be at least 1"):
+        with pytest.raises(ValueError, match=f"{field} must be an integer of at least 1"):
             self.make(**{field: 0})
+
+    @pytest.mark.parametrize(
+        "field, value",
+        [("grid_h", 2.5), ("num_samples", 1.5), ("text_seq_len", True), ("min_text_seq_len", 3.0)],
+    )
+    def test_a_non_integer_size_is_refused(self, field, value):
+        with pytest.raises(ValueError, match=f"{field} must be an integer"):
+            self.make(**{field: value})
+
+    @pytest.mark.parametrize("field", ["feature_scale", "latent_scale"])
+    @pytest.mark.parametrize("value", [0.0, -1.0, float("inf"), float("nan")])
+    def test_a_scale_that_is_not_positive_and_finite_is_refused(self, field, value):
+        with pytest.raises(ValueError, match=f"{field} must be finite and greater than 0"):
+            self.make(**{field: value})
 
     def test_share_text_features_hands_back_one_buffer(self):
         dataset = self.make(share_text_features=True)

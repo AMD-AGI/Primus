@@ -113,6 +113,10 @@ def test_overrides_shrink_the_model(tool, tmp_path):
         '{"attention_head_dim": 112, "axes_dims_rope": [0, 56, 56]}',
         '{"attention_head_dim": 64}',
         '{"out_channels": 16}',
+        '{"eps": 0}',
+        '{"eps": 0.0}',
+        '{"eps": -1e-6}',
+        '{"eps": NaN}',
     ],
 )
 def test_a_refused_override_fails_without_writing(tool, tmp_path, overrides):
@@ -123,6 +127,27 @@ def test_a_refused_override_fails_without_writing(tool, tmp_path, overrides):
 
 def test_the_overrides_must_be_a_json_object(tool, tmp_path):
     assert tool.main(["--out", str(tmp_path / "cfg"), "--overrides", "[1]"]) == 2
+
+
+def test_a_directory_holding_weights_is_refused(tool, tmp_path):
+    snapshot = tmp_path / "snapshot" / "transformer"
+    snapshot.mkdir(parents=True)
+    (snapshot / "diffusion_pytorch_model-00001-of-00004.safetensors").write_bytes(b"")
+    assert tool.main(["--out", str(snapshot.parent)]) == 2
+    assert not (snapshot / "config.json").exists()
+
+
+@requires_qwen_image_21
+def test_a_config_that_reloads_differently_fails(tool, tmp_path, monkeypatch):
+    from diffusers import QwenImage21Transformer2DModel
+
+    load_config = QwenImage21Transformer2DModel.load_config
+
+    def reload_with_a_default(*args, **kwargs):
+        return {**load_config(*args, **kwargs), "num_layers": 7}
+
+    monkeypatch.setattr(QwenImage21Transformer2DModel, "load_config", reload_with_a_default)
+    assert tool.main(["--out", str(tmp_path / "cfg"), "--overrides", '{"num_layers": 4}']) == 1
 
 
 def test_a_consistent_tiny_model_is_accepted(tool):
@@ -136,6 +161,7 @@ def test_a_consistent_tiny_model_is_accepted(tool):
             "in_channels": 8,
             "out_channels": 8,
             "mlp_ratio": 2,
+            "eps": 1e-5,
         }
     )
     assert (config["attention_head_dim"], config["axes_dims_rope"], config["in_channels"]) == (

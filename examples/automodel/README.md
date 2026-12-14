@@ -263,16 +263,18 @@ python tools/automodel/make_qwen_image_21_config_dir.py --out <config_dir>
 Then launch with `model.pretrained_model_name_or_path=<config_dir>`. Training uses
 AutoModel's `qwen_image_21` adapter unchanged, on synthetic latents and
 right-padded text features with a mask. `--overrides '{"num_layers": 4}'` writes
-a smaller model for a single-GPU smoke run.
+a smaller model for a single-GPU smoke run. An override of `context_in_dim` or
+`in_channels` also needs `data.dataloader.text_dim` or `data.dataloader.in_channels`
+set to match, or the run fails at its first forward.
 
 The adapter runs one transformer call per sample, trimmed to that sample's
 prompt, so a step makes `local_batch_size` forward calls per block, and with
 `fsdp.reshard_after_forward: true` each call all-gathers every block again. With
 activation checkpointing on and `local_batch_size` above 1, that setting does not
 lower peak memory either; it does at `local_batch_size` 1.
-`data.dataloader.min_text_seq_len` gives the synthetic prompts varying lengths;
-leave it unset with `fsdp.enable_compile: true`, which then fails at the first
-backward with whole-block checkpointing. Attention runs on PyTorch SDPA:
+`data.dataloader.min_text_seq_len` gives the synthetic prompts varying lengths.
+Setting it together with `fsdp.enable_compile: true` and whole-block
+checkpointing fails at the first backward, so keep it unset when compiling. Attention runs on PyTorch SDPA:
 diffusers' block-causal attention dispatches with no backend in training, so
 `model.attention_backend` and the Primus-Turbo attention settings do not apply.
 Context parallelism is not available (`fsdp.cp_size` must stay 1).

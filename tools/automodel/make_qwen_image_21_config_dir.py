@@ -33,14 +33,22 @@ USAGE:
 Then point ``model.pretrained_model_name_or_path`` at that directory. The Primus
 Qwen-Image-2.1 presets under ``primus/configs/`` expect exactly this layout.
 
-The written config is reloaded and the model rebuilt from it on the meta device
-before this exits, so a malformed directory fails here rather than several
-minutes into a distributed job.
+The written config is reloaded, compared with the resolved values and the model
+rebuilt from it on the meta device before this exits (with no overrides, the
+rebuilt model must also have the released parameter count), so a malformed
+directory fails here rather than several minutes into a distributed job. A
+directory that already holds weight files, such as a downloaded snapshot, is
+refused, since the result would not be weightless.
+
+An override of ``context_in_dim`` or ``in_channels`` changes what the model
+reads, so the synthetic loader needs the matching ``data.dataloader.text_dim``
+or ``data.dataloader.in_channels``; otherwise the run fails at its first forward.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -58,6 +66,9 @@ QWEN_IMAGE_21_CONFIG = {
     "eps": 1e-06,
     "causal_condition": True,
 }
+RELEASED_NUM_PARAMS = 7_115_124_736
+
+WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf")
 
 
 def parse_args(argv=None):
@@ -80,7 +91,8 @@ def parse_args(argv=None):
         help=(
             "Optional JSON object of config values to override, for building a "
             "smaller model than the released one. Useful for a single-GPU smoke test, "
-            "e.g. '{\"num_layers\": 4}'."
+            "e.g. '{\"num_layers\": 4}'. Overriding context_in_dim or in_channels also "
+            "needs the synthetic loader's text_dim or in_channels set to match."
         ),
     )
     return parser.parse_args(argv)
@@ -109,7 +121,7 @@ def resolve_config(overrides=None) -> dict:
         ValueError: an override names a key the released config does not have,
             or has a different type from the released value (``axes_dims_rope``
             keeps its three axes: frame, height, width); a size is below 1;
-            ``causal_condition`` is turned off or ``patch_size`` is not 1; or the
+            ``eps`` is not a finite number above 0; ``causal_condition`` is turned off or ``patch_size`` is not 1; or the
             result has an odd ``axes_dims_rope`` entry, entries that do not sum to
             ``attention_head_dim``, or ``out_channels`` different from
             ``in_channels``. RoPE rotates channel pairs, so each axis needs an
@@ -139,14 +151,17 @@ def resolve_config(overrides=None) -> dict:
     config = dict(QWEN_IMAGE_21_CONFIG)
     config.update(overrides)
     for key, value in config.items():
-        if _is_int(value) and value < 1:
+        if _is_int(QWEN_IMAGE_21_CONFIG[key]) and value < 1:
             raise ValueError(f"{key}={value} must be at least 1")
+    if not (math.isfinite(config["eps"]) and config["eps"] > 0):
+        raise ValueError(f"eps={config['eps']} must be finite and greater than 0: it is the RMSNorm epsilon")
     axes = config["axes_dims_rope"]
     if any(axis < 2 or axis % 2 for axis in axes):
         raise ValueError(f"axes_dims_rope={axes} must be even and at least 2: RoPE rotates channel pairs")
-    if sum(config["axes_dims_rope"]) != config["attention_head_dim"]:
+    axes_sum = sum(axes)
+    if axes_sum != config["attention_head_dim"]:
         raise ValueError(
-            f"axes_dims_rope={config['axes_dims_rope']} sum to {sum(config['axes_dims_rope'])}, "
+            f"axes_dims_rope={axes} sum to {axes_sum}, "
             f"not attention_head_dim={config['attention_head_dim']}; RoPE rotates the whole head, "
             "so override both together"
         )
@@ -156,6 +171,14 @@ def resolve_config(overrides=None) -> dict:
             "the model predicts a velocity in latent space, so override both together"
         )
     return config
+
+
+def _weight_files(out) -> list:
+    """Weight files anywhere under ``out``, e.g. when it is a downloaded snapshot."""
+    found = []
+    for root, _, files in os.walk(out):
+        found += sorted(os.path.join(root, name) for name in files if name.endswith(WEIGHT_SUFFIXES))
+    return found
 
 
 def build_model(config):
@@ -185,6 +208,14 @@ def main(argv=None) -> int:
     except ValueError as exc:
         print(f"[make_qwen_image_21_config_dir] {exc}", file=sys.stderr)
         return 2
+    weights = _weight_files(args.out)
+    if weights:
+        print(
+            f"[make_qwen_image_21_config_dir] {args.out} already holds weights ({weights[0]}), so it "
+            "would not be weightless; give an empty or new directory",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         from diffusers import QwenImage21Transformer2DModel
@@ -211,9 +242,24 @@ def main(argv=None) -> int:
     import torch
 
     reloaded = QwenImage21Transformer2DModel.load_config(args.out, subfolder="transformer")
+    mismatched = sorted(key for key, value in config.items() if reloaded.get(key) != value)
+    if mismatched:
+        print(
+            "[make_qwen_image_21_config_dir] the written config does not reload as resolved: "
+            + ", ".join(f"{key}={reloaded.get(key)!r}, expected {config[key]!r}" for key in mismatched),
+            file=sys.stderr,
+        )
+        return 1
     with torch.device("meta"):
         rebuilt = QwenImage21Transformer2DModel.from_config(reloaded)
     num_params = sum(p.numel() for p in rebuilt.parameters())
+    if config == QWEN_IMAGE_21_CONFIG and num_params != RELEASED_NUM_PARAMS:
+        print(
+            f"[make_qwen_image_21_config_dir] the rebuilt model has {num_params:,} parameters, not the "
+            f"released transformer's {RELEASED_NUM_PARAMS:,}",
+            file=sys.stderr,
+        )
+        return 1
     print(
         "[make_qwen_image_21_config_dir] reload OK: "
         f"num_layers={reloaded.get('num_layers')} "

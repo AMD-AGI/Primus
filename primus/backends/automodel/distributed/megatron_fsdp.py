@@ -284,8 +284,8 @@ def check_activation_checkpointing(wrapped, mesh_context) -> None:
     raise ValueError(
         f"fsdp.activation_checkpointing is on, but nothing in {name} was checkpointed: with "
         "fsdp.backend: megatron_fsdp only Primus's whole-block checkpointing applies (FLUX.1, "
-        "FLUX.3, Qwen-Image-2.1, Ideogram-4), and AutoModel skips its own. Turn it off, or use "
-        "fsdp.backend: fsdp2."
+        "FLUX.3, Qwen-Image-2.1, Ideogram-4; FLUX.3 and Qwen-Image-2.1 not yet run on this path), "
+        "and AutoModel skips its own. Turn it off, or use fsdp.backend: fsdp2."
     )
 
 

@@ -36,8 +36,12 @@ WHY PROMPT LENGTHS CAN VARY:
 WHY THE DATASET IS FIXED RATHER THAN RANDOM PER STEP:
   Each index generates the same tensors every epoch from a per-index seed, and
   each sample gets its own conditioning, so a correctly wired model memorizes the
-  samples and the loss trends down. ``share_text_features`` gives every sample the
-  same text, which removes that signal; it exists for throughput runs only.
+  samples and the loss trends down. ``share_text_features`` draws one text buffer
+  for every sample, which removes that signal; it exists for throughput runs only.
+  With ``min_text_seq_len`` set, each sample still pads that buffer at its own
+  prompt length, so the samples differ in prompt length and a shortened one is a
+  copy. A full-length sample returns the buffer itself, so its text must not be
+  modified in place; the collate here stacks it into a new tensor.
 
 WHY A STATEFUL DATALOADER:
   The recipe checkpoints a dataloader's position only when it is a torchdata
@@ -49,6 +53,7 @@ WHY A STATEFUL DATALOADER:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -99,10 +104,15 @@ class SyntheticQwenImage21Dataset(Dataset):
             "text_seq_len": text_seq_len,
             "text_dim": text_dim,
         }
+        if min_text_seq_len is not None:
+            sizes["min_text_seq_len"] = min_text_seq_len
         for name, value in sizes.items():
-            if int(value) < 1:
-                raise ValueError(f"{name} must be at least 1, got {value}")
-        if int(grid_h) % 2 or int(grid_w) % 2:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"{name} must be an integer of at least 1, got {value!r}")
+        for name, value in {"feature_scale": feature_scale, "latent_scale": latent_scale}.items():
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be finite and greater than 0, got {value!r}")
+        if grid_h % 2 or grid_w % 2:
             raise ValueError(
                 f"grid_h={grid_h} and grid_w={grid_w} must both be even: the Qwen-Image-2.1 adapter "
                 "groups latent tokens 2x2 (image sides a multiple of 32 px)"
@@ -146,7 +156,8 @@ class SyntheticQwenImage21Dataset(Dataset):
         else:
             text_embeddings = self._text(generator)
         if length < self.text_seq_len:
-            text_embeddings = text_embeddings.clone()
+            if self.share_text_features:
+                text_embeddings = text_embeddings.clone()
             text_embeddings[length:] = 0
         text_attention_mask = torch.arange(self.text_seq_len) < length
         return {
@@ -193,12 +204,13 @@ class SyntheticQwenImage21DataloaderConfig:
     latent_scale: float = 1.0
     seed: int = 1234
     shuffle: bool = True
-    # A short final batch changes the shapes and recompiles.
+    # Every step gets a full batch, so all ranks make the same number of transformer calls.
     drop_last: bool = True
     num_workers: int = 2
     pin_memory: bool = True
-    # One text buffer for every sample, for throughput runs. It removes the overfit
-    # signal; never set it for a run that reads the loss.
+    # One text buffer for every sample, for throughput runs, padded at each sample's
+    # prompt length when min_text_seq_len is set. It removes the overfit signal;
+    # never set it for a run that reads the loss.
     share_text_features: bool = False
 
     def build(self, *, dp_rank: int, dp_world_size: int, batch_size: int):
@@ -261,8 +273,8 @@ class SyntheticQwenImage21DataloaderConfig:
         )
         if self.share_text_features:
             logger.warning(
-                "[SyntheticQwenImage21] share_text_features is on, so every sample has identical "
-                "conditioning. The overfit loss-decrease signal is not meaningful in this "
-                "configuration."
+                "[SyntheticQwenImage21] share_text_features is on, so every sample has the same text "
+                "features (padded at its own prompt length if min_text_seq_len is set). The overfit "
+                "loss-decrease signal is not meaningful in this configuration."
             )
         return _dataloader_build(dataloader=dataloader, sampler=sampler)

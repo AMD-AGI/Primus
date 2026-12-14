@@ -22,7 +22,8 @@
 #       model.pretrained_model_name_or_path=<dir>
 #
 # 1024 px by default. For 512 px, also pass data.dataloader.grid_h=32
-# data.dataloader.grid_w=32.
+# data.dataloader.grid_w=32 flow_matching.flow_shift=1.71 (the released
+# scheduler's shift at 1024 image tokens).
 #
 # Activation checkpointing is on (see the module preset). At these settings the
 # model also fits on 8 MI355X GPUs without it: pass
@@ -51,7 +52,8 @@ modules:
         # Sized for 8 ranks: 2 x 8, so no gradient accumulation. It is not derived
         # from the rank count; it must be a multiple of local_batch_size x ranks or
         # the run stops at startup, so on N nodes set it to 16 x N, and num_samples
-        # to at least that. On fewer ranks it accumulates gradients.
+        # to at least that. On 1, 2 or 4 ranks it accumulates gradients; on 3, 5, 6
+        # or 7, set it to a multiple of 2 x ranks.
         global_batch_size: 16
       data:
         dataloader:
