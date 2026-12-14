@@ -70,7 +70,7 @@ NUM_RE = re.compile(r"[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?")
 # lines (validation loss) are skipped in parse_diffusion_line. The loss capture
 # is numeric (or nan/inf) so "loss=0.43," is kept and "loss=n/a" is skipped.
 DIFF_RE = re.compile(
-    r"(?<![\w.])step=(\d+)\s+loss=([-+]?(?:\d*\.?\d+(?:[Ee][-+]?\d+)?|nan|inf))", re.IGNORECASE
+    r"(?<![\w.])step=(\d+)\s+loss=([-+]?(?:\d*\.?\d+(?:[Ee][-+]?\d+)?|(?:nan|inf)\b))", re.IGNORECASE
 )
 
 # Diffusers backend trainer: "[diffusers] step N key=value ...", N counted from 1.
@@ -78,6 +78,9 @@ DIFF_RE = re.compile(
 # and lr before loss with it off), so the fields are read by name. The "[diffusers] "
 # tag keeps the validation lines of other emitters out.
 DIFFUSERS_RE = re.compile(r"\[diffusers\]\s+step\s+(\d+)\b", re.IGNORECASE)
+# Validation / evaluation lines are not training steps: skipped when a field or word starts
+# with val or eval ("val_loss=", "validation", "eval_loss=").
+DIFFUSERS_VALID_RE = re.compile(r"(?<![\w.])(?:val|valid\w*|eval\w*)(?![a-z])", re.IGNORECASE)
 DIFFUSERS_FIELD_RE = re.compile(r"(?<![\w.])(loss|grad_norm|lr)=([-+\w.]+)")
 
 # MaxText
@@ -244,7 +247,7 @@ def parse_diffusion_line(line):
 
 def parse_diffusers_line(line):
     match = DIFFUSERS_RE.search(line)
-    if not match:
+    if not match or DIFFUSERS_VALID_RE.search(line[match.end() :]):
         return None
     # Step time is not read: with sync-free steps step_time_s is the host enqueue
     # time, not the step period (step_period_ms, which lags by one step).
@@ -256,6 +259,13 @@ def parse_diffusers_line(line):
     if "loss" not in fields:
         return None
     return {"iteration": int(match.group(1)), **fields}
+
+
+def _is_duplicate_diffusers_step(line, record, previous):
+    if not DIFFUSERS_RE.search(line) or record["iteration"] != previous["iteration"]:
+        return False
+    a, b = record["loss"], previous["loss"]
+    return a == b or (math.isnan(a) and math.isnan(b))
 
 
 def parse_log(path):
@@ -288,6 +298,8 @@ def parse_log(path):
                 or parse_diffusion_line(line)
             )
             if record:
+                if train and _is_duplicate_diffusers_step(line, record, train[-1]):
+                    continue
                 if record["iteration"] <= last_iteration and train:
                     flush()
                 if "total_iters" not in record and total_iters:

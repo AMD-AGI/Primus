@@ -211,9 +211,9 @@ def test_directory_input_finds_diffusion_logs(tmp_path):
 # Lines in the diffusers backend log format, logger prefix included.
 _DIFFUSERS_LINES = (
     "[INFO] [---------trainer.py:521] : [diffusers] step 1 loss=2.3338 sigma_mean=0.46435 grad_norm=1.6816 "
-    "lr=0.001 data_wait_ms=0.1 step_time_ms=100.0 tokens_per_s=1.0 step_time_s=0.1 mfu=1.0e-06\n"
+    "lr=0.001 data_wait_ms=0.1 step_time_ms=100.0 tokens_per_s=1.0 step_time_s=0.1\n"
     "[INFO] [---------trainer.py:521] : [diffusers] step 2 loss=2.4155 sigma_mean=0.36603 grad_norm=1.8914 "
-    "lr=0.001 data_wait_ms=0.1 step_time_ms=10.0 step_period_ms=100.0 step_period_step=1 mfu=1.0e-06\n"
+    "lr=0.001 data_wait_ms=0.1 step_time_ms=10.0 step_period_ms=100.0 step_period_step=1\n"
 )
 
 
@@ -248,7 +248,7 @@ def test_diffusers_backend_restart_starts_a_new_run(tmp_path):
 
 _DIFFUSERS_SYNC_LINES = (
     "[INFO] [trainer.py:436] : [diffusers] step 1 grad_norm=0.76682 lr=0.0002 loss=1.2798 "
-    "data_wait_ms=0.1 step_time_s=0.1 mfu=1.0e-06\n"
+    "data_wait_ms=0.1 step_time_s=0.1\n"
     "[INFO] [trainer.py:436] : [diffusers] step 2 grad_norm=0.68587 lr=0.0002 skipped=1.0 loss=1.2207 "
     "data_wait_ms=0.005 step_time_ms=59960 step_period_ms=59960 step_period_step=1 step_time_s=1.1\n"
 )
@@ -278,12 +278,47 @@ def test_diffusers_backend_untagged_step_line_is_skipped(tmp_path):
 
 def test_diffusers_backend_repeated_last_step_starts_a_new_run(tmp_path):
     log = tmp_path / "log.txt"
-    lines = [f"[INFO] [diffusers] step {n} loss=1.0 grad_norm=1.0 lr=0.001\n" for n in (1, 2, 2, 3)]
+    steps = ((1, 1.0), (2, 0.9), (2, 0.8), (3, 0.7))
+    lines = [f"[INFO] [diffusers] step {n} loss={x} grad_norm=1.0 lr=0.001\n" for n, x in steps]
     log.write_text("".join(lines))
 
     runs = plot_loss.parse_log(log)
 
     assert [[r["iteration"] for r in t] for t, _ in runs] == [[1, 2], [2, 3]]
+
+
+def test_diffusers_backend_duplicate_step_line_is_dropped(tmp_path):
+    log = tmp_path / "log.txt"
+    steps = ((1, "1.0"), (2, "0.9"), (2, "0.9"), (3, "nan"), (3, "nan"), (4, "0.8"))
+    log.write_text("".join(f"[INFO] [diffusers] step {n} loss={x}\n" for n, x in steps))
+
+    runs = plot_loss.parse_log(log)
+
+    assert [[r["iteration"] for r in t] for t, _ in runs] == [[1, 2, 3, 4]]
+
+
+def test_diffusers_backend_validation_lines_are_skipped(tmp_path):
+    log = tmp_path / "log.txt"
+    log.write_text(
+        "[INFO] [diffusers] step 1 loss=1.0\n"
+        "[INFO] [diffusers] step 2 val_loss=0.5 loss=0.5\n"
+        "[INFO] [diffusers] step 2 validation loss=0.5\n"
+        "[INFO] [diffusers] step 2 eval_loss=0.4\n"
+        "[INFO] [diffusers] step 2 loss=0.9 value=3\n"
+    )
+
+    ((train, _),) = plot_loss.parse_log(log)
+
+    assert [(r["iteration"], r["loss"]) for r in train] == [(1, 1.0), (2, 0.9)]
+
+
+def test_native_step_loss_nan_inf_is_anchored(tmp_path):
+    log = tmp_path / "log.txt"
+    log.write_text("[INFO] step=1 loss=nanny\n[INFO] step=2 loss=inf\n")
+
+    ((train, _),) = plot_loss.parse_log(log)
+
+    assert [r["iteration"] for r in train] == [2]
 
 
 def test_diffusers_backend_continued_resume_is_one_run(tmp_path):
