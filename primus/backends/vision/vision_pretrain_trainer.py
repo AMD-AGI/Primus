@@ -55,11 +55,22 @@ def _log_submission(mllogger, trainer_args: dict, dataset_config: dict) -> None:
     mllogger.event(c.SUBMISSION_STATUS, os.environ.get("MLPERF_STATUS", c.ONPREM))
     mllogger.event(c.SUBMISSION_PLATFORM, os.environ.get("MLPERF_PLATFORM", f"{world}xGPU"))
     mllogger.event(c.SEED, trainer_args.get("seed"))
-    # Upper bound in images: the dynamic sampler fills each GPU with up to max_images_per_gpu photos.
-    max_images = int(dataset_config.get("max_images_per_gpu", 24))
-    mllogger.event(
-        c.GLOBAL_BATCH_SIZE, max_images * world * accum, metadata={"unit": "images", "kind": "max_per_step"}
-    )
+    from primus.backends.vision.data.worldmirror import fixed_shape, samples_per_gpu
+
+    shape = fixed_shape(dataset_config)
+    if shape is not None:
+        views, width, height = shape
+        mllogger.event(c.GLOBAL_BATCH_SIZE, samples_per_gpu(dataset_config) * world * accum)
+        mllogger.event("views_per_sample", views)
+        mllogger.event("image_resolution", [width, height], metadata={"order": "width_height"})
+    else:
+        # Upper bound in images: the dynamic sampler fills each GPU with up to max_images_per_gpu photos.
+        max_images = int(dataset_config.get("max_images_per_gpu", 24))
+        mllogger.event(
+            c.GLOBAL_BATCH_SIZE,
+            max_images * world * accum,
+            metadata={"unit": "images", "kind": "max_per_step"},
+        )
     mllogger.event(c.GRADIENT_ACCUMULATION_STEPS, accum)
     mllogger.event(c.OPT_NAME, "adamw")
     mllogger.event(c.OPT_BASE_LR, float(trainer_args.get("learning_rate", 1.0e-4)))

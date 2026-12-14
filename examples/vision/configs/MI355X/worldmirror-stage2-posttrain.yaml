@@ -45,14 +45,17 @@ modules:
         target_mode: ${TARGET_MODE:max}
         mlperf_logging: ${MLPERF_LOGGING:false}   # writes <output_dir>/mlperf_result.log (needs mlperf-logging)
 
+      # Same fixed input shape as stage 1 (see worldmirror-stage1-posttrain.yaml).
       data:
         hypersim_dir: ${HYPERSIM_TRAIN_DIR:}
         val_hypersim_dir: ${HYPERSIM_VAL_DIR:}
+        fixed_num_views: ${FIXED_NUM_VIEWS:8}
+        fixed_resolution: [518, 392]
         max_images_per_gpu: 24
         min_num_of_views: 2
         num_workers: 4
-        aspect_ratios: [0.5, 2.0]
-        num_pixels_range: [100000, 250000]
+        aspect_ratios: [0.5, 2.0]              # dynamic sampler only
+        num_pixels_range: [100000, 250000]     # dynamic sampler only
         augment: true
         seed: ${SEED:42}
 

@@ -258,6 +258,8 @@ class VisionArgBuilder:
             "image_num_range",
             "aspect_ratios",
             "num_pixels_range",
+            "fixed_num_views",
+            "fixed_resolution",
             "train_datasets",
             "seed",
             "augment",

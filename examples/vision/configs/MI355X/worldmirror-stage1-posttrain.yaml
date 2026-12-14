@@ -40,16 +40,21 @@ modules:
         target_mode: ${TARGET_MODE:min}
         mlperf_logging: ${MLPERF_LOGGING:false}   # writes <output_dir>/mlperf_result.log (needs mlperf-logging)
 
-      # Dynamic sampler: 2 to 24 photos per sample, at most 24 photos per GPU per step.
+      # Fixed input shape: 8 photos per sample at 518x392 (4:3, HyperSim's aspect), so every GPU
+      # takes 24 // 8 = 3 samples per step and the global batch is 3 x GPUs samples. The held-out
+      # batches use the same shape. FIXED_NUM_VIEWS=0 restores the paper's dynamic sampler
+      # (2 to 24 photos, aspect 0.5 to 2.0, 100k to 250k pixels, at most 24 photos per GPU).
       # Training and held-out data are separate HyperSim volumes (data_prep/split.py --group-by-volume).
       data:
         hypersim_dir: ${HYPERSIM_TRAIN_DIR:}   # required: <split>/train
         val_hypersim_dir: ${HYPERSIM_VAL_DIR:} # required: <split>/val
+        fixed_num_views: ${FIXED_NUM_VIEWS:8}
+        fixed_resolution: [518, 392]           # width, height; multiples of the 14-pixel patch
         max_images_per_gpu: 24
         min_num_of_views: 2
         num_workers: 4
-        aspect_ratios: [0.5, 2.0]
-        num_pixels_range: [100000, 250000]
+        aspect_ratios: [0.5, 2.0]              # dynamic sampler only
+        num_pixels_range: [100000, 250000]     # dynamic sampler only
         augment: true
         seed: ${SEED:42}   # photo choice inside each clip and augmentation follow the benchmark seed
 

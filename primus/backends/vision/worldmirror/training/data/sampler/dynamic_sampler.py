@@ -72,6 +72,7 @@ class DynamicBatchSampler(Sampler):
         num_pixels_range=[100000, 250000],
         decay=0.5,
         allview_p=0.2,
+        fixed_view_count: Optional[int] = None,
     ):
         """
         Initializes the dynamic batch sampler.
@@ -87,6 +88,8 @@ class DynamicBatchSampler(Sampler):
             num_pixels_range: List containing [min_pixels, max_pixels] for target resolution sampling.
             decay: Decay parameter for source view sampling weight distribution. Higher values favor more source views.
             allview_p: Probability of using all views as source views (no novel views).
+            fixed_view_count: Draw this many images per sample every step instead of a count in
+                [min_view_size, max_view_size]. The range still bounds the source-view split.
         """
         self.sampler = sampler
         self.seed = int(seed)
@@ -98,7 +101,16 @@ class DynamicBatchSampler(Sampler):
 
         # Uniformly sample from the range of possible image numbers
         # For any image number, the weight is 1.0 (uniform sampling). You can set any different weights here.
-        self.image_num_weights = {num_images: 1.0 for num_images in range(min_view_size, max_view_size + 1)}
+        if fixed_view_count is not None:
+            if not min_view_size <= int(fixed_view_count) <= max_view_size:
+                raise ValueError(
+                    f"fixed_view_count={fixed_view_count} is outside [{min_view_size}, {max_view_size}]"
+                )
+            self.image_num_weights = {int(fixed_view_count): 1.0}
+        else:
+            self.image_num_weights = {
+                num_images: 1.0 for num_images in range(min_view_size, max_view_size + 1)
+            }
 
         # Possible image numbers, e.g., [2, 3, 4, ..., 24]
         self.possible_nums = np.array(

@@ -75,8 +75,36 @@ def _data_seed(dataset_config: dict) -> int:
     return int(seed) if seed not in (None, "") else 0
 
 
+def fixed_shape(dataset_config: dict) -> tuple[int, int, int] | None:
+    """``(views, width, height)`` when the config pins the input shape, None for the dynamic sampler."""
+    views = int(dataset_config.get("fixed_num_views") or 0)
+    if views <= 0:
+        return None
+    width, height = (int(side) for side in (dataset_config.get("fixed_resolution") or [518, 392]))
+    patch = int(dataset_config.get("patch_size", 14))
+    if width <= 0 or height <= 0 or width % patch or height % patch:
+        raise ValueError(
+            f"fixed_resolution {width}x{height} must be positive multiples of the {patch}-pixel patch."
+        )
+    max_images = int(dataset_config.get("max_images_per_gpu", 24))
+    min_views = int(dataset_config.get("min_num_of_views", 2))
+    if not min_views <= views <= max_images:
+        raise ValueError(
+            f"fixed_num_views={views} must be between {min_views} and max_images_per_gpu={max_images}."
+        )
+    return views, width, height
+
+
+def samples_per_gpu(dataset_config: dict) -> int | None:
+    """Samples in every per-GPU batch with a fixed shape, None when the dynamic sampler varies it."""
+    shape = fixed_shape(dataset_config)
+    if shape is None:
+        return None
+    return int(dataset_config.get("max_images_per_gpu", 24)) // shape[0]
+
+
 def _batch_sampler(dataset, dataset_config: dict, shuffle: bool, seed: int, num_replicas: int, rank: int):
-    """The WorldMirror dynamic batch sampler, shared by the training and the held-out loader."""
+    """The WorldMirror batch sampler, shared by the training and the held-out loader."""
     from primus.backends.vision.worldmirror.training.data.sampler.dynamic_sampler import (
         DynamicBatchSampler,
         DynamicDistributedSampler,
@@ -91,14 +119,27 @@ def _batch_sampler(dataset, dataset_config: dict, shuffle: bool, seed: int, num_
         seed=seed,
     )
     max_images = int(dataset_config.get("max_images_per_gpu", 24))
+    aspect_range = list(dataset_config.get("aspect_ratios") or [0.5, 2.0])
+    pixel_range = list(dataset_config.get("num_pixels_range") or [100000, 250000])
+    shape = fixed_shape(dataset_config)
+    views = None
+    if shape is not None:
+        views, width, height = shape
+        # The dataset floors each side to the patch grid after a float square root, so aim at the
+        # middle of the patch cell: an exact target can round down to one patch less.
+        half = int(dataset_config.get("patch_size", 14)) / 2.0
+        aspect_range = [(width + half) / (height + half)] * 2
+        pixels = int((width + half) * (height + half))
+        pixel_range = [pixels, pixels]
     return DynamicBatchSampler(
         sampler,
         int(dataset_config.get("min_num_of_views", 2)),
         max_images,
         seed=seed,
         max_img_per_gpu=max_images,
-        aspect_ratio_range=list(dataset_config.get("aspect_ratios") or [0.5, 2.0]),
-        num_pixels_range=list(dataset_config.get("num_pixels_range") or [100000, 250000]),
+        aspect_ratio_range=aspect_range,
+        num_pixels_range=pixel_range,
+        fixed_view_count=views,
     )
 
 
@@ -153,9 +194,10 @@ def _eval_expression(dataset_config: dict) -> str | None:
 def build_worldmirror_eval_dataset(dataset_config: dict, num_batches: int):
     """The whole fixed list of validation batches, or None without validation data.
 
-    ``num_batches`` is the total over all ranks. Every rank builds the same list, with the same dynamic
-    sampler the training loader uses (views 2 to ``max_images_per_gpu``, the same aspect and pixel
-    ranges) run as a single unshuffled replica with the eval seed, so the list does not depend on the
+    ``num_batches`` is the total over all ranks. Every rank builds the same list, with the same
+    sampler the training loader uses (the fixed shape when one is set, otherwise views 2 to
+    ``max_images_per_gpu`` and the same aspect and pixel ranges) run as a single unshuffled replica
+    with the eval seed, so the list does not depend on the
     number of GPUs. The trainer splits it across ranks and reuses it at every eval step. The held-out
     directory must not share scenes with the training directory.
     """

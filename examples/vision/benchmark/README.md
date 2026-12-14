@@ -35,7 +35,8 @@ bash examples/vision/benchmark/run_worldmirror_benchmark.sh
 ```
 
 Each run draws a random seed and logs it (`phase.log`, and `seed` in the MLPerf log); set `SEED` only to repeat a run.
-The seed sets the training data order, the view counts and shapes the dynamic sampler draws, the choice of photos
+The seed sets the training data order, the source and target split of each sample (and, with the dynamic sampler,
+the view counts and shapes it draws), the choice of photos
 inside each training clip, the augmentation and the random start of the new modules. It does not change the held-out
 batches. `STAGE1_STEPS`, `STAGE2_STEPS` and `EVAL_STEPS` change the schedule, and so the scores. The defaults in this
 file are 1500, 400 and 10.
@@ -138,11 +139,13 @@ Held-out rooms are never used for training. They are used for one thing: the eva
 
 Both stages use the same sampler and the same data settings.
 
-- Each sample is a group of **photos of one sub-scene**. The dynamic sampler draws the number of photos per sample
-  from 2 to 24, then fills a GPU batch with `floor(24 / photos)` samples of that photo count (at least 1). All
-  samples in one GPU batch have the same photo count, so a GPU sees at most 24 photos per step. Eight GPUs see
-  about 160 photos per step in total.
-- Photos are resized to an aspect ratio between 0.5 and 2.0 and 100k to 250k pixels, with augmentation.
+- Each sample is a group of **8 photos of one sub-scene** at **518x392** (4:3, the HyperSim aspect), with
+  augmentation. A GPU takes `floor(24 / 8) = 3` samples per step, so the global batch is 3 samples per GPU (24 on
+  8 GPUs), and every step has the same shape. The held-out batches use the same shape. The settings are
+  `data.fixed_num_views` (`FIXED_NUM_VIEWS`) and `data.fixed_resolution`.
+- `FIXED_NUM_VIEWS=0` switches back to the paper's dynamic sampler: 2 to 24 photos per sample drawn every step,
+  `floor(24 / photos)` samples per GPU (at least 1), an aspect ratio between 0.5 and 2.0 and 100k to 250k pixels.
+  The batch size and the step cost then change from step to step, so there is no single global batch size.
 - About 1 sample in 5 (`allview_p=0.2`) uses every photo as input and has nothing to render. The rest hide some of
   their photos from the model. Those hidden photos are the **target photos**.
   - Stage 1 predicts geometry for all photos of the sample.
@@ -264,6 +267,8 @@ finite values, `complete`, and the plateau check) say whether the run is usable.
   and must not be used to set a pass line.
 - **Quality target values.** The trainer can stop at a target (`STAGE1_TARGET`, `STAGE2_TARGET`), but the values are
   not chosen. They should come from reference runs at several batch sizes, as MLPerf reference convergence points.
+- **Fixed shape against the paper's quality.** The paper trains with the dynamic sampler. Whether 8 photos at
+  518x392 reach the same quality is not measured yet, and runs with the two settings are not comparable.
 - **Schedule length.** The scores depend on the schedule. A different `STAGE1_STEPS` gives a different geometry score,
   so compare runs only with the same steps and `EVAL_STEPS`. The run script sets `LR_SCHEDULE_STEPS` to the step count.
 - **How the reference runs were launched.** Those runs used seed-specific starting weights built with a helper

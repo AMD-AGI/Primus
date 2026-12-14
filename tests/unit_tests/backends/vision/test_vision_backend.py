@@ -509,6 +509,58 @@ def test_dynamic_sampler_draws_follow_the_seed():
     assert draws(1, 0) != draws(1, 1)
 
 
+@pytest.mark.parametrize("width,height", [(518, 392), (518, 518), (392, 518), (518, 294), (252, 518)])
+def test_fixed_shape_gives_exactly_the_configured_resolution(width, height):
+    pytest.importorskip("torch")
+    from primus.backends.vision.data.worldmirror import _batch_sampler
+    from primus.backends.vision.worldmirror.training.data.multiview_dataset import (
+        compute_adjusted_resolution,
+    )
+
+    config = {"fixed_num_views": 8, "fixed_resolution": [width, height]}
+    batches = _batch_sampler(list(range(60)), config, shuffle=True, seed=3, num_replicas=1, rank=0)
+    for batch in batches:
+        _, aspect, _, pixels = batch[0]
+        assert compute_adjusted_resolution((518, 518), aspect, 14, pixels) == (width, height)
+
+
+def test_fixed_shape_draws_the_same_view_count_every_step():
+    pytest.importorskip("torch")
+    from primus.backends.vision.data.worldmirror import _batch_sampler, samples_per_gpu
+
+    config = {"fixed_num_views": 8, "fixed_resolution": [518, 392], "max_images_per_gpu": 24}
+    assert samples_per_gpu(config) == 3
+    batches = list(_batch_sampler(list(range(60)), config, shuffle=True, seed=3, num_replicas=1, rank=0))
+    assert [len(batch) for batch in batches] == [3] * 20
+    view_counts = {item[2][0] for batch in batches for item in batch}
+    assert view_counts == {8}
+    # The source/target split keeps the paper's rule, so stage 2 still has photos to render.
+    sources = [batch[0][2][1] for batch in batches]
+    assert min(sources) >= 4 and any(count < 8 for count in sources)
+
+
+def test_fixed_shape_is_validated_and_off_by_default():
+    from primus.backends.vision.data.worldmirror import fixed_shape, samples_per_gpu
+
+    assert fixed_shape({}) is None
+    assert fixed_shape({"fixed_num_views": 0}) is None
+    assert samples_per_gpu({"max_images_per_gpu": 24}) is None
+    assert fixed_shape({"fixed_num_views": "8"}) == (8, 518, 392)
+    with pytest.raises(ValueError, match="patch"):
+        fixed_shape({"fixed_num_views": 8, "fixed_resolution": [512, 392]})
+    with pytest.raises(ValueError, match="max_images_per_gpu"):
+        fixed_shape({"fixed_num_views": 32, "max_images_per_gpu": 24})
+    args = _build(
+        {
+            "model": {"name": "worldmirror", "config": {}},
+            "data": {"fixed_num_views": 8, "fixed_resolution": [518, 392]},
+        }
+    )
+    assert args.dataset["config"]["fixed_num_views"] == 8
+    assert args.dataset["config"]["fixed_resolution"] == [518, 392]
+    assert "fixed_num_views" not in _build({"model": {"name": "worldmirror", "config": {}}}).dataset["config"]
+
+
 def test_worldmirror_new_module_names_exist_in_the_model():
     root = Path(__file__).resolve().parents[4] / "primus/backends/vision"
     source = (root / "worldmirror/src/models/models/worldmirror.py").read_text() + (
