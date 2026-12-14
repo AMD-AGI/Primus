@@ -316,12 +316,14 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             pin_reason=(
                 f"parallelism.pp_size {facts.pp} > 1: a pipeline run clips with the global norm explicitly"
                 if facts.pp > 1
-                else f"parallelism.ep_size {facts.ep} > 1 or router: token_choice: the folded clip is not validated with expert parameters on a second mesh"
-                if facts.moe_dispatch
                 else (
-                    "optimizer.impl is torch (foreach AdamW), which does not honour grad_scale"
-                    if impl == "torch"
-                    else None
+                    f"parallelism.ep_size {facts.ep} > 1 or router: token_choice: the folded clip is not validated with expert parameters on a second mesh"
+                    if facts.moe_dispatch
+                    else (
+                        "optimizer.impl is torch (foreach AdamW), which does not honour grad_scale"
+                        if impl == "torch"
+                        else None
+                    )
                 )
             ),
         )
