@@ -1,0 +1,107 @@
+# Wan 2.2 T2V A14B, 480x832 x 29 frames, synthetic latents: the diffusers backend with the settings of the AutoModel recipe
+# examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b-480p29f.yaml (every setting below is one that recipe uses; the
+# data, model, optimizer and objective blocks are those of wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml).
+# Every key is opt-in and read by name; nothing here changes the defaults of any other config.
+#
+# Needs Primus-Turbo >= v0.8.0 (flash attention, ffn_down_gated_residual) and a bf16-capable GPU. Set OUTPUT_DIR to a unique
+# path per run.
+env:
+  # The AutoModel recipe's environment (existing ROCm / torch variables).
+  TORCHINDUCTOR_COORDINATE_DESCENT_TUNING: "1"
+  USE_HIPBLASLT: "1"
+  TORCH_BLAS_PREFER_HIPBLASLT: "1"
+  HIP_FORCE_DEV_KERNARG: "1"
+  GPU_MAX_HW_QUEUES: "6"
+
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+    model: wan2.2_t2v_a14b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:40}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain}
+        save_steps: 0
+        seed: 10007
+
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.0
+        betas: [0.9, 0.999]
+
+      lr_scheduler:
+        type: constant
+
+      # Context, tensor and pipeline parallelism are not part of this preset (the head/tail keys below refuse them).
+      parallelism:
+        sp_size: 1
+
+      primus_diffusion_objective:
+        name: flow_matching
+        profile: generic
+        timestep_scheme: shifted
+        shift: 3.0
+
+      primus_diffusion_attention:
+        backend: flash
+
+      primus_diffusion_data:
+        batch_size: 2
+        seed: 0
+        synthetic:
+          latent_c: 16
+          latent_t: 8
+          latent_h: 60
+          latent_w: 104
+          text_len: 512
+          text_dim: 4096
+          per_step: false
+          device_resident: true
+
+      # Per-block compile (fullgraph, static shapes) and the gradient clip folded into the optimizer step, as the AutoModel
+      # recipe does (fsdp.enable_compile, primus_train.clip_in_adam).
+      primus_diffusion_perf:
+        policy: performance
+        sync_free: false
+
+      primus_diffusion_parallel:
+        # Full activation checkpointing of all 40 blocks, keeping what the AutoModel recipe keeps: the self-attention output
+        # and logsumexp, the fused qkv output, the FFN up-projection output (here) and the fused FFN down-projection output
+        # (primus_diffusion_wan.ffn_down_fused below).
+        activation_checkpointing: true
+        activation_checkpointing_skip_last_blocks: 0
+        keep_self_attention_outputs: true
+        keep_ffn_up_outputs: true
+        keep_qkv_outputs: true
+        # AutoModel's reshard policy: no block and not the root is resharded after forward (fsdp.reshard_after_forward: false).
+        reshard_after_forward: false
+        reduce_dtype: bfloat16
+        # AutoModel applies one bf16 parameter policy to every FSDP unit, the root included (the embedders, proj_out, norm).
+        # The `performance` policy alone resolves bf16_all_gather to `blocks`, which gathers the root in fp32.
+        bf16_all_gather: true
+
+      primus_diffusion_wan:
+        ffn_down_fused: true
+        fused_qkv: true  # self-attention to_qkv and cross-attention to_kv (AutoModel: fuse + compact qkv, compact_cross_kv)
+        patch_embed_linear: true  # patch embedding as one GEMM (AutoModel recipe: primus_wan.patch_embed_linear)
+        compile_head_tail: true  # compiled output head (AutoModel recipe: primus_wan.compile_head_tail)
+
+      primus_diffusion_metrics:
+        memory: true

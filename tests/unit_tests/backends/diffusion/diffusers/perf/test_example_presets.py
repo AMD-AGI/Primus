@@ -26,6 +26,8 @@ EXPECTED = {
     "wan2.1_t2v_14b_diffusers-pretrain.yaml": "performance",
     "flux.1_schnell_t2i_diffusers-synthetic-pretrain.yaml": "performance",
     "wan2.2_t2v_a14b_diffusers-pretrain.yaml": "performance",
+    # the AutoModel-parity preset: the settings of the AutoModel recipe, performance policy
+    "wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain.yaml": "performance",
     # the measurement recipes: conservative base; the `performance` variant is the same file with policy: performance
     "wan2.1_t2v_14b_diffusers-synthetic-12480tok-pretrain.yaml": "conservative",
     "wan2.1_t2v_14b_diffusers-synthetic-37440tok-pretrain.yaml": "conservative",
