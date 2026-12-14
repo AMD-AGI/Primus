@@ -1,6 +1,6 @@
-# Wan 2.2 T2V A14B, 480x832 x 29 frames, synthetic latents: the diffusers backend with the settings of the AutoModel recipe
-# examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b-480p29f.yaml (every setting below is one that recipe uses; the
-# data, model, optimizer and objective blocks are those of wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml).
+# Wan 2.2 T2V A14B, 480x832 x 29 frames, synthetic latents: the diffusers backend with the settings of the
+# NeMo AutoModel setup it is compared with (every setting below is one that setup uses; the data, model, optimizer and
+# objective blocks are those of wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml).
 # Every key is opt-in and read by name; nothing here changes the defaults of any other config.
 #
 # Needs Primus-Turbo >= v0.8.0 (flash attention, ffn_down_gated_residual) and a bf16-capable GPU. Set OUTPUT_DIR to a unique
@@ -75,8 +75,8 @@ modules:
           per_step: false
           device_resident: true
 
-      # Per-block compile (fullgraph, static shapes) and the gradient clip folded into the optimizer step, as the AutoModel
-      # recipe does (fsdp.enable_compile, primus_train.clip_in_adam).
+      # Per-block compile (fullgraph, static shapes) and the gradient clip folded into the optimizer step, as in the AutoModel
+      # setup.
       primus_diffusion_perf:
         policy: performance
         sync_free: false
@@ -100,8 +100,8 @@ modules:
       primus_diffusion_wan:
         ffn_down_fused: true
         fused_qkv: true  # self-attention to_qkv and cross-attention to_kv (AutoModel: fuse + compact qkv, compact_cross_kv)
-        patch_embed_linear: true  # patch embedding as one GEMM (AutoModel recipe: primus_wan.patch_embed_linear)
-        compile_head_tail: true  # compiled output head (AutoModel recipe: primus_wan.compile_head_tail)
+        patch_embed_linear: true  # patch embedding as one GEMM (as in the AutoModel setup)
+        compile_head_tail: true  # compiled output head (as in the AutoModel setup)
 
       primus_diffusion_metrics:
         memory: true
