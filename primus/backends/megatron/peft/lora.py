@@ -27,7 +27,9 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import unwrap_model
 
 from primus.backends.megatron.peft.base import PEFT
+from primus.backends.megatron.peft.fused_lora import can_use_fused_lora
 from primus.backends.megatron.peft.lora_layers import (
+    FusedLoRALinear,
     LinearAdapter,
     LoRALinear,
     LoRATopKRouter,
@@ -83,6 +85,12 @@ class LoRA(PEFT, ModuleMatcher):
         lora_A_init_method (str): Initialization method for the low-rank matrix A. Defaults to "xavier".
         lora_B_init_method (str): Initialization method for the low-rank matrix B. Defaults to "zero".
         lora_dtype (torch.dtype): Parameter data type for LoRA weights. Default None (will use model's dtype).
+        use_fused_lora (bool): Opt in to the graph-split fused adapter path (LoRAFusion, EuroSys '26):
+            the adapter output is accumulated in place into the base GEMM output with a beta=1 epilogue,
+            dropout is regenerated from a seed in backward, and the scale is folded into rank-r tensors.
+            Applies to dense, non-expert adapters at TP=1 with 'pre' dropout; every other adapter keeps the
+            stock path. Ignored when ``use_transformer_engine_op_fuser`` selects ``TEFusedLoRALinear``.
+            Defaults to False. See ``primus/backends/megatron/peft/fused_lora.py``.
     """
 
     target_modules: List[str] = field(
@@ -96,6 +104,7 @@ class LoRA(PEFT, ModuleMatcher):
     lora_B_init_method: str = "zero"
     a2a_experimental: bool = False
     lora_dtype: torch.dtype = None
+    use_fused_lora: bool = False
 
     def transform(
         self, module: nn.Module, name: Optional[str] = None, prefix: Optional[str] = None
@@ -112,7 +121,7 @@ class LoRA(PEFT, ModuleMatcher):
             nn.Module: The modified module with LoRA applied, or the original module if not a target.
         """
         # Skip already transformed modules
-        adapter_types = (LinearAdapter, LoRALinear, LoRATopKRouter)
+        adapter_types = (LinearAdapter, LoRALinear, FusedLoRALinear, LoRATopKRouter)
         adapter_types = adapter_types + (TELinearAdapter,)
         if isinstance(module, adapter_types):
             return module
@@ -179,9 +188,18 @@ class LoRA(PEFT, ModuleMatcher):
             if isinstance(module, TopKRouter):
                 return LoRATopKRouter(module, adapter)
             if enable_op_fuser:
-                return TEFusedLoRALinear(module, adapter)
+                wrapped = TEFusedLoRALinear(module, adapter)
+            elif self.use_fused_lora and can_use_fused_lora(
+                adapter,
+                is_expert=is_expert,
+                tp_size=parallel_state.get_tensor_model_parallel_world_size(),
+            ):
+                wrapped = FusedLoRALinear(module, adapter)
             else:
-                return LoRALinear(module, adapter)
+                wrapped = LoRALinear(module, adapter)
+            # Startup audit: one line per wrapped layer, so the log shows how many took the fused path.
+            logging.info(f"[LoRA-AUDIT] {full_name} -> {type(wrapped).__name__}")
+            return wrapped
         return module
 
 
