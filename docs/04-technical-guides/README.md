@@ -11,6 +11,7 @@ Deep technical topics for advanced users.
 - [MegaMoE fused MoE layer](mega-moe.md): FlyDSL-based fused MoE layer for EP-only bf16 training, setup and reproduction
 - [CUDA graphs (HIP graphs)](cuda-graphs.md): Megatron graph capture options, measured speedups on MI355X, MoE support and incompatibilities
 - [MoE expert replication](moe-expert-replication.md): copy hot experts to lightly loaded EP ranks for the current routing (dynamic redundant experts)
+  - [Testing on 8 nodes (EP64)](moe-expert-replication-ep64-test.md): versions, Primus-Turbo build with rocSHMEM, data, launch, comparison method and acceptance gates
 - [Data preparation](data-preparation.md): tokenization, data formats, mock data
 - [Checkpoint management](checkpoint-management.md): formats, save/load, distributed checkpointing
 - [Multi-node networking](multi-node-networking.md): InfiniBand, RoCE, AINIC configuration

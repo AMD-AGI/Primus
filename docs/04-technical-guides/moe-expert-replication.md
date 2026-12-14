@@ -213,6 +213,11 @@ Forced skew (mock data, `moe_router_force_biased: -1.4` with the expert bias off
 
 `moe_replica_cross_node_cost` under the same skew (`ultraep`, `ep`, one run per arm): 1024, 4096 and 16384 rows cut the cross-node replicas per plan from 10 to 8, 6.5 and 2.5 and moved the step time by -0.4%, +0.5% and +0.5%; no gain measured.
 
+## How to test
+
+- **Unit tests**: `pytest tests/unit_tests/backends/megatron/moe_replica`. The `*_gpu.py` files skip without GPUs.
+- **8 nodes (EP64)**: [Testing MoE expert replication on 8 nodes](moe-expert-replication-ep64-test.md) tests the 4-layer Muse Spark proxy at EP64. It gives the versions (Primus-Turbo [#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675) at `8b5a93e1`, rocSHMEM `e856fbb0`), the Primus-Turbo build with rocSHMEM, the data, and the `primus-cli slurm` launch with `NCCL_IB_QPS_PER_CONNECTION=1 NCCL_MAX_P2P_NCHANNELS=16`. Its method compares DeepEP with scopes `ep` and `node` in one allocation, in the order A B C C B A, with each arm's two runs as its noise. It also gives the loss gates and the two-node numbers of an earlier revision; those of this code are pending a two-node rerun. The configs are [`muse_Spark_Open_816B_A42B-BF16-4layer-8nodes-deepep-pretrain.yaml`](../../examples/megatron/configs/MI355X/muse_Spark_Open_816B_A42B-BF16-4layer-8nodes-deepep-pretrain.yaml) and [`muse_Spark_Open_816B_A42B-BF16-4layer-8nodes-replica-pretrain.yaml`](../../examples/megatron/configs/MI355X/muse_Spark_Open_816B_A42B-BF16-4layer-8nodes-replica-pretrain.yaml). The procedure has not run at any node count; only the configs were checked, by loading them on CPU.
+
 ## Limitations
 
 - With the EP communication overlap, routing whose skew changes from one micro-batch to the next (as in the R1 inference trace) gains nothing from `per_step` replicas: it runs about 3% slower than without replication with the default grouped GEMM schedule. The overlap already hides part of the wait for the busiest rank, the later micro-batches keep only part of the first one's gain, and planning still gathers the counts every step. Leave replication off for such routing.
