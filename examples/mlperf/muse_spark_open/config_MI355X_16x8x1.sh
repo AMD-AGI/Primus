@@ -3,8 +3,8 @@
 # Run on 16 x 8 MI355X (README.md, "Full model, 16 nodes"). The layout is the smallest the
 # Muse Spark memory check fits with the trainable vision tower: TP 8, PP 2, EP 64 (DP 8), about
 # 124 GB of model states per GPU (weights, grads, distributed-optimizer states; activations
-# not counted). The schedule is the pilots' (LR 5e-6 beat 1e-5); TARGET_ACCURACY waits for more
-# seeds.
+# not counted). The LR is the sweep's best (1.25e-6, of 1e-5 to 6.25e-7); TARGET_ACCURACY is not
+# set yet (proposed: 0.900 on the first 1,000 validation questions).
 export DGXSYSTEM=${DGXSYSTEM:-MI355X_16x8x1}
 export GPUS_PER_NODE=8
 export NNODES=${NNODES:-16}
@@ -28,7 +28,7 @@ export PRIMUS_NUM_LAYERS=62
 export PRIMUS_TRAIN_ITERS=${PRIMUS_TRAIN_ITERS:-540}
 export PRIMUS_MICRO_BATCH_SIZE=1
 export PRIMUS_GLOBAL_BATCH_SIZE=${PRIMUS_GLOBAL_BATCH_SIZE:-128}
-export PRIMUS_LR=${PRIMUS_LR:-5.0e-6}
+export PRIMUS_LR=${PRIMUS_LR:-1.25e-6}   # the LR sweep (README.md, "Full model, 16 nodes")
 export PRIMUS_MIN_LR=${PRIMUS_MIN_LR:-0.0}
 export PRIMUS_LR_WARMUP_ITERS=${PRIMUS_LR_WARMUP_ITERS:-10}
 export PRIMUS_EVAL_INTERVAL=${PRIMUS_EVAL_INTERVAL:-54}
