@@ -362,14 +362,16 @@ Sources are registered by `data/register.py` (`data.source` picks one, `data.pat
 | `synthetic_latents` | no dataset: random bf16 latents and text of the shape in `primus_diffusion_data.synthetic` (`latent_c`, `latent_t`, `latent_h`, `latent_w`, `text_len`, `text_dim`; `pooled_dim` selects the Flux layout and `latent_t` is then omitted; `per_step`, `device_resident`), for step-time and memory runs | no IO and no loader thread. The batch is a pure function of `(seed, dp_rank, step)`; with `per_step: false` (default) each rank builds one batch and reuses it (zero data cost), with `true` it draws a new batch every step on the host. `device_resident: true` (needs `per_step: false`) copies that one batch to the GPU once, same values, no per-step unpinned host copy. The video layout goes through the model's adapter like a `latents` batch; the Flux layout needs the Flux adapter. Shapes have no defaults. Wan 2.1 14B cells: `16 x 8 x 60 x 104` is 12,480 and `16 x 24 x 60 x 104` is 37,440 tokens per sample (text 512 x 4096); Flux schnell 256 x 256: `16 x 32 x 32`, text 256 x 4096, `pooled_dim: 768`. Position = batches handed out; resume checks seed, rank, batch size and shape |
 | `preference_pairs` | two `latents` datasets of the same prompts: `data.path` (chosen) and `data.rejected_path` (rejected) | for `dpo`; the batch gets `rejected_latents` (and `rejected_conditioning` when its embeddings differ). Both are read with the same `primus_diffusion_data` settings, so they must contain the same `.meta` file names in the same order: checked at construction (count, shape and name per sample), and again on every batch (bucket shape, prompts, latent shape). State and skip move both sources together |
 | `flux_precomputed`, `flux_precomputed_eval` | the MLPerf Flux arrow dataset (`load_from_disk`: `t5_encodings` `[256,4096]`, `clip_encodings` `[768]`, `mean` / `logvar` `[16,32,32]`, bf16; the validation set adds an integer `timestep` in 0..7, required) | registered by `models/flux/data.py` (imported with the `flux` model). Batch `{"latents", "conditioning", "mean", "logvar", "requires_posterior_sampling": True[, "timestep"]}` (the stock `flow_matching` objective refuses that marker: `latents` is the posterior mean, not a sample, so train with an objective that samples `mean` / `logvar`): the Flux adapter returns the packed, normalized posterior mean as `latents` and keeps `mean` / `logvar` in the batch for an objective that samples the posterior itself. Extra options: `sharding` (`default` | `contiguous`: rank `r` reads `[r*N/D, (r+1)*N/D)` in dataset order, no shuffle, `N % D == 0` checked, same order as native's contiguous sampler, resume by position, a different `dp_size` is refused), `prompt_dropout` + `empty_encodings_path` (`t5_empty.npy`, `clip_empty.npy`; dropout draws come from a generator seeded by `(training.seed, dp_rank, epoch, step)`, and the seed and rate are part of the resume fingerprint: deterministic and resumable, an intended difference from native's Python RNG), `pin_memory` (stacked tensors allocated pinned), `prefetch_to_device` (H2D copy and adapter in the prefetch thread on a side stream), `mlperf_counts` (assert 1,099,776 train / 29,696 validation samples), `eval_path` (the eval source: one pass, contiguous, every sample once; batch size `primus_diffusion_mlperf.eval_batch_size` when set). Defaults differ from native: `sharding` is `default` (set `contiguous` for MLPerf) and `drop_last` is true (native's DataLoader keeps the short last batch; no difference for the MLPerf counts with power-of-two data-parallel size x batch size). These keys are ignored by the other sources |
-| `online` | raw samples from a reader, encoded on the fly by a VAE and a text encoder | the mechanism only, tested with fake encoders; **no real-model route ships yet** (see below) |
+| `online` | raw samples from a reader (`primus_diffusion_data.online.clips_dir` + `captions`, or a `reader` callable), encoded on the fly by a VAE and a text encoder | the Wan batch layout (as `latents`). `primus_diffusion_data.online: {route: wan, model: <local pipeline dir>, ...}` selects the in-tree Wan route (`AutoencoderKLWan` + UMT5, `data/encoders.py`) and needs `normalize_latents: true` (checked); a `reader` / `vae` / `text_encoder` callable replaces its role. Unit-tested on the CPU (fake and tiny encoders); see "Online encoding" below |
+| `flux_online` | the same raw samples (images), encoded on the fly by `AutoencoderKL` + T5-XXL + CLIP-L | registered by `models/flux/online.py` (imported with the `flux` model); `primus_diffusion_data.online: {route: flux, ...}`, or callables (a VAE with `posterior(pixels)`, a text encoder with `encode_flux(prompts)`). Batch contract of `flux_precomputed` (`{"latents", "conditioning", "mean", "logvar", "requires_posterior_sampling": True}`), so the same Flux objective consumes it. `prompt_dropout` is refused (use `flux_precomputed`); `online.route` must be `flux` |
 
 Options (`primus_diffusion_data`): `batch_size` (1, per data-parallel rank), `seed` (0), `shuffle` (true), `bucketing`
 (`shape`|`none`), `sync_shapes` (true), `drop_last` (true), `carry_leftovers` (false), `epochs` (0 = endless), `prefetch`
 (2 batches, 0 = off), `read_threads` (4), `read_retries` (6), `retry_backoff_s` (1.0, doubles per attempt),
 `retry_backoff_max_s` (30), `adapter` (`auto`|`model`|`none`), `normalize_latents` (false), `split` (`train`),
 `text_len` (0 = the length of the first sample, 512 in the Wan cache; every batch is padded to it so shapes do not
-churn), `text_encoder_device` (`auto`|`cpu`, online), `reader` / `vae` / `text_encoder` (online).
+churn), `text_encoder_device` (`auto`|`cpu`, online), `reader` / `vae` / `text_encoder` (online), `online` (the in-tree
+encoder route: `route`, `model`, `clips_dir`, `captions`, ...; see `data/encoders.py`).
 
 **Batches.** Without a model adapter: `{"latents": [B,C,T,H',W'], "conditioning": {"text_embeds": [B,L,D], "text_mask":
 [B,L] bool}, "prompts": [str], "video_paths": [str], "bucket": (height, width, frames)}`. For `latents`, `text_mask` marks
@@ -422,14 +424,21 @@ raises the same error again (no hang, with or without prefetch); a new `iter()` 
 are never skipped (that would change the order). Read threads are daemon threads, closed with the iterator. The read path
 was validated on a local NVMe dataset, not a shared filesystem.
 
-**Online encoding (mechanism only).** `reader`, `vae`, `text_encoder` are `"pkg.module:callable"` called as
-`callable(config=..., device=...)`; contracts and the threading model (device bound in the prefetch thread, a dedicated
+**Online encoding.** `reader`, `vae`, `text_encoder` are `"pkg.module:callable"` called as
+`callable(config=..., device=...)` (or come from an in-tree route, below); contracts and the threading model (device bound in the prefetch thread, a dedicated
 CUDA stream with event synchronisation and `record_stream` on the consumer side; both streams share the GPU's compute, so a compute-saturating encoder gains nothing from overlap, a dedicated `torch.Generator` seeded from
 the batch's sample indices so sampled latents resume exactly and the global RNG is untouched) are in `data/online.py`.
 The encoders are resident frozen modules (a T5/UMT5-XXL in bf16 is about 10 GB per rank; `text_encoder_device: cpu` keeps
 it on the host). The Megatron-side `AutoencoderKL` (2D Flux image VAE) and `T5XXLEncoder` (no attention mask) do not fit
-Wan video or this contract and are **not** wrapped. Follow-up: the Wan route with `AutoencoderKLWan` and UMT5 (with the
-tokenizer attention mask) behind this contract.
+Wan video or this contract and are **not** wrapped.
+
+The in-tree routes (`primus_diffusion_data.online.route: wan | flux`) are in `data/encoders.py`: `AutoencoderKLWan` + UMT5
+(with the tokenizer attention mask) for Wan, `AutoencoderKL` + T5-XXL + CLIP-L for FLUX, loaded from the subfolders of a
+pipeline directory (`model`) or from per-component paths. Its module docstring is the reference for the options, for what is
+the same as AutoModel's preprocessing and what differs on purpose (the Wan VAE posterior is sampled, not its mean; the first
+`frames` frames of a clip, not an even spread; FLUX caches `mean` / `logvar`), for the defaults (FLUX `t5_max_length` is the
+tokenizer's 512, the MLPerf Flux data use 256; Wan `text_max_length` is 226) and for multi-rank runs (give `model` as a
+local directory, not a Hub id). Every rank loads its own copy of the encoders.
 
 ## Samplers, DPO and weight export
 
