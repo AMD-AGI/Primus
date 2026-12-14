@@ -359,7 +359,11 @@ tokenizer=None, scheduler=None)`; loading with the real VAE, text encoder and sc
 Presets (`examples/diffusion/configs/MI355X/`): `wan2.2_t2v_a14b_diffusers-pretrain.yaml` (encoded latents, `performance`
 policy and flash attention as the Wan 2.1 14B preset; low-noise expert via `overrides.model.config.stage`) and
 `wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml` (the counterpart of PAM's `wan2_2_t2v_a14b_480p29f-BF16-pretrain.yaml`:
-synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base variant like the other measurement recipes). Both presets set
+synthetic 16 x 8 x 60 x 104 latents, 2 samples per GPU; `conservative` base variant like the other measurement recipes);
+`wan2.2_t2v_a14b_diffusers-automodel-parity-480p29f-pretrain.yaml` is the same cell with the settings of the AutoModel recipe
+(`performance` policy, full AC of all blocks keeping the self-attention, fused qkv, FFN-up and fused FFN-down outputs,
+`reshard_after_forward: false`, bf16 reduce and all-gather incl. the root, `fused_qkv`, `patch_embed_linear`,
+`compile_head_tail`; opt-in keys, no other preset changes). Both presets set
 `primus_diffusion_parallel.activation_checkpointing: true`. AC is expected to be needed for Wan 2.2 A14B on one 288 GB
 GPU (no run with AC off has been made); it costs some step time.
 
