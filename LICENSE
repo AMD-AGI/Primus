@@ -51,6 +51,12 @@ Primus uses or references the following third-party projects:
    - Note: the gfx1250 FlyDSL KDA kernels in primus/backends/megatron/core/transformer/kimi_k3/kda_kernels/_flydsl_gfx1250/
      (chunk.py and the bwd_*, fwd_* and cumsum kernels) follow fla's KDA and gated delta rule kernels (0.5.2).
 
+7. MoonEP
+   - License: MIT License (Moonshot AI)
+   - Repository: https://github.com/MoonshotAI/MoonEP
+   - Note: plan_moonep and _moonep_alloc in primus/backends/megatron/core/transformer/moe/replica/planner.py
+     follow MoonEP's planning allocation (tests/planning_reference.py at d86fda40).
+
 User must comply with the respective licenses of these third-party projects when using or distributing Primus.
 
 --------------------------------------------------------------------------------
