@@ -45,9 +45,9 @@ MaxText (JAX) backend.
 
 | | |
 | --- | --- |
-| Image ID | `7c44f814c210` |
+| Image ID | `60855df0aa02` |
 | Built | 2026-12-11 |
-| Size | 36.2 GB |
+| Size | 53.0 GB |
 | Manifest | `3ef3cce5d61c3588bccd3a68b5c4b45e3efaa906` |
 | Dockerfile | [`Dockerfile.jax-v26.11`](https://github.com/AMD-AGI/Primus/blob/main/.github/workflows/docker-release/Dockerfile.jax-v26.11) |
 
@@ -127,7 +127,7 @@ Since v26.10, MaxText moved from ROCm/maxtext `release/v26.10` (`2fb48f50`) to t
 | RCCL | 2.32.3 | 2.32.7 |
 | Optax / Orbax / Grain / tensorstore | 0.2.9 / 0.12.11 / 0.2.18 / 0.1.86 | 0.2.9 / 0.12.13 / 0.2.18 / 0.1.87 |
 | MaxText | 2fb48f50 | 57de8f3d |
-| Image size | 56.2 GB | 36.2 GB |
+| Image size | 56.2 GB | 53.0 GB |
 
 ---
 
