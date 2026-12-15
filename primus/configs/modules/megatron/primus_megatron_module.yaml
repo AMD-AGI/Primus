@@ -92,6 +92,10 @@ patch_moe_overlap: false
 
 # perf
 pp_warmup: false # set to true to decrease iter-1 time when using pp
+# With check_for_nan_in_loss_and_grad and rerun_mode disabled: read the NaN / Inf checks of
+# the step's losses and grad buckets with one host sync before the optimizer step, instead
+# of one sync per check. A NaN / Inf still raises the same error before the update.
+defer_nan_check: false
 # Per-step logging without NCCL barriers/broadcasts or device-wide syncs: the interval
 # timer's barrier and the single-node log forwarding run on a gloo group, the interval
 # timer syncs the compute stream only, and training_log's zero accumulators need no host
@@ -108,6 +112,22 @@ light_log_sync: false
 # describe the latest step. Not supported with MoE, MTP, the DSA indexer loss or RL
 # (training_log reads their trackers).
 light_log_sync_events: false
+# DDP head buckets (all off by default).
+# ddp_head_bucket_size > 0: cut the first-forward parameters into DDP buckets of
+# ddp_head_bucket_size, *ramp, *ramp^2, ... elements up to the bucket size, then full
+# buckets, so the partial remainder bucket lands at the tail. ramp must be > 1. Only the
+# bucket boundaries move. The per-bucket distributed-optimizer checkpoint format (the default,
+# dist_ckpt_optim_fully_reshardable unset) records bucket sizes: a checkpoint saved with
+# other ddp_head_bucket_size / ddp_head_bucket_ramp values (or ddp_bucket_size) fails to
+# load. Set dist_ckpt_optim_fully_reshardable: true to resume across a change.
+ddp_head_bucket_size: 0
+ddp_head_bucket_ramp: 1.4
+# With overlap_param_gather: dispatch the param all-gathers of the first N bucket groups
+# of each model chunk (dense and expert-parallel groups counted separately), in forward
+# order; -1 = all; 0 = off. They start at the end of the optimizer step instead of from
+# the next forward's pre-hooks. Refused with overlap_param_gather_with_optimizer_step,
+# warmup_train_steps > 0, qk_clip and reuse_grad_buf_for_mxfp8_param_ag.
+ddp_param_gather_after_optimizer: 0
 
 # tool
 dump_pp_data: false
@@ -134,6 +154,16 @@ dataloader_concurrent_worker_start: false
 # Energon data order (WorkerConfig.seed_offset) for the training set only;
 # validation always uses 0. 0 is Energon's default and the previous behaviour.
 energon_seed_offset: 0
+
+# ===== MoE token dedup =====
+# (ported from ROCm/Megatron-LM PR #165; all-to-all dispatcher only, i.e.
+# moe_token_dispatcher_type: alltoall with use_turbo_deepep: false, dropless routing)
+# Send one All-to-All row per unique (token, destination EP rank) instead of one per
+# (token, expert); the combine direction is deduplicated the same way. No-op at EP=1.
+moe_token_dedup: false
+# Apply the routing weights in the dedup combine's reduce kernel instead of inside the
+# experts (which then run with unit weights). Numerically equivalent; off by default.
+moe_token_dedup_weighted_combine: false
 
 # Control the force load balancing type for the MoE router.
 # If set to "even", the router will force the load balancing to be even.

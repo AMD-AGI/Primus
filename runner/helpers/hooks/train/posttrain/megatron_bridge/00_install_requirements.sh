@@ -6,6 +6,11 @@
 ###############################################################################
 set -euo pipefail
 
+if [[ "${PRIMUS_SKIP_PIP:-0}" == "1" ]]; then
+  echo "[INFO] PRIMUS_SKIP_PIP=1: using image-installed Megatron-Bridge dependencies"
+  exit 0
+fi
+
 # Install Megatron-Bridge dependencies
 echo "[+] Installing Megatron-Bridge dependencies..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

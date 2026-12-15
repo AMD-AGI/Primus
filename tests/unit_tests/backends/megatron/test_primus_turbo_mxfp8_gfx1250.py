@@ -121,6 +121,49 @@ def test_mxfp8_wgrad_follows_the_switches(turbo, monkeypatch, flag, fusion):
     assert grouped is flag and main_grad is (experts if flag else dense).main_grad
 
 
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize("fusion", [True, False])
+def test_mxfp8_dense_wgrad_follows_turbo_gemm_wgrad_accum_fusion(turbo, monkeypatch, flag, fusion):
+    """turbo_gemm_wgrad_accum_fusion, when set, decides the dense linears' MXFP8 wgrad fusion whatever
+    gradient_accumulation_fusion says; the experts keep their own switch."""
+    args = SimpleNamespace(turbo_gemm_wgrad_accum_fusion=flag, turbo_grouped_gemm_wgrad_accum_fusion=False)
+    monkeypatch.setattr(primus_turbo_ext, "get_args", lambda: args)
+    config = SimpleNamespace(gradient_accumulation_fusion=fusion)
+    assert _fuse_wgrad_accum_pattern(config, _weight()) == ("megatron" if flag else None)
+    assert _fuse_wgrad_accum_pattern(config, _weight((2, 8, 8)), grouped=True) is None
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_turbo_gemm_wgrad_accum_fusion_leaves_bf16_linears_alone(turbo, monkeypatch, flag):
+    """Without a Turbo FP8 / FP4 autocast (a BF16 linear, e.g. the LM head) gradient_accumulation_fusion decides."""
+    monkeypatch.setattr(PrimusTurboLowPrecisionGlobalStateManager, "PRIMUS_TURBO_FP8_ENABLED", False)
+    args = SimpleNamespace(turbo_gemm_wgrad_accum_fusion=flag)
+    monkeypatch.setattr(primus_turbo_ext, "get_args", lambda: args)
+    assert _fuse_wgrad_accum_pattern(SimpleNamespace(gradient_accumulation_fusion=False), _weight()) is None
+
+
+def test_weight_grad_bridge_allocates_no_gradient_for_the_transposed_copy(monkeypatch):
+    """The transposed weight copy only feeds the forward GEMM: the bridge's backward must not have autograd zero a
+    weight-sized gradient for it (it did, on every backward of every bridged weight)."""
+    monkeypatch.setattr(primus_turbo_ext, "_is_gfx1250", lambda: False)
+    weight = _weight((24, 40), torch.float32, device="cuda")  # the bridge's dummy wgrad is on the GPU
+    q, q_t = torch.randn(24, 40, device="cuda"), torch.randn(40, 24, device="cuda")
+    x = torch.randn(6, 40, device="cuda", requires_grad=True)
+    bridged_x, pair = _bridge_weight_grad(x, weight, PrimusTurboQuantizedTensorPair(data=q, data_t=q_t))
+    out = bridged_x @ pair.data.t()  # the forward GEMM would read pair.data_t; only pair.data gets a gradient
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True) as prof:
+        out.sum().backward()
+    zeroed = [
+        e
+        for e in prof.events()
+        if e.name in ("aten::zeros", "aten::zero_")
+        and e.input_shapes
+        and list(e.input_shapes[0]) in ([40, 24],)
+    ]
+    assert not zeroed, f"weight-sized zero gradients: {[e.name for e in zeroed]}"
+    assert weight.grad_added_to_main_grad and torch.count_nonzero(weight.main_grad) > 0
+
+
 @pytest.mark.parametrize("case", ["other_arch", "turbo_says_no", "turbo_cannot_be_asked", "no_main_grad"])
 def test_mxfp8_wgrad_keeps_the_separate_add(turbo, monkeypatch, case):
     weight = _weight()
