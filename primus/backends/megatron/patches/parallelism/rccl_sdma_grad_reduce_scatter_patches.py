@@ -147,6 +147,14 @@ def make_grad_and_param_buffer_init(original):
     return wrapped
 
 
+def _expert_grad_reduce_fp8_takes(bucket_group) -> bool:
+    """Whether ``expert_grad_reduce_fp8`` (installed inside this wrapper) reduces this bucket group."""
+    import sys
+
+    impl = sys.modules.get("primus.backends.megatron.core.distributed.expert_grad_reduce_fp8")
+    return impl is not None and impl.STATE.enabled and impl.is_expert_group(bucket_group)
+
+
 def make_start_grad_sync(original):
     """Build the RCCL CE replacement for Megatron's gradient ReduceScatter."""
     from megatron.core.distributed.param_and_grad_buffer import shard_buffer
@@ -164,6 +172,7 @@ def make_start_grad_sync(original):
             and not force_all_reduce
             and self.ddp_config.num_distributed_optimizer_instances == 1
             and not getattr(self.ddp_config, "reduce_scatter_with_fp32_accumulation", False)
+            and not _expert_grad_reduce_fp8_takes(self)
             and len(self.buckets) > 0
             and all(is_direct_param_buffer(bucket.grad_data) for bucket in self.buckets)
         )
