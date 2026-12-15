@@ -38,6 +38,7 @@ the default rule, unchanged.
 | `balance` | `even`, `cost` | `even` | How the blocks that no key fixed are spread. `even` is the rule above. `cost` minimises the heaviest stage, by forward FLOPs of the blocks, the first stage's embedders and the last stage's output layers; among the layouts with that heaviest stage it makes the loads as even as possible, and a remaining tie goes as in `even`. With equal block costs `cost` gives the `even` layout, and the first and last stage stay the lighter ones. |
 | `prologue_cost` | `auto` or a number >= 0 | `auto` | With `balance: cost`: weight of the stage-0 embedders in block-equivalents (the mean block is 1). `auto` takes the model's own count. |
 | `epilogue_cost` | `auto` or a number >= 0 | `auto` | The same for the output layers on the last stage. |
+| `build` | `auto`, `meta`, `full` | `auto` | How a rank builds its model. `meta` (and `auto`, when the model and checkpoint allow it): the model is built on the `meta` device, the build hooks and the pipeline trim run on it, and only the stage's own parameters are allocated and filled afterwards, so a rank never holds the whole model (host or device). Random init is seeded per module name (and per global expert), so the weights are the same for every pipeline degree, split and expert-parallel degree; a pretrained load reads only the owned tensors of a local safetensors directory (and, for expert weights, the rank's rows and columns). `auto` builds in full (with a warning) for a hub id or a `.bin` checkpoint, `meta` refuses them. `full` is the whole-model build followed by the trim. Wan takes `model.config.arch` + `seed` for a random-init model; the Wan 2.2 A14B class builds in full. |
 | `virtual_stages` | `1` | `1` | Model chunks per rank (interleaved / virtual pipeline). Only 1 is accepted; any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
 
 ```yaml
@@ -49,7 +50,7 @@ the default rule, unchanged.
 ```
 
 Costs are forward FLOPs of the linear and convolution layers of each block, read from the module shapes (no data, works on
-a `meta` model); attention matmuls are not counted, and a model can provide a `pp_block_costs()` method (no arguments, returns a `PpCosts`) when its blocks
+a `meta` model; the Nucleus-Image MoE provides its own `pp_block_costs()`: active experts only, plus the all-to-all bytes per token the setup report prints, and the report divides expert weights by the expert-parallel size times `ep_shard`); attention matmuls are not counted, and a model can provide a `pp_block_costs()` method (no arguments, returns a `PpCosts`) when its blocks
 differ in more than their linear layers. `balance: cost` is refused for blocks whose parameters sit mostly in 3-D tensors the
 counter cannot see (expert weights run by bmm / grouped_mm) unless the model provides `pp_block_costs()`. `split` and the layout keys
 are refused without `pp_size > 1` (`schedule` and `stage_metadata` are ignored without PP); `split` together with `first_stage_blocks` / `last_stage_blocks` / `balance` /

@@ -157,6 +157,17 @@ class NucleusConditioningAdapter(QwenImageConditioningAdapter):
         return latents, cond
 
 
+def _active_experts_per_token(layer) -> float:
+    """Routed experts one token runs through: the capacity factor of an expert-choice layer (the average number of experts
+    that pick a token), ``top_k`` of a token-choice layer."""
+    for name in ("capacity_factor", "top_k"):
+        value = getattr(layer, name, None)
+        if value:
+            return float(value)
+    cfg = getattr(layer, "cfg", None) or getattr(getattr(layer, "gate", None), "cfg", None)
+    return float(getattr(cfg, "top_k", 1) or 1)
+
+
 def nucleus_stage_forward(
     model, blocks, carry, shape, first, last, *, img_shapes, encoder_hidden_states_mask=None
 ):
@@ -227,6 +238,9 @@ def nucleus_stage_kwargs(model, latents, timestep, conditioning):
 class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTransformer2DModel):
     INTERFACE_VERSION = 1
     capabilities = Capabilities(ep=True, pp=True)
+    #: the packed expert weights are drawn from ``N(0, expert_init_std)`` per global expert (``meta_build.init_experts``)
+    expert_init_std = EXPERT_INIT_STD
+    expert_weight_names = EXPERT_WEIGHTS
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter."""
@@ -285,6 +299,39 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             stage_kwargs=nucleus_stage_kwargs,
         )
 
+    def pp_block_costs(self):
+        """Analytic per-block costs for ``balance: cost``: forward FLOPs of one token with the **active** experts only (the
+        packed expert weights are 3-D parameters the default count cannot see), and the bytes one token moves through the
+        expert-parallel all-to-alls (dispatch + combine, at the activation width of 2 bytes). Total parameters, which decide memory,
+        are counted from the modules by the layout report. Shapes only: works on a meta model."""
+        from primus.backends.diffusion.diffusers.metrics.flops import layer_flops
+
+        blocks = self.transformer_blocks
+        blocks = list(blocks.values()) if isinstance(blocks, nn.ModuleDict) else list(blocks)
+        flops, a2a = [], []
+        for block in blocks:
+            f = float(sum(layer_flops(m, 1) for m in block.modules()))
+            moved = 0.0
+            for layer in (m for m in block.modules() if isinstance(m, NucleusMoELayer)):
+                experts = layer.experts
+                per_expert = 2.0 * sum(
+                    getattr(experts, n).numel() // experts.num_experts for n in EXPERT_WEIGHTS
+                )
+                active = _active_experts_per_token(layer)
+                f += active * per_expert
+                moved += (
+                    2.0 * active * 2 * experts.gate_up_proj.shape[1]
+                )  # dispatch + combine, bf16, hidden wide
+            flops.append(f)
+            a2a.append(moved)
+        from primus.backends.diffusion.diffusers.distributed.pp_layout import PpCosts
+
+        def part(names):
+            return float(sum(layer_flops(m, 1) for n in names for m in getattr(self, n).modules()))
+
+        plan = self.pp_plan()
+        return PpCosts(tuple(flops), part(plan.prologue), part(plan.epilogue), tuple(a2a))
+
     def ep_plan(self):
         """The MoE layers (``img_mlp`` of every block the dense/MoE strategy made a MoE block), found by type so an
         activation-checkpoint wrapper around a block does not hide them."""
@@ -302,14 +349,29 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             seed = int(torch.randint(0, 2**31 - 1, (1,)))
         init_experts_by_global_index(self.ep_plan(), int(seed), EXPERT_INIT_STD, EXPERT_WEIGHTS)
 
+    @staticmethod
+    def _check_prediction_width(model) -> None:
+        if model.proj_out.out_features != model.img_in.in_features:
+            raise ValueError(
+                f"model.config.arch: the prediction is {model.proj_out.out_features} wide per token "
+                f"(patch_size^2 x out_channels = {model.config.patch_size}^2 x {model.out_channels}) but the packed latents "
+                f"are in_channels = {model.img_in.in_features}: the flow-matching target would not match (set out_channels "
+                f"to in_channels / patch_size^2 = {model.img_in.in_features // model.config.patch_size ** 2})"
+            )
+
     @classmethod
-    def load(cls, config, torch_dtype=None, ep_slice=None) -> "PrimusNucleusMoEImageTransformer":
+    def load(cls, config, torch_dtype=None, ep_slice=None, meta=False) -> "PrimusNucleusMoEImageTransformer":
         """Build the model from ``model.config``.
 
         * ``load_from_pretrained_path`` set: ``from_pretrained`` on a diffusers-format directory or hub id (``arch`` and
           ``seed`` are rejected: the weights come from the checkpoint).
         * otherwise a random-init model: ``arch`` (diffusers constructor overrides; the stock defaults are the 24-layer,
           128-expert model) and ``seed`` (required: every rank must draw the same weights, the experts included).
+
+        ``meta`` (the trainer under ``pp_size > 1``; ``True`` or ``"meta"`` = strict): build on the meta device (the experts
+        as the local slice under ``ep_slice``) and let the build hooks allocate and fill only the stage's blocks; the random
+        init is then per module and per global expert (``models/meta_build.py``), the same for any pipeline layout. A checkpoint
+        that is not a local safetensors directory is built in full unless ``meta == "meta"``.
         """
         path = config.get("load_from_pretrained_path")
         if path:
@@ -320,6 +382,15 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 )
             subfolder = resolve_subfolder(path, config.get("subfolder"))
             kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
+            if meta:
+                from primus.backends.diffusion.diffusers.models import meta_build
+
+                context = (lambda: local_experts(*ep_slice)) if ep_slice is not None else None
+                model = meta_build.pretrained_on_meta(
+                    cls, path, subfolder, torch_dtype, meta, ep_slice=ep_slice, context=context
+                )
+                if model is not None:
+                    return model
             if ep_slice is not None:
                 directory = os.path.join(path, subfolder) if subfolder else path
                 files = _checkpoint_files(directory) if os.path.isdir(directory) else None
@@ -337,16 +408,22 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 "model.config.seed is required for a random-init Nucleus-Image model (every rank must draw the same "
                 "weights, the experts included)"
             )
+        if meta:
+            from primus.backends.diffusion.diffusers.models import meta_build
+
+            def factory():
+                with local_experts(*ep_slice) if ep_slice is not None else contextlib.nullcontext():
+                    return cls(**dict(config.get("arch") or {}))
+
+            model = meta_build.build_on_meta(
+                factory, meta_build.MetaBuild(seed=int(seed), ep_slice=ep_slice), torch_dtype
+            )
+            cls._check_prediction_width(model)
+            return model
         torch.manual_seed(int(seed))
         with local_experts(*ep_slice) if ep_slice is not None else contextlib.nullcontext():
             model = cls(**dict(config.get("arch") or {}))
-        if model.proj_out.out_features != model.img_in.in_features:
-            raise ValueError(
-                f"model.config.arch: the prediction is {model.proj_out.out_features} wide per token "
-                f"(patch_size^2 x out_channels = {model.config.patch_size}^2 x {model.out_channels}) but the packed latents "
-                f"are in_channels = {model.img_in.in_features}: the flow-matching target would not match (set out_channels "
-                f"to in_channels / patch_size^2 = {model.img_in.in_features // model.config.patch_size ** 2})"
-            )
+        cls._check_prediction_width(model)
         model.init_experts(int(seed))
         if torch_dtype is not None:
             model = model.to(torch_dtype)

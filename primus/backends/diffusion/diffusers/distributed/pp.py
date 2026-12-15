@@ -100,6 +100,7 @@ options.declare(
     "balance",  # "even" (default) | "cost" (balance the forward FLOPs of the stages)
     "prologue_cost",  # "auto" (default) | block-equivalents the first stage's embedders weigh in balance: cost
     "epilogue_cost",  # "auto" (default) | block-equivalents the last stage's output layers weigh in balance: cost
+    "build",  # "auto" (default) | "meta" | "full": how the model is built (meta: only the stage's blocks are allocated)
 )
 #: the stage split and the layout keys: they only mean something with ``parallelism.pp_size > 1`` and are refused without
 #: it (``schedule`` and ``stage_metadata`` are ignored without PP)
@@ -111,7 +112,9 @@ LAYOUT_KEYS = (
     "balance",
     "prologue_cost",
     "epilogue_cost",
+    "build",
 )
+BUILDS = ("auto", "meta", "full")
 
 SCHEDULES = ("1f1b", "gpipe")
 STAGE_METADATA = ("static", "dynamic")
@@ -190,6 +193,16 @@ class PpConfig:
         )
 
 
+def build_mode() -> str:
+    """``primus_diffusion_pp.build``: ``auto`` (default: build on the meta device when the model and checkpoint allow it,
+    otherwise in full with a warning), ``meta`` (meta or refuse) or ``full`` (the whole model on every rank, then the trim).
+    """
+    mode = options.string(f"{SECTION}.build", "auto").lower()
+    if mode not in BUILDS:
+        raise ValueError(f"{SECTION}.build must be one of {BUILDS}, got {mode!r}")
+    return mode
+
+
 def _log_rank_0(message: str) -> None:
     """Setup log line (rank 0; never fails the run). Goes through the Primus rank-0 logger when it is available, else
     through this module's logger; never both (a line would print twice)."""
@@ -226,6 +239,7 @@ def validate_pp(
         return
     where = f"parallelism.pp_size: {pp}"
     cfg = PpConfig.from_options()
+    build_mode()  # a bad value fails at setup
     # the layout conflicts that need no block count fail here, before the model is built
     check_layout_keys(cfg, explicit_balance=options.explicit(f"{SECTION}.balance"))
     if cp > 1:
@@ -339,6 +353,7 @@ def trim_to_stage(
     cfg: Optional[PpConfig] = None,
     shard: int = 1,
     reshard_after_forward: bool = False,
+    expert_shard: Optional[int] = None,
 ) -> Any:
     """Drop what stage ``pp_rank`` does not own and install the stage forward. Same module object, same names.
 
@@ -346,14 +361,77 @@ def trim_to_stage(
     ``split``); ``balance: cost`` takes the block costs from the full model, before it is trimmed. ``model.pp_layout`` is
     the layout, ``model.pp_layout_report`` the setup report lines (``shard`` is the FSDP shard degree they project
     memory with; ``reshard_after_forward`` is the resolved FSDP setting, which decides whether the report counts the gathered
-    copies)."""
+    copies; ``expert_shard`` is the expert-parallel size that divides the expert weights, default ``shard``).
+    Works on a model built on the ``meta`` device (nothing is allocated before the trim)."""
+    return trim_to_stages(
+        model, (pp_rank,), pp, split, cfg, shard, reshard_after_forward, expert_shard, install_forward=True
+    )
+
+
+def virtual_stage_ids(pp: int, virtual: int, rank: int, schedule: str = "looped") -> List[int]:
+    """The stages (of ``pp * virtual``) the virtual rank ``rank`` of a ``pp``-rank pipeline holds: ``looped`` (the
+    interleaved schedules: chunk ``c`` is stage ``c * pp + rank``) or ``v`` (the V-shaped zero-bubble placement: stages
+    ``rank`` and ``2 * pp - 1 - rank``, two chunks)."""
+    if pp < 1 or virtual < 1 or not 0 <= rank < pp:
+        raise ValueError(f"virtual rank {rank} of a pipeline of {pp} ranks x {virtual} chunks does not exist")
+    if schedule == "looped":
+        return [c * pp + rank for c in range(virtual)]
+    if schedule == "v":
+        if virtual != 2:
+            raise ValueError(f"the V placement has exactly 2 chunks per rank, got virtual_stages {virtual}")
+        return [rank, 2 * pp - 1 - rank]
+    raise ValueError(f"virtual stage placement must be 'looped' or 'v', got {schedule!r}")
+
+
+def build_virtual_stage(
+    model: Any,
+    pp: int,
+    virtual: int,
+    rank: int,
+    cfg: Optional[PpConfig] = None,
+    schedule: str = "looped",
+    shard: int = 1,
+    expert_shard: Optional[int] = None,
+) -> Any:
+    """Keep only the chunks of virtual rank ``rank`` of a ``pp`` x ``virtual`` layout, on a world of one stage (the slice
+    runner's build): the prologue only if the rank owns stage 0, the epilogue only if it owns the last stage; the blocks
+    keep their full-model names. ``model`` is normally built on ``meta`` (then materialised, with the seeded init the weights
+    equal the full model's). No stage forward is installed (the runner drives the chunks)."""
+    return trim_to_stages(
+        model,
+        virtual_stage_ids(pp, virtual, rank, schedule),
+        pp * virtual,
+        None,
+        cfg,
+        shard,
+        False,
+        expert_shard,
+        install_forward=False,
+    )
+
+
+def trim_to_stages(
+    model: Any,
+    stages: Sequence[int],
+    n_stages: int,
+    split: Optional[Sequence[int]] = None,
+    cfg: Optional[PpConfig] = None,
+    shard: int = 1,
+    reshard_after_forward: bool = False,
+    expert_shard: Optional[int] = None,
+    install_forward: bool = True,
+) -> Any:
+    """:func:`trim_to_stage` for a rank that holds several stages of the ``n_stages``-stage layout (virtual stages)."""
     plan = model.pp_plan() if hasattr(model, "pp_plan") else None
     if plan is None:
         raise ValueError(
             f"{type(model).__name__} has no pp_plan(): it cannot run with parallelism.pp_size > 1"
         )
-    if getattr(model, "pp_stage", None) is not None:
+    if getattr(model, "pp_stage", None) is not None or getattr(model, "pp_stages", None) is not None:
         raise ValueError("the model is already a pipeline stage")
+    stages = sorted(set(stages))
+    if not stages or stages[0] < 0 or stages[-1] >= n_stages:
+        raise ValueError(f"stages {stages} are not in a layout of {n_stages} stages")
     names = _block_lists(plan)
     lists = [getattr(model, n, None) for n in names]
     for name, blocks in zip(names, lists):
@@ -376,13 +454,14 @@ def trim_to_stage(
         _LOG.debug("pipeline layout report: block statistics unavailable", exc_info=True)
     if cfg.balance == "cost" and stats is not None:
         check_costs_visible(stats)
-    layout = resolve_layout(n_blocks, pp, cfg, None if stats is None else stats.costs)
+    layout = resolve_layout(n_blocks, n_stages, cfg, None if stats is None else stats.costs)
     report = (
-        layout_report(layout, stats, cfg, shard, cfg.schedule, reshard_after_forward)
+        layout_report(layout, stats, cfg, shard, cfg.schedule, reshard_after_forward, expert_shard)
         if stats is not None
         else []
     )
-    first, last = pp_rank == 0, pp_rank == pp - 1
+    first, last = stages[0] == 0, stages[-1] == n_stages - 1
+    owned = sorted(g for k in stages for g in layout[k])
     # the whole-model FLOPs for the throughput metrics: the trimmed stage counts only its own layers, so count on a meta copy of the full model
     full_flops = None
     if hasattr(type(model), "from_config") and hasattr(model, "config"):
@@ -390,22 +469,24 @@ def trim_to_stage(
             full_flops = type(model).from_config(model.config).flops_per_sample
     offset = 0
     for name, blocks in zip(names, lists):
-        kept = {
-            str(g - offset): blocks[g - offset] for g in layout[pp_rank] if offset <= g < offset + len(blocks)
-        }
+        kept = {str(g - offset): blocks[g - offset] for g in owned if offset <= g < offset + len(blocks)}
         setattr(model, name, torch.nn.ModuleDict(kept))
         offset += len(blocks)
     for name in plan.prologue if not first else ():
         delattr(model, name)
     for name in plan.epilogue if not last else ():
         delattr(model, name)
+    if install_forward:
+        pp_rank = stages[0]
 
-    def stage_forward(*carry, shape, **extra):
-        stage_blocks = [b for n in names for b in getattr(model, n).values()]
-        return plan.forward(model, stage_blocks, carry, shape, first, last, **extra)
+        def stage_forward(*carry, shape, **extra):
+            stage_blocks = [b for n in names for b in getattr(model, n).values()]
+            return plan.forward(model, stage_blocks, carry, shape, first, last, **extra)
 
-    model.forward = stage_forward
-    model.pp_stage = (pp_rank, pp)
+        model.forward = stage_forward
+        model.pp_stage = (pp_rank, n_stages)
+    else:
+        model.pp_stages = tuple(stages)
     model.pp_layout = layout
     model.pp_layout_report = report
     if full_flops is not None:
@@ -431,8 +512,16 @@ class PpBuildHook:
         reshard = sharding_from_options() != "zero2" and options.flag(
             "primus_diffusion_parallel.reshard_after_forward", True
         )
+        # expert weights are sharded over the expert-parallel size x ep_shard (= the expert fold), not over dp_shard alone
+        ep = pm.dims.ep_fold_size if pm.dims.ep > 1 else None
         model = trim_to_stage(
-            model, pm.pp_rank, pm.dims.pp, cfg=cfg, shard=pm.dims.dp_shard, reshard_after_forward=reshard
+            model,
+            pm.pp_rank,
+            pm.dims.pp,
+            cfg=cfg,
+            shard=pm.dims.dp_shard,
+            reshard_after_forward=reshard,
+            expert_shard=ep,
         )
         if pm.rank == 0:
             for line in model.pp_layout_report:
