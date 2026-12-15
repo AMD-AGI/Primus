@@ -29,6 +29,9 @@ CASES = {
     "nucleus_pp4_ep2": dict(world=8, pp=4, ep=2, M=4, model="nucleus"),
     "wan_pp2_fsdp2": dict(world=4, pp=2, ep=1, M=2, model="wan"),
     "wan_pp4_fsdp2": dict(world=8, pp=4, ep=1, M=2, model="wan"),
+    # dp 3: dim-0 shards of 32 rows are 11 / 11 / 10 (uneven, none empty); activation checkpointing renames every block's parameters
+    "wan_pp2_fsdp3_ac": dict(world=6, pp=2, ep=1, M=2, model="wan", ac=True),
+    "nucleus_pp2_ep2_ac": dict(world=4, pp=2, ep=2, M=2, model="nucleus", ac=True),
 }
 WAN_ARCH_LAYERS = 8
 
