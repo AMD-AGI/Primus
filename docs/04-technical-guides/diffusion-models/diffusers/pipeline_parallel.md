@@ -22,6 +22,55 @@ modules:
         stage_metadata: static  # static (default) | dynamic
 ```
 
+### Stage layout: less work on the first and last stage
+
+By default the blocks are spread as evenly as possible (the remainder goes to the middle stages first, then stage 0,
+then the last stage). The first stage also holds the embedders and keeps the most micro-batches in flight, the last
+stage holds the output layers and the loss, so a lighter first or last stage often balances memory or time better.
+`resolve_layout` (`distributed/pp_layout.py`) turns these keys into the block ranges; with none of them set the layout is
+the default rule, unchanged.
+
+| Key (`primus_diffusion_pp.`) | Values | Default | Meaning |
+|---|---|---|---|
+| `split` | list of `pp_size` block counts | unset | Explicit blocks per stage. Wins over every other layout key; combining it with `first_stage_blocks` / `last_stage_blocks`, `balance` (even an explicit `even`) or `prologue_cost` / `epilogue_cost` is refused at setup. |
+| `first_stage_blocks` | integer >= 1 | unset | Fix the number of blocks on stage 0 (Megatron's `decoder_first_pipeline_num_layers`); the other stages share the rest as `balance` says. |
+| `last_stage_blocks` | integer >= 1 | unset | The same for the last stage. With `pp_size: 2` the two must add up to the block count. |
+| `balance` | `even`, `cost` | `even` | How the blocks that no key fixed are spread. `even` is the rule above. `cost` minimises the heaviest stage, by forward FLOPs of the blocks, the first stage's embedders and the last stage's output layers; among the layouts with that heaviest stage it makes the loads as even as possible, and a remaining tie goes as in `even`. With equal block costs `cost` gives the `even` layout, and the first and last stage stay the lighter ones. |
+| `prologue_cost` | `auto` or a number >= 0 | `auto` | With `balance: cost`: weight of the stage-0 embedders in block-equivalents (the mean block is 1). `auto` takes the model's own count. |
+| `epilogue_cost` | `auto` or a number >= 0 | `auto` | The same for the output layers on the last stage. |
+| `virtual_stages` | `1` | `1` | Model chunks per rank (interleaved / virtual pipeline). Only 1 is accepted; any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
+
+```yaml
+      parallelism:
+        pp_size: 4
+      primus_diffusion_pp:
+        first_stage_blocks: 8   # stage 0: 8 blocks
+        last_stage_blocks: 8    # last stage: 8 blocks; the 24 others are split evenly over stages 1 and 2
+```
+
+Costs are forward FLOPs of the linear and convolution layers of each block, read from the module shapes (no data, works on
+a `meta` model); attention matmuls are not counted, and a model can provide a `pp_block_costs()` method (no arguments, returns a `PpCosts`) when its blocks
+differ in more than their linear layers. `balance: cost` is refused for blocks whose parameters sit mostly in 3-D tensors the
+counter cannot see (expert weights run by bmm / grouped_mm) unless the model provides `pp_block_costs()`. The layout keys are
+refused without `pp_size > 1`; `split` together with `first_stage_blocks` / `last_stage_blocks` / `balance` /
+`prologue_cost` / `epilogue_cost`, and `prologue_cost` / `epilogue_cost` without `balance: cost`, fail at setup; a split of the
+wrong length or sum, a stage with no block and `first_stage_blocks` + `last_stage_blocks` leaving a stage empty fail once the
+block count is known.
+
+`examples/diffusion/configs/MI355X/pp/wan2.1_t2v_14b_diffusers-pp4_dp2_m8-lightends.yaml` is the example above (8/12/12/8
+blocks of Wan 14B; Wan's blocks are all alike, so `balance: cost` would give the same layout). At setup rank 0 logs one
+line per stage with its blocks, parameters, share of the FLOPs and a memory projection (arithmetic, activations not
+included; it follows the resolved `reshard_after_forward`, and the pipeline default `false` keeps the gathered copies in
+it). The lines below are the output of `layout_report` for the 14B config, computed on a `meta` model on CPU with
+`shard 2` (they are not a measurement):
+
+```
+  stage 0: blocks 0-7 (8), params 3.044B, FLOP share 21.3%, projected memory 42.6 GB, micro-batches in flight <=4
+  stage 1: blocks 8-19 (12), params 4.217B, FLOP share 29.5%, projected memory 59.0 GB, micro-batches in flight <=3
+  stage 2: blocks 20-31 (12), params 4.217B, FLOP share 29.5%, projected memory 59.0 GB, micro-batches in flight <=2
+  stage 3: blocks 32-39 (8), params 2.811B, FLOP share 19.7%, projected memory 39.4 GB, micro-batches in flight <=1
+```
+
 `parallelism.pp_size: N` cuts the block list into N stages. The micro-batches of one optimizer step are the gradient
 accumulation micro-batches (`training.gradient_accumulation_steps`); there is no separate micro-batch key. With `1f1b` they
 must number at least `pp_size`. Examples are in `examples/diffusion/configs/MI355X/pp/` (each PP config has a reference with
@@ -59,7 +108,7 @@ Activation checkpointing is expected to be needed for Wan 14B.
 A model without the `pp` capability, context parallelism, tensor parallelism, `sharding: ddp` or `zero1`, quantized linears or the
 fp8 attention backend, LoRA, the `dpo` objective, explicit `primus_diffusion_compile.enable: true`, in-loop validation sampling,
 explicit sync-free or folded clipping, `keep_*` selective activation checkpointing,
-`data.source: online`, `primus_diffusion_data.drop_last: false`, and `1f1b` with fewer micro-batches than stages. The loop needs
+`data.source: online`, `primus_diffusion_data.drop_last: false`, `1f1b` with fewer micro-batches than stages, and an impossible layout (see above). The loop needs
 one latent shape per run (the stage metadata is fixed at the first step). Sampling, RL and frozen roles are not available under
 PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-parallel size.
 
