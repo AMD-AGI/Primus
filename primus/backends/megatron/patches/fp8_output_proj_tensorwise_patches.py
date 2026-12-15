@@ -23,10 +23,13 @@ range still say MXFP8.
 
 The patch refuses at start what would leave the head in BF16 or fail later with Megatron's
 MXFP8-worded errors: a model other than ``model_type: gpt`` (Primus's own models and the hybrid
-model build their head as a plain ``ColumnParallelLinear``), tied embedding and output weights,
-``defer_embedding_wgrad_compute``, ``mtp_detach_heads``, the chunked linear cross-entropy
-(``enable_fused_linear_ce`` or ``FUSED_LINEAR_CE=1``, which multiplies by the head's weight without
-calling the head), and a Megatron, TE or TE version without the pieces it needs.
+model build their head as a plain ``ColumnParallelLinear``), tied embedding and output weights
+(on every pipeline stage), ``defer_embedding_wgrad_compute``, ``mtp_detach_heads``, the chunked
+linear cross-entropy (``enable_fused_linear_ce`` or ``FUSED_LINEAR_CE=1``, which multiplies by the
+head's weight without calling the head), ``first_last_layers_bf16`` (the head would still run in
+FP8: TE's head takes the FP8 context with no layer number), and a Megatron, TE or TE version without
+the pieces it needs. ``run_patches`` logs an ``Exception`` from a patch and goes on, which would
+train with the BF16 head; like ``mla_rope_qk_norm_patches``, a refusal is raised as ``SystemExit``.
 """
 
 import os
@@ -87,6 +90,11 @@ def check_args(args) -> None:
     for unsupported in ("defer_embedding_wgrad_compute", "mtp_detach_heads"):
         if getattr(args, unsupported, False):
             raise ValueError(f"{_OPTION} does not support {unsupported}; set it to false.")
+    if getattr(args, "first_last_layers_bf16", False):
+        raise ValueError(
+            f"{_OPTION} runs the LM head in FP8 even with first_last_layers_bf16 (the head is not one of "
+            "the layers it keeps in BF16); set one of them to false."
+        )
     if getattr(args, "enable_fused_linear_ce", False) or os.environ.get("FUSED_LINEAR_CE", "0") == "1":
         raise ValueError(
             f"{_OPTION} and the chunked linear cross-entropy (enable_fused_linear_ce / FUSED_LINEAR_CE=1) "
@@ -121,8 +129,13 @@ def check_environment() -> None:
     condition=lambda ctx: _is_on(get_args(ctx)),
 )
 def patch_fp8_output_proj_tensorwise(ctx: PatchContext) -> None:
-    check_args(get_args(ctx))
-    check_environment()
+    try:
+        check_args(get_args(ctx))
+        check_environment()
+    except Exception as exc:
+        # SystemExit (a BaseException) is not swallowed by run_patches, so the run stops here.
+        log_rank_0(f"[Patch:{_PATCH_KEY}] FATAL: {exc}")
+        raise SystemExit(f"[{_PATCH_KEY}] {exc}") from exc
 
     from megatron.core import fp8_utils
 

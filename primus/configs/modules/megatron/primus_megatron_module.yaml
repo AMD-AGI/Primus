@@ -223,7 +223,8 @@ grad_accum_group: 0
 # fp8_output_proj does for mxfp8: the head is built as TELMHeadColumnParallelLinear and its
 # forward, dgrad and wgrad GEMMs use per-tensor current scaling (TE 2.2 or later). Refused at start
 # unless: fp8 with fp8_recipe tensorwise, model_type gpt, untied embedding and output weights, and
-# none of defer_embedding_wgrad_compute, mtp_detach_heads, enable_fused_linear_ce.
+# none of defer_embedding_wgrad_compute, mtp_detach_heads, first_last_layers_bf16,
+# enable_fused_linear_ce.
 # Changes the numerics of the head: its output (the logits) and its dgrad and wgrad.
 fp8_output_proj_tensorwise: false
 

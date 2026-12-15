@@ -30,6 +30,7 @@ def _cfg(fp8="hybrid", fp8_recipe="tensorwise", fp8_output_proj=False):
 
 def _args(**overrides):
     values = dict(
+        first_last_layers_bf16=False,
         fp8_output_proj_tensorwise=True,
         fp8="hybrid",
         fp8_recipe="tensorwise",
@@ -98,6 +99,7 @@ def test_check_args_accepts_the_supported_config(monkeypatch):
         ({"defer_embedding_wgrad_compute": True}, "defer_embedding_wgrad_compute"),
         ({"mtp_detach_heads": True}, "mtp_detach_heads"),
         ({"enable_fused_linear_ce": True}, "chunked linear cross-entropy"),
+        ({"first_last_layers_bf16": True}, "first_last_layers_bf16"),
     ],
 )
 def test_check_args_refuses_what_would_not_run_fp8(monkeypatch, overrides, message):
@@ -113,9 +115,11 @@ def test_check_args_refuses_the_fused_linear_ce_env(monkeypatch):
 
 
 @pytest.mark.parametrize("fp8, recipe", [(None, "tensorwise"), ("hybrid", "delayed"), ("hybrid", "mxfp8")])
-def test_patch_refuses_other_recipes_before_touching_megatron(fp8, recipe):
-    with pytest.raises(ValueError, match="fp8_output_proj_tensorwise needs"):
+def test_patch_stops_the_run_on_a_refusal(fp8, recipe):
+    """run_patches swallows an Exception from a patch; the refusal must be a SystemExit."""
+    with pytest.raises(SystemExit, match="fp8_output_proj_tensorwise needs") as raised:
         patch_fp8_output_proj_tensorwise(_ctx(fp8=fp8, fp8_recipe=recipe))
+    assert isinstance(raised.value.__cause__, ValueError)
 
 
 # ─── Megatron's predicate, its rebinding and the TE head ─────────────────────────
@@ -147,6 +151,8 @@ def test_patch_refuses_a_megatron_without_the_predicate(monkeypatch, fp8_utils):
     monkeypatch.delattr(fp8_utils, "is_mxfp8_output_proj_active")
     with pytest.raises(RuntimeError, match="is_mxfp8_output_proj_active"):
         patch_mod.check_environment()
+    with pytest.raises(SystemExit, match="is_mxfp8_output_proj_active"):
+        patch_fp8_output_proj_tensorwise(_ctx())
 
 
 def test_patch_rebinds_gpt_model_import(monkeypatch, fp8_utils):
@@ -155,7 +161,10 @@ def test_patch_rebinds_gpt_model_import(monkeypatch, fp8_utils):
 
     monkeypatch.setattr(patch_mod, "check_environment", lambda: None)
     original = fp8_utils.is_mxfp8_output_proj_active
-    monkeypatch.setattr(fp8_utils, "is_mxfp8_output_proj_active", original)
+    # The patch rebinds every module that holds the predicate; restore all of them afterwards.
+    for module in list(sys.modules.values()):
+        if isinstance(module, ModuleType) and vars(module).get("is_mxfp8_output_proj_active") is original:
+            monkeypatch.setattr(module, "is_mxfp8_output_proj_active", original)
     monkeypatch.setattr(gpt_model, "is_mxfp8_output_proj_active", original)
     importer = ModuleType("_primus_fp8_head_importer")
     importer.is_mxfp8_output_proj_active = original
