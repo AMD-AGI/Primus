@@ -16,7 +16,10 @@ IMAGE_LATENT_SIZE_RATIO = 8
 
 
 def generate_latent_from_mean_logvar(mean: Tensor, logvar: Tensor) -> Tensor:
-    return mean + torch.exp(0.5 * logvar) * torch.randn_like(mean)
+    from primus.backends.diffusion import portable_rng as _prng
+
+    eps = _prng.randn_like(mean, "lat") if _prng.noise_on() else torch.randn_like(mean)
+    return mean + torch.exp(0.5 * logvar) * eps
 
 
 def create_position_encoding_for_latents(

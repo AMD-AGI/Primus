@@ -234,6 +234,14 @@ def _build_flux_dit(params) -> Flux:
     else:
         torch.manual_seed(init_seed)
     dit.init_weights()
+    # FLUX_PORTABLE_INIT=1: overwrite the random parameters with platform-independent values (numpy RandomState on
+    # the CPU), so MI455X and GB300 start from the same weights (portable_rng.py). init_weights still runs first, so the
+    # device RNG stream after model build is the same as without the switch.
+    from primus.backends.diffusion import portable_rng as _prng
+
+    if _prng.init_on():
+        rec = _prng.portable_init_(dit)
+        logger.info(f"FLUX portable init: {rec}")
     return dit
 
 
@@ -418,6 +426,30 @@ def build_flux_model(model_config: dict[str, Any]):
     if mxfp4_config is not None:
         dit = _apply_flux_mxfp4(dit, mxfp4_config)
         float8_recipe = ""
+
+    # FLUX_MXFP8=1: MXFP8 (E4M3, 1x32 E8M0) on Primus-Turbo's dsv4up GEMM (gfx1250) for the same 228 block Linears,
+    # all three passes; the path the sign schemes (NUMBUG_SCHEME) instrument. Exclusive with MXFP4 / TorchAO FP8.
+    from primus.backends.diffusion.models.quantization import mxfp8_turbo_linear as _mx8
+
+    from primus.backends.diffusion.models.quantization import mxfp8_te_linear as _te8
+
+    if _te8.enabled():
+        # FLUX_TE_MXFP8=1 (CUDA / GB300): the same 228 block Linears as MXFP8 GEMMs on Transformer Engine (fwd / dgrad /
+        # wgrad, E4M3, 1x32 E8M0), the NVIDIA-native reference arm of the MXFP8 study.
+        if mxfp4_config is not None or float8_recipe or _mx8.enabled():
+            raise ValueError("FLUX_TE_MXFP8=1 is exclusive with FLUX_MXFP8, FLUX_FP4_PASSES and float8_recipe")
+        converted = _te8.convert_flux_to_te_mxfp8(dit, _flux_block_kind)
+        logger.info(f"Enabled TE MXFP8 (E4M3, 1x32 E8M0; fwd/dgrad/wgrad) for {len(converted)} FLUX Linear modules")
+
+    if _mx8.enabled():
+        if mxfp4_config is not None or float8_recipe:
+            raise ValueError("FLUX_MXFP8=1 is exclusive with FLUX_FP4_PASSES and float8_recipe")
+        converted = _mx8.convert_flux_to_mxfp8(dit, _flux_block_kind)
+        logger.info(
+            f"Enabled Turbo MXFP8 (E4M3, 1x32 E8M0; fwd/dgrad/wgrad) for {len(converted)} FLUX Linear modules "
+            f"(modulation: {_mx8.mod_mode()}); scheme={os.environ.get('NUMBUG_SCHEME', '') or 'plain'} "
+            f"fused={os.environ.get('NUMBUG_S3_FUSED', '0')}"
+        )
 
     if float8_recipe:
         try:

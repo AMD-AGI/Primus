@@ -466,6 +466,7 @@ class BaseWanTrainer:
         logger.info("Rank %d initialized diffusion scheduler", self.rank)
 
         self.global_step = 0
+        self._nb = None
         logger.info("Rank %d entering MLPerf logger setup", self.rank)
         self._setup_mlperf()
         logger.info("Rank %d completed MLPerf logger setup", self.rank)
@@ -958,7 +959,10 @@ class BaseWanTrainer:
             for step, batch in enumerate(self.eval_dataloader):
                 if max_steps > 0 and step >= max_steps:
                     break
+                if getattr(self, "_nb", None) is not None:
+                    self._nb.eval_batch(self.global_step, step)
                 local_count = self._infer_local_batch_size(batch)
+                _prng_set_key("eval", step, self.rank)
                 loss = self.compute_loss(batch, processor=self.eval_processor).detach().float()
                 loss_sum += loss * float(local_count)
                 count_sum += float(local_count)
@@ -984,7 +988,10 @@ class BaseWanTrainer:
                 f"Validation completed: samples={actual_samples} elapsed={elapsed:.3f}s "
                 f"throughput={actual_samples / elapsed:.2f} samples/s"
             )
-        return (loss_sum / count_sum).item()
+        val = (loss_sum / count_sum).item()
+        if getattr(self, "_nb", None) is not None:
+            self._nb.eval_end(self.global_step, val, actual_samples)
+        return val
 
     def _infer_batch_size_from_tensors(self, value) -> int | None:
         if isinstance(value, torch.Tensor):
@@ -1153,6 +1160,17 @@ class BaseWanTrainer:
             self._mlperf_log_train_start()
             self._mlperf_log_block_start(self.global_step)
 
+        # Numerics-validation instrumentation (NUMBUG_OUT=<dir>; primus/backends/diffusion/numbug_flux.py)
+        from primus.backends.diffusion import numbug_flux as _nbf
+
+        self._nb = _nbf.FluxNumbug(self) if _nbf.on() else None
+        if self._nb is not None and self.global_step == 0:
+            self._nb.wstats(0)
+            # NUMBUG_EVAL0=1: evaluation of the initial weights; every arm of a comparison must set it alike,
+            # since the eval's noise draws advance the CUDA RNG the training noise comes from.
+            if os.environ.get("NUMBUG_EVAL0", "0") == "1" and self.eval_dataloader is not None:
+                self.validate_loss()
+
         start_time = time.time()
         last_log_time = start_time
         local_samples_in_update = 0
@@ -1179,6 +1197,9 @@ class BaseWanTrainer:
                     logger.info("First training batch loaded; entering forward pass")
                 is_update_step = ((batch_idx + 1) % max(1, self.grad_accum_steps)) == 0
                 local_samples_in_update += self._infer_local_batch_size(batch)
+                if self._nb is not None and batch_idx % max(1, self.grad_accum_steps) == 0:
+                    self._nb.step_begin(self.global_step + 1, batch)
+                _prng_set_key("train", self.global_step + 1, self.rank, batch_idx % max(1, self.grad_accum_steps))
 
                 if _step_timer is not None:
                     _step_timer.begin()
@@ -1213,6 +1234,9 @@ class BaseWanTrainer:
                     loss_val = update_loss_sum / max(1, update_loss_count)
                     update_loss_sum = None
                     update_loss_count = 0
+                    if self._nb is not None:
+                        self._nb.after_backward(self.global_step + 1)
+                        _nb_lr = float(self.optimizer.param_groups[0]["lr"])
                     grad_norm = self._clip_grad_norm()
                     # FLUX_LIGHT_LOG: read the scalars before Adam is queued, so the
                     # log step does not wait out the optimizer before the next forward.
@@ -1244,6 +1268,14 @@ class BaseWanTrainer:
                     self.lr_scheduler.step()
                     self.optimizer.zero_grad(set_to_none=True)
                     self.global_step += 1
+                    if self._nb is not None:
+                        self._nb.step_end(
+                            self.global_step,
+                            loss_val,
+                            grad_norm,
+                            _nb_lr,
+                            last=self.max_steps > 0 and self.global_step >= self.max_steps,
+                        )
                     _fsw = getattr(self, "_flux_fprop_switch", False)
                     if _fsw is False:
                         from primus.backends.diffusion.models.quantization.flux_fprop_switch import (
@@ -1631,3 +1663,11 @@ def _flux_step_timer(trainer):
     if os.environ.get("FLUX_STEP_TIMING", "0") != "1" or max(1, trainer.grad_accum_steps) != 1:
         return None
     return _FluxStepTiming(trainer)
+
+
+def _prng_set_key(*key) -> None:
+    """FLUX_PORTABLE_NOISE: key of the next loss call's noise draws (portable_rng.py); no-op when the switch is off."""
+    from primus.backends.diffusion import portable_rng as _prng
+
+    if _prng.noise_on():
+        _prng.set_key(*key)

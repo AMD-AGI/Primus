@@ -199,7 +199,9 @@ class FluxFlowMatchTrainPipeline:
             )
 
         bsz = labels.shape[0]
-        noise = torch.randn_like(labels)
+        from primus.backends.diffusion import portable_rng as _prng
+
+        noise = _prng.randn_like(labels, "noise") if _prng.noise_on() else torch.randn_like(labels)
         use_amdb_sigmas = dit.training and self.cfg.timestep_sampling == "amdb_logit_normal"
         if use_amdb_sigmas:
             from primus.backends.diffusion.utils.sampling import (
@@ -225,7 +227,9 @@ class FluxFlowMatchTrainPipeline:
             # from the CPU generator, then cast/move them to the latent tensor.
             # Drawing BF16 values directly on the GPU changes both the values and
             # the CPU/CUDA RNG streams.
-            if os.getenv("FLUX_TIMESTEP_NOSYNC", "0") == "1":
+            if _prng.noise_on():
+                timesteps = _prng.rand_timesteps(bsz).to(device=device, dtype=dtype)
+            elif os.getenv("FLUX_TIMESTEP_NOSYNC", "0") == "1":
                 timesteps = torch.rand((bsz,), device="cpu", dtype=torch.float32).to(dtype)
                 if device.type == "cuda":
                     timesteps = timesteps.pin_memory()
