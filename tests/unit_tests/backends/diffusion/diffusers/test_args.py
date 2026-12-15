@@ -176,6 +176,14 @@ def test_virtual_pipeline_is_rejected_as_unsupported(clean_options):
         _build(_params(parallelism={"virtual_pipeline_model_parallel_size": 2}))
 
 
+@pytest.mark.parametrize(
+    "key", ["virtual_pipeline_model_parallel_size", "num_layers_per_virtual_pipeline_stage"]
+)
+def test_virtual_pipeline_keys_point_at_virtual_stages(clean_options, key):
+    with pytest.raises(ValueError, match="primus_diffusion_pp.virtual_stages"):
+        _build(_params(parallelism={key: 2}))
+
+
 def test_tp_size_is_a_public_parallelism_key(clean_options):
     _validated(_params(parallelism={"tp_size": 2}))
 
