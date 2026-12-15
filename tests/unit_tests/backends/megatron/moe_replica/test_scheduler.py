@@ -507,6 +507,24 @@ def test_attach_patch_rejects_moe_layer_subclasses_without_supports_moe_replica(
     assert attached == [layer, supported]
 
 
+def test_check_patch_checks_the_model_setup_model_and_optimizer_built(monkeypatch):
+    import sys
+
+    from primus.backends.megatron.patches.moe_patches import moe_replica_patches
+
+    built = [torch.nn.Linear(1, 1)]
+    training = SimpleNamespace(setup_model_and_optimizer=lambda *args, **kwargs: (built, "opt", "sched"))
+    # megatron.training imports its whole training stack; the patch only needs this one function from it
+    monkeypatch.setitem(sys.modules, "megatron.training", SimpleNamespace(training=training))
+    checked = []
+    monkeypatch.setattr(sch, "check_attached", checked.append)
+    monkeypatch.setattr(moe_replica_patches, "log_rank_0", lambda msg: None)
+    moe_replica_patches.patch_moe_replica_check(None)
+    moe_replica_patches.patch_moe_replica_check(None)  # applied once
+    assert training.setup_model_and_optimizer("gpt", model_provider_func=None) == (built, "opt", "sched")
+    assert checked == [built]
+
+
 def test_attach_needs_the_turbo_dispatcher_and_grouped_linears(group):
     s, _ = make(group)
     layer = torch.nn.Module()
@@ -527,6 +545,93 @@ def test_unattached_scheduler_is_an_error(group):
     s.experts = None
     with pytest.raises(RuntimeError, match="not attached"):
         s.remap(topk(0))
+
+
+class DeepseekV4LikeMoE(torch.nn.Module):
+    """A MoE module that is not a MoELayer, so ``attach`` never runs for it."""
+
+    def __init__(self, replica=None):
+        super().__init__()
+        self.token_dispatcher = SimpleNamespace(replica=replica)
+
+
+def model_chunk(*moe_modules):
+    chunk = torch.nn.Sequential(torch.nn.Linear(1, 1), *moe_modules)
+    wrapped = torch.nn.Module()  # as DDP keeps the model as .module
+    wrapped.module = chunk
+    return wrapped
+
+
+def test_check_attached_accepts_attached_moe_layers(group):
+    s, _ = make(group)
+    attached = torch.nn.Module()
+    attached.token_dispatcher = SimpleNamespace(replica=s)
+    sch.check_attached([model_chunk(attached), model_chunk()])  # the second chunk has no MoE layer
+
+
+def test_check_attached_rejects_a_moe_module_without_a_scheduler(group):
+    # DeepSeek-V4 with alltoall: Megatron's dispatcher, no scheduler, replication would silently not run
+    with pytest.raises(
+        ValueError, match=r"unsupported .*DeepseekV4LikeMoE \(module.1\).*has no replica scheduler"
+    ):
+        sch.check_attached([model_chunk(DeepseekV4LikeMoE())])
+
+
+def test_check_attached_names_the_first_three_modules(group):
+    with pytest.raises(ValueError) as e:
+        sch.check_attached([model_chunk(*(DeepseekV4LikeMoE() for _ in range(5)))])
+    msg = str(e.value)
+    assert "unsupported for 5 MoE modules over all ranks" in msg
+    assert msg.count("DeepseekV4LikeMoE") == 3 and "(module.3)" in msg and "(module.4)" not in msg
+    assert msg.endswith("; ...")
+
+
+def test_check_attached_rejects_a_scheduler_without_experts(group):
+    # DeepSeek-V4 with the Turbo DeepEP dispatcher: a scheduler nobody attached, which would fail at the first remap
+    s, _ = make(group)
+    s.experts = None
+    with pytest.raises(ValueError, match="DeepseekV4LikeMoE .*its experts were not attached to"):
+        sch.check_attached([model_chunk(DeepseekV4LikeMoE(s))])
+
+
+def test_check_attached_rejects_a_model_without_schedulers(group):
+    # a MoE module without a token_dispatcher attribute (MegaMoE-like) leaves nothing to find
+    with pytest.raises(ValueError, match=r"no MoE layer of the model \(Sequential\) has a replica scheduler"):
+        sch.check_attached([model_chunk()])
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        # a pipeline stage without MoE layers, the other with attached ones
+        (("none", "attached"), ["ok", "ok"]),
+        (("none", "unattached"), ["1 MoE modules over all ranks", "DeepseekV4LikeMoE"]),
+        (("none", "none"), ["no MoE layer", "no MoE layer"]),
+    ],
+    ids=["stage-without-moe", "moe-module-without-scheduler", "no-scheduler-anywhere"],
+)
+def test_check_attached_decides_over_all_ranks(tmp_path, kinds, expected):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    worker = Path(__file__).with_name("check_attached_worker.py")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    procs = [
+        subprocess.Popen(
+            [sys.executable, str(worker), str(tmp_path / "store"), str(rank), str(len(kinds)), kind],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        for rank, kind in enumerate(kinds)
+    ]
+    outs = [p.communicate(timeout=120) for p in procs]
+    for p, (out, err), want in zip(procs, outs, expected):
+        assert p.returncode == 0, err
+        assert want in out.strip().splitlines()[-1], out
 
 
 def test_step_without_end_step_is_an_error(group, monkeypatch):
