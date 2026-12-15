@@ -45,6 +45,10 @@ def validate_expert_grad_reduce_fp8(args):
         text
         for bad, text in (
             (not getattr(args, "num_experts", None), "a model with experts"),
+            (
+                (getattr(args, "expert_model_parallel_size", 1) or 1) < 2,
+                "expert_model_parallel_size >= 2 (with 1, Megatron keeps the experts in the dense buckets)",
+            ),
             (not getattr(args, "use_distributed_optimizer", False), "the distributed optimizer"),
             (getattr(args, "num_distributed_optimizer_instances", 1) != 1, "one optimizer instance"),
             (
@@ -113,8 +117,11 @@ def _install(ctx: PatchContext):
     all_buckets = bool(getattr(args, "expert_grad_reduce_fp8_all_buckets", False))
     impl.STATE.reset(enabled=True, fmt=fmt, block=block, all_buckets=all_buckets)
     group_cls = pgb._ParamAndGradBucketGroup
-    if not getattr(group_cls.start_grad_sync, "_primus_expert_grad_reduce_fp8", False):
+    # A class-level marker: the wrappers installed after this one (priority above 55) hide this
+    # one's mark on the method, and a later training of the process must not wrap it again.
+    if not group_cls.__dict__.get("_primus_expert_grad_reduce_fp8_patched", False):
         group_cls.start_grad_sync = impl.make_start_grad_sync(group_cls.start_grad_sync)
+        group_cls._primus_expert_grad_reduce_fp8_patched = True
     log_rank_0(
         f"Enabled expert FP8 gradient reduce-scatter: format={fmt}, block={block}"
         + (", ALL bucket groups (tests only)" if all_buckets else "")

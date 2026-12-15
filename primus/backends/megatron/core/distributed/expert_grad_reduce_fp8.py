@@ -14,7 +14,7 @@ as with Megatron's reduce-scatter, but the wire carries FP8:
    FP32 scale per block of ``block`` elements (``block=0``: one per chunk), the scale mapping the
    block's absolute maximum to the format's maximum;
 2. one all-to-all over the group moves, per destination, the chunk's FP8 bytes followed by its
-   scales (``C + 4 * ceil(C / block)`` bytes);
+   scales (``C + 4 * ceil(C / block)`` bytes, plus up to 3 bytes so the scales are aligned);
 3. each rank dequantizes the ``G`` chunks it received and sums them in FP32, in rank order, and
    writes the sum into its shard of the bucket's gradient buffer (its dtype, as now).
 
@@ -84,6 +84,18 @@ def num_scales(numel: int, block: int) -> int:
     return math.ceil(numel / block) if block else 1
 
 
+def scale_offset(chunk: int) -> int:
+    """Byte offset of the FP32 scales in a destination's record: after the chunk's FP8 bytes,
+    rounded up to 4 so the scales are aligned (Megatron pads a bucket only to a multiple of the
+    group size times a power of two, so a rank's chunk need not be a multiple of 4)."""
+    return (chunk + 3) // 4 * 4
+
+
+def record_bytes(chunk: int, block: int) -> int:
+    """Bytes per destination on the wire: the FP8 chunk, padding to 4, the FP32 scales."""
+    return scale_offset(chunk) + 4 * num_scales(chunk, block)
+
+
 def _blocks(start: int, stop: int, block: int):
     """[start, stop) cut into the 2-D (rows, block) body and the 1-row tail, with their scale indices."""
     width = block or (stop - start)
@@ -145,10 +157,10 @@ def _kernels():
 
         @triton.jit
         def quantize_kernel(
-            x_ptr, q_ptr, s_ptr, chunk, record, nblocks, fmax, scale_max, BLOCK: tl.constexpr
+            x_ptr, q_ptr, s_ptr, chunk, record, soff, nblocks, fmax, scale_max, BLOCK: tl.constexpr
         ):
             # One program per (destination j, block b): x[j*chunk + b*BLOCK ...] -> q[j*record + b*BLOCK ...],
-            # its dequantize multiplier at s[(j*record + chunk) / 4 + b].
+            # its dequantize multiplier at s[(j*record + soff) / 4 + b].
             pid = tl.program_id(0)
             j = pid // nblocks
             b = pid % nblocks
@@ -162,11 +174,20 @@ def _kernels():
             q = tl.minimum(tl.maximum(x * scale, -fmax), fmax)
             tl.store(q_ptr + j.to(tl.int64) * record + offs, q.to(q_ptr.dtype.element_ty), mask=mask)
             inv = tl.where(nonfinite > 0, float("nan"), 1.0 / scale)
-            tl.store(s_ptr + (j.to(tl.int64) * record + chunk) // 4 + b, inv)
+            tl.store(s_ptr + (j.to(tl.int64) * record + soff) // 4 + b, inv)
 
         @triton.jit
         def sum_kernel(
-            q_ptr, s_ptr, out_ptr, chunk, record, nblocks, inv_divisor, G: tl.constexpr, BLOCK: tl.constexpr
+            q_ptr,
+            s_ptr,
+            out_ptr,
+            chunk,
+            record,
+            soff,
+            nblocks,
+            inv_divisor,
+            G: tl.constexpr,
+            BLOCK: tl.constexpr,
         ):
             # One program per block b of the chunk: out[b] = sum_j q[j, b] * s[j, b], in rank order, in FP32.
             b = tl.program_id(0)
@@ -176,7 +197,7 @@ def _kernels():
             for j in tl.static_range(G):
                 base = record.to(tl.int64) * j
                 q = tl.load(q_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-                s = tl.load(s_ptr + (base + chunk) // 4 + b)
+                s = tl.load(s_ptr + (base + soff) // 4 + b)
                 acc += q * s
             if inv_divisor != 1.0:
                 acc = acc * inv_divisor
@@ -200,6 +221,7 @@ def quantize_fused(grad: torch.Tensor, send: torch.Tensor, size: int, chunk: int
         send.view(torch.float32),
         chunk,
         send.shape[1],
+        scale_offset(chunk),
         nblocks,
         torch.finfo(dtype).max,
         _SCALE_MAX,
@@ -219,6 +241,7 @@ def sum_fused(
         shard,
         chunk,
         recv.shape[1],
+        scale_offset(chunk),
         nblocks,
         1.0 / divisor,
         G=size,
@@ -253,21 +276,21 @@ def reduce_scatter_fp8(
     block = STATE.block if block is None else block
     size = group.size()
     chunk = grad.numel() // size
-    assert chunk * size == grad.numel() and chunk % 4 == 0, (grad.numel(), size)
+    assert chunk * size == grad.numel(), (grad.numel(), size)
     assert shard.numel() == chunk
-    record = chunk + 4 * num_scales(chunk, block)
+    soff = scale_offset(chunk)
+    record = record_bytes(chunk, block)
 
-    def quantize():
-        send = torch.empty((size, record), dtype=torch.uint8, device=grad.device)
+    def quantize_unfused(send):
+        """The PyTorch reference, destination by destination (the CPU path and odd blocks)."""
         for j in range(size):
             quantize_into(
                 grad[j * chunk : (j + 1) * chunk],
                 send[j, :chunk].view(dtype),
-                send[j, chunk:].view(torch.float32),
+                send[j, soff:].view(torch.float32),
                 dtype,
                 block,
             )
-        return send
 
     def dequantize(recv):
         if recv.is_cuda and fused(block):
@@ -276,13 +299,14 @@ def reduce_scatter_fp8(
         dequantize_sum_into(
             shard,
             recv[:, :chunk].view(dtype),
-            recv[:, chunk:].view(torch.float32),
+            recv[:, soff:].view(torch.float32),
             block,
             size if average else 1,
         )
 
     if not grad.is_cuda:
-        send = quantize()
+        send = torch.empty((size, record), dtype=torch.uint8, device=grad.device)
+        quantize_unfused(send)
         recv = torch.empty_like(send)
         torch.distributed.all_to_all_single(recv, send, group=group)
         dequantize(recv)
@@ -304,14 +328,7 @@ def reduce_scatter_fp8(
         if fused(block):
             quantize_fused(grad, send, size, chunk, dtype, block)
         else:
-            for j in range(size):
-                quantize_into(
-                    grad[j * chunk : (j + 1) * chunk],
-                    send[j, :chunk].view(dtype),
-                    send[j, chunk:].view(torch.float32),
-                    dtype,
-                    block,
-                )
+            quantize_unfused(send)
         work = torch.distributed.all_to_all_single(recv, send, group=group, async_op=True)
     with torch.cuda.stream(s_stream):
         work.wait()  # the sum stream waits for the all-to-all; the host does not block
@@ -368,6 +385,10 @@ def make_start_grad_sync(original):
             return original(self, force_all_reduce=force_all_reduce)
         if self.is_first_batch and self.grad_reduce_handle is not None:
             return None
+        # As Megatron: drain the predecessor bucket group's reduce when the two are linked.
+        previous = getattr(self, "previous_grad_reduce_bucket_group", None)
+        if previous is not None and previous.grad_reduce_handle is not None:
+            previous.finish_grad_sync(force_all_reduce=force_all_reduce)
         assert (
             self.grad_reduce_handle is None
         ), "Should not have multiple communication calls outstanding at once"
