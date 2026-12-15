@@ -27,8 +27,9 @@ Triton kernel each (for a power-of-two block of at least 16); the PyTorch functi
 reference and the CPU path.
 
 Non-finite gradients: a block holding an Inf or a NaN gets a NaN scale, so the shard is NaN over
-that block and the step's gradient norm reports it (the native reduce-scatter would give Inf or NaN
-there too; the optimizer skips the step either way).
+that whole block (the native reduce-scatter gives Inf or NaN only at the element itself), and the
+step's gradient norm reports it. Expert bucket groups of one rank, and calls with
+``force_all_reduce``, keep Megatron's own path.
 """
 
 from __future__ import annotations
@@ -39,6 +40,10 @@ from typing import Optional
 import torch
 
 FORMATS = {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
+
+# The largest finite FP32: a block whose maximum is tiny but not zero (below about 1e-36) would get
+# an infinite scale, turning its zeros into NaN (0 * inf); the scale is capped here instead.
+_SCALE_MAX = torch.finfo(torch.float32).max
 
 # Elements quantized or summed per pass: bounds the FP32 work buffers (128 MB each).
 SLICE = 1 << 25
@@ -104,7 +109,7 @@ def quantize_into(x: torch.Tensor, q: torch.Tensor, inv_scales: torch.Tensor, dt
         for lo, hi, width, s0 in _blocks(start, stop, block):
             rows = x[lo:hi].view(-1, width).float()
             amax = rows.abs().amax(dim=1, keepdim=True)
-            scale = torch.where(amax > 0, fmax / amax, torch.ones_like(amax))
+            scale = torch.where(amax > 0, fmax / amax, torch.ones_like(amax)).clamp_(max=_SCALE_MAX)
             # amax * (fmax / amax) can round above fmax, which e4m3fn casts to NaN on some devices.
             q[lo:hi].view(-1, width).copy_((rows * scale).clamp_(-fmax, fmax))
             inv = scale.reciprocal_().view(-1)
@@ -139,7 +144,9 @@ def _kernels():
         import triton.language as tl
 
         @triton.jit
-        def quantize_kernel(x_ptr, q_ptr, s_ptr, chunk, record, nblocks, fmax, BLOCK: tl.constexpr):
+        def quantize_kernel(
+            x_ptr, q_ptr, s_ptr, chunk, record, nblocks, fmax, scale_max, BLOCK: tl.constexpr
+        ):
             # One program per (destination j, block b): x[j*chunk + b*BLOCK ...] -> q[j*record + b*BLOCK ...],
             # its dequantize multiplier at s[(j*record + chunk) / 4 + b].
             pid = tl.program_id(0)
@@ -151,7 +158,7 @@ def _kernels():
             amax = tl.max(tl.abs(x), axis=0)
             # tl.max/minimum need not propagate NaN: flag a non-finite block explicitly.
             nonfinite = tl.max(((x != x) | (tl.abs(x) == float("inf"))).to(tl.int32), axis=0)
-            scale = tl.where(amax > 0, fmax / amax, 1.0)
+            scale = tl.where(amax > 0, tl.minimum(fmax / amax, scale_max), 1.0)
             q = tl.minimum(tl.maximum(x * scale, -fmax), fmax)
             tl.store(q_ptr + j.to(tl.int64) * record + offs, q.to(q_ptr.dtype.element_ty), mask=mask)
             inv = tl.where(nonfinite > 0, float("nan"), 1.0 / scale)
@@ -195,6 +202,7 @@ def quantize_fused(grad: torch.Tensor, send: torch.Tensor, size: int, chunk: int
         send.shape[1],
         nblocks,
         torch.finfo(dtype).max,
+        _SCALE_MAX,
         BLOCK=block,
         num_warps=4,
     )
@@ -325,12 +333,27 @@ class _Handles:
 
 def is_expert_group(bucket_group) -> bool:
     """Whether the bucket group holds expert-parallel parameters (Megatron's ``allreduce=False``)."""
-    cached = getattr(bucket_group, "_primus_expert_grad_fp8", None)
+    cached = getattr(bucket_group, "_primus_is_expert_group", None)
     if cached is None:
         params = bucket_group.params
         cached = bool(params) and all(not getattr(p, "allreduce", True) for p in params)
-        bucket_group._primus_expert_grad_fp8 = cached
+        bucket_group._primus_is_expert_group = cached
     return cached
+
+
+def takes(bucket_group, force_all_reduce: bool = False) -> bool:
+    """Whether this option reduce-scatters ``bucket_group`` (else Megatron's path, or the
+    copy-engine wrapper outside this one, does)."""
+    ddp_config = bucket_group.ddp_config
+    return bool(
+        STATE.enabled
+        and not force_all_reduce
+        and (STATE.all_buckets or is_expert_group(bucket_group))
+        and ddp_config.use_distributed_optimizer
+        and ddp_config.num_distributed_optimizer_instances == 1
+        # One rank: Megatron's reduce-scatter moves nothing; FP8 would only add rounding.
+        and bucket_group.intra_distributed_optimizer_instance_size > 1
+    )
 
 
 def make_start_grad_sync(original):
@@ -341,7 +364,7 @@ def make_start_grad_sync(original):
     from megatron.core.distributed.param_and_grad_buffer import shard_buffer
 
     def start_grad_sync(self, force_all_reduce: Optional[bool] = False):
-        if not (STATE.enabled and not force_all_reduce and (STATE.all_buckets or is_expert_group(self))):
+        if not takes(self, force_all_reduce):
             return original(self, force_all_reduce=force_all_reduce)
         if self.is_first_batch and self.grad_reduce_handle is not None:
             return None
@@ -353,7 +376,7 @@ def make_start_grad_sync(original):
             current = torch.cuda.current_stream()
             seen = set()
             for bucket in self.buckets:
-                for param in bucket.params_list:
+                for param in getattr(bucket, "params_list", ()):
                     event = getattr(param, "_cudagraph_wgrad_ready_event", None)
                     if event is not None and id(event) not in seen:
                         current.wait_event(event)
@@ -361,7 +384,7 @@ def make_start_grad_sync(original):
 
         with torch.no_grad():
             for bucket in self.buckets:
-                for param in bucket.params_with_extra_main_grads:
+                for param in getattr(bucket, "params_with_extra_main_grads", ()):
                     view = getattr(param, "main_grad_copy_in_grad_buffer", None)
                     if view is not None:
                         view.copy_(param.main_grad)

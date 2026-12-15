@@ -11,9 +11,9 @@ Off by default; when the option is off nothing here is installed. See
 take the 8-bit path; dense bucket groups, ``finish_grad_sync`` and the optimizer's shard views are
 unchanged.
 
-``expert_grad_reduce_fp8_all_buckets`` (tests only): every bucket group takes the 8-bit path, the
-dense ones too. On one GPU Megatron puts the experts in the dense buckets (expert parallel size 1),
-so this is how a one-GPU run gets the 8-bit rounding into its gradients.
+``expert_grad_reduce_fp8_all_buckets`` (tests only, not in the module config): every bucket group
+takes the 8-bit path, the dense ones too. On one GPU Megatron puts the experts in the dense buckets
+(expert parallel size 1), so this is how a one-GPU run gets the 8-bit rounding into its gradients.
 """
 
 import sys
@@ -64,25 +64,29 @@ def validate_expert_grad_reduce_fp8(args):
     if fmt not in _FORMATS:
         raise ValueError(f"expert_grad_reduce_fp8_format must be one of {_FORMATS}, not {fmt!r}.")
     block = getattr(args, "expert_grad_reduce_fp8_block", 1024)
-    if type(block) is not int or block < 0 or block % 4:
-        raise ValueError("expert_grad_reduce_fp8_block must be 0 or a positive multiple of 4.")
+    # The fused GPU kernels take a power of two of at least 16; any other block would run the
+    # PyTorch reference loop on the GPU, slowly and with host synchronizations.
+    if type(block) is not int or block < 16 or block & (block - 1):
+        raise ValueError(
+            f"expert_grad_reduce_fp8_block must be a power of two of at least 16, not {block!r}."
+        )
 
 
 @register_patch(
     _PATCH_KEY,
     backend="megatron",
     phase="before_train",
-    # Inside rccl_sdma_grad_reduce_scatter (60; it passes the expert groups this option takes
-    # through to here, so with MEGATRON_GRAD_REDUCE_BACKEND only the dense groups use the copy
-    # engine), grad_buffer_ownership (70), output_wgrad_deferral (75) and
-    # defer_embedding_wgrad_grad_sync (80), so their checks and drains run first.
+    # Inside the other start_grad_sync wrappers, so their checks and drains run first:
+    # rccl_sdma_grad_reduce_scatter (60) passes the expert groups this option takes through to
+    # here, so with MEGATRON_GRAD_REDUCE_BACKEND=rccl_sdma only the dense groups use the copy
+    # engine.
     priority=55,
     condition=_needs_patch,
     description="Reduce-scatter expert gradients as FP8 bytes with per-block FP32 scales, summed in FP32",
 )
 def patch_expert_grad_reduce_fp8(ctx: PatchContext):
-    # A refused configuration must stop the run (run_patches logs and goes on after an
-    # Exception): escalate to SystemExit, as expert_fp8_gather_patches does.
+    # A refused configuration must stop the run: run_patches only logs an Exception and goes on,
+    # so re-raise it as SystemExit.
     try:
         _install(ctx)
     except Exception as exc:
