@@ -507,13 +507,20 @@ def test_the_trainer_builds_on_meta_only_under_pp(fresh_options):
 
     components.load_all()
     options.load({})
-    assert _trainer(1, PrimusWanTransformer)._meta_build_mode() is False
+    assert (
+        _trainer(1, PrimusWanTransformer)._meta_build_mode() is False
+    )  # the default pp=1 build is unchanged
     assert _trainer(2, PrimusWanTransformer)._meta_build_mode() == "auto"
     assert _trainer(2, PrimusNucleusMoEImageTransformer)._meta_build_mode() == "auto"
     options.load({"primus_diffusion_pp": {"build": "full"}})
     assert _trainer(2, PrimusWanTransformer)._meta_build_mode() is False
     options.load({"primus_diffusion_pp": {"build": "meta"}})
     assert _trainer(2, PrimusWanTransformer)._meta_build_mode() == "meta"
+    # at pp=1 only an explicit meta opts in (parity runs from identical weights); auto and full leave the default build alone
+    assert _trainer(1, PrimusNucleusMoEImageTransformer)._meta_build_mode() == "meta"
+    for value in ("auto", "full"):
+        options.load({"primus_diffusion_pp": {"build": value}})
+        assert _trainer(1, PrimusNucleusMoEImageTransformer)._meta_build_mode() is False
 
 
 def test_a_model_without_meta_load_falls_back_on_auto_and_is_refused_on_meta(fresh_options):
@@ -530,7 +537,7 @@ def test_a_model_without_meta_load_falls_back_on_auto_and_is_refused_on_meta(fre
         _trainer(2, PrimusWan22A14BTransformer)._meta_build_mode()
 
 
-def test_the_build_option_is_validated_and_refused_without_pp(fresh_options):
+def test_the_build_option_is_validated_and_allowed_without_pp(fresh_options):
     from primus.backends.diffusion.diffusers import components, options
     from primus.backends.diffusion.diffusers.distributed.pp import (
         build_mode,
@@ -542,9 +549,17 @@ def test_the_build_option_is_validated_and_refused_without_pp(fresh_options):
     with pytest.raises(ValueError, match="build must be one of"):
         build_mode()
     options.load({"primus_diffusion_pp": {"build": "meta"}})
-    with pytest.raises(ValueError, match="without pipeline parallelism"):
-        validate_pp(1, "zero3", 1, 1, False, False, 1)
+    validate_pp(1, "zero3", 1, 1, False, False, 1)  # an opt-in at pp=1, not a layout key
     validate_pp(2, "zero3", 1, 1, False, False, 2)
+
+
+def test_pp1_meta_opt_in_gives_the_same_weights_as_every_pipeline_layout():
+    """The pp=1 opt-in (a one-stage layout) starts from the weights any pp=N stage holds; the legacy Nucleus init differs."""
+    seeded = _reference("nucleus").state_dict()
+    legacy = PrimusNucleusMoEImageTransformer.load(dict(NUCLEUS), torch.float32).state_dict()
+    stage = _stage("nucleus", 1, 2).state_dict()
+    assert all(_same(v, seeded[k]) for k, v in stage.items())
+    assert not all(_same(legacy[k], seeded[k]) for k in seeded)
 
 
 # ---------------------------------------------------------------- Nucleus costs and the expert shard in the report
@@ -704,3 +719,95 @@ def test_the_bytes_a_rank_allocates_follow_its_own_blocks_not_the_whole_model():
             }
         ),
     )
+
+
+# ---------------------------------------------------------------- review fixes: devices, RNG, poison, holders, hub cache
+
+
+def test_rebuilt_holders_are_computed_on_the_cpu_and_moved_to_the_device():
+    holder = _reference("wan").rope
+    expected = {k: v.clone() for k, v in holder._buffers.items()}
+    mb._rebuild_holder(
+        holder, torch.device("meta")
+    )  # the destination device is only a move: the values come from the CPU build
+    assert all(b.device.type == "meta" for b in holder._buffers.values())
+    fresh = _reference("wan").rope
+    for key, value in expected.items():
+        assert _same(value, fresh._buffers[key])
+
+
+def test_materialize_leaves_the_global_cpu_and_cuda_rng_states_alone(monkeypatch):
+    calls = []
+    for name in ("manual_seed", "manual_seed_all"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a, _n=name, **k: calls.append(_n))
+    torch.manual_seed(1234)
+    before = torch.get_rng_state().clone()
+    model = PrimusWanTransformer.load(dict(WAN), torch.float32, meta=True)
+    trim_to_stage(model, 1, 2)
+    calls.clear()
+    mb.materialize(model, "cpu")
+    assert torch.equal(torch.get_rng_state(), before)  # the training seed survives the init
+    assert calls == []  # no CUDA generator was reseeded
+    after = torch.rand(1)
+    torch.manual_seed(1234)
+    assert torch.equal(after, torch.rand(1))
+
+
+def test_a_buffer_no_init_rule_wrote_is_caught_instead_of_left_as_garbage():
+    class Half(nn.Linear):
+        def __init__(self):
+            super().__init__(4, 4)
+            self.register_buffer("scale", torch.ones(4))  # reset_parameters does not know it
+
+    class Holder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.half = Half()
+
+    with pytest.raises(ValueError, match="still unset after its init rule"):
+        mb.build_seeded(Holder, 1, "cpu")
+
+
+def test_a_parameter_free_module_over_parameter_bearing_children_must_define_reset_buffers():
+    class Table(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("freqs", torch.arange(4.0))
+            self.proj = nn.Linear(2, 2)
+
+    class Holder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.table = Table()
+
+    with pytest.raises(ValueError, match="reset_buffers"):
+        mb.build_seeded(Holder, 1, "cpu")
+
+
+def test_a_hub_id_in_the_local_cache_resolves_like_a_directory_and_a_missing_one_does_not(
+    tmp_path, monkeypatch
+):
+    import huggingface_hub
+
+    ref = _reference("wan")
+    ref.save_pretrained(str(tmp_path / "snap"))
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda repo, local_files_only=False, **k: (
+            str(tmp_path / "snap")
+            if repo == "org/cached" and local_files_only
+            else (_ for _ in ()).throw(OSError(repo))
+        ),
+    )
+    found = mb.resolve_checkpoint("org/cached", "")
+    assert found is not None and found[0].startswith(str(tmp_path / "snap"))
+    assert mb.resolve_checkpoint("org/not-cached", "") is None
+
+
+def test_the_nucleus_block_cost_is_the_same_for_a_local_expert_slice_as_for_the_full_experts():
+    full = PrimusNucleusMoEImageTransformer.load(dict(NUCLEUS), torch.float32, meta=True).pp_block_costs()
+    sliced = PrimusNucleusMoEImageTransformer.load(
+        dict(NUCLEUS), torch.float32, ep_slice=(0, 2), meta=True
+    ).pp_block_costs()
+    assert full.blocks == sliced.blocks  # one expert's tensor, not numel // (global or local) expert count
