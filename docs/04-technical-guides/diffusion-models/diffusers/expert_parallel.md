@@ -55,7 +55,7 @@ in-loop validation sampling, selective AC (`keep_*`), `optimizer.impl: fused`, a
 expert-parallel rank runs the same local batch shape). Context parallelism is refused with expert-choice routing (it picks the
 top tokens over a sample's whole sequence) and allowed with token-choice. Tensor parallelism is refused with a named setup error (the experts would run on every tensor-parallel rank, and no
 expert-parallel model has a tensor-parallel plan; see "What EP x TP would take" below). Pipeline parallelism is allowed with
-expert-choice routing and refused with token-choice (see "Pipeline parallelism"). The MLPerf mode refuses `ep_size > 1`. Var-len packing changes the token count per step and must not be
+expert-choice and token-choice routing (see "Pipeline parallelism" and "Token-choice for Nucleus-Image"). The MLPerf mode refuses `ep_size > 1`. Var-len packing changes the token count per step and must not be
 combined with EP. A local batch shape that changes after the first call is caught on the rank that sees it, but its peers then
 wait in the all-to-all: `primus_diffusion_resilience.collective_timeout_s` is the backstop.
 
@@ -75,8 +75,8 @@ wait in the all-to-all: `primus_diffusion_resilience.collective_timeout_s` is th
 * The Nucleus rotary table needs the image shapes and the text mask on every stage, which the carried activations do not give.
   The model's `PpPlan` therefore sets the generic `stage_kwargs` hook: per-micro-batch, non-carried inputs that every stage
   computes from its own copy of the micro-batch.
-* Refused: `router: token_choice` with `pp_size > 1` (stage-local gate statistics and the aux-loss scale under the pipeline
-  schedule are not validated). Everything refused with PP alone (see [pipeline_parallel.md](pipeline_parallel.md)) stays refused.
+* `router: token_choice` with `pp_size > 1` is allowed (see "Token-choice for Nucleus-Image"). Refused with it: `primus_diffusion_moe.metrics: detailed`
+  (the per-layer keys are numbered inside a stage; `brief` folds the values over the pipeline group). Everything refused with PP alone (see [pipeline_parallel.md](pipeline_parallel.md)) stays refused.
 * Example configs: `examples/diffusion/configs/MI355X/nucleus_moe_reduced_diffusers-pp2_ep2_dp2_m2.yaml` (4 GPUs) and its
   reference `...-ref_ep2_dp2_m2.yaml` (2 GPUs, dp 2, the same two micro-batches per step, no pipeline).
 
@@ -139,3 +139,19 @@ all-to-all, one `.tolist()` per MoE layer and variable-split all-to-alls. It wor
 * The safetensors fast path bypasses diffusers' `from_pretrained` key conversions and `_keep_in_fp32_modules` (the strict key and
   shape check turns a mismatch into an error); the `local_experts` context patches `SwiGLUExperts.__init__` class-wide (restored on
   exceptions, not thread-safe).
+
+
+## Token-choice for Nucleus-Image
+
+`primus_diffusion_moe.router: token_choice` swaps every MoE layer of the Nucleus-Image model to a token-choice layer in place
+(`models/nucleus_image/token_choice.py`; same parameter objects and names, plus the fp32 bias buffer `gate.e_score_correction_bias`).
+The preset is DeepSeek-V3 style: sigmoid scores, `top_k` 8, the selected scores renormalised and scaled by the layer's `route_scale` (2.5), an
+aux-loss-free selection bias (`bias_update_factor` 1e-3) and the shared expert. YAML keys: `top_k`, `shared_expert` (default true),
+`aux_loss_coeff` (default 0), `bias_update_factor`; they are refused with the expert-choice router. The router weight keeps its name
+(`img_mlp.gate.weight`); with `shared_expert: false` the shared-expert weights are not in the model.
+
+Under pipeline parallelism the gate statistics stay stage-local. The expert counts and the aux values are summed over the stage's
+`dp_replicate x dp_shard x cp` group (the bias update and the metrics), the same on every rank of a stage; with `metrics: brief` the folded values are
+combined over the pipeline group at report steps. The auxiliary loss reaches the router through `AuxLossAutoScaler`, whose scale is
+`DiffusersEngine.aux_loss_scale`: `1 / gradient_accumulation_steps`, and for the pipeline engine `M / gradient_accumulation_steps`, because the
+schedule divides every gradient by `M` again (with `M == gradient_accumulation_steps` the scale is 1 and the net weight is `1 / M`, as for the main loss).
