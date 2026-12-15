@@ -274,22 +274,28 @@ To be measured with this guide: means of the two runs of each arm in one group, 
 | Real data | B | to be measured | to be measured | to be measured | to be measured | to be measured | to be measured |
 | Real data | C | to be measured | to be measured | to be measured | to be measured | to be measured | to be measured |
 
-### Two nodes, this code (pending: two-node rerun)
+### Two nodes, this code
 
-Setup: 2 x 8 MI355X, EP16 (16 experts per GPU), GBS 64, the same 4-layer proxy, `NCCL_IB_QPS_PER_CONNECTION=1 NCCL_MAX_P2P_NCHANNELS=16`, `ultraep` with 4 slots, `per_step`, and Primus-Turbo at the commit of [Versions](#versions). Means of the two runs of each arm in one job; negative is faster. The numbers are pending a two-node rerun.
+Setup: 2 x 8 MI355X, EP16 (16 experts per GPU), GBS 64, the same 4-layer proxy, `NCCL_IB_QPS_PER_CONNECTION=1 NCCL_MAX_P2P_NCHANNELS=16`, `ultraep` with 4 slots, `per_step`, and Primus-Turbo at the commit of [Versions](#versions). Primus was the code of this PR plus the test-only router change of the next paragraph (inert unless the emulation is switched on). Both groups ran in one job, each in the order A B C C B A; all 12 runs completed with no NaN iteration. Means of the two runs of each arm; negative is faster.
 
 The emulation rows need a test-only router change that is not in this PR, and are for orientation only. The change reproduces the per-GPU loads of a 64-GPU run whose busiest GPU has 5.8 times the mean load.
 
 | Group | Arm | Steps 51-150, ms | Steps 201-300, ms | Steps 301-400, ms | vs A (51-150 / 201-300 / 301-400) |
 | --- | --- | --- | --- | --- | --- |
-| Real data (400 steps, A B C C B A) | A | TBD (two-node rerun) | TBD (two-node rerun) | TBD (two-node rerun) | |
-| | B | TBD (two-node rerun) | TBD (two-node rerun) | TBD (two-node rerun) | TBD (two-node rerun) |
-| | C | TBD (two-node rerun) | TBD (two-node rerun) | TBD (two-node rerun) | TBD (two-node rerun) |
-| EP64 load emulation (mock data, 150 steps, A B C C B A) | A | TBD (two-node rerun) | | | |
-| | B | TBD (two-node rerun) | | | TBD (two-node rerun) |
-| | C | TBD (two-node rerun) | | | TBD (two-node rerun) |
+| Real data (400 steps, A B C C B A) | A | 986.0 | 1081.6 | 1030.8 | |
+| | B | 997.4 | 993.0 | 992.4 | +1.1% / -8.2% / -3.7% |
+| | C | 988.0 | 996.5 | 990.0 | +0.2% / -7.9% / -4.0% |
+| EP64 load emulation (mock data, 150 steps, A B C C B A) | A | 1758.0 | | | |
+| | B | 1124.0 | | | -36.1% |
+| | C | 1071.8 | | | -39.0% |
 
-The rerun has 400 steps, so compare it with the earlier code below on steps 201-400 (the mean of its 201-300 and 301-400 windows).
+Read the real-data gain with the noise of arm A in mind. The two DeepEP runs differed by 19 ms on steps 51-150 (976.7 and 995.4), 94 ms on steps 201-300 (1034.8 and 1128.4) and 52 ms on steps 301-400 (1004.7 and 1056.9). The two runs of each replication arm differed by at most 2.3 ms on steps 51-300 and 7.0 ms on steps 301-400. Against the faster DeepEP run alone, scope `ep` is 4.0% faster on steps 201-300 and 1.2% faster on steps 301-400; against the mean of the two DeepEP runs it is 8.2% and 3.7% faster. So on steps 201-400 replication is about 1-4% faster than the faster DeepEP run and about 4-8% faster than the mean of the two. On steps 51-150 the arms are about equal, while the routing is less uneven (busiest GPU 1.19-1.22 times the mean before planning on steps 51-150 and 1.35-1.70 times on steps 201-300, median over the plans of each replication run).
+
+- **Loss**: at step 400 every real-data run is at 5.249-5.254. The two DeepEP runs differ by up to 6.85e-4 per step over steps 1-50 (1.08e-3 in an earlier two-node job).
+- **Peak memory**: 125.6 GB with DeepEP, 131.9 GB with replication (both scopes).
+- **Emulation plans** (steps 51-150, median and maximum over the plan lines): the busiest GPU has 4.948 (at most 5.858) times the mean load before planning, and 1.034 (at most 1.139) with scope `ep` or 1.146 (at most 1.180) with scope `node` after. Scope `ep` places a median of 39 replicas per plan, 19 of them on the other node; scope `node` places 35, none on the other node.
+
+This run has 400 steps, so compare it with the earlier code below on steps 201-400, the mean of the 201-300 and 301-400 windows: DeepEP 1056.2 ms, scope `ep` 992.7 ms (-6.0%) and scope `node` 993.3 ms (-6.0%). Against the faster DeepEP run alone (1019.8 ms on steps 201-400) they are 2.7% and 2.6% faster.
 
 ### Two nodes, earlier code
 
@@ -302,11 +308,32 @@ Same setup, with an earlier revision of this PR and Primus-Turbo [#675](https://
 
 What changes on 8 nodes: each GPU holds 4 experts instead of 16, replicas can go to 63 GPUs instead of 15, and inter-node traffic spreads over 8 nodes. The two-node emulation did not model the last two.
 
+### Two nodes, EP communication overlap
+
+Setup: the 2 x 8 MI355X, EP16, GBS 64 setup and the code of [Two nodes, this code](#two-nodes-this-code), mock data, forced skew (`--moe_router_force_biased=-1.0`, expert bias off), 150 steps; step time is the mean of steps 51-150. Each arm runs with `--overlap_moe_expert_parallel_comm true` (OV) and without it. All 11 runs completed with no NaN iteration.
+
+The job was requeued during the round, so its runs landed on two different node pairs. The same arm took 17-39% longer on node pair 1 than on node pair 2, so compare runs only within a pair. One run per cell, except DeepEP without OV on node pair 1, which is the mean of two runs (1415.2 and 1414.4 ms, within 1 ms).
+
+| Arm | Node pair 1, ms | vs DeepEP without OV, pair 1 | Node pair 2, ms | vs DeepEP without OV, pair 2 |
+| --- | --- | --- | --- | --- |
+| DeepEP | 1414.8 | | 1206.0 | |
+| DeepEP, OV | 1415.6 | +0.1% | 1105.5 | -8.3% |
+| Replication, scope `ep` | 1373.7 | -2.9% | 1016.9 | -15.7% |
+| Replication, scope `ep`, OV | 1331.4 | -5.9% | 982.3 | -18.5% |
+| Replication, scope `ep`, `moe_replica_async_comm: false` | 1449.0 | +2.4% | 1042.1 | -13.6% |
+
+- **OV with replication** works and shortens the replication step by 3.1% on node pair 1 (1373.7 -> 1331.4 ms) and 3.4% on node pair 2 (1016.9 -> 982.3 ms); the two pairs agree.
+- **OV with DeepEP** is not conclusive: +0.1% on node pair 1 and -8.3% on node pair 2, one OV run each. Do not read either as the gain of the overlap.
+- **Asynchronous replica transfers**: `moe_replica_async_comm: false` adds 75.3 ms per step (5.5%) on node pair 1 and 25.2 ms (2.5%) on node pair 2.
+- **Peak memory** (the same on both pairs): DeepEP 118.3 GB, DeepEP with OV 126.0 GB, replication 130.7 GB, replication with OV 136.4 GB.
+- **Loss** is identical to the printed digits in all 11 runs at steps 1, 50, 100 and 150; the mock data is memorised, so this is no quality signal.
+- **Plans**: every replication run has the same plan statistics (same seed and skew): the busiest GPU at 2.348 (at most 2.951) times the mean before planning and 1.003 (at most 1.012) after, with a median of 15 replicas per plan, 10 of them on the other node.
+
 ## Optional: EP communication overlap
 
-`--overlap_moe_expert_parallel_comm true` with replication is allowed with Turbo DeepEP (see [Prerequisites](moe-expert-replication.md#prerequisites)). Besides a single-node DeepSeek-V3 proxy ([Results](moe-expert-replication.md#results)), it was measured on a single node only with the 4-layer Muse Spark proxy at EP8, this PR's code and the same Primus-Turbo #675 changes (forced skew -1.0, GBS 32, 150 steps, steps 51-150). All runs completed, with the same loss at step 1 in all six and step-150 losses within 9.1e-4.
+`--overlap_moe_expert_parallel_comm true` with replication is allowed with Turbo DeepEP (see [Prerequisites](moe-expert-replication.md#prerequisites)). Besides a single-node DeepSeek-V3 proxy ([Results](moe-expert-replication.md#results)) and two nodes ([Two nodes, EP communication overlap](#two-nodes-ep-communication-overlap)), it was measured on a single node with the 4-layer Muse Spark proxy at EP8, this PR's code and the same Primus-Turbo #675 changes (forced skew -1.0, GBS 32, 150 steps, steps 51-150). All runs completed, with the same loss at step 1 in all six and step-150 losses within 9.1e-4.
 
-With the overlap on in both arms, replication was 1.2% faster than DeepEP (955.1 against 966.6 ms, two runs each). The overlap made DeepEP 3.6% faster (1003.2 -> 966.6 ms) and replication 1.1% slower (945.1 -> 955.1 ms; one run without the overlap), and added 5-9 GB of peak memory (DeepEP 179.5 -> 184.8 GB, replication 184.0 -> 192.6 GB). It has not run across nodes, and the configs leave it off. To try it, run an extra group A B B A with the flag added to both arms, and compare against the same group without it.
+With the overlap on in both arms, replication was 1.2% faster than DeepEP (955.1 against 966.6 ms, two runs each). The overlap made DeepEP 3.6% faster (1003.2 -> 966.6 ms) and replication 1.1% slower (945.1 -> 955.1 ms; one run without the overlap), and added 5-9 GB of peak memory (DeepEP 179.5 -> 184.8 GB, replication 184.0 -> 192.6 GB). It has not run on more than two nodes, and the configs leave it off. To try it, run an extra group A B B A with the flag added to both arms, and compare against the same group without it.
 
 ## Limitations
 
