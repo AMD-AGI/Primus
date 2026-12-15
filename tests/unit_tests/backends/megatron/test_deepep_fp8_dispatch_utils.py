@@ -5,7 +5,8 @@
 ###############################################################################
 
 """``turbo_deepep_fp8_dispatch``'s torch-only parts, on CPU: the EP amax (also from a rank with no
-tokens) and the check that the Primus-Turbo in use has the internals the dispatch calls."""
+tokens), the early-amax hand-off (``turbo_deepep_fp8_early_amax``) and the check that the
+Primus-Turbo in use has the internals the dispatch calls."""
 
 import sys
 import types
@@ -15,8 +16,11 @@ import torch
 import torch.distributed as dist
 
 from primus.backends.megatron.core.extensions.deepep_fp8_dispatch_utils import (
+    FP8_DISPATCH_BWD_TURBO_KWARGS,
+    FP8_DISPATCH_BWD_TURBO_SYMBOLS,
     FP8_DISPATCH_TURBO_KWARGS,
     FP8_DISPATCH_TURBO_SYMBOLS,
+    EarlyEPAmax,
     ep_amax,
     local_amax,
     missing_turbo_internals,
@@ -113,3 +117,84 @@ def test_require_turbo_internals_names_the_option(monkeypatch):
 def test_fp8_dispatch_keywords_are_on_listed_symbols():
     for module_name, name in FP8_DISPATCH_TURBO_KWARGS:
         assert name in FP8_DISPATCH_TURBO_SYMBOLS[module_name]
+
+
+class _Work:
+    def __init__(self):
+        self.waits = 0
+
+    def wait(self):
+        self.waits += 1
+
+
+@pytest.fixture
+def async_all_reduces(monkeypatch):
+    """dist.all_reduce stand-in: records the started (async) and the blocking all-reduces."""
+    started, blocking = [], []
+
+    def all_reduce(tensor, op=None, group=None, async_op=False):
+        if async_op:
+            started.append(_Work())
+            return started[-1]
+        blocking.append(tensor)
+        return None
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    return started, blocking
+
+
+def test_early_amax_reused_for_the_same_input_and_its_view(async_all_reduces):
+    started, blocking = async_all_reduces
+    hand_off = EarlyEPAmax()
+    x = torch.randn(2, 4, 16)
+    hand_off.start(x, None)
+    amax = hand_off.take(x.view(-1, 16), None)  # the dispatcher's reshape
+    assert amax.item() == x.abs().max().item()
+    assert [w.waits for w in started] == [1] and blocking == []
+    assert (hand_off.reused, hand_off.discarded) == (1, 0)
+
+
+@pytest.mark.parametrize("change", ["copy", "in_place", "other_tensor"])
+def test_early_amax_discarded_when_the_tokens_are_not_the_input(async_all_reduces, change):
+    """A copy, an in-place change or another tensor (even at the same address) gets its own
+    all-reduce; the started one is still waited for, once."""
+    started, blocking = async_all_reduces
+    hand_off = EarlyEPAmax()
+    x = torch.randn(8, 16)
+    hand_off.start(x, None)
+    if change == "copy":
+        tokens = x.clone()
+    elif change == "in_place":
+        x.mul_(2.0)
+        tokens = x
+    else:
+        tokens = torch.randn(8, 16)
+    with pytest.warns(UserWarning, match="turbo_deepep_fp8_early_amax"):
+        amax = hand_off.take(tokens, None)
+    assert amax.item() == tokens.abs().max().item()
+    assert [w.waits for w in started] == [1] and len(blocking) == 1
+    assert (hand_off.reused, hand_off.discarded) == (0, 1)
+
+
+def test_early_amax_never_leaves_an_all_reduce_unwaited(async_all_reduces):
+    started, blocking = async_all_reduces
+    hand_off = EarlyEPAmax()
+    x = torch.randn(8, 16)
+    hand_off.start(x, None)
+    hand_off.start(x, None)  # a second route before a dispatch drains the first
+    hand_off.drain()  # a BF16 dispatch drains the second
+    assert [w.waits for w in started] == [1, 1]
+    assert hand_off.take(x, None).item() == x.abs().max().item()  # nothing pending: blocking
+    assert len(blocking) == 1
+
+
+def test_early_amax_without_start_is_the_blocking_all_reduce(async_all_reduces):
+    started, blocking = async_all_reduces
+    assert EarlyEPAmax().take(torch.empty(0, 16), None).item() == 0.0
+    assert started == [] and len(blocking) == 1
+
+
+def test_fp8_dispatch_bwd_keywords_are_on_listed_symbols():
+    symbols = {**FP8_DISPATCH_TURBO_SYMBOLS, **FP8_DISPATCH_BWD_TURBO_SYMBOLS}
+    for module_name, name in FP8_DISPATCH_BWD_TURBO_KWARGS:
+        assert name in symbols[module_name]

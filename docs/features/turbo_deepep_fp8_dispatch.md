@@ -68,8 +68,15 @@ forward path runs:
    `fp8: hybrid`), hidden zero-padded to a multiple of 128.
 3. DeepEP dispatches the FP8 bytes with the forward's cached handle (`_FP8GradDeepEPCombine`).
 4. The received rows are permuted as FP8 bytes (`_FP8GradUnpermute`).
-5. fc2 (`PrimusTurboGroupedLinear`, through `grouped_gemm_fp8_tensorwise_fp8_grad`) uses the FP8
-   gradient as-is for its dgrad and variable-K wgrad. Turbo's fused grouped MLP takes it as well.
+5. fc2 (`PrimusTurboRowParallelGroupedLinear`, through `grouped_gemm_fp8_tensorwise_fp8_grad`) uses
+   the FP8 gradient as-is for its dgrad and variable-K wgrad. Turbo's fused grouped MLP takes it as
+   well. fc1 keeps Turbo's `grouped_gemm_fp8`.
+
+The combine takes the FP8 path only when its own `token_dispatch` dispatched FP8 (recorded per
+call), so a layer whose dispatch stayed BF16 never gets an FP8 gradient. The dispatcher also checks,
+when it is built, that the Primus-Turbo internals this path calls are there (`FP8GroupedGemmTensorFunc`,
+`_grouped_gemm_fp8_variable_k_impl_wrapper`, `grouped_gemm_fp8_impl` and their keywords), and the
+backward checks the `ctx` fields it reads from Turbo's forward.
 
 Numerics: with the same scale, fc2's dgrad and wgrad are bitwise equal to today's (the cast is
 elementwise). The scale is the EP group's gradient amax instead of this rank's permuted rows', so it is
@@ -80,5 +87,9 @@ never smaller and the gradient differs by that scale only, within the FP8 tensor
 `turbo_deepep_fp8_early_amax: true` (needs `turbo_deepep_fp8_dispatch: true`) starts the forward's EP
 amax all-reduce asynchronously from `MoELayer.route` on the MoE layer's input (the pre-MLP norm's
 output), before the router; `token_dispatch` waits for it just before the FP8 cast. The value is the
-same. If the tensor that reaches the dispatch is not that input, the dispatcher runs its own
-all-reduce as before.
+same. The pending all-reduce keeps a reference to that input and is used only when the tokens the
+dispatch casts are that input, unchanged (same storage and element count, no in-place write since,
+a reshape is fine). Otherwise the dispatcher waits for it, discards it, warns once, and runs its own
+all-reduce as before; the choice depends on what the model does between the router and the
+dispatch, the same on every rank. It is skipped in evaluation and with `moe_latent_size` (the
+dispatched tokens are then the latent projection of the input).
