@@ -843,9 +843,13 @@ class DiffusersEngine:
 
             dtype = ExportConfig.from_options().torch_dtype()
 
-        def cast(t: torch.Tensor) -> torch.Tensor:
+        from primus.backends.diffusion.diffusers.export.exporter import keeps_fp32
+
+        def cast(t: torch.Tensor, name: str = "") -> torch.Tensor:
             t = t.detach()
-            return t.to(dtype) if (dtype is not None and t.is_floating_point()) else t
+            return (
+                t.to(dtype) if (dtype is not None and t.is_floating_point() and not keeps_fp32(name)) else t
+            )
 
         full = self._gather_full_state()  # a collective under FSDP: every rank calls it
         # With several ranks only rank 0 writes (DDP replicas hold the same weights; the others have nothing to add),
@@ -869,23 +873,23 @@ class DiffusersEngine:
             else:  # sharded: PEFT would save DTensors, so write the gathered adapter itself
                 self.module.peft_config["default"].save_pretrained(path)
                 save_file(
-                    {k: cast(v).contiguous().cpu() for k, v in adapter.items()},
+                    {k: cast(v, k).contiguous().cpu() for k, v in adapter.items()},
                     os.path.join(path, "adapter_model.safetensors"),
                 )
             # also the diffusers LoRA layout, which stock `load_lora_adapter` / `load_lora_weights` read
             state = diffusers_lora_names(adapter)
             save_file(
-                {k: cast(v).contiguous().cpu() for k, v in state.items()},
+                {k: cast(v, k).contiguous().cpu() for k, v in state.items()},
                 os.path.join(path, "pytorch_lora_weights.safetensors"),
             )
         elif full is not None or dtype is not None:
             # not sharded but a dtype cast: cast on the host
             if full is not None:  # cast in place, one tensor at a time: the host never holds both copies
                 for k in list(full):
-                    full[k] = cast(full.pop(k)).cpu()
+                    full[k] = cast(full.pop(k), k).cpu()
                 weights = full
             else:
-                weights = {k: cast(v).cpu() for k, v in self.module.state_dict().items()}
+                weights = {k: cast(v, k).cpu() for k, v in self.module.state_dict().items()}
             # diffusers' save_pretrained reads the module's own (sharded) state, so load the gathered tensors
             # into a meta-device copy (assign: no second copy of the weights) and save that
             base = self._base_model()

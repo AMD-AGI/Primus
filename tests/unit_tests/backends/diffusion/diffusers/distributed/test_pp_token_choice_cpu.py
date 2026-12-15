@@ -60,3 +60,14 @@ def test_trainer_runs_pp2_x_ep2_with_token_choice_end_to_end():
 def test_checkpoint_saved_under_pp2_x_ep2_with_token_choice_resumes_to_the_uninterrupted_run_with_the_stage_local_bias():
     detected = worker.spawn_case("ckpt")
     assert all(not kinds for kinds in detected.values()), detected
+
+
+def test_pp4_export_with_a_dense_only_rank0_writes_the_marker_with_the_effective_settings_and_an_fp32_bias():
+    """The marker comes from the settings stored at the swap, not from the layers rank 0 holds (stage 0 is a dense block)."""
+    detected = worker.spawn_case("pp4_export")
+    assert all(not kinds for kinds in detected.values()), detected
+
+
+def test_a_marker_that_depends_on_the_layers_of_the_rank_is_detected_by_the_pp4_export():
+    detected = worker.spawn_case("mutant_pp4_export_fallback")
+    assert "export" in set().union(*detected.values()), detected

@@ -64,6 +64,14 @@ def _lora_rename(name: str, rename: Mapping[str, str]) -> str:
     return f"{prefix}{mapped[: -len('.weight')]}{sep}{tail}"
 
 
+#: buffers that stay fp32 in an export whatever ``dtype`` is (the router selection bias of a token-choice MoE: a bf16 rounding would change the routing)
+KEEP_FP32_SUFFIXES = ("e_score_correction_bias",)
+
+
+def keeps_fp32(name: str) -> bool:
+    return name.endswith(KEEP_FP32_SUFFIXES)
+
+
 def export_tensors(
     model: torch.nn.Module,
     *,
@@ -111,7 +119,7 @@ def export_tensors(
         emit = torch.distributed.get_rank() == 0
     for name, tensor in selected.items():
         full = _materialize(
-            tensor, dtype, to_cpu and emit
+            tensor, None if keeps_fp32(name) else dtype, to_cpu and emit
         )  # a rank that drops the tensor skips the host copy
         if emit:
             yield name, full

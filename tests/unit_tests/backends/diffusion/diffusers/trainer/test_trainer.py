@@ -625,6 +625,9 @@ def test_export_write_is_atomic_and_a_failure_leaves_no_final_file(tmp_path, mon
     from primus.backends.diffusion.diffusers.export import writer
 
     class Engine:
+        def _base_model(self):
+            return object()
+
         def get_per_tensor_param(self, **kw):
             return iter([("w", torch.ones(3))]), None
 
