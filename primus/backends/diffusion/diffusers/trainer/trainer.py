@@ -588,14 +588,24 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
     def _meta_build_mode(self):
         """``"auto"`` / ``"meta"`` when the model is to be built on the meta device (``pp_size > 1`` and a model whose ``load``
-        takes ``meta``; ``primus_diffusion_pp.build``: ``full`` keeps the whole-model build), else ``False``.
+        takes ``meta``; ``primus_diffusion_pp.build``: ``full`` keeps the whole-model build; at ``pp_size == 1`` only an explicit ``build: meta``
+        opts in), else ``False``.
         """
         import inspect
 
-        if self.pmesh.dims.pp <= 1:
-            return False
+        from primus.backends.diffusion.diffusers import options as _options
         from primus.backends.diffusion.diffusers.distributed.pp import build_mode
 
+        if self.pmesh.dims.pp <= 1:
+            # without PP the default build is unchanged; ``build: meta`` is an opt-in (seeded per-module init, the same weights as any
+            # pipeline layout, for pp=1 vs pp=N parity runs)
+            if not (_options.explicit("primus_diffusion_pp.build") and build_mode() == "meta"):
+                return False
+            if "meta" not in inspect.signature(self.registration.primus_cls.load).parameters:
+                raise ValueError(
+                    f"primus_diffusion_pp.build: meta is not supported by {self.registration.primus_cls.__name__}.load"
+                )
+            return "meta"
         mode = build_mode()
         if mode == "full":
             return False
