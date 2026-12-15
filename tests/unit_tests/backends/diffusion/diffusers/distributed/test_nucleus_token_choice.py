@@ -524,3 +524,51 @@ def test_the_sync_free_refusal_follows_the_router_option_not_the_gates_a_stage_h
     _load()
     dense.sync_free = True
     tc.TokenChoiceCallback().on_train_begin(dense)  # expert choice: nothing to refuse
+
+
+def test_save_pretrained_writes_the_marker_before_the_weights(fresh_options, tmp_path, monkeypatch):
+    """``save_pretrained`` (the engine export path): a failing weight write leaves the marker, never weights without it."""
+    from diffusers import NucleusMoEImageTransformer2DModel as Stock
+
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER
+
+    _load(primus_diffusion_moe=TC)
+    model = _tc_model()
+    seen = []
+    real = Stock.save_pretrained
+
+    def spy(self, directory, *a, **k):
+        seen.append((tmp_path / directory.name / TC_MARKER).is_file())
+        return real(self, directory, *a, **k)
+
+    monkeypatch.setattr(Stock, "save_pretrained", spy)
+    model.save_pretrained(tmp_path / "ok")
+    assert seen == [True]
+
+    def broken(self, directory, *a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Stock, "save_pretrained", broken)
+    with pytest.raises(OSError, match="disk full"):
+        model.save_pretrained(tmp_path / "fail")
+    assert sorted(p.name for p in (tmp_path / "fail").iterdir()) == [TC_MARKER]
+
+
+def test_an_expert_choice_export_removes_a_stale_token_choice_marker(fresh_options, tmp_path):
+    from primus.backends.diffusion.diffusers.export import writer
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER
+
+    _load(primus_diffusion_moe=TC)
+    _tc_model().save_pretrained(tmp_path / "a")
+    assert (tmp_path / "a" / TC_MARKER).is_file()
+    _load()
+    ec = _model()
+    ec.save_pretrained(tmp_path / "a")  # same directory, now expert choice
+    assert not (tmp_path / "a" / TC_MARKER).exists()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / TC_MARKER).write_text("{}")
+    engine = SimpleNamespace(
+        get_per_tensor_param=lambda **kw: (iter(ec.state_dict().items()), None), _base_model=lambda: ec
+    )
+    writer.write_export(engine, str(tmp_path / "b"))
+    assert not (tmp_path / "b" / TC_MARKER).exists()
