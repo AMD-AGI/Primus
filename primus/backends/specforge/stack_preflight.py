@@ -42,7 +42,7 @@ ROCM_STACK_ENV_DEFAULTS = (
 FALSEY = {"0", "false", "no", "off"}
 TRUTHY = {"1", "true", "yes", "on"}
 
-DEFAULT_SGLANG_PIN_PREFIX = "0.5.23"
+DEFAULT_SGLANG_PIN_PREFIX = "1.0.0"
 
 
 def _env_flag(env: Mapping[str, str], name: str) -> Optional[bool]:
@@ -190,8 +190,8 @@ def collect_issues(params: Any, env: Optional[Mapping[str, str]] = None) -> list
             "SpecForge root was not resolved; set SPECFORGE_ROOT or specforge_root "
             "(relative draft configs will not load)"
         )
-    elif not (root / "configs").is_dir():
-        issues.append(f"SpecForge root is missing configs/: {root}")
+    elif not any((root / d).is_dir() for d in ("specforge/config/draft", "configs")):
+        issues.append(f"SpecForge root is missing specforge/config/draft/: {root}")
 
     if mode == "capture":
         data_path = capture.get("data_path") or environ.get("CAPTURE_DATA_PATH")
@@ -202,7 +202,9 @@ def collect_issues(params: Any, env: Optional[Mapping[str, str]] = None) -> list
         output_path = capture.get("output_path")
         if not output_path:
             issues.append("capture output_path is required")
-        draft = capture.get("draft_model_config")
+        draft = capture.get("draft")
+        if not capture.get("script") and not draft:
+            issues.append("capture requires draft pointing to a canonical YAML preset")
         if draft and root is not None:
             draft_path = Path(str(draft))
             if not draft_path.is_absolute():

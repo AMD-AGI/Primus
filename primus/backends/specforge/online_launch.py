@@ -155,6 +155,8 @@ def _model_section(params: Any, env: Optional[Mapping[str, str]] = None) -> dict
         return {}
     if not isinstance(model, dict):
         raise ValueError(f"{path} model must be a mapping")
+    if "draft" in data:
+        return {**model, "draft": data["draft"]}
     return model
 
 
@@ -198,7 +200,7 @@ def _existing_draft_config(
     env: Optional[Mapping[str, str]] = None,
     model: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Path]:
-    """Draft JSON named by ``model.draft_model_config``.
+    """Canonical draft preset, with a fallback for legacy JSON recipes.
 
     An override wins over the Hydra file. Relative paths resolve only against
     the SpecForge checkout, never the process working directory. A name that
@@ -208,7 +210,9 @@ def _existing_draft_config(
     if model is None:
         model = _model_section(params, env)
     overrides = flatten_overrides(getattr(params, "specforge_overrides", None))
-    raw = _present(overrides.get("model.draft_model_config"))
+    raw = _present(overrides.get("draft")) or _present(overrides.get("model.draft_model_config"))
+    if raw is None:
+        raw = _model_scalar(model, "draft")
     if raw is None:
         raw = _model_scalar(model, "draft_model_config")
     if raw is None:
@@ -221,7 +225,7 @@ def _existing_draft_config(
     root = resolve_specforge_root(params, env=env)
     found = _path_in_specforge_checkout(raw, root)
     if found is None:
-        raise ValueError(f"model.draft_model_config is not a file: {raw}")
+        raise ValueError(f"draft or model.draft_model_config is not a file: {raw}")
     return found
 
 
@@ -324,7 +328,7 @@ def resolve_capture_layer_ids(
     target_model_path: Optional[str] = None,
     model: Optional[Mapping[str, Any]] = None,
 ) -> tuple[int, ...]:
-    """Read capture layer ids from the recipe draft JSON.
+    """Read capture layer ids from the top-level draft YAML preset or legacy JSON.
 
     ``model.draft_model_config`` in the SpecForge Hydra file, or an override of
     that field, names the file. DFlash-family drafts list
@@ -338,10 +342,27 @@ def resolve_capture_layer_ids(
     draft = _existing_draft_config(params, env=env, model=model)
     if draft is None:
         raise ValueError(
-            "model.draft_model_config must point at an existing draft JSON; "
+            "draft must name a preset or model.draft_model_config must point at an existing draft JSON; "
             "capture layer ids come from that file"
         )
+    if draft.suffix.lower() in (".yml", ".yaml"):
+        return canonical_capture_features(draft)[0]
     return layer_ids_from_draft_json(draft, target_model_path=target_model_path)
+
+
+def canonical_capture_features(path: Path) -> tuple[tuple[int, ...], int]:
+    """Read the explicit target taps and target width from a DFlash preset."""
+    import yaml
+
+    try:
+        features = yaml.safe_load(path.read_text(encoding="utf-8"))["spec_config"]["target_features"]
+        layers = _layer_id_tuple(features["target_layer_ids"])
+        width = features["hidden_size"]
+    except (OSError, KeyError, TypeError, yaml.YAMLError) as exc:
+        raise ValueError(f"Invalid spec_config.target_features in {path}: {exc}") from exc
+    if not layers or min(layers) < 0 or type(width) is not int or width <= 0:
+        raise ValueError(f"Invalid target_layer_ids or hidden_size in {path}")
+    return layers, width
 
 
 def online_settings(params: Any, env: Optional[Mapping[str, str]] = None) -> dict[str, Any]:

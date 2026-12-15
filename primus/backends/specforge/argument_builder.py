@@ -10,8 +10,7 @@ Translate Primus module params into a SpecForge command line.
 SpecForge is configured by its own Hydra-style YAML plus dotted ``key=value``
 overrides on the command line. Primus therefore does not rebuild SpecForge's
 config tree; it only points at a SpecForge config and forwards overrides.
-Offline capture wraps SpecForge's preparation script with a temporary plugin
-transport; SpecForge still owns preprocessing and the persisted feature schema.
+Primus launches local capture servers and passes their URLs to SpecForge; SpecForge still owns preprocessing and the persisted feature schema.
 
 Params consumed here:
 
@@ -288,6 +287,12 @@ def build_capture_argv(
     nproc = capture.get("nproc_per_node") or os.environ.get("NPROC_PER_NODE") or "1"
     torchrun = capture.get("torchrun") or "torchrun"
     script = capture.get("script")
+    if not script:
+        # SpecForge uses one CPU client per server. SGLang owns TP ranks.
+        tp = int(capture.get("tp_size") or 1)
+        if tp < 1 or int(nproc) < 1 or int(nproc) % tp:
+            raise ValueError("tp_size must divide nproc_per_node (TP stays within a node)")
+        nproc = int(nproc) // tp
     environ = os.environ if env is None else env
     nodes = int(nnodes) if nnodes is not None else 1
     rank = int(node_rank) if node_rank is not None else 0
@@ -363,7 +368,9 @@ def resolve_specforge_root(params: Any, env: Optional[Mapping[str, str]] = None)
     if not config_path.is_absolute():
         return None
     for parent in config_path.parents:
-        looks_like_checkout = (parent / "configs").is_dir() and (parent / "pyproject.toml").is_file()
+        looks_like_checkout = (
+            (parent / "specforge/config/draft").is_dir() or (parent / "configs").is_dir()
+        ) and (parent / "pyproject.toml").is_file()
         if parent.name == "SpecForge" or looks_like_checkout:
             return parent
     return None

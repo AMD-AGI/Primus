@@ -26,11 +26,13 @@ from primus.backends.specforge.online_launch import (
 @pytest.fixture
 def recipe(tmp_path):
     root = tmp_path / "SpecForge"
-    (root / "configs").mkdir(parents=True)
-    (root / "configs/draft.json").write_text('{"dflash_config":{"target_layer_ids":[1,8,15,22,29]}}')
+    (root / "specforge/config/draft").mkdir(parents=True)
+    (root / "specforge/config/draft/preset.yaml").write_text(
+        "spec_config:\n  target_features: {hidden_size: 2560, target_layer_ids: [1,8,15,22,29]}"
+    )
     config = root / "run.yaml"
     config.write_text(
-        "model:\n  target_model_path: Qwen/Qwen3.5-4B\n  draft_model_config: configs/draft.json\n"
+        "model:\n  target_model_path: Qwen/Qwen3.5-4B\ndraft: specforge/config/draft/preset.yaml\n"
     )
     return SimpleNamespace(
         specforge_root=str(root),
@@ -294,7 +296,7 @@ def test_capture_preflight_checks_transport_only_for_default_entrypoint(
     monkeypatch.setattr(
         stack_preflight.shutil, "which", lambda name: "/bin/mooncake_master" if available else None
     )
-    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(__version__="0.5.23"))
+    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace(__version__="1.0.0"))
     monkeypatch.setitem(sys.modules, "sglang.srt.server_args", SimpleNamespace(ServerArgs=object))
     monkeypatch.setitem(sys.modules, "aiter", SimpleNamespace())
     issues = stack_preflight.collect_issues(recipe, env={})

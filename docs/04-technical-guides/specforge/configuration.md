@@ -46,7 +46,7 @@ export NPROC_PER_NODE=8
   --config examples/specforge/configs/qwen3.5-4b-dflash-offline-capture.yaml
 ```
 
-Full config reference. Extra `specforge_capture` keys are flags for SpecForge
+Primus consumes `tp_size` and `sglang_*` for the local server. It passes client flags to SpecForge
 [`scripts/prepare_hidden_states.py`](https://github.com/sgl-project/SpecForge/blob/main/scripts/prepare_hidden_states.py).
 
 ```yaml
@@ -74,8 +74,7 @@ modules:
         filter_output_path: ${OUTPUT_DIR}/hidden_states  # filtered shards (train on these)
         filter_block_size: ${BLOCK_SIZE:16}  # DFlash block size
         filter_min_kept: ${FILTER_MIN_KEPT:1}  # fail if fewer shards survive
-        strategy: dflash                 # SpecForge capture strategy
-        draft_model_config: configs/qwen3.5-4b-dflash.json  # relative to specforge_root
+        draft: specforge/config/draft/presets/qwen3.5-4b-dflash.yaml  # relative to specforge_root
         trust_remote_code: true          # allow custom HF code
         cache_dir: ${OUTPUT_DIR}/sf-cache  # download / KV cache
         chat_template: qwen3.5           # chat template name
@@ -209,7 +208,7 @@ modules:
         # skip_tokenizer_init: true   # or SKIP_TOKENIZER_INIT; false inits the tokenizer
         mooncake_protocol: ${MOONCAKE_PROTOCOL:tcp}  # Mooncake transport
         mooncake_lease_ttl_ms: ${MOONCAKE_LEASE_TTL_MS:500}  # KV lease TTL
-        # Capture layer ids come from the draft JSON named by model.draft_model_config.
+        # Capture layer ids come from the YAML preset named by draft.
         # DFlash-family drafts use dflash_config.target_layer_ids. EAGLE drafts use
         # eagle_config.eagle_aux_hidden_state_layer_ids, or the target depth when
         # that list is omitted. They are not set here.
