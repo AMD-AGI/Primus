@@ -152,3 +152,23 @@ Under pipeline parallelism the gate statistics stay stage-local. The expert coun
 combined over the pipeline group at report steps. The auxiliary loss reaches the router through `AuxLossAutoScaler`, whose scale is
 `DiffusersEngine.aux_loss_scale`: `1 / gradient_accumulation_steps`, and for the pipeline engine `M / gradient_accumulation_steps`, because the
 schedule divides every gradient by `M` again (with `M == gradient_accumulation_steps` the scale is 1 and the net weight is `1 / M`, as for the main loss).
+
+Further notes on the token-choice swap:
+
+* **Preset.** The preset forces sigmoid scores (the layer's own `use_sigmoid` is not read). `top_k` is one value for every layer; the per-layer
+  `capacity_factors` list of the expert-choice model has no counterpart, so the per-layer FLOPs no longer match the expert-choice model's.
+* **Router init.** A random-init model with `router: token_choice` draws each router weight (`[E, 2 * hidden]`) from `N(0, 0.02)` in fp32 with one
+  CPU generator per MoE layer, seeded by `expert_seed(seed, layer, "router", 0)` where `layer` is the index in the model's global MoE-layer order. The
+  values do not depend on the pipeline split or on `ep_size`. The expert-choice init keeps the stock `nn.Linear` weights.
+* **Exports are not loadable as the stock model.** A token-choice export carries the bias buffers
+  (`img_mlp.gate.e_score_correction_bias`) and, with `shared_expert: false`, no shared-expert weights. Stock diffusers loads the expert-choice
+  architecture: it drops the bias and re-initialises a missing shared expert, with a warning only, and routes with another router. The export
+  therefore carries a marker file `primus_nucleus_token_choice.json` (router, `top_k`, shared expert) next to the weights. Primus' `load` reads it,
+  swaps the model before loading (with or without an expert slice) and restores the bias; it is refused when `primus_diffusion_moe.router` is not
+  `token_choice`, when the YAML `shared_expert` disagrees with the checkpoint, or when the directory has no local safetensors. A YAML `top_k` replaces
+  the checkpoint's.
+* **Counting.** The gate counts the expert loads and the aux value only for a forward with autograd enabled (a training forward). A no-grad forward
+  is not a step forward: this skips the pipeline engine's stage-metadata dry run and, in the non-pipeline engine, no-grad forwards such as an RL old-policy
+  pass. Activation checkpointing is non-reentrant (`CheckpointImpl.NO_REENTRANT`, `routed_checkpoint`); a reentrant checkpoint runs its first forward
+  without autograd and would count nothing, so the wrappers must stay non-reentrant (a test asserts it).
+* **Refused:** `router: token_choice` with LoRA (the swap replaces the router and the experts' class under the adapters).
