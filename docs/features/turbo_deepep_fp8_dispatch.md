@@ -16,7 +16,8 @@ then the experts quantize the permuted rows (an amax pass and a cast over them).
    `QuantizedTensor`, which Turbo's `grouped_gemm_fp8` and `grouped_mlp_fp8` take as their input
    without quantizing it again.
 
-Backward of the dispatch is unchanged: the input gradient is unpermuted and combined in BF16.
+Backward of the dispatch is unchanged: the input gradient is unpermuted and combined in BF16. (The
+backward of the combine, below, is a separate option.)
 
 Numerics: the expert input uses the group's amax instead of the amax of this rank's permuted rows. With
 the same scale the fc1 output is bitwise equal. The group's amax is never smaller than this rank's, so
@@ -63,9 +64,10 @@ an amax and a cast over the (top-k times larger) permuted gradient. With
 `turbo_deepep_fp8_dispatch_bwd: true` (needs `turbo_deepep_fp8_dispatch: true`) the mirror of the
 forward path runs:
 
-1. The abs-max of the source gradient rows is all-reduced (MAX) over the EP group.
+1. The abs-max of the source gradient rows is all-reduced (MAX) over the dispatcher's group (TP × EP).
 2. The rows are cast once to FP8 with that scale, in the recipe's gradient dtype (e5m2 under
-   `fp8: hybrid`), hidden zero-padded to a multiple of 128.
+   `fp8: hybrid`, e4m3 under `fp8: e4m3`, where small gradients underflow sooner under a group-wide
+   scale), hidden zero-padded to a multiple of 128.
 3. DeepEP dispatches the FP8 bytes with the forward's cached handle (`_FP8GradDeepEPCombine`).
 4. The received rows are permuted as FP8 bytes (`_FP8GradUnpermute`).
 5. fc2 (`PrimusTurboRowParallelGroupedLinear`, through `grouped_gemm_fp8_tensorwise_fp8_grad`) uses
@@ -88,8 +90,9 @@ never smaller and the gradient differs by that scale only, within the FP8 tensor
 amax all-reduce asynchronously from `MoELayer.route` on the MoE layer's input (the pre-MLP norm's
 output), before the router; `token_dispatch` waits for it just before the FP8 cast. The value is the
 same. The pending all-reduce keeps a reference to that input and is used only when the tokens the
-dispatch casts are that input, unchanged (same storage and element count, no in-place write since,
-a reshape is fine). Otherwise the dispatcher waits for it, discards it, warns once, and runs its own
-all-reduce as before; the choice depends on what the model does between the router and the
-dispatch, the same on every rank. It is skipped in evaluation and with `moe_latent_size` (the
+dispatch casts are that input, unchanged (same storage, dtype and element count, no in-place write
+since; a reshape is fine). Otherwise the dispatch stops with an error that says to turn the option
+off: falling back to a second, blocking all-reduce on one rank while the others reuse theirs would
+leave the group with different collectives and hang. Megatron's MoE layer passes the router's input
+to the dispatch unchanged. The hand-off is skipped in evaluation and with `moe_latent_size` (the
 dispatched tokens are then the latent projection of the input).

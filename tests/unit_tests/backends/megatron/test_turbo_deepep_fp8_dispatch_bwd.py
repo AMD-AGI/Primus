@@ -48,7 +48,8 @@ class _FP8Grad(torch.autograd.Function):
         return _tensorwise_fp8(data, scale_inv, grad.shape[0], grad.shape[1], grad.dtype, float8_e5m2), None
 
 
-def _setup(num_tokens=512, hidden=2880, ffn=2880, num_local_experts=4, topk=4):
+def _setup(num_tokens=512, hidden=2880, ffn=2048, num_local_experts=4, topk=4):
+    """fc2 of 4 local experts (ffn -> hidden; hidden is not a multiple of 128, ffn differs from it)."""
     torch.manual_seed(0)
     indices = torch.rand(num_tokens, 2 * num_local_experts, device="cuda").topk(topk, dim=-1).indices
     indices = indices.masked_fill(indices >= num_local_experts, -1)
@@ -62,11 +63,12 @@ def _setup(num_tokens=512, hidden=2880, ffn=2880, num_local_experts=4, topk=4):
     )
     w2 = (torch.randn(num_local_experts, hidden, ffn, device="cuda") * 0.02).to(torch.bfloat16)
     grad = torch.randn(num_tokens, hidden, device="cuda", dtype=torch.bfloat16)
-    return act, row_id_map, counts, w2, grad
+    routed = (indices >= 0).any(dim=-1)  # tokens with a local expert: the rows the permute keeps
+    return act, row_id_map, counts, w2, grad, routed
 
 
 def test_fp8_grad_unpermute_gives_same_fc2_grads():
-    act, row_id_map, counts, w2, grad = _setup()
+    act, row_id_map, counts, w2, grad, routed = _setup()
     num_tokens, hidden = grad.shape
 
     a_ref, w_ref = act.clone().requires_grad_(), w2.clone().requires_grad_()
@@ -80,8 +82,8 @@ def test_fp8_grad_unpermute_gives_same_fc2_grads():
     )
     y.backward(grad)
 
-    # the scale today's path takes: the amax of the permuted gradient (= of the routed rows here)
-    amax = grad.abs().amax().float().reshape(1)
+    # the scale today's path takes: the amax of the permuted gradient, i.e. of the routed rows
+    amax = grad[routed].abs().amax().float().reshape(1)
     a_new, w_new = act.clone().requires_grad_(), w2.clone().requires_grad_()
     out = grouped_gemm_fp8_tensorwise_fp8_grad(a_new, w_new, counts, CFG)
     y_new = _FP8GradUnpermute.apply(out, row_id_map, torch.Size((num_tokens, hidden)), 4, 0)
@@ -93,7 +95,7 @@ def test_fp8_grad_unpermute_gives_same_fc2_grads():
 
 
 def test_bf16_grad_takes_bf16_permute():
-    act, row_id_map, counts, w2, grad = _setup()
+    act, row_id_map, counts, w2, grad, _ = _setup()
     num_tokens, hidden = grad.shape
     a_ref, a_new = act.clone().requires_grad_(), act.clone().requires_grad_()
     out_ref = pt.ops.grouped_gemm_fp8(a_ref, w2, counts, trans_b=True, config=CFG)

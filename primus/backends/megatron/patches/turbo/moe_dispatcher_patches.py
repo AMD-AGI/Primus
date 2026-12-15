@@ -104,7 +104,7 @@ def patch_moe_fp8_early_amax(ctx: PatchContext):
     def route_with_early_amax(self, hidden_states, *args, **kwargs):
         # With moe_latent_size the dispatched tokens are the latent projection of this input, not it.
         start = getattr(self.token_dispatcher, "start_fp8_dispatch_amax", None)
-        if start is not None and self.training and not self.config.moe_latent_size:
+        if start is not None and self.training and not getattr(self.config, "moe_latent_size", None):
             start(hidden_states)
         return route(self, hidden_states, *args, **kwargs)
 

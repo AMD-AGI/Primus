@@ -151,13 +151,13 @@ def test_early_amax_reused_for_the_same_input_and_its_view(async_all_reduces):
     amax = hand_off.take(x.view(-1, 16), None)  # the dispatcher's reshape
     assert amax.item() == x.abs().max().item()
     assert [w.waits for w in started] == [1] and blocking == []
-    assert (hand_off.reused, hand_off.discarded) == (1, 0)
 
 
-@pytest.mark.parametrize("change", ["copy", "in_place", "other_tensor"])
-def test_early_amax_discarded_when_the_tokens_are_not_the_input(async_all_reduces, change):
-    """A copy, an in-place change or another tensor (even at the same address) gets its own
-    all-reduce; the started one is still waited for, once."""
+@pytest.mark.parametrize("change", ["copy", "in_place", "other_tensor", "other_dtype"])
+def test_early_amax_refuses_tokens_that_are_not_the_input(async_all_reduces, change):
+    """A copy, an in-place change, another tensor or another dtype raises instead of a second,
+    rank-local all-reduce (which would leave the group with different collectives); the started
+    all-reduce is still waited for, once."""
     started, blocking = async_all_reduces
     hand_off = EarlyEPAmax()
     x = torch.randn(8, 16)
@@ -167,13 +167,13 @@ def test_early_amax_discarded_when_the_tokens_are_not_the_input(async_all_reduce
     elif change == "in_place":
         x.mul_(2.0)
         tokens = x
-    else:
+    elif change == "other_tensor":
         tokens = torch.randn(8, 16)
-    with pytest.warns(UserWarning, match="turbo_deepep_fp8_early_amax"):
-        amax = hand_off.take(tokens, None)
-    assert amax.item() == tokens.abs().max().item()
-    assert [w.waits for w in started] == [1] and len(blocking) == 1
-    assert (hand_off.reused, hand_off.discarded) == (0, 1)
+    else:
+        tokens = x.view(torch.int32)
+    with pytest.raises(RuntimeError, match="turbo_deepep_fp8_early_amax=false"):
+        hand_off.take(tokens, None)
+    assert [w.waits for w in started] == [1] and blocking == []
 
 
 def test_early_amax_never_leaves_an_all_reduce_unwaited(async_all_reduces):

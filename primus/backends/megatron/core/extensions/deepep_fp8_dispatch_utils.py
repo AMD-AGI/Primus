@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import importlib
 import inspect
-import warnings
 from typing import Iterable, List, Mapping, Optional, Tuple
 
 import torch
@@ -132,23 +131,20 @@ class EarlyEPAmax:
     asynchronously before the router (``start``) and taken by the FP8 dispatch (``take``).
 
     ``start`` keeps a reference to the input, so its memory cannot be handed to another tensor
-    while the all-reduce is pending, and notes its version counter. ``take`` uses the pending
-    value only for that same input, unchanged: same storage, same first element, same number of
-    elements, and no in-place write since ``start`` (a view, such as the dispatcher's reshape,
-    shares the version counter). Anything else waits for the pending all-reduce, discards it and
-    runs a blocking one on the tensor given, as without the option; which branch runs depends only
-    on what the model does between the router and the dispatch, the same on every rank, never on
-    where the allocator put a tensor. Every started all-reduce is waited for exactly once.
+    while the all-reduce is pending, and notes its version counter. ``take`` accepts only that same
+    input, unchanged: same storage, same first element, same dtype and number of elements, and no
+    in-place write since ``start`` (a view, such as the dispatcher's reshape, shares the version
+    counter). Anything else raises: falling back to a second, blocking all-reduce on one rank while
+    the others reuse theirs would leave the group with different collectives, and the job would
+    hang instead of stopping. Every started all-reduce is waited for exactly once.
     """
 
     def __init__(self):
         self._pending: Optional[tuple] = None
-        self.reused = 0
-        self.discarded = 0
 
     @staticmethod
     def _key(x: torch.Tensor) -> tuple:
-        return (x.untyped_storage().data_ptr(), x.data_ptr(), x.numel(), x._version)
+        return (x.untyped_storage().data_ptr(), x.data_ptr(), x.dtype, x.numel(), x._version)
 
     def start(self, x: torch.Tensor, group) -> None:
         """Start the all-reduce of ``x``'s abs-max over ``group`` (a pending one is drained first)."""
@@ -164,23 +160,20 @@ class EarlyEPAmax:
             pending[3].wait()
 
     def take(self, x: torch.Tensor, group) -> torch.Tensor:
-        """The EP amax of ``x``: the pending one when it was started on ``x``, else a blocking one."""
+        """The EP amax of ``x``: the pending one when it was started on ``x``; a blocking one when
+        none is pending (no ``start`` for this call, e.g. evaluation)."""
         pending, self._pending = self._pending, None
-        if pending is not None:
-            _, key, amax, work = pending
-            work.wait()
-            if key == self._key(x):
-                self.reused += 1
-                return amax
-            self.discarded += 1
-            if self.discarded == 1:
-                warnings.warn(
-                    "turbo_deepep_fp8_early_amax: the tokens the FP8 dispatch casts are not the MoE "
-                    "layer's input (copied or changed between the router and the dispatch); its early "
-                    "all-reduce is discarded and the dispatch runs its own, so the option gains nothing.",
-                    stacklevel=2,
-                )
-        return ep_amax(x, group)
+        if pending is None:
+            return ep_amax(x, group)
+        _, key, amax, work = pending
+        work.wait()
+        if key != self._key(x):
+            raise RuntimeError(
+                "turbo_deepep_fp8_early_amax: the tokens the FP8 dispatch casts are not the MoE layer's "
+                "input (copied or changed between the router and the dispatch), so the early amax does not "
+                "apply to them; set turbo_deepep_fp8_early_amax=false."
+            )
+        return amax
 
 
 def missing_turbo_internals(

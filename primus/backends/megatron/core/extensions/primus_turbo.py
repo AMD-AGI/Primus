@@ -3069,15 +3069,10 @@ class _FP8DeepEPDispatch(torch.autograd.Function):
         from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
             moe_dispatch_impl,
         )
-        from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
-            quantize_fp8_tensorwise_pad_impl,
-        )
 
         hidden_size = hidden_states.shape[-1]
-        # amax_partials: the cast takes the EP-wide amax instead of measuring its own input.
-        x_fp8, scale_inv = quantize_fp8_tensorwise_pad_impl(
-            hidden_states, quantize_dtype, k_align=_TURBO_FP8_PAD_ALIGN, amax_partials=amax
-        )
+        # The cast takes the EP-wide amax instead of measuring its own input.
+        x_fp8, scale_inv = _fp8_cast_rows(hidden_states, amax, quantize_dtype)
         recv_fp8, recv_indices, recv_probs, tokens_per_expert, handle = moe_dispatch_impl(
             x_fp8,
             group,
@@ -3095,14 +3090,8 @@ class _FP8DeepEPDispatch(torch.autograd.Function):
         ctx.allocate_on_comm_stream = allocate_on_comm_stream
         ctx.recv_shape = (recv_fp8.shape[0], hidden_size)
         ctx.orig_dtype = hidden_states.dtype
-        recv = PrimusTurboQuantizedTensor(
-            recv_fp8,
-            scale_inv,
-            shape=torch.Size((recv_fp8.shape[0], hidden_size)),
-            orig_dtype=hidden_states.dtype,
-            dest_dtype=quantize_dtype,
-            granularity=ScalingGranularity.TENSORWISE,
-            quantized_axis=-1,
+        recv = _tensorwise_fp8(
+            recv_fp8, scale_inv, recv_fp8.shape[0], hidden_size, hidden_states.dtype, quantize_dtype
         )
         ctx.mark_non_differentiable(recv_indices)
         return recv, recv_indices, recv_probs, torch.tensor(tokens_per_expert), handle
@@ -3613,19 +3602,17 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         outside Turbo FP8 tensorwise keeps the BF16 dispatch)."""
         return self._tensorwise_fp8_dtypes(self.turbo_deepep_fp8_dispatch)[0]
 
-    def _fp8_grad_dispatch_dtype(self):
-        """FP8 dtype of the dispatched output gradient under ``turbo_deepep_fp8_dispatch_bwd``, or None.
-
-        Read by ``token_dispatch`` when it dispatches FP8; its combine uses what that call recorded
-        (``_combine_fp8_grad_dtype``), not the state at combine time. The gradient takes the
-        recipe's backward dtype (e5m2 under the hybrid recipe).
+    def _fp8_dispatch_dtypes(self):
+        """(tokens, gradient) FP8 dtypes of a dispatch and of its combine's backward, or None for
+        the one that stays BF16. The gradient is FP8 only under ``turbo_deepep_fp8_dispatch_bwd`` and
+        only when the tokens went out as FP8; it takes the recipe's gradient dtype (e5m2 under
+        ``fp8: hybrid``, e4m3 under ``fp8: e4m3``). ``token_dispatch`` records the gradient's for its
+        combine (``_combine_fp8_grad_dtype``), which does not read the state again.
         """
-        if not self.turbo_deepep_fp8_dispatch_bwd or self._fp8_dispatch_dtype() is None:
-            return None
-        from primus_turbo.pytorch.ops.utils import _get_fp8_dtype
-
-        quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
-        return _get_fp8_dtype(quant_config.data().format, False)
+        tokens, grad = self._tensorwise_fp8_dtypes(self.turbo_deepep_fp8_dispatch)
+        if tokens is None or not self.turbo_deepep_fp8_dispatch_bwd:
+            grad = None
+        return tokens, grad
 
     def start_fp8_dispatch_amax(self, hidden_states: torch.Tensor) -> None:
         """Start the EP amax all-reduce of the tokens ``token_dispatch`` will cast, asynchronously.
@@ -3634,7 +3621,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         all-reduce runs on the communication stream while the router and the dispatch preprocessing
         run; ``token_dispatch`` waits on it just before the cast. The value is the same as the
         all-reduce ``token_dispatch`` issues itself: the tokens are this input, only reshaped. If
-        the tokens are not this input, unchanged, the dispatch runs its own (``EarlyEPAmax``).
+        the tokens are not this input, unchanged, the dispatch stops with an error (``EarlyEPAmax``).
         """
         if not self.turbo_deepep_fp8_early_amax or self._fp8_dispatch_dtype() is None:
             return
@@ -3711,9 +3698,8 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         Returns:
             A tuple of dispatched tokens and probabilities.
         """
-        quantize_dtype = self._fp8_dispatch_dtype()
         # What this call dispatches decides what its combine does (turbo_deepep_fp8_dispatch_bwd).
-        self._combine_fp8_grad_dtype = None if quantize_dtype is None else self._fp8_grad_dispatch_dtype()
+        quantize_dtype, self._combine_fp8_grad_dtype = self._fp8_dispatch_dtypes()
         if quantize_dtype is None:
             self._early_amax.drain()
             return self.deepep_dispatcher._exec_dispatch(hidden_states, probs)
