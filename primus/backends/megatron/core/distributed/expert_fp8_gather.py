@@ -40,12 +40,15 @@ Releasing the uint8 buffers (``expert_fp8_gather_release_u8``). Each bucket's ui
 read last when the step's first micro-batch places the gathered bytes into the layers' padded
 caches; the caches are copies. With the option on, a bucket group's uint8 buffers lose their
 storage (``untyped_storage().resize_(0)``) once every tensor of the group has built its cache
-from them, and get it back (``_grow``) before the next optimizer step quantizes the rank's shard
-into them. A uint8 gather is dispatched only after that quantize, so every path that reads the
-buffer (the placement, the self-check, the forced gather that finishes a pending uint8 gather)
-finds it allocated; the dispatch grows it as well, so none relies on that order. The bytes that
-no tensor covers (bucket padding) are not re-zeroed: they are gathered but never read. Nothing
-of the arithmetic changes.
+from them, and also when the step's expert gather is the BFloat16 one (no cache is built from
+them then), and get it back (``_grow``) before the next optimizer step quantizes the rank's
+shard into them. A uint8 gather is dispatched only after that quantize (``fresh``), so every
+path that reads the buffer (the placement, the self-check, the forced gather that finishes a
+pending uint8 gather) finds it allocated. The buffers stay allocated for the rest of the step
+when a forced gather finishes a pending uint8 gather (its caches are then the whole-tensor
+quantize's), when a tensor of the group does not build its cache from them, and for a group
+taken off the 8-bit gather. The bytes that no tensor covers (bucket padding) are not re-zeroed:
+they are gathered but never read. Nothing of the arithmetic changes.
 
 The BFloat16 buffer stays allocated. With the option on, the other ranks' parts of it are
 stale between forced synchronous gathers; every path that disables the forward pre-hooks
@@ -545,10 +548,14 @@ def make_start_param_sync(original):
             # No shard was quantized for this step (first step, or after a forced gather), the
             # direct path will read the BFloat16 weights, or a weight is not finite: the
             # BFloat16 gather.
+            # With the release option the uint8 buffers are freed here too: nothing reads them
+            # before the next optimizer step grows them, unless a uint8 gather of this group is
+            # still in flight (Megatron's own path then refuses the second gather).
+            pending = gs.inflight_u8 or self.param_gather_handle is not None
             gs.fresh = False
             gs.inflight_u8 = False
-            if STATE.release_u8:
-                _release(gs.plans)  # nothing reads them before the next optimizer step grows them
+            if STATE.release_u8 and not pending:
+                _release(gs.plans)
             return original(self, force_sync=False)
 
         assert self.param_gather_handle is None

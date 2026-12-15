@@ -119,6 +119,10 @@ def test_the_supported_configuration_is_accepted(mod, monkeypatch):
             dict(expert_fp8_param_gather=False, expert_fp8_gather_release_u8=True),
             "expert_fp8_gather_release_u8 needs expert_fp8_param_gather",
         ),
+        (
+            dict(expert_fp8_param_gather=False, expert_fp8_gather_release_u8="false"),
+            "expert_fp8_gather_release_u8 must be true or false",
+        ),
     ],
 )
 def test_unsupported_configurations_are_refused(mod, change, word):
@@ -272,3 +276,61 @@ def test_argument_validation_refuses_too(monkeypatch):
                 **{**GOOD, "expert_fp8_param_gather": False, "expert_fp8_param_gather_check": 2}
             )
         )
+    with pytest.raises(ValueError, match="expert_fp8_gather_release_u8 needs expert_fp8_param_gather"):
+        rocm.validate_args_on_rocm(
+            types.SimpleNamespace(
+                **{**GOOD, "expert_fp8_param_gather": False, "expert_fp8_gather_release_u8": True}
+            )
+        )
+
+
+def test_the_release_option_reaches_the_state_through_the_install(mod, monkeypatch):
+    """expert_fp8_gather_release_u8 from the configuration reaches STATE.reset; the release option
+    alone (without the option) makes the patch run, and is refused there."""
+    resets = []
+    impl = types.SimpleNamespace(
+        STATE=types.SimpleNamespace(
+            reset=lambda **kw: resets.append(kw), check_steps=0, release_u8=None, enabled=False
+        ),
+        make_start_param_sync=lambda f: f,
+        make_post_param_sync=lambda f: f,
+        make_step_with_ready_grads=lambda f: f,
+        make_prepare_weights=lambda f: f,
+        make_create_quantized_weight_buffers=lambda f, ext: f,
+    )
+    group_cls = type("_ParamAndGradBucketGroup", (), {"start_param_sync": lambda self: None})
+    group_cls._post_param_sync = lambda self: None
+    pgb = types.SimpleNamespace(_ParamAndGradBucketGroup=group_cls)
+    dist_opt = types.SimpleNamespace(
+        DistributedOptimizer=type("DistributedOptimizer", (), {"step_with_ready_grads": lambda self: None})
+    )
+    ext = types.SimpleNamespace(
+        PrimusTurboQuantizedTensor=object,
+        PrimusTurboGroupedLinear=type("PrimusTurboGroupedLinear", (), {"prepare_weights": lambda self: None}),
+        _maybe_create_quantized_weight_buffers=lambda *a, **k: None,
+    )
+    distributed_pkg = types.SimpleNamespace(param_and_grad_buffer=pgb, expert_fp8_gather=impl)
+    extensions_pkg = types.SimpleNamespace(primus_turbo=ext)
+    for name, module in (
+        ("megatron", types.SimpleNamespace()),
+        ("megatron.core", types.SimpleNamespace()),
+        ("megatron.core.distributed", distributed_pkg),
+        ("megatron.core.distributed.param_and_grad_buffer", pgb),
+        ("megatron.core.optimizer", types.SimpleNamespace(distrib_optimizer=dist_opt)),
+        ("megatron.core.optimizer.distrib_optimizer", dist_opt),
+        ("primus.backends.megatron.core.distributed", distributed_pkg),
+        (mod._IMPL, impl),
+        ("primus.backends.megatron.core.extensions", extensions_pkg),
+        ("primus.backends.megatron.core.extensions.primus_turbo", ext),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    values = {**GOOD, "expert_fp8_gather_release_u8": True}
+    monkeypatch.setattr(mod, "get_param", lambda ctx, name, default=None: values.get(name, default))
+    monkeypatch.setattr(mod, "get_args", lambda ctx: types.SimpleNamespace(**values))
+    patch_function(mod)(None)
+    assert resets == [dict(enabled=True, check_steps=0, release_u8=True)]
+
+    values = {**GOOD, "expert_fp8_param_gather": False, "expert_fp8_gather_release_u8": True}
+    assert mod._needs_patch(None)
+    with pytest.raises(SystemExit, match="expert_fp8_gather_release_u8 needs expert_fp8_param_gather"):
+        patch_function(mod)(None)
