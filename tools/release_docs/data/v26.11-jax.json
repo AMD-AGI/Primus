@@ -2,7 +2,7 @@
   "build_commit": "b19432de537ccf3370dfc4a4b2adca3ff7017a90",
   "build_commit_short": "b19432de",
   "built": "2026-12-11",
-  "content_size_bytes": 36231538538,
+  "content_size_bytes": 16238750984,
   "dockerfile": {
     "in_image_name": "docker-build-recipe.txt",
     "path": ".github/workflows/docker-release/Dockerfile.jax-v26.11",
@@ -492,7 +492,7 @@
   },
   "family": "jax",
   "image": "rocm/jax-training:maxtext-v26.11",
-  "image_id": "7c44f814c210",
+  "image_id": "60855df0aa02",
   "manifest_version": "3ef3cce5d61c3588bccd3a68b5c4b45e3efaa906",
   "native": {
     "hipblaslt": "1.5.0-2344aa74b",
@@ -814,7 +814,7 @@
   ],
   "rocm_path": "/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel",
   "schema_version": 1,
-  "size": "36.2 GB",
+  "size": "53.0 GB",
   "source": "image",
   "version": "v26.11",
   "workspace_repos": {
