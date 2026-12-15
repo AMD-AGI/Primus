@@ -884,16 +884,19 @@ class TokenChoiceCallback:
         self._gates = self._find(trainer)
         if self._gates:
             require_backward_detection()  # the AC recompute test; a missing attribute is an error, not a silent fallback
-            if getattr(trainer, "sync_free", False):
-                raise ValueError(
-                    "the token-choice MoE is refused with the sync-free loop: the expert counts are read on the host in every dispatch "
-                    "and the load-balance metrics read the device vector (perf.sync_free is pinned off for router: token_choice)"
-                )
         from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
         from primus.backends.diffusion.diffusers.distributed.state import (
             get_parallel_mesh,
         )
 
+        # decided by the router option, not by the gates this rank holds: a dense-only pipeline stage must refuse like the others
+        if (self._gates or EpConfig.from_options().router == "token_choice") and getattr(
+            trainer, "sync_free", False
+        ):
+            raise ValueError(
+                "the token-choice MoE is refused with the sync-free loop: the expert counts are read on the host in every dispatch "
+                "and the load-balance metrics read the device vector (perf.sync_free is pinned off for router: token_choice)"
+            )
         cfg = EpConfig.from_options()
         pmesh = get_parallel_mesh()
         # under PP a stage without a MoE layer still takes part in the pipeline-group fold of the metrics (same mode on every stage)

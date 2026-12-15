@@ -288,7 +288,7 @@ def test_validate_ep_accepts_pp_with_expert_choice(fresh_options):
 
 @pytest.mark.parametrize("ep_size", [1, 2])
 def test_token_choice_with_pp_is_accepted_but_not_with_detailed_metrics(fresh_options, ep_size):
-    """The TC x PP refusal is lifted (MoE-2); the per-layer metric keys of ``detailed`` would collide across stages."""
+    """Token choice with pipeline parallelism is accepted; the per-layer metric keys of ``detailed`` would collide across stages."""
     from primus.backends.diffusion.diffusers import components, options
 
     components.load_all()
