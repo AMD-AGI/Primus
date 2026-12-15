@@ -41,6 +41,10 @@ def validate_turbo_fp8_output_layer(args):
                 getattr(args, "fp8_output_proj", False),
                 "no fp8_output_proj (Megatron's TE MXFP8 output layer)",
             ),
+            (
+                getattr(args, "fp8_output_proj_tensorwise", False),
+                "no fp8_output_proj_tensorwise (the TE FP8 output layer; both rebind GPTModel's output layer)",
+            ),
             (getattr(args, "defer_embedding_wgrad_compute", False), "no defer_embedding_wgrad_compute"),
             (
                 bool(getattr(args, "enable_fused_linear_ce", False))

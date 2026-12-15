@@ -64,6 +64,7 @@ def test_the_supported_configuration_is_accepted(mod):
         (dict(untie_embeddings_and_output_weights=False), "untie_embeddings_and_output_weights"),
         (dict(defer_output_wgrad_compute=True), "defer_output_wgrad_compute"),
         (dict(fp8_output_proj=True), "fp8_output_proj"),
+        (dict(fp8_output_proj_tensorwise=True), "fp8_output_proj_tensorwise"),
         (dict(defer_embedding_wgrad_compute=True), "defer_embedding_wgrad_compute"),
         (dict(enable_fused_linear_ce=True), "fused linear cross-entropy"),
     ],
