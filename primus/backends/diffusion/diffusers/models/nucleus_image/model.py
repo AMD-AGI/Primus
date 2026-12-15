@@ -398,21 +398,28 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         return dict(stored)
 
     def write_token_choice_marker(self, directory: str) -> None:
+        """Write the marker (atomically) for a token-choice model; for an expert-choice model remove a stale marker an earlier export left
+        in ``directory`` (the exporter owns that output file), so the directory is not loaded as token choice.
+        """
         marker = self.token_choice_marker()
-        if marker is not None:
-            path = os.path.join(directory, TC_MARKER)
-            with open(path + ".tmp", "w") as f:
-                json.dump(marker, f)
-            os.replace(path + ".tmp", path)
+        path = os.path.join(directory, TC_MARKER)
+        if marker is None:
+            if os.path.isfile(path):
+                os.remove(path)
+            return
+        with open(path + ".tmp", "w") as f:
+            json.dump(marker, f)
+        os.replace(path + ".tmp", path)
 
     def save_pretrained(self, save_directory, *args, **kwargs):
         """Stock ``save_pretrained`` plus, for a token-choice model, the ``primus_nucleus_token_choice.json`` marker. Stock diffusers
         ignores the marker and rebuilds the expert-choice model: it drops the bias buffers and re-initialises a missing shared expert,
         with a warning only. ``load`` reads the marker and swaps before loading."""
-        out = super().save_pretrained(save_directory, *args, **kwargs)
+        # the marker first: weights that landed always have it next to them
         if kwargs.get("is_main_process", True):
+            os.makedirs(str(save_directory), exist_ok=True)
             self.write_token_choice_marker(str(save_directory))
-        return out
+        return super().save_pretrained(save_directory, *args, **kwargs)
 
     def init_router(self, seed) -> None:
         """Token-choice random init of the router weights: ``N(0, ROUTER_INIT_STD)`` in fp32, one CPU generator per MoE layer seeded by
