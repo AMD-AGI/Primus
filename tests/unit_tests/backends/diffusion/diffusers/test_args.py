@@ -470,7 +470,7 @@ def test_pp_configs_load_and_validate_without_output_dir(clean_options, tmp_path
     monkeypatch.delenv("OUTPUT_DIR", raising=False)
     root = Path(__file__).resolve().parents[5]
     files = sorted((root / "examples/diffusion/configs/MI355X/pp").glob("*.yaml"))
-    assert len(files) == 6  # a vanished glob must not pass
+    assert len(files) == 7  # a vanished glob must not pass
     for path in files:
         params = _as_dict(_preset_params(f"pp/{path.name}", "pre_trainer"))
         _validated(copy.deepcopy(params))
