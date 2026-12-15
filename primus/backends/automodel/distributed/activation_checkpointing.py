@@ -56,6 +56,7 @@ WHY FULL AC CAN KEEP THE SELF-ATTENTION OUTPUT (apply_keeping_self_attention):
 from __future__ import annotations
 
 import logging
+import types
 from typing import Any, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,11 @@ def _op_path_parts(path: str) -> List[str]:
         namespace, rest = path.split("::", 1)
         return [namespace, *rest.split(".")]
     return path.split(".")
+
+
+def _op_name(path: str) -> Tuple[str, ...]:
+    """``(namespace, name)`` of an op name in either form, without its overload."""
+    return tuple(_op_path_parts(path)[:2])
 
 
 def _resolve_op(path: str) -> Any:
@@ -301,8 +307,7 @@ def resolve_ops(paths: Sequence[str], *, warn_missing: bool = False) -> frozense
         except (AttributeError, RuntimeError, ValueError):
             if warn_missing:
                 logger.warning(
-                    "ac_keep_self_attention: %r is not a registered torch op in this build; its output is "
-                    "recomputed, not kept",
+                    "keep list: %r is not a registered torch op in this build; its output is recomputed, not kept",
                     path,
                 )
     return frozenset(ops)
@@ -372,6 +377,19 @@ def make_keep_self_attention_context_fn(helpers: Any, extra_ops: Sequence[str] =
 KEEP_SAFE_INDUCTOR_OPTIONS = {"inplace_buffers": False, "allow_buffer_reuse": False}
 
 
+def _keep_safe_compile(self: Any, *args: Any, **kwargs: Any) -> None:
+    """``nn.Module.compile`` with ``KEEP_SAFE_INDUCTOR_OPTIONS`` added (see ``compile_keeping_outputs_intact``)."""
+    if kwargs.get("backend", "inductor") == "inductor":
+        options = dict(kwargs.get("options") or {})
+        mode = kwargs.pop("mode", None)
+        if mode is not None:  # torch.compile takes mode or options, not both: spell the mode out as options
+            import torch
+
+            options = {**torch._inductor.list_mode_options(mode), **options}
+        kwargs["options"] = {**options, **KEEP_SAFE_INDUCTOR_OPTIONS}
+    type(self).compile(self, *args, **kwargs)
+
+
 def compile_keeping_outputs_intact(module: Any) -> None:
     """Make ``module.compile()`` pass ``KEEP_SAFE_INDUCTOR_OPTIONS`` to Inductor, for this module only.
 
@@ -384,22 +402,11 @@ def compile_keeping_outputs_intact(module: Any) -> None:
 
     AutoModel's per-layer compile calls ``compile()`` on the module inside each plain checkpoint wrapper, after
     the wrapping. Compile is lazy, so a config patch around that call would not reach Inductor; an instance
-    ``compile`` that adds the options does, and leaves the process-wide Inductor config alone. A backend other
-    than Inductor gets no options, and ``mode`` (which torch.compile does not take with ``options``) raises.
+    ``compile`` that adds the options does, and leaves the process-wide Inductor config alone. It is bound as a
+    method, so a deep copy of the module compiles the copy. A ``mode`` is passed on as that mode's Inductor
+    options; a backend other than Inductor gets no options.
     """
-    compile_module = type(module).compile
-
-    def compile(*args: Any, **kwargs: Any) -> None:
-        if kwargs.get("backend", "inductor") == "inductor":
-            if kwargs.get("mode") is not None:
-                raise ValueError(
-                    "a block under the keep policy compiles with Inductor options, which torch.compile does not "
-                    f"take together with mode={kwargs['mode']!r}"
-                )
-            kwargs["options"] = {**(kwargs.get("options") or {}), **KEEP_SAFE_INDUCTOR_OPTIONS}
-        compile_module(module, *args, **kwargs)
-
-    module.compile = compile
+    module.compile = types.MethodType(_keep_safe_compile, module)
 
 
 def apply_keeping_self_attention(
@@ -411,6 +418,7 @@ def apply_keeping_self_attention(
     extra_ops: Sequence[str] = (),
     wrap_blocks: Optional[int] = None,
     setting: str = "wrap_blocks",
+    reuse_exposed_ops: Sequence[str] = (),
 ) -> Tuple[str, int]:
     """Full activation checkpointing of every block (or of the first ``wrap_blocks`` blocks), keeping the
     self-attention outputs (see the module docstring) and those of ``extra_ops``.
@@ -431,8 +439,11 @@ def apply_keeping_self_attention(
     The policy keeps an output by holding the tensor the compiled block's op returned. A kept output the
     block's backward does not need is an intermediate of the compiled forward, which Inductor's in-place and
     buffer reuse may overwrite while the policy still holds it: for a kept projection whose bias is added
-    outside the op, the recompute then adds the bias twice. Each wrapped block therefore compiles with both
-    reuses off (``compile_keeping_outputs_intact``); other compiled code keeps Inductor's settings.
+    outside the op, the recompute then adds the bias twice. ``reuse_exposed_ops`` names the kept ops whose
+    output can be such an intermediate (the provider of a kept op knows; each must also be in ``extra_ops``).
+    When there is one, each wrapped block compiles with both reuses off (``compile_keeping_outputs_intact``).
+    Otherwise every kept output is one the backward saves or the block returns, and the blocks compile with
+    Inductor's settings. Other compiled code keeps Inductor's settings either way.
     """
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         CheckpointImpl,
@@ -456,9 +467,14 @@ def apply_keeping_self_attention(
     targets = [(block_list, index) for block_list in block_lists for index in range(len(block_list))]
     if wrap_blocks is not None:
         targets = targets[:wrap_blocks]
+    kept_names = {_op_name(op) for op in extra_ops}
+    unkept = [op for op in reuse_exposed_ops if _op_name(op) not in kept_names]
+    if unkept:
+        raise ValueError(f"reuse_exposed_ops must be kept ops (in extra_ops), got {unkept}")
     context_fn = make_keep_self_attention_context_fn(helpers, extra_ops)
     for block_list, index in targets:
-        compile_keeping_outputs_intact(block_list[index])
+        if reuse_exposed_ops:
+            compile_keeping_outputs_intact(block_list[index])
         block_list[index] = checkpoint_wrapper(
             block_list[index],
             checkpoint_impl=CheckpointImpl.NO_REENTRANT,
@@ -467,11 +483,16 @@ def apply_keeping_self_attention(
         )
     count = len(targets)
     logger.info(
-        "%s wrapped %s blocks with FULL activation checkpointing that keeps the self-attention outputs%s; "
-        "these blocks compile with Inductor's in-place and buffer reuse off, the process-wide config unchanged",
+        "%s wrapped %s blocks with FULL activation checkpointing that keeps the self-attention outputs%s; %s",
         log_prefix,
         count if wrap_blocks is None else f"{count} of {total}",
         f" and those of {', '.join(extra_ops)}" if extra_ops else "",
+        (
+            f"for {', '.join(reuse_exposed_ops)}, these blocks compile with Inductor's in-place and buffer reuse "
+            "off, the process-wide config unchanged"
+            if reuse_exposed_ops
+            else "Inductor's settings unchanged (no kept op is exposed to buffer reuse)"
+        ),
     )
     return MODE_KEEP_SELF_ATTENTION, count
 

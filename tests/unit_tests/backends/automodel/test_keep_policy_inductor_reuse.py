@@ -15,11 +15,15 @@ WHY THIS TEST EXISTS:
   barely moves over a short run, so only a gradient comparison shows it. The policy compiles each wrapped
   block with both reuses off. The GPU tests check the gradients for an in-place case, a buffer-reuse case and
   a consumed scale output, each with a canary that compiles the same block without the fix and must get
-  different gradients (so the test cannot pass vacuously on an Inductor that stops reusing). The CPU tests
-  check the compile options and that plain full and selective AC leave Inductor's settings alone.
+  different gradients (so the test cannot pass vacuously on an Inductor that stops reusing). The fix applies
+  only when a kept op is declared exposed to the reuse (``reuse_exposed_ops``). The CPU tests check the compile
+  options, that keeps without an exposed op and plain full and selective AC leave Inductor's settings alone, and
+  that the instance compile survives a deep copy.
 
 Needs torch and AutoModel's activation-checkpointing module; the gradient test needs a GPU.
 """
+
+import copy
 
 import pytest
 
@@ -123,16 +127,44 @@ def _compile_options(monkeypatch, module):
     return seen
 
 
-def test_keeping_compiles_the_wrapped_blocks_without_reuse(reuse_on, monkeypatch):
+def test_an_exposed_kept_op_compiles_the_wrapped_blocks_without_reuse(reuse_on, monkeypatch):
     model = _Model()
-    ac.apply_keeping_self_attention(helpers, model, ("blocks",), log_prefix="[test]", extra_ops=KEPT_OPS)
+    ac.apply_keeping_self_attention(
+        helpers, model, ("blocks",), log_prefix="[test]", extra_ops=KEPT_OPS, reuse_exposed_ops=KEPT_OPS
+    )
     # the process-wide config is left alone
     assert inductor_config.inplace_buffers and inductor_config.allow_buffer_reuse
     inner = model.blocks[0]._checkpoint_wrapped_module
     assert _compile_options(monkeypatch, inner)["options"] == ac.KEEP_SAFE_INDUCTOR_OPTIONS
 
 
-def test_keep_compile_options_merge_and_refusals(monkeypatch):
+def test_keeps_without_an_exposed_op_leave_inductor_alone(reuse_on, monkeypatch):
+    """Kept outputs that the block's backward saves (or the block returns) are never reused: no options."""
+    model = _Model()
+    ac.apply_keeping_self_attention(helpers, model, ("blocks",), log_prefix="[test]", extra_ops=KEPT_OPS)
+    for block in model.blocks:
+        inner = block._checkpoint_wrapped_module
+        assert "compile" not in vars(inner)
+        assert "options" not in _compile_options(monkeypatch, inner)
+
+
+def test_an_exposed_op_must_be_kept():
+    with pytest.raises(ValueError, match="extra_ops"):
+        ac.apply_keeping_self_attention(
+            helpers, _Model(), ("blocks",), log_prefix="[test]", reuse_exposed_ops=KEPT_OPS
+        )
+    # either name form names the same op
+    ac.apply_keeping_self_attention(
+        helpers,
+        _Model(),
+        ("blocks",),
+        log_prefix="[test]",
+        extra_ops=("primus_ac_reuse_test.two_output_linear",),
+        reuse_exposed_ops=KEPT_OPS,
+    )
+
+
+def test_keep_compile_options_merge_with_options_and_mode(monkeypatch):
     module = nn.Linear(4, 4)
     ac.compile_keeping_outputs_intact(module)
     seen = {}
@@ -142,8 +174,27 @@ def test_keep_compile_options_merge_and_refusals(monkeypatch):
     seen.clear()
     module.compile(backend="aot_eager")
     assert "options" not in seen
-    with pytest.raises(ValueError, match="mode"):
-        module.compile(mode="max-autotune")
+    seen.clear()
+    module.compile(mode="max-autotune")  # torch.compile takes mode or options: the mode becomes options
+    assert "mode" not in seen
+    assert seen["options"] == {
+        **torch._inductor.list_mode_options("max-autotune"),
+        **ac.KEEP_SAFE_INDUCTOR_OPTIONS,
+    }
+
+
+def test_keep_safe_compile_survives_a_deep_copy(monkeypatch):
+    """The instance compile is a bound method, so a deep copy (an EMA or eval copy) compiles itself, not the
+    original, with the keep-safe options."""
+    module = nn.Linear(4, 4)
+    ac.compile_keeping_outputs_intact(module)
+    clone = copy.deepcopy(module)
+    compiled = []
+    monkeypatch.setattr(torch, "compile", lambda fn, **kw: compiled.append((fn, kw)) or fn)
+    clone.compile()
+    (fn, kwargs), = compiled
+    assert fn.__self__ is clone
+    assert kwargs["options"] == ac.KEEP_SAFE_INDUCTOR_OPTIONS
 
 
 @pytest.mark.parametrize("value", ["full", "selective"])
@@ -199,7 +250,12 @@ def test_a_compiled_block_hands_back_the_kept_output_it_computed(monkeypatch, va
                 block.compile()
         else:
             ac.apply_keeping_self_attention(
-                helpers, model, ("blocks",), log_prefix="[test]", extra_ops=KEPT_OPS
+                helpers,
+                model,
+                ("blocks",),
+                log_prefix="[test]",
+                extra_ops=KEPT_OPS,
+                reuse_exposed_ops=KEPT_OPS,
             )
             for block in model.blocks:
                 inner = block._checkpoint_wrapped_module
@@ -257,7 +313,7 @@ def _exported_keep_lists():
     lists["ffn_down_fused.KEPT_OPS"] = ffn_down_fused.KEPT_OPS
     try:
         import primus_turbo.pytorch.ops as turbo_ops
-    except ImportError:
+    except Exception:  # noqa: BLE001 - at collection time: a Turbo that fails to import (no GPU) must not fail the module
         return lists
     for attr in dir(turbo_ops):
         if attr.endswith("_KEPT_OPS"):
@@ -271,6 +327,10 @@ def test_every_exported_keep_list_resolves(constant):
     if constant == "ffn_down_fused.KEPT_OPS" and not hasattr(
         torch.ops.primus_turbo, "ffn_down_gated_residual"
     ):
+        try:
+            import primus_turbo.pytorch.ops  # noqa: F401
+        except Exception:  # noqa: BLE001
+            pytest.skip("Primus-Turbo is not installed or does not import here")
         pytest.skip("the installed Primus-Turbo predates ffn_down_gated_residual")
     for name in names:
         assert ac.resolve_ops([name]), f"{constant}: {name!r} does not resolve"

@@ -167,7 +167,7 @@ def _build(base):
                     wrap_blocks = ac.check_wrap_blocks(
                         model, _WAN_BLOCK_ATTRS, _wrap_blocks_setting(), setting=_WRAP_BLOCKS
                     )
-                    extra_ops = ()
+                    extra_ops, reuse_exposed_ops = (), ()
                     ffn_up = options.flag("primus_wan.ac_keep_ffn_up")
                     qkv = options.flag("primus_wan.ac_keep_qkv")
                     keep_ffn_down_fused = options.flag("primus_perf.wan_ac_keep_ffn_down_fused")
@@ -176,9 +176,11 @@ def _build(base):
 
                         kept_linear.install(model, ffn_up=ffn_up, qkv=qkv, log_prefix=_LOG_PREFIX)
                         extra_ops = kept_linear.KEPT_LINEAR_OPS
+                        reuse_exposed_ops = kept_linear.REUSE_EXPOSED_OPS
                     if keep_ffn_down_fused:
                         if ffn_down_fused.ensure():
                             extra_ops = tuple(extra_ops) + ffn_down_fused.KEPT_OPS
+                            reuse_exposed_ops = tuple(reuse_exposed_ops) + ffn_down_fused.REUSE_EXPOSED_OPS
                         else:
                             logger.warning(
                                 "%s primus_perf.wan_ac_keep_ffn_down_fused is on but the fused op is not used (see the "
@@ -193,6 +195,7 @@ def _build(base):
                         extra_ops=extra_ops,
                         wrap_blocks=wrap_blocks,
                         setting=_WRAP_BLOCKS,
+                        reuse_exposed_ops=reuse_exposed_ops,
                     )
                     value = False
             else:
