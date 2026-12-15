@@ -12,6 +12,7 @@ from primus.backends.megatron.patches.args import rocm_arg_validation
 from primus.backends.megatron.patches.args.rocm_arg_validation import (
     ALLOC_CONF_ENVS,
     validate_cross_entropy_exclusivity,
+    validate_turbo_attention_backend,
     validate_turbo_fp8_permute,
     validate_turbo_grouped_gemm_with_muon,
     validate_turbo_grouped_gemm_without_padding,
@@ -184,6 +185,33 @@ def test_turbo_fp8_permute_disabled_is_noop():
 def test_turbo_fp8_permute_rejects_unsupported_config(overrides, message):
     with pytest.raises(ValueError, match=message):
         validate_turbo_fp8_permute(_fp8_permute_args(**overrides))
+
+
+def test_xattention_backend_needs_turbo_attention():
+    turbo = dict(enable_primus_turbo=True, use_turbo_attention=True)
+    validate_turbo_attention_backend(SimpleNamespace())
+    validate_turbo_attention_backend(SimpleNamespace(turbo_attention_backend="default"))
+    # Primus-Turbo's own backends are only read by its attention, like turbo_gemm_backend by its GEMMs
+    validate_turbo_attention_backend(SimpleNamespace(turbo_attention_backend="fp8:triton,other:flydsl"))
+    validate_turbo_attention_backend(SimpleNamespace(turbo_attention_backend="xattention", **turbo))
+    validate_turbo_attention_backend(SimpleNamespace(turbo_attention_backend=" XAttention ", **turbo))
+    with pytest.raises(ValueError, match="requires enable_primus_turbo=True"):
+        validate_turbo_attention_backend(
+            SimpleNamespace(turbo_attention_backend="xattention", use_turbo_attention=True)
+        )
+    with pytest.raises(ValueError, match="requires use_turbo_attention=True"):
+        validate_turbo_attention_backend(
+            SimpleNamespace(turbo_attention_backend="xattention", enable_primus_turbo=True)
+        )
+    # the keys this backend had in review select nothing now, so they are refused rather than ignored
+    for removed in (dict(use_xattention=True), dict(use_xattention=False), dict(xattention_precision="fp8")):
+        with pytest.raises(ValueError, match="has been removed; set turbo_attention_backend=xattention"):
+            validate_turbo_attention_backend(SimpleNamespace(**removed, **turbo))
+    # one backend for the run: its precision is enable_turbo_attention_float8's
+    with pytest.raises(ValueError, match="cannot be combined with other backends"):
+        validate_turbo_attention_backend(
+            SimpleNamespace(turbo_attention_backend="fp8:xattention,other:flydsl", **turbo)
+        )
 
 
 @pytest.fixture

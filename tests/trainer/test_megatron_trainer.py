@@ -1222,13 +1222,24 @@ class TestProjectionSimulate(PrimusUT):
         env = isolated_torchrun_env()
         return self._check(subprocess.run(cmd, capture_output=True, text=True, env=env))
 
+    def _require_origami(self):
+        # Performance simulate goes through the GEMM simulation backend, which
+        # defaults to origami -- an optional dependency that the image may not
+        # ship (factory.get_gemm_simulation_backend raises if it is missing).
+        import importlib.util
+
+        if importlib.util.find_spec("origami") is None:
+            self.skipTest("projection performance simulate needs the 'origami' package")
+
     def test_performance_simulate_dense(self):
+        self._require_origami()
         self._run_simulate("performance", "--profiling-mode", self._DENSE)
 
     def test_memory_simulate_dense(self):
         self._run_simulate("memory", "--memory-mode", self._DENSE)
 
     def test_performance_simulate_moe(self):
+        self._require_origami()
         # --target-ep-size drives the expert-parallel projection path.
         self._run_simulate("performance", "--profiling-mode", self._MOE, extra=["--target-ep-size", "8"])
 
@@ -1236,6 +1247,7 @@ class TestProjectionSimulate(PrimusUT):
         self._run_simulate("memory", "--memory-mode", self._MOE)
 
     def test_performance_simulate_pp(self):
+        self._require_origami()
         # PP>1 is the only thing that runs the pipeline-scheduler simulator
         # (simulator.py); the PP=1 configs all skip pipeline simulation.
         self._run_simulate(
