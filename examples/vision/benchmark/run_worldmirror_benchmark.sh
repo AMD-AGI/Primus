@@ -29,6 +29,9 @@
 # (higher is better). With a target, a stage stops at the first eval that meets it (MAX steps become a cap) and
 # logs run_stop success; without one it runs its full step count. MLPERF_LOGGING=1 writes
 # <stage>/mlperf_result.log (needs the mlperf-logging package).
+# DROP_CACHES: 1 drops the host page cache before each stage, as MLPerf requires for a timed run (default: on when
+# MLPERF_LOGGING is on). It needs root and a writable /proc/sys, and it affects every process on the host. The
+# MLPerf log records cache_clear=true only when the drop succeeded.
 # Other settings: MASTER_PORT (29531 for Stage 1, +1 for Stage 2), ATTENTION_BACKEND, VISION_BUILD_GSPLAT=1 on the
 # first run so the install hook builds gsplat for Stage 2.
 
@@ -47,6 +50,10 @@ EVAL_STEPS=${EVAL_STEPS:-10}
 KEEP_CHECKPOINTS=${KEEP_CHECKPOINTS:-0}
 BASE_PORT=${MASTER_PORT:-29531}
 CONFIG_DIR=examples/vision/configs/MI355X
+case "${DROP_CACHES:-${MLPERF_LOGGING:-0}}" in
+1 | true | True | TRUE | yes | on) DROP_CACHES=1 ;;
+*) DROP_CACHES=0 ;;
+esac
 
 export SEED EVAL_STEPS HYPERSIM_TRAIN_DIR HYPERSIM_VAL_DIR
 export GPUS_PER_NODE=${GPUS_PER_NODE:-8} NNODES=${NNODES:-1} NODE_RANK=${NODE_RANK:-0} MASTER_ADDR=${MASTER_ADDR:-localhost}
@@ -59,9 +66,17 @@ say() { echo "[$(date +%F_%T)] $*" | tee -a "$LOGS/phase.log"; }
 run_stage() {
     local stage=$1 steps=$2 port=$3 key=$4 file=$5 metric=$6 target=$7
     mkdir -p "$OUT/stage$stage"
-    say "stage$stage start: seed=$SEED steps=$steps eval_steps=$EVAL_STEPS $key=$file target=${target:-none}"
+    local cleared=0
+    if [ "$DROP_CACHES" = 1 ]; then
+        if sync && { echo 3 >/proc/sys/vm/drop_caches; } 2>/dev/null; then
+            cleared=1
+        else
+            say "stage$stage: could not drop the page cache (needs root and a writable /proc/sys); cache_clear=false"
+        fi
+    fi
+    say "stage$stage start: seed=$SEED steps=$steps eval_steps=$EVAL_STEPS $key=$file target=${target:-none} cache_cleared=$cleared"
     env MASTER_PORT="$port" MAX_STEPS="$steps" SAVE_STEPS="$steps" LR_SCHEDULE_STEPS="$steps" "$key=$file" \
-        TARGET_METRIC="${target:+$metric}" TARGET_VALUE="$target" \
+        TARGET_METRIC="${target:+$metric}" TARGET_VALUE="$target" MLPERF_CACHE_CLEARED="$cleared" \
         OUTPUT_DIR="$OUT/stage$stage" PRIMUS_WORKSPACE="$OUT/ws$stage" \
         ./primus-cli direct -- train posttrain --config "$CONFIG_DIR/worldmirror-stage$stage-posttrain.yaml" \
         >"$LOGS/stage$stage.log" 2>&1

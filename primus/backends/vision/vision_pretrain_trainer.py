@@ -45,6 +45,14 @@ def _eval_total_batches(trainer_args: dict) -> int:
     return per_rank * world
 
 
+def _cache_cleared() -> bool:
+    """Whether the launcher dropped the page cache before this run (``MLPERF_CACHE_CLEARED``).
+
+    The trainer cannot do it itself: it needs root on the host, before any data is read.
+    """
+    return os.environ.get("MLPERF_CACHE_CLEARED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _log_submission(mllogger, trainer_args: dict, dataset_config: dict) -> None:
     c = mllogger.constants
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -72,12 +80,12 @@ def _log_submission(mllogger, trainer_args: dict, dataset_config: dict) -> None:
             metadata={"unit": "images", "kind": "max_per_step"},
         )
     mllogger.event(c.GRADIENT_ACCUMULATION_STEPS, accum)
+    # opt_base_learning_rate and opt_adamw_weight_decay come from the built optimizer (the trainer logs
+    # them before init_stop), because the model can set both per parameter group.
     mllogger.event(c.OPT_NAME, "adamw")
-    mllogger.event(c.OPT_BASE_LR, float(trainer_args.get("learning_rate", 1.0e-4)))
     mllogger.event(c.OPT_ADAMW_BETA_1, float(trainer_args.get("adam_beta1", 0.9)))
     mllogger.event(c.OPT_ADAMW_BETA_2, float(trainer_args.get("adam_beta2", 0.95)))
     mllogger.event(c.OPT_ADAMW_EPSILON, float(trainer_args.get("adam_epsilon", 1.0e-8)))
-    mllogger.event(c.OPT_ADAMW_WEIGHT_DECAY, float(trainer_args.get("weight_decay", 0.05)))
     mllogger.event(c.OPT_LR_WARMUP_STEPS, int(trainer_args.get("warmup_steps", 0)))
     mllogger.event(c.OPT_GRADIENT_CLIP_NORM, float(trainer_args.get("max_grad_norm", 1.0)))
     mllogger.event(
@@ -151,7 +159,7 @@ class VisionPretrainTrainer(BaseTrainer):
         trainer_args = trainer_cfg["args"]
         mllogger = mlperf_log.configure(trainer_args)
         if mllogger.enabled:
-            mllogger.event(mllogger.constants.CACHE_CLEAR, True)
+            mllogger.event(mllogger.constants.CACHE_CLEAR, _cache_cleared())
             mllogger.start(mllogger.constants.INIT_START)
         seed = trainer_args.get("seed")
         if seed is not None:

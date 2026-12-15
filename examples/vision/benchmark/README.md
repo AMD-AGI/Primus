@@ -46,7 +46,11 @@ in dB, higher is better) make a stage stop at the first evaluation that meets it
 and the learning-rate schedule keeps its full length. The stage writes a `run_stop` row (`success` or `aborted`) to its
 `metrics.jsonl`. `MLPERF_LOGGING=1` also writes `<stage>/mlperf_result.log` in the MLPerf Training mllog format
 (`init_start` .. `run_stop`, `eval_accuracy` with `samples_count`), which needs the `mlperf-logging` package. No target
-value is decided yet (section 7).
+value is decided yet (section 7). The optimizer events come from the built optimizer: `opt_base_learning_rate` is the
+highest group rate (the 2e-4 new-module rate), `opt_adamw_weight_decay` is 0.1, and `opt_param_groups` lists every group
+with its rate, weight decay and parameter count. With `MLPERF_LOGGING=1` the script also drops the host page cache
+before each stage (`DROP_CACHES`, which needs root and affects every process on the host); `cache_clear` is `true` in
+the log only when that succeeded.
 
 The run script keeps `stage1/metrics.jsonl`, `stage2/metrics.jsonl`, `logs/` and `score.json`. Once `score.json` is
 written it deletes every checkpoint and exported weight; if scoring fails they are kept. Set `KEEP_CHECKPOINTS=1` to
@@ -141,8 +145,13 @@ Both stages use the same sampler and the same data settings.
 
 - Each sample is a group of **8 photos of one sub-scene** at **518x392** (4:3, the HyperSim aspect), with
   augmentation. A GPU takes `floor(24 / 8) = 3` samples per step, so the global batch is 3 samples per GPU (24 on
-  8 GPUs), and every step has the same shape. The held-out batches use the same shape. The settings are
+  8 GPUs). Every image has the same shape, and the held-out batches use it too. The settings are
   `data.fixed_num_views` (`FIXED_NUM_VIEWS`) and `data.fixed_resolution`.
+- **The last step of each epoch is smaller.** An epoch is 400 samples drawn from the training scenes
+  (`400 @ HyperSim_Multi`), split evenly over the GPUs, and 400 is not a multiple of the global batch. On 8 GPUs
+  each GPU gets 50 samples per epoch: 16 steps of 3 and one step of 2, so every 17th step has a global batch of 16
+  instead of 24. The MLPerf log's `global_batch_size` is the full-step value; `samples_count` counts the samples
+  actually used.
 - `FIXED_NUM_VIEWS=0` switches back to the paper's dynamic sampler: 2 to 24 photos per sample drawn every step,
   `floor(24 / photos)` samples per GPU (at least 1), an aspect ratio between 0.5 and 2.0 and 100k to 250k pixels.
   The batch size and the step cost then change from step to step, so there is no single global batch size.

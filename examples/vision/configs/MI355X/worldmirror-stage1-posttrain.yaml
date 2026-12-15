@@ -41,7 +41,8 @@ modules:
         mlperf_logging: ${MLPERF_LOGGING:false}   # writes <output_dir>/mlperf_result.log (needs mlperf-logging)
 
       # Fixed input shape: 8 photos per sample at 518x392 (4:3, HyperSim's aspect), so every GPU
-      # takes 24 // 8 = 3 samples per step and the global batch is 3 x GPUs samples. The held-out
+      # takes 24 // 8 = 3 samples per step and the global batch is 3 x GPUs samples (the last step of
+      # each 400-sample epoch takes the leftover samples, 16 on 8 GPUs). The held-out
       # batches use the same shape. FIXED_NUM_VIEWS=0 restores the paper's dynamic sampler
       # (2 to 24 photos, aspect 0.5 to 2.0, 100k to 250k pixels, at most 24 photos per GPU).
       # Training and held-out data are separate HyperSim volumes (data_prep/split.py --group-by-volume).

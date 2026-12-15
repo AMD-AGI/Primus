@@ -236,6 +236,7 @@ class VisionFSDP2Trainer:
         # times the world size (up to the last, possibly short, batch of an epoch).
         world = _world()
         if mllogger.enabled:
+            self._log_optimizer()
             mllogger.end(mllogger.constants.INIT_STOP)
             mllogger.start(mllogger.constants.RUN_START)
         if eval_every > 0 and self.steps == 0 and _as_bool(args.get("eval_at_start", True)):
@@ -314,6 +315,30 @@ class VisionFSDP2Trainer:
         self._save_checkpoint(output_dir / "last.pt")
         self._export(output_dir / "model.safetensors")
         _log(f"[Primus:Vision] finished steps={self.steps} skipped={self.skipped_steps}")
+
+    def _log_optimizer(self) -> None:
+        """Learning rates and weight decay as the optimizer applies them.
+
+        Models such as WorldMirror set both per parameter group, so the trainer-level
+        ``learning_rate`` and ``weight_decay`` settings may not be used at all.
+        """
+        mllogger = mlperf_log.get()
+        c = mllogger.constants
+        groups = [
+            {
+                "name": str(group.get("name", f"group{index}")),
+                # The scheduler rescales "lr" from the start; "initial_lr" is the group's peak rate.
+                "lr": float(group.get("initial_lr", group["lr"])),
+                "weight_decay": float(group["weight_decay"]),
+                "params": int(sum(param.numel() for param in group["params"])),
+            }
+            for index, group in enumerate(self.optimizer.param_groups)
+        ]
+        mllogger.event(c.OPT_BASE_LR, max(group["lr"] for group in groups))
+        decays = sorted({group["weight_decay"] for group in groups})
+        # One number when every group agrees; otherwise the largest, with every group in opt_param_groups.
+        mllogger.event(c.OPT_ADAMW_WEIGHT_DECAY, decays[-1])
+        mllogger.event("opt_param_groups", groups)
 
     def _block_start(self) -> None:
         mllogger = mlperf_log.get()

@@ -203,12 +203,16 @@ class WorldMirrorForTraining(VisionModelForTraining):
             else:
                 backbone.append(param)
         groups = []
-        if pretrained:
-            groups.append({"params": pretrained, "lr": self._group_lrs["pretrained"], "weight_decay": 0.1})
-        if backbone:
-            groups.append({"params": backbone, "lr": self._group_lrs["backbone"], "weight_decay": 0.1})
-        if new:
-            groups.append({"params": new, "lr": self._group_lrs["new"], "weight_decay": 0.1})
+        for group_name, params in (("pretrained", pretrained), ("backbone", backbone), ("new", new)):
+            if params:
+                groups.append(
+                    {
+                        "name": group_name,
+                        "params": params,
+                        "lr": self._group_lrs[group_name],
+                        "weight_decay": 0.1,
+                    }
+                )
         if not groups:
             raise RuntimeError("WorldMirror has no trainable parameters. Check freeze_params.")
         return groups

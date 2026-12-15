@@ -622,3 +622,82 @@ def test_mlperf_log_records_the_run(tmp_path: Path):
     assert keys.index("run_start") < keys.index("eval_accuracy") < keys.index("run_stop")
     stop = next(event for event in events if event["key"] == "run_stop")
     assert stop["metadata"]["status"] == "success"
+
+
+def test_mlperf_log_records_the_optimizer_groups_not_the_trainer_defaults(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("mlperf_logging")
+    from primus.backends.vision.trainers import mlperf_log
+
+    log_file = tmp_path / "mlperf_result.log"
+    trainer = _synthetic_trainer(
+        tmp_path,
+        None,
+        max_steps=1,
+        learning_rate=1.0e-4,
+        weight_decay=0.05,
+        lr_scheduler_type="cosine",
+        warmup_steps=4,
+        mlperf_logging=True,
+        mlperf_log_file=str(log_file),
+    )
+    params = list(trainer.model.parameters())
+    # Like WorldMirror: every group sets its own rate and weight decay, so the trainer settings are unused.
+    trainer.model.param_groups = lambda: [
+        {"name": "backbone", "params": params[:1], "lr": 1.0e-4, "weight_decay": 0.1},
+        {"name": "new", "params": params[1:], "lr": 2.0e-4, "weight_decay": 0.1},
+    ]
+    mlperf_log.configure(trainer.args)
+    try:
+        trainer.train()
+    finally:
+        mlperf_log.configure({})
+    events = [json.loads(line.split(":::MLLOG ", 1)[1]) for line in log_file.read_text().splitlines()]
+    value = {event["key"]: event["value"] for event in events}
+    keys = [event["key"] for event in events]
+    # The peak rates, not the warmup-scaled rates the scheduler sets before the first step.
+    assert value["opt_base_learning_rate"] == pytest.approx(2.0e-4)
+    assert value["opt_adamw_weight_decay"] == pytest.approx(0.1)
+    groups = {group["name"]: group for group in value["opt_param_groups"]}
+    assert groups["backbone"]["lr"] == pytest.approx(1.0e-4)
+    assert groups["new"]["lr"] == pytest.approx(2.0e-4)
+    assert groups["new"]["params"] == sum(param.numel() for param in params[1:])
+    assert keys.index("opt_base_learning_rate") < keys.index("init_stop") < keys.index("run_start")
+    assert keys.count("opt_base_learning_rate") == 1
+
+
+def test_cache_clear_is_logged_only_when_the_launcher_dropped_the_cache(monkeypatch):
+    from primus.backends.vision.vision_pretrain_trainer import _cache_cleared
+
+    monkeypatch.delenv("MLPERF_CACHE_CLEARED", raising=False)
+    assert _cache_cleared() is False
+    monkeypatch.setenv("MLPERF_CACHE_CLEARED", "0")
+    assert _cache_cleared() is False
+    monkeypatch.setenv("MLPERF_CACHE_CLEARED", "1")
+    assert _cache_cleared() is True
+
+
+def test_worldmirror_optimizer_groups_are_named_with_their_rates():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("lightning_utilities")
+    from types import SimpleNamespace
+
+    from primus.backends.vision.models.worldmirror import WorldMirrorForTraining
+
+    wm = torch.nn.Module()
+    wm.patch_embed = torch.nn.Linear(2, 2)
+    wm.frame_blocks = torch.nn.Linear(2, 2)
+    wm.ray_embed = torch.nn.Linear(2, 2)
+    fake = SimpleNamespace(
+        wm=wm,
+        _frozen=[],
+        _new_names=["ray_embed"],
+        _pretrained_names=["patch_embed"],
+        _group_lrs={"pretrained": 2.0e-5, "backbone": 1.0e-4, "new": 2.0e-4},
+    )
+    groups = WorldMirrorForTraining.param_groups(fake)
+    assert [(g["name"], g["lr"], g["weight_decay"], len(g["params"])) for g in groups] == [
+        ("pretrained", 2.0e-5, 0.1, 2),
+        ("backbone", 1.0e-4, 0.1, 2),
+        ("new", 2.0e-4, 0.1, 2),
+    ]
