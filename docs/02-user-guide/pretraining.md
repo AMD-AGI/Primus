@@ -227,7 +227,7 @@ pip install -r requirements-jax.txt
 | `qwen3_30B_A3B-bf16-pretrain.yaml` | `ici_fsdp_parallelism: 8`, `ici_expert_parallelism: 1`, `dcn_fsdp_parallelism: 1`, `dcn_data_parallelism: -1` (dropless MoE, Primus-Turbo grouped GEMM) |
 | `qwen3_30B_A3B-bf16-token_dropping-pretrain.yaml` | `ici_fsdp_parallelism: 1`, `ici_expert_parallelism: -1`, `dcn_fsdp_parallelism: 1`, `dcn_data_parallelism: -1` (token-dropping MoE, previous default) |
 
-The dropless MoE defaults (`deepseek_v2_16B`, `qwen3_30B_A3B`, `gemma4_26B`) need MaxText `release/v26.10` and Primus-Turbo with the JAX grouped GEMM; on older images use their `-token_dropping-` recipes. See [JAX MaxText training → Dropless MoE recipes](jax-maxtext-training.md#dropless-moe-recipes-primus-turbo-grouped-gemm).
+The dropless MoE defaults (`deepseek_v2_16B`, `qwen3_30B_A3B`, `gemma4_26B`) need MaxText `release/v26.11` and Primus-Turbo with the JAX grouped GEMM; on older images use their `-token_dropping-` recipes. See [JAX MaxText training → Dropless MoE recipes](jax-maxtext-training.md#dropless-moe-recipes-primus-turbo-grouped-gemm).
 
 The `llama2_7B-bf16-pretrain.yaml` example also sets `dataset_type: "synthetic"` and `hf_access_token: ${HF_TOKEN:""}` for gated Hugging Face assets when you switch to real data.
 

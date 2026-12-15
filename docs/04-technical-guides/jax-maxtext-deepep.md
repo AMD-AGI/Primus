@@ -70,7 +70,7 @@ set your cluster's RCCL network variables (`NCCL_IB_HCA`, `NCCL_IB_GID_INDEX`, `
   (`--xla_gpu_disable_async_collectives=...`); with little FSDP traffic on one node that is faster. Do not copy that
   flag into multi-node configs: with FSDP across nodes it exposes all cross-node weight traffic (Qwen3-235B, 4 nodes:
   850 instead of 1,124 tokens/s/device). The multi-node recipes use async, combined and pipelined collectives.
-- **RCCL protocol on MI325X.** With `rocm/jax-training:maxtext-v26.10`, multi-node MaxText training hangs in its first step
+- **RCCL protocol on MI325X.** With `rocm/jax-training:maxtext-v26.11`, multi-node MaxText training hangs in its first step
   with RCCL's LL/LL128 protocols over GPU-direct RDMA. The MI325X recipes set `NCCL_PROTO: "Simple"`.
 - **DeepEP across nodes (EP16, EP32), experimental.** DeepEP can also span nodes over RDMA (rocSHMEM), but:
   - it needs a Primus-Turbo built with rocSHMEM (`ROCSHMEM_HOME`, `MPI_HOME`; the released images compile it out);
