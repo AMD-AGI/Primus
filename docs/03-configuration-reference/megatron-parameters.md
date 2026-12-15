@@ -605,6 +605,7 @@ models:
 | `use_deprecated_20241209_moe_layer` | `false` | *Primus:* legacy MoE layer implementation. |
 | `moe_router_force_load_balancing_type` | `even` | *Primus:* Control the force load balancing type for the MoE router. Choices: even, uniform. |
 | `moe_router_triton_gemm` | `false` | *Primus:* run an FP32 router's gating GEMM and its backward on Triton kernels, as accurate as Megatron's FP32 GEMMs (BF16 input and weight, no bias, 16-256 experts, hidden a multiple of 256; other calls keep Megatron's path). Not together with `moe_router_bwd_bf16`. |
+| `moe_skip_idle_dtoh_sync` | `false` | *Primus:* the all-to-all dispatcher skips its device-to-host event wait in a dispatch that copied nothing to the host (EP = TP = 1, dropless routing, `moe_permute_fusion`, and `use_turbo_grouped_gemm` keeping `tokens_per_expert` on the device); any host copy keeps the wait. Removes one host block per MoE layer; no numerical change. |
 | `moe_router_fwd_flydsl` | *(removed)* | Removed with its gfx1250 FlyDSL kernel; an FP32 router's logits GEMM is Megatron's again unless `moe_router_triton_gemm` is set. Primus no longer reads this key. |
 
 
