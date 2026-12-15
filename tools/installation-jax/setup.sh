@@ -286,13 +286,13 @@ build_jax_rocm_wheels() {  # build_jax_rocm_wheels <outdir>
     pyver="$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
     log "Building jax-rocm-plugin + jax-rocm-pjrt from ROCm/jax @ $JAX_COMMIT, ROCm/xla @ $XLA_COMMIT (Python $pyver)"
     rm -rf "${SRC_DIR:?}/jax" "${SRC_DIR:?}/xla"
-    git init -q "$SRC_DIR/jax" \
+    { git init -q "$SRC_DIR/jax" \
         && git -C "$SRC_DIR/jax" fetch -q --depth 1 "$JAX_REPO" "$JAX_COMMIT" \
-        && git -C "$SRC_DIR/jax" checkout -q FETCH_HEAD \
+        && git -C "$SRC_DIR/jax" checkout -q FETCH_HEAD; } \
         || die "fetching ROCm/jax $JAX_COMMIT failed"
-    git init -q "$SRC_DIR/xla" \
+    { git init -q "$SRC_DIR/xla" \
         && git -C "$SRC_DIR/xla" fetch -q --depth 1 "$XLA_REPO" "$XLA_COMMIT" \
-        && git -C "$SRC_DIR/xla" checkout -q FETCH_HEAD \
+        && git -C "$SRC_DIR/xla" checkout -q FETCH_HEAD; } \
         || die "fetching ROCm/xla $XLA_COMMIT failed"
     # The image's own check: the XLA built must be the one JAX's MODULE.bazel pins.
     grep -q "$XLA_COMMIT" "$SRC_DIR/jax/MODULE.bazel" \
