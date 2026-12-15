@@ -44,6 +44,17 @@ Each rank owns `L = E / R` experts and holds `B` slots, so the dispatcher is bui
 
 The split of an expert's routes among its owner and replicas is deterministic: routes are numbered in a global order (source rank, then token) and cut at the planned row counts. Every rank computes the same split from the same counts, with no extra communication (as MoonEP and UltraEP do).
 
+### Adding a dispatcher
+
+A token dispatcher takes part in replication through one class, `ReplicaRouter` (`replica/routing.py`); the planners, the transfers and the slots do not depend on the dispatcher. The Turbo DeepEP dispatcher (`PrimusTurboDeepEPTokenDispatcher` in `primus_turbo.py`) and the alltoall one (`replica/alltoall.py`) are the two examples. Another dispatcher needs four changes:
+
+1. In its constructor, `self.router = ReplicaRouter.from_args(args, num_experts, ep_group, tp_size)`, which is `None` when replication is off.
+2. It builds its communication for `self.router.num_physical` = `R * (L + B)` experts. The numbering is fixed: each rank has `L + B` consecutive physical experts, its `L` own experts first and then its `B` slots, so rank `r` holds `r * (L + B)` to `(r + 1) * (L + B) - 1`. The router, the aux loss and the expert modules keep the `E` logical experts (the alltoall dispatcher changes `num_moe_experts` in its own copy of the config only).
+3. In `dispatch_preprocess`, after the router's top-k and before the tokens move, it calls `self.router.routes(...)`, which returns the tokens, each token's physical top-k and the probabilities per physical expert. It must send the `hidden_states` that `routes()` returns, not the ones it was given: they carry the identity whose backward ends the step and returns the slot gradients. A dispatcher that takes a bool routing map builds it with `self.router.phys_routing_map(token_indices)`.
+4. It sets `self.replica = self.router.scheduler if self.router is not None else None`, where `attach`, the startup check (`megatron.moe.replica_check`) and the pipeline warmup find the scheduler. `attach` runs only for a Megatron `MoELayer` (or a subclass that sets `supports_moe_replica`), so the dispatcher must be built by one.
+
+The experts then receive their rows (`m_splits`) in `L + B` groups per rank, own experts first, which the Primus-Turbo grouped linear computes as its own weights and its slots in one grouped GEMM. Add the dispatcher to `replica_dispatcher` (`replica/routing.py`), which both the argument validation and the alltoall patch read, and give it a branch in `validate_moe_replica` (`rocm_arg_validation.py`) that rejects the options it does not handle. A new dispatcher needs a GPU test that compares a MoE layer with and without replicas, as `test_replica_moe_layer_gpu.py` does for the two existing ones; the CPU tests do not run the dispatcher's communication.
+
 ### Planners
 
 The planner sees the per-rank route counts of the layer, `[R, E]`, gathered with one all-gather, and returns which expert each slot holds and how many rows each copy takes.
