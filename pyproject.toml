@@ -90,6 +90,15 @@ target-version = ["py38"]
 profile = "black"
 known_first_party = ["odc"]
 
+[tool.pytest.ini_options]
+# A hung test (a collective that never completes, a launcher that never exits) fails after 10 minutes
+# instead of holding the GPU job until its limit; if even that hangs, faulthandler dumps every thread's
+# stack and exits.
+timeout = 600
+timeout_method = "signal"
+faulthandler_timeout = 900
+faulthandler_exit_on_timeout = true
+
 ###############################################################################
 # Hatch build configuration
 ###############################################################################

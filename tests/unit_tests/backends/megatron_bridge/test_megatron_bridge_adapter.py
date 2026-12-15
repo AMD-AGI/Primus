@@ -219,6 +219,45 @@ def test_install_modelopt_stub_injects_when_missing(adapter, monkeypatch, sys_mo
         sentinel_cls()
 
 
+def test_install_modelopt_stub_fills_partial_modelopt(adapter, monkeypatch, sys_modules_guard):
+    # An importable but partial modelopt (e.g. an image's on-disk stub with only the
+    # checkpoint functions) keeps its names and gains sentinels for the missing ones,
+    # so Bridge's `class ModelOptDistillConfig(mtd_mcore.DistillationConfig)` imports.
+    import types
+
+    def adjust_fn(*_a, **_k):
+        return None
+
+    mods = {}
+    for path in (
+        "modelopt",
+        "modelopt.torch",
+        "modelopt.torch.distill",
+        "modelopt.torch.distill.plugins",
+        "modelopt.torch.distill.plugins.megatron",
+        "modelopt.torch.opt",
+        "modelopt.torch.opt.plugins",
+    ):
+        mods[path] = types.ModuleType(path)
+        monkeypatch.setitem(sys.modules, path, mods[path])
+        if "." in path:
+            parent, child = path.rsplit(".", 1)
+            setattr(mods[parent], child, mods[path])
+    mods["modelopt.torch.distill.plugins.megatron"].get_tensor_shapes_adjust_fn_for_distillation = adjust_fn
+
+    assert adapter._install_modelopt_stub() is False
+    mcore = sys.modules["modelopt.torch.distill.plugins.megatron"]
+    assert mcore is mods["modelopt.torch.distill.plugins.megatron"]
+    assert mcore.get_tensor_shapes_adjust_fn_for_distillation is adjust_fn
+
+    class Sub(mcore.DistillationConfig):  # subclassable at import time
+        pass
+
+    assert isinstance(object(), sys.modules["modelopt.torch.distill"].DistillationModel) is False
+    with pytest.raises(RuntimeError, match="nvidia-modelopt"):
+        Sub()
+
+
 # ---------------------------------------------------------------------------
 # detect_backend_version (AST parse of package_info.py; env-independent)
 # ---------------------------------------------------------------------------
