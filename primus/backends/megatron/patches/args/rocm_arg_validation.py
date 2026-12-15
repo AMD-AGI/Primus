@@ -242,6 +242,13 @@ def validate_turbo_deepep_fp8_dispatch(args) -> None:
     for required in ("enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm"):
         if not getattr(args, required, False):
             raise ValueError(f"{option}=True requires {required}=True.")
+    # Without FP8 tensorwise the dispatcher would keep the BF16 dispatch and say nothing.
+    if not getattr(args, "fp8", None):
+        raise ValueError(f"{option}=True requires fp8 (with fp8_recipe=tensorwise).")
+    if getattr(args, "fp8_recipe", None) != "tensorwise":
+        raise ValueError(
+            f"{option}=True requires fp8_recipe=tensorwise, got {getattr(args, 'fp8_recipe', None)!r}."
+        )
     if not (
         getattr(args, "turbo_grouped_gemm_without_padding", False)
         or getattr(args, "turbo_fused_grouped_gemm", False)

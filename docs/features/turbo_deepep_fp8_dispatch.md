@@ -30,8 +30,15 @@ turbo_grouped_gemm_without_padding: true   # or turbo_fused_grouped_gemm: true
 turbo_deepep_fp8_dispatch: true
 ```
 
-- Only tensorwise current scaling. Under any other recipe, or in a layer outside Turbo FP8, the
-  dispatcher keeps the BF16 dispatch.
+- Only tensorwise current scaling: `rocm_arg_validation.validate_turbo_deepep_fp8_dispatch` refuses the
+  option without `fp8` or with an `fp8_recipe` other than `tensorwise`. A layer that runs outside Turbo
+  FP8 keeps the BF16 dispatch.
 - It cannot be combined with `turbo_fp8_permute` (that option quantizes after the dispatch) or with TE's
-  `Fp8Padding` (it needs FP8-aware experts). `rocm_arg_validation.validate_turbo_deepep_fp8_dispatch`
-  refuses these configs. Default off.
+  `Fp8Padding` (it needs FP8-aware experts); the same validator refuses these configs. Default off.
+- A rank that receives no tokens contributes 0 to the amax and still joins the all-reduce.
+- The dispatch calls Primus-Turbo's internal dispatch, permute and quantize kernels
+  (`quantize_fp8_tensorwise_pad_impl(..., amax_partials=)`, `moe_dispatch_impl`, `moe_permute_impl`, ...).
+  The dispatcher checks they are there when it is built and otherwise stops with the names that are
+  missing; the Primus-Turbo commit Primus's CI pins has them.
+- MaxText has an option of the same name with the same meaning (tokens travel as FP8, gradients stay
+  BF16) but 1x128 block scales; this one uses one tensorwise scale per EP group.

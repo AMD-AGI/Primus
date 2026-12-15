@@ -133,6 +133,12 @@ except (ImportError, ModuleNotFoundError):
 from primus.backends.megatron.core.extensions._triton.inplace_add import (
     inplace_add_triton_,
 )
+from primus.backends.megatron.core.extensions.deepep_fp8_dispatch_utils import (
+    FP8_DISPATCH_TURBO_KWARGS,
+    FP8_DISPATCH_TURBO_SYMBOLS,
+    ep_amax,
+    require_turbo_internals,
+)
 from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import warning_rank_0
 from primus.core.utils.turbo_capability import turbo_has
@@ -2999,14 +3005,6 @@ class PrimusTurboRowParallelGroupedLinear(PrimusTurboGroupedLinear):
         return super()._sharded_state_dict_grouped(tp_axis_map, prefix, sharded_offsets, metadata)
 
 
-def _fp8_dispatch_amax(hidden_states: torch.Tensor, group) -> torch.Tensor:
-    """Abs-max of ``hidden_states`` over every rank of ``group``, as a one-element float32 tensor."""
-    lo, hi = torch.aminmax(hidden_states)
-    amax = torch.maximum(hi, lo.neg()).float().reshape(1)
-    dist.all_reduce(amax, op=dist.ReduceOp.MAX, group=group)
-    return amax
-
-
 class _FP8DeepEPDispatch(torch.autograd.Function):
     """Tensorwise-FP8 cast of the router-ordered tokens with one EP-group scale, then DeepEP dispatch.
 
@@ -3286,6 +3284,10 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         )
         self.turbo_fp8_permute = getattr(args, "turbo_fp8_permute", False)
         self.turbo_deepep_fp8_dispatch = getattr(args, "turbo_deepep_fp8_dispatch", False)
+        if self.turbo_deepep_fp8_dispatch:
+            require_turbo_internals(
+                "turbo_deepep_fp8_dispatch", FP8_DISPATCH_TURBO_SYMBOLS, FP8_DISPATCH_TURBO_KWARGS
+            )
 
     def _fp8_permute_dtypes(self):
         """(input, grad) FP8 dtypes the fused grouped MLP expects, or (None, None).
@@ -3397,7 +3399,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             return self.deepep_dispatcher._exec_dispatch(hidden_states, probs)
 
         dd = self.deepep_dispatcher
-        amax = _fp8_dispatch_amax(hidden_states, dd.tp_ep_group)
+        amax = ep_amax(hidden_states, dd.tp_ep_group)
         (
             dispatched_tokens,
             dd.dispatched_indices,

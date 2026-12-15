@@ -261,6 +261,8 @@ def _fp8_dispatch_args(**overrides):
         turbo_grouped_gemm_without_padding=True,
         turbo_fused_grouped_gemm=False,
         turbo_fp8_permute=False,
+        fp8="hybrid",
+        fp8_recipe="tensorwise",
     )
     return SimpleNamespace(**{**values, **overrides})
 
@@ -280,6 +282,10 @@ def test_turbo_deepep_fp8_dispatch_accepts_unpadded_or_fused_experts(overrides):
         ({"use_turbo_grouped_gemm": False}, "requires use_turbo_grouped_gemm"),
         ({"turbo_grouped_gemm_without_padding": False}, "Fp8Padding"),
         ({"turbo_fp8_permute": True}, "turbo_fp8_permute=False"),
+        ({"fp8": None}, "requires fp8"),
+        ({"fp8_recipe": "blockwise"}, "fp8_recipe=tensorwise"),
+        ({"fp8_recipe": "mxfp8"}, "fp8_recipe=tensorwise"),
+        ({"fp8_recipe": "delayed"}, "fp8_recipe=tensorwise"),
     ],
 )
 def test_turbo_deepep_fp8_dispatch_rejects_unsupported_config(overrides, message):
