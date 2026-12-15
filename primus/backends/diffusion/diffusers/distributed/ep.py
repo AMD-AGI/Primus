@@ -262,6 +262,11 @@ def validate_ep(
                 "keys are numbered inside a stage and would collide across stages (use brief: the values are folded over "
                 "the pipeline group)"
             )
+    if lora and EpConfig.from_options().router == "token_choice":
+        raise ValueError(
+            f"{SECTION}.router: token_choice is refused with LoRA (primus_diffusion_lora.rank > 0): the layer swap replaces the router and "
+            "the experts' class under the adapters; not validated"
+        )
     if ep <= 1:
         if EpConfig.from_options().router == "token_choice":
             validate_token_choice(objective)
@@ -825,7 +830,10 @@ class TokenChoiceSwapBuildHook:
 
     def apply(self, model: Any, config: Any) -> Any:
         cfg = EpConfig.from_options()
-        model.to_token_choice(top_k=cfg.top_k, shared_expert=cfg.shared_expert)
+        model.to_token_choice(
+            top_k=cfg.top_k,
+            shared_expert=cfg.shared_expert if options.explicit(f"{SECTION}.shared_expert") else None,
+        )
         return model
 
 

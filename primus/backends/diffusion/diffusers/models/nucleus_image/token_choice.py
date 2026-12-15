@@ -13,10 +13,11 @@ names, the router weight (``gate.weight``, ``[E, 2H]``: the timestep embedding c
 stock router reads it) keeps its name, and the shared expert is the layer's own ``FeedForward``. The only new state is the fp32
 selection-bias buffer ``gate.e_score_correction_bias``.
 
-**Preset (DeepSeek-V3 style).** sigmoid scores, ``top_k`` 8 experts per token, the selected scores renormalised to sum to one, scaled by
+**Preset (DeepSeek-V3 style).** sigmoid scores (forced: the layer's own ``use_sigmoid`` is not read), ``top_k`` 8 experts per token, the selected scores renormalised to sum to one, scaled by
 the layer's ``route_scale`` (2.5 in the stock config), an aux-loss-free selection bias (``bias_update_factor`` 1e-3 unless the YAML sets
 ``primus_diffusion_moe.bias_update_factor``) and no aux loss (``aux_loss_coeff`` 0 unless set), and the shared expert kept.
-``primus_diffusion_moe.top_k`` and ``primus_diffusion_moe.shared_expert`` override two of them. The YAML values win over the preset
+``top_k`` is the same for every layer (a per-layer ``capacity_factors`` list of the expert-choice model has no counterpart, so the FLOPs of the
+layers no longer match the expert-choice model's). ``primus_diffusion_moe.top_k`` and ``primus_diffusion_moe.shared_expert`` override two of them. The YAML values win over the preset
 (``TokenChoiceBackendHook``). Routing is dropless: every token reaches ``top_k`` experts, no capacity.
 
 The block calls ``img_mlp(img_modulated, img_normed, timestep=temb)`` and takes one tensor back, which this layer returns (the aux loss
@@ -64,6 +65,26 @@ class NucleusTokenChoiceMoE(TokenChoiceMoE):
         if self.shared_expert is not None:
             out = out + self.shared_expert(hidden_states).reshape(bs * slen, dim)
         return out.reshape(bs, slen, dim)
+
+
+def retarget_layer(layer: nn.Module, top_k: Optional[int], shared_expert: Optional[bool]) -> None:
+    """A layer that is already token-choice (a token-choice checkpoint loaded by ``load``): a given ``top_k`` replaces its own (the YAML wins,
+    as for the other gate options) and a given ``shared_expert`` that disagrees with the layer is refused (the weights are not there, or would
+    be dropped)."""
+    import dataclasses
+
+    if shared_expert is not None and shared_expert != (layer.shared_expert is not None):
+        raise ValueError(
+            f"primus_diffusion_moe.shared_expert: {str(shared_expert).lower()} disagrees with the token-choice checkpoint "
+            f"(its layers {'have' if layer.shared_expert is not None else 'have no'} shared expert); remove the key"
+        )
+    if top_k is not None and int(top_k) != layer.gate.cfg.top_k:
+        k = int(top_k)
+        if not 1 <= k <= layer.gate.cfg.num_experts:
+            raise ValueError(
+                f"primus_diffusion_moe.top_k {k} must be in [1, num_experts {layer.gate.cfg.num_experts}]"
+            )
+        layer.cfg = layer.gate.cfg = dataclasses.replace(layer.gate.cfg, top_k=k)
 
 
 def swap_layer(layer: nn.Module, top_k: Optional[int], shared_expert: bool) -> None:

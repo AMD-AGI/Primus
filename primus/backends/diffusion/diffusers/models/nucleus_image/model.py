@@ -40,6 +40,7 @@ from diffusers.models.transformers.transformer_nucleusmoe_image import (
 from torch import nn
 
 from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+    TokenChoiceExperts,
     TokenChoiceMoE,
 )
 from primus.backends.diffusion.diffusers.interface import (
@@ -54,6 +55,10 @@ from primus.backends.diffusion.diffusers.models.qwen_image.conditioning import (
 from primus.backends.diffusion.diffusers.registry import register_model
 
 EXPERT_INIT_STD = 0.02
+#: std of the router weight of a token-choice model at random init (``TokenChoiceGate``'s own); see ``init_router``
+ROUTER_INIT_STD = 0.02
+#: marker written next to an export of a token-choice model (see ``token_choice_marker``)
+TC_MARKER = "primus_nucleus_token_choice.json"
 EXPERT_WEIGHTS = ("gate_up_proj", "down_proj")
 
 
@@ -103,6 +108,37 @@ def _checkpoint_files(directory: str):
     return table
 
 
+def _read_marker(directory: str):
+    """The token-choice marker of an export directory, or ``None``. Refused when the YAML router is not token-choice (the model would
+    otherwise run token-choice routing with the expert-choice machinery)."""
+    path = os.path.join(directory, TC_MARKER)
+    if not os.path.isfile(path):
+        return None
+    from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
+
+    if EpConfig.from_options().router != "token_choice":
+        raise ValueError(
+            f"{directory!r} is a token-choice export ({TC_MARKER}): set primus_diffusion_moe.router: token_choice to load it "
+            "(stock Nucleus-Image loading would drop the router bias buffers and re-initialise a missing shared expert)"
+        )
+    with open(path) as f:
+        return json.load(f)
+
+
+def _load_bias(model, directory: str, files) -> None:
+    """Copy the ``e_score_correction_bias`` buffers of a token-choice export into the swapped ``model`` (``from_pretrained`` dropped them)."""
+    from safetensors import safe_open
+
+    wanted = {n: b for n, b in model.named_buffers() if n.endswith("e_score_correction_bias")}
+    missing = sorted(set(wanted) - set(files))
+    if missing:
+        raise ValueError(f"token-choice export {directory!r} lacks the bias buffers {missing[:3]}")
+    with torch.no_grad():
+        for name, buf in wanted.items():
+            with safe_open(files[name], framework="pt") as handle:
+                buf.copy_(handle.get_tensor(name))
+
+
 def _read_rows(handle, key: str, lo: int, hi: int) -> torch.Tensor:
     """Rows ``[lo, hi)`` of a tensor in a safetensors file (only those bytes are read)."""
     return handle.get_slice(key)[lo:hi]
@@ -120,7 +156,7 @@ def load_local_checkpoint(model, directory: str, ep_slice, files) -> None:
     expert_keys = {
         f"{name}.{w}": mod
         for name, mod in model.named_modules()
-        if isinstance(mod, SwiGLUExperts)
+        if isinstance(mod, (SwiGLUExperts, TokenChoiceExperts))
         for w in EXPERT_WEIGHTS
     }
     missing = sorted(persistent - set(files))
@@ -294,27 +330,89 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         (``to_token_choice``) stays in the plan."""
         return [m for m in self.modules() if isinstance(m, (NucleusMoELayer, TokenChoiceMoE))]
 
-    def to_token_choice(self, top_k=None, shared_expert=True) -> None:
+    def to_token_choice(self, top_k=None, shared_expert=None) -> None:
         """``primus_diffusion_moe.router: token_choice``: swap every MoE layer to ``NucleusTokenChoiceMoE`` in place (see
-        ``token_choice.py``: the DeepSeek-V3-style preset, ``top_k`` and ``shared_expert`` from the YAML). Idempotent.
-        """
+        ``token_choice.py``: the DeepSeek-V3-style preset, ``top_k`` and ``shared_expert`` from the YAML; ``None`` = the preset, a shared
+        expert kept). ``top_k`` is the same for every layer. On a model that is already swapped (a token-choice checkpoint) a given
+        ``top_k`` replaces the layers' and a ``shared_expert`` that disagrees with the layers is refused."""
         from primus.backends.diffusion.diffusers.models.nucleus_image.token_choice import (
+            retarget_layer,
             swap_layer,
         )
 
         for layer in self.ep_plan():
             if isinstance(layer, NucleusMoELayer):
-                swap_layer(layer, top_k, shared_expert)
+                swap_layer(layer, top_k, True if shared_expert is None else shared_expert)
+            else:
+                retarget_layer(layer, top_k, shared_expert)
+
+    def token_choice_marker(self):
+        """The marker of an export (``None`` for an expert-choice model): router, ``top_k``, shared expert."""
+        layers = [m for m in self.modules() if isinstance(m, TokenChoiceMoE)]
+        if not layers:
+            # a pipeline stage without a MoE layer (the export is written from rank 0, which may hold only dense blocks): the YAML decides
+            from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
+            from primus.backends.diffusion.diffusers.models.nucleus_image.token_choice import (
+                PRESET,
+            )
+
+            cfg = EpConfig.from_options()
+            if cfg.router != "token_choice":
+                return None
+            return {
+                "router": "token_choice",
+                "top_k": int(cfg.top_k or PRESET["top_k"]),
+                "shared_expert": bool(cfg.shared_expert),
+                "score_func": PRESET["score_func"],
+                "norm_topk_prob": PRESET["norm_topk_prob"],
+                "route_scale": None,
+            }
+        gate = layers[0].gate.cfg
+        return {
+            "router": "token_choice",
+            "top_k": int(gate.top_k),
+            "shared_expert": layers[0].shared_expert is not None,
+            "score_func": gate.score_func,
+            "norm_topk_prob": bool(gate.norm_topk_prob),
+            "route_scale": float(gate.route_scale),
+        }
+
+    def write_token_choice_marker(self, directory: str) -> None:
+        marker = self.token_choice_marker()
+        if marker is not None:
+            with open(os.path.join(directory, TC_MARKER), "w") as f:
+                json.dump(marker, f)
+
+    def save_pretrained(self, save_directory, *args, **kwargs):
+        """Stock ``save_pretrained`` plus, for a token-choice model, the ``primus_nucleus_token_choice.json`` marker. Stock diffusers
+        ignores the marker and rebuilds the expert-choice model: it drops the bias buffers and re-initialises a missing shared expert,
+        with a warning only. ``load`` reads the marker and swaps before loading."""
+        out = super().save_pretrained(save_directory, *args, **kwargs)
+        if kwargs.get("is_main_process", True):
+            self.write_token_choice_marker(str(save_directory))
+        return out
+
+    def init_router(self, seed) -> None:
+        """Token-choice random init of the router weights: ``N(0, ROUTER_INIT_STD)`` in fp32, one CPU generator per MoE layer seeded by
+        ``expert_seed(seed, layer, "router", 0)`` (``layer`` = the index in the global ``ep_plan()`` order), so the values depend on neither
+        the pipeline split nor the expert-parallel degree. Called by ``load`` for a random-init model when the router is token-choice (the
+        expert-choice init keeps the stock ``nn.Linear`` weights)."""
+        from primus.backends.diffusion.diffusers.distributed.ep import expert_seed
+
+        with torch.no_grad():
+            for li, layer in enumerate(self.ep_plan()):
+                weight = layer.gate.weight
+                gen = torch.Generator().manual_seed(expert_seed(int(seed), li, "router", 0))
+                tmp = torch.empty(weight.shape, dtype=torch.float32)
+                tmp.normal_(0.0, ROUTER_INIT_STD, generator=gen)
+                weight.copy_(tmp)
 
     def copy_runtime_settings(self, other: "PrimusNucleusMoEImageTransformer") -> None:
         """The export path rebuilds the stock model from this one's config and loads the gathered weights into it: a token-choice model
-        (``to_token_choice``) has the bias buffers and maybe no shared expert, so ``other`` gets the same swap.
-        """
-        layers = [m for m in self.modules() if isinstance(m, TokenChoiceMoE)]
-        if layers:
-            other.to_token_choice(
-                top_k=layers[0].gate.cfg.top_k, shared_expert=layers[0].shared_expert is not None
-            )
+        has the bias buffers and maybe no shared expert, so ``other`` gets the same swap."""
+        marker = self.token_choice_marker()
+        if marker is not None:
+            other.to_token_choice(top_k=marker["top_k"], shared_expert=marker["shared_expert"])
 
     def init_experts(self, seed=None) -> None:
         """Draw every packed expert weight from ``N(0, 0.02)``, one generator per global expert (``seed``, layer, weight,
@@ -346,17 +444,28 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 )
             subfolder = resolve_subfolder(path, config.get("subfolder"))
             kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
-            if ep_slice is not None:
-                directory = os.path.join(path, subfolder) if subfolder else path
-                files = _checkpoint_files(directory) if os.path.isdir(directory) else None
-                if files is not None:
-                    model_config = cls.load_config(path, subfolder=subfolder)
-                    with local_experts(*ep_slice):
-                        model = cls.from_config(model_config)
-                    load_local_checkpoint(model, directory, ep_slice, files)
-                    return model.to(torch_dtype) if torch_dtype is not None else model
-            # a hub id or a .bin checkpoint: the full build; apply_ep slices it
-            return cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+            directory = os.path.join(path, subfolder) if subfolder else path
+            marker = _read_marker(directory)
+            files = _checkpoint_files(directory) if os.path.isdir(directory) else None
+            if marker is not None and files is None:
+                raise ValueError(
+                    f"{directory!r} is a token-choice export ({TC_MARKER}) but holds no safetensors the bias buffers can be read "
+                    "from: stock loading would silently turn it into the expert-choice model (use a local safetensors directory)"
+                )
+            if ep_slice is not None and files is not None:
+                model_config = cls.load_config(path, subfolder=subfolder)
+                with local_experts(*ep_slice):
+                    model = cls.from_config(model_config)
+                if marker is not None:
+                    model.to_token_choice(top_k=marker["top_k"], shared_expert=marker["shared_expert"])
+                load_local_checkpoint(model, directory, ep_slice, files)
+                return model.to(torch_dtype) if torch_dtype is not None else model
+            # a hub id or a .bin checkpoint (or no EP slice): the full build; apply_ep slices it
+            model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+            if marker is not None:
+                model.to_token_choice(top_k=marker["top_k"], shared_expert=marker["shared_expert"])
+                _load_bias(model, directory, files)
+            return model
         seed = config.get("seed")
         if seed is None:
             raise ValueError(
@@ -374,6 +483,10 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 f"to in_channels / patch_size^2 = {model.img_in.in_features // model.config.patch_size ** 2})"
             )
         model.init_experts(int(seed))
+        from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
+
+        if EpConfig.from_options().router == "token_choice":
+            model.init_router(int(seed))
         if torch_dtype is not None:
             model = model.to(torch_dtype)
         return model
