@@ -55,7 +55,8 @@ def test_fused_kernels_match_reference(fmt, block):
     world, chunk = 8, 3 * 4096 + 260  # a tail block
     dtype = impl.FORMATS[fmt]
     grads = _grads(world, world * chunk)
-    record = chunk + 4 * impl.num_scales(chunk, block)
+    record = impl.record_bytes(chunk, block)
+    soff = impl.scale_offset(chunk)
     sends = []
     for g in grads:  # rank i's send buffer, fused
         send = torch.empty((world, record), dtype=torch.uint8, device="cuda")
@@ -67,11 +68,11 @@ def test_fused_kernels_match_reference(fmt, block):
             impl.quantize_into(
                 g[j * chunk : (j + 1) * chunk],
                 ref[j, :chunk].view(dtype),
-                ref[j, chunk:].view(torch.float32),
+                ref[j, soff:].view(torch.float32),
                 dtype,
                 block,
             )
-        scales, ref_scales = sends[i][:, chunk:].view(torch.float32), ref[:, chunk:].view(torch.float32)
+        scales, ref_scales = sends[i][:, soff:].view(torch.float32), ref[:, soff:].view(torch.float32)
         torch.testing.assert_close(scales, ref_scales, rtol=1e-6, atol=0)
         # The fused codes against the exact scaled values: within one code step (2^-3 relative for
         # e4m3, 2^-2 for e5m2, or the smallest subnormal). The device's FP32 -> FP8 conversion and
@@ -91,7 +92,7 @@ def test_fused_kernels_match_reference(fmt, block):
         impl.sum_fused(recv, got, world, chunk, dtype, block, world)
         ref = torch.empty(chunk, dtype=torch.bfloat16, device="cuda")
         impl.dequantize_sum_into(
-            ref, recv[:, :chunk].view(dtype), recv[:, chunk:].view(torch.float32), block, world
+            ref, recv[:, :chunk].view(dtype), recv[:, soff:].view(torch.float32), block, world
         )
         torch.testing.assert_close(got.float(), ref.float(), rtol=2**-7, atol=1e-12)
         exact = torch.stack([g[r * chunk : (r + 1) * chunk].float() for g in grads]).sum(0) / world
@@ -127,11 +128,14 @@ def test_one_rank_group_end_to_end(monkeypatch):
     impl.STATE.reset(enabled=True)
     try:
         grad = _grads(1, 1 << 20)[0]
-        want = grad.float().clone()
-        handle = impl.reduce_scatter_fp8(grad, grad, dist.group.WORLD, average=False)
+        before = grad.clone()
+        shard = torch.zeros_like(grad)  # a separate output: a skipped sum would leave it zero
+        handle = impl.reduce_scatter_fp8(shard, grad, dist.group.WORLD, average=False)
         handle.wait()
-        rel = ((grad.float() - want).norm() / want.norm()).item()
-        assert rel < 0.05, rel
+        torch.cuda.synchronize()
+        assert torch.equal(grad, before)
+        rel = ((shard.float() - grad.float()).norm() / grad.float().norm()).item()
+        assert 0 < rel < 0.05, rel
     finally:
         if created:
             dist.destroy_process_group()

@@ -61,6 +61,7 @@ def _grads(world, numel, seed):
 
 
 def _worker(rank, world, port, numel, fmt, block, average, queue):
+    torch.set_num_threads(1)  # eight workers on one host: no thread oversubscription
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group("gloo", rank=rank, world_size=world)
@@ -86,20 +87,31 @@ def _run(world, numel, fmt, block, average):
     ]
     for p in procs:
         p.start()
-    # Eight cold spawned interpreters can take a while to import torch on a loaded CI host.
-    shards = dict(queue.get(timeout=300) for _ in procs)
-    for p in procs:
-        p.join(timeout=60)
-        assert p.exitcode == 0
+    try:
+        # Eight cold spawned interpreters can take a while to import torch on a loaded CI host.
+        shards = dict(queue.get(timeout=300) for _ in procs)
+        for p in procs:
+            p.join(timeout=60)
+            assert p.exitcode == 0, p.exitcode
+    finally:
+        for p in procs:  # no orphan workers when a case fails
+            if p.is_alive():
+                p.terminate()
     return torch.cat([torch.from_numpy(shards[r]) for r in range(world)])
 
 
 @pytest.mark.parametrize(
-    "world,fmt,block,average",
-    [(8, "e4m3", 1024, True), (8, "e5m2", 1024, False), (4, "e4m3", 0, True), (4, "e4m3", 96, False)],
+    "world,fmt,block,average,per_rank",
+    [
+        (8, "e4m3", 1024, True, 5000),
+        (8, "e5m2", 1024, False, 5000),
+        (4, "e4m3", 0, True, 5000),
+        (4, "e4m3", 96, False, 5000),
+        (4, "e4m3", 1024, True, 5001),  # a chunk that is not a multiple of 4: padded scale offset
+    ],
 )
-def test_fp8_reduce_scatter_equals_bf16_within_fp8_rounding(world, fmt, block, average):
-    numel = world * 5000  # chunks not a multiple of the block: the tail path runs
+def test_fp8_reduce_scatter_equals_bf16_within_fp8_rounding(world, fmt, block, average, per_rank):
+    numel = world * per_rank  # chunks not a multiple of the block: the tail path runs
     got = _run(world, numel, fmt, block, average).float()
 
     grads = [g.float() for g in _grads(world, numel, seed=7)]
@@ -134,6 +146,28 @@ def test_quantize_roundtrip_and_nonfinite():
     assert torch.all(out[4:8] == 0)  # an all-zero block stays zero (scale 1)
     assert torch.isnan(out[8:]).all()  # a block holding an Inf turns NaN, as the step's norm reports
     assert q.float()[1:4].abs().max() == 448  # the block's amax maps to the format's maximum
+
+
+def test_slices_give_the_same_codes_and_sums(monkeypatch):
+    """The per-slice passes (SLICE elements at a time) agree with one pass over the chunk."""
+    x = _grads(1, 1000, seed=3)[0].float()
+    q1, s1 = torch.empty(1000, dtype=torch.float8_e4m3fn), torch.empty(impl.num_scales(1000, 16))
+    impl.quantize_into(x, q1, s1, torch.float8_e4m3fn, 16)
+    monkeypatch.setattr(impl, "SLICE", 64)
+    q2, s2 = torch.empty_like(q1), torch.empty_like(s1)
+    impl.quantize_into(x, q2, s2, torch.float8_e4m3fn, 16)
+    assert torch.equal(q1.view(torch.uint8), q2.view(torch.uint8)) and torch.equal(s1, s2)
+    out_sliced = torch.empty(1000)
+    impl.dequantize_sum_into(out_sliced, q2.view(1, -1), s2.view(1, -1), 16, 1)
+    monkeypatch.setattr(impl, "SLICE", 1 << 25)
+    out_whole = torch.empty(1000)
+    impl.dequantize_sum_into(out_whole, q1.view(1, -1), s1.view(1, -1), 16, 1)
+    assert torch.equal(out_sliced, out_whole)
+
+
+def test_record_layout_aligns_the_scales():
+    assert [impl.scale_offset(c) for c in (4, 5, 6, 7, 8)] == [4, 8, 8, 8, 8]
+    assert impl.record_bytes(5001, 1024) == 5004 + 4 * 5
 
 
 def test_tiny_block_maximum_keeps_zeros_finite():
@@ -254,6 +288,25 @@ def test_start_grad_sync_keeps_megatron_path(monkeypatch, megatron_shard_buffer,
     assert calls == ["native"]
 
 
+def test_start_grad_sync_mirrors_megatron_preamble(monkeypatch, megatron_shard_buffer):
+    """The extra main grads are staged into the buffer, the checks run, and a linked predecessor
+    is drained, before the 8-bit collective, as in Megatron's start_grad_sync."""
+    monkeypatch.setattr(impl.STATE, "enabled", True)
+    order = []
+    monkeypatch.setattr(impl, "reduce_scatter_fp8", lambda *a, **k: order.append("fp8") or impl._Handle(None))
+    bg = _bucket_group(expert=True, check_for_nan_in_grad=True)
+    view = torch.zeros(2)
+    extra = SimpleNamespace(main_grad=torch.ones(2), main_grad_copy_in_grad_buffer=view)
+    bg.buckets[0].params_with_extra_main_grads = [extra]
+    bg.check_grads = lambda **kw: order.append(("check", kw["check_for_nan_or_inf"]))
+    bg.previous_grad_reduce_bucket_group = SimpleNamespace(
+        grad_reduce_handle=object(), finish_grad_sync=lambda **kw: order.append("drain")
+    )
+    impl.make_start_grad_sync(lambda *a, **k: pytest.fail("native path taken"))(bg)
+    assert order == ["drain", ("check", True), "fp8"]
+    assert torch.equal(view, torch.ones(2))
+
+
 def test_start_grad_sync_without_extra_main_grads_attribute(monkeypatch, megatron_shard_buffer):
     """Megatron-LM pins without ``params_with_extra_main_grads`` / ``params_list`` on the bucket."""
     monkeypatch.setattr(impl.STATE, "enabled", True)
@@ -297,7 +350,12 @@ def patches(monkeypatch):
     return patches_mod
 
 
-GOOD = dict(expert_grad_reduce_fp8=True, num_experts=128, use_distributed_optimizer=True)
+GOOD = dict(
+    expert_grad_reduce_fp8=True,
+    num_experts=128,
+    expert_model_parallel_size=8,
+    use_distributed_optimizer=True,
+)
 
 
 def test_accepts_good_and_off(patches):
@@ -309,6 +367,7 @@ def test_accepts_good_and_off(patches):
     "change,message",
     [
         (dict(num_experts=None), "a model with experts"),
+        (dict(expert_model_parallel_size=1), "expert_model_parallel_size >= 2"),
         (dict(use_distributed_optimizer=False), "the distributed optimizer"),
         (dict(num_distributed_optimizer_instances=2), "one optimizer instance"),
         (
@@ -376,6 +435,11 @@ def test_patch_installs_wrapper_once_and_turns_off(patches, monkeypatch):
     assert real_impl.STATE.dtype == torch.float8_e5m2 and not real_impl.STATE.all_buckets
     patches._install(args)  # a second training: not wrapped twice
     assert group_cls.start_grad_sync is wrapped
+    # ... also when a later patch (rccl_sdma, grad_buffer_ownership, ...) wrapped it on top.
+    outer = lambda self, force_all_reduce=False: wrapped(self, force_all_reduce)  # noqa: E731
+    group_cls.start_grad_sync = outer
+    patches._install(args)
+    assert group_cls.start_grad_sync is outer
 
     patches._install(SimpleNamespace(expert_grad_reduce_fp8=False))  # a later training, option off
     assert not real_impl.STATE.enabled
