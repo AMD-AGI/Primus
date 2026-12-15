@@ -17,11 +17,54 @@ Every version below was read out of the published image itself. From v26.4 on, t
 
 ## Highlights for v26.11
 
-**`rocm/jax-training:maxtext` moves from ROCm nightlies to the ROCm 10.3.0 release candidate** (`10.3.0rc0`), with JAX 0.12.1, whose ROCm plugin pair is now built from source in the image, and a Transformer Engine 2.21 development build tagged for a newer 10.3 nightly. Its MaxText is now the `rocm-main` commit Primus pins, with the ROCm `release/v26.10` changes applied by Primus as patches, and its Primus-Turbo adds DeepEP for JAX, which this release uses for **DeepEP expert parallelism in MaxText MoE models**. The image was built from `b19432de` on `release/v26.11`—see [Primus source for v26.11](#primus-source-for-v2611). `rocm/primus:v26.11` follows; until then the current PyTorch image is `rocm/primus:v26.10`.
+**Both images move from ROCm nightlies to the ROCm 10.3.0 release candidate** (`10.3.0rc0`) and share its hipBLASLt and RCCL. `rocm/primus` takes PyTorch 2.15.0, which the release candidate requires, where v26.10 had a 2.16 pre-release, with a Transformer Engine 2.21 development build still built from source. On the Primus side it fixes the expert weights of the fused MoE router for routers that take the softmax over the selected experts, adds MegaUlysses context parallelism, and adds AutoModel recipes for FLUX.1-schnell and Wan 2.1 / 2.2 text-to-video. Hybrid linear-attention and SSM models train slower than on v26.10 with this PyTorch, a known issue (see [`rocm/primus:v26.11`](#rocmprimusv2611)). `rocm/jax-training:maxtext` moves to JAX 0.12.1, whose ROCm plugin pair is now built from source in the image, with a Transformer Engine 2.21 development build tagged for a newer 10.3 nightly. Its MaxText is now the `rocm-main` commit Primus pins, with the ROCm `release/v26.10` changes applied by Primus as patches, and its Primus-Turbo adds DeepEP for JAX, which this release uses for **DeepEP expert parallelism in MaxText MoE models**. The two images were built from different commits on `release/v26.11`, `a613be30` and `b19432de`—see [Primus source for v26.11](#primus-source-for-v2611).
 
 ### Both families
 
 - **A config's `env:` block now includes the `env:` of the presets it `extends`.** Variables set in an extended preset's `env:` block now reach the run along with the config's own; check the environment of runs whose presets set variables ([#1604](https://github.com/AMD-AGI/Primus/pull/1604)).
+
+### `rocm/primus` — Megatron-LM and TorchTitan
+
+#### Changes you might need to act on
+
+- **The logged loss and time of iteration 2 change.** With `log_interval: 1`, Primus's default, Megatron's line for iteration 2 averaged iterations 1 and 2, and after a resume from iteration N the line for N+2 averaged N+1 and N+2. Each line now shows its own iteration. Training is unchanged, but logs compared across releases or across a resume differ at that line ([#1629](https://github.com/AMD-AGI/Primus/pull/1629)).
+- **Energon runs change defaults.** `virtual_epoch_length` now falls back to `0` instead of `1e9`, so no `EpochizeDataset` is added; a dataloader state saved with one in the chain cannot be restored without it. The new key `energon_seed_offset` (default `0`) varies the training data order between runs. Energon loaders can now run with `dataloader_mp_context: forkserver` or `spawn`, which runs that register GPU memory for GPU-Direct RDMA need ([#1598](https://github.com/AMD-AGI/Primus/pull/1598)).
+- **MXFP4 local-spec linears no longer require `PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER`.** A run without it used to stop at model construction; it now trains on the configured FP4 backend without preshuffled operands and logs that once. Runs with the setting behave as before ([#1595](https://github.com/AMD-AGI/Primus/pull/1595)).
+- **The native Llama checkpoint converter records the Hugging Face `rope_scaling`** (`use_rope_scaling`, `rope_scaling_factor`) and refuses a `rope_scaling` it cannot represent. Checkpoints converted with earlier releases do not record it ([#1541](https://github.com/AMD-AGI/Primus/pull/1541)).
+- **The AutoModel FLUX.1-schnell and Wan example configs are renamed** to `<model>-<PRECISION>-pretrain.yaml` (for example `flux_1_schnell_sq256_synthetic-BF16-pretrain.yaml`); `examples/automodel/README.md` lists the old and new names. Update scripts that name the old files ([#1646](https://github.com/AMD-AGI/Primus/pull/1646)).
+- **Some recipes train differently, so their results are not comparable with v26.10 runs of the same file:** the MI355X Mixtral 8x7B FP8 recipe trains with micro-batch 4 and global batch 256 instead of 2 and 32 ([#1496](https://github.com/AMD-AGI/Primus/pull/1496)); the MI325X ZAYA1-8B recipes use micro-batch 352 (BF16) and 264 (FP8) ([#1528](https://github.com/AMD-AGI/Primus/pull/1528)); and the MI325X TorchTitan GPT-OSS recipes force balanced routing, which TorchTitan GPT-OSS now honors (`debug.moe_force_load_balance`) ([#1446](https://github.com/AMD-AGI/Primus/pull/1446)).
+- **The MI300X Qwen3-30B-A3B and Qwen3.5-35B-A3B recipes turn on the fused expert activation**, which the recipes run with forced balanced routing. For real routing, where the fused kernel can recompile on almost every call, the recipes' comments say to set `use_turbo_fused_act_with_probs: false` ([#1455](https://github.com/AMD-AGI/Primus/pull/1455)).
+- **Qwen3.5's MoE experts follow `use_turbo_grouped_gemm`.** The experts of models with an experimental attention variant (gated delta net) silently stayed on Transformer Engine's grouped MLP; they now run Primus-Turbo's grouped GEMM. In the Qwen3.5 FP8 recipes, which keep the delayed FP8 recipe, the expert GEMMs therefore move from Transformer Engine FP8 to Primus-Turbo BF16; FP8 stays on the Transformer Engine linear layers ([#1465](https://github.com/AMD-AGI/Primus/pull/1465)).
+- **The vision and WorldMirror backends default to aiter attention** instead of SDPA; set `VISION_ATTN_BACKEND` or `WORLD_MIRROR_ATTN_BACKEND` to `sdpa` to switch back ([#1577](https://github.com/AMD-AGI/Primus/pull/1577)).
+
+#### New features
+
+- **AutoModel diffusion recipes for MI355X:** FLUX.1-schnell at 256×256 in BF16 and FP8, on an encoded cache or on synthetic data ([#1581](https://github.com/AMD-AGI/Primus/pull/1581)), and Wan 2.1 T2V 14B and Wan 2.2 T2V A14B at 480p in BF16 and FP8 on synthetic data, with new Wan 2.1 1.3B and 14B presets ([#1583](https://github.com/AMD-AGI/Primus/pull/1583), [#1584](https://github.com/AMD-AGI/Primus/pull/1584)). They come with opt-in settings: Primus-Turbo fused ops for FLUX.1 ([#1529](https://github.com/AMD-AGI/Primus/pull/1529)) and Wan ([#1585](https://github.com/AMD-AGI/Primus/pull/1585)) blocks, which decline with a warning when the installed Primus-Turbo lacks an op, a compile-traceable tensorwise FP8 linear with delayed scaling (`primus_turbo.fp8_linear_impl: traceable`, [#1584](https://github.com/AMD-AGI/Primus/pull/1584)), a fused gradient-clip multiply ([#1467](https://github.com/AMD-AGI/Primus/pull/1467)), and fresh outputs from FLUX single-stream blocks ([#1468](https://github.com/AMD-AGI/Primus/pull/1468)). Pretraining from random weights now downloads only a Hub model's config files instead of the whole repository ([#1639](https://github.com/AMD-AGI/Primus/pull/1639)), and AutoModel diffusion runs log the model FLOPs per sample at the start of training ([#1632](https://github.com/AMD-AGI/Primus/pull/1632)).
+- **MegaUlysses** (`use_turbo_mega_ulysses: true`): Ulysses context parallelism on Primus-Turbo's fused collective GEMMs, in place of Megatron's all-to-all CP in the attention block, for GQA / MHA and MLA attention with TP 1 and a CP group inside one node; settings it does not support keep the stock CP path with a warning. MI355X examples run Qwen3-30B-A3B at CP4 and 4-layer DeepSeek-V3 and Kimi-K2 proxies at CP8 ([#1514](https://github.com/AMD-AGI/Primus/pull/1514)). Not covered by this release's QA.
+- **Pipeline prefetches for the non-interleaved schedule,** off by default: `early_expert_param_gather` starts the last stage's expert-parameter all-gather before its first activation arrives, and `pipeline_forward_prefix_layers` lets the first stage run the first layers of a later micro-batch before its first pipeline exchange. The new MI355X GPT-OSS 120B FP8 64-GPU benchmark config turns both on ([#1517](https://github.com/AMD-AGI/Primus/pull/1517)). Not covered by this release's QA.
+- **CUDA graphs on current Megatron:** `trainer_base.yaml` defaults `cuda_graph_scope` to `null`, so `cuda_graph_modules` (for example `[attn]`) can be set without an assertion at startup (Megatron treats `null` as whole-layer capture, like `full`), and `cuda_graph_impl: local` no longer fails on the first step of hybrid and Mamba models ([#1625](https://github.com/AMD-AGI/Primus/pull/1625)). A new [CUDA graph guide](../04-technical-guides/cuda-graphs.md) covers the options and what can be captured ([#1617](https://github.com/AMD-AGI/Primus/pull/1617)).
+- **Opt-in Megatron settings:** `light_log_sync` and `light_log_sync_events` take the per-step logging's host synchronizations off the GPU queue, with the logged values unchanged bit for bit ([#1597](https://github.com/AMD-AGI/Primus/pull/1597)); `torch_compile.coordinate_descent_tuning` and `torch_compile.combo_kernels` set the two Inductor options from the config instead of the environment ([#1596](https://github.com/AMD-AGI/Primus/pull/1596)).
+- **Muse Spark Open 816B-A42B text decoder** (`model_type: muse_spark`), with BF16 pretraining recipes for MI300X and MI355X, an MI355X SFT recipe, and a Hugging Face checkpoint converter for the text decoder ([#1412](https://github.com/AMD-AGI/Primus/pull/1412)). Not covered by this release's QA.
+- **HyLo distillation of hybrid models:** an offline dense-to-hybrid upcycler with HyLo's from-teacher initialization ([#1205](https://github.com/AMD-AGI/Primus/pull/1205)), native stage-1 Enhanced-ILD for all-MLA and all-Mamba-2 students ([#1541](https://github.com/AMD-AGI/Primus/pull/1541)), replay of a HyLo run's recorded batches ([#1542](https://github.com/AMD-AGI/Primus/pull/1542)), and stage-2 pure-KL SFT of the 4MLA12GDN student ([#1543](https://github.com/AMD-AGI/Primus/pull/1543)), with MI300X recipes. See [HyLo native training](../04-technical-guides/hybrid-models/hylo-native-training.md). Not covered by this release's QA.
+- **FLUX.3 Image Klein base** text-to-image pretraining on synthetic data on the AutoModel backend, with an 8-GPU MI355X example ([#1574](https://github.com/AMD-AGI/Primus/pull/1574)), and a **native vision trainer** with VGGT and WorldMirror post-training recipes for MI355X ([#1577](https://github.com/AMD-AGI/Primus/pull/1577)). Neither is covered by this release's QA.
+- **Multi-node recipes:** ZAYA1-8B on 4 and 8 nodes of MI325X and MI355X, BF16 and FP8 ([#1557](https://github.com/AMD-AGI/Primus/pull/1557)), and the DLRMv4 MLPerf benchmark on 8 MI355X nodes, with an opt-in Slurm / Apptainer launcher ([#1626](https://github.com/AMD-AGI/Primus/pull/1626)). Not covered by this release's QA, which ran ZAYA1-8B on one node.
+- **`tools/perf`:** `BACKEND=mlperf` runs the MLPerf Training benchmarks to their quality target and records the time to train, which `report.xlsx` now shows ([#1589](https://github.com/AMD-AGI/Primus/pull/1589), [#1627](https://github.com/AMD-AGI/Primus/pull/1627)); MLPerf FLUX.1 joins it, and Mochi-1, which is no longer on Hugging Face, leaves the catalog ([#1662](https://github.com/AMD-AGI/Primus/pull/1662)). `BACKEND=automodel` runs the FLUX.1-schnell and Wan benchmarks and removes the models it downloaded at the end of the batch ([#1640](https://github.com/AMD-AGI/Primus/pull/1640)).
+- **Projection:** benchmark mode is more accurate for Megatron-LM and TorchTitan and now projects tied-embedding, hybrid Mamba / GDN / KDA, and ZAYA1 configs ([#1446](https://github.com/AMD-AGI/Primus/pull/1446)); simulate mode gains a ceiling bound and an op bring-up agent for ops it cannot price yet ([#1524](https://github.com/AMD-AGI/Primus/pull/1524)); benchmark mode calibrates the compute clock and memory bandwidth first ([#1503](https://github.com/AMD-AGI/Primus/pull/1503)).
+
+#### Performance
+
+- **Retuned MoE recipes:** MI355X Mixtral 8x7B FP8, with Primus-Turbo DeepEP, the fused grouped MLP, and FlyDSL FP8 GEMMs ([#1496](https://github.com/AMD-AGI/Primus/pull/1496)); MI325X Mixtral 8x7B BF16, with DeepEP dispatch overlapped with the other micro-batch's compute ([#1622](https://github.com/AMD-AGI/Primus/pull/1622)); and MI300X Qwen3-30B-A3B and Qwen3.5-35B-A3B, with Transformer Engine cross-entropy fusion, more DeepEP CUs, and the fused expert activation ([#1455](https://github.com/AMD-AGI/Primus/pull/1455)).
+- **DLRMv4 pre-loads hipBLASLt's code objects on this image's stack:** a BLAS replay table for ROCm `10.3.0rc0` and PyTorch 2.15 keeps hipBLASLt from loading them inside the timed steps ([#1664](https://github.com/AMD-AGI/Primus/pull/1664)).
+
+#### Bug fixes
+
+- **The fused MoE router gives the expert weights Megatron gives.** With `turbo_sync_free_moe_stage` 1 or higher, or `moe_use_fused_router_with_aux_score: true`, the fused router took the softmax over all experts even with `moe_router_pre_softmax: false`, so each token's expert weights summed to well under 1 and training converged more slowly, silently. They are now renormalized over the selected experts, which matches Megatron in forward and backward. This concerns the softmax routers with `moe_router_pre_softmax: false` (the Mixtral, Qwen3, Qwen3.5, GPT-OSS, and LFM2 example configs) whenever they run these settings; their losses differ from v26.10 runs ([#1495](https://github.com/AMD-AGI/Primus/pull/1495)).
+- **Megatron Bridge runs start again.** nvidia-resiliency-ext 0.7.1, which the Bridge install hooks install, removed the `nvidia_resiliency_ext.inprocess` package that Megatron Bridge imports, so every Bridge pretraining and SFT run failed at import. Primus now provides that import when the package lacks it, and turning on Bridge's in-process restart raises an error that explains the removal ([#1564](https://github.com/AMD-AGI/Primus/pull/1564), [#1606](https://github.com/AMD-AGI/Primus/pull/1606)).
+- **Deferred output-layer weight gradients are reduced.** With `defer_embedding_wgrad_compute`, `overlap_grad_reduce`, and pipeline parallelism, the output layer's weight gradient was computed after its bucket had been reduced, so `output_layer.weight` got a wrong gradient every step. No shipped config sets this combination ([#1362](https://github.com/AMD-AGI/Primus/pull/1362)).
+- **DeepSeek-V4 on MI355X:** the sparse-MLA attention forward added the attention sink in every KV split instead of once, and rows with few KV entries are now valid inputs. With `PRIMUS_DETERMINISTIC=1`, MI355X and MI350X also turn off Transformer Engine's CK v3 attention forward, which is not run-to-run stable there for MLA head dimensions ([#1473](https://github.com/AMD-AGI/Primus/pull/1473)).
+- **Flux on the Megatron backend:** the local-spec recipes no longer fail at the first step with a q / k / v dtype mismatch, model construction no longer raises for the default `auto` attention backend on the Primus images, and the first `torch_dist` checkpoint save no longer fails ([#1593](https://github.com/AMD-AGI/Primus/pull/1593)).
+- **Copy-engine (RCCL-SDMA) all-gathers:** TorchTitan FSDP2 now attaches the copy-engine all-gather that `FSDP_ALL_GATHER_BACKEND=rccl_sdma` selects, Flux FSDP2 defaults to `FSDP_ALL_GATHER_IMPL=symm`, which also works across nodes, and multi-node runs warn when `NCCL_CROSS_NIC=0` keeps the copy-engine all-gather off. See [RCCL-SDMA for TorchTitan](../04-technical-guides/rccl-sdma-torchtitan.md) ([#1511](https://github.com/AMD-AGI/Primus/pull/1511)).
+- Smaller fixes: DLRMv4 accepts torchrec 1.10 ([#1609](https://github.com/AMD-AGI/Primus/pull/1609)) and no longer needs `torch.jit.script` ([#1592](https://github.com/AMD-AGI/Primus/pull/1592)).
 
 ### `rocm/jax-training:maxtext` — MaxText
 
@@ -37,7 +80,50 @@ Every version below was read out of the published image itself. From v26.4 on, t
 
 ## v26.11 (current)
 
-`rocm/jax-training:maxtext-v26.11` is released first. `rocm/primus:v26.11` follows; until then the current PyTorch image is [`rocm/primus:v26.10`](#rocmprimusv2610), below.
+Both v26.11 images are now released. `rocm/jax-training:maxtext-v26.11` came first and `rocm/primus:v26.11` followed; they were built from different commits on `release/v26.11`—see [Primus source for v26.11](#primus-source-for-v2611).
+
+### `rocm/primus:v26.11`
+
+Megatron-LM, TorchTitan, and Megatron Bridge backends.
+
+| | |
+| --- | --- |
+| Image ID | `bae832962dcf` |
+| Built | 2026-12-11 |
+| Size | 48.4 GB |
+| Manifest | `d815fccd8e600b83ddcb51e480da114ac7d2f36e` |
+| Dockerfile | [`Dockerfile.primus-v26.11`](https://github.com/AMD-AGI/Primus/blob/main/.github/workflows/docker-release/Dockerfile.primus-v26.11) |
+
+| Software component | Version |
+| ------------------ | ------- |
+| ROCm | 10.3.0rc0 |
+| Python | 3.12.3 |
+| PyTorch | 2.15.0+rocm10.3.0rc0 |
+| Transformer Engine | 2.21.0.dev0+ce0c96018 |
+| Flash Attention | 2.8.4 |
+| hipBLASLt | 1.5.0-2344aa74b |
+| Triton | 3.9.0+git0a6e13e6.rocm10.3.0rc0 |
+| RCCL | 2.32.7 |
+| torchvision | 0.29.2+rocm10.3.0rc0 |
+| torchaudio | 2.11.1+rocm10.3.0rc0 |
+| APEX | 1.15.0+rocm10.3.0rc0 |
+| AITER | 0.1.31.post1 |
+| Primus-Turbo | 0.8.1.dev5 |
+| torchao | 0.15.0+gite9c7bead9 |
+| FBGEMM | 2026.12.11 |
+| mamba-ssm / causal-conv1d / grouped_gemm | 2.3.1 / 1.5.0.post8 / 1.1.4 |
+| transformers / datasets | 5.10.0 / 5.0.1 |
+| NumPy | 2.5.5 |
+
+> **The image moves from a ROCm nightly to the ROCm 10.3.0 release candidate, with PyTorch 2.15.** It takes ROCm `10.3.0rc0` from `rc.repo.amd.com`, where v26.10 used the nightly `10.3.0a20261111`, and PyTorch, torchvision, torchaudio, and APEX from the release-candidate PyTorch index on the same host. The ROCm 10.3 release candidate requires PyTorch 2.15, so PyTorch goes from v26.10's 2.16 pre-release to 2.15.0, and torchvision (0.29.2), torchaudio (2.11.1), and APEX (1.15.0) are the builds that go with it; APEX now matches the image's ROCm instead of reading ahead of it. Both v26.11 images are on the same ROCm, with the same hipBLASLt (`1.5.0-2344aa74b`) and RCCL (2.32.7).
+
+> **Known issue: hybrid models train slower than on v26.10.** Models with linear-attention or SSM layers (GDN-1B, KDA-1B, the Zebra-Llama KDA, GDN, and Mamba 1B models, and Mamba-370M) run below their v26.10 throughput on MI300X, MI325X, and MI355X. The cause is the PyTorch version: v26.10 shipped a PyTorch 2.16 pre-release, and the ROCm 10.3 release candidate requires PyTorch 2.15. Dense and MoE transformers are not affected.
+
+> **Transformer Engine is still built from source.** It comes from `ROCm/TransformerEngine` at `ce0c9601` (it reports `2.21.0.dev0+ce0c96018`), the same commit as the Transformer Engine build in `rocm/jax-training:maxtext-v26.11`. Flash Attention is the same `ROCm/flash-attention` fork commit as in v26.10 (tag `v2.8.4.1-cktile`, reported as `2.8.4`), rebuilt for the release candidate.
+
+> **The image is smaller: 48.4 GB, from 61 GB.** One cause is in the Dockerfile: the FBGEMM source and build tree, which the v26.10 image kept after installing FBGEMM, is now removed in the same build step (the Dockerfile puts it at about 6 GiB).
+
+> **The image carries Primus at its build commit.** `/workspace/Primus` is at `a613be30` and `/workspace/Primus-Turbo` at `cbb35406` (v26.10: `9ad9d38d`); `/workspace/DLRMBenchmark` is still there. A `release/v26.11` checkout is still the recommended way to run it—see [Primus source for v26.11](#primus-source-for-v2611).
 
 ### `rocm/jax-training:maxtext-v26.11`
 
@@ -83,7 +169,7 @@ MaxText (JAX) backend.
 
 ### Primus source for v26.11
 
-Use the **`release/v26.11`** branch:
+Use the **`release/v26.11`** branch for both images:
 
 ```bash
 git clone --recurse-submodules https://github.com/AMD-AGI/Primus.git
@@ -94,7 +180,7 @@ git submodule update --init --recursive
 
 | | |
 | --- | --- |
-| Build commit | `b19432de` (2026-12-09) for `rocm/jax-training:maxtext-v26.11`, on `release/v26.11` |
+| Build commit | `a613be30` (2026-12-10) for `rocm/primus:v26.11`, `b19432de` (2026-12-09) for `rocm/jax-training:maxtext-v26.11`, both on `release/v26.11` |
 | Branch tip | `233e054b` (2026-12-12) |
 | Megatron-LM | `4b4acac9` |
 | TorchTitan | `73a0e697` |
@@ -104,16 +190,35 @@ git submodule update --init --recursive
 | HummingbirdXT | `ed7b7bd0` |
 | HunyuanWorld-Mirror | `c61300e4` |
 
-Since v26.10, MaxText moved from ROCm/maxtext `release/v26.10` (`2fb48f50`) to the `rocm-main` commit `57de8f3d`, with the ROCm commits of `release/v26.10` carried as Primus patches ([#1523](https://github.com/AMD-AGI/Primus/pull/1523)); Megatron-LM, TorchTitan, Megatron Bridge, Emerging-Optimizers, HummingbirdXT, and HunyuanWorld-Mirror are on the same commits.
+The pins are the same at both build commits. Since v26.10, MaxText moved from ROCm/maxtext `release/v26.10` (`2fb48f50`) to the `rocm-main` commit `57de8f3d`, with the ROCm commits of `release/v26.10` carried as Primus patches ([#1523](https://github.com/AMD-AGI/Primus/pull/1523)); Megatron-LM, TorchTitan, Megatron Bridge, Emerging-Optimizers, HummingbirdXT, and HunyuanWorld-Mirror are on the same commits.
 
-> **Use a `release/v26.11` checkout rather than the copy baked into the image.**
+> **Use a `release/v26.11` checkout rather than the copy baked into either image.**
 >
-> - `rocm/jax-training:maxtext-v26.11` was built from `b19432de` and carries that commit at `/workspace/Primus`.
-> - `release/v26.11` has moved since the build: it is now at `233e054b` (2026-12-12). The three commits since are PyTorch-family changes: a DLRMv4 BLAS replay table for ROCm `10.3.0rc0`, MLPerf FLUX.1 on the `mlperf` backend (with Mochi-1 dropped from the `tools/perf` catalog), and MLPerf launchers that pass `HF_TOKEN` to the containers by name instead of by value. The branch checkout includes them; the in-image copy does not.
-> - The MaxText recipes were validated on `rocm/jax-training:maxtext-v26.11` from a `release/v26.11` checkout at `a613be30`, which differs from the image's build commit only in PyTorch-family changes.
-> - The image's `/workspace/maxtext` (`57de8f3d`) matches the branch's `third_party/maxtext`.
+> - `rocm/primus:v26.11` was built from `a613be30` and `rocm/jax-training:maxtext-v26.11` from `b19432de`; each carries its own build commit at `/workspace/Primus`.
+> - The commits between `b19432de` and `a613be30` are PyTorch-family changes only: MLPerf FLUX.1 on the `mlperf` backend of `tools/perf` (with Mochi-1 dropped from its catalog), and a DLRMv4 BLAS replay table for ROCm `10.3.0rc0` and PyTorch 2.15.
+> - `release/v26.11` has moved since the PyTorch build: it is now at `233e054b` (2026-12-12), which adds MLPerf launchers that pass `HF_TOKEN` to the containers by name instead of by value. The branch checkout includes it; the in-image copies do not.
+> - The MaxText recipes were validated on `rocm/jax-training:maxtext-v26.11` from a `release/v26.11` checkout at `a613be30`, which differs from that image's build commit only in PyTorch-family changes.
+> - The MaxText image's `/workspace/maxtext` (`57de8f3d`) matches the branch's `third_party/maxtext`.
 
 ### Changes since v26.10
+
+`rocm/primus`:
+
+| Component | v26.10 | v26.11 |
+| --------- | ----- | ----- |
+| ROCm | 10.3.0a20261111 | 10.3.0rc0 |
+| PyTorch | 2.16.0a0+rocm10.3.0a20261111 | 2.15.0+rocm10.3.0rc0 |
+| Transformer Engine | 2.21.0.dev0+b5c00f432 | 2.21.0.dev0+ce0c96018 |
+| hipBLASLt | 1.5.0-2d3b6e98 | 1.5.0-2344aa74b |
+| Triton | 3.9.0+gitb7ddcf86.rocm10.3.0a20261111 | 3.9.0+git0a6e13e6.rocm10.3.0rc0 |
+| RCCL | 2.32.3 | 2.32.7 |
+| torchvision | 0.30.0a0+rocm10.3.0a20261111 | 0.29.2+rocm10.3.0rc0 |
+| torchaudio | 2.11.0a0+rocm10.3.0a20261111 | 2.11.1+rocm10.3.0rc0 |
+| APEX | 1.16.0a0+rocm10.3.0a20261123 | 1.15.0+rocm10.3.0rc0 |
+| AITER | 0.1.29 | 0.1.31.post1 |
+| Primus-Turbo | 0.6.1.dev27 | 0.8.1.dev5 |
+| FBGEMM | 2026.11.23 | 2026.12.11 |
+| Image size | 61 GB | 48.4 GB |
 
 `rocm/jax-training:maxtext`:
 
