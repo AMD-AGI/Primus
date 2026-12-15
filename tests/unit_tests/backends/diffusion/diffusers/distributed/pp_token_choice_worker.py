@@ -55,6 +55,11 @@ CASES = {
     ),
     "trainer": dict(world=4, trainer=True),
     "ckpt": dict(world=4, ckpt=True),
+    # PP4: stage 0 is the dense block only; non-default top_k (2) and no shared expert; export in bf16
+    "pp4_export": dict(world=4, pp=4, export=True, shared_expert=False),
+    "mutant_pp4_export_fallback": dict(
+        world=4, pp=4, export=True, shared_expert=False, mutant="marker_fallback", expect={"export"}
+    ),
     "mesh": dict(world=8, mesh=True),
     "mesh_mutant_cp_only": dict(world=8, mesh=True, mutant="cp_only", expect={"bias"}),
     "mesh_mutant_dp_only": dict(world=8, mesh=True, mutant="dp_only", expect={"bias"}),
@@ -77,7 +82,9 @@ def run(rank, world, port, case, result_dir, device="cpu"):
         components.load_all()
         spec = CASES[case]
         try:
-            if spec.get("trainer") or spec.get("ckpt"):
+            if spec.get("export"):
+                found = _export_case(spec, result_dir)
+            elif spec.get("trainer") or spec.get("ckpt"):
                 (_trainer_case if spec.get("trainer") else _ckpt_case)(rank, world, result_dir)
                 found = _Found()
             else:
@@ -105,8 +112,10 @@ def run(rank, world, port, case, result_dir, device="cpu"):
 # ------------------------------------------------------------------------------------------------ fixtures
 
 
-def _moe_options():
+def _moe_options(spec=None):
+    extra = {} if spec is None or "shared_expert" not in spec else {"shared_expert": spec["shared_expert"]}
     return {
+        **extra,
         "router": "token_choice",
         "router_dtype": "float32",
         "top_k": TOP_K,
@@ -126,8 +135,10 @@ def _load_options(spec, pp, ep):
     sections = {
         "primus_diffusion_parallel": parallel,
         "primus_diffusion_attention": {"backend": "sdpa"},
-        "primus_diffusion_moe": _moe_options(),
+        "primus_diffusion_moe": _moe_options(spec),
     }
+    if spec.get("export"):
+        sections["primus_diffusion_export"] = {"dtype": "bfloat16"}
     if pp > 1:
         sections["primus_diffusion_pp"] = {"schedule": "1f1b", "stage_metadata": "static"}
     options.load(sections)
@@ -434,6 +445,85 @@ def _trainer_case(rank, world, result_dir):
     dist.all_gather_object(allv, [h["moe/load_max_over_mean"] for h in t.loop.history])
     assert all(v == allv[0] for v in allv)
     dist.barrier()
+
+
+# ------------------------------------------------------------------------------------------------ export
+
+
+def _export_case(spec, result_dir):
+    """``PipelineEngine.save_pretrained`` on PP4 where stage 0 holds the dense block only (rank 0 has no MoE layer) with ``top_k`` 2 and no
+    shared expert: the marker names those settings, the bias stays fp32 in a bf16 export, and Primus' ``load`` swaps the directory back.
+    The ``marker_fallback`` mutant makes the marker depend on the layers the rank holds (the old behaviour): rank 0 writes no marker, so the
+    export would load as the stock model; it must be detected."""
+    import json
+
+    from safetensors.torch import load_file
+
+    from primus.backends.diffusion.diffusers.distributed import ep_token_choice as tc
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        build_mesh,
+        resolve_dims,
+    )
+    from primus.backends.diffusion.diffusers.distributed.pp import PipelineEngine
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+    from primus.backends.diffusion.diffusers.engine import EngineConfig
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        TC_MARKER,
+        PrimusNucleusMoEImageTransformer,
+    )
+
+    world, rank = dist.get_world_size(), dist.get_rank()
+    pm = build_mesh(resolve_dims(world, pp=spec["pp"]), _DEVICE)
+    set_parallel_mesh(pm)
+    _load_options(spec, spec["pp"], 1)
+    eng = PipelineEngine(
+        ew._module(), EngineConfig(lr=LR, max_grad_norm=CLIP, device=_DEVICE, optimizer_impl="auto")
+    )
+    eng.initialize()
+    held = tc.token_choice_moes(eng.module)
+    assert bool(held) == (pm.pp_rank != 0)  # stage 0: the dense block only
+    if spec.get("mutant") == "marker_fallback":
+        orig = PrimusNucleusMoEImageTransformer.token_choice_marker
+
+        def layers_only(self):
+            return orig(self) if any(isinstance(m, tc.TokenChoiceMoE) for m in self.modules()) else None
+
+        PrimusNucleusMoEImageTransformer.token_choice_marker = layers_only
+    with torch.no_grad():  # a visible, non-zero bias on every held gate
+        for i, m in enumerate(held):
+            m.gate.e_score_correction_bias.copy_(torch.linspace(-0.01, 0.01, ew.EXPERTS) * (i + 1))
+    path = os.path.join(result_dir, "final")
+    found = _Found()
+    try:
+        eng.save_pretrained(path)
+    except (
+        BaseException
+    ) as exc:  # noqa: BLE001 - the mutant's export fails on rank 0 (strict load of the unswapped model)
+        found.append(("export", repr(exc)[:80], 0.0))
+    dist.barrier()
+    if rank == 0 and not found:
+        marker = os.path.join(path, TC_MARKER)
+        if not os.path.isfile(marker):
+            found.append(("export", "no marker", 0.0))
+        else:
+            data = json.load(open(marker))
+            assert (data["router"], data["top_k"], data["shared_expert"]) == (
+                "token_choice",
+                TOP_K,
+                False,
+            ), data
+            state = load_file(os.path.join(path, "diffusion_pytorch_model.safetensors"))
+            biases = {k: v for k, v in state.items() if k.endswith("e_score_correction_bias")}
+            assert len(biases) == LAYERS - 1 and all(v.dtype == torch.float32 for v in biases.values())
+            assert not any("shared_expert" in k for k in state)
+            assert all(v.dtype == torch.bfloat16 for k, v in state.items() if "gate_up_proj" in k)
+            loaded = PrimusNucleusMoEImageTransformer.load({"load_from_pretrained_path": path})
+            moes = tc.token_choice_moes(loaded)
+            assert len(moes) == LAYERS - 1 and all(
+                m.gate.cfg.top_k == TOP_K and m.shared_expert is None for m in moes
+            )
+            assert float(biases["transformer_blocks.1.img_mlp.gate.e_score_correction_bias"].abs().max()) > 0
+    return found
 
 
 # ------------------------------------------------------------------------------------------------ checkpoint resume

@@ -125,6 +125,16 @@ def _read_marker(directory: str):
         return json.load(f)
 
 
+def _check_marker_settings(model, marker, directory: str) -> None:
+    """The swapped model must have the settings the export was written with (sigmoid / renormalisation / route scale are the preset's)."""
+    have = model.token_choice_marker()
+    for key in ("score_func", "norm_topk_prob", "route_scale"):
+        if marker.get(key) is not None and marker[key] != have[key]:
+            raise ValueError(
+                f"token-choice export {directory!r} was written with {key} {marker[key]!r}, this build swaps with {have[key]!r}"
+            )
+
+
 def _load_bias(model, directory: str, files) -> None:
     """Copy the ``e_score_correction_bias`` buffers of a token-choice export into the swapped ``model`` (``from_pretrained`` dropped them)."""
     from safetensors import safe_open
@@ -345,43 +355,55 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                 swap_layer(layer, top_k, True if shared_expert is None else shared_expert)
             else:
                 retarget_layer(layer, top_k, shared_expert)
+        layers = [m for m in self.modules() if isinstance(m, TokenChoiceMoE)]
+        if layers:
+            # the effective settings live on the root: a pipeline stage that is trimmed to dense blocks later still knows them (the export
+            # is written from rank 0, whose stage may hold no MoE layer)
+            cfg = layers[0].gate.cfg
+            self._token_choice_settings = {
+                "router": "token_choice",
+                "top_k": int(cfg.top_k),
+                "shared_expert": layers[0].shared_expert is not None,
+                "score_func": cfg.score_func,
+                "norm_topk_prob": bool(cfg.norm_topk_prob),
+                "route_scale": float(cfg.route_scale),
+            }
 
     def token_choice_marker(self):
-        """The marker of an export (``None`` for an expert-choice model): router, ``top_k``, shared expert."""
+        """The marker of an export (``None`` for an expert-choice model): the settings ``to_token_choice`` stored on the root. The layers this
+        rank still holds must agree with them (a pipeline stage may hold none); a model with token-choice layers but no stored settings is
+        refused rather than guessed."""
+        stored = self.__dict__.get("_token_choice_settings")
         layers = [m for m in self.modules() if isinstance(m, TokenChoiceMoE)]
-        if not layers:
-            # a pipeline stage without a MoE layer (the export is written from rank 0, which may hold only dense blocks): the YAML decides
-            from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
-            from primus.backends.diffusion.diffusers.models.nucleus_image.token_choice import (
-                PRESET,
-            )
-
-            cfg = EpConfig.from_options()
-            if cfg.router != "token_choice":
-                return None
-            return {
+        if stored is None:
+            if layers:
+                raise RuntimeError(
+                    "a token-choice Nucleus-Image model without the settings to_token_choice stores: build it with to_token_choice"
+                )
+            return None
+        for layer in layers:
+            cfg = layer.gate.cfg
+            seen = {
                 "router": "token_choice",
-                "top_k": int(cfg.top_k or PRESET["top_k"]),
-                "shared_expert": bool(cfg.shared_expert),
-                "score_func": PRESET["score_func"],
-                "norm_topk_prob": PRESET["norm_topk_prob"],
-                "route_scale": None,
+                "top_k": int(cfg.top_k),
+                "shared_expert": layer.shared_expert is not None,
+                "score_func": cfg.score_func,
+                "norm_topk_prob": bool(cfg.norm_topk_prob),
+                "route_scale": float(cfg.route_scale),
             }
-        gate = layers[0].gate.cfg
-        return {
-            "router": "token_choice",
-            "top_k": int(gate.top_k),
-            "shared_expert": layers[0].shared_expert is not None,
-            "score_func": gate.score_func,
-            "norm_topk_prob": bool(gate.norm_topk_prob),
-            "route_scale": float(gate.route_scale),
-        }
+            if seen != stored:
+                raise ValueError(
+                    f"the token-choice layers disagree on their settings: {seen} vs {stored} (one top_k for every layer)"
+                )
+        return dict(stored)
 
     def write_token_choice_marker(self, directory: str) -> None:
         marker = self.token_choice_marker()
         if marker is not None:
-            with open(os.path.join(directory, TC_MARKER), "w") as f:
+            path = os.path.join(directory, TC_MARKER)
+            with open(path + ".tmp", "w") as f:
                 json.dump(marker, f)
+            os.replace(path + ".tmp", path)
 
     def save_pretrained(self, save_directory, *args, **kwargs):
         """Stock ``save_pretrained`` plus, for a token-choice model, the ``primus_nucleus_token_choice.json`` marker. Stock diffusers
@@ -458,12 +480,14 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
                     model = cls.from_config(model_config)
                 if marker is not None:
                     model.to_token_choice(top_k=marker["top_k"], shared_expert=marker["shared_expert"])
+                    _check_marker_settings(model, marker, directory)
                 load_local_checkpoint(model, directory, ep_slice, files)
                 return model.to(torch_dtype) if torch_dtype is not None else model
             # a hub id or a .bin checkpoint (or no EP slice): the full build; apply_ep slices it
             model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
             if marker is not None:
                 model.to_token_choice(top_k=marker["top_k"], shared_expert=marker["shared_expert"])
+                _check_marker_settings(model, marker, directory)
                 _load_bias(model, directory, files)
             return model
         seed = config.get("seed")

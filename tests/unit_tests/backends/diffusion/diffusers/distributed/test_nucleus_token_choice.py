@@ -410,3 +410,117 @@ def test_a_no_grad_forward_counts_nothing_and_a_grad_forward_counts_once():
     assert gate._cumulative_load is None and gate.last_aux_loss is None
     gate(x)
     assert int(gate._cumulative_load.sum()) == 12 and gate.last_aux_loss is not None
+
+
+def test_the_marker_comes_from_the_stored_settings_not_from_the_layers_a_stage_holds(fresh_options):
+    """A pipeline stage trimmed to dense blocks still writes the marker of the whole model; layers that disagree are refused."""
+    model = _model()
+    model.to_token_choice(top_k=3, shared_expert=False)
+    want = model.token_choice_marker()
+    assert (want["top_k"], want["shared_expert"], want["score_func"], want["norm_topk_prob"]) == (
+        3,
+        False,
+        "sigmoid",
+        True,
+    )
+    assert want["route_scale"] == model.transformer_blocks[1].img_mlp.route_scale
+    for i in range(1, ep_worker.LAYERS):  # trim: no MoE layer left on this rank
+        model.transformer_blocks[i] = torch.nn.Identity()
+    assert not tc.token_choice_moes(model) and model.token_choice_marker() == want
+    other = _model()
+    other.to_token_choice(top_k=3)
+    other.transformer_blocks[2].img_mlp.gate.cfg = other.transformer_blocks[2].img_mlp.cfg = __import__(
+        "dataclasses"
+    ).replace(other.transformer_blocks[2].img_mlp.gate.cfg, top_k=4)
+    with pytest.raises(ValueError, match="layers disagree on their settings"):
+        other.token_choice_marker()
+    assert _model().token_choice_marker() is None  # expert choice
+    unstored = _model()
+    unstored.to_token_choice()
+    del unstored._token_choice_settings
+    with pytest.raises(RuntimeError, match="without the settings"):
+        unstored.token_choice_marker()
+
+
+def test_load_refuses_a_marker_whose_router_settings_differ_from_the_swap(fresh_options, tmp_path):
+    import json
+
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER
+
+    _load(primus_diffusion_moe=TC)
+    _tc_model().save_pretrained(tmp_path)
+    _loaded(tmp_path)  # accepted as written
+    data = json.load(open(tmp_path / TC_MARKER))
+    for key, value in (("score_func", "softmax"), ("norm_topk_prob", False), ("route_scale", 1.0)):
+        json.dump({**data, key: value}, open(tmp_path / TC_MARKER, "w"))
+        with pytest.raises(ValueError, match=f"written with {key}"):
+            _loaded(tmp_path)
+
+
+def test_the_export_writes_the_marker_before_the_weights(fresh_options, tmp_path, monkeypatch):
+    """Weights that landed always have their marker: a failing weight write leaves a marker only, a failing marker write leaves nothing."""
+    import safetensors.torch as st
+
+    from primus.backends.diffusion.diffusers.export import writer
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        TC_MARKER,
+        PrimusNucleusMoEImageTransformer,
+    )
+
+    _load(primus_diffusion_moe=TC)
+    model = _tc_model()
+    engine = SimpleNamespace(
+        get_per_tensor_param=lambda **kw: (iter(model.state_dict().items()), None), _base_model=lambda: model
+    )
+    order = []
+    real_save, real_marker = st.save_file, PrimusNucleusMoEImageTransformer.write_token_choice_marker
+    monkeypatch.setattr(st, "save_file", lambda *a, **k: (order.append("weights"), real_save(*a, **k))[1])
+    monkeypatch.setattr(
+        PrimusNucleusMoEImageTransformer,
+        "write_token_choice_marker",
+        lambda self, d: (order.append("marker"), real_marker(self, d))[1],
+    )
+    writer.write_export(engine, str(tmp_path / "ok"))
+    assert order == ["marker", "weights"] and (tmp_path / "ok" / TC_MARKER).is_file()
+
+    def broken(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(st, "save_file", broken)
+    with pytest.raises(OSError, match="disk full"):
+        writer.write_export(engine, str(tmp_path / "weights_fail"))
+    assert sorted(p.name for p in (tmp_path / "weights_fail").iterdir()) == [TC_MARKER]  # no weights, no .tmp
+    monkeypatch.setattr(st, "save_file", real_save)
+    monkeypatch.setattr(
+        PrimusNucleusMoEImageTransformer, "write_token_choice_marker", lambda self, d: broken()
+    )
+    with pytest.raises(OSError, match="disk full"):
+        writer.write_export(engine, str(tmp_path / "marker_fail"))
+    assert not list((tmp_path / "marker_fail").glob("*.safetensors"))
+
+
+def test_the_router_bias_stays_fp32_in_a_bf16_export(fresh_options):
+    from primus.backends.diffusion.diffusers.export import exporter
+
+    _load(primus_diffusion_moe=TC)
+    model = _tc_model()
+    got = dict(exporter.export_tensors(model, dtype=torch.bfloat16))
+    bias = [k for k in got if k.endswith("e_score_correction_bias")]
+    assert len(bias) == ep_worker.LAYERS - 1 and all(got[k].dtype == torch.float32 for k in bias)
+    assert got["transformer_blocks.1.img_mlp.experts.gate_up_proj"].dtype == torch.bfloat16
+    assert exporter.keeps_fp32("a.gate.e_score_correction_bias") and not exporter.keeps_fp32("a.gate.weight")
+
+
+def test_the_sync_free_refusal_follows_the_router_option_not_the_gates_a_stage_holds(fresh_options):
+    """A pipeline stage with no MoE layer must refuse sync-free token choice like the others."""
+    _load(primus_diffusion_moe=TC)
+    dense = SimpleNamespace(
+        engine=SimpleNamespace(module=torch.nn.Linear(2, 2)), grad_accum=1, sync_free=True
+    )
+    with pytest.raises(ValueError, match="refused with the sync-free loop"):
+        tc.TokenChoiceCallback().on_train_begin(dense)
+    dense.sync_free = False
+    tc.TokenChoiceCallback().on_train_begin(dense)  # accepted
+    _load()
+    dense.sync_free = True
+    tc.TokenChoiceCallback().on_train_begin(dense)  # expert choice: nothing to refuse
