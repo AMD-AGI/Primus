@@ -36,6 +36,13 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     ~252 -> 247 ms. gradient_accumulation_fusion stays false, so the dense / head wgrads
 #     keep the separate add: hipBLASLt's bf16 -> fp32 wgrad on gfx1250 is ~3.5x slower than
 #     its bf16 -> bf16 one (+45 ms per step with it on).
+#   - moe_skip_idle_dtoh_sync, light_log_sync, light_log_sync_events: no host wait at the layer
+#     and step boundaries. At EP 1 the all-to-all dispatcher copies nothing to the host, yet
+#     waits for its D2H event once per MoE layer; training_log stops the host every step (a
+#     blocking copy for its zero accumulators, then the loss read). After each wait the host
+#     launches the following kernels onto an idle GPU. With the three settings the dispatcher
+#     skips that wait and training_log runs one step late from asynchronous copies: the same
+#     loss values, each step's log line one step later. MXFP8 sibling: 151.7 -> 143.8 ms.
 #
 # Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
@@ -106,6 +113,12 @@ modules:
       # and with the fused-clip Adam the grad norm is not read on the host, so a NaN / Inf
       # grad is not caught; keep the check (or a deferred one) for real training runs.
       check_for_nan_in_loss_and_grad: false
+      # No host wait per MoE layer or per step (see the header): the all-to-all dispatcher skips
+      # the D2H event wait of a dispatch that copied nothing to the host (EP 1), and training_log
+      # runs one step late from asynchronous device-to-host copies.
+      moe_skip_idle_dtoh_sync: true
+      light_log_sync: true
+      light_log_sync_events: true
 
       # optimizer: FP32 master weights and moments (see the header for the fused Adam env)
       use_distributed_optimizer: true
