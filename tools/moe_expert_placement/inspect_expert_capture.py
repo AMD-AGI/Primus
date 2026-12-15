@@ -85,8 +85,10 @@ def describe(path):
     dupes = int((ep.sort(dim=-1).values.diff(dim=-1) == 0).sum())
     print(f"  duplicate experts within a token's top-k: {dupes} {'(OK)' if dupes == 0 else '(BAD)'}")
 
-    print(f"  layer {layers[-1] if layers else n_moe - 1}, token (b=0, s=0) -> "
-          f"experts {ep[0, 0, -1].tolist()}")
+    print(
+        f"  layer {layers[-1] if layers else n_moe - 1}, token (b=0, s=0) -> "
+        f"experts {ep[0, 0, -1].tolist()}"
+    )
     return d
 
 
@@ -106,7 +108,7 @@ def coactivation(payloads):
             sel = ep[:, :, li, :].reshape(-1, ep.shape[3]).long()  # [tokens, topk]
             onehot = torch.zeros(sel.shape[0], n_exp)
             onehot.scatter_(1, sel, 1.0)
-            mat = onehot.T @ onehot                                # [n_exp, n_exp]
+            mat = onehot.T @ onehot  # [n_exp, n_exp]
             prev = counts[layer]
             if prev is None or prev.shape[0] < n_exp:
                 grown = torch.zeros(n_exp, n_exp)
@@ -139,9 +141,7 @@ def coactivation(payloads):
 
 
 def main():
-    ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="+", help="Capture directory, shard file(s), or glob(s).")
     ap.add_argument(
         "--max-files", type=int, default=4, help="How many shards to describe in full (default 4)."
@@ -166,21 +166,21 @@ def main():
             mbs.add(int(m.group(2)))
             ranks.add(int(m.group(3)))
     print(
-        f"{len(files)} shard(s): iters={sorted(iters)} "
-        f"micro_batches={sorted(mbs)} ranks={sorted(ranks)}"
+        f"{len(files)} shard(s): iters={sorted(iters)} " f"micro_batches={sorted(mbs)} ranks={sorted(ranks)}"
     )
     if iters and len(files) != len(iters) * len(mbs) * len(ranks):
         print("[warn] shard set is ragged - some (iter, mb, rank) combinations are missing")
 
     described = [describe(f) for f in files[: args.max_files]]
     if len(files) > args.max_files:
-        print(f"\n... {len(files) - args.max_files} more shard(s) not described "
-              f"(raise --max-files to see them)")
+        print(
+            f"\n... {len(files) - args.max_files} more shard(s) not described "
+            f"(raise --max-files to see them)"
+        )
 
     if args.coactivation:
         payloads = described + [
-            torch.load(f, weights_only=False, map_location="cpu")
-            for f in files[args.max_files :]
+            torch.load(f, weights_only=False, map_location="cpu") for f in files[args.max_files :]
         ]
         coactivation(payloads)
 

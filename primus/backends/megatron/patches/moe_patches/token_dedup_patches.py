@@ -120,7 +120,9 @@ def _validate_common(args: _ArgsView, feature: str) -> None:
     condition=_feature_enabled,
 )
 def patch_token_dedup_args(ctx: PatchContext):
-    from primus.backends.megatron.core.transformer.moe.expert_placement import load_moe_expert_placement
+    from primus.backends.megatron.core.transformer.moe.expert_placement import (
+        load_moe_expert_placement,
+    )
 
     args = _ArgsView(ctx)
 
@@ -180,7 +182,9 @@ def _set_experts_placement(experts, local_expert_indices) -> None:
 
 
 def _resolve_layer_placement(layer) -> None:
-    from primus.backends.megatron.core.transformer.moe.expert_placement import compute_layer_expert_placement
+    from primus.backends.megatron.core.transformer.moe.expert_placement import (
+        compute_layer_expert_placement,
+    )
 
     layer.expert_order, layer.local_expert_indices = compute_layer_expert_placement(
         layer.config, layer.layer_number, layer.ep_size, layer.ep_rank
@@ -210,7 +214,9 @@ def patch_token_dedup(ctx: PatchContext):
     from megatron.core import utils
     from megatron.core.transformer.moe import moe_layer as moe_layer_mod
 
-    from primus.backends.megatron.core.transformer.moe.expert_placement import load_moe_expert_placement
+    from primus.backends.megatron.core.transformer.moe.expert_placement import (
+        load_moe_expert_placement,
+    )
     from primus.backends.megatron.core.transformer.moe.token_dedup_dispatcher import (
         PrimusAlltoAllTokenDispatcher,
         PrimusDedupAlltoAllTokenDispatcher,

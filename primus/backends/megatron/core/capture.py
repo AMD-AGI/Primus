@@ -134,11 +134,11 @@ class CaptureManager:
 
         # Runtime state.
         self._captured_iters = set()
-        self._active = False          # is the current forward being captured?
+        self._active = False  # is the current forward being captured?
         self._cur_iter = -1
-        self._mb_index = 0            # micro-batch counter within an iteration
+        self._mb_index = 0  # micro-batch counter within an iteration
         self._last_seen_iter = -1
-        self._router = {}             # layer_number -> (indices, probs)
+        self._router = {}  # layer_number -> (indices, probs)
         self._tokens = None
         self._embeddings = None
 
@@ -211,9 +211,7 @@ class CaptureManager:
             self._tokens = token_ids.detach().to("cpu", torch.int32, copy=True)
         if self.capture_embeddings and input_embeddings is not None:
             # Megatron embeddings are [s, b, h]; inspect_routing wants [b, s, h].
-            self._embeddings = (
-                input_embeddings.detach().transpose(0, 1).to("cpu", torch.bfloat16, copy=True)
-            )
+            self._embeddings = input_embeddings.detach().transpose(0, 1).to("cpu", torch.bfloat16, copy=True)
 
     def _resolve_window(self):
         """Resolve the consecutive-iter capture window.

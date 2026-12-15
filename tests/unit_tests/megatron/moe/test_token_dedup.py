@@ -17,7 +17,6 @@ fallback) and the placement resolution / parsing. The EP8 GPU tests check that
 * the distributed-checkpoint expert axis follows the placed global expert id.
 """
 
-import dataclasses
 import functools
 import json
 from types import SimpleNamespace
@@ -252,7 +251,9 @@ class TestBuildArgsPatch:
     def test_validates_placement_without_storing_table(self, tmp_path):
         """The parsed table (int layer keys) must never land on the params namespace:
         Primus's post-build_args merge turns dicts into SimpleNamespace kwargs."""
-        from primus.backends.megatron.patches.moe_patches.token_dedup_patches import patch_token_dedup_args
+        from primus.backends.megatron.patches.moe_patches.token_dedup_patches import (
+            patch_token_dedup_args,
+        )
         from primus.core.utils.yaml_utils import dict_to_nested_namespace
 
         perm = [3, 1, 0, 2, 7, 5, 4, 6]
@@ -270,7 +271,9 @@ class TestBuildArgsPatch:
             patch_token_dedup_args(_fake_ctx(dict(moe_expert_placement=str(bad)), _MEGATRON_DEFAULTS))
 
     def test_before_train_loads_table_from_path(self, tmp_path):
-        from primus.backends.megatron.core.transformer.moe.expert_placement import load_moe_expert_placement
+        from primus.backends.megatron.core.transformer.moe.expert_placement import (
+            load_moe_expert_placement,
+        )
 
         perm = [3, 1, 0, 2, 7, 5, 4, 6]
         path = tmp_path / "p.json"
