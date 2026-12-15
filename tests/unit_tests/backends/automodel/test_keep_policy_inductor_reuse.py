@@ -192,7 +192,7 @@ def test_keep_safe_compile_survives_a_deep_copy(monkeypatch):
     compiled = []
     monkeypatch.setattr(torch, "compile", lambda fn, **kw: compiled.append((fn, kw)) or fn)
     clone.compile()
-    (fn, kwargs), = compiled
+    ((fn, kwargs),) = compiled
     assert fn.__self__ is clone
     assert kwargs["options"] == ac.KEEP_SAFE_INDUCTOR_OPTIONS
 
@@ -313,7 +313,8 @@ def _exported_keep_lists():
     lists["ffn_down_fused.KEPT_OPS"] = ffn_down_fused.KEPT_OPS
     try:
         import primus_turbo.pytorch.ops as turbo_ops
-    except Exception:  # noqa: BLE001 - at collection time: a Turbo that fails to import (no GPU) must not fail the module
+    except Exception:  # noqa: BLE001
+        # at collection time: a Turbo that fails to import (no GPU) must not fail the module
         return lists
     for attr in dir(turbo_ops):
         if attr.endswith("_KEPT_OPS"):
