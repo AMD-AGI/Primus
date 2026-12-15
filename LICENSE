@@ -55,7 +55,8 @@ Primus uses or references the following third-party projects:
    - License: MIT License (Moonshot AI)
    - Repository: https://github.com/MoonshotAI/MoonEP
    - Note: plan_moonep and _moonep_alloc in primus/backends/megatron/core/transformer/moe/replica/planner.py
-     follow MoonEP's planning allocation (tests/planning_reference.py at d86fda40).
+     follow MoonEP's planning allocation (tests/planning_reference.py at d86fda40); the test fixture
+     tests/unit_tests/backends/megatron/fixtures/moonep_planning_reference.json holds that reference's outputs.
 
 User must comply with the respective licenses of these third-party projects when using or distributing Primus.
 
