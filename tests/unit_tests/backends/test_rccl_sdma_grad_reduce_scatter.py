@@ -686,3 +686,32 @@ def test_patch_registration_orders_after_param_gather_patch():
     assert param_patch is not None
     assert grad_patch.priority > param_patch.priority
     assert grad_patch.condition is grad_patches.rccl_sdma_grad_reduce_enabled
+
+
+def test_start_grad_sync_passes_expert_groups_to_expert_grad_reduce_fp8(monkeypatch):
+    """With expert_grad_reduce_fp8 on, the copy-engine wrapper (outside it) hands the expert bucket
+    groups it takes to the inner start_grad_sync instead of reducing them on the copy engine."""
+    from primus.backends.megatron.core.distributed import (
+        expert_grad_reduce_fp8 as fp8_impl,
+    )
+
+    monkeypatch.setattr(fp8_impl, "STATE", fp8_impl._State())
+    grad_data = torch.zeros(8)
+    rccl_sdma_param_gather.mark_direct_param_buffer(grad_data)
+    bucket = SimpleNamespace(grad_data=grad_data, gradient_scaling_factor=1.0)
+    expert = _bucket_group(buckets=[bucket], params=[SimpleNamespace(allreduce=False)])
+
+    fallback_calls = []
+    wrapped = grad_patches.make_start_grad_sync(
+        lambda self, force_all_reduce=False: fallback_calls.append(self)
+    )
+    fp8_impl.STATE.enabled = True
+    wrapped(expert)
+    assert fallback_calls == [expert]
+
+    # A dense group, or the option off: the copy engine takes it (no fallback).
+    assert not grad_patches._expert_grad_reduce_fp8_takes(
+        _bucket_group(buckets=[bucket], params=[SimpleNamespace(allreduce=True)])
+    )
+    fp8_impl.STATE.enabled = False
+    assert not grad_patches._expert_grad_reduce_fp8_takes(expert)

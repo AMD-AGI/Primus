@@ -86,7 +86,8 @@ def _run(world, numel, fmt, block, average):
     ]
     for p in procs:
         p.start()
-    shards = dict(queue.get(timeout=120) for _ in procs)
+    # Eight cold spawned interpreters can take a while to import torch on a loaded CI host.
+    shards = dict(queue.get(timeout=300) for _ in procs)
     for p in procs:
         p.join(timeout=60)
         assert p.exitcode == 0
@@ -135,9 +136,22 @@ def test_quantize_roundtrip_and_nonfinite():
     assert q.float()[1:4].abs().max() == 448  # the block's amax maps to the format's maximum
 
 
+def test_tiny_block_maximum_keeps_zeros_finite():
+    """A block whose maximum is tiny but not zero would get an infinite scale (fmax / amax), and
+    its zeros would turn NaN (0 * inf): the scale is capped at the largest finite FP32."""
+    x = torch.tensor([0.0, 1e-38, 0.0, -5e-39])
+    q = torch.empty(4, dtype=torch.float8_e4m3fn)
+    inv = torch.empty(1)
+    impl.quantize_into(x, q, inv, torch.float8_e4m3fn, 4)
+    assert torch.isfinite(inv).all() and torch.isfinite(q.float()).all()
+    out = torch.empty(4)
+    impl.dequantize_sum_into(out, q.view(1, -1), inv.view(1, -1), 4, 1)
+    assert torch.isfinite(out).all() and out[0] == 0 and out[2] == 0
+
+
 class _Group:
     def size(self):
-        return 1
+        return 2
 
 
 class _Param:
@@ -145,7 +159,7 @@ class _Param:
         self.allreduce = allreduce
 
 
-def _bucket_group(expert, **cfg):
+def _bucket_group(expert, ranks=2, **cfg):
     params = [_Param(allreduce=not expert)]
     grad = torch.arange(8, dtype=torch.bfloat16)
     bucket = SimpleNamespace(
@@ -156,6 +170,8 @@ def _bucket_group(expert, **cfg):
         check_for_large_grads=False,
         average_in_collective=False,
         overlap_grad_reduce=True,
+        use_distributed_optimizer=True,
+        num_distributed_optimizer_instances=1,
     )
     config.update(cfg)
     return SimpleNamespace(
@@ -165,7 +181,7 @@ def _bucket_group(expert, **cfg):
         is_first_batch=False,
         grad_reduce_handle=None,
         cached_grad_buffer_shard_list=[None],
-        intra_distributed_optimizer_instance_size=1,
+        intra_distributed_optimizer_instance_size=ranks,
         intra_distributed_optimizer_instance_rank=0,
         intra_distributed_optimizer_instance_group=_Group(),
     )
@@ -221,6 +237,35 @@ def test_start_grad_sync_routes_only_expert_groups(monkeypatch, megatron_shard_b
     assert calls[-1] == ("native", False)
 
 
+@pytest.mark.parametrize(
+    "ranks,cfg",
+    [
+        (1, {}),  # one rank: Megatron's reduce-scatter moves nothing, FP8 would only round
+        (2, dict(use_distributed_optimizer=False)),
+        (2, dict(num_distributed_optimizer_instances=2)),
+    ],
+)
+def test_start_grad_sync_keeps_megatron_path(monkeypatch, megatron_shard_buffer, ranks, cfg):
+    calls = []
+    monkeypatch.setattr(impl.STATE, "enabled", True)
+    monkeypatch.setattr(impl, "reduce_scatter_fp8", lambda *a, **k: pytest.fail("8-bit path taken"))
+    wrapped = impl.make_start_grad_sync(lambda self, force_all_reduce=False: calls.append("native"))
+    wrapped(_bucket_group(expert=True, ranks=ranks, **cfg))
+    assert calls == ["native"]
+
+
+def test_start_grad_sync_without_extra_main_grads_attribute(monkeypatch, megatron_shard_buffer):
+    """Megatron-LM pins without ``params_with_extra_main_grads`` / ``params_list`` on the bucket."""
+    monkeypatch.setattr(impl.STATE, "enabled", True)
+    calls = []
+    monkeypatch.setattr(impl, "reduce_scatter_fp8", lambda *a, **k: calls.append("fp8") or impl._Handle(None))
+    bg = _bucket_group(expert=True)
+    for bucket in bg.buckets:
+        del bucket.params_with_extra_main_grads, bucket.params_list
+    impl.make_start_grad_sync(lambda *a, **k: pytest.fail("native path taken"))(bg)
+    assert calls == ["fp8"]
+
+
 def test_overlap_off_waits_and_clears_handle(monkeypatch, megatron_shard_buffer):
     monkeypatch.setattr(impl.STATE, "enabled", True)
     waited = []
@@ -273,6 +318,9 @@ def test_accepts_good_and_off(patches):
         (dict(use_torch_fsdp2=True), "no FSDP"),
         (dict(expert_grad_reduce_fp8_format="e3m4"), "expert_grad_reduce_fp8_format must be"),
         (dict(expert_grad_reduce_fp8_block=6), "expert_grad_reduce_fp8_block must be"),
+        (dict(expert_grad_reduce_fp8_block=0), "expert_grad_reduce_fp8_block must be"),
+        (dict(expert_grad_reduce_fp8_block=8), "expert_grad_reduce_fp8_block must be"),
+        (dict(expert_grad_reduce_fp8_block=1000), "expert_grad_reduce_fp8_block must be"),
     ],
 )
 def test_refusals(patches, change, message):
@@ -293,3 +341,45 @@ def test_copy_engine_patch_passes_expert_groups_through(monkeypatch):
     assert not grad_patches._expert_grad_reduce_fp8_takes(_bucket_group(expert=False))
     monkeypatch.setattr(impl.STATE, "enabled", False)
     assert not grad_patches._expert_grad_reduce_fp8_takes(bg)
+
+
+def test_patch_installs_wrapper_once_and_turns_off(patches, monkeypatch):
+    """The registered patch: wraps _ParamAndGradBucketGroup.start_grad_sync once, sets the state
+    from the arguments, switches it off in a later training of the same process, and stops the run
+    on a refused configuration."""
+    pytest.importorskip("primus.backends.megatron.core.distributed")
+    from primus.backends.megatron.core.distributed import (
+        expert_grad_reduce_fp8 as real_impl,
+    )
+
+    def native(self, force_all_reduce=False):
+        return "native"
+
+    group_cls = type("_ParamAndGradBucketGroup", (), {"start_grad_sync": native})
+    pgb = SimpleNamespace(_ParamAndGradBucketGroup=group_cls, shard_buffer=lambda buf, n: None)
+    megatron = SimpleNamespace()
+    for name, module in (
+        ("megatron", megatron),
+        ("megatron.core", SimpleNamespace(distributed=None)),
+        ("megatron.core.distributed", SimpleNamespace(param_and_grad_buffer=pgb)),
+        ("megatron.core.distributed.param_and_grad_buffer", pgb),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(real_impl, "STATE", real_impl._State())
+    monkeypatch.setattr(patches, "get_args", lambda ctx: ctx)
+
+    args = SimpleNamespace(**GOOD, expert_grad_reduce_fp8_format="e5m2", expert_grad_reduce_fp8_block=128)
+    patches._install(args)
+    wrapped = group_cls.start_grad_sync
+    assert wrapped._primus_expert_grad_reduce_fp8 and wrapped.__wrapped__ is native
+    assert real_impl.STATE.enabled and real_impl.STATE.block == 128
+    assert real_impl.STATE.dtype == torch.float8_e5m2 and not real_impl.STATE.all_buckets
+    patches._install(args)  # a second training: not wrapped twice
+    assert group_cls.start_grad_sync is wrapped
+
+    patches._install(SimpleNamespace(expert_grad_reduce_fp8=False))  # a later training, option off
+    assert not real_impl.STATE.enabled
+
+    with pytest.raises(SystemExit, match="expert_grad_reduce_fp8 requires"):
+        patches.patch_expert_grad_reduce_fp8(SimpleNamespace(**{**GOOD, "use_distributed_optimizer": False}))
+    assert not real_impl.STATE.enabled
