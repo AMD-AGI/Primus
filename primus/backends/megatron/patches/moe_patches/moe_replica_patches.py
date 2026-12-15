@@ -7,7 +7,7 @@
 """Wire dynamic expert replication (``moe_replica_planner``) into Megatron's MoE layer and DDP.
 
 With replication on, replicas of hot experts compute some of their rows on other EP ranks
-(``primus.backends.megatron.core.transformer.moe.replica``). Three hooks, off without ``moe_replica_planner``:
+(``primus.backends.megatron.core.transformer.moe.replica``). Four hooks, off without ``moe_replica_planner``:
 
 - ``megatron.moe.replica_attach``: once a ``MoELayer`` is built, its token dispatcher's scheduler is handed to the
   layer's two expert linears, which allocate their replica slots (``replica.scheduler.attach``). Subclasses of
@@ -17,6 +17,10 @@ With replication on, replicas of hot experts compute some of their rows on other
 - ``megatron.moe.replica_alltoall``: with ``moe_token_dispatcher_type: alltoall``, MoE layers are built with
   ``PrimusReplicaAlltoAllTokenDispatcher`` (``replica/alltoall.py``); the Turbo DeepEP dispatcher replicates on its
   own.
+- ``megatron.moe.replica_check``: once ``setup_model_and_optimizer`` has built the model, every module with a token
+  dispatcher must have its replica scheduler attached, and the model at least one
+  (``replica.scheduler.check_attached``): a MoE module that is not a ``MoELayer`` (DeepSeek-V4's) gets no ``attach``
+  and would run without replicas.
 - ``megatron.moe.replica_ddp``: DDP's backward hook of a replica owner's weights (``moe_replica_owner``) does not
   mark them ready for the gradient reduction on the last micro-batch: with ``overlap_grad_reduce`` their bucket
   would be scaled and reduced before the replica gradients reach ``main_grad``. ``end_step`` marks them ready
@@ -37,6 +41,7 @@ from primus.core.utils.module_utils import log_rank_0
 _ATTACH_KEY = "megatron.moe.replica_attach"
 _DDP_KEY = "megatron.moe.replica_ddp"
 _ALLTOALL_KEY = "megatron.moe.replica_alltoall"
+_CHECK_KEY = "megatron.moe.replica_check"
 
 
 def _enabled(ctx: PatchContext) -> bool:
@@ -116,6 +121,37 @@ def patch_moe_replica_alltoall(ctx: PatchContext):
     moe_layer.MoEAlltoAllTokenDispatcher = PrimusReplicaAlltoAllTokenDispatcher
     log_rank_0(
         f"[Patch:{_ALLTOALL_KEY}] MoEAlltoAllTokenDispatcher -> {PrimusReplicaAlltoAllTokenDispatcher.__name__}"
+    )
+
+
+@register_patch(
+    _CHECK_KEY,
+    backend="megatron",
+    phase="before_train",
+    description="Check that the built model's MoE modules all have their replica scheduler attached",
+    condition=_enabled,
+)
+def patch_moe_replica_check(ctx: PatchContext):
+    from megatron.training import training
+
+    from primus.backends.megatron.core.transformer.moe.replica.scheduler import (
+        check_attached,
+    )
+
+    if is_patched(training, _CHECK_KEY):
+        return
+    original = training.setup_model_and_optimizer
+
+    @functools.wraps(original)
+    def setup_model_and_optimizer(*args, **kwargs):
+        result = original(*args, **kwargs)
+        check_attached(result[0])
+        return result
+
+    training.setup_model_and_optimizer = setup_model_and_optimizer
+    mark_patched(training, _CHECK_KEY)
+    log_rank_0(
+        f"[Patch:{_CHECK_KEY}] setup_model_and_optimizer checks that the replica schedulers are attached"
     )
 
 

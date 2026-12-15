@@ -171,6 +171,70 @@ def attach(moe_layer: torch.nn.Module) -> None:
         linear.attach_replica(sched)
 
 
+def _unwrap(module: torch.nn.Module) -> torch.nn.Module:
+    # DDP, Float16Module and the like keep the model as .module
+    while isinstance(getattr(module, "module", None), torch.nn.Module):
+        module = module.module
+    return module
+
+
+def _sum_over_ranks(counts: List[int]) -> List[int]:
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return counts
+    device = torch.device("cuda", torch.cuda.current_device()) if dist.get_backend() == "nccl" else "cpu"
+    total = torch.tensor(counts, dtype=torch.int64, device=device)
+    dist.all_reduce(total)
+    return total.tolist()
+
+
+def check_attached(model) -> None:
+    """Once the model is built with replication on: raise ValueError unless every module with a token dispatcher
+    has its replica scheduler attached and the model has at least one. ``attach`` only runs for Megatron's
+    ``MoELayer``; a MoE module that is not one (DeepSeek-V4's ``DeepseekV4MoE``) would otherwise run without
+    replicas (its dispatcher has no scheduler) or fail at its first remap (it has one, never attached).
+
+    ``model`` is this rank's model chunks. A pipeline stage may have no MoE layer, so "no scheduler" is decided over
+    all ranks: every copy of a stage has the same layers, so the sum is 0 exactly when no stage of the model has an
+    attached scheduler. Collective over all ranks (one all-reduce), which then all raise together."""
+    chunks = model if isinstance(model, (list, tuple)) else [model]
+    attached, problems = 0, []
+    for chunk in chunks:
+        for name, module in chunk.named_modules():
+            dispatcher = getattr(module, "token_dispatcher", None)
+            if dispatcher is None:
+                continue
+            sched = getattr(dispatcher, "replica", None)
+            if sched is not None and sched.experts is not None:
+                attached += 1
+                continue
+            why = (
+                "no replica scheduler"
+                if sched is None
+                else "a replica scheduler its experts were not attached to"
+            )
+            problems.append(
+                f"{type(module).__name__} ({name}): token dispatcher {type(dispatcher).__name__} has {why}"
+            )
+    total_attached, total_problems = _sum_over_ranks([attached, len(problems)])
+    supported = (
+        "replication supports Megatron's MoELayer and its subclasses that set supports_moe_replica, with the "
+        "Primus-Turbo DeepEP or the alltoall token dispatcher"
+    )
+    if total_problems:
+        # every MoE layer of a model like DeepSeek-V4 fails the same way: name a few
+        here = "; ".join(problems[:3]) + ("; ..." if len(problems) > 3 else "") if problems else "none"
+        raise ValueError(
+            f"moe_replica_planner is unsupported for {total_problems} MoE modules over all ranks ({supported}); "
+            f"on this rank: {here}"
+        )
+    if total_attached == 0:
+        names = sorted({type(_unwrap(chunk)).__name__ for chunk in chunks})
+        raise ValueError(
+            f"moe_replica_planner is set but no MoE layer of the model ({', '.join(names)}) has a replica "
+            f"scheduler: it is unsupported for this model's MoE modules ({supported})"
+        )
+
+
 class _TransferTimes:
     """CUDA events around the slot transfers of one MoE layer since its last plan: each transfer from its posting to
     its completion on the current stream, so with ``async_comm`` the span also covers the work it overlaps (with
