@@ -262,6 +262,16 @@ def split_blocks(n_blocks: int, pp: int, split: Optional[Sequence[int]] = None) 
     return out
 
 
+def _block_lists(plan: Any) -> Tuple[str, ...]:
+    """The names of the block lists of a plan: ``PpPlan.blocks`` is one name, or a tuple of names for a model with
+    several repeated-block lists that run one after the other (Flux: ``transformer_blocks``, then
+    ``single_transformer_blocks``). The stage's blocks reach ``forward`` as one flat list in that order."""
+    names = (plan.blocks,) if isinstance(plan.blocks, str) else tuple(plan.blocks)
+    if not names or len(set(names)) != len(names):
+        raise ValueError(f"pp_plan().blocks must name one or more distinct block lists, got {plan.blocks!r}")
+    return names
+
+
 def trim_to_stage(model: Any, pp_rank: int, pp: int, split: Optional[Sequence[int]] = None) -> Any:
     """Drop what stage ``pp_rank`` does not own and install the stage forward. Same module object, same names."""
     plan = model.pp_plan() if hasattr(model, "pp_plan") else None
@@ -271,29 +281,38 @@ def trim_to_stage(model: Any, pp_rank: int, pp: int, split: Optional[Sequence[in
         )
     if getattr(model, "pp_stage", None) is not None:
         raise ValueError("the model is already a pipeline stage")
-    blocks = getattr(model, plan.blocks, None)
-    if not isinstance(blocks, torch.nn.ModuleList):
-        raise ValueError(f"pp_plan().blocks {plan.blocks!r} must name an nn.ModuleList of the model")
+    names = _block_lists(plan)
+    lists = [getattr(model, n, None) for n in names]
+    for name, blocks in zip(names, lists):
+        if not isinstance(blocks, torch.nn.ModuleList):
+            raise ValueError(f"pp_plan().blocks {name!r} must name an nn.ModuleList of the model")
     missing = [n for n in list(plan.prologue) + list(plan.epilogue) if not hasattr(model, n)]
     if missing:
         raise ValueError(f"pp_plan() names {missing}, which {type(model).__name__} does not have")
-    layout = split_blocks(len(blocks), pp, split)
+    # the stage layout is over the concatenation of the lists (Flux: the double blocks, then the single blocks); each list
+    # keeps the stage's share under the original index *within that list*, so every parameter name is unchanged
+    layout = split_blocks(sum(len(b) for b in lists), pp, split)
     first, last = pp_rank == 0, pp_rank == pp - 1
     # the whole-model FLOPs for the throughput metrics: the trimmed stage counts only its own layers, so count on a meta copy of the full model
     full_flops = None
     if hasattr(type(model), "from_config") and hasattr(model, "config"):
         with torch.device("meta"):
             full_flops = type(model).from_config(model.config).flops_per_sample
-    kept = {str(i): blocks[i] for i in layout[pp_rank]}
-    setattr(model, plan.blocks, torch.nn.ModuleDict(kept))
+    offset = 0
+    for name, blocks in zip(names, lists):
+        kept = {
+            str(g - offset): blocks[g - offset] for g in layout[pp_rank] if offset <= g < offset + len(blocks)
+        }
+        setattr(model, name, torch.nn.ModuleDict(kept))
+        offset += len(blocks)
     for name in plan.prologue if not first else ():
         delattr(model, name)
     for name in plan.epilogue if not last else ():
         delattr(model, name)
 
-    def stage_forward(*carry, shape):
-        stage_blocks = list(getattr(model, plan.blocks).values())
-        return plan.forward(model, stage_blocks, carry, shape, first, last)
+    def stage_forward(*carry, shape, **extra):
+        stage_blocks = [b for n in names for b in getattr(model, n).values()]
+        return plan.forward(model, stage_blocks, carry, shape, first, last, **extra)
 
     model.forward = stage_forward
     model.pp_stage = (pp_rank, pp)
@@ -547,6 +566,14 @@ class PipelineEngine(DiffusersEngine):
         plan = self.module.pp_plan()
         return plan.first_args(self.module, micro.xt, micro.sigma, micro.batch["conditioning"])
 
+    def _stage_extra(self, micro: _Micro) -> Dict[str, Any]:
+        """The plan's per-micro-batch stage inputs (``PpPlan.stage_kwargs``), computed on every stage from its own copy of the
+        micro-batch; ``{}`` when the plan sets none."""
+        plan = self.module.pp_plan()
+        if plan.stage_kwargs is None:
+            return {}
+        return dict(plan.stage_kwargs(self.module, micro.xt, micro.sigma, micro.batch["conditioning"]))
+
     def _check_signature(self, micro: _Micro) -> None:
         args = self._first_args(micro)
         sig = tuple(_meta_of(a) for a in args)
@@ -604,7 +631,7 @@ class PipelineEngine(DiffusersEngine):
                 self._schedule = self._build_schedule(micros[0], pm, ranks)
             shape = tuple(micros[0].xt.shape)
             arg_mbs = [self._first_args(m) for m in micros] if first else [()] * M
-            kwarg_mbs = [{"shape": shape} for _ in micros]
+            kwarg_mbs = [{"shape": shape, **self._stage_extra(m)} for m in micros]
             target_mbs = [torch.tensor(i) for i in range(M)]
             losses: List[torch.Tensor] = []
             with self._autocast():
@@ -669,7 +696,7 @@ class PipelineEngine(DiffusersEngine):
                 carry = tuple(torch.empty(s, dtype=d, device=device) for s, d in metas)
                 for t in carry:
                     dist.recv(t, src=ranks[k - 1], group=pm.pp_group)
-            out = self.module(*carry, shape=shape)
+            out = self.module(*carry, shape=shape, **self._stage_extra(micro))
             if k < n - 1:
                 outs = tuple(out)
                 _send_objects([[_meta_of(t) for t in outs]], ranks[k + 1], pm.pp_group)
