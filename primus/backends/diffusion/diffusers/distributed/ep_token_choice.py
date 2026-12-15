@@ -23,7 +23,8 @@ routed one.
 **Aux loss.** ``aux = sum_i f_i * P_i`` with ``f_i = load_i * E / (k * T)`` (fraction of the local tokens sent to expert ``i``, 1 when
 balanced) and ``P_i`` the mean full-softmax (or sigmoid) score of expert ``i``, in fp32, over the rank's own tokens. The loss is not
 returned to the caller to add: ``AuxLossAutoScaler`` injects ``coeff * aux`` into the backward of the routing weights, with the gradient
-``scale`` of the main loss (the trainer's ``1 / gradient_accumulation_steps``: ``TokenChoiceCallback`` sets it each step), so it is
+``scale`` of the main loss (``engine.aux_loss_scale``: the trainer's ``1 / gradient_accumulation_steps``, and ``M / gradient_accumulation_steps``
+under the pipeline schedule, which divides all gradients by ``M`` again: ``TokenChoiceCallback`` sets it each step), so it is
 weighted exactly like a term ``coeff * aux`` of the per-micro-batch loss. ``aux_loss`` in the return value is detached (for logging).
 ``primus_diffusion_moe.aux_loss_coeff`` (default 0 = off).
 
@@ -252,7 +253,10 @@ class TokenChoiceGate(nn.Module):
         counting = cfg.bias_update_factor > 0 or self.record_stats
         if counting or cfg.aux_loss_coeff > 0:
             load = torch.bincount(indices.flatten(), minlength=cfg.num_experts)
-        if counting and self.training and not recompute:
+        # a forward without autograd is not a training forward of the step: the pipeline engine's no-grad dry run (stage metadata) must
+        # not add a micro-batch to the counts or the aux values
+        step_forward = self.training and not recompute and torch.is_grad_enabled()
+        if counting and step_forward:
             # out of place: an in-place add on module state trips activation-checkpoint recompute
             self._cumulative_load = load if self._cumulative_load is None else self._cumulative_load + load
         aux = None
@@ -260,7 +264,7 @@ class TokenChoiceGate(nn.Module):
             aux = self.aux_loss(scores, load)
             weights = AuxLossAutoScaler.apply(weights, cfg.aux_loss_coeff * aux)
             aux = aux.detach()
-            if not recompute:
+            if step_forward:
                 self.last_aux_loss = aux
                 if self.record_stats:
                     self._aux_sum = aux if self._aux_sum is None else self._aux_sum + aux
@@ -813,6 +817,40 @@ def reduce_step_stats(
     return loads, (aux if all(has_aux) else None)
 
 
+def pipeline_metrics(
+    stats: Optional[Dict[str, torch.Tensor]], pp_group: Any, device: Any
+) -> Tuple[List[str], torch.Tensor]:
+    """The ``brief`` metrics of a pipelined run: every stage folds the per-layer values of its own MoE layers (``stats``: ``balance_stats``
+    of the stage, ``None`` for a stage without a MoE layer) into ``(sum, layer count, max)`` per statistic, and two small all-reduces over
+    the pipeline group (SUM of sums and counts, MAX of maxima) give the whole model's values: ``max`` for the worst-layer statistics, the
+    mean over all layers of all stages for the others. Device tensors; every stage calls it at every report step (a stage without gates
+    contributes zeros; ``device`` is the stage's own), and the keys are the same on every stage. Statistics no stage has are left out.
+    """
+    keys = list(_BRIEF_FOLD)
+    sums = torch.zeros(len(keys), dtype=torch.float64, device=device)
+    counts = torch.zeros_like(sums)
+    maxes = torch.zeros_like(sums)
+    for i, key in enumerate(keys):
+        if stats is not None and key in stats:
+            v = stats[key].double()
+            sums[i], counts[i], maxes[i] = v.sum(), v.numel(), v.max()
+    packed = torch.cat([sums, counts])
+    dist.all_reduce(packed, op=dist.ReduceOp.SUM, group=pp_group)
+    dist.all_reduce(maxes, op=dist.ReduceOp.MAX, group=pp_group)
+    names: List[str] = []
+    parts: List[torch.Tensor] = []
+    n = len(keys)
+    # the keys present on any stage: fixed by the YAML (aux coeff, bias factor) and the same on every stage, so no host read is needed to
+    # order them; the host read of ``on_step_end`` drops the entries whose count is zero
+    for i, key in enumerate(keys):
+        value = maxes[i] if _BRIEF_FOLD[key] == "max" else packed[i] / packed[n + i].clamp(min=1)
+        names.append(brief_metric_name(key))
+        parts.append(value.reshape(1))
+        names.append(f"{brief_metric_name(key)}__layers")
+        parts.append(packed[n + i].reshape(1))
+    return names, torch.cat(parts)
+
+
 class TokenChoiceCallback:
     """Trainer hooks of the token-choice mode: the aux-loss gradient scale before each step, the gate bias update after each
     optimizer step and the load-balance metrics (``primus_diffusion_moe.metrics``, off by default). No-op for a model without
@@ -857,8 +895,12 @@ class TokenChoiceCallback:
         )
 
         cfg = EpConfig.from_options()
-        self.mode, self.interval = (cfg.metrics, cfg.metrics_interval) if self._gates else ("off", 1)
         pmesh = get_parallel_mesh()
+        # under PP a stage without a MoE layer still takes part in the pipeline-group fold of the metrics (same mode on every stage)
+        pipelined = pmesh is not None and pmesh.dims.pp > 1 and cfg.router == "token_choice"
+        self.mode, self.interval = (
+            (cfg.metrics, cfg.metrics_interval) if (self._gates or pipelined) else ("off", 1)
+        )
         cp_group = (
             None if pmesh is None else pmesh.cp_group
         )  # a CP shard's gate sees the whole sequence's statistics
@@ -868,44 +910,59 @@ class TokenChoiceCallback:
 
     def on_step_begin(self, trainer: Any, step: int) -> None:
         if self._gates:
-            set_aux_loss_scale(1.0 / max(1, int(getattr(trainer, "grad_accum", 1))))
+            accum = max(1, int(getattr(trainer, "grad_accum", 1)))
+            scale = getattr(getattr(trainer, "engine", None), "aux_loss_scale", None)
+            set_aux_loss_scale(scale(accum) if callable(scale) else 1.0 / accum)
             self._pending = None
             for gate in self._gates:
                 gate.reset_step()  # what a skipped / rolled-back step left must not leak into this one
 
     def on_optimizer_step(self, trainer: Any, step: int) -> None:
-        if not self._gates:
-            return
         from primus.backends.diffusion.diffusers.distributed.state import (
             get_parallel_mesh,
         )
 
         pmesh = get_parallel_mesh()
-        group = None if pmesh is None else pmesh.data_cp_group  # the loads of every dp AND cp rank
-        # A step the engine skipped never gets here in the sync loop (it does not fire the hook). In the sync-free loop the host does
-        # not know: the engine's device flag gates the bias update (no host read); the load statistics are still reported (the
-        # routing of that step happened), as for the lagged loss of a skipped step.
-        ok = getattr(getattr(trainer, "engine", None), "last_step_ok", None)
-        ok = ok if torch.is_tensor(ok) else None
-        flags = {g.cfg.bias_update_factor > 0 for g in self._gates}
-        if len(flags) > 1:
-            raise ValueError(
-                "primus_diffusion_moe.bias_update_factor must be > 0 on every token-choice gate or on none "
-                f"(got {sorted({g.cfg.bias_update_factor for g in self._gates})})"
-            )
-        bias_on = flags.pop()
+        pp_group = None if pmesh is None else getattr(pmesh, "pp_group", None)
+        if not self._gates and pp_group is None:
+            return
+        # the loads of every dp AND cp rank of the stage (``data_cp_group`` is the stage's fold under PP; dp_replicate is in it)
+        group = None if pmesh is None else pmesh.data_cp_group
         report = self.mode != "off" and step % self.interval == 0
-        if not bias_on and not report:
-            return  # nothing reads the reduced counts this step (the gates' counts are cleared at the next step begin)
-        # always the packed path: one fp64 all-reduce for every gate, not one per gate
-        loads, aux = reduce_step_stats(self._gates, group)
-        self.last_loads = loads
-        if bias_on:
-            for gate, load in zip(self._gates, loads):
-                gate.apply_bias_update(load, ok)
-        if report:
-            bias = torch.stack([g.e_score_correction_bias for g in self._gates]) if bias_on else None
-            self._pending = metrics_vector(balance_stats(loads, aux, bias), loads, self.mode)
+        stats = None
+        if self._gates:
+            # A step the engine skipped never gets here in the sync loop (it does not fire the hook). In the sync-free loop the host does
+            # not know: the engine's device flag gates the bias update (no host read); the load statistics are still reported (the
+            # routing of that step happened), as for the lagged loss of a skipped step.
+            ok = getattr(getattr(trainer, "engine", None), "last_step_ok", None)
+            ok = ok if torch.is_tensor(ok) else None
+            flags = {g.cfg.bias_update_factor > 0 for g in self._gates}
+            if len(flags) > 1:
+                raise ValueError(
+                    "primus_diffusion_moe.bias_update_factor must be > 0 on every token-choice gate or on none "
+                    f"(got {sorted({g.cfg.bias_update_factor for g in self._gates})})"
+                )
+            bias_on = flags.pop()
+            if (
+                bias_on or report
+            ):  # nothing reads the reduced counts otherwise (cleared at the next step begin)
+                # always the packed path: one fp64 all-reduce for every gate, not one per gate
+                loads, aux = reduce_step_stats(self._gates, group)
+                self.last_loads = loads
+                if bias_on:
+                    for gate, load in zip(self._gates, loads):
+                        gate.apply_bias_update(load, ok)
+                if report:
+                    bias = torch.stack([g.e_score_correction_bias for g in self._gates]) if bias_on else None
+                    stats = balance_stats(loads, aux, bias)
+        if not report:
+            return
+        if pp_group is None:
+            self._pending = metrics_vector(stats, loads, self.mode)
+        else:
+            module = getattr(getattr(trainer, "engine", None), "module", None)
+            device = next(module.parameters()).device
+            self._pending = pipeline_metrics(stats, pp_group, device)
 
     def on_step_end(self, trainer: Any, step: int, metrics: Any) -> None:
         if self._pending is None:
@@ -913,7 +970,12 @@ class TokenChoiceCallback:
         names, vec = self._pending
         self._pending = None
         values = vec.tolist()  # the one host read of the feature (the sync loop only)
-        metrics.update(zip(names, values))
+        out = dict(zip(names, values))
+        for name in [n for n in out if n.endswith("__layers")]:
+            layers = out.pop(name)
+            if layers == 0:  # a pipelined run: no stage had this statistic
+                out.pop(name[: -len("__layers")])
+        metrics.update(out)
 
     def on_checkpoint(self, trainer: Any, step: int, path: str) -> None:
         pass

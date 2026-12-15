@@ -287,17 +287,23 @@ def test_validate_ep_accepts_pp_with_expert_choice(fresh_options):
 
 
 @pytest.mark.parametrize("ep_size", [1, 2])
-def test_token_choice_with_pp_is_refused_naming_the_router(fresh_options, ep_size):
+def test_token_choice_with_pp_is_accepted_but_not_with_detailed_metrics(fresh_options, ep_size):
+    """The TC x PP refusal is lifted (MoE-2); the per-layer metric keys of ``detailed`` would collide across stages."""
     from primus.backends.diffusion.diffusers import components, options
 
     components.load_all()
     options.load({"primus_diffusion_moe": {"router": "token_choice"}})
     options.validate()
+    _validate(ep=ep_size, pp=2)
+    _validate(ep=ep_size, pp=1)
+    options.load({"primus_diffusion_moe": {"router": "token_choice", "metrics": "brief"}})
+    _validate(ep=ep_size, pp=2)
+    options.load({"primus_diffusion_moe": {"router": "token_choice", "metrics": "detailed"}})
     with pytest.raises(
-        ValueError, match=r"token_choice.*pipeline parallelism.*parallelism\.pp_size 2.*not validated"
+        ValueError, match=r"metrics: detailed is refused with pipeline parallelism.*pp_size 2"
     ):
         _validate(ep=ep_size, pp=2)
-    _validate(ep=ep_size, pp=1)
+    _validate(ep=ep_size, pp=1)  # detailed without PP stays allowed
 
 
 # ---------------------------------------------------------------- the example pair

@@ -255,25 +255,26 @@ def test_the_ep_refusal_list_is_unchanged_for_token_choice(fresh_options, kw, ma
 
 
 def test_an_expert_choice_only_model_refuses_token_choice(monkeypatch):
+    """Accept/refuse pair: Nucleus-Image declares both routers (``to_token_choice``); a model that declares expert choice only is refused."""
     from primus.backends.diffusion.diffusers import registry
     from primus.backends.diffusion.diffusers.interface import Capabilities
     from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
         PrimusNucleusMoEImageTransformer as M,
     )
 
-    assert M.capabilities.ep_routers == ("expert_choice",)
+    assert M.capabilities.ep_routers == ("expert_choice", "token_choice")
+    for degree in (1, 2):
+        registry.validate_requests(M, {"ep": degree, "ep_router": "token_choice"})
+    registry.validate_requests(M, {"ep": 2, "ep_router": "expert_choice"})
+
+    monkeypatch.setattr(M, "capabilities", Capabilities(ep=True, ep_routers=("expert_choice",)))
     registry.validate_requests(M, {"ep": 2, "ep_router": "expert_choice"})
     for degree in (1, 2):
         with pytest.raises(registry.RegistryError, match="router: token_choice"):
             registry.validate_requests(M, {"ep": degree, "ep_router": "token_choice"})
 
-    monkeypatch.setattr(
-        M, "capabilities", Capabilities(ep=True, ep_routers=("expert_choice", "token_choice"))
-    )
-    registry.validate_requests(M, {"ep": 2, "ep_router": "token_choice"})
 
-
-def test_the_trainer_setup_refuses_token_choice_for_nucleus(fresh_options):
+def test_the_trainer_setup_refuses_token_choice_for_an_expert_choice_only_model(fresh_options, monkeypatch):
     from primus.backends.diffusion.diffusers import models, registry
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
     from primus.backends.diffusion.diffusers.trainer import (
@@ -308,6 +309,12 @@ def test_the_trainer_setup_refuses_token_choice_for_nucleus(fresh_options):
             "primus_diffusion_moe": {"router": "token_choice", "expert_backend": "loop"},
         }
     )
+    from primus.backends.diffusion.diffusers.interface import Capabilities
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer as M,
+    )
+
+    monkeypatch.setattr(M, "capabilities", Capabilities(ep=True, pp=True, ep_routers=("expert_choice",)))
     trainer = DiffusersTrainer.__new__(DiffusersTrainer)
     trainer.backend_args, trainer.loop, trainer.engine = builder.finalize(), None, None
     trainer.module_world_size = 1

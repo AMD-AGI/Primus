@@ -552,6 +552,13 @@ class PipelineEngine(DiffusersEngine):
     def no_sync(self):
         return contextlib.nullcontext()  # the schedule handles the FSDP reduce itself
 
+    def aux_loss_scale(self, grad_accum: int) -> float:
+        """The router aux-loss scale under the schedule: ``loss_scale x M``, the factor ``_loss_closure`` puts on every micro-batch's main
+        loss (``loss_scale`` = ``1 / grad_accum``; 1 when ``M == grad_accum``). The schedule (``scale_grads=True``) divides every
+        gradient by ``M`` after the last backward, aux-loss gradients included, so the net weight is ``loss_scale``, as for the main
+        loss. ``1 / grad_accum`` here would divide by ``M`` twice."""
+        return max(1, self._microbatches) / max(1, int(grad_accum))
+
     def is_mp_src_rank_with_outputs(self) -> bool:
         pm = self._pmesh()
         return pm is None or pm.dims.is_loss_holder(pm.rank)
