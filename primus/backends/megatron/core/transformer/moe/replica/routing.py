@@ -12,7 +12,7 @@ ones before it moves the tokens. The experts then get ``L + B`` groups (``Replic
 tokens move does not change: the dispatcher's own communication runs on the physical routes.
 
 The dispatcher holds a ``ReplicaRouter`` (None without replication) and keeps its scheduler as ``replica``, where
-``attach`` finds it.
+``attach`` finds it. ``replica_dispatcher`` names the dispatchers that do this.
 """
 
 from typing import Optional
@@ -20,6 +20,18 @@ from typing import Optional
 import torch
 
 from .scheduler import ReplicaConfig, ReplicaScheduler
+
+
+def replica_dispatcher(args) -> Optional[str]:
+    """The replica-aware token dispatcher Megatron's MoE layers are built with for ``args``: ``"alltoall"``
+    (``PrimusReplicaAlltoAllTokenDispatcher``, installed by the megatron.moe.replica_alltoall patch),
+    ``"turbo_deepep"`` (``PrimusTurboDeepEPTokenDispatcher``), or None when neither replicates. The argument
+    validation and the alltoall patch both decide with it; a new dispatcher is added here."""
+    if getattr(args, "moe_token_dispatcher_type", None) == "alltoall":
+        return "alltoall"
+    if getattr(args, "use_turbo_deepep", False):
+        return "turbo_deepep"
+    return None
 
 
 class ReplicaRouter:

@@ -43,6 +43,14 @@ def _enabled(ctx: PatchContext) -> bool:
     return bool(getattr(get_args(ctx), "moe_replica_planner", None))
 
 
+def _replica_dispatcher(ctx: PatchContext):
+    from primus.backends.megatron.core.transformer.moe.replica.routing import (
+        replica_dispatcher,
+    )
+
+    return replica_dispatcher(get_args(ctx))
+
+
 @register_patch(
     _ATTACH_KEY,
     backend="megatron",
@@ -96,8 +104,7 @@ def patch_moe_replica_attach(ctx: PatchContext):
     backend="megatron",
     phase="before_train",
     description="Build MoE layers with the replica-aware alltoall token dispatcher",
-    condition=lambda ctx: _enabled(ctx)
-    and getattr(get_args(ctx), "moe_token_dispatcher_type", None) == "alltoall",
+    condition=lambda ctx: _enabled(ctx) and _replica_dispatcher(ctx) == "alltoall",
 )
 def patch_moe_replica_alltoall(ctx: PatchContext):
     from megatron.core.transformer.moe import moe_layer

@@ -22,6 +22,9 @@ from primus.backends.megatron.core.transformer.moe.replica.planner import (
     PlanPolicy,
     check_policy,
 )
+from primus.backends.megatron.core.transformer.moe.replica.routing import (
+    replica_dispatcher,
+)
 from primus.core.utils import logger
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
@@ -398,11 +401,10 @@ def validate_moe_replica(args) -> None:
     for required in ("enable_primus_turbo", "use_turbo_grouped_gemm", "moe_grouped_gemm"):
         if not getattr(args, required, False):
             raise ValueError(f"{option} requires {required}=True.")
-    # the same condition as the megatron.moe.replica_alltoall patch
-    alltoall = getattr(args, "moe_token_dispatcher_type", None) == "alltoall"
-    if not alltoall and not getattr(args, "use_turbo_deepep", False):
+    dispatcher = replica_dispatcher(args)
+    if dispatcher is None:
         raise ValueError(f"{option} requires use_turbo_deepep=True or moe_token_dispatcher_type=alltoall.")
-    if alltoall:
+    if dispatcher == "alltoall":
         for name, why in (
             ("overlap_moe_expert_parallel_comm", "verified with the Turbo DeepEP dispatcher only"),
             ("moe_shared_expert_overlap", "verified with the Turbo DeepEP dispatcher only"),
