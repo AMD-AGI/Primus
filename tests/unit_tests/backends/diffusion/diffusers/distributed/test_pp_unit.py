@@ -212,6 +212,66 @@ def test_trim_rejects_a_model_without_a_plan_and_a_double_trim():
         trim_to_stage(_tiny(layers=2), 0, 4)
 
 
+class _TwoLists(torch.nn.Module):
+    """A Flux-like model: two block lists that run one after the other, a prologue and an epilogue."""
+
+    def __init__(self, n_joint=2, n_solo=3, dim=4):
+        super().__init__()
+        self.embed = torch.nn.Linear(dim, dim)
+        self.joint = torch.nn.ModuleList([torch.nn.Linear(dim, dim) for _ in range(n_joint)])
+        self.solo = torch.nn.ModuleList([torch.nn.Linear(dim, dim) for _ in range(n_solo)])
+        self.head = torch.nn.Linear(dim, dim)
+
+    def pp_plan(self):
+        from primus.backends.diffusion.diffusers.interface import PpPlan
+
+        def forward(model, blocks, carry, shape, first, last, scale=1.0):
+            x = model.embed(carry[0]) if first else carry[0]
+            for b in blocks:
+                x = b(x) * scale
+            return model.head(x) if last else (x,)
+
+        return PpPlan(
+            blocks=("joint", "solo"),
+            prologue=("embed",),
+            epilogue=("head",),
+            forward=forward,
+            first_args=lambda m, latents, t, c: (latents,),
+            stage_kwargs=lambda m, latents, t, c: {"scale": 0.5},
+        )
+
+
+def test_a_plan_with_several_block_lists_is_cut_over_their_concatenation_and_keeps_every_name():
+    names = set(_TwoLists().state_dict())
+    union, seen = set(), []
+    for k in range(2):
+        m = _TwoLists()
+        trim_to_stage(m, k, 2, [3, 2])  # global blocks 0..2 = joint 0, 1, solo 0; 3..4 = solo 1, 2
+        assert m.pp_layout == [[0, 1, 2], [3, 4]]
+        seen.append((list(m.joint), list(m.solo)))
+        union |= set(m.state_dict())
+    assert seen == [(["0", "1"], ["0"]), ([], ["1", "2"])]  # original index within each list
+    assert union == names
+    one = _TwoLists()
+    trim_to_stage(one, 1, 2, [3, 2])
+    out = one(torch.zeros(1, 4), shape=(1,), scale=0.5)  # stage_kwargs reach the stage forward as keywords
+    assert out.shape == (1, 4)
+
+
+def test_a_plan_naming_a_block_list_twice_or_not_a_module_list_is_refused():
+    from primus.backends.diffusion.diffusers.distributed.pp import _block_lists
+
+    class P:
+        blocks = ("a", "a")
+
+    with pytest.raises(ValueError, match="distinct"):
+        _block_lists(P())
+    m = _TwoLists()
+    m.solo = torch.nn.Linear(4, 4)
+    with pytest.raises(ValueError, match="nn.ModuleList"):
+        trim_to_stage(m, 0, 2)
+
+
 # ---------------------------------------------------------------- mesh arithmetic with a pipeline axis
 
 
