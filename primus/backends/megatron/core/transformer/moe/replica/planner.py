@@ -1,6 +1,10 @@
 ###############################################################################
-# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Some parts of this code are adapted from Moonshot AI's MoonEP project
+# (https://github.com/MoonshotAI/MoonEP, commit d86fda40): plan_moonep and _moonep_alloc
+# follow the allocation of launch_planning_torch_reference in tests/planning_reference.py.
+# Copyright (c) 2026 Moonshot AI. Licensed under the MIT License.
 #
+# Modification Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # See LICENSE for license information.
 ###############################################################################
 
@@ -114,6 +118,11 @@ def plan_moonep(counts: torch.Tensor, cap: Optional[int] = None, node_ranks: int
     (default: total / R, which must divide evenly). With ``node_ranks`` G, every node of G consecutive ranks is filled
     on its own, so no replica leaves its owner's node, with one cap for all nodes (default: the busiest node's mean
     load, rounded up): a rank computes at most ``cap`` rows, and a node whose ranks are all below it moves nothing.
+
+    Adapted from MoonEP's ``launch_planning_torch_reference`` (see the file header): rewritten on Python ints for the
+    host planner, returning only the ``[E, R]`` allocation, with the default cap and the per-node fill added. Without
+    ``node_ranks`` and ``cap``, the result equals MoonEP's allocation element for element when MoonEP's
+    ``NvS_capacity`` is the mean load per rank (``S * K``, as in ``test_moonep_matches_reference``).
     """
     R, E = counts.shape
     cnt = counts.sum(dim=0).tolist()
