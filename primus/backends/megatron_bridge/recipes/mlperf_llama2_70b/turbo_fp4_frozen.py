@@ -28,6 +28,7 @@ unused column half is cheaper to produce and drop than to avoid.
 from __future__ import annotations
 
 import os
+import sys
 
 import torch
 
@@ -128,6 +129,10 @@ def _one_tile_per_wg_for_glu():
     builds carry their own launch-cache keys, so no other GEMM is affected.
     """
     import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel as km
+
+    # Since Primus-Turbo #633 gemm_mxfp4_kernel is a dispatcher: patch the module that
+    # defines the glu-quant kernel, whose build reads _mxfp4_tiles_per_wg from its own globals.
+    km = sys.modules[km.gemm_mxfp4_glu_quant_flydsl_kernel.__module__]
 
     if getattr(km, "_frozen_glu_tpw_patched", False):
         return
