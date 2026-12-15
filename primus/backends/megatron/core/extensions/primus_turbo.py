@@ -2130,7 +2130,7 @@ class PrimusTurboOutputLayer(PrimusTurboColumnParallelLinear):
         return None
 
     def set_extra_state(self, state):
-        return
+        """Ignored: the layer keeps no extra state (ColumnParallelLinear's checkpoints have none)."""
 
     def forward(
         self,

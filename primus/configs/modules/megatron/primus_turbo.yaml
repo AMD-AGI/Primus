@@ -59,9 +59,10 @@ use_turbo_gemm: false
 # GPTModel's output layer on the Primus-Turbo GEMMs inside the model's FP8 context: with
 # fp8_recipe tensorwise its logits, input-gradient and weight-gradient GEMMs run as gemm_fp8
 # (current scaling, BF16 logits) instead of BF16. A numerics change. Requires enable_primus_turbo,
-# tensor parallel size 1 and untie_embeddings_and_output_weights; refused with
-# defer_output_wgrad_compute, fp8_output_proj, fp8_output_proj_tensorwise,
-# defer_embedding_wgrad_compute and enable_fused_linear_ce.
+# fp8 with fp8_recipe tensorwise, model_type gpt, tensor parallel size 1 and
+# untie_embeddings_and_output_weights; refused with defer_output_wgrad_compute, fp8_output_proj,
+# fp8_output_proj_tensorwise, defer_embedding_wgrad_compute, enable_fused_linear_ce,
+# first_last_layers_bf16, multi-token prediction and the zero-bubble / V pipeline schedules.
 turbo_fp8_output_layer: false
 # Fuse the dense SwiGLU MLP chain (fc1 + GLU + fc2) into Primus-Turbo's
 # FlyDSL MXFP4 dense MLP op. Analog of turbo_fused_grouped_gemm for G=1.

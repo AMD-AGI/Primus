@@ -4,8 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``turbo_fp8_output_layer``: what the option refuses, what its patch rebinds, and (on a GPU with
-Primus-Turbo) that the output layer runs gemm_fp8 for its three products and stays close to BF16.
+"""``turbo_fp8_output_layer``: what the option refuses, what its patch rebinds and restores, and
+(on a GPU with Primus-Turbo) that the output layer's forward runs gemm_fp8 and its logits and
+gradients stay close to BF16.
 
 The patch module is loaded by path (importing the patches package imports every patch module).
 """
@@ -33,6 +34,8 @@ PATCHES = os.path.join(
 GOOD = dict(
     turbo_fp8_output_layer=True,
     enable_primus_turbo=True,
+    fp8="hybrid",
+    fp8_recipe="tensorwise",
     tensor_model_parallel_size=1,
     untie_embeddings_and_output_weights=True,
 )
@@ -50,8 +53,11 @@ def args(**changes):
     return types.SimpleNamespace(**{**GOOD, **changes})
 
 
-def test_the_supported_configuration_is_accepted(mod):
+def test_the_supported_configuration_is_accepted(mod, monkeypatch):
+    monkeypatch.delenv("FUSED_LINEAR_CE", raising=False)
     mod.validate_turbo_fp8_output_layer(args())
+    mod.validate_turbo_fp8_output_layer(args(model_type="gpt"))
+    mod.validate_turbo_fp8_output_layer(args(model_type=object()))  # Megatron's ModelType enum, later
     # off: nothing is checked
     mod.validate_turbo_fp8_output_layer(types.SimpleNamespace(turbo_fp8_output_layer=False))
 
@@ -67,6 +73,14 @@ def test_the_supported_configuration_is_accepted(mod):
         (dict(fp8_output_proj_tensorwise=True), "fp8_output_proj_tensorwise"),
         (dict(defer_embedding_wgrad_compute=True), "defer_embedding_wgrad_compute"),
         (dict(enable_fused_linear_ce=True), "fused linear cross-entropy"),
+        (dict(fp8=None), "fp8 "),
+        (dict(fp8_recipe="delayed"), "fp8_recipe: tensorwise"),
+        (dict(fp8_recipe="blockwise"), "fp8_recipe: tensorwise"),
+        (dict(model_type="deepseek_v4"), "model_type: gpt"),
+        (dict(first_last_layers_bf16=True), "first_last_layers_bf16"),
+        (dict(mtp_num_layers=1, mtp_detach_heads=True), "multi-token prediction"),
+        (dict(patch_zero_bubble=True, enable_zero_bubble=True), "zero-bubble"),
+        (dict(patch_primus_pipeline=True, pp_algorithm="zbv-formatted"), "zero-bubble"),
     ],
 )
 def test_unsupported_configurations_are_refused(mod, change, word):
@@ -100,10 +114,37 @@ def _patch_function(mod):
 
 def test_the_patch_makes_gpt_model_build_the_turbo_output_layer(mod, monkeypatch):
     gpt_model, turbo = _fake_modules(monkeypatch)
-    monkeypatch.setattr(mod, "get_args", lambda ctx: args())
-    _patch_function(mod)(None)
+    original_head, original_pred = (
+        gpt_model.TELMHeadColumnParallelLinear,
+        gpt_model.is_mxfp8_output_proj_active,
+    )
+    monkeypatch.setattr(mod, "get_args", lambda ctx: ctx)
+    assert mod._needs_patch(args()) and not mod._needs_patch(args(turbo_fp8_output_layer=False))
+    _patch_function(mod)(args())
     assert gpt_model.TELMHeadColumnParallelLinear is turbo.PrimusTurboOutputLayer
     assert gpt_model.is_mxfp8_output_proj_active(object()) is True
+    _patch_function(mod)(args())  # a second training: the originals kept are still Megatron's
+    # A later training of the same process with the option off gets GPTModel's own names back.
+    assert mod._needs_patch(args(turbo_fp8_output_layer=False))
+    _patch_function(mod)(args(turbo_fp8_output_layer=False))
+    assert gpt_model.TELMHeadColumnParallelLinear is original_head
+    assert gpt_model.is_mxfp8_output_proj_active is original_pred
+    assert not mod._needs_patch(args(turbo_fp8_output_layer=False))
+
+
+def test_a_megatron_without_the_two_names_stops_the_run(mod, monkeypatch):
+    gpt_model, _ = _fake_modules(monkeypatch)
+    del gpt_model.is_mxfp8_output_proj_active
+    monkeypatch.setattr(mod, "get_args", lambda ctx: args())
+    with pytest.raises(SystemExit, match="is_mxfp8_output_proj_active"):
+        _patch_function(mod)(None)
+    assert not hasattr(gpt_model, "_primus_turbo_fp8_output_layer_originals")
+
+
+def test_validate_args_on_rocm_runs_the_refusals():
+    validation = pytest.importorskip("primus.backends.megatron.patches.args.rocm_arg_validation")
+    source = open(validation.__file__).read()
+    assert "validate_turbo_fp8_output_layer(args)" in source
 
 
 def test_a_refused_configuration_stops_the_run_and_patches_nothing(mod, monkeypatch):
@@ -164,7 +205,7 @@ def _have_turbo_gpu():
 
 @pytest.mark.skipif(not _have_turbo_gpu(), reason="needs a GPU with Primus-Turbo and Transformer Engine")
 @pytest.mark.parametrize("micro_batches", [1, 3])
-def test_output_layer_runs_gemm_fp8_three_times_and_stays_close_to_bf16(micro_batches, monkeypatch):
+def test_output_layer_runs_gemm_fp8_and_stays_close_to_bf16(micro_batches, monkeypatch):
     import torch
     from megatron.core import parallel_state as ps
     from megatron.core.num_microbatches_calculator import (
