@@ -272,6 +272,12 @@ def validate_args_on_rocm(args):
         )
 
         validate_output_wgrad_deferral(args)
+    if getattr(args, "turbo_fp8_output_layer", False):
+        from primus.backends.megatron.patches.turbo.fp8_output_layer_patches import (
+            validate_turbo_fp8_output_layer,
+        )
+
+        validate_turbo_fp8_output_layer(args)
     if any(
         getattr(args, name, None)
         for name in (
