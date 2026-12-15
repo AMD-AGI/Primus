@@ -79,6 +79,8 @@ models:
 | `train_samples` | `null` | Total training samples (when using sample-based training). |
 | `eval_iters` | `32` (`0` in `pre_trainer.yaml`) | Validation iterations per eval. |
 | `eval_interval` | `2000` (`1000` in `pre_trainer.yaml`) | Run validation every this many iterations. |
+| `eval_global_batch_size` | `null` (= `global_batch_size`) | Samples per validation iteration. Lets evaluation read a split the training global batch does not divide. Must be divisible by `eval_micro_batch_size` x data-parallel size (Megatron checks this at startup). |
+| `eval_micro_batch_size` | `null` (= `micro_batch_size`) | Microbatch size during validation; a forward-only pass can often afford a larger one. The loss is token-weighted, so over the same samples it changes only by reduction order. With `dataloader_type: cyclic` Megatron shuffles a set truncated to a multiple of the microbatch size, so a different value can select different validation samples; `single` reads them in order. A value different from `micro_batch_size` is rejected at startup with `turbo_sync_free_moe_stage >= 2`, `tp_comm_overlap` or `cuda_graph_impl: local` / `transformer_engine`: their buffers are sized from `micro_batch_size` at init. |
 | `full_validation` | `false` | Run a full pass over validation data. |
 | `multiple_validation_sets` | `false` | Multiple validation datasets / passes. |
 | `skip_train` | `false` | Only run eval / test, no training updates. |
