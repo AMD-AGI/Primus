@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+import sys
 import threading
 from unittest import mock
 
@@ -149,10 +150,8 @@ def make_grad_and_param_buffer_init(original):
 
 def _expert_grad_reduce_fp8_takes(bucket_group) -> bool:
     """Whether ``expert_grad_reduce_fp8`` (installed inside this wrapper) reduces this bucket group."""
-    import sys
-
     impl = sys.modules.get("primus.backends.megatron.core.distributed.expert_grad_reduce_fp8")
-    return impl is not None and impl.STATE.enabled and impl.is_expert_group(bucket_group)
+    return impl is not None and impl.takes(bucket_group)
 
 
 def make_start_grad_sync(original):
