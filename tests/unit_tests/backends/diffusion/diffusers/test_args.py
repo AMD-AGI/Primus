@@ -194,6 +194,11 @@ def test_virtual_pipeline_keys_point_at_virtual_stages(clean_options, key):
         _build(_params(parallelism={key: 2}))
 
 
+@pytest.mark.parametrize("build", ["auto", "meta", "full"])
+def test_pp_build_is_a_declared_pipeline_option(clean_options, build):
+    _validated(_params(parallelism={"pp_size": 2}, primus_diffusion_pp={"build": build}))
+
+
 def test_tp_size_is_a_public_parallelism_key(clean_options):
     _validated(_params(parallelism={"tp_size": 2}))
 

@@ -1,0 +1,184 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Gloo / CPU / fp32 runs of the meta-device build through the real build hooks (``PipelineEngine.initialize``): the model is
+built on ``meta`` (the experts as the rank's local slice), the hooks run on it (expert-parallel placement, the pipeline
+trim, expert FSDP, FSDP2) and the last hook allocates and fills the sharded stage. Every parameter of every rank (gathered with
+``full_tensor`` over its mesh) must equal the full model's seeded init bitwise, and the first training step must equal the step of
+the same stage built the other way (the meta model materialised in full first, then the hooks)."""
+
+import os
+import socket
+import sys
+import tempfile
+import time
+
+import torch
+import torch.distributed as dist
+
+from tests.unit_tests.backends.diffusion.diffusers.distributed import ep_worker as ew
+from tests.unit_tests.backends.diffusion.diffusers.distributed import ppep_worker as pe
+
+SEED = 0
+CASES = {
+    "nucleus_pp2_ep2": dict(world=4, pp=2, ep=2, M=2, model="nucleus"),
+    "nucleus_pp2_ep2_shard2": dict(world=8, pp=2, ep=2, M=2, model="nucleus"),
+    "nucleus_pp4_ep2": dict(world=8, pp=4, ep=2, M=4, model="nucleus"),
+    "wan_pp2_fsdp2": dict(world=4, pp=2, ep=1, M=2, model="wan"),
+    "wan_pp4_fsdp2": dict(world=8, pp=4, ep=1, M=2, model="wan"),
+}
+WAN_ARCH_LAYERS = 8
+
+
+def _cls_config(spec):
+    if spec["model"] == "nucleus":
+        from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+            PrimusNucleusMoEImageTransformer,
+        )
+
+        return PrimusNucleusMoEImageTransformer, {"arch": dict(ew.ARCH), "seed": SEED}
+    from primus.backends.diffusion.diffusers.models.wan.model import (
+        PrimusWanTransformer,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
+
+    return PrimusWanTransformer, {"arch": dict(tm.WAN_CONFIG, num_layers=WAN_ARCH_LAYERS), "seed": SEED}
+
+
+def run(rank, world, port, case, device="cpu"):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    try:
+        from primus.backends.diffusion.diffusers import components
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            set_parallel_mesh,
+        )
+
+        components.load_all()
+        try:
+            _case(rank, world, CASES[case])
+        except BaseException:
+            import traceback
+
+            print(
+                f"[meta_worker] rank {rank} case {case!r} failed:\n{traceback.format_exc()}",
+                file=sys.stderr,
+                flush=True,
+            )
+            os._exit(1)  # fail fast: peers must not wait in a collective
+        finally:
+            set_parallel_mesh(None)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _loader(spec, pm, materialize_first):
+    cls, config = _cls_config(spec)
+    kwargs = {"meta": True}
+    if pm.ep_mesh is not None:
+        axis = pm.ep_mesh["ep"]
+        kwargs["ep_slice"] = (axis.get_local_rank(), axis.size())
+
+    def load():
+        from primus.backends.diffusion.diffusers.models import meta_build as mb
+
+        model = cls.load(dict(config), torch.float32, **kwargs)
+        return mb.materialize(model, "cpu") if materialize_first else model
+
+    return load
+
+
+def _case(rank, world, spec):
+    from primus.backends.diffusion.diffusers.models import meta_build as mb
+
+    pp, ep, M = spec["pp"], spec["ep"], spec["M"]
+    pm = pe._mesh_for(world, pp, ep)
+    cls, config = _cls_config(spec)
+    from primus.backends.diffusion.diffusers.models import meta_build as mb0
+
+    full = mb0.materialize(cls.load(dict(config), torch.float32, meta=True), "cpu")  # the one-stage layout
+    ref = {k: v.detach().clone() for k, v in full.state_dict().items()}
+    del full
+    full_numel = sum(v.numel() for v in ref.values())
+    spec = dict(spec, schedule="1f1b")
+
+    entries = []
+    real_materialize = mb.materialize
+
+    def spying(model, device="cpu"):
+        metas = all(p.device.type == "meta" for p in model.parameters())
+        entries.append((metas, sum(p.numel() for p in model.parameters())))
+        return real_materialize(model, device)
+
+    mb.materialize = spying
+    saved_module = ew._module
+    try:
+        ew._module = _loader(spec, pm, materialize_first=False)
+        eng = pe._engine(pm, spec)
+    finally:
+        mb.materialize = real_materialize
+    # the hooks ran on a meta model that was already trimmed to the stage: everything allocated afterwards is the stage's own
+    assert len(entries) == 1 and entries[0][0], entries
+    stage_numel = entries[0][1]
+    assert stage_numel < full_numel, (stage_numel, full_numel)
+    assert not any(p.device.type == "meta" for p in eng.module.parameters())
+    assert all(b.device.type != "meta" for b in eng.module.buffers())
+
+    own = ew._own_params(eng)
+    for name, value in own.items():
+        assert name in ref, name
+        assert torch.equal(value, ref[name]), ("init differs from the full model's", rank, name)
+    owned = [None] * world
+    dist.all_gather_object(owned, sorted(own))
+    assert {n for o in owned for n in o} >= {
+        n for n in ref if not n.endswith("freqs_cos") and "freqs" not in n
+    }
+
+    if (
+        spec["model"] != "nucleus"
+    ):  # the step harness feeds Nucleus batches; Wan stages are covered by the weights
+        return
+    recs, gen = pe._train_pp(eng, pm, M, steps=1)
+    try:  # the same stage built the old way: the meta model allocated in full on the rank, then the hooks
+        ew._module = _loader(spec, pm, materialize_first=True)
+        eng2 = pe._engine(pm, spec)
+    finally:
+        ew._module = saved_module
+    recs2, _ = pe._train_pp(eng2, pm, M, steps=1)
+    assert recs[0]["loss"] == recs2[0]["loss"], (recs[0]["loss"], recs2[0]["loss"])
+    assert recs[0]["norm"] == recs2[0]["norm"], (recs[0]["norm"], recs2[0]["norm"])
+    for name, g in recs[0]["grads"].items():
+        assert torch.equal(g, recs2[0]["grads"][name]), name
+
+
+# ------------------------------------------------------------------------------------------------ driver
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def spawn_case(case, timeout_s=600):
+    import torch.multiprocessing as mp
+
+    world = CASES[case]["world"]
+    ctx = mp.spawn(run, args=(world, _free_port(), case), nprocs=world, join=False)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while not ctx.join(timeout=2.0):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"meta build case {case!r} did not finish in {timeout_s} s")
+    finally:
+        for proc in ctx.processes:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+
+
+_ = tempfile  # (kept for symmetry with the other workers)
