@@ -5,6 +5,7 @@
 ###############################################################################
 from __future__ import annotations
 
+import copy
 import gc
 import inspect
 import os
@@ -2048,6 +2049,113 @@ class PrimusTurboColumnParallelLinear(TEColumnParallelLinear):
             out = out + bias_tensor
 
         return out, None
+
+
+class PrimusTurboOutputLayer(PrimusTurboColumnParallelLinear):
+    """GPTModel's output layer on the Primus-Turbo GEMMs (``turbo_fp8_output_layer``).
+
+    Takes ``tensor_parallel.ColumnParallelLinear``'s output-layer arguments and runs
+    :class:`PrimusTurboColumnParallelLinear` inside the model's FP8 context, which the
+    output layer, called after the decoder's per-layer contexts, is otherwise outside of.
+    With ``fp8_recipe: tensorwise`` its three products (logits, input gradient, weight
+    gradient) are Turbo ``gemm_fp8`` with current scaling and BF16 outputs, as in the decoder
+    linears. Tensor parallel size 1 only. The checkpoint keys are ``ColumnParallelLinear``'s.
+    """
+
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        *,
+        config: TransformerConfig,
+        init_method: Callable,
+        bias: bool = False,
+        gather_output: bool = False,
+        stride: int = 1,
+        keep_master_weight_for_test: bool = False,
+        skip_bias_add: bool = False,
+        skip_weight_param_allocation: bool = False,
+        embedding_activation_buffer=None,
+        grad_output_buffer=None,
+        is_expert: bool = False,
+        tp_comm_buffer_name: Optional[str] = None,
+        disable_grad_reduce: bool = False,
+        tp_group: Optional[torch.distributed.ProcessGroup] = None,
+    ):
+        unsupported = [
+            name
+            for name, value in (
+                ("bias", bias),
+                ("keep_master_weight_for_test", keep_master_weight_for_test),
+                (
+                    "skip_weight_param_allocation (tied embedding and output weights)",
+                    skip_weight_param_allocation,
+                ),
+                (
+                    "embedding_activation_buffer / grad_output_buffer (defer_embedding_wgrad_compute)",
+                    embedding_activation_buffer is not None or grad_output_buffer is not None,
+                ),
+                ("disable_grad_reduce", disable_grad_reduce),
+                ("is_expert", is_expert),
+            )
+            if value
+        ]
+        if unsupported:
+            raise ValueError("turbo_fp8_output_layer does not support: " + ", ".join(unsupported) + ".")
+        # The Turbo forward computes the weight gradient in its backward, like ColumnParallelLinear.
+        config = copy.copy(config)
+        config.delay_wgrad_compute = False
+        # gather_output is a no-op at tensor parallel size 1, which the parent requires.
+        super().__init__(
+            input_size,
+            output_size,
+            config=config,
+            init_method=init_method,
+            gather_output=False,
+            bias=False,
+            skip_bias_add=skip_bias_add,
+            is_expert=False,
+            tp_comm_buffer_name=tp_comm_buffer_name,
+            tp_group=tp_group,
+            stride=stride,
+        )
+        # Checkpoints written with ColumnParallelLinear may lack the extra-state key.
+        self._register_load_state_dict_pre_hook(
+            lambda state_dict, prefix, *args, **kwargs: state_dict.setdefault(f"{prefix}_extra_state")
+        )
+
+    _logged = False
+
+    def get_extra_state(self):
+        return None
+
+    def set_extra_state(self, state):
+        """Ignored: the layer keeps no extra state (ColumnParallelLinear's checkpoints have none)."""
+
+    def forward(
+        self,
+        input_: torch.Tensor,
+        weight: Optional[torch.Tensor] = None,
+        runtime_gather_output: Optional[bool] = None,
+    ):
+        if weight is not None and weight is not self.weight:
+            raise RuntimeError("turbo_fp8_output_layer does not support a runtime output weight.")
+        from primus.backends.megatron.core.fp8_utils import get_fp8_context
+
+        with get_fp8_context(self.config):
+            if not PrimusTurboOutputLayer._logged:
+                PrimusTurboOutputLayer._logged = True
+                quant = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
+                warning_rank_0(
+                    "turbo_fp8_output_layer: output layer "
+                    f"{tuple(input_.shape)} x {tuple(self.weight.shape)} runs "
+                    + (
+                        f"Primus-Turbo gemm_fp8 ({quant.data().granularity.name}, {quant.data().format.name})"
+                        if PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+                        else "Primus-Turbo BF16 gemm (no Turbo FP8 context)"
+                    )
+                )
+            return super().forward(input_)
 
 
 class PrimusTurboLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
