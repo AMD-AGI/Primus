@@ -280,6 +280,13 @@ def validate_turbo_deepep_fp8_dispatch(args) -> None:
         raise ValueError(f"{option}=True does not support recompute of moe_act.")
 
 
+def validate_turbo_deepep_fp8_dispatch_followups(args) -> None:
+    """The FP8 output-gradient dispatch and the early EP amax extend the FP8 forward dispatch."""
+    for option in ("turbo_deepep_fp8_dispatch_bwd", "turbo_deepep_fp8_early_amax"):
+        if getattr(args, option, False) and not getattr(args, "turbo_deepep_fp8_dispatch", False):
+            raise ValueError(f"{option}=True requires turbo_deepep_fp8_dispatch=True.")
+
+
 def validate_mxfp8_on_gfx1250(args) -> None:
     """MXFP8 on gfx1250 runs through Primus-Turbo only: TransformerEngine's MXFP8 recipe does not run there, so
     Primus keeps its autocast off (``fp8_utils.get_fp8_context``). Refuses the cases that are wrong from the
@@ -470,6 +477,7 @@ def validate_args_on_rocm(args):
     validate_turbo_fp8_permute(args)
     validate_turbo_attention_backend(args)
     validate_turbo_deepep_fp8_dispatch(args)
+    validate_turbo_deepep_fp8_dispatch_followups(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)

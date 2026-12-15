@@ -14,6 +14,7 @@ from primus.backends.megatron.patches.args.rocm_arg_validation import (
     validate_cross_entropy_exclusivity,
     validate_turbo_attention_backend,
     validate_turbo_deepep_fp8_dispatch,
+    validate_turbo_deepep_fp8_dispatch_followups,
     validate_turbo_fp8_permute,
     validate_turbo_grouped_gemm_with_muon,
     validate_turbo_grouped_gemm_without_padding,
@@ -304,3 +305,14 @@ def test_turbo_deepep_fp8_dispatch_accepts_unpadded_or_fused_experts(overrides):
 def test_turbo_deepep_fp8_dispatch_rejects_unsupported_config(overrides, message):
     with pytest.raises(ValueError, match=message):
         validate_turbo_deepep_fp8_dispatch(_fp8_dispatch_args(**overrides))
+
+
+@pytest.mark.parametrize("option", ["turbo_deepep_fp8_dispatch_bwd", "turbo_deepep_fp8_early_amax"])
+def test_turbo_deepep_fp8_dispatch_followups_require_fp8_dispatch(option):
+    validate_turbo_deepep_fp8_dispatch_followups(
+        SimpleNamespace(turbo_deepep_fp8_dispatch=True, **{option: True})
+    )
+    with pytest.raises(ValueError, match="requires turbo_deepep_fp8_dispatch"):
+        validate_turbo_deepep_fp8_dispatch_followups(
+            SimpleNamespace(turbo_deepep_fp8_dispatch=False, **{option: True})
+        )

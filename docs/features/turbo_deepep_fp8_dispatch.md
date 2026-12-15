@@ -16,7 +16,8 @@ then the experts quantize the permuted rows (an amax pass and a cast over them).
    `QuantizedTensor`, which Turbo's `grouped_gemm_fp8` and `grouped_mlp_fp8` take as their input
    without quantizing it again.
 
-Backward is unchanged: the input gradient is unpermuted and combined in BF16.
+Backward of the dispatch is unchanged: the input gradient is unpermuted and combined in BF16. (The
+backward of the combine, below, is a separate option.)
 
 Numerics: the expert input uses the group's amax instead of the amax of this rank's permuted rows. With
 the same scale the fc1 output is bitwise equal. The group's amax is never smaller than this rank's, so
@@ -54,3 +55,44 @@ turbo_deepep_fp8_dispatch: true
   CI pins); the Primus-Turbo 0.2.0 release does not have them.
 - MaxText has an option of the same name with the same meaning (tokens travel as FP8, gradients stay
   BF16) but 1x128 block scales; this one uses one tensorwise scale per EP group.
+
+## FP8 output-gradient dispatch (`turbo_deepep_fp8_dispatch_bwd`)
+
+The backward of the combine is a DeepEP dispatch of the output gradient, and the backward of the
+unpermute is a permute. Without this option both move BF16 rows, and fc2's FP8 grouped GEMM then runs
+an amax and a cast over the (top-k times larger) permuted gradient. With
+`turbo_deepep_fp8_dispatch_bwd: true` (needs `turbo_deepep_fp8_dispatch: true`) the mirror of the
+forward path runs:
+
+1. The abs-max of the source gradient rows is all-reduced (MAX) over the dispatcher's group (TP × EP).
+2. The rows are cast once to FP8 with that scale, in the recipe's gradient dtype (e5m2 under
+   `fp8: hybrid`, e4m3 under `fp8: e4m3`, where small gradients underflow sooner under a group-wide
+   scale), hidden zero-padded to a multiple of 128.
+3. DeepEP dispatches the FP8 bytes with the forward's cached handle (`_FP8GradDeepEPCombine`).
+4. The received rows are permuted as FP8 bytes (`_FP8GradUnpermute`).
+5. fc2 (`PrimusTurboRowParallelGroupedLinear`, through `grouped_gemm_fp8_tensorwise_fp8_grad`) uses
+   the FP8 gradient as-is for its dgrad and variable-K wgrad. Turbo's fused grouped MLP takes it as
+   well. fc1 keeps Turbo's `grouped_gemm_fp8`.
+
+The combine takes the FP8 path only when its own `token_dispatch` dispatched FP8 (recorded per
+call), so a layer whose dispatch stayed BF16 never gets an FP8 gradient. The dispatcher also checks,
+when it is built, that the Primus-Turbo internals this path calls are there (`FP8GroupedGemmTensorFunc`,
+`_grouped_gemm_fp8_variable_k_impl_wrapper`, `grouped_gemm_fp8_impl` and their keywords), and the
+backward checks the `ctx` fields it reads from Turbo's forward.
+
+Numerics: with the same scale, fc2's dgrad and wgrad are bitwise equal to today's (the cast is
+elementwise). The scale is the EP group's gradient amax instead of this rank's permuted rows', so it is
+never smaller and the gradient differs by that scale only, within the FP8 tensorwise recipe's error.
+
+## Early EP amax (`turbo_deepep_fp8_early_amax`)
+
+`turbo_deepep_fp8_early_amax: true` (needs `turbo_deepep_fp8_dispatch: true`) starts the forward's EP
+amax all-reduce asynchronously from `MoELayer.route` on the MoE layer's input (the pre-MLP norm's
+output), before the router; `token_dispatch` waits for it just before the FP8 cast. The value is the
+same. The pending all-reduce keeps a reference to that input and is used only when the tokens the
+dispatch casts are that input, unchanged (same storage, dtype and element count, no in-place write
+since; a reshape is fine). Otherwise the dispatch stops with an error that says to turn the option
+off: falling back to a second, blocking all-reduce on one rank while the others reuse theirs would
+leave the group with different collectives and hang. Megatron's MoE layer passes the router's input
+to the dispatch unchanged. The hand-off is skipped in evaluation and with `moe_latent_size` (the
+dispatched tokens are then the latent projection of the input).

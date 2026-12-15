@@ -10,6 +10,7 @@ Primus Turbo MoE Dispatcher Patches
 Patches for replacing MoE token dispatcher with PrimusTurbo DeepEP implementation.
 """
 
+import functools
 
 from primus.backends.megatron.patches.turbo.utils import is_primus_turbo_can_patch
 from primus.core.patches import PatchContext, get_args, register_patch
@@ -75,3 +76,38 @@ def patch_moe_dispatcher(ctx: PatchContext):
         f"megatron.core.transformer.moe.moe_layer.MoEFlexTokenDispatcher "
         f"-> {PrimusTurboDeepEPTokenDispatcher.__name__}"
     )
+
+
+def _is_turbo_deepep_fp8_early_amax(ctx: PatchContext) -> bool:
+    args = get_args(ctx)
+    return _is_turbo_deepep_can_patch(ctx) and bool(getattr(args, "turbo_deepep_fp8_early_amax", False))
+
+
+@register_patch(
+    "megatron.turbo.moe_fp8_early_amax",
+    backend="megatron",
+    phase="before_train",
+    description="Start the FP8 dispatch's EP amax all-reduce before the MoE router",
+    condition=_is_turbo_deepep_fp8_early_amax,
+)
+def patch_moe_fp8_early_amax(ctx: PatchContext):
+    """``turbo_deepep_fp8_early_amax``: ``MoELayer.route`` first hands its input (the pre-MLP norm's
+    output) to ``PrimusTurboDeepEPTokenDispatcher.start_fp8_dispatch_amax``, which issues the EP amax
+    all-reduce asynchronously; the dispatch waits on it just before the FP8 cast."""
+    from megatron.core.transformer.moe import moe_layer
+
+    route = moe_layer.MoELayer.route
+    if getattr(route, "_primus_fp8_early_amax", False):
+        return  # applied already: a second wrapper would start a second all-reduce per call
+
+    @functools.wraps(route)
+    def route_with_early_amax(self, hidden_states, *args, **kwargs):
+        # With moe_latent_size the dispatched tokens are the latent projection of this input, not it.
+        start = getattr(self.token_dispatcher, "start_fp8_dispatch_amax", None)
+        if start is not None and self.training and not getattr(self.config, "moe_latent_size", None):
+            start(hidden_states)
+        return route(self, hidden_states, *args, **kwargs)
+
+    route_with_early_amax._primus_fp8_early_amax = True
+    moe_layer.MoELayer.route = route_with_early_amax
+    log_rank_0("[Patch:megatron.turbo.moe_fp8_early_amax]   Patched MoELayer.route")
