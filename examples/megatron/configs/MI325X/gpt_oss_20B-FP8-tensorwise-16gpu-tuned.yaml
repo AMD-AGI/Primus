@@ -1,0 +1,88 @@
+# GPT-OSS-20B FP8 tensorwise on 16 MI325X (2 nodes x 8), tuned: the FP8 pretrain config
+# (gpt_oss_20B-FP8-pretrain.yaml) at global batch 640, sequence 4096, TP1 PP1 EP8, with
+# - micro-batch 8 and no attention mask from the dataloader (the causal flash attention does not
+#   read it);
+# - FP8 tensorwise current scaling, with the LM head in FP8 (fp8_output_proj_tensorwise);
+# - the 8-bit expert weight gather (expert_fp8_param_gather);
+# - FP8 token dispatch through DeepEP, forward and backward, with an early EP-wide amax;
+# - the experts' SwiGLU publishing the FP8 amax, the FP8 expert wgrad and fc1 dgrad on hipBLASLt,
+#   gfx942 grouped-GEMM forward tiles, and the gfx942 attention backward without layout copies;
+# - settings Primus already has: deferred cross-entropy, BF16 gradient reduction, the fused
+#   QK-RMSNorm+RoPE, the fused router, unpadded grouped GEMM, sync-free MoE off, hipBLASLt
+#   online tuning (stage 0).
+# Measured on 2 nodes x 8 MI325X, median of steps 3-50: 6007 ms per step against 8885 ms for
+# gpt_oss_20B-FP8-pretrain.yaml with the same batch, sequence, tokenizer and dropout settings
+# (+47.9 % tokens per second, MFU 0.422 -> 0.625).
+# check_for_nan_in_loss_and_grad stays on: the measured point ran with it off (about 0.2 % of
+# the step), and with it off a NaN gradient norm is not counted and training goes on with a
+# frozen loss.
+# The env block is in this file itself rather than relying on a parent's.
+extends:
+  - gpt_oss_20B-FP8-pretrain.yaml
+env:
+  # hipBLASLt online tuning, stage 0 (see examples/README.md, "HipblasLT Auto Tuning"). Export
+  # PRIMUS_HIPBLASLT_TUNING and PRIMUS_HIPBLASLT_TUNING_STAGE in the launching shell as well: the
+  # launcher's tuning hook reads them there, before this block is applied.
+  PRIMUS_HIPBLASLT_TUNING: "1"
+  PRIMUS_HIPBLASLT_TUNING_STAGE: "0"
+  TE_HIPBLASLT_TUNING_ALGO_COUNT: "50"
+  TE_HIPBLASLT_TUNING_RUN_COUNT: "10"
+modules:
+  pre_trainer:
+    overrides:
+      # benchmark schedule: synthetic data, no tokenizer download, no dropout
+      train_iters: 50
+      mock_data: true
+      tokenizer_type: NullTokenizer
+      vocab_size: 201088
+      hidden_dropout: 0.0
+      attention_dropout: 0.0
+      eval_iters: 0
+      save_interval: 100000
+
+      # batch and layout (16 GPUs: DP 16, EP 8)
+      micro_batch_size: 8
+      global_batch_size: 640
+      seq_length: 4096
+      max_position_embeddings: 4096
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      expert_model_parallel_size: 8
+
+      # data loader: the causal flash attention does not read the mask
+      create_attention_mask_in_dataloader: false
+
+      # FP8: tensorwise current scaling (fp8: hybrid from the parent), LM head in FP8
+      fp8_recipe: tensorwise
+      fp8_output_proj_tensorwise: true
+
+      # 8-bit expert weight gather
+      expert_fp8_param_gather: true
+
+      # loss, gradients, NaN check
+      deferred_cross_entropy: true
+      grad_reduce_in_bf16: true
+      # on (the measured point had it off, about 0.2 % faster); counts and stops on NaN gradients
+      check_for_nan_in_loss_and_grad: true
+
+      # attention and router
+      use_turbo_fused_qk_rmsnorm_rope: true
+      turbo_attn_bwd_no_contiguous: true
+      moe_use_fused_router_with_aux_score: true
+      moe_permute_fusion: true
+
+      # MoE dispatch: FP8 through DeepEP, forward and backward, EP amax started before the router
+      turbo_sync_free_moe_stage: 0
+      turbo_deepep_fp8_dispatch: true
+      turbo_deepep_fp8_dispatch_bwd: true
+      turbo_deepep_fp8_early_amax: true
+
+      # expert grouped GEMM: Turbo's default FP8 kernels, unpadded, wgrad not accumulated in the
+      # epilogue; gfx942 forward tiles, wgrad and fc1 dgrad on hipBLASLt, SwiGLU publishes the amax
+      turbo_grouped_gemm_backend: default
+      turbo_grouped_gemm_without_padding: true
+      turbo_grouped_gemm_wgrad_accum_fusion: false
+      turbo_gg_fp8_gfx942_tuned_configs: true
+      turbo_gg_fp8_wgrad_backend: hipblaslt
+      turbo_gg_fp8_dgrad_backend: hipblaslt
+      turbo_swiglu_fused_amax: true

@@ -34,6 +34,27 @@ python3 benchmark/kernel/optimizer/bench_fused_adamw.py --layers 8 --split 64 --
 ```
 
 
+### Turbo FP8 grouped GEMM tiles on gfx942
+Checks `turbo_gg_fp8_gfx942_tuned_configs` on one MI300X/MI325X at the GPT-OSS-20B expert shapes: the forward kernel's time with Turbo's tiles, the patch's tiles and a few others (interleaved rounds), bitwise equality of the outputs, and forward/backward bitwise equality through Turbo's `grouped_gemm_fp8`. Writes a JSON to `--out`.
+
+```bash
+python3 benchmark/kernel/grouped_gemm/bench_gg_fp8_gfx942_tiles.py --out gg_fp8_gfx942_tiles.json
+```
+
+### Turbo FP8 expert wgrad on hipBLASLt
+Checks `turbo_gg_fp8_wgrad_backend: hipblaslt` on one GPU at the GPT-OSS-20B expert shapes (fc1 N 5760, fc2 N 2880, K 2880, four experts of about 32768 or 40960 rows, HYBRID and E4M3). It times Turbo's Triton variable-K wgrad at beta=0, the hipBLASLt path and its parts, and Turbo's own hipBLASLt variable-K kernel. It sweeps the row chunk and the transpose tile. It checks the outputs against Triton and FP32. It then runs forward and backward through Turbo's `grouped_gemm_fp8` with and without the patch, and reports the extra memory. Writes a JSON to `--out`.
+
+```bash
+python3 benchmark/kernel/grouped_gemm/bench_gg_fp8_wgrad_hipblaslt.py --out gg_fp8_wgrad_hipblaslt.json
+```
+
+### Turbo FP8 expert forward and dgrad on hipBLASLt
+Checks `turbo_gg_fp8_dgrad_backend: hipblaslt` on one GPU at the GPT-OSS-20B expert shapes (fc1 N 5760, fc2 N 2880 padded to 2944, K 2880 padded to 2944, four ragged experts of about 32768 or 40960 rows). It times all four calls (forward and dgrad of fc1 and fc2) on Turbo's Triton kernel (forward at the gfx942 tiles of `turbo_gg_fp8_gfx942_tuned_configs`) and on per-expert `torch._scaled_mm`. It sweeps the row chunk, times the dgrad with the weight copy made per call and cached, and with `--tunableop` the forward under PyTorch TunableOp. It checks the outputs against Triton. It then runs forward and backward through Turbo's `grouped_gemm_fp8` with the patch installed, over 5 micro-batches of one FP8 weight. Writes a JSON to `--out`.
+
+```bash
+python3 benchmark/kernel/grouped_gemm/bench_gg_fp8_dgrad_hipblaslt.py --tunableop --out gg_fp8_dgrad_hipblaslt.json
+```
+
 ### RCCL
 This benchmark evaluates the performance of commonly used communication primitives in large model training, including AllReduce, AllGather, ReduceScatter, Point-to-Point (P2P), and All2All operations.
 

@@ -75,3 +75,33 @@ def patch_moe_dispatcher(ctx: PatchContext):
         f"megatron.core.transformer.moe.moe_layer.MoEFlexTokenDispatcher "
         f"-> {PrimusTurboDeepEPTokenDispatcher.__name__}"
     )
+
+
+def _is_turbo_deepep_fp8_early_amax(ctx: PatchContext) -> bool:
+    args = get_args(ctx)
+    return _is_turbo_deepep_can_patch(ctx) and bool(getattr(args, "turbo_deepep_fp8_early_amax", False))
+
+
+@register_patch(
+    "megatron.turbo.moe_fp8_early_amax",
+    backend="megatron",
+    phase="before_train",
+    description="Start the FP8 dispatch's EP amax all-reduce before the MoE router",
+    condition=_is_turbo_deepep_fp8_early_amax,
+)
+def patch_moe_fp8_early_amax(ctx: PatchContext):
+    """``turbo_deepep_fp8_early_amax``: ``MoELayer.route`` first hands its input (the pre-MLP norm's
+    output) to ``PrimusTurboDeepEPTokenDispatcher.start_fp8_dispatch_amax``, which issues the EP amax
+    all-reduce asynchronously; the dispatch waits on it just before the FP8 cast."""
+    from megatron.core.transformer.moe import moe_layer
+
+    route = moe_layer.MoELayer.route
+
+    def route_with_early_amax(self, hidden_states, *args, **kwargs):
+        start = getattr(self.token_dispatcher, "start_fp8_dispatch_amax", None)
+        if start is not None and self.training and not self.config.moe_latent_size:
+            start(hidden_states)
+        return route(self, hidden_states, *args, **kwargs)
+
+    moe_layer.MoELayer.route = route_with_early_amax
+    log_rank_0("[Patch:megatron.turbo.moe_fp8_early_amax]   Patched MoELayer.route")

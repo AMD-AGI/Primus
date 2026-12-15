@@ -12,9 +12,12 @@ from primus.backends.megatron.patches.args import rocm_arg_validation
 from primus.backends.megatron.patches.args.rocm_arg_validation import (
     ALLOC_CONF_ENVS,
     validate_cross_entropy_exclusivity,
+    validate_turbo_deepep_fp8_dispatch,
+    validate_turbo_deepep_fp8_dispatch_followups,
     validate_turbo_fp8_permute,
     validate_turbo_grouped_gemm_with_muon,
     validate_turbo_grouped_gemm_without_padding,
+    validate_turbo_swiglu_fused_amax,
     warn_turbo_grouped_gemm_without_expandable_segments,
 )
 
@@ -221,3 +224,82 @@ def test_expandable_segments_false_still_warns(captured_warnings, monkeypatch):
 def test_no_turbo_grouped_gemm_does_not_warn(captured_warnings, args):
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     assert captured_warnings == []
+
+
+def _fp8_dispatch_args(**overrides):
+    values = dict(
+        turbo_deepep_fp8_dispatch=True,
+        enable_primus_turbo=True,
+        use_turbo_deepep=True,
+        use_turbo_grouped_gemm=True,
+        turbo_grouped_gemm_without_padding=True,
+        turbo_fused_grouped_gemm=False,
+        turbo_fp8_permute=False,
+    )
+    return SimpleNamespace(**{**values, **overrides})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"turbo_grouped_gemm_without_padding": False, "turbo_fused_grouped_gemm": True}],
+)
+def test_turbo_deepep_fp8_dispatch_accepts_unpadded_or_fused_experts(overrides):
+    validate_turbo_deepep_fp8_dispatch(_fp8_dispatch_args(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"use_turbo_deepep": False}, "requires use_turbo_deepep"),
+        ({"use_turbo_grouped_gemm": False}, "requires use_turbo_grouped_gemm"),
+        ({"turbo_grouped_gemm_without_padding": False}, "Fp8Padding"),
+        ({"turbo_fp8_permute": True}, "turbo_fp8_permute=False"),
+    ],
+)
+def test_turbo_deepep_fp8_dispatch_rejects_unsupported_config(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        validate_turbo_deepep_fp8_dispatch(_fp8_dispatch_args(**overrides))
+
+
+@pytest.mark.parametrize("option", ["turbo_deepep_fp8_dispatch_bwd", "turbo_deepep_fp8_early_amax"])
+def test_turbo_deepep_fp8_dispatch_followups_require_fp8_dispatch(option):
+    validate_turbo_deepep_fp8_dispatch_followups(
+        SimpleNamespace(turbo_deepep_fp8_dispatch=True, **{option: True})
+    )
+    with pytest.raises(ValueError, match="requires turbo_deepep_fp8_dispatch"):
+        validate_turbo_deepep_fp8_dispatch_followups(
+            SimpleNamespace(turbo_deepep_fp8_dispatch=False, **{option: True})
+        )
+
+
+def _swiglu_amax_args(**overrides):
+    args = dict(
+        turbo_swiglu_fused_amax=True,
+        enable_primus_turbo=True,
+        use_turbo_grouped_gemm=True,
+        use_turbo_fused_act_with_probs=True,
+        fp8_recipe="tensorwise",
+    )
+    args.update(overrides)
+    return SimpleNamespace(**args)
+
+
+def test_turbo_swiglu_fused_amax_accepts_supported_config():
+    validate_turbo_swiglu_fused_amax(_swiglu_amax_args())
+    validate_turbo_swiglu_fused_amax(SimpleNamespace(turbo_swiglu_fused_amax=False))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"use_turbo_grouped_gemm": False}, "requires use_turbo_grouped_gemm"),
+        ({"use_turbo_fused_act_with_probs": False}, "requires use_turbo_fused_act_with_probs"),
+        ({"fp8_recipe": "blockwise"}, "fp8_recipe=tensorwise"),
+        ({"turbo_fused_grouped_gemm": True}, "turbo_fused_grouped_gemm=False"),
+        ({"add_bias_linear": True}, "add_bias_linear"),
+        ({"recompute_granularity": "selective", "recompute_modules": ["moe_act"]}, "recompute of moe_act"),
+    ],
+)
+def test_turbo_swiglu_fused_amax_rejects_unsupported_config(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        validate_turbo_swiglu_fused_amax(_swiglu_amax_args(**overrides))

@@ -49,6 +49,10 @@ enable_turbo_attention_float8: false
 # (training, TP=1, SBHD, head_dim supported by the installed Turbo). Layers that do
 # not qualify keep the Megatron path.
 use_turbo_fused_qk_rmsnorm_rope: false
+# gfx942 GQA head-dim-64 BF16 attention backward (Turbo's aiter fmha_v3_bwd path) on the strided
+# q/out/dout/dq/dk/dv instead of contiguous copies; only k and v are copied. Needs use_turbo_attention.
+# Same kernels: dk/dv bitwise equal, dq up to the order of its BF16 atomic adds.
+turbo_attn_bwd_no_contiguous: false
 
 # ===== Parallel Linear =====
 # operator switch
@@ -77,11 +81,50 @@ turbo_grouped_gemm_wgrad_accum_fusion: null
 # combine gradient before un-permute's backward, instead of their topk-times larger permuted
 # copies. Bit-identical. Requires turbo_fused_grouped_gemm and use_turbo_deepep.
 turbo_fp8_permute: false
+# Quantize the router-ordered tokens to FP8 (tensorwise, one amax all-reduced over the EP group)
+# before the DeepEP dispatch, dispatch and permute FP8 bytes, and hand the experts a grouped FP8
+# tensor, so the permuted-row quantize is skipped. The expert-input scale becomes the EP group's
+# instead of this rank's permuted rows'. Backward unchanged (BF16 combine and unpermute).
+# Requires use_turbo_deepep, use_turbo_grouped_gemm, fp8_recipe tensorwise and either
+# turbo_grouped_gemm_without_padding or turbo_fused_grouped_gemm.
+turbo_deepep_fp8_dispatch: false
+# Backward mirror of turbo_deepep_fp8_dispatch: the combine's backward casts the output gradient
+# once on the source rows (tensorwise, e5m2 under hybrid, one amax all-reduced over the EP group),
+# DeepEP dispatches the FP8 rows, they are permuted as FP8 bytes, and the experts' fc2 dgrad and
+# wgrad take them without their own amax and cast. The gradient scale becomes the EP group's.
+# Requires turbo_deepep_fp8_dispatch.
+turbo_deepep_fp8_dispatch_bwd: false
+# Start turbo_deepep_fp8_dispatch's EP amax all-reduce asynchronously on the MoE layer's input,
+# before the router, and wait for it just before the FP8 cast. Same value. Requires
+# turbo_deepep_fp8_dispatch.
+turbo_deepep_fp8_early_amax: false
 # let Turbo grouped GEMMs consume non-aligned expert token counts directly,
 # without TE Fp8Padding/Fp8Unpadding
 turbo_grouped_gemm_without_padding: false
 # fused activation_with_probs to reduce redundant computation
 use_turbo_fused_act_with_probs: false
+# The experts' SwiGLU forward and backward kernels also publish the abs-max of what they store, and
+# the FP8 cast before fc2's forward and fc1's backward takes it instead of re-reading the tensor;
+# fc2 and fc1's backward get FP8 operands. Bit-identical. Requires use_turbo_grouped_gemm,
+# use_turbo_fused_act_with_probs and fp8_recipe tensorwise. docs/features/turbo_swiglu_fused_amax.md
+turbo_swiglu_fused_amax: false
+# gfx942 only: tuned tiles for the forward calls of Turbo's Triton FP8 tensorwise grouped GEMM at
+# the GPT-OSS-20B expert shapes (fc1 256x256x64, fc2 256x128x128). Outputs are bitwise equal.
+# Other calls, shapes and architectures keep Turbo's tiles.
+turbo_gg_fp8_gfx942_tuned_configs: false
+# Backend of the FP8 tensorwise expert wgrad of Turbo's grouped GEMM when it overwrites its output
+# (beta=0, i.e. turbo_grouped_gemm_wgrad_accum_fusion off). default: Turbo's variable-K kernel.
+# hipblaslt: K-contiguous FP8 copies of the expert input and output gradient (same bytes, same
+# scales), then one hipBLASLt FP8 GEMM per expert; equal up to FP32 accumulation order. Extra
+# memory: (N + K) bytes per token row for the copies, during the wgrad only. One host sync per call.
+turbo_gg_fp8_wgrad_backend: default
+# Backend of the FP8 tensorwise expert dgrad of Turbo's grouped GEMM. default: Turbo's Triton kernel.
+# hipblaslt: one hipBLASLt FP8 GEMM per expert on a transposed copy of the FP8 weight, cached per
+# weight tensor (made once per step when the weight is cached across micro-batches); only at the
+# shapes where it is >= 5 % faster on MI325X (GPT-OSS-20B fc1 dgrad). Equal up to FP32 accumulation
+# order. Extra memory: one FP8 weight copy per patched weight (~68 MB per GPT-OSS-20B fc1 layer).
+# One host sync per call.
+turbo_gg_fp8_dgrad_backend: default
 
 # ===== MoE Router =====
 moe_use_fused_router_with_aux_score: false
