@@ -54,6 +54,13 @@ def test_pp4_uneven_block_split_plan_and_equivalence():
     _spawn("pp4_uneven", 4)
 
 
+def test_pp3_first_and_last_stage_of_two_blocks_equals_the_single_process_run():
+    """8 blocks over 3 stages with first_stage_blocks = last_stage_blocks = 2 (2/4/2, balance: cost): step-0 per-micro-batch
+    losses bitwise the one-process run's, every gradient within 1e-6, norm, weights and generator state as in the other cases.
+    """
+    _spawn("pp3_first_last2", 3)
+
+
 def test_pp2_x_dp2_fsdp_stage_roots_equal_the_single_process_run_with_the_policy_defaults():
     """reshard_after_forward false from the perf policy, not hand-set."""
     _spawn("pp2_dp2", 4)
