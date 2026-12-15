@@ -269,6 +269,12 @@ class DiffusersEngine:
             None  #: device bool of the latest sync-free optimizer step
         )
 
+    def aux_loss_scale(self, grad_accum: int) -> float:
+        """The factor ``AuxLossAutoScaler`` sends into a router's auxiliary loss, so that the aux gradient is weighted exactly like the
+        gradient of a micro-batch's main loss (``1 / grad_accum``). A pipeline engine overrides it (its schedule divides again).
+        """
+        return 1.0 / max(1, int(grad_accum))
+
     # ------------------------------------------------------------------ build
     def _require_mesh_when_distributed(self) -> None:
         """Several ranks and no parallel mesh would leave every rank training its own replica: no data-parallel

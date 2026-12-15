@@ -39,6 +39,9 @@ from diffusers.models.transformers.transformer_nucleusmoe_image import (
 )
 from torch import nn
 
+from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+    TokenChoiceMoE,
+)
 from primus.backends.diffusion.diffusers.interface import (
     Capabilities,
     PpPlan,
@@ -226,7 +229,7 @@ def nucleus_stage_kwargs(model, latents, timestep, conditioning):
 @register_model(NucleusMoEImageTransformer2DModel, name="nucleus_moe")
 class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTransformer2DModel):
     INTERFACE_VERSION = 1
-    capabilities = Capabilities(ep=True, pp=True)
+    capabilities = Capabilities(ep=True, pp=True, ep_routers=("expert_choice", "token_choice"))
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter."""
@@ -287,8 +290,31 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
 
     def ep_plan(self):
         """The MoE layers (``img_mlp`` of every block the dense/MoE strategy made a MoE block), found by type so an
-        activation-checkpoint wrapper around a block does not hide them."""
-        return [m for m in self.modules() if isinstance(m, NucleusMoELayer)]
+        activation-checkpoint wrapper around a block does not hide them. A layer swapped to token choice
+        (``to_token_choice``) stays in the plan."""
+        return [m for m in self.modules() if isinstance(m, (NucleusMoELayer, TokenChoiceMoE))]
+
+    def to_token_choice(self, top_k=None, shared_expert=True) -> None:
+        """``primus_diffusion_moe.router: token_choice``: swap every MoE layer to ``NucleusTokenChoiceMoE`` in place (see
+        ``token_choice.py``: the DeepSeek-V3-style preset, ``top_k`` and ``shared_expert`` from the YAML). Idempotent.
+        """
+        from primus.backends.diffusion.diffusers.models.nucleus_image.token_choice import (
+            swap_layer,
+        )
+
+        for layer in self.ep_plan():
+            if isinstance(layer, NucleusMoELayer):
+                swap_layer(layer, top_k, shared_expert)
+
+    def copy_runtime_settings(self, other: "PrimusNucleusMoEImageTransformer") -> None:
+        """The export path rebuilds the stock model from this one's config and loads the gathered weights into it: a token-choice model
+        (``to_token_choice``) has the bias buffers and maybe no shared expert, so ``other`` gets the same swap.
+        """
+        layers = [m for m in self.modules() if isinstance(m, TokenChoiceMoE)]
+        if layers:
+            other.to_token_choice(
+                top_k=layers[0].gate.cfg.top_k, shared_expert=layers[0].shared_expert is not None
+            )
 
     def init_experts(self, seed=None) -> None:
         """Draw every packed expert weight from ``N(0, 0.02)``, one generator per global expert (``seed``, layer, weight,
