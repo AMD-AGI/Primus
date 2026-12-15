@@ -148,7 +148,8 @@ def test_forced_gathers_with_release(sim, monkeypatch):
     masters = optimizer_step(monkeypatch, ranks, 1)
     for rank in ranks:
         rank.groups[0].start_param_sync()  # early uint8 gather in flight
-    forced_gather(ranks)  # the buffers stay until the next optimizer step (a rare path)
+    forced_gather(ranks)
+    assert u8_bytes(ranks) == full(ranks)  # they stay until the next optimizer step (a rare path)
     for rank in ranks:
         for layer, master in zip(rank.layers, masters):
             assert torch.equal(layer["bucket"].param_data, master)
@@ -166,6 +167,20 @@ def test_forced_gathers_with_release(sim, monkeypatch):
     world.gathered.clear()
     assert_caches(forward(ranks, early=True), masters)
     assert [d for d, _ in world.gathered] == ["torch.uint8"] * LAYERS
+
+
+def test_a_second_gather_while_the_uint8_one_is_in_flight_frees_nothing(sim, monkeypatch):
+    """A second, non-forced gather of a group whose uint8 gather is still in flight takes the
+    BFloat16 branch: it must not free the buffers the collective writes (Megatron's own path
+    then refuses the second gather)."""
+    world, ranks = build(sim, True, chained=False)
+    optimizer_step(monkeypatch, ranks, 1)
+    for rank in ranks:
+        rank.groups[0].start_param_sync()  # uint8 gather in flight
+    for rank in ranks:
+        with pytest.raises(AssertionError):
+            rank.groups[0].start_param_sync()
+    assert u8_bytes(ranks) == full(ranks)
 
 
 def test_a_dropped_group_falls_back_with_release(sim, monkeypatch):

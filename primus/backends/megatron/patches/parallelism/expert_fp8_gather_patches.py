@@ -36,15 +36,17 @@ def _installed_and_on() -> bool:
 
 
 def _needs_patch(ctx: PatchContext) -> bool:
-    """Run when the option or its check option is set (the check without the option is refused,
-    not ignored), or when an earlier training of this process left the 8-bit gather on (it is
-    then switched off)."""
+    """Run when the option, its check option or its release option is set (the side options
+    without the option are refused, not ignored), or when an earlier training of this process
+    left the 8-bit gather on (it is then switched off)."""
     return any(get_param(ctx, name, None) for name in _OPTIONS) or _installed_and_on()
 
 
 def validate_expert_fp8_gather(args):
     """Refuse configurations in which something else reads the whole BFloat16 expert weights
     during training, or in which the gather is not Megatron's native bucket-group gather."""
+    if type(getattr(args, "expert_fp8_gather_release_u8", False)) is not bool:
+        raise ValueError("expert_fp8_gather_release_u8 must be true or false.")
     if not getattr(args, "expert_fp8_param_gather", False):
         if getattr(args, "expert_fp8_param_gather_check", 0):
             raise ValueError("expert_fp8_param_gather_check needs expert_fp8_param_gather.")
@@ -113,8 +115,6 @@ def validate_expert_fp8_gather(args):
     check = getattr(args, "expert_fp8_param_gather_check", 0)
     if type(check) is not int or check < 0:
         raise ValueError("expert_fp8_param_gather_check must be a non-negative integer.")
-    if type(getattr(args, "expert_fp8_gather_release_u8", False)) is not bool:
-        raise ValueError("expert_fp8_gather_release_u8 must be true or false.")
 
 
 @register_patch(
@@ -146,7 +146,7 @@ def patch_expert_fp8_gather(ctx: PatchContext):
 def _install_expert_fp8_gather(ctx: PatchContext):
     args = get_args(ctx)
     # Always, before anything else: also on a second training in one process, and for the check
-    # option set without the option.
+    # or the release option set without the option.
     validate_expert_fp8_gather(args)
     if not getattr(args, "expert_fp8_param_gather", False):
         # Off in this training but installed by an earlier one of this process: the wrappers
