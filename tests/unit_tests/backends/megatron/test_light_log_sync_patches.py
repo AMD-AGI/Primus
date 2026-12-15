@@ -12,7 +12,8 @@
   failing rank until the distributed timeout), and a failing flush does not hide the exit.
 * Call-time hooks (MLPerf's RUN_START) run at the training_log call, not when it is written.
 * light_log_sync changes the interval timer only; every other timer keeps Megatron's start/stop.
-* The configurations whose training_log reads trackers the next step refills are refused.
+* The configurations whose training_log reads trackers the next step refills are refused; MoE is one only
+  when its routers record a metric (an auxiliary or z loss), and a metric found in the tracker anyway raises.
 * The bound training_log signature matches Megatron's.
 * On one GPU, Megatron's real training_log logs the same losses bit for bit with the patches off, with
   light_log_sync, and with light_log_sync + light_log_sync_events.
@@ -33,6 +34,7 @@ from primus.backends.megatron.patches.light_log_sync_events_patches import (
     _Entry,
     _flushing_decide_exit,
     _flushing_train,
+    _refuse_recorded_moe_metrics,
 )
 from primus.backends.megatron.patches.training_log import training_log_args
 from primus.backends.megatron.patches.training_log.training_log_args import (
@@ -238,6 +240,39 @@ def test_enabled_condition():
 def test_refuses_trackers_the_next_step_refills(kw):
     with pytest.raises(ValueError, match="cannot be used with"):
         _enabled(_ctx(**kw))
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(moe_router_load_balancing_type="aux_loss"),
+        dict(moe_router_load_balancing_type="seq_aux_loss"),
+        dict(moe_router_load_balancing_type="global_aux_loss"),
+        dict(moe_router_load_balancing_type=["none", "seq_aux_loss"]),
+        dict(moe_router_load_balancing_type="none", moe_z_loss_coeff=1e-3),
+    ],
+)
+def test_refuses_moe_routers_that_record_a_metric(kw):
+    with pytest.raises(ValueError, match="MoE metrics tracker"):
+        _enabled(_ctx(num_experts=8, **kw))
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(moe_router_load_balancing_type="none"),
+        dict(moe_router_load_balancing_type=["none"]),
+        dict(moe_router_load_balancing_type="sinkhorn", moe_z_loss_coeff=None),
+    ],
+)
+def test_moe_routers_that_record_nothing_are_deferred(kw):
+    assert _enabled(_ctx(num_experts=8, **kw)) is True
+
+
+def test_a_metric_in_the_moe_tracker_stops_the_deferred_log():
+    _refuse_recorded_moe_metrics({})
+    with pytest.raises(ValueError, match="load_balancing_loss, z_loss"):
+        _refuse_recorded_moe_metrics({"z_loss": object(), "load_balancing_loss": object()})
 
 
 @pytest.mark.parametrize(

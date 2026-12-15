@@ -110,8 +110,9 @@ light_log_sync: false
 # (an all_reduce, then .item()) is a host sync unless TP=PP=1, where
 # skip_redundant_mp_sync removes it, and train() reads optimizer.get_loss_scale().item()
 # every step. Loss, lr and grad norm are unchanged; per-op timers (timing_log_level >= 1)
-# describe the latest step. Not supported with MoE, MTP, the DSA indexer loss or RL
-# (training_log reads their trackers).
+# describe the latest step. Not supported with MTP, the DSA indexer loss, RL, or MoE
+# routers that record an auxiliary or z loss (training_log reads their trackers); MoE
+# with moe_router_load_balancing_type none and no moe_z_loss_coeff is supported.
 light_log_sync_events: false
 # DDP head buckets (all off by default).
 # ddp_head_bucket_size > 0: cut the first-forward parameters into DDP buckets of

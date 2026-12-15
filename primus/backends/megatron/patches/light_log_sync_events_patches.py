@@ -38,8 +38,12 @@ from global state at the time it runs -- the per-op timers of ``timing_log_level
 describe the most recent step rather than the logged one.
 
 Refused (``ValueError``) where ``training_log`` reports from trackers that the next step's forward refills
-before the deferred call runs: MoE (``num_experts``), MTP (``mtp_num_layers``), the DSA indexer loss and RL
-steps.
+before the deferred call runs: MoE routers that record a metric there (a load-balancing auxiliary loss or the
+z-loss), MTP (``mtp_num_layers``), the DSA indexer loss and RL steps. An MoE model whose routers record
+nothing (``moe_router_load_balancing_type`` without an ``aux_loss`` type and no ``moe_z_loss_coeff``) is
+deferred like a dense one: its MoE metrics tracker stays empty, so there is nothing for ``training_log`` to
+report from it. A ``training_log`` call that finds an entry in the tracker anyway (a router that records
+under another setting) raises instead of logging a value the next forward has already added to.
 
 Hooks that must run at the time of the step's ``training_log`` call rather than when it is written
 (``training_log_args.CALL_TIME_HOOKS``: MLPerf's ``INIT_STOP`` / ``RUN_START``) run at the call.
@@ -71,11 +75,30 @@ _INTERVAL_TIMER = "interval-time"
 _KEY = "megatron.training.light_log_sync_events"
 
 
+def _moe_metrics_recorded(args):
+    """Whether Megatron's routers record a metric in the MoE metrics tracker on every forward: a
+    load-balancing auxiliary loss (``aux_loss``, ``seq_aux_loss``, ``global_aux_loss``) or the z-loss. An
+    unset balancing type is Megatron's default, ``aux_loss``."""
+    balancing = getattr(args, "moe_router_load_balancing_type", "aux_loss")
+    types = balancing if isinstance(balancing, (list, tuple)) else [balancing]
+    return any("aux_loss" in str(t) for t in types) or getattr(args, "moe_z_loss_coeff", None) is not None
+
+
+def _refuse_recorded_moe_metrics(metrics):
+    """Raise when the MoE metrics tracker holds entries: something records a metric on every forward, and the
+    deferred training_log would report it after the next step has added to it."""
+    if metrics:
+        raise ValueError(
+            "light_log_sync_events defers training_log by one step and cannot be used with MoE metrics "
+            f"recorded on every forward ({', '.join(sorted(metrics))})"
+        )
+
+
 def _unsupported(args):
     """Settings whose trackers the next step refills before a deferred training_log reads them."""
     reasons = []
-    if getattr(args, "num_experts", None) is not None:
-        reasons.append("num_experts (MoE metrics tracker)")
+    if getattr(args, "num_experts", None) is not None and _moe_metrics_recorded(args):
+        reasons.append("num_experts with a router auxiliary or z loss (MoE metrics tracker)")
     if getattr(args, "mtp_num_layers", None) is not None:
         reasons.append("mtp_num_layers (MTP loss tracker)")
     if (getattr(args, "dsa_indexer_loss_coeff", None) or 0) > 0:
@@ -305,7 +328,16 @@ def patch_light_log_sync_events(ctx: PatchContext) -> None:
         MT.training_log, get_megatron_args, ctx.extra.get("runtime_state"), get_timers
     )
 
+    moe_metrics = None
+    if getattr(get_args(ctx), "num_experts", None) is not None:
+        from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+
+        def moe_metrics():
+            return get_moe_metrics_tracker().metrics
+
     def training_log(*a, **k):
+        if moe_metrics is not None:
+            _refuse_recorded_moe_metrics(moe_metrics())
         bound = bind_training_log_args(a, k)
         if bound is None:  # a call this patch does not understand runs synchronously, in order
             deferred.flush()
