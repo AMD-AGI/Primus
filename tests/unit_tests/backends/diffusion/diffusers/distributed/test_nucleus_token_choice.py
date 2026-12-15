@@ -319,6 +319,9 @@ def test_loading_a_token_choice_export_is_refused_without_the_router_option_and_
     _load(primus_diffusion_moe=TC)
     _loaded(tmp_path / "good")  # accepted
     (tmp_path / "bare").mkdir()
+    import shutil
+
+    shutil.copy(tmp_path / "good" / "config.json", tmp_path / "bare" / "config.json")
     json.dump(
         {"router": "token_choice", "top_k": 2, "shared_expert": True},
         open(tmp_path / "bare" / TC_MARKER, "w"),
@@ -373,7 +376,7 @@ def test_the_router_init_is_deterministic_per_global_layer_and_independent_of_th
     stock = M.load({"arch": dict(ep_worker.ARCH), "seed": 5})
     assert not torch.equal(stock.ep_plan()[0].gate.weight, full.ep_plan()[0].gate.weight)
     full.to_token_choice()  # the swap moves the weight: the init survives it
-    assert tc.token_choice_moes(full)[0].gate.weight.std() == pytest.approx(0.02, rel=0.1)
+    assert tc.token_choice_moes(full)[0].gate.weight.detach().std() == pytest.approx(0.02, rel=0.1)
 
 
 def test_token_choice_with_lora_is_refused_by_name(fresh_options):
