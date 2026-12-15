@@ -325,7 +325,14 @@ def validate_args_on_rocm(args):
         )
 
         validate_output_wgrad_deferral(args)
-    if getattr(args, "expert_fp8_param_gather", None) or getattr(args, "expert_fp8_param_gather_check", None):
+    if any(
+        getattr(args, name, None)
+        for name in (
+            "expert_fp8_param_gather",
+            "expert_fp8_param_gather_check",
+            "expert_fp8_gather_release_u8",
+        )
+    ):
         from primus.backends.megatron.patches.parallelism.expert_fp8_gather_patches import (
             validate_expert_fp8_gather,
         )

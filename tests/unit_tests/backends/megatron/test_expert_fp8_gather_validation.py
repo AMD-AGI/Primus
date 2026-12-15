@@ -68,6 +68,7 @@ def patch_function(mod):
 def test_the_supported_configuration_is_accepted(mod, monkeypatch):
     mod.validate_expert_fp8_gather(args())
     mod.validate_expert_fp8_gather(args(expert_fp8_param_gather_check=4))
+    mod.validate_expert_fp8_gather(args(expert_fp8_gather_release_u8=True))
     mod.validate_expert_fp8_gather(args(fp8_recipe=types.SimpleNamespace(value="tensorwise")))  # an enum
     mod.validate_expert_fp8_gather(args(expert_fp8_param_gather=False))
     monkeypatch.setenv("ENABLE_SDMA_ALLGATHER", "0")
@@ -109,6 +110,14 @@ def test_the_supported_configuration_is_accepted(mod, monkeypatch):
         (
             dict(expert_fp8_param_gather_check=True),
             "expert_fp8_param_gather_check must be a non-negative integer",
+        ),
+        (
+            dict(expert_fp8_gather_release_u8="true"),
+            "expert_fp8_gather_release_u8 must be true or false",
+        ),
+        (
+            dict(expert_fp8_param_gather=False, expert_fp8_gather_release_u8=True),
+            "expert_fp8_gather_release_u8 needs expert_fp8_param_gather",
         ),
     ],
 )
