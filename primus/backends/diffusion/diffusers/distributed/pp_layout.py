@@ -59,6 +59,9 @@ class PpCosts:
     blocks: Tuple[float, ...]
     prologue: float = 0.0
     epilogue: float = 0.0
+    #: optional, per block: bytes one token moves through the expert-parallel all-to-alls in a forward (dispatch + combine);
+    #: shown in the setup report, not used by the partition
+    a2a_bytes: Tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -392,6 +395,10 @@ def collect_stats(model: Any, plan: Any, blocks: Sequence[Any]) -> PpStats:
                 raise ValueError(
                     f"pp_block_costs() returned {len(given.blocks)} block costs for {len(blocks)} blocks"
                 )
+            if given.a2a_bytes and len(given.a2a_bytes) != len(blocks):
+                raise ValueError(
+                    f"pp_block_costs() returned {len(given.a2a_bytes)} all-to-all sizes for {len(blocks)} blocks"
+                )
             costs, model_costs = given, True
     return PpStats(
         costs, tuple(block_params), sum(p for _, p in pro), sum(p for _, p in epi), tuple(blind), model_costs
@@ -480,9 +487,12 @@ def layout_report(
         state = STATE_BYTES * (dense / max(1, shard) + blind[k] / eshard)
         mem = (state + (0 if reshard_after_forward else GATHERED_BYTES * params[k])) / 1e9
         inflight = "M" if schedule == "gpipe" else f"<={n - k}"
+        a2a = ""
+        if costs.a2a_bytes:
+            a2a = f", all-to-all {sum(costs.a2a_bytes[i] for i in ids) / 1e3:.1f} kB/token"
         lines.append(
             f"  stage {k}: blocks {_ranges(ids)} ({len(ids)}), params {params[k] / 1e9:.3f}B, "
             f"FLOP share {100.0 * cost[k] / total:.1f}%, projected memory {mem:.1f} GB, "
-            f"micro-batches in flight {inflight}"
+            f"micro-batches in flight {inflight}{a2a}"
         )
     return lines

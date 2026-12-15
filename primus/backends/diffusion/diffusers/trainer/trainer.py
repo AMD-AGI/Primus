@@ -586,6 +586,28 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         set_parallel_mesh(pmesh)
         return pmesh
 
+    def _meta_build_mode(self):
+        """``"auto"`` / ``"meta"`` when the model is to be built on the meta device (``pp_size > 1`` and a model whose ``load``
+        takes ``meta``; ``primus_diffusion_pp.build``: ``full`` keeps the whole-model build), else ``False``.
+        """
+        import inspect
+
+        if self.pmesh.dims.pp <= 1:
+            return False
+        from primus.backends.diffusion.diffusers.distributed.pp import build_mode
+
+        mode = build_mode()
+        if mode == "full":
+            return False
+        if "meta" not in inspect.signature(self.registration.primus_cls.load).parameters:
+            if mode == "meta":
+                raise ValueError(
+                    f"primus_diffusion_pp.build: meta is not supported by {self.registration.primus_cls.__name__}.load "
+                    "(use build: auto or full)"
+                )
+            return False
+        return mode
+
     def init(self):
         import torch
 
@@ -609,6 +631,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         if self.pmesh.ep_mesh is not None and self.registration.primus_cls.capabilities.ep:
             ep_axis = self.pmesh.ep_mesh["ep"]  # this rank builds only its experts
             load_kwargs["ep_slice"] = (ep_axis.get_local_rank(), ep_axis.size())
+        meta = self._meta_build_mode()
+        if meta:
+            load_kwargs["meta"] = meta
         model = self.registration.primus_cls.load(
             args.model["config"],
             torch_dtype=torch.float32,  # fp32 masters
