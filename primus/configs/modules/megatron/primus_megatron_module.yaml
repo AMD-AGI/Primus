@@ -102,6 +102,14 @@ expert_fp8_param_gather: false
 # and the whole-tensor quantize, compare the two caches byte for byte on every rank, and raise on a
 # difference.
 expert_fp8_param_gather_check: 0
+# With expert_fp8_param_gather: free each expert bucket group's uint8 gather buffer once the step's
+# first micro-batch has built the group's FP8 weight caches from it, and allocate it again before the
+# next optimizer step's shard quantize. Saves the uint8 copy of the stage's expert weights for the rest
+# of the step (forward of later micro-batches and all backwards); a step whose expert gather is the
+# BFloat16 one frees it at its gather. It stays for the step after a forced gather that finishes a
+# pending 8-bit gather, when a tensor of the group does not build its cache from it, and for a group
+# taken off the 8-bit gather. The arithmetic is unchanged. Refused without expert_fp8_param_gather.
+expert_fp8_gather_release_u8: false
 
 # MoE comm & comp Overlap
 patch_moe_overlap: false

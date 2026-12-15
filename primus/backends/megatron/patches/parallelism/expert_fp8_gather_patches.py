@@ -13,6 +13,10 @@ conditions its bit identity rests on.
 ``expert_fp8_param_gather_check: N`` (tests only): for the first N steps whose expert gather is
 the 8-bit one, the BFloat16 gather and the whole-tensor quantize also run, and the two caches
 are compared byte for byte on every rank; a difference raises.
+
+``expert_fp8_gather_release_u8`` (needs ``expert_fp8_param_gather``): free each expert bucket
+group's uint8 buffer once the step's first micro-batch has built the group's caches from it, and
+allocate it again before the next optimizer step's quantize; the arithmetic is unchanged.
 """
 
 import os
@@ -23,7 +27,7 @@ from primus.core.utils.module_utils import error_rank_0, log_rank_0
 
 _PATCH_KEY = "megatron.ddp.expert_fp8_param_gather"
 _IMPL = "primus.backends.megatron.core.distributed.expert_fp8_gather"
-_OPTIONS = ("expert_fp8_param_gather", "expert_fp8_param_gather_check")
+_OPTIONS = ("expert_fp8_param_gather", "expert_fp8_param_gather_check", "expert_fp8_gather_release_u8")
 
 
 def _installed_and_on() -> bool:
@@ -32,18 +36,22 @@ def _installed_and_on() -> bool:
 
 
 def _needs_patch(ctx: PatchContext) -> bool:
-    """Run when the option or its check option is set (the check without the option is refused,
-    not ignored), or when an earlier training of this process left the 8-bit gather on (it is
-    then switched off)."""
+    """Run when the option, its check option or its release option is set (the side options
+    without the option are refused, not ignored), or when an earlier training of this process
+    left the 8-bit gather on (it is then switched off)."""
     return any(get_param(ctx, name, None) for name in _OPTIONS) or _installed_and_on()
 
 
 def validate_expert_fp8_gather(args):
     """Refuse configurations in which something else reads the whole BFloat16 expert weights
     during training, or in which the gather is not Megatron's native bucket-group gather."""
+    if type(getattr(args, "expert_fp8_gather_release_u8", False)) is not bool:
+        raise ValueError("expert_fp8_gather_release_u8 must be true or false.")
     if not getattr(args, "expert_fp8_param_gather", False):
         if getattr(args, "expert_fp8_param_gather_check", 0):
             raise ValueError("expert_fp8_param_gather_check needs expert_fp8_param_gather.")
+        if getattr(args, "expert_fp8_gather_release_u8", False):
+            raise ValueError("expert_fp8_gather_release_u8 needs expert_fp8_param_gather.")
         return
     recipe = getattr(args, "fp8_recipe", None)
     problems = [
@@ -138,7 +146,7 @@ def patch_expert_fp8_gather(ctx: PatchContext):
 def _install_expert_fp8_gather(ctx: PatchContext):
     args = get_args(ctx)
     # Always, before anything else: also on a second training in one process, and for the check
-    # option set without the option.
+    # or the release option set without the option.
     validate_expert_fp8_gather(args)
     if not getattr(args, "expert_fp8_param_gather", False):
         # Off in this training but installed by an earlier one of this process: the wrappers
@@ -157,7 +165,11 @@ def _install_expert_fp8_gather(ctx: PatchContext):
         raise ValueError("expert_fp8_param_gather requires a Primus-Turbo build with QuantizedTensor.")
 
     # A new training starts clean: no bucket group or module of an earlier model.
-    impl.STATE.reset(enabled=True, check_steps=int(get_param(ctx, "expert_fp8_param_gather_check", 0) or 0))
+    impl.STATE.reset(
+        enabled=True,
+        check_steps=int(get_param(ctx, "expert_fp8_param_gather_check", 0) or 0),
+        release_u8=bool(get_param(ctx, "expert_fp8_gather_release_u8", False)),
+    )
     group_cls = pgb._ParamAndGradBucketGroup
     if not getattr(group_cls.start_param_sync, "_primus_expert_fp8_gather", False):
         group_cls.start_param_sync = impl.make_start_param_sync(group_cls.start_param_sync)
@@ -171,4 +183,7 @@ def _install_expert_fp8_gather(ctx: PatchContext):
         ext._maybe_create_quantized_weight_buffers = impl.make_create_quantized_weight_buffers(
             ext._maybe_create_quantized_weight_buffers, ext
         )
-    log_rank_0(f"Enabled expert FP8 parameter gather: self-check steps={impl.STATE.check_steps}")
+    log_rank_0(
+        f"Enabled expert FP8 parameter gather: self-check steps={impl.STATE.check_steps} "
+        f"release_u8={impl.STATE.release_u8}"
+    )
