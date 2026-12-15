@@ -149,12 +149,12 @@ The following models are pre-optimized for performance on the AMD Instinct MI300
 - Qwen3 32B (SFT / LoRA)
 - GPT-OSS-20B
 - GPT-OSS-120B
-- ZAYA1-8B (BF16 and FP8 mock-data recipes on MI300X, MI325X, and MI355X; FP8 and MI325X added in v26.9; 4-node and 8-node MI325X and MI355X recipes new in v26.11, not covered by this release's QA, which ran the single-node recipes)
+- ZAYA1-8B (BF16 and FP8 mock-data recipes on MI300X, MI325X, and MI355X; FP8 and MI325X added in v26.9; 4-node and 8-node MI325X and MI355X recipes new in v26.11)
 - GLM-5.3-Flash (from v26.9; MI355X BF16 bring-up recipe—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs) for its limits)
 - Inkling (from v26.10; MI355X BF16 and FP8 recipes for the single-node 6-layer Large proxy, plus multi-node recipes for Inkling-Small and the full-depth Large model, which no release's QA has covered yet—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs))
 - MiniMax-M3.1-Flash (from v26.10; MI355X BF16 and FP8 recipes and an 8-layer single-node BF16 proxy, not covered by the v26.10 or v26.11 QA—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs))
-- Muse Spark Open 816B-A42B text decoder (new in v26.11; MI300X and MI355X BF16 pretraining recipes and an MI355X SFT recipe, not covered by this release's QA—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs))
-- HyLo distillation of Llama teachers into 1B hybrid students (new in v26.11; MI300X constructor, stage-1 Enhanced-ILD, stage-2 pure-KL SFT, and evaluation recipes for the all-MLA, all-Mamba-2, all-GDN, and 4MLA12GDN students, not covered by this release's QA—see [HyLo native training](../04-technical-guides/hybrid-models/hylo-native-training.md))
+- Muse Spark Open 816B-A42B text decoder (new in v26.11; MI300X and MI355X BF16 pretraining recipes and an MI355X SFT recipe—see the [model support matrix](../06-developer-guide/model-support-matrix.md#megatron-model-configs))
+- HyLo distillation of Llama teachers into 1B hybrid students (new in v26.11; MI300X constructor, stage-1 Enhanced-ILD, stage-2 pure-KL SFT, and evaluation recipes for the all-MLA, all-Mamba-2, all-GDN, and 4MLA12GDN students—see [HyLo native training](../04-technical-guides/hybrid-models/hylo-native-training.md))
 
 ---
 
