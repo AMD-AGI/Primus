@@ -36,6 +36,17 @@ after the optimizer step waits for the device. The one value the host reads per 
 model chunk is the reduced non-finite flag, when it dispatches the step's first expert
 gather: that gather needs the all-reduce's result on the device in any case.
 
+Releasing the uint8 buffers (``expert_fp8_gather_release_u8``). Each bucket's uint8 buffer is
+read last when the step's first micro-batch places the gathered bytes into the layers' padded
+caches; the caches are copies. With the option on, a bucket group's uint8 buffers lose their
+storage (``untyped_storage().resize_(0)``) once every tensor of the group has built its cache
+from them, and get it back (``_grow``) before the next optimizer step quantizes the rank's shard
+into them. A uint8 gather is dispatched only after that quantize, so every path that reads the
+buffer (the placement, the self-check, the forced gather that finishes a pending uint8 gather)
+finds it allocated; the dispatch grows it as well, so none relies on that order. The bytes that
+no tensor covers (bucket padding) are not re-zeroed: they are gathered but never read. Nothing
+of the arithmetic changes.
+
 The BFloat16 buffer stays allocated. With the option on, the other ranks' parts of it are
 stale between forced synchronous gathers; every path that disables the forward pre-hooks
 (evaluation, checkpointing, weight hashes, shutdown) forces a BFloat16 gather, as with the
@@ -255,10 +266,11 @@ class _State:
     def __init__(self):
         self.reset()
 
-    def reset(self, enabled: bool = False, check_steps: int = 0) -> None:
+    def reset(self, enabled: bool = False, check_steps: int = 0, release_u8: bool = False) -> None:
         """Forget every model (a new training in the same process starts clean)."""
         self.enabled = enabled
         self.check_steps = check_steps
+        self.release_u8 = release_u8  # free the uint8 buffers between the cache build and the next step
         self.u8_step = 0  # the latest step whose expert gather was the 8-bit one
         self.u8_step_checked = False  # ... and whether the self-check covers that step
         self.u8_steps_checked = 0  # how many steps' 8-bit gathers the self-check has covered
@@ -407,6 +419,29 @@ def _setup(optimizer) -> None:
         )
 
 
+def _grow(plans: List[_BucketPlan]) -> None:
+    """Give released uint8 buffers their storage back (contents undefined until written)."""
+    for plan in plans:
+        storage = plan.u8.untyped_storage()
+        if storage.nbytes() != plan.u8.numel():
+            storage.resize_(plan.u8.numel())
+
+
+def _release(plans: List[_BucketPlan]) -> None:
+    for plan in plans:
+        plan.u8.untyped_storage().resize_(0)
+
+
+def _release_if_all_built(group) -> None:
+    """Free the group's uint8 buffers once every tensor of the group has built its cache from
+    them in this step (``expert_fp8_gather_release_u8``)."""
+    gs: Optional[_GroupState] = group.__dict__.get("_primus_fp8_gather")
+    if gs is None or gs.inflight_u8:
+        return
+    if all(e.used for plan in gs.plans for e in plan.entries):
+        _release(gs.plans)
+
+
 def _drop_group(group, why: str) -> None:
     """Take a bucket group off the 8-bit gather for the rest of the run."""
     st = STATE
@@ -449,6 +484,8 @@ def after_optimizer_step(optimizer) -> None:
         torch.distributed.all_reduce(local, op=torch.distributed.ReduceOp.MAX, group=chunk.process_group)
         n = len(entries)
         chunk.nonfinite = local[n:].amax() if n else None
+        for g in chunk.groups:
+            _grow(g._primus_fp8_gather.plans)
         for i, e in enumerate(entries):
             group_max = local[i]
             e.valid = False
@@ -510,6 +547,8 @@ def make_start_param_sync(original):
             # BFloat16 gather.
             gs.fresh = False
             gs.inflight_u8 = False
+            if STATE.release_u8:
+                _release(gs.plans)  # nothing reads them before the next optimizer step grows them
             return original(self, force_sync=False)
 
         assert self.param_gather_handle is None
@@ -517,6 +556,7 @@ def make_start_param_sync(original):
         st.begin_u8_gather()
         group = self.intra_distributed_optimizer_instance_group
         check = st.checking()
+        _grow(gs.plans)
         with _coalescing_manager(group, async_ops=True) as cm:
             for idx, plan in enumerate(gs.plans):
                 pgb.dist_all_gather_func(plan.u8, plan.u8_shard, group=group, async_op=True)
@@ -657,6 +697,8 @@ def make_create_quantized_weight_buffers(original, ext):
                     )
                     warning_rank_all(f"{TAG} {msg}")
                     raise RuntimeError(f"{TAG} {msg}")
+        if st.release_u8:
+            _release_if_all_built(plan.group)
         return rowwise, colwise
 
     _maybe_create_quantized_weight_buffers._primus_expert_fp8_gather = True
