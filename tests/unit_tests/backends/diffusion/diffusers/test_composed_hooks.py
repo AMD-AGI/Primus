@@ -103,6 +103,9 @@ def test_hook_orders_and_discovery(fresh_options):
         ("expert_parallel_fsdp", 390),
         ("fsdp", 400),
         ("ddp", 400),
+        # a meta-built stage is allocated and filled last: after the pipeline trim and the FSDP / DDP wrapping (4xx) that run on the meta
+        # model, before compile (500), which wants real parameters
+        ("meta_materialize", 450),
         ("compile", 500),
     ]
 
