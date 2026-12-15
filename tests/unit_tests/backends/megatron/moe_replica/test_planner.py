@@ -4,13 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""CPU tests of the replica planners and the logical -> physical remap.
+"""CPU tests of the replica planners and the logical -> physical remap."""
 
-Set MOONEP_REF_DIR to a MoonEP checkout to also compare plan_moonep with MoonEP's own torch planning reference
-(tests/planning_reference.py)."""
-
-import importlib.util
-import os
+import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -817,15 +814,23 @@ def test_check_policy_rejects(policy, match):
         prepare(policy, [0, 0, 1, 1])
 
 
-@pytest.mark.skipif(not os.environ.get("MOONEP_REF_DIR"), reason="MOONEP_REF_DIR not set")
-@pytest.mark.parametrize("R,S,K,E,alpha", CASES)
-def test_moonep_matches_reference(R, S, K, E, alpha):
-    path = os.path.join(os.environ["MOONEP_REF_DIR"], "tests", "planning_reference.py")
-    spec = importlib.util.spec_from_file_location("moonep_planning_reference", path)
-    ref = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ref)
-    topk = zipf_topk(R, S, K, E, alpha, seed=8)
-    counts = counts_of(topk, E)
-    ctx = {"rank": 0, "R": R, "E": E, "S": S, "K": K, "NvS_capacity": S * K}
-    want = ref.launch_planning_torch_reference(ctx, topk.int(), counts.int(), return_alloc=True)  # [R, E]
-    assert torch.equal(plan_moonep(counts), want.t().to(torch.int64))
+# Allocations of MoonEP's torch planning reference (MoonshotAI/MoonEP d86fda40, tests/planning_reference.py, MIT
+# License) on the counts of CASES with seed 8, stored with the counts; the fixture names the call that produced them.
+MOONEP_REFERENCE = json.loads(
+    (Path(__file__).parent.parent / "fixtures" / "moonep_planning_reference.json").read_text()
+)
+
+
+@pytest.mark.parametrize(
+    "case", MOONEP_REFERENCE["cases"], ids=lambda c: f"R{c['R']}-E{c['E']}-alpha{c['alpha']}"
+)
+def test_moonep_matches_reference(case):
+    R, E = case["R"], case["E"]
+    counts = torch.tensor(case["counts"], dtype=torch.int64)
+    want = torch.zeros(E, R, dtype=torch.int64)
+    want[torch.arange(E), torch.arange(E) // (E // R)] = counts.sum(dim=0)
+    for e, d, rows in case["moves"]:
+        want[e, d] += rows
+        want[e, e // (E // R)] -= rows
+    assert bool((counts.sum(dim=1) == case["S"] * case["K"]).all())
+    assert torch.equal(plan_moonep(counts), want)
