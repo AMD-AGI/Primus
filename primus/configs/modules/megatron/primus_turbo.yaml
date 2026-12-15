@@ -56,6 +56,13 @@ use_turbo_fused_qk_rmsnorm_rope: false
 # (on gfx1250, fp8_recipe: mxfp8 quantizes only in these linears and in the use_turbo_grouped_gemm experts:
 # TransformerEngine's MXFP8 recipe does not run there)
 use_turbo_gemm: false
+# GPTModel's output layer on the Primus-Turbo GEMMs inside the model's FP8 context: with
+# fp8_recipe tensorwise its logits, input-gradient and weight-gradient GEMMs run as gemm_fp8
+# (current scaling, BF16 logits) instead of BF16. A numerics change. Requires enable_primus_turbo,
+# tensor parallel size 1 and untie_embeddings_and_output_weights; refused with
+# defer_output_wgrad_compute, fp8_output_proj, defer_embedding_wgrad_compute and
+# enable_fused_linear_ce.
+turbo_fp8_output_layer: false
 # Fuse the dense SwiGLU MLP chain (fc1 + GLU + fc2) into Primus-Turbo's
 # FlyDSL MXFP4 dense MLP op. Analog of turbo_fused_grouped_gemm for G=1.
 # Default off; Llama-3.1-8B opts in from the experiment YAML.

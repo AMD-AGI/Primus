@@ -633,6 +633,7 @@ models:
 | `sink_sliding_window` | `0` | Sliding-window size for sink attention (GPT-OSS uses `128`). |
 | `sink_window_even_layers_only` | `true` | Apply the sliding window only to even layers (GPT-OSS pattern). |
 | `use_turbo_gemm` | `false` | Active Turbo GEMM flag for Dense paths. |
+| `turbo_fp8_output_layer` | `false` | *Primus:* build GPTModel's output layer as `PrimusTurboOutputLayer`, so its logits, input-gradient and weight-gradient GEMMs run on Primus-Turbo inside the model's FP8 context (`gemm_fp8` with `fp8_recipe: tensorwise`, BF16 logits) instead of BF16. A numerics change. Requires `enable_primus_turbo`, `tensor_model_parallel_size: 1`, `untie_embeddings_and_output_weights`; refused (the run stops at start-up) with `defer_output_wgrad_compute`, `fp8_output_proj`, `defer_embedding_wgrad_compute`, `enable_fused_linear_ce`. |
 | `use_turbo_parallel_linear` | *(removed)* | Removed—use `use_turbo_gemm`. Passing this key now raises an assertion error (`use_turbo_parallel_linear has been removed; please use use_turbo_gemm instead`). |
 | `use_turbo_grouped_gemm` | `false` | Active Turbo grouped GEMM flag for MoE paths. |
 | `use_turbo_grouped_mlp` | *(removed)* | Removed—use `use_turbo_grouped_gemm`. Passing this key now raises an assertion error (`use_turbo_grouped_mlp has been removed; please use use_turbo_grouped_gemm instead`). |
