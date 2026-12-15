@@ -4,53 +4,156 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""fp8_output_proj_tensorwise: the LM-head predicate, its rebinding, and the class GPTModel builds."""
+"""fp8_output_proj_tensorwise: the registered patch and its condition, the refusals at start, the
+LM-head predicate, its rebinding, and the class GPTModel builds. The first two groups need neither
+Megatron nor TE; the rest skip without them."""
 
 import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
-pytest.importorskip("megatron")
-pytest.importorskip("transformer_engine")
-
-from megatron.core import fp8_utils
-from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
-
+from primus.backends.megatron.patches import (
+    fp8_output_proj_tensorwise_patches as patch_mod,
+)
 from primus.backends.megatron.patches.fp8_output_proj_tensorwise_patches import (
+    check_args,
     make_predicate,
     patch_fp8_output_proj_tensorwise,
 )
-from primus.core.patches import PatchContext
+from primus.core.patches import PatchContext, PatchRegistry
 
 
 def _cfg(fp8="hybrid", fp8_recipe="tensorwise", fp8_output_proj=False):
     return SimpleNamespace(fp8=fp8, fp8_recipe=fp8_recipe, fp8_output_proj=fp8_output_proj)
 
 
-def _ctx(**params):
-    params.setdefault("fp8_output_proj_tensorwise", True)
+def _args(**overrides):
+    values = dict(
+        fp8_output_proj_tensorwise=True,
+        fp8="hybrid",
+        fp8_recipe="tensorwise",
+        model_type="gpt",
+        untie_embeddings_and_output_weights=True,
+        defer_embedding_wgrad_compute=False,
+        mtp_detach_heads=False,
+        enable_fused_linear_ce=False,
+    )
+    values.update(overrides)
+    return values
+
+
+def _ctx(**overrides):
     return PatchContext(
         backend="megatron",
         phase="before_train",
-        extra={"module_config": SimpleNamespace(params=SimpleNamespace(**params))},
+        extra={"module_config": SimpleNamespace(params=SimpleNamespace(**_args(**overrides)))},
     )
 
 
-def test_predicate():
+# ─── Registration and start-time refusals (no Megatron needed) ─────────────────
+
+
+def test_patch_is_registered_for_before_train():
+    patch = PatchRegistry.get(patch_mod._PATCH_KEY)
+    assert patch is not None
+    assert (patch.backend, patch.phase) == ("megatron", "before_train")
+
+
+@pytest.mark.parametrize(
+    "value, enabled",
+    [
+        (True, True),
+        ("true", True),
+        ("1", True),
+        (False, False),
+        ("false", False),
+        ("0", False),
+        (None, False),
+    ],
+)
+def test_condition_reads_the_flag(value, enabled):
+    assert (
+        bool(PatchRegistry.get(patch_mod._PATCH_KEY).condition(_ctx(fp8_output_proj_tensorwise=value)))
+        is enabled
+    )
+
+
+def test_check_args_accepts_the_supported_config(monkeypatch):
+    monkeypatch.delenv("FUSED_LINEAR_CE", raising=False)
+    check_args(SimpleNamespace(**_args()))
+    check_args(SimpleNamespace(**_args(fp8_recipe="Fp8Recipe.tensorwise", model_type=None)))
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"fp8": None}, "needs fp8"),
+        ({"fp8_recipe": "delayed"}, "fp8_recipe: tensorwise"),
+        ({"fp8_recipe": "mxfp8"}, "fp8_recipe: tensorwise"),
+        ({"fp8_recipe": "blockwise"}, "fp8_recipe: tensorwise"),
+        ({"model_type": "deepseek_v4"}, "model_type 'deepseek_v4'"),
+        ({"model_type": "mamba"}, "model_type 'mamba'"),
+        ({"untie_embeddings_and_output_weights": False}, "untie_embeddings_and_output_weights"),
+        ({"defer_embedding_wgrad_compute": True}, "defer_embedding_wgrad_compute"),
+        ({"mtp_detach_heads": True}, "mtp_detach_heads"),
+        ({"enable_fused_linear_ce": True}, "chunked linear cross-entropy"),
+    ],
+)
+def test_check_args_refuses_what_would_not_run_fp8(monkeypatch, overrides, message):
+    monkeypatch.delenv("FUSED_LINEAR_CE", raising=False)
+    with pytest.raises(ValueError, match=message):
+        check_args(SimpleNamespace(**_args(**overrides)))
+
+
+def test_check_args_refuses_the_fused_linear_ce_env(monkeypatch):
+    monkeypatch.setenv("FUSED_LINEAR_CE", "1")
+    with pytest.raises(ValueError, match="chunked linear cross-entropy"):
+        check_args(SimpleNamespace(**_args()))
+
+
+@pytest.mark.parametrize("fp8, recipe", [(None, "tensorwise"), ("hybrid", "delayed"), ("hybrid", "mxfp8")])
+def test_patch_refuses_other_recipes_before_touching_megatron(fp8, recipe):
+    with pytest.raises(ValueError, match="fp8_output_proj_tensorwise needs"):
+        patch_fp8_output_proj_tensorwise(_ctx(fp8=fp8, fp8_recipe=recipe))
+
+
+# ─── Megatron's predicate, its rebinding and the TE head ─────────────────────────
+
+
+@pytest.fixture
+def fp8_utils():
+    pytest.importorskip("megatron.core")
+    from megatron.core import fp8_utils
+
+    if not hasattr(fp8_utils, "is_mxfp8_output_proj_active"):
+        pytest.skip("this Megatron has no is_mxfp8_output_proj_active")
+    return fp8_utils
+
+
+def test_predicate(fp8_utils):
+    from megatron.core.extensions.transformer_engine import HAVE_TE
+
     pred = make_predicate(fp8_utils.is_mxfp8_output_proj_active)
-    assert pred(_cfg())
-    assert pred(_cfg(fp8_recipe=SimpleNamespace(value="tensorwise")))
-    assert pred(_cfg(fp8="e4m3"))
-    assert pred(_cfg(fp8_recipe="mxfp8", fp8_output_proj=True))  # Megatron's own case stays
     assert not pred(_cfg(fp8=None))
     assert not pred(_cfg(fp8_recipe="delayed"))
     assert not pred(_cfg(fp8_recipe="blockwise"))
+    assert pred(_cfg()) is HAVE_TE
+    assert pred(_cfg(fp8_recipe=SimpleNamespace(value="tensorwise"))) is HAVE_TE
+    assert pred(_cfg(fp8="e4m3")) is HAVE_TE
 
 
-def test_patch_rebinds_gpt_model_import(monkeypatch):
+def test_patch_refuses_a_megatron_without_the_predicate(monkeypatch, fp8_utils):
+    monkeypatch.delattr(fp8_utils, "is_mxfp8_output_proj_active")
+    with pytest.raises(RuntimeError, match="is_mxfp8_output_proj_active"):
+        patch_mod.check_environment()
+
+
+def test_patch_rebinds_gpt_model_import(monkeypatch, fp8_utils):
+    pytest.importorskip("transformer_engine")
     import megatron.core.models.gpt.gpt_model as gpt_model
 
+    monkeypatch.setattr(patch_mod, "check_environment", lambda: None)
     original = fp8_utils.is_mxfp8_output_proj_active
     monkeypatch.setattr(fp8_utils, "is_mxfp8_output_proj_active", original)
     monkeypatch.setattr(gpt_model, "is_mxfp8_output_proj_active", original)
@@ -58,7 +161,7 @@ def test_patch_rebinds_gpt_model_import(monkeypatch):
     importer.is_mxfp8_output_proj_active = original
     monkeypatch.setitem(sys.modules, importer.__name__, importer)
 
-    patch_fp8_output_proj_tensorwise(_ctx(fp8="hybrid", fp8_recipe="tensorwise"))
+    patch_fp8_output_proj_tensorwise(_ctx())
 
     patched = fp8_utils.is_mxfp8_output_proj_active
     assert patched is not original
@@ -66,18 +169,15 @@ def test_patch_rebinds_gpt_model_import(monkeypatch):
     assert importer.is_mxfp8_output_proj_active is patched
     assert patched(_cfg())
     # a second run keeps the same predicate (no double wrapping)
-    patch_fp8_output_proj_tensorwise(_ctx(fp8="hybrid", fp8_recipe="tensorwise"))
+    patch_fp8_output_proj_tensorwise(_ctx())
     assert fp8_utils.is_mxfp8_output_proj_active is patched
 
 
-@pytest.mark.parametrize("fp8, recipe", [(None, "tensorwise"), ("hybrid", "delayed"), ("hybrid", "mxfp8")])
-def test_patch_refuses_other_recipes(fp8, recipe):
-    with pytest.raises(ValueError, match="fp8_output_proj_tensorwise needs"):
-        patch_fp8_output_proj_tensorwise(_ctx(fp8=fp8, fp8_recipe=recipe))
-
-
-def test_te_lm_head_accepts_tensorwise_after_patch(monkeypatch):
+def test_te_lm_head_accepts_tensorwise_after_patch(monkeypatch, fp8_utils):
     """The class checks the module predicate in its constructor; its refusals still apply."""
+    pytest.importorskip("transformer_engine")
+    from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
+
     original = fp8_utils.is_mxfp8_output_proj_active
     monkeypatch.setattr(fp8_utils, "is_mxfp8_output_proj_active", original)
     kwargs = dict(input_size=8, output_size=16, config=_cfg(), init_method=lambda w: None)

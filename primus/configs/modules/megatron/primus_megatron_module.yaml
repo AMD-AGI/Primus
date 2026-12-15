@@ -211,20 +211,21 @@ bitwise_clip_scale: false
 # building the dense [vocab, hidden] gradient and adding all of it (untied embeddings, TP 1, no
 # multi-token prediction).
 embedding_rows_grad: false
-
-# ===== FP8 output layer =====
-# Run the GPT output layer (LM head) in FP8 with fp8_recipe: tensorwise, as Megatron's
-# fp8_output_proj does for mxfp8: the head is built as TELMHeadColumnParallelLinear and its
-# forward, dgrad and wgrad GEMMs use per-tensor current scaling. Needs fp8 and fp8_recipe:
-# tensorwise, untied embedding and output weights, and defer_embedding_wgrad_compute off.
-# Changes the numerics of the logits (FP8 rounding of the head's inputs and weight).
-fp8_output_proj_tensorwise: false
 # Hold the gradients of up to K-1 micro-batches per parameter and add K of them into main_grad in
 # one pass (the same additions and roundings in the same order). 0 or 1: off. Costs up to K-1
 # extra BF16 copies of the rank's parameters in memory; K is capped at 8. No effect on parameters
 # whose gradient is accumulated by the GEMM itself (gradient_accumulation_fusion). Checked bit for
 # bit on one GPU only (DP = EP = 1); keep 0 for multi-GPU runs until it is checked there.
 grad_accum_group: 0
+
+# ===== FP8 output layer =====
+# Run the GPT output layer (LM head) in FP8 with fp8_recipe: tensorwise, as Megatron's
+# fp8_output_proj does for mxfp8: the head is built as TELMHeadColumnParallelLinear and its
+# forward, dgrad and wgrad GEMMs use per-tensor current scaling (TE 2.2 or later). Refused at start
+# unless: fp8 with fp8_recipe tensorwise, model_type gpt, untied embedding and output weights, and
+# none of defer_embedding_wgrad_compute, mtp_detach_heads, enable_fused_linear_ce.
+# Changes the numerics of the head: its output (the logits) and its dgrad and wgrad.
+fp8_output_proj_tensorwise: false
 
 # ===== MXFP4 Weight De-oscillation =====
 # Snap weight elements whose MXFP4-quantized value oscillates while the fp32

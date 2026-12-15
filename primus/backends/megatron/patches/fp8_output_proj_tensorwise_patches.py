@@ -11,24 +11,46 @@ context) only when ``is_mxfp8_output_proj_active(config)`` holds, which asks for
 ``fp8_output_proj`` and ``fp8_recipe='mxfp8'``; otherwise the head is the BF16
 ``tensor_parallel.ColumnParallelLinear``. With ``fp8_output_proj_tensorwise`` this patch makes
 the predicate also true for ``fp8`` with ``fp8_recipe='tensorwise'``, so the head's forward, dgrad
-and wgrad GEMMs run in FP8 with per-tensor current scaling (TE's ``Float8CurrentScaling``, through
-Primus's FP8 context when that patch is on). The rest of the class is Megatron's: same parameter
-(``output_layer.weight``), no extra state in the checkpoint, ``main_grad`` accumulation as TE's
-other linears. ``fp8_output_proj`` itself stays off: Megatron's config check ties it to mxfp8.
+and wgrad GEMMs run in FP8 with per-tensor current scaling (TE's ``Float8CurrentScaling``, which
+Megatron's and Primus's ``get_fp8_context`` select for the tensorwise recipe on TE 2.2 or later).
+The rest of the class is Megatron's: same parameter (``output_layer.weight``), no extra state in the
+checkpoint, ``main_grad`` accumulation as TE's other linears. ``fp8_output_proj`` itself stays off:
+Megatron's config check ties it to mxfp8.
 
-The class refuses, when the model is built, what it does not implement: tied embedding and
-output weights (``skip_weight_param_allocation``) and ``defer_embedding_wgrad_compute``.
+The predicate has two readers at the pinned Megatron: ``GPTModel.__init__`` (which head class to
+build) and ``TELMHeadColumnParallelLinear.__init__`` (its own check). Their messages and the NVTX
+range still say MXFP8.
+
+The patch refuses at start what would leave the head in BF16 or fail later with Megatron's
+MXFP8-worded errors: a model other than ``model_type: gpt`` (Primus's own models and the hybrid
+model build their head as a plain ``ColumnParallelLinear``), tied embedding and output weights,
+``defer_embedding_wgrad_compute``, ``mtp_detach_heads``, the chunked linear cross-entropy
+(``enable_fused_linear_ce`` or ``FUSED_LINEAR_CE=1``, which multiplies by the head's weight without
+calling the head), and a Megatron, TE or TE version without the pieces it needs.
 """
 
+import os
+
+from primus.backends.megatron.patches._rebind import rebind_everywhere
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 _PATCH_KEY = "megatron.fp8_output_proj_tensorwise"
+_OPTION = "fp8_output_proj_tensorwise"
 
 
 def _is_tensorwise(config) -> bool:
+    """``fp8_recipe`` is tensorwise: the string, the ``Fp8Recipe`` enum, or the enum's ``str``."""
     recipe = getattr(config, "fp8_recipe", None)
-    return str(getattr(recipe, "value", recipe)).lower() == "tensorwise"
+    return str(getattr(recipe, "value", recipe)).lower().rsplit(".", 1)[-1] == "tensorwise"
+
+
+def _is_on(args) -> bool:
+    """The option is on: ``True``, or a ``"true"`` / ``"1"`` string from an override."""
+    value = getattr(args, _OPTION, False)
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return value is True
 
 
 def make_predicate(original):
@@ -45,24 +67,64 @@ def make_predicate(original):
     return is_fp8_output_proj_active
 
 
+def check_args(args) -> None:
+    """Refuse, at start, the configurations where the head would not run FP8 tensorwise."""
+    if not getattr(args, "fp8", None) or not _is_tensorwise(args):
+        raise ValueError(
+            f"{_OPTION} needs fp8 and fp8_recipe: tensorwise, got "
+            f"fp8={getattr(args, 'fp8', None)!r}, fp8_recipe={getattr(args, 'fp8_recipe', None)!r}"
+        )
+    model_type = getattr(args, "model_type", None) or "gpt"
+    if model_type != "gpt":
+        raise ValueError(
+            f"{_OPTION} builds Megatron GPTModel's LM head in FP8; model_type {model_type!r} builds its own "
+            "BF16 head, so the option would do nothing. Set it to false."
+        )
+    if not getattr(args, "untie_embeddings_and_output_weights", False):
+        raise ValueError(
+            f"{_OPTION} needs untie_embeddings_and_output_weights: true (the FP8 head owns its weight)."
+        )
+    for unsupported in ("defer_embedding_wgrad_compute", "mtp_detach_heads"):
+        if getattr(args, unsupported, False):
+            raise ValueError(f"{_OPTION} does not support {unsupported}; set it to false.")
+    if getattr(args, "enable_fused_linear_ce", False) or os.environ.get("FUSED_LINEAR_CE", "0") == "1":
+        raise ValueError(
+            f"{_OPTION} and the chunked linear cross-entropy (enable_fused_linear_ce / FUSED_LINEAR_CE=1) "
+            "exclude each other: the chunked loss multiplies by the head's weight in BF16 and never runs "
+            "the FP8 head."
+        )
+
+
+def check_environment() -> None:
+    """Refuse a Megatron without the predicate and a TE that cannot run the tensorwise head."""
+    from megatron.core import fp8_utils
+    from megatron.core.extensions.transformer_engine import HAVE_TE
+    from megatron.core.utils import is_te_min_version
+
+    if not hasattr(fp8_utils, "is_mxfp8_output_proj_active"):
+        raise RuntimeError(
+            f"{_OPTION} needs a Megatron-LM with megatron.core.fp8_utils.is_mxfp8_output_proj_active "
+            "(TELMHeadColumnParallelLinear); the one in use predates it."
+        )
+    if not HAVE_TE or not is_te_min_version("2.2.0.dev0"):
+        raise RuntimeError(
+            f"{_OPTION} needs Transformer Engine 2.2 or later (tensorwise current scaling); "
+            "the head would otherwise stay BF16."
+        )
+
+
 @register_patch(
     _PATCH_KEY,
     backend="megatron",
     phase="before_train",
     description="Build the GPT LM head as TELMHeadColumnParallelLinear (FP8) for fp8_recipe tensorwise",
-    condition=lambda ctx: bool(getattr(get_args(ctx), "fp8_output_proj_tensorwise", False)),
+    condition=lambda ctx: _is_on(get_args(ctx)),
 )
 def patch_fp8_output_proj_tensorwise(ctx: PatchContext) -> None:
-    args = get_args(ctx)
-    if not getattr(args, "fp8", None) or not _is_tensorwise(args):
-        raise ValueError(
-            "fp8_output_proj_tensorwise needs fp8 (e4m3 or hybrid) and fp8_recipe: tensorwise, got "
-            f"fp8={getattr(args, 'fp8', None)!r}, fp8_recipe={getattr(args, 'fp8_recipe', None)!r}"
-        )
+    check_args(get_args(ctx))
+    check_environment()
 
     from megatron.core import fp8_utils
-
-    from primus.backends.megatron.patches._rebind import rebind_everywhere
 
     current = fp8_utils.is_mxfp8_output_proj_active
     if getattr(current, "_primus_fp8_output_proj_tensorwise", False):
