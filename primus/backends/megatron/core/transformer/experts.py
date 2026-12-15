@@ -100,6 +100,8 @@ class PrimusGroupedMLP(TEGroupedMLP):
         # zero-padding fallback only when the no-padding path is not enabled.
         self.turbo_grouped_gemm_without_padding = getattr(args, "turbo_grouped_gemm_without_padding", False)
         self.turbo_fused_grouped_gemm = getattr(args, "turbo_fused_grouped_gemm", False)
+        # SwiGLU publishes abs-max partials; fc2 / fc1's backward get FP8 operands (swiglu_fused_amax.py)
+        self.turbo_swiglu_fused_amax = getattr(args, "turbo_swiglu_fused_amax", False)
         if self.turbo_fused_grouped_gemm:
             self._check_turbo_fused_grouped_gemm_contract()
 
@@ -224,6 +226,28 @@ class PrimusGroupedMLP(TEGroupedMLP):
         permuted_probs: torch.Tensor,
         tokens_per_experts: Union[torch.Tensor, None] = None,
     ):
+        if (
+            self.turbo_swiglu_fused_amax
+            and bias_parallel is None
+            and self.activation_func == F.silu
+            and self.config.gated_linear_unit
+            and self.config.glu_linear_offset == 0.0
+        ):
+            from primus.backends.megatron.core.fusions.swiglu_fused_amax import (
+                swiglu_fp8_dtypes,
+                swiglu_with_probs_fp8,
+            )
+
+            dtypes = swiglu_fp8_dtypes()
+            if dtypes is not None:
+                probs_1d = permuted_probs.squeeze(-1) if permuted_probs.dim() == 2 else permuted_probs
+                return swiglu_with_probs_fp8(
+                    intermediate_parallel,
+                    probs_1d,
+                    tokens_per_experts,
+                    self.config.activation_func_clamp_value,
+                    *dtypes,
+                )
         if self.use_turbo_fused_act_with_probs:
             from primus.backends.megatron.core.extensions.primus_turbo import (
                 fused_bias_act_with_probs,
