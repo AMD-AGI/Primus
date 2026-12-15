@@ -216,7 +216,7 @@ Presets: `primus/configs/models/maxtext/`. Examples: `examples/maxtext/configs/M
 
 For `deepseek_v2_16B`, `gemma4_26B` and `qwen3_30B_A3B`, the `bf16` examples (and the `fp8` examples on MI355X) are dropless MoE recipes on the Primus-Turbo grouped GEMM; the previous recipes ship next to them as `<model>-<precision>-token_dropping-pretrain.yaml`. See [JAX MaxText training → Dropless MoE recipes](../02-user-guide/jax-maxtext-training.md#dropless-moe-recipes-primus-turbo-grouped-gemm).
 
-The DeepEP examples (`<model>-<precision>-deepep-pretrain.yaml` and the forced-balanced-routing `-deepep-balanced-` benchmark variants on MI355X, in BF16 and FP8; `qwen3_235B_A22B-bf16-deepep-{2,4}nodes-pretrain.yaml` on MI325X) run the MoE layers with Primus-Turbo's DeepEP dispatch and combine, one process per GPU. They are new in v26.11 and were not covered by the v26.11 QA. See [DeepEP expert parallelism for JAX MaxText](../04-technical-guides/jax-maxtext-deepep.md).
+The DeepEP examples (`<model>-<precision>-deepep-pretrain.yaml` and the forced-balanced-routing `-deepep-balanced-` benchmark variants on MI355X, in BF16 and FP8; `qwen3_235B_A22B-bf16-deepep-{2,4}nodes-pretrain.yaml` on MI325X) run the MoE layers with Primus-Turbo's DeepEP dispatch and combine, one process per GPU. They are new in v26.11. See [DeepEP expert parallelism for JAX MaxText](../04-technical-guides/jax-maxtext-deepep.md).
 
 **Parallelism:** JAX / MaxText sharding is configured in experiment overrides (for example `ici_fsdp_parallelism`, `ici_data_parallelism`, `dcn_*` in sample experiments). See [MaxText parameters](../03-configuration-reference/maxtext-parameters.md).
 
