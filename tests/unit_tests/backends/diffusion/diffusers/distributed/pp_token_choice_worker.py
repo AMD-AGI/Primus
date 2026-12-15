@@ -13,6 +13,9 @@ scale ``1 / (dp * M)``, the counts of the whole step in the bias update). The ru
 of step 0 (the router weight's gradient carries the aux-loss gradient), the per-layer expert counts (exactly), the selection bias after the
 update (exactly) and the folded ``moe/*`` metrics.
 
+The comparisons are norm-wise (max abs difference against the max abs of the reference tensor, ``rtol`` 1e-6; the weights after the updates 1e-4),
+so one tiny element of a large tensor does not fail them. ``ckpt`` saves and resumes under PP2 x EP2 with token choice, bias included.
+
 Mutants (``mutant`` in a case spec) patch one production behaviour and the case must DETECT the difference instead of passing:
 ``double_scale`` (the aux-loss scale back to ``1 / grad_accum``, divided again by the schedule), ``no_dp_reduce`` (the counts are not
 reduced), and for the mesh cases the reduction over the context-parallel group only, the data-parallel group only, or the world.
@@ -34,7 +37,7 @@ import torch.distributed as dist
 from tests.unit_tests.backends.diffusion.diffusers.distributed import ep_worker as ew
 
 LAYERS, LR, STEPS, SEED, CLIP = ew.LAYERS, ew.LR, 2, ew.SEED, ew.CLIP
-RTOL = 1e-5
+RTOL = 1e-6
 TOP_K, AUX, BIAS = 2, 0.5, 0.02
 
 CASES = {
@@ -51,6 +54,7 @@ CASES = {
         world=4, pp=2, dp_replicate=2, M=2, mutant="no_dp_reduce", expect={"loads", "bias"}
     ),
     "trainer": dict(world=4, trainer=True),
+    "ckpt": dict(world=4, ckpt=True),
     "mesh": dict(world=8, mesh=True),
     "mesh_mutant_cp_only": dict(world=8, mesh=True, mutant="cp_only", expect={"bias"}),
     "mesh_mutant_dp_only": dict(world=8, mesh=True, mutant="dp_only", expect={"bias"}),
@@ -73,8 +77,8 @@ def run(rank, world, port, case, result_dir, device="cpu"):
         components.load_all()
         spec = CASES[case]
         try:
-            if spec.get("trainer"):
-                _trainer_case(rank, world, result_dir)
+            if spec.get("trainer") or spec.get("ckpt"):
+                (_trainer_case if spec.get("trainer") else _ckpt_case)(rank, world, result_dir)
                 found = _Found()
             else:
                 found = _mesh_case(spec) if spec.get("mesh") else _equivalence(spec)
@@ -429,6 +433,85 @@ def _trainer_case(rank, world, result_dir):
     allv = [None] * world
     dist.all_gather_object(allv, [h["moe/load_max_over_mean"] for h in t.loop.history])
     assert all(v == allv[0] for v in allv)
+    dist.barrier()
+
+
+# ------------------------------------------------------------------------------------------------ checkpoint resume
+
+
+def _ckpt_case(rank, world, result_dir):
+    """Save at step 2 from PP2 x EP2 with token choice (the real loop and callback: DCP of the stage-local names, the experts on each
+    stage's expert mesh, the optimizer state and the stage-local ``e_score_correction_bias`` buffers), resume under the same layout from a
+    start whose weights are shifted and whose bias is zeroed: steps 3.. equal the uninterrupted run exactly, bias included.
+    """
+    from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+        TokenChoiceCallback,
+    )
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        build_mesh,
+        resolve_dims,
+    )
+    from primus.backends.diffusion.diffusers.distributed.pp import PipelineEngine
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+    from primus.backends.diffusion.diffusers.engine import EngineConfig
+    from primus.backends.diffusion.diffusers.objectives.flow_matching import (
+        FlowMatchingObjective,
+    )
+    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+    from primus.backends.diffusion.diffusers.trainer import CallableSource, TrainerLoop
+
+    M, spec = 2, dict(pp=2, ep=2)
+    pm = build_mesh(resolve_dims(world, pp=2, ep=2), _DEVICE)
+    out = os.path.join(result_dir, "out")
+
+    def make(steps, directory, save_steps=0):
+        set_parallel_mesh(pm)
+        _load_options(spec, 2, 2)
+        eng = PipelineEngine(
+            ew._module(), EngineConfig(lr=LR, max_grad_norm=CLIP, device=_DEVICE, optimizer_impl="auto")
+        )
+        eng.initialize()
+        obj = FlowMatchingObjective()
+        ext = ExtensionPoints()
+        ext.step_callbacks.append(TokenChoiceCallback())
+        loop = TrainerLoop(
+            eng, obj, CallableSource(lambda i: ew._batch(i * pm.dp_size + pm.dp_rank)), steps=steps, grad_accum=M,
+            save_steps=save_steps, output_dir=directory, seed=SEED + pm.dp_rank, final_save=False, extension_points=ext,
+        )  # fmt: skip
+        eng.bind_pipeline(obj, loop.generator, M)
+        return loop
+
+    def state(loop):
+        tensors, _ = loop.engine.get_per_tensor_param(to_cpu=True, rank0_only=True, dtype=torch.float32)
+        biases = {
+            n: b.clone()
+            for n, b in loop.engine.module.named_buffers()
+            if n.endswith("e_score_correction_bias")
+        }
+        return dict(tensors), biases
+
+    straight = make(3, None)
+    straight.run(resume=False)
+    sp, sb = state(straight)
+    assert any(float(b.abs().max()) > 0 for b in sb.values()) or not sb  # the bias moved (stage 0 holds none)
+    first = make(2, out, save_steps=2)
+    first.run(resume=False)
+    first.engine.wait_for_checkpoint()
+    assert os.path.exists(os.path.join(out, "step_2", "COMPLETE"))
+    dist.barrier()
+    second = make(3, out)
+    with torch.no_grad():
+        for p in second.engine.module.parameters():
+            p.to_local().add_(1.0)
+        for n, b in second.engine.module.named_buffers():
+            if n.endswith("e_score_correction_bias"):
+                b.zero_()
+    second.run(resume=True)
+    assert [h["loss"] for h in second.history] == [h["loss"] for h in straight.history][2:]
+    rp, rb = state(second)
+    assert set(rb) == set(sb) and all(torch.equal(rb[n], sb[n]) for n in sb)
+    if rank == 0:
+        assert set(rp) == set(sp) and all(torch.equal(rp[n], sp[n]) for n in sp)
     dist.barrier()
 
 

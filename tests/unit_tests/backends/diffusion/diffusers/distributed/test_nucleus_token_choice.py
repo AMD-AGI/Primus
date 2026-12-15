@@ -234,3 +234,176 @@ def test_the_export_rebuild_gets_the_same_swap_so_the_gathered_state_loads_stric
     other = type(stock)(**dict(ep_worker.ARCH))
     stock.copy_runtime_settings(other)  # an expert-choice model changes nothing
     assert not tc.token_choice_moes(other)
+
+
+# ---------------------------------------------------------------- export round trip, marker, init, refusals
+
+
+def _tc_model(fresh_options=None):
+    """A random-init token-choice model with non-zero bias buffers (``router: token_choice`` options must be loaded)."""
+    model = _model()
+    model.to_token_choice(top_k=2)
+    for i, m in enumerate(tc.token_choice_moes(model)):
+        m.gate.e_score_correction_bias.copy_(torch.linspace(-0.01, 0.01, ep_worker.EXPERTS) * (i + 1))
+    return model
+
+
+def _loaded(path, **kw):
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer as M,
+    )
+
+    return M.load({"load_from_pretrained_path": str(path)}, **kw)
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_a_token_choice_export_round_trips_through_load_with_marker_bias_and_weights(
+    fresh_options, tmp_path, shared
+):
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER
+
+    _load(primus_diffusion_moe=TC)
+    model = _model()
+    model.to_token_choice(top_k=2, shared_expert=shared)
+    for i, m in enumerate(tc.token_choice_moes(model)):
+        m.gate.e_score_correction_bias.copy_(torch.linspace(-0.01, 0.01, ep_worker.EXPERTS) * (i + 1))
+    model.save_pretrained(tmp_path)
+    import json
+
+    marker = json.load(open(tmp_path / TC_MARKER))
+    assert (marker["router"], marker["top_k"], marker["shared_expert"]) == ("token_choice", 2, shared)
+    want = model.state_dict()
+    got = _loaded(tmp_path)
+    assert all(isinstance(m, ntc.NucleusTokenChoiceMoE) for m in tc.token_choice_moes(got))
+    assert tc.token_choice_moes(got)[0].gate.cfg.top_k == 2
+    assert set(got.state_dict()) == set(want)
+    assert all(torch.equal(got.state_dict()[k], want[k]) for k in want)
+    # with an expert slice: the local rows of the experts, every other tensor and the bias in full
+    for rank in (0, 1):
+        part = _loaded(tmp_path, ep_slice=(rank, 2))
+        for k, v in part.state_dict().items():
+            ref = want[k]
+            if k.endswith(("gate_up_proj", "down_proj")):
+                n = ref.shape[0] // 2
+                ref = ref[rank * n : (rank + 1) * n]
+            assert torch.equal(v, ref), (rank, k)
+
+
+def test_stock_loading_of_a_token_choice_export_loses_the_bias_which_is_why_load_reads_the_marker(
+    fresh_options, tmp_path
+):
+    from diffusers import NucleusMoEImageTransformer2DModel
+
+    _load(primus_diffusion_moe=TC)
+    _tc_model().save_pretrained(tmp_path)
+    stock = NucleusMoEImageTransformer2DModel.from_pretrained(tmp_path)
+    assert not any(
+        "e_score_correction_bias" in k for k in stock.state_dict()
+    )  # silently the expert-choice model
+
+
+def test_loading_a_token_choice_export_is_refused_without_the_router_option_and_without_safetensors(
+    fresh_options, tmp_path
+):
+    import json
+
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER
+
+    _load(primus_diffusion_moe=TC)
+    _tc_model().save_pretrained(tmp_path / "good")
+    _load()
+    with pytest.raises(
+        ValueError, match="is a token-choice export.*set primus_diffusion_moe.router: token_choice"
+    ):
+        _loaded(tmp_path / "good")
+    _load(primus_diffusion_moe=TC)
+    _loaded(tmp_path / "good")  # accepted
+    (tmp_path / "bare").mkdir()
+    json.dump(
+        {"router": "token_choice", "top_k": 2, "shared_expert": True},
+        open(tmp_path / "bare" / TC_MARKER, "w"),
+    )
+    with pytest.raises(ValueError, match="holds no safetensors"):
+        _loaded(tmp_path / "bare")
+    # the YAML wins over the checkpoint's top_k; a shared_expert that disagrees is refused
+    model = _loaded(tmp_path / "good")
+    model.to_token_choice(top_k=3)
+    assert {m.gate.cfg.top_k for m in tc.token_choice_moes(model)} == {3}
+    model.to_token_choice(shared_expert=True)
+    with pytest.raises(ValueError, match="disagrees with the token-choice checkpoint"):
+        model.to_token_choice(shared_expert=False)
+
+
+def test_write_export_writes_the_marker_next_to_the_single_file_export(fresh_options, tmp_path):
+    from primus.backends.diffusion.diffusers.export import writer
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import TC_MARKER
+
+    _load(primus_diffusion_moe=TC)
+    model = _tc_model()
+    engine = SimpleNamespace(
+        get_per_tensor_param=lambda **kw: (iter(model.state_dict().items()), None), _base_model=lambda: model
+    )
+    writer.write_export(engine, str(tmp_path / "tc"))
+    assert (tmp_path / "tc" / TC_MARKER).is_file()
+    _load()
+    ec = _model()
+    engine = SimpleNamespace(
+        get_per_tensor_param=lambda **kw: (iter(ec.state_dict().items()), None), _base_model=lambda: ec
+    )
+    writer.write_export(engine, str(tmp_path / "ec"))
+    assert not (tmp_path / "ec" / TC_MARKER).exists()
+
+
+def test_the_router_init_is_deterministic_per_global_layer_and_independent_of_the_expert_slice(fresh_options):
+    from primus.backends.diffusion.diffusers.distributed.ep import expert_seed
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer as M,
+    )
+
+    _load(primus_diffusion_moe=TC)
+    full = M.load({"arch": dict(ep_worker.ARCH), "seed": 5})
+    sliced = M.load({"arch": dict(ep_worker.ARCH), "seed": 5}, ep_slice=(1, 2))
+    for li, (a, b) in enumerate(zip(full.ep_plan(), sliced.ep_plan())):
+        gen = torch.Generator().manual_seed(expert_seed(5, li, "router", 0))
+        want = torch.empty(a.gate.weight.shape).normal_(0.0, 0.02, generator=gen)
+        assert torch.equal(a.gate.weight, want) and torch.equal(b.gate.weight, want)
+    other = M.load({"arch": dict(ep_worker.ARCH), "seed": 6})
+    assert not torch.equal(other.ep_plan()[0].gate.weight, full.ep_plan()[0].gate.weight)
+    _load()  # expert choice keeps the stock nn.Linear init
+    stock = M.load({"arch": dict(ep_worker.ARCH), "seed": 5})
+    assert not torch.equal(stock.ep_plan()[0].gate.weight, full.ep_plan()[0].gate.weight)
+    full.to_token_choice()  # the swap moves the weight: the init survives it
+    assert tc.token_choice_moes(full)[0].gate.weight.std() == pytest.approx(0.02, rel=0.1)
+
+
+def test_token_choice_with_lora_is_refused_by_name(fresh_options):
+    _load(primus_diffusion_moe=TC)
+    base = dict(ep=1, sharding="zero3", dp_replicate=1, cp=1, quantized=False)
+    ep.validate_ep(lora=False, **base)
+    for degree in (1, 2):
+        with pytest.raises(ValueError, match=r"router: token_choice is refused with LoRA"):
+            ep.validate_ep(**{**base, "ep": degree}, lora=True)
+    _load()
+    ep.validate_ep(lora=True, **base)  # expert choice at ep 1: unchanged
+
+
+def test_token_choice_checkpointing_is_non_reentrant_so_the_recompute_counts_nothing_twice():
+    """Reentrant checkpointing runs the first forward under no_grad, which the gate no longer counts: the AC wrappers must stay non-reentrant."""
+    import inspect
+
+    from primus.backends.diffusion.diffusers.distributed import fsdp
+
+    assert "CheckpointImpl.NO_REENTRANT" in inspect.getsource(fsdp.apply_activation_checkpointing)
+    assert "use_reentrant=False" in inspect.getsource(tc.routed_checkpoint)
+
+
+def test_a_no_grad_forward_counts_nothing_and_a_grad_forward_counts_once():
+    gate = tc.TokenChoiceGate(
+        8, tc.TokenChoiceConfig(num_experts=4, top_k=2, bias_update_factor=0.1, aux_loss_coeff=0.1)
+    )
+    x = torch.randn(6, 8)
+    with torch.no_grad():
+        gate(x)
+    assert gate._cumulative_load is None and gate.last_aux_loss is None
+    gate(x)
+    assert int(gate._cumulative_load.sum()) == 12 and gate.last_aux_loss is not None

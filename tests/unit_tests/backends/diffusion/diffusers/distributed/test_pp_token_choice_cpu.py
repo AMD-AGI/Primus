@@ -55,3 +55,8 @@ def test_trainer_runs_pp2_x_ep2_with_token_choice_end_to_end():
     """setup accepts token_choice with pp_size 2; three steps; the engine's aux scale; the folded moe/* metrics on every rank."""
     detected = worker.spawn_case("trainer")
     assert all(not kinds for kinds in detected.values()), detected
+
+
+def test_checkpoint_saved_under_pp2_x_ep2_with_token_choice_resumes_to_the_uninterrupted_run_with_the_stage_local_bias():
+    detected = worker.spawn_case("ckpt")
+    assert all(not kinds for kinds in detected.values()), detected
