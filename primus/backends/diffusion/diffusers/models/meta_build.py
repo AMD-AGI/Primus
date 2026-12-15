@@ -157,9 +157,24 @@ def checkpoint_files(directory: str) -> Optional[Dict[str, str]]:
     return table
 
 
+def _hub_cache_dir(repo_id: str) -> Optional[str]:
+    """The local snapshot directory of a hub id that is in the HF cache (no network), or ``None``."""
+    if os.path.sep in repo_id and repo_id.count("/") != 1:
+        return None
+    try:
+        from huggingface_hub import snapshot_download
+
+        return snapshot_download(repo_id, local_files_only=True)
+    except Exception:
+        return None
+
+
 def resolve_checkpoint(path: Any, subfolder: Optional[str]) -> Optional[Tuple[str, Dict[str, str]]]:
     """``(directory, files)`` of a local safetensors checkpoint, or ``None`` (a hub id, a ``.bin`` checkpoint)."""
-    directory = os.path.join(str(path), subfolder) if subfolder else str(path)
+    root = str(path)
+    if not os.path.isdir(root):
+        root = _hub_cache_dir(root) or root  # a hub id that is in the local HF cache is a local directory
+    directory = os.path.join(root, subfolder) if subfolder else root
     if not os.path.isdir(directory):
         return None
     files = checkpoint_files(directory)
@@ -197,7 +212,8 @@ def pretrained_on_meta(
                 "is not one (a hub id or a .bin checkpoint): use build: auto or full"
             )
         _LOG.warning(
-            "meta build skipped: %r is not a local safetensors directory; the model is built in full and then trimmed",
+            "meta build NOT used: %r is neither a local safetensors directory nor a hub id in the local cache (or holds only a .bin "
+            "checkpoint); every rank builds the whole model, then trims (primus_diffusion_pp.build: meta refuses this case)",
             str(path),
         )
         return None
@@ -268,8 +284,8 @@ def _own_params(mod: nn.Module) -> bool:
     return any(p is not None for p in mod._parameters.values())
 
 
-def _reconstruct(mod: nn.Module, device: torch.device) -> nn.Module:
-    """A new instance of ``type(mod)`` built on ``device`` from the constructor arguments the module still holds as
+def _reconstruct(mod: nn.Module) -> nn.Module:
+    """A new instance of ``type(mod)`` built on the CPU (as the full build computes its tables; the caller moves them) from the constructor arguments the module still holds as
     attributes of the same names (a rotary table keeps ``theta``, ``axes_dim``, ...)."""
     cls = type(mod)
     kwargs: Dict[str, Any] = {}
@@ -280,10 +296,10 @@ def _reconstruct(mod: nn.Module, device: torch.device) -> nn.Module:
             kwargs[name] = getattr(mod, name)
         elif p.default is inspect.Parameter.empty:
             raise ValueError(
-                f"cannot rebuild {cls.__name__} on {device}: its constructor argument {name!r} is not an attribute of the "
+                f"cannot rebuild {cls.__name__}: its constructor argument {name!r} is not an attribute of the "
                 "module; define reset_buffers() on it"
             )
-    with torch.device(device):
+    with torch.device("cpu"):
         return cls(**kwargs)
 
 
@@ -293,13 +309,23 @@ def _rebuild_holder(mod: nn.Module, device: torch.device) -> None:
     if callable(reset):
         reset()
         return
-    new = _reconstruct(mod, device)
+    new = _reconstruct(
+        mod
+    )  # computed on the CPU like the full build, then moved: bitwise equal on any device
     for key, buf in new._buffers.items():
         if buf is not None:
-            mod._buffers[key] = buf
+            mod._buffers[key] = buf.to(device)
     for key, value in vars(new).items():
         if key not in ("_parameters", "_buffers") and isinstance(value, torch.Tensor) and key in vars(mod):
-            setattr(mod, key, value)
+            setattr(mod, key, value.to(device))
+
+
+def _poison(t: torch.Tensor) -> torch.Tensor:
+    """An unfilled CPU tensor of ``t``'s shape: NaN for floating dtypes, so a value no rule wrote is caught after the init."""
+    shape = tuple(t.shape)
+    if t.dtype.is_floating_point:
+        return torch.full(shape, float("nan"), dtype=t.dtype, device="cpu")
+    return torch.zeros(shape, dtype=t.dtype, device="cpu")
 
 
 def _full_view(mod: nn.Module) -> nn.Module:
@@ -311,18 +337,11 @@ def _full_view(mod: nn.Module) -> nn.Module:
     view._parameters = OrderedDict(
         (
             k,
-            (
-                None
-                if p is None
-                else nn.Parameter(torch.empty(tuple(p.shape), dtype=p.dtype, device="cpu"), p.requires_grad)
-            ),
+            (None if p is None else nn.Parameter(_poison(p), p.requires_grad)),
         )
         for k, p in mod._parameters.items()
     )
-    view._buffers = OrderedDict(
-        (k, None if b is None else torch.empty(tuple(b.shape), dtype=b.dtype, device="cpu"))
-        for k, b in mod._buffers.items()
-    )
+    view._buffers = OrderedDict((k, None if b is None else _poison(b)) for k, b in mod._buffers.items())
     return view
 
 
@@ -330,19 +349,6 @@ def _known_rule(view: nn.Module, gen: torch.Generator) -> bool:
     """Modules of this package and diffusers that have no ``reset_parameters``."""
     kind = type(view).__name__
     with torch.no_grad():
-        if kind == "TokenChoiceGate":
-            # the router weight is NOT drawn here: its init must be the non-meta path's, which the gate owns. Not done yet:
-            # until the gate defines reset_parameters (the token-choice branch makes it explicit) this raises instead of
-            # guessing a distribution that could differ from the pp=1 path.
-            if not callable(getattr(view, "reset_parameters", None)):
-                raise ValueError(
-                    "TokenChoiceGate has no reset_parameters: the meta build will not guess its weight init "
-                    "(it must equal the non-meta path's)"
-                )
-            view.reset_parameters()
-            if view._buffers.get("e_score_correction_bias") is not None:
-                view._buffers["e_score_correction_bias"].zero_()  # selection bias: zeros, as a fresh gate
-            return True
         if kind == "RMSNorm":
             for name, p in view._parameters.items():
                 if p is not None:
@@ -392,10 +398,19 @@ def _init_module(
     elif callable(hook) and hook(name, view, gen):
         pass
     elif callable(getattr(view, "reset_parameters", None)):
-        with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(name_seed(seed, name))
+        with torch.random.fork_rng(
+            devices=[]
+        ):  # the CPU state only; torch.manual_seed would also reseed every CUDA generator
+            torch.default_generator.manual_seed(name_seed(seed, name))
             view.reset_parameters()
     elif not _known_rule(view, gen):
+        if type(view).__name__ == "TokenChoiceGate":
+            # Not done yet: the gate's weight init must be the non-meta path's, which the gate owns; the token-choice branch makes
+            # it explicit (reset_parameters). Until then this raises instead of guessing a distribution.
+            raise ValueError(
+                "TokenChoiceGate has no reset_parameters: the meta build will not guess its weight init "
+                "(it must equal the non-meta path's)"
+            )
         raise ValueError(
             f"{type(model).__name__}: no init rule for the parameters of module {name!r} ({type(mod).__name__}): it has no "
             "reset_parameters and the model's meta_init_module did not handle it"
@@ -403,6 +418,12 @@ def _init_module(
     bias = view._buffers.get("e_score_correction_bias")
     if bias is not None:
         bias.zero_()  # the router's selection bias starts at zero whichever rule drew the weight
+    for key, t in list(view._parameters.items()) + list(view._buffers.items()):
+        if t is not None and t.dtype.is_floating_point and not bool(torch.isfinite(t).all()):
+            raise ValueError(
+                f"{type(model).__name__}: module {name!r} ({type(mod).__name__}) has {key!r} still unset after its init rule "
+                "(the rule did not write every parameter and buffer): extend meta_init_module / reset_parameters"
+            )
     for key in params:
         assign(mod._parameters[key], view._parameters[key].detach())
     with torch.no_grad():
@@ -523,6 +544,12 @@ def materialize(model: nn.Module, device: Any = "cpu") -> nn.Module:
         for n, m in model.named_modules()
         if not _own_params(m) and (_meta_attrs(m) or any(_is_meta(b) for b in m._buffers.values()))
     ]
+    for n, m in holders:
+        if not callable(getattr(m, "reset_buffers", None)) and any(True for _ in m.parameters()):
+            raise ValueError(
+                f"module {n!r} ({type(m).__name__}) holds meta tensors and has parameter-bearing children: it cannot be rebuilt "
+                "from its constructor arguments; define reset_buffers() on it"
+            )
     holder_ids = {id(m) for _, m in holders}
 
     def allocate(t: torch.Tensor) -> torch.Tensor:

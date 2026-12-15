@@ -37,3 +37,11 @@ def test_nucleus_pp2_x_ep2_x_ep_shard2_holds_expert_columns_of_the_full_models_r
 
 def test_nucleus_pp4_x_ep2_with_a_dense_only_first_stage():
     meta_worker.spawn_case("nucleus_pp4_ep2")
+
+
+def test_wan_pp2_x_fsdp3_with_activation_checkpointing_and_uneven_non_empty_shards():
+    meta_worker.spawn_case("wan_pp2_fsdp3_ac")
+
+
+def test_nucleus_pp2_x_ep2_with_activation_checkpointing():
+    meta_worker.spawn_case("nucleus_pp2_ep2_ac")
