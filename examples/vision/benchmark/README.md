@@ -144,14 +144,19 @@ Held-out rooms are never used for training. They are used for one thing: the eva
 Both stages use the same sampler and the same data settings.
 
 - Each sample is a group of **8 photos of one sub-scene** at **518x392** (4:3, the HyperSim aspect), with
-  augmentation. A GPU takes `floor(24 / 8) = 3` samples per step, so the global batch is 3 samples per GPU (24 on
-  8 GPUs). Every image has the same shape, and the held-out batches use it too. The settings are
+  augmentation. Every image has the same shape, and the held-out batches use it too. The settings are
   `data.fixed_num_views` (`FIXED_NUM_VIEWS`) and `data.fixed_resolution`.
-- **The last step of each epoch is smaller.** An epoch is 400 samples drawn from the training scenes
-  (`400 @ HyperSim_Multi`), split evenly over the GPUs, and 400 is not a multiple of the global batch. On 8 GPUs
-  each GPU gets 50 samples per epoch: 16 steps of 3 and one step of 2, so every 17th step has a global batch of 16
-  instead of 24. The MLPerf log's `global_batch_size` is the full-step value; `samples_count` counts the samples
-  actually used.
+- **Global batch size.** `data.global_batch_size` (`GLOBAL_BATCH_SIZE`) is the number of samples per optimizer step
+  over all GPUs; each GPU takes `global_batch_size / (GPUs x gradient_accumulation_steps)` samples per step, which
+  must fit in `max_images_per_gpu` (24 images, so at most 3 samples of 8 photos). Unset, each GPU takes 3 samples, so
+  the global batch is 24 on 8 GPUs. The MLPerf log records it as `global_batch_size`.
+- **Every step is full.** An epoch is 384 samples drawn from the training scenes with replacement
+  (`data.samples_per_epoch`; 400 with the dynamic sampler), split evenly over the GPUs. 384 is 2^7 x 3, so every
+  global batch of the form 2^a or 3 x 2^a up to 384 divides it: 16, 24, 32, 48, 64, 96, 128, 192, 384. On 8 GPUs
+  with the default batch of 24 an epoch is 16 full steps. Startup fails if the per-step batch
+  (`global_batch_size / gradient_accumulation_steps`) does not divide the epoch, so a short last step cannot happen.
+  Reference convergence points should use batch sizes from that list. Held-out batches do not depend on the global
+  batch size.
 - `FIXED_NUM_VIEWS=0` switches back to the paper's dynamic sampler: 2 to 24 photos per sample drawn every step,
   `floor(24 / photos)` samples per GPU (at least 1), an aspect ratio between 0.5 and 2.0 and 100k to 250k pixels.
   The batch size and the step cost then change from step to step, so there is no single global batch size.

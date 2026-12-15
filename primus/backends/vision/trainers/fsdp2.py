@@ -233,7 +233,7 @@ class VisionFSDP2Trainer:
         step_started = time.perf_counter()
         step_images = 0
         # The dynamic sampler draws the same sample count on every rank, so the global count is the local one
-        # times the world size (up to the last, possibly short, batch of an epoch).
+        # times the world size (with the dynamic sampler, up to the last, possibly short, batch of an epoch).
         world = _world()
         if mllogger.enabled:
             self._log_optimizer()

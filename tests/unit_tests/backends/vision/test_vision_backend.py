@@ -539,6 +539,115 @@ def test_fixed_shape_draws_the_same_view_count_every_step():
     assert min(sources) >= 4 and any(count < 8 for count in sources)
 
 
+_FIXED = {"fixed_num_views": 8, "fixed_resolution": [518, 392], "max_images_per_gpu": 24}
+
+
+@pytest.mark.parametrize(
+    "world,gbs,accum",
+    [
+        (8, None, 1),
+        (8, 16, 1),
+        (8, 24, 1),
+        (8, 48, 2),
+        (16, 32, 1),
+        (16, 48, 1),
+        (32, 96, 1),
+        (64, 64, 1),
+        (64, 192, 1),
+        (64, 384, 2),
+    ],
+)
+def test_every_training_step_is_full_on_the_reference_gpu_counts(world, gbs, accum):
+    pytest.importorskip("torch")
+    from primus.backends.vision.data.worldmirror import (
+        _batch_sampler,
+        check_full_steps,
+        global_batch_size,
+        samples_per_epoch,
+        samples_per_gpu,
+    )
+
+    config = dict(_FIXED, global_batch_size=gbs)
+    epoch = samples_per_epoch(config)
+    assert epoch == 384
+    per_gpu = samples_per_gpu(config, world, accum)
+    assert global_batch_size(config, world, accum) == (gbs or 3 * world)
+    check_full_steps(epoch, per_gpu, world)
+    for rank in (0, world - 1):
+        sampler = _batch_sampler(
+            list(range(epoch)),
+            config,
+            shuffle=True,
+            seed=3,
+            num_replicas=world,
+            rank=rank,
+            batch_size=per_gpu,
+        )
+        sizes = [len(batch) for batch in sampler]
+        assert sizes == [per_gpu] * (epoch // world // per_gpu)
+
+
+def test_a_batch_that_does_not_divide_the_epoch_fails_at_startup():
+    from primus.backends.vision.data.worldmirror import (
+        check_full_steps,
+        samples_per_gpu,
+    )
+
+    # 384 does not split evenly over 72 GPUs, so no batch size works there.
+    with pytest.raises(ValueError, match="none does on 72 GPUs"):
+        check_full_steps(384, samples_per_gpu(_FIXED, 72), 72)
+    # The old 400-sample epoch on 8 GPUs: 50 samples per GPU is not a multiple of 3.
+    with pytest.raises(ValueError, match=r"short last step.*\[8, 16, 40, 80, 200, 400\]"):
+        check_full_steps(400, 3, 8)
+    # 24 GPUs x 3 = 72 does not divide 384; the message lists the batch sizes that do.
+    with pytest.raises(ValueError, match=r"\[24, 48, 96, 192, 384\]"):
+        check_full_steps(384, 3, 24)
+
+
+def test_global_batch_size_is_validated():
+    from primus.backends.vision.data.worldmirror import samples_per_gpu
+
+    assert samples_per_gpu(_FIXED, 8) == 3
+    assert samples_per_gpu(dict(_FIXED, global_batch_size=16), 8) == 2
+    assert samples_per_gpu(dict(_FIXED, global_batch_size=48), 8, 2) == 3
+    with pytest.raises(ValueError, match="max_images_per_gpu"):
+        samples_per_gpu(dict(_FIXED, global_batch_size=48), 8, 1)  # 6 samples x 8 views = 48 images
+    with pytest.raises(ValueError, match="not divisible"):
+        samples_per_gpu(dict(_FIXED, global_batch_size=20), 8)
+    with pytest.raises(ValueError, match="fixed input shape"):
+        samples_per_gpu({"max_images_per_gpu": 24, "global_batch_size": 24}, 8)
+
+
+def test_epoch_size_and_held_out_batches_do_not_follow_the_global_batch():
+    pytest.importorskip("torch")
+    from primus.backends.vision.data.worldmirror import (
+        _batch_sampler,
+        _train_expression,
+    )
+
+    assert _train_expression(dict(_FIXED, hypersim_dir="/train")).startswith("384 @ HyperSim_Multi(")
+    assert _train_expression({"hypersim_dir": "/train"}).startswith("400 @ HyperSim_Multi(")
+    assert _train_expression(dict(_FIXED, hypersim_dir="/t", samples_per_epoch=768)).startswith("768 @")
+    # The held-out loader passes no batch_size, so its batches stay at 3 samples whatever the training batch.
+    held_out = _batch_sampler(
+        list(range(48)), dict(_FIXED, global_batch_size=16), shuffle=False, seed=1234, num_replicas=1, rank=0
+    )
+    assert [len(batch) for batch in held_out] == [3] * 16
+
+
+def test_global_batch_settings_reach_the_dataset_config():
+    args = _build(
+        {
+            "model": {"name": "worldmirror", "config": {}},
+            "training": {"gradient_accumulation_steps": 2},
+            "data": {"fixed_num_views": 8, "global_batch_size": 48, "samples_per_epoch": 384},
+        }
+    )
+    config = args.dataset["config"]
+    assert (config["global_batch_size"], config["samples_per_epoch"]) == (48, 384)
+    assert config["gradient_accumulation_steps"] == 2
+
+
 def test_fixed_shape_is_validated_and_off_by_default():
     from primus.backends.vision.data.worldmirror import fixed_shape, samples_per_gpu
 

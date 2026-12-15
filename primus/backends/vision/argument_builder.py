@@ -260,6 +260,8 @@ class VisionArgBuilder:
             "num_pixels_range",
             "fixed_num_views",
             "fixed_resolution",
+            "global_batch_size",
+            "samples_per_epoch",
             "train_datasets",
             "seed",
             "augment",
@@ -323,6 +325,12 @@ class VisionArgBuilder:
             trainer_args["logging_steps"] = metrics["log_freq"]
         if checkpoint.get("resume_from_checkpoint") is not None:
             trainer_args["resume_from_checkpoint"] = checkpoint["resume_from_checkpoint"]
+
+        if model_name == "worldmirror":
+            # global_batch_size = samples per GPU x GPUs x accumulation steps; the loader needs all three.
+            dataset_cfg["gradient_accumulation_steps"] = int(
+                trainer_args.get("gradient_accumulation_steps") or 1
+            )
 
         if trainer_args.get("target_metric") and trainer_args.get("target_value") in (None, ""):
             raise ValueError("training.target_metric is set, so training.target_value is required.")

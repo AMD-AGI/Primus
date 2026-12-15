@@ -29,6 +29,8 @@
 # (higher is better). With a target, a stage stops at the first eval that meets it (MAX steps become a cap) and
 # logs run_stop success; without one it runs its full step count. MLPERF_LOGGING=1 writes
 # <stage>/mlperf_result.log (needs the mlperf-logging package).
+# GLOBAL_BATCH_SIZE: samples per optimizer step over all GPUs (default: 3 per GPU, 24 on 8 GPUs). The per-step part
+# must divide the 384 samples per epoch: 16, 24, 32, 48, 64, 96, 128, 192 or 384.
 # DROP_CACHES: 1 drops the host page cache before each stage, as MLPerf requires for a timed run (default: on when
 # MLPERF_LOGGING is on). It needs root and a writable /proc/sys, and it affects every process on the host. The
 # MLPerf log records cache_clear=true only when the drop succeeded.
@@ -90,7 +92,7 @@ delete_checkpoints() { # delete_checkpoints <dir>: only the known checkpoint fil
         sed 's/^/  removed /' | tee -a "$LOGS/phase.log"
 }
 
-say "bench start: seed=$SEED stage1=$STAGE1_STEPS stage2=$STAGE2_STEPS host=$(hostname)"
+say "bench start: seed=$SEED stage1=$STAGE1_STEPS stage2=$STAGE2_STEPS global_batch=${GLOBAL_BATCH_SIZE:-default} host=$(hostname)"
 
 run_stage 1 "$STAGE1_STEPS" "$BASE_PORT" PRETRAINED_PATH "$PRETRAINED_PATH" eval_geometry_score "$STAGE1_TARGET" || exit 1
 STAGE1_WEIGHTS=$OUT/stage1/model.safetensors

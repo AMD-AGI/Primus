@@ -63,12 +63,18 @@ def _log_submission(mllogger, trainer_args: dict, dataset_config: dict) -> None:
     mllogger.event(c.SUBMISSION_STATUS, os.environ.get("MLPERF_STATUS", c.ONPREM))
     mllogger.event(c.SUBMISSION_PLATFORM, os.environ.get("MLPERF_PLATFORM", f"{world}xGPU"))
     mllogger.event(c.SEED, trainer_args.get("seed"))
-    from primus.backends.vision.data.worldmirror import fixed_shape, samples_per_gpu
+    from primus.backends.vision.data.worldmirror import (
+        fixed_shape,
+        global_batch_size,
+        samples_per_epoch,
+    )
 
     shape = fixed_shape(dataset_config)
     if shape is not None:
         views, width, height = shape
-        mllogger.event(c.GLOBAL_BATCH_SIZE, samples_per_gpu(dataset_config) * world * accum)
+        mllogger.event(c.GLOBAL_BATCH_SIZE, global_batch_size(dataset_config, world, accum))
+        if not dataset_config.get("train_datasets"):
+            mllogger.event("samples_per_epoch", samples_per_epoch(dataset_config))
         mllogger.event("views_per_sample", views)
         mllogger.event("image_resolution", [width, height], metadata={"order": "width_height"})
     else:

@@ -11,6 +11,10 @@ from __future__ import annotations
 import os
 
 _EVAL_DATA_SEED = 1234
+# Training samples drawn per epoch (with replacement). The fixed-shape default is 2^7 x 3, so every
+# global batch of the form 2^a or 3 x 2^a up to 384 divides it and no step is short.
+_DYNAMIC_SAMPLES_PER_EPOCH = 400
+_FIXED_SAMPLES_PER_EPOCH = 384
 
 
 def _transform(dataset_config: dict) -> str:
@@ -44,7 +48,7 @@ def _train_expression(dataset_config: dict) -> str:
     seed = dataset_config.get("seed", os.environ.get("DATA_SEED") or None)
     seed_arg = f", seed={int(seed)}" if seed not in (None, "") else ""
     return (
-        "400 @ HyperSim_Multi(split='train', "
+        f"{samples_per_epoch(dataset_config)} @ HyperSim_Multi(split='train', "
         f"num_views={views}, aug_crop=0.77, transform={_transform(dataset_config)}, "
         f"ROOT={root!r}{seed_arg})"
     )
@@ -95,16 +99,87 @@ def fixed_shape(dataset_config: dict) -> tuple[int, int, int] | None:
     return views, width, height
 
 
-def samples_per_gpu(dataset_config: dict) -> int | None:
-    """Samples in every per-GPU batch with a fixed shape, None when the dynamic sampler varies it."""
+def samples_per_epoch(dataset_config: dict) -> int:
+    configured = dataset_config.get("samples_per_epoch")
+    if configured not in (None, "", 0):
+        return int(configured)
+    return _FIXED_SAMPLES_PER_EPOCH if fixed_shape(dataset_config) else _DYNAMIC_SAMPLES_PER_EPOCH
+
+
+def _world_and_accum(dataset_config: dict, world: int | None, accum: int | None) -> tuple[int, int]:
+    world = int(world if world is not None else os.environ.get("WORLD_SIZE", "1"))
+    accum = int(accum if accum is not None else dataset_config.get("gradient_accumulation_steps") or 1)
+    return max(world, 1), max(accum, 1)
+
+
+def samples_per_gpu(dataset_config: dict, world: int | None = None, accum: int | None = None) -> int | None:
+    """Samples in every per-GPU training batch with a fixed shape, None when the dynamic sampler varies it.
+
+    With ``global_batch_size`` set it is ``global_batch_size / (GPUs x gradient_accumulation_steps)``;
+    otherwise as many samples as fit in ``max_images_per_gpu``.
+    """
     shape = fixed_shape(dataset_config)
+    gbs = dataset_config.get("global_batch_size")
     if shape is None:
+        if gbs not in (None, "", 0):
+            raise ValueError("global_batch_size needs a fixed input shape (fixed_num_views > 0).")
         return None
-    return int(dataset_config.get("max_images_per_gpu", 24)) // shape[0]
+    views = shape[0]
+    max_images = int(dataset_config.get("max_images_per_gpu", 24))
+    if gbs in (None, "", 0):
+        return max_images // views
+    gbs = int(gbs)
+    world, accum = _world_and_accum(dataset_config, world, accum)
+    if gbs % (world * accum):
+        raise ValueError(
+            f"global_batch_size={gbs} is not divisible by {world} GPUs x {accum} accumulation steps."
+        )
+    per_gpu = gbs // (world * accum)
+    if per_gpu * views > max_images:
+        raise ValueError(
+            f"global_batch_size={gbs} needs {per_gpu} samples x {views} views = {per_gpu * views} images per GPU, "
+            f"more than max_images_per_gpu={max_images}. Use more GPUs or gradient accumulation."
+        )
+    return per_gpu
 
 
-def _batch_sampler(dataset, dataset_config: dict, shuffle: bool, seed: int, num_replicas: int, rank: int):
-    """The WorldMirror batch sampler, shared by the training and the held-out loader."""
+def global_batch_size(dataset_config: dict, world: int | None = None, accum: int | None = None) -> int | None:
+    per_gpu = samples_per_gpu(dataset_config, world, accum)
+    if per_gpu is None:
+        return None
+    world, accum = _world_and_accum(dataset_config, world, accum)
+    return per_gpu * world * accum
+
+
+def check_full_steps(epoch_samples: int, per_gpu: int, world: int) -> None:
+    """Raise unless an epoch splits into whole per-GPU batches on every GPU, so no step is short."""
+    if epoch_samples % world or (epoch_samples // world) % per_gpu:
+        valid = [b for b in range(world, epoch_samples + 1, world) if epoch_samples % b == 0]
+        fix = (
+            f"values that do on {world} GPUs: {valid}."
+            if valid
+            else f"none does on {world} GPUs; use a GPU count that divides it, or change samples_per_epoch."
+        )
+        raise ValueError(
+            f"{epoch_samples} samples per epoch over {world} GPUs x {per_gpu} samples per step leaves a short "
+            f"last step every epoch. The global batch per step (global_batch_size / gradient_accumulation_steps) "
+            f"must divide samples_per_epoch={epoch_samples}; {fix}"
+        )
+
+
+def _batch_sampler(
+    dataset,
+    dataset_config: dict,
+    shuffle: bool,
+    seed: int,
+    num_replicas: int,
+    rank: int,
+    batch_size: int | None = None,
+):
+    """The WorldMirror batch sampler, shared by the training and the held-out loader.
+
+    ``batch_size`` fixes the samples per batch (fixed shape only); None fills ``max_images_per_gpu``.
+    """
     from primus.backends.vision.worldmirror.training.data.sampler.dynamic_sampler import (
         DynamicBatchSampler,
         DynamicDistributedSampler,
@@ -140,6 +215,7 @@ def _batch_sampler(dataset, dataset_config: dict, shuffle: bool, seed: int, num_
         aspect_ratio_range=aspect_range,
         num_pixels_range=pixel_range,
         fixed_view_count=views,
+        fixed_batch_size=batch_size if views is not None else None,
     )
 
 
@@ -150,13 +226,18 @@ def build_worldmirror_dataset(dataset_config: dict):
     dataset = eval(  # noqa: S307 - same dataset expression WorldMirror resolves from its config
         expression, _expression_namespace()
     )
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    per_gpu = samples_per_gpu(dataset_config, world)
+    if per_gpu is not None:
+        check_full_steps(len(dataset), per_gpu, world)
     batch_sampler = _batch_sampler(
         dataset,
         dataset_config,
         shuffle=True,
         seed=_data_seed(dataset_config),
-        num_replicas=int(os.environ.get("WORLD_SIZE", "1")),
+        num_replicas=world,
         rank=int(os.environ.get("RANK", "0")),
+        batch_size=per_gpu,
     )
     workers = int(dataset_config.get("num_workers", 4))
     loader = DataLoader(
@@ -198,8 +279,9 @@ def build_worldmirror_eval_dataset(dataset_config: dict, num_batches: int):
     sampler the training loader uses (the fixed shape when one is set, otherwise views 2 to
     ``max_images_per_gpu`` and the same aspect and pixel ranges) run as a single unshuffled replica
     with the eval seed, so the list does not depend on the
-    number of GPUs. The trainer splits it across ranks and reuses it at every eval step. The held-out
-    directory must not share scenes with the training directory.
+    number of GPUs. ``global_batch_size`` does not apply: each held-out batch fills ``max_images_per_gpu``,
+    so the held-out set is the same whatever the training batch. The trainer splits it across ranks and
+    reuses it at every eval step. The held-out directory must not share scenes with the training directory.
     """
     import itertools
 

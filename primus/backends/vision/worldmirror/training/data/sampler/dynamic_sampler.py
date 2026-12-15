@@ -73,6 +73,7 @@ class DynamicBatchSampler(Sampler):
         decay=0.5,
         allview_p=0.2,
         fixed_view_count: Optional[int] = None,
+        fixed_batch_size: Optional[int] = None,
     ):
         """
         Initializes the dynamic batch sampler.
@@ -90,7 +91,12 @@ class DynamicBatchSampler(Sampler):
             allview_p: Probability of using all views as source views (no novel views).
             fixed_view_count: Draw this many images per sample every step instead of a count in
                 [min_view_size, max_view_size]. The range still bounds the source-view split.
+            fixed_batch_size: Put this many samples in every batch instead of as many as fit in
+                max_img_per_gpu.
         """
+        if fixed_batch_size is not None and int(fixed_batch_size) < 1:
+            raise ValueError(f"fixed_batch_size={fixed_batch_size} must be at least 1")
+        self.fixed_batch_size = int(fixed_batch_size) if fixed_batch_size is not None else None
         self.sampler = sampler
         self.seed = int(seed)
         self.min_view_size = min_view_size
@@ -170,6 +176,8 @@ class DynamicBatchSampler(Sampler):
 
     def _batch_size_for(self, view_idxs: int) -> int:
         """Calculate batch_size based on max_img_per_gpu and view count (floor division, minimum 1)."""
+        if self.fixed_batch_size is not None:
+            return self.fixed_batch_size
         bs = int(np.floor(self.max_img_per_gpu / max(1, view_idxs)))
         return max(1, bs)
 
