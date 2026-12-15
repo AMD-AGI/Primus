@@ -1,16 +1,16 @@
 # Muse-Spark-Open-816B-A42B MXFP8 pretraining proxy on ONE MI455X (gfx1250): the precision
 # sibling of muse_spark_816B_A42B-BF16-pretrain-1gpu-proxy.yaml (same shape and MI455X
-# settings; see its header), with MXFP8 (E4M3 data, one E8M0 scale per 32 elements) in the
-# expert grouped GEMMs, which run on Primus-Turbo's MXFP8 grouped GEMM. Transformer Engine's
-# autocast is off for MXFP8 on gfx1250, so the dense linears run BF16, like the master weights,
-# attention, norms and the LM head.
+# settings; see its header), with MXFP8 (E4M3 data, one E8M0 scale per 32 elements along each
+# GEMM's reduction dimension) on the linear GEMMs. Primus-Turbo quantizes, and it has to be one
+# with the gfx1250 MXFP8 GEMMs: TransformerEngine's MXFP8 recipe does not run on gfx1250, so its
+# autocast stays off.
+#   - the dense linears (QKV, attention output, latent projections): Primus-Turbo's gfx1250 MXFP8
+#     GEMM (use_turbo_gemm);
+#   - the expert grouped GEMMs: Primus-Turbo's gfx1250 MXFP8 grouped GEMMs, as its fused grouped
+#     MLP (SwiGLU fused with the quantization; the forward permute fused into it).
+# Master weights, attention, norms and the LM head stay BF16.
 #
-# DO NOT RUN on gfx1250. The start-up check lets this config through, but the one end-to-end
-# run at this expert shape (hidden 8192, latent 4096, 64 experts per GPU) hung the GPU in the
-# first training step, about a second after the grouped GEMM's first launch
-# (AMD-AGI/Primus-Turbo#668, Known issues). The cause is not established.
-#
-# Command, for when the hang is resolved (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
+# Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
 #     --config examples/megatron/configs/MI455X/muse_spark_816B_A42B-MXFP8-pretrain-1gpu-proxy.yaml
 
@@ -32,12 +32,28 @@ modules:
     overrides:
       fp8: e4m3
       fp8_recipe: mxfp8
-      # off since this config was written, when the FlyDSL expert wgrad that adds into main_grad
-      # was BF16-only. Primus-Turbo's gfx1250 MXFP8 grouped GEMM now adds its wgrad into main_grad
-      # too (AMD-AGI/Primus-Turbo#668); not switched on here, as this config must not be run.
-      turbo_grouped_gemm_wgrad_accum_fusion: false
+      # the dense linears on Primus-Turbo's GEMMs, which quantize
+      use_turbo_gemm: true
+      # the expert wgrads add straight into the fp32 main_grad (the gfx1250 MXFP8 grouped wgrad's
+      # beta = 1 epilogue): cheaper than the bf16 wgrad plus the separate add over the whole buffer
+      turbo_grouped_gemm_wgrad_accum_fusion: true
       # Turbo's grouped GEMMs take the unaligned per-expert token counts as they are. With the
       # default per-expert quantization padding the expert row count changes every micro-batch,
       # which recompiles the fixed-shape compiled expert SwiGLU until it hits torch.compile's
       # recompile limit, and the padding reads the counts on the host.
       turbo_grouped_gemm_without_padding: true
+      # the experts' fc1 + SwiGLU + fc2 as Primus-Turbo's fused grouped MLP: the SwiGLU (and its
+      # backward) comes out of one pass with both quantized copies of its result, instead of a
+      # separate SwiGLU pass and quantizer pass over the [tokens, intermediate] activation. Muse's
+      # experts run it with unit probs (the routing prob is applied after post_expert_norm).
+      turbo_fused_grouped_gemm: true
+      # the forward permute goes into the fused MLP's quantizer: the permuted rows are quantized
+      # straight from the dispatched tokens, so the topk-times larger permuted bf16 copy is not
+      # written. Backward: the un-permute hands its gradient over deferred, and post_expert_norm's
+      # backward reads its rows straight from the un-permuted gradient (no permuted copy either).
+      moe_permute_quant_fusion: true
+      moe_backward_permute_quant_fusion: true
+      # the dense MXFP8 wgrads add straight into the fp32 main_grad (the gfx1250 MXFP8 GEMM's beta = 1
+      # epilogue), as the experts' do; gradient_accumulation_fusion stays false for the BF16 LM head
+      # (hipBLASLt's bf16 -> fp32 wgrad is the slow one)
+      turbo_gemm_wgrad_accum_fusion: true

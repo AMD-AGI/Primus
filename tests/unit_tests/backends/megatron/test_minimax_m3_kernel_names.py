@@ -62,4 +62,13 @@ def test_kernel_name_joins_the_tags_it_is_given():
 
     assert kernel_name("msa_fwd") == "msa_fwd"
     assert kernel_name("msa_fwd_w32", "wg4", "", "slse", "", "lean") == "msa_fwd_w32_wg4_slse_lean"
+    assert kernel_name("msa_index_block_max_w32", "lean", "tm") == "msa_index_block_max_w32_lean_tm"
     assert kernel_name("msa_bwd_dkdv", "") == "msa_bwd_dkdv"
+    assert (
+        kernel_name("msa_bwd_dkdv_w32", "step2", "lean", "dlse", "ds", "")
+        == "msa_bwd_dkdv_w32_step2_lean_dlse_ds"
+    )
+    assert (
+        kernel_name("msa_bwd_dkdv_w32", "step2", "lean", "dlse", "kreg2", "ds", "dschunk")
+        == "msa_bwd_dkdv_w32_step2_lean_dlse_kreg2_ds_dschunk"
+    )

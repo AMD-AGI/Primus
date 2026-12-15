@@ -34,7 +34,7 @@ modules:
 
       # training
       max_target_length: 8192
-      per_device_batch_size: 4
+      per_device_batch_size: 5
       remat_policy: "minimal_flash"
 
       # quantization (fp8)

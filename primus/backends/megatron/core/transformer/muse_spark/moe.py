@@ -457,11 +457,42 @@ def _turbo_deepep_dispatcher_cls():
     return PrimusTurboDeepEPTokenDispatcher
 
 
+def _turbo_latent_linear_cls():
+    """``PrimusTurboLinear`` when the dense linears run on Primus-Turbo's GEMMs (``use_turbo_gemm``), else None.
+
+    Megatron builds the MoE latent projections as ``TELinear`` whatever the spec provider says; on gfx1250
+    TransformerEngine's MXFP8 recipe does not run, so they would stay BF16 while ``fp8_recipe: mxfp8`` quantizes the
+    other dense linears."""
+    try:
+        from megatron.training import get_args
+
+        if not getattr(get_args(), "use_turbo_gemm", False):
+            return None
+    except (ImportError, AssertionError):  # no Megatron args (e.g. a unit test)
+        return None
+    from primus.backends.megatron.core.extensions.primus_turbo import PrimusTurboLinear
+
+    return PrimusTurboLinear
+
+
 class MuseSparkMoELayer(MoELayer):
     """MoELayer with Muse Spark latent norms."""
 
     def __init__(self, config, submodules=None, layer_number: Optional[int] = None, *args, **kwargs):
-        super().__init__(config, submodules, layer_number, *args, **kwargs)
+        latent_cls = _turbo_latent_linear_cls()
+        if latent_cls is None:
+            super().__init__(config, submodules, layer_number, *args, **kwargs)
+        else:
+            # MoELayer.__init__ reads moe_layer.TELinear when it builds fc1 / fc2_latent_proj: the same arguments,
+            # parameter names and init order, on Primus-Turbo's linear
+            import megatron.core.transformer.moe.moe_layer as moe_layer_module
+
+            te_linear = moe_layer_module.TELinear
+            moe_layer_module.TELinear = latent_cls
+            try:
+                super().__init__(config, submodules, layer_number, *args, **kwargs)
+            finally:
+                moe_layer_module.TELinear = te_linear
         latent = config.moe_latent_size
         assert latent, "Muse Spark MoE needs moe_latent_size"
         self.pre_expert_norm = MuseSparkCenteredRMSNorm(config, latent, eps=config.layernorm_epsilon)

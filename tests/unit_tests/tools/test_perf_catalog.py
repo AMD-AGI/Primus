@@ -138,16 +138,19 @@ def test_catalog_backend_matches_config_framework():
 
 
 def test_catalog_mlperf_entries_are_recipe_configs():
-    """An `mlperf` entry is the YAML its recipe's config_<GPU>_1x8x1.sh runs
+    """An `mlperf` entry is the YAML its recipe's config_<GPU>_1x8x<n>.sh runs
     (run_batch.sh checks the EXP match before launching): it must sit in
-    examples/mlperf/<benchmark>/configs/, next to a run_with_docker.sh."""
+    examples/mlperf/<benchmark>/configs/, or in the recipe's own folder
+    (flux1), next to a run_with_docker.sh."""
     for gpu, backend, rel_path in _entries():
         if backend != "mlperf":
             continue
         parts = Path(rel_path).parts
-        assert parts[:2] == ("examples", "mlperf") and parts[3] == "configs", f"{gpu}.mlperf: {rel_path}"
+        assert parts[:2] == ("examples", "mlperf") and (
+            len(parts) == 4 or parts[3] == "configs"
+        ), f"{gpu}.mlperf: {rel_path}"
         recipe = REPO_ROOT / "examples" / "mlperf" / parts[2]
         assert (recipe / "run_with_docker.sh").is_file(), f"{gpu}.mlperf: no run_with_docker.sh in {recipe}"
-        assert (
-            recipe / f"config_{gpu}_1x8x1.sh"
-        ).is_file(), f"{gpu}.mlperf: no config_{gpu}_1x8x1.sh in {recipe}"
+        assert list(
+            recipe.glob(f"config_{gpu}_1x8x*.sh")
+        ), f"{gpu}.mlperf: no config_{gpu}_1x8x<n>.sh in {recipe}"

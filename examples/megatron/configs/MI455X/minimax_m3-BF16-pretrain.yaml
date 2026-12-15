@@ -105,10 +105,11 @@ modules:
       # Fusing the wgrad accumulation into the fp32 main_grad was 14-16% slower (15% on the
       # EP4 baseline with 8 micro-batches per step): hipBLASLt picks a 3.7x slower kernel for
       # fp32-output GEMMs on gfx1250. Into the bf16 main_grad it needs an expert grouped GEMM
-      # whose wgrad accumulates: FlyDSL's cannot (Primus-Turbo 0.6.1), and the Triton backend,
-      # which can, costs more than the fusion saves (406.5 vs 372.1 ms on the proxy above).
-      # MegaMoE's expert wgrad kernel accumulates, so the launcher turns the fusion on together
-      # with MegaMoE from two expert-parallel ranks on (GRADIENT_ACCUMULATION_FUSION, README.md).
+      # whose wgrad accumulates: FlyDSL's from Primus-Turbo 0.7.1 (not 0.6.1), or the Triton
+      # backend, which costs more than the fusion saves (406.5 vs 372.1 ms on the proxy above).
+      # The launcher turns the fusion on with MegaMoE, whose expert wgrad kernel accumulates, from
+      # two expert-parallel ranks on, and on one GPU where FlyDSL's accumulates
+      # (GRADIENT_ACCUMULATION_FUSION, README.md).
       gradient_accumulation_fusion: false
       # The check is a norm over every gradient each step: 5 ms at EP4 with 8 layers.
       check_for_nan_in_loss_and_grad: false
@@ -168,6 +169,9 @@ modules:
       # the config the reference run's autotune picks, so the gradient bits do not depend
       # on step-1 timing
       turbo_rmsnorm_bwd_config: [4, 2]
+      # Turbo's RMSNorm in front of TE's linear instead of TE's fused LayerNormLinear, whose RMSNorm
+      # backward is slow at hidden 6144 (the four qkv and three dense fc1 input norms; README.md).
+      use_turbo_norm_te_linear: true
       use_turbo_deepep: false
       moe_shared_expert_overlap: false
 
