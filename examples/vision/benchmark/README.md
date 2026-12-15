@@ -44,13 +44,18 @@ file are 1500, 400 and 10.
 **Quality targets and MLPerf logging.** `STAGE1_TARGET` (a geometry score, lower is better) and `STAGE2_TARGET` (a PSNR
 in dB, higher is better) make a stage stop at the first evaluation that meets its target; the step count becomes a cap
 and the learning-rate schedule keeps its full length. The stage writes a `run_stop` row (`success` or `aborted`) to its
-`metrics.jsonl`. `MLPERF_LOGGING=1` also writes `<stage>/mlperf_result.log` in the MLPerf Training mllog format
-(`init_start` .. `run_stop`, `eval_accuracy` with `samples_count`), which needs the `mlperf-logging` package. No target
-value is decided yet (section 7). The optimizer events come from the built optimizer: `opt_base_learning_rate` is the
-highest group rate (the 2e-4 new-module rate), `opt_adamw_weight_decay` is 0.1, and `opt_param_groups` lists every group
-with its rate, weight decay and parameter count. With `MLPERF_LOGGING=1` the script also drops the host page cache
-before each stage (`DROP_CACHES`, which needs root and affects every process on the host); `cache_clear` is `true` in
-the log only when that succeeded.
+`metrics.jsonl`. A target metric that the evaluation does not produce stops the run at the first evaluation. The
+step-0 baseline evaluation (`eval_at_start`) is only a reference point: it runs before `run_start`, is not in the
+MLPerf log and never counts as meeting the target. `MLPERF_LOGGING=1` also writes `<stage>/mlperf_result.log` in the
+MLPerf Training mllog format (`init_start` .. `run_stop`, `eval_accuracy` with `samples_count`), which needs the
+`mlperf-logging` package; it cannot be combined with `resume_from_checkpoint`. No target value is decided yet
+(section 7). The optimizer events come from the built optimizer: `opt_name`, the AdamW betas and epsilon,
+`opt_base_learning_rate` (the highest group rate, the 2e-4 new-module rate), `opt_adamw_weight_decay` (0.1), and
+`opt_param_groups`, which lists every group with its rate, weight decay and parameter count. `MLPERF_SUBMISSION_ORG`,
+`MLPERF_DIVISION`, `MLPERF_STATUS` and `MLPERF_PLATFORM` set the submission fields (defaults
+`reference_implementation`, `closed`, `onprem` and `<GPUs>xGPU`). With `MLPERF_LOGGING=1` the script also drops the
+host page cache before each stage (`DROP_CACHES`, which needs root and affects every process on the host);
+`cache_clear` is `true` in the log only when that succeeded.
 
 The run script keeps `stage1/metrics.jsonl`, `stage2/metrics.jsonl`, `logs/` and `score.json`. Once `score.json` is
 written it deletes every checkpoint and exported weight; if scoring fails they are kept. Set `KEEP_CHECKPOINTS=1` to
@@ -151,12 +156,16 @@ Both stages use the same sampler and the same data settings.
   must fit in `max_images_per_gpu` (24 images, so at most 3 samples of 8 photos). Unset, each GPU takes 3 samples, so
   the global batch is 24 on 8 GPUs. The MLPerf log records it as `global_batch_size`.
 - **Every step is full.** An epoch is 384 samples drawn from the training scenes with replacement
-  (`data.samples_per_epoch`; 400 with the dynamic sampler), split evenly over the GPUs. 384 is 2^7 x 3, so every
-  global batch of the form 2^a or 3 x 2^a up to 384 divides it: 16, 24, 32, 48, 64, 96, 128, 192, 384. On 8 GPUs
-  with the default batch of 24 an epoch is 16 full steps. Startup fails if the per-step batch
-  (`global_batch_size / gradient_accumulation_steps`) does not divide the epoch, so a short last step cannot happen.
-  Reference convergence points should use batch sizes from that list. Held-out batches do not depend on the global
-  batch size.
+  (`data.samples_per_epoch`; 400 with the dynamic sampler), split evenly over the GPUs. 384 is 2^7 x 3, so the global
+  batches 16, 24, 32, 48, 64, 96, 128, 192 and 384 divide it (256 does not). On 8 GPUs with the default batch of 24
+  an epoch is 16 full steps. Startup fails if `global_batch_size` does not divide the epoch, so an optimizer step is
+  never short and never crosses an epoch, with or without gradient accumulation; the error lists the batch sizes that
+  work on that setup. Reference convergence points should use batch sizes from that list. Held-out batches do not
+  depend on the global batch size.
+- **Which batch sizes fit.** At 8 photos a GPU holds at most 3 samples, so `global_batch_size` can be at most
+  3 x GPUs x `gradient_accumulation_steps`, and it must be a multiple of GPUs x `gradient_accumulation_steps`. Without
+  accumulation that is 16 or 24 on 8 GPUs, up to 48 on 16, 96 on 32 and 192 on 64. Larger batches need more GPUs or
+  `training.gradient_accumulation_steps` (the shipped configs use 1).
 - `FIXED_NUM_VIEWS=0` switches back to the paper's dynamic sampler: 2 to 24 photos per sample drawn every step,
   `floor(24 / photos)` samples per GPU (at least 1), an aspect ratio between 0.5 and 2.0 and 100k to 250k pixels.
   The batch size and the step cost then change from step to step, so there is no single global batch size.
@@ -170,9 +179,10 @@ Both stages use the same sampler and the same data settings.
 
 **Held-out evaluation** runs every 10 steps with no gradients, on **one fixed list of 16 batches**
 (`training.eval_total_batches`) of the held-out volumes. Every GPU builds the same list with the held-out loader's own
-seed (`data.val_seed`, default 1234), runs batches `rank, rank + world, ...` of it, and the metrics are summed over all
-GPUs and divided by 16. Each batch is seeded from its position in the list (`eval_seed + index`), so the random
-condition flags of a batch are the same whichever GPU runs it; `training.eval_condition_flags` can fix them instead.
+seed (`data.val_seed`, default 1234), keeps batches `rank, rank + world, ...` of it, and the metrics are summed over all
+GPUs and divided by 16. Each batch is seeded from its position in the list (`eval_seed + index`, for the Python, NumPy
+and torch random generators), so the random condition flags of a batch are the same whichever GPU runs it;
+`training.eval_condition_flags` can fix them instead.
 The score is therefore the same on 1, 8 or 64 GPUs, at every evaluation and in every run whatever the training seed.
 Evaluation batches whose loss is not finite are counted (`eval_nonfinite_batches`) and an evaluation with any of them
 cannot meet the quality target. The training loss is logged at every step.

@@ -20,7 +20,10 @@ import torch
 
 from primus.backends.vision.models.interface import VisionModelForTraining
 
-_PRETRAINED_SKIP = {"none", "null", "random"}
+_PRETRAINED_SKIP = {"random"}
+# Learning-rate groups pick parameters whose names contain one of these (VGGT-initialised modules are the backbone).
+_DEFAULT_PRETRAINED_PARAMS = ("visual_geometry_transformer.patch_embed",)
+_DEFAULT_NEW_PARAMS = ("norm_head", "gs_head", "gs_renderer", "depth_embed", "ray_embed", "pose_embed")
 _GROUP_DEFAULTS = {
     "pretrained": 2.0e-5,
     "backbone": 1.0e-4,
@@ -97,13 +100,8 @@ class WorldMirrorForTraining(VisionModelForTraining):
             "backbone": float(config.get("backbone_lr", _GROUP_DEFAULTS["backbone"])),
             "new": float(config.get("new_lr", _GROUP_DEFAULTS["new"])),
         }
-        self._pretrained_names = list(
-            config.get("pretrained_params") or ["visual_geometry_transformer.patch_embed"]
-        )
-        self._new_names = list(
-            config.get("new_params")
-            or ["norm_head", "gs_head", "gs_renderer", "depth_embed", "ray_embed", "pose_embed"]
-        )
+        self._pretrained_names = list(config.get("pretrained_params") or _DEFAULT_PRETRAINED_PARAMS)
+        self._new_names = list(config.get("new_params") or _DEFAULT_NEW_PARAMS)
         flags = dict(
             img_size=int(config.get("img_size", 518)),
             patch_size=int(config.get("patch_size", 14)),
@@ -117,7 +115,7 @@ class WorldMirrorForTraining(VisionModelForTraining):
             enable_cond=enable_cond,
         )
         pretrained = str(config.get("pretrained") or "").strip()
-        if not pretrained:
+        if not pretrained or pretrained.lower() in {"none", "null"}:
             raise ValueError(
                 "WorldMirror needs model.config.pretrained: a checkpoint file, a Hugging Face repo id, "
                 "or 'random' to start from random weights."

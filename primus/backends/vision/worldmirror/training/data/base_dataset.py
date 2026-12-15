@@ -84,8 +84,13 @@ class SampledDataset(BaseDataset):
         self._indices = None
 
     def set_epoch(self, epoch: int) -> None:
-        """Generate shuffled indices with tiling if sample_size > base dataset size."""
-        rng = np.random.RandomState(epoch + 777)
+        """Generate shuffled indices with tiling if sample_size > base dataset size.
+
+        The draw follows the base dataset's seed (data.seed), so runs with different seeds see
+        different samples; without a seed it keeps the original epoch + 777.
+        """
+        seed = getattr(self.base_dataset, "seed", None)
+        rng = np.random.RandomState(epoch + 777 if seed is None else [int(seed) & 0xFFFFFFFF, epoch])
         base_size = len(self.base_dataset)
 
         # Shuffle and tile to reach sample_size

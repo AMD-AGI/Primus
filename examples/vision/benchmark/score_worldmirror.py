@@ -14,8 +14,9 @@ Scores (each is the mean of the last W held-out evals; W=10, i.e. the last 100 s
 Convergence evidence:
   plateau   mean of the last 20% of held-out evals vs the mean of the preceding 20% (relative change, percent)
   train     mean train loss over the last 200 steps (stage 2: loss_all; stage 1: conf-free geometry loss)
-A stage is complete when its log reaches the expected step count (--stage1-steps, --stage2-steps), or when it
-stopped early at its quality target (a run_stop row with status success; converged_step/converged_samples say when).
+A stage without a quality target is complete when its log reaches the expected step count (--stage1-steps,
+--stage2-steps). A stage with one is complete only if it met the target (its last run_stop row has status success;
+converged_step/converged_samples say when); an aborted stage is not complete.
 A score whose metric is missing from the log is null. If a step was logged twice (a resumed run), the last row counts.
 usage: score_worldmirror.py <run_dir> [--seed N] [--window 10] [--stage1-steps 1500] [--stage2-steps 400]
 """
@@ -30,19 +31,22 @@ from datetime import datetime
 
 def load(path):
     rows = {}
+    last_stop = None
     if os.path.exists(path):
         with open(path) as f:
             for line in f:
                 line = line.strip()
                 if line:
                     row = json.loads(line)
-                    rows[(row.get("type"), row.get("step"))] = row
+                    if row.get("type") == "run_stop":
+                        last_stop = row  # the latest in the file, not the highest step
+                    else:
+                        rows[(row.get("type"), row.get("step"))] = row
     ordered = sorted(rows.values(), key=lambda r: r.get("step", 0))
-    stops = [r for r in ordered if r.get("type") == "run_stop"]
     return (
         [r for r in ordered if r.get("type") == "train"],
         [r for r in ordered if r.get("type") == "eval"],
-        stops[-1] if stops else None,
+        last_stop,
     )
 
 
@@ -103,7 +107,8 @@ def stage_checks(train, ev, steps_expected, run_stop=None):
         "steps_expected": steps_expected,
         "skipped_steps": max((r.get("skipped", 0) for r in train), default=0),
         "all_values_finite": finite,
-        "complete": converged or (last_step is not None and last_step >= steps_expected),
+        # With a quality target (a run_stop row) the stage is complete only if it met the target.
+        "complete": converged if run_stop else (last_step is not None and last_step >= steps_expected),
     }
 
 

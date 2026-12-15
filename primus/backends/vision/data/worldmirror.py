@@ -11,10 +11,35 @@ from __future__ import annotations
 import os
 
 _EVAL_DATA_SEED = 1234
-# Training samples drawn per epoch (with replacement). The fixed-shape default is 2^7 x 3, so every
-# global batch of the form 2^a or 3 x 2^a up to 384 divides it and no step is short.
+# Training samples drawn per epoch (with replacement). The fixed-shape default is 2^7 x 3, so the
+# global batches 16, 24, 32, 48, 64, 96, 128, 192 and 384 all divide it and no step is short.
 _DYNAMIC_SAMPLES_PER_EPOCH = 400
 _FIXED_SAMPLES_PER_EPOCH = 384
+_DEFAULT_MAX_IMAGES_PER_GPU = 24
+_DEFAULT_PATCH_SIZE = 14
+_DEFAULT_FIXED_RESOLUTION = (518, 392)
+
+
+def _optional_positive_int(dataset_config: dict, key: str) -> int | None:
+    """``dataset_config[key]`` as a positive int; None when unset, empty or 0 (an empty env substitution)."""
+    value = dataset_config.get(key)
+    if value in (None, ""):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a whole number, got {value!r}.") from None
+    if number < 0:
+        raise ValueError(f"{key} must be positive, got {number}.")
+    return number or None
+
+
+def _max_images(dataset_config: dict) -> int:
+    return int(dataset_config.get("max_images_per_gpu", _DEFAULT_MAX_IMAGES_PER_GPU))
+
+
+def _patch_size(dataset_config: dict) -> int:
+    return int(dataset_config.get("patch_size", _DEFAULT_PATCH_SIZE))
 
 
 def _transform(dataset_config: dict) -> str:
@@ -42,11 +67,11 @@ def _train_expression(dataset_config: dict) -> str:
     root = str(dataset_config.get("hypersim_dir") or "").strip()
     if not root:
         raise ValueError("Set HYPERSIM_DIR or data.hypersim_dir for WorldMirror.")
-    views = int(dataset_config.get("max_images_per_gpu", 24))
+    views = _max_images(dataset_config)
     # DATA_SEED makes the frame choice inside a scene depend on the sample index
     # (seed + index) instead of whichever worker happens to load it.
-    seed = dataset_config.get("seed", os.environ.get("DATA_SEED") or None)
-    seed_arg = f", seed={int(seed)}" if seed not in (None, "") else ""
+    seed = _configured_seed(dataset_config)
+    seed_arg = f", seed={seed}" if seed is not None else ""
     return (
         f"{samples_per_epoch(dataset_config)} @ HyperSim_Multi(split='train', "
         f"num_views={views}, aug_crop=0.77, transform={_transform(dataset_config)}, "
@@ -74,23 +99,32 @@ def _expression_namespace() -> dict:
     }
 
 
-def _data_seed(dataset_config: dict) -> int:
+def _configured_seed(dataset_config: dict) -> int | None:
+    """``data.seed``, else ``DATA_SEED``, else None."""
     seed = dataset_config.get("seed", os.environ.get("DATA_SEED") or None)
-    return int(seed) if seed not in (None, "") else 0
+    return int(seed) if seed not in (None, "") else None
+
+
+def _data_seed(dataset_config: dict) -> int:
+    seed = _configured_seed(dataset_config)
+    return 0 if seed is None else seed
 
 
 def fixed_shape(dataset_config: dict) -> tuple[int, int, int] | None:
     """``(views, width, height)`` when the config pins the input shape, None for the dynamic sampler."""
-    views = int(dataset_config.get("fixed_num_views") or 0)
-    if views <= 0:
+    views = _optional_positive_int(dataset_config, "fixed_num_views")
+    if views is None:
         return None
-    width, height = (int(side) for side in (dataset_config.get("fixed_resolution") or [518, 392]))
-    patch = int(dataset_config.get("patch_size", 14))
+    resolution = list(dataset_config.get("fixed_resolution") or _DEFAULT_FIXED_RESOLUTION)
+    if len(resolution) != 2:
+        raise ValueError(f"fixed_resolution must be [width, height], got {resolution!r}.")
+    width, height = (int(side) for side in resolution)
+    patch = _patch_size(dataset_config)
     if width <= 0 or height <= 0 or width % patch or height % patch:
         raise ValueError(
             f"fixed_resolution {width}x{height} must be positive multiples of the {patch}-pixel patch."
         )
-    max_images = int(dataset_config.get("max_images_per_gpu", 24))
+    max_images = _max_images(dataset_config)
     min_views = int(dataset_config.get("min_num_of_views", 2))
     if not min_views <= views <= max_images:
         raise ValueError(
@@ -100,9 +134,9 @@ def fixed_shape(dataset_config: dict) -> tuple[int, int, int] | None:
 
 
 def samples_per_epoch(dataset_config: dict) -> int:
-    configured = dataset_config.get("samples_per_epoch")
-    if configured not in (None, "", 0):
-        return int(configured)
+    configured = _optional_positive_int(dataset_config, "samples_per_epoch")
+    if configured is not None:
+        return configured
     return _FIXED_SAMPLES_PER_EPOCH if fixed_shape(dataset_config) else _DYNAMIC_SAMPLES_PER_EPOCH
 
 
@@ -119,16 +153,15 @@ def samples_per_gpu(dataset_config: dict, world: int | None = None, accum: int |
     otherwise as many samples as fit in ``max_images_per_gpu``.
     """
     shape = fixed_shape(dataset_config)
-    gbs = dataset_config.get("global_batch_size")
+    gbs = _optional_positive_int(dataset_config, "global_batch_size")
     if shape is None:
-        if gbs not in (None, "", 0):
+        if gbs is not None:
             raise ValueError("global_batch_size needs a fixed input shape (fixed_num_views > 0).")
         return None
     views = shape[0]
-    max_images = int(dataset_config.get("max_images_per_gpu", 24))
-    if gbs in (None, "", 0):
+    max_images = _max_images(dataset_config)
+    if gbs is None:
         return max_images // views
-    gbs = int(gbs)
     world, accum = _world_and_accum(dataset_config, world, accum)
     if gbs % (world * accum):
         raise ValueError(
@@ -151,19 +184,55 @@ def global_batch_size(dataset_config: dict, world: int | None = None, accum: int
     return per_gpu * world * accum
 
 
-def check_full_steps(epoch_samples: int, per_gpu: int, world: int) -> None:
-    """Raise unless an epoch splits into whole per-GPU batches on every GPU, so no step is short."""
-    if epoch_samples % world or (epoch_samples // world) % per_gpu:
-        valid = [b for b in range(world, epoch_samples + 1, world) if epoch_samples % b == 0]
+def mlperf_batch_events(
+    dataset_config: dict, world: int, accum: int
+) -> list[tuple[str, object, dict | None]]:
+    """The MLPerf log's batch description, as ``(key, value, metadata)``."""
+    shape = fixed_shape(dataset_config)
+    if shape is None:
+        # Upper bound in images: the dynamic sampler fills each GPU with up to max_images_per_gpu photos.
+        return [
+            (
+                "global_batch_size",
+                _max_images(dataset_config) * world * accum,
+                {"unit": "images", "kind": "max_per_step"},
+            )
+        ]
+    views, width, height = shape
+    events = [("global_batch_size", global_batch_size(dataset_config, world, accum), None)]
+    if not dataset_config.get("train_datasets"):
+        events.append(("samples_per_epoch", samples_per_epoch(dataset_config), None))
+    events.append(("views_per_sample", views, None))
+    events.append(("image_resolution", [width, height], {"order": "width_height"}))
+    return events
+
+
+def check_full_steps(
+    epoch_samples: int, per_gpu: int, world: int, accum: int = 1, max_per_gpu: int | None = None
+) -> None:
+    """Raise unless an epoch splits into whole optimizer steps, so no step is short or crosses epochs.
+
+    ``max_per_gpu`` (samples that fit on one GPU) limits the batch sizes the error message suggests.
+    """
+    accum = max(int(accum), 1)
+    step = per_gpu * world * accum
+    if epoch_samples % step:
+        unit = world * accum
+        valid = [
+            b
+            for b in range(unit, epoch_samples + 1, unit)
+            if epoch_samples % b == 0 and (max_per_gpu is None or b // unit <= max_per_gpu)
+        ]
+        setup = f"{world} GPUs x {accum} accumulation steps"
         fix = (
-            f"values that do on {world} GPUs: {valid}."
+            f"global_batch_size values that do with {setup}: {valid}."
             if valid
-            else f"none does on {world} GPUs; use a GPU count that divides it, or change samples_per_epoch."
+            else f"none does with {setup}; change the GPU count, gradient_accumulation_steps or samples_per_epoch."
         )
         raise ValueError(
-            f"{epoch_samples} samples per epoch over {world} GPUs x {per_gpu} samples per step leaves a short "
-            f"last step every epoch. The global batch per step (global_batch_size / gradient_accumulation_steps) "
-            f"must divide samples_per_epoch={epoch_samples}; {fix}"
+            f"{epoch_samples} samples per epoch is not a whole number of optimizer steps of {step} samples "
+            f"({setup} x {per_gpu} samples per GPU), so a step would be short or cross an epoch. "
+            f"global_batch_size must divide samples_per_epoch={epoch_samples}; {fix}"
         )
 
 
@@ -193,7 +262,7 @@ def _batch_sampler(
         shuffle=shuffle,
         seed=seed,
     )
-    max_images = int(dataset_config.get("max_images_per_gpu", 24))
+    max_images = _max_images(dataset_config)
     aspect_range = list(dataset_config.get("aspect_ratios") or [0.5, 2.0])
     pixel_range = list(dataset_config.get("num_pixels_range") or [100000, 250000])
     shape = fixed_shape(dataset_config)
@@ -202,7 +271,7 @@ def _batch_sampler(
         views, width, height = shape
         # The dataset floors each side to the patch grid after a float square root, so aim at the
         # middle of the patch cell: an exact target can round down to one patch less.
-        half = int(dataset_config.get("patch_size", 14)) / 2.0
+        half = _patch_size(dataset_config) / 2.0
         aspect_range = [(width + half) / (height + half)] * 2
         pixels = int((width + half) * (height + half))
         pixel_range = [pixels, pixels]
@@ -226,10 +295,11 @@ def build_worldmirror_dataset(dataset_config: dict):
     dataset = eval(  # noqa: S307 - same dataset expression WorldMirror resolves from its config
         expression, _expression_namespace()
     )
-    world = int(os.environ.get("WORLD_SIZE", "1"))
-    per_gpu = samples_per_gpu(dataset_config, world)
+    world, accum = _world_and_accum(dataset_config, None, None)
+    per_gpu = samples_per_gpu(dataset_config, world, accum)
     if per_gpu is not None:
-        check_full_steps(len(dataset), per_gpu, world)
+        views = fixed_shape(dataset_config)[0]
+        check_full_steps(len(dataset), per_gpu, world, accum, _max_images(dataset_config) // views)
     batch_sampler = _batch_sampler(
         dataset,
         dataset_config,
@@ -262,7 +332,7 @@ def _eval_expression(dataset_config: dict) -> str | None:
     root = str(dataset_config.get("val_hypersim_dir") or "").strip()
     if not root:
         return None
-    views = int(dataset_config.get("max_images_per_gpu", 24))
+    views = _max_images(dataset_config)
     # Its own seed, not data.seed, so runs with different training seeds score on the same frames.
     seed = int(dataset_config.get("val_seed", _EVAL_DATA_SEED))
     # No augmentation and no random crop, so a validation sample is the same on every pass.

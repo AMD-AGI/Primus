@@ -386,35 +386,61 @@ def test_eval_list_is_split_over_ranks_and_padded_with_weight_zero():
     assert shard(None, 0, 2) == []
 
 
+def _fake_ranks(monkeypatch, fsdp2, rank: int, world: int, gathered: dict):
+    """Run as ``rank`` of ``world``. all_gather_object returns the other ranks' objects from ``gathered``
+    once every rank has run, and this rank's own object in every slot before that."""
+    monkeypatch.setattr(fsdp2, "_rank", lambda: rank)
+    monkeypatch.setattr(fsdp2, "_world", lambda: world)
+
+    def all_gather_object(out, obj):
+        if isinstance(obj, int):  # the eval-list size check
+            out[:] = [gathered.get(("size", r), obj) for r in range(world)]
+            return
+        gathered.setdefault(rank, obj)
+        out[:] = [gathered.get(r, obj) for r in range(world)]
+
+    monkeypatch.setattr(fsdp2.dist, "all_gather_object", all_gather_object)
+
+
 def test_eval_result_does_not_depend_on_the_number_of_ranks(tmp_path: Path, monkeypatch):
     torch = pytest.importorskip("torch")
     from primus.backends.vision.trainers import fsdp2
 
-    batches = [{} for _ in range(5)]
+    batches = [{"metrics": {"nvs_psnr": 10.0 + i}} if i % 2 else {} for i in range(5)]
 
-    def run(rank, world):
-        trainer = _synthetic_trainer(tmp_path / f"{world}_{rank}", batches, eval_steps=1)
+    def run(rank, world, gathered, name):
+        out = tmp_path / name
+        trainer = _synthetic_trainer(out, batches, eval_steps=1)
         trainer.model = _random_loss_model()
-        trainer._metrics_path = tmp_path / f"{world}_{rank}" / "metrics.jsonl"
-        monkeypatch.setattr(fsdp2, "_rank", lambda: rank)
-        monkeypatch.setattr(fsdp2, "_world", lambda: world)
-        captured = {}
-
-        def keep_local(sums, counts):
-            captured["sums"], captured["counts"] = dict(sums), dict(counts)
-            return sums, counts
-
-        monkeypatch.setattr(fsdp2, "_sum_across_ranks", keep_local)
+        trainer._metrics_path = out / "metrics.jsonl"
+        _fake_ranks(monkeypatch, fsdp2, rank, world, gathered)
         trainer._evaluate(trainer.model, torch.device("cpu"), False, 10)
-        return captured
+        return _records(out)[-1] if (out / "metrics.jsonl").exists() else None
 
-    single = run(0, 1)
-    parts = [run(r, 3) for r in range(3)]
-    merged = sum(p["sums"]["loss"] for p in parts)
-    count = sum(p["counts"]["loss"] for p in parts)
+    single = run(0, 1, {}, "single")
+    gathered: dict = {}
+    for rank in range(3):  # every rank contributes its local sums
+        run(rank, 3, gathered, f"first_{rank}")
+    merged = run(0, 3, gathered, "merged")  # rank 0 again, now with every rank's sums
     # Each batch is seeded from its global index, so the random loss is the same whichever rank runs it.
-    assert count == single["counts"]["loss"] == 5
-    assert merged / count == pytest.approx(single["sums"]["loss"] / 5)
+    assert merged["eval_loss_all"] == pytest.approx(single["eval_loss_all"])
+    # Novel-view keys are averaged over the batches that have them (2 of 5), on any rank count.
+    assert merged["eval_nvs_psnr"] == pytest.approx(single["eval_nvs_psnr"]) == pytest.approx(12.0)
+    assert merged["eval_batches_total"] == 5 and merged["eval_nonfinite_batches"] == 0
+
+
+def test_eval_lists_of_different_sizes_are_rejected(tmp_path: Path, monkeypatch):
+    pytest.importorskip("torch")
+    from primus.backends.vision.trainers import fsdp2
+
+    trainer = _synthetic_trainer(tmp_path, [{}, {}], eval_steps=1)
+    _fake_ranks(monkeypatch, fsdp2, 0, 2, {("size", 1): 3})
+    with pytest.raises(RuntimeError, match="same eval list"):
+        trainer._eval_items()
+    trainer = _synthetic_trainer(tmp_path, [{}, {}, {}], eval_steps=1)
+    assert [index for index, _, weight in trainer._eval_items() if weight] == [0, 2]
+    # Only this rank's share is kept.
+    assert trainer.eval_dataset is None
 
 
 def test_eval_without_data_is_switched_off(tmp_path: Path):
@@ -572,7 +598,7 @@ def test_every_training_step_is_full_on_the_reference_gpu_counts(world, gbs, acc
     assert epoch == 384
     per_gpu = samples_per_gpu(config, world, accum)
     assert global_batch_size(config, world, accum) == (gbs or 3 * world)
-    check_full_steps(epoch, per_gpu, world)
+    check_full_steps(epoch, per_gpu, world, accum, max_per_gpu=3)
     for rank in (0, world - 1):
         sampler = _batch_sampler(
             list(range(epoch)),
@@ -594,11 +620,14 @@ def test_a_batch_that_does_not_divide_the_epoch_fails_at_startup():
     )
 
     # 384 does not split evenly over 72 GPUs, so no batch size works there.
-    with pytest.raises(ValueError, match="none does on 72 GPUs"):
+    with pytest.raises(ValueError, match="none does with 72 GPUs"):
         check_full_steps(384, samples_per_gpu(_FIXED, 72), 72)
     # The old 400-sample epoch on 8 GPUs: 50 samples per GPU is not a multiple of 3.
-    with pytest.raises(ValueError, match=r"short last step.*\[8, 16, 40, 80, 200, 400\]"):
+    with pytest.raises(ValueError, match=r"short or cross an epoch.*\[8, 16, 40, 80, 200, 400\]"):
         check_full_steps(400, 3, 8)
+    # The suggestions only list batches that fit on a GPU (3 samples of 8 views).
+    with pytest.raises(ValueError, match=r"8 GPUs x 1 accumulation steps: \[8, 16, 24\]\."):
+        check_full_steps(400 - 16, 5, 8, max_per_gpu=3)
     # 24 GPUs x 3 = 72 does not divide 384; the message lists the batch sizes that do.
     with pytest.raises(ValueError, match=r"\[24, 48, 96, 192, 384\]"):
         check_full_steps(384, 3, 24)
@@ -670,19 +699,39 @@ def test_fixed_shape_is_validated_and_off_by_default():
     assert "fixed_num_views" not in _build({"model": {"name": "worldmirror", "config": {}}}).dataset["config"]
 
 
+def _module_constant(path: Path, name: str):
+    import ast
+
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == name for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"{name} is not defined in {path}")
+
+
+def _self_attributes(*paths: Path) -> set[str]:
+    import ast
+
+    names = set()
+    for path in paths:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Attribute) and getattr(target.value, "id", None) == "self":
+                        names.add(target.attr)
+    return names
+
+
 def test_worldmirror_new_module_names_exist_in_the_model():
     root = Path(__file__).resolve().parents[4] / "primus/backends/vision"
-    source = (root / "worldmirror/src/models/models/worldmirror.py").read_text() + (
-        root / "worldmirror/src/models/models/visual_transformer.py"
-    ).read_text()
-    wrapper = (root / "models/worldmirror.py").read_text()
-    defaults = wrapper.split('config.get("new_params")', 1)[1].split("]", 1)[0]
-    names = [part.strip().strip('"') for part in defaults.split("[", 1)[1].split(",")]
+    models = root / "worldmirror/src/models/models"
+    modules = _self_attributes(models / "worldmirror.py", models / "visual_transformer.py")
+    names = _module_constant(root / "models/worldmirror.py", "_DEFAULT_NEW_PARAMS")
     assert names
     for name in names:
-        assert (
-            f"self.{name} =" in source
-        ), f"{name} is not a module of WorldMirror, so it would get the backbone rate"
+        assert name in modules, f"{name} is not a module of WorldMirror, so it would get the backbone rate"
+    pretrained = _module_constant(root / "models/worldmirror.py", "_DEFAULT_PRETRAINED_PARAMS")
+    assert [name.rsplit(".", 1)[-1] for name in pretrained] == ["patch_embed"]
+    assert "patch_embed" in modules
 
 
 def test_worldmirror_needs_an_explicit_starting_checkpoint():
@@ -690,8 +739,9 @@ def test_worldmirror_needs_an_explicit_starting_checkpoint():
     pytest.importorskip("lightning_utilities")
     from primus.backends.vision.models.worldmirror import WorldMirrorForTraining
 
-    with pytest.raises(ValueError, match="pretrained"):
-        WorldMirrorForTraining({"enable_gs": False})
+    for pretrained in (None, "", "none", "null"):
+        with pytest.raises(ValueError, match="pretrained"):
+            WorldMirrorForTraining({"enable_gs": False, "pretrained": pretrained})
 
 
 def test_mlperf_log_records_the_run(tmp_path: Path):
@@ -734,7 +784,7 @@ def test_mlperf_log_records_the_run(tmp_path: Path):
 
 
 def test_mlperf_log_records_the_optimizer_groups_not_the_trainer_defaults(tmp_path: Path):
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
     pytest.importorskip("mlperf_logging")
     from primus.backends.vision.trainers import mlperf_log
 
@@ -773,9 +823,13 @@ def test_mlperf_log_records_the_optimizer_groups_not_the_trainer_defaults(tmp_pa
     assert groups["new"]["params"] == sum(param.numel() for param in params[1:])
     assert keys.index("opt_base_learning_rate") < keys.index("init_stop") < keys.index("run_start")
     assert keys.count("opt_base_learning_rate") == 1
+    assert value["opt_name"] == "adamw"
+    assert (value["opt_adamw_beta_1"], value["opt_adamw_beta_2"]) == (0.9, 0.95)
+    assert value["opt_adamw_epsilon"] == pytest.approx(1.0e-8)
 
 
 def test_cache_clear_is_logged_only_when_the_launcher_dropped_the_cache(monkeypatch):
+    pytest.importorskip("torch")
     from primus.backends.vision.vision_pretrain_trainer import _cache_cleared
 
     monkeypatch.delenv("MLPERF_CACHE_CLEARED", raising=False)
@@ -810,3 +864,309 @@ def test_worldmirror_optimizer_groups_are_named_with_their_rates():
         ("backbone", 1.0e-4, 0.1, 2),
         ("new", 2.0e-4, 0.1, 2),
     ]
+
+
+def test_the_baseline_eval_never_meets_the_target(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    eval_batches = [{"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(1))}]
+    trainer = _synthetic_trainer(
+        tmp_path,
+        eval_batches,
+        eval_steps=1,
+        eval_at_start=True,
+        max_steps=4,
+        target_metric="eval_loss_all",
+        target_value=1.0e9,
+    )
+    trainer.train()
+    # The step-0 eval is logged but is not a quality check; the first eval after training stops the run.
+    assert trainer.converged and trainer.steps == 1
+    records = _records(tmp_path)
+    assert [(r["step"], "target_reached" in r) for r in records if r["type"] == "eval"] == [
+        (0, False),
+        (1, True),
+    ]
+    assert [(r["status"], r["step"]) for r in records if r["type"] == "run_stop"] == [("success", 1)]
+
+
+def test_a_target_metric_the_eval_does_not_produce_fails_at_the_first_eval(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    eval_batches = [{"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(1))}]
+    trainer = _synthetic_trainer(
+        tmp_path, eval_batches, eval_steps=2, max_steps=4, target_metric="geometry_score", target_value=1.0
+    )
+    with pytest.raises(RuntimeError, match="'geometry_score' is not an eval metric"):
+        trainer.train()
+    assert trainer.steps == 0  # the baseline eval caught it before any training
+
+
+def test_an_eval_with_a_non_finite_batch_cannot_meet_the_target(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+
+    class NanOnSecond(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(1))
+
+        def forward(self, batch):
+            return self.weight.sum() * (float("nan") if batch.get("bad") else 1.0)
+
+    trainer = _synthetic_trainer(
+        tmp_path, [{}, {"bad": True}], eval_steps=1, target_metric="eval_loss_all", target_value=1.0e9
+    )
+    trainer.model = NanOnSecond()
+    trainer._metrics_path = tmp_path / "metrics.jsonl"
+    trainer.steps = 1
+    trainer._evaluate(trainer.model, torch.device("cpu"), False, 10)
+    record = _records(tmp_path)[-1]
+    assert record["eval_nonfinite_batches"] == 1 and record["eval_loss_all"] == pytest.approx(1.0)
+    assert not trainer.converged and "target_reached" not in record
+
+
+def test_eval_condition_flags_apply_to_every_eval_batch_and_are_cleared_after(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+
+    class RecordsFlags(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(1))
+            self.eval_condition_flags = None
+            self.seen = []
+
+        def forward(self, batch):
+            self.seen.append(self.eval_condition_flags)
+            return self.weight.sum()
+
+    trainer = _synthetic_trainer(tmp_path, [{}, {}, {}], eval_steps=1, eval_condition_flags=[1, 0, 1])
+    trainer.model = RecordsFlags()
+    trainer._metrics_path = tmp_path / "metrics.jsonl"
+    trainer._evaluate(trainer.model, torch.device("cpu"), False, 10)
+    assert trainer.model.seen == [[1, 0, 1]] * 3
+    assert trainer.model.eval_condition_flags is None  # training draws random flags again
+
+
+def test_worldmirror_condition_flags_are_fixed_only_when_asked():
+    pytest.importorskip("torch")
+    pytest.importorskip("lightning_utilities")
+    from types import SimpleNamespace
+
+    from primus.backends.vision.models.worldmirror import WorldMirrorForTraining
+
+    flags = WorldMirrorForTraining._condition_flags
+    assert flags(SimpleNamespace(enable_cond=True, eval_condition_flags=[1, 0, 1])) == [1, 0, 1]
+    assert flags(SimpleNamespace(enable_cond=False, eval_condition_flags=[1, 1, 1])) == [0, 0, 0]
+    drawn = flags(SimpleNamespace(enable_cond=True, eval_condition_flags=None))
+    assert len(drawn) == 3 and set(drawn) <= {0, 1}
+
+
+def test_eval_condition_flags_are_validated():
+    args = _build(
+        {"model": {"name": "synthetic", "config": {}}, "training": {"eval_condition_flags": [1, 0, 1]}}
+    )
+    assert args.trainer["args"]["eval_condition_flags"] == [1, 0, 1]
+    for bad in ([1, 0], [1, 2, 0], "101"):
+        with pytest.raises(ValueError, match="eval_condition_flags"):
+            _build({"model": {"name": "synthetic", "config": {}}, "training": {"eval_condition_flags": bad}})
+
+
+def test_a_non_numeric_target_value_is_rejected_at_startup():
+    with pytest.raises(ValueError, match="target_value must be a number"):
+        _build(
+            {
+                "model": {"name": "synthetic", "config": {}},
+                "training": {"target_metric": "eval_loss_all", "target_value": "0.5x"},
+            }
+        )
+    args = _build(
+        {
+            "model": {"name": "synthetic", "config": {}},
+            "training": {"target_metric": "eval_loss_all", "target_value": "0.5"},
+        }
+    )
+    assert args.trainer["args"]["target_value"] == 0.5
+
+
+def test_batch_settings_reject_negative_and_malformed_values():
+    from primus.backends.vision.data.worldmirror import (
+        fixed_shape,
+        samples_per_epoch,
+        samples_per_gpu,
+    )
+
+    with pytest.raises(ValueError, match="global_batch_size must be positive"):
+        samples_per_gpu(dict(_FIXED, global_batch_size=-24), 8)
+    with pytest.raises(ValueError, match="global_batch_size must be a whole number"):
+        samples_per_gpu(dict(_FIXED, global_batch_size="24x"), 8)
+    with pytest.raises(ValueError, match="samples_per_epoch must be positive"):
+        samples_per_epoch(dict(_FIXED, samples_per_epoch=-5))
+    with pytest.raises(ValueError, match=r"\[width, height\]"):
+        fixed_shape(dict(_FIXED, fixed_resolution=[518, 392, 3]))
+    # "0" (an empty or zero env substitution) means unset, like an empty value.
+    assert samples_per_gpu(dict(_FIXED, global_batch_size="0"), 8) == 3
+    assert samples_per_epoch(dict(_FIXED, samples_per_epoch="0")) == 384
+
+
+def test_an_optimizer_step_never_crosses_an_epoch_with_gradient_accumulation():
+    from primus.backends.vision.data.worldmirror import (
+        check_full_steps,
+        samples_per_gpu,
+    )
+
+    # 72 per optimizer step (3 per GPU x 8 GPUs x 3 accumulation steps) does not divide 384.
+    per_gpu = samples_per_gpu(dict(_FIXED, global_batch_size=72), 8, 3)
+    with pytest.raises(ValueError, match=r"8 GPUs x 3 accumulation steps: \[24, 48\]\."):
+        check_full_steps(384, per_gpu, 8, 3, max_per_gpu=3)
+    check_full_steps(384, samples_per_gpu(dict(_FIXED, global_batch_size=48), 8, 2), 8, 2, max_per_gpu=3)
+
+
+def test_eval_total_batches_is_explicit_or_scales_with_the_ranks(monkeypatch):
+    pytest.importorskip("torch")
+    from primus.backends.vision.vision_pretrain_trainer import _eval_total_batches
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    assert _eval_total_batches({"eval_total_batches": 16, "eval_batches": 5}) == 16
+    assert _eval_total_batches({"eval_batches": 2}) == 16
+    assert _eval_total_batches({}) == 16
+
+
+def test_resume_restores_the_samples_the_schedule_and_convergence(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    trainer = _synthetic_trainer(
+        tmp_path / "a", None, max_steps=3, lr_scheduler_type="cosine", lr_schedule_steps=10
+    )
+    trainer.train()
+    saved = (
+        trainer.steps,
+        trainer.train_samples,
+        trainer.scheduler.last_epoch,
+        trainer.optimizer.param_groups[0]["lr"],
+    )
+    assert saved[1] > 0
+    resumed = _synthetic_trainer(
+        tmp_path / "b",
+        None,
+        max_steps=3,
+        lr_scheduler_type="cosine",
+        lr_schedule_steps=10,
+        resume_from_checkpoint=str(tmp_path / "a" / "last.pt"),
+    )
+    resumed.train()  # already at max_steps, so it only reloads and finishes
+    restored = (resumed.steps, resumed.train_samples, resumed.scheduler.last_epoch)
+    assert restored == saved[:3]
+    assert resumed.optimizer.param_groups[0]["lr"] == pytest.approx(saved[3])
+    checkpoint = torch.load(tmp_path / "a" / "last.pt", map_location="cpu")
+    assert checkpoint["converged"] is False and checkpoint["scheduler"]["last_epoch"] == 3
+
+
+def test_mlperf_logging_refuses_to_resume(tmp_path: Path):
+    pytest.importorskip("torch")
+    pytest.importorskip("mlperf_logging")
+    from primus.backends.vision.trainers import mlperf_log
+
+    trainer = _synthetic_trainer(
+        tmp_path, None, max_steps=1, mlperf_logging=True, resume_from_checkpoint=str(tmp_path / "last.pt")
+    )
+    mlperf_log.configure(trainer.args)
+    try:
+        with pytest.raises(RuntimeError, match="resume_from_checkpoint"):
+            trainer.train()
+    finally:
+        mlperf_log.configure({})
+
+
+def test_mlperf_log_leaves_out_the_baseline_eval(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("mlperf_logging")
+    from primus.backends.vision.trainers import mlperf_log
+
+    log_file = tmp_path / "mlperf_result.log"
+    eval_batches = [{"images": torch.rand(1, 2, 3, 8, 8, generator=torch.Generator().manual_seed(1))}]
+    trainer = _synthetic_trainer(
+        tmp_path, eval_batches, eval_steps=2, max_steps=2, mlperf_logging=True, mlperf_log_file=str(log_file)
+    )
+    mlperf_log.configure(trainer.args)
+    try:
+        trainer.train()
+    finally:
+        mlperf_log.configure({})
+    events = [json.loads(line.split(":::MLLOG ", 1)[1]) for line in log_file.read_text().splitlines()]
+    evals = [event["metadata"]["step"] for event in events if event["key"] == "eval_start"]
+    assert evals == [2]
+    assert [r["step"] for r in _records(tmp_path) if r["type"] == "eval"] == [0, 2]
+
+
+def test_mlperf_batch_events_come_from_the_dataset():
+    from primus.backends.vision.registry import get_mlperf_batch_events
+
+    assert get_mlperf_batch_events("synthetic") is None
+    events = {key: value for key, value, _ in get_mlperf_batch_events("worldmirror")(dict(_FIXED), 8, 1)}
+    assert events == {
+        "global_batch_size": 24,
+        "samples_per_epoch": 384,
+        "views_per_sample": 8,
+        "image_resolution": [518, 392],
+    }
+
+
+def test_the_epoch_sample_draw_follows_the_data_seed():
+    pytest.importorskip("torch")
+    from primus.backends.vision.worldmirror.training.data.base_dataset import (
+        SampledDataset,
+    )
+
+    class Base:
+        def __init__(self, seed):
+            self.seed = seed
+
+        def __len__(self):
+            return 1000
+
+    def draw(seed, epoch):
+        sampled = SampledDataset(384, Base(seed))
+        sampled.set_epoch(epoch)
+        return list(sampled._indices)
+
+    assert draw(1, 1) == draw(1, 1)
+    assert draw(1, 1) != draw(2, 1)
+    assert draw(1, 1) != draw(1, 2)
+    assert draw(None, 1) == draw(None, 1)
+
+
+def test_the_data_seed_defaults_to_the_run_seed(monkeypatch):
+    monkeypatch.delenv("DATA_SEED", raising=False)
+    config = _build({"model": {"name": "worldmirror", "config": {}}, "runtime": {"seed": 7}}).dataset[
+        "config"
+    ]
+    assert config["seed"] == 7
+    explicit = {"model": {"name": "worldmirror", "config": {}}, "runtime": {"seed": 7}, "data": {"seed": 3}}
+    assert _build(explicit).dataset["config"]["seed"] == 3
+    monkeypatch.setenv("DATA_SEED", "5")
+    assert (
+        "seed"
+        not in _build({"model": {"name": "worldmirror", "config": {}}, "runtime": {"seed": 7}}).dataset[
+            "config"
+        ]
+    )
+
+
+def test_the_scorer_counts_only_a_met_target_as_complete(tmp_path: Path):
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[4] / "examples/vision/benchmark/score_worldmirror.py"
+    spec = importlib.util.spec_from_file_location("score_worldmirror", path)
+    scorer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scorer)
+
+    log = tmp_path / "metrics.jsonl"
+    rows = [
+        {"type": "train", "step": 5, "loss_all": 1.0},
+        {"type": "run_stop", "status": "success", "step": 5, "samples": 10},
+        {"type": "train", "step": 4, "loss_all": 1.0},
+        {"type": "run_stop", "status": "aborted", "step": 4, "samples": 8},
+    ]
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    train, ev, stop = scorer.load(str(log))
+    # The latest run_stop in the file wins, even though an older one has a higher step.
+    assert stop["status"] == "aborted"
+    assert scorer.stage_checks(train, ev, 4, stop)["complete"] is False
+    assert scorer.stage_checks(train, ev, 4, None)["complete"] is True

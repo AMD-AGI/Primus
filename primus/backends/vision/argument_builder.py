@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from types import SimpleNamespace
 from typing import Any
 
@@ -331,9 +332,28 @@ class VisionArgBuilder:
             dataset_cfg["gradient_accumulation_steps"] = int(
                 trainer_args.get("gradient_accumulation_steps") or 1
             )
+            # The data order follows the run seed unless data.seed (or DATA_SEED) sets its own.
+            if dataset_cfg.get("seed") is None and not os.environ.get("DATA_SEED"):
+                if trainer_args.get("seed") is not None:
+                    dataset_cfg["seed"] = int(trainer_args["seed"])
 
-        if trainer_args.get("target_metric") and trainer_args.get("target_value") in (None, ""):
-            raise ValueError("training.target_metric is set, so training.target_value is required.")
+        if trainer_args.get("target_metric"):
+            if trainer_args.get("target_value") in (None, ""):
+                raise ValueError("training.target_metric is set, so training.target_value is required.")
+            try:
+                trainer_args["target_value"] = float(trainer_args["target_value"])
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"training.target_value must be a number, got {trainer_args['target_value']!r}."
+                ) from None
+        flags = trainer_args.get("eval_condition_flags")
+        if flags is not None:
+            if not isinstance(flags, (list, tuple)) or len(flags) != 3 or any(f not in (0, 1) for f in flags):
+                raise ValueError(
+                    "training.eval_condition_flags must be three 0/1 values (depth, rays, camera), "
+                    f"got {flags!r}."
+                )
+            trainer_args["eval_condition_flags"] = [int(flag) for flag in flags]
         if str(trainer_args.get("target_mode", "min")).strip().lower() not in {"min", "max"}:
             raise ValueError(
                 f"training.target_mode must be 'min' or 'max', got {trainer_args['target_mode']!r}."

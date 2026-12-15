@@ -19,7 +19,15 @@ from typing import Any
 _LOGGER: "MLPerfLogger | None" = None
 
 
-def _rank() -> int:
+def as_bool(value: Any) -> bool:
+    """A config or environment flag: "1", "true", "yes" and "on" (any case) are true."""
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def rank() -> int:
+    """This process's rank; ``RANK`` before torch.distributed is initialised (the logger starts first)."""
     import torch.distributed as dist
 
     if dist.is_available() and dist.is_initialized():
@@ -29,7 +37,7 @@ def _rank() -> int:
 
 class MLPerfLogger:
     def __init__(self, args: dict):
-        self.enabled = str(args.get("mlperf_logging", False)).strip().lower() in {"1", "true", "yes", "on"}
+        self.enabled = as_bool(args.get("mlperf_logging", False))
         self.constants = None
         self._mllogger = None
         if not self.enabled:
@@ -41,7 +49,7 @@ class MLPerfLogger:
                 "mlperf_logging is on but the mlperf-logging package is not installed (pip install mlperf-logging)."
             ) from exc
         self.constants = mllog.constants
-        if _rank() != 0:
+        if rank() != 0:
             return
         path = Path(args.get("mlperf_log_file") or Path(args["output_dir"]) / "mlperf_result.log")
         path.parent.mkdir(parents=True, exist_ok=True)

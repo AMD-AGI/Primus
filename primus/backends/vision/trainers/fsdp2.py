@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -39,9 +40,7 @@ def _log(message: str) -> None:
 
 
 def _rank() -> int:
-    if dist.is_available() and dist.is_initialized():
-        return dist.get_rank()
-    return 0
+    return mlperf_log.rank()
 
 
 def _sync_device() -> None:
@@ -75,6 +74,7 @@ def _samples_per_gpu(batch: Any) -> int:
         image = batch.get("img", batch.get("images"))
         if torch.is_tensor(image) and image.ndim >= 4:
             return int(image.shape[0])
+        return 1 if torch.is_tensor(image) else 0
     return 0
 
 
@@ -86,10 +86,7 @@ def _unwrap(model: torch.nn.Module) -> torch.nn.Module:
     return model.module if isinstance(model, DDP) else model
 
 
-def _as_bool(value: Any) -> bool:
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on"}
-    return bool(value)
+_as_bool = mlperf_log.as_bool
 
 
 def _read_metrics(module: torch.nn.Module) -> dict[str, float]:
@@ -106,9 +103,9 @@ def _read_metrics(module: torch.nn.Module) -> dict[str, float]:
 
 def _mean_across_ranks(values: dict[str, float]) -> dict[str, float]:
     """Average each key over the ranks that report it. Every rank must call this."""
-    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+    if _world() <= 1:
         return dict(values)
-    gathered: list[Any] = [None] * dist.get_world_size()
+    gathered: list[Any] = [None] * _world()
     dist.all_gather_object(gathered, dict(values))
     merged: dict[str, float] = {}
     for key in sorted({key for item in gathered for key in item}):
@@ -119,9 +116,9 @@ def _mean_across_ranks(values: dict[str, float]) -> dict[str, float]:
 
 def _sum_across_ranks(sums: dict[str, float], counts: dict[str, int]) -> tuple[dict, dict]:
     """Per-key sums and counts over all ranks. Every rank must call this."""
-    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+    if _world() <= 1:
         return dict(sums), dict(counts)
-    gathered: list[Any] = [None] * dist.get_world_size()
+    gathered: list[Any] = [None] * _world()
     dist.all_gather_object(gathered, (dict(sums), dict(counts)))
     total_sums: dict[str, float] = {}
     total_counts: dict[str, int] = {}
@@ -192,6 +189,11 @@ class VisionFSDP2Trainer:
         self.optimizer = self._optimizer(_unwrap(model))
         self.scheduler = self._scheduler(self.optimizer)
         resume = str(args.get("resume_from_checkpoint") or "").strip()
+        if resume and mlperf_log.get().enabled:
+            raise RuntimeError(
+                "mlperf_logging does not support resume_from_checkpoint: an MLPerf run is one uninterrupted "
+                "process from init_start to run_stop."
+            )
         if resume:
             self._load_checkpoint(resume)
 
@@ -232,16 +234,18 @@ class VisionFSDP2Trainer:
         # the previous optimizer step, after a device sync, including the loader.
         step_started = time.perf_counter()
         step_images = 0
-        # The dynamic sampler draws the same sample count on every rank, so the global count is the local one
-        # times the world size (with the dynamic sampler, up to the last, possibly short, batch of an epoch).
+        # Every rank's batch has the same sample count with a fixed input shape, so the global count is the
+        # local one times the world size. The dynamic sampler's last batch of an epoch can be short, so there
+        # it is an upper bound.
         world = _world()
+        if eval_every > 0 and self.steps == 0 and _as_bool(args.get("eval_at_start", True)):
+            # Baseline before any update, so the eval curve starts from the initial weights. It runs before
+            # run_start, outside the timed run, and never counts as meeting the quality target.
+            self._evaluate(model, device, use_autocast, max_steps, baseline=True)
         if mllogger.enabled:
             self._log_optimizer()
             mllogger.end(mllogger.constants.INIT_STOP)
             mllogger.start(mllogger.constants.RUN_START)
-        if eval_every > 0 and self.steps == 0 and _as_bool(args.get("eval_at_start", True)):
-            # Baseline before any update, so the eval curve starts from the initial weights.
-            self._evaluate(model, device, use_autocast, max_steps)
         self._block_start()
         if _rank() == 0:
             _sync_device()
@@ -334,10 +338,19 @@ class VisionFSDP2Trainer:
             }
             for index, group in enumerate(self.optimizer.param_groups)
         ]
+        first = self.optimizer.param_groups[0]
+        mllogger.event(c.OPT_NAME, type(self.optimizer).__name__.lower())
+        mllogger.event(c.OPT_ADAMW_BETA_1, float(first["betas"][0]))
+        mllogger.event(c.OPT_ADAMW_BETA_2, float(first["betas"][1]))
+        mllogger.event(c.OPT_ADAMW_EPSILON, float(first["eps"]))
         mllogger.event(c.OPT_BASE_LR, max(group["lr"] for group in groups))
-        decays = sorted({group["weight_decay"] for group in groups})
-        # One number when every group agrees; otherwise the largest, with every group in opt_param_groups.
-        mllogger.event(c.OPT_ADAMW_WEIGHT_DECAY, decays[-1])
+        decays = {group["weight_decay"] for group in groups}
+        # opt_param_groups has every group's rate and weight decay; mixed decays are flagged, not averaged.
+        mllogger.event(
+            c.OPT_ADAMW_WEIGHT_DECAY,
+            max(decays),
+            metadata=None if len(decays) == 1 else {"mixed": True, "see": "opt_param_groups"},
+        )
         mllogger.event("opt_param_groups", groups)
 
     def _block_start(self) -> None:
@@ -397,8 +410,7 @@ class VisionFSDP2Trainer:
         return torch.device("cuda", local_rank)
 
     def _parallelize(self, model: torch.nn.Module, device: torch.device) -> torch.nn.Module:
-        world = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-        if world <= 1:
+        if _world() <= 1:
             return model
         mode = str(self.args.get("parallelism_mode", "ddp")).lower()
         if mode == "fsdp2":
@@ -538,7 +550,7 @@ class VisionFSDP2Trainer:
         metrics = _mean_across_ranks(metrics)
         # WorldMirror's training_step logs this same weighted total as train/loss_all.
         loss_all = metrics.get("total_loss", metrics.get("objective", metrics["loss"]))
-        world = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        world = _world()
         if images_per_gpu <= 0 and "num_images" in metrics:
             images_per_gpu = int(metrics["num_images"])
         images_per_s = (images_per_gpu * world) / step_time_s if step_time_s > 0 else 0.0
@@ -600,27 +612,33 @@ class VisionFSDP2Trainer:
         if self._eval_shard is not None:
             return self._eval_shard
         total = len(self.eval_dataset) if self.eval_dataset else 0
-        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-            totals: list[Any] = [None] * dist.get_world_size()
+        world = _world()
+        if world > 1:
+            totals: list[Any] = [None] * world
             dist.all_gather_object(totals, total)
             if len(set(totals)) != 1:
                 raise RuntimeError(
                     f"Every rank must build the same eval list; eval batch counts per rank: {totals}"
                 )
         self._eval_total = total
-        self._eval_shard = self._shard_eval_batches(self.eval_dataset, _rank(), _world())
+        self._eval_shard = self._shard_eval_batches(self.eval_dataset, _rank(), world)
+        # Only this rank's share stays in host memory.
+        self.eval_dataset = None
         return self._eval_shard
+
+    def _check_target_metric(self, record: dict[str, Any]) -> None:
+        metric = self.args.get("target_metric")
+        if metric and metric not in record:
+            keys = sorted(key for key in record if key.startswith("eval_"))
+            raise RuntimeError(
+                f"training.target_metric {metric!r} is not an eval metric. Eval metrics: {keys}"
+            )
 
     def _reached_target(self, record: dict[str, Any]) -> bool:
         metric = self.args.get("target_metric")
         if not metric:
             return False
-        value = record.get(metric)
-        if value is None:
-            _log(
-                f"[Primus:Vision] target metric {metric!r} is not in the eval record; keys: {sorted(record)}"
-            )
-            return False
+        value = record[metric]
         if record.get("eval_nonfinite_batches", 0) > 0 or not math.isfinite(value):
             return False
         target = float(self.args["target_value"])
@@ -643,8 +661,12 @@ class VisionFSDP2Trainer:
         device: torch.device,
         use_autocast: bool,
         max_steps: int,
+        baseline: bool = False,
     ) -> None:
         """Mean metrics over the whole fixed eval list. Every rank must call this.
+
+        ``baseline`` is the eval before training: it goes to metrics.jsonl only, not to the MLPerf log,
+        and it is never checked against the quality target.
 
         Each rank runs its share of the global list; the metrics are summed over all ranks and divided
         by the global batch count, so the result does not depend on the number of GPUs. Each batch is
@@ -660,13 +682,15 @@ class VisionFSDP2Trainer:
             return
         module = _unwrap(model)
         mllogger = mlperf_log.get()
-        if mllogger.enabled:
+        log_mlperf = mllogger.enabled and not baseline
+        if log_mlperf:
             mllogger.start(
                 mllogger.constants.EVAL_START,
                 metadata={mllogger.constants.SAMPLES_COUNT: self.train_samples, "step": self.steps},
             )
         started = time.perf_counter()
         python_state = random.getstate()
+        numpy_state = np.random.get_state()
         torch_state = torch.get_rng_state()
         cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
         seed = int(self.args.get("eval_seed", 1234))
@@ -685,6 +709,7 @@ class VisionFSDP2Trainer:
             with torch.no_grad():
                 for index, batch, weight in items:
                     random.seed(seed + index)
+                    np.random.seed(seed + index)
                     torch.manual_seed(seed + index)
                     with torch.amp.autocast(
                         device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast
@@ -707,6 +732,7 @@ class VisionFSDP2Trainer:
             if has_flags:
                 module.eval_condition_flags = None
             random.setstate(python_state)
+            np.random.set_state(numpy_state)
             torch.set_rng_state(torch_state)
             if cuda_state is not None:
                 torch.cuda.set_rng_state_all(cuda_state)
@@ -720,8 +746,11 @@ class VisionFSDP2Trainer:
         eval_time = time.perf_counter() - started
         if "loss" not in metrics:
             _log(f"[Primus:Vision] eval step={self.steps}/{max_steps} produced no finite batch")
-            if mllogger.enabled:
-                mllogger.end(mllogger.constants.EVAL_STOP, metadata={"step": self.steps})
+            if log_mlperf:
+                mllogger.end(
+                    mllogger.constants.EVAL_STOP,
+                    metadata={mllogger.constants.SAMPLES_COUNT: self.train_samples, "step": self.steps},
+                )
             return
         loss_all = metrics.get("total_loss", metrics.get("objective", metrics["loss"]))
         components = {
@@ -744,7 +773,8 @@ class VisionFSDP2Trainer:
             "eval_nonfinite_batches": nonfinite_total,
             **{f"eval_{key}": value for key, value in components.items()},
         }
-        if self._reached_target(record):
+        self._check_target_metric(record)
+        if not baseline and self._reached_target(record):
             self.converged = True
             record["target_reached"] = True
         parts = [
@@ -759,7 +789,7 @@ class VisionFSDP2Trainer:
             parts.append(f"target_reached={self.args['target_metric']}")
         _log("[Primus:Vision] eval " + " ".join(parts))
         self._write_metrics(record)
-        if mllogger.enabled:
+        if log_mlperf:
             c = mllogger.constants
             metric = self.args.get("target_metric") or "eval_loss_all"
             meta = {c.SAMPLES_COUNT: self.train_samples, "step": self.steps, "metric": metric}
@@ -818,8 +848,10 @@ class VisionFSDP2Trainer:
                     "step": self.steps,
                     "model": model_state,
                     "optimizer": self.optimizer.state_dict(),
+                    "scheduler": self.scheduler.state_dict() if self.scheduler is not None else None,
                     "skipped_steps": self.skipped_steps,
                     "train_samples": self.train_samples,
+                    "converged": self.converged,
                 },
                 path,
             )
@@ -843,10 +875,23 @@ class VisionFSDP2Trainer:
         inner = getattr(module, "vggt", None) or getattr(module, "wm", None) or module
         inner.load_state_dict(matched, strict=False)
         if "optimizer" in checkpoint and self.optimizer is not None:
-            self.optimizer.load_state_dict(checkpoint["optimizer"])
+            try:
+                self.optimizer.load_state_dict(checkpoint["optimizer"])
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"{path}: the optimizer state does not match this model's parameter groups (checkpoints "
+                    "written before the learning-rate group fix have different groups). Start a new run."
+                ) from exc
         self.steps = int(checkpoint.get("step", 0))
         self.skipped_steps = int(checkpoint.get("skipped_steps", 0))
         self.train_samples = int(checkpoint.get("train_samples", 0))
+        self.converged = bool(checkpoint.get("converged", False))
+        if self.scheduler is not None:
+            if checkpoint.get("scheduler"):
+                self.scheduler.load_state_dict(checkpoint["scheduler"])
+            else:
+                # Older checkpoints: the schedule advances once per optimizer step, and skipped steps have none.
+                self.scheduler.last_epoch = self.steps - self.skipped_steps
         _log(f"[Primus:Vision] resumed {path} at step {self.steps} ({len(matched)} tensors)")
 
     def _export(self, path: Path) -> None:

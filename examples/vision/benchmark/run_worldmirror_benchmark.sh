@@ -29,8 +29,9 @@
 # (higher is better). With a target, a stage stops at the first eval that meets it (MAX steps become a cap) and
 # logs run_stop success; without one it runs its full step count. MLPERF_LOGGING=1 writes
 # <stage>/mlperf_result.log (needs the mlperf-logging package).
-# GLOBAL_BATCH_SIZE: samples per optimizer step over all GPUs (default: 3 per GPU, 24 on 8 GPUs). The per-step part
-# must divide the 384 samples per epoch: 16, 24, 32, 48, 64, 96, 128, 192 or 384.
+# GLOBAL_BATCH_SIZE: samples per optimizer step over all GPUs (default: 3 per GPU, 24 on 8 GPUs). It must divide the
+# 384 samples per epoch (16, 24, 32, 48, 64, 96, 128, 192 or 384) and be at most 3 per GPU per accumulation step:
+# 16 or 24 on 8 GPUs, up to 48 on 16, 96 on 32, 192 on 64.
 # DROP_CACHES: 1 drops the host page cache before each stage, as MLPerf requires for a timed run (default: on when
 # MLPERF_LOGGING is on). It needs root and a writable /proc/sys, and it affects every process on the host. The
 # MLPerf log records cache_clear=true only when the drop succeeded.
