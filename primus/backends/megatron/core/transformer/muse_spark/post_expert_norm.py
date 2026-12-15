@@ -111,7 +111,9 @@ if triton is not None:
         DY,
         DP,
         DWP,
+        D2S,
         T,
+        T_SRC,
         H,
         tiles_per_prog,
         stride_y,
@@ -121,6 +123,7 @@ if triton is not None:
         BLOCK_H: tl.constexpr,
         HAS_P: tl.constexpr,
         HAS_DW: tl.constexpr,
+        GATHER: tl.constexpr,
     ):
         # each program walks ``tiles_per_prog`` tiles of BLOCK_T rows and keeps its own
         # fp32 partial of dw (one row of DWP); the host sums the partials
@@ -137,7 +140,15 @@ if triton is not None:
             live = rows < T
             m = live[:, None] & cmask[None, :]
             y = tl.load(Y + rows[:, None] * stride_y + cols[None, :], mask=m, other=0.0).to(tl.float32)
-            g = tl.load(G + rows[:, None] * stride_g + cols[None, :], mask=m, other=0.0).to(tl.float32)
+            if GATHER:  # G is the un-permuted gradient: row d of ours is its row D2S[d] (out of range: 0)
+                src = tl.load(D2S + rows, mask=live, other=-1).to(tl.int64)
+                ok = live & (src >= 0) & (src < T_SRC)
+                g = tl.load(
+                    G + src[:, None] * stride_g + cols[None, :], mask=ok[:, None] & cmask[None, :], other=0.0
+                )
+                g = g.to(tl.float32)
+            else:
+                g = tl.load(G + rows[:, None] * stride_g + cols[None, :], mask=m, other=0.0).to(tl.float32)
             r = tl.load(RSTD + rows, mask=live, other=0.0)
             s = (y * wp1[None, :]).to(dt).to(tl.float32)
             if HAS_P:
@@ -219,8 +230,20 @@ class _PostExpertNormProbs(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         y, weight, probs, rstd = ctx.saved_tensors
-        grad = grad.contiguous()
         t, h = y.shape
+        # Primus-Turbo's deferred un-permute gradient (moe_backward_permute_quant_fusion): a storage-less tensor
+        # whose rows are rows of the un-permuted gradient; read them through the permute's dest2src instead of
+        # materializing the permuted copy
+        state = getattr(grad, "_gather_state", None)
+        gather = state is not None and state.materialized is None and tuple(grad.shape) == (t, h)
+        if gather:
+            state.validate_source()
+            state.plan.validate()
+            grad, d2s = state.source, state.plan.d2s
+            t_src = grad.shape[0]
+        else:
+            grad = grad.contiguous()
+            d2s, t_src = rstd, 0
         dy = torch.empty_like(y)
         has_p = ctx.has_p
         dp = torch.empty_like(probs) if has_p else None
@@ -244,7 +267,9 @@ class _PostExpertNormProbs(torch.autograd.Function):
                 dy,
                 dp if has_p else rstd,
                 dwp if has_dw else rstd,  # not written without HAS_DW
+                d2s,  # (not read without GATHER)
                 t,
+                t_src,
                 h,
                 tiles,
                 y.stride(0),
@@ -254,6 +279,7 @@ class _PostExpertNormProbs(torch.autograd.Function):
                 BLOCK_H=block,
                 HAS_P=has_p,
                 HAS_DW=has_dw,
+                GATHER=gather,
                 num_warps=warps,
             )
         dw = dwp.sum(0).to(weight.dtype) if has_dw else None

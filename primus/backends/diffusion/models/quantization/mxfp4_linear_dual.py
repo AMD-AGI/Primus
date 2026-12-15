@@ -3718,6 +3718,14 @@ class _AGKMajorPlan:
 
 _AG_PLANS: dict = {}
 _AG_CHECKED: dict = {}
+_AG_RESULT_FIELDS = (
+    "all_gather_output",
+    "all_gather_event",
+    "all_gather_work",
+    "param_all_gather_input_dtypes",
+    "param_all_gather_input_numels",
+    "all_gather_input_split_sizes",
+)
 
 
 def _ag_check(all_gather_output, split_sizes, plan, outs, world) -> None:
@@ -3751,14 +3759,29 @@ def _ag_kmajor_copy_out(all_gather_result, fsdp_params, group, **kwargs) -> None
     # Newer torch passes ``all_gather_output_fn=``; the stock copy-out below honours it.
     from torch.distributed.device_mesh import _get_device_handle
 
-    (
-        all_gather_output,
-        all_gather_event,
-        all_gather_work,
-        input_dtypes,
-        input_numels,
-        split_sizes,
-    ) = all_gather_result
+    # AllGatherResult is a NamedTuple that newer torch extends with extra fields, so read the
+    # fields this override needs by name; a layout we do not recognise goes to the stock copy-out.
+    names = getattr(all_gather_result, "_fields", None)
+    if names is not None and all(n in names for n in _AG_RESULT_FIELDS):
+        (
+            all_gather_output,
+            all_gather_event,
+            all_gather_work,
+            input_dtypes,
+            input_numels,
+            split_sizes,
+        ) = (getattr(all_gather_result, n) for n in _AG_RESULT_FIELDS)
+    elif names is None and len(all_gather_result) == len(_AG_RESULT_FIELDS):
+        (
+            all_gather_output,
+            all_gather_event,
+            all_gather_work,
+            input_dtypes,
+            input_numels,
+            split_sizes,
+        ) = all_gather_result
+    else:
+        return _AG_COPY_OUT(all_gather_result, fsdp_params, group, **kwargs)
     world = group.size()
     key = (tuple(map(id, fsdp_params)), tuple(split_sizes), all_gather_output.dtype, world)
     plan = _AG_PLANS.get(key)
