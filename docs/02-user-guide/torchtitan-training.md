@@ -8,7 +8,7 @@ PyTorch is an open-source machine learning framework that is widely used for mod
 
 The PyTorch for ROCm training Docker image `rocm/primus:v26.11`, available through [Docker Hub](https://hub.docker.com/r/rocm/primus/tags), provides a prebuilt, optimized environment for fine-tuning and pretraining a model on the AMD Instinct™ MI300X, MI325X, MI350X, and MI355X GPUs.
 
-For the full software stack of this image (ROCm, PyTorch, Transformer Engine, Flash Attention, hipBLASLt, Triton, RCCL, and the rest), see [Release notes → `rocm/primus:v26.11`](../01-getting-started/release-notes.md#rocmprimusv2611). The release notes are the single source of truth for image contents, and also cover the previous [`rocm/primus:v26.9`](../01-getting-started/release-notes.md#rocmprimusv269).
+For the full software stack of this image (ROCm, PyTorch, Transformer Engine, Flash Attention, hipBLASLt, Triton, RCCL, and the rest), see [Release notes → `rocm/primus:v26.11`](../01-getting-started/release-notes.md#rocmprimusv2611). The release notes are the single source of truth for image contents, and also cover the previous [`rocm/primus:v26.10`](../01-getting-started/release-notes.md#rocmprimusv2610).
 
 Training is launched with `primus-cli`, the unified Primus CLI that covers direct, container, and Slurm execution from the same YAML configuration. See the [CLI reference](./cli-reference.md).
 
@@ -24,9 +24,9 @@ Read this section before starting a training run. It collects the settings this 
 
 ### Changes you might need to act on
 
-**The pretrain prepare step honors `DATA_PATH`.** It used `./data/` unless `--data_path` was passed, ignoring the `DATA_PATH` environment variable, so TorchTitan looked for tokenizer assets in `./data/` and downloaded them again when they were missing there. It now defaults to `DATA_PATH`, falling back to `./data/`; `--data_path` still takes precedence, and a relative `DATA_PATH` resolves against the launch directory ([#1414](https://github.com/AMD-AGI/Primus/pull/1414)).
+**The MI325X GPT-OSS recipes force balanced routing.** TorchTitan GPT-OSS now honors `debug.moe_force_load_balance`, and the MI325X `gpt_oss_20B` and `gpt_oss_120B` recipes (BF16 and FP8) set it, so their results are not comparable with v26.10 runs of the same files ([#1446](https://github.com/AMD-AGI/Primus/pull/1446)).
 
-**The MI355X Llama 3.1 70B recipes train for fewer iterations** ([#1306](https://github.com/AMD-AGI/Primus/pull/1306)), so their runs are shorter than with v26.9.
+**Copy-engine all-gather for FSDP2: `FSDP_ALL_GATHER_BACKEND=rccl_sdma`.** This is the setting that turns on the RCCL-SDMA all-gather; `SDMA_ALL_GATHER=1` remains as an alias, and container mode now forwards both. Across nodes, the copy-engine all-gather needs `NCCL_CROSS_NIC` other than `0`, Primus's default, and a fabric that routes between rails; with `0` it falls back to RCCL kernels, and the launcher now warns. Keep `0` on rail-isolated fabrics, which need it. See [RCCL-SDMA for TorchTitan](../04-technical-guides/rccl-sdma-torchtitan.md) ([#1511](https://github.com/AMD-AGI/Primus/pull/1511)).
 
 ### Architecture-specific settings
 
@@ -39,11 +39,11 @@ export NVTE_CK_IS_V3_ATOMIC_FP32=1
 
 ### Known issues
 
-The v26.10 QA runs found no TorchTitan issues.
+The v26.11 QA runs found no TorchTitan issues.
 
-**Fixed in v26.10:**
+**Fixed in v26.11:**
 
-- Selective op activation checkpointing under `torch.compile` with FSDP2 failed in the backward pass with `profiler._record_function_enter_new ... not found in storage`, because the profiler's `record_function` markers do not repeat between forward and recompute as PyTorch's selective checkpointing requires. Those profiler-only ops are now ignored by selective checkpointing ([#1274](https://github.com/AMD-AGI/Primus/pull/1274)).
+- The copy-engine (RCCL-SDMA) all-gather is attached to TorchTitan FSDP2. The patch logged `installed`, but modules that had imported `fully_shard` by name kept the original function, so FSDP's all-gather buffers were never registered and every all-gather silently stayed on RCCL kernels. The patch now rebinds `fully_shard` everywhere it was imported, before TorchTitan's weight-tying patch captures it ([#1511](https://github.com/AMD-AGI/Primus/pull/1511)).
 
 ### Registry change
 
