@@ -37,6 +37,9 @@ import torch.nn.functional as F
 logger = logging.getLogger(__name__)
 
 KEPT_LINEAR_OPS = ("primus_automodel::kept_linear.default",)
+# Kept ops whose output a compiled block's backward may not save (see ``apply_keeping_self_attention``): none. The
+# linear adds its bias inside the op, and its output feeds an op that saves it (the FFN activation, the QK norm).
+REUSE_EXPOSED_OPS: tuple = ()
 
 
 def _linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> torch.Tensor:
