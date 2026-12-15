@@ -235,7 +235,8 @@ def validate_turbo_attention_backend(args) -> None:
 
 def validate_turbo_deepep_fp8_dispatch(args) -> None:
     """The FP8 dispatch hands the experts a grouped FP8 tensor: only Turbo's FP8 grouped GEMM
-    (unpadded) or fused grouped MLP take it, and only under one tensorwise scale."""
+    (unpadded) or fused grouped MLP take it, and only under one tensorwise scale. Whatever else
+    would read or rewrite the experts' input as a BF16 tensor is refused."""
     option = "turbo_deepep_fp8_dispatch"
     if not getattr(args, option, False):
         return
@@ -259,6 +260,21 @@ def validate_turbo_deepep_fp8_dispatch(args) -> None:
         )
     if getattr(args, "turbo_fp8_permute", False):
         raise ValueError(f"{option}=True replaces turbo_fp8_permute's forward; set turbo_fp8_permute=False.")
+    # Padded expert groups (pad_multiple > 0) take a permute path no GPU test covers yet; the
+    # sync-free MoE stages turn this on with FP8.
+    if getattr(args, "moe_router_padding_for_quantization", False):
+        raise ValueError(
+            f"{option}=True does not support moe_router_padding_for_quantization (padded expert groups), "
+            "which turbo_sync_free_moe_stage >= 1 turns on with FP8."
+        )
+    # These multiply or offload the experts' input as a BF16 tensor; it is an FP8 QuantizedTensor here.
+    if getattr(args, "moe_apply_probs_on_input", False):
+        raise ValueError(f"{option}=True does not support moe_apply_probs_on_input.")
+    if getattr(args, "fine_grained_activation_offloading", False) and "expert_fc1" in (
+        getattr(args, "offload_modules", None) or []
+    ):
+        raise ValueError(f"{option}=True does not support offload of expert_fc1.")
+    # As for turbo_fp8_permute: the experts' activation recompute (CheckpointWithoutOutput) has not run with it.
     recompute_modules = getattr(args, "recompute_modules", None) or []
     if getattr(args, "recompute_granularity", None) == "selective" and "moe_act" in recompute_modules:
         raise ValueError(f"{option}=True does not support recompute of moe_act.")

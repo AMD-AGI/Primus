@@ -7,8 +7,8 @@
 """Parts of ``turbo_deepep_fp8_dispatch`` that need only torch (docs/features/turbo_deepep_fp8_dispatch.md).
 
 - ``local_amax`` / ``ep_amax``: the abs-max the FP8 dispatch casts with, all-reduced (MAX) over the
-  EP group. A rank with no tokens contributes 0 and still joins the all-reduce, so the other ranks
-  do not wait on it.
+  dispatcher's TP x EP group. Every rank calls it once per FP8 dispatch; a rank with no tokens
+  contributes 0 instead of failing before the collective, which would leave the others waiting in it.
 - ``require_turbo_internals``: the FP8 dispatch calls Primus-Turbo functions that are not part of
   its public ops (the dispatch, permute and quantize kernels). A Primus-Turbo without them, or with
   other keyword names, is refused when the dispatcher is built, with the names that are missing,
@@ -24,7 +24,7 @@ from typing import Iterable, List, Mapping, Tuple
 import torch
 import torch.distributed as dist
 
-# module -> names the FP8 forward dispatch imports from it
+# module -> names the FP8 dispatch (its forward and backward) imports from it
 FP8_DISPATCH_TURBO_SYMBOLS: Mapping[str, Tuple[str, ...]] = {
     "primus_turbo.pytorch.core.backend": ("BackendType",),
     "primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils": ("group_offs_from_lens",),
@@ -79,15 +79,15 @@ def missing_turbo_internals(
     for module_name, names in symbols.items():
         try:
             module = importlib.import_module(module_name)
-        except ImportError:
-            missing.extend(f"{module_name}.{name}" for name in names)
+        except Exception as exc:  # noqa: BLE001  ImportError, or whatever the package raises at import
+            missing.extend(f"{module_name}.{name} ({type(exc).__name__}: {exc})" for name in names)
             continue
         missing.extend(f"{module_name}.{name}" for name in names if not hasattr(module, name))
     for (module_name, name), keywords in (kwargs or {}).items():
         try:
             func = getattr(importlib.import_module(module_name), name)
-        except (ImportError, AttributeError):
-            continue  # already listed above, or not asked for by name
+        except Exception:  # noqa: BLE001
+            continue  # listed above with the reason
         try:
             params = inspect.signature(func).parameters
         except (TypeError, ValueError):
@@ -108,6 +108,6 @@ def require_turbo_internals(
     if missing:
         raise RuntimeError(
             f"{option}=True calls Primus-Turbo internals that the installed Primus-Turbo does not have: "
-            f"{', '.join(missing)}. Install the Primus-Turbo commit Primus's CI pins "
-            f"(PRIMUS_TURBO_COMMIT in .github/workflows/ci.yaml) or a later one, or set {option}=False."
+            f"{', '.join(missing)}. Install Primus-Turbo at b7898205 (PRIMUS_TURBO_COMMIT in "
+            f".github/workflows/ci.yaml) or later, or set {option}=False."
         )

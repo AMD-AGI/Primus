@@ -3054,6 +3054,8 @@ class _FP8DeepEPDispatch(torch.autograd.Function):
         ctx.handle = handle
         ctx.async_finish = async_finish
         ctx.allocate_on_comm_stream = allocate_on_comm_stream
+        ctx.recv_shape = (recv_fp8.shape[0], hidden_size)
+        ctx.orig_dtype = hidden_states.dtype
         recv = PrimusTurboQuantizedTensor(
             recv_fp8,
             scale_inv,
@@ -3072,6 +3074,8 @@ class _FP8DeepEPDispatch(torch.autograd.Function):
             moe_combine_impl,
         )
 
+        if grad_recv is None:  # only the probs reached the loss
+            grad_recv = torch.zeros(ctx.recv_shape, dtype=ctx.orig_dtype, device=grad_probs.device)
         grad_x, grad_token_probs = moe_combine_impl(
             grad_recv.contiguous(),
             ctx.group,
@@ -3288,14 +3292,23 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             require_turbo_internals(
                 "turbo_deepep_fp8_dispatch", FP8_DISPATCH_TURBO_SYMBOLS, FP8_DISPATCH_TURBO_KWARGS
             )
+            # _FP8Permute builds the row_id_map with the TURBO permute; Turbo's _pre_combine reads it
+            # with the dispatcher's permute_backend, so the two must agree.
+            from primus_turbo.pytorch.core.backend import BackendType
 
-    def _fp8_permute_dtypes(self):
-        """(input, grad) FP8 dtypes the fused grouped MLP expects, or (None, None).
+            permute_backend = getattr(self.deepep_dispatcher, "permute_backend", BackendType.TURBO)
+            if permute_backend != BackendType.TURBO:
+                raise ValueError(
+                    f"turbo_deepep_fp8_dispatch permutes with the TURBO backend; the dispatcher uses {permute_backend}."
+                )
 
-        Only tensorwise current scaling: that is the one recipe whose scale is a single scalar,
-        so quantizing the dispatched tokens before permute is exact.
-        """
-        if not self.turbo_fp8_permute or not PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
+    @staticmethod
+    def _tensorwise_fp8_dtypes(enabled: bool):
+        """(input, grad) FP8 dtypes of the Turbo tensorwise recipe in effect when ``enabled``, else
+        (None, None). Only tensorwise current scaling: its scale is a single scalar, so the tokens
+        can be quantized before the permute (``turbo_fp8_permute``) or before the dispatch, with one
+        scale shared by every rank of the group (``turbo_deepep_fp8_dispatch``)."""
+        if not enabled or not PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled():
             return None, None
         quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
         if not quant_config.current_scaling():
@@ -3305,23 +3318,14 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         fmt = quant_config.data().format
         return _get_fp8_dtype(fmt, True), _get_fp8_dtype(fmt, False)
 
+    def _fp8_permute_dtypes(self):
+        """(input, grad) FP8 dtypes the fused grouped MLP expects under ``turbo_fp8_permute``, or (None, None)."""
+        return self._tensorwise_fp8_dtypes(self.turbo_fp8_permute)
+
     def _fp8_dispatch_dtype(self):
-        """FP8 dtype of the dispatched tokens under ``turbo_deepep_fp8_dispatch``, or None.
-
-        Only tensorwise current scaling: one scale for the whole expert input is what lets the
-        cast move before dispatch (the scale is shared by every rank of the EP group).
-        """
-        if (
-            not self.turbo_deepep_fp8_dispatch
-            or not PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
-        ):
-            return None
-        quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
-        if not quant_config.current_scaling():
-            return None
-        from primus_turbo.pytorch.ops.utils import _get_fp8_dtype
-
-        return _get_fp8_dtype(quant_config.data().format, True)
+        """FP8 dtype of the dispatched tokens under ``turbo_deepep_fp8_dispatch``, or None (a layer
+        outside Turbo FP8 tensorwise keeps the BF16 dispatch)."""
+        return self._tensorwise_fp8_dtypes(self.turbo_deepep_fp8_dispatch)[0]
 
     def dispatch_preprocess(
         self,
@@ -3467,18 +3471,19 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         Returns:
             A tuple of permuted tokens, token counts per expert, and permuted probabilities.
         """
-        quantize_dtype, _ = self._fp8_permute_dtypes()
-        if isinstance(hidden_states, PrimusTurboQuantizedTensor):
+        if self.turbo_deepep_fp8_dispatch and isinstance(hidden_states, PrimusTurboQuantizedTensor):
             # FP8-dispatched rows (turbo_deepep_fp8_dispatch): permute the FP8 bytes.
             permuted_input, tokens_per_expert, permuted_probs = self._fp8_post_dispatch(hidden_states, probs)
-        elif quantize_dtype is None:
-            permuted_input, tokens_per_expert, permuted_probs = self.deepep_dispatcher._post_dispatch(
-                hidden_states, probs
-            )
         else:
-            permuted_input, tokens_per_expert, permuted_probs = self.deepep_dispatcher._post_dispatch(
-                hidden_states, probs, quantize_dtype=quantize_dtype
-            )
+            quantize_dtype, _ = self._fp8_permute_dtypes()
+            if quantize_dtype is None:
+                permuted_input, tokens_per_expert, permuted_probs = self.deepep_dispatcher._post_dispatch(
+                    hidden_states, probs
+                )
+            else:
+                permuted_input, tokens_per_expert, permuted_probs = self.deepep_dispatcher._post_dispatch(
+                    hidden_states, probs, quantize_dtype=quantize_dtype
+                )
         if self.config.moe_router_dtype == "fp64":
             permuted_probs = permuted_probs.to(torch.float64)
         return permuted_input, tokens_per_expert, permuted_probs

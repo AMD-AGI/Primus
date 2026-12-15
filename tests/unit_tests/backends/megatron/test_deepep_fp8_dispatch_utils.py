@@ -87,11 +87,20 @@ def test_missing_turbo_internals_names_missing_modules_symbols_and_keywords(monk
             ("fake_turbo_q", "permute"): ("x",),
         },
     )
-    assert missing == [
-        "fake_turbo_q.permute",
-        "fake_turbo_absent.anything",
-        "fake_turbo_q.quantize(amax_partials=)",
-    ]
+    assert missing[0] == "fake_turbo_q.permute"
+    assert missing[1].startswith("fake_turbo_absent.anything (ModuleNotFoundError")
+    assert missing[2:] == ["fake_turbo_q.quantize(amax_partials=)"]
+
+
+def test_missing_turbo_internals_reports_a_module_that_fails_to_import(monkeypatch):
+    """A Primus-Turbo that raises at import (no GPU visible, say) is reported, not a raw traceback."""
+
+    def find_module_raises(name, *args, **kwargs):
+        raise RuntimeError("No HIP GPUs are available")
+
+    monkeypatch.setattr("importlib.import_module", find_module_raises)
+    missing = missing_turbo_internals({"fake_turbo_gpu": ("f",)}, {("fake_turbo_gpu", "f"): ("x",)})
+    assert missing == ["fake_turbo_gpu.f (RuntimeError: No HIP GPUs are available)"]
 
 
 def test_require_turbo_internals_names_the_option(monkeypatch):

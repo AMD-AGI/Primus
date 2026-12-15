@@ -15,6 +15,14 @@ from tests.utils import skip_if_no_cuda
 
 skip_if_no_cuda()
 
+from primus.backends.megatron.core.extensions.deepep_fp8_dispatch_utils import (  # noqa: E402  isort:skip
+    FP8_DISPATCH_TURBO_SYMBOLS,
+    missing_turbo_internals,
+)
+
+if missing_turbo_internals(FP8_DISPATCH_TURBO_SYMBOLS):
+    pytest.skip("this Primus-Turbo predates the FP8 dispatch's internals", allow_module_level=True)
+
 from primus_turbo.pytorch.core.backend import BackendType  # noqa: E402  isort:skip
 from primus_turbo.pytorch.core.low_precision import (  # noqa: E402  isort:skip
     ScalingGranularity,
@@ -57,7 +65,10 @@ def test_fp8_permute_matches_quantize_after_permute(hidden):
         quantize_dtype=float8_e4m3,
     )
 
-    amax = tokens.abs().amax().float().reshape(1)
+    # Turbo's reference scales by the routed tokens' amax (a token routed to no local expert is not
+    # permuted); give the FP8 path the same amax, so the bytes must match exactly.
+    routed = (indices >= 0).any(dim=-1)
+    amax = tokens[routed].abs().amax().float().reshape(1)
     data, scale_inv = quantize_fp8_tensorwise_pad_impl(tokens, float8_e4m3, k_align=128, amax_partials=amax)
     fp8_tokens = PrimusTurboQuantizedTensor(
         data,
