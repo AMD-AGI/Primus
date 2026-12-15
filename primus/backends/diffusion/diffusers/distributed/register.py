@@ -17,6 +17,7 @@ from primus.backends.diffusion.diffusers.protocols import (
 )
 
 for _hook in (
+    ep.TokenChoiceSwapBuildHook(),
     ep.Fp32RouterBuildHook(),
     ep.BmmExpertsBuildHook(),
     ep.TokenChoiceBackendHook(),

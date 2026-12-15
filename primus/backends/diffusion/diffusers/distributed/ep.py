@@ -143,6 +143,8 @@ options.declare(
     "bias_update_factor",  # token_choice: aux-loss-free selection-bias step (0 = off)
     "metrics",  # token_choice: load-balance metrics "off" (default) | "brief" | "detailed" (ep_token_choice.py)
     "metrics_interval",  # token_choice: report the load-balance metrics every N steps (default 1)
+    "top_k",  # token_choice, layer swap (Nucleus-Image): experts per token (default: the DeepSeek-V3 preset, 8)
+    "shared_expert",  # token_choice, layer swap (Nucleus-Image): keep the shared expert (default true)
 )
 
 ROUTER_DTYPES = ("float32", "model")
@@ -173,6 +175,8 @@ class EpConfig:
     bias_update_factor: float = 0.0
     metrics: str = "off"
     metrics_interval: int = 1
+    top_k: Optional[int] = None  #: ``None`` = the model's token-choice preset (``to_token_choice``)
+    shared_expert: bool = True
 
     @classmethod
     def from_options(cls) -> "EpConfig":
@@ -213,7 +217,16 @@ class EpConfig:
                 f"{SECTION}.metrics: {metrics} needs {SECTION}.router: token_choice (the load-balance metrics are those of "
                 "the token-choice router; expert-choice loads are constant by construction)"
             )
-        return cls(router, backend, kind, aux, bias, metrics, interval)
+        top_k = options.integer(f"{SECTION}.top_k", None)
+        if top_k is not None and top_k < 1:
+            raise ValueError(f"{SECTION}.top_k must be >= 1, got {top_k}")
+        shared = options.flag(f"{SECTION}.shared_expert", True)
+        if kind == "expert_choice" and (top_k is not None or options.explicit(f"{SECTION}.shared_expert")):
+            raise ValueError(
+                f"{SECTION}.top_k / shared_expert need {SECTION}.router: token_choice (they configure the token-choice layer "
+                "swap; expert-choice routing keeps the model's own layer)"
+            )
+        return cls(router, backend, kind, aux, bias, metrics, interval, top_k, shared)
 
 
 # --------------------------------------------------------------------------------------------- refusals
@@ -239,11 +252,16 @@ def validate_ep(
     it; ``ParallelDims`` checks it again when the mesh is built. ``tp`` and ``pp`` are the tensor- and pipeline-parallel degrees.
     """
     if pp > 1 and EpConfig.from_options().router == "token_choice":
-        raise ValueError(
-            f"primus_diffusion_moe.router: token_choice is refused with pipeline parallelism (parallelism.pp_size {pp}): not "
-            "validated (the gate statistics are stage-local and the auxiliary-loss scale is applied on top of the pipeline "
-            "schedule's own micro-batch division); use the expert-choice router"
-        )
+        # The token-choice x PP combination is allowed: the gate statistics are stage-local and reduced over the stage's
+        # data-parallel x context-parallel group, and the aux-loss scale is the pipeline engine's per-micro-batch factor
+        # (``DiffusersEngine.aux_loss_scale``). What stays refused: the per-layer metric keys are numbered inside a stage and
+        # would collide across stages.
+        if EpConfig.from_options().metrics == "detailed":
+            raise ValueError(
+                f"{SECTION}.metrics: detailed is refused with pipeline parallelism (parallelism.pp_size {pp}): the per-layer "
+                "keys are numbered inside a stage and would collide across stages (use brief: the values are folded over "
+                "the pipeline group)"
+            )
     if ep <= 1:
         if EpConfig.from_options().router == "token_choice":
             validate_token_choice(objective)
@@ -786,6 +804,29 @@ class TokenChoiceBackendHook:
             cfg.aux_loss_coeff if options.explicit(f"{SECTION}.aux_loss_coeff") else None,
             cfg.bias_update_factor if options.explicit(f"{SECTION}.bias_update_factor") else None,
         )
+
+
+class TokenChoiceSwapBuildHook:
+    """``router: token_choice`` for a model whose stock layers are expert-choice (Nucleus-Image): the model's ``to_token_choice`` swaps
+    every MoE layer to a ``TokenChoiceMoE`` in place (the same parameter objects, names and checkpoint keys, plus the router bias
+    buffer) with its DeepSeek-V3-style preset. A model that builds ``TokenChoiceMoE`` blocks itself has no such method and needs no swap.
+    Order 271: first, before the expert-choice bmm swap (272), the YAML gate / backend options (273) and the fp32 router (274).
+    """
+
+    name = "token_choice_layer_swap"
+    order = EP_HOOK_ORDER - 4
+
+    def applies(self, model: Any, config: Any) -> bool:
+        return (
+            EpConfig.from_options().router == "token_choice"
+            and callable(getattr(model, "to_token_choice", None))
+            and not hasattr(model, "get_base_model")
+        )
+
+    def apply(self, model: Any, config: Any) -> Any:
+        cfg = EpConfig.from_options()
+        model.to_token_choice(top_k=cfg.top_k, shared_expert=cfg.shared_expert)
+        return model
 
 
 class EpBuildHook:
