@@ -93,6 +93,10 @@ def test_hook_orders_and_discovery(fresh_options):
         ("quantization", 200),
         ("context_parallel", 260),
         ("tensor_parallel", 270),
+        (
+            "token_choice_layer_swap",
+            271,
+        ),  # first of the MoE hooks: the swapped layers are what 272-275 act on
         ("expert_choice_bmm_ep1", 272),
         ("token_choice_expert_backend", 273),
         ("moe_router_fp32", 274),
