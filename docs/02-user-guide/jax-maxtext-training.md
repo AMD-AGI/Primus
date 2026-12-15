@@ -10,7 +10,7 @@ AMD provides a ready-to-use Docker image for AMD Instinct MI300X and MI355X GPUs
 
 For the full software stack of this image (ROCm, JAX, Transformer Engine, hipBLASLt, RCCL, TensorFlow, and the rest), see [Release notes → `rocm/jax-training:maxtext-v26.11`](../01-getting-started/release-notes.md#rocmjax-trainingmaxtext-v2611). The release notes are the single source of truth for image contents.
 
-> **Primus source:** The v26.11 image bundles Primus at its build commit `31128a29` (`/workspace/Primus`). `release/v26.11` has moved on since the build, so use a checkout of the branch—`primus-cli container` mounts it into the image for you. See [Release notes → Primus source for v26.11](../01-getting-started/release-notes.md#primus-source-for-v2611).
+> **Primus source:** The v26.11 image bundles Primus at its build commit `b19432de` (`/workspace/Primus`). `release/v26.11` has moved on since the build, so use a checkout of the branch—`primus-cli container` mounts it into the image for you. See [Release notes → Primus source for v26.11](../01-getting-started/release-notes.md#primus-source-for-v2611).
 
 ---
 
@@ -95,7 +95,7 @@ Browse `examples/maxtext/configs/` for the authoritative list — it tracks what
 
 For Qwen3 30B-A3B, DeepSeek-V2-lite (16B) and Gemma4 26B, the default `bf16` recipes (and the `fp8` recipes on MI355X) are dropless: every token reaches every expert it is routed to (`capacity_factor: -1`), and the expert matmuls run as one grouped GEMM on Primus-Turbo (`sparse_matmul: true`, `megablox: false`, `use_turbo_grouped_gemm: true`) with FSDP 8 instead of expert parallelism. The grouped GEMM backend is `hipblaslt` on MI300X/MI325X and `flydsl` on MI355X.
 
-**Requirements.** These recipes need MaxText `release/v26.11` or later and Primus-Turbo built for JAX with the hipBLASLt and FlyDSL grouped GEMM backends (FlyDSL 0.3.4.1 on MI355X). The `rocm/jax-training:maxtext-v26.11` image described in this page has all of them (see [Release notes → `rocm/jax-training:maxtext-v26.11`](../01-getting-started/release-notes.md#rocmjax-trainingmaxtext-v2611)). On older images MaxText rejects the recipes at startup; use the `<model>-bf16-token_dropping-pretrain.yaml` recipes there.
+**Requirements.** These recipes need MaxText `release/v26.10` or later, or the `third_party/maxtext` commit Primus pins, which Primus patches to match, and Primus-Turbo built for JAX with the hipBLASLt and FlyDSL grouped GEMM backends (FlyDSL 0.3.4.1 on MI355X). The `rocm/jax-training:maxtext-v26.11` image described in this page has all of them (see [Release notes → `rocm/jax-training:maxtext-v26.11`](../01-getting-started/release-notes.md#rocmjax-trainingmaxtext-v2611)). On older images MaxText rejects the recipes at startup; use the `<model>-bf16-token_dropping-pretrain.yaml` recipes there.
 
 **fp8 on MI355X.** The dropless `fp8` recipes set `turbo_grouped_gemm_quant: fp8` instead of MaxText's `quantization: fp8`: the routed-expert matmuls run in fp8 (per-tensor e4m3, forward and both gradients), while attention and the other dense layers run in bf16. MaxText's `quantization` cannot be combined with the Turbo grouped GEMM.
 
