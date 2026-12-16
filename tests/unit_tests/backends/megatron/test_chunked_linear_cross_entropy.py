@@ -11,8 +11,6 @@ Stock path (TP=1): ``logits = x @ W^T`` in bf16 ->
 ZAYA1's wiring is tested in ``test_zaya1_model.py``.
 """
 
-import os
-import socket
 from types import SimpleNamespace
 
 import pytest
@@ -36,19 +34,12 @@ def _fresh_compile_caches():
     yield
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 @pytest.fixture(scope="module")
-def tp_group():
+def tp_group(tmp_path_factory):
     created = False
     if not dist.is_initialized():
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", str(_free_port()))
-        dist.init_process_group("gloo", rank=0, world_size=1)
+        store = dist.FileStore(str(tmp_path_factory.mktemp("pg") / "store"), 1)
+        dist.init_process_group("gloo", store=store, rank=0, world_size=1)
         created = True
     group = dist.new_group([0], backend="gloo")
     yield group
