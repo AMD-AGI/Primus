@@ -26,6 +26,18 @@ def test_token_choice_under_pp_equals_the_single_process_run(case):
     assert all(not kinds for kinds in detected.values()), detected
 
 
+def test_dynamic_stage_metadata_leaves_the_gate_statistics_equal_to_the_single_process_run():
+    """``stage_metadata: dynamic`` runs a forward per stage with autograd on before the first action; the gates must not count it
+    (counts, bias and aux metrics equal the one-process run, as with static metadata)."""
+    detected = worker.spawn_case("pp2_dynamic")
+    assert all(not kinds for kinds in detected.values()), detected
+
+
+def test_a_gate_that_counts_the_dynamic_metadata_probe_is_detected():
+    detected = worker.spawn_case("mutant_pp2_dynamic_counted")
+    assert "loads" in set().union(*detected.values()), detected
+
+
 def test_the_double_scaled_aux_loss_is_detected_in_the_router_gradient():
     """The pre-fix scale ``1 / grad_accum`` on top of the schedule's division by M changes the router weight's gradient."""
     detected = worker.spawn_case("mutant_double_scale")
