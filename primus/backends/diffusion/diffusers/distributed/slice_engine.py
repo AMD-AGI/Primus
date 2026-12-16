@@ -355,6 +355,10 @@ class SliceEngine(PipelineEngine):
                 "step 1 as well), and a slice run of N steps needs N recordings"
             )
         recording = Recording.load(path)
+        if torch.device(self.config.device).type == "cuda":
+            # page-locked, so that a replayed receive is an asynchronous copy (ReplayNeighbours refuses a pageable source): pinned here,
+            # in the read before the step's actions, not in them
+            recording.pin_memory()
         if recording.step is not None and recording.step != step:
             raise ValueError(f"{path} is the recording of step {recording.step}; step {step} was asked for")
         pm = self._pmesh()
