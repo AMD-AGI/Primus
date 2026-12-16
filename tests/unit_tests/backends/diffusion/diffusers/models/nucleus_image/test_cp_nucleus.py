@@ -343,9 +343,19 @@ def test_pipeline_with_context_parallelism_is_still_refused_for_nucleus():
 def restore_ulysses_backward():
     from diffusers.models import attention_dispatch as ad
 
-    orig = ad.TemplatedUlyssesAttention.backward
-    yield ad.TemplatedUlyssesAttention
-    ad.TemplatedUlyssesAttention.backward = orig
+    cls = ad.TemplatedUlyssesAttention
+    orig = cls.__dict__[
+        "backward"
+    ]  # possibly the patched one: an earlier test or run in this process may have applied it
+
+    def stock_stand_in(
+        ctx, grad_out, *args
+    ):  # an unmarked backward, so "not yet patched" holds whatever ran before
+        raise NotImplementedError
+
+    cls.backward = staticmethod(stock_stand_in)
+    yield cls
+    cls.backward = orig
 
 
 @pytest.mark.parametrize(
