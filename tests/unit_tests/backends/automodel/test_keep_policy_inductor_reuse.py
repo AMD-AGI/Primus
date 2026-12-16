@@ -417,7 +417,7 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         extra_ops, safe = (), ()
         if "kept_linear" in kept:
             assert kept_linear.install(model, ffn_up=True, qkv=True, log_prefix="[test]") == 4
-            extra_ops, safe = kept_linear.KEPT_LINEAR_OPS, kept_linear.REUSE_SAFE_OPS
+            extra_ops, safe = kept_linear.routed_ops(model), kept_linear.REUSE_SAFE_OPS
         if "ffn_down_fused" in kept:
             extra_ops, safe = extra_ops + ffn_down_fused.KEPT_OPS, safe + ffn_down_fused.REUSE_SAFE_OPS
         if kept == "undeclared_biasless_up":

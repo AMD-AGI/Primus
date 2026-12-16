@@ -102,6 +102,7 @@ class TestKeepSelfAttention:
         monkeypatch.setattr(
             kept_linear, "install", lambda model, **k: calls["kept_linear"].append(k) or calls["routed"]
         )
+        monkeypatch.setattr(kept_linear, "routed_ops", lambda model: ("ns::routed.default",))
         return calls
 
     def test_full_ac_keeps_self_attention(self, automodel, keeps, set_option):
@@ -118,7 +119,7 @@ class TestKeepSelfAttention:
         set_option("primus_wan.ac_keep_ffn_up", True)
         automodel.sidecar._apply(_model(), activation_checkpointing=True)
         assert keeps["kept_linear"] == [{"ffn_up": True, "qkv": False, "log_prefix": wan._LOG_PREFIX}]
-        assert keeps["keep"] == [kept_linear.KEPT_LINEAR_OPS]
+        assert keeps["keep"] == [("ns::routed.default",)], "only the ops the routed linears call"
         assert keeps["safe"] == [kept_linear.REUSE_SAFE_OPS]
 
     def test_no_routed_linear_keeps_no_linear_op(self, automodel, keeps, set_option):

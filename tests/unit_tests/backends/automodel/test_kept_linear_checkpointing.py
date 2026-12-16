@@ -126,7 +126,7 @@ def _models():
         keep,
         ("blocks",),
         log_prefix="[test]",
-        extra_ops=kept_linear.KEPT_LINEAR_OPS,
+        extra_ops=kept_linear.routed_ops(keep),
         reuse_safe_ops=kept_linear.REUSE_SAFE_OPS,
     )
     return reference, full, keep
@@ -207,24 +207,60 @@ def test_a_routed_linear_under_autocast_matches_nn_linear():
         torch.testing.assert_close(a, b, rtol=1e-2, atol=1e-2)
 
 
-def test_traceable_fp8_linears_are_routed_to_the_fp8_ops():
+def _traceable_fp8_linear(delayed_scaling):
+    """A TraceableFloat8Linear as far as routing reads it (the class and delayed_scaling); the constructor needs
+    Primus-Turbo, which queries the device when it is imported."""
     from primus.backends.automodel.quantization._fp8_linear_traceable import (
         TraceableFloat8Linear,
     )
 
-    def make(delayed_scaling):
-        # Routing reads only the class and delayed_scaling; the constructor needs Primus-Turbo, which
-        # queries the device when it is imported.
-        linear = TraceableFloat8Linear.__new__(TraceableFloat8Linear)
-        nn.Module.__init__(linear)
-        linear.delayed_scaling = delayed_scaling
-        return linear
+    linear = TraceableFloat8Linear.__new__(TraceableFloat8Linear)
+    nn.Module.__init__(linear)
+    linear.delayed_scaling = delayed_scaling
+    return linear
 
-    dynamic, delayed = make(False), make(True)
+
+def test_traceable_fp8_linears_are_routed_to_the_fp8_ops():
+    dynamic, delayed = _traceable_fp8_linear(False), _traceable_fp8_linear(True)
     assert kept_linear.route(dynamic)
     assert kept_linear.route(delayed)
     assert dynamic.forward.__func__ is kept_linear._kept_fp8_forward
     assert delayed.forward.__func__ is kept_linear._kept_fp8_delayed_forward
+
+
+_BF16_OP = "primus_automodel::kept_linear.default"
+_FP8_OP = "primus_automodel::kept_fp8_linear.default"
+_FP8_DELAYED_OP = "primus_automodel::kept_fp8_linear_delayed.default"
+
+
+@pytest.mark.parametrize(
+    "ffn_up, want, keep_safe",
+    [
+        ("bf16", (_BF16_OP,), False),
+        ("fp8", (_BF16_OP, _FP8_OP), True),
+        ("fp8_delayed", (_BF16_OP, _FP8_OP, _FP8_DELAYED_OP), True),
+    ],
+)
+def test_the_policy_gets_only_the_ops_the_routed_linears_call(ffn_up, want, keep_safe):
+    """A BF16 run passes only the op declared safe from Inductor's reuse, so its blocks compile with Inductor's
+    settings; routed FP8 linears add their ops, which are not declared safe, so the blocks compile keep-safe. A
+    delayed-scaling linear's eval forwards call the dynamic op, so it adds both."""
+    model = _Model()
+    assert kept_linear.routed_ops(model) == ()
+    if ffn_up != "bf16":
+        for block in model.blocks:
+            block.ffn.net[0].proj = _traceable_fp8_linear(ffn_up == "fp8_delayed")
+    assert kept_linear.install(model, ffn_up=True, qkv=True, log_prefix="[test]") == 4
+    assert kept_linear.routed_ops(model) == want
+    ac.apply_keeping_self_attention(
+        helpers,
+        model,
+        ("blocks",),
+        log_prefix="[test]",
+        extra_ops=kept_linear.routed_ops(model),
+        reuse_safe_ops=kept_linear.REUSE_SAFE_OPS,
+    )
+    assert ["compile" in vars(block._checkpoint_wrapped_module) for block in model.blocks] == [keep_safe] * 2
 
 
 def test_every_kept_op_is_registered_for_the_policy():
