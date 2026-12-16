@@ -9,9 +9,11 @@ platform:
 # Nucleus-Image MoE 100B proxy (moe100b, random init) on synthetic video latents of 75600 tokens per clip: the data of the per-node slice of a
 # 4-stage pipeline with 2 virtual stages per rank (one node per stage, EP8 inside the node). A clip is the latent [16, 21, 90, 160] (21 frames; 75600 tokens
 # after the 2 x 2 packing, F x H/2 x W/2 = 21 x 45 x 80 with the 3D frame / height / width RoPE) and 512 text tokens of width 3584.
-# This file holds the model, the data, EP8 and the token-choice router. It does not choose the pipeline stage: the stage k of PP4 V2 is
-# selected by the slice runner's primus_diffusion_pp block (a separate change), which is merged onto this preset; context parallelism
-# (CP8) arrives with the Nucleus CP plan, so sp_size is 1 here. Not validated on a GPU at this size.
+# This file holds the model, the data, EP8 and the token-choice router. Pipeline-stage selection and context parallelism are not set in this
+# file (sp_size is 1). Not validated on a GPU at this size.
+# At sp_size 1 this length does not fit one node (context parallelism is required at this length).
+# The perf policy here is conservative (fp32 all-gather); a GPU memory screen sets primus_diffusion_parallel.bf16_all_gather: blocks explicitly
+# and records it, since the memory model assumes bf16 gathered weights.
 # Options flow from this YAML only (no environment switches). Activation checkpointing is on (full); other
 # activation-checkpointing settings are separate runs.
 modules:
@@ -47,7 +49,7 @@ modules:
         ep_size: 8
 
       primus_diffusion_moe:
-        router: token_choice  # DeepSeek-V3-style top-k routing (owner decision); the expert-choice router is the Nucleus stock one
+        router: token_choice  # DeepSeek-V3-style top-k routing; the expert-choice router is the Nucleus stock one
         top_k: 6
         shared_expert: true
         expert_backend: grouped_mm

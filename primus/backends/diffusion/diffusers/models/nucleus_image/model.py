@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import json
+import logging
 import math
 import os
 
@@ -222,6 +223,9 @@ def _active_experts_per_token(layer) -> float:
     return float(getattr(cfg, "top_k", 1) or 1)
 
 
+_NO_LENGTH_WARNED: list = []
+
+
 def _synthetic_tokens():
     """``(image tokens, text tokens)`` of one sample of the synthetic source in the options, ``(None, None)`` without one."""
     from primus.backends.diffusion.diffusers import options
@@ -375,29 +379,60 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
 
         **Attention term.** The linear layers cost the same per token at any sequence length; the joint attention does not: an image
         token's query meets all ``image_tokens + text_tokens`` keys, ``4 * (image_tokens + text_tokens) * inner_dim`` forward FLOPs per
-        token (QK^T and PV; the projections are in the linear count). At 32,760 tokens of a 6144-wide block the attention is about a third of the block's FLOPs
-        (and over half at 75,600), so a layout balanced on the linear count alone misjudges the blocks. The lengths are the arguments, else the synthetic
-        source's ``(F, H/2, W/2)`` grid and ``text_len`` (``primus_diffusion_data.synthetic``); with neither the term is zero (the
-        linear-only count, which is also the behaviour before this term)."""
+        token (QK^T and PV; the projections are in the linear count). At 32,760 tokens of a 6144-wide MoE block the attention is about
+        half of the block's FLOPs (about two-thirds at 75,600), so a layout balanced on the linear count alone misjudges the blocks. The
+        lengths are the arguments, else the synthetic source's ``(F, H/2, W/2)`` grid and ``text_len``
+        (``primus_diffusion_data.synthetic``); with neither the term is zero (the linear-only count, which is also the behaviour
+        before this term).
+
+        **Multiplicity.** Once the lengths are known every layer is counted at its real multiplicity per image token: the
+        modulation (``img_mod``, ``time_text_embed``, ``norm_out``) runs once per sample, so it weighs ``1 / image_tokens``; the
+        text-side layers (``encoder_proj``, ``add_k_proj``, ``add_v_proj``, ``txt_norm``) run on ``text_tokens`` tokens, so they weigh
+        ``text_tokens / image_tokens``. Without lengths the old per-token count is kept.
+
+        **Unit and CP.** The unit is forward FLOPs (the same as the default count); backward and kernel-efficiency weights belong to the
+        projection tool. Under context parallelism each local query still sees all keys, so ``image_tokens`` is the full clip, never
+        ``S / cp``."""
         from primus.backends.diffusion.diffusers.metrics.flops import layer_flops
 
         if image_tokens is None:
             image_tokens, synthetic_text = _synthetic_tokens()
             text_tokens = synthetic_text if text_tokens is None else text_tokens
         keys = int(image_tokens) + int(text_tokens or 0) if image_tokens else 0
+        # multiplicity per image token of the per-sample and per-text-token layers (1.0 each when the length is unknown)
+        per_sample = 1.0 / int(image_tokens) if image_tokens else 1.0
+        per_text = int(text_tokens or 0) / int(image_tokens) if image_tokens else 1.0
+
+        if not image_tokens:
+            from primus.backends.diffusion.diffusers import options
+
+            if options.get("primus_diffusion_pp.balance") == "cost" and not _NO_LENGTH_WARNED:
+                _NO_LENGTH_WARNED.append(True)
+                logging.getLogger(__name__).warning(
+                    "pp_block_costs: no image-token count (the data source is not synthetic), so the attention term is zero and "
+                    "balance: cost sees the linear count only"
+                )
+
+        def weight(name):
+            segs = name.split(".")
+            if "img_mod" in segs or "time_text_embed" in segs or "norm_out" in segs:
+                return per_sample
+            if segs[-1] in ("encoder_proj", "add_k_proj", "add_v_proj", "txt_norm"):
+                return per_text
+            return 1.0
 
         blocks = self.transformer_blocks
         blocks = list(blocks.values()) if isinstance(blocks, nn.ModuleDict) else list(blocks)
         flops, a2a = [], []
         for block in blocks:
-            f = float(sum(layer_flops(m, 1) for m in block.modules()))
+            f = float(sum(layer_flops(m, 1) * weight(n) for n, m in block.named_modules()))
             f += (
                 4.0
                 * keys
                 * sum(m.inner_dim for m in block.modules() if hasattr(m, "inner_dim") and hasattr(m, "to_q"))
             )
             moved = 0.0
-            for layer in (m for m in block.modules() if isinstance(m, NucleusMoELayer)):
+            for layer in (m for m in block.modules() if isinstance(m, (NucleusMoELayer, TokenChoiceMoE))):
                 experts = layer.experts
                 # one expert's tensor (the shape after the leading expert dim): a local-slice build holds fewer experts than
                 # ``num_experts`` counts, so numel // num_experts would undercount
@@ -412,7 +447,13 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
         from primus.backends.diffusion.diffusers.distributed.pp_layout import PpCosts
 
         def part(names):
-            return float(sum(layer_flops(m, 1) for n in names for m in getattr(self, n).modules()))
+            return float(
+                sum(
+                    layer_flops(m, 1) * weight(f"{n}.{k}" if k else n)
+                    for n in names
+                    for k, m in getattr(self, n).named_modules()
+                )
+            )
 
         plan = self.pp_plan()
         return PpCosts(tuple(flops), part(plan.prologue), part(plan.epilogue), tuple(a2a))
