@@ -240,6 +240,19 @@ def test_a_slice_replays_the_recording_of_its_own_cp_rank_and_refuses_another_cp
         engine._recording_for(1)
 
 
+def test_a_recording_without_a_context_parallel_size_counts_as_size_1(tmp_path):
+    """A file without the field predates PP x CP (refused until then): it was taken without context parallelism."""
+    for cp_rank in (0, 1):
+        sr.Recording(2, 1, 1, "1f1b", 4, {(1, 0): (torch.ones(2),)}, {}, 1.0, 1, 1, 1, None).save(
+            str(tmp_path / f"r_1_{cp_rank}_s1.pt")
+        )
+    assert sr.Recording.load(str(tmp_path / "r_1_0_s1.pt")).cp is None
+    _replay_engine(tmp_path, 1, 0)._recording_for(1)  # at cp 1 it is accepted
+    for cp_rank in (0, 1):
+        with pytest.raises(ValueError, match="recorded at context-parallel size 1, this run has 2"):
+            _replay_engine(tmp_path, 2, cp_rank)._recording_for(1)
+
+
 # ------------------------------------------------------------------------------------------------ the plan of a stage that was trimmed first
 
 
