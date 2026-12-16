@@ -198,6 +198,35 @@ def _nucleus_args(ep_size, **extra):
     return SimpleNamespace(sections=sections, model={"name": "nucleus_moe"})
 
 
+def test_the_trainer_refuses_expert_choice_with_cp_at_ep_size_1_for_a_model_with_moe_layers_only(
+    fresh_options,
+):
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers import models
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    models.load_all()
+    _load(primus_diffusion_parallel={"sharding": "zero3"})  # the default router: expert_choice
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    nucleus = _nucleus_args(1)
+    nucleus.sections["parallelism"]["sp_size"] = 2
+    with pytest.raises(ValueError, match="expert-choice routing picks the top tokens"):
+        trainer._validate_ep(nucleus)
+    wan = SimpleNamespace(
+        sections={"parallelism": {"ep_size": 1, "sp_size": 2}, "optimizer": {}}, model={"name": "wan"}
+    )
+    trainer._validate_ep(wan)  # no MoE layers: the router option is not read
+    nucleus.sections["parallelism"]["sp_size"] = 1
+    trainer._validate_ep(nucleus)  # no CP: unchanged
+    _load(
+        primus_diffusion_parallel={"sharding": "zero3"},
+        primus_diffusion_moe={"router": "token_choice", "expert_backend": "loop"},
+    )
+    nucleus.sections["parallelism"]["sp_size"] = 2
+    trainer._validate_ep(nucleus)
+
+
 def test_the_trainer_wires_the_router_refusal_at_ep_size_1(fresh_options):
     from primus.backends.diffusion.diffusers import models
     from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
