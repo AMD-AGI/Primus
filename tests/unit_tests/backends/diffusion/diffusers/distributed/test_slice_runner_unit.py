@@ -8,6 +8,7 @@
 action lists for the layouts the slice plays, the synthetic neighbours, the recording file, and one slice on a world of one process
 (gloo, default group)."""
 
+import re
 import socket
 
 import pytest
@@ -161,6 +162,130 @@ def test_interleaved_refuses_micro_batches_that_do_not_fill_its_rounds():
         sr.torch_pipeline_order("interleaved", 4, 2, 9, 0)
 
 
+# ------------------------------------------------------------------------------------------------ the lowered list (FSDP2 actions) and 1f1b
+
+
+def test_1f1b_has_one_chunk_per_rank():
+    assert sr.SliceConfig.from_mapping(
+        dict(pp=4, V=1, rank=2, microbatches=8, schedule="1f1b")
+    ).stage_ids() == [2]
+    with pytest.raises(ValueError, match="1f1b has one chunk per rank"):
+        sr.SliceConfig.from_mapping(dict(pp=4, V=2, rank=2, microbatches=8, schedule="1f1b"))
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+@pytest.mark.parametrize("micro", [2, 4, 8])
+def test_1f1b_order_is_the_step_order_of_torch_with_the_reduction_at_the_end(rank, micro):
+    order = sr.torch_lowered_actions("1f1b", 4, 1, micro, rank)
+    compute = sr.compute_actions(order)
+    warmup = min(micro, 4 - rank)
+    assert compute[:warmup] == [("F", rank, m) for m in range(warmup)]
+    assert sorted(m for k, _, m in compute if k == "F") == list(range(micro))
+    assert [m for k, _, m in compute if k == "B"] == list(range(micro))  # backwards in order
+    assert order[-2:] == [("REDUCE_GRAD", rank, None), ("WAIT_REDUCE_GRAD", rank, None)]
+    assert order[-3][0] == "B"
+    # torch's one-stage schedule has no UNSHARD / RESHARD: FSDP's own hooks gather and release
+    assert {k for k, _, _ in order} == {"F", "B", "REDUCE_GRAD", "WAIT_REDUCE_GRAD"}
+    # after the warm-up: a backward, then a forward, until the forwards are used up
+    steady = compute[warmup:]
+    assert all(
+        steady[i][0] == ("B" if i % 2 == 0 else "F") for i in range(min(len(steady), 2 * (micro - warmup)))
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2])
+def test_1f1b_order_equals_the_pipeline_order_torch_models_where_that_model_is_exact(rank):
+    """``Schedule1F1B.pipeline_order`` numbers the first forward of the last stage 1, so the last stage is not compared."""
+    pytest.importorskip("torch.distributed.pipelining")
+    obj = sr._bare_schedule("1f1b", 4, 1, 8)
+    modelled = sr.order_from_actions(obj._get_pipeline_order()[rank], 4, 8)
+    assert modelled == sr.torch_lowered_actions("1f1b", 4, 1, 8, rank)
+
+
+@pytest.mark.parametrize("schedule", ["interleaved", "zbv"])
+@pytest.mark.parametrize("rank", [0, 1, 3])
+def test_the_lowered_list_places_unshard_reshard_and_the_reduction_as_torch_does(schedule, rank):
+    cfg = sr.SliceConfig.from_mapping(dict(BASE, rank=rank, schedule=schedule))
+    full = sr.torch_lowered_actions(schedule, 4, 2, 8, rank)
+    assert sr.compute_actions(full) == sr.torch_pipeline_order(schedule, 4, 2, 8, rank)
+    for stage in cfg.stage_ids():
+        mine = [(i, a[0]) for i, a in enumerate(full) if a[1] == stage]
+        kinds = [k for _, k in mine]
+        # every stage is gathered before its first compute action and released after its last, and reduced once
+        first_compute = next(i for i, k in mine if k in sr.COMPUTE_ACTIONS)
+        assert any(k == "UNSHARD" and i < first_compute for i, k in mine)
+        assert kinds.count("REDUCE_GRAD") == 1 and kinds.count("WAIT_REDUCE_GRAD") == 1
+        reduce_at = next(i for i, k in mine if k == "REDUCE_GRAD")
+        # the reduction directly follows the last backward-like action of the stage, and its wait follows it
+        last_bwd = max(i for i, k in mine if k in ("B", "W"))
+        assert reduce_at > last_bwd and full[reduce_at + 1] == ("WAIT_REDUCE_GRAD", stage, None)
+        assert sum(1 for k in kinds if k == "UNSHARD") == sum(1 for k in kinds if k == "RESHARD")
+
+
+def test_order_from_actions_keeps_the_fsdp_actions_and_refuses_what_it_does_not_run():
+    from torch.distributed.pipelining.schedules import _Action, _ComputationType
+
+    c = _ComputationType
+    acts = [
+        _Action(0, c.UNSHARD, None),
+        _Action(0, c.FORWARD, 0),
+        None,
+        _Action(0, c.FULL_BACKWARD, 0),
+        _Action(0, c.REDUCE_GRAD, None),
+        _Action(0, c.WAIT_REDUCE_GRAD, None),
+        _Action(0, c.RESHARD, None),
+    ]
+    assert sr.order_from_actions(acts, 2, 1) == [
+        ("UNSHARD", 0, None),
+        ("F", 0, 0),
+        ("B", 0, 0),
+        ("REDUCE_GRAD", 0, None),
+        ("WAIT_REDUCE_GRAD", 0, None),
+        ("RESHARD", 0, None),
+    ]
+    with_comms = acts + [_Action(0, c.SEND_F, 0)]
+    with pytest.raises(ValueError, match="SEND_F is not supported by the slice runner"):
+        sr.order_from_actions(with_comms, 2, 1)
+    assert sr.order_from_actions(with_comms, 2, 1, skip=("SEND_F",)) == sr.order_from_actions(acts, 2, 1)
+
+
+def test_a_runner_on_an_fsdp2_model_wants_fsdp_and_an_unwrapped_model(world_of_one):
+    """The runner shards the chunks itself: a model with FSDP2 units is refused, and ``fsdp`` needs the mesh."""
+    from torch.distributed.fsdp import fully_shard
+
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+        slice_worker as sw,
+    )
+
+    spec = dict(model="wan", schedule="1f1b", M=4, layers=2)
+    sw._load_options(spec)
+    cfg = sr.SliceConfig.from_mapping(dict(pp=2, V=1, rank=0, schedule="1f1b", microbatches=4))
+    model = sw._build(spec, cfg)
+    with pytest.raises(ValueError, match="fsdp needs the parallel mesh"):
+        sr.SliceRunner(cfg, model, fsdp={})
+    fully_shard(next(iter(model.blocks.values())))
+    with pytest.raises(NotImplementedError, match="shards the chunks itself"):
+        sr.SliceRunner(cfg, model)
+
+
+def test_chunk_parameter_names_are_the_full_model_names(world_of_one):
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+        slice_worker as sw,
+    )
+
+    spec = dict(model="wan", schedule="zbv", M=4, layers=4)
+    sw._load_options(spec)
+    cfg = sr.SliceConfig.from_mapping(
+        dict(pp=2, V=2, rank=1, schedule="zbv", microbatches=4)
+    )  # stages 1 and 2
+    model = sw._build(spec, cfg)
+    chunks = sr.stage_chunks(model, cfg)
+    full = {n for n, _ in model.named_parameters()}
+    got = {n for c in chunks for n, _ in c.named_model_parameters()}
+    assert got == full and len(got) == len(list(model.parameters()))
+    assert chunks[0].block_names == ("blocks.1",) and chunks[1].block_names == ("blocks.2",)
+
+
 # ------------------------------------------------------------------------------------------------ neighbours and the recording
 
 
@@ -284,6 +409,74 @@ def test_a_synthetic_slice_of_a_middle_rank_runs_on_a_world_of_one(world_of_one,
     assert a["grads"] and all(torch.isfinite(g).all() for g in a["grads"].values())
     assert all(torch.equal(g, b["grads"][n]) for n, g in a["grads"].items())
     assert any(not torch.equal(g, c["grads"][n]) for n, g in a["grads"].items())
+
+
+def _fsdp_slice_of_rank_0(schedule, reshard, route="fsdp", **policy):
+    """Rank 0 of PP2 x V2 (the prologue and, for the V placement, the loss stage too) on a world of one, every chunk an FSDP2 root.
+    ``route``: ``fsdp`` (the runner shards the chunks) or ``chunks`` (the chunks are sharded first and handed over).
+    """
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        build_mesh,
+        resolve_dims,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+        slice_worker as sw,
+    )
+
+    spec = dict(model="wan", schedule=schedule, M=4, layers=4)
+    sw._load_options(spec)
+    cfg = sr.SliceConfig.from_mapping(dict(pp=2, V=2, rank=0, schedule=schedule, microbatches=4))
+    model = sw._build(spec, cfg)
+    pm = build_mesh(resolve_dims(1), "cpu")
+    if route == "chunks":
+        chunks = sr.shard_chunks(sr.stage_chunks(model, cfg), pm, reshard_after_forward=reshard, **policy)
+        runner = sr.SliceRunner(cfg, model, loss_fn=sw.loss_fn, chunks=chunks)
+    else:
+        runner = sr.SliceRunner(
+            cfg, model, loss_fn=sw.loss_fn, fsdp=dict(pmesh=pm, reshard_after_forward=reshard, **policy)
+        )
+    return spec, cfg, model, runner, sw
+
+
+@pytest.mark.parametrize("route", ["fsdp", "chunks"])
+def test_zbv_refuses_fsdp2_units_that_reshard_after_forward(world_of_one, route):
+    """Torch's input / weight backward split finds no parameters to differentiate in a unit that resharded after its forward: the loss
+    stage ends with no gradient and the others with wrong ones (relative L2 error 0.53 and 0.78 against reshard false, measured on this
+    layout), with no error. The runner refuses it, on either route, and names the stage and the settings."""
+    with pytest.raises(ValueError, match="reshard") as err:
+        _fsdp_slice_of_rank_0("zbv", True, route)
+    assert "stage 3" in str(err.value)
+    for key in ("reshard_after_forward", "reshard_root_after_forward", "no_reshard_units"):
+        assert f"primus_diffusion_parallel.{key}" in str(err.value)
+
+
+@pytest.mark.parametrize("route", ["fsdp", "chunks"])
+def test_zbv_refusal_names_the_chunk_root_when_only_the_root_reshards(world_of_one, route):
+    """The wrap units stay gathered (``reshard_after_forward`` false) and the root is told to reshard: the root alone is refused. With
+    ``reshard_after_forward`` true but every wrap unit in ``no_reshard_units`` and the root gathered, nothing reshards: accepted.
+    """
+    with pytest.raises(ValueError, match="reshard") as err:
+        _fsdp_slice_of_rank_0("zbv", False, route, reshard_root_after_forward=True)
+    listed = re.search(r"Units that reshard: (.*?)\. Set ", str(err.value)).group(1).split(", ")
+    assert listed and all(u.endswith(" root") for u in listed), listed
+    _fsdp_slice_of_rank_0(
+        "zbv", True, route, no_reshard_units=frozenset({0}), reshard_root_after_forward=False
+    )
+
+
+@pytest.mark.parametrize("schedule,reshard", [("zbv", False), ("interleaved", True), ("interleaved", False)])
+def test_an_fsdp2_slice_gives_every_parameter_a_gradient(world_of_one, schedule, reshard):
+    """The configurations the runner accepts: a stage whose units stay gathered (the V schedule) or whose backward is not split
+    (interleaved, either setting) ends the step with a gradient on every parameter, the loss stage included.
+    """
+    spec, cfg, model, runner, sw = _fsdp_slice_of_rank_0(schedule, reshard)
+    arg_mbs, kwarg_mbs = sw._inputs(spec, model, cfg)
+    runner.step(arg_mbs, kwarg_mbs)
+    named = list(runner.named_parameters())
+    # stage 0 holds 39 parameters (the prologue and a block); the loss stage 3 of the V placement 30, the block stage 2 of the looped one 27
+    assert len(named) == (69 if schedule == "zbv" else 66)
+    assert [n for n, p in named if p.grad is None] == []
+    assert sum(1 for c in runner.chunks.values() for _ in c.parameters()) == len(named)
 
 
 # ------------------------------------------------------------------------------------------------ the action times
