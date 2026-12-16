@@ -30,6 +30,8 @@ __all__ = [
     "gated_residual_norm_math",
     "o_norm_gate_math",
     "swiglu_math",
+    "centered_norm_bwd_accum_math",
+    "gated_residual_bwd_accum_math",
 ]
 
 
@@ -101,6 +103,78 @@ def o_norm_gate_math(x: torch.Tensor, gate: torch.Tensor, head_dim: int, eps: fl
     shape = x.shape
     y = weightless_rms_math(x.view(*shape[:-1], -1, head_dim), eps).view(shape)
     return (y * torch.sigmoid(gate.contiguous().view(shape).float())).to(x.dtype)
+
+
+def _rms_bwd32(n32: torch.Tensor, r: torch.Tensor, gn32: torch.Tensor) -> torch.Tensor:
+    """Input gradient of ``n = x * r`` (``r = rsqrt(mean(x**2) + eps)``) for the output gradient ``gn32``."""
+    return r * (gn32 - n32 * (gn32 * n32).mean(-1, keepdim=True))
+
+
+def _row_sum(t: torch.Tensor) -> torch.Tensor:
+    return t.reshape(-1, t.shape[-1]).sum(0)
+
+
+def _add_into(main: torch.Tensor, grad32: torch.Tensor, param_dtype: torch.dtype) -> None:
+    # round to the parameter's dtype first: the param.grad that Megatron's hook would add
+    main.add_(grad32.to(param_dtype).to(main.dtype))
+
+
+def centered_norm_bwd_accum_math(
+    x: torch.Tensor, weight: torch.Tensor, g: torch.Tensor, eps: float, main: torch.Tensor
+) -> torch.Tensor:
+    """Backward of ``centered_norm_math``: returns dx and adds dw into ``main`` (the weight's
+    ``main_grad``) in place (``muse_spark_norm_wgrad_accum``)."""
+    x32 = x.float()
+    r = torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)
+    n32 = x32 * r
+    g32 = g.float()
+    _add_into(main, _row_sum(g32 * n32), weight.dtype)
+    return _rms_bwd32(n32, r, g32 * (1.0 + weight.float())).to(x.dtype)
+
+
+def gated_residual_bwd_accum_math(
+    branch: torch.Tensor,
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    post_weight,
+    g: torch.Tensor,
+    temperature: float,
+    eps: float,
+    gate_main: torch.Tensor,
+    post_main,
+) -> tuple:
+    """Backward of ``gated_residual_math``: returns (d branch, d residual) and adds the gate's and
+    the post-norm weight's gradients into their ``main_grad`` in place (``muse_spark_norm_wgrad_accum``)."""
+    b32 = branch.float()
+    if post_weight is None:
+        u32 = b32
+    else:
+        pw1 = 1.0 + post_weight.float()
+        u32 = (b32 * pw1).to(branch.dtype).float()
+    r = torch.rsqrt(u32.pow(2).mean(-1, keepdim=True) + eps)
+    n32 = u32 * r
+    post32 = n32.to(branch.dtype).float()
+    w = gate.float() / temperature
+    beta = torch.sigmoid(w)
+    sm = torch.sigmoid(-w)
+    q = sm * (1.0 + beta)
+    alpha = torch.sqrt(torch.clamp(q, min=1e-3))
+    g32 = g.float()
+    d_residual = (alpha * g32).to(residual.dtype)
+    # the gate: through alpha = sqrt(clamp(sigmoid(-w) * (1 + beta), 1e-3)) and beta = sigmoid(w)
+    d_alpha = _row_sum(g32 * residual.float())
+    d_beta = _row_sum(g32 * post32)
+    d_q = torch.where(q >= 1e-3, d_alpha * 0.5 / alpha, torch.zeros_like(alpha))
+    d_w = (d_beta + d_q * sm) * beta * (1.0 - beta) - d_q * (1.0 + beta) * sm * (1.0 - sm)
+    _add_into(gate_main, d_w / temperature, gate.dtype)
+    # the branch: through the post norm (rounded output, so its gradient is rounded too)
+    d_post32 = (beta * g32).to(branch.dtype).float()
+    d_u32 = _rms_bwd32(n32, r, d_post32)
+    if post_weight is None:
+        return d_u32.to(branch.dtype), d_residual
+    d_u32 = d_u32.to(branch.dtype).float()
+    _add_into(post_main, _row_sum(d_u32 * b32), post_weight.dtype)
+    return (d_u32 * pw1).to(branch.dtype), d_residual
 
 
 _COMPILED = {}
