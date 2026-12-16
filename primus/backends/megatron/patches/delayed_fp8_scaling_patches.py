@@ -23,7 +23,9 @@ Patch 2 -- Grad-zero stream overlap + data HtoD prefetch:
     Dispatches DDP grad-buffer zeroing (grad_data.zero_()) on a secondary
     CUDA stream so it overlaps with HtoD data transfer, saving ~4.6 ms/iter.
     Additionally, prefetches the next data batch to GPU on a dedicated HtoD
-    stream.  The prefetch iterator is injected at the forward_backward_func
+    stream, unless ``require_dataloader_restore`` is set: the prefetcher reads
+    one batch ahead, so the dataloader state Megatron saves would count a batch
+    the run never trained on and a resume would skip it.  The prefetch iterator is injected at the forward_backward_func
     level (not by replacing data_iterator in train_step) to preserve
     compatibility with Megatron's RerunDataIterator type assertion.
 """

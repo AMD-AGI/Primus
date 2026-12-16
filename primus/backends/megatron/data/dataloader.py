@@ -110,8 +110,12 @@ class MegatronDataloaderWrapper:
             dataloader: Any iterable (PyTorch DataLoader, Energon loader, etc.)
             data_parallel_rank: When given (with ``data_parallel_world_size``),
                 ``save_state`` wraps the state in an envelope that records the
-                data-parallel coordinates, and ``restore_state`` refuses a state
-                saved under a different data-parallel layout.
+                data-parallel coordinates, and ``restore_state`` runs strict
+                checks: it refuses a state without the envelope, with another
+                format version or saved under a different data-parallel layout.
+                The coordinates imply these checks, so they are passed only
+                when exact continuation is required. Without them the wrapper
+                saves the loader's own state unchanged (``None`` included).
             data_parallel_world_size: Data-parallel world size; see above.
         """
         if (data_parallel_rank is None) != (data_parallel_world_size is None):
@@ -138,12 +142,22 @@ class MegatronDataloaderWrapper:
         """Return iterator."""
         return self._iter
 
+    def _envelope_metadata(self) -> dict:
+        """The envelope fields a state must carry to be restored by this wrapper."""
+        return {
+            "format_version": DATALOADER_STATE_FORMAT_VERSION,
+            "data_parallel_rank": self._data_parallel_rank,
+            "data_parallel_world_size": self._data_parallel_world_size,
+        }
+
     def save_state(self) -> Any:
         """
         Save dataloader state for checkpointing (if supported).
 
         Uses duck typing - checks for save_state_rank() method.
         Returns None if not supported (e.g., for synthetic/mock data).
+        With data-parallel coordinates the state is wrapped in an envelope and
+        an empty state is an error; without them it is returned as is.
 
         Returns:
             Dataloader state dictionary, or None if not supported
@@ -154,12 +168,7 @@ class MegatronDataloaderWrapper:
                 return state
             if state is None:
                 raise RuntimeError("Stateful dataloader returned no state for exact checkpoint continuation")
-            return {
-                "format_version": DATALOADER_STATE_FORMAT_VERSION,
-                "data_parallel_rank": self._data_parallel_rank,
-                "data_parallel_world_size": self._data_parallel_world_size,
-                DATALOADER_STATE_PAYLOAD_KEY: state,
-            }
+            return {**self._envelope_metadata(), DATALOADER_STATE_PAYLOAD_KEY: state}
         else:
             logger.debug(
                 f"{type(self._dataloader).__name__} does not support save_state_rank() "
@@ -185,18 +194,21 @@ class MegatronDataloaderWrapper:
             raise RuntimeError("Dataloader checkpoint contains an empty state")
 
         if self._data_parallel_rank is not None:
-            if not isinstance(state, dict):
-                raise RuntimeError("Dataloader checkpoint has no topology-aware state envelope")
-            expected_metadata = {
-                "format_version": DATALOADER_STATE_FORMAT_VERSION,
-                "data_parallel_rank": self._data_parallel_rank,
-                "data_parallel_world_size": self._data_parallel_world_size,
-            }
+            if not isinstance(state, dict) or "format_version" not in state:
+                raise RuntimeError(
+                    "Dataloader checkpoint has no topology-aware state envelope "
+                    "(saved without require_dataloader_restore?); start a new run with the key on every segment"
+                )
+            saved_version = state.get("format_version")
+            if saved_version != DATALOADER_STATE_FORMAT_VERSION:
+                raise RuntimeError(f"Unsupported dataloader state format {saved_version!r}; start a new run")
+            expected_metadata = self._envelope_metadata()
             observed_metadata = {key: state.get(key) for key in expected_metadata}
             if observed_metadata != expected_metadata:
                 raise RuntimeError(
                     "Dataloader checkpoint topology does not match the current run: "
-                    f"saved={observed_metadata}, expected={expected_metadata}"
+                    f"saved={observed_metadata}, expected={expected_metadata}; "
+                    "resume with the same data-parallel size or start a new run"
                 )
             if DATALOADER_STATE_PAYLOAD_KEY not in state:
                 raise RuntimeError("Dataloader checkpoint state envelope has no payload")

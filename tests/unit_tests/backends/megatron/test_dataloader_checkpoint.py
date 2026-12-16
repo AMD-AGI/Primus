@@ -684,3 +684,119 @@ def test_require_dataloader_restore_turns_data_prefetch_off(prefetch_patch):
     seen = install(require_dataloader_restore=True)
     assert built == []
     assert seen == "real-iterator"
+
+
+# ---------------------------------------------------------------------------
+# The envelope exists only with require_dataloader_restore
+# ---------------------------------------------------------------------------
+
+
+class _NoStateLoader(_SequentialStatefulLoader):
+    def save_state_rank(self):
+        return None
+
+
+def test_wrapper_without_coordinates_saves_the_plain_state():
+    wrapper = MegatronDataloaderWrapper(_SequentialStatefulLoader())
+    assert wrapper.save_state() == {"position": 0}
+
+
+def test_wrapper_without_coordinates_accepts_none_state():
+    assert MegatronDataloaderWrapper(_NoStateLoader()).save_state() is None
+
+
+def test_wrapper_with_coordinates_refuses_none_state():
+    wrapper = MegatronDataloaderWrapper(_NoStateLoader(), data_parallel_rank=0, data_parallel_world_size=1)
+    with pytest.raises(RuntimeError, match="returned no state"):
+        wrapper.save_state()
+
+
+def test_envelope_wrapper_refuses_plain_legacy_state():
+    wrapper = MegatronDataloaderWrapper(
+        _SequentialStatefulLoader(), data_parallel_rank=0, data_parallel_world_size=1
+    )
+    with pytest.raises(RuntimeError, match="no topology-aware state envelope"):
+        wrapper.restore_state({"position": 3}, strict=True)
+
+
+def test_envelope_wrapper_names_unsupported_format_version():
+    wrapper = MegatronDataloaderWrapper(
+        _SequentialStatefulLoader(), data_parallel_rank=0, data_parallel_world_size=1
+    )
+    state = {
+        "format_version": 2,
+        "data_parallel_rank": 5,
+        "data_parallel_world_size": 9,
+        DATALOADER_STATE_PAYLOAD_KEY: {"position": 3},
+    }
+    with pytest.raises(RuntimeError, match="Unsupported dataloader state format 2; start a new run"):
+        wrapper.restore_state(state, strict=True)
+
+
+def _provider_args(**overrides):
+    base = dict(
+        load=None,
+        iteration=0,
+        finetune=False,
+        dataloader_save="/s",
+        require_dataloader_restore=False,
+        prefetch_factor=2,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+@pytest.mark.parametrize("require", [False, True])
+def test_provider_passes_coordinates_only_with_the_key(monkeypatch, require):
+    """create_dataloaders builds an envelope wrapper only when the key is set."""
+    import megatron.training
+
+    provider = EnergonDatasetProvider(lambda: None)
+    built = []
+
+    class _Wrapper:
+        def __init__(self, loader, **kwargs):
+            built.append(kwargs)
+
+    args = _provider_args(
+        require_dataloader_restore=require, eval_iters=0, micro_batch_size=1, dataloader_mp_context=None
+    )
+    monkeypatch.setattr(megatron.training, "get_args", lambda: args)
+    monkeypatch.setattr(provider, "_is_dataloader_rank", lambda: True)
+    monkeypatch.setattr(provider, "_create_worker_config", lambda *a, **k: object())
+    monkeypatch.setattr(provider, "_get_data_path", lambda *a, **k: "/data")
+    monkeypatch.setattr(provider, "_restore_train_dataloader_state", lambda *a, **k: None)
+    monkeypatch.setattr(provider_module, "pin_start_method_for_workers", lambda *a, **k: None)
+    monkeypatch.setattr(provider_module, "get_train_dataset", lambda *a, **k: object())
+    monkeypatch.setattr(provider_module, "get_savable_loader", lambda *a, **k: object())
+    monkeypatch.setattr(provider_module, "MegatronDataloaderWrapper", _Wrapper)
+    monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_rank", lambda: 2)
+    monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_world_size", lambda: 4)
+
+    provider.create_dataloaders(SimpleNamespace(), [1, 1, 1])
+
+    assert built == [{"data_parallel_rank": 2, "data_parallel_world_size": 4} if require else {}]
+
+
+def test_provider_validates_key_before_building_loader():
+    args = _provider_args(require_dataloader_restore=True, dataloader_save=None)
+    with pytest.raises(RuntimeError, match="needs dataloader_save"):
+        EnergonDatasetProvider._require_dataloader_restore(args)
+
+
+def test_key_on_restore_refuses_state_saved_without_the_key(tmp_path):
+    """A plain state from a key-off segment (possibly one batch ahead) is not restored."""
+    checkpoint_path = tmp_path / "state.pt"
+    checkpoint_path.touch()
+    wrapper = MegatronDataloaderWrapper(
+        _SequentialStatefulLoader(), data_parallel_rank=0, data_parallel_world_size=1
+    )
+    with pytest.raises(RuntimeError, match="no topology-aware state envelope"):
+        restore_dataloader_state_from_checkpoint(
+            wrapper,
+            str(tmp_path),
+            iteration=5,
+            data_parallel_rank=0,
+            checkpoint_name_fn=lambda *a, **k: str(checkpoint_path),
+            load_fn=lambda path: {DATALOADER_STATE_KEY: {"position": 5}},
+        )

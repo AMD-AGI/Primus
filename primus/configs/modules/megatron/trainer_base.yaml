@@ -160,7 +160,10 @@ dist_ckpt_strictness: assume_ok_unexpected
 # dataloader state under `dataloader_save` at every checkpoint (dataloaders with
 # save_state(), e.g. Energon). With `require_dataloader_restore: true` a resumed
 # Energon run restores that state and fails if it is missing or was saved under
-# another data-parallel layout; the key needs `dataloader_save`.
+# another data-parallel layout; the key needs `dataloader_save`. Only with the
+# key is the saved state wrapped in a topology envelope (without it the state is
+# the plain Energon state). All segments of a job need the key: a state saved
+# without it cannot be restored with it.
 dataloader_save: null # str
 require_dataloader_restore: false
 

@@ -117,6 +117,7 @@ class EnergonDatasetProvider(DatasetProvider):
             )
             return None, None, None
 
+        require_restore = self._require_dataloader_restore(args)
         mp_context = getattr(args, "dataloader_mp_context", None)
         if mp_context is not None and mp_context != "fork":
             from primus.backends.megatron.patches.energon_fork_patches import (
@@ -178,12 +179,18 @@ class EnergonDatasetProvider(DatasetProvider):
         train_dataloader = get_savable_loader(
             train_dataset, worker_config=worker_config, prefetch_factor=prefetch_factor
         )
-        train_dataloader = MegatronDataloaderWrapper(
-            train_dataloader,
-            data_parallel_rank=parallel_state.get_data_parallel_rank(),
-            data_parallel_world_size=parallel_state.get_data_parallel_world_size(),
-        )
-        self._restore_train_dataloader_state(args, train_dataloader)
+        # The state envelope and its strict checks exist only for runs that need
+        # exact continuation; otherwise the saved state is the plain Energon state.
+        dp_rank = parallel_state.get_data_parallel_rank()
+        if require_restore:
+            train_dataloader = MegatronDataloaderWrapper(
+                train_dataloader,
+                data_parallel_rank=dp_rank,
+                data_parallel_world_size=parallel_state.get_data_parallel_world_size(),
+            )
+        else:
+            train_dataloader = MegatronDataloaderWrapper(train_dataloader)
+        self._restore_train_dataloader_state(args, train_dataloader, dp_rank)
         log_rank_0("Created training dataloader")
 
         # Create validation dataloaders if evaluation is enabled
@@ -239,35 +246,43 @@ class EnergonDatasetProvider(DatasetProvider):
 
         return train_dataloader, valid_dataloaders, test_dataloader
 
+    @staticmethod
+    def _require_dataloader_restore(args: Any) -> bool:
+        """Read and validate ``require_dataloader_restore`` (a bool that needs ``dataloader_save``)."""
+        require_restore = getattr(args, "require_dataloader_restore", False)
+        if not isinstance(require_restore, bool):
+            raise TypeError(f"require_dataloader_restore must be a boolean, got {require_restore!r}")
+        if require_restore and not getattr(args, "dataloader_save", None):
+            raise RuntimeError(
+                "require_dataloader_restore needs dataloader_save: without it Megatron "
+                "writes no dataloader state to restore from"
+            )
+        return require_restore
+
     def _restore_train_dataloader_state(
-        self, args: Any, train_dataloader: MegatronDataloaderWrapper
+        self, args: Any, train_dataloader: MegatronDataloaderWrapper, data_parallel_rank: Optional[int] = None
     ) -> Optional[str]:
         """Restore this rank's Energon position when resuming a training run.
 
         Megatron writes each data-parallel rank's loader state under
-        ``dataloader_save`` at every checkpoint, but nothing reads it back, so
-        a resumed run restarts every rank at the head of its shard. With
+        ``dataloader_save`` at every checkpoint, but only this restore reads it
+        back, so without the key a resumed run restarts every rank at the head
+        of its shard. With
         ``require_dataloader_restore: true`` a resumed run (a non-finetune load
         with ``iteration > 0``) restores the state saved at that iteration and
         fails if it is missing, malformed or saved under another data-parallel
         layout. A run that starts from scratch has nothing to restore and is
         left alone, so one config can serve every segment of a job. The key
         also requires ``dataloader_save``, so that every segment leaves the
-        state the next one needs.
+        state the next one needs, and only with the key is the saved state
+        wrapped in a topology envelope: every segment of a job needs the key,
+        and a plain state saved without it is refused on restore.
 
         Without the key the behaviour is unchanged: a resumed run logs that
         the loader position is not restored.
         """
-        require_restore = getattr(args, "require_dataloader_restore", False)
-        if not isinstance(require_restore, bool):
-            raise TypeError(f"require_dataloader_restore must be a boolean, got {require_restore!r}")
-
+        require_restore = self._require_dataloader_restore(args)
         dataloader_save = getattr(args, "dataloader_save", None)
-        if require_restore and not dataloader_save:
-            raise RuntimeError(
-                "require_dataloader_restore needs dataloader_save: without it Megatron "
-                "writes no dataloader state to restore from"
-            )
 
         load_path = getattr(args, "load", None)
         finetune = bool(getattr(args, "finetune", False))
@@ -293,7 +308,7 @@ class EnergonDatasetProvider(DatasetProvider):
             train_dataloader,
             str(dataloader_save),
             iteration,
-            parallel_state.get_data_parallel_rank(),
+            parallel_state.get_data_parallel_rank() if data_parallel_rank is None else data_parallel_rank,
         )
         log_rank_0(f"Restored Energon dataloader state from: {checkpoint_path}")
         return str(checkpoint_path)
