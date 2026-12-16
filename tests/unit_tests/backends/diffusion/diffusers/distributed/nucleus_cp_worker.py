@@ -138,10 +138,10 @@ def _load_options(ep, cp, ac=False, distributed=True):
             },
         }
     )
-    if distributed:  # the perf policy as the trainer resolves it (pins sync-free / compile / fold off for token choice)
-        facts = policy.Facts(
-            fsdp=True, cp=cp, ep=ep, has_wrap_units=True, moe_router=True, token_choice=True
-        )
+    if (
+        distributed
+    ):  # the perf policy as the trainer resolves it (pins sync-free / compile / fold off for token choice)
+        facts = policy.Facts(fsdp=True, cp=cp, ep=ep, has_wrap_units=True, moe_router=True, token_choice=True)
         res = policy.resolve(facts, {})
         policy.apply(res)
 
@@ -151,7 +151,9 @@ def _module():
         PrimusNucleusMoEImageTransformer,
     )
 
-    return PrimusNucleusMoEImageTransformer.load({"arch": dict(ARCH), "seed": 0})  # the same weights on every rank
+    return PrimusNucleusMoEImageTransformer.load(
+        {"arch": dict(ARCH), "seed": 0}
+    )  # the same weights on every rank
 
 
 def _mesh(world, cp, ep):
@@ -191,7 +193,9 @@ def _check_built(eng, pm, ep, cp, ac):
     assert active_cp_degree(eng._base_model()) == cp
     experts = [m for m in eng.module.modules() if isinstance(m, tc.TokenChoiceExperts)]
     assert len(experts) == MOE_LAYERS
-    assert all(m._ep_size == ep for m in experts)  # the experts' all-to-all group size (1: replicated, FSDP-sharded)
+    assert all(
+        m._ep_size == ep for m in experts
+    )  # the experts' all-to-all group size (1: replicated, FSDP-sharded)
     assert all(isinstance(m.gate_up_proj, DTensor) for m in experts) or ep == 1
     assert any(isinstance(m, CheckpointWrapper) for m in eng.module.modules()) == bool(ac)
 
@@ -223,7 +227,8 @@ def _predict(eng):
 def _run(eng, pm, M, dp_ranks, dp, steps=1, cb_group=None):
     """The loop's protocol on ``eng``: for each data-parallel rank in ``dp_ranks`` (one: this rank's; all of them: the single-process
     reference), ``M`` micro-batches per step, the aux-loss scale and the gate-bias update through the real ``TokenChoiceCallback``.
-    Returns the step-0 gradients (full tensors), the loss of each step, the reduced loads of the last step and the gate biases."""
+    Returns the step-0 gradients (full tensors), the loss of each step, the reduced loads of the last step and the gate biases.
+    """
     from primus.backends.diffusion.diffusers.distributed import ep_token_choice as tc
     from primus.backends.diffusion.diffusers.engine.engine import objective_loss
     from primus.backends.diffusion.diffusers.objectives.flow_matching import (
@@ -243,7 +248,11 @@ def _run(eng, pm, M, dp_ranks, dp, steps=1, cb_group=None):
         total = 0.0
         for d in dp_ranks:
             for j in range(M):
-                ctx = eng.no_sync() if (len(dp_ranks) == 1 and j < M - 1 and pm is not None) else contextlib.nullcontext()
+                ctx = (
+                    eng.no_sync()
+                    if (len(dp_ranks) == 1 and j < M - 1 and pm is not None)
+                    else contextlib.nullcontext()
+                )
                 with ctx:
                     out = eng.forward_backward_batch(
                         _batch(_index(step, j, d, M, dp)), objective_loss(obj, gens[d]), loss_scale=scale
@@ -300,7 +309,9 @@ def _apply_mutant(name, pm, cp):
         return lambda: setattr(FSDPModule, "set_gradient_divide_factor", orig)
     if name == "gate_no_cp_reduce":
         orig = tc.reduce_step_stats
-        tc.reduce_step_stats = lambda gates, group: orig(gates, pm.dp_group)  # the counts are not summed over the context group
+        tc.reduce_step_stats = lambda gates, group: orig(
+            gates, pm.dp_group
+        )  # the counts are not summed over the context group
         return lambda: setattr(tc, "reduce_step_stats", orig)
     if name == "text_block0_only":
         from diffusers.models._modeling_parallel import ContextParallelInput
@@ -335,7 +346,10 @@ def _apply_mutant(name, pm, cp):
 
             def forward(self, *a, **k):
                 img, txt = orig_forward(self, *a, **k)
-                return img[: img.shape[0] // cp], txt[: txt.shape[0] // cp]  # every rank takes the first shard
+                return (
+                    img[: img.shape[0] // cp],
+                    txt[: txt.shape[0] // cp],
+                )  # every rank takes the first shard
 
             T.NucleusMoEEmbedRope.forward = forward
             undo.append(lambda: setattr(T.NucleusMoEEmbedRope, "forward", orig_forward))
@@ -413,7 +427,9 @@ def _case(rank, world, result_dir, spec, case):
                 pass
             _compare(rec, ref, spec, measured)
             ranks = [None] * world
-            dist.all_gather_object(ranks, (rec["losses"], rec["loads"].tolist() if rec["loads"] is not None else None))
+            dist.all_gather_object(
+                ranks, (rec["losses"], rec["loads"].tolist() if rec["loads"] is not None else None)
+            )
             assert all(r == ranks[0] for r in ranks)  # the same loss and the same reduced loads on every rank
         finally:
             if undo:
@@ -451,7 +467,6 @@ def _carry(rank, pm, measured, cp):
         handles.append(b.pre_attn_norm.register_forward_pre_hook(grab(k, "hidden"), with_kwargs=True))
         handles.append(b.encoder_proj.register_forward_pre_hook(grab(k, "text"), with_kwargs=True))
         handles.append(b.img_mod.register_forward_pre_hook(grab(k, "temb"), with_kwargs=True))
-    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
 
     batch = _batch(0)
     with torch.no_grad():
@@ -468,7 +483,6 @@ def _carry(rank, pm, measured, cp):
 
 def _ac(rank, pm, spec, measured):
     """R5: the same step with activation checkpointing off and on."""
-    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
 
     cp, ep, M = spec["cp"], spec["ep"], spec["M"]
     recs = []
@@ -491,12 +505,16 @@ def _ac(rank, pm, spec, measured):
 def run(rank, world, port, case, result_dir):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.set_num_threads(1)
-    torch.accelerator.device_count = lambda: 1  # CPU: diffusers' enable_parallelism picks a device index with it
+    torch.accelerator.device_count = (
+        lambda: 1
+    )  # CPU: diffusers' enable_parallelism picks a device index with it
     dist.init_process_group("gloo", rank=rank, world_size=world)
     spec = CASES[case]
     try:
         from primus.backends.diffusion.diffusers import components, models
-        from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            set_parallel_mesh,
+        )
 
         models.load_all()
         components.load_all()
@@ -573,7 +591,9 @@ def main(argv=None):
             ok = False
             print(f"FAIL {case}: {exc!r}", flush=True)
         if CASES[case].get("mutant"):
-            killed = {f: open(os.path.join(root, f)).read() for f in os.listdir(root) if f.startswith("killed_")}
+            killed = {
+                f: open(os.path.join(root, f)).read() for f in os.listdir(root) if f.startswith("killed_")
+            }
             survived = [f for f in os.listdir(root) if f.startswith("survived_")]
             verdict = "KILLED" if killed and not survived else "SURVIVED"
             print(f"{verdict} {case} ({time.monotonic() - t0:.1f}s) {killed}", flush=True)
@@ -583,7 +603,10 @@ def main(argv=None):
             f = os.path.join(root, f"measured_{case}.json")
             if os.path.exists(f):
                 m = json.load(open(f))
-            print(f"{'PASS' if ok else 'FAIL'} {case} ({time.monotonic() - t0:.1f}s) {json.dumps(m)}", flush=True)
+            print(
+                f"{'PASS' if ok else 'FAIL'} {case} ({time.monotonic() - t0:.1f}s) {json.dumps(m)}",
+                flush=True,
+            )
         if not ok:
             failed.append(case)
     return 1 if failed else 0
