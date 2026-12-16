@@ -34,6 +34,7 @@ import math
 
 import pytest
 import torch
+import torch._inductor.config
 
 from tests.utils import skip_if_no_cuda
 
@@ -77,6 +78,14 @@ _BACKEND_VALUE = BackendType.HIPBLASLT.value
 # linear path below needs -- _DIM is 64, so a padded weight would turn the dgrad GEMM's
 # N from 64 into 128.
 _NO_PAD = (1, 1)
+
+
+@pytest.fixture(autouse=True)
+def _compile_in_process():
+    # Inductor's forked compile workers can deadlock on a lock held at fork time,
+    # and the test then waits on the kernel forever.
+    with torch._inductor.config.patch(compile_threads=1):
+        yield
 
 
 # ---------------------------------------------------------------------------

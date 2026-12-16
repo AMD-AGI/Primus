@@ -82,16 +82,22 @@ subtrees:
         title: Parallelism configuration
       - file: 04-technical-guides/multi-node-networking.md
         title: Multi-node networking
+      - file: 04-technical-guides/ainic-bundle-versions.md
+        title: AINIC bundle versions
       - file: 04-technical-guides/collective-operations.md
         title: Collective operations (NCCL/RCCL)
       - file: 04-technical-guides/data-preparation.md
         title: Data preparation
       - file: 04-technical-guides/checkpoint-management.md
         title: Checkpoint management
+      - file: features/turbo_cross_entropy.md
+        title: Turbo cross entropy
       - file: 04-technical-guides/moe-training.md
         title: MoE training
       - file: 04-technical-guides/mega-moe.md
         title: MegaMoE fused MoE layer
+      - file: 04-technical-guides/cuda-graphs.md
+        title: CUDA graphs (HIP graphs)
       - file: 04-technical-guides/performance-tuning.md
         title: Performance tuning
       - file: 04-technical-guides/profiling-and-observability.md
@@ -136,6 +142,24 @@ subtrees:
                 title: Adding new models
               - file: 04-technical-guides/diffusion-models/api_reference.md
                 title: API reference
+      - file: 04-technical-guides/recommendation/README.md
+        title: Recommendation models
+        subtrees:
+          - entries:
+              - file: 04-technical-guides/recommendation/dlrm_v4/README.md
+                title: DLRMv4 guide
+              - file: 04-technical-guides/recommendation/dlrm_v4/benchmark.md
+                title: DLRMv4 benchmark reference
+      - file: 04-technical-guides/specforge/introduction.md
+        title: SpecForge
+        subtrees:
+          - entries:
+              - file: 04-technical-guides/specforge/running.md
+                title: Run SpecForge with Primus
+              - file: 04-technical-guides/specforge/configuration.md
+                title: Configuration
+              - file: 04-technical-guides/specforge/runtime-image.md
+                title: Runtime image
 
   - caption: Operations
     entries:
@@ -168,6 +192,11 @@ subtrees:
         title: Tooling
       - file: 06-developer-guide/backend-patch-notes.md
         title: Backend patch notes
+
+  - caption: Technical blogs
+    entries:
+      - file: 07-technical-blogs/README.md
+        title: Blog index
 
   - caption: About
     entries:

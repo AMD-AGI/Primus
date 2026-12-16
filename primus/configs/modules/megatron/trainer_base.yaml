@@ -63,7 +63,7 @@ inference_rng_tracker: false
 # fp4
 fp4: null
 fp4_recipe: nvfp4
-fp4_param: false
+fp4_param_gather: false
 
 first_last_layers_bf16: false
 num_layers_at_start_in_bf16: 1
@@ -106,7 +106,7 @@ muon_scale_mode: "spectral"
 muon_fp32_matmul_prec: "medium"
 muon_num_ns_steps: 5
 muon_tp_mode: "blockwise"
-muon_use_nesterov: false
+muon_nesterov: false
 muon_split_qkv: true
 muon_momentum: 0.95
 
@@ -172,7 +172,6 @@ overlap_grad_reduce: false
 overlap_param_gather: false
 overlap_param_gather_with_optimizer_step: false
 align_param_gather: true
-scatter_gather_tensors_in_pipeline: true
 use_ring_exchange_p2p: false
 local_rank: null
 lazy_mpu_init: null
@@ -236,6 +235,16 @@ overlap_moe_expert_parallel_comm: false
 
 train_iters: null
 eval_iters: 32
+# Evaluation batch shape; null uses global_batch_size / micro_batch_size.
+# eval_global_batch_size must be divisible by eval_micro_batch_size x data-parallel size
+# (Megatron checks this at startup).
+# With dataloader_type: cyclic the shuffled validation order depends on the
+# microbatch size, so a different eval_micro_batch_size can read other samples.
+# An eval_micro_batch_size different from micro_batch_size is rejected at startup
+# with turbo_sync_free_moe_stage >= 2, tp_comm_overlap or cuda_graph_impl local /
+# transformer_engine (their buffers are sized from micro_batch_size at init).
+eval_global_batch_size: null # int
+eval_micro_batch_size: null # int
 full_validation: false
 multiple_validation_sets: false
 eval_interval: 2000
@@ -307,7 +316,7 @@ profile_step_end: 12
 profile_step_start: 10
 iterations_to_skip: null
 result_rejected_tracker_filename: null
-enable_gloo_process_groups: true
+use_gloo_process_groups: true
 record_memory_history: false
 memory_snapshot_path: snapshot.pickle # str
 
@@ -373,6 +382,13 @@ main_params_dtype: fp32 # str: fp32, bf16
 exp_avg_dtype: fp32 # 'fp32', 'fp16', 'fp8'
 exp_avg_sq_dtype: fp32 # 'fp32', 'fp16', 'fp8'
 
+# Triton AdamW with a device-sized grid instead of TE FusedAdam. Matters for TE
+# builds on the generic multi_tensor_apply launcher (capped at 320 workgroups per
+# launch); ROCm TE builds with the custom Adam kernel are already uncapped.
+# Falls back to TE for precision-aware / capturable / FP8 paths. Set false to
+# keep TE FusedAdam.
+use_triton_fused_adam: true
+
 # vision
 vision_pretraining: false
 vision_pretraining_type: classify
@@ -429,7 +445,8 @@ flash_decode: false
 enable_cuda_graph: false
 cuda_graph_warmup_steps: 3 # int
 external_cuda_graph: false
-cuda_graph_scope: full # full, attn
+# deprecated name of cuda_graph_modules; null so that cuda_graph_modules can be set
+cuda_graph_scope: null
 inference_max_requests: 8 # int
 inference_max_seq_length: 2560 # int, (prefill + decode)
 

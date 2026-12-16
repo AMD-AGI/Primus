@@ -47,6 +47,34 @@ _PRIMUS_ONLY_PARAMS = (
 )
 
 
+def _report_peak_memory() -> None:
+    """Write the largest per-device allocator peak of this process to stderr.
+
+    Written to the raw file descriptor because Primus rebinds ``print`` to its
+    debug logger once the trainer is built, which hides it at INFO level.
+    """
+    try:
+        import jax
+
+        peaks, live = [], []
+        for device in jax.local_devices():
+            stats = device.memory_stats() or {}
+            peaks.append(int(stats.get("peak_bytes_in_use", 0)))
+            live.append(int(stats.get("bytes_in_use", 0)))
+        if peaks:
+            limit = int((jax.local_devices()[0].memory_stats() or {}).get("bytes_limit", 0))
+            # Live bytes after the last step are the persistent train state (weights + optimizer state).
+            os.write(
+                2,
+                (
+                    f"[peak-mem] max_peak_bytes={max(peaks)} min_peak_bytes={min(peaks)} bytes_limit={limit} "
+                    f"max_live_bytes={max(live)}\n"
+                ).encode(),
+            )
+    except Exception as exc:  # noqa: BLE001
+        os.write(2, f"[peak-mem] unavailable: {exc}\n".encode())
+
+
 def _resolve_maxtext_train():
     """Resolve MaxText's train entrypoints across MaxText versions.
 
@@ -110,6 +138,22 @@ class MaxTextPretrainTrainer(BaseTrainer):
         Pydantic-based (Dec) and dict-based (Aug) MaxText versions.
         """
         log_rank_0("MaxTextPretrainTrainer.init() - initializing MaxText training")
+
+        from primus.backends.maxtext.patches._source_patch_utils import (
+            raise_on_source_patch_failures,
+        )
+
+        raise_on_source_patch_failures()
+
+        # MaxText normally starts under absl.app.run, which parses absl flags.
+        # Primus calls initialize()/run() directly, and grain reads absl flags when
+        # it starts worker processes (grain_worker_count > 0): unparsed, the first
+        # batch raises UnparsedFlagAccessError, which MaxText's training loop then
+        # reports as a graceful stop after zero steps. Keep the flag defaults.
+        from absl import flags
+
+        if not flags.FLAGS.is_parsed():
+            flags.FLAGS.mark_as_parsed()
 
         initialize, _, module_name = _resolve_maxtext_train()
 
@@ -212,6 +256,20 @@ class MaxTextPretrainTrainer(BaseTrainer):
 
         return flat_overrides
 
+    def setup_model_only(self):
+        """Resolve the config and bring up JAX, without training.
+
+        This is the hook projection's layer benchmark calls instead of
+        :meth:`init` + :meth:`train`.  For MaxText the two coincide: its
+        ``initialize()`` resolves hyperparameters and initializes the JAX
+        distributed runtime but builds no model and reads no data -- the model
+        is only constructed inside the training loop.  The benchmark builds the
+        layers it needs itself, from ``self.train_config``.
+        """
+        if self.train_config is None:
+            self.init()
+        return self.train_config
+
     # --------------------------------------------------------------------- #
     # Training entrypoint
     # --------------------------------------------------------------------- #
@@ -233,5 +291,6 @@ class MaxTextPretrainTrainer(BaseTrainer):
         # matches initialize()'s arity within a given MaxText version (3 args on
         # v26.4 with diagnostic_config, 2 args on v26.5+).
         run(*self._init_result)
+        _report_peak_memory()
 
         log_rank_0("MaxText pretrain execution completed.")

@@ -19,6 +19,41 @@ Related: [Micro-benchmarking suite](./micro-benchmarking.md), [Preflight diagnos
 
 ---
 
+## Training backends
+
+Projection reads the `framework` field of your experiment's `pre_trainer` module and adapts that backend's own configuration into the shapes and parallel degrees it models. A Llama 3 8B runs the same GEMMs over the same tensors whichever backend trains it, so all three share one profiler tree.
+
+| `framework` | Config it reads | Benchmark modes | Simulate mode |
+|-------------|-----------------|-----------------|---------------|
+| `megatron` | Megatron arguments directly | Yes | Yes |
+| `torchtitan` | `model.flavor`, `parallelism.*` degrees, `activation_checkpoint.mode`, model converters | Yes | Yes |
+| `maxtext` (or `jax`) | `model_name`, `ici_*` / `dcn_*` mesh axes, `per_device_batch_size`, `remat_policy`, `quantization` | Yes | Yes |
+| `torchrec_dlrm` | DLRM arguments | Yes | Yes |
+
+Benchmark-anchored projection runs the real trainer on one node to measure a representative layer, then scales that measurement analytically. Everything downstream of the measurement — pipeline scheduling, communication modeling, node-count scaling — is identical across backends, so the only thing a backend has to supply is the measurement itself.
+
+Megatron, TorchTitan and DLRM all share one harness, because they share torch: the projection builds the real model, walks to the layer it wants, and times it with CUDA events while reading the caching allocator. A backend joins that harness by saying where its layers live and what shape their forward wants — TorchTitan's blocks take `[batch, seq, hidden]` and a rope table where Megatron's take `[seq, batch, hidden]` and a mask, and that is most of the difference between them.
+
+MaxText measures itself instead. Its layers are Flax modules with no autograd to hook and no caching allocator to read, so it times a compiled `vjp` and takes activation sizes from XLA's own compile-time accounting. Two numbers come out differently as a result, and both are labelled in the saved artifact: the attention/MLP split within a layer is the measured layer total apportioned by the analytical model rather than two separate timings, because a MaxText layer is a single traced graph with no sub-module to time in isolation; and the output head and loss are left to the analytical model. Expert all-to-all is not timed on either non-Megatron backend — TorchTitan puts it in its parallelization plan and MaxText expresses it as sharding, so neither has a dispatch/combine pair to measure — and the projection restores it analytically when it scales to the target topology.
+
+If you have no GPU, or want to skip measurement on a backend that supports it, pass `--memory-mode simulate` or `--profiling-mode simulate`.
+
+### Where the model architecture comes from
+
+TorchTitan keeps its architectures in a Python flavor table and MaxText keeps its in YAML, so neither is spelled out in the experiment file. Projection resolves them in this order:
+
+1. Architecture keys set directly in the experiment YAML.
+2. The installed backend — TorchTitan's flavor table, or MaxText's model configs under `third_party/maxtext` (or `PRIMUS_MAXTEXT_PATH`).
+3. A transcribed table in `primus/core/projection/frameworks/model_specs.py`, so sizing a cluster needs neither a GPU nor a training checkout.
+
+`tests/unit_tests/core/projection/test_projection_model_specs.py` re-checks the transcriptions against each backend whenever one is present, so a spec that drifts from upstream fails a test rather than quietly mis-sizing a cluster.
+
+### Adding another backend
+
+Backend selection is registry-driven. Out-of-tree code can add one by writing an adapter that rewrites its trainer namespace in the projection's field names and calling `primus.core.projection.frameworks.register_config_adapter(name, adapter)`. Adapters must normalize **in place** and be **idempotent**: the performance driver caps the layer stack, rescales EP onto the bench node and flattens PP on the normalized config, then converts it again.
+
+---
+
 ## Memory projection
 
 ### Quick start
@@ -71,6 +106,17 @@ export HSA_NO_SCRATCH_RECLAIM=1
 2. **Simulate** pipeline scheduling, data parallelism, and communication using analytical models.
 3. **Project** iteration time and tokens/s to a **target** node count when you specify one.
 
+### Hardware calibration (benchmark mode)
+
+Before the layer benchmark, each bench GPU measures its compute clock and memory bandwidth. Both are printed and saved in the bench artifact.
+
+- **Compute clock.** The workload's largest GEMMs are timed in the workload's precision (bf16, fp8, or native MXFP8/MXFP4 where the GPU supports it, else fp8) once SCLK has settled. The effective clock is the one at which Origami's predicted time matches the measured time; MX GEMMs, which Origami does not model, use the live SCLK. Use the printed `--gpu-clock-mhz` to simulate at that clock.
+- **Memory bandwidth.** STREAM (copy/scale/add/triad on 1 GiB arrays) runs once MCLK has settled, and the best kernel gives the sustained bandwidth. This is derated by 0.72, based on measurements on the earlier generation (MI325X), and the projection's memory-bound terms use the result instead of the spec peak.
+
+Opt out with `--skip-hw-calibration`. Override the bandwidth with `--hbm-bandwidth-gbps`.
+
+**GPUs without a built-in profile.** The clock model is the projection's `--gemm-backend`, which can be an installed plugin, with Origami as the fallback. On a GPU that Primus does not recognise, `--gpu-arch` names that backend's hardware profile. The backend then also supplies the spec HBM peak (`hbm_bandwidth_gbps`) and the matrix-core rates (`matrix_flops_per_cu_per_clk()`) for the lower bound. Without such a backend, calibration still measures STREAM and reports the live SCLK.
+
 ### Projecting to a specific node count
 
 ```bash
@@ -81,6 +127,25 @@ export HSA_NO_SCRATCH_RECLAIM=1
 ```
 
 If `--target-nodes` is omitted, the tool defaults to the **minimum** number of nodes implied by your parallelism configuration (TP, PP, EP, CP, GPUs per node).
+
+### Expected and ceiling bounds (simulate mode)
+
+The default projection is the *expected* bound: what today's software stack achieves. `--bound ceiling` projects the same deployment with the software levers at their physical best, while GEMM and attention kernels stay Origami's and the SDPA simulator's:
+
+- **overlap**: TP all-reduce, MoE all-to-all, gradient reduce and FSDP traffic are hidden behind compute, limited only by the compute available to hide them. Pipeline point-to-point sends cost nothing.
+- **fusion**: element-wise passes (norm and residual, MoE permute and unpermute, activation, expert quantize and dequantize, a hybrid mixer's gates and norms) are fused into neighbouring kernels.
+- **launch**: zero kernel-launch latency and a bubble-free pipeline (the busiest stage's compute over all microbatches).
+
+A measured throughput above the ceiling means the model is missing something. `--headroom` prints both bounds, each lever's gain on its own, and a waterfall that stacks the levers biggest first. `--headroom-measured` adds a measured tokens/s/GPU to that report.
+
+```bash
+./runner/primus-cli direct --script primus/cli/main.py -- \
+  projection performance \
+  --config examples/megatron/configs/MI355X/qwen3_30B_A3B-BF16-pretrain.yaml \
+  --profiling-mode simulate --gpu-arch mi355x --headroom
+```
+
+Both options need `--profiling-mode simulate` without `--load-benchmark`, because measured layer times cannot be split into the terms the ceiling removes.
 
 ### Parallelism overrides (environment)
 
@@ -129,12 +194,18 @@ primus-cli [global-options] <mode> [mode-args] -- projection {memory,performance
 | `--gemm-backend` | GEMM simulation backend when profiling is simulated (`origami`). |
 | `--gpu-arch` | Target architecture for simulation (for example `mi300x`, `gfx942`, `mi355x`, `gfx950`); can use `PRIMUS_GPU_ARCH`. |
 | `--gpu-clock-mhz` | Override GPU clock in MHz for simulation; can use `PRIMUS_GPU_CLOCK_MHZ`. |
+| `--hbm-bandwidth-gbps` | Override the peak-equivalent HBM bandwidth (GB/s) for memory-bound terms; takes precedence over the benchmark-mode STREAM calibration and the `--gpu-arch` profile. Can use `PRIMUS_HBM_BANDWIDTH_GBPS`. |
+| `--skip-hw-calibration` | Skip the benchmark-mode compute-clock and STREAM-bandwidth calibration (also `PRIMUS_BENCH_SKIP_HW_CALIB=1`). Accepted by `memory`, `performance`, and `both`. |
 | `--pipeline-schedule-algorithm` | Pipeline simulation scheduler (`auto`, zero-bubble variants, or `all` for comparison). |
 | `--enable-zero-bubble` | Enable zero-bubble pipeline scheduling for projection. |
 | `--enable-deepep` | Enable DeepEP overlap modeling. |
 | `--sync-free-stage` | Override Sync-Free MoE stage (`0` off; stages `1`-`3` enable additional modeling assumptions). |
 | `--num-virtual-stages-per-pipeline-rank` | Override virtual pipeline stage count for projection. |
 | `--micro-batch-size`, `--global-batch-size` | Override batch sizes for projection without editing the YAML. |
+| `--bound` | `expected` (default) or `ceiling`; simulate mode only. See [Expected and ceiling bounds](#expected-and-ceiling-bounds-simulate-mode). |
+| `--ceiling-levers` | Comma-separated levers the ceiling removes: `overlap`, `fusion`, `launch` (default: all). |
+| `--headroom` | Also print expected vs ceiling, each lever's gain, and a stacked waterfall. |
+| `--headroom-measured` | Measured tokens/s/GPU to place against both bounds in the headroom report. |
 
 ---
 
@@ -162,7 +233,7 @@ primus-cli [global-options] <mode> [mode-args] -- projection {memory,performance
 2. Always establish a **single-node** baseline before interpreting multi-node projections.
 3. **Data-parallel scaling** is bounded by batching: if you run out of microbatches (`global_batch_size` / `micro_batch_size`), adding nodes may not increase throughput.
 4. If the YAML **requires** multiple nodes (for example large PP), the performance path may automatically reduce parallelism for benchmarking and restore it analytically—read the console summary carefully.
-5. **No GPU available:** use `--profiling-mode simulate` for CPU-side analytical timing.
+5. **No GPU available:** use `--profiling-mode simulate` for CPU-side analytical timing, on any backend.
 6. **Validate models:** use `--profiling-mode both` to compare GPU benchmark timing with simulation on the same config.
 7. For **MoE** models, activation memory from MoE layers often dominates; memory projection highlights when recomputation is worth considering.
 

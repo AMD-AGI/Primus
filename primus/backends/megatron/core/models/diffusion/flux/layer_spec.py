@@ -22,6 +22,7 @@ Reference:
 """
 
 import copy
+import functools
 from typing import Optional, Tuple
 
 import torch
@@ -166,7 +167,14 @@ class MMDiTLayer(TransformerLayer):
 
             from megatron.core.transformer.spec_utils import build_module
 
-            self.context_mlp = build_module(submodules.mlp, config=cp_override_config)
+            if isinstance(submodules.mlp, functools.partial):
+                # Megatron-core 0.19+ rewrite the shared mlp spec in place into an
+                # MLP.as_mlp_submodule factory.
+                self.context_mlp = submodules.mlp(
+                    config=cp_override_config, pg_collection=self.pg_collection, is_mtp_layer=False
+                )
+            else:
+                self.context_mlp = build_module(submodules.mlp, config=cp_override_config)
         else:
             self.context_mlp = None
 
@@ -295,6 +303,14 @@ class FluxSingleTransformerBlock(TransformerLayer):
         (hidden_states [S, B, H], timestep_emb [B, H]) -> (hidden_states, None)
     """
 
+    # DiffusionTransformerBlock concatenates [context, hidden] before the first single block in its
+    # non-recompute loop, so there all single blocks see context=None and share one compiled graph
+    # under per-block torch.compile. Under recompute_granularity=full
+    # (_checkpointed_forward_with_conditioning) the first single block still receives context and
+    # concatenates it itself, as before. forward() handles a context for those cases and for direct
+    # callers.
+    concat_context_input = True
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -344,8 +360,10 @@ class FluxSingleTransformerBlock(TransformerLayer):
         **kwargs,
     ) -> Tuple[Tensor, None]:
         """
-        Single-stream block: first single layer may receive separate image and text streams
-        (concatenates them); later layers see one concatenated stream with context=None.
+        Single-stream block: the in-layer concatenation of text and image streams runs when the
+        caller passes ``context`` (direct callers and the full-recompute path).
+        DiffusionTransformerBlock otherwise pre-concatenates them before the first single block, so
+        every single block then sees one concatenated stream with context=None.
 
         Args:
             hidden_states: Image tokens [seq_img, B, H] or concatenated [seq_total, B, H]
@@ -362,7 +380,7 @@ class FluxSingleTransformerBlock(TransformerLayer):
 
         # TRANSITION HANDLING: Concatenate if this is first single block
         if context is not None:
-            # This is layer 19 - concatenate text and image
+            # First single block - concatenate text and image
             hidden_states = torch.cat([context, hidden_states], dim=0)
 
         residual = hidden_states
@@ -483,6 +501,27 @@ def get_flux_double_transformer_spec_for_backend(
     )
 
 
+def _sensitive_layer_backend(config) -> Optional[BackendSpecProvider]:
+    """Local-spec backend for the sensitive layers, whatever backend the other layers use.
+
+    Resolved from the config alone, so a backend passed to ``get_flux_layer_spec``
+    cannot quantize them. None leaves them on the main backend: the TE spec keeps
+    them in bf16 through per-layer quantization contexts instead, and a tw_fp8
+    sensitive layer in an fp8 run stays on the Float8 backend and the run's fp8_recipe.
+    """
+    if config.transformer_impl != "local" or not HAVE_PRIMUS_TURBO_LOCAL:
+        return None
+    precision = getattr(config, "sensitive_layer_precision", "bf16")
+    if config.fp4 is not None:
+        if precision == "tw_fp8":
+            return PrimusTurboFloat8LocalSpecProvider()
+        if precision == "bf16":
+            return PrimusTurboLocalSpecProvider()
+    elif config.fp8 is not None and precision == "bf16":
+        return PrimusTurboLocalSpecProvider()
+    return None
+
+
 def get_flux_layer_spec(
     config,
     backend: Optional[BackendSpecProvider] = None,
@@ -528,19 +567,10 @@ def get_flux_layer_spec(
     from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
     # Default backend selection based on config
-    sensitive_backend = None
-
     if backend is None:
         if config.transformer_impl == "local":
             if config.fp4 is not None and PrimusTurboMXFP4LocalSpecProvider is not None:
                 backend = PrimusTurboMXFP4LocalSpecProvider()
-
-                # Resolve sensitive layer backend
-                sensitive_precision = getattr(config, "sensitive_layer_precision", "bf16")
-                if sensitive_precision == "tw_fp8":
-                    sensitive_backend = PrimusTurboFloat8LocalSpecProvider()
-                elif sensitive_precision == "bf16":
-                    sensitive_backend = PrimusTurboLocalSpecProvider()
             elif (
                 config.fp8 is not None
                 and HAVE_PRIMUS_TURBO_LOCAL
@@ -563,6 +593,7 @@ def get_flux_layer_spec(
             backend = LocalSpecProvider()
 
     # Build per-layer specs with optional sensitive-layer heterogeneity
+    sensitive_backend = _sensitive_layer_backend(config)
     sensitive_enabled = getattr(config, "sensitive_layers_enabled", False)
     num_start = getattr(config, "sensitive_layers_start", 0) if sensitive_enabled else 0
     num_end = getattr(config, "sensitive_layers_end", 0) if sensitive_enabled else 0

@@ -46,7 +46,7 @@ dependencies = [
     "torchao",
     "blobfile",
     "torchdata>=0.8.0",
-    "datasets>=3.6.0",
+    "datasets>=3.6.0,<5.1.0",
     "mlflow==3.11.1",
     "pyrsmi",
     "plotext",
@@ -57,7 +57,7 @@ dev = ["pre-commit", "expecttest", "pytest"]
 # Not default wheel deps: installing these clones GitHub. Images and
 # `pip install -r requirements.txt` already pull the same pins.
 mlperf = [
-    "mlperf-logging @ git+https://github.com/mlcommons/logging.git@6.0.0-rc5",
+    "mlperf-logging @ git+https://github.com/mlcommons/logging.git@6.1.0-rc2",
     "mlperf-common @ git+https://github.com/NVIDIA/mlperf-common.git@b86d175a05849d650a8ff69c1e2c37b9f4e61d51",
 ]
 
@@ -89,6 +89,15 @@ target-version = ["py38"]
 # deterministic and identical between local and CI.
 profile = "black"
 known_first_party = ["odc"]
+
+[tool.pytest.ini_options]
+# A hung test (a collective that never completes, a launcher that never exits) fails after 10 minutes
+# instead of holding the GPU job until its limit; if even that hangs, faulthandler dumps every thread's
+# stack and exits.
+timeout = 600
+timeout_method = "signal"
+faulthandler_timeout = 900
+faulthandler_exit_on_timeout = true
 
 ###############################################################################
 # Hatch build configuration

@@ -18,8 +18,8 @@ from primus.core.patches import PatchContext, get_param, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 # Megatron-Bridge configs carry no ``model_type``, they name models by recipe.
-# Hylo hybrid models (Mamba+MLA) use MCoreMambaModel.
-_BRIDGE_MAMBA_RECIPES = ("mamba", "hylo")
+# Zebra hybrid models (Mamba+MLA) use MCoreMambaModel.
+_BRIDGE_MAMBA_RECIPES = ("mamba", "zebra")
 
 
 def _is_rocm_mamba_run(ctx: PatchContext) -> bool:
@@ -33,8 +33,8 @@ def _is_rocm_mamba_run(ctx: PatchContext) -> bool:
     """
     if getattr(torch.version, "hip", None) is None:
         return False
-    # Megatron: plain Mamba and the hybrids both set ``model_type: mamba``.
-    if get_param(ctx, "model_type") == "mamba":
+    # Megatron: plain Mamba and the hybrids set ``model_type: mamba``, HyLo's hybrid students ``hylo``.
+    if get_param(ctx, "model_type") in ("mamba", "hylo"):
         return True
     recipe = str(get_param(ctx, "recipe", "") or "")
     return any(family in recipe for family in _BRIDGE_MAMBA_RECIPES)

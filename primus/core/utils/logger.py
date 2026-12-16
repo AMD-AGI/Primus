@@ -4,7 +4,6 @@
 # See LICENSE for license information.
 ###############################################################################
 
-import inspect
 import os
 import sys
 from dataclasses import dataclass
@@ -245,10 +244,30 @@ def setup_logger(
 
     logging.root.handlers = [InterceptHandler()]
     logging.root.setLevel(logging.NOTSET)
+    quiet_filelock_logger()
 
     global _logger
     checker.check_true(_logger is None, "logger Must be None at first logger setup.")
     _logger = loguru_logger
+
+
+def quiet_filelock_logger():
+    """Raise the ``filelock`` logger to INFO.
+
+    filelock logs every 0.05 s poll at DEBUG, e.g. while another rank JIT-builds
+    a torch extension under the same TORCH_EXTENSIONS_DIR lock, and the root
+    logger above forwards it to every sink. A stricter level set earlier (MLPerf
+    quiet mode sets ERROR) is kept. Set ``PRIMUS_VERBOSE_FILELOCK=1`` to leave the
+    level alone and keep the DEBUG lines, e.g. to see which lock a rank is waiting
+    on; it does not undo such a stricter level.
+    """
+    import logging
+
+    if os.environ.get("PRIMUS_VERBOSE_FILELOCK", "0") == "1":
+        return
+    filelock_logger = logging.getLogger("filelock")
+    if filelock_logger.level < logging.INFO:
+        filelock_logger.setLevel(logging.INFO)
 
 
 def update_rank_info(rank: int, world_size: int):
@@ -294,11 +313,9 @@ def module_format(module_name: str, line: int):
 def debug(__message: str, *args: Any, **kwargs: Any) -> None:
     global _logger
 
-    caller = inspect.stack()[1]
-    caller_frame = caller.frame
-    caller_frame.f_code.co_name
+    caller_frame = sys._getframe(1)
     module_name = caller_frame.f_globals["__name__"].split(".")[-1]
-    line = caller.lineno
+    line = caller_frame.f_lineno
     __message = f"{module_format(module_name, line)}: {__message}"
 
     _logger.debug(__message, *args, **kwargs)
@@ -313,11 +330,9 @@ def debug_with_caller(__message: str, module_name: str, function_name: str, line
 def log(__message: str, *args: Any, **kwargs: Any) -> None:
     global _logger
 
-    caller = inspect.stack()[1]
-    caller_frame = caller.frame
-    caller_frame.f_code.co_name
+    caller_frame = sys._getframe(1)
     module_name = caller_frame.f_globals["__name__"].split(".")[-1]
-    line = caller.lineno
+    line = caller_frame.f_lineno
     __message = f"{module_format(module_name, line)}: {__message}"
 
     _logger.info(__message, *args, **kwargs)
@@ -343,11 +358,9 @@ def log_kv_with_caller(
 def log_kv(key: str, value: str, width=18, fillchar=" ") -> None:
     global _logger
 
-    caller = inspect.stack()[1]
-    caller_frame = caller.frame
-    caller_frame.f_code.co_name
+    caller_frame = sys._getframe(1)
     module_name = caller_frame.f_globals["__name__"].split(".")[-1]
-    line = caller.lineno
+    line = caller_frame.f_lineno
     __message = f"{key}:".ljust(width, fillchar) + f"{value}"
     __message = f"{module_format(module_name, line)}: {__message}"
 
@@ -357,11 +370,9 @@ def log_kv(key: str, value: str, width=18, fillchar=" ") -> None:
 def info(__message: str, *args: Any, **kwargs: Any) -> None:
     global _logger
 
-    caller = inspect.stack()[1]
-    caller_frame = caller.frame
-    caller_frame.f_code.co_name
+    caller_frame = sys._getframe(1)
     module_name = caller_frame.f_globals["__name__"].split(".")[-1]
-    line = caller.lineno
+    line = caller_frame.f_lineno
     __message = f"{module_format(module_name, line)}: {__message}"
 
     _logger.info(__message, *args, **kwargs)
@@ -382,11 +393,9 @@ def info_with_caller(__message: str, module_name: str, function_name: str, line:
 def warning(__message: str, *args: Any, **kwargs: Any) -> None:
     global _logger
 
-    caller = inspect.stack()[1]
-    caller_frame = caller.frame
-    caller_frame.f_code.co_name
+    caller_frame = sys._getframe(1)
     module_name = caller_frame.f_globals["__name__"].split(".")[-1]
-    line = caller.lineno
+    line = caller_frame.f_lineno
     __message = f"{module_format(module_name, line)}: {__message}"
 
     _logger.warning(__message, *args, **kwargs)
@@ -404,11 +413,9 @@ def warning_with_caller(__message: str, module_name: str, function_name: str, li
 def error(__message: str, *args: Any, **kwargs: Any) -> None:
     global _logger
 
-    caller = inspect.stack()[1]
-    caller_frame = caller.frame
-    caller_frame.f_code.co_name
+    caller_frame = sys._getframe(1)
     module_name = caller_frame.f_globals["__name__"].split(".")[-1]
-    line = caller.lineno
+    line = caller_frame.f_lineno
     __message = f"{module_format(module_name, line)}: {__message}"
 
     _logger.error(__message, *args, **kwargs)

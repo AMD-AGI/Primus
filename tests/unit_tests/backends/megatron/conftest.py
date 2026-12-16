@@ -60,8 +60,34 @@ requires_mxfp4 = pytest.mark.skipif(
 )
 
 
+def _is_gfx1250():
+    if not torch.cuda.is_available():
+        return False
+    return getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").startswith("gfx1250")
+
+
+@pytest.fixture
+def require_bitwise():
+    """``require_bitwise(ok, what)`` with the result of a bitwise kernel's self-check.
+
+    The bitwise kernels are verified on gfx1250 (MI455X), where a failed check fails the test.
+    Elsewhere bit identity depends on the GPU and the installed torch / Triton / TE / Turbo,
+    and the runtime keeps the original path when the check fails, so the test is skipped."""
+
+    def require(ok: bool, what: str) -> None:
+        if ok:
+            return
+        if _is_gfx1250():
+            pytest.fail(f"{what}: the self-check fails on gfx1250")
+        pytest.skip(
+            f"{what} is not bit-identical on this GPU / these versions; the runtime keeps the original path"
+        )
+
+    return require
+
+
 @pytest.fixture(scope="function")
-def init_parallel_state():
+def init_parallel_state(tmp_path):
     """
     Initialize Megatron parallel state for tests that need it.
 
@@ -70,7 +96,8 @@ def init_parallel_state():
     function in single-GPU unit tests.
 
     The fixture is function-scoped so each test gets a clean parallel state.
-    It uses dynamic ports to avoid conflicts when running tests in parallel.
+    It rendezvouses through a per-test FileStore, so tests running in parallel
+    never compete for a TCP port.
 
     Yields:
         None
@@ -85,22 +112,10 @@ def init_parallel_state():
 
     # Initialize torch.distributed if not already initialized
     if not torch.distributed.is_initialized():
-        import os
-        import socket
-
-        # Use OS-assigned ephemeral port to avoid TIME_WAIT conflicts
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", str(port))
-
         try:
             torch.distributed.init_process_group(
                 backend="nccl" if torch.cuda.is_available() else "gloo",
-                init_method=f"tcp://127.0.0.1:{port}",
+                store=torch.distributed.FileStore(str(tmp_path / "store"), 1),
                 world_size=1,
                 rank=0,
             )

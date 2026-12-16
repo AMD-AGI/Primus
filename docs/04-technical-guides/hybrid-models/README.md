@@ -1,6 +1,6 @@
-# Hylo: Hybrid Recurrent-Attention Models on AMD GPUs
+# Zebra: Hybrid Recurrent-Attention Models on AMD GPUs
 
-Hylo is the Primus family of **hybrid** models that combine recurrent layers (Mamba, KDA, or GDN) with **Multi-Latent Attention (MLA)** and SwiGLU MLP. Hybrid pretrain configs follow Megatron naming (`hylo_llama_{arch}_{size}_BF16-pretrain.yaml`, like `llama3.2_1B-BF16-pretrain.yaml`). Pure recurrent models use architecture presets at `kda_*` / `gdn_*` / `mamba_*` with `{model}_BF16-pretrain.yaml` experiment configs. See the guides below.
+Zebra is the Primus family of **hybrid** models that combine recurrent layers (Mamba, KDA, or GDN) with **Multi-Latent Attention (MLA)** and SwiGLU MLP. Hybrid pretrain configs follow Megatron naming (`zebra_llama_{mixer}_{size}_BF16-pretrain.yaml`, where `{mixer}` is `mamba`, `kda`, or `gdn`). Pure recurrent models use architecture presets at `kda_*` / `gdn_*` / `mamba_*` with `{model}_BF16-pretrain.yaml` experiment configs. See the guides below.
 
 This guide covers the complete workflow: environment setup, data preparation, pretraining, checkpoint conversion, and evaluation.
 
@@ -25,6 +25,8 @@ This guide covers the complete workflow: environment setup, data preparation, pr
   - [Single-Node (Local / Docker)](#single-node-local--docker)
   - [Multi-Node (Slurm)](#multi-node-slurm)
   - [Mock Data (Smoke Test)](#mock-data-smoke-test)
+- [Upcycling a dense checkpoint](#upcycling-a-dense-checkpoint)
+- [Native HyLo training](#native-hylo-training)
 - [Step 4: Checkpoint Conversion to HuggingFace](#step-4-checkpoint-conversion-to-huggingface)
 - [Step 5: Evaluation with lm-eval-harness](#step-5-evaluation-with-lm-eval-harness)
 - [Configuration Reference](#configuration-reference)
@@ -40,12 +42,13 @@ This guide covers the complete workflow: environment setup, data preparation, pr
 | [Pure KDA guide](kda-guide.md) | End-to-end 300M pure Kimi Delta Attention (KDA) recipe, FLA-validated on 8× MI300X |
 | [GDN ⇄ FLA parity](gdn-fla-parity.md) | Every Primus/Megatron-LM change required for GDN to match the FLA reference implementation |
 | [KDA ⇄ FLA parity](kda-fla-parity.md) | Every Primus/Megatron-LM change required for KDA to match the FLA reference implementation |
+| [Native HyLo training](hylo-native-training.md) | Enhanced-ILD and pure-KL 4MLA12GDN 1B training with dense Llama teachers |
 
 ---
 
 ## Architecture Overview
 
-Hylo hybrid interleaves three types of layers in a repeating pattern:
+Zebra hybrid interleaves three types of layers in a repeating pattern:
 
 ```
 [Attention] [MLP] [Recurrent] [MLP] [Recurrent] [MLP] ... [Attention] [MLP] ...
@@ -61,48 +64,50 @@ The `hybrid_attention_ratio` parameter controls what fraction of recurrent+atten
 
 ## Available Configurations
 
-### Hybrid models (Hylo)
+### Hybrid models (Zebra)
 
-Recurrent mixer (Mamba2, KDA, or GDN) interleaved with MLA attention and SwiGLU MLP. Experiment configs use `hylo_llama_{arch}_{size}_BF16-pretrain.yaml`; architecture presets use `hylo_{arch}_{size}_hybrid.yaml`.
+Recurrent mixer (Mamba2, KDA, or GDN) interleaved with MLA attention and SwiGLU MLP. Experiment configs use `zebra_llama_{mixer}_{size}_BF16-pretrain.yaml`; architecture presets use `zebra_{mixer}_{size}_hybrid.yaml`. In both, `{mixer}` is `mamba`, `kda`, or `gdn`.
 
 | Architecture preset | Pretrain config (MI300X) | Also on MI325X / MI355X |
 |---------------------|--------------------------|-------------------------|
-| `hylo_mamba_1B_hybrid.yaml` | `hylo_llama_mamba_1B_BF16-pretrain.yaml` | MI325X, MI355X |
-| `hylo_kda_1B_hybrid.yaml` | `hylo_llama_kda_1B_BF16-pretrain.yaml` | MI355X |
-| `hylo_gdn_1B_hybrid.yaml` | `hylo_llama_gdn_1B_BF16-pretrain.yaml` | MI355X |
-| `hylo_mamba_300M_hybrid.yaml` | `hylo_llama_mamba_300M_BF16-pretrain.yaml` | MI300X only |
-| `hylo_gdn_300M_hybrid.yaml` | `hylo_llama_gdn_300M_BF16-pretrain.yaml` | MI300X only |
-| `hylo_mamba_3B_hybrid.yaml` | `hylo_llama_mamba_3B_BF16-pretrain.yaml` | MI325X, MI355X |
-| `hylo_mamba_8B_hybrid.yaml` | `hylo_llama_mamba_8B_BF16-pretrain.yaml` | MI325X, MI355X |
+| `zebra_mamba_1B_hybrid.yaml` | `zebra_llama_mamba_1B_BF16-pretrain.yaml` | MI325X, MI355X |
+| `zebra_kda_1B_hybrid.yaml` | `zebra_llama_kda_1B_BF16-pretrain.yaml` | MI355X |
+| `zebra_gdn_1B_hybrid.yaml` | `zebra_llama_gdn_1B_BF16-pretrain.yaml` | MI355X |
+| `zebra_mamba_300M_hybrid.yaml` | `zebra_llama_mamba_300M_BF16-pretrain.yaml` | MI300X only |
+| `zebra_gdn_300M_hybrid.yaml` | `zebra_llama_gdn_300M_BF16-pretrain.yaml` | MI300X only |
+| `zebra_mamba_3B_hybrid.yaml` | `zebra_llama_mamba_3B_BF16-pretrain.yaml` | MI325X, MI355X |
+| `zebra_mamba_8B_hybrid.yaml` | `zebra_llama_mamba_8B_BF16-pretrain.yaml` | MI325X, MI355X |
 
-Bridge SFT (Mamba hybrids): `examples/megatron_bridge/configs/MI300X/hylo_mamba_{1B,3B,8B}_hybrid_sft_posttrain.yaml`
+Bridge SFT (Mamba hybrids): `examples/megatron_bridge/configs/MI300X/zebra_mamba_{1B,3B,8B}_hybrid_sft_posttrain.yaml`
+
+The hybrid layers read their FLA switches (`use_fla_fused_rmsnorm`, `use_fla_fused_gated_norm`, `use_fla_short_conv`, `fla_mla_attn`) from Megatron-LM's global args. Megatron-Bridge does not set those args, so under Bridge the switches keep their defaults: the FLA kernels stay off, and MLA still moves to the direct flash-attn path on its own when the installed flash-attn is newer than Transformer Engine supports.
 
 ### Pretrain configs on MI300X (hybrid + pure)
 
 | Config | Model | Recurrent Type | Seq Length | Params | Tokenizer |
 |--------|-------|---------------|------------|--------|-----------|
-| `hylo_llama_mamba_1B_BF16-pretrain.yaml` | 1B (Mamba+MLA) | Mamba SSM | 2048 | ~1B | `meta-llama/Llama-3.2-1B` |
-| `hylo_llama_kda_1B_BF16-pretrain.yaml` | 1B (KDA+MLA) | Kimi Delta Attention | 8192 | ~1B | `meta-llama/Llama-3.2-1B` |
+| `zebra_llama_mamba_1B_BF16-pretrain.yaml` | 1B (Mamba+MLA) | Mamba SSM | 2048 | ~1B | `meta-llama/Llama-3.2-1B` |
+| `zebra_llama_kda_1B_BF16-pretrain.yaml` | 1B (KDA+MLA) | Kimi Delta Attention | 8192 | ~1B | `meta-llama/Llama-3.2-1B` |
 | `kda_1B_BF16-pretrain.yaml` | 1B (pure KDA) | Kimi Delta Attention | 2048 | ~1.2B | `meta-llama/Llama-3.2-1B` |
 | `kda_300M_BF16-pretrain.yaml` | 300M (pure KDA) | Kimi Delta Attention | 2048 | ~300M | `meta-llama/Llama-3.2-1B` |
-| `hylo_llama_gdn_1B_BF16-pretrain.yaml` | 1B (GDN only) | Gated Delta Net | 8192 | ~1B | `fla-hub/gla-1.3B-100B` |
+| `zebra_llama_gdn_1B_BF16-pretrain.yaml` | 1B (GDN only) | Gated Delta Net | 8192 | ~1B | `fla-hub/gla-1.3B-100B` |
 | `gdn_1B_BF16-pretrain.yaml` | 1B (pure GDN) | Gated Delta Net | 2048 | ~1.2B | `meta-llama/Llama-3.2-1B` |
 | `gdn_300M_BF16-pretrain.yaml` | 300M (pure GDN) | Gated Delta Net | 2048 | ~338M | `meta-llama/Llama-3.2-1B` |
-| `hylo_llama_mamba_3B_BF16-pretrain.yaml` | 3B (Mamba+MLA) | Mamba SSM | 8192 | ~3B | `meta-llama/Llama-3.2-3B` |
-| `hylo_llama_mamba_8B_BF16-pretrain.yaml` | 8B (Mamba+MLA) | Mamba SSM | 8192 | ~8B | `meta-llama/Llama-3.1-8B` |
-| `hylo_llama_mamba_300M_BF16-pretrain.yaml` | 300M (Mamba+MLA) | Mamba SSM | 2048 | ~300M | `meta-llama/Llama-3.2-1B` |
-| `hylo_llama_gdn_300M_BF16-pretrain.yaml` | 300M (GDN+MLA) | Gated Delta Net | 2048 | ~338M | `meta-llama/Llama-3.2-1B` |
+| `zebra_llama_mamba_3B_BF16-pretrain.yaml` | 3B (Mamba+MLA) | Mamba SSM | 8192 | ~3B | `meta-llama/Llama-3.2-3B` |
+| `zebra_llama_mamba_8B_BF16-pretrain.yaml` | 8B (Mamba+MLA) | Mamba SSM | 8192 | ~8B | `meta-llama/Llama-3.1-8B` |
+| `zebra_llama_mamba_300M_BF16-pretrain.yaml` | 300M (Mamba+MLA) | Mamba SSM | 2048 | ~300M | `meta-llama/Llama-3.2-1B` |
+| `zebra_llama_gdn_300M_BF16-pretrain.yaml` | 300M (GDN+MLA) | Gated Delta Net | 2048 | ~338M | `meta-llama/Llama-3.2-1B` |
 
 ### Model Configs (`primus/configs/models/megatron/`)
 
 | Config | Layers | Hidden | FFN | Attention Ratio | Attention Type |
 |--------|--------|--------|-----|----------------|----------------|
-| `hylo_mamba_1B_hybrid.yaml` | 32 | 2048 | 8192 | 0.25 | MLA |
+| `zebra_mamba_1B_hybrid.yaml` | 32 | 2048 | 8192 | 0.25 | MLA |
 | `kda_1B.yaml` | 32 | 2048 | 8192 | 0.0 (pure KDA) | None |
-| `hylo_gdn_1B_hybrid.yaml` | 32 | 2048 | 8192 | 0.0 (pure GDN) | None |
+| `zebra_gdn_1B_hybrid.yaml` | 32 | 2048 | 8192 | 0.0 (pure GDN) | None |
 | `gdn_1B.yaml` | 32 (16 GDN+16 MLP) | 2048 | 8192 | 0.0 (pure GDN) | None |
-| `hylo_mamba_3B_hybrid.yaml` | 56 | 3072 | 8192 | 0.25 | MLA |
-| `hylo_mamba_8B_hybrid.yaml` | 64 | 4096 | 14436 | 0.25 | MLA |
+| `zebra_mamba_3B_hybrid.yaml` | 56 | 3072 | 8192 | 0.25 | MLA |
+| `zebra_mamba_8B_hybrid.yaml` | 64 | 4096 | 14436 | 0.25 | MLA |
 
 > **Note on pure KDA**: The `kda_1B` config matches FLA's `kda_1B.json`
 > architecture (16 KDA layers, `head_dim=32` for keys, `head_dim=64` for values, tied
@@ -187,7 +192,7 @@ pip install lm-eval
 
 ## Step 2: Dataset Preparation
 
-Hylo hybrid uses the [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) dataset, preprocessed into Megatron binary format.
+Zebra hybrid uses the [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) dataset, preprocessed into Megatron binary format.
 
 ### 2.1 Set Up Environment
 
@@ -291,40 +296,40 @@ mock_data: false
 Launch training inside a Docker container on a single node:
 
 ```bash
-# Hylo hybrid 1B with KDA (Kimi Delta Attention)
+# Zebra hybrid 1B with KDA (Kimi Delta Attention)
 export DATA_PATH=./data
 GPUS_PER_NODE=8 HF_TOKEN=$HF_TOKEN \
 ./primus-cli container --volume "$DATA_PATH:$DATA_PATH" \
   --env DATA_PATH \
-  -- train pretrain --config examples/megatron/configs/MI300X/hylo_llama_kda_1B_BF16-pretrain.yaml
+  -- train pretrain --config examples/megatron/configs/MI300X/zebra_llama_kda_1B_BF16-pretrain.yaml
 ```
 
 Other model variants (same launcher, different `--config`):
 
 ```bash
-# Hylo hybrid 1B with Mamba SSM
+# Zebra hybrid 1B with Mamba SSM
 ./primus-cli container -- train pretrain \
-  --config examples/megatron/configs/MI300X/hylo_llama_mamba_1B_BF16-pretrain.yaml
+  --config examples/megatron/configs/MI300X/zebra_llama_mamba_1B_BF16-pretrain.yaml
 
-# Hylo hybrid 1B with pure KDA (no attention layers)
+# Zebra hybrid 1B with pure KDA (no attention layers)
 ./primus-cli container -- train pretrain \
   --config examples/megatron/configs/MI300X/kda_1B_BF16-pretrain.yaml
 
-# Hylo hybrid 1B with GDN (pure recurrent, no attention)
+# Zebra hybrid 1B with GDN (pure recurrent, no attention)
 ./primus-cli container -- train pretrain \
-  --config examples/megatron/configs/MI300X/hylo_llama_gdn_1B_BF16-pretrain.yaml
+  --config examples/megatron/configs/MI300X/zebra_llama_gdn_1B_BF16-pretrain.yaml
 
-# Hylo hybrid 1B pure GDN (FLA-validated, 4-GPU)
+# Zebra hybrid 1B pure GDN (FLA-validated, 4-GPU)
 GPUS_PER_NODE=4 ./primus-cli container -- train pretrain \
   --config examples/megatron/configs/MI300X/gdn_1B_BF16-pretrain.yaml
 
-# Hylo hybrid 3B
+# Zebra hybrid 3B
 ./primus-cli container -- train pretrain \
-  --config examples/megatron/configs/MI300X/hylo_llama_mamba_3B_BF16-pretrain.yaml
+  --config examples/megatron/configs/MI300X/zebra_llama_mamba_3B_BF16-pretrain.yaml
 
-# Hylo hybrid 8B
+# Zebra hybrid 8B
 ./primus-cli container -- train pretrain \
-  --config examples/megatron/configs/MI300X/hylo_llama_mamba_8B_BF16-pretrain.yaml
+  --config examples/megatron/configs/MI300X/zebra_llama_mamba_8B_BF16-pretrain.yaml
 ```
 
 ### Multi-Node (Slurm)
@@ -336,7 +341,7 @@ export DATA_PATH=/shared/data
 ./primus-cli slurm srun -N 2 \
   -- container --volume "$DATA_PATH:$DATA_PATH" \
   --env DATA_PATH \
-  -- train pretrain --config examples/megatron/configs/MI300X/hylo_llama_kda_1B_BF16-pretrain.yaml
+  -- train pretrain --config examples/megatron/configs/MI300X/zebra_llama_kda_1B_BF16-pretrain.yaml
 ```
 
 Ensure the `global_batch_size` in your config is divisible by `micro_batch_size * GPUS_PER_NODE * NNODES`.
@@ -347,8 +352,24 @@ If you are already inside a Docker container or on a bare-metal node with the en
 
 ```bash
 ./primus-cli direct -- train pretrain \
-  --config examples/megatron/configs/MI300X/hylo_llama_kda_1B_BF16-pretrain.yaml
+  --config examples/megatron/configs/MI300X/zebra_llama_kda_1B_BF16-pretrain.yaml
 ```
+
+> **ROCm FLA Triton note.** FLA's KDA intra-chunk kernels autotune over `num_stages`
+> values that AMD Triton 3.6 cannot compile — the MLIR pass pipeline aborts inside
+> `tritonamdgpu-schedule-loops{num_stages=4}`, so a KDA run dies during its first
+> autotune sweep. Primus applies the workaround for you, inside the training process:
+> the `megatron.fla.kda_safe_autotune` patch
+> (`primus/backends/megatron/patches/fla_kda_autotune_patches.py`) drops the
+> `num_stages >= 3` candidates from the two kernels' autotune space at startup, keeping the
+> `num_warps` sweep. Nothing on disk is rewritten — the installed `fla` package is left
+> pristine. It fires on ROCm whenever the run resolves to the FLA KDA backend
+> (`use_fla_triton_kda: true`, or `kda_backend: fla` /
+> `use_kimi_k3_attention_backend: fla`). GDN, mamba and plain-attention configs drive
+> different FLA ops, compile fine, and are left untouched. On Triton 3.7 the full sweep
+> compiles and the autotuner reaches the same configs on its own, so the narrowing costs
+> at most ~1% of the KDA op on the largest shape measured; it will be removed once the
+> supported toolchain floor reaches Triton 3.7.
 
 ### Mock Data (Smoke Test)
 
@@ -356,7 +377,7 @@ To quickly verify the model runs without real data, the 3B and 8B configs come w
 
 ```bash
 ./primus-cli container -- train pretrain \
-  --config examples/megatron/configs/MI300X/hylo_llama_kda_1B_BF16-pretrain.yaml \
+  --config examples/megatron/configs/MI300X/zebra_llama_kda_1B_BF16-pretrain.yaml \
   --mock_data true --train_iters 10
 ```
 
@@ -372,6 +393,116 @@ To quickly verify the model runs without real data, the 3B and 8B configs come w
 | `save_interval` | Checkpoint save frequency | 1000 |
 | `auto_continue_train` | Auto-resume from last checkpoint on crash | `true` / `false` |
 | `hybrid_attention_ratio` | Fraction of attention layers (0.0 = pure recurrent) | 0.0, 0.25 |
+
+---
+
+### Stability: decoupled-RoPE MLA (`qk_clip` + QK-Norm)
+
+Decoupled-RoPE MLA hybrids (`qk_pos_emb_head_dim > 0`) can diverge as the rotary q/k grow — the attention logits and deep residual explode (a finite blow-up that never `NaN`s). The NoPE arm is unaffected. Two stabilizers, both **off by default**:
+
+| Flag / env var | Default | Purpose |
+|---|---|---|
+| `mla_rope_qk_norm` / `PRIMUS_MLA_ROPE_QK_NORM=1` | `false` / `0` | **The fix** ([#1176](https://github.com/AMD-AGI/Primus/pull/1176)): parameter-free unit-RMS on the decoupled-RoPE q/k before RoPE, capping the rotary logit contribution that bypasses `q_layernorm`/`kv_layernorm` and escapes `qk_clip` (which rescales per-head q/k weights but never the shared rotary key from `linear_kv_down_proj`). Env var needs no config-schema change; parameter-free so checkpoints resume unchanged. Applies only to the non-fused, non-cached RoPE path: it skips itself (with a log line) on non-MLA models, when RoPE fusion is in effect (`apply_rope_fusion` with `position_embedding_type: rope`; the hybrid configs' inherited `apply_rope_fusion: true` is dropped by Megatron for `position_embedding_type: none`), when `cache_mla_latents` or `mla_use_nope` (Kimi K3's default) is set, or when `qk_pos_emb_head_dim` is 0. |
+| `qk_clip` | `false` | MuonClip safety net: rescale a head's q/k weights when its max logit exceeds the threshold. |
+| `qk_clip_threshold` | `100` | Max-logit ceiling that triggers clipping; set just above the healthy per-step max. |
+| `qk_clip_alpha` | `0.5` | Rescale split (q × `eta^alpha`, k × `eta^(1-alpha)`); in (0, 1). |
+| `log_max_attention_logit` | `false` | Log per-step max logit (implied by `qk_clip`); use it to pick the threshold. |
+
+```yaml
+mla_rope_qk_norm: true      # or: export PRIMUS_MLA_ROPE_QK_NORM=1
+qk_clip: true
+qk_clip_threshold: 100      # QK-Norm keeps the healthy max logit around 65; without it, use a much higher ceiling
+qk_clip_alpha: 0.5
+log_max_attention_logit: true
+```
+
+---
+
+## Upcycling a dense checkpoint
+
+Dense-to-hybrid upcycling continues pretraining from a dense Transformer checkpoint. Embeddings, the final norm, and every MLP are copied into the hybrid stack. MLA (`*`) and GDN or Mamba (`M`) slots are then initialized with the from-teacher recipes in [HyLo](https://github.com/AMD-AGI/AMD-Hybrid-Models/tree/feat/HyLo) (`HybridModelWrapper` on `feat/HyLo`): an SVD of the dense Q and KV for MLA, and a Q/K/V/O copy into the GDN or Mamba mixer. KDA has no HyLo recipe, so those mixers stay at the hybrid initialization. Megatron's `--moe-use-upcycling` flag remains the path that duplicates one MLP into experts.
+
+The hybrid stack is twice as long as the dense model: dense layer `i` becomes mixer sublayer `2i` and MLP sublayer `2i + 1`. A 25% attention model is the repeated block `*-M-M-M-`.
+
+1. Save a legacy torch checkpoint of the **target** hybrid config at TP=PP=1. `lr: 0` keeps the constructor initialization through the one logged step:
+
+```yaml
+lr: 0.0
+min_lr: 0.0
+train_iters: 1
+save_interval: 1
+mock_data: true
+ckpt_format: torch
+tensor_model_parallel_size: 1
+pipeline_model_parallel_size: 1
+```
+
+2. Convert. The dense checkpoint must use the same hidden size, FFN size, SwiGLU layout, and padded vocabulary. Both checkpoints are single-rank `mp_rank_00/model_optim_rng.pt` files (or a load directory that points at one).
+
+```bash
+python tools/hybrid/upcycle_dense_to_hybrid.py \
+    --dense-checkpoint /path/to/dense/checkpoints \
+    --hybrid-init-checkpoint /path/to/hybrid-init \
+    --output-dir /path/to/upcycled \
+    --hybrid-pattern '*-M-M-M-'
+```
+
+`--hybrid-pattern` can be omitted when the hybrid checkpoint stored `hybrid_override_pattern` or `hybrid_layer_pattern`. The tool writes `iter_0000000`, `latest_checkpointed_iteration.txt`, and `upcycle_report.json`.
+
+3. Continue pretraining with the hybrid YAML:
+
+```yaml
+load: /path/to/upcycled
+finetune: true
+no_load_optim: true
+no_load_rng: true
+auto_continue_train: false
+```
+
+The checkpoint `args` must carry the HyLo widths (`q_lora_rank`, `kv_lora_rank`, `qk_head_dim`, `v_head_dim`, and for GDN the `linear_num_*` / `linear_*_head_dim` fields). `upcycle_report.json` lists tensors that were copied, and `hylo_partial` lists GDN slices that were only partly filled. `global_left_initialized`, `attention_left_initialized` and `attention_shape_mismatch` list tensors that kept the hybrid init (for example an untied `output_layer` when the dense model ties its embeddings), and `mixer_layers_left_initialized` lists recurrent mixers no HyLo recipe covers, such as KDA. Start the continued run from a learning rate several times below the dense model's peak, with a short warmup.
+
+---
+
+## Native HyLo training
+
+Primus trains the public 1B 4MLA12GDN model natively. Tensor, pipeline, and context parallelism must stay at 1. Data parallelism can use all eight GPUs on one MI300X node. The runtime image is `rocm/primus:v26.9`.
+
+Stage 1 is Enhanced-ILD at 4K. It trains an all-GDN student and an all-MLA student from `meta-llama/Llama-3.2-1B-Instruct`. The public HyLo configs use 2K for this stage; these recipes start at 4K. Stage 2 is pure `KL(teacher || student)` at 8K against `meta-llama/Llama-3.1-8B-Instruct`, with KL weight 1 and CE weight 0. The released stage-2 mixture also used four AMD-preprocessed datasets that are not public, so `JunxiongWang/sftdatasetv3` reproduces the code path without reproducing the released weights.
+
+Prepare the gated teachers once, then run both stages:
+
+```bash
+export HF_TOKEN=...
+python tools/hybrid/prepare_hylo_assets.py --root "$PWD/data/hylo"
+
+export HYLO_LLAMA32_1B_MEGATRON_CKPT="$PWD/data/hylo/megatron/llama32-1b"
+export HYLO_LLAMA31_8B_MEGATRON_CKPT="$PWD/data/hylo/megatron/llama31-8b"
+export HYLO_SFT_DATASET=JunxiongWang/sftdatasetv3
+export HYLO_OUTPUT_ROOT="$PWD/output/hylo-native"
+export PRIMUS_IMAGE=rocm/primus:v26.9
+
+tools/hybrid/run_hylo_1b_4mla12gdn.sh
+```
+
+`HYLO_ILD_SEQ_LENGTH` overrides the 4K stage, and `HYLO_SFT_SEQ_LENGTH` overrides the 8K stage. A one-step check uses `HYLO_SFT_DATASET="$PWD/tests/fixtures/hylo_smoke.jsonl"`, `HYLO_ILD_TRAIN_ITERS=1`, `HYLO_SFT_TRAIN_ITERS=1`, micro-batch 1, and global batch 1.
+
+On one MI355X GPU in `rocm/primus:v26.9`, that check logged all-GDN Enhanced-ILD 141.000000 and all-MLA Enhanced-ILD 135.000000 at 4K. Assembly kept each mixer/MLP pair from the matching ILD checkpoint. The following 8K step, started from that assembly, logged summed KL 8.044497 over every real target, prompt and template included. Each saved iteration 1 reloaded with every tensor finite.
+
+The script writes:
+
+| Output | Contents |
+| --- | --- |
+| `$HYLO_OUTPUT_ROOT/gdn-upcycled` | all-GDN initialization |
+| `$HYLO_OUTPUT_ROOT/mla-kv8-upcycled` | all-MLA initialization (8 key/value heads) |
+| `$HYLO_OUTPUT_ROOT/4mla12gdn-kv8-upcycled` | target-layout initialization (8 key/value heads) |
+| `$HYLO_OUTPUT_ROOT/amd/root/gdn-ild/checkpoints` | stage-1 all-GDN student |
+| `$HYLO_OUTPUT_ROOT/amd/root/mla-ild/checkpoints` | stage-1 all-MLA student |
+| `$HYLO_OUTPUT_ROOT/stage2-init` | assembled MLA blocks 1, 5, 10, and 14 |
+| `$HYLO_OUTPUT_ROOT/amd/root/4mla12gdn-8k-sft/checkpoints` | final pure-KL student |
+
+To reproduce the Zebra-Llama stage-1 checkpoints themselves, train the all-Mamba-2 and all-MLA students on the reference's packed 2048-token data with `hylo_m2_1B-enhanced-ild-packed.yaml` and `hylo_mla_1B-enhanced-ild-packed.yaml`. [Reproduce the reference stage-1 checkpoints](hylo-native-training.md#reproduce-the-reference-stage-1-checkpoints) covers the data preparation, the all-Mamba-2 random init, and the evaluation and comparison tools.
+
+The artifact order is in [hylo-stage-workflow.md](hylo-stage-workflow.md).
 
 ---
 
@@ -413,12 +544,12 @@ The general converter auto-detects architecture from the checkpoint's saved argu
 
 ```bash
 # KDA+MLA hybrid model
-python tools/hybrid/convert_hylo_llama_to_hf.py \
-    --checkpoint-path output/hylo_llama_kda_1B_BF16-pretrain/iter_0028000 \
-    --output-dir output/hylo_llama_kda_1B_hf_iter_0028000
+python tools/hybrid/convert_zebra_llama_to_hf.py \
+    --checkpoint-path output/zebra_llama_kda_1B_BF16-pretrain/iter_0028000 \
+    --output-dir output/zebra_llama_kda_1B_hf_iter_0028000
 
 # Pure KDA model
-python tools/hybrid/convert_hylo_llama_to_hf.py \
+python tools/hybrid/convert_zebra_llama_to_hf.py \
     --checkpoint-path output/kda_1B_BF16-pretrain/iter_0038000 \
     --output-dir output/kda_1B_hf
 ```
@@ -428,7 +559,8 @@ The converter will:
 - Auto-detect architecture parameters (`hybrid_attention_ratio`, `kda_num_heads`, `q_lora_rank`, etc.)
 - Remap parameter names from Megatron conventions to HuggingFace conventions
 - Save `pytorch_model.bin`, `config.json`, and a model card `README.md` in the output directory
-- Copy `modeling_hylo_llama.py` into the output directory for `trust_remote_code` loading
+- Copy `modeling_zebra_llama.py` into the output directory and record it under `auto_map` in `config.json`, so the directory loads with `trust_remote_code=True`
+- Not write tokenizer files: pass the base model to `--tokenizer` when evaluating or chatting
 
 ### 4.2 Verify Conversion
 
@@ -467,29 +599,34 @@ python tools/hybrid/eval_gdn_lm_eval.py \
 
 > **Note**: Do not use `lm_eval --model hf` directly — it will fail because `AutoConfig` does not recognize `gated_deltanet` without FLA being imported first. The wrapper handles this. The `tokenizer=meta-llama/Llama-3.2-1B` argument is required since the converted model directory does not contain tokenizer files.
 
-### 5.2 KDA / Hybrid Models (Hylo hybrid format)
+### 5.2 KDA / Hybrid Models (Zebra hybrid format)
 
-KDA and hybrid models use the custom `HyloLlamaForCausalLM` architecture, which requires a dedicated lm-eval wrapper:
+KDA and hybrid models use the custom `ZebraLlamaForCausalLM` architecture, which requires a dedicated lm-eval wrapper:
 
 ```bash
-python3 tools/hybrid/lm_harness_eval.py --model hylo_llama \
-    --model_args pretrained=output/kda_1B_hf,dtype=bfloat16 \
+python3 tools/hybrid/lm_harness_eval.py \
+    --model_path output/kda_1B_hf \
+    --tokenizer meta-llama/Llama-3.2-1B \
+    --dtype bfloat16 \
     --tasks arc_easy,arc_challenge,hellaswag,mmlu,openbookqa,piqa,race,winogrande \
     --batch_size auto
 ```
 
+Pass `--tokenizer` explicitly: the converter writes weights, config and modeling code, but no tokenizer files.
+
 ### 5.3 Using the Eval Shell Script (KDA/Hybrid)
 
+This wrapper takes `key=value` assignments rather than GNU-style flags, and any it is not given fall back to the defaults shown by the script:
+
 ```bash
-bash tools/hybrid/eval_hylo_llama_lm_eval.sh \
-    --checkpoint output/kda_1B_hf \
-    --tasks arc_easy,arc_challenge,hellaswag,mmlu,openbookqa,piqa,race,winogrande \
-    --batch-size auto \
-    --dtype bfloat16 \
-    --output eval_results/kda_1B
+bash tools/hybrid/eval_zebra_llama_lm_eval.sh \
+    model_path=output/kda_1B_hf \
+    tokenizer=meta-llama/Llama-3.2-1B \
+    batch_size=auto \
+    output_path=eval_results/kda_1B
 ```
 
-> **Important**: The eval script internally invokes `python3 tools/hybrid/lm_harness_eval.py --model hylo_llama` (not `lm_eval --model hf`). This ensures the custom model architecture is properly registered.
+> **Important**: both entry points import `tools/hybrid/modeling_zebra_llama.py`, and that import is what registers the custom architecture with the `Auto*` classes before `lm_eval.simple_evaluate(model="hf", ...)` runs. Do not re-register it yourself; a second registration raises a duplicate-registration `ValueError`. The task list in this wrapper is fixed in `TASKS` inside the script.
 
 ### 5.4 Available Benchmarks
 
@@ -564,18 +701,18 @@ export PYTHONPATH="$(pwd)/third_party/Megatron-LM:${PYTHONPATH}"
 
 ### Checkpoint Conversion Shape Mismatches
 
-Ensure the `modeling_hylo_llama.py` model definition matches the architecture of your checkpoint (Mamba vs KDA vs GDN). The converter auto-detects architecture from checkpoint args, but the HF model code in `tools/hybrid/modeling_hylo_llama.py` must support the target architecture. Common causes of shape mismatches:
+Ensure the `modeling_zebra_llama.py` model definition matches the architecture of your checkpoint (Mamba vs KDA vs GDN). The converter auto-detects architecture from checkpoint args, but the HF model code in `tools/hybrid/modeling_zebra_llama.py` must support the target architecture. Common causes of shape mismatches:
 
 - Mismatched `hybrid_attention_ratio` between config and checkpoint
 - Incorrect `kda_num_heads` or head dimension settings
-- Using a `modeling_hylo_llama.py` that doesn't support the checkpoint's attention type
+- Using a `modeling_zebra_llama.py` that doesn't support the checkpoint's attention type
 
-### `ValueError: model type 'hylo_llama' not recognized`
+### `ValueError: model type 'zebra_llama' not recognized`
 
-This occurs when using `lm_eval --model hf` directly instead of the custom wrapper. Always use:
+This occurs when using `lm_eval --model hf` directly instead of the custom wrapper, so the `zebra_llama` architecture was never registered. Always use:
 
 ```bash
-python3 tools/hybrid/lm_harness_eval.py --model hylo_llama ...
+python3 tools/hybrid/lm_harness_eval.py --model_path <converted-checkpoint> --tokenizer <base-model> ...
 ```
 
 Or the eval shell script, which handles this automatically.
@@ -599,36 +736,37 @@ On MI300X, intermittent RCCL hangs can occur (typically during checkpoint saves)
 Primus/
 ├── examples/megatron/
 │   ├── configs/MI300X/
-│   │   ├── hylo_llama_mamba_1B_BF16-pretrain.yaml        # 1B Mamba+MLA
-│   │   ├── hylo_llama_kda_1B_BF16-pretrain.yaml     # 1B KDA+MLA hybrid
+│   │   ├── zebra_llama_mamba_1B_BF16-pretrain.yaml        # 1B Mamba+MLA
+│   │   ├── zebra_llama_kda_1B_BF16-pretrain.yaml     # 1B KDA+MLA hybrid
 │   │   ├── kda_1B_BF16-pretrain.yaml # 1B pure KDA
-│   │   ├── hylo_llama_gdn_1B_BF16-pretrain.yaml     # 1B GDN
+│   │   ├── zebra_llama_gdn_1B_BF16-pretrain.yaml     # 1B GDN
 │   │   ├── gdn_1B_BF16-pretrain.yaml # 1B pure GDN (FLA-validated)
-│   │   ├── hylo_llama_mamba_3B_BF16-pretrain.yaml         # 3B Mamba+MLA
-│   │   └── hylo_llama_mamba_8B_BF16-pretrain.yaml         # 8B Mamba+MLA
+│   │   ├── zebra_llama_mamba_3B_BF16-pretrain.yaml         # 3B Mamba+MLA
+│   │   └── zebra_llama_mamba_8B_BF16-pretrain.yaml         # 8B Mamba+MLA
 │   ├── prepare_fineweb_edu.py                   # Data preparation script
 │   ├── prepare_fineweb_edu.sh                   # Data prep shell wrapper
 │   └── preprocess_data.py                       # Megatron tokenizer
 ├── primus/configs/models/megatron/
-│   ├── hylo_mamba_1B_hybrid.yaml                      # 1B model architecture
+│   ├── zebra_mamba_1B_hybrid.yaml                      # 1B model architecture
 │   ├── kda_1B.yaml             # 1B pure KDA architecture
-│   ├── hylo_gdn_1B_hybrid.yaml                  # 1B GDN architecture
+│   ├── zebra_gdn_1B_hybrid.yaml                  # 1B GDN architecture
 │   ├── gdn_1B.yaml             # 1B pure GDN (FLA-validated)
-│   ├── hylo_mamba_3B_hybrid.yaml                      # 3B model architecture
-│   └── hylo_mamba_8B_hybrid.yaml                      # 8B model architecture
+│   ├── zebra_mamba_3B_hybrid.yaml                      # 3B model architecture
+│   └── zebra_mamba_8B_hybrid.yaml                      # 8B model architecture
 ├── tools/
 │   ├── hybrid/
-│   │   ├── convert_hylo_llama_to_hf.py         # Megatron → HF converter (KDA/hybrid)
+│   │   ├── convert_zebra_llama_to_hf.py         # Megatron → HF converter (KDA/hybrid)
 │   │   ├── convert_gdn_to_fla_hf.py             # Megatron → FLA HF converter (pure GDN)
 │   │   ├── verify_gdn_conversion.py             # Post-conversion sanity check (pure GDN)
 │   │   ├── eval_gdn_lm_eval.py                  # lm-eval wrapper for GDN (registers FLA)
-│   │   ├── convert_hylo_llama_to_hf.sh         # Converter shell wrapper
-│   │   ├── modeling_hylo_llama.py              # HF model definition (KDA/hybrid)
+│   │   ├── convert_zebra_llama_to_hf.sh         # Converter shell wrapper
+│   │   ├── modeling_zebra_llama.py              # HF model definition (KDA/hybrid)
 │   │   ├── lm_harness_eval.py                   # lm-eval wrapper
-│   │   ├── eval_hylo_llama_lm_eval.sh          # Eval shell wrapper
-│   │   ├── run_hylo_eval.sh                    # Quick eval script
-│   │   ├── chat_hylo_llama.py                  # Interactive chat
-│   │   └── convert_fla_to_megatron.py           # FLA Arrow → Megatron binary converter
+│   │   ├── eval_zebra_llama_lm_eval.sh          # Eval shell wrapper
+│   │   ├── run_zebra_eval.sh                    # Quick eval script
+│   │   ├── chat_zebra_llama.py                  # Interactive chat
+│   │   ├── convert_fla_to_megatron.py           # FLA Arrow → Megatron binary converter
+│   │   └── upcycle_dense_to_hybrid.py           # Dense Transformer → hybrid checkpoint
 │   └── docker/start_container.sh                # Dev container launcher
 ├── runner/
 │   ├── primus-cli                               # Unified launcher (direct/container/slurm)

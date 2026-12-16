@@ -78,6 +78,8 @@ class FluxConfig(BaseDiffusionConfig):
         apply_rope_fusion: Whether to apply RoPE fusion optimization (default: False)
         add_qkv_bias: Whether to add bias to QKV projections (default: True)
         single_block_bias: Whether to add bias to single block linear layers (default: True)
+        hetereogenous_dist_checkpoint: Keep joint and single blocks in distinct
+            per-layer distributed-checkpoint namespaces (required, always True)
         activation_func: Activation function (default: openai_gelu_no_jit)
         use_te_rng_tracker: Whether to use Transformer Engine RNG tracker (default: False)
     """
@@ -91,6 +93,10 @@ class FluxConfig(BaseDiffusionConfig):
     # Architecture: Number of layers
     num_joint_layers: int = 19  # Default: Flux 12B
     num_single_layers: int = 38  # Default: Flux 12B
+    # Megatron preserves this misspelling in its public TransformerConfig API.
+    # Flux's joint and single blocks have different parameter sets and shapes,
+    # so they cannot share the homogeneous layer-stacked checkpoint namespace.
+    hetereogenous_dist_checkpoint: bool = True
 
     # Architecture: Dimensions (Flux standard: 3072)
     hidden_size: int = 3072
@@ -140,6 +146,8 @@ class FluxConfig(BaseDiffusionConfig):
 
     # Normalization
     layernorm_epsilon: float = 1e-6
+    # Flux specs always fill q/k_layernorm; Megatron-core 0.19+ reject them unless this is on.
+    qk_layernorm: bool = True
 
     # Initialization
     use_cpu_initialization: bool = True
@@ -223,6 +231,12 @@ class FluxConfig(BaseDiffusionConfig):
 
         super().__post_init__()  # BaseDiffusionConfig (mapping) -> TransformerConfig (validation)
 
+        if not self.hetereogenous_dist_checkpoint:
+            raise ValueError(
+                "Flux requires hetereogenous_dist_checkpoint=True because its joint "
+                "and single transformer blocks have different checkpoint schemas"
+            )
+
         # Xavier uniform for Megatron parallel linear layers (common Flux reference default).
         self.init_method = nn.init.xavier_uniform_
         self.output_layer_init_method = nn.init.xavier_uniform_
@@ -263,6 +277,8 @@ class FluxConfig(BaseDiffusionConfig):
         if any(d <= 0 for d in self.axes_dim):
             raise ValueError(f"All axes_dim values must be positive, got {self.axes_dim}")
 
+        self._validate_sensitive_layers_on_te_spec()
+
         # Validate RoPE fusion constraints
         if self.apply_rope_fusion:
             import warnings
@@ -284,6 +300,48 @@ class FluxConfig(BaseDiffusionConfig):
                 "=" * 80,
                 UserWarning,
                 stacklevel=2,
+            )
+
+    def _validate_sensitive_layers_on_te_spec(self):
+        """Reject sensitive-layer settings the TransformerEngine spec cannot honour."""
+        from primus.backends.megatron.core.transformer.diffusion_transformer_block import (
+            uses_per_layer_quantization_context,
+        )
+
+        if self.transformer_impl == "local":
+            return
+
+        # Megatron can only switch a first/last layer's quantization off, so on
+        # this spec those layers run in bf16 whatever else is asked for.
+        if self.sensitive_layers_enabled and self.sensitive_layer_precision != "bf16":
+            raise ValueError(
+                f"sensitive_layer_precision={self.sensitive_layer_precision!r} is not supported on "
+                "transformer_impl='transformer_engine', which can only keep sensitive layers in bf16; "
+                "use sensitive_layer_precision: bf16, or transformer_impl: local with fp4"
+            )
+
+        # The stack and full_dit runners call the layers directly, so they miss
+        # the per-layer contexts DiffusionTransformerBlock enters. This also
+        # applies when first_last_layers_bf16 is set without sensitive_layers_enabled.
+        if uses_per_layer_quantization_context(self) and self.torch_compile_strategy not in (
+            "whole_model",
+            "per_block",
+        ):
+            raise ValueError(
+                f"bf16 first/last layers with fp8/fp4 on transformer_impl='transformer_engine' "
+                f"needs torch_compile_strategy 'per_block' or 'whole_model', got "
+                f"{self.torch_compile_strategy!r}: the stack runners bypass the per-layer "
+                "quantization contexts that keep sensitive layers in bf16"
+            )
+
+        # An MXFP4 weight has no lazy column-wise copy, and TE quantizes one for
+        # recompute only when an autocast is already active where the checkpoint
+        # starts, which the per-layer contexts rule out.
+        if uses_per_layer_quantization_context(self) and self.fp4 and self.recompute_granularity == "full":
+            raise ValueError(
+                "bf16 first/last layers with fp4 on transformer_impl='transformer_engine' cannot run "
+                "with full activation recompute: the recomputed MXFP4 linears miss the column-wise "
+                "weight their backward needs; turn recompute off, or use transformer_impl: local"
             )
 
     def get_num_layers(self):

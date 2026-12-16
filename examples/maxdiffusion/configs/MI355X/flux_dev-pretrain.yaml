@@ -24,7 +24,7 @@ env:
   # CK_JIT_CACHE_DIR -- see the MI300X 1.3B config for why a relative path there
   # breaks TransformerEngine's CK kernel build.
   JAX_COMPILATION_CACHE_DIR: "./.jax_cache/flux_dev"
-  MIOPEN_CUSTOM_CACHE_DIR: "./.jax_cache/flux_dev/miopen"
+  MIOPEN_CUSTOM_CACHE_DIR: "/tmp/.jax_cache/flux_dev/miopen"
   TOKENIZERS_PARALLELISM: "1"
   SKIP_GCS: "1"
   XLA_PYTHON_CLIENT_MEM_FRACTION: "0.95"
@@ -73,10 +73,11 @@ modules:
       output_dir: "./output/flux_dev-pretrain"
       base_output_directory: "./output/flux_dev-pretrain"
       max_train_steps: ${MAX_STEPS:20}
-      # Log throughput every step: the perf extractor parses the per-step
-      # "completed step: N, seconds: X, TFLOP/s/device: Y" line. The image
-      # default log_period=100 emits nothing at 20 steps, so perf came back empty
-      # and madengine silently reused a stale CSV.
+      # TensorBoard flush cadence only. The per-step "completed step: ..." line
+      # the perf extractor parses is emitted every step regardless of this value
+      # (primus/backends/maxdiffusion/patches/throughput_patches.py), so keeping
+      # it at 1 only means a 20-step run that is killed early still leaves a
+      # complete event file behind.
       log_period: 1
       # Bound to run.sh's PERF_METRICS_FILE: the trainer writes per-step JSON
       # metrics here (max_utils.write_metrics_locally). This is the reliable perf
@@ -88,5 +89,11 @@ modules:
       checkpoint_every: -1
       enable_profiler: false
       per_device_batch_size: 14
+      # The synthetic iterator builds every batch on GPU 0 and round-trips it
+      # through the host (~950 MB at batch 14), and FluxTrainer fetches it
+      # synchronously between steps, leaving every GPU idle meanwhile (~13% of
+      # each step on MI300X at batch 8). The data is random either way;
+      # WanTrainer hides the same cost behind a prefetch thread.
+      reuse_example_batch: True
       ici_data_parallelism: 1
       ici_tensor_parallelism: 1

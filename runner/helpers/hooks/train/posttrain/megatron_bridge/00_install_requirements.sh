@@ -6,6 +6,11 @@
 ###############################################################################
 set -euo pipefail
 
+if [[ "${PRIMUS_SKIP_PIP:-0}" == "1" ]]; then
+  echo "[INFO] PRIMUS_SKIP_PIP=1: using image-installed Megatron-Bridge dependencies"
+  exit 0
+fi
+
 # Install Megatron-Bridge dependencies
 echo "[+] Installing Megatron-Bridge dependencies..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,14 +25,16 @@ echo "[INFO] Using pip cache: ${PIP_CACHE_DIR}"
 mkdir -p "${PIP_CACHE_DIR}"
 
 pip install --cache-dir="${PIP_CACHE_DIR}" "onnx==1.20.0rc1"
+# The image stub satisfies `import modelopt` but has no modelopt.torch. Install
+# the real package over it. Training calls modelopt.torch.distill at startup.
 pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia-modelopt
 pip install --cache-dir="${PIP_CACHE_DIR}" -U nvidia_resiliency_ext
 
-pip install --cache-dir="${PIP_CACHE_DIR}" -U "datasets>=2.14.0"
+pip install --cache-dir="${PIP_CACHE_DIR}" -U "datasets>=2.14.0,<5.1.0"
 
 pip install --cache-dir="${PIP_CACHE_DIR}" -r "${SCRIPT_DIR}/requirements-megatron-bridge.txt"
 
-# mlperf-logging: use the Primus image / pip install -r requirements.txt (6.0.0-rc5); do not pip here.
+# mlperf-logging: use the Primus image / pip install -r requirements.txt (6.1.0-rc2); do not pip here.
 
 # datasets 5.x requires fsspec<=2026.4.0; megatron-bridge deps may upgrade it.
 pip install --cache-dir="${PIP_CACHE_DIR}" 'fsspec>=2023.1.0,<=2026.4.0'

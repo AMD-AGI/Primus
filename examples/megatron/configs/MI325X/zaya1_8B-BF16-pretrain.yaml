@@ -1,0 +1,132 @@
+# Single-node training (8 GPUs):
+#   GPUS_PER_NODE=8 ./primus-cli direct -- train pretrain \
+#     --config examples/megatron/configs/MI325X/zaya1_8B-BF16-pretrain.yaml
+# Same ZAYA1 compute paths as the MI355X recipe. No --numa: it gained under 0.1% for BF16
+# on MI355X. The FP8 recipe uses it.
+
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:zaya1-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+env:
+  PYTORCH_HIP_ALLOC_CONF: "expandable_segments:True"
+
+modules:
+  pre_trainer:
+    framework: megatron
+    config: pre_trainer.yaml
+
+    # Full ZAYA1-base shape lives in zaya1.yaml (80 stages, hidden 2048).
+    model: zaya1.yaml
+    overrides:
+      wandb_project: "Primus_Pretrain"
+      stderr_sink_level: DEBUG
+
+      log_avg_skip_iterations: 1
+      log_avg_reset_interval: 10
+
+      # 30-step mock-data run for one 8-GPU node (DP=8). micro_batch_size 320
+      # leaves real headroom on MI325X (8 x 256 GiB). 352 was the largest
+      # multiple of 8 that completed on the two images below, with about 3 GiB
+      # to spare, and it ran out of memory in the first training steps on every
+      # constellation nightly from 2026-11-28 on (e.g. 12-07, PyTorch
+      # 2.16.0a0+rocm10.4, Transformer Engine 2.21.0.dev0, aiter 0.1.31.post1:
+      # 234.8 GiB allocated, 1 GiB more requested with 0.3 GiB free). Measured
+      # for 352 with the compute paths below, on the internal CI image
+      # unifiedtrainingdockers.azurecr.io/utd/ci:primus_ci_b06d0c1_20261116
+      # (PyTorch 2.16.0a0+rocm10.3.0a20261111, Transformer Engine
+      # 2.21.0.dev0+b5c00f432, Primus-Turbo 0.6.1.dev27) it peaks at about 244
+      # GiB allocated, 244 GiB reserved and 253 GiB at the device; 360 runs out
+      # of memory. It also fits on rocm/primus:v26.9 (PyTorch
+      # 2.16.0a0+rocm10.2.0a20261020, Transformer Engine 2.20.0.dev0+023639b51,
+      # Primus-Turbo 0.6.1.dev4), with the same 253 GiB at the device. That
+      # leaves about 3 GiB of device headroom, measured on those two images
+      # only. If another image, Primus-Turbo or Transformer Engine build, or
+      # other GPU-memory users run out of memory at evaluation, lower
+      # micro_batch_size in steps of 8 (global_batch_size is 8 times it).
+      # History: 216 (#1269), then 184 (#1354, #1479; about 166 GiB), then 352
+      # (#1528). Throughput is not comparable across these sizes. On fewer
+      # GPUs, lower micro_batch_size or num_layers (keep it even). Do not edit
+      # the model yaml to shrink the architecture.
+      train_iters: 30
+      micro_batch_size: 320
+      # One micro batch per GPU per step at DP=8.
+      # Must be divisible by micro_batch_size * data_parallel_size.
+      global_batch_size: 2560
+      seq_length: 128
+      max_position_embeddings: 4096
+
+      lr: 1.0e-5
+      min_lr: 0.0
+      lr_warmup_iters: 1
+      lr_decay_iters: null
+      lr_decay_style: cosine
+      weight_decay: 0.1
+      adam_beta1: 0.9
+      adam_beta2: 0.95
+      eod_mask_loss: true
+      init_method_std: 0.02
+
+      # Data parallel only. TP, PP, CP, EP and sequence parallel are rejected
+      # by zaya1_builder.
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 1
+      sequence_parallel: false
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+      gradient_accumulation_fusion: false
+
+      # ZAYA1 kernel paths (Zaya1TransformerConfig fields, off by default in
+      # zaya1_base.yaml): flash attention, the fused norm, CCA and MoE
+      # elementwise chains, CCA's convolutions as GEMMs, and one data-parallel
+      # all-reduce per micro batch for every router's balancing-bias update,
+      # instead of one per MoE layer.
+      zaya_attn_flash: true
+      zaya_fuse_norm: true
+      zaya_fuse_cca: true
+      zaya_conv_gemm: true
+      zaya_fuse_moe: true
+      zaya_router_defer_ar: true
+
+      # Transformer Engine's fused cross-entropy on the output logits, in
+      # place of Megatron's path, which first copies the logits to fp32. Needs
+      # TE 2.20 or later. The ZAYA1 chunked cross-entropy (zaya_chunked_ce)
+      # stays off: it rounds each chunk's output-layer weight gradient to bf16
+      # before summing.
+      cross_entropy_loss_fusion: true
+      cross_entropy_fusion_impl: te
+
+      # Average gradients inside the reduce-scatter, so Megatron skips its
+      # separate pass that first scales the gradient buffer by 1/DP. At DP=8
+      # the scale is a power of two, so the gradients come out the same.
+      ddp_average_in_collective: true
+
+      # Synthetic tokens. The mock-data patch forces NullTokenizer and
+      # clears these paths; vocab_size stays 262272 from zaya1.yaml.
+      mock_data: true
+      train_data_path: null
+      valid_data_path: null
+      test_data_path: null
+      eval_interval: 100
+      eval_iters: 8
+
+      finetune: false
+      auto_continue_train: false
+      load: null
+      no_load_optim: null
+      no_load_rng: null
+      save: null
+      save_interval: 20000
+      no_save_optim: null
+      no_save_rng: null
+      disable_last_saving: true
+      ckpt_format: torch
+
+      # The 16 experts run as two Primus Turbo grouped GEMMs whose group sizes
+      # stay on the GPU, so no MoE layer waits on the host.
+      enable_primus_turbo: true
+      use_turbo_attention: false
+      use_turbo_grouped_gemm: true

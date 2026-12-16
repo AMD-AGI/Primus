@@ -1,0 +1,5 @@
+recipe: zebra.zebra
+flavor: zebra_llama_8b_finetune_config
+
+dataset:
+    dataset_name: "rajpurkar/squad"

@@ -5,47 +5,26 @@
 ###############################################################################
 
 
+import hashlib
+import json
+import math
 import os
 import re
-import socket
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 import pytest
 
-from tests.utils import PrimusUT, run_training_script
-
-
-def _find_free_port() -> int:
-    """Ask the kernel for a free TCP port (bind to 0); avoids EADDRINUSE from
-    guessing a port that overlaps the ephemeral range or a not-yet-released one."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-_GFX_TO_PLATFORM = {
-    "gfx942": "MI300X",
-    "gfx950": "MI355X",
-}
-
-
-def detect_gpu_platform() -> str:
-    """Map hardware GFX arch to platform config directory: gfx942 → MI300X, gfx950 → MI355X."""
-    try:
-        import torch
-
-        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-            props = torch.cuda.get_device_properties(0)
-            arch_raw = getattr(props, "gcnArchName", "") or ""
-            arch = arch_raw.split(":")[0].strip()
-            if arch in _GFX_TO_PLATFORM:
-                return _GFX_TO_PLATFORM[arch]
-    except Exception:
-        pass
-    raise RuntimeError(f"Unable to detect GPU platform. Ensure ROCm GPU (gfx942/gfx950) is available.")
-
+from tests.utils import (
+    PrimusUT,
+    detect_gpu_platform,
+    isolated_torchrun_env,
+    run_training_script,
+)
 
 GPU_PLATFORM = detect_gpu_platform()
 
@@ -127,6 +106,79 @@ def run_posttrain_script(
         cmd.extend(extra_args)
 
     return run_training_script(tag=tag, cmd=cmd, train_log_path=train_log_path, env=env)
+
+
+# The model shape of test_megatron_trainer_sft_lora.yaml.
+_TINY_QWEN2_SHAPE = dict(
+    hidden_size=8,
+    intermediate_size=32,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    tie_word_embeddings=False,
+)
+_TINY_QWEN2_TOKENIZER = (
+    "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+    "4b10ebee6e13a2669155516652960f50984399fd",
+)
+# Copied from the repo as-is rather than re-saved. transformers 5 saves only
+# tokenizer.json, while the posttrain hook pins transformers 4.57 for
+# Megatron-Bridge, whose Qwen2Tokenizer is the slow class and needs vocab.json
+# and merges.txt ("expected str, bytes or os.PathLike object, not NoneType").
+_TINY_QWEN2_TOKENIZER_FILES = [
+    "added_tokens.json",
+    "chat_template.jinja",
+    "merges.txt",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+]
+
+
+def tiny_qwen2_hf_dir() -> str:
+    """A random-weight Qwen2 HF model dir (bf16, with tokenizer) of the shape above, under DATA_PATH.
+
+    The posttrain hook caches its conversion under the dir's name, so the name
+    hashes everything that defines the model.
+    """
+    spec = dict(
+        _TINY_QWEN2_SHAPE,
+        tokenizer=_TINY_QWEN2_TOKENIZER,
+        tokenizer_files=_TINY_QWEN2_TOKENIZER_FILES,
+        seed=0,
+    )
+    digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:10]
+    data_path = Path(os.environ.get("DATA_PATH", Path(__file__).resolve().parents[2] / "data"))
+    path = data_path / "hf_models" / f"primus-tiny-qwen2-{digest}"
+    if path.is_dir():
+        return str(path)
+
+    import torch
+    from huggingface_hub import hf_hub_download
+    from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen2Config
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f".{path.name}.", dir=path.parent))
+    try:
+        repo, revision = _TINY_QWEN2_TOKENIZER
+        tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision)
+        torch.manual_seed(spec["seed"])
+        config = Qwen2Config(vocab_size=len(tokenizer), **_TINY_QWEN2_SHAPE)
+        AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(tmp)
+        for name in _TINY_QWEN2_TOKENIZER_FILES:
+            shutil.copyfile(hf_hub_download(repo, name, revision=revision), tmp / name)
+        # mkdtemp makes the dir 0700; DATA_PATH may be shared with other users.
+        tmp.chmod(0o755)
+        # The rename is atomic, so a dir at `path` is always complete; another run may get there first.
+        try:
+            tmp.rename(path)
+        except OSError:
+            if not path.is_dir():
+                raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return str(path)
 
 
 class TestMegatronTrainer(PrimusUT):
@@ -509,8 +561,11 @@ class TestMegatronTrainer(PrimusUT):
             self.__class__.__name__,
             "deepseek_v2_lite_turbo_grouped_gemm",
             exp_path=f"examples/megatron/configs/{GPU_PLATFORM}/deepseek_v2_lite-BF16-pretrain.yaml",
+            # Autotune is a performance knob, not what this 3-iteration test checks. With FlyDSL
+            # >= 0.5 Turbo's autotune race re-traces every timed launch, which takes the FP8 case
+            # far past the test timeout, so keep it off (Primus's own default).
             env_override={
-                "PRIMUS_TURBO_AUTO_TUNE": "1",
+                "PRIMUS_TURBO_AUTO_TUNE": "0",
             },
             extra_args=[
                 "--num_layers",
@@ -531,8 +586,8 @@ class TestMegatronTrainer(PrimusUT):
                 "1",
                 "--use_turbo_grouped_gemm",
                 "1",
-                # use_turbo_grouped_gemm is incompatible with the config's default
-                # moe_use_legacy_grouped_gemm=True, so disable the legacy path.
+                # use_turbo_grouped_gemm is incompatible with moe_use_legacy_grouped_gemm,
+                # so keep the legacy path off even if the config default changes.
                 "--moe_use_legacy_grouped_gemm",
                 "0",
             ],
@@ -543,8 +598,11 @@ class TestMegatronTrainer(PrimusUT):
             self.__class__.__name__,
             "deepseek_v2_lite_turbo_fp8_grouped_gemm",
             exp_path=f"examples/megatron/configs/{GPU_PLATFORM}/deepseek_v2_lite-FP8-pretrain.yaml",
+            # Autotune is a performance knob, not what this 3-iteration test checks. With FlyDSL
+            # >= 0.5 Turbo's autotune race re-traces every timed launch, which takes the FP8 case
+            # far past the test timeout, so keep it off (Primus's own default).
             env_override={
-                "PRIMUS_TURBO_AUTO_TUNE": "1",
+                "PRIMUS_TURBO_AUTO_TUNE": "0",
             },
             extra_args=[
                 "--num_layers",
@@ -674,14 +732,14 @@ class TestMegatronTrainer(PrimusUT):
             ],
         )
 
-    def test_hylo_mamba_1B_hybrid(self):
+    def test_zebra_mamba_1B_hybrid(self):
         # Hybrid Mamba+MLA (HybridStack) path. num_layers=8 is the minimum that
         # keeps the default hybrid_attention_ratio=0.25 from allocating zero
         # attention layers (division by zero).
         run_script(
             self.__class__.__name__,
-            "hylo_mamba_1B_hybrid",
-            exp_path=f"examples/megatron/configs/{GPU_PLATFORM}/hylo_llama_mamba_1B_BF16-pretrain.yaml",
+            "zebra_mamba_1B_hybrid",
+            exp_path=f"examples/megatron/configs/{GPU_PLATFORM}/zebra_llama_mamba_1B_BF16-pretrain.yaml",
             env_override={},
             extra_args=[
                 "--num_layers",
@@ -695,8 +753,144 @@ class TestMegatronTrainer(PrimusUT):
             ],
         )
 
+    # Muse Spark (muse_spark): one case, the full preset cut to 4 layers and 16 experts on the
+    # command line. It checks that the Muse Spark model code was built
+    # (the markers below). The parallel layout (TP / PP / EP, batch sizes) is pinned on the
+    # command line, so a change of the example's parallel defaults does not change what a
+    # case runs; recompute is switched off (--recompute_granularity null), so the example's
+    # recompute_method / recompute_num_layers have no effect. CPU coverage of the model
+    # code, patches and converter: tests/unit_tests/backends/megatron/muse_spark/.
+    _MUSE_SPARK_MARKERS = (
+        "Loaded Primus model_provider + builder for model_type 'muse_spark'",
+        "[Patch:megatron.args.muse_spark_layer_patterns]",
+        # logged by the built MuseSparkModel: the decoder layer, attention, gated residual,
+        # MoE layer, router and experts are the Muse Spark classes (not stock GPT layers)
+        "layer=MuseSparkTransformerLayer attention=MuseSparkSelfAttention "
+        "residual=MuseSparkGatedResidual mlp=MuseSparkMoELayer router=MuseSparkTopKRouter "
+        "experts=MuseSpark",
+    )
+
+    _MUSE_SPARK_TRAIN_ITERS = 3  # with --log_interval 1: one loss line each
+
+    def _muse_spark(self, tag, exp_path, extra=None, ep=1, markers=()):
+        out, _ = run_script(
+            self.__class__.__name__,
+            tag,
+            exp_path=exp_path,
+            env_override={"PRIMUS_EP": str(ep), "PRIMUS_PP": "1"},
+            extra_args=[
+                "--train_iters",
+                str(self._MUSE_SPARK_TRAIN_ITERS),
+                "--log_interval",
+                "1",
+                "--micro_batch_size",
+                "1",
+                "--global_batch_size",
+                "8",
+                "--tensor_model_parallel_size",
+                "1",
+                "--pipeline_model_parallel_size",
+                "1",
+                "--num_virtual_stages_per_pipeline_rank",
+                "null",
+                "--expert_model_parallel_size",
+                str(ep),
+                "--recompute_granularity",
+                "null",
+                *(extra or []),
+            ],
+        )
+        for marker in (*self._MUSE_SPARK_MARKERS, *markers):
+            assert marker in out, f"[{tag}] Muse Spark marker {marker!r} not in the training log"
+        # \S+ also takes "nan" / "inf" (float() parses them), so a non-finite loss fails below
+        losses = [float(v) for v in re.findall(r"lm loss: (\S+?)(?=\s|\||$)", out)]
+        assert (
+            len(losses) == self._MUSE_SPARK_TRAIN_ITERS
+        ), f"[{tag}] expected one 'lm loss' per iteration: {losses}"
+        assert all(math.isfinite(v) and 0.0 < v < 30.0 for v in losses), f"[{tag}] bad lm loss {losses}"
+        norms = [float(v) for v in re.findall(r"grad norm: (\S+?)(?=\s|\||$)", out)]
+        assert len(norms) == self._MUSE_SPARK_TRAIN_ITERS and all(
+            math.isfinite(v) and v > 0.0 for v in norms
+        ), f"[{tag}] bad grad norm (non-finite, or 0: no gradient flows) {norms}"
+
+    @pytest.mark.weekly
+    def test_muse_Spark_Open_816B_A42B(self):
+        # Weekly burn-in (tests/README.md): promote to the per-PR tier by deleting the marker
+        # once a weekend run shows it green. The full-model example (62 layers, 256
+        # experts, >= 16 nodes) cut on the command line to 4 layers and 16 experts so EP 8
+        # fits one node; the full depth is covered by the multi-node run, not by CI.
+        self._muse_spark(
+            f"muse_Spark_Open_816B_A42B_{GPU_PLATFORM.lower()}",
+            f"examples/megatron/configs/{GPU_PLATFORM}/muse_Spark_Open_816B_A42B-BF16-pretrain.yaml",
+            [
+                "--num_layers",
+                "4",
+                "--seq_length",
+                "1024",
+                "--max_position_embeddings",
+                "1024",
+                "--num_experts",
+                "16",
+                "--moe_router_topk",
+                "4",
+                # a 512-key window (HF count) shorter than the 1024-token sequence, so the
+                # sliding-window mask takes effect; the config passes 511 to TE (checked below)
+                "--window_size",
+                "(512,0)",
+            ],
+            ep=8,
+            # the example enables Primus-Turbo grouped GEMM: the experts must be the Turbo
+            # class (the generic marker above only proves a Muse Spark experts class)
+            markers=("window=(511, 0)", "experts=MuseSparkTurboGroupedMLP"),
+        )
+
+    def test_zaya1_8B_bf16(self):
+        # Own architecture: alternating CCA and a nonlinear MoE router.
+        # The tag includes the platform so the MI300X and MI355X logs stay
+        # distinct. Depth is cut to 4 stages. The recipe trains on mock data,
+        # so CI does not need /data/zaya1. The full 80-stage BF16 run is in
+        # docs/04-technical-guides/zaya1/validation.md.
+        run_script(
+            self.__class__.__name__,
+            f"zaya1_8b_{GPU_PLATFORM.lower()}_bf16",
+            exp_path=f"examples/megatron/configs/{GPU_PLATFORM}/zaya1_8B-BF16-pretrain.yaml",
+            env_override={"GPUS_PER_NODE": "1"},
+            extra_args=[
+                "--num_layers",
+                "4",
+                "--train_iters",
+                "3",
+                "--micro_batch_size",
+                "1",
+                "--global_batch_size",
+                "1",
+            ],
+        )
+
+    def test_zaya1_8B_fp8(self):
+        # Same shrink as the BF16 test. The recipe sets fp8: hybrid with
+        # tensorwise scaling, so step 1 runs FP8 without an amax history.
+        # CCA and expert GEMMs are Transformer Engine linears; the router stays
+        # BF16. Hidden size stays 2048 so every FP8 GEMM is a multiple of 16.
+        run_script(
+            self.__class__.__name__,
+            f"zaya1_8b_{GPU_PLATFORM.lower()}_fp8",
+            exp_path=f"examples/megatron/configs/{GPU_PLATFORM}/zaya1_8B-FP8-pretrain.yaml",
+            env_override={"GPUS_PER_NODE": "1"},
+            extra_args=[
+                "--num_layers",
+                "4",
+                "--train_iters",
+                "3",
+                "--micro_batch_size",
+                "1",
+                "--global_batch_size",
+                "1",
+            ],
+        )
+
     def test_mamba_130M_bridge_pretrain(self):
-        # Only E2E covering the megatron_bridge backend (mamba/hylo above use
+        # Only E2E covering the megatron_bridge backend (mamba/zebra above use
         # the megatron backend). extra_args pin a tiny shape so the test doesn't
         # depend on the example yaml's sizes. Don't override seq_length: the
         # recipe feeds it to both model and dataset but a CLI override reaches
@@ -719,14 +913,14 @@ class TestMegatronTrainer(PrimusUT):
     def test_qwen2_sft_lora(self):
         # Only E2E covering the "posttrain" suite (MegatronSFTTrainer) and
         # peft/*.py; LoRA is enabled in test_megatron_trainer_sft_lora.yaml.
-        # The posttrain hook HF->Megatron-converts `tokenizer_model` into the
-        # base checkpoint when pretrained_checkpoint/load are unset, so this
-        # uses a tiny stand-in checkpoint, not real Qwen2.5-7B weights.
+        # The posttrain hook HF->Megatron-converts `hf_path` into the base
+        # checkpoint when pretrained_checkpoint/load are unset, so this uses a
+        # tiny generated stand-in, not real Qwen2.5-7B weights.
         run_posttrain_script(
             self.__class__.__name__,
             "qwen2_sft_lora",
             exp_path="tests/trainer/test_megatron_trainer_sft_lora.yaml",
-            env_override={},
+            env_override={"PRIMUS_TINY_QWEN2_PATH": tiny_qwen2_hf_dir()},
             # head_dim (2) is below the image's fused-attention CK kernel minimum,
             # so pin the unfused path; attention_backend_patches forces it over
             # the image's baked NVTE_FUSED_ATTN=1.
@@ -739,7 +933,7 @@ class TestMegatronTrainer(PrimusUT):
         run_script(
             self.__class__.__name__,
             "deepseek_v2_lite_uep",
-            exp_path="examples/megatron/configs/MI300X/deepseek_v2_lite-BF16-pretrain.yaml",
+            exp_path=f"examples/megatron/configs/{GPU_PLATFORM}/deepseek_v2_lite-BF16-pretrain.yaml",
             env_override={"USING_UEP": "1", "REBUILD_UEP": "1"},
             extra_args=[
                 "--num_layers",
@@ -1031,20 +1225,27 @@ class TestProjectionSimulate(PrimusUT):
             "--target-nodes",
             "2",
         ]
-        env = os.environ.copy()
-        # Kernel-assigned free port so back-to-back GPU benches don't hit
-        # EADDRINUSE (a fixed/random port can clash with a not-yet-released
-        # previous run or the ephemeral range).
-        env["MASTER_PORT"] = str(_find_free_port())
+        env = isolated_torchrun_env()
         return self._check(subprocess.run(cmd, capture_output=True, text=True, env=env))
 
+    def _require_origami(self):
+        # Performance simulate goes through the GEMM simulation backend, which
+        # defaults to origami -- an optional dependency that the image may not
+        # ship (factory.get_gemm_simulation_backend raises if it is missing).
+        import importlib.util
+
+        if importlib.util.find_spec("origami") is None:
+            self.skipTest("projection performance simulate needs the 'origami' package")
+
     def test_performance_simulate_dense(self):
+        self._require_origami()
         self._run_simulate("performance", "--profiling-mode", self._DENSE)
 
     def test_memory_simulate_dense(self):
         self._run_simulate("memory", "--memory-mode", self._DENSE)
 
     def test_performance_simulate_moe(self):
+        self._require_origami()
         # --target-ep-size drives the expert-parallel projection path.
         self._run_simulate("performance", "--profiling-mode", self._MOE, extra=["--target-ep-size", "8"])
 
@@ -1052,6 +1253,7 @@ class TestProjectionSimulate(PrimusUT):
         self._run_simulate("memory", "--memory-mode", self._MOE)
 
     def test_performance_simulate_pp(self):
+        self._require_origami()
         # PP>1 is the only thing that runs the pipeline-scheduler simulator
         # (simulator.py); the PP=1 configs all skip pipeline simulation.
         self._run_simulate(

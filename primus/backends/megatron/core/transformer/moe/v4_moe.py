@@ -70,7 +70,7 @@ from __future__ import annotations
 import logging
 from copy import copy
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -87,9 +87,6 @@ from megatron.core.transformer.moe.token_dispatcher import (
 )
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 
-from primus.backends.megatron.core.models.deepseek_v4.deepseek_v4_transformer_config import (
-    DeepSeekV4TransformerConfig,
-)
 from primus.backends.megatron.core.transformer.clamped_swiglu import ClampedSwiGLUMLP
 from primus.backends.megatron.core.transformer.moe.shared_experts import (
     PrimusSharedExpertMLP,
@@ -100,6 +97,13 @@ from primus.backends.megatron.core.transformer.moe.v4_hash_router import (
 from primus.backends.megatron.core.transformer.moe.v4_topk_router import (
     DeepseekV4LearnedRouter,
 )
+
+if TYPE_CHECKING:
+    # Importing it at runtime goes through the deepseek_v4 package __init__, whose
+    # deepseek_v4_block imports this module back.
+    from primus.backends.megatron.core.models.deepseek_v4.deepseek_v4_transformer_config import (
+        DeepSeekV4TransformerConfig,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -283,8 +287,9 @@ class DeepseekV4MoE(MegatronModule):
 
         The upstream patch that swaps Megatron's ``MoELayer`` cannot reach V4 --
         :class:`DeepseekV4MoE` is built directly by ``deepseek_v4_block`` and
-        never instantiates ``MoELayer`` -- so V4 drives
-        :class:`MegaMoEExperts` itself.
+        never instantiates ``MoELayer`` -- so V4 builds
+        :class:`MegaMoEExperts` / :class:`MegaMoEFP8Experts` itself (selected by
+        ``turbo_mega_moe_precision``).
 
         The turbo switches live on the Megatron ``args`` namespace, not on
         :class:`TransformerConfig` (same as ``args.enable_primus_turbo`` in
@@ -384,8 +389,17 @@ class DeepseekV4MoE(MegatronModule):
         fallback leaves the run with neither MegaMoE nor the Turbo DeepEP
         dispatcher that ``use_turbo_mega_moe`` disables, which shows up only as
         an unexplained slowdown.
+
+        Honour ``turbo_mega_moe_precision`` the same way
+        :class:`PrimusTurboMegaMoELayer` does: V4 never instantiates
+        ``MoELayer``, so the megatron.turbo.mega_moe patch cannot pick the
+        expert flavour for us.
         """
-        from primus.backends.megatron.core.extensions.mega_moe import MegaMoEExperts
+        from primus.backends.megatron.core.extensions.mega_moe import (
+            MegaMoEExperts,
+            MegaMoEFP8Experts,
+            mega_moe_precision,
+        )
 
         reasons = []
         if self.config.tensor_model_parallel_size != 1:
@@ -405,12 +419,15 @@ class DeepseekV4MoE(MegatronModule):
                 + "; ".join(reasons)
             )
 
+        precision = mega_moe_precision()
+        experts_cls = MegaMoEFP8Experts if precision == "mxfp8" else MegaMoEExperts
         logger.warning(
-            "[DeepSeek-V4] MegaMoE expert path enabled: the fused kernel hardcodes unclamped "
-            "SwiGLU, so swiglu_limit=%s is NOT applied to routed experts.",
+            "[DeepSeek-V4] MegaMoE expert path enabled (%s): the fused kernel hardcodes "
+            "unclamped SwiGLU, so swiglu_limit=%s is NOT applied to routed experts.",
+            precision,
             self.clamp_alpha,
         )
-        experts = MegaMoEExperts(
+        experts = experts_cls(
             self.config,
             self.local_num_routed_experts,
             self.hidden_size,
@@ -420,8 +437,9 @@ class DeepseekV4MoE(MegatronModule):
         if self.config.perform_initialization:
             experts.reset_parameters(self.ep_rank)
         logger.info(
-            "[DeepSeek-V4] MoE expert path resolved to MegaMoEExperts "
-            "(fused dispatch/combine; token dispatcher and grouped experts not built)."
+            "[DeepSeek-V4] MoE expert path resolved to %s "
+            "(fused dispatch/combine; token dispatcher and grouped experts not built).",
+            experts_cls.__name__,
         )
         return experts
 

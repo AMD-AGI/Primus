@@ -34,21 +34,46 @@ Set by `torchrun`, Slurm launchers, or `runner/primus-cli-direct.sh` / `runner/p
 | Variable | Default | Where set | Where used | Description |
 |----------|---------|-----------|------------|-------------|
 | `PRIMUS_PATCHES` | `""` / `"all"` | User | `primus/core/patches/patch_runner.py` | `"all"` or empty enables all patches; `"none"` disables; comma list enables subset. |
+| `PRIMUS_TP_GROUP_TRACE_FIX` | `1` | User | `primus/backends/megatron/patches/tp_group_trace_warning_patches.py` | Skips Megatron's `tp_group is None` deprecation warning while Dynamo traces, which otherwise breaks the graph in every `RowParallelLinear` forward. The other deprecation warnings in `megatron.core.utils` are skipped while tracing too; eager still warns. `0`, `false`, `no` or `off` restores the unpatched shim, for A/B measurement of the breaks; any other value keeps it on. Patch id `megatron.tp_group_trace_warning`. |
 | `PRIMUS_LOG_LEVEL` | `INFO` | User; debug paths in `runner/primus-cli-*.sh` set `DEBUG` | `runner/lib/common.sh` | Log verbosity: `DEBUG`, `INFO`, `WARN`, `ERROR`. |
 | `PRIMUS_LOG_TIMESTAMP` | `1` | User | `runner/lib/common.sh` | `1` prefixes logs with timestamps; `0` disables. |
 | `PRIMUS_LOG_COLOR` | `1` (auto-off if not a TTY) | User; tests may set `0` | `runner/lib/common.sh` | ANSI colors in runner logs. |
+| `PRIMUS_VERBOSE_FILELOCK` | `0` | User | `primus/core/utils/logger.py` | `1` keeps the `filelock` library's DEBUG lines (one per 0.05 s poll while a rank waits on a lock, e.g. during a torch extension build), which Primus otherwise hides by raising that logger to INFO. Only `1` is honored; it does not lower a stricter level set elsewhere (MLPerf quiet mode, `PRIMUS_LOG_SUPPRESSION=1`, sets ERROR). `PRIMUS_LOG_LEVEL` and `stderr_sink_level` do not bring the lines back. |
 | `PRIMUS_DEBUG` | `0` | User | `runner/helpers/envs/primus-env.sh` | `1` enables `set -x` in the env loader for shell tracing. |
 | `PRIMUS_SKIP_VALIDATION` | `0` | User / tests | `runner/helpers/envs/primus-env.sh` | `1` skips `validate_distributed_params` (not recommended). |
 | `PRIMUS_EXPECT_IB` | (unset) | User | `primus/tools/preflight/network/network_standard.py` | When `1`, preflight treats InfiniBand as expected for validation. |
 | `PRIMUS_CLUSTER` | `amd-aig-poolside` (CLI default) | User | `primus/tools/benchmark/rccl_bench_args.py` | Cluster label for RCCL benchmark tooling. |
 | `PRIMUS_GPU_ARCH` | (auto / `"mi300x"` in simulators) | User / CLI | `primus/core/projection/simulation_backends/origami_backend.py`, `sdpa_simulator.py`, `projection.py` CLI | GPU architecture string for performance projection. |
 | `PRIMUS_GPU_CLOCK_MHZ` | (unset) | User | Same as `PRIMUS_GPU_ARCH` | Optional clock override for projection. |
+| `PRIMUS_OP_MODELS` | `1` | User | `primus/core/projection/op_models/registry.py` | `0`, `false`, `no` or `off` (any case) disables every op model, so the projection uses only its built-in profilers (for A/B comparison). |
+| `PRIMUS_OP_MODEL_DIRS` | (unset) | User; op bring-up adds its `<op-out-dir>/op_models` | `primus/core/projection/op_models/registry.py`, `coverage.py` | Extra directories of op-model files (and `acknowledged.yaml`) to load besides `generated/`, separated by commas or `os.pathsep`. Every `*.py` in them is imported. |
+| `PRIMUS_OP_COVERAGE` | `1` | User | `primus/core/projection/op_models/coverage.py` | Every projection (performance, memory, the op-model validator) checks the model config for ops it does not price and prints `[Primus:OpCoverage]` lines plus one `PRIMUS_OP_GAP` marker per gap on rank 0. `0`, `false`, `no` or `off` turns the report and the markers off; op bring-up then finds no gaps from projection output. |
+| `PRIMUS_OP_LLM_MODEL` | (unset) | User | `primus/agents/projection_agent/bringup.py` | LiteLLM model string (e.g. `anthropic/claude-opus-4-5`) for the op bring-up LLM coder. Read before `LLM_MODEL`; `--op-llm-model` overrides both. |
+| `PRIMUS_OP_PR_AUTHOR` | (unset) | User | `primus/agents/projection_agent/cli.py` | `Name <email>` for op bring-up commits (`--op-pr`) when git has no identity configured; default of `--op-pr-author`. |
 | `PRIMUS_GPU_DEVICE` | `0` | User | `origami_backend.py` | GPU index for hardware detection in projection. |
 | `PRIMUS_GEMM_BACKEND` | (unset) | User | `primus/core/projection/simulation_backends/factory.py` | Selects GEMM simulation backend by name. |
 | `PRIMUS_PREFLIGHT_MIN_FREE_MEM_GB` | `1` | User | `primus/tools/preflight/gpu/utils.py` | Minimum free GPU memory (GB) for preflight checks. |
 | `PRIMUS_PREFLIGHT_MIN_TFLOPS` | `10.0` | User | `primus/tools/preflight/gpu/utils.py` | Minimum TFLOPS threshold for preflight GEMM checks. |
 | `PRIMUS_TURBO_AUTO_TUNE` | (unset) | User / tests | `tests/trainer/test_megatron_trainer.py` (integration) | Enables Turbo auto-tuning in supported Turbo/Megatron test flows; not referenced in core `primus/` Python outside tests. **Optional**. |
-| `PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND` | `TURBO` | User; hooks may set `DEEP_EP` | `primus/backends/megatron/patches/args/rocm_arg_validation.py`, `examples/run_pretrain.sh`, `runner/helpers/hooks/05_using_uep.sh` | MoE dispatch/combine backend selector. |
+| `PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND` | `TURBO` | User; hooks may set `DEEP_EP` | `primus/backends/megatron/patches/args/rocm_arg_validation.py`, `runner/helpers/hooks/05_using_uep.sh` | MoE dispatch/combine backend selector. |
+| `PRIMUS_CONVERT_RUN_ID` | (unset) | User | `primus/backends/megatron/checkpoint/native_loader_muse_spark.py` (`conversion_run_tag`) | Optional launch id for a multi-node Muse Spark checkpoint conversion. Set one new value per launch, the same on every node (for example `${SLURM_JOB_ID}.${SLURM_STEP_ID}`). With it, the waiting nodes see a failure of node 0 at once, also one that happened before they started waiting. Without it, such a failure is seen after 1800 s. The conversion's markers and records are in the checkpoint directory (`DATA_PATH`), which must be on storage that every node shares. Under `primus-cli container` it reaches the container without any setting: `runner/primus-cli-container.sh` passes every `PRIMUS_*` variable that is set on the host. See [Megatron parameters §11.6](megatron-parameters.md). |
+
+### Fused Adam with in-kernel gradient clipping (Megatron)
+
+These switch on and extend Primus's HIP Adam (patch id `megatron.optimizer.te_fused_adam_clip`), which replaces the
+kernel of Transformer Engine's `FusedAdam`. Only the value `1` turns a switch on. The switches below the first one
+have no effect without `PRIMUS_FUSED_ADAM_CLIP=1`. Unmet requirements stop the run with an error naming the switch
+(`PRIMUS_STATIC_BF16_LOSS_SCALE_CPU` instead keeps the usual path where it does not apply). The log line
+`[Patch:megatron.optimizer.te_fused_adam_clip] enabled: ...` lists what is active.
+
+| Variable | Default | Where set | Where used | Description |
+|----------|---------|-----------|------------|-------------|
+| `PRIMUS_FUSED_ADAM_CLIP` | `0` | User / experiment YAML `env` | `primus/backends/megatron/patches/te_patches/fused_adam_clip_patches.py` | `1` keeps Megatron's global gradient norm on the device and applies the clip coefficient inside the Adam kernel, so there is no separate clip pass over the gradients and no host sync for the norm (Megatron then logs no grad norm). Needs Transformer Engine `FusedAdam` (the Triton fused AdamW steps aside with a warning while this patch is installed), FP32 or BF16 gradients and moments, FP32 optimizer parameters (with `use_precision_aware_optimizer` that takes `PRIMUS_FUSED_ADAM_MCORE_MASTER=1`: otherwise TE keeps the FP32 masters as BF16 parameters with int16 remainders, `store_param_remainders`, whose Adam this patch does not replace), and no AMP `GradScaler` (no FP16 loss scaling). |
+| `PRIMUS_FUSED_ADAM_BF16_WRITEBACK` | `0` | User / experiment YAML `env` | Same | `1` also writes the updated BF16 model parameters from the Adam kernel, instead of a separate FP32-master to BF16 copy after the step. Needs BF16 model parameters with separate FP32 master parameters (Megatron's own; with `use_precision_aware_optimizer` that takes `PRIMUS_FUSED_ADAM_MCORE_MASTER=1`) and Megatron's distributed optimizer without Megatron-FSDP. |
+| `PRIMUS_FUSED_ADAM_BF16_GRAD` | `0` | User / experiment YAML `env` | Same | `1` lets Adam read the BF16 DDP gradient shards directly (TE's decoupled gradients), instead of first copying them into FP32 main gradients. Needs BF16 or FP32 DDP gradients and the distributed optimizer without Megatron-FSDP. |
+| `PRIMUS_FUSED_ADAM_MCORE_MASTER` | `0` | User / experiment YAML `env` | Same | `1` keeps Megatron-core's FP32 master shards when `use_precision_aware_optimizer` is set, using precision-aware mode only to select BF16 Adam moments. Needs `use_precision_aware_optimizer` and an FP32 `main_params_dtype`. |
+| `PRIMUS_STATIC_BF16_LOSS_SCALE_CPU` | `0` | User / experiment YAML `env` | Same | `1` returns the unscaled loss and a CPU loss scale of 1 when every optimizer is BF16 without a grad scaler, so the loss-scale logging does not sync with the GPU. Other configurations are unchanged. |
+| `PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE` | `0` | User / experiment YAML `env` | Same | `1` moves DDP's expert gradient scaling (`expert_dp / dp` with `ddp_average_in_collective`, else `1 / dp`) from a pass over the expert gradient buffers into the Adam kernel's clip multiply. The expert buffers hold unscaled gradients until Adam, and the global gradient norm weights the expert part by the factor, so the update is unchanged. That saves one read and write of every expert gradient per step; with one rank in the expert data-parallel group (e.g. EP equal to the data-parallel size) the scaling pass was all that ran on those buffers before their reduction. Needs Megatron's distributed optimizer (not Megatron-FSDP), with expert and dense parameters in separate optimizers (Megatron's default). |
 
 ---
 
@@ -70,7 +95,7 @@ Parsed by `primus/core/config/yaml_loader.py` for patterns `${VAR}` (required) a
 | `PRIMUS_GLOBAL_BATCH_SIZE` | per-model | User | Megatron example YAMLs | Global batch override. |
 | `PRIMUS_NUM_LAYERS` | per-model | User | Tests and MoE examples | Transformer layer count override. |
 | `PRIMUS_MOE_LAYER_FREQ` | MoE patterns | User | MoE examples / tests | MoE layer frequency pattern. |
-| `PRIMUS_TOKENIZED_DATA_PATH` | `null` | User | Megatron examples | Path to tokenized training data. |
+| `PRIMUS_TOKENIZED_DATA_PATH` | `null` | User | Megatron example YAML interpolation | Existing tokenized training prefix consumed by configs that reference this variable. Unlike `TOKENIZED_*_DATA_PATH`, it does not select where the preparation hook writes generated BookCorpus data. |
 | `PRIMUS_MODEL` | per-stack | User | Megatron examples | Model preset stem (e.g. `llama3_8B`). |
 | `PRIMUS_VPP` | `null` | User | `tests/trainer/test_megatron_trainer.yaml` | Virtual pipeline stages override. |
 
@@ -85,7 +110,7 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 | `NCCL_DEBUG` | unset | User / `base_env.sh` empty default | Preflight reports, RCCL runtime | Log verbosity: `NONE`, `WARN`, `INFO`, `TRACE`, etc. **Optional** unless debugging comms. |
 | `NCCL_SOCKET_IFNAME` | derived from `IP_INTERFACE` | `base_env.sh` | `primus/tools/preflight/network/*.py`, GPU topology helpers | Socket NIC for host networking. |
 | `GLOO_SOCKET_IFNAME` | same as NCCL if unset | `base_env.sh` | Preflight | Gloo TCP backend interface. |
-| `NCCL_IB_HCA` | auto via `get_nccl_ib_hca.sh` if empty | `base_env.sh`, container passthrough | Preflight, multi-node tuning | InfiniBand HCAs to use. |
+| `NCCL_IB_HCA` | auto via `runner/helpers/envs/get_nccl_ib_hca.sh` if empty | `base_env.sh`, container passthrough | Preflight, multi-node tuning | InfiniBand HCAs to use. |
 | `NCCL_IB_GID_INDEX` | `3` | `base_env.sh` | RCCL | GID index for IB/RoCE; many sites use `1` for RoCE v2 (override as needed). |
 | `NCCL_IB_TC` | (unset) | User | RCCL | InfiniBand traffic class. |
 | `NCCL_IB_FIFO_TC` | (unset) | User | RCCL | InfiniBand FIFO traffic class. |
@@ -108,6 +133,14 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 | `RCCL_MSCCL_ENABLE` | `0` | `base_env.sh` | RCCL | Enable MSCCL algorithms. |
 | `RCCL_MSCCLPP_THRESHOLD` | `1GiB` default | `base_env.sh` | RCCL | MSCCL++ message-size threshold. |
 | `RCCL_GDR_FLUSH_GPU_MEM_NO_RELAXED_ORDERING` | `0` in hooks | `runner/helpers/hooks/03_enable_ainic.sh` | RCCL | Stricter GDR flush memory ordering; relevant for some NIC/GPU combos. |
+| `MEGATRON_PARAM_GATHER_BACKEND` | unset | User; `06_enable_sdma_all_gather.sh` forwards it | Megatron Primus patch | Set to `rccl_sdma` to allocate distributed-optimizer parameter buffers from symmetric memory and use the dedicated zero-CTA process group for parameter AllGather. Requires `NCCL_CTA_POLICY` to be unset. |
+| `MEGATRON_GRAD_REDUCE_BACKEND` | unset | User; `06_enable_sdma_all_gather.sh` forwards it | Megatron Primus patch | Set to `rccl_sdma` to opt gradient ReduceScatter into the same group. Requires `MEGATRON_PARAM_GATHER_BACKEND=rccl_sdma` and `RCCL_CE_REDUCESCATTER=1`. |
+| `RCCL_CE_REDUCESCATTER` | `0` in RCCL | Primus hook sets `1` for the gradient selector | RCCL | Enables CE ReduceScatter, subject to RCCL eligibility checks. |
+| `RCCL_FORCE_CE_REDUCESCATTER` | `0` in RCCL | User | RCCL | Bypasses the zero-CTA, registered-user-buffer, and tuned-size gates; useful for staged large-message testing. Still requires `RCCL_CE_REDUCESCATTER=1`. |
+| `RCCL_CE_REDUCE_PER_CHUNK` | `0` in RCCL | User | RCCL | Uses a finite reducer after each staged chunk instead of a persistent reduction grid. This mode uses 12 staging slots. |
+| `RCCL_CE_REDUCE_MAX_BLOCKS` | `46` in RCCL | User | RCCL | Caps the local CE reduction kernel from 1 through 92 blocks. This affects the reduction phase, not copy-engine scatter movement. |
+| `RCCL_CE_AR_STAGING_BYTES` | `268435456` in RCCL | User | RCCL | Per-slot staging capacity shared by CE AllReduce and CE ReduceScatter. Increasing it raises per-rank HBM use. |
+| `RCCL_DDA_ENABLE` | `1` in RCCL | User | RCCL | Enables DDA collectives. Keep enabled for the optimized AllGather path; disabling it is mainly useful when a profiler cannot observe DDA operations. |
 | `TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK` | `0` | `base_env.sh` | PyTorch + RCCL | Tensor allocator hook for NCCL registration. |
 | `TORCH_NCCL_HIGH_PRIORITY` | `1` | `base_env.sh` | PyTorch | High-priority NCCL streams. |
 
@@ -120,7 +153,9 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 | `HSA_ENABLE_SDMA` | `1` | `base_env.sh` | ROCm runtime | Enable SDMA engines for copies. |
 | `HSA_NO_SCRATCH_RECLAIM` | `1` | `base_env.sh`, container passthrough | ROCm runtime; documented for MoE stability | `1` keeps scratch allocated (often used for MoE stability). See [ROCR environment](https://rocm.docs.amd.com/projects/ROCR-Runtime/en/docs-7.1.1/environment_variables.html). |
 | `HIP_VISIBLE_DEVICES` | `0..GPUS_PER_NODE-1` | `base_env.sh` | ROCm device visibility | Restricts which GPU indices ROCm exposes. |
+| `HIP_MEM_POOL_USE_VM` | (unset); `0` on hosts with amdgpu DRM < 3.64 | `runner/helpers/hooks/05_check_amdgpu_vm_timeline.py`; a user-set value is kept | HIP runtime (`hipMallocAsync` pools) | `0` backs HIP memory pools with plain allocations instead of virtual-memory mappings. ROCm 10.x on amdgpu drivers older than DRM 3.64 otherwise blocks forever in the first pool allocation (e.g. Primus Turbo's MoE permute) ([ROCm/rocm-systems#9820](https://github.com/ROCm/rocm-systems/issues/9820)). |
 | `ROCBLAS_DEFAULT_ATOMICS_MODE` | (unset) | User | `primus/backends/megatron/patches/args/rocm_arg_validation.py` | Read for deterministic / accuracy-sensitive GEMM behavior. |
+| `TORCH_COMPILE_CACHE_KEY_TAG` | (unset) | `primus/core/patches/triton_bufops_war_patches.py`, on ROCm only | torch.compile caching | Gets `primus-bufops-war-v<N>` appended so graphs compiled before (or under a different version of) the workaround are not reused. An existing value is appended to, not replaced. |
 
 ---
 
@@ -139,7 +174,7 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 |----------|---------|-----------|------------|-------------|
 | `NVTE_ROCM_ENABLE_MXFP8` | `1` | `base_env.sh` | Transformer Engine on ROCm | Enable MXFP8 paths. |
 | `NVTE_CK_USES_BWD_V3` | `1` | `base_env.sh`, container passthrough | TE / CK | Use CK backward v3 kernels. |
-| `NVTE_CK_IS_V3_ATOMIC_FP32` | (unset; examples print `0`) | User / `examples/run_pretrain.sh`, container passthrough | TE / CK | Atomic FP32 mode for CK v3 backward. |
+| `NVTE_CK_IS_V3_ATOMIC_FP32` | (unset; examples print `0`) | User / container passthrough (`runner/.primus.yaml`) | TE / CK | Atomic FP32 mode for CK v3 backward. |
 | `PATCH_TE_FLASH_ATTN` | `0` | `base_env.sh`, container passthrough | `runner/helpers/hooks/01_patch_te_flash_attn_max_version.sh` | Trigger TE flash-attn patch hook when `1`. |
 
 ---
@@ -161,7 +196,11 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 | `MLFLOW_TRACKING_URI` | (unset) | User | `mlflow` (via Megatron integrations) | MLflow tracking server URI. **Optional** unless using MLflow. |
 | `MLFLOW_REGISTRY_URI` | (unset) | User | MLflow | Model registry endpoint. |
 | `NLTK_DATA` | (unset) | User | `runner/helpers/hooks/train/pretrain/megatron/preprocess_data.py`, Megatron-LM tools | Punkt and other tokenizer data for preprocessing. |
-| `TOKENIZED_DATA_PATH` | per-hook default | User | `runner/helpers/hooks/train/pretrain/megatron/prepare.py` | Pre-tokenized dataset location for Megatron data prep hooks. |
+| `TOKENIZED_DATA_PATH` | per-hook default | User | `runner/helpers/hooks/train/pretrain/megatron/prepare.py` | Final Megatron indexed-data prefix (`.bin`/`.idx` omitted). Used for the whole corpus when validation is not requested and as the validation-flow training fallback. |
+| `TOKENIZED_TRAIN_DATA_PATH` | per-hook default | User | `runner/helpers/hooks/train/pretrain/megatron/prepare.py` | Final training prefix when the hook must create a held-out validation split; overrides `TOKENIZED_DATA_PATH`. |
+| `TOKENIZED_EVAL_DATA_PATH` | per-hook default | User | `runner/helpers/hooks/train/pretrain/megatron/prepare.py` | Final validation/test prefix generated for a held-out split. |
+| `PRIMUS_DATA_PREP_TIMEOUT_SECONDS` | `3600` | User | `runner/helpers/hooks/train/pretrain/megatron/prepare.py` | Maximum time a nonzero node rank waits for rank 0 data preparation. Tokenized prefixes and their completion/failure markers must be on storage shared by all nodes. |
+| `PRIMUS_SKIP_PIP` | `0` | User | Backend requirement hooks | `1` skips per-run requirement installation and uses dependencies already present in the image/environment. Backend preparation still runs. |
 
 ---
 
@@ -169,13 +208,14 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 
 | Variable | Default | Where set | Where used | Description |
 |----------|---------|-----------|------------|-------------|
-| `PRIMUS_HIPBLASLT_TUNING` | `0` | User | `examples/run_pretrain.sh` | **Master switch** for the HipBLASLt tuning flow (`1` enables). Must be set before `PRIMUS_HIPBLASLT_TUNING_STAGE` takes effect, and is mutually exclusive with deterministic mode (`PRIMUS_DETERMINISTIC=1`). |
-| `PRIMUS_HIPBLASLT_TUNING_STAGE` | `0` | User | `examples/run_pretrain.sh` | Stages `0` off, `1` dump shapes, `2` offline tune, `3` apply tuned kernels. |
-| `HIPBLASLT_TUNING_OVERRIDE_FILE` | (unset) | User / tuning scripts | `examples/run_pretrain.sh` | Path to tuned-kernel override file for stage `3`. |
-| `TE_HIPBLASLT_TUNING_RUN_COUNT` | varies | User | `examples/run_pretrain.sh` | Number of benchmark runs per shape during TE hipBLASLt tuning. |
-| `TE_HIPBLASLT_TUNING_ALGO_COUNT` | varies | User | `examples/run_pretrain.sh` | Transformer Engine hipBLASLt search breadth. |
+| `PRIMUS_HIPBLASLT_TUNING` | `0` | User | `runner/helpers/hooks/train/pretrain/prepare_experiment.sh` | **Master switch** for the HipBLASLt tuning flow (`1` enables). Must be set before `PRIMUS_HIPBLASLT_TUNING_STAGE` takes effect, and is mutually exclusive with deterministic mode (`PRIMUS_DETERMINISTIC=1`). |
+| `PRIMUS_HIPBLASLT_TUNING_STAGE` | `0` | User | `runner/helpers/hooks/train/pretrain/prepare_experiment.sh` | Stages `0` off, `1` dump shapes, `2` offline tune, `3` apply tuned kernels. |
+| `HIPBLASLT_TUNING_OVERRIDE_FILE` | (unset) | User / tuning scripts | `runner/helpers/hooks/train/pretrain/prepare_experiment.sh` | Path to tuned-kernel override file for stage `3`. |
+| `TE_HIPBLASLT_TUNING_RUN_COUNT` | varies | User | `runner/helpers/hooks/train/pretrain/prepare_experiment.sh` | Number of benchmark runs per shape during TE hipBLASLt tuning. |
+| `TE_HIPBLASLT_TUNING_ALGO_COUNT` | varies | User | `runner/helpers/hooks/train/pretrain/prepare_experiment.sh` | Transformer Engine hipBLASLt search breadth. |
+| `TE_HIPBLASLT_ALGO_SELECTION` | (unset; TE uses the first result) | User | Transformer Engine | Index into hipBLASLt's ranked solution list. TE launches the first entry by default; set `1` to take the second. Needed for Mamba 370M on MI355X, where the top-ranked solution fails at launch — see [Megatron-LM training → Known issues](../02-user-guide/megatron-lm-training.md#known-issues). Not auto-forwarded into containers (the allowlist covers `HIPBLASLT_*`, not `TE_*`), so pass it with `--env`. |
 | `TE_HIPBLASLT_TUNING_ALGO_FILE` | (unset) | User | TE + HipBLASLt | Algorithm file for TE tuning flows. |
-| `TE_HIPBLASLT_TUNING` | (unset) | User | `examples/run_pretrain.sh` | When set, interacts with deterministic mode and tuning stages (disable conflicting modes per script comments). |
+| `TE_HIPBLASLT_TUNING` | (unset) | User | `runner/helpers/hooks/train/pretrain/prepare_experiment.sh` | When set, interacts with deterministic mode and tuning stages (disable conflicting modes per hook comments). |
 | `HIPBLASLT_LOG_LEVEL` | (unset) | User | HipBLASLt | Library log level. |
 | `HIPBLASLT_LOG_MASK` | (unset) | User | HipBLASLt | Bitmask for log categories. |
 
@@ -186,6 +226,12 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 | Variable | Default | Where set | Where used | Description |
 |----------|---------|-----------|------------|-------------|
 | `REBUILD_PRIMUS_TURBO` | `0` | User, container passthrough | `runner/helpers/hooks/00_rebuild_primus_turbo.sh` | `1` rebuilds Primus-Turbo on startup. |
+| `GPU_ARCHS` | `gfx942;gfx950` | User, container passthrough | `runner/helpers/hooks/00_rebuild_primus_turbo.sh` | Semicolon-separated GPU targets compiled into a Primus-Turbo rebuild. |
+| `BUILD_XATTENTION` | `0` | User, container passthrough | `runner/helpers/hooks/07_build_xattention.sh` | `1` builds xAttention for the node's GPU on startup: the checkout at `XATTENTION_ROOT`, or a clone of `XATTENTION_REPO` at `XATTENTION_REF`. A checkout the hook cloned is rebuilt only when its revision, its files, the architecture or the Python/torch build change; any other checkout goes through an incremental build on every launch. Either way a change, committed or not, drops the kernels xAttention compiled at run time (`build/kernels`), so do not change a checkout that a running job uses. |
+| `XATTENTION_ROOT` | (unset; `/tmp/primus_xattention` when the hook clones) | User, container passthrough | `runner/helpers/hooks/07_build_xattention.sh`, `primus/backends/megatron/core/extensions/xattention_attention.py` | xAttention checkout that `turbo_attention_backend: xattention` loads its kernels from. In a container it is a path inside the container: mount the checkout (`--volume`), or let the hook clone it. One checkout serves one GPU architecture at a time. |
+| `XATTENTION_REPO` | (unset) | User, container passthrough | `runner/helpers/hooks/07_build_xattention.sh` | Git remote that `BUILD_XATTENTION=1` clones into `XATTENTION_ROOT` when no checkout is there; needs `XATTENTION_REF`. Git runs where the hook runs (inside the container, on every node) without prompts, so access must come from a credential helper or SSH key available there, or from a token in the URL. The hook neither prints the URL nor keeps its credentials in the clone, but `primus-cli container` logs forwarded variables with their values and passes them on a command line: with a token, prefer a pre-cloned, mounted `XATTENTION_ROOT`. |
+| `XATTENTION_REF` | (unset) | User, container passthrough | `runner/helpers/hooks/07_build_xattention.sh` | Commit, tag or branch of xAttention to build; required with `XATTENTION_REPO`. A full commit hash is reproducible and is not fetched again once present; a tag or branch is fetched on every launch. The hook moves a checkout it cloned to it; it fails rather than move a checkout it did not clone. |
+| `XATTENTION_GPU_ARCH` | (detected) | User, container passthrough | `runner/helpers/hooks/07_build_xattention.sh` | xAttention kernel architecture to build, `cdna4` (gfx950) or `cdna5` (gfx1250), when the hook cannot see the GPU. |
 | `REBUILD_BNXT` | `0` | User, container passthrough | `runner/helpers/hooks/02_rebuild_bnxt.sh` | `1` rebuilds BNXT driver artifacts when packaged. |
 | `USING_AINIC` | (unset) | User | `runner/helpers/hooks/03_enable_ainic.sh` | `1` enables AINIC-oriented networking hooks. |
 | `MAX_JOBS` | (unset) | User / tooling | `tools/daily/safe_wrapper.py` | Parallel compile jobs for pip builds. |
@@ -199,7 +245,7 @@ Primus seeds many of these in `runner/helpers/envs/base_env.sh`. RCCL honors NCC
 
 Forwarded keys:
 
-`MASTER_ADDR`, `MASTER_PORT`, `NNODES`, `NODE_RANK`, `GPUS_PER_NODE`, `DOCKER_IMAGE`, `HF_TOKEN`, `WANDB_API_KEY`, `ENABLE_NUMA_BINDING`, `REBUILD_PRIMUS_TURBO`, `USING_AINIC`, `PATCH_TE_FLASH_ATTN`, `REBUILD_BNXT`, `HSA_NO_SCRATCH_RECLAIM`, `NVTE_CK_USES_BWD_V3`, `GPU_MAX_HW_QUEUES`, `HSA_KERNARG_POOL_SIZE`, `PRIMUS_TURBO_DEEPEP_TIMEOUT`, `NCCL_IB_HCA`, `NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`, `NCCL_IB_GID_INDEX`, `PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32`, `NVTE_CK_IS_V3_ATOMIC_FP32`, `PATH_TO_BNXT_TAR_PACKAGE`, `ANP_HOME_DIR`, `RCCL_HOME_DIR`, `MPI_HOME_DIR`, `DUMP_HLO`, `DUMP_HLO_DIR`, `PRIMUS_DETERMINISTIC`, `PRIMUS_HIPBLASLT_TUNING`, `PRIMUS_HIPBLASLT_TUNING_STAGE`, `TE_HIPBLASLT_TUNING_RUN_COUNT`, `TE_HIPBLASLT_TUNING_ALGO_COUNT`, `HIPBLASLT_LOG_MASK`, `HIPBLASLT_LOG_FILE`, `HIPBLASLT_LOG_LEVEL`, `HIPBLASLT_TUNING_OVERRIDE_FILE`
+`MASTER_ADDR`, `MASTER_PORT`, `NNODES`, `NODE_RANK`, `GPUS_PER_NODE`, `DOCKER_IMAGE`, `HF_TOKEN`, `WANDB_API_KEY`, `DATABRICKS_TOKEN`, `DATABRICKS_HOST`, `MLFLOW_TRACKING_URI`, `MLFLOW_REGISTRY_URI`, `MLFLOW_ENABLE_SYSTEM_METRICS_LOGGING`, `ENABLE_NUMA_BINDING`, `REBUILD_PRIMUS_TURBO`, `GPU_ARCHS`, `BUILD_XATTENTION`, `XATTENTION_ROOT`, `XATTENTION_REPO`, `XATTENTION_REF`, `XATTENTION_GPU_ARCH`, `USING_UEP`, `REBUILD_UEP`, `USING_AINIC`, `PATCH_TE_FLASH_ATTN`, `REBUILD_BNXT`, `HSA_NO_SCRATCH_RECLAIM`, `NVTE_CK_USES_BWD_V3`, `GPU_MAX_HW_QUEUES`, `HSA_KERNARG_POOL_SIZE`, `PRIMUS_TURBO_DEEPEP_TIMEOUT`, `NCCL_IB_HCA`, `NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`, `NCCL_IB_GID_INDEX`, `PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32`, `NVTE_CK_IS_V3_ATOMIC_FP32`, `PATH_TO_BNXT_TAR_PACKAGE`, `ANP_HOME_DIR`, `RCCL_HOME_DIR`, `MPI_HOME_DIR`, `DUMP_HLO`, `DUMP_HLO_DIR`, `PRIMUS_DETERMINISTIC`, `PRIMUS_HIPBLASLT_TUNING`, `PRIMUS_HIPBLASLT_TUNING_STAGE`, `TE_HIPBLASLT_TUNING_RUN_COUNT`, `TE_HIPBLASLT_TUNING_ALGO_COUNT`, `HIPBLASLT_LOG_MASK`, `HIPBLASLT_LOG_FILE`, `HIPBLASLT_LOG_LEVEL`, `HIPBLASLT_TUNING_OVERRIDE_FILE`
 
 ---
 
@@ -228,12 +274,26 @@ Forwarded keys:
 
 ## 14. JAX / XLA (MaxText)
 
-Primus MaxText hooks print recommended values in `runner/helpers/hooks/train/pretrain/maxtext/prepare.py`; MaxText and JAX read them directly.
+Primus owns these defaults in one place per backend: `primus/backends/<backend>/env_spec.py`. They are applied by the backend adapter before `import jax`. For how to override them from a config, see [Environment and XLA flags](../02-user-guide/environment-and-xla-flags.md).
 
 | Variable | Default | Where set | Where used | Description |
 |----------|---------|-----------|------------|-------------|
-| `XLA_PYTHON_CLIENT_MEM_FRACTION` | e.g. `.97` in prepare hook | User / hook output | JAX / XLA allocator | Fraction of GPU memory pre-allocated for JAX. |
-| `DUMP_HLO_DIR` | `${PRIMUS_PATH}/output/xla_dump_hlo` (example) | User | XLA via `XLA_FLAGS` composition | Directory for HLO dumps when enabled. |
-| `DUMP_HLO` | `0` | User | Prepare hook → XLA flags | Gate HLO dumping (`1` enables in hook samples). |
+| `XLA_FLAGS` | managed string (see below) | `primus/backends/maxtext/env_spec.py`; may also be image-baked | JAX / XLA compiler | Space-separated XLA compiler flags. Primus **appends** its managed flags to whatever was inherited, so its values win (XLA honors the last occurrence). Setting this in a config `env:` block takes full ownership and skips the managed defaults. |
+| `XLA_FLAGS_APPEND` | (unset) | User (config `env:` or CLI `--env`) | `apply_xla_flags_append` in `primus/core/backend/env_registry.py` | Appended onto `XLA_FLAGS` as the final layer, so it overrides any single managed flag without replacing the rest. Consumed on use. **Preferred override mechanism.** |
+| `XLA_GPU_AUTOTUNE_LEVEL` | `3` | User | `primus/backends/maxtext/env_spec.py` | Parameterizes `--xla_gpu_autotune_level` in the managed string. Must be `>= 1`: at `0` XLA picks a default fp8 GEMM kernel that overflows on fine-grained MoE expert einsums, giving NaN loss on fp8 runs. Defaults to `3` because level `4` adds autotuner correctness checks that intermittently abort compilation on the JAX 0.11.1 / ROCm 10.2 images. Set `4` if fp8 MoE runs show NaN loss (plain fp8 on MI355X is not yet verified at `3`). Under `primus-cli container`, pass it with `--env`; a host `export` is not forwarded. |
+| `XLA_PYTHON_CLIENT_MEM_FRACTION` | `.97` | `env_spec.py` (setdefault) | JAX / XLA allocator | Fraction of GPU memory pre-allocated for JAX. Raised from the JAX default to avoid HSA OOM during multi-node runs. |
+| `TF_CPP_MIN_LOG_LEVEL` | `2` | `env_spec.py` (setdefault) | JAX / TF logging | Suppresses benign JAX/MaxText shutdown errors. |
+| `DUMP_HLO` | `0` | User | `env_spec.py` → `--xla_dump_to` | `1` enables HLO dumping. Prefer this over adding `--xla_dump_to` by hand. |
+| `DUMP_HLO_DIR` | `output/xla_dump_hlo` | User | `env_spec.py` → `--xla_dump_to` | Destination directory when `DUMP_HLO=1`. |
+| `JAX_COORDINATOR_IP` | `MASTER_ADDR` | `env_spec.py` when `NNODES > 1` | `jax.distributed.initialize` | Coordinator host. Left unset on single-node runs so MaxText uses the local single-controller path. |
+| `JAX_COORDINATOR_PORT` | `MASTER_PORT` (`1234`) | `env_spec.py` when `NNODES > 1` | `jax.distributed.initialize` | Coordinator port. |
 
-**Note:** MaxText also propagates many knobs through `XLA_FLAGS` and `LIBTPU_INIT_ARGS` upstream; see MaxText sources for the full list.
+**Managed `XLA_FLAGS` for MaxText** (see `_build_xla_flags` for the authoritative string): `--xla_gpu_memory_limit_slop_factor=95`, `--xla_gpu_reduce_scatter_combine_threshold_bytes=8589934592`, `--xla_gpu_all_gather_combine_threshold_bytes=8589934592`, `--xla_gpu_enable_command_buffer=''`, `--xla_gpu_enable_latency_hiding_scheduler=true`, `--xla_gpu_enable_triton_gemm=false`, `--xla_gpu_enable_cublaslt=true`, `--xla_gpu_autotune_level=3`, `--xla_gpu_enable_all_gather_combine_by_dim=false`.
+
+**Note:** The MaxDiffusion backend declares no XLA defaults; its example configs set `XLA_FLAGS` themselves and are used verbatim. MaxText and JAX also read many additional knobs upstream that Primus does not wrap; see the MaxText sources for those.
+
+---
+
+## 15. SpecForge (ROCm overlay)
+
+SpecForge env, YAML, and CLI live in the [SpecForge configuration reference](../04-technical-guides/specforge/configuration.md). That page lists Primus-owned names (`RUN_ID`, `CONSUMER_STATE_DIR`, `PRIMUS_SPECFORGE_*`, …) and points SpecForge Hydra keys at the SpecForge AMD ROCm tutorial.

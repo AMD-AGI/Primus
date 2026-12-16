@@ -17,6 +17,9 @@ Patches included:
   - rms_norm_patches: Replace RMSNorm with PrimusTurbo implementation
   - aiter_deepbind_patches: Install the aiter mha RTLD_DEEPBIND isolation hook (gfx942/gfx950)
     so the Turbo attention backward binds the pinned aiter::mha_bwd, not TE's stale libmha
+  - dense_mlp_fp4_patches: Route dense SwiGLU MLP through FlyDSL dense MXFP4 mlp_fp4
+  - fused_qkv_rope_patches: Route Megatron fused packed-QKV RoPE through FlyDSL fused_qkv_rope
+  - qk_rmsnorm_rope_patches: Fuse GPT-OSS packed QKV, Q/K RMSNorm and RoPE with FlyDSL
 
 Patch modules are discovered and imported automatically by
 ``primus.backends.megatron.patches``; no explicit imports are required here.

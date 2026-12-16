@@ -19,7 +19,7 @@ the load-balancing aux loss is computed internally and returned. Runtime target 
   baseline additionally needs the optional **rocSHMEM**. Image `rocm/primus:v26.3` is recommended.
 - **Primus-Turbo with MegaMoE**: MegaMoE requires Primus-Turbo
   (`https://github.com/AMD-AGI/Primus-Turbo.git`) at commit
-  **`9b5d3092efcbc087657b233d8e9ae662cee6ec6b` or newer** on `main`. The default image does not ship
+  **`e2d9f1d7285f3e77e9f02bdc2ad802f9322ab5f0` or newer** on `main`. The default image does not ship
   this kernel, so Primus-Turbo must be rebuilt from source. See upstream
   [main README](https://github.com/AMD-AGI/Primus-Turbo/blob/main/README.md) and
   [MegaMoE doc](https://github.com/AMD-AGI/Primus-Turbo/blob/main/docs/README_Mega_MoE.md)
@@ -32,7 +32,7 @@ conflicts. Point it at a commit for reproducibility, or at `main` to track the l
 
 ```bash
 export REBUILD_PRIMUS_TURBO=1                       # trigger the hook
-export PRIMUS_TURBO_REF=9b5d3092efcbc087657b233d8e9ae662cee6ec6b   # min required commit (or main)
+export PRIMUS_TURBO_REF=e2d9f1d7285f3e77e9f02bdc2ad802f9322ab5f0   # min required commit (or main)
 export GPU_ARCHS="gfx950"                           # build only target arch (multiple: semicolon-separated)
 # Optional: custom build dir (default /tmp/primus_turbo_<hostname>)
 # export PRIMUS_TURBO_BUILD_DIR=/tmp/primus_turbo_build
@@ -78,6 +78,16 @@ distributed optimizer wants to overlap, both of which are driven at module / par
 
 The split is purely at the Python/autograd level — the kernels are unchanged.
 
+On gfx1250 each MegaMoE backward stage first waits for the reduce-scatters issued before
+it (`turbo_mega_moe_ordered_grad_reduce`, on by default there; no effect with `overlap_grad_reduce`
+off). A stage's kernels wait for the other ranks while each of their workgroups keeps 278528 B of its
+compute unit's 320 KiB of LDS, which leaves no room for an RCCL workgroup (85472 B) on that GPU. A
+reduce-scatter still queued when a stage starts can therefore not run beside it, and whether a
+rank's GPU starts the stage or the reduce-scatter first depends on how the runtime shares its
+hardware queues between the streams, which differs from rank to rank: one rank spinning in the stage
+and another one in the reduce-scatter wait for each other forever. The wait costs no time (the two
+cannot share the GPU anyway), and reduce-scatters issued after a stage still overlap the backward.
+
 ## Configuration
 
 Enable the fused MegaMoE layer in the training config:
@@ -110,18 +120,37 @@ bumping `_version`.
 
 Not supported on the fp8 path: CUDA-graph capture, which the op itself rejects — the replayed
 forward runs while the op still holds a live symmetric buffer and a cross-rank spin-wait handshake.
+On gfx1250 the mxfp8 experts compute SiLU-SwiGLU without a `glu_linear_offset`: a SiLU config with no
+`activation_func_clamp_value` that sets one raises a `ValueError` when the layer is built.
 
 The following model settings are **required** — MegaMoE asserts on anything else:
 
 ```yaml
 tensor_model_parallel_size: 1           # EP-only, TP=1
 add_bias_linear: false                  # no bias in linear layers
-# gated SwiGLU + SiLU activation
+# gated activation: SwiGLU (SiLU), or quick_geglu (MiniMax-M3's swigluoai)
 ```
 
-Unsupported (each raises an error): sequence-level / global aux loss, z-loss, sinkhorn, and input
-jitter (only the standard `aux_loss` is supported); aux-loss-free expert bias
-(`enable_expert_bias=True` raises `NotImplementedError`).
+`moe_latent_size` works as in Megatron's `MoELayer`: the layer builds the same duplicated
+`fc1_latent_proj` / `fc2_latent_proj`, the router and the shared experts see the full hidden state,
+and the experts run at `moe_latent_size` between the two projections. It takes bf16 experts only
+(`turbo_mega_moe_precision: mxfp8` raises `NotImplementedError`).
+
+Kimi K3 (`model_type: kimi_k3`) keeps `MoELayer` and builds `KimiK3MegaMoE` from its own MoE spec
+instead: the Stable Latent MoE (latent projections and the routed-expert norm before the up
+projection) with `situ` experts. It needs a Primus-Turbo whose MegaMoE computes `situ`
+(`GLUActivation.situ`), bf16 experts (`turbo_mega_moe_precision: bf16`), `use_te_activation_func: true`
+(as the Kimi K3 recipes set it, so the grouped experts compute `situ` too), bf16 and
+`1 < expert_model_parallel_size <= 8`; otherwise building the model raises.
+
+MegaMoE checkpoints the routed experts as one `experts.fc1_weight.weight` and one
+`experts.fc2_weight.weight` tensor, sharded on the expert axis, whereas the grouped experts of the
+DeepEP / alltoall path save a `linear_fc1` / `linear_fc2` weight per expert. A checkpoint saved with
+`use_turbo_mega_moe` on does not load with it off, or the other way round (Kimi K3 included).
+
+Routing features (the load-balancing loss type, z-loss, input jitter, aux-loss-free expert bias) are
+left to the router, as in Megatron's `MoELayer`; of these the layer rejects only sinkhorn load
+balancing (`moe_router_load_balancing_type: sinkhorn`).
 
 ### Router force load balancing (`moe_router_force_load_balancing_type`)
 
@@ -142,7 +171,7 @@ token counts. Measuring under `even` therefore understates MegaMoE's gain; `unif
 balancing (for reproducibility) but preserves the step-to-step shape variation of real training.
 
 The examples below use the rebuild hook (`REBUILD_PRIMUS_TURBO=1
-PRIMUS_TURBO_REF=9b5d3092efcbc087657b233d8e9ae662cee6ec6b`) to build Primus-Turbo from source.
+PRIMUS_TURBO_REF=e2d9f1d7285f3e77e9f02bdc2ad802f9322ab5f0`) to build Primus-Turbo from source.
 
 ### Example 1 — single-node EP8, 4 layers (`primus-cli direct`)
 
@@ -157,7 +186,7 @@ set -e
 export EXP=examples/megatron/configs/MI355X/deepseek_v3-BF16-pretrain.yaml
 # Build Primus-Turbo from source before training (hook)
 export REBUILD_PRIMUS_TURBO=1
-export PRIMUS_TURBO_REF=9b5d3092efcbc087657b233d8e9ae662cee6ec6b
+export PRIMUS_TURBO_REF=e2d9f1d7285f3e77e9f02bdc2ad802f9322ab5f0
 export GPU_ARCHS=gfx950
 
 # Parallelism (EP-only) + fused MegaMoE
@@ -185,9 +214,14 @@ export GPU_ARCHS=gfx950
 
 Same geometry as Example 1, plus TE full-scope CUDA graph capture
 (`--external_cuda_graph True` maps to `cuda_graph_impl="transformer_engine"`; scope `full` is
-normalized to `[]` by Megatron, i.e. capture the whole layer). MegaMoE is fully sync-free — no
-device-to-host sync or CPU-side wait in the expert path — so it captures cleanly and is
-`torch.compile`-friendly.
+normalized to `[]` by Megatron, i.e. capture the whole layer).
+
+> **Not supported with current Primus-Turbo.** Newer Primus-Turbo builds (0.6.1.dev27, shipped in
+> the 2026-12 Primus images) read the dispatched row count back to the host in the MegaMoE dispatch
+> prologue (`.item()`; the source notes that this "keeps the op out of CUDA graphs"). With them,
+> this example fails at capture with `hipErrorStreamCaptureUnsupported` ("operation not permitted
+> when stream is capturing"), and so do `cuda_graph_impl` `local` and `full_iteration`. See
+> [CUDA graphs](./cuda-graphs.md#4-moe-models).
 
 ```bash
 #!/bin/bash
@@ -195,7 +229,7 @@ set -e
 
 export EXP=examples/megatron/configs/MI355X/deepseek_v3-BF16-pretrain.yaml
 export REBUILD_PRIMUS_TURBO=1
-export PRIMUS_TURBO_REF=9b5d3092efcbc087657b233d8e9ae662cee6ec6b
+export PRIMUS_TURBO_REF=e2d9f1d7285f3e77e9f02bdc2ad802f9322ab5f0
 export GPU_ARCHS=gfx950
 
 ./primus-cli direct -- train pretrain --config "$EXP" \

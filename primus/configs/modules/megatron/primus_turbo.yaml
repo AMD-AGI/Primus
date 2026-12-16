@@ -22,6 +22,16 @@ turbo_grouped_gemm_backend: default
 # default and requires a Primus-Turbo grouped GEMM implementation with matching
 # activation and gradient layouts.
 mxfp4_gradient_stochastic_rounding: false
+# Rounding of the E8M0 block scale (Primus-Turbo "UoS" modes):
+# 0 = half ULP, 1 = one ULP, 2 = three-eighths ULP. Unrelated to gradient
+# stochastic rounding above. Turbo builds from before the UoS work read this
+# from PRIMUS_TURBO_MXFP4_SCALE_ROUNDING instead and ignore this option.
+mxfp4_scale_rounding_mode: 0
+
+# Per-module Transformer Engine precision override (Megatron
+# --te-precision-config-file). Used to keep QKVO projections in BF16 while
+# grouped GEMM stays on MXFP4. See TransformerEngineMixedPrecision.md.
+te_precision_config_file: null
 
 # ===== Attention =====
 # operator switch
@@ -56,15 +66,71 @@ turbo_flex_attention_mask_mod: null
 # (score, b, h, q_idx, kv_idx) -> score, applied to the pre-softmax logits.
 # Only read when use_turbo_flex_attention is on.
 turbo_flex_attention_score_mod: null
+# Backend of PrimusTurboAttention (use_turbo_attention), in the format of turbo_gemm_backend above.
+#   default: Primus-Turbo's own choice, or what PRIMUS_TURBO_ATTN_BACKEND says.
+#   flydsl | aiter | triton | ...: one of Primus-Turbo's attention backends (also fp8:triton,other:flydsl);
+#     published as PRIMUS_TURBO_ATTN_BACKEND, over a value set in the environment.
+#   xattention: xAttention's kernels. Experimental: not validated on all hardware; watch the first runs of
+#     a new setup for NaN.
+#     - Precision follows enable_turbo_attention_float8. false: bf16 q/k/v as they are; its backward has an
+#       open issue that returns wrong gradients in a small share of calls. true: per-tensor FP8 (E4M3) q/k/v,
+#       output and output gradient inside the 16-bit model (Primus-Turbo's own FP8 attention is blockwise);
+#       the 16-bit output and dq/dk/dv come straight from the kernels. MI355X (gfx950) has fp8 kernels only,
+#       so enable_turbo_attention_float8 has to be true there.
+#     - Needs the xattention Python module: XATTENTION_ROOT names an xAttention checkout built with
+#       -DBUILD_PYTHON_API=ON and -DGPU_ARCH for this GPU (BUILD_XATTENTION=1 builds it at launch).
+#     - CP 1, sbhd, no attention offload, one head_dim for q/k/v (no multi-latent attention): any
+#       head_dim <= 128 on MI455X (gfx1250), 64 or 128 on MI355X (gfx950). Sink attention works: the
+#       kernels have no sink input, the op applies the sink itself.
+turbo_attention_backend: default
+# turbo_attention_backend: xattention with fp8 only. The backward's dS intermediate is scaled from the
+# maximum the layer's previous backward saw; a dS above the FP8 range turns the gradients into NaN.
+# sync: read the maximum after each backward and redo it if dS did not fit (one host/device
+# synchronization per attention backward). async: no read in the backward; an overflow raises at the
+# next forward pass (one synchronization per microbatch), after its gradients have been used.
+xattention_fp8_ds_guard: sync
+# turbo_attention_backend: xattention with fp8 only. dS may grow by this factor between two steps before
+# it overflows (8 costs under 1 dB).
+xattention_fp8_ds_headroom: 8.0
+# Fuse the packed-QKV split, Q/K RMSNorm and RoPE into one Primus-Turbo FlyDSL op
+# (training, TP=1, SBHD, head_dim supported by the installed Turbo). Layers that do
+# not qualify keep the Megatron path.
+use_turbo_fused_qk_rmsnorm_rope: false
 
 # ===== Parallel Linear =====
 # operator switch
 # use turbo gemm
+# (on gfx1250, fp8_recipe: mxfp8 quantizes only in these linears and in the use_turbo_grouped_gemm experts:
+# TransformerEngine's MXFP8 recipe does not run there)
 use_turbo_gemm: false
+# The dense linears' FP8 / FP4 wgrads (the use_turbo_gemm GEMMs that quantize) accumulate straight into the weights'
+# main_grad instead of a separate add. null follows gradient_accumulation_fusion; true / false set it for these GEMMs
+# alone, e.g. true with gradient_accumulation_fusion: false keeps the BF16 linears (an LM head on hipBLASLt) on their
+# separate add.
+turbo_gemm_wgrad_accum_fusion: null
+# Fuse the dense SwiGLU MLP chain (fc1 + GLU + fc2) into Primus-Turbo's
+# FlyDSL MXFP4 dense MLP op. Analog of turbo_fused_grouped_gemm for G=1.
+# Default off; Llama-3.1-8B opts in from the experiment YAML.
+turbo_fused_gemm: false
 
 # ===== Grouped MLP =====
 # use turbo grouped gemm
 use_turbo_grouped_gemm: false
+# Fuse the grouped MLP chain (fc1 + GLU + fc2, including WGRAD) into Primus-Turbo's
+# fused grouped MLP op.
+turbo_fused_grouped_gemm: false
+# The Turbo grouped-GEMM expert wgrads accumulate straight into the weights' main_grad instead of a
+# separate DDP add (Turbo's fuse_bgrad_accum_pattern). null follows gradient_accumulation_fusion;
+# true / false set it for the grouped experts alone, e.g. true with gradient_accumulation_fusion: false
+# keeps the dense wgrads on their separate add. With turbo_grouped_gemm_backend pinned to FlyDSL on
+# gfx1250, it applies where Primus-Turbo's accumulate gate admits the main_grad (fp32, or bf16 from a
+# Primus-Turbo whose gate takes out_dtype, AMD-AGI/Primus-Turbo#735); other main_grads keep the separate add.
+turbo_grouped_gemm_wgrad_accum_fusion: null
+# Hand the fused grouped MLP its input and output gradient already in FP8 (tensorwise current
+# scaling only): the DeepEP dispatcher quantizes the dispatched tokens before permute, and the
+# combine gradient before un-permute's backward, instead of their topk-times larger permuted
+# copies. Bit-identical. Requires turbo_fused_grouped_gemm and use_turbo_deepep.
+turbo_fp8_permute: false
 # let Turbo grouped GEMMs consume non-aligned expert token counts directly,
 # without TE Fp8Padding/Fp8Unpadding
 turbo_grouped_gemm_without_padding: false
@@ -92,6 +158,29 @@ use_turbo_mega_moe: false
 # The op keeps an internal mxfp8 weight cache and the fp8 path advances a separate generation counter
 # at the optimizer-step boundary to invalidate it (the optimizer may not bump w._version).
 turbo_mega_moe_precision: bf16
+# MegaMoE: the expert wgrads (dW1, dW2) accumulate straight into the weights' main_grad
+# instead of a separate DDP add (Turbo's fuse_wgrad_accum_pattern; gfx1250, bf16 main_grad, Megatron
+# DDP: off under Megatron-FSDP). null follows gradient_accumulation_fusion; true / false set it for
+# the MegaMoE experts alone.
+turbo_mega_moe_wgrad_accum_fusion: null
+# MegaMoE with overlap_grad_reduce (Megatron DDP): each MegaMoE backward stage first waits for the
+# grad reduce-scatters issued before it. Without that the two can deadlock on gfx1250 (MI455X): a
+# stage's kernels keep most of every compute unit's LDS while they wait for the other ranks, so an
+# RCCL kernel cannot run beside them, and whether a rank's GPU starts them before or after a queued
+# reduce-scatter depends on how the runtime shares its hardware queues, which differs between
+# ranks. The wait costs no time. null: on for gfx1250 only; true / false set it for any GPU. No
+# effect with overlap_grad_reduce off.
+turbo_mega_moe_ordered_grad_reduce: null
+
+# ===== MegaUlysses =====
+# Ulysses CP with the QKV / o_proj all-to-alls fused into their GEMMs (GemmA2A / A2AGemm) and, with
+# MLA, the q / kv latents all-gathered into the up-projections (AgGemm / GemmRS). Needs TP=1, a CP
+# group inside one node, a causal mask and no packed sequences; any other setting keeps the stock CP.
+# The CP batch split becomes contiguous and attention runs Turbo's flash_attn_func on the local heads.
+use_turbo_mega_ulysses: false
+# fused | serial (the same attention path with the GEMMs and RCCL collectives in series) |
+# per_head (MLA only: Megatron's per-head q/k/v all-to-all). Only read when use_turbo_mega_ulysses is on.
+turbo_mega_ulysses_impl: fused
 
 # ===== Layer Norm =====
 # operator switch
@@ -100,3 +189,23 @@ use_turbo_rms_norm: false
 # GEMM on Transformer Engine. use_turbo_gemm moves that GEMM to Turbo as well,
 # which costs more than the norm saves on the GPT-OSS-20B shapes.
 use_turbo_norm_te_linear: false
+# [num_warps, num_stages] for Turbo's RMSNorm backward instead of its step-1 autotune.
+# num_warps changes the bits of dx, so the autotune's timing race decides a run's gradient
+# bits; pinning makes runs reproducible. null keeps the autotune.
+turbo_rmsnorm_bwd_config: null
+
+# ===== MoE gather quantization =====
+# EP1/TP1 all-to-all with the fused Turbo MXFP4 grouped MLP, or on gfx1250 the fused MXFP8 one
+# when the installed Primus-Turbo takes the permute's handoff.
+moe_permute_quant_fusion: false
+moe_backward_permute_quant_fusion: false
+# Preserve activation storage across identity expert sorting.
+moe_skip_identity_sort: true
+
+# ===== Cross entropy =====
+# Use Turbo fused cross entropy for TP=1 BF16/FP32 logits when
+# cross_entropy_loss_fusion is enabled. Other cases keep the configured loss.
+use_turbo_cross_entropy: false
+# Allow backward to overwrite contiguous logits with their gradient. Only enable
+# when no other consumer needs the original logits.
+turbo_ce_overwrite_input: false

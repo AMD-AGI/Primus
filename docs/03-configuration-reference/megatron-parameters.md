@@ -61,6 +61,7 @@ models:
 | `rampup_batch_size` | `null` | Optional batch-size ramp schedule string / config. |
 | `decrease_batch_size_if_needed` | `false` | Allow shrinking batch if memory is insufficient. |
 | `check_for_nan_in_loss_and_grad` | `true` | Abort on NaNs in loss or gradients. |
+| `defer_nan_check` | *(removed)* | Removed with its patch; Megatron's own NaN / Inf checks (`check_for_nan_in_loss_and_grad`) still run. Primus no longer reads this key. |
 | `check_for_spiky_loss` | `false` | Detect abnormal loss spikes. |
 | `check_for_large_grads` | `false` | Detect abnormally large gradients. |
 | `make_vocab_size_divisible_by` | `128` | Pads vocabulary size for efficient kernels / partitioning. |
@@ -78,6 +79,8 @@ models:
 | `train_samples` | `null` | Total training samples (when using sample-based training). |
 | `eval_iters` | `32` (`0` in `pre_trainer.yaml`) | Validation iterations per eval. |
 | `eval_interval` | `2000` (`1000` in `pre_trainer.yaml`) | Run validation every this many iterations. |
+| `eval_global_batch_size` | `null` (= `global_batch_size`) | Samples per validation iteration. Lets evaluation read a split the training global batch does not divide. Must be divisible by `eval_micro_batch_size` x data-parallel size (Megatron checks this at startup). |
+| `eval_micro_batch_size` | `null` (= `micro_batch_size`) | Microbatch size during validation; a forward-only pass can often afford a larger one. The loss is token-weighted, so over the same samples it changes only by reduction order. With `dataloader_type: cyclic` Megatron shuffles a set truncated to a multiple of the microbatch size, so a different value can select different validation samples; `single` reads them in order. A value different from `micro_batch_size` is rejected at startup with `turbo_sync_free_moe_stage >= 2`, `tp_comm_overlap` or `cuda_graph_impl: local` / `transformer_engine`: their buffers are sized from `micro_batch_size` at init. |
 | `full_validation` | `false` | Run a full pass over validation data. |
 | `multiple_validation_sets` | `false` | Multiple validation datasets / passes. |
 | `skip_train` | `false` | Only run eval / test, no training updates. |
@@ -122,7 +125,7 @@ models:
 | `inference_rng_tracker` | `false` | Separate RNG tracker for inference FP8. |
 | `fp4` | `null` | FP4 mode; `null` disables. |
 | `fp4_recipe` | `nvfp4` | FP4 recipe name. |
-| `fp4_param` | `false` | Store parameters in FP4. |
+| `fp4_param_gather` | `false` | Store parameters in FP4. |
 | `first_last_layers_bf16` | `false` | Keep first/last layers in BF16 for stability. |
 | `num_layers_at_start_in_bf16` | `1` | Count of early layers forced to BF16 when enabled. |
 | `num_layers_at_end_in_bf16` | `1` | Count of final layers forced to BF16 when enabled. |
@@ -169,7 +172,7 @@ models:
 | `muon_fp32_matmul_prec` | `"medium"` | Muon matmul precision hint. |
 | `muon_num_ns_steps` | `5` | Muon Newton–Schulz iterations. |
 | `muon_tp_mode` | `"blockwise"` | Muon tensor-parallel mode. |
-| `muon_use_nesterov` | `false` | Muon Nesterov momentum. |
+| `muon_nesterov` | `false` | Muon Nesterov momentum. |
 | `muon_split_qkv` | `true` | Split QKV for Muon. |
 | `muon_momentum` | `0.95` | Muon momentum. |
 | `muon_weight_decay` | `0.01` | Muon-specific decay. |
@@ -185,6 +188,7 @@ models:
 | `main_params_dtype` | `fp32` | Dtype for master params. |
 | `exp_avg_dtype` | `fp32` | Optimizer first moment dtype (`fp32`, `fp16`, `fp8`). |
 | `exp_avg_sq_dtype` | `fp32` | Optimizer second moment dtype. |
+| `use_triton_fused_adam` | `true` | Build Adam from `TritonFusedAdam` (Triton kernel with a device-sized grid) instead of TE `FusedAdam`. Matters for TE builds on the generic `multi_tensor_apply` launcher (capped at 320 workgroups per launch); ROCm TE builds with the custom Adam kernel are already uncapped. Precision-aware, capturable and FP8-param paths fall back to TE. Set `false` to keep TE `FusedAdam`. |
 
 ---
 
@@ -209,8 +213,11 @@ models:
 | `overlap_grad_reduce` | `false` | Overlap gradient all-reduce with backward. |
 | `overlap_param_gather` | `false` | Overlap param all-gather (distributed optimizer). |
 | `overlap_param_gather_with_optimizer_step` | `false` | Overlap param gather with optimizer step. |
+| `ddp_head_bucket_size` | `0` | *Primus:* 0 = off. > 0 cuts the first-forward parameters into DDP buckets of this many elements, then ×`ddp_head_bucket_ramp` each, up to the bucket size; the remainder bucket lands at the tail. Any value > 0 changes the layout (the remainder moves to the tail even without a ramp), and a first parameter larger than this size absorbs the ramp cuts. With the per-bucket distributed-optimizer checkpoint format (default), resume only with the same values, or save with `dist_ckpt_optim_fully_reshardable: true`. |
+| `ddp_head_bucket_ramp` | `1.4` | *Primus:* growth factor of the head-bucket ramp (> 1; values near 1 give many small buckets). Used with `ddp_head_bucket_size`; the gather option below works without it. |
+| `ddp_param_gather_after_optimizer` | `0` | *Primus:* 0 = off. With `overlap_param_gather`, dispatch the param all-gathers of the first N bucket groups of each model chunk (dense and expert-parallel groups counted separately), in forward order, at the end of the optimizer step; -1 = all. Refused without `overlap_param_gather` and with `overlap_param_gather_with_optimizer_step`, `warmup_train_steps` > 0, `qk_clip` or `reuse_grad_buf_for_mxfp8_param_ag`. |
+| `optimizer_head_first` | `0` | *Primus:* with `ddp_param_gather_after_optimizer`, step the params of the first N bucket groups of each model chunk (dense and expert-parallel groups counted separately, as for `ddp_param_gather_after_optimizer`) first and dispatch their gathers before stepping the rest, so they run under the rest of the step. Helps when the first forward's parameter all-gathers are exposed right after the optimizer step; where they are already hidden it can cost a little (the optimizer kernels run in two passes). Needs `ddp_param_gather_after_optimizer` -1 or >= N and the precision-aware optimizer writing the model params (no FP8 / NVFP4 main-param handling), with Transformer Engine FusedAdam as the only supported inner optimizer, and without `optimizer_cpu_offload` or a capturable (CUDA-graph) optimizer step. Must be 0 or positive. |
 | `align_param_gather` | `true` | Align param gather for distributed optimizer. |
-| `scatter_gather_tensors_in_pipeline` | `true` | Scatter/gather tensors across PP ranks. |
 | `use_ring_exchange_p2p` | `false` | Ring-exchange P2P for PP. |
 | `local_rank` | `null` | Local rank override (normally from launcher). |
 | `lazy_mpu_init` | `null` | Defer Megatron parallel state init. |
@@ -444,7 +451,7 @@ models:
 | `profile_step_end` | `12` | Last step to profile. |
 | `iterations_to_skip` | `null` | Skip listed iterations in profiling. |
 | `result_rejected_tracker_filename` | `null` | Log rejected samples to this file. |
-| `enable_gloo_process_groups` | `true` | Create auxiliary Gloo groups for CPU-side ops. |
+| `use_gloo_process_groups` | `true` | Create auxiliary Gloo groups for CPU-side ops. |
 | `record_memory_history` | `false` | Record CUDA memory history (debug). |
 | `memory_snapshot_path` | `snapshot.pickle` | Path for memory snapshot dumps. |
 | `disable_profiler_activity_cpu` | `false` | *Primus:* omit CPU activities from profiler traces. |
@@ -464,7 +471,7 @@ models:
 |-----------|---------|-------------|
 | `use_legacy_models` | `false` | Use legacy Megatron model code paths. |
 | `deprecated_use_mcore_models` | `false` | Deprecated flag for Megatron-Core models; prefer current `transformer_impl` + stack. |
-| `model_type` | `gpt` | `gpt` or `mamba` family. |
+| `model_type` | `gpt` | `gpt` or `mamba` family. *Primus:* also model-specific values that `get_model_provider` builds (e.g. `deepseek_v4`, `kimi_k3`, `glm5_next`, `zaya1`, `inkling`); `muse_spark` is the Muse Spark text decoder (set by `muse_spark_base.yaml`; §11.5). |
 | `num_layers` | `24` | Transformer layers (decoder or unified stack). |
 | `encoder_num_layers` | `null` | Encoder depth (encoder–decoder). |
 | `decoder_num_layers` | `null` | Decoder depth. |
@@ -522,7 +529,6 @@ models:
 | `vocab_extra_ids` | `0` | Extra reserved token slots. |
 | `tiktoken_pattern` | `null` | Regex pattern for tiktoken. |
 | `tiktoken_num_special_tokens` | `1000` | Special token count for tiktoken setup. |
-| `tiktoken_special_tokens` | `null` | Serialized special tokens for tiktoken. |
 | `legacy_tokenizer` | `false` | Legacy tokenizer behavior. |
 | `trust_remote_code` | `false` | `trust_remote_code` for Hugging Face tokenizers. |
 
@@ -598,6 +604,8 @@ models:
 | `moe_router_force_load_balancing` | `false` | *Primus:* force load-balanced routing. |
 | `use_deprecated_20241209_moe_layer` | `false` | *Primus:* legacy MoE layer implementation. |
 | `moe_router_force_load_balancing_type` | `even` | *Primus:* Control the force load balancing type for the MoE router. Choices: even, uniform. |
+| `moe_router_triton_gemm` | `false` | *Primus:* run an FP32 router's gating GEMM and its backward on Triton kernels, as accurate as Megatron's FP32 GEMMs (BF16 input and weight, no bias, 16-256 experts, hidden a multiple of 256; other calls keep Megatron's path). Not together with `moe_router_bwd_bf16`. |
+| `moe_router_fwd_flydsl` | *(removed)* | Removed with its gfx1250 FlyDSL kernel; an FP32 router's logits GEMM is Megatron's again unless `moe_router_triton_gemm` is set. Primus no longer reads this key. |
 
 
 ### 10.7 Logit softcapping (Primus / Grok-style)
@@ -633,6 +641,9 @@ models:
 | `use_turbo_grouped_mlp` | *(removed)* | Removed—use `use_turbo_grouped_gemm`. Passing this key now raises an assertion error (`use_turbo_grouped_mlp has been removed; please use use_turbo_grouped_gemm instead`). |
 | `moe_use_fused_router_with_aux_score` | `false` | Fused MoE router with auxiliary scores. |
 | `enable_turbo_attention_float8` | `false` | FP8 path inside Turbo attention (spacing in YAML is normalized to this key). |
+| `turbo_attention_backend` | `default` | Backend of Turbo attention (`use_turbo_attention`). `default` keeps Primus-Turbo's choice (or `PRIMUS_TURBO_ATTN_BACKEND` from the environment). A Primus-Turbo backend (`flydsl`, `aiter`, `triton`, ..., or per precision as `fp8:triton,other:flydsl`) is published as `PRIMUS_TURBO_ATTN_BACKEND`. `xattention` (experimental) runs xAttention's kernels: needs `enable_primus_turbo`, `use_turbo_attention` and an xAttention build (`XATTENTION_ROOT`, or `BUILD_XATTENTION=1`; see [environment variables](./environment-variables.md)); CP 1, no attention offload, one head dim for q/k/v: up to 128 on MI455X (gfx1250), 64 or 128 on MI355X (gfx950). Its precision follows `enable_turbo_attention_float8`: `false` is bf16, whose backward has an open issue that returns wrong gradients in a small share of calls; `true` is per-tensor FP8 (E4M3) q/k/v, output and output gradient inside the 16-bit model. MI355X (gfx950) has FP8 kernels only: set `enable_turbo_attention_float8: true` there. |
+| `xattention_fp8_ds_guard` | `sync` | `turbo_attention_backend: xattention` with FP8 only. `sync` checks after each attention backward that its dS intermediate fit the FP8 range and redoes the backward if not (one host/device synchronization per backward); `async` does not read in the backward, and an overflow raises at the next forward pass (one synchronization per microbatch), after its gradients have been used. |
+| `xattention_fp8_ds_headroom` | `8.0` | `turbo_attention_backend: xattention` with FP8 only. Factor by which dS may grow between two steps before it overflows. |
 | `use_turbo_deepep` | `false` | Turbo DeepEP expert communication. |
 | `turbo_deepep_num_cu` | `32` | DeepEP compute units / channels. |
 | `turbo_deepep_use_comm_stream` | `false` | Use a dedicated communication stream for DeepEP. |
@@ -682,12 +693,50 @@ models:
 | `pp_cost_b` | `null` | `zero-bubble-heuristic` only: backward cost per stage (scalar or list; `null` = default 1000). |
 | `pp_cost_w` | `null` | `zero-bubble-heuristic` only: weight-grad cost per stage (scalar or list; `null` = default 1000). |
 
-`pp_warmup` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
+`pp_warmup`, `light_log_sync`, `light_log_sync_events` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `pp_warmup` | `false` | *Primus:* warm-up PP stages to reduce first-iteration latency. |
+| `light_log_sync` | `false` | *Primus:* per-step logging off the NCCL queue: the `interval-time` timer's barrier and the single-node log forwarding use a gloo group, that timer syncs the compute stream only, and `training_log`'s zero accumulators need no host copy. Other timers are untouched; logged loss, lr and grad norm are unchanged. Requires `enable_gloo_process_groups`. |
+| `light_log_sync_events` | `false` | *Primus:* requires `light_log_sync`. `training_log` is written one step late from asynchronous device-to-host copies; the interval time is the GPU time between CUDA events (rank-local). The logging itself adds no host sync, but Megatron's learning-rate reduction over the model-parallel group (`all_reduce` then `.item()`; skipped when TP=PP=1) and `train()`'s per-step `optimizer.get_loss_scale().item()` still do. Refused with MoE, MTP, the DSA indexer loss and RL steps. |
 | `dump_pp_data` | `false` | *Primus:* dump PP tensors for debugging. |
+
+### 11.5 Muse Spark (`models/megatron/muse_spark/muse_spark_base.yaml`)
+
+These settings (YAML keys in `muse_spark_base.yaml`) apply only to a Muse Spark model (`model_type: muse_spark`). `muse_spark` is one of the Primus values of `model_type` (row `model_type` in §10.1, next to `deepseek_v4`, `kimi_k3`, `glm5_next`, `zaya1` and `inkling`), beside the `gpt` / `mamba` of §10.1; `muse_spark_base.yaml` sets it, so a Muse Spark preset gets it by `extends`.
+
+Vocabulary padding: a Muse Spark model does not read `make_vocab_size_divisible_by` (§2). Its embedding and output layers have `vocab_size` rounded up to a multiple of 64 rows at every TP (202048 for the released model), the same rule as the native converter. The `muse_spark_vocab` patch sets Megatron's padded vocabulary size that way, so the converted checkpoint has the same embedding shape at every TP. The vocabulary-parallel layers also need the rows to divide by TP (202048 = 2^6 x 7 x 11 x 41). TP must also divide the 16 query groups, so the usable TPs are 1, 2, 4, 8 and 16 (both checks pass); Megatron's query-group check refuses another TP (e.g. 3, 6 or 12) before the vocabulary is sized. A refusal from a Muse Spark patch stops the run with `SystemExit` (the `ValueError` is its cause). Training at TP 2 is tested; for the TP a converted checkpoint is tested to load at, see §11.6.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `muse_spark_skip_memory_check` | `false` | *Primus:* `true` skips the `before_train` check that fails fast when weights + grads + optimizer states per GPU exceed GPU memory. A string value follows the rule given under the table. |
+| `muse_spark_turbo_deepep_internode` | `false` | *Primus:* Turbo DeepEP (`use_turbo_deepep`) runs only inside one node unless Primus-Turbo is built with rocSHMEM. When an expert group (expert TP x EP consecutive ranks) spans nodes, because it is larger than the ranks of a node or the ranks per node are not a multiple of it (e.g. EP 3 or 6 with 8 ranks per node; ranks per node is `WORLD_SIZE / NNODES`, else `WORLD_SIZE` on one node, else `GPUS_PER_NODE`), Muse Spark turns DeepEP off and uses the `alltoall` dispatcher, with a warning. Set `true` to keep DeepEP across nodes with a rocSHMEM build. At EP >= 16, `turbo_deepep_num_cu` must be <= 32. |
+| `muse_spark_fused_post_expert_norm` | `true` | *Primus:* run the per-expert `post_expert_norm` (input-scaled RMSNorm) and the routing-prob multiply as one Triton kernel per pass (`transformer/muse_spark/post_expert_norm.py`) on GPU, with the eager path's bf16 roundings. It keeps only the expert output, the norm weight, the probs and one fp32 value per row for the backward. The same kernel runs the input-scaled post-MoE norm of the gated residual. `false` runs the eager norm modules and the multiply. |
+| `muse_spark_fused_attn_norm` | `true` | *Primus:* run the weightless attention norms (the attention `post_norm`, the per-head `o_norm` and the Q / K norms) with the same Triton kernel (a constant zero weight, no probs, no weight gradient) on GPU. `false` runs the eager fp32 formula. It is independent of `muse_spark_fused_post_expert_norm`. |
+| `muse_spark_fused_centered_norm` | `true` | *Primus:* run the centered `(1 + w)` RMSNorms (the input and pre-MLP norms and the MoE `pre_expert_norm`) as one forward and one backward kernel on GPU (`transformer/muse_spark/centered_norm.py`): Primus-Turbo's `rmsnorm` (`zero_centered=True`, deterministic weight gradient) when it is installed, else Primus's Triton RMSNorm. `false` runs the eager fp32 formula. |
+
+`muse_spark_skip_memory_check`, `muse_spark_turbo_deepep_internode`, `muse_spark_fused_post_expert_norm`, `muse_spark_fused_attn_norm` and `muse_spark_fused_centered_norm` are booleans. A string is true for `1` / `true` / `yes` / `on` and false for `0` / `false` / `no` / `off` (any case, surrounding whitespace ignored); an empty or unset value means the key's default (so the fused-kernel keys stay on). Any other value (e.g. a `ture` typo, `2`) stops the run with a `ValueError`.
+
+The Muse Spark example configs set `PRIMUS_TE_GEMM_WORKSPACE_MIB: "512"` in their `env:` block. The base patch `megatron.te.hipblaslt_gemm_workspace` (`te_patches/hipblaslt_workspace_patches.py`) reads it and enlarges TE's hipBLASLt GEMM workspace, which the large-K / small-N GEMMs of the latent MoE need on gfx950 ("HIPBLASLT Error: 6"). Muse Spark adds no workspace code of its own.
+
+A Muse Spark patch that rejects a setting (the fused Turbo router, the memory check, an a2a+p2p CP layout, ...) stops the run with `SystemExit` and the reason; the patch runner does not log it and continue.
+
+### 11.6 Muse Spark checkpoint conversion (`sft_trainer` / `post_trainer`)
+
+The post-training hook `runner/helpers/hooks/train/posttrain/megatron/01_convert_checkpoints.py` finds a Muse Spark checkpoint by the `architectures` / `model_type` of `<hf_path>/config.json` and runs `primus/backends/megatron/checkpoint/native_loader_muse_spark_text.py` (a thin entry point; the code is in `native_loader_muse_spark.py`). For Muse Spark the converter writes a torch_dist checkpoint. Limitations of this path:
+
+- The HF source (`hf_path`, else `tokenizer_model`) must be a local HF directory. The hook does not download a Hub id; a Hub id falls back to Megatron-Bridge, which has no Muse Spark model.
+- The converter runs in one process. It builds the model with TP=PP=EP=1 and keeps the weights in host memory (CPU), then saves a `torch_dist` checkpoint, which Megatron reshards on load to the training layout (tested layout: a 4-layer cut of the released checkpoint, converted by the posttrain hook and fine-tuned with `primus-cli direct -- train posttrain` from the MI355X SFT example on one node at TP 1 / EP 8; loading a converted checkpoint at TP > 1 is not yet tested). It still needs one visible GPU: Megatron's argument module imports `mamba_ssm`, which reads the GPU at import, and the router allocates its small expert-bias buffers on the current device. It does not run on a GPU-less login node.
+- The converter copies the weights into the built model one decoder layer at a time, so host RAM holds one copy of the model plus one layer (about 2 bytes per parameter in bf16 / fp16, about 4 in fp32), not a second full state dict. The torch_dist save writes each expert's `linear_fc1` as one shard (the same global tensor), so the save copies no weights. Before the build, the converter compares this need (plus 5 %) with the host's available memory (`MemAvailable`, or the cgroup limit when lower) and stops with an error when it does not fit. The full model (822B parameters, the checkpoint's count; 816B is the release name) needs about 1.5 TiB (1.64 TB) in bf16, plus the 5 % margin. The optional `sft_trainer` / `post_trainer` param `native_ckpt_max_params` (a positive integer parameter count; the hook passes it to the converter) adds a cap on the estimated parameter count; it is unset by default.
+- The Megatron checkpoint is finished when it has `latest_checkpointed_iteration.txt` (Megatron writes it last). The hook skips the conversion only then; it converts again into a directory without it. While it converts, the converter keeps a marker `.muse_spark_conversion_in_progress` (host and process id) in the output directory, touches it every 60 s, and removes it after the save. The torch_dist checkpoint is written into `<checkpoint>/release/`, then the tracker names `release`. On a rerun, it removes a tracker-less `release/` only when that marker belongs to a killed conversion: a process of the same host that no longer runs, or another host's marker whose heartbeat has not moved for 900 s on the file server's clock (never when that clock cannot be read). It does so only after its argument and memory checks passed. It refuses a finished checkpoint (a tracker naming `release`), a directory with another checkpoint (a tracker naming an iteration, or an `iter_*` directory), a directory that another running conversion is writing, and any other tracker-less `release/` (remove it by hand).
+- In a multi-node job, the hook's other nodes follow node 0's Muse Spark conversion through the converter's marker (`wait_for_hook_conversion`), not the hook's 600 s timeout of the other families. They wait as long as the marker keeps changing (node 0 touches it every 60 s; hours at full size). They measure that on their own monotonic clock, not against file times. They finish when the hook's `<checkpoint>.done` and the checkpoint's `latest_checkpointed_iteration.txt` exist and node 0's `<checkpoint>.converting.lock` (the hook's lock file) is gone. They print a progress line every 10 minutes on their own node. They stop at once when node 0's conversion writes its failure record `<checkpoint>.failed` (also for a refusal before the lock is seen, e.g. the memory check). A record already there when a node starts waiting counts at once only if it carries this launch's id (the optional `PRIMUS_CONVERT_RUN_ID`, one new value per launch on every node, set by you) and was written less than 1800 s ago. That age is the record's mtime against the mtime of a file written now in the same directory (the file server's clock); when that directory cannot be written, the record does not count (see [environment variables](environment-variables.md#2-primus-core)). They also stop with an error when node 0's lock is gone for 60 s without a finished checkpoint (the conversion failed), when node 0's marker has not changed for 900 s (node 0 was killed), or when node 0 has not started (its `.converting.lock` and a new marker) within 1800 s. A killed run's leftover marker or `.done` does not count. Converting first and setting `pretrained_checkpoint` skips the conversion on every node.
+- When the fine-tune's `num_layers` is below the HF checkpoint's (for example `--num_layers 4` against the released 62-layer checkpoint), the family's prepare step passes the depth to the converter (`convert(num_layers=...)`). The converter converts only the first layers into `<hf dir name>_native_<format>_layers<N>` and records the depth in `<checkpoint>.muse_spark_layers`. A checkpoint recorded at another depth is not reused. A `num_layers` above the checkpoint's is refused before the conversion. A HF checkpoint that already has only those layers also works (no cut).
+- `MuseSparkForConditionalGeneration` checkpoints (and `model_type` `muse_spark` / `muse_spark_text`) are routed to this converter, which converts the text decoder (the vision and audio tower weights are skipped, with a log line). The family is registered in `primus/backends/megatron/checkpoint/native_families/muse_spark.py` (the native converter's family registry); `python -m primus.backends.megatron.checkpoint.native_registry` lists it with its option `native_ckpt_max_params`.
+- The conversion dtype is `native_ckpt_dtype` when set, else the top-level `torch_dtype`, else `text_config`'s `dtype` / `torch_dtype`, else the top-level `dtype` (transformers >= 4.56 writes `dtype`), else bf16. When the top-level `torch_dtype` and `text_config`'s dtype differ, the hook stops and asks for `native_ckpt_dtype`.
+- Node 0 writes `<checkpoint>.started` (this launch's id) when it takes the lock. A node that starts waiting after node 0 already failed and removed its lock (for example in the convert-phase patches, before the converter runs) reads it and stops within 60 s instead of 1800 s. Any failure inside the converter's `convert()` writes `<checkpoint>.failed`.
+- The vision tower, `vision_adapter`, `vision_projection` and the audio tower are not ported. Their tensors (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`, `model.audio_tower.*`) are logged with their count and not converted. Any other HF tensor the converter does not map fails the conversion.
+
 
 ---
 
@@ -816,10 +865,12 @@ models:
 | `output_bert_embeddings` | `false` | Return BERT pooled embeddings. |
 | `bert_embedder_type` | `megatron` | `megatron` or `huggingface` embedder. |
 | `flash_decode` | `false` | Flash decode kernels for incremental generation. |
-| `enable_cuda_graph` | `false` | Capture CUDA graphs for inference. |
-| `cuda_graph_warmup_steps` | `3` | Warm-up steps before capturing graphs. |
-| `external_cuda_graph` | `false` | External graph provider hooks. |
-| `cuda_graph_scope` | `full` | Graph scope (`full` or `attn`). |
+| `cuda_graph_impl` | `none` | CUDA (HIP) graph implementation for training: `none`, `local`, `transformer_engine`, or `full_iteration`. See [CUDA graphs](../04-technical-guides/cuda-graphs.md). |
+| `cuda_graph_modules` | `[]` | Per-layer capture coverage for `local` / `transformer_engine`: any of `attn`, `mlp`, `moe`, `moe_router`, `moe_preprocess`, `mamba`; empty captures whole layers. Set `cuda_graph_scope: null` when you set this. |
+| `cuda_graph_warmup_steps` | `3` | Eager steps before graphs are captured. |
+| `enable_cuda_graph` | `false` | Deprecated alias for `cuda_graph_impl: local`. |
+| `external_cuda_graph` | `false` | Deprecated alias for `cuda_graph_impl: transformer_engine`. |
+| `cuda_graph_scope` | `full` | Deprecated name of `cuda_graph_modules` (`full` = whole layer). Must be `null` when `cuda_graph_modules` is set. |
 | `inference_max_requests` | `8` | Max concurrent requests. |
 | `inference_max_seq_length` | `2560` | Max prefill + decode tokens per request. |
 

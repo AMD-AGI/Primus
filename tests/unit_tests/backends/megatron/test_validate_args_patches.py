@@ -37,6 +37,10 @@ def validate_args(args, defaults={}):
     if getattr(args, "fp4", False):
         raise ValueError("--fp4-format requires Transformer Engine >= 2.7.0.dev0 for NVFP4BlockScaling support.")
 
+    assert not (
+        args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == 'te'
+    ), "Transformer Engine cross entropy loss fusion is disabled due to stability issues."
+
     args._validate_args_called = True
 '''
 
@@ -132,6 +136,8 @@ def _make_args(**overrides):
         decoder_first_pipeline_num_layers=None,
         decoder_last_pipeline_num_layers=None,
         decoder_pipeline_manual_split_list=None,
+        cross_entropy_loss_fusion=False,
+        cross_entropy_fusion_impl="native",
         _validate_args_called=False,
         _entered_pipeline_split_block=False,
     )
@@ -339,6 +345,41 @@ class TestEndToEnd:
         assert len(rocm_calls) == 1
         assert result is args
 
+    def test_source_patches_stack(self, monkeypatch):
+        """A source patch applied after another one still finds its fragment (MXFP4 with TE CE)."""
+        _install_fake_megatron(monkeypatch)
+        _silence_logging(monkeypatch)
+        monkeypatch.setattr(
+            "primus.backends.megatron.patches.args.rocm_arg_validation.validate_args_on_rocm",
+            lambda args: None,
+        )
+
+        from primus.backends.megatron.patches.args.validate_args_patches import (
+            patch_validate_args,
+            patch_validate_args_fp4,
+            patch_validate_args_pipeline_split,
+            patch_validate_args_te_cross_entropy,
+        )
+
+        ctx = _make_ctx()
+        patch_validate_args(ctx)
+        patch_validate_args_pipeline_split(ctx)
+        patch_validate_args_fp4(ctx)
+        patch_validate_args_te_cross_entropy(ctx)
+
+        import megatron.training.arguments as megatron_args
+
+        args = _make_args(
+            fp4=True,
+            decoder_pipeline_manual_split_list=[4, 4],
+            cross_entropy_loss_fusion=True,
+            cross_entropy_fusion_impl="te",
+        )
+        megatron_args.validate_args(args)
+
+        assert args._entered_pipeline_split_block is False
+        assert args._validate_args_called is True
+
 
 class TestFp4NativeTeAutocastTurboGemmGuard:
     """``validate_args_on_rocm`` rejects TE-native FP4 autocast + Turbo GEMM linears.
@@ -406,3 +447,18 @@ class TestFp4NativeTeAutocastTurboGemmGuard:
             fp4_use_native_te_autocast=True,
             transformer_impl="local",
         )
+
+
+def test_validate_args_on_rocm_checks_mxfp8_on_gfx1250(monkeypatch):
+    """MXFP8 on gfx1250 without a Primus-Turbo GEMM is refused by the ROCm argument validation."""
+    _install_fake_megatron(monkeypatch)
+
+    import primus.core.utils.gpu_arch as gpu_arch
+    from primus.backends.megatron.patches.args.rocm_arg_validation import (
+        validate_args_on_rocm,
+    )
+
+    monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: True)
+    monkeypatch.setenv("NVTE_ROCM_ENABLE_MXFP8", "1")
+    with pytest.raises(ValueError, match="fp8_recipe=mxfp8 on gfx1250"):
+        validate_args_on_rocm(_make_args(fp8="e4m3", fp8_recipe="mxfp8"))

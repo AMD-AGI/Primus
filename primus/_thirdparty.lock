@@ -10,19 +10,19 @@
       "name": "Megatron-LM",
       "path": "third_party/Megatron-LM",
       "url": "https://github.com/NVIDIA/Megatron-LM.git",
-      "commit": "d3528a21301db2d12e92912b3ec025dc8a2ed4d6"
+      "commit": "4b4acac9a1d28ea6829c8d4f566d75698a21249d"
     },
     {
       "name": "maxtext",
       "path": "third_party/maxtext",
       "url": "https://github.com/ROCm/maxtext.git",
-      "commit": "b47d74bf4ef860c6cbd0fe5e4705c362ba360dbe"
+      "commit": "57de8f3d78df8b1ec1226fe4203a7ac68cb316cc"
     },
     {
       "name": "Emerging-Optimizers",
       "path": "third_party/Emerging-Optimizers",
       "url": "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git",
-      "commit": "93d9eb3a6c899b50de73992826451fba3ab6adfb"
+      "commit": "1f29ffd2acbf047f3dd3efdd8e9469d9305a8f77"
     },
     {
       "name": "Megatron-Bridge",
@@ -52,7 +52,13 @@
       "name": "Automodel",
       "path": "third_party/Automodel",
       "url": "https://github.com/NVIDIA-NeMo/Automodel.git",
-      "commit": "44f2acdee1628b8a5a5acb35ada6ed8c539a22e4"
+      "commit": "d7ada67a3b977a0306cc8704351c72252cf213e5"
+    },
+    {
+      "name": "HunyuanWorld-Mirror-rocm",
+      "path": "third_party/HunyuanWorld-Mirror-rocm",
+      "url": "https://github.com/Tencent-Hunyuan/HunyuanWorld-Mirror.git",
+      "commit": "c61300e47ce06db2f02c8e2551aae68be7ae3a0b"
     }
   ]
 }

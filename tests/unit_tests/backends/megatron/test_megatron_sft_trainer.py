@@ -64,8 +64,8 @@ def _stub_sft_runtime_and_forward_step(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.parametrize(
     ("model_type", "expected_provider_kwargs"),
     [
-        pytest.param("gpt", {}, id="gpt-default-provider"),
-        pytest.param("mamba", {"model_type": "mamba"}, id="non-gpt-provider"),
+        pytest.param("gpt", {"model_type": "gpt"}, id="gpt-provider"),
+        pytest.param("mamba", {"model_type": "mamba"}, id="mamba-provider"),
     ],
 )
 def test_train_selects_model_provider_by_model_type(
@@ -138,8 +138,73 @@ def test_create_sft_datasets_provider_uses_runtime_args(monkeypatch: pytest.Monk
             "seed": 123,
             "enable_packed_sequences": False,
             "bridge_compat_inline_bos": False,
+            # Packing-only knob, forwarded unconditionally so the call shape does
+            # not depend on its value. build_train_valid_test_datasets names it and
+            # drops it on the unpacked path -- see the leak test below.
+            "segment_align": 1,
         }
     ]
+
+
+def test_segment_align_does_not_leak_into_hf_load_dataset(monkeypatch: pytest.MonkeyPatch):
+    """``segment_align`` must not reach ``SFTDataset``'s ``**kwargs``.
+
+    ``build_train_valid_test_datasets`` forwards its surplus ``**kwargs`` to the
+    dataset class, and ``SFTDataset`` hands them straight to HuggingFace
+    ``load_dataset(dataset_name, split=split, **kwargs)``, which rejects unknown
+    builder-config keys. ``segment_align`` is accepted only by
+    ``PackedSFTDataset``, so on the unpacked path it must be consumed by the
+    builder rather than passed down. Without that, every unpacked SFT run against
+    a Hub dataset dies at train-set construction -- and the local-``.jsonl`` path
+    hides it, because that branch never calls ``load_dataset``.
+    """
+    from primus.backends.megatron.sft import dataset as sft_dataset
+
+    seen = []
+
+    class FakeSFTDataset:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+
+    monkeypatch.setattr(sft_dataset, "SFTDataset", FakeSFTDataset)
+
+    sft_dataset.build_train_valid_test_datasets(
+        dataset_name="my-org/my-sft-dataset",
+        tokenizer="TOKENIZER",
+        max_seq_length=2048,
+        train_val_test_num_samples=[100, 0, 0],
+        enable_packed_sequences=False,
+        segment_align=128,
+    )
+
+    assert len(seen) == 1
+    assert "segment_align" not in seen[0]
+
+
+def test_segment_align_reaches_the_packed_dataset(monkeypatch: pytest.MonkeyPatch):
+    """The other half of the contract: when packing is on it must be forwarded."""
+    from primus.backends.megatron.sft import dataset as sft_dataset
+    from primus.backends.megatron.sft import packing as sft_packing
+
+    seen = []
+
+    class FakePackedSFTDataset:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+
+    monkeypatch.setattr(sft_packing, "PackedSFTDataset", FakePackedSFTDataset)
+
+    sft_dataset.build_train_valid_test_datasets(
+        dataset_name="my-org/my-sft-dataset",
+        tokenizer="TOKENIZER",
+        max_seq_length=2048,
+        train_val_test_num_samples=[100, 0, 0],
+        enable_packed_sequences=True,
+        segment_align=128,
+    )
+
+    assert len(seen) == 1
+    assert seen[0]["segment_align"] == 128
 
 
 def test_run_sft_pretrain_uses_new_megatron_entrypoint_signature(monkeypatch: pytest.MonkeyPatch):
@@ -201,6 +266,40 @@ def test_run_sft_pretrain_uses_new_megatron_entrypoint_signature(monkeypatch: py
         "extra_args_provider": None,
         "store": "STORE",
     }
+
+
+def test_run_sft_pretrain_builds_run_config_for_cfg_container_api(monkeypatch: pytest.MonkeyPatch):
+    import primus.backends.megatron.training.run_config as run_config_mod
+
+    calls = []
+
+    model_type = SimpleNamespace(encoder_or_decoder="ENCODER_OR_DECODER")
+    monkeypatch.setitem(sys.modules, "megatron.core.enums", types.SimpleNamespace(ModelType=model_type))
+    monkeypatch.setitem(sys.modules, "megatron.training", types.SimpleNamespace())
+    monkeypatch.setattr(sft_runtime, "log_rank_0", lambda *args, **kwargs: None)
+    monkeypatch.setattr(run_config_mod, "build_run_config", lambda: "RUN_CONFIG")
+
+    def fake_pretrain(
+        cfg_container, train_valid_test_datasets_provider, model_type_arg, forward_step, **kwargs
+    ):
+        calls.append(
+            (cfg_container, train_valid_test_datasets_provider, model_type_arg, forward_step, kwargs)
+        )
+
+    datasets_provider = object()
+    model_provider = object()
+    forward_step = object()
+
+    sft_runtime.run_sft_pretrain(
+        pretrain_fn=fake_pretrain,
+        datasets_provider=datasets_provider,
+        model_provider=model_provider,
+        forward_step=forward_step,
+    )
+
+    assert len(calls) == 1
+    assert calls[0][:4] == ("RUN_CONFIG", datasets_provider, model_type.encoder_or_decoder, forward_step)
+    assert calls[0][4]["model_provider"] is model_provider
 
 
 def test_run_sft_pretrain_falls_back_to_direct_pretrain_call(monkeypatch: pytest.MonkeyPatch):

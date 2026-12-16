@@ -372,6 +372,148 @@ test_env_defaults() {
 }
 
 # ============================================================================
+# Test 11: MI350X GPU env file
+# ============================================================================
+test_mi350x_env_file() {
+    echo "Test 11: MI350X GPU env file"
+
+    result=$(bash -c "
+        export MASTER_ADDR=localhost MASTER_PORT=1234 NNODES=1 NODE_RANK=0 GPUS_PER_NODE=8
+        export PRIMUS_SKIP_VALIDATION=1
+        export PRIMUS_GPU_MODEL=MI350X
+        source '$PROJECT_ROOT/runner/helpers/envs/primus-env.sh' >/dev/null
+        [[ \"\$RCCL_WARP_SPEED_AUTO\" == 0 ]] && echo PASS || echo FAIL
+    " 2>/dev/null)
+    if echo "$result" | grep -q PASS; then
+        assert_pass "MI350X.sh disables RCCL WarpSpeed"
+    else
+        assert_fail "MI350X.sh disables RCCL WarpSpeed"
+    fi
+}
+
+# ============================================================================
+# Test 12: HIP_VISIBLE_DEVICES selection is preserved
+# ============================================================================
+test_hip_visible_devices() {
+    echo "Test 12: HIP_VISIBLE_DEVICES selection is preserved"
+
+    result=$(bash -c "
+        unset HIP_VISIBLE_DEVICES
+        export MASTER_ADDR=localhost MASTER_PORT=1234 NNODES=1 NODE_RANK=0 GPUS_PER_NODE=4
+        export PRIMUS_SKIP_VALIDATION=1
+        source '$PROJECT_ROOT/runner/helpers/envs/primus-env.sh' >/dev/null
+        [[ \"\$HIP_VISIBLE_DEVICES\" == '0,1,2,3' ]] && echo PASS || echo FAIL
+    " 2>/dev/null)
+    if echo "$result" | grep -q PASS; then
+        assert_pass "Unset HIP_VISIBLE_DEVICES defaults to 0..GPUS_PER_NODE-1"
+    else
+        assert_fail "Unset HIP_VISIBLE_DEVICES defaults to 0..GPUS_PER_NODE-1"
+    fi
+
+    result=$(bash -c "
+        export HIP_VISIBLE_DEVICES=2
+        export MASTER_ADDR=localhost MASTER_PORT=1234 NNODES=1 NODE_RANK=0 GPUS_PER_NODE=1
+        export PRIMUS_SKIP_VALIDATION=1
+        source '$PROJECT_ROOT/runner/helpers/envs/primus-env.sh' >/dev/null
+        [[ \"\$HIP_VISIBLE_DEVICES\" == '2' ]] && echo PASS || echo FAIL
+    " 2>/dev/null)
+    if echo "$result" | grep -q PASS; then
+        assert_pass "Preset HIP_VISIBLE_DEVICES is kept"
+    else
+        assert_fail "Preset HIP_VISIBLE_DEVICES is kept"
+    fi
+}
+
+# ============================================================================
+# Test 13: CK v3 attention forward in deterministic mode is disabled on gfx950 only
+# ============================================================================
+test_deterministic_ck_fwd_v3() {
+    echo "Test 13: Deterministic CK v3 forward per GPU model"
+
+    local spec model deterministic expected value
+    for spec in MI355X:1:0 MI350X:1:0 MI300X:1:unset MI355X:0:unset; do
+        IFS=: read -r model deterministic expected <<< "$spec"
+        value=$(bash -c "
+            unset NVTE_CK_USES_FWD_V3
+            export MASTER_ADDR=localhost MASTER_PORT=1234 NNODES=1 NODE_RANK=0 GPUS_PER_NODE=8
+            export PRIMUS_SKIP_VALIDATION=1 PRIMUS_GPU_MODEL=$model PRIMUS_DETERMINISTIC=$deterministic
+            source '$PROJECT_ROOT/runner/helpers/envs/primus-env.sh' >/dev/null
+            echo \"\${NVTE_CK_USES_FWD_V3:-unset}\"
+        " 2>/dev/null | tail -n1)
+        if [[ "$value" == "$expected" ]]; then
+            assert_pass "$model PRIMUS_DETERMINISTIC=$deterministic -> NVTE_CK_USES_FWD_V3=$expected"
+        else
+            assert_fail "$model PRIMUS_DETERMINISTIC=$deterministic -> NVTE_CK_USES_FWD_V3=$value (expected $expected)"
+        fi
+    done
+}
+
+# ============================================================================
+# Test 14: pythonpath_put_first (used by --pythonpath_first)
+# ============================================================================
+test_pythonpath_first() {
+    echo "Test 14: pythonpath_put_first"
+
+    local value
+    # Paths go first; a run of the same entries already in PYTHONPATH is moved, not repeated; the other entries keep
+    # their order, an empty last entry included.
+    value=$(bash -c "
+        source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
+        export PYTHONPATH='/tp:/first/a:/first/b:/root:/site:'
+        pythonpath_put_first '/first/a:/first/b'
+        echo \"\$PYTHONPATH\"
+    ")
+    if [[ "$value" == "/first/a:/first/b:/tp:/root:/site:" ]]; then
+        assert_pass "pythonpath_put_first moves an existing copy to the front without a duplicate"
+    else
+        assert_fail "pythonpath_put_first gave: $value"
+    fi
+
+    value=$(bash -c "
+        source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
+        export PYTHONPATH='/root:/site:'
+        pythonpath_put_first ''
+        echo \"\$PYTHONPATH\"
+    ")
+    if [[ "$value" == "/root:/site:" ]]; then
+        assert_pass "pythonpath_put_first with no paths leaves PYTHONPATH unchanged"
+    else
+        assert_fail "pythonpath_put_first with no paths gave: $value"
+    fi
+
+    value=$(bash -c "
+        source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
+        unset PYTHONPATH
+        pythonpath_put_first '/first/a:/first/b'
+        echo \"\$PYTHONPATH\"
+    ")
+    if [[ "$value" == "/first/a:/first/b" ]]; then
+        assert_pass "pythonpath_put_first on an empty PYTHONPATH adds no empty entry"
+    else
+        assert_fail "pythonpath_put_first on an empty PYTHONPATH gave: $value"
+    fi
+
+    # An empty entry is the working directory: it survives when the moved copy was the only other entry.
+    local input expected
+    for case in "/first:|/first:" ":/first|/first:" ":/a|/first::/a" "/first|/first" "|/first"; do
+        input="${case%%|*}"
+        expected="${case#*|}"
+        value=$(bash -c "
+            source '$PROJECT_ROOT/runner/helpers/envs/path_utils.sh'
+            export PYTHONPATH='$input'
+            pythonpath_put_first '/first'
+            echo \"\$PYTHONPATH\"
+        ")
+        if [[ "$value" == "$expected" ]]; then
+            assert_pass "pythonpath_put_first keeps empty entries: '$input' -> '$expected'"
+        else
+            assert_fail "pythonpath_put_first: '$input' gave '$value', expected '$expected'"
+        fi
+    done
+}
+
+
+# ============================================================================
 # Run all tests
 # ============================================================================
 echo "=========================================="
@@ -389,6 +531,10 @@ test_gpu_detection
 test_loading_order
 test_missing_base_env
 test_env_defaults
+test_mi350x_env_file
+test_hip_visible_devices
+test_deterministic_ck_fwd_v3
+test_pythonpath_first
 
 echo ""
 echo "=========================================="
