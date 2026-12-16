@@ -216,6 +216,29 @@ def _log_rank_0(message: str) -> None:
 # --------------------------------------------------------------------------------------------- refusals
 
 
+def _refuse_meta_at_pp1(sharding: str, cp: int, tp: int, lora: bool, quantized: bool) -> None:
+    """``build: meta`` without pipeline parallelism (the parity opt-in) is validated for FSDP2 sharding of the plain model only."""
+    where = f"{SECTION}.build: meta (parallelism.pp_size: 1)"
+    why = {
+        "sharding: " + sharding: sharding
+        in ("ddp", "zero1"),  # the DDP wrapper hides the module the build marks
+        "context parallelism (parallelism.sp_size %d)" % cp: cp > 1,
+        "tensor parallelism (parallelism.tp_size %d)" % tp: tp > 1,
+        "LoRA (primus_diffusion_lora.rank > 0): the adapter modules are renamed and their init is not the seeded one": lora,
+        "a low-precision linear or attention backend": quantized,
+    }
+    for reason, hit in why.items():
+        if hit:
+            raise ValueError(f"{where} is refused with {reason}: not validated (use build: auto or full)")
+    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    if CompileConfig.from_options().enable:
+        raise ValueError(
+            f"{where} is refused with {COMPILE}.enable: true: not validated (use build: auto or full)"
+        )
+
+
 def validate_pp(
     pp: int,
     sharding: str,
@@ -235,6 +258,8 @@ def validate_pp(
             raise ValueError(
                 f"{SECTION}.{', '.join(set_keys)} set without pipeline parallelism: they need parallelism.pp_size > 1"
             )
+        if options.explicit(f"{SECTION}.build") and build_mode() == "meta":
+            _refuse_meta_at_pp1(sharding, cp, tp, lora, quantized)
         return
     where = f"parallelism.pp_size: {pp}"
     cfg = PpConfig.from_options()
