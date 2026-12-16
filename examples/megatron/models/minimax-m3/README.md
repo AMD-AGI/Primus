@@ -524,12 +524,14 @@ End to end, one GPU, 4 layers, GBS 8, FlyDSL dense attention, alternating:
 
 The launcher sets `HIPBLASLT_TUNING_OVERRIDE_FILE` to
 `hipblaslt_tuning/minimax_m3-gfx1250-hipblaslt_e1e7fdcab9-rocm_10.2.0a20261011.txt` (empty: hipBLASLt's
-own choice). It has one row for each of 88 hipBLASLt GEMM shapes: the 45 of a one-GPU run at MBS 1 and
+own choice). It has one row for each of 97 hipBLASLt GEMM shapes: the 45 of a one-GPU run at MBS 1 and
 sequence 4096, with and without `gradient_accumulation_fusion` into the FP32 `main_grad` of the time, and
 43 added since: the 33 of MBS 2 (8192 tokens per micro-batch) with the fusion, the 9 MBS 1
 weight-gradient GEMMs that the fusion runs with BF16 output and beta 1 now that `main_grad` is BF16, and
 the output layer's weight gradient at MBS 2 without the fusion (6144 x 200192 x 8192, BF16, beta 0),
-the only GEMM of the one-GPU default at MBS 2 that the others did not cover. They cover the dense layers,
+the only GEMM of the one-GPU default at MBS 2 that the others did not cover. The last 9 are the output
+layer's GEMMs at the tokenizer's vocabulary (200064 columns; mock data has 200192), at the end of this
+section. They cover the dense layers,
 the attention and indexer projections, the shared experts, the router and the output layer. The experts' grouped GEMM is
 Primus-Turbo's and not in it. With TP 1 every rank of an EP run has the same shapes. hipBLASLt uses a row
 only while its solution index still names the kernel it was tuned with (the file name gives the
@@ -602,6 +604,25 @@ iterations, one run each:
 
 - At MBS 2 the rows take 25.2 ms (8.1%) off the M3.1-Flash step and 24.4 ms (7.8%) off the M3 step.
 - At MBS 1 the loss is the same to the last digit in all 12 iterations, as with the older image.
+
+With the model's tokenizer the output layer is 200064 wide, and the rows above have it at the 200192 of
+mock data. The last 9 rows are those rows at 200064: the same solutions, copied with the vocabulary
+dimension and the sizes derived from it changed, not searched again, their timing columns the 200192
+rows'. One GPU, M3.1-Flash, 4 layers, MBS 2, GBS 8, fineweb-edu with the model's tokenizer, image
+tas-20261208, the file given by `HIPBLASLT_TUNING_OVERRIDE_FILE`, ms/iter the mean of the last 8 of 100
+iterations, the two files alternated:
+
+| Linears | Rows | ms/iter | tokens/s/GPU | lm loss, iteration 20 / 100 |
+| --- | --- | --- | --- | --- |
+| MXFP8 (MXFP8 on M3.1-Flash) | 88 | 251.9, 252.2, 252.2 | 129,980 | 9.484242 / 6.805119 |
+| MXFP8 (MXFP8 on M3.1-Flash) | 97 | 236.0, 237.9, 237.8 | 138,130 (+6.3%) | 9.484142 / 6.825761 |
+| BF16 | 88 | 309.7 | 105,810 | 9.477986 / 6.819872 |
+| BF16 | 97 | 294.4 | 111,300 (+5.2%) | 9.478143 / 6.825130 |
+
+- The 9 rows take 14.9 ms off the step with the MXFP8 linears and 15.3 ms in BF16.
+- The loss moves with the other kernels' rounding: 1e-5 apart at iteration 20, 0.3% at iteration 100.
+  The three runs of each MXFP8 side agree in every digit.
+- No 1500-iteration run with these rows.
 
 ## Turbo RMSNorm in front of the QKV and dense fc1 GEMMs
 
