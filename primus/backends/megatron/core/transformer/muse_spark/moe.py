@@ -197,6 +197,7 @@ class _PostExpertNormMixin:
         c = self.config
         if (
             config_flag(c, "muse_spark_compile_norms", False)
+            and self.training
             and intermediate_parallel.is_cuda
             and bias_parallel is None
             and c.gated_linear_unit

@@ -127,7 +127,7 @@ class MuseSparkRMSNorm(nn.RMSNorm):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.weight is None:
-            if self.compile and x.is_cuda:
+            if self.compile and self.training and x.is_cuda:
                 return compiled(weightless_rms_math)(x, self.eps)
             return weightless_rms(x, self.eps, self.fused)
         # with_scale: fp32 norm * fp32 weight, rounded once to x.dtype (deterministic in
@@ -179,7 +179,7 @@ class MuseSparkCenteredRMSNorm(_ZeroInitRMSNorm):
                     "Muse Spark: the norm output computed with the residual was not used (the "
                     "norm got another tensor); the norm runs on its own, the fusion is lost"
                 )
-        if self.compile and x.is_cuda:
+        if self.compile and self.training and x.is_cuda:
             return compiled(centered_norm_math)(x, self.weight, self.eps)
         return centered_rms_norm(x, self.weight, self.eps, self.fused)
 
@@ -287,7 +287,7 @@ class MuseSparkGatedResidual(nn.Module):
         return apply_keeping_fp32(self, "gate", fn, super()._apply, *args, **kwargs)
 
     def gated(self, branch: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-        if self.compile and branch.is_cuda:
+        if self.compile and self.training and branch.is_cuda:
             post_weight = getattr(self.post_norm, "weight", None)
             nxt = self.__dict__.get("_next_norm")
             if nxt is not None and _next_norm_weight_ready(nxt, residual):

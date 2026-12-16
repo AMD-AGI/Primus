@@ -176,7 +176,7 @@ class MuseSparkSelfAttention(SelfAttention):
     def _apply_output_gate(self, x, gate):
         # x: [sq, b, np * hn] (or [t, 1, np * hn] for thd); normalize each head.
         hn = self.hidden_size_per_attention_head
-        if self.o_norm_compile and x.is_cuda:
+        if self.o_norm_compile and self.training and x.is_cuda:
             return compiled(o_norm_gate_math)(x, gate, hn, self.o_norm_eps)
         shape = x.shape
         # fp32 per-head norm, rounded to x.dtype; the fused kernel on GPU (weightless_rms)

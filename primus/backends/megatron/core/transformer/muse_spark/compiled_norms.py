@@ -16,6 +16,10 @@ eager modules in ``norms.py`` / ``attention.py`` (fp32 math, rounded once where 
 ``gated_residual_norm_math`` also folds the next sublayer's centered norm into the gated
 residual (``MuseSparkGatedResidual.gated`` hands the norm output to the next norm, see
 ``link_next_norm`` in ``norms.py``); ``swiglu_math`` is the expert activation.
+
+Training only: a module in eval mode (evaluation, generation) takes its non-compiled path.
+Generation calls every region with a new sequence length at each token and without autograd,
+each a new graph of the same code object, and ``fullgraph=True`` stops at the recompile limit.
 """
 
 import torch
