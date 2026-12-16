@@ -1,0 +1,89 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:nucleus_moe_32b_diffusers-video_s32760_ep8_cp8}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+# Nucleus-Image MoE nucleus32 (random init) on synthetic video latents of 32760 tokens per clip, one node: expert parallelism 8 x context
+# parallelism 8 (Ulysses; EP8 = CP8 = the node, no pipeline). A clip is the latent [16, 21, 60, 104] (21 frames; 32760 tokens after the
+# 2 x 2 packing, F x H/2 x W/2 = 21 x 30 x 52 with the 3D frame / height / width RoPE) and 512 text tokens of width 3584, so each rank holds
+# 4095 image tokens and 64 text tokens. Token-choice router (top-8 + 1 shared expert). Not validated on a GPU at this size.
+# The perf policy here is conservative (fp32 all-gather); a GPU memory screen sets primus_diffusion_parallel.bf16_all_gather: blocks explicitly
+# and records it, since the memory model assumes bf16 gathered weights.
+# Options flow from this YAML only (no environment switches). Activation checkpointing is on (full); other
+# activation-checkpointing settings are separate runs.
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: nucleus_moe_32b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:20}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/nucleus_moe_32b_diffusers-video_s32760_ep8_cp8}
+        save_steps: 0
+        seed: 10007
+
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.01
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 8
+        ep_size: 8
+
+      primus_diffusion_moe:
+        router: token_choice  # DeepSeek-V3-style top-k routing; the expert-choice router is the Nucleus stock one
+        top_k: 8
+        shared_expert: true
+        expert_backend: grouped_mm
+        router_dtype: float32
+
+      primus_diffusion_objective:
+        name: flow_matching
+
+      primus_diffusion_attention:
+        backend: sdpa
+
+      primus_diffusion_data:
+        batch_size: 1
+        seed: 0
+        drop_last: true
+        synthetic:
+          latent_c: 16
+          latent_t: 21  # 21 latent frames: [B, C, F, H, W] is packed frame-major to [B, F x H/2 x W/2, 4C] with img_shapes (F, H/2, W/2)
+          latent_h: 60
+          latent_w: 104
+          text_len: 512
+          text_dim: 3584
+          per_step: true  # a new draw per step: the routing sees different tokens
+
+      primus_diffusion_perf:
+        policy: conservative
+
+      primus_diffusion_parallel:
+        sharding: zero3
+        activation_checkpointing: true
+
+      primus_diffusion_compile:
+        enable: false
+
+      primus_diffusion_resilience:
+        collective_timeout_s: 600
+
+      primus_diffusion_metrics:
+        memory: true
