@@ -416,7 +416,7 @@ def apply_keeping_self_attention(
     *,
     log_prefix: str,
     extra_ops: Sequence[str] = (),
-    reuse_exposed_ops: Sequence[str] = (),
+    reuse_safe_ops: Sequence[str] = (),
 ) -> Tuple[str, int]:
     """Full activation checkpointing of every block, keeping the self-attention outputs (see the module
     docstring) and those of ``extra_ops``.
@@ -430,11 +430,14 @@ def apply_keeping_self_attention(
     The policy keeps an output by holding the tensor the compiled block's op returned. A kept output the
     block's backward does not need is an intermediate of the compiled forward, which Inductor's in-place and
     buffer reuse may overwrite while the policy still holds it: for a kept projection whose bias is added
-    outside the op, the recompute then adds the bias twice. ``reuse_exposed_ops`` names the kept ops whose
-    output can be such an intermediate (the provider of a kept op knows; each must also be in ``extra_ops``).
-    When there is one, each wrapped block compiles with both reuses off (``compile_keeping_outputs_intact``).
-    Otherwise every kept output is one the backward saves or the block returns, and the blocks compile with
-    Inductor's settings. Other compiled code keeps Inductor's settings either way.
+    outside the op, the recompute then adds the bias twice. Whether that can happen depends on the block around
+    the op, not on the op, so the code that builds the block declares it: ``reuse_safe_ops`` names the kept ops
+    (``"namespace::name"``, one entry per op) whose output, in these blocks, the backward saves or the block
+    returns. Pass in ``extra_ops`` only the ops the blocks actually call. If any of them is not declared safe,
+    each wrapped block compiles with both reuses off (``compile_keeping_outputs_intact``), so a kept op nobody
+    vouched for is protected by default; when every one is, the blocks compile with Inductor's settings.
+    Declarations for ops that are not kept are ignored. The self-attention outputs need no declaration: the
+    attention backward saves them. Other compiled code keeps Inductor's settings either way.
     """
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         CheckpointImpl,
@@ -450,15 +453,13 @@ def apply_keeping_self_attention(
             ", ".join(block_attrs),
         )
         return MODE_NO_BLOCKS, 0
-    kept_names = {_op_name(op) for op in extra_ops}
-    unkept = [op for op in reuse_exposed_ops if _op_name(op) not in kept_names]
-    if unkept:
-        raise ValueError(f"reuse_exposed_ops must be kept ops (in extra_ops), got {unkept}")
+    safe_names = {_op_name(op) for op in reuse_safe_ops}
+    exposed = [op for op in extra_ops if _op_name(op) not in safe_names]
     context_fn = make_keep_self_attention_context_fn(helpers, extra_ops)
     count = 0
     for block_list in block_lists:
         for index, block in enumerate(block_list):
-            if reuse_exposed_ops:
+            if exposed:
                 compile_keeping_outputs_intact(block)
             block_list[index] = checkpoint_wrapper(
                 block,
@@ -473,10 +474,10 @@ def apply_keeping_self_attention(
         count,
         f" and those of {', '.join(extra_ops)}" if extra_ops else "",
         (
-            f"for {', '.join(reuse_exposed_ops)}, these blocks compile with Inductor's in-place and buffer reuse "
-            "off, the process-wide config unchanged"
-            if reuse_exposed_ops
-            else "Inductor's settings unchanged (no kept op is exposed to buffer reuse)"
+            f"{', '.join(exposed)} not declared safe from buffer reuse, so these blocks compile with Inductor's "
+            "in-place and buffer reuse off, the process-wide config unchanged"
+            if exposed
+            else "Inductor's settings unchanged (every kept op is declared safe from buffer reuse)"
         ),
     )
     return MODE_KEEP_SELF_ATTENTION, count

@@ -90,13 +90,18 @@ class TestKeepSelfAttention:
 
     @pytest.fixture
     def keeps(self, monkeypatch):
-        calls = {"keep": [], "kept_linear": []}
+        calls = {"keep": [], "safe": [], "kept_linear": [], "routed": 2}
         monkeypatch.setattr(
-            wan.ac, "apply_keeping_self_attention", lambda *a, **k: calls["keep"].append(k.get("extra_ops"))
+            wan.ac,
+            "apply_keeping_self_attention",
+            lambda *a, **k: calls["keep"].append(k.get("extra_ops"))
+            or calls["safe"].append(k.get("reuse_safe_ops")),
         )
         from primus.backends.automodel.models.wan import kept_linear
 
-        monkeypatch.setattr(kept_linear, "install", lambda model, **k: calls["kept_linear"].append(k))
+        monkeypatch.setattr(
+            kept_linear, "install", lambda model, **k: calls["kept_linear"].append(k) or calls["routed"]
+        )
         return calls
 
     def test_full_ac_keeps_self_attention(self, automodel, keeps, set_option):
@@ -114,6 +119,15 @@ class TestKeepSelfAttention:
         automodel.sidecar._apply(_model(), activation_checkpointing=True)
         assert keeps["kept_linear"] == [{"ffn_up": True, "qkv": False, "log_prefix": wan._LOG_PREFIX}]
         assert keeps["keep"] == [kept_linear.KEPT_LINEAR_OPS]
+        assert keeps["safe"] == [kept_linear.REUSE_SAFE_OPS]
+
+    def test_no_routed_linear_keeps_no_linear_op(self, automodel, keeps, set_option):
+        """Only the kept ops the blocks call are passed: one nobody routed would only cost the safe compile."""
+        set_option("primus_wan.ac_keep_self_attention", True)
+        set_option("primus_wan.ac_keep_qkv", True)
+        keeps["routed"] = 0
+        automodel.sidecar._apply(_model(), activation_checkpointing=True)
+        assert keeps["keep"] == [()] and keeps["safe"] == [()]
 
     def test_tensor_parallelism_falls_back_to_full_ac(self, automodel, keeps, set_option, caplog):
         set_option("primus_wan.ac_keep_self_attention", True)
@@ -177,6 +191,7 @@ class TestKeepFfnDownFused:
         automodel.sidecar._apply(_model(), activation_checkpointing=True)
         assert called == [True]
         assert set(ffn_down_fused.KEPT_OPS) <= set(keeping[-1]["extra_ops"])
+        assert set(ffn_down_fused.REUSE_SAFE_OPS) <= set(keeping[-1]["reuse_safe_ops"])
         assert automodel.apply[-1]["activation_checkpointing"] is False
 
     def test_a_declined_ensure_warns_and_keeps_no_op(self, automodel, keeping, monkeypatch, caplog):
