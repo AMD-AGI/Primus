@@ -784,3 +784,43 @@ def test_three_steps_run_the_same_actions_and_keep_no_state_of_the_last(world_of
     assert not last._forward_chunk_states
     # the parameters stay the chunk's at rest
     assert {n: id(p) for n, p in model.named_parameters()} == {n: id(p) for n, p in runner.named_parameters()}
+
+
+def test_a_runner_points_the_models_bare_parameter_at_the_chunks_after_set_up_and_after_every_step(
+    world_of_one,
+):
+    """``fully_shard`` swaps the chunk's entry for the shard (and in a forward for the gathered parameter, back to the shard after it).
+    Simulated: the entry is replaced before the runner is made (chunks the caller sharded) and again after every forward. The model's
+    attribute is the chunk's entry at rest after the set-up and after each step; without the re-pointing it keeps a stale object.
+    """
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+        slice_worker as sw,
+    )
+
+    spec = _wan_spec()
+    sw._load_options(spec)
+    cfg = sr.SliceConfig.from_mapping(dict(pp=2, V=1, rank=1, schedule="1f1b", microbatches=4))
+    model = sw._build(spec, cfg)
+    chunks = sr.stage_chunks(model, cfg)
+    chunk, own = chunks[0], "_own_scale_shift_table"
+
+    def replace(*_):
+        chunk._parameters[own] = torch.nn.Parameter(chunk._parameters[own].detach().clone())
+
+    def at_rest():
+        return {n: id(p) for n, p in model.named_parameters()} == {
+            n: id(p) for n, p in sr.chunk_named_parameters(chunks)
+        }
+
+    replace()
+    assert not at_rest()  # the trap
+    runner = sr.SliceRunner(cfg, model, loss_fn=sw.loss_fn, carry_meta=sw._carry_meta(spec), chunks=chunks)
+    assert model.scale_shift_table is chunk._parameters[own] and at_rest()
+    chunk.register_forward_hook(replace)
+    arg_mbs, kwarg_mbs = sw._inputs(spec, model, cfg)
+    for _ in range(2):
+        runner.step(arg_mbs, kwarg_mbs)
+        assert model.scale_shift_table is chunk._parameters[own] and at_rest()
+        assert {n: id(p) for n, p in model.named_parameters()} == {
+            n: id(p) for n, p in runner.named_parameters()
+        }
