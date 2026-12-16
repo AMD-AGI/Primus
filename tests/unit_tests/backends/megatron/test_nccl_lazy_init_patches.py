@@ -33,11 +33,12 @@ def _create_group(
     return SimpleNamespace(ranks=ranks, backend=backend, pg_options=pg_options, group_desc=group_desc)
 
 
-def _torch_nccl(monkeypatch, options_cls=_Options, default_backend="nccl"):
+def _torch_nccl(monkeypatch, options_cls=_Options, default_backend="nccl", world_size=1):
     monkeypatch.setattr(
         torch.distributed, "ProcessGroupNCCL", SimpleNamespace(Options=options_cls), raising=False
     )
     monkeypatch.setattr(torch.distributed, "get_backend", lambda *a, **k: default_backend)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda *a, **k: world_size)
 
 
 def _ctx(**params):
@@ -77,17 +78,19 @@ def test_options_without_lazy_init_are_left_alone():
 
 
 @pytest.mark.parametrize(
-    ("option", "gfx1250", "options_cls", "lazy"),
+    ("option", "gfx1250", "options_cls", "world_size", "lazy"),
     [
-        (None, True, _Options, True),
-        (None, False, _Options, False),
-        (True, False, _Options, True),
-        (None, True, _OldOptions, False),
-        (True, True, _OldOptions, False),
+        (None, True, _Options, 1, True),
+        (None, True, _Options, 4, False),
+        (None, False, _Options, 1, False),
+        (True, False, _Options, 1, True),
+        (True, True, _Options, 4, True),
+        (None, True, _OldOptions, 1, False),
+        (True, True, _OldOptions, 1, False),
     ],
 )
-def test_wrapped_create_group(monkeypatch, option, gfx1250, options_cls, lazy):
-    _torch_nccl(monkeypatch, options_cls)
+def test_wrapped_create_group(monkeypatch, option, gfx1250, options_cls, world_size, lazy):
+    _torch_nccl(monkeypatch, options_cls, world_size=world_size)
     monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: gfx1250)
     create_group = patch.wrap_create_group(_create_group, option)
 

@@ -18,11 +18,13 @@ options of every NCCL group created through it: the communicator is created at t
 first collective, as on PyTorch 2.14. The default group of ``init_process_group``, groups
 created elsewhere and groups of other backends (gloo, mpi) are left as they are.
 
-``nccl_lazy_init``: ``null`` (default) is on for gfx1250 only, ``true`` on for every GPU,
-``false`` off. A PyTorch without ``ProcessGroupNCCL.Options.lazy_init`` is left alone.
+``nccl_lazy_init``: ``null`` (default) is on for a single gfx1250 GPU only (world size 1),
+``true`` on for every GPU and world size, ``false`` off. A PyTorch without
+``ProcessGroupNCCL.Options.lazy_init`` is left alone.
 
-Validated on one gfx1250 GPU only (world size 1). With several ranks each rank creates a
-group's communicator at its own first collective on that group; that has not been run.
+Validated on one gfx1250 GPU only (world size 1), so the default stops there. With several
+ranks each rank creates a group's communicator at its own first collective on that group;
+that has not been run.
 """
 
 import functools
@@ -63,15 +65,18 @@ def lazy_init_supported() -> bool:
 
 
 def lazy_init_wanted(option) -> bool:
-    """``nccl_lazy_init``: True = every GPU, None = gfx1250 only. Asks for the current device's
-    architecture, so call it once the rank has selected its device."""
+    """``nccl_lazy_init``: True = every GPU and world size, None = a single gfx1250 GPU only
+    (world size 1). Asks for the default group's size and the current device's architecture,
+    so call it once the rank has selected its device and created the default group."""
     if not lazy_init_supported():
         return False
     if option is True:
         return True
+    import torch
+
     from primus.core.utils.gpu_arch import is_gfx1250
 
-    return is_gfx1250()
+    return torch.distributed.get_world_size() == 1 and is_gfx1250()
 
 
 def wrap_create_group(create_group, option):
@@ -88,8 +93,8 @@ def wrap_create_group(create_group, option):
         if state["on"] is None:
             state["on"] = lazy_init_wanted(option)
             log_rank_0(
-                f"{_TAG} {'on' if state['on'] else 'off'} (nccl_lazy_init: {option}; null is on for "
-                f"gfx1250 only; needs ProcessGroupNCCL.Options.lazy_init)"
+                f"{_TAG} {'on' if state['on'] else 'off'} (nccl_lazy_init: {option}; null is on for a "
+                f"single gfx1250 GPU only; needs ProcessGroupNCCL.Options.lazy_init)"
             )
         if not state["on"]:
             return create_group(*args, **kwargs)
