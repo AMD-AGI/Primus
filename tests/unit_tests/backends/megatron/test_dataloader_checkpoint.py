@@ -800,3 +800,102 @@ def test_key_on_restore_refuses_state_saved_without_the_key(tmp_path):
             checkpoint_name_fn=lambda *a, **k: str(checkpoint_path),
             load_fn=lambda path: {DATALOADER_STATE_KEY: {"position": 5}},
         )
+
+
+# ---------------------------------------------------------------------------
+# Save/restore path parity through Megatron's own save hook
+# ---------------------------------------------------------------------------
+
+
+def _stub_parallel_layout(monkeypatch, checkpointing, *, pp=2, ep=4, tp=2, ep_rank=2):
+    """Megatron's mpu answers as a PP=2, EP=4, TP=2 job whose first-stage TP0 rank saves."""
+    mpu = checkpointing.mpu
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_world_size", lambda: pp)
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mpu, "get_expert_model_parallel_world_size", lambda: ep)
+    monkeypatch.setattr(mpu, "get_expert_model_parallel_rank", lambda: ep_rank)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mpu, "is_pipeline_first_stage", lambda ignore_virtual=False: True)
+
+
+def _save_with_megatron(wrapper, iteration, root, group):
+    from megatron.core.rerun_state_machine import RerunDataIterator
+    from megatron.training import checkpointing
+
+    checkpointing.maybe_save_dataloader_state(
+        RerunDataIterator(wrapper), iteration, str(root), tp_group=group, dp_group=group
+    )
+
+
+def _envelope_wrapper(loader, rank=0, world_size=1):
+    return MegatronDataloaderWrapper(loader, data_parallel_rank=rank, data_parallel_world_size=world_size)
+
+
+def test_save_and_restore_paths_agree_under_pp_ep_tp(tmp_path, monkeypatch, single_process_group):
+    """Megatron's save hook and the provider's restore resolve the same file with PP=2, EP=4, TP=2."""
+    from megatron.training import checkpointing
+
+    _stub_parallel_layout(monkeypatch, checkpointing)
+    source = _envelope_wrapper(_SequentialStatefulLoader())
+    assert [next(source) for _ in range(5)] == list(range(5))
+    _save_with_megatron(source, 5, tmp_path, single_process_group)
+    expected_tail = [next(source) for _ in range(3)]
+
+    saved = tmp_path / "iter_0000005" / "mp_rank_00_000" / "train_dataloader_dprank000.pt"
+    assert saved.is_file()
+    assert [p.name for p in saved.parent.parent.iterdir()] == ["mp_rank_00_000"]  # no expert suffix
+    payload = torch.load(saved, weights_only=False)[DATALOADER_STATE_KEY]
+    assert payload[DATALOADER_STATE_PAYLOAD_KEY] == {"position": 5}
+
+    # The restoring rank is a non-first-stage, TP1 rank of PP stage 1; the file must still
+    # resolve to the TP0/PP0 slot, so restore has to pass tensor_rank=0 and pipeline_rank=0.
+    mpu = checkpointing.mpu
+    monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(mpu, "is_pipeline_first_stage", lambda ignore_virtual=False: False)
+    monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda ignore_virtual=False: True)
+
+    resumed = _envelope_wrapper(_SequentialStatefulLoader())
+    assert restore_dataloader_state_from_checkpoint(resumed, str(tmp_path), 5, 0) == saved
+    assert [next(resumed) for _ in range(3)] == expected_tail == [5, 6, 7]
+
+
+def test_restore_refuses_state_saved_under_another_dp_size(tmp_path, monkeypatch, single_process_group):
+    from megatron.training import checkpointing
+
+    _stub_parallel_layout(monkeypatch, checkpointing)
+    source = _envelope_wrapper(_SequentialStatefulLoader(), rank=0, world_size=1)
+    _save_with_megatron(source, 5, tmp_path, single_process_group)
+
+    resumed = _envelope_wrapper(_SequentialStatefulLoader(), rank=0, world_size=2)
+    with pytest.raises(RuntimeError, match="topology does not match"):
+        restore_dataloader_state_from_checkpoint(resumed, str(tmp_path), 5, 0)
+
+
+def test_none_payload_is_saved_without_a_file_and_refused_with_the_key(
+    tmp_path, monkeypatch, single_process_group
+):
+    """Megatron skips the file for a None state; a keyed wrapper refuses to save one at all."""
+    from megatron.training import checkpointing
+
+    _stub_parallel_layout(monkeypatch, checkpointing)
+    _save_with_megatron(MegatronDataloaderWrapper(_NoStateLoader()), 5, tmp_path, single_process_group)
+    assert not list(tmp_path.rglob("train_dataloader_dprank*.pt"))
+
+    with pytest.raises(RuntimeError, match="returned no state"):
+        _save_with_megatron(_envelope_wrapper(_NoStateLoader()), 5, tmp_path, single_process_group)
+
+
+def test_legacy_state_saved_without_the_key_is_refused_with_the_key(
+    tmp_path, monkeypatch, single_process_group
+):
+    from megatron.training import checkpointing
+
+    _stub_parallel_layout(monkeypatch, checkpointing)
+    legacy = MegatronDataloaderWrapper(_SequentialStatefulLoader())  # key off: plain state
+    _save_with_megatron(legacy, 5, tmp_path, single_process_group)
+
+    resumed = _envelope_wrapper(_SequentialStatefulLoader())
+    with pytest.raises(RuntimeError, match="no topology-aware state envelope"):
+        restore_dataloader_state_from_checkpoint(resumed, str(tmp_path), 5, 0)
