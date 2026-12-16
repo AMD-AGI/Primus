@@ -52,7 +52,7 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 | Nucleus-Image: `sp_size > 1` on a diffusers other than 0.43.x | `ContextParallelUnsupported` naming the version: the image queries meet image + text keys of a different length, and the Primus fix of diffusers' Ulysses backward is written for 0.43.x |
 | Nucleus-Image: a text mask under CP | `ContextParallelUnsupported` (the joint image + text mask does not follow the Ulysses key order); an all-ones mask is dropped by the adapter |
 | Nucleus-Image: an image or text length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis (for example 32,760 image tokens at `sp_size: 16`) |
-| Nucleus-Image with `primus_diffusion_moe.router: expert_choice` and `sp_size > 1` with `ep_size > 1` | `ValueError` at setup (use `token_choice`); pipeline parallelism with CP is refused |
+| Nucleus-Image with `primus_diffusion_moe.router: expert_choice` and `sp_size > 1` (at any `ep_size`) | `ValueError` at setup (use `token_choice`): expert-choice routing picks tokens over a sample's whole sequence, a shard would change the choice; pipeline parallelism with CP is refused |
 | The model does not declare CP support | `ContextParallelUnsupported` |
 | CP degrees in the model hook differ from the parallel layout, or the launched world differs from the CP group without the parallel mesh | `ValueError` |
 

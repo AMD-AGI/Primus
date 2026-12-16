@@ -72,6 +72,23 @@ def test_expert_choice_x_cp_is_refused_with_the_reason(fresh_options):
         _validate()
 
 
+def test_expert_choice_x_cp_is_refused_at_ep_size_1_for_a_model_with_moe_layers(fresh_options):
+    """At ``ep_size: 1`` the model's own expert-choice layers run on the sequence shard of each CP rank: a silent routing change."""
+    _load(primus_diffusion_parallel={"sharding": "zero3"})
+    with pytest.raises(
+        ValueError,
+        match="a model with MoE layers is refused with context parallelism.*expert-choice routing picks the top tokens",
+    ):
+        _validate(ep=1, cp=2, moe=True)
+    _validate(ep=1, cp=2)  # a model without MoE layers (Flux, Wan): the router option means nothing to it
+    _validate(ep=1, cp=1, moe=True)  # no CP: nothing to refuse
+    _load(
+        primus_diffusion_parallel={"sharding": "zero3"},
+        primus_diffusion_moe={"router": "token_choice", "expert_backend": "loop"},
+    )
+    _validate(ep=1, cp=2, moe=True)  # token choice routes every token on its own
+
+
 def test_token_choice_x_cp_is_accepted(fresh_options):
     _load(
         primus_diffusion_parallel={"sharding": "zero3"},
