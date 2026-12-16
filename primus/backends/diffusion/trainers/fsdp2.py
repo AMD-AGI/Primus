@@ -468,6 +468,17 @@ class FSDP2Trainer(BaseWanTrainer):
         }
 
         compiled_regions = []
+        # FLUX_COMPILE_MX_EAGER (default 1; applies to compiled blocks with compile_fullgraph=false): the
+        # Primus-Turbo MXFP8 Linear (sign-scheme Python state, Triton / Gluon launches, instrumentation hooks) stays
+        # eager, so its GEMMs, quantizers and their call order are exactly the eager ones; Dynamo graph-breaks around
+        # it and compiles the BF16 glue in between.
+        if not fullgraph and os.getenv("FLUX_COMPILE_MX_EAGER", "1") == "1":
+            from primus.backends.diffusion.models.quantization import mxfp8_turbo_linear as _mx
+
+            if not getattr(_mx.TurboMXFP8Linear.forward, "_flux_eager", False):
+                _f = torch.compiler.disable(_mx.TurboMXFP8Linear.forward, recursive=True)
+                _f._flux_eager = True
+                _mx.TurboMXFP8Linear.forward = _f
         if strategy == "per_block":
             for attr in ("double_blocks", "single_blocks"):
                 blocks = getattr(root, attr, None)
