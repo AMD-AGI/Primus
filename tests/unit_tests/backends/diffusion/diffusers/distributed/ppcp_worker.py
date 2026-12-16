@@ -66,13 +66,14 @@ CASES = {
     "cp_after_trim": dict(world=2, cp=2, ep=1, kind="after_trim"),
     "refuse_mask": dict(world=4, pp=2, cp=2, ep=1, M=2, kind="refuse", what="mask"),
     "refuse_uneven_text": dict(world=4, pp=2, cp=2, ep=1, M=2, kind="refuse", what="uneven"),
+    "refuse_crash": dict(world=4, pp=2, cp=2, ep=1, M=2, kind="refuse", what="crash"),
 }
 PAIRS = [
     ("ref_cp2_ep1", "pp2_cp2_ep1"),
     ("ref_cp2_ep2", "pp2_cp2_ep2"),
     ("ref_cp2_ep2_m1", "pp2_cp2_ep2_gpipe_m1"),
 ]
-ALONE = ["cp_after_trim", "refuse_mask", "refuse_uneven_text"]
+ALONE = ["cp_after_trim", "refuse_mask", "refuse_uneven_text", "refuse_crash"]
 
 
 def case_world(case):
@@ -476,6 +477,12 @@ def _after_trim_case(rank, spec, case, root, measured):
 # ------------------------------------------------------------------------------------------------ the refusals
 
 
+def _nucleus_model_module():
+    from primus.backends.diffusion.diffusers.models.nucleus_image import model
+
+    return model
+
+
 def _refuse_case(rank, spec, case, root, measured):
     from primus.backends.diffusion.diffusers.engine.engine import objective_loss
     from primus.backends.diffusion.diffusers.objectives.flow_matching import (
@@ -494,6 +501,15 @@ def _refuse_case(rank, spec, case, root, measured):
         if rank == 0:  # one rank only: the others must learn of it from the collective agreement
             for b in batches:
                 b["conditioning"]["encoder_hidden_states_mask"] = torch.ones(ncw.BATCH, ncw.TEXT)
+    elif what == "crash":
+        model_mod = _nucleus_model_module()
+        stock_check = model_mod.nucleus_pp_check_inputs
+        if rank == 0:  # one rank only: its stage-entry check fails with an exception that is no ValueError
+
+            def crash(model, latents, timestep, conditioning):
+                raise RuntimeError("check_inputs crashed on rank 0")
+
+            model_mod.nucleus_pp_check_inputs = crash  # ``pp_plan()`` reads the function when it is called
     else:
         for b in batches:  # 5 text tokens do not divide by 2
             cond = b["conditioning"]
@@ -502,19 +518,39 @@ def _refuse_case(rank, spec, case, root, measured):
     try:
         for j in range(M):
             eng.forward_backward_batch(batches[j], objective_loss(obj, gen), loss_scale=1.0 / M)
-    except ValueError as exc:
-        raised = str(exc)
+    except Exception as exc:  # noqa: BLE001 - the case checks the type below
+        raised, raised_type = str(exc), type(exc)
+    else:
+        raised_type = None
+    if what == "crash" and rank == 0:
+        model_mod.nucleus_pp_check_inputs = stock_check
     assert raised is not None, "the pipeline ran a micro-batch the CP stage entry refuses"
     measured["message"] = raised[:200]
+    measured["type"] = raised_type.__name__
+    if what == "crash":
+        if rank == 0:  # the rank whose check failed keeps its own exception and text
+            assert raised_type is RuntimeError and "check_inputs crashed on rank 0" in raised, (
+                raised_type,
+                raised,
+            )
+        else:  # told by the agreement, as a ValueError: nobody waits in p2p or the all-reduce
+            assert raised_type is ValueError and "another rank saw a micro-batch" in raised, (
+                raised_type,
+                raised,
+            )
+    else:
+        assert raised_type is ValueError, (raised_type, raised)
     if what == "mask" and rank != 0:
         assert (
             "another rank saw a micro-batch" in raised and "one latent shape" not in raised
         ), raised  # told by the all-reduce, not by its own data, and not as a latent-shape mismatch
     elif what == "mask":
         assert "takes no text mask" in raised, raised
+    elif what == "crash":
+        pass
     else:
         assert "text_tokens=5" in raised and "not divisible by 2" in raised, raised
-    if what == "mask":
+    if what in ("mask", "crash"):
         # the engine is usable after the refusal: a clean step runs and gives a finite loss
         eng.optimizer_zero_grad()
         total = 0.0
