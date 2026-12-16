@@ -28,8 +28,13 @@ WHAT:
 
   ``install()`` makes ``attn_processor.PrimusFluxAttnProcessor``, a subclass of diffusers'
   ``FluxAttnProcessor`` whose ``__call__`` is diffusers' with the op in the middle, the processor
-  diffusers builds every FLUX attention module with (``FluxAttention._default_processor_cls``), so it
-  must run before the model is built. Nothing in diffusers is replaced, so no diffusers source is
+  every FLUX attention module is built with, so it must run before the model is built. Two changes are
+  needed because diffusers 0.43.0's blocks (``FluxTransformerBlock``, ``FluxSingleTransformerBlock``)
+  pass ``processor=FluxAttnProcessor()`` explicitly, and ``FluxAttention.__init__`` consults
+  ``_default_processor_cls`` only when ``processor`` is None: the default class is set (for modules built
+  without a processor), and ``FluxAttention.__init__`` is wrapped so that a module that ends up holding
+  exactly diffusers' ``FluxAttnProcessor`` gets ``PrimusFluxAttnProcessor`` through ``set_processor``.
+  Subclasses and other processors (IP-adapter and the like) are left alone. Nothing in diffusers is replaced, so no diffusers source is
   pinned: the processor reads only the attention module's projections, norms and head size (the same
   in diffusers 0.38.0 to 0.43.0), and the block tests compare it with diffusers' processor on the
   installed diffusers. Other calls (unfused projections, no RoPE, other dtypes, head_dim != 128,
@@ -54,6 +59,7 @@ Settings (module config, ``primus_perf:`` section):
 """
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Optional
 
@@ -165,6 +171,16 @@ def install() -> bool:
     PrimusFluxAttnProcessor.dit_qk_norm_rope = staticmethod(ops.dit_qk_norm_rope)
     PrimusFluxAttnProcessor.qkv_bias_in_op = bias_in_op_enabled()
     FluxAttention._default_processor_cls = PrimusFluxAttnProcessor
+    original_init = FluxAttention.__init__
+
+    @functools.wraps(original_init)
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        # The blocks pass FluxAttnProcessor() explicitly, so the default class above is never consulted.
+        if type(self.processor) is FluxAttnProcessor:
+            self.set_processor(PrimusFluxAttnProcessor())
+
+    FluxAttention.__init__ = init
     if PrimusFluxAttnProcessor not in FluxAttention._available_processors:
         FluxAttention._available_processors = [*FluxAttention._available_processors, PrimusFluxAttnProcessor]
     setattr(FluxAttention, _PATCHED_ATTR, True)

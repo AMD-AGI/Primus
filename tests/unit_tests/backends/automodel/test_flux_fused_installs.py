@@ -297,6 +297,21 @@ class TestQkNormRopeProcessor:
         assert PrimusFluxAttnProcessor.dit_qk_norm_rope is ops.dit_qk_norm_rope
         assert type(ATTENTION(query_dim=64, heads=2, dim_head=32).processor) is PrimusFluxAttnProcessor
 
+    def test_blocks_built_by_diffusers_hold_it(self, flux_fused_patches, monkeypatch):
+        """diffusers' blocks pass ``processor=FluxAttnProcessor()`` explicitly, so the default class
+        alone never reached them."""
+        _fake_turbo(monkeypatch, "dit_qk_norm_rope")
+        assert flux_fused_patches.qk_norm_rope.install() is True
+        for cls in (SINGLE, DUAL):
+            block = cls(dim=64, num_attention_heads=2, attention_head_dim=32)
+            assert type(block.attn.processor) is PrimusFluxAttnProcessor, cls.__name__
+
+    def test_other_processors_are_left_alone(self, flux_fused_patches, monkeypatch):
+        _fake_turbo(monkeypatch, "dit_qk_norm_rope")
+        assert flux_fused_patches.qk_norm_rope.install() is True
+        attn = ATTENTION(query_dim=64, heads=2, dim_head=32, processor=_AnotherProcessor())
+        assert type(attn.processor) is _AnotherProcessor
+
     @pytest.mark.parametrize("dual", [False, True])
     def test_calls_off_the_op_compute_what_diffusers_does(self, dual, flux_fused_patches, monkeypatch):
         _fake_turbo(monkeypatch, "dit_qk_norm_rope")
@@ -334,3 +349,6 @@ class TestIdempotent:
         assert flux_fused_patches.qk_norm_rope.install() is True
         assert ATTENTION._default_processor_cls is PrimusFluxAttnProcessor
         assert ATTENTION._available_processors.count(PrimusFluxAttnProcessor) == 1
+        init = ATTENTION.__init__
+        assert flux_fused_patches.qk_norm_rope.install() is True
+        assert ATTENTION.__init__ is init
