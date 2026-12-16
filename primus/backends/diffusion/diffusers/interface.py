@@ -172,7 +172,9 @@ class PpPlan:
     ``check_inputs(model, latents, timestep, conditioning)`` (optional) raises ``ValueError`` for a micro-batch the stage forward
     cannot run under the run's parallel layout (a model with ``Capabilities.pp_cp``: a sequence length that does not split over
     the context-parallel degree, a text mask the split cannot follow). The pipeline engine calls it on every rank for every
-    micro-batch, ahead of the schedule, and raises the first message on all ranks together. ``None`` (default): no check.
+    micro-batch, ahead of the schedule, and raises the first message on all ranks together. An exception other than
+    ``ValueError`` is agreed on in the same way: the rank it happened on re-raises it, the other ranks raise a ``ValueError``
+    that says the message is on that rank. ``None`` (default): no check.
     """
 
     blocks: Union[str, Tuple[str, ...]]
