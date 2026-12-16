@@ -52,9 +52,10 @@ PROVIDED_MARKER = "_primus_ffn_down_fused_in_forward"
 # the forward a replacement stands in for, so the other replacement can check it against the pinned digest
 STOCK_FORWARD_ATTR = "_primus_stock_forward"
 KEPT_OPS = ("primus_turbo::ffn_down_gated_residual.default",)
-# Kept ops whose output a compiled block's backward may not save (see ``apply_keeping_self_attention``): none. The
-# op's output is the block's residual output, which the compiled block returns.
-REUSE_EXPOSED_OPS: tuple = ()
+# Kept ops that are safe from Inductor's buffer reuse in a compiled Wan block (see ``apply_keeping_self_attention``),
+# one ``namespace::name`` per op. The op's output is the block's residual output, which the compiled block returns.
+# Checked on GPU on a Wan block with Inductor's reuse on (``test_keep_policy_inductor_reuse.py``).
+REUSE_SAFE_OPS = ("primus_turbo::ffn_down_gated_residual",)
 
 # ``pinned_source.digest`` of the diffusers ``WanTransformerBlock.forward`` this re-implements
 BLOCK_FORWARD_DIGEST = "a093a1899b5854b6133a0295e5d388721d69a4dafafc928c3e6ac8e58f28584e"
