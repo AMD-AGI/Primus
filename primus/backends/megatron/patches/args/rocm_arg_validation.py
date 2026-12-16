@@ -245,6 +245,41 @@ def validate_mxfp8_on_gfx1250(args) -> None:
         ) from None
 
 
+def validate_turbo_mega_moe_balance(args) -> None:
+    """Primus-Turbo's in-kernel expert balance (``turbo_mega_moe_balance``) runs in the BF16 fused MegaMoE op
+    on gfx1250 only, which has no expert bias."""
+    if not getattr(args, "turbo_mega_moe_balance", False):
+        return
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    option = "turbo_mega_moe_balance"
+    if not getattr(args, "use_turbo_mega_moe", False):
+        raise ValueError(f"{option} requires use_turbo_mega_moe=True.")
+    if (getattr(args, "turbo_mega_moe_precision", "bf16") or "bf16") != "bf16":
+        raise ValueError(f"{option} requires turbo_mega_moe_precision=bf16.")
+    if getattr(args, "add_bias_linear", False):
+        raise ValueError(f"{option} does not support add_bias_linear (the fused op has no bias).")
+    # Without these MegaMoE does not replace the MoE layer (mega_moe_patches), so the option would do nothing.
+    if not getattr(args, "enable_primus_turbo", False):
+        raise ValueError(f"{option} requires enable_primus_turbo=True.")
+    if not getattr(args, "bf16", False):
+        raise ValueError(f"{option} requires bf16=True.")
+    ep_size = int(getattr(args, "expert_model_parallel_size", 1))
+    if not 1 < ep_size <= 8:
+        raise ValueError(f"{option} requires 1 < expert_model_parallel_size <= 8, got {ep_size}.")
+    if getattr(args, "model_type", None) == "deepseek_v4":
+        raise ValueError(f"{option} is not supported for deepseek_v4: its MoE builds its own experts.")
+    slots = getattr(args, "turbo_mega_moe_balance_slots", 4)
+    max_lend = getattr(args, "turbo_mega_moe_balance_max_lend", 8)
+    if slots < 1 or max_lend < 0:
+        raise ValueError(
+            "turbo_mega_moe_balance_slots must be >= 1 and turbo_mega_moe_balance_max_lend >= 0, "
+            f"got {slots} and {max_lend}."
+        )
+    if not is_gfx1250():
+        raise ValueError(f"{option} needs gfx1250 (MI455X).")
+
+
 def expandable_segments_requested() -> bool:
     """Return True if any allocator config env var sets ``expandable_segments:True``."""
     for env in ALLOC_CONF_ENVS:
@@ -397,6 +432,7 @@ def validate_args_on_rocm(args):
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)
+    validate_turbo_mega_moe_balance(args)
 
     # turbo deepep
     if args.use_turbo_deepep:

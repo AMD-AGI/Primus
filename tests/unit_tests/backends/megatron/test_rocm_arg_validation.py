@@ -16,6 +16,7 @@ from primus.backends.megatron.patches.args.rocm_arg_validation import (
     validate_turbo_fp8_permute,
     validate_turbo_grouped_gemm_with_muon,
     validate_turbo_grouped_gemm_without_padding,
+    validate_turbo_mega_moe_balance,
     warn_turbo_grouped_gemm_without_expandable_segments,
 )
 
@@ -249,3 +250,54 @@ def test_expandable_segments_false_still_warns(captured_warnings, monkeypatch):
 def test_no_turbo_grouped_gemm_does_not_warn(captured_warnings, args):
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     assert captured_warnings == []
+
+
+def _balance_args(**overrides):
+    values = dict(
+        turbo_mega_moe_balance=True,
+        use_turbo_mega_moe=True,
+        turbo_mega_moe_precision="bf16",
+        turbo_mega_moe_balance_slots=4,
+        turbo_mega_moe_balance_max_lend=8,
+        add_bias_linear=False,
+        enable_primus_turbo=True,
+        bf16=True,
+        expert_model_parallel_size=4,
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_turbo_mega_moe_balance_off_is_noop():
+    validate_turbo_mega_moe_balance(SimpleNamespace())
+    validate_turbo_mega_moe_balance(SimpleNamespace(turbo_mega_moe_balance=False, use_turbo_mega_moe=False))
+
+
+def test_turbo_mega_moe_balance_accepts_bf16_mega_moe(monkeypatch):
+    monkeypatch.setattr("primus.core.utils.gpu_arch.is_gfx1250", lambda: True)
+    validate_turbo_mega_moe_balance(_balance_args())
+    validate_turbo_mega_moe_balance(_balance_args(turbo_mega_moe_balance_max_lend=0))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"use_turbo_mega_moe": False}, "requires use_turbo_mega_moe"),
+        ({"turbo_mega_moe_precision": "mxfp8"}, "turbo_mega_moe_precision=bf16"),
+        ({"add_bias_linear": True}, "add_bias_linear"),
+        ({"enable_primus_turbo": False}, "enable_primus_turbo"),
+        ({"bf16": False}, "bf16=True"),
+        ({"expert_model_parallel_size": 1}, "expert_model_parallel_size"),
+        ({"expert_model_parallel_size": 16}, "expert_model_parallel_size"),
+        ({"model_type": "deepseek_v4"}, "deepseek_v4"),
+        ({"turbo_mega_moe_balance_slots": 0}, "turbo_mega_moe_balance_slots"),
+        ({"turbo_mega_moe_balance_max_lend": -1}, "turbo_mega_moe_balance_max_lend"),
+        ({"gfx1250": False}, "needs gfx1250"),
+    ],
+)
+def test_turbo_mega_moe_balance_rejects_unsupported(monkeypatch, overrides, match):
+    overrides = dict(overrides)
+    gfx1250 = overrides.pop("gfx1250", True)
+    monkeypatch.setattr("primus.core.utils.gpu_arch.is_gfx1250", lambda: gfx1250)
+    with pytest.raises(ValueError, match=match):
+        validate_turbo_mega_moe_balance(_balance_args(**overrides))

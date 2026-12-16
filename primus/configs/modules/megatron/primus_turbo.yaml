@@ -150,6 +150,17 @@ turbo_mega_moe_wgrad_accum_fusion: null
 # ranks. The wait costs no time. null: on for gfx1250 only; true / false set it for any GPU. No
 # effect with overlap_grad_reduce off.
 turbo_mega_moe_ordered_grad_reduce: null
+# bf16 MegaMoE on gfx1250 (MI455X), no expert bias: Primus-Turbo's in-kernel expert balance. With skewed
+# routing the busiest EP rank sets the layer's time; this lends its hot experts to
+# turbo_mega_moe_balance_slots weight slots on the other EP ranks, which compute part of their tokens in the
+# same launch. Training forwards run the single fused op; the step's last micro-batch gathers the lent
+# experts' gradients back in its backward. A plan that does not lower the busiest rank by 10% of the mean
+# load lends nothing (Primus-Turbo's default).
+turbo_mega_moe_balance: false
+# weight slots per EP rank and layer
+turbo_mega_moe_balance_slots: 4
+# experts one rank lends per step at most
+turbo_mega_moe_balance_max_lend: 8
 
 # ===== MegaUlysses =====
 # Ulysses CP with the QKV / o_proj all-to-alls fused into their GEMMs (GemmA2A / A2AGemm) and, with
