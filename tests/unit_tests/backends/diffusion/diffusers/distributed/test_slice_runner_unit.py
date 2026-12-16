@@ -377,6 +377,187 @@ def test_replay_names_what_is_missing():
         sr.ReplayNeighbours(rec).recv_forward(5, 3)
 
 
+# ---- the replayed receive on a CUDA device: pinned source, one asynchronous copy, no CPU clone, no host wait
+
+
+@pytest.fixture
+def fake_pinning(monkeypatch):
+    """A CPU stand-in for page-locked memory: ``pin_memory`` returns a marked copy and ``is_pinned`` says whether a tensor is marked
+    (the marked tensors are kept alive, so a freed address is never taken for one)."""
+    marked = {}
+
+    def pin_memory(self, *args, **kwargs):
+        t = self.clone()
+        marked[t.data_ptr()] = t
+        return t
+
+    def is_pinned(self, *args, **kwargs):
+        return self.data_ptr() in marked
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", pin_memory)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", is_pinned)
+    return marked
+
+
+class _HostTensor:
+    """A host tensor that records how it is copied: what ``ReplayNeighbours`` asks of a source on a device it cannot reach on this host.
+    ``clone`` is a CPU copy of the carry, ``to`` the copy to the device."""
+
+    def __init__(self, pinned=True):
+        self.pinned, self.calls = pinned, []
+
+    def is_pinned(self):
+        return self.pinned
+
+    def detach(self):
+        return self
+
+    def clone(self):
+        self.calls.append("clone")
+        return self
+
+    def to(self, device, non_blocking=False):
+        self.calls.append(("to", device, non_blocking))
+        return object()
+
+
+def _fake_recording():
+    host = {k: (_HostTensor(), None, _HostTensor()) for k in ("f", "b")}
+    rec = sr.Recording(2, 1, 1, "1f1b", 8, {(1, 0): host["f"]}, {(0, 3): host["b"]})
+    return rec, host
+
+
+def test_a_replayed_receive_on_cuda_is_one_non_blocking_copy_with_no_cpu_clone():
+    """The copy call itself: ``non_blocking=True`` from a pinned tensor is ``cudaMemcpyAsync`` on the current stream (no
+    ``memcpy_and_sync``, so no ``hipMemcpyWithStream`` and no wait of the host for the stream), and nothing is copied on the host
+    first (a ``clone`` of the carry is a second host copy of it inside the loop)."""
+    rec, host = _fake_recording()
+    nb = sr.ReplayNeighbours(rec, "cuda")
+    for received, tensors in ((nb.recv_forward(1, 0), host["f"]), (nb.recv_backward(0, 3), host["b"])):
+        assert len(received) == 3 and received[1] is None  # a None gradient slot stays in place
+        for t in (tensors[0], tensors[2]):
+            assert t.calls == [("to", torch.device("cuda"), True)]  # one copy, asynchronous, no clone
+        assert received[0] is not received[2]  # each receive tensor is its own new device tensor
+
+
+def test_a_replayed_receive_on_cuda_refuses_a_pageable_source(fake_pinning):
+    """A source that is not pinned would be copied with the host blocked until the stream has drained, so the next action would
+    start on an idle GPU. It is refused before any copy (a real copy to ``cuda`` here would raise something else).
+    """
+    rec = sr.Recording(
+        2, 1, 1, "1f1b", 8, {(1, 0): (torch.ones(3), torch.ones(2))}, {(0, 3): (None, torch.ones(2))}
+    )
+    nb = sr.ReplayNeighbours(rec, "cuda")
+    with pytest.raises(
+        ValueError, match=r"forward tensor of stage 1, micro-batch 0 is in pageable host memory.*pin_memory"
+    ):
+        nb.recv_forward(1, 0)
+    with pytest.raises(
+        ValueError, match=r"backward tensor of stage 0, micro-batch 3 is in pageable host memory"
+    ):
+        nb.recv_backward(0, 3)
+    rec.forward[(1, 0)] = (
+        rec.forward[(1, 0)][0].pin_memory(),
+        torch.ones(2),
+    )  # one pinned, one pageable: still refused
+    with pytest.raises(ValueError, match="pageable host memory"):
+        nb.recv_forward(1, 0)
+
+
+def test_pin_memory_pins_every_recorded_tensor_in_place_and_keeps_the_values(fake_pinning):
+    rec = sr.Recording(2, 1, 1, "1f1b", 8)
+    rec.forward[(1, 0)] = (torch.randn(2, 3), torch.randn(4, dtype=torch.bfloat16))
+    rec.backward[(0, 3)] = (None, torch.randn(4))
+    before = {k: v for table in (rec.forward, rec.backward) for k, v in table.items()}
+    assert rec.pin_memory() is rec
+    for table in (rec.forward, rec.backward):
+        for key, tensors in table.items():
+            assert len(tensors) == len(before[key])
+            for old, new in zip(before[key], tensors):
+                if old is None:
+                    assert new is None
+                else:
+                    assert new.is_pinned() and not old.is_pinned()
+                    assert new.dtype == old.dtype and torch.equal(new, old)  # same bits
+    again = {k: v for table in (rec.forward, rec.backward) for k, v in table.items()}
+    rec.pin_memory()
+    assert all(
+        a is b for k in again for a, b in zip(again[k], (rec.forward | rec.backward)[k])
+    )  # nothing is pinned twice
+
+
+def test_a_replay_on_the_cpu_is_an_independent_copy_equal_to_the_recorded_bits(tmp_path):
+    """The CPU path is the one the CPU proofs run: a copy of the recorded tensor (the stage may write in it), bitwise equal."""
+    rec = sr.Recording(2, 1, 1, "1f1b", 8)
+    rec.forward[(1, 0)] = (torch.randn(2, 3), torch.randn(4, dtype=torch.bfloat16))
+    rec.backward[(0, 3)] = (None, torch.randn(4))
+    nb = sr.ReplayNeighbours(rec)
+    for got, want in (
+        (nb.recv_forward(1, 0), rec.forward[(1, 0)]),
+        (nb.recv_backward(0, 3), rec.backward[(0, 3)]),
+    ):
+        for g, w in zip(got, want):
+            assert (g is None) == (w is None)
+            if g is not None:
+                assert g.dtype == w.dtype and torch.equal(g, w) and g.data_ptr() != w.data_ptr()
+    before = rec.forward[(1, 0)][0].clone()
+    nb.recv_forward(1, 0)[0].zero_()  # a write in the received tensor does not reach the recording
+    assert torch.equal(rec.forward[(1, 0)][0], before)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_a_slice_runner_pins_the_recording_it_reads_itself_on_a_cuda_device_only(
+    tmp_path, monkeypatch, device
+):
+    rec = sr.Recording(
+        4, 2, 2, "interleaved", 8
+    )  # of another layout: the runner refuses it after it has read (and pinned) the file
+    rec.forward[(1, 0)] = (torch.ones(2),)
+    path = str(tmp_path / "r.pt")
+    rec.save(path)
+    pinned = []
+    monkeypatch.setattr(sr.Recording, "pin_memory", lambda self: pinned.append(self) or self)
+    monkeypatch.setattr(
+        sr, "torch_lowered_actions", lambda *a, **k: []
+    )  # the action list is not what this test is about
+    monkeypatch.setattr(sr, "compute_actions", lambda actions: [])
+    cfg = _cfg(neighbours={"mode": "replay", "path": path})
+    with pytest.raises(ValueError, match="recording is of"):
+        sr.SliceRunner(cfg, torch.nn.Module(), device=device)
+    assert len(pinned) == (1 if device == "cuda" else 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_replayed_receive_on_a_gpu_equals_the_old_copy_and_does_not_synchronise_the_host():
+    """GPU only. Bitwise equal to the former ``clone().to(device)``, and ``set_sync_debug_mode('error')`` (which turns every
+    ``memcpy_and_sync`` / stream synchronisation into an error) stays quiet around the receives; the former copy trips it.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    rec = sr.Recording(2, 1, 1, "1f1b", 8)
+    rec.forward[(1, 0)] = (torch.randn(1, 64, 32), torch.randn(1, 16, 48), torch.randn(1, 32))
+    rec.backward[(0, 3)] = (None, torch.randn(1, 32))
+    old = {
+        k: tuple(None if t is None else t.clone().to(device) for t in v)
+        for k, v in {**rec.forward, **rec.backward}.items()
+    }
+    rec.pin_memory()
+    nb = sr.ReplayNeighbours(rec, device)
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        got = {(1, 0): nb.recv_forward(1, 0), (0, 3): nb.recv_backward(0, 3)}
+        with pytest.raises(RuntimeError):  # the detector sees the former path
+            rec.forward[(1, 0)][0].clone().to(device)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    torch.cuda.synchronize()
+    for key, tensors in got.items():
+        for g, o in zip(tensors, old[key]):
+            assert (g is None) == (o is None)
+            if g is not None:
+                assert g.device == o.device and g.dtype == o.dtype and torch.equal(g, o)
+
+
 def test_a_recording_of_another_layout_is_refused():
     rec = sr.Recording(4, 2, 2, "interleaved", 8)  # rank 2's recording for a slice of rank 1
     cfg = _cfg(neighbours={"mode": "replay", "path": "unused"})

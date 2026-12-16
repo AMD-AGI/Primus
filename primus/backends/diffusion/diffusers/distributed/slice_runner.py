@@ -54,8 +54,13 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
 * **Loss and aux.** The rank that owns the last stage computes the real loss (the caller's ``loss_fn(output, index)``, the
   closure the engine uses); every other rank seeds its backward from the received gradient. The MoE aux loss and the
   token-choice routing statistics come from the real modules and stay stage-local.
-* **Timing.** ``free``: no waits; the time of every action is recorded, **without** its receive (the made-up or replayed tensors
-  are produced before the timer starts); the FSDP actions have their own records (``UNSHARD``, ``RESHARD``, ``REDUCE_GRAD``,
+* **Timing.** ``free``: no waits, the actions run one after another (the idle gaps of the real pipeline are not injected, so an action
+  that waits for a neighbour in the real run starts at once here); the time of every action is recorded, **without** its receive
+  (the made-up or replayed tensors are produced before the timer starts). On a CUDA device a replayed receive is an asynchronous
+  copy on the current stream from page-locked host memory (:meth:`Recording.pin_memory`; an unpinned source is refused): the host
+  does not wait for the stream and the next action is issued ahead of the GPU, as after the real stage's receive, which is a stream
+  wait. A blocking copy from pageable memory would leave the GPU idle and the host behind at the start of the next action, which
+  would then take longer than in the real run. The FSDP actions have their own records (``UNSHARD``, ``RESHARD``, ``REDUCE_GRAD``,
   ``WAIT_REDUCE_GRAD``), and the wait for a stage's all-gather that precedes a compute action is its own record
   (``UNSHARD_WAIT``), so the exposed all-gather and reduce-scatter time is visible apart from the compute. On a CUDA device the
   times are CUDA events on the current stream (no synchronisation between actions, so work can overlap across actions; one
@@ -659,6 +664,22 @@ class Recording:
             self.ep,
         )
 
+    def pin_memory(self) -> "Recording":
+        """Put the host tensors in page-locked memory, in place, and return ``self`` (a tensor that is pinned already stays). A copy
+        from pinned memory to a CUDA device is an asynchronous DMA on the current stream; from pageable memory it blocks the host
+        until the stream has drained (:class:`ReplayNeighbours` refuses it). A tensor is replaced right after its copy is made, so the
+        host holds one more tensor than the recording, not a second recording."""
+
+        def pin(table):
+            for key in list(table):
+                table[key] = tuple(
+                    None if t is None else (t if t.is_pinned() else t.pin_memory()) for t in table[key]
+                )
+
+        pin(self.forward)
+        pin(self.backward)
+        return self
+
     def save(self, path: str) -> None:
         def pack(table):
             return {
@@ -761,7 +782,11 @@ class SyntheticNeighbours(Neighbours):
 
 
 class ReplayNeighbours(Neighbours):
-    """The tensors of a :class:`Recording`, by (stage, micro-batch)."""
+    """The tensors of a :class:`Recording`, by (stage, micro-batch). On the CPU a receive is a copy of the recorded tensor. On a CUDA
+    device it is a ``non_blocking`` copy of the recorded tensor, which must be in pinned host memory (:meth:`Recording.pin_memory`; a
+    pageable source is refused): an asynchronous DMA ordered on the current stream, no CPU copy and no wait of the host for the stream.
+    Each receive gets its own new device tensor of the recorded size, as the real stage's receive buffer does.
+    """
 
     def __init__(self, recording: Recording, device: Any = "cpu"):
         self.recording = recording
@@ -775,7 +800,17 @@ class ReplayNeighbours(Neighbours):
                 f"the recording of virtual rank {self.recording.rank} has no {kind} tensors for stage {stage}, "
                 f"micro-batch {mb}: record the real pipeline with the same pp, V, schedule and microbatches"
             ) from None
-        return tuple(None if t is None else t.detach().clone().to(self.device) for t in tensors)
+        if self.device.type != "cuda":
+            return tuple(None if t is None else t.detach().clone().to(self.device) for t in tensors)
+        for t in tensors:  # every source is checked before the first copy is issued
+            if t is not None and not t.is_pinned():
+                raise ValueError(
+                    f"the recorded {kind} tensor of stage {stage}, micro-batch {mb} is in pageable host memory: a copy from it to "
+                    f"{self.device} blocks the host until the stream has drained and leaves the GPU idle at the start of the next "
+                    "action, which the real stage's receive does not. Pin the recording first (Recording.pin_memory(); the "
+                    "trainer's slice run does it when it reads the file)"
+                )
+        return tuple(None if t is None else t.detach().to(self.device, non_blocking=True) for t in tensors)
 
     def recv_forward(self, stage: int, mb: int) -> Carry:
         return self._get(self.recording.forward, "forward", stage, mb)
@@ -997,6 +1032,8 @@ class SliceRunner:
                     "neighbours: replay needs the recording: pass recording= or set neighbours: {mode: replay, path: ...}"
                 )
             self._recording = Recording.load(cfg.replay_path)
+            if self.device.type == "cuda":
+                self._recording.pin_memory()
         if self._recording is not None:
             self._check_recording(self._recording)
         self.fsdp = None if fsdp is None else dict(fsdp)
@@ -1220,7 +1257,8 @@ class SliceRunner:
                 continue
             if kind not in COMPUTE_ACTIONS:
                 raise NotImplementedError(f"the slice runner does not run the action {action}")
-            # the receive (made-up draw and host-to-device copy, or the replay clone) is not part of the action's time
+            # the receive (made-up draw and host-to-device copy, or the replayed carry) is not part of the action's time; a replayed carry on a
+            # CUDA device is an asynchronous copy from pinned memory, so the host goes on to issue the action without waiting for the stream
             received = None
             if kind == "F" and not first and s - 1 not in self.stages:
                 received = nb.recv_forward(s, mb)

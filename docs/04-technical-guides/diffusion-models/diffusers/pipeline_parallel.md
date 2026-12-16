@@ -182,7 +182,9 @@ recording per step (`{step}` is required in both paths), so every step of the sl
 rank's (set `record_warmup_steps: 0` on the real run to record step 1 as well). A slice run longer than the recorded steps is refused at the
 first step without a recording, and a recording of another step, data-parallel size or expert-parallel size is refused. The slice logs once that
 each step replays the real step with the same number. It reads each step's file before the step's actions, so no read runs during a timed
-action. A recording holds the activations and gradients of `microbatches` micro-batches per step and rank. It is copied inside the step's `F`
+action, and on a GPU it page-locks the tensors there: a replayed receive is an asynchronous copy on the current stream (no host wait, no
+CPU copy), as the real stage's receive is a stream wait, and a pageable source is refused. With `timing: free` the actions run back to back,
+without the real pipeline's idle gaps. A recording holds the activations and gradients of `microbatches` micro-batches per step and rank. It is copied inside the step's `F`
 and `B` calls, so `record_pipeline` and `record_actions` are refused together: record the replay in one real run and the times in another.
 
 The per-action record is JSON lines: a header (`source` is `engine` or `slice`, the layout, `microbatches`, `warmup_steps`), then per
