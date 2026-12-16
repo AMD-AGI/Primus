@@ -105,6 +105,31 @@ stage as its root. The global gradient norm is the all-reduce over the PP group 
 micro-batch; this costs memory (the stage's unsharded parameters and fp32 gradients stay resident through the step).
 Activation checkpointing is expected to be needed for Wan 14B.
 
+## The slice runner (one virtual rank on one node)
+
+`primus_diffusion_pp.virtual` (`distributed/slice_runner.py`) plays **one** rank of a larger interleaved or ZBV pipeline on a
+world of one stage: it builds only the chunks of that virtual rank (the meta build keeps the prologue only if the rank owns stage 0
+and the epilogue only if it owns the last stage), runs torch's own action list for the rank (F, I, W, full backward) with the real
+stage modules, and stands in for the neighbours. It is not a training mode yet: only the CPU record / replay validation is in place.
+
+```yaml
+      primus_diffusion_pp:
+        virtual:
+          pp: 4                  # ranks of the emulated pipeline
+          V: 2                   # chunks per rank
+          rank: 1                # the virtual rank this process plays
+          schedule: interleaved  # interleaved | zbv (zbv: V = 2)
+          microbatches: 8
+          neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (GPU step: raises)
+          timing: free           # free | replay (raises for now)
+          dp_replicas: 1         # validated; emulation is a follow-up
+```
+
+`synthetic` hands the stage a seeded carry of the exact shape and a seeded gradient and drops what it sends; `replay` uses the
+tensors a `PipelineRecorder` took from a real run of the same layout. The rank that owns the last stage computes the real loss; the
+MoE aux loss and the token-choice statistics are the real modules' and stay stage-local. The carry between stages must have one
+shape and dtype signature, and FSDP2-wrapped stages are not driven yet.
+
 ## Refusals (at setup)
 
 A model without the `pp` capability, context parallelism, tensor parallelism, `sharding: ddp` or `zero1`, quantized linears or the
@@ -124,4 +149,5 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Mesh layout and group membership of the `pp` axis, each refusal above, the MLPerf refusal | tested on CPU |
 | NCCL / RCCL runs of the worker cases of the GPU smoke on the tiny Wan model (`pp_worker.py --device cuda`: PP 2 and 4, also with data parallel and HSDP, activation checkpointing, dynamic stage metadata, checkpoint save and resume, export, a non-finite gradient, a mismatched micro-batch shape, the FSDP-root guard) and of `pp4_uneven`, on 2 and 4 GPUs | run on GPU (tiny model) |
 | The other worker cases (`--cases all` beyond the GPU smoke) and Wan 2.2 A14B | not run on a GPU at this revision |
+| Slice runner with replayed neighbours against a real PP4 x V2 pipeline (interleaved and ZBV; tiny Wan and token-choice Nucleus MoE): action order, parameter gradients, losses and gate statistics bitwise equal on every virtual rank | tested on CPU (gloo) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |

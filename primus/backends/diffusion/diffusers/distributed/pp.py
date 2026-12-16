@@ -400,9 +400,8 @@ def trim_to_stage(
     )
 
 
-# Follow-up note: ``virtual_stage_ids`` / ``build_virtual_stage`` have no production caller yet. They are the build half of the virtual-stage
-# slice runner (a world of one stage that runs only the chunks of one virtual rank), which is not in this branch; they are tested
-# against the full model's weights so the runner can call them as they are.
+# ``virtual_stage_ids`` / ``build_virtual_stage`` have no training caller: they are the build half of the virtual-stage slice runner
+# (``slice_runner.py``: a world of one stage that runs only the chunks of one virtual rank), and are tested against the full model's weights.
 def virtual_stage_ids(pp: int, virtual: int, rank: int, schedule: str = "looped") -> List[int]:
     """The stages (of ``pp * virtual``) the virtual rank ``rank`` of a ``pp``-rank pipeline holds: ``looped`` (the
     interleaved schedules: chunk ``c`` is stage ``c * pp + rank``) or ``v`` (the V-shaped zero-bubble placement: stages
