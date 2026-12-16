@@ -85,6 +85,130 @@ class TestActivationCheckpointing:
         assert automodel.selective == [["b0", "b1"]]
 
 
+class TestKeepSelfAttention:
+    """The ``primus_wan.ac_keep_*`` branches: where they apply, and the warning when a setting is ignored."""
+
+    @pytest.fixture
+    def keeps(self, monkeypatch):
+        calls = {"keep": [], "kept_linear": []}
+        monkeypatch.setattr(
+            wan.ac, "apply_keeping_self_attention", lambda *a, **k: calls["keep"].append(k.get("extra_ops"))
+        )
+        from primus.backends.automodel.models.wan import kept_linear
+
+        monkeypatch.setattr(kept_linear, "install", lambda model, **k: calls["kept_linear"].append(k))
+        return calls
+
+    def test_full_ac_keeps_self_attention(self, automodel, keeps, set_option):
+        set_option("primus_wan.ac_keep_self_attention", True)
+        automodel.sidecar._apply(_model(), activation_checkpointing=True)
+        assert keeps["keep"] == [()] and keeps["kept_linear"] == []
+        assert automodel.apply[-1]["activation_checkpointing"] is False, "parent must not wrap again"
+        assert automodel.full == []
+
+    def test_kept_linears_are_installed_and_their_ops_kept(self, automodel, keeps, set_option):
+        from primus.backends.automodel.models.wan import kept_linear
+
+        set_option("primus_wan.ac_keep_self_attention", True)
+        set_option("primus_wan.ac_keep_ffn_up", True)
+        automodel.sidecar._apply(_model(), activation_checkpointing=True)
+        assert keeps["kept_linear"] == [{"ffn_up": True, "qkv": False, "log_prefix": wan._LOG_PREFIX}]
+        assert keeps["keep"] == [kept_linear.KEPT_LINEAR_OPS]
+
+    def test_tensor_parallelism_falls_back_to_full_ac(self, automodel, keeps, set_option, caplog):
+        set_option("primus_wan.ac_keep_self_attention", True)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), device_mesh=FakeDeviceMesh(2), activation_checkpointing=True)
+        assert keeps["keep"] == []
+        assert automodel.full == [["b0", "b1"]]
+        assert "ac_keep_self_attention is ignored" in caplog.text
+
+    @pytest.mark.parametrize(
+        "value, reason", [(False, "activation checkpointing is off"), ("selective", "is selective")]
+    )
+    def test_keeps_outside_full_ac_are_reported(self, automodel, keeps, set_option, caplog, value, reason):
+        set_option("primus_wan.ac_keep_self_attention", True)
+        set_option("primus_wan.ac_keep_qkv", True)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), activation_checkpointing=value)
+        assert keeps["keep"] == []
+        assert "primus_wan.ac_keep_self_attention, primus_wan.ac_keep_qkv ignored" in caplog.text
+        assert reason in caplog.text
+
+    def test_linear_keeps_without_self_attention_are_reported(self, automodel, keeps, set_option, caplog):
+        set_option("primus_wan.ac_keep_ffn_up", True)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), activation_checkpointing=True)
+        assert keeps["keep"] == [] and keeps["kept_linear"] == []
+        assert automodel.full == [["b0", "b1"]]
+        assert "primus_wan.ac_keep_ffn_up ignored" in caplog.text
+
+    def test_nothing_is_reported_without_keeps(self, automodel, keeps, caplog):
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), activation_checkpointing=False)
+        assert "ignored" not in caplog.text
+
+
+class TestKeepFfnDownFused:
+    """``primus_perf.wan_ac_keep_ffn_down_fused``: the keep list gets the op only when ``ffn_down_fused.ensure()`` says
+    the block forward calls it; otherwise a warning, and full AC keeping self-attention still applies."""
+
+    @pytest.fixture
+    def keeping(self, automodel, monkeypatch, set_option):
+        from primus.backends.automodel.distributed import activation_checkpointing as ac
+
+        set_option("primus_wan.ac_keep_self_attention", True)
+        set_option("primus_perf.wan_ac_keep_ffn_down_fused", True)
+        calls = []
+        monkeypatch.setattr(
+            ac, "apply_keeping_self_attention", lambda helpers, model, attrs, **kw: calls.append(kw)
+        )
+        return calls
+
+    def _ensure(self, monkeypatch, result):
+        from primus.backends.automodel.models.wan import ffn_down_fused
+
+        called = []
+        monkeypatch.setattr(ffn_down_fused, "ensure", lambda: called.append(True) or result)
+        return called, ffn_down_fused
+
+    def test_ensure_adds_the_kept_op(self, automodel, keeping, monkeypatch):
+        called, ffn_down_fused = self._ensure(monkeypatch, True)
+        automodel.sidecar._apply(_model(), activation_checkpointing=True)
+        assert called == [True]
+        assert set(ffn_down_fused.KEPT_OPS) <= set(keeping[-1]["extra_ops"])
+        assert automodel.apply[-1]["activation_checkpointing"] is False
+
+    def test_a_declined_ensure_warns_and_keeps_no_op(self, automodel, keeping, monkeypatch, caplog):
+        _, ffn_down_fused = self._ensure(monkeypatch, False)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), activation_checkpointing=True)
+        assert not set(ffn_down_fused.KEPT_OPS) & set(keeping[-1]["extra_ops"])
+        assert "the FFN down-projection is not kept" in caplog.text
+
+    def test_not_asked_without_full_ac(self, automodel, keeping, monkeypatch, caplog):
+        called, _ = self._ensure(monkeypatch, True)
+        with caplog.at_level("WARNING"):
+            automodel.sidecar._apply(_model(), activation_checkpointing=False)
+        assert called == [] and keeping == []
+        assert (
+            "primus_perf.wan_ac_keep_ffn_down_fused ignored: activation checkpointing is off" in caplog.text
+        )
+
+    def test_a_later_model_does_not_inherit_the_decision(self, automodel, keeping, monkeypatch):
+        """The decision is made per model: after a model that uses the op, one with AC off runs the stock path."""
+        from primus.backends.automodel.models.wan import ffn_down_fused
+
+        monkeypatch.setattr(ffn_down_fused, "_state", {"in_use": True, "op": object()})
+        automodel.sidecar._apply(_model(), activation_checkpointing=False)
+        assert ffn_down_fused.in_use() is False
+
+    def test_not_asked_under_tensor_parallelism(self, automodel, keeping, monkeypatch):
+        called, _ = self._ensure(monkeypatch, True)
+        automodel.sidecar._apply(_model(), device_mesh=FakeDeviceMesh(2), activation_checkpointing=True)
+        assert called == [] and keeping == []
+
+
 class TestReshardAfterForward:
     @pytest.mark.parametrize("value", [False, True])
     def test_value_reaches_the_sharding_call(self, automodel, value):

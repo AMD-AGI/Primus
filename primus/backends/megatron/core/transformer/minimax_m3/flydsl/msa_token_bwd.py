@@ -1207,6 +1207,26 @@ def dkdv_two_token_steps_eligible(block_size: int, w32: bool) -> bool:
     return bool(w32) and int(block_size) == _TWO_TOKEN_STEP_BLOCK
 
 
+def dkdv_direct_lse_eligible(two_token_steps: bool, lean_masks: bool) -> bool:
+    """``msa_dkdv_direct_lse``: whether the dK/dV kernel that loads LSE / delta straight from
+    their buffers may stand in for the one that passes them through LDS. It is offered for the
+    kernel variants it was compiled, tested and timed for: the gfx1250 kernel with two tokens
+    per step and ``msa_lean_masks`` (at most 236 of 256 VGPRs, no scratch, with and without dS
+    stores; the kernel without the lean masks keeps the LDS table). A rule on the kernel variant
+    alone (the same at every S, B and selection), decided before any buffer or kernel is made."""
+    return bool(two_token_steps) and bool(lean_masks)
+
+
+def dkdv_k_in_regs_eligible(direct_lse: bool) -> bool:
+    """``msa_dkdv_k_in_regs``: whether the dK/dV kernel that keeps two of a wave's K fragments in
+    registers may stand in for the one that re-reads them from LDS every step. It is offered for
+    the kernel variant it was compiled, tested and timed for (the gfx1250 two-token kernel with
+    ``msa_dkdv_direct_lse`` in use, whose register budget leaves room for them): a rule on the
+    kernel variant alone, the same at every S, B and selection, decided before any buffer or
+    kernel is made."""
+    return bool(direct_lse)
+
+
 def _ds_probe(S, B, Hkv, topk, block_size, softmax_scale, device, with_walk, seed=0):
     """Probe inputs of one MSA backward call's shape for the ``dq_from_ds`` check: ``(args,
     plan, walk_slots)`` with ``args`` as ``msa_token_bwd`` takes them. q, k, v and dout as the unit
@@ -1244,7 +1264,10 @@ def _ds_checked(key, device, kwargs, with_walk) -> bool:
     """``dq_from_ds`` for the shape of ``key``, decided once on :func:`_ds_probe` inputs of that
     shape, so that every rank and a resumed run decide alike: kept only if two of its runs give
     the same bits and its ``dq``, ``dk`` and ``dv`` are finite and within ``_DS_CHECK_TOL`` of the
-    reference kernels'. ``kwargs``: the call's other options (the variant that will be used).
+    reference kernels'. ``kwargs``: the call's other options (the variant that will be used), but
+    for ``dkdv_two_token_steps``: the probe runs the four-token dK/dV kernel, which the two-token
+    one matches bit for bit or replaces (its own check, on the call's tensors), so the verdict is
+    the same and the probe holds one dS buffer instead of two.
     Nothing is decided (False, not cached) under graph capture. A GPU fault or running out of
     memory is raised; any other error keeps the reference kernels."""
     if torch.cuda.is_current_stream_capturing():
@@ -1253,6 +1276,11 @@ def _ds_checked(key, device, kwargs, with_walk) -> bool:
     from primus.core.utils.module_utils import log_rank_0, warning_rank_all
 
     S, B, Hkv, topk, block_size, softmax_scale = key[:6]
+    kwargs = {
+        name: value
+        for name, value in kwargs.items()
+        if name not in ("dkdv_two_token_steps", "dkdv_direct_lse")  # direct_lse needs the two-token kernel
+    }
     try:
         args, plan, walk_slots = _ds_probe(S, B, Hkv, topk, block_size, softmax_scale, device, with_walk)
         want = msa_token_bwd(*args, plan=plan, **kwargs)
@@ -1281,6 +1309,96 @@ def _ds_checked(key, device, kwargs, with_walk) -> bool:
     return ok
 
 
+def _ds_key_and_kwargs(
+    S,
+    B,
+    Hkv,
+    topk,
+    block_size,
+    softmax_scale,
+    with_walk,
+    shared_tiles,
+    step_mask_skip,
+    ds_chunk_store,
+    dq_early_issue,
+    dkdv_two_token_steps,
+    dkdv_direct_lse=False,
+):
+    """``_DS_OK`` key of a backward call's ``dq_from_ds`` decision, and the options its comparison
+    runs with (the variant that will be used)."""
+    kwargs = dict(shared_tiles=shared_tiles, step_mask_skip=step_mask_skip)
+    if ds_chunk_store:
+        kwargs["ds_chunk_store"] = True
+    if dq_early_issue:
+        kwargs["dq_early_issue"] = True
+    if dkdv_two_token_steps:
+        kwargs["dkdv_two_token_steps"] = True
+    if dkdv_direct_lse:
+        kwargs["dkdv_direct_lse"] = True
+    key = (
+        S,
+        B,
+        Hkv,
+        topk,
+        block_size,
+        float(softmax_scale),
+        bool(with_walk),
+        bool(ds_chunk_store),
+        bool(dq_early_issue),
+        bool(dkdv_two_token_steps),
+        bool(dkdv_direct_lse),
+    )
+    return key, kwargs
+
+
+def decide_dq_from_ds(
+    q,
+    k,
+    block_table,
+    softmax_scale=None,
+    block_size=128,
+    walk_slots=None,
+    shared_tiles=False,
+    step_mask_skip=False,
+    ds_chunk_store=False,
+    dq_early_issue=False,
+    dkdv_two_token_steps=False,
+    dkdv_direct_lse=False,
+) -> None:
+    """Take the ``dq_from_ds`` comparison of a backward call with these arguments ahead of it,
+    when its shape is eligible and not decided yet: same key, probe and verdict as in
+    :func:`msa_token_bwd`, which then finds the shape decided. The forward calls this, so that the
+    probe's buffers (a dS buffer of its own, 8 GiB at S 32768, top-k 16) come on top of the
+    forward's tensors instead of the backward's (``dout``, the call's own dS buffer and, at the
+    first backward of a step, every layer's saved activations)."""
+    if "gfx1250" not in get_hip_arch():
+        return
+    S, B = q.shape[0], q.shape[1]
+    Hkv = k.shape[2]
+    topk = block_table.shape[-1]
+    if softmax_scale is None:
+        softmax_scale = D**-0.5
+    if not _ds_eligible(B, Hkv, S, topk, block_size, block_table, walk_slots):
+        return
+    key, kwargs = _ds_key_and_kwargs(
+        S,
+        B,
+        Hkv,
+        topk,
+        block_size,
+        softmax_scale,
+        walk_slots is not None,
+        shared_tiles,
+        step_mask_skip,
+        ds_chunk_store,
+        dq_early_issue,
+        dkdv_two_token_steps,
+        dkdv_direct_lse,
+    )
+    if key not in _DS_OK:
+        _ds_checked(key, q.device, kwargs, walk_slots is not None)
+
+
 def msa_token_bwd(
     dout,
     q,
@@ -1299,6 +1417,8 @@ def msa_token_bwd(
     ds_chunk_store=False,
     dq_early_issue=False,
     dkdv_two_token_steps=False,
+    dkdv_direct_lse=False,
+    dkdv_k_in_regs=True,
 ):
     """Gradients of ``msa_token_fwd``.
 
@@ -1326,8 +1446,9 @@ def msa_token_bwd(
             launch. Same terms, the ``dS`` of the dK/dV kernel instead of the dQ kernel's own (they
             differ in the last bit of ``S``) and ``delta`` summed in another order. Deterministic:
             every ``dS`` record is written by exactly one workgroup. The first call for a shape
-            runs both paths on probe inputs of that shape (:func:`_ds_checked`, the same verdict
-            on every rank) and keeps the reference kernels unless two runs of ``dq_from_ds`` give
+            (or the forward before it, :func:`decide_dq_from_ds`) runs both paths on probe inputs
+            of that shape (:func:`_ds_checked`, the same verdict on every rank) and keeps the
+            reference kernels unless two runs of ``dq_from_ds`` give
             the same bits and its ``dq``, ``dk`` and ``dv`` agree within ``_DS_CHECK_TOL`` (and
             are finite). Shapes whose ``dS`` buffer would exceed ``_DS_MAX_BYTES`` keep the
             reference kernels (logged once per shape).
@@ -1342,6 +1463,12 @@ def msa_token_bwd(
             ``early_issue``; lockstep layout only). Same tiles and arithmetic: the first call for a
             shape compares every bit of ``dq`` with the kernel without it, on that call's ``dS``
             (``bitwise_check``), and keeps that kernel on a mismatch.
+        dkdv_k_in_regs: with ``dkdv_direct_lse`` in use (``msa_dkdv_k_in_regs``; on unless a
+            caller, such as a test's reference run, turns it off): that kernel keeps two of each
+            wave's K fragments in registers instead of re-reading them from LDS every step
+            (``build_dkdv_w32``, ``k_in_regs``). Same operands, same arithmetic; the first call
+            for a shape compares every bit of the fp32 chunk partials (and of dS with
+            ``dq_from_ds``) with the kernel without it and keeps that one on a mismatch.
         walk_slots: with ``dq_from_ds`` and a permuted ``block_table`` (``msa_aligned_block_walk``),
             the int32 ``[B, Hkv, S, topk]`` slot of each walk position in the table ``plan`` was
             built from.
@@ -1349,6 +1476,13 @@ def msa_token_bwd(
             two tokens per step instead of four (``build_dkdv_w32``, ``tokens_per_step``). Same
             entries, accumulators and order; the first call for a shape compares every bit of
             the fp32 chunk partials (and of dS with ``dq_from_ds``) with the four-token kernel
+            and keeps that one on a mismatch.
+        dkdv_direct_lse: gfx1250 only (``msa_dkdv_direct_lse``, with ``dkdv_two_token_steps`` and
+            ``step_mask_skip`` in use): the two-token dK/dV kernel loads each lane's LSE and delta
+            values straight from their buffers instead of staging them in LDS
+            (``build_dkdv_w32``, ``direct_lse``). Same
+            values, same arithmetic; the first call for a shape compares every bit of the fp32
+            chunk partials (and of dS with ``dq_from_ds``) with the two-token kernel without it
             and keeps that one on a mismatch.
 
     Returns:
@@ -1380,24 +1514,20 @@ def msa_token_bwd(
         if dq_from_ds == "force":
             use_ds = True
         else:
-            kwargs = dict(shared_tiles=shared_tiles, step_mask_skip=step_mask_skip)
-            if ds_chunk_store:
-                kwargs["ds_chunk_store"] = True  # the comparison runs the variant that will be used
-            if dq_early_issue:
-                kwargs["dq_early_issue"] = True
-            if dkdv_two_token_steps:
-                kwargs["dkdv_two_token_steps"] = True
-            key = (
+            key, kwargs = _ds_key_and_kwargs(
                 S,
                 B,
                 Hkv,
                 topk,
                 block_size,
-                float(softmax_scale),
+                softmax_scale,
                 walk_slots is not None,
-                bool(ds_chunk_store),
-                bool(dq_early_issue),
-                bool(dkdv_two_token_steps),
+                shared_tiles,
+                step_mask_skip,
+                ds_chunk_store,
+                dq_early_issue,
+                dkdv_two_token_steps,
+                dkdv_direct_lse,
             )
             decided = _DS_OK.get(key)
             if decided is None:
@@ -1484,7 +1614,7 @@ def msa_token_bwd(
             )
         dq, delta = run_dq(tpw, skip)
 
-    def run_kv(skip, ws_out, ds_out=None, two=False):
+    def run_kv(skip, ws_out, ds_out=None, two=False, direct=False, kreg=False):
         emit = ds_out is not None
         kv_args = (q, k, v, dout, lse, delta, plan.chunks, plan.entries, ws_out)
         if w32:
@@ -1501,10 +1631,15 @@ def msa_token_bwd(
             kv_key = ("ds_chunk_store",) + kv_key
         if two:
             kv_key = ("two_token_steps",) + kv_key
+        if direct:
+            kv_key = ("direct_lse",) + kv_key
+        if kreg:
+            kv_key = ("k_in_regs",) + kv_key
         fn = _DKDV_CACHE.get(kv_key)
         if fn is None:
             if w32:
                 from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_token_bwd_w32 import (
+                    DKDV_K_IN_REGS,
                     build_dkdv_w32,
                 )
 
@@ -1517,13 +1652,16 @@ def msa_token_bwd(
                     **({"emit_ds": True} if emit else {}),
                     **({"ds_chunk_store": True} if chunk_store else {}),
                     **({"tokens_per_step": 2} if two else {}),
+                    **({"direct_lse": True} if direct else {}),
+                    **({"k_in_regs": DKDV_K_IN_REGS} if kreg else {}),
                 )
             else:
                 built = build_dkdv(Hkv, block_size, float(softmax_scale), topk)
             fn = built.compile(*kv_args)
             _DKDV_CACHE[kv_key] = fn
         fn(*kv_args)
-        return (ws_out, ds_out) if emit else (ws_out,)
+        # always two outputs (ds_out is None without emit), so callers compare like with like
+        return ws_out, ds_out
 
     skip = False
     if step_mask_skip and w32:
@@ -1545,28 +1683,30 @@ def msa_token_bwd(
         # one [block_size keys, 16 heads] bf16 record per table entry; dK/dV writes the live ones
         ds = torch.empty((B * Hkv * S * topk, block_size, HPW), dtype=torch.bfloat16, device=q.device)
     two = False
+
+    def run_kv_probe(new, two_tokens, direct=False, kreg=False):
+        # the variant this call is about to use (lean masks, dS stores), on this call's tensors:
+        # the fp32 chunk partials and, with msa_dq_from_ds, every dS record (zeroed first: the
+        # kernels write the live records only). The replaced kernel's probe (not ``new``) writes
+        # into ws and ds themselves, which the launch below rewrites, so a check holds one extra
+        # copy of each; compared as 64-bit integers (every bit, without same_bits' NaN masks and
+        # copies, and torch.equal's mask has one byte per 8 bytes of dS, not per 2).
+        ws_probe = torch.empty_like(ws) if new else ws
+        ds_probe = None
+        if use_ds:
+            ds_probe = torch.empty_like(ds) if new else ds
+            ds_probe.zero_()
+        got = run_kv(skip, ws_probe, ds_probe, two=two_tokens, direct=direct, kreg=kreg)
+        return [got[0].view(torch.int64)] + ([got[1].view(torch.int64)] if use_ds else [])
+
     # eligibility first (kernel family, block size), then one comparison per shape and kernel variant
     if dkdv_two_token_steps and dkdv_two_token_steps_eligible(block_size, w32):
         from primus.backends.megatron.core.fusions import bitwise_check
 
-        def run_kv_probe(two_tokens):
-            # the variant this call is about to use (lean masks, dS stores), on this call's tensors:
-            # the fp32 chunk partials and, with msa_dq_from_ds, every dS record (zeroed first: the
-            # kernels write the live records only). The four-token probe writes into ws and ds
-            # themselves, which the launch below rewrites, so the check holds one extra copy of
-            # each; compared as integers (every bit, without same_bits' NaN masks and copies).
-            ws_probe = torch.empty_like(ws) if two_tokens else ws
-            ds_probe = None
-            if use_ds:
-                ds_probe = torch.empty_like(ds) if two_tokens else ds
-                ds_probe.zero_()
-            got = run_kv(skip, ws_probe, ds_probe, two=two_tokens)
-            return [got[0].view(torch.int32)] + ([got[1].view(torch.int16)] if use_ds else [])
-
         two = bitwise_check.passed(
             "msa_dkdv_two_token_steps dK/dV",
-            lambda: run_kv_probe(True),
-            lambda: run_kv_probe(False),
+            lambda: run_kv_probe(True, True),
+            lambda: run_kv_probe(False, False),
             key=(
                 S,
                 B,
@@ -1580,7 +1720,52 @@ def msa_token_bwd(
                 bool(ds_chunk_store),
             ),
         )
-    run_kv(skip, ws, ds, two=two)
+    direct = False
+    # msa_dkdv_direct_lse: for the two-token kernel with lean masks in use; compared with that
+    # kernel (LSE / delta through LDS), not with the four-token one
+    if dkdv_direct_lse and dkdv_direct_lse_eligible(two, skip):
+        from primus.backends.megatron.core.fusions import bitwise_check
+
+        direct = bitwise_check.passed(
+            "msa_dkdv_direct_lse dK/dV (against the two-token kernel with LSE / delta in LDS)",
+            lambda: run_kv_probe(True, True, True),
+            lambda: run_kv_probe(False, True, False),
+            key=(
+                S,
+                B,
+                Hkv,
+                topk,
+                block_size,
+                float(softmax_scale),
+                int(n_chunks),
+                skip,
+                use_ds,
+                bool(ds_chunk_store),
+            ),
+        )
+    kreg = False
+    # msa_dkdv_k_in_regs: for the direct-LSE kernel in use, compared with that kernel
+    if dkdv_k_in_regs and dkdv_k_in_regs_eligible(direct):
+        from primus.backends.megatron.core.fusions import bitwise_check
+
+        kreg = bitwise_check.passed(
+            "msa_dkdv_k_in_regs dK/dV",
+            lambda: run_kv_probe(True, True, True, True),
+            lambda: run_kv_probe(False, True, True, False),
+            key=(
+                S,
+                B,
+                Hkv,
+                topk,
+                block_size,
+                float(softmax_scale),
+                int(n_chunks),
+                skip,
+                use_ds,
+                bool(ds_chunk_store),
+            ),
+        )
+    run_kv(skip, ws, ds, two=two, direct=direct, kreg=kreg)
     if use_ds:
         tpw2 = _w32.dq_ds_tokens_per_wg(int(S), block_size)
         if tpw2 > 1 and (S % tpw2 or block_size % tpw2):

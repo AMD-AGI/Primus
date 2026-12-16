@@ -355,6 +355,11 @@ class PrimusRuntime:
                 return
             with open(cfg_path) as f:
                 raw = yaml.safe_load(f) or {}
+            if isinstance(raw, dict) and "extends" in raw:
+                # an extended preset's env: applies too (the extending file's keys win), as for modules:
+                from primus.core.config.yaml_loader import _apply_extends
+
+                raw = _apply_extends(str(cfg_path), raw)
             env_block = raw.get("env") if isinstance(raw, dict) else None
             if not env_block:
                 return

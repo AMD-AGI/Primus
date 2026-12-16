@@ -39,6 +39,9 @@ SEQUENCE LENGTHS:
 Settings (module config):
   primus_turbo.fp8_attention: false    enable the override (default off = no-op)
 
+With ``primus_turbo.attention_backend: xattention`` the setting selects xAttention's
+fp8 kernels instead, and this override is not installed (see ``xattention``).
+
 The override replaces the kernels behind ``model.attention_backend: flash`` and
 ``aiter``; with any other backend it is installed but never called, and says so.
 """

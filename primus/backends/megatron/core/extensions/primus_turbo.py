@@ -135,8 +135,13 @@ from primus.backends.megatron.core.extensions._triton.inplace_add import (
 )
 from primus.core.utils.gpu_arch import is_gfx1250
 from primus.core.utils.module_utils import warning_rank_0
+from primus.core.utils.turbo_capability import turbo_has
 
 _dummy_wgrads = {}
+
+# Call signatures the xAttention kernels have served, each logged once: turbo_attention_backend
+# being xattention does not show that a model's attention actually goes through this class.
+_xattention_served = set()
 
 # A fused RMSNorm producer attaches raw MXFP4 buffers to its (deliberately
 # unwritten) BF16 autograd carrier. The next ColumnParallelLinear consumes the
@@ -284,6 +289,38 @@ def _apply_turbo_grouped_gemm_backend_env() -> None:
         warning_rank_0(f"Primus-Turbo grouped gemm backend is set to {backend}")
 
 
+# turbo_attention_backend value that PrimusTurboAttention serves itself, on xAttention's kernels: it
+# is not (yet) one of Primus-Turbo's attention backends.
+XATTENTION_BACKEND = "xattention"
+
+
+def _turbo_attention_backend() -> str:
+    """``turbo_attention_backend`` as configured, ``default`` when unset."""
+    return str(getattr(get_args(), "turbo_attention_backend", None) or "default").strip()
+
+
+@lru_cache(maxsize=1)
+def _apply_turbo_attention_backend_env() -> None:
+    """Publish ``turbo_attention_backend``; see :func:`_apply_turbo_gemm_backend_env`.
+
+    ``default`` leaves ``PRIMUS_TURBO_ATTN_BACKEND`` as the environment has it, and so does
+    ``xattention``, which Primus-Turbo does not dispatch.
+    """
+    backend = _turbo_attention_backend()
+    if backend.lower() not in ("default", XATTENTION_BACKEND):
+        _set_turbo_env("PRIMUS_TURBO_ATTN_BACKEND", backend)
+        warning_rank_0(f"Primus-Turbo attention backend is set to {backend}")
+
+
+@lru_cache(maxsize=1)
+def _warn_xattention_bf16() -> None:
+    warning_rank_0(
+        "turbo_attention_backend: xattention runs bf16 attention (enable_turbo_attention_float8 is off). "
+        "xAttention's bf16 backward has an open issue that returns wrong gradients in a small share of calls "
+        "(see xattention_attention.py): watch the loss and the NaN count of this run."
+    )
+
+
 def _is_gfx1250() -> bool:
     """Return True iff the local GPU is a gfx1250 device (:func:`primus.core.utils.gpu_arch.is_gfx1250`).
 
@@ -299,25 +336,42 @@ _BF16_WGRAD_ACCUM_BACKENDS = ("TRITON", "HIPBLASLT")
 
 
 def _flydsl_bf16_wgrad_can_accumulate(main_grad: Optional[torch.Tensor]) -> bool:
-    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, into an fp32 buffer of whole
-    256 x 256 output tiles, from the Primus-Turbo build that exports its accumulate gate."""
-    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor) and main_grad.dtype == torch.float32):
+    """FlyDSL's BF16 variable-K wgrad adds into ``main_grad`` on gfx1250 only, into a buffer of whole
+    256 x 256 output tiles that the Primus-Turbo build's accumulate gate admits: an fp32 one, or another
+    dtype (a bf16 one, added in one rounding) from the build whose gate takes ``out_dtype``."""
+    if not (_is_gfx1250() and isinstance(main_grad, torch.Tensor)):
         return False
     if main_grad.dim() < 2 or main_grad.shape[-2] % 256 or main_grad.shape[-1] % 256:
         return False
-    try:
-        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (  # noqa: F401
-            grouped_gemm_bf16_variable_k_accum_supported,
-        )
-    except ImportError:
+    # A build that says it has the gate but does not export it fails here instead of quietly
+    # keeping the separate add.
+    if not turbo_has("grouped_gemm.flydsl.bf16.wgrad_accum", "gfx1250"):
         return False
-    return True
+    from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
+        grouped_gemm_bf16_variable_k_accum_supported as gate,
+    )
+
+    rows, cols = main_grad.shape[-2], main_grad.shape[-1]
+    if main_grad.dtype == torch.float32:
+        return bool(gate(rows, cols))
+    if "out_dtype" not in inspect.signature(gate).parameters:
+        return False
+    return bool(gate(rows, cols, out_dtype=main_grad.dtype))
 
 
 def _grouped_wgrad_accum_fusion(config) -> bool:
     """``turbo_grouped_gemm_wgrad_accum_fusion``, where null follows ``gradient_accumulation_fusion``."""
     try:
         flag = getattr(get_args(), "turbo_grouped_gemm_wgrad_accum_fusion", None)
+    except AssertionError:  # Megatron's args are not initialized (e.g. a unit test)
+        flag = None
+    return bool(getattr(config, "gradient_accumulation_fusion", False) if flag is None else flag)
+
+
+def _low_precision_wgrad_accum_fusion(config) -> bool:
+    """``turbo_gemm_wgrad_accum_fusion``, where null follows ``gradient_accumulation_fusion``."""
+    try:
+        flag = getattr(get_args(), "turbo_gemm_wgrad_accum_fusion", None)
     except AssertionError:  # Megatron's args are not initialized (e.g. a unit test)
         flag = None
     return bool(getattr(config, "gradient_accumulation_fusion", False) if flag is None else flag)
@@ -441,6 +495,9 @@ def _bridge_weight_grad(
         @staticmethod
         def forward(ctx, x, weight, quantized_weight, quantized_weight_trans):
             ctx.save_for_backward(weight)
+            # the transposed copy only feeds the forward GEMM: never a gradient, and autograd would otherwise
+            # allocate and zero a weight-sized one for every backward
+            ctx.set_materialize_grads(False)
             return x, quantized_weight, quantized_weight_trans
 
         @staticmethod
@@ -465,7 +522,9 @@ def _bridge_weight_grad(
                 # the dummy wgrad returned below means they are not recoverable from
                 # param.grad either. The fused path above is immune because its beta=1
                 # epilogue accumulates on every microbatch regardless of the flag.
-                if _is_gfx1250():
+                if grad_quantized_weight is None:
+                    pass
+                elif _is_gfx1250():
                     inplace_add_triton_(weight.main_grad, grad_quantized_weight)
                 else:
                     weight.main_grad.add_(grad_quantized_weight)
@@ -503,8 +562,9 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
 
     Fusion has the wgrad GEMM accumulate straight into ``weight.main_grad`` through a
     beta=1 epilogue, replacing the separate elementwise add the framework would run
-    over the whole gradient buffer. It is driven by ``gradient_accumulation_fusion``, and for the
-    grouped-GEMM experts (``grouped``) by ``turbo_grouped_gemm_wgrad_accum_fusion``.
+    over the whole gradient buffer. It is driven by ``gradient_accumulation_fusion``, for the
+    grouped-GEMM experts (``grouped``) by ``turbo_grouped_gemm_wgrad_accum_fusion``, and for the dense
+    GEMMs that quantize (Turbo FP8 / FP4) by ``turbo_gemm_wgrad_accum_fusion``.
 
     Only the BF16/FP16 GEMMs, the FP8 current-scaling (tensorwise) ones, and
     non-preshuffled MXFP4 GEMMs (FlyDSL ``gemm_fp4_accum_impl``) carry that
@@ -517,15 +577,17 @@ def _fuse_wgrad_accum_pattern(config, weight: torch.Tensor, grouped: bool = Fals
     forwarded onto the buffer by :func:`_bridge_weight_grad`, which also stands its own
     accumulation down so the two never both write ``main_grad``.
     """
-    enabled = (
-        _grouped_wgrad_accum_fusion(config)
-        if grouped
-        else getattr(config, "gradient_accumulation_fusion", False)
-    )
+    turbo_fp4_enabled = PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
+    low_precision = turbo_fp4_enabled or PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp8_enabled()
+    if grouped:
+        enabled = _grouped_wgrad_accum_fusion(config)
+    elif low_precision:
+        enabled = _low_precision_wgrad_accum_fusion(config)
+    else:
+        enabled = getattr(config, "gradient_accumulation_fusion", False)
     if not enabled:
         return None
 
-    turbo_fp4_enabled = PrimusTurboLowPrecisionGlobalStateManager.is_turbo_fp4_enabled()
     if turbo_fp4_enabled:
         quant_config = PrimusTurboLowPrecisionGlobalStateManager.get_turbo_quant_config()
         # FlyDSL MXFP4 already has a beta=1 wgrad epilogue. AITER/preshuffled
@@ -1211,6 +1273,44 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
                 if self.config.context_parallel_size > 1
                 else primus_turbo_torch.ops.flash_attn_func
             )
+        # turbo_attention_backend: one of Primus-Turbo's own backends (published to the env var it
+        # dispatches on), or xattention, which runs here: the op takes this rank's SBHD q/k/v as
+        # they are (TP only), bf16 or, with enable_turbo_attention_float8, per-tensor FP8.
+        _apply_turbo_attention_backend_env()
+        self.xattention_op = None
+        if _turbo_attention_backend().lower() == XATTENTION_BACKEND:
+            option = f"turbo_attention_backend: {XATTENTION_BACKEND}"
+            if self.config.context_parallel_size > 1:
+                raise NotImplementedError(f"{option} does not support context parallel (CP > 1)")
+            if self.offload:
+                raise NotImplementedError(f"{option} does not support attention offload")
+            from primus.backends.megatron.core.extensions.xattention_attention import (
+                XAttentionOp,
+                check_head_dims,
+                check_precision,
+            )
+
+            xattention_precision = "fp8" if self.use_fp8_attention else "bf16"
+            try:
+                check_precision(xattention_precision)
+            except NotImplementedError as e:
+                raise NotImplementedError(
+                    f"{option} with enable_turbo_attention_float8: {bool(self.use_fp8_attention)} asks for "
+                    f"{xattention_precision} attention: {e}"
+                ) from e
+            # Multi-latent attention passes its own k and v head dims; fail here and not in the first forward.
+            if k_channels is not None and v_channels is not None:
+                check_head_dims(k_channels, k_channels, v_channels, xattention_precision)
+            else:
+                check_head_dims(*(self.config.kv_channels,) * 3, xattention_precision)
+            if xattention_precision == "bf16":
+                _warn_xattention_bf16()
+            self.xattention_op = XAttentionOp(
+                precision=xattention_precision,
+                ds_guard=getattr(args, "xattention_fp8_ds_guard", "sync"),
+                ds_headroom=getattr(args, "xattention_fp8_ds_headroom", 8.0),
+                name=f"attention layer {layer_number}",
+            )
         if pg_collection is None:
             # For backward compatibility, remove in v0.14 and raise error
             # raise ValueError("TEDotProductAttention was called without ProcessGroupCollection")
@@ -1356,6 +1456,37 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
         query = query.contiguous()
         key = key.contiguous()
         value = value.contiguous()
+
+        if self.xattention_op is not None:
+            if qkv_format != "sbhd":
+                raise NotImplementedError(
+                    f"turbo_attention_backend: {XATTENTION_BACKEND} takes sbhd q/k/v, got {qkv_format}"
+                )
+            served = (
+                tuple(query.shape),
+                tuple(key.shape),
+                causal,
+                tuple(window_size),
+                sink_tensor is not None,
+            )
+            if served not in _xattention_served:
+                _xattention_served.add(served)
+                warning_rank_0(
+                    f"xAttention ({self.xattention_op.precision}) serves attention: q {served[0]}, k/v {served[1]} "
+                    f"(sbhd), causal={causal}, window_size={served[3]}, sink={served[4]}; first seen at layer "
+                    f"{self.layer_number}"
+                )
+            o = self.xattention_op(
+                query,
+                key,
+                value,
+                softmax_scale=self.softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                deterministic=self.deterministic_mode,
+                sink=sink_tensor,
+            )
+            return o.view(o.shape[0], o.shape[1], -1)
 
         if qkv_format == "sbhd":
             query = query.permute(1, 0, 2, 3)

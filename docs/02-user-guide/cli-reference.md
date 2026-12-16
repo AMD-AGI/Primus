@@ -70,6 +70,8 @@ primus-cli direct [options] -- <command>
 | `--env KEY=VALUE` | Set an environment variable before launch (repeatable). A path without `=` is treated as an env file (`--env_file`), loaded later in the launch sequence. |
 | `--patch script.sh` | Run a shell snippet before the main script (repeatable). |
 | `--log_file PATH` | Redirect logs to a file. |
+| `--local_ranks_filter all\|R[,R...]` | Local ranks whose output reaches the console. The default shows local rank 0 on the first node and the last local rank on the last node; `all` shows every local rank, so an error raised on any rank reaches the log; a list such as `0,3` shows those local ranks. Same value on every node; ignored with `--single`. Also settable as `direct.local_ranks_filter` in the launcher YAML. |
+| `--pythonpath_first DIR[:DIR...]` | Put these paths first on `PYTHONPATH`, ahead of the Primus import root, site-packages and synced `third_party` sources, for example a local build of a dependency to run in place of the installed one. Applied after env files, `direct.env` and hooks. Also settable as `direct.pythonpath_first` in the launcher YAML. |
 | `--numa` | Force NUMA binding on. |
 | `--no-numa` | Force NUMA binding off. |
 

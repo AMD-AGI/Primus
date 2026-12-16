@@ -1,0 +1,62 @@
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:qwen3_235B_A22B-bf16-deepep-2nodes-pretrain}
+workspace: ./output
+
+# Qwen3-235B-A22B on 2 MI325X nodes (16 GPUs): Primus-Turbo DeepEP expert parallelism inside each node (EP8)
+# x FSDP across the nodes, one process per GPU, async collectives, hipBLASLt grouped GEMM.
+# Needs a Primus-Turbo with JAX DeepEP (sized receive buffers, MoE permute, named dispatch handle; Primus-Turbo PR
+# #754) and the Primus MaxText patches. DeepEP stays inside each node, so no rocSHMEM is needed.
+# Launch on every node with NNODES, NODE_RANK, MASTER_ADDR and MASTER_PORT set (e.g. under Slurm); primus-cli
+# starts one process per GPU. Set your cluster's RCCL network (NCCL_IB_HCA, NCCL_IB_GID_INDEX, NCCL_SOCKET_IFNAME, ...).
+# 2x8 MI325X (mi325x-do, 8x400G RoCE per node), 2 sequences/GPU: 1,162 tokens/s/device (synthetic data) vs FSDP 16
+# 1,009. C4, 3,000 steps against FSDP 16: same loss (final 3.994 vs 3.991, validation 3.999 vs 3.992), 1,196 vs 954
+# real (non-padding) tokens/s/device.
+env:
+  # Tuned and measured at XLA GEMM autotune level 1 (Primus's default is 3).
+  XLA_GPU_AUTOTUNE_LEVEL: "1"
+  # Async, combined and pipelined collectives hide FSDP's cross-node weight traffic behind compute. The single-node
+  # DeepEP recipes disable async collectives; with FSDP across nodes that exposes all of it (850 instead of 1,124
+  # tokens/s/device on 4 nodes).
+  # Sharded GEMM autotuning never finishes across processes, so it is off. The first collective can start late.
+  XLA_FLAGS_APPEND: "--xla_gpu_shard_autotuning=false --xla_gpu_all_gather_combine_threshold_bytes=1073741824 --xla_gpu_reduce_scatter_combine_threshold_bytes=1073741824 --xla_gpu_enable_pipelined_all_gather=true --xla_gpu_enable_pipelined_reduce_scatter=true --xla_gpu_enable_pipelined_all_reduce=true --xla_gpu_first_collective_call_terminate_timeout_seconds=900 --xla_gpu_executable_terminate_timeout=900 --xla_gpu_executable_warn_stuck_timeout=120"
+  # rocm/jax-training:maxtext-v26.10 on MI325X: multi-node MaxText training hangs in its first step with RCCL's
+  # LL/LL128 protocols over GPU-direct RDMA (seen with mlx5 and bnxt_re); Simple works at no measurable cost.
+  NCCL_PROTO: "Simple"
+
+modules:
+  pre_trainer:
+    framework: maxtext
+    config: pre_trainer.yaml
+    model: qwen3_235B_A22B.yaml
+    overrides:
+      run_name: "qwen3_235B_A22B-bf16-deepep-2nodes"
+      base_output_directory: "./output"
+      steps: 50
+      profiler: ""
+      dataset_type: "synthetic"
+      enable_checkpointing: false
+      async_checkpointing: false
+      max_target_length: 4096
+      per_device_batch_size: 2
+      remat_policy: "full"
+      # keep the DeepEP dispatch outputs and handle for the backward pass: no second dispatch per layer
+      remat_extra_saved_names: [deepep_dispatch]
+      # bf16 weights and Adam state (8 bytes/param, ~1.9 TB): sharded over all GPUs (expert weights by EP, the rest by FSDP)
+      weight_dtype: "bfloat16"
+      sparse_matmul: true
+      megablox: false
+      capacity_factor: -1
+      use_turbo_grouped_gemm: true
+      turbo_grouped_gemm_backend: "hipblaslt"  # FlyDSL kernels are gfx950-only
+      # one-GPU processes laid out as one slice: expert (innermost) = the 8 GPUs of a node, fsdp = the 2 nodes
+      num_slices: 1
+      ici_fsdp_parallelism: 2
+      ici_data_parallelism: 1
+      ici_expert_parallelism: 8
+      dcn_fsdp_parallelism: 1
+      dcn_data_parallelism: 1
+      use_turbo_deepep_dispatch: true
+      turbo_deepep_num_cu: 160
+      # grouped-GEMM rows: 2.25 x the balanced (token, expert) pairs per GPU; pairs over it are dropped
+      ragged_buffer_factor: 2.25

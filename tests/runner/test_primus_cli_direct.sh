@@ -612,6 +612,129 @@ test_run_mode_env_override() {
 }
 
 # ============================================================================
+# Test 17: --local_ranks_filter overrides the console rank filter
+# ============================================================================
+test_local_ranks_filter_override() {
+    local_print_section "Test 17: --local_ranks_filter"
+
+    local out_default
+    out_default=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_default" "--local-ranks-filter 0" "Default filter shows local rank 0 only"
+
+    local out_all
+    out_all=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --local_ranks_filter all \
+        --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_all" "torchrun --nproc_per_node" "--local_ranks_filter all keeps the torchrun launch"
+    assert_not_contains "$out_all" "--local-ranks-filter" "--local_ranks_filter all drops the filter"
+
+    local out_list
+    out_list=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --local_ranks_filter 0,3 \
+        --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_list" "--local-ranks-filter 0,3" "--local_ranks_filter 0,3 sets the filter"
+
+    # From the launcher YAML (direct section); the CLI value wins over it.
+    local test_config="/tmp/test_local_ranks_filter_config_$$.yaml"
+    printf 'direct:\n  local_ranks_filter: "all"\n' > "$test_config"
+    local out_config out_both
+    out_config=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --config "$test_config" \
+        --dry-run -- train pretrain 2>&1 || true)
+    out_both=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --config "$test_config" --local_ranks_filter 0,3 \
+        --dry-run -- train pretrain 2>&1 || true)
+    rm -f "$test_config"
+    assert_not_contains "$out_config" "--local-ranks-filter" "direct.local_ranks_filter: all drops the filter"
+    assert_contains "$out_both" "--local-ranks-filter 0,3" "--local_ranks_filter on the CLI wins over the config file"
+
+    # A --local-ranks-filter already in LOCAL_RANKS would come later on the torchrun line and win: it is dropped,
+    # and the other LOCAL_RANKS options stay.
+    local out_legacy
+    out_legacy=$(LOCAL_RANKS="--local-ranks-filter 0 --redirects 3" timeout 30 \
+        bash "$RUNNER_DIR/primus-cli-direct.sh" --local_ranks_filter all --dry-run -- train pretrain 2>&1 || true)
+    assert_not_contains "$out_legacy" "--local-ranks-filter" "--local_ranks_filter all drops a filter in LOCAL_RANKS"
+    assert_contains "$out_legacy" "--redirects 3" "The other LOCAL_RANKS options stay"
+    local out_legacy_eq
+    out_legacy_eq=$(LOCAL_RANKS="--local-ranks-filter=0" timeout 30 \
+        bash "$RUNNER_DIR/primus-cli-direct.sh" --local_ranks_filter 0,3 --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_legacy_eq" "--local-ranks-filter 0,3" "--local_ranks_filter 0,3 replaces a filter in LOCAL_RANKS"
+    assert_not_contains "$out_legacy_eq" "--local-ranks-filter=0" "The LOCAL_RANKS filter is gone"
+
+    # The underscore spelling and a multi-line LOCAL_RANKS are handled too.
+    local out_more
+    out_more=$(LOCAL_RANKS=$'--local_ranks_filter=0\n--redirects 3' timeout 30 \
+        bash "$RUNNER_DIR/primus-cli-direct.sh" --local_ranks_filter all --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_more" "--redirects 3" "Options on a later LOCAL_RANKS line stay"
+    if grep -a "Would Execute:" <<< "$out_more" | grep -q -- "--local_ranks_filter=0"; then
+        assert_fail "--local_ranks_filter all left the underscore-spelled filter of LOCAL_RANKS on the torchrun line"
+    else
+        assert_pass "--local_ranks_filter all drops the underscore spelling from LOCAL_RANKS"
+    fi
+
+    # Multi-node launch (the dry-run command is printed on node 0 only).
+    local out_multi
+    out_multi=$(NNODES=2 NODE_RANK=0 GPUS_PER_NODE=8 MASTER_ADDR=localhost timeout 30 \
+        bash "$RUNNER_DIR/primus-cli-direct.sh" --local_ranks_filter 0,3 --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_multi" "--nnodes 2 " "Multi-node launch keeps --nnodes"
+    assert_contains "$out_multi" "--local-ranks-filter 0,3 " "--local_ranks_filter applies to a multi-node launch"
+
+    # A value that is neither "all" nor a list of local ranks stops the launch.
+    local out_bad
+    out_bad=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --local_ranks_filter "0;3" \
+        --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_bad" "--local_ranks_filter must be 'all'" "An invalid --local_ranks_filter is rejected"
+    assert_not_contains "$out_bad" "Would Execute:" "An invalid --local_ranks_filter does not launch"
+
+    # A missing value must not swallow the next option: with --dry-run after it, nothing may launch.
+    local out_missing
+    out_missing=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --local_ranks_filter --dry-run \
+        -- train pretrain 2>&1 || true)
+    assert_contains "$out_missing" "--local_ranks_filter needs a value" "--local_ranks_filter without a value is rejected"
+    assert_not_contains "$out_missing" "Executing:" "--local_ranks_filter without a value does not launch"
+}
+
+# ============================================================================
+# Test 18: --pythonpath_first goes first on PYTHONPATH once the environment is final
+# ============================================================================
+test_pythonpath_first() {
+    local_print_section "Test 18: --pythonpath_first"
+
+    local out_cli
+    out_cli=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --pythonpath_first /tmp/pp_first_a:/tmp/pp_first_b \
+        --dry-run -- train pretrain 2>&1 || true)
+    assert_contains "$out_cli" "--pythonpath_first applied: PYTHONPATH=/tmp/pp_first_a:/tmp/pp_first_b:" \
+        "--pythonpath_first puts its paths first on PYTHONPATH"
+
+    # An env file that prepends to PYTHONPATH is applied first, so the option still goes ahead of it.
+    local env_file="/tmp/test_pythonpath_first_$$.sh"
+    # shellcheck disable=SC2016  # the env file gets a literal ${PYTHONPATH:-}, expanded when it is sourced
+    printf 'export PYTHONPATH="/tmp/pp_from_env_file:${PYTHONPATH:-}"\n' > "$env_file"
+    local out_file
+    out_file=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --pythonpath_first /tmp/pp_first \
+        --dry-run --env "$env_file" -- train pretrain 2>&1 || true)
+    rm -f "$env_file"
+    assert_contains "$out_file" "--pythonpath_first applied: PYTHONPATH=/tmp/pp_first:/tmp/pp_from_env_file:" \
+        "--pythonpath_first goes ahead of what an env file prepends"
+
+    local test_config="/tmp/test_pythonpath_first_config_$$.yaml"
+    printf 'direct:\n  pythonpath_first: "/tmp/pp_from_config"\n' > "$test_config"
+    local out_config
+    out_config=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --config "$test_config" \
+        --dry-run -- train pretrain 2>&1 || true)
+    rm -f "$test_config"
+    assert_contains "$out_config" "--pythonpath_first applied: PYTHONPATH=/tmp/pp_from_config:" \
+        "direct.pythonpath_first from the launcher YAML is first on PYTHONPATH"
+
+    local out_unset
+    out_unset=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --dry-run -- train pretrain 2>&1 || true)
+    assert_not_contains "$out_unset" "--pythonpath_first applied" "Without the option PYTHONPATH is left alone"
+
+    # A missing value must not swallow the next option: with --dry-run after it, nothing may launch.
+    local out_missing
+    out_missing=$(timeout 30 bash "$RUNNER_DIR/primus-cli-direct.sh" --pythonpath_first --dry-run \
+        -- train pretrain 2>&1 || true)
+    assert_contains "$out_missing" "--pythonpath_first needs a value" "--pythonpath_first without a value is rejected"
+    assert_not_contains "$out_missing" "Executing:" "--pythonpath_first without a value does not launch"
+}
+
+# ============================================================================
 # Run all tests
 # ============================================================================
 main() {
@@ -636,6 +759,8 @@ main() {
     test_silent_flag
     test_slurm_entry_direct_dispatch
     test_run_mode_env_override
+    test_local_ranks_filter_override
+    test_pythonpath_first
 
     # Print summary
     echo ""
