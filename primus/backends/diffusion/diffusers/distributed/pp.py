@@ -699,6 +699,9 @@ class PipelineEngine(DiffusersEngine):
         self._shape_error_is_input = (
             False  #: the error is the model's input refusal, not a latent-shape mismatch
         )
+        self._input_exc: Optional[BaseException] = (
+            None  #: the exception ``check_inputs`` raised here when it is not a ``ValueError`` (re-raised on this rank)
+        )
         self._unscaled: Dict[int, torch.Tensor] = {}  #: each micro-batch's loss as the objective returned it
         self.loss_calls = (
             0  #: loss-closure calls of the latest step (tests: dynamic metadata adds one at the first)
@@ -857,6 +860,7 @@ class PipelineEngine(DiffusersEngine):
         self._buffer.clear()  # a step that starts, ends early (data exhausted) or is dropped leaves no half accumulation
         self._shape_error = None
         self._shape_error_is_input = False
+        self._input_exc = None
         super().optimizer_zero_grad()
 
     # ------------------------------------------------------------------ the step
@@ -911,9 +915,11 @@ class PipelineEngine(DiffusersEngine):
         if check is not None and self._shape_error is None:
             try:  # deferred like the shape: a rank-local raise would leave the pipeline peers waiting in p2p
                 check(self.module, micro.xt, micro.sigma, micro.batch["conditioning"])
-            except ValueError as exc:
-                self._shape_error = str(exc)
+            except Exception as exc:
+                # any failure is agreed on, not only the ValueError the check is meant to raise
+                self._shape_error = str(exc) or type(exc).__name__
                 self._shape_error_is_input = True
+                self._input_exc = None if isinstance(exc, ValueError) else exc
 
     def _agree_on_shapes(self) -> None:
         """Before the schedule runs: every rank of the world learns whether any rank saw another latent shape or an input the
@@ -938,12 +944,16 @@ class PipelineEngine(DiffusersEngine):
                 message = "pipeline parallelism needs one latent shape per run: another rank saw a micro-batch with a different latent shape"
             else:
                 message = (
-                    "pipeline parallelism: another rank saw a micro-batch the stage entry refuses under the parallel layout; "
-                    "its message is on that rank"
+                    "pipeline parallelism: another rank saw a micro-batch the stage entry refuses under the parallel layout "
+                    "or fails on; its message is on that rank"
                 )
+            exc = self._input_exc if mine else None
             self._shape_error = None
             self._shape_error_is_input = False
+            self._input_exc = None
             self._buffer.clear()
+            if exc is not None:
+                raise exc  # the rank whose check failed with another exception than ValueError keeps that exception
             raise ValueError(message)
 
     def _loss_closure(self, output: torch.Tensor, index) -> torch.Tensor:

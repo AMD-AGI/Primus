@@ -52,7 +52,9 @@ def test_a_stage_trimmed_before_context_parallelism_is_enabled_gives_the_stage_o
     worker.spawn_case("cp_after_trim", str(tmp_path))
 
 
-@pytest.mark.parametrize("case", ["refuse_mask", "refuse_uneven_text"])
+@pytest.mark.parametrize("case", ["refuse_mask", "refuse_uneven_text", "refuse_crash"])
 def test_what_the_cp_stage_entry_refuses_reaches_every_rank_together(case, tmp_path):
-    """A text mask on one rank, a text length that does not divide by the CP degree: a ``ValueError`` on all four ranks, no hang."""
+    """A text mask on one rank, a text length that does not divide by the CP degree, a check that fails with an exception that is no
+    ``ValueError`` on one rank: all four ranks raise, no hang (the failing rank keeps its own exception, the others get a ``ValueError``).
+    """
     worker.spawn_case(case, str(tmp_path))
