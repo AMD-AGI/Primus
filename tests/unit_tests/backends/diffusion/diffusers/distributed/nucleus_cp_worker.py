@@ -29,6 +29,12 @@ Rungs (the pass criteria are those of the build brief, not loosened):
   a loads mismatch alone exits 3 and is rerun with ``--seed-bump 1``), ``g1_mut_divide_dp_cp`` (must be killed on every rank) and ``g1b_bf16_flash``
   (bf16 autocast, ``attention.backend: flash``: the CP gradient error against the fp32 reference stays within 2 x the 1-GPU bf16 error).
   The device is a worker argument (``--device``), not an environment switch.
+* ``g2b*`` (G2b): the Turbo usp path for queries and keys of different lengths. ``g2blike_standin`` is the host rehearsal on a stand-in Primus-Turbo
+  (fp32, gloo; the usp kernel gathers the rank-ordered keys and runs SDPA): the override must serve every attention call with it, the counter must
+  read twice the blocks forward and once backward under activation checkpointing, and the gradients must equal the one-rank reference
+  (``g1a`` bands). ``g2b_grad`` (``--device cuda``, 4 GPUs, bf16 autocast, real Primus-Turbo with a usp kernel that takes a separate key length) runs
+  the Turbo run and the fallback run (the capability check forced to "no": diffusers' kernel) with the G1b bands against the fp32 reference, the
+  Turbo run against the fallback run directly, and the counts of each run. ``*_mut_*``: the usp output doubled, which must be killed.
 
 ``main`` runs cases and prints the measured numbers. This file holds no pytest tests."""
 
@@ -193,6 +199,33 @@ CASES = {
         kill=("assertion", ""),
     ),
     "g1b_bf16_flash": dict(world=4, cp=2, ep=2, M=1, kind="g1b", rung="G1b", profile="g1", ac=True),
+    # G2b: the Turbo usp path with keys of another length than the queries. Host rehearsal on a stand-in Primus-Turbo, and the GPU gradient check
+    "g2blike_standin": dict(world=4, cp=2, ep=2, M=1, kind="g2b", rung="G2b-cpu", ac=True, standin=True),
+    "g2blike_mut_standin": dict(
+        world=4,
+        cp=2,
+        ep=2,
+        M=1,
+        kind="g2b",
+        rung="G2b-mut",
+        ac=True,
+        standin=True,
+        mutant="usp_out_x2",
+        kill=("assertion", "g2b band"),
+    ),
+    "g2b_grad": dict(world=4, cp=2, ep=2, M=1, kind="g2b", rung="G2b", profile="g1", ac=True),
+    "g2b_mut_usp_out_x2": dict(
+        world=4,
+        cp=2,
+        ep=2,
+        M=1,
+        kind="g2b",
+        rung="G2b-mut",
+        profile="g1",
+        ac=True,
+        mutant="usp_out_x2",
+        kill=("assertion", "g2b band"),
+    ),
 }
 # a case that dies of an exception (not of a failed comparison) is reported as such
 _ASSERTIONS = (AssertionError,)
@@ -340,7 +373,9 @@ def _predict(eng):
     with torch.no_grad(), eng._autocast():  # the engine's own compute dtype: the bf16 runs must not call flash in fp32
         out = eng.module.predict(b["latents"].to(DEVICE), _t(eng), cond).detach().clone()
     if AUTOCAST is not None:
-        assert out.dtype == AUTOCAST, out.dtype  # (the final projection runs in the autocast dtype: fp32 means no autocast)
+        assert (
+            out.dtype == AUTOCAST
+        ), out.dtype  # (the final projection runs in the autocast dtype: fp32 means no autocast)
     return out
 
 
@@ -518,7 +553,7 @@ def _check_bias(rec, ref, measured):
 
 
 def _compare(rec, ref, spec, measured):
-    loads = spec.get("rung") in ("R3", "R3-mut", "G1a", "G1-mut")
+    loads = spec.get("rung") in ("R3", "R3-mut", "G1a", "G1-mut", "G2b-cpu")
     first = loads and spec["rung"].startswith(
         "G1"
     )  # on a GPU a flipped top-k near-tie moves the gradients by more than their band
@@ -585,6 +620,8 @@ def _case(rank, world, result_dir, spec, case):
         _ac(rank, pm, spec, measured)
     elif kind == "g1b":
         _g1b(rank, pm, spec, measured)
+    elif kind == "g2b":
+        _g2b(rank, pm, spec, measured)
     else:
         ref = _reference(M, dp)
         mutant = spec.get("mutant")
@@ -632,6 +669,256 @@ def _g1b(rank, pm, spec, measured):
     finally:
         ATTN, AUTOCAST = "sdpa", None
     _compare_bf16(rec, ref, ref1, measured)
+
+
+def _install_standin_turbo():
+    """Host rehearsal of the Turbo usp path: fake ``primus_turbo`` modules in ``sys.modules`` whose usp kernel is the Ulysses contract in
+    plain torch (the keys and values of every rank, gathered in rank order, against this rank's queries; the gradient of the gather is
+    the sum over ranks), a usp helper with the separate key length the capability check looks for, and fp32 accepted by the override
+    (the real kernels take bf16 / fp16). Returns the undo function."""
+    import functools
+    import types
+
+    import torch.nn.functional as F
+
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+
+    class GatherRankOrdered(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, group):
+            ctx.group = group
+            parts = [torch.empty_like(x) for _ in range(dist.get_world_size(group))]
+            dist.all_gather(parts, x.contiguous(), group=group)
+            return torch.cat(parts, dim=1)
+
+        @staticmethod
+        def backward(ctx, grad):
+            grad = grad.contiguous()
+            dist.all_reduce(grad, group=ctx.group)  # every rank's queries touched every rank's keys
+            return (
+                grad.chunk(dist.get_world_size(ctx.group), dim=1)[dist.get_rank(ctx.group)].contiguous(),
+                None,
+            )
+
+    def sdpa(q, k, v, softmax_scale):
+        return F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=softmax_scale
+        ).transpose(1, 2)
+
+    def flash_attn_func(q, k, v, softmax_scale=None, causal=False, deterministic=False, **kwargs):
+        return sdpa(q, k, v, softmax_scale)
+
+    def flash_attn_usp_func(
+        q,
+        k,
+        v,
+        softmax_scale=None,
+        causal=False,
+        deterministic=False,
+        ulysses_group=None,
+        ring_group=None,
+        **kwargs,
+    ):
+        assert (
+            dist.get_world_size(ring_group) == 1
+        ), "the stand-in takes a ring group of size 1 (as the real kernel does for q != kv)"
+        return sdpa(
+            q,
+            GatherRankOrdered.apply(k, ulysses_group),
+            GatherRankOrdered.apply(v, ulysses_group),
+            softmax_scale,
+        )
+
+    class Helper:
+        def __init__(self, b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv=None):
+            pass
+
+    @functools.lru_cache
+    def get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv=None):
+        return Helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv)
+
+    names = (
+        "primus_turbo",
+        "primus_turbo.pytorch",
+        "primus_turbo.pytorch.ops",
+        "primus_turbo.pytorch.ops.attention",
+        "primus_turbo.pytorch.ops.attention.usp",
+        "primus_turbo.pytorch.ops.attention.usp.attention_a2a_helper",
+    )
+    saved = {n: sys.modules.get(n) for n in names}
+    mods = {n: types.ModuleType(n) for n in names}
+    mods["primus_turbo.pytorch.ops"].flash_attn_func = flash_attn_func
+    mods["primus_turbo.pytorch.ops"].flash_attn_usp_func = flash_attn_usp_func
+    helper = mods["primus_turbo.pytorch.ops.attention.usp.attention_a2a_helper"]
+    helper.AttentionCPA2AHelper, helper.get_attention_cp_a2a_helper = Helper, get_attention_cp_a2a_helper
+    for child, parent in zip(names[1:], names[:-1]):
+        setattr(mods[parent], child.rsplit(".", 1)[1], mods[child])
+    sys.modules.update(mods)
+    orig_dtypes = db._supported_dtypes
+    db._supported_dtypes = lambda fp8: (torch.float32, torch.bfloat16, torch.float16)
+
+    def undo():
+        db._supported_dtypes = orig_dtypes
+        for n, m in saved.items():
+            if m is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = m
+
+    return undo
+
+
+def _apply_g2b_mutant(name):
+    """The mutants of the G2b comparison: the Turbo usp output doubled. Patches the op the override imports at every call."""
+    import primus_turbo.pytorch.ops as ops
+
+    assert name == "usp_out_x2", name
+    orig = ops.flash_attn_usp_func
+    ops.flash_attn_usp_func = lambda *a, **k: 2 * orig(*a, **k)
+    return lambda: setattr(ops, "flash_attn_usp_func", orig)
+
+
+def _g2b_run(pm, spec, path):
+    """One run of the G2b comparison: the engine built and one step run with the override installed for ``path`` (``turbo``: the real capability
+    check, which must read yes; ``fallback``: the check forced to no, so that keys of another length keep the original kernel), with the
+    attention call counter on. Returns the step record and the counts."""
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+
+    cp, ep, M = spec["cp"], spec["ep"], spec["M"]
+    real_probe = db.usp_accepts_kv_length
+    if path == "fallback":
+        db.usp_accepts_kv_length = lambda: False
+    elif real_probe() is not True:
+        raise AssertionError(
+            "g2b capability: the installed Primus-Turbo does not take a separate key length (the overlay is missing?)"
+        )
+    db.reset_call_counts()
+    db.set_call_counting(True)
+    try:
+        eng = _engine(pm, ep, cp, spec.get("ac", False))
+        rec = _run(eng, pm, M, [pm.dp_rank], pm.dp_size)
+        counts = db.call_counts()
+    finally:
+        db.set_call_counting(False)
+        db.usp_accepts_kv_length = real_probe
+    del eng
+    _free()
+    return rec, counts
+
+
+def _check_g2b_counts(paths, spec, measured):
+    """Per rank and step: with full activation checkpointing every block's attention runs twice forward (the recompute) and once backward."""
+    layers, M = ARCH["num_layers"], spec["M"]
+    want = {
+        "turbo": {"usp_fwd": 2 * layers * M, "usp_bwd": layers * M, "fallback": 0},
+        "fallback": {"usp_fwd": 0, "usp_bwd": 0, "fallback": 2 * layers * M},
+    }
+    measured["counts"] = {path: counts for path, (_, counts) in paths.items()}
+    measured["counts_expected"] = {path: want[path] for path in paths}
+    everyone = [None] * dist.get_world_size()
+    dist.all_gather_object(everyone, measured["counts"])
+    assert all(c == everyone[0] for c in everyone), (
+        "g2b served path: the counts differ between ranks",
+        everyone,
+    )
+    for path, (_, counts) in paths.items():
+        assert counts == want[path], ("g2b served path", path, counts, want[path])
+
+
+def _compare_g2b_bf16(paths, ref, ref1, measured):
+    """G2b gradient check, GPU. Per parameter e_path = rel(path grad, fp32 reference grad), e_1 = rel(one-GPU bf16 flash grad, fp32 reference grad).
+    Pass: for each path, max e_path <= 2 max e_1 and median(e_path / e_1) <= 1.5 (the G1b bands) and every value finite; and the Turbo path
+    against the fallback path, d = rel(turbo grad, fallback grad): max d <= 3 max e_1 and median(d / e_1) <= 2 (two independent bf16 errors of
+    size e_1 differ by about 1.4 e_1 at the median)."""
+    names = sorted(ref["grads"])
+    e_1 = {n: _frob(ref1["grads"][n], ref["grads"][n]) for n in names}
+    measured.update(e_1_max=max(e_1.values()), n_grads=len(names))
+    finite = lambda vals: all(v == v and v != float("inf") for v in vals)  # noqa: E731
+    for path, (rec, _) in paths.items():
+        assert set(rec["grads"]) == set(ref["grads"]), (path, set(rec["grads"]) ^ set(ref["grads"]))
+        assert all(
+            torch.isfinite(g).all() for g in rec["grads"].values()
+        ), f"g2b band: non-finite {path} gradient"
+        e = {n: _frob(rec["grads"][n], ref["grads"][n]) for n in names}
+        ratios = sorted(e[n] / max(e_1[n], 1e-30) for n in names)
+        measured[f"e_{path}_max"], measured[f"ratio_median_{path}"] = (
+            max(e.values()),
+            ratios[len(ratios) // 2],
+        )
+        measured[f"loss_{path}"] = rec["losses"][0]
+        assert finite(list(e.values())) and finite(list(e_1.values())), f"g2b band: non-finite error ({path})"
+        assert measured[f"e_{path}_max"] <= 2 * measured["e_1_max"], (
+            f"g2b band: max e_{path} vs 2 max e_1",
+            measured[f"e_{path}_max"],
+            measured["e_1_max"],
+        )
+        assert measured[f"ratio_median_{path}"] <= 1.5, (
+            "g2b band: median e / e_1",
+            path,
+            measured[f"ratio_median_{path}"],
+        )
+    if "fallback" in paths:
+        t, f = paths["turbo"][0], paths["fallback"][0]
+        d = {n: _frob(t["grads"][n], f["grads"][n]) for n in names}
+        dr = sorted(d[n] / max(e_1[n], 1e-30) for n in names)
+        measured.update(
+            tf_max=max(d.values()),
+            tf_ratio_median=dr[len(dr) // 2],
+            flipped_tokens_turbo_vs_fallback=(
+                None if t["loads"] is None or f["loads"] is None else _flipped(t, f)
+            ),
+        )
+        assert finite(list(d.values())), "g2b band: non-finite turbo-vs-fallback error"
+        assert measured["tf_max"] <= 3 * measured["e_1_max"], (
+            "g2b band: max turbo-vs-fallback",
+            measured["tf_max"],
+            measured["e_1_max"],
+        )
+        assert measured["tf_ratio_median"] <= 2.0, (
+            "g2b band: median turbo-vs-fallback / e_1",
+            measured["tf_ratio_median"],
+        )
+
+
+def _g2b(rank, pm, spec, measured):
+    """G2b: the Turbo usp path against the fallback path and the fp32 one-rank reference (see the module docstring)."""
+    global ATTN, AUTOCAST
+    from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
+
+    standin, mutant = spec.get("standin", False), spec.get("mutant")
+    M, dp = spec["M"], pm.dp_size
+    ref = _reference(M, dp)  # fp32, sdpa, one rank
+    undo = []
+    paths = {}
+    try:
+        if standin:
+            undo.append(_install_standin_turbo())
+        if mutant:
+            undo.append(_apply_g2b_mutant(mutant))
+        ATTN, AUTOCAST = "flash", (None if standin else torch.bfloat16)
+        # one GPU, bf16, the plain Turbo flash kernel: the yardstick (the stand-in compares in fp32 and needs none)
+        ref1 = None if standin else _reference(M, dp)
+        # the mutant patches the usp op only, so the fallback path is untouched by it
+        for path in ("turbo",) if standin else ("turbo", "fallback"):
+            paths[path] = _g2b_run(pm, spec, path)
+    finally:
+        ATTN, AUTOCAST = "sdpa", None
+        db.uninstall_turbo_attention()
+        for u in reversed(undo):
+            u()
+    _check_g2b_counts(paths, spec, measured)
+    try:
+        if standin:
+            _compare(paths["turbo"][0], ref, spec, measured)  # fp32: the G1a bands
+        else:
+            _compare_g2b_bf16(paths, ref, ref1, measured)
+    except LoadsMismatch:
+        raise
+    except AssertionError as exc:
+        if "g2b band" in str(exc):
+            raise
+        # every failure of the comparison is told by the band it broke
+        raise AssertionError(f"g2b band: {exc}") from exc
 
 
 def _carry(rank, pm, measured, cp):
@@ -804,7 +1091,11 @@ def spawn_case(case, root=None, timeout_s=600, device="cpu", seed_bump=0):
     return root
 
 
-GPU_CASES = [c for c in CASES if CASES[c].get("profile") == "g1"]
+GPU_CASES = [c for c in CASES if CASES[c].get("profile") == "g1" and CASES[c].get("kind") != "g2b"]  #: G1
+G2B_GPU_CASES = [
+    c for c in CASES if CASES[c].get("profile") == "g1" and CASES[c].get("kind") == "g2b"
+]  #: G2b
+_ON_GPU = GPU_CASES + G2B_GPU_CASES
 EXIT_LOADS_MISMATCH = 3  #: only the token-choice loads differ: rerun once with ``--seed-bump 1``
 
 
@@ -815,7 +1106,12 @@ def main(argv=None):
     an environment switch. Exit 0 when every case passed, 3 when the only failure is a loads mismatch, 1 otherwise.
     """
     p = argparse.ArgumentParser(description=main.__doc__)
-    p.add_argument("--cases", nargs="*", default=None, help="case names, or 'gpu' (the G1 cases)")
+    p.add_argument(
+        "--cases",
+        nargs="*",
+        default=None,
+        help="case names, or 'gpu' (the G1 cases), or 'g2b' (the G2b GPU cases)",
+    )
     p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     p.add_argument("--seed-bump", type=int, default=0)
     p.add_argument(
@@ -826,15 +1122,17 @@ def main(argv=None):
     if args.timeout_s is None:
         args.timeout_s = 3600 if args.device == "cuda" else 600
     cases = args.cases
-    if cases is None or cases == ["gpu"]:
-        cases = GPU_CASES if args.device == "cuda" else [c for c in CASES if c not in GPU_CASES]
+    if cases == ["g2b"]:
+        cases = G2B_GPU_CASES
+    elif cases is None or cases == ["gpu"]:
+        cases = GPU_CASES if args.device == "cuda" else [c for c in CASES if c not in _ON_GPU]
     failed, mismatch = [], []
     for case in cases:
         world = CASES[case]["world"]
         if args.device == "cuda" and torch.cuda.device_count() < world:
             print(f"SKIP {case}: needs {world} GPUs, {torch.cuda.device_count()} visible", flush=True)
             continue
-        if args.device == "cpu" and case in GPU_CASES:
+        if args.device == "cpu" and case in _ON_GPU:
             print(f"SKIP {case}: a GPU case (--device cuda)", flush=True)
             continue
         t0 = time.monotonic()
