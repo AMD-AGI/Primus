@@ -6,7 +6,14 @@
 
 """Registers the wrapping hooks with the trainer (imported by ``components.load_all``)."""
 
-from primus.backends.diffusion.diffusers.distributed import ddp, ep, fsdp, pp, tp
+from primus.backends.diffusion.diffusers.distributed import (
+    ddp,
+    ep,
+    fsdp,
+    pp,
+    slice_engine,
+    tp,
+)
 from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
     TokenChoiceCallback,
 )
@@ -28,8 +35,10 @@ for _hook in (
     tp.TpBuildHook(),
     fsdp.ActivationCheckpointBuildHook(),
     pp.PpBuildHook(),
+    slice_engine.SliceBuildHook(),
     ep.EpFsdpBuildHook(),
     fsdp.FsdpBuildHook(),
+    slice_engine.SliceShardBuildHook(),
     ddp.DdpBuildHook(),
     MetaMaterializeBuildHook(),
 ):

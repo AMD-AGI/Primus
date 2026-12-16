@@ -1,0 +1,382 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The trainer's slice run: ``primus_diffusion_pp.virtual`` makes the trainer play one rank of a larger pipeline on a world of one stage.
+
+A real pipeline of ``pp`` ranks needs ``pp`` times the GPUs. With ``primus_diffusion_pp.virtual`` set (and ``parallelism.pp_size: 1``)
+the same trainer runs the stage of one pipeline rank ``k`` (``virtual.rank``) on the ``data x expert`` ranks that stage has in the real
+run: the model is built on ``meta``, trimmed to the stage with :func:`pp.build_virtual_stage` (the same layout as the real run,
+``PpConfig``), the stage's chunk is the FSDP2 root (:func:`fsdp.apply_fsdp` through :func:`fsdp.fsdp_kwargs`, after the experts' own
+FSDP unit, in the order of the engine's hooks) and :class:`SliceEngine` steps it with :class:`slice_runner.SliceRunner`, which feeds it
+what the neighbours would have sent (``neighbours: synthetic`` or a recording of the real run, ``replay``).
+
+What stays the real run's: the optimizer, the loss closure, the first-stage inputs and the per-micro-batch stage inputs, the autocast, the
+aux-loss scale, the token-choice bias update (over the stage's data group), the data stream and the objective's random draws of the data
+index of the rank (rank ``(k, s)`` of the slice reads what rank ``(k, s)`` of the real run reads). What it does not do: the pipeline's
+point-to-point traffic, the loss broadcast over the pipeline group (a slice that does not own the last stage reports no loss: ``nan``)
+and the gradient-norm all-reduce over it (``replay``: the recorded global norm of the real step; ``synthetic``: the local norm).
+
+Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay`` or ``synthetic``
+(``synthetic`` only for the rank that owns stage 0), ``timing: free``, no context or tensor parallelism, no hybrid sharding, ``dp_replicas:
+1``, activation checkpointing off or full, expert parallelism off or token-choice.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+from typing import Any, Dict, Optional
+
+import torch
+
+from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.distributed.ddp import (
+    FSDP_SHARDINGS,
+    sharding_from_options,
+)
+from primus.backends.diffusion.diffusers.distributed.fsdp import (
+    FSDP_HOOK_ORDER,
+    apply_fsdp,
+    fsdp_kwargs,
+)
+from primus.backends.diffusion.diffusers.distributed.pp import (
+    PP_HOOK_ORDER,
+    SECTION,
+    PipelineEngine,
+    PpConfig,
+    _log_rank_0,
+    _refuse_unsupported_runs,
+    build_virtual_stage,
+)
+from primus.backends.diffusion.diffusers.distributed.slice_runner import (
+    VIRTUAL_KEY,
+    SliceConfig,
+    SliceRunner,
+    chunk_named_parameters,
+    stage_chunks,
+)
+from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
+from primus.backends.diffusion.diffusers.engine.engine import DiffusersEngine
+
+_LOG = logging.getLogger(__name__)
+
+CHUNKS_ATTR = (
+    "_primus_slice_chunks"  #: the model's chunks (made by the slice build hook, sharded by the shard hook)
+)
+SHARD_HOOK_ORDER = FSDP_HOOK_ORDER
+
+
+def slice_config() -> Optional[SliceConfig]:
+    """The slice section of the options, or ``None`` when the run is not a slice run."""
+    return SliceConfig.from_options() if options.explicit(f"{SECTION}.{VIRTUAL_KEY}") else None
+
+
+# --------------------------------------------------------------------------------------------- refusals
+
+
+def validate_slice(
+    pp: int,
+    sharding: str,
+    cp: int,
+    tp: int,
+    lora: bool,
+    quantized: bool,
+    grad_accum: int,
+    objective: str = "flow_matching",
+    data_source: str = "",
+    dp_replicate: int = 1,
+    ep: int = 1,
+    checkpoints: bool = False,
+) -> None:
+    """The refusals of a slice run, at setup (``primus_diffusion_pp.virtual`` is set). The runs a pipeline stage cannot do are refused
+    alike (:func:`pp._refuse_unsupported_runs`); what the slice does not wire yet is refused here, each with its own message.
+    """
+    where = f"{SECTION}.{VIRTUAL_KEY}"
+    cfg = SliceConfig.from_options()  # a bad section fails here, with its key
+    if pp != 1:
+        raise ValueError(
+            f"{where} needs parallelism.pp_size: 1 (the slice plays one pipeline rank on a world of one stage), got {pp}"
+        )
+
+    def refuse(what: str) -> None:
+        raise ValueError(f"{where}: {what} is not supported yet")
+
+    if cfg.V != 1:
+        refuse(f"V: {cfg.V} (more than one chunk per rank)")
+    if cfg.schedule != "1f1b":
+        refuse(f"schedule: {cfg.schedule} (the trainer runs the 1f1b schedule)")
+    if cfg.neighbours == "traffic":
+        refuse("neighbours: traffic")
+    if cfg.neighbours == "synthetic" and cfg.rank != 0:
+        refuse(
+            f"neighbours: synthetic for rank {cfg.rank} (it needs the carry shapes of a recording; use neighbours: replay)"
+        )
+    if cfg.timing != "free":
+        refuse(f"timing: {cfg.timing}")
+    if cfg.cp != 1 or cp > 1:
+        refuse(f"context parallelism (virtual cp {cfg.cp}, parallelism.sp_size {cp})")
+    if tp > 1:
+        refuse(f"tensor parallelism (parallelism.tp_size {tp})")
+    if dp_replicate > 1:
+        refuse(f"hybrid sharding (parallelism.dp_replicate {dp_replicate})")
+    if cfg.dp_replicas != 1:
+        refuse(f"dp_replicas: {cfg.dp_replicas}")
+    if checkpoints:
+        refuse("a checkpoint or export (training.save_steps, training.output_dir with checkpoint.final_save)")
+    _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source)
+    if ep > 1:
+        from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
+
+        router = EpConfig.from_options().router
+        if router != "token_choice":
+            refuse(
+                f"expert parallelism with primus_diffusion_moe.router: {router} (token_choice is supported)"
+            )
+    if grad_accum != cfg.microbatches:
+        raise ValueError(
+            f"{where}.microbatches ({cfg.microbatches}) must equal training.gradient_accumulation_steps ({grad_accum}): "
+            "the micro-batches of an accumulation are the pipeline micro-batches"
+        )
+    from primus.backends.diffusion.diffusers.distributed.action_record import (
+        RecordConfig,
+    )
+
+    record = RecordConfig.from_options()
+    if record.pipeline is not None:
+        raise ValueError(
+            f"{SECTION}.record_pipeline records a real pipeline; a slice run replays one (set it on the real run, "
+            f"and {where}.neighbours: {{mode: replay, path: ...}} here)"
+        )
+
+
+# --------------------------------------------------------------------------------------------- build hooks
+
+
+class SliceBuildHook:
+    """Order 350 (the pipeline hook's): keep the chunks of the virtual rank (``pp.build_virtual_stage``, the layout ``PpConfig`` gives
+    the real pipeline) and make their :class:`slice_runner.StageChunk` modules. Activation checkpointing (300) has run on the whole model
+    by now, so the chunks hold the checkpointed blocks; the expert-parallel layers (271-275) are in place."""
+
+    name = "pipeline_slice"
+    order = PP_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        return slice_config() is not None
+
+    def apply(self, model: Any, config: Any) -> Any:
+        cfg = slice_config()
+        pm = get_parallel_mesh()
+        ep = pm.dims.ep_fold_size if pm is not None and pm.dims.ep > 1 else None
+        shard = pm.dims.dp_shard if pm is not None else 1
+        model = build_virtual_stage(
+            model,
+            cfg.pp,
+            cfg.V,
+            cfg.rank,
+            cfg=PpConfig.from_options(),
+            schedule=cfg.placement,
+            shard=shard,
+            expert_shard=ep,
+        )
+        setattr(model, CHUNKS_ATTR, stage_chunks(model, cfg))
+        if pm is None or pm.rank == 0:
+            for line in model.pp_layout_report:
+                _log_rank_0(line)
+        return model
+
+
+class SliceShardBuildHook:
+    """Order 400 (the FSDP hook's): every chunk is an FSDP2 root over the data-parallel shard group, with the policy the engine's FSDP hook
+    gives its stage (:func:`fsdp.fsdp_kwargs`). The experts' own unit (order 390, :func:`ep.apply_expert_fsdp`) was applied to the
+    stage's model before, as in the engine; the chunk's FSDP2 root leaves a nested unit's parameters to it."""
+
+    name = "pipeline_slice_fsdp"
+    order = SHARD_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        pm = get_parallel_mesh()
+        return (
+            getattr(model, CHUNKS_ATTR, None) is not None
+            and sharding_from_options() in FSDP_SHARDINGS
+            and pm is not None
+            and pm.mesh is not None
+        )
+
+    def apply(self, model: Any, config: Any) -> Any:
+        pm = get_parallel_mesh()
+        for chunk in getattr(model, CHUNKS_ATTR):
+            apply_fsdp(chunk, pm, **fsdp_kwargs(chunk, config))
+            chunk.bind_parameters()  # the model's bare parameters become the chunk's shards before the weights are allocated
+        return model
+
+
+# --------------------------------------------------------------------------------------------- the engine
+
+
+def _one_rank_group():
+    """A process group of this process only (collective: every rank makes every group)."""
+    import torch.distributed as dist
+
+    mine = None
+    for r in range(dist.get_world_size()):
+        group = dist.new_group([r])
+        if r == dist.get_rank():
+            mine = group
+    return mine
+
+
+class SliceEngine(PipelineEngine):
+    """``PipelineEngine`` for a slice run: the loop, the loss closure, the first-stage and per-micro-batch inputs, the autocast, the aux
+    scale and the optimizer step are the pipeline engine's; the schedule is :class:`slice_runner.SliceRunner` over the stage's chunks, with
+    no pipeline communication. See the module docstring."""
+
+    def __init__(self, model, config=None, extension_points=None, sampler=None):
+        super().__init__(model, config, extension_points, sampler)
+        cfg = slice_config()
+        if cfg is None:
+            raise RuntimeError(f"SliceEngine needs {SECTION}.{VIRTUAL_KEY}")
+        self.slice_config: SliceConfig = cfg
+        self._runner: Optional[SliceRunner] = None
+        self._norm_note_logged = False
+
+    # ------------------------------------------------------------------ build
+    def initialize(self) -> None:
+        import torch.distributed as dist
+
+        if not (dist.is_available() and dist.is_initialized()):
+            raise ValueError(
+                f"{SECTION}.{VIRTUAL_KEY} needs an initialised process group (the stage's torch pipeline objects read the rank and "
+                "size): a single-process slice run is not supported yet; launch it with at least 2 ranks"
+            )
+        DiffusersEngine.initialize(self)  # not the pipeline engine's: that one wants pp_size > 1
+        chunks = getattr(self.module, CHUNKS_ATTR, None)
+        if chunks is None or getattr(self.module, "pp_stages", None) is None:
+            raise RuntimeError("the slice build hook did not run (distributed.register must be imported)")
+        known = {id(p) for p in self.module.parameters()}
+        stage = {id(p) for _, p in chunk_named_parameters(chunks)}
+        if known != stage:
+            raise RuntimeError(
+                f"the stage model holds {len(known - stage)} parameters that are not a chunk's and the chunks hold {len(stage - known)} "
+                "that are not the model's: the optimizer, the clip and the checkpoint would not see the parameters the step updates"
+            )
+        self.fold_grad_clip = False  # the clip below is explicit
+
+    def _trainable_parameters(self) -> list:
+        chunks = getattr(self.module, CHUNKS_ATTR, None)
+        if chunks is None:
+            return super()._trainable_parameters()
+        return [p for _, p in chunk_named_parameters(chunks) if p.requires_grad]
+
+    def _is_fsdp(self) -> bool:
+        from torch.distributed.fsdp import FSDPModule
+
+        chunks = getattr(self.module, CHUNKS_ATTR, None) or []
+        return bool(chunks) and all(isinstance(c, FSDPModule) for c in chunks)
+
+    @property
+    def owns_last_stage(self) -> bool:
+        cfg = self.slice_config
+        return cfg.n_stages - 1 in cfg.stage_ids()
+
+    def _make_records(self) -> Any:
+        from primus.backends.diffusion.diffusers.distributed.action_record import (
+            EngineRecords,
+            RecordConfig,
+        )
+
+        cfg = RecordConfig.from_options()
+        if not cfg.enabled:
+            return None
+        s = self.slice_config
+        return EngineRecords(
+            cfg,
+            self._pmesh(),
+            s.rank,
+            s.pp,
+            self._microbatches,
+            self.config.device,
+            "slice",
+            ranks_over_pp=1,
+        )
+
+    # ------------------------------------------------------------------ the step
+    def _build_runner(self) -> SliceRunner:
+        cfg = self.slice_config
+        pm = self._pmesh()
+        if cfg.neighbours == "replay":
+            if cfg.replay_path is None:
+                raise ValueError(
+                    f"{SECTION}.{VIRTUAL_KEY}.neighbours: replay needs the recording: neighbours: {{mode: replay, path: ...}}"
+                )
+            path = cfg.replay_path
+            try:
+                path = path.format(pp_rank=cfg.rank, dp_rank=pm.dp_rank)
+            except (KeyError, IndexError, ValueError) as exc:
+                raise ValueError(
+                    f"{SECTION}.{VIRTUAL_KEY}.neighbours.path {cfg.replay_path!r}: only {{pp_rank}} and {{dp_rank}} may be used in it ({exc})"
+                ) from exc
+            cfg = dataclasses.replace(cfg, replay_path=path)
+        return SliceRunner(
+            cfg,
+            self.module,
+            loss_fn=self._loss_closure,
+            device=self.config.device,
+            group=_one_rank_group(),
+            chunks=getattr(self.module, CHUNKS_ATTR),
+        )
+
+    def _run_schedule(self, micros) -> Dict[str, Any]:
+        M = len(micros)
+        cfg = self.slice_config
+        if M != cfg.microbatches:
+            raise ValueError(
+                f"the loop ran {M} micro-batches per step, {SECTION}.{VIRTUAL_KEY}.microbatches is {cfg.microbatches}"
+            )
+        self._micros, self._mb_metrics, self.loss_calls, self._unscaled = micros, {}, 0, {}
+        self._factor = micros[-1].loss_scale * M
+        if abs(self._factor - 1.0) < 1e-12:
+            self._factor = 1.0
+        if self._records is not None:
+            self._records.begin_step()
+        try:
+            if self._runner is None:
+                self._runner = self._build_runner()
+            shape = tuple(micros[0].xt.shape)
+            first = 0 in self._runner.chunks
+            arg_mbs = [self._first_args(m) for m in micros] if first else [()] * M
+            kwarg_mbs = [{"shape": shape, **self._stage_extra(m)} for m in micros]
+            with self._autocast():
+                result = self._runner.step(arg_mbs, kwarg_mbs)
+            if self._records is not None:
+                self._records.end_schedule(result.times)
+            if not self.owns_last_stage:
+                return {"loss": float("nan"), "metrics": {}}  # no loss on this stage: not 0
+            losses = [float(self._unscaled[i]) for i in range(M)]  # unscaled (see ``_loss_closure``)
+            metrics = {k: float(v) for k, v in self._mb_metrics.get(M - 1, {}).items()}
+        finally:
+            self._micros = []
+        return {"loss": self._dp_sum(losses), "metrics": metrics}
+
+    # ------------------------------------------------------------------ gradient norm
+    def _global_norm_sq(self, sq: torch.Tensor) -> torch.Tensor:
+        """The squared global gradient norm the clip uses: ``replay`` takes the real run's recorded value (the stage's own norm is one
+        part of it); ``synthetic`` has no other stage, so the stage's local norm (said once)."""
+        runner = self._runner
+        if self.slice_config.neighbours == "replay":
+            recording = None if runner is None else runner._recording
+            if recording is None or recording.grad_norm_sq is None:
+                raise ValueError(
+                    "the recording holds no global gradient norm: record the real pipeline with "
+                    f"{SECTION}.record_pipeline (a recording of an older version has none)"
+                )
+            return torch.tensor(recording.grad_norm_sq, dtype=torch.float32, device=sq.device)
+        if not self._norm_note_logged:
+            self._norm_note_logged = True
+            _log_rank_0(
+                f"slice run (neighbours: synthetic): the gradient clip uses this stage's local gradient norm; the real pipeline's "
+                f"global norm is not available (neighbours: replay clips with the recorded one)"
+            )
+        return sq
