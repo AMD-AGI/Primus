@@ -442,6 +442,34 @@ def test_msa_triton_fusions_are_opt_in():
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="TE specs need a GPU")
+def test_index_projections_are_te_linear_where_turbo_quantizes_mxfp8(monkeypatch):
+    import dataclasses
+
+    from megatron.core.extensions import (
+        transformer_engine_spec_provider as spec_provider,
+    )
+    from megatron.core.extensions.transformer_engine import TELinear
+    from megatron.core.transformer.attention import SelfAttentionSubmodules
+
+    from primus.backends.megatron.patches import minimax_m3_patches as patches
+
+    class Swapped:
+        def linear(self):
+            return "swapped linear"
+
+        def layer_norm(self, rms_norm=False, for_qk=False):
+            return "swapped norm"
+
+    monkeypatch.setattr(spec_provider, "TESpecProvider", Swapped)
+    upstream = SelfAttentionSubmodules(**{f.name: None for f in dataclasses.fields(SelfAttentionSubmodules)})
+    for bf16, linear in ((False, "swapped linear"), (True, TELinear)):
+        monkeypatch.setattr(patches, "_BF16_INDEX_PROJECTIONS", bf16)
+        submodules = patches._widen_submodules(upstream)
+        assert submodules.linear_index_q is linear and submodules.linear_index_k is linear
+        assert submodules.index_q_layernorm == submodules.index_k_layernorm == "swapped norm"
+
+
 def test_flydsl_backend_needs_the_sparse_indexer_loss():
     """The dense loss needs the full score matrix, which the flydsl kernels never form."""
     assert _msa_config(msa_backend="flydsl").sparse_indexer_loss_type == "sparse"

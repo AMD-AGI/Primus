@@ -61,6 +61,7 @@ microbatch, because PyTorch P2P validates ``numel`` rather than shape.
 from __future__ import annotations
 
 import logging
+import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import List, Optional, Tuple, Union
@@ -85,6 +86,21 @@ from primus.backends.megatron.core.models.kimi_k3.kimi_k3_transformer_config imp
 )
 
 logger = logging.getLogger(__name__)
+
+_MEGA_MOE_MODULE = "primus.backends.megatron.core.extensions.mega_moe"
+
+
+def _is_moe_layer_class(cls: type) -> bool:
+    """Whether ``cls`` is an MoE layer: Megatron's ``MoELayer`` or Primus-Turbo's MegaMoE layer.
+
+    The MegaMoE module imports Primus-Turbo, so it is looked up rather than imported: a
+    subclass of its layer cannot exist unless the module has been imported.
+    """
+    if issubclass(cls, MoELayer):
+        return True
+    mega_moe = sys.modules.get(_MEGA_MOE_MODULE)
+    return mega_moe is not None and issubclass(cls, mega_moe.PrimusTurboMegaMoELayer)
+
 
 __all__ = [
     "KimiK3LayerSubmodules",
@@ -377,7 +393,7 @@ class KimiK3Layer(TransformerLayer):
             submodules.pre_mlp_layernorm, config=config, hidden_size=hidden_size, eps=norm_eps
         )
         self.mlp = self._build_mlp(submodules.mlp, pg_collection=pg_collection)
-        self.is_moe_layer = isinstance(self.mlp, MoELayer)
+        self.is_moe_layer = _is_moe_layer_class(type(self.mlp))
 
         if self.use_attn_residuals:
             assert submodules.mlp_res_mixer is not None, (
@@ -416,14 +432,15 @@ class KimiK3Layer(TransformerLayer):
         check against ``(MoELayer, TEGroupedMLP, SequentialMLP)``
         (``transformer_layer.py``), so ``StableLatentMoE`` -- a
         ``MoELayer`` subclass -- does not match and silently falls back to
-        ``get_default_pg_collection()`` (``moe_layer.py``). A
-        ``issubclass`` test is what makes the explicitly-threaded groups
-        reach it. The adjacent ``isinstance`` does match, so
-        ``is_moe_layer`` would have come out right either way.
+        ``get_default_pg_collection()`` (``moe_layer.py``).
+        :func:`_is_moe_layer_class` is what makes the explicitly-threaded
+        groups reach it, and reach ``KimiK3MegaMoE``, which subclasses
+        ``PrimusTurboMegaMoELayer`` rather than ``MoELayer``; ``is_moe_layer``
+        uses the same test.
         """
         kwargs = {}
         module = getattr(mlp_spec, "module", mlp_spec)
-        if isinstance(module, type) and issubclass(module, MoELayer):
+        if isinstance(module, type) and _is_moe_layer_class(module):
             kwargs["pg_collection"] = pg_collection
             kwargs["is_mtp_layer"] = self.is_mtp_layer
         elif isinstance(module, type) and issubclass(module, MLP):
