@@ -145,6 +145,16 @@ modules:
       turbo_grouped_gemm_backend: ${PRIMUS_TURBO_GROUPED_GEMM_BACKEND:default}
       muse_spark_compile_norms: ${PRIMUS_MUSE_COMPILE_NORMS:true}
       muse_spark_fused_qk_norm_rope: ${PRIMUS_MUSE_FUSED_QK_NORM_ROPE:true}
+
+      # torch profiler on rank 0 for steps [start, end) (PRIMUS_PROFILE: true / false): the trace goes to
+      # <workspace>/<work_group>/<user_name>/<exp_name>/tensorboard. No shapes or stacks: they add host
+      # time to the profiled steps, which hides the host overhead the trace is for
+      profile: ${PRIMUS_PROFILE:false}
+      use_pytorch_profiler: ${PRIMUS_PROFILE:false}
+      profile_step_start: ${PRIMUS_PROFILE_STEP_START:10}
+      profile_step_end: ${PRIMUS_PROFILE_STEP_END:12}
+      torch_profiler_record_shapes: false
+      torch_profiler_with_stack: false
       use_turbo_deepep: false
       moe_token_dispatcher_type: alltoall
       moe_permute_fusion: true
