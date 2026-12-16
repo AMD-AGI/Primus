@@ -175,7 +175,7 @@ class _RandomModel(torch.nn.Module):
             g = torch.Generator().manual_seed(int(tokens[i, 0]))
             out[i] = torch.randn(s, 32, generator=g) * 3
         out[:, :, 30:] = 50.0
-        return out
+        return out.to(tokens.device)  # the eval puts its batches on the GPU when there is one
 
 
 def test_the_validation_loss_is_each_answers_cross_entropy(monkeypatch):
@@ -199,7 +199,7 @@ def test_the_validation_loss_is_each_answers_cross_entropy(monkeypatch):
     for r in range(3):
         p, a, _, _, _ = ds.encode_supervised(r)
         seq = p.tolist() + a
-        logits = model[0](torch.tensor([seq]), None, None)[0, :, :30]
+        logits = model[0](torch.tensor([seq]), None, None)[0, :, :30].cpu()
         lp = torch.log_softmax(logits, -1)
         ce = [-float(lp[len(p) - 1 + j, t]) for j, t in enumerate(a)]
         per_q.append(sum(ce) / len(ce))
