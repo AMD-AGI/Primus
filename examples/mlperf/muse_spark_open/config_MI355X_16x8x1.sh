@@ -26,7 +26,7 @@ export PRIMUS_NUM_LAYERS=62
 
 # schedule (pilot values): one TextVQA epoch is 34,602 samples = 270 steps at GBS 128
 export PRIMUS_TRAIN_ITERS=${PRIMUS_TRAIN_ITERS:-540}
-export PRIMUS_MICRO_BATCH_SIZE=1
+export PRIMUS_MICRO_BATCH_SIZE=${PRIMUS_MICRO_BATCH_SIZE:-1}
 export PRIMUS_GLOBAL_BATCH_SIZE=${PRIMUS_GLOBAL_BATCH_SIZE:-128}
 export PRIMUS_LR=${PRIMUS_LR:-1.25e-6}   # the LR sweep (README.md, "Full model, 16 nodes")
 export PRIMUS_MIN_LR=${PRIMUS_MIN_LR:-0.0}

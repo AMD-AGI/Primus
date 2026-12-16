@@ -22,7 +22,7 @@ export PRIMUS_NUM_LAYERS=${PRIMUS_NUM_LAYERS:-4}
 
 # schedule: a short run that shows the loss falling and the accuracy moving
 export PRIMUS_TRAIN_ITERS=${PRIMUS_TRAIN_ITERS:-100}
-export PRIMUS_MICRO_BATCH_SIZE=1
+export PRIMUS_MICRO_BATCH_SIZE=${PRIMUS_MICRO_BATCH_SIZE:-1}
 export PRIMUS_GLOBAL_BATCH_SIZE=${PRIMUS_GLOBAL_BATCH_SIZE:-32}
 export PRIMUS_LR=${PRIMUS_LR:-2.0e-5}
 export PRIMUS_MIN_LR=${PRIMUS_MIN_LR:-2.0e-6}
