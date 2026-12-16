@@ -31,8 +31,7 @@ from __future__ import annotations
 
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 import torch
 
@@ -258,8 +257,6 @@ class SliceEngine(PipelineEngine):
         self._norm_note_logged = False
         self._slice_step = 0  #: steps run so far (1-based inside ``_run_schedule``): the step of the recording a replay takes
         self._replay_path: Optional[str] = None  #: the replay path of this rank, ``{step}`` still open
-        self._prefetched: Optional[Tuple[int, Any]] = None  #: ``(step, future)`` of the next recording's read
-        self._pool: Optional[ThreadPoolExecutor] = None
 
     # ------------------------------------------------------------------ build
     def initialize(self) -> None:
@@ -325,8 +322,9 @@ class SliceEngine(PipelineEngine):
     # ------------------------------------------------------------------ the replayed recording
     def _recording_for(self, step: int) -> Recording:
         """The real run's recording of ``step`` (``neighbours: replay``): a slice step replays the recording of the real step with the
-        same number, tensors and global gradient norm. The read of the next step's file starts at once, off the step's critical path.
-        """
+        same number, tensors and global gradient norm. The file is read here, in the caller's thread, before the step's actions start
+        (:meth:`_run_schedule` calls this ahead of the schedule): a read in a second thread during the step would slow the host thread
+        that issues the timed actions, and the real stage has no such thread."""
         cfg, pm = self.slice_config, self._pmesh()
         if self._replay_path is None:
             from primus.backends.diffusion.diffusers.distributed.action_record import (
@@ -346,16 +344,7 @@ class SliceEngine(PipelineEngine):
                 f"slice run (neighbours: replay): step n replays the boundary tensors and the global gradient norm of step n of the "
                 f"real run ({self._replay_path}); a step without a recording is an error"
             )
-        pending, self._prefetched = self._prefetched, None
-        if pending is not None and pending[0] == step:
-            recording = pending[1].result()
-        else:
-            recording = self._read_recording(step)
-        if os.path.exists(self._replay_path.format(step=step + 1)):
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="slice-replay")
-            self._prefetched = (step + 1, self._pool.submit(self._read_recording, step + 1))
-        return recording
+        return self._read_recording(step)
 
     def _read_recording(self, step: int) -> Recording:
         path = self._replay_path.format(step=step)
