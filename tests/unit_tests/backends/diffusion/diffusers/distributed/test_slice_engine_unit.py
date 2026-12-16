@@ -608,8 +608,9 @@ def test_the_real_recorder_writes_one_file_per_step_after_the_warm_up(tmp_path):
 # ------------------------------------------------------------------------------------------------ the slice replays the recording of its own step
 
 
-def _replay_engine(tmp_path, dp_size=2, ep=1):
+def _replay_engine(tmp_path, dp_size=2, ep=1, device="cpu"):
     engine = se.SliceEngine.__new__(se.SliceEngine)
+    engine.config = types.SimpleNamespace(device=device)
     engine.slice_config = sr.SliceConfig.from_mapping(
         dict(
             VIRTUAL, neighbours={"mode": "replay", "path": str(tmp_path / "r_{pp_rank}_{dp_rank}_s{step}.pt")}
@@ -668,6 +669,19 @@ def test_a_recording_of_another_step_or_another_data_layout_is_refused(tmp_path)
     )  # an older file: no step, no layout
     rec.save(str(tmp_path / "r_1_0_s1.pt"))
     assert _replay_engine(tmp_path, dp_size=4)._recording_for(1).step is None
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_the_engine_pins_the_recording_it_reads_for_a_cuda_device_before_the_step(
+    tmp_path, monkeypatch, device
+):
+    """A replayed receive on a CUDA device is an asynchronous copy from pinned memory (``ReplayNeighbours`` refuses a pageable
+    source), so the file is pinned when it is read, ahead of the step's actions, and not on the CPU."""
+    _write(tmp_path, 1)
+    pinned = []
+    monkeypatch.setattr(sr.Recording, "pin_memory", lambda self: pinned.append(self) or self)
+    recording = _replay_engine(tmp_path, device=device)._recording_for(1)
+    assert pinned == ([recording] if device == "cuda" else [])
 
 
 def test_the_replay_path_of_a_slice_shared_by_data_ranks_is_refused(tmp_path):
