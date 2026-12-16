@@ -276,12 +276,14 @@ def nucleus_cp_carry_meta(model, img_shapes, text_len, cp, dtype):
     ``(hidden_states, encoder_hidden_states, temb)``, in the format of ``slice_runner.carry_meta_from_prologue`` (a tuple of
     ``((*shape), dtype)``), so a pipeline stage can state its static metadata from the config without running a prologue.
 
-    The context-parallel plan (:meth:`PrimusNucleusMoEImageTransformer.cp_plan`) splits the packed image tokens and the text tokens on
-    axis 1, so a rank holds ``B x S/cp x inner_dim`` image tokens and ``B x T/cp x joint_attention_dim`` (the normalised text, which
-    a block reads and does not update); ``temb`` is per sample and is **not** split (``B x inner_dim``). ``S`` is the full clip,
-    ``F x H/2 x W/2`` of ``img_shapes`` (a list with one ``(F, H/2, W/2)`` per sample); ``cp == 1`` is the unsplit carry. The same
-    shapes are seen by a pre-hook on any block of a model under ``cp`` (test rung R4). Raises ``ValueError`` when ``S`` or
-    ``text_len`` does not divide by ``cp`` (the model's own check, ``require_even_split``, is the same rule).
+    A rank holds ``B x S/cp x inner_dim`` image tokens between two blocks. The text travels at its **full** length,
+    ``B x T x joint_attention_dim`` (the normalised text, which a block reads and does not update): the cp plan splits it again
+    at the entry of every block (diffusers passes the same text to each block), so a block computes on ``T/cp`` text tokens
+    but the stage boundary carries all ``T``, and the stage glue builds the rotary table from the carried length. ``temb`` is per
+    sample and is **not** split (``B x inner_dim``). ``S`` is the full clip, ``F x H/2 x W/2`` of ``img_shapes`` (a list with one
+    ``(F, H/2, W/2)`` per sample); ``cp == 1`` is the unsplit carry. A pre-hook on any block after the first sees these shapes
+    (tested); inside the block the text is ``T/cp``. Raises ``ValueError`` when ``S`` or ``text_len`` does not divide by ``cp``
+    (the model's own check, ``require_even_split``, is the same rule).
     """
     if cp < 1:
         raise ValueError(f"cp must be >= 1, got {cp}")
@@ -301,7 +303,7 @@ def nucleus_cp_carry_meta(model, img_shapes, text_len, cp, dtype):
     inner = int(cfg.num_attention_heads) * int(cfg.attention_head_dim)
     return (
         ((batch, tokens // cp, inner), dtype),
-        ((batch, int(text_len) // cp, int(cfg.joint_attention_dim)), dtype),
+        ((batch, int(text_len), int(cfg.joint_attention_dim)), dtype),
         ((batch, inner), dtype),
     )
 
@@ -327,6 +329,7 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
     #: the packed expert weights are drawn from ``N(0, expert_init_std)`` per global expert (``meta_build.init_experts``)
     expert_init_std = EXPERT_INIT_STD
     expert_weight_names = EXPERT_WEIGHTS
+    cp_unequal_kv = True  # the image queries meet image + text keys: see ``attention.cp.fix_ulysses_backward_for_unequal_kv``
 
     def predict(self, latents, timestep, conditioning, guidance=None):
         """``latents`` packed ``[B, N, 4*C]``; ``timestep`` ``[B]`` in [0, 1]; ``conditioning`` from the adapter."""

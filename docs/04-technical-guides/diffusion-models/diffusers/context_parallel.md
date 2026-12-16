@@ -49,6 +49,7 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 | Wan: a video token count that does not divide by `sp_size` | Not checked by Primus: diffusers' split hook fails with its own unlabelled assertion. Choose sizes that divide. The text context is not split, so its length is unconstrained. |
 | Qwen-Image: a prompt mask, or an uneven text length that would need one, with `ring_degree > 1` | `ContextParallelUnsupported` (the ring loop has no mask path); use Ulysses only |
 | Nucleus-Image: `ring_degree > 1` | `ContextParallelUnsupported` when CP is enabled (Ulysses only; the ring loop has not been checked with image queries against image + text keys) |
+| Nucleus-Image: `sp_size > 1` on a diffusers other than 0.43.x | `ContextParallelUnsupported` naming the version: the image queries meet image + text keys of a different length, and the Primus fix of diffusers' Ulysses backward is written for 0.43.x |
 | Nucleus-Image: a text mask under CP | `ContextParallelUnsupported` (the joint image + text mask does not follow the Ulysses key order); an all-ones mask is dropped by the adapter |
 | Nucleus-Image: an image or text length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis (for example 32,760 image tokens at `sp_size: 16`) |
 | Nucleus-Image with `primus_diffusion_moe.router: expert_choice` and `sp_size > 1` with `ep_size > 1` | `ValueError` at setup (use `token_choice`); pipeline parallelism with CP is refused |
@@ -58,6 +59,10 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 Model-specific notes:
 
 - Flux: the unfused attention layout only. If `fuse_qkv_projections` was applied before CP is enabled, CP is refused.
+- Nucleus-Image: under `primus_diffusion_attention.backend: flash` or `fp8` the attention is **not** served by Primus-Turbo, whose
+  Ulysses attention takes queries and keys of equal length. It falls back to diffusers' own kernel (one warning per rank, reason "keys of
+  length ... meet queries of length ...") through the same Ulysses class, with the backward replaced on diffusers 0.43.x so that the key and
+  value gradients use their own length. Pipeline stages carry the text at its full length; each block splits it again.
 - Qwen-Image: a prompt mask is supported under Ulysses only (the ring loop has no mask path, so ring refuses a mask). Text that
   does not divide by the CP degree is zero-padded to the next multiple under a mask, which leaves the attention result
   unchanged; this also applies when every prompt of a batch has the same length and no mask was passed. A masked call runs on
