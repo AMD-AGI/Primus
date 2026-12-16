@@ -20,7 +20,9 @@ from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa:
     nucleus_cp_worker as worker,
 )
 
-_HOST = [c for c in worker.CASES if c not in worker.GPU_CASES]  # the G1 cases need GPUs (--device cuda)
+_HOST = [
+    c for c in worker.CASES if c not in worker.GPU_CASES + worker.G2B_GPU_CASES
+]  # the G1 and G2b GPU cases need GPUs (--device cuda)
 _EQUIV = [c for c in _HOST if not worker.CASES[c].get("mutant")]
 _MUTANTS = [c for c in _HOST if worker.CASES[c].get("mutant")]
 
@@ -50,6 +52,12 @@ def test_the_gpu_cases_are_declared_and_not_run_on_the_host():
     assert all(worker.CASES[c]["world"] == 4 for c in worker.GPU_CASES)
     assert not set(worker.GPU_CASES) & set(_HOST)
     assert worker.main(["--device", "cpu", "--cases", "g1a_cp4_ep4"]) == 0  # SKIPped on the host, not failed
+    assert worker.G2B_GPU_CASES == ["g2b_grad", "g2b_mut_usp_out_x2"]
+    assert all(worker.CASES[c]["world"] == 4 for c in worker.G2B_GPU_CASES)
+    assert not set(worker.G2B_GPU_CASES) & set(_HOST) and not set(worker.G2B_GPU_CASES) & set(
+        worker.GPU_CASES
+    )
+    assert worker.main(["--device", "cpu", "--cases", "g2b"]) == 0  # the same: SKIPped on the host
 
 
 def test_the_g1_profile_is_the_nucleus32_width_with_one_sample_and_token_choice_top8():
