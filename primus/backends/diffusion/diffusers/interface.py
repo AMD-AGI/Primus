@@ -76,6 +76,9 @@ class Capabilities:
     #: router kinds the model's MoE layers support under ``primus_diffusion_moe.router``
     ep_routers: Tuple[str, ...] = ("expert_choice",)
     pp: bool = False  #: pipeline parallelism
+    #: pipeline parallelism together with context parallelism: the stage entry of the model runs under the CP plan's hooks and
+    #: keeps the carry between stages CP-local (``PpPlan.check_inputs`` refuses what the plan cannot split)
+    pp_cp: bool = False
     fp8: bool = False  #: FP8 linears / attention
     mx: bool = False  #: MXFP8 / MXFP4 linears
     lora: bool = False  #: PEFT LoRA on the diffusers modules
@@ -165,6 +168,11 @@ class PpPlan:
     not carried between stages and need no gradient (a model whose glue needs more than the latent shape on every stage, for
     example the image shapes and the text mask a rotary table is built from). Every stage computes it from its own copy of
     the micro-batch and ``forward`` receives it as extra keyword arguments. ``None`` (default): ``forward`` gets none.
+
+    ``check_inputs(model, latents, timestep, conditioning)`` (optional) raises ``ValueError`` for a micro-batch the stage forward
+    cannot run under the run's parallel layout (a model with ``Capabilities.pp_cp``: a sequence length that does not split over
+    the context-parallel degree, a text mask the split cannot follow). The pipeline engine calls it on every rank for every
+    micro-batch, ahead of the schedule, and raises the first message on all ranks together. ``None`` (default): no check.
     """
 
     blocks: Union[str, Tuple[str, ...]]
@@ -173,6 +181,7 @@ class PpPlan:
     forward: Any
     first_args: Any
     stage_kwargs: Any = None
+    check_inputs: Any = None
 
 
 @dataclass(frozen=True)
