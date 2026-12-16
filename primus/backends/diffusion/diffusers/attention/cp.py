@@ -44,6 +44,50 @@ class ContextParallelUnsupported(ValueError):
     pass
 
 
+_ULYSSES_BACKWARD_FIXED = "_primus_unequal_kv_backward"
+
+
+def fix_ulysses_backward_for_unequal_kv() -> bool:
+    """diffusers 0.43's ``TemplatedUlyssesAttention.forward`` takes queries and keys of different local lengths (Nucleus-Image: the
+    image queries meet the image + text keys), but its ``backward`` reshapes the key and value gradients with the **query's** local
+    length and fails (``shape '[B, world, S_q, H, D]' is invalid for input of size ...``). This replaces the backward by one that takes
+    each gradient's own length from its shape (the gathered axis is ``world x local``): identical when the lengths are equal (Wan,
+    Qwen-Image), right when they differ. Idempotent; returns True when it patched. The Primus-Turbo context-parallel kernels do not go
+    through this class."""
+    from diffusers.models import attention_dispatch as ad
+
+    cls = ad.TemplatedUlyssesAttention
+    if getattr(cls.backward, _ULYSSES_BACKWARD_FIXED, False):
+        return False
+
+    def backward(ctx, grad_out, *args):
+        ulysses_mesh = ctx._parallel_config.context_parallel_config._ulysses_mesh
+        world_size = ctx._parallel_config.context_parallel_config.ulysses_degree
+        group = ulysses_mesh.get_group()
+
+        B, S_LOCAL, H, D = grad_out.shape
+        H_LOCAL = H // world_size
+
+        grad_out = grad_out.reshape(B, S_LOCAL, world_size, H_LOCAL, D).permute(2, 1, 0, 3, 4).contiguous()
+        grad_out = ad._all_to_all_single(grad_out, group)
+        grad_out = grad_out.flatten(0, 1).permute(1, 0, 2, 3).contiguous()
+
+        grad_query_op, grad_key_op, grad_value_op, *_ = ctx.backward_op(ctx, grad_out)
+
+        # each gradient is [B, world x local length, H_LOCAL, D]: the key / value length is not the query's
+        grads = tuple(
+            x.reshape(B, world_size, x.shape[1] // world_size, H_LOCAL, D).permute(1, 3, 0, 2, 4).contiguous()
+            for x in (grad_query_op, grad_key_op, grad_value_op)
+        )
+        grads = tuple(ad._all_to_all_single(x, group) for x in grads)
+        grad_query, grad_key, grad_value = (x.flatten(0, 1).permute(1, 2, 0, 3).contiguous() for x in grads)
+        return grad_query, grad_key, grad_value, None, None, None, None, None, None, None, None, None
+
+    setattr(backward, _ULYSSES_BACKWARD_FIXED, True)
+    cls.backward = staticmethod(backward)
+    return True
+
+
 def resolve_plan(model: Any) -> Any:
     plan = model.cp_plan() if isinstance(model, PrimusDiffusionModel) else getattr(model, "_cp_plan", None)
     if not plan:
@@ -111,8 +155,15 @@ def enable_context_parallel(
             f"the Ulysses degree ({ulysses_degree}) must divide the number of attention heads ({heads}); "
             f"choose parallelism.sp_size / ring_degree accordingly"
         )
+    check = getattr(
+        target, "check_cp_degrees", None
+    )  # a model that supports only some degree mixes refuses the others here
+    if check is not None:
+        check(ulysses_degree, ring_degree)
     from diffusers import ContextParallelConfig, ParallelConfig
 
+    if ulysses_degree > 1:
+        fix_ulysses_backward_for_unequal_kv()
     if mesh is None:
         mesh = _parallel_root_mesh(ulysses_degree, ring_degree)
     cfg = ContextParallelConfig(ulysses_degree=ulysses_degree, ring_degree=ring_degree, mesh=mesh)

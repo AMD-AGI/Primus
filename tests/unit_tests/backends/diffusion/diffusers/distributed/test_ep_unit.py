@@ -795,7 +795,8 @@ def test_the_reduced_preset_predicts_as_wide_as_the_packed_latents_it_trains_on(
         model.img_in.in_features,
     )
     files = sorted(glob.glob(os.path.join(root, "examples/diffusion/configs/MI355X/nucleus_moe_*.yaml")))
-    assert len(files) == 6  # ep1/2/4/8 on 8 GPUs, and the pipeline x expert pair
+    # ep1/2/4/8 on 8 GPUs, the pipeline x expert pair, and the nucleus32 EP8 x CP8 carrier
+    assert len(files) == 7
     for f in files:
         ov = yaml.safe_load(open(f))["modules"]["pre_trainer"]["overrides"]
         syn = ov["primus_diffusion_data"]["synthetic"]

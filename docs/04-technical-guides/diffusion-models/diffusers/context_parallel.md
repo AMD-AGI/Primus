@@ -48,6 +48,10 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 | Flux and Qwen-Image: an image or text sequence length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis, before the forward. Image tokens are never padded; choose a resolution whose token count divides. (Qwen-Image text is padded under Ulysses, see below.) |
 | Wan: a video token count that does not divide by `sp_size` | Not checked by Primus: diffusers' split hook fails with its own unlabelled assertion. Choose sizes that divide. The text context is not split, so its length is unconstrained. |
 | Qwen-Image: a prompt mask, or an uneven text length that would need one, with `ring_degree > 1` | `ContextParallelUnsupported` (the ring loop has no mask path); use Ulysses only |
+| Nucleus-Image: `ring_degree > 1` | `ContextParallelUnsupported` when CP is enabled (Ulysses only; the ring loop has not been checked with image queries against image + text keys) |
+| Nucleus-Image: a text mask under CP | `ContextParallelUnsupported` (the joint image + text mask does not follow the Ulysses key order); an all-ones mask is dropped by the adapter |
+| Nucleus-Image: an image or text length that does not divide by `sp_size` | `ContextParallelUnsupported` naming the axis (for example 32,760 image tokens at `sp_size: 16`) |
+| Nucleus-Image with `primus_diffusion_moe.router: expert_choice` and `sp_size > 1` with `ep_size > 1` | `ValueError` at setup (use `token_choice`); pipeline parallelism with CP is refused |
 | The model does not declare CP support | `ContextParallelUnsupported` |
 | CP degrees in the model hook differ from the parallel layout, or the launched world differs from the CP group without the parallel mesh | `ValueError` |
 
@@ -70,6 +74,7 @@ Model-specific notes:
 | Wan | video tokens (the text context is not split: every rank attends to the full text) | gathered before the loss |
 | Qwen-Image | image and text tokens, their rope tables, the prompt mask (Ulysses only) | `proj_out` gathered |
 | Flux | image and text tokens, `img_ids`, `txt_ids` | `proj_out` gathered |
+| Nucleus-Image MoE (Ulysses only, token-choice with EP) | image tokens at the first block, text tokens at every block (a block returns only the image stream), the rope tables from `pos_embed`; `temb` is not split | `proj_out` gathered |
 
 The `cp` column of [the support matrix](support_matrix.md) lists which models declare CP.
 
