@@ -42,8 +42,11 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
   then run as torch's schedule runtime runs them: ``UNSHARD`` starts the asynchronous all-gather of every FSDP unit of the stage,
   the compute action waits for it, ``RESHARD`` releases the stage, ``REDUCE_GRAD`` starts the stage's gradient reduction
   (``start_gradient_reduction``) and ``WAIT_REDUCE_GRAD`` finishes it and divides the gradients by ``M`` (``scale_grads``).
-  With FSDP2 read a stage's parameters and gradients from :meth:`SliceRunner.named_parameters` (the sharded parameters), not
-  from ``model``: a bare ``nn.Parameter`` of the model (an epilogue table) is replaced by its shard on the chunk only.
+  With FSDP2 read a stage's parameters and gradients from :meth:`SliceRunner.named_parameters` (the sharded parameters). A bare
+  ``nn.Parameter`` of the model (an epilogue table) is replaced by its shard on the chunk only, so the runner points the model's
+  attribute at the chunk's parameter after the sharding and at the end of every step: at rest ``model.named_parameters()`` and
+  ``SliceRunner.named_parameters()`` are the same objects. A caller that shards the chunks itself (the trainer's build hooks, which
+  run before the optimizer exists) passes them as ``chunks=``.
 * **Neighbours.** ``synthetic``: a seeded carry of the exact shape and dtype for every RECV_F and a seeded gradient for every
   RECV_B (the per-micro-batch side inputs are the ``kwarg_mbs`` the caller passes, as for a real stage). ``replay``: the tensors a
   :class:`PipelineRecorder` took from a real run of the same layout. ``traffic`` (real p2p between GPU pairs) is not supported yet
@@ -54,9 +57,14 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
 * **Timing.** ``free``: no waits; the time of every action is recorded, **without** its receive (the made-up or replayed tensors
   are produced before the timer starts); the FSDP actions have their own records (``UNSHARD``, ``RESHARD``, ``REDUCE_GRAD``,
   ``WAIT_REDUCE_GRAD``), and the wait for a stage's all-gather that precedes a compute action is its own record
-  (``UNSHARD_WAIT``), so the exposed all-gather and reduce-scatter time is visible apart from the compute. On a CUDA device the times are CUDA events on the current stream (no synchronisation
-  between actions, so work can overlap across actions; one synchronisation at the end of the step); on the CPU they are
-  ``perf_counter`` differences. ``replay`` (idle gaps from a simulator) raises ``NotImplementedError`` (not supported yet).
+  (``UNSHARD_WAIT``), so the exposed all-gather and reduce-scatter time is visible apart from the compute. On a CUDA device the
+  times are CUDA events on the current stream (no synchronisation between actions, so work can overlap across actions; one
+  synchronisation at the end of the step); on the CPU they are ``perf_counter`` differences. How to read the FSDP records on CUDA:
+  the ``UNSHARD`` and ``REDUCE_GRAD`` records are the **issue** cost (the all-gather or reduce-scatter is enqueued on its stream, not
+  finished); how long the communication is exposed is in ``UNSHARD_WAIT`` and ``WAIT_REDUCE_GRAD``. With ``reshard_after_forward``
+  true, and for ``1f1b`` (its list has no ``UNSHARD`` / ``RESHARD``: FSDP's own hooks gather and release), the gathers run inside
+  the F and B records, which then include their exposed all-gather time. ``replay`` (idle gaps from a simulator) raises
+  ``NotImplementedError`` (not supported yet).
 
 Requirements: the carry between stages has one shape and dtype signature (every boundary of a block stack that keeps the hidden
 shape does; checked at the first forward of every stage). With ``cp > 1`` it is the **CP-local** signature: the sequence axes the
@@ -366,7 +374,9 @@ class StageChunk(nn.Module):
 
     ``block_names`` are the full-model names of the blocks (``transformer_blocks.3``), for :meth:`model_name`. A bare ``nn.Parameter``
     of the model (an epilogue table) is registered here as ``_own_<name>``; once the chunk is an FSDP2 root the chunk's copy is the
-    sharded (and, in the forward, the gathered) parameter, so the forward hands that one to the model for its stage forward.
+    sharded (and, in the forward, the gathered) parameter, so :meth:`bind_parameters` points the model's attribute at it: after the
+    sharding and at the end of every step (at rest, ``model.named_parameters()`` and the chunk's parameters are the same objects), and
+    in the forward (the gathered one).
     """
 
     def __init__(
@@ -397,10 +407,17 @@ class StageChunk(nn.Module):
             else:
                 self.add_module(f"_own_{name}", value)
 
+    def bind_parameters(self) -> None:
+        """Point the model's bare parameters (an epilogue table) at this chunk's own entries, which are the sharded parameters at
+        rest and the gathered ones inside a forward once the chunk is an FSDP2 root. Without it the model keeps the parameter
+        object it had before the sharding, which no longer takes part in the step: an optimizer, a clip, a checkpoint or a
+        memory count that reads ``model.named_parameters()`` would see a stale tensor."""
+        for name, own in self._bare.items():
+            self._model._parameters[name] = self._parameters[own]
+
     def forward(self, *carry, shape, **extra):
         model = self._model
-        for name, own in self._bare.items():
-            model._parameters[name] = self._parameters[own]
+        self.bind_parameters()  # the stage forward reads the gathered parameter
         return model.pp_plan().forward(model, list(self.blocks), carry, shape, self.first, self.last, **extra)
 
     def fsdp_wrap_units(self):
@@ -456,6 +473,12 @@ def stage_chunks(model: nn.Module, cfg: SliceConfig) -> List[StageChunk]:
         )
         for s in stages
     ]
+
+
+def chunk_named_parameters(chunks: Sequence[StageChunk]):
+    """``(full-model name, parameter)`` of the stages in ``chunks`` (:meth:`SliceRunner.named_parameters`)."""
+    for chunk in chunks:
+        yield from chunk.named_model_parameters()
 
 
 def _refuse_unwired_mesh(pmesh: Any) -> None:
@@ -520,6 +543,7 @@ def shard_chunks(chunks: Sequence[StageChunk], pmesh: Any, **policy: Any) -> Lis
 
     for chunk in chunks:
         apply_fsdp(chunk, pmesh, **policy)
+        chunk.bind_parameters()  # the model's bare parameters are the chunk's shards from here on
     return list(chunks)
 
 
@@ -605,6 +629,22 @@ class Recording:
     microbatches: int
     forward: Dict[Tuple[int, int], Carry] = field(default_factory=dict)  #: (stage, mb) -> activations
     backward: Dict[Tuple[int, int], Carry] = field(default_factory=dict)  #: (stage, mb) -> gradients
+    #: the squared global gradient norm of the recorded step (the real pipeline's all-reduced value), which a replaying slice clips
+    #: with; ``None`` when the recording does not carry it
+    grad_norm_sq: Optional[float] = None
+
+    def snapshot(self) -> "Recording":
+        """A copy that later steps of the recorder do not change."""
+        return Recording(
+            self.pp,
+            self.V,
+            self.rank,
+            self.schedule,
+            self.microbatches,
+            dict(self.forward),
+            dict(self.backward),
+            self.grad_norm_sq,
+        )
 
     def save(self, path: str) -> None:
         def pack(table):
@@ -618,6 +658,7 @@ class Recording:
                 "layout": [self.pp, self.V, self.rank, self.schedule, self.microbatches],
                 "forward": pack(self.forward),
                 "backward": pack(self.backward),
+                "grad_norm_sq": self.grad_norm_sq,
             },
             path,
         )
@@ -630,7 +671,16 @@ class Recording:
             return {tuple(int(i) for i in k.split("/")): tuple(v) for k, v in table.items()}
 
         pp, virtual, rank, schedule, micro = blob["layout"]
-        return cls(pp, virtual, rank, schedule, micro, unpack(blob["forward"]), unpack(blob["backward"]))
+        return cls(
+            pp,
+            virtual,
+            rank,
+            schedule,
+            micro,
+            unpack(blob["forward"]),
+            unpack(blob["backward"]),
+            blob.get("grad_norm_sq"),
+        )
 
     def carry_meta(self) -> Optional[Tuple[Tuple[Tuple[int, ...], torch.dtype], ...]]:
         """The one signature of every recorded activation and gradient (``None`` when nothing was recorded)."""
@@ -738,6 +788,8 @@ class PipelineRecorder:
     def __init__(self, pp: int, V: int, rank: int, schedule: str, microbatches: int):
         self.rec = Recording(pp, V, rank, schedule, microbatches)
         self.trace: List[Action] = []
+        #: while False the wrappers keep the trace but copy no tensor (a trainer records one step of many)
+        self.active = True
 
     def attach(self, stages: Sequence[Any]) -> "PipelineRecorder":
         local = {s.stage_index for s in stages}
@@ -768,13 +820,13 @@ class PipelineRecorder:
 
         def retrieve_activations(chunk_id):
             out = acts(chunk_id)
-            if idx - 1 not in local:
+            if self.active and idx - 1 not in local:
                 rec.forward[(idx, int(chunk_id))] = tuple(t.detach().clone() for t in out)
             return out
 
         def retrieve_grads(chunk_id):
             out = grads(chunk_id)
-            if idx + 1 not in local:
+            if self.active and idx + 1 not in local:
                 rec.backward[(idx, int(chunk_id))] = tuple(
                     None if t is None else t.detach().clone() for t in out
                 )
@@ -848,12 +900,10 @@ class SliceResult:
     #: micro-batch -> loss as ``loss_fn`` returned it (detached); only on the last-stage owner
     losses: Dict[int, torch.Tensor]
     trace: List[Action]  #: the compute actions in the order they ran
-    times: List[
-        Tuple[Action, float]
-    ]  #: seconds per record without a compute action's receive (``timing: free``)
-    actions: List[Action] = field(
-        default_factory=list
-    )  #: every action in the order it ran (compute and FSDP)
+    #: seconds per record without a compute action's receive (``timing: free``)
+    times: List[Tuple[Action, float]]
+    #: every action in the order it ran (compute and FSDP)
+    actions: List[Action] = field(default_factory=list)
 
 
 class SliceRunner:
@@ -864,6 +914,8 @@ class SliceRunner:
     (default: the default group, which must then have one rank). ``recording`` is the replayed :class:`Recording` for
     ``neighbours: replay`` (else loaded from ``cfg.replay_path``). ``fsdp`` (``{"pmesh": <parallel mesh>, **apply_fsdp options}``)
     makes each chunk an FSDP2 root over ``pmesh.fsdp_mesh`` (:func:`shard_chunks`); ``model`` itself must not be FSDP2-wrapped.
+    ``chunks`` (instead of ``fsdp``) are the chunks of ``model`` the caller has already made and sharded, with the same policy the
+    real stage gets (the trainer's build hooks): the mesh checks of ``fsdp=`` are then the caller's.
     """
 
     def __init__(
@@ -878,6 +930,7 @@ class SliceRunner:
         seed: int = 0,
         cp_split_dims: Any = None,
         fsdp: Optional[Mapping[str, Any]] = None,
+        chunks: Optional[Sequence[StageChunk]] = None,
     ):
         if cfg.timing != "free":
             raise NotImplementedError(
@@ -895,10 +948,15 @@ class SliceRunner:
             cp_local_signature((), cfg.cp, None)  # raises: the signature of the dry run needs the split axes
         from torch.distributed.fsdp import FSDPModule
 
-        if any(isinstance(m, FSDPModule) for m in model.modules()):
+        if chunks is not None and fsdp is not None:
+            raise ValueError(
+                "pass either fsdp= (the runner shards the chunks) or chunks= (already made and sharded), not both"
+            )
+        if chunks is None and any(isinstance(m, FSDPModule) for m in model.modules()):
             raise NotImplementedError(
                 "the slice runner shards the chunks itself: pass fsdp={'pmesh': ...} and an unwrapped model "
-                "(a model with FSDP2 units or a wrapped root is not supported)"
+                "(a model with FSDP2 units or a wrapped root is not supported), or pass the sharded chunks= "
+                "of the same model"
             )
         if fsdp is not None:
             if "pmesh" not in fsdp:
@@ -934,10 +992,20 @@ class SliceRunner:
                     f"the recording is of (pp {r.pp}, V {r.V}, rank {r.rank}, {r.schedule}, M {r.microbatches}), "
                     f"the slice is (pp {cfg.pp}, V {cfg.V}, rank {cfg.rank}, {cfg.schedule}, M {cfg.microbatches})"
                 )
-        chunks = stage_chunks(model, cfg)
         self.fsdp = None if fsdp is None else dict(fsdp)
-        if self.fsdp is not None:
-            shard_chunks(chunks, self.fsdp.pop("pmesh"), **self.fsdp)
+        if chunks is None:
+            chunks = stage_chunks(model, cfg)
+            if self.fsdp is not None:
+                shard_chunks(chunks, self.fsdp.pop("pmesh"), **self.fsdp)
+        else:
+            chunks = list(chunks)
+            if sorted(c.stage for c in chunks) != sorted(self.stage_ids):
+                raise ValueError(
+                    f"chunks= holds the stages {sorted(c.stage for c in chunks)}, the slice of rank {cfg.rank} needs "
+                    f"{sorted(self.stage_ids)}"
+                )
+        for chunk in chunks:
+            chunk.bind_parameters()
         self.chunks = {c.stage: c for c in chunks}
         _refuse_split_backward_with_resharding(chunks, self.actions)
         self._carry_meta = None if carry_meta is None else tuple(carry_meta)
@@ -989,10 +1057,11 @@ class SliceRunner:
                     m.reshard()
 
     def named_parameters(self):
-        """``(full-model name, parameter)`` of every chunk of the rank. With FSDP2 these are the sharded parameters (and their
-        ``.grad`` the local gradient shard)."""
-        for chunk in self.chunks.values():
-            yield from chunk.named_model_parameters()
+        """``(full-model name, parameter)`` of every chunk of the rank: what an optimizer, a gradient clip, a checkpoint and a memory
+        count read. With FSDP2 these are the sharded parameters (and their ``.grad`` the local gradient shard). At rest (after the
+        set-up and after every step) ``model.named_parameters()`` yields the same objects (:meth:`StageChunk.bind_parameters`).
+        """
+        return chunk_named_parameters(self.chunks.values())
 
     @contextlib.contextmanager
     def _quiet(self):
@@ -1053,6 +1122,8 @@ class SliceRunner:
             raise ValueError("this rank owns the last stage: pass loss_fn")
         if not self.stages:
             self._setup(arg_mbs, kwarg_mbs)
+        for stage in self.stages.values():
+            stage.clear_runtime_states()  # torch's schedule does this at the start of every step: no state of the last one stays
         n = cfg.n_stages
         nb = self.neighbours
         losses: Dict[int, torch.Tensor] = {}
@@ -1071,9 +1142,8 @@ class SliceRunner:
             uses_fsdp = isinstance(stage.submod, FSDPModule)
             first, last = s == 0, s == n - 1
             if kind in FSDP_ACTIONS:
-                if (
-                    uses_fsdp
-                ):  # a stage without FSDP2 has no record (its REDUCE_GRAD is the scale by M, as it always was)
+                # a stage without FSDP2 has no record (its REDUCE_GRAD is the scale by M, as it always was)
+                if uses_fsdp:
                     timer.start()
                 if kind == "UNSHARD":
                     if uses_fsdp:
@@ -1177,4 +1247,7 @@ class SliceRunner:
             executed.append(action)
         if unshard_ops:
             raise AssertionError(f"unused unshard operations of stages {sorted(unshard_ops)}")
+        self._reshard_all()  # at rest: every FSDP2 unit sharded (a no-op when the schedule already released it)
+        for chunk in self.chunks.values():
+            chunk.bind_parameters()
         return SliceResult(losses, trace, timer.seconds(), executed)
