@@ -46,14 +46,37 @@ class ContextParallelUnsupported(ValueError):
 
 _ULYSSES_BACKWARD_FIXED = "_primus_unequal_kv_backward"
 
+#: The diffusers series whose ``TemplatedUlyssesAttention.backward`` the replacement below was written against (it has 12 forward inputs).
+ULYSSES_BACKWARD_TESTED_SERIES = "0.43"
+
+
+def diffusers_version() -> str:
+    import diffusers
+
+    return diffusers.__version__
+
+
+def ulysses_backward_patch_applies() -> bool:
+    """True on the tested diffusers series (0.43.x), the only one the Ulysses backward replacement is applied to."""
+    v = diffusers_version().split("+")[0].split(".")
+    return ".".join(v[:2]) == ULYSSES_BACKWARD_TESTED_SERIES
+
 
 def fix_ulysses_backward_for_unequal_kv() -> bool:
-    """diffusers 0.43's ``TemplatedUlyssesAttention.forward`` takes queries and keys of different local lengths (Nucleus-Image: the
+    """Applied on diffusers 0.43.x only (``ULYSSES_BACKWARD_TESTED_SERIES``): returns False on any other version and leaves diffusers' own
+    backward alone, because the replacement overwrites a diffusers internal wholesale (its ``None`` count is the 0.43 forward signature) and
+    would silently replace a fixed or changed upstream backward. ``enable_context_parallel`` then refuses a model with unequal q / kv lengths.
+    Remove this when the diffusers pin moves past the upstream fix (see ``diffusers_upstream/``).
+
+    diffusers 0.43's ``TemplatedUlyssesAttention.forward`` takes queries and keys of different local lengths (Nucleus-Image: the
     image queries meet the image + text keys), but its ``backward`` reshapes the key and value gradients with the **query's** local
     length and fails (``shape '[B, world, S_q, H, D]' is invalid for input of size ...``). This replaces the backward by one that takes
     each gradient's own length from its shape (the gathered axis is ``world x local``): identical when the lengths are equal (Wan,
-    Qwen-Image), right when they differ. Idempotent; returns True when it patched. The Primus-Turbo context-parallel kernels do not go
-    through this class."""
+    Qwen-Image), right when they differ. Idempotent; returns True when it patched. Primus-Turbo's Ulysses attention does not go
+    through this class, but it takes equal q / kv lengths only: Nucleus-Image under ``backend: flash`` / ``fp8`` is not served by Turbo, it
+    falls back to diffusers' kernel and runs through this backward."""
+    if not ulysses_backward_patch_applies():
+        return False
     from diffusers.models import attention_dispatch as ad
 
     cls = ad.TemplatedUlyssesAttention
@@ -155,14 +178,19 @@ def enable_context_parallel(
             f"the Ulysses degree ({ulysses_degree}) must divide the number of attention heads ({heads}); "
             f"choose parallelism.sp_size / ring_degree accordingly"
         )
-    check = getattr(
-        target, "check_cp_degrees", None
-    )  # a model that supports only some degree mixes refuses the others here
-    if check is not None:
-        check(ulysses_degree, ring_degree)
+    if hasattr(
+        target, "check_cp_degrees"
+    ):  # a model that supports only some degree mixes refuses the others here
+        target.check_cp_degrees(ulysses_degree, ring_degree)
     from diffusers import ContextParallelConfig, ParallelConfig
 
     if ulysses_degree > 1:
+        if getattr(target, "cp_unequal_kv", False) and not ulysses_backward_patch_applies():
+            raise ContextParallelUnsupported(
+                f"{type(target).__name__} has attention keys of a different length from its queries, and diffusers "
+                f"{diffusers_version()} Ulysses backward only handles equal lengths (the Primus fix is written for diffusers "
+                f"{ULYSSES_BACKWARD_TESTED_SERIES}.x); use diffusers {ULYSSES_BACKWARD_TESTED_SERIES}.x or train without context parallelism"
+            )
         fix_ulysses_backward_for_unequal_kv()
     if mesh is None:
         mesh = _parallel_root_mesh(ulysses_degree, ring_degree)

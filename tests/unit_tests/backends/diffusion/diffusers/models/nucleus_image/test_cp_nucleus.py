@@ -209,6 +209,7 @@ def test_attention_is_invariant_to_the_ulysses_joint_key_order(monkeypatch):
         (b, s + t, TINY["num_attention_heads"], TINY["attention_head_dim"])
     ]  # the permuted path ran
     rel = float((got - ref).abs().max() / ref.abs().max())
+    print(f"R1 permuted-key attention, max rel error {rel:.3g}")
     assert rel <= 1e-6, rel
     assert not torch.equal(got, torch.zeros_like(got))
 
@@ -216,15 +217,17 @@ def test_attention_is_invariant_to_the_ulysses_joint_key_order(monkeypatch):
 # ------------------------------------------------------------------------------------------------ carry signature
 
 
-def test_the_carry_meta_is_the_cp_local_hidden_text_and_unsplit_temb():
+def test_the_carry_meta_is_the_stage_boundary_carry_cp_local_hidden_full_text_and_unsplit_temb():
     model = _tiny(meta=True)
     meta = nucleus_cp_carry_meta(model, [GRID] * 2, TEXT, 2, torch.bfloat16)
     inner = TINY["num_attention_heads"] * TINY["attention_head_dim"]
     assert meta == (
         ((2, 36, inner), torch.bfloat16),
-        ((2, 3, TINY["joint_attention_dim"]), torch.bfloat16),
+        ((2, TEXT, TINY["joint_attention_dim"]), torch.bfloat16),  # the full text: each block splits it again
         ((2, inner), torch.bfloat16),
     )
+    four = nucleus_cp_carry_meta(model, [GRID] * 2, 8, 4, torch.float32)
+    assert four[1][0] == (2, 8, TINY["joint_attention_dim"]) and four[0][0] == (2, 18, inner)
     full = nucleus_cp_carry_meta(model, [GRID] * 2, TEXT, 1, torch.float32)
     assert [shape for shape, _ in full] == [
         (2, 72, inner),
@@ -331,3 +334,84 @@ def test_pipeline_with_context_parallelism_is_still_refused_for_nucleus():
     assert PrimusNucleusMoEImageTransformer.capabilities.pp  # the model takes pipeline stages
     with pytest.raises(ValueError, match=r"is refused with context parallelism \(parallelism.sp_size 2\)"):
         validate_pp(2, "zero3", 2, 1, lora=False, quantized=False, grad_accum=4)
+
+
+# ------------------------------------------------------------------------------------------------ the diffusers version gate
+
+
+@pytest.fixture
+def restore_ulysses_backward():
+    from diffusers.models import attention_dispatch as ad
+
+    orig = ad.TemplatedUlyssesAttention.backward
+    yield ad.TemplatedUlyssesAttention
+    ad.TemplatedUlyssesAttention.backward = orig
+
+
+@pytest.mark.parametrize(
+    "version,applies",
+    [
+        ("0.43.0", True),
+        ("0.43.2", True),
+        ("0.43.0.dev0", True),
+        ("0.42.1", False),
+        ("0.44.0", False),
+        ("1.0.0", False),
+    ],
+)
+def test_the_ulysses_backward_patch_applies_on_diffusers_0_43_only(
+    monkeypatch, restore_ulysses_backward, version, applies
+):
+    cls = restore_ulysses_backward
+    before = cls.backward
+    monkeypatch.setattr(cpmod, "diffusers_version", lambda: version)
+    assert cpmod.ulysses_backward_patch_applies() is applies
+    assert cpmod.fix_ulysses_backward_for_unequal_kv() is applies
+    assert (cls.backward is before) is (not applies)  # another version keeps diffusers' own backward
+
+
+@pytest.mark.parametrize("version", ["0.42.1", "0.44.0"])
+def test_unequal_kv_cp_is_refused_on_another_diffusers_and_names_the_pin(
+    monkeypatch, restore_ulysses_backward, version
+):
+    model = _tiny(meta=True)
+    assert model.cp_unequal_kv
+    monkeypatch.setattr(cpmod, "diffusers_version", lambda: version)
+    before = restore_ulysses_backward.backward
+    with pytest.raises(
+        cpmod.ContextParallelUnsupported, match=rf"diffusers {version} Ulysses backward only handles equal"
+    ):
+        cpmod.enable_context_parallel(model, 2, 1)
+    assert restore_ulysses_backward.backward is before
+
+
+def test_equal_kv_models_need_no_patch_and_are_not_refused_on_another_diffusers(
+    monkeypatch, restore_ulysses_backward
+):
+    """Only a model with ``cp_unequal_kv`` is refused: the gate does not stop Wan / Qwen-Image / Flux on a different diffusers."""
+    from primus.backends.diffusion.diffusers.interface import PrimusDiffusionModel
+
+    assert PrimusDiffusionModel.cp_unequal_kv is False
+    monkeypatch.setattr(cpmod, "diffusers_version", lambda: "0.44.0")
+    calls = []
+    model = _tiny(meta=True)
+    model.cp_unequal_kv = False
+    monkeypatch.setattr(model, "enable_parallelism", lambda **kw: calls.append(kw), raising=False)
+    monkeypatch.setattr(cpmod, "_parallel_root_mesh", lambda u, r: None)
+    before = restore_ulysses_backward.backward
+    cpmod.enable_context_parallel(model, 2, 1)
+    assert len(calls) == 1 and restore_ulysses_backward.backward is before
+
+
+def test_the_model_base_declares_the_degree_check_as_a_no_op():
+    from primus.backends.diffusion.diffusers.interface import PrimusDiffusionModel
+
+    assert PrimusDiffusionModel.check_cp_degrees(object(), 8, 4) is None
+
+
+def test_the_nucleus32_model_preset_matches_the_plan_on_the_meta_device():
+    cfg = yaml.safe_load((MODELS / "nucleus_moe_32b_diffusers.yaml").read_text())["model"]["config"]
+    model = PrimusNucleusMoEImageTransformer.load(cfg, torch.float32, meta=True)
+    n = sum(p.numel() for p in model.parameters())
+    assert abs(n / 31.6e9 - 1) < 0.01, n  # 31.593B by arithmetic (the YAML says about 31.6B)
+    assert (len(model.transformer_blocks), model.inner_dim) == (32, 2048)
