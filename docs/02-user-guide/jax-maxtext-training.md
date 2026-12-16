@@ -44,7 +44,7 @@ Read this section before starting a training run. It collects the settings this 
 
 **A config's `env:` block now includes the `env:` of the presets it `extends`.** Variables that an extended preset sets now reach the run along with the config's own; check the environment of runs whose presets set variables ([#1604](https://github.com/AMD-AGI/Primus/pull/1604)).
 
-**New: DeepEP expert parallelism for MoE models.** With `use_turbo_deepep_dispatch: true`, MoE layers dispatch tokens with Primus-Turbo's DeepEP instead of XLA's `ragged_all_to_all`, with one process per GPU, which `primus-cli` starts under torchrun. 16 single-node MI355X recipes (`*-deepep-pretrain.yaml`, and `*-deepep-balanced-pretrain.yaml` benchmark variants that force balanced routing and so change the model's routing) and two MI325X recipes for Qwen3 235B-A22B on 2 and 4 nodes ship with it; DeepEP across nodes is experimental. These recipes are new in this release and were not part of the v26.11 QA runs. See [DeepEP expert parallelism for JAX MaxText](../04-technical-guides/jax-maxtext-deepep.md) for the requirements and limitations ([#1604](https://github.com/AMD-AGI/Primus/pull/1604)).
+**New: DeepEP expert parallelism for MoE models.** With `use_turbo_deepep_dispatch: true`, MoE layers dispatch tokens with Primus-Turbo's DeepEP instead of XLA's `ragged_all_to_all`, with one process per GPU, which `primus-cli` starts under torchrun. 16 single-node MI355X recipes (`*-deepep-pretrain.yaml`, and `*-deepep-balanced-pretrain.yaml` benchmark variants that force balanced routing and so change the model's routing) and two MI325X recipes for Qwen3 235B-A22B on 2 and 4 nodes ship with it; DeepEP across nodes is experimental. See [DeepEP expert parallelism for JAX MaxText](../04-technical-guides/jax-maxtext-deepep.md) for the requirements and limitations ([#1604](https://github.com/AMD-AGI/Primus/pull/1604)).
 
 ### Architecture-specific settings
 
@@ -58,7 +58,7 @@ This variable is a no-op on MI300X (gfx942).
 
 ### Known issues
 
-The v26.11 QA runs found no MaxText issues. They covered the MaxText recipes on MI300X, MI325X and MI355X; the Llama 3.1 405B and Grok-1 recipes and the new DeepEP recipes were not part of them.
+The v26.11 QA runs found no MaxText issues. They covered the MaxText recipes on MI300X, MI325X and MI355X; the Llama 3.1 405B and Grok-1 recipes were not part of them.
 
 **v26.11 runs on a ROCm release candidate.** The image takes ROCm `10.3.0rc0` and a Transformer Engine 2.21 development build tagged for a ROCm 10.3 nightly. Re-check convergence on your own hardware before relying on a recipe for a long run.
 
@@ -101,7 +101,7 @@ The following models are pre-optimized for performance on the AMD Instinct MI300
 
 For DeepSeek-V2-lite (16B), Gemma4 26B and Qwen3 30B-A3B, the `bf16` recipes (and the `fp8` recipes on MI355X) are dropless, and each also ships as a `<prefix>-<precision>-token_dropping-pretrain.yaml` variant; see [Dropless MoE recipes](#dropless-moe-recipes-primus-turbo-grouped-gemm).
 
-DeepEP expert-parallel recipes, new in v26.11, ship next to them: on MI355X, `<prefix>-<precision>-deepep-pretrain.yaml` for DeepSeek-V2-lite (16B), Gemma4 26B, Mixtral 8x7B, Mixtral 8x22B and Qwen3 30B-A3B in `bf16` and `fp8`, and `<prefix>-<precision>-deepep-balanced-pretrain.yaml` benchmark variants with forced balanced routing for DeepSeek-V2-lite (16B), Mixtral 8x7B and Qwen3 30B-A3B; on MI325X, Qwen3 235B-A22B (`qwen3_235B_A22B`) in `bf16` on 2 and 4 nodes (`qwen3_235B_A22B-bf16-deepep-{2,4}nodes-pretrain.yaml`). They were not part of the v26.11 QA runs; see [DeepEP expert parallelism for JAX MaxText](../04-technical-guides/jax-maxtext-deepep.md).
+DeepEP expert-parallel recipes, new in v26.11, ship next to them: on MI355X, `<prefix>-<precision>-deepep-pretrain.yaml` for DeepSeek-V2-lite (16B), Gemma4 26B, Mixtral 8x7B, Mixtral 8x22B and Qwen3 30B-A3B in `bf16` and `fp8`, and `<prefix>-<precision>-deepep-balanced-pretrain.yaml` benchmark variants with forced balanced routing for DeepSeek-V2-lite (16B), Mixtral 8x7B and Qwen3 30B-A3B; on MI325X, Qwen3 235B-A22B (`qwen3_235B_A22B`) in `bf16` on 2 and 4 nodes (`qwen3_235B_A22B-bf16-deepep-{2,4}nodes-pretrain.yaml`). See [DeepEP expert parallelism for JAX MaxText](../04-technical-guides/jax-maxtext-deepep.md).
 
 Browse `examples/maxtext/configs/` for the authoritative list — it tracks whatever configs ship in your checkout.
 
