@@ -164,7 +164,7 @@ def _build(base):
                         from primus.backends.automodel.models.wan import kept_linear
 
                         if kept_linear.install(model, ffn_up=ffn_up, qkv=qkv, log_prefix=_LOG_PREFIX):
-                            extra_ops = kept_linear.KEPT_LINEAR_OPS
+                            extra_ops = kept_linear.routed_ops(model)
                             reuse_safe_ops = kept_linear.REUSE_SAFE_OPS
                     if options.flag("primus_perf.wan_ac_keep_ffn_down_fused"):
                         if ffn_down_fused.ensure():
