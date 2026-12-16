@@ -112,7 +112,8 @@ splits the image tokens where block 0 is called, every block splits the text, `p
 * **Refused at the first step, on every rank together**: a text mask, an image or text length that does not divide by `sp_size` (the
   refusals `predict` makes), and the ring degree above 1 (at setup).
 * **Recording and slice.** The replay recording of a real run is per CP rank (each rank holds a different shard): put `{cp_rank}` in
-  `record_pipeline` and in the replay path (a path shared by the CP ranks is refused). A slice with `sp_size` equal to `virtual.cp` runs the
+  `record_pipeline`, in `record_actions` and in the replay path (a path shared by the CP ranks is refused; a recording without a
+  context-parallel size counts as size 1). A slice with `sp_size` equal to `virtual.cp` runs the
   stage under the same hooks; a recording taken at another CP size is refused.
 * Every other model with `pp` keeps the refusal of PP x CP.
 

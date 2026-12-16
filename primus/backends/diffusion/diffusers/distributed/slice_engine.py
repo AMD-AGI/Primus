@@ -389,7 +389,8 @@ class SliceEngine(PipelineEngine):
         for what, mine, theirs in (
             ("data-parallel size", pm.dp_size, recording.dp_size),
             ("expert-parallel size", int(pm.dims.ep), recording.ep),
-            ("context-parallel size", _cp_size(pm), recording.cp),
+            # a file without the field predates PP x CP, which was refused: it was recorded without context parallelism
+            ("context-parallel size", _cp_size(pm), 1 if recording.cp is None else recording.cp),
         ):
             if theirs is not None and theirs != mine:
                 raise ValueError(
