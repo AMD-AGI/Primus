@@ -11,6 +11,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from primus.backends.diffusion.diffusers.metrics.attention_calls import (
+    AttentionCallsCallback,
+)
 from primus.backends.diffusion.diffusers.metrics.config import ProfileConfig
 from primus.backends.diffusion.diffusers.metrics.memory import MemoryCallback
 from primus.backends.diffusion.diffusers.metrics.mlflow_logger import MLflowCallback
@@ -52,6 +55,7 @@ class MetricsCallback(BaseStepCallback):
     def on_setup(self, trainer: Any) -> None:
         """Refuse a bad memory / profile option at setup, before the model is built."""
         MemoryCallback.from_options()
+        AttentionCallsCallback.from_options()
         TpReplicaCheckCallback.from_options()
         cfg = ProfileConfig.from_options()
         if cfg is not None:
@@ -66,6 +70,7 @@ class MetricsCallback(BaseStepCallback):
             timing,
             throughput,
             memory,
+            AttentionCallsCallback.from_options(),  # off unless primus_diffusion_metrics.attention_calls
             TpReplicaCheckCallback.from_options(log=_log),
             # after memory: it reads the train-end reduce; its FLOPs per sample come from the throughput part
             RunSummaryCallback(timing, memory, log=_log, throughput=throughput),

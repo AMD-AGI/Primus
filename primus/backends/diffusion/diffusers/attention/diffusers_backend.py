@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,14 @@ _announced: Set[str] = set()
 #: cannot log (see :func:`_tracing`), and when every attention call runs inside a compiled block no eager call
 #: follows, so they are logged by :func:`log_traced_messages` (the step callback does it after each step).
 _traced: dict = {}
+
+# Per-process attention call counts (``primus_diffusion_metrics.attention_calls``). Off by default: with counting off each
+# call pays one boolean test. ``usp_fwd`` counts the calls served by the Primus-Turbo usp kernel (the activation-checkpoint
+# recompute calls it again, so a full-AC block counts twice), ``usp_bwd`` the backward executions of those calls and
+# ``fallback`` the calls that took a fallback (torch SDPA or the original kernel, any reason).
+COUNT_KEYS: Tuple[str, ...] = ("usp_fwd", "usp_bwd", "fallback")
+_counts: Dict[str, int] = dict.fromkeys(COUNT_KEYS, 0)
+_counting = False
 
 
 def _tracing() -> bool:
@@ -92,6 +100,34 @@ def log_traced_messages() -> int:
             logger.log(level, msg, *args)
             logged += 1
     return logged
+
+
+def set_call_counting(enabled: bool) -> None:
+    """Turn the attention call counting on or off (the metrics callback does this from the YAML option). Counts are kept."""
+    global _counting
+    _counting = bool(enabled)
+
+
+def reset_call_counts() -> None:
+    for key in COUNT_KEYS:
+        _counts[key] = 0
+
+
+def call_counts() -> Dict[str, int]:
+    """A copy of the counts (see ``COUNT_KEYS``) since the last :func:`reset_call_counts`."""
+    return dict(_counts)
+
+
+def _count(key: str) -> None:
+    """Count one call. Skipped while dynamo traces the call (a mutation of module state inside a compiled block would be
+    replayed per graph run, not per call): a compiled call is not counted, so a missing count can only read low.
+    """
+    if _counting and not _tracing():
+        _counts[key] += 1
+
+
+def _count_usp_backward(grad) -> None:
+    _count("usp_bwd")
 
 
 def unsupported_reason(
@@ -352,6 +388,7 @@ def make_override(
         if reason is None and unsupported is not None:
             reason = unsupported(query, key, value, is_causal)
         if reason is not None:
+            _count("fallback")
             _warn_once(
                 f"{override_name}:{backend_value}:{reason}",
                 "%s falling back to %s on backend '%s' because %s.",
@@ -387,9 +424,15 @@ def make_override(
             backend_value,
         )
         if cp:
-            return cp_kernel(
+            # counted at the call, not after it: the checkpoint recompute may stop inside the kernel call once it has the tensors it needs
+            _count("usp_fwd")
+            out = cp_kernel(
                 query, key, value, softmax_scale=scale, causal=is_causal, parallel_config=_parallel_config
             )
+            if _counting and getattr(out, "requires_grad", False) and not _tracing():
+                # runs when the backward of this call is about to start
+                out.register_hook(_count_usp_backward)
+            return out
         return kernel(query, key, value, softmax_scale=scale, causal=is_causal)
 
     setattr(override, MARKER, override_name)
