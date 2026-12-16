@@ -15,9 +15,11 @@ arguments and its constraints stay as they are. A stock diffusers pipeline can t
     from primus.backends.diffusion.diffusers.attention import diffusers_backend as db
     db.install_turbo_attention("flash")           # then model.set_attention_backend("flash")
 
-Calls the kernel cannot serve (additive mask, dropout, grouped-query heads, an unsupported dtype, and Ulysses
-context parallelism without ``flash_attn_usp_func``) fall back, with a one-time warning, to torch SDPA: diffusers'
-native backend, which takes such calls. They do not go to the original FLASH function, which raises on any mask.
+Calls the kernel cannot serve (additive mask, dropout, grouped-query heads, an unsupported dtype, Ulysses
+context parallelism without ``flash_attn_usp_func``, and Ulysses with keys of another length than the queries when
+the installed ``flash_attn_usp_func`` takes equal lengths only, see :func:`usp_accepts_kv_length`) fall back, with a
+one-time warning, to torch SDPA: diffusers' native backend, which takes such calls. They do not go to the original FLASH
+function, which raises on any mask.
 Calls SDPA cannot express keep the original kernel: ``return_lse``, a sliding window, and a ring context-parallel
 call (diffusers' native ring path asks for the log-sum-exp). The calls whose answer now comes from a different
 kernel are the ones that ran on flash_attn (diffusers' FLASH backend) and now run on SDPA: a context-parallel call
@@ -27,6 +29,7 @@ Import-light: torch, diffusers and Primus-Turbo are imported when installing or 
 """
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Callable, List, Optional, Set, Tuple
 
@@ -126,7 +129,9 @@ def unsupported_reason(
     return None
 
 
-def cp_unsupported_reason(query, is_causal: bool, parallel_config, key=None) -> Optional[str]:
+def cp_unsupported_reason(
+    query, is_causal: bool, parallel_config, key=None, *, unequal_kv: bool = False, length_multiple: int = 1
+) -> Optional[str]:
     """Why a CP kernel cannot serve this context-parallel call, or None if it can.
 
     The CP kernels take diffusers' ulysses and ring groups as they are: the
@@ -134,9 +139,16 @@ def cp_unsupported_reason(query, is_causal: bool, parallel_config, key=None) -> 
     ulysses group and its keys travel around the ring. diffusers' variants for
     uneven splits (``ulysses_anything`` / ``ring_anything``) lay the tensors out
     differently, and a causal ring needs load balancing the kernels do not do,
-    so those stay on the original path. The head exchange also needs the keys
-    to match the queries' local length (no cross-attention) and their heads to
-    divide by the ulysses degree, like the queries'.
+    so those stay on the original path. The head exchange also needs the keys'
+    heads to divide by the ulysses degree, like the queries'.
+
+    Keys of another local length than the queries (Nucleus-Image: the image
+    queries meet image + text keys) are served only when ``unequal_kv`` says the
+    installed kernel takes them (:func:`usp_accepts_kv_length`), and then only
+    with Ulysses alone (no ring) and, when the kernel scales the sequence in
+    blocks (``length_multiple`` > 1, FP8), with both global lengths (local length
+    times the Ulysses degree) a multiple of it. Otherwise they stay on the
+    fallback (see ``make_override``), as before the kernel could take them.
     """
     cp = getattr(parallel_config, "context_parallel_config", None)
     if cp is None or getattr(cp, "_ulysses_mesh", None) is None or getattr(cp, "_ring_mesh", None) is None:
@@ -152,9 +164,20 @@ def cp_unsupported_reason(query, is_causal: bool, parallel_config, key=None) -> 
         return f"{shape[2]} heads do not divide by the ulysses degree {degree}"
     if key_shape is not None and len(key_shape) == 4:
         if shape is not None and len(shape) == 4 and key_shape[1] != shape[1]:
-            return (
+            reason = (
                 f"keys of length {key_shape[1]} meet queries of length {shape[1]} under context parallelism"
             )
+            if not unequal_kv:
+                return reason
+            if (getattr(cp, "ring_degree", 1) or 1) > 1:
+                return f"{reason} with a ring degree above 1 (the kernel takes different lengths with Ulysses only)"
+            if length_multiple > 1:
+                for name, local in (("query", shape[1]), ("key", key_shape[1])):
+                    if (local * degree) % length_multiple:
+                        return (
+                            f"the global {name} length {local * degree} (local {local} x ulysses degree {degree}) "
+                            f"is not a multiple of {length_multiple}, which the kernel's block scaling needs"
+                        )
         if key_shape[2] % degree:
             return f"{key_shape[2]} key heads do not divide by the ulysses degree {degree}"
     return None
@@ -193,6 +216,29 @@ def _native_sdpa(query, key, value, *, attn_mask, dropout_p, is_causal, scale, p
     )
 
 
+def usp_accepts_kv_length() -> bool:
+    """Whether the installed Primus-Turbo's ``flash_attn_usp_func`` takes keys of another length than the queries.
+
+    Primus-Turbo exports no capability flag for this, so it is read from the signature of the helper the usp ops build
+    their all-to-all from: a helper that takes a separate key / value length (``s_kv``) is the one whose op packs, exchanges
+    and unpacks k and v at their own length (an older helper takes one ``s`` for q, k and v). The check only imports the
+    helper module and inspects it; it never runs a kernel, and any failure reads as "no", which keeps the
+    fallback for such calls. (Follow-up: a stable capability constant exported by Primus-Turbo.)
+    """
+    try:
+        from primus_turbo.pytorch.ops.attention.usp import (
+            attention_a2a_helper as helper,
+        )
+
+        return all(
+            "s_kv" in inspect.signature(fn).parameters
+            for fn in (helper.AttentionCPA2AHelper, helper.get_attention_cp_a2a_helper)
+        )
+    # any failure reads as "no": ImportError, AttributeError, a CUDA-less import raising RuntimeError, an uninspectable callable
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def make_override(
     orig_fn: Callable,
     backend_value: str,
@@ -203,6 +249,8 @@ def make_override(
     log_prefix: str,
     unsupported: Optional[Callable] = None,
     cp_kernel: Optional[Callable] = None,
+    cp_unequal_kv: bool = False,
+    cp_length_multiple: int = 1,
 ) -> Callable:
     """Wrap ``orig_fn`` so the plain path runs ``kernel`` and the rest falls back.
 
@@ -220,6 +268,11 @@ def make_override(
         cp_kernel: optional ``(q, k, v, softmax_scale=, causal=, parallel_config=)
             -> out`` for context-parallel calls, on this rank's sequence shard.
             Without it a CP call falls back.
+        cp_unequal_kv: whether ``cp_kernel`` takes keys of another length than
+            the queries (``usp_accepts_kv_length()`` for the Primus-Turbo kernel);
+            False sends such a call to the fallback (``cp_unsupported_reason``).
+        cp_length_multiple: the multiple both global lengths of such a call must
+            have (the FP8 kernel's block size); 1 for none.
         supports_window: whether ``orig_fn`` accepts ``window_size``. Passing it
             to a backend that does not take it is a TypeError on the fallback
             path, which would only show up once a fallback actually triggers.
@@ -288,7 +341,14 @@ def make_override(
         if reason is None and extra:
             reason = f"the kernel does not take {', '.join(sorted(extra))}"
         if reason is None and cp:
-            reason = cp_unsupported_reason(query, is_causal, _parallel_config, key=key)
+            reason = cp_unsupported_reason(
+                query,
+                is_causal,
+                _parallel_config,
+                key=key,
+                unequal_kv=cp_unequal_kv,
+                length_multiple=cp_length_multiple,
+            )
         if reason is None and unsupported is not None:
             reason = unsupported(query, key, value, is_causal)
         if reason is not None:
@@ -347,6 +407,8 @@ def install_override(
     configured_backend: Optional[str] = None,
     unsupported: Optional[Callable] = None,
     cp_kernel: Optional[Callable] = None,
+    cp_unequal_kv: bool = False,
+    cp_length_multiple: int = 1,
 ) -> bool:
     """Rebind the target backends to ``kernel``. Returns whether anything took.
 
@@ -362,7 +424,7 @@ def install_override(
             unset, which is diffusers' default ``native`` SDPA). Only the
             backends rebound here run the override, so any other value gets a
             warning that the override will not run.
-        unsupported, cp_kernel: passed to ``make_override``.
+        unsupported, cp_kernel, cp_unequal_kv, cp_length_multiple: passed to ``make_override``.
     """
     probe()
 
@@ -416,6 +478,8 @@ def install_override(
                 log_prefix=log_prefix,
                 unsupported=unsupported,
                 cp_kernel=cp_kernel,
+                cp_unequal_kv=cp_unequal_kv,
+                cp_length_multiple=cp_length_multiple,
             )
         installed.append(name.value)
 
@@ -655,6 +719,7 @@ def install_turbo_attention(
         check_turbo_attention(fp8)
 
     cp_kernel = _cp_kernel_if_available(fp8, deterministic)
+    unequal_kv = cp_kernel is not None and usp_accepts_kv_length()
     probe()  # fail before touching an existing install
     uninstall_override(name)  # re-install with the new settings
     # the other Turbo mode, installed earlier in this process, is ours too: without this its marker reads as a foreign
@@ -665,11 +730,14 @@ def install_turbo_attention(
         override_name=name,
         log_prefix="[PrimusTurboAttn]",
         description=f"Primus-Turbo {'FP8 (bf16 Q/K/V quantized in-kernel)' if fp8 else 'bf16'} flash attention"
-        + (", also under context parallelism" if cp_kernel else ""),
+        + (", also under context parallelism" if cp_kernel else "")
+        + (" (keys of another length than the queries included)" if unequal_kv else ""),
         probe=probe,
         configured_backend=configured_backend,
         unsupported=_unsupported_fp8 if fp8 else _unsupported_shape,
         cp_kernel=cp_kernel,
+        cp_unequal_kv=unequal_kv,
+        cp_length_multiple=ATTN_BLOCK if fp8 else 1,
     )
     if ok and cp_kernel is None:
         logger.warning(
