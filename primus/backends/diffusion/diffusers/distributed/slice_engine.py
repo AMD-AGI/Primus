@@ -23,8 +23,10 @@ and the gradient-norm all-reduce over it (``replay``: the recorded global norm o
 recording is an error.
 
 Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay`` or ``synthetic``
-(``synthetic`` only for the rank that owns stage 0), ``timing: free``, no context or tensor parallelism, no hybrid sharding, ``dp_replicas:
-1``, activation checkpointing off or full, expert parallelism off or token-choice.
+(``synthetic`` only for the rank that owns stage 0), ``timing: free``, no tensor parallelism, no hybrid sharding, ``dp_replicas:
+1``, activation checkpointing off or full, expert parallelism off or token-choice, context parallelism for a model that declares
+``Capabilities.pp_cp`` (``virtual.cp`` equal to ``parallelism.sp_size``: the slice runs on the CP ranks the stage has in the real run, its
+stage forward runs under the CP plan's hooks, and a replayed recording is per CP rank: ``{cp_rank}`` in the path).
 """
 
 from __future__ import annotations
@@ -96,9 +98,11 @@ def validate_slice(
     dp_replicate: int = 1,
     ep: int = 1,
     checkpoints: bool = False,
+    pp_cp: bool = False,
 ) -> None:
     """The refusals of a slice run, at setup (``primus_diffusion_pp.virtual`` is set). The runs a pipeline stage cannot do are refused
-    alike (:func:`pp._refuse_unsupported_runs`); what the slice does not wire yet is refused here, each with its own message.
+    alike (:func:`pp._refuse_unsupported_runs`); what the slice does not wire yet is refused here, each with its own message. ``pp_cp``:
+    the model's ``Capabilities.pp_cp`` (context parallelism is accepted for it).
     """
     where = f"{SECTION}.{VIRTUAL_KEY}"
     cfg = SliceConfig.from_options()  # a bad section fails here, with its key
@@ -133,7 +137,13 @@ def validate_slice(
     if cfg.timing != "free":
         refuse(f"timing: {cfg.timing}")
     if cfg.cp != 1 or cp > 1:
-        refuse(f"context parallelism (virtual cp {cfg.cp}, parallelism.sp_size {cp})")
+        if not pp_cp:
+            refuse(f"context parallelism (virtual cp {cfg.cp}, parallelism.sp_size {cp})")
+        if cfg.cp != cp:
+            raise ValueError(
+                f"{where}.cp ({cfg.cp}) must equal parallelism.sp_size ({cp}): the slice runs on the context-parallel ranks its stage "
+                "has in the real pipeline, so both name that degree"
+            )
     if tp > 1:
         refuse(f"tensor parallelism (parallelism.tp_size {tp})")
     if dp_replicate > 1:
@@ -235,6 +245,11 @@ class SliceShardBuildHook:
 
 
 # --------------------------------------------------------------------------------------------- the engine
+
+
+def _cp_size(pm: Any) -> int:
+    """The context-parallel degree of the parallel mesh ``pm`` (1 without CP)."""
+    return int(getattr(getattr(pm, "dims", None), "cp", 1) or 1)
 
 
 def _one_rank_group():
@@ -346,6 +361,8 @@ class SliceEngine(PipelineEngine):
                 1,
                 pm.dp_size,
                 keep=("step",),
+                cp_rank=pm.cp_rank if _cp_size(pm) > 1 else 0,
+                cp_size=_cp_size(pm),
             )
             _log_rank_0(
                 f"slice run (neighbours: replay): step n replays the boundary tensors and the global gradient norm of step n of the "
@@ -372,6 +389,7 @@ class SliceEngine(PipelineEngine):
         for what, mine, theirs in (
             ("data-parallel size", pm.dp_size, recording.dp_size),
             ("expert-parallel size", int(pm.dims.ep), recording.ep),
+            ("context-parallel size", _cp_size(pm), recording.cp),
         ):
             if theirs is not None and theirs != mine:
                 raise ValueError(
