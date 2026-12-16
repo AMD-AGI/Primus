@@ -75,11 +75,12 @@ def test_pack_unpack_round_trip_for_images_and_videos():
 
 
 def test_one_frame_packing_is_the_image_packing_of_the_pipeline_bit_for_bit():
-    """F = 1 must not change: the pipeline's ``_pack_latents`` written out."""
+    """F = 1 must not change: the stock pipeline's ``_pack_latents`` is the reference."""
+    from diffusers import NucleusMoEImagePipeline
+
     model = _tiny(meta=True)
     x = _video(2, 4, 1, 8, 12)
-    img = x[:, :, 0]
-    ref = img.reshape(2, 4, 4, 2, 6, 2).permute(0, 2, 4, 1, 3, 5).reshape(2, 4 * 6, 16)
+    ref = NucleusMoEImagePipeline._pack_latents(x[:, :, 0], 2, 4, 8, 12, 2)
     assert torch.equal(model.pack_latents(x), ref)
 
 
@@ -227,27 +228,38 @@ def test_the_stock_forward_and_the_composed_stage_glue_agree_on_a_video_grid_bit
 
 
 def test_the_cost_hook_adds_the_attention_term_per_token_to_every_block():
+    """Against the length-free count: the attention term ``4 (S + T) inner`` is added, and the per-sample modulation and the text-side
+    projections (counted per image token without a length) are re-weighted to ``1 / S`` and ``T / S``; their sizes come from the
+    modules' shapes here, not from the hook."""
     model = _tiny(meta=True)
     base = model.pp_block_costs()
     inner = TINY["num_attention_heads"] * TINY["attention_head_dim"]
+
+    def flops(linear):
+        return 2.0 * linear.in_features * linear.out_features
+
     for s, t in [(48, 5), (4096, 64), (32_760, 512)]:
         with_s = model.pp_block_costs(image_tokens=s, text_tokens=t)
-        for b0, b1 in zip(base.blocks, with_s.blocks):
-            assert b1 - b0 == 4.0 * (s + t) * inner  # QK^T and PV against every image and text key
-        assert (with_s.prologue, with_s.epilogue, with_s.a2a_bytes) == (
-            base.prologue,
-            base.epilogue,
-            base.a2a_bytes,
-        )
+        for blk, b0, b1 in zip(model.transformer_blocks, base.blocks, with_s.blocks):
+            per_sample = flops(blk.img_mod[1])
+            text = flops(blk.encoder_proj) + flops(blk.attn.add_k_proj) + flops(blk.attn.add_v_proj)
+            want = b0 + 4.0 * (s + t) * inner - per_sample * (1 - 1 / s) - text * (1 - t / s)
+            assert b1 == pytest.approx(want, rel=1e-12)  # QK^T and PV against every image and text key
+        assert with_s.a2a_bytes == base.a2a_bytes
+        assert with_s.prologue < base.prologue and with_s.epilogue < base.epilogue
 
 
 def test_the_attention_term_is_quadratic_in_the_clip_and_zero_without_a_length():
     model = _tiny(meta=True)
-    base = model.pp_block_costs().blocks[1]
-    per_clip = lambda s: s * (
-        model.pp_block_costs(image_tokens=s, text_tokens=0).blocks[1] - base
-    )  # noqa: E731
-    assert per_clip(2000) == 4 * per_clip(1000)  # the attention FLOPs of a clip grow with S^2
+    inner = TINY["num_attention_heads"] * TINY["attention_head_dim"]
+
+    def per_clip(s):  # FLOPs of a clip of s tokens: s x the per-token cost
+        return s * model.pp_block_costs(image_tokens=s, text_tokens=0).blocks[1]
+
+    # the per-token linear cost and the per-sample constant are at most linear in s here, so the second difference is the S^2 term alone
+    h = 1000
+    second = per_clip(2 * h + h) - 2 * per_clip(2 * h) + per_clip(2 * h - h)
+    assert second == pytest.approx(2 * 4.0 * inner * h * h, rel=1e-9)
     assert model.pp_block_costs(image_tokens=None, text_tokens=512).blocks == model.pp_block_costs().blocks
 
 
@@ -269,18 +281,17 @@ def test_the_attention_share_of_a_moe100b_block_grows_with_the_sequence_and_matc
     """On the real moe100b shapes (meta): per-token attention FLOPs 4 x (S + 512) x 6144 against the block's linear + expert FLOPs."""
     cfg = yaml.safe_load(MODEL_YAML.read_text())["model"]["config"]
     model = PrimusNucleusMoEImageTransformer.load(cfg, torch.float32, meta=True)
-    linear = model.pp_block_costs().blocks
     shares = []
     for s in (4_096, 32_760, 75_600):
         blocks = model.pp_block_costs(image_tokens=s, text_tokens=512).blocks
         attn = 4.0 * (s + 512) * 6144
-        assert blocks[10] == linear[10] + attn and blocks[0] == linear[0] + attn
+        assert blocks[10] > attn and blocks[0] > attn
         shares.append(attn / blocks[10])
     assert (
         shares == sorted(shares)
         and 0.05 < shares[0] < 0.2
-        and 0.3 < shares[1] < 0.5
-        and 0.5 < shares[2] < 0.7
+        and 0.45 < shares[1] < 0.55
+        and 0.65 < shares[2] < 0.72
     )
 
 
@@ -378,8 +389,70 @@ def test_the_moe100b_model_preset_matches_the_plan_on_the_meta_device():
     cfg = yaml.safe_load(MODEL_YAML.read_text())["model"]["config"]
     model = PrimusNucleusMoEImageTransformer.load(cfg, torch.float32, meta=True)
     n = sum(p.numel() for p in model.parameters())
-    assert 105.0e9 < n < 106.5e9  # 105.7B in the plan's arithmetic (mem_projection_moe.out)
+    assert 105.0e9 < n < 106.5e9  # about 105.7B by arithmetic
     assert all(p.device.type == "meta" for p in model.parameters())
     assert (len(model.transformer_blocks), model.inner_dim) == (40, 6144)
     layers = model.ep_plan()
     assert len(layers) == 36 and layers[0].experts.num_experts == 64
+
+
+def test_the_moe100b_block_linear_cost_counts_each_layer_at_its_real_multiplicity():
+    """Closed form on the moe100b shapes (d 6144, top-6 + shared, mi 2048, 64 experts, 512 text tokens of width 3584): about
+    0.835 GF per image token; the per-sample modulation and the text-side layers add only a few MF."""
+    cfg = yaml.safe_load(MODEL_YAML.read_text())["model"]["config"]
+    model = PrimusNucleusMoEImageTransformer.load(cfg, torch.float32, meta=True)
+    d, mi, e, s, t, txt = 6144, 2048, 64, 32_760, 512, 3584
+    closed = 2 * (4 * d * d + (6 + 1) * 3 * d * mi + d * e)
+    text = (2 * txt * d + 2 * 2 * d * d) * t / s  # encoder_proj + add_k + add_v over the text tokens
+    sample = 2 * d * 6 * d / s  # img_mod: one Linear(d, 6 d) per sample
+    got = model.pp_block_costs(image_tokens=s, text_tokens=t).blocks[10] - 4.0 * (s + t) * d
+    assert got == pytest.approx(closed + text + sample, rel=0.01)
+    assert 0.80e9 < got < 0.87e9
+    model.to_token_choice(
+        top_k=6, shared_expert=True
+    )  # the swapped layers keep their routed-expert FLOPs in the count
+    swapped = model.pp_block_costs(image_tokens=s, text_tokens=t).blocks[10] - 4.0 * (s + t) * d
+    assert swapped == pytest.approx(closed + text + sample, rel=0.01)
+    # the old per-token count charged ``img_mod`` and the text layers to every image token: 1.33 GF
+    assert model.pp_block_costs().blocks[10] > 1.2e9
+
+
+def test_the_prologue_and_epilogue_count_the_per_sample_layers_once_per_sample():
+    cfg = yaml.safe_load(MODEL_YAML.read_text())["model"]["config"]
+    model = PrimusNucleusMoEImageTransformer.load(cfg, torch.float32, meta=True)
+    legacy = model.pp_block_costs()
+    known = model.pp_block_costs(image_tokens=32_760, text_tokens=512)
+    assert legacy.prologue > 0.5e9  # time_text_embed per token: the inflated count
+    assert known.prologue < 0.01 * legacy.prologue
+    assert known.epilogue < legacy.epilogue
+
+
+def test_one_training_step_on_a_video_latent_gives_a_finite_loss(tmp_path, fresh_options):
+    """Trainer loop + flow-matching objective on a synthetic video latent (``latent_t: 3``) of a tiny Nucleus model."""
+    from primus.backends.diffusion.diffusers import components, models
+    from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
+    from primus.backends.diffusion.diffusers.trainer import DiffusersTrainer
+
+    models.load_all()
+    components.load_all()
+    b = DiffusersArgBuilder()
+    b.update(
+        {
+            "model": {"name": "nucleus_moe", "impl": "diffusers", "config": {"arch": dict(TINY), "seed": 3}},
+            "training": {"steps": 1, "output_dir": str(tmp_path / "out"), "save_steps": 0},
+            "data": {"source": "synthetic_latents"},
+            "optimizer": {"lr": 1e-3},
+            "primus_diffusion_data": {
+                "batch_size": 2,
+                "synthetic": dict(latent_c=4, latent_t=3, latent_h=8, latent_w=12, text_len=5, text_dim=48),
+            },
+            "primus_diffusion_objective": {"name": "flow_matching", "timestep_scheme": "uniform"},
+            "primus_diffusion_attention": {"backend": "sdpa"},
+        }
+    )
+    t = DiffusersTrainer.__new__(DiffusersTrainer)  # skip the Primus runtime constructor
+    t.backend_args, t.loop, t.engine = b.finalize(), None, None
+    t.setup()
+    t.init()
+    t.train()
+    assert len(t.loop.history) == 1 and torch.isfinite(torch.tensor(float(t.loop.history[0]["loss"])))
