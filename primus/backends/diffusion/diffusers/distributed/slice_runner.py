@@ -308,7 +308,8 @@ def cp_local_signature(
 ) -> Tuple[Tuple[Tuple[int, ...], torch.dtype], ...]:
     """The carry signature one rank of a context-parallel group holds: the axis ``split_dims[i]`` of tensor ``i`` is divided by
     ``cp`` (``None``: that tensor is not split, e.g. the timestep embedding). The model's context-parallel plan decides which
-    tensors and axes are split (Nucleus: the image and the text tokens, axis 1; Wan: only the image tokens), so with ``cp > 1``
+    tensors and axes are split (Nucleus and Wan: only the image tokens, axis 1; the Nucleus text is split again inside every block, so it travels between
+    stages at its full length), so with ``cp > 1``
     the caller passes them; there is no guess. ``cp == 1`` returns the signature unchanged.
 
     ``split_dims`` may also be a callable ``(signature, cp) -> signature``: the single hook point for a model that provides its own

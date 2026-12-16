@@ -366,7 +366,9 @@ def test_the_receive_is_not_part_of_an_action_time(world_of_one, monkeypatch):
 # ------------------------------------------------------------------------------------------------ the CP-local carry
 
 
-NUCLEUS_CP_SPLIT = (1, 1, None)  # image tokens and text tokens on axis 1; the timestep embedding is not split
+#: image tokens on axis 1 only: the text travels between stages at its full length (each block splits it again, so a block sees T/cp but the
+#: stage boundary carries T, which the stage glue builds the rotary table from), and the timestep embedding is not split
+NUCLEUS_CP_SPLIT = (1, None, None)
 
 
 @pytest.mark.parametrize("cp", [1, 2, 4])
@@ -380,7 +382,7 @@ def test_the_cp_local_signature_divides_the_split_axes_on_the_nucleus_video_grid
     got = sr.cp_local_signature(sig, cp, NUCLEUS_CP_SPLIT)
     assert got == (
         ((1, 32760 // cp, width), torch.bfloat16),
-        ((1, text // cp, width), torch.bfloat16),
+        ((1, text, width), torch.bfloat16),
         ((1, width), torch.bfloat16),
     )
 
@@ -431,7 +433,7 @@ def test_the_carry_from_the_prologue_is_the_cp_local_shape_on_a_tiny_nucleus_vid
     whole = sr.carry_meta_from_prologue(full, args, shape, extra)
     assert [s for s, _ in whole] == [(1, 32, 64), (1, 8, 48), (1, 64)]
     got = sr.carry_meta_from_prologue(full, args, shape, extra, cp=cp, cp_split_dims=NUCLEUS_CP_SPLIT)
-    assert [s for s, _ in got] == [(1, 32 // cp, 64), (1, 8 // cp, 48), (1, 64)]
+    assert [s for s, _ in got] == [(1, 32 // cp, 64), (1, 8, 48), (1, 64)]
 
 
 @pytest.mark.parametrize("cp", [1, 2])
@@ -458,7 +460,7 @@ def test_a_cp_slice_needs_the_split_axes_when_it_has_to_find_the_signature():
         sr.SliceRunner(_cfg(cp=2), torch.nn.Module())
 
 
-def test_the_dry_run_of_chunk_zero_refuses_a_cp_that_does_not_divide_the_text_tokens(world_of_one):
+def test_the_dry_run_of_chunk_zero_carries_the_text_whole_even_when_cp_does_not_divide_it(world_of_one):
     from tests.unit_tests.backends.diffusion.diffusers.distributed import (
         slice_worker as sw,
     )
@@ -469,8 +471,11 @@ def test_the_dry_run_of_chunk_zero_refuses_a_cp_that_does_not_divide_the_text_to
     model = sw._build(spec, cfg)
     runner = sr.SliceRunner(cfg, model, loss_fn=sw.loss_fn, cp_split_dims=NUCLEUS_CP_SPLIT)
     arg_mbs, kwarg_mbs = sw._inputs(spec, model, cfg)
-    with pytest.raises(ValueError, match="does not divide over cp 4"):  # the tiny batch has 6 text tokens
-        runner._setup(arg_mbs, kwarg_mbs)
+    runner._setup(
+        arg_mbs, kwarg_mbs
+    )  # the tiny batch has 6 text tokens: not split between stages, so cp 4 does not refuse them
+    full = sw._carry_meta(spec)
+    assert runner._carry_meta[1][0] == full[1][0] and runner._carry_meta[0][0][1] == full[0][0][1] // 4
 
 
 def test_a_model_provided_carry_function_replaces_the_axis_rule_for_cp_above_one():
