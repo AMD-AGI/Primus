@@ -694,7 +694,10 @@ class PipelineEngine(DiffusersEngine):
         self._schedule = None
         self._signature = None
         self._shape_error: Optional[str] = (
-            None  #: a latent-shape mismatch seen on this rank, raised collectively
+            None  #: a latent-shape mismatch or a refused input seen on this rank, raised collectively
+        )
+        self._shape_error_is_input = (
+            False  #: the error is the model's input refusal, not a latent-shape mismatch
         )
         self._unscaled: Dict[int, torch.Tensor] = {}  #: each micro-batch's loss as the objective returned it
         self.loss_calls = (
@@ -853,6 +856,7 @@ class PipelineEngine(DiffusersEngine):
     def optimizer_zero_grad(self) -> None:
         self._buffer.clear()  # a step that starts, ends early (data exhausted) or is dropped leaves no half accumulation
         self._shape_error = None
+        self._shape_error_is_input = False
         super().optimizer_zero_grad()
 
     # ------------------------------------------------------------------ the step
@@ -909,19 +913,36 @@ class PipelineEngine(DiffusersEngine):
                 check(self.module, micro.xt, micro.sigma, micro.batch["conditioning"])
             except ValueError as exc:
                 self._shape_error = str(exc)
+                self._shape_error_is_input = True
 
     def _agree_on_shapes(self) -> None:
-        """Before the schedule runs: every rank of the world learns whether any rank saw another latent shape, and all
-        raise together (a rank-local raise would leave the other ranks waiting in p2p or a collective until the timeout).
+        """Before the schedule runs: every rank of the world learns whether any rank saw another latent shape or an input the
+        stage entry refuses, and all raise together (a rank-local raise would leave the other ranks waiting in p2p or a
+        collective until the timeout). The rank that saw it raises its own message; a latent-shape mismatch raises the same
+        latent-shape message on every other rank (the check is the same on all of them), an input refusal a message
+        that says the refusal is on another rank.
         """
-        flag = torch.tensor([1.0 if self._shape_error is not None else 0.0], device=self.config.device)
-        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
-        if float(flag) > 0:
-            message = self._shape_error or (
-                "pipeline parallelism: another rank saw a micro-batch the stages cannot run (a latent shape other than the first "
-                "step's, or an input the stage entry refuses under the parallel layout); its message is on that rank"
-            )
+        mine = self._shape_error is not None
+        flags = torch.tensor(
+            [
+                1.0 if mine and not self._shape_error_is_input else 0.0,
+                1.0 if mine and self._shape_error_is_input else 0.0,
+            ],
+            device=self.config.device,
+        )
+        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
+        if float(flags.max()) > 0:
+            if self._shape_error is not None:
+                message = self._shape_error
+            elif float(flags[0]) > 0:
+                message = "pipeline parallelism needs one latent shape per run: another rank saw a micro-batch with a different latent shape"
+            else:
+                message = (
+                    "pipeline parallelism: another rank saw a micro-batch the stage entry refuses under the parallel layout; "
+                    "its message is on that rank"
+                )
             self._shape_error = None
+            self._shape_error_is_input = False
             self._buffer.clear()
             raise ValueError(message)
 

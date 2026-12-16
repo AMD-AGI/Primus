@@ -493,8 +493,8 @@ def _refuse_case(rank, spec, case, root, measured):
     measured["message"] = raised[:200]
     if what == "mask" and rank != 0:
         assert (
-            "another rank saw a micro-batch" in raised
-        ), raised  # told by the all-reduce, not by its own data
+            "another rank saw a micro-batch" in raised and "one latent shape" not in raised
+        ), raised  # told by the all-reduce, not by its own data, and not as a latent-shape mismatch
     elif what == "mask":
         assert "takes no text mask" in raised, raised
     else:
