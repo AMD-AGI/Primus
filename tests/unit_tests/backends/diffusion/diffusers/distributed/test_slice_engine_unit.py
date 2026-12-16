@@ -8,7 +8,10 @@
 shards a stage with the engine's FSDP policy, the record keys (per-action record, replay recording) and what the engine does with a
 recorded gradient norm."""
 
+import contextlib
 import json
+import threading
+import time
 import types
 
 import pytest
@@ -612,7 +615,7 @@ def _replay_engine(tmp_path, dp_size=2, ep=1):
             VIRTUAL, neighbours={"mode": "replay", "path": str(tmp_path / "r_{pp_rank}_{dp_rank}_s{step}.pt")}
         )
     )
-    engine._replay_path, engine._prefetched, engine._pool = None, None, None
+    engine._replay_path = None
     engine._pmesh = lambda: _mesh(0, dp_size, ep)
     return engine
 
@@ -637,7 +640,6 @@ def test_a_slice_step_replays_the_recording_of_the_real_step_with_its_number(tmp
         and "step n replays" in lines[0]
         and "step without a recording is an error" in lines[0]
     )
-    assert engine._prefetched is None  # step 4 has no file: nothing is read ahead
 
 
 def test_a_slice_step_without_a_recording_is_refused_and_names_the_step(tmp_path):
@@ -677,13 +679,106 @@ def test_the_replay_path_of_a_slice_shared_by_data_ranks_is_refused(tmp_path):
         engine._recording_for(1)
 
 
-def test_the_next_recording_is_read_ahead(tmp_path):
-    for step in (1, 2):
+class _StandInRunner:
+    """A runner whose ``step`` runs ``on_step`` (the timed actions' place in the loop) and returns an empty result."""
+
+    chunks = {1: object()}
+
+    def __init__(self, on_step):
+        self.on_step, self.recording = on_step, None
+
+    def use_recording(self, recording):
+        self.recording = recording
+
+    def step(self, arg_mbs, kwarg_mbs):
+        self.on_step()
+        return types.SimpleNamespace(times=None)
+
+
+def test_no_recording_is_read_while_the_steps_actions_run(tmp_path, monkeypatch):
+    """The timed F and B actions run on the host thread that issues them; a recording read in a second thread during them slows
+    that thread on a dispatch-bound loop, and the real stage has no such thread. So the file of a step is read in
+    the calling thread before the step's actions: while ``runner.step`` runs, no thread beside the caller is alive and no read is in
+    flight, and every read ran in the calling thread."""
+    for step in (1, 2, 3):
         _write(tmp_path, step)
+    read_threads, in_flight = [], []
+    real_load = sr.Recording.load
+
+    def slow_load(
+        path,
+    ):  # a read that takes long enough for a second thread to still be at it when the step starts
+        in_flight.append(path)
+        read_threads.append(threading.get_ident())
+        time.sleep(0.05)
+        try:
+            return real_load(path)
+        finally:
+            in_flight.remove(path)
+
+    monkeypatch.setattr(sr.Recording, "load", staticmethod(slow_load))
     engine = _replay_engine(tmp_path)
-    engine._recording_for(1)
-    assert engine._prefetched is not None and engine._prefetched[0] == 2
-    assert float(engine._recording_for(2).forward[(1, 0)][0][0]) == 2.0
+    monkeypatch.setattr(
+        se.SliceEngine, "owns_last_stage", False
+    )  # no loss on this stage: the loss closure is not needed
+    engine._slice_step, engine._records, engine._runner, engine._micros = 0, None, None, []
+    engine._stage_extra = lambda micro: {}
+    engine._autocast = contextlib.nullcontext
+    seen = []
+
+    def on_step():
+        seen.append((threading.active_count(), list(in_flight)))
+
+    runner = _StandInRunner(on_step)
+
+    def build_runner(recording):
+        runner.use_recording(recording)
+        return runner
+
+    engine._build_runner = build_runner
+    micros = [types.SimpleNamespace(loss_scale=0.25, xt=torch.zeros(1, 2, 3)) for _ in range(4)]
+    threads_before = threading.active_count()
+    for step in (1, 2, 3):
+        engine._run_schedule(micros)
+        assert float(runner.recording.forward[(1, 0)][0][0]) == float(
+            step
+        )  # the step's own recording is what runs
+    assert (
+        seen == [(threads_before, [])] * 3
+    )  # no second thread and no read in flight during any step's actions
+    assert read_threads == [threading.get_ident()] * 3  # one read per step, each in the calling thread
+    assert threading.active_count() == threads_before
+
+
+def test_the_slice_engine_refuses_stage_parameters_the_model_does_not_hold(monkeypatch):
+    """``initialize`` checks that the chunks' parameters are exactly the model's: the optimizer, the clip and the checkpoint read the
+    model's parameters, the step updates the chunks'."""
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(se.DiffusersEngine, "initialize", lambda self: None)
+    a, b, c = (torch.nn.Parameter(torch.zeros(1)) for _ in range(3))
+
+    def engine(model_params, chunk_params):
+        eng = se.SliceEngine.__new__(se.SliceEngine)
+        chunk = types.SimpleNamespace(named_model_parameters=lambda: iter(chunk_params))
+        eng.module = types.SimpleNamespace(
+            parameters=lambda: iter(model_params), pp_stages=[object()], **{se.CHUNKS_ATTR: [chunk]}
+        )
+        return eng
+
+    ok = engine([a, b], [("a", a), ("b", b)])
+    ok.initialize()
+    assert ok.fold_grad_clip is False
+    with pytest.raises(RuntimeError, match="holds 1 parameters that are not a chunk's and the chunks hold 0"):
+        engine([a, b, c], [("a", a), ("b", b)]).initialize()
+    with pytest.raises(RuntimeError, match="holds 0 parameters that are not a chunk's and the chunks hold 1"):
+        engine([a], [("a", a), ("b", b)]).initialize()
+    with pytest.raises(RuntimeError, match="the slice build hook did not run"):
+        bare = se.SliceEngine.__new__(se.SliceEngine)
+        bare.module = types.SimpleNamespace(parameters=lambda: iter([a]), pp_stages=None)
+        bare.initialize()
 
 
 def test_a_recording_keeps_its_step_and_layout_and_an_old_file_has_none(tmp_path):
