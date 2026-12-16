@@ -37,7 +37,12 @@ if [[ -z "${PRIMUS_GPU_MODEL:-}" && "${DGXSYSTEM}" =~ ^(MI[0-9]+[A-Z]*) ]]; then
     export PRIMUS_GPU_MODEL="${BASH_REMATCH[1]}"
 fi
 
-readonly _config_file="${SCRIPT_DIR}/config_${DGXSYSTEM}.sh"
+# config_<SYSTEM>.sh next to this script, or under configs/<GPU model>/ (e.g. configs/MI455X/)
+_config_file="${SCRIPT_DIR}/config_${DGXSYSTEM}.sh"
+if [[ ! -f "${_config_file}" && -n "${PRIMUS_GPU_MODEL:-}" ]]; then
+    _config_file="${SCRIPT_DIR}/configs/${PRIMUS_GPU_MODEL}/config_${DGXSYSTEM}.sh"
+fi
+readonly _config_file
 if [[ ! -f "${_config_file}" ]]; then
     echo "[ERROR] Config not found: ${_config_file} (set DGXSYSTEM correctly)" >&2
     exit 1
@@ -68,6 +73,10 @@ _extra_env=(
 )
 if [[ "${SUBMISSION_QUIET}" == "1" ]]; then
     _extra_env+=("--env=PRIMUS_STDERR_SINK_LEVEL=ERROR" "--env=PRIMUS_LOG_INTERVAL=99999")
+fi
+# the GPUs a fewer-GPU config runs on (e.g. one GPU of a shared node)
+if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+    _extra_env+=("--env=HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES}")
 fi
 
 # Host values for the config's ${NAME:-default} switches; everything else comes from the config.
@@ -125,6 +134,10 @@ pip install -q -e '${_primus_mount}' --no-deps 2>/dev/null || true
 python -c 'import transformers.models.muse_spark' 2>/dev/null || pip install -q 'transformers==5.20.0'
 pip install -q --upgrade --force-reinstall --no-deps 'git+https://github.com/mlcommons/logging.git@${MLPERF_LOGGING_REF}'
 "
+# a system's own container setup (e.g. configs/MI455X/run_MI455X_1x1x1_cut1.sh pins flydsl)
+if [[ -n "${CONT_SETUP:-}" ]]; then
+    docker exec "${_base_exec_env[@]}" "${CONT_NAME}" bash -lc "set -e; ${CONT_SETUP}"
+fi
 
 for _k in $(seq 1 "${NEXP}"); do
     echo "============================================"

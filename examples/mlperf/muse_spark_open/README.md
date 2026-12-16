@@ -20,6 +20,7 @@ native Megatron backend.
 |---|---|
 | Single node, 4-layer cut (`config_MI355X_1x8x1_cut4.sh`) | **Runs end to end** (tested on 8x MI325X): conversion with the vision tower, trainable tower, TextVQA data, evaluation by generation, MLLOG |
 | Full model, 16 nodes (`config_MI355X_16x8x1.sh`) | **Runs** on 16 x 8 MI355X: zero-shot evaluation, three one-epoch pilots, save and reload, HF export of the trained model |
+| One MI455X, 1-layer cut (`configs/MI455X/config_MI455X_1x1x1_cut1.sh`) | **Not run yet**: the configuration and launcher ([MI455X](#mi455x)) |
 | Quality target | not set yet: zero-shot 79.6 %, one epoch at LR 1.25e-6 90.0-90.8 % (4 seeds, 1,000 questions); proposed 0.900 |
 
 The checks behind the implementation (each against Hugging Face `transformers` 5.20, the
@@ -32,6 +33,10 @@ numerical reference) are listed under [Validation](#validation).
   config script's environment.
 - `config_MI355X_1x8x1_cut4.sh`: one node, a 4-layer cut of the checkpoint (development and CI size).
 - `config_MI355X_16x8x1.sh`: the full model on 16 nodes.
+- `configs/MI455X/`: one MI455X (gfx1250) with a 1-layer cut: the experiment
+  (`muse_spark_open_textvqa_sft.yaml`), its config script (`config_MI455X_1x1x1_cut1.sh`) and launcher
+  (`run_MI455X_1x1x1_cut1.sh`). `run_with_docker.sh` finds a config script next to itself or under
+  `configs/<GPU model>/`.
 - `run_with_docker.sh`: host-side launcher, N timed trials in one container (as the other recipes).
 - `run_and_time.sh`: the timed run inside the container (`primus-cli direct -- train posttrain`).
 - `runtime_tunables.sh`: optional host tuning before each trial (`RUN_RUNTIME_TUNABLES=1`).
@@ -125,6 +130,25 @@ source /workspace/Primus/examples/mlperf/muse_spark_open/config_MI355X_1x8x1_cut
 MUSE_SPARK_HF_PATH=/data/Muse-Spark-Open-816B-A42B-cut4 TEXTVQA_DIR=/data/textvqa \
     bash /workspace/Primus/examples/mlperf/muse_spark_open/run_and_time.sh
 ```
+
+<a id="mi455x"></a>**MI455X.** One GPU with a 1-layer cut of the checkpoint, the same flow as the 4-layer cut
+on MI355X (conversion with the vision tower, trainable tower, TextVQA, evaluation by generation,
+MLLOG). Differences from the MI355X experiment: EP 1 (all 256 experts on the GPU); the decoder's
+attention on Primus-Turbo's gfx1250 FlyDSL kernel; the Muse Spark norm regions compiled and the fused
+QK norm + RoPE kernel; Primus' fused HIP Adam with the in-kernel gradient clip; the grouped GEMMs on
+Primus-Turbo's default backend. The global batch is 12 at micro-batch size 1, the 12 micro-batches per
+step per GPU of the MAIDAS projection's Config 1, so step times compare with the projection directly.
+
+```bash
+export DATADIR=/data/mlperf_muse_spark_open LOGDIR=${DATADIR}/results
+HF_TOKEN=... python examples/mlperf/muse_spark_open/scripts/make_hf_cut.py \
+    --out ${DATADIR}/Muse-Spark-Open-816B-A42B-cut1 --layers 1
+bash examples/mlperf/muse_spark_open/configs/MI455X/run_MI455X_1x1x1_cut1.sh
+```
+
+The launcher sets `DGXSYSTEM=MI455X_1x1x1_cut1`, an image with gfx1250 builds of torch and
+Primus-Turbo (`CONT`), and pins `flydsl==0.3.4.1` in the container (`CONT_SETUP`): Primus-Turbo's
+gfx1250 attention accepts flydsl 0.3.4.x only.
 
 Useful overrides (environment, read by the config scripts):
 
