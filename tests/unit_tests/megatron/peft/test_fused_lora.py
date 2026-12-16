@@ -175,3 +175,129 @@ def test_can_use_fused_lora_gating():
     assert not fl.can_use_fused_lora(_adapter(use_a2a=True), **ok)
     assert not fl.can_use_fused_lora(_adapter(activation=nn.SiLU()), **ok)
     assert not fl.can_use_fused_lora(_adapter(disable_sequence_parallel_comm=False), **ok)
+
+
+# --------------------------------------------------------------------------- #
+# Hash-based dropout and the dropout-fused skinny GEMM kernels                #
+# --------------------------------------------------------------------------- #
+
+GPU = pytest.mark.skipif(not (fl.HAVE_TRITON and torch.cuda.is_available()), reason="needs triton + GPU")
+
+
+def test_hash_mask_statistics_cpu():
+    n = 1 << 20
+    s32, thresh, inv_keep = fl._dropout_params(0.1, 5)
+    keep = fl._keep_mask_torch((n,), thresh, s32, "cpu")
+    assert abs(keep.float().mean().item() - 0.9) < 2e-3
+    # adjacent flat indices must not be correlated
+    k = keep.float()
+    corr = ((k[:-1] - k.mean()) * (k[1:] - k.mean())).mean() / k.var()
+    assert abs(corr.item()) < 5e-3
+    # different seeds give (nearly) independent masks: P(both keep) ~ 0.9 * 0.9
+    s32b, _, _ = fl._dropout_params(0.1, 6)
+    keep_b = fl._keep_mask_torch((n,), thresh, s32b, "cpu")
+    assert abs((keep & keep_b).float().mean().item() - 0.81) < 3e-3
+
+
+def test_dropout_is_unbiased_after_threshold_quantisation():
+    for p in (0.01, 0.05, 0.1, 0.3):
+        _, thresh, inv_keep = fl._dropout_params(p, 1)
+        p_eff = thresh / float(1 << fl._THRESH_BITS)
+        assert abs((1 - p_eff) * inv_keep - 1.0) < 1e-12
+        assert abs(p_eff - p) < 1e-6
+
+
+@GPU
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_triton_and_torch_masks_are_bit_identical(dtype):
+    x = torch.randn(257, 129, device="cuda", dtype=dtype)
+    got = fl._seeded_dropout_triton(x, 0.2, seed=11)
+    ref = fl._seeded_dropout_torch(x, 0.2, seed=11)
+    assert torch.equal(got, ref)
+
+
+def _ref_fwd_bwd(x, a, b, ds_src, p, seed):
+    """fp32 reference for the three dropout-fused kernels, with the shared hash mask."""
+    s32, thresh, inv_keep = fl._dropout_params(p, seed)
+    keep = fl._keep_mask_torch(x.shape, thresh, s32, x.device)
+    xh = torch.where(keep, x.float() * inv_keep, torch.zeros((), device=x.device))
+    return keep, inv_keep, xh
+
+
+@GPU
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "shape",
+    [(300, 520, 8), (1024, 1024, 16), (777, 1536, 32), (4096, 640, 48), (256, 768, 64), (130, 1024, 128)],
+)
+@pytest.mark.parametrize("p", [0.05, 0.3])
+def test_dropout_gemm_kernels_match_reference(dtype, shape, p):
+    t, k, r = shape
+    seed = 4242
+    g = torch.Generator(device="cpu").manual_seed(0)
+    x = (torch.randn(t, k, generator=g) * 0.5).to("cuda", dtype)
+    a = (torch.randn(r, k, generator=g) * 0.1).to("cuda", dtype)
+    ds = (torch.randn(t, r, generator=g) * 0.5).to("cuda", dtype)
+    keep, inv_keep, xh = _ref_fwd_bwd(x, a, None, ds, p, seed)
+
+    s = fl.dropout_down_proj(x, a, p, seed)
+    torch.testing.assert_close(
+        s.float(), xh.to(dtype).float() @ a.float().t(), rtol=2e-2, atol=2e-2 * k**0.5 * 0.05
+    )
+
+    da = fl.dropout_wgrad_a(x, ds, r, p, seed)
+    torch.testing.assert_close(da.float(), ds.float().t() @ xh.to(dtype).float(), rtol=2e-2, atol=2e-1)
+
+    dx = fl.dropout_dgrad_x(ds, a, p, seed)
+    ref_dx = torch.where(keep, (ds.float() @ a.float()) * inv_keep, torch.zeros((), device="cuda"))
+    torch.testing.assert_close(dx.float(), ref_dx, rtol=2e-2, atol=2e-2)
+    assert torch.all(dx[~keep] == 0), "dropped positions must receive exactly zero gradient"
+
+
+@GPU
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_fused_function_with_dropout_matches_stock_math(dtype):
+    """End to end through FusedLoRAFunction (fused dropout GEMMs) vs fp32 reference with the same mask."""
+    t, k, n, r, p, seed, scale = 512, 640, 768, 16, 0.1, 99, 2.0
+    g = torch.Generator(device="cpu").manual_seed(1)
+
+    def mk(*sh, s=1.0):
+        return (torch.randn(*sh, generator=g) * s).to("cuda", dtype)
+
+    x, y0 = mk(t, k, s=0.5), mk(t, n)
+    a, b = mk(r, k, s=0.1).requires_grad_(True), mk(n, r, s=0.1).requires_grad_(True)
+    x.requires_grad_(True)
+    dy = mk(t, n, s=0.5)
+
+    out = fl.FusedLoRAFunction.apply(x, y0.clone(), a, b, scale, p, seed)
+    out.backward(dy)
+
+    keep, inv_keep, xh = _ref_fwd_bwd(x.detach(), a, b, None, p, seed)
+    xh = xh.requires_grad_(True)
+    af, bf = a.detach().float().requires_grad_(True), b.detach().float().requires_grad_(True)
+    ref = y0.float() + (xh @ af.t() @ bf.t()) * scale
+    ref.backward(dy.float())
+    torch.testing.assert_close(out.float(), ref.detach(), rtol=3e-2, atol=3e-2)
+    ref_dx = torch.where(keep, xh.grad * inv_keep, torch.zeros((), device="cuda"))  # d wrt x
+    torch.testing.assert_close(x.grad.float(), ref_dx, rtol=5e-2, atol=5e-2)
+    torch.testing.assert_close(a.grad.float(), af.grad, rtol=5e-2, atol=0.5)
+    torch.testing.assert_close(b.grad.float(), bf.grad, rtol=5e-2, atol=0.5)
+
+
+@GPU
+def test_dropout_gemm_is_deterministic_and_seed_sensitive():
+    x = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(16, 512, device="cuda", dtype=torch.bfloat16) * 0.1
+    s1 = fl.dropout_down_proj(x, a, 0.1, 7)
+    s2 = fl.dropout_down_proj(x, a, 0.1, 7)
+    s3 = fl.dropout_down_proj(x, a, 0.1, 8)
+    assert torch.equal(s1, s2)
+    assert not torch.equal(s1, s3)
+
+
+@GPU
+def test_fused_dropout_gemm_can_be_disabled(monkeypatch):
+    monkeypatch.setattr(fl, "USE_FUSED_DROPOUT_GEMM", False)
+    x = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16)
+    assert not fl.can_use_dropout_gemm(x, a)
