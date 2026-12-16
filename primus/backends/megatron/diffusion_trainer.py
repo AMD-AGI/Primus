@@ -318,19 +318,21 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
         the per-step RNG seed sequence continues correctly after resume.
         """
 
+        def set_forward_step_count(iteration):
+            """Place the counter where a run at ``iteration`` would have it."""
+            from megatron.core.num_microbatches_calculator import get_num_microbatches
+
+            self._forward_step_count = int(iteration) * get_num_microbatches()
+            self._forward_step_count_initialized = True
+
         def diffusion_forward_step(data_iterator, model):
             if not self._forward_step_count_initialized:
-                from megatron.core.num_microbatches_calculator import (
-                    get_num_microbatches,
-                )
                 from megatron.training import get_args
 
-                args = get_args()
                 # Reconstruct counter from checkpoint iteration. Assumes no
                 # iterations were skipped (iterations_to_skip is unused in
                 # diffusion training).
-                self._forward_step_count = args.iteration * get_num_microbatches()
-                self._forward_step_count_initialized = True
+                set_forward_step_count(get_args().iteration)
 
             return self.forward_step(data_iterator, model, return_schedule_plan=False)
 
@@ -341,10 +343,7 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
             MLPerf synthetic warmup) so the per-step RNG sequence of the real
             steps does not depend on how many of them ran.
             """
-            from megatron.core.num_microbatches_calculator import get_num_microbatches
-
-            self._forward_step_count = int(iteration) * get_num_microbatches()
-            self._forward_step_count_initialized = True
+            set_forward_step_count(iteration)
             log_rank_0(
                 f"[DiffusionPretrainTrainer] Reset forward-step RNG counter to {self._forward_step_count}"
             )
