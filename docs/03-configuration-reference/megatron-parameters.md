@@ -654,6 +654,9 @@ models:
 | `turbo_deepep_use_comm_stream` | `false` | Use a dedicated communication stream for DeepEP. |
 | `turbo_deepep_worst_case_recv` | `false` | *Primus:* DeepEP receive buffers sized for every token of every EP rank, so the dispatch does not wait on the host for the received token count (the worst-case buffers of `turbo_sync_free_moe_stage` 2, without the fused router that every sync-free stage turns on). Bit-identical. Needs `use_turbo_deepep` and `use_turbo_grouped_gemm`; rejected with an `eval_micro_batch_size` different from `micro_batch_size`. |
 | `turbo_sync_free_moe_stage` | `0` | Stage selector for sync-free MoE. |
+| `turbo_mega_moe_balance` | `false` | MegaMoE (`use_turbo_mega_moe`, bf16 experts, gfx1250, no `add_bias_linear`): Primus-Turbo's in-kernel expert balance. With skewed routing the busiest EP rank lends its hot experts to weight slots on other ranks inside the fused launch; every MoE layer gathers the lent experts' gradients on the step's last micro-batch. See [MegaMoE](../04-technical-guides/mega-moe.md#in-kernel-expert-balance-turbo_mega_moe_balance). |
+| `turbo_mega_moe_balance_slots` | `4` | `turbo_mega_moe_balance` only: weight slots per EP rank and MoE layer that can hold another rank's expert. At least 1. |
+| `turbo_mega_moe_balance_max_lend` | `8` | `turbo_mega_moe_balance` only: experts one rank lends per step at most. At least 0. |
 | `use_turbo_fused_act_with_probs` | `false` | Fuse activation + probability tensors to remove redundant work. |
 | `use_turbo_rms_norm` | `false` | Turbo RMSNorm kernels. |
 
