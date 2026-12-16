@@ -538,6 +538,7 @@ def test_dynamic_sampler_draws_follow_the_seed():
 @pytest.mark.parametrize("width,height", [(518, 392), (518, 518), (392, 518), (518, 294), (252, 518)])
 def test_fixed_shape_gives_exactly_the_configured_resolution(width, height):
     pytest.importorskip("torch")
+    pytest.importorskip("cv2")  # the dataset module imports the WorldMirror cropping utilities
     from primus.backends.vision.data.worldmirror import _batch_sampler
     from primus.backends.vision.worldmirror.training.data.multiview_dataset import (
         compute_adjusted_resolution,
