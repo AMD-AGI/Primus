@@ -14,6 +14,11 @@
 #   FS_TIMEOUT (outer timeout, s; default 6 h) FS_NGPU (4) FS_GPUS (0,1,2,3) FS_EXTRA_ENV (extra VAR=val ...)
 #   FS_TRAIN_DIR (cc12m_subset) FS_PRIMUS (/f/Primus: tree to run) FS_CONFIG (study yaml, relative to FS_PRIMUS)
 #   FS_NONUMBUG=1 (no NUMBUG_OUT instrumentation) FS_OBS=1 (read-only observer /f/scripts/obs, -> $OUT/obs)
+#   FS_EVAL_DIR (coco_subset) FS_PP_PRE (directories prepended to PYTHONPATH, e.g. profiling hooks)
+#   FS_PERF=1 (MI455X only): performance settings: fused Triton RoPE, deferred loss readback, pinned H2D and Triton fast
+#   relaunch (same results bit for bit); Turbo flash attention (different kernel, same precision), per-block
+#   torch.compile of the BF16 glue with the MXFP8 Linears eager, FSDP2 units of 4 blocks (larger reduce-scatters):
+#   these three change last-bit results
 set -uo pipefail
 arm=$1; steps=$2; tag=${3:-}
 F=/f
@@ -35,7 +40,7 @@ EVAL_N=${FS_EVAL_N:?set FS_EVAL_N to the exact eval subset size}
 # MLPerf FLUX recipe values (config_MI355X_*.sh / flux.1_schnell_t2i-pretrain.yaml) with the study's schedule.
 # Every MI355X performance flag is pinned OFF: they are gfx950 kernels (FlyDSL / aiter / A6W4 packers) and several of
 # them bypass nn.Linear.forward, which would take GEMMs off the instrumented MXFP8 path.
-COMMON="DATASET_PATH=$D/${FS_TRAIN_DIR:-cc12m_subset} EVAL_DATASET_PATH=$D/coco_subset EMPTY_ENCODINGS_PATH=$D/empty_encodings
+COMMON="DATASET_PATH=$D/${FS_TRAIN_DIR:-cc12m_subset} EVAL_DATASET_PATH=$D/${FS_EVAL_DIR:-coco_subset} EMPTY_ENCODINGS_PATH=$D/empty_encodings
  LOCAL_BATCH_SIZE=$MBS GRADIENT_ACCUMULATION_STEPS=$GA EVAL_BATCH_SIZE=$MBS MAX_STEPS=$steps
  LR=${FS_LR:-1.0e-4} WARMUP_STEPS=${FS_WARMUP:-800} WEIGHT_DECAY=0.1 ADAM_BETA2=0.95 SEED=${FS_SEED:-10007}
  PROMPT_DROPOUT_PROB=0.1 IMG_SIZE=256 DP_REPLICATE=1
@@ -56,6 +61,12 @@ OFF="FLUX_FLOAT8_RECIPE= FLUX_FP8_GEMM_BACKEND= FLUX_FP4_PASSES=off FLUX_FP8_ALL
  FSDP_ALL_GATHER_BACKEND=nccl PIN_FLUX_T5_STACK=0"
 MX="PRIMUS_TURBO_MXQ_AMAX_FLOOR=${FS_MXQ_FLOOR:-0} MLLOG_LOWEST_NUMERICAL_PRECISION_IN_LINEAR=fp8 FLUX_MXFP8=1 FLUX_MXFP8_MOD=${FS_MOD:-bf16} PRIMUS_TURBO_FP8_BLOCK_KERNEL=dsv4up PRIMUS_TURBO_FP8_PAD=1
  PRIMUS_TURBO_MXFP8_WGRAD_FUSE=0 PRIMUS_TURBO_MXFP8_WCACHE=0 PRIMUS_TURBO_FP8_WCACHE=0 NUMBUG_COUNT=1 NUMBUG_GA=$GA"
+PERF=""
+if [ "${FS_PERF:-0}" = 1 ] && [ "$IS_CUDA" != 1 ]; then
+  PERF="PRIMUS_FLUX_TRITON_ROPE=1 FLUX_ATTN_TURBO=1 FLUX_PERF_ASYNC_LOG=1 FLUX_PERF_PIN_H2D=1
+ COMPILE_TRANSFORMER_BLOCKS=true COMPILE_FULLGRAPH=false TORCHINDUCTOR_CACHE_DIR=$F/inductor_cache
+ PRIMUS_TURBO_FAST_LAUNCH=1 FLUX_FSDP_GROUP=4"
+fi
 case $arm in
   bf16)        AE="FLUX_MXFP8=0 MLLOG_LOWEST_NUMERICAL_PRECISION_IN_LINEAR=bfloat16" ;;
   mxfp8)       AE="$MX" ;;
@@ -76,6 +87,7 @@ ulimit -c 0
 TB=${FS_TURBO:-$F/Primus-Turbo-flux}
 PP=/ro/triton_main:$TB:$TB/build/pydeps:$PR; [ "$IS_CUDA" = 1 ] && PP=$PR
 NB="NUMBUG_OUT=$OUT"; [ "${FS_NONUMBUG:-0}" = 1 ] && NB="NUMBUG_OUT="
+[ -n "${FS_PP_PRE:-}" ] && PP=$FS_PP_PRE:$PP
 OBS=""; [ "${FS_OBS:-0}" = 1 ] && { PP=$F/scripts/obs:$PP; OBS="FLUX_OBS_OUT=$OUT/obs"; }
 echo "tree=$PR config=$CFG $NB $OBS" >> $OUT/node.txt
 # Triton 3.8 expert scheduling off for gfx1250 (same in-container edit as run_e5.sh; this container is dedicated)
@@ -97,7 +109,7 @@ timeout -s TERM ${FS_TIMEOUT:-21600} env MASTER_PORT=${MASTER_PORT:-23611} TRITO
   PRIMUS_TEAM=amd PRIMUS_USER=flux PRIMUS_WORKSPACE=$F/ws PRIMUS_EXP_NAME=$name \
   $NB $OBS $PORT NUMBUG_SEED=${FS_SEED:-10007} NUMBUG_EVERY=${FS_WSTATS_EVERY:-256} E5_GRAD_EVERY=${FS_GRAD_EVERY:-64} \
   NUMBUG_LOG_ITERS=${NUMBUG_LOG_ITERS:-1,1000} NUMBUG_HASH_STEPS=${NUMBUG_HASH_STEPS:-4} NUMBUG_HASH_EXTRA=${NUMBUG_HASH_EXTRA:-} \
-  $COMMON $OFF $AE ${FS_EXTRA_ENV:-} \
+  $COMMON $OFF $AE $PERF ${FS_EXTRA_ENV:-} \
   $LAUNCH >> $F/logs/$name.log 2>&1
 rc=$?
 echo "exit rc=$rc $(date -u +%FT%TZ)" >> $OUT/node.txt
