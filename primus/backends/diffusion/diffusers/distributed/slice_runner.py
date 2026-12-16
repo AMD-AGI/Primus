@@ -23,7 +23,8 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
         microbatches: 8
         neighbours: synthetic    # synthetic | replay | traffic; replay may be {mode: replay, path: <file>}
         timing: free             # free | replay
-        dp_replicas: 1           # validated; the replica emulation is a follow-up
+        cp: 1                    # context-parallel degree of the emulated pipeline (the carry between stages is CP-local)
+        dp_replicas: 1           # only 1 is supported: the replica emulation is not built yet
 
 * **Build.** :func:`pp.build_virtual_stage` keeps only the chunks of virtual rank ``k`` of a meta-built model (the prologue
   only if ``k`` owns stage 0, the epilogue only if it owns the last stage); the seeded init gives every parameter the value it has
@@ -36,17 +37,22 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
   connected directly, as in torch.
 * **Neighbours.** ``synthetic``: a seeded carry of the exact shape and dtype for every RECV_F and a seeded gradient for every
   RECV_B (the per-micro-batch side inputs are the ``kwarg_mbs`` the caller passes, as for a real stage). ``replay``: the tensors a
-  :class:`PipelineRecorder` took from a real run of the same layout. ``traffic`` (real p2p between GPU pairs) is a GPU step and
-  raises ``NotImplementedError`` for now.
+  :class:`PipelineRecorder` took from a real run of the same layout. ``traffic`` (real p2p between GPU pairs) is not supported yet
+  and raises ``NotImplementedError``.
 * **Loss and aux.** The rank that owns the last stage computes the real loss (the caller's ``loss_fn(output, index)``, the
   closure the engine uses); every other rank seeds its backward from the received gradient. The MoE aux loss and the
   token-choice routing statistics come from the real modules and stay stage-local.
-* **Timing.** ``free``: no waits; the wall time of every action is recorded. ``replay`` (idle gaps from a simulator) raises
-  ``NotImplementedError`` for now.
+* **Timing.** ``free``: no waits; the time of every action is recorded, **without** its receive (the made-up or replayed tensors
+  are produced before the timer starts). On a CUDA device the times are CUDA events on the current stream (no synchronisation
+  between actions, so work can overlap across actions; one synchronisation at the end of the step); on the CPU they are
+  ``perf_counter`` differences. ``replay`` (idle gaps from a simulator) raises ``NotImplementedError`` (not supported yet).
 
 Requirements: the carry between stages has one shape and dtype signature (every boundary of a block stack that keeps the hidden
-shape does; checked at the first forward of every stage), FSDP2-wrapped stages are not driven yet (a GPU step: unshard / reshard /
-reduce actions), and a process group must be initialised (``PipelineStage`` reads its rank and size; pass a one-rank ``group`` when
+shape does; checked at the first forward of every stage). With ``cp > 1`` it is the **CP-local** signature: the sequence axes the
+model's context-parallel plan splits are divided by ``cp`` (``cp_split_dims``, one entry per carried tensor), computed from the
+full-sequence prologue output (the stage forward of this runner has no context-parallel hooks, which sit on the stock root
+forward, so a stage entry that produces the CP-local carry is needed to run with ``cp > 1``). FSDP2-wrapped stages are not driven
+(unshard / reshard / reduce-grad actions are not supported yet), and a process group must be initialised (``PipelineStage`` reads its rank and size; pass a one-rank ``group`` when
 the world is larger than one). Kernels are not part of this module.
 """
 
@@ -78,7 +84,7 @@ options.declare(SECTION, VIRTUAL_KEY)
 SCHEDULES = {"interleaved": "looped", "zbv": "v"}
 NEIGHBOURS = ("synthetic", "replay", "traffic")
 TIMINGS = ("free", "replay")
-_FIELDS = ("pp", "V", "rank", "schedule", "microbatches", "neighbours", "timing", "dp_replicas")
+_FIELDS = ("pp", "V", "rank", "schedule", "microbatches", "neighbours", "timing", "cp", "dp_replicas")
 _REQUIRED = ("pp", "V", "rank", "microbatches")
 
 Action = Tuple[str, int, int]  #: (``F`` | ``I`` | ``W`` | ``B``, stage index, micro-batch index)
@@ -105,6 +111,7 @@ class SliceConfig:
     schedule: str = "interleaved"
     neighbours: str = "synthetic"
     timing: str = "free"
+    cp: int = 1
     dp_replicas: int = 1
     replay_path: Optional[str] = None  #: the recording of ``neighbours: replay``
 
@@ -146,9 +153,19 @@ class SliceConfig:
             raise ValueError(f"{where}.neighbours must be one of {NEIGHBOURS}, got {neighbours!r}")
         if path is not None and neighbours != "replay":
             raise ValueError(f"{where}.neighbours.path is only for mode replay")
+        cp = _int(f"{where}.cp", 1 if raw.get("cp") is None else raw["cp"], 1)
         dp = _int(f"{where}.dp_replicas", 1 if raw.get("dp_replicas") is None else raw["dp_replicas"], 1)
         return cls(
-            pp, virtual, rank, micro, schedule, neighbours, timing, dp, None if path is None else str(path)
+            pp,
+            virtual,
+            rank,
+            micro,
+            schedule,
+            neighbours,
+            timing,
+            cp,
+            dp,
+            None if path is None else str(path),
         )
 
     @classmethod
@@ -284,27 +301,72 @@ def stage_chunks(model: nn.Module, cfg: SliceConfig) -> List[StageChunk]:
     return [StageChunk(model, s, [by_global[g] for g in layout[s]], s == 0, s == n - 1) for s in stages]
 
 
+def cp_local_signature(
+    signature: Sequence[Tuple[Tuple[int, ...], torch.dtype]],
+    cp: int,
+    split_dims: Any = None,
+) -> Tuple[Tuple[Tuple[int, ...], torch.dtype], ...]:
+    """The carry signature one rank of a context-parallel group holds: the axis ``split_dims[i]`` of tensor ``i`` is divided by
+    ``cp`` (``None``: that tensor is not split, e.g. the timestep embedding). The model's context-parallel plan decides which
+    tensors and axes are split (Nucleus: the image and the text tokens, axis 1; Wan: only the image tokens), so with ``cp > 1``
+    the caller passes them; there is no guess. ``cp == 1`` returns the signature unchanged.
+
+    ``split_dims`` may also be a callable ``(signature, cp) -> signature``: the single hook point for a model that provides its own
+    CP-local carry function (it is called only for ``cp > 1`` and replaces the axis rule)."""
+    signature = tuple((tuple(shape), dtype) for shape, dtype in signature)
+    if cp == 1:
+        return signature
+    if callable(split_dims):
+        return tuple((tuple(shape), dtype) for shape, dtype in split_dims(signature, cp))
+    if split_dims is None:
+        raise ValueError(
+            f"cp {cp}: the carry is the CP-local shape, so cp_split_dims (the sequence axis of each carried tensor the "
+            "model's context-parallel plan splits, None for the others) is needed"
+        )
+    if len(split_dims) != len(signature):
+        raise ValueError(f"cp_split_dims has {len(split_dims)} entries for {len(signature)} carried tensors")
+    out = []
+    for i, ((shape, dtype), dim) in enumerate(zip(signature, split_dims)):
+        if dim is not None:
+            if not -len(shape) <= dim < len(shape):
+                raise ValueError(f"carried tensor {i} has shape {shape}: no axis {dim} to split")
+            if shape[dim % len(shape)] % cp:
+                raise ValueError(
+                    f"carried tensor {i} has {shape[dim % len(shape)]} entries on axis {dim}, which does not divide over cp {cp}"
+                )
+            dim %= len(shape)
+            shape = shape[:dim] + (shape[dim] // cp,) + shape[dim + 1 :]
+        out.append((shape, dtype))
+    return tuple(out)
+
+
 def carry_meta_from_prologue(
     model: nn.Module,
     first_args: Sequence[torch.Tensor],
     shape: Sequence[int],
     extra: Optional[Mapping[str, Any]] = None,
+    cp: int = 1,
+    cp_split_dims: Any = None,
 ) -> Tuple[Tuple[Tuple[int, ...], torch.dtype], ...]:
     """The ``(shape, dtype)`` of each tensor stage 0 hands to stage 1, from a model that still has its prologue (a full model on
-    ``meta`` built for this purpose, or the stage-0 owner's own model) and the first stage's inputs (``first_args``, on ``meta`` or real).
-    The stage forward runs with no blocks: the carry is what the prologue makes. A slice of a rank without stage 0 passes this as
-    ``carry_meta``."""
+    ``meta`` built for this purpose, or the stage-0 owner's own model) and the first stage's inputs (``first_args``, on ``meta`` or real;
+    full sequence). The stage forward runs with no blocks: the carry is what the prologue makes, and with ``cp > 1`` the CP-local
+    signature of it (:func:`cp_local_signature`). A slice of a rank without stage 0 passes this as ``carry_meta``.
+    """
     plan = model.pp_plan()
     with torch.no_grad():
         out = plan.forward(model, [], tuple(first_args), tuple(shape), True, False, **dict(extra or {}))
-    return _signature(tuple(out))
+    return cp_local_signature(_signature(tuple(out)), cp, cp_split_dims)
 
 
 # --------------------------------------------------------------------------------------------- neighbours
 
 
-def _signature(tensors: Sequence[torch.Tensor]) -> Tuple[Tuple[Tuple[int, ...], torch.dtype], ...]:
-    return tuple((tuple(t.shape), t.dtype) for t in tensors)
+def _signature(
+    tensors: Sequence[Optional[torch.Tensor]],
+) -> Tuple[Optional[Tuple[Tuple[int, ...], torch.dtype]], ...]:
+    """``(shape, dtype)`` per tensor; ``None`` for an absent (``None``) gradient slot."""
+    return tuple(None if t is None else (tuple(t.shape), t.dtype) for t in tensors)
 
 
 @dataclass
@@ -322,9 +384,12 @@ class Recording:
     backward: Dict[Tuple[int, int], Carry] = field(default_factory=dict)  #: (stage, mb) -> gradients
 
     def save(self, path: str) -> None:
-        pack = lambda d: {
-            f"{s}/{m}": tuple(t.detach().cpu() for t in v) for (s, m), v in d.items()
-        }  # noqa: E731
+        def pack(table):
+            return {
+                f"{s}/{m}": tuple(None if t is None else t.detach().cpu() for t in v)
+                for (s, m), v in table.items()
+            }
+
         torch.save(
             {
                 "layout": [self.pp, self.V, self.rank, self.schedule, self.microbatches],
@@ -337,19 +402,27 @@ class Recording:
     @classmethod
     def load(cls, path: str) -> "Recording":
         blob = torch.load(path, weights_only=True, map_location="cpu")
-        unpack = lambda d: {tuple(int(i) for i in k.split("/")): tuple(v) for k, v in d.items()}  # noqa: E731
+
+        def unpack(table):
+            return {tuple(int(i) for i in k.split("/")): tuple(v) for k, v in table.items()}
+
         pp, virtual, rank, schedule, micro = blob["layout"]
         return cls(pp, virtual, rank, schedule, micro, unpack(blob["forward"]), unpack(blob["backward"]))
 
     def carry_meta(self) -> Optional[Tuple[Tuple[Tuple[int, ...], torch.dtype], ...]]:
         """The one signature of every recorded activation and gradient (``None`` when nothing was recorded)."""
         sigs = {_signature(v) for v in list(self.forward.values()) + list(self.backward.values())}
-        if len(sigs) > 1:
+        if not sigs:
+            return None
+        # a ``None`` gradient slot says nothing about its tensor: the other records decide it
+        width = {len(sig) for sig in sigs}
+        slots = [{sig[i] for sig in sigs if sig[i] is not None} for i in range(min(width))]
+        if len(width) > 1 or any(len(slot) != 1 for slot in slots):
             raise ValueError(
                 f"the recording holds {len(sigs)} different carry signatures; the slice runner needs one (the same "
                 "shapes at every stage boundary)"
             )
-        return next(iter(sigs), None)
+        return tuple(next(iter(slot)) for slot in slots)
 
 
 class Neighbours:
@@ -411,7 +484,7 @@ class ReplayNeighbours(Neighbours):
                 f"the recording of virtual rank {self.recording.rank} has no {kind} tensors for stage {stage}, "
                 f"micro-batch {mb}: record the real pipeline with the same pp, V, schedule and microbatches"
             ) from None
-        return tuple(t.detach().clone().to(self.device) for t in tensors)
+        return tuple(None if t is None else t.detach().clone().to(self.device) for t in tensors)
 
     def recv_forward(self, stage: int, mb: int) -> Carry:
         return self._get(self.recording.forward, "forward", stage, mb)
@@ -421,12 +494,12 @@ class ReplayNeighbours(Neighbours):
 
 
 class TrafficNeighbours(Neighbours):
-    """Synthetic neighbours plus real p2p of the same bytes between GPU pairs. A GPU step, not built yet."""
+    """Synthetic neighbours plus real p2p of the same bytes between GPU pairs. Not supported yet."""
 
     def __init__(self, *args: Any, **kwargs: Any):
         raise NotImplementedError(
             "neighbours: traffic (a real isend / irecv of the schedule's bytes between GPU pairs on a separate "
-            "communicator) is the GPU step of the slice runner and is not built yet; use synthetic or replay"
+            "communicator) is not supported yet; use synthetic or replay"
         )
 
 
@@ -479,7 +552,9 @@ class PipelineRecorder:
         def retrieve_grads(chunk_id):
             out = grads(chunk_id)
             if idx + 1 not in local:
-                rec.backward[(idx, int(chunk_id))] = tuple(t.detach().clone() for t in out if t is not None)
+                rec.backward[(idx, int(chunk_id))] = tuple(
+                    None if t is None else t.detach().clone() for t in out
+                )
             return out
 
         st.forward_one_chunk = forward_one_chunk
@@ -492,13 +567,50 @@ class PipelineRecorder:
 # --------------------------------------------------------------------------------------------- the runner
 
 
+class ActionTimer:
+    """Per-action times. On a CUDA device: a start and an end event on the current stream around each action (no synchronisation
+    between actions, so actions can overlap), resolved with one synchronisation by :meth:`seconds`. Otherwise ``clock`` (default
+    ``time.perf_counter``) differences. ``event`` is the CUDA event class (replaceable in tests)."""
+
+    def __init__(
+        self, device: Any = "cpu", clock: Callable[[], float] = time.perf_counter, event: Any = None
+    ):
+        self.cuda = torch.device(device).type == "cuda"
+        self.clock = clock
+        self.event = event if event is not None else (lambda: torch.cuda.Event(enable_timing=True))
+        self._open: Any = None
+        self._done: List[Tuple[Action, Any, Any]] = []
+
+    def start(self) -> None:
+        if self.cuda:
+            ev = self.event()
+            ev.record()
+            self._open = ev
+        else:
+            self._open = self.clock()
+
+    def stop(self, action: Action) -> None:
+        if self.cuda:
+            ev = self.event()
+            ev.record()
+            self._done.append((action, self._open, ev))
+        else:
+            self._done.append((action, self._open, self.clock()))
+        self._open = None
+
+    def seconds(self) -> List[Tuple[Action, float]]:
+        if self.cuda and self._done:
+            self._done[-1][2].synchronize()
+            return [(a, t0.elapsed_time(t1) / 1000.0) for a, t0, t1 in self._done]
+        return [(a, t1 - t0) for a, t0, t1 in self._done]
+
+
 @dataclass
 class SliceResult:
-    losses: Dict[
-        int, torch.Tensor
-    ]  #: micro-batch -> loss as ``loss_fn`` returned it (detached); only on the last-stage owner
+    #: micro-batch -> loss as ``loss_fn`` returned it (detached); only on the last-stage owner
+    losses: Dict[int, torch.Tensor]
     trace: List[Action]  #: the actions in the order they ran
-    times: List[Tuple[Action, float]]  #: wall seconds per action (``timing: free``)
+    times: List[Tuple[Action, float]]  #: seconds per action without its receive (``timing: free``)
 
 
 class SliceRunner:
@@ -519,25 +631,27 @@ class SliceRunner:
         recording: Optional[Recording] = None,
         carry_meta: Optional[Sequence[Tuple[Tuple[int, ...], torch.dtype]]] = None,
         seed: int = 0,
+        cp_split_dims: Any = None,
     ):
         if cfg.timing != "free":
             raise NotImplementedError(
-                f"{SECTION}.{VIRTUAL_KEY}.timing: {cfg.timing} (idle gaps from the schedule simulator) is a GPU step "
-                "and is not built yet; use timing: free"
+                f"{SECTION}.{VIRTUAL_KEY}.timing: {cfg.timing} (idle gaps from the schedule simulator) is not "
+                "supported yet; use timing: free"
             )
         if cfg.neighbours == "traffic":
             TrafficNeighbours()
         if cfg.dp_replicas > 1:
-            _LOG.warning(
-                "slice runner: dp_replicas %d is validated but not emulated yet (the replicate buffers and the end-of-step "
-                "all-reduce are a follow-up); the step runs as dp_replicas 1",
-                cfg.dp_replicas,
+            raise NotImplementedError(
+                f"{SECTION}.{VIRTUAL_KEY}.dp_replicas: {cfg.dp_replicas} (the replicate buffers and the end-of-step all-reduce) "
+                "is not supported yet; use dp_replicas: 1, otherwise the data-parallel memory and traffic would be silently left out"
             )
+        if cfg.cp > 1 and cp_split_dims is None and carry_meta is None and recording is None:
+            cp_local_signature((), cfg.cp, None)  # raises: the signature of the dry run needs the split axes
         from torch.distributed.fsdp import FSDPModule
 
         if any(isinstance(m, FSDPModule) for m in model.modules()):
             raise NotImplementedError(
-                "the slice runner does not drive FSDP2-wrapped stages yet (unshard / reshard / reduce-grad actions are a GPU step)"
+                "the slice runner does not drive FSDP2-wrapped stages (their unshard / reshard / reduce-grad actions are not supported yet)"
             )
         self.cfg, self.model, self.loss_fn = cfg, model, loss_fn
         self.device = torch.device(device)
@@ -567,6 +681,9 @@ class SliceRunner:
                 )
         self.chunks = {c.stage: c for c in stage_chunks(model, cfg)}
         self._carry_meta = None if carry_meta is None else tuple(carry_meta)
+        self.cp_split_dims = (
+            cp_split_dims if cp_split_dims is None or callable(cp_split_dims) else tuple(cp_split_dims)
+        )
         self.stages: Dict[int, Any] = {}
         self.neighbours: Optional[Neighbours] = None
 
@@ -581,7 +698,8 @@ class SliceRunner:
             if meta is None and owns_first:
                 with torch.no_grad():
                     out = self.chunks[0](*arg_mbs[0], **kwarg_mbs[0])
-                meta = _signature(tuple(out))
+                # the dry run is the full-sequence prologue; what is carried between ranks is the CP-local shard
+                meta = cp_local_signature(_signature(tuple(out)), cfg.cp, self.cp_split_dims)
         if meta is None:
             raise ValueError(
                 f"the slice of rank {cfg.rank} does not own stage 0 and has no recording: pass carry_meta= (the "
@@ -593,9 +711,8 @@ class SliceRunner:
         elif cfg.neighbours == "replay":
             self.neighbours = ReplayNeighbours(self._recording, self.device)
         out_meta = None
-        if (
-            owns_last
-        ):  # the prediction's shape: one no-grad forward of the last chunk on a made-up carry (values do not matter)
+        if owns_last:
+            # the prediction's shape: one no-grad forward of the last chunk on a made-up carry (values do not matter)
             last = cfg.n_stages - 1
             feed = SyntheticNeighbours(meta, self.seed, self.device).recv_forward(last, 0)
             with self._quiet(), torch.no_grad():
@@ -614,10 +731,15 @@ class SliceRunner:
         from torch.distributed.pipelining._utils import InferenceMode
 
         cfg, M = self.cfg, self.cfg.microbatches
-        like = lambda shape, dtype, grad=False: torch.empty(  # noqa: E731
-            shape, dtype=dtype, device=self.device
-        ).requires_grad_(grad and dtype.is_floating_point)
-        carry = lambda grad: tuple(like(s, d, grad) for s, d in self._carry_meta)  # noqa: E731
+
+        def like(shape, dtype, grad=False):
+            return torch.empty(shape, dtype=dtype, device=self.device).requires_grad_(
+                grad and dtype.is_floating_point
+            )
+
+        def carry(grad):
+            return tuple(like(s, d, grad) for s, d in self._carry_meta)
+
         n = cfg.n_stages
         for s in self.stage_ids:
             first, last = s == 0, s == n - 1
@@ -659,17 +781,21 @@ class SliceRunner:
         pending: Dict[int, torch.Tensor] = {}
         counter: Dict[int, int] = {}
         trace: List[Action] = []
-        times: List[Tuple[Action, float]] = []
-        sync = (lambda: torch.cuda.synchronize(self.device)) if self.device.type == "cuda" else (lambda: None)
+        timer = ActionTimer(self.device)
         for action in self.order:
             kind, s, mb = action
             stage = self.stages[s]
             first, last = s == 0, s == n - 1
-            sync()
-            t0 = time.perf_counter()
+            # the receive (made-up draw and host-to-device copy, or the replay clone) is not part of the action's time
+            received = None
+            if kind == "F" and not first and s - 1 not in self.stages:
+                received = nb.recv_forward(s, mb)
+            elif kind in ("B", "I") and not last and s + 1 not in self.stages:
+                received = nb.recv_backward(s, mb)
+            timer.start()
             if kind == "F":
-                if not first and s - 1 not in self.stages:
-                    stage.set_local_fwd_input(nb.recv_forward(s, mb), mb)
+                if received is not None:
+                    stage.set_local_fwd_input(received, mb)
                 out = stage.forward_one_chunk(mb, tuple(arg_mbs[mb]) if first else (), kwarg_mbs[mb])
                 if last:
                     loss = self.loss_fn(out, torch.tensor(mb))
@@ -687,8 +813,8 @@ class SliceRunner:
                     else:
                         nb.send_forward(s, mb, outs)
             elif kind in ("B", "I"):
-                if not last and s + 1 not in self.stages:
-                    stage.set_local_bwd_input(nb.recv_backward(s, mb), mb)
+                if received is not None:
+                    stage.set_local_bwd_input(received, mb)
                 full = kind == "B"
                 if full:
                     counter[s] = counter.get(s, 0) + 1
@@ -707,11 +833,9 @@ class SliceRunner:
             else:  # W
                 counter[s] = counter.get(s, 0) + 1
                 stage.backward_weight_one_chunk(mb, last_backward=counter[s] == M)
-            sync()
-            times.append((action, time.perf_counter() - t0))
+            timer.stop(action)
             trace.append(action)
         for s in self.stage_ids:
-            self.stages[s].perform_reduce_grad(
-                M
-            )  # torch's scale_grads=True: the gradients are divided by M once
-        return SliceResult(losses, trace, times)
+            # torch's scale_grads=True: the gradients are divided by M once
+            self.stages[s].perform_reduce_grad(M)
+        return SliceResult(losses, trace, timer.seconds())
