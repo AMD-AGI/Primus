@@ -802,9 +802,9 @@ def test_the_reduced_preset_predicts_as_wide_as_the_packed_latents_it_trains_on(
         ov = yaml.safe_load(open(f))["modules"]["pre_trainer"]
         preset = ov["model"]
         if preset not in models:
-            mcfg = yaml.safe_load(
-                open(os.path.join(root, "primus/configs/models/diffusion", preset))
-            )["model"]["config"]["arch"]
+            mcfg = yaml.safe_load(open(os.path.join(root, "primus/configs/models/diffusion", preset)))[
+                "model"
+            ]["config"]["arch"]
             with torch.device("meta"):
                 m = NucleusMoEImageTransformer2DModel(**mcfg)
             assert m.proj_out.out_features == m.img_in.in_features, preset
