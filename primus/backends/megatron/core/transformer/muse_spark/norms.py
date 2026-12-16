@@ -40,6 +40,10 @@ from primus.backends.megatron.core.transformer.muse_spark.compiled_norms import 
     gated_residual_norm_math,
     weightless_rms_math,
 )
+from primus.backends.megatron.core.transformer.muse_spark.norm_wgrad_accum import (
+    centered_norm_accum,
+    gated_residual_accum,
+)
 from primus.backends.megatron.core.transformer.muse_spark.post_expert_norm import (
     fused_rms_norm_available,
     post_expert_norm_probs,
@@ -151,6 +155,8 @@ class _ZeroInitRMSNorm(nn.RMSNorm):
         # the fused kernel on GPU; the flag set to false runs the eager formula
         self.fused = config_flag(config, self.FUSED_FLAG, True)
         self.compile = config_flag(config, "muse_spark_compile_norms", False)
+        # the weight gradient added into main_grad by the backward kernel (norm_wgrad_accum.py)
+        self.wgrad_accum = config_flag(config, "muse_spark_norm_wgrad_accum", False)
 
     def reset_parameters(self) -> None:
         # elementwise_affine=True: nn.RMSNorm sets self.weight before it calls this
@@ -180,6 +186,10 @@ class MuseSparkCenteredRMSNorm(_ZeroInitRMSNorm):
                     "norm got another tensor); the norm runs on its own, the fusion is lost"
                 )
         if self.compile and x.is_cuda:
+            if self.wgrad_accum:
+                out = centered_norm_accum(x, self.weight, self.eps)
+                if out is not None:
+                    return out
             return compiled(centered_norm_math)(x, self.weight, self.eps)
         return centered_rms_norm(x, self.weight, self.eps, self.fused)
 
@@ -203,7 +213,8 @@ class MuseSparkInputScaledRMSNorm(_ZeroInitRMSNorm):
             rows = x.reshape(-1, x.shape[-1])
             if fused_rms_norm_available(rows):
                 # probs=None: the norm alone (no ones tensor, no prob load, no dp in backward)
-                return post_expert_norm_probs(rows, self.weight, None, self.eps).view(x.shape)
+                accum = {"accum_main_grad": True} if self.wgrad_accum else {}
+                return post_expert_norm_probs(rows, self.weight, None, self.eps, **accum).view(x.shape)
         out = (x.float() * (1.0 + self.weight.float())).type_as(x)
         return _rms(out, self.eps)  # out is in x.dtype; _rms normalizes in fp32 and rounds back
 
@@ -276,6 +287,8 @@ class MuseSparkGatedResidual(nn.Module):
             setattr(self.gate, "sequence_parallel", True)
         self.temperature = float(config.residual_gate_temperature)
         self.compile = config_flag(config, "muse_spark_compile_norms", False)
+        # the gate's and the post-norm weight's gradients added into main_grad (norm_wgrad_accum.py)
+        self.wgrad_accum = config_flag(config, "muse_spark_norm_wgrad_accum", False)
 
     def reset_parameters(self) -> None:
         with torch.no_grad():
@@ -303,6 +316,12 @@ class MuseSparkGatedResidual(nn.Module):
                 )
                 nxt.__dict__["_handed_output"] = (h, y)
                 return h
+            if self.wgrad_accum:
+                out = gated_residual_accum(
+                    branch, residual, self.gate, post_weight, self.temperature, self.post_norm.eps
+                )
+                if out is not None:
+                    return out
             return compiled(gated_residual_math)(
                 branch, residual, self.gate, post_weight, self.temperature, self.post_norm.eps
             )

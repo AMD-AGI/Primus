@@ -30,7 +30,7 @@
 - **MaxText (JAX)**: LLaMA2 / LLaMA3.x, DeepSeek-V2 16B, Mixtral-8x7B, Grok1, and Qwen3 14B / 30B-A3B (subset; see MaxText docs for details)
 - **Megatron-Bridge**: SFT and LoRA post-training for Qwen3 8B/32B, LLaMA3.1 70B, Zebra-LLaMA, and Mamba
 - **Diffusion**: Flux.1 (schnell / dev) text-to-image and Wan 2.1 / 2.2 text- and image-to-video
-- **AutoModel**: Flux.1, FLUX.3 Image Klein, Wan 2.2 and Ideogram-4 diffusion training through AutoModel's diffusion recipe ([examples](./examples/automodel/README.md))
+- **AutoModel**: Flux.1, FLUX.3 Image Klein, Qwen-Image-2.1, Wan 2.2 and Ideogram-4 diffusion training through AutoModel's diffusion recipe ([examples](./examples/automodel/README.md))
 
 For the full and up-to-date model matrix, see [Supported Models](./docs/06-developer-guide/model-support-matrix.md).
 
@@ -38,6 +38,7 @@ For the full and up-to-date model matrix, see [Supported Models](./docs/06-devel
 
 ## 🆕 What's New
 
+- **[2026/12/15]** A MiniMax-M3.1-Flash **MXFP8** recipe on Primus-Turbo's MXFP8 GEMMs and Kimi K3.1 Pro's routed experts on Primus-Turbo's fused MegaMoE layer on **gfx1250**, plus Muse Spark 1-GPU proxies that add their small-parameter gradients into `main_grad` in batches or in the backward kernels and run the FP32 router GEMMs on the BF16 matrix cores ([MiniMax-M3](./examples/megatron/models/minimax-m3/README.md), [Kimi K3.1 Pro](./examples/megatron/configs/MI455X/kimi_k3.1_pro_4L-BF16-pretrain.yaml), [Muse Spark](./examples/megatron/models/muse-spark/README.md), [MegaMoE guide](./docs/04-technical-guides/mega-moe.md))
 - **[2026/12/14]** Primus **v26.11** JAX training image: `rocm/jax-training:maxtext-v26.11` (JAX 0.12.1 on the ROCm 10.3.0 release candidate), with MaxText at the commit Primus pins and its ROCm changes applied by Primus ([release notes](./docs/01-getting-started/release-notes.md#highlights-for-v2611))
 - **[2026/12/08]** A Muse Spark **MXFP8** proxy on Primus-Turbo's MXFP8 kernels and Kimi K3.1 Pro's routed experts on Primus-Turbo's FlyDSL grouped GEMM on **gfx1250**, plus retuned MiniMax-M3 / M3.1-Flash recipes (hipBLASLt tuning for `MBS=2`, Primus-Turbo RMSNorm, more FlyDSL MSA kernel paths) ([Muse Spark](./examples/megatron/models/muse-spark/README.md), [Kimi K3.1 Pro](./examples/megatron/configs/MI455X/kimi_k3.1_pro_4L-BF16-pretrain.yaml), [MiniMax-M3](./examples/megatron/models/minimax-m3/README.md))
 - **[2026/12/01]** **MXFP8 training on gfx1250** for DeepSeek-V3 through Primus-Turbo, plus Primus-Turbo attention and a 4-GPU EP4 proxy for Muse Spark, a FlyDSL KDA backend for Kimi K3.1 Pro, and MegaMoE for multi-GPU MiniMax-M3 on gfx1250 ([DeepSeek-V3](./examples/megatron/models/deepseek-v3/README.md), [Muse Spark](./examples/megatron/models/muse-spark/README.md), [Kimi K3.1 Pro](./examples/megatron/configs/MI455X/kimi_k3.1_pro_4L-BF16-pretrain.yaml), [MiniMax-M3](./examples/megatron/models/minimax-m3/README.md))
