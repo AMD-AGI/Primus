@@ -77,42 +77,65 @@ def bias_in_op_enabled() -> bool:
     return options.flag(f"{_SECTION}.flux_qkv_bias_in_op")
 
 
-def _norm_eps(norms) -> Optional[float]:
-    """The common eps of affine torch.nn.RMSNorm modules over head_dim, else None."""
+def _describe(t) -> str:
+    """Type, shape and dtype of a tensor, or just the type, for a fallback message."""
+    if isinstance(t, torch.Tensor):
+        return f"{type(t).__name__}{tuple(t.shape)} {t.dtype} on {t.device.type}"
+    return type(t).__name__
+
+
+def _norm_eps_reason(norms, names):
+    """``(eps, None)`` for the common eps of affine torch.nn.RMSNorm modules over head_dim, else
+    ``(None, (reason, detail))``."""
     eps = set()
-    for n in norms:
-        if (
-            not isinstance(n, torch.nn.RMSNorm)
-            or n.weight is None
-            or tuple(n.normalized_shape) != (_HEAD_DIM,)
-        ):
-            return None
+    for name, n in zip(names, norms):
+        if not isinstance(n, torch.nn.RMSNorm):
+            return None, ("norm_type", f"{name} is {type(n).__module__}.{type(n).__qualname__}")
+        if tuple(n.normalized_shape) != (_HEAD_DIM,):
+            return None, ("norm_shape", f"{name}.normalized_shape is {tuple(n.normalized_shape)}")
+        if n.weight is None:
+            return None, ("norm_weight", f"{name} has no weight")
         eps.add(n.eps)
-    return eps.pop() if len(eps) == 1 and None not in eps else None
+    if len(eps) != 1 or None in eps:
+        return None, ("eps", f"the norms' eps values are {sorted(map(str, eps))}")
+    return eps.pop(), None
+
+
+def fused_eps_reason(attn, hidden_states, encoder_hidden_states, image_rotary_emb):
+    """``(eps, None)`` if this call is one the op computes exactly as diffusers does, else
+    ``(None, (reason, detail))``: a short key naming the failed check and a description of the offender."""
+    if not getattr(attn, "fused_projections", False):
+        value = getattr(attn, "fused_projections", "missing")
+        return None, ("fused_projections", f"attn.fused_projections is {value!r}")
+    if attn.head_dim != _HEAD_DIM:
+        return None, ("head_dim", f"attn.head_dim is {attn.head_dim}")
+    if hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda:
+        reason = "not_cuda" if hidden_states.dtype == torch.bfloat16 else "dtype"
+        return None, (reason, f"hidden_states is {_describe(hidden_states)}")
+    if not isinstance(image_rotary_emb, (tuple, list)) or len(image_rotary_emb) != 2:
+        return None, ("rotary_not_pair", f"image_rotary_emb is {_describe(image_rotary_emb)}")
+    cos, sin = image_rotary_emb
+    # FSDP2's mixed precision casts the block inputs, these tables included, to BF16.
+    if cos.dtype not in (torch.float32, torch.bfloat16) or sin.dtype != cos.dtype:
+        return None, ("rotary_dtype", f"cos is {_describe(cos)}, sin is {_describe(sin)}")
+    if cos.shape != sin.shape or cos.shape[-1] != _HEAD_DIM:
+        return None, ("rotary_shape", f"cos is {_describe(cos)}, sin is {_describe(sin)}")
+    dual = attn.added_kv_proj_dim is not None
+    if dual != (encoder_hidden_states is not None):
+        return None, (
+            "dual_mismatch",
+            f"added_kv_proj_dim is {attn.added_kv_proj_dim}, encoder_hidden_states is "
+            f"{_describe(encoder_hidden_states)}",
+        )
+    if dual and not hasattr(attn, "to_added_qkv"):
+        return None, ("no_to_added_qkv", "the dual-stream attention has no to_added_qkv")
+    names = ["norm_q", "norm_k"] + (["norm_added_q", "norm_added_k"] if dual else [])
+    return _norm_eps_reason([getattr(attn, n, None) for n in names], names)
 
 
 def fused_eps(attn, hidden_states, encoder_hidden_states, image_rotary_emb) -> Optional[float]:
     """eps for the op if this call is one it computes exactly as diffusers does, else None."""
-    if not getattr(attn, "fused_projections", False) or attn.head_dim != _HEAD_DIM:
-        return None
-    if hidden_states.dtype != torch.bfloat16 or not hidden_states.is_cuda:
-        return None
-    if not isinstance(image_rotary_emb, (tuple, list)) or len(image_rotary_emb) != 2:
-        return None
-    cos, sin = image_rotary_emb
-    # FSDP2's mixed precision casts the block inputs, these tables included, to BF16.
-    if (
-        cos.dtype not in (torch.float32, torch.bfloat16)
-        or sin.dtype != cos.dtype
-        or cos.shape != sin.shape
-        or cos.shape[-1] != _HEAD_DIM
-    ):
-        return None
-    dual = attn.added_kv_proj_dim is not None
-    if dual != (encoder_hidden_states is not None) or (dual and not hasattr(attn, "to_added_qkv")):
-        return None
-    norms = [attn.norm_q, attn.norm_k] + ([attn.norm_added_q, attn.norm_added_k] if dual else [])
-    return _norm_eps(norms)
+    return fused_eps_reason(attn, hidden_states, encoder_hidden_states, image_rotary_emb)[0]
 
 
 def install() -> bool:

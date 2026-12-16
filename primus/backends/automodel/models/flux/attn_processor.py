@@ -12,6 +12,9 @@ not take, and the blocks' checks for diffusers' processor still hold. Kept apart
 """
 from __future__ import annotations
 
+import logging
+
+import torch
 import torch.nn.functional as F
 from diffusers.models.attention_dispatch import dispatch_attention_fn
 from diffusers.models.transformers.transformer_flux import FluxAttnProcessor
@@ -20,7 +23,31 @@ from primus.backends.automodel.models.flux.plain_modules import (
     is_mx_linear,
     is_plain_linear,
 )
-from primus.backends.automodel.models.flux.qk_norm_rope import fused_eps
+from primus.backends.automodel.models.flux.qk_norm_rope import fused_eps_reason
+
+logger = logging.getLogger(__name__)
+
+# Fallback reasons already warned about, and whether the fused op has been announced.
+_seen: set = set()
+
+
+@torch.compiler.disable
+def _note(reason: str, detail: str) -> None:
+    """Log the first fallback for each ``reason``, or (reason ``"fused"``) the first fused call.
+
+    Kept out of the compiled graph: Dynamo would drop a logger call, so the line would never print.
+    Callers test ``reason in _seen`` first, which Dynamo guards on, so the graph break exists only until
+    the first call has run, after which the block recompiles without it.
+    """
+    if reason in _seen:
+        return
+    _seen.add(reason)
+    if reason == "fused":
+        logger.info("[PrimusFluxQkNormRope] dit_qk_norm_rope ran (first fused call: %s)", detail)
+    else:
+        logger.warning(
+            "[PrimusFluxQkNormRope] falling back to diffusers' attention processor: %s (%s)", reason, detail
+        )
 
 
 class PrimusFluxAttnProcessor(FluxAttnProcessor):
@@ -34,11 +61,16 @@ class PrimusFluxAttnProcessor(FluxAttnProcessor):
     def __call__(
         self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, image_rotary_emb=None
     ):
-        eps = fused_eps(attn, hidden_states, encoder_hidden_states, image_rotary_emb)
+        eps, why = fused_eps_reason(attn, hidden_states, encoder_hidden_states, image_rotary_emb)
         if eps is None or self.dit_qk_norm_rope is None:
+            reason, detail = why or ("op_missing", "PrimusFluxAttnProcessor.dit_qk_norm_rope is None")
+            if reason not in _seen:
+                _note(reason, detail)
             return super().__call__(
                 attn, hidden_states, encoder_hidden_states, attention_mask, image_rotary_emb
             )
+        if "fused" not in _seen:
+            _note("fused", f"hidden_states {tuple(hidden_states.shape)} {hidden_states.dtype}, eps {eps}")
         cos, sin = image_rotary_emb
         dual = encoder_hidden_states is not None
         projections = [attn.to_qkv] + ([attn.to_added_qkv] if dual else [])
