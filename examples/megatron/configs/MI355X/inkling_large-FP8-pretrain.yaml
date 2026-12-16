@@ -4,31 +4,29 @@ exp_name: ${PRIMUS_EXP_NAME:inkling_large-FP8-pretrain}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
 # Inkling (Large), full 66 layers (2 dense + 64 MoE, 947 B total / 41 B
-# active) on 16 MI355X nodes in FP8 tensorwise, with Primus-Turbo's DeepEP and
-# RMSNorm and Transformer Engine's GEMMs: the Turbo and FP8 settings of
-# inkling_large_6L-FP8-pretrain.yaml at full depth, with use_turbo_grouped_gemm
-# and use_turbo_gemm off. Needs Primus-Turbo 0.6 or later (rocm/primus:v26.9).
+# active) on 16 MI355X nodes in FP8 tensorwise: Primus-Turbo's DeepEP, RMSNorm
+# and FP8 grouped GEMM (FlyDSL kernels) for the routed experts, Transformer
+# Engine's GEMMs elsewhere and TE's fused cross-entropy. Needs Primus-Turbo 0.6
+# or later (rocm/primus:v26.9).
 #
 # PP=16 across nodes (one stage per node) x EP=8 inside each node, so the
 # expert all-to-all (DeepEP) never leaves a node and dense weights are
 # data-parallel 8 ways. Each GPU holds 1/8 of the experts of its stage's MoE
-# layers. Stage split 3/3/3/3/3, 4/4/4/4/4, 5/5/5/5, 6, 5 (+ LM head): under
-# 1F1B stage r holds 16 - r microbatches, so the early stages get fewer layers.
-# The fullest stage, stage 14, peaked at 280 of 288 GiB per GPU; if a stage
-# runs out of memory, use recompute_granularity: selective with
-# recompute_modules: [layernorm, moe_act].
+# layers. A pipeline's step waits for its slowest stage, and the LM head and
+# loss on the last stage cost about two layers: the split is 4 layers (+ the
+# embedding) on stages 0-11, 5 on stages 12-14 and 3 (+ LM head) on stage 15.
+# Under 1F1B stage r holds 16 - r micro-batches in flight, each about 1.9 GB
+# a layer, so the extra layers go to the late stages. The fullest stage, stage
+# 1, peaked at 249 of 288 GiB per GPU (allocator reserved); if a stage runs out
+# of memory, use recompute_granularity: selective with recompute_modules:
+# [layernorm, moe_act].
 #
-# On 16 nodes the first step took 11 minutes and the median step 48.50 s, so
-# the 50 steps take under an hour.
-#
-# For long training runs, switch to Turbo's FP8 GEMMs, whose expert GEMMs are
-# FlyDSL kernels: set use_turbo_grouped_gemm and use_turbo_gemm to
-# ${PRIMUS_TURBO:true} and distributed_timeout_minutes to 300. On 16 nodes the
-# median step drops to 43.49 s, but the first step, which builds and autotunes
-# the FlyDSL kernels at each stage in turn, took 2 h 10 min, and stage 0
-# waited 2 h 3 min for its first gradient. Allow about 3 hours for 50 steps;
-# the faster steps make up for the first one after about 1,420 steps. The
-# fullest stage, stage 10, peaked at 285 of 288 GiB.
+# On 16 nodes (rocm/primus:v26.10.1) the median step took 15.35 s, 2,135
+# tokens/s/GPU. The first step took 7.3 minutes with FlyDSL's and Inductor's
+# kernel caches kept from earlier runs. On a cold cache the first step builds
+# and autotunes the FlyDSL expert GEMMs, stage after stage: with Turbo's FP8
+# GEMMs on every GEMM it took 2 h 10 min on 16 nodes, hence
+# distributed_timeout_minutes 300.
 #
 # Environment: the env block below sets TORCHINDUCTOR_COMPILE_THREADS=1, so
 # each rank runs its Inductor compiles in its own process. With a
@@ -74,7 +72,7 @@ modules:
       # parallel. Inkling rejects sequence and context parallelism, so TP=1.
       tensor_model_parallel_size: 1
       pipeline_model_parallel_size: 16
-      pipeline_model_parallel_layout: "Et*3|t*3|t*3|t*3|t*3|t*4|t*4|t*4|t*4|t*4|t*5|t*5|t*5|t*5|t*6|t*5,L"
+      pipeline_model_parallel_layout: "Et*4|t*4|t*4|t*4|t*4|t*4|t*4|t*4|t*4|t*4|t*4|t*4|t*5|t*5|t*5|t*3,L"
       expert_model_parallel_size: ${PRIMUS_EP:8}
       sequence_parallel: false
       use_distributed_optimizer: true
@@ -83,8 +81,8 @@ modules:
       # Deferring the LM-head wgrad buffers every microbatch's [seq, vocab]
       # output gradient on the last stage.
       defer_embedding_wgrad_compute: false
-      # 300 with Turbo's FP8 GEMMs: see the header.
-      distributed_timeout_minutes: 120
+      # The first step builds the FlyDSL expert GEMMs: see the header.
+      distributed_timeout_minutes: 300
 
       # data. NullTokenizer puts eod at id vocab_size: 200057 + eod = the
       # 200058 real Inkling tokens (padded to 200064).
@@ -115,14 +113,17 @@ modules:
       ckpt_format: torch_dist
       eval_iters: 0
 
-      # Turbo RMSNorm and DeepEP dispatcher; the expert and dense GEMMs are
-      # TE's (the header says how to switch to Turbo's). Inkling keeps its own
-      # attention core, and the LM head stays Megatron's. DeepEP stays inside a
-      # node at EP=8; it needs fp32 router probs and switches the dispatcher to
-      # flex. PRIMUS_TURBO=false turns Turbo off entirely (TE + alltoall).
+      # Turbo RMSNorm, DeepEP dispatcher and FP8 grouped GEMM for the routed
+      # experts; the dense GEMMs are TE's. Inkling keeps its own attention
+      # core, and the LM head stays Megatron's. DeepEP stays inside a node at
+      # EP=8; it needs fp32 router probs and switches the dispatcher to flex.
+      # PRIMUS_TURBO=false turns Turbo off entirely (TE + alltoall).
       enable_primus_turbo: ${PRIMUS_TURBO:true}
       use_turbo_attention: false
-      use_turbo_grouped_gemm: false
+      use_turbo_grouped_gemm: ${PRIMUS_TURBO:true}
+      # The grouped GEMM takes each expert's token count as it is: no TE
+      # FP8 padding around it, and no host sync per layer for the counts.
+      turbo_grouped_gemm_without_padding: ${PRIMUS_TURBO:true}
       use_turbo_deepep: ${PRIMUS_TURBO:true}
       # 64 CUs: 0.8% faster than the default 32 at EP 8 (16 is slower; 160 is about
       # the same as 64 and uses 2 GB more per GPU)
@@ -130,6 +131,10 @@ modules:
       use_turbo_rms_norm: ${PRIMUS_TURBO:true}
       use_turbo_gemm: false
       moe_router_dtype: fp32
+      # TE's fused cross-entropy, its backward writing the logits' gradient
+      # into the logits buffer: softmax in fp32, as Megatron's.
+      cross_entropy_loss_fusion: true
+      cross_entropy_fusion_impl: te
       moe_grouped_gemm: true
       moe_permute_fusion: false
 
