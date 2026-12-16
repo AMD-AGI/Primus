@@ -28,23 +28,80 @@ def test_rejects_mismatched_depth():
         FixedLoop(1, 2, 1, 2).layer_order(3)
 
 
-def tiny_models(backbone, visits):
+CPU_GRADIENT_BACKBONES = ("llama3", "qwen3", "llama4", "deepseek_v3")
+
+
+def tiny_models(backbone, visits, *, flex=False):
     torch = pytest.importorskip("torch")
     pytest.importorskip("torchtitan")
+    from torchtitan.config import JobConfig
+    from torchtitan.models.deepseek_v3 import DeepSeekV3Model, DeepSeekV3ModelArgs
+    from torchtitan.models.gpt_oss import GptOssModel, GptOssModelArgs
     from torchtitan.models.llama3.model.args import TransformerModelArgs
     from torchtitan.models.llama3.model.model import Transformer
+    from torchtitan.models.llama4.model.args import (
+        TransformerModelArgs as Llama4ModelArgs,
+    )
+    from torchtitan.models.llama4.model.model import Transformer as Llama4Transformer
+    from torchtitan.models.moe import MoEArgs
     from torchtitan.models.qwen3.model.args import Qwen3ModelArgs
     from torchtitan.models.qwen3.model.model import Qwen3Model
 
-    from primus.backends.torchtitan.models.fixed_loop import LoopedLlama3, LoopedQwen3
+    from primus.backends.torchtitan.models.fixed_loop import (
+        LoopedDeepSeekV3,
+        LoopedGptOss,
+        LoopedLlama3,
+        LoopedLlama4,
+        LoopedQwen3,
+    )
 
     common = {"dim": 32, "n_layers": 4, "n_heads": 4, "n_kv_heads": 2, "vocab_size": 32, "max_seq_len": 16}
     if backbone == "llama3":
         args = TransformerModelArgs(**common, multiple_of=8)
         base_cls, loop_cls = Transformer, LoopedLlama3
-    else:
+    elif backbone == "qwen3":
         args = Qwen3ModelArgs(**common, head_dim=8, hidden_dim=64, enable_weight_tying=True)
         base_cls, loop_cls = Qwen3Model, LoopedQwen3
+    else:
+        moe = MoEArgs(num_experts=4, top_k=2, use_grouped_mm=False, score_func="softmax", route_norm=True)
+        attn_type = "flex" if flex else "sdpa"
+        if backbone == "llama4":
+            args = Llama4ModelArgs(
+                **{**common, "n_heads": 2, "n_kv_heads": 1},
+                moe_args=moe,
+                multiple_of=8,
+                attn_type=attn_type,
+                every_n_layers_nope=2,
+                fixed_attn_block_size=2,
+            )
+            base_cls, loop_cls = Llama4Transformer, LoopedLlama4
+        elif backbone == "deepseek_v3":
+            common.pop("n_kv_heads")
+            args = DeepSeekV3ModelArgs(
+                **common,
+                inter_dim=64,
+                moe_inter_dim=32,
+                moe_args=moe,
+                n_dense_layers=1,
+                q_lora_rank=8,
+                kv_lora_rank=8,
+                qk_nope_head_dim=8,
+                qk_rope_head_dim=8,
+                v_head_dim=16,
+                attn_type=attn_type,
+            )
+            job = JobConfig()
+            job.training.seq_len = common["max_seq_len"]
+            args.update_from_config(job)
+            base_cls, loop_cls = DeepSeekV3Model, LoopedDeepSeekV3
+        else:
+            moe.num_shared_experts = 0
+            moe.gate_bias = True
+            moe.score_before_experts = False
+            args = GptOssModelArgs(
+                **common, moe_args=moe, moe_inter_dim=32, head_dim=16, rope_factor=1.0, sliding_window_size=2
+            )
+            base_cls, loop_cls = GptOssModel, LoopedGptOss
     stock = base_cls(args)
     loop_args = deepcopy(args)
     loop_args.fixed_loop = FixedLoop(1, 2, 1, visits)
@@ -56,16 +113,51 @@ def tiny_models(backbone, visits):
     return torch, stock, looped
 
 
-@pytest.mark.parametrize("backbone", ["llama3", "qwen3"])
-def test_one_visit_matches_stock(backbone):
-    torch, stock, looped = tiny_models(backbone, 1)
+def attention_inputs(model, tokens):
+    if model.model_args.attn_type == "flex":
+        return {"attention_masks": model.get_attention_masks(tokens, tokenizer=None)}
+    return {}
+
+
+def cpu_models(backbone, visits, monkeypatch):
+    torch, stock, looped = tiny_models(backbone, visits)
+    if backbone in ("llama4", "deepseek_v3", "gpt_oss"):
+        # TorchTitan passes integer expert indices to histc, supported on GPU.
+        histc = torch.histc
+
+        def cpu_histc(values, *args, **kwargs):
+            if not values.is_floating_point():
+                return histc(values.float(), *args, **kwargs).to(values.dtype)
+            return histc(values, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "histc", cpu_histc)
+    if backbone == "gpt_oss":
+        from torchtitan.models import attention
+
+        monkeypatch.setattr(attention, "_compiled_create_block_mask", attention.create_block_mask)
+        monkeypatch.setattr(
+            attention.FlexAttentionWrapper, "_compiled_flex_attn", staticmethod(attention.flex_attention)
+        )
+        stock.float()
+        looped.float()
+    return torch, stock, looped
+
+
+@pytest.mark.parametrize("backbone", CPU_GRADIENT_BACKBONES)
+def test_one_visit_matches_stock(backbone, monkeypatch):
+    torch, stock, looped = cpu_models(backbone, 1, monkeypatch)
     inputs = torch.tensor([[1, 4, 7, 9], [2, 5, 8, 10]])
     targets = torch.roll(inputs, shifts=-1, dims=1).flatten()
     for model in (stock, looped):
-        output = model(inputs)
+        output = model(inputs, **attention_inputs(model, inputs))
         torch.nn.functional.cross_entropy(output.flatten(0, 1), targets).backward()
     assert stock.state_dict().keys() == looped.state_dict().keys()
-    torch.testing.assert_close(looped(inputs), stock(inputs), atol=0, rtol=0)
+    torch.testing.assert_close(
+        looped(inputs, **attention_inputs(looped, inputs)),
+        stock(inputs, **attention_inputs(stock, inputs)),
+        atol=0,
+        rtol=0,
+    )
     for name, parameter in looped.named_parameters():
         torch.testing.assert_close(parameter.grad, stock.get_parameter(name).grad, atol=0, rtol=0)
     for model in (stock, looped):
@@ -73,10 +165,19 @@ def test_one_visit_matches_stock(backbone):
     torch.testing.assert_close(looped.state_dict(), stock.state_dict(), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("backbone", ["llama3", "qwen3"])
+def test_gpt_oss_one_visit_preserves_attention_masks(monkeypatch):
+    torch, stock, looped = cpu_models("gpt_oss", 1, monkeypatch)
+    tokens = torch.tensor([[1, 4, 7, 9], [2, 5, 8, 10]])
+    with torch.no_grad():
+        masks = attention_inputs(stock, tokens)
+        torch.testing.assert_close(looped(tokens, **masks), stock(tokens, **masks), atol=0, rtol=0)
+    assert stock.state_dict().keys() == looped.state_dict().keys()
+
+
+@pytest.mark.parametrize("backbone", CPU_GRADIENT_BACKBONES)
 @pytest.mark.parametrize("visits", [2, 3])
-def test_shared_gradients_match_independent_visits(backbone, visits):
-    torch, stock, looped = tiny_models(backbone, visits)
+def test_shared_gradients_match_independent_visits(backbone, visits, monkeypatch):
+    torch, stock, looped = cpu_models(backbone, visits, monkeypatch)
     inputs = torch.tensor([[1, 4, 7, 9], [2, 5, 8, 10]])
     targets = torch.roll(inputs, shifts=-1, dims=1).flatten()
     order = [0] + [1, 2] * visits + [3]
@@ -85,7 +186,8 @@ def test_shared_gradients_match_independent_visits(backbone, visits):
         layer.register_forward_hook(lambda module, args, output: executed.append(id(module)))
         for layer in looped.layers.values()
     ]
-    actual = looped(inputs)
+    model_inputs = attention_inputs(stock, inputs)
+    actual = looped(inputs, **model_inputs)
     for handle in handles:
         handle.remove()
     assert executed == [id(looped.layers[str(index)]) for index in order]
@@ -98,10 +200,14 @@ def test_shared_gradients_match_independent_visits(backbone, visits):
     oracle_blocks = [
         deepcopy(stock.layers[str(index)]) if index in (1, 2) else stock.layers[str(index)] for index in order
     ]
-    rope = getattr(stock, looped._rope_buffer_name)
+    if backbone == "gpt_oss":
+        block_inputs = (stock.rope_cache, model_inputs["attention_masks"])
+    else:
+        rope = getattr(stock, looped._rope_buffer_name)
+        block_inputs = (rope, model_inputs.get("attention_masks"), None)
     hidden = stock.tok_embeddings(inputs)
     for block in oracle_blocks:
-        hidden = block(hidden, rope, attention_masks=None, positions=None)
+        hidden = block(hidden, *block_inputs)
     expected = stock.output(stock.norm(hidden))
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     for logits in (actual, expected):
@@ -131,7 +237,17 @@ def test_shared_gradients_match_independent_visits(backbone, visits):
     torch.testing.assert_close(optimizers[0].state_dict(), optimizers[1].state_dict(), atol=1e-6, rtol=1e-5)
 
 
-def test_train_spec_registration_preserves_backbone_and_validates_effective_depth():
+@pytest.mark.parametrize(
+    ("backbone", "flavor"),
+    [
+        ("llama3", "8B"),
+        ("qwen3", "0.6B"),
+        ("llama4", "17bx16e_irope"),
+        ("deepseek_v3", "16B"),
+        ("gpt_oss", "20b"),
+    ],
+)
+def test_train_spec_registration_preserves_backbone_and_validates_effective_depth(backbone, flavor):
     pytest.importorskip("torchtitan")
     from torchtitan.config import JobConfig
     from torchtitan.protocols.train_spec import get_train_spec
@@ -139,8 +255,8 @@ def test_train_spec_registration_preserves_backbone_and_validates_effective_dept
     from primus.backends.torchtitan.fixed_loop import configure_fixed_loop
 
     job = JobConfig()
-    job.model.name = "llama3"
-    job.model.flavor = "debugmodel"
+    job.model.name = backbone
+    job.model.flavor = flavor
     job.compile.enable = False
     job.activation_checkpoint.mode = "none"
     stock = get_train_spec(job.model.name)
@@ -155,17 +271,20 @@ def test_train_spec_registration_preserves_backbone_and_validates_effective_dept
 
     adapted, contract = configure_fixed_loop(job, apply_model_args_overrides=use_tiny_depth)
     loop_spec = get_train_spec(adapted.model.name)
-    assert job.model.name == "llama3"
-    assert contract == {"backbone": "llama3", "flavor": "debugmodel", **job.loop}
-    assert loop_spec.model_args["debugmodel"].n_layers == 4
-    assert stock.model_args["debugmodel"].n_layers != 4
+    assert job.model.name == backbone
+    assert issubclass(loop_spec.model_cls, stock.model_cls)
+    assert contract == {"backbone": backbone, "flavor": flavor, **job.loop}
+    assert loop_spec.model_args[flavor].n_layers == 4
+    assert stock.model_args[flavor].n_layers != 4
     assert loop_spec.parallelize_fn is stock.parallelize_fn
     assert loop_spec.build_loss_fn is stock.build_loss_fn
     assert loop_spec.state_dict_adapter is stock.state_dict_adapter
 
-    job.parallelism.pipeline_parallel_degree = 2
-    with pytest.raises(ValueError, match="pipeline_parallel_degree"):
-        configure_fixed_loop(job, apply_model_args_overrides=use_tiny_depth)
+    for axis in ("pipeline_parallel_degree", "expert_parallel_degree"):
+        setattr(job.parallelism, axis, 2)
+        with pytest.raises(ValueError, match=axis):
+            configure_fixed_loop(job, apply_model_args_overrides=use_tiny_depth)
+        setattr(job.parallelism, axis, 1)
 
 
 def test_checkpoint_contract_rejects_different_schedule(tmp_path):

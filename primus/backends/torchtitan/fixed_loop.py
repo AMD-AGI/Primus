@@ -17,20 +17,34 @@ def configure_fixed_loop(job_config, *, apply_model_args_overrides=None):
 
     from torchtitan.protocols import train_spec
 
-    from primus.backends.torchtitan.models.fixed_loop import LoopedLlama3, LoopedQwen3
+    from primus.backends.torchtitan.models.fixed_loop import (
+        LoopedDeepSeekV3,
+        LoopedGptOss,
+        LoopedLlama3,
+        LoopedLlama4,
+        LoopedQwen3,
+    )
 
     loop = FixedLoop(**config)
     model = job_config.model
-    variants = {"llama3": LoopedLlama3, "qwen3": LoopedQwen3}
+    variants = {
+        "deepseek_v3": LoopedDeepSeekV3,
+        "gpt_oss": LoopedGptOss,
+        "llama3": LoopedLlama3,
+        "llama4": LoopedLlama4,
+        "qwen3": LoopedQwen3,
+    }
     if model.name not in variants:
-        raise ValueError("Fixed loops support llama3 and dense qwen3")
+        raise ValueError(f"Fixed loops support these TorchTitan models: {', '.join(variants)}")
     parallelism = job_config.parallelism
     for axis in ("pipeline", "tensor", "context", "expert", "expert_tensor"):
         field = f"{axis}_parallel_degree"
         if getattr(parallelism, field) != 1:
             raise ValueError(f"Fixed loops require parallelism.{field}=1")
     if job_config.training.mixed_precision_param != "bfloat16" or job_config.training.dtype != "float32":
-        raise ValueError("Fixed loops require float32 parameters with bfloat16 mixed precision")
+        raise ValueError(
+            "Fixed loops require training.dtype=float32 and training.mixed_precision_param=bfloat16"
+        )
     if set(model.converters) - {"primus_turbo"}:
         raise ValueError("Fixed loops support only the primus_turbo model converter")
     if job_config.compile.enable or job_config.training.enable_cpu_offload:
@@ -49,7 +63,7 @@ def configure_fixed_loop(job_config, *, apply_model_args_overrides=None):
     model_args = deepcopy(base_spec.model_args[model.flavor])
     if apply_model_args_overrides is not None:
         apply_model_args_overrides(model_args, job_config)
-    if getattr(model_args, "moe_enabled", False):
+    if base_name == "qwen3" and model_args.moe_enabled:
         raise ValueError("Fixed-loop Qwen3 requires a dense flavor")
     loop.layer_order(model_args.n_layers)
     model_args.fixed_loop = loop
