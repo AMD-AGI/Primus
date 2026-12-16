@@ -11,6 +11,7 @@ TorchTitanPretrainTrainer: Primus wrapper for TorchTitan pre-training.
 from typing import Any, Optional
 
 from primus.backends.torchtitan.config_utils import build_job_config_from_namespace
+from primus.backends.torchtitan.fixed_loop import configure_fixed_loop
 from primus.core.trainer.base_trainer import BaseTrainer
 
 
@@ -41,8 +42,18 @@ class TorchTitanPretrainTrainer(BaseTrainer):
     def init(self):
         from torchtitan.train import Trainer  # type: ignore[import]
 
+        from primus.backends.torchtitan.fixed_loop_trainer import (
+            FixedLoopTrainer,
+            guard_stock_checkpoint_load,
+        )
+
         job_config = build_job_config_from_namespace(self.backend_args)
-        self._trainer = Trainer(job_config)
+        job_config, loop_contract = configure_fixed_loop(job_config)
+        if loop_contract is None:
+            self._trainer = Trainer(job_config)
+            guard_stock_checkpoint_load(self._trainer.checkpointer)
+        else:
+            self._trainer = FixedLoopTrainer(job_config, loop_contract)
 
     def train(self):
         if self._trainer is None:
