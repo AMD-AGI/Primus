@@ -7,15 +7,15 @@
 """Create the communicators of Megatron's NCCL process groups on first use (``nccl_lazy_init``).
 
 Megatron's ``initialize_model_parallel`` creates about twenty NCCL process groups, and a run
-communicates on a few of them. Up to PyTorch 2.16 a group's communicator was created at the
-group's first collective. PyTorch 2.17's NCCL backend creates it when the group is created,
+communicates on a few of them. PyTorch 2.14's NCCL backend creates a group's communicator at
+the group's first collective. PyTorch 2.17's NCCL backend creates it when the group is created,
 unless the group's ``pg_options.lazy_init`` is set. On gfx1250 one RCCL communicator holds
 about 2.1 GiB of device memory (3.6 GiB in ``torch.cuda.mem_get_info``), so a run on
 PyTorch 2.17 keeps tens of GiB for communicators it never uses.
 
 This patch wraps ``megatron.core.parallel_state.create_group`` and sets ``lazy_init`` on the
 options of every NCCL group created through it: the communicator is created at the group's
-first collective, as before PyTorch 2.17. The default group of ``init_process_group``, groups
+first collective, as on PyTorch 2.14. The default group of ``init_process_group``, groups
 created elsewhere and groups of other backends (gloo, mpi) are left as they are.
 
 ``nccl_lazy_init``: ``null`` (default) is on for gfx1250 only, ``true`` on for every GPU,
