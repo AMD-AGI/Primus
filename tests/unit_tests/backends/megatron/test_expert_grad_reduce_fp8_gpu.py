@@ -85,7 +85,22 @@ def test_fused_kernels_match_reference(fmt, block):
         sub = {"e4m3": 2.0**-9, "e5m2": 2.0**-16}[fmt]
         err = (a - exact).abs() - (ulp * exact.abs() + sub) * 1.01
         assert (err <= 0).all(), (a[err > 0][:6], exact[err > 0][:6])
-        assert abs(((a - exact) * exact.sign()).sum() / exact.abs().sum()) < 2e-3  # no shrink toward zero
+        # No shrink toward zero: the codes' signed relative error, sum((a - exact) * sign) / sum|exact|,
+        # against the same statistic of the reference quantize (PyTorch's round-to-nearest-even cast)
+        # on the same values. Round-to-nearest is not unbiased on these heavy-tailed gradients: the
+        # values that round down onto a power of two span twice the width of those that round up
+        # onto it (the code step doubles there), so the statistic itself sits below zero (about
+        # -2e-3 for e5m2 here). That is the format's expected bias, not a fault. The difference must
+        # stay within 4 standard errors of the statistic, estimated from the sample (sqrt(n) * std of
+        # the per-element signed error over sum|exact|; about 7e-4 for e5m2 and 3e-4 for e4m3 at
+        # block 1024): a real shrink, a scale off by 1 % or a truncating conversion, moves it by 1e-2
+        # or more.
+        b = ref[:, :chunk].view(dtype).float()
+        d = (a - exact) * exact.sign()
+        den = exact.abs().sum()
+        bias, ref_bias = d.sum() / den, ((b - exact) * exact.sign()).sum() / den
+        se = d.numel() ** 0.5 * d.std() / den
+        assert abs(bias - ref_bias) <= 4 * se, (bias.item(), ref_bias.item(), se.item())
     for r in range(world):  # rank r receives row r of every rank's send buffer
         recv = torch.stack([sends[i][r] for i in range(world)])
         got = torch.empty(chunk, dtype=torch.bfloat16, device="cuda")
@@ -94,7 +109,24 @@ def test_fused_kernels_match_reference(fmt, block):
         impl.dequantize_sum_into(
             ref, recv[:, :chunk].view(dtype), recv[:, soff:].view(torch.float32), block, world
         )
-        torch.testing.assert_close(got.float(), ref.float(), rtol=2**-7, atol=1e-12)
+        # The fused sum against the reference, element by element. Both add the same G FP32 terms
+        # (code times scale) in rank order, but may round differently (a fused multiply-add, the
+        # product's rounding), and a cancelling sum magnifies that relative to its value. Each is
+        # within gamma_G * sum|term| of the exact sum (Higham's bound for G products and G - 1 adds,
+        # gamma_n = n u / (1 - n u), u = 2^-24), so they differ by at most k = 2 times that, over
+        # the divisor (a power of two, exact); the BFloat16 store then rounds each to nearest, half
+        # a BFloat16 step each, so one step of the larger. A wrong scale, a missing rank or term, or
+        # a sum not in FP32 is off by about a term, far beyond this.
+        terms = recv[:, :chunk].view(dtype).float() * (
+            recv[:, soff:].view(torch.float32).repeat_interleave(block, dim=1)[:, :chunk]
+        )
+        u = 2.0**-24
+        gamma = world * u / (1 - world * u)
+        top = torch.maximum(got.float().abs(), ref.float().abs())
+        bf16_step = torch.exp2(torch.floor(torch.log2(top.clamp_min(torch.finfo(torch.bfloat16).tiny))) - 7)
+        bound = 2 * gamma * terms.abs().sum(0) / world + bf16_step
+        diff = (got.float() - ref.float()).abs()
+        assert (diff <= bound).all(), (diff[diff > bound][:6], bound[diff > bound][:6])
         exact = torch.stack([g[r * chunk : (r + 1) * chunk].float() for g in grads]).sum(0) / world
         rel = ((got.float() - exact).norm() / exact.norm()).item()
         assert rel < {"e4m3": 0.05, "e5m2": 0.1}[fmt], rel
