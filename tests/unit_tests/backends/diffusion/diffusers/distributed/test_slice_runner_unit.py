@@ -824,3 +824,58 @@ def test_a_runner_points_the_models_bare_parameter_at_the_chunks_after_set_up_an
         assert {n: id(p) for n, p in model.named_parameters()} == {
             n: id(p) for n, p in runner.named_parameters()
         }
+
+
+def test_use_recording_replays_another_recording_from_the_next_step_and_checks_it(world_of_one):
+    """A trainer takes the recording of each step of the real run: ``use_recording`` swaps the replayed tensors between steps."""
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+        slice_worker as sw,
+    )
+
+    spec = _wan_spec()
+    sw._load_options(spec)
+    cfg = sr.SliceConfig.from_mapping(
+        dict(
+            pp=2,
+            V=1,
+            rank=1,
+            schedule="1f1b",
+            microbatches=4,
+            neighbours={"mode": "replay", "path": "unused"},
+        )
+    )
+    model = sw._build(spec, cfg)
+    meta = sw._carry_meta(spec)
+
+    def recording(seed, rank=1, shapes=None):
+        syn = sr.SyntheticNeighbours(shapes or meta, seed)
+        rec = sr.Recording(2, 1, rank, "1f1b", 4)
+        for mb in range(4):
+            rec.forward[(1, mb)] = syn.recv_forward(1, mb)
+        return rec
+
+    one, two = recording(1), recording(2)
+    runner = sr.SliceRunner(cfg, model, loss_fn=sw.loss_fn, recording=one)
+    arg_mbs, kwarg_mbs = sw._inputs(spec, model, cfg)
+    first = runner.step(arg_mbs, kwarg_mbs)
+    runner.use_recording(two)
+    assert runner._recording is two and runner.neighbours.recording is two
+    second = runner.step(arg_mbs, kwarg_mbs)
+    again = runner.step(arg_mbs, kwarg_mbs)
+    loss = lambda r: [float(r.losses[i]) for i in sorted(r.losses)]  # noqa: E731
+    assert loss(first) != loss(second) and loss(second) == loss(
+        again
+    )  # the second step ran on the second recording
+    with pytest.raises(ValueError, match="recording is of"):
+        runner.use_recording(recording(3, rank=0))
+    wider = tuple((tuple(shape[:-1]) + (shape[-1] + 1,), dtype) for shape, dtype in meta)
+    with pytest.raises(ValueError, match="the stages were made for"):
+        runner.use_recording(recording(4, shapes=wider))
+    assert runner._recording is two  # a refused recording changes nothing
+    synthetic = sr.SliceRunner(
+        sr.SliceConfig.from_mapping(dict(pp=2, V=1, rank=1, schedule="1f1b", microbatches=4)),
+        sw._build(spec, cfg),
+        carry_meta=meta,
+    )
+    with pytest.raises(ValueError, match="needs neighbours: replay"):
+        synthetic.use_recording(one)

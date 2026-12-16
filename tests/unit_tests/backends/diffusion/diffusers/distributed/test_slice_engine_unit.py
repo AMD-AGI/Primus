@@ -35,7 +35,7 @@ VIRTUAL = dict(
     rank=1,
     schedule="1f1b",
     microbatches=4,
-    neighbours={"mode": "replay", "path": "rec_{pp_rank}_{dp_rank}.pt"},
+    neighbours={"mode": "replay", "path": "rec_{pp_rank}_{dp_rank}_s{step}.pt"},
     timing="free",
 )
 
@@ -152,7 +152,7 @@ def test_the_runs_a_stage_cannot_do_are_refused_for_a_slice_alike(kw, section, m
 
 
 def test_a_slice_does_not_record_a_pipeline():
-    _load({}, pp={"record_pipeline": "x_{dp_rank}.pt"})
+    _load({}, pp={"record_pipeline": "x_{dp_rank}_{step}.pt"})
     with pytest.raises(ValueError, match="record_pipeline records a real pipeline"):
         _validate()
 
@@ -161,20 +161,34 @@ def test_the_record_keys_need_a_pipeline_or_a_slice():
     options.load({"primus_diffusion_pp": {"record_actions": "a_{dp_rank}.jsonl"}})
     with pytest.raises(ValueError, match="record_actions set without pipeline parallelism"):
         _validate()
-    options.load({"primus_diffusion_pp": {"record_pipeline": "r.pt", "schedule": "gpipe"}})
+    options.load({"primus_diffusion_pp": {"record_pipeline": "r_{step}.pt", "schedule": "gpipe"}})
     with pytest.raises(ValueError, match="record_pipeline records a .* 1f1b pipeline"):
         _validate(pp=2, grad_accum=2)
+
+
+def test_one_real_run_does_not_record_the_pipeline_and_its_times_together():
+    """The replay recording copies the received tensors inside the timed forward and backward calls."""
+    options.load(
+        {"primus_diffusion_pp": {"record_pipeline": "r_{step}.pt", "record_actions": "a_{pp_rank}.jsonl"}}
+    )
+    with pytest.raises(ValueError, match="record_pipeline and .*record_actions in one run"):
+        _validate(pp=2, grad_accum=2)
+
+
+def test_the_replay_path_needs_the_step_and_a_path():
+    _load({"neighbours": {"mode": "replay", "path": "rec_{pp_rank}_{dp_rank}.pt"}})
+    with pytest.raises(ValueError, match=r"neighbours.path .* needs \{step\}"):
+        _validate()
+    _load({"neighbours": "replay"})
+    with pytest.raises(ValueError, match="replay needs the recording"):
+        _validate()
 
 
 @pytest.mark.parametrize(
     "section,match",
     [
         ({"record_warmup_steps": -1}, "record_warmup_steps must be an integer >= 0"),
-        (
-            {"record_pipeline": "r.pt", "record_pipeline_step": 0},
-            "record_pipeline_step must be an integer >= 1",
-        ),
-        ({"record_pipeline_step": 2}, "record_pipeline_step is set without"),
+        ({"record_pipeline": "r.pt"}, r"needs \{step\}"),
         ({"record_actions": 3}, "must be a path"),
     ],
 )
@@ -190,21 +204,14 @@ def test_the_record_keys_are_declared_and_off_by_default():
             "primus_diffusion_pp": {
                 "record_actions": "a",
                 "record_warmup_steps": 1,
-                "record_pipeline": "b",
-                "record_pipeline_step": 2,
+                "record_pipeline": "b_{step}",
             }
         }
     )
     assert options.undeclared() == []
     options.load({})
     cfg = ar.RecordConfig.from_options()
-    assert (cfg.actions, cfg.pipeline, cfg.warmup_steps, cfg.pipeline_step, cfg.enabled) == (
-        None,
-        None,
-        1,
-        1,
-        False,
-    )
+    assert (cfg.actions, cfg.pipeline, cfg.warmup_steps, cfg.enabled) == (None, None, 1, False)
 
 
 # ------------------------------------------------------------------------------------------------ the hooks
@@ -344,6 +351,9 @@ def test_the_paths_are_filled_per_rank_and_a_shared_path_is_refused():
         ar.resolve_path("a_{pp_rank}", "record_actions", 0, 0, 2, 2)
     with pytest.raises(ValueError, match="only {pp_rank} and {dp_rank}"):
         ar.resolve_path("a_{host}", "record_actions", 0, 0, 1, 1)
+    # the step stays open for the file of each step
+    got = ar.resolve_path("a_{pp_rank}_{dp_rank}_s{step}.pt", "record_pipeline", 1, 0, 2, 2, keep=("step",))
+    assert got == "a_1_0_s{step}.pt" and got.format(step=3) == "a_1_0_s3.pt"
 
 
 def _times(step):
@@ -471,3 +481,218 @@ def test_the_record_file_is_one_json_object_per_line(tmp_path):
     with open(path) as f:
         lines = [json.loads(line) for line in f]
     assert len(lines) == 2 and lines[0]["version"] == ar.VERSION
+
+
+# ------------------------------------------------------------------------------------------------ the header names the run's schedule
+
+
+def _mesh(dp_rank=0, dp_size=1, ep=1):
+    return types.SimpleNamespace(
+        dp_rank=dp_rank, dp_size=dp_size, dims=types.SimpleNamespace(ep=ep, pp=2), pp_rank=0
+    )
+
+
+@pytest.mark.parametrize("schedule", ["1f1b", "gpipe"])
+def test_the_record_header_of_a_real_pipeline_names_the_schedule_it_ran(tmp_path, schedule):
+    from primus.backends.diffusion.diffusers.distributed.pp import PipelineEngine
+
+    options.load(
+        {
+            "primus_diffusion_pp": {
+                "schedule": schedule,
+                "record_actions": str(tmp_path / "a_{pp_rank}_{dp_rank}.jsonl"),
+            }
+        }
+    )
+    engine = PipelineEngine.__new__(PipelineEngine)
+    engine.config = types.SimpleNamespace(device="cpu")
+    engine.pp_config = types.SimpleNamespace(schedule=schedule)
+    engine._microbatches = 4
+    engine._pmesh = lambda: _mesh()
+    records = engine._make_records()
+    header, _ = ar.read_action_record(records.actions.path)
+    assert header["schedule"] == schedule and header["source"] == "engine"
+
+
+# ------------------------------------------------------------------------------------------------ the real side's recorder
+
+
+class _Carry:
+    """A tensor stand-in that is 'on the device': ``clone`` stays there, ``cpu`` leaves it."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def detach(self):
+        return self
+
+    def clone(self):
+        return _Carry(self.value)
+
+    def cpu(self):
+        return ("host", self.value)
+
+
+class _RecordedStage(_Stage):
+    def __init__(self, index, make):
+        super().__init__(index)
+        self.make, self.n = make, 0
+
+    def backward_weight_one_chunk(self, chunk_id, last_backward=False):
+        return None
+
+    def _retrieve_recv_activations(self, chunk_id):
+        self.n += 1
+        return (self.make(self.n),)
+
+    def _retrieve_recv_grads(self, chunk_id):
+        self.n += 1
+        return (None, self.make(-self.n))
+
+
+def _records(tmp_path, warmup, stage, **kw):
+    options.load(
+        {
+            "primus_diffusion_pp": {
+                "record_pipeline": str(tmp_path / "p_{pp_rank}_{dp_rank}_s{step}.pt"),
+                "record_warmup_steps": warmup,
+            }
+        }
+    )
+    records = ar.EngineRecords(ar.RecordConfig.from_options(), _mesh(0, 2, 2), 1, 2, 2, "cpu", "engine", **kw)
+    records.attach(stage, types.SimpleNamespace(_loss_fn=None))
+    return records
+
+
+def test_the_real_recorder_keeps_no_device_tensor_once_the_step_has_run(tmp_path):
+    """The recorded step is copied to the host and the recorder's device clones are dropped: the stage does not carry the recorded
+    step's tensors (a micro-batch's activation and gradient each) in its memory for the rest of the run."""
+    stage = _RecordedStage(1, _Carry)
+    records = _records(tmp_path, 0, stage)
+    records.begin_step()
+    stage._retrieve_recv_activations(0)
+    stage._retrieve_recv_grads(0)
+    assert (
+        len(records.recorder.rec.forward) == 1 and len(records.recorder.rec.backward) == 1
+    )  # on the device during the step
+    records.end_schedule()
+    assert not records.recorder.rec.forward and not records.recorder.rec.backward  # dropped
+    snap = records._snapshot
+    assert snap.forward[(1, 0)] == (("host", 1),) and snap.backward[(1, 0)] == (None, ("host", -2))
+    assert (snap.step, snap.dp_size, snap.ep) == (1, 2, 2)
+
+
+def test_the_real_recorder_writes_one_file_per_step_after_the_warm_up(tmp_path):
+    stage = _RecordedStage(1, lambda n: torch.full((2,), float(n)))
+    records = _records(tmp_path, 1, stage)
+    for step in (1, 2, 3):
+        records.begin_step()
+        stage._retrieve_recv_activations(0)
+        stage._retrieve_recv_grads(0)
+        records.end_schedule()
+        records.end_step(torch.tensor(float(step)))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["p_1_0_s2.pt", "p_1_0_s3.pt"]  # step 1 is warm-up
+    for step in (2, 3):
+        rec = sr.Recording.load(str(tmp_path / f"p_1_0_s{step}.pt"))
+        assert (rec.step, rec.dp_size, rec.ep, rec.grad_norm_sq) == (step, 2, 2, float(step))
+        assert set(rec.forward) == {(1, 0)} and rec.backward[(1, 0)][0] is None
+    # a step is its own: the tensors of step 3 are not step 2's
+    two, three = (sr.Recording.load(str(tmp_path / f"p_1_0_s{s_}.pt")) for s_ in (2, 3))
+    assert not torch.equal(two.forward[(1, 0)][0], three.forward[(1, 0)][0])
+    assert not records.recorder.rec.forward
+
+
+# ------------------------------------------------------------------------------------------------ the slice replays the recording of its own step
+
+
+def _replay_engine(tmp_path, dp_size=2, ep=1):
+    engine = se.SliceEngine.__new__(se.SliceEngine)
+    engine.slice_config = sr.SliceConfig.from_mapping(
+        dict(
+            VIRTUAL, neighbours={"mode": "replay", "path": str(tmp_path / "r_{pp_rank}_{dp_rank}_s{step}.pt")}
+        )
+    )
+    engine._replay_path, engine._prefetched, engine._pool = None, None, None
+    engine._pmesh = lambda: _mesh(0, dp_size, ep)
+    return engine
+
+
+def _write(tmp_path, step, says_step=None):
+    """The file of ``step``; it says it is of ``says_step`` when that is given (a mislabelled file)."""
+    says = step if says_step is None else says_step
+    rec = sr.Recording(2, 1, 1, "1f1b", 4, {(1, 0): (torch.full((2,), float(step)),)}, {}, 1.0, says, 2, 1)
+    rec.save(str(tmp_path / f"r_1_0_s{step}.pt"))
+
+
+def test_a_slice_step_replays_the_recording_of_the_real_step_with_its_number(tmp_path, monkeypatch):
+    lines = []
+    monkeypatch.setattr(se, "_log_rank_0", lines.append)
+    for step in (1, 2, 3):
+        _write(tmp_path, step)
+    engine = _replay_engine(tmp_path)
+    got = [float(engine._recording_for(step).forward[(1, 0)][0][0]) for step in (1, 2, 3)]
+    assert got == [1.0, 2.0, 3.0]  # not step 1's at every step
+    assert (
+        len(lines) == 1
+        and "step n replays" in lines[0]
+        and "step without a recording is an error" in lines[0]
+    )
+    assert engine._prefetched is None  # step 4 has no file: nothing is read ahead
+
+
+def test_a_slice_step_without_a_recording_is_refused_and_names_the_step(tmp_path):
+    for step in (1, 2):
+        _write(tmp_path, step)
+    engine = _replay_engine(tmp_path)
+    engine._recording_for(1)
+    engine._recording_for(2)
+    with pytest.raises(
+        ValueError, match=r"no recording for step 3: .*r_1_0_s3.pt does not exist.*record_warmup_steps"
+    ):
+        engine._recording_for(3)
+
+
+def test_a_recording_of_another_step_or_another_data_layout_is_refused(tmp_path):
+    _write(tmp_path, 1, says_step=2)
+    with pytest.raises(ValueError, match="is the recording of step 2; step 1 was asked for"):
+        _replay_engine(tmp_path)._recording_for(1)
+    _write(tmp_path, 1)
+    with pytest.raises(ValueError, match="recorded at data-parallel size 2, this run has 4"):
+        _replay_engine(tmp_path, dp_size=4)._recording_for(1)
+    with pytest.raises(ValueError, match="recorded at expert-parallel size 1, this run has 2"):
+        _replay_engine(tmp_path, ep=2)._recording_for(1)
+    rec = sr.Recording(
+        2, 1, 1, "1f1b", 4, {(1, 0): (torch.ones(2),)}, {}, 1.0
+    )  # an older file: no step, no layout
+    rec.save(str(tmp_path / "r_1_0_s1.pt"))
+    assert _replay_engine(tmp_path, dp_size=4)._recording_for(1).step is None
+
+
+def test_the_replay_path_of_a_slice_shared_by_data_ranks_is_refused(tmp_path):
+    engine = _replay_engine(tmp_path)
+    engine.slice_config = sr.SliceConfig.from_mapping(
+        dict(VIRTUAL, neighbours={"mode": "replay", "path": str(tmp_path / "r_{pp_rank}_s{step}.pt")})
+    )
+    with pytest.raises(ValueError, match=r"put \{dp_rank\} in the path"):
+        engine._recording_for(1)
+
+
+def test_the_next_recording_is_read_ahead(tmp_path):
+    for step in (1, 2):
+        _write(tmp_path, step)
+    engine = _replay_engine(tmp_path)
+    engine._recording_for(1)
+    assert engine._prefetched is not None and engine._prefetched[0] == 2
+    assert float(engine._recording_for(2).forward[(1, 0)][0][0]) == 2.0
+
+
+def test_a_recording_keeps_its_step_and_layout_and_an_old_file_has_none(tmp_path):
+    rec = sr.Recording(2, 1, 0, "1f1b", 4, {(1, 0): (torch.ones(2),)}, {}, 3.5, 7, 2, 4)
+    rec.save(str(tmp_path / "a.pt"))
+    back = sr.Recording.load(str(tmp_path / "a.pt"))
+    assert (back.step, back.dp_size, back.ep) == (7, 2, 4)
+    blob = torch.load(str(tmp_path / "a.pt"), weights_only=True)
+    del blob["step"], blob["data_layout"]
+    torch.save(blob, str(tmp_path / "old.pt"))
+    old = sr.Recording.load(str(tmp_path / "old.pt"))
+    assert (old.step, old.dp_size, old.ep) == (None, None, None)

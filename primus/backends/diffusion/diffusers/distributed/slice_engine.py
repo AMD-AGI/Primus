@@ -18,6 +18,9 @@ aux-loss scale, the token-choice bias update (over the stage's data group), the 
 index of the rank (rank ``(k, s)`` of the slice reads what rank ``(k, s)`` of the real run reads). What it does not do: the pipeline's
 point-to-point traffic, the loss broadcast over the pipeline group (a slice that does not own the last stage reports no loss: ``nan``)
 and the gradient-norm all-reduce over it (``replay``: the recorded global norm of the real step; ``synthetic``: the local norm).
+``replay`` takes one recording per step: step ``n`` of the slice replays the tensors and the global norm of step ``n`` of the real run
+(``record_pipeline`` there, ``{step}`` in both paths), so every step it has a recording for equals the real stage's; a step without a
+recording is an error.
 
 Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay`` or ``synthetic``
 (``synthetic`` only for the rank that owns stage 0), ``timing: free``, no context or tensor parallelism, no hybrid sharding, ``dp_replicas:
@@ -26,9 +29,10 @@ Supported (everything else is refused at setup with a message): ``V: 1``, ``sche
 
 from __future__ import annotations
 
-import dataclasses
 import logging
-from typing import Any, Dict, Optional
+import os
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 
@@ -53,6 +57,7 @@ from primus.backends.diffusion.diffusers.distributed.pp import (
 )
 from primus.backends.diffusion.diffusers.distributed.slice_runner import (
     VIRTUAL_KEY,
+    Recording,
     SliceConfig,
     SliceRunner,
     chunk_named_parameters,
@@ -110,6 +115,16 @@ def validate_slice(
         refuse(f"schedule: {cfg.schedule} (the trainer runs the 1f1b schedule)")
     if cfg.neighbours == "traffic":
         refuse("neighbours: traffic")
+    if cfg.neighbours == "replay":
+        if cfg.replay_path is None:
+            raise ValueError(
+                f"{where}.neighbours: replay needs the recording: neighbours: {{mode: replay, path: ...}}"
+            )
+        if "{step}" not in cfg.replay_path:
+            raise ValueError(
+                f"{where}.neighbours.path {cfg.replay_path!r} needs {{step}}: the slice replays the recording of the real run's "
+                "own step at every step (the real run's record_pipeline path has it too)"
+            )
     if cfg.neighbours == "synthetic" and cfg.rank != 0:
         refuse(
             f"neighbours: synthetic for rank {cfg.rank} (it needs the carry shapes of a recording; use neighbours: replay)"
@@ -241,6 +256,10 @@ class SliceEngine(PipelineEngine):
         self.slice_config: SliceConfig = cfg
         self._runner: Optional[SliceRunner] = None
         self._norm_note_logged = False
+        self._slice_step = 0  #: steps run so far (1-based inside ``_run_schedule``): the step of the recording a replay takes
+        self._replay_path: Optional[str] = None  #: the replay path of this rank, ``{step}`` still open
+        self._prefetched: Optional[Tuple[int, Any]] = None  #: ``(step, future)`` of the next recording's read
+        self._pool: Optional[ThreadPoolExecutor] = None
 
     # ------------------------------------------------------------------ build
     def initialize(self) -> None:
@@ -299,32 +318,77 @@ class SliceEngine(PipelineEngine):
             self._microbatches,
             self.config.device,
             "slice",
+            s.schedule,
             ranks_over_pp=1,
         )
 
-    # ------------------------------------------------------------------ the step
-    def _build_runner(self) -> SliceRunner:
-        cfg = self.slice_config
+    # ------------------------------------------------------------------ the replayed recording
+    def _recording_for(self, step: int) -> Recording:
+        """The real run's recording of ``step`` (``neighbours: replay``): a slice step replays the recording of the real step with the
+        same number, tensors and global gradient norm. The read of the next step's file starts at once, off the step's critical path.
+        """
+        cfg, pm = self.slice_config, self._pmesh()
+        if self._replay_path is None:
+            from primus.backends.diffusion.diffusers.distributed.action_record import (
+                resolve_path,
+            )
+
+            self._replay_path = resolve_path(
+                cfg.replay_path,
+                f"{VIRTUAL_KEY}.neighbours.path",
+                cfg.rank,
+                pm.dp_rank,
+                1,
+                pm.dp_size,
+                keep=("step",),
+            )
+            _log_rank_0(
+                f"slice run (neighbours: replay): step n replays the boundary tensors and the global gradient norm of step n of the "
+                f"real run ({self._replay_path}); a step without a recording is an error"
+            )
+        pending, self._prefetched = self._prefetched, None
+        if pending is not None and pending[0] == step:
+            recording = pending[1].result()
+        else:
+            recording = self._read_recording(step)
+        if os.path.exists(self._replay_path.format(step=step + 1)):
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="slice-replay")
+            self._prefetched = (step + 1, self._pool.submit(self._read_recording, step + 1))
+        return recording
+
+    def _read_recording(self, step: int) -> Recording:
+        path = self._replay_path.format(step=step)
+        if not os.path.exists(path):
+            raise ValueError(
+                f"no recording for step {step}: {path} does not exist. A slice step replays the recording of the real run's step "
+                f"with the same number; the real run writes the steps after {SECTION}.record_warmup_steps (default 1; 0 records "
+                "step 1 as well), and a slice run of N steps needs N recordings"
+            )
+        recording = Recording.load(path)
+        if recording.step is not None and recording.step != step:
+            raise ValueError(f"{path} is the recording of step {recording.step}; step {step} was asked for")
         pm = self._pmesh()
-        if cfg.neighbours == "replay":
-            if cfg.replay_path is None:
+        for what, mine, theirs in (
+            ("data-parallel size", pm.dp_size, recording.dp_size),
+            ("expert-parallel size", int(pm.dims.ep), recording.ep),
+        ):
+            if theirs is not None and theirs != mine:
                 raise ValueError(
-                    f"{SECTION}.{VIRTUAL_KEY}.neighbours: replay needs the recording: neighbours: {{mode: replay, path: ...}}"
+                    f"{path} was recorded at {what} {theirs}, this run has {mine}: the replay would feed another data layout"
                 )
-            path = cfg.replay_path
-            try:
-                path = path.format(pp_rank=cfg.rank, dp_rank=pm.dp_rank)
-            except (KeyError, IndexError, ValueError) as exc:
-                raise ValueError(
-                    f"{SECTION}.{VIRTUAL_KEY}.neighbours.path {cfg.replay_path!r}: only {{pp_rank}} and {{dp_rank}} may be used in it ({exc})"
-                ) from exc
-            cfg = dataclasses.replace(cfg, replay_path=path)
+        return recording
+
+    # ------------------------------------------------------------------ the step
+    def _build_runner(self, recording: Optional[Recording]) -> SliceRunner:
+        cfg = self.slice_config
         return SliceRunner(
             cfg,
             self.module,
             loss_fn=self._loss_closure,
             device=self.config.device,
             group=_one_rank_group(),
+            recording=recording,
             chunks=getattr(self.module, CHUNKS_ATTR),
         )
 
@@ -341,9 +405,13 @@ class SliceEngine(PipelineEngine):
             self._factor = 1.0
         if self._records is not None:
             self._records.begin_step()
+        self._slice_step += 1
         try:
+            recording = self._recording_for(self._slice_step) if cfg.neighbours == "replay" else None
             if self._runner is None:
-                self._runner = self._build_runner()
+                self._runner = self._build_runner(recording)
+            elif recording is not None:
+                self._runner.use_recording(recording)
             shape = tuple(micros[0].xt.shape)
             first = 0 in self._runner.chunks
             arg_mbs = [self._first_args(m) for m in micros] if first else [()] * M
@@ -376,7 +444,7 @@ class SliceEngine(PipelineEngine):
         if not self._norm_note_logged:
             self._norm_note_logged = True
             _log_rank_0(
-                f"slice run (neighbours: synthetic): the gradient clip uses this stage's local gradient norm; the real pipeline's "
-                f"global norm is not available (neighbours: replay clips with the recorded one)"
+                "slice run (neighbours: synthetic): the gradient clip uses this stage's local gradient norm; the real pipeline's "
+                "global norm is not available (neighbours: replay clips with the recorded one)"
             )
         return sq
