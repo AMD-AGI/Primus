@@ -18,8 +18,10 @@ import pytest
 import torch
 
 from primus.backends.megatron.core.transformer.muse_spark import compiled_norms as cn
-from primus.backends.megatron.core.transformer.muse_spark.centered_norm import centered_gain
 from primus.backends.megatron.core.transformer.muse_spark import norm_wgrad_accum as nwa
+from primus.backends.megatron.core.transformer.muse_spark.centered_norm import (
+    centered_gain,
+)
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
