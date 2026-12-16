@@ -30,17 +30,42 @@ _spec.loader.exec_module(fl)
 LAYERS = [("qkv", 4096, 6144), ("proj", 4096, 4096), ("fc1", 4096, 28672), ("fc2", 14336, 4096)]
 
 
-def bench(fn, iters, warmup=5):
+def bench(fn, iters, warmup=5, inner=10, graph=True):
+    """Mean GPU time per call in ms.  Uses a CUDA graph (``inner`` calls per replay) so host-side launch
+    overhead (Triton launches are ~10us each from Python) does not pollute the numbers; falls back to eager.
+    """
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
+    runner, per = fn, 1
+    if graph:
+        try:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(3):
+                    fn()
+            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                for _ in range(inner):
+                    fn()
+            runner, per = g.replay, inner
+            for _ in range(3):
+                runner()
+        except Exception as e:  # pragma: no cover
+            print(f"  (cuda graph capture failed: {type(e).__name__}: {str(e)[:60]}; timing eagerly)")
+            runner, per = fn, 1
+    torch.cuda.synchronize()
+    reps = max(1, iters // per)
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     start.record()
-    for _ in range(iters):
-        fn()
+    for _ in range(reps):
+        runner()
     end.record()
     torch.cuda.synchronize()
-    return start.elapsed_time(end) / iters
+    return start.elapsed_time(end) / (reps * per)
 
 
 def main():
@@ -50,13 +75,16 @@ def main():
     ap.add_argument("--alpha", type=float, default=32.0)
     ap.add_argument("--dropout", type=float, default=0.0)
     ap.add_argument("--iters", type=int, default=30)
+    ap.add_argument("--eager", action="store_true", help="time eagerly (includes host launch overhead)")
     args = ap.parse_args()
 
     dev, dt = "cuda", torch.bfloat16
     scale = args.alpha / args.rank
     p = args.dropout
     print(f"T={args.tokens} r={args.rank} scale={scale} dropout={p}  ({torch.cuda.get_device_name(0)})")
-    print(f"{'op':5s} {'frozen':>9s} {'stock':>9s} {'fused':>9s} {'speedup':>8s} {'peak MB stock/fused':>20s}")
+    print(
+        f"{'op':5s} {'frozen':>9s} {'stock':>9s} {'fused':>9s} {'speedup':>8s} {'peak MB stock/fused':>20s}"
+    )
 
     tot = [0.0, 0.0, 0.0]
     for name, k, n in LAYERS:
@@ -67,24 +95,29 @@ def main():
         dy = torch.randn(args.tokens, n, device=dev, dtype=dt)
 
         def frozen():
-            F.linear(x, w).backward(dy)
+            torch.autograd.grad(F.linear(x, w), (x,), dy)
 
         def stock():
             y0 = F.linear(x, w)
             xh = F.dropout(x, p, training=True) if p > 0 else x
             lora = F.linear(F.linear(xh, a), b) * scale
-            (y0 + lora).backward(dy)
+            torch.autograd.grad(y0 + lora, (x, a, b), dy)
 
         def fused():
             y0 = F.linear(x, w)
             seed = fl._new_seed() if p > 0 else 0
-            fl.FusedLoRAFunction.apply(x, y0, a, b, scale, p, seed).backward(dy)
+            out = fl.FusedLoRAFunction.apply(x, y0, a, b, scale, p, seed)
+            torch.autograd.grad(out, (x, a, b), dy)
 
         res, peaks = [], []
         for fn in (frozen, stock, fused):
+            res.append(bench(fn, args.iters, graph=not args.eager))
+            # peak activation memory of one eager fwd+bwd (after warmup, so autotune scratch is excluded)
+            torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             base = torch.cuda.memory_allocated()
-            res.append(bench(fn, args.iters))
+            fn()
+            torch.cuda.synchronize()
             peaks.append((torch.cuda.max_memory_allocated() - base) / 2**20)
         for i in range(3):
             tot[i] += res[i]
