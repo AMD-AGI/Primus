@@ -31,7 +31,8 @@ Pieces (one file; ``pp_size == 1`` imports none of it):
 * ``get_per_tensor_param`` yields every stage's tensors on global rank 0 (point to point), so the unchanged
   ``write_export`` writes one file; ``save_pretrained`` gathers the same way.
 
-Refusals (``validate_pp``, at setup, one test per pair): a model without ``Capabilities.pp``, context parallelism, tensor
+Refusals (``validate_pp``, at setup, one test per pair): a model without ``Capabilities.pp``, context parallelism (unless the model
+declares ``Capabilities.pp_cp``: its stage entry runs under the CP plan's hooks and the carry between stages is CP-local), tensor
 parallelism, explicit compile, quantization, LoRA, ``ddp`` / ``zero1`` sharding, the ``dpo`` objective, in-loop
 validation sampling, explicit sync-free / folded clip, ``keep_*`` selective AC, ``gradient_accumulation_steps <
 pp_size`` with ``1f1b``, ``data.source: online`` (every stage would run the encoders), ``primus_diffusion_data.drop_last:
@@ -311,9 +312,11 @@ def validate_pp(
     dp_replicate: int = 1,
     ep: int = 1,
     checkpoints: bool = False,
+    pp_cp: bool = False,
 ) -> None:
     """The refusals of the module docstring, at setup. Does nothing for ``pp == 1`` without a slice. (The capability check is the
-    registry's: ``Capabilities.pp``.) ``primus_diffusion_pp.virtual`` (the slice run) has its own, :func:`slice_engine.validate_slice`.
+    registry's: ``Capabilities.pp``; ``pp_cp`` is the model's ``Capabilities.pp_cp``, the one thing that lets ``cp > 1`` through.)
+    ``primus_diffusion_pp.virtual`` (the slice run) has its own, :func:`slice_engine.validate_slice`.
     """
     if options.explicit(f"{SECTION}.virtual"):
         from primus.backends.diffusion.diffusers.distributed.slice_engine import (
@@ -333,6 +336,7 @@ def validate_pp(
             dp_replicate,
             ep,
             checkpoints,
+            pp_cp,
         )
         return
     if pp <= 1:
@@ -379,10 +383,11 @@ def validate_pp(
             "torch's own metadata inference can run a stage forward with autograd on, and the token-choice gates would "
             f"count that forward as a training step (use {SECTION}.stage_metadata: static)"
         )
-    if cp > 1:
+    if cp > 1 and not pp_cp:
         raise ValueError(
             f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
-            "stock forward by module name and keyword, which a stage forward does not have (PP x CP is a follow-up)"
+            "stock forward by module name and keyword, which this model's stage forward has not been checked against "
+            "(a model that declares Capabilities.pp_cp has; PP x CP is not supported for the others yet)"
         )
     if tp > 1:
         raise ValueError(
@@ -898,6 +903,12 @@ class PipelineEngine(DiffusersEngine):
                 f"has {sig}, the first had {self._signature}; use a dataset with a single latent shape "
                 "(data.bucketing: none does not help: it only stops the grouping)"
             )
+        check = getattr(self.module.pp_plan(), "check_inputs", None)
+        if check is not None and self._shape_error is None:
+            try:  # deferred like the shape: a rank-local raise would leave the pipeline peers waiting in p2p
+                check(self.module, micro.xt, micro.sigma, micro.batch["conditioning"])
+            except ValueError as exc:
+                self._shape_error = str(exc)
 
     def _agree_on_shapes(self) -> None:
         """Before the schedule runs: every rank of the world learns whether any rank saw another latent shape, and all
@@ -907,7 +918,8 @@ class PipelineEngine(DiffusersEngine):
         torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
         if float(flag) > 0:
             message = self._shape_error or (
-                "pipeline parallelism needs one latent shape per run: another rank saw a micro-batch with a different latent shape"
+                "pipeline parallelism: another rank saw a micro-batch the stages cannot run (a latent shape other than the first "
+                "step's, or an input the stage entry refuses under the parallel layout); its message is on that rank"
             )
             self._shape_error = None
             self._buffer.clear()

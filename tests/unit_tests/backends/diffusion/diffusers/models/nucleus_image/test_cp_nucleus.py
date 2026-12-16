@@ -336,12 +336,18 @@ def test_the_video_presets_pass_the_setup_checks_at_cp8_ep8_on_eight_ranks(
 # ------------------------------------------------------------------------------------------------ R7: PP x CP
 
 
-def test_pipeline_with_context_parallelism_is_still_refused_for_nucleus():
+def test_pipeline_with_context_parallelism_is_accepted_for_nucleus_through_its_declaration_only():
+    """The refusal of PP x CP is lifted for a model that declares ``Capabilities.pp_cp`` (Nucleus does: ``test_pp_cp_unit.py`` and
+    ``test_pp_cp_cpu.py`` hold the evidence), and stays for the call that does not pass the declaration."""
     from primus.backends.diffusion.diffusers.distributed.pp import validate_pp
 
-    assert PrimusNucleusMoEImageTransformer.capabilities.pp  # the model takes pipeline stages
+    caps = PrimusNucleusMoEImageTransformer.capabilities
+    assert (
+        caps.pp and caps.cp and caps.pp_cp
+    )  # the model takes pipeline stages, context parallelism and both together
     with pytest.raises(ValueError, match=r"is refused with context parallelism \(parallelism.sp_size 2\)"):
         validate_pp(2, "zero3", 2, 1, lora=False, quantized=False, grad_accum=4)
+    validate_pp(2, "zero3", 2, 1, lora=False, quantized=False, grad_accum=4, pp_cp=caps.pp_cp)
 
 
 # ------------------------------------------------------------------------------------------------ the diffusers version gate

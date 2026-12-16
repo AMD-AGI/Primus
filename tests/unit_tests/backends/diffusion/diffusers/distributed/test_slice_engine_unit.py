@@ -366,7 +366,7 @@ def test_the_paths_are_filled_per_rank_and_a_shared_path_is_refused():
         ar.resolve_path("a_{dp_rank}", "record_actions", 0, 0, 2, 2)
     with pytest.raises(ValueError, match=r"put \{dp_rank\} in the path"):
         ar.resolve_path("a_{pp_rank}", "record_actions", 0, 0, 2, 2)
-    with pytest.raises(ValueError, match="only {pp_rank} and {dp_rank}"):
+    with pytest.raises(ValueError, match=r"only \{pp_rank\}, \{dp_rank\}, \{cp_rank\}"):
         ar.resolve_path("a_{host}", "record_actions", 0, 0, 1, 1)
     # the step stays open for the file of each step
     got = ar.resolve_path("a_{pp_rank}_{dp_rank}_s{step}.pt", "record_pipeline", 1, 0, 2, 2, keep=("step",))

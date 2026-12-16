@@ -72,10 +72,16 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
   ``NotImplementedError`` (not supported yet).
 
 Requirements: the carry between stages has one shape and dtype signature (every boundary of a block stack that keeps the hidden
-shape does; checked at the first forward of every stage). With ``cp > 1`` it is the **CP-local** signature: the sequence axes the
-model's context-parallel plan splits are divided by ``cp`` (``cp_split_dims``, one entry per carried tensor), computed from the
-full-sequence prologue output (the stage forward of this runner has no context-parallel hooks, which sit on the stock root
-forward, so a stage entry that produces the CP-local carry is needed to run with ``cp > 1``). A process group must be initialised (``PipelineStage`` reads its rank and size; pass a one-rank ``group`` when
+shape does; checked at the first forward of every stage). With ``cp > 1`` it is the **CP-local** signature. Two ways to get it:
+
+* the model's context-parallel plan is applied to ``model`` (``enable_context_parallel``, before the model is trimmed to its chunks, as the
+  trainer's build hooks do; a model with ``Capabilities.pp_cp``): the chunks run under the plan's hooks, so what stage 0 returns already is
+  the CP-local carry and its signature is read from that output; ``cfg.cp`` must equal the degree the plan was applied at;
+* no hooks on the model (``cp_split_dims``, one entry per carried tensor, or a callable ``(signature, cp) -> signature``): the sequence axes the
+  plan splits are divided by ``cp`` in the signature of the full-sequence prologue output. The stage then computes on whatever it is fed, with
+  no CP split of its own: this only gives the carry its CP-local shape (a model-free check of the signature).
+
+A process group must be initialised (``PipelineStage`` reads its rank and size; pass a one-rank ``group`` when
 the world is larger than one). Kernels are not part of this module.
 """
 
@@ -757,11 +763,12 @@ class Recording:
     #: the squared global gradient norm of the recorded step (the real pipeline's all-reduced value), which a replaying slice clips
     #: with; ``None`` when the recording does not carry it
     grad_norm_sq: Optional[float] = None
-    #: the (1-based) step of the real run the recording is of, and the data-parallel size and expert-parallel size it was taken at;
-    #: ``None`` when not recorded (an older file, or a recorder used directly): a replaying trainer compares what is set
+    #: the (1-based) step of the real run the recording is of, and the data-parallel size, expert-parallel size and context-parallel size
+    #: it was taken at; ``None`` when not recorded (an older file, or a recorder used directly): a replaying trainer compares what is set
     step: Optional[int] = None
     dp_size: Optional[int] = None
     ep: Optional[int] = None
+    cp: Optional[int] = None
 
     def snapshot(self, cpu: bool = False) -> "Recording":
         """A copy that later steps of the recorder do not change. ``cpu``: the tensors are host copies (the recorder's own can then be
@@ -782,6 +789,7 @@ class Recording:
             self.step,
             self.dp_size,
             self.ep,
+            self.cp,
         )
 
     def pin_memory(self) -> "Recording":
@@ -814,7 +822,7 @@ class Recording:
                 "backward": pack(self.backward),
                 "grad_norm_sq": self.grad_norm_sq,
                 "step": self.step,
-                "data_layout": {"dp_size": self.dp_size, "ep": self.ep},
+                "data_layout": {"dp_size": self.dp_size, "ep": self.ep, "cp": self.cp},
             },
             path,
         )
@@ -839,6 +847,7 @@ class Recording:
             blob.get("step"),
             (blob.get("data_layout") or {}).get("dp_size"),
             (blob.get("data_layout") or {}).get("ep"),
+            (blob.get("data_layout") or {}).get("cp"),
         )
 
     def carry_meta(self) -> Optional[Tuple[Tuple[Tuple[int, ...], torch.dtype], ...]]:
@@ -1119,7 +1128,25 @@ class SliceRunner:
                 f"{SECTION}.{VIRTUAL_KEY}.dp_replicas: {cfg.dp_replicas} (the replicate buffers and the end-of-step all-reduce) "
                 "is not supported yet; use dp_replicas: 1, otherwise the data-parallel memory and traffic would be silently left out"
             )
-        if cfg.cp > 1 and cp_split_dims is None and carry_meta is None and recording is None:
+        from primus.backends.diffusion.diffusers.attention.cp import active_cp_degree
+
+        applied = active_cp_degree(
+            model
+        )  # the degree the model's context-parallel plan was applied at (1: no hooks)
+        if applied > 1 and applied != cfg.cp:
+            raise ValueError(
+                f"the model's context-parallel plan is applied at degree {applied}, the slice's cp is {cfg.cp}: the slice plays "
+                "one stage of a pipeline with the same context-parallel degree"
+            )
+        #: the chunks run under the plan's hooks: a stage's output is the CP-local carry itself (no signature rule is applied to it)
+        self._cp_hooked = cfg.cp > 1 and applied == cfg.cp
+        if (
+            cfg.cp > 1
+            and not self._cp_hooked
+            and cp_split_dims is None
+            and carry_meta is None
+            and recording is None
+        ):
             cp_local_signature((), cfg.cp, None)  # raises: the signature of the dry run needs the split axes
         from torch.distributed.fsdp import FSDPModule
 
@@ -1220,8 +1247,12 @@ class SliceRunner:
             if meta is None and owns_first:
                 with torch.no_grad():
                     out = self.chunks[0](*arg_mbs[0], **kwarg_mbs[0])
-                # the dry run is the full-sequence prologue; what is carried between ranks is the CP-local shard
-                meta = cp_local_signature(_signature(tuple(out)), cfg.cp, self.cp_split_dims)
+                if (
+                    self._cp_hooked
+                ):  # the chunk's own output is what is carried between ranks: the CP-local shard
+                    meta = _signature(tuple(out))
+                else:  # the dry run is the full-sequence prologue; what is carried between ranks is the CP-local shard
+                    meta = cp_local_signature(_signature(tuple(out)), cfg.cp, self.cp_split_dims)
         if meta is None:
             raise ValueError(
                 f"the slice of rank {cfg.rank} does not own stage 0 and has no recording: pass carry_meta= (the "
