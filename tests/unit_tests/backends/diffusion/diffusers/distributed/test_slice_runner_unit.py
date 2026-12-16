@@ -91,20 +91,6 @@ def test_cp_is_a_validated_key_with_default_one():
         _cfg(cp=0)
 
 
-def test_the_trainer_setup_refuses_the_virtual_section_until_a_trainer_reads_it():
-    from primus.backends.diffusion.diffusers.distributed.pp import validate_pp
-
-    options.load({"primus_diffusion_pp": {"virtual": dict(BASE)}})
-    try:
-        for pp in (1, 2):
-            with pytest.raises(
-                ValueError, match="primus_diffusion_pp.virtual is set, but no trainer reads it"
-            ):
-                validate_pp(pp, "zero3", 1, 1, lora=False, quantized=False, grad_accum=2)
-    finally:
-        options.load({})
-
-
 # ------------------------------------------------------------------------------------------------ stubs that refuse
 
 
@@ -722,3 +708,79 @@ def test_a_model_provided_carry_function_replaces_the_axis_rule_for_cp_above_one
         ((1, 4, 8), torch.float32),
         ((1, 8), torch.float32),
     ) and calls == [3]
+
+
+# ------------------------------------------------------------------------------------------------ step 1: the runner as a trainer drives it
+
+
+def _wan_spec(layers=2):
+    return dict(model="wan", schedule="1f1b", M=4, layers=layers)
+
+
+def test_the_models_bare_parameter_is_the_chunks_after_the_chunk_replaces_it(world_of_one):
+    """A bare ``nn.Parameter`` of the model (Wan's ``scale_shift_table``) is registered on the chunk as ``_own_<name>``. When the chunk
+    becomes an FSDP2 root its entry is replaced by the shard and the model keeps the old object: ``bind_parameters`` points the model at
+    the chunk's (at rest and after the sharding), so ``model.named_parameters()`` and the runner's agree. Simulated here by replacing the
+    chunk's entry the way ``fully_shard`` does; the FSDP2 run itself is in ``slice_trainer_worker``."""
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+        slice_worker as sw,
+    )
+
+    spec = _wan_spec()
+    sw._load_options(spec)
+    cfg = sr.SliceConfig.from_mapping(dict(pp=2, V=1, rank=1, schedule="1f1b", microbatches=4))
+    model = sw._build(spec, cfg)
+    chunks = sr.stage_chunks(model, cfg)
+    mine = {n: id(p) for n, p in model.named_parameters()}
+    chunk = {n: id(p) for n, p in sr.chunk_named_parameters(chunks)}
+    assert mine == chunk and "scale_shift_table" in mine
+    old = model.scale_shift_table
+    chunks[0]._parameters["_own_scale_shift_table"] = torch.nn.Parameter(old.detach().clone())
+    stale = {n: id(p) for n, p in model.named_parameters()}
+    assert stale != {n: id(p) for n, p in sr.chunk_named_parameters(chunks)}  # the trap
+    chunks[0].bind_parameters()
+    assert model.scale_shift_table is chunks[0]._parameters["_own_scale_shift_table"]
+    assert {n: id(p) for n, p in model.named_parameters()} == {
+        n: id(p) for n, p in sr.chunk_named_parameters(chunks)
+    }
+
+
+def test_a_runner_takes_chunks_the_caller_made_and_checks_their_stages(world_of_one):
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+        slice_worker as sw,
+    )
+
+    spec = _wan_spec()
+    sw._load_options(spec)
+    cfg = sr.SliceConfig.from_mapping(dict(pp=2, V=1, rank=1, schedule="1f1b", microbatches=4))
+    model = sw._build(spec, cfg)
+    chunks = sr.stage_chunks(model, cfg)
+    with pytest.raises(ValueError, match="either fsdp= .* or chunks="):
+        sr.SliceRunner(cfg, model, chunks=chunks, fsdp={"pmesh": None})
+    other = sr.SliceConfig.from_mapping(dict(pp=2, V=1, rank=0, schedule="1f1b", microbatches=4))
+    with pytest.raises(ValueError, match="chunks= holds the stages"):
+        sr.SliceRunner(other, model, chunks=chunks)
+    runner = sr.SliceRunner(cfg, model, chunks=chunks)
+    assert list(runner.chunks.values()) == chunks
+
+
+def test_three_steps_run_the_same_actions_and_keep_no_state_of_the_last(world_of_one):
+    """The runner clears the stages' runtime state at the start of every step, as torch's schedule does: the action list of step 2 and 3
+    equals step 1's, and the last stage's cached outputs are one step's worth, not three."""
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+        slice_worker as sw,
+    )
+
+    spec = _wan_spec()
+    sw._load_options(spec)
+    cfg = sr.SliceConfig.from_mapping(dict(pp=2, V=1, rank=1, schedule="1f1b", microbatches=4))
+    model = sw._build(spec, cfg)
+    runner = sr.SliceRunner(cfg, model, loss_fn=sw.loss_fn, carry_meta=sw._carry_meta(spec))
+    arg_mbs, kwarg_mbs = sw._inputs(spec, model, cfg)
+    results = [runner.step(arg_mbs, kwarg_mbs) for _ in range(3)]
+    assert results[0].actions and all(r.actions == results[0].actions for r in results[1:])
+    last = runner.stages[1]
+    assert len(last.output_chunks) == 4  # this step's four micro-batches; without the clear 12
+    assert not last._forward_chunk_states
+    # the parameters stay the chunk's at rest
+    assert {n: id(p) for n, p in model.named_parameters()} == {n: id(p) for n, p in runner.named_parameters()}
