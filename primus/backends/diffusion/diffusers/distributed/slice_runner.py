@@ -152,6 +152,11 @@ class SliceConfig:
             raise ValueError(f"{where}.schedule zbv has exactly 2 chunks per rank (V: 2), got V {virtual}")
         if schedule == "1f1b" and virtual != 1:
             raise ValueError(f"{where}.schedule 1f1b has one chunk per rank (V: 1), got V {virtual}")
+        if schedule == "1f1b" and micro < pp:
+            raise ValueError(
+                f"{where}.schedule 1f1b needs microbatches >= pp (torch's Schedule1F1B refuses fewer), got microbatches "
+                f"{micro} for pp {pp}"
+            )
         timing = str(raw.get("timing") or "free").strip().lower()
         if timing not in TIMINGS:
             raise ValueError(f"{where}.timing must be one of {TIMINGS}, got {timing!r}")
@@ -224,6 +229,10 @@ def _bare_schedule(schedule: str, pp: int, V: int, microbatches: int):
     if schedule == "1f1b":
         if V != 1:
             raise ValueError(f"1f1b has one chunk per rank, got V {V}")
+        if microbatches < pp:
+            raise ValueError(
+                f"1f1b needs microbatches >= pp (torch's Schedule1F1B refuses fewer), got {microbatches} for {pp}"
+            )
         return obj
     obj.pp_group_size = pp
     obj.n_local_stages = V
@@ -447,6 +456,27 @@ def stage_chunks(model: nn.Module, cfg: SliceConfig) -> List[StageChunk]:
         )
         for s in stages
     ]
+
+
+def _refuse_unwired_mesh(pmesh: Any) -> None:
+    """The chunks are sharded with ``fsdp.apply_fsdp`` over ``pmesh.fsdp_mesh`` only. Expert parallelism (the experts' own shard
+    mesh and divide factor), tensor parallelism, hybrid sharding and context parallelism are not wired into it yet, and each would
+    shard or reduce wrongly without an error."""
+    dims = pmesh.dims
+    unwired = []
+    if getattr(pmesh, "ep_mesh", None) is not None:
+        unwired.append("expert parallelism (ep_size > 1)")
+    if dims.tp > 1:
+        unwired.append(f"tensor parallelism (tp {dims.tp})")
+    if dims.dp_replicate > 1:
+        unwired.append(f"hybrid sharding (dp_replicate {dims.dp_replicate})")
+    if dims.cp > 1:
+        unwired.append(f"context parallelism (cp {dims.cp})")
+    if unwired:
+        raise NotImplementedError(
+            "the slice runner shards the chunks over the data-parallel shard group only; not supported yet with "
+            + ", ".join(unwired)
+        )
 
 
 def _refuse_split_backward_with_resharding(chunks: Sequence[StageChunk], actions: Sequence[Action]) -> None:
@@ -870,8 +900,10 @@ class SliceRunner:
                 "the slice runner shards the chunks itself: pass fsdp={'pmesh': ...} and an unwrapped model "
                 "(a model with FSDP2 units or a wrapped root is not supported)"
             )
-        if fsdp is not None and "pmesh" not in fsdp:
-            raise ValueError("fsdp needs the parallel mesh: fsdp={'pmesh': ..., <apply_fsdp options>}")
+        if fsdp is not None:
+            if "pmesh" not in fsdp:
+                raise ValueError("fsdp needs the parallel mesh: fsdp={'pmesh': ..., <apply_fsdp options>}")
+            _refuse_unwired_mesh(fsdp["pmesh"])
         self.cfg, self.model, self.loss_fn = cfg, model, loss_fn
         self.device = torch.device(device)
         self.group = group
