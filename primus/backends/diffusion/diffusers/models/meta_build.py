@@ -143,7 +143,9 @@ def checkpoint_files(directory: str) -> Optional[Dict[str, str]]:
     index = os.path.join(directory, "diffusion_pytorch_model.safetensors.index.json")
     if os.path.isfile(index):
         with open(index) as f:
-            return {k: os.path.join(directory, v) for k, v in json.load(f)["weight_map"].items()}
+            table = {k: os.path.join(directory, v) for k, v in json.load(f)["weight_map"].items()}
+        # a partial snapshot (an interrupted download, a pruned cache) must fail here, not after the sharded build
+        return table if all(os.path.isfile(f) for f in set(table.values())) else None
     files = sorted(glob.glob(os.path.join(directory, "*.safetensors")))
     if not files:
         return None
