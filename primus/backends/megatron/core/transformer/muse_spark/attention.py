@@ -192,6 +192,7 @@ class MuseSparkSelfAttention(SelfAttention):
             kernels = _o_norm_gate_kernels(x, gate, hn)
             if kernels is not None:
                 return kernels.o_norm_gate(x, gate, hn, self.o_norm_eps)
+        if self.o_norm_compile and self.training and x.is_cuda:
             return compiled(o_norm_gate_math)(x, gate, hn, self.o_norm_eps)
         shape = x.shape
         # fp32 per-head norm, rounded to x.dtype; the fused kernel on GPU (weightless_rms)
