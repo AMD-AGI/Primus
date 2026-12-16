@@ -82,7 +82,13 @@ _BLOCK_MASKS = {}
 def _compiled_flex_attention():
     global _FLEX
     if _FLEX is None:
-        _FLEX = torch.compile(flex_attention, dynamic=False)
+        # Inductor's default ROCm FlexAttention configs (forward BLOCK_M/N 128/64
+        # with 8 warps, backward 64/128/128/64 with 8 warps) are far from the best
+        # for Inkling's score_mod, a gather from rel_logits, at head dim 128.
+        # Autotuning picks a 128x16 forward with 4 warps and smaller 4-warp
+        # backward tiles. Only flex's own graph is autotuned: two shapes (sliding
+        # and global), about 80 s of compile per rank in the first step.
+        _FLEX = torch.compile(flex_attention, dynamic=False, mode="max-autotune-no-cudagraphs")
     return _FLEX
 
 
