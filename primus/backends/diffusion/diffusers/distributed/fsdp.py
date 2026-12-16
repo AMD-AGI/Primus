@@ -20,7 +20,7 @@ gather; ``true`` = every unit including the root) and gradients reduce in fp32. 
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.distributed.ddp import (
@@ -276,6 +276,8 @@ class FsdpBuildHook:
     def applies(self, model: Any, config: Any) -> bool:
         if sharding_from_options() not in FSDP_SHARDINGS:  # ddp / zero1: the DDP hook (distributed/ddp.py)
             return False
+        if is_slice_stage(model):  # the slice's chunks are the FSDP2 roots, not the model
+            return False
         pmesh = get_parallel_mesh()
         applies = pmesh is not None and pmesh.mesh is not None
         if not applies:
@@ -292,30 +294,39 @@ class FsdpBuildHook:
         return applies
 
     def apply(self, model: Any, config: Any) -> Any:
-        no_reshard = no_reshard_units_from_options()
-        if no_reshard and not options.explicit("primus_diffusion_parallel.no_reshard_units"):
-            if not _units(
-                model, "fsdp_wrap_units"
-            ):  # a policy default (the last unit) of a model without units
-                _LOG.warning(
-                    "perf policy: no_reshard_units (last unit) dropped: the model has no fsdp_wrap_units()"
-                )
-                no_reshard = frozenset()
-        zero2 = (
-            sharding_from_options() == "zero2"
-        )  # no reshard after forward: the unit and the root stay gathered
-        return apply_fsdp(
-            model,
-            get_parallel_mesh(),
-            autocast_dtype=getattr(config, "autocast_dtype", None),
-            reshard_after_forward=(
-                False if zero2 else options.flag("primus_diffusion_parallel.reshard_after_forward", True)
-            ),
-            bf16_all_gather=bf16_gather_mode_from_options(),
-            reduce_dtype=reduce_dtype_from_options(),
-            # a blank value is unset (same as reshard_after_forward), not an explicit False
-            reshard_root_after_forward=(
-                False if zero2 else options.flag("primus_diffusion_parallel.reshard_root_after_forward", None)
-            ),
-            no_reshard_units=no_reshard,
-        )
+        return apply_fsdp(model, get_parallel_mesh(), **fsdp_kwargs(model, config))
+
+
+def is_slice_stage(model: Any) -> bool:
+    """The model is the stage of a slice runner (``pp.build_virtual_stage``: ``pp_stages``): its chunks, not the model, are the
+    FSDP2 roots, and the slice's own build hook shards them."""
+    return getattr(model, "pp_stages", None) is not None
+
+
+def fsdp_kwargs(model: Any, config: Any) -> Dict[str, Any]:
+    """The policy arguments of :func:`apply_fsdp` for ``model`` (anything with ``fsdp_wrap_units()``: the stage model, or a slice
+    runner's chunk), resolved from the options and the engine config. One function for the engine's FSDP hook and the slice's, so
+    a stage is sharded with the same policy on both."""
+    no_reshard = no_reshard_units_from_options()
+    if no_reshard and not options.explicit("primus_diffusion_parallel.no_reshard_units"):
+        if not _units(model, "fsdp_wrap_units"):  # a policy default (the last unit) of a model without units
+            _LOG.warning(
+                "perf policy: no_reshard_units (last unit) dropped: the model has no fsdp_wrap_units()"
+            )
+            no_reshard = frozenset()
+    zero2 = (
+        sharding_from_options() == "zero2"
+    )  # no reshard after forward: the unit and the root stay gathered
+    return dict(
+        autocast_dtype=getattr(config, "autocast_dtype", None),
+        reshard_after_forward=(
+            False if zero2 else options.flag("primus_diffusion_parallel.reshard_after_forward", True)
+        ),
+        bf16_all_gather=bf16_gather_mode_from_options(),
+        reduce_dtype=reduce_dtype_from_options(),
+        # a blank value is unset (same as reshard_after_forward), not an explicit False
+        reshard_root_after_forward=(
+            False if zero2 else options.flag("primus_diffusion_parallel.reshard_root_after_forward", None)
+        ),
+        no_reshard_units=no_reshard,
+    )

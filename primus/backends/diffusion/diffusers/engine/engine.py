@@ -306,7 +306,7 @@ class DiffusersEngine:
             model.requires_grad_(True)
         model = self.extension_points.build_model(model, cfg, min_order=LORA_ORDER + 1)
         self.module = model.to(cfg.device)
-        params = [p for p in self.module.parameters() if p.requires_grad]
+        params = self._trainable_parameters()
         if not params:
             raise ValueError("no trainable parameters")
         if self._is_ddp() and self.sampler is not None:
@@ -362,6 +362,11 @@ class DiffusersEngine:
             raise ValueError(f"unknown lr_scheduler {cfg.lr_scheduler!r}")
         self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, fn)
         self._initialized = True
+
+    def _trainable_parameters(self) -> list:
+        """The parameters the optimizer updates (and the clip and the checkpoint cover): the model's trainable ones. An engine whose
+        trainable parameters are not the model's own objects at this point overrides it."""
+        return [p for p in self.module.parameters() if p.requires_grad]
 
     def _decide_fold(self, params) -> bool:
         """Whether the clip folds into the optimizer step; a failed safety condition pins it off with a note."""
