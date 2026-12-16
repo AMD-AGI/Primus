@@ -43,6 +43,15 @@ def _is_turbo_mega_moe_can_patch(ctx: PatchContext) -> bool:
     return use_turbo_mega_moe and bf16 and 1 < ep_size <= 8 and is_primus_turbo_can_patch(ctx)
 
 
+def _is_turbo_mega_moe_layer_patched(ctx: PatchContext) -> bool:
+    """MegaMoE replaces ``MoELayer``, except for Kimi K3, whose MoE spec picks ``KimiK3MegaMoE`` itself.
+
+    ``StableLatentMoE`` subclasses ``MoELayer``, so rebinding the name would make it a MegaMoE subclass
+    whenever its module is imported after the patch, and only then.
+    """
+    return getattr(get_args(ctx), "model_type", None) != "kimi_k3" and _is_turbo_mega_moe_can_patch(ctx)
+
+
 def _is_turbo_mega_moe_mxfp8(ctx: PatchContext) -> bool:
     """MegaMoE with mxfp8 experts -- the only flavour that caches quantized weights."""
     precision = getattr(get_args(ctx), "turbo_mega_moe_precision", "bf16")
@@ -67,7 +76,7 @@ def _is_turbo_mega_moe_grad_reduce_ordered(ctx: PatchContext) -> bool:
     backend="megatron",
     phase="before_train",
     description="Replace MoELayer with the PrimusTurbo MegaMoE layer",
-    condition=_is_turbo_mega_moe_can_patch,
+    condition=_is_turbo_mega_moe_layer_patched,
 )
 def patch_mega_moe(ctx: PatchContext):
     """
