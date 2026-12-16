@@ -110,7 +110,7 @@ Activation checkpointing is expected to be needed for Wan 14B.
 `primus_diffusion_pp.virtual` (`distributed/slice_runner.py`) plays **one** rank of a larger interleaved or ZBV pipeline on a
 world of one stage: it builds only the chunks of that virtual rank (the meta build keeps the prologue only if the rank owns stage 0
 and the epilogue only if it owns the last stage), runs torch's own action list for the rank (F, I, W, full backward) with the real
-stage modules, and stands in for the neighbours. It is not a training mode yet: only the CPU record / replay validation is in place.
+stage modules, and stands in for the neighbours. It is not a training mode: the trainer does not read the key and refuses a YAML that sets it. The slice runner is driven from code; only the CPU record / replay validation is in place.
 
 ```yaml
       primus_diffusion_pp:
@@ -120,15 +120,16 @@ stage modules, and stands in for the neighbours. It is not a training mode yet: 
           rank: 1                # the virtual rank this process plays
           schedule: interleaved  # interleaved | zbv (zbv: V = 2)
           microbatches: 8
-          neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (GPU step: raises)
-          timing: free           # free | replay (raises for now)
-          dp_replicas: 1         # validated; emulation is a follow-up
+          neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (not supported yet: raises)
+          timing: free           # free | replay (not supported yet: raises)
+          cp: 1                  # context-parallel degree: the carry is the CP-local shape
+          dp_replicas: 1         # only 1 (a larger value raises: the replica emulation is not built yet)
 ```
 
 `synthetic` hands the stage a seeded carry of the exact shape and a seeded gradient and drops what it sends; `replay` uses the
 tensors a `PipelineRecorder` took from a real run of the same layout. The rank that owns the last stage computes the real loss; the
 MoE aux loss and the token-choice statistics are the real modules' and stay stage-local. The carry between stages must have one
-shape and dtype signature, and FSDP2-wrapped stages are not driven yet.
+shape and dtype signature (CP-local with `cp > 1`), and FSDP2-wrapped stages are not driven. The per-action times leave out the receive.
 
 ## Refusals (at setup)
 

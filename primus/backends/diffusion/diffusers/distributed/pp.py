@@ -252,6 +252,11 @@ def validate_pp(
 ) -> None:
     """The refusals of the module docstring, at setup. Does nothing for ``pp == 1``. (The capability check is the
     registry's: ``Capabilities.pp``.)"""
+    if options.explicit(f"{SECTION}.virtual"):
+        raise ValueError(
+            f"{SECTION}.virtual is set, but no trainer reads it yet: the run would train the normal model and ignore the "
+            "emulated virtual rank. Remove the key (the slice runner is driven from code: slice_runner.SliceRunner)"
+        )
     if pp <= 1:
         set_keys = [k for k in LAYOUT_KEYS if options.explicit(f"{SECTION}.{k}")]
         if set_keys:

@@ -4,13 +4,13 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""V-SLICE on CPU: a real pipeline of 4 gloo ranks x 2 chunks (8 stages, one block each) of a tiny model against the slice runner
+"""Slice runner on CPU: a real pipeline of 4 gloo ranks x 2 chunks (8 stages, one block each) of a tiny model against the slice runner
 playing each virtual rank ``k`` with ``neighbours: replay``.
 
 Every rank builds its virtual stage twice from the same seeded meta build (``pp.build_virtual_stage``, then the materialisation):
 once for the real pipeline (torch's ``ScheduleInterleaved1F1B`` / ``ScheduleZBVZeroBubble`` over a ``PipelineRecorder``) and once
 for ``SliceRunner(rank k)`` in a process group of its own. The slice is fed the tensors the real run received. The criteria
-(V-SLICE, fixed before the build):
+(fixed before the build):
 
 * the action order of the slice equals the order in which the real rank ran its actions, and equals torch's ``pipeline_order[k]``;
 * the parameter gradients of stage k are bitwise equal (every parameter of the virtual rank, none left without a gradient the real
@@ -151,32 +151,38 @@ def _gate_stats(model):
     return out
 
 
-def _forget_inference_statistics(model, stages):
-    """torch's dynamic metadata inference runs one real forward per stage with autograd on before the first action, and a gate counts
-    it (torch restores the buffers it backs up, not these attributes; the engine avoids the case with static metadata). The real
-    rank's statistics must be those of its actions only, so they are cleared just before the first one."""
-    from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
-        TokenChoiceGate,
+def _static_metadata(spec, cfg, chunks, arg_mbs, kwarg_mbs):
+    """Per stage the ``input_args`` / ``output_args`` / ``input_grads`` / ``output_grads`` the engine declares (``pp._static_metadata``):
+    the shapes of the carry (one signature) and, on the last stage, of the prediction; a non-first stage's carried inputs are declared
+    grad-requiring. No stage forward runs under torch's dynamic metadata inference (which would run a forward per stage with autograd
+    on), so the gates count the actions of the step only, as in the engine's default path."""
+    from primus.backends.diffusion.diffusers.distributed.slice_runner import (
+        SyntheticNeighbours,
     )
 
-    state = {"done": False}
-
-    def clear():
-        if state["done"]:
-            return
-        state["done"] = True
-        for m in model.modules():
-            if isinstance(m, TokenChoiceGate):
-                m._cumulative_load, m.last_aux_loss = None, None
-
-    for st in stages:
-        orig = st.forward_one_chunk
-
-        def forward_one_chunk(*a, _orig=orig, **kw):
-            clear()
-            return _orig(*a, **kw)
-
-        st.forward_one_chunk = forward_one_chunk
+    meta = _carry_meta(spec)
+    n = cfg.n_stages
+    like = lambda shape, dtype, grad=False: torch.empty(shape, dtype=dtype).requires_grad_(  # noqa: E731
+        grad and dtype.is_floating_point
+    )
+    carry = lambda grad: tuple(like(s, d, grad) for s, d in meta)  # noqa: E731
+    out = {}
+    for c in chunks:
+        first, last = c.stage == 0, c.stage == n - 1
+        kw = {}
+        if first:
+            kw["input_args"] = tuple(like(t.shape, t.dtype) for t in arg_mbs[0])
+        else:
+            kw["input_args"], kw["input_grads"] = carry(True), carry(False)
+        if last:
+            feed = SyntheticNeighbours(meta).recv_forward(c.stage, 0)
+            with torch.random.fork_rng(), torch.no_grad():
+                pred = c(*feed, **kwarg_mbs[0])
+            kw["output_args"] = like(pred.shape, pred.dtype)
+        else:
+            kw["output_args"], kw["output_grads"] = carry(False), carry(False)
+        out[c.stage] = kw
+    return out
 
 
 def _real(spec, cfg):
@@ -195,12 +201,12 @@ def _real(spec, cfg):
 
     model = _build(spec, cfg)
     chunks = stage_chunks(model, cfg)
-    stages = [PipelineStage(c, c.stage, cfg.n_stages, torch.device("cpu")) for c in chunks]
+    arg_mbs, kwarg_mbs = _inputs(spec, model, cfg)
+    static = _static_metadata(spec, cfg, chunks, arg_mbs, kwarg_mbs)
+    stages = [PipelineStage(c, c.stage, cfg.n_stages, torch.device("cpu"), **static[c.stage]) for c in chunks]
     recorder = PipelineRecorder(cfg.pp, cfg.V, cfg.rank, cfg.schedule, cfg.microbatches).attach(stages)
-    _forget_inference_statistics(model, stages)
     cls = ScheduleInterleaved1F1B if cfg.schedule == "interleaved" else ScheduleZBVZeroBubble
     sched = cls(stages, cfg.microbatches, loss_fn=loss_fn, scale_grads=True)
-    arg_mbs, kwarg_mbs = _inputs(spec, model, cfg)
     losses = []
     sched.step(
         arg_mbs=arg_mbs,
