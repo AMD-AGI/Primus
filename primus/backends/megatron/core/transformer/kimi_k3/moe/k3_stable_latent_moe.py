@@ -122,6 +122,8 @@ __all__ = [
     "StableLatentMoE",
     "StableLatentMoESubmodules",
     "QUANTILE_BALANCING_HOOK_SITE",
+    "build_routed_expert_norm",
+    "latent_moe_config",
     "resolve_latent_size",
 ]
 
@@ -184,6 +186,39 @@ def resolve_latent_size(config: TransformerConfig) -> Optional[int]:
     return latent
 
 
+def build_routed_expert_norm(
+    config: TransformerConfig, submodules: StableLatentMoESubmodules, latent: Optional[int]
+) -> Optional[torch.nn.Module]:
+    """Build the norm between the combined routed output and the up-projection, or ``None``.
+
+    ``config`` is the one the MoE layer builds against (its ``layernorm_epsilon`` is the norm's).
+    """
+    use_norm = bool(getattr(config, "latent_moe_use_norm", False))
+    if latent is not None and use_norm:
+        norm_spec = getattr(submodules, "latent_norm", None)
+        assert norm_spec is not None and norm_spec is not IdentityOp, (
+            "config.latent_moe_use_norm is set but submodules.latent_norm is empty. "
+            "The aggregated RMSNorm is the 'stable' half of Stable Latent MoE "
+            "(modeling_kimi_linear.py) -- build the spec with "
+            "build_stable_latent_moe_spec(), or pass latent_norm explicitly."
+        )
+        return build_module(
+            norm_spec,
+            config=config,
+            hidden_size=latent,
+            eps=config.layernorm_epsilon,
+        )
+    if use_norm:
+        # latent_moe_use_norm is meaningless without a bottleneck: HF gates
+        # the norm on use_latent_moe too (modeling_kimi_linear.py).
+        logger.warning(
+            "[Kimi K3] latent_moe_use_norm is set but routed_expert_hidden_size "
+            "is None; there is no bottleneck to normalise, so no norm is built. "
+            "This matches modeling_kimi_linear.py."
+        )
+    return None
+
+
 # Where Quantile Balancing replaces the phase-1 rule, recorded so the
 # location does not have to be re-derived.
 #
@@ -202,6 +237,45 @@ def resolve_latent_size(config: TransformerConfig) -> Optional[int]:
 # ``local_tokens_per_expert`` (``router.py``, zeroed at
 # ``finalize_model_grads.py``).
 QUANTILE_BALANCING_HOOK_SITE = "megatron/core/distributed/finalize_model_grads.py"
+
+
+def latent_moe_config(config: TransformerConfig, latent: Optional[int]) -> TransformerConfig:
+    """Return the config a K3 MoE layer's ``MoELayer`` base should build against.
+
+    Upstream keys the whole latent path off ``config.moe_latent_size``,
+    so K3's ``routed_expert_hidden_size`` has to reach it. When the
+    caller already set ``moe_latent_size`` the config is used as-is;
+    otherwise a shallow copy carries the value, following
+    ``SharedExpertMLP.__init__`` rather than mutating a config the
+    caller shares with the rest of the layer.
+
+    Two things ride along on the copy:
+
+    * ``moe_shared_expert_overlap`` is forced off. Upstream asserts
+      against it in ``preprocess`` (``moe_layer.py``) whenever
+      the latent projections are live, and that assert fires at *forward*
+      time, i.e. after a full model has been built. Kimi K3's family
+      YAML enables the overlap, so leaving it alone turns a config
+      detail into a late crash.
+    * Nothing else. In particular ``hidden_size`` stays at model width,
+      which is what keeps the router at ``[num_experts, hidden_size]``.
+    """
+    if latent is None:
+        return config
+    if getattr(config, "moe_latent_size", None) == latent and not bool(config.moe_shared_expert_overlap):
+        return config
+
+    latent_config = copy(config)
+    latent_config.moe_latent_size = latent
+    if config.moe_shared_expert_overlap:
+        logger.warning(
+            "[Kimi K3] disabling moe_shared_expert_overlap for this MoE layer: "
+            "upstream rejects it whenever the MoE latent projections are active "
+            "(moe_layer.py). Set moe_shared_expert_overlap: false in the "
+            "YAML to make the trade-off explicit."
+        )
+        latent_config.moe_shared_expert_overlap = False
+    return latent_config
 
 
 class StableLatentMoE(MoELayer):
@@ -243,10 +317,9 @@ class StableLatentMoE(MoELayer):
     ) -> None:
         assert submodules is not None, "StableLatentMoE requires explicit submodules."
         latent = resolve_latent_size(config)
-        use_norm = bool(getattr(config, "latent_moe_use_norm", False))
 
         super().__init__(
-            config=self._latent_config(config, latent),
+            config=latent_moe_config(config, latent),
             submodules=submodules,
             layer_number=layer_number,
             pg_collection=pg_collection,
@@ -254,68 +327,7 @@ class StableLatentMoE(MoELayer):
         )
 
         self.latent_size = latent
-        self.routed_expert_norm = None
-        if latent is not None and use_norm:
-            norm_spec = getattr(submodules, "latent_norm", None)
-            assert norm_spec is not None and norm_spec is not IdentityOp, (
-                "config.latent_moe_use_norm is set but submodules.latent_norm is empty. "
-                "The aggregated RMSNorm is the 'stable' half of Stable Latent MoE "
-                "(modeling_kimi_linear.py) -- build the spec with "
-                "build_stable_latent_moe_spec(), or pass latent_norm explicitly."
-            )
-            self.routed_expert_norm = build_module(
-                norm_spec,
-                config=self.config,
-                hidden_size=latent,
-                eps=self.config.layernorm_epsilon,
-            )
-        elif use_norm:
-            # latent_moe_use_norm is meaningless without a bottleneck: HF gates
-            # the norm on use_latent_moe too (modeling_kimi_linear.py).
-            logger.warning(
-                "[Kimi K3] latent_moe_use_norm is set but routed_expert_hidden_size "
-                "is None; there is no bottleneck to normalise, so no norm is built. "
-                "This matches modeling_kimi_linear.py."
-            )
-
-    @staticmethod
-    def _latent_config(config: TransformerConfig, latent: Optional[int]) -> TransformerConfig:
-        """Return the config the parent should build against.
-
-        Upstream keys the whole latent path off ``config.moe_latent_size``,
-        so K3's ``routed_expert_hidden_size`` has to reach it. When the
-        caller already set ``moe_latent_size`` the config is used as-is;
-        otherwise a shallow copy carries the value, following
-        ``SharedExpertMLP.__init__`` rather than mutating a config the
-        caller shares with the rest of the layer.
-
-        Two things ride along on the copy:
-
-        * ``moe_shared_expert_overlap`` is forced off. Upstream asserts
-          against it in ``preprocess`` (``moe_layer.py``) whenever
-          the latent projections are live, and that assert fires at *forward*
-          time, i.e. after a full model has been built. Kimi K3's family
-          YAML enables the overlap, so leaving it alone turns a config
-          detail into a late crash.
-        * Nothing else. In particular ``hidden_size`` stays at model width,
-          which is what keeps the router at ``[num_experts, hidden_size]``.
-        """
-        if latent is None:
-            return config
-        if getattr(config, "moe_latent_size", None) == latent and not bool(config.moe_shared_expert_overlap):
-            return config
-
-        latent_config = copy(config)
-        latent_config.moe_latent_size = latent
-        if config.moe_shared_expert_overlap:
-            logger.warning(
-                "[Kimi K3] disabling moe_shared_expert_overlap for this MoE layer: "
-                "upstream rejects it whenever the MoE latent projections are active "
-                "(moe_layer.py). Set moe_shared_expert_overlap: false in the "
-                "YAML to make the trade-off explicit."
-            )
-            latent_config.moe_shared_expert_overlap = False
-        return latent_config
+        self.routed_expert_norm = build_routed_expert_norm(self.config, submodules, latent)
 
     def postprocess(self, output: torch.Tensor, shared_expert_output: Optional[torch.Tensor]):
         """Norm the combined routed output, lift it back, add the shared experts.
