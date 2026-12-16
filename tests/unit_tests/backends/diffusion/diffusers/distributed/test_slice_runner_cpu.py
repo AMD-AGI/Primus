@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""V-SLICE on CPU (see ``slice_worker.py``): a real PP4 x V2 gloo pipeline of the tiny models against ``SliceRunner(rank k)`` with
+"""The slice runner on CPU (see ``slice_worker.py``): a real PP4 x V2 gloo pipeline of the tiny models against ``SliceRunner(rank k)`` with
 replayed neighbours, for every virtual rank (k in 0..3, so 0, 1 and 3 are covered), for the interleaved and the ZBV schedule: same
 action order, bitwise equal parameter gradients, losses and token-choice statistics."""
 
