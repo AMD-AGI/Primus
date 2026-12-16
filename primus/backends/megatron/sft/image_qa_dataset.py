@@ -176,11 +176,17 @@ class ImageQASFTDataset(Dataset):
             row,
         )
 
-    def __getitem__(self, idx: int):
-        r = self.row_index(idx)
-        prompt_ids, pv, grid, row = self.encode_prompt(r)
+    def encode_supervised(self, row_idx):
+        """(prompt ids [n], the supervised ids (the answer and the end of turn), pixel_values,
+        image_grid_thw, row) of file row ``row_idx``: a training sample before padding."""
+        prompt_ids, pv, grid, row = self.encode_prompt(row_idx)
         _, end = self._template_parts(row["question"])
         answer_ids = self.processor.tokenizer(str(row["answer"]) + end, add_special_tokens=False)["input_ids"]
+        return prompt_ids, list(answer_ids), pv, grid, row
+
+    def __getitem__(self, idx: int):
+        r = self.row_index(idx)
+        prompt_ids, answer_ids, pv, grid, row = self.encode_supervised(r)
         ids = prompt_ids.tolist() + list(answer_ids)
         supervised = [0] * len(prompt_ids) + [1] * len(answer_ids)
         if len(ids) > self.max_seq_length:

@@ -155,3 +155,70 @@ def test_the_textvqa_accuracy_and_the_training_answer():
     assert vqa_accuracy("red", ["stop"] * 10) == 0.0
     assert training_answer(["Go", "stop", "Stop", "go ", "STOP"]) == "stop"  # 3 x stop beat 2 x go
     assert training_answer(["b", "a"]) == "b"  # a tie goes to the earliest
+
+
+class _LossDataset(_Dataset):
+    """Row r: prompt [20 + r, 21], supervised tokens 'b' * (r + 1) then the end of turn."""
+
+    def encode_supervised(self, idx):
+        p, pv, grid, row = self.encode_prompt(idx)
+        return p, [11] * (idx + 1) + [EOT], pv, grid, row
+
+
+class _RandomModel(torch.nn.Module):
+    """Fixed random logits per (first token, position); the padded vocabulary (ids >= 30) scores high."""
+
+    def forward(self, tokens, position_ids, attention_mask, pixel_values=None, image_grid_thw=None):
+        b, s = tokens.shape
+        out = torch.empty(b, s, 32)
+        for i in range(b):
+            g = torch.Generator().manual_seed(int(tokens[i, 0]))
+            out[i] = torch.randn(s, 32, generator=g) * 3
+        out[:, :, 30:] = 50.0
+        return out
+
+
+def test_the_validation_loss_is_each_answers_cross_entropy(monkeypatch):
+    from megatron.core import parallel_state as ps
+
+    calls = []
+    monkeypatch.setattr("megatron.core.pipeline_parallel.get_forward_backward_func", lambda: _schedule(calls))
+    for name, value in dict(
+        get_data_parallel_rank=0,
+        get_data_parallel_world_size=1,
+        is_pipeline_last_stage=True,
+        get_pipeline_model_parallel_world_size=1,
+        get_tensor_model_parallel_world_size=1,
+    ).items():
+        monkeypatch.setattr(ps, name, lambda *a, value=value, **k: value)
+    monkeypatch.setattr(ev, "LENGTH_MULTIPLE", 4)
+    model, ds = [_RandomModel()], _LossDataset(3)
+    res = ev.validation_loss(model, ds, limit=0, seq_length=64, micro_batch_size=2, vocab_size=30)
+    # by hand: row r's logits at positions 1 .. len(answer) predict the answer; the padded vocabulary masked
+    per_q, tot, ntok = [], 0.0, 0
+    for r in range(3):
+        p, a, _, _, _ = ds.encode_supervised(r)
+        seq = p.tolist() + a
+        logits = model[0](torch.tensor([seq]), None, None)[0, :, :30]
+        lp = torch.log_softmax(logits, -1)
+        ce = [-float(lp[len(p) - 1 + j, t]) for j, t in enumerate(a)]
+        per_q.append(sum(ce) / len(ce))
+        tot, ntok = tot + sum(ce), ntok + len(ce)
+    assert res["samples"] == 3 and res["tokens"] == ntok == 2 + 3 + 4
+    assert res["loss_per_question"] == pytest.approx(sum(per_q) / 3, rel=1e-5)
+    assert res["loss_per_token"] == pytest.approx(tot / ntok, rel=1e-5)
+    # one forward pass: 2 micro-batches (3 rows + 1 padding row, not scored), the longest row (2 + 4) rounded to 8
+    assert calls == [(2, 8)] and not model[0].training
+    # the same rows every call, and limit takes the first rows
+    assert ev.validation_loss(model, ds, limit=0, seq_length=64, micro_batch_size=2, vocab_size=30) == res
+    one = ev.validation_loss(model, ds, limit=1, seq_length=64, micro_batch_size=1, vocab_size=30)
+    assert one["samples"] == 1 and one["loss_per_question"] == pytest.approx(per_q[0], rel=1e-5)
+
+
+def test_answer_loss_sums_only_the_answer_positions():
+    lp = torch.log_softmax(torch.randn(2, 3, 5), -1)
+    labels = torch.tensor([[1, 2, 0], [4, 0, 0]])
+    mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+    out = ev.answer_loss(lp, labels, mask)
+    assert out[0].tolist() == pytest.approx([-float(lp[0, 0, 1] + lp[0, 1, 2]), 2.0], rel=1e-6)
+    assert out[1].tolist() == pytest.approx([-float(lp[1, 0, 4]), 1.0], rel=1e-6)

@@ -505,7 +505,12 @@ def patch_mlperf_logging(ctx: PatchContext):
                 )
             return result
 
-        val_loss = _extract_val_loss(_loss_capture)
+        # the image-QA eval's teacher-forced loss over its fixed rows when it ran (already the
+        # same on every rank); else Megatron's validation loss
+        from megatron.training import get_args as _margs
+
+        tf_loss = getattr(_margs(), "_eval_val_loss", None)
+        val_loss = tf_loss if tf_loss is not None else _extract_val_loss(_loss_capture)
         if val_loss is not None:
             # Megatron's `evaluate()` (training.py:3178-3180) divides the
             # per-rank accumulated loss locally and does NOT all-reduce
@@ -521,7 +526,7 @@ def patch_mlperf_logging(ctx: PatchContext):
             import torch
             import torch.distributed as dist
 
-            if dist.is_initialized():
+            if dist.is_initialized() and tf_loss is None:
                 try:
                     from megatron.core import parallel_state as mpu
 

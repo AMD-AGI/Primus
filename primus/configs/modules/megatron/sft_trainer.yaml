@@ -88,6 +88,10 @@ sft_eval_generation: false
 sft_eval_generation_samples: 0    # rows decoded (0: all)
 sft_eval_max_new_tokens: 16
 sft_eval_micro_batch_size: 0      # generation micro-batch (0: micro_batch_size)
+# Teacher-forced validation loss of the first sft_eval_loss_samples rows (0: all; the same rows at
+# every evaluation), per question and per token; the MLPerf target_val_loss reads the per-question loss
+sft_eval_loss: false
+sft_eval_loss_samples: 0
 sft_eval_predictions_dir: null    # per-rank predictions as JSONL (null: none)
 
 # Sequence packing: concatenate multiple short samples into a single
