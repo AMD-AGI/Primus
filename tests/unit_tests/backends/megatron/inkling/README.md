@@ -50,6 +50,7 @@ reference first, frees it, then builds the Megatron model.
 | `test_inkling_attention.py` | 13 | nothing extra |
 | `test_inkling_muon.py` | 5 | Emerging-Optimizers (skips without it) |
 | `test_inkling_reference.py` | 10 | the reference (skips without it); the released-layers test also needs the fetched layers |
+| `test_inkling_short_conv.py` | 4 | a GPU (the fused Triton short convolution against `F.conv1d`) |
 
 ### Margin and sensitivity checks
 
