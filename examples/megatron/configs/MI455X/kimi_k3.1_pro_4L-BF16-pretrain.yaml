@@ -6,7 +6,13 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # FlyDSL MLA, the hipBLASLt tuning table for this recipe's 62 GEMM shapes
 # (examples/megatron/models/kimi-k3.1-pro/hipblaslt_tuning/README.md), and
 # Triton's expert scheduling off, which fla's Triton kernels need on gfx1250
-# (on a Triton whose is_expert_scheduling_enabled() honours the variable).
+# (on a Triton whose is_expert_scheduling_enabled() honours the variable), and
+# Primus's HIP Adam with the gradient clip applied in the kernel
+# (PRIMUS_FUSED_ADAM_CLIP; the grad norm stays on the device, so the log shows
+# no grad norm; "0" goes back to TE's Adam and Megatron's clip), which also takes
+# DDP's expert gradient scaling into its clip multiply
+# (PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE; at EP 4 on 4 GPUs that scaling pass was
+# the only work on the expert gradient buffers before their reduce-scatter).
 # These values replace any set in the shell; edit them here to change or drop them.
 # $PRIMUS_PATH is written without braces: the config loader would require
 # ${...} to be set when the file is only parsed; it is expanded at launch.
@@ -14,6 +20,8 @@ env:
   PRIMUS_TURBO_ATTN_BACKEND: flydsl
   TRITON_HIP_USE_EXPERT_SCHEDULING: "0"
   HIPBLASLT_TUNING_OVERRIDE_FILE: $PRIMUS_PATH/examples/megatron/models/kimi-k3.1-pro/hipblaslt_tuning/kimi_k3.1_pro_4L-gfx1250-hipblaslt_01f6f9c1-rocm_10.2.0a20261013.txt
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE: "1"
 
 # Kimi K3.1 Pro official-width 4-layer (~94B) BF16 pretraining proxy for one node
 # of 4 x MI455X (gfx1250, 432 GiB each).
@@ -24,7 +32,8 @@ env:
 #   - batch sized like the other one-node MI455X proxies (sequence 7168 -> 4096,
 #     global batch 128 -> 64, 8 micro-batches per rank);
 #   - recompute off (MI355X: full), manual_gc_interval 1 -> 50,
-#     gradient_accumulation_fusion on, moe_router_bwd_bf16 on;
+#     gradient_accumulation_fusion on, moe_router_bwd_bf16 and
+#     moe_router_fwd_flydsl (FlyDSL router logits GEMM) on;
 #   - Turbo FlyDSL MLA attention (create_attention_mask_in_dataloader: false),
 #     DeepEP on at 64 CUs, and a hipBLASLt tuning table (env block above);
 #   - the attention-residual mixer on FlyDSL (attn_res_backend: flydsl, MI355X:
@@ -35,10 +44,15 @@ env:
 #     flydsl, MI355X: fla; PRIMUS_ATTN_BACKEND=fla switches back), and off it fla's
 #     fused L2 norm, gate and gated RMSNorm (kda_fla_fused_ops) and, for the fla
 #     backend, chunk_kda's safe_gate and disable_recompute (kda_fla_safe_gate,
-#     kda_fla_disable_recompute; MI355X: all off).
+#     kda_fla_disable_recompute; MI355X: all off);
+#   - the routed experts on the gfx1250 FlyDSL grouped GEMM (turbo_grouped_gemm_backend:
+#     bf16:flydsl, MI355X: default; PRIMUS_GG_BACKEND=default switches back to Triton);
+#   - TE's cross entropy with its gradient deferred to the backward
+#     (deferred_cross_entropy, MI355X: off).
 # At world 4 / EP 4 the expert-DP size is 1, so the memory recipe below
 # (distributed + precision-aware optimizer, bf16 grads/moments) is required.
-# Synthetic data (mock_data: true).
+# Synthetic data (mock_data: true). For real data set PRIMUS_GG_BACKEND=default: the FlyDSL grouped
+# GEMM has a known silent-wrong-result defect (see turbo_grouped_gemm_backend below).
 
 modules:
   pre_trainer:
@@ -145,6 +159,7 @@ modules:
       situ_backend: ${PRIMUS_SITU_BACKEND:flydsl}
       moe_router_dtype: fp32
       moe_router_bwd_bf16: true
+      moe_router_fwd_flydsl: true
       optimizer: adam
 
       # ---------- ckpt ----------
@@ -160,6 +175,19 @@ modules:
       # grouped GEMM + RMSNorm + permute fusion are memory-neutral and on.
       enable_primus_turbo: ${PRIMUS_ENABLE_TURBO:true}
       use_turbo_grouped_gemm: true
+      # The routed experts' forward, dgrad and wgrad on the gfx1250 FlyDSL grouped GEMM. Needs
+      # Primus-Turbo#735 or newer, whose FlyDSL wgrad takes the 224 local experts of EP 4; with
+      # an older Primus-Turbo set PRIMUS_GG_BACKEND=default (Triton). Without Primus-Turbo#741
+      # (M tile count bucketing) the kernels recompile for most new routed row counts and the
+      # step is about 8% slower. Where that Primus-Turbo's
+      # accumulate gate admits the bf16 main_grad, the wgrad adds straight into it
+      # (gradient_accumulation_fusion); otherwise it keeps the separate add. Known defect, from
+      # the kernel's notes (primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py):
+      # these entry points occasionally return a silently wrong result, about 1 call in 130,000
+      # in steady state for the largest shape and more often early in a process, with no
+      # detection. Acceptable for this mock-data proxy; train on real data with
+      # PRIMUS_GG_BACKEND=default.
+      turbo_grouped_gemm_backend: ${PRIMUS_GG_BACKEND:bf16:flydsl}
       use_turbo_rms_norm: true
       moe_permute_fusion: true
       # the router's score function and top-k as fused kernels (Megatron's moe_router_fusion)
@@ -189,6 +217,8 @@ modules:
       # ---------- host-side overhead / MoE stability ----------
       manual_gc: true
       manual_gc_interval: 50
+      # NaN / Inf loss and grad checks stay on, read with one host sync per step.
+      defer_nan_check: true
 
       # FP8 off (bf16 sweep; prior FP8 hybrid showed no gain over bf16). Re-enable
       # per-run via CLI `--fp8 hybrid`.
@@ -198,3 +228,6 @@ modules:
       # Cross entropy flags
       cross_entropy_fusion_impl: "te"
       cross_entropy_loss_fusion: true
+      # TE's cross entropy gradient written in the backward instead of the forward; loss and
+      # gradient stay bitwise TE's.
+      deferred_cross_entropy: true

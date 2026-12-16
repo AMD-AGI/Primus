@@ -93,6 +93,24 @@ PARQUET_ROWS_PER_GROUP = 1024
 _WORKER = {}
 
 
+def _megatron_indexed_dataset():
+    """megatron.core.datasets.indexed_dataset, importable on any torch build.
+
+    Importing anything under megatron.core runs megatron/core/jit.py, which calls
+    ``torch.jit.script`` at import time; torch 2.16 nightlies no longer export that
+    alias, so a bare import dies with AttributeError before a token is written.
+    The Primus Megatron backend restores it on import (primus/backends/megatron/
+    __init__.py), but this tool imports megatron.core directly, so it must do the
+    same. Deferred to the Megatron path: MaxText images need not have torch.
+    """
+    from primus.core.utils.torch_compat import ensure_torch_jit_script
+
+    ensure_torch_jit_script()
+    from megatron.core.datasets import indexed_dataset
+
+    return indexed_dataset
+
+
 def log(msg):
     # stderr, so callers can capture a path off stdout without picking up chatter.
     print(f"[prepare-dataset] {msg}", file=sys.stderr, flush=True)
@@ -214,7 +232,7 @@ class MegatronWriter:
     """One indexed dataset (<prefix>.bin/.idx) per split."""
 
     def __init__(self, prefix, dtype):
-        from megatron.core.datasets import indexed_dataset
+        indexed_dataset = _megatron_indexed_dataset()
 
         self.prefix = prefix
         self.dtype = dtype
@@ -383,7 +401,7 @@ def verify_megatron(prefix, tokenizer_dir, vocab_size):
     Counts are recomputed from the index rather than carried over from the build
     so the manifest stays correct even when the build step was skipped.
     """
-    from megatron.core.datasets.indexed_dataset import IndexedDataset
+    IndexedDataset = _megatron_indexed_dataset().IndexedDataset
     from transformers import AutoTokenizer
 
     dataset = IndexedDataset(prefix)
@@ -621,7 +639,8 @@ def main():
 
     else:
         import numpy
-        from megatron.core.datasets.indexed_dataset import DType
+
+        DType = _megatron_indexed_dataset().DType
 
         dtype = DType.optimal_dtype(vocab_size)
         dtype_name = numpy.dtype(dtype).name

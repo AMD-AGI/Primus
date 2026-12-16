@@ -181,9 +181,9 @@ def test_on_on_gfx1250_whatever_msa_bwd_store_ds_says():
     assert "msa_dkdv_two_token_steps" not in MSATransformerConfig.__dataclass_fields__
     assert "msa_dkdv_two_token_steps" in attention._MSA_GFX1250_PATHS
     A = MinimaxSparseAttention
-    assert A._dkdv_two_token_steps(_fake_attention()) == {"dkdv_two_token_steps": True}
+    assert A._dkdv_two_token_steps(_fake_attention())["dkdv_two_token_steps"] is True
     # the dK/dV kernel serves both dQ paths
-    assert A._dkdv_two_token_steps(_fake_attention(msa_bwd_store_ds=False)) == {"dkdv_two_token_steps": True}
+    assert A._dkdv_two_token_steps(_fake_attention(msa_bwd_store_ds=False))["dkdv_two_token_steps"] is True
     other_gpu = _fake_attention()
     other_gpu._gfx1250 = False
     assert A._dkdv_two_token_steps(other_gpu) == {}

@@ -78,7 +78,7 @@ distributed optimizer wants to overlap, both of which are driven at module / par
 
 The split is purely at the Python/autograd level — the kernels are unchanged.
 
-On MI455X (gfx1250) each MegaMoE backward stage first waits for the reduce-scatters issued before
+On gfx1250 each MegaMoE backward stage first waits for the reduce-scatters issued before
 it (`turbo_mega_moe_ordered_grad_reduce`, on by default there; no effect with `overlap_grad_reduce`
 off). A stage's kernels wait for the other ranks while each of their workgroups keeps 278528 B of its
 compute unit's 320 KiB of LDS, which leaves no room for an RCCL workgroup (85472 B) on that GPU. A
