@@ -6,9 +6,10 @@
 
 """The trainer's slice run on CPU (see ``slice_trainer_worker.py``): ``DiffusersTrainer`` with ``primus_diffusion_pp.virtual`` for rank
 ``k`` of a 2-stage pipeline (``world 2``) against rank ``(k, s)`` of the trainer's real pipeline (``pp 2`` x shard 2, ``world 4``) that
-recorded step 1: bitwise equal gradient shards, losses, token-choice statistics and parameters after the optimizer step, for tiny Wan and
-the token-choice Nucleus MoE at EP 1 and EP 2, with and without activation checkpointing, ``reshard_after_forward`` true and false; the
-per-action records of three steps; the default path without a record key."""
+recorded every step: bitwise equal gradient shards, losses, token-choice statistics and parameters after the optimizer step, for tiny Wan
+and the token-choice Nucleus MoE at EP 1 and 2, with and without activation checkpointing, ``reshard_after_forward`` true and false, at
+every step of three-step runs (each slice step replays the real step with its number); the per-action records; a slice run longer
+than its recordings; the default path without a record key."""
 
 import pytest
 

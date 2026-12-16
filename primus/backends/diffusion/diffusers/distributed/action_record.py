@@ -9,13 +9,13 @@
 YAML (``primus_diffusion_pp``, off by default, no environment variables)::
 
     primus_diffusion_pp:
-      record_actions: /path/actions_pp{pp_rank}_dp{dp_rank}.jsonl   # the per-action record of every step after the warm-up
-      record_warmup_steps: 1                                         # steps <= this are not written (default 1)
-      record_pipeline: /path/pipeline_pp{pp_rank}_dp{dp_rank}.pt     # real pipeline only: what the rank received in one step,
-      record_pipeline_step: 1                                        #   the step it is taken from (default 1)
+      record_actions: /path/actions_pp{pp_rank}_dp{dp_rank}.jsonl      # the per-action record of every step after the warm-up
+      record_warmup_steps: 1                                            # steps <= this are not written (default 1)
+      record_pipeline: /path/pipeline_pp{pp_rank}_dp{dp_rank}_s{step}.pt  # real pipeline only: what the rank received, per step
 
 ``{pp_rank}`` and ``{dp_rank}`` in a path are the rank's pipeline stage (the virtual rank of a slice) and data-parallel index; a
-path that would be shared by several ranks of the run is refused at start-up.
+path that would be shared by several ranks of the run is refused at start-up. ``record_pipeline`` has one file per step
+(``{step}``, 1-based, required).
 
 * **Per-action record** (``record_actions``, JSON lines). The first line is the header (``format``, ``version``, ``source``:
   ``engine`` for the real pipeline, ``slice`` for the slice run, the layout, ``microbatches``, ``warmup_steps``); then one line
@@ -26,9 +26,12 @@ path that would be shared by several ranks of the run is refused at start-up.
   loss of the micro-batch is inside its ``F``. On a CUDA device the times are CUDA events (a reduction record is the issue cost,
   its wait is in ``WAIT_REDUCE_GRAD``); the peaks are ``torch.cuda.max_memory_allocated`` / ``max_memory_reserved`` since the step
   began, with the counters reset at its start, and ``null`` on the CPU.
-* **Pipeline recording** (``record_pipeline``, real pipeline only): the activations and gradients the rank received from other
-  ranks in step ``record_pipeline_step`` and the global squared gradient norm of that step (``Recording``), which a slice replays
-  (``neighbours: {mode: replay, path: ...}``): the slice clips with the recorded norm, so its update equals the real stage's.
+* **Pipeline recording** (``record_pipeline``, real pipeline only): for every step after the warm-up, the activations and gradients
+  the rank received from other ranks and the global squared gradient norm of that step (``Recording``, one file per step). A slice
+  replays them (``neighbours: {mode: replay, path: ...{step}...}``): its step ``n`` takes the recording of the real step ``n`` and clips
+  with its norm, so its update equals the real stage's at every step it has a recording for (set ``record_warmup_steps: 0`` to record
+  step 1 as well). The tensors are copied while the step runs, inside the timed ``F`` and ``B`` calls: ``record_actions`` and
+  ``record_pipeline`` are refused together (record twice, once for the replay and once for the times).
 
 The wrappers touch nothing when the keys are unset: no stage method is replaced.
 """
@@ -45,7 +48,7 @@ import torch
 from primus.backends.diffusion.diffusers import options
 
 SECTION = "primus_diffusion_pp"
-KEYS = ("record_actions", "record_warmup_steps", "record_pipeline", "record_pipeline_step")
+KEYS = ("record_actions", "record_warmup_steps", "record_pipeline")
 FORMAT = "pipeline-action-record"
 VERSION = 1
 
@@ -56,8 +59,7 @@ Action = Tuple[str, int, Optional[int]]
 class RecordConfig:
     actions: Optional[str] = None  #: path template of the per-action record (``None``: off)
     warmup_steps: int = 1  #: steps <= this are not written
-    pipeline: Optional[str] = None  #: path template of the replay recording (``None``: off)
-    pipeline_step: int = 1  #: the step (1-based) the replay recording is taken from
+    pipeline: Optional[str] = None  #: path template of the replay recording, with ``{step}`` (``None``: off)
 
     @classmethod
     def from_options(cls) -> "RecordConfig":
@@ -72,12 +74,12 @@ class RecordConfig:
         warm = options.integer(f"{SECTION}.record_warmup_steps", 1)
         if warm is None or warm < 0:
             raise ValueError(f"{SECTION}.record_warmup_steps must be an integer >= 0, got {warm!r}")
-        step = options.integer(f"{SECTION}.record_pipeline_step", 1)
-        if step is None or step < 1:
-            raise ValueError(f"{SECTION}.record_pipeline_step must be an integer >= 1, got {step!r}")
-        cfg = cls(path("record_actions"), warm, path("record_pipeline"), step)
-        if cfg.pipeline is None and options.explicit(f"{SECTION}.record_pipeline_step"):
-            raise ValueError(f"{SECTION}.record_pipeline_step is set without {SECTION}.record_pipeline")
+        cfg = cls(path("record_actions"), warm, path("record_pipeline"))
+        if cfg.pipeline is not None and "{step}" not in cfg.pipeline:
+            raise ValueError(
+                f"{SECTION}.record_pipeline {cfg.pipeline!r} needs {{step}}: the real run writes one recording per step and a slice "
+                "replays the recording of its own step"
+            )
         return cfg
 
     @property
@@ -85,9 +87,12 @@ class RecordConfig:
         return self.actions is not None or self.pipeline is not None
 
 
-def resolve_path(template: str, key: str, pp_rank: int, dp_rank: int, pp_ranks: int, dp_size: int) -> str:
-    """``template`` with ``{pp_rank}`` and ``{dp_rank}`` filled in. A template that every rank of the run would resolve to the
-    same file is an error (the ranks would overwrite each other)."""
+def resolve_path(
+    template: str, key: str, pp_rank: int, dp_rank: int, pp_ranks: int, dp_size: int, keep: Sequence[str] = ()
+) -> str:
+    """``template`` with ``{pp_rank}`` and ``{dp_rank}`` filled in (the placeholders in ``keep``, e.g. ``step``, stay for a later
+    ``format``). A template that every rank of the run would resolve to the same file is an error (the ranks would overwrite each
+    other)."""
     where = f"{SECTION}.{key}"
     for field, needed in (("pp_rank", pp_ranks > 1), ("dp_rank", dp_size > 1)):
         if needed and "{" + field + "}" not in template:
@@ -96,11 +101,10 @@ def resolve_path(template: str, key: str, pp_rank: int, dp_rank: int, pp_ranks: 
                 "put {" + field + "} in the path"
             )
     try:
-        return template.format(pp_rank=pp_rank, dp_rank=dp_rank)
+        return template.format(pp_rank=pp_rank, dp_rank=dp_rank, **{k: "{" + k + "}" for k in keep})
     except (KeyError, IndexError, ValueError) as exc:
-        raise ValueError(
-            f"{where} {template!r}: only {{pp_rank}} and {{dp_rank}} may be used in it ({exc})"
-        ) from exc
+        allowed = " and ".join("{" + f + "}" for f in ("pp_rank", "dp_rank", *keep))
+        raise ValueError(f"{where} {template!r}: only {allowed} may be used in it ({exc})") from exc
 
 
 def _device_type(device: Any) -> str:
@@ -294,9 +298,10 @@ class EngineRecords:
             )
             path = resolve_path(cfg.actions, "record_actions", pp_rank, dp_rank, pp_ranks, dp_size)
             self.actions = ActionRecorder(path, header, cfg.warmup_steps, device)
+        self.dp_size, self.ep = dp_size, int(getattr(getattr(pmesh, "dims", None), "ep", 1) or 1)
         if cfg.pipeline is not None:
             self.pipeline_path = resolve_path(
-                cfg.pipeline, "record_pipeline", pp_rank, dp_rank, pp_ranks, dp_size
+                cfg.pipeline, "record_pipeline", pp_rank, dp_rank, pp_ranks, dp_size, keep=("step",)
             )
         self.timer: Optional[StageActionTimer] = None
         self.recorder: Any = None
@@ -316,10 +321,15 @@ class EngineRecords:
             ).attach([stage])
         self._arm()
 
+    @property
+    def recording_step(self) -> bool:
+        """Whether the replay recording takes this step (every step after the warm-up)."""
+        return self.step > self.cfg.warmup_steps
+
     def _arm(self) -> None:
         if self.recorder is not None:
             self.recorder.trace.clear()
-            self.recorder.active = self.step == self.cfg.pipeline_step
+            self.recorder.active = self.recording_step
 
     def begin_step(self) -> None:
         self.step += 1
@@ -333,8 +343,14 @@ class EngineRecords:
         """``times``: the slice's ``(action, seconds)`` list; ``None`` for a real pipeline (the wrappers' own)."""
         if self.actions is not None:
             self.actions.set_times(times if times is not None else self.timer.seconds())
-        if self.recorder is not None and self.step == self.cfg.pipeline_step:
-            self._snapshot = self.recorder.recording().snapshot()
+        if self.recorder is not None and self.recording_step:
+            # host copies: the recorder's device clones are dropped at once, so the stage carries no extra device memory into the next
+            # step (and none into the memory record of a run that records its times)
+            rec = self.recorder.recording()
+            self._snapshot = rec.snapshot(cpu=True)
+            self._snapshot.step, self._snapshot.dp_size, self._snapshot.ep = self.step, self.dp_size, self.ep
+            rec.forward.clear()
+            rec.backward.clear()
 
     def end_step(self, grad_norm_sq: Optional[torch.Tensor]) -> None:
         if self.actions is not None:
@@ -342,13 +358,17 @@ class EngineRecords:
         if self._snapshot is not None:
             snapshot, self._snapshot = self._snapshot, None
             snapshot.grad_norm_sq = None if grad_norm_sq is None else float(grad_norm_sq)
-            os.makedirs(os.path.dirname(os.path.abspath(self.pipeline_path)) or ".", exist_ok=True)
-            snapshot.save(self.pipeline_path)
+            path = self.pipeline_path.format(step=snapshot.step)
+            os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+            snapshot.save(path)
 
 
-def engine_records(engine: Any, pmesh: Any, pp_rank: int, pp: int, microbatches: int, source: str):
-    """:class:`EngineRecords` for the engine's record keys, or ``None`` when none is set."""
+def engine_records(
+    engine: Any, pmesh: Any, pp_rank: int, pp: int, microbatches: int, source: str, schedule: str = "1f1b"
+):
+    """:class:`EngineRecords` for the engine's record keys, or ``None`` when none is set. ``schedule`` is the one the run steps (the
+    header of the per-action record names it)."""
     cfg = RecordConfig.from_options()
     if not cfg.enabled:
         return None
-    return EngineRecords(cfg, pmesh, pp_rank, pp, microbatches, engine.config.device, source)
+    return EngineRecords(cfg, pmesh, pp_rank, pp, microbatches, engine.config.device, source, schedule)
