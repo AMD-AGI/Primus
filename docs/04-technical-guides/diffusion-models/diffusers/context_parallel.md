@@ -59,10 +59,17 @@ sums over the sequence shards; they are summed over the CP ranks and averaged ov
 Model-specific notes:
 
 - Flux: the unfused attention layout only. If `fuse_qkv_projections` was applied before CP is enabled, CP is refused.
-- Nucleus-Image: under `primus_diffusion_attention.backend: flash` or `fp8` the attention is **not** served by Primus-Turbo, whose
-  Ulysses attention takes queries and keys of equal length. It falls back to diffusers' own kernel (one warning per rank, reason "keys of
-  length ... meet queries of length ...") through the same Ulysses class, with the backward replaced on diffusers 0.43.x so that the key and
-  value gradients use their own length. Pipeline stages carry the text at its full length; each block splits it again.
+- Nucleus-Image: the image queries meet image + text keys, so keys and queries have different lengths. Whether
+  `primus_diffusion_attention.backend: flash` serves that with Primus-Turbo depends on the installed Primus-Turbo:
+  - A Primus-Turbo whose `flash_attn_usp_func` takes a separate key/value length (the Primus override detects this from the signature of the
+    helper behind it; the install log line then carries "keys of another length than the queries included") serves the call with its Ulysses
+    kernel. Ulysses only: with a ring degree above 1 the call is not served by Primus-Turbo (Nucleus-Image refuses a ring anyway). Under `fp8`
+    it also needs both global lengths (local length times the Ulysses degree) to be multiples of 64, which 32,760 image tokens are not, so
+    `fp8` falls back there (next item).
+  - Otherwise (a Primus-Turbo whose usp attention takes equal lengths) the call is **not** served by Primus-Turbo: it falls back to diffusers'
+    own kernel (one warning per rank, reason "keys of length ... meet queries of length ...") through the same Ulysses class, with the backward
+    replaced on diffusers 0.43.x so that the key and value gradients use their own length. The same holds for the `sdpa` backend.
+  - Pipeline stages carry the text at its full length; each block splits it again.
 - Qwen-Image: a prompt mask is supported under Ulysses only (the ring loop has no mask path, so ring refuses a mask). Text that
   does not divide by the CP degree is zero-padded to the next multiple under a mask, which leaves the attention result
   unchanged; this also applies when every prompt of a batch has the same length and no mask was passed. A masked call runs on
