@@ -567,7 +567,9 @@ def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_stat
     """Under the keep policy the recompute reuses the kept output: no second forward GEMM, and the gradients
     and (with delayed scaling, on refresh and scaled steps alike) the stored scales match an unrouted model
     without checkpointing. Compiled, the checkpointed blocks call both FP8 ops through the dispatcher with no
-    graph break, and the policy still keeps their outputs."""
+    graph break, and the policy still keeps their outputs. The FP8 ops are not declared safe from Inductor's
+    reuse, so the blocks compile keep-safe (``apply_keeping_self_attention``); compiled, the reference is the same
+    routed blocks compiled with the same options without checkpointing, and they match it bit for bit."""
     from torch._dynamo.utils import counters
 
     helpers = pytest.importorskip("nemo_automodel.components.distributed.activation_checkpointing")
@@ -625,14 +627,27 @@ def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_stat
     torch.manual_seed(0)
     reference, keep = Model(), Model()
     keep.load_state_dict(reference.state_dict())
+    if compiled:  # what the checkpointing must match; routed against unrouted is tested above and in eager
+        assert kept_linear.install(reference, ffn_up=True, qkv=False, log_prefix="[test]") == 2
     assert kept_linear.install(keep, ffn_up=True, qkv=False, log_prefix="[test]") == 2
-    ac.apply_keeping_self_attention(
-        helpers, keep, ("blocks",), log_prefix="[test]", extra_ops=kept_linear.KEPT_LINEAR_OPS
+    routed = kept_linear.routed_ops(keep)
+    assert routed == ("primus_automodel::kept_fp8_linear.default",) + (
+        ("primus_automodel::kept_fp8_linear_delayed.default",) if delayed else ()
     )
+    ac.apply_keeping_self_attention(
+        helpers,
+        keep,
+        ("blocks",),
+        log_prefix="[test]",
+        extra_ops=routed,
+        reuse_safe_ops=kept_linear.REUSE_SAFE_OPS,
+    )
+    assert all("compile" in vars(block._checkpoint_wrapped_module) for block in keep.blocks), "not keep-safe"
     torch._dynamo.reset()
     counters.clear()
     if compiled:
         for ref_block, keep_block in zip(reference.blocks, keep.blocks):
+            ac.compile_keeping_outputs_intact(ref_block)  # the kept blocks' Inductor options
             ref_block.compile()
             keep_block._checkpoint_wrapped_module.compile()
 
@@ -655,12 +670,9 @@ def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_stat
         # Two blocks, one routed linear each: once in the forward, not again in the recompute.
         assert calls["n"] == 2
         for a, b in zip(grads_keep, grads_ref):
-            if compiled:  # the checkpointed graphs may fuse the elementwise ops differently
-                torch.testing.assert_close(a, b)
-            else:
-                assert torch.equal(a, b)
+            assert torch.equal(a, b)
         if delayed:
-            assert scales(keep) == (pytest.approx(scales(reference)) if compiled else scales(reference))
+            assert scales(keep) == scales(reference)
     if compiled:
         assert counters["stats"]["unique_graphs"] >= 1
         assert not counters["graph_break"]

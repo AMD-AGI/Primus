@@ -666,7 +666,7 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
     monkeypatch.setattr(kept_linear, "_linear", counted_linear)
     extra_ops, safe = (), ()
     if "kept_linear" in kept:
-        extra_ops, safe = kept_linear.KEPT_LINEAR_OPS, kept_linear.REUSE_SAFE_OPS
+        extra_ops, safe = ("primus_automodel::kept_linear.default",), kept_linear.REUSE_SAFE_OPS
     if "ffn_down_fused" in kept:
         extra_ops, safe = extra_ops + ffn_down_fused.KEPT_OPS, safe + ffn_down_fused.REUSE_SAFE_OPS
     if kept == "undeclared_biasless_up":
@@ -704,6 +704,8 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         model.load_state_dict(reference.state_dict())
         if "kept_linear" in kept:
             assert kept_linear.install(model, ffn_up=True, qkv=True, log_prefix="[test]") == 2 * count
+            # what the Wan parallelizer passes: plain linears call the BF16 kept op only
+            assert kept_linear.routed_ops(model) == extra_ops[:1]
         if kept == "undeclared_biasless_up":
             for block in model.blocks:
                 _biasless_up(block)

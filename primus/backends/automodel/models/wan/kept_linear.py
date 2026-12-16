@@ -70,7 +70,9 @@ KEPT_LINEAR_OPS = (
 # compiled forward (``test_keep_policy_inductor_reuse.py``). The declaration holds for Wan blocks only and is the
 # caller's to make: nothing checks the block type, so a caller wrapping other blocks must not pass it, or those blocks
 # compile with the reuse on. A kept op not declared safe compiles its blocks with the reuse off. The FP8 ops are not
-# listed: they add the bias outside the op, where a fused bias add can be written into the kept output.
+# listed: they add the bias outside the op, where a fused bias add can be written into the kept output. The Wan
+# parallelizer passes only the ops the routed linears call (``routed_ops``), so the FP8 ops make only FP8 runs compile
+# with the reuse off.
 REUSE_SAFE_OPS = ("primus_automodel::kept_linear",)
 
 
@@ -356,6 +358,29 @@ def route(linear: torch.nn.Module) -> bool:
         linear.forward = functools.partial(forward, linear)
         return True
     return False
+
+
+# The kept ops each routed forward calls (a delayed-scaling linear's eval forwards call the dynamic op).
+_OPS_OF_FORWARD = {
+    _kept_forward: ("primus_automodel::kept_linear.default",),
+    _kept_fp8_forward: ("primus_automodel::kept_fp8_linear.default",),
+    _kept_fp8_delayed_forward: (
+        "primus_automodel::kept_fp8_linear_delayed.default",
+        "primus_automodel::kept_fp8_linear.default",
+    ),
+}
+
+
+def routed_ops(model) -> Tuple[str, ...]:
+    """The kept ops the linears ``install`` routed in ``model.blocks`` call, in ``KEPT_LINEAR_OPS`` order: what to
+    pass to the keep policy, so that an op no linear calls (an FP8 op in a BF16 run) does not make the blocks
+    compile keep-safe."""
+    used = set()
+    for block in getattr(model, "blocks", ()):
+        for module in block.modules():
+            forward = getattr(module, "forward", None)
+            used.update(_OPS_OF_FORWARD.get(getattr(forward, "func", None), ()))
+    return tuple(op for op in KEPT_LINEAR_OPS if op in used)
 
 
 def install(model, *, ffn_up: bool, qkv: bool, log_prefix: str) -> int:
