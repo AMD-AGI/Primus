@@ -632,18 +632,31 @@ class Recording:
     #: the squared global gradient norm of the recorded step (the real pipeline's all-reduced value), which a replaying slice clips
     #: with; ``None`` when the recording does not carry it
     grad_norm_sq: Optional[float] = None
+    #: the (1-based) step of the real run the recording is of, and the data-parallel size and expert-parallel size it was taken at;
+    #: ``None`` when not recorded (an older file, or a recorder used directly): a replaying trainer compares what is set
+    step: Optional[int] = None
+    dp_size: Optional[int] = None
+    ep: Optional[int] = None
 
-    def snapshot(self) -> "Recording":
-        """A copy that later steps of the recorder do not change."""
+    def snapshot(self, cpu: bool = False) -> "Recording":
+        """A copy that later steps of the recorder do not change. ``cpu``: the tensors are host copies (the recorder's own can then be
+        dropped)."""
+
+        def host(table):
+            return {k: tuple(None if t is None else t.detach().cpu() for t in v) for k, v in table.items()}
+
         return Recording(
             self.pp,
             self.V,
             self.rank,
             self.schedule,
             self.microbatches,
-            dict(self.forward),
-            dict(self.backward),
+            host(self.forward) if cpu else dict(self.forward),
+            host(self.backward) if cpu else dict(self.backward),
             self.grad_norm_sq,
+            self.step,
+            self.dp_size,
+            self.ep,
         )
 
     def save(self, path: str) -> None:
@@ -659,6 +672,8 @@ class Recording:
                 "forward": pack(self.forward),
                 "backward": pack(self.backward),
                 "grad_norm_sq": self.grad_norm_sq,
+                "step": self.step,
+                "data_layout": {"dp_size": self.dp_size, "ep": self.ep},
             },
             path,
         )
@@ -680,6 +695,9 @@ class Recording:
             unpack(blob["forward"]),
             unpack(blob["backward"]),
             blob.get("grad_norm_sq"),
+            blob.get("step"),
+            (blob.get("data_layout") or {}).get("dp_size"),
+            (blob.get("data_layout") or {}).get("ep"),
         )
 
     def carry_meta(self) -> Optional[Tuple[Tuple[Tuple[int, ...], torch.dtype], ...]]:
@@ -788,7 +806,7 @@ class PipelineRecorder:
     def __init__(self, pp: int, V: int, rank: int, schedule: str, microbatches: int):
         self.rec = Recording(pp, V, rank, schedule, microbatches)
         self.trace: List[Action] = []
-        #: while False the wrappers keep the trace but copy no tensor (a trainer records one step of many)
+        #: while False the wrappers keep the trace but copy no tensor (a trainer records the steps after its warm-up)
         self.active = True
 
     def attach(self, stages: Sequence[Any]) -> "PipelineRecorder":
@@ -980,18 +998,7 @@ class SliceRunner:
                 )
             self._recording = Recording.load(cfg.replay_path)
         if self._recording is not None:
-            r = self._recording
-            if (r.pp, r.V, r.rank, r.schedule, r.microbatches) != (
-                cfg.pp,
-                cfg.V,
-                cfg.rank,
-                cfg.schedule,
-                cfg.microbatches,
-            ):
-                raise ValueError(
-                    f"the recording is of (pp {r.pp}, V {r.V}, rank {r.rank}, {r.schedule}, M {r.microbatches}), "
-                    f"the slice is (pp {cfg.pp}, V {cfg.V}, rank {cfg.rank}, {cfg.schedule}, M {cfg.microbatches})"
-                )
+            self._check_recording(self._recording)
         self.fsdp = None if fsdp is None else dict(fsdp)
         if chunks is None:
             chunks = stage_chunks(model, cfg)
@@ -1014,6 +1021,34 @@ class SliceRunner:
         )
         self.stages: Dict[int, Any] = {}
         self.neighbours: Optional[Neighbours] = None
+
+    def _check_recording(self, r: Recording) -> None:
+        cfg = self.cfg
+        if (r.pp, r.V, r.rank, r.schedule, r.microbatches) != (
+            cfg.pp,
+            cfg.V,
+            cfg.rank,
+            cfg.schedule,
+            cfg.microbatches,
+        ):
+            raise ValueError(
+                f"the recording is of (pp {r.pp}, V {r.V}, rank {r.rank}, {r.schedule}, M {r.microbatches}), "
+                f"the slice is (pp {cfg.pp}, V {cfg.V}, rank {cfg.rank}, {cfg.schedule}, M {cfg.microbatches})"
+            )
+
+    def use_recording(self, recording: Recording) -> None:
+        """Replay ``recording`` from the next step on (``neighbours: replay``; a trainer takes the recording of each step of the real
+        run). It must be of this slice's layout and carry the same shapes the stages were made for."""
+        if self.cfg.neighbours != "replay":
+            raise ValueError("use_recording needs neighbours: replay")
+        self._check_recording(recording)
+        if self._carry_meta is not None and recording.carry_meta() != self._carry_meta:
+            raise ValueError(
+                f"the recording carries {recording.carry_meta()}, the stages were made for {self._carry_meta}"
+            )
+        self._recording = recording
+        if isinstance(self.neighbours, ReplayNeighbours):
+            self.neighbours.recording = recording
 
     # ------------------------------------------------------------------ set-up (first step)
     def _setup(self, arg_mbs: Sequence[Any], kwarg_mbs: Sequence[Dict[str, Any]]) -> None:

@@ -6,33 +6,38 @@
 
 """The trainer's slice run on CPU: ``DiffusersTrainer`` with ``primus_diffusion_pp.virtual`` against the trainer's real pipeline.
 
-Two phases per case, each a set of gloo processes with a trainer of its own (the trainer, not hand-built engines):
+Phases per case, each a set of gloo processes with a trainer of its own (the trainer, not hand-built engines):
 
 * ``real``: ``pp_size 2`` x ``dp_shard 2`` (world 4), the trainer's ``PipelineEngine``. It records, per rank ``(k, s)`` (pipeline
-  stage ``k``, data-parallel index ``s``), what the rank received in step 1 and the global gradient norm
-  (``primus_diffusion_pp.record_pipeline``), and the per-action record (``record_actions``); it saves what it measured of step 1.
+  stage ``k``, data-parallel index ``s``) and for every step, what the rank received and the global gradient norm
+  (``primus_diffusion_pp.record_pipeline``, ``record_warmup_steps: 0``), and saves what it measured of every step.
+* ``real_act`` (cases of more than one step): the same real run with ``record_actions`` instead (the two keys are refused together:
+  the recording copies tensors inside the timed calls).
 * ``slice``, once per ``k`` in ``{0, 1}``: ``pp_size 1`` x ``dp_shard 2`` (world 2) with ``primus_diffusion_pp.virtual: {pp: 2, V: 1,
-  rank: k, schedule: 1f1b, neighbours: {mode: replay, path: <the recording of (k, s)>}}``. Process ``s`` of the pair is rank
-  ``(k, s)``: same data stream, same objective draws, same seeded weights.
+  rank: k, schedule: 1f1b, neighbours: {mode: replay, path: <the recordings of (k, s), one per step>}}``. Process ``s`` of the pair is
+  rank ``(k, s)``: same data stream, same objective draws, same seeded weights. Its step ``n`` replays the real step ``n``.
 
-Criteria, fixed before the build (step 1; each is a bitwise comparison of what rank ``(k, s)`` of the slice holds with what rank
-``(k, s)`` of the real run held):
+Criteria, fixed before the build (every step; each is a bitwise comparison of what rank ``(k, s)`` of the slice holds with what rank
+``(k, s)`` of the real run held at the same step):
 
 * the local gradient shard of every parameter of stage ``k`` before the optimizer step: same name set, equal, not vacuous (finite,
   at least half non-zero, the clip active in the real run);
-* the last stage's losses (the slice that does not own the last stage reports ``nan``, not 0);
+* the last stage's losses, one per step (the slice that does not own the last stage reports ``nan``, not 0);
 * a token-choice MoE: the gates' accumulated expert loads and aux values before the update, the reduced loads of the step, and the
   gate bias after ``update_bias`` (it moved);
 * every parameter after the optimizer step, a bare ``nn.Parameter`` of the model included (it changed in the step);
-* the squared global gradient norm the slice clipped with is the recorded one, and the slice's own local norm is smaller (the clip with
-  the local norm would be a different update);
+* the squared global gradient norm the slice clipped with is the recorded one of its step, and the slice's own local norm is smaller
+  (the clip with the local norm would be a different update);
+* the data: the values of the step's micro-batches and the loop generator's state;
 * structure that values alone do not show: the number of FSDP2 units and of activation-checkpoint wrappers of the stage, and how many
   times every block ran its forward in the step (with activation checkpointing twice per micro-batch);
-* at rest ``model.named_parameters()`` and the runner's ``named_parameters()`` yield the same objects.
+* at rest ``model.named_parameters()`` and the runner's ``named_parameters()`` yield the same objects, and the optimizer holds them;
+* the recordings of different steps differ (a slice that replayed one step at every step could not pass).
 
-``p2`` (three steps on both sides): the per-action records hold only the steps after the warm-up, every step the same action
-sequence as the real stage's, the memory fields are present (``null`` on the CPU), and the stages of the slice keep no state of the
-previous step. ``syn`` (rank 0, synthetic neighbours): the slice runs and clips with its local norm.
+The ``p2*`` cases (three steps on both sides) add the per-action records: only the steps after the warm-up, every step the same action
+sequence as the real stage's, the memory fields present (``null`` on the CPU), and the stages of the slice keep no state of the
+previous step. ``p2_missing``: a slice run longer than the recording is refused at the first step without one. ``syn`` (rank 0,
+synthetic neighbours): the slice runs and clips with its local norm.
 """
 
 import json
@@ -68,9 +73,20 @@ CASES = {
     "nuc_ep2_r1": dict(model="nucleus", ep=2, reshard=True),
     "nuc_ep2_ac_r0": dict(model="nucleus", ep=2, reshard=False, ac=True),
     "nuc_ep2_ac_r1": dict(model="nucleus", ep=2, reshard=True, ac=True),
-    # three steps on both sides: the records
+    # three steps on both sides: every step bitwise, and the records
     "p2": dict(model="wan", reshard=False, steps=3),
+    "p2_ac_r1": dict(model="wan", reshard=True, ac=True, steps=3),
+    "p2_nuc_ep2": dict(model="nucleus", ep=2, reshard=False, steps=3),
     "p2_nuc_ep2_ac": dict(model="nucleus", ep=2, reshard=True, ac=True, steps=3),
+    # a slice run longer than the recording: refused at the step that has none
+    "p2_missing": dict(
+        model="wan",
+        reshard=False,
+        steps=2,
+        slice_steps=3,
+        expect_refusal="no recording for step 3",
+        slice_ranks=(1,),
+    ),
     # the default path: no record key, no wrapper (real pipeline only)
     "default": dict(model="wan", reshard=False, real_only=True, no_records=True),
     # synthetic neighbours (rank 0 only)
@@ -107,11 +123,14 @@ def _args(spec, root, phase, k=None):
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
 
     pp_section = {"schedule": "1f1b"}
-    if phase == "real":
-        if not spec.get("no_records"):
+    if phase in ("real", "real_act"):
+        if phase == "real" and not spec.get("no_records"):
             pp_section.update(
-                record_pipeline=os.path.join(root, "rec_pp{pp_rank}_dp{dp_rank}.pt"),
-                record_pipeline_step=1,
+                record_pipeline=os.path.join(root, "rec_pp{pp_rank}_dp{dp_rank}_s{step}.pt"),
+                record_warmup_steps=0,
+            )
+        if phase == "real_act":
+            pp_section.update(
                 record_actions=os.path.join(root, "real_actions_pp{pp_rank}_dp{dp_rank}.jsonl"),
                 record_warmup_steps=1,
             )
@@ -120,7 +139,7 @@ def _args(spec, root, phase, k=None):
         neighbours = (
             "synthetic"
             if spec.get("synthetic")
-            else {"mode": "replay", "path": os.path.join(root, "rec_pp{pp_rank}_dp{dp_rank}.pt")}
+            else {"mode": "replay", "path": os.path.join(root, "rec_pp{pp_rank}_dp{dp_rank}_s{step}.pt")}
         )
         pp_section.update(
             virtual=dict(
@@ -140,7 +159,12 @@ def _args(spec, root, phase, k=None):
         model = {"name": "nucleus_moe", "impl": "diffusers", "config": {"arch": dict(ew.ARCH), "seed": 0}}
     cfg = {
         "model": model,
-        "training": {"steps": spec["steps"], "gradient_accumulation_steps": M, "save_steps": 0, "seed": SEED},
+        "training": {
+            "steps": spec["steps"] if phase != "slice" else spec.get("slice_steps", spec["steps"]),
+            "gradient_accumulation_steps": M,
+            "save_steps": 0,
+            "seed": SEED,
+        },
         "data": {"source": "tiny_slice"},
         "parallelism": parallelism,
         "optimizer": {"lr": LR, "max_grad_norm": CLIPS[spec["model"]], "impl": "torch"},
@@ -259,58 +283,82 @@ def _structure(engine, sliced):
     )
 
 
+def _params(engine, sliced):
+    """``((name, parameter) pairs, at_rest)``: the model's parameters, or the runner's when the model's are not the runner's (a stale
+    parameter of the model may have lost its storage: nothing is read from it then)."""
+    mine = [(_clean(n), p) for n, p in engine.module.named_parameters()]
+    if not sliced:
+        return mine, True
+    runner = [(_clean(n), p) for n, p in engine._runner.named_parameters()]
+    same = {n: id(p) for n, p in mine} == {n: id(p) for n, p in runner}
+    return (mine if same else runner), same
+
+
+def _loads_and_bias(engine):
+    from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+        TokenChoiceCallback,
+    )
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    cb = next((c for c in extension_points.step_callbacks if isinstance(c, TokenChoiceCallback)), None)
+    loads = None if cb is None or cb.last_loads is None else cb.last_loads.detach().clone()
+    bias = {
+        _clean(n): m.e_score_correction_bias.detach().clone()
+        for n, m in engine.module.named_modules()
+        if hasattr(m, "e_score_correction_bias") and hasattr(m, "apply_bias_update")
+    }
+    return loads, bias
+
+
 def _install(engine, store, sliced, loop):
-    """Capture what step 1 holds before and after the optimizer step (wrapping ``engine.optimizer_step`` of this instance)."""
+    """Capture, for every step, what the stage holds before and after the optimizer step (wrapping ``engine.optimizer_step`` of this
+    instance). ``store["steps"][i]`` is step ``i + 1``; the reduced loads and the bias after ``update_bias`` are read when the next step
+    starts (the callbacks run after the optimizer step) and by :func:`_after` for the last."""
     store["fwd"] = _count_block_forwards(engine.module)
+    store["steps"] = []
+    seen = {}
     orig = engine.optimizer_step
 
-    def named():
-        return [(_clean(n), p) for n, p in engine.module.named_parameters()]
+    def finish_previous():
+        if store["steps"] and "loads" not in store["steps"][-1]:
+            store["steps"][-1]["loads"], store["steps"][-1]["bias"] = _loads_and_bias(engine)
+
+    store["finish"] = finish_previous
 
     def wrapped():
-        if "grads" not in store:
-            pairs = named()
-            store["names"] = sorted(n for n, _ in pairs)
-            store["grads"] = {n: _local(p.grad) for n, p in pairs if p.grad is not None}
-            store["params_before"] = {n: _local(p) for n, p in pairs}
-            store["gates"] = {_clean(n): v for n, v in sw._gate_stats(engine.module).items()}
-            store["fwd_step1"] = dict(store["fwd"])
-            store["batches_step1"] = [_fingerprint(b) for b in loop.step_batches]
-            params = [p for g in engine.optimizer.param_groups for p in g["params"]]
-            store["local_sq"] = float(engine.grad_norm_sq_by_mesh(params))
-            if sliced:
-                store["identity"] = {n: id(p) for n, p in pairs}
-                store["runner_identity"] = {n: id(p) for n, p in engine._runner.named_parameters()}
+        finish_previous()
+        entry = {}
+        pairs, entry["at_rest_before"] = _params(engine, sliced)
+        store.setdefault("names", sorted(n for n, _ in pairs))
+        entry["grads"] = {n: _local(p.grad) for n, p in pairs if p.grad is not None}
+        entry["params_before"] = {n: _local(p) for n, p in pairs}
+        entry["gates"] = {_clean(n): v for n, v in sw._gate_stats(engine.module).items()}
+        entry["fwd"] = {n: c - seen.get(n, 0) for n, c in store["fwd"].items()}
+        seen.update(store["fwd"])
+        entry["batches"] = [_fingerprint(b) for b in loop.step_batches]
+        entry["generator_state"] = loop.generator.get_state().clone()
+        params = [p for g in engine.optimizer.param_groups for p in g["params"]]
+        entry["local_sq"] = float(engine.grad_norm_sq_by_mesh(params))
+        store["steps"].append(entry)
         gn = orig()
-        if "params_after" not in store:
-            store["params_after"] = {n: _local(p) for n, p in named()}
-            store["grad_norm"] = float(gn)
-            store["norm_sq"] = float(engine.last_grad_norm_sq)
+        pairs, entry["at_rest_after"] = _params(engine, sliced)
+        entry["params_after"] = {n: _local(p) for n, p in pairs}
+        entry["grad_norm"], entry["norm_sq"] = float(gn), float(engine.last_grad_norm_sq)
         return gn
 
     engine.optimizer_step = wrapped
 
 
 def _after(engine, t, store, sliced):
-    from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
-        TokenChoiceCallback,
-    )
-    from primus.backends.diffusion.diffusers.protocols import extension_points
-
+    store.pop("finish")()
     store["losses"] = [float(h["loss"]) for h in t.loop.history]
-    store["batches_last"] = [_fingerprint(b) for b in t.loop.step_batches]
     store["generator_state"] = t.loop.generator.get_state().clone()
     store["structure"] = _structure(engine, sliced)
-    cb = next((c for c in extension_points.step_callbacks if isinstance(c, TokenChoiceCallback)), None)
-    store["last_loads"] = None if cb is None or cb.last_loads is None else cb.last_loads.detach().clone()
-    store["bias"] = {
-        _clean(n): m.e_score_correction_bias.detach().clone()
-        for n, m in engine.module.named_modules()
-        if hasattr(m, "e_score_correction_bias") and hasattr(m, "apply_bias_update")
-    }
     if sliced:
-        store["identity_after"] = {_clean(n): id(p) for n, p in engine.module.named_parameters()}
-        store["runner_identity_after"] = {n: id(p) for n, p in engine._runner.named_parameters()}
+        runner_ids = {id(p) for _, p in engine._runner.named_parameters()}
+        store["optimizer_is_runners"] = {
+            id(p) for g in engine.optimizer.param_groups for p in g["params"]
+        } == runner_ids
 
 
 # ------------------------------------------------------------------------------------------------ phases
@@ -324,18 +372,22 @@ def _read_records(path):
     return read_action_record(path)
 
 
-def _real(rank, world, root, spec):
-    """The real pipeline of the trainer: world 4 = pp 2 x shard 2; rank = k * 2 + s."""
+def _real(rank, world, root, spec, phase="real"):
+    """The real pipeline of the trainer: world 4 = pp 2 x shard 2; rank = k * 2 + s. ``phase`` ``real``: the replay recordings and
+    what every step held; ``real_act``: the per-action record only."""
     from primus.backends.diffusion.diffusers.distributed.pp import PipelineEngine
 
     k, s = rank // 2, rank % 2
-    t = _trainer(spec, root, "real", world, rank)
+    t = _trainer(spec, root, phase, world, rank)
     try:
         t.setup()
         assert t.pmesh.dims.pp == 2 and t.pmesh.pp_rank == k and t.pmesh.dp_rank == s
         t.init()
         engine = t.engine
         assert isinstance(engine, PipelineEngine) and engine._microbatches == M
+        if phase == "real_act":
+            t.train()
+            return dict(problems=[])
         if spec.get("no_records"):
             # the default path: no key, no wrapper, no file
             assert engine._records is None
@@ -358,133 +410,171 @@ def _real(rank, world, root, spec):
         assert t.loop.step == spec["steps"]
         clip = CLIPS[spec["model"]]
         problems = []
-        if not store["grad_norm"] > clip:
-            problems.append(f"the clip is not active in the real run (norm {store['grad_norm']} <= {clip})")
-        store["actions_file"] = os.path.join(root, f"real_actions_pp{k}_dp{s}.jsonl")
-        header, steps = _read_records(store["actions_file"])
-        store["actions"] = steps
-        store["header"] = header
+        for i, entry in enumerate(store["steps"], start=1):
+            if not entry["grad_norm"] > clip:
+                problems.append(
+                    f"the clip is not active in step {i} of the real run (norm {entry['grad_norm']} <= {clip})"
+                )
+        if not engine._records.recorder.rec.forward == {} == engine._records.recorder.rec.backward:
+            problems.append("the real stage still holds the recorded tensors after the run")
+        for i in range(1, spec["steps"] + 1):
+            if not os.path.exists(os.path.join(root, f"rec_pp{k}_dp{s}_s{i}.pt")):
+                problems.append(f"no recording of step {i}")
         torch.save(store, os.path.join(root, f"ref_pp{k}_dp{s}.pt"))
         return dict(problems=problems)
     finally:
         t.cleanup()
 
 
-def _compare(store, ref, k, owns_last, spec, problems):
-    names_s, names_r = set(store["grads"]), set(ref["grads"])
+def _step_problems(entry, ref, i, owns_last, loss, ref_loss, k, spec, problems):
+    """Step ``i`` (1-based) of the slice against the real stage's."""
+
+    def bad(what):
+        problems.append(f"step {i}: {what}")
+
+    names_s, names_r = set(entry["grads"]), set(ref["grads"])
     if names_s != names_r:
-        problems.append(f"gradient name sets differ: {sorted(names_s ^ names_r)[:4]}")
-    bad = [n for n in sorted(names_s & names_r) if not _same(store["grads"][n], ref["grads"][n])]
-    if bad:
+        bad(f"gradient name sets differ: {sorted(names_s ^ names_r)[:4]}")
+    wrong = [n for n in sorted(names_s & names_r) if not _same(entry["grads"][n], ref["grads"][n])]
+    if wrong:
         worst = [
-            (n, float((store["grads"][n].double() - ref["grads"][n].double()).abs().max()))
-            for n in bad[:3]
-            if store["grads"][n].shape == ref["grads"][n].shape
+            (n, float((entry["grads"][n].double() - ref["grads"][n].double()).abs().max()))
+            for n in wrong[:3]
+            if entry["grads"][n].shape == ref["grads"][n].shape
         ]
-        problems.append(f"{len(bad)} gradient shards differ, e.g. {bad[:3]} {worst}")
+        bad(f"{len(wrong)} gradient shards differ, e.g. {wrong[:3]} {worst}")
     nonzero = sum(int(bool((g != 0).any())) for g in ref["grads"].values())
     finite = all(bool(torch.isfinite(g).all()) for g in ref["grads"].values())
     if not (finite and nonzero >= max(1, len(ref["grads"]) // 2)):
-        problems.append(f"vacuous gradients: finite {finite}, non-zero {nonzero} of {len(ref['grads'])}")
-    if store["names"] != ref["names"]:
-        problems.append(f"parameter name sets differ: {sorted(set(store['names']) ^ set(ref['names']))[:4]}")
+        bad(f"vacuous gradients: finite {finite}, non-zero {nonzero} of {len(ref['grads'])}")
     after_bad = [
         n
-        for n in sorted(set(store["params_after"]) & set(ref["params_after"]))
-        if not _same(store["params_after"][n], ref["params_after"][n])
+        for n in sorted(set(entry["params_after"]) & set(ref["params_after"]))
+        if not _same(entry["params_after"][n], ref["params_after"][n])
     ]
-    if after_bad or set(store["params_after"]) != set(ref["params_after"]):
-        problems.append(f"{len(after_bad)} parameters differ after the optimizer step, e.g. {after_bad[:3]}")
-    if spec["model"] == "wan":
-        bare = "scale_shift_table"
-        if k == 1:
-            if bare not in store["params_after"]:
-                problems.append("the bare parameter scale_shift_table is not among the stage's parameters")
-            elif store["params_before"][bare].numel() and _same(
-                store["params_before"][bare], store["params_after"][bare]
-            ):
-                # (a shard can be empty: the table has one row, shared by two shard ranks)
-                problems.append("scale_shift_table did not change in the step (not covered by the optimizer)")
+    if after_bad or set(entry["params_after"]) != set(ref["params_after"]):
+        bad(f"{len(after_bad)} parameters differ after the optimizer step, e.g. {after_bad[:3]}")
+    if spec["model"] == "wan" and k == 1:
+        table = "scale_shift_table"
+        if table not in entry["params_after"]:
+            bad("the bare parameter scale_shift_table is not among the stage's parameters")
+        elif entry["params_before"][table].numel() and _same(
+            entry["params_before"][table], entry["params_after"][table]
+        ):
+            # (a shard can be empty: the table has one row, shared by two shard ranks)
+            bad("scale_shift_table did not change in the step (not covered by the optimizer)")
     # data and objective draws: rank (k, s) of the slice sees the micro-batches and advances the generator as the real rank (k, s) does
-    if store["batches_step1"] != ref["batches_step1"] or not store["batches_step1"]:
-        problems.append(f"step 1 micro-batches differ: {store['batches_step1']} vs {ref['batches_step1']}")
-    if store["batches_last"] != ref["batches_last"] or len(store["batches_last"]) != M:
-        problems.append(
-            f"the last step's micro-batches differ: {store['batches_last']} vs {ref['batches_last']}"
-        )
-    if len({str(b) for b in ref["batches_last"]}) != M:
-        problems.append("vacuous: the micro-batches of a step are not distinct")
-    if not torch.equal(store["generator_state"], ref["generator_state"]):
-        problems.append(
-            "the loop generator is in another state than the real rank's after the same number of steps"
-        )
-    # losses: the slice of the last stage reports them, any other slice reports nan (not 0). The replay's boundary tensors
-    # are the recorded step 1's in every step, so only step 1 equals the real pipeline's (the later steps are P2's records)
-    first = spec["steps"] == 1
+    if entry["batches"] != ref["batches"] or len(entry["batches"]) != M:
+        bad(f"micro-batches differ: {entry['batches']} vs {ref['batches']}")
+    if len({str(b) for b in ref["batches"]}) != M:
+        bad("vacuous: the micro-batches of a step are not distinct")
+    if not torch.equal(entry["generator_state"], ref["generator_state"]):
+        bad("the loop generator is in another state than the real rank's")
+    # losses: the slice of the last stage reports them, any other slice reports nan (not 0)
     if owns_last:
-        if store["losses"][:1] != ref["losses"][:1] or (first and store["losses"] != ref["losses"]):
-            problems.append(f"losses differ: {store['losses']} vs {ref['losses']}")
-        if not all(v == v and v > 0 for v in store["losses"]):
-            problems.append(f"vacuous losses {store['losses']}")
-    elif not all(v != v for v in store["losses"]):
-        problems.append(f"a slice that does not own the last stage logged a loss: {store['losses']}")
-    # the squared norm the clip used is the recorded one; the stage's local part is smaller
-    if store["norm_sq"] != ref["norm_sq"]:
-        problems.append(f"the clip used {store['norm_sq']}, the real run's global value is {ref['norm_sq']}")
-    if not store["local_sq"] < ref["norm_sq"]:
-        problems.append(
-            f"local norm^2 {store['local_sq']} is not below the global {ref['norm_sq']}: the check cannot tell them apart"
+        if loss != ref_loss:
+            bad(f"loss {loss} vs the real run's {ref_loss}")
+        if not (loss == loss and loss > 0):
+            bad(f"vacuous loss {loss}")
+    elif loss == loss:
+        bad(f"a slice that does not own the last stage logged a loss: {loss}")
+    # the squared norm the clip used is the recorded one of the step; the stage's local part is smaller
+    if entry["norm_sq"] != ref["norm_sq"]:
+        bad(f"the clip used {entry['norm_sq']}, the real run's global value is {ref['norm_sq']}")
+    if not entry["local_sq"] < ref["norm_sq"]:
+        bad(
+            f"local norm^2 {entry['local_sq']} is not below the global {ref['norm_sq']}: the check cannot tell them apart"
         )
     # token-choice statistics
     if spec["model"] == "nucleus":
-        if set(store["gates"]) != set(ref["gates"]) or not store["gates"]:
-            problems.append(f"gate sets differ: {sorted(store['gates'])} vs {sorted(ref['gates'])}")
-        for n in sorted(set(store["gates"]) & set(ref["gates"])):
-            for what, a, b in zip(("load", "aux"), store["gates"][n], ref["gates"][n]):
+        if set(entry["gates"]) != set(ref["gates"]) or not entry["gates"]:
+            bad(f"gate sets differ: {sorted(entry['gates'])} vs {sorted(ref['gates'])}")
+        for n in sorted(set(entry["gates"]) & set(ref["gates"])):
+            for what, a, b in zip(("load", "aux"), entry["gates"][n], ref["gates"][n]):
                 if (a is None) != (b is None) or (a is not None and not _same(a, b)):
-                    problems.append(f"gate {n} {what} differs")
-        if first:  # (the loads and the bias are read after the last step)
-            if (
-                store["last_loads"] is None
-                or ref["last_loads"] is None
-                or not _same(store["last_loads"], ref["last_loads"])
-            ):
-                problems.append("the reduced expert loads of the step differ")
-            for n in sorted(set(store["bias"]) | set(ref["bias"])):
-                if (
-                    n not in store["bias"]
-                    or n not in ref["bias"]
-                    or not _same(store["bias"][n], ref["bias"][n])
-                ):
-                    problems.append(f"gate bias {n} after update_bias differs")
-            if not any(bool((b != 0).any()) for b in ref["bias"].values()):
-                problems.append("vacuous: the gate bias did not move")
-    # structure
+                    bad(f"gate {n} {what} differs")
+        if entry["loads"] is None or ref["loads"] is None or not _same(entry["loads"], ref["loads"]):
+            bad("the reduced expert loads of the step differ")
+        for n in sorted(set(entry["bias"]) | set(ref["bias"])):
+            if n not in entry["bias"] or n not in ref["bias"] or not _same(entry["bias"][n], ref["bias"][n]):
+                bad(f"gate bias {n} after update_bias differs")
+        if i == 1 and not any(bool((b != 0).any()) for b in ref["bias"].values()):
+            bad("vacuous: the gate bias did not move")
+    # how often every block ran its forward in the step
+    if entry["fwd"] != ref["fwd"]:
+        bad(f"block forward counts differ: slice {entry['fwd']} vs real {ref['fwd']}")
+    if spec.get("ac") and not (ref["fwd"] and all(v > M for v in ref["fwd"].values())):
+        bad(f"vacuous: with checkpointing every block should run again in the backward: {ref['fwd']}")
+    if not spec.get("ac") and not (ref["fwd"] and all(v == M for v in ref["fwd"].values())):
+        bad(f"vacuous: without checkpointing every block runs once per micro-batch: {ref['fwd']}")
+    # at rest the model's parameters are the runner's
+    if not (entry["at_rest_before"] and entry["at_rest_after"]):
+        bad("model.named_parameters() and SliceRunner.named_parameters() are not the same objects at rest")
+
+
+def _compare(store, ref, k, owns_last, spec, problems, steps_run):
+    """The slice against the real stage, every step the slice ran (``steps_run``)."""
+    if len(store["steps"]) != steps_run or len(ref["steps"]) < steps_run:
+        problems.append(
+            f"the slice captured {len(store['steps'])} steps, expected {steps_run} (the real run has {len(ref['steps'])})"
+        )
+        return
+    if store["names"] != ref["names"]:
+        problems.append(f"parameter name sets differ: {sorted(set(store['names']) ^ set(ref['names']))[:4]}")
+    if len(store["losses"]) != steps_run or len(ref["losses"]) < steps_run:
+        problems.append(
+            f"loss lists of length {len(store['losses'])} and {len(ref['losses'])}, expected {steps_run}"
+        )
+        return
+    for i in range(1, steps_run + 1):
+        _step_problems(
+            store["steps"][i - 1],
+            ref["steps"][i - 1],
+            i,
+            owns_last,
+            store["losses"][i - 1],
+            ref["losses"][i - 1],
+            k,
+            spec,
+            problems,
+        )
+    if not spec.get("expect_refusal") and not torch.equal(store["generator_state"], ref["generator_state"]):
+        problems.append("the loop generator is in another state than the real rank's after the run")
     if store["structure"] != ref["structure"]:
         problems.append(f"structure differs: slice {store['structure']} vs real {ref['structure']}")
     if spec.get("ac") and not ref["structure"]["ac_wrappers"]:
         problems.append("vacuous: no activation-checkpoint wrapper in the real stage")
-    if store["fwd_step1"] != ref["fwd_step1"]:
-        problems.append(f"block forward counts differ: slice {store['fwd_step1']} vs real {ref['fwd_step1']}")
-    if spec.get("ac") and not (ref["fwd_step1"] and all(v > M for v in ref["fwd_step1"].values())):
-        problems.append(
-            f"vacuous: with checkpointing every block should run again in the backward: {ref['fwd_step1']}"
-        )
-    if not spec.get("ac") and not (ref["fwd_step1"] and all(v == M for v in ref["fwd_step1"].values())):
-        problems.append(
-            f"vacuous: without checkpointing every block runs once per micro-batch: {ref['fwd_step1']}"
-        )
-    # at rest the model's parameters are the runner's
-    if (
-        store["identity"] != store["runner_identity"]
-        or store["identity_after"] != store["runner_identity_after"]
-    ):
-        problems.append(
-            "model.named_parameters() and SliceRunner.named_parameters() are not the same objects at rest"
-        )
+    if not store["optimizer_is_runners"]:
+        problems.append("the optimizer does not hold the runner's parameters")
+    # a slice that replayed one step at every step could not pass: the steps differ (the parameters moved, so did the carries)
+    if steps_run > 1:
+        first, second = ref["steps"][0], ref["steps"][1]
+        if all(_same(first["grads"][n], second["grads"][n]) for n in first["grads"] if n in second["grads"]):
+            problems.append("vacuous: the gradients of steps 1 and 2 are equal")
 
 
-def _compare_records(engine, store, ref, spec, problems):
+def _compare_recordings(root, k, s, steps_run, problems):
+    """The recordings of different steps differ (tensors and norm): replaying step 1 at every step would show."""
+    from primus.backends.diffusion.diffusers.distributed.slice_runner import Recording
+
+    recs = [Recording.load(os.path.join(root, f"rec_pp{k}_dp{s}_s{i}.pt")) for i in range(1, steps_run + 1)]
+    for i, rec in enumerate(recs, start=1):
+        if rec.step != i or rec.dp_size != WORLD_SLICE or rec.grad_norm_sq is None:
+            problems.append(
+                f"recording {i} says step {rec.step}, dp_size {rec.dp_size}, norm {rec.grad_norm_sq}"
+            )
+    if steps_run > 1:
+        a, b = recs[0], recs[1]
+        table = a.forward if a.forward else a.backward
+        key = next(iter(table))
+        other = b.forward if a.forward else b.backward
+        if all(torch.equal(x, y) for x, y in zip(table[key], other[key]) if x is not None):
+            problems.append("vacuous: the carry of steps 1 and 2 is equal")
+        if a.grad_norm_sq == b.grad_norm_sq:
+            problems.append("vacuous: the global norm of steps 1 and 2 is equal")
+
+
+def _compare_records(engine, store, real_header, real_steps, spec, problems):
     """P2: the per-action records of the slice against the real stage's."""
     header, steps = store["header"], store["actions"]
     want = spec["steps"] - 1  # warm-up 1
@@ -492,9 +582,9 @@ def _compare_records(engine, store, ref, spec, problems):
         problems.append(
             f"the slice recorded the steps {[r['step'] for r in steps]}, want {list(range(2, spec['steps'] + 1))}"
         )
-    if [r["step"] for r in ref["actions"]] != [r["step"] for r in steps]:
+    if [r["step"] for r in real_steps] != [r["step"] for r in steps]:
         problems.append("the real record and the slice record are not of the same steps")
-    for a, b in zip(ref["actions"], steps):
+    for a, b in zip(real_steps, steps):
         sa = [(x[0], x[1], x[2]) for x in a["actions"]]
         sb = [(x[0], x[1], x[2]) for x in b["actions"]]
         if sa != sb:
@@ -511,11 +601,11 @@ def _compare_records(engine, store, ref, spec, problems):
         problems.append(f"vacuous: action kinds {sorted(kinds)}")
     if len({tuple((x[0], x[1], x[2]) for x in r["actions"]) for r in steps}) != 1:
         problems.append("the action sequence changes between steps")
-    if header["source"] != "slice" or ref["header"]["source"] != "engine":
-        problems.append(f"headers: {header['source']}, {ref['header']['source']}")
+    if header["source"] != "slice" or real_header["source"] != "engine":
+        problems.append(f"headers: {header['source']}, {real_header['source']}")
     for key in ("pp", "pp_rank", "dp_rank", "schedule", "microbatches", "warmup_steps"):
-        if header[key] != ref["header"][key]:
-            problems.append(f"header {key}: slice {header[key]} vs real {ref['header'][key]}")
+        if header[key] != real_header[key]:
+            problems.append(f"header {key}: slice {header[key]} vs real {real_header[key]}")
     # no state of a previous step stays in the stages
     for s_idx, stage in engine._runner.stages.items():
         if len(stage.output_chunks) > M:
@@ -542,28 +632,43 @@ def _slice(rank, world, root, spec, k):
         assert isinstance(engine, SliceEngine) and engine._microbatches == M
         store = {}
         _install(engine, store, True, t.loop)
-        t.train()
-        _after(engine, t, store, True)
-        assert t.loop.step == spec["steps"]
         problems = []
+        refusal = spec.get("expect_refusal")
+        steps_run = spec.get("slice_steps", spec["steps"])
+        if refusal:
+            try:
+                t.train()
+            except ValueError as exc:
+                if refusal not in str(exc):
+                    raise
+                steps_run = spec["steps"]  # the steps that had a recording ran; the next was refused
+            else:
+                problems.append(f"the slice run did not refuse: no recording for step {steps_run}")
+        else:
+            t.train()
+            assert t.loop.step == spec["steps"]
+        _after(engine, t, store, True)
         owns_last = k == 1
-        store["actions_file"] = os.path.join(root, f"slice_actions_pp{k}_dp{s}.jsonl")
-        header, steps = _read_records(store["actions_file"])
-        store["header"], store["actions"] = header, steps
         if spec.get("synthetic"):
             if not engine._norm_note_logged:
                 problems.append("the synthetic slice did not say that it clips with the local norm")
-            if not (store["grad_norm"] == store["grad_norm"] and store["grad_norm"] > 0):
-                problems.append(f"vacuous gradient norm {store['grad_norm']}")
-            if store["norm_sq"] != store["local_sq"]:
-                problems.append("synthetic neighbours: the clip did not use the local norm")
-            if not all(v != v for v in store["losses"]):
+            for i, entry in enumerate(store["steps"], start=1):
+                if not (entry["grad_norm"] == entry["grad_norm"] and entry["grad_norm"] > 0):
+                    problems.append(f"step {i}: vacuous gradient norm {entry['grad_norm']}")
+                if entry["norm_sq"] != entry["local_sq"]:
+                    problems.append(f"step {i}: synthetic neighbours: the clip did not use the local norm")
+            if len(store["losses"]) != spec["steps"] or not all(v != v for v in store["losses"]):
                 problems.append(f"a slice of rank 0 logged a loss: {store['losses']}")
             return dict(problems=problems)
         ref = torch.load(os.path.join(root, f"ref_pp{k}_dp{s}.pt"), weights_only=False)
-        _compare(store, ref, k, owns_last, spec, problems)
-        if spec["steps"] > 1:
-            _compare_records(engine, store, ref, spec, problems)
+        _compare(store, ref, k, owns_last, spec, problems, steps_run)
+        _compare_recordings(root, k, s, min(steps_run, spec["steps"]), problems)
+        if spec["steps"] > 1 and not refusal:
+            real_header, real_steps = _read_records(os.path.join(root, f"real_actions_pp{k}_dp{s}.jsonl"))
+            store["header"], store["actions"] = _read_records(
+                os.path.join(root, f"slice_actions_pp{k}_dp{s}.jsonl")
+            )
+            _compare_records(engine, store, real_header, real_steps, spec, problems)
         return dict(problems=problems)
     finally:
         t.cleanup()
@@ -585,7 +690,11 @@ def run(rank, world, port, phase, case, root, k):
         components.load_all()
         spec = _spec(case)
         try:
-            result = _real(rank, world, root, spec) if phase == "real" else _slice(rank, world, root, spec, k)
+            result = (
+                _slice(rank, world, root, spec, k)
+                if phase == "slice"
+                else _real(rank, world, root, spec, phase)
+            )
         except BaseException:
             import traceback
 
@@ -610,7 +719,7 @@ def run(rank, world, port, phase, case, root, k):
 def spawn(phase, case, root, k=0, timeout_s=600):
     import torch.multiprocessing as mp
 
-    world = WORLD_REAL if phase == "real" else WORLD_SLICE
+    world = WORLD_SLICE if phase == "slice" else WORLD_REAL
     ctx = mp.spawn(run, args=(world, _free_port(), phase, case, root, k), nprocs=world, join=False)
     deadline = time.monotonic() + timeout_s
     try:
@@ -638,11 +747,13 @@ def run_case(case, root):
     phases = []
     if not spec.get("synthetic"):  # synthetic neighbours need no recording of a real run
         phases.append(("real", 0))
+        if spec["steps"] > 1 and not spec.get("expect_refusal"):
+            phases.append(("real_act", 0))
     if not spec.get("real_only"):
         phases += [("slice", k) for k in spec["slice_ranks"]]
     for phase, k in phases:
         spawn(phase, case, root, k)
-        n = WORLD_REAL if phase == "real" else WORLD_SLICE
+        n = WORLD_SLICE if phase == "slice" else WORLD_REAL
         for r in range(n):
             path = os.path.join(root, f"res_{phase}_k{k}_r{r}.json")
             if not os.path.exists(path):

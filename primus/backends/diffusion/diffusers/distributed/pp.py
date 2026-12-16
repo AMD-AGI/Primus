@@ -103,8 +103,7 @@ options.declare(
     "build",  # "auto" (default) | "meta" | "full": how the model is built (meta: only the stage's blocks are allocated)
     "record_actions",  # path of the per-action record of every step after the warm-up (action_record.py); unset: off
     "record_warmup_steps",  # steps <= this are not written to the per-action record (default 1)
-    "record_pipeline",  # real pipeline: path of the replay recording (what the rank received, the global gradient norm) of one step
-    "record_pipeline_step",  # the step (1-based) record_pipeline is taken from (default 1)
+    "record_pipeline",  # real pipeline: path (with {step}) of the replay recording of every step after the warm-up (what the rank received, the global gradient norm)
 )
 #: the stage split and the layout keys: they only mean something with ``parallelism.pp_size > 1`` and are refused without
 #: it (``schedule`` and ``stage_metadata`` are ignored without PP)
@@ -118,7 +117,7 @@ LAYOUT_KEYS = (
     "epilogue_cost",
 )
 BUILDS = ("auto", "meta", "full")
-RECORD_KEYS = ("record_actions", "record_warmup_steps", "record_pipeline", "record_pipeline_step")
+RECORD_KEYS = ("record_actions", "record_warmup_steps", "record_pipeline")
 
 SCHEDULES = ("1f1b", "gpipe")
 STAGE_METADATA = ("static", "dynamic")
@@ -359,6 +358,12 @@ def validate_pp(
     )
 
     record = RecordConfig.from_options()  # a bad record key fails at setup
+    if record.pipeline is not None and record.actions is not None:
+        raise ValueError(
+            f"{SECTION}.record_pipeline and {SECTION}.record_actions in one run: the recording copies the received tensors "
+            "inside the timed forward and backward calls, so the times would not be the run's own; record twice (the replay "
+            "recording in one run, the per-action times in another)"
+        )
     if record.pipeline is not None and cfg.schedule != "1f1b":
         raise ValueError(
             f"{SECTION}.record_pipeline records a {SECTION}.schedule: 1f1b pipeline (what a slice with the 1f1b schedule "
@@ -716,7 +721,9 @@ class PipelineEngine(DiffusersEngine):
         )
 
         pm = self._pmesh()
-        return engine_records(self, pm, pm.pp_rank, pm.dims.pp, self._microbatches, "engine")
+        return engine_records(
+            self, pm, pm.pp_rank, pm.dims.pp, self._microbatches, "engine", schedule=self.pp_config.schedule
+        )
 
     def initialize(self) -> None:
         pm = self._pmesh()
