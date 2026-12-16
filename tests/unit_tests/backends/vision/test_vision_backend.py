@@ -1171,3 +1171,23 @@ def test_the_scorer_counts_only_a_met_target_as_complete(tmp_path: Path):
     assert stop["status"] == "aborted"
     assert scorer.stage_checks(train, ev, 4, stop)["complete"] is False
     assert scorer.stage_checks(train, ev, 4, None)["complete"] is True
+
+
+def test_aiter_attention_patches_only_the_model_module(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import types
+
+    from primus.backends.vision.attention import install_aiter_attention
+
+    monkeypatch.setenv("VISION_ATTN_BACKEND", "aiter")
+    shared = torch.nn.functional.scaled_dot_product_attention
+    module = types.ModuleType("fake_attention")
+    module.F = torch.nn.functional
+    install_aiter_attention(module)
+    # Other code in the process (diffusers, for one) calls SDPA by keyword; it must still get PyTorch's.
+    assert torch.nn.functional.scaled_dot_product_attention is shared
+    assert module.F.scaled_dot_product_attention is not shared
+    assert module.F.softmax is torch.nn.functional.softmax
+    q = torch.rand(1, 2, 4, 8)
+    expected = shared(query=q, key=q, value=q)
+    assert torch.allclose(module.F.scaled_dot_product_attention(q, q, q), expected, atol=1e-2)
