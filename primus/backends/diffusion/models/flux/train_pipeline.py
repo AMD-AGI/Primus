@@ -228,7 +228,11 @@ class FluxFlowMatchTrainPipeline:
             # Drawing BF16 values directly on the GPU changes both the values and
             # the CPU/CUDA RNG streams.
             if _prng.noise_on():
-                timesteps = _prng.rand_timesteps(bsz).to(device=device, dtype=dtype)
+                timesteps = _prng.rand_timesteps(bsz)
+                if os.getenv("FLUX_PERF_PIN_H2D", "0") == "1" and device.type == "cuda":
+                    timesteps = timesteps.pin_memory().to(device=device, non_blocking=True).to(dtype)
+                else:
+                    timesteps = timesteps.to(device=device, dtype=dtype)
             elif os.getenv("FLUX_TIMESTEP_NOSYNC", "0") == "1":
                 timesteps = torch.rand((bsz,), device="cpu", dtype=torch.float32).to(dtype)
                 if device.type == "cuda":

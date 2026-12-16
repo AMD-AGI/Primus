@@ -142,6 +142,9 @@ def portable_init_(dit: torch.nn.Module) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------------------ noise
+_PIN = os.environ.get("FLUX_PERF_PIN_H2D", "0") == "1"
+
+
 def set_key(*key) -> None:
     _KEY[0] = key
 
@@ -159,7 +162,10 @@ def _md5(a: np.ndarray) -> str:
 def randn_like(ref: torch.Tensor, tag: str) -> torch.Tensor:
     v = _rs(_key_text(tag)).standard_normal(ref.numel()).astype(np.float32)
     LAST[tag] = _md5(v)
-    return torch.from_numpy(v.reshape(ref.shape)).to(device=ref.device, dtype=ref.dtype)
+    t = torch.from_numpy(v.reshape(ref.shape))
+    if _PIN and ref.is_cuda:
+        return t.pin_memory().to(device=ref.device, non_blocking=True).to(ref.dtype)
+    return t.to(device=ref.device, dtype=ref.dtype)
 
 
 def rand_timesteps(bsz: int) -> torch.Tensor:

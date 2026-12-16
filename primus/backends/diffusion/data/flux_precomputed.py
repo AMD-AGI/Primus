@@ -318,7 +318,7 @@ class FluxPrecomputedProcessor:
         tensors = self._collate_raw(batch)
         for key, value in tensors.items():
             if (
-                key == "t5_encodings"
+                (key == "t5_encodings" or os.getenv("FLUX_PERF_PIN_H2D", "0") == "1")
                 and device.type == "cuda"
                 and not value.is_cuda
                 and os.getenv("PIN_FLUX_T5_STACK", "1") == "1"
