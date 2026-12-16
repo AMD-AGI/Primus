@@ -311,6 +311,40 @@ class FluxNumbug:
         if step % EVERY == 0 or last:
             self.wstats(step)
 
+    # ---- FLUX_PERF_ASYNC_LOG: deferred step_end (same records, written one step later)
+    def can_defer(self, step: int, last: bool) -> bool:
+        return not (last or self.log_on or step <= HASH_STEPS or step in HASH_EXTRA or self.census is not None
+                    or (LAYERCHECK and step in LAYERCHECK_STEPS) or step % EVERY == 0)
+
+    def step_end_begin(self, step: int, loss, grad_norm, lr: float):
+        """step_end's losslog record without a host sync: device-side copies, finished by step_end_finish."""
+        dev = torch.device("cuda", torch.cuda.current_device())
+
+        def d(x):
+            return x.detach().reshape(1).to(torch.float64) if isinstance(x, torch.Tensor) else \
+                torch.tensor([float(x)], dtype=torch.float64, device=dev)
+
+        lt = d(loss)
+        tot = lt.clone()
+        ws = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+        if ws > 1:
+            torch.distributed.all_reduce(tot)
+        buf = torch.cat([lt, tot, d(grad_norm)])
+        host = torch.empty(3, dtype=torch.float64, pin_memory=True)
+        host.copy_(buf, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        return (step, lr, host, ev, ws)
+
+    def step_end_finish(self, pend) -> None:
+        step, lr, host, ev, ws = pend
+        ev.synchronize()
+        local, tot, gn = host.tolist()
+        loss = tot / ws if ws > 1 else local
+        _write("losslog.jsonl", dict(step=step, loss=loss, loss_rank0=local, grad_norm=gn, lr=lr))
+        if not (loss == loss and abs(loss) != float("inf")) or not (gn == gn and abs(gn) != float("inf")):
+            raise RuntimeError(f"numbug: non-finite loss {loss} / grad norm {gn} at step {step}")
+
     def layercheck(self, step: int) -> None:  # noqa: C901
         """Layer check: for the captured block-0 call of each of the 10 Linear kinds, the three passes as MXFP8 (the
         training op, re-run on the captured X, W, dY with a separate sign key) vs BF16 (torch.matmul) vs the FP64 product

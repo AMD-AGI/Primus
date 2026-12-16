@@ -1184,6 +1184,30 @@ class BaseWanTrainer:
         resume_batch_offset = (self.global_step % steps_per_epoch) * self.grad_accum_steps
 
         _step_timer = _flux_step_timer(self)
+        # FLUX_PERF_ASYNC_LOG=1: the per-step loss / grad-norm records (numerics log and console log line) are copied
+        # to pinned host buffers with an event and written one step later, after the next backward is queued, so the
+        # host does not wait for the GPU at every step end. Steps with extra checks, eval or the last step stay
+        # synchronous. The records are unchanged.
+        _ASYNC_LOG = os.getenv("FLUX_PERF_ASYNC_LOG", "0") == "1"
+        _pend = _pend_nb = _pend_log = None
+
+        def _flush_pend():
+            nonlocal _pend
+            pn, pl = _pend
+            _pend = None
+            if pn is not None:
+                self._nb.step_end_finish(pn)
+            if pl is not None:
+                step, lh, le, kw = pl
+                le.synchronize()
+                lv, gv = lh.tolist()
+                cur = self.global_step
+                self.global_step = step  # _log_step prints self.global_step
+                try:
+                    self._log_step(lv, grad_norm=gv, **kw)
+                finally:
+                    self.global_step = cur
+
         for epoch in range(start_epoch, self.num_train_epochs):
             self.sampler.set_epoch(epoch)
             if isinstance(self.sampler, ContiguousDistributedSampler):
@@ -1225,6 +1249,8 @@ class BaseWanTrainer:
                     update_loss_count += 1
                     loss = raw_loss / max(1, self.grad_accum_steps)
                     loss.backward()
+                    if _pend is not None:  # FLUX_PERF_ASYNC_LOG: previous step's records, this step is queued
+                        _flush_pend()
                     if _step_timer is not None:
                         _step_timer.mark("bwd")
                     if self.rank == 0 and self.global_step == 0 and batch_idx == 0:
@@ -1268,14 +1294,24 @@ class BaseWanTrainer:
                     self.lr_scheduler.step()
                     self.optimizer.zero_grad(set_to_none=True)
                     self.global_step += 1
+                    _last = self.max_steps > 0 and self.global_step >= self.max_steps
+                    _defer = (
+                        _ASYNC_LOG
+                        and not _last
+                        and not (self.mlperf_enabled and self.global_step % self.mlperf_eval_freq_steps == 0)
+                        and (self._nb is None or self._nb.can_defer(self.global_step, _last))
+                    )
                     if self._nb is not None:
-                        self._nb.step_end(
-                            self.global_step,
-                            loss_val,
-                            grad_norm,
-                            _nb_lr,
-                            last=self.max_steps > 0 and self.global_step >= self.max_steps,
-                        )
+                        if _defer:
+                            _pend_nb = self._nb.step_end_begin(self.global_step, loss_val, grad_norm, _nb_lr)
+                        else:
+                            self._nb.step_end(
+                                self.global_step,
+                                loss_val,
+                                grad_norm,
+                                _nb_lr,
+                                last=_last,
+                            )
                     _fsw = getattr(self, "_flux_fprop_switch", False)
                     if _fsw is False:
                         from primus.backends.diffusion.models.quantization.flux_fprop_switch import (
@@ -1313,16 +1349,31 @@ class BaseWanTrainer:
                             local_samples=local_samples_since_log,
                             interval_seconds=log_interval,
                         )
-                        self._log_step(
-                            loss_val,
-                            grad_norm=grad_norm,
+                        _log_kw = dict(
                             step_time=step_time,
                             elapsed=elapsed,
                             eta_seconds=eta_seconds,
                             throughput_samples_per_gpu_s=throughput_samples_per_gpu_s,
                         )
+                        if _defer and self.rank == 0:
+                            _lt = torch.stack(
+                                [
+                                    torch.as_tensor(x, device=self.device).detach().reshape(()).double()
+                                    for x in (loss_val, grad_norm)
+                                ]
+                            )
+                            _lh = torch.empty(2, dtype=torch.float64, pin_memory=True)
+                            _lh.copy_(_lt, non_blocking=True)
+                            _le = torch.cuda.Event()
+                            _le.record()
+                            _pend_log = (self.global_step, _lh, _le, _log_kw)
+                        elif not _defer:
+                            self._log_step(loss_val, grad_norm=grad_norm, **_log_kw)
                         local_samples_since_log = 0
                         update_steps_since_log = 0
+                    if _defer:
+                        _pend = (_pend_nb, _pend_log)
+                        _pend_nb = _pend_log = None
 
                     # Periodic save
                     if self.save_steps > 0 and self.global_step % self.save_steps == 0:
@@ -1392,6 +1443,8 @@ class BaseWanTrainer:
             if self.max_steps > 0 and self.global_step >= self.max_steps:
                 break
 
+        if _pend is not None:  # FLUX_PERF_ASYNC_LOG: the last deferred step (data exhausted before max_steps)
+            _flush_pend()
         if self.rank == 0:
             elapsed = time.time() - start_time
             logger.info(f"Training finished in {elapsed / 60:.2f} min")
