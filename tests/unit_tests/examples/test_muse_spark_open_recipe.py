@@ -34,6 +34,7 @@ def _script(name):
         "config_MI355X_1x8x1_cut4.sh",
         "configs/MI455X/config_MI455X_1x1x1_cut1.sh",
         "configs/MI455X/run_MI455X_1x1x1_cut1.sh",
+        "configs/MI455X/setup_MI455X_1x1x1_cut1.sh",
     ],
 )
 def test_the_shell_scripts_parse(name):

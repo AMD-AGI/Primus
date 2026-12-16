@@ -34,14 +34,15 @@ numerical reference) are listed under [Validation](#validation).
 - `config_MI355X_1x8x1_cut4.sh`: one node, a 4-layer cut of the checkpoint (development and CI size).
 - `config_MI355X_16x8x1.sh`: the full model on 16 nodes.
 - `configs/MI455X/`: one MI455X (gfx1250) with a 1-layer cut: the experiment
-  (`muse_spark_open_textvqa_sft.yaml`), its config script (`config_MI455X_1x1x1_cut1.sh`) and launcher
-  (`run_MI455X_1x1x1_cut1.sh`). `run_with_docker.sh` finds a config script next to itself or under
+  (`muse_spark_open_textvqa_sft.yaml`), its config script (`config_MI455X_1x1x1_cut1.sh`), data and model
+  setup (`setup_MI455X_1x1x1_cut1.sh`) and launcher (`run_MI455X_1x1x1_cut1.sh`). `run_with_docker.sh` finds a config script next to itself or under
   `configs/<GPU model>/`.
 - `run_with_docker.sh`: host-side launcher, N timed trials in one container (as the other recipes).
 - `run_and_time.sh`: the timed run inside the container (`primus-cli direct -- train posttrain`).
 - `runtime_tunables.sh`: optional host tuning before each trial (`RUN_RUNTIME_TUNABLES=1`).
 - `scripts/prepare_textvqa.py`: downloads and checks the pinned TextVQA, writes images and JSONL.
 - `scripts/make_hf_cut.py`: a depth cut of the checkpoint, downloading only the kept tensors.
+- `scripts/make_random_hf_cut.py`: the same cut with random weights (speed runs).
 - `scripts/hf_textvqa_eval.py`: the same evaluation with Hugging Face (zero-shot baseline, cross-check).
 
 The code it uses: `primus/backends/megatron/sft/image_qa_dataset.py` (data),
@@ -141,10 +142,18 @@ step per GPU of the MAIDAS projection's Config 1, so step times compare with the
 
 ```bash
 export DATADIR=/data/mlperf_muse_spark_open LOGDIR=${DATADIR}/results
-HF_TOKEN=... python examples/mlperf/muse_spark_open/scripts/make_hf_cut.py \
-    --out ${DATADIR}/Muse-Spark-Open-816B-A42B-cut1 --layers 1
+bash examples/mlperf/muse_spark_open/configs/MI455X/setup_MI455X_1x1x1_cut1.sh   # CPU only
 bash examples/mlperf/muse_spark_open/configs/MI455X/run_MI455X_1x1x1_cut1.sh
 ```
+
+`setup_MI455X_1x1x1_cut1.sh` makes the 1-layer cut and TextVQA under `DATADIR` in CPU-only containers
+of the run's image, each step logged to `${DATADIR}/setup_logs/`. The cut's weights
+(`MUSE_SPARK_WEIGHTS`): `unsloth` (default), the released bf16 weights from
+`unsloth/Muse-Spark-Open-816B-A42B`, an ungated upload (pinned commit; the same config, processor and
+chat template as the revision `make_hf_cut.py` pins: for speed runs, not the accuracy reference);
+`meta`, the gated repository (`HF_TOKEN`); `random`, random weights (`scripts/make_random_hf_cut.py`)
+with the same model files, converted and trained as the released ones. About 35 GB for the cut, as
+much again for its conversion on the first run, and 14 GB for TextVQA.
 
 The launcher sets `DGXSYSTEM=MI455X_1x1x1_cut1`, an image with gfx1250 builds of torch and
 Primus-Turbo (`CONT`), and pins `flydsl==0.3.4.1` in the container (`CONT_SETUP`): Primus-Turbo's
