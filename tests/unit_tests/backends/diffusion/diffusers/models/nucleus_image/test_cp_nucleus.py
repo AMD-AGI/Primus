@@ -188,7 +188,10 @@ def test_attention_is_invariant_to_the_ulysses_joint_key_order(monkeypatch):
     rot = model.pos_embed([GRID] * b, max_txt_seq_len=t, device=hidden.device)
     stock = T.dispatch_attention_fn
     perm = torch.cat(
-        [torch.cat([torch.arange(s // cp) + r * (s // cp), s + torch.arange(t // cp) + r * (t // cp)]) for r in range(cp)]
+        [
+            torch.cat([torch.arange(s // cp) + r * (s // cp), s + torch.arange(t // cp) + r * (t // cp)])
+            for r in range(cp)
+        ]
     )
     assert sorted(perm.tolist()) == list(range(s + t)) and perm.tolist() != list(range(s + t))
 
@@ -202,7 +205,9 @@ def test_attention_is_invariant_to_the_ulysses_joint_key_order(monkeypatch):
         ref = block(hidden_states=hidden, encoder_hidden_states=text, temb=temb, image_rotary_emb=rot)
         monkeypatch.setattr(T, "dispatch_attention_fn", permuted)
         got = block(hidden_states=hidden, encoder_hidden_states=text, temb=temb, image_rotary_emb=rot)
-    assert calls == [(b, s + t, TINY["num_attention_heads"], TINY["attention_head_dim"])]  # the permuted path ran
+    assert calls == [
+        (b, s + t, TINY["num_attention_heads"], TINY["attention_head_dim"])
+    ]  # the permuted path ran
     rel = float((got - ref).abs().max() / ref.abs().max())
     assert rel <= 1e-6, rel
     assert not torch.equal(got, torch.zeros_like(got))
@@ -221,7 +226,11 @@ def test_the_carry_meta_is_the_cp_local_hidden_text_and_unsplit_temb():
         ((2, inner), torch.bfloat16),
     )
     full = nucleus_cp_carry_meta(model, [GRID] * 2, TEXT, 1, torch.float32)
-    assert [shape for shape, _ in full] == [(2, 72, inner), (2, TEXT, TINY["joint_attention_dim"]), (2, inner)]
+    assert [shape for shape, _ in full] == [
+        (2, 72, inner),
+        (2, TEXT, TINY["joint_attention_dim"]),
+        (2, inner),
+    ]
 
 
 def test_the_carry_meta_refuses_what_does_not_split():
@@ -237,7 +246,9 @@ def test_the_carry_meta_refuses_what_does_not_split():
 def test_the_carry_meta_has_the_slice_runner_signature_format():
     """A tuple of ``((shape tuple), dtype)``: the format ``slice_runner.carry_meta_from_prologue`` returns (checked against the stage
     glue on a full model: the carry of a prologue-only stage 0 is the unsplit signature)."""
-    from primus.backends.diffusion.diffusers.models.nucleus_image.model import nucleus_stage_forward
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        nucleus_stage_forward,
+    )
 
     model = _tiny()
     b = 2
@@ -290,7 +301,9 @@ def test_the_video_presets_pass_the_setup_checks_at_cp8_ep8_on_eight_ranks(fresh
     options.validate()
     pp.validate()
     monkeypatch.setenv("WORLD_SIZE", "8")
-    monkeypatch.setattr(ep_token_choice, "require_grouped_mm", lambda: None)  # Turbo's grouped_gemm imports only on a GPU host
+    monkeypatch.setattr(
+        ep_token_choice, "require_grouped_mm", lambda: None
+    )  # Turbo's grouped_gemm imports only on a GPU host
     trainer = DiffusersTrainer.__new__(DiffusersTrainer)
     trainer._validate_ep(args)
     DiffusersTrainer._validate_run_options(args)
@@ -304,7 +317,9 @@ def test_the_video_presets_pass_the_setup_checks_at_cp8_ep8_on_eight_ranks(fresh
     heads = model["config"]["arch"]["num_attention_heads"]
     assert heads % 8 == 0  # Ulysses 8 divides the heads
     m = _under_cp(PrimusNucleusMoEImageTransformer.__new__(PrimusNucleusMoEImageTransformer), 8)
-    cpmod.require_even_split(m, image_tokens=tokens, text_tokens=syn["text_len"])  # 32,760 / 75,600 and 512 split by 8
+    cpmod.require_even_split(
+        m, image_tokens=tokens, text_tokens=syn["text_len"]
+    )  # 32,760 / 75,600 and 512 split by 8
 
 
 # ------------------------------------------------------------------------------------------------ R7: PP x CP

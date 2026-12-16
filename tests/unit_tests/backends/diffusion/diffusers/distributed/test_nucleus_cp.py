@@ -37,4 +37,6 @@ def test_the_r3_mutants_are_killed(case):
         world = worker.case_world(case)
         survived = [r for r in range(world) if os.path.exists(os.path.join(root, f"survived_{r}"))]
         killed = [r for r in range(world) if os.path.exists(os.path.join(root, f"killed_{r}"))]
-        assert len(killed) == world and not survived, f"mutant {case}: killed on {killed}, survived on {survived}"
+        assert (
+            len(killed) == world and not survived
+        ), f"mutant {case}: killed on {killed}, survived on {survived}"
