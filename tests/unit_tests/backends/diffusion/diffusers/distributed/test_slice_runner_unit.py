@@ -173,8 +173,19 @@ def test_1f1b_has_one_chunk_per_rank():
         sr.SliceConfig.from_mapping(dict(pp=4, V=2, rank=2, microbatches=8, schedule="1f1b"))
 
 
+def test_1f1b_refuses_fewer_micro_batches_than_stages_as_torch_does():
+    with pytest.raises(ValueError, match="microbatches >= pp"):
+        sr.SliceConfig.from_mapping(dict(pp=4, V=1, rank=2, microbatches=2, schedule="1f1b"))
+    with pytest.raises(ValueError, match="microbatches >= pp"):
+        sr.torch_lowered_actions("1f1b", 4, 1, 3, 0)
+    assert (
+        sr.SliceConfig.from_mapping(dict(pp=4, V=1, rank=2, microbatches=4, schedule="1f1b")).microbatches
+        == 4
+    )
+
+
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
-@pytest.mark.parametrize("micro", [2, 4, 8])
+@pytest.mark.parametrize("micro", [4, 6, 8])
 def test_1f1b_order_is_the_step_order_of_torch_with_the_reduction_at_the_end(rank, micro):
     order = sr.torch_lowered_actions("1f1b", 4, 1, micro, rank)
     compute = sr.compute_actions(order)
@@ -247,6 +258,30 @@ def test_order_from_actions_keeps_the_fsdp_actions_and_refuses_what_it_does_not_
     with pytest.raises(ValueError, match="SEND_F is not supported by the slice runner"):
         sr.order_from_actions(with_comms, 2, 1)
     assert sr.order_from_actions(with_comms, 2, 1, skip=("SEND_F",)) == sr.order_from_actions(acts, 2, 1)
+
+
+def _mesh(ep=False, **dims):
+    """A stand-in for the parallel mesh: ``dims`` and ``ep_mesh`` are all the refusal reads."""
+    from types import SimpleNamespace
+
+    base = dict(tp=1, dp_replicate=1, cp=1)
+    return SimpleNamespace(dims=SimpleNamespace(**dict(base, **dims)), ep_mesh=object() if ep else None)
+
+
+@pytest.mark.parametrize(
+    "kw,match",
+    [
+        (dict(ep=True), "expert parallelism"),
+        (dict(tp=2), "tensor parallelism"),
+        (dict(dp_replicate=2), "hybrid sharding"),
+        (dict(cp=2), "context parallelism"),
+    ],
+    ids=["ep", "tp", "dp_replicate", "cp"],
+)
+def test_the_runner_refuses_fsdp_on_a_mesh_it_does_not_shard_for(kw, match):
+    cfg = sr.SliceConfig.from_mapping(dict(pp=2, V=1, rank=0, schedule="1f1b", microbatches=4))
+    with pytest.raises(NotImplementedError, match=f"not supported yet with {match}"):
+        sr.SliceRunner(cfg, torch.nn.Module(), fsdp={"pmesh": _mesh(**kw)})
 
 
 def test_a_runner_on_an_fsdp2_model_wants_fsdp_and_an_unwrapped_model(world_of_one):
