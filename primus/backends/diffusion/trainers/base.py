@@ -1164,6 +1164,10 @@ class BaseWanTrainer:
         from primus.backends.diffusion import numbug_flux as _nbf
 
         self._nb = _nbf.FluxNumbug(self) if _nbf.on() else None
+        # FLUX_EVICT_LOG=1: passive per-step log of GPU queue eviction time (kfd_evict_log.py)
+        from primus.backends.diffusion import kfd_evict_log as _kel
+
+        _evict_log = _kel.build(self)
         if self._nb is not None and self.global_step == 0:
             self._nb.wstats(0)
             # NUMBUG_EVAL0=1: evaluation of the initial weights; every arm of a comparison must set it alike,
@@ -1294,6 +1298,8 @@ class BaseWanTrainer:
                     self.lr_scheduler.step()
                     self.optimizer.zero_grad(set_to_none=True)
                     self.global_step += 1
+                    if _evict_log is not None:
+                        _evict_log.step(self.global_step)
                     _last = self.max_steps > 0 and self.global_step >= self.max_steps
                     _defer = (
                         _ASYNC_LOG

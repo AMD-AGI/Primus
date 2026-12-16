@@ -61,6 +61,10 @@ class FluxPrecomputedDataset(Dataset):
         self.dataset_path = dataset_path
         self.dataset = load_from_disk(dataset_path)
         self.require_timestep = require_timestep
+        # FLUX_DATA_FADVISE=1: release each sample's shard from the host page cache after reading it (page_cache.py)
+        from primus.backends.diffusion.data import page_cache as _pc
+
+        self._page_drop = _pc.dropper_for(self.dataset, "t5_encodings")
         if require_timestep and "timestep" not in self.dataset.column_names:
             raise ValueError(
                 "MLPerf FLUX evaluation dataset must contain an integer `timestep` column "
@@ -86,6 +90,8 @@ class FluxPrecomputedDataset(Dataset):
             result["timestep"] = timestep
         elif self.require_timestep:
             raise KeyError("MLPerf FLUX evaluation sample is missing `timestep`.")
+        if self._page_drop is not None:
+            self._page_drop.drop(idx)
         return result
 
     def get_collator(self):

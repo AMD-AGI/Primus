@@ -15,6 +15,10 @@
 #   FS_TRAIN_DIR (cc12m_subset) FS_PRIMUS (/f/Primus: tree to run) FS_CONFIG (study yaml, relative to FS_PRIMUS)
 #   FS_NONUMBUG=1 (no NUMBUG_OUT instrumentation) FS_OBS=1 (read-only observer /f/scripts/obs, -> $OUT/obs)
 #   FS_EVAL_DIR (coco_subset) FS_PP_PRE (directories prepended to PYTHONPATH, e.g. profiling hooks)
+#   FS_DATA_FADVISE (1): FLUX_DATA_FADVISE, release each dataset shard from the host page cache after reading a sample
+#   (keeps host memory free; streaming the full dataset otherwise fills the page cache and the resulting reclaim /
+#   page migration evicts the GPU queues). FS_EVICT_LOG (1): FLUX_EVICT_LOG, per-step GPU queue eviction log
+#   ($OUT/evict_rank<r>.jsonl)
 #   FS_PERF=1 (MI455X only): performance settings: fused Triton RoPE, deferred loss readback, pinned H2D and Triton fast
 #   relaunch (same results bit for bit); Turbo flash attention (different kernel, same precision), per-block
 #   torch.compile of the BF16 glue with the MXFP8 Linears eager, FSDP2 units of 4 blocks (larger reduce-scatters):
@@ -53,7 +57,8 @@ COMMON="DATASET_PATH=$D/${FS_TRAIN_DIR:-cc12m_subset} EVAL_DATASET_PATH=$D/${FS_
  DATALOADER_NUM_WORKERS=8 EVAL_DATALOADER_NUM_WORKERS=8 PROFILE=false
  HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
  MLLOG_CONFIG_FILENAME=config_${PLAT}_1x${NG}x${MBS}_flux_study.sh MLLOG_SUBMISSION_PLATFORM=$PLAT
- MLLOG_LOWEST_NUMERICAL_PRECISION_IN_ATTN=bfloat16 MLLOG_LOWEST_NUMERICAL_PRECISION_IN_COMM=bfloat16"
+ MLLOG_LOWEST_NUMERICAL_PRECISION_IN_ATTN=bfloat16 MLLOG_LOWEST_NUMERICAL_PRECISION_IN_COMM=bfloat16
+ FLUX_DATA_FADVISE=${FS_DATA_FADVISE:-1} FLUX_EVICT_LOG=${FS_EVICT_LOG:-1}"
 OFF="FLUX_FLOAT8_RECIPE= FLUX_FP8_GEMM_BACKEND= FLUX_FP4_PASSES=off FLUX_FP8_ALL_GATHER=0 FLUX_FP4_ALL_GATHER=0
  FLUX_FUSED_NORM_ROPE=0 FLUX_ATTN_REGION=0 FLUX_ATTN_FLYDSL=0 FLUX_FUSED_DGELU_LEGPACK=0 FLUX_FUSED_DGELU_MLP=0
  FLUX_FWD_GELU_PACK=0 FLUX_GATE_DGATE=0 FLUX_LN_MOD_BWD=0 FLUX_FP4_DEOSC=0 FLUX_FUSED_ADAMW=0 FLUX_LOCAL_ADAMW=0
