@@ -504,11 +504,13 @@ bash tools/perf/run_batch.sh
 ```
 
 - **What runs.** Each catalog entry is the experiment YAML the recipe's
-  `config_<GPU>_1x8x1.sh` runs (its `EXP`), so every benchmark has its own name
+  `config_<GPU>_1x8x<n>.sh` runs (its `EXP`; `<n>` is 1 for most recipes and
+  32 for `flux1`), so every benchmark has its own name
   in the results; the runner checks the two match before anything launches.
   To run another YAML of a recipe, change its config, not the catalog alone.
 - **How it runs.** The recipe as it is, with: `NEXP=1` and the seed
-  `MLPERF_SEED` (default 1234) for every trial; the image's own Primus-Turbo
+  `MLPERF_SEED` (default 1234) for every trial; the checkout's Primus
+  (`PRIMUS_HOST`) rather than the image's; the image's own Primus-Turbo
   and RCCL (`PRIMUS_TURBO_REF=""`, `PRIMUS_REBUILD_RCCL=0`); no host tuning
   (`RUN_RUNTIME_TUNABLES=0`, `CLEAR_CACHES=0`); the batch's container label
   under a container name of its own, so the runner's cleanup finds it and a
@@ -518,14 +520,20 @@ bash tools/perf/run_batch.sh
   it). `TRAIN_STEPS` does not apply. `HF_TOKEN` reaches the recipe through the
   environment.
 - **Data** is staged beforehand under `MLPERF_DATA_ROOT` (default
-  `<DATA_PATH or checkout/data>/mlperf`); the datasets are 100-300 GB, and
-  the runner never downloads them. A missing dataset refuses the batch.
+  `<DATA_PATH or checkout/data>/mlperf`); the datasets are 100 GB to 2.4 TB.
+  A missing dataset refuses the batch, except `flux1`'s, which the runner
+  fills once when asked to, and later batches reuse:
+  `MLPERF_FLUX1_SOURCE=<a complete copy>` (e.g. on shared storage) copies it
+  with the recipe's resumable `scripts/stage_dataset_local.sh`, and
+  `MLPERF_FLUX1_DOWNLOAD=1` downloads it from MLCommons with
+  `scripts/download_ref_data.sh`.
 
   | Benchmark | Under `MLPERF_DATA_ROOT` |
   |---|---|
   | `llama3.1_8b`, `gpt_oss_20b` | `c4/data` (preprocessed C4) and `c4/model` (the Llama 3.1 tokenizer); see their README |
   | `llama2_70b` | `llama2`: `train.npy`, `validation.npy`, `megatron_checkpoints/Llama-2-70b-hf/` |
   | `dlrm_v4` | `dlrm_data`: Yambda-5b, e.g. staged by `examples/mlperf/dlrm_v4/data/stage_data_local.sh` (mounted read-only) |
+  | `flux1` | `flux1`: `cc12m_preprocessed`, `coco_preprocessed` (every Arrow shard) and `empty_encodings`, 2.4 TB; see its README |
 
   Keep it on node-local NVMe: the trainers read it at random.
 - **Time limits.** `MLPERF_MAX_RUN_SECONDS` (default 14400) and

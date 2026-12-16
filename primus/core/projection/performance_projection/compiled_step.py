@@ -496,32 +496,79 @@ _PIPELINE_KEYS = (
 )
 
 
-def bench_overrides(overrides: List[str], params: Dict[str, object], num_layers: int) -> List[str]:
-    """Overrides for the single-node bench: no pipeline axis, and the per-GPU batch of one pipeline
-    iteration when the target is pipelined (the bench measures the layer a stage runs)."""
+_BENCH_SHRINK_AXES = ("data", "fsdp", "fsdp_transpose")
+
+
+def bench_ici_fit(params: Dict[str, object], gpus_per_node: int, no_pipeline: bool = False) -> Dict[str, int]:
+    """ICI axes to change so the bench mesh fits one node.
+
+    A multi-node GPU config is one MaxText slice, so its ICI axes may multiply to more than one
+    node's GPUs (e.g. ``ici_fsdp=2 x ici_expert=8`` on 2 nodes).  The single-node bench keeps the
+    model-parallel axes (expert, tensor, ...) that set the measured layer, and shrinks the
+    data-parallel axes, which only replicate/shard the same layer over more GPUs, by the excess."""
+    ici = {a: int(params.get(f"ici_{a}_parallelism", 1)) for a in _MESH_AXES}
+    if no_pipeline:
+        ici["pipeline"] = 1
+    known = math.prod(v for v in ici.values() if v != -1)
+    if known <= gpus_per_node:
+        return {}
+    excess = known // gpus_per_node if known % gpus_per_node == 0 else 0
+    fit: Dict[str, int] = {}
+    for axis in _BENCH_SHRINK_AXES:
+        v = ici[axis]
+        if excess == 1:
+            break
+        if v <= 1:
+            continue
+        g = math.gcd(v, excess)
+        if g > 1:
+            fit[axis] = v // g
+            excess //= g
+    if excess != 1:
+        raise ValueError(
+            f"ICI parallelism {ici} needs {known} devices and cannot be fitted to one node of "
+            f"{gpus_per_node} GPUs by shrinking the data-parallel axes {_BENCH_SHRINK_AXES}"
+        )
+    return fit
+
+
+def bench_overrides(
+    overrides: List[str], params: Dict[str, object], num_layers: int, gpus_per_node: int = 8
+) -> List[str]:
+    """Overrides for the single-node bench: no pipeline axis, the per-GPU batch of one pipeline
+    iteration when the target is pipelined (the bench measures the layer a stage runs), and ICI
+    data-parallel axes shrunk to one node when the target's ICI mesh spans several nodes."""
     mesh = MeshSpec(
         ici={"pipeline": int(params.get("ici_pipeline_parallelism", 1))},
         dcn={"pipeline": int(params.get("dcn_pipeline_parallelism", 1))},
     )
     plan = pipeline_plan(params, mesh, num_layers)
-    if not plan:
+    fit = bench_ici_fit(params, gpus_per_node, no_pipeline=bool(plan))
+    if not plan and not fit:
         return list(overrides)
+    drop = {f"ici_{a}_parallelism" for a in fit}
+    if plan:
+        drop |= set(_PIPELINE_KEYS) | {"per_device_batch_size"}
     out, i = [], 0
     while i < len(overrides):
         tok = overrides[i]
         key = tok[2:].split("=", 1)[0] if tok.startswith("--") else None
         n = 1 if (key is None or "=" in tok or i + 1 >= len(overrides)) else 2
-        if key not in _PIPELINE_KEYS and key != "per_device_batch_size":
+        if key not in drop:
             out += overrides[i : i + n]
         i += n
-    return out + [
-        "--dcn_pipeline_parallelism",
-        "1",
-        "--ici_pipeline_parallelism",
-        "1",
-        "--per_device_batch_size",
-        f"{pipeline_microbatch(params, plan):g}",
-    ]
+    for axis, v in fit.items():
+        out += [f"--ici_{axis}_parallelism", str(v)]
+    if plan:
+        out += [
+            "--dcn_pipeline_parallelism",
+            "1",
+            "--ici_pipeline_parallelism",
+            "1",
+            "--per_device_batch_size",
+            f"{pipeline_microbatch(params, plan):g}",
+        ]
+    return out
 
 
 def dcn_collectives(
@@ -1029,9 +1076,12 @@ def launch(args, overrides: List[str]) -> List[Projection]:
                     smp.live_gib = parse_train_log(fh.read(), skip=3).get("live_gib")
     else:
         samples = []
-        bench_ov = bench_overrides(list(overrides), params, spec.num_layers)
+        bench_ov = bench_overrides(list(overrides), params, spec.num_layers, gpus)
         if bench_ov != list(overrides):
-            bench_pdbs = float(bench_ov[bench_ov.index("--per_device_batch_size") + 1])
+            _log(f"bench overrides: {' '.join(bench_ov[-8:])}")
+        if bench_ov != list(overrides) and bench_ov[-2:-1] == ["--per_device_batch_size"]:
+            # appended last, and only for a pipelined target
+            bench_pdbs = float(bench_ov[-1])
             _log(f"pipelined target: bench without the pipeline axis at per_device_batch_size={bench_pdbs:g}")
         for L in depths:
             log_path = os.path.join(outdir, f"bench_L{L}.log")

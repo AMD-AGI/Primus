@@ -124,6 +124,33 @@ def validate_turbo_grouped_gemm_without_padding(args) -> None:
         raise ValueError(f"{option}=True requires moe_router_padding_for_quantization=False.")
 
 
+def validate_eval_micro_batch_size(args) -> None:
+    """Reject an evaluation microbatch size that init-time buffers cannot follow.
+
+    Evaluation swaps ``args.micro_batch_size`` to ``eval_micro_batch_size`` (so the
+    tensor-parallel batch broadcast agrees), but buffers sized from the training
+    microbatch at init are not rebuilt: Turbo sync-free MoE stages 2 and 3, TP
+    communication overlap and per-layer CUDA graphs.
+    """
+    eval_size = getattr(args, "eval_micro_batch_size", None)
+    if eval_size is None or eval_size == args.micro_batch_size:
+        return
+    conflicts = []
+    if (getattr(args, "turbo_sync_free_moe_stage", 0) or 0) >= 2:
+        conflicts.append("turbo_sync_free_moe_stage >= 2")
+    if getattr(args, "tp_comm_overlap", False):
+        conflicts.append("tp_comm_overlap=True")
+    if getattr(args, "cuda_graph_impl", "none") in ("local", "transformer_engine"):
+        conflicts.append(f"cuda_graph_impl={args.cuda_graph_impl}")
+    if conflicts:
+        raise ValueError(
+            f"eval_micro_batch_size={eval_size} differs from micro_batch_size={args.micro_batch_size}, "
+            f"which is incompatible with {', '.join(conflicts)}: their buffers are sized from the "
+            "training microbatch at init. Set eval_micro_batch_size to null (or equal to "
+            "micro_batch_size), or turn the option off."
+        )
+
+
 def _primus_turbo_installed() -> bool:
     return importlib.util.find_spec("primus_turbo") is not None
 
@@ -178,6 +205,32 @@ def validate_turbo_fp8_permute(args) -> None:
     recompute_modules = getattr(args, "recompute_modules", None) or []
     if getattr(args, "recompute_granularity", None) == "selective" and "moe_act" in recompute_modules:
         raise ValueError(f"{option}=True does not support recompute of moe_act.")
+
+
+def validate_turbo_attention_backend(args) -> None:
+    """``turbo_attention_backend: xattention`` is served by PrimusTurboAttention itself: without the Turbo
+    attention the run would train with another attention and say nothing. It is one backend for the whole
+    run, with the precision ``enable_turbo_attention_float8`` selects, so it has no per-precision form.
+
+    ``use_xattention`` and ``xattention_precision`` selected xAttention while this backend was in review.
+    They are no longer read, and a run that still passes them would train on another attention."""
+    for removed in ("use_xattention", "xattention_precision"):
+        if getattr(args, removed, None) is not None:
+            raise ValueError(
+                f"{removed} has been removed; set turbo_attention_backend=xattention, with "
+                "enable_turbo_attention_float8=true for fp8 and false for bf16."
+            )
+    backend = str(getattr(args, "turbo_attention_backend", None) or "default").strip().lower()
+    if "xattention" not in backend:
+        return
+    if backend != "xattention":
+        raise ValueError(
+            f"turbo_attention_backend={backend}: xattention cannot be combined with other backends; "
+            "set turbo_attention_backend=xattention."
+        )
+    for required in ("enable_primus_turbo", "use_turbo_attention"):
+        if not getattr(args, required, False):
+            raise ValueError(f"turbo_attention_backend=xattention requires {required}=True.")
 
 
 def validate_mxfp8_on_gfx1250(args) -> None:
@@ -287,6 +340,7 @@ def validate_args_on_rocm(args):
 
     validate_fsdp2_optimizer_exclusivity(args)
     validate_cross_entropy_exclusivity(args)
+    validate_eval_micro_batch_size(args)
 
     use_turbo_gemm = getattr(args, "use_turbo_gemm", False)
     # Turbo FP8 linear check
@@ -367,6 +421,7 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_without_padding(args)
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
+    validate_turbo_attention_backend(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)

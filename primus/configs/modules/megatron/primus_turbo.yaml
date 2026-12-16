@@ -45,6 +45,32 @@ sink_sliding_window: 0
 sink_window_even_layers_only: true
 # attention float8 path
 enable_turbo_attention_float8: false
+# Backend of PrimusTurboAttention (use_turbo_attention), in the format of turbo_gemm_backend above.
+#   default: Primus-Turbo's own choice, or what PRIMUS_TURBO_ATTN_BACKEND says.
+#   flydsl | aiter | triton | ...: one of Primus-Turbo's attention backends (also fp8:triton,other:flydsl);
+#     published as PRIMUS_TURBO_ATTN_BACKEND, over a value set in the environment.
+#   xattention: xAttention's kernels. Experimental: not validated on all hardware; watch the first runs of
+#     a new setup for NaN.
+#     - Precision follows enable_turbo_attention_float8. false: bf16 q/k/v as they are; its backward has an
+#       open issue that returns wrong gradients in a small share of calls. true: per-tensor FP8 (E4M3) q/k/v,
+#       output and output gradient inside the 16-bit model (Primus-Turbo's own FP8 attention is blockwise);
+#       the 16-bit output and dq/dk/dv come straight from the kernels. MI355X (gfx950) has fp8 kernels only,
+#       so enable_turbo_attention_float8 has to be true there.
+#     - Needs the xattention Python module: XATTENTION_ROOT names an xAttention checkout built with
+#       -DBUILD_PYTHON_API=ON and -DGPU_ARCH for this GPU (BUILD_XATTENTION=1 builds it at launch).
+#     - CP 1, sbhd, no attention offload, one head_dim for q/k/v (no multi-latent attention): any
+#       head_dim <= 128 on MI455X (gfx1250), 64 or 128 on MI355X (gfx950). Sink attention works: the
+#       kernels have no sink input, the op applies the sink itself.
+turbo_attention_backend: default
+# turbo_attention_backend: xattention with fp8 only. The backward's dS intermediate is scaled from the
+# maximum the layer's previous backward saw; a dS above the FP8 range turns the gradients into NaN.
+# sync: read the maximum after each backward and redo it if dS did not fit (one host/device
+# synchronization per attention backward). async: no read in the backward; an overflow raises at the
+# next forward pass (one synchronization per microbatch), after its gradients have been used.
+xattention_fp8_ds_guard: sync
+# turbo_attention_backend: xattention with fp8 only. dS may grow by this factor between two steps before
+# it overflows (8 costs under 1 dB).
+xattention_fp8_ds_headroom: 8.0
 # Fuse the packed-QKV split, Q/K RMSNorm and RoPE into one Primus-Turbo FlyDSL op
 # (training, TP=1, SBHD, head_dim supported by the installed Turbo). Layers that do
 # not qualify keep the Megatron path.

@@ -32,6 +32,29 @@ from primus.core.backend.backend_adapter import BackendAdapter
 from primus.core.backend.backend_registry import BackendRegistry
 from primus.core.utils.module_utils import log_dict_aligned, log_rank_0
 
+# modelopt names Megatron-Bridge (pinned) uses on the SFT path / at import.
+_BRIDGE_MODELOPT_NAMES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("modelopt.torch.distill", ("DistillationModel", "convert")),
+    (
+        "modelopt.torch.distill.plugins.megatron",
+        (
+            "DistillationConfig",
+            "setup_distillation_config",
+            "adjust_distillation_model_for_mcore",
+            "get_tensor_shapes_adjust_fn_for_distillation",
+        ),
+    ),
+    (
+        "modelopt.torch.opt.plugins",
+        (
+            "restore_modelopt_state",
+            "save_modelopt_state",
+            "save_sharded_modelopt_state",
+            "restore_sharded_modelopt_state",
+        ),
+    ),
+)
+
 
 def _install_modelopt_stub() -> bool:
     """Install a stub ``modelopt`` module tree if the real package is missing.
@@ -62,19 +85,24 @@ def _install_modelopt_stub() -> bool:
         these, so this only fires if someone enables
         ``restore_modelopt_state=True`` or distillation explicitly.
 
+    When ``modelopt`` imports but lacks some of the names Bridge reads
+    (``_BRIDGE_MODELOPT_NAMES``), the installed modules are kept and only the
+    missing names are set to the same sentinels.
+
     Returns:
-        True if a stub was installed; False if the real modelopt is already
-        usable end-to-end and was left untouched.
+        True if a stub was installed; False if an importable modelopt was kept
+        (with sentinels added for any Bridge names it lacks).
     """
-    # If real modelopt with the required submodules is importable, do nothing.
+    # If real modelopt with the required submodules is importable, keep it
+    # (only the names Bridge needs that it lacks are filled in below).
     try:
         import modelopt.torch.distill  # noqa: F401
         import modelopt.torch.distill.plugins.megatron  # noqa: F401
         import modelopt.torch.opt.plugins  # noqa: F401
 
-        return False
+        modelopt_importable = True
     except ImportError:
-        pass
+        modelopt_importable = False
 
     class _MissingModeloptSentinel:
         """Sentinel returned for every attribute on the stub modelopt tree.
@@ -95,6 +123,35 @@ def _install_modelopt_stub() -> bool:
                 "install the real package via "
                 "`pip install nvidia-modelopt[torch]`."
             )
+
+    if modelopt_importable:
+        # A modelopt tree that imports but lacks names Bridge reads at module
+        # level / in the SFT step (e.g. an image's on-disk stub with only the
+        # checkpoint functions and get_tensor_shapes_adjust_fn_for_distillation):
+        # ``post_training/distillation.py`` subclasses ``DistillationConfig`` at
+        # import (pulled in by ``gpt_step``), and ``gpt_step`` / ``gpt_provider``
+        # use ``DistillationModel`` for an isinstance check. Add the same
+        # sentinels the full stub would return; existing names are left as-is.
+        filled = []
+        for mod_name, attr_names in _BRIDGE_MODELOPT_NAMES:
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                continue
+            for attr in attr_names:
+                if not hasattr(mod, attr):
+                    setattr(
+                        mod,
+                        attr,
+                        type(
+                            f"_MissingModeloptSentinel_{attr}",
+                            (_MissingModeloptSentinel,),
+                            {"_attr_path": f"{mod_name}.{attr}"},
+                        ),
+                    )
+                    filled.append(f"{mod_name}.{attr}")
+        if filled:
+            log_rank_0(f"modelopt present but partial; sentinels added for: {filled}")
+        return False
 
     class _ModeloptStub(ModuleType):
         """Stub module whose attribute access yields per-name sentinel classes.
