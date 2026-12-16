@@ -65,13 +65,19 @@ def _cls_config(spec):
             ep_worker as ew,
         )
 
-        return PrimusNucleusMoEImageTransformer, {"arch": dict(ew.ARCH, num_layers=LAYERS), "seed": SEED}
+        return PrimusNucleusMoEImageTransformer, {
+            "arch": dict(ew.ARCH, num_layers=spec.get("layers", LAYERS)),
+            "seed": SEED,
+        }
     from primus.backends.diffusion.diffusers.models.wan.model import (
         PrimusWanTransformer,
     )
     from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
 
-    return PrimusWanTransformer, {"arch": dict(tm.WAN_CONFIG, num_layers=LAYERS), "seed": SEED}
+    return PrimusWanTransformer, {
+        "arch": dict(tm.WAN_CONFIG, num_layers=spec.get("layers", LAYERS)),
+        "seed": SEED,
+    }
 
 
 def _to_token_choice(model):
@@ -115,11 +121,12 @@ def _batch(spec, index):
     return b["latents"], t, b["conditioning"]
 
 
-def _inputs(spec, model, cfg):
+def _inputs(spec, model, cfg, offset=0):
+    """The micro-batches of the step; ``offset`` shifts the data index (a data-parallel rank takes other samples)."""
     plan = model.pp_plan()
     arg_mbs, kwarg_mbs = [], []
     for i in range(cfg.microbatches):
-        latents, t, cond = _batch(spec, i)
+        latents, t, cond = _batch(spec, i + offset)
         arg_mbs.append(plan.first_args(model, latents, t, cond) if 0 in cfg.stage_ids() else ())
         extra = dict(plan.stage_kwargs(model, latents, t, cond)) if plan.stage_kwargs is not None else {}
         kwarg_mbs.append({"shape": tuple(latents.shape), **extra})

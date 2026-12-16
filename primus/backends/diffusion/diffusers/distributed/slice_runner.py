@@ -19,7 +19,7 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
         pp: 4                    # pipeline ranks of the emulated pipeline
         V: 2                     # chunks per rank
         rank: 1                  # the virtual rank this process plays
-        schedule: interleaved    # interleaved (chunk c is stage c * pp + rank) | zbv (V placement, V == 2)
+        schedule: interleaved    # interleaved (chunk c is stage c * pp + rank) | zbv (V placement, V == 2) | 1f1b (V == 1)
         microbatches: 8
         neighbours: synthetic    # synthetic | replay | traffic; replay may be {mode: replay, path: <file>}
         timing: free             # free | replay
@@ -29,12 +29,21 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
 * **Build.** :func:`pp.build_virtual_stage` keeps only the chunks of virtual rank ``k`` of a meta-built model (the prologue
   only if ``k`` owns stage 0, the epilogue only if it owns the last stage); the seeded init gives every parameter the value it has
   in the full model. :func:`stage_chunks` wraps each stage's blocks as a module that runs the model's own ``pp_plan().forward``.
-* **Schedule.** The action list of rank ``k`` is torch's own ``pipeline_order[k]`` for ``(pp, V, M)`` (``ScheduleInterleaved1F1B``,
-  ``ScheduleZBVZeroBubble``), with the actions F, I, W and FULL_BACKWARD. The stages are torch ``PipelineStage`` objects with
-  static metadata; the runner calls their ``forward_one_chunk`` / ``backward_one_chunk`` / ``backward_weight_one_chunk`` in the
-  order of the list, and hands a stage its received activations and gradients through ``set_local_fwd_input`` /
-  ``set_local_bwd_input``, the calls torch itself uses between two stages of one rank. Two chunks of one rank (the V turn) are
-  connected directly, as in torch.
+* **Schedule.** The action list of rank ``k`` is torch's own for ``(pp, V, M)`` (``ScheduleInterleaved1F1B``,
+  ``ScheduleZBVZeroBubble``, ``Schedule1F1B``), with the compute actions F, I, W and B (full backward) and the lowering torch
+  adds for FSDP2 (``UNSHARD`` / ``RESHARD`` before and after the stages' compute, ``REDUCE_GRAD`` / ``WAIT_REDUCE_GRAD`` after the
+  last backward of a stage; ``Schedule1F1B`` has no ``UNSHARD`` / ``RESHARD``: FSDP's own hooks gather and release). The stages are
+  torch ``PipelineStage`` objects with static metadata; the runner calls their ``forward_one_chunk`` / ``backward_one_chunk`` /
+  ``backward_weight_one_chunk`` in the order of the list, and hands a stage its received activations and gradients through
+  ``set_local_fwd_input`` / ``set_local_bwd_input``, the calls torch itself uses between two stages of one rank. Two chunks of
+  one rank (the V turn) are connected directly, as in torch. An action type the runner does not handle raises.
+* **FSDP2.** ``fsdp={"pmesh": ..., <apply_fsdp options>}`` makes every chunk its own FSDP2 root (:func:`shard_chunks`, which calls
+  :func:`fsdp.apply_fsdp` on the chunk: the model's wrap units, the same mixed-precision and reshard policy). The actions
+  then run as torch's schedule runtime runs them: ``UNSHARD`` starts the asynchronous all-gather of every FSDP unit of the stage,
+  the compute action waits for it, ``RESHARD`` releases the stage, ``REDUCE_GRAD`` starts the stage's gradient reduction
+  (``start_gradient_reduction``) and ``WAIT_REDUCE_GRAD`` finishes it and divides the gradients by ``M`` (``scale_grads``).
+  With FSDP2 read a stage's parameters and gradients from :meth:`SliceRunner.named_parameters` (the sharded parameters), not
+  from ``model``: a bare ``nn.Parameter`` of the model (an epilogue table) is replaced by its shard on the chunk only.
 * **Neighbours.** ``synthetic``: a seeded carry of the exact shape and dtype for every RECV_F and a seeded gradient for every
   RECV_B (the per-micro-batch side inputs are the ``kwarg_mbs`` the caller passes, as for a real stage). ``replay``: the tensors a
   :class:`PipelineRecorder` took from a real run of the same layout. ``traffic`` (real p2p between GPU pairs) is not supported yet
@@ -43,7 +52,9 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
   closure the engine uses); every other rank seeds its backward from the received gradient. The MoE aux loss and the
   token-choice routing statistics come from the real modules and stay stage-local.
 * **Timing.** ``free``: no waits; the time of every action is recorded, **without** its receive (the made-up or replayed tensors
-  are produced before the timer starts). On a CUDA device the times are CUDA events on the current stream (no synchronisation
+  are produced before the timer starts); the FSDP actions have their own records (``UNSHARD``, ``RESHARD``, ``REDUCE_GRAD``,
+  ``WAIT_REDUCE_GRAD``), and the wait for a stage's all-gather that precedes a compute action is its own record
+  (``UNSHARD_WAIT``), so the exposed all-gather and reduce-scatter time is visible apart from the compute. On a CUDA device the times are CUDA events on the current stream (no synchronisation
   between actions, so work can overlap across actions; one synchronisation at the end of the step); on the CPU they are
   ``perf_counter`` differences. ``replay`` (idle gaps from a simulator) raises ``NotImplementedError`` (not supported yet).
 
@@ -51,8 +62,7 @@ Requirements: the carry between stages has one shape and dtype signature (every 
 shape does; checked at the first forward of every stage). With ``cp > 1`` it is the **CP-local** signature: the sequence axes the
 model's context-parallel plan splits are divided by ``cp`` (``cp_split_dims``, one entry per carried tensor), computed from the
 full-sequence prologue output (the stage forward of this runner has no context-parallel hooks, which sit on the stock root
-forward, so a stage entry that produces the CP-local carry is needed to run with ``cp > 1``). FSDP2-wrapped stages are not driven
-(unshard / reshard / reduce-grad actions are not supported yet), and a process group must be initialised (``PipelineStage`` reads its rank and size; pass a one-rank ``group`` when
+forward, so a stage entry that produces the CP-local carry is needed to run with ``cp > 1``). A process group must be initialised (``PipelineStage`` reads its rank and size; pass a one-rank ``group`` when
 the world is larger than one). Kernels are not part of this module.
 """
 
@@ -81,13 +91,16 @@ VIRTUAL_KEY = "virtual"
 options.declare(SECTION, VIRTUAL_KEY)
 
 #: schedule name -> stage placement of ``pp.virtual_stage_ids``
-SCHEDULES = {"interleaved": "looped", "zbv": "v"}
+SCHEDULES = {"interleaved": "looped", "zbv": "v", "1f1b": "looped"}
 NEIGHBOURS = ("synthetic", "replay", "traffic")
 TIMINGS = ("free", "replay")
 _FIELDS = ("pp", "V", "rank", "schedule", "microbatches", "neighbours", "timing", "cp", "dp_replicas")
 _REQUIRED = ("pp", "V", "rank", "microbatches")
 
-Action = Tuple[str, int, int]  #: (``F`` | ``I`` | ``W`` | ``B``, stage index, micro-batch index)
+#: (``F`` | ``I`` | ``W`` | ``B``, stage index, micro-batch index), or (an FSDP action, stage index, ``None``)
+Action = Tuple[str, int, Optional[int]]
+COMPUTE_ACTIONS = ("F", "I", "W", "B")
+FSDP_ACTIONS = ("UNSHARD", "RESHARD", "REDUCE_GRAD", "WAIT_REDUCE_GRAD")
 Carry = Tuple[torch.Tensor, ...]
 
 
@@ -137,6 +150,8 @@ class SliceConfig:
             raise ValueError(f"{where}.schedule must be one of {sorted(SCHEDULES)}, got {schedule!r}")
         if schedule == "zbv" and virtual != 2:
             raise ValueError(f"{where}.schedule zbv has exactly 2 chunks per rank (V: 2), got V {virtual}")
+        if schedule == "1f1b" and virtual != 1:
+            raise ValueError(f"{where}.schedule 1f1b has one chunk per rank (V: 1), got V {virtual}")
         timing = str(raw.get("timing") or "free").strip().lower()
         if timing not in TIMINGS:
             raise ValueError(f"{where}.timing must be one of {TIMINGS}, got {timing!r}")
@@ -189,26 +204,29 @@ class SliceConfig:
 # --------------------------------------------------------------------------------------------- torch's action order
 
 
-def torch_pipeline_order(schedule: str, pp: int, V: int, microbatches: int, rank: int) -> List[Action]:
-    """Rank ``rank``'s compute actions from torch's own schedule class for ``(pp, V, M)``, as ``(type, stage, microbatch)``
-    with the types ``F``, ``I`` (backward input), ``W`` (backward weight) and ``B`` (full backward); the bubbles are dropped.
-
-    The class builds this list in ``__init__`` for every rank from the group size and the micro-batch count only. The
-    schedule object needs real stages (a process group of ``pp`` ranks), so the per-rank function is called on a bare instance
-    carrying the few attributes it reads."""
+def _bare_schedule(schedule: str, pp: int, V: int, microbatches: int):
+    """A schedule object of torch for ``(pp, V, M)`` without stages. The classes build their per-rank list from the group size and
+    the micro-batch count only; the object carries the few attributes those functions read."""
     from torch.distributed.pipelining import (
+        Schedule1F1B,
         ScheduleInterleaved1F1B,
         ScheduleZBVZeroBubble,
     )
 
     if schedule not in SCHEDULES:
         raise ValueError(f"schedule must be one of {sorted(SCHEDULES)}, got {schedule!r}")
-    cls = ScheduleInterleaved1F1B if schedule == "interleaved" else ScheduleZBVZeroBubble
+    cls = {"interleaved": ScheduleInterleaved1F1B, "zbv": ScheduleZBVZeroBubble, "1f1b": Schedule1F1B}[
+        schedule
+    ]
     obj = object.__new__(cls)
-    obj.pp_group_size = pp
     obj._n_microbatches = microbatches
-    obj.n_local_stages = V
     obj.num_stages = obj._num_stages = pp * V
+    if schedule == "1f1b":
+        if V != 1:
+            raise ValueError(f"1f1b has one chunk per rank, got V {V}")
+        return obj
+    obj.pp_group_size = pp
+    obj.n_local_stages = V
     if schedule == "interleaved":
         rounds = max(1, microbatches // pp)
         if microbatches % rounds != 0:
@@ -216,26 +234,102 @@ def torch_pipeline_order(schedule: str, pp: int, V: int, microbatches: int, rank
                 f"interleaved needs microbatches to be a multiple of its rounds ({rounds}), got {microbatches}"
             )
         obj.number_of_rounds, obj.microbatches_per_round = rounds, microbatches // rounds
+    return obj
+
+
+def _one_f_one_b_actions(pp: int, microbatches: int, rank: int) -> list:
+    """The compute order of torch's ``Schedule1F1B._step_microbatches`` for stage ``rank`` of ``pp``, followed by the gradient
+    reduction torch's ``_add_reduce_grad`` places after the last backward. The order is the one the step runs: ``min(M, pp - rank)``
+    warm-up forwards, then a backward and a forward per micro-batch, then the remaining backwards. (The class's own
+    ``pipeline_order`` is a model of it that numbers the last stage's first forward 1 instead of 0, so it is not read.)
+    """
+    from torch.distributed.pipelining.schedules import (
+        _Action,
+        _add_reduce_grad,
+        _ComputationType,
+    )
+
+    warmup = min(microbatches, pp - rank)
+    ops = [_Action(rank, _ComputationType.FORWARD, mb) for mb in range(warmup)]
+    fwd, bwd = warmup, 0
+    while True:
+        ops.append(_Action(rank, _ComputationType.FULL_BACKWARD, bwd))
+        bwd += 1
+        if fwd == microbatches:
+            break
+        ops.append(_Action(rank, _ComputationType.FORWARD, fwd))
+        fwd += 1
+    ops += [_Action(rank, _ComputationType.FULL_BACKWARD, mb) for mb in range(bwd, microbatches)]
+    return _add_reduce_grad(ops, microbatches)
+
+
+def torch_lowered_actions(
+    schedule: str, pp: int, V: int, microbatches: int, rank: int, max_active_stages: int = 3
+) -> List[Action]:
+    """Rank ``rank``'s action list as torch runs it with FSDP2 stages, without the pipeline's sends and receives (the neighbours are
+    not part of a slice): the compute actions, torch's ``UNSHARD`` / ``RESHARD`` placement (``_add_unshard_reshard``; the
+    interleaved and V schedules) and ``REDUCE_GRAD`` / ``WAIT_REDUCE_GRAD`` after the last backward of each stage
+    (``_add_reduce_grad``; also the ``1f1b`` list). ``max_active_stages`` is torch's default (3), with the full look-ahead.
+    """
+    obj = _bare_schedule(schedule, pp, V, microbatches)
     try:
-        ops = obj._calculate_single_rank_operations(rank)
-    except AttributeError as exc:  # a torch without this schedule or with another constructor
+        if schedule == "1f1b":
+            ops = _one_f_one_b_actions(pp, microbatches, rank)
+        else:
+            from torch.distributed.pipelining.schedules import (
+                _add_reduce_grad,
+                _add_unshard_reshard,
+            )
+
+            ops = obj._calculate_single_rank_operations(rank)
+            ops = _add_unshard_reshard(
+                ops, max_active_stages=max_active_stages, unshard_lookahead=max_active_stages
+            )
+            ops = _add_reduce_grad(ops, microbatches)
+    except (AttributeError, ImportError) as exc:  # a torch without this schedule or with another constructor
         raise NotImplementedError(
             f"torch {torch.__version__} does not provide the {schedule} action list this runner reads: {exc}"
         ) from exc
     return order_from_actions(ops, pp * V, microbatches)
 
 
-def order_from_actions(actions: Sequence[Any], n_stages: int, microbatches: int) -> List[Action]:
+def torch_pipeline_order(schedule: str, pp: int, V: int, microbatches: int, rank: int) -> List[Action]:
+    """Rank ``rank``'s compute actions from torch's own schedule class for ``(pp, V, M)``, as ``(type, stage, microbatch)``
+    with the types ``F``, ``I`` (backward input), ``W`` (backward weight) and ``B`` (full backward); the bubbles and the FSDP
+    actions of :func:`torch_lowered_actions` are left out."""
+    return compute_actions(torch_lowered_actions(schedule, pp, V, microbatches, rank))
+
+
+def compute_actions(actions: Sequence[Action]) -> List[Action]:
+    """The compute actions (F, I, W, B) of an action list, in order."""
+    return [a for a in actions if a[0] in COMPUTE_ACTIONS]
+
+
+def order_from_actions(
+    actions: Sequence[Any], n_stages: int, microbatches: int, skip: Sequence[str] = ()
+) -> List[Action]:
     """Normalise torch ``_Action`` objects (or a real schedule's ``pipeline_order[rank]``) to ``(type, stage, mb)`` and check the
-    list: bubbles dropped, every index in range, each (stage, micro-batch) once per type."""
+    list: bubbles dropped, every index in range, each compute (stage, micro-batch) once per type. The FSDP actions are kept (their
+    micro-batch is ``None``). Any other action type raises, unless its name is in ``skip`` (a caller that holds a list with
+    the pipeline's send and receive actions names them to have them dropped)."""
     out: List[Action] = []
     seen = set()
     for a in actions:
         if a is None:
             continue
         kind = getattr(a.computation_type, "value", a.computation_type)
-        if kind not in ("F", "I", "W", "B"):
-            continue  # communication / FSDP actions of a schedule with comms
+        if kind in skip:
+            continue
+        if kind in FSDP_ACTIONS:
+            if not 0 <= a.stage_index < n_stages:
+                raise ValueError(f"action {a} is outside {n_stages} stages")
+            out.append((kind, a.stage_index, None))
+            continue
+        if kind not in COMPUTE_ACTIONS:
+            raise ValueError(
+                f"action {a} of type {kind} is not supported by the slice runner "
+                f"(it runs {COMPUTE_ACTIONS + FSDP_ACTIONS})"
+            )
         if not (0 <= a.stage_index < n_stages and a.microbatch_index is not None):
             raise ValueError(f"action {a} is outside {n_stages} stages")
         if a.microbatch_index >= microbatches:
@@ -259,24 +353,66 @@ class StageChunk(nn.Module):
 
     It registers only this stage's blocks (and the prologue / epilogue modules if the stage is the first / last), so
     ``parameters()`` is exactly the stage's; the parameters are the model's own objects, so a gradient lands on the model.
-    The model is not registered (it would pull in the other chunk)."""
+    The model is not registered (it would pull in the other chunk).
 
-    def __init__(self, model: nn.Module, stage: int, blocks: Sequence[nn.Module], first: bool, last: bool):
+    ``block_names`` are the full-model names of the blocks (``transformer_blocks.3``), for :meth:`model_name`. A bare ``nn.Parameter``
+    of the model (an epilogue table) is registered here as ``_own_<name>``; once the chunk is an FSDP2 root the chunk's copy is the
+    sharded (and, in the forward, the gathered) parameter, so the forward hands that one to the model for its stage forward.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        stage: int,
+        blocks: Sequence[nn.Module],
+        first: bool,
+        last: bool,
+        block_names: Optional[Sequence[str]] = None,
+    ):
         super().__init__()
         object.__setattr__(self, "_model", model)
         self.stage, self.first, self.last = stage, first, last
         self.blocks = nn.ModuleList(blocks)
+        self.block_names = (
+            tuple(block_names)
+            if block_names is not None
+            else tuple(f"blocks.{i}" for i in range(len(blocks)))
+        )
+        self._bare: Dict[str, str] = {}
         plan = model.pp_plan()
         for name in list(plan.prologue if first else ()) + list(plan.epilogue if last else ()):
             value = getattr(model, name)
             if isinstance(value, nn.Parameter):
                 self.register_parameter(f"_own_{name}", value)
+                self._bare[name] = f"_own_{name}"
             else:
                 self.add_module(f"_own_{name}", value)
 
     def forward(self, *carry, shape, **extra):
         model = self._model
+        for name, own in self._bare.items():
+            model._parameters[name] = self._parameters[own]
         return model.pp_plan().forward(model, list(self.blocks), carry, shape, self.first, self.last, **extra)
+
+    def fsdp_wrap_units(self):
+        """The model's FSDP wrap units that are blocks of this chunk (``fsdp.apply_fsdp`` asks the module it wraps)."""
+        mine = {id(b) for b in self.blocks}
+        return [u for u in self._model.fsdp_wrap_units() if id(u) in mine]
+
+    def model_name(self, name: str) -> str:
+        """The full-model name of one of this chunk's parameter names."""
+        name = name.replace("_checkpoint_wrapped_module.", "")
+        if name.startswith("_own_"):
+            return name[len("_own_") :]
+        if name.startswith("blocks."):
+            index, _, rest = name[len("blocks.") :].partition(".")
+            return f"{self.block_names[int(index)]}.{rest}" if rest else self.block_names[int(index)]
+        return name
+
+    def named_model_parameters(self):
+        """``(full-model name, parameter)`` of this stage (the sharded parameters when the chunk is an FSDP2 root)."""
+        for n, p in self.named_parameters():
+            yield self.model_name(n), p
 
 
 def stage_chunks(model: nn.Module, cfg: SliceConfig) -> List[StageChunk]:
@@ -290,15 +426,71 @@ def stage_chunks(model: nn.Module, cfg: SliceConfig) -> List[StageChunk]:
         )
     plan = model.pp_plan()
     layout = model.pp_layout
-    flat = [(int(key), blk) for name in _block_lists(plan) for key, blk in getattr(model, name).items()]
+    flat = [
+        (f"{name}.{key}", blk) for name in _block_lists(plan) for key, blk in getattr(model, name).items()
+    ]
     owned = sorted(g for s in stages for g in layout[s])
     if len(flat) != len(owned):
         raise ValueError(
             f"the model holds {len(flat)} blocks, the layout of stages {stages} owns {len(owned)}"
         )
-    by_global = dict(zip(owned, (blk for _, blk in flat)))
+    by_global = dict(zip(owned, flat))
     n = cfg.n_stages
-    return [StageChunk(model, s, [by_global[g] for g in layout[s]], s == 0, s == n - 1) for s in stages]
+    return [
+        StageChunk(
+            model,
+            s,
+            [by_global[g][1] for g in layout[s]],
+            s == 0,
+            s == n - 1,
+            [by_global[g][0] for g in layout[s]],
+        )
+        for s in stages
+    ]
+
+
+def _refuse_split_backward_with_resharding(chunks: Sequence[StageChunk], actions: Sequence[Action]) -> None:
+    """The zero-bubble V runs each backward as ``I`` (the input half) and ``W`` (the weight half). Torch's ``stage_backward_input``
+    reads the stage's parameters before FSDP2's pre-backward hook gathers them again, so a unit that resharded after its forward
+    still holds its sharded parameters then; their gradient accumulators are not in the autograd graph (it holds the gathered ones),
+    torch builds no weight-gradient group for them and ``W`` does nothing, without an error. Measured on the CPU (PP2 x V2, tiny Wan,
+    reshard true against false): the loss stage ended with no gradient at all, the other stages with a gradient on every parameter
+    but a relative L2 error of 0.53 and 0.78. The real pipeline loses them too, so the slice would replay the hole and time a step
+    without that work: refuse the combination. A unit counts when it reshards after its forward at set-up: the wrap units
+    (``reshard_after_forward`` unless ``no_reshard_units`` keeps them gathered) and the chunk's root (``reshard_root_after_forward``,
+    unset: ``reshard_after_forward``). Both routes land here: ``fsdp=`` (the runner shards) and ``chunks=`` (already sharded).
+    """
+    if not any(kind == "I" for kind, _, _ in actions):
+        return
+    from torch.distributed.fsdp import FSDPModule
+
+    units = []
+    for chunk in chunks:
+        for name, module in chunk.named_modules():
+            if isinstance(module, FSDPModule):
+                group = getattr(module._get_fsdp_state(), "_fsdp_param_group", None)
+                if group is not None and getattr(group, "_reshard_after_forward", False):
+                    units.append(f"stage {chunk.stage} {name or 'root'}")
+    if units:
+        raise ValueError(
+            "the schedule splits each backward into I and W, which torch's FSDP2 stage cannot do for a unit that reshards after its "
+            "forward (the weight half finds no parameters to differentiate and the gradients silently go missing). Units that "
+            f"reshard: {', '.join(units[:6])}{' ...' if len(units) > 6 else ''}. Set primus_diffusion_parallel.reshard_after_forward: "
+            "false (the default of a pipeline run), and leave primus_diffusion_parallel.reshard_root_after_forward unset or false; "
+            "primus_diffusion_parallel.no_reshard_units keeps single wrap units gathered instead"
+        )
+
+
+def shard_chunks(chunks: Sequence[StageChunk], pmesh: Any, **policy: Any) -> List[StageChunk]:
+    """Make every chunk its own FSDP2 root (the virtual-pipeline pattern: one root per stage), with the engine's wrap units and
+    policy: ``fsdp.apply_fsdp(chunk, pmesh, **policy)`` (``autocast_dtype``, ``reshard_after_forward``, ``bf16_all_gather``,
+    ``reduce_dtype``, ``reshard_root_after_forward``, ``no_reshard_units``). ``pmesh`` is the parallel mesh whose ``fsdp_mesh``
+    the parameters are sharded over. Returns the chunks."""
+    from primus.backends.diffusion.diffusers.distributed.fsdp import apply_fsdp
+
+    for chunk in chunks:
+        apply_fsdp(chunk, pmesh, **policy)
+    return list(chunks)
 
 
 def cp_local_signature(
@@ -510,7 +702,7 @@ class TrafficNeighbours(Neighbours):
 class PipelineRecorder:
     """Attach to the real ``PipelineStage`` objects of one rank of a real pipeline to record (1) what the rank received from stages
     of other ranks (activations and gradients, taken where the stage retrieves them) and (2) the order in which it ran
-    its actions. ``recording()`` is what :class:`ReplayNeighbours` replays; ``trace`` is what the slice's action order is
+    its compute actions and, for FSDP2 stages, the start and end of each gradient reduction. ``recording()`` is what :class:`ReplayNeighbours` replays; ``trace`` is what the slice's action order is
     compared to. The wrappers change no value."""
 
     def __init__(self, pp: int, V: int, rank: int, schedule: str, microbatches: int):
@@ -558,9 +750,24 @@ class PipelineRecorder:
                 )
             return out
 
+        # the FSDP2 gradient reduction (only FSDP2 stages call these): where a stage starts and ends it
+        start = getattr(st, "start_gradient_reduction", None)
+        wait = getattr(st, "wait_for_gradient_reduction", None)
+
+        def start_gradient_reduction():
+            trace.append(("REDUCE_GRAD", idx, None))
+            return start()
+
+        def wait_for_gradient_reduction(grad_scale_factor):
+            trace.append(("WAIT_REDUCE_GRAD", idx, None))
+            return wait(grad_scale_factor)
+
         st.forward_one_chunk = forward_one_chunk
         st.backward_one_chunk = backward_one_chunk
         st.backward_weight_one_chunk = backward_weight_one_chunk
+        if start is not None and wait is not None:
+            st.start_gradient_reduction = start_gradient_reduction
+            st.wait_for_gradient_reduction = wait_for_gradient_reduction
         st._retrieve_recv_activations = retrieve_activations
         st._retrieve_recv_grads = retrieve_grads
 
@@ -610,8 +817,13 @@ class ActionTimer:
 class SliceResult:
     #: micro-batch -> loss as ``loss_fn`` returned it (detached); only on the last-stage owner
     losses: Dict[int, torch.Tensor]
-    trace: List[Action]  #: the actions in the order they ran
-    times: List[Tuple[Action, float]]  #: seconds per action without its receive (``timing: free``)
+    trace: List[Action]  #: the compute actions in the order they ran
+    times: List[
+        Tuple[Action, float]
+    ]  #: seconds per record without a compute action's receive (``timing: free``)
+    actions: List[Action] = field(
+        default_factory=list
+    )  #: every action in the order it ran (compute and FSDP)
 
 
 class SliceRunner:
@@ -620,7 +832,9 @@ class SliceRunner:
     ``model`` is the output of :func:`pp.build_virtual_stage` (materialised). ``loss_fn(output, index)`` is the loss of the last
     stage as a pure function of the stage output and the micro-batch index. ``group`` is a process group of this process only
     (default: the default group, which must then have one rank). ``recording`` is the replayed :class:`Recording` for
-    ``neighbours: replay`` (else loaded from ``cfg.replay_path``)."""
+    ``neighbours: replay`` (else loaded from ``cfg.replay_path``). ``fsdp`` (``{"pmesh": <parallel mesh>, **apply_fsdp options}``)
+    makes each chunk an FSDP2 root over ``pmesh.fsdp_mesh`` (:func:`shard_chunks`); ``model`` itself must not be FSDP2-wrapped.
+    """
 
     def __init__(
         self,
@@ -633,6 +847,7 @@ class SliceRunner:
         carry_meta: Optional[Sequence[Tuple[Tuple[int, ...], torch.dtype]]] = None,
         seed: int = 0,
         cp_split_dims: Any = None,
+        fsdp: Optional[Mapping[str, Any]] = None,
     ):
         if cfg.timing != "free":
             raise NotImplementedError(
@@ -652,14 +867,21 @@ class SliceRunner:
 
         if any(isinstance(m, FSDPModule) for m in model.modules()):
             raise NotImplementedError(
-                "the slice runner does not drive FSDP2-wrapped stages (their unshard / reshard / reduce-grad actions are not supported yet)"
+                "the slice runner shards the chunks itself: pass fsdp={'pmesh': ...} and an unwrapped model "
+                "(a model with FSDP2 units or a wrapped root is not supported)"
             )
+        if fsdp is not None and "pmesh" not in fsdp:
+            raise ValueError("fsdp needs the parallel mesh: fsdp={'pmesh': ..., <apply_fsdp options>}")
         self.cfg, self.model, self.loss_fn = cfg, model, loss_fn
         self.device = torch.device(device)
         self.group = group
         self.seed = seed
         self.stage_ids = cfg.stage_ids()
-        self.order = torch_pipeline_order(cfg.schedule, cfg.pp, cfg.V, cfg.microbatches, cfg.rank)
+        #: torch's action list of this rank (compute and FSDP actions) and its compute actions
+        self.actions = torch_lowered_actions(cfg.schedule, cfg.pp, cfg.V, cfg.microbatches, cfg.rank)
+        self.order = compute_actions(self.actions)
+        #: the schedule places UNSHARD / RESHARD itself (not ``1f1b``, where FSDP's own hooks gather and release)
+        self._explicit_unshard = cfg.schedule != "1f1b"
         self._recording = recording
         if cfg.neighbours == "replay" and recording is None:
             if cfg.replay_path is None:
@@ -680,7 +902,12 @@ class SliceRunner:
                     f"the recording is of (pp {r.pp}, V {r.V}, rank {r.rank}, {r.schedule}, M {r.microbatches}), "
                     f"the slice is (pp {cfg.pp}, V {cfg.V}, rank {cfg.rank}, {cfg.schedule}, M {cfg.microbatches})"
                 )
-        self.chunks = {c.stage: c for c in stage_chunks(model, cfg)}
+        chunks = stage_chunks(model, cfg)
+        self.fsdp = None if fsdp is None else dict(fsdp)
+        if self.fsdp is not None:
+            shard_chunks(chunks, self.fsdp.pop("pmesh"), **self.fsdp)
+        self.chunks = {c.stage: c for c in chunks}
+        _refuse_split_backward_with_resharding(chunks, self.actions)
         self._carry_meta = None if carry_meta is None else tuple(carry_meta)
         self.cp_split_dims = (
             cp_split_dims if cp_split_dims is None or callable(cp_split_dims) else tuple(cp_split_dims)
@@ -718,7 +945,22 @@ class SliceRunner:
             feed = SyntheticNeighbours(meta, self.seed, self.device).recv_forward(last, 0)
             with self._quiet(), torch.no_grad():
                 out_meta = self.chunks[last](*feed, **kwarg_mbs[0])
+        self._reshard_all()  # the no-grad dry runs gathered the FSDP2 units: back to the sharded state, as the engine does
         self._make_stages(arg_mbs, kwarg_mbs, out_meta)
+
+    def _reshard_all(self) -> None:
+        from torch.distributed.fsdp import FSDPModule
+
+        for chunk in self.chunks.values():
+            for m in chunk.modules():
+                if isinstance(m, FSDPModule):
+                    m.reshard()
+
+    def named_parameters(self):
+        """``(full-model name, parameter)`` of every chunk of the rank. With FSDP2 these are the sharded parameters (and their
+        ``.grad`` the local gradient shard)."""
+        for chunk in self.chunks.values():
+            yield from chunk.named_model_parameters()
 
     @contextlib.contextmanager
     def _quiet(self):
@@ -766,7 +1008,10 @@ class SliceRunner:
     def step(self, arg_mbs: Sequence[Any], kwarg_mbs: Sequence[Dict[str, Any]]) -> SliceResult:
         """Run the rank's action list once. ``arg_mbs[mb]`` is the first stage's positional input (only read if the rank owns stage 0),
         ``kwarg_mbs[mb]`` the keyword inputs every stage gets (the latent ``shape`` and the plan's ``stage_kwargs``). Gradients are
-        accumulated into ``model``'s parameters and divided by ``M`` at the end (torch's ``scale_grads``)."""
+        accumulated into the parameters and divided by ``M`` after the last backward of each stage (torch's ``scale_grads``): by
+        ``REDUCE_GRAD`` for a stage without FSDP2, by ``WAIT_REDUCE_GRAD`` for an FSDP2 stage."""
+        from torch.distributed.fsdp import FSDPModule
+
         cfg, M = self.cfg, self.cfg.microbatches
         if len(kwarg_mbs) != M or (0 in self.chunks and len(arg_mbs) != M):
             raise ValueError(
@@ -782,17 +1027,78 @@ class SliceRunner:
         pending: Dict[int, torch.Tensor] = {}
         counter: Dict[int, int] = {}
         trace: List[Action] = []
+        executed: List[Action] = []
         timer = ActionTimer(self.device)
-        for action in self.order:
+        # the state torch's schedule runtime keeps for FSDP2 stages
+        unshard_ops: Dict[int, List[Any]] = {}
+        unsharded: set = set()
+        finalized: set = set()
+        for action in self.actions:
             kind, s, mb = action
             stage = self.stages[s]
+            uses_fsdp = isinstance(stage.submod, FSDPModule)
             first, last = s == 0, s == n - 1
+            if kind in FSDP_ACTIONS:
+                if (
+                    uses_fsdp
+                ):  # a stage without FSDP2 has no record (its REDUCE_GRAD is the scale by M, as it always was)
+                    timer.start()
+                if kind == "UNSHARD":
+                    if uses_fsdp:
+                        if s in unsharded:
+                            raise AssertionError(f"already unsharded stage {s}")
+                        if s in unshard_ops:
+                            raise AssertionError(f"unsharding of stage {s} is already in progress")
+                        unshard_ops[s] = [
+                            m.unshard(async_op=True)
+                            for m in stage.submod.modules()
+                            if isinstance(m, FSDPModule)
+                        ]
+                elif kind == "RESHARD":
+                    if uses_fsdp:
+                        if s in finalized:
+                            finalized.remove(s)
+                        else:
+                            if s not in unsharded:
+                                raise AssertionError(f"resharding stage {s} without unsharding it")
+                            if s in unshard_ops:
+                                raise AssertionError(f"resharding stage {s} before its unshard finished")
+                            for m in stage.submod.modules():
+                                if isinstance(m, FSDPModule):
+                                    m.reshard()
+                            unsharded.remove(s)
+                elif kind == "REDUCE_GRAD":
+                    if uses_fsdp:
+                        stage.start_gradient_reduction()
+                        unsharded.discard(s)
+                        finalized.add(s)
+                    else:
+                        stage.perform_reduce_grad(M)  # torch's scale_grads=True: divided by M once
+                else:  # WAIT_REDUCE_GRAD
+                    if uses_fsdp:
+                        stage.wait_for_gradient_reduction(M)
+                if uses_fsdp:
+                    timer.stop(action)
+                executed.append(action)
+                continue
+            if kind not in COMPUTE_ACTIONS:
+                raise NotImplementedError(f"the slice runner does not run the action {action}")
             # the receive (made-up draw and host-to-device copy, or the replay clone) is not part of the action's time
             received = None
             if kind == "F" and not first and s - 1 not in self.stages:
                 received = nb.recv_forward(s, mb)
             elif kind in ("B", "I") and not last and s + 1 not in self.stages:
                 received = nb.recv_backward(s, mb)
+            if uses_fsdp and self._explicit_unshard:
+                # the stage must be gathered: wait for its all-gather (an exposed all-gather is its own record)
+                if s in unshard_ops:
+                    timer.start()
+                    for op in unshard_ops.pop(s):
+                        op.wait()
+                    unsharded.add(s)
+                    timer.stop(("UNSHARD_WAIT", s, None))
+                if s not in unsharded:
+                    raise AssertionError(f"computing {action} on the sharded stage {s}")
             timer.start()
             if kind == "F":
                 if received is not None:
@@ -836,7 +1142,7 @@ class SliceRunner:
                 stage.backward_weight_one_chunk(mb, last_backward=counter[s] == M)
             timer.stop(action)
             trace.append(action)
-        for s in self.stage_ids:
-            # torch's scale_grads=True: the gradients are divided by M once
-            self.stages[s].perform_reduce_grad(M)
-        return SliceResult(losses, trace, timer.seconds())
+            executed.append(action)
+        if unshard_ops:
+            raise AssertionError(f"unused unshard operations of stages {sorted(unshard_ops)}")
+        return SliceResult(losses, trace, timer.seconds(), executed)
