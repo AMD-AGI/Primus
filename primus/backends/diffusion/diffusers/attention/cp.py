@@ -14,7 +14,8 @@ outputs to split and gather) and routes attention through the backend's CP path.
   "forward pre/post hooks" route: diffusers installs the split/gather hooks from that plan.
 
 Attention must run on a CP-capable backend (the Primus-Turbo override of ``diffusers_backend`` serves
-``flash_attn_usp_func``); the native SDPA backend also supports Ulysses. Ring backward is broken in older
+``flash_attn_usp_func``, including keys of another length than the queries when the installed Primus-Turbo takes them, see
+``diffusers_backend.usp_accepts_kv_length``); the native SDPA backend also supports Ulysses. Ring backward is broken in older
 diffusers; it is used only when ``parallelism.ring_degree`` > 1 is set. The trainer's ``setup()`` rejects ring_degree > 1 with
 FP8 attention (no FP8 ring kernel) and ring_degree < 1.
 
@@ -73,8 +74,11 @@ def fix_ulysses_backward_for_unequal_kv() -> bool:
     length and fails (``shape '[B, world, S_q, H, D]' is invalid for input of size ...``). This replaces the backward by one that takes
     each gradient's own length from its shape (the gathered axis is ``world x local``): identical when the lengths are equal (Wan,
     Qwen-Image), right when they differ. Idempotent; returns True when it patched. Primus-Turbo's Ulysses attention does not go
-    through this class, but it takes equal q / kv lengths only: Nucleus-Image under ``backend: flash`` / ``fp8`` is not served by Turbo, it
-    falls back to diffusers' kernel and runs through this backward."""
+    through this class. When the installed Primus-Turbo takes keys of another length than the queries
+    (``diffusers_backend.usp_accepts_kv_length()``), Nucleus-Image under ``backend: flash`` is served by Turbo and never reaches this backward
+    (``fp8`` too when both global lengths are multiples of 64, else it falls back); with a Primus-Turbo that takes equal lengths only, or with
+    ``sdpa``, it runs through diffusers' kernel and this backward (the Turbo override then warns once per rank).
+    """
     if not ulysses_backward_patch_applies():
         return False
     from diffusers.models import attention_dispatch as ad
