@@ -707,7 +707,10 @@ def apply_expert_fsdp(model: Any, pmesh: Any, autocast_dtype: Any = None) -> Any
     ]
     if not units:
         plan = getattr(model, "ep_plan", None)
-        if pmesh.dims.pp > 1 and plan is not None and not plan():
+        staged = (
+            pmesh.dims.pp > 1 or getattr(model, "pp_stages", None) is not None
+        )  # a pipeline stage, or a slice's stage
+        if staged and plan is not None and not plan():
             # a pipeline stage whose blocks are all dense has no MoE layer and no expert unit (a stage with MoE layers that
             # apply_ep did not reach is still an error)
             _LOG.info("expert FSDP: this pipeline stage holds no MoE layer, no expert unit to wrap")

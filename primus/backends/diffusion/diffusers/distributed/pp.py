@@ -101,6 +101,10 @@ options.declare(
     "prologue_cost",  # "auto" (default) | block-equivalents the first stage's embedders weigh in balance: cost
     "epilogue_cost",  # "auto" (default) | block-equivalents the last stage's output layers weigh in balance: cost
     "build",  # "auto" (default) | "meta" | "full": how the model is built (meta: only the stage's blocks are allocated)
+    "record_actions",  # path of the per-action record of every step after the warm-up (action_record.py); unset: off
+    "record_warmup_steps",  # steps <= this are not written to the per-action record (default 1)
+    "record_pipeline",  # real pipeline: path of the replay recording (what the rank received, the global gradient norm) of one step
+    "record_pipeline_step",  # the step (1-based) record_pipeline is taken from (default 1)
 )
 #: the stage split and the layout keys: they only mean something with ``parallelism.pp_size > 1`` and are refused without
 #: it (``schedule`` and ``stage_metadata`` are ignored without PP)
@@ -114,6 +118,7 @@ LAYOUT_KEYS = (
     "epilogue_cost",
 )
 BUILDS = ("auto", "meta", "full")
+RECORD_KEYS = ("record_actions", "record_warmup_steps", "record_pipeline", "record_pipeline_step")
 
 SCHEDULES = ("1f1b", "gpipe")
 STAGE_METADATA = ("static", "dynamic")
@@ -239,56 +244,10 @@ def _refuse_meta_at_pp1(sharding: str, cp: int, tp: int, lora: bool, quantized: 
         )
 
 
-def validate_pp(
-    pp: int,
-    sharding: str,
-    cp: int,
-    tp: int,
-    lora: bool,
-    quantized: bool,
-    grad_accum: int,
-    objective: str = "flow_matching",
-    data_source: str = "",
+def _refuse_unsupported_runs(
+    where: str, sharding: str, quantized: bool, lora: bool, objective: str, data_source: str
 ) -> None:
-    """The refusals of the module docstring, at setup. Does nothing for ``pp == 1``. (The capability check is the
-    registry's: ``Capabilities.pp``.)"""
-    if options.explicit(f"{SECTION}.virtual"):
-        raise ValueError(
-            f"{SECTION}.virtual is set, but no trainer reads it yet: the run would train the normal model and ignore the "
-            "emulated virtual rank. Remove the key (the slice runner is driven from code: slice_runner.SliceRunner)"
-        )
-    if pp <= 1:
-        set_keys = [k for k in LAYOUT_KEYS if options.explicit(f"{SECTION}.{k}")]
-        if set_keys:
-            raise ValueError(
-                f"{SECTION}.{', '.join(set_keys)} set without pipeline parallelism: they need parallelism.pp_size > 1"
-            )
-        if options.explicit(f"{SECTION}.build") and build_mode() == "meta":
-            _refuse_meta_at_pp1(sharding, cp, tp, lora, quantized)
-        return
-    where = f"parallelism.pp_size: {pp}"
-    cfg = PpConfig.from_options()
-    build_mode()  # a bad value fails at setup
-    # the layout conflicts that need no block count fail here, before the model is built
-    check_layout_keys(cfg, explicit_balance=options.explicit(f"{SECTION}.balance"))
-    from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
-
-    if cfg.stage_metadata == "dynamic" and EpConfig.from_options().router == "token_choice":
-        raise ValueError(
-            f"{where} is refused with {SECTION}.stage_metadata: dynamic and primus_diffusion_moe.router: token_choice: "
-            "torch's own metadata inference can run a stage forward with autograd on, and the token-choice gates would "
-            f"count that forward as a training step (use {SECTION}.stage_metadata: static)"
-        )
-    if cp > 1:
-        raise ValueError(
-            f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
-            "stock forward by module name and keyword, which a stage forward does not have (PP x CP is a follow-up)"
-        )
-    if tp > 1:
-        raise ValueError(
-            f"{where} is refused with tensor parallelism (parallelism.tp_size {tp}): not validated (PP x TP is a "
-            "follow-up once a 4-process test passes)"
-        )
+    """The refusals a pipeline stage and a slice share (``where`` names the key that asks for the stage)."""
     if sharding in ("ddp", "zero1"):
         raise ValueError(
             f"{where} is refused with primus_diffusion_parallel.sharding: {sharding}: every pipeline stage is an "
@@ -338,6 +297,94 @@ def validate_pp(
             f"{where} is refused with primus_diffusion_data.drop_last: false: a short last batch changes the shape "
             "the stage metadata was fixed on, and a rank that raises alone leaves its pipeline peers waiting"
         )
+
+
+def validate_pp(
+    pp: int,
+    sharding: str,
+    cp: int,
+    tp: int,
+    lora: bool,
+    quantized: bool,
+    grad_accum: int,
+    objective: str = "flow_matching",
+    data_source: str = "",
+    dp_replicate: int = 1,
+    ep: int = 1,
+    checkpoints: bool = False,
+) -> None:
+    """The refusals of the module docstring, at setup. Does nothing for ``pp == 1`` without a slice. (The capability check is the
+    registry's: ``Capabilities.pp``.) ``primus_diffusion_pp.virtual`` (the slice run) has its own, :func:`slice_engine.validate_slice`.
+    """
+    if options.explicit(f"{SECTION}.virtual"):
+        from primus.backends.diffusion.diffusers.distributed.slice_engine import (
+            validate_slice,
+        )
+
+        validate_slice(
+            pp,
+            sharding,
+            cp,
+            tp,
+            lora,
+            quantized,
+            grad_accum,
+            objective,
+            data_source,
+            dp_replicate,
+            ep,
+            checkpoints,
+        )
+        return
+    if pp <= 1:
+        set_keys = [k for k in LAYOUT_KEYS if options.explicit(f"{SECTION}.{k}")]
+        if set_keys:
+            raise ValueError(
+                f"{SECTION}.{', '.join(set_keys)} set without pipeline parallelism: they need parallelism.pp_size > 1"
+            )
+        record_keys = [k for k in RECORD_KEYS if options.explicit(f"{SECTION}.{k}")]
+        if record_keys:
+            raise ValueError(
+                f"{SECTION}.{', '.join(record_keys)} set without pipeline parallelism: they need parallelism.pp_size > 1 "
+                f"(or {SECTION}.virtual for a slice run)"
+            )
+        if options.explicit(f"{SECTION}.build") and build_mode() == "meta":
+            _refuse_meta_at_pp1(sharding, cp, tp, lora, quantized)
+        return
+    where = f"parallelism.pp_size: {pp}"
+    cfg = PpConfig.from_options()
+    build_mode()  # a bad value fails at setup
+    from primus.backends.diffusion.diffusers.distributed.action_record import (
+        RecordConfig,
+    )
+
+    record = RecordConfig.from_options()  # a bad record key fails at setup
+    if record.pipeline is not None and cfg.schedule != "1f1b":
+        raise ValueError(
+            f"{SECTION}.record_pipeline records a {SECTION}.schedule: 1f1b pipeline (what a slice with the 1f1b schedule "
+            f"replays), got {cfg.schedule}"
+        )
+    # the layout conflicts that need no block count fail here, before the model is built
+    check_layout_keys(cfg, explicit_balance=options.explicit(f"{SECTION}.balance"))
+    from primus.backends.diffusion.diffusers.distributed.ep import EpConfig
+
+    if cfg.stage_metadata == "dynamic" and EpConfig.from_options().router == "token_choice":
+        raise ValueError(
+            f"{where} is refused with {SECTION}.stage_metadata: dynamic and primus_diffusion_moe.router: token_choice: "
+            "torch's own metadata inference can run a stage forward with autograd on, and the token-choice gates would "
+            f"count that forward as a training step (use {SECTION}.stage_metadata: static)"
+        )
+    if cp > 1:
+        raise ValueError(
+            f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
+            "stock forward by module name and keyword, which a stage forward does not have (PP x CP is a follow-up)"
+        )
+    if tp > 1:
+        raise ValueError(
+            f"{where} is refused with tensor parallelism (parallelism.tp_size {tp}): not validated (PP x TP is a "
+            "follow-up once a 4-process test passes)"
+        )
+    _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source)
     if grad_accum < 1:
         raise ValueError(f"{where}: training.gradient_accumulation_steps must be >= 1")
     if cfg.schedule == "1f1b" and grad_accum < pp:
@@ -405,8 +452,8 @@ def trim_to_stage(
     )
 
 
-# ``virtual_stage_ids`` / ``build_virtual_stage`` have no training caller: they are the build half of the virtual-stage slice runner
-# (``slice_runner.py``: a world of one stage that runs only the chunks of one virtual rank), and are tested against the full model's weights.
+# ``virtual_stage_ids`` / ``build_virtual_stage``: the build half of the slice run (``slice_runner.py``, ``slice_engine.py``: a world
+# of one stage that runs only the chunks of one virtual rank), tested against the full model's weights.
 def virtual_stage_ids(pp: int, virtual: int, rank: int, schedule: str = "looped") -> List[int]:
     """The stages (of ``pp * virtual``) the virtual rank ``rank`` of a ``pp``-rank pipeline holds: ``looped`` (the
     interleaved schedules: chunk ``c`` is stage ``c * pp + rank``) or ``v`` (the V-shaped zero-bubble placement: stages
@@ -643,6 +690,10 @@ class PipelineEngine(DiffusersEngine):
         self.loss_calls = (
             0  #: loss-closure calls of the latest step (tests: dynamic metadata adds one at the first)
         )
+        #: the squared global gradient norm the latest ``optimizer_step`` clipped with (a device scalar; the replay recording keeps it)
+        self.last_grad_norm_sq: Optional[torch.Tensor] = None
+        #: the per-action record and the replay recording (``primus_diffusion_pp.record_*``), ``None`` while no key is set
+        self._records: Any = None
 
     # ------------------------------------------------------------------ wiring
     def bind_pipeline(self, objective: Any, generator: torch.Generator, microbatches: int) -> None:
@@ -656,6 +707,16 @@ class PipelineEngine(DiffusersEngine):
         if microbatches < 1:
             raise ValueError("microbatches must be >= 1")
         self._objective, self._generator, self._microbatches = objective, generator, int(microbatches)
+        self._records = self._make_records()
+
+    def _make_records(self) -> Any:
+        """The record keys' state (``None`` while none is set); a real pipeline of ``pp`` ranks."""
+        from primus.backends.diffusion.diffusers.distributed.action_record import (
+            engine_records,
+        )
+
+        pm = self._pmesh()
+        return engine_records(self, pm, pm.pp_rank, pm.dims.pp, self._microbatches, "engine")
 
     def initialize(self) -> None:
         pm = self._pmesh()
@@ -870,6 +931,8 @@ class PipelineEngine(DiffusersEngine):
         self._factor = micros[-1].loss_scale * M
         if abs(self._factor - 1.0) < 1e-12:
             self._factor = 1.0
+        if self._records is not None:
+            self._records.begin_step()
         try:
             if self._schedule is None:
                 self._schedule = self._build_schedule(micros[0], pm, ranks)
@@ -882,6 +945,8 @@ class PipelineEngine(DiffusersEngine):
                 self._schedule.step(
                     arg_mbs=arg_mbs, kwarg_mbs=kwarg_mbs, target_mbs=target_mbs, losses=losses
                 )
+            if self._records is not None:
+                self._records.end_schedule()
             payload = None
             if last:
                 payload = {
@@ -921,7 +986,10 @@ class PipelineEngine(DiffusersEngine):
             kw = self._static_metadata(micro, pm, ranks, device)
         stage = PipelineStage(self.module, pm.pp_rank, pm.dims.pp, device, group=pm.pp_group, **kw)
         cls = {"gpipe": ScheduleGPipe, "1f1b": Schedule1F1B}[self.pp_config.schedule]
-        return cls(stage, self._microbatches, loss_fn=self._loss_closure, scale_grads=True)
+        schedule = cls(stage, self._microbatches, loss_fn=self._loss_closure, scale_grads=True)
+        if self._records is not None:
+            self._records.attach(stage, schedule)
+        return schedule
 
     def _static_metadata(self, micro: _Micro, pm, ranks, device) -> Dict[str, Any]:
         """``input_args`` / ``output_args`` / ``input_grads`` / ``output_grads`` of this stage, from one no-grad dry run of
@@ -963,7 +1031,7 @@ class PipelineEngine(DiffusersEngine):
     # ------------------------------------------------------------------ gradient norm and the update
     def optimizer_step(self) -> float:
         """The step with a **global** gradient norm: each stage's squared local norm is summed over the PP group."""
-        pm = self._pmesh()
+        self._pmesh()
         params = [p for g in self.optimizer.param_groups for p in g["params"]]
         max_norm = self.config.max_grad_norm if self.config.max_grad_norm is not None else float("inf")
         groups = _mesh_groups(params)
@@ -972,7 +1040,8 @@ class PipelineEngine(DiffusersEngine):
             if groups
             else torch.zeros((), dtype=torch.float32, device=self.config.device)
         )
-        torch.distributed.all_reduce(sq, group=pm.pp_group)
+        sq = self._global_norm_sq(sq)
+        self.last_grad_norm_sq = sq.detach()
         total = sq.sqrt()
         for group in groups.values():
             torch.nn.utils.clip_grads_with_norm_(list(group), max_norm, total)
@@ -989,7 +1058,14 @@ class PipelineEngine(DiffusersEngine):
         else:
             self.optimizer.step()
             self.global_step += 1
+        if self._records is not None:
+            self._records.end_step(self.last_grad_norm_sq)
         return gn
+
+    def _global_norm_sq(self, sq: torch.Tensor) -> torch.Tensor:
+        """The squared gradient norm of the whole model from this stage's local one: summed over the pipeline group."""
+        torch.distributed.all_reduce(sq, group=self._pmesh().pp_group)
+        return sq
 
     # ------------------------------------------------------------------ not covered
     def infer_batch(self, batch, loss_function=None, reduce_loss=True):

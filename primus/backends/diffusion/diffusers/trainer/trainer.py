@@ -35,6 +35,7 @@ from primus.backends.diffusion.diffusers.distributed.pp import pp_degree
 from primus.backends.diffusion.diffusers.distributed.pp import (
     validate_pp as pp_validate,
 )
+from primus.backends.diffusion.diffusers.distributed.slice_engine import slice_config
 from primus.backends.diffusion.diffusers.distributed.tp import tp_degree
 from primus.backends.diffusion.diffusers.distributed.tp import (
     validate_tp as tp_validate,
@@ -208,7 +209,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             "cp": int(args.sections["parallelism"].get("sp_size", 1) or 1),
             "lora": (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0,
             "tp": tp_degree(args.sections["parallelism"]),
-            "pp": pp_degree(args.sections["parallelism"]),
+            "pp": self._pipeline_degree(args),
             "ep": ep_degree(args.sections["parallelism"]),
             "ep_router": EpConfig.from_options().router,
         }
@@ -240,7 +241,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             sharding=sharding if self._world_size() > 1 else "zero3",
             cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
             tp=tp_degree(args.sections["parallelism"]),
-            pp=pp_degree(args.sections["parallelism"]),
+            pp=self._pipeline_degree(args),
             ep=ep_degree(args.sections["parallelism"]),
             moe_router=bool(registry.capabilities_of(registration.primus_cls).ep),
             token_choice=EpConfig.from_options().router == "token_choice",
@@ -258,6 +259,13 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             for key, why in res.pinned().items():
                 _LOG.warning("perf policy: %s pinned to its conservative value: %s", key, why)
         return res
+
+    @staticmethod
+    def _pipeline_degree(args) -> int:
+        """The pipeline degree the model and the perf policy are resolved for: ``parallelism.pp_size``, or the emulated pipeline's
+        ``pp`` for a slice run (``primus_diffusion_pp.virtual``: the run is one rank of that pipeline)."""
+        slice_cfg = slice_config()
+        return slice_cfg.pp if slice_cfg is not None else pp_degree(args.sections["parallelism"])
 
     def _world_size(self) -> int:
         return int(getattr(self, "module_world_size", 0) or 0) or int(os.environ.get("WORLD_SIZE", "1"))
@@ -425,6 +433,13 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             grad_accum=int(args.sections["training"].get("gradient_accumulation_steps", 1) or 1),
             objective=getattr(self, "objective_name", "flow_matching"),
             data_source=str(args.sections.get("data", {}).get("source", "unset")),
+            dp_replicate=int(parallelism.get("dp_replicate", 1) or 1),
+            ep=ep_degree(parallelism),
+            checkpoints=bool(int(args.sections["training"].get("save_steps", 0) or 0))
+            or (
+                bool(args.sections["training"].get("output_dir"))
+                and self._final_save(args.sections.get("checkpoint"))
+            ),
         )
 
     def _validate_ep(self, args) -> None:
@@ -596,8 +611,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers import options as _options
         from primus.backends.diffusion.diffusers.distributed.pp import build_mode
 
-        if self.pmesh.dims.pp <= 1:
-            # without PP the default build is unchanged; ``build: meta`` is an opt-in (seeded per-module init, the same weights as any
+        if self.pmesh.dims.pp <= 1 and slice_config() is None:
+            # without PP (and without a slice run, which builds like a pipeline stage) the default build is unchanged; ``build: meta`` is an opt-in (seeded per-module init, the same weights as any
             # pipeline layout, for pp=1 vs pp=N parity runs)
             if not (_options.explicit("primus_diffusion_pp.build") and build_mode() == "meta"):
                 return False
@@ -660,7 +675,13 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         torch.manual_seed(
             int(training.get("seed", 0))
         )  # same on every rank: LoRA init agrees across replicas
-        if self.pmesh.dims.pp > 1:
+        if slice_config() is not None:
+            from primus.backends.diffusion.diffusers.distributed.slice_engine import (
+                SliceEngine,
+            )
+
+            self.engine = SliceEngine(model, cfg)
+        elif self.pmesh.dims.pp > 1:
             from primus.backends.diffusion.diffusers.distributed.pp import (
                 PipelineEngine,
             )
@@ -695,7 +716,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "device": device,  # where the engine runs: a source that places tensors follows it
             },
         )
-        if self.pmesh.dims.pp > 1:
+        if self.pmesh.dims.pp > 1 or slice_config() is not None:
             from primus.backends.diffusion.diffusers.distributed.pp import (
                 check_single_shape,
             )
@@ -729,8 +750,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             metrics_interval=options.integer("primus_diffusion_metrics.log_interval", 1) or 1,
         )
         if (
-            self.pmesh.dims.pp > 1
+            self.pmesh.dims.pp > 1 or slice_config() is not None
         ):  # the pipeline engine replays noise and loss on the last stage: it needs both
+            if slice_config() is not None and not self.engine.owns_last_stage:
+                if extension_points.guards_need_loss():
+                    raise ValueError(
+                        "a step guard reads the loss (primus_diffusion_resilience spike guard), and this slice does not own the last "
+                        "stage, so it has no loss to give it: not supported yet"
+                    )
             self.engine.bind_pipeline(objective, self.loop.generator, self.loop.grad_accum)
         self.loop.run_config = {"model": dict(args.model or {}), "stage": args.stage, **sections}
         self._resume = bool(ckpt.get("resume", True))
