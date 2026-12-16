@@ -692,7 +692,7 @@ class KimiDeltaAttention(MegatronModule):
         then splits that complete gradient back to per-rank slices.
 
         A shallow copy rather than a mutation, following
-        ``StableLatentMoE._latent_config`` and ``SharedExpertMLP.__init__``:
+        ``latent_moe_config`` (``k3_stable_latent_moe.py``) and ``SharedExpertMLP.__init__``:
         the config object is shared with the rest of the layer.
         """
         if not getattr(self.config, "sequence_parallel", False):

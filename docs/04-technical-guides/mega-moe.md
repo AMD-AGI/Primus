@@ -78,7 +78,7 @@ distributed optimizer wants to overlap, both of which are driven at module / par
 
 The split is purely at the Python/autograd level — the kernels are unchanged.
 
-On MI455X (gfx1250) each MegaMoE backward stage first waits for the reduce-scatters issued before
+On gfx1250 each MegaMoE backward stage first waits for the reduce-scatters issued before
 it (`turbo_mega_moe_ordered_grad_reduce`, on by default there; no effect with `overlap_grad_reduce`
 off). A stage's kernels wait for the other ranks while each of their workgroups keeps 278528 B of its
 compute unit's 320 KiB of LDS, which leaves no room for an RCCL workgroup (85472 B) on that GPU. A
@@ -131,9 +131,26 @@ add_bias_linear: false                  # no bias in linear layers
 # gated activation: SwiGLU (SiLU), or quick_geglu (MiniMax-M3's swigluoai)
 ```
 
-Unsupported (each raises an error): sequence-level / global aux loss, z-loss, sinkhorn, and input
-jitter (only the standard `aux_loss` is supported); aux-loss-free expert bias
-(`enable_expert_bias=True` raises `NotImplementedError`).
+`moe_latent_size` works as in Megatron's `MoELayer`: the layer builds the same duplicated
+`fc1_latent_proj` / `fc2_latent_proj`, the router and the shared experts see the full hidden state,
+and the experts run at `moe_latent_size` between the two projections. It takes bf16 experts only
+(`turbo_mega_moe_precision: mxfp8` raises `NotImplementedError`).
+
+Kimi K3 (`model_type: kimi_k3`) keeps `MoELayer` and builds `KimiK3MegaMoE` from its own MoE spec
+instead: the Stable Latent MoE (latent projections and the routed-expert norm before the up
+projection) with `situ` experts. It needs a Primus-Turbo whose MegaMoE computes `situ`
+(`GLUActivation.situ`), bf16 experts (`turbo_mega_moe_precision: bf16`), `use_te_activation_func: true`
+(as the Kimi K3 recipes set it, so the grouped experts compute `situ` too), bf16 and
+`1 < expert_model_parallel_size <= 8`; otherwise building the model raises.
+
+MegaMoE checkpoints the routed experts as one `experts.fc1_weight.weight` and one
+`experts.fc2_weight.weight` tensor, sharded on the expert axis, whereas the grouped experts of the
+DeepEP / alltoall path save a `linear_fc1` / `linear_fc2` weight per expert. A checkpoint saved with
+`use_turbo_mega_moe` on does not load with it off, or the other way round (Kimi K3 included).
+
+Routing features (the load-balancing loss type, z-loss, input jitter, aux-loss-free expert bias) are
+left to the router, as in Megatron's `MoELayer`; of these the layer rejects only sinkhorn load
+balancing (`moe_router_load_balancing_type: sinkhorn`).
 
 ### Router force load balancing (`moe_router_force_load_balancing_type`)
 

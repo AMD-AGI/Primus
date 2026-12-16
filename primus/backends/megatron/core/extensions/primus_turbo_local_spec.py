@@ -328,7 +328,52 @@ class PrimusTurboLocalAttention(MegatronModule):
         return output
 
 
-class PrimusTurboMXFP4LocalSpecProvider(LocalSpecProvider):
+class InputDtypeRMSNorm(torch.nn.RMSNorm):
+    """``torch.nn.RMSNorm`` that returns its input's dtype.
+
+    The diffusion forward step runs the model under
+    ``torch.autocast("cuda", dtype=bf16)``, and autocast puts ``rms_norm`` on
+    its fp32 list: a bf16 query/key comes out of ``torch.nn.RMSNorm`` (the
+    local spec's QK norm) as fp32 while the value stays bf16, and Primus-Turbo
+    flash attention rejects the mixed q/k/v dtypes. Casting the output back to
+    the input dtype gives what ``TENorm`` returns on the TE spec: the norm
+    computed in fp32, rounded once to bf16. Outside autocast the cast is a no-op.
+    """
+
+    def forward(self, x: Tensor) -> Tensor:
+        return super().forward(x).to(x.dtype)
+
+
+class LocalQKRMSNorm:
+    """Builder for the local specs' QK RMSNorm, with ``WrappedTorchNorm``'s signature."""
+
+    def __new__(
+        cls,
+        config: TransformerConfig,
+        hidden_size: int,
+        eps: float = 1e-5,
+        persist_layer_norm: bool = False,
+        zero_centered_gamma: bool = False,
+        normalization: str = "RMSNorm",
+    ) -> InputDtypeRMSNorm:
+        assert not config.layernorm_zero_centered_gamma, "zero_centered_gamma not supported by torch RMSNorm"
+        assert not config.persist_layer_norm, "persist_layer_norm not supported by torch RMSNorm"
+        assert not config.sequence_parallel, "sequence parallel not supported by torch RMSNorm"
+        assert (
+            not config.memory_efficient_layer_norm
+        ), "memory_efficient_layer_norm not supported by torch RMSNorm"
+        return InputDtypeRMSNorm(normalized_shape=hidden_size, eps=eps)
+
+
+class _QKNormLocalSpecProvider(LocalSpecProvider):
+    """LocalSpecProvider whose QK RMSNorm keeps the input dtype under autocast."""
+
+    def layer_norm(self, rms_norm: bool = False, for_qk: bool = False, has_residual: bool = False):
+        impl = super().layer_norm(rms_norm=rms_norm, for_qk=for_qk, has_residual=has_residual)
+        return LocalQKRMSNorm if rms_norm and for_qk else impl
+
+
+class PrimusTurboMXFP4LocalSpecProvider(_QKNormLocalSpecProvider):
     """
     Compile-friendly MXFP4 spec: Primus Turbo attention + MXFP4 linear layers.
     NO TransformerEngine. NO global FP4 state in forward path.
@@ -349,7 +394,7 @@ class PrimusTurboMXFP4LocalSpecProvider(LocalSpecProvider):
         return PrimusTurboLocalAttention
 
 
-class PrimusTurboFloat8LocalSpecProvider(LocalSpecProvider):
+class PrimusTurboFloat8LocalSpecProvider(_QKNormLocalSpecProvider):
     """
     Compile-friendly FP8 spec: Primus Turbo attention + FP8 linear layers.
     NO TransformerEngine. NO global FP8 state in forward path.
@@ -370,7 +415,7 @@ class PrimusTurboFloat8LocalSpecProvider(LocalSpecProvider):
         return PrimusTurboLocalAttention
 
 
-class PrimusTurboLocalSpecProvider(LocalSpecProvider):
+class PrimusTurboLocalSpecProvider(_QKNormLocalSpecProvider):
     """
     Spec provider that extends LocalSpecProvider with Primus Turbo attention.
 

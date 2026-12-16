@@ -258,6 +258,41 @@ def test_megatron_layer_without_layer_level_rope_gets_none(model):
     assert adapter.inputs(LAYER, parts.layers[0], _ctx()).kwargs == {}
 
 
+def _mega_ulysses_layer():
+    """A layer whose attention forward is MegaUlysses' (identified by module)."""
+
+    def forward(self, hidden_states, attention_mask=None, rotary_pos_emb=None):
+        return hidden_states
+
+    forward.__module__ = "primus.backends.megatron.patches.turbo.mega_ulysses_patches"
+    attention_cls = type("SelfAttention", (nn.Module,), {"forward": forward})
+    layer = _MegatronRopeLayer()
+    layer.self_attention = attention_cls()
+    return layer
+
+
+@pytest.mark.parametrize("kind", [LAYER, ATTENTION])
+def test_megatron_mega_ulysses_gets_rank_slice_and_full_rope(kind):
+    """MegaUlysses takes seq/cp per rank, all-to-alls to the full sequence and
+    applies full-length RoPE. Feeding it the whole sequence made q cp times
+    longer than the freqs ("expected freqs tensor has a longer sequence length
+    than input") in every qwen3_30B_A3B cp4-mega-ulysses projection run."""
+    adapter = MegatronBenchAdapter()
+    adapter.discover(_gpt_model())
+    layer = _mega_ulysses_layer()
+    module = layer if kind == LAYER else layer.self_attention
+    inputs = adapter.inputs(kind, module, _ctx(cp_size=4))
+    assert inputs.args[0] == (SEQ // 4, BATCH, HIDDEN)
+    assert inputs.kwargs["rotary_pos_emb"].shape == (SEQ, 1, 1, 16)
+
+
+def test_megatron_stock_cp_still_gets_the_whole_sequence():
+    adapter = MegatronBenchAdapter()
+    parts = adapter.discover(_gpt_model())
+    inputs = adapter.inputs(LAYER, parts.layers[0], _ctx(cp_size=4))
+    assert inputs.args[0] == (SEQ, BATCH, HIDDEN)
+
+
 def test_megatron_rotary_skipped_when_forward_does_not_take_it():
     adapter = MegatronBenchAdapter()
     adapter.discover(_gpt_model())

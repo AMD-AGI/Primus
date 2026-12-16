@@ -235,6 +235,16 @@ overlap_moe_expert_parallel_comm: false
 
 train_iters: null
 eval_iters: 32
+# Evaluation batch shape; null uses global_batch_size / micro_batch_size.
+# eval_global_batch_size must be divisible by eval_micro_batch_size x data-parallel size
+# (Megatron checks this at startup).
+# With dataloader_type: cyclic the shuffled validation order depends on the
+# microbatch size, so a different eval_micro_batch_size can read other samples.
+# An eval_micro_batch_size different from micro_batch_size is rejected at startup
+# with turbo_sync_free_moe_stage >= 2, tp_comm_overlap or cuda_graph_impl local /
+# transformer_engine (their buffers are sized from micro_batch_size at init).
+eval_global_batch_size: null # int
+eval_micro_batch_size: null # int
 full_validation: false
 multiple_validation_sets: false
 eval_interval: 2000
@@ -435,7 +445,8 @@ flash_decode: false
 enable_cuda_graph: false
 cuda_graph_warmup_steps: 3 # int
 external_cuda_graph: false
-cuda_graph_scope: full # full, attn
+# deprecated name of cuda_graph_modules; null so that cuda_graph_modules can be set
+cuda_graph_scope: null
 inference_max_requests: 8 # int
 inference_max_seq_length: 2560 # int, (prefill + decode)
 

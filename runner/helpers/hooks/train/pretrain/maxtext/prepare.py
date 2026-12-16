@@ -295,8 +295,11 @@ def main():
     # RUN_MODE is the one exception: it is a *launcher* decision (plain python vs
     # torchrun) that must be known before Python starts, so it cannot live in the
     # in-process adapter. execute_hooks.sh exports it from this line.
-    log_info("Exposing run mode via env.RUN_MODE=single")
-    print("env.RUN_MODE=single")
+    # One JAX process drives all local GPUs, except with Primus-Turbo DeepEP, which needs
+    # one process per GPU: torchrun starts them and the MaxText adapter binds each to its GPU.
+    run_mode = "torchrun" if getattr(pre_trainer_cfg, "use_turbo_deepep_dispatch", False) else "single"
+    log_info(f"Exposing run mode via env.RUN_MODE={run_mode}")
+    print(f"env.RUN_MODE={run_mode}")
 
 
 if __name__ == "__main__":

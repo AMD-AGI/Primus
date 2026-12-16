@@ -320,6 +320,7 @@ _TENSORWISE_ONLY = [
     ("fp8_linear_inductor_cast", True),
     ("fp8_linear_shared_input_scales", True),
     ("fp8_linear_gemm_backend", "ck"),
+    ("fp8_linear_scale_log", "/tmp/scales"),
     ("fp8_linear_dgrad_layout", "nt"),
     ("fp8_linear_delayed_gradient_scale", True),
 ]
