@@ -344,6 +344,16 @@ class FSDP2Trainer(BaseWanTrainer):
 
             wrapped_count = 0
             seen = set()
+            # FLUX_FSDP_GROUP=k (default 1): one FSDP2 unit per k consecutive blocks of the same stack instead of one
+            # per block: k-fold fewer all-gathers / reduce-scatters and FSDP hook passes, same parameters, dtypes and
+            # reshard setting. The larger reduce-scatter messages may be summed in a different order by the collective
+            # library, so results can differ from k=1 in the last bits. Not combined with the SDMA all-gather
+            # (per-module), which keeps one unit per block.
+            _group_k = int(os.getenv("FLUX_FSDP_GROUP", "1") or 1)
+            if _group_k > 1 and self._sdma_all_gather_enabled():
+                logger.warning("FLUX_FSDP_GROUP ignored: SDMA all-gather is attached per block")
+                _group_k = 1
+            _groups = {}
             # FSDP hooks are Dynamo-disabled, so compiled stacks must remain
             # root-managed to keep those hooks outside the full graph.
             root_managed_stacks = {
@@ -365,6 +375,11 @@ class FSDP2Trainer(BaseWanTrainer):
                 if (cls_objs and isinstance(target_module, tuple(cls_objs))) or (
                     cls_names and target_module.__class__.__name__ in cls_names
                 ):
+                    if _group_k > 1:
+                        _groups.setdefault(module_name.rsplit(".", 1)[0], []).append(module)
+                        if checkpointed_module is not None:
+                            seen.add(id(checkpointed_module))
+                        continue
                     fully_shard(
                         module,
                         mesh=fsdp_mesh,
@@ -376,8 +391,21 @@ class FSDP2Trainer(BaseWanTrainer):
                         seen.add(id(checkpointed_module))
                     wrapped_count += 1
 
+            for _parent, _mods in _groups.items():
+                for _i in range(0, len(_mods), _group_k):
+                    _chunk = _mods[_i : _i + _group_k]
+                    fully_shard(
+                        _chunk if len(_chunk) > 1 else _chunk[0],
+                        mesh=fsdp_mesh,
+                        reshard_after_forward=reshard_after_forward,
+                        mp_policy=mp_policy,
+                    )
+                    wrapped_count += 1
             if self.rank == 0:
-                logger.info(f"FSDP2: wrapped {wrapped_count} submodules under '{wrap_target or '<model>'}'")
+                logger.info(
+                    f"FSDP2: wrapped {wrapped_count} submodules under '{wrap_target or '<model>'}'"
+                    + (f" (groups of {_group_k} blocks)" if _group_k > 1 else "")
+                )
 
         fully_shard(
             wrap_root,
