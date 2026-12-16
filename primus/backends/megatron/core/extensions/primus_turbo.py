@@ -1387,8 +1387,8 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
         #
         # forward() threads the window into every attention call and the bound entries
         # honour it; the flex path expresses it as a mask_mod and drives the same kernel.
-        # The checks below are about the configuration as a whole, so they run on every
-        # layer, whether or not this one takes the window.
+        # The two refusals below are about the configuration as a whole, so they run on
+        # every layer, whether or not this one takes the window.
         #
         # fp8 on the direct path is the one kernel exception: flash_attn_fp8_func routes
         # to the Triton kernel, whose forward asserts window_size == (-1, -1). Rejecting
@@ -1403,17 +1403,6 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
                     "Triton fp8 kernel takes full attention only. Set "
                     "enable_turbo_attention_float8=false, or window_size=None."
                 )
-            left, right = config.window_size
-            if int(right) > 0:
-                # A positive right bound means attending forward. The flex path builds
-                # its window out of causal mask_mods and cannot express it at all; the
-                # direct path could pass it to the kernel, but honouring it on one path
-                # and not the other would make the same config mean two different
-                # models. Reject it on both.
-                raise NotImplementedError(
-                    "primus_turbo supports causal windows only, so window_size[1] must be 0 "
-                    f"or -1; got {tuple(config.window_size)}."
-                )
             if self._init_sink_attention and self.sink_sliding_window > 0:
                 raise NotImplementedError(
                     "primus_turbo: config.window_size and sink_sliding_window both request a "
@@ -1422,8 +1411,11 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
                     "effective window depend on the layer index. Set only one of them."
                 )
             if _is_layer_window_attention(config.window_size, config.window_attn_skip_freq, layer_number):
+                assert (
+                    tuple(config.window_size)[1] == 0
+                ), f"primus_turbo supports a causal sliding window (left, 0), got {config.window_size}"
                 assert config.context_parallel_size == 1, "primus_turbo sliding window needs CP 1"
-                self.layer_window_size = (int(left), 0)
+                self.layer_window_size = tuple(int(w) for w in config.window_size)
         # Check version
 
         kv_channels = (
