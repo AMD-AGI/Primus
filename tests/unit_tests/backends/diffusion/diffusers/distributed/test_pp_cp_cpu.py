@@ -34,6 +34,18 @@ def test_pp2_cp2_equals_pp1_cp2(ep, tmp_path):
     assert all(n["grad_rel_max"] <= worker.RTOL_GRAD for n in numbers.values())
 
 
+def test_pp2_cp2_with_one_micro_batch_equals_pp1_cp2_bitwise(tmp_path):
+    """GPipe, one micro-batch: one backward and one gradient reduce on both sides, so the reduction order is equal and every
+    gradient of every stage is bitwise equal to PP1 x CP2 (loads, bias and the stage layout as in the other cases).
+    """
+    root = str(tmp_path)
+    worker.spawn_case("ref_cp2_ep2_m1", root)
+    worker.spawn_case("pp2_cp2_ep2_gpipe_m1", root)
+    numbers = worker.measured_of("pp2_cp2_ep2_gpipe_m1", root)
+    assert sorted(numbers) == [0, 1, 2, 3]
+    assert all(n["grads_bitwise"] == n["n_grads"] and n["grads_not_bitwise"] == [] for n in numbers.values())
+
+
 def test_a_stage_trimmed_before_context_parallelism_is_enabled_gives_the_stage_of_the_build_hooks_order(
     tmp_path,
 ):

@@ -57,11 +57,21 @@ CASES = {
     "ref_cp2_ep2": dict(world=2, cp=2, ep=2, M=2, kind="ref"),
     "pp2_cp2_ep1": dict(world=4, pp=2, cp=2, ep=1, M=2, kind="pp", ref="ref_cp2_ep1"),
     "pp2_cp2_ep2": dict(world=4, pp=2, cp=2, ep=2, M=2, kind="pp", ref="ref_cp2_ep2"),
+    # one micro-batch, GPipe (1F1B needs M >= pp): one backward and one gradient reduce on both sides, so the reduction order is
+    # equal and the gradients must match bitwise
+    "ref_cp2_ep2_m1": dict(world=2, cp=2, ep=2, M=1, kind="ref"),
+    "pp2_cp2_ep2_gpipe_m1": dict(
+        world=4, pp=2, cp=2, ep=2, M=1, kind="pp", ref="ref_cp2_ep2_m1", schedule="gpipe", bitwise=True
+    ),
     "cp_after_trim": dict(world=2, cp=2, ep=1, kind="after_trim"),
     "refuse_mask": dict(world=4, pp=2, cp=2, ep=1, M=2, kind="refuse", what="mask"),
     "refuse_uneven_text": dict(world=4, pp=2, cp=2, ep=1, M=2, kind="refuse", what="uneven"),
 }
-PAIRS = [("ref_cp2_ep1", "pp2_cp2_ep1"), ("ref_cp2_ep2", "pp2_cp2_ep2")]
+PAIRS = [
+    ("ref_cp2_ep1", "pp2_cp2_ep1"),
+    ("ref_cp2_ep2", "pp2_cp2_ep2"),
+    ("ref_cp2_ep2_m1", "pp2_cp2_ep2_gpipe_m1"),
+]
 ALONE = ["cp_after_trim", "refuse_mask", "refuse_uneven_text"]
 
 
@@ -81,7 +91,7 @@ def _mesh(world, pp, cp, ep):
     return build_mesh(resolve_dims(world, pp=pp, cp=cp, ep=ep), "cpu")
 
 
-def _load_pp_options(pp, cp, ep):
+def _load_pp_options(pp, cp, ep, schedule="1f1b"):
     """The options of ``nucleus_cp_worker`` plus the pipeline section, and the perf policy as the trainer resolves it for pp x cp x ep."""
     from primus.backends.diffusion.diffusers import options
     from primus.backends.diffusion.diffusers.perf import policy
@@ -99,7 +109,7 @@ def _load_pp_options(pp, cp, ep):
                 "aux_loss_coeff": ncw.AUX,
                 "bias_update_factor": ncw.BIAS,
             },
-            "primus_diffusion_pp": {"schedule": "1f1b", "stage_metadata": "static"},
+            "primus_diffusion_pp": {"schedule": schedule, "stage_metadata": "static"},
         }
     )
     facts = policy.Facts(
@@ -115,7 +125,7 @@ def _pp_engine(pm, spec):
     from primus.backends.diffusion.diffusers.engine import EngineConfig
 
     set_parallel_mesh(pm)
-    _load_pp_options(spec["pp"], spec["cp"], spec["ep"])
+    _load_pp_options(spec["pp"], spec["cp"], spec["ep"], spec.get("schedule", "1f1b"))
     eng = PipelineEngine(
         ncw._module(), EngineConfig(lr=ncw.LR, max_grad_norm=CLIP, device="cpu", optimizer_impl="auto")
     )
@@ -337,7 +347,7 @@ def _compare(rec, ref, pm, spec, measured):
         ref["grads"]
     )  # the stages together own every parameter
     assert set().union(*[set(n) for _, n in union]) == set(ref["no_grad"])
-    worst, bitwise, bad = 0.0, 0, []
+    worst, bitwise, bad, unequal = 0.0, 0, [], []
     for n, g in rec["grads"].items():
         assert torch.isfinite(g).all(), ("non-finite gradient", n)
         want = ref["grads"][n]
@@ -345,6 +355,8 @@ def _compare(rec, ref, pm, spec, measured):
         err = ncw._frob(g, want)
         worst = max(worst, err)
         bitwise += int(torch.equal(g, want))
+        if not torch.equal(g, want):
+            unequal.append((n, err))
         if err > RTOL_GRAD:
             bad.append((n, err))
     nonzero = sum(1 for g in rec["grads"].values() if float(g.abs().max()) > 0)
@@ -360,6 +372,9 @@ def _compare(rec, ref, pm, spec, measured):
         norm_ref_from_grads=ref["norm_from_grads"],
     )
     assert not bad, bad
+    if spec.get("bitwise"):  # the reduction order is equal on both sides: not a tolerance, the same bits
+        measured["grads_not_bitwise"] = [n for n, _ in unequal]
+        assert not unequal, ("gradients not bitwise equal", unequal)
     assert nonzero >= 0.5 * len(rec["grads"]), (nonzero, len(rec["grads"]))
     loss_err = abs(rec["loss"] - ref["loss"]) / abs(ref["loss"])
     measured["loss_rel"] = loss_err
