@@ -71,11 +71,10 @@ class MetaBuild:
 
 def clean_name(name: str) -> str:
     """A module or parameter name without the wrapper segments activation checkpointing and compile add."""
-    for prefix in _WRAPPER_PREFIXES:
-        name = name.replace(prefix, "")
-        if name.startswith(prefix.rstrip(".")):
-            name = name[len(prefix) :]
-    return name
+    wrappers = {p.rstrip(".") for p in _WRAPPER_PREFIXES}
+    # by segment: the wrapped block itself is named ``blocks.0._checkpoint_wrapped_module`` (no trailing dot), and its own
+    # parameters (a modulation table) must be seeded as ``blocks.0``
+    return ".".join(seg for seg in name.split(".") if seg not in wrappers)
 
 
 def name_seed(seed: int, name: str) -> int:

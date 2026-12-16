@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import json
+import math
 import os
 
 import torch
@@ -314,9 +315,9 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             moved = 0.0
             for layer in (m for m in block.modules() if isinstance(m, NucleusMoELayer)):
                 experts = layer.experts
-                per_expert = 2.0 * sum(
-                    getattr(experts, n).numel() // experts.num_experts for n in EXPERT_WEIGHTS
-                )
+                # one expert's tensor (the shape after the leading expert dim): a local-slice build holds fewer experts than
+                # ``num_experts`` counts, so numel // num_experts would undercount
+                per_expert = 2.0 * sum(math.prod(getattr(experts, n).shape[1:]) for n in EXPERT_WEIGHTS)
                 active = _active_experts_per_token(layer)
                 f += active * per_expert
                 moved += (
