@@ -2086,6 +2086,71 @@ def test_a_shallower_fine_tune_converts_a_cut_of_the_released_checkpoint(tmp_pat
     assert full.check_existing(tmp_path / "elsewhere") is None
 
 
+def test_a_turbo_attention_fine_tune_converts_with_turbo_attention():
+    # enable_primus_turbo + use_turbo_attention: the conversion builds Primus-Turbo's attention
+    # (its checkpoint entries), into its own directory
+    skip = {**_FULL_TRAINING, "muse_spark_skip_memory_check": True}
+    turbo = {**skip, "enable_primus_turbo": True, "use_turbo_attention": True}
+    plan = conv.hook_prepare(_train_ctx(62, turbo, ["train", "posttrain", "--num_layers", "4"]))
+    assert plan.convert_kwargs == {"num_layers": 4, "turbo_attention": True}
+    assert plan.path_suffix == "_layers4_turboattn"
+    # Turbo without its attention, or the attention flag alone: Transformer Engine's attention
+    for config in ({**skip, "enable_primus_turbo": True}, {**skip, "use_turbo_attention": True}):
+        plan = conv.hook_prepare(_train_ctx(62, config, []))
+        assert "turbo_attention" not in plan.convert_kwargs and plan.path_suffix == ""
+    # the command line first, as the training build
+    plan = conv.hook_prepare(_train_ctx(62, turbo, ["train", "posttrain", "--use_turbo_attention", "false"]))
+    assert "turbo_attention" not in plan.convert_kwargs
+
+
+def test_the_hook_passes_turbo_attention_to_convert(monkeypatch):
+    seen = {}
+
+    class _Conv:
+        def __init__(self, log=None, turbo_attention=False, **kwargs):
+            seen["turbo_attention"] = turbo_attention
+
+        def convert(self, *a, **kw):
+            return "ok"
+
+    monkeypatch.setattr(conv, "MuseSparkConverter", _Conv)
+    monkeypatch.setattr(conv, "refuse_existing_output", lambda d: None)
+    assert conv.convert("/hf", "/nonexistent/out", turbo_attention=True) == "ok"
+    assert seen == {"turbo_attention": True}
+
+
+def test_the_turbo_attention_build_swaps_the_attention_and_restores_the_provider(monkeypatch):
+    import sys
+    import types
+
+    te_spec = types.ModuleType("megatron.core.extensions.transformer_engine_spec_provider")
+
+    class _TE:
+        def core_attention(self):
+            return "te"
+
+        def column_parallel_linear(self):
+            return "te-linear"
+
+    te_spec.TESpecProvider = _TE
+    turbo = types.ModuleType("primus.backends.megatron.core.extensions.primus_turbo")
+    turbo.PrimusTurboAttention = "turbo"
+    # the package too: importing it loads Transformer Engine
+    extensions = types.ModuleType("megatron.core.extensions")
+    extensions.transformer_engine_spec_provider = te_spec
+    monkeypatch.setitem(sys.modules, "megatron.core.extensions", extensions)
+    monkeypatch.setitem(sys.modules, "megatron.core.extensions.transformer_engine_spec_provider", te_spec)
+    monkeypatch.setitem(sys.modules, "primus.backends.megatron.core.extensions.primus_turbo", turbo)
+    margs = types.SimpleNamespace(offload=True)
+    with conv.turbo_attention_build(margs):
+        provider = te_spec.TESpecProvider()
+        assert provider.core_attention() == "turbo" and provider.column_parallel_linear() == "te-linear"
+    assert te_spec.TESpecProvider is _TE
+    # the attention's Primus fields: the defaults where the args lack them, set ones kept
+    assert margs.offload is True and margs.use_sink_attention is False
+    assert margs.enable_turbo_attention_float8 is False and margs.offload_ops == ""
+
+
 def test_the_hook_passes_the_cut_to_convert(monkeypatch):
     # the cut reaches MuseSparkConverter(num_layers=...) through convert()'s keyword
     seen = {}
