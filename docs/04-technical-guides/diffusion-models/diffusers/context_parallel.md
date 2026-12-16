@@ -79,6 +79,15 @@ Model-specific notes:
   83x83 = 6889 packed tokens and does not split; use for example 1024x1024 (4096 tokens) or 1664x928 (6032 tokens, divisible
   by 4).
 
+## Which kernel served attention
+
+With `primus_diffusion_attention.backend: flash`, the log shows one line when Primus-Turbo first serves a context-parallel call
+and one warning per fallback reason. `primus_diffusion_metrics.attention_calls: true` adds per-step counts to the step metrics, the minimum and
+maximum over ranks: `attn_calls_usp_fwd_min` / `_max` (Primus-Turbo Ulysses forward calls, the activation-checkpoint recompute included, so a
+full-AC block counts twice), `attn_calls_usp_bwd_min` / `_max` (their backward executions) and `attn_calls_fallback_max` (calls that took the
+torch SDPA or the original kernel; 0 means no rank fell back). The counts cover the whole step, all micro-batches. Off by default (no collective when off); not
+available in the sync-free loop; a compiled call is not counted (compile is refused with CP).
+
 ## Supported models
 
 | Model | Split | Output |
