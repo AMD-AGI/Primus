@@ -811,3 +811,12 @@ def test_the_nucleus_block_cost_is_the_same_for_a_local_expert_slice_as_for_the_
         dict(NUCLEUS), torch.float32, ep_slice=(0, 2), meta=True
     ).pp_block_costs()
     assert full.blocks == sliced.blocks  # one expert's tensor, not numel // (global or local) expert count
+
+
+def test_a_wrapped_block_is_seeded_under_the_name_of_the_unwrapped_block():
+    # the activation-checkpoint wrapper is a module of its own whose name has no trailing dot: its own parameters (a modulation
+    # table) must draw from the same generator as in the unwrapped model
+    assert mb.clean_name("blocks.0._checkpoint_wrapped_module") == "blocks.0"
+    assert mb.clean_name("blocks.0._checkpoint_wrapped_module.attn1.to_q") == "blocks.0.attn1.to_q"
+    assert mb.clean_name("_orig_mod.blocks.3._fsdp_wrapped_module") == "blocks.3"
+    assert mb.name_seed(7, "blocks.0._checkpoint_wrapped_module") == mb.name_seed(7, "blocks.0")
