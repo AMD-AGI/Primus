@@ -16,7 +16,8 @@ WHAT THESE ARE DEFENDING:
   - the schedule refreshes the warm-up forwards and then every n-th forward, once per training forward of the
     transformer, and never in eval mode;
   - shared-input discovery aliases the input scale of linears that read one tensor, and leaves out a linear
-    called twice in one forward.
+    called twice in one forward;
+  - the scale log writes one line before each refresh, and a failed write stops the log, not the run.
 """
 
 import enum
@@ -55,9 +56,16 @@ class TestSettings:
         with pytest.raises(ValueError, match="fp8_linear_impl: traceable"):
             _fp8_delayed_scaling.read_settings(traceable=False)
 
-    @pytest.mark.parametrize("key", ["fp8_linear_inductor_cast", "fp8_linear_shared_input_scales"])
-    def test_cast_and_sharing_need_delayed_scaling(self, set_option, key):
-        set_option(f"primus_turbo.{key}", True)
+    @pytest.mark.parametrize(
+        "key,value",
+        [
+            ("fp8_linear_inductor_cast", True),
+            ("fp8_linear_shared_input_scales", True),
+            ("fp8_linear_scale_log", "/tmp/scales"),
+        ],
+    )
+    def test_cast_sharing_and_the_scale_log_need_delayed_scaling(self, set_option, key, value):
+        set_option(f"primus_turbo.{key}", value)
         with pytest.raises(ValueError, match="fp8_linear_delayed_scaling"):
             _fp8_delayed_scaling.read_settings(traceable=True)
 
@@ -179,6 +187,75 @@ class TestSchedule:
         module.eval()
         module(x)
         assert schedule["step"] == 2
+
+
+class _ThreeScaleLinear(torch.nn.Linear):
+    """A linear with the three stored scales the scale log reads."""
+
+    def __init__(self, scale):
+        super().__init__(4, 4)
+        for key in ("x", "w", "g"):
+            self.register_buffer(f"_fp8_scale_{key}", torch.tensor(scale), persistent=False)
+
+
+class TestScaleLog:
+    """``primus_turbo.fp8_linear_scale_log``: one line per refresh with the scales the previous refresh stored, and a
+    failed write stops the log, not the run."""
+
+    def _model(self):
+        model = torch.nn.Sequential(_ThreeScaleLinear(0.5), _ThreeScaleLinear(0.25))
+        _fp8_delayed_scaling.install_step_counter(model)
+        return model.train()
+
+    def test_one_line_before_each_refresh_after_the_first(self, schedule, monkeypatch, tmp_path, set_option):
+        import json
+
+        set_option("primus_turbo.fp8_linear_scale_log", str(tmp_path))
+        monkeypatch.setenv("RANK", "3")
+        monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", None)
+        model = self._model()
+        for _ in range(9):
+            model(torch.randn(2, 4))
+        lines = [json.loads(line) for line in (tmp_path / "scales_rank3.jsonl").read_text().splitlines()]
+        assert lines[0] == {"names": ["0", "1"]}
+        # warmup 2, interval 4: refreshes at forwards 0, 1, 4, 8; nothing is stored before forward 0
+        assert [line["forward"] for line in lines[1:]] == [1, 4, 8]
+        assert lines[1]["x"] == [0.5, 0.25] and lines[1]["g"] == [0.5, 0.25]
+
+    def test_nothing_is_written_without_the_setting(self, schedule, monkeypatch, tmp_path, set_option):
+        set_option("primus_turbo.fp8_linear_scale_log", None)
+        monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", None)
+        model = self._model()
+        for _ in range(5):
+            model(torch.randn(2, 4))
+        assert _fp8_delayed_scaling._SCALE_LOG["file"] is None
+
+    def test_a_failed_write_stops_the_log_not_the_run(
+        self, schedule, monkeypatch, tmp_path, caplog, set_option
+    ):
+        not_a_directory = tmp_path / "file"
+        not_a_directory.write_text("")
+        set_option("primus_turbo.fp8_linear_scale_log", str(not_a_directory))
+        monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", None)
+        model = self._model()
+        for _ in range(9):
+            model(torch.randn(2, 4))
+        assert _fp8_delayed_scaling._SCALE_LOG["file"] is False
+        assert schedule["step"] == 9
+        assert "fp8_linear_scale_log stopped" in caplog.text
+
+
+class TestScaleLogAcrossJobs:
+    """A later swap in the same process starts its own scale log instead of appending to the earlier job's file."""
+
+    @pytest.mark.parametrize("earlier", ["open", "stopped"])
+    def test_resolve_starts_a_new_log(self, set_option, monkeypatch, tmp_path, earlier):
+        set_option("primus_turbo.fp8_linear_delayed_scaling", True)
+        set_option("primus_turbo.fp8_linear_scale_log", str(tmp_path / "second"))
+        state = str(tmp_path / "first" / "scales_rank0.jsonl") if earlier == "open" else False
+        monkeypatch.setitem(_fp8_delayed_scaling._SCALE_LOG, "file", state)
+        _fp8_delayed_scaling.resolve(traceable=True)
+        assert _fp8_delayed_scaling._SCALE_LOG["file"] is None
 
 
 class _ScaledLinear(torch.nn.Linear):
