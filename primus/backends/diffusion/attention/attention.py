@@ -76,6 +76,8 @@ __all__ = [
 _ATTENTION_BACKEND: str = "auto"
 
 
+# FLUX_ATTN_TURBO=1: Primus-Turbo flash attention (ROCm only; see attention())
+_FLUX_ATTN_TURBO = _os.environ.get("FLUX_ATTN_TURBO", "0") == "1"
 _VALID_BACKENDS = ("auto", "sdpa", "flex_attention", "flash_attn2", "flash_attn3", "flash_attn_aiter")
 
 
@@ -375,6 +377,26 @@ def attention(
             deterministic=deterministic,
             dtype=dtype,
         )
+
+    # FLUX_ATTN_TURBO=1: Primus-Turbo flash attention (FlyDSL kernels on gfx1250) for the unpadded, non-windowed
+    # head-dim-128 case; same BF16 inputs / output as the SDPA path below. ROCm only; anything else falls through.
+    if (
+        _FLUX_ATTN_TURBO
+        and q.is_cuda
+        and torch.version.hip is not None
+        and q_lens is None
+        and k_lens is None
+        and q_scale is None
+        and dropout_p == 0.0
+        and window_size == (-1, -1)
+        and q.shape[-1] == 128
+    ):
+        from primus_turbo.pytorch.ops.attention.flash_attn_interface import flash_attn_func as _turbo_fa
+
+        out_dtype = q.dtype
+        scale = softmax_scale if softmax_scale is not None else q.shape[-1] ** -0.5
+        out = _turbo_fa(q.to(dtype), k.to(dtype), v.to(dtype), softmax_scale=scale, causal=causal)
+        return out.to(out_dtype)
 
     # SDPA fallback (also used for CPU).
     # Currently assumes *uniform-length* training sequences, so we do NOT support padding masks on the SDPA path yet
