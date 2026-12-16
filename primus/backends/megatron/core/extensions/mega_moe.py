@@ -21,11 +21,18 @@ GPT-OSS's ``swigluoai``); see :func:`mega_moe_activation`.
 ``add_bias_linear`` gives every expert an fc1 and an fc2 bias (GPT-OSS), applied the way Megatron's
 grouped experts do: the fc1 bias before the activation and its clamp, the fc2 bias scaled by the
 routing weight. Both flavours take them; the ops own how each is applied.
+
+``turbo_mega_moe_balance`` picks a third flavour, :class:`MegaMoEBalancedExperts` (bf16 only): its
+training forwards run Primus-Turbo's single fused op with the in-kernel expert balance, which lends
+the busiest ranks' hot experts to weight slots on other ranks inside the launch. The step's last
+micro-batch gathers the lent experts' gradients back to their owners in its backward, and the
+generation the mxfp8 cache uses also starts a new balance plan after every optimizer step.
 """
 
 import contextlib
 import functools
 import inspect
+import weakref
 from typing import Optional, Tuple
 
 import torch
@@ -33,6 +40,7 @@ import torch.nn.functional as F
 from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
+from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
@@ -119,6 +127,19 @@ def mega_moe_wgrad_accum_fusion(config: TransformerConfig) -> bool:
         )
         return False
     return fuse
+
+
+def mega_moe_balance() -> Optional[dict]:
+    """``turbo_mega_moe_balance``: the experts' balance settings (``slots``, ``max_lend``), or None if off."""
+    from megatron.training import get_args
+
+    args = get_args()
+    if not getattr(args, "turbo_mega_moe_balance", False):
+        return None
+    return {
+        "slots": int(getattr(args, "turbo_mega_moe_balance_slots", 4)),
+        "max_lend": int(getattr(args, "turbo_mega_moe_balance_max_lend", 8)),
+    }
 
 
 @functools.lru_cache(maxsize=None)
@@ -387,6 +408,114 @@ class MegaMoEFP8Experts(MegaMoEExperts):
         return out
 
 
+# layer number -> its live InKernelBalance
+_BALANCE_LAYERS: "weakref.WeakValueDictionary[int, InKernelBalance]" = weakref.WeakValueDictionary()
+
+
+class InKernelBalance:
+    """One layer's Primus-Turbo in-kernel balance: its ``BalanceConfig`` and which micro-batch of the step the
+    next training forward is. The step's last micro-batch gathers the layer's gradient slots in its backward,
+    before the op returns dW, so before DDP's grad hooks reduce it.
+
+    Only forwards that build a graph count: a recompute's first forward runs without grad and its replay (in
+    the backward, in micro-batch order) is the one that counts; evaluation does not count at all.
+    """
+
+    def __init__(self, layer: int, slots: int, max_lend: int) -> None:
+        # imported here, so that a Primus-Turbo without the balance still runs every other flavour
+        try:
+            from primus_turbo.pytorch.ops.moe.fused_mega_moe import (
+                BalanceConfig,
+                fused_mega_moe,
+                gather_balance_grads,
+            )
+        except ImportError:
+            raise RuntimeError(
+                "turbo_mega_moe_balance needs a Primus-Turbo with the in-kernel expert balance "
+                "(BalanceConfig in primus_turbo.pytorch.ops.moe.fused_mega_moe)"
+            ) from None
+        # The balance keeps one heap per layer number: two live layers with the same number would share it.
+        if _BALANCE_LAYERS.get(layer) is not None:
+            raise RuntimeError(
+                f"turbo_mega_moe_balance: two MoE layers have layer number {layer}, and the balance keeps "
+                "its state per layer number; give every MoE layer (MTP layers included) a distinct number, "
+                "or turn the balance off"
+            )
+        _BALANCE_LAYERS[layer] = self
+        # min_gain_permille keeps Primus-Turbo's default: a plan that barely helps lends nothing
+        self.config = BalanceConfig(layer=layer, slots=slots, max_lend=max_lend)
+        self._fused_mega_moe = fused_mega_moe
+        self._gather_balance_grads = gather_balance_grads
+        self.next_microbatch = 0
+
+    def __call__(self, group, x, topk_idx, topk_weights, w1, w2, activation) -> torch.Tensor:
+        """The balanced fused op for one training forward; it gathers on the step's last micro-batch."""
+        return self._fused_mega_moe(
+            group,
+            x,
+            topk_idx,
+            topk_weights,
+            w1,
+            w2,
+            activation,
+            balance=self.config,
+            gather=self.next_forward(),
+        )
+
+    def next_forward(self) -> bool:
+        """Count one training forward; whether it is the step's last micro-batch."""
+        last = self.next_microbatch == get_num_microbatches() - 1
+        self.next_microbatch = 0 if last else self.next_microbatch + 1
+        return last
+
+    def reset(self) -> None:
+        """Forget micro-batches that are not part of a step (the PP warmup): restart the count and gather
+        their slot gradients, which the caller then zeroes with the rest of ``main_grad``."""
+        self.next_microbatch = 0
+        self._gather_balance_grads(layers=[self.config.layer])
+
+
+class MegaMoEBalancedExperts(MegaMoEExperts):
+    """bf16 experts with Primus-Turbo's in-kernel expert balance (``turbo_mega_moe_balance``).
+
+    A training forward with grad runs the single fused op with ``balance``; evaluation and a recompute's
+    first (no-grad) forward run the staged ops like :class:`MegaMoEExperts`. The balance is keyed by the
+    Megatron layer number, which :meth:`set_layer_number` gives.
+    """
+
+    def __init__(self, config: TransformerConfig, *args, slots: int, max_lend: int, **kwargs) -> None:
+        if config.add_bias_linear:
+            raise ValueError(
+                "turbo_mega_moe_balance does not support add_bias_linear (the fused op has no bias)"
+            )
+        super().__init__(config, *args, **kwargs)
+        self._balance_slots, self._balance_max_lend = slots, max_lend
+        self.balance: Optional[InKernelBalance] = None
+
+    def set_layer_number(self, layer_number: int) -> None:
+        self.balance = None  # release this layer's old number before claiming the new one
+        self.balance = InKernelBalance(layer_number, self._balance_slots, self._balance_max_lend)
+
+    def reset_in_kernel_balance(self) -> None:
+        """See :meth:`InKernelBalance.reset`; called by the PP warmup."""
+        if self.balance is not None:
+            self.balance.reset()
+
+    def forward(self, x, topk_idx, topk_weights):
+        if not (self.training and torch.is_grad_enabled()):
+            return super().forward(x, topk_idx, topk_weights)
+        if self.balance is None:
+            raise RuntimeError("turbo_mega_moe_balance: the MegaMoE layer number was never set")
+        w1, _ = self.fc1_weight()
+        w2, _ = self.fc2_weight()
+        # a recompute's first (no-grad) forward ran the staged ops, which mark the weights as accumulated into
+        # main_grad; this op returns dW, and DDP's hook would skip the add
+        w1.grad_added_to_main_grad = w2.grad_added_to_main_grad = False
+        out = self.balance(self.ep_group, x, topk_idx, topk_weights, w1, w2, self.activation)
+        run_before_backward_stage(out)
+        return out
+
+
 class PrimusTurboMegaMoELayer(MegatronModule):
     """EP MoE layer: Megatron router -> two-stage experts -> shared expert."""
 
@@ -438,6 +567,11 @@ class PrimusTurboMegaMoELayer(MegatronModule):
         )
 
         precision = mega_moe_precision()
+        balance = mega_moe_balance()
+        if balance is not None and precision != "bf16":
+            raise NotImplementedError(
+                "turbo_mega_moe_balance runs with bf16 experts only (turbo_mega_moe_precision: bf16)"
+            )
         if config.moe_latent_size and precision == "mxfp8":
             raise NotImplementedError(
                 "MegaMoE runs moe_latent_size with bf16 experts only (turbo_mega_moe_precision: bf16)"
@@ -473,12 +607,16 @@ class PrimusTurboMegaMoELayer(MegatronModule):
 
         # separate w1/w2 modules give DDP overlap boundaries
         experts_cls = MegaMoEFP8Experts if precision == "mxfp8" else MegaMoEExperts
+        experts_kwargs = {}
+        if balance is not None:
+            experts_cls, experts_kwargs = MegaMoEBalancedExperts, balance
         self.experts = experts_cls(
             config,
             self.experts_per_rank,
             self.expert_hidden_size,
             self.intermediate_size,
             self.ep_group,
+            **experts_kwargs,
         )
         if config.perform_initialization:
             self.reset_parameters()
@@ -626,6 +764,8 @@ class PrimusTurboMegaMoELayer(MegatronModule):
     def set_layer_number(self, layer_number: int) -> None:
         self.layer_number = layer_number
         self.router.set_layer_number(layer_number)
+        if isinstance(self.experts, MegaMoEBalancedExperts):
+            self.experts.set_layer_number(layer_number)
 
     def backward_dw(self, *args: object, **kwargs: object) -> None:
         return None
