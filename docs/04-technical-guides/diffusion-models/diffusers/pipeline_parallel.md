@@ -110,7 +110,9 @@ Activation checkpointing is expected to be needed for Wan 14B.
 `primus_diffusion_pp.virtual` (`distributed/slice_runner.py`) plays **one** rank of a larger interleaved or ZBV pipeline on a
 world of one stage: it builds only the chunks of that virtual rank (the meta build keeps the prologue only if the rank owns stage 0
 and the epilogue only if it owns the last stage), runs torch's own action list for the rank (F, I, W, full backward) with the real
-stage modules, and stands in for the neighbours. It is not a training mode: the trainer does not read the key and refuses a YAML that sets it. The slice runner is driven from code; only the CPU record / replay validation is in place.
+stage modules, and stands in for the neighbours. It is not a training mode: the trainer does not read the key and refuses a YAML that sets it. The slice runner is driven from code; only the CPU record / replay validation is in place. With FSDP2 each chunk is its own FSDP2 root and the runner runs torch's lowered action list (`UNSHARD`, `RESHARD`, `REDUCE_GRAD`, `WAIT_REDUCE_GRAD` as well as the compute actions), checked against a real FSDP2 pipeline.
+
+`zbv` is refused with a FSDP2 unit that reshards after its forward (`reshard_after_forward: true`, the default outside a pipeline; `reshard_root_after_forward`, `no_reshard_units`): torch splits each backward into an input and a weight half and reads the stage's parameters before FSDP2 gathers them again, so the weight half finds nothing to differentiate and the gradients go missing without an error (in the real pipeline too). Use `reshard_after_forward: false`, the pipeline default.
 
 ```yaml
       primus_diffusion_pp:
@@ -118,7 +120,7 @@ stage modules, and stands in for the neighbours. It is not a training mode: the 
           pp: 4                  # ranks of the emulated pipeline
           V: 2                   # chunks per rank
           rank: 1                # the virtual rank this process plays
-          schedule: interleaved  # interleaved | zbv (zbv: V = 2)
+          schedule: interleaved  # interleaved | zbv (zbv: V = 2) | 1f1b (V = 1)
           microbatches: 8
           neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (not supported yet: raises)
           timing: free           # free | replay (not supported yet: raises)
