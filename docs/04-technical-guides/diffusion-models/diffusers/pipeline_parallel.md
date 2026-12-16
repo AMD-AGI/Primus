@@ -110,7 +110,8 @@ Activation checkpointing is expected to be needed for Wan 14B.
 `primus_diffusion_pp.virtual` (`distributed/slice_runner.py`) plays **one** rank of a larger interleaved or ZBV pipeline on a
 world of one stage: it builds only the chunks of that virtual rank (the meta build keeps the prologue only if the rank owns stage 0
 and the epilogue only if it owns the last stage), runs torch's own action list for the rank (F, I, W, full backward) with the real
-stage modules, and stands in for the neighbours. It is not a training mode: the trainer does not read the key and refuses a YAML that sets it. The slice runner is driven from code; only the CPU record / replay validation is in place. With FSDP2 each chunk is its own FSDP2 root and the runner runs torch's lowered action list (`UNSHARD`, `RESHARD`, `REDUCE_GRAD`, `WAIT_REDUCE_GRAD` as well as the compute actions), checked against a real FSDP2 pipeline.
+stage modules, and stands in for the neighbours. With FSDP2 each chunk is its own FSDP2 root and the runner runs torch's lowered action list (`UNSHARD`, `RESHARD`, `REDUCE_GRAD`, `WAIT_REDUCE_GRAD` as well as the compute actions), checked against a real FSDP2 pipeline.
+The trainer runs it for one configuration (see "The trainer's slice run" below); the other layouts are driven from code only.
 
 `zbv` is refused with a FSDP2 unit that reshards after its forward (`reshard_after_forward: true`, the default outside a pipeline; `reshard_root_after_forward`, `no_reshard_units`): torch splits each backward into an input and a weight half and reads the stage's parameters before FSDP2 gathers them again, so the weight half finds nothing to differentiate and the gradients go missing without an error (in the real pipeline too). Use `reshard_after_forward: false`, the pipeline default.
 
@@ -133,6 +134,39 @@ tensors a `PipelineRecorder` took from a real run of the same layout. The rank t
 MoE aux loss and the token-choice statistics are the real modules' and stay stage-local. The carry between stages must have one
 shape and dtype signature (CP-local with `cp > 1`), and FSDP2-wrapped stages are not driven. The per-action times leave out the receive.
 
+### The trainer's slice run
+
+With `parallelism.pp_size: 1` and `primus_diffusion_pp.virtual` set, the trainer plays pipeline rank `rank` of the emulated pipeline on
+the `data x expert` ranks that stage has in the real run (the world is the stage's: `dp_shard x ep`). The model is built on `meta`,
+trimmed to the stage with the layout of `PpConfig` (`split`, `balance`, ...), the stage is the FSDP2 root with the same policy as a real
+stage (`reshard_after_forward`, `bf16_all_gather`, ...), and `SliceEngine` steps it with the slice runner. The optimizer, the loss, the
+autocast, the aux-loss scale, the token-choice bias update and the data stream are the pipeline engine's: rank `(k, s)` of the slice
+reads the samples and draws the noise rank `(k, s)` of the real run does. What it leaves out is the pipeline traffic: a slice that
+does not own the last stage logs `loss=nan` (no loss, not zero), and the global gradient norm is the recorded one (`neighbours: replay`) or
+the stage's local norm (`neighbours: synthetic`, said once in the log).
+
+Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` for rank 0, `timing: free`, `cp: 1`, no tensor parallelism, no
+hybrid sharding, `dp_replicas: 1`, activation checkpointing off or full, expert parallelism off or token-choice, and no checkpoint or
+export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.final_save`). `microbatches` must equal
+`training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".
+
+Two record keys, off by default, write what the slice replays and what it is compared with. `{pp_rank}` and `{dp_rank}` in a path are
+the rank's stage and data-parallel index (a path that several ranks would share is refused):
+
+```yaml
+      primus_diffusion_pp:
+        record_pipeline: /path/pipeline_pp{pp_rank}_dp{dp_rank}.pt   # real pipeline: what the rank received in one step + the global squared gradient norm
+        record_pipeline_step: 1                                      # the step it is taken from (default 1)
+        record_actions: /path/actions_pp{pp_rank}_dp{dp_rank}.jsonl  # real pipeline or slice: the per-action record of every step after the warm-up
+        record_warmup_steps: 1                                       # steps <= this are not written (default 1)
+```
+
+The per-action record is JSON lines: a header (`source` is `engine` or `slice`, the layout, `microbatches`, `warmup_steps`), then per
+step `{"step", "actions": [[type, stage, micro-batch, seconds], ...], "peak_allocated", "peak_reserved"}` (peaks since the step began, `null`
+on the CPU). The real engine times the stage's own forward, backward and gradient-reduction calls, the slice the same actions of its
+list; the pipeline's sends and receives are outside both, and the last stage's loss is inside its `F`. A slice's `neighbours.path` takes the
+same placeholders: `neighbours: {mode: replay, path: /path/pipeline_pp{pp_rank}_dp{dp_rank}.pt}`.
+
 ## Refusals (at setup)
 
 A model without the `pp` capability, context parallelism, tensor parallelism, `sharding: ddp` or `zero1`, quantized linears or the
@@ -152,4 +186,5 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Mesh layout and group membership of the `pp` axis, each refusal above, the MLPerf refusal | tested on CPU |
 | NCCL / RCCL runs of the worker cases (`pp_worker.py --device cuda` on 2 and 4 GPUs) and short trainer smokes on tiny Wan 2.1 / 2.2 A14B models (PP 2 and 4, with data parallel and HSDP) | meant for GPU; not run at this revision |
 | Slice runner with replayed neighbours against a real PP4 x V2 pipeline (interleaved and ZBV; tiny Wan and token-choice Nucleus MoE): action order, parameter gradients, losses and gate statistics bitwise equal on every virtual rank | tested on CPU (gloo) |
+| The trainer's slice run (`primus_diffusion_pp.virtual`, pp 2 x shard 2 real pipeline, tiny Wan and token-choice Nucleus MoE at EP 1 and 2, with and without activation checkpointing): gradient shards, losses, token-choice statistics, bias and every parameter after the optimizer step bitwise equal to the real rank's; per-action records of both | tested on CPU (gloo) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
