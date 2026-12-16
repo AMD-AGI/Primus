@@ -820,3 +820,42 @@ def test_a_wrapped_block_is_seeded_under_the_name_of_the_unwrapped_block():
     assert mb.clean_name("blocks.0._checkpoint_wrapped_module.attn1.to_q") == "blocks.0.attn1.to_q"
     assert mb.clean_name("_orig_mod.blocks.3._fsdp_wrapped_module") == "blocks.3"
     assert mb.name_seed(7, "blocks.0._checkpoint_wrapped_module") == mb.name_seed(7, "blocks.0")
+
+
+def test_build_meta_without_pp_is_refused_where_the_stage_build_is_not_validated(fresh_options):
+    from primus.backends.diffusion.diffusers import components, options
+    from primus.backends.diffusion.diffusers.distributed.pp import validate_pp
+
+    components.load_all()
+    options.load({"primus_diffusion_pp": {"build": "meta"}})
+    validate_pp(1, "zero3", 1, 1, False, False, 1)
+    with pytest.raises(ValueError, match="LoRA"):
+        validate_pp(1, "zero3", 1, 1, True, False, 1)
+    for sharding in ("ddp", "zero1"):
+        with pytest.raises(ValueError, match=f"sharding: {sharding}"):
+            validate_pp(1, sharding, 1, 1, False, False, 1)
+    with pytest.raises(ValueError, match="tensor parallelism"):
+        validate_pp(1, "zero3", 1, 2, False, False, 1)
+    with pytest.raises(ValueError, match="context parallelism"):
+        validate_pp(1, "zero3", 2, 1, False, False, 1)
+    with pytest.raises(ValueError, match="low-precision"):
+        validate_pp(1, "zero3", 1, 1, False, True, 1)
+    # the default build at pp=1 is not restricted
+    options.load({})
+    validate_pp(1, "ddp", 1, 1, True, False, 1)
+
+
+def test_a_partial_checkpoint_snapshot_is_not_a_meta_build_source(tmp_path):
+    ref = _reference("wan")
+    ref.save_pretrained(str(tmp_path), max_shard_size=1 << 14)
+    shards = sorted(tmp_path.glob("*.safetensors"))
+    assert len(shards) > 2 and mb.checkpoint_files(str(tmp_path)) is not None
+    shards[-1].unlink()
+    assert mb.checkpoint_files(str(tmp_path)) is None
+    assert mb.resolve_checkpoint(str(tmp_path), "") is None
+    cls = type(ref)
+    assert (
+        mb.pretrained_on_meta(cls, str(tmp_path), None, torch.float32, "auto") is None
+    )  # auto: the caller builds in full
+    with pytest.raises(ValueError, match="local safetensors checkpoint directory"):
+        mb.pretrained_on_meta(cls, str(tmp_path), None, torch.float32, "meta")
