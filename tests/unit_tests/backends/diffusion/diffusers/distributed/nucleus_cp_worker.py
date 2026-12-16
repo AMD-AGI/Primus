@@ -337,8 +337,11 @@ def _t(eng, which="timestep"):
 def _predict(eng):
     b = _batch(0)
     cond = {k: (v.to(DEVICE) if torch.is_tensor(v) else v) for k, v in b["conditioning"].items()}
-    with torch.no_grad():
-        return eng.module.predict(b["latents"].to(DEVICE), _t(eng), cond).detach().clone()
+    with torch.no_grad(), eng._autocast():  # the engine's own compute dtype: the bf16 runs must not call flash in fp32
+        out = eng.module.predict(b["latents"].to(DEVICE), _t(eng), cond).detach().clone()
+    if AUTOCAST is not None:
+        assert out.dtype == AUTOCAST, out.dtype  # (the final projection runs in the autocast dtype: fp32 means no autocast)
+    return out
 
 
 def _run(eng, pm, M, dp_ranks, dp, steps=1, cb_group=None):
