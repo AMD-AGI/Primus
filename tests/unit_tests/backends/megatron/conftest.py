@@ -87,7 +87,7 @@ def require_bitwise():
 
 
 @pytest.fixture(scope="function")
-def init_parallel_state():
+def init_parallel_state(tmp_path):
     """
     Initialize Megatron parallel state for tests that need it.
 
@@ -96,7 +96,8 @@ def init_parallel_state():
     function in single-GPU unit tests.
 
     The fixture is function-scoped so each test gets a clean parallel state.
-    It uses dynamic ports to avoid conflicts when running tests in parallel.
+    It rendezvouses through a per-test FileStore, so tests running in parallel
+    never compete for a TCP port.
 
     Yields:
         None
@@ -111,22 +112,10 @@ def init_parallel_state():
 
     # Initialize torch.distributed if not already initialized
     if not torch.distributed.is_initialized():
-        import os
-        import socket
-
-        # Use OS-assigned ephemeral port to avoid TIME_WAIT conflicts
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", str(port))
-
         try:
             torch.distributed.init_process_group(
                 backend="nccl" if torch.cuda.is_available() else "gloo",
-                init_method=f"tcp://127.0.0.1:{port}",
+                store=torch.distributed.FileStore(str(tmp_path / "store"), 1),
                 world_size=1,
                 rank=0,
             )
