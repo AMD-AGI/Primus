@@ -41,6 +41,12 @@ export PRIMUS_EP=${PRIMUS_EP:-1}
 export PRIMUS_SP=${PRIMUS_SP:-false}
 export EXTRA_ARGS=${EXTRA_ARGS:-}
 
+# torch profiler trace of two steps after the warm-up (configs/MI455X/muse_spark_open_textvqa_sft.yaml):
+# ${LOGDIR}/workspace/amd/root/muse_spark_open_textvqa_sft/tensorboard on the host
+export PRIMUS_PROFILE=${PRIMUS_PROFILE:-true}
+export PRIMUS_PROFILE_STEP_START=${PRIMUS_PROFILE_STEP_START:-20}
+export PRIMUS_PROFILE_STEP_END=${PRIMUS_PROFILE_STEP_END:-22}
+
 # MLPerf logging (mlperf_logging_patches.py)
 export ENABLE_MLLOG=1
 export MLLOG_OUTPUT_FILE=${MLLOG_OUTPUT_FILE:-/results/mlperf_logging.out}
