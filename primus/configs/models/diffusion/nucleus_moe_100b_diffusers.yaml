@@ -1,0 +1,20 @@
+# Nucleus-Image MoE "moe100b" proxy (random init), a 100B-class video-MoE model for per-node pipeline-slice runs: the Nucleus block with a
+# DeepSeek-V3-style token-choice router (top-6 + 1 shared expert; router settings are in the training preset, primus_diffusion_moe),
+# dim 6144 (48 heads x 128), 40 blocks (the stock strategy leaves blocks 0-2 and 39 dense: 3 dense + 36 MoE + 1 dense), 64 experts of
+# width 2048. About 105.7B parameters, 26.8B active (arithmetic): build it on the meta device
+# (primus_diffusion_pp.build: meta) or one pipeline stage at a time; it is never materialised in full on one node.
+# `capacity_factors` only sizes the expert-choice stand-in the swap starts from (the token-choice top_k comes from the YAML).
+# `seed` is required: every rank draws the same weights. The text width is the stock 3584 (joint_attention_dim).
+model:
+  name: nucleus_moe
+  impl: diffusers
+  config:
+    seed: 10007
+    arch:
+      out_channels: 16  # patch_size^2 x out_channels = in_channels (64): the prediction is as wide as the packed latents
+      num_layers: 40
+      num_attention_heads: 48
+      attention_head_dim: 128
+      num_experts: 64
+      moe_intermediate_dim: 2048
+      capacity_factors: 6.0

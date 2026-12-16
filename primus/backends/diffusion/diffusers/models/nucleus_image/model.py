@@ -199,7 +199,11 @@ def load_local_checkpoint(model, directory: str, ep_slice, files) -> None:
 
 
 class NucleusConditioningAdapter(QwenImageConditioningAdapter):
-    """Qwen-Image's adapter with the flat ``img_shapes`` ``[(1, H/2, W/2)] * B`` of the Nucleus pipeline."""
+    """Qwen-Image's adapter with the flat ``img_shapes`` ``[(F, H/2, W/2)] * B`` of the Nucleus pipeline (F = 1 for an image;
+    a video latent ``[B, C, F, H, W]`` keeps its F frames, see ``PrimusNucleusMoEImageTransformer.pack_latents``).
+    """
+
+    allow_frames = True
 
     def adapt(self, batch):
         latents, cond = super().adapt(batch)
@@ -216,6 +220,18 @@ def _active_experts_per_token(layer) -> float:
             return float(value)
     cfg = getattr(layer, "cfg", None) or getattr(getattr(layer, "gate", None), "cfg", None)
     return float(getattr(cfg, "top_k", 1) or 1)
+
+
+def _synthetic_tokens():
+    """``(image tokens, text tokens)`` of one sample of the synthetic source in the options, ``(None, None)`` without one."""
+    from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.data.synthetic import SyntheticConfig
+
+    raw = options.get("primus_diffusion_data.synthetic")
+    if raw is None:
+        return None, None
+    cfg = SyntheticConfig.from_mapping(raw)
+    return cfg.tokens_per_sample(), cfg.text_len
 
 
 def nucleus_stage_forward(
@@ -310,19 +326,21 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
 
     # ---- latents ---------------------------------------------------------------------------------
     def pack_latents(self, latents):
-        """``[B, C, 1, H, W]`` -> ``[B, (H/2)*(W/2), 4*C]`` (the pipeline's ``_pack_latents``)."""
-        bsz, ch, _, height, width = latents.shape
+        """``[B, C, F, H, W]`` -> ``[B, F*(H/2)*(W/2), 4*C]``: 2x2 spatial patches as the pipeline's ``_pack_latents`` does, tokens in
+        frame, row, column order (the order ``NucleusMoEEmbedRope`` lays its ``(F, H/2, W/2)`` positions out in), each token's
+        features ordered ``(C, 2, 2)``. ``F = 1`` is the image packing, unchanged."""
+        bsz, ch, frames, height, width = latents.shape
         if height % 2 or width % 2:
             raise ValueError(f"latent height and width must be even to pack, got {height}x{width}")
-        x = latents.reshape(bsz, ch, height // 2, 2, width // 2, 2).permute(0, 2, 4, 1, 3, 5)
-        return x.reshape(bsz, (height // 2) * (width // 2), ch * 4)
+        x = latents.reshape(bsz, ch, frames, height // 2, 2, width // 2, 2).permute(0, 2, 3, 5, 1, 4, 6)
+        return x.reshape(bsz, frames * (height // 2) * (width // 2), ch * 4)
 
     def unpack_latents(self, latents, conditioning):
-        """Inverse of :meth:`pack_latents`; the grid comes from ``conditioning["img_shapes"]``."""
+        """Inverse of :meth:`pack_latents`; the ``(F, H/2, W/2)`` grid comes from ``conditioning["img_shapes"]``."""
         bsz, _, packed = latents.shape
-        _, h2, w2 = conditioning["img_shapes"][0]
-        x = latents.reshape(bsz, h2, w2, packed // 4, 2, 2).permute(0, 3, 1, 4, 2, 5)
-        return x.reshape(bsz, packed // 4, 1, h2 * 2, w2 * 2)
+        frames, h2, w2 = conditioning["img_shapes"][0]
+        x = latents.reshape(bsz, frames, h2, w2, packed // 4, 2, 2).permute(0, 4, 1, 2, 5, 3, 6)
+        return x.reshape(bsz, packed // 4, frames, h2 * 2, w2 * 2)
 
     def conditioning_adapter(self, normalize_latents: bool = False) -> NucleusConditioningAdapter:
         """Encoded datasets hold model-space latents (no normalisation statistics are known for this model)."""
@@ -349,18 +367,35 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
             stage_kwargs=nucleus_stage_kwargs,
         )
 
-    def pp_block_costs(self):
+    def pp_block_costs(self, image_tokens=None, text_tokens=None):
         """Analytic per-block costs for ``balance: cost``: forward FLOPs of one token with the **active** experts only (the
         packed expert weights are 3-D parameters the default count cannot see), and the bytes one token moves through the
         expert-parallel all-to-alls (dispatch + combine, at the activation width of 2 bytes). Total parameters, which decide memory,
-        are counted from the modules by the layout report. Shapes only: works on a meta model."""
+        are counted from the modules by the layout report. Shapes only: works on a meta model.
+
+        **Attention term.** The linear layers cost the same per token at any sequence length; the joint attention does not: an image
+        token's query meets all ``image_tokens + text_tokens`` keys, ``4 * (image_tokens + text_tokens) * inner_dim`` forward FLOPs per
+        token (QK^T and PV; the projections are in the linear count). At 32,760 tokens of a 6144-wide block the attention is about a third of the block's FLOPs
+        (and over half at 75,600), so a layout balanced on the linear count alone misjudges the blocks. The lengths are the arguments, else the synthetic
+        source's ``(F, H/2, W/2)`` grid and ``text_len`` (``primus_diffusion_data.synthetic``); with neither the term is zero (the
+        linear-only count, which is also the behaviour before this term)."""
         from primus.backends.diffusion.diffusers.metrics.flops import layer_flops
+
+        if image_tokens is None:
+            image_tokens, synthetic_text = _synthetic_tokens()
+            text_tokens = synthetic_text if text_tokens is None else text_tokens
+        keys = int(image_tokens) + int(text_tokens or 0) if image_tokens else 0
 
         blocks = self.transformer_blocks
         blocks = list(blocks.values()) if isinstance(blocks, nn.ModuleDict) else list(blocks)
         flops, a2a = [], []
         for block in blocks:
             f = float(sum(layer_flops(m, 1) for m in block.modules()))
+            f += (
+                4.0
+                * keys
+                * sum(m.inner_dim for m in block.modules() if hasattr(m, "inner_dim") and hasattr(m, "to_q"))
+            )
             moved = 0.0
             for layer in (m for m in block.modules() if isinstance(m, NucleusMoELayer)):
                 experts = layer.experts
