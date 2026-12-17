@@ -46,7 +46,11 @@ export NPROC_PER_NODE=8
   --config examples/specforge/configs/qwen3.5-4b-dflash-offline-capture.yaml
 ```
 
-Primus consumes `tp_size` and `sglang_*` for the local server. It passes client flags to SpecForge
+The native launcher rejects legacy strategy and draft_model_config keys. Use
+the draft preset shown below. Custom scripts retain their own flags.
+With TP size one, nproc_per_node accepts gpu or auto. With larger TP groups,
+set an explicit GPU count divisible by tp_size. The launcher consumes supported
+sglang_* options for the local server and rejects unknown ones before launch. It passes client flags to SpecForge
 [`scripts/prepare_hidden_states.py`](https://github.com/sgl-project/SpecForge/blob/main/scripts/prepare_hidden_states.py).
 
 ```yaml
@@ -209,9 +213,7 @@ modules:
         mooncake_protocol: ${MOONCAKE_PROTOCOL:tcp}  # Mooncake transport
         mooncake_lease_ttl_ms: ${MOONCAKE_LEASE_TTL_MS:500}  # KV lease TTL
         # Capture layer ids come from the YAML preset named by draft.
-        # DFlash-family drafts use dflash_config.target_layer_ids. EAGLE drafts use
-        # eagle_config.eagle_aux_hidden_state_layer_ids, or the target depth when
-        # that list is omitted. They are not set here.
+        # The preset lists them under spec_config.target_features.target_layer_ids.
         # server_port: 30000             # first SGLang HTTP port
         # server_mem_fraction: 0.85      # SGLang GPU memory fraction
         # mooncake_rpc_port: 35551       # Mooncake RPC

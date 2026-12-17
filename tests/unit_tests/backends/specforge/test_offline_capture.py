@@ -81,11 +81,16 @@ def test_one_cpu_client_per_server():
 @pytest.mark.parametrize("termination", [False, True])
 def test_native_client_and_cleanup(monkeypatch, tmp_path, termination):
     preset = tmp_path / "draft.yaml"
-    preset.write_text("spec_config: {target_features: {hidden_size: 2560, target_layer_ids: [1, 8]}}")
+    monkeypatch.setenv("SPECFORGE_ROOT", str(tmp_path))
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/prepare_hidden_states.py").touch()
+    preset.write_text(
+        "architectures: [Eagle3DraftModel]\nspec_config: {target_features: {hidden_size: 2560, target_layer_ids: [1, 8]}}"
+    )
     args = [
         "capture",
         "--draft",
-        str(preset),
+        preset.name,
         "--target-model-path",
         "model",
         "--data-path",
@@ -103,6 +108,7 @@ def test_native_client_and_cleanup(monkeypatch, tmp_path, termination):
     @contextmanager
     def runtime(options, width, layers):
         assert (width, layers) == (2560, (1, 8))
+        assert options.capture_method == "eagle3"
         assert options.tp_size == 2 and options.sglang_disable_radix_cache
         try:
             yield "http://localhost:1234", {"MOONCAKE_PROTOCOL": "tcp"}
@@ -110,6 +116,7 @@ def test_native_client_and_cleanup(monkeypatch, tmp_path, termination):
             events.append("close")
 
     def prepare(command, env, check):
+        assert command[command.index("--draft") + 1] == str(preset.resolve())
         assert command[1].endswith("prepare_hidden_states.py") and check
         assert command[-2:] == ["--server-urls", "http://localhost:1234"]
         assert "--tp-size" not in command and "--sglang-disable-radix-cache" not in command
@@ -121,10 +128,11 @@ def test_native_client_and_cleanup(monkeypatch, tmp_path, termination):
 
     monkeypatch.setattr(offline_capture.subprocess, "run", prepare)
     monkeypatch.setattr(offline_capture, "local_capture_server", runtime)
+    previous = signal.getsignal(signal.SIGTERM)
     with pytest.raises(SystemExit if termination else ValueError):
         offline_capture.main()
     assert events == ["close"]
-    assert sys.argv is args
+    assert signal.getsignal(signal.SIGTERM) == previous
 
 
 @pytest.mark.parametrize("failure", ["startup", "plugin_advertisement", "client"])
@@ -157,10 +165,80 @@ def test_started_sidecars_are_stopped_on_initialization_failure(monkeypatch, tmp
     monkeypatch.setattr(offline_capture, "capture_server_argv", lambda *args: ["python"])
     body = b'{"internal_states":[{"spec_capture_backend":"plugin"}]}' if failure == "client" else b"{}"
     monkeypatch.setattr(capture_plugin.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(body))
-    args = SimpleNamespace(output_path=str(tmp_path), tp_size=1, batch_size=1, max_length=8)
-    with pytest.raises((TimeoutError, RuntimeError, ValueError)):
+    args = SimpleNamespace(
+        capture_method="dflash", output_path=str(tmp_path), tp_size=1, batch_size=1, max_length=8
+    )
+    error, message = {
+        "startup": (TimeoutError, "server failed"),
+        "plugin_advertisement": (RuntimeError, "did not enable"),
+        "client": (ValueError, "client failed"),
+    }[failure]
+    with pytest.raises(error, match=message):
         with offline_capture.local_capture_server(args, 2, [1]):
             assert failure == "client"
             raise ValueError("client failed")
     assert len(started) == 2
     assert stopped == started[::-1]
+
+
+@pytest.mark.parametrize("tp,rank,world", [(0, 0, 1), (-1, 0, 1), (1, -1, 1), (1, 2, 2), (1, 0, 0)])
+def test_invalid_direct_topology(tp, rank, world):
+    with pytest.raises(ValueError, match="LOCAL_RANK"):
+        offline_capture.server_devices({"LOCAL_RANK": str(rank), "LOCAL_WORLD_SIZE": str(world)}, tp)
+
+
+@pytest.mark.parametrize("workers", ["auto", "gpu", 4])
+@pytest.mark.parametrize("tp", [None, "null"])
+def test_null_tp_preserves_torchrun_count(workers, tp):
+    argv = build_capture_argv(SimpleNamespace(specforge_capture={"nproc_per_node": workers, "tp_size": tp}))
+    assert argv[argv.index("--nproc_per_node") + 1] == str(workers)
+    assert "--tp-size" not in argv
+
+
+@pytest.mark.parametrize("count,tp", [("auto", 2), ("bad", 1), (4, "bad")])
+def test_invalid_count_diagnostics(count, tp):
+    with pytest.raises(ValueError, match="nproc_per_node=.*tp_size="):
+        build_capture_argv(SimpleNamespace(specforge_capture={"nproc_per_node": count, "tp_size": tp}))
+
+
+@pytest.mark.parametrize("key", ["strategy", "draft_model_config", "sglang_page_size"])
+def test_native_rejects_unknown_options_but_custom_script_owns_flags(key):
+    params = SimpleNamespace(specforge_capture={key: "old"})
+    with pytest.raises(ValueError, match="draft: specforge/config|Unsupported SGLang"):
+        build_capture_argv(params)
+    params.specforge_capture["script"] = "custom.py"
+    assert "--" + key.replace("_", "-") in build_capture_argv(params)
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--server-urls=x",
+        "--server-url=x",
+        "--capture-backend=vllm",
+        "--capture-b=vllm",
+        "--sglang-page-size=16",
+        "--strategy=dflash",
+        "--draft-model-config=old.json",
+    ],
+)
+def test_invalid_direct_flags_fail_before_startup(monkeypatch, flag):
+    monkeypatch.setattr(
+        sys, "argv", ["capture", "--draft", "x", "--target-model-path", "model", "--output-path", "out", flag]
+    )
+    with pytest.raises(SystemExit) as exc:
+        offline_capture.main()
+    assert exc.value.code == 2
+
+
+def test_script_lookup(monkeypatch, tmp_path):
+    monkeypatch.delenv("SPECFORGE_ROOT", raising=False)
+    monkeypatch.setitem(
+        sys.modules, "specforge", SimpleNamespace(__file__=str(tmp_path / "specforge/__init__.py"))
+    )
+    with pytest.raises(FileNotFoundError, match="SPECFORGE_ROOT"):
+        offline_capture.preparation_script()
+    script = tmp_path / "scripts/prepare_hidden_states.py"
+    script.parent.mkdir()
+    script.touch()
+    assert offline_capture.preparation_script() == script.resolve()

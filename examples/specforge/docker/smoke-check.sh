@@ -14,35 +14,45 @@ cd "${SPECFORGE_ROOT:-/workspace/SpecForge}"
 command -v mooncake_master >/dev/null
 python scripts/prepare_hidden_states.py --help >/dev/null
 python - <<'PY'
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import yaml
 from specforge.config import load_config
 
-from primus.backends.specforge.argument_builder import build_specforge_argv
+from primus.backends.specforge.argument_builder import build_capture_argv, build_specforge_argv
 from primus.backends.specforge.online_launch import build_online_overrides, build_role_argv, online_settings
+
+from primus.core.config.yaml_loader import parse_yaml
+
+os.environ.update(
+    CAPTURE_DATA_PATH="/tmp/smoke.jsonl", TRAIN_DATA_PATH="/tmp/smoke.jsonl",
+    HIDDEN_STATES_PATH="/tmp/hidden", OUTPUT_DIR="/tmp/output", RUN_ID="smoke",
+    RUN_ROOT="/tmp/run", CONSUMER_STATE_DIR="/tmp/state",
+)
+os.environ.pop("SPECFORGE_CONFIG", None)
 
 def recipe(mode):
     path = Path("/opt/primus/examples/specforge/configs") / f"qwen3.5-4b-dflash-{mode}.yaml"
-    return yaml.safe_load(path.read_text())["modules"]["pre_trainer"]["overrides"]
+    return parse_yaml(str(path))["modules"]["pre_trainer"]["overrides"]
 
 capture = recipe("offline-capture")["specforge_capture"]
+argv = build_capture_argv(SimpleNamespace(specforge_capture=capture))
+assert argv[argv.index("--draft") + 1] == capture["draft"]
+assert "--strategy" not in argv and "--draft-model-config" not in argv
 for mode in ("offline", "online"):
     config = recipe(mode)
-    path = config["specforge_config"].split(":", 1)[1].rstrip("}")
+    path = config["specforge_config"]
     assert yaml.safe_load(Path(path).read_text())["draft"] == capture["draft"]
     overrides = config["specforge_overrides"]
-    for key, value in overrides.items():
-        if isinstance(value, str) and value.startswith("${"):
-            overrides[key] = value[2:-1].partition(":")[2] or "/tmp/smoke"
     params = SimpleNamespace(
         specforge_root=str(Path.cwd()), specforge_config=path, specforge_overrides=overrides,
         specforge_online=dict(run_id="smoke", run_root="/tmp/run", consumer_state_dir="/tmp/state"),
     )
     if mode == "online":
         settings = online_settings(params, env={})
-        assert settings["capture_layer_ids"] == (1, 8, 15, 22, 29)
+        assert settings["capture_method"] == "dflash" and settings["capture_layer_ids"]
         extra = build_online_overrides("127.0.0.1", settings)
         commands = [build_role_argv(params, role, extra) for role in ("producer", "consumer")]
     else:

@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Mapping
 
+from primus.backends.specforge.argument_builder import DRAFT_MIGRATION, SGLANG_SWITCHES
 from primus.backends.specforge.capture_plugin import (
     capture_server_env,
     require_capture_plugin,
@@ -29,6 +30,10 @@ def server_devices(env: Mapping[str, str], tp_size: int) -> str:
     """Select this local TP group's devices within the allocation's ROCr mask."""
     local_world = int(env.get("LOCAL_WORLD_SIZE", "1"))
     local_rank = int(env.get("LOCAL_RANK", "0"))
+    if tp_size < 1 or not 0 <= local_rank < local_world:
+        raise ValueError(
+            f"Invalid tp_size={tp_size}, LOCAL_RANK={local_rank}, LOCAL_WORLD_SIZE={local_world}"
+        )
     device_count = local_world * tp_size
     visible = env.get("CUDA_VISIBLE_DEVICES") or env.get("HIP_VISIBLE_DEVICES")
     devices = visible.split(",") if visible else [str(i) for i in range(device_count)]
@@ -75,15 +80,7 @@ def capture_server_argv(args, layers, method: str, port: int) -> list[str]:
         "--ep-size",
         str(args.sglang_ep_size),
     ]
-    for name in (
-        "trust_remote_code",
-        "sglang_disable_radix_cache",
-        "sglang_enable_nccl_nvls",
-        "sglang_enable_symm_mem",
-        "sglang_enable_torch_compile",
-        "sglang_enable_dp_attention",
-        "sglang_enable_dp_lm_head",
-    ):
+    for name in ("trust_remote_code", *SGLANG_SWITCHES):
         if getattr(args, name, False):
             argv.append("--" + name.removeprefix("sglang_").replace("_", "-"))
     return argv
@@ -129,7 +126,8 @@ def local_capture_server(args, hidden_size, layers):
             server_port=ports[3],
             start_timeout_s=900,
         )
-        env = _specforge_child_env(mooncake_env("127.0.0.1", settings, "127.0.0.1"), devices)
+        client_env = mooncake_env("127.0.0.1", settings, "127.0.0.1")
+        env = _specforge_child_env(client_env, devices)
         # The server owns its rendezvous. Inheriting torchrun's agent-store
         # flag makes Torch wait for an agent at the server's fresh TCP port.
         for key in tuple(env):
@@ -154,12 +152,26 @@ def local_capture_server(args, hidden_size, layers):
         server_env = capture_server_env(env)
         # Offline readers consume CPU tensors over loopback TCP; use host puts.
         server_env["SGLANG_SPEC_CAPTURE_GPU_PUT"] = "0"
-        server = _popen(capture_server_argv(args, layers, "dflash", ports[3]), server_env, server_log)
+        server = _popen(
+            capture_server_argv(args, layers, args.capture_method, ports[3]), server_env, server_log
+        )
         stack.callback(_kill_group, server)
         _wait_sglang("127.0.0.1", 0, settings, server, server_log)
         url = f"http://127.0.0.1:{ports[3]}"
         require_capture_plugin(url, server_log)
-        yield url, mooncake_env("127.0.0.1", settings, "127.0.0.1")
+        yield url, client_env
+
+
+def preparation_script() -> Path:
+    root = os.environ.get("SPECFORGE_ROOT")
+    if not root:
+        import specforge
+
+        root = Path(specforge.__file__).resolve().parent.parent
+    script = Path(root).resolve() / "scripts/prepare_hidden_states.py"
+    if not script.is_file():
+        raise FileNotFoundError(f"Missing {script}. Set SPECFORGE_ROOT to the SpecForge checkout.")
+    return script
 
 
 def main():
@@ -177,20 +189,26 @@ def main():
     parser.add_argument("--sglang-attention-backend", default="aiter")
     parser.add_argument("--sglang-context-length", type=int)
     parser.add_argument("--sglang-mem-fraction-static", type=float, default=0.8)
-    for name in (
-        "disable-radix-cache",
-        "enable-nccl-nvls",
-        "enable-symm-mem",
-        "enable-torch-compile",
-        "enable-dp-attention",
-        "enable-dp-lm-head",
-    ):
-        parser.add_argument("--sglang-" + name, action="store_true")
+    for name in SGLANG_SWITCHES:
+        parser.add_argument("--" + name.replace("_", "-"), action="store_true")
+    for token in sys.argv[1:]:
+        if token.split("=", 1)[0] in {"--strategy", "--draft-model-config"}:
+            parser.error(DRAFT_MIGRATION)
     args, client_args = parser.parse_known_args()
-    if any(arg.split("=")[0] in {"--server-urls", "--capture-backend"} for arg in client_args):
-        parser.error("Primus owns the SGLang capture endpoint")
-    layers, width = canonical_capture_features(Path(args.draft))
-    script = Path(os.environ.get("SPECFORGE_ROOT") or ".") / "scripts/prepare_hidden_states.py"
+    for token in client_args:
+        flag = token.split("=", 1)[0]
+        if flag.startswith("--sglang-"):
+            parser.error(f"Unsupported SGLang capture option: {flag}")
+        if flag.startswith("--") and any(
+            key.startswith(flag) for key in ("--server-urls", "--capture-backend")
+        ):
+            parser.error("Primus owns the SGLang capture endpoint")
+    script = preparation_script()
+    preset = Path(args.draft)
+    if not preset.is_absolute():
+        preset = script.parent.parent / preset
+    args.draft = str(preset)
+    layers, width, args.capture_method = canonical_capture_features(preset, args.target_model_path)
     argv = [
         str(script),
         "--draft",

@@ -30,7 +30,7 @@ RUN python -m pip install -e . --no-deps --ignore-requires-python \
 
 # Mooncake's bundled libunwind can abort on TCP client teardown when
 # resolving C++ exceptions. Use the system GCC unwinder before native imports.
-ENV LD_PRELOAD=libgcc_s.so.1
+ENV LD_PRELOAD=libgcc_s.so.1${LD_PRELOAD:+:${LD_PRELOAD}}
 
 # Older ROCm Torch forwards BACKEND as an unquoted Triton constexpr.
 # Omit the redundant TRITON selection on those builds, keeping FlexAttention.

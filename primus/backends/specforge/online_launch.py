@@ -150,9 +150,9 @@ def _model_section(params: Any, env: Optional[Mapping[str, str]] = None) -> dict
             f"{path} uses Hydra defaults and has no model section; "
             "Primus does not compose Hydra config groups"
         )
-    model = data.get("model", {})
+    model = data.get("model")
     if model is None:
-        return {}
+        model = {}
     if not isinstance(model, dict):
         raise ValueError(f"{path} model must be a mapping")
     if "draft" in data:
@@ -166,12 +166,13 @@ def _model_scalar(model: Mapping[str, Any], key: str) -> Optional[str]:
     value = model[key]
     if value in (None, "", "null"):
         return None
+    field = key if key == "draft" else f"model.{key}"
     if isinstance(value, (dict, list)):
-        raise ValueError(f"model.{key} must be a scalar")
+        raise ValueError(f"{field} must be a scalar")
     text = str(value).strip()
     if "${" in text:
         raise ValueError(
-            f"model.{key} contains an unresolved interpolation ({text}); "
+            f"{field} contains an unresolved interpolation ({text}); "
             "Primus does not compose the Hydra file"
         )
     return text
@@ -219,7 +220,7 @@ def _existing_draft_config(
         return None
     if "${" in raw:
         raise ValueError(
-            f"model.draft_model_config contains an unresolved interpolation ({raw}); "
+            f"draft or model.draft_model_config contains an unresolved interpolation ({raw}); "
             "Primus does not compose the Hydra file"
         )
     root = resolve_specforge_root(params, env=env)
@@ -304,7 +305,9 @@ def _eagle_layers_from_target_depth(num_layers: int) -> tuple[int, ...]:
     return layers
 
 
-def layer_ids_from_draft_json(path: Path, *, target_model_path: Optional[str] = None) -> tuple[int, ...]:
+def _json_capture_settings(
+    path: Path, *, target_model_path: Optional[str] = None
+) -> tuple[tuple[int, ...], str]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, TypeError) as exc:
@@ -313,30 +316,26 @@ def layer_ids_from_draft_json(path: Path, *, target_model_path: Optional[str] = 
         raise ValueError(f"{path} is not a JSON object")
     ids = _draft_layer_ids(data)
     if ids:
-        return ids
+        return ids, "eagle3" if _is_eagle_draft(data) else "dflash"
     if _is_eagle_draft(data):
-        return _eagle_layers_from_target_depth(_target_num_hidden_layers(target_model_path))
+        return _eagle_layers_from_target_depth(_target_num_hidden_layers(target_model_path)), "eagle3"
     raise ValueError(
         f"{path} does not define capture layer ids "
         "(dflash_config.target_layer_ids or eagle_config.eagle_aux_hidden_state_layer_ids)"
     )
 
 
-def resolve_capture_layer_ids(
+def resolve_capture_settings(
     params: Any,
     env: Optional[Mapping[str, str]] = None,
     target_model_path: Optional[str] = None,
     model: Optional[Mapping[str, Any]] = None,
-) -> tuple[int, ...]:
+) -> tuple[tuple[int, ...], str]:
     """Read capture layer ids from the top-level draft YAML preset or legacy JSON.
 
-    ``model.draft_model_config`` in the SpecForge Hydra file, or an override of
-    that field, names the file. DFlash-family drafts list
-    ``dflash_config.target_layer_ids``. EAGLE drafts list
-    ``eagle_config.eagle_aux_hidden_state_layer_ids``, or, when that list is
-    absent, use ``[1, num_hidden_layers // 2 - 1, num_hidden_layers - 4]`` from
-    the target ``config.json``. Online settings and environment variables do
-    not supply layer ids.
+    The top-level draft preset supplies spec_config.target_features.target_layer_ids.
+    Overrides win over recipe fields. Legacy model.draft_model_config JSON
+    uses dflash_config or eagle_config, with a target-depth fallback for EAGLE.
     """
 
     draft = _existing_draft_config(params, env=env, model=model)
@@ -346,23 +345,58 @@ def resolve_capture_layer_ids(
             "capture layer ids come from that file"
         )
     if draft.suffix.lower() in (".yml", ".yaml"):
-        return canonical_capture_features(draft)[0]
-    return layer_ids_from_draft_json(draft, target_model_path=target_model_path)
+        layers, _, method = canonical_capture_features(draft, target_model_path)
+        return layers, method
+    return _json_capture_settings(draft, target_model_path=target_model_path)
 
 
-def canonical_capture_features(path: Path) -> tuple[tuple[int, ...], int]:
-    """Read the explicit target taps and target width from a DFlash preset."""
+# SpecForge objective protocols can share a server-side capture convention.
+_CAPTURE_METHODS = {
+    "DFlashDraftModel": "dflash",
+    "DFlash2DraftModel": "dflash",
+    "DominoDraftModel": "dflash",
+    "Eagle3DraftModel": "eagle3",
+    "PEagleDraftModel": "eagle3",
+    "DSparkDraftModel": "dspark",
+    "DSpineDraftModel": "dspark",
+}
+
+
+def canonical_capture_features(path: Path, target: Optional[str] = None) -> tuple[tuple[int, ...], int, str]:
+    """Resolve explicit target taps, width and SGLang convention from a preset."""
     import yaml
 
     try:
-        features = yaml.safe_load(path.read_text(encoding="utf-8"))["spec_config"]["target_features"]
+        preset = yaml.safe_load(path.read_text(encoding="utf-8"))
+        features = preset["spec_config"]["target_features"]
         layers = _layer_id_tuple(features["target_layer_ids"])
         width = features["hidden_size"]
     except (OSError, KeyError, TypeError, yaml.YAMLError) as exc:
         raise ValueError(f"Invalid spec_config.target_features in {path}: {exc}") from exc
-    if not layers or min(layers) < 0 or type(width) is not int or width <= 0:
+    if (
+        not layers
+        or min(layers) < 0
+        or len(set(layers)) != len(layers)
+        or type(width) is not int
+        or width <= 0
+    ):
         raise ValueError(f"Invalid target_layer_ids or hidden_size in {path}")
-    return layers, width
+    architectures = preset.get("architectures")
+    if (
+        not isinstance(architectures, list)
+        or len(architectures) != 1
+        or str(architectures[0]) not in _CAPTURE_METHODS
+    ):
+        raise ValueError(f"Unsupported capture architectures in {path}: {architectures!r}")
+    if target and (Path(target) / "config.json").is_file():
+        config = json.loads((Path(target) / "config.json").read_text(encoding="utf-8"))
+        text = config.get("text_config") or config
+        depth = text.get("num_hidden_layers")
+        if isinstance(depth, int) and max(layers) >= depth:
+            raise ValueError(f"target_layer_ids in {path} exceed target depth {depth}")
+        if text.get("hidden_size", width) != width:
+            raise ValueError(f"hidden_size in {path} does not match {target}")
+    return layers, width, _CAPTURE_METHODS[architectures[0]]
 
 
 def online_settings(params: Any, env: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
@@ -417,6 +451,7 @@ def online_settings(params: Any, env: Optional[Mapping[str, str]] = None) -> dic
     extra = parse_extra_args(raw.get("sglang_extra_args"))
     if not extra:
         extra = ["--attention-backend", "aiter", "--disable-radix-cache"]
+    layers, method = resolve_capture_settings(params, environ, target_model_path=str(target), model=model)
     return {
         "single_node": single_node,
         "run_id": str(run_id).strip() if run_id else "",
@@ -436,9 +471,8 @@ def online_settings(params: Any, env: Optional[Mapping[str, str]] = None) -> dic
         "mooncake_http_port": int(raw.get("mooncake_http_port") or DEFAULT_MOONCAKE_HTTP_PORT),
         "mooncake_metrics_port": int(raw.get("mooncake_metrics_port") or DEFAULT_MOONCAKE_METRICS_PORT),
         "mooncake_lease_ttl_ms": lease_ttl,
-        "capture_layer_ids": resolve_capture_layer_ids(
-            params, environ, target_model_path=str(target), model=model
-        ),
+        "capture_layer_ids": layers,
+        "capture_method": method,
         "target_model_path": str(target),
         "sglang_extra_args": extra,
         "skip_tokenizer_init": _as_bool(
@@ -769,7 +803,7 @@ def sglang_server_argv(index: int, settings: Mapping[str, Any]) -> list[str]:
         "--chunked-prefill-size",
         "-1",
         "--speculative-algorithm",
-        "DFLASH",
+        str(settings.get("capture_method", "dflash")).upper(),
         "--enable-return-aux-hidden-states",
         "--return-aux-hidden-state-layer-ids",
         *[str(i) for i in settings["capture_layer_ids"]],
