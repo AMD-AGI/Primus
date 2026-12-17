@@ -13,6 +13,7 @@ from torch.distributed.fsdp._fully_shard import _fsdp_collectives
 
 import primus.backends.diffusion.trainers.fsdp2 as fsdp2
 import primus.backends.megatron.core.distributed.sdma_param_gather as sdma_param_gather
+import primus.core.utils.fsdp_copy_engine_gather as copy_engine_gather
 from primus.backends.diffusion.trainers.fsdp2 import FSDP2Trainer
 
 
@@ -43,7 +44,7 @@ def fake_dist(monkeypatch):
     """World of 4 ranks seen from rank 0: FSDP groups (0, 1) and (2, 3)."""
     state = {"hosts": ["a", "a", "a", "a"], "new_group_calls": []}
     fsdp2._RCCL_SDMA_GROUPS.clear()
-    monkeypatch.setattr(fsdp2, "_RCCL_SDMA_ALL_GATHER_CLS", None)
+    monkeypatch.setattr(copy_engine_gather, "_RCCL_SDMA_ALL_GATHER_CLS", None)
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda group: list(group.ranks))
 
@@ -134,10 +135,18 @@ def test_rccl_all_gather_runs_on_its_own_group(monkeypatch):
             calls.append((group, async_op))
 
     monkeypatch.setattr(_fsdp_collectives, "SymmMemAllGather", FakeSymmMemAllGather, raising=False)
-    monkeypatch.setattr(fsdp2, "_RCCL_SDMA_ALL_GATHER_CLS", None)
+    # The cache lives in the common module that the trainer imports these names from.
+    monkeypatch.setattr(copy_engine_gather, "_RCCL_SDMA_ALL_GATHER_CLS", None)
     comm = fsdp2._rccl_sdma_all_gather("twin")
     comm("out", "in", "fsdp-mesh-group", True)
     assert calls == [("twin", True)]
+
+
+def test_trainer_and_common_module_share_the_twin_groups():
+    """The trainer's names are the common module's, so both backends see one set of twin groups."""
+    assert fsdp2._RCCL_SDMA_GROUPS is copy_engine_gather._RCCL_SDMA_GROUPS
+    assert fsdp2._prepare_rccl_sdma_groups is copy_engine_gather._prepare_rccl_sdma_groups
+    assert fsdp2._CopyEngineAllGather is copy_engine_gather._CopyEngineAllGather
 
 
 def test_sdma_fallback_warns_once_per_reason(monkeypatch):
