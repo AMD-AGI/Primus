@@ -77,7 +77,7 @@ dot precision because ROCm Triton rejects TF32 on MI355X. The build checks
 the expected source patterns so upstream changes trigger a review.
 
 The December 15 images use SGLang 1.0.0 on ROCm 7.2.0 for MI30x and MI35x.
-The MI35x build passed a single-node Qwen3.5-4B DFlash smoke test on two
+The earlier MI35x build with SpecForge `c08d14d3` passed a single-node Qwen3.5-4B DFlash smoke test on two
 MI355X GPUs. Fresh offline capture retained all 48 examples, and the online
 producer captured 48 prompts without failures. Offline and online training each
 saved a step-2 checkpoint with finite draft weights. This check covers neither

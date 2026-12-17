@@ -2,7 +2,7 @@
   "sglang_repository": "lmsysorg/sglang-rocm",
   "sglang_version": "1.0.0",
   "rocm_tag": "rocm720",
-  "specforge_ref": "c08d14d3ff105d7dc0ba170c68a8a83ffe73b7f9",
+  "specforge_ref": "d61569652397788c46ee0ebdb0424f0af83efe69",
   "variants": {
     "mi30x": "sha256:fc7bd08c1073e753ca10179a6a13dfa651c51e8e2d963996ff110edd883de838",
     "mi35x": "sha256:debaa052d2d524f11bc5316659734feb148fdfb184ef5203b18d398c87f37a05"
