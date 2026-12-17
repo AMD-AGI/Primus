@@ -536,6 +536,15 @@ only while its solution index still names the kernel it was tuned with (the file
 hipBLASLt commit and ROCm version), so other builds and shapes fall back to its default. With Primus's
 own tuning flow (`PRIMUS_HIPBLASLT_TUNING=1`, see `examples/README.md`) the launcher sets no default.
 
+The directory also has the file of hipBLASLt 702906f4c (ROCm 10.4.0a20261215),
+`hipblaslt_tuning/minimax_m3-gfx1250-hipblaslt_702906f4c-rocm_10.4.0a20261215.txt`: 25 rows, the shapes
+of the file above for which a kernel other than that build's own choice is at least 3% faster when the
+GEMM is benchmarked alone. On an image with that build Primus uses it in place of the launcher's default
+(`hipblaslt_tuning_match_build`, `docs/03-configuration-reference/megatron-parameters.md`), and the log
+line `[Patch:megatron.env.hipblaslt_tuning_match_build]` names it. One GPU, 4 layers, GBS 8, against
+hipBLASLt's own choice, in tokens/s/GPU: MiniMax-M3 105,007 -> 108,013 (+2.9%) in BF16 and 122,376 ->
+125,308 (+2.4%) in MXFP8, MiniMax-M3.1-Flash 102,059 -> 105,830 (+3.7%) and 118,058 -> 122,426 (+3.7%).
+
 The file was made by logging the GEMMs of a short one-GPU run with `HIPBLASLT_LOG_MASK=32`, once
 without and once with `--gradient_accumulation_fusion True`, and searching them with
 `examples/megatron/guides/offline_tune/offline_tune_gemm.py` and a `hipblaslt-bench` built as in the
