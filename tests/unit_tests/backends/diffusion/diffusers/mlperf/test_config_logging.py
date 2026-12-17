@@ -134,7 +134,9 @@ def test_lowest_precisions_are_derived_from_the_run_options(linear, attn, bf16_a
 def test_an_mxfp4_backward_makes_mxfp4_the_lowest_linear_precision():
     got = ml.derived_precisions("mxfp6", "flash", True, "float32", "mxfp4")
     assert got["linear"] == "mxfp4" and set(got.values()) <= ml.ALLOWED_NUMERICAL_PRECISIONS
-    assert {"mxfp6_backward", "mxfp6_backend"} <= ml.UNDERSTOOD_KEYS["primus_diffusion_precision"]
+    assert {"mxfp6_backward", "mxfp6_backend", "mxfp6_fprop_weight"} <= ml.UNDERSTOOD_KEYS[
+        "primus_diffusion_precision"
+    ]
 
 
 @pytest.mark.parametrize(

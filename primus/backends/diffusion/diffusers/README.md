@@ -802,6 +802,7 @@ primus_diffusion_precision:
   fp8_format: e4m3         # fp8 and mxfp8: e4m3 (default) | e5m2 | hybrid
   mxfp4_backward: fp8      # mxfp4: mxfp4 (default) | fp8 | bf16 (precision of both backward GEMMs)
   mxfp6_backward: mxfp4    # mxfp6: mxfp6 (default) | mxfp4 (MXFP6 forward, MXFP4 backward)
+  mxfp6_fprop_weight: mxfp6 # mxfp6: mxfp6 (default, A6W6 forward) | mxfp4 (A6W4 forward: MXFP6 activation by MXFP4 weight; needs mxfp6_backward: mxfp4)
   mxfp6_backend: default   # mxfp6: default | flydsl | aiter | flydsl_hybrid (Float6QuantConfig.default_backend)
   mxfp4_sensitive_layers: true   # optional band of first/last blocks kept above MXFP4
   mxfp4_sensitive_start: 2       # (mxfp4_sensitive_end: 8, mxfp4_sensitive_precision: tw_fp8 | bf16)
@@ -829,6 +830,21 @@ mxfp4, `mxfp4_sensitive_*` and `mxfp4_preshuffle` are refused when set (any valu
 `mxfp4_gradient_sr: true`, whatever `mxfp6_backward` is; an fp16 model or fp16 autocast is refused at setup (`gemm_fp6`
 returns bf16 only). A change of `mxfp6_backend` on resume does not warn (it changes no bits).
 The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` when `mxfp6_backward: mxfp4`.
+
+`mxfp6_fprop_weight: mxfp4` (default `mxfp6`, the A6W6 forward and the config above, byte for byte) is the A6W4 forward of every
+`mxfp6` linear: an MXFP6 activation by an MXFP4 weight, both on Turbo's 16-point Hadamard along K. It sets
+`Float6QuantConfig.fprop_weight_format = E2M1_X2` and nothing else (the Hadamard is part of Turbo's recipe, there is no knob; the
+numerics are Turbo's `gemm_fp6`). The recipe's backward is MXFP4 on the same Hadamard, so the key needs `mxfp6_backward: mxfp4`.
+Refused at setup, naming the key, rather than run in another recipe: `mxfp6_backward` other than `mxfp4`; `mxfp6_backend` other than
+`default` / `flydsl` (the A6W4 GEMMs are FlyDSL kernels); `primus_diffusion_flux.fused_mlp`, `fused_single_mlp` and
+`fused_single_act_pack` (Turbo's `mlp_fp6` / `mlp_proj_fp6` have no A6W4 forward yet); `mxfp6_prequant_gather` (no A6W4 planes in the
+pre-quantized gather yet); no `mxfp6` linear; a Primus-Turbo whose `Float6QuantConfig` has no `fprop_weight_format` field (a feature
+check on the dataclass, never on the version number). Turbo's A6W4 operand rules need `in_features` (the forward's K) a multiple of 1024 and
+`out_features` a multiple of 256: a linear the MXFP6 recipe takes (256-aligned) but A6W4 cannot is refused with its name, not left in A6W6. All
+Flux block linears fit (K is 3072, 12288 or 15360). Every `mxfp6` linear gets the A6W4 forward, text stream included; a group in another
+mode keeps its own. The setup check runs the A6W4 GEMM once (K = 1024). A checkpoint of an A6W4 run records the key and a resume under
+another value warns; the state of a default run is unchanged. The MLPerf disclosure is unchanged (the key needs the MXFP4 backward,
+which already makes `mxfp4` the lowest linear precision).
 
 `mxfp6_prequant_gather: true` (default false) changes what FSDP2 gathers for the `mxfp6` linears of the wrap units: each rank packs
 its own weight shard on the all-gather copy-in stream (Turbo's `ops.mxfp6_prequant`: the MXFP6 forward pack and the MXFP4 dgrad

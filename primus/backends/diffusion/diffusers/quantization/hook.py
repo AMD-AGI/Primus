@@ -38,6 +38,27 @@ def _aligned(linear, multiple: int) -> bool:
     return linear.in_features % multiple == 0 and linear.out_features % multiple == 0
 
 
+def _a6w4_chooser(p: prec.Precision, choice, multiple: int) -> Chooser:
+    """The chooser of an ``mxfp6`` linear with ``mxfp6_fprop_weight: mxfp4`` (the A6W4 forward). A linear the MXFP6 recipe
+    cannot take (not 256-aligned) is kept, as it is there. One the MXFP6 recipe takes but A6W4 cannot (``in_features`` not a
+    multiple of 1024) is refused: it would otherwise run A6W6, or stay bf16, inside a run that asks for A6W4.
+    """
+    in_multiple = p.in_feature_multiple()
+
+    def choose(name, lin):
+        if not _aligned(lin, multiple):
+            return None
+        if lin.in_features % in_multiple:
+            raise ValueError(
+                f"{prec.SECTION}.mxfp6_fprop_weight=mxfp4: {name} (in_features={lin.in_features}, out_features="
+                f"{lin.out_features}) cannot run the A6W4 forward: in_features must be a multiple of {in_multiple}. "
+                "Put the linear in another mode with a groups entry, or use mxfp6_fprop_weight: mxfp6"
+            )
+        return choice
+
+    return choose
+
+
 def make_chooser(p: prec.Precision, backend: Any, linear_names) -> Chooser:
     """Decide per linear: the mode's low-precision linear if its GEMM shapes are aligned, else keep it."""
     multiple = p.feature_multiple()
@@ -47,6 +68,8 @@ def make_chooser(p: prec.Precision, backend: Any, linear_names) -> Chooser:
 
     if p.linear == "mxfp6":
         choice = ("mxfp6", backend.fp6(p))
+        if p.mxfp6_fprop_weight == "mxfp4":
+            return _a6w4_chooser(p, choice, multiple)
         return lambda name, lin: choice if _aligned(lin, multiple) else None
 
     main = ("mxfp4", backend.fp4(p))
@@ -156,7 +179,8 @@ def apply_precision(model: Any, p: prec.Precision, backend: Any) -> SwapReport:
                     n,
                     list_name,
                 )
-    logger.info("[precision] %s on %s: %s", p.linear, type(model).__name__, report.summary())
+    recipe = " (A6W4 forward: mxfp6_fprop_weight=mxfp4)" if p.mxfp6_fprop_weight != "mxfp6" else ""
+    logger.info("[precision] %s%s on %s: %s", p.linear, recipe, type(model).__name__, report.summary())
     if report.total == 0:
         logger.warning(
             "[precision] linear=%s but no linear was swapped; check quant_filters() and alignment (%d)",
