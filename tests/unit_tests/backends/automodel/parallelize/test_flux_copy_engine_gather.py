@@ -19,6 +19,7 @@ import pytest
 
 from primus.backends.automodel.models.flux import copy_engine_gather as gather
 from primus.backends.automodel.models.flux import parallelize as flux
+from primus.core.utils import fsdp_copy_engine_gather as common
 from tests.unit_tests.backends.automodel.parallelize._support import (
     FakeMeshContext,
     install_stub_automodel,
@@ -29,12 +30,19 @@ FSDP_MODULES = DUAL_BLOCKS + SINGLE_BLOCKS + 1  # every block, then the root
 
 
 class FakeFSDPModule:
-    def __init__(self, groups=1):
+    def __init__(self, groups=1, prefetch=None, backward_prefetch=None):
         self.calls = []
         self._groups = [types.SimpleNamespace(_all_gather_process_group=f"pg{i}") for i in range(groups)]
+        self._prefetch = prefetch
+        self._backward_prefetch = backward_prefetch
 
     def _get_fsdp_state(self):
-        return types.SimpleNamespace(_fsdp_param_groups=self._groups)
+        state = types.SimpleNamespace(_fsdp_param_groups=self._groups)
+        if self._prefetch is not None:
+            state._states_to_forward_prefetch = self._prefetch
+        if self._backward_prefetch is not None:
+            state._states_to_backward_prefetch = self._backward_prefetch
+        return state
 
     def set_custom_all_gather(self, comm):
         self.calls.append(comm)
@@ -75,6 +83,9 @@ def stubs(monkeypatch):
         gather, "_symm_all_gather", lambda group: made.append(("symm", group)) or ("symm", group)
     )
     monkeypatch.setattr(gather, "_reported_fallbacks", set())
+    # The shared symmetric-buffer ring is process-wide state: give each test a fresh one.
+    monkeypatch.setattr(common, "_SYMM_RING_SIZE", common._SYMM_RING_MIN)
+    monkeypatch.setattr(common, "_SYMM_RINGS", {})
     return made
 
 
@@ -124,6 +135,18 @@ class TestSidecar:
         else:
             assert all(m.calls[0] == "copy-comm" for m in model.fsdp_modules())
         assert install_line(caplog) == f"{gather.LOG_PREFIX} installed on 58 of 58 FSDP modules ({impl})"
+
+    @pytest.mark.parametrize("reshard, slots", [(True, 5), (False, 3)])
+    def test_the_sidecar_passes_the_configured_reshard_setting(
+        self, automodel, set_option, stubs, reshard, slots
+    ):
+        set_option(gather.KEY, "symm")
+        flux.install()
+        model = FakeFlux()
+        model.blocks["transformer_blocks.0"]._backward_prefetch = ["b"] * 3
+        context = FakeMeshContext(strategy_config=types.SimpleNamespace(reshard_after_forward=reshard))
+        automodel.registry["FluxTransformer2DModel"].parallelize(model, context)
+        assert common._SYMM_RING_SIZE == slots
 
     @pytest.mark.parametrize("value", ["auto", "sym", "2"])
     def test_a_misspelt_value_stops_the_run_from_the_install_path(self, automodel, set_option, value):
@@ -175,6 +198,56 @@ class TestInstall:
             "; not on 1: set_custom_all_gather failed: "
             "set_custom_all_gather is not supported with multiple param groups (<root>)"
         )
+
+    def test_symm_without_explicit_prefetch_keeps_three_ring_slots(self, stubs, caplog):
+        with caplog.at_level(logging.INFO):
+            gather.install(FakeFlux(), "symm")
+        assert common._SYMM_RING_SIZE == 3
+        assert "symmetric-buffer ring" not in caplog.text
+
+    def test_symm_sizes_the_ring_from_the_deepest_forward_prefetch_chain(self, stubs, caplog):
+        model = FakeFlux()
+        model.blocks["transformer_blocks.0"]._prefetch = ["next", "next-but-one"]
+        model.blocks["transformer_blocks.1"]._prefetch = ["next"]
+        with caplog.at_level(logging.INFO):
+            gather.install(model, "symm")
+        assert common._SYMM_RING_SIZE == 4
+        assert f"{gather.LOG_PREFIX} symmetric-buffer ring of 4 slots" in caplog.text
+
+    @pytest.mark.parametrize(
+        "forward, backward, reshard, slots",
+        [
+            (2, None, False, 4),  # forward prefetch only
+            (2, None, True, 4),
+            (2, 3, True, 5),  # backward deeper and it gathers: the ring grows
+            (2, 3, None, 5),  # AutoModel's per-layer heuristic re-gathers too
+            (2, 3, False, 4),  # backward deeper but nothing gathers in it: unchanged
+            (3, 2, True, 5),  # forward deeper: unchanged by the backward
+            (None, None, True, 3),  # no attribute recorded: depth 0, three slots
+            (None, None, False, 3),
+        ],
+    )
+    def test_symm_ring_covers_the_deeper_prefetch_that_gathers(
+        self, stubs, caplog, forward, backward, reshard, slots
+    ):
+        model = FakeFlux()
+        block = model.blocks["transformer_blocks.0"]
+        if forward is not None:
+            block._prefetch = ["f"] * forward
+        if backward is not None:
+            block._backward_prefetch = ["b"] * backward
+        with caplog.at_level(logging.INFO):
+            gather.install(model, "symm", reshard_after_forward=reshard)
+        assert common._SYMM_RING_SIZE == slots
+
+    def test_regathers_in_backward_follows_the_reshard_setting(self):
+        assert [gather.regathers_in_backward(v) for v in (False, True, None, 2)] == [False, True, True, True]
+
+    def test_copy_does_not_touch_the_ring(self, stubs):
+        model = FakeFlux()
+        model.blocks["transformer_blocks.0"]._prefetch = ["a", "b", "c"]
+        gather.install(model, "copy")
+        assert common._SYMM_RING_SIZE == 3
 
     def test_only_rank_0_logs_the_install_line(self, stubs, monkeypatch, caplog):
         monkeypatch.setattr(gather, "_rank", lambda: 3)

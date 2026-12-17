@@ -46,6 +46,7 @@ from primus.core.utils.fsdp_copy_engine_gather import (  # noqa: F401
     _prepare_rccl_sdma_groups,
     _rccl_sdma_all_gather,
     _sdma_all_gather,
+    reserve_symm_ring_depth,
 )
 
 from .base import BaseWanTrainer
@@ -396,6 +397,8 @@ class FSDP2Trainer(BaseWanTrainer):
             import os as _os
 
             _depth = max(1, int(_os.environ.get("FLUX_FSDP_FWD_PREFETCH", "1") or 1))
+            # The symmetric-buffer ring of the copy-engine all-gather needs depth + 2 slots.
+            reserve_symm_ring_depth(_depth)
             for _i, cur in enumerate(fwd_order[:-1]):
                 cur.set_modules_to_forward_prefetch(fwd_order[_i + 1 : _i + 1 + _depth])
             if self.rank == 0:

@@ -37,6 +37,13 @@ WHAT (NO AutoModel fork):
   line starting ``[PrimusFluxCopyEngineGather] FALLBACK``. Nothing predicts a
   fallback at install: the gather reports its reasons at its first call, and the
   ``symm`` implementation needs no Primus-Turbo module at all.
+
+  The ``symm`` implementation gathers into a shared ring of symmetric buffers, and a slot may be reused
+  only after FSDP has copied out of it. ``install`` sizes the ring from the explicit prefetch upstream
+  chained: the forward prefetch depth, and, when the backward gathers again
+  (``fsdp.reshard_after_forward`` true or unset), the backward prefetch depth if that is deeper; the ring
+  has that depth plus 2 slots, and at least 3. With ``reshard_after_forward: false`` the backward gathers
+  nothing and only the forward prefetch counts.
 """
 from __future__ import annotations
 
@@ -185,6 +192,49 @@ def _names(names: List[str]) -> str:
     return shown if len(names) <= _NAMES_SHOWN else f"{shown} and {len(names) - _NAMES_SHOWN} more"
 
 
+def regathers_in_backward(reshard_after_forward) -> bool:
+    """Whether FSDP2 all-gathers a block's weights again in the backward, from ``fsdp.reshard_after_forward``.
+
+    ``False`` keeps the gathered weights through the backward (ZeRO-2), so the backward gathers nothing.
+    ``True``, an int, or ``None`` (AutoModel's per-layer heuristic, which reshards all but the last
+    layer) re-gather. No per-module signal is read from FSDP2's own state, because that is a private,
+    version-dependent attribute: an unknown value is treated as re-gathering, which only enlarges the ring.
+    """
+    return reshard_after_forward is None or bool(reshard_after_forward)
+
+
+def _prefetch_depth(modules, backward: bool) -> int:
+    """The deepest explicit prefetch set on any of the FSDP ``modules``: forward always, and the backward's
+    too when ``backward`` says the backward gathers. 0 when none is set, or when torch does not record it."""
+    attrs = ["_states_to_forward_prefetch"]
+    if backward:
+        attrs.append("_states_to_backward_prefetch")
+    depths = (
+        len(getattr(module._get_fsdp_state(), attr, None) or ()) for module in modules for attr in attrs
+    )
+    return max(depths, default=0)
+
+
+def _reserve_ring_for_prefetch(modules, backward: bool = True) -> None:
+    """Size the shared symmetric-buffer ring for the explicit prefetch upstream's parallelize chained.
+
+    ``install`` runs after it, and before any all-gather, so the chain is set and the ring is still empty.
+    ``backward`` is whether the backward gathers again (``regathers_in_backward``); when it does, its
+    prefetch can have as many gathers in flight as the forward's, so the deeper of the two sets the ring.
+    """
+    from primus.core.utils import fsdp_copy_engine_gather as common
+
+    depth = _prefetch_depth(modules, backward)
+    size = common.reserve_symm_ring_depth(depth)
+    if size > common._SYMM_RING_MIN:
+        logger.info(
+            "%s symmetric-buffer ring of %d slots, for explicit prefetch depth %d",
+            LOG_PREFIX,
+            size,
+            depth,
+        )
+
+
 def install_line(impl: str, installed: int, total: int, skipped: Dict[str, List[str]]) -> str:
     line = f"{LOG_PREFIX} installed on {installed} of {total} FSDP modules ({impl})"
     count = sum(len(names) for names in skipped.values())
@@ -194,11 +244,15 @@ def install_line(impl: str, installed: int, total: int, skipped: Dict[str, List[
     return line
 
 
-def install(model, impl: str, prefixes: Sequence[str] = ()) -> Tuple[int, int, Dict[str, List[str]]]:
+def install(
+    model, impl: str, prefixes: Sequence[str] = (), reshard_after_forward=None
+) -> Tuple[int, int, Dict[str, List[str]]]:
     """Give every selected FSDP module of ``model`` the copy-engine all-gather ``impl``.
 
     Collective: every rank must call it on the same model, as FSDP itself requires. Returns the
     number installed, the number of FSDP modules, and the skipped module names by reason.
+    ``reshard_after_forward`` is the FSDP setting the model was sharded with; it decides whether the
+    ``symm`` ring also covers the backward prefetch (see ``regathers_in_backward``).
     """
     if impl not in IMPLS:
         raise ValueError(f"{KEY} must be one of {IMPLS}, got {impl!r}")
@@ -216,6 +270,11 @@ def install(model, impl: str, prefixes: Sequence[str] = ()) -> Tuple[int, int, D
             skipped.setdefault(reason, []).append(label)
             continue
         targets.append((label, module, groups[0]._all_gather_process_group))
+
+    if impl == "symm" and targets:
+        _reserve_ring_for_prefetch(
+            [module for _, module in modules], regathers_in_backward(reshard_after_forward)
+        )
 
     installed = 0
     for label, module, group in targets:

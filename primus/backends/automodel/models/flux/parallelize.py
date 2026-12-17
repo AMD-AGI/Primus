@@ -51,7 +51,12 @@ def _build(base):
             def parallelize(self, model, mesh_context, /):
                 parallelized = super().parallelize(model, mesh_context)
                 target = model if parallelized is None else parallelized
-                copy_engine_gather.install(target, gather_impl, gather_prefixes)
+                copy_engine_gather.install(
+                    target,
+                    gather_impl,
+                    gather_prefixes,
+                    getattr(getattr(mesh_context, "strategy_config", None), "reshard_after_forward", None),
+                )
                 return parallelized
 
         sidecar_cls = PrimusFluxCopyEngineGather

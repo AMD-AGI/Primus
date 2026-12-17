@@ -90,6 +90,17 @@ else:
 _RCCL_SDMA_GROUPS: dict[tuple[int, ...], tuple[dist.ProcessGroup, bool]] = {}
 _RCCL_SDMA_ALL_GATHER_CLS = None
 
+# Output buffers of the RCCL copy-engine all-gather, shared by every FSDP module:
+# (twin group, output size, dtype, device) -> the ring's symmetric buffers, and the next slot.
+# FSDP2 issues all-gather k + 1 once the copy-out of all-gather k - 1 is done, and all-gather k + 1 + d
+# with d explicit forward prefetches chained, so a slot is reused only after FSDP has copied out of it when
+# the ring has d + 2 slots, and at least 3 (implicit prefetch only). A caller that chains explicit forward
+# prefetch to depth d must call ``reserve_symm_ring_depth(d)`` before the first all-gather.
+_SYMM_RING_MIN = 3
+_SYMM_RING_SIZE = _SYMM_RING_MIN
+_SYMM_RINGS: dict[tuple, list[torch.Tensor]] = {}
+_SYMM_RING_NEXT: dict[tuple, int] = {}
+
 
 class _DefaultGroupUnbound:
     """Clear the default group's bound device inside the block, and put it back after.
@@ -180,6 +191,26 @@ def _prepare_rccl_sdma_groups(fsdp_group: dist.ProcessGroup) -> None:
             _RCCL_SDMA_GROUPS[group_ranks] = (group, spans_nodes)
 
 
+def reserve_symm_ring_depth(depth: int) -> int:
+    """Size the symmetric-buffer ring for explicit forward prefetch chained to ``depth``.
+
+    The ring gets ``depth + 2`` slots when that is more than it has, and never shrinks (minimum 3). Returns
+    the ring size. Raises ``RuntimeError`` if a ring was already allocated, since a ring in use with fewer
+    slots than needed could already have handed one slot to two gathers: call this before any all-gather.
+    """
+    global _SYMM_RING_SIZE
+    needed = max(_SYMM_RING_MIN, int(depth) + 2)
+    if needed > _SYMM_RING_SIZE:
+        if _SYMM_RINGS:
+            raise RuntimeError(
+                f"The copy-engine all-gather ring was allocated with {_SYMM_RING_SIZE} slots before "
+                f"explicit forward prefetch depth {depth} asked for {needed}; reserve the depth before "
+                "the first all-gather."
+            )
+        _SYMM_RING_SIZE = needed
+    return _SYMM_RING_SIZE
+
+
 def _rccl_sdma_all_gather(group: dist.ProcessGroup):
     """SymmMemAllGather that runs on ``group`` instead of the group FSDP passes in."""
     global _RCCL_SDMA_ALL_GATHER_CLS
@@ -189,6 +220,21 @@ def _rccl_sdma_all_gather(group: dist.ProcessGroup):
         )
 
         class _RcclSdmaAllGather(SymmMemAllGather):
+            def allocate(self, size, *, dtype, device):
+                # torch draws every output from the symmetric pool, and the first rendezvous of a
+                # new pool segment is collective and host-blocking. Whether a rank reuses a freed
+                # block or grows the pool depends on how far its GPU has got, so ranks can disagree:
+                # one waits in the rendezvous while another, a gather ahead, waits on its GPU for
+                # that rank. Ring buffers are made at the same call on every rank and never freed,
+                # so each is registered once, in step.
+                key = (getattr(self._group, "group_name", self._group), tuple(size), dtype, str(device))
+                ring = _SYMM_RINGS.setdefault(key, [])
+                slot = _SYMM_RING_NEXT.get(key, 0)
+                if slot == len(ring):
+                    ring.append(super().allocate(size, dtype=dtype, device=device))
+                _SYMM_RING_NEXT[key] = (slot + 1) % _SYMM_RING_SIZE
+                return ring[slot]
+
             def __call__(self, output_tensor, input_tensor, group, async_op=False):
                 # FSDP passes its mesh group; self._group has the same ranks in the same order.
                 del group

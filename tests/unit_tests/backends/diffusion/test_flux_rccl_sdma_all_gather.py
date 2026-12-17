@@ -215,6 +215,83 @@ def test_rccl_all_gather_runs_on_its_own_group(monkeypatch):
     assert calls == [("twin", True)]
 
 
+def test_rccl_all_gather_outputs_come_from_one_shared_ring_per_size(monkeypatch):
+    made = []
+
+    class FakeSymmMemAllGather:
+        def __init__(self, group, backend):
+            self._group = group
+
+        def allocate(self, size, *, dtype, device):
+            made.append(size)
+            return f"buf{len(made) - 1}"
+
+    monkeypatch.setattr(_fsdp_collectives, "SymmMemAllGather", FakeSymmMemAllGather, raising=False)
+    monkeypatch.setattr(copy_engine_gather, "_RCCL_SDMA_ALL_GATHER_CLS", None)
+    monkeypatch.setattr(copy_engine_gather, "_SYMM_RINGS", {})
+    monkeypatch.setattr(copy_engine_gather, "_SYMM_RING_NEXT", {})
+    # Two FSDP modules of the same size share the ring; the base allocator runs once per slot.
+    first, second = fsdp2._rccl_sdma_all_gather("twin"), fsdp2._rccl_sdma_all_gather("twin")
+    got = [(first if i % 2 == 0 else second).allocate((8,), dtype="bf16", device="cuda:0") for i in range(7)]
+    assert got == ["buf0", "buf1", "buf2", "buf0", "buf1", "buf2", "buf0"]
+    assert made == [(8,), (8,), (8,)]
+    # Another size has its own ring.
+    assert first.allocate((4,), dtype="bf16", device="cuda:0") == "buf3"
+    assert first.allocate((8,), dtype="bf16", device="cuda:0") == "buf1"
+
+
+@pytest.fixture
+def fresh_ring(monkeypatch):
+    monkeypatch.setattr(copy_engine_gather, "_SYMM_RING_SIZE", copy_engine_gather._SYMM_RING_MIN)
+    monkeypatch.setattr(copy_engine_gather, "_SYMM_RINGS", {})
+    monkeypatch.setattr(copy_engine_gather, "_SYMM_RING_NEXT", {})
+
+
+def test_the_ring_has_three_slots_by_default(fresh_ring):
+    assert copy_engine_gather._SYMM_RING_SIZE == 3
+
+
+@pytest.mark.parametrize("depth, size", [(0, 3), (1, 3), (2, 4), (4, 6)])
+def test_reserve_symm_ring_depth_sizes_the_ring_to_depth_plus_two_with_a_minimum_of_three(
+    fresh_ring, depth, size
+):
+    assert copy_engine_gather.reserve_symm_ring_depth(depth) == size
+    assert copy_engine_gather._SYMM_RING_SIZE == size
+
+
+def test_reserve_symm_ring_depth_never_shrinks_the_ring(fresh_ring):
+    copy_engine_gather.reserve_symm_ring_depth(3)
+    assert copy_engine_gather.reserve_symm_ring_depth(1) == 5
+
+
+def test_a_deeper_ring_gives_each_gather_its_own_slot_for_depth_plus_two_gathers(fresh_ring, monkeypatch):
+    made = []
+
+    class FakeSymmMemAllGather:
+        def __init__(self, group, backend):
+            self._group = group
+
+        def allocate(self, size, *, dtype, device):
+            made.append(size)
+            return f"buf{len(made) - 1}"
+
+    monkeypatch.setattr(_fsdp_collectives, "SymmMemAllGather", FakeSymmMemAllGather, raising=False)
+    monkeypatch.setattr(copy_engine_gather, "_RCCL_SDMA_ALL_GATHER_CLS", None)
+    copy_engine_gather.reserve_symm_ring_depth(2)
+    comm = fsdp2._rccl_sdma_all_gather("twin")
+    got = [comm.allocate((8,), dtype="bf16", device="cuda:0") for _ in range(5)]
+    assert got == ["buf0", "buf1", "buf2", "buf3", "buf0"]
+
+
+def test_reserve_symm_ring_depth_after_a_ring_was_allocated_with_fewer_slots_raises(fresh_ring):
+    copy_engine_gather._SYMM_RINGS[("group", (8,), "bf16", "cuda:0")] = ["buf0", "buf1", "buf2"]
+    with pytest.raises(RuntimeError, match="before the first all-gather"):
+        copy_engine_gather.reserve_symm_ring_depth(2)
+    assert copy_engine_gather._SYMM_RING_SIZE == 3
+    # A depth the ring already covers is not an error.
+    assert copy_engine_gather.reserve_symm_ring_depth(1) == 3
+
+
 def test_trainer_and_common_module_share_the_twin_groups():
     """The trainer's names are the common module's, so both backends see one set of twin groups."""
     assert fsdp2._RCCL_SDMA_GROUPS is copy_engine_gather._RCCL_SDMA_GROUPS
