@@ -32,6 +32,8 @@ WHAT (NO diffusers / AutoModel fork):
     those linears' outputs (``models/wan/kept_linear.py``), and
     ``primus_perf.wan_ac_keep_ffn_down_fused`` the output of the fused FFN
     down-projection + gated residual (``models/wan/ffn_down_fused.py``).
+    ``primus_wan.ac_wrap_blocks: N`` checkpoints only the first N blocks (the
+    rest keep all their activations); unset or 0 checkpoints every block.
   * ``reshard_after_forward`` is supplied to the parent's per-block sharding call
     when the parent does not pass it. Once upstream passes it, this finds nothing
     to fill, logs that, and can be deleted. The root ``fully_shard`` keeps
@@ -129,6 +131,7 @@ def _build(base):
             helpers = ac.upstream_helpers()
             if helpers.is_selective_activation_checkpointing(value):
                 _warn_ignored_keeps("activation checkpointing is selective")
+                _warn_ignored_wrap("activation checkpointing is selective")
                 device_mesh = kwargs.get("device_mesh", args[0] if args else None)
                 tp_size = sidecar.tensor_parallel_size(device_mesh, kwargs.get("tp_mesh_name", "tp"))
                 if tp_size > 1:
@@ -155,6 +158,7 @@ def _build(base):
                         f"primus_wan.ac_keep_self_attention is ignored and {base.__name__} runs full activation "
                         "checkpointing",
                     )
+                    _warn_ignored_wrap("tensor parallelism is on")
                 else:
                     extra_ops = ()
                     ffn_up = options.flag("primus_wan.ac_keep_ffn_up")
@@ -174,16 +178,48 @@ def _build(base):
                                 _LOG_PREFIX,
                             )
                     ac.apply_keeping_self_attention(
-                        helpers, model, _WAN_BLOCK_ATTRS, log_prefix=_LOG_PREFIX, extra_ops=extra_ops
+                        helpers,
+                        model,
+                        _WAN_BLOCK_ATTRS,
+                        log_prefix=_LOG_PREFIX,
+                        extra_ops=extra_ops,
+                        wrap_blocks=wrap_blocks(),
                     )
                     value = False
             else:
                 _warn_ignored_keeps("activation checkpointing is off" if not value else None)
+                _warn_ignored_wrap(
+                    "activation checkpointing is off"
+                    if not value
+                    else "it needs full activation checkpointing with primus_wan.ac_keep_self_attention"
+                )
             kwargs["activation_checkpointing"] = value
             with _forwarding_reshard(base, kwargs.get(_RESHARD_ARG)):
                 return super()._apply(model, *args, **kwargs)
 
     return PrimusWanParallelizer
+
+
+def wrap_blocks():
+    """``primus_wan.ac_wrap_blocks``: how many leading blocks to checkpoint, or ``None`` for every block.
+
+    Unset and 0 both mean every block. A negative value raises here; a value above the number of blocks
+    raises where the blocks are counted (``activation_checkpointing.apply_keeping_self_attention``).
+    """
+    value = options.integer("primus_wan.ac_wrap_blocks", None)
+    if value is None or value == 0:
+        return None
+    if value < 0:
+        raise ValueError(
+            f"primus_wan.ac_wrap_blocks must be 0 (every block) or a positive integer, got {value!r}"
+        )
+    return value
+
+
+def _warn_ignored_wrap(reason: str) -> None:
+    """Warn that ``primus_wan.ac_wrap_blocks`` is set but this checkpointing mode does not apply it."""
+    if wrap_blocks() is not None:
+        logger.warning("%s primus_wan.ac_wrap_blocks ignored: %s.", _LOG_PREFIX, reason)
 
 
 _KEEP_FLAGS = (

@@ -56,7 +56,7 @@ WHY FULL AC CAN KEEP THE SELF-ATTENTION OUTPUT (apply_keeping_self_attention):
 from __future__ import annotations
 
 import logging
-from typing import Any, List, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -339,9 +339,15 @@ def apply_keeping_self_attention(
     *,
     log_prefix: str,
     extra_ops: Sequence[str] = (),
+    wrap_blocks: Optional[int] = None,
 ) -> Tuple[str, int]:
     """Full activation checkpointing of every block, keeping the self-attention outputs (see the module
     docstring) and those of ``extra_ops``.
+
+    ``wrap_blocks`` (default ``None``: every block, the behaviour and log line of a build without the setting)
+    wraps only the first ``wrap_blocks`` blocks, counted over ``block_attrs`` in order; the rest stay plain
+    and keep all their activations. It must be between 1 and the number of blocks: anything else raises
+    ``ValueError`` before any block is touched.
 
     The wrappers are plain ones, so AutoModel's per-layer compile compiles the block inside each (as under full
     AC) and the policy runs on the checkpoint around it: the compiled block still calls the attention op through
@@ -363,10 +369,19 @@ def apply_keeping_self_attention(
             ", ".join(block_attrs),
         )
         return MODE_NO_BLOCKS, 0
+    total = sum(len(block_list) for block_list in block_lists)
+    if wrap_blocks is not None and not 1 <= wrap_blocks <= total:
+        raise ValueError(
+            f"the number of blocks to checkpoint must be between 1 and the number of blocks ({total}), "
+            f"got {wrap_blocks!r}"
+        )
+    limit = total if wrap_blocks is None else wrap_blocks
     context_fn = make_keep_self_attention_context_fn(helpers, extra_ops)
     count = 0
     for block_list in block_lists:
         for index, block in enumerate(block_list):
+            if count >= limit:
+                break
             block_list[index] = checkpoint_wrapper(
                 block,
                 checkpoint_impl=CheckpointImpl.NO_REENTRANT,
@@ -375,9 +390,9 @@ def apply_keeping_self_attention(
             )
             count += 1
     logger.info(
-        "%s wrapped %d blocks with FULL activation checkpointing that keeps the self-attention outputs%s",
+        "%s wrapped %s blocks with FULL activation checkpointing that keeps the self-attention outputs%s",
         log_prefix,
-        count,
+        count if wrap_blocks is None else f"{count} of {total}",
         f" and those of {', '.join(extra_ops)}" if extra_ops else "",
     )
     return MODE_KEEP_SELF_ATTENTION, count

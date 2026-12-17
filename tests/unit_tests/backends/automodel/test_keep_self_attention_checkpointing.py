@@ -162,6 +162,52 @@ def test_compiles_and_keeps_the_attention_under_torch_compile():
         torch.testing.assert_close(g_keep, g_ref)
 
 
+def _wrapped(model):
+    return [hasattr(b, "_checkpoint_wrapped_module") for b in model.blocks]
+
+
+def test_wrap_blocks_wraps_only_the_first_n_and_says_so(caplog):
+    reference = _Model(n=4)
+    keep = _Model(n=4)
+    keep.load_state_dict(reference.state_dict())
+    with caplog.at_level("INFO"):
+        mode, count = ac.apply_keeping_self_attention(
+            helpers, keep, ("blocks",), log_prefix="[test]", wrap_blocks=3
+        )
+    assert (mode, count) == (ac.MODE_KEEP_SELF_ATTENTION, 3)
+    assert _wrapped(keep) == [True, True, True, False]
+    assert "wrapped 3 of 4 blocks" in caplog.text
+    calls_ref, grads_ref = _run(reference)
+    calls_keep, grads_keep = _run(keep)
+    assert calls_keep == calls_ref == 4, "kept attention runs once per block, wrapped or not"
+    for g_ref, g_keep in zip(grads_ref, grads_keep):
+        torch.testing.assert_close(g_keep, g_ref)
+
+
+def test_wrap_blocks_all_blocks_is_the_same_as_unset():
+    full, same = _Model(n=3), _Model(n=3)
+    ac.apply_keeping_self_attention(helpers, full, ("blocks",), log_prefix="[test]")
+    assert ac.apply_keeping_self_attention(
+        helpers, same, ("blocks",), log_prefix="[test]", wrap_blocks=3
+    ) == (ac.MODE_KEEP_SELF_ATTENTION, 3)
+    assert _wrapped(full) == _wrapped(same) == [True, True, True]
+
+
+def test_unset_wrap_blocks_keeps_the_original_log_line(caplog):
+    with caplog.at_level("INFO"):
+        ac.apply_keeping_self_attention(helpers, _Model(n=2), ("blocks",), log_prefix="[test]")
+    assert "[test] wrapped 2 blocks with FULL activation checkpointing that keeps the self-attention" in caplog.text
+    assert " of " not in caplog.text
+
+
+@pytest.mark.parametrize("bad", [0, -1, 5])
+def test_wrap_blocks_outside_one_to_the_block_count_is_refused_before_any_wrap(bad):
+    model = _Model(n=4)
+    with pytest.raises(ValueError, match="between 1 and the number of blocks \\(4\\)"):
+        ac.apply_keeping_self_attention(helpers, model, ("blocks",), log_prefix="[test]", wrap_blocks=bad)
+    assert _wrapped(model) == [False] * 4
+
+
 def test_is_self_attention():
     q = torch.empty(2, 12, 4, 8)
     assert ac.is_self_attention((q, torch.empty(2, 12, 4, 8)))
