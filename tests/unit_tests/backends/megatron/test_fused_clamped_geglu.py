@@ -217,6 +217,25 @@ def test_patched_mlp_runs_megatron_when_not_eligible(patched_mlp_forward, monkey
     assert not te_activation._primus_fused_clamped_geglu
 
 
+def test_fp8_keeps_megatron_unless_turbo_quantizes_mxfp8(monkeypatch):
+    import primus.backends.megatron.patches.fused_clamped_geglu_patches as patches
+
+    def eligible_with(**low_precision):
+        mlp = _mlp(64, 96, False)
+        for key, value in low_precision.items():
+            setattr(mlp.config, key, value)
+        return patches._mlp_eligible(mlp)
+
+    monkeypatch.setattr(patches, "_TURBO_MXFP8", False)
+    assert eligible_with()
+    assert not eligible_with(fp8="e4m3")
+    assert not eligible_with(fp4="e2m1")
+    # MXFP8 on Primus-Turbo's GEMMs: TransformerEngine's autocast is off, fc1's output is BF16
+    monkeypatch.setattr(patches, "_TURBO_MXFP8", True)
+    assert eligible_with(fp8="e4m3")
+    assert not eligible_with(fp8="e4m3", fp4="e2m1")
+
+
 class _Fc1Float(torch.nn.Module):
     """An fc1 whose output dtype differs from its input's."""
 
