@@ -4,4 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""FlyDSL kernels for the Primus Megatron extensions package (imported on use; FlyDSL is optional)."""
+"""Qwen-Image-2.1 support for the AutoModel diffusion backend.
+
+No re-exports; import modules by their dotted path.
+"""
