@@ -64,7 +64,7 @@ For **TorchTitan**, the MI300X, MI325X, and MI355X example directories carry the
 | `inkling_large_20L.yaml` | `primus/configs/models/megatron/inkling_large_20L.yaml` | 20-layer Inkling proxy | MI355X (4 nodes) | BF16 |
 | `inkling_large_6L.yaml` | `primus/configs/models/megatron/inkling_large_6L.yaml` | 6-layer Inkling proxy at released widths | MI355X (one node; BF16 also with asynchronous checkpointing) | BF16, FP8 |
 | `kimi_k2.yaml` | `primus/configs/models/megatron/kimi_k2.yaml` | MoE model preset | MI355X | BF16, FP8 |
-| `kimi_k3.1_pro_4L.yaml` | `primus/configs/models/megatron/kimi_k3.1_pro_4L.yaml` | 4-layer proxy (`extends` `kimi_k3.1_pro.yaml`) | gfx1250 | BF16 |
+| `kimi_k3.1_pro_4L.yaml` | `primus/configs/models/megatron/kimi_k3.1_pro_4L.yaml` | 4-layer proxy (`extends` `kimi_k3.1_pro.yaml`) | gfx1250 | BF16, MXFP8 |
 | `language_model.yaml` | `primus/configs/models/megatron/language_model.yaml` | Generic Megatron LM defaults | Used via `extends` | — |
 | `lfm2_8B_A1B.yaml` | `primus/configs/models/megatron/lfm2_8B_A1B.yaml` | MoE model preset | MI355X | BF16, FP8 |
 | `lfm_base.yaml` | `primus/configs/models/megatron/lfm_base.yaml` | Base fragment | — | — |
