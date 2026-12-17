@@ -169,10 +169,11 @@ def defer_owner_grad_ready(ddp, param, hook):
         # the original hook still adds the gradient into main_grad; only its register_grad_ready is skipped
         last, group.is_last_microbatch = group.is_last_microbatch, False
         try:
-            hook(*args)
+            result = hook(*args)
         finally:
             group.is_last_microbatch = last
         ran, pending = True, pending or last
+        return result
 
     def grad_ready():
         nonlocal ran, pending
