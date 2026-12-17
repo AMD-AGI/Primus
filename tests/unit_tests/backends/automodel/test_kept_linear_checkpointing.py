@@ -234,17 +234,17 @@ _FP8_DELAYED_OP = "primus_automodel::kept_fp8_linear_delayed.default"
 
 
 @pytest.mark.parametrize(
-    "ffn_up, want, keep_safe",
+    "ffn_up, want",
     [
-        ("bf16", (_BF16_OP,), False),
-        ("fp8", (_BF16_OP, _FP8_OP), True),
-        ("fp8_delayed", (_BF16_OP, _FP8_OP, _FP8_DELAYED_OP), True),
+        ("bf16", (_BF16_OP,)),
+        ("fp8", (_BF16_OP, _FP8_OP)),
+        ("fp8_delayed", (_BF16_OP, _FP8_OP, _FP8_DELAYED_OP)),
     ],
 )
-def test_the_policy_gets_only_the_ops_the_routed_linears_call(ffn_up, want, keep_safe):
-    """A BF16 run passes only the op declared safe from Inductor's reuse, so its blocks compile with Inductor's
-    settings; routed FP8 linears add their ops, which are not declared safe, so the blocks compile keep-safe. A
-    delayed-scaling linear's eval forwards call the dynamic op, so it adds both."""
+def test_the_policy_gets_only_the_ops_the_routed_linears_call(ffn_up, want):
+    """The policy gets the ops the routed linears call (a delayed-scaling linear's eval forwards call the dynamic
+    op, so it adds both); every kept-linear op is declared safe from Inductor's reuse, so the blocks compile with
+    Inductor's settings."""
     model = _Model()
     assert kept_linear.routed_ops(model) == ()
     if ffn_up != "bf16":
@@ -260,7 +260,7 @@ def test_the_policy_gets_only_the_ops_the_routed_linears_call(ffn_up, want, keep
         extra_ops=kept_linear.routed_ops(model),
         reuse_safe_ops=kept_linear.REUSE_SAFE_OPS,
     )
-    assert ["compile" in vars(block._checkpoint_wrapped_module) for block in model.blocks] == [keep_safe] * 2
+    assert not any("compile" in vars(block._checkpoint_wrapped_module) for block in model.blocks)
 
 
 def test_every_kept_op_is_registered_for_the_policy():

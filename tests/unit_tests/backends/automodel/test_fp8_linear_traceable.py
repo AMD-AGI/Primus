@@ -482,6 +482,24 @@ def test_a_routed_delayed_linear_computes_what_the_unrouted_one_does(
     assert torch.equal(routed(x), plain(x))
 
 
+def test_a_routed_non_owner_does_not_write_the_input_scale(refresh_state):
+    """A routed delayed linear's refresh forward runs the unrouted linear: it stores the scales, and not the input
+    scale of a linear that does not own it."""
+    from primus.backends.automodel.models.wan import kept_linear
+
+    _, plain = _delayed_pair()
+    _, routed = _delayed_pair()
+    assert kept_linear.route(routed)
+    plain._fp8_scale_x_owner = routed._fp8_scale_x_owner = False
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    g = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+    refresh_state(True)
+    for a, b in zip(_run(routed, x, g), _run(plain, x, g)):
+        assert torch.equal(a, b)
+    assert _scales(routed) == _scales(plain)
+    assert _scales(routed)[0] == 1.0 and _scales(routed)[1] != 1.0
+
+
 def test_a_compiled_routed_delayed_linear_matches_eager(refresh_state):
     from primus.backends.automodel.models.wan import kept_linear
 
@@ -554,8 +572,9 @@ def test_a_routed_linear_skips_the_gradient_autograd_does_not_need(refresh_state
         ref = run(plain)
         with _counting_fp8_gemms() as calls:
             got = run(routed)
-        # The forward GEMM and the one gradient GEMM autograd needs.
-        assert calls["n"] == 2
+        # The forward GEMM and the one gradient GEMM autograd needs; a delayed linear's refresh forward runs the
+        # unrouted linear, which runs both gradient GEMMs.
+        assert calls["n"] == (3 if delayed and refresh else 2)
         for a, b in zip(got, ref):
             assert (a is None and b is None) or torch.equal(a, b)
         assert (got[0] is None) == (frozen == "input") and (got[1] is None) == (frozen == "weight")
@@ -567,9 +586,10 @@ def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_stat
     """Under the keep policy the recompute reuses the kept output: no second forward GEMM, and the gradients
     and (with delayed scaling, on refresh and scaled steps alike) the stored scales match an unrouted model
     without checkpointing. Compiled, the checkpointed blocks call both FP8 ops through the dispatcher with no
-    graph break, and the policy still keeps their outputs. The FP8 ops are not declared safe from Inductor's
-    reuse, so the blocks compile keep-safe (``apply_keeping_self_attention``); compiled, the reference is the same
-    routed blocks compiled with the same options without checkpointing, and they match it bit for bit."""
+    graph break, and the policy still keeps their outputs. The FP8 ops are declared safe from Inductor's reuse
+    (``kept_linear.REUSE_SAFE_OPS``), so the blocks compile with Inductor's settings; compiled, the reference is
+    the same routed blocks compiled without checkpointing (compiled FP8 blocks round differently from eager ones),
+    and they match it bit for bit."""
     from torch._dynamo.utils import counters
 
     helpers = pytest.importorskip("nemo_automodel.components.distributed.activation_checkpointing")
@@ -642,12 +662,13 @@ def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_stat
         extra_ops=routed,
         reuse_safe_ops=kept_linear.REUSE_SAFE_OPS,
     )
-    assert all("compile" in vars(block._checkpoint_wrapped_module) for block in keep.blocks), "not keep-safe"
+    assert not any(
+        "compile" in vars(block._checkpoint_wrapped_module) for block in keep.blocks
+    ), "compiles keep-safe"
     torch._dynamo.reset()
     counters.clear()
     if compiled:
         for ref_block, keep_block in zip(reference.blocks, keep.blocks):
-            ac.compile_keeping_outputs_intact(ref_block)  # the kept blocks' Inductor options
             ref_block.compile()
             keep_block._checkpoint_wrapped_module.compile()
 
@@ -667,8 +688,9 @@ def test_the_keep_policy_runs_a_routed_fp8_linear_once(monkeypatch, refresh_stat
         calls["n"] = 0
         torch.manual_seed(step + 1)
         grads_keep = run(keep)
-        # Two blocks, one routed linear each: once in the forward, not again in the recompute.
-        assert calls["n"] == 2
+        # Two blocks, one routed linear each: once in the forward, not again in the recompute. A delayed linear's
+        # refresh forward runs the unrouted linear (not kept), which this does not count.
+        assert calls["n"] == (0 if delayed and refresh else 2)
         for a, b in zip(grads_keep, grads_ref):
             assert torch.equal(a, b)
         if delayed:
