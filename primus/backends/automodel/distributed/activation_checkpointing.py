@@ -169,6 +169,22 @@ def _check_stride(stride: Any) -> int:
     return stride
 
 
+def _block_list(model: Any, name: str) -> Any:
+    """The block list at ``name``, or None when any part of it is missing.
+
+    ``name`` may be dotted to reach a list held by a container module, for
+    example ``mode_blocks.image`` inside an ``nn.ModuleDict``, whose keys are
+    attributes. Plain ``getattr`` per part rather than ``nn.Module.get_submodule``,
+    which raises on a missing name and accepts only modules.
+    """
+    obj = model
+    for part in name.split("."):
+        obj = getattr(obj, part, None)
+        if obj is None:
+            return None
+    return obj
+
+
 def apply(
     helpers: Any,
     model: Any,
@@ -186,7 +202,8 @@ def apply(
             ``upstream_helpers``), passed in so tests can record the calls.
         block_attrs: attributes holding block lists, in a stable order. All of
             them are covered, so a model with dual-stream and single-stream
-            lists gets both.
+            lists gets both. A dotted name reaches a list inside a container
+            module; a name missing at any part is skipped.
         value: the raw ``activation_checkpointing`` setting.
         stride: with full AC, wrap only every nth block. 0 or 1 wraps every
             block. Refused with selective AC.
@@ -201,7 +218,7 @@ def apply(
         logger.info("%s activation checkpointing OFF", log_prefix)
         return MODE_OFF, 0
 
-    block_lists = [getattr(model, attr) for attr in block_attrs if getattr(model, attr, None) is not None]
+    block_lists = [found for attr in block_attrs if (found := _block_list(model, attr)) is not None]
     if not block_lists:
         logger.warning(
             "%s activation_checkpointing requested but the model has none of the block "

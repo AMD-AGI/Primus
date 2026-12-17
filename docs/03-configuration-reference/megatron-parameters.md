@@ -61,6 +61,7 @@ models:
 | `rampup_batch_size` | `null` | Optional batch-size ramp schedule string / config. |
 | `decrease_batch_size_if_needed` | `false` | Allow shrinking batch if memory is insufficient. |
 | `check_for_nan_in_loss_and_grad` | `true` | Abort on NaNs in loss or gradients. |
+| `defer_nan_check` | *(removed)* | Removed with its patch; Megatron's own NaN / Inf checks (`check_for_nan_in_loss_and_grad`) still run. Primus no longer reads this key. |
 | `check_for_spiky_loss` | `false` | Detect abnormal loss spikes. |
 | `check_for_large_grads` | `false` | Detect abnormally large gradients. |
 | `make_vocab_size_divisible_by` | `128` | Pads vocabulary size for efficient kernels / partitioning. |
@@ -78,6 +79,8 @@ models:
 | `train_samples` | `null` | Total training samples (when using sample-based training). |
 | `eval_iters` | `32` (`0` in `pre_trainer.yaml`) | Validation iterations per eval. |
 | `eval_interval` | `2000` (`1000` in `pre_trainer.yaml`) | Run validation every this many iterations. |
+| `eval_global_batch_size` | `null` (= `global_batch_size`) | Samples per validation iteration. Lets evaluation read a split the training global batch does not divide. Must be divisible by `eval_micro_batch_size` x data-parallel size (Megatron checks this at startup). |
+| `eval_micro_batch_size` | `null` (= `micro_batch_size`) | Microbatch size during validation; a forward-only pass can often afford a larger one. The loss is token-weighted, so over the same samples it changes only by reduction order. With `dataloader_type: cyclic` Megatron shuffles a set truncated to a multiple of the microbatch size, so a different value can select different validation samples; `single` reads them in order. A value different from `micro_batch_size` is rejected at startup with `turbo_sync_free_moe_stage >= 2`, `tp_comm_overlap` or `cuda_graph_impl: local` / `transformer_engine`: their buffers are sized from `micro_batch_size` at init. |
 | `full_validation` | `false` | Run a full pass over validation data. |
 | `multiple_validation_sets` | `false` | Multiple validation datasets / passes. |
 | `skip_train` | `false` | Only run eval / test, no training updates. |
@@ -210,6 +213,10 @@ models:
 | `overlap_grad_reduce` | `false` | Overlap gradient all-reduce with backward. |
 | `overlap_param_gather` | `false` | Overlap param all-gather (distributed optimizer). |
 | `overlap_param_gather_with_optimizer_step` | `false` | Overlap param gather with optimizer step. |
+| `ddp_head_bucket_size` | `0` | *Primus:* 0 = off. > 0 cuts the first-forward parameters into DDP buckets of this many elements, then ×`ddp_head_bucket_ramp` each, up to the bucket size; the remainder bucket lands at the tail. Any value > 0 changes the layout (the remainder moves to the tail even without a ramp), and a first parameter larger than this size absorbs the ramp cuts. With the per-bucket distributed-optimizer checkpoint format (default), resume only with the same values, or save with `dist_ckpt_optim_fully_reshardable: true`. |
+| `ddp_head_bucket_ramp` | `1.4` | *Primus:* growth factor of the head-bucket ramp (> 1; values near 1 give many small buckets). Used with `ddp_head_bucket_size`; the gather option below works without it. |
+| `ddp_param_gather_after_optimizer` | `0` | *Primus:* 0 = off. With `overlap_param_gather`, dispatch the param all-gathers of the first N bucket groups of each model chunk (dense and expert-parallel groups counted separately), in forward order, at the end of the optimizer step; -1 = all. Refused without `overlap_param_gather` and with `overlap_param_gather_with_optimizer_step`, `warmup_train_steps` > 0, `qk_clip` or `reuse_grad_buf_for_mxfp8_param_ag`. |
+| `optimizer_head_first` | `0` | *Primus:* with `ddp_param_gather_after_optimizer`, step the params of the first N bucket groups of each model chunk (dense and expert-parallel groups counted separately, as for `ddp_param_gather_after_optimizer`) first and dispatch their gathers before stepping the rest, so they run under the rest of the step. Helps when the first forward's parameter all-gathers are exposed right after the optimizer step; where they are already hidden it can cost a little (the optimizer kernels run in two passes). Needs `ddp_param_gather_after_optimizer` -1 or >= N and the precision-aware optimizer writing the model params (no FP8 / NVFP4 main-param handling), with Transformer Engine FusedAdam as the only supported inner optimizer, and without `optimizer_cpu_offload` or a capturable (CUDA-graph) optimizer step. Must be 0 or positive. |
 | `align_param_gather` | `true` | Align param gather for distributed optimizer. |
 | `use_ring_exchange_p2p` | `false` | Ring-exchange P2P for PP. |
 | `local_rank` | `null` | Local rank override (normally from launcher). |
@@ -598,6 +605,7 @@ models:
 | `use_deprecated_20241209_moe_layer` | `false` | *Primus:* legacy MoE layer implementation. |
 | `moe_router_force_load_balancing_type` | `even` | *Primus:* Control the force load balancing type for the MoE router. Choices: even, uniform. |
 | `moe_router_triton_gemm` | `false` | *Primus:* run an FP32 router's gating GEMM and its backward on Triton kernels, as accurate as Megatron's FP32 GEMMs (BF16 input and weight, no bias, 16-256 experts, hidden a multiple of 256; other calls keep Megatron's path). Not together with `moe_router_bwd_bf16`. |
+| `moe_router_fwd_flydsl` | *(removed)* | Removed with its gfx1250 FlyDSL kernel; an FP32 router's logits GEMM is Megatron's again unless `moe_router_triton_gemm` is set. Primus no longer reads this key. |
 
 
 ### 10.7 Logit softcapping (Primus / Grok-style)
@@ -633,6 +641,9 @@ models:
 | `use_turbo_grouped_mlp` | *(removed)* | Removed—use `use_turbo_grouped_gemm`. Passing this key now raises an assertion error (`use_turbo_grouped_mlp has been removed; please use use_turbo_grouped_gemm instead`). |
 | `moe_use_fused_router_with_aux_score` | `false` | Fused MoE router with auxiliary scores. |
 | `enable_turbo_attention_float8` | `false` | FP8 path inside Turbo attention (spacing in YAML is normalized to this key). |
+| `turbo_attention_backend` | `default` | Backend of Turbo attention (`use_turbo_attention`). `default` keeps Primus-Turbo's choice (or `PRIMUS_TURBO_ATTN_BACKEND` from the environment). A Primus-Turbo backend (`flydsl`, `aiter`, `triton`, ..., or per precision as `fp8:triton,other:flydsl`) is published as `PRIMUS_TURBO_ATTN_BACKEND`. `xattention` (experimental) runs xAttention's kernels: needs `enable_primus_turbo`, `use_turbo_attention` and an xAttention build (`XATTENTION_ROOT`, or `BUILD_XATTENTION=1`; see [environment variables](./environment-variables.md)); CP 1, no attention offload, one head dim for q/k/v: up to 128 on MI455X (gfx1250), 64 or 128 on MI355X (gfx950). Its precision follows `enable_turbo_attention_float8`: `false` is bf16, whose backward has an open issue that returns wrong gradients in a small share of calls; `true` is per-tensor FP8 (E4M3) q/k/v, output and output gradient inside the 16-bit model. MI355X (gfx950) has FP8 kernels only: set `enable_turbo_attention_float8: true` there. |
+| `xattention_fp8_ds_guard` | `sync` | `turbo_attention_backend: xattention` with FP8 only. `sync` checks after each attention backward that its dS intermediate fit the FP8 range and redoes the backward if not (one host/device synchronization per backward); `async` does not read in the backward, and an overflow raises at the next forward pass (one synchronization per microbatch), after its gradients have been used. |
+| `xattention_fp8_ds_headroom` | `8.0` | `turbo_attention_backend: xattention` with FP8 only. Factor by which dS may grow between two steps before it overflows. |
 | `use_turbo_deepep` | `false` | Turbo DeepEP expert communication. |
 | `turbo_deepep_num_cu` | `32` | DeepEP compute units / channels. |
 | `turbo_deepep_use_comm_stream` | `false` | Use a dedicated communication stream for DeepEP. |

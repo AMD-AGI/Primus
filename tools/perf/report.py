@@ -79,6 +79,7 @@ BACKEND_ORDER = (
     "maxtext",
     "maxdiffusion",
     "diffusion",
+    "automodel",
     "dlrm",
 )
 PRECISION_ORDER = ("BF16", "FP16", "FP8", "NANOO_FP8", "MXFP8", "FP4", "MXFP4", "TF32", "FP32")
@@ -963,7 +964,8 @@ def write_overview(
             "- Run-to-run CV is the spread between repetitions (stdev / mean), shown from two successful runs; "
             f"above {CV_WARN:.0%} it is highlighted. Step-to-step CV (Runs sheet) is the spread within one run."
         ),
-        "- GPU memory is as the backend logs it: GB for Megatron, GiB for TorchTitan, peak GB for diffusion.",
+        "- GPU memory is as the backend logs it: GB for Megatron, GiB for TorchTitan, peak GB for diffusion, "
+        "peak GiB allocated for automodel.",
         (
             "- Runs lists every run as an Excel table, with the failure reason and detail of those that did not "
             "pass; Insert > PivotTable on it for other views."
