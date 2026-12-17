@@ -18,6 +18,8 @@ export DATA_PATH=${DATA_PATH:-/data}
 export MUSE_SPARK_HF_PATH=${MUSE_SPARK_HF_PATH:-/data/Muse-Spark-Open-816B-A42B-cut1}
 export TEXTVQA_DIR=${TEXTVQA_DIR:-/data/textvqa}
 export PRIMUS_NUM_LAYERS=${PRIMUS_NUM_LAYERS:-1}
+# the vision tower in fp32 (the MI355X experiment's choice), or bf16 with false
+export PRIMUS_MUSE_VISION_FP32=${PRIMUS_MUSE_VISION_FP32:-true}
 
 # schedule: a short run that shows the loss falling and the accuracy moving
 export PRIMUS_TRAIN_ITERS=${PRIMUS_TRAIN_ITERS:-100}

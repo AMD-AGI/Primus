@@ -82,7 +82,7 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False):
     as query heads (the tower has no GQA); returns ``[s, b, heads * head_dim]``.
     ``cu_seqlens``: a tensor or a list of ints, non-decreasing, from 0 to ``s``; with
     ``checked`` a list already checked by :func:`segment_bounds` (only its end is compared
-    with ``s``)."""
+    with ``s``). Consecutive segments of one length run as one batched call."""
     s, b, nh, hd = query.shape
     if key.shape[2] != nh or value.shape[2] != nh:
         raise ValueError(
@@ -108,19 +108,36 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False):
         bounds = segment_bounds(cu_seqlens, s)
     if s == 0:
         return query.new_zeros((0, b, nh * hd))
-    # [s, b, h, d] -> [b, h, s, d]
-    q, k, v = (t.permute(1, 2, 0, 3) for t in (query, key, value))
     outs = []
     with _sdpa_backends():
-        for start, end in zip(bounds[:-1], bounds[1:]):
-            if end > start:
-                outs.append(
-                    F.scaled_dot_product_attention(
-                        q[:, :, start:end], k[:, :, start:end], v[:, :, start:end], dropout_p=0.0, scale=scale
-                    )
-                )
-    out = torch.cat(outs, dim=2)  # [b, h, s, d]
-    return out.permute(2, 0, 1, 3).reshape(s, b, nh * hd)
+        for start, n, length in _equal_length_runs(bounds):
+            # n consecutive segments of one length: one call with the segments as the batch
+            end = start + n * length
+            q, k, v = (
+                t[start:end]
+                .reshape(n, length, b, nh, hd)
+                .permute(0, 2, 3, 1, 4)
+                .reshape(n * b, nh, length, hd)
+                for t in (query, key, value)
+            )
+            o = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, scale=scale)  # [n*b, h, len, d]
+            outs.append(o.view(n, b, nh, length, hd).permute(0, 3, 1, 2, 4).reshape(n * length, b, nh * hd))
+    return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+
+
+def _equal_length_runs(bounds):
+    """``(start, n, length)`` for each maximal run of ``n`` consecutive non-empty segments of one
+    ``length`` (windows of one size are adjacent in the window-ordered sequence)."""
+    runs = []
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        length = end - start
+        if length == 0:
+            continue
+        if runs and runs[-1][2] == length and runs[-1][0] + runs[-1][1] * length == start:
+            runs[-1][1] += 1
+        else:
+            runs.append([start, 1, length])
+    return runs
 
 
 def _sdpa_backends():
@@ -147,12 +164,11 @@ class MuseSparkVisionCoreAttention(MegatronModule):
     path (``TEDotProductAttention``) re-indexes the RoPE per segment, which breaks the 2D
     positions; so this module runs the eager reference per segment.
 
-    Cost: one ``scaled_dot_product_attention`` call per segment and layer (a Python loop),
-    so an image or video with many 32x32 windows launches many small kernels. That is fine
-    while the tower is frozen and outside the training forward (``get_image_features``);
-    before the multimodal merge makes it hot, a varlen / flash kernel with per-token RoPE
-    (or batching equal-size windows) should replace the loop, with this module kept as the
-    eager reference."""
+    Cost: one ``scaled_dot_product_attention`` call per run of consecutive equal-length segments
+    and layer (the segments of a run as its batch, :func:`segment_attention`), so an image's
+    full 32x32 windows that sit side by side share one call, and each edge window and frame
+    takes its own. A varlen / flash kernel with per-token RoPE would take all segments of a
+    layer in one call."""
 
     def __init__(
         self,
