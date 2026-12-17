@@ -28,7 +28,7 @@ Arms B and C use `ultraep` with 4 slots per GPU, `per_step`, `moe_replica_min_ro
 | Component | Version |
 | --- | --- |
 | Primus | This checkout (the commit that contains this document), with its Megatron-LM submodule |
-| Primus-Turbo | [AMD-AGI/Primus-Turbo#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675) at `8b5a93e13a93e5aba0924a75b707816ec39011b5` (`git fetch origin pull/675/head`). This pin is updated when #675 merges. |
+| Primus-Turbo | [AMD-AGI/Primus-Turbo#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675) at `ab4e8e3d8b0f978bb73e48dfa136862e8432520d` (`git fetch origin pull/675/head`). This pin is updated when #675 merges. |
 | rocSHMEM | `ROCm/rocSHMEM` at `e856fbb0ebe519f8743e483a0c7a39548ab74e93` (`develop`, the commit that Primus-Turbo's install guide recommends) |
 | Image | `rocm/primus:v26.9`, with Open MPI in `/opt/openmpi` |
 
@@ -45,7 +45,7 @@ Build once, on one node, inside the image. Put everything under a directory that
    make -C third_party/Megatron-LM/megatron/core/datasets
    ```
 
-2. rocSHMEM with IBGDA, following [Primus-Turbo's install guide](https://github.com/AMD-AGI/Primus-Turbo/blob/8b5a93e13a93e5aba0924a75b707816ec39011b5/docs/install_dependencies.md). Use the build script for your NIC driver, `gda_ionic` or `gda_mlx5`; for `bnxt`, see [Limitations](#limitations). `ROCM_PATH` must point at the ROCm install that has `bin/hipcc`:
+2. rocSHMEM with IBGDA, following [Primus-Turbo's install guide](https://github.com/AMD-AGI/Primus-Turbo/blob/ab4e8e3d8b0f978bb73e48dfa136862e8432520d/docs/install_dependencies.md). Use the build script for your NIC driver, `gda_ionic` or `gda_mlx5`; for `bnxt`, see [Limitations](#limitations). `ROCM_PATH` must point at the ROCm install that has `bin/hipcc`:
 
    ```bash
    git clone https://github.com/ROCm/rocSHMEM "$WORK/rocSHMEM" && cd "$WORK/rocSHMEM"
@@ -60,7 +60,7 @@ Build once, on one node, inside the image. Put everything under a directory that
 
    ```bash
    git clone https://github.com/AMD-AGI/Primus-Turbo "$WORK/Primus-Turbo" && cd "$WORK/Primus-Turbo"
-   git fetch origin pull/675/head && git checkout 8b5a93e13a93e5aba0924a75b707816ec39011b5
+   git fetch origin pull/675/head && git checkout ab4e8e3d8b0f978bb73e48dfa136862e8432520d
    git submodule update --init --recursive
    pip install -r requirements.txt
    export GPU_ARCHS=gfx950 PRIMUS_TURBO_FRAMEWORK=PYTORCH
@@ -276,7 +276,7 @@ To be measured with this guide: means of the two runs of each arm in one group, 
 
 ### Two nodes, this code
 
-Setup: 2 x 8 MI355X, EP16 (16 experts per GPU), GBS 64, the same 4-layer proxy, `NCCL_IB_QPS_PER_CONNECTION=1 NCCL_MAX_P2P_NCHANNELS=16`, `ultraep` with 4 slots, `per_step`, and Primus-Turbo at the commit of [Versions](#versions). Primus was the code of this PR plus the test-only router change of the next paragraph (inert unless the emulation is switched on). Both groups ran in one job, each in the order A B C C B A; all 12 runs completed with no NaN iteration. Means of the two runs of each arm; negative is faster.
+Setup: 2 x 8 MI355X, EP16 (16 experts per GPU), GBS 64, the same 4-layer proxy, `NCCL_IB_QPS_PER_CONNECTION=1 NCCL_MAX_P2P_NCHANNELS=16`, `ultraep` with 4 slots, `per_step`, and Primus-Turbo [#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675) at `8b5a93e1`, its head before the rebase onto `main` that [Versions](#versions) pins. Primus was the code of this PR plus the test-only router change of the next paragraph (inert unless the emulation is switched on). Both groups ran in one job, each in the order A B C C B A; all 12 runs completed with no NaN iteration. Means of the two runs of each arm; negative is faster.
 
 The emulation rows need a test-only router change that is not in this PR, and are for orientation only. The change reproduces the per-GPU loads of a 64-GPU run whose busiest GPU has 5.8 times the mean load.
 
