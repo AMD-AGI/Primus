@@ -11,6 +11,8 @@ resumed run draws after restoring the state Megatron saved at iteration N must
 equal the batches an uninterrupted run draws after iteration N.
 """
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -407,12 +409,30 @@ field_map:
   text: txt
 """
 
+# Run in a fresh interpreter (see ``energon_dataset``): argv is the dataset root, then the shard names.
+_PREPARE_INDEX = """\
+import sys
+
+from megatron.energon import BaseWebdatasetFactory
+
+BaseWebdatasetFactory.prepare_dataset(
+    parent_path=sys.argv[1],
+    paths=sys.argv[2:],
+    split_parts_ratio=[("train", 1.0), ("val", 0.0), ("test", 0.0)],
+    workers=1,
+)
+"""
+
 
 @pytest.fixture(scope="module")
 def energon_dataset(tmp_path_factory):
-    """Four shards of 16 text samples each, indexed for Energon."""
+    """Four shards of 16 text samples each, indexed for Energon.
+
+    The index is built in a fresh interpreter: ``prepare_dataset`` runs a process pool even with one worker,
+    and forking the pytest process after earlier tests started threads can deadlock.
+    """
     webdataset = pytest.importorskip("webdataset")
-    energon = pytest.importorskip("megatron.energon")
+    pytest.importorskip("megatron.energon")
 
     root = tmp_path_factory.mktemp("energon_ds")
     shards = []
@@ -422,12 +442,16 @@ def energon_dataset(tmp_path_factory):
             for index in range(16):
                 writer.write({"__key__": f"s{shard}_{index:03d}", "txt": f"sample {shard} {index}"})
         shards.append(name)
-    energon.BaseWebdatasetFactory.prepare_dataset(
-        parent_path=str(root),
-        paths=shards,
-        split_parts_ratio=[("train", 1.0), ("val", 0.0), ("test", 0.0)],
-        workers=1,
+    # The child resolves the packages this session does, including the Megatron-LM path the conftest adds.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(path for path in sys.path if path)}
+    result = subprocess.run(
+        [sys.executable, "-c", _PREPARE_INDEX, str(root), *shards],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=env,
     )
+    assert result.returncode == 0, f"Energon index build failed:\n{result.stdout}\n{result.stderr}"
     (root / ".nv-meta" / "dataset.yaml").write_text(_DATASET_YAML)
     return root
 
