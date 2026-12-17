@@ -42,7 +42,13 @@ class FakeModule:
 @pytest.fixture
 def fake_dist(monkeypatch):
     """World of 4 ranks seen from rank 0: FSDP groups (0, 1) and (2, 3)."""
-    state = {"hosts": ["a", "a", "a", "a"], "new_group_calls": []}
+    state = {
+        "hosts": ["a", "a", "a", "a"],
+        "new_group_calls": [],
+        "bound_at_new_group": [],
+        "default_group": None,
+        "file_limit_raised": 0,
+    }
     fsdp2._RCCL_SDMA_GROUPS.clear()
     monkeypatch.setattr(copy_engine_gather, "_RCCL_SDMA_ALL_GATHER_CLS", None)
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
@@ -55,11 +61,19 @@ def fake_dist(monkeypatch):
 
     def new_group(ranks, backend=None, pg_options=None, group_desc=None):
         state["new_group_calls"].append((tuple(ranks), backend, pg_options.config.cta_policy, group_desc))
+        state["bound_at_new_group"].append(getattr(state["default_group"], "bound_device_id", None))
         return FakePG(ranks)
 
     monkeypatch.setattr(dist, "all_gather_object", all_gather_object)
     monkeypatch.setattr(dist, "new_group", new_group)
     monkeypatch.setattr(dist, "is_backend_available", lambda name: name == "nccl-lazy")
+    monkeypatch.setattr(dist, "is_initialized", lambda: state["default_group"] is not None)
+    monkeypatch.setattr(dist.distributed_c10d, "_get_default_group", lambda: state["default_group"])
+    monkeypatch.setattr(
+        copy_engine_gather,
+        "_raise_open_file_limit",
+        lambda: state.__setitem__("file_limit_raised", state["file_limit_raised"] + 1),
+    )
     monkeypatch.setattr(
         dist,
         "ProcessGroupNCCL",
@@ -89,6 +103,65 @@ def test_twin_groups_are_zero_cta_nccl_lazy_in_sorted_order(fake_dist):
     ]
     fsdp2._prepare_rccl_sdma_groups(FakePG((0, 1)))
     assert len(fake_dist["new_group_calls"]) == 2
+
+
+def test_twins_are_created_with_the_default_group_unbound(fake_dist):
+    # AutoModel binds the default group to a device; new_group would then split the twin from it.
+    fake_dist["default_group"] = SimpleNamespace(bound_device_id="cuda:0")
+    fsdp2._prepare_rccl_sdma_groups(FakePG((0, 1)))
+    assert fake_dist["bound_at_new_group"] == [None, None]
+    assert fake_dist["default_group"].bound_device_id == "cuda:0"
+
+
+def test_unbound_default_group_is_left_unbound(fake_dist):
+    fake_dist["default_group"] = SimpleNamespace(bound_device_id=None)
+    fsdp2._prepare_rccl_sdma_groups(FakePG((0, 1)))
+    assert fake_dist["default_group"].bound_device_id is None
+
+
+def test_bound_device_is_restored_when_new_group_raises(fake_dist, monkeypatch):
+    fake_dist["default_group"] = SimpleNamespace(bound_device_id="cuda:0")
+
+    def failing_new_group(*args, **kwargs):
+        raise RuntimeError("no communicator")
+
+    monkeypatch.setattr(dist, "new_group", failing_new_group)
+    with pytest.raises(RuntimeError, match="no communicator"):
+        fsdp2._prepare_rccl_sdma_groups(FakePG((0, 1)))
+    assert fake_dist["default_group"].bound_device_id == "cuda:0"
+
+
+def test_open_file_limit_is_raised_once_per_new_group_set(fake_dist):
+    fsdp2._prepare_rccl_sdma_groups(FakePG((0, 1)))
+    fsdp2._prepare_rccl_sdma_groups(FakePG((0, 1)))
+    assert fake_dist["file_limit_raised"] == 1
+
+
+@pytest.mark.parametrize(
+    "limits, expected",
+    [((1024, 524288), [(524288, 524288)]), ((524288, 524288), [])],
+)
+def test_raise_open_file_limit_lifts_soft_to_hard(monkeypatch, limits, expected):
+    import resource
+
+    calls = []
+    monkeypatch.setattr(resource, "getrlimit", lambda which: limits)
+    monkeypatch.setattr(resource, "setrlimit", lambda which, value: calls.append(value))
+    copy_engine_gather._raise_open_file_limit()
+    assert calls == expected
+
+
+def test_raise_open_file_limit_survives_a_refused_setrlimit(monkeypatch, caplog):
+    import resource
+
+    def refuse(which, value):
+        raise ValueError("not allowed to raise the limit")
+
+    monkeypatch.setattr(resource, "getrlimit", lambda which: (1024, 524288))
+    monkeypatch.setattr(resource, "setrlimit", refuse)
+    with caplog.at_level("WARNING"):
+        copy_engine_gather._raise_open_file_limit()
+    assert "Could not raise the open-file limit" in caplog.text
 
 
 def test_default_uses_rccl_twin_group_within_one_node(fake_dist):

@@ -91,6 +91,58 @@ _RCCL_SDMA_GROUPS: dict[tuple[int, ...], tuple[dist.ProcessGroup, bool]] = {}
 _RCCL_SDMA_ALL_GATHER_CLS = None
 
 
+class _DefaultGroupUnbound:
+    """Clear the default group's bound device inside the block, and put it back after.
+
+    A default group created with ``init_process_group(device_id=...)`` (AutoModel does
+    this, the diffusion trainer does not) has a bound device, and ``new_group`` then
+    splits every new group from it. ``nccl-lazy`` accepts only a ``ProcessGroupNCCLLazy``
+    parent and fails with "Expected split_from to be ProcessGroupNCCLLazy". Without a
+    bound device, ``new_group`` creates the twin unsplit, as in the diffusion trainer.
+    """
+
+    def __enter__(self):
+        self._group = dist.distributed_c10d._get_default_group() if dist.is_initialized() else None
+        self._device = getattr(self._group, "bound_device_id", None)
+        if self._device is not None:
+            self._group.bound_device_id = None
+        return self
+
+    def __exit__(self, *exc):
+        if self._device is not None:
+            self._group.bound_device_id = self._device
+        return False
+
+
+def _raise_open_file_limit() -> None:
+    """Raise this process's soft open-file limit to its hard limit.
+
+    RCCL's copy-engine all-gather registers the symmetric-memory buffers with every
+    peer, and its proxy passes each cuMem handle as a file descriptor. At a soft limit
+    of 1024, the default in a container, the proxy fails with "Too many open files"
+    and the ranks wait on each other until they time out.
+    """
+    try:
+        import resource
+    except ImportError:  # not POSIX
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == hard:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except (ValueError, OSError) as exc:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Could not raise the open-file limit from %s to %s (%s); the copy-engine all-gather may fail "
+            "with 'Too many open files'.",
+            soft,
+            hard,
+            exc,
+        )
+
+
 def _prepare_rccl_sdma_groups(fsdp_group: dist.ProcessGroup) -> None:
     """Create a zero-CTA twin of every FSDP all-gather group. Collective over all ranks.
 
@@ -100,27 +152,32 @@ def _prepare_rccl_sdma_groups(fsdp_group: dist.ProcessGroup) -> None:
     before the group is named, so symm_mem.rendezvous cannot find them. A twin
     with the same ranks in the same order, on nccl-lazy, creates its communicator
     on first use, after it is named, and carries the zero-CTA policy itself.
+    The twins are created with the default group's bound device cleared
+    (``_DefaultGroupUnbound``), and the open-file limit is raised first
+    (``_raise_open_file_limit``).
     """
     ranks = tuple(dist.get_process_group_ranks(fsdp_group))
     if ranks in _RCCL_SDMA_GROUPS:
         return
     import socket
 
+    _raise_open_file_limit()
     entries: list = [None] * dist.get_world_size()
     dist.all_gather_object(entries, (ranks, socket.gethostname()))
     host_of_rank = [host for _ranks, host in entries]
     backend = "nccl-lazy" if dist.is_backend_available("nccl-lazy") else "nccl"
-    for group_ranks in sorted({group_ranks for group_ranks, _host in entries}):
-        options = dist.ProcessGroupNCCL.Options()
-        options.config.cta_policy = dist.ProcessGroupNCCL.NCCL_CTA_POLICY_ZERO
-        group = dist.new_group(
-            list(group_ranks),
-            backend=backend,
-            pg_options=options,
-            group_desc="FLUX_RCCL_SDMA_ALL_GATHER",
-        )
-        spans_nodes = len({host_of_rank[rank] for rank in group_ranks}) > 1
-        _RCCL_SDMA_GROUPS[group_ranks] = (group, spans_nodes)
+    with _DefaultGroupUnbound():
+        for group_ranks in sorted({group_ranks for group_ranks, _host in entries}):
+            options = dist.ProcessGroupNCCL.Options()
+            options.config.cta_policy = dist.ProcessGroupNCCL.NCCL_CTA_POLICY_ZERO
+            group = dist.new_group(
+                list(group_ranks),
+                backend=backend,
+                pg_options=options,
+                group_desc="FLUX_RCCL_SDMA_ALL_GATHER",
+            )
+            spans_nodes = len({host_of_rank[rank] for rank in group_ranks}) > 1
+            _RCCL_SDMA_GROUPS[group_ranks] = (group, spans_nodes)
 
 
 def _rccl_sdma_all_gather(group: dist.ProcessGroup):
