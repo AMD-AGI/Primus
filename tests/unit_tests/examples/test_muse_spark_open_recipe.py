@@ -26,7 +26,15 @@ def _script(name):
 
 
 @pytest.mark.parametrize(
-    "name", ["run_and_time.sh", "run_with_docker.sh", "runtime_tunables.sh", "config_MI355X_1x8x1_cut4.sh"]
+    "name",
+    [
+        "run_and_time.sh",
+        "run_with_docker.sh",
+        "run_with_slurm.sh",
+        "runtime_tunables.sh",
+        "config_MI355X_1x8x1_cut4.sh",
+        "config_MI355X_16x8x1.sh",
+    ],
 )
 def test_the_shell_scripts_parse(name):
     subprocess.run(["bash", "-n", str(RECIPE / name)], check=True)
@@ -96,6 +104,7 @@ def test_the_full_model_config_uses_the_memory_checked_layout(monkeypatch):
     )
     assert o["sequence_parallel"] is True and o["num_layers"] == 62 and o["global_batch_size"] == 128
     assert o["sft_eval_generation_samples"] == 0  # the whole validation set
+    assert o["distributed_timeout_minutes"] == 20  # a dead node stops the run in minutes
 
 
 def test_the_cut_keeps_the_first_layers_and_every_other_tensor():
@@ -128,3 +137,146 @@ def test_the_textvqa_pins_are_complete():
     assert len(prep.SHARDS["train"]) == 19 and len(prep.SHARDS["validation"]) == 3
     assert prep.ROWS == {"train": 34602, "validation": 5000}
     assert len(prep.REVISION) == 40
+
+
+def _host_env(**kw):
+    """A minimal host environment (no inherited SLURM_* or PRIMUS_* values)."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp")}
+    env.update({k: str(v) for k, v in kw.items()})
+    return env
+
+
+def _run_and_time(**kw):
+    """run_and_time.sh's training command (MLPERF_DRY_RUN) under config_MI355X_16x8x1.sh."""
+    out = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"set -a; source '{RECIPE}/config_MI355X_16x8x1.sh'; set +a; bash '{RECIPE}/run_and_time.sh'",
+        ],
+        capture_output=True,
+        text=True,
+        env=_host_env(PRIMUS_PATH=RECIPE.parents[2], MLPERF_DRY_RUN=1, **kw),
+    )
+    return out.returncode, out.stdout + out.stderr
+
+
+def test_run_and_time_keeps_the_accuracy_target_and_the_step_schedule_by_default():
+    rc, out = _run_and_time()
+    assert rc == 0
+    assert "PRIMUS_TRAIN_ITERS=540 PRIMUS_EVAL_INTERVAL=54 " in out
+    assert "--target_val_loss" not in out and "TextVQA accuracy >= 1.0" in out
+
+
+@pytest.mark.parametrize("gbs, iters, interval", [(64, 540, 54), (128, 270, 27), (256, 135, 14)])
+def test_run_and_time_turns_the_validation_loss_and_samples_into_the_run(gbs, iters, interval):
+    rc, out = _run_and_time(
+        QUALITY_METRIC="val_loss",
+        TARGET_VAL_LOSS="0.21",
+        TRAIN_EPOCHS=1,
+        EVAL_INTERVAL_SAMPLES=3456,
+        PRIMUS_GLOBAL_BATCH_SIZE=gbs,
+    )
+    assert rc == 0, out
+    # one epoch in whole batches; the evaluation at the nearest step (3,456 samples: 13.5 -> 14 at 256)
+    assert f"PRIMUS_TRAIN_ITERS={iters} PRIMUS_EVAL_INTERVAL={interval} " in out
+    assert (
+        "--sft_eval_generation false --sft_eval_loss true --sft_eval_loss_samples 0 "
+        "--mlperf_target_accuracy null --target_val_loss 0.21" in out
+    )
+
+
+def test_run_and_time_refuses_an_incomplete_metric():
+    assert _run_and_time(QUALITY_METRIC="val_loss")[0] != 0  # no TARGET_VAL_LOSS
+    assert _run_and_time(QUALITY_METRIC="bleu")[0] != 0
+
+
+def _stub_slurm(tmp_path, hosts):
+    """srun and scontrol stand-ins: srun runs its command once per node, in order, with that node's
+    SLURM_NODEID, as Slurm runs one task per node."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "scontrol").write_text("#!/bin/bash\nprintf '%s\\n' " + " ".join(hosts) + "\n")
+    (bin_dir / "srun").write_text(
+        "#!/bin/bash\n"
+        "n=1\n"
+        "while [[ $# -gt 0 && $1 == --* ]]; do case $1 in --nodes=*) n=${1#--nodes=} ;; esac; shift; done\n"
+        'for ((i = 0; i < n; i++)); do SLURM_NODEID=$i "$@" || exit $?; done\n'
+    )
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    return bin_dir
+
+
+def _launch(tmp_path, runtime, **kw):
+    bin_dir = _stub_slurm(tmp_path, ["nodeA", "nodeB"])
+    (tmp_path / "img.sif").write_text("")
+    values = dict(
+        PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        SLURM_JOB_ID=4242,
+        SLURM_NNODES=2,
+        SLURM_JOB_NODELIST="node[A-B]",
+        NNODES=2,
+        CONT=tmp_path / "img.sif",
+        DATADIR=tmp_path / "data",
+        LOGDIR=tmp_path / "logs",
+        MUSE_NODE_TMP=tmp_path,
+        CONTAINER_RUNTIME=runtime,
+        RUN_ID="r1",
+        DRY_RUN=1,
+        NCCL_IB_HCA="ib0",
+        PRIMUS_PATH="/host/Primus",  # a host value must not reach the container
+    )
+    args = kw.pop("args", [])
+    values.update(kw)
+    return subprocess.run(
+        ["bash", str(RECIPE / "run_with_slurm.sh"), *args], capture_output=True, text=True, env=_host_env(**values)
+    )
+
+
+@pytest.mark.parametrize("runtime", ["apptainer", "docker"])
+def test_the_slurm_launcher_gives_every_node_one_rendezvous_and_one_seed(tmp_path, runtime):
+    out = _launch(tmp_path, runtime, NEXP=2)
+    assert out.returncode == 0, out.stderr
+    lines = [l for l in out.stdout.splitlines() if l.startswith("[run_with_slurm]") and " node " in l]
+    assert len(lines) == 4  # 2 trials x 2 nodes
+    for trial in (lines[:2], lines[2:]):
+        assert [" node 0 of 2" in trial[0], " node 1 of 2" in trial[1]] == [True, True]
+        assert len({l.split("seed ")[1].split(",")[0] for l in trial}) == 1  # one seed per trial
+        assert all("master nodeA:24242" in l for l in trial)
+    cmd = out.stdout
+    assert "NODE_RANK=0" in cmd and "NODE_RANK=1" in cmd and "NNODES=2" in cmd
+    assert "PRIMUS_PATH=/workspace/Primus" in cmd and "/host/Primus/third_party" not in cmd
+    assert "NCCL_IB_HCA=ib0" in cmd  # the site's network settings pass through
+    assert "--rocm" not in cmd  # Apptainer: the image's own ROCm
+    if runtime == "apptainer":
+        assert "apptainer exec --cleanenv --overlay" in cmd
+    else:
+        assert "docker run --rm --init --detach --net=host" in cmd
+    assert (tmp_path / "logs" / "r1" / "trial2" / "node1").is_dir()
+
+
+def test_the_slurm_launcher_refuses_to_run_outside_slurm_or_on_the_wrong_node_count(tmp_path):
+    out = subprocess.run(
+        ["bash", str(RECIPE / "run_with_slurm.sh")], capture_output=True, text=True, env=_host_env()
+    )
+    assert out.returncode != 0 and "Slurm allocation" in out.stderr
+    out = _launch(tmp_path, "apptainer", NNODES=16)  # config_MI355X_16x8x1.sh needs 16 nodes
+    assert out.returncode != 0 and "needs 16" in out.stderr
+
+
+def test_the_slurm_launcher_converts_once_on_the_first_node(tmp_path):
+    # the cut's config does not name the conversion: the host's PRIMUS_PRETRAINED_CHECKPOINT is passed
+    out = _launch(
+        tmp_path,
+        "apptainer",
+        DGXSYSTEM="MI355X_1x8x1_cut4",
+        PRIMUS_PRETRAINED_CHECKPOINT="/data/conv",
+        args=["--convert"],
+    )
+    assert out.returncode == 0, out.stderr
+    nodes = [l for l in out.stdout.splitlines() if l.startswith("[run_with_slurm]") and " node " in l]
+    assert len(nodes) == 1 and " node 0 of " in nodes[0]
+    assert "scripts/convert_checkpoint.py" in out.stdout and "PRIMUS_PRETRAINED_CHECKPOINT=/data/conv" in out.stdout
+    assert "run_and_time.sh" not in out.stdout
+    assert (tmp_path / "logs" / "r1" / "convert").is_dir()
