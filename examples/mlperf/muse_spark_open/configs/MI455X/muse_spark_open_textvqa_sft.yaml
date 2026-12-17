@@ -44,7 +44,7 @@ modules:
       muse_spark_vision: true
       muse_spark_vision_trainable: true
       # the tower in fp32 (bf16 tower gradients are mostly rounding noise: README.md, "Validation")
-      muse_spark_vision_fp32: true
+      muse_spark_vision_fp32: ${PRIMUS_MUSE_VISION_FP32:true}
       hidden_dropout: 0.0
       attention_dropout: 0.0
 

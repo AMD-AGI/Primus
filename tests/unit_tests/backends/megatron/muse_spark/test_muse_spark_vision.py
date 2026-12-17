@@ -775,6 +775,48 @@ def test_get_image_features_of_no_image_is_empty(_one_rank):
     assert vg.vision_interpolation_indices_and_weights(empty, 4)[0].shape == (0, 4)
 
 
+def test_segment_attention_batches_equal_length_runs():
+    # consecutive equal-length segments run as one batched call; the result and the gradients are
+    # those of one call per segment (fp64, any mix of runs, empty segments, strided q / k / v)
+    pytest.importorskip("megatron.core")
+    from primus.backends.megatron.core.transformer.muse_spark import (
+        vision_attention as va,
+    )
+
+    def per_segment(q, k, v, bounds, scale):
+        s, b, nh, hd = q.shape
+        qq, kk, vv = (t.permute(1, 2, 0, 3) for t in (q, k, v))
+        outs = [
+            torch.nn.functional.scaled_dot_product_attention(
+                qq[:, :, a:e], kk[:, :, a:e], vv[:, :, a:e], scale=scale
+            )
+            for a, e in zip(bounds[:-1], bounds[1:])
+            if e > a
+        ]
+        return torch.cat(outs, 2).permute(2, 0, 1, 3).reshape(s, b, nh * hd)
+
+    torch.manual_seed(0)
+    cases = {
+        (0, 16, 32, 48, 60, 76, 92, 100): [(0, 3, 16), (48, 1, 12), (60, 2, 16), (92, 1, 8)],
+        (0, 100): [(0, 1, 100)],
+        (0, 16, 16, 32, 50, 66, 82, 100): [(0, 2, 16), (32, 1, 18), (50, 2, 16), (82, 1, 18)],
+        (0, 7, 30, 31, 100): [(0, 1, 7), (7, 1, 23), (30, 1, 1), (31, 1, 69)],
+    }
+    for bounds, runs in cases.items():
+        bounds = list(bounds)
+        assert [tuple(r) for r in va._equal_length_runs(bounds)] == runs
+        qkv = torch.randn(100, 2, 3, 24, dtype=torch.float64, requires_grad=True)
+        q, k, v = qkv.split(8, dim=-1)  # strided, as after the QKV split
+        g = torch.randn(100, 2, 24, dtype=torch.float64)
+        got = va.segment_attention(q, k, v, bounds, 0.3)
+        (got * g).sum().backward()
+        got_grad, qkv.grad = qkv.grad.clone(), None
+        want = per_segment(q, k, v, bounds, 0.3)
+        (want * g).sum().backward()
+        torch.testing.assert_close(got, want, rtol=0, atol=1e-12)
+        torch.testing.assert_close(got_grad, qkv.grad, rtol=0, atol=1e-12)
+
+
 def test_segment_attention_guards():
     pytest.importorskip("megatron.core")
     from primus.backends.megatron.core.transformer.muse_spark.vision_attention import (

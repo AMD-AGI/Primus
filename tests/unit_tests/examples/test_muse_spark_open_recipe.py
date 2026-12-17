@@ -126,6 +126,8 @@ def test_the_mi455x_experiment_resolves_for_the_one_gpu_cut(monkeypatch):
     assert o["use_turbo_attention"] is True and o["turbo_grouped_gemm_backend"] == "default"
     assert o["muse_spark_compile_norms"] is True and o["muse_spark_fused_qk_norm_rope"] is True
     assert cfg["env"]["PRIMUS_FUSED_ADAM_CLIP"] == "1"
+    # the tower stays fp32 unless PRIMUS_MUSE_VISION_FP32=false
+    assert o["muse_spark_vision_fp32"] is True and env["PRIMUS_MUSE_VISION_FP32"] == "true"
     assert o["profile"] is True and o["use_pytorch_profiler"] is True
     assert (o["profile_step_start"], o["profile_step_end"]) == (20, 22)
     assert not [k for k, v in o.items() if v == "null"]
