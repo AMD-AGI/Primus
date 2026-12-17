@@ -11,16 +11,17 @@ native Megatron backend.
 | Data | `facebook/textvqa` (CC BY 4.0), parquet conversion @ `adeddaaa993f9f09c7ba460762c03628f37aa298`: 34,602 train / 5,000 validation questions |
 | Loss | cross entropy on the answer tokens and the end of the assistant turn, **averaged per question**: the mean over the global batch's questions of each answer's mean token loss, at any micro-batch size ([Loss](#loss)) |
 | Optimizer | AdamW (Megatron `adam`, decoupled weight decay 0.1, betas 0.9 / 0.95), cosine schedule |
-| Quality metric | TextVQA accuracy (the standard soft VQA accuracy, TextVQA's answer normalization) of greedy answers on the validation set |
-| Target | **not set yet**; proposed: 0.900 on the first 1,000 validation questions at LR 1.25e-6 (every seed reaches it in 0.4-0.8 epoch; see [Full model](#full-model-16-nodes)); `TARGET_ACCURACY` |
+| Quality metric | TextVQA accuracy (the standard soft VQA accuracy, TextVQA's answer normalization) of greedy answers on the validation set; or the validation loss per question ([Quality metric](#quality-metric-accuracy-or-validation-loss)) |
+| Target | **not set yet**. Candidates: TextVQA accuracy 0.900 on the first 1,000 validation questions (`TARGET_ACCURACY`), or validation loss 0.210 per question on all 5,000 (`QUALITY_METRIC=val_loss TARGET_VAL_LOSS=0.210`); see [Quality metric](#quality-metric-accuracy-or-validation-loss) |
 
 ## Status
 
 | Piece | State |
 |---|---|
 | Single node, 4-layer cut (`config_MI355X_1x8x1_cut4.sh`) | **Runs end to end** (tested on 8x MI325X): conversion with the vision tower, trainable tower, TextVQA data, evaluation by generation, MLLOG |
-| Full model, 16 nodes (`config_MI355X_16x8x1.sh`) | **Runs** on 16 x 8 MI355X: zero-shot evaluation, three one-epoch pilots, save and reload, HF export of the trained model |
-| Quality target | not set yet: zero-shot 79.6 %, one epoch at LR 1.25e-6 90.0-90.8 % (4 seeds, 1,000 questions); proposed 0.900 |
+| Full model, 16 nodes (`config_MI355X_16x8x1.sh`) | **Runs** on 16 x 8 MI355X: zero-shot evaluation, LR sweep, seeds and GBS 64 / 128 / 256 to one epoch, save and reload, HF export of the trained model |
+| Several nodes (`run_with_slurm.sh`) | **Runs** on 16 x 8 MI355X with Apptainer: the full model, 20 steps, the validation-loss target reached at the step-10 evaluation (`run_stop` `success`), one seed and one rendezvous on every node; `--convert` of the 4-layer cut. Docker: the commands are unit-tested, a multi-node run is still to do |
+| Quality target | not set yet: zero-shot 79.6 %, one epoch at LR 1.25e-6 90.0-90.8 % (1,000 questions); validation loss 0.200-0.207 at the end of the epoch, every run below 0.210 by 0.8 epoch |
 
 The checks behind the implementation (each against Hugging Face `transformers` 5.20, the
 numerical reference) are listed under [Validation](#validation).
@@ -33,11 +34,15 @@ numerical reference) are listed under [Validation](#validation).
 - `config_MI355X_1x8x1_cut4.sh`: one node, a 4-layer cut of the checkpoint (development and CI size).
 - `config_MI355X_16x8x1.sh`: the full model on 16 nodes.
 - `run_with_docker.sh`: host-side launcher, N timed trials in one container (as the other recipes).
+- `run_with_slurm.sh`: multi-node launcher, Slurm with Docker or Apptainer: N timed trials, one container
+  per node; `--convert` makes the Megatron conversion of the full model once.
 - `run_and_time.sh`: the timed run inside the container (`primus-cli direct -- train posttrain`).
 - `runtime_tunables.sh`: optional host tuning before each trial (`RUN_RUNTIME_TUNABLES=1`).
 - `scripts/prepare_textvqa.py`: downloads and checks the pinned TextVQA, writes images and JSONL.
 - `scripts/make_hf_cut.py`: a depth cut of the checkpoint, downloading only the kept tensors.
 - `scripts/hf_textvqa_eval.py`: the same evaluation with Hugging Face (zero-shot baseline, cross-check).
+- `scripts/convert_checkpoint.py`: the released checkpoint, with the vision tower, to the Megatron
+  conversion the runs train from (`PRIMUS_PRETRAINED_CHECKPOINT`).
 
 The code it uses: `primus/backends/megatron/sft/image_qa_dataset.py` (data),
 `sft/image_qa_eval.py` and `patches/image_qa_eval_patches.py` (evaluation by generation),
@@ -107,7 +112,7 @@ and make it depend on the number of ranks. The validation rows are read in file 
 ```bash
 export DATADIR=/data/mlperf_muse_spark_open
 export LOGDIR=${DATADIR}/results
-export DGXSYSTEM=MI355X_1x8x1_cut4          # or MI355X_16x8x1 (multi-node launcher: not provided yet)
+export DGXSYSTEM=MI355X_1x8x1_cut4          # one node; the full model: "Several nodes (Slurm)" below
 export CONT=rocm/primus:v26.9
 export NEXP=1                               # timed trials
 # export SEED=1234                          # same seed for every trial (default: random per trial)
@@ -136,6 +141,72 @@ Useful overrides (environment, read by the config scripts):
 | `PRIMUS_TP`, `PRIMUS_PP`, `PRIMUS_EP`, `PRIMUS_SP` | layout |
 | `PRIMUS_PRETRAINED_CHECKPOINT` | a Megatron conversion made beforehand (`config_MI355X_16x8x1.sh` sets it; empty: the posttrain hook converts `MUSE_SPARK_HF_PATH` first). The hook reads it from the experiment file, so a `--pretrained_checkpoint` in `EXTRA_ARGS` does not stop the conversion |
 | `EXTRA_ARGS` | more Primus CLI overrides, e.g. `--sft_eval_predictions_dir /results/predictions`, `--skip_train true` (evaluation only: the zero-shot baseline), `--save <dir> --save_interval N` |
+| `QUALITY_METRIC`, `TARGET_VAL_LOSS`, `PRIMUS_EVAL_LOSS_SAMPLES`, `TRAIN_EPOCHS`, `EVAL_INTERVAL_SAMPLES` | the quality metric and a schedule in samples ([Quality metric](#quality-metric-accuracy-or-validation-loss)) |
+| `PRIMUS_DIST_TIMEOUT_MINUTES` | how long a collective waits (default 20): a node that dies stops the run in minutes, not Primus's SFT default of an hour |
+
+### Several nodes (Slurm)
+
+`run_with_slurm.sh` runs the timed trials on a Slurm allocation of whole nodes (the config's `NNODES`,
+16 for `config_MI355X_16x8x1.sh`). Every trial is one `srun` with one container per node, Docker or
+Apptainer. A node that fails stops the others (`--kill-on-bad-exit`), and the later trials are not run.
+
+**Storage.** `DATADIR` (mounted at `/data`) and `LOGDIR` must be on storage that every node mounts at the
+same path. `DATADIR` has the layout of [1. Data and model](#1-data-and-model), with the full checkpoint
+instead of the cut (1.6 TB; the model is gated, so `HF_TOKEN` needs access to it):
+
+```bash
+HF_TOKEN=... huggingface-cli download meta-models/Muse-Spark-Open-816B-A42B \
+    --revision 0fb02478b02565b2ce7fc57e6051c91172774ac9 --local-dir ${DATADIR}/Muse-Spark-Open-816B-A42B
+```
+
+**Convert once.** The timed runs train from a Megatron conversion of the checkpoint with the vision tower
+(`PRIMUS_PRETRAINED_CHECKPOINT`, default
+`/data/megatron_checkpoints/Muse-Spark-Open-816B-A42B_native_torch_dist_vision`). `--convert` makes it on
+one node, in about 30 minutes, and writes 1.5 TB. It refuses an existing output. After that, a run loads
+the conversion in about 3 minutes, and reads only the tokenizer, the processor and the config from the
+Hugging Face directory.
+
+**Launch** (from the Primus checkout; `sbatch --wrap` keeps the script's path, so it finds the recipe):
+
+```bash
+export CONT=rocm/primus:v26.9              # Apptainer: a .sif of the same image
+export DATADIR=/shared/mlperf_muse_spark_open LOGDIR=/shared/mlperf_muse_spark_open/results
+export DGXSYSTEM=MI355X_16x8x1 NEXP=1      # SEED=<n>: the same seed for every trial
+sbatch -N 1 --exclusive --gpus-per-node=8 --wrap "bash $PWD/examples/mlperf/muse_spark_open/run_with_slurm.sh --convert"
+sbatch -N 16 --exclusive --gpus-per-node=8 --wrap "bash $PWD/examples/mlperf/muse_spark_open/run_with_slurm.sh"
+```
+
+Inside an allocation (`salloc`), run the script directly. The launcher's own settings:
+
+| Variable | Meaning |
+|---|---|
+| `CONTAINER_RUNTIME` | `docker` or `apptainer` (default: Docker when `docker info` works, else Apptainer) |
+| `CONT` | the image: a Docker image, or for Apptainer a `.sif` file |
+| `DATADIR`, `LOGDIR`, `DGXSYSTEM`, `NEXP`, `SEED` | as for `run_with_docker.sh`; `LOGDIR` and `DATADIR` on shared storage |
+| `RUN_ID` | the results directory under `LOGDIR` (default: the job id and the time) |
+| `MUSE_NODE_TMP` | node-local storage for the compile caches and the Apptainer overlay (default `/tmp`) |
+| `SRUN_EXTRA_ARGS` | more `srun` options, e.g. `--gpus-per-node=8` where a step must request the GPUs |
+| `MLPERF_LOGGING_PIP` | the `mlperf-logging` package to install (default: the `MLPERF_LOGGING_REF` tag from GitHub; a wheel for an offline site) |
+| `CHECK_COMPLIANCE` | `1`: MLPerf's compliance checker on each trial's MLLOG file (non-blocking; no ruleset has this benchmark yet) |
+| `DRY_RUN` | `1`: print each node's container command instead of running it |
+
+What each node does:
+- It checks that the step can open the GPUs.
+- It starts the container with the config's environment. Paths are the container's (`/data/...`).
+  - Rendezvous: `MASTER_ADDR` is the allocation's first node, and the port comes from the job id. `NODE_RANK` is Slurm's node index.
+  - **The seed** is chosen once per trial by the batch step, and is the same on every node.
+- It keeps compile and download caches node-local. On shared storage their file locks block across nodes.
+- It passes through the site's network settings: `NCCL_*`, `RCCL_*`, `HSA_*`, `GLOO_*`, `IONIC_*`, `UCX_*`, `FI_*`, the proxies, and `PIP_*` (for an offline wheelhouse).
+  Set `NCCL_IB_HCA`, `NCCL_IB_GID_INDEX`, `NCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME` for the site.
+  The config keeps PXN on (`NCCL_PXN_DISABLE=0`): on an AINIC network, the cross-node expert all-to-all fails without it.
+- It installs `transformers` 5.20.0 and `mlperf-logging` unless the image has them:
+  - Docker: into the container;
+  - Apptainer: into a node-local overlay kept for the job's later trials. Apptainer runs without `--rocm`, with the image's own ROCm.
+
+Outputs: `LOGDIR/<RUN_ID>/trial<k>/node<rank>/` is each node's `/results`. It holds the console log, the
+training log and Primus's logs. Each trial's MLLOG file is also copied to
+`LOGDIR/<RUN_ID>/mlperf_logging_<k>.out`. `PRIMUS_WORKSPACE` is `LOGDIR/<RUN_ID>/workspace`, shared, so
+`--save` writes one checkpoint.
 
 ## 3. Evaluation
 
@@ -157,6 +228,47 @@ python examples/mlperf/muse_spark_open/scripts/hf_textvqa_eval.py \
     --model /data/Muse-Spark-Open-816B-A42B-cut4 --data /data/textvqa/validation.jsonl \
     --samples 128 --predictions hf.jsonl
 ```
+
+### Quality metric: accuracy or validation loss
+
+The proposal's metric is the TextVQA accuracy above. The recipe can instead stop on the
+**validation loss**: the teacher-forced loss of the reference answers, per question (the training
+objective), on the same validation questions at every evaluation. MLPerf's Llama 2 70B LoRA uses an
+evaluation loss in the same way. It is logged as `eval_accuracy`, with `target_accuracy` the target
+(lower is better).
+
+| Variable | Meaning |
+|---|---|
+| `QUALITY_METRIC` | `accuracy` (default) or `val_loss` |
+| `TARGET_VAL_LOSS` | `val_loss`: the target, per question |
+| `PRIMUS_EVAL_LOSS_SAMPLES` | `val_loss`: the validation rows (default 0: all 5,000) |
+| `TRAIN_EPOCHS` | `train_iters` = whole global batches in that many epochs (1: 270 steps at GBS 128, 540 at 64, 135 at 256) |
+| `EVAL_INTERVAL_SAMPLES` | `eval_interval` = that many samples, to the nearest step (3,456: 27 steps at GBS 128, 54 at 64, 14 at 256) |
+
+`QUALITY_METRIC=val_loss` turns the generation off. The loss on 5,000 questions takes about 2.3 min on 16
+nodes, against 6 min for the accuracy on 1,000. Unset switches keep the step-based schedule and the
+accuracy target.
+
+On 16 x 8 MI355X: one epoch, LR 1.25e-6 x √(GBS / 128), 10 warmup steps, the fp32 tower, evaluated
+every ~3,500 samples (the accuracy on the first 1,000 questions, the loss on all 5,000):
+
+| GBS (MBS) | Seed | First evaluation <= 0.210 | Validation loss, end of the epoch | Accuracy, end of the epoch |
+|---|---|---|---|---|
+| 64 (2) | 1234 | step 378 (24,192 samples) | 0.2024 | 90.52 % |
+| 64 (2) | 4321 | step 324 (20,736) | 0.2037 | 90.48 % |
+| 128 (1) | 1234 | step 162 (20,736) | 0.2001 (step 216: the run stopped there) | 90.41 % |
+| 128 (1) | 4321 | step 162 (20,736) | 0.2067 | 90.23 % |
+| 128 (1) | 101 | step 216 (27,648) | 0.2053 | 90.68 % |
+| 256 (2) | 1234 | step 98 (25,088) | 0.2034 | 90.56 % |
+| 256 (2) | 4321 | step 84 (21,504) | 0.1988 | 90.52 % |
+
+- **Validation loss:** it falls steadily. Every run reaches 0.210 at 60-80 % of the epoch, whatever the
+  batch size, and no run comes back above it.
+- **Accuracy:** it jumps from 79.6 % to 88-90 % in the first 3,500 samples, then moves by up to a point
+  between evaluations. Runs first reach 0.900 anywhere from 6,900 to 27,600 samples, and 3 of the 7 fall
+  back below it later.
+- **Other targets:** 0.212 is reached at 20.7-25.1 k samples; 0.208 at 21.5-27.6 k, with one run ending
+  at 0.2067.
 
 ## 4. MLPerf logging
 
@@ -225,10 +337,24 @@ checkpoint converted once with the vision tower:
   108 and 216 (0.4-0.8 epoch) and 0.895 between steps 27 and 81. Train loss at 5e-6: 2.77 at
   step 1, 0.21 over the last 27 steps. A 5e-6 run (seed 4321) at step 270: **87.83 %** on all
   5,000 questions, against 87.49 % on the first 1,000.
-- **Micro-batch size:** not measured on the full model yet. The two runs labelled MBS 2 and MBS 4
-  (2026-12-14) ran at MBS 1: the config scripts fixed `PRIMUS_MICRO_BATCH_SIZE=1` and ignored the
-  override (now `${PRIMUS_MICRO_BATCH_SIZE:-1}`). That the loss averaging does not change with MBS is
-  shown by the unit tests (MBS 1, 2, 4, 8 give the same loss and gradients).
+- **Micro-batch size and the vision tower's precision** (GBS 128, mean of steps 11-30):
+
+  | | fp32 tower (the recipe) | bf16 tower (`--muse_spark_vision_fp32 false`) |
+  |---|---|---|
+  | MBS 1 | 10.38 s per step | 9.24 s |
+  | MBS 2 | 8.78 s | 7.48 s |
+  | MBS 4 | hangs on 16 nodes (not investigated) | |
+
+  The loss averaging doesn't change with MBS (unit tests: MBS 1, 2, 4, 8 give the same loss and
+  gradients). The runs labelled MBS 2 and 4 before 2026-12-16 ran at MBS 1: the config scripts ignored the
+  override (now `${PRIMUS_MICRO_BATCH_SIZE:-1}`).
+
+  **The bf16 tower over one epoch** (seed 1234, GBS 128, MBS 1) is close to the fp32 run with the same
+  seed and data order. Its validation loss is 0.008 higher at the first evaluations, and within 0.001
+  from step 108. It reaches 0.210 at step 189 (24,192 samples), one evaluation after the fp32 run
+  (step 162). It ends the epoch at 0.2051 and 91.03 % accuracy; the fp32 seeds end at 0.2053-0.2067 and
+  90.23-90.68 %. HF's own bf16 tower has noisy gradients ([Validation](#validation)), so the recipe
+  keeps the fp32 tower; submissions may change the tower's precision if they converge.
 - **Save and reload**: the step-270 save, loaded into an evaluation-only run, answers the 1,000
   questions exactly as the training run did at step 270.
 - **Save and resume** with optimizer states (20 steps, saved at step 10 to Lustre in 2.6 min;
