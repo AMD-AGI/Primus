@@ -211,6 +211,7 @@ class MLPerfCallback(BaseStepCallback):
             fsdp_options.bf16_gather_mode_from_options() != "off" and fsdp,
             param_dtype,
             precision.mxfp6_backward,
+            precision.mxfp6_fprop_weight,
             # both are FSDP2's. The pre-quantized gather is refused at build without FSDP2 (``validate_parallel_options`` of
             # mx6_prequant_gather), so a run that gets here with the key on has ``fsdp`` set. The reduce dtype is inert at one rank
             # (fp32 is disclosed) and refused with ``ddp`` / ``zero1`` (``_check_reduce_dtype``).

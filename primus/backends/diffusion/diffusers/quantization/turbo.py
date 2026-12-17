@@ -334,44 +334,62 @@ def _require_fp6(lp, p: Precision) -> None:
         raise RuntimeError(
             f"{key}: gemm_fp6 returns bf16 only, and the compute dtype under autocast is float16; use bf16 autocast"
         )
-    missing = []
+    # option -> the pieces of Turbo it needs and this Turbo lacks: every option that is set is checked and named, none
+    # replaces another in the message
+    needs = {}
+    asked = [key]
+
+    def need(option, piece):
+        pieces = needs.setdefault(option, [])
+        if piece not in pieces:
+            pieces.append(piece)
+
     if getattr(importlib.import_module("primus_turbo.pytorch.ops"), "gemm_fp6", None) is None:
-        missing.append("ops.gemm_fp6")
+        need(key, "ops.gemm_fp6")
     cfg_cls = getattr(lp, "Float6QuantConfig", None)
     if cfg_cls is None:
-        missing.append("Float6QuantConfig")
+        need(key, "Float6QuantConfig")
     else:
         have = {f.name for f in dataclasses.fields(cfg_cls)}
         if p.mxfp6_backward == "mxfp4":
-            key = f"{SECTION}.mxfp6_backward=mxfp4"
-            missing += [f"Float6QuantConfig.{n}" for n in FP6_BACKWARD_FIELDS if n not in have]
+            option = f"{SECTION}.mxfp6_backward=mxfp4"
+            asked.append(option)
+            for n in FP6_BACKWARD_FIELDS:
+                if n not in have:
+                    need(option, f"Float6QuantConfig.{n}")
             if not hasattr(lp.Format, "E2M1_X2"):
-                missing.append("Format.E2M1_X2")
+                need(option, "Format.E2M1_X2")
         if p.mxfp6_fprop_weight == "mxfp4":
             # feature check on the dataclass field, never a version number: only a Turbo that has it can run A6W4
-            key = f"{SECTION}.mxfp6_fprop_weight=mxfp4"
+            option = f"{SECTION}.mxfp6_fprop_weight=mxfp4"
+            asked.append(option)
             if FP6_FPROP_WEIGHT_FIELD not in have:
-                missing.append(f"Float6QuantConfig.{FP6_FPROP_WEIGHT_FIELD}")
-            if not hasattr(lp.Format, "E2M1_X2") and "Format.E2M1_X2" not in missing:
-                missing.append("Format.E2M1_X2")
+                need(option, f"Float6QuantConfig.{FP6_FPROP_WEIGHT_FIELD}")
+            if not hasattr(lp.Format, "E2M1_X2"):
+                need(option, "Format.E2M1_X2")
         if p.mxfp6_backend != "default":
-            key = f"{SECTION}.mxfp6_backend={p.mxfp6_backend}"
+            option = f"{SECTION}.mxfp6_backend={p.mxfp6_backend}"
+            asked.append(option)
             if "default_backend" not in have:
-                missing.append("Float6QuantConfig.default_backend")
+                need(option, "Float6QuantConfig.default_backend")
             else:
                 from primus_turbo.pytorch.core.backend import BackendType
 
                 if not hasattr(BackendType, p.mxfp6_backend.upper()):
-                    missing.append(f"BackendType.{p.mxfp6_backend.upper()}")
-    if missing:
+                    need(option, f"BackendType.{p.mxfp6_backend.upper()}")
+    if needs:
+        version = getattr(primus_turbo, "__version__", "unknown")
         raise RuntimeError(
-            f"{key} needs a Primus-Turbo with an MXFP6 GEMM that takes it; installed primus_turbo "
-            f"{getattr(primus_turbo, '__version__', 'unknown')} lacks {', '.join(missing)}"
+            "; ".join(
+                f"{option} needs a Primus-Turbo with an MXFP6 GEMM that takes it; installed primus_turbo {version} "
+                f"lacks {', '.join(pieces)}"
+                for option, pieces in needs.items()
+            )
         )
     try:
         fp6_config(p)  # Turbo validates the combination (for example a backend gemm_fp6 does not register)
     except (ValueError, TypeError) as exc:
-        raise RuntimeError(f"{key}: Turbo rejects the config: {exc}") from exc
+        raise RuntimeError(f"{', '.join(asked)}: Turbo rejects the config: {exc}") from exc
 
 
 def _preflight_gemm(p: Precision) -> None:

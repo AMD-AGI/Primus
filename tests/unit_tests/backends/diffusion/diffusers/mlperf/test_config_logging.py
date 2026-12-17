@@ -185,6 +185,21 @@ def test_the_keys_of_the_fsdp_recipes_are_accounted_for():
     )
 
 
+def test_each_mxfp4_option_alone_makes_mxfp4_the_lowest_linear_precision():
+    """The forward weight format and the backward format each decide it: the disclosure does not lean on one option
+    requiring the other."""
+    for backward, fprop_weight, want in (
+        ("mxfp6", "mxfp6", "mxfp6"),
+        ("mxfp4", "mxfp6", "mxfp4"),
+        ("mxfp6", "mxfp4", "mxfp4"),
+        ("mxfp4", "mxfp4", "mxfp4"),
+    ):
+        got = ml.derived_precisions("mxfp6", "flash", True, "float32", backward, fprop_weight)
+        assert got["linear"] == want, (backward, fprop_weight)
+    # only an mxfp6 linear has these options
+    assert ml.derived_precisions("bf16", "flash", True, "float32", "mxfp4", "mxfp4")["linear"] == "bfloat16"
+
+
 def test_an_unknown_parameter_dtype_is_refused_not_guessed():
     with pytest.raises(ValueError, match="no known disclosure value"):
         ml.derived_precisions("bf16", "flash", False, "float16")
