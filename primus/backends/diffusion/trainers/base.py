@@ -467,6 +467,7 @@ class BaseWanTrainer:
 
         self.global_step = 0
         self._nb = None
+        self._sss = None  # sign-scheme step wiring (sign_scheme_steps.py), set in train()
         logger.info("Rank %d entering MLPerf logger setup", self.rank)
         self._setup_mlperf()
         logger.info("Rank %d completed MLPerf logger setup", self.rank)
@@ -727,6 +728,8 @@ class BaseWanTrainer:
     def _mlperf_warmup(self) -> None:
         if not (self.mlperf_warmup_train_steps or self.mlperf_warmup_validation_steps):
             return
+        if getattr(self, "_sss", None) is not None:
+            self._sss.warmup()  # the warmup GEMMs run before the first step's set_iteration
 
         make_train_batch = getattr(self.processing_class, "make_synthetic_batch", None)
         make_eval_batch = getattr(self.eval_processor, "make_synthetic_batch", None)
@@ -959,6 +962,8 @@ class BaseWanTrainer:
             for step, batch in enumerate(self.eval_dataloader):
                 if max_steps > 0 and step >= max_steps:
                     break
+                if getattr(self, "_sss", None) is not None:
+                    self._sss.eval_batch(self.global_step, step)
                 if getattr(self, "_nb", None) is not None:
                     self._nb.eval_batch(self.global_step, step)
                 local_count = self._infer_local_batch_size(batch)
@@ -1146,6 +1151,12 @@ class BaseWanTrainer:
         torch.cuda.reset_peak_memory_stats()
         self._start_profiler()
 
+        # Sign schemes (NUMBUG_SCHEME, FLUX_MXFP8=1): scheme2 iteration per step / eval batch / warmup
+        # and the DP rank, with or without NUMBUG_OUT (primus/backends/diffusion/sign_scheme_steps.py)
+        from primus.backends.diffusion import sign_scheme_steps as _sss
+
+        self._sss = _sss.build(self.rank, log=logger.info)
+
         if self.mlperf_enabled:
             from primus.backends.diffusion.models.quantization import (
                 flux_fprop_switch as _fsw_mod,
@@ -1225,6 +1236,8 @@ class BaseWanTrainer:
                     logger.info("First training batch loaded; entering forward pass")
                 is_update_step = ((batch_idx + 1) % max(1, self.grad_accum_steps)) == 0
                 local_samples_in_update += self._infer_local_batch_size(batch)
+                if self._sss is not None and batch_idx % max(1, self.grad_accum_steps) == 0:
+                    self._sss.step_begin(self.global_step + 1)
                 if self._nb is not None and batch_idx % max(1, self.grad_accum_steps) == 0:
                     self._nb.step_begin(self.global_step + 1, batch)
                 _prng_set_key("train", self.global_step + 1, self.rank, batch_idx % max(1, self.grad_accum_steps))

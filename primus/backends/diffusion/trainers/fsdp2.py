@@ -34,6 +34,7 @@ except ImportError:
     # trainer should still succeed on a torch that does not have it.
     AllGather = None
 
+from primus.backends.diffusion import sign_scheme_steps
 from primus.backends.diffusion.distributed import (
     create_device_mesh,
     load_checkpoint_dtcp,
@@ -638,6 +639,7 @@ class FSDP2Trainer(BaseWanTrainer):
     def _load_checkpoint(self, path):
         if self.rank == 0:
             logger.info(f"Loading checkpoint from {path}")
+            sign_scheme_steps.check_provenance(path, logger.warning)  # sign-scheme seed / scheme / tiles
 
         if self.save_strategy == "dit_only":
             core_model = self.model
@@ -710,6 +712,7 @@ class FSDP2Trainer(BaseWanTrainer):
         if self.world_size > 1:
             dist.barrier()
         if self.rank == 0:
+            sign_scheme_steps.save_provenance(path)  # sign_scheme.json (no-op without a sign scheme)
             open(os.path.join(path, ".complete"), "a", encoding="utf-8").close()
         if self.world_size > 1:
             dist.barrier()
