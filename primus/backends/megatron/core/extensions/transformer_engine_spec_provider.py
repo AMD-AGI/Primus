@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import copy
 import inspect
 import warnings
 from types import SimpleNamespace
@@ -530,6 +531,24 @@ class Glm5NextSpecProvider(PrimusTurboSpecProvider):
         return self.layer_norm(rms_norm=True)
 
 
+_K3_LINEAR_GROUPS = ("attn", "mlp")
+
+
+def _k3_bf16_linear_groups(cfg) -> frozenset:
+    """``turbo_gemm_k3_bf16_linears`` as a set of group names (a list or a comma-separated string)."""
+    raw = getattr(cfg, "turbo_gemm_k3_bf16_linears", None)
+    if raw is None:
+        return frozenset()
+    names = raw.split(",") if isinstance(raw, str) else list(raw)
+    groups = frozenset(n.strip() for n in names if n and n.strip())
+    unknown = groups - set(_K3_LINEAR_GROUPS)
+    if unknown:
+        raise ValueError(
+            f"turbo_gemm_k3_bf16_linears: unknown group(s) {sorted(unknown)}; expected {_K3_LINEAR_GROUPS}"
+        )
+    return groups
+
+
 class KimiK3SpecProvider(PrimusTurboSpecProvider):
     """Kimi K3 provider rooted on PrimusTurboSpecProvider.
 
@@ -550,6 +569,31 @@ class KimiK3SpecProvider(PrimusTurboSpecProvider):
     def __init__(self, config=None):
         super().__init__()
         self.config = config
+
+    def k3_linears(self, group: str) -> "KimiK3SpecProvider":
+        """The provider whose linear classes one group of K3 slots uses.
+
+        ``group`` is ``"attn"`` (KDA and MLA projections) or ``"mlp"`` (the dense
+        layer's MLP and the shared experts). Groups listed in
+        ``turbo_gemm_k3_bf16_linears`` get a copy of this provider that answers as
+        with ``use_turbo_gemm: false`` (the TE linears, BF16 on gfx1250); every other
+        group gets this provider. With the list empty (the default) it is always
+        ``self``, so the specs are what they were.
+        """
+        if group not in _K3_LINEAR_GROUPS:
+            raise ValueError(f"unknown K3 linear group {group!r}; expected one of {_K3_LINEAR_GROUPS}")
+        groups = _k3_bf16_linear_groups(self.cfg)
+        if groups and not getattr(self.cfg, "use_turbo_gemm", False):
+            warnings.warn(
+                "turbo_gemm_k3_bf16_linears is set but use_turbo_gemm is false: every K3 linear is a TE linear "
+                "already, the setting changes nothing."
+            )
+        if not getattr(self.cfg, "use_turbo_gemm", False) or group not in groups:
+            return self
+        bf16 = copy.copy(self)
+        bf16.cfg = copy.copy(self.cfg)
+        bf16.cfg.use_turbo_gemm = False
+        return bf16
 
     def k3_norm_module(self) -> type:
         """Norm module used by K3 specs (block / layer / final / latent MoE).
