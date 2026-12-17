@@ -1,0 +1,96 @@
+work_group: ${PRIMUS_TEAM:amd}
+user_name: ${PRIMUS_USER:root}
+exp_name: ${PRIMUS_EXP_NAME:ergo_bf16-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+# Amazon-FMR/Ergo-bf16 (64 layers, 256 experts top-8 + 1 shared expert, 1.1T parameters)
+# BF16 pretraining on MI300X. Defaults are a single-node layout (TP 1, PP 1, EP 8) that
+# trains a depth-cut model (--num_layers 4: the dense layer 0 and three MoE layers, the third a
+# global NoPE layer) on mock data, as the trainer test does. The full model needs ~12-13 nodes
+# of MI355X (18 bytes per parameter with the distributed optimizer): set PRIMUS_PP / PRIMUS_EP
+# (EP <= 8 per node for Primus-Turbo; EP must divide 256) and GBS accordingly.
+# Model code: primus/backends/megatron/core/models/ergo/;
+# HF -> Megatron weights: primus/backends/megatron/checkpoint/native_loader_ergo.py.
+
+modules:
+  pre_trainer:
+    framework: megatron
+    config: pre_trainer.yaml
+
+    model: ${PRIMUS_MODEL:ergo_bf16}.yaml
+    overrides:
+      # log
+      wandb_project: "Primus_Ergo"
+      stderr_sink_level: DEBUG
+      log_avg_skip_iterations: 2
+      log_avg_reset_interval: 50
+
+      # hyper parameters
+      train_iters: ${TRAIN_ITERS:20}
+      micro_batch_size: ${MBS:1}
+      global_batch_size: ${GBS:8}
+      seq_length: ${PRIMUS_SEQ_LENGTH:4096}
+      max_position_embeddings: ${PRIMUS_MAX_POSITION_EMBEDDINGS:4096}
+      lr: 3.0e-5
+      min_lr: 3.0e-6
+      lr_warmup_iters: ${PRIMUS_LR_WARMUP_ITERS:2}
+      lr_decay_iters: null
+      lr_decay_style: cosine
+      weight_decay: 0.1
+      adam_beta1: 0.9
+      adam_beta2: 0.95
+      eod_mask_loss: true
+
+      # parallel (expert_tensor_parallel_size stays 1: the per-expert norm needs full rows)
+      tensor_model_parallel_size: ${PRIMUS_TP:1}
+      pipeline_model_parallel_size: ${PRIMUS_PP:1}
+      expert_model_parallel_size: ${PRIMUS_EP:8}
+      expert_tensor_parallel_size: 1
+      sequence_parallel: ${PRIMUS_SP:true}
+      overlap_grad_reduce: true
+      overlap_param_gather: true
+      gradient_accumulation_fusion: false
+
+      # data: mock by default; for real data set PRIMUS_MOCK_DATA=false and PRIMUS_TOKENIZED_DATA_PATH
+      mock_data: ${PRIMUS_MOCK_DATA:true}
+      train_data_path: ${PRIMUS_TOKENIZED_DATA_PATH:null}
+      valid_data_path: null
+      test_data_path: null
+
+      # optimizer
+      use_distributed_optimizer: true
+      use_precision_aware_optimizer: false
+
+      # recompute: off by default
+      recompute_granularity: ${RECOMPUTE_GRANULARITY:null}
+      recompute_method: ${RECOMPUTE_METHOD:null}
+      recompute_num_layers: ${PRIMUS_RECOMPUTE_LAYERS:null}
+
+      # ckpt
+      finetune: false
+      auto_continue_train: false
+      load: null
+      # from random weights: aux-loss-free load balancing (the preset keeps the released
+      # selection bias frozen, rate 0.0, for fine-tuning)
+      moe_router_bias_update_rate: 1.0e-3
+      save: null
+      save_interval: 20000
+      disable_last_saving: true
+      ckpt_format: torch_dist
+      auto_detect_ckpt_format: true
+      eval_iters: 0
+
+      # Primus-Turbo: grouped GEMM experts (ErgoTurboGroupedMLP keeps the per-expert output
+      # norm, applied with the routing prob after the experts). DeepEP is opt-in
+      # (PRIMUS_USE_TURBO_DEEPEP=true, expert group within one node). Attention stays TE
+      # (sliding window); the Ergo norms are their own fp32 modules.
+      enable_primus_turbo: ${PRIMUS_ENABLE_TURBO:true}
+      use_turbo_attention: false
+      use_turbo_grouped_gemm: true
+      use_turbo_deepep: ${PRIMUS_USE_TURBO_DEEPEP:false}
+      turbo_deepep_num_cu: 32
+      turbo_deepep_use_comm_stream: false
+      moe_permute_fusion: true
+
+      cross_entropy_loss_fusion: true
+      cross_entropy_fusion_impl: te
