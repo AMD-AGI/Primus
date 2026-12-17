@@ -1,0 +1,48 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+#
+# Kimi K3.1 Pro 4-layer proxy pretraining in MXFP8 on 1 node of 4x MI455X (gfx1250):
+# the precision sibling of kimi_k3.1_pro_4L-BF16-pretrain.yaml (same shape and
+# settings; see its header).
+#
+# MXFP8 is E4M3 data with one E8M0 scale per 32 values along each GEMM's
+# reduction dimension. Primus-Turbo quantizes, and it has to be one with the
+# gfx1250 MXFP8 GEMMs. TransformerEngine's MXFP8 recipe does not run on
+# gfx1250, so its autocast stays off and every other module runs BF16, the LM
+# head included.
+#   - KDA and MLA projections: MXFP8.
+#   - Routed experts: MXFP8 on the grouped GEMMs behind DeepEP. MegaMoE stays
+#     off: its MXFP8 path has no situ activation.
+#   - Dense layer MLP and shared experts: BF16 (turbo_gemm_k3_bf16_linears: mlp).
+#     With them in MXFP8 too, the loss gap to BF16 grows through training.
+#   - The MXFP8 wgrads accumulate into main_grad inside the GEMM.
+# PRIMUS_MEGA_MOE and PRIMUS_TURBO_DEEPEP still override the expert path; MegaMoE with
+# this recipe stops at model build. As with the BF16 recipe, train on real data with
+# PRIMUS_GG_BACKEND=default (the FlyDSL grouped GEMM's known defect, see its header).
+###############################################################################
+
+extends:
+  - kimi_k3.1_pro_4L-BF16-pretrain.yaml
+
+exp_name: ${PRIMUS_EXP_NAME:kimi_k3.1_pro_4L-MXFP8-pretrain}
+
+modules:
+  pre_trainer:
+    overrides:
+      fp8: e4m3
+      fp8_recipe: mxfp8
+      # the K3 linears on Primus-Turbo's GEMMs, which quantize, except the groups listed below
+      use_turbo_gemm: true
+      turbo_gemm_k3_bf16_linears: mlp
+      # the expert groups reach the grouped GEMMs as they are, without TransformerEngine's zero-padding
+      turbo_grouped_gemm_without_padding: true
+      # the routed experts on DeepEP and the grouped GEMMs
+      use_turbo_mega_moe: ${PRIMUS_MEGA_MOE:false}
+      use_turbo_deepep: ${PRIMUS_TURBO_DEEPEP:true}
+      # the per-step quantized expert weight copies are not kept resident
+      turbo_grouped_gemm_cache_quantized_weights: false
+      turbo_gemm_wgrad_accum_fusion: true
+      turbo_grouped_gemm_wgrad_accum_fusion: true
