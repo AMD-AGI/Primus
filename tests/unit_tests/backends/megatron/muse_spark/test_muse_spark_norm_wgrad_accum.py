@@ -256,13 +256,17 @@ def test_gated_residual_accum_against_the_compiled_region(with_post_weight):
     post_gain = None if post is None else centered_gain(post)
     out_ref = cn.compiled(cn.gated_residual_math)(branch, residual, gate, post_gain, temperature, 1e-6)
     want = torch.autograd.grad(out_ref, (branch, residual) + params, g)
+    with torch.no_grad():  # the forward as the autograd.Function runs it: no grad, the gain an fp32 input
+        out_fwd = cn.compiled(cn.gated_residual_math)(
+            branch, residual, gate, None if post is None else centered_gain(post), temperature, 1e-6
+        )
     runs = []
     for _ in range(2):
         for p in params:
             p.main_grad.zero_()
             p.grad_added_to_main_grad = False
         out = nwa.gated_residual_accum(branch, residual, gate, post, temperature, 1e-6)
-        assert torch.equal(out, out_ref)
+        assert torch.equal(out, out_fwd)
         d_branch, d_residual = torch.autograd.grad(out, (branch, residual), g)
         assert all(p.grad_added_to_main_grad is True for p in params)
         runs.append([d_branch, d_residual] + [p.main_grad.clone() for p in params])
