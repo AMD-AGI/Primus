@@ -24,6 +24,7 @@ motivated the scanner:
 from __future__ import annotations
 
 import importlib.util
+import os
 import textwrap
 from pathlib import Path
 
@@ -311,6 +312,24 @@ def fake_flops_patch(ctx):
 """
 
 
+_MAXTEXT_CONFIG_PATCH_SRC = """
+from typing import Literal
+
+
+def _new_fields(Field):
+    return {
+        "use_turbo_grouped_gemm": (bool, Field(False, description="Use the Turbo grouped GEMM.")),
+        "turbo_grouped_gemm_backend": (Literal["ck", "hipblaslt"], Field("ck")),
+        "remat_extra_saved_names": (list, Field(default_factory=list)),
+    }
+
+
+def _helper_table():
+    # Not a field table: only the one named `_new_fields` is read.
+    return {"not_a_field": 1}
+"""
+
+
 def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(textwrap.dedent(text).lstrip())
@@ -560,6 +579,75 @@ def test_megatron_args_reads_are_derived_from_the_backend_package(megatron_repo:
     # Neither is an environment variable, so a config that sets one still fails.
     assert "HSA_NO_SCRATCH_RECLAIM" not in patterns
     assert all(r.consumer.startswith("primus/backends/megatron/") for r in rules)
+
+
+def test_removed_megatron_arg_is_not_revived_by_compatibility_metadata():
+    patterns = {r.pattern for r in extract_args_read_rules(_REPO_ROOT, "megatron")}
+
+    assert "async_tensor_model_parallel_allreduce" not in patterns
+
+
+def test_maxtext_patch_fields_are_derived_from_the_field_table(fake_repo: Path):
+    """`config_patches.py` adds fields to MaxText's pydantic config at runtime; they are read as AST."""
+    _write(fake_repo / "primus/backends/maxtext/patches/config_patches.py", _MAXTEXT_CONFIG_PATCH_SRC)
+
+    keys, source = extract_backend_config_extensions(fake_repo, "maxtext")
+
+    assert keys == {"use_turbo_grouped_gemm", "turbo_grouped_gemm_backend", "remat_extra_saved_names"}
+    assert source == "primus/backends/maxtext/patches/config_patches.py"
+    schema = build_schema(fake_repo, "maxtext")
+    assert keys <= schema.keys
+    assert {"run_name", "steps"} <= schema.keys  # upstream's keys stay legal
+    assert "not_a_field" not in schema.keys
+
+
+def test_maxtext_without_a_field_table_adds_nothing(fake_repo: Path):
+    assert extract_backend_config_extensions(fake_repo, "maxtext") == (frozenset(), "")
+    assert build_schema(fake_repo, "maxtext").keys == {"run_name", "steps", "per_device_batch_size"}
+
+
+def test_maxtext_scan_accepts_patched_fields_but_reports_a_typo(fake_repo: Path):
+    _write(fake_repo / "primus/backends/maxtext/patches/config_patches.py", _MAXTEXT_CONFIG_PATCH_SRC)
+    _write(
+        fake_repo / "examples/maxtext/configs/probe.yaml",
+        """
+        work_group: amd
+        modules:
+          pre_trainer:
+            framework: maxtext
+            config: pre_trainer.yaml
+            model: fake.yaml
+            overrides:
+              steps: 10
+              use_turbo_grouped_gemm: true
+              turbo_grouped_gemm_backend: ck
+              use_turbo_grouped_gemm_typo: true
+        """,
+    )
+
+    result = scan_backend(fake_repo, "maxtext")
+
+    assert [f.key for f in result.findings] == ["use_turbo_grouped_gemm_typo"]
+    assert not result.errors
+
+
+def test_maxtext_patch_fields_of_the_real_tree_are_schema():
+    """The ten Primus fields the configs set, which the pinned MaxText does not define."""
+    keys, source = extract_backend_config_extensions(_REPO_ROOT, "maxtext")
+
+    assert source == "primus/backends/maxtext/patches/config_patches.py"
+    assert {
+        "expert_balance",
+        "moe_weights_on_activation",
+        "use_turbo_grouped_gemm",
+        "turbo_grouped_gemm_backend",
+        "turbo_grouped_gemm_quant",
+        "use_turbo_deepep_dispatch",
+        "turbo_deepep_num_cu",
+        "turbo_deepep_fp8_dispatch",
+        "turbo_deepep_recv_token_factor",
+        "remat_extra_saved_names",
+    } <= keys
 
 
 def test_megatron_config_extension_fields_are_schema(megatron_repo: Path):
@@ -912,6 +1000,25 @@ def _exp_yaml(overrides: str) -> str:
     )
 
 
+def test_scan_skips_top_level_env_but_checks_override_env(fake_repo: Path):
+    _write(
+        fake_repo / "examples/torchtitan/configs/top_env.yaml",
+        "env:\n  XLA_FLAGS: --xla_gpu_autotune_level=5\n" + _exp_yaml("training:\n  seq_len: 4096"),
+    )
+    _write(
+        fake_repo / "examples/torchtitan/configs/override_env.yaml",
+        _exp_yaml("env:\n  XLA_FLAGS: --xla_gpu_autotune_level=5\ntraining:\n  seq_len: 4096"),
+    )
+
+    env_findings = [
+        finding for finding in scan_backend(fake_repo, "torchtitan").findings if finding.key == "env"
+    ]
+
+    assert [(finding.key, Path(finding.file).name) for finding in env_findings] == [
+        ("env", "override_env.yaml")
+    ]
+
+
 def test_scan_reports_only_unknown_keys(fake_repo: Path):
     _write(
         fake_repo / "examples/torchtitan/configs/probe.yaml",
@@ -964,6 +1071,22 @@ def test_unloadable_config_is_reported_not_raised(fake_repo: Path):
     assert result.errors[0].message.startswith("cannot resolve `examples/torchtitan/configs/missing.yaml`")
 
 
+def test_required_env_var_is_not_a_load_failure(fake_repo: Path, monkeypatch):
+    """Only key names are read, so a `${VAR}` the runner supplies must not leave the config
+    unchecked, and the scan must not leak the stand-in into the environment."""
+    monkeypatch.delenv("PRIMUS_SCHEMA_TEST_PATH", raising=False)
+    _write(
+        fake_repo / "examples/torchtitan/configs/env.yaml",
+        _exp_yaml("training:\n  seq_len: 8\n  outside_schema: ${PRIMUS_SCHEMA_TEST_PATH}\n"),
+    )
+
+    result = scan_backend(fake_repo, "torchtitan")
+
+    assert result.errors == ()
+    assert [f.key for f in result.findings] == ["training.outside_schema"]
+    assert "PRIMUS_SCHEMA_TEST_PATH" not in os.environ
+
+
 def test_unloadable_config_does_not_count_as_checked(fake_repo: Path):
     """The whole point of the tool is that nothing passes unexamined."""
     _write(fake_repo / "examples/torchtitan/configs/ok.yaml", _exp_yaml("training:\n  seq_len: 8\n"))
@@ -1001,6 +1124,31 @@ def test_megatron_scan_reports_only_unknown_keys(megatron_repo: Path):
     assert result.available
     assert {f.key for f in result.findings} == {"renamed_away"}
     assert not result.errors
+
+
+def test_megatron_scan_covers_all_experiment_roots(megatron_repo: Path):
+    paths = (
+        "examples/megatron/exp_pretrain.yaml",
+        "examples/mlperf/probe.yaml",
+        "examples/moe_package/configs/probe.yaml",
+        "tests/trainer/probe.yaml",
+    )
+    config = """
+        modules:
+          pre_trainer:
+            framework: megatron
+            config: pre_trainer.yaml
+            model: fake.yaml
+            overrides:
+              outside_schema: true
+    """
+    for path in paths:
+        _write(megatron_repo / path, config)
+
+    result = scan_backend(megatron_repo, "megatron")
+    findings = {finding.file for finding in result.findings if finding.key == "outside_schema"}
+
+    assert findings == set(paths)
 
 
 def test_scan_without_submodule_is_unavailable(tmp_path: Path):
@@ -1240,8 +1388,48 @@ def test_cli_warn_only_suppresses_the_failure(fake_repo: Path, monkeypatch, caps
     assert cli.main() == 0
 
 
-def test_cli_reports_a_misplaced_key_apart_from_drift(megatron_repo: Path, monkeypatch, capsys):
-    """The two need different fixes, so they must not share a table."""
+def test_cli_annotates_a_failure_and_ends_with_a_verdict(fake_repo: Path, monkeypatch, capsys):
+    """A red check has to say what broke on the checks page, not only in the job summary."""
+    config = _write(
+        fake_repo / "examples/torchtitan/configs/probe.yaml",
+        _exp_yaml("training:\n  seed: 42\n"),
+    )
+    line = next(n for n, text in enumerate(config.read_text().splitlines(), 1) if "seed:" in text)
+    summary = fake_repo / "summary.md"
+    cli = _load_cli()
+    monkeypatch.setattr(cli, "ROOT", fake_repo)
+    argv = ["check_config_schema.py", "--backend", "torchtitan", "--annotate", "--summary-file", str(summary)]
+    monkeypatch.setattr("sys.argv", argv)
+
+    assert cli.main() == 1
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"::error file=examples/torchtitan/configs/probe.yaml,line={line},"
+        "title=Unknown torchtitan key%3A training.seed::"
+    ) in "\n".join(out)
+    assert out[-1].startswith(
+        "Backend config schema check FAILED: 1 unknown key(s) in 1 config(s): training.seed"
+    )
+    report = summary.read_text()
+    assert "`training.seed`" in report and "::error" not in report
+
+    monkeypatch.setattr("sys.argv", argv + ["--warn-only"])
+    assert cli.main() == 0
+    assert "::error" not in capsys.readouterr().out
+
+
+def test_annotations_stay_within_what_github_shows():
+    cli = _load_cli()
+    rows = [_row(f"dead_{i}", (f"cfg{i}.yaml",)) for i in range(cli.MAX_ANNOTATIONS + 3)]
+
+    out = cli.build_annotations(rows, [], [], [], "allow.yaml")
+
+    assert len(out) == cli.MAX_ANNOTATIONS
+    assert out[-1] == "::error title=More schema findings::4 more finding(s); see the job summary."
+
+
+def test_cli_reports_a_misplaced_key_without_gating(megatron_repo: Path, monkeypatch, capsys):
+    """Model-scoped findings need owner validation, so report but do not gate."""
     _write(
         megatron_repo / "examples/megatron/configs/stray.yaml",
         """
@@ -1259,7 +1447,7 @@ def test_cli_reports_a_misplaced_key_apart_from_drift(megatron_repo: Path, monke
     monkeypatch.setattr(cli, "ROOT", megatron_repo)
     monkeypatch.setattr("sys.argv", ["check_config_schema.py", "--backend", "megatron"])
 
-    assert cli.main() == 1
+    assert cli.main() == 0
     out = capsys.readouterr().out
     assert "No drift: every key in" in out  # the key exists; it is only misplaced
     assert "Keys set on a model that cannot read them" in out

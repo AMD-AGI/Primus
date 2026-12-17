@@ -204,6 +204,16 @@ def _getattr(obj, name, default=None):
     return v if v is not None else default
 
 
+def _norm_epsilon(megatron_args, default=1e-5):
+    """The norm epsilon the checkpoint was trained with.
+
+    Megatron stores it as ``layernorm_epsilon`` (the dest of ``--norm-epsilon``).
+    ``norm_epsilon`` is the key older Primus configs wrote, which Megatron never
+    read, so it is only a fallback for namespaces that lack ``layernorm_epsilon``.
+    """
+    return _getattr(megatron_args, "layernorm_epsilon", _getattr(megatron_args, "norm_epsilon", default))
+
+
 def create_config_from_checkpoint(checkpoint, args):
     """Create HuggingFace config by reading everything from ``checkpoint['args']``.
 
@@ -223,7 +233,7 @@ def create_config_from_checkpoint(checkpoint, args):
         "vocab_size": _getattr(megatron_args, "padded_vocab_size", args.vocab_size),
         "num_attention_heads": _getattr(megatron_args, "num_attention_heads", args.num_attention_heads),
         # Norm / dtype
-        "layernorm_epsilon": _getattr(megatron_args, "norm_epsilon", 1e-5),
+        "layernorm_epsilon": _norm_epsilon(megatron_args, 1e-5),
         "torch_dtype": "bfloat16" if getattr(megatron_args, "bf16", False) else "float32",
         # Embeddings
         "tie_word_embeddings": not untie,

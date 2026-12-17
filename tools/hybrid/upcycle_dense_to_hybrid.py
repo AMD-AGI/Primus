@@ -39,7 +39,6 @@ Point the hybrid pretrain YAML at the output directory::
     finetune: true
     no_load_optim: true
     no_load_rng: true
-    auto_continue_train: false
 """
 
 from __future__ import annotations

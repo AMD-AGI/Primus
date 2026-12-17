@@ -62,7 +62,7 @@ def derive_megatron_fields(cfg):
         ffn_hidden_size=cfg["intermediate_size"],
         num_attention_heads=cfg["num_attention_heads"],
         kv_channels=cfg.get("v_head_dim", 128),
-        norm_epsilon=cfg.get("rms_norm_eps", 1e-6),
+        layernorm_epsilon=cfg.get("rms_norm_eps", 1e-6),
         vocab_size=cfg["vocab_size"],
         untie_embeddings_and_output_weights=not cfg.get("tie_word_embeddings", False),
         # ---- MLA ----
@@ -112,7 +112,7 @@ def build_margs(cfg_fields, args):
         "ffn_hidden_size",
         "num_attention_heads",
         "kv_channels",
-        "norm_epsilon",
+        "layernorm_epsilon",
         "untie_embeddings_and_output_weights",
         "multi_latent_attention",
         "q_lora_rank",

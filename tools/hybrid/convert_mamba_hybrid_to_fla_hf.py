@@ -252,6 +252,20 @@ def convert_mamba2_block(state, sub_mixer, prefix, fla_cfg):
     return out
 
 
+def _norm_epsilon(primus_args, default=1e-6):
+    """The norm epsilon the checkpoint was trained with.
+
+    Megatron stores it as ``layernorm_epsilon`` (the dest of ``--norm-epsilon``).
+    ``norm_epsilon`` is the key older Primus configs wrote, which Megatron never
+    read, so it is only a fallback for namespaces that lack ``layernorm_epsilon``.
+    """
+    for name in ("layernorm_epsilon", "norm_epsilon"):
+        v = primus_args.get(name)
+        if v is not None:
+            return v
+    return default
+
+
 def build_fla_config(primus_args, base_attn_cfg):
     """Build an HF Mamba2 config that matches the PRIMUS-trained dims.
 
@@ -294,7 +308,7 @@ def build_fla_config(primus_args, base_attn_cfg):
         # rounding noise.
         "residual_in_fp32": False,
         "rmsnorm": True,
-        "norm_eps": primus_args.get("norm_epsilon", 1e-6),
+        "norm_eps": _norm_epsilon(primus_args, 1e-6),
         "chunk_size": 256,
         "D_has_hdim": False,
         "norm_before_gate": False,
@@ -325,27 +339,36 @@ def build_fla_config(primus_args, base_attn_cfg):
     return cfg
 
 
+_CHECKPOINT_ARG_KEYS = (
+    "hidden_size",
+    "ffn_hidden_size",
+    "padded_vocab_size",
+    "mamba_state_dim",
+    "mamba_head_dim",
+    "mamba_num_groups",
+    "mamba_expand",
+    "max_position_embeddings",
+    "layernorm_epsilon",
+    "norm_epsilon",
+)
+
+
+def primus_args_from_checkpoint(ckpt_args):
+    """The subset of the Megatron ``args`` stored in a checkpoint that sizes the HF config."""
+    primus_args = {}
+    if ckpt_args is not None:
+        for k in _CHECKPOINT_ARG_KEYS:
+            v = getattr(ckpt_args, k, None)
+            if v is not None:
+                primus_args[k] = v
+    return primus_args
+
+
 def convert(checkpoint, hybrid_pattern, base_attn_cfg, primus_args_override=None):
     state = checkpoint["model"]
 
     # Pull Primus's actual dims out of the checkpoint so config matches weights.
-    ckpt_args = checkpoint.get("args", None)
-    primus_args = {}
-    if ckpt_args is not None:
-        for k in (
-            "hidden_size",
-            "ffn_hidden_size",
-            "padded_vocab_size",
-            "mamba_state_dim",
-            "mamba_head_dim",
-            "mamba_num_groups",
-            "mamba_expand",
-            "max_position_embeddings",
-            "norm_epsilon",
-        ):
-            v = getattr(ckpt_args, k, None)
-            if v is not None:
-                primus_args[k] = v
+    primus_args = primus_args_from_checkpoint(checkpoint.get("args", None))
     if primus_args_override:
         primus_args.update(primus_args_override)
 

@@ -54,7 +54,6 @@ modules:
       adam_beta2: 0.95
       eod_mask_loss: true
       init_method_std: 0.008
-      norm_epsilon: 1.0e-6
 
       # === ODC (On-Demand Communication) ===
       # Master switch: route FSDP2 gradient reduce-scatter through ODC's
@@ -100,7 +99,6 @@ modules:
 
       # ckpt
       finetune: false
-      auto_continue_train: false
       load: null
       save: null
       save_interval: 20000

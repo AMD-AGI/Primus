@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
@@ -100,6 +102,10 @@ SCAN_ROOTS = {
     ),
     "megatron": (
         Path("examples/megatron/configs"),
+        Path("examples/megatron/exp_pretrain.yaml"),
+        Path("examples/mlperf"),
+        Path("examples/moe_package/configs"),
+        Path("tests/trainer"),
         Path("primus/configs/modules/megatron"),
         Path("primus/configs/models/megatron"),
     ),
@@ -110,6 +116,10 @@ DEFAULT_ALLOWLIST = Path("tools/ci/config_schema_allowlist.yaml")
 # Keys PrimusParser.parse_trainer_module consumes on the module node itself;
 # they never reach the backend.
 MODULE_RESERVED_KEYS = frozenset({"name", "framework", "config", "model", "overrides", "params"})
+# Keys TrainRuntime consumes from the experiment envelope before the selected
+# module is handed to a backend. The same spelling inside `overrides:` is not
+# reserved and must still be checked.
+EXPERIMENT_RESERVED_KEYS = frozenset({"modules", "env"})
 
 
 # ---------------------------------------------------------------------------
@@ -587,9 +597,45 @@ def _primus_config_classes(repo_root: Path, backend: str) -> tuple[dict[str, ast
     return classes, frozenset(derived)
 
 
+# MaxText's pydantic config cannot be subclassed from here, so the patch package declares the
+# fields it adds in a function of this name that returns ``{field: (type, Field(...))}``; see
+# ``primus/backends/maxtext/patches/config_patches.py``.
+MAXTEXT_FIELD_TABLE = "_new_fields"
+
+
+def extract_maxtext_config_fields(repo_root: Path) -> tuple[frozenset[str], str]:
+    """Keys of the field tables the MaxText patches add to ``MaxTextConfig``, read as AST so that
+    neither MaxText, pydantic nor JAX needs to be importable. A key the pinned MaxText already
+    defines is harmless to list again."""
+    package = repo_root / PATCH_DIRS["maxtext"]
+    if not package.is_dir():
+        return frozenset(), ""
+    keys: set[str] = set()
+    sources: list[str] = []
+    for py in sorted(package.rglob("*.py")):
+        try:
+            tree = ast.parse(py.read_text())
+        except (OSError, SyntaxError):
+            continue
+        found: set[str] = set()
+        for fn in ast.walk(tree):
+            if not (isinstance(fn, ast.FunctionDef) and fn.name == MAXTEXT_FIELD_TABLE):
+                continue
+            for ret in ast.walk(fn):
+                if isinstance(ret, ast.Return) and isinstance(ret.value, ast.Dict):
+                    found |= {name for name in map(_str_constant, ret.value.keys) if name}
+        if found:
+            keys |= found
+            sources.append(str(py.relative_to(repo_root)))
+    return frozenset(keys), ", ".join(sources)
+
+
 def extract_backend_config_extensions(repo_root: Path, backend: str) -> tuple[frozenset[str], str]:
     """Fields of the Primus dataclasses that extend the backend's config class, which
-    ``core_transformer_config_from_args`` copies off ``args`` and thereby makes legal keys."""
+    ``core_transformer_config_from_args`` copies off ``args`` and thereby makes legal keys.
+    MaxText has no such dataclass: its patched-in fields are read from the field table instead."""
+    if backend == "maxtext":
+        return extract_maxtext_config_fields(repo_root)
     classes, derived = _primus_config_classes(repo_root, backend)
     if not derived:
         return frozenset(), ""
@@ -1000,6 +1046,29 @@ def _selected_model(
     return scope.default
 
 
+_REQUIRED_ENV = re.compile(r"Environment variable '([^']+)' is required but not set")
+
+
+def _parse_for_keys(path: Path) -> dict:
+    """``parse_yaml``, except that a required ``${VAR}`` nobody set reads as a placeholder. The
+    check looks at key names and never at a value, and a variable the experiment's runner supplies
+    (a test exports one from its fixture) would otherwise leave the whole config unchecked."""
+    placeholders: list[str] = []
+    try:
+        while True:
+            try:
+                return parse_yaml(str(path))
+            except ValueError as exc:
+                match = _REQUIRED_ENV.search(str(exc))
+                if match is None or match.group(1) in os.environ:
+                    raise
+                os.environ[match.group(1)] = "<unset>"
+                placeholders.append(match.group(1))
+    finally:
+        for name in placeholders:
+            os.environ.pop(name, None)
+
+
 def scan_file(
     path: Path,
     backend: str,
@@ -1009,7 +1078,7 @@ def scan_file(
     scopes: Sequence[ModelScope] = (),
     presets: Mapping[str, str | None] | None = None,
 ) -> tuple[list[Finding], list[ScopedFinding]]:
-    doc = parse_yaml(str(path))
+    doc = _parse_for_keys(path)
     if not isinstance(doc, dict):
         return [], []
     unknown: list[str] = []
@@ -1027,7 +1096,7 @@ def scan_file(
             scoped.extend(ScopedFinding(backend, key, rel, scope, actual) for key in misplaced)
 
     if "modules" in doc:
-        envelope = {k: v for k, v in doc.items() if k != "modules"}
+        envelope = {k: v for k, v in doc.items() if k not in EXPERIMENT_RESERVED_KEYS}
         for framework, keys, module in _module_key_sources(doc):
             if framework != backend:
                 continue

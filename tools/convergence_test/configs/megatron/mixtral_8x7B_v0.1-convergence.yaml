@@ -72,7 +72,7 @@ modules:
       clip_grad: 1.0
       eod_mask_loss: true
       init_method_std: 0.008
-      norm_epsilon: 1.0e-5
+      layernorm_epsilon: 1.0e-5
 
       # Peak HBM is 88% at mbs 1 and 95% at mbs 2 on MI325X. Keep the headroom:
       # per-expert buffers grow as routing becomes less balanced.
@@ -109,7 +109,6 @@ modules:
 
       # ckpt
       finetune: false
-      auto_continue_train: false
       load: null
       save: null
       save_interval: 20000
