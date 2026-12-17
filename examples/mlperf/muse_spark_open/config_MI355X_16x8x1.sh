@@ -36,6 +36,16 @@ export PRIMUS_EVAL_ITERS=${PRIMUS_EVAL_ITERS:-1}
 export PRIMUS_EVAL_SAMPLES=${PRIMUS_EVAL_SAMPLES:-0}   # the whole validation set (5,000)
 export TARGET_ACCURACY=${TARGET_ACCURACY:-1.0}        # set after the pilots
 
+# the quality metric and a schedule in samples (README.md, "Quality metric"; run_and_time.sh applies
+# them). Unset: the accuracy target and the step-based values above.
+export QUALITY_METRIC=${QUALITY_METRIC:-accuracy}               # accuracy | val_loss
+export TARGET_VAL_LOSS=${TARGET_VAL_LOSS:-}                     # val_loss: per question, lower is better
+export PRIMUS_EVAL_LOSS_SAMPLES=${PRIMUS_EVAL_LOSS_SAMPLES:-0}   # val_loss: validation rows (0: all)
+export TRAIN_EPOCHS=${TRAIN_EPOCHS:-}                           # train_iters = floor(epochs x 34,602 / GBS)
+export EVAL_INTERVAL_SAMPLES=${EVAL_INTERVAL_SAMPLES:-}         # eval_interval = samples / GBS, rounded
+# a dead node stops the run in minutes, not Primus's SFT default of an hour
+export PRIMUS_DIST_TIMEOUT_MINUTES=${PRIMUS_DIST_TIMEOUT_MINUTES:-20}
+
 # parallelism
 export PRIMUS_TP=${PRIMUS_TP:-8}
 export PRIMUS_PP=${PRIMUS_PP:-2}
@@ -54,6 +64,9 @@ MLLOG_CONFIG_FILENAME=$(basename "${BASH_SOURCE[0]}")
 export MLLOG_CONFIG_FILENAME
 
 export CUDA_DEVICE_MAX_CONNECTIONS=1
+# PXN on (NCCL's default; Primus's base environment turns it off): on an AINIC network the
+# cross-node expert all-to-all fails without it (ibv_reg_mr_iova2: Invalid argument)
+export NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-0}
 export TOKENIZERS_PARALLELISM=false
 export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 export TRANSFORMERS_OFFLINE=${TRANSFORMERS_OFFLINE:-1}

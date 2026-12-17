@@ -105,6 +105,8 @@ modules:
       context_parallel_size: 1
       sequence_parallel: ${PRIMUS_SP:false}
       use_distributed_optimizer: true
+      # a dead node fails the run in minutes (Primus's SFT default is 60)
+      distributed_timeout_minutes: ${PRIMUS_DIST_TIMEOUT_MINUTES:20}
       overlap_grad_reduce: true
       overlap_param_gather: true
       gradient_accumulation_fusion: false

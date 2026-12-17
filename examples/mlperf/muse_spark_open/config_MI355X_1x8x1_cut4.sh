@@ -33,6 +33,16 @@ export PRIMUS_EVAL_SAMPLES=${PRIMUS_EVAL_SAMPLES:-512}
 export MLPERF_EVAL_SAMPLES=${PRIMUS_EVAL_SAMPLES}
 export TARGET_ACCURACY=${TARGET_ACCURACY:-1.0}   # not reachable by a cut: the run goes to train_iters
 
+# the quality metric and a schedule in samples (README.md, "Quality metric"; run_and_time.sh applies
+# them). Unset: the accuracy target and the step-based values above.
+export QUALITY_METRIC=${QUALITY_METRIC:-accuracy}               # accuracy | val_loss
+export TARGET_VAL_LOSS=${TARGET_VAL_LOSS:-}                     # val_loss: per question, lower is better
+export PRIMUS_EVAL_LOSS_SAMPLES=${PRIMUS_EVAL_LOSS_SAMPLES:-0}   # val_loss: validation rows (0: all)
+export TRAIN_EPOCHS=${TRAIN_EPOCHS:-}                           # train_iters = floor(epochs x 34,602 / GBS)
+export EVAL_INTERVAL_SAMPLES=${EVAL_INTERVAL_SAMPLES:-}         # eval_interval = samples / GBS, rounded
+# a dead node stops the run in minutes, not Primus's SFT default of an hour
+export PRIMUS_DIST_TIMEOUT_MINUTES=${PRIMUS_DIST_TIMEOUT_MINUTES:-20}
+
 # parallelism: one node, experts over the 8 GPUs
 export PRIMUS_TP=${PRIMUS_TP:-1}
 export PRIMUS_PP=${PRIMUS_PP:-1}
