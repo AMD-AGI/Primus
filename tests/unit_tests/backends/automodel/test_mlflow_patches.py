@@ -716,10 +716,8 @@ class TestUploadedLogsDescribeThisRun:
     def test_every_level_is_trimmed_not_just_the_one_the_summary_parses(self, tmp_path):
         logs = tmp_path / "logs"
         stale, fresh = self._stamp(-86400), self._stamp(1)
-        paths = [
+        for name in ("info.log", "debug.log", "warning.log", "error.log"):
             self._write(logs, 0, name, [(stale, "OLD"), (fresh, "NEW")])
-            for name in ("info.log", "debug.log", "warning.log", "error.log")
-        ]
         found = mlflow_patches._find_files(str(logs), ("*.log",))
         assert len(found) == 4
         trimmed, _ = mlflow_patches._trim_logs_to_this_run(found, str(logs))
@@ -2038,11 +2036,9 @@ class TestTraceLensOutputFormat:
 
     def test_every_module_config_pins_the_format(self):
         """A default is not enough if a config can silently omit it."""
-        import pathlib
-
         import yaml
 
-        root = pathlib.Path(__file__).resolve().parents[4] / "primus/configs/modules/automodel"
+        root = Path(__file__).resolve().parents[4] / "primus/configs/modules/automodel"
         for name in ("pre_trainer", "flux_synth_pre_trainer", "wan_synthetic_pre_trainer"):
             cfg = yaml.safe_load((root / f"{name}.yaml").read_text())
             section = cfg.get("primus_mlflow")
@@ -2059,14 +2055,13 @@ class TestUploadDefaults:
         warning live. Pinned in the code default and in every module config, so
         neither can drift from the other."""
         import inspect
-        import pathlib
 
         import yaml
 
         src = inspect.getsource(mlflow_patches._upload_artifacts)
         assert 'upload_logs", True' in src, "code default for upload_logs must be True"
 
-        root = pathlib.Path(__file__).resolve().parents[4] / "primus/configs/modules/automodel"
+        root = Path(__file__).resolve().parents[4] / "primus/configs/modules/automodel"
         for name in ("pre_trainer", "flux_synth_pre_trainer", "wan_synthetic_pre_trainer"):
             cfg = yaml.safe_load((root / f"{name}.yaml").read_text())["primus_mlflow"]
             assert cfg["upload_logs"] is True, f"{name}.yaml: upload_logs must default true"

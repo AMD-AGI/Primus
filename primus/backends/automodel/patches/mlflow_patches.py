@@ -439,9 +439,16 @@ def _install_killed_handler() -> None:
         # Recording the status is best-effort; terminating is not. This
         # handler is installed on rank 0 only, so anything that swallows the
         # SIGTERM leaves rank 0 running after every other rank has gone.
+        #
+        # BaseException, not Exception, and deliberately so: the only job that
+        # matters here is reaching the re-raise below. A second signal arriving
+        # mid-handler raises KeyboardInterrupt, which `except Exception` would
+        # let past -- and the process would then survive the SIGTERM it was
+        # sent. Nothing is swallowed that is not immediately re-raised as the
+        # original signal.
         try:
             end_mlflow_active_run_as_killed()
-        except BaseException as exc:  # pragma: no cover - defensive
+        except BaseException as exc:  # noqa: BLE001 - see above
             logger.warning("[PrimusMLflow] could not record KILLED: %s", exc)
         if callable(previous):
             previous(signum, frame)
@@ -1368,7 +1375,7 @@ def _per_step_worker(queue_obj: Any, run_id: str) -> None:
         from mlflow.tracking import MlflowClient
 
         client = MlflowClient()
-    except BaseException as exc:
+    except Exception as exc:
         logger.warning(
             "[PrimusMLflow] per-step flusher could not reach the tracking server, "
             "dropping per-step metrics and heartbeats: %s",
