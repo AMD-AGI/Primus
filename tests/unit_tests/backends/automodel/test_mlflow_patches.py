@@ -22,6 +22,7 @@ import os
 import sys
 import time
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -587,7 +588,7 @@ class TestLogRotation:
         """What loguru does: rename the full file aside, open a fresh one."""
         rotated = str(path).replace("info.log", "info.2026-01-01_00-00-00_000000.log")
         os.rename(path, rotated)
-        open(path, "w").close()
+        Path(path).write_bytes(b"")
         return rotated
 
     def _run_dir(self, tmp_path):
@@ -708,7 +709,7 @@ class TestUploadedLogsDescribeThisRun:
         mlflow_patches._snapshot_log_offsets(str(tmp_path))  # after rank-3 finished
 
         trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(p3)], str(logs))
-        body = open(trimmed[0]).read()
+        body = Path(trimmed[0]).read_text()
         assert "THIS RUN setup" in body, "this run's lines were dropped"
         assert "LAST RUN setup" not in body, "an earlier run's lines were attributed to this one"
 
@@ -723,7 +724,7 @@ class TestUploadedLogsDescribeThisRun:
         assert len(found) == 4
         trimmed, _ = mlflow_patches._trim_logs_to_this_run(found, str(logs))
         for path in trimmed:
-            body = open(path).read()
+            body = Path(path).read_text()
             assert "NEW" in body and "OLD" not in body, path
 
     def test_an_undatable_file_is_copied_whole_not_dropped(self, tmp_path):
@@ -734,7 +735,8 @@ class TestUploadedLogsDescribeThisRun:
         odd = logs / "info.log"
         odd.write_text("no timestamps here\nnor here\n")
         trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(odd)], str(tmp_path / "logs"))
-        assert open(trimmed[0]).read() == "no timestamps here\nnor here\n"
+        body = Path(trimmed[0]).read_text()
+        assert body == "no timestamps here\nnor here\n"
 
     def test_a_continuation_line_travels_with_its_header(self, tmp_path):
         """A traceback has no timestamp of its own; it belongs to the line that
@@ -748,7 +750,7 @@ class TestUploadedLogsDescribeThisRun:
             fh.write(self.LINE % (self._stamp(1), 0, "NEW failure"))
             fh.write("  File new.py, line 2\n")
         trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
-        body = open(trimmed[0]).read()
+        body = Path(trimmed[0]).read_text()
         assert "NEW failure" in body and "File new.py" in body
         assert "OLD failure" not in body and "File old.py" not in body
 
@@ -767,7 +769,8 @@ class TestUploadedLogsDescribeThisRun:
         monkeypatch.setattr(mlflow_patches, "_process_start_epoch", lambda: None)
         files, base = mlflow_patches._trim_logs_to_this_run([str(path)], str(logs))
         assert files == [str(path)] and base == str(logs)  # originals, untrimmed
-        assert "THIS RUN" in open(files[0]).read()
+        body = Path(files[0]).read_text()
+        assert "THIS RUN" in body
 
     def test_the_anchor_is_process_start_not_when_proc_self_was_touched(self):
         """os.path.getctime('/proc/self') is late by an unbounded amount.
@@ -801,7 +804,7 @@ class TestUploadedLogsDescribeThisRun:
             fh.write("    File tail_of_a_traceback.py, line 9\n")
             fh.write(self.LINE % (self._stamp(1), 0, "THIS RUN"))
         trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(path)], str(tmp_path / "logs"))
-        body = open(trimmed[0]).read()
+        body = Path(trimmed[0]).read_text()
         assert "tail_of_a_traceback" in body and "THIS RUN" in body
 
     def test_the_process_start_anchor_precedes_any_logging_this_run(self):
@@ -918,7 +921,8 @@ class TestUploadedLogsDescribeThisRun:
         trimmed, _ = mlflow_patches._trim_logs_to_this_run([str(info)], str(logs))
         kept, dropped = mlflow_patches._cap_total_size(trimmed, 1000, smallest_first=False)
         assert kept and not dropped  # the this-run slice is nowhere near the cap
-        assert "NEW" in open(kept[0]).read() and "OLD" not in open(kept[0]).read()
+        body = Path(kept[0]).read_text()
+        assert "NEW" in body and "OLD" not in body
 
         # Capping the ORIGINAL instead would have dropped it: that is the bug.
         _, dropped_untrimmed = mlflow_patches._cap_total_size([str(info)], 1000)
@@ -936,7 +940,8 @@ class TestUploadedLogsDescribeThisRun:
         fresh = logs / "warning.log"
         fresh.write_text("all mine\n")
         files, _ = mlflow_patches._trim_logs_to_this_run([str(fresh)], str(tmp_path / "logs"))
-        assert open(files[0]).read() == "all mine\n"
+        body = Path(files[0]).read_text()
+        assert body == "all mine\n"
 
 
 class TestTraceLensReportsAreFromThisRunOnly:
