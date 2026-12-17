@@ -230,7 +230,10 @@ def _launch(tmp_path, runtime, **kw):
     args = kw.pop("args", [])
     values.update(kw)
     return subprocess.run(
-        ["bash", str(RECIPE / "run_with_slurm.sh"), *args], capture_output=True, text=True, env=_host_env(**values)
+        ["bash", str(RECIPE / "run_with_slurm.sh"), *args],
+        capture_output=True,
+        text=True,
+        env=_host_env(**values),
     )
 
 
@@ -277,6 +280,9 @@ def test_the_slurm_launcher_converts_once_on_the_first_node(tmp_path):
     assert out.returncode == 0, out.stderr
     nodes = [l for l in out.stdout.splitlines() if l.startswith("[run_with_slurm]") and " node " in l]
     assert len(nodes) == 1 and " node 0 of " in nodes[0]
-    assert "scripts/convert_checkpoint.py" in out.stdout and "PRIMUS_PRETRAINED_CHECKPOINT=/data/conv" in out.stdout
+    assert (
+        "scripts/convert_checkpoint.py" in out.stdout
+        and "PRIMUS_PRETRAINED_CHECKPOINT=/data/conv" in out.stdout
+    )
     assert "run_and_time.sh" not in out.stdout
     assert (tmp_path / "logs" / "r1" / "convert").is_dir()
