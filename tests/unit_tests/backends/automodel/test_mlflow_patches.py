@@ -33,7 +33,11 @@ from primus.backends.automodel.patches import mlflow_patches
 from primus.backends.automodel.patches.mlflow_patches import collect_env_params
 from primus.core.patches import PatchContext
 from primus.core.patches.patch_registry import PatchRegistry
-from primus.tools.metrics.automodel_log import WARMUP_SKIP
+from primus.tools.metrics.automodel_log import (
+    WARMUP_SKIP,
+    compute_averages,
+    parse_log_file,
+)
 
 
 def offsets_for(path, offset):
@@ -1075,6 +1079,24 @@ class TestRunSummary:
             "\n".join(self.LINE % (i, st, sps, mem) for i, (st, sps, mem) in enumerate(rows)) + extra
         )
         return log
+
+    def test_the_perf_mapping_is_the_shared_one_not_a_local_copy(self, tmp_path):
+        """METRIC_SCHEMA owns record-key -> perf/* , so this must not restate it.
+
+        A hand-rolled mapping drifts the moment the schema gains a metric, and
+        it has to re-implement the omit-when-None rule that canonical_metrics
+        already applies uniformly.
+        """
+        from primus.tools.metrics.schema import canonical_metrics
+
+        log = self._write(tmp_path, [(2.0, 4.0, 8.0)] * (WARMUP_SKIP + 3))
+        mlflow_patches._snapshot_log_offsets(str(tmp_path))
+        out = mlflow_patches._summarise_from_logs([str(log)])
+
+        records, _ = parse_log_file(str(log))
+        stats = compute_averages(records)
+        for key, value in canonical_metrics("automodel", stats).items():
+            assert out[key] == pytest.approx(value), key
 
     def test_the_warmup_window_is_the_shared_one(self, tmp_path):
         """``WARMUP_SKIP`` records are dropped, not one.

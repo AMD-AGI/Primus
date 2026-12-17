@@ -64,6 +64,7 @@ from primus.tools.metrics.schema import (
     PERF_THROUGHPUT_TFLOPS_PER_GPU,
     TFLOPS_CONVENTION_MODEL,
     TFLOPS_CONVENTION_TAG,
+    canonical_metrics,
     series_name,
 )
 
@@ -1038,15 +1039,11 @@ def _summarise_from_logs(
         return _finite_only(summary)
 
     summary["perf/summary_records"] = float(stats["count"])
-    summary[PERF_ITERATION_TIME_MS] = stats["step_time_ms"]
-    summary[PERF_MAX_MEMORY_ALLOCATED_GB] = stats["mem_gb"]
-    # Both are None when any post-warm-up window was non-finite or non-positive:
-    # a stalled window is not silently dropped from the mean. Omit rather than
-    # publish a hole.
-    if stats["samples_gpu"] is not None:
-        summary[PERF_SAMPLES_PER_SEC_PER_GPU] = stats["samples_gpu"]
-    if stats["tflops_gpu"] is not None:
-        summary[PERF_THROUGHPUT_TFLOPS_PER_GPU] = stats["tflops_gpu"]
+    # The record-key -> perf/* mapping is METRIC_SCHEMA's, not this module's.
+    # canonical_metrics also omits a metric the run did not produce -- throughput
+    # and TFLOP/s are None when any post-warm-up window was non-finite or
+    # non-positive, since a stalled window is not silently dropped from the mean.
+    summary.update(canonical_metrics("automodel", stats))
     return _finite_only(summary)
 
 
