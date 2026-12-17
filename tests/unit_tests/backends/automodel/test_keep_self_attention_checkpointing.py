@@ -196,7 +196,10 @@ def test_wrap_blocks_all_blocks_is_the_same_as_unset():
 def test_unset_wrap_blocks_keeps_the_original_log_line(caplog):
     with caplog.at_level("INFO"):
         ac.apply_keeping_self_attention(helpers, _Model(n=2), ("blocks",), log_prefix="[test]")
-    assert "[test] wrapped 2 blocks with FULL activation checkpointing that keeps the self-attention" in caplog.text
+    assert (
+        "[test] wrapped 2 blocks with FULL activation checkpointing that keeps the self-attention"
+        in caplog.text
+    )
     assert " of " not in caplog.text
 
 
