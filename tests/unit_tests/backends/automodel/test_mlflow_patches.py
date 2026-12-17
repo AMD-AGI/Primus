@@ -1955,6 +1955,44 @@ class TestKilledHandler:
         assert signal.SIG_DFL in calls["restored"]  # default put back
         assert calls["raised"] == [signal.SIGTERM]  # and the signal re-raised
 
+    def test_a_base_exception_while_recording_still_terminates(self, monkeypatch):
+        """Termination is in a `finally`, so no exception type can skip it.
+
+        A second signal arriving mid-handler raises KeyboardInterrupt, which an
+        `except Exception` does not catch. If the handoff were guarded by that
+        except rather than a finally, the process would survive the SIGTERM it
+        was sent -- on rank 0 only, so every other rank exits and rank 0 trains
+        on until the collective times out.
+        """
+        import signal
+
+        raised = []
+        fake = types.ModuleType("nemo_automodel.components.loggers.mlflow_utils")
+
+        def explode():
+            raise KeyboardInterrupt("a second signal landed mid-handler")
+
+        fake.end_mlflow_active_run_as_killed = explode
+        for name in (
+            "nemo_automodel",
+            "nemo_automodel.components",
+            "nemo_automodel.components.loggers",
+        ):
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        monkeypatch.setitem(sys.modules, "nemo_automodel.components.loggers.mlflow_utils", fake)
+
+        installed = {}
+        monkeypatch.setattr(signal, "getsignal", lambda s: signal.SIG_DFL)
+        monkeypatch.setattr(signal, "signal", lambda s, h: installed.setdefault(s, h))
+        monkeypatch.setattr(mlflow_patches.os, "kill", lambda pid, sig: raised.append(sig))
+
+        mlflow_patches._install_killed_handler()
+        with pytest.raises(KeyboardInterrupt):
+            installed[signal.SIGTERM](signal.SIGTERM, None)
+
+        # The KeyboardInterrupt propagates, AND the signal was handed on first.
+        assert raised == [signal.SIGTERM]
+
     def test_a_real_previous_handler_is_chained_and_not_re_raised(self, monkeypatch):
         import signal
 

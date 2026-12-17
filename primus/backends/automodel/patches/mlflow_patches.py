@@ -435,21 +435,8 @@ def _install_killed_handler() -> None:
     if getattr(previous, "_primus_mlflow_killed_handler", False):
         return
 
-    def _handler(signum: int, frame: Any) -> None:
-        # Recording the status is best-effort; terminating is not. This
-        # handler is installed on rank 0 only, so anything that swallows the
-        # SIGTERM leaves rank 0 running after every other rank has gone.
-        #
-        # BaseException, not Exception, and deliberately so: the only job that
-        # matters here is reaching the re-raise below. A second signal arriving
-        # mid-handler raises KeyboardInterrupt, which `except Exception` would
-        # let past -- and the process would then survive the SIGTERM it was
-        # sent. Nothing is swallowed that is not immediately re-raised as the
-        # original signal.
-        try:
-            end_mlflow_active_run_as_killed()
-        except BaseException as exc:  # noqa: BLE001 - see above
-            logger.warning("[PrimusMLflow] could not record KILLED: %s", exc)
+    def _terminate(signum: int, frame: Any) -> None:
+        """Hand the signal on, so the process actually dies."""
         if callable(previous):
             previous(signum, frame)
             return
@@ -463,6 +450,20 @@ def _install_killed_handler() -> None:
         # re-raise so the process actually dies.
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
+
+    def _handler(signum: int, frame: Any) -> None:
+        # Recording the status is best-effort; terminating is not, so the
+        # termination is in a `finally` rather than guarded by a wide `except`.
+        # A second signal arriving mid-handler raises KeyboardInterrupt, which
+        # no `except Exception` would catch -- and the process would then
+        # survive the SIGTERM it was sent. `finally` reaches the handoff for
+        # every exception type without this frame having to enumerate them.
+        try:
+            end_mlflow_active_run_as_killed()
+        except Exception as exc:
+            logger.warning("[PrimusMLflow] could not record KILLED: %s", exc)
+        finally:
+            _terminate(signum, frame)
 
     _handler._primus_mlflow_killed_handler = True  # type: ignore[attr-defined]
     try:
