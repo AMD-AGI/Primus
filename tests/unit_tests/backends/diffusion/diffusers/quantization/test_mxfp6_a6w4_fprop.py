@@ -254,6 +254,23 @@ def test_check_refuses_a_turbo_without_the_field_naming_key_field_and_version(fr
     assert "Float6QuantConfig.fprop_weight_format" in msg
 
 
+def test_check_names_every_option_whose_turbo_piece_is_missing(fresh_options, monkeypatch):
+    """A Turbo that lacks the A6W4 field and the backend field: both options are named, with their own pieces."""
+    mx.install_fake_turbo(
+        monkeypatch, with_default_backend=False
+    )  # no fprop_weight_format, no default_backend
+    with pytest.raises(RuntimeError) as exc:
+        turbo.TurboBackend().check(mx.precision(**A6W4, mxfp6_backend="flydsl"))
+    msg = str(exc.value)
+    assert (
+        f"{SECTION}.mxfp6_fprop_weight=mxfp4 needs" in msg and f"{SECTION}.mxfp6_backend=flydsl needs" in msg
+    )
+    cut = msg.index(f"{SECTION}.mxfp6_backend=flydsl")
+    fprop, backend = msg[:cut], msg[cut:]
+    assert "Float6QuantConfig.fprop_weight_format" in fprop and "default_backend" not in fprop
+    assert "Float6QuantConfig.default_backend" in backend and "fprop_weight_format" not in backend
+
+
 def test_the_check_is_on_the_field_not_on_the_version(fresh_options, monkeypatch):
     _install(monkeypatch, version="0.0.1")  # an old version number that has the field is accepted
     turbo.TurboBackend().check(mx.precision(**A6W4))
@@ -482,8 +499,9 @@ def test_mlperf_disclosure_accounts_for_the_key_and_the_lowest_precision_is_mxfp
     ml.check_understood(
         {SECTION: {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_fprop_weight": "mxfp4"}}
     )
-    # the A6W4 recipe requires the MXFP4 backward, so the derivation (already mxfp4 for it) is unchanged
-    assert ml.derived_precisions("mxfp6", "flash", True, "float32", "mxfp4")["linear"] == "mxfp4"
+    # the A6W4 forward alone makes it mxfp4: the disclosure does not depend on the MXFP4-backward requirement
+    assert ml.derived_precisions("mxfp6", "flash", True, "float32", "mxfp6", "mxfp4")["linear"] == "mxfp4"
+    assert ml.derived_precisions("mxfp6", "flash", True, "float32", "mxfp4", "mxfp4")["linear"] == "mxfp4"
 
 
 # ---------------------------------------------------------------- the real Turbo, where it has the field

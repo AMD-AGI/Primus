@@ -185,6 +185,7 @@ class MLPerfCallback(BaseStepCallback):
             fsdp_options.bf16_gather_mode_from_options() != "off" and fsdp,
             param_dtype,
             precision.mxfp6_backward,
+            precision.mxfp6_fprop_weight,
             # the pre-quantized gather and the reduce dtype are FSDP2's: inert without it
             mxfp6_prequant_gather=precision.mxfp6_prequant_gather and fsdp,
             reduce_dtype=fsdp_options.reduce_dtype_from_options() if fsdp else "float32",
