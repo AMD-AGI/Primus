@@ -13,7 +13,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from primus.backends.megatron.sft.formatters import AlpacaFormatter
+from primus.backends.megatron.sft.formatters import (
+    AlpacaFormatter,
+    XSumFormatter,
+    create_formatter,
+)
 from primus.backends.megatron.sft.forward_step import create_sft_forward_step
 from primus.backends.megatron.sft.preprocessing import (
     normalize_sft_sample,
@@ -308,3 +312,69 @@ def test_forward_step_supports_legacy_megatron_models(monkeypatch):
     assert loss.item() == pytest.approx(7.0)
     assert num_tokens.item() == 2
     assert torch.allclose(metrics["lm loss"], torch.tensor([7.0, 2.0]))
+
+
+# --------------------------------------------------------------------------- #
+# XSum (EdinburghNLP/xsum: document / summary / id)
+# --------------------------------------------------------------------------- #
+
+_XSUM_RECORD = {
+    "id": "35232142",
+    "document": "The full cost of damage in Newton Stewart.\nSecond paragraph.",
+    "summary": "Clean-up operations are continuing after flooding.",
+}
+
+
+def test_normalize_sft_sample_maps_xsum_document_and_summary():
+    sample = normalize_sft_sample(_XSUM_RECORD)
+    assert sample.input_text == _XSUM_RECORD["document"]
+    assert sample.response == _XSUM_RECORD["summary"]
+    assert sample.instruction == ""
+
+
+def test_normalize_sft_sample_prefers_existing_fields_over_xsum_aliases():
+    sample = normalize_sft_sample(
+        {"input": "in", "context": "ctx", "document": "doc", "output": "out", "summary": "sum"}
+    )
+    assert sample.input_text == "in"
+    assert sample.response == "out"
+
+
+def test_create_formatter_registers_xsum():
+    assert isinstance(create_formatter("xsum"), XSumFormatter)
+
+
+def test_xsum_formatter_supervises_only_the_summary():
+    formatted = XSumFormatter().format_sample(normalize_sft_sample(_XSUM_RECORD))
+    assert formatted.text == (
+        "Summarize the following article in one sentence.\n\n"
+        "Article: The full cost of damage in Newton Stewart.\nSecond paragraph.\n\n"
+        "Summary: Clean-up operations are continuing after flooding."
+    )
+    (span,) = formatted.supervised_char_spans
+    assert formatted.text[span.start : span.end] == " " + _XSUM_RECORD["summary"]
+    # The prompt ends exactly at the colon (the space opens the supervised span).
+    assert formatted.text[: span.start].endswith("Summary:")
+
+
+def test_xsum_formatter_clips_long_articles_so_the_summary_survives_truncation():
+    long_doc = " ".join(["word"] * 10000)  # ~50K chars, far beyond the cap
+    formatted = XSumFormatter().format_sample(
+        normalize_sft_sample({"document": long_doc, "summary": "Short summary."})
+    )
+    overhead = len(XSumFormatter.PROMPT_PREFIX) + len(XSumFormatter.PROMPT_SUFFIX)
+    assert len(formatted.segments[0].text) <= overhead + XSumFormatter.MAX_DOCUMENT_CHARS
+    # The cut is on a word boundary: no partial "wor"/"wo" token before the suffix.
+    assert formatted.segments[0].text.endswith("word" + XSumFormatter.PROMPT_SUFFIX)
+
+    tok = PaddedTokenizer()
+    targets, _ = _targets(formatted, tok, 2048)
+    # Summary tokens (2) + EOS are all scored; the sample is not silently masked out.
+    assert len(targets) == 3
+
+
+def test_xsum_formatter_leaves_short_articles_untouched():
+    doc = "  padded article  "
+    formatted = XSumFormatter().format_sample(normalize_sft_sample({"document": doc, "summary": " s "}))
+    assert "Article: padded article\n\nSummary:" in formatted.text
+    assert formatted.segments[1].text == " s"

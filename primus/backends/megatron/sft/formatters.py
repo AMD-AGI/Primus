@@ -108,6 +108,59 @@ class SquadFormatter(ConversationFormatter):
         )
 
 
+class XSumFormatter(ConversationFormatter):
+    """XSum extreme-summarization format (``EdinburghNLP/xsum``).
+
+    XSum records carry ``document`` (a BBC article) and ``summary`` (a single
+    sentence). There is no instruction field, so the task description is part
+    of the template and only the summary is supervised:
+
+        ``Summarize the following article in one sentence.\\n\\n``
+        ``Article: <document>\\n\\nSummary:`` | `` <summary>`` (supervised)
+
+    As in :class:`SquadFormatter`, the single space after ``Summary:`` opens
+    the supervised segment so the prompt ends exactly at the colon.
+
+    Long-tail articles: tokenization truncates from the *tail*, so an article
+    that fills the context would push the summary out of the sequence and the
+    sample would contribute zero loss. To keep the supervised summary
+    inside ``max_seq_length`` the article is capped at
+    ``MAX_DOCUMENT_CHARS`` characters (cut on a word boundary). 6000 chars is
+    ~1.5K Llama tokens, which fits seq_length=2048 together with the template
+    and a ~30-token summary; it only affects the longest few percent of
+    articles. Raise it for longer contexts.
+    """
+
+    PROMPT_PREFIX = "Summarize the following article in one sentence.\n\nArticle: "
+    PROMPT_SUFFIX = "\n\nSummary:"
+    MAX_DOCUMENT_CHARS = 6000
+
+    @classmethod
+    def _clip_document(cls, document: str) -> str:
+        document = document.strip()
+        if len(document) <= cls.MAX_DOCUMENT_CHARS:
+            return document
+        clipped = document[: cls.MAX_DOCUMENT_CHARS]
+        # Cut on a word boundary unless that would discard most of the cap.
+        boundary = max(clipped.rfind(" "), clipped.rfind("\n"))
+        if boundary > cls.MAX_DOCUMENT_CHARS // 2:
+            clipped = clipped[:boundary]
+        return clipped.rstrip()
+
+    def format_sample(self, sample: SFTSample) -> FormattedSFTSample:
+        sample = collapse_messages_to_single_turn(sample)
+        # The article normally arrives as ``input_text`` (from ``document``);
+        # fall back to ``instruction`` for plain prompt/response records.
+        document = self._clip_document(sample.input_text or sample.instruction or "")
+        summary = (sample.response or "").strip()
+        return FormattedSFTSample(
+            segments=(
+                TextSegment(text=f"{self.PROMPT_PREFIX}{document}{self.PROMPT_SUFFIX}"),
+                TextSegment(text=f" {summary}", supervise=True),
+            )
+        )
+
+
 class AlpacaFormatter(ConversationFormatter):
     """Alpaca-style prompt/response format."""
 
@@ -242,7 +295,9 @@ def create_formatter(name: str) -> ConversationFormatter:
         return OpenAIMessagesFormatter()
     if name in {"squad", "bridge_squad"}:
         return SquadFormatter()
-    raise ValueError(f"Unknown formatter: {name}. Supported: alpaca, chatml, openai, messages, squad")
+    if name == "xsum":
+        return XSumFormatter()
+    raise ValueError(f"Unknown formatter: {name}. Supported: alpaca, chatml, openai, messages, squad, xsum")
 
 
 __all__ = [
@@ -251,5 +306,6 @@ __all__ = [
     "ConversationFormatter",
     "OpenAIMessagesFormatter",
     "SquadFormatter",
+    "XSumFormatter",
     "create_formatter",
 ]
