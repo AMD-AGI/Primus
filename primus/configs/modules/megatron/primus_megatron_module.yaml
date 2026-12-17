@@ -38,6 +38,11 @@ mlflow_tracelens_output_format: xlsx
 mlflow_tracelens_cleanup_after_upload: false  # Keep local reports (true to cleanup and save disk space)
 mlflow_tracelens_auto_install: true           # Auto-install TraceLens if missing (set false to disable)
 disable_compile_dependencies: true
+# gfx1250: when HIPBLASLT_TUNING_OVERRIDE_FILE names a tuning file of another hipBLASLt build
+# (<name>-gfx1250-hipblaslt_<build>-rocm_<version>.txt) and the file of the installed build is in
+# the same directory, use that file: a build drops the rows of another build's file whose
+# solution index no longer names the same kernel.
+hipblaslt_tuning_match_build: true
 # NOTE:
 # - If `use_rocm_mem_info = True`, ROCm memory information will be collected
 #   with `rocm-smi` at every iteration.

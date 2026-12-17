@@ -737,6 +737,11 @@ The post-training hook `runner/helpers/hooks/train/posttrain/megatron/01_convert
 - Node 0 writes `<checkpoint>.started` (this launch's id) when it takes the lock. A node that starts waiting after node 0 already failed and removed its lock (for example in the convert-phase patches, before the converter runs) reads it and stops within 60 s instead of 1800 s. Any failure inside the converter's `convert()` writes `<checkpoint>.failed`.
 - The vision tower, `vision_adapter`, `vision_projection` and the audio tower are not ported. Their tensors (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`, `model.audio_tower.*`) are logged with their count and not converted. Any other HF tensor the converter does not map fails the conversion.
 
+### 11.7 hipBLASLt tuning file per build (`primus_megatron_module.yaml`)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `hipblaslt_tuning_match_build` | `true` | *Primus:* gfx1250 only. A hipBLASLt tuning file names kernels by their solution index in one hipBLASLt build, and another build drops the rows whose index no longer names the same kernel, without a message. When `HIPBLASLT_TUNING_OVERRIDE_FILE` names a file `<name>-gfx1250-hipblaslt_<build>-rocm_<version>.txt` of another build than the installed one (`HIPBLASLT_VERSION_TWEAK` in `$ROCM_PATH/include/hipblaslt/hipblaslt-version.h`) and the same directory has the file of the installed build, the run uses that file and logs it. Any other value of the variable is left as it is. `false`: off. |
 
 ---
 
