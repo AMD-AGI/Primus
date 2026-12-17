@@ -48,12 +48,16 @@ class PrecisionStateProvider:
 
     def state_dict(self):
         p = precision.Precision.from_options()
-        return {"linear": p.linear, "fp8_granularity": p.fp8_granularity, "fp8_format": p.fp8_format,
-                "mxfp4_backward": p.mxfp4_backward,
-                "mxfp6_backward": p.mxfp6_backward, "mxfp6_backend": p.mxfp6_backend,
-                "groups": dict(p.groups), "fprop_switch_step": p.fprop_switch_step,
-                "fprop_after_switch": p.fprop_after_switch, "eval_precision": p.eval_precision,
-                "fprop_switched": _schedule.switched_next}  # fmt: skip
+        state = {"linear": p.linear, "fp8_granularity": p.fp8_granularity, "fp8_format": p.fp8_format,
+                 "mxfp4_backward": p.mxfp4_backward,
+                 "mxfp6_backward": p.mxfp6_backward, "mxfp6_backend": p.mxfp6_backend,
+                 "groups": dict(p.groups), "fprop_switch_step": p.fprop_switch_step,
+                 "fprop_after_switch": p.fprop_after_switch, "eval_precision": p.eval_precision,
+                 "fprop_switched": _schedule.switched_next}  # fmt: skip
+        if p.mxfp6_fprop_weight != precision.Precision.mxfp6_fprop_weight:
+            # recorded only off its default, so the state of a default (A6W6) run is the one it always was
+            state["mxfp6_fprop_weight"] = p.mxfp6_fprop_weight
+        return state
 
     def load_state_dict(self, state):
         state = dict(state)
@@ -62,7 +66,10 @@ class PrecisionStateProvider:
         # a checkpoint saved before these keys existed ran the defaults
         state.setdefault("mxfp6_backward", precision.Precision.mxfp6_backward)
         state.setdefault("mxfp6_backend", precision.Precision.mxfp6_backend)
+        # a checkpoint saved before mxfp6_fprop_weight existed (or by an A6W6 run) ran the MXFP6 forward weight
+        state.setdefault("mxfp6_fprop_weight", precision.Precision.mxfp6_fprop_weight)
         now = self.state_dict()
+        now.setdefault("mxfp6_fprop_weight", precision.Precision.mxfp6_fprop_weight)
         now.pop("fprop_switched")
         # the backend moves no bits (Turbo asserts native == hybrid bitwise), so a change is not a numerics change
         state.pop("mxfp6_backend", None)

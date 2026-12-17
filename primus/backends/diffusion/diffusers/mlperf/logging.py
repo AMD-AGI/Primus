@@ -57,6 +57,8 @@ UNDERSTOOD_KEYS = {
     },
     "primus_diffusion_precision": {
         "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp6_backward", "mxfp6_backend", "mxfp4_gradient_sr", "mxfp4_preshuffle",
+        # the A6W4 forward needs the MXFP4 backward (refused otherwise), which already makes the linear's lowest precision mxfp4
+        "mxfp6_fprop_weight",
         "mxfp4_sensitive_layers", "mxfp4_sensitive_start", "mxfp4_sensitive_end", "mxfp4_sensitive_precision",
         # the weights are gathered as MXFP6 / MXFP4 packs: accounted for in the ``comm`` derivation
         "mxfp6_prequant_gather",

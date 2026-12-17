@@ -256,14 +256,18 @@ def fp8_config(p: Precision):
 
 
 def fp6_config(p: Precision):
-    """The ``Float6QuantConfig`` of ``linear: mxfp6``. The default recipe (MXFP6 backward, Turbo's backend) names no
-    optional field, so it builds on every Turbo that has ``Float6QuantConfig``."""
+    """The ``Float6QuantConfig`` of ``linear: mxfp6``. The default recipe (MXFP6 forward and backward, Turbo's backend)
+    names no optional field, so it builds on every Turbo that has ``Float6QuantConfig``; ``mxfp6_fprop_weight: mxfp4``
+    names ``fprop_weight_format=E2M1_X2`` (the A6W4 forward)."""
     from primus_turbo.pytorch.core.backend import BackendType
     from primus_turbo.pytorch.core.low_precision import Float6QuantConfig, Format
 
     kwargs = {}
     if p.mxfp6_backward == "mxfp4":
         kwargs.update(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2)
+    if p.mxfp6_fprop_weight == "mxfp4":
+        # the A6W4 forward; its Hadamard (H16) is implied by the recipe
+        kwargs["fprop_weight_format"] = Format.E2M1_X2
     if p.mxfp6_backend != "default":
         kwargs["default_backend"] = getattr(BackendType, p.mxfp6_backend.upper())
     return Float6QuantConfig(**kwargs)
@@ -287,6 +291,8 @@ def _hybrid_tensorwise_fp8():
 
 #: Float6QuantConfig fields an MXFP4 backward / a backend choice of an MXFP6 linear needs (Turbo, public API)
 FP6_BACKWARD_FIELDS = ("dgrad_format", "wgrad_format")
+#: the Float6QuantConfig field of the A6W4 forward (``mxfp6_fprop_weight: mxfp4``)
+FP6_FPROP_WEIGHT_FIELD = "fprop_weight_format"
 
 
 def _require_fp6(lp, p: Precision) -> None:
@@ -316,6 +322,13 @@ def _require_fp6(lp, p: Precision) -> None:
             missing += [f"Float6QuantConfig.{n}" for n in FP6_BACKWARD_FIELDS if n not in have]
             if not hasattr(lp.Format, "E2M1_X2"):
                 missing.append("Format.E2M1_X2")
+        if p.mxfp6_fprop_weight == "mxfp4":
+            # feature check on the dataclass field, never a version number: only a Turbo that has it can run A6W4
+            key = f"{SECTION}.mxfp6_fprop_weight=mxfp4"
+            if FP6_FPROP_WEIGHT_FIELD not in have:
+                missing.append(f"Float6QuantConfig.{FP6_FPROP_WEIGHT_FIELD}")
+            if not hasattr(lp.Format, "E2M1_X2") and "Format.E2M1_X2" not in missing:
+                missing.append("Format.E2M1_X2")
         if p.mxfp6_backend != "default":
             key = f"{SECTION}.mxfp6_backend={p.mxfp6_backend}"
             if "default_backend" not in have:
@@ -337,7 +350,8 @@ def _require_fp6(lp, p: Precision) -> None:
 
 
 def _preflight_gemm(p: Precision) -> None:
-    """Run Turbo's public GEMM once, eagerly, at setup (forward and backward, one 256^3 tile of constants).
+    """Run Turbo's public GEMM once, eagerly, at setup (forward and backward, one 256 x 256 output tile of constants; K 256,
+    or 1024 for the A6W4 forward).
 
     Turbo's lazy first-call work (the aiter import and its once-only version warning, kernel and packer loading,
     the per-device support check) then happens here, outside any ``torch.compile`` region: under ``fullgraph`` a
@@ -346,14 +360,16 @@ def _preflight_gemm(p: Precision) -> None:
     the setup of the other modes is as it was.
     """
     n = MXFP6_ALIGN
+    # the A6W4 forward contracts over a multiple of 1024
+    k = p.in_feature_multiple()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     from primus_turbo.pytorch.ops import gemm_fp6 as gemm
 
     cfg = fp6_config(p)
     try:
         with torch.enable_grad(), torch.autocast(device_type=device, enabled=False):
-            a = torch.full((n, n), 0.5, dtype=torch.bfloat16, device=device, requires_grad=True)
-            b = torch.full((n, n), 0.5, dtype=torch.bfloat16, device=device, requires_grad=True)
+            a = torch.full((n, k), 0.5, dtype=torch.bfloat16, device=device, requires_grad=True)
+            b = torch.full((n, k), 0.5, dtype=torch.bfloat16, device=device, requires_grad=True)
             out = gemm(a, b, trans_a=False, trans_b=True, out_dtype=torch.bfloat16, config=cfg)
             out.float().sum().backward()
     except Exception as exc:

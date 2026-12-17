@@ -17,6 +17,16 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       ``dgrad_format`` / ``wgrad_format`` on Turbo's ``Float6QuantConfig`` (it needs a Primus-Turbo that has
                       them); the MXFP4 operands are written by Turbo's MXFP6 packers (round to nearest, no preshuffle
                       choice), so ``mxfp4_gradient_sr`` and ``mxfp4_preshuffle`` do not apply to them
+``mxfp6_fprop_weight`` ``mxfp6`` (default, the A6W6 forward) | ``mxfp4``: format of the weight in the forward GEMM of an ``mxfp6``
+                      linear. ``mxfp4`` is the A6W4 forward (an MXFP6 activation by an MXFP4 weight, both on Turbo's 16-point
+                      Hadamard along K), expressed as ``fprop_weight_format=E2M1_X2`` on Turbo's ``Float6QuantConfig`` (it
+                      needs a Primus-Turbo that has the field). The recipe's backward is MXFP4 on the same Hadamard, so it
+                      needs ``mxfp6_backward: mxfp4``; Turbo's A6W4 GEMMs are FlyDSL kernels, so ``mxfp6_backend`` is
+                      ``default`` or ``flydsl``. Refused, never ignored: ``primus_diffusion_flux.fused_mlp`` /
+                      ``fused_single_mlp`` / ``fused_single_act_pack`` (Turbo's fused MLP ops have no A6W4 variant yet) and
+                      ``mxfp6_prequant_gather`` (no A6W4 pre-quantized planes yet). Every ``mxfp6`` linear takes it; Turbo's
+                      A6W4 operand rules need ``in_features`` a multiple of 1024 and ``out_features`` a multiple of 256 (a
+                      256-aligned linear that is not is refused, not left in A6W6)
 ``mxfp6_backend``     ``default`` (Turbo's built-in MXFP6 backend) | ``flydsl`` | ``aiter`` | ``flydsl_hybrid``: the
                       ``Float6QuantConfig.default_backend`` of an ``mxfp6`` linear (a default, not a pin)
 ``mxfp4_gradient_sr`` false: stochastic rounding of the backward gradient quantization
@@ -63,6 +73,7 @@ options.declare(
     "fp8_format",
     "mxfp4_backward",
     "mxfp6_backward",
+    "mxfp6_fprop_weight",
     "mxfp6_backend",
     "mxfp4_gradient_sr",
     "mxfp4_preshuffle",
@@ -90,6 +101,8 @@ FP8_GRANULARITIES = ("tensorwise",)
 FP8_FORMATS = ("e4m3", "e5m2", "hybrid")
 BACKWARD_PRECISIONS = ("mxfp4", "fp8", "bf16")
 MXFP6_BACKWARD_FORMATS = ("mxfp6", "mxfp4")
+#: ``Float6QuantConfig.fprop_weight_format`` choices: ``mxfp6`` leaves it unset (E2M3, the A6W6 forward), ``mxfp4`` is E2M1_X2 (A6W4)
+MXFP6_FPROP_WEIGHTS = ("mxfp6", "mxfp4")
 #: ``Float6QuantConfig.default_backend`` choices; ``default`` leaves it unset (Turbo's built-in backend)
 MXFP6_BACKENDS = ("default", "flydsl", "aiter", "flydsl_hybrid")
 BAND_PRECISIONS = ("tw_fp8", "bf16")
@@ -102,6 +115,15 @@ FP8_ALIGN = 16
 MXFP8_ALIGN = 32
 #: Turbo's ``gemm_fp6`` needs M (tokens), N and K multiples of 256 because dgrad and wgrad write K and N as outputs
 MXFP6_ALIGN = 256
+#: The A6W4 forward (``mxfp6_fprop_weight: mxfp4``) needs ``in_features`` (the contraction K) a multiple of 1024 and
+#: ``out_features`` (N) a multiple of 256 (Turbo's ``gemm_fp6`` A6W4 operand rules); M (tokens) is padded to 256 by the linear
+A6W4_IN_ALIGN = 1024
+#: The mlp_fp6 / mlp_proj_fp6 enables of the Flux fused-MLP keys (``models/flux/fused_mlp.py``, ``fused_single_mlp.py``)
+A6W4_REFUSED_FUSED_KEYS = (
+    "primus_diffusion_flux.fused_mlp",
+    "primus_diffusion_flux.fused_single_mlp",
+    "primus_diffusion_flux.fused_single_act_pack",
+)
 #: MXFP4 packs two values per byte: HIPBLASLT needs 128, AITER needs the contraction dim a multiple of 256.
 FP4_ALIGN = 128
 AITER_K_MULTIPLE = 256
@@ -154,6 +176,7 @@ class Precision:
     fp8_format: str = "e4m3"
     mxfp4_backward: str = "mxfp4"
     mxfp6_backward: str = "mxfp6"
+    mxfp6_fprop_weight: str = "mxfp6"
     mxfp6_backend: str = "default"
     mxfp4_gradient_sr: bool = False
     mxfp4_preshuffle: bool = True
@@ -175,6 +198,7 @@ class Precision:
             fp8_format=_choice("fp8_format", "e4m3", FP8_FORMATS),
             mxfp4_backward=_choice("mxfp4_backward", "mxfp4", BACKWARD_PRECISIONS),
             mxfp6_backward=_choice("mxfp6_backward", "mxfp6", MXFP6_BACKWARD_FORMATS),
+            mxfp6_fprop_weight=_choice("mxfp6_fprop_weight", "mxfp6", MXFP6_FPROP_WEIGHTS),
             mxfp6_backend=_choice("mxfp6_backend", "default", MXFP6_BACKENDS),
             mxfp4_gradient_sr=options.flag(f"{SECTION}.mxfp4_gradient_sr"),
             mxfp4_preshuffle=options.flag(f"{SECTION}.mxfp4_preshuffle", True),
@@ -208,6 +232,8 @@ class Precision:
                 f"{SECTION}.mxfp6_backend={self.mxfp6_backend} but no linear runs mxfp6 (set linear: "
                 "mxfp6 or a groups entry with mxfp6)"
             )
+        if self.mxfp6_fprop_weight != "mxfp6":
+            self._validate_a6w4()
         if self.mxfp6_prequant_gather:
             self._validate_prequant_gather()
         if self.mxfp6_backward == "mxfp4" and self.mxfp4_gradient_sr and not self._other_fp4_backward():
@@ -251,6 +277,37 @@ class Precision:
                 "backward) needs a Turbo op that runs the forward in tensorwise fp8 or bf16 with an MXFP4 backward; "
                 "gemm_fp6 gives an MXFP6 forward with an MXFP4 backward, and no Turbo op gives this forward. Set "
                 "mxfp4_backward to the same value."
+            )
+
+    def _validate_a6w4(self) -> None:
+        """``mxfp6_fprop_weight: mxfp4`` (the A6W4 forward) needs Turbo's recipe around it: every combination Turbo has no
+        kernel for is refused here, naming the key, rather than run as A6W6 (which would change the numerics).
+        """
+        key = f"{SECTION}.mxfp6_fprop_weight={self.mxfp6_fprop_weight}"
+        if "mxfp6" not in self.modes_in_use():
+            raise ValueError(
+                f"{key} but no linear runs mxfp6 (set linear: mxfp6 or a groups entry with mxfp6)"
+            )
+        if self.mxfp6_backward != "mxfp4":
+            raise ValueError(
+                f"{key} is the A6W4 recipe, whose backward is MXFP4 on the same Hadamard: set "
+                f"{SECTION}.mxfp6_backward: mxfp4 (got {self.mxfp6_backward})"
+            )
+        if self.mxfp6_backend not in ("default", "flydsl"):
+            raise ValueError(
+                f"{key}: Turbo's A6W4 GEMMs are FlyDSL kernels, so {SECTION}.mxfp6_backend must be default or flydsl "
+                f"(got {self.mxfp6_backend})"
+            )
+        fused = [k for k in A6W4_REFUSED_FUSED_KEYS if options.flag(k, False)]
+        if fused:
+            raise ValueError(
+                f"{key} cannot be combined with {', '.join(fused)}: Turbo's fused MLP ops (mlp_fp6, mlp_proj_fp6) have "
+                "no A6W4 forward yet; turn those keys off"
+            )
+        if self.mxfp6_prequant_gather:
+            raise ValueError(
+                f"{key} cannot be combined with {SECTION}.mxfp6_prequant_gather: the pre-quantized gather carries "
+                "A6W6 planes, and Turbo has no A6W4 plane format yet; turn mxfp6_prequant_gather off"
             )
 
     def _validate_prequant_gather(self) -> None:
@@ -315,6 +372,14 @@ class Precision:
         if self.linear == "mxfp6":  # all three GEMMs, whatever the backward format
             return MXFP6_ALIGN
         return FP8_ALIGN
+
+    def in_feature_multiple(self) -> int:
+        """Multiple ``in_features`` (the contraction dim of the forward) must have: :meth:`feature_multiple`, except for
+        the A6W4 forward of an ``mxfp6`` linear (``mxfp6_fprop_weight: mxfp4``), whose Turbo operand rules need 1024.
+        """
+        if self.linear == "mxfp6" and self.mxfp6_fprop_weight == "mxfp4":
+            return A6W4_IN_ALIGN
+        return self.feature_multiple()
 
 
 def block_index(name: str) -> Tuple[Optional[str], Optional[int]]:
