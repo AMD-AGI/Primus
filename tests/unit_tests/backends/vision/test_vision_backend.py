@@ -388,6 +388,50 @@ def test_eval_batches_are_cut_to_the_smallest_rank(monkeypatch):
     assert fsdp2.VisionFSDP2Trainer._common_eval_batches(["a", "b", "c"]) is None
 
 
+@pytest.mark.parametrize(
+    "setup",
+    [
+        lambda torch: None,
+        lambda torch: torch.set_float32_matmul_precision("medium"),
+        lambda torch: torch.backends.set_flags("tf32"),
+    ],
+    ids=["default", "legacy-medium", "new-api-tf32"],
+)
+def test_training_leaves_the_matmul_precision_as_it_found_it(tmp_path: Path, setup):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("train() changes TF32 only on CUDA")
+    from primus.backends.vision.trainers import fsdp2
+
+    matmul = torch.backends.cuda.matmul
+
+    def settings():
+        values = []
+        for read in (
+            lambda: matmul.allow_tf32,
+            lambda: matmul.fp32_precision,
+            torch.get_float32_matmul_precision,
+        ):
+            try:
+                values.append(read())
+            except RuntimeError as error:  # a mix of the legacy and new APIs
+                values.append(str(error))
+        return values
+
+    found = fsdp2._matmul_precision()
+    try:
+        # Assigning torch.backends.fp32_precision raises once torch.testing._internal
+        # has been imported in this worker; flags() and set_flags() still work.
+        with torch.backends.flags(fp32_precision="none"):
+            fsdp2._set_matmul_precision("highest", "none", "none")  # a fresh process
+            setup(torch)
+            before = settings()
+            _synthetic_trainer(tmp_path, None, max_steps=1, allow_tf32=True).train()
+            assert settings() == before
+    finally:
+        fsdp2._set_matmul_precision(*found)
+
+
 def test_eval_without_data_is_switched_off(tmp_path: Path):
     pytest.importorskip("torch")
     trainer = _synthetic_trainer(tmp_path, None, eval_steps=2, max_steps=2)
