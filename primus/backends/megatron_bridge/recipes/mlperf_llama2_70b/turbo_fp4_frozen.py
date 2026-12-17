@@ -27,7 +27,11 @@ unused column half is cheaper to produce and drop than to avoid.
 
 from __future__ import annotations
 
+import functools
+import inspect
 import os
+import sys
+import threading
 
 import torch
 
@@ -114,30 +118,109 @@ class _FrozenWeightFP4Gemm(torch.autograd.Function):
         return grad_x, None, None, None, None, None, None
 
 
+#: ``_GLU_BUILD[0]`` is True while a glu-quant call runs: builds then get one tile per WG. Callers
+#: that replace the fused MLP's forward set and clear it by index around their own glu-quant call.
 _GLU_BUILD = [False]
+#: The glu tile pin: "on" once installed, "off" when Turbo's layout is not the expected one,
+#: ``hits`` counts the builds it pinned, ``checked`` is set after the first glu call.
+_GLU_PIN = {"state": None, "hits": 0, "checked": False}
+#: Taken to install the pin, and by ``_FrozenFusedMLP.forward`` around its glu-quant call, so two
+#: such forwards on different threads cannot clear each other's flag mid-build (a caller that writes
+#: ``_GLU_BUILD[0]`` without taking it is not covered; Turbo's dispatch is single-threaded anyway).
+#: Re-entrant: a nested forward on the same thread keeps it.
+_GLU_PIN_LOCK = threading.RLock()
+
+
+def _warn(msg: str) -> None:
+    """To stderr on every rank: the recipe runs with PYTHONWARNINGS=ignore, which would drop a warning."""
+    _log(msg)
+    print(f"[turbo_fp4_frozen] WARNING: {msg}", file=sys.stderr, flush=True)
+
+
+def _glu_kernel_module():
+    """The module whose globals the glu-quant build reads, or ``(None, reason)``.
+
+    Since Primus-Turbo #633, ``gemm_mxfp4_kernel`` is a dispatcher that forwards names to the
+    stock module (or another implementation), so the module to patch is the one that defines
+    ``gemm_mxfp4_glu_quant_flydsl_kernel``, not the dispatcher. Before #633 it is the module itself.
+    """
+    try:
+        from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as dispatcher
+
+        kernel = inspect.unwrap(dispatcher.gemm_mxfp4_glu_quant_flydsl_kernel)
+    except (ImportError, AttributeError) as exc:
+        return None, f"no gemm_mxfp4_glu_quant_flydsl_kernel ({exc})"
+    kernel_mod = sys.modules.get(getattr(kernel, "__module__", None) or "")
+    if kernel_mod is None:
+        return None, f"the glu-quant kernel names no loaded module ({getattr(kernel, '__module__', None)!r})"
+    if getattr(kernel, "__globals__", None) is not vars(kernel_mod):
+        return None, f"the glu-quant kernel does not read the globals of {kernel_mod.__name__}"
+    if not callable(getattr(kernel_mod, "_mxfp4_tiles_per_wg", None)):
+        return None, f"{kernel_mod.__name__} has no _mxfp4_tiles_per_wg"
+    return kernel_mod, None
+
+
+def _pin_glu_tiles_per_wg(tiles_per_wg):
+    """``tiles_per_wg`` returning 1 inside the glu-quant call, and passing every other call through
+    unchanged (any signature: Turbo main added a ``tpw_max`` cap; 1 is within every cap)."""
+
+    @functools.wraps(tiles_per_wg)
+    def pinned(*args, **kwargs):
+        if _GLU_BUILD[0]:
+            _GLU_PIN["hits"] += 1  # any build in the window, the glu-quant one included
+            return 1
+        return tiles_per_wg(*args, **kwargs)
+
+    pinned._frozen_glu_pin = True
+    return pinned
 
 
 def _one_tile_per_wg_for_glu():
-    """Build the dense glu-quant GEMM with one tile per workgroup.
+    """Build the fused MLP's dense glu-quant GEMM with one tile per workgroup.
 
-    At Turbo 30e6de87 the persistent 4-tiles-per-WG build of that kernel drops the first
-    256-K block from part of every later tile (rows 0-15 of each 64, half the N bands):
-    on the 70B MLP, l1 reads 23.9 dB against the exact product where the plain GEMM reads
-    55.6 dB. With 1 or 2 tiles per WG it is bit-identical to the plain GEMM, and 1 is also
-    the fastest (1.650 vs 1.722 ms). The tile count is only read at build time and glu
-    builds carry their own launch-cache keys, so no other GEMM is affected.
+    The persistent multi-tile build of that kernel drops the first 256-K block from part of
+    every later tile (rows 0-15 of each 64, half the N bands). On the 70B MLP (M 8192, I 28672),
+    Turbo 324383f and main build it with 4 tiles per WG, and 6% of l1's bf16 elements then differ
+    from the plain GEMM's (23.9 dB against it). With one tile per WG it is bit-identical to the
+    plain GEMM, and faster.
+
+    The tile count is read only while a kernel is built, from ``_mxfp4_tiles_per_wg`` in the
+    globals of the module that defines the kernel; :func:`_glu_kernel_module` finds that module
+    behind Turbo's dispatcher. Every build while ``_GLU_BUILD[0]`` is set sees 1; the forward sets
+    it around the glu-quant call alone (saving and restoring the previous value, under
+    ``_GLU_PIN_LOCK``), and Turbo builds only the glu-quant kernel there. A build on another thread
+    in that window would also get 1: the same output for every MXFP4 GEMM, but possibly slower,
+    and cached for the process. Every other build gets Turbo's own count. If Turbo's layout is not
+    the expected one, this warns once on stderr and leaves Turbo unpatched, and fc1 then runs
+    Turbo's multi-tile build with its accuracy loss; if the first glu call builds nothing through
+    the pin, the forward warns once. The warning is the only guard.
+
+    Remove this when Turbo's glu-quant build takes a tiles-per-WG cap or its persistent walk is
+    fixed (Turbo main's dense GEMM defaults to one tile per WG since #767; its glu build does not).
     """
-    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel as km
-
-    if getattr(km, "_frozen_glu_tpw_patched", False):
+    if _GLU_PIN["state"] is not None:
         return
-    orig = km._mxfp4_tiles_per_wg
+    with _GLU_PIN_LOCK:
+        if _GLU_PIN["state"] is not None:
+            return
+        kernel_mod, reason = _glu_kernel_module()
+        if kernel_mod is None:
+            _GLU_PIN["state"] = "off"
+            _warn(f"glu tile pin not applied: {reason}; fc1 keeps Turbo's tile count")
+            return
+        if not getattr(kernel_mod._mxfp4_tiles_per_wg, "_frozen_glu_pin", False):
+            kernel_mod._mxfp4_tiles_per_wg = _pin_glu_tiles_per_wg(kernel_mod._mxfp4_tiles_per_wg)
+        _GLU_PIN["state"] = "on"
 
-    def tiles_per_wg(n_pids, K, persist):
-        return 1 if _GLU_BUILD[0] else orig(n_pids, K, persist)
 
-    km._mxfp4_tiles_per_wg = tiles_per_wg
-    km._frozen_glu_tpw_patched = True
+def _check_glu_pin_reached():
+    """After the first glu-quant call: warn once if no build there went through the pin."""
+    _GLU_PIN["checked"] = True
+    if _GLU_PIN["state"] == "on" and not _GLU_PIN["hits"]:
+        _warn(
+            "the glu-quant call built no kernel through the tile pin "
+            "(already built, or Turbo's build no longer reads _mxfp4_tiles_per_wg)"
+        )
 
 
 def _probs_ones(m, device, _cache={}):
@@ -170,23 +253,26 @@ class _FrozenFusedMLP(torch.autograd.Function):
         a, a_s = _quantize_row(x, act_row, dropped, config)
         probs = _probs_ones(x.shape[0], x.device)
         _one_tile_per_wg_for_glu()
-        _GLU_BUILD[0] = True
-        try:
-            l1, h, h_s, _, _ = gemm_fp4_glu_quant_impl(
-                a,
-                a_s,
-                w1_row,
-                w1_row_s,
-                probs,
-                torch.bfloat16,
-                False,
-                False,
-                config.scale_rounding_mode,
-                "silu",
-                None,
-            )
-        finally:
-            _GLU_BUILD[0] = False
+        with _GLU_PIN_LOCK:
+            prev, _GLU_BUILD[0] = _GLU_BUILD[0], True
+            try:
+                l1, h, h_s, _, _ = gemm_fp4_glu_quant_impl(
+                    a,
+                    a_s,
+                    w1_row,
+                    w1_row_s,
+                    probs,
+                    torch.bfloat16,
+                    False,
+                    False,
+                    config.scale_rounding_mode,
+                    "silu",
+                    None,
+                )
+            finally:
+                _GLU_BUILD[0] = prev
+        if not _GLU_PIN["checked"]:
+            _check_glu_pin_reached()
         out = _gemm_nt(h, h_s, w2_row, w2_row_s, torch.bfloat16, config)
         ctx.save_for_backward(w1_col, w1_col_s, w2_col, w2_col_s, l1, probs)
         ctx.config = config
