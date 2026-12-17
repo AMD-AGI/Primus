@@ -57,7 +57,7 @@ UNDERSTOOD_KEYS = {
     },
     "primus_diffusion_precision": {
         "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp6_backward", "mxfp6_backend", "mxfp4_gradient_sr", "mxfp4_preshuffle",
-        # the A6W4 forward needs the MXFP4 backward (refused otherwise), which already makes the linear's lowest precision mxfp4
+        # the A6W4 forward multiplies MXFP4 weights, which makes the linear's lowest precision mxfp4 by itself: the disclosure reads this key
         "mxfp6_fprop_weight",
         "mxfp4_sensitive_layers", "mxfp4_sensitive_start", "mxfp4_sensitive_end", "mxfp4_sensitive_precision",
         # the weights are gathered as MXFP6 / MXFP4 packs: accounted for in the ``comm`` derivation
@@ -86,6 +86,7 @@ def derived_precisions(
     bf16_all_gather: bool,
     param_dtype: str = "float32",
     mxfp6_backward: str = "mxfp6",
+    mxfp6_fprop_weight: str = "mxfp6",
     mxfp6_prequant_gather: bool = False,
     reduce_dtype: str = "float32",
 ) -> Dict[str, str]:
@@ -94,7 +95,9 @@ def derived_precisions(
     ``comm`` is the lowest of the parameter all-gather dtype (bfloat16 with ``bf16_all_gather`` true or ``blocks``, else the module's own
     parameter dtype ``param_dtype``), the gradient reduce dtype ``reduce_dtype`` and, with ``mxfp6_prequant_gather``, the
     payload of the pre-quantized gather (``mxfp4``: it carries the MXFP4 gradient pack). An ``mxfp6`` linear with
-    ``mxfp6_backward: mxfp4`` runs MXFP4 GEMMs in its backward, so its lowest linear precision is ``mxfp4``.
+    ``mxfp6_backward: mxfp4`` runs MXFP4 GEMMs in its backward, and one with ``mxfp6_fprop_weight: mxfp4`` multiplies MXFP4
+    weights in its forward: either makes its lowest linear precision ``mxfp4`` (each on its own, so that no refusal between
+    the two options is what the disclosure depends on).
     """
     if precision_linear not in _LINEAR:
         raise ValueError(f"unknown primus_diffusion_precision.linear {precision_linear!r}")
@@ -116,7 +119,7 @@ def derived_precisions(
     out = {
         "linear": (
             "mxfp4"
-            if precision_linear == "mxfp6" and mxfp6_backward == "mxfp4"
+            if precision_linear == "mxfp6" and "mxfp4" in (mxfp6_backward, mxfp6_fprop_weight)
             else _LINEAR[precision_linear]
         ),
         "attn": "fp8" if attention_backend == "fp8" else "bfloat16",

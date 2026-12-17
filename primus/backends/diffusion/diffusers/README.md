@@ -829,7 +829,8 @@ zero-padded to 256. The build hook checks the public Turbo symbols it needs (`op
 mxfp4, `mxfp4_sensitive_*` and `mxfp4_preshuffle` are refused when set (any value, `0` and `false` included) and so is
 `mxfp4_gradient_sr: true`, whatever `mxfp6_backward` is; an fp16 model or fp16 autocast is refused at setup (`gemm_fp6`
 returns bf16 only). A change of `mxfp6_backend` on resume does not warn (it changes no bits).
-The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` when `mxfp6_backward: mxfp4`.
+The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` when `mxfp6_backward: mxfp4` or
+`mxfp6_fprop_weight: mxfp4` (each of the two options decides it alone).
 
 `mxfp6_fprop_weight: mxfp4` (default `mxfp6`, the A6W6 forward and the config above, byte for byte) is the A6W4 forward of every
 `mxfp6` linear: an MXFP6 activation by an MXFP4 weight, both on Turbo's 16-point Hadamard along K. It sets
@@ -843,8 +844,16 @@ check on the dataclass, never on the version number). Turbo's A6W4 operand rules
 `out_features` a multiple of 256: a linear the MXFP6 recipe takes (256-aligned) but A6W4 cannot is refused with its name, not left in A6W6. All
 Flux block linears fit (K is 3072, 12288 or 15360). Every `mxfp6` linear gets the A6W4 forward, text stream included; a group in another
 mode keeps its own. The setup check runs the A6W4 GEMM once (K = 1024). A checkpoint of an A6W4 run records the key and a resume under
-another value warns; the state of a default run is unchanged. The MLPerf disclosure is unchanged (the key needs the MXFP4 backward,
-which already makes `mxfp4` the lowest linear precision).
+another value warns; the state of a default run is unchanged. The MLPerf disclosure lists `mxfp4` for it, from the key itself and
+not only from the MXFP4 backward the key requires.
+
+What an A6W4 run does not have yet: the fused MLP keys (`fused_mlp`, `fused_single_mlp`, `fused_single_act_pack`), the keys that need
+them (`joint_single_stream` needs `fused_single_mlp`; `fused_gated_residual` and `fused_bias_colsum` need an MLP key) and
+`mxfp6_prequant_gather` are refused (above), so an A6W4 step runs the unfused forward and backward on every `mxfp6` linear. Its step
+time is not comparable with a run that uses those keys; compare it with an A6W6 run that uses none of them. Memory: the A6W4 autograd
+function saves the bf16 weight for the backward (the A6W6 function saves its MXFP4 dgrad pack). With a bf16 parameter gather that is
+the live unsharded parameter and costs nothing; with float32 parameters and no bf16 gather, the bf16 copy made for the GEMM stays
+alive until that layer's backward.
 
 `mxfp6_prequant_gather: true` (default false) changes what FSDP2 gathers for the `mxfp6` linears of the wrap units: each rank packs
 its own weight shard on the all-gather copy-in stream (Turbo's `ops.mxfp6_prequant`: the MXFP6 forward pack and the MXFP4 dgrad
