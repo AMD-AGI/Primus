@@ -472,6 +472,135 @@ def test_a_wan_block_with_reuse_on_hands_back_the_kept_outputs(monkeypatch, kept
         assert keep_safe == [False, False], "declared-safe keeps must compile with Inductor's settings"
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("delayed", [False, True], ids=["dynamic", "delayed"])
+def test_a_wan_block_with_reuse_on_hands_back_the_kept_fp8_outputs(monkeypatch, delayed):
+    """Backs the FP8 ops' ``REUSE_SAFE_OPS`` declarations: Wan blocks whose FFN up-projection and fused QKV are
+    traceable FP8 linears routed to the kept FP8 ops, inner-compiled under the keep policy with Inductor's in-place
+    and buffer reuse on, compile with Inductor's settings and give gradients, and with delayed scaling stored scales,
+    bit-identical to the same routed blocks compiled without checkpointing, over refresh and scaled steps, in as
+    many graphs, with each kept op run once per step (a refresh forward of a delayed linear runs the unrouted
+    linear, which is not kept). A kept output or a stored scale that Inductor overwrote would show in the
+    gradients or in the scales the next steps cast with."""
+    pytest.importorskip("diffusers")
+    try:
+        from primus_turbo.pytorch.core.low_precision import Format
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"Primus-Turbo does not import here: {exc}")
+    from diffusers.models.transformers.transformer_wan import WanTransformerBlock
+    from torch._dynamo.utils import counters
+
+    from primus.backends.automodel.models.wan import kept_linear
+    from primus.backends.automodel.quantization import _fp8_delayed_scaling
+    from primus.backends.automodel.quantization._fp8_linear_traceable import (
+        SCALE_BUFFERS,
+        TraceableFloat8Linear,
+    )
+
+    monkeypatch.setattr(inductor_config, "inplace_buffers", True)
+    monkeypatch.setattr(inductor_config, "allow_buffer_reuse", True)
+    monkeypatch.setattr(WanTransformerBlock, "forward", WanTransformerBlock.forward)
+    state = {"step": 0, "refresh": True}
+    monkeypatch.setattr(_fp8_delayed_scaling, "DELAYED_SCALE_STATE", state)
+    gemms = {"n": 0}
+    stock_gemm = kept_linear._fp8_gemm
+
+    def counted_gemm(*args):
+        gemms["n"] += 1
+        return stock_gemm(*args)
+
+    monkeypatch.setattr(kept_linear, "_fp8_gemm", counted_gemm)
+
+    def fp8(linear):
+        """The production FP8 linear (F2g with delayed scaling) with ``linear``'s weights."""
+        out = TraceableFloat8Linear(
+            linear.in_features,
+            linear.out_features,
+            fp8_format=Format.HYBRID,
+            dgrad_nt=True,
+            delayed_scaling=delayed,
+            inductor_cast=delayed,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        with torch.no_grad():
+            out.weight.copy_(linear.weight)
+            out.bias.copy_(linear.bias)
+        return out
+
+    torch.manual_seed(0)
+    reference = _WanBlocks().to("cuda", torch.bfloat16)
+    B, S, T, D = 2, 256, 32, 128
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    hidden, enc, temb = (
+        torch.randn(shape, generator=gen, device="cuda").to(torch.bfloat16)
+        for shape in ((B, S, D), (B, T, D), (B, 6, D))
+    )
+    rot = tuple(torch.randn((1, S, 1, D // 2), generator=gen, device="cuda") for _ in range(2))
+    steps = (True, False, False, True) if delayed else (True,)
+
+    def run(checkpointed):
+        torch._dynamo.reset()
+        counters.clear()
+        model = _WanBlocks().to("cuda", torch.bfloat16)
+        model.load_state_dict(reference.state_dict())
+        for block in model.blocks:
+            block.ffn.net[0].proj = fp8(block.ffn.net[0].proj)
+            block.attn1.to_qkv = fp8(block.attn1.to_qkv)
+        assert kept_linear.install(model, ffn_up=True, qkv=True, log_prefix="[test]") == 4
+        if checkpointed:
+            ac.apply_keeping_self_attention(
+                helpers,
+                model,
+                ("blocks",),
+                log_prefix="[test]",
+                extra_ops=kept_linear.routed_ops(model),
+                reuse_safe_ops=kept_linear.REUSE_SAFE_OPS,
+            )
+        assert _keep_safe(model) == [
+            False,
+            False,
+        ], "declared-safe keeps must compile with Inductor's settings"
+        for block in model.blocks:
+            getattr(block, "_checkpoint_wrapped_module", block).compile()
+        per_step = []
+        for step, refresh in enumerate(steps):
+            state["refresh"] = refresh
+            gemms["n"] = 0
+            scale = 1.0 + 0.25 * step  # moves the amaxes, so a stale or wrong stored scale changes the casts
+            h, e, t = (v.clone().mul_(scale).requires_grad_(True) for v in (hidden, enc, temb))
+            model.zero_grad(set_to_none=True)
+            model(h, e, t, rot).float().square().sum().backward()
+            grads = [h.grad, e.grad, t.grad] + [p.grad for p in model.parameters()]
+            scales = [
+                getattr(m, n).item()
+                for m in model.modules()
+                if isinstance(m, TraceableFloat8Linear) and delayed
+                for n in SCALE_BUFFERS
+            ]
+            per_step.append((grads, scales, gemms["n"]))
+        stats = (counters["stats"]["unique_graphs"], sum(counters["graph_break"].values()))
+        return per_step, stats
+
+    try:
+        want, want_stats = run(False)
+        again, _ = run(False)
+        got, got_stats = run(True)
+    finally:
+        torch._dynamo.reset()
+    for step, ((g, s, n), (a, _, _), (w, ws, wn)) in enumerate(zip(got, again, want)):
+        assert _same_grads(a, w), f"step {step}: the reference is not deterministic"
+        assert _same_grads(
+            g, w
+        ), f"step {step}: gradients differ from the blocks compiled without checkpointing"
+        assert s == ws, f"step {step}: stored scales differ"
+        # Each routed linear's kept op runs once; a delayed linear's refresh forward runs the unrouted linear.
+        assert (
+            n == wn == (0 if delayed and steps[step] else 4)
+        ), f"step {step}: kept FP8 GEMMs {n} (reference {wn})"
+    assert got_stats == want_stats, "(graphs, graph breaks) differ from no checkpointing"
+
+
 @pytest.mark.parametrize("form", ["::", "."])
 def test_resolve_ops_reads_both_name_forms(form):
     mm, custom = torch.ops.aten.mm, torch.ops.primus_ac_reuse_test.two_output_linear

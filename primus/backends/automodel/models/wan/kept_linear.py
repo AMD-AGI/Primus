@@ -26,17 +26,18 @@ FP8:
   ``primus_automodel::kept_fp8_linear`` instead: the same tensorwise quantize and FP8 GEMM, as one op
   whose output the policy keeps. Its backward quantizes the input and the weight again (the recompute
   no longer does) and runs the linear's two FP8 gradient GEMMs, so the recompute loses the forward GEMM
-  and the gradients are computed from the same FP8 operands. The bias add stays outside the op, where
-  Inductor fuses it into the next kernel.
+  and the gradients are computed from the same FP8 operands. The op adds the bias too, in the input's
+  dtype as the unrouted linear does, so that its kept output is the linear's output (see ``REUSE_SAFE_OPS``);
+  Primus-Turbo's FP8 GEMM takes no bias, so that is one elementwise pass, and the backward reduces the
+  bias gradient itself.
 
   With delayed scaling (``primus_turbo.fp8_linear_delayed_scaling``) the linear goes through
-  ``primus_automodel::kept_fp8_linear_delayed``, which takes the stored scales: a refresh forward
-  quantizes dynamically and returns the inverse scales for the module to store, any other forward casts
-  with the stored scales, and the backward does the same for the operands it quantizes again (and stores
-  the gradient scale on a refresh; the gradient follows ``fp8_linear_delayed_gradient_scale``), so it
-  computes what the unrouted linear does. Eval-mode forwards use the dynamic op, as the unrouted linear
-  does. The checkpoint recompute gets the kept outputs back, inverse scales included, so it stores the same
-  scales again rather than new ones. The op's forward casts are opaque to the compiler, so
+  ``primus_automodel::kept_fp8_linear_delayed`` on scaled forwards: it casts with the stored scales, and the
+  backward does the same for the operands it quantizes again (the gradient follows
+  ``fp8_linear_delayed_gradient_scale``), so it computes what the unrouted linear does. A refresh forward
+  (the first forwards, then every n-th) runs the unrouted linear, which measures and stores the scales; it is
+  not kept, so the recompute runs it again, as without the keep. Eval-mode forwards use the dynamic op, as
+  the unrouted linear does. The op's forward casts are opaque to the compiler, so
   ``fp8_linear_inductor_cast`` and the deduplication of shared input scales apply only to the casts in its
   backward; the forward casts run Primus-Turbo's scaled cast, which gives the same bytes.
 
@@ -64,13 +65,17 @@ KEPT_LINEAR_OPS = (
     "primus_automodel::kept_fp8_linear_delayed.default",
 )
 # Kept ops that are safe from Inductor's buffer reuse in a compiled Wan block (see ``apply_keeping_self_attention``),
-# one ``namespace::name`` per op. The linear adds its bias inside the op, and in a Wan block its output feeds ops
-# whose backward saves it: the FFN activation, and for the fused QKV the QK RMSNorm and the attention. Checked on GPU
-# on a Wan block with Inductor's reuse on (``test_keep_policy_inductor_reuse.py``); a kept op routed in other blocks,
-# or one not listed here, compiles its blocks with the reuse off. The FP8 ops are not listed: they add the bias
-# outside the op, where a fused bias add can be written into the kept output. The Wan parallelizer passes only the
-# ops the routed linears call (``routed_ops``), so the FP8 ops make only FP8 runs compile with the reuse off.
-REUSE_SAFE_OPS = ("primus_automodel::kept_linear",)
+# one ``namespace::name`` per op. Each adds its bias inside the op and returns only the linear's output, which in a
+# Wan block feeds ops whose backward saves it: the FFN activation, and for the fused QKV the QK RMSNorm and the
+# attention. The delayed-scaling op runs only scaled forwards and returns no scales (a refresh forward is not kept).
+# Checked on GPU on Wan blocks with Inductor's reuse on (``test_keep_policy_inductor_reuse.py``, the FP8 ops across
+# refresh and scaled steps); a kept op routed in other blocks, or one not listed here, compiles its blocks with the
+# reuse off. The Wan parallelizer passes only the ops the routed linears call (``routed_ops``).
+REUSE_SAFE_OPS = (
+    "primus_automodel::kept_linear",
+    "primus_automodel::kept_fp8_linear",
+    "primus_automodel::kept_fp8_linear_delayed",
+)
 
 
 def _linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> torch.Tensor:
@@ -180,32 +185,47 @@ def _fp8_gradients(ctx, x, weight, g_fp8, g_scale_inv, scale_x=None, scale_w=Non
     return grad_x, grad_w
 
 
+def _bias_grad(ctx, grad, bias_index):
+    """The bias gradient, reduced as autograd reduces a broadcast ``out + bias`` (the unrouted linear's)."""
+    if not (ctx.has_bias and ctx.needs_input_grad[bias_index]):
+        return None
+    return grad.sum_to_size(ctx.bias_shape)
+
+
 @torch.library.custom_op("primus_automodel::kept_fp8_linear", mutates_args=())
 def kept_fp8_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
     fwd_dtype: torch.dtype,
     bwd_dtype: torch.dtype,
     granularity: int,
     backend: int,
     dgrad_nt: bool,
 ) -> torch.Tensor:
-    """``x @ weight^T`` as ``TraceableFloat8Linear`` computes it with dynamic scales, without the bias."""
+    """``x @ weight^T + bias`` as ``TraceableFloat8Linear`` computes it with dynamic scales.
+
+    The bias is added here, in the input's dtype as the unrouted linear adds it, so that the kept output is the
+    linear's output: in a Wan block that is the input of ops whose backward saves it (see ``REUSE_SAFE_OPS``).
+    """
     x_fp8, x_scale_inv = _quantize(x, fwd_dtype)
     w_fp8, w_scale_inv = _quantize(weight, fwd_dtype)
     out = _fp8_gemm(x_fp8, x_scale_inv, w_fp8, w_scale_inv, x.dtype, granularity, backend)
-    return out.reshape(*x.shape[:-1], out.shape[-1])
+    out = out.reshape(*x.shape[:-1], out.shape[-1])
+    return out if bias is None else out + bias
 
 
 @kept_fp8_linear.register_fake
-def _kept_fp8_linear_fake(x, weight, fwd_dtype, bwd_dtype, granularity, backend, dgrad_nt):
+def _kept_fp8_linear_fake(x, weight, bias, fwd_dtype, bwd_dtype, granularity, backend, dgrad_nt):
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
 def _fp8_setup_context(ctx, inputs, output):
-    x, weight = inputs[:2]
+    x, weight, bias = inputs[:3]
     ctx.save_for_backward(x, weight)
-    ctx.fp8 = inputs[2:]
+    ctx.has_bias = bias is not None
+    ctx.bias_shape = None if bias is None else bias.shape
+    ctx.fp8 = inputs[3:]
 
 
 def _fp8_backward(ctx, grad):
@@ -214,25 +234,30 @@ def _fp8_backward(ctx, grad):
     bwd_dtype = ctx.fp8[1]
     g_fp8, g_scale_inv = _quantize(grad, bwd_dtype)
     grad_x, grad_w = _fp8_gradients(ctx, x, weight, g_fp8, g_scale_inv)
-    return grad_x, grad_w, None, None, None, None, None
+    return grad_x, grad_w, _bias_grad(ctx, grad, 2), None, None, None, None, None
 
 
 kept_fp8_linear.register_autograd(_fp8_backward, setup_context=_fp8_setup_context)
 
 
 def _kept_fp8_forward(self, x):
-    out = torch.ops.primus_automodel.kept_fp8_linear(
-        x, self.weight, self._fwd_dtype, self._bwd_dtype, self._granularity, self._backend, self.dgrad_nt
+    return torch.ops.primus_automodel.kept_fp8_linear(
+        x,
+        self.weight,
+        self.bias,
+        self._fwd_dtype,
+        self._bwd_dtype,
+        self._granularity,
+        self._backend,
+        self.dgrad_nt,
     )
-    if self.bias is not None:
-        out = out + self.bias
-    return out
 
 
 @torch.library.custom_op("primus_automodel::kept_fp8_linear_delayed", mutates_args=())
 def kept_fp8_linear_delayed(
     x: torch.Tensor,
     weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
     scale_x: torch.Tensor,
     scale_w: torch.Tensor,
     scale_g: torch.Tensor,
@@ -241,60 +266,53 @@ def kept_fp8_linear_delayed(
     granularity: int,
     backend: int,
     dgrad_nt: bool,
-    refresh: bool,
     flags: int,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``kept_fp8_linear`` with delayed scaling: (x @ weight^T, input inverse scale, weight inverse scale)."""
+) -> torch.Tensor:
+    """``kept_fp8_linear`` for a scaled (not refresh) forward with delayed scaling: casts with the stored scales.
+
+    A refresh forward does not come here (see ``_kept_fp8_delayed_forward``): it measures the scales for the module
+    to store, and a scale returned only for that store would be an output that neither the block's backward saves
+    nor the block returns, which Inductor may overwrite while the keep policy holds it.
+    """
     # Turbo's scaled cast, not the plain-op one: this body runs eagerly, where the plain ops would be
     # several passes.
-    x_fp8, x_scale_inv = _quantize(x, fwd_dtype, None if refresh else scale_x)
-    w_fp8, w_scale_inv = _quantize(weight, fwd_dtype, None if refresh else scale_w)
+    x_fp8, x_scale_inv = _quantize(x, fwd_dtype, scale_x)
+    w_fp8, w_scale_inv = _quantize(weight, fwd_dtype, scale_w)
     out = _fp8_gemm(x_fp8, x_scale_inv, w_fp8, w_scale_inv, x.dtype, granularity, backend)
-    return out.reshape(*x.shape[:-1], out.shape[-1]), x_scale_inv, w_scale_inv
+    out = out.reshape(*x.shape[:-1], out.shape[-1])
+    return out if bias is None else out + bias
 
 
 @kept_fp8_linear_delayed.register_fake
 def _kept_fp8_linear_delayed_fake(
-    x, weight, scale_x, scale_w, scale_g, fwd_dtype, bwd_dtype, granularity, backend, dgrad_nt, refresh, flags
+    x, weight, bias, scale_x, scale_w, scale_g, fwd_dtype, bwd_dtype, granularity, backend, dgrad_nt, flags
 ):
-    scalar = torch.empty((), dtype=torch.float32, device=x.device)
-    return x.new_empty((*x.shape[:-1], weight.shape[0])), scalar, torch.empty_like(scalar)
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
 def _fp8_delayed_setup_context(ctx, inputs, output):
-    x, weight, scale_x, scale_w, scale_g = inputs[:5]
-    ctx.fp8 = inputs[5:]
-    refresh = ctx.fp8[5]
-    if refresh:
-        # A refresh backward quantizes dynamically; the module rewrites the input and weight scales
-        # right after this forward, so they must not be saved.
-        ctx.save_for_backward(x, weight, scale_g)
-    else:
-        ctx.save_for_backward(x, weight, scale_g, scale_x, scale_w)
+    x, weight, bias, scale_x, scale_w, scale_g = inputs[:6]
+    ctx.save_for_backward(x, weight, scale_g, scale_x, scale_w)
+    ctx.has_bias = bias is not None
+    ctx.bias_shape = None if bias is None else bias.shape
+    ctx.fp8 = inputs[6:]
 
 
-def _fp8_delayed_backward(ctx, grad, *_):
+def _fp8_delayed_backward(ctx, grad):
     from primus.backends.automodel.quantization._fp8_linear_traceable import (
         FLAG_DYNAMIC_GRADIENT,
         FLAG_INDUCTOR_CAST,
-        stash_scale,
     )
 
-    bwd_dtype, refresh, flags = ctx.fp8[1], ctx.fp8[5], ctx.fp8[6]
+    bwd_dtype, flags = ctx.fp8[1], ctx.fp8[5]
     inductor_cast = bool(flags & FLAG_INDUCTOR_CAST)
-    if refresh:
-        x, weight, scale_g = ctx.saved_tensors
+    x, weight, scale_g, scale_x, scale_w = ctx.saved_tensors
+    if flags & FLAG_DYNAMIC_GRADIENT:
         g_fp8, g_scale_inv = _quantize(grad, bwd_dtype)
-        stash_scale(scale_g, g_scale_inv)
-        grad_x, grad_w = _fp8_gradients(ctx, x, weight, g_fp8, g_scale_inv)
     else:
-        x, weight, scale_g, scale_x, scale_w = ctx.saved_tensors
-        if flags & FLAG_DYNAMIC_GRADIENT:
-            g_fp8, g_scale_inv = _quantize(grad, bwd_dtype)
-        else:
-            g_fp8, g_scale_inv = _quantize(grad, bwd_dtype, scale_g, inductor_cast)
-        grad_x, grad_w = _fp8_gradients(ctx, x, weight, g_fp8, g_scale_inv, scale_x, scale_w, inductor_cast)
-    return (grad_x, grad_w) + (None,) * 10
+        g_fp8, g_scale_inv = _quantize(grad, bwd_dtype, scale_g, inductor_cast)
+    grad_x, grad_w = _fp8_gradients(ctx, x, weight, g_fp8, g_scale_inv, scale_x, scale_w, inductor_cast)
+    return (grad_x, grad_w, _bias_grad(ctx, grad, 2)) + (None,) * 9
 
 
 kept_fp8_linear_delayed.register_autograd(_fp8_delayed_backward, setup_context=_fp8_delayed_setup_context)
@@ -302,39 +320,35 @@ kept_fp8_linear_delayed.register_autograd(_fp8_delayed_backward, setup_context=_
 
 def _kept_fp8_delayed_forward(self, x):
     if not self.training:
-        out = torch.ops.primus_automodel.kept_fp8_linear(
-            x, self.weight, self._fwd_dtype, self._bwd_dtype, self._granularity, self._backend, self.dgrad_nt
-        )
-    else:
-        from primus.backends.automodel.quantization import _fp8_delayed_scaling
-        from primus.backends.automodel.quantization._fp8_linear_traceable import (
-            stash_scale,
-        )
-
-        refresh = _fp8_delayed_scaling.DELAYED_SCALE_STATE["refresh"]
-        out, x_scale_inv, w_scale_inv = torch.ops.primus_automodel.kept_fp8_linear_delayed(
+        return torch.ops.primus_automodel.kept_fp8_linear(
             x,
             self.weight,
-            self._fp8_scale_x,
-            self._fp8_scale_w,
-            self._fp8_scale_g,
+            self.bias,
             self._fwd_dtype,
             self._bwd_dtype,
             self._granularity,
             self._backend,
             self.dgrad_nt,
-            refresh,
-            self._flags,
         )
-        if refresh:
-            # Detached: the op's outputs are differentiable, and a scale buffer that carried this
-            # forward's graph would drag it into every later backward.
-            if self._fp8_scale_x_owner:
-                stash_scale(self._fp8_scale_x, x_scale_inv.detach())
-            stash_scale(self._fp8_scale_w, w_scale_inv.detach())
-    if self.bias is not None:
-        out = out + self.bias
-    return out
+    from primus.backends.automodel.quantization import _fp8_delayed_scaling
+
+    if _fp8_delayed_scaling.DELAYED_SCALE_STATE["refresh"]:
+        # The unrouted linear: it stores the scales it measures, and the recompute runs it again.
+        return type(self).forward(self, x)
+    return torch.ops.primus_automodel.kept_fp8_linear_delayed(
+        x,
+        self.weight,
+        self.bias,
+        self._fp8_scale_x,
+        self._fp8_scale_w,
+        self._fp8_scale_g,
+        self._fwd_dtype,
+        self._bwd_dtype,
+        self._granularity,
+        self._backend,
+        self.dgrad_nt,
+        self._flags,
+    )
 
 
 def route(linear: torch.nn.Module) -> bool:
