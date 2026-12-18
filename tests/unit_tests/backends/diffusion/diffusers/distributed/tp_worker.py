@@ -101,6 +101,7 @@ def _engine(
     lr=LR,
     max_norm=0.05,
     autocast=False,
+    compile_cfg=None,
 ):
     from primus.backends.diffusion.diffusers import options
     from primus.backends.diffusion.diffusers.distributed.mesh import (
@@ -115,7 +116,10 @@ def _engine(
         parallel["activation_checkpointing"] = True
     if keep_attention:
         parallel["keep_self_attention_outputs"] = True
-    options.load({"primus_diffusion_parallel": parallel, "primus_diffusion_attention": {"backend": "sdpa"}})
+    sections = {"primus_diffusion_parallel": parallel, "primus_diffusion_attention": {"backend": "sdpa"}}
+    if compile_cfg is not None:  # the compile hook's YAML keys (``test_tp_compile_cpu.py``)
+        sections["primus_diffusion_compile"] = dict(compile_cfg)
+    options.load(sections)
     # the reference has no device mesh, so no hook wraps; the engine still wants a layout when it runs on several ranks
     set_parallel_mesh(pm if tp_on else ParallelMesh(ParallelDims(), None))
     torch.manual_seed(0)
