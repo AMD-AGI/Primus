@@ -152,6 +152,62 @@ Routing features (the load-balancing loss type, z-loss, input jitter, aux-loss-f
 left to the router, as in Megatron's `MoELayer`; of these the layer rejects only sinkhorn load
 balancing (`moe_router_load_balancing_type: sinkhorn`).
 
+### In-kernel expert balance (`turbo_mega_moe_balance`)
+
+```yaml
+turbo_mega_moe_balance: true          # default false
+turbo_mega_moe_balance_slots: 4       # weight slots per EP rank and layer (default 4)
+turbo_mega_moe_balance_max_lend: 8    # experts one rank lends per step at most (default 8)
+```
+
+With skewed routing the busiest EP rank sets every MoE layer's time. The in-kernel balance of
+Primus-Turbo's fused MegaMoE op lends that rank's hot experts to weight slots on ranks with spare time,
+which then compute part of those experts' tokens inside the same launch (no extra all-to-all). Each
+layer plans once per optimizer step, from every rank's expert counts on the step's first micro-batch,
+and pushes the lent weights once; later micro-batches split their rows by that plan. A plan that does
+not lower the busiest rank by at least 10% of the mean rank load lends nothing (Primus-Turbo's
+`min_gain_permille` default), so near-balanced layers lend nothing. It helps when routing is skewed,
+a few hot experts loading one rank more than the others. With balanced routing, for example under
+`moe_router_force_load_balancing`, it has nothing to lend and costs a little: training forwards still
+run the single fused op, which gives up the two stages' overlap and wgrad-accumulation fusion (below),
+about 1-2% of the step time in DeepSeek-V3 proxy runs on 4 GPUs.
+
+How Primus drives it:
+
+- Training forwards with grad run the single fused op (`fused_mega_moe`) instead of the two stages,
+  so the stage-split overlap of `w2`'s all-gather and `dW2`'s reduce-scatter described above does
+  not apply to them, nor does `turbo_mega_moe_wgrad_accum_fusion`: the op returns dW and DDP adds it
+  to `main_grad`. Evaluation and the first (no-grad) forward of activation recompute keep the
+  two stages.
+- Every MoE layer must gather the lent experts' gradients back to their owners once per step,
+  before the gradient reduction and before the next weight generation. Each layer counts its
+  training forwards and marks the step's last micro-batch (`get_num_microbatches()`), whose
+  backward gathers the layer's gradient slots into the owners' `main_grad` before it returns dW,
+  that is before DDP's grad hook reduces it. Under activation recompute the replayed forward is the
+  one that counts. A complete pass leaves the count at 0; as a safeguard every
+  `forward_backward_func` call of a training step restarts it, with a warning if a previous pass
+  stopped early.
+- The `megatron.turbo.mega_moe_weight_generation` patch advances the weight generation after every
+  optimizer step, which starts a new plan, and Primus-Turbo raises there if a layer left its
+  gradient slots ungathered.
+- The PP warmup's fake micro-batch does not count toward a step: the warmup restarts each layer's
+  count and gathers its gradient slots before it zeroes the gradients, then starts a new weight
+  generation, so the first step plans from its own routing.
+- The balance keeps its state per layer number, once per process: MTP layers use their layer number
+  plus `num_layers` (as Megatron's router does), and building a second model with the balance in the
+  same process while the first is alive raises.
+
+Requirements, checked at argument validation: `use_turbo_mega_moe`, `bf16`, bf16 experts
+(`turbo_mega_moe_precision: bf16`), `enable_primus_turbo`, `1 < expert_model_parallel_size <= 8`,
+`tensor_model_parallel_size: 1`, no `add_bias_linear`, not `model_type: deepseek_v4`, no CUDA graphs,
+no `delay_wgrad_compute`, no `patch_zero_bubble` or `patch_primus_pipeline`, no `enable_odc_lb_mini`
+(it runs a rank-local micro-batch count), a gfx1250 GPU,
+`turbo_mega_moe_balance_slots >= 1` and `turbo_mega_moe_balance_max_lend >= 0`. Building the layer
+also needs a Primus-Turbo with the in-kernel balance (`BalanceConfig`).
+Primus-Turbo limits it to at most 8 ranks and 512 experts per EP group. It applies to the MegaMoE
+layer (Kimi K3's included); DeepSeek-V4's MoE builds its MegaMoE experts itself, so the option is
+rejected there.
+
 ### Router force load balancing (`moe_router_force_load_balancing_type`)
 
 The benchmark config sets `moe_router_force_load_balancing: true`, which discards the real router

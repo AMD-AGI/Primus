@@ -9,6 +9,7 @@ Megatron-core 0.19's MoE spec and with the extra arguments Megatron-LM main pass
 are stubbed out: nothing here reaches them.
 """
 
+import collections
 import functools
 import importlib.util
 import sys
@@ -32,20 +33,24 @@ TopKRouter = PrimusTopKRouter.__bases__[0]
 _MEGA_MOE = Path(__file__).resolve().parents[4] / "primus/backends/megatron/core/extensions/mega_moe.py"
 
 
+def _stub_turbo_packages(mp):
+    for name in (
+        "primus_turbo",
+        "primus_turbo.pytorch",
+        "primus_turbo.pytorch.ops",
+        "primus_turbo.pytorch.ops.moe",
+    ):
+        if name not in sys.modules:
+            package = ModuleType(name)
+            package.__path__ = []
+            mp.setitem(sys.modules, name, package)
+
+
 @pytest.fixture(scope="module")
 def mega_moe():
     """``mega_moe.py`` loaded under a private name, with the two Turbo op modules it imports stubbed."""
     with pytest.MonkeyPatch.context() as mp:
-        for name in (
-            "primus_turbo",
-            "primus_turbo.pytorch",
-            "primus_turbo.pytorch.ops",
-            "primus_turbo.pytorch.ops.moe",
-        ):
-            if name not in sys.modules:
-                package = ModuleType(name)
-                package.__path__ = []
-                mp.setitem(sys.modules, name, package)
+        _stub_turbo_packages(mp)
         ops = ModuleType("primus_turbo.pytorch.ops.moe.fused_mega_moe")
         ops.GLUActivation = dict  # records the fields the experts pass
         ops.fused_mega_moe_stage1 = ops.fused_mega_moe_stage2 = None
@@ -422,3 +427,203 @@ def test_mxfp8_experts_on_gfx1250_refuse_an_offset(mega_moe, args, monkeypatch):
     monkeypatch.setattr(mega_moe, "is_gfx1250", lambda: True)
     with pytest.raises(ValueError, match="glu_linear_offset"):
         mega_moe.MegaMoEFP8Experts(_config(glu_linear_offset=1.0), 4, 32, 8, _EPGroup())
+
+
+@pytest.fixture
+def turbo_balance(monkeypatch):
+    """The in-kernel balance's Primus-Turbo names, which ``InKernelBalance`` imports; records the calls of the
+    fused op and the gathers."""
+    _stub_turbo_packages(monkeypatch)
+    ops = ModuleType("primus_turbo.pytorch.ops.moe.fused_mega_moe")
+    ops.BalanceConfig = collections.namedtuple("BalanceConfig", "layer slots max_lend")
+    ops.fused, ops.gathered = [], []
+    ops.fused_mega_moe = lambda *args, **kwargs: ops.fused.append((args, kwargs)) or args[1]
+    ops.gather_balance_grads = lambda group=None, layers=None: ops.gathered.append(layers)
+    monkeypatch.setitem(sys.modules, ops.__name__, ops)
+    return ops
+
+
+def test_in_kernel_balance_marks_the_last_micro_batch_of_every_step(mega_moe, turbo_balance, monkeypatch):
+    monkeypatch.setattr(mega_moe, "get_num_microbatches", lambda: 3)
+    balance = mega_moe.InKernelBalance(layer=7, slots=4, max_lend=8)
+    assert balance.config == (7, 4, 8)
+    assert [balance.next_forward() for _ in range(7)] == [False, False, True, False, False, True, False]
+
+
+def test_in_kernel_balance_reset_restarts_the_count_and_gathers_the_layer(
+    mega_moe, turbo_balance, monkeypatch
+):
+    monkeypatch.setattr(mega_moe, "get_num_microbatches", lambda: 3)
+    balance = mega_moe.InKernelBalance(layer=7, slots=4, max_lend=8)
+    balance.next_forward()
+    balance.reset()
+    assert balance.next_microbatch == 0
+    assert turbo_balance.gathered == [[7]]
+
+
+def test_restart_balance_counts_restarts_every_live_balance(mega_moe, turbo_balance, monkeypatch):
+    """A replayed or aborted pass of the step's micro-batches does not shift the count of the next one."""
+    monkeypatch.setattr(mega_moe, "get_num_microbatches", lambda: 3)
+    first = mega_moe.InKernelBalance(layer=7, slots=4, max_lend=8)
+    second = mega_moe.InKernelBalance(layer=8, slots=4, max_lend=8)
+    first.next_forward()
+    second.next_forward()
+    second.next_forward()
+    mega_moe.restart_balance_counts()
+    assert [first.next_forward() for _ in range(3)] == [False, False, True]
+    assert [second.next_forward() for _ in range(3)] == [False, False, True]
+    assert turbo_balance.gathered == []
+
+
+def test_in_kernel_balance_refuses_a_layer_number_in_use(mega_moe, turbo_balance):
+    first = mega_moe.InKernelBalance(layer=11, slots=4, max_lend=8)
+    with pytest.raises(RuntimeError, match="layer number 11"):
+        mega_moe.InKernelBalance(layer=11, slots=4, max_lend=8)
+    del first  # the number is free again once its layer is gone
+    assert mega_moe.InKernelBalance(layer=11, slots=4, max_lend=8).config == (11, 4, 8)
+
+
+def test_balanced_experts_can_be_given_their_layer_number_again(mega_moe, args, turbo_balance):
+    experts = mega_moe.MegaMoEBalancedExperts(_config(), 4, 32, 8, _EPGroup(), slots=4, max_lend=8)
+    experts.set_layer_number(12)
+    experts.set_layer_number(12)
+    assert experts.balance.config == (12, 4, 8)
+
+
+def test_balanced_experts_reset_needs_a_layer_number(mega_moe, args, turbo_balance):
+    experts = mega_moe.MegaMoEBalancedExperts(_config(), 4, 32, 8, _EPGroup(), slots=4, max_lend=8)
+    with pytest.raises(RuntimeError, match="layer number"):
+        experts.reset_in_kernel_balance()
+
+
+def test_pp_warmup_resets_the_balances_and_starts_a_new_generation(monkeypatch):
+    """The warmup restarts every balanced layer, then starts one new weight generation, so the first step
+    plans from its own routing; a model without a balanced layer is left alone."""
+    from primus.backends.megatron.patches.pp_warmup_patches import (
+        reset_in_kernel_balances,
+    )
+
+    _stub_turbo_packages(monkeypatch)
+    package = ModuleType("primus_turbo.pytorch.kernels")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    kernels = ModuleType("primus_turbo.pytorch.kernels.fused_mega_moe")  # the public package
+    kernels.__path__ = []
+    calls = []
+    kernels.advance_weight_generation = lambda: calls.append("advance")
+    monkeypatch.setitem(sys.modules, kernels.__name__, kernels)
+
+    class Balanced(torch.nn.Module):
+        def reset_in_kernel_balance(self):
+            calls.append("reset")
+
+    reset_in_kernel_balances([torch.nn.Sequential(torch.nn.Linear(2, 2))])
+    assert calls == []
+    reset_in_kernel_balances([torch.nn.Sequential(Balanced(), Balanced())])
+    assert calls == ["reset", "reset", "advance"]
+
+
+def test_in_kernel_balance_needs_a_turbo_with_it(mega_moe, monkeypatch):
+    _stub_turbo_packages(monkeypatch)
+    monkeypatch.setitem(
+        sys.modules, "primus_turbo.pytorch.ops.moe.fused_mega_moe", ModuleType("fused_mega_moe")
+    )
+    with pytest.raises(RuntimeError, match="in-kernel expert balance"):
+        mega_moe.InKernelBalance(layer=1, slots=4, max_lend=8)
+
+
+def test_balanced_experts_run_the_fused_op_only_for_training_forwards_with_grad(
+    mega_moe, args, turbo_balance, monkeypatch
+):
+    """Training forwards with grad run the balanced fused op and mark the step's last micro-batch; eval and
+    a recompute's no-grad forward run the staged ops and do not count."""
+    fused, staged = turbo_balance.fused, []
+    monkeypatch.setattr(mega_moe, "get_num_microbatches", lambda: 2)
+    stage1, stage2 = _stub_stages(staged, takes_pattern=False)
+    monkeypatch.setattr(mega_moe, "fused_mega_moe_stage1", stage1)
+    monkeypatch.setattr(mega_moe, "fused_mega_moe_stage2", stage2)
+    experts = mega_moe.MegaMoEBalancedExperts(_config(), 4, 32, 8, _EPGroup(), slots=4, max_lend=8)
+    experts.set_layer_number(3)
+    w1, w2 = experts.fc1_weight.weight, experts.fc2_weight.weight
+    x = torch.zeros(3, 32, dtype=torch.bfloat16)
+    route = (torch.zeros(3, 2, dtype=torch.long), torch.zeros(3, 2))
+
+    with torch.no_grad():  # a recompute's first forward
+        experts(x, *route)
+    w1.grad_added_to_main_grad = w2.grad_added_to_main_grad = True
+    for _ in range(3):
+        experts(x, *route)
+    assert [kw["gather"] for _, kw in fused] == [False, True, False]
+    assert all(kw["balance"] == (3, 4, 8) for _, kw in fused)
+    assert fused[0][0][4] is w1 and fused[0][0][5] is w2
+    # the staged ops of the no-grad forward marked the weights as accumulated; the balanced op returns dW
+    assert not w1.grad_added_to_main_grad and not w2.grad_added_to_main_grad
+    experts.eval()
+    experts(x, *route)
+    assert len(fused) == 3 and len(staged) == 4
+    assert experts.balance.next_microbatch == 1
+
+    experts.balance.next_forward()
+    experts.reset_in_kernel_balance()
+    assert experts.balance.next_microbatch == 0
+    assert turbo_balance.gathered == [[3]]
+
+
+def test_balanced_experts_need_a_layer_number(mega_moe, args, turbo_balance):
+    experts = mega_moe.MegaMoEBalancedExperts(_config(), 4, 32, 8, _EPGroup(), slots=4, max_lend=8)
+    with pytest.raises(RuntimeError, match="layer number"):
+        experts(torch.zeros(3, 32, dtype=torch.bfloat16), None, None)
+
+
+def test_balanced_experts_refuse_a_bias(mega_moe, args):
+    config = _config()
+    config.add_bias_linear = True
+    with pytest.raises(ValueError, match="add_bias_linear"):
+        mega_moe.MegaMoEBalancedExperts(config, 4, 32, 8, _EPGroup(), slots=4, max_lend=8)
+
+
+@pytest.mark.parametrize("balance", [False, True])
+def test_layer_builds_balanced_experts_with_the_option(mega_moe, args, turbo_balance, balance):
+    """``turbo_mega_moe_balance`` picks the balanced experts, keyed by the layer number Megatron sets."""
+    args.turbo_mega_moe_balance = balance
+    args.turbo_mega_moe_balance_slots, args.turbo_mega_moe_balance_max_lend = 2, 5
+
+    class Router(_stub_router({})):
+        def set_layer_number(self, layer_number):
+            self.layer_number = layer_number
+
+    submodules = MoESubmodules(experts=None, shared_experts=_stub_shared_experts({}), router=Router)
+    layer = _build(mega_moe, submodules)
+    layer.set_layer_number(6)
+    assert type(layer.experts) is (mega_moe.MegaMoEBalancedExperts if balance else mega_moe.MegaMoEExperts)
+    assert layer.router.layer_number == 6
+    if balance:
+        assert layer.experts.balance.config == (6, 2, 5)
+
+
+def test_mtp_layer_balance_numbers_follow_the_decoder(mega_moe, args, turbo_balance):
+    """MTP layers number themselves from 1; the balance offsets them past the decoder, as Megatron's router
+    does, so an MTP MoE layer does not share decoder layer 1's balance."""
+    args.turbo_mega_moe_balance = True
+    args.turbo_mega_moe_balance_slots, args.turbo_mega_moe_balance_max_lend = 4, 8
+
+    class Router(_stub_router({})):
+        def set_layer_number(self, layer_number):
+            self.layer_number = layer_number
+
+    submodules = MoESubmodules(experts=None, shared_experts=_stub_shared_experts({}), router=Router)
+    config = _config()  # num_layers=1
+    decoder = _build(mega_moe, submodules, config)
+    decoder.set_layer_number(1)
+    builder = functools.partial(mega_moe.PrimusTurboMegaMoELayer, submodules=submodules)
+    mtp = builder(config=config, pg_collection=_PG_COLLECTION, is_mtp_layer=True)
+    mtp.set_layer_number(1)
+    assert (decoder.layer_number, mtp.layer_number, mtp.router.layer_number) == (1, 1, 1)
+    assert (decoder.experts.balance.config.layer, mtp.experts.balance.config.layer) == (1, 2)
+
+
+def test_layer_refuses_balance_with_mxfp8_experts(mega_moe, args):
+    args.turbo_mega_moe_balance, args.turbo_mega_moe_precision = True, "mxfp8"
+    submodules = MoESubmodules(experts=None, shared_experts=_stub_shared_experts({}), router=_stub_router({}))
+    with pytest.raises(NotImplementedError, match="turbo_mega_moe_balance"):
+        _build(mega_moe, submodules)

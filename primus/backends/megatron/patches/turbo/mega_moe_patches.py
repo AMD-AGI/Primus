@@ -52,10 +52,14 @@ def _is_turbo_mega_moe_layer_patched(ctx: PatchContext) -> bool:
     return getattr(get_args(ctx), "model_type", None) != "kimi_k3" and _is_turbo_mega_moe_can_patch(ctx)
 
 
-def _is_turbo_mega_moe_mxfp8(ctx: PatchContext) -> bool:
-    """MegaMoE with mxfp8 experts -- the only flavour that caches quantized weights."""
-    precision = getattr(get_args(ctx), "turbo_mega_moe_precision", "bf16")
-    return precision == "mxfp8" and _is_turbo_mega_moe_can_patch(ctx)
+def _needs_weight_generation(ctx: PatchContext) -> bool:
+    """MegaMoE flavours that keep something derived from the weights for a whole step: the mxfp8 experts
+    their quantized weights, the in-kernel balance (``turbo_mega_moe_balance``) its plan and the weights it
+    lent to the other ranks."""
+    args = get_args(ctx)
+    precision = getattr(args, "turbo_mega_moe_precision", "bf16")
+    balance = bool(getattr(args, "turbo_mega_moe_balance", False))
+    return (precision == "mxfp8" or balance) and _is_turbo_mega_moe_can_patch(ctx)
 
 
 def _is_turbo_mega_moe_grad_reduce_ordered(ctx: PatchContext) -> bool:
@@ -115,25 +119,32 @@ def patch_mega_moe(ctx: PatchContext):
     "megatron.turbo.mega_moe_weight_generation",
     backend="megatron",
     phase="before_train",
-    description="Drop the MegaMoE mxfp8 weight-quant cache after every optimizer step",
-    condition=_is_turbo_mega_moe_mxfp8,
+    description="Advance the MegaMoE weight generation (mxfp8 cache, in-kernel balance) after every step",
+    condition=_needs_weight_generation,
 )
 def patch_mega_moe_weight_generation(ctx: PatchContext):
-    """Tie the mxfp8 expert weight-quant cache to the optimizer step.
+    """Tie the mxfp8 expert weight-quant cache, and the in-kernel balance's plan and lent weights, to the
+    optimizer step.
 
     The op keys that cache on ``w._version``, which the precision-aware optimizer never bumps, so
     left alone the experts train the whole run against the weights they started with. Taking the
     signal from the step itself keeps it honest: counting the layer's own forwards is thrown off by
     anything that forwards without stepping (recompute, warm-up, eval). Megatron's
     ``set_is_first_microbatch()`` cannot carry it -- it no-ops unless Megatron's own fp8 recipe is on.
+
+    The in-kernel balance plans and pushes the lent weights once per generation; advancing it also checks
+    that every balanced layer gathered its gradient slots in the step.
     """
     import megatron.training.training as megatron_training
     from primus_turbo.pytorch.kernels.fused_mega_moe import advance_weight_generation
 
     _original_train_step = megatron_training.train_step
+    balance = bool(getattr(get_args(ctx), "turbo_mega_moe_balance", False))
 
     @functools.wraps(_original_train_step)
     def _patched_train_step(*args, **kwargs):
+        if balance:
+            args, kwargs = _restart_balance_counts_per_pass(args, kwargs)
         result = _original_train_step(*args, **kwargs)
         advance_weight_generation()
         return result
@@ -141,8 +152,42 @@ def patch_mega_moe_weight_generation(ctx: PatchContext):
     megatron_training.train_step = _patched_train_step
     log_rank_0(
         "[Patch:megatron.turbo.mega_moe_weight_generation] "
-        "Patched train_step to advance the MegaMoE mxfp8 weight generation after optimizer.step()"
+        "Patched train_step to advance the MegaMoE weight generation after optimizer.step()"
     )
+
+
+# Position of forward_backward_func in the arguments Megatron's training loop passes to train_step(
+# forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config,
+# forward_backward_func, ...). Taken from the call, not from the signature: other patches wrap
+# train_step as (*args, **kwargs).
+_FORWARD_BACKWARD_ARG = 6
+
+
+def _restart_balance_counts_per_pass(args, kwargs):
+    """Have every ``forward_backward_func`` call of the step restart the in-kernel balance's micro-batch
+    counts (a safeguard: a complete pass leaves them at 0 anyway, see ``restart_balance_counts``)."""
+    from primus.backends.megatron.core.extensions.mega_moe import restart_balance_counts
+
+    if "forward_backward_func" in kwargs:
+        forward_backward_func = kwargs["forward_backward_func"]
+    elif len(args) > _FORWARD_BACKWARD_ARG and callable(args[_FORWARD_BACKWARD_ARG]):
+        forward_backward_func = args[_FORWARD_BACKWARD_ARG]
+    else:
+        raise RuntimeError(
+            "turbo_mega_moe_balance: train_step was called without forward_backward_func as its 7th "
+            "argument or as a keyword; cannot restart the balance's micro-batch counts per pass"
+        )
+
+    @functools.wraps(forward_backward_func)
+    def _forward_backward(*fb_args, **fb_kwargs):
+        restart_balance_counts()
+        return forward_backward_func(*fb_args, **fb_kwargs)
+
+    if "forward_backward_func" in kwargs:
+        return args, dict(kwargs, forward_backward_func=_forward_backward)
+    args = list(args)
+    args[_FORWARD_BACKWARD_ARG] = _forward_backward
+    return tuple(args), kwargs
 
 
 def _bucket_groups(ddp_models):
