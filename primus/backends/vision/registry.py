@@ -100,6 +100,22 @@ def get_eval_dataset_builder(name: str) -> Callable[[dict, int], Any] | None:
     return EVAL_DATASET_BUILDERS.get(name)
 
 
+def _worldmirror_mlperf_batch_events(dataset_config: dict, world: int, accum: int) -> list:
+    from primus.backends.vision.data.worldmirror import mlperf_batch_events
+
+    return mlperf_batch_events(dataset_config, world, accum)
+
+
+# MLPerf log events that describe a dataset's batches, as (key, value, metadata) tuples.
+MLPERF_BATCH_EVENTS: dict[str, Callable[[dict, int, int], list]] = {
+    "worldmirror": _worldmirror_mlperf_batch_events,
+}
+
+
+def get_mlperf_batch_events(name: str) -> Callable[[dict, int, int], list] | None:
+    return MLPERF_BATCH_EVENTS.get(name)
+
+
 def get_model_builder(name: str) -> Callable[[dict], Any]:
     try:
         return MODEL_BUILDERS[name]

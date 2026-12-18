@@ -89,6 +89,13 @@ jobs:
       - name: Install pre-commit
         run: pip install pre-commit
       - name: Run pre-commit (all hooks, all files)
+        # gitleaks is skipped: it scans the *staged* diff, and there is none in
+        # CI, so it would check nothing while making every lint run build
+        # gitleaks from Go source. It guards the commit path via
+        # `pre-commit install`. A repo-wide sweep would be `gitleaks dir` as a
+        # step of its own.
+        env:
+          SKIP: gitleaks
         run: pre-commit run --all-files --show-diff-on-failure
       - name: Check version/commit pin consistency
         run: python tools/ci/check_version_consistency.py
