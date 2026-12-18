@@ -15,9 +15,15 @@ weights after the last step, all within ``RTOL`` of the tensor's own scale (the 
 Recompiles are counted with dynamo's own counters (``torch._dynamo.utils.counters``; no environment variable): the
 number of graphs after the first step is the number of compiled block classes (Wan and Qwen-Image 1, Flux 2: double and
 single block) and does not grow over the next steps (same shapes, same grad mode).
+
+``bwd_thread`` runs ``Tensor.backward`` on a fresh thread. On a GPU the autograd engine runs the backward (and with
+activation checkpointing the recompute of every block) on a device thread whose ``contextvars`` context is empty; on CPU
+it runs on the calling thread, so without this the thread-dependent state of torch's config is not exercised.
 """
 
+import contextlib
 import os
+import threading
 
 import torch
 import torch.distributed as dist
@@ -35,7 +41,34 @@ STEPS = 3
 BLOCK_CLASSES = {"wan": 1, "qwen": 1, "flux": 2}
 
 
-def run(rank, world, port, model, backend, ac, tp_degree):
+@contextlib.contextmanager
+def _backward_on_a_worker_thread():
+    """``Tensor.backward`` runs on a fresh thread (an empty ``contextvars`` context), as the autograd device thread does."""
+    orig = torch.Tensor.backward
+
+    def backward(self, *args, **kwargs):
+        err = []
+
+        def target():
+            try:
+                orig(self, *args, **kwargs)
+            except BaseException as e:  # re-raised on the calling thread
+                err.append(e)
+
+        t = threading.Thread(target=target)
+        t.start()
+        t.join()
+        if err:
+            raise err[0]
+
+    torch.Tensor.backward = backward
+    try:
+        yield
+    finally:
+        torch.Tensor.backward = orig
+
+
+def run(rank, world, port, model, backend, ac, tp_degree, bwd_thread=False):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     dist.init_process_group("gloo", rank=rank, world_size=world)
     try:
@@ -51,7 +84,7 @@ def run(rank, world, port, model, backend, ac, tp_degree):
         components.load_all()
         pm = build_mesh(resolve_dims(world, tp=tp_degree), "cpu")
         try:
-            _compile_equals_eager(pm, model, backend, ac)
+            _compile_equals_eager(pm, model, backend, ac, tp_degree, bwd_thread)
         finally:
             set_parallel_mesh(None)
         dist.barrier()
@@ -59,7 +92,7 @@ def run(rank, world, port, model, backend, ac, tp_degree):
         dist.destroy_process_group()
 
 
-def _train(pm, model, ac, compile_cfg):
+def _train(pm, model, ac, compile_cfg, bwd_thread=False):
     """The losses, gradient norms, step-0 gradients, final weights and graph counts of a TP engine."""
     from torch._dynamo.utils import counters
 
@@ -82,7 +115,8 @@ def _train(pm, model, ac, compile_cfg):
     )
     for step in range(STEPS):
         engine.optimizer_zero_grad()
-        out = engine.forward_backward_batch(_sample(step * pm.dp_size + pm.dp_rank, model=model), _loss)
+        with _backward_on_a_worker_thread() if bwd_thread else contextlib.nullcontext():
+            out = engine.forward_backward_batch(_sample(step * pm.dp_size + pm.dp_rank, model=model), _loss)
         if step == 0:
             res["grads"] = {
                 tw._name(n): tw._full(p.grad)
@@ -97,10 +131,10 @@ def _train(pm, model, ac, compile_cfg):
     return res
 
 
-def _compile_equals_eager(pm, model, backend, ac):
-    assert pm.dims.tp > 1
-    eager = _train(pm, model, ac, None)
-    comp = _train(pm, model, ac, {"enable": True, "backend": backend, "fullgraph": True})
+def _compile_equals_eager(pm, model, backend, ac, tp_degree, bwd_thread):
+    assert pm.dims.tp == tp_degree
+    eager = _train(pm, model, ac, None, bwd_thread)
+    comp = _train(pm, model, ac, {"enable": True, "backend": backend, "fullgraph": True}, bwd_thread)
 
     assert eager["graphs"] == [0] * STEPS, eager["graphs"]  # eager: dynamo never ran
     assert not comp["breaks"], comp["breaks"]  # fullgraph would have raised; no break is counted either
