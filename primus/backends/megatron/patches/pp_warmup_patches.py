@@ -33,7 +33,7 @@ def reset_in_kernel_balances(model):
                 reset()
                 found = True
     if found:
-        from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import (
+        from primus_turbo.pytorch.kernels.fused_mega_moe import (
             advance_weight_generation,
         )
 

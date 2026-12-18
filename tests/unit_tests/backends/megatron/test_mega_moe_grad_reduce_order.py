@@ -21,8 +21,10 @@ import torch
 from primus.backends.megatron.patches.turbo import mega_moe_patches
 from primus.backends.megatron.patches.turbo.mega_moe_patches import (
     _is_turbo_mega_moe_grad_reduce_ordered,
+    _needs_weight_generation,
     finish_issued_grad_reduce,
     patch_mega_moe_grad_reduce_order,
+    patch_mega_moe_weight_generation,
 )
 from primus.core.patches import PatchContext
 
@@ -183,6 +185,95 @@ def test_condition(monkeypatch, params, expected):
 def test_condition_needs_mega_moe(monkeypatch):
     monkeypatch.setattr(mega_moe_patches, "_is_turbo_mega_moe_can_patch", lambda _ctx: False)
     assert _is_turbo_mega_moe_grad_reduce_ordered(_ctx()) is False
+
+
+def _install_training(monkeypatch, training):
+    """``import megatron.training.training`` resolves through the parent package's attribute."""
+    import megatron.training
+
+    monkeypatch.setitem(sys.modules, training.__name__, training)
+    monkeypatch.setattr(megatron.training, "training", training, raising=False)
+
+
+def _stub_turbo_kernels(monkeypatch, events):
+    for name in ("primus_turbo", "primus_turbo.pytorch", "primus_turbo.pytorch.kernels"):
+        if name not in sys.modules:
+            package = ModuleType(name)
+            package.__path__ = []
+            monkeypatch.setitem(sys.modules, name, package)
+    kernels = ModuleType("primus_turbo.pytorch.kernels.fused_mega_moe")
+    kernels.__path__ = []
+    kernels.advance_weight_generation = lambda: events.append("advance")
+    monkeypatch.setitem(sys.modules, kernels.__name__, kernels)
+
+
+@pytest.mark.parametrize(
+    "params, can_patch, expected",
+    [
+        ({}, True, False),
+        ({"turbo_mega_moe_balance": True}, True, True),
+        ({"turbo_mega_moe_precision": "mxfp8"}, True, True),
+        ({"turbo_mega_moe_balance": True}, False, False),
+    ],
+    ids=["bf16", "bf16_balance", "mxfp8", "balance_without_mega_moe"],
+)
+def test_weight_generation_condition(monkeypatch, params, can_patch, expected):
+    """The in-kernel balance plans once per weight generation: without the patch it would plan only once."""
+    monkeypatch.setattr(mega_moe_patches, "_is_turbo_mega_moe_can_patch", lambda _ctx: can_patch)
+    assert _needs_weight_generation(_ctx(**params)) is expected
+
+
+@pytest.mark.parametrize("hidden_signature", [False, True], ids=["train_step", "wrapped_as_args_kwargs"])
+@pytest.mark.parametrize("balance", [False, True])
+@pytest.mark.parametrize("as_keyword", [False, True])
+def test_patched_train_step_restarts_the_balance_counts_every_pass(
+    monkeypatch, balance, as_keyword, hidden_signature
+):
+    """With the balance on, every forward_backward_func call of a training step (the rerun state machine
+    may repeat it) restarts the micro-batch counts; the generation advances once, after the step."""
+    events = []
+    _stub_turbo_kernels(monkeypatch, events)
+    mega_moe = ModuleType("primus.backends.megatron.core.extensions.mega_moe")
+    mega_moe.restart_balance_counts = lambda: events.append("restart")
+    monkeypatch.setitem(sys.modules, mega_moe.__name__, mega_moe)
+    training = ModuleType("megatron.training.training")
+
+    def train_step(
+        forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func
+    ):
+        forward_backward_func(num_microbatches=2)
+        forward_backward_func(num_microbatches=2)
+        return "result"
+
+    # another patch may already have wrapped train_step without keeping its signature
+    training.train_step = (
+        (lambda *args, **kwargs: train_step(*args, **kwargs)) if hidden_signature else train_step
+    )
+    _install_training(monkeypatch, training)
+
+    patch_mega_moe_weight_generation(_ctx(turbo_mega_moe_balance=balance))
+    head = ("forward_step", "data", "model", "optimizer", "scheduler", "config")
+    forward_backward_func = lambda **kwargs: events.append("pass")  # noqa: E731
+    if as_keyword:
+        result = training.train_step(*head, forward_backward_func=forward_backward_func)
+    else:
+        result = training.train_step(*head, forward_backward_func)
+    assert result == "result"
+    restart = ["restart"] if balance else []
+    assert events == restart + ["pass"] + restart + ["pass", "advance"]
+
+
+def test_patched_train_step_without_forward_backward_func_is_loud(monkeypatch):
+    _stub_turbo_kernels(monkeypatch, [])
+    mega_moe = ModuleType("primus.backends.megatron.core.extensions.mega_moe")
+    mega_moe.restart_balance_counts = lambda: None
+    monkeypatch.setitem(sys.modules, mega_moe.__name__, mega_moe)
+    training = ModuleType("megatron.training.training")
+    training.train_step = lambda *args, **kwargs: None
+    _install_training(monkeypatch, training)
+    patch_mega_moe_weight_generation(_ctx(turbo_mega_moe_balance=True))
+    with pytest.raises(RuntimeError, match="forward_backward_func"):
+        training.train_step("forward_step", "data", "model")
 
 
 @pytest.fixture

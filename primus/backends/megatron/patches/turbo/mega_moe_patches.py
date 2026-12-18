@@ -139,9 +139,12 @@ def patch_mega_moe_weight_generation(ctx: PatchContext):
     from primus_turbo.pytorch.kernels.fused_mega_moe import advance_weight_generation
 
     _original_train_step = megatron_training.train_step
+    balance = bool(getattr(get_args(ctx), "turbo_mega_moe_balance", False))
 
     @functools.wraps(_original_train_step)
     def _patched_train_step(*args, **kwargs):
+        if balance:
+            args, kwargs = _restart_balance_counts_per_pass(args, kwargs)
         result = _original_train_step(*args, **kwargs)
         advance_weight_generation()
         return result
@@ -151,6 +154,40 @@ def patch_mega_moe_weight_generation(ctx: PatchContext):
         "[Patch:megatron.turbo.mega_moe_weight_generation] "
         "Patched train_step to advance the MegaMoE weight generation after optimizer.step()"
     )
+
+
+# Position of forward_backward_func in the arguments Megatron's training loop passes to train_step(
+# forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config,
+# forward_backward_func, ...). Taken from the call, not from the signature: other patches wrap
+# train_step as (*args, **kwargs).
+_FORWARD_BACKWARD_ARG = 6
+
+
+def _restart_balance_counts_per_pass(args, kwargs):
+    """Have every ``forward_backward_func`` call of the step restart the in-kernel balance's micro-batch
+    counts (a safeguard: a complete pass leaves them at 0 anyway, see ``restart_balance_counts``)."""
+    from primus.backends.megatron.core.extensions.mega_moe import restart_balance_counts
+
+    if "forward_backward_func" in kwargs:
+        forward_backward_func = kwargs["forward_backward_func"]
+    elif len(args) > _FORWARD_BACKWARD_ARG and callable(args[_FORWARD_BACKWARD_ARG]):
+        forward_backward_func = args[_FORWARD_BACKWARD_ARG]
+    else:
+        raise RuntimeError(
+            "turbo_mega_moe_balance: train_step was called without forward_backward_func as its 7th "
+            "argument or as a keyword; cannot restart the balance's micro-batch counts per pass"
+        )
+
+    @functools.wraps(forward_backward_func)
+    def _forward_backward(*fb_args, **fb_kwargs):
+        restart_balance_counts()
+        return forward_backward_func(*fb_args, **fb_kwargs)
+
+    if "forward_backward_func" in kwargs:
+        return args, dict(kwargs, forward_backward_func=_forward_backward)
+    args = list(args)
+    args[_FORWARD_BACKWARD_ARG] = _forward_backward
+    return tuple(args), kwargs
 
 
 def _bucket_groups(ddp_models):
