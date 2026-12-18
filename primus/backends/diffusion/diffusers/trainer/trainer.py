@@ -337,8 +337,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
     def _validate_sharding(self, args) -> None:
         """``primus_diffusion_parallel.sharding`` against the layout and the checkpoint mode ."""
-        from primus.backends.diffusion.diffusers.distributed import ddp
+        from primus.backends.diffusion.diffusers.distributed import ddp, sdma_all_gather
 
+        # the key pair fails here, before the model is built, not at the FSDP wrap
+        sdma_all_gather.validate_options(
+            sdma_all_gather.all_gather_backend_from_options(), sdma_all_gather.sdma_modules_from_options()
+        )
         parallelism = args.sections["parallelism"]
         if (
             getattr(self, "objective_name", None) == "dpo"
