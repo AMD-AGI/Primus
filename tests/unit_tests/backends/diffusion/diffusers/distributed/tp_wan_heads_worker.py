@@ -12,6 +12,11 @@ single-process model; the TP-replicated gradients after ``sync_tp_replicated_gra
 init; placements; ``attn.heads``), ``equiv_i2v`` (the same with the I2V ``add_k_proj`` / ``add_v_proj`` /
 ``norm_added_k``), and the mutants ``mut_norm`` (no all-reduce in the norm), ``mut_heads`` (``attn.heads`` not
 rewritten) and ``mut_sync`` (sum instead of average on the replicated gradients): each must break the equivalence.
+
+Sequence parallelism (``tp.apply_tp(..., sequence_parallel=True)``): ``equiv_sp`` / ``equiv_sp_i2v`` (the same equivalence
+after the replicated-gradient sync; the blocks see ``S / tp`` tokens, the attention and the head see all ``S``;
+one all-gather and one reduce-scatter per TP region replace the row-parallel all-reduce) and ``sp_refusals`` (per-token
+timestep embeddings, a token count ``tp`` does not divide).
 """
 
 import copy
@@ -63,7 +68,7 @@ def _full(t):
     return (t.full_tensor() if hasattr(t, "full_tensor") else t).detach().clone()
 
 
-def _build(i2v, tp_mesh):
+def _build(i2v, tp_mesh, sp=False):
     from primus.backends.diffusion.diffusers.distributed import tp
     from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
 
@@ -71,7 +76,7 @@ def _build(i2v, tp_mesh):
     ref = tm.TinyWan(**(I2V_CFG if i2v else CFG))
     model = copy.deepcopy(ref)
     init_sd = {k: v.clone() for k, v in ref.state_dict().items()}
-    tp.apply_tp(model, tp_mesh)
+    tp.apply_tp(model, tp_mesh, sequence_parallel=sp)
     return ref, model, init_sd
 
 
@@ -102,7 +107,7 @@ def run(rank, world, port, case, tp):
         from torch.distributed.device_mesh import init_device_mesh
 
         mesh = init_device_mesh("cpu", (world // tp, tp), mesh_dim_names=("dp", "tp"))
-        _CASES[case](rank, mesh["tp"], case == "equiv_i2v")
+        _CASES[case](rank, mesh["tp"], case.endswith("i2v"))
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -158,6 +163,104 @@ def _equiv(rank, tp_mesh, i2v):
         reps
     )
     assert any(k.endswith("to_out.0.bias") for k in reps) and any(k.endswith("norm2.weight") for k in reps)
+
+
+def _forward_counts(model, i2v):
+    """The functional collectives of one forward pass (no autograd), by op, counted with ``CommDebugMode``."""
+    from torch.distributed.tensor.debug import CommDebugMode
+
+    x, t, text, image = _inputs(i2v)
+    with torch.no_grad(), CommDebugMode() as comm:
+        model(x, t, text, encoder_hidden_states_image=image, return_dict=False)
+    counts = (
+        comm.get_comm_counts()
+    )  # keyed by op ("c10d_functional.all_reduce", ...), plain and coalesced variants
+    return {
+        n: sum(v for k, v in counts.items() if n in str(k))
+        for n in ("all_gather", "reduce_scatter", "all_reduce")
+    }
+
+
+def _equiv_sp(rank, tp_mesh, i2v):
+    """Sequence parallelism: output, loss and every gradient (after the replicated-gradient sync) equal the single-process
+    model; the blocks hold ``S / tp`` tokens while the attention and the head see all ``S``; each TP region costs one
+    all-gather and one reduce-scatter (three per block) where the row-parallel all-reduce was."""
+    from torch.distributed.tensor import Replicate
+
+    from primus.backends.diffusion.diffusers.distributed import tp
+
+    tpd, layers = tp_mesh.size(), CFG["num_layers"]
+    tokens, dim = (
+        2 * 2 * 2,
+        H * D,
+    )  # patched frames x height x width of the [2, 4, 2, 4, 4] input; the hidden width
+    ref, model, _ = _build(i2v, tp_mesh, sp=True)
+    _, plain, _ = _build(i2v, tp_mesh, sp=False)
+    # the partial-gradient parameters: the block modulation table and the cross-attention norm affine
+    partial = tp._tp_partial_names(model)
+    want = {
+        f"blocks.{b}.{leaf}"
+        for b in range(layers)
+        for leaf in ("scale_shift_table", "norm2.weight", "norm2.bias")
+    }
+    assert partial == want, sorted(partial ^ want)
+    assert not tp._tp_partial_names(plain)
+
+    seen = {"block": [], "attn_in": [], "head_in": []}
+    for b in model.blocks:
+        b.register_forward_pre_hook(lambda m, a: seen["block"].append(tuple(a[0].shape)))
+        b.attn1.register_forward_pre_hook(  # after the plan's gather hook: the DTensor the projections receive
+            lambda m, a: seen["attn_in"].append((tuple(a[0].shape), tuple(a[0].placements)))
+        )
+    model.norm_out.register_forward_pre_hook(lambda m, a: seen["head_in"].append(tuple(a[0].shape)))
+    seen_plain = []
+    for b in plain.blocks:
+        b.register_forward_pre_hook(lambda m, a: seen_plain.append(tuple(a[0].shape)))
+
+    ref_out, ref_loss = _fwd_bwd(ref, i2v)
+    out, loss = _fwd_bwd(model, i2v)
+    assert seen["block"] == [(2, tokens // tpd, dim)] * layers, seen[
+        "block"
+    ]  # SP is really on: S / tp tokens per rank
+    assert seen["attn_in"] == [((2, tokens, dim), (Replicate(),))] * layers, seen["attn_in"]
+    assert seen["head_in"] == [(2, tokens, dim)], seen["head_in"]
+    _fwd_bwd(plain, i2v)
+    assert (
+        seen_plain == [(2, tokens, dim)] * layers
+    ), seen_plain  # the control: without it every block holds all S tokens
+    n = tp.sync_tp_replicated_grads(model, tp_mesh.get_group())
+    assert n > 0
+    _check_equal(
+        model, ref, ref_out, ref_loss, out, loss, "sequence parallel after the replicated-gradient sync"
+    )
+
+    sp_counts, plain_counts = _forward_counts(model, i2v), _forward_counts(plain, i2v)
+    assert plain_counts["all_gather"] == plain_counts["reduce_scatter"] == 0, plain_counts
+    assert (
+        sp_counts["all_gather"] == 3 * layers + 1
+    ), sp_counts  # attn1, attn2 and ffn of every block, and the head
+    assert sp_counts["reduce_scatter"] == 3 * layers, sp_counts  # to_out.0 of both attentions and ffn.net.2
+    assert sp_counts["all_reduce"] == plain_counts["all_reduce"] - 3 * layers, (
+        sp_counts,
+        plain_counts,
+    )  # the QK norms stay
+
+
+def _sp_refusals(rank, tp_mesh, i2v):
+    """Per-token timestep embeddings (Wan 2.2 TI2V) and a token count that ``tp`` does not divide are refused at the
+    first forward, on every rank (before any collective)."""
+    import pytest
+
+    tpd = tp_mesh.size()
+    _, model, _ = _build(False, tp_mesh, sp=True)
+    x, t, text, _ = _inputs(False)
+    per_token = t[:, None].expand(2, 8).contiguous()  # [B, S] timesteps
+    with pytest.raises(ValueError, match="TI2V"):
+        model(x, per_token, text, return_dict=False)
+    odd = torch.randn(2, 4, 3, 4, 2)  # 3 x 2 x 1 = 6 tokens: not divisible by tp 4
+    if tpd == 4:
+        with pytest.raises(ValueError, match=f"not divisible by tp_size {tpd}"):
+            model(odd, t, text, return_dict=False)
 
 
 def _mut_norm(rank, tp_mesh, i2v):
@@ -218,6 +321,9 @@ def _mut_sync(rank, tp_mesh, i2v):
 _CASES = {
     "equiv": _equiv,
     "equiv_i2v": _equiv,
+    "equiv_sp": _equiv_sp,
+    "equiv_sp_i2v": _equiv_sp,
+    "sp_refusals": _sp_refusals,
     "mut_norm": _mut_norm,
     "mut_heads": _mut_heads,
     "mut_sync": _mut_sync,

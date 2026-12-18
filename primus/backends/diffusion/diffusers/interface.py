@@ -134,6 +134,21 @@ class TpHeadPlan:
 
 
 @dataclass(frozen=True)
+class TpSequencePlan:
+    """What opt-in sequence parallelism under TP (``parallelism.tp_sequence_parallel``) needs besides ``tp_plan()``.
+
+    ``styles`` maps fully qualified module names to ``ParallelStyle`` objects (torchtitan's ``PrepareModuleInput`` and
+    ``RowwiseParallel(output_layouts=Shard(1))``, plus the model's own entry and exit hooks); an entry of the same name
+    replaces the ``tp_plan()`` entry (the row-parallel linears then reduce-scatter instead of all-reduce).
+    ``partial_grad_params`` are the replicated parameters whose gradient becomes a *partial* sum over ``tp`` because they
+    are applied to this rank's tokens only (the per-block ``scale_shift_table`` and ``norm2`` affine): they are summed,
+    not averaged, by ``sync_tp_replicated_grads``."""
+
+    styles: Mapping[str, Any]
+    partial_grad_params: Sequence[str] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
 class QuantFilters:
     """Which ``nn.Linear`` modules a quantization swap may touch, by fully qualified name.
 
@@ -234,6 +249,11 @@ class PrimusDiffusionModel:
 
     def tp_head_plan(self) -> Optional[TpHeadPlan]:
         """Head-sharding metadata for a ``tp_plan()`` that shards attention (default ``None``: attention replicated)."""
+        return None
+
+    def tp_sequence_plan(self) -> Optional[TpSequencePlan]:
+        """Sequence parallelism under TP, or ``None`` (default: the model does not support
+        ``parallelism.tp_sequence_parallel``)."""
         return None
 
     def quant_filters(self) -> QuantFilters:
