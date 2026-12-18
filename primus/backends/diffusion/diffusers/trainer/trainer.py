@@ -364,6 +364,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             int(parallelism.get("dp_replicate", 1) or 1),
             int(parallelism.get("sp_size", 1) or 1),
             resilience_config.ResilienceConfig.from_options().async_checkpoint,
+            int((args.sections.get("training") or {}).get("gradient_accumulation_steps", 1) or 1),
         )
         if ddp.sharding_from_options() in ddp.FLAT_SHARDINGS:
             from primus.backends.diffusion.diffusers.distributed.flat_buckets import (

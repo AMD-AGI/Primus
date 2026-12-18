@@ -17,7 +17,15 @@ The data-parallel scheme of Megatron's DDP with the distributed optimizer, witho
   ``torch.optim.AdamW`` (``fused=True``);
 * after the step each rank writes its bf16 shard and an ``all_gather_into_tensor`` per bucket refills the resident
   buffer; the next forward waits for a bucket in a forward-pre-hook of the first module that needs it, so the gathers
-  overlap the forward.
+  overlap the forward;
+* with ``all_gather_backend: rccl_sdma`` (and ``sdma_modules``) the selected buckets' resident buffers come from the
+  symmetric-memory pool and their all-gather runs on the copy engines (``distributed/sdma_all_gather.py``); every bucket
+  then gathers in place: the rank's chunk of ``param_buf`` is the input, ``shard_buf`` stays the reduce-scatter output.
+  The copy-engine gathers are launched in a dedicated high-priority stream (``_SideWork``): launched from the compute
+  stream the copy-engine gather serialises with the compute kernels queued behind it, from that stream it overlaps;
+* with ``flat_optimizer: overlap | fused`` (``distributed/flat_optim.py``) the optimizer walks the buckets one at a time
+  in forward-need order and launches each bucket's all-gather as soon as its master is stepped; ``fused`` also reads the
+  bf16 gradient shard directly (no fp32 gradient store) and writes the bf16 copy into ``param_buf`` in the same kernel.
 
 Why a manager of our own and not ``DistributedDataParallel`` with a comm hook: DDP owns the bucket layout (and rebuilds
 it after the first iteration), does not pad buckets to a multiple of the group size, keeps its bucket buffers private
@@ -25,9 +33,11 @@ and has no parameter all-gather; see the design note of the change that added th
 
 Rules the code keeps:
 
-* no stream, no ``record_stream``, no allocation per step: every buffer is allocated once at build;
-* every collective goes through the data-parallel process group with ``async_op=True``; the compute stream waits with
-  ``Work.wait()`` (no host synchronisation);
+* no ``record_stream``, no allocation per step: every buffer is allocated once at build; the only stream besides the
+  compute stream is the one stream of the copy-engine gathers (``use_sdma_gather``), ordered after the compute stream
+  at every launch and waited by the compute stream with an event;
+* every collective goes through the data-parallel process group (or its zero-CTA twin) with ``async_op=True``; the
+  compute stream waits with ``Work.wait()`` (no host synchronisation);
 * every rank launches the same collectives in the same order: the reduce-scatters strictly in bucket order, the
   all-gathers in forward-need order;
 * nothing here is traced by Dynamo: the gradient hooks run on ``AccumulateGrad`` in the autograd engine and the
@@ -66,11 +76,25 @@ FLAT = "zero1_flat"  #: the ``primus_diffusion_parallel.sharding`` value of this
 KEY_BUCKET_MB = "primus_diffusion_parallel.flat_bucket_size_mb"
 DEFAULT_BUCKET_MB = 256.0
 KEY_SMALL_GRAD_BYTES = "primus_diffusion_parallel.flat_small_grad_bytes"
+KEY_FUSED_WGRAD = "primus_diffusion_parallel.flat_fused_wgrad"
 #: every parameter starts at a multiple of this many elements (128 bytes in bf16: the vector width of the GEMM / norm
 #: kernels), and a bucket is padded to a multiple of ``dp x PARAM_ALIGN``
 PARAM_ALIGN = 64
 
-options.declare("primus_diffusion_parallel", "flat_bucket_size_mb", "flat_small_grad_bytes")
+KEY_OPTIMIZER = "primus_diffusion_parallel.flat_optimizer"
+#: ``stock``: ``torch.optim.AdamW(fused=True)`` over all buckets, then :meth:`FlatDataParallel.post_step` (a step post hook);
+#: ``overlap``: ``flat_optim.FlatAdamW``, bucket by bucket, the same fused kernel, each bucket's all-gather launched right
+#: after its step (bitwise equal to ``stock``); ``fused``: ``FlatAdamW`` with Primus-Turbo's ``flat_adamw_`` (bf16 gradient
+#: in, bf16 weights out, no fp32 gradient store)
+FLAT_OPTIMIZERS = ("stock", "overlap", "fused")
+
+options.declare(
+    "primus_diffusion_parallel",
+    "flat_bucket_size_mb",
+    "flat_small_grad_bytes",
+    "flat_fused_wgrad",
+    "flat_optimizer",
+)
 
 
 def bucket_mb_from_options() -> float:
@@ -94,6 +118,24 @@ def small_grad_bytes_from_options() -> int:
             f"{KEY_SMALL_GRAD_BYTES} must be a non-negative number of bytes (0 = off), got {value!r}"
         )
     return int(value)
+
+
+def fused_wgrad_from_options() -> bool:
+    """``primus_diffusion_parallel.flat_fused_wgrad`` (default false): the weight gradients of the MXFP6 linears, of the
+    fused MLP ops and of the bf16 adaLN modulation linears are written by Primus-Turbo's ops straight into their views of
+    the bucket's gradient buffer (``weight.main_grad``), so the backward has no copy kernel for them. See
+    ``distributed/flat_wgrad.py``."""
+    return options.flag(KEY_FUSED_WGRAD, False)
+
+
+def flat_optimizer_from_options() -> str:
+    """``primus_diffusion_parallel.flat_optimizer`` (unset or blank: ``stock``); raises on anything outside
+    ``FLAT_OPTIMIZERS``. ``overlap`` and ``fused`` are refused without ``sharding: zero1_flat`` (the sharding rules) and
+    without ``optimizer.impl`` fused (the engine, which knows the impl)."""
+    text = options.string(KEY_OPTIMIZER, "stock").lower()
+    if text not in FLAT_OPTIMIZERS:
+        raise ValueError(f"{KEY_OPTIMIZER} must be one of {FLAT_OPTIMIZERS}, got {text!r}")
+    return text
 
 
 # ------------------------------------------------------------------------------------------------- layout plan
@@ -168,7 +210,7 @@ def plan_buckets(
 
 # -------------------------------------------------------------------------------------------------- the manager
 class _Param:
-    __slots__ = ("name", "param", "bucket", "offset", "numel", "shape", "view", "has_grad", "small")
+    __slots__ = ("name", "param", "bucket", "offset", "numel", "shape", "view", "has_grad", "small", "fused")
 
     def __init__(self, name, param, bucket, offset, numel, shape, view):
         self.name, self.param, self.bucket, self.offset, self.numel, self.shape = (
@@ -184,6 +226,27 @@ class _Param:
         self.has_grad = False  #: a gradient reached ``view`` in this step (first one copies, later ones add)
         #: its gradient is held in the bucket and copied in with the others at the bucket's end (``flat_small_grad_bytes``)
         self.small = False
+        #: Turbo's op writes its weight gradient into ``view`` (``param.main_grad``): the hook has nothing to copy
+        #: (``flat_fused_wgrad``, set by :meth:`FlatDataParallel.mark_fused`)
+        self.fused = False
+
+
+class _SideWork:
+    """Handle of an all-gather launched inside a side stream: ``wait()`` waits for the collective and makes the
+    current (compute) stream wait for the side stream's work up to the launch, like the Work handle the other buckets
+    carry (every ``ag_work.wait()`` site of the manager works on both)."""
+
+    __slots__ = ("work", "event")
+
+    def __init__(self, work: Any, event: Any):
+        self.work = work
+        self.event = event
+
+    def wait(self) -> None:
+        import torch
+
+        self.work.wait()
+        torch.cuda.current_stream().wait_event(self.event)
 
 
 class _Bucket:
@@ -199,8 +262,20 @@ class FlatDataParallel:
     ``named_params`` are ``(name, Parameter)`` in forward order; ``owners[i]`` is the module whose forward first needs
     parameter ``i`` (the forward-pre-hook that waits for its bucket goes there); ``groups[i]`` keys the bucket packing
     (:class:`ParamSpec`). The parameters are fp32 (or bf16) on entry; they become bf16 views of the bucket buffers and
-    keep their module tree, names and ``requires_grad``.
+    keep their module tree, names and ``requires_grad``. ``sdma`` (a ``sdma_all_gather.FlatSdma``, ``None`` by default)
+    moves the all-gather of the buckets it selects to the copy engines: their ``param_buf`` is allocated from its
+    symmetric pool and every bucket gathers in place. ``fused_step`` (``flat_optimizer: fused``) drops the fp32 gradient
+    store: the optimizer reads the bf16 gradient shard (``shard_buf``) itself and writes the bf16 weights into the rank's
+    chunk of ``param_buf``, so every bucket gathers in place (``shard_buf`` is then the kernel's input and could not also
+    be its output).
     """
+
+    #: ``flat_fused_wgrad`` (set by :meth:`mark_fused`): some weights' gradients are written into their views by Turbo's ops
+    fused_wgrad = False
+    _fused_all: frozenset = frozenset()  #: ``(data_ptr, numel, dtype)`` of every fused view
+    _fused_by_bucket: Dict[int, frozenset] = {}  #: the same per bucket, what ``_launch_ready`` validates
+    _ownership: Any = None  #: Turbo's ``core.grad_ownership`` module
+    _capture_checked = False  #: this step's first fused gradient checked that no CUDA graph is being captured
 
     def __init__(
         self,
@@ -212,6 +287,8 @@ class FlatDataParallel:
         dp_size: int,
         bucket_cap_bytes: int,
         small_grad_bytes: Optional[int] = None,
+        sdma: Optional[Any] = None,
+        fused_step: bool = False,
     ):
         import torch
         import torch.distributed as dist
@@ -249,11 +326,26 @@ class FlatDataParallel:
         by_name = dict(named_params)
         specs = [ParamSpec(n, p.numel(), g) for (n, p), g in zip(named_params, groups)]
         plans = plan_buckets(specs, self.dp_size, max(1, int(bucket_cap_bytes) // 2))
+        #: the group of each bucket's all-gather; ``_inplace``: the gather's input is the rank's chunk of ``param_buf``
+        #: (set with the copy-engine buckets, see ``use_sdma_gather``) and not ``shard_buf``
+        self._ag_group: List[Any] = [dp_group] * len(plans)
+        self._inplace = bool(fused_step)
+        self.fused_step = bool(fused_step)
+        self._symm_handles: List[Any] = []
+        #: the stream the twin-group gathers are launched in (``use_sdma_gather``); ``None``: the current stream
+        self._ag_stream: Any = None
+        # before any allocation: a selection that matches no bucket fails here
+        sdma_ids = (
+            frozenset(sdma.select((pl.index, [m[0] for m in pl.members]) for pl in plans))
+            if sdma is not None
+            else frozenset()
+        )
         total_shard = sum(pl.shard for pl in plans)
         # whole-shard storages: the buckets' shard views are slices of them, so the casts, the norm and the
         # checkpoint touch one flat tensor each
         self._master_store = torch.zeros(total_shard, dtype=fp32, device=device)
-        self._grad32_store = torch.zeros(total_shard, dtype=fp32, device=device)
+        # ``fused_step``: no fp32 gradient shard; the bf16 store is the gradient
+        self._grad32_store = None if fused_step else torch.zeros(total_shard, dtype=fp32, device=device)
         self._shard_store = torch.zeros(total_shard, dtype=bf16, device=device)
 
         self.buckets: List[_Bucket] = []
@@ -264,10 +356,13 @@ class FlatDataParallel:
         for plan in plans:
             b = _Bucket()
             b.index, b.padded, b.shard = plan.index, plan.padded, plan.shard
-            b.param_buf = torch.zeros(plan.padded, dtype=bf16, device=device)
+            if plan.index in sdma_ids:  # from the symmetric pool; rendezvoused at the end of the build
+                b.param_buf = sdma.alloc(plan.padded, bf16, device)
+            else:
+                b.param_buf = torch.zeros(plan.padded, dtype=bf16, device=device)
             b.grad_buf = torch.zeros(plan.padded, dtype=bf16, device=device)
             b.master = self._master_store[shard_at : shard_at + plan.shard]
-            b.grad32 = self._grad32_store[shard_at : shard_at + plan.shard]
+            b.grad32 = None if fused_step else self._grad32_store[shard_at : shard_at + plan.shard]
             b.shard_buf = self._shard_store[shard_at : shard_at + plan.shard]
             b.infos, b.seen, b.ready, b.rs_work, b.ag_work = [], 0, False, None, None
             #: the held gradients of this step: ``copy_*`` first reach their view (copied), ``add_*`` accumulate (added)
@@ -295,7 +390,8 @@ class FlatDataParallel:
                 entry = owner_buckets.setdefault(id(owner_of[name]), (owner_of[name], set()))
                 entry[1].add(plan.index)
                 del flat
-            b.master.grad = b.grad32  # the optimizer reads the fp32 shard gradient from here
+            if not fused_step:
+                b.master.grad = b.grad32  # the optimizer reads the fp32 shard gradient from here
             self.buckets.append(b)
         for module, bucket_ids in owner_buckets.values():
             # prepend: the wait runs before any pre-hook registered earlier (quantizing or gathering hooks read the
@@ -304,6 +400,9 @@ class FlatDataParallel:
                 module.register_forward_pre_hook(self._make_prewait(sorted(bucket_ids)), prepend=True)
             )
         self.n_modules_hooked = len(owner_buckets)
+        self._sdma_buckets = len(sdma_ids)
+        if sdma_ids:
+            sdma.attach(self, sorted(sdma_ids))  # a collective: the rendezvous of every selected buffer
 
     # ---------------------------------------------------------------- backward: gradient copy-in, reduce-scatter
     def _make_grad_hook(self, info: _Param, bucket: _Bucket):
@@ -311,7 +410,12 @@ class FlatDataParallel:
             grad = param.grad
             if grad is None:
                 return
-            if info.small and self._sync:
+            if info.fused:
+                # Turbo's op wrote this weight's gradient into ``info.view`` (``param.main_grad``) in the backward and
+                # autograd got its cached placeholder: nothing to copy, drop the placeholder (the next step's
+                # AccumulateGrad then takes the placeholder it is given instead of accumulating into this one)
+                self._fused_arrived(info)
+            elif info.small and self._sync:
                 # held until the bucket is complete: one batched copy (and one batched add) for all of its small
                 # gradients instead of one kernel each. The first gradient of the step copies, a later one adds, as below
                 if info.has_grad:
@@ -341,6 +445,29 @@ class FlatDataParallel:
 
         return hook
 
+    def _fused_arrived(self, info: _Param) -> None:
+        """A fused weight's gradient reached its hook: Turbo's op stored it into the view, so only the bookkeeping is left.
+        Refused in a ``no_sync`` micro-batch (the op overwrites: a second micro-batch would erase the first one's
+        gradient) and while a CUDA graph is being captured (the op reports its store to ``core.grad_ownership`` only
+        outside a capture, so the step could not be validated)."""
+        if not self._sync:
+            raise RuntimeError(
+                f"{KEY_FUSED_WGRAD}: the gradient of {info.name} arrived in a no_sync micro-batch; the fused weight "
+                "gradients overwrite their buffer, so gradient accumulation is not supported (use "
+                "gradient_accumulation_steps: 1 or turn the key off)"
+            )
+        if not self._capture_checked:
+            import torch
+
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"{KEY_FUSED_WGRAD}: the backward is being captured in a CUDA graph; Turbo reports its stores to "
+                    "core.grad_ownership only outside a capture, so the gradients of the fused weights could not be "
+                    "validated (turn the key off, or do not capture the backward)"
+                )
+            self._capture_checked = True
+        info.has_grad = True
+
     @staticmethod
     def _flush_held(bucket: _Bucket) -> None:
         """Write the bucket's held small gradients into their views: one ``_foreach_copy_`` for the parameters whose first
@@ -368,6 +495,8 @@ class FlatDataParallel:
             # a bucket ``finish_grad_sync`` marked ready (a parameter without a gradient left its count short) still
             # holds the gradients that did arrive
             self._flush_held(b)
+            if self.fused_wgrad:
+                self._validate_fused(b)
             if b.ag_work is not None:  # the shard buffer is the all-gather input until it has been waited
                 b.ag_work.wait()
                 b.ag_work = None
@@ -376,9 +505,22 @@ class FlatDataParallel:
             )
             self.stats["rs"] += 1
 
+    def _validate_fused(self, bucket: _Bucket) -> None:
+        """Before the bucket's reduce-scatter: every fused view of it was overwritten by a Turbo op in this step (the ops
+        report each store to ``core.grad_ownership``; ``zero_grad`` told it which views were left uncleared). A missing
+        store raises here instead of reducing last step's gradient."""
+        slices = self._fused_by_bucket.get(bucket.index)
+        if slices:
+            self._ownership.validate_overwritten(slices)
+
     @contextlib.contextmanager
     def no_sync(self):
         """Gradient accumulation: skip the reduce-scatter (the bf16 bucket accumulates); the last micro-batch reduces."""
+        if self.fused_wgrad:
+            raise RuntimeError(
+                f"{KEY_FUSED_WGRAD}: the fused weight gradients overwrite their buffer, so no_sync (gradient accumulation) "
+                "is not supported with it"
+            )
         prev, self._sync = self._sync, False
         try:
             yield
@@ -396,13 +538,19 @@ class FlatDataParallel:
             # gradients held by a backward that never completed its bucket (a dropped step, a rollback) are not carried over
             b.copy_dst, b.copy_src, b.add_dst, b.add_src = [], [], [], []
         self._next, self._synced = 0, False
+        if self.fused_wgrad:
+            # the fused views are not cleared (the ops overwrite them): tell the ownership log which ones to expect
+            self._ownership.begin_step()
+            self._ownership.note_skipped(self._fused_all)
+            self._capture_checked = False
         for info in self.params:
             info.has_grad = False
             info.param.grad = None
 
     def finish_grad_sync(self) -> None:
         """End of backward: complete the reduce-scatters and expose the fp32 shard gradients (``master.grad``), already
-        averaged over the data-parallel group. Idempotent within a step."""
+        averaged over the data-parallel group. Idempotent within a step. With ``fused_step`` there is no fp32 copy: the
+        optimizer reads the reduce-scatter output (``shard_buf``) itself."""
         if self._synced:
             return
         missing = [info for info in self.params if not info.has_grad]
@@ -422,57 +570,157 @@ class FlatDataParallel:
             if b.rs_work is not None:
                 b.rs_work.wait()
                 b.rs_work = None
-        self._grad32_store.copy_(self._shard_store)  # bf16 -> fp32, one kernel over the whole local shard
-        if not self._avg:
-            self._grad32_store.mul_(1.0 / self.dp_size)
-        for b in self.buckets:
-            # re-attached: an optimizer ``zero_grad(set_to_none=True)`` may have cleared it
-            b.master.grad = b.grad32
+        if not self.fused_step:
+            self._grad32_store.copy_(self._shard_store)  # bf16 -> fp32, one kernel over the whole local shard
+            if not self._avg:
+                self._grad32_store.mul_(1.0 / self.dp_size)
+            for b in self.buckets:
+                # re-attached: an optimizer ``zero_grad(set_to_none=True)`` may have cleared it
+                b.master.grad = b.grad32
         self._synced = True
 
     def global_grad_norm(self):
         """The 2-norm of the data-parallel-mean gradient: the local sum of squares of this rank's fp32 shard (padding is
-        zero) and one scalar all-reduce. A device scalar: no host read."""
+        zero) and one scalar all-reduce. A device scalar: no host read. With ``fused_step`` the norm reads the bf16 store
+        and accumulates in fp32 (``vector_norm(..., dtype=float32)``): the same values, not necessarily the same bits as
+        the norm of an fp32 copy (the reduction may group the elements differently)."""
         import torch
         import torch.distributed as dist
 
-        local = torch.linalg.vector_norm(self._grad32_store)
+        if self.fused_step:
+            local = torch.linalg.vector_norm(self._shard_store, dtype=torch.float32)
+            if not self._avg:  # the store holds the sum over the group
+                local = local / self.dp_size
+        else:
+            local = torch.linalg.vector_norm(self._grad32_store)
         total = local * local
         dist.all_reduce(total, group=self.dp_group)
         return torch.sqrt(total)
+
+    def mark_fused(self, infos: Sequence[_Param]) -> None:
+        """``flat_fused_wgrad``: the gradients of ``infos`` are written into their views (``param.main_grad``) by Turbo's ops
+        in the backward. The hook then copies nothing for them, ``zero_grad`` tells ``core.grad_ownership`` which views
+        it left uncleared and ``_launch_ready`` checks before each reduce-scatter that every one was overwritten. Called
+        once at build (``flat_wgrad.wire_fused_wgrad``), after the parameters carry ``main_grad``."""
+        from primus_turbo.pytorch.core import grad_ownership
+
+        by_bucket: Dict[int, set] = {}
+        for info in infos:
+            info.fused = True
+            view = info.view
+            by_bucket.setdefault(info.bucket, set()).add((view.data_ptr(), view.numel(), view.dtype))
+        self._fused_by_bucket = {k: frozenset(v) for k, v in by_bucket.items()}
+        self._fused_all = frozenset().union(*self._fused_by_bucket.values()) if by_bucket else frozenset()
+        self._ownership = grad_ownership
+        self.fused_wgrad = bool(by_bucket)
 
     # ---------------------------------------------------------------- the optimizer on the master shards
     def master_params(self) -> List[Any]:
         """One fp32 tensor per bucket (the rank's shard of it), the parameters the optimizer steps."""
         return [b.master for b in self.buckets]
 
-    def attach_optimizer(self, optimizer: Any) -> None:
-        """Run :meth:`post_step` after every ``optimizer.step()`` (the shard cast and the all-gathers)."""
+    @property
+    def grad_is_sum(self) -> bool:
+        """The reduce-scatter output is the **sum** over the group (a backend without an averaging reduce, gloo in the
+        tests), so the mean is one more division by the group size."""
+        return not self._avg
+
+    def attach_optimizer(self, optimizer: Any, post_hook: bool = True) -> None:
+        """Run :meth:`post_step` after every ``optimizer.step()`` (the shard cast and the all-gathers). ``post_hook=False``
+        for an optimizer that calls :meth:`post_bucket` itself, bucket by bucket (``flat_optim.FlatAdamW``).
+        """
         self._opt = optimizer
-        self._handles.append(optimizer.register_step_post_hook(lambda _opt, _args, _kwargs: self.post_step()))
+        if post_hook:
+            self._handles.append(
+                optimizer.register_step_post_hook(lambda _opt, _args, _kwargs: self.post_step())
+            )
 
     def post_step(self) -> None:
         """Masters -> bf16 shard -> all-gather into the resident buffer, buckets in the order the forward needs them (the
         last bucket holds the first forward parameters). A dropped step (``found_inf``) leaves the masters unchanged: the
         cast and the gather then reproduce the same bf16 values."""
+        for b in reversed(self.buckets):
+            self.post_bucket(b)
+
+    def chunk(self, b: _Bucket) -> Any:
+        """The rank's shard of the bucket's resident buffer: the in-place all-gather's input, and where the fused step
+        writes the bf16 weights."""
+        return b.param_buf.narrow(0, self.dp_rank * b.shard, b.shard)
+
+    def settle_bucket(self, b: _Bucket) -> None:
+        """Wait for the collectives that still own the bucket's buffers: the reduce-scatter (``shard_buf``) and the last
+        all-gather (``param_buf``). Before anything writes either."""
+        # ``shard_buf`` is the reduce-scatter output of the backward as well: a reduce-scatter still in flight (a
+        # step that is dropped between the backward and the optimizer, a rollback) must have landed before the
+        # masters are written over it, or it would land afterwards and the gather would carry gradient bytes
+        if b.rs_work is not None:
+            b.rs_work.wait()
+            b.rs_work = None
+        # no forward ran since the last gather: finish it before the buffer is rewritten
+        if b.ag_work is not None:
+            b.ag_work.wait()
+            b.ag_work = None
+
+    def post_bucket(self, b: _Bucket, copy_master: bool = True) -> None:
+        """One bucket of :meth:`post_step`: its master shard -> bf16 -> the all-gather into ``param_buf``. Out of place
+        (the shard goes through ``shard_buf``) unless the copy-engine gather is attached, then in place: the rank's chunk
+        of ``param_buf`` is written and is the input, on the twin group for a selected bucket and on the data-parallel
+        group for the others (the same bytes; ``shard_buf`` is only the reduce-scatter output). ``copy_master=False``
+        (in place only): the chunk already holds the bf16 weights, the fused step wrote them; only the gather is launched.
+        """
+        import torch
         import torch.distributed as dist
 
-        for b in reversed(self.buckets):
-            # ``shard_buf`` is the reduce-scatter output of the backward as well: a reduce-scatter still in flight (a
-            # step that is dropped between the backward and the optimizer, a rollback) must have landed before the
-            # masters are written over it, or it would land afterwards and the gather would carry gradient bytes
-            if b.rs_work is not None:
-                b.rs_work.wait()
-                b.rs_work = None
-            # no forward ran since the last gather: finish it before the buffer is rewritten
-            if b.ag_work is not None:
-                b.ag_work.wait()
-                b.ag_work = None
+        self.settle_bucket(b)
+        if self._inplace:
+            chunk = self.chunk(b)
+            if copy_master:
+                with torch.no_grad():
+                    # fp32 -> bf16, round to nearest even, straight into the resident buffer
+                    chunk.copy_(b.master)
+            group = self._ag_group[b.index]
+            if self._ag_stream is not None and group is not self.dp_group:
+                b.ag_work = self._launch_in_side_stream(b.param_buf, chunk, group)
+            else:
+                b.ag_work = dist.all_gather_into_tensor(b.param_buf, chunk, group=group, async_op=True)
+        else:
+            if not copy_master:
+                raise RuntimeError("post_bucket(copy_master=False) needs the in-place gather")
             b.shard_buf.copy_(b.master)  # fp32 -> bf16, round to nearest even
             b.ag_work = dist.all_gather_into_tensor(
                 b.param_buf, b.shard_buf, group=self.dp_group, async_op=True
             )
-            self.stats["ag"] += 1
+        self.stats["ag"] += 1
+
+    def _launch_in_side_stream(self, out: Any, chunk: Any, group: Any) -> _SideWork:
+        """The all-gather of ``chunk`` into ``out`` on ``group``, launched inside the side stream. The side stream
+        first waits for the compute stream (the chunk was just written there); the handle makes the compute stream wait
+        for the collective and for the side stream's work up to the launch."""
+        import torch
+        import torch.distributed as dist
+
+        stream = self._ag_stream
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            work = dist.all_gather_into_tensor(out, chunk, group=group, async_op=True)
+            event = torch.cuda.Event()
+            event.record(stream)
+        return _SideWork(work, event)
+
+    def use_sdma_gather(
+        self, group: Any, bucket_ids: Sequence[int], handles: Sequence[Any] = (), stream: Any = None
+    ) -> None:
+        """Gather the buckets ``bucket_ids`` on ``group`` (the zero-CTA twin of the data-parallel group; their
+        ``param_buf`` is rendezvoused symmetric memory) and every bucket in place from now on. Called by
+        ``sdma_all_gather.attach_flat``. ``handles`` are the rendezvous handles, kept alive with the buffers. ``stream``
+        (a high-priority ``torch.cuda.Stream``) is where the twin-group gathers are launched, ``None`` launches them in
+        the current stream: a copy-engine gather launched from the compute stream does not overlap compute that is
+        queued behind it, a gather launched from a high-priority side stream does."""
+        for i in bucket_ids:
+            self._ag_group[i] = group
+        self._inplace = True
+        self._symm_handles = list(handles)
+        self._ag_stream = stream
 
     def wait_param_sync(self) -> None:
         """Wait for every pending all-gather (the compute stream, not the host)."""
@@ -536,7 +784,8 @@ class FlatDataParallel:
         return self._gather_full("master")
 
     def full_grads(self) -> Dict[str, Any]:
-        """Every parameter's fp32 data-parallel-mean gradient (tests and debugging: a collective that allocates)."""
+        """Every parameter's fp32 data-parallel-mean gradient (tests and debugging: a collective that allocates). With
+        ``fused_step`` the shard is upcast from the bf16 store."""
         self.finish_grad_sync()
         return self._gather_full("grad32")
 
@@ -546,25 +795,52 @@ class FlatDataParallel:
 
         out: Dict[str, Any] = {}
         for b in self.buckets:
-            full = torch.empty(b.padded, dtype=torch.float32, device=getattr(b, attr).device)
-            dist.all_gather_into_tensor(full, getattr(b, attr).contiguous(), group=self.dp_group)
+            if (
+                attr == "grad32" and self.fused_step
+            ):  # no fp32 store: the bf16 shard, as the cast would have made it
+                shard = b.shard_buf.float()
+                if not self._avg:
+                    shard.mul_(1.0 / self.dp_size)
+            else:
+                shard = getattr(b, attr)
+            full = torch.empty(b.padded, dtype=torch.float32, device=shard.device)
+            dist.all_gather_into_tensor(full, shard.contiguous(), group=self.dp_group)
             for info in b.infos:
                 out[info.name] = full[info.offset : info.offset + info.numel].view(info.shape).clone()
         return out
 
     def describe(self) -> str:
-        # bf16 weights + bf16 gradients; per shard element: fp32 master 4 + fp32 gradient 4 + bf16 scratch 2 + Adam m, v 8
-        bytes_per_rank = sum(b.padded for b in self.buckets) * 2 * 2 + sum(b.shard for b in self.buckets) * 18
+        # bf16 weights + bf16 gradients; per shard element: fp32 master 4 + fp32 gradient 4 (not with fused_step) + bf16
+        # scratch 2 + Adam m, v 8
+        per_shard = 14 if self.fused_step else 18
+        bytes_per_rank = (
+            sum(b.padded for b in self.buckets) * 2 * 2 + sum(b.shard for b in self.buckets) * per_shard
+        )
+        store = (
+            "(bf16 weights + bf16 gradients + fp32 masters + Adam state; no fp32 gradient shard)"
+            if self.fused_step
+            else "(bf16 weights + bf16 gradients + fp32 masters + fp32 gradient shard + Adam state)"
+        )
         text = (
             f"zero1_flat: {len(self.buckets)} buckets over {len(self.params)} parameters, dp {self.dp_size}, "
             f"{self.n_modules_hooked} forward-wait hooks, about {bytes_per_rank / 2**30:.1f} GiB of flat buffers per rank "
-            "(bf16 weights + bf16 gradients + fp32 masters + fp32 gradient shard + Adam state)"
+            f"{store}"
         )
+        if self._sdma_buckets:
+            text += f", copy-engine all-gather on {self._sdma_buckets} buckets"
+        if self.fused_step:
+            text += ", fused optimizer step (in-place gather)"
         if self.small_grad_bytes:
             small = sum(1 for info in self.params if info.small)
             text += (
                 f"; {small} of the {len(self.params)} gradients (under {self.small_grad_bytes} bytes) are copied in "
                 "one batch per bucket"
+            )
+        if self.fused_wgrad:
+            fused = sum(1 for info in self.params if info.fused)
+            text += (
+                f"; {fused} of the {len(self.params)} gradients are written into their views by Turbo's ops "
+                "(flat_fused_wgrad: no copy-in for them)"
             )
         return text
 
@@ -620,9 +896,17 @@ def _outer_units(base: Any) -> List[Any]:
     return [wrapper_of.get(id(u), u) for u in units]
 
 
-def apply_flat(model: Any, pmesh: Any, device: Any = None, bucket_mb: Optional[float] = None) -> Any:
+def apply_flat(
+    model: Any,
+    pmesh: Any,
+    device: Any = None,
+    bucket_mb: Optional[float] = None,
+    fused_wgrad: Optional[bool] = None,
+) -> Any:
     """Turn ``model``'s trainable parameters into bf16 views of flat buckets over the data-parallel group and attach the
-    manager as ``model._primus_flat``. The engine builds the optimizer on ``flat.master_params()``."""
+    manager as ``model._primus_flat``. The engine builds the optimizer on ``flat.master_params()``. ``fused_wgrad``
+    (default: ``primus_diffusion_parallel.flat_fused_wgrad``) hands the weights Turbo's ops can write their views of the
+    gradient buffer as ``main_grad`` (:func:`wire_fused_wgrad`)."""
     if device is not None:
         # the views must be made on the final device: a later ``.to`` would copy them away
         model = model.to(device)
@@ -660,9 +944,13 @@ def apply_flat(model: Any, pmesh: Any, device: Any = None, bucket_mb: Optional[f
         pmesh.dp_rank,
         pmesh.dp_size,
         int(mb * 2**20),
+        sdma=_prepare_sdma(pmesh),
+        fused_step=flat_optimizer_from_options() == "fused",
     )
     # not an nn.Module child: state_dict and parameters unchanged
     object.__setattr__(model, "_primus_flat", flat)
+    if fused_wgrad if fused_wgrad is not None else fused_wgrad_from_options():
+        wire_fused_wgrad(base, flat)
     # One all-gather per bucket: the resident bf16 weights of every rank become the rounded masters (the ranks' shards
     # concatenated), so step 1 does not rely on the initialisation being identical on every rank (``init: default``
     # does not promise it; a rank's local bf16 copy would otherwise be the rounding of its own initial weights). If the
@@ -672,6 +960,24 @@ def apply_flat(model: Any, pmesh: Any, device: Any = None, bucket_mb: Optional[f
     _LOG.info("[diffusers] %s", flat.describe())
     _log_rank_0(flat.describe())
     return model
+
+
+def wire_fused_wgrad(base: Any, flat: FlatDataParallel) -> int:
+    """``flat_fused_wgrad``: the main_grad wiring of :func:`apply_flat`, in ``distributed/flat_wgrad.py``."""
+    from primus.backends.diffusion.diffusers.distributed import flat_wgrad
+
+    return flat_wgrad.wire_fused_wgrad(base, flat)
+
+
+def _prepare_sdma(pmesh: Any) -> Optional[Any]:
+    """``None`` unless ``all_gather_backend: rccl_sdma``. Otherwise the zero-CTA twin of the data-parallel group and the
+    symmetric-memory pool the selected buckets' ``param_buf`` are allocated from (``sdma_all_gather.prepare_flat``; a
+    collective: every rank reaches it in the same place, before the manager's first allocation)."""
+    from primus.backends.diffusion.diffusers.distributed import sdma_all_gather
+
+    if sdma_all_gather.all_gather_backend_from_options() != "rccl_sdma":
+        return None
+    return sdma_all_gather.prepare_flat(pmesh.dp_group, sdma_all_gather.sdma_modules_from_options())
 
 
 def _log_rank_0(message: str) -> None:
@@ -703,20 +1009,20 @@ def refuse_model_parallel(parallelism: Any) -> None:
             )
 
 
-def validate_flat(dp_replicate: int, cp: int) -> None:
-    """The composition rules of ``sharding: zero1_flat``, raised at setup."""
+def validate_flat(dp_replicate: int, cp: int, grad_accum: int = 1) -> None:
+    """The composition rules of ``sharding: zero1_flat``, raised at setup. ``grad_accum`` is
+    ``training.gradient_accumulation_steps`` (``flat_fused_wgrad`` refuses more than 1)."""
     from primus.backends.diffusion.diffusers.distributed import fsdp
     from primus.backends.diffusion.diffusers.distributed.sdma_all_gather import (
-        BACKEND_KEY,
         all_gather_backend_from_options,
+        sdma_modules_from_options,
+        validate_options,
     )
 
     key = "primus_diffusion_parallel.sharding"
-    if all_gather_backend_from_options() != "nccl":
-        raise ValueError(
-            f"{key}: {FLAT} gathers its own flat buffers, so {BACKEND_KEY} has nothing to replace in this version; "
-            "remove it or use sharding: zero2 / zero3"
-        )
+    # the copy-engine gather takes the flat buckets ``sdma_modules`` selects (checked at the build, when the buckets
+    # exist); here the key pair: ``sdma_modules`` needs ``rccl_sdma`` and ``rccl_sdma`` needs ``sdma_modules``
+    validate_options(all_gather_backend_from_options(), sdma_modules_from_options())
     prequant_key = "primus_diffusion_precision.mxfp6_prequant_gather"
     if options.flag(prequant_key, False):
         raise ValueError(
@@ -749,6 +1055,11 @@ def validate_flat(dp_replicate: int, cp: int) -> None:
         )
     bucket_mb_from_options()
     small_grad_bytes_from_options()
+    if fused_wgrad_from_options():
+        from primus.backends.diffusion.diffusers.distributed import flat_wgrad
+
+        flat_wgrad.validate_setup(grad_accum)
+    flat_optimizer_from_options()
 
 
 class FlatBuildHook:

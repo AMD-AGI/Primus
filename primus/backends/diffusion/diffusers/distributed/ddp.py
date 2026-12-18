@@ -60,8 +60,23 @@ def sharding_from_options() -> str:
     return text
 
 
-def validate_sharding(sharding: str, world: int, dp_replicate: int, cp: int, async_checkpoint: bool) -> None:
-    """The composition rules , enforced at setup. ``world`` is the launched world size."""
+def validate_sharding(
+    sharding: str, world: int, dp_replicate: int, cp: int, async_checkpoint: bool, grad_accum: int = 1
+) -> None:
+    """The composition rules , enforced at setup. ``world`` is the launched world size; ``grad_accum`` is
+    ``training.gradient_accumulation_steps``."""
+    if sharding not in FLAT_SHARDINGS:
+        from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+            KEY_OPTIMIZER,
+            flat_optimizer_from_options,
+        )
+
+        mode = flat_optimizer_from_options()
+        if mode != "stock":
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: {mode} steps the zero1_flat master buckets one at a time and needs "
+                f"{KEY}: zero1_flat (got {sharding}); remove it or use sharding: zero1_flat"
+            )
     if sharding == "zero2":
         for key in ("reshard_after_forward", "reshard_root_after_forward"):
             path = f"primus_diffusion_parallel.{key}"
@@ -75,13 +90,21 @@ def validate_sharding(sharding: str, world: int, dp_replicate: int, cp: int, asy
             validate_flat,
         )
 
-        validate_flat(dp_replicate, cp)
+        validate_flat(dp_replicate, cp, grad_accum)
         return
     from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
         FLAT,
+        KEY_FUSED_WGRAD,
         KEY_SMALL_GRAD_BYTES,
+        fused_wgrad_from_options,
         small_grad_bytes_from_options,
     )
+
+    if fused_wgrad_from_options():
+        raise ValueError(
+            f"{KEY_FUSED_WGRAD} writes the weight gradients into the flat gradient buffer, which only {KEY}: {FLAT} has; "
+            f"it has nothing to attach to with {sharding}: remove it or use {KEY}: {FLAT}"
+        )
 
     if small_grad_bytes_from_options():
         raise ValueError(
