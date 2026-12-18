@@ -111,15 +111,29 @@ def segment_attention(query, key, value, cu_seqlens, scale, checked=False):
     # [s, b, h, d] -> [b, h, s, d]
     q, k, v = (t.permute(1, 2, 0, 3) for t in (query, key, value))
     outs = []
-    for start, end in zip(bounds[:-1], bounds[1:]):
-        if end > start:
-            outs.append(
-                F.scaled_dot_product_attention(
-                    q[:, :, start:end], k[:, :, start:end], v[:, :, start:end], dropout_p=0.0, scale=scale
+    with _sdpa_backends():
+        for start, end in zip(bounds[:-1], bounds[1:]):
+            if end > start:
+                outs.append(
+                    F.scaled_dot_product_attention(
+                        q[:, :, start:end], k[:, :, start:end], v[:, :, start:end], dropout_p=0.0, scale=scale
+                    )
                 )
-            )
     out = torch.cat(outs, dim=2)  # [b, h, s, d]
     return out.permute(2, 0, 1, 3).reshape(s, b, nh * hd)
+
+
+def _sdpa_backends():
+    """The SDPA backends of the vision attention: any, unless deterministic algorithms are on
+    (``deterministic_mode``): then the math backend, whose backward is deterministic (the fused
+    flash / efficient backwards accumulate with atomics on ROCm, and torch does not flag them)."""
+    import contextlib
+
+    if not torch.are_deterministic_algorithms_enabled():
+        return contextlib.nullcontext()
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    return sdpa_kernel([SDPBackend.MATH])
 
 
 class MuseSparkVisionCoreAttention(MegatronModule):

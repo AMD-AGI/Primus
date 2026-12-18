@@ -25,6 +25,7 @@ import dataclasses
 from dataclasses import dataclass
 from typing import List, Optional
 
+import torch
 import torch.nn.functional as F
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -96,6 +97,9 @@ class MuseSparkVisionTransformerConfig(TransformerConfig):
     # the weightless perception_emb_norm follows the text model's muse_spark_fused_attn_norm
     # (every weightless norm does): True runs the fused kernel, False HF's eager pow formula
     perception_norm_fused: bool = True
+    vision_fp32: bool = False
+    """The tower stays fp32 through the model's bf16 cast and runs in fp32
+    (``muse_spark_vision_fp32``; :class:`MuseSparkVisionEncoder`)."""
 
     def __post_init__(self):
         if self.vision_layer_types is None:
@@ -163,6 +167,9 @@ def vision_config_from_text_config(text_config, fields: Optional[dict] = None, *
     model's TP group, dtype and init flags; it runs whole on the first pipeline stage (no
     PP, VPP, SP or CP of its own) and without recompute."""
     kw = {k: getattr(text_config, k) for k in _SHARED_FIELDS if hasattr(text_config, k)}
+    if config_flag(text_config, "muse_spark_vision_fp32", False):
+        # an fp32 tower in a bf16 model (muse_spark_vision_fp32): built, kept and run in fp32
+        kw.update(params_dtype=torch.float32, bf16=False, fp16=False, vision_fp32=True)
     if fields is None:
         fields = resolve_vision_fields(text_config)  # the same chain as the memory check
     else:

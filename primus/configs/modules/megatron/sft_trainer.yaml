@@ -62,10 +62,25 @@ use_distributed_optimizer: true
 # SFT-specific settings
 # Note: These are typically overridden in the experiment config
 sft_dataset_name: "tatsu-lab/alpaca"
+# How the masked loss is averaged over a global batch (docs/04-technical-guides/native-sft-lora.md,
+# "Loss averaging"): micro_batch (Megatron's default, calculate_per_token_loss: false; changes with
+# micro_batch_size), token (calculate_per_token_loss: true), or sample (each sample's mean token
+# loss, averaged over samples at any micro_batch_size; calculate_per_token_loss: true).
+# null: what calculate_per_token_loss gives (micro_batch or token)
+sft_loss_average: null
 sft_conversation_format: "alpaca"
 # HuggingFace dataset split to load. Some datasets have no "train" split (e.g.
 # SWE-bench/SWE-smith-trajectories use tool/xml/ticks); override here.
 sft_dataset_split: "train"
+
+# Image question answering (sft_conversation_format: image_qa; sft/image_qa_dataset.py): a local
+# .json / .jsonl of {image, question, answer} rows, built by the model's HF processor. Each sample
+# carries one image, padded to sft_max_image_patches patch rows so the default collate stacks it.
+sft_image_processor_path: null    # the model's HF directory (null: tokenizer_model)
+sft_max_image_patches: 16384
+sft_valid_dataset_name: null      # an image_qa validation file (null: no validation set)
+sft_chat_template_kwargs: null    # JSON object passed to the processor's chat template (pin its date inputs)
+sft_image_max_tokens: null        # cap on an image's tokens (the processor resizes it down; null: its default)
 
 # Sequence packing: concatenate multiple short samples into a single
 # max_seq_length sequence. Big throughput win on short-sample datasets such
