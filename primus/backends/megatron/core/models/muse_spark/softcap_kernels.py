@@ -14,7 +14,9 @@ and its autograd::
 
     g1 = round(g * cap);  g2 = round(g1 * round(1 - t3 * t3));  g3 = round(g2 / cap);  dx = round(g3 * m)
 
-(``aten.tanh_backward`` rounds ``1 - t3 * t3`` before the product).
+(``aten.tanh_backward`` rounds ``1 - t3 * t3`` before the product on some builds, e.g. gfx1250 / ROCm torch
+2.14 nightly; others compute ``g1 * (1 - t3 * t3)`` in fp32 and round once. :func:`tanh_backward_rounds`
+probes the installed torch once per device and the kernels follow it).
 
 * :func:`fused_softcap`: one kernel per pass (the forward writes z, the backward recomputes t3 from x).
 * :func:`softcap_cross_entropy`: the soft-cap folded into the deferred TE cross entropy
@@ -44,6 +46,7 @@ __all__ = [
     "softcap_cross_entropy_matches",
     "softcap_matches_eager",
     "softcap_table",
+    "tanh_backward_rounds",
 ]
 
 # elementwise passes: the launch config changes no value
@@ -58,6 +61,22 @@ CHECK_ELEMENTS = 64 * CHECK_BLOCK
 CHECK_ROWS = 16
 
 _TABLES = {}
+_TANH_BWD_ROUNDS = {}
+
+
+def tanh_backward_rounds(device) -> bool:
+    """Whether bf16 ``aten.tanh_backward`` on ``device`` rounds ``1 - t * t`` to bf16 before the product (else it
+    computes ``g * (1 - t * t)`` in fp32 and rounds once). Probed once per device on one whole 4096-element block."""
+    device = torch.device(device)
+    rounds = _TANH_BWD_ROUNDS.get(device)
+    if rounds is None:
+        t = torch.tanh(3 * bitwise_check.randn((CHECK_BLOCK,), device, seed=1)).bfloat16()
+        g = (20 * bitwise_check.randn((CHECK_BLOCK,), device, seed=2)).bfloat16()
+        eager = torch.ops.aten.tanh_backward(g, t)
+        tf = t.float()
+        once = (g.float() * (1 - tf * tf)).bfloat16()
+        rounds = _TANH_BWD_ROUNDS[device] = not torch.equal(eager, once)
+    return rounds
 
 
 def softcap_table(m: float, cap: float, device) -> torch.Tensor:
@@ -79,9 +98,12 @@ def _softcap_z(x, m, cap):
 
 
 @triton.jit
-def _softcap_dx(g, t3, m, cap):
+def _softcap_dx(g, t3, m, cap, ROUND_DT: tl.constexpr):
     g1 = (g * cap).to(tl.bfloat16).to(tl.float32)
-    g2 = (g1 * (1.0 - t3 * t3).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    dt = 1.0 - t3 * t3
+    if ROUND_DT:
+        dt = dt.to(tl.bfloat16).to(tl.float32)
+    g2 = (g1 * dt).to(tl.bfloat16).to(tl.float32)
     g3 = tl.math.div_rn(g2, cap).to(tl.bfloat16).to(tl.float32)
     return (g3 * m).to(tl.bfloat16)
 
@@ -96,13 +118,13 @@ def _softcap_fwd_kernel(X, Z, n, m, cap, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _softcap_bwd_kernel(X, G, DX, n, m, cap, BLOCK: tl.constexpr):
+def _softcap_bwd_kernel(X, G, DX, n, m, cap, ROUND_DT: tl.constexpr, BLOCK: tl.constexpr):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
     g = tl.load(G + offs, mask=mask, other=0.0).to(tl.float32)
     t3, _ = _softcap_z(x, m, cap)
-    tl.store(DX + offs, _softcap_dx(g, t3, m, cap), mask=mask)
+    tl.store(DX + offs, _softcap_dx(g, t3, m, cap, ROUND_DT), mask=mask)
 
 
 class _FusedSoftcap(torch.autograd.Function):
@@ -128,8 +150,9 @@ class _FusedSoftcap(torch.autograd.Function):
         n = x.numel()
         with torch.cuda.device(x.device):
             _softcap_bwd_kernel[(triton.cdiv(n, ELEMENTWISE_BLOCK),)](
-                x, g, dx, n, ctx.m, ctx.cap, BLOCK=ELEMENTWISE_BLOCK, num_warps=SOFTCAP_NUM_WARPS
-            )
+                x, g, dx, n, ctx.m, ctx.cap, tanh_backward_rounds(x.device),
+                BLOCK=ELEMENTWISE_BLOCK, num_warps=SOFTCAP_NUM_WARPS,
+            )  # fmt: skip
         return dx, None, None
 
 
@@ -166,7 +189,17 @@ def _softcap_ce_stats_kernel(XI, ZT, Y, STATS, LOSS, n_cols, IGNORE: tl.constexp
 
 @triton.jit
 def _softcap_ce_grad_kernel(
-    X, Y, STATS, UPSTREAM, n_cols, m, cap, IGNORE: tl.constexpr, ROUND_ONCE: tl.constexpr, BLOCK: tl.constexpr
+    X,
+    Y,
+    STATS,
+    UPSTREAM,
+    n_cols,
+    m,
+    cap,
+    IGNORE: tl.constexpr,
+    ROUND_ONCE: tl.constexpr,
+    ROUND_DT: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     X += row * n_cols
@@ -189,7 +222,7 @@ def _softcap_ce_grad_kernel(
         unscaled = tl.where(offsets == y, target_grad, p)
         unscaled = tl.where(y == IGNORE, 0.0, unscaled)
         g = (unscaled * upstream).to(tl.bfloat16).to(tl.float32)
-        tl.store(X + offsets, _softcap_dx(g, t3, m, cap), mask)
+        tl.store(X + offsets, _softcap_dx(g, t3, m, cap, ROUND_DT), mask)
 
 
 class _SoftcapCrossEntropy(torch.autograd.Function):
@@ -229,7 +262,7 @@ class _SoftcapCrossEntropy(torch.autograd.Function):
         with torch.cuda.device(x.device):
             _softcap_ce_grad_kernel[(target.numel(),)](
                 x, target, stats, grad_output, x.shape[-1], ctx.m, ctx.cap, IGNORE_INDEX, ctx.round_once,
-                min(ELEMENTWISE_BLOCK, ctx.block), num_warps=CE_GRAD_NUM_WARPS,
+                tanh_backward_rounds(x.device), min(ELEMENTWISE_BLOCK, ctx.block), num_warps=CE_GRAD_NUM_WARPS,
             )  # fmt: skip
         torch.autograd.graph.increment_version(x)
         return x, None, None, None, None
