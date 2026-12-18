@@ -8,10 +8,10 @@
 
 Cases (``run(rank, world, port, case, result_dir)``; the mesh is ``tp = world`` unless the case says otherwise):
 
-* ``ckpt_save`` (world 2, tp 2): 3 engine steps, a DCP checkpoint, then the full logical weights and the losses of steps
-  3 and 4 go to ``ref.pt`` (rank 0). ``ckpt_load`` (world 1 = tp 1, world 4 = tp 4, same directory): every weight
-  restored from the tp-2 checkpoint is bit-identical to the saved logical weight, and the next two steps (Adam state
-  resharded too) reproduce the tp-2 losses.
+* ``ckpt_save`` (world 2, tp 2): 3 engine steps, a DCP checkpoint, then the full logical weights, the full logical Adam
+  state and the losses of steps 3 and 4 go to ``ref.pt`` (rank 0). ``ckpt_load`` (world 1 = tp 1, world 4 = tp 4, same
+  directory): every weight and every Adam state tensor (``exp_avg``, ``exp_avg_sq``, ``step``) restored from the tp-2
+  checkpoint is bit-identical to the saved logical one, and the next two steps reproduce the tp-2 losses.
 * ``export_tp2`` / ``export_tp4``: the engine export of the TP model has the names, order, shapes and dtypes of the
   non-TP export and is bit-identical at init; after 3 steps it equals the non-TP export (rtol 1e-4, atol 1e-5: Adam).
 * ``hsdp_probe`` (world 4: dp_replicate 2 x tp 2): the replicated gradients are bit-identical on the TP peers before
@@ -28,8 +28,10 @@ import torch.distributed as dist
 from tests.unit_tests.backends.diffusion.diffusers.distributed.tp_worker import (
     RTOL,
     _engine,
+    _full,
     _grad_probe_module,
     _loss,
+    _name,
     _params,
     _sample,
     _train,
@@ -63,6 +65,17 @@ def run(rank, world, port, case, result_dir):
         dist.destroy_process_group()
 
 
+def _opt_state(engine):
+    """``{parameter name: {state key: full logical tensor}}`` of the Adam state (``exp_avg``, ``exp_avg_sq``, ``step``),
+    gathered over the mesh: the layout-free view two different tp degrees can be compared in. A collective."""
+    state = {}
+    for n, p in engine.module.named_parameters():
+        state[_name(n)] = {
+            k: _full(v) for k, v in engine.optimizer.state.get(p, {}).items() if torch.is_tensor(v)
+        }
+    return state
+
+
 def _ckpt_save(rank, world, pm, result_dir):
     engine = _engine(pm)
     assert pm.dims.tp == 2
@@ -71,9 +84,10 @@ def _ckpt_save(rank, world, pm, result_dir):
     engine.save_checkpoint(path, global_step=3)
     engine.wait_for_checkpoint()
     params = _params(engine)
+    opt = _opt_state(engine)  # the Adam state at the checkpoint, before the two further steps change it
     losses = _train(engine, pm, 3, 5)
     if rank == 0:
-        torch.save({"params": params, "losses": losses}, os.path.join(result_dir, "ref.pt"))
+        torch.save({"params": params, "opt": opt, "losses": losses}, os.path.join(result_dir, "ref.pt"))
 
 
 def _ckpt_load(rank, world, pm, result_dir):
@@ -96,6 +110,17 @@ def _ckpt_load(rank, world, pm, result_dir):
     assert set(got) == set(ref["params"])
     bad = [n for n in got if not torch.equal(got[n], ref["params"][n])]
     assert not bad, bad[:3]  # resharded tp 2 -> tp {1, 4}: bit-identical logical weights
+    opt = _opt_state(engine)  # the Adam state itself, not only its effect on the next steps
+    assert set(opt) == set(ref["opt"])
+    nonzero = [float(s["exp_avg"].abs().max()) > 0.0 for s in ref["opt"].values() if "exp_avg" in s]
+    assert any(nonzero), "the saved Adam state is empty"
+    bad = [
+        (n, k)
+        for n, s in ref["opt"].items()
+        for k in set(s) | set(opt[n])
+        if k not in s or k not in opt[n] or not torch.equal(opt[n][k], s[k])
+    ]
+    assert not bad, bad[:3]  # resharded tp 2 -> tp {1, 4}: bit-identical logical Adam state
     losses = _train(engine, pm, 3, 5)  # the Adam moments were resharded as well: the next steps agree
     for a, b in zip(losses, ref["losses"]):
         assert abs(a - b) <= RTOL * abs(b), (pm.dims.tp, losses, ref["losses"])
