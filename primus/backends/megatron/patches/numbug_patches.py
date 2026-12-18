@@ -1,5 +1,5 @@
 ###############################################################################
-# Numerics-validation instrumentation (enabled by NUMBUG_OUT=<dir>):
+# numbug v15 instrumentation (enabled by NUMBUG_OUT=<dir>):
 #   * sets the Scheme-2 iteration counter (primus_turbo.pytorch.ops.scheme2) before every train step
 #   * per step: loss, grad norm (pre-clip), lr, wall ms  -> steps.jsonl
 #   * every NUMBUG_EVERY steps (and step 0): FP64 sum / sumsq / count of every parameter group -> wstats.jsonl,
@@ -8,7 +8,7 @@
 #   * FP8 GEMM call counts of iteration 1 -> gemm_calls.json (coverage check)
 #   * iterations NUMBUG_LOG_ITERS (1,1000): per-call log (type, backend, M N K, scheme pieces, sign-vector hashes)
 #     -> calls_it<N>.json, validated by scheme2.check_step (hard fail on missing / wrong scheme / wrong count)
-#   * NUMBUG_PROBE=1: every NUMBUG_PROBE_EVERY (250) iterations the in-situ GEMM accuracy probe (vs FP64) on the live tensors of every FP8
+#   * NUMBUG_PROBE=1: every NUMBUG_PROBE_EVERY (250) iterations the in-situ bias probe on the live tensors of every FP8
 #     GEMM of layers 0, L/2, L-1 -> probe.jsonl
 #   * every NUMBUG_EVERY steps (and the last): expert-load histogram per MoE layer -> router.jsonl; every step the
 #     load-balancing aux loss (Megatron aux-loss tracker, mean over layers) -> steps.jsonl "aux_lb"
@@ -68,7 +68,8 @@ def _manifest(s2, args):
          f"moe_use_fused_megamoe={getattr(args, 'moe_use_fused_megamoe', 'n/a')} num_layers={args.num_layers} "
          f"seed={args.seed}", "", "per-GEMM table (per layer, per micro-batch):"]
     fp8 = bool(getattr(args, "fp8", None)) or os.environ.get("PRIMUS_TURBO_FP8_MX") == "1"
-    dense_s = {"": "plain", "s2": "S2 rows", "s1": "S1 alt+C-neg", "s3": "S1+S2"}[s2.SCHEME]
+    dense_s = {"": "plain", "s2": "S2 rows", "s1": "S1 alt+C-neg", "s3": "S1+S2",
+               "s4": "S4 tile sign + S1 alt+C-neg (in-loop)"}[s2.SCHEME]
     grp_s = dense_s
     rows = [("attn linear_qkv", "dense"), ("attn linear_proj", "dense"), ("moe fc1 (32 experts)", "grouped"),
             ("moe fc2 (32 experts)", "grouped")]
@@ -105,7 +106,9 @@ PINNED = {"PRIMUS_OPTB_EMB_SUMSQ": "0", "PRIMUS_GRAD_NORM_FROM_NAN_CHECK": "0", 
           "PRIMUS_EMB_MAIN_GRAD": "0", "PRIMUS_GLUE_EMB_TOUCHED": "0", "PRIMUS_LAUNCH_EMB_SORT": "0",
           "PRIMUS_BUBBLE_LAG_LOG": "0", "PRIMUS_BUBBLE_SKIP_DP1_AG": "0", "PRIMUS_FUSE2_PREFETCH": "0",
           "PRIMUS_FUSE2_LOSS": "0", "PRIMUS_STATIC_BF16_LOSS_SCALE_CPU": "0", "PRIMUS_OVERLAP": "0"}
-ARM_VARS = {"PRIMUS_EXP_NAME", "PRIMUS_TURBO_FP8_PAD", "PRIMUS_TURBO_MXFP8_WGRAD_FUSE"}
+ARM_VARS = {"PRIMUS_EXP_NAME", "PRIMUS_TURBO_FP8_PAD", "PRIMUS_TURBO_MXFP8_WGRAD_FUSE",
+            "PRIMUS_TURBO_MXQ_AMAX_FLOOR", "PRIMUS_TURBO_GEMM_EVICT_SAFE",
+            "PRIMUS_TURBO_GEMM_TDM_VNOP", "PRIMUS_TURBO_GEMM_TDM_DUP"}  # e5s4 copy: Turbo knobs of the s4 tree (+ CWSR-safe TDM issue)
 REF_ENV = os.environ.get("NUMBUG_REF_ENV", "/out2/scripts/ref_env_bf16.txt")
 
 
@@ -141,7 +144,7 @@ def _env_check():
 
 
 def _wopen(path, mode="r"):
-    """E5 (4 ranks): only global rank 0 writes the instrumentation files; the other ranks (and E5_INSTR=0) write to a sink."""
+    """E5 (4 ranks): only global rank 0 writes the numbug files; the other ranks (and E5_INSTR=0) write to a sink."""
     if mode[0] in "wa" and (not INSTR or os.environ.get("RANK", "0") != "0"):
         return io.StringIO()
     return open(path, mode)
@@ -238,6 +241,8 @@ def _e5_groups(w):
 
 
 E5_GRAD_EVERY = int(os.environ.get("E5_GRAD_EVERY", "0"))  # grads.jsonl cadence (E5: 64; 0 = off)
+# E5_GRAD_WINDOW="a-b": grads.jsonl also at every step a..b (1-based; read-only stats, e.g. a loss-spike window)
+_GW = tuple(int(x) for x in os.environ.get("E5_GRAD_WINDOW", "0-0").split("-")[:2])
 # E5_INSTR=0: instrumentation-only off switch for the read-only check. Keeps everything the FP8 scheme needs (S3 step /
 # DP-rank sign keys, eval sign offset, Adam step offset) and turns off every measurement: wstats, grads, valids,
 # trainids, router hooks, probe, call log / coverage check, fp8health, steps / val / gemm_calls files.
@@ -458,7 +463,7 @@ def patch_numbug(ctx: PatchContext):
         it = args.curr_iteration if iteration is None else iteration
         if st["first"]:
             st["first"] = False
-            if hasattr(s2, "set_dp_rank"):  # fused Scheme 3: DP rank in the activation-side sign keys
+            if hasattr(s2, "set_dp_rank"):  # numbug s3fuse: DP rank in the activation-side sign keys
                 from megatron.core import parallel_state as _nb_ps
 
                 s2.set_dp_rank(_nb_ps.get_data_parallel_rank())
@@ -528,7 +533,7 @@ def patch_numbug(ctx: PatchContext):
 
                 def _gstep_on():
                     s_ = int(st.get("it", 0)) + 1
-                    return s_ == 1 or s_ % E5_GRAD_EVERY == 0 or s_ == args.train_iters
+                    return s_ == 1 or s_ % E5_GRAD_EVERY == 0 or s_ == args.train_iters or _GW[0] <= s_ <= _GW[1] and _GW[0] > 0
 
                 for _o, _pairs in _inner:
                     def _prep(*a_, _orig=_o.prepare_grads, _o=_o, _pairs=_pairs, **k_):
@@ -665,7 +670,7 @@ def patch_numbug(ctx: PatchContext):
             calls = s2.LOG["calls"]
             errs, summ = s2.check_step(calls, args.num_layers)
             _ga = int(os.environ.get("NUMBUG_GA", "1"))
-            if _ga > 1:  # fused Scheme 3: k micro-batches per step -> every count exactly k x the 1-micro-batch count
+            if _ga > 1:  # numbug s3fuse: k micro-batches per step -> every count exactly k x the 1-micro-batch count
                 def _ga_ok(e_):
                     m_ = re.fullmatch(r".*: (\d+) calls, expected (\d+)", e_) or re.fullmatch(r"total (\d+) != (\d+)", e_)
                     return bool(m_) and int(m_.group(1)) == _ga * int(m_.group(2))
@@ -853,3 +858,51 @@ def patch_e5_adam_step0(ctx: PatchContext):
 
     mt.train_step = train_step
     log_rank_0("[e5] hooked train_step for E5_ADAM_STEP0")
+
+
+@register_patch(
+    "e5.portable_init",
+    backend="megatron",
+    phase="before_train",
+    description="E5: overwrite the built model with the platform-independent portable init before the optimizer exists",
+    condition=lambda ctx: os.environ.get("E5_PORTABLE_INIT", "0") == "1",
+    priority=96,
+)
+def patch_e5_portable_init(ctx: PatchContext):
+    # E5_PORTABLE_INIT=1: every parameter gets the values of portable_init.py (byte-identical copy of the module the
+    # GB300 hook uses; numpy RandomState per canonical tensor, BF16 cast on the CPU). Hooked on get_megatron_optimizer,
+    # i.e. after get_model (DDP-wrapped, Float16Module) and before the optimizer builds its FP32 main params.
+    import importlib.util
+
+    import megatron.training.training as mt
+
+    assert not os.environ.get("E5_INIT_FROM", ""), "E5_PORTABLE_INIT and E5_INIT_FROM are exclusive"
+    spec = importlib.util.spec_from_file_location("e5_portable_init", os.path.join(os.path.dirname(__file__), "portable_init.py"))
+    pi = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pi)
+    orig = mt.get_megatron_optimizer
+    done = [False]
+
+    def get_megatron_optimizer(config, model_chunks, *a, **kw):
+        if not done[0]:
+            done[0] = True
+            r = os.environ.get("RANK", "0")
+            pi.apply_megatron(model_chunks, seed=int(os.environ.get("E5_PORTABLE_INIT_SEED", str(pi.SEED))),
+                              log=lambda m: print(f"[rank {r}] {m}", flush=True))
+        return orig(config, model_chunks, *a, **kw)
+
+    orig_ts = mt.train_step
+    checked = [False]
+
+    def train_step(fsf, data_iterator, model, *a, **kw):
+        if not checked[0]:  # step 0, before the first update: fail fast if the weights are not the portable init
+            checked[0] = True
+            assert done[0], "E5_PORTABLE_INIT=1 but get_megatron_optimizer was never called through the hook"
+            r = os.environ.get("RANK", "0")
+            pi.verify_fingerprint(model, seed=int(os.environ.get("E5_PORTABLE_INIT_SEED", str(pi.SEED))),
+                                  log=lambda m: print(f"[rank {r}] {m}", flush=True), where="step 0")
+        return orig_ts(fsf, data_iterator, model, *a, **kw)
+
+    mt.get_megatron_optimizer = get_megatron_optimizer
+    mt.train_step = train_step
+    log_rank_0(f"[e5] hooked get_megatron_optimizer + train_step for E5_PORTABLE_INIT (portable_init sha256 {pi.module_sha256()[:16]})")
