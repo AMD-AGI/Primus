@@ -100,7 +100,7 @@ def _cmp(x, ref, head_dim=2):
     idx = idx[::-1]
     d.update(max_err=float(ae.reshape(-1).max()), max_at=idx, ref_at_max=float(rf[tuple(idx)]),
              x_at_max=float(xf[tuple(idx)]))
-    if e.dim() > head_dim:
+    if e.dim() > 1 and e.dim() > head_dim:   # (sum over an empty dim list reduces everything)
         dims = [k for k in range(e.dim()) if k != head_dim]
         ph = (e.pow(2).sum(dims) / rf.pow(2).sum(dims).clamp_min(1e-300)).sqrt()
         d["head_rel_rms"] = [round(float(v), 6) for v in ph]
