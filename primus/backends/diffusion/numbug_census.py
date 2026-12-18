@@ -56,7 +56,10 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from primus.backends.diffusion import numbug_gain as _ng
 
-STEP = int(os.environ.get("NUMBUG_CENSUS_STEP", "0") or 0)
+# NUMBUG_CENSUS_STEP: one step or a comma list (e.g. 1000,4000,7000,10000); every listed step gets its own census
+# (census_*_step<N> files, state reset per step). STEP = the first listed step (NUMBUG_CENSUS_PROFILE profiles STEP - 1).
+STEPS = sorted({int(x) for x in os.environ.get("NUMBUG_CENSUS_STEP", "0").split(",") if x.strip() and int(x) > 0})
+STEP = STEPS[0] if STEPS else 0
 ROWS = int(os.environ.get("NUMBUG_CENSUS_ROWS", "2048"))
 GPU_SNAP = float(os.environ.get("NUMBUG_CENSUS_GPU_SNAP_GB", "2")) * 2**30  # larger mutated inputs: CPU snapshot
 FLOOR_BF16 = 1.7e-3
@@ -83,7 +86,7 @@ _ATTN_FWD = ("_scaled_dot_product_flash_attention.", "_scaled_dot_product_effici
 
 
 def on() -> bool:
-    return STEP > 0
+    return bool(STEPS)
 
 
 def _rank() -> int:
@@ -373,6 +376,10 @@ class Census:
     def __init__(self, model, out_dir: str):
         self.model, self.out = model, out_dir
         self.rank = _rank()
+        self._reset()
+
+    def _reset(self):
+        """Per-census state (a fresh census at every listed step)."""
         self.active = False
         self.depth = 0
         self.recs = []
@@ -1077,8 +1084,9 @@ class Census:
         if step == STEP - 1 and os.environ.get("NUMBUG_CENSUS_PROFILE", "0") == "1":
             self._prof_begin()
             return
-        if step != STEP:
+        if step not in STEPS:
             return
+        self._reset()
         self._hooks()
         self._turbo()
         self._te()

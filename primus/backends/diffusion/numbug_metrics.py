@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 """Read-only bias metrics of the FLUX trainer: NUMBUG_METRICS=1 (with NUMBUG_OUT), every NUMBUG_METRICS_EVERY steps
-(default 100) and step 1, never on the census step (NUMBUG_CENSUS_STEP: the census checks every op of that step).
+(default 100) and step 1, never on a census step (NUMBUG_CENSUS_STEP, one step or a list: the census checks every op of that step).
 
 Rows are FP64 [sum, sumsq, count, absmax] per tensor site, summed over the ranks (absmax: max), rank 0 writes:
   * act.jsonl   C: "lin_out.<module>" every Linear's output; "lin_dgrad.<module>" the gradient of the Linear's input
@@ -35,7 +35,7 @@ import torch
 ON = os.environ.get("NUMBUG_METRICS", "0") == "1"
 EVERY = int(os.environ.get("NUMBUG_METRICS_EVERY", "100") or 100)
 ATTN_ROWS = int(os.environ.get("NUMBUG_METRICS_ATTN_ROWS", "256") or 256)
-CENSUS_STEP = int(os.environ.get("NUMBUG_CENSUS_STEP", "0") or 0)
+CENSUS_STEPS = {int(x) for x in os.environ.get("NUMBUG_CENSUS_STEP", "0").split(",") if x.strip() and int(x) > 0}
 
 # the active collector during a metric step (math.attention / train_pipeline.compute_loss call into it); None otherwise
 ACTIVE = [None]
@@ -255,7 +255,7 @@ class Metrics:
 
     @staticmethod
     def is_step(step: int) -> bool:
-        return on() and (step == 1 or step % EVERY == 0) and step != CENSUS_STEP
+        return on() and (step == 1 or step % EVERY == 0) and step not in CENSUS_STEPS
 
     def begin(self, step: int) -> None:
         if self.is_step(step):
