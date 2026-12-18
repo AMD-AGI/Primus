@@ -136,6 +136,42 @@ def test_a_micro_batch_without_images_reduces_zero_tower_gradients(_one_rank, mo
         assert p.grad is not None and not p.grad.any(), n  # a (zero) gradient: its buckets reduce
 
 
+def test_images_without_placeholders_are_refused(_one_rank, monkeypatch):
+    # a wrong image token id, a template without the placeholder or a truncation: the images would
+    # be dropped and the step trained on the text alone
+    hf, cfg = _hf_model()
+    model = _model(monkeypatch, vision_fields_from_hf(cfg.to_dict()), trainable=True)
+    model.embedding = _hf_embed(hf, cfg)
+    px = torch.randn(int(GRID.prod(-1).sum()), 24, generator=torch.Generator().manual_seed(5))
+    with pytest.raises(ValueError, match="no image placeholder"):
+        model._training_decoder_input(torch.tensor([[5, 6, 7], [8, 9, 4]]), px, GRID)
+
+
+@pytest.mark.parametrize("path", ["schedule_plan", "legacy"])
+def test_the_forward_step_refuses_images_on_paths_that_drop_them(monkeypatch, path):
+    megatron_training = pytest.importorskip("megatron.training")
+    from primus.backends.megatron.sft.forward_step import create_sft_forward_step
+
+    monkeypatch.setattr(
+        megatron_training, "get_args", lambda: SimpleNamespace(use_legacy_models=path == "legacy")
+    )
+    batch = {
+        "input_ids": torch.tensor([[5, IMAGE, IMAGE, 6]]),
+        "labels": torch.tensor([[IMAGE, IMAGE, 6, 7]]),
+        "loss_mask": torch.ones(1, 4),
+        "pixel_values": torch.ones(1, 4, 6),
+        "image_patches": torch.tensor([4]),
+        "image_grid_thw": torch.tensor([[1, 2, 2]]),
+    }
+
+    def dropped(*args, **kwargs):
+        pytest.fail("the model was called without the images")
+
+    model = SimpleNamespace(build_schedule_plan=dropped)  # not callable either: the legacy path cannot run it
+    with pytest.raises(NotImplementedError, match="model's own forward"):
+        create_sft_forward_step()(iter([batch]), model, return_schedule_plan=path == "schedule_plan")
+
+
 def test_the_tower_is_trained_only_when_asked(_one_rank, monkeypatch):
     hf, cfg = _hf_model()
     fields = vision_fields_from_hf(cfg.to_dict())

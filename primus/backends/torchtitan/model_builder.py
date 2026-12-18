@@ -171,6 +171,46 @@ def _device_type() -> str:
     return device_type
 
 
+def _get(obj: Any, key: str) -> Any:
+    """Read *key* off a dict or an attribute-style namespace."""
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _flatten(prefix: str, value: Any, out: dict) -> None:
+    """Flatten nested dicts / namespaces into dotted paths (``moe_args.num_experts``)."""
+    if isinstance(value, dict):
+        items = value.items()
+    elif hasattr(value, "__dict__") and not isinstance(value, type):
+        items = vars(value).items()
+    else:
+        out[prefix] = value
+        return
+    for k, v in items:
+        _flatten(f"{prefix}.{k}" if prefix else str(k), v, out)
+
+
+def _staged_model_args_overrides(job_config: Any) -> dict:
+    """Return the projection's staged ``ModelArgs`` overrides as ``{dotted_path: value}``.
+
+    ``primus_projection`` is not a TorchTitan ``JobConfig`` field, so
+    :func:`primus.backends.torchtitan.config_utils.dict_to_dataclass` attaches it
+    as a plain ``dict``, not a namespace.  Reading it with ``getattr`` alone
+    returned ``None`` for every real run, so the overrides were never applied and
+    the bench built the full-depth model (and unsharded all of it on every rank),
+    which ran out of memory on the large flavors (Llama 3.1 405B, DeepSeek V3
+    671B, Llama 4).  Accept either shape, and either dotted keys or nested
+    sections for the override paths.
+    """
+    staged = _get(_get(job_config, "primus_projection"), "model_args_overrides")
+    if not staged:
+        return {}
+    flat: dict = {}
+    _flatten("", staged, flat)
+    return flat
+
+
 def _apply_model_args_overrides(model_args: Any, job_config: Any) -> List[str]:
     """Apply projection's ``ModelArgs`` overrides, ignoring ones that do not apply.
 
@@ -190,12 +230,12 @@ def _apply_model_args_overrides(model_args: Any, job_config: Any) -> List[str]:
 
     Returns the paths actually applied, for logging.
     """
-    overrides = getattr(getattr(job_config, "primus_projection", None), "model_args_overrides", None)
+    overrides = _staged_model_args_overrides(job_config)
     if not overrides:
         return []
 
     applied = []
-    for path, value in dict(overrides).items():
+    for path, value in overrides.items():
         target = model_args
         *parents, leaf = path.split(".")
         for part in parents:

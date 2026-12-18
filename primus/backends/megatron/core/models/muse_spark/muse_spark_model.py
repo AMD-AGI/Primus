@@ -485,7 +485,14 @@ class MuseSparkModel(GPTModel):
         image_mask = input_ids == image_id  # [b, s]
         embeds = self.embedding(input_ids=input_ids.masked_fill(image_mask, 0), position_ids=None)
         n = int(image_mask.sum())
-        if pixel_values is None or n == 0:
+        if pixel_values is not None and n == 0:
+            # the images would be dropped and the step trained on the text alone (HF raises too)
+            raise ValueError(
+                f"Muse Spark: pixel_values for {'some' if image_grid_thw is None else len(image_grid_thw)} "
+                f"image(s) but no image placeholder (token id {image_id}) in the input: check "
+                "muse_spark_image_token_id, the chat template and the truncation"
+            )
+        if pixel_values is None:
             if n:
                 raise ValueError(f"{n} image placeholders but no pixel_values")
             if self.vision_trainable:

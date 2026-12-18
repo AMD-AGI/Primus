@@ -176,7 +176,9 @@ def test_context_parallel_gives_the_same_gradient(average):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    out = mp.Manager().dict()
+    # a spawned manager: after other tests (Inductor's compile workers) the default start method can be
+    # fork, with CUDA and threads up in this process, and a forked manager then hangs
+    out = mp.get_context("spawn").Manager().dict()
     mp.spawn(_cp_worker, args=(2, port, average, out), nprocs=2, join=True)
     _, g_ref, _ = _value_and_grad(average, 8, *_batch())
     x, mask = _batch()
