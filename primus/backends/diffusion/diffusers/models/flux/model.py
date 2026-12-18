@@ -44,7 +44,11 @@ from primus.backends.diffusion.diffusers.interface import (
 )
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
-from primus.backends.diffusion.diffusers.models.flux import fused_ops, fused_qkv
+from primus.backends.diffusion.diffusers.models.flux import (
+    fused_ops,
+    fused_qkv,
+    split_proj_out,
+)
 from primus.backends.diffusion.diffusers.models.flux.init import init_torchtitan
 from primus.backends.diffusion.diffusers.registry import register_model
 
@@ -293,13 +297,14 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
 
     def save_pretrained(self, save_directory, *args, **kwargs):
         """Stock ``save_pretrained`` plus the ``primus_flux.json`` sidecar (QK-norm epsilon). A model with fused
-        q/k/v projections (``primus_diffusion_flux.fused_qkv``) is saved through an unfused meta copy, so the files
-        carry the stock diffusers names."""
-        if getattr(self, "_primus_fused_qkv", False):
+        q/k/v projections (``primus_diffusion_flux.fused_qkv``) or a split ``proj_out`` (``fused_single_mlp``) is saved
+        through an unfused meta copy, so the files carry the stock diffusers names."""
+        if self.has_stock_layout_changes():
             state = self.state_dict()  # a fresh dict: stock_state_dict consumes it
             if any(fused_qkv._is_dtensor(t) for t in state.values()):
                 raise ValueError(
-                    "a sharded (DTensor) fused-qkv model cannot be saved directly: use DiffusersEngine.save_pretrained"
+                    "a sharded (DTensor) model with fused or split parameters cannot be saved directly: use "
+                    "DiffusersEngine.save_pretrained"
                 )
             state = {k: v.detach().cpu() for k, v in state.items()}
             with torch.device("meta"):
@@ -369,26 +374,55 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             return None
         return fused_qkv.split_table(self)
 
+    def export_merges(self):
+        """``{stock name: (dim, [(live name, offset, size), ...])}`` while the single blocks' ``proj_out`` is split into two
+        parameters (``primus_diffusion_flux.fused_single_mlp``), else ``None``: the stock tensor is the live ones
+        concatenated along ``dim`` (the reverse of :meth:`export_splits`; ``models/flux/split_proj_out.py``).
+        """
+        if not getattr(self, "_primus_split_proj_out", False):
+            return None
+        return split_proj_out.merge_table(self)
+
+    def has_stock_layout_changes(self) -> bool:
+        """Whether the live parameters differ from the stock diffusers ones (fused q/k/v, a split ``proj_out``): exports
+        and ``save_pretrained`` then go through :meth:`stock_state_dict`."""
+        return bool(
+            getattr(self, "_primus_fused_qkv", False) or getattr(self, "_primus_split_proj_out", False)
+        )
+
     def stock_state_dict(self, state: Mapping[str, Any]) -> dict:
-        """``state`` (a mutable state dict of this model, full tensors) with the fused entries split back to the stock
-        diffusers names (cloned row blocks); every other entry is passed through uncopied under its clean name. This
-        **consumes and empties** ``state`` (each fused tensor is popped before it is split). Not fused: returns a copy of
-        ``state`` and leaves it intact."""
+        """``state`` (a mutable state dict of this model, full tensors) with the fused entries split back and the split
+        entries merged back to the stock diffusers names (cloned row blocks / concatenated column blocks); every other
+        entry is passed through uncopied under its clean name. This **consumes and empties** ``state`` (each fused or
+        split tensor is popped before it is converted). Nothing fused or split: returns a copy of ``state`` and leaves
+        it intact."""
+        from primus.backends.diffusion.diffusers.export.exporter import merge_pieces
         from primus.backends.diffusion.diffusers.export.names import clean_name
 
-        splits = self.export_splits()
-        if not splits:
+        splits, merges = self.export_splits(), self.export_merges()
+        if not splits and not merges:
             return dict(state)
-        out = {}
+        splits, merges = splits or {}, merges or {}
+        merge_of = {live: stock for stock, (_, pieces) in merges.items() for live, _, _ in pieces}
+        out, pending = {}, {}
         for key in list(state):
             name = clean_name(key)
-            pieces = splits.get(name)
             value = state.pop(key)
+            if name in merge_of:
+                stock = merge_of[name]
+                pending.setdefault(stock, {})[name] = value
+                dim, pieces = merges[stock]
+                if len(pending[stock]) == len(pieces):
+                    out[stock] = merge_pieces(pending.pop(stock), dim, pieces)
+                continue
+            pieces = splits.get(name)
             if pieces is None:
                 out[name] = value
             else:
                 out.update(fused_qkv.split_rows(value.detach(), pieces))
                 del value
+        if pending:
+            raise ValueError(f"cannot write the stock names of {sorted(pending)}: a split part is missing")
         return out
 
     def runtime_state(self) -> Mapping[str, Any]:
@@ -397,16 +431,27 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             state["flux_fused_qkv"] = (
                 True  # recorded only when fused: unfused checkpoints stay byte-identical
             )
+        if getattr(self, "_primus_split_proj_out", False):
+            state["flux_split_proj_out"] = True  # likewise
         return state
 
     def check_resume_state(self, saved) -> None:
         super().check_resume_state(saved)
-        was = bool(dict(saved or {}).get("flux_fused_qkv", False))  # a missing record means unfused
+        saved = dict(saved or {})  # a missing record means unfused / unsplit
+        was = bool(saved.get("flux_fused_qkv", False))
         now = bool(getattr(self, "_primus_fused_qkv", False))
         if was != now:
             raise ValueError(
                 f"the checkpoint was written with primus_diffusion_flux.fused_qkv={str(was).lower()}, this run has "
                 f"{str(now).lower()}: set it to match (resume needs the same parameter names)"
+            )
+        was = bool(saved.get("flux_split_proj_out", False))
+        now = bool(getattr(self, "_primus_split_proj_out", False))
+        if was != now:
+            raise ValueError(
+                f"the checkpoint was written with primus_diffusion_flux.fused_single_mlp={str(was).lower()}, this run "
+                f"has {str(now).lower()}: set it to match (the key splits each single block's proj_out into two "
+                "parameters, so resume needs the same parameter names)"
             )
 
     def init_weights(self, seed: Optional[int] = None) -> None:
