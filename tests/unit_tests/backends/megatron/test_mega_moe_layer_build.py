@@ -461,6 +461,20 @@ def test_in_kernel_balance_reset_restarts_the_count_and_gathers_the_layer(
     assert turbo_balance.gathered == [[7]]
 
 
+def test_restart_balance_counts_restarts_every_live_balance(mega_moe, turbo_balance, monkeypatch):
+    """A replayed or aborted pass of the step's micro-batches does not shift the count of the next one."""
+    monkeypatch.setattr(mega_moe, "get_num_microbatches", lambda: 3)
+    first = mega_moe.InKernelBalance(layer=7, slots=4, max_lend=8)
+    second = mega_moe.InKernelBalance(layer=8, slots=4, max_lend=8)
+    first.next_forward()
+    second.next_forward()
+    second.next_forward()
+    mega_moe.restart_balance_counts()
+    assert [first.next_forward() for _ in range(3)] == [False, False, True]
+    assert [second.next_forward() for _ in range(3)] == [False, False, True]
+    assert turbo_balance.gathered == []
+
+
 def test_in_kernel_balance_refuses_a_layer_number_in_use(mega_moe, turbo_balance):
     first = mega_moe.InKernelBalance(layer=11, slots=4, max_lend=8)
     with pytest.raises(RuntimeError, match="layer number 11"):
@@ -476,6 +490,12 @@ def test_balanced_experts_can_be_given_their_layer_number_again(mega_moe, args, 
     assert experts.balance.config == (12, 4, 8)
 
 
+def test_balanced_experts_reset_needs_a_layer_number(mega_moe, args, turbo_balance):
+    experts = mega_moe.MegaMoEBalancedExperts(_config(), 4, 32, 8, _EPGroup(), slots=4, max_lend=8)
+    with pytest.raises(RuntimeError, match="layer number"):
+        experts.reset_in_kernel_balance()
+
+
 def test_pp_warmup_resets_the_balances_and_starts_a_new_generation(monkeypatch):
     """The warmup restarts every balanced layer, then starts one new weight generation, so the first step
     plans from its own routing; a model without a balanced layer is left alone."""
@@ -484,14 +504,14 @@ def test_pp_warmup_resets_the_balances_and_starts_a_new_generation(monkeypatch):
     )
 
     _stub_turbo_packages(monkeypatch)
-    for name in ("primus_turbo.pytorch.kernels", "primus_turbo.pytorch.kernels.fused_mega_moe"):
-        package = ModuleType(name)
-        package.__path__ = []
-        monkeypatch.setitem(sys.modules, name, package)
-    weights = ModuleType("primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights")
+    package = ModuleType("primus_turbo.pytorch.kernels")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    kernels = ModuleType("primus_turbo.pytorch.kernels.fused_mega_moe")  # the public package
+    kernels.__path__ = []
     calls = []
-    weights.advance_weight_generation = lambda: calls.append("advance")
-    monkeypatch.setitem(sys.modules, weights.__name__, weights)
+    kernels.advance_weight_generation = lambda: calls.append("advance")
+    monkeypatch.setitem(sys.modules, kernels.__name__, kernels)
 
     class Balanced(torch.nn.Module):
         def reset_in_kernel_balance(self):
@@ -579,6 +599,27 @@ def test_layer_builds_balanced_experts_with_the_option(mega_moe, args, turbo_bal
     assert layer.router.layer_number == 6
     if balance:
         assert layer.experts.balance.config == (6, 2, 5)
+
+
+def test_mtp_layer_balance_numbers_follow_the_decoder(mega_moe, args, turbo_balance):
+    """MTP layers number themselves from 1; the balance offsets them past the decoder, as Megatron's router
+    does, so an MTP MoE layer does not share decoder layer 1's balance."""
+    args.turbo_mega_moe_balance = True
+    args.turbo_mega_moe_balance_slots, args.turbo_mega_moe_balance_max_lend = 4, 8
+
+    class Router(_stub_router({})):
+        def set_layer_number(self, layer_number):
+            self.layer_number = layer_number
+
+    submodules = MoESubmodules(experts=None, shared_experts=_stub_shared_experts({}), router=Router)
+    config = _config()  # num_layers=1
+    decoder = _build(mega_moe, submodules, config)
+    decoder.set_layer_number(1)
+    builder = functools.partial(mega_moe.PrimusTurboMegaMoELayer, submodules=submodules)
+    mtp = builder(config=config, pg_collection=_PG_COLLECTION, is_mtp_layer=True)
+    mtp.set_layer_number(1)
+    assert (decoder.layer_number, mtp.layer_number, mtp.router.layer_number) == (1, 1, 1)
+    assert (decoder.experts.balance.config.layer, mtp.experts.balance.config.layer) == (1, 2)
 
 
 def test_layer_refuses_balance_with_mxfp8_experts(mega_moe, args):

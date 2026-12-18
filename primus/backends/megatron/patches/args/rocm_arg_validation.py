@@ -269,6 +269,21 @@ def validate_turbo_mega_moe_balance(args) -> None:
         raise ValueError(f"{option} requires 1 < expert_model_parallel_size <= 8, got {ep_size}.")
     if getattr(args, "model_type", None) == "deepseek_v4":
         raise ValueError(f"{option} is not supported for deepseek_v4: its MoE builds its own experts.")
+    if int(getattr(args, "tensor_model_parallel_size", 1)) != 1:
+        raise ValueError(f"{option} requires tensor_model_parallel_size=1 (MegaMoE is EP-only).")
+    # Each layer counts the step's training forwards and gathers on the get_num_microbatches()-th: features
+    # that replay a captured forward, split off the weight gradient or run a rank-local micro-batch count
+    # would gather on the wrong micro-batch, or after the gradient reduction.
+    if (getattr(args, "cuda_graph_impl", "none") or "none") != "none" or getattr(
+        args, "enable_cuda_graph", False
+    ):
+        raise ValueError(f"{option} does not support CUDA graphs.")
+    if getattr(args, "delay_wgrad_compute", False):
+        raise ValueError(f"{option} does not support delay_wgrad_compute.")
+    if getattr(args, "patch_zero_bubble", False) or getattr(args, "patch_primus_pipeline", False):
+        raise ValueError(f"{option} does not support patch_zero_bubble or patch_primus_pipeline.")
+    if getattr(args, "enable_odc_lb_mini", False):
+        raise ValueError(f"{option} does not support enable_odc_lb_mini (a rank-local micro-batch count).")
     slots = getattr(args, "turbo_mega_moe_balance_slots", 4)
     max_lend = getattr(args, "turbo_mega_moe_balance_max_lend", 8)
     if slots < 1 or max_lend < 0:
@@ -277,7 +292,7 @@ def validate_turbo_mega_moe_balance(args) -> None:
             f"got {slots} and {max_lend}."
         )
     if not is_gfx1250():
-        raise ValueError(f"{option} needs gfx1250 (MI455X).")
+        raise ValueError(f"{option} needs a gfx1250 GPU.")
 
 
 def expandable_segments_requested() -> bool:

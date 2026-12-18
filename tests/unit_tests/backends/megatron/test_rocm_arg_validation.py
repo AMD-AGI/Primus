@@ -290,9 +290,16 @@ def test_turbo_mega_moe_balance_accepts_bf16_mega_moe(monkeypatch):
         ({"expert_model_parallel_size": 1}, "expert_model_parallel_size"),
         ({"expert_model_parallel_size": 16}, "expert_model_parallel_size"),
         ({"model_type": "deepseek_v4"}, "deepseek_v4"),
+        ({"tensor_model_parallel_size": 2}, "tensor_model_parallel_size"),
+        ({"cuda_graph_impl": "local"}, "CUDA graphs"),
+        ({"enable_cuda_graph": True}, "CUDA graphs"),
+        ({"delay_wgrad_compute": True}, "delay_wgrad_compute"),
+        ({"patch_zero_bubble": True}, "patch_zero_bubble"),
+        ({"patch_primus_pipeline": True}, "patch_primus_pipeline"),
+        ({"enable_odc_lb_mini": True}, "enable_odc_lb_mini"),
         ({"turbo_mega_moe_balance_slots": 0}, "turbo_mega_moe_balance_slots"),
         ({"turbo_mega_moe_balance_max_lend": -1}, "turbo_mega_moe_balance_max_lend"),
-        ({"gfx1250": False}, "needs gfx1250"),
+        ({"gfx1250": False}, "needs a gfx1250"),
     ],
 )
 def test_turbo_mega_moe_balance_rejects_unsupported(monkeypatch, overrides, match):
