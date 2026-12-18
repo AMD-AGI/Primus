@@ -16,6 +16,8 @@ Cases (``run(rank, world, port, case, result_dir)``):
   Cases: plain, activation checkpointing (+ ``keep_self_attention_outputs``), ``optimizer.impl auto`` (local_shard).
 * ``hsdp2_tp2`` (4 ranks, dp_replicate 2 x dp_shard 1 x tp 2) / ``tp4`` (4 ranks, tp 4, dp 1): the same equivalence on
   the 2-D data-parallel (HSDP) mesh, whose TP parameters live on a 3-D mesh, and on tp = 4.
+* ``tp2_sp`` / ``dp2_tp2_sp`` / ``tp4_sp``: the same three equivalences with the opt-in sequence parallelism
+  (``parallelism.tp_sequence_parallel``, Wan only; ``tp_sp_worker.py`` compares it with the run without it)
 * ``resume_hsdp``: the resume case on the HSDP x TP mesh (DCP save/load of 3-D DTensors).
 * ``replica``: the TP-replica check (``tp_replica_diffs``) reads 0.0 after training steps, lists the replicated
   parameters (attention, norms, the row-parallel bias) and not the TP-sharded ones, sees a perturbed copy on one TP
@@ -61,9 +63,12 @@ def run(rank, world, port, case, result_dir):
         )
 
         components.load_all()
-        tp = 4 if case == "tp4" else 2
+        tp = 4 if case in ("tp4", "tp4_sp") else 2
         dp_replicate = 2 if case in ("mesh", "hsdp2_tp2", "resume_hsdp") else 1
-        pm = build_mesh(resolve_dims(world, dp_replicate=dp_replicate, tp=tp), "cpu")
+        pm = build_mesh(
+            resolve_dims(world, dp_replicate=dp_replicate, tp=tp, tp_sequence_parallel=case.endswith("_sp")),
+            "cpu",
+        )
         try:
             {
                 "mesh": _mesh,
@@ -71,6 +76,9 @@ def run(rank, world, port, case, result_dir):
                 "dp2_tp2": _equivalence,
                 "hsdp2_tp2": _equivalence,
                 "tp4": _equivalence,
+                "tp2_sp": _equivalence,
+                "dp2_tp2_sp": _equivalence,
+                "tp4_sp": _equivalence,
                 "replica": _replica,
                 "adam_fp32": lambda *a: _adam_equivalence(*a, autocast=False),
                 "adam_bf16": lambda *a: _adam_equivalence(*a, autocast=True),
@@ -236,9 +244,9 @@ def _equivalence(rank, world, pm, result_dir, model="wan"):
         from primus.backends.diffusion.diffusers.distributed.tp import _tp_partial_names
 
         partial = _tp_partial_names(engine.module)
-        assert bool(partial) == (
-            model != "wan"
-        ), partial  # per-head norms (Qwen, Flux); Wan's norms are sharded
+        # per-head norms (Qwen, Flux); Wan's norms are sharded, but with sequence parallelism the block modulation table and
+        # the cross-attention norm see this rank's tokens only
+        assert bool(partial) == (model != "wan" or pm.dims.tp_sequence_parallel), partial
         losses, norms = [], []
         for step in range(STEPS):
             engine.optimizer_zero_grad()
