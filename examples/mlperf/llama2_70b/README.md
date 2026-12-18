@@ -1,5 +1,7 @@
 # Llama2-70B LoRA MLPerf on MI355X (Primus)
 
+> **Note for `rocm/primus:v26.11`:** export `PRIMUS_TURBO_FLYDSL_ROPE=0` before running this recipe. With that image the recipe's default Primus-Turbo FlyDSL fused QKV RoPE (`PRIMUS_TURBO_FLYDSL_ROPE=1` in `config_MI355X_1x8x1.sh`) costs milliseconds of host time per call and makes training about 3× slower than on `rocm/primus:v26.10.1` (time to train on MI355X: 18.8–23.8 min with the default, 7.0 min with the variable at 0, which uses Transformer Engine's fused RoPE instead). `run_with_docker.sh` passes the exported value into the container; in a manual container, export it before sourcing `config_MI355X_1x8x1.sh`. See the v26.11 known issues in the [release notes](../../../docs/01-getting-started/release-notes.md#rocmprimusv2611).
+
 MLPerf Training 6.1 Llama2-70B LoRA on **MI355X** (8× GPU, 1 node) via Megatron-Bridge and `primus-cli`.
 
 Dataset: [GovReport](https://gov-report-data.github.io/) (SCROLLS `gov_report`), packed to **8192** tokens.
