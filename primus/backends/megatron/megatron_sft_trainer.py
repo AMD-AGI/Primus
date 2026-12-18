@@ -462,9 +462,11 @@ class MegatronSFTTrainer(MegatronBaseTrainer):
 
                     sharded_state_dict = {"model": model.sharded_state_dict(metadata=sharded_sd_metadata)}
 
-                    # Load directly via dist_checkpointing.load (Bridge fast path).
-                    # strict="log_all" matches what the rest of the project uses.
-                    loaded = dist_checkpointing.load(sharded_state_dict, ckpt_dir, strict="log_all")
+                    from primus.backends.megatron.peft.checkpoint import PeftLoadStrategy
+
+                    loaded = dist_checkpointing.load(
+                        sharded_state_dict, ckpt_dir, sharded_strategy=PeftLoadStrategy(), strict="log_all"
+                    )
 
                     # Apply to model. Use strict=False so adapter/extra keys
                     # that may live on TE modules don't blow up; capture and

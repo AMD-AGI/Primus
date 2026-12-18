@@ -4,6 +4,9 @@ Reference implementation of the proposed MLPerf Training benchmark: supervised f
 **meta-models/Muse-Spark-Open-816B-A42B** on **TextVQA** image question answering, on Primus's
 native Megatron backend.
 
+For parameter-efficient training on 16 × 8 MI355X, see the [LoRA recipe](LORA.md).
+The table below describes full fine-tuning.
+
 | | |
 |---|---|
 | Model | `meta-models/Muse-Spark-Open-816B-A42B` @ `0fb02478b02565b2ce7fc57e6051c91172774ac9` (822B parameters, MoE text decoder + 50-layer vision tower; the audio tower is not built) |

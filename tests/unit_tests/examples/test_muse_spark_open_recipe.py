@@ -286,3 +286,35 @@ def test_the_slurm_launcher_converts_once_on_the_first_node(tmp_path):
     )
     assert "run_and_time.sh" not in out.stdout
     assert (tmp_path / "logs" / "r1" / "convert").is_dir()
+
+
+def test_lora_slurm_launches_all_16_ranks(tmp_path):
+    bin_dir = _stub_slurm(tmp_path, [f"node{i}" for i in range(16)])
+    env = _host_env(
+        PATH=f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        SLURM_JOB_ID=4242,
+        SLURM_NNODES=16,
+        SLURM_JOB_NODELIST="node[0-15]",
+        DGXSYSTEM="MI355X_16x8x1_lora",
+        CONT="rocm/primus:v26.9",
+        CONTAINER_RUNTIME="docker",
+        DATADIR=tmp_path / "data",
+        LOGDIR=tmp_path / "logs",
+        MUSE_NODE_TMP=tmp_path,
+        PRIMUS_TRAIN_ITERS=5,
+        PRIMUS_LR_WARMUP_ITERS=1,
+        PRIMUS_EVAL_SAMPLES=128,
+        DRY_RUN=1,
+    )
+    out = subprocess.run(
+        ["bash", str(RECIPE / "run_with_slurm.sh")], capture_output=True, text=True, env=env
+    )
+    assert out.returncode == 0, out.stderr
+    commands = [line for line in out.stdout.splitlines() if line.startswith("docker exec ")]
+    assert len(commands) == 16
+    for rank, command in enumerate(commands):
+        assert f"NODE_RANK={rank} " in command
+        assert "MASTER_ADDR=node0 " in command and "NNODES=16 " in command
+        assert "muse_spark_open_textvqa_lora.yaml" in command
+        assert "PRIMUS_TRAIN_ITERS=5 " in command and "PRIMUS_EVAL_SAMPLES=128 " in command
+        assert "PRIMUS_LR_WARMUP_ITERS=1 " in command
