@@ -441,7 +441,7 @@ def test_policy_compile_default_under_tp_follows_the_constant_and_an_explicit_va
 
 
 def test_the_performance_policy_with_tp2_passes_setup_validation():
-    """The policy injects the compile default before ``_validate_tp``; the tp pin keeps it off, so TP is not refused."""
+    """The policy injects the compile default before ``_validate_tp``; the tp pin keeps the default off, so setup validation passes."""
     from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
 
     _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
