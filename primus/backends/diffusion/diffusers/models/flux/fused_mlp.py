@@ -56,7 +56,11 @@ from torch import nn
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.models.flux import fused_forwards as fwd
 from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
+    BIAS_COLSUM_KEY,
+    GATED_RESIDUAL_KEY,
+    check_glue_keys,
     lora_active,
+    require_colsum,
     turbo_ops,
 )
 from primus.backends.diffusion.diffusers.quantization.precision import MXFP6_ALIGN
@@ -64,6 +68,10 @@ from primus.backends.diffusion.diffusers.quantization.turbo import (
     Float6Linear,
     _compute,
     _pad_tokens,
+)
+from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
+    mlp_wgrad_kwargs,
+    weight_in,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -192,33 +200,49 @@ def check_stream(where: str, ff: nn.Module) -> None:
 # --- forward ---------------------------------------------------------------------------------
 
 
-def feed_forward_forward(ops, orig: Callable) -> Callable:
+def _fused_out(self, ops, hidden_states: torch.Tensor, colsum: bool):
+    """``ops.mlp_fp6`` of ``hidden_states`` through the feed-forward's linears, as ``(out [M, H], dtype)`` without fc2's bias
+    (the caller adds it), or ``None`` when the op does not take the call: ``eval()`` mode with ``eval_precision: bf16``, a
+    non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``."""
+    global _CALLS
+    fc1, fc2 = self.net[0].proj, self.net[2]
+    if fc1.eval_bf16 and not self.training:
+        return None
+    x2d, w1, dtype = _compute(hidden_states, fc1)
+    if not taken(hidden_states, dtype) or x2d.shape[0] < fc1.min_tokens:
+        return None
+    if not torch.compiler.is_compiling():
+        _CALLS += 1
+    padded, real = _pad_tokens(x2d, MXFP6_ALIGN)
+    # fc2's bias is the caller's, outside the op and after the slice, as ``Float6Linear`` adds it
+    out = ops.mlp_fp6(
+        padded,
+        w1,
+        None if fc1.bias is None else fc1.bias.to(dtype),
+        weight_in(fc2, dtype),
+        None,
+        config=fc1.config,
+        **({"triton_colsum": True} if colsum else {}),
+        **mlp_wgrad_kwargs(fc1, fc2),
+    )
+    if real != padded.shape[0]:
+        out = out[:real]
+    return out, dtype
+
+
+def feed_forward_forward(ops, orig: Callable, colsum: bool = False) -> Callable:
     """diffusers' ``FeedForward.forward`` with fc1, the GELU and fc2 as ``ops.mlp_fp6``; ``orig`` (the stock forward, which
     runs the ``Float6Linear``s) serves the calls the op does not take."""
 
     @functools.wraps(orig)
     def forward(self, hidden_states, *args, **kwargs):
-        global _CALLS
-        fc1, fc2 = self.net[0].proj, self.net[2]
-        if args or kwargs or (fc1.eval_bf16 and not self.training):
+        if args or kwargs:
             return orig(self, hidden_states, *args, **kwargs)
-        x2d, w1, dtype = _compute(hidden_states, fc1)
-        if not taken(hidden_states, dtype) or x2d.shape[0] < fc1.min_tokens:
+        fused = _fused_out(self, ops, hidden_states, colsum)
+        if fused is None:
             return orig(self, hidden_states, *args, **kwargs)
-        if not torch.compiler.is_compiling():
-            _CALLS += 1
-        padded, real = _pad_tokens(x2d, MXFP6_ALIGN)
-        # fc2's bias is added here, outside the op and after the slice, as ``Float6Linear`` adds it
-        out = ops.mlp_fp6(
-            padded,
-            w1,
-            None if fc1.bias is None else fc1.bias.to(dtype),
-            fc2.weight.to(dtype),
-            None,
-            config=fc1.config,
-        )
-        if real != padded.shape[0]:
-            out = out[:real]
+        out, dtype = fused
+        fc2 = self.net[2]
         if fc2.bias is not None:
             out = out + fc2.bias.to(dtype)
         return out.view(*hidden_states.shape[:-1], fc2.out_features)
@@ -226,9 +250,37 @@ def feed_forward_forward(ops, orig: Callable) -> Callable:
     return forward
 
 
-def _bind(module: nn.Module, fn: Callable) -> None:
+def gated_residual_forward(
+    ops, gbr_ops, orig: Callable, colsum: bool = False, backward: str = "triton"
+) -> Callable:
+    """``resid + gate.unsqueeze(1) * ff(hidden_states)`` for a feed-forward ``ff``, with fc2's bias and the gated residual as
+    Turbo's ``gated_bias_residual`` (``fused_gated_residual``): the op's output is saved without the bias, and its backward is
+    one pass for the gradient of the output, of the gate and of the bias. A call that ``mlp_fp6`` or ``gated_bias_residual``
+    does not take is the stock expression."""
+
+    def forward(self, hidden_states, resid, gate):
+        fused = _fused_out(self, ops, hidden_states, colsum)
+        if fused is None:
+            return resid + gate.unsqueeze(1) * orig(self, hidden_states)
+        out, dtype = fused
+        fc2 = self.net[2]
+        out = out.view(*hidden_states.shape[:-1], fc2.out_features)
+        bias = None if fc2.bias is None else fc2.bias.to(dtype)
+        error = fwd._shape_error(gbr_ops, "gated_bias_residual_shape_error", resid, out, gate, bias)
+        if error is not None:
+            return resid + gate.unsqueeze(1) * (out if bias is None else out + bias)
+        return gbr_ops.gated_bias_residual(resid, out, gate, bias)
+
+    return forward
+
+
+def _bind(module: nn.Module, fn: Callable, gated: Callable = None) -> None:
     # bound: a deepcopy rebinds to the copy's own parameters (the function is stateless)
     module.forward = types.MethodType(fn, module)
+    if (
+        gated is not None
+    ):  # ``fused_gated_residual``: called by the double block's forward (``fused_forwards.gated_ff``)
+        module.gated_residual_forward = types.MethodType(gated, module)
     setattr(module, _FLAG, True)
 
 
@@ -256,15 +308,29 @@ def enable(model: nn.Module) -> Dict[str, int]:
             f"{KEY}: {odd[0]} has another MXFP6 config than {ref_where} (a primus_diffusion_precision.groups "
             f"entry in another mode); the key is all {len(streams)} streams or none"
         )
+    check_glue_keys()
     ops = turbo_ops(KEY, "mlp_fp6")
+    colsum = options.flag(BIAS_COLSUM_KEY, False)
+    if colsum:
+        require_colsum(ops.mlp_fp6, "mlp_fp6")
+    gbr_ops = None
+    if options.flag(GATED_RESIDUAL_KEY, False):
+        gbr_ops = turbo_ops(GATED_RESIDUAL_KEY, "gated_bias_residual", "gated_bias_residual_shape_error")
     from diffusers.models.attention import FeedForward
 
-    forward = feed_forward_forward(ops, FeedForward.forward)
+    forward = feed_forward_forward(ops, FeedForward.forward, colsum)
+    gated = None if gbr_ops is None else gated_residual_forward(ops, gbr_ops, FeedForward.forward, colsum)
     for _, ff in streams:
-        _bind(ff, forward)
+        _bind(ff, forward, gated)
     reset_calls()
     log(
         f"fused Flux MLP: {len(streams)} double-block feed-forwards run Turbo's mlp_fp6 (the MXFP6 linears' config)"
+        + ("; fc1's bias gradient is one Triton column sum (fused_bias_colsum)" if colsum else "")
+        + (
+            "; fc2's bias and the gated residual are Turbo's gated_bias_residual (fused_gated_residual)"
+            if gated
+            else ""
+        )
     )
     return {"feed_forward": len(streams)}
 

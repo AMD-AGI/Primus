@@ -73,6 +73,7 @@ SINGLE = CFG["num_single_layers"]
 DIM, MLP = 256, 1024
 MXFP6 = {PREC: {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_backend": "flydsl_hybrid"}}
 ON = {FLUX: {"fused_single_mlp": True}}
+ON_PACK = {FLUX: {"fused_single_mlp": True, "fused_single_act_pack": True}}
 
 
 def flux(seed=0):
@@ -103,9 +104,10 @@ def turbo_fake(monkeypatch):
         mx.calls.append((tuple(a.shape), tuple(b.shape), trans_a, trans_b, out_dtype, config))
         return (a.t() if trans_a else a) @ (b.t() if trans_b else b)
 
-    def mlp_proj_fp6(x, w1, b1, o, w_o, w_2, b_out=None, config=None):
+    def mlp_proj_fp6(x, w1, b1, o, w_o, w_2, b_out=None, config=None, *, merged_act_pack=False):
         proj_calls.append(
             dict(
+                merged_act_pack=merged_act_pack,
                 x=tuple(x.shape),
                 w1=tuple(w1.shape),
                 b1=None if b1 is None else tuple(b1.shape),
@@ -829,3 +831,94 @@ def test_engine_save_pretrained_and_resume_guard(fresh_options, turbo_fake, tmp_
     loop(make(False), 2, out=out2, save_steps=2, resume=False)
     with pytest.raises(ValueError, match="fused_single_mlp=false, this run has true"):
         loop(make(True), 4, out=out2, resume=True)
+
+
+# ---- fused_single_act_pack: the attention output is packed with the activation's pack --------------------------
+
+
+def test_act_pack_option_is_declared_default_off(fresh_options):
+    models.load_all(strict=True)
+    components.load_all()
+    assert fused_single_mlp.pack_option() is False
+    options.load({FLUX: {"fused_single_act_pack": True}})
+    assert fused_single_mlp.pack_option() is True
+    options.validate()  # declared: no "unknown option" failure
+
+
+def test_the_op_gets_merged_act_pack_only_with_the_key(fresh_options, turbo_fake):
+    proj_calls, _ = turbo_fake
+    plain = build(flux(seed=5), **MXFP6, **ON)
+    out_plain, grads_plain = run(plain)
+    assert len(proj_calls) == SINGLE and not any(call["merged_act_pack"] for call in proj_calls)
+
+    options.reset_for_tests()
+    proj_calls.clear()
+    merged = build(flux(seed=5), **MXFP6, **ON_PACK)
+    out_merged, grads_merged = run(merged)
+    assert len(proj_calls) == SINGLE and all(call["merged_act_pack"] is True for call in proj_calls)
+    assert all(fused_single_mlp.is_bound(b) for b in singles(merged))
+    # the wiring changes nothing else: operands, outputs and gradients are the unmerged run's
+    torch.testing.assert_close(out_merged, out_plain, rtol=0, atol=0)
+    assert grads_merged.keys() == grads_plain.keys()
+    for name, g in grads_merged.items():
+        torch.testing.assert_close(g, grads_plain[name], rtol=0, atol=0, msg=name)
+
+
+def test_the_argument_is_not_passed_without_the_key(fresh_options, turbo_fake):
+    """A Turbo without ``merged_act_pack`` keeps serving every run that does not ask for it."""
+    proj_calls, _ = turbo_fake
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+    fake = ops.mlp_proj_fp6
+
+    def old_turbo(x, w1, b1, o, w_o, w_2, b_out=None, config=None):
+        return fake(x, w1, b1, o, w_o, w_2, b_out, config)
+
+    ops.mlp_proj_fp6 = old_turbo
+    run(build(flux(seed=6), **MXFP6, **ON))
+    assert len(proj_calls) == SINGLE
+
+
+def test_the_pack_key_alone_is_refused_not_ignored(fresh_options, turbo_fake):
+    model = flux()
+    options.load({FLUX: {"fused_single_act_pack": True}, **MXFP6})
+    hook = fused_single_mlp.FusedSingleMlpBuildHook()
+    assert hook.applies(model, None) is True  # so that apply can say why
+    with pytest.raises(
+        ValueError, match=r"fused_single_act_pack needs primus_diffusion_flux\.fused_single_mlp"
+    ):
+        hook.apply(model, None)
+
+
+def test_a_turbo_without_merged_act_pack_is_refused_for_the_key(fresh_options, turbo_fake):
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+    fake = ops.mlp_proj_fp6
+    ops.mlp_proj_fp6 = lambda x, w1, b1, o, w_o, w_2, b_out=None, config=None: fake(
+        x, w1, b1, o, w_o, w_2, b_out, config
+    )
+    model = flux()
+    with pytest.raises(
+        ValueError, match=r"fused_single_act_pack: this Primus-Turbo's mlp_proj_fp6 has no merged_act_pack"
+    ):
+        build(model, **MXFP6, **ON_PACK)
+    assert not any(fused_single_mlp.is_bound(b) for b in singles(model))
+
+
+@pytest.mark.parametrize(
+    "precision, match",
+    [
+        (
+            {"linear": "mxfp6", "mxfp6_backward": "mxfp6", "mxfp6_backend": "flydsl_hybrid"},
+            "mxfp6_backward: mxfp4",
+        ),
+        ({"linear": "mxfp6", "mxfp6_backward": "mxfp4"}, "mxfp6_backend: flydsl_hybrid"),
+        (
+            {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_backend": "flydsl"},
+            "mxfp6_backend: flydsl_hybrid",
+        ),
+    ],
+)
+def test_the_pack_key_needs_the_layouts_the_merged_kernel_writes(fresh_options, turbo_fake, precision, match):
+    model = flux()
+    with pytest.raises(ValueError, match=match):
+        build(model, **{PREC: precision}, **ON_PACK)
+    assert not any(fused_single_mlp.is_bound(b) for b in singles(model))

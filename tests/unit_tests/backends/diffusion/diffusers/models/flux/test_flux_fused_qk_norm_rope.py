@@ -635,21 +635,25 @@ def test_fp32_master_weights_are_cast_to_the_autocast_dtype_for_the_op(monkeypat
         qk._op_dtypes(qkv, bias, *norms, "")
 
 
-def test_trainer_setup_refuses_the_key_with_context_tensor_pipeline_parallelism_and_lora(fresh_options):
+# ``fused_attn_out_bias`` (the double blocks' out-projection biases inside ``gated_residual_adaln``) is refused the same way; its test sits
+# here, after ``test_flux_fused_ops`` in the collection order, because importing the trainer imports the real Primus-Turbo, which
+# ``test_flux_fused_ops::test_turbo_shape_predicate_is_used_only_when_exported_publicly`` must not see
+@pytest.mark.parametrize("key", ["fused_qk_norm_rope", "fused_attn_out_bias"])
+def test_trainer_setup_refuses_the_key_with_context_tensor_pipeline_parallelism_and_lora(fresh_options, key):
     from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
     from tests.unit_tests.backends.diffusion.diffusers.fixtures.trainer_args import (
         _trainer_args,
     )
 
-    options.load({FLUX: {"fused_qk_norm_rope": True}})
-    with pytest.raises(ValueError, match="fused_qk_norm_rope is not supported with context parallelism"):
+    options.load({FLUX: {key: True}})
+    with pytest.raises(ValueError, match=f"{key} is not supported with context parallelism"):
         DiffusersTrainer._validate_run_options(_trainer_args(sp_size=2))
     for axis, name in (("tp_size", "tensor"), ("pp_size", "pipeline")):
-        with pytest.raises(ValueError, match=f"fused_qk_norm_rope is not supported with {name} parallelism"):
+        with pytest.raises(ValueError, match=f"{key} is not supported with {name} parallelism"):
             DiffusersTrainer._validate_run_options(_trainer_args(**{axis: 2}))
     DiffusersTrainer._validate_run_options(_trainer_args())  # the default layout passes
-    options.load({FLUX: {"fused_qk_norm_rope": True}, "primus_diffusion_lora": {"rank": 4}})
-    with pytest.raises(ValueError, match="fused_qk_norm_rope is not supported with LoRA"):
+    options.load({FLUX: {key: True}, "primus_diffusion_lora": {"rank": 4}})
+    with pytest.raises(ValueError, match=f"{key} is not supported with LoRA"):
         DiffusersTrainer._validate_run_options(_trainer_args())
 
 

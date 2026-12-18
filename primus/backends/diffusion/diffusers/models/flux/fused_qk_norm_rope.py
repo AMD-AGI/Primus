@@ -67,6 +67,8 @@ _LOG = logging.getLogger(__name__)
 SECTION = "primus_diffusion_flux"
 KEY = f"{SECTION}.fused_qk_norm_rope"
 TABLES_KEY = f"{SECTION}.fused_qk_norm_rope_tables"
+#: ``(what, key)`` of the out-projections' bias-free outputs (``pre_bias``), for :func:`project_without_bias`'s message
+OUT_PROJ = ("attention out-projection", f"{SECTION}.fused_attn_out_bias")
 options.declare(SECTION, "fused_qk_norm_rope", "fused_qk_norm_rope_tables")  # false / float32
 
 #: the cos / sin table dtypes ``fused_qk_norm_rope_tables`` takes
@@ -103,16 +105,19 @@ def eps_of(norm: nn.RMSNorm) -> float:
 # --- the projection without its bias -----------------------------------------------------------
 
 
-def project_without_bias(linear: nn.Module, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+def project_without_bias(
+    linear: nn.Module, x: torch.Tensor, what: str = "q/k/v projection", key: str = KEY
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """``(linear(x) without its bias, the bias)``, for an op that adds the bias itself. A plain ``nn.Linear`` is
     ``F.linear(x, weight)``; the MXFP6 ``Float6Linear`` exposes ``forward_without_bias`` (its GEMM, bias outside, is the
-    same either way). Anything else is refused: a quantized or wrapped linear computes its own way."""
+    same either way). Anything else is refused: a quantized or wrapped linear computes its own way. ``what`` and ``key``
+    name the linear and the YAML key in the message."""
     if type(linear) is nn.Linear:
         return F.linear(x, linear.weight), linear.bias
     matmul = getattr(type(linear), "forward_without_bias", None)
     if matmul is None:
         raise ValueError(
-            f"{KEY}: the q/k/v projection is {type(linear).__name__}; the fused op takes the output of a plain "
+            f"{key}: the {what} is {type(linear).__name__}; the fused op takes the output of a plain "
             "nn.Linear or the MXFP6 Float6Linear (a bias it adds itself)"
         )
     return matmul(linear, x), linear.bias
@@ -128,6 +133,11 @@ class QKNormRopeAttnProcessor(FluxAttnProcessor):
     (``_attention_backend``, set per instance by ``set_attention_backend``) works unchanged. ``op`` is Turbo's
     ``dit_qk_norm_rope`` (a function, so a deepcopy of the model shares it)."""
 
+    #: the processor takes ``pre_bias`` (``primus_diffusion_flux.fused_attn_out_bias``); the double block's forward checks it
+    #: before it asks for the outputs without the out-projections' biases, because diffusers' attention drops a keyword
+    #: argument that a processor does not take (with a warning), which would add no bias at all
+    PRE_BIAS = True
+
     def __init__(self, op, table_dtype: torch.dtype = torch.float32):
         super().__init__()
         self.op = op
@@ -140,7 +150,12 @@ class QKNormRopeAttnProcessor(FluxAttnProcessor):
         encoder_hidden_states: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         image_rotary_emb=None,
+        pre_bias: bool = False,
     ):
+        """``pre_bias`` (two-stream attention only): return the two out-projections' outputs without their biases, for a
+        caller that adds them itself (``gated_residual_adaln`` with ``bias_img`` / ``bias_txt``)."""
+        if pre_bias and encoder_hidden_states is None:
+            raise ValueError(f"{KEY}: pre_bias is for the two-stream attention (the double blocks)")
         if self._parallel_config is not None:
             raise ValueError(f"{KEY} is not supported with context parallelism")
         if image_rotary_emb is None:
@@ -209,9 +224,16 @@ class QKNormRopeAttnProcessor(FluxAttnProcessor):
                 [encoder_hidden_states.shape[1], hidden_states.shape[1] - encoder_hidden_states.shape[1]],
                 dim=1,
             )
-            hidden_states = attn.to_out[0](hidden_states.contiguous())
-            hidden_states = attn.to_out[1](hidden_states)
-            encoder_hidden_states = attn.to_add_out(encoder_hidden_states.contiguous())
+            if pre_bias:
+                hidden_states = project_without_bias(attn.to_out[0], hidden_states.contiguous(), *OUT_PROJ)[0]
+                hidden_states = attn.to_out[1](hidden_states)
+                encoder_hidden_states = project_without_bias(
+                    attn.to_add_out, encoder_hidden_states.contiguous(), *OUT_PROJ
+                )[0]
+            else:
+                hidden_states = attn.to_out[0](hidden_states.contiguous())
+                hidden_states = attn.to_out[1](hidden_states)
+                encoder_hidden_states = attn.to_add_out(encoder_hidden_states.contiguous())
 
             return hidden_states, encoder_hidden_states
         else:

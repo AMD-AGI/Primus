@@ -13,6 +13,7 @@ from primus.backends.diffusion.diffusers.models.flux import (  # noqa: F401
     fused_ops,
     fused_qkv,
     fused_single_mlp,
+    joint_single,
     model,
     objective,
 )
@@ -25,6 +26,7 @@ for _hook in (
     fused_ops.FusedOpsBuildHook(),
     fused_mlp.FusedMlpBuildHook(),
     fused_single_mlp.FusedSingleMlpBuildHook(),
+    joint_single.JointSingleStreamBuildHook(),
 ):
     if not any(h.name == _hook.name for h in extension_points.model_build_hooks):
         register_model_build_hook(_hook)

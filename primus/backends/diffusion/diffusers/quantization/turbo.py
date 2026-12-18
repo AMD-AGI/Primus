@@ -41,6 +41,7 @@ from primus.backends.diffusion.diffusers.quantization.precision import (
     SECTION,
     Precision,
 )
+from primus.backends.diffusion.diffusers.quantization.wgrad_args import weight_in
 
 Convert = Callable[[nn.Linear], None]
 SECTION = "primus_diffusion_precision"
@@ -144,7 +145,7 @@ def _compute(x: torch.Tensor, linear: nn.Linear):
     """
     dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
     x2d = x.reshape(-1, linear.in_features).to(dtype).contiguous()
-    return x2d, linear.weight.to(dtype), dtype
+    return x2d, weight_in(linear, dtype), dtype
 
 
 def _fp8_linear(x, linear: nn.Linear, config, token_align: int, min_tokens: int = 2):
