@@ -66,7 +66,8 @@ _TANH_BWD_ROUNDS = {}
 
 def tanh_backward_rounds(device) -> bool:
     """Whether bf16 ``aten.tanh_backward`` on ``device`` rounds ``1 - t * t`` to bf16 before the product (else it
-    computes ``g * (1 - t * t)`` in fp32 and rounds once). Probed once per device on one whole 4096-element block."""
+    computes ``g * (1 - t * t)`` in fp32 and rounds once). Probed once per device on one whole 4096-element block.
+    """
     device = torch.device(device)
     rounds = _TANH_BWD_ROUNDS.get(device)
     if rounds is None:
