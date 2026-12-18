@@ -73,6 +73,7 @@ class Collector:
         self.attn_i = {}
         self.dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else \
             torch.device("cpu")
+        from primus.backends.diffusion.models.flux.layers import DoubleStreamBlock, SingleStreamBlock
         from primus.backends.diffusion.numbug_flux import clean
 
         for name, m in model.named_modules():
@@ -83,7 +84,8 @@ class Collector:
                 self.handles.append(m.register_forward_hook(self._lin_hook(n)))
             elif isinstance(m, (torch.nn.LayerNorm, torch.nn.RMSNorm)):
                 self.handles.append(m.register_forward_pre_hook(self._norm_hook(n)))
-            elif cls in ("DoubleStreamBlock", "SingleStreamBlock"):
+            elif isinstance(m, (DoubleStreamBlock, SingleStreamBlock)):  # FSDP2 subclasses them (FSDPDoubleStreamBlock)
+                cls = "DoubleStreamBlock" if isinstance(m, DoubleStreamBlock) else "SingleStreamBlock"
                 self.handles.append(m.register_forward_hook(self._block_hook(n, cls)))
                 self.handles.append(m.register_forward_pre_hook(self._block_pre(n)))
 
