@@ -9,7 +9,11 @@
 #   * iterations NUMBUG_LOG_ITERS (1,1000): per-call log (type, backend, M N K, scheme pieces, sign-vector hashes)
 #     -> calls_it<N>.json, validated by scheme2.check_step (hard fail on missing / wrong scheme / wrong count)
 #   * NUMBUG_PROBE=1: every NUMBUG_PROBE_EVERY (250) iterations the in-situ bias probe on the live tensors of every FP8
-#     GEMM of layers 0, L/2, L-1 -> probe.jsonl
+#     GEMM of layers 0, L/2, L-1 -> probe.jsonl; with PRIMUS_GPTOSS_FP8_ATTN also every product of their FP8 core
+#     attention (QK, PV, Psum, dP, dV, dK, dQ: primus_turbo/triton/attention/fp8_attn_probe.py, records kind "attn")
+#   * FP8 core attention census (PRIMUS_GPTOSS_FP8_ATTN): the layers whose attention must run FP8 -> scheme2.ATTN_EXPECT;
+#     every call's per-product scheme (scheme2.record_attn: a call off the arm's scheme fails at once under COUNT);
+#     on the logged iterations calls_it<N>.json "attn_calls", checked by check_step (missing / extra / plain call)
 #   * every NUMBUG_EVERY steps (and the last): expert-load histogram per MoE layer -> router.jsonl; every step the
 #     load-balancing aux loss (Megatron aux-loss tracker, mean over layers) -> steps.jsonl "aux_lb"
 #   * manifest.txt at start: scheme, per-GEMM backend / scheme table, md5 of the instrumented files, env flags
@@ -51,7 +55,37 @@ INSTR_FILES = [
     "primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp8_impl.py",
     "primus_turbo/gluon/gemm/gemm_fp8blk_kernel.py",
     "primus_turbo/triton/grouped_gemm/grouped_gemm_fp8_kernel.py",
+    "primus_turbo/triton/attention/gptoss_sink_attn_fp8.py",
+    "primus_turbo/triton/attention/fp8_attn_signs.py",
+    "primus_turbo/triton/attention/fp8_attn_probe.py",
 ]
+
+
+def _attn_expect(model):
+    """{layer index: window} of the layers whose core attention must run the FP8 kernels (PRIMUS_GPTOSS_FP8_ATTN =
+    1 / all: every layer, full: full-causal, swa: window), each with the window its PrimusTurboAttention forward
+    passes (layer_window_size, then the sink_sliding_window rule): the census expectation, independent of the
+    dispatch conditions (a layer that silently takes the BF16 path shows up as missing)."""
+    mode = os.environ.get("PRIMUS_GPTOSS_FP8_ATTN", "0")
+    if mode in ("", "0"):
+        return {}
+    from primus_turbo.triton.attention.gptoss_sink_attn import _win
+
+    full, swa = mode in ("1", "all", "full"), mode in ("1", "all", "swa")
+    exp = {}
+    for ch in (model if isinstance(model, list) else [model]):
+        for m in ch.modules():
+            if type(m).__name__ != "PrimusTurboAttention":
+                continue
+            ws = getattr(m, "layer_window_size", None) or (-1, -1)
+            if (getattr(m, "use_sink_attention", False) and getattr(m, "sinks", None) is not None
+                    and getattr(m, "sink_sliding_window", 0) > 0):
+                if not getattr(m, "sink_window_even_layers_only", True) or (m.layer_number - 1) % 2 == 0:
+                    ws = (m.sink_sliding_window, 0)
+            w = _win(ws)
+            if (w >= 0 and swa) or (w < 0 and full):
+                exp[m.layer_number - 1] = w
+    return exp
 
 
 def _manifest(s2, args):
@@ -89,6 +123,10 @@ def _manifest(s2, args):
         from primus_turbo.triton.attention import fp8_attn_signs as fas
         L += [f"  core attention FP8 e4m3 gptoss_sink_attn_fp8 layers={fa8} scheme {fas.SCHEME} "
               f"(A4_SCHEME={os.environ.get('A4_SCHEME', '(GEMM scheme)')}) ds_row={int(fas.DS_ROW)} qk_sign={int(fas.QK_SIG)}",
+              f"    products: fwd QK (single), PV + Psum (chained); bwd QK_dkdv / dP_dkdv / QK_dq / dP_dq (single), "
+              f"dV / dK / dQ (chained); census: scheme2.record_attn / check_attn; probe: fp8_attn_probe "
+              f"(S_p={os.environ.get('NUMBUG_ATTN_PROBE_S', '2048')}, layers {sorted({0, args.num_layers // 2, args.num_layers - 1})} "
+              f"when NUMBUG_PROBE=1)",
               "  BF16: router gate, output layer / lm_head (lm_head_fp8 patch off), embeddings", ""]
     L += ["md5 of instrumented files:"]
     for f in INSTR_FILES:
@@ -479,6 +517,10 @@ def patch_numbug(ctx: PatchContext):
                            f"weight keys {'per step' if getattr(s2, 'WKEY_STEP', False) else 'per call'}")
             if INSTR:
                 add_router_hooks(model)
+            if hasattr(s2, "ATTN_EXPECT"):  # FP8 core attention census: the layers that must call the FP8 kernels
+                s2.ATTN_EXPECT["layers"] = _attn_expect(model)
+                log_rank_0(f"[numbug] FP8 attention census: {len(s2.ATTN_EXPECT['layers'])} layers expected "
+                           f"{sorted(s2.ATTN_EXPECT['layers'].items())}")
             _e5_init = os.environ.get("E5_INIT_FROM", "")
             if _e5_init:
                 # gate 2: load the GB300 step-0 weights (converted to this model's parameter names), then refresh
@@ -695,7 +737,7 @@ def patch_numbug(ctx: PatchContext):
             st["hashes"][it] = cur
             with _wopen(os.path.join(OUT, f"calls_it{it}.json"), "w") as f:
                 json.dump({"iteration": it, "scheme": s2.SCHEME or "plain", "errors": errs, "summary": summ,
-                           "calls": calls}, f, indent=0)
+                           "calls": calls, "attn_calls": s2.LOG.get("attn", [])}, f, indent=0)
             log_rank_0(f"[numbug] call log iteration {it}: {summ} errors={errs}")
             if errs and s2.COUNT:
                 raise RuntimeError(f"numbug coverage check failed at iteration {it}: {errs}")
@@ -705,6 +747,17 @@ def patch_numbug(ctx: PatchContext):
                 for r in s2.PROBE["out"]:
                     f.write(json.dumps(dict(iteration=it, **r)) + "\n")
             for r in s2.PROBE["out"]:
+                if r.get("kind") == "attn":  # FP8 attention products (fp8_attn_probe)
+                    if "error" in r:
+                        log_rank_0(f"[numbug] probe it {it} L{r['layer']} attention ERROR {r['error']}")
+                        continue
+                    _k, _p = r["kernel"], r["plain_rerun"]
+                    _kp = f" kappa {r['kappa']['bias']:.2e} (z {r['kappa']['z']:+.2f})" if "kappa" in r else ""
+                    log_rank_0(f"[numbug] probe it {it} L{r['layer']} attn {r['gemm']} {r['type']} K={r['K']} "
+                               f"{r['product_scheme']}({r['scheme']}) bias {_k['bias']:.3e} z {_k['z_tile']:+.2f} "
+                               f"snr {_k['snr_db']:.1f} | plain bias {_p['bias']:.3e} z {_p['z_tile']:+.2f}{_kp} "
+                               f"-> {r['verdict']} repro {'ok' if r['repro']['ok'] else r['repro']}")
+                    continue
                 log_rank_0(f"[numbug] probe it {it} L{r['layer']} {r['gemm']} {r['type']} K={r['K']} kernel({r['scheme']}) "
                            f"bias {r['kernel']['bias']:.3e} below {r['kernel']['below']:.3f} snr {r['kernel']['snr_db']:.1f} | "
                            f"plain bias {r['plain_rerun']['bias']:.3e}")
