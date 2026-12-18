@@ -189,7 +189,12 @@ class MuseSparkTransformerConfig(TransformerConfig):
             self.window_size_is_hf_sliding_window = False
         super().__post_init__()
         # After the base __post_init__, which fills kv_channels (hidden / heads) when unset.
-        # HF: q = qk_norm(q) * qk_scale_factor, scores * head_dim**-0.5.
+        # HF: q = qk_norm(q) * qk_scale_factor, scores * head_dim**-0.5. Both factors are folded
+        # into the kernel's softmax_scale, applied to the fp32 score accumulator: the same math
+        # as HF (and torchtitan's MuseSparkAttention, ``scale_query_by``). HF also rounds
+        # q * qk_scale_factor to bf16 before RoPE, an extra zero-mean rounding of each query
+        # element (<= 2**-9 relative) that Primus skips; torchtitan's compiled region skips it
+        # too. Rounding noise, not a bias: the scale is not split to reproduce it.
         derived = self.qk_scale_factor / math.sqrt(self.kv_channels)
         if self.softmax_scale is None or self.softmax_scale == self.derived_softmax_scale:
             self.softmax_scale = derived  # unset, or a value derived before (maybe stale)
