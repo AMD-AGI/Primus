@@ -53,15 +53,24 @@ NUMERICS:
   linears, so the separate bias pass and the autograd column sum of the bias gradient go. The bias is then
   added to the GEMM's BF16 output inside the op, which is what the MX linear's own add computes.
 
+  The cos/sin tables reach the blocks in FP32, as diffusers' ``FluxPosEmbed`` builds them: AutoModel's
+  diffusion recipe sets ``cast_forward_inputs=False`` in its FSDP2 mixed-precision policy, so nothing casts
+  them. The op takes FP32 tables, but Primus-Turbo runs the op's FlyDSL backward (gfx950) only for BF16
+  tables and the Triton backward otherwise. With ``flux_qk_rope_bf16_tables`` the processor hands the op
+  the tables rounded to BF16 (``bf16_tables``), so the FlyDSL backward can run. RoPE then rotates by cos
+  and sin rounded to BF16, which moves the outputs and gradients within the BF16 noise of diffusers' block
+  (the block tests check both table dtypes). Calls the op does not take keep diffusers' FP32 tables.
+
 Settings (module config, ``primus_perf:`` section):
     flux_fused_qk_norm_rope: false    apply this patch
     flux_qkv_bias_in_op: false        MX QKV projections: the op adds their biases (needs the above)
+    flux_qk_rope_bf16_tables: false   hand the op BF16 cos/sin tables (needs flux_fused_qk_norm_rope)
 """
 from __future__ import annotations
 
 import functools
 import logging
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
@@ -81,6 +90,61 @@ def is_enabled() -> bool:
 
 def bias_in_op_enabled() -> bool:
     return options.flag(f"{_SECTION}.flux_qkv_bias_in_op")
+
+
+def rope_bf16_tables_enabled() -> bool:
+    return options.flag(f"{_SECTION}.flux_qk_rope_bf16_tables")
+
+
+# The FP32 tables last cast by ``bf16_tables`` in eager mode: (cos, sin, key, cos in BF16, sin in BF16).
+_bf16_cache: Optional[tuple] = None
+
+
+def _cacheable(cos: torch.Tensor, sin: torch.Tensor) -> bool:
+    """Whether a cast of these tables may be kept for later calls: plain tensors without gradients, outside
+    inference mode, and not inference tensors (which have no version counter)."""
+    return (
+        type(cos) is torch.Tensor
+        and type(sin) is torch.Tensor
+        and not (cos.requires_grad or sin.requires_grad)
+        and not torch.is_inference_mode_enabled()
+        and not (cos.is_inference() or sin.is_inference())
+    )
+
+
+def _cache_key(cos: torch.Tensor, sin: torch.Tensor) -> tuple:
+    """What must match for a kept cast to stand for these tables, besides their identity: their version
+    counters (an in-place change bumps them), storage, shape, strides, dtype and device, and the stream."""
+
+    def key(t):
+        return t._version, t.data_ptr(), tuple(t.shape), t.stride(), t.dtype, t.device
+
+    stream = torch.cuda.current_stream(cos.device).cuda_stream if cos.is_cuda else None
+    return key(cos), key(sin), stream
+
+
+def bf16_tables(cos: torch.Tensor, sin: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``cos`` and ``sin`` in BF16, for ``flux_qk_rope_bf16_tables``; BF16 tables are returned as they are.
+
+    Every block of a step gets the same two tables, so in eager mode the last cast is kept, with references
+    to the tables it came from, and returned while the call's tables are those same tensors, unchanged in
+    place, on the same stream. The references keep the tables alive, so a new table at a freed table's
+    address cannot match. Compiled code casts on every call instead: the cast is then a small kernel in
+    the block's graph, while a cache read from compiled code would make Dynamo guard on tensors that change
+    every step, and keeping it out of the graph would break the block's graph on every call.
+    """
+    global _bf16_cache
+    if cos.dtype == torch.bfloat16 and sin.dtype == torch.bfloat16:
+        return cos, sin
+    if torch.compiler.is_compiling() or not _cacheable(cos, sin):
+        return cos.to(torch.bfloat16), sin.to(torch.bfloat16)
+    key = _cache_key(cos, sin)
+    cached = _bf16_cache
+    if cached is not None and cached[0] is cos and cached[1] is sin and cached[2] == key:
+        return cached[3], cached[4]
+    cos16, sin16 = cos.to(torch.bfloat16), sin.to(torch.bfloat16)
+    _bf16_cache = (cos, sin, key, cos16, sin16)
+    return cos16, sin16
 
 
 def _describe(t) -> str:
@@ -121,7 +185,9 @@ def fused_eps_reason(attn, hidden_states, encoder_hidden_states, image_rotary_em
     if not isinstance(image_rotary_emb, (tuple, list)) or len(image_rotary_emb) != 2:
         return None, ("rotary_not_pair", f"image_rotary_emb is {_describe(image_rotary_emb)}")
     cos, sin = image_rotary_emb
-    # FSDP2's mixed precision casts the block inputs, these tables included, to BF16.
+    # FP32 under AutoModel's diffusion recipe, whose FSDP2 policy leaves the block inputs uncast
+    # (cast_forward_inputs=False). Primus-Turbo runs the op's FlyDSL backward only for BF16 tables, which
+    # flux_qk_rope_bf16_tables hands it; FP32 tables take the Triton backward.
     if cos.dtype not in (torch.float32, torch.bfloat16) or sin.dtype != cos.dtype:
         return None, ("rotary_dtype", f"cos is {_describe(cos)}, sin is {_describe(sin)}")
     if cos.shape != sin.shape or cos.shape[-1] != _HEAD_DIM:
@@ -146,13 +212,20 @@ def fused_eps(attn, hidden_states, encoder_hidden_states, image_rotary_emb) -> O
 
 def install() -> bool:
     """Make every FLUX attention module built from now on use ``PrimusFluxAttnProcessor``. Idempotent;
-    edits no diffusers source. Declines, changing nothing, when diffusers' default processor is not its
+    edits no diffusers source. Declines, changing nothing in diffusers, when diffusers' default processor is not its
     own ``FluxAttnProcessor`` (another patch replaced it, or diffusers builds processors otherwise)."""
     from diffusers.models.transformers.transformer_flux import (
         FluxAttention,
         FluxAttnProcessor,
     )
 
+    from primus.backends.automodel.models.flux.attn_processor import (
+        PrimusFluxAttnProcessor,
+    )
+
+    # Set on every call, so that a later install sees the current settings even when the patch is in place.
+    PrimusFluxAttnProcessor.qkv_bias_in_op = bias_in_op_enabled()
+    PrimusFluxAttnProcessor.rope_bf16_tables = rope_bf16_tables_enabled()
     if getattr(FluxAttention, _PATCHED_ATTR, False):
         return True
     if getattr(FluxAttention, "_default_processor_cls", None) is not FluxAttnProcessor:
@@ -164,12 +237,7 @@ def install() -> bool:
     ops = turbo_ops("PrimusFluxQkNormRope", "dit_qk_norm_rope")
     if ops is None:
         return False
-    from primus.backends.automodel.models.flux.attn_processor import (
-        PrimusFluxAttnProcessor,
-    )
-
     PrimusFluxAttnProcessor.dit_qk_norm_rope = staticmethod(ops.dit_qk_norm_rope)
-    PrimusFluxAttnProcessor.qkv_bias_in_op = bias_in_op_enabled()
     FluxAttention._default_processor_cls = PrimusFluxAttnProcessor
     original_init = FluxAttention.__init__
 
@@ -186,7 +254,17 @@ def install() -> bool:
     setattr(FluxAttention, _PATCHED_ATTR, True)
     logger.info(
         "[PrimusFluxQkNormRope] FLUX attention's q/k RMSNorm, stream concat and RoPE run as Primus-Turbo's "
-        "dit_qk_norm_rope (fused QKV projections only; the op adds the QKV biases and returns their gradients)%s.",
-        "; MX QKV projections run bias-free, the op adds their biases" if PrimusFluxAttnProcessor.qkv_bias_in_op else "",
+        "dit_qk_norm_rope (fused QKV projections only; the op adds the QKV biases and returns their "
+        "gradients)%s%s.",
+        (
+            "; MX QKV projections run bias-free, the op adds their biases"
+            if PrimusFluxAttnProcessor.qkv_bias_in_op
+            else ""
+        ),
+        (
+            "; the op takes the cos/sin tables cast to BF16 (primus_perf.flux_qk_rope_bf16_tables)"
+            if PrimusFluxAttnProcessor.rope_bf16_tables
+            else ""
+        ),
     )
     return True

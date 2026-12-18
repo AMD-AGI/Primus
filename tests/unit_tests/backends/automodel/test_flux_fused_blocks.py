@@ -23,6 +23,9 @@ WHAT THESE ARE DEFENDING:
   A QKV projection that a low-precision swap replaced runs its own forward, its bias included, so the
   q/k op must not add that bias again.
 
+  Training hands the blocks FP32 rotary tables. The q/k op must take them as they are, and in BF16 with
+  ``flux_qk_rope_bf16_tables``, the one table dtype for which Primus-Turbo runs the op's FlyDSL backward.
+
 The ops are specialized to the training's layout (hidden size 3072, head dim 128, token counts in
 multiples of 256), so the tests run one block of it on a small batch. They need a GPU, Primus-Turbo
 with the ops above and the diffusers forwards the patches re-implement, and skip elsewhere. The ops
@@ -137,14 +140,15 @@ def calls(monkeypatch):
     return counts
 
 
-def _tables(s_txt):
+def _tables(s_txt, dtype=BF16):
     ids = torch.zeros(s_txt + S_IMG, 3)
     side = int(S_IMG**0.5)
     ids[s_txt:, 1] = torch.arange(S_IMG) // side
     ids[s_txt:, 2] = torch.arange(S_IMG) % side
     cos, sin = transformer_flux.FluxPosEmbed(theta=10000, axes_dim=[16, 56, 56])(ids.to(DEV))
-    # FSDP2's mixed precision passes the tables to the blocks in BF16.
-    return cos.to(BF16), sin.to(BF16)
+    # FluxPosEmbed builds FP32 tables, and AutoModel's FSDP2 policy leaves the block inputs uncast, so
+    # training hands the blocks FP32 tables (test_fp32_rotary_tables). The other tests round them to BF16.
+    return cos.to(dtype), sin.to(dtype)
 
 
 def _block(cls):
@@ -190,11 +194,12 @@ def _inputs(s_txt, gen):
     return inputs, upstream, _tables(s_txt)
 
 
-def _run(block, dtype, inputs, upstream, rope):
-    """Outputs, input gradients and parameter gradients of a copy of ``block`` run in ``dtype``."""
+def _run(block, dtype, inputs, upstream, rope, rope_dtype=None):
+    """Outputs, input gradients and parameter gradients of a copy of ``block`` run in ``dtype``, with the
+    rotary tables in ``rope_dtype`` (default ``dtype``)."""
     block = copy.deepcopy(block).to(dtype)
     leaves = [t.detach().to(dtype).requires_grad_() for t in inputs]
-    outs = block(*leaves, image_rotary_emb=tuple(t.to(dtype) for t in rope))
+    outs = block(*leaves, image_rotary_emb=tuple(t.to(rope_dtype or dtype) for t in rope))
     torch.autograd.backward(outs, [u.to(o.dtype) for u, o in zip(upstream, outs)])
     grads = {n: p.grad for n, p in block.named_parameters() if p.grad is not None}
     return [o.detach() for o in outs], [t.grad for t in leaves], grads
@@ -275,6 +280,41 @@ def test_swapped_qkv_projections(block_cls, patches, calls, gen):
     assert patches.qk_norm_rope.install()
     _compare(_run(_installed_processor(block), BF16, *args), ref32, ref16)
     assert calls["dit_qk_norm_rope"] == 1
+
+
+@pytest.fixture
+def op_tables(calls, monkeypatch):
+    """The dtype of the cos table each call of ``dit_qk_norm_rope`` got. Set before the installs."""
+    import primus_turbo.pytorch.ops as ops
+
+    seen = {"cos": []}
+
+    def recorded(*args, _real=ops.dit_qk_norm_rope, **kwargs):
+        seen["cos"].append(args[3].dtype)
+        return _real(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "dit_qk_norm_rope", recorded)
+    return seen
+
+
+@pytest.mark.parametrize("bf16_tables", [False, True])
+@pytest.mark.parametrize("block_cls", ["FluxSingleTransformerBlock", "FluxTransformerBlock"])
+def test_fp32_rotary_tables(block_cls, bf16_tables, patches, calls, op_tables, set_option, gen):
+    """FP32 tables, as training's blocks get them: the op takes them as they are, or in BF16 with
+    ``flux_qk_rope_bf16_tables``, which lets its FlyDSL backward run on gfx950. The block matches diffusers'
+    either way. The test checks that Primus hands the op BF16 tables; which backward Primus-Turbo then runs
+    is its own choice and is checked by timing, not here."""
+    block = _block(getattr(transformer_flux, block_cls))
+    inputs, upstream, _ = _inputs(256, gen)
+    rope = _tables(256, torch.float32)
+    ref32 = _run(block, torch.float32, inputs, upstream, rope)
+    ref16 = _run(block, BF16, inputs, upstream, rope)
+    set_option("primus_perf.flux_qk_rope_bf16_tables", bf16_tables)
+    assert patches.qk_norm_rope.install()
+    got = _run(_installed_processor(block), BF16, inputs, upstream, rope, rope_dtype=torch.float32)
+    _compare(got, ref32, ref16)
+    assert calls["dit_qk_norm_rope"] == 1
+    assert op_tables["cos"] == [BF16 if bf16_tables else torch.float32]
 
 
 # --- MX QKV projections with the bias in the q/k op (primus_perf.flux_qkv_bias_in_op) ----------------------

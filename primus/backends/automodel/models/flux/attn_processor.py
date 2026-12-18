@@ -23,7 +23,10 @@ from primus.backends.automodel.models.flux.plain_modules import (
     is_mx_linear,
     is_plain_linear,
 )
-from primus.backends.automodel.models.flux.qk_norm_rope import fused_eps_reason
+from primus.backends.automodel.models.flux.qk_norm_rope import (
+    bf16_tables,
+    fused_eps_reason,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +60,8 @@ class PrimusFluxAttnProcessor(FluxAttnProcessor):
     dit_qk_norm_rope = None
     # primus_perf.flux_qkv_bias_in_op, set by qk_norm_rope.install(): MX QKV projections run bias-free.
     qkv_bias_in_op = False
+    # primus_perf.flux_qk_rope_bf16_tables, set by qk_norm_rope.install(): the op takes BF16 cos/sin tables.
+    rope_bf16_tables = False
 
     def __call__(
         self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, image_rotary_emb=None
@@ -69,9 +74,15 @@ class PrimusFluxAttnProcessor(FluxAttnProcessor):
             return super().__call__(
                 attn, hidden_states, encoder_hidden_states, attention_mask, image_rotary_emb
             )
-        if "fused" not in _seen:
-            _note("fused", f"hidden_states {tuple(hidden_states.shape)} {hidden_states.dtype}, eps {eps}")
         cos, sin = image_rotary_emb
+        if self.rope_bf16_tables:
+            cos, sin = bf16_tables(cos, sin)
+        if "fused" not in _seen:
+            _note(
+                "fused",
+                f"hidden_states {tuple(hidden_states.shape)} {hidden_states.dtype}, eps {eps}, "
+                f"rotary tables {cos.dtype}",
+            )
         dual = encoder_hidden_states is not None
         projections = [attn.to_qkv] + ([attn.to_added_qkv] if dual else [])
         if all(is_plain_linear(p) for p in projections):
