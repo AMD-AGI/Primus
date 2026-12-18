@@ -1,0 +1,133 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Worker of ``test_tp_compile_cpu.py``: per-block ``torch.compile`` under TP against eager TP, on gloo CPU in fp32.
+
+Two engines are built through the real model-build hooks (TP 270, compile prepare 290, activation checkpointing 300,
+FSDP2 400, compile 500) on the same tiny model with the same seed: one eager, one with ``primus_diffusion_compile``
+(``fullgraph: true``, so a graph break raises). Both run ``STEPS`` optimizer steps on the same samples. The compiled
+run must match the eager run: the loss and the gradient norm of every step, every gradient of step 0 (gathered) and the
+weights after the last step, all within ``RTOL`` of the tensor's own scale (the existing TP CPU band, ``tp_worker.RTOL``).
+
+Recompiles are counted with dynamo's own counters (``torch._dynamo.utils.counters``; no environment variable): the
+number of graphs after the first step is the number of compiled block classes (Wan and Qwen-Image 1, Flux 2: double and
+single block) and does not grow over the next steps (same shapes, same grad mode).
+"""
+
+import os
+
+import torch
+import torch.distributed as dist
+
+from tests.unit_tests.backends.diffusion.diffusers.distributed import tp_worker as tw
+from tests.unit_tests.backends.diffusion.diffusers.distributed.dist_worker import (
+    _loss,
+    _sample,
+)
+from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
+
+RTOL = tw.RTOL
+STEPS = 3
+#: compiled block classes per model: one block class in Wan and Qwen-Image, double and single blocks in Flux
+BLOCK_CLASSES = {"wan": 1, "qwen": 1, "flux": 2}
+
+
+def run(rank, world, port, model, backend, ac, tp_degree):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    try:
+        from primus.backends.diffusion.diffusers import components
+        from primus.backends.diffusion.diffusers.distributed.mesh import (
+            build_mesh,
+            resolve_dims,
+        )
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            set_parallel_mesh,
+        )
+
+        components.load_all()
+        pm = build_mesh(resolve_dims(world, tp=tp_degree), "cpu")
+        try:
+            _compile_equals_eager(pm, model, backend, ac)
+        finally:
+            set_parallel_mesh(None)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _train(pm, model, ac, compile_cfg):
+    """The losses, gradient norms, step-0 gradients, final weights and graph counts of a TP engine."""
+    from torch._dynamo.utils import counters
+
+    from primus.backends.diffusion.diffusers.distributed.tp_packed import (
+        TpPackedRowLinear,
+    )
+
+    torch._dynamo.reset()
+    counters.clear()
+    engine = tw._engine(pm, model=model, ac=ac, compile_cfg=compile_cfg)
+    units = [getattr(b, "_checkpoint_wrapped_module", b) for b in engine._base_model().fsdp_wrap_units()]
+    # the compile hook (order 500) replaced each block's call with the compiled one; eager keeps the plain call
+    assert all(getattr(u, "_compiled_call_impl", None) is not None for u in units) == bool(compile_cfg)
+    res = dict(
+        losses=[],
+        norms=[],
+        grads=None,
+        graphs=[],
+        packed=sum(isinstance(m, TpPackedRowLinear) for m in engine.module.modules()),
+    )
+    for step in range(STEPS):
+        engine.optimizer_zero_grad()
+        out = engine.forward_backward_batch(_sample(step * pm.dp_size + pm.dp_rank, model=model), _loss)
+        if step == 0:
+            res["grads"] = {
+                tw._name(n): tw._full(p.grad)
+                for n, p in engine.module.named_parameters()
+                if p.grad is not None
+            }
+        res["norms"].append(engine.optimizer_step())
+        res["losses"].append(out["loss"])
+        res["graphs"].append(counters["stats"]["unique_graphs"])
+    res["params"] = tw._params(engine)
+    res["breaks"] = dict(counters["graph_break"])
+    return res
+
+
+def _compile_equals_eager(pm, model, backend, ac):
+    assert pm.dims.tp > 1
+    eager = _train(pm, model, ac, None)
+    comp = _train(pm, model, ac, {"enable": True, "backend": backend, "fullgraph": True})
+
+    assert eager["graphs"] == [0] * STEPS, eager["graphs"]  # eager: dynamo never ran
+    assert not comp["breaks"], comp["breaks"]  # fullgraph would have raised; no break is counted either
+    # one graph per compiled block class after the first step and no recompile over the next steps
+    assert comp["graphs"] == [BLOCK_CLASSES[model]] * STEPS, ("graphs per step", comp["graphs"])
+    # the Flux case runs the packed row-parallel proj_out (a functional all-reduce) inside the compiled graph
+    want_packed = tm.FLUX_CONFIG["num_single_layers"] if model == "flux" else 0
+    assert comp["packed"] == eager["packed"] == want_packed, (comp["packed"], eager["packed"], want_packed)
+
+    for step, (a, b) in enumerate(zip(comp["losses"], eager["losses"])):
+        assert abs(a - b) <= RTOL * abs(b), ("loss", backend, step, a, b)
+    for step, (a, b) in enumerate(zip(comp["norms"], eager["norms"])):
+        assert abs(a - b) <= RTOL * abs(b), ("gradient norm", backend, step, a, b)
+    # a parameter with no gradient on one side (Qwen: the last block's text stream; eager leaves ``None``, the compiled
+    # backward may return zeros) must have an all-zero gradient on the other
+    for n in set(comp["grads"]) | set(eager["grads"]):
+        g, ref = comp["grads"].get(n), eager["grads"].get(n)
+        if g is None or ref is None:
+            assert float((g if ref is None else ref).abs().max()) == 0.0, (
+                "grad on one side only",
+                backend,
+                n,
+            )
+            continue
+        err = float((g - ref).abs().max())
+        assert err <= RTOL * float(ref.abs().max()) + 1e-12, ("grad", backend, n, err)
+    for n, w in comp["params"].items():
+        ref = eager["params"][n]
+        err = float((w - ref).abs().max())
+        assert err <= RTOL * float(ref.abs().max()) + 1e-12, ("weight", backend, n, err)

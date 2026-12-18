@@ -16,10 +16,12 @@ strictly: a missing module name, a module that is not an ``nn.Linear`` or a dime
 ``tp_size`` raises (AutoModel's strategy applies the plan inside a try block; a plan that does not fit its shapes
 fails at the first forward, not at setup).
 
-Order: attention 100 < quantization 200 < LoRA 250 < context parallelism 260 < **TP 270** < activation checkpointing
-300 < FSDP 400. TP runs before the checkpoint wrapper and FSDP, so FSDP2 shards parameters that are already
-DTensors on the ``tp`` sub-mesh of the same root mesh (the torchtitan 2-D pattern; its gradient divide factor stays the
-data-parallel size because TP gradients are not partial sums over TP).
+Order: attention 100 < quantization 200 < LoRA 250 < context parallelism 260 < **TP 270** < compile prepare 290 <
+activation checkpointing 300 < FSDP 400 < compile 500. TP runs before the checkpoint wrapper and FSDP, so FSDP2 shards
+parameters that are already DTensors on the ``tp`` sub-mesh of the same root mesh (the torchtitan 2-D pattern; its
+gradient divide factor stays the data-parallel size because TP gradients are not partial sums over TP). Compile runs
+last and compiles the blocks in place (torchtitan's order: TP, AC, compile, FSDP; ``nn.Module.compile`` reads the FSDP
+hooks at call time, so the result is the same).
 
 Composition (``validate_tp``, run at setup; every unsupported pair is an explicit refusal, tested one by one):
 
@@ -41,7 +43,10 @@ head sharding         ``heads % tp != 0`` and, with Ulysses, ``(heads / tp) % ul
                       refused (TP peers share one RNG stream); fused QKV projections refused; a QK norm that is not a
                       plain ``nn.RMSNorm`` (a fused across-heads kernel op normalises the local slice only: silently
                       wrong) refused
-compile               explicit ``compile.enable: true`` refused; the policy default is pinned off
+compile               allowed with an explicit ``compile.enable: true`` (per-block, ``fullgraph``; CPU-tested on gloo: the
+                      compiled blocks equal eager for Wan, Qwen-Image and Flux); refused with context parallelism
+                      (``sp_size > 1``), as without TP; the policy default stays pinned off until the 2-GPU smoke
+                      (``perf.policy.COMPILE_TP_DEFAULT_ON``)
 keep_ffn_up_outputs   refused: the selective-AC GEMM count sees DTensor dispatch (not validated)
 model without tp      refused by the capability check (``Capabilities.tp``)
 ====================  ==========================================================================================
@@ -59,7 +64,8 @@ diffusers' ``apply_tensor_parallel`` is never called); ``attn.heads`` stays the 
 head dim from it); the Flux single-block ``proj_out`` is ``TpPackedRowLinear``.
 
 **Status: experimental; no speedup is claimed.** The CPU tests pass; on GPU only tiny random-initialised
-models were run (a 2-rank diagnostic and 20-step trainer smokes); GPU validation at real sizes is pending. See docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md for what was
+models were run (a 2-rank diagnostic and 20-step trainer smokes, compile off); compile under TP is CPU-tested only; GPU
+validation at real sizes is pending. See docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md for what was
 and was not tested.
 
 Full activation checkpointing, ``keep_self_attention_outputs``, FSDP2 (zero2 / zero3, HSDP), ``optimizer.impl``
@@ -127,15 +133,14 @@ def validate_tp(
             "through the TP-wrapped model has no test; set every_n_steps: 0"
         )
     from primus.backends.diffusion.diffusers.compile.config import (
-        SECTION,
         CompileConfig,
+        check_context_parallel,
     )
 
+    # Compile composes with TP (per-block compile of the DTensor blocks; hook order TP 270 < prepare 290 < AC 300 < FSDP 400
+    # < compile 500). TP x CP x compile stays refused by CP's own rule: compile with context parallelism is not validated.
     if CompileConfig.from_options().enable:
-        raise ValueError(
-            f"{where} is refused with {SECTION}.enable: true: per-block compile of DTensor parameters has no "
-            "validation (leave compile off; the performance default is pinned off with TP)"
-        )
+        check_context_parallel(cp)
     from primus.backends.diffusion.diffusers.distributed.selective_ac import (
         KEEP_FFN_UP_KEY,
     )

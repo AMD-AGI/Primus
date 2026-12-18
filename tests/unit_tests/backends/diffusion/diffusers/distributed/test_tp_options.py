@@ -178,10 +178,47 @@ def test_the_trainer_accepts_a_non_deterministic_attention_under_tp():
         trainer._validate_tp(args)
 
 
-def test_tp_refuses_explicit_compile():
+def test_tp_accepts_explicit_compile():
+    """Compile composes with TP (CPU equivalence: ``test_tp_compile_cpu.py``)."""
     _load(primus_diffusion_compile={"enable": True})
-    with pytest.raises(ValueError, match="compile"):
-        _ok()
+    _ok()
+    _ok(sharding="zero2")
+
+
+@pytest.mark.parametrize("cp", [2, 4])
+def test_tp_x_cp_x_compile_stays_refused_by_the_context_parallel_rule(cp):
+    """TP does not lift CP's own refusal: compile with context parallelism is not validated."""
+    _load(primus_diffusion_compile={"enable": True})
+    with pytest.raises(ValueError, match="context parallelism"):
+        _ok(cp=cp)
+    _load()  # CP x TP without compile is still accepted
+    _ok(cp=cp)
+
+
+def test_the_trainer_refuses_tp_x_cp_x_compile_and_accepts_tp_x_compile():
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    _load(primus_diffusion_compile={"enable": True})
+    trainer._validate_tp(SimpleNamespace(sections={"parallelism": {"tp_size": 2}}))
+    with pytest.raises(ValueError, match="context parallelism"):
+        trainer._validate_tp(SimpleNamespace(sections={"parallelism": {"tp_size": 2, "sp_size": 2}}))
+
+
+def test_tp_with_compile_still_refuses_what_tp_refuses_alone():
+    """Compile does not open the other TP refusals: quantization, LoRA, ddp / zero1, ``keep_ffn_up_outputs``."""
+    _load(
+        primus_diffusion_compile={"enable": True},
+        primus_diffusion_parallel={"activation_checkpointing": True, "keep_ffn_up_outputs": True},
+    )
+    for kw, match in [
+        (dict(quantized=True), "low-precision"),
+        (dict(lora=True), "LoRA"),
+        (dict(sharding="ddp"), "DTensor"),
+        (dict(), "keep_ffn_up_outputs"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            _ok(**kw)
 
 
 def test_tp_refuses_keep_ffn_up_but_allows_keep_attention():
@@ -380,8 +417,27 @@ def test_the_hook_applies_only_with_tp_and_a_mesh(monkeypatch):
 def test_policy_pins_compile_off_under_tp_with_a_reason():
     options.load({"primus_diffusion_perf": {"policy": "performance"}})
     options.validate()
+    assert pp.COMPILE_TP_DEFAULT_ON is False  # flips after the GPU smoke
     item = pp.resolve(pp.Facts(fsdp=True, tp=2), {}).items[pp.K_COMPILE]
-    assert item.value is False and item.source == "pinned" and "tp: not validated" in item.note
+    assert item.value is False and item.source == "pinned" and "COMPILE_TP_DEFAULT_ON" in item.note
+
+
+def test_policy_compile_default_under_tp_follows_the_constant_and_an_explicit_value_wins(monkeypatch):
+    monkeypatch.setattr(pp, "COMPILE_TP_DEFAULT_ON", True)
+    options.load({"primus_diffusion_perf": {"policy": "performance"}})
+    options.validate()
+    item = pp.resolve(pp.Facts(fsdp=True, tp=2), {}).items[pp.K_COMPILE]
+    assert item.value is True and item.source == "policy"
+    assert (
+        pp.resolve(pp.Facts(fsdp=True, tp=2, cp=2), {}).items[pp.K_COMPILE].source == "pinned"
+    )  # CP still pins
+    monkeypatch.setattr(pp, "COMPILE_TP_DEFAULT_ON", False)
+    options.load(
+        {"primus_diffusion_perf": {"policy": "performance"}, "primus_diffusion_compile": {"enable": True}}
+    )
+    options.validate()
+    item = pp.resolve(pp.Facts(fsdp=True, tp=2), {}).items[pp.K_COMPILE]
+    assert item.value is True and item.source == "explicit"
 
 
 def test_the_performance_policy_with_tp2_passes_setup_validation():

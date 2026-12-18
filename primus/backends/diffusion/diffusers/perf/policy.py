@@ -21,6 +21,7 @@ knob                                   ``performance``
 ``optimizer.impl``                     ``auto``: ``local_shard`` under FSDP2, else ``fused``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
 ``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
+                                       under TP (``COMPILE_TP_DEFAULT_ON`` is False until the GPU smoke; an explicit ``true`` is honoured),
                                        under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
                                        when ``keep_ffn_up_outputs`` is set (selective AC cannot see a compiled GEMM) or a quantized linear / fp8 attention
                                        is active (never run under fullgraph; explicit ``true`` still honoured)
@@ -70,6 +71,11 @@ DEFAULT_POLICY = "conservative"
 #: The ``performance`` compile default (per-block compile for CP = 1 under FSDP). It assumes that the model's blocks
 #: compile without graph breaks or recompiles. ``False`` makes ``performance`` resolve ``compile.enable`` to false.
 COMPILE_DEFAULT_ON = True
+
+#: The ``performance`` compile default under TP (``parallelism.tp_size > 1``). An explicit ``compile.enable: true`` works
+#: with TP (CPU-tested: tiny Wan, Qwen-Image and Flux, gloo); the policy default stays pinned off until the 2-GPU smoke
+#: (compile on and off, tiny Wan and Flux, tp 2) passes. Flipping it is the one-line change that lands with that smoke.
+COMPILE_TP_DEFAULT_ON = False
 
 #: The ``performance`` sync-free default. It assumes that a run without a failed safety condition (see
 #: ``_resolve_sync_free``) can keep its step metrics on the device and read them a step late. The default is pinned off while
@@ -298,10 +304,11 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
         reason = None
         if facts.cp > 1:
             reason = f"parallelism.sp_size {facts.cp} > 1: compile is refused with context parallelism"
-        elif facts.tp > 1:
+        elif facts.tp > 1 and not COMPILE_TP_DEFAULT_ON:
             reason = (
-                f"parallelism.tp_size {facts.tp} > 1: tp: not validated (per-block compile of DTensor parameters has "
-                "no evidence; an explicit primus_diffusion_compile.enable: true is refused at setup)"
+                f"parallelism.tp_size {facts.tp} > 1: compile under TP is CPU-tested only (no GPU evidence yet: "
+                "perf.policy.COMPILE_TP_DEFAULT_ON is False); set primus_diffusion_compile.enable: true explicitly "
+                "to compile"
             )
         elif facts.sharding in ("ddp", "zero1"):
             reason = (
