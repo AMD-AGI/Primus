@@ -11,26 +11,31 @@ sharding each rank holds ``[attention slice | MLP slice]``, i.e. one slice of *e
 column range of the weight, so a plain ``Shard(1)`` DTensor would store a permuted layout (wrong full tensors for DCP
 resharding and export). ``TpPackedRowLinear`` therefore keeps the weight whole and unsharded (checkpoint and export are
 the stock layout at every tp), reads this rank's columns of every block in the forward and all-reduces the output
-(forward all-reduce, identity backward). The weight gradient is nonzero only on the local columns: a **partial** gradient
-that ``sync_tp_replicated_grads`` sums over ``tp`` (``_tp_partial_grad_params``). The bias is added after the reduce.
+(forward all-reduce, identity backward; a functional collective, so the block compiles under ``fullgraph``). The weight
+gradient is nonzero only on the local columns: a **partial** gradient that ``sync_tp_replicated_grads`` sums over ``tp``
+(``_tp_partial_grad_params``). The bias is added after the reduce.
 """
 
 import fnmatch
 from typing import Any, Sequence
 
 import torch
-import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 from torch import nn
 
 
 class _ReduceFromTp(torch.autograd.Function):
-    """All-reduce (sum) in the forward, identity in the backward (the gradient of a replicated sum is replicated)."""
+    """All-reduce (sum) in the forward, identity in the backward (the gradient of a replicated sum is replicated).
+
+    The forward is a functional collective (``all_reduce`` + ``wait_tensor``: out of place, no in-place ``dist.all_reduce``
+    on a clone), so ``torch.compile(fullgraph=True)`` traces it as a collective op of the graph under TP. The functional
+    ``all_reduce`` has its own backward (another all-reduce), which is what the QK norm needs and what this packed row
+    output must not have: the backward here is the identity and ``autograd.Function`` runs the forward without autograd.
+    """
 
     @staticmethod
     def forward(ctx, x, group):
-        out = x.contiguous().clone()
-        dist.all_reduce(out, op=dist.ReduceOp.SUM, group=group)
-        return out
+        return funcol.wait_tensor(funcol.all_reduce(x, "sum", group))
 
     @staticmethod
     def backward(ctx, grad):
