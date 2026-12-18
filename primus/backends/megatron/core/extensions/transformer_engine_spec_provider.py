@@ -539,8 +539,15 @@ def _k3_bf16_linear_groups(cfg) -> frozenset:
     raw = getattr(cfg, "turbo_gemm_k3_bf16_linears", None)
     if raw is None:
         return frozenset()
-    names = raw.split(",") if isinstance(raw, str) else list(raw)
-    groups = frozenset(n.strip() for n in names if n and n.strip())
+    if isinstance(raw, str):
+        names = raw.split(",")
+    elif isinstance(raw, (list, tuple)) and all(isinstance(n, str) for n in raw):
+        names = list(raw)
+    else:
+        raise ValueError(
+            f"turbo_gemm_k3_bf16_linears must be a list of group names or a comma-separated string, got {raw!r}"
+        )
+    groups = frozenset(n.strip() for n in names if n.strip())
     unknown = groups - set(_K3_LINEAR_GROUPS)
     if unknown:
         raise ValueError(
@@ -583,12 +590,13 @@ class KimiK3SpecProvider(PrimusTurboSpecProvider):
         if group not in _K3_LINEAR_GROUPS:
             raise ValueError(f"unknown K3 linear group {group!r}; expected one of {_K3_LINEAR_GROUPS}")
         groups = _k3_bf16_linear_groups(self.cfg)
-        if groups and not getattr(self.cfg, "use_turbo_gemm", False):
+        use_turbo_gemm = getattr(self.cfg, "use_turbo_gemm", False)
+        if groups and not use_turbo_gemm:
             warnings.warn(
                 "turbo_gemm_k3_bf16_linears is set but use_turbo_gemm is false: every K3 linear is a TE linear "
                 "already, the setting changes nothing."
             )
-        if not getattr(self.cfg, "use_turbo_gemm", False) or group not in groups:
+        if not use_turbo_gemm or group not in groups:
             return self
         bf16 = copy.copy(self)
         bf16.cfg = copy.copy(self.cfg)

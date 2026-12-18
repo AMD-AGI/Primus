@@ -88,8 +88,9 @@ use_turbo_gemm: false
 # separate add.
 turbo_gemm_wgrad_accum_fusion: null
 # Kimi K3 only: groups of linears that stay on the TE linears while use_turbo_gemm moves the rest to Turbo's GEMMs.
-# "attn" = the KDA and MLA projections, "mlp" = the dense layer's MLP and the shared experts (MTP and the latent
-# projections are in neither group). With fp8_recipe: mxfp8 on gfx1250 TE's autocast is off, so these run BF16;
+# "attn" = the KDA and MLA projections, "mlp" = the dense layer's MLP and the shared experts (MTP's eh_proj and the
+# latent projections are in neither group; the MTP layer's own attention and MLP follow the groups). With
+# fp8_recipe: mxfp8 on gfx1250 TE's autocast is off, so these run BF16;
 # where TE's MXFP8 recipe runs, they run TE MXFP8 instead. A list or a comma-separated string; null / empty keeps
 # every K3 linear on Turbo.
 turbo_gemm_k3_bf16_linears: null
