@@ -47,6 +47,8 @@ def test_compiled_tp_blocks_equal_eager_with_activation_checkpointing(model):
     _spawn(2, model, "aot_eager", ac=True)
 
 
-def test_compiled_tp_blocks_equal_eager_with_data_parallel_fsdp2():
-    """dp_shard 2 x tp 2: FSDP2 gathers 2-D DTensor parameters around the compiled blocks."""
-    _spawn(4, "wan", "aot_eager", ac=True)
+@pytest.mark.parametrize("model", ["wan", "flux"])
+def test_compiled_tp_blocks_equal_eager_with_data_parallel_fsdp2(model):
+    """dp_shard 2 x tp 2: FSDP2 gathers 2-D DTensor parameters around the compiled blocks (Flux also carries the packed
+    single-block partial gradient through the FSDP2 reduce-scatter)."""
+    _spawn(4, model, "aot_eager", ac=True)
