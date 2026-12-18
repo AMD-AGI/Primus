@@ -28,22 +28,39 @@ modules:
         run_name: worldmirror-benchmark-stage1
         logging_steps: 1              # train loss every step (mean over the 8 GPUs)
         eval_steps: ${EVAL_STEPS:10}  # held-out loss every 10 steps
-        eval_batches: 2               # per GPU, so 16 fixed held-out batches
+        eval_total_batches: 16        # the whole fixed held-out list, split over however many GPUs run
         eval_at_start: true           # step-0 baseline
         eval_seed: 1234               # the same 16 held-out batches in every run
         save_steps: ${SAVE_STEPS:1500}  # one checkpoint, at the last step. There is no checkpoint selection.
         save_total_limit: 1
+        # Quality target: the run stops at the first eval that meets it and logs run_stop success.
+        # No value is decided yet, so it is off unless TARGET_METRIC and TARGET_VALUE are set.
+        target_metric: ${TARGET_METRIC:}   # e.g. eval_geometry_score (stage 1), eval_nvs_psnr (stage 2)
+        target_value: ${TARGET_VALUE:}
+        target_mode: ${TARGET_MODE:min}
+        mlperf_logging: ${MLPERF_LOGGING:false}   # writes <output_dir>/mlperf_result.log (needs mlperf-logging)
 
-      # Dynamic sampler: 2 to 24 photos per sample, at most 24 photos per GPU per step.
+      # Fixed input shape: 8 photos per sample at 518x392 (4:3, HyperSim's aspect), so every GPU
+      # takes 24 // 8 = 3 samples per step and the global batch is 3 x GPUs samples, unless
+      # global_batch_size sets it. The held-out
+      # batches use the same shape. FIXED_NUM_VIEWS=0 restores the paper's dynamic sampler
+      # (2 to 24 photos, aspect 0.5 to 2.0, 100k to 250k pixels, at most 24 photos per GPU).
       # Training and held-out data are separate HyperSim volumes (data_prep/split.py --group-by-volume).
       data:
         hypersim_dir: ${HYPERSIM_TRAIN_DIR:}   # required: <split>/train
         val_hypersim_dir: ${HYPERSIM_VAL_DIR:} # required: <split>/val
+        fixed_num_views: ${FIXED_NUM_VIEWS:8}
+        fixed_resolution: [518, 392]           # width, height; multiples of the 14-pixel patch
+        # Samples per optimizer step over all GPUs. Unset: as many as fit in max_images_per_gpu
+        # (24 // 8 = 3 per GPU, so 24 on 8 GPUs). The per-step part (divided by gradient accumulation)
+        # must divide the 384 samples drawn per epoch (data.samples_per_epoch; 400 with the dynamic
+        # sampler): 16, 24, 32, 48, 64, 96, 128, 192 or 384. Startup fails otherwise.
+        global_batch_size: ${GLOBAL_BATCH_SIZE:}
         max_images_per_gpu: 24
         min_num_of_views: 2
         num_workers: 4
-        aspect_ratios: [0.5, 2.0]
-        num_pixels_range: [100000, 250000]
+        aspect_ratios: [0.5, 2.0]              # dynamic sampler only
+        num_pixels_range: [100000, 250000]     # dynamic sampler only
         augment: true
         seed: ${SEED:42}   # photo choice inside each clip and augmentation follow the benchmark seed
 
@@ -55,6 +72,7 @@ modules:
 
       lr_scheduler:
         lr_scheduler_type: worldmirror_cosine
+        lr_schedule_steps: ${LR_SCHEDULE_STEPS:1500}   # fixed schedule length; max_steps is only a cap
         warmup_steps: 0
         eta_min_ratio: 0.1
 
