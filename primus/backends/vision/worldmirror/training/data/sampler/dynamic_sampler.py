@@ -72,6 +72,8 @@ class DynamicBatchSampler(Sampler):
         num_pixels_range=[100000, 250000],
         decay=0.5,
         allview_p=0.2,
+        fixed_view_count: Optional[int] = None,
+        fixed_batch_size: Optional[int] = None,
     ):
         """
         Initializes the dynamic batch sampler.
@@ -87,8 +89,16 @@ class DynamicBatchSampler(Sampler):
             num_pixels_range: List containing [min_pixels, max_pixels] for target resolution sampling.
             decay: Decay parameter for source view sampling weight distribution. Higher values favor more source views.
             allview_p: Probability of using all views as source views (no novel views).
+            fixed_view_count: Draw this many images per sample every step instead of a count in
+                [min_view_size, max_view_size]. The range still bounds the source-view split.
+            fixed_batch_size: Put this many samples in every batch instead of as many as fit in
+                max_img_per_gpu.
         """
+        if fixed_batch_size is not None and int(fixed_batch_size) < 1:
+            raise ValueError(f"fixed_batch_size={fixed_batch_size} must be at least 1")
+        self.fixed_batch_size = int(fixed_batch_size) if fixed_batch_size is not None else None
         self.sampler = sampler
+        self.seed = int(seed)
         self.min_view_size = min_view_size
         self.max_view_size = max_view_size
         self.rng = np.random.default_rng(seed=seed)
@@ -97,7 +107,16 @@ class DynamicBatchSampler(Sampler):
 
         # Uniformly sample from the range of possible image numbers
         # For any image number, the weight is 1.0 (uniform sampling). You can set any different weights here.
-        self.image_num_weights = {num_images: 1.0 for num_images in range(min_view_size, max_view_size + 1)}
+        if fixed_view_count is not None:
+            if not min_view_size <= int(fixed_view_count) <= max_view_size:
+                raise ValueError(
+                    f"fixed_view_count={fixed_view_count} is outside [{min_view_size}, {max_view_size}]"
+                )
+            self.image_num_weights = {int(fixed_view_count): 1.0}
+        else:
+            self.image_num_weights = {
+                num_images: 1.0 for num_images in range(min_view_size, max_view_size + 1)
+            }
 
         # Possible image numbers, e.g., [2, 3, 4, ..., 24]
         self.possible_nums = np.array(
@@ -115,7 +134,7 @@ class DynamicBatchSampler(Sampler):
         self.allview_p = allview_p
 
         # Set the epoch for the sampler
-        self.set_epoch(epoch + seed)
+        self.set_epoch(epoch)
 
     def _sample_source_view_idxs(self, _view_idxs):
         """
@@ -157,13 +176,16 @@ class DynamicBatchSampler(Sampler):
 
     def _batch_size_for(self, view_idxs: int) -> int:
         """Calculate batch_size based on max_img_per_gpu and view count (floor division, minimum 1)."""
+        if self.fixed_batch_size is not None:
+            return self.fixed_batch_size
         bs = int(np.floor(self.max_img_per_gpu / max(1, view_idxs)))
         return max(1, bs)
 
     def set_epoch(self, epoch):
         self.sampler.set_epoch(epoch)
         self.epoch = epoch
-        self.rng = np.random.default_rng(seed=epoch + 777)
+        # Every rank draws the same view count and shape per step, and the draws follow the run seed.
+        self.rng = np.random.default_rng(seed=(self.seed, epoch))
 
     def __iter__(self):
         """

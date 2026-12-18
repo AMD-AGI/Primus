@@ -25,19 +25,37 @@ bash examples/vision/benchmark/prepare_hypersim.sh
 python3 examples/vision/convert_vggt_to_worldmirror.py \
   /path/to/VGGT-1B/model.safetensors /data/vggt_as_worldmirror.safetensors
 
-# 3. One seed, both stages, then the score. Writes $OUT/score.json.
-SEED=1 \
+# 3. One run (random seed), both stages, then the score. Writes $OUT/score.json.
 HYPERSIM_TRAIN_DIR=/data/hypersim_sub20/split/train \
 HYPERSIM_VAL_DIR=/data/hypersim_sub20/split/val \
 PRETRAINED_PATH=/data/vggt_as_worldmirror.safetensors \
-OUT=./output/worldmirror-benchmark/seed1 \
+OUT=./output/worldmirror-benchmark/run1 \
 VISION_BUILD_GSPLAT=1 \
 bash examples/vision/benchmark/run_worldmirror_benchmark.sh
 ```
 
-Change `SEED` for each run. The seed sets the choice of photos inside each training clip, the augmentation and the
-random start of the new modules. It does not change the held-out batches. `STAGE1_STEPS`, `STAGE2_STEPS` and
-`EVAL_STEPS` change the schedule, and so the scores. The defaults in this file are 1500, 400 and 10.
+Each run draws a random seed and logs it (`phase.log`, and `seed` in the MLPerf log); set `SEED` only to repeat a run.
+The seed sets the training data order, the source and target split of each sample (and, with the dynamic sampler,
+the view counts and shapes it draws), the choice of photos
+inside each training clip, the augmentation and the random start of the new modules. It does not change the held-out
+batches. `STAGE1_STEPS`, `STAGE2_STEPS` and `EVAL_STEPS` change the schedule, and so the scores. The defaults in this
+file are 1500, 400 and 10.
+
+**Quality targets and MLPerf logging.** `STAGE1_TARGET` (a geometry score, lower is better) and `STAGE2_TARGET` (a PSNR
+in dB, higher is better) make a stage stop at the first evaluation that meets its target; the step count becomes a cap
+and the learning-rate schedule keeps its full length. The stage writes a `run_stop` row (`success` or `aborted`) to its
+`metrics.jsonl`. A target metric that the evaluation does not produce stops the run at the first evaluation. The
+step-0 baseline evaluation (`eval_at_start`) is only a reference point: it runs before `run_start`, is not in the
+MLPerf log and never counts as meeting the target. `MLPERF_LOGGING=1` also writes `<stage>/mlperf_result.log` in the
+MLPerf Training mllog format (`init_start` .. `run_stop`, `eval_accuracy` with `samples_count`), which needs the
+`mlperf-logging` package; it cannot be combined with `resume_from_checkpoint`. No target value is decided yet
+(section 7). The optimizer events come from the built optimizer: `opt_name`, the AdamW betas and epsilon,
+`opt_base_learning_rate` (the highest group rate, the 2e-4 new-module rate), `opt_adamw_weight_decay` (0.1), and
+`opt_param_groups`, which lists every group with its rate, weight decay and parameter count. `MLPERF_SUBMISSION_ORG`,
+`MLPERF_DIVISION`, `MLPERF_STATUS` and `MLPERF_PLATFORM` set the submission fields (defaults
+`reference_implementation`, `closed`, `onprem` and `<GPUs>xGPU`). With `MLPERF_LOGGING=1` the script also drops the
+host page cache before each stage (`DROP_CACHES`, which needs root and affects every process on the host);
+`cache_clear` is `true` in the log only when that succeeded.
 
 The run script keeps `stage1/metrics.jsonl`, `stage2/metrics.jsonl`, `logs/` and `score.json`. Once `score.json` is
 written it deletes every checkpoint and exported weight; if scoring fails they are kept. Set `KEEP_CHECKPOINTS=1` to
@@ -130,11 +148,27 @@ Held-out rooms are never used for training. They are used for one thing: the eva
 
 Both stages use the same sampler and the same data settings.
 
-- Each sample is a group of **photos of one sub-scene**. The dynamic sampler draws the number of photos per sample
-  from 2 to 24, then fills a GPU batch with `floor(24 / photos)` samples of that photo count (at least 1). All
-  samples in one GPU batch have the same photo count, so a GPU sees at most 24 photos per step. Eight GPUs see
-  about 160 photos per step in total.
-- Photos are resized to an aspect ratio between 0.5 and 2.0 and 100k to 250k pixels, with augmentation.
+- Each sample is a group of **8 photos of one sub-scene** at **518x392** (4:3, the HyperSim aspect), with
+  augmentation. Every image has the same shape, and the held-out batches use it too. The settings are
+  `data.fixed_num_views` (`FIXED_NUM_VIEWS`) and `data.fixed_resolution`.
+- **Global batch size.** `data.global_batch_size` (`GLOBAL_BATCH_SIZE`) is the number of samples per optimizer step
+  over all GPUs; each GPU takes `global_batch_size / (GPUs x gradient_accumulation_steps)` samples per step, which
+  must fit in `max_images_per_gpu` (24 images, so at most 3 samples of 8 photos). Unset, each GPU takes 3 samples, so
+  the global batch is 24 on 8 GPUs. The MLPerf log records it as `global_batch_size`.
+- **Every step is full.** An epoch is 384 samples drawn from the training scenes with replacement
+  (`data.samples_per_epoch`; 400 with the dynamic sampler), split evenly over the GPUs. 384 is 2^7 x 3, so the global
+  batches 16, 24, 32, 48, 64, 96, 128, 192 and 384 divide it (256 does not). On 8 GPUs with the default batch of 24
+  an epoch is 16 full steps. Startup fails if `global_batch_size` does not divide the epoch, so an optimizer step is
+  never short and never crosses an epoch, with or without gradient accumulation; the error lists the batch sizes that
+  work on that setup. Reference convergence points should use batch sizes from that list. Held-out batches do not
+  depend on the global batch size.
+- **Which batch sizes fit.** At 8 photos a GPU holds at most 3 samples, so `global_batch_size` can be at most
+  3 x GPUs x `gradient_accumulation_steps`, and it must be a multiple of GPUs x `gradient_accumulation_steps`. Without
+  accumulation that is 16 or 24 on 8 GPUs, up to 48 on 16, 96 on 32 and 192 on 64. Larger batches need more GPUs or
+  `training.gradient_accumulation_steps` (the shipped configs use 1).
+- `FIXED_NUM_VIEWS=0` switches back to the paper's dynamic sampler: 2 to 24 photos per sample drawn every step,
+  `floor(24 / photos)` samples per GPU (at least 1), an aspect ratio between 0.5 and 2.0 and 100k to 250k pixels.
+  The batch size and the step cost then change from step to step, so there is no single global batch size.
 - About 1 sample in 5 (`allview_p=0.2`) uses every photo as input and has nothing to render. The rest hide some of
   their photos from the model. Those hidden photos are the **target photos**.
   - Stage 1 predicts geometry for all photos of the sample.
@@ -143,10 +177,15 @@ Both stages use the same sampler and the same data settings.
   1e-4 for the backbone and 2e-4 for new modules, with a cosine decay to 0.1x and no warmup. No gradient clipping.
   bf16 autocast, DDP on 8 GPUs.
 
-**Held-out evaluation** runs every 10 steps with no gradients, on **16 fixed batches** (2 per GPU, evaluation seed
-1234) of the held-out volumes. The held-out loader has its own seed (`data.val_seed`, default 1234), so the batches
-are the same at every evaluation and in every run whatever the training seed, and scores compare fairly across steps
-and seeds. The training loss is logged at every step.
+**Held-out evaluation** runs every 10 steps with no gradients, on **one fixed list of 16 batches**
+(`training.eval_total_batches`) of the held-out volumes. Every GPU builds the same list with the held-out loader's own
+seed (`data.val_seed`, default 1234), keeps batches `rank, rank + world, ...` of it, and the metrics are summed over all
+GPUs and divided by 16. Each batch is seeded from its position in the list (`eval_seed + index`, for the Python, NumPy
+and torch random generators), so the random condition flags of a batch are the same whichever GPU runs it;
+`training.eval_condition_flags` can fix them instead.
+The score is therefore the same on 1, 8 or 64 GPUs, at every evaluation and in every run whatever the training seed.
+Evaluation batches whose loss is not finite are counted (`eval_nonfinite_batches`) and an evaluation with any of them
+cannot meet the quality target. The training loss is logged at every step.
 
 ## 3. The two stages
 
@@ -234,7 +273,8 @@ Each run writes every train step and every held-out evaluation to `stage1/metric
 `score_worldmirror.py` also reports a plateau check: the mean of the last 20% of evaluations against the mean of the
 preceding 20%. "Flat" means within 5%. It also reports the mean train loss over the last 200 steps, the number of
 logged steps and evaluations, skipped steps, whether every logged value is finite, and `complete` (the log reaches
-the expected step count). A fresh run in a used output directory moves the old log to `metrics.prev.jsonl`. A
+the expected step count, or the stage stopped at its quality target; `converged_step` and `converged_samples` say
+when). A fresh run in a used output directory moves the old log to `metrics.prev.jsonl`. A
 resumed run appends, and the scorer keeps the last row of any step logged twice.
 
 ## 6. Results
@@ -249,8 +289,12 @@ finite values, `complete`, and the plateau check) say whether the run is usable.
   need more reference runs first, and those runs must be made with `run_worldmirror_benchmark.sh` as shipped. The
   earlier reference runs (next item) used a helper that is not in this repo, so they cannot be reproduced from it
   and must not be used to set a pass line.
+- **Quality target values.** The trainer can stop at a target (`STAGE1_TARGET`, `STAGE2_TARGET`), but the values are
+  not chosen. They should come from reference runs at several batch sizes, as MLPerf reference convergence points.
+- **Fixed shape against the paper's quality.** The paper trains with the dynamic sampler. Whether 8 photos at
+  518x392 reach the same quality is not measured yet, and runs with the two settings are not comparable.
 - **Schedule length.** The scores depend on the schedule. A different `STAGE1_STEPS` gives a different geometry score,
-  so compare runs only with the same steps and `EVAL_STEPS`.
+  so compare runs only with the same steps and `EVAL_STEPS`. The run script sets `LR_SCHEDULE_STEPS` to the step count.
 - **How the reference runs were launched.** Those runs used seed-specific starting weights built with a helper
   outside this repo (the VGGT tensors fixed, the new modules and the Gaussian head drawn from the seed). The run
   script uses the documented loading path instead (`PRETRAINED_PATH` for Stage 1, `PRETRAINED_CKPT` for Stage 2),
