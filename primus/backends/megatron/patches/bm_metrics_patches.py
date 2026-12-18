@@ -416,7 +416,8 @@ def patch_bm_metrics(ctx: PatchContext):
                     continue
                 g = opt.param_groups[gidx[id(sp)]]
                 lr, wd = pre[oi][gidx[id(sp)]][:2]
-                t = stt.get("step", g.get("step", 1))
+                t = g.get("step")  # TE-style group step, advanced before use (TritonFusedAdam / FusedAdam)
+                t = stt.get("step", 1) if t is None else t
                 t = float(t.item() if torch.is_tensor(t) else t)
                 b1, b2 = g["betas"]
                 eps = g["eps"]
@@ -464,7 +465,10 @@ def patch_bm_metrics(ctx: PatchContext):
         args = get_args(ctx)
         L = args.num_layers
         st["layers"] = set(s2.PROBE.get("layers") or {0, L // 2, L - 1})
-        st["arm_gemm"] = "fp8" if getattr(args, "fp8", None) else "bf16"
+        # Primus runs the MXFP8 GEMMs through Turbo (args.fp8 may read None): the numbug MXFP8 arms set NUMBUG_MX_EXPERTS=1
+        fp8 = bool(getattr(args, "fp8", None)) or os.environ.get("NUMBUG_MX_EXPERTS", "0") == "1" \
+            or getattr(args, "fp8_recipe", None) == "mxfp8" and bool(getattr(args, "use_turbo_gemm", False))
+        st["arm_gemm"] = "fp8" if fp8 else "bf16"
         st["stats"] = _stats_fn()
         doA = "A" in PARTS and (A_MODE == "all" or A_MODE == "auto" and st["arm_gemm"] == "bf16")
         n = {"A": 0, "C": 0, "D": 0, "E": 0, "F": 0}
