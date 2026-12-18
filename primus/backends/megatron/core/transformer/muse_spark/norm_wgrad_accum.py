@@ -33,6 +33,9 @@ without a usable ``main_grad`` (no Megatron DDP, FSDP2, CPU) takes the paths abo
 
 import torch
 
+from primus.backends.megatron.core.transformer.muse_spark.centered_norm import (
+    centered_gain,
+)
 from primus.backends.megatron.core.transformer.muse_spark.compiled_norms import (
     centered_norm_bwd_accum_math,
     centered_norm_math,
@@ -85,14 +88,15 @@ class _CenteredNormAccum(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, eps):
-        ctx.save_for_backward(x, weight)
+        gain = centered_gain(weight)  # HF's gain, rounded in the weight's dtype outside the compiled region
+        ctx.save_for_backward(x, weight, gain)
         ctx.eps = eps
-        return compiled(centered_norm_math)(x, weight, eps)
+        return compiled(centered_norm_math)(x, gain, eps)
 
     @staticmethod
     def backward(ctx, g):
-        x, weight = ctx.saved_tensors
-        dx = compiled(centered_norm_bwd_accum_math)(x, weight, g, ctx.eps, _target_now(weight))
+        x, weight, gain = ctx.saved_tensors
+        dx = compiled(centered_norm_bwd_accum_math)(x, gain, g, ctx.eps, _target_now(weight), weight.dtype)
         return dx, hand_over(weight), None
 
 
@@ -102,23 +106,33 @@ class _GatedResidualAccum(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, branch, residual, gate, post_weight, temperature, eps):
-        ctx.save_for_backward(branch, residual, gate, post_weight)
+        post_gain = None if post_weight is None else centered_gain(post_weight)
+        ctx.save_for_backward(branch, residual, gate, post_weight, post_gain)
         ctx.temperature, ctx.eps = temperature, eps
-        return compiled(gated_residual_math)(branch, residual, gate, post_weight, temperature, eps)
+        return compiled(gated_residual_math)(branch, residual, gate, post_gain, temperature, eps)
 
     @staticmethod
     def backward(ctx, g):
-        branch, residual, gate, post_weight = ctx.saved_tensors
+        branch, residual, gate, post_weight, post_gain = ctx.saved_tensors
         post_main = None if post_weight is None else _target_now(post_weight)
         d_branch, d_residual = compiled(gated_residual_bwd_accum_math)(
-            branch, residual, gate, post_weight, g, ctx.temperature, ctx.eps, _target_now(gate), post_main
+            branch,
+            residual,
+            gate,
+            post_gain,
+            g,
+            ctx.temperature,
+            ctx.eps,
+            _target_now(gate),
+            post_main,
+            None if post_weight is None else post_weight.dtype,
         )
         d_post = None if post_weight is None else hand_over(post_weight)
         return d_branch, d_residual, hand_over(gate), d_post, None, None
 
 
 def centered_norm_accum(x, weight, eps):
-    """``compiled(centered_norm_math)(x, weight, eps)``, its weight gradient added into
+    """``compiled(centered_norm_math)(x, centered_gain(weight), eps)``, its weight gradient added into
     ``weight.main_grad``; None when that buffer is not usable (the caller runs its own path)."""
     if not (x.is_cuda and torch.is_grad_enabled() and accum_target(weight) is not None):
         return None
