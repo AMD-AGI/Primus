@@ -49,7 +49,7 @@ sequence parallel     opt-in (``parallelism.tp_sequence_parallel: true``, defaul
                       composes with activation checkpointing, FSDP2 and the TP replica check
 ====================  ==========================================================================================
 
-Sequence parallelism (opt-in, ``parallelism.tp_sequence_parallel: true``; Wan 2.1 / 2.2 T2V): torchtitan's TP + SP layout, see
+Sequence parallelism (opt-in, ``parallelism.tp_sequence_parallel: true``; Wan T2V and I2V): torchtitan's TP + SP layout, see
 ``tp_sp.py`` and ``PrimusWanTransformer.tp_sequence_plan()``. The residual stream between the blocks is sharded on the
 sequence over the TP group; the attention and FFN inputs are all-gathered and the row-parallel outputs reduce-scatter, so the
 norms, modulation and residual adds run on ``S / tp`` tokens and each block moves one all-gather and one reduce-scatter per
@@ -139,8 +139,8 @@ def validate_tp_sequence_parallel(tp: int, cp: int, model_cls: Any = None) -> No
         )
     if model_cls is not None and not supports_sequence_parallel(model_cls):
         raise ValueError(
-            f"{where} is supported for Wan 2.1 / 2.2 T2V only: {getattr(model_cls, '__name__', model_cls)} has no "
-            "tp_sequence_plan()"
+            f"{where} is supported for Wan only (T2V and I2V; per-token TI2V timesteps are refused): "
+            f"{getattr(model_cls, '__name__', model_cls)} has no tp_sequence_plan()"
         )
 
 
@@ -302,6 +302,31 @@ def _has_module(model: Any, name: str) -> bool:
         return False
 
 
+def _check_partial_grad_coverage(model: Any, styles: Any, partial_grad_params: Any) -> None:
+    """Sequence parallelism: in every wrap unit (block), a parameter outside the planned modules (the TP-sharded linears and
+    the all-gathered attention / FFN regions, i.e. the keys of ``styles``) runs on this rank's token shard only, so its
+    gradient is a partial sum over ``tp`` and must be in ``partial_grad_params`` (summed, not averaged, by
+    ``sync_tp_replicated_grads``). Raises on one that is not: a model change that adds such a parameter (an affine
+    ``norm1`` / ``norm3``, a per-block modulation linear) would otherwise train with that gradient scaled by ``1 / tp``,
+    silently."""
+    keys = tuple(styles)
+    partial = set(partial_grad_params)
+    names = {id(m): n for n, m in model.named_modules()}
+    uncovered = []
+    for unit in model.fsdp_wrap_units():
+        base = names[id(unit)]
+        for pname, _ in unit.named_parameters():
+            full = f"{base}.{pname}"
+            if full not in partial and not any(full == k or full.startswith(k + ".") for k in keys):
+                uncovered.append(full)
+    if uncovered:
+        raise ValueError(
+            f"parallelism.tp_sequence_parallel: {type(model).__name__} has parameters in its blocks that see only this rank's "
+            f"tokens and are not in its tp_sequence_plan().partial_grad_params, so their gradient would be averaged instead of "
+            f"summed over the TP group (scaled by 1 / tp): {uncovered[:5]}"
+        )
+
+
 def apply_tp(model: Any, tp_mesh: Any, ulysses: int = 1, sequence_parallel: bool = False) -> Any:
     """Shard the planned linears over ``tp_mesh`` in place; every planned parameter must end up a DTensor. With a
     ``tp_head_plan()``: swap the QK norms to ``TpAcrossHeadsRMSNorm`` and set every attention's ``heads`` to the local
@@ -326,8 +351,8 @@ def apply_tp(model: Any, tp_mesh: Any, ulysses: int = 1, sequence_parallel: bool
         sp_plan = model.tp_sequence_plan() if hasattr(model, "tp_sequence_plan") else None
         if sp_plan is None:
             raise ValueError(
-                f"parallelism.tp_sequence_parallel: true is supported for Wan 2.1 / 2.2 T2V only: "
-                f"{type(model).__name__} has no tp_sequence_plan()"
+                f"parallelism.tp_sequence_parallel: true is supported for Wan only (T2V and I2V; per-token TI2V timesteps "
+                f"are refused): {type(model).__name__} has no tp_sequence_plan()"
             )
         absent = [n for n in sp_plan.styles if not _has_module(model, n)]
         if absent:  # parallelize_module only warns about a key it cannot resolve
@@ -335,6 +360,7 @@ def apply_tp(model: Any, tp_mesh: Any, ulysses: int = 1, sequence_parallel: bool
                 f"the sequence-parallel plan of {type(model).__name__} names modules it does not have: {absent[:5]}"
             )
         styles.update(sp_plan.styles)
+        _check_partial_grad_coverage(model, styles, sp_plan.partial_grad_params)
     parallelize_module(model, tp_mesh, styles)
     if (
         sp_plan is not None
