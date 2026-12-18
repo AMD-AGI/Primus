@@ -144,7 +144,8 @@ def test_zero1_flat_accepts_its_own_options_an_async_checkpoint_and_compile():
     [
         ({}, {"dp_replicate": 2, "world": 4}, "dp_replicate > 1"),
         ({}, {"cp": 2}, "sp_size > 1"),
-        ({"all_gather_backend": "rccl_sdma", "sdma_modules": ["blocks"]}, {}, "has nothing to replace"),
+        ({"all_gather_backend": "rccl_sdma"}, {}, "rccl_sdma needs primus_diffusion_parallel.sdma_modules"),
+        ({"sdma_modules": ["blocks"]}, {}, "would be ignored"),
         ({"param_dtype": "bfloat16"}, {}, "param_dtype"),
         ({"reduce_dtype": "float32"}, {}, "reduce_dtype"),
     ],
@@ -294,14 +295,20 @@ def test_flat_recipe_compose_builds_with_flat_in_the_place_of_fsdp(monkeypatch):
     _setup_checks()  # the sharding rules and the Flux keys' run-option checks accept the combination
 
 
-def test_flat_recipe_compose_still_refuses_the_all_gather_backend_and_the_prequantized_gather():
-    # the recipe's whole key set: the copy-engine all-gather is refused first (the flat buffers are no FSDP2 params)
+def test_flat_recipe_compose_takes_the_all_gather_backend_pair_and_still_refuses_the_prequantized_gather():
+    # the recipe's whole key set: the copy-engine all-gather pair is accepted (sdma_modules is matched against the flat buckets
+    # at the build); the pre-quantized gather is refused, at the trainer's setup and at the sharding rules
     _load_recipe("zero1_flat")
-    with pytest.raises(ValueError, match="all_gather_backend.*has nothing to replace"):
+    with pytest.raises(ValueError, match="mxfp6_prequant_gather.*nothing to attach to"):
         _setup_checks()
-    with pytest.raises(ValueError, match="has nothing to replace"):
+    with pytest.raises(ValueError, match="mxfp6_prequant_gather.*nothing to attach to"):
         _validate()
-    # without it, the pre-quantized gather is refused, at the trainer's setup and at the sharding rules
+    # the pair without the pre-quantized gather passes the setup checks
+    options.reset_for_tests()
+    _load_recipe("zero1_flat", prequant=False)
+    _setup_checks()
+    _validate()
+    # and without the pair the pre-quantized gather is refused all the same
     options.reset_for_tests()
     _load_recipe("zero1_flat", sdma=False)
     with pytest.raises(ValueError, match="mxfp6_prequant_gather.*nothing to attach to"):
