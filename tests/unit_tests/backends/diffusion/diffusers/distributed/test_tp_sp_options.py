@@ -106,7 +106,7 @@ def test_a_model_without_a_sequence_plan_is_refused():
 
     for cls in (tm.TinyQwenImage, PrimusFluxTransformer):
         assert not tp.supports_sequence_parallel(cls)
-        with pytest.raises(ValueError, match="Wan 2.1 / 2.2 T2V only"):
+        with pytest.raises(ValueError, match="supported for Wan only"):
             tp.validate_tp_sequence_parallel(2, 1, cls)
     for cls in (tm.TinyWan, PrimusWan22A14BTransformer):  # both A14B experts are the Wan 2.1 architecture
         assert tp.supports_sequence_parallel(cls)
@@ -117,6 +117,40 @@ def test_apply_tp_refuses_a_model_without_a_plan_before_touching_it():
     with pytest.raises(ValueError, match="no tp_sequence_plan"):
         tp.apply_tp(qwen, SimpleNamespace(size=lambda: 2), sequence_parallel=True)
     assert not any(hasattr(m, "_tp_partial_grad_params") for m in qwen.modules())
+
+
+def _wan_styles(wan):
+    """The styles ``apply_tp`` applies for ``sequence_parallel=True`` (the TP plan, then the sequence plan on top)."""
+    plan = wan.tp_sequence_plan()
+    return {**tp.check_plan(wan, 2, 1), **plan.styles}, plan.partial_grad_params
+
+
+def test_the_wan_plan_covers_every_block_parameter():
+    wan = tm.tiny_wan()
+    styles, partial = _wan_styles(wan)
+    tp._check_partial_grad_coverage(wan, styles, partial)  # the real plan raises nothing
+    dropped = [p for p in partial if p != "blocks.0.scale_shift_table"]
+    with pytest.raises(ValueError, match=r"blocks\.0\.scale_shift_table"):
+        tp._check_partial_grad_coverage(wan, styles, dropped)
+
+
+@pytest.mark.parametrize("variant", ["affine_norm3", "new_block_parameter"])
+def test_apply_tp_refuses_a_block_parameter_the_plan_does_not_sum_before_touching_the_model(variant):
+    """A model change that adds a parameter running on the sharded residual (an affine ``norm3``, a new per-block
+    modulation parameter) would be averaged over ``tp``, silently scaling its gradient by 1 / tp: refused at setup.
+    """
+    wan = tm.tiny_wan()
+    block = wan.blocks[1]
+    dim = block.scale_shift_table.shape[-1]
+    if variant == "affine_norm3":
+        block.norm3 = torch.nn.LayerNorm(dim, elementwise_affine=True)
+        name = "blocks.1.norm3.weight"
+    else:
+        block.extra_modulation = torch.nn.Parameter(torch.zeros(1, 1, dim))
+        name = "blocks.1.extra_modulation"
+    with pytest.raises(ValueError, match=name.replace(".", r"\.")):
+        tp.apply_tp(wan, SimpleNamespace(size=lambda: 2), sequence_parallel=True)
+    assert not any(hasattr(m, "_tp_partial_grad_params") for m in wan.modules())
 
 
 @pytest.mark.parametrize(
@@ -149,7 +183,7 @@ def test_the_trainer_wires_the_refusals():
     with pytest.raises(ValueError, match="context parallelism"):
         trainer._validate_tp(_args(tp_size=2, sp_size=2, tp_sequence_parallel=True))
     for model in ("qwen_image", "flux"):
-        with pytest.raises(ValueError, match="Wan 2.1 / 2.2 T2V only"):
+        with pytest.raises(ValueError, match="supported for Wan only"):
             trainer._validate_tp(_args(model, tp_size=2, tp_sequence_parallel=True))
 
 
