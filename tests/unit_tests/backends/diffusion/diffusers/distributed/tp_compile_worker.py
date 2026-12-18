@@ -19,6 +19,15 @@ single block) and does not grow over the next steps (same shapes, same grad mode
 ``bwd_thread`` runs ``Tensor.backward`` on a fresh thread. On a GPU the autograd engine runs the backward (and with
 activation checkpointing the recompute of every block) on a device thread whose ``contextvars`` context is empty; on CPU
 it runs on the calling thread, so without this the thread-dependent state of torch's config is not exercised.
+
+Accepted recompile (torch 2.16.0a0+rocm10.3, inductor): with activation checkpointing under TP and the backward on another
+thread, step 1 compiles each block class once more (``RECOMPILES_ON_AC_THREAD``). Inductor's pattern matcher
+(``_inductor/pattern_matcher.py:3199`` and ``:3246``) patches ``torch.compiler.config.compile_on_one_rank`` and leaves the
+override set to a ``bool`` on the calling thread; a compiled TP block reads that config (a functional collective on a
+ProcessGroup, in ``_functional_collectives._group_or_group_name``), so dynamo guards on the type of the ContextVar's value. The
+checkpoint recompute runs on the autograd thread, where the override is unset, so the guard fails and the block recompiles
+once. Every other case (no TP, no checkpointing, backward on the calling thread) must not recompile, and the graph count is
+flat from step 2 on in every case.
 """
 
 import contextlib
@@ -39,6 +48,9 @@ RTOL = tw.RTOL
 STEPS = 3
 #: compiled block classes per model: one block class in Wan and Qwen-Image, double and single blocks in Flux
 BLOCK_CLASSES = {"wan": 1, "qwen": 1, "flux": 2}
+#: recompiles per compiled block class accepted in step 1 with activation checkpointing at tp > 1 when the backward runs on
+#: another thread (see the module docstring); every other case accepts none
+RECOMPILES_ON_AC_THREAD = 1
 
 
 @contextlib.contextmanager
@@ -138,8 +150,12 @@ def _compile_equals_eager(pm, model, backend, ac, tp_degree, bwd_thread):
 
     assert eager["graphs"] == [0] * STEPS, eager["graphs"]  # eager: dynamo never ran
     assert not comp["breaks"], comp["breaks"]  # fullgraph would have raised; no break is counted either
-    # one graph per compiled block class after the first step and no recompile over the next steps
-    assert comp["graphs"] == [BLOCK_CLASSES[model]] * STEPS, ("graphs per step", comp["graphs"])
+    # one graph per compiled block class after the first step (the accepted recompile of the module docstring adds at most
+    # one per class, in step 1) and no recompile over the next steps
+    classes = BLOCK_CLASSES[model]
+    budget = RECOMPILES_ON_AC_THREAD if (ac and bwd_thread and tp_degree > 1) else 0
+    assert classes <= comp["graphs"][0] <= classes * (1 + budget), ("graphs per step", budget, comp["graphs"])
+    assert comp["graphs"] == [comp["graphs"][0]] * STEPS, ("graphs per step", budget, comp["graphs"])
     # the Flux case runs the packed row-parallel proj_out (a functional all-reduce) inside the compiled graph
     want_packed = tm.FLUX_CONFIG["num_single_layers"] if model == "flux" else 0
     assert comp["packed"] == eager["packed"] == want_packed, (comp["packed"], eager["packed"], want_packed)
