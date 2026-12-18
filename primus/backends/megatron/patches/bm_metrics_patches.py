@@ -31,6 +31,15 @@
 #      weight sum / sumsq, Adam exp_avg sum / sumsq, exp_avg_sq sum, the step's update (p_new - p_old, p_old rebuilt
 #      from the AdamW formula with the pre-step lr / wd: TE FusedAdam p_new = p_old (1 - lr wd) - lr m^/(sqrt(v^)+eps))
 #      sum / sumsq, and the Adam direction m^/(sqrt(v^)+eps) sumsq.
+#   M  bm_attn.jsonl (layers BM_M_LAYERS, default 0,1,2,8): the attention call's own bf16 q / k / v / sinks and, from
+#      tensor hooks, its dO and the kernel's O / dQ / dK / dV / dsinks; after the step an FP32 fwd + bwd from the same
+#      inputs and the BF16 Triton sink kernel on them (bm_e2e.attn_reference / cmp_attn): gain <y, r>/<r, r> - 1
+#      (tile-clustered SE), additive bias, cos(err, ref), per-head / per-row gain, max |err|; FP8 calls also the e4m3
+#      health of Q / K / V / dO (the call's scales: saturated / underflow fractions, scale lag), P and dS, and the
+#      invariants (normalizer sum(p8)/sum(p) - 1, softmax-gradient identity residual, P_bwd sum, lse fwd vs recompute).
+#   Q  bm_probe.jsonl kind "Q" (FP8 GEMM arms, A layers): MXFP8 1x32-block health of every GEMM operand cast (x: fwd /
+#      wgrad, W: fwd / dgrad, dy: dgrad / wgrad) with Turbo's exponent rule (bm_e2e.mx_health).
+#   A rows also carry the gain vs the FP64 reference (bm_e2e.gain2d, 32x32-tile clusters).
 # bm_step.jsonl: per probe / B step the host time of the hooks and of the finalize (step time: steps.jsonl ms).
 # Priority 89: wraps train_step inside numbug's wrapper (90).
 ###############################################################################
@@ -45,11 +54,18 @@ import torch
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
+from . import bm_e2e
+
 OUT = os.environ.get("NUMBUG_OUT", "")
 EVERY = int(os.environ.get("BM_EVERY", os.environ.get("NUMBUG_PROBE_EVERY", "250")))
 OPT_EVERY = int(os.environ.get("BM_OPT_EVERY", "100"))
 A_MODE = os.environ.get("BM_A", "auto")  # auto: BF16 arm only; all: also the FP8 arms; 0: off
-PARTS = set(os.environ.get("BM_PARTS", "A,B,C,D,E,F,G").split(","))
+PARTS = set(os.environ.get("BM_PARTS", "A,B,C,D,E,F,G,M,Q").split(","))
+M_LAYERS = {int(x) for x in os.environ.get("BM_M_LAYERS", "0,1,2,8").split(",") if x.strip()}
+# M dumps (torch.save of a probed call's inputs / outputs, e.g. for kernel replays): steps (1-based, must be probe steps)
+M_DUMP_STEPS = {int(x) for x in os.environ.get("BM_M_DUMP_STEPS", "").split(",") if x.strip()}
+M_DUMP_LAYERS = {int(x) for x in os.environ.get("BM_M_DUMP_LAYERS", "0").split(",") if x.strip()}
+M_DUMP_DIR = os.environ.get("BM_M_DUMP_DIR", os.path.join(OUT, "l0dump") if OUT else "")
 ATT_Q = int(os.environ.get("BM_ATT_Q", "256"))
 RANK0 = os.environ.get("RANK", "0") == "0"
 CH = 1 << 24
@@ -99,6 +115,11 @@ def _stats_fn():
         mar = ref[m].abs().mean()
         d.update(bias_mean=float(mu), err_rms=float(e.pow(2).mean().sqrt()), z=float(mu / (e.std() / n ** 0.5)),
                  rel_bias=float(mu / mar), mean_abs_ref=float(mar))
+        try:
+            gd = bm_e2e.gain2d(out.to(torch.float64), ref)
+            d.update(gain=gd.get("gain"), gain_se=gd.get("gain_se"), gain_z=gd.get("gain_z"), cos_er=gd.get("cos_er"))
+        except Exception as e_:  # noqa: BLE001
+            d["gain_error"] = repr(e_)[:120]
         return d
     return st
 
@@ -115,7 +136,8 @@ def patch_bm_metrics(ctx: PatchContext):
     import megatron.training.training as mt
 
     orig = mt.train_step
-    st = {"first": True, "active": False, "mb": 0, "rec": [], "mom": [], "pend": [], "errs": set(), "hook_s": 0.0}
+    st = {"first": True, "active": False, "mb": 0, "rec": [], "mom": [], "pend": [], "errs": set(), "hook_s": 0.0,
+          "mrec": [], "m_done": set(), "cur_layer": None}
     os.makedirs(OUT, exist_ok=True)
 
     def wr(fname, rec):
@@ -148,6 +170,17 @@ def patch_bm_metrics(ctx: PatchContext):
         s, n = _mom(t)
         st["mom"].append((layer, key, n, s))
 
+    # ---------------- Q: MXFP8 health of the GEMM operand casts (FP8 GEMM arms) ----------------
+    def qrec(layer, name, tensor, uses):
+        if "Q" not in PARTS or st.get("arm_gemm") != "fp8":
+            return
+        for use, x, dim in uses:
+            try:
+                st["rec"].append(dict(kind="Q", layer=int(layer), gemm=name, tensor=tensor, use=use,
+                                      shape=list(x.shape), dim=int(dim), **bm_e2e.mx_health(x, dim)))
+            except Exception as e:  # noqa: BLE001
+                err("q_" + name, e)
+
     # ---------------- A: GEMM vs FP64 of the module's BF16 operands ----------------
     def emit(layer, name, gtype, kind, kernel, ref, **kw):
         # same layout as numbug probe.jsonl rows (kind dense / grouped, type, layer, gemm, K, kernel = stats)
@@ -170,17 +203,23 @@ def patch_bm_metrics(ctx: PatchContext):
                 ref = ref + b[:C].double()
             emit(layer, name, "fwd", "dense", y2[:R, :C], ref, K=int(x2.shape[1]), M=int(x2.shape[0]),
                  N=int(W.shape[0]), bias_in_output=bool(fused))
+            qrec(layer, name, "x", (("fwd", x2, -1), ("wgrad", x2, 0)))
+            qrec(layer, name, "w", (("fwd", W, -1), ("dgrad", W, 0)))
             Cw = min(512, x2.shape[1])
             slot = {"x": x2[:, :Cw].clone(), "dy": None}
 
             def gy(g):
+                t0 = time.time()
                 try:
                     if g is not None:
                         g2 = g.detach().reshape(-1, g.shape[-1])
                         slot["dy"] = g2[:, :256].clone()
                         slot["dyr"] = g2[:256].clone()
+                        with torch.no_grad():
+                            qrec(layer, name, "dy", (("dgrad", g2, -1), ("wgrad", g2, 0)))
                 except Exception as e:  # noqa: BLE001
                     err("a_dense_dy", e)
+                st["hook_s"] += time.time() - t0
 
             def gx(g):
                 t0 = time.time()
@@ -228,16 +267,22 @@ def patch_bm_metrics(ctx: PatchContext):
                 ref = ref + getattr(m_, f"bias{g}")[:C].double()
             emit(layer, name, "fwd", "grouped", y2[offs[g]:offs[g] + n0, :C], ref, K=int(x2.shape[1]),
                  M=int(x2.shape[0]), N=int(Wg(g).shape[0]), group=g, rows=n0, bias_in_output=post)
+            qrec(layer, name, "x", (("fwd", x2, -1), ("wgrad", x2, 0)))
+            qrec(layer, name, "w", (("fwd", W, -1 if nk else 1), ("dgrad", W, 1 if nk else -1)))
             slot = {"x": x2[:, :256].clone(), "offs": offs, "g": g, "n0": n0, "nk": nk}
 
             def gy(gr):
+                t0 = time.time()
                 try:
                     if gr is not None:
                         g2 = gr.detach()
                         slot["dy"] = g2[:, :256].clone()
                         slot["dyr"] = g2[offs[g]:offs[g] + n0].clone()
+                        with torch.no_grad():
+                            qrec(layer, name, "dy", (("dgrad", g2, -1), ("wgrad", g2, 0)))
                 except Exception as e:  # noqa: BLE001
                     err("a_grouped_dy", e)
+                st["hook_s"] += time.time() - t0
 
             def gx(gr):
                 t0 = time.time()
@@ -362,6 +407,135 @@ def patch_bm_metrics(ctx: PatchContext):
                                   _full=(fs, fn)))
         return d_attn
 
+    # ---------------- M: attention end-to-end vs an unquantized reference ----------------
+    def m_layer_pre(layer):
+        def pre(m_, args, kwargs):
+            st["cur_layer"] = layer
+            return None
+        return pre
+
+    def m_wrap(orig, kind):
+        def w(q, k, v, sink=None, softmax_scale=None, window_size=(-1, 0), *a, **kw):
+            lay = st.get("cur_layer")
+            if not (st["active"] and lay in M_LAYERS and lay not in st["m_done"] and torch.is_grad_enabled()
+                    and q.requires_grad):
+                return orig(q, k, v, sink, softmax_scale, window_size, *a, **kw)
+            st["m_done"].add(lay)
+            t0 = time.time()
+            rec = None
+            F8 = st.get("F8")
+            try:
+                state = kw.get("state")
+                win = int(window_size[0]) if int(window_size[0]) >= 0 else -1
+                rec = dict(layer=int(lay), kind=kind, win=win, ws=[int(x) for x in window_size],
+                           scale=float(softmax_scale) if softmax_scale is not None else q.shape[-1] ** -0.5,
+                           q=q.detach().clone(), k=k.detach().clone(), v=v.detach().clone(),
+                           sink=sink.detach().clone() if sink is not None else None,
+                           deq_pre=state.deq.detach().clone() if state is not None and state.deq is not None else None)
+                if kind == "fp8" and F8 is not None:
+                    F8.CAP = {}
+            except Exception as e:  # noqa: BLE001
+                err("m_pre", e)
+                rec = None
+            st["hook_s"] += time.time() - t0
+            try:
+                o = orig(q, k, v, sink, softmax_scale, window_size, *a, **kw)
+            finally:
+                cap = None
+                if kind == "fp8" and F8 is not None:
+                    cap, F8.CAP = F8.CAP, None
+            if rec is None:
+                return o
+            t0 = time.time()
+            try:
+                if cap:
+                    rec["sc_t"] = cap.get("sc")     # live: the backward fills sc[3] (dO scale)
+                    rec["lse"] = cap["lse"].detach().clone() if "lse" in cap else None
+                rec["o_k"] = o.detach().clone()
+
+                def hk(name):
+                    def h(g):
+                        try:
+                            if g is not None:
+                                rec[name] = g.detach().clone()
+                        except Exception as e:  # noqa: BLE001
+                            err("m_hook_" + name, e)
+                        return None
+                    return h
+
+                o.register_hook(hk("do"))
+                q.register_hook(hk("dq_k"))
+                k.register_hook(hk("dk_k"))
+                v.register_hook(hk("dv_k"))
+                if sink is not None and sink.requires_grad:
+                    sink.register_hook(hk("dsink_k"))
+                st["mrec"].append(rec)
+            except Exception as e:  # noqa: BLE001
+                err("m_post", e)
+            st["hook_s"] += time.time() - t0
+            return o
+        return w
+
+    def m_process(it):
+        b16 = st["B16orig"]
+        for rec in st["mrec"]:
+            t0 = time.time()
+            try:
+                miss = [k_ for k_ in ("do", "dq_k", "dk_k", "dv_k") if rec.get(k_) is None]
+                if miss:
+                    raise RuntimeError(f"layer {rec['layer']}: missing {miss}")
+                sct = rec.pop("sc_t", None)
+                rec["sc"] = sct.detach().clone() if sct is not None else None
+                ref, rs = bm_e2e.attn_reference(rec)
+                ql = rec["q"].clone().requires_grad_()
+                kl = rec["k"].clone().requires_grad_()
+                vl = rec["v"].clone().requires_grad_()
+                sl = rec["sink"].clone().requires_grad_() if rec["sink"] is not None else None
+                with torch.enable_grad():
+                    ob = b16(ql, kl, vl, sl, rec["scale"], tuple(rec["ws"]))
+                    ob.backward(rec["do"])
+                out = {"step": it + 1, "layer": rec["layer"], "win": rec["win"], "kernel": rec["kind"]}
+                for kn, vals in (("kernel_vs_ref", (rec["o_k"], rec["dq_k"], rec["dk_k"], rec["dv_k"], rec.get("dsink_k"))),
+                                 ("bf16_vs_ref", (ob.detach(), ql.grad, kl.grad, vl.grad, sl.grad if sl is not None else None))):
+                    out[kn] = {nm_: bm_e2e.cmp_attn(x, r) for nm_, x, r in
+                               zip(("O", "dQ", "dK", "dV", "dsink"), vals, (ref["o"], ref["dq"], ref["dk"], ref["dv"], ref["dsink"]))
+                               if x is not None}
+                    if kn == "bf16_vs_ref" and rec["kind"] == "bf16":
+                        break
+                if rec["sc"] is not None:
+                    scv = rec["sc"].tolist()
+                    out["quant"] = {nm_: bm_e2e.qstats(x, d_) for nm_, x, d_ in
+                                    (("Q", rec["q"], scv[0]), ("K", rec["k"], scv[1]), ("V", rec["v"], scv[2]),
+                                     ("dO", rec["do"], scv[3]))}
+                    out["quant"]["P"] = rs.pop("quant_P")
+                    out["quant"]["dS"] = rs.pop("quant_dS")
+                    out["inv"] = rs.pop("inv")
+                    out["scales"] = dict(sc=scv[:4], deq_pre=rec["deq_pre"].tolist() if rec["deq_pre"] is not None else None)
+                out["ref"] = rs
+                out["chan"] = {"V": bm_e2e.chan(rec["v"]), "dO": bm_e2e.chan(rec["do"])}
+                if rec["sink"] is not None:
+                    sf = rec["sink"].float()
+                    out["sink"] = dict(mean=float(sf.mean()), max=float(sf.max()), min=float(sf.min()))
+                if it + 1 in M_DUMP_STEPS and rec["layer"] in M_DUMP_LAYERS and M_DUMP_DIR:
+                    os.makedirs(M_DUMP_DIR, exist_ok=True)
+                    base = os.path.join(M_DUMP_DIR, f"L{rec['layer']}_s{it + 1}")
+                    meta = dict(step=it + 1, layer=rec["layer"], ws=rec["ws"], scale=rec["scale"], kernel=rec["kind"],
+                                strides={k_: list(rec[k_].stride()) for k_ in ("q", "k", "v", "do", "o_k")},
+                                env={k_: v_ for k_, v_ in os.environ.items()
+                                     if k_.startswith(("GPTOSS_FP8_ATTN", "A4_", "NUMBUG_SCHEME", "NUMBUG_SEED", "PRIMUS_GPTOSS"))},
+                                sc_layout="[Q, K, V, dO dequant scales, seed word (int32 bits), -, -, -]",
+                                deq_layout="[Q deq, dO deq, dS quant mult, -, K deq, V deq, -, -] (deq_pre: before this call)")
+                    torch.save(dict(meta=meta, q=rec["q"], k=rec["k"], v=rec["v"], sink=rec["sink"], do=rec["do"],
+                                    sc=rec["sc"], deq_pre=rec["deq_pre"]), base + "_in.pt")
+                    torch.save(dict(meta=meta, o=rec["o_k"], lse=rec.get("lse"), dq=rec["dq_k"], dk=rec["dk_k"],
+                                    dv=rec["dv_k"], dsink=rec.get("dsink_k")), base + "_out.pt")
+                    out["dump"] = base
+                out["time_s"] = time.time() - t0
+                wr("bm_attn.jsonl", out)
+            except Exception as e:  # noqa: BLE001
+                err("m_process", e)
+        st["mrec"] = []
+
     # ---------------- E: router logits ----------------
     def e_hook(layer):
         @timed
@@ -475,7 +649,22 @@ def patch_bm_metrics(ctx: PatchContext):
         st["arm_gemm"] = "fp8" if fp8 else "bf16"
         st["stats"] = _stats_fn()
         doA = "A" in PARTS and (A_MODE == "all" or A_MODE == "auto" and st["arm_gemm"] == "bf16")
-        n = {"A": 0, "C": 0, "D": 0, "E": 0, "F": 0}
+        n = {"A": 0, "C": 0, "D": 0, "E": 0, "F": 0, "M": 0}
+        if "M" in PARTS:
+            try:
+                from primus_turbo.triton.attention import gptoss_sink_attn as B16
+
+                st["B16orig"] = B16.gptoss_sink_attn
+                B16.gptoss_sink_attn = m_wrap(B16.gptoss_sink_attn, "bf16")
+                try:
+                    from primus_turbo.triton.attention import gptoss_sink_attn_fp8 as F8
+
+                    st["F8"] = F8
+                    F8.gptoss_sink_attn_fp8 = m_wrap(F8.gptoss_sink_attn_fp8, "fp8")
+                except Exception as e:  # noqa: BLE001
+                    log_rank_0(f"[bm] M: no FP8 attention module ({e!r})")
+            except Exception as e:  # noqa: BLE001
+                log_rank_0(f"[bm] M off: {e!r}")
         for chunk in model:
             for name, mod in chunk.named_modules():
                 lm = re.search(r"layers\.(\d+)(\.|$)", name)
@@ -503,9 +692,13 @@ def patch_bm_metrics(ctx: PatchContext):
                     if doA and lay in st["layers"]:
                         a_dense(lay, "proj", mod)
                         n["A"] += 1
-                elif name.endswith("self_attention.core_attention") and "D" in PARTS:
-                    mod.register_forward_hook(d_hook(lay), with_kwargs=True)
-                    n["D"] += 1
+                elif name.endswith("self_attention.core_attention") and ("D" in PARTS or "M" in PARTS):
+                    if "D" in PARTS:
+                        mod.register_forward_hook(d_hook(lay), with_kwargs=True)
+                        n["D"] += 1
+                    if "M" in PARTS and lay in M_LAYERS:
+                        mod.register_forward_pre_hook(m_layer_pre(lay), with_kwargs=True)
+                        n["M"] += 1
                 elif name.endswith("pre_mlp_layernorm") and "C" in PARTS:
                     mod.register_forward_hook(c_hook(lay, "resid_mid", True))
                     n["C"] += 1
@@ -592,11 +785,18 @@ def patch_bm_metrics(ctx: PatchContext):
                    for o in getattr(optimizer, "chained_optimizers", [optimizer])
                    if not getattr(o, "is_stub_optimizer", False)]
         st["active"], st["mb"], st["hook_s"] = probe, 0, 0.0
+        st["m_done"], st["mrec"] = set(), []
         try:
             ret = orig(fsf, data_iterator, model, optimizer, sched, config, fbf, *a, iteration=iteration, **kw)
         finally:
             st["active"] = False
         t0 = time.time()
+        if probe and st["mrec"]:
+            try:
+                torch.cuda.synchronize()
+                m_process(it)
+            except Exception as e:  # noqa: BLE001
+                log_rank_0(f"[bm] M error {e!r}")
         if probe:
             if st["pend"]:  # one micro-batch only: no clean first-micro-batch wgrad
                 st["rec"].append({"kind": "note", "note": "wgrad skipped: one micro-batch per step"})
