@@ -36,6 +36,14 @@ if _FLUX_ATTN_FLYDSL:
         _FLUX_ATTN_FLYDSL = False
         _flydsl_flux = None
 
+# FLUX_ATTN_FP8=1: Primus-Turbo FP8 attention (fp8_flux.py); an import failure raises (no BF16 fallback).
+_fp8_flux = None
+_FLUX_ATTN_FP8 = _os.environ.get("FLUX_ATTN_FP8", "0") == "1"
+if _FLUX_ATTN_FP8:
+    if _FLUX_ATTN_FLYDSL:
+        raise ValueError("FLUX_ATTN_FP8=1 and FLUX_ATTN_FLYDSL=1 are exclusive")
+    from . import fp8_flux as _fp8_flux
+
 FLASH_ATTN_3_AVAILABLE = False
 FLASH_ATTN_2_AVAILABLE = False
 flash_attn_interface = None
@@ -313,6 +321,10 @@ def attention(
     k: [B, Lk, N, D]
     v: [B, Lk, N, D]
     """
+    if _FLUX_ATTN_FP8 and _fp8_flux.eligible(
+        q, k, v, q_lens, k_lens, dropout_p, softmax_scale, q_scale, causal, window_size
+    ):
+        return _fp8_flux.fp8_flux_attention(q, k, v)
     if _FLUX_ATTN_FLYDSL and _flydsl_flux.eligible(  # FLUX_ATTN_FLYDSL
         q, k, v, q_lens, k_lens, dropout_p, softmax_scale, q_scale, causal, window_size
     ):

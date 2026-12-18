@@ -1151,8 +1151,8 @@ class BaseWanTrainer:
         torch.cuda.reset_peak_memory_stats()
         self._start_profiler()
 
-        # Sign schemes (NUMBUG_SCHEME, FLUX_MXFP8=1): scheme2 iteration per step / eval batch / warmup
-        # and the DP rank, with or without NUMBUG_OUT (primus/backends/diffusion/sign_scheme_steps.py)
+        # Sign schemes (NUMBUG_SCHEME; FLUX_MXFP8=1 or FLUX_ATTN_FP8=1): scheme2 iteration per step / eval
+        # batch / warmup and the DP rank, with or without NUMBUG_OUT (sign_scheme_steps.py)
         from primus.backends.diffusion import sign_scheme_steps as _sss
 
         self._sss = _sss.build(self.rank, log=logger.info)

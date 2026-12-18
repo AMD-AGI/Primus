@@ -7,7 +7,8 @@
 
 The sign schemes draw their signs from (NUMBUG_SEED, step, GEMM call index, DP rank). Scheme 4 also reads a
 device seed that ``scheme2.set_iteration(step)`` renews, and refuses to launch before the first call. With a
-sign scheme set and the Primus-Turbo MXFP8 Linears on (FLUX_MXFP8=1), the trainer (trainers/base.py) calls,
+sign scheme set and the Primus-Turbo MXFP8 Linears (FLUX_MXFP8=1) or FP8 attention (FLUX_ATTN_FP8=1) on, the
+trainer (trainers/base.py) calls,
 with or without the numerics-validation instrumentation (NUMBUG_OUT, numbug_flux.py):
 
   * ``scheme2.set_dp_rank(rank)`` once, at the start of train();
@@ -43,8 +44,10 @@ def sign_scheme() -> str:
 
 
 def enabled() -> bool:
-    """A sign scheme is set and the GEMMs that use it (Primus-Turbo MXFP8 Linears) are on."""
-    return bool(sign_scheme()) and os.environ.get("FLUX_MXFP8", "0") == "1"
+    """A sign scheme is set and a kernel that uses it (Primus-Turbo MXFP8 Linears or FP8 attention) is on."""
+    return bool(sign_scheme()) and (
+        os.environ.get("FLUX_MXFP8", "0") == "1" or os.environ.get("FLUX_ATTN_FP8", "0") == "1"
+    )
 
 
 def _s2():
