@@ -92,7 +92,7 @@ end=$(date +%s)
 end_fmt=$(date +%Y-%m-%d\ %r)
 echo "ENDING TIMING RUN AT $end_fmt"
 result=$((end - start))
-echo "RESULT,MUSE_SPARK_OPEN_TEXTVQA,,$result,AMD,$start_fmt"
+echo "RESULT,MUSE_SPARK_OPEN_TEXTVQA,,$result,${MLLOG_SUBMISSION_ORG:-AMD},$start_fmt"
 
 if [[ $ret_code != 0 ]]; then
     echo "Training failed with exit code: $ret_code"
