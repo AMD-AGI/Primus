@@ -405,38 +405,42 @@ def patch_bm_metrics(ctx: PatchContext):
         meta = []
         for oi, (o, pairs) in enumerate(inner):
             acc_o = torch.zeros_like(acc)
-            opt = o.optimizer
-            gidx = {id(p): gi for gi, g in enumerate(opt.param_groups) for p in g["params"]}
-            adamw = bool(getattr(opt, "adam_w_mode", True))
-            meta.append(dict(opt=type(opt).__name__, adam_w_mode=adamw,
-                             groups=[dict(lr=pre[oi][gi][0], wd=pre[oi][gi][1], step=pre[oi][gi][2]) for gi in range(len(opt.param_groups))]))
-            for name, sp in pairs:
-                stt = opt.state.get(sp, {})
-                if "exp_avg" not in stt or sp.numel() == 0:
-                    continue
-                g = opt.param_groups[gidx[id(sp)]]
-                lr, wd = pre[oi][gidx[id(sp)]][:2]
-                t = g.get("step")  # TE-style group step, advanced before use (TritonFusedAdam / FusedAdam)
-                t = stt.get("step", 1) if t is None else t
-                t = float(t.item() if torch.is_tensor(t) else t)
-                b1, b2 = g["betas"]
-                eps = g["eps"]
-                bc1, bc2 = 1 - b1 ** t, 1 - b2 ** t
-                wdd = wd if adamw else 0.0
-                row = acc_o[kidx[name]]
-                for pc, mc, vc in zip(sp.detach().reshape(-1).split(CH), stt["exp_avg"].reshape(-1).split(CH),
-                                      stt["exp_avg_sq"].reshape(-1).split(CH)):
-                    d = (mc / bc1) / ((vc / bc2).sqrt() + eps)
-                    du = pc - (pc + lr * d) / (1 - lr * wdd)
-                    row[0] += pc.sum(dtype=torch.float64)
-                    row[1] += pc.square().sum(dtype=torch.float64)
-                    row[3] += mc.sum(dtype=torch.float64)
-                    row[4] += mc.square().sum(dtype=torch.float64)
-                    row[5] += vc.sum(dtype=torch.float64)
-                    row[6] += du.sum(dtype=torch.float64)
-                    row[7] += du.square().sum(dtype=torch.float64)
-                    row[8] += d.square().sum(dtype=torch.float64)
-                row[2] += sp.numel()
+            try:  # a local failure must still join the all-reduce below (no rank may skip the collective)
+                opt = o.optimizer
+                gidx = {id(p): gi for gi, g in enumerate(opt.param_groups) for p in g["params"]}
+                adamw = bool(getattr(opt, "adam_w_mode", True))
+                meta.append(dict(opt=type(opt).__name__, adam_w_mode=adamw,
+                                 groups=[dict(lr=pre[oi][gi][0], wd=pre[oi][gi][1], step=pre[oi][gi][2]) for gi in range(len(opt.param_groups))]))
+                for name, sp in pairs:
+                    stt = opt.state.get(sp, {})
+                    if "exp_avg" not in stt or sp.numel() == 0:
+                        continue
+                    g = opt.param_groups[gidx[id(sp)]]
+                    lr, wd = pre[oi][gidx[id(sp)]][:2]
+                    t = g.get("step")  # TE-style group step, advanced before use (TritonFusedAdam / FusedAdam)
+                    t = stt.get("step", 1) if t is None else t
+                    t = float(t.item() if torch.is_tensor(t) else t)
+                    b1, b2 = g["betas"]
+                    eps = g["eps"]
+                    bc1, bc2 = 1 - b1 ** t, 1 - b2 ** t
+                    wdd = wd if adamw else 0.0
+                    row = acc_o[kidx[name]]
+                    for pc, mc, vc in zip(sp.detach().reshape(-1).split(CH), stt["exp_avg"].reshape(-1).split(CH),
+                                          stt["exp_avg_sq"].reshape(-1).split(CH)):
+                        d = (mc / bc1) / ((vc / bc2).sqrt() + eps)
+                        du = pc - (pc + lr * d) / (1 - lr * wdd)
+                        row[0] += pc.sum(dtype=torch.float64)
+                        row[1] += pc.square().sum(dtype=torch.float64)
+                        row[3] += mc.sum(dtype=torch.float64)
+                        row[4] += mc.square().sum(dtype=torch.float64)
+                        row[5] += vc.sum(dtype=torch.float64)
+                        row[6] += du.sum(dtype=torch.float64)
+                        row[7] += du.square().sum(dtype=torch.float64)
+                        row[8] += d.square().sum(dtype=torch.float64)
+                    row[2] += sp.numel()
+            except Exception as e:  # noqa: BLE001
+                acc_o.zero_()
+                meta.append({"error": repr(e)[:200]})
             if dist.is_initialized():
                 dist.all_reduce(acc_o, group=getattr(o, "data_parallel_group", None))
             acc += acc_o
