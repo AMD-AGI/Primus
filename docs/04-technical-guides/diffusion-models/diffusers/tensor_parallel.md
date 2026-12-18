@@ -54,9 +54,9 @@ the SDPA path for its masked calls.
 ## Composition
 
 Refused at setup: `sharding: ddp` or `zero1`, quantized linears, the fp8 attention backend, LoRA, validation sampling
-(`primus_diffusion_validation.every_n_steps > 0`), `primus_diffusion_compile.enable:
-true`, `keep_ffn_up_outputs`, and models without the `tp` capability. The performance policy
-turns compile off under TP.
+(`primus_diffusion_validation.every_n_steps > 0`), `keep_ffn_up_outputs`, and models without the `tp` capability.
+`primus_diffusion_compile.enable: true` with `sp_size > 1` (TP x CP x compile) is refused by context parallelism's own rule,
+as it is without TP.
 
 Supported: `zero2` / `zero3`, including HSDP (`dp_replicate > 1`; the TP parameters then live on `(dp_replicate, dp_shard_cp, tp)`),
 `tp_size` 2 and 4, full activation checkpointing, `optimizer.impl: auto`, gradient clipping, distributed checkpoints (a
@@ -65,6 +65,15 @@ checkpoint saved at one TP degree resumes at another) and export (`full_tensor()
 Context parallelism composes with TP (`sp_size > 1` and `tp_size > 1`): the CP groups are the `ring` and `ulysses` axes of the same
 mesh, so CP ranks are strided by `tp`. Hook order is CP, TP, activation checkpointing, FSDP. FSDP2 shards over the flattened
 `dp_shard x cp` group and its divide factor stays the data-parallel size, because TP gradients are not partial sums over TP.
+
+**Compile.** `primus_diffusion_compile.enable: true` works with TP: each transformer block is compiled in place (`fullgraph: true`
+by default, so a graph break raises). The hook order is TP, compile prepare, activation checkpointing, FSDP2, compile (torchtitan's
+TP, AC, compile, FSDP order; `nn.Module.compile` reads the FSDP hooks at call time). The two collectives inside a block are
+functional collectives, so they are part of the compiled graph: the sum of squares of the Wan QK norm (`TpAcrossHeadsRMSNorm`) and the
+output of the Flux packed single-block `proj_out` (`TpPackedRowLinear`, identity backward). **The performance policy still pins the
+compile default off under TP** (`perf.policy.COMPILE_TP_DEFAULT_ON` is `False`): a TP run compiles only with an explicit
+`primus_diffusion_compile.enable: true`, and the pin is lifted by one line when the 2-GPU smoke has passed. Check the recompile count
+of a compiled TP run with `TORCH_LOGS=recompiles` (a torch logging variable, not a Primus option): every block class should compile once.
 
 Per-GPU throughput metrics are divided by the TP degree taken from the mesh, and the run disclosure records the TP degree that actually ran.
 
@@ -76,11 +85,13 @@ Per-GPU throughput metrics are divided by the TP degree taken from the mesh, and
 | DP x TP, HSDP x TP, CP x TP and HSDP x CP x TP against one process; noise identity across CP and TP peers | tested on CPU |
 | DCP save at TP 2, resume at TP 1, 2, 4; export | tested on CPU |
 | Each sharded-dimension check, the strict plan check, each refusal above, mutants of the replicated-gradient sync | tested on CPU |
+| Compiled TP blocks against eager TP blocks, fp32, gloo: loss, gradient norm, per-parameter gradients and weights after three steps (tiny Wan, Qwen-Image, Flux; `aot_eager` and `inductor`, `fullgraph`; Wan and Flux with activation checkpointing; dp 2 x tp 2); one graph per block class and no recompile | tested on CPU |
 | Tiny Wan (4 blocks), 2 ranks, GPU (`tp_gpu_diag.py`): TP 2 against one device, fp32 and bf16 | run on GPU; within the test's tolerance bands |
 | 20-step trainer smokes on GPU, tiny random-initialised models, synthetic latents: TP 2 for Wan, Qwen-Image and Flux; Wan with the flash attention backend; CP 2 x TP 2; TP 4; dp_shard 2 x TP 2; HSDP 2 x TP 2 | run on GPU; every run completed with finite losses, TP-sharded parameters on every rank, and the TP-replicated parameters equal across the TP peers at steps 1, 10 and 20 |
 | Noise sampling on GPU in the same smokes | the TP peers (and the CP peers) draw identical timesteps and noisy latents (first 5 steps checked) |
 | The replicated-gradient sync on GPU | GPU validation pending (the GPU control run without the sync did not differ at this tiny size; the CPU mutant tests above cover it) |
 | Flux and Qwen-Image TP against one device, CP x TP and HSDP x TP numerics, the mesh-aware clip, on GPU | GPU validation pending |
+| Compile under TP on GPU (Inductor): numerics, recompile count, step time against eager TP; the performance-policy default under TP | GPU validation pending (no speedup is claimed) |
 | Wan 2.1 1.3B and 14B, Wan 2.2, per-GPU memory against FSDP, step time, ring x TP, masked Qwen-Image text, resume at another TP degree, export, convergence | GPU validation pending |
 
 Compare a TP run with a reference at equal data-parallel size: the data slice, the per-step noise and the global batch depend on
