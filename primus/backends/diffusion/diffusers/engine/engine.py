@@ -808,9 +808,11 @@ class DiffusersEngine:
             torch.distributed.barrier()  # rank 0 has written; the other ranks wait for it above
 
     def _fused_export(self) -> bool:
-        """The model's live parameters are concatenations of several diffusers tensors (``export_splits()``)."""
-        splits = getattr(self._base_model(), "export_splits", None)
-        return bool(splits is not None and splits())
+        """The model's live parameters are concatenations of several diffusers tensors (``export_splits()``) or
+        pieces of one (``export_merges()``): the stock names need a conversion."""
+        base = self._base_model()
+        splits, merges = getattr(base, "export_splits", None), getattr(base, "export_merges", None)
+        return bool((splits is not None and splits()) or (merges is not None and merges()))
 
     def _is_ddp(self) -> bool:
         """The model was wrapped by the DDP build hook (``sharding: ddp | zero1`` on more than one rank)."""

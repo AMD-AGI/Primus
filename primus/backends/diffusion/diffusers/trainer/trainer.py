@@ -415,6 +415,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                         "primus_diffusion_flux.fused_qk_norm_rope",
                         options.flag("primus_diffusion_flux.fused_qk_norm_rope", False),
                     ),
+                    (
+                        "primus_diffusion_flux.fused_mlp",
+                        options.flag("primus_diffusion_flux.fused_mlp", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_single_mlp",
+                        options.flag("primus_diffusion_flux.fused_single_mlp", False),
+                    ),
                 ):
                     if on:
                         raise ValueError(
@@ -434,6 +442,8 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             "primus_diffusion_flux.fused_adaln",
             "primus_diffusion_flux.fused_adaln_dual",
             "primus_diffusion_flux.fused_qk_norm_rope",
+            "primus_diffusion_flux.fused_mlp",
+            "primus_diffusion_flux.fused_single_mlp",
         ):
             if not options.flag(fused_key, False):  # read by name: no Flux import for other models
                 continue

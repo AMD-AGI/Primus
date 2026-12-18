@@ -294,6 +294,44 @@ to rounding (norm and RoPE in fp32, one rounding per output) but not bit for bit
 bias gradients: `reduce_partials_kernel` behind the Triton backward, `colsum_kernel` behind the FlyDSL one). No kernels, no
 environment variables.
 
+`fused_mlp` (`models/flux/fused_mlp.py`, build hook `flux_fused_mlp`, order 210) runs the feed-forward of each double-block
+stream (`ff`, `ff_context`) as Turbo's `mlp_fp6`: fc1, tanh GELU and fc2 on MXFP6 GEMMs, with fc1's bias and the GELU
+(forward), and the GELU's gradient with fc1's bias gradient (backward), applied inside the MXFP6 packers, so the activation
+and its gradient never reach HBM. It needs `primus_diffusion_precision.linear: mxfp6` on every double-block feed-forward
+linear (the MXFP6 or MXFP4 backward, the GEMM backend and the operand layout are those linears' `Float6QuantConfig`) and
+refuses, at build, any other precision, a `groups` entry in another mode (all double-block streams share one config, and
+a stream with a forward-precision switch (`heal_config` / `fprop_override`), which the fused forward would not follow, is refused), Primus-Turbo without
+`mlp_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance `forward`, and context, tensor or pipeline
+parallelism. Per call, extra
+arguments, a non-CUDA or non-BF16 activation, tokens below `min_tokens` and `eval()` mode with `eval_precision: bf16` keep
+the stock `Float6Linear` path. The single-stream blocks are not covered (`proj_mlp` is concatenated with the attention
+output before one `proj_out` GEMM). Confirm in a trace that the op ran: the GELU kernels of the double blocks are gone and
+the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD prologues) appear once per
+feed-forward and pass.
+
+`fused_single_mlp` (`models/flux/fused_single_mlp.py`, build hook `flux_fused_single_mlp`, order 215) runs the MLP and the
+out-projection of every single-stream block as Turbo's `mlp_proj_fp6`: `proj_out` contracts over `[attention output | tanh
+GELU(proj_mlp(x))]`, so its weight splits by columns and the projection is the sum of an attention-half GEMM and an
+activation-half GEMM on MXFP6 operands (the composition Megatron's local MXFP6 single block uses). `proj_mlp`'s bias and the
+GELU (forward), and the GELU's gradient with `proj_mlp`'s bias gradient (backward), are applied inside the MXFP6 packers, so
+the activation, its gradient and the `[tokens, 15360]` concatenation never reach HBM. It is not bit-identical to the
+unfused block (the K split sums two bf16-rounded GEMM outputs; the packer's GELU rounding differs by a few packed codes per
+million), so check the numerics before relying on it. At build it splits each `proj_out` into two parameters (the reverse
+of `fused_qkv`; `models/flux/split_proj_out.py`): `proj_out_attn` (`weight [H, Ko]`, the bias) and `proj_out_mlp` (`weight
+[H, F]`), both `Float6Linear`s of `proj_out`'s config and bitwise copies of its columns, so the op reads the halves in place
+(no copy of a weight half per forward, no concatenation of the weight gradient per backward) and the live `Float6Linear`
+count is one per single block higher than the swap's census line. Exports and `save_pretrained` write the stock `proj_out`
+back (the halves concatenated); a DCP resume checkpoint keeps the split names and must be resumed with the same setting
+(`check_resume_state` refuses a mismatch). It needs `primus_diffusion_precision.linear: mxfp6` on every
+single-block `proj_mlp` / `proj_out` (the MXFP6 or MXFP4 backward, the GEMM backend and the operand layout are those linears'
+`Float6QuantConfig`) and refuses, at build, any other precision or a `groups` entry in another mode, a forward-precision
+switch (`heal_config` / `fprop_override`), Primus-Turbo without `mlp_proj_fp6`, LoRA, a frozen, hooked or DTensor linear, an existing instance
+`forward`, and context, tensor or pipeline parallelism. Per call, a non-CUDA or non-BF16 activation, tokens below `min_tokens`
+and `eval()` mode with `eval_precision: bf16` keep the stock expression. The double blocks are `fused_mlp`'s. Confirm in a
+trace that the op ran: the single block's `add_cat_gelu_quantize` and `gelu_backward_slice` kernels and its full-width
+(`K = 15360`) pack are gone, and the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD
+prologues) appear once per single block and pass.
+
 Switching `fused_qkv` between runs: a fused checkpoint and an unfused run refuse each other at resume, in both
 directions. To change the key, take the diffusers-format directory the run wrote (`final/`, or `save_pretrained`; both use
 the stock names) and start a new run with the other value and `model.config.load_from_pretrained_path` set to that
