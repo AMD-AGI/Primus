@@ -13,6 +13,9 @@ The three norm kinds of ``modeling_muse_spark`` (transformers), plus the residua
 * ``MuseSparkCenteredRMSNorm``: normalize in fp32, then ``* (1 + w)`` (w init 0).
 * ``MuseSparkInputScaledRMSNorm``: ``x * (1 + w)`` in fp32, round to the input dtype,
   then normalize (no weight after the norm).
+
+In both, ``1 + w`` is formed in the weight's dtype, as HF's ``(1.0 + self.weight).float()``
+(rounded to bf16 in a bf16 model; ``centered_norm.centered_gain``); the rest is fp32.
 * ``MuseSparkGatedResidual``: ``alpha * residual + beta * branch`` with
   ``beta = sigmoid(g / T)``, ``alpha = sqrt(clamp(sigmoid(-g / T) * (1 + beta), 1e-3))``.
 
@@ -165,9 +168,10 @@ class _ZeroInitRMSNorm(nn.RMSNorm):
 
 
 class MuseSparkCenteredRMSNorm(_ZeroInitRMSNorm):
-    """``norm(x) * (1 + w)`` in fp32 (w init 0), rounded once to the input dtype.
+    """``norm(x) * (1 + w)`` (w init 0), rounded once to the input dtype: ``1 + w`` formed in the
+    weight's dtype as HF (``centered_gain``), the rest in fp32.
 
-    It runs Primus's shared fused RMSNorm with the weight ``1 + w`` (``centered_norm.py``):
+    It runs Primus's shared fused RMSNorm with the weight ``centered_gain(w)`` (``centered_norm.py``):
     Triton forward and backward on GPU, the eager formula elsewhere
     (``muse_spark_fused_centered_norm: false``).
     """

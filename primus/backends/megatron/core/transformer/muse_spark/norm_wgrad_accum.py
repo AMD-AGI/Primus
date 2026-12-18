@@ -132,7 +132,7 @@ class _GatedResidualAccum(torch.autograd.Function):
 
 
 def centered_norm_accum(x, weight, eps):
-    """``compiled(centered_norm_math)(x, weight, eps)``, its weight gradient added into
+    """``compiled(centered_norm_math)(x, centered_gain(weight), eps)``, its weight gradient added into
     ``weight.main_grad``; None when that buffer is not usable (the caller runs its own path)."""
     if not (x.is_cuda and torch.is_grad_enabled() and accum_target(weight) is not None):
         return None

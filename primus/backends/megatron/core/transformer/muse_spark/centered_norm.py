@@ -23,7 +23,9 @@ backward on GPU, its eager reference elsewhere. Autograd carries ``d gain/dw = 1
 
 On GPU, when Primus-Turbo is installed, the norm runs on Primus-Turbo's ``rmsnorm`` with
 the same fp32 gain (not its ``zero_centered`` mode, which forms ``1 + w`` in fp32): the same
-math, rounded once to ``x.dtype``. Its backward reduces the weight gradient in two stages
+math, rounded once to ``x.dtype``. Only builds that have the ``zero_centered`` argument
+(Primus-Turbo 0.4 and later) are used: those are the builds tested with an fp32 gain and bf16
+inputs; an older build takes the shared kernel. Its backward reduces the weight gradient in two stages
 in a fixed order; the shared kernel's backward adds every row's weight gradient into the
 same ``D`` floats with ``tl.atomic_add``, which serialises it (two orders of magnitude
 slower at ``[4096, 8192]``) and changes the sum from run to run.
@@ -50,7 +52,9 @@ __all__ = ["centered_gain", "centered_rms_norm", "centered_rms_norm_reference", 
 
 @functools.lru_cache(maxsize=None)
 def _turbo_rmsnorm():
-    """Primus-Turbo's ``rmsnorm(x, gamma, eps, zero_centered)``, or None when it is not installed."""
+    """Primus-Turbo's ``rmsnorm``, or None when it is not installed or predates ``zero_centered``.
+    The norms do not use that mode (they pass HF's gain as ``gamma``); the argument marks the
+    builds (0.4 and later) tested with an fp32 ``gamma`` and bf16 inputs."""
     try:
         from primus_turbo.pytorch.ops.normalization import rmsnorm
     except ImportError:

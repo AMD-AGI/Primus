@@ -8,9 +8,9 @@
 
 The fused-kernel path (``muse_spark_fused_*``) runs each RMSNorm as one Triton kernel but
 leaves the ops around it eager: the residual-gate coefficients and ``alpha * res + beta *
-branch``, the sigmoid output gate, the ``1 + w`` of the centered norms. Each function below
-is the eager formula of one whole region; compiled, Inductor emits one reduction + pointwise
-kernel per region forward and one per backward. The math and the roundings are those of the
+branch``, the sigmoid output gate. Each function below is the eager formula of one whole
+region; compiled, Inductor emits one reduction + pointwise kernel per region forward and one
+per backward. The math and the roundings are those of the
 eager modules in ``norms.py`` / ``attention.py`` (fp32 math, rounded once where they round).
 The centered norms take their gain ``centered_gain(w)`` as an fp32 input computed eagerly by
 the caller: ``1 + w`` is rounded in the weight's dtype as HF does, and inside a region
