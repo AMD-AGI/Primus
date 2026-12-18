@@ -2,27 +2,51 @@
 
 from functools import wraps
 
-from torch.distributed.checkpoint import FileSystemReader
-from torchtitan.components.checkpoint import DATALOADER, LR_SCHEDULER, OPTIMIZER
+import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint import DefaultLoadPlanner
+from torchtitan.components.checkpoint import DATALOADER, LR_SCHEDULER, MODEL, OPTIMIZER
 from torchtitan.train import Trainer
 
 
-def guard_stock_checkpoint_load(checkpointer):
-    """Reject fixed-loop training state on this stock trainer's checkpointer."""
+class LoopResumePlanner(DefaultLoadPlanner):
+    """Check the saved schedule marker using metadata DCP already loaded."""
+
+    def __init__(self, *, expect_loop):
+        super().__init__()
+        self.expect_loop = expect_loop
+
+    def set_up_planner(self, state_dict, metadata=None, is_coordinator=False):
+        if metadata is not None:
+            saved_loop = "train_state.fixed_loop.backbone" in metadata.state_dict_metadata
+            if saved_loop and not self.expect_loop:
+                raise ValueError(
+                    "Cannot resume a fixed-loop checkpoint without its loop configuration. "
+                    "Use the saved loop configuration to resume, or load only the model weights."
+                )
+            if self.expect_loop and not saved_loop:
+                raise ValueError(
+                    "Cannot resume fixed-loop training from a checkpoint without a loop configuration. "
+                    "Start a new run and load only the model weights."
+                )
+        super().set_up_planner(state_dict, metadata, is_coordinator)
+
+
+def guard_checkpoint_load(checkpointer, *, expect_loop):
+    """Validate full DCP resumes without a separate metadata read."""
+
     original_load = checkpointer.dcp_load
     training_states = {"train_state", OPTIMIZER, LR_SCHEDULER, DATALOADER}
 
     @wraps(original_load)
     def checked_load(state_dict, checkpoint_id, from_hf, from_quantized):
-        # The pinned checkpointer already resolves the source and projects model-only loads.
-        if not from_hf and training_states.intersection(state_dict):
-            metadata = FileSystemReader(checkpoint_id).read_metadata()
-            if "train_state.fixed_loop.backbone" in metadata.state_dict_metadata:
-                raise ValueError(
-                    "Cannot resume a fixed-loop checkpoint without its loop configuration. "
-                    "Use the saved loop configuration to resume, or load only the model weights."
-                )
-        return original_load(state_dict, checkpoint_id, from_hf, from_quantized)
+        if from_hf or not training_states.intersection(state_dict):
+            return original_load(state_dict, checkpoint_id, from_hf, from_quantized)
+
+        # Mirror the pinned CheckpointManager's native DCP path, supplying only the planner.
+        # DCP retains its usual storage selection and reads the metadata once.
+        dcp.load(state_dict, checkpoint_id=checkpoint_id, planner=LoopResumePlanner(expect_loop=expect_loop))
+        if MODEL in checkpointer.states:
+            checkpointer.states[MODEL].load_state_dict(state_dict)
 
     checkpointer.dcp_load = checked_load
 

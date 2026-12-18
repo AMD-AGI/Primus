@@ -1,6 +1,6 @@
 """Configure the opt-in fixed-loop TorchTitan TrainSpec."""
 
-from copy import copy, deepcopy
+from copy import deepcopy
 from dataclasses import asdict, replace
 from itertools import count
 
@@ -16,6 +16,7 @@ def configure_fixed_loop(job_config, *, apply_model_args_overrides=None):
         return job_config, None
 
     from torchtitan.protocols import train_spec
+    from torchtitan.tools.logging import logger
 
     from primus.backends.torchtitan.models.fixed_loop import (
         LoopedDeepSeekV3,
@@ -77,6 +78,11 @@ def configure_fixed_loop(job_config, *, apply_model_args_overrides=None):
             pipelining_fn=None,
         ),
     )
-    adapted_job = copy(job_config)
-    adapted_job.model = replace(model, name=adapted_name)
+    adapted_job = deepcopy(job_config)
+    adapted_job.model.name = adapted_name
+    if loop.num_core_visits > 1:
+        logger.warning(
+            "Fixed-loop runs report TorchTitan's physical-depth FLOPs estimate. "
+            "TFLOPS and MFU omit extra core visits."
+        )
     return adapted_job, {"backbone": base_name, "flavor": model.flavor, **asdict(loop)}

@@ -2,6 +2,8 @@
 
 Set PRIMUS_TEST_FIXED_LOOP_FSDP=1 and run this file with pytest. The test
 starts two local processes and exercises TorchTitan's native parallelizer.
+FP32 cases are numerical controls for the parallelizer. The supported Primus
+fixed-loop training configuration uses BF16 compute.
 """
 
 import os
@@ -221,7 +223,10 @@ def _worker(rank, rendezvous, checkpoint, backbone, visits, precision):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(os.environ.get("PRIMUS_TEST_FIXED_LOOP_FSDP") != "1", reason="requires two assigned GPUs")
+@pytest.mark.skipif(
+    os.environ.get("PRIMUS_TEST_FIXED_LOOP_FSDP") != "1",
+    reason="set PRIMUS_TEST_FIXED_LOOP_FSDP=1 on a two-GPU host",
+)
 @pytest.mark.parametrize(
     ("backbone", "visits", "precision"),
     [
