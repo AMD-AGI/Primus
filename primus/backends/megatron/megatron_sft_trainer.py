@@ -75,6 +75,21 @@ def _resolve_legacy_ckpt_file(ckpt_dir: str, core_mpu) -> str:
     return os.path.join(rank_dir, "model_optim_rng.pt")
 
 
+def _check_base_weights_loaded(missing, ckpt_dir: str) -> None:
+    """Raise when the base checkpoint lacks a tensor the model has.
+
+    After the LoRA wrap the base model is frozen, so a tensor the checkpoint did not
+    provide would keep its random init for the whole run. TE's ``_extra_state``
+    placeholders carry no weights and are ignored.
+    """
+    required = [k for k in (missing or ()) if not k.endswith("_extra_state")]
+    if required:
+        raise RuntimeError(
+            f"[PEFT pre-wrap] {len(required)} model tensors are not in the base checkpoint "
+            f"{ckpt_dir} and would stay at their random init (first 5: {required[:5]})"
+        )
+
+
 class MegatronSFTTrainer(MegatronBaseTrainer):
     """
     Trainer class for Megatron-LM based supervised fine-tuning.
@@ -239,6 +254,7 @@ class MegatronSFTTrainer(MegatronBaseTrainer):
             Newer Megatron versions may pass extra keywords like `config` or
             `pg_collection`, so we forward the full call signature unchanged.
             """
+            import gc
             import os
 
             import torch
@@ -455,6 +471,9 @@ class MegatronSFTTrainer(MegatronBaseTrainer):
                     # log IncompatibleKeys so we DON'T silently skip everything
                     # like Megatron-LM's helper did.
                     missing, unexpected = model.load_state_dict(loaded["model"], strict=False)
+                    del loaded, sharded_state_dict
+                    gc.collect()
+                    torch.cuda.empty_cache()
 
                 n_missing = len(missing) if missing is not None else 0
                 n_unexpected = len(unexpected) if unexpected is not None else 0
@@ -466,6 +485,7 @@ class MegatronSFTTrainer(MegatronBaseTrainer):
                     log_rank_0(f"[PEFT pre-wrap] first 5 missing keys: {list(missing)[:5]}")
                 if n_unexpected:
                     log_rank_0(f"[PEFT pre-wrap] first 5 unexpected keys: {list(unexpected)[:5]}")
+                _check_base_weights_loaded(missing, ckpt_dir)
 
                 after_canaries = _collect_canaries("AFTER  load")
                 log_rank_0("[PEFT pre-wrap] === canary deltas (BEFORE -> AFTER load) ===")

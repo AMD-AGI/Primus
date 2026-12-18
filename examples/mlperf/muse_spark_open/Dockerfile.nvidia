@@ -1,0 +1,39 @@
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.09-py3
+FROM ${BASE_IMAGE}
+
+RUN apt-get remove -y python3-yaml && pip install --no-cache-dir \
+        loguru \
+        tyro \
+        blobfile \
+        plotext \
+        pulp \
+        markdown2 \
+        nltk \
+        matplotlib \
+        omegaconf \
+        flask-restful \
+        sentencepiece \
+        tiktoken \
+        einops \
+        wrapt \
+        pynvml \
+        accelerate \
+        peft \
+        tensorboard \
+        wandb \
+        triton \
+        pytest \
+        pytest-mock \
+        "huggingface_hub[cli]" \
+        "datasets>=3.6.0,<5.1.0" \
+        "torchdata>=0.8.0" \
+        transformers==5.20.0 \
+        megatron-energon==7.3.2 \
+        webdataset==1.0.2 \
+        flash-linear-attention==0.5.2 \
+        "mlperf-logging @ git+https://github.com/mlcommons/logging.git@6.1.0-rc2" \
+        "mlperf-common @ git+https://github.com/NVIDIA/mlperf-common.git@b86d175a05849d650a8ff69c1e2c37b9f4e61d51"
+
+ENV PRIMUS_PATH=/workspace/Primus
+ENV PYTHONPATH=/workspace/Primus:/workspace/Primus/third_party/Megatron-LM
+WORKDIR /workspace/Primus
