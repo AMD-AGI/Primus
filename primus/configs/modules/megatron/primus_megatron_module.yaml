@@ -108,11 +108,11 @@ light_log_sync: false
 # describe the latest step. Not supported with MoE, MTP, the DSA indexer loss or RL
 # (training_log reads their trackers).
 light_log_sync_events: false
-# Create the communicator of each NCCL process group Megatron creates at the group's first
-# collective instead of at group creation (PyTorch >= 2.17 creates it at creation, and one
-# RCCL communicator holds about 2.1 GiB of device memory on gfx1250). null: on for a single
-# gfx1250 GPU only (world size 1); true: on for every GPU and world size; false: off.
-# Validated on one GPU only.
+# Create the communicator of each NCCL process group Megatron creates through
+# parallel_state.create_group at the group's first collective instead of at group creation
+# (PyTorch >= 2.17 creates it at creation, and one RCCL communicator holds about 2.1 GiB of
+# device memory on gfx1250). null: on for a single gfx1250 GPU only (world size 1); true: on
+# for every GPU and world size; false: off. Validated on one GPU only.
 nccl_lazy_init: null
 # DDP head buckets (all off by default).
 # ddp_head_bucket_size > 0: cut the first-forward parameters into DDP buckets of

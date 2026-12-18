@@ -30,11 +30,30 @@ that has not been run.
 import functools
 import inspect
 
+import torch
+
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 _KEY = "megatron.parallel_state.nccl_lazy_init"
 _TAG = f"[Patch:{_KEY}]"
+_SPELLINGS = {
+    **dict.fromkeys(("null", "none"), None),
+    **dict.fromkeys(("true", "1", "on", "yes"), True),
+    **dict.fromkeys(("false", "0", "off", "no"), False),
+}
+
+
+def lazy_init_option(value):
+    """``nccl_lazy_init`` as None, True or False. A quoted YAML value or a CLI override can
+    arrive as a string or an int (``"false"``, ``0``, ``"off"``, ``"null"``); anything that is
+    not a spelling of the three is refused."""
+    if value is None or isinstance(value, bool):
+        return value
+    try:
+        return _SPELLINGS[str(value).strip().lower()]
+    except KeyError:
+        raise ValueError(f"nccl_lazy_init must be null, true or false, got {value!r}") from None
 
 
 def lazy_pg_options(backend, pg_options, default_backend, options_cls):
@@ -55,8 +74,6 @@ def lazy_pg_options(backend, pg_options, default_backend, options_cls):
 
 def lazy_init_supported() -> bool:
     """Whether this PyTorch's NCCL process groups take ``lazy_init`` (2.17 and later)."""
-    import torch
-
     options_cls = getattr(getattr(torch.distributed, "ProcessGroupNCCL", None), "Options", None)
     try:
         return options_cls is not None and hasattr(options_cls(), "lazy_init")
@@ -66,14 +83,12 @@ def lazy_init_supported() -> bool:
 
 def lazy_init_wanted(option) -> bool:
     """``nccl_lazy_init``: True = every GPU and world size, None = a single gfx1250 GPU only
-    (world size 1). Asks for the default group's size and the current device's architecture,
-    so call it once the rank has selected its device and created the default group."""
-    if not lazy_init_supported():
+    (world size 1), False = never. Asks for the default group's size and the current device's
+    architecture, so call it once the rank has selected its device and created the default group."""
+    if option is False or not lazy_init_supported():
         return False
     if option is True:
         return True
-    import torch
-
     from primus.core.utils.gpu_arch import is_gfx1250
 
     return torch.distributed.get_world_size() == 1 and is_gfx1250()
@@ -81,8 +96,7 @@ def lazy_init_wanted(option) -> bool:
 
 def wrap_create_group(create_group, option):
     """``create_group`` that sets ``lazy_init`` on the NCCL groups it creates."""
-    import torch
-
+    option = lazy_init_option(option)
     signature = inspect.signature(create_group)
     state = {"on": None, "groups": 0}
 
@@ -116,7 +130,7 @@ def wrap_create_group(create_group, option):
 
 
 def _enabled(ctx: PatchContext) -> bool:
-    return getattr(get_args(ctx), "nccl_lazy_init", None) is not False
+    return lazy_init_option(getattr(get_args(ctx), "nccl_lazy_init", None)) is not False
 
 
 @register_patch(
