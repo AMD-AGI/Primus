@@ -9,7 +9,7 @@ import torch
 _ITERATION_SEED_STRIDE = 1_000_003
 
 
-def seed_training_rng_per_dp_rank(seed: int, dp_rank: int, iteration: int = 0) -> int:
+def seed_training_rng_per_dp_rank(seed: int, dp_rank: int, iteration: int) -> int:
     """Seed the CPU and CUDA generators so each data-parallel rank draws its own noise and timesteps.
 
     ``iteration`` is the step training resumes from. A fresh run (``iteration == 0``)

@@ -319,12 +319,11 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
 
             args = get_args()
             dp_rank = parallel_state.get_data_parallel_rank()
-            iteration = getattr(args, "iteration", 0) or 0
-            per_rank_seed = seed_training_rng_per_dp_rank(args.seed, dp_rank, iteration)
+            per_rank_seed = seed_training_rng_per_dp_rank(args.seed, dp_rank, args.iteration)
             self._training_rng_seeded = True
             log_rank_0(
                 f"Per-DP-rank training seed: {per_rank_seed} "
-                f"(base={args.seed}, dp_rank={dp_rank}, iteration={iteration})"
+                f"(base={args.seed}, dp_rank={dp_rank}, iteration={args.iteration})"
             )
 
         return super().forward_step(data_iterator, model, return_schedule_plan=return_schedule_plan)

@@ -17,8 +17,7 @@ def _draws(seed, dp_rank, iteration):
 
 class TestSeedTrainingRngPerDpRank:
     def test_fresh_run_keeps_per_rank_seed(self):
-        assert seed_training_rng_per_dp_rank(1234, 3) == 1234 + 300
-        assert seed_training_rng_per_dp_rank(1234, 3, iteration=0) == 1234 + 300
+        assert seed_training_rng_per_dp_rank(1234, 3, 0) == 1234 + 300
 
     def test_same_inputs_give_same_draws(self):
         assert torch.equal(_draws(1234, 1, 500), _draws(1234, 1, 500))
