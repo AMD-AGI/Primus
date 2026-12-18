@@ -237,3 +237,247 @@ run_worldmirror_benchmark.sh
 
 A run is clean when `score.json` shows no skipped steps, all values finite and
 `complete: true` for both stages.
+
+## MapAnything post-training on BlendedMVS
+
+MapAnything is a multi-view geometry model. The MI355X example post-trains the
+public checkpoint on BlendedMVS scenes in WAI format. Evaluation runs inside
+training: there is no separate test command.
+
+Config: `examples/vision/configs/MI355X/mapanything-posttrain.yaml`.
+
+### Requirements
+
+- Image `rocm/primus:v26.9` on one node with 8 MI355X GPUs (`gfx950`). The example
+  was run with `GPUS_PER_NODE=8` and DDP.
+- The posttrain install hook (`runner/helpers/hooks/train/posttrain/vision/00_install_requirements.sh`)
+  installs `requirements-vision.txt`, which adds `uniception==0.1.7`, `python-box`,
+  `trimesh`, `plyfile` and `orjson`. Set `PRIMUS_SKIP_PIP=1` to skip this when the
+  packages are already installed.
+- Writing EXR depth files needs OpenCV with EXR support. OpenCV 5.x dropped the EXR
+  writer, so pin `opencv-python-headless==4.10.0.84` if writing fails. The pin is not
+  in `requirements-vision.txt`. The data builder sets `OPENCV_IO_ENABLE_OPENEXR=1`.
+- The first run downloads `facebook/map-anything-apache` from Hugging Face and the
+  DINOv2 ViT-g/14 encoder from torch hub (GitHub). Set `HF_TOKEN` to avoid anonymous
+  rate limits. Set `TORCH_HOME` to a persistent cache so the encoder is not fetched again.
+- `aiter` ships in the image and is the default attention backend
+  (`ATTENTION_BACKEND=aiter`). The first step is slow while aiter kernels compile.
+
+### Download the raw BlendedMVS scenes
+
+The raw set is `infinity1096/blendedmvs_processed` on Hugging Face. It is public and
+not gated, so no token is needed. It has 502 scenes, one zip per scene at the root of
+the repo, named `<scene_id>.zip` (24 hex characters). The whole set is about 171 GB
+compressed. The example uses 100 scenes (20%), about 5.6 GB compressed.
+
+Prerequisites: `curl`, `unzip`, `python3`, and `xargs`. Use a directory with enough free
+space for the extracted scenes. Set `RAW` to that directory.
+
+**Step 1. List the scenes** (from the Hugging Face API):
+
+```bash
+RAW=/data/blendedmvs_raw
+mkdir -p "$RAW"
+curl -s https://huggingface.co/api/datasets/infinity1096/blendedmvs_processed \
+  | python3 -c 'import sys,json; [print(s["rfilename"][:-4]) for s in json.load(sys.stdin)["siblings"] if s["rfilename"].endswith(".zip")]' \
+  > "$RAW/all_scenes.txt"
+wc -l < "$RAW/all_scenes.txt"   # 502
+```
+
+**Step 2. Pick the 20% subset.** Read each zip's size with a HEAD request, then keep the
+100 smallest. This reproduces the subset used in the example: it matches the 100 scene
+IDs of the example run exactly.
+
+```bash
+xargs -P 16 -I{} sh -c 'n=$(curl -sIL "https://huggingface.co/datasets/infinity1096/blendedmvs_processed/resolve/main/{}.zip" | tr -d "\r" | awk "tolower(\$1)==\"content-length:\"{s=\$2} END{print s}"); echo "$n {}"' \
+  < "$RAW/all_scenes.txt" > "$RAW/sizes.txt"
+sort -n "$RAW/sizes.txt" | head -n 100 | awk '{print $2}' > "$RAW/subset_20pct.txt"
+```
+
+Skip this step to download all 502 scenes (about 171 GB) and use the full list in
+`all_scenes.txt`.
+
+**Step 3. Download and extract.** Each scene is one zip, and extraction creates a folder
+named after the scene ID. Failed downloads are retried, and an existing scene folder is
+skipped, so the command can be run again:
+
+```bash
+cat "$RAW/subset_20pct.txt" | xargs -P 12 -I{} bash -c '
+  sid="$1"; raw="$2"
+  if [ ! -d "$raw/$sid" ]; then
+    curl -fsSL --retry 5 --retry-delay 2 \
+      "https://huggingface.co/datasets/infinity1096/blendedmvs_processed/resolve/main/${sid}.zip" \
+      -o "$raw/${sid}.zip"
+    unzip -qo "$raw/${sid}.zip" -d "$raw" && rm -f "$raw/${sid}.zip"
+  fi
+' _ {} "$RAW"
+```
+
+**Step 4. Check the result.** Each scene folder should contain frames as `.jpg` files,
+each with a matching `.exr` depth file and a `.npz` camera file. The example conversion
+used every scene that had at least 8 such frames.
+
+```bash
+ls -d "$RAW"/*/ | wc -l                        # 100 for the 20% subset
+ls "$RAW/<scene_id>" | head                    # *.jpg, *.exr, *.npz with matching stems
+```
+
+The `.npz` file holds `intrinsics`, `R_cam2world` and `t_cam2world`, which the WAI
+conversion reads. The next step is the conversion to WAI format described below.
+
+### Dataset: BlendedMVS in WAI format
+
+The raw data is the processed BlendedMVS set (`infinity1096/blendedmvs_processed` on
+Hugging Face, one zip per scene, 502 scenes). The repo does not include a converter.
+The layout below is what `BlendedMVSWAI` reads.
+
+Scene folder (`ROOT_DATA_DIR/<scene_id>/`):
+
+```text
+scene_meta.json
+images/<frame>.jpg
+depth/<frame>.exr
+pred_mask/moge2/<frame>.png          binary mask, 255 = valid depth
+covisibility/v0/covisibility.npy     float32 n x n, written with store_data(..., "mmap")
+```
+
+Scene lists (`METADATA_DIR`). Each is a numpy object array of scene folder names:
+
+```text
+<METADATA_DIR>/train/blendedmvs_scene_list_train.npy
+<METADATA_DIR>/val/blendedmvs_scene_list_val.npy
+```
+
+`scene_meta.json` fields:
+
+- `scene_name`, `dataset_name` (`"blendedmvs"`), `version` (`"0.1"`),
+  `camera_model` (`"PINHOLE"`), `camera_convention` (`"opencv"`), `scale_type` (`"colmap"`),
+  `shared_intrinsics` (`false`).
+- `frames`: a list of `{frame_name, image, file_path, depth, pred_mask_moge2,
+  transform_matrix, h, w, fl_x, fl_y, cx, cy}`. `transform_matrix` is the 4x4
+  camera-to-world matrix. The loader adds `frame_names` (name to index) automatically.
+- `frame_modalities`: `{"image": {"frame_key": "image", "format": "image"},
+  "depth": {"frame_key": "depth", "format": "depth"},
+  "pred_mask": {"moge2": {"frame_key": "pred_mask_moge2", "format": "binary"}}}`.
+  The mask must be nested under `pred_mask.moge2`, or the loader fails with
+  `Modality 'pred_mask' not found`.
+
+How the example conversion built these files:
+
+- Take the first 32 sorted JPGs per scene that have matching `.exr` and `.npz` files.
+  Keep scenes with at least 8 valid frames.
+- Intrinsics come from `npz["intrinsics"]`. The camera-to-world pose comes from
+  `R_cam2world` and `t_cam2world`.
+- The mask is `isfinite(depth) & depth > 0`.
+- The covisibility map in the 100-scene run was a frame-index falloff,
+  `max(0, 1 - |i - j| / 8)`, not geometric covisibility. Compute real covisibility
+  before drawing conclusions from the data.
+- The 100-scene subset is the 100 smallest of the 502 scene IDs (20%).
+
+### Train
+
+```bash
+ROOT_DATA_DIR=/data/bmvs20_wai/blendedmvs \
+METADATA_DIR=/data/bmvs20_wai/metadata \
+MAX_STEPS=100 \
+OUTPUT_DIR=./output/mapanything-bmvs \
+./primus-cli direct -- train posttrain \
+  --config examples/vision/configs/MI355X/mapanything-posttrain.yaml
+```
+
+Environment variables, with the config defaults:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ROOT_DATA_DIR` | empty (required) | Folder containing the scene folders |
+| `METADATA_DIR` | empty (required) | Folder containing `train/` and `val/` scene lists |
+| `VAL_ROOT_DATA_DIR` | empty | Validation scene folder; evaluation is off without it |
+| `DATASET_CLASS` | `BlendedMVSWAI` | Dataset class |
+| `MAX_STEPS` | `100` | Training steps |
+| `OUTPUT_DIR` | `./output/mapanything` | Where checkpoints and metrics are written |
+| `SAVE_STEPS` | `100` | Checkpoint every N steps (`0` = off) |
+| `EVAL_STEPS` | `0` | Evaluate every N steps (`0` = off) |
+| `MAX_IMAGES_PER_GPU` | `48` | Per-GPU image budget per step (dynamic batch, not a fixed sample count) |
+| `NUM_VIEWS` | `4` | Views per sample |
+| `WARMUP_STEPS` | `10` | Cosine schedule warmup |
+| `ATTENTION_BACKEND` | `aiter` | Attention kernel |
+| `PARALLELISM_MODE` | `ddp` | Distributed mode |
+| `GRADIENT_CHECKPOINTING` | `false` | Activation checkpointing |
+| `SEED` | `42` | Seed for sampling and augmentation |
+| `PRETRAINED_PATH` | `facebook/map-anything-apache` | Hugging Face repo id, local `.pt`/`.pth`/`.safetensors`, or `random` |
+
+Fixed settings in the config (not environment variables):
+
+- AdamW with lr `1e-4`, encoder lr `5e-6`, weight decay `0.05`, betas `(0.9, 0.95)`,
+  gradient clipping `1.0`. Cosine schedule with `eta_min` ratio `0.01`.
+- bf16. Resolution `518 x 392`. DINOv2 normalization. Augmentation
+  `colorjitter+grayscale+gaublur`, `aug_crop 16`. Covisibility threshold `0.25`.
+- `variable_num_views: true`. This is not an environment variable. To match the
+  100-step comparison runs, set it to `false` in the YAML, and use
+  `WARMUP_STEPS=0 SAVE_STEPS=0` on the command line.
+- Loss: the training objective includes confidence-weighted terms, so `loss_all` can
+  go negative. Use `geom_loss_no_conf` (the loss with the confidence term removed) to
+  compare runs. Every training row in `metrics.jsonl` includes it, together with
+  `pts3d`, `depth`, `pose_t` and `mask`.
+
+Outputs in `OUTPUT_DIR`:
+
+| File | Content |
+|---|---|
+| `metrics.jsonl` | One `"type": "train"` row per step, `"type": "eval"` rows at evaluation steps |
+| `logs/post_trainer/rank-N/info.log` | Per-rank trainer logs, written under the workspace (`PRIMUS_WORKSPACE`, default `./output`). To keep a single stdout file, pipe the command through `tee run.log` |
+| `step_<N>.pt` | Periodic full checkpoints (model, optimizer, scheduler). Only the newest `save_total_limit` (2) are kept |
+| `last.pt` | Full training state at the final step. Resuming loads this file. About 15 GB for this model |
+| `model.safetensors` | Weights only, exported at the end (about 5 GB). Use this for inference or as a starting point |
+
+### Test: evaluation on held-out BlendedMVS scenes
+
+Evaluation is the only test path. It runs during training on a fixed list of
+validation batches. Use scenes that are not in the training list.
+
+1. Put the validation scenes in the same WAI layout under `VAL_ROOT_DATA_DIR`.
+2. Write `METADATA_DIR/val/blendedmvs_scene_list_val.npy`, listing the validation scene folder names.
+3. Set `VAL_ROOT_DATA_DIR` and `EVAL_STEPS`:
+
+```bash
+ROOT_DATA_DIR=/data/bmvs20_wai/blendedmvs \
+METADATA_DIR=/data/bmvs20_wai/metadata \
+VAL_ROOT_DATA_DIR=/data/bmvs_val_wai/blendedmvs \
+MAX_STEPS=100 EVAL_STEPS=25 \
+OUTPUT_DIR=./output/mapanything-bmvs \
+./primus-cli direct -- train posttrain \
+  --config examples/vision/configs/MI355X/mapanything-posttrain.yaml
+```
+
+How evaluation is set up:
+
+- `eval_at_start: true` runs one baseline evaluation before training. It is written to
+  `metrics.jsonl` only.
+- The eval list is fixed by `eval_total_batches: 16` and `eval_seed: 1234`, so every
+  evaluation sees the same batches whatever the GPU count.
+- Validation uses the `val` split, the `imgnorm` transform, no augmentation
+  (`aug_crop 0`), and the same `NUM_VIEWS` (`variable_num_views` is false for val).
+- If `VAL_ROOT_DATA_DIR` is empty, evaluation is off and the log says so.
+
+Each evaluation writes one `"type": "eval"` row to `metrics.jsonl`:
+
+- `step`, `samples`, `eval_loss_all`, `eval_time_s`, `eval_batches_total`,
+  `eval_nonfinite_batches`.
+- One `eval_<component>` key per loss component, sorted by name.
+
+A clean evaluation has `eval_nonfinite_batches` equal to `0`. The loss components
+depend on the model's loss, so check the first eval row for the names present.
+
+There is no standalone test or inference command for MapAnything in this repo.
+`primus/backends/vision/mapanything/utils/inference.py` has helpers, but no CLI wraps them.
+
+### Troubleshooting
+
+- `Modality 'pred_mask' not found`: nest the mask under `pred_mask.moge2` in `frame_modalities`.
+- Empty scene list, or a division by zero in a data worker: no scene has at least 8
+  valid frames. Check the scene list and the frame filters above.
+- Slow first step: aiter compiles its kernels on first use. Rank 0 compiles before the
+  other ranks start, so the other ranks wait.
+- Hugging Face rate limit or `401`: set `HF_TOKEN`.
+- `torchvision` cannot decode PNG (no libPNG): the loader falls back to PIL
+  automatically.

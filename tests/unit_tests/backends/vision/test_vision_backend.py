@@ -75,8 +75,8 @@ def test_worldmirror_stage2_requires_a_checkpoint():
 
 
 def test_registry_names_match_the_builders():
-    assert set(MODEL_BUILDERS) == {"vggt", "worldmirror", "synthetic"}
-    assert set(DATASET_BUILDERS) == {"vggt", "worldmirror", "synthetic"}
+    assert set(MODEL_BUILDERS) == {"vggt", "worldmirror", "mapanything", "synthetic"}
+    assert set(DATASET_BUILDERS) == {"vggt", "worldmirror", "mapanything", "synthetic"}
     assert set(TRAINER_BUILDERS) == {"fsdp2"}
     with pytest.raises(KeyError, match="Unknown vision model"):
         get_model_builder("missing")
@@ -114,7 +114,7 @@ def test_vision_package_does_not_import_a_checkout():
     owned = [
         path
         for path in root.rglob("*.py")
-        if not path.relative_to(root).as_posix().startswith(("vggt_model/", "worldmirror/"))
+        if not path.relative_to(root).as_posix().startswith(("vggt_model/", "worldmirror/", "mapanything/"))
     ]
     for path in owned:
         text = path.read_text()
@@ -129,6 +129,8 @@ def test_vision_package_does_not_import_a_checkout():
         "from primus.backends.vision.worldmirror.src.models.models.visual_transformer import" in worldmirror
     )
     assert "GaussianSplatRenderer" not in worldmirror.split("if self.enable_gs:", 1)[0]
+    mapanything = (root / "mapanything" / "models" / "mapanything" / "model.py").read_text()
+    assert "from primus.backends.vision.mapanything.utils.geometry import" in mapanything
 
 
 def test_synthetic_model_trains_one_step(tmp_path: Path):
@@ -1191,3 +1193,115 @@ def test_aiter_attention_patches_only_the_model_module(monkeypatch):
     q = torch.rand(1, 2, 4, 8)
     expected = shared(query=q, key=q, value=q)
     assert torch.allclose(module.F.scaled_dot_product_attention(q, q, q), expected, atol=1e-2)
+
+
+def test_mapanything_preset_uses_its_learning_rate_and_dataset():
+    args = _build(
+        {
+            "model": {"name": "mapanything", "config": {"pretrained": "random"}},
+            "data": {
+                "root_data_dir": "/data/blendedmvs",
+                "metadata_dir": "/data/metadata",
+                "max_images_per_gpu": 36,
+                "num_views": 4,
+            },
+        }
+    )
+    assert args.model["name"] == "mapanything"
+    assert args.dataset["name"] == "mapanything"
+    assert args.trainer["name"] == "fsdp2"
+    assert args.trainer["args"]["learning_rate"] == 1.0e-4
+    assert args.dataset["config"]["root_data_dir"] == "/data/blendedmvs"
+    assert args.dataset["config"]["metadata_dir"] == "/data/metadata"
+    assert args.dataset["config"]["max_images_per_gpu"] == 36
+    assert args.dataset["config"]["num_views"] == 4
+
+
+def test_mapanything_data_expression_and_mlperf_events():
+    from primus.backends.vision.data.mapanything import (
+        _eval_expression,
+        _train_expression,
+        mlperf_batch_events,
+    )
+
+    cfg = {
+        "root_data_dir": "/data/blendedmvs",
+        "val_root_data_dir": "/data/blendedmvs_val",
+        "metadata_dir": "/data/meta",
+        "dataset_class": "BlendedMVSWAI",
+        "max_images_per_gpu": 48,
+        "num_views": 4,
+        "samples_per_epoch": 1000,
+    }
+    train_expr = _train_expression(cfg)
+    assert train_expr.startswith("1000 @ BlendedMVSWAI(")
+    assert "split='train'" in train_expr
+    assert "ROOT='/data/blendedmvs'" in train_expr
+    val_expr = _eval_expression(cfg)
+    assert val_expr is not None and "split='val'" in val_expr
+    events = mlperf_batch_events(cfg, world=8, accum=2)
+    assert events == [("global_batch_size", 48 * 8 * 2, {"unit": "images", "kind": "max_per_step"})]
+
+
+def test_mapanything_wrapper_forward_eval_and_param_groups(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+
+    from primus.backends.vision.models import mapanything as ma_mod
+
+    class _DummyMapAnything(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = nn.Linear(4, 4)
+            self.head = nn.Linear(4, 4)
+
+        def forward(self, views):
+            return [{"pred": self.head(self.encoder(v["img"].mean(dim=(2, 3))))} for v in views]
+
+    def _dummy_criterion(scale):
+        def _fn(views, preds):
+            total = sum((p["pred"] ** 2).mean() for p in preds) * scale
+            return total, {"part": float(scale)}
+
+        return _fn
+
+    monkeypatch.setattr(ma_mod, "_build_mapanything_instance", lambda cfg: _DummyMapAnything())
+    monkeypatch.setattr(
+        ma_mod,
+        "_build_criterion",
+        lambda expr: _dummy_criterion(1.0 if expr == "train" else 3.0),
+    )
+
+    wrapper = ma_mod.MapAnythingForTraining(
+        {
+            "train_criterion": "train",
+            "eval_criterion": "eval",
+            "base_lr": 1.0e-4,
+            "weight_decay": 0.05,
+            "submodule_configs": {"encoder": {"lr": 5.0e-6, "weight_decay": 0.05}},
+        }
+    )
+    groups = wrapper.param_groups()
+    # encoder (decay + no_decay) and default head (decay + no_decay) -> 4 groups
+    assert len(groups) == 4
+    lrs = {g["lr"] for g in groups}
+    wds = {g["weight_decay"] for g in groups}
+    assert lrs == {5.0e-6, 1.0e-4}
+    assert wds == {0.0, 0.05}
+
+    # 4 views -> view-count scaling multiplies loss by 2/4 = 0.5
+    batch = [{"img": torch.ones(2, 4, 2, 2), "data_norm_type": ["dinov2"]} for _ in range(4)]
+    loss_train = wrapper(batch)
+    assert wrapper.last_metrics["num_images"] == 8.0
+    assert wrapper.last_metrics["part"] == 1.0
+
+    wrapper.eval_mode = True
+    loss_eval = wrapper(batch)
+    assert wrapper.last_metrics["part"] == 3.0
+    assert torch.isclose(loss_eval, loss_train * 3.0)
+    assert set(wrapper.export_state_dict().keys()) == {
+        "encoder.weight",
+        "encoder.bias",
+        "head.weight",
+        "head.bias",
+    }

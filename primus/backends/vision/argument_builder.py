@@ -85,6 +85,26 @@ _DATASETS: dict[str, dict[str, Any]] = {
             "train_datasets": None,
         },
     },
+    "mapanything": {
+        "name": "mapanything",
+        "config": {
+            "root_data_dir": "",
+            "val_root_data_dir": "",
+            "metadata_dir": "",
+            "dataset_class": "BlendedMVSWAI",
+            "max_images_per_gpu": 48,
+            "num_views": 4,
+            "variable_num_views": True,
+            "resolution": [518, 392],
+            "data_norm_type": "dinov2",
+            "aug_crop": 16,
+            "transform": "colorjitter+grayscale+gaublur",
+            "covisibility_thres": 0.25,
+            "num_workers": 4,
+            "train_datasets": None,
+            "val_datasets": None,
+        },
+    },
     "synthetic": {
         "name": "synthetic",
         "config": {
@@ -169,7 +189,12 @@ class VisionArgBuilder:
             known = ", ".join(sorted(_DATASETS))
             raise ValueError(f"Unsupported vision model name: {model_name!r}. Known models: {known}.")
 
-        learning_rate = {"vggt": 5.0e-5, "worldmirror": 1.0e-4, "synthetic": 1.0e-3}[model_name]
+        learning_rate = {
+            "vggt": 5.0e-5,
+            "worldmirror": 1.0e-4,
+            "mapanything": 1.0e-4,
+            "synthetic": 1.0e-3,
+        }[model_name]
         normalized = {
             "model": model,
             "dataset": copy.deepcopy(_DATASETS[model_name]),
@@ -264,6 +289,19 @@ class VisionArgBuilder:
             "global_batch_size",
             "samples_per_epoch",
             "train_datasets",
+            "test_datasets",
+            "root_data_dir",
+            "val_root_data_dir",
+            "metadata_dir",
+            "dataset_class",
+            "num_views",
+            "variable_num_views",
+            "resolution",
+            "data_norm_type",
+            "aug_crop",
+            "transform",
+            "covisibility_thres",
+            "val_batch_size",
             "seed",
             "augment",
             "length",
