@@ -17,6 +17,9 @@ import torch
 import torch.nn.functional as F
 
 from primus.backends.megatron.megatron_pretrain_trainer import MegatronPretrainTrainer
+from primus.backends.megatron.training.diffusion.loss_computation import (
+    train_loss_report,
+)
 from primus.core.utils.module_utils import log_rank_0
 
 
@@ -287,7 +290,7 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
                 # microbatches. That is invisible at one microbatch per rank per step
                 # and halves the reported validation loss at two, which under
                 # mlperf_mode trips the convergence gate at roughly half the samples it
-                # should. The training path below clones for the same reason.
+                # should. The training path below copies for the same reason.
                 return loss_sum, {"loss": (loss_sum.detach().clone(), sample_count.detach())}
 
             return noise_pred, val_loss_func
@@ -300,9 +303,7 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
                 output_tensor, self._last_clean_latents, self._last_noise, self._last_loss_mask
             )
 
-            reporting_metrics = {"reduced_train_loss": loss.detach().clone()}
-
-            return loss, reporting_metrics
+            return loss, {"reduced_train_loss": train_loss_report(loss)}
 
         return noise_pred, diffusion_loss_func
 
