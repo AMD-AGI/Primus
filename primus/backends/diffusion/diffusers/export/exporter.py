@@ -106,8 +106,9 @@ def export_tensors(
     flat = flat_of(model)
     if flat is not None:
         # sharding zero1_flat: the weights are views of the flat buckets and the last step's all-gathers are waited by
-        # the next forward's pre-hooks; no forward runs before an export, so wait here (before the first read)
-        flat.wait_param_sync()
+        # the next forward's pre-hooks; no forward runs before an export, so wait here (before the first read). With the
+        # pre-quantized weight gather the weights have no resident bf16 copy: this also refreshes it from the masters.
+        flat.prepare_export()
     peft = is_peft(model)
     if lora_only is None:
         lora_only = peft

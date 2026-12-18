@@ -420,14 +420,12 @@ def attach_flat(flat: Any, groups: Tuple[Any, bool], bucket_ids: Iterable[int]) 
     ids = sorted({int(i) for i in bucket_ids})
     if not ids:
         raise ValueError(f"{MODULES_KEY}: no flat bucket to attach the copy-engine all-gather to")
-    handles = [rendezvous_buffer(flat.buckets[i].param_buf, group) for i in ids]
+    handles = [rendezvous_buffer(buf, group) for i in ids for buf in flat.symm_buffers(i)]
     flat.use_sdma_gather(group, ids, handles, gather_stream())
     if not _PIN_REGISTERED:
         atexit.register(pin_symm_mem_pools)
         _PIN_REGISTERED = True
-    gib = (
-        sum(flat.buckets[i].param_buf.numel() * flat.buckets[i].param_buf.element_size() for i in ids) / 2**30
-    )
+    gib = sum(buf.numel() * buf.element_size() for i in ids for buf in flat.symm_buffers(i)) / 2**30
     message = (
         f"zero1_flat/SDMA: copy-engine all-gather (symm) attached to {len(ids)} of {len(flat.buckets)} buckets "
         f"({gib:.2f} GiB of symmetric param buffers on the zero-CTA twin group {group.group_name}); every bucket "
