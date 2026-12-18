@@ -43,6 +43,9 @@ class ParallelDims:
         1  #: ring-attention part of ``cp`` (the rest, ``cp // cp_ring``, is Ulysses); the mesh axis ``ring``
     )
     tp: int = 1  #: tensor-parallel degree, the innermost mesh dimension
+    tp_sequence_parallel: bool = (
+        False  #: opt-in sequence parallelism over the TP group (not a mesh axis; see ``tp_sp.py``)
+    )
 
     def __post_init__(self) -> None:
         for name in ("dp_replicate", "dp_shard", "cp", "cp_ring", "tp"):
@@ -89,6 +92,7 @@ def resolve_dims(
     dp_shard: Optional[int] = None,
     cp_ring: int = 1,
     tp: int = 1,
+    tp_sequence_parallel: bool = False,
 ) -> ParallelDims:
     """Fill in ``dp_shard`` (the remainder of the world) and check the product."""
     if dp_replicate < 1 or cp < 1 or tp < 1:
@@ -100,7 +104,7 @@ def resolve_dims(
                 f"x tp ({tp})"
             )
         dp_shard = world_size // (dp_replicate * cp * tp)
-    dims = ParallelDims(dp_replicate, dp_shard, cp, cp_ring, tp)
+    dims = ParallelDims(dp_replicate, dp_shard, cp, cp_ring, tp, tp_sequence_parallel)
     if dims.world_size != world_size:
         raise ValueError(
             f"dp_replicate ({dp_replicate}) x dp_shard ({dp_shard}) x cp ({cp}) x tp ({tp}) = "
