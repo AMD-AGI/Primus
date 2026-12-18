@@ -128,15 +128,16 @@ def _load_kwargs(model_cls: Any, device: str) -> dict:
 
 
 def assert_sharded(engine: Any, pmesh: Any) -> None:
-    """A multi-rank run must have an FSDP-wrapped (``sharding: zero2 | zero3``) or DDP-wrapped (``ddp | zero1``)
-    model: without it every rank trains its own unsynchronised replica while the logged loss (a data-parallel
-    mean) still looks healthy. There is no opt-out: nothing else in the engine synchronises gradients. Any engine
-    entry point other than this trainer must call it too."""
+    """A multi-rank run must have an FSDP-wrapped (``sharding: zero2 | zero3``), DDP-wrapped (``ddp | zero1``) or
+    flat-bucket (``zero1_flat``) model: without it every rank trains its own unsynchronised replica while the logged
+    loss (a data-parallel mean) still looks healthy. There is no opt-out: nothing else in the engine synchronises
+    gradients. Any engine entry point other than this trainer must call it too."""
     if pmesh is None or pmesh.mesh is None:  # one rank
         return
-    is_ddp = getattr(engine, "_is_ddp", None)
-    if is_ddp is not None and is_ddp():
-        return
+    for probe in ("_is_ddp", "_is_flat"):  # these models synchronise their own gradients
+        is_wrapped = getattr(engine, probe, None)
+        if is_wrapped is not None and is_wrapped():
+            return
     if not engine._is_fsdp():
         raise RuntimeError(
             f"world size {pmesh.dims.world_size} (dp_replicate={pmesh.dims.dp_replicate}, "
@@ -350,11 +351,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         if (
             getattr(self, "objective_name", None) == "dpo"
             and self._world_size() > 1
-            and ddp.sharding_from_options() in ddp.REPLICATED
+            and ddp.sharding_from_options() in (*ddp.REPLICATED, *ddp.FLAT_SHARDINGS)
         ):
             raise ValueError(
                 f"{ddp.KEY}: {ddp.sharding_from_options()} is refused with objective dpo (several forwards with "
-                "gradient before one backward do not work through the DDP wrapper); use sharding: zero2 or zero3"
+                "gradient before one backward do not work through the DDP wrapper or the flat buckets); use "
+                "sharding: zero2 or zero3"
             )
         ddp.validate_sharding(
             ddp.sharding_from_options(),

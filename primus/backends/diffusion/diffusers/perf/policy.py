@@ -133,7 +133,7 @@ class Facts:
         False  #: a loss-spike guard with ``spike_action: skip`` is on (it needs the loss before the update)
     )
     sharding: str = (
-        "zero3"  #: ``primus_diffusion_parallel.sharding`` on a multi-rank run (zero3 | zero2 | zero1 | ddp)
+        "zero3"  #: ``primus_diffusion_parallel.sharding`` on a multi-rank run (zero3, zero2, zero1, ddp, zero1_flat)
     )
 
     @property
@@ -242,6 +242,7 @@ def _explicit(path: str, public: Optional[Dict[str, Any]] = None) -> Any:
 def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> ResolvedPerf:
     """The effective value of every knob for the loaded options and ``facts``. Pure: nothing is injected here
     (:func:`apply` does that), so tests can compare the tables."""
+    from primus.backends.diffusion.diffusers.distributed.ddp import FLAT_SHARDINGS
     from primus.backends.diffusion.diffusers.distributed.fsdp import (
         bf16_gather_mode,
         no_reshard_units_from_options,
@@ -294,7 +295,11 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
                 inert = (
                     f"inert: sharding {facts.sharding} (DDP, no FSDP)"
                     if facts.sharding in ("ddp", "zero1")
-                    else "inert: no FSDP (single process)"
+                    else (
+                        f"inert: sharding {facts.sharding} (flat buckets, no FSDP)"
+                        if facts.sharding in FLAT_SHARDINGS
+                        else "inert: no FSDP (single process)"
+                    )
                 )
                 items[key] = Item(items[key].value, items[key].source, inert)
 
@@ -341,7 +346,7 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             )
         elif not facts.has_wrap_units:
             reason = "the model has no fsdp_wrap_units() to compile"
-        elif not facts.fsdp:
+        elif not facts.fsdp and facts.sharding not in FLAT_SHARDINGS:
             reason = (
                 "single process (no FSDP): compile is off without FSDP (no single-process compile evidence); "
                 "set primus_diffusion_compile.enable: true to force it"
