@@ -15,7 +15,14 @@ computed from the exact input tensors of that call:
     Linears, any sign scheme) vs the FP64 product of the FP8 operands it was given, dequantized exactly (GEMM
     accumulation only); every mx_quant_dual call vs the OCP reference quantizer (codes / E8M0 scales, value error);
   * TE MXFP8 (GB300, FLUX_TE_MXFP8=1): every general_gemm call vs the FP64 product of the OCP-reference dequantized
-    BF16 sources of its operands, every quantize call vs the OCP reference (dequantized values).
+    BF16 sources of its operands, every quantize call vs the OCP reference (dequantized values);
+  * Primus-Turbo FP8 attention (FLUX_ATTN_FP8=1): every flux_fp8::attn_fwd / attn_bwd call, per product (QK, PV,
+    [Psum], dP, dV, dK, dQ), by primus_turbo.triton.attention.flux_attn_fp8_probe: a sub-problem (batch 0, the first
+    heads, full sequence: the training call's tile keys) replayed from the call's exact e4m3 operands and scales with
+    the kernels' product dump; value - RN_fp32(fp64 ref of the same operands) per product, sigma-tile clustered z,
+    the plain replay as the positive control, Scheme 4 kappa from forced sigma +1 / -1 replays, and a bit-exact repro
+    gate vs the training call's outputs. Records -> census_attn_step<N>.jsonl, summary "attn" in census_step<N>.json
+    (per-call scheme census vs the GEMM scheme, pooled z per product, errors; NUMBUG_ATTN_PROBE_STRICT=1 raises).
 Pure data movement (views, copies, cat, index, collectives, fills) is counted, not checked.
 
 Per call: rel_rms = rms(out - ref) / rms(ref); z = signed mean error / its standard error over the output elements,
@@ -57,6 +64,9 @@ _MOVE_PREFIX = ("view", "_unsafe_view", "_reshape", "split", "slice", "select", 
                 "copy", "_foreach_copy", "empty", "new_", "zeros", "ones", "full", "fill", "rand", "normal", "bernoulli",
                 "uniform", "bitwise", "logical", "_assert", "sym_", "lift", "_to_dtype_layout", "detach", "alias",
                 "_conj", "_neg_view", "_nested")
+_FLUX_ATTN = ("flux_fp8::attn_fwd", "flux_fp8::attn_bwd")
+ATTN_STRICT = os.environ.get("NUMBUG_ATTN_PROBE_STRICT", "0") == "1"
+ATTN_CALLS = int(os.environ.get("NUMBUG_CENSUS_ATTN_CALLS", "0") or 0)  # > 0: probe only the first N calls per pass
 _ATTN_FWD = ("_scaled_dot_product_flash_attention.", "_scaled_dot_product_efficient_attention.",
              "_scaled_dot_product_cudnn_attention.", "_scaled_dot_product_flash_attention_for_cpu.")
 
@@ -312,6 +322,8 @@ class Census:
         self.te_src = {}
         self.mode = None
         self.t0 = 0.0
+        self.attn_recs = []   # FP8 attention product records (flux_attn_fp8_probe)
+        self.attn_calls = []  # FP8 attention per-call census
 
     # ---- tracker: forward = innermost module on the stack; backward = module whose output grad arrived last
     def _hooks(self):
@@ -498,6 +510,8 @@ class Census:
         key = name
         short = base.split("::")[-1]
         self.counts[key] += 1
+        if base in _FLUX_ATTN:
+            return self._flux_attn(func, base, key, args, kwargs)
         if not base.startswith("aten::") and not base.startswith("primus"):
             self.skipped[key] += 1  # collectives (c10d, _c10d_functional), profiler, ...
             return func(*args, **kwargs)
@@ -693,6 +707,115 @@ class Census:
         for nm, acc in accs.items():
             self._rec("attention_bwd" if bwd else "attention_fwd", name, nm, tuple(q.shape), acc.result())
 
+    # ---- Primus-Turbo FP8 attention (flux_fp8::attn_fwd / attn_bwd custom ops)
+    def _flux_attn(self, func, base, key, args, kwargs):
+        from primus_turbo.triton.attention import flux_attn_fp8 as fa
+
+        bwd = base.endswith("attn_bwd")
+        cap = None
+        if bwd:  # the backward's e4m3 dO, its scale and nl / nd, captured from the training call itself
+            old, fa.CAP = fa.CAP, {}
+            try:
+                out = func(*args, **kwargs)
+                cap = fa.CAP
+            finally:
+                fa.CAP = old
+        else:
+            out = func(*args, **kwargs)
+        pas = "bwd" if bwd else "fwd"
+        i = sum(1 for c in self.attn_calls if c["pass"] == pas)
+        lab = self.label[0]
+        self._guard(key, lambda: self._flux_attn_check(fa, pas, i, lab, func, args, kwargs, out, cap))
+        return out
+
+    def _flux_attn_check(self, fa, pas, i, lab, func, args, kwargs, out, cap):
+        from primus_turbo.triton.attention import flux_attn_fp8_probe as fp
+
+        sch = fa.SCH
+        qks = bool(fa._qks(sch, None))
+        prods = fp.products(pas, sch, qks, fa.LSUM)
+        d = _bind(func, args, kwargs)
+        q8 = out[2] if pas == "fwd" else d["q8"]
+        self.attn_calls.append({"pass": pas, "i": i, "label": lab, "scheme": fp.label(prods), "products": prods,
+                                "shape": list(q8.shape)})
+        if ATTN_CALLS and i >= ATTN_CALLS:
+            return
+        if pas == "fwd":
+            o, lse, q8, k8, v8, sc, sds = out
+            recs = fp.fwd(q8, k8, v8, sc, sds, o, lse)
+        else:
+            dq, dk, dv = out
+            recs = fp.bwd(d["q8"], d["k8"], d["v8"], d["sc"], d["sds"], cap, dq, dk, dv)
+        for r in recs:
+            r.update(call=i, label=lab)
+            self.attn_recs.append(r)
+
+    def _attn_summary(self):
+        """per-call scheme census (every call: the GEMM scheme) and per-product pooled statistics (Stouffer over the
+        calls; one call = one independent Scheme 4 seed word); errors = the hard checks."""
+        if not self.attn_calls:
+            return None
+        errs = []
+        try:
+            from primus_turbo.pytorch.ops import scheme2 as s2
+
+            want = {"": "plain", "s1": "s1", "s4": "s4"}.get(getattr(s2, "SCHEME", ""), getattr(s2, "SCHEME", ""))
+        except Exception:  # noqa: BLE001
+            want = None
+        n = defaultdict(int)
+        lab = defaultdict(int)
+        for c in self.attn_calls:
+            n[c["pass"]] += 1
+            lab[c["scheme"]] += 1
+        if n["fwd"] != n["bwd"]:
+            errs.append(f"FP8 attention calls: fwd {n['fwd']} != bwd {n['bwd']}")
+        if want is not None and set(lab) != {want}:
+            errs.append(f"FP8 attention per-call schemes {dict(lab)}, expected all {want}")
+        st = lambda zs: sum(zs) / math.sqrt(len(zs)) if zs else float("nan")
+        by = defaultdict(list)
+        for r in self.attn_recs:
+            by[r["gemm"]].append(r)
+        prod = {}
+        for p, rs in sorted(by.items()):
+            zt = [r["kernel"]["z_tile"] for r in rs]
+            pz = [r["plain_rerun"]["z_2way"] for r in rs]
+            kz = [r["kappa"]["z"] for r in rs if "kappa" in r]
+            rep = sum(1 for r in rs if not r["repro"]["ok"])
+            v = defaultdict(int)
+            for r in rs:
+                v[r["verdict"]] += 1
+            e = dict(records=len(rs), verdicts=dict(v), pooled_z_tile=st(zt), max_abs_z_tile=max(abs(z) for z in zt),
+                     pooled_kappa_z=st(kz) if kz else None, pooled_plain_z_2way=st(pz), max_plain_z_2way=max(pz),
+                     mean_bias=sum(r["kernel"]["bias"] for r in rs) / len(rs),
+                     mean_plain_bias=sum(r["plain_rerun"]["bias"] for r in rs) / len(rs), repro_fail=rep)
+            prod[p] = e
+            arm = rs[0]["scheme"]
+            if rep:
+                errs.append(f"{p}: {rep} replays differ from the training call (repro gate)")
+            if arm == "s4":
+                if kz and abs(e["pooled_kappa_z"]) > 3:
+                    errs.append(f"{p}: pooled kappa z {e['pooled_kappa_z']:.2f} (Scheme 4 residual bias)")
+                if abs(e["pooled_z_tile"]) > 3:
+                    errs.append(f"{p}: pooled realized z {e['pooled_z_tile']:.2f}")
+                if e["max_abs_z_tile"] > 4.5:
+                    errs.append(f"{p}: a record with |z_tile| {e['max_abs_z_tile']:.2f} > 4.5")
+            elif arm == "s1":
+                z2 = [r["kernel"]["z_2way"] for r in rs]
+                if abs(st(z2)) > 3:
+                    errs.append(f"{p}: Scheme 1 pooled z_2way {st(z2):.2f}")
+        want_p = set()
+        for c in self.attn_calls:
+            want_p |= {p for p in c["products"] if p not in ("QK_dkdv", "QK_dq")}
+        miss = sorted(want_p - set(by)) if self.attn_recs else []
+        if miss and not self.failed.get("flux_fp8::attn_fwd.default") and not self.failed.get("flux_fp8::attn_bwd.default"):
+            errs.append(f"FP8 attention products without a record: {miss}")
+        for k in ("flux_fp8::attn_fwd.default", "flux_fp8::attn_bwd.default"):
+            if self.failed.get(k):
+                errs.append(f"{k}: {self.failed[k]} probe failures ({self.fail_msg.get(k, '')})")
+        qr = [r["qk_recompute"] for r in self.attn_recs if "qk_recompute" in r]
+        return dict(calls=dict(n), per_call_scheme=dict(lab), want=want, products=prod,
+                    qk_recompute_symmetric=all(x["ab_symmetric"] for x in qr) if qr else None, errors=errs)
+
     # ---- kernel coverage: one profiled step before the census step (same kernels, no census overhead)
     def _prof_begin(self):
         from torch.profiler import ProfilerActivity, profile
@@ -804,5 +927,13 @@ class Census:
                     ops_seen=dict(self.counts), unchecked=dict(self.skipped), failed=dict(self.failed),
                     fail_msg=self.fail_msg, types=types, n_flags=len(flags), flags=flags,
                     n_z_rounding_only=len(rn_only), z_rounding_only=rn_only)
+        attn = self._attn_summary()
+        if attn is not None:
+            summ["attn"] = attn
+            with open(os.path.join(self.out, f"census_attn_step{step}.jsonl"), "w") as f:
+                for r in self.attn_recs:
+                    f.write(json.dumps(r) + "\n")
         with open(os.path.join(self.out, f"census_step{step}.json"), "w") as f:
             json.dump(summ, f, indent=1)
+        if attn is not None and attn["errors"] and ATTN_STRICT:
+            raise RuntimeError(f"numbug census: FP8 attention check failed at step {step}: {attn['errors'][:5]}")
