@@ -186,6 +186,13 @@ def test_run_and_time_turns_the_validation_loss_and_samples_into_the_run(gbs, it
     )
 
 
+def test_run_and_time_evaluates_at_least_every_step():
+    # fewer samples than half a batch would round the interval to 0, which turns the evaluation off
+    rc, out = _run_and_time(EVAL_INTERVAL_SAMPLES=100, PRIMUS_GLOBAL_BATCH_SIZE=256)
+    assert rc == 0, out
+    assert "PRIMUS_EVAL_INTERVAL=1 " in out
+
+
 def test_run_and_time_refuses_an_incomplete_metric():
     assert _run_and_time(QUALITY_METRIC="val_loss")[0] != 0  # no TARGET_VAL_LOSS
     assert _run_and_time(QUALITY_METRIC="bleu")[0] != 0

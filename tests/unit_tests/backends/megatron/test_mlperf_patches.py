@@ -560,7 +560,10 @@ class TestAccuracyTarget:
         )
 
         megatron_args.train_iters = 300
-        patch_mlperf_logging(_make_ctx(mlperf_mode=True, mlperf_target_accuracy=0.9))
+        # the image-QA benchmark: Megatron's evaluation after the loop is skipped (Flux evaluates it)
+        patch_mlperf_logging(
+            _make_ctx(mlperf_mode=True, mlperf_target_accuracy=0.9, mlperf_benchmark="muse_spark_open")
+        )
         # pipeline parallel: rank 0 sees no loss; the throughput still counts the consumed samples
         mt.training_log({}, {}, 1e-5, 100)
         for _ in range(2):  # the last eval step, then Megatron's evaluation after the loop
@@ -576,6 +579,76 @@ class TestAccuracyTarget:
             if c.kwargs.get("key") == "throughput"
         ]
         assert thr and thr[0] > 0
+
+
+def _mlperf_with_fake_logger(monkeypatch):
+    """The fake Megatron and a MagicMock mllogger (as test_the_last_step_without_the_target_aborts_once)."""
+    import sys as _sys
+
+    mt, megatron_args = _install_fake_megatron(monkeypatch)
+    monkeypatch.setattr(
+        "primus.backends.megatron.patches.mlperf_logging_patches.log_rank_0", lambda *a, **k: None
+    )
+    mllogger, mllog, pkg = MagicMock(), MagicMock(), MagicMock()
+    mllog.get_mllogger.return_value = mllogger
+    mllog.constants = MagicMock()
+    mllog.constants.EVAL_ACCURACY, mllog.constants.RUN_STOP = "eval_accuracy", "run_stop"
+    pkg.mllog = mllog
+    monkeypatch.setitem(_sys.modules, "mlperf_logging", pkg)
+    monkeypatch.setitem(_sys.modules, "mlperf_logging.mllog", mllog)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("MLLOG_OUTPUT_FILE", "")
+    return mt, megatron_args, mllogger
+
+
+def _run_stops(mllogger):
+    return [c.kwargs.get("value") for c in mllogger.end.call_args_list if c.kwargs.get("key") == "run_stop"]
+
+
+def test_the_image_qa_loss_metric_aborts_at_the_last_step(monkeypatch):
+    # QUALITY_METRIC=val_loss: a run that reaches train_iters above the target ends with run_stop aborted
+    mt, megatron_args, mllogger = _mlperf_with_fake_logger(monkeypatch)
+
+    def inner_eval(*a, **k):
+        megatron_args._eval_val_loss = 0.5
+
+    mt.evaluate_and_print_results = inner_eval
+    from primus.backends.megatron.patches.mlperf_logging_patches import (
+        patch_mlperf_logging,
+    )
+
+    megatron_args.train_iters = 300
+    patch_mlperf_logging(
+        _make_ctx(
+            mlperf_mode=True,
+            target_val_loss=0.21,
+            mlperf_target_accuracy=None,
+            mlperf_benchmark="muse_spark_open",
+        )
+    )
+    mt.evaluate_and_print_results("p", None, None, [MagicMock()], 270, None, MagicMock())
+    assert _run_stops(mllogger) == []  # not the last step: the run goes on
+    for _ in range(2):  # the last eval step, then Megatron's evaluation after the loop
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 300, None, MagicMock())
+    assert _run_stops(mllogger) == ["aborted"]
+
+
+@pytest.mark.parametrize("benchmark, calls", [("flux1", 2), ("muse_spark_open", 1)])
+def test_repeated_evaluations_are_skipped_except_for_flux(monkeypatch, benchmark, calls):
+    # Megatron's evaluation after the loop at the same step: skipped for the image-QA benchmark,
+    # evaluated as before for Flux
+    mt, megatron_args, mllogger = _mlperf_with_fake_logger(monkeypatch)
+    seen = []
+    mt.evaluate_and_print_results = lambda *a, **k: seen.append(a[4])
+    from primus.backends.megatron.patches.mlperf_logging_patches import (
+        patch_mlperf_logging,
+    )
+
+    megatron_args.train_iters = 1000
+    patch_mlperf_logging(_make_ctx(mlperf_mode=True, mlperf_benchmark=benchmark))
+    for _ in range(2):
+        mt.evaluate_and_print_results("p", None, None, [MagicMock()], 100, None, MagicMock())
+    assert seen == [100] * calls
 
 
 # ============================================================================
