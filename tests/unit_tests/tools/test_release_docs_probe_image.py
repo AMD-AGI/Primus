@@ -39,7 +39,17 @@ def probe():
 
 
 def fake_docker(
-    mod, monkeypatch, *, store, inspect_id, inspect_size, images_size, manifest=True, podman=False
+    mod,
+    monkeypatch,
+    *,
+    store,
+    inspect_id,
+    inspect_size,
+    images_size,
+    manifest=True,
+    podman=False,
+    info_fails=False,
+    repo_digests=None,
 ):
     """Fake `docker` for one image on a host with the given image store."""
     image_id = inspect_id.split(":", 1)[-1]
@@ -54,9 +64,13 @@ def fake_docker(
                     "Id": inspect_id,
                     "Created": "2026-12-11T05:00:00Z",
                     "Size": inspect_size,
-                    "RepoDigests": [f"{IMAGE.rsplit(':', 1)[0]}@{MANIFEST}"],
+                    "RepoDigests": (
+                        [f"{IMAGE.rsplit(':', 1)[0]}@{MANIFEST}"] if repo_digests is None else repo_digests
+                    ),
                 }
             )
+        elif cmd[:2] == ["docker", "info"] and info_fails:
+            out, rc = "permission denied while trying to connect to the docker API", 1
         elif cmd[:2] == ["docker", "info"]:
             out = (
                 'overlayfs|[["driver-type","io.containerd.snapshotter.v1"]]'
@@ -119,6 +133,64 @@ def test_graphdriver_store_records_no_on_disk_size_and_the_manifest_id(probe, mo
     assert info["image_id"] == "60855df0aa02"  # not the config digest 7c44f814c210
     assert info["content_size"] == sum(LAYERS)  # the registry's compressed size
     assert "not the containerd image store" in capsys.readouterr().err
+
+
+def test_failed_docker_info_is_an_unknown_store(probe, monkeypatch, capsys):
+    """Not reported as a graphdriver store; the size is not trusted, the ID still comes from the repo digest."""
+    fake_docker(
+        probe,
+        monkeypatch,
+        store="containerd",
+        inspect_id=MANIFEST,
+        inspect_size=sum(LAYERS),
+        images_size="53GB",
+        info_fails=True,
+    )
+    info = probe.inspect_image(IMAGE)
+    assert info["store"] == "unknown"
+    assert info["size_display"] is None
+    assert info["image_id"] == "60855df0aa02"
+    assert "`docker info` failed: permission denied" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "repo_digests",
+    [
+        [],  # loaded or built locally, never pulled
+        [f"rocm/jax-training@{MANIFEST}", f"other.example/ci@{MANIFEST}"],  # none for the probed repository
+    ],
+)
+def test_graphdriver_store_without_the_manifest_digest_records_no_image_id(
+    probe, monkeypatch, capsys, repo_digests
+):
+    """The config digest is not recorded as the image ID."""
+    fake_docker(
+        probe,
+        monkeypatch,
+        store="graphdriver",
+        inspect_id=CONFIG,
+        inspect_size=36_231_538_538,
+        images_size="36.2GB",
+        repo_digests=repo_digests,
+    )
+    info = probe.inspect_image(IMAGE)
+    assert info["image_id"] is None
+    assert "the image ID is not recorded" in capsys.readouterr().err
+
+
+def test_graphdriver_store_with_the_registry_unreachable_records_no_content_size(probe, monkeypatch):
+    """Neither inspect's Size (not the compressed size on this store) nor a made-up 0."""
+    fake_docker(
+        probe,
+        monkeypatch,
+        store="graphdriver",
+        inspect_id=CONFIG,
+        inspect_size=36_231_538_538,
+        images_size="36.2GB",
+        manifest=False,
+    )
+    info = probe.inspect_image(IMAGE)
+    assert info["content_size"] is None and info["compressed_size"] is None
 
 
 def test_containerd_size_that_disagrees_with_the_registry_is_flagged(probe, monkeypatch, capsys):

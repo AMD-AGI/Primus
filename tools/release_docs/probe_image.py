@@ -196,16 +196,24 @@ def inspect_image(image):
     info["store"] = store = docker_store()
     if store != "containerd":
         print(
-            f"WARNING: docker uses the {store} image store here, not the containerd image store: the on-disk "
+            f"WARNING: docker's image store here is {store}, not the containerd image store: the on-disk "
             "size is not recorded (it is not comparable with the release tables: rocm/jax-training:maxtext-v26.11 "
-            "showed 36.2 GB on such a host, 53.0 GB on a containerd host). Probe on a docker host with the "
+            "showed 36.2 GB on a graphdriver host, 53.0 GB on a containerd host). Probe on a docker host with the "
             "containerd image store for it.",
             file=sys.stderr,
         )
         manifest_id = manifest_digest(image, digests)
         if manifest_id:
             info["image_id"] = manifest_id[:12]
-        info["content_size"] = compressed or 0
+        else:
+            # The local ID may be the config digest, not the digest the image is pulled by: record none.
+            print(
+                f"WARNING: no repo digest of {image} gives its manifest digest ({', '.join(digests) or 'none'}): "
+                "the image ID is not recorded",
+                file=sys.stderr,
+            )
+            info["image_id"] = None
+        info["content_size"] = compressed  # inspect's Size is not the compressed size here; None if unknown
         return info
     if compressed and abs(content_size - compressed) > 0.01 * compressed:
         print(
@@ -228,8 +236,12 @@ def inspect_image(image):
 
 def docker_store():
     """'containerd' when docker keeps images in the containerd image store (the
-    snapshotter), else 'graphdriver:<driver>' (e.g. graphdriver:overlay2)."""
+    snapshotter), 'graphdriver:<driver>' (e.g. graphdriver:overlay2) for a classic
+    store, 'unknown' when `docker info` fails."""
     out = run(["docker", "info", "--format", "{{.Driver}}|{{json .DriverStatus}}"])
+    if out.returncode != 0 or "|" not in out.stdout:
+        print(f"WARNING: `docker info` failed: {(out.stderr or out.stdout).strip()}", file=sys.stderr)
+        return "unknown"
     driver, _, status = out.stdout.strip().partition("|")
     if "io.containerd.snapshotter" in status:
         return "containerd"
