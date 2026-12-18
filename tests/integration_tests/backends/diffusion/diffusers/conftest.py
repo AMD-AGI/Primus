@@ -18,7 +18,8 @@ without GPUs or Turbo cannot go green by skipping everything. Only skips tagged 
 reasons are never matched. Other skips (an unmounted dataset, ``TURBO_FAULTS`` known faults) stay skips, and an
 xfail is never converted. The precision gate's ``GATE_SKIP`` ("this Turbo / GPU cannot run the mode") is a
 ``HardwareSkip``: the CI image's Turbo is expected to run every gated mode, so a probe failure must be visible.
-The option is registered here, so pass this directory (or a path below it) on the pytest command line.
+``--update-golden`` makes the golden files of ``e2e/test_golden_gpu.py`` (see ``e2e/golden.py``) instead of comparing with
+them. Both options are registered here, so pass this directory (or a path below it) on the pytest command line.
 An installed diffusers that fails to import is not skipped: modules marked ``# requires-diffusers``
 are collected and error. A module that vanishes at collection (a module-level skip, or no diffusers) has no item
 to convert, so under ``--require-gpu`` the modules in ``_MUST_COLLECT`` that the command line covers must collect
@@ -55,6 +56,13 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help="fail, instead of skip, gpu-marked diffusers-path tests that lack GPUs, gfx950, Primus-Turbo or diffusers",
+    )
+    parser.addoption(
+        "--update-golden",
+        action="store_true",
+        default=False,
+        help="make the golden-value files of e2e/test_golden_gpu.py instead of comparing with them "
+        "(each selected case runs in fresh processes, the tolerance is decided from the repeats; commit the JSON)",
     )
 
 

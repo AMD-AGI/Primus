@@ -1,0 +1,129 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Golden-value regression of the diffusers path (gfx950): 20 steps of four short cases, ``loss`` and ``grad_norm`` of
+every step compared with the JSON next to this file (``golden/<case>_gfx950.json``, see ``golden.py`` for the file
+format and the tolerance rule).
+
+* G1-G3: the tiny Flux / Wan / Qwen-Image smoke configs, 1 GPU.
+* G5: the G1 model with FSDP2 over 2 ranks, in a worker process group (as ``distributed/test_composed_gpu.py``).
+
+Every case runs in a fresh worker process (``golden_worker.py``), for the comparison and for ``--update-golden``
+alike, so the values a golden is made from and the values it is compared with come the same way. A change of the
+numbers fails the case with the differing values and both headers. ``--update-golden`` (pytest option) makes the
+goldens instead of comparing: every selected case is run ``golden.REPEATS`` times, one-GPU repeats rotating over the
+visible GPUs, the tolerance (exact or band) is decided from the repeats and the JSON is written. A case whose repeats
+spread wider than the cap fails as not golden-able and writes nothing. Make the goldens in the CI image with the CI
+step's environment (the values depend on the stack).
+"""
+
+import os
+import signal
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+pytest.importorskip("peft")
+
+from ..hardware import require_gpus  # noqa: E402
+from . import golden  # noqa: E402
+from . import smoke_support as sm  # noqa: E402
+
+ROOT = sm.ROOT
+WORKER = Path(__file__).resolve().with_name("golden_worker.py")
+TIMEOUT_S = 900  # a case is seconds to a few minutes
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _seed(case: golden.Case) -> int:
+    return int(sm.config_params(ROOT / case.config, Path("."), golden.STEPS)["training"]["seed"])
+
+
+def launch_worker(case: golden.Case, workdir: Path, index: int = 0) -> golden.Trace:
+    """The case in a fresh process (torchrun for 2 ranks); its trace. A one-GPU case is pinned to the ``index``-th
+    visible GPU (the repeats of ``--update-golden`` rotate, so an exact golden is exact across devices). The worker's
+    process group is killed on a timeout, so a hung collective leaves no orphans."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    out = workdir / "trace.json"
+    # the config's env block is set before the worker's torch import (empty for the smoke configs)
+    env = dict(os.environ, **sm.env_block(ROOT / case.config))
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(ROOT), os.environ.get("PYTHONPATH", "")) if p)
+    if case.gpus == 1:
+        pin = golden.pin_device(os.environ, index, torch.cuda.device_count())
+        env.update(pin)
+        print(f"{case.id}: {workdir.name} pinned to {pin}")  # shown with -rA: the devices the repeats used
+    args = [case.id, str(workdir / "run"), str(out)]
+    if case.gpus > 1:
+        cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={case.gpus}",
+               "--master_port", str(_free_port()), str(WORKER), *args]  # fmt: skip
+    else:
+        cmd = [sys.executable, str(WORKER), *args]
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _, stderr = proc.communicate(timeout=TIMEOUT_S)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        _, stderr = proc.communicate()
+        timed_out = True
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if timed_out or proc.returncode != 0 or not out.is_file():
+        head = f"TIMEOUT after {TIMEOUT_S} s: workers killed" if timed_out else f"exit code {proc.returncode}"
+        raise AssertionError(f"{case.id}: worker failed ({head})\n" + "\n".join(stderr.splitlines()[-60:]))
+    return golden.load_trace(out.read_text())
+
+
+def _params(case: golden.Case):
+    marks = [pytest.mark.gpu, pytest.mark.gfx950]
+    if case.gpus > 1:
+        marks.append(pytest.mark.multi_gpu(case.gpus))
+    return pytest.param(case.id, id=case.id, marks=marks)
+
+
+@pytest.mark.parametrize("case_id", [_params(c) for c in golden.CASES.values()])
+def test_golden(case_id, tmp_path, request):
+    case = golden.CASES[case_id]
+    require_gpus(case.gpus)
+    header = golden.case_header(case, _seed(case))
+
+    if request.config.getoption("--update-golden"):
+        path, made = golden.regenerate(
+            case.id, header, lambda i: launch_worker(case, tmp_path / f"repeat{i}", i)
+        )  # NotGoldenable fails the test and writes nothing
+        print(
+            f"{case.id}: golden written to {path} (mode {made.mode}, {golden.REPEATS} fresh-process repeats)"
+        )
+        return
+
+    try:
+        want = golden.load_golden(case.id)
+    except golden.GoldenMissing as exc:
+        pytest.fail(str(exc), pytrace=False)
+    mismatches = golden.compare(launch_worker(case, tmp_path / "worker"), want)
+    if mismatches:
+        pytest.fail(golden.failure_message(case.id, want, mismatches, header), pytrace=False)
