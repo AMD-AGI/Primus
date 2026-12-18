@@ -832,28 +832,28 @@ def test_router_uses_upstream_routing_without_primus_args(monkeypatch):
     assert moe.PrimusTopKRouter is not None
     upstream = [c for c in MuseSparkTopKRouter.__mro__ if c.__name__ == "TopKRouter"][-1]
     calls = []
-    monkeypatch.setattr(upstream, "routing", lambda self, logits, **kw: calls.append("up") or ("up", None))
+    monkeypatch.setattr(upstream, "routing", lambda self, logits, **kw: calls.append("up") or "up")
     monkeypatch.setattr(
-        moe.PrimusTopKRouter, "routing", lambda self, logits, **kw: calls.append("primus") or ("primus", None)
+        moe.PrimusTopKRouter, "routing", lambda self, logits, **kw: calls.append("primus") or "primus"
     )
-    # routing returns (probs, routing_map); no global args yet: upstream routing, and the answer is not cached
+    # no global args yet: upstream routing, and the answer is not cached
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None, raising=False)
     r = _bare_router(torch.ones(2, 3))
-    assert r.routing(torch.zeros(1, 2))[0] == "up"
+    assert r.routing(torch.zeros(1, 2)) == "up"
     assert "_use_primus_routing" not in r.__dict__
     # Primus args: Primus routing, decided once and cached on the router
     full = SimpleNamespace(**{k: None for k in moe._PRIMUS_ROUTER_ARGS})
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", full, raising=False)
-    assert r.routing(torch.zeros(1, 2))[0] == "primus"
+    assert r.routing(torch.zeros(1, 2)) == "primus"
     assert r.__dict__["_use_primus_routing"] is True
     monkeypatch.setattr(moe, "_primus_router_args_present", lambda: pytest.fail("not cached"))
-    assert r.routing(torch.zeros(1, 2))[0] == "primus"
+    assert r.routing(torch.zeros(1, 2)) == "primus"
     # Megatron-only args (converter / parity harness): upstream routing, cached
     monkeypatch.undo()
-    monkeypatch.setattr(upstream, "routing", lambda self, logits, **kw: calls.append("up") or ("up", None))
+    monkeypatch.setattr(upstream, "routing", lambda self, logits, **kw: calls.append("up") or "up")
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", SimpleNamespace(), raising=False)
     r2 = _bare_router(torch.ones(2, 3))
-    assert r2.routing(torch.zeros(1, 2))[0] == "up"
+    assert r2.routing(torch.zeros(1, 2)) == "up"
     assert r2.__dict__["_use_primus_routing"] is False
     assert calls == ["up", "primus", "primus", "up"]
 
