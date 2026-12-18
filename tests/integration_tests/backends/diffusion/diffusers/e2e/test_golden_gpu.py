@@ -4,11 +4,13 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Golden-value regression of the diffusers path (gfx950): 20 steps of four short cases, ``loss`` and ``grad_norm`` of
+"""Golden-value regression of the diffusers path (gfx950): 20 steps of five short cases, ``loss`` and ``grad_norm`` of
 every step compared with the JSON next to this file (``golden/<case>_gfx950.json``, see ``golden.py`` for the file
 format and the tolerance rule).
 
 * G1-G3: the tiny Flux / Wan / Qwen-Image smoke configs, 1 GPU.
+* G4: a reduced Flux (2 + 4 blocks at the real width) with MXFP6 forward / MXFP4 backward Turbo linears and the Inductor
+  compile in its deterministic mode, 1 GPU, with cold Inductor and Triton caches.
 * G5: the G1 model with FSDP2 over 2 ranks, in a worker process group (as ``distributed/test_composed_gpu.py``).
 
 Every case runs in a fresh worker process (``golden_worker.py``), for the comparison and for ``--update-golden``
@@ -31,14 +33,17 @@ import pytest
 torch = pytest.importorskip("torch")
 # requires-diffusers: collected only when diffusers imports (see conftest.py)
 
-from ..hardware import require_gpus, require_peft  # noqa: E402
+from ..hardware import require_gpus, require_peft, require_turbo  # noqa: E402
 from ..launch import run_group  # noqa: E402
 from . import golden  # noqa: E402
 from . import smoke_support as sm  # noqa: E402
 
 ROOT = sm.ROOT
 WORKER = Path(__file__).resolve().with_name("golden_worker.py")
-TIMEOUT_S = 900  # a case is seconds to a few minutes
+TIMEOUT_S = {
+    "g4_flux_mx6_reduced": 1800
+}  # a cold Inductor compile of 6 blocks; the rest are seconds to minutes
+DEFAULT_TIMEOUT_S = 900
 
 
 def _free_port():
@@ -57,8 +62,14 @@ def launch_worker(case: golden.Case, workdir: Path, index: int = 0) -> golden.Tr
     process group is killed on a timeout, so a hung collective leaves no orphans."""
     workdir.mkdir(parents=True, exist_ok=True)
     out = workdir / "trace.json"
+    # the Inductor and Triton compile caches are torch settings for this subprocess only (not Primus options): a compiled
+    # case starts from cold caches every time. The FlyDSL and aiter JIT caches are the environment's and stay shared.
+    caches = {
+        "TORCHINDUCTOR_CACHE_DIR": str(workdir / "inductor"),
+        "TRITON_CACHE_DIR": str(workdir / "triton"),
+    }
     # the config's env block is set before the worker's torch import (empty for the smoke configs)
-    env = dict(os.environ, **sm.env_block(ROOT / case.config))
+    env = dict(os.environ, **caches, **sm.env_block(ROOT / case.config))
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(ROOT), os.environ.get("PYTHONPATH", "")) if p)
     if case.gpus == 1:
         pin = golden.pin_device(os.environ, index, torch.cuda.device_count())
@@ -70,12 +81,13 @@ def launch_worker(case: golden.Case, workdir: Path, index: int = 0) -> golden.Tr
                "--master_port", str(_free_port()), str(WORKER), *args]  # fmt: skip
     else:
         cmd = [sys.executable, str(WORKER), *args]
+    timeout = TIMEOUT_S.get(case.id, DEFAULT_TIMEOUT_S)
     try:
-        proc = run_group(cmd, env=env, cwd=ROOT, timeout=TIMEOUT_S)  # kills the whole group on a timeout
+        proc = run_group(cmd, env=env, cwd=ROOT, timeout=timeout)  # kills the whole group on a timeout
     except subprocess.TimeoutExpired as exc:
         tail = "\n".join((exc.stderr or "").splitlines()[-60:])
         raise AssertionError(
-            f"{case.id}: worker failed (TIMEOUT after {TIMEOUT_S} s: workers killed)\n{tail}"
+            f"{case.id}: worker failed (TIMEOUT after {timeout} s: workers killed)\n{tail}"
         ) from None
     if proc.returncode != 0 or not out.is_file():
         raise AssertionError(
@@ -97,6 +109,8 @@ def test_golden(case_id, tmp_path, request):
     case = golden.CASES[case_id]
     require_gpus(case.gpus)
     require_peft()
+    if case.id == "g4_flux_mx6_reduced":
+        require_turbo()
     params = _case_params(case)
     header = golden.case_header(
         case, int(params["training"]["seed"]), attention=golden.attention_backend(params)

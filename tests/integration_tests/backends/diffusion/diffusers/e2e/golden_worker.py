@@ -13,8 +13,9 @@ values a golden is made from and the values it is compared with come the same wa
 global norm.
 
 The launcher (``test_golden_gpu.launch_worker``) sets the process environment before the interpreter starts: the ``env``
-block of the case's YAML (as the Primus runtime would for a launched config; the smoke configs have none) and the
-device the worker is pinned to. Run by hand, the worker needs the same environment.
+block of the case's YAML (as the Primus runtime would for a launched config; only the reduced Flux case has one: the
+Inductor tuning switches), the Inductor and Triton cache directories (a fresh one per run, so a compiled case starts
+cold) and the device the worker is pinned to. Run by hand, the worker needs the same environment.
 """
 
 from __future__ import annotations
@@ -31,7 +32,10 @@ def run_case(case_id: str, workdir: Path) -> dict:
     )
 
     case = golden.CASES[case_id]
-    metrics = sm.run_smoke_metrics(case.kind, workdir, golden.STEPS, resume=False)
+    if case.kind == "config":
+        metrics = sm.run_params(sm.config_params(sm.ROOT / case.config, workdir, golden.STEPS))
+    else:
+        metrics = sm.run_smoke_metrics(case.kind, workdir, golden.STEPS, resume=False)
     return golden.trace_from_metrics(metrics, golden.STEPS)
 
 

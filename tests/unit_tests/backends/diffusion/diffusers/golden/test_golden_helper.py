@@ -334,8 +334,8 @@ def test_a_regenerated_golden_accepts_a_new_run_within_its_band(tmp_path):
 
 # ---------------------------------------------------------------------------------------- tables, option, committed files
 def test_the_case_table_holds_the_golden_cases_each_with_its_config():
-    assert [c.label for c in g.CASES.values()] == ["G1", "G2", "G3", "G5"]
-    assert [c.gpus for c in g.CASES.values()] == [1, 1, 1, 2]
+    assert [c.label for c in g.CASES.values()] == ["G1", "G2", "G3", "G4", "G5"]
+    assert [c.gpus for c in g.CASES.values()] == [1, 1, 1, 1, 2]
     assert all(k == c.id for k, c in g.CASES.items())
     root = Path(g.__file__).resolve().parents[6]
     for c in g.CASES.values():
