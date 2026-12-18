@@ -110,8 +110,11 @@ def _widen_submodules(self_attention_submodules):
     ``megatron/core/models/gpt/experimental_attention_variant_module_specs.py``.
 
     The exception is the two projections under MXFP8 that Primus-Turbo's GEMMs
-    quantize on gfx1250 (``_BF16_INDEX_PROJECTIONS``): they are Transformer
-    Engine's linear, whose FP8 autocast stays off there, so they run in BF16.
+    quantize on gfx1250 (``_BF16_INDEX_PROJECTIONS``, from
+    ``turbo_mxfp8_on_gfx1250``): they are Transformer Engine's linear, and they
+    are BF16 because TE's MXFP8 autocast stays off on gfx1250
+    (``fp8_utils.get_fp8_context``; ``test_primus_turbo_mxfp8_gfx1250.py`` pins
+    that), not because the class is BF16-only.
     They pick the blocks each query reads, so their error changes the selection
     instead of perturbing a value, and at their width quantizing the input costs
     more than the GEMM saves. Their input is detached, and TE's backward leaves
@@ -154,10 +157,9 @@ def patch_minimax_sparse_attention(ctx: PatchContext):
     global _BF16_INDEX_PROJECTIONS
     from megatron.core.models.gpt import gpt_layer_specs as megatron_gpt_layer_specs
 
-    from primus.backends.megatron.patches.turbo.utils import turbo_quantizes_mxfp8
-    from primus.core.utils.gpu_arch import is_gfx1250
+    from primus.backends.megatron.patches.turbo.utils import turbo_mxfp8_on_gfx1250
 
-    _BF16_INDEX_PROJECTIONS = turbo_quantizes_mxfp8(get_args(ctx)) and is_gfx1250()
+    _BF16_INDEX_PROJECTIONS = turbo_mxfp8_on_gfx1250(get_args(ctx))
 
     from primus.backends.megatron.core.models.minimax_m3.minimax_m3_transformer_config import (
         MSATransformerConfig,

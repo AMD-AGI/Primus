@@ -46,6 +46,26 @@ def _ctx(params) -> PatchContext:
     )
 
 
+@pytest.mark.parametrize(
+    "overrides, gfx1250, expected",
+    [
+        ({}, True, True),
+        ({}, False, False),  # another arch: TransformerEngine's MXFP8 autocast can be on
+        (dict(fp8=None), True, False),  # a BF16 run
+        (dict(fp8_recipe="blockwise"), True, False),
+        (dict(enable_primus_turbo=False), True, False),
+        (_NO_TURBO_GEMM, True, False),  # MXFP8 that nothing of Primus-Turbo quantizes
+        (dict(use_turbo_gemm=False), True, True),  # the grouped experts alone
+        (dict(use_turbo_grouped_gemm=False), True, True),  # the linears alone
+    ],
+)
+def test_turbo_mxfp8_on_gfx1250(monkeypatch, overrides, gfx1250, expected):
+    from primus.backends.megatron.patches.turbo.utils import turbo_mxfp8_on_gfx1250
+
+    monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: gfx1250)
+    assert turbo_mxfp8_on_gfx1250(_args(**overrides)) is expected
+
+
 _NO_GEMM = "quantizes only in Primus-Turbo's GEMMs"
 _OLD_TURBO = "needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs"
 _NOT_E4M3 = "needs fp8='e4m3'"
