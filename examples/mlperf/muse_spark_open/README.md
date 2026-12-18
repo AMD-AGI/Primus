@@ -350,9 +350,10 @@ checkpoint converted once with the vision tower:
   override (now `${PRIMUS_MICRO_BATCH_SIZE:-1}`).
 
   **The bf16 tower over one epoch** (seed 1234, GBS 128, MBS 1) is close to the fp32 run with the same
-  seed and data order. Its validation loss is 0.008 higher at the first evaluations, and within 0.001
-  from step 108. It reaches 0.210 at step 189 (24,192 samples), one evaluation after the fp32 run
-  (step 162). It ends the epoch at 0.2051 and 91.03 % accuracy; the fp32 seeds end at 0.2053-0.2067 and
+  seed and data order: 0.001 to 0.008 above that run at most evaluations (training is not bitwise
+  reproducible, so the same seed is not an exact pair), and inside the three fp32 seeds' range at 8 of
+  10 evaluations (0.004 above it at step 27, 0.0003 at step 216). It reaches 0.210 at step 189 (24,192
+  samples), one evaluation after the fp32 run (step 162). It ends the epoch at 0.2051 and 91.03 % accuracy; the fp32 seeds end at 0.2053-0.2067 and
   90.23-90.68 %. HF's own bf16 tower has noisy gradients ([Validation](#validation)), so the recipe
   keeps the fp32 tower; submissions may change the tower's precision if they converge.
 - **Save and reload**: the step-270 save, loaded into an evaluation-only run, answers the 1,000
