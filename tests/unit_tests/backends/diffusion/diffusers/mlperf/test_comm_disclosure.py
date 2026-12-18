@@ -115,3 +115,11 @@ def test_a_zero1_flat_run_discloses_its_bf16_reduce_and_is_inert_at_one_rank():
     assert _comm_of(False, None, flat, flat=True) == "bfloat16"
     # one rank builds no buckets: nothing is gathered, the module's own fp32 parameters are the comm dtype
     assert _comm_of(False, None, flat, flat=False) == "fp32"
+
+
+def test_the_zero1_flat_planes_gather_discloses_the_packs_on_the_wire():
+    flat = {"sharding": "zero1_flat", "reduce_dtype": "bfloat16"}
+    gather = {"mxfp6_prequant_gather": True}
+    assert _comm_of(False, gather, flat, flat=True) == "mxfp4"
+    # one rank builds no buckets: nothing is gathered, the module's own fp32 parameters are the comm dtype
+    assert _comm_of(False, gather, flat, flat=False) == "fp32"

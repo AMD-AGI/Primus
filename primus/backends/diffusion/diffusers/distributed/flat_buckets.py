@@ -144,6 +144,10 @@ class ParamSpec:
     name: str
     numel: int
     group: str  #: parameters of one wrap unit (or one top-level module) share a group and stay in one bucket
+    #: ``None``: gathered as bf16. Otherwise the pre-quantized weight kind (``flat_prequant_plan.KINDS``, ``W6`` now) the
+    #: parameter is gathered as, with its 2-D ``shape`` ``(rows, K)``: it gets a range-closed sub-bucket
+    kind: Optional[str] = None
+    shape: Optional[Tuple[int, int]] = None
 
 
 @dataclass
@@ -151,8 +155,11 @@ class BucketPlan:
     index: int  #: 0 holds the last forward parameters (ready first in backward)
     members: List[Tuple[str, int, int]]  #: ``(name, offset, numel)`` in forward order
     used: int  #: elements covered by the members (with the per-parameter alignment)
-    padded: int  #: ``used`` rounded up to a multiple of ``dp x PARAM_ALIGN``
+    padded: int  #: ``used`` rounded up to a multiple of ``dp x PARAM_ALIGN`` (a weight sub-bucket: ``dp x shard``)
     shard: int  #: ``padded / dp``: the elements one rank owns
+    #: the weight kind of a pre-quantized weight sub-bucket, ``None`` for a bf16 bucket
+    kind: Optional[str] = None
+    group: int = 0  #: the sub-buckets of one group (weights, then the rest) share it (``flat_prequant_plan``)
 
 
 def _round_up(value: int, multiple: int) -> int:
@@ -172,6 +179,15 @@ def plan_buckets(
         raise ValueError(f"data-parallel size must be >= 1, got {dp}")
     if cap_elems < 1:
         raise ValueError(f"bucket cap must be >= 1 element, got {cap_elems}")
+    if any(spec.kind is not None for spec in specs):
+        # pre-quantized weights: range-closed weight sub-buckets next to a bf16 rest sub-bucket per group
+        from primus.backends.diffusion.diffusers.distributed import flat_prequant_plan
+
+        subs = flat_prequant_plan.plan_prequant_buckets(specs, dp, cap_elems, align)
+        return [
+            BucketPlan(i, sub["members"], sub["used"], sub["padded"], sub["shard"], sub["kind"], sub["group"])
+            for i, sub in enumerate(subs)
+        ]
     runs: List[Tuple[str, List[ParamSpec]]] = []
     for spec in specs:
         if runs and runs[-1][0] == spec.group:
@@ -252,7 +268,7 @@ class _SideWork:
 class _Bucket:
     __slots__ = (
         "index", "padded", "shard", "infos", "param_buf", "grad_buf", "shard_buf", "master", "grad32",
-        "seen", "ready", "rs_work", "ag_work", "copy_dst", "copy_src", "add_dst", "add_src",
+        "seen", "ready", "rs_work", "ag_work", "copy_dst", "copy_src", "add_dst", "add_src", "kind", "pq", "pq_pending",
     )  # fmt: skip
 
 
@@ -268,6 +284,10 @@ class FlatDataParallel:
     store: the optimizer reads the bf16 gradient shard (``shard_buf``) itself and writes the bf16 weights into the rank's
     chunk of ``param_buf``, so every bucket gathers in place (``shard_buf`` is then the kernel's input and could not also
     be its output).
+    ``prequant`` (a ``flat_prequant.FlatPrequant``, ``None`` by default)
+    gathers the linear weights it names as pre-quantized planes instead of bf16: they sit in range-closed weight
+    sub-buckets (``flat_prequant_plan``) that have no resident bf16 copy (``b.param_buf`` is ``None``, ``b.pq`` holds the
+    planes), and the module's weight becomes the persistent pre-quantized weight over them.
     """
 
     #: ``flat_fused_wgrad`` (set by :meth:`mark_fused`): some weights' gradients are written into their views by Turbo's ops
@@ -289,6 +309,7 @@ class FlatDataParallel:
         small_grad_bytes: Optional[int] = None,
         sdma: Optional[Any] = None,
         fused_step: bool = False,
+        prequant: Optional[Any] = None,
     ):
         import torch
         import torch.distributed as dist
@@ -304,7 +325,13 @@ class FlatDataParallel:
         self._synced = False  #: ``finish_grad_sync`` ran for this step
         self._next = 0  #: first bucket whose reduce-scatter is not launched yet (strict bucket order)
         self._handles: List[Any] = []
+        #: the post-accumulate-grad hook handle of ``self.params[i]`` (``rearm_grad_hooks`` replaces the ones of the pre-quantized weights)
+        self._grad_handles: List[Any] = []
         self._opt: Optional[Any] = None
+        #: the model whose parameters the manager took over (``watch``) and whether ``finish_grad_sync`` checked, since the last
+        #: build or resume, that ``self.params[i].param`` are the objects the model holds
+        self._base_ref: Any = None
+        self._identity_checked = False
         #: the gradients under this many bytes are copied into their views in one batch per bucket (0 = each on its own)
         self.small_grad_bytes = (
             small_grad_bytes_from_options() if small_grad_bytes is None else int(small_grad_bytes)
@@ -313,6 +340,9 @@ class FlatDataParallel:
             raise ValueError(f"small_grad_bytes must be >= 0, got {self.small_grad_bytes}")
         # NCCL / RCCL average in the collective; the other backends sum and the cast below scales by 1/dp
         self._avg = "nccl" in str(dist.get_backend(dp_group)).lower()
+        # the group is RCCL: the plane gathers of a bucket go out as one coalesced group
+        self.nccl = self._avg
+        self._prequant = prequant
         self._op = dist.ReduceOp.AVG if self._avg else dist.ReduceOp.SUM
         bf16, fp32 = torch.bfloat16, torch.float32
         device = named_params[0][1].device
@@ -323,7 +353,10 @@ class FlatDataParallel:
                 raise ValueError(f"zero1_flat: parameter {name} is on {p.device}, expected {device}")
 
         by_name = dict(named_params)
-        specs = [ParamSpec(n, p.numel(), g) for (n, p), g in zip(named_params, groups)]
+        specs = [
+            ParamSpec(n, p.numel(), g, *(prequant.kind_shape(n) if prequant is not None else (None, None)))
+            for (n, p), g in zip(named_params, groups)
+        ]
         plans = plan_buckets(specs, self.dp_size, max(1, int(bucket_cap_bytes) // 2))
         #: the group of each bucket's all-gather; ``_inplace``: the gather's input is the rank's chunk of ``param_buf``
         #: (set with the copy-engine buckets, see ``use_sdma_gather``) and not ``shard_buf``
@@ -355,7 +388,13 @@ class FlatDataParallel:
         for plan in plans:
             b = _Bucket()
             b.index, b.padded, b.shard = plan.index, plan.padded, plan.shard
-            if plan.index in sdma_ids:  # from the symmetric pool; rendezvoused at the end of the build
+            b.kind, b.pq, b.pq_pending = plan.kind, None, False
+            if plan.kind is not None:  # a pre-quantized weight sub-bucket: planes, no resident bf16 copy
+                b.param_buf = None
+                b.pq = prequant.new_bucket(
+                    plan, self.dp_rank, device, sdma.alloc if plan.index in sdma_ids else None
+                )
+            elif plan.index in sdma_ids:  # from the symmetric pool; rendezvoused at the end of the build
                 b.param_buf = sdma.alloc(plan.padded, bf16, device)
             else:
                 b.param_buf = torch.zeros(plan.padded, dtype=bf16, device=device)
@@ -370,28 +409,41 @@ class FlatDataParallel:
             lo_shard = self.dp_rank * plan.shard
             hi_shard = lo_shard + plan.shard
             for name, offset, numel in plan.members:
-                p = by_name[name]
+                p = old = by_name[name]
                 # the fp32 values: masters are taken from these, not from rounded ones
                 flat = p.detach().reshape(-1)
-                b.param_buf[offset : offset + numel].copy_(flat)  # round to nearest even
+                if b.pq is None:
+                    b.param_buf[offset : offset + numel].copy_(flat)  # round to nearest even
                 lo, hi = max(offset, lo_shard), min(offset + numel, hi_shard)
                 if lo < hi:
                     b.master[lo - lo_shard : hi - lo_shard].copy_(flat[lo - offset : hi - offset])
                 shape = tuple(p.shape)
-                p.data = b.param_buf[offset : offset + numel].view(shape)
+                if b.pq is None:
+                    p.data = b.param_buf[offset : offset + numel].view(shape)
+                else:  # the module's weight becomes the pre-quantized weight over the planes; the hooks go on it
+                    p = prequant.install(b.pq, name, offset, numel)
                 info = _Param(
                     name, p, plan.index, offset, numel, shape, b.grad_buf[offset : offset + numel].view(shape)
                 )
                 info.small = numel * b.grad_buf.element_size() < self.small_grad_bytes
                 b.infos.append(info)
                 self.params.append(info)
-                self._handles.append(p.register_post_accumulate_grad_hook(self._make_grad_hook(info, b)))
+                self._grad_handles.append(p.register_post_accumulate_grad_hook(self._make_grad_hook(info, b)))
                 entry = owner_buckets.setdefault(id(owner_of[name]), (owner_of[name], set()))
                 entry[1].add(plan.index)
                 del flat
+                # the module holds the pre-quantized weight now: free the fp32 weight it replaced
+                if p is not old:
+                    old.data = torch.empty(0, dtype=old.dtype, device=old.device)
             if not fused_step:
                 b.master.grad = b.grad32  # the optimizer reads the fp32 shard gradient from here
             self.buckets.append(b)
+        #: ``fused_step`` with pre-quantized weight buckets: where the fused kernel's bf16 output of those buckets goes (``chunk``)
+        self._pq_scratch = None
+        if fused_step and any(b.pq is not None for b in self.buckets):
+            self._pq_scratch = torch.empty(
+                max(b.shard for b in self.buckets if b.pq is not None), dtype=bf16, device=device
+            )
         for module, bucket_ids in owner_buckets.values():
             # prepend: the wait runs before any pre-hook registered earlier (quantizing or gathering hooks read the
             # weights in a forward-pre-hook of their own)
@@ -483,6 +535,35 @@ class FlatDataParallel:
             torch._foreach_add_(bucket.add_dst, bucket.add_src)
             bucket.add_dst, bucket.add_src = [], []
 
+    def rearm_grad_hooks(self) -> None:
+        """Make every pre-quantized weight a fresh ``nn.Parameter`` with a fresh gradient hook, after a ``module.to(...)``.
+
+        A post-accumulate-grad hook lives in the autograd metadata of the tensor it was registered on, and ``nn.Module._apply`` swaps
+        the content of a parameter that is a traceable wrapper tensor subclass (``torch.utils.swap_tensors``: the pre-quantized weights
+        of ``flat_prequant``, which hold several inner tensors) even when the device and dtype do not change. The swapped-in tensor has
+        no hook, and registering one on it again does not fire either: the weight's gradient stays in ``param.grad`` (a bf16 copy of
+        every weight resident until the next ``zero_grad``), its bucket never becomes ready in backward (every reduce-scatter waits for
+        ``finish_grad_sync``) and ``finish_grad_sync`` writes a zero gradient: the weight only decays. The engine calls this right
+        after the ``model.to(device)`` that ends the build; a plain bf16 parameter keeps its hook and is not touched. A fused weight
+        (``flat_fused_wgrad``) is wired again on the fresh Parameter. Idempotent.
+        """
+        if self._prequant is None:
+            return
+        for i, info in enumerate(self.params):
+            b = self.buckets[info.bucket]
+            if b.pq is None:
+                continue
+            self._grad_handles[i].remove()
+            info.param = self._prequant.rewrap(b.pq, info.name)
+            if info.fused:
+                # ``flat_fused_wgrad`` wired this weight at the build (``main_grad`` = its bucket view, ``grad_added_to_main_grad``,
+                # on the Parameter the build made): the fresh Parameter is the fused site now, whatever the Turbo version's ``_rewrap`` copies
+                info.param.main_grad = info.view
+                info.param.grad_added_to_main_grad = True
+            self._grad_handles[i] = info.param.register_post_accumulate_grad_hook(
+                self._make_grad_hook(info, b)
+            )
+
     def _launch_ready(self) -> None:
         """Reduce-scatter every ready bucket from the first not yet launched on: strict bucket order, so every rank
         issues the same sequence whatever order autograd finished the buckets in."""
@@ -546,15 +627,61 @@ class FlatDataParallel:
             info.has_grad = False
             info.param.grad = None
 
+    def watch(self, base: Any) -> None:
+        """Remember ``base`` (a weak reference): the first :meth:`finish_grad_sync` after the build, and after every
+        :meth:`sync_params_from_masters` (a resume), checks that every parameter the manager holds is the object ``base``
+        holds. A parameter that was replaced without the manager knowing (``load_state_dict(assign=True)``, a rebuilt
+        module) has no hook, so its gradient would be dropped and the weight would only decay; the lost-gradient check
+        cannot see it because the new object never received one."""
+        import weakref
+
+        self._base_ref = weakref.ref(base)
+        self._identity_checked = False
+
+    def _check_params_are_the_models(self) -> None:
+        self._identity_checked = True
+        if self._base_ref is None:  # ``watch`` was never called: nothing to compare with
+            return
+        base = self._base_ref()
+        if base is None:
+            _LOG.warning(
+                "zero1_flat: the model object watched at build is gone, so the check that every parameter the manager holds "
+                "is still the model's cannot run (a parameter replaced after the build would train on a zero gradient)"
+            )
+            return
+        live = {id(p) for p in base.parameters()}
+        stale = [info.name for info in self.params if id(info.param) not in live]
+        if stale:
+            raise RuntimeError(
+                f"zero1_flat: {len(stale)} parameter(s) of the manager are no longer the model's parameters "
+                f"({', '.join(stale[:3])}{' ...' if len(stale) > 3 else ''}): a parameter was replaced after the build "
+                "(load_state_dict(assign=True), a rebuilt module); its gradient hook and its bucket view are gone"
+            )
+
     def finish_grad_sync(self) -> None:
         """End of backward: complete the reduce-scatters and expose the fp32 shard gradients (``master.grad``), already
         averaged over the data-parallel group. Idempotent within a step. With ``fused_step`` there is no fp32 copy: the
         optimizer reads the reduce-scatter output (``shard_buf``) itself."""
         if self._synced:
             return
+        if not self._identity_checked:
+            self._check_params_are_the_models()
+        lost = []
         for info in self.params:  # a parameter that got no gradient: its view holds last step's values
             if not info.has_grad:
-                info.view.zero_()
+                if (
+                    info.param.grad is not None
+                ):  # a gradient reached it and the hook did not take it: never a zero gradient
+                    lost.append(info.name)
+                else:
+                    info.view.zero_()
+        if lost:
+            raise RuntimeError(
+                f"zero1_flat: {len(lost)} parameter(s) hold a gradient their hook never took ({', '.join(lost[:3])}"
+                f"{' ...' if len(lost) > 3 else ''}): the post-accumulate-grad hook was dropped. A tensor-subclass parameter (a "
+                "pre-quantized weight) loses its hook when nn.Module.to swaps its content; call FlatDataParallel.rearm_grad_hooks() after "
+                "every module.to(...) of the model"
+            )
         for b in self.buckets[self._next :]:
             b.ready = True
         self._launch_ready()
@@ -636,7 +763,17 @@ class FlatDataParallel:
 
     def chunk(self, b: _Bucket) -> Any:
         """The rank's shard of the bucket's resident buffer: the in-place all-gather's input, and where the fused step
-        writes the bf16 weights."""
+        writes the bf16 weights. A pre-quantized weight bucket has no resident bf16 copy (its planes are packed from the
+        fp32 master in :meth:`post_bucket`): the fused step's bf16 output goes to one scratch shared by those buckets
+        (written by one bucket's kernel at a time and never read)."""
+        if b.param_buf is None:
+            if self._pq_scratch is None:
+                raise RuntimeError(
+                    f"zero1_flat: bucket {b.index} holds a pre-quantized weight, which has no resident bf16 copy, and the "
+                    "manager has no scratch for its bf16 shard: the scratch exists only with flat_optimizer: fused "
+                    "(the fused step is the one caller that needs it)"
+                )
+            return self._pq_scratch.narrow(0, 0, b.shard)
         return b.param_buf.narrow(0, self.dp_rank * b.shard, b.shard)
 
     def settle_bucket(self, b: _Bucket) -> None:
@@ -664,6 +801,10 @@ class FlatDataParallel:
         import torch.distributed as dist
 
         self.settle_bucket(b)
+        if b.pq is not None:  # a weight sub-bucket: pack the owned rows into the planes and gather the planes
+            b.ag_work = self._prequant.pack_and_gather(self, b)
+            self.stats["ag"] += 1
+            return
         if self._inplace:
             chunk = self.chunk(b)
             if copy_master:
@@ -688,13 +829,22 @@ class FlatDataParallel:
         """The all-gather of ``chunk`` into ``out`` on ``group``, launched inside the side stream. The side stream
         first waits for the compute stream (the chunk was just written there); the handle makes the compute stream wait
         for the collective and for the side stream's work up to the launch."""
-        import torch
         import torch.distributed as dist
+
+        return self.launch_in_side_stream(
+            lambda: dist.all_gather_into_tensor(out, chunk, group=group, async_op=True)
+        )
+
+    def launch_in_side_stream(self, launch: Any) -> _SideWork:
+        """``launch()`` (it issues the collective(s) and returns their Work) inside the side stream; the handle makes the
+        compute stream wait for the work and for the side stream up to the launch. The pre-quantized weight buckets use it
+        for their plane gathers."""
+        import torch
 
         stream = self._ag_stream
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            work = dist.all_gather_into_tensor(out, chunk, group=group, async_op=True)
+            work = launch()
             event = torch.cuda.Event()
             event.record(stream)
         return _SideWork(work, event)
@@ -714,12 +864,29 @@ class FlatDataParallel:
         self._symm_handles = list(handles)
         self._ag_stream = stream
 
+    def symm_buffers(self, index: int) -> List[Any]:
+        """The symmetric-pool buffers of bucket ``index`` that the copy-engine attach rendezvouses: its ``param_buf``, or the
+        planes of a pre-quantized weight bucket."""
+        b = self.buckets[index]
+        return [b.param_buf] if b.pq is None else list(b.pq.planes.values())
+
+    def prepare_export(self) -> None:
+        """A collective: before an export reads the weights (``save_pretrained``, ``export_tensors``), refresh the bf16
+        weights of the pre-quantized buckets from the masters (they have no resident bf16 copy). A no-op without them. The
+        call is the export's own; :meth:`wait_param_sync` stays a stream wait."""
+        self.wait_param_sync()
+        if self._prequant is not None:
+            self._prequant.prepare_export(self)
+
     def wait_param_sync(self) -> None:
-        """Wait for every pending all-gather (the compute stream, not the host)."""
+        """Wait for every pending all-gather (the compute stream, not the host); a pre-quantized weight bucket then runs its
+        weights' post-gather work."""
         for b in self.buckets:
             if b.ag_work is not None:
                 b.ag_work.wait()
                 b.ag_work = None
+            if b.pq_pending:
+                self._prequant.finish(b)
 
     def sync_params_from_masters(self) -> None:
         """Rebuild the bf16 weights of every rank from the masters (after a checkpoint load). A collective. The
@@ -728,6 +895,7 @@ class FlatDataParallel:
         self.zero_grad()
         self.post_step()
         self.wait_param_sync()
+        self._identity_checked = False  # a resume may have replaced parameters: check again at the next step
 
     def _make_prewait(self, bucket_ids: List[int]):
         def hook(_module, _args):
@@ -737,6 +905,8 @@ class FlatDataParallel:
                     b.ag_work.wait()
                     b.ag_work = None
                     self.stats["waits"] += 1
+                if b.pq_pending:  # a weight bucket: the post-gather work of its weights, after the wait
+                    self._prequant.finish(b)
 
         return hook
 
@@ -746,11 +916,14 @@ class FlatDataParallel:
         names = hashlib.sha256()
         for info in self.params:
             names.update(f"{info.name}:{info.numel};".encode())
-        return {
+        signature = {
             "dp_size": self.dp_size,
             "buckets": [b.padded for b in self.buckets],
             "params_sha256": names.hexdigest(),
         }
+        if self._prequant is not None:  # the weight sub-buckets lay the parameters out differently
+            signature["prequant"] = [b.kind for b in self.buckets]
+        return signature
 
     def state_dict(self, optimizer: Any) -> Dict[str, Any]:
         """This rank's shard of the masters and of the Adam state, as the live tensors (DCP saves them, and loads into
@@ -802,21 +975,32 @@ class FlatDataParallel:
         return out
 
     def describe(self) -> str:
-        # bf16 weights + bf16 gradients; per shard element: fp32 master 4 + fp32 gradient 4 (not with fused_step) + bf16
-        # scratch 2 + Adam m, v 8
+        # bf16 weights (the planes of a pre-quantized weight bucket) + bf16 gradients; per shard element: fp32 master 4 + fp32
+        # gradient 4 (not with fused_step) + bf16 scratch 2 + Adam m, v 8
         per_shard = 14 if self.fused_step else 18
+        weight_bytes = sum(b.padded * 2 for b in self.buckets if b.pq is None) + sum(
+            b.pq.nbytes() for b in self.buckets if b.pq is not None
+        )
         bytes_per_rank = (
-            sum(b.padded for b in self.buckets) * 2 * 2 + sum(b.shard for b in self.buckets) * per_shard
+            weight_bytes
+            + sum(b.padded for b in self.buckets) * 2
+            + sum(b.shard for b in self.buckets) * per_shard
         )
         store = (
             "(bf16 weights + bf16 gradients + fp32 masters + Adam state; no fp32 gradient shard)"
             if self.fused_step
             else "(bf16 weights + bf16 gradients + fp32 masters + fp32 gradient shard + Adam state)"
         )
+        planes = (
+            f", {sum(b.pq is not None for b in self.buckets)} pre-quantized weight buckets "
+            f"({self._prequant.plane_bytes() / 2**30:.2f} GiB of planes, no resident bf16 copy)"
+            if self._prequant is not None
+            else ""
+        )
         text = (
             f"zero1_flat: {len(self.buckets)} buckets over {len(self.params)} parameters, dp {self.dp_size}, "
             f"{self.n_modules_hooked} forward-wait hooks, about {bytes_per_rank / 2**30:.1f} GiB of flat buffers per rank "
-            f"{store}"
+            f"{store}" + planes
         )
         if self._sdma_buckets:
             text += f", copy-engine all-gather on {self._sdma_buckets} buckets"
@@ -838,9 +1022,10 @@ class FlatDataParallel:
 
     def close(self) -> None:
         """Remove every hook (the parameters stay bf16 views)."""
-        for handle in self._handles:
+        for handle in self._handles + self._grad_handles:
             handle.remove()
         self._handles = []
+        self._grad_handles = []
 
 
 def ensure_optimizer_state(optimizer: Any) -> None:
@@ -928,6 +1113,8 @@ def apply_flat(
             groups.append("module:" + name.split(".")[0])
         named.append((name, p))
     mb = bucket_mb if bucket_mb is not None else bucket_mb_from_options()
+    # the pre-quantized weight gather (``mxfp6_prequant_gather``): which weights, checked before anything is allocated
+    prequant = _prepare_prequant(base, named, pmesh)
     flat = FlatDataParallel(
         named,
         owners,
@@ -938,9 +1125,11 @@ def apply_flat(
         int(mb * 2**20),
         sdma=_prepare_sdma(pmesh),
         fused_step=flat_optimizer_from_options() == "fused",
+        prequant=prequant,
     )
     # not an nn.Module child: state_dict and parameters unchanged
     object.__setattr__(model, "_primus_flat", flat)
+    flat.watch(base)
     if fused_wgrad if fused_wgrad is not None else fused_wgrad_from_options():
         wire_fused_wgrad(base, flat)
     # One all-gather per bucket: the resident bf16 weights of every rank become the rounded masters (the ranks' shards
@@ -959,6 +1148,15 @@ def wire_fused_wgrad(base: Any, flat: FlatDataParallel) -> int:
     from primus.backends.diffusion.diffusers.distributed import flat_wgrad
 
     return flat_wgrad.wire_fused_wgrad(base, flat)
+
+
+def _prepare_prequant(base: Any, named: Sequence[Tuple[str, Any]], pmesh: Any) -> Optional[Any]:
+    """``None`` unless ``primus_diffusion_precision.mxfp6_prequant_gather`` is on; otherwise the ``flat_prequant.FlatPrequant``
+    of the model's eligible ``Float6Linear`` weights (refused here, naming the weights that cannot take it).
+    """
+    from primus.backends.diffusion.diffusers.distributed import flat_prequant
+
+    return flat_prequant.prepare(base, named, pmesh.dp_size)
 
 
 def _prepare_sdma(pmesh: Any) -> Optional[Any]:
@@ -996,12 +1194,11 @@ def validate_flat(dp_replicate: int, cp: int, grad_accum: int = 1) -> None:
     # the copy-engine gather takes the flat buckets ``sdma_modules`` selects (checked at the build, when the buckets
     # exist); here the key pair: ``sdma_modules`` needs ``rccl_sdma`` and ``rccl_sdma`` needs ``sdma_modules``
     validate_options(all_gather_backend_from_options(), sdma_modules_from_options())
-    prequant_key = "primus_diffusion_precision.mxfp6_prequant_gather"
-    if options.flag(prequant_key, False):
-        raise ValueError(
-            f"{key}: {FLAT} gathers its own flat bf16 buffers, so {prequant_key} (it packs each rank's FSDP2 shard and "
-            "gathers the packs) has nothing to attach to in this version; remove it or use sharding: zero2 / zero3"
-        )
+    # the pre-quantized weight gather is a flat-bucket feature here (``flat_prequant``): its recipe rules are the precision
+    # section's, its per-weight rules are checked at the build
+    from primus.backends.diffusion.diffusers.distributed import flat_prequant
+
+    flat_prequant.validate_options()
     if dp_replicate > 1:
         raise ValueError(
             f"{key}: {FLAT} is refused with parallelism.dp_replicate > 1 (the whole data-parallel group shards the optimizer)"

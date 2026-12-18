@@ -95,6 +95,11 @@ def resolve_objective_name(stage: str, data_source_name: str) -> str:
     stages = objective_stages(name)
     if stage not in stages:
         raise ValueError(f"objective {name!r} needs stage: {' or '.join(stages)} (stage is {stage!r})")
+    if name != "flux_mlperf" and options.flag("primus_diffusion_flux.noise_ahead", False):
+        raise ValueError(
+            "primus_diffusion_flux.noise_ahead is read by the flux_mlperf objective only "
+            f"(the objective is {name!r}): turn it off or use primus_diffusion_objective.name: flux_mlperf"
+        )
     if name == "flow_matching":
         return name
     if name == "dpo":
