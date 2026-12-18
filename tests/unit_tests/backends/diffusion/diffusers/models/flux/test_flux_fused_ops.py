@@ -545,9 +545,10 @@ def test_dual_guard_checks_both_streams_and_the_call_counts_are_reported(cpu_cal
 
 # ---- autocast and parameter dtype ------------------------------------------------------------------
 #
-# The Turbo ops take BF16 operands only and are not autocast-aware. Under the trainer's default (FP32 master
-# weights, BF16 autocast) the forwards cast the FP32 parameters and activations at the op boundary with a
-# differentiable cast; BF16 parameters (``bf16_all_gather``) go through as they are; anything else raises. The fake Turbo of ``strict_calls`` enforces the all-BF16 contract, so what these tests run is
+# The Turbo ops take BF16 operands only and are not autocast-aware. Under the trainer's default (``param_dtype: float32``:
+# FP32 master weights, BF16 autocast) the forwards cast the FP32 parameters and activations at the op boundary with a
+# differentiable cast; BF16 parameters (``bf16_all_gather``, ``zero1_flat``, ``param_dtype: bfloat16``) go through as they
+# are; anything else raises. The fake Turbo of ``strict_calls`` enforces the all-BF16 contract, so what these tests run is
 # what a GPU run sees.
 
 OP_KEY_SETS = [
@@ -680,7 +681,8 @@ def test_fp32_master_weights_under_bf16_autocast_run_every_op_and_match_the_unfu
 
 @pytest.mark.parametrize("keys", OP_KEY_SETS)
 def test_bf16_parameters_under_autocast_run_every_op_and_match_the_unfused_model(strict_calls, keys):
-    """``bf16_all_gather``: BF16 parameters at compute, autocast still on. The ops take the parameters as they are."""
+    """``bf16_all_gather`` / ``zero1_flat``: BF16 parameters at compute, autocast still on. The ops take the parameters
+    as they are."""
     want_out, want_grads = run_autocast(flux(seed=2).to(torch.bfloat16), inputs_dtype=torch.bfloat16)
     model = fused_model(keys, seed=2, bf16=True)
     strict_calls.clear()
