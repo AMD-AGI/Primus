@@ -53,6 +53,8 @@ steady-state `elapsed time per iteration` against a run without graphs. Graphs a
 `full_iteration` requires `check_for_nan_in_loss_and_grad: false` and an empty `cuda_graph_modules`;
 Megatron refuses to start otherwise.
 
+<a id="22-cuda_graph_modules-what-a-per-layer-graph-covers"></a>
+
 ### 2.2 `cuda_graph_modules`: what a per-layer graph covers
 
 Only read by `local` and `transformer_engine`. An empty list (the default) captures **whole
