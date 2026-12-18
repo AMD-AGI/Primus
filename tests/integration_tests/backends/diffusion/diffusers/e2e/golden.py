@@ -93,6 +93,14 @@ CASES: Dict[str, Case] = {
             "Qwen-Image path",
         ),
         Case(
+            "g4_flux_mx6_reduced",
+            "G4",
+            "config",
+            f"{_E2E}/golden/golden_flux_mx6_reduced.yaml",
+            1,
+            "Turbo MXFP6 forward / MXFP4 backward linears and the Inductor compile path (reduced Flux at real width)",
+        ),
+        Case(
             "g5_flux_tiny_fsdp2",
             "G5",
             "flux",
