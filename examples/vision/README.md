@@ -248,8 +248,8 @@ Config: `examples/vision/configs/MI355X/mapanything-posttrain.yaml`.
 
 ### Requirements
 
-- Image `rocm/primus:v26.9` on one node with 8 MI355X GPUs (`gfx950`). The example
-  was run with `GPUS_PER_NODE=8` and DDP.
+- A Primus container for MI355X (`gfx950`) with the vision dependencies installed,
+  on one node with 8 GPUs. The example was run with `GPUS_PER_NODE=8` and DDP.
 - The posttrain install hook (`runner/helpers/hooks/train/posttrain/vision/00_install_requirements.sh`)
   installs `requirements-vision.txt`, which adds `uniception==0.1.7`, `python-box`,
   `trimesh`, `plyfile` and `orjson`. Set `PRIMUS_SKIP_PIP=1` to skip this when the
