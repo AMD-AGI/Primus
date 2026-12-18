@@ -319,8 +319,18 @@ class DiffusersEngine:
                 )
             # the optimizer steps the fp32 shard of every bucket, not the bf16 weights
             params = flat.master_params()
+        flat_mode = self._flat_optimizer_mode(flat)
         impl, why = resolve_optimizer_impl(cfg.optimizer_impl, params)
         self.optimizer_impl = impl
+        if flat_mode != "stock" and impl != "fused":
+            from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+                KEY_OPTIMIZER,
+            )
+
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: {flat_mode} steps the buckets with torch's fused AdamW kernel, so optimizer.impl must "
+                f"resolve to fused (got {impl!r}: {why or 'set explicitly'}); use impl: auto or fused"
+            )
         if cfg.optimizer_impl == "auto":
             self.perf_notes["optimizer.impl"] = f"auto -> {impl}: {why}"
         extra = {}
@@ -339,7 +349,21 @@ class DiffusersEngine:
             optimizer_cls = torch.optim.AdamW
             if impl == "fused":
                 extra["fused"] = True
-        if self._is_zero1():
+        if flat_mode != "stock":
+            from primus.backends.diffusion.diffusers.distributed.flat_optim import (
+                FlatAdamW,
+            )
+
+            self.optimizer = FlatAdamW(
+                flat,
+                params,
+                mode=flat_mode,
+                lr=cfg.lr,
+                betas=cfg.betas,
+                eps=cfg.eps,
+                weight_decay=cfg.weight_decay,
+            )
+        elif self._is_zero1():
             from torch.distributed.optim import ZeroRedundancyOptimizer
 
             self.optimizer = ZeroRedundancyOptimizer(
@@ -357,8 +381,19 @@ class DiffusersEngine:
                 params, lr=cfg.lr, betas=cfg.betas, eps=cfg.eps, weight_decay=cfg.weight_decay, **extra
             )
         if flat is not None:
-            flat.attach_optimizer(self.optimizer)  # the shard cast and the all-gathers run after every step
+            # the shard cast and the all-gathers run after every step; FlatAdamW does them bucket by bucket itself
+            flat.attach_optimizer(self.optimizer, post_hook=flat_mode == "stock")
         self.fold_grad_clip = self._decide_fold(params)
+        if flat_mode == "fused" and cfg.max_grad_norm is not None and not self.fold_grad_clip:
+            from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+                KEY_OPTIMIZER,
+            )
+
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: fused has no fp32 gradient to scale, so the gradient clip has to be folded into the "
+                "optimizer step (grad_scale); set primus_diffusion_perf.fold_grad_clip: true (the performance policy does), "
+                "or optimizer.max_grad_norm: null for a run without a clip"
+            )
         warm = max(cfg.warmup_steps, 0)
         if cfg.lr_scheduler == "linear_warmup" and warm > 0:
             fn = lambda step: min(1.0, (step + 1) / warm)  # noqa: E731
@@ -368,6 +403,27 @@ class DiffusersEngine:
             raise ValueError(f"unknown lr_scheduler {cfg.lr_scheduler!r}")
         self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, fn)
         self._initialized = True
+
+    def _flat_optimizer_mode(self, flat) -> str:
+        """``primus_diffusion_parallel.flat_optimizer`` (``stock`` | ``overlap`` | ``fused``) for this engine: the two
+        others need the flat buckets (``sharding: zero1_flat`` on more than one data-parallel rank) and ``fused`` needs
+        them built without the fp32 gradient store (the same key at build)."""
+        from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
+            KEY_OPTIMIZER,
+            flat_optimizer_from_options,
+        )
+
+        mode = flat_optimizer_from_options()
+        if mode != "stock" and flat is None:
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: {mode} steps the zero1_flat master buckets one at a time; this run has none "
+                f"(primus_diffusion_parallel.sharding is {self._sharding()}, or there is a single data-parallel rank)"
+            )
+        if flat is not None and flat.fused_step != (mode == "fused"):
+            raise ValueError(
+                f"{KEY_OPTIMIZER}: {mode} does not match the flat buckets (built with fused_step={flat.fused_step})"
+            )
+        return mode
 
     def _decide_fold(self, params) -> bool:
         """Whether the clip folds into the optimizer step; a failed safety condition pins it off with a note."""
@@ -604,7 +660,13 @@ class DiffusersEngine:
     def _can_fold(self, params) -> bool:
         """Per step safety condition of the folded clip: every gradient is fp32 (a bf16 gradient would take the
         scale in bf16: the Megatron bf16-multiplier lesson). If not, this step clips explicitly and says so once.
+
+        ``flat_optimizer: fused`` has no fp32 gradient: its kernel reads the bf16 shard and divides it by the scale in fp32
+        (one rounding of the quotient), so the folded clip is always safe there (and the only clip it has).
         """
+        flat = self._flat()
+        if flat is not None and flat.fused_step:
+            return True
         grads = [p.grad for p in params if p.grad is not None]
         if all(g.dtype == torch.float32 for g in grads):
             return bool(grads)  # no gradient at all: the plain path (a zero norm)
