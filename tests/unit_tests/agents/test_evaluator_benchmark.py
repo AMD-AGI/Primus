@@ -22,6 +22,8 @@ two projections).  These tests verify:
   7. ``_build_env`` strips the tuning-agent subtree from PYTHONPATH so the
      subprocess can't pick up a nested ``primus/`` package that shadows
      the outer one.
+  8. The simulate-mode memory cap is checked against the projected total
+     for every recompute mode.
 """
 
 from __future__ import annotations
@@ -435,6 +437,40 @@ def test_evaluate_benchmark_handles_perf_failure(evaluator, tmp_path, monkeypatc
     assert result.legal is False
     assert n_calls["perf"] == 1 and n_calls["mem"] == 0
     assert "performance --benchmark failed" in (result.reason or "")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Simulate-mode memory cap (mocked _run)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("recompute", [None, "selective", "full"])
+@pytest.mark.parametrize("projected_gb, legal", [(250.0, True), (270.0, False)])
+def test_memory_cap_uses_raw_projection(tmp_path, monkeypatch, recompute, projected_gb, legal):
+    """The cap (288 × 0.9 = 259.2 GB) is checked against the projected total for every recompute mode."""
+    monkeypatch.setattr(
+        ev_mod,
+        "_run",
+        lambda cmd, cwd, env, timeout: (0, f"Projected Total Memory: {projected_gb} GB\n", 0.1),
+    )
+    monkeypatch.setattr(
+        ev_mod,
+        "write_trial_yaml",
+        lambda arch, cfg, out, tag: out / f"trial_{tag}.yaml",
+    )
+    _stub_legality(monkeypatch)
+    evaluator = Evaluator(
+        agent_cfg=_make_agent_cfg(tmp_path), arch=_make_arch(), primus_root=tmp_path, mode="memory-real"
+    )
+    cfg = _make_trial_cfg()
+    cfg.recompute_granularity = recompute
+
+    result = evaluator.evaluate_memory_only(cfg, "cap_sim")
+    assert result.legal is legal
+    assert result.memory_per_gpu_gb == projected_gb
+    assert result.memory_per_gpu_gb_adjusted == projected_gb
+    if not legal:
+        assert f"memory {projected_gb:.1f} GB > cap 259.2 GB" in result.reason
 
 
 def test_parse_metrics_collects_op_gap_markers():
