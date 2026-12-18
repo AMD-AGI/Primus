@@ -119,7 +119,7 @@ def test_needs_fsdp_over_a_mesh():
         gather.validate_parallel_options(SimpleNamespace(mesh=None))
 
 
-@pytest.mark.parametrize("sharding", ["ddp", "zero1"])
+@pytest.mark.parametrize("sharding", ["ddp", "zero1", "zero1_flat"])
 def test_replicated_sharding_is_refused(sharding):
     _load(GOOD, {"bf16_all_gather": True, "sharding": sharding})
     with pytest.raises(ValueError, match="needs FSDP2 sharding"):

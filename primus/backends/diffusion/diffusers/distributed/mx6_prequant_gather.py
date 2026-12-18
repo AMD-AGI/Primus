@@ -161,7 +161,8 @@ def validate_parallel_options(pmesh: Any) -> None:
     if sharding_from_options() not in FSDP_SHARDINGS or pmesh is None or pmesh.mesh is None:
         raise ValueError(
             f"{KEY} packs each rank's FSDP shard and gathers the packs: it needs FSDP2 sharding over a device mesh "
-            "(primus_diffusion_parallel), but the model is not wrapped in FSDP (single process, or DDP / zero1)"
+            "(primus_diffusion_parallel), but the model is not wrapped in FSDP (single process, or DDP / zero1 / "
+            "zero1_flat)"
         )
     if fsdp.bf16_gather_mode_from_options() == "off":
         raise ValueError(
