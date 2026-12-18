@@ -37,20 +37,34 @@ def _load(path: Path, values: Mapping[str, str]) -> Dict[str, Any]:
     return yaml.safe_load(text)
 
 
-def smoke_params(kind: str, workdir: Path, steps: int = STEPS) -> Dict[str, Any]:
-    """The ``DiffusersArgBuilder`` params of ``tiny_<kind>_diffusers-smoke.yaml``: the model preset plus the module overrides
-    (the same plain merge ``test_args.py`` uses), with the model directory and the output directory under ``workdir``.
+def config_params(path: Path, workdir: Path, steps: int = STEPS) -> Dict[str, Any]:
+    """The ``DiffusersArgBuilder`` params of a diffusers YAML config (the ``${VAR:default}`` ones: ``TINY_MODEL_DIR``,
+    ``OUTPUT_DIR``, ``MAX_STEPS``): the model preset plus the module overrides (the same plain merge ``test_args.py``
+    uses), with the model directory and the output directory under ``workdir``.
     """
     values = {
         "TINY_MODEL_DIR": str(workdir / "model"),
         "OUTPUT_DIR": str(workdir / "out"),
         "MAX_STEPS": str(steps),
     }
-    cfg = _load(CONFIGS / f"tiny_{kind}_diffusers-smoke.yaml", values)
+    cfg = _load(path, values)
     mod = cfg["modules"]["pre_trainer"]
     params = {**_load(PRESETS / mod["model"], {}), **(mod.get("overrides") or {})}
     params["stage"] = "pretrain"
     return params
+
+
+def env_block(path: Path) -> Dict[str, str]:
+    """The ``env`` block of a config: settings the Primus runtime puts into a launched run's environment before any
+    device call. A run that skips the runtime (the tests) must have them in the process environment from its start, so
+    the launcher of a worker process passes them (importing torch first would read the Inductor ones too early).
+    """
+    return {str(k): str(v) for k, v in (yaml.safe_load(path.read_text()).get("env") or {}).items()}
+
+
+def smoke_params(kind: str, workdir: Path, steps: int = STEPS) -> Dict[str, Any]:
+    """The params of ``tiny_<kind>_diffusers-smoke.yaml`` (see :func:`config_params`)."""
+    return config_params(CONFIGS / f"tiny_{kind}_diffusers-smoke.yaml", workdir, steps)
 
 
 def write_tiny_model(kind: str, path: Path) -> None:
@@ -74,18 +88,15 @@ def write_tiny_model(kind: str, path: Path) -> None:
         raise ValueError(f"no model directory for {kind!r} (Flux is random-init from the config)")
 
 
-def run_smoke(kind: str, workdir: Path, steps: int = STEPS, resume: bool = True) -> Dict[int, float]:
-    """Run the smoke config for ``steps`` steps in ``workdir`` (resuming a checkpoint found there) and return
-    ``{step: loss}`` of the steps this run executed. Device: CUDA when available (the trainer decides), else CPU.
+def run_params(params: Dict[str, Any]) -> Dict[int, Dict[str, float]]:
+    """Train ``params`` (see :func:`config_params`) through ``DiffusersTrainer`` and return ``{step: metrics}`` of the
+    steps this run executed (``loss``, and ``grad_norm`` unless the sync-free loop is on). Device: CUDA when available
+    (the trainer decides), else CPU. Under ``torchrun`` every rank calls this; the rank-local metrics are returned.
     """
     from primus.backends.diffusion.diffusers import options
     from primus.backends.diffusion.diffusers.args import DiffusersArgBuilder
     from primus.backends.diffusion.diffusers.trainer import DiffusersTrainer
 
-    if kind != "flux" and not (workdir / "model").exists():
-        write_tiny_model(kind, workdir / "model")
-    params = smoke_params(kind, workdir, steps)
-    params.setdefault("checkpoint", {})["resume"] = resume
     options.reset_for_tests()
     builder = DiffusersArgBuilder()
     builder.update(params)
@@ -97,9 +108,26 @@ def run_smoke(kind: str, workdir: Path, steps: int = STEPS, resume: bool = True)
         t.setup()
         t.init()
         t.train()
-        return {s: float(m["loss"]) for s, m in zip(t.loop.history_steps, t.loop.history)}
+        return {s: {k: float(v) for k, v in m.items()} for s, m in zip(t.loop.history_steps, t.loop.history)}
     finally:
         options.reset_for_tests()
+
+
+def run_smoke_metrics(
+    kind: str, workdir: Path, steps: int = STEPS, resume: bool = True
+) -> Dict[int, Dict[str, float]]:
+    """Run the smoke config for ``steps`` steps in ``workdir`` (resuming a checkpoint found there) and return
+    ``{step: metrics}`` of the steps this run executed."""
+    if kind != "flux" and not (workdir / "model").exists():
+        write_tiny_model(kind, workdir / "model")
+    params = smoke_params(kind, workdir, steps)
+    params.setdefault("checkpoint", {})["resume"] = resume
+    return run_params(params)
+
+
+def run_smoke(kind: str, workdir: Path, steps: int = STEPS, resume: bool = True) -> Dict[int, float]:
+    """:func:`run_smoke_metrics` reduced to ``{step: loss}``."""
+    return {s: m["loss"] for s, m in run_smoke_metrics(kind, workdir, steps, resume).items()}
 
 
 def mean(xs: List[float]) -> float:
