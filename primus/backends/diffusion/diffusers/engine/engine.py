@@ -317,6 +317,9 @@ class DiffusersEngine:
                     "forwards with gradient before one backward, and its gradient buckets reduce once per backward "
                     "(use sharding: zero2 or zero3)"
                 )
+            # the ``model.to(device)`` above swapped the content of every pre-quantized weight (a tensor-subclass parameter) and with it
+            # the gradient hook the build had registered on it: register it again, before any backward
+            flat.rearm_grad_hooks()
             # the optimizer steps the fp32 shard of every bucket, not the bf16 weights
             params = flat.master_params()
         flat_mode = self._flat_optimizer_mode(flat)
@@ -1003,7 +1006,7 @@ class DiffusersEngine:
         """
         flat = self._flat()
         if flat is not None:
-            flat.wait_param_sync()
+            flat.prepare_export()  # also waits; the pre-quantized weight buckets refresh their bf16 weights from the masters
 
     @staticmethod
     def _sharding() -> str:

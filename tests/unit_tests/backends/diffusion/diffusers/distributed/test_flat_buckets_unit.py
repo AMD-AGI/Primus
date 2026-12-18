@@ -156,16 +156,59 @@ def test_zero1_flat_refusals(extra, kwargs, match):
         _validate(**kwargs)
 
 
-def test_zero1_flat_refuses_the_prequantized_gather_at_setup():
+def _load_prequant(**precision):
+    recipe = {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_backend": "flydsl_hybrid", **precision}
     options.load(
         {
             "primus_diffusion_parallel": {"sharding": "zero1_flat"},
-            "primus_diffusion_precision": {"mxfp6_prequant_gather": True},
+            "primus_diffusion_precision": {"mxfp6_prequant_gather": True, **recipe},
         }
     )
+
+
+def test_zero1_flat_takes_the_prequantized_gather_with_its_recipe():
+    # the flat-bucket gather (``flat_prequant``) has no FSDP2 shard to pack: the key's recipe rules are the precision section's
+    _load_prequant()
     options.validate()
-    with pytest.raises(ValueError, match="mxfp6_prequant_gather.*nothing to attach to"):
+    _validate()
+
+
+@pytest.mark.parametrize(
+    "precision,match",
+    [
+        ({"mxfp6_backend": "flydsl"}, "flydsl_hybrid"),
+        ({"mxfp6_backward": "mxfp6"}, "mxfp6_backward: mxfp4"),
+        ({"eval_precision": "bf16"}, "eval_precision: bf16 cannot run"),
+        ({"linear": "bf16"}, "no linear runs mxfp6"),
+    ],
+)
+def test_zero1_flat_refuses_the_prequantized_gather_without_its_recipe(precision, match):
+    _load_prequant(**precision)
+    with pytest.raises(ValueError, match=match):
+        options.validate()
         _validate()
+
+
+def test_the_fsdp_prequantized_gather_hook_does_not_apply_to_zero1_flat(monkeypatch):
+    from primus.backends.diffusion.diffusers.distributed import mx6_prequant_gather
+
+    for module in (fsdp, ddp, flat_buckets):
+        monkeypatch.setattr(module, "get_parallel_mesh", lambda: PMESH)
+    _load_prequant()
+    assert mx6_prequant_gather.MXFP6PrequantGatherBuildHook().applies(None, None) is False
+    options.reset_for_tests()
+    options.load(
+        {
+            "primus_diffusion_parallel": {"sharding": "zero3"},
+            "primus_diffusion_precision": {
+                "linear": "mxfp6",
+                "mxfp6_backward": "mxfp4",
+                "mxfp6_backend": "flydsl_hybrid",
+                "mxfp6_prequant_gather": True,
+            },
+        }
+    )
+    assert mx6_prequant_gather.MXFP6PrequantGatherBuildHook().applies(None, None) is True
 
 
 def test_zero1_flat_refuses_lora():
@@ -295,26 +338,26 @@ def test_flat_recipe_compose_builds_with_flat_in_the_place_of_fsdp(monkeypatch):
     _setup_checks()  # the sharding rules and the Flux keys' run-option checks accept the combination
 
 
-def test_flat_recipe_compose_takes_the_all_gather_backend_pair_and_still_refuses_the_prequantized_gather():
+def test_flat_recipe_compose_takes_the_all_gather_backend_pair_and_the_prequantized_gather(monkeypatch):
     # the recipe's whole key set: the copy-engine all-gather pair is accepted (sdma_modules is matched against the flat buckets
-    # at the build); the pre-quantized gather is refused, at the trainer's setup and at the sharding rules
+    # at the build); the pre-quantized gather is the flat manager's own (``flat_prequant``) and passes the setup checks
     _load_recipe("zero1_flat")
-    with pytest.raises(ValueError, match="mxfp6_prequant_gather.*nothing to attach to"):
-        _setup_checks()
-    with pytest.raises(ValueError, match="mxfp6_prequant_gather.*nothing to attach to"):
-        _validate()
-    # the pair without the pre-quantized gather passes the setup checks
+    _setup_checks()
+    _validate()
+    # its FSDP2 hook (350) does not apply: the flat manager builds the planes with the buckets
+    hooks = _applying_hooks(monkeypatch)
+    names = [name for name, _order in hooks]
+    assert "mxfp6_prequant_gather" not in names and "fsdp" not in names and "zero1_flat" in names
+    # the all-gather pair without the pre-quantized gather passes the setup checks
     options.reset_for_tests()
     _load_recipe("zero1_flat", prequant=False)
     _setup_checks()
     _validate()
-    # and without the pair the pre-quantized gather is refused all the same
+    # and without the pair the pre-quantized gather passes too
     options.reset_for_tests()
     _load_recipe("zero1_flat", sdma=False)
-    with pytest.raises(ValueError, match="mxfp6_prequant_gather.*nothing to attach to"):
-        _setup_checks()
-    with pytest.raises(ValueError, match="mxfp6_prequant_gather.*nothing to attach to"):
-        _validate()
+    _setup_checks()
+    _validate()
 
 
 def test_the_trainer_wires_the_refusals_and_the_dpo_refusal_covers_the_flat_mode(monkeypatch):
