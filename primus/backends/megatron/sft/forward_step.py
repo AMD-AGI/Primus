@@ -383,6 +383,15 @@ def create_sft_forward_step() -> Callable:
 
         batch_size, seq_len = tokens.size()
         images = _image_inputs(batch)
+        if images.get("pixel_values") is not None and (
+            getattr(args, "use_legacy_models", False) or return_schedule_plan
+        ):
+            # those paths call the model without the images: refuse instead of training on the
+            # placeholders' raw token ids
+            raise NotImplementedError(
+                "image-QA SFT (pixel_values) runs through the model's own forward only: not with "
+                "use_legacy_models or a schedule plan (overlap_moe_expert_parallel_comm)"
+            )
 
         # Sequence-packing attention isolation:
         #   The "correct" way to keep attention from leaking across packed
