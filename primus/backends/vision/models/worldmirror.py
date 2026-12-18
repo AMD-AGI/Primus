@@ -20,7 +20,10 @@ import torch
 
 from primus.backends.vision.models.interface import VisionModelForTraining
 
-_PRETRAINED_SKIP = {"", "none", "null", "random"}
+_PRETRAINED_SKIP = {"random"}
+# Learning-rate groups pick parameters whose names contain one of these (VGGT-initialised modules are the backbone).
+_DEFAULT_PRETRAINED_PARAMS = ("visual_geometry_transformer.patch_embed",)
+_DEFAULT_NEW_PARAMS = ("norm_head", "gs_head", "gs_renderer", "depth_embed", "ray_embed", "pose_embed")
 _GROUP_DEFAULTS = {
     "pretrained": 2.0e-5,
     "backbone": 1.0e-4,
@@ -67,6 +70,8 @@ class WorldMirrorForTraining(VisionModelForTraining):
         self.config = config
         # The trainer sets this during eval only: PSNR/SSIM/LPIPS on the target views, not on every train step.
         self.nvs_metrics_enabled = False
+        # The trainer sets this during eval when the config fixes the [depth, rays, camera] flags.
+        self.eval_condition_flags = None
         import primus.backends.vision.worldmirror.src.models.layers.attention as wm_attention
         from primus.backends.vision.attention import install_aiter_attention
 
@@ -95,13 +100,8 @@ class WorldMirrorForTraining(VisionModelForTraining):
             "backbone": float(config.get("backbone_lr", _GROUP_DEFAULTS["backbone"])),
             "new": float(config.get("new_lr", _GROUP_DEFAULTS["new"])),
         }
-        self._pretrained_names = list(
-            config.get("pretrained_params") or ["visual_geometry_transformer.patch_embed"]
-        )
-        self._new_names = list(
-            config.get("new_params")
-            or ["normal_head", "gs_head", "gs_renderer", "depth_embed", "rays_embed", "camera_embed"]
-        )
+        self._pretrained_names = list(config.get("pretrained_params") or _DEFAULT_PRETRAINED_PARAMS)
+        self._new_names = list(config.get("new_params") or _DEFAULT_NEW_PARAMS)
         flags = dict(
             img_size=int(config.get("img_size", 518)),
             patch_size=int(config.get("patch_size", 14)),
@@ -115,6 +115,11 @@ class WorldMirrorForTraining(VisionModelForTraining):
             enable_cond=enable_cond,
         )
         pretrained = str(config.get("pretrained") or "").strip()
+        if not pretrained or pretrained.lower() in {"none", "null"}:
+            raise ValueError(
+                "WorldMirror needs model.config.pretrained: a checkpoint file, a Hugging Face repo id, "
+                "or 'random' to start from random weights."
+            )
         if pretrained.lower() in _PRETRAINED_SKIP:
             self.wm = _construct_worldmirror(WorldMirror, flags)
         elif pretrained.endswith((".safetensors", ".ckpt", ".pt", ".pth")):
@@ -196,12 +201,16 @@ class WorldMirrorForTraining(VisionModelForTraining):
             else:
                 backbone.append(param)
         groups = []
-        if pretrained:
-            groups.append({"params": pretrained, "lr": self._group_lrs["pretrained"], "weight_decay": 0.1})
-        if backbone:
-            groups.append({"params": backbone, "lr": self._group_lrs["backbone"], "weight_decay": 0.1})
-        if new:
-            groups.append({"params": new, "lr": self._group_lrs["new"], "weight_decay": 0.1})
+        for group_name, params in (("pretrained", pretrained), ("backbone", backbone), ("new", new)):
+            if params:
+                groups.append(
+                    {
+                        "name": group_name,
+                        "params": params,
+                        "lr": self._group_lrs[group_name],
+                        "weight_decay": 0.1,
+                    }
+                )
         if not groups:
             raise RuntimeError("WorldMirror has no trainable parameters. Check freeze_params.")
         return groups
@@ -212,6 +221,8 @@ class WorldMirrorForTraining(VisionModelForTraining):
     def _condition_flags(self) -> list[int]:
         if not self.enable_cond:
             return [0, 0, 0]
+        if self.eval_condition_flags is not None:
+            return [int(flag) for flag in self.eval_condition_flags]
         return [random.randint(0, 1) for _ in range(3)]
 
     def forward(self, batch) -> torch.Tensor:
