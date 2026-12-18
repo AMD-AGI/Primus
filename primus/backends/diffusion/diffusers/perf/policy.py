@@ -73,8 +73,10 @@ DEFAULT_POLICY = "conservative"
 COMPILE_DEFAULT_ON = True
 
 #: The ``performance`` compile default under TP (``parallelism.tp_size > 1``). An explicit ``compile.enable: true`` works
-#: with TP (CPU-tested: tiny Wan, Qwen-Image and Flux, gloo); the policy default stays pinned off until the 2-GPU smoke
-#: (compile on and off, tiny Wan and Flux, tp 2) passes. Flipping it is the one-line change that lands with that smoke.
+#: with TP (CPU-tested: tiny Wan, Qwen-Image and Flux, gloo); the policy default stays pinned off. Flipping it needs two
+#: checks first: the 2-GPU smoke (compile on and off, tiny Wan and Flux, tp 2) with an activation-checkpointing case (inductor
+#: with activation checkpointing under TP has no evidence yet: the CPU cases run it with aot_eager only), and a compile on/off
+#: step-time check at a real size (the smoke checks correctness, not speed). The flip is then a one-line change.
 COMPILE_TP_DEFAULT_ON = False
 
 #: The ``performance`` sync-free default. It assumes that a run without a failed safety condition (see

@@ -68,11 +68,12 @@ mesh, so CP ranks are strided by `tp`. Hook order is CP, TP, activation checkpoi
 
 **Compile.** `primus_diffusion_compile.enable: true` works with TP: each transformer block is compiled in place (`fullgraph: true`
 by default, so a graph break raises). The hook order is TP, compile prepare, activation checkpointing, FSDP2, compile (torchtitan's
-TP, AC, compile, FSDP order; `nn.Module.compile` reads the FSDP hooks at call time). The two collectives inside a block are
-functional collectives, so they are part of the compiled graph: the sum of squares of the Wan QK norm (`TpAcrossHeadsRMSNorm`) and the
+TP, AC, compile, FSDP order; `nn.Module.compile` reads the FSDP hooks at call time). The two collectives Primus writes itself
+(outside DTensor) are functional collectives, so they are part of the compiled graph: the sum of squares of the Wan QK norm (`TpAcrossHeadsRMSNorm`) and the
 output of the Flux packed single-block `proj_out` (`TpPackedRowLinear`, identity backward). **The performance policy still pins the
 compile default off under TP** (`perf.policy.COMPILE_TP_DEFAULT_ON` is `False`): a TP run compiles only with an explicit
-`primus_diffusion_compile.enable: true`, and the pin is lifted by one line when the 2-GPU smoke has passed. Check the recompile count
+`primus_diffusion_compile.enable: true`, and the pin is lifted by one line once the 2-GPU smoke (with an activation-checkpointing case) and a real-size compile on/off
+step-time check have passed. Check the recompile count
 of a compiled TP run with `TORCH_LOGS=recompiles` (a torch logging variable, not a Primus option): every block class should compile once.
 
 Per-GPU throughput metrics are divided by the TP degree taken from the mesh, and the run disclosure records the TP degree that actually ran.
