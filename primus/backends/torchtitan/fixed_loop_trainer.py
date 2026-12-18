@@ -47,6 +47,7 @@ def guard_checkpoint_load(checkpointer, *, expect_loop):
         dcp.load(state_dict, checkpoint_id=checkpoint_id, planner=LoopResumePlanner(expect_loop=expect_loop))
         if MODEL in checkpointer.states:
             checkpointer.states[MODEL].load_state_dict(state_dict)
+        return None
 
     checkpointer.dcp_load = checked_load
 
