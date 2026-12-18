@@ -247,24 +247,24 @@ def test_the_all_off_run_is_the_c0_flat_path_with_no_key_wired(group, stack):
     _structure(flat, stack, set())
 
 
-def test_a_weight_whose_grad_hook_is_gone_leaves_its_gradient_in_dot_grad_and_a_zero_bucket_view(
+def test_a_weight_whose_grad_hook_is_gone_leaves_its_gradient_in_dot_grad_and_finish_grad_sync_refuses(
     group, stack
 ):
-    """The defect a 2-GPU gate looks for (``model.to(device)`` after the build dropped the hooks of the
-    tensor-subclass weights): the gradient stays in ``param.grad`` and ``finish_grad_sync`` zeroes the bucket view of a
-    parameter that got no arrival, so the optimizer trains on zero. The checks of ``_run`` (every ``has_grad``, no
-    ``.grad`` left, non-zero views) see it; the loss of the first steps does not move."""
+    """The defect a 2-GPU gate looks for (``model.to(device)`` after the build drops the hooks of the tensor-subclass weights):
+    the gradient stays in ``param.grad``. A ``finish_grad_sync`` that zeroed the bucket view of a parameter that got no arrival
+    would let the optimizer train on zero, so the loss of the first steps would not move; it raises instead. The checks of
+    ``_run`` (every ``has_grad``, no ``.grad`` left, non-zero views) see the lost hook first."""
     _net, flat, _opt = _build(group, set())
     lost = flat.params[0]
-    flat._handles[0].remove()
+    flat._grad_handles[0].remove()
     flat.zero_grad()
     net_out = _net(_x(seed=1)).float().square().mean()
     net_out.backward()
     assert not lost.has_grad
     assert lost.param.grad is not None  # what the gate counts as params_holding_grad
-    flat.finish_grad_sync()
-    assert float(lost.view.abs().amax()) == 0.0  # silently zero
     assert all(i.has_grad for i in flat.params[1:])
+    with pytest.raises(RuntimeError, match="hook never took"):
+        flat.finish_grad_sync()
 
 
 def test_the_recipe_with_all_four_keys_passes_the_setup_rules_and_a_gradient_accumulation_above_one_is_refused(
