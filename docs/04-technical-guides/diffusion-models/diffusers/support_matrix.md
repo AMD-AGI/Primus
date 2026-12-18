@@ -27,7 +27,7 @@ declared slot nobody fills yet.
 
 ## Features every model has (not capability-gated)
 
-Declared in code rather than per model: FSDP2 (`zero3`), `zero2`, `zero1` and `ddp` sharding (`parallel.sharding`),
+Declared in code rather than per model: FSDP2 (`zero3`), `zero2`, `zero1`, `ddp` and `zero1_flat` (flat-bucket data parallel) sharding (`parallel.sharding`),
 activation checkpointing, per-block `torch.compile`, Primus-Turbo flash attention (`primus_diffusion_attention.backend`),
 resumable checkpoints (DCP) with async save, diffusers-format `final/` and export, MLflow metrics, profiler, the sync-free
 loop. Their options and limits are in `primus/backends/diffusion/diffusers/README.md`.
