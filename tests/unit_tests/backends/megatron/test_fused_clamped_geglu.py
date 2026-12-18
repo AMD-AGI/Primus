@@ -236,6 +236,30 @@ def test_fp8_keeps_megatron_unless_turbo_quantizes_mxfp8(monkeypatch):
     assert not eligible_with(fp8="e4m3", fp4="e2m1")
 
 
+@pytest.mark.parametrize("gfx1250", [True, False])
+def test_patch_takes_the_mxfp8_switch_from_the_args_each_time_it_is_applied(monkeypatch, gfx1250):
+    import primus.backends.megatron.patches.fused_clamped_geglu_patches as patches
+    import primus.core.utils.gpu_arch as gpu_arch
+    from primus.core.patches import PatchContext
+
+    def apply(**args):
+        params = SimpleNamespace(fused_clamped_geglu=True, **args)
+        ctx = PatchContext(
+            backend="megatron", phase="before_train", extra={"module_config": SimpleNamespace(params=params)}
+        )
+        patches.patch_fused_clamped_geglu(ctx)
+        return patches._TURBO_MXFP8
+
+    monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: gfx1250)
+    monkeypatch.setattr(patches, "_install", lambda: None)  # MLP.forward stays as it is
+    monkeypatch.setattr(patches, "_TURBO_MXFP8", not gfx1250)
+    mxfp8 = dict(fp8="e4m3", fp8_recipe="mxfp8", enable_primus_turbo=True, use_turbo_gemm=True)
+    assert apply(**mxfp8) is gfx1250
+    assert apply(**{**mxfp8, "fp8_recipe": "blockwise"}) is False
+    assert apply(**{**mxfp8, "use_turbo_gemm": False}) is False  # TransformerEngine would quantize
+    assert apply() is False  # a BF16 run after an MXFP8 one in the same process
+
+
 class _Fc1Float(torch.nn.Module):
     """An fc1 whose output dtype differs from its input's."""
 

@@ -203,13 +203,12 @@ def patch_fsdp2_bf16_master_weight_optimizer(ctx: PatchContext):
 def _precision_aware_turbo_mxfp8_condition(ctx: PatchContext) -> bool:
     """The precision-aware optimizer under Primus-Turbo MXFP8 on gfx1250 with BF16 primary weights (no
     ``--fp8-param-gather``). Any other run keeps Megatron's behaviour. The arch is probed last."""
-    from primus.backends.megatron.patches.turbo.utils import turbo_quantizes_mxfp8
-    from primus.core.utils.gpu_arch import is_gfx1250
+    from primus.backends.megatron.patches.turbo.utils import turbo_mxfp8_on_gfx1250
 
     args = get_args(ctx)
     if not getattr(args, "use_precision_aware_optimizer", False) or getattr(args, "fp8_param_gather", False):
         return False
-    return turbo_quantizes_mxfp8(args) and is_gfx1250()
+    return turbo_mxfp8_on_gfx1250(args)
 
 
 @register_patch(
