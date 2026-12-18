@@ -1,9 +1,10 @@
 # Tensor parallelism (diffusers backend)
 
-> **Status: experimental.** TP shards the attention heads and the feed-forward linears of every transformer block (Wan 2.1 / 2.2,
-> Qwen-Image, Flux) to reduce the parameter memory per GPU. Most of it is tested on CPU; the GPU coverage is small and
-> uses tiny random-initialised models only (see "Evidence"); GPU validation at real model sizes is pending. No speedup and no
-> memory saving is claimed.
+> **Status: experimental, with one supported configuration** (see "Support levels"). TP shards the attention heads and the
+> feed-forward linears of every transformer block (Wan 2.1 / 2.2, Qwen-Image, Flux) to reduce the parameter memory per GPU.
+> Most of it is tested on CPU; the GPU coverage is small: tiny random-initialised models, plus one real-size Wan 2.2 A14B
+> configuration (see "Evidence"); GPU validation of the other models and sizes is pending. No speedup and no memory saving is
+> claimed.
 
 `parallelism.tp_size: N` shards the planned linears across N consecutive ranks. The TP group is the innermost axis of the
 parallel mesh `(dp_replicate, dp_shard, ring, ulysses, tp)`, with `cp = ring x ulysses`. The data-parallel size is
@@ -94,6 +95,16 @@ HSDP and the TP replica check. At setup, a parameter in a
 block that sees only this rank's tokens and is not in the plan's summed list raises (a model change that adds one would
 otherwise train with that gradient scaled by `1 / tp`).
 
+## Support levels
+
+| Configuration | Level | Evidence |
+|---|---|---|
+| `tp_size: 2` with `zero3`, full activation checkpointing, Wan 2.2 A14B (high-noise expert), bf16 compute over fp32 master weights, flash attention | supported | the CPU suite and the two-rank GPU diagnostic, and the real-size loss-curve and resume check (see "Evidence") |
+| every other combination: `tp_size: 4`, Wan 2.1, Qwen-Image, Flux, the low-noise expert, CP x TP, HSDP x TP, ring x TP | experimental | CPU tests and tiny-model GPU smokes only |
+
+The refusals above still apply to every configuration, the supported one included: `ddp` and `zero1`, quantized linears, the fp8
+attention backend, LoRA, `keep_ffn_up_outputs`, and MLPerf mode.
+
 ## Evidence
 
 | Check | Status |
@@ -110,8 +121,10 @@ otherwise train with that gradient scaled by `1 / tp`).
 | Noise sampling on GPU in the same smokes | the TP peers (and the CP peers) draw identical timesteps and noisy latents (first 5 steps checked) |
 | The replicated-gradient sync on GPU | GPU validation pending (the GPU control run without the sync did not differ at this tiny size; the CPU mutant tests above cover it) |
 | Flux and Qwen-Image TP against one device, CP x TP and HSDP x TP numerics, the mesh-aware clip, on GPU | GPU validation pending |
+| Wan 2.2 A14B high-noise expert, pretrained weights, pre-encoded OpenVid-1M latents, bf16 compute over fp32 master weights, flash, full activation checkpointing, lr 1e-5 constant, global batch 2, 100 steps: `zero3` x TP 2 on 4 GPUs against two same-config `zero3` references on 2 GPUs (equal data-parallel size 2) | run on GPU; passed against bands set before the run. Both trimmed means (a tenth of the steps cut from each end) of the per-step relative loss difference to the mean of the two references, over steps 2-100 and over steps 51-100, are within 0.01. The runs are not deterministic, so the two references differ from each other; their own difference, taken the same way, is the null and is within the same band. The TP-replicated parameters are bitwise equal across the TP peers at steps 1, 50 and 100. At this learning rate the loss is nearly flat, so this checks the loss level and its drift, not convergence |
+| The same configuration: the TP 2 run's checkpoint saved at step 60, resumed at TP 1 on 2 GPUs for steps 61-65 | run on GPU; passed. The loss at step 61 is within 2e-3 (relative) of the uninterrupted TP 2 run and the per-step noise level (sigma) is equal; steps 62-65 are only required to be finite |
 | Compile under TP on GPU (Inductor): numerics, recompile count, step time against eager TP; the performance-policy default under TP | GPU validation pending (no speedup is claimed) |
-| Wan 2.1 1.3B and 14B, Wan 2.2, per-GPU memory against FSDP, step time, ring x TP, masked Qwen-Image text, resume at another TP degree, export, convergence | GPU validation pending |
+| Wan 2.1 1.3B and 14B, the other Wan 2.2 configurations, per-GPU memory against FSDP, step time, ring x TP, masked Qwen-Image text, export, convergence | GPU validation pending |
 
 Compare a TP run with a reference at equal data-parallel size: the data slice, the per-step noise and the global batch depend on
 the data-parallel size only, so a TP run on `tp x N` GPUs and a reference on `N` GPUs see the same samples. Configs for the
