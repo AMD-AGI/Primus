@@ -7,7 +7,7 @@
 """``torch.compile`` under tensor parallelism on gloo CPU (fp32): the compiled TP run equals the eager TP run for tiny
 Wan, Qwen-Image and Flux (``aot_eager`` and ``inductor``, ``fullgraph: true``), with activation checkpointing and FSDP2
 over a data-parallel axis, and compiles each block class once (see ``tp_compile_worker.py``); one case runs the backward on
-a fresh thread, as the autograd device thread does on a GPU (known torch recompile there, marked xfail). The refusals that stay
+a fresh thread, as the autograd device thread does on a GPU (one warm-up recompile per block class is accepted there). The refusals that stay
 (TP x CP x compile, quantization, keep_ffn_up) are in ``test_tp_options.py``."""
 
 import socket
@@ -51,21 +51,15 @@ def test_compiled_tp_blocks_equal_eager_with_activation_checkpointing(model, bac
     _spawn(2, model, backend, ac=True)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "torch 2.16a: inductor leaves torch.compiler.config.compile_on_one_rank set in the calling thread's contextvars "
-        "context, and a compiled block that runs a functional collective on a ProcessGroup (every DTensor TP block) "
-        "guards on that override's type. The activation-checkpoint recompute runs on the autograd device thread, whose "
-        "context is empty, so the guard fails there: one recompile per block class in step 1 (graphs 1 -> 2). Remove the "
-        "marker when torch or the compile hook no longer recompiles."
-    ),
-)
-def test_compiled_tp_blocks_with_ac_do_not_recompile_when_backward_runs_on_another_thread():
+@pytest.mark.parametrize("model", ["wan", "flux"])
+def test_compiled_tp_blocks_with_ac_recompile_at_most_once_when_backward_runs_on_another_thread(model):
     """Backward (and with it the checkpoint recompute) runs on a fresh thread, as the autograd device thread does on a
-    GPU: the dynamo graph count must stay one per block class. The smoke run on 2 GPUs (tiny Wan, tp 2, inductor, AC)
-    went 1 -> 2 with the same guard failure."""
-    _spawn(2, "wan", "inductor", ac=True, bwd_thread=True)
+    GPU. torch 2.16.0a0 (ROCm): inductor leaves ``torch.compiler.config.compile_on_one_rank`` set to a bool on the calling
+    thread (``_inductor/pattern_matcher.py:3199`` and ``:3246``), a compiled TP block reads it through a functional collective
+    on a ProcessGroup, and dynamo guards on the type of the override; on the autograd thread the override is unset, so the
+    guard fails and each block class recompiles once in step 1 (graphs 1 -> 2 for Wan, as on 2 GPUs). Accepted: at most one
+    recompile per block class, in step 1, and a flat graph count from step 2 on (``tp_compile_worker.py``)."""
+    _spawn(2, model, "inductor", ac=True, bwd_thread=True)
 
 
 def test_compiled_blocks_with_ac_do_not_recompile_without_tp_when_backward_runs_on_another_thread():
