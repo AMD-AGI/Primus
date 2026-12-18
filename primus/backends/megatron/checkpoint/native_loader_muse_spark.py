@@ -14,9 +14,15 @@ conversion the host's memory cannot hold, before the build. The model is Primus'
 (``model_type: muse_spark``), so :func:`build_model` builds it through the
 ``muse_spark`` model provider.
 
-The text decoder (``<prefix>*`` + ``lm_head``) is mapped. The vision tower, adapter and
-projection and the audio tower are not ported: their tensors (``SKIPPED_MODULES``, by
-prefix) are logged and left out of the exact-mapping check (``MappedStore``); every other
+The text decoder (``<prefix>*`` + ``lm_head``) is mapped. With ``convert(vision=True)`` the
+vision tower, adapter and projection are mapped too (the model then builds its vision tower,
+``muse_spark_vision``; ``vision_num_layers`` cuts the tower to its first layers); the
+posttrain hook asks for them when the fine-tune's config sets ``muse_spark_vision: true``
+(:func:`hook_prepare`). By default (``vision=False``, as the presets' ``muse_spark_vision:
+false``) the checkpoint is text-only, and its ``vision_config`` is not read. The vision
+mapping is ``muse_spark_vision_mapping``. The audio tower is not ported: its tensors
+(``SKIPPED_MODULES``, by prefix, plus the vision modules when the vision tower is not
+built) are logged and left out of the exact-mapping check (``MappedStore``); every other
 tensor must be consumed.
 
 :class:`MuseSparkConverter` uses the shared helpers of ``native_convert_common`` (single-rank
@@ -74,6 +80,12 @@ import torch
 
 from primus.backends.megatron.checkpoint import native_convert_common as common
 from primus.backends.megatron.checkpoint import native_registry as registry
+from primus.backends.megatron.checkpoint.muse_spark_vision_mapping import (
+    VISION_MODULES,
+    map_vision_state_dict,
+    vision_hf_prefix,
+    vision_layer_index,
+)
 from primus.backends.megatron.checkpoint.native_loader_qwen3 import (
     _detect_expert_key_style,
 )
@@ -93,13 +105,28 @@ from primus.backends.megatron.core.models.muse_spark.memory_check import (
     GiB,
     gpus_per_node,
     param_parts,
-    param_split,
     required_state_bytes_or_raise,
     skip_requested,
+    total_params,
 )
 from primus.backends.megatron.core.models.muse_spark.model_types import bool_flag
 from primus.backends.megatron.core.models.muse_spark.number_utils import (
+    PLACEHOLDER_ID_FIELDS,
+    parse_token_id,
     require_positive_int,
+)
+from primus.backends.megatron.core.models.muse_spark.vision_fields import (
+    RELEASED_VISION,
+    VISION_RECORD,
+    check_vision_fields,
+    cut_vision_fields,
+    parse_vision_num_layers,
+    read_vision_record,
+    remove_vision_record,
+    same_vision_sizes,
+    vision_fields_from_hf,
+    vision_fields_set,
+    write_vision_record,
 )
 from primus.core.utils.arg_utils import parse_cli_overrides
 
@@ -211,7 +238,20 @@ def _get_or_default(t, key, default):
 
 
 def derive_megatron_fields(cfg):
-    """Translate a Muse Spark HF config dict (top level or ``text_config``) into Megatron arg values."""
+    """The Megatron arg values of a Muse Spark HF config dict: the text decoder only
+    (:func:`derive_text_fields`, ``muse_spark_vision`` False), whatever the config holds.
+
+    The vision tower is built only when asked for: ``convert(vision=True)`` (the posttrain
+    hook asks when the fine-tune sets ``muse_spark_vision: true``), :func:`with_vision`, or
+    the image hooks (:func:`image_features`, :func:`logits_with_images`,
+    :func:`vision_tower_states`), which add the tower to a text-only model on first use
+    (:func:`attach_vision`) and raise a clear error when it cannot be built."""
+    return derive_text_fields(cfg)
+
+
+def derive_text_fields(cfg):
+    """Translate a Muse Spark HF config dict (top level or ``text_config``) into Megatron arg
+    values for the text decoder alone (``muse_spark_vision`` False)."""
     t = text_config(cfg)
     rope = t.get("rope_parameters") or {}
     n = t["num_hidden_layers"]
@@ -310,7 +350,68 @@ def derive_megatron_fields(cfg):
         output_logit_multiplier=output_multiplier,
         # a key absent from config.json is the released cap; an explicit null is "no cap", as in HF
         final_logit_softcapping=t.get("final_logit_softcapping", _CFG_DEFAULTS["final_logit_softcapping"]),
+        # the vision tower and projector (MuseSparkModel.vision): text-only unless with_vision asks
+        muse_spark_vision=False,
+        muse_spark_vision_fields=None,
     )
+
+
+def refuse_cut_without_vision(vision_num_layers):
+    """ValueError when ``vision_num_layers`` cuts a vision tower that is not built: the one
+    check of :func:`with_vision` and :class:`MappedStore` (and the hook's ``planned_vision``)."""
+    if parse_vision_num_layers(vision_num_layers) is not None:
+        raise ValueError(
+            f"Muse Spark: vision_num_layers={vision_num_layers!r} cuts the vision tower, but vision is "
+            "off (set vision=True, or leave vision_num_layers unset)"
+        )
+
+
+def with_vision(fields, cfg, vision=False, vision_num_layers=None):
+    """``fields`` with the vision tower built (``vision`` true) or not.
+
+    Only a requested tower reads the HF ``vision_config`` (:func:`vision_fields_from_hf`, cut
+    to ``vision_num_layers`` by :func:`cut_vision_fields`): a text-only conversion of a
+    checkpoint whose vision layout the port does not build still works. A requested tower
+    on a config without ``vision_config`` raises ValueError."""
+    want = bool_flag(vision, "vision", False)
+    if not want:
+        refuse_cut_without_vision(vision_num_layers)
+        return dict(fields, muse_spark_vision=False, muse_spark_vision_fields=None)
+    _, vision_fields, ids = hf_vision_fields(cfg, vision_num_layers)
+    return dict(fields, muse_spark_vision=True, muse_spark_vision_fields=vision_fields, **ids)
+
+
+def hf_vision_fields(cfg, vision_num_layers=None):
+    """``(uncut, cut, placeholder_ids)`` of the HF config ``cfg``: the vision sizes
+    (:func:`vision_fields_from_hf`), the same cut to ``vision_num_layers``
+    (:func:`cut_vision_fields`), and ``{config field: id}`` for the placeholder ids the config
+    gives (:func:`parse_int_strict_id`). The one derivation :func:`with_vision` (the conversion)
+    and :func:`planned_vision` (the up-front refusal) share. A config without
+    ``vision_config`` raises ValueError."""
+    if not cfg.get("vision_config"):
+        raise ValueError(
+            "Muse Spark: convert(vision=True), but the HF config has no vision_config (a text-only checkpoint)"
+        )
+    uncut = vision_fields_from_hf(cfg)
+    cut = cut_vision_fields(uncut, vision_num_layers)
+    # the placeholder ids of the image path (embed_with_images); the config's defaults otherwise
+    ids = {
+        name: parse_int_strict_id(cfg[key], key)
+        for key, name in PLACEHOLDER_IDS.items()
+        if cfg.get(key) is not None
+    }
+    return uncut, cut, ids
+
+
+def parse_int_strict_id(value, key):
+    """An HF placeholder id (``image_token_id`` ...) as a non-negative int
+    (``number_utils.parse_token_id``, the rule the config applies too)."""
+    return parse_token_id(value, f"HF config {key}")
+
+
+# HF config key -> MuseSparkTransformerConfig field of the multimodal placeholder ids
+# (the config's PLACEHOLDER_ID_FIELDS, in its order)
+PLACEHOLDER_IDS = dict(zip(("image_token_id", "video_token_id", "audio_token_id"), PLACEHOLDER_ID_FIELDS))
 
 
 MUSE_FIELDS = (
@@ -324,6 +425,9 @@ MUSE_FIELDS = (
     "moe_router_output_multiplier",
     "output_logit_multiplier",
     "final_logit_softcapping",
+    "muse_spark_vision",
+    "muse_spark_vision_fields",
+    *PLACEHOLDER_IDS.values(),
 )
 
 
@@ -358,13 +462,13 @@ def checkpoint_vocab(cfg):
 
 
 def estimate_num_params(f, vocab_size=DEFAULT_VOCAB_SIZE):
-    """Muse Spark text-decoder parameter count from derive_megatron_fields output.
-
-    The same count as the training memory check (``memory_check.param_split``), so the
-    converter cap and the memory check agree on a model. Muse Spark always has the
+    """Muse Spark parameter count from derive_megatron_fields output (:func:`with_vision`
+    applied): the text decoder, plus the vision tower and projector when they are built.
+    The same count as the training memory check (``memory_check.total_params``: the
+    trainable ``param_split`` plus the frozen tower when ``muse_spark_vision`` is set). Muse Spark always has the
     attention output gate.
     """
-    return sum(param_split(_param_args(f), vocab_size))
+    return total_params(_param_args(f), vocab_size)
 
 
 def _param_args(f):
@@ -396,10 +500,12 @@ _CGROUP_NO_LIMIT_THRESHOLD = 1 << 60
 def conversion_memory_plan(fields, vocab_size=DEFAULT_VOCAB_SIZE, dtype="bf16"):
     """Host bytes a conversion needs at its peak, as a dict:
 
-    * ``params``: the estimated text-decoder parameter count;
-    * ``model``: the built model (every text-decoder parameter once, in ``dtype``; the fp32
-      islands are counted at ``dtype``: they are a few MB);
-    * ``layer``: one decoder layer as read from the HF files (the mapping chunk);
+    * ``params``: the estimated parameter count (text decoder, plus the vision tower and
+      projector when built);
+    * ``model``: the built model (every parameter once, in ``dtype``; the fp32 islands are
+      counted at ``dtype``: they are a few MB);
+    * ``layer``: the largest mapping chunk as read from the HF files (one decoder layer, or
+      the vision tower and projector when they are built and larger);
     * ``total``: their sum times ``MEMORY_MARGIN``.
 
     The save adds no copy: :func:`unsplit_expert_fc1_save` keeps the torch_dist writer from
@@ -407,8 +513,12 @@ def conversion_memory_plan(fields, vocab_size=DEFAULT_VOCAB_SIZE, dtype="bf16"):
     width = _DTYPE_BYTES[dtype]  # an unsupported dtype is refused by check_convert_args
     a = _param_args(fields)
     parts = param_parts(a, vocab_size)
-    n = sum(param_split(a, parts=parts))  # the same count as the converter cap (estimate_num_params)
-    per_layer = parts["layer_dense"] + parts["layer_expert"]
+    n = total_params(a, parts=parts)  # the same count as the converter cap (estimate_num_params)
+    # the largest mapping chunk: one decoder layer, or the vision tower + projector, which
+    # iter_mcore_state_dict yields as one chunk. Mapping that chunk holds each vision layer's
+    # read q / k / v next to their stacked copy for a moment: one layer's QKV more at most
+    # (a few MB), far below the margin
+    per_layer = max(parts["layer_dense"] + parts["layer_expert"], parts["vision"])
     plan = {"params": n, "model": n * width, "layer": per_layer * width}
     plan["total"] = int((plan["model"] + plan["layer"]) * MEMORY_MARGIN)
     return plan
@@ -652,6 +762,8 @@ def build_margs(cfg_fields, args, hf_cfg=None):
 
     # the Muse fields (per-layer patterns expanded, scalars as is), built once: set here and set again after validate_args
     muse_fields = {k: _per_layer(cfg_fields.get(k), m.num_layers) for k in MUSE_FIELDS}
+    # a placeholder id the HF config does not give keeps the config's default (not None)
+    muse_fields = {k: v for k, v in muse_fields.items() if not (k in PLACEHOLDER_IDS.values() and v is None)}
     for k, v in muse_fields.items():
         setattr(m, k, v)
 
@@ -716,17 +828,265 @@ def build_margs(cfg_fields, args, hf_cfg=None):
     for k, v in muse_fields.items():
         setattr(m, k, v)
     m.iteration = CONVERT_ITERATION
+    # the HF checkpoint: build_model records it on the model, so the image hooks can read the
+    # vision tower from it when they are called (attach_vision)
+    m.muse_spark_hf_dir = getattr(args, "hf_dir", None)
     return m
 
 
 def build_model(margs):
     """Build :class:`MuseSparkModel` with the shared ``native_convert_common.build_mcore_gpt_model``
     and the model_type this family registers (``muse_spark``). Kept as the converter's
-    ``build_model(margs)`` entry point (the logprob-parity harness calls it)."""
+    ``build_model(margs)`` entry point (the logprob-parity harness calls it).
+
+    The model gets two plain attributes for the image hooks: the checkpoint's vocabulary
+    (``logits_with_images`` cuts the padded columns to it) and the HF directory (the hooks
+    read the vision tower from it, :func:`attach_vision`). Its forward is Megatron's own and is
+    not patched. Only the image hooks change a global torch setting, and only during their own
+    call (:func:`deterministic_algorithms`, which for :func:`logits_with_images` covers the text
+    decoder's forward too)."""
     model = common.build_mcore_gpt_model(margs, family=MODEL_TYPE)  # family registered as the model type
+    if isinstance(model, torch.nn.Module):
+        vocab = getattr(margs, "vocab_size", None)
+        model.muse_spark_vocab_size = int(vocab) if vocab else None
+        model.muse_spark_hf_dir = getattr(margs, "muse_spark_hf_dir", None)
     # .to(dtype) casts every param; the router weight and the residual gates stay fp32
     # (MuseSparkTopKRouter._apply restores the router; the gates restore themselves too).
     return model
+
+
+@contextlib.contextmanager
+def deterministic_algorithms():
+    """Torch's deterministic algorithms for the block, then the caller's setting (mode and
+    ``warn_only``) again, also when the block raises. A caller in strict deterministic mode
+    stays strict (a nondeterministic kernel raises); otherwise the block runs with
+    ``warn_only=True`` (it warns). Only the image
+    hooks (:func:`image_features`, :func:`vision_tower_states`, :func:`logits_with_images`)
+    enter it, around their own calls; ``model.forward`` itself is not patched. The scope is the
+    hook's whole call: for :func:`logits_with_images` that includes the text decoder's forward
+    (``forward_with_images``), whose kernel choice it changes. The flag is process-global, so
+    it is not thread-safe: do not run another forward in another thread during a hook."""
+    saved = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+    )
+    strict = saved[0] and not saved[1]
+    torch.use_deterministic_algorithms(True, warn_only=not strict)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(saved[0], warn_only=saved[1])
+
+
+# ---------------------------------------------------------------------------
+# The image path (ADR 0061): image features and logits after images
+# ---------------------------------------------------------------------------
+def _unwrap(model):
+    """The :class:`MuseSparkModel` under Megatron's wrappers (``.module``)."""
+    while not hasattr(model, "embed_with_images") and hasattr(model, "module"):
+        model = model.module
+    return model
+
+
+def attach_vision(model, hf_dir=None):
+    """The unwrapped :class:`MuseSparkModel` with its vision tower: a model built without it
+    (:func:`derive_megatron_fields` is text-only) gets the tower now, because an image hook
+    asks for it. Its sizes come from the HF ``vision_config`` (cut to the model's
+    ``muse_spark_vision_num_layers``, as the converter and the training build cut it) and its
+    weights from the HF checkpoint in ``hf_dir`` (default: the directory :func:`build_model`
+    recorded), on the device and in the dtype of the text model. A model that has the tower is
+    returned as is. A ``vision_config`` the port cannot build, or a checkpoint without the
+    vision weights, raises (ValueError / KeyError naming the field or tensor) and leaves the
+    model without a tower (``MuseSparkModel.add_vision_tower`` attaches it only once its
+    weights are loaded); the tower is never dropped silently."""
+    m = _unwrap(model)
+    if getattr(m, "vision", None) is not None:
+        return m
+    hf_dir = hf_dir or getattr(m, "muse_spark_hf_dir", None) or getattr(model, "muse_spark_hf_dir", None)
+    if not hf_dir or not hasattr(m, "add_vision_tower"):
+        raise RuntimeError(
+            "this MuseSparkModel has no vision tower and no HF checkpoint to read one from: build it "
+            "with muse_spark_vision, or pass the HF directory (attach_vision(model, hf_dir))"
+        )
+    cfg = common.read_hf_config(hf_dir)
+    try:
+        # the whole HF tower; add_vision_tower cuts it to the model's muse_spark_vision_num_layers
+        # (vision_config_from_text_config), as the converter and the training build cut it
+        fields = with_vision({}, cfg, vision=True)
+        built = cut_vision_fields(
+            fields["muse_spark_vision_fields"], getattr(m.config, "muse_spark_vision_num_layers", None)
+        )
+    except (ValueError, TypeError, KeyError) as e:  # as planned_vision: a malformed config is refused
+        raise ValueError(
+            f"Muse Spark: the image hooks need the vision tower, but {hf_dir} cannot provide it: {e}"
+        ) from None
+    tp = getattr(getattr(m, "pg_collection", None), "tp", None)
+    if tp is not None and tp.size() > 1:
+        # the HF tensors are mapped whole: a TP-split tower needs a converted checkpoint
+        raise RuntimeError("attach_vision maps whole HF tensors: run it at tensor_model_parallel_size 1")
+    ref = m.embedding.word_embeddings.weight
+    # the tower's weights, mapped from the HF checkpoint before anything is built: the tower
+    # is attached (add_vision_tower) only with every weight loaded
+    store = common.SafetensorsStore(hf_dir)  # read once per attach; released below
+    read = set()
+
+    def get(name):
+        read.add(name)
+        return store.get(name, ref.dtype)
+
+    try:
+        keys = store.all_keys()
+        prefix = vision_hf_prefix(detect_hf_prefix(keys))
+        n = int(built["num_layers"])
+        sd = map_vision_state_dict(
+            get,
+            prefix,
+            n,
+            int(built["num_attention_heads"]),
+            target="",
+            hidden_size=int(built["hidden_size"]),
+        )
+        # the converter's exact-mapping check, for the tower: every vision / adapter /
+        # projection tensor of the checkpoint is mapped, except layers past a depth cut; an
+        # unknown tensor (another adapter variant, extra projector weights) is refused, never
+        # left out silently
+        left = sorted(
+            k
+            for k in keys
+            if k.startswith(tuple(prefix + m for m in VISION_MODULES))
+            and k not in read
+            and not _at_or_past(vision_layer_index(k, prefix), n)
+        )
+        if left:
+            raise ValueError(
+                f"Muse Spark: the image hooks need the vision tower, but {hf_dir} holds vision tensors "
+                f"the port does not map ({len(left)}, e.g. {left[:3]})"
+            )
+    finally:
+        _release_store(store)
+    ids = {name: fields[name] for name in PLACEHOLDER_IDS.values() if name in fields}
+    m.add_vision_tower(
+        fields["muse_spark_vision_fields"], sd, placeholder_ids=ids, device=ref.device, dtype=ref.dtype
+    )
+    return m
+
+
+def check_vision_tensors(hf_dir):
+    """Raise ValueError when the HF checkpoint in ``hf_dir`` has no vision tower, adapter or
+    projection tensors (a text-only checkpoint whose config keeps a ``vision_config``, or
+    vision shards not downloaded). Reads the weight index only."""
+    store = common.SafetensorsStore(hf_dir)
+    try:
+        keys = store.all_keys()
+        prefix = vision_hf_prefix(detect_hf_prefix(keys))
+        missing = [m for m in VISION_MODULES if not any(k.startswith(prefix + m) for k in keys)]
+    finally:
+        _release_store(store)
+    if missing:
+        raise ValueError(
+            f"Muse Spark: convert(vision=True), but {hf_dir} has no {', '.join(prefix + m for m in missing)} "
+            "tensors (a text-only checkpoint, or vision shards not downloaded)"
+        )
+
+
+def _release_store(store):
+    """Release a ``native_convert_common.SafetensorsStore`` after its last read: drop the shard
+    handles and the loaded ``.bin`` dict it caches (the shared store has no ``close``)."""
+    handles = getattr(store, "_handles", None)
+    if isinstance(handles, dict):
+        handles.clear()
+    if getattr(store, "_bin_cache", None) is not None:
+        store._bin_cache = {}
+
+
+def _vision_model(model):
+    """The unwrapped model with its vision tower (:func:`attach_vision` adds it on first use)."""
+    return attach_vision(model)
+
+
+def _to_tower(m, pixel_values):
+    """``pixel_values`` on the tower's device and in its dtype (HF moves them the same way), so a
+    CPU tensor reaches a tower on the GPU."""
+    if pixel_values is None:
+        return None
+    w = m.vision.vision_model.patch_embed.weight
+    return pixel_values.to(device=w.device, dtype=w.dtype)
+
+
+def _grid(image_grid_thw, pixel_values):
+    if pixel_values is None:
+        raise ValueError("Muse Spark image hooks need pixel_values")
+    if image_grid_thw is None:
+        raise ValueError("Muse Spark images need image_grid_thw (frames, rows, columns in patches)")
+    if not torch.is_tensor(image_grid_thw):
+        image_grid_thw = torch.as_tensor(image_grid_thw)
+    if image_grid_thw.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"Muse Spark image_grid_thw must be int32 or int64, got {image_grid_thw.dtype}")
+    if image_grid_thw.dim() != 2 or image_grid_thw.shape[-1] != 3:
+        # one (frames, rows, columns) row per image: a flat or mis-shaped grid is refused,
+        # never reinterpreted as rows (check_vision_grid's (n, 3) contract)
+        raise ValueError(
+            f"Muse Spark image_grid_thw must have shape (images, 3), got {tuple(image_grid_thw.shape)}"
+        )
+    return image_grid_thw.to(device=pixel_values.device, dtype=torch.long)
+
+
+@contextlib.contextmanager
+def _image_scope(m):
+    """The scope of an image hook's own call: no gradient, torch's deterministic algorithms
+    (:func:`deterministic_algorithms`) and, on a GPU, the tower's device as the current one."""
+    dev = (
+        m.vision.vision_model.patch_embed.weight.device
+        if getattr(m, "vision", None) is not None
+        else m.embedding.word_embeddings.weight.device
+    )
+    on_device = torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext()
+    with torch.no_grad(), deterministic_algorithms(), on_device:
+        yield
+
+
+def image_features(model, pixel_values, image_grid_thw=None):
+    """The embeddings that replace the image placeholders, ``[image tokens, hidden]``: the
+    tower, the adapter, the projection and the weightless perception norm (HF
+    ``get_image_features(...).pooler_output``, concatenated). ``image_grid_thw`` is required
+    (the signature is the ADR 0061 hook's). A model without the tower gets it here
+    (:func:`attach_vision`)."""
+    m = _vision_model(model)
+    pixel_values = _to_tower(m, pixel_values)
+    grid = _grid(image_grid_thw, pixel_values)
+    with _image_scope(m):
+        feats = m.get_image_features(pixel_values, grid)
+    if feats:
+        return torch.cat(feats, dim=0)
+    w = m.embedding.word_embeddings.weight  # no image: the empty result as the features would be
+    return torch.zeros(0, m.config.hidden_size, device=w.device, dtype=w.dtype)
+
+
+def vision_tower_states(model, pixel_values, image_grid_thw=None):
+    """The tower's output before the adapter (HF ``vision_tower(...).last_hidden_state``)."""
+    m = _vision_model(model)
+    pixel_values = _to_tower(m, pixel_values)
+    grid = _grid(image_grid_thw, pixel_values)
+    with _image_scope(m):
+        return m.vision.vision_model(pixel_values, grid)
+
+
+def logits_with_images(model, input_ids, pixel_values, image_grid_thw=None):
+    """The logits ``[b, s, vocab_size]`` with the image features merged at the placeholders
+    (HF ``MuseSparkForConditionalGeneration.forward``): the padded vocabulary columns, if any,
+    are cut to the model's ``vocab_size`` (the checkpoint's)."""
+    ids = input_ids.reshape(1, -1) if input_ids.dim() == 1 else input_ids
+    if pixel_values is None:
+        # text only: no tower is read from disk (a model with the tower still has it)
+        m = _unwrap(model)
+        grid = None
+    else:
+        m = _vision_model(model)
+        pixel_values = _to_tower(m, pixel_values)
+        grid = _grid(image_grid_thw, pixel_values)
+    vocab = getattr(m, "muse_spark_vocab_size", None)
+    with _image_scope(m):
+        return m.forward_with_images(ids, pixel_values, grid, vocab_size=vocab)
 
 
 # ---------------------------------------------------------------------------
@@ -735,10 +1095,13 @@ def build_model(margs):
 def iter_mcore_state_dict(model, store, margs, cfg_fields, log):
     """The HF -> mcore mapping in chunks: yields ``(chunk, consumed)`` pairs (``chunk``: a
     dict of mcore tensors; ``consumed``: the shared set of HF names read so far), the
-    embedding / final norm / head first, then one per decoder layer.
+    embedding / final norm / head first, then (a model with the vision tower) one chunk with
+    the whole tower, adapter and projection, then one per decoder layer.
 
     Each chunk holds only its own tensors, so :func:`stream_into_model` copies a chunk into
-    the built model and frees it before it reads the next (host RAM: one model copy plus one layer).
+    the built model and frees it before it reads the next (host RAM: one model copy plus the
+    largest chunk: a decoder layer, about 13B parameters at the released sizes; the vision
+    chunk, about 1.9B, is smaller).
     ``consumed`` is a set shared by every chunk: the HF names read so far."""
     dtype = margs.params_dtype
     padded_vocab = model.embedding.word_embeddings.weight.shape[0]
@@ -763,6 +1126,15 @@ def iter_mcore_state_dict(model, store, margs, cfg_fields, log):
         fc2_key = "{p}mlp.experts.local_experts.{e}.linear_fc2.weight"
     consumed = set()
     q_rows = (nh // ng) * hd  # query (and output-gate) rows per KV group
+    vision = getattr(model, "vision", None)
+    store_vision = getattr(store, "vision", None)  # a MappedStore's choice; None: a plain store
+    if store_vision is not None and store_vision != (vision is not None):
+        # one source of truth: the model's tower and the store's set-aside modules agree;
+        # checked before any tensor is read
+        raise ValueError(
+            f"Muse Spark: the model {'builds' if vision is not None else 'has no'} vision tower, but the "
+            f"store was opened with vision={store_vision}; open it with vision={vision is not None}"
+        )
 
     def get(name, keep_fp32=False):
         consumed.add(name)
@@ -783,6 +1155,19 @@ def iter_mcore_state_dict(model, store, margs, cfg_fields, log):
     if margs.untie_embeddings_and_output_weights:
         sd["output_layer.weight"] = common.pad_vocab(get("lm_head.weight"), padded_vocab)
     yield sd, consumed
+
+    if vision is not None:
+        # the vision tower, adapter and projection (muse_spark_vision_mapping), one chunk
+        t0 = time.monotonic()
+        vcfg = vision.config
+        yield map_vision_state_dict(
+            get,
+            vision_hf_prefix(prefix),
+            vcfg.num_layers,
+            vcfg.num_attention_heads,
+            hidden_size=getattr(vcfg, "hidden_size", None),
+        ), consumed
+        log(f"vision tower ({vcfg.num_layers} layers) and projector mapped in {time.monotonic() - t0:.1f} s")
 
     for L in range(margs.num_layers):
         t0 = time.monotonic()
@@ -873,19 +1258,23 @@ def detect_hf_prefix(keys):
     )
 
 
-# The HF modules this port does not map (the vision tower, adapter and projection, and the
-# audio tower; not ported), next to the text prefix ``model.language_model.`` (the released
-# checkpoint's names). Only these are set aside; any other tensor the mapping does not
-# consume fails the exact-mapping check.
-SKIPPED_MODULES = ("vision_tower.", "vision_adapter.", "vision_projection.", "audio_tower.")
+# The HF modules this port does not map (the audio tower; not ported), next to the text
+# prefix ``model.language_model.`` (the released checkpoint's names), and the vision modules
+# (``VISION_MODULES``: the tower, adapter and projection), set aside only when the model is
+# built without its vision tower. Only these are set aside; any other tensor the mapping
+# does not consume fails the exact-mapping check.
+SKIPPED_MODULES = ("audio_tower.",)
 
 
-def out_of_scope_prefixes(text_prefix):
-    """The HF key prefixes set aside from the exact-mapping check (see ``SKIPPED_MODULES``);
-    none for the text-only ``model.`` layout (it has no towers)."""
-    if "language_model." not in text_prefix:
+def out_of_scope_prefixes(text_prefix, vision=False):
+    """The HF key prefixes set aside from the exact-mapping check: ``SKIPPED_MODULES``, plus
+    ``VISION_MODULES`` when the vision tower is not built (``vision`` False); none for the
+    text-only ``model.`` layout (it has no towers)."""
+    if not text_prefix.endswith("language_model."):
         return ()
-    return tuple(text_prefix.replace("language_model.", m, 1) for m in SKIPPED_MODULES)
+    modules = SKIPPED_MODULES if vision else VISION_MODULES + SKIPPED_MODULES
+    wrapper = vision_hf_prefix(text_prefix)
+    return tuple(wrapper + m for m in modules)
 
 
 # safetensors dtype names -> torch dtypes (the parallel reader handles these; any other
@@ -984,26 +1373,44 @@ def _tensor_file(store, name):
     return getattr(store, "_single", None)
 
 
+def _at_or_past(index, cut):
+    """Whether a vision layer ``index`` (None for a key that is no vision layer) is cut off."""
+    return index is not None and index >= cut
+
+
 class MappedStore:
     """A SafetensorsStore view whose ``all_keys`` holds the tensors the exact-mapping check
-    covers: every tensor except the modules that are not ported (:func:`out_of_scope_prefixes`:
-    the vision tower, adapter and projection, and the audio tower) and the layers a depth
-    cut drops.
+    covers: every tensor except the modules that are not mapped (:func:`out_of_scope_prefixes`:
+    the audio tower, and the vision tower, adapter and projection unless ``vision``) and the
+    layers a depth cut drops.
 
     The set-aside tensors are logged with their count and module; any other tensor (an MTP
     head, a projector, an unexpected prefix) stays in ``all_keys``, so a mapping that does
     not consume it fails the check instead of dropping it.
     """
 
-    def __init__(self, store, log=print, num_layers=None):
+    def __init__(self, store, log=print, num_layers=None, vision=False, vision_num_layers=None):
         self._store = store
         self._reader = ParallelSafetensorsReader()
         keys = store.all_keys()
         self.prefix = detect_hf_prefix(keys)
-        aside = out_of_scope_prefixes(self.prefix)
-        # a depth cut (num_layers) maps the first num_layers decoder layers only
-        # (dropped: the decoder-layer tensors at or past num_layers, logged on their own)
-        dropped = {k for k in keys if not kept_by_depth_cut(k, self.prefix, num_layers)}
+        # whether the vision modules are in the exact-mapping check (the model builds the
+        # tower); iter_mcore_state_dict refuses a model with a tower and a store without it
+        self.vision = bool_flag(vision, "vision", False)
+        if not self.vision:
+            refuse_cut_without_vision(vision_num_layers)  # as with_vision
+        aside = out_of_scope_prefixes(self.prefix, vision=self.vision)
+        # a depth cut (num_layers) maps the first num_layers decoder layers only, and a
+        # vision cut (vision_num_layers, parsed as the build parses it) the first vision tower
+        # layers (dropped: the layer tensors at or past the cut, logged on their own)
+        vision_cut = parse_vision_num_layers(vision_num_layers) if self.vision else None
+        vision_prefix = vision_hf_prefix(self.prefix) if vision_cut is not None else None
+        dropped = {
+            k
+            for k in keys
+            if not kept_by_depth_cut(k, self.prefix, num_layers)
+            or (vision_prefix is not None and _at_or_past(vision_layer_index(k, vision_prefix), vision_cut))
+        }
         self.skipped = sorted(k for k in keys if k not in dropped and k.startswith(aside))
         self.dropped = sorted(dropped)
         self._mapped_keys = frozenset(keys) - dropped - set(self.skipped)
@@ -1012,7 +1419,10 @@ class MappedStore:
             if n:
                 log(f"not mapped (not ported, skipped): {n} tensors under {module}*")
         if self.dropped:
-            log(f"not mapped (layers >= {num_layers}, dropped by the depth cut): {len(self.dropped)} tensors")
+            cuts = ([f"decoder layers >= {num_layers}"] if num_layers is not None else []) + (
+                [f"vision layers >= {vision_cut}"] if vision_cut is not None else []
+            )
+            log(f"not mapped ({', '.join(cuts)}, dropped by the depth cut): {len(self.dropped)} tensors")
 
     def all_keys(self):
         # the key set is fixed: computed once in __init__ (a fresh set, callers may mutate it)
@@ -1610,7 +2020,8 @@ def release_output(save_dir):
 
 
 class MuseSparkConverter:
-    """The Muse Spark text decoder; the vision and audio towers are not ported.
+    """The Muse Spark text decoder and (``vision=True``) the vision tower and projector; the
+    audio tower is not ported.
 
     Single-rank build (TP = PP = EP = 1) with grouped-GEMM experts and the training vocab
     padding; saved as torch_dist, so a run with any TP / PP / EP loads it (Megatron
@@ -1621,14 +2032,34 @@ class MuseSparkConverter:
     # (29563) and deepseek (29561) loaders
     master_port = 29571
 
-    def __init__(self, log=None, num_layers=None):
+    def __init__(self, log=None, num_layers=None, vision=False, vision_num_layers=None):
         self.log = log or (lambda *a: print(LOG_TAG, *a, flush=True))
         self.num_layers = num_layers  # a depth cut (cut_to_layers); None: every layer
+        # the vision tower (and its depth cut): the one choice the build (fields) and the
+        # store (open_store) both follow
+        self.vision = bool_flag(vision, "vision", False)
+        self.vision_num_layers = vision_num_layers
+
+    def fields(self, cfg):
+        """The Megatron fields of HF config ``cfg``: the depth cut and the vision choice applied."""
+        return with_vision(
+            derive_text_fields(cut_to_layers(cfg, self.num_layers)),
+            cfg,
+            self.vision,
+            self.vision_num_layers,
+        )
 
     def open_store(self, hf_dir):
-        """The HF checkpoint as the built text model consumes it (the vision and audio
-        towers' tensors are skipped, see :class:`MappedStore`)."""
-        return MappedStore(common.SafetensorsStore(hf_dir), self.log, num_layers=self.num_layers)
+        """The HF checkpoint as the built model consumes it (the audio tower's tensors, and
+        the vision modules when the vision tower is not built, are skipped, see
+        :class:`MappedStore`)."""
+        return MappedStore(
+            common.SafetensorsStore(hf_dir),
+            self.log,
+            num_layers=self.num_layers,
+            vision=self.vision,
+            vision_num_layers=self.vision_num_layers,
+        )
 
     def convert(
         self,
@@ -1665,9 +2096,11 @@ class MuseSparkConverter:
             moe_grouped_gemm=True,  # the training layout (presets: moe_grouped_gemm: true)
         )
         cfg = common.read_hf_config(hf_dir)
-        fields = derive_megatron_fields(cut_to_layers(cfg, self.num_layers))
+        fields = self.fields(cfg)
         check_convert_args(args, cfg)  # build_margs' import-free checks, before the claim
         check_convert_size(fields, cfg, max_params=max_params, dtype=dtype)
+        if fields.get("muse_spark_vision"):
+            check_vision_tensors(hf_dir)  # before the claim and the build, not hours into the stream
         # every refusal is above: only now remove a killed run's own leftover and mark the
         # directory as this conversion's (a second conversion into it is refused)
         claim_output(save_dir, log=self.log)
@@ -1686,6 +2119,21 @@ class MuseSparkConverter:
                 sd, consumed = stream_into_model(model, store, margs, fields, self.log)
                 common.assert_bridge_free("native conversion")
                 prepare_torch_dist_save(margs, save_dir)
+                # the vision sizes the tower was built with, next to the checkpoint, before the
+                # save writes the tracker that marks the output finished (inside the marker's
+                # heartbeat): a finished checkpoint always has its record. The training build
+                # reads it (muse_spark_vision_record_patches), so a checkpoint whose
+                # vision_config is not the released one loads into a tower of its own sizes.
+                # A text-only conversion removes a record a killed vision conversion left.
+                if fields.get("muse_spark_vision"):
+                    write_vision_record(
+                        save_dir,
+                        fields["muse_spark_vision_fields"],
+                        {name: fields[name] for name in PLACEHOLDER_ID_FIELDS if name in fields},
+                    )
+                    self.log(f"vision sizes recorded in {os.path.join(save_dir, VISION_RECORD)}")
+                else:
+                    remove_vision_record(save_dir)
                 # native_convert_common.load_validate_save: its mapping check (exact mapping or
                 # RuntimeError) and the save, which follows margs.ckpt_format (torch_dist)
                 t_save = time.monotonic()
@@ -1711,16 +2159,23 @@ def convert(
     log=None,
     max_params=None,
     num_layers=None,
+    vision=False,
+    vision_num_layers=None,
     ckpt_format=common.DEFAULT_CKPT_FORMAT,
 ):
     """Full conversion, called by the posttrain conversion hook as
     ``convert(hf_dir, save_dir, dtype=..., tensor_parallel_size=..., pipeline_parallel_size=...,
     expert_parallel_size=...)``: build, map, check the mapping is exact, save a torch_dist
     checkpoint (Megatron reshards it on load, so the build is TP=PP=EP=1). ``max_params``
-    optionally caps the estimated text-decoder size (None: no cap; the hook passes
+    optionally caps the estimated parameter count (the text decoder, plus the vision tower and
+    projector with ``vision=True``; None: no cap; the hook passes
     ``native_ckpt_max_params``); the host-memory check (:func:`check_convert_size`) always
     runs. ``num_layers`` cuts the checkpoint to its first
-    layers (``cut_to_layers``); None keeps all.
+    layers (``cut_to_layers``); None keeps all. ``vision``: False (the default) converts the
+    text decoder only; True also maps the vision tower, adapter and projection (the
+    checkpoint must have a ``vision_config``), cut to their first ``vision_num_layers``
+    layers when set. The posttrain hook passes ``vision=True`` (and the cut) when the
+    fine-tune sets ``muse_spark_vision`` (:func:`hook_prepare`).
 
     Any failure of this conversion (including a refusal before the claim, e.g. the size cap
     or a finished checkpoint) is written to ``failure_record_path(save_dir)``
@@ -1741,7 +2196,9 @@ def convert(
             os.unlink(failed)
         except FileNotFoundError:
             pass  # no previous run's failure record to remove
-        return MuseSparkConverter(log=log, num_layers=num_layers).convert(
+        return MuseSparkConverter(
+            log=log, num_layers=num_layers, vision=vision, vision_num_layers=vision_num_layers
+        ).convert(
             hf_dir,
             save_dir,
             dtype=dtype,
@@ -1784,9 +2241,10 @@ def hook_prepare(ctx):
     ``torch_dtype``, which the registry reads first) differs from text_config's dtype
     unless ``native_ckpt_dtype`` is set (the decoder would be converted in the wrapper's
     dtype); check that the fine-tune fits (:func:`check_training_fits`); then plan the
-    conversion: the depth cut of :func:`planned_cut` (``convert(num_layers=...)``, its own
-    output directory, a depth record checked before a reuse) and :func:`hook_before_convert`
-    on node 0."""
+    conversion: the depth cut of :func:`planned_cut` (``convert(num_layers=...)``), the
+    vision tower when the fine-tune builds it (:func:`planned_vision`:
+    ``convert(vision=True, vision_num_layers=...)``), each in its own output directory with
+    a record checked before a reuse, and :func:`hook_before_convert` on node 0."""
     text, _ = _text_and_wrapper_dtypes(ctx.hf_config)
     # the registry reads the top-level torch_dtype before the family's fallback: only it can
     # override text_config's dtype
@@ -1801,13 +2259,85 @@ def hook_prepare(ctx):
     # a fine-tune shallower than the checkpoint converts its first layers (convert's
     # num_layers), into its own directory (path suffix) so a full conversion is not reused;
     # check_training_fits returns that cut (training args parsed once)
-    layers = check_training_fits(ctx)
+    a = training_args(ctx)  # parsed once: the fit check and the vision choice read it
+    # a fine-tune that builds the vision tower (muse_spark_vision: true) converts it too (cut
+    # to its muse_spark_vision_num_layers), into its own directory. Planned first: a bad
+    # vision choice is refused before anything else, and the fit check counts the tower at
+    # the checkpoint's sizes (planned_vision sets a.muse_spark_vision_fields)
+    vision, vision_layers = planned_vision(ctx, a)
+    layers = check_training_fits(ctx, a=a)
+    kwargs = {} if layers is None else {"num_layers": layers}
+    suffix = "" if layers is None else f"_layers{layers}"
+    if vision:
+        kwargs.update(vision=True, vision_num_layers=vision_layers)
+        suffix += "_" + _vision_tag(vision_layers)
     return registry.ConvertPlan(
-        convert_kwargs={} if layers is None else {"num_layers": layers},
-        path_suffix="" if layers is None else f"_layers{layers}",
-        check_existing=_cut_record_check(layers),
-        before_convert=_before_convert_with_cut(layers),
+        convert_kwargs=kwargs,
+        path_suffix=suffix,
+        check_existing=_cut_record_check(
+            layers,
+            vision=vision,
+            vision_layers=vision_layers,
+            planned_fields=getattr(a, "muse_spark_planned_vision", None) if vision else None,
+        ),
+        before_convert=_before_convert_with_cut(layers, vision=vision, vision_layers=vision_layers),
     )
+
+
+def planned_vision(ctx, a=None):
+    """``(vision, vision_num_layers)`` of the fine-tune of ``ctx``: whether its model builds the
+    vision tower (``muse_spark_vision``, the command line first, then the config) and the
+    tower's depth cut (``muse_spark_vision_num_layers``, None: every layer). Refused up front
+    (``NativeConvertRefused``), before any directory or record is written: a cut without the
+    tower, a tower whose HF config has no (or an unsupported) ``vision_config``, and a cut
+    deeper than the checkpoint's tower. With the tower, ``a.muse_spark_vision_fields`` is set
+    to the checkpoint's vision sizes, so the fit check counts the tower the conversion builds."""
+    a = training_args(ctx) if a is None else a
+    try:
+        # the same parser as the training side (vision_config_from_text_config, the memory check)
+        n = parse_vision_num_layers(a.muse_spark_vision_num_layers)
+    except ValueError as e:
+        raise registry.NativeConvertRefused(f"Muse Spark: {e}") from None
+    if not bool_flag(a.muse_spark_vision, "muse_spark_vision", False):
+        if n is not None:
+            raise registry.NativeConvertRefused(
+                f"Muse Spark: muse_spark_vision_num_layers={a.muse_spark_vision_num_layers!r} is set but "
+                "muse_spark_vision is off (the converter refuses a vision cut without the vision "
+                "tower): set muse_spark_vision: true, or unset muse_spark_vision_num_layers"
+            )
+        return False, None
+    try:
+        # the converter's own derivation (with_vision): the HF vision_config (the released
+        # tower without a ctx), then the cut; a cut equal to the tower's depth is the full
+        # tower (no cut, the same directory). A malformed vision_config (a wrong type or a
+        # missing key) is refused like an unsupported one, never a raw traceback.
+        if ctx is None:
+            fields = check_vision_fields(RELEASED_VISION)
+            cut = cut_vision_fields(fields, n)
+        else:
+            fields, cut, _ = hf_vision_fields(ctx.hf_config or {}, n)
+    except (ValueError, TypeError, KeyError) as e:
+        raise registry.NativeConvertRefused(
+            f"Muse Spark: the fine-tune builds the vision tower (muse_spark_vision: true), but the "
+            f"checkpoint {getattr(ctx, 'hf_path', None)} cannot provide it: {e}"
+        ) from None
+    explicit = getattr(a, "muse_spark_vision_fields", None)
+    if vision_fields_set(explicit):
+        # a user-set muse_spark_vision_fields must describe the checkpoint's tower, as the
+        # training-side record patch requires (both compared after the cut)
+        try:
+            given = cut_vision_fields(check_vision_fields(explicit, "muse_spark_vision_fields"), n)
+        except ValueError as e:
+            raise registry.NativeConvertRefused(f"Muse Spark: {e}") from None
+        if not same_vision_sizes(cut, given):
+            raise registry.NativeConvertRefused(
+                f"Muse Spark: muse_spark_vision_fields ({given['num_layers']} layers, hidden "
+                f"{given['hidden_size']}) differ from the vision_config of {getattr(ctx, 'hf_path', None)} "
+                f"({cut['num_layers']} layers, hidden {cut['hidden_size']}): drop the override"
+            )
+    a.muse_spark_vision_fields = fields  # the uncut sizes: the memory check applies the cut
+    a.muse_spark_planned_vision = cut  # the tower the conversion builds (the reuse check)
+    return True, (None if int(cut["num_layers"]) == int(fields["num_layers"]) else n)
 
 
 # The training args the fail-fast checks read (memory_check.state_bytes_per_gpu and the
@@ -1849,6 +2379,9 @@ _TRAINING_KEYS = (
     "account_for_embedding_in_pipeline_split",
     "account_for_loss_in_pipeline_split",
     "muse_spark_skip_memory_check",
+    "muse_spark_vision",
+    "muse_spark_vision_num_layers",
+    "muse_spark_vision_fields",
 )
 
 
@@ -1874,7 +2407,10 @@ def _gpu_memory_bytes():
     return None
 
 
-CUT_RECORD_SUFFIX = ".muse_spark_layers"  # <checkpoint>.muse_spark_layers: the converted depth
+# <checkpoint>.muse_spark_layers: what the checkpoint was converted with: the decoder depth
+# ("all" or N) and, with the vision tower, "+vision" / "+vision<N>" (the suffix is kept: a
+# record written by an earlier conversion still matches a text-only one)
+CUT_RECORD_SUFFIX = ".muse_spark_layers"
 
 
 def planned_cut(ctx, a=None):
@@ -1883,7 +2419,7 @@ def planned_cut(ctx, a=None):
     checkpoint cut to its first layers, :func:`cut_to_layers`, as a
     fine-tune with ``--num_layers 4`` trains). A depth above the checkpoint's raises
     ``NativeConvertRefused``."""
-    a = a or training_args(ctx)
+    a = training_args(ctx) if a is None else a
     hf_layers = text_config(ctx.hf_config or {}).get("num_hidden_layers")
     if a.num_layers is None or hf_layers is None:
         return None
@@ -1902,36 +2438,101 @@ def planned_cut(ctx, a=None):
 CUT_RECORD_ALL = "all"  # the depth record's value for a conversion of every layer
 
 
-def _cut_record_value(layers):
-    """The ``<checkpoint>.muse_spark_layers`` record for a cut of ``layers`` (None: all)."""
-    return CUT_RECORD_ALL if layers is None else str(layers)
+def _vision_tag(vision_layers=None):
+    """``vision`` (the whole tower) or ``vision<N>`` (its first N layers): the one encoding
+    of the vision choice in the output directory's suffix and the conversion record."""
+    return "vision" + ("" if vision_layers is None else str(vision_layers))
+
+
+def _cut_record_value(layers, vision=False, vision_layers=None):
+    """The ``<checkpoint>.muse_spark_layers`` record for a cut of ``layers`` (None: all), with
+    ``+vision`` (``+vision<N>`` for a cut tower) when the vision tower is converted too."""
+    value = CUT_RECORD_ALL if layers is None else str(layers)
+    if vision:
+        value += "+" + _vision_tag(vision_layers)
+    return value
+
+
+def _describe_record(value):
+    """A conversion record (:func:`_cut_record_value`) in words: ``all+vision3`` gives
+    ``every decoder layer, with the first 3 vision tower layers``."""
+    text, _, tower = str(value).partition("+")
+    depth = "every decoder layer" if text == CUT_RECORD_ALL else f"{text} decoder layer(s)"
+    if not tower:
+        return f"{depth}, without the vision tower"
+    n = tower[len("vision") :]
+    return f"{depth}, with the {'whole vision tower' if not n else f'first {n} vision tower layer(s)'}"
 
 
 def cut_record_path(save_dir):
-    """``<save_dir>.muse_spark_layers``: the converted depth, next to the checkpoint."""
+    """``<save_dir>.muse_spark_layers``: the conversion record (the decoder depth and the vision
+    choice, :func:`_cut_record_value`), next to the checkpoint."""
     return _record_path(save_dir, CUT_RECORD_SUFFIX)
 
 
-def _cut_record_check(layers):
+def _cut_record_check(layers, vision=False, vision_layers=None, planned_fields=None):
     """``ConvertPlan.check_existing``: refuse to reuse a checkpoint converted at another
-    depth (its ``<checkpoint>.muse_spark_layers`` record; ``all`` for every layer). A
-    checkpoint without the record (converted elsewhere) is reused without a depth check."""
-    want = _cut_record_value(layers)
+    depth or vision choice (its ``<checkpoint>.muse_spark_layers`` record; ``all`` for every
+    layer, ``+vision`` with the vision tower). A checkpoint without the record (converted
+    elsewhere) is reused without a check, except for a fine-tune with the vision tower: that
+    needs the checkpoint's vision weights, so a checkpoint with neither this record nor the
+    converter's ``muse_spark_vision.json`` (an older text-only conversion) is refused here,
+    before training would stop at load on the missing ``vision.*`` weights, and a
+    ``muse_spark_vision.json`` must record the planned tower (``planned_fields``: the
+    checkpoint's vision sizes after the cut; without them, the cut's depth)."""
+    want = _cut_record_value(layers, vision, vision_layers)
+    redo = "remove it, or set native_ckpt_out to another directory"
+
+    def vision_mismatch(path, record):
+        """Why the recorded tower is not the planned one, or None."""
+        # the recorded tower must be the planned one (its depth after the cut, and its sizes)
+        if planned_fields is not None and not same_vision_sizes(record, planned_fields):
+            return (
+                f"{path}/{VISION_RECORD} records a vision tower of {record['num_layers']} layers "
+                f"(hidden {record['hidden_size']}), but this fine-tune needs "
+                f"{planned_fields['num_layers']} layers (hidden {planned_fields['hidden_size']}): {redo}"
+            )
+        if (
+            planned_fields is None
+            and vision_layers is not None
+            and int(record["num_layers"]) != int(vision_layers)
+        ):
+            return (
+                f"{path}/{VISION_RECORD} records {record['num_layers']} vision layers, but this "
+                f"fine-tune needs {vision_layers}: {redo}"
+            )
+        return None
 
     def check(path):
         got = _read_text(cut_record_path(path), None)
-        if got is None or got == want:
+        if got is not None and got != want:
+            return (
+                f"{path} was converted as {_describe_record(got)}, but this fine-tune needs "
+                f"{_describe_record(want)}: {redo}"
+            )
+        if not vision:
             return None
-        return (
-            f"{path} was converted with {got} decoder layer(s), but this fine-tune needs "
-            f"{want}: remove it, or set native_ckpt_out to another directory"
-        )
+        # with the vision tower the sizes are checked whenever the tower record exists, also
+        # when the depth record matches (another vision_config or muse_spark_vision_fields)
+        try:
+            record = read_vision_record(path)
+        except ValueError as e:
+            return f"{path}/{VISION_RECORD} is not a valid vision record ({e}): {redo}"
+        if record is None:
+            # training reads the tower from this record (muse_spark_vision_record_patches) and
+            # refuses a checkpoint without it, so a conversion that lost it is not reused, also
+            # when its depth record names the tower
+            return (
+                f"{path} has no {VISION_RECORD}: the training build cannot know the vision tower this "
+                f"fine-tune (muse_spark_vision: true) needs; {redo}"
+            )
+        return vision_mismatch(path, record)
 
     return check
 
 
-def _before_convert_with_cut(layers):
-    want = _cut_record_value(layers)
+def _before_convert_with_cut(layers, vision=False, vision_layers=None):
+    want = _cut_record_value(layers, vision, vision_layers)
 
     def before(save_dir):
         hook_before_convert(save_dir)
@@ -1943,7 +2544,7 @@ def _before_convert_with_cut(layers):
     return before
 
 
-def check_training_fits(ctx, gpu_bytes=None, world_size=None, log=print):
+def check_training_fits(ctx, gpu_bytes=None, world_size=None, log=print, a=None):
     """Refuse, before the conversion, a fine-tune that cannot use the converted checkpoint:
 
     * its ``num_layers`` is above the HF checkpoint's (a smaller one is converted as a cut,
@@ -1955,8 +2556,9 @@ def check_training_fits(ctx, gpu_bytes=None, world_size=None, log=print):
       (the launcher sets both); no GPU visible: only the depth check runs.
 
     Returns the depth cut (:func:`planned_cut`, None for every layer), computed once from
-    the same training args. Raises ``NativeConvertRefused`` with the reason."""
-    a = training_args(ctx)
+    the same training args (``a``: those args when the caller parsed them already).
+    Raises ``NativeConvertRefused`` with the reason."""
+    a = training_args(ctx) if a is None else a
     cut = planned_cut(ctx, a)  # a depth above the checkpoint's is refused
     if a.num_layers is None or a.num_experts is None or skip_requested(a):
         return cut
