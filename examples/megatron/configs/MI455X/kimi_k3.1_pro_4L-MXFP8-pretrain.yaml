@@ -19,8 +19,10 @@
 #   - Dense layer MLP and shared experts: BF16 (turbo_gemm_k3_bf16_linears: mlp).
 #     With them in MXFP8 too, the loss gap to BF16 grows through training.
 #   - The MXFP8 wgrads accumulate into main_grad inside the GEMM.
-# PRIMUS_MEGA_MOE and PRIMUS_TURBO_DEEPEP still override the expert path; MegaMoE with
-# this recipe stops at model build. As with the BF16 recipe, train on real data with
+# PRIMUS_MEGA_MOE and PRIMUS_TURBO_DEEPEP still override the expert path; with
+# PRIMUS_MEGA_MOE=true the routed experts move to MegaMoE in BF16 (its default
+# turbo_mega_moe_precision) and the rest stays as above, a mix this recipe has not been
+# measured with. As with the BF16 recipe, train on real data with
 # PRIMUS_GG_BACKEND=default (the FlyDSL grouped GEMM's known defect, see its header).
 ###############################################################################
 
