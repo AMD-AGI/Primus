@@ -48,6 +48,12 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 
+from primus.backends.megatron.core.transformer.inkling.rel_bias_grad import (
+    HAVE_TRITON as _HAVE_TRITON,
+)
+from primus.backends.megatron.core.transformer.inkling.rel_bias_grad import (
+    attach_rel_bias_grad,
+)
 from primus.backends.megatron.core.transformer.inkling.short_conv import (
     InklingShortConv,
 )
@@ -56,6 +62,11 @@ try:
     from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 except ImportError:  # torch < 2.5
     create_block_mask = flex_attention = None
+
+try:
+    from torch.nn.attention.flex_attention import AuxRequest
+except ImportError:  # torch < 2.9
+    AuxRequest = None
 
 __all__ = [
     "InklingSelfAttention",
@@ -71,7 +82,13 @@ _BLOCK_MASKS = {}
 def _compiled_flex_attention():
     global _FLEX
     if _FLEX is None:
-        _FLEX = torch.compile(flex_attention, dynamic=False)
+        # Inductor's default ROCm FlexAttention configs (forward BLOCK_M/N 128/64
+        # with 8 warps, backward 64/128/128/64 with 8 warps) are far from the best
+        # for Inkling's score_mod, a gather from rel_logits, at head dim 128.
+        # Autotuning picks a 128x16 forward with 4 warps and smaller 4-warp
+        # backward tiles. Only flex's own graph is autotuned: two shapes (sliding
+        # and global), about 80 s of compile per rank in the first step.
+        _FLEX = torch.compile(flex_attention, dynamic=False, mode="max-autotune-no-cudagraphs")
     return _FLEX
 
 
@@ -100,6 +117,17 @@ def _inkling_block_mask(seq_len: int, batch: int, window: Optional[int], device,
     if extra is None:
         _BLOCK_MASKS[key] = mask
     return mask
+
+
+def _split_rel_bias_grad(query, rel_logits, attention_mask) -> bool:
+    """Whether the bias gradient leaves flex for :func:`attach_rel_bias_grad`'s kernel."""
+    return (
+        _HAVE_TRITON
+        and query.is_cuda
+        and attention_mask is None
+        and torch.is_grad_enabled()
+        and rel_logits.requires_grad
+    )
 
 
 def inkling_log_scale(seq_len: int, n_floor: int, alpha: float, device) -> torch.Tensor:
@@ -183,20 +211,35 @@ class InklingCoreAttention(MegatronModule):
         q, rel_logits = self._rel_logits_and_query(query, rel_states, rel_proj)
         rel_extent = self.rel_extent
 
+        # The bias gradient is a band of the score gradient: computed by its own
+        # kernel (rel_bias_grad.py) instead of flex's atomic scatter into the buffer.
+        split_grad = _split_rel_bias_grad(query, rel_logits, attention_mask)
+        rel_buf = rel_logits.detach() if split_grad else rel_logits
+
         def score_mod(score, b_idx, h_idx, q_idx, kv_idx):
             distance = q_idx - kv_idx
-            bias = rel_logits[b_idx, h_idx, q_idx, distance.clamp(0, rel_extent - 1)]
+            bias = rel_buf[b_idx, h_idx, q_idx, distance.clamp(0, rel_extent - 1)]
             return torch.where((distance >= 0) & (distance < rel_extent), score + bias.to(score.dtype), score)
 
-        out = _compiled_flex_attention()(
-            q,
-            key.permute(1, 2, 0, 3),
-            value.permute(1, 2, 0, 3),
+        k_ = key.permute(1, 2, 0, 3)
+        v_ = value.permute(1, 2, 0, 3)
+        kwargs = dict(
             score_mod=score_mod,
             block_mask=_inkling_block_mask(s, b, self.window, query.device, attention_mask),
             scale=self.softmax_scale,
             enable_gqa=h != g,
         )
+        if split_grad:
+            if AuxRequest is not None:
+                out, aux = _compiled_flex_attention()(q, k_, v_, return_aux=AuxRequest(lse=True), **kwargs)
+                lse = aux.lse
+            else:
+                out, lse = _compiled_flex_attention()(q, k_, v_, return_lse=True, **kwargs)
+            out = attach_rel_bias_grad(
+                out, rel_logits, q, k_, v_, lse, self.softmax_scale, rel_extent, self.window
+            )
+        else:
+            out = _compiled_flex_attention()(q, k_, v_, **kwargs)
         return out.permute(2, 0, 1, 3).reshape(s, b, h * d)
 
     def _eager(self, query, key, value, rel_states, rel_proj, attention_mask):

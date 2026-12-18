@@ -49,6 +49,34 @@ class InklingGroupedMLP(TEGroupedMLP):
         return fp32_swiglu(intermediate_parallel, permuted_probs)
 
 
+class _ScaleByExpertBlock(torch.autograd.Function):
+    """``h * scale[..., expert_of_channel].to(h.dtype)`` for channels in whole
+    expert blocks ``first .. first + n_local``, without materialising the
+    per-channel scale. Same products as the index_select form; the scale's
+    gradient is the same ``grad * h`` products (in ``h.dtype``) summed in fp32
+    over each block, by a reduction instead of an atomic index_add."""
+
+    @staticmethod
+    def forward(ctx, h, scale, first, n_local):
+        s = scale[..., first : first + n_local].to(h.dtype).unsqueeze(-1)
+        h4 = h.view(*h.shape[:-1], n_local, -1)
+        ctx.save_for_backward(h4, s)
+        ctx.first, ctx.n_local = first, n_local
+        ctx.scale_shape, ctx.scale_dtype = scale.shape, scale.dtype
+        return (h4 * s).view(h.shape)
+
+    @staticmethod
+    def backward(ctx, grad):
+        h4, s = ctx.saved_tensors
+        g4 = grad.reshape(h4.shape)
+        grad_h = (g4 * s).view(*h4.shape[:-2], -1)
+        grad_scale = torch.zeros(ctx.scale_shape, dtype=ctx.scale_dtype, device=grad.device)
+        grad_scale[..., ctx.first : ctx.first + ctx.n_local] = torch.sum(
+            g4 * h4, dim=-1, dtype=torch.float32
+        ).to(ctx.scale_dtype)
+        return grad_h, grad_scale, None, None
+
+
 class InklingSharedExperts(SharedExpertMLP):
     def __init__(self, config, submodules, gate: bool = False, pg_collection=None, name=None):
         if gate:
@@ -70,10 +98,32 @@ class InklingSharedExperts(SharedExpertMLP):
         expert_of_channel = (tp_rank * local + torch.arange(local)) // self.expert_width
         self.register_buffer("expert_of_channel", expert_of_channel, persistent=False)
 
+        # This rank's channels are whole expert blocks (always so at TP 1): scale
+        # them by broadcasting each expert's weight over its block instead of an
+        # index_select, whose backward is an index_add of every channel into
+        # n_shared slots (atomics on 2 addresses: 7% of the step's GPU time).
+        first = tp_rank * local
+        self._block_experts = None
+        if local % self.expert_width == 0 and first % self.expert_width == 0:
+            self._block_experts = (first // self.expert_width, local // self.expert_width)
+
     def forward(self, hidden_states: torch.Tensor, shared_probs: torch.Tensor):
         """``hidden_states`` ``[s, b, hidden]``, ``shared_probs`` ``[s * b, n_shared]``."""
         fc1, _ = self.linear_fc1(hidden_states)
         scale = shared_probs.view(*fc1.shape[:-1], -1)
+        if self._block_experts is not None:
+            first, n_local = self._block_experts
+            if self.config.inkling_fp32_activations:
+                gate, up = fc1.float().chunk(2, dim=-1)
+                out = F.silu(gate) * up
+                out = out.view(*out.shape[:-1], n_local, self.expert_width)
+                out = out * scale[..., first : first + n_local].float().unsqueeze(-1)
+                intermediate = out.view(*fc1.shape[:-1], -1).to(fc1.dtype)
+            else:
+                gate, up = fc1.chunk(2, dim=-1)
+                intermediate = _ScaleByExpertBlock.apply(F.silu(gate) * up, scale, first, n_local)
+            output, _ = self.linear_fc2(intermediate)
+            return output
         scale = scale.index_select(-1, self.expert_of_channel.to(scale.device))
         if self.config.inkling_fp32_activations:
             intermediate = fp32_swiglu(fc1, scale)
