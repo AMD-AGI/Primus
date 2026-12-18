@@ -732,6 +732,7 @@ primus_diffusion_precision:
   fprop_switch_step: 0           # >0: from this step MXFP4 forwards run in fprop_after_switch (fp8 | bf16)
   fprop_after_switch: fp8        # must equal mxfp4_backward (refused: a forward-only switch needs a tensorwise-fp8 or bf16 forward with an MXFP4 backward, which no Turbo op gives)
   eval_precision: same           # same | bf16: forward of the quantized linears in eval() mode
+  mxfp6_prequant_gather: false   # mxfp6: gather the shards' MXFP6 / MXFP4 packs instead of the bf16 weight (see below)
 ```
 
 `groups` names come from the model's `precision_groups()` (FQN globs). Flux (`models/flux/quant.py`, unfused layout):
@@ -751,6 +752,24 @@ mxfp4, `mxfp4_sensitive_*` and `mxfp4_preshuffle` are refused when set (any valu
 `mxfp4_gradient_sr: true`, whatever `mxfp6_backward` is; an fp16 model or fp16 autocast is refused at setup (`gemm_fp6`
 returns bf16 only). A change of `mxfp6_backend` on resume does not warn (it changes no bits).
 The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` when `mxfp6_backward: mxfp4`.
+
+`mxfp6_prequant_gather: true` (default false) changes what FSDP2 gathers for the `mxfp6` linears of the wrap units: each rank packs
+its own weight shard on the all-gather copy-in stream (Turbo's `ops.mxfp6_prequant`: the MXFP6 forward pack and the MXFP4 dgrad
+pack, one packer launch per weight, or one CUDA graph replay per wrap unit: Turbo's `MXFP6UnitShardPacker` packs the shards of a unit's weights together and falls back to one packer launch per weight, with a warning, where it cannot capture; the unit's payload buffers, about two thirds of the unit's bf16 shard bytes, then stay allocated) and the packs are all-gathered instead of the bf16 weight, about two thirds of its bytes. The unsharded
+parameter is then a Turbo `MXFP6PrequantizedWeight` that `gemm_fp6` / `mlp_fp6` / `mlp_proj_fp6` read in place of the bf16 weight,
+so the forward no longer packs the whole weight on the compute stream and no bf16 copy of it exists. The gathered bytes are meant to
+be bit for bit the full weight's packs (Turbo's `tests/pytorch/ops/test_mxfp6_prequant.py` is the gate), so the GEMMs and the
+numerics are those of the default path. The collective itself is not touched: it gathers opaque per-rank buffers, so it is
+independent of `all_gather_backend` (`rccl_sdma` or the RCCL kernels); `reshard_after_forward` is supported (the unsharded
+parameter is refilled in place).
+`distributed/mx6_prequant_gather.py` (the build hook, order 350) wraps the weights; `mx6_prequant_shard.py` is the FSDP2 extension
+tensor. Refused at setup: no `mxfp6` linear, `mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `flydsl_hybrid` (the
+tilescale layout, the only layout both packs share), `eval_precision: bf16` (there is no bf16 weight), FSDP not applied, and
+`parallel.bf16_all_gather: false`; also when no weight is eligible. A weight stays on the bf16 gather when it is frozen, wrapped
+by tensor parallelism, or its out-features do not split into whole 32-row groups over the shard group (the log line says how many
+and why). A GEMM whose plan would need another pack (e.g. an MXFP4 dgrad that Turbo tiles other than 256 x 256 and runs in MXFP6)
+raises naming the pack. The sharded parameter keeps the bf16/fp32 master values (`state_dict` and the optimizer see a plain
+shard), so a checkpoint does not record the key.
 
 Opting a model in: set `capabilities.fp8` (fp8) and/or `capabilities.mx` (mxfp8, mxfp6, mxfp4) **and override
 `quant_filters()`** (the hook refuses a model that inherits the default, which would swap every linear). Exclude
