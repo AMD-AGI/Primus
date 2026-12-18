@@ -51,6 +51,8 @@ from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
 _PATCH_KEY = "megatron.minimax_m3.sparse_attention"
 
+_BF16_INDEX_PROJECTIONS = False  # set when the patch is applied; see _widen_submodules
+
 
 def _swap_self_attention(layer_spec, sparse_attention_cls, cache):
     """Return ``layer_spec`` with its ``self_attention`` module swapped for MSA.
@@ -106,6 +108,14 @@ def _widen_submodules(self_attention_submodules):
     patch that swaps the provider (turbo) is picked up here too. This mirrors
     how DSA's indexer submodules are supplied in
     ``megatron/core/models/gpt/experimental_attention_variant_module_specs.py``.
+
+    The exception is the two projections under MXFP8 that Primus-Turbo's GEMMs
+    quantize on gfx1250 (``_BF16_INDEX_PROJECTIONS``): they are Transformer
+    Engine's linear, whose FP8 autocast stays off there, so they run in BF16.
+    They pick the blocks each query reads, so their error changes the selection
+    instead of perturbing a value, and at their width quantizing the input costs
+    more than the GEMM saves. Their input is detached, and TE's backward leaves
+    out the input-gradient GEMM that Primus-Turbo's linear computes anyway.
     """
     from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 
@@ -116,10 +126,14 @@ def _widen_submodules(self_attention_submodules):
     # Resolved lazily: Primus's turbo patch replaces TESpecProvider in that
     # module, and this runs after it (priority 45).
     backend = TESpecProvider()
+    if _BF16_INDEX_PROJECTIONS:
+        from megatron.core.extensions.transformer_engine import TELinear as index_linear
+    else:
+        index_linear = backend.linear()
     return MinimaxSparseAttentionSubmodules(
         **dataclasses.asdict(self_attention_submodules),
-        linear_index_q=backend.linear(),
-        linear_index_k=backend.linear(),
+        linear_index_q=index_linear,
+        linear_index_k=index_linear,
         index_q_layernorm=backend.layer_norm(rms_norm=True, for_qk=True),
         index_k_layernorm=backend.layer_norm(rms_norm=True, for_qk=True),
     )
@@ -137,7 +151,13 @@ def _widen_submodules(self_attention_submodules):
     priority=45,  # must wrap after te_spec_provider_patches and gpt_decoder_layer_specs_patches
 )
 def patch_minimax_sparse_attention(ctx: PatchContext):
+    global _BF16_INDEX_PROJECTIONS
     from megatron.core.models.gpt import gpt_layer_specs as megatron_gpt_layer_specs
+
+    from primus.backends.megatron.patches.turbo.utils import turbo_quantizes_mxfp8
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    _BF16_INDEX_PROJECTIONS = turbo_quantizes_mxfp8(get_args(ctx)) and is_gfx1250()
 
     from primus.backends.megatron.core.models.minimax_m3.minimax_m3_transformer_config import (
         MSATransformerConfig,

@@ -8,3 +8,4 @@ lpips
 h5py
 opencv-python
 imageio
+mlperf-logging @ git+https://github.com/mlcommons/logging.git@6.1.0-rc2

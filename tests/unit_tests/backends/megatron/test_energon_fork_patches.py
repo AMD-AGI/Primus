@@ -164,16 +164,20 @@ def _fork_reference(job, *args):
     single-threaded, as it is when this file runs alone. The timeout turns a
     future hang into a failure.
     """
+    import torch
+
     with tempfile.TemporaryDirectory() as tmp:
-        out = os.path.join(tmp, "result.pkl")
+        out = os.path.join(tmp, "result.pt")
         subprocess.run(
             [sys.executable, os.path.abspath(__file__), job, out, *map(str, args)],
             check=True,
             timeout=_FORK_REFERENCE_TIMEOUT_S,
             env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
         )
-        with open(out, "rb") as f:
-            return pickle.load(f)
+        # torch.save, not pickle: the results hold tensors, and plain pickle stores their
+        # storages in torch's legacy byte format. Megatron-LM's safe_globals replaces
+        # torch's loader for that format with a weights_only=True one, which refuses it.
+        return torch.load(out, weights_only=True)
 
 
 _FORK_REFERENCE_TIMEOUT_S = 300
@@ -415,8 +419,9 @@ def _fork_reference_main(job, out, dataset_dir, *rest):
         result = _texts(loader, NUM_SAMPLES // BATCH_SIZE)
     else:
         result = _flux_batches(dataset_dir, NUM_SAMPLES // BATCH_SIZE)
-    with open(out, "wb") as f:
-        pickle.dump(result, f)
+    import torch
+
+    torch.save(result, out)
 
 
 if __name__ == "__main__":

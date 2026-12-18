@@ -88,9 +88,10 @@
 #     byte-identical to them.
 #   * mlperf (MLPerf Training to the quality target, through each recipe's
 #     examples/mlperf/<benchmark>/run_with_docker.sh) is on MI355X only, where
-#     the recipes are. Each entry is the YAML the recipe's config_MI355X_1x8x1.sh
+#     the recipes are. Each entry is the YAML the recipe's config_MI355X_1x8x<n>.sh
 #     runs. Single node (run_batch.sh); the datasets are staged under
-#     MLPERF_DATA_ROOT beforehand (see lib/mlperf.sh).
+#     MLPERF_DATA_ROOT beforehand, except flux1's, which the runner can copy or
+#     download there once (see lib/mlperf.sh).
 #   * automodel (FLUX.1-schnell and Wan text-to-image / text-to-video pretraining
 #     on synthetic data, AutoModel's diffusion recipe) is on MI355X only, where
 #     the examples/automodel configs are. Single node (run_batch.sh); each run
@@ -147,7 +148,7 @@ MI300X:
   diffusion:
     - examples/diffusion/configs/MI300X/benchmark_flux_dev-posttrain.yaml
     - examples/diffusion/configs/MI300X/benchmark_sdxl-posttrain.yaml
-    - examples/diffusion/configs/MI300X/benchmark_mochi_1-posttrain.yaml
+    # - examples/diffusion/configs/MI300X/benchmark_mochi_1-posttrain.yaml
     - examples/diffusion/configs/MI300X/benchmark_hunyuan_video-posttrain.yaml
     - examples/diffusion/configs/MI300X/benchmark_wan2_1_i2v-posttrain.yaml
 
@@ -230,7 +231,7 @@ MI325X:
   diffusion:
     - examples/diffusion/configs/MI325X/benchmark_flux_dev-posttrain.yaml
     - examples/diffusion/configs/MI325X/benchmark_sdxl-posttrain.yaml
-    - examples/diffusion/configs/MI325X/benchmark_mochi_1-posttrain.yaml
+    # - examples/diffusion/configs/MI325X/benchmark_mochi_1-posttrain.yaml
     - examples/diffusion/configs/MI325X/benchmark_hunyuan_video-posttrain.yaml
     - examples/diffusion/configs/MI325X/benchmark_wan2_1_i2v-posttrain.yaml
 
@@ -318,7 +319,7 @@ MI355X:
   diffusion:
     - examples/diffusion/configs/MI355X/benchmark_flux_dev-posttrain.yaml
     - examples/diffusion/configs/MI355X/benchmark_sdxl-posttrain.yaml
-    - examples/diffusion/configs/MI355X/benchmark_mochi_1-posttrain.yaml
+    # - examples/diffusion/configs/MI355X/benchmark_mochi_1-posttrain.yaml
     - examples/diffusion/configs/MI355X/benchmark_hunyuan_video-posttrain.yaml
     - examples/diffusion/configs/MI355X/benchmark_wan2_1_i2v-posttrain.yaml
 
@@ -331,6 +332,7 @@ MI355X:
     - examples/mlperf/gpt_oss_20b/configs/MI355/gpt_oss_20B-MXFP4-deosc-mlperf-pretrain.yaml
     - examples/mlperf/llama2_70b/configs/MI355X/llama2_70b_lora_mlperf_posttrain.yaml
     - examples/mlperf/dlrm_v4/configs/MI355X/dlrm_v4-yambda5b-mlperf.yaml
+    - examples/mlperf/flux1/flux.1_schnell_t2i-pretrain.yaml
 
   # AutoModel's diffusion recipe on synthetic data: FLUX.1-schnell at 256x256,
   # and Wan 2.1 / 2.2 T2V on 480x832 clips of 29 frames, each BF16 and FP8.
