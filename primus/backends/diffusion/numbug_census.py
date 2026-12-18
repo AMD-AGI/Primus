@@ -29,6 +29,9 @@ Per call: rel_rms = rms(out - ref) / rms(ref); z = signed mean error / its stand
 and z_blk over 64 contiguous blocks (block means as samples: robust to correlated errors); z_mag = the same for
 sign(ref) * (out - ref) (error sign relative to the reference's sign); frac_half = fraction of elements within 0.5 ulp of the output
 dtype (correctly rounded); max_ulp. Large GEMMs are checked on NUMBUG_CENSUS_ROWS evenly strided rows (default 2048).
+GEMMs (Turbo gemm_nt, aten mm / addmm) also get z_tile / z_rn_tile: the total error / the error beyond correct
+rounding with the standard error clustered on the Scheme 4 sigma tile (NUMBUG_CENSUS_TILE, default the 256 x 256
+dsv4up program tile), z_rn_2way (rows x columns clustered) and n_tiles.
 
 Output ($NUMBUG_OUT): census_calls_step<N>.jsonl (one record per checked call), census_step<N>.json (summary per op
 type with the worst calls, flags |z_blk| > 4 or rel_rms > 10 x the output dtype's rounding floor (BF16 1.7e-3), op
@@ -229,6 +232,61 @@ def _rows(m: int):
     return torch.linspace(0, m - 1, ROWS).round().long().unique()
 
 
+# GEMM error clustering: the Scheme 4 sigma tile = the dsv4up program tile, 256 x 256 under PRIMUS_TURBO_GEMM_EVICT_SAFE=1
+# (cluster edge 1; 256c x 256c otherwise: set NUMBUG_CENSUS_TILE="TM,TN"). The same definition as primus_turbo
+# scheme2._rn_stats (the GEMM probe's z_rn_tile / z_rn_2way).
+TILE = tuple(int(x) for x in os.environ.get("NUMBUG_CENSUS_TILE", "256,256").split(","))
+
+
+def _cl_var(e, key, m):
+    """cluster-robust variance of mean(e) (clusters = values of key, factor G / (G - 1)) and the number of clusters."""
+    es = torch.bincount(key, weights=e)
+    ns = torch.bincount(key).to(e.dtype)
+    keep = ns > 0
+    es, ns = es[keep], ns[keep]
+    g = int(keep.sum())
+    return float((es - ns * m).pow(2).sum()) * g / max(g - 1, 1) / e.numel() ** 2, g
+
+
+def _zr(m, v):
+    return m / math.sqrt(v) if v > 0 else (0.0 if m == 0 else math.copysign(1e9, m))
+
+
+@torch.no_grad()
+def _tile_stats(o, ref, idx, out_dtype) -> dict:
+    """2-D GEMM output o [R, C] (rows idx of the full output, None = all) vs its FP64 reference: z_tile (total error)
+    and z_rn_tile (error beyond correct rounding to out_dtype: the pass metric), cluster-robust over the output tiles
+    TILE (the elements of one program tile share one Scheme 4 sigma); z_rn_2way (output rows x columns: the bias test
+    for a product without a random sigma); n_tiles."""
+    o = _local(o).detach().to(torch.float64)
+    r = ref.detach().to(o.device, torch.float64)
+    R, C = o.shape
+    rid = torch.arange(R, device=o.device) if idx is None else idx.to(o.device)
+    rows = rid.view(R, 1).expand(R, C).reshape(-1)
+    cols = torch.arange(C, device=o.device).view(1, C).expand(R, C).reshape(-1)
+    tm, tn = TILE
+    fin = (torch.isfinite(o) & torch.isfinite(r)).reshape(-1)
+    tile = ((rows // tm) * (-(-C // tn)) + cols // tn)[fin]
+    rows, cols = rows[fin], cols[fin]
+    out = {}
+    for tag, e in (("", o - r), ("_rn", o - r.to(out_dtype).to(torch.float64))):
+        e = e.reshape(-1)[fin]
+        n = e.numel()
+        if n < 2:
+            return {}
+        m = float(e.mean())
+        vt, nt = _cl_var(e, tile, m)
+        out[f"z{tag}_tile"] = _zr(m, vt)
+        if tag:
+            vr, _ = _cl_var(e, rows, m)
+            vc, _ = _cl_var(e, cols, m)
+            vi = float((e - m).pow(2).sum()) / (n * (n - 1))
+            v2 = vr + vc - vi
+            out["z_rn_2way"] = _zr(m, v2 if v2 > 0 else max(vr, vc))
+        out["n_tiles"] = nt
+    return out
+
+
 def _sdpa_ref(q, k, v, scale, causal):
     """FP64 attention [B, H, L, D]: returns O, LSE, P (per batch chunk inside the caller)."""
     s = (q @ k.transpose(-1, -2)) * scale
@@ -424,6 +482,7 @@ class Census:
         o = res if idx is None else res[idx]
         st = _stats(o, ref)
         st["rows"] = int(ref.shape[0])
+        st.update(_tile_stats(o, ref, idx, res.dtype))
         self._rec("mx_gemm", "turbo::gemm_nt", self.ptype[0], (M, N, K), st)
 
     # ---- TE MXFP8 hooks (GB300): quantize / general_gemm of mxfp8_te_linear
@@ -621,6 +680,7 @@ class Census:
                 ref = beta * bias + alpha * (m1[idx] @ m2)
             st = _stats(_local(out)[idx], ref, _local(out).dtype)
             st["rows"] = int(idx.numel())
+            st.update(_tile_stats(_local(out)[idx], ref, idx, _local(out).dtype))
             self._rec("gemm", name, "", tuple(_local(out).shape) + (ref_args[1 if base == "aten::mm" else 2].shape[0],), st)
             return
         rout = func(*ref_args, **ref_kw)

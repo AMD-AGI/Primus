@@ -289,4 +289,8 @@ class FluxFlowMatchTrainPipeline:
             guidance=guidance,
         )
         loss = F.mse_loss(pred.float(), target.float(), reduction="sum") / target.numel()
+        from primus.backends.diffusion import numbug_metrics as _nbm
+
+        if _nbm.ACTIVE[0] is not None and dit.training:  # NUMBUG_METRICS step: read-only output statistics
+            _nbm.ACTIVE[0].loss(pred, target, timesteps)
         return {"loss": loss, "log_metrics": {"mse": loss.detach()}}

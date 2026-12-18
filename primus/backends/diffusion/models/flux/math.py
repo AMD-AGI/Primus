@@ -15,6 +15,7 @@ from einops import rearrange
 from torch import Tensor
 
 from primus.backends.diffusion.attention import attention as backend_attention
+from primus.backends.diffusion import numbug_metrics as _nbm
 from primus.backends.diffusion.models.flux.rope_triton import (
     fused_apply_rope,
     fused_rope_supported,
@@ -39,6 +40,8 @@ def attention(q: Tensor, k: Tensor, v: Tensor, pe: Tensor) -> Tensor:
         v=v,
         dtype=q.dtype if q.dtype in (torch.float16, torch.bfloat16) else torch.bfloat16,
     )
+    if _nbm.ACTIVE[0] is not None:  # NUMBUG_METRICS step: read-only attention statistics
+        _nbm.ACTIVE[0].attention(q, k, x)
     return rearrange(x, "B L H D -> B L (H D)")
 
 

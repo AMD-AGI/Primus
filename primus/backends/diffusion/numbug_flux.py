@@ -215,6 +215,10 @@ class FluxNumbug:
         from primus.backends.diffusion import numbug_census as _nc
 
         self.census = _nc.Census(trainer.model, OUT) if _nc.on() else None
+        # NUMBUG_METRICS=1: read-only activation / attention / output / optimizer statistics (numbug_metrics.py)
+        from primus.backends.diffusion import numbug_metrics as _nm
+
+        self.metrics = _nm.Metrics(trainer, OUT) if _nm.on() else None
         _write("manifest.jsonl", dict(
             n_mx=self.n_mx, ga=self.ga,
             scheme=(getattr(self.s2, "SCHEME", "") or "plain") if self.s2 else ("te_mxfp8" if self.te else "bf16"),
@@ -256,12 +260,16 @@ class FluxNumbug:
                 _write("trainids.jsonl", rec)
         if self.census is not None:
             self.census.begin(step)  # last: the census covers the step's forward / backward / clip / optimizer
+        if self.metrics is not None:
+            self.metrics.begin(step)
 
     def micro_batch_begin(self, step: int, mb: int) -> None:
         pass
 
     def after_backward(self, step: int) -> None:
         """After the last micro-batch backward of step ``step``, before clipping."""
+        if self.metrics is not None:
+            self.metrics.after_backward(step)
         if GRAD_EVERY > 0 and (step == 1 or step % GRAD_EVERY == 0):
             if self.census is not None:
                 self.census.pause()  # the instrumentation's own FP64 sums are not part of the census
@@ -279,6 +287,8 @@ class FluxNumbug:
     def step_end(self, step: int, loss, grad_norm, lr: float, last: bool) -> None:
         if self.census is not None:
             self.census.end(step)  # first: the census step ends after the optimizer step
+        if self.metrics is not None:
+            self.metrics.end(step, lr)
         local = float(loss.item() if isinstance(loss, torch.Tensor) else loss)
         loss = local
         if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
@@ -314,6 +324,7 @@ class FluxNumbug:
     # ---- FLUX_PERF_ASYNC_LOG: deferred step_end (same records, written one step later)
     def can_defer(self, step: int, last: bool) -> bool:
         return not (last or self.log_on or step <= HASH_STEPS or step in HASH_EXTRA or self.census is not None
+                    or (self.metrics is not None and self.metrics.is_step(step))
                     or (LAYERCHECK and step in LAYERCHECK_STEPS) or step % EVERY == 0)
 
     def step_end_begin(self, step: int, loss, grad_norm, lr: float):
