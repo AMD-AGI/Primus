@@ -13,6 +13,7 @@ parameters are neither reduced nor sharded by the distributed optimizer.
 """
 
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,56 @@ def local_params(training_config) -> LocalParams:
     dense += vocab * h // tp * (2 if (pp == 1 and not tied) else 1)
     expert = moe_layers * (experts // max(1, ep)) * mlp_mats * h * moe_ffn // max(1, etp)
     return LocalParams(int(dense), int(expert))
+
+
+LORA_TARGET_MODULES = ("linear_qkv", "linear_proj", "linear_fc1", "linear_fc2")
+
+
+def lora_params(training_config) -> Optional[int]:
+    """LoRA adapter parameters on the most loaded pipeline stage of one rank; None without LoRA.
+
+    Megatron SFT's LoRA puts a rank-``dim`` pair ``linear_in`` (in x dim) / ``linear_out``
+    (dim x out) next to each targeted linear, both sharded by TP (ETP for experts). A grouped-GEMM
+    expert linear gets one adapter shared by its local experts, the sequential MLP one per expert.
+    Only the ``LORA_TARGET_MODULES`` names are counted.
+    """
+    m = training_config.model_config
+    dim = getattr(m, "lora_dim", 0) or 0
+    if not dim:
+        return None
+    targets = set(getattr(m, "lora_target_modules", None) or ())
+    tp = _mp(training_config, "tensor_model_parallel_size")
+    pp = _mp(training_config, "pipeline_model_parallel_size")
+    ep = _mp(training_config, "expert_model_parallel_size")
+    etp = _mp(training_config, "expert_tensor_parallel_size", tp)
+    h = m.hidden_size
+    heads = m.num_attention_heads
+    kv_ch = getattr(m, "kv_channels", None) or h // max(1, heads)
+    groups = getattr(m, "num_query_groups", None) or heads
+    ffn = m.ffn_hidden_size or 4 * h
+    moe_ffn = m.moe_ffn_hidden_size or ffn
+    fc1_out = 2 if getattr(m, "swiglu", True) else 1
+    shared = getattr(m, "moe_shared_expert_intermediate_size", 0) or 0
+    pattern = list(m.moe_pattern or [0] * m.num_layers)
+    layers = (m.num_layers + pp - 1) // pp
+    moe_layers = round(sum(1 for p in pattern if p == 1) * layers / max(1, m.num_layers))
+    dense_layers = layers - moe_layers
+
+    def adapter(n_in, n_out, shard):
+        return dim * (n_in + n_out) // max(1, shard)
+
+    def mlp(ffn_size, shard):
+        n = adapter(h, fc1_out * ffn_size, shard) if "linear_fc1" in targets else 0
+        return n + (adapter(ffn_size, h, shard) if "linear_fc2" in targets else 0)
+
+    attn = 0
+    if "linear_qkv" in targets and not getattr(m, "multi_latent_attention", False):
+        attn += adapter(h, (heads + 2 * groups) * kv_ch, tp)
+    if "linear_proj" in targets:
+        attn += adapter(heads * kv_ch, h, tp)
+    local_experts = 1 if getattr(m, "moe_grouped_gemm", False) else (m.num_experts or 0) // max(1, ep)
+    moe = local_experts * mlp(moe_ffn, etp) + (mlp(shared, tp) if shared else 0)
+    return int(layers * attn + dense_layers * mlp(ffn, tp) + moe_layers * moe)
 
 
 def optimizer_params(training_config, dp: int) -> int:

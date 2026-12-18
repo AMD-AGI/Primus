@@ -61,6 +61,8 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterator, Optional
 
+from primus.core.projection import param_counts
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Data classes
 # ─────────────────────────────────────────────────────────────────────────────
@@ -187,10 +189,13 @@ def static_breakdown_for_profiler(profiler, *, rank: int = 0) -> StaticBreakdown
     """
     n_params = int(profiler.estimated_num_params(rank=rank))
     dp_size = max(1, int(profiler.get_dp_size()))
+    # With LoRA only the adapters have gradients and optimizer state.
+    lora_params = param_counts.lora_params(profiler.config)
+    n_trainable = n_params if lora_params is None else lora_params
     return StaticBreakdown(
-        params_bytes=n_params * 2,  # bf16 params held on this rank
-        grads_bytes=n_params * 2,  # bf16 grads (Megatron grad buffer is fp32; see below)
-        optimizer_bytes=int(n_params * 12 / dp_size),
+        params_bytes=(n_params + (lora_params or 0)) * 2,  # bf16 params held on this rank
+        grads_bytes=n_trainable * 2,  # bf16 grads (Megatron grad buffer is fp32; see below)
+        optimizer_bytes=int(n_trainable * 12 / dp_size),
     )
 
 

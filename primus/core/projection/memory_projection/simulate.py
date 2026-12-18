@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 from primus.core.launcher.parser import load_primus_config
+from primus.core.projection import param_counts
 from primus.core.projection.config_validation import assert_recompute_pipeline_compat
 from primus.core.projection.frameworks import normalize_primus_config
 from primus.core.projection.module_profilers.language_model import build_profiler
@@ -85,6 +86,19 @@ def print_profiler_hierarchy(profiler, batch_size, seq_len, rank=None, name="roo
         print(f"{indent}[{name}] - Error calculating metrics: {e}")
 
 
+def _print_lora_estimate(model_config, lora_params):
+    print(
+        f"  LoRA Trainable Params (estimated from dim={model_config.lora_dim} and target modules): "
+        f"{lora_params / 1e9:.6f} Billion ({lora_params:,}); base weights are frozen"
+    )
+    ignored = sorted(set(model_config.lora_target_modules or ()) - set(param_counts.LORA_TARGET_MODULES))
+    if ignored or not model_config.lora_target_modules:
+        print(
+            f"  [WARNING] LoRA target modules {ignored or '(none)'} are not counted; "
+            f"only {list(param_counts.LORA_TARGET_MODULES)} are."
+        )
+
+
 def project_from_config(
     primus_config,
     *,
@@ -129,7 +143,12 @@ def project_from_config(
     num_params = model_profiler.estimated_num_params(rank=eff_rank)
     activation_memory = model_profiler.estimated_activation_memory(batch_size, seq_len)
     num_bytes_per_param = model_profiler.get_num_bytes_per_param()
-    param_optimizer_bytes = int(num_params * num_bytes_per_param)
+    lora_params = param_counts.lora_params(training_config)
+    if lora_params is None:
+        param_optimizer_bytes = int(num_params * num_bytes_per_param)
+    else:
+        # Frozen base weights hold only their bf16 copy; gradients and optimizer state are the adapters'.
+        param_optimizer_bytes = int(num_params * 2 + lora_params * num_bytes_per_param)
     total_bytes = int(param_optimizer_bytes + activation_memory)
 
     if verbose:
@@ -137,6 +156,8 @@ def project_from_config(
         print("=" * 100)
         print(f"[Primus:Projection] Memory Projection Summary on Rank {eff_rank}:")
         print(f"  Params: {num_params / 1e9:.6f} Billion ({num_params:,})")
+        if lora_params is not None:
+            _print_lora_estimate(training_config.model_config, lora_params)
         print(f"  Param+Optimizer Memory: " f"{param_optimizer_bytes / 1024 / 1024 / 1024:.4f} GB")
         print(
             f"  Activation Memory (per batch size {batch_size}, seq len {seq_len}): "

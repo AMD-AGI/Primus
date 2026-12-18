@@ -59,3 +59,27 @@ def test_distributed_optimizer_shards_experts_only_by_expert_dp():
 def test_grads_are_bf16_unless_accumulated_in_fp32():
     assert param_counts.grad_bytes_per_param(_config()) == 2
     assert param_counts.grad_bytes_per_param(_config(accumulate_allreduce_grads_in_fp32=True)) == 4
+
+
+def _lora_config(grouped_gemm, **mp):
+    tc = _config(**mp)
+    tc.model_config.lora_dim = 16
+    tc.model_config.lora_target_modules = list(param_counts.LORA_TARGET_MODULES)
+    tc.model_config.moe_grouped_gemm = grouped_gemm
+    return tc
+
+
+def test_lora_params_count_one_adapter_per_targeted_linear():
+    attn = 16 * (H + (8 + 2 * 8) * 32) + 16 * (8 * 32 + H)
+    expert = 16 * (H + 2 * FFN) + 16 * (FFN + H)
+    # Grouped GEMM: one adapter shared by a layer's local experts; sequential MLP: one per expert.
+    assert param_counts.lora_params(_lora_config(True, expert_model_parallel_size=4)) == LAYERS * (
+        attn + expert
+    )
+    assert param_counts.lora_params(_lora_config(False, expert_model_parallel_size=4)) == LAYERS * (
+        attn + (EXPERTS // 4) * expert
+    )
+
+
+def test_lora_params_is_none_without_lora():
+    assert param_counts.lora_params(_config()) is None

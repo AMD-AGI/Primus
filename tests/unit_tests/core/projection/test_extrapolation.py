@@ -213,10 +213,11 @@ class _FakeProfiler:
     ``extrapolate_per_rank_peak`` only calls ``estimated_num_params``,
     ``get_dp_size`` and ``estimated_activation_memory`` on the point-estimate
     path when there is no per-layer correction to apply (empty bench
-    per-layer dict), so that is all we implement here.
+    per-layer dict), and reads ``config`` for LoRA, so that is all we implement here.
     """
 
     def __init__(self, n_params: int, dp_size: int, act_bytes: int):
+        self.config = SimpleNamespace(model_config=SimpleNamespace())
         self._n = n_params
         self._dp = dp_size
         self._act = act_bytes

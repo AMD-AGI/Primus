@@ -79,6 +79,8 @@ Adjust `--config` to your experiment YAML. Memory estimation is analytical; the 
 
 The tool walks a hierarchical profiler structure aligned with the model (embeddings, dense and MoE layers, output head, loss) and aggregates per-component contributions.
 
+With Megatron SFT LoRA (`lora.enabled: true`), the base weights are counted as frozen bf16 weights, and gradients and optimizer state only for the adapters. The adapter parameter count is estimated from `lora.dim` and the `linear_qkv`, `linear_proj`, `linear_fc1` and `linear_fc2` entries of `lora.target_modules`; other target modules are not counted and the summary prints a warning.
+
 ### How to interpret results
 
 Console output includes per-component breakdowns and a summary such as parameter count, param+optimizer memory, activation memory for the configured batch size and sequence length, and a projected total. Use these to answer whether a configuration fits in HBM before you allocate large clusters.
