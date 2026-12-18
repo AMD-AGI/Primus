@@ -55,7 +55,7 @@ _E2E = "tests/integration_tests/backends/diffusion/diffusers/e2e"
 @dataclass(frozen=True)
 class Case:
     """One golden case. ``kind`` is a smoke kind (``flux`` / ``wan`` / ``qwen_image``: the tiny random-init models of
-    ``examples/diffusion/configs/smoke``)."""
+    ``examples/diffusion/configs/smoke``) or ``config`` (a YAML run as it is)."""
 
     id: str  #: file stem of the golden and the pytest id
     label: str  #: short name in reports (``G1`` ... ``G5``)
@@ -91,6 +91,14 @@ CASES: Dict[str, Case] = {
             "examples/diffusion/configs/smoke/tiny_qwen_image_diffusers-smoke.yaml",
             1,
             "Qwen-Image path",
+        ),
+        Case(
+            "g4_flux_mx6_reduced",
+            "G4",
+            "config",
+            f"{_E2E}/golden/golden_flux_mx6_reduced.yaml",
+            1,
+            "Turbo MXFP6 forward / MXFP4 backward linears and the Inductor compile path (reduced Flux at real width)",
         ),
         Case(
             "g5_flux_tiny_fsdp2",
