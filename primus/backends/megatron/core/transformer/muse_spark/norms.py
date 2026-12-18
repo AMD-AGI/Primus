@@ -13,6 +13,9 @@ The three norm kinds of ``modeling_muse_spark`` (transformers), plus the residua
 * ``MuseSparkCenteredRMSNorm``: normalize in fp32, then ``* (1 + w)`` (w init 0).
 * ``MuseSparkInputScaledRMSNorm``: ``x * (1 + w)`` in fp32, round to the input dtype,
   then normalize (no weight after the norm).
+
+In both, ``1 + w`` is formed in the weight's dtype, as HF's ``(1.0 + self.weight).float()``
+(rounded to bf16 in a bf16 model; ``centered_norm.centered_gain``); the rest is fp32.
 * ``MuseSparkGatedResidual``: ``alpha * residual + beta * branch`` with
   ``beta = sigmoid(g / T)``, ``alpha = sqrt(clamp(sigmoid(-g / T) * (1 + beta), 1e-3))``.
 
@@ -30,6 +33,7 @@ from primus.backends.megatron.core.models.muse_spark.model_types import (
     mark_muse_spark_param,
 )
 from primus.backends.megatron.core.transformer.muse_spark.centered_norm import (
+    centered_gain,
     centered_rms_norm,
     weighted_rms_norm,
 )
@@ -39,6 +43,10 @@ from primus.backends.megatron.core.transformer.muse_spark.compiled_norms import 
     gated_residual_math,
     gated_residual_norm_math,
     weightless_rms_math,
+)
+from primus.backends.megatron.core.transformer.muse_spark.norm_wgrad_accum import (
+    centered_norm_accum,
+    gated_residual_accum,
 )
 from primus.backends.megatron.core.transformer.muse_spark.post_expert_norm import (
     fused_rms_norm_available,
@@ -151,6 +159,8 @@ class _ZeroInitRMSNorm(nn.RMSNorm):
         # the fused kernel on GPU; the flag set to false runs the eager formula
         self.fused = config_flag(config, self.FUSED_FLAG, True)
         self.compile = config_flag(config, "muse_spark_compile_norms", False)
+        # the weight gradient added into main_grad by the backward kernel (norm_wgrad_accum.py)
+        self.wgrad_accum = config_flag(config, "muse_spark_norm_wgrad_accum", False)
 
     def reset_parameters(self) -> None:
         # elementwise_affine=True: nn.RMSNorm sets self.weight before it calls this
@@ -158,9 +168,10 @@ class _ZeroInitRMSNorm(nn.RMSNorm):
 
 
 class MuseSparkCenteredRMSNorm(_ZeroInitRMSNorm):
-    """``norm(x) * (1 + w)`` in fp32 (w init 0), rounded once to the input dtype.
+    """``norm(x) * (1 + w)`` (w init 0), rounded once to the input dtype: ``1 + w`` formed in the
+    weight's dtype as HF (``centered_gain``), the rest in fp32.
 
-    It runs Primus's shared fused RMSNorm with the weight ``1 + w`` (``centered_norm.py``):
+    It runs Primus's shared fused RMSNorm with the weight ``centered_gain(w)`` (``centered_norm.py``):
     Triton forward and backward on GPU, the eager formula elsewhere
     (``muse_spark_fused_centered_norm: false``).
     """
@@ -180,12 +191,17 @@ class MuseSparkCenteredRMSNorm(_ZeroInitRMSNorm):
                     "norm got another tensor); the norm runs on its own, the fusion is lost"
                 )
         if self.compile and x.is_cuda:
-            return compiled(centered_norm_math)(x, self.weight, self.eps)
+            if self.wgrad_accum:
+                out = centered_norm_accum(x, self.weight, self.eps)
+                if out is not None:
+                    return out
+            return compiled(centered_norm_math)(x, centered_gain(self.weight), self.eps)
         return centered_rms_norm(x, self.weight, self.eps, self.fused)
 
 
 class MuseSparkInputScaledRMSNorm(_ZeroInitRMSNorm):
     """``norm(round(x * (1 + w)))``: scale first, round to the input dtype, then normalize.
+    ``1 + w`` is formed in the weight's dtype as in HF (``centered_gain``).
 
     On GPU this runs as the fused post-expert-norm Triton kernel without routing probs
     (``probs=None``: the norm alone), one forward and one backward kernel instead of about six
@@ -203,8 +219,9 @@ class MuseSparkInputScaledRMSNorm(_ZeroInitRMSNorm):
             rows = x.reshape(-1, x.shape[-1])
             if fused_rms_norm_available(rows):
                 # probs=None: the norm alone (no ones tensor, no prob load, no dp in backward)
-                return post_expert_norm_probs(rows, self.weight, None, self.eps).view(x.shape)
-        out = (x.float() * (1.0 + self.weight.float())).type_as(x)
+                accum = {"accum_main_grad": True} if self.wgrad_accum else {}
+                return post_expert_norm_probs(rows, self.weight, None, self.eps, **accum).view(x.shape)
+        out = (x.float() * centered_gain(self.weight)).type_as(x)
         return _rms(out, self.eps)  # out is in x.dtype; _rms normalizes in fp32 and rounds back
 
 
@@ -276,6 +293,8 @@ class MuseSparkGatedResidual(nn.Module):
             setattr(self.gate, "sequence_parallel", True)
         self.temperature = float(config.residual_gate_temperature)
         self.compile = config_flag(config, "muse_spark_compile_norms", False)
+        # the gate's and the post-norm weight's gradients added into main_grad (norm_wgrad_accum.py)
+        self.wgrad_accum = config_flag(config, "muse_spark_norm_wgrad_accum", False)
 
     def reset_parameters(self) -> None:
         with torch.no_grad():
@@ -289,22 +308,29 @@ class MuseSparkGatedResidual(nn.Module):
     def gated(self, branch: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
         if self.compile and branch.is_cuda:
             post_weight = getattr(self.post_norm, "weight", None)
+            post_gain = None if post_weight is None else centered_gain(post_weight)
             nxt = self.__dict__.get("_next_norm")
             if nxt is not None and _next_norm_weight_ready(nxt, residual):
                 h, y = compiled(gated_residual_norm_math)(
                     branch,
                     residual,
                     self.gate,
-                    post_weight,
+                    post_gain,
                     self.temperature,
                     self.post_norm.eps,
-                    nxt.weight,
+                    centered_gain(nxt.weight),
                     nxt.eps,
                 )
                 nxt.__dict__["_handed_output"] = (h, y)
                 return h
+            if self.wgrad_accum:
+                out = gated_residual_accum(
+                    branch, residual, self.gate, post_weight, self.temperature, self.post_norm.eps
+                )
+                if out is not None:
+                    return out
             return compiled(gated_residual_math)(
-                branch, residual, self.gate, post_weight, self.temperature, self.post_norm.eps
+                branch, residual, self.gate, post_gain, self.temperature, self.post_norm.eps
             )
         branch = self.post_norm(branch)
         alpha, beta = residual_gate_coeffs(self.gate, self.temperature)

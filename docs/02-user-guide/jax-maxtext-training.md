@@ -8,19 +8,19 @@ MaxText for ROCm is a specialized fork of upstream MaxText, designed to enable t
 
 AMD provides a ready-to-use Docker image for AMD Instinct MI300X and MI355X GPUs containing essential components, including JAX, XLA, ROCm libraries, and MaxText utilities.
 
-For the full software stack of this image (ROCm, JAX, Transformer Engine, hipBLASLt, RCCL, TensorFlow, and the rest), see [Release notes → `rocm/jax-training:maxtext-v26.10`](../01-getting-started/release-notes.md#rocmjax-trainingmaxtext-v2610). The release notes are the single source of truth for image contents.
+For the full software stack of this image (ROCm, JAX, Transformer Engine, hipBLASLt, RCCL, TensorFlow, and the rest), see [Release notes → `rocm/jax-training:maxtext-v26.11`](../01-getting-started/release-notes.md#rocmjax-trainingmaxtext-v2611). The release notes are the single source of truth for image contents.
 
-> **Primus source:** The v26.10 image bundles Primus at its build commit `31128a29` (`/workspace/Primus`). `release/v26.10` has moved on since the build, so use a checkout of the branch—`primus-cli container` mounts it into the image for you. See [Release notes → Primus source for v26.10](../01-getting-started/release-notes.md#primus-source-for-v2610).
+> **Primus source:** The v26.11 image bundles Primus at its build commit `b19432de` (`/workspace/Primus`). `release/v26.11` has moved on since the build, so use a checkout of the branch—`primus-cli container` mounts it into the image for you. See [Release notes → Primus source for v26.11](../01-getting-started/release-notes.md#primus-source-for-v2611).
 
 ---
 
-## Important notes for v26.10
+## Important notes for v26.11
 
 Read this section before starting a training run. It collects the settings this release requires, the architecture-specific workarounds, and the known issues. The contents change from release to release, so re-read it when you move to a new image tag.
 
 ### Required settings
 
-**Use the `release/v26.10` branch.** It is the Primus branch matching the `rocm/jax-training:maxtext-v26.10` image. The image bundles Primus at its build commit `31128a29` on that branch, with MaxText `release/v26.10` (`2fb48f50`) in `/workspace/maxtext` and Primus-Turbo for JAX in `/workspace/Primus-Turbo`. The branch has moved on since the build, mainly with PyTorch-family fixes and recipes; `primus-cli container` mounts your checkout into the image and runs it, so a checkout picks those up. See [Release notes → Primus source for v26.10](../01-getting-started/release-notes.md#primus-source-for-v2610). The branch carries the Primus-managed MaxText environment defaults: CUB radix sort is turned off for MoE top-k (`--xla_gpu_enable_cub_radix_sort=false`), stream priority is honored (`DEBUG_HIP_IGNORE_STREAM_PRIORITY=0`) so collectives overlap compute, and dynamic-slice fusion is turned off (`--xla_gpu_enable_dynamic_slice_fusion=false`) ([#1228](https://github.com/AMD-AGI/Primus/pull/1228)). A config's own `env:` block or `XLA_FLAGS_APPEND` can still override them.
+**Use the `release/v26.11` branch.** It is the Primus branch matching the `rocm/jax-training:maxtext-v26.11` image. The image bundles Primus at its build commit `b19432de` on that branch, with MaxText `57de8f3d` (the ROCm/maxtext `rocm-main` commit that `third_party/maxtext` pins) in `/workspace/maxtext` and Primus-Turbo for JAX, now with DeepEP, in `/workspace/Primus-Turbo`. The branch has moved on since the build with PyTorch-family changes only (DLRMv4 and MLPerf); `primus-cli container` mounts your checkout into the image and runs it, so a checkout picks those up. See [Release notes → Primus source for v26.11](../01-getting-started/release-notes.md#primus-source-for-v2611). The branch carries the Primus-managed MaxText environment defaults: CUB radix sort is turned off for MoE top-k (`--xla_gpu_enable_cub_radix_sort=false`), stream priority is honored (`DEBUG_HIP_IGNORE_STREAM_PRIORITY=0`) so collectives overlap compute, and dynamic-slice fusion is turned off (`--xla_gpu_enable_dynamic_slice_fusion=false`) ([#1228](https://github.com/AMD-AGI/Primus/pull/1228)). A config's own `env:` block or `XLA_FLAGS_APPEND` can still override them.
 
 **XLA autotuning defaults to level 3.** Level 4 adds the autotuner's correctness checks, which intermittently abort compilation of the train step on GPU 0 with `Mismatched results with host and device comparison` (`redzone_allocator.cc`) or `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`; level 3 keeps autotuning and drops only those checks ([#1316](https://github.com/AMD-AGI/Primus/pull/1316)). If an `fp8` MoE run with MaxText's `quantization: fp8` on MI355X (Mixtral 8x7B `fp8` or the `-fp8-token_dropping-` recipes) produces NaN losses, set `XLA_GPU_AUTOTUNE_LEVEL=4`. The dropless MoE recipes set their own level in their `env:` block; see [Dropless MoE recipes](#dropless-moe-recipes-primus-turbo-grouped-gemm).
 
@@ -28,11 +28,23 @@ Read this section before starting a training run. It collects the settings this 
 
 ### Changes you may need to act on
 
-**Dropless MoE recipes are the default for Qwen3 30B-A3B, DeepSeek-V2-lite (16B) and Gemma4 26B.** On MI300X, MI325X and MI355X, `<model>-bf16-pretrain.yaml` (and `<model>-fp8-pretrain.yaml` on MI355X) now drop no tokens and run the expert matmuls on the Primus-Turbo grouped GEMM, which this image provides. The previous recipes are kept, unchanged, as `<model>-bf16-token_dropping-pretrain.yaml` (and `<model>-fp8-token_dropping-pretrain.yaml` on MI355X). Scripts and benchmarks that name the default file now run the dropless recipe, so their results are not comparable with v26.9 runs of the same file name; point them at the `-token_dropping-` file to keep the old recipe ([#1450](https://github.com/AMD-AGI/Primus/pull/1450)). The Mixtral and `nanoo_fp8` recipes are unchanged. See [Dropless MoE recipes](#dropless-moe-recipes-primus-turbo-grouped-gemm).
+**Keep the first-collective timeout in configs derived from the dropless MoE recipes.** They set `--xla_gpu_first_collective_call_terminate_timeout_seconds=900` in `XLA_FLAGS_APPEND`: the first collective of a run can start more than 40 s late on one GPU, and XLA's default 40 s limit for it then aborts the run ([#1450](https://github.com/AMD-AGI/Primus/pull/1450)).
 
-**Keep the first-collective timeout in configs derived from the dropless recipes.** They set `--xla_gpu_first_collective_call_terminate_timeout_seconds=900` in `XLA_FLAGS_APPEND`: the first collective of a run can start more than 40 s late on one GPU, and XLA's default 40 s limit for it then aborts the run ([#1450](https://github.com/AMD-AGI/Primus/pull/1450)).
+### Changes you may need to act on
 
-**MaxText moves to `release/v26.10`** (`2fb48f50`). It adds the Primus-Turbo grouped GEMM path for MoE and three config keys for it, `use_turbo_grouped_gemm` (default `false`), `turbo_grouped_gemm_backend` (default `ck`) and `turbo_grouped_gemm_quant` (default `bf16`). The keys are additive and none is removed or renamed, so local configs that validated on v26.9 still validate ([#1443](https://github.com/AMD-AGI/Primus/pull/1443)).
+**Run MaxText through Primus.** The image's MaxText is now the unmodified ROCm/maxtext `rocm-main` commit `57de8f3d`, the same one as `third_party/maxtext`, where v26.10 shipped ROCm/maxtext `release/v26.10` (`2fb48f50`). The ROCm commits of `release/v26.10`, among them the Primus-Turbo grouped GEMM path for MoE and its config keys (`use_turbo_grouped_gemm`, `turbo_grouped_gemm_backend`, `turbo_grouped_gemm_quant`), are applied by Primus as patches when a run starts, to whichever MaxText `MAXTEXT_PATH` points at (the image's, by default) ([#1523](https://github.com/AMD-AGI/Primus/pull/1523)). MaxText started on its own in this image, for example `python3 -m maxtext.trainers.pre_train.train` as in [the standalone profiling example](#example-profile-a-model-standalone-in-docker), does not get them, and rejects configs that use those keys. If `MAXTEXT_PATH` points at another MaxText checkout whose source the patches cannot match, Primus stops before training rather than train without them. See the [backend patch notes](../06-developer-guide/backend-patch-notes.md#jax-maxtext-patch-notes).
+
+**Some MI355X recipes changed, so their results are not comparable with v26.10 runs of the same files.**
+
+- Llama 3 70B and Llama 3.3 70B `bf16`, Qwen3 14B `bf16` and Qwen3 14B `fp8` train with larger per-device batches ([#1656](https://github.com/AMD-AGI/Primus/pull/1656)).
+- Mixtral 8x7B `bf16` unrolls its decoder layers (`scan_layers: false`); see [Unscanned decoder layers](#unscanned-decoder-layers) ([#1620](https://github.com/AMD-AGI/Primus/pull/1620)).
+- Qwen3 30B-A3B `bf16` sets `moe_weights_on_activation`, a `custom` remat policy that saves more activations, and `PRIMUS_FLYDSL_ALLOW_NOZERO: "1"`, which lets the FlyDSL grouped GEMM skip zeroing its output because no expert is padded ([#1621](https://github.com/AMD-AGI/Primus/pull/1621)).
+
+**`scan_layers: false` starts from different weights than in v26.10.** Primus now initializes unscanned decoder layers from the same random streams as the scanned stack, so the two settings train the same model. Runs of your own configs with `scan_layers: false` therefore do not reproduce their v26.10 loss curves step for step ([#1620](https://github.com/AMD-AGI/Primus/pull/1620)).
+
+**A config's `env:` block now includes the `env:` of the presets it `extends`.** Variables that an extended preset sets now reach the run along with the config's own; check the environment of runs whose presets set variables ([#1604](https://github.com/AMD-AGI/Primus/pull/1604)).
+
+**New: DeepEP expert parallelism for MoE models.** With `use_turbo_deepep_dispatch: true`, MoE layers dispatch tokens with Primus-Turbo's DeepEP instead of XLA's `ragged_all_to_all`, with one process per GPU, which `primus-cli` starts under torchrun. 16 single-node MI355X recipes (`*-deepep-pretrain.yaml`, and `*-deepep-balanced-pretrain.yaml` benchmark variants that force balanced routing and so change the model's routing) and two MI325X recipes for Qwen3 235B-A22B on 2 and 4 nodes ship with it; DeepEP across nodes is experimental. See [DeepEP expert parallelism for JAX MaxText](../04-technical-guides/jax-maxtext-deepep.md) for the requirements and limitations ([#1604](https://github.com/AMD-AGI/Primus/pull/1604)).
 
 ### Architecture-specific settings
 
@@ -46,15 +58,15 @@ This variable is a no-op on MI300X (gfx942).
 
 ### Known issues
 
-The v26.10 QA runs found no MaxText issues. They covered the MaxText recipes on MI300X, MI325X and MI355X; the Llama 3.1 405B and Grok-1 recipes were not part of them.
+The v26.11 QA runs found no MaxText issues. They covered the MaxText recipes on MI300X, MI325X and MI355X; the Llama 3.1 405B and Grok-1 recipes were not part of them.
 
-**v26.10 runs on a ROCm nightly.** The image takes ROCm `10.3.0a20261109` and a Transformer Engine 2.21 development build. Re-check convergence on your own hardware before relying on a recipe for a long run.
+**v26.11 runs on a ROCm release candidate.** The image takes ROCm `10.3.0rc0` and a Transformer Engine 2.21 development build tagged for a ROCm 10.3 nightly. Re-check convergence on your own hardware before relying on a recipe for a long run.
 
 **Loss curve discrepancy with `packing=false`.** With `packing=false` the loss converges at a slightly higher value than in earlier images. To reproduce the earlier convergence, set `NVTE_CK_USES_FWD_V3=0`, which uses Flash Attention v2 for the forward pass instead of v3. This is being tracked for a future release.
 
-**Fixed in v26.10:**
+**Fixed in v26.11:**
 
-- The MI325X Llama 2 7B and 70B `nanoo_fp8` recipes ran out of memory at the first training step on this image. Their per-device batch sizes are lowered so they fit in HBM ([#1453](https://github.com/AMD-AGI/Primus/pull/1453)).
+- Gemma4 now trains on packed real data. Transformer Engine's fused attention does not support the head dimension of Gemma4's global attention layers, and its unfused fallback rejected the packed-sequence descriptor; Primus now builds the dense causal mask the fallback needs ([#1604](https://github.com/AMD-AGI/Primus/pull/1604)).
 
 ---
 
@@ -89,13 +101,15 @@ The following models are pre-optimized for performance on the AMD Instinct MI300
 
 For DeepSeek-V2-lite (16B), Gemma4 26B and Qwen3 30B-A3B, the `bf16` recipes (and the `fp8` recipes on MI355X) are dropless, and each also ships as a `<prefix>-<precision>-token_dropping-pretrain.yaml` variant; see [Dropless MoE recipes](#dropless-moe-recipes-primus-turbo-grouped-gemm).
 
+DeepEP expert-parallel recipes, new in v26.11, ship next to them: on MI355X, `<prefix>-<precision>-deepep-pretrain.yaml` for DeepSeek-V2-lite (16B), Gemma4 26B, Mixtral 8x7B, Mixtral 8x22B and Qwen3 30B-A3B in `bf16` and `fp8`, and `<prefix>-<precision>-deepep-balanced-pretrain.yaml` benchmark variants with forced balanced routing for DeepSeek-V2-lite (16B), Mixtral 8x7B and Qwen3 30B-A3B; on MI325X, Qwen3 235B-A22B (`qwen3_235B_A22B`) in `bf16` on 2 and 4 nodes (`qwen3_235B_A22B-bf16-deepep-{2,4}nodes-pretrain.yaml`). See [DeepEP expert parallelism for JAX MaxText](../04-technical-guides/jax-maxtext-deepep.md).
+
 Browse `examples/maxtext/configs/` for the authoritative list — it tracks whatever configs ship in your checkout.
 
 ### Dropless MoE recipes (Primus-Turbo grouped GEMM)
 
 For Qwen3 30B-A3B, DeepSeek-V2-lite (16B) and Gemma4 26B, the default `bf16` recipes (and the `fp8` recipes on MI355X) are dropless: every token reaches every expert it is routed to (`capacity_factor: -1`), and the expert matmuls run as one grouped GEMM on Primus-Turbo (`sparse_matmul: true`, `megablox: false`, `use_turbo_grouped_gemm: true`) with FSDP 8 instead of expert parallelism. The grouped GEMM backend is `hipblaslt` on MI300X/MI325X and `flydsl` on MI355X.
 
-**Requirements.** These recipes need MaxText `release/v26.10` or later and Primus-Turbo built for JAX with the hipBLASLt and FlyDSL grouped GEMM backends (FlyDSL 0.3.4.1 on MI355X). The `rocm/jax-training:maxtext-v26.10` image described in this page has all of them (see [Release notes → `rocm/jax-training:maxtext-v26.10`](../01-getting-started/release-notes.md#rocmjax-trainingmaxtext-v2610)). On older images MaxText rejects the recipes at startup; use the `<model>-bf16-token_dropping-pretrain.yaml` recipes there.
+**Requirements.** These recipes need MaxText `release/v26.10` or later, or the `third_party/maxtext` commit Primus pins, which Primus patches to match, and Primus-Turbo built for JAX with the hipBLASLt and FlyDSL grouped GEMM backends (FlyDSL 0.3.4.1 on MI355X). The `rocm/jax-training:maxtext-v26.11` image described in this page has all of them (see [Release notes → `rocm/jax-training:maxtext-v26.11`](../01-getting-started/release-notes.md#rocmjax-trainingmaxtext-v2611)). On older images MaxText rejects the recipes at startup; use the `<model>-bf16-token_dropping-pretrain.yaml` recipes there.
 
 **fp8 on MI355X.** The dropless `fp8` recipes set `turbo_grouped_gemm_quant: fp8` instead of MaxText's `quantization: fp8`: the routed-expert matmuls run in fp8 (per-tensor e4m3, forward and both gradients), while attention and the other dense layers run in bf16. MaxText's `quantization` cannot be combined with the Turbo grouped GEMM.
 
@@ -103,13 +117,13 @@ For each of the three models, the dropless recipe is faster than the token-dropp
 
 The previous token-dropping recipes (8-way expert parallelism, dense dispatch, a capacity factor of 1 or 1.25) are kept as `<model>-bf16-token_dropping-pretrain.yaml` (and `<model>-fp8-token_dropping-pretrain.yaml` on MI355X). The `nanoo_fp8` recipes on MI300X/MI325X and the Mixtral recipes are unchanged: for Mixtral the token-dropping recipes are as fast as the dropless ones.
 
-**Routing weights on the activation (`moe_weights_on_activation`).** With this Primus key set, a dropless MoE layer whose experts are not sharded (no expert or tensor parallelism, no ring of experts) scales each routed token's activation by its routing weight before the `wo` GEMM, and the combine adds the top-k rows. This computes the same output; the backward no longer keeps every token copy's `wo` output for the routing weights' gradient. The MI355X Qwen3 30B-A3B `bf16` recipe sets it and spends the memory it frees on saving more activations (`remat_policy: custom`): 24,440 tokens/s/device instead of 20,230 on 8x MI355X, with the same loss curve. Primus also replaces the index arithmetic around the expert sort with cheaper equivalents (one packed-key sort, a scatter for its inverse, a compare-and-reduce for the tokens per expert) for every dropless run.
+**Routing weights on the activation (`moe_weights_on_activation`).** With this Primus key set, a dropless MoE layer whose experts are not sharded (no expert or tensor parallelism, no ring of experts) scales each routed token's activation by its routing weight before the `wo` GEMM, and the combine adds the top-k rows. This computes the same output; the backward no longer keeps every token copy's `wo` output for the routing weights' gradient. The MI355X Qwen3 30B-A3B `bf16` recipe sets it and spends the memory it frees on saving more activations (`remat_policy: custom`), with the same loss curve. Primus also replaces the index arithmetic around the expert sort with cheaper equivalents (one packed-key sort, a scatter for its inverse, a compare-and-reduce for the tokens per expert) for every dropless run.
 
 **Environment set by the recipes.** The dropless recipes set `XLA_GPU_AUTOTUNE_LEVEL: "1"` (the level they were tuned and measured at) and their own `XLA_FLAGS_APPEND` in their `env:` block; these take precedence over values exported in the shell or passed with `primus-cli --env`, so change them in the recipe. The flags lower the collective combine thresholds (256 MiB on MI300X/MI325X, 1 GiB with pipelined collectives on MI355X) so FSDP collectives overlap with compute, and set `--xla_gpu_first_collective_call_terminate_timeout_seconds=900`: the first collective of a run can start more than 40 s late on one GPU, and XLA's default 40 s limit for it would abort the run.
 
-### Unscanned decoder layers (`scan_layers: false`)
+### Unscanned decoder layers
 
-MaxText initializes the scanned decoder stack from one RNG stream forked per layer, and unscanned layers from the parent RNG in turn, so `scan_layers: false` used to start training from different weights. Primus patches the unscanned initialization to fork the stream as the scanned path does: layer *i* starts from the weights of slice *i* of the scanned stack, so the two settings train the same model and differ only in how the step is compiled. The MI355X Mixtral 8x7B `bf16` recipe now unrolls its 32 layers this way: 12,307 tokens/s/device instead of 11,326 on 8x MI355X, with 8 GB less peak memory and the same loss curve.
+With `scan_layers: false`, MaxText unrolls the decoder layers instead of scanning one stacked layer. MaxText initializes the scanned decoder stack from one RNG stream forked per layer, and unscanned layers from the parent RNG in turn, so `scan_layers: false` used to start training from different weights. Primus patches the unscanned initialization to fork the stream as the scanned path does: layer *i* starts from the weights of slice *i* of the scanned stack, so the two settings train the same model and differ only in how the step is compiled. The MI355X Mixtral 8x7B `bf16` recipe now unrolls its 32 layers this way, with less peak memory and the same loss curve.
 
 > **Note:** Some models, such as Llama 3, require an external license agreement through a third party (for example, Meta). The only models supported in this workflow are those listed above.
 
@@ -211,13 +225,13 @@ JAX MaxText is integrated into [Primus](https://github.com/AMD-AGI/Primus), whic
 ```bash
 git clone --recurse-submodules https://github.com/AMD-AGI/Primus.git
 cd Primus
-git checkout release/v26.10
+git checkout release/v26.11
 git submodule update --init third_party/maxtext/
 ```
 
 That is all the setup required. `primus-cli container` starts the image for you, mounts this checkout into it at the same path, and runs the training inside—so this is the code that executes. It also forwards environment variables you export on the host; the forwarded list is `container.options.env` in `runner/.primus.yaml`.
 
-> **Pass `--image` for MaxText.** The default image in `runner/.primus.yaml` is `rocm/primus`, which is the PyTorch image. MaxText runs need `--image rocm/jax-training:maxtext-v26.10` in container mode, or the image set in your Slurm config file.
+> **Pass `--image` for MaxText.** The default image in `runner/.primus.yaml` is `rocm/primus`, which is the PyTorch image. MaxText runs need `--image rocm/jax-training:maxtext-v26.11` in container mode, or the image set in your Slurm config file.
 
 For detailed usage of `primus-cli`, refer to the [CLI reference](./cli-reference.md).
 
@@ -226,7 +240,7 @@ The examples below target MI355X. Primus automatically sets `RCCL_WARP_SPEED_AUT
 **Container mode (recommended)**—run from the host; `primus-cli` starts the container:
 
 ```bash
-./runner/primus-cli container --image rocm/jax-training:maxtext-v26.10 \
+./runner/primus-cli container --image rocm/jax-training:maxtext-v26.11 \
   -- train pretrain --config examples/maxtext/configs/MI355X/llama2_7B-bf16-pretrain.yaml
 ```
 
@@ -254,7 +268,7 @@ To run a different model or GPU architecture, swap the `--config` path. Configur
 Use the following command to pull the Docker image from Docker Hub:
 
 ```bash
-docker pull rocm/jax-training:maxtext-v26.10
+docker pull rocm/jax-training:maxtext-v26.11
 ```
 
 ### Single-node training
@@ -284,7 +298,7 @@ docker run -it \
   -v $HF_HOME:/hf_cache -e HF_HOME=/hf_cache \
   -e HF_TOKEN=$HF_TOKEN \
   --shm-size 64G --name training_env \
-  rocm/jax-training:maxtext-v26.10
+  rocm/jax-training:maxtext-v26.11
 ```
 
 Execute the `training_env` container (optional if you are already in the container):
@@ -294,10 +308,10 @@ docker start training_env
 docker exec -it training_env bash
 ```
 
-The image carries Primus at its build commit in `/workspace/Primus`, but run from your `release/v26.10` checkout. The preceding `docker run` command mounts `$HOME`, so a checkout under your home directory is visible at the same path. Run training with `primus-cli` in direct mode; configs live under `examples/maxtext/configs/<DEVICE>/` where `<DEVICE>` is `MI300X`, `MI325X`, or `MI355X`.
+The image carries Primus at its build commit in `/workspace/Primus`, but run from your `release/v26.11` checkout. The preceding `docker run` command mounts `$HOME`, so a checkout under your home directory is visible at the same path. Run training with `primus-cli` in direct mode; configs live under `examples/maxtext/configs/<DEVICE>/` where `<DEVICE>` is `MI300X`, `MI325X`, or `MI355X`.
 
 ```bash
-cd ~/Primus   # your release/v26.10 checkout
+cd ~/Primus   # your release/v26.11 checkout
 
 # Unquantized (bf16), e.g. Llama 2 7B on MI300X
 # Note: RCCL_WARP_SPEED_AUTO=0 is auto-set by Primus on MI355X (gfx950).
@@ -342,7 +356,7 @@ Every listed model has a bf16 variant. Quantization is device-specific: MI300X u
 Multi-node training is launched through the unified `primus-cli` in Slurm mode. The general form for a multi-node run is:
 
 ```bash
-# From your release/v26.10 Primus checkout
+# From your release/v26.11 Primus checkout
 # RCCL_WARP_SPEED_AUTO=0 is auto-set by Primus on MI355X (gfx950).
 ./primus-cli --config my_maxtext_config.yaml slurm srun -N <NUM_NODES> \
   -- train pretrain --config examples/maxtext/configs/<DEVICE>/<model>-<precision>-pretrain.yaml
@@ -437,7 +451,7 @@ Profile output will be written under the `base_output_directory` specified in th
 #!/bin/bash
 set -e
 
-IMAGE="$1"       # Docker image, for example rocm/jax-training:maxtext-v26.10
+IMAGE="$1"       # Docker image, for example rocm/jax-training:maxtext-v26.11
 TAG="$2"         # Short tag for output folder, for example v26.9_llama2_7b
 PROFILE_DIR="/path/to/profiles/${TAG}"
 

@@ -47,6 +47,15 @@ Configuration lives in `.pre-commit-config.yaml`. Hooks run automatically on `gi
 | **autoflake** | 2.3.1 | Removes unused imports and variables (see hook args for star imports and `__init__`) |
 | **shellcheck** | 0.10.0.1 (shellcheck-py) | Shell script analysis |
 | **pre-commit-hooks** | v4.0.1 | `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-added-large-files`, `check-merge-conflict` |
+| **gitleaks** | v8.30.1 | Blocks a credential in the staged diff. Findings are redacted in the output. Skipped in CI, which has no staged diff. |
+
+If gitleaks blocks a commit on a value that is **not** a credential, add it to
+`.gitleaks.toml` rather than `.gitleaksignore`: an allowlist entry matches on
+the value (or a path) and survives refactors, whereas an ignore entry is a
+`file:rule:line` fingerprint that breaks silently when a line moves. Scope the
+entry to the rule that fired, with `targetRules`, so every other rule still
+applies. The first commit after `pre-commit install` builds gitleaks from Go
+source; later commits reuse the cached environment.
 
 Manual one-off runs (repository root):
 
@@ -137,6 +146,7 @@ The workflow **`.github/workflows/ci.yaml`** defines how changes are validated.
 - **`run-unittest-torch`:** Self-hosted GPU runner—installs dependencies (including Primus-Turbo and AITER as defined in the workflow), runs `bash ./tests/runner/run_all_tests.sh`, `pytest` on `tests/unit_tests/` (with a few deselected tests), then Megatron and TorchTitan trainer tests with `DATA_PATH`, `MASTER_PORT`, `HSA_NO_SCRATCH_RECLAIM=1`, and `HF_TOKEN` where required.
 - **`run-unittest-torch-gfx950`:** CPU-only runner that runs the same tests as `run-unittest-torch` on an 8-GPU MI355X (gfx950) workload it submits to Primus-SaFE, from the image `build-docker` built. Skipped for fork PRs and for PRs that change only docs, other workflows or MI300X/MI325X-only configs and envs.
 - **`run-unittest-jax`:** JAX runner—installs `requirements-jax.txt`, runs shell tests and `python ./tests/run_unit_tests.py --jax` with CI-specific environment variables.
+- **`run-unittest-jax-gfx950`:** CPU-only runner that runs the MaxText tests of `run-unittest-jax` on an 8-GPU MI355X (gfx950) workload it submits to Primus-SaFE, with the MI355X recipes. Submits no workload when the PR does not touch MaxText or shared code; skipped for fork PRs and on the same conditions as `run-unittest-torch-gfx950`.
 
 Lint checks mirror the pre-commit stack. Trainer jobs require GPU resources and shared secrets (for example `HF_TOKEN`) in the hosted environment.
 

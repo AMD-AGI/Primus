@@ -344,6 +344,30 @@ class TestFp8Skip:
         assert fp8_linear.should_convert("time_text_embed.timestep_embedder.linear_1", linear) is False
         assert fp8_linear.should_convert("transformer_blocks.0.attn.to_q", linear) is True
 
+    def test_bf16_names_keep_matching_linears_in_bf16(self, monkeypatch, set_option):
+        self._predicate(monkeypatch, lambda name, linear: True)
+        set_option("primus_turbo.fp8_linear_bf16_names", r"ffn[.]net[.]2$")
+        linear = object()
+        assert fp8_linear.should_convert("blocks.3.ffn.net.2", linear) is False
+        assert fp8_linear.should_convert("blocks.3.ffn.net.0.proj", linear) is True
+        assert fp8_linear.should_convert("blocks.3.attn1.to_qkv", linear) is True
+
+    def test_unset_bf16_names_change_nothing(self, monkeypatch):
+        self._predicate(monkeypatch, lambda name, linear: True)
+        assert fp8_linear.should_convert("blocks.3.ffn.net.2", object()) is True
+
+    def test_an_invalid_bf16_names_pattern_raises(self, monkeypatch, set_option):
+        self._predicate(monkeypatch, lambda name, linear: True)
+        set_option("primus_turbo.fp8_linear_bf16_names", "ffn[")
+        with pytest.raises(ValueError, match="fp8_linear_bf16_names"):
+            fp8_linear.should_convert("blocks.3.ffn.net.2", object())
+
+    def test_bf16_names_without_the_swap_are_reported(self, set_option, caplog):
+        set_option("primus_turbo.fp8_linear_bf16_names", r"ffn[.]net[.]2$")
+        with caplog.at_level("WARNING"):
+            fp8_linear.warn_if_traceable_settings_unused()
+        assert "primus_turbo.fp8_linear_bf16_names" in caplog.text
+
 
 class TestConfigResolution:
     def test_an_invalid_granularity_raises(self, set_option):
