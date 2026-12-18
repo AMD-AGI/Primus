@@ -225,9 +225,11 @@ def _summary_cb(rank=0, mem=None):
     return timing, cb
 
 
-def _drive_summary(tmp_path, rank=0, mem=None, output_dir="set"):
+def _drive_summary(tmp_path, rank=0, mem=None, output_dir="set", objective=None):
     timing, cb = _summary_cb(rank, mem)
     tr = _trainer()
+    if objective is not None:
+        tr.objective = objective
     tr.output_dir = str(tmp_path) if output_dir == "set" else None
     tr.grad_accum, tr.final_save, tr.run_config = 1, False, {"training": {"steps": 3}}
     for c in (timing, cb):
@@ -271,6 +273,23 @@ def test_run_summary_schema(tmp_path, fresh_options):
     }
     # the first step (warm-up) is excluded from the aggregate
     assert data["step_time_ms"] == {"median": pytest.approx(400.0), "mean": pytest.approx(400.0), "count": 2}
+
+
+def test_run_summary_carries_the_noise_ahead_counters_only_when_the_objective_keeps_them(
+    tmp_path, fresh_options
+):
+    record = {"early_drawn": 3, "early_taken": 2, "early_dropped": 0}
+    for name, objective, want in (
+        ("no objective", None, None),
+        ("an objective without counters", SimpleNamespace(), None),
+        ("key off", SimpleNamespace(noise_ahead_record=lambda: None), None),
+        ("key on", SimpleNamespace(noise_ahead_record=lambda: record), record),
+    ):
+        out = tmp_path / name.replace(" ", "_")
+        out.mkdir()
+        _drive_summary(out, objective=objective)
+        data = json.loads((out / FILE_NAME).read_text())
+        assert data["noise_ahead"] == want, name
 
 
 def test_run_summary_only_rank_0_and_only_with_an_output_dir(tmp_path, fresh_options):

@@ -176,3 +176,11 @@ def test_the_full_zero1_flat_recipe_keys_are_all_understood_by_the_precision_dis
     options.load({"primus_diffusion_parallel": flat})
     # raises on any key the derivation does not know
     cbmod.mllog_utils.check_understood(options.loaded_sections())
+
+
+def test_the_zero1_flat_planes_gather_discloses_the_packs_on_the_wire():
+    flat = {"sharding": "zero1_flat", "reduce_dtype": "bfloat16"}
+    gather = {"mxfp6_prequant_gather": True}
+    assert _comm_of(False, gather, flat, flat=True) == "mxfp4"
+    # one rank builds no buckets: nothing is gathered, the module's own fp32 parameters are the comm dtype
+    assert _comm_of(False, gather, flat, flat=False) == "fp32"
