@@ -98,10 +98,7 @@ class Timer:
     @property
     def wavg(self) -> float:
         """Calculate the windowed average execution time using the most recent measurements."""
-        return np.mean(
-            self.measures_arr[: self.window_size, 1]
-            - self.measures_arr[: self.window_size, 0]
-        )
+        return np.mean(self.measures_arr[: self.window_size, 1] - self.measures_arr[: self.window_size, 0])
 
     @property
     def max(self) -> float:

@@ -141,9 +141,7 @@ def to_dtype_device(
 
     # Set default dtype based on device
     if dtype is None:
-        if device is not None and (
-            str(device).startswith("cuda") or str(device).startswith("cpu")
-        ):
+        if device is not None and (str(device).startswith("cuda") or str(device).startswith("cpu")):
             dtype = torch.float
         else:
             dtype = np.float32
@@ -162,17 +160,11 @@ def to_dtype_device(
 
     # Handle dictionary (recursively)
     elif isinstance(data, dict):
-        return {
-            k: to_dtype_device(v, dtype, device, convert_scalar=convert_scalar)
-            for k, v in data.items()
-        }
+        return {k: to_dtype_device(v, dtype, device, convert_scalar=convert_scalar) for k, v in data.items()}
 
     # Handle list (recursively)
     elif isinstance(data, list):
-        return [
-            to_dtype_device(x, dtype, device, convert_scalar=convert_scalar)
-            for x in data
-        ]
+        return [to_dtype_device(x, dtype, device, convert_scalar=convert_scalar) for x in data]
 
     # Handle scalar values
     else:
@@ -216,20 +208,14 @@ def crop(
         raise ValueError("Bounding box can't have negative values.")
 
     if isinstance(data, np.ndarray):
-        if (
-            max(offset_height, end_height) > data.shape[0]
-            or max(offset_width, end_width) > data.shape[1]
-        ):
+        if max(offset_height, end_height) > data.shape[0] or max(offset_width, end_width) > data.shape[1]:
             raise ValueError("Invalid bounding box.")
         cropped_data = data[offset_height:end_height, offset_width:end_width, ...]
         return cropped_data
 
     # Handle PIL images
     elif isinstance(data, Image.Image):
-        if (
-            max(offset_height, end_height) > data.size[1]
-            or max(offset_width, end_width) > data.size[0]
-        ):
+        if max(offset_height, end_height) > data.size[1] or max(offset_width, end_width) > data.size[0]:
             raise ValueError("Invalid bounding box.")
         return data.crop((offset_width, offset_height, end_width, end_height))
 
@@ -238,10 +224,7 @@ def crop(
         if data.is_nested:
             # special handling for nested tensors
             return torch.stack([crop(nested_tensor, bbox) for nested_tensor in data])
-        if (
-            max(offset_height, end_height) > data.shape[-2]
-            or max(offset_width, end_width) > data.shape[-1]
-        ):
+        if max(offset_height, end_height) > data.shape[-2] or max(offset_width, end_width) > data.shape[-1]:
             raise ValueError("Invalid bounding box.")
         cropped_data = data[..., offset_height:end_height, offset_width:end_width]
         return cropped_data
@@ -410,9 +393,7 @@ def resize(
         long_side = size
         if isinstance(data, (np.ndarray, torch.Tensor)):
             if isinstance(data, torch.Tensor) and data.is_nested:
-                raise ValueError(
-                    "Long-side scaling not support for nested tensors, use fixed size instead."
-                )
+                raise ValueError("Long-side scaling not support for nested tensors, use fixed size instead.")
             h, w = data.shape[-2], data.shape[-1]
         elif isinstance(data, Image.Image):
             w, h = data.size
@@ -448,10 +429,7 @@ def resize(
         if data.is_nested:
             # special handling for nested tensors
             return torch.stack(
-                [
-                    resize(nested_tensor, size, scale, modality_format)
-                    for nested_tensor in data
-                ]
+                [resize(nested_tensor, size, scale, modality_format) for nested_tensor in data]
             )
         original_dim = data.ndim
         if original_dim == 2:  # (H, W)
@@ -468,9 +446,7 @@ def resize(
             align_corners=False if torch_interpolation != "nearest" else None,
         )
         if original_dim == 2:
-            return resized_tensor.squeeze(0).squeeze(
-                0
-            )  # Remove batch and channel dimensions
+            return resized_tensor.squeeze(0).squeeze(0)  # Remove batch and channel dimensions
         elif original_dim == 3:
             if modality_format == "depth":
                 return resized_tensor.squeeze(1)  # Remove channel dimension

@@ -12,7 +12,7 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, cast, IO, Literal, overload
+from typing import IO, Any, Callable, Literal, cast, overload
 
 os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
 import cv2
@@ -22,16 +22,15 @@ import trimesh
 import yaml
 from PIL import Image, PngImagePlugin
 from plyfile import PlyData, PlyElement
-from safetensors.torch import load_file as load_sft, save_file as save_sft
+from safetensors.torch import load_file as load_sft
+from safetensors.torch import save_file as save_sft
 from torchvision.io import decode_image
 from yaml import CLoader
 
-from primus.backends.vision.mapanything.utils.wai.ops import (
-    to_numpy,
-)
+from primus.backends.vision.mapanything.utils.wai.ops import to_numpy
 from primus.backends.vision.mapanything.utils.wai.semantics import (
-    apply_id_to_color_mapping,
     INVALID_ID,
+    apply_id_to_color_mapping,
     load_semantic_color_mapping,
 )
 
@@ -45,13 +44,9 @@ logger = logging.getLogger(__name__)
 
 
 @overload
-def _load_readable(
-    fname: Path | str, load_as_string: Literal[True], **kwargs
-) -> str: ...
+def _load_readable(fname: Path | str, load_as_string: Literal[True], **kwargs) -> str: ...
 @overload
-def _load_readable(
-    fname: Path | str, load_as_string: Literal[False] = False, **kwargs
-) -> dict: ...
+def _load_readable(fname: Path | str, load_as_string: Literal[False] = False, **kwargs) -> dict: ...
 
 
 def _load_readable(
@@ -203,9 +198,7 @@ def get_processing_state(scene_root: Path | str) -> dict:
         logger.debug(f"Log file not found, returning empty dict: {process_log_path}")
         return {}
     except Exception:
-        logger.error(
-            f"Could not parse, returning empty dict: {process_log_path}", exc_info=True
-        )
+        logger.error(f"Could not parse, returning empty dict: {process_log_path}", exc_info=True)
         return {}
 
 
@@ -235,16 +228,12 @@ def _write_exr(
         For comparison of different compression methods, see P1732924327.
     """
     if Path(fname).suffix != ".exr":
-        raise ValueError(
-            f"Only filenames with suffix .exr allowed but received: {fname}"
-        )
+        raise ValueError(f"Only filenames with suffix .exr allowed but received: {fname}")
 
     ## Note: only 32-bit float (CV_32F) images can be saved
     data_np = to_numpy(data, dtype=np.float32)
     if (data_np.ndim > 3) or (data_np.ndim < 2):
-        raise ValueError(
-            f"Image needs to contain two or three dims but received: {data_np.shape}"
-        )
+        raise ValueError(f"Image needs to contain two or three dims but received: {data_np.shape}")
 
     return cv2.imwrite(str(fname), data_np, params if params else [])
 
@@ -254,9 +243,7 @@ def _read_exr(fname: str | Path, fmt: Literal["np"], **kwargs) -> np.ndarray: ..
 @overload
 def _read_exr(fname: str | Path, fmt: Literal["PIL"], **kwargs) -> Image.Image: ...
 @overload
-def _read_exr(
-    fname: str | Path, fmt: Literal["torch"] = "torch", **kwargs
-) -> torch.Tensor: ...
+def _read_exr(fname: str | Path, fmt: Literal["torch"] = "torch", **kwargs) -> torch.Tensor: ...
 
 
 def _read_exr(
@@ -376,9 +363,7 @@ def _load_image(
             pil_image = pil_image.resize(resize)
 
         if fmt == "torch":
-            return (
-                torch.from_numpy(np.array(pil_image)).permute(2, 0, 1).float() / 255.0
-            )
+            return torch.from_numpy(np.array(pil_image)).permute(2, 0, 1).float() / 255.0
         elif fmt == "np":
             return np.array(pil_image, dtype=np.float32) / 255.0
         elif fmt == "pil":
@@ -387,9 +372,7 @@ def _load_image(
             raise NotImplementedError(f"Image format not supported: {fmt}")
 
 
-def _store_image(
-    fname: str | Path, img_data: np.ndarray | torch.Tensor | Image.Image, **kwargs
-) -> None:
+def _store_image(fname: str | Path, img_data: np.ndarray | torch.Tensor | Image.Image, **kwargs) -> None:
     """
     Stores an image in a file.
 
@@ -414,9 +397,7 @@ def _store_image(
 
     if isinstance(img_data, (np.ndarray, torch.Tensor)):
         if img_data.shape[-1] not in [3, 4]:
-            raise ValueError(
-                f"Image must have 3 or 4 channels, but received: {img_data.shape=}"
-            )
+            raise ValueError(f"Image must have 3 or 4 channels, but received: {img_data.shape=}")
 
         img_data_np = to_numpy(img_data, dtype=np.float32)
         img_data = Image.fromarray((255 * img_data_np).round().astype(np.uint8))
@@ -591,9 +572,7 @@ def _store_depth(fname: str | Path, data: np.ndarray | torch.Tensor, **kwargs) -
     return _write_exr(fname, data_np, params=params)
 
 
-def _load_depth(
-    fname: str | Path, fmt: str = "torch", **kwargs
-) -> np.ndarray | torch.Tensor | Image.Image:
+def _load_depth(fname: str | Path, fmt: str = "torch", **kwargs) -> np.ndarray | torch.Tensor | Image.Image:
     """
     Loads a depth image from an EXR file.
 
@@ -620,9 +599,7 @@ def _load_depth(
     return data
 
 
-def _store_normals(
-    fname: str | Path, data: np.ndarray | torch.Tensor, **kwargs
-) -> bool:
+def _store_normals(fname: str | Path, data: np.ndarray | torch.Tensor, **kwargs) -> bool:
     """
     Stores a normals image in an EXR file.
 
@@ -646,18 +623,14 @@ def _store_normals(
     data_np = data_np.squeeze()  # remove all singleton dimensions
 
     if data_np.ndim != 3:
-        raise ValueError(
-            f"Normals image needs to be 3-dim but received: {data_np.shape}"
-        )
+        raise ValueError(f"Normals image needs to be 3-dim but received: {data_np.shape}")
 
     if (data_np.shape[0] == 3) and (data_np.shape[2] != 3):
         # ensure HWC format
         data_np = data_np.transpose(1, 2, 0)
 
     if data_np.shape[2] != 3:
-        raise ValueError(
-            f"Normals image needs have 3 channels but received: {data_np.shape}"
-        )
+        raise ValueError(f"Normals image needs have 3 channels but received: {data_np.shape}")
 
     # We want to check that the norm values are either 1 (valid) or 0 (invalid values are 0s)
     norm = np.linalg.norm(data_np, axis=-1)
@@ -669,9 +642,7 @@ def _store_normals(
     return _write_exr(fname, data_np)
 
 
-def _load_normals(
-    fname: str | Path, fmt: str = "torch", **kwargs
-) -> np.ndarray | torch.Tensor | Image.Image:
+def _load_normals(fname: str | Path, fmt: str = "torch", **kwargs) -> np.ndarray | torch.Tensor | Image.Image:
     """
     Loads a normals image from an EXR file.
 
@@ -698,9 +669,7 @@ def _load_normals(
         raise ValueError(f"Normals image needs to be 3-dim but received: {data.shape}")
 
     if data.shape[2] != 3:
-        raise ValueError(
-            f"Normals image needs have 3 channels but received: {data.shape}"
-        )
+        raise ValueError(f"Normals image needs have 3 channels but received: {data.shape}")
 
     return data
 
@@ -885,8 +854,7 @@ def _load_scene_meta(fname: Path | str, **kwargs) -> dict[str, Any]:
     scene_meta = _load_readable_structured(fname)
     # create the frame_name -> frame_idx for efficiency
     scene_meta["frame_names"] = {
-        frame["frame_name"]: frame_idx
-        for frame_idx, frame in enumerate(scene_meta["frames"])
+        frame["frame_name"]: frame_idx for frame_idx, frame in enumerate(scene_meta["frames"])
     }
     return scene_meta
 
@@ -934,9 +902,7 @@ def _load_labeled_image(
         if color_palette_json is None:
             raise RuntimeError("'id_to_color_mapping' is missing in the PNG metadata.")
         color_palette = json.loads(color_palette_json)
-        color_to_id_mapping = {
-            tuple(color): int(id) for id, color in color_palette.items()
-        }
+        color_to_id_mapping = {tuple(color): int(id) for id, color in color_palette.items()}
 
         if resize is not None:
             pil_image = pil_image.resize(resize, Image.NEAREST)
@@ -991,9 +957,7 @@ def _store_labeled_image(
         a PNG file, with the mapping stored as metadata.
     """
     if Path(fname).suffix != ".png":
-        raise ValueError(
-            f"Only filenames with suffix .png allowed but received: {fname}"
-        )
+        raise ValueError(f"Only filenames with suffix .png allowed but received: {fname}")
 
     if isinstance(img_data, Image.Image) and img_data.mode != "I;16":
         raise RuntimeError(
@@ -1020,9 +984,7 @@ def _store_labeled_image(
         # Mapping from ids to colors not provided, load it now
         semantic_color_mapping = load_semantic_color_mapping()
 
-    img_data, color_palette = apply_id_to_color_mapping(
-        img_data, semantic_color_mapping
-    )
+    img_data, color_palette = apply_id_to_color_mapping(img_data, semantic_color_mapping)
     pil_image = Image.fromarray(img_data, "RGB")
 
     # Create a PngInfo object to store metadata
@@ -1054,9 +1016,7 @@ def _load_generic_mesh(mesh_path: str | Path, **kwargs) -> trimesh.Trimesh:
     return mesh_data
 
 
-def _store_generic_mesh(
-    file_path: str | Path, mesh_data: dict | trimesh.Trimesh, **kwargs
-) -> None:
+def _store_generic_mesh(file_path: str | Path, mesh_data: dict | trimesh.Trimesh, **kwargs) -> None:
     """
     Dummy function for storing generic mesh data.
 
@@ -1108,9 +1068,7 @@ def _load_labeled_mesh(
 
     # get vertices
     vertex_data = ply_data["vertex"].data
-    vertices = np.column_stack(
-        (vertex_data["x"], vertex_data["y"], vertex_data["z"])
-    ).astype(np.float32)
+    vertices = np.column_stack((vertex_data["x"], vertex_data["y"], vertex_data["z"])).astype(np.float32)
 
     # initialize output data
     mesh_data = {}
@@ -1157,10 +1115,7 @@ def _load_labeled_mesh(
         mesh_data["vertices_semantic_class_color"] = vertices_semantic_class_color
 
     # get instance colors if available
-    if all(
-        color in vertex_data.dtype.names
-        for color in ["instance_red", "instance_green", "instance_blue"]
-    ):
+    if all(color in vertex_data.dtype.names for color in ["instance_red", "instance_green", "instance_blue"]):
         vertices_instance_color = np.column_stack(
             (
                 vertex_data["instance_red"],
@@ -1176,9 +1131,7 @@ def _load_labeled_mesh(
     elif fmt == "torch":
         return {k: torch.tensor(v) for k, v in mesh_data.items()}
     elif fmt == "trimesh":
-        trimesh_mesh = trimesh.Trimesh(
-            vertices=mesh_data["vertices"], faces=mesh_data["faces"]
-        )
+        trimesh_mesh = trimesh.Trimesh(vertices=mesh_data["vertices"], faces=mesh_data["faces"])
         # color the mesh according to the palette
         if palette == "rgb":
             # original rgb colors
@@ -1191,9 +1144,7 @@ def _load_labeled_mesh(
         elif palette == "semantic_class":
             # semantic class colors
             if "vertices_semantic_class_color" in mesh_data:
-                trimesh_mesh.visual.vertex_colors = mesh_data[
-                    "vertices_semantic_class_color"
-                ]
+                trimesh_mesh.visual.vertex_colors = mesh_data["vertices_semantic_class_color"]
             else:
                 raise ValueError(
                     f"Palette {palette} could not be applied. Missing vertices_semantic_class_color in mesh data."
@@ -1253,9 +1204,7 @@ def _store_labeled_mesh(file_path: str | Path, mesh_data: dict, **kwargs) -> Non
             ]
         )
     if "vertices_instance_color" in mesh_data:
-        vertex_dtype.extend(
-            [("instance_red", "u1"), ("instance_green", "u1"), ("instance_blue", "u1")]
-        )
+        vertex_dtype.extend([("instance_red", "u1"), ("instance_green", "u1"), ("instance_blue", "u1")])
     vertex_count = len(mesh_data["vertices"])
     vertex_data = np.zeros(vertex_count, dtype=vertex_dtype)
 
@@ -1280,15 +1229,9 @@ def _store_labeled_mesh(file_path: str | Path, mesh_data: dict, **kwargs) -> Non
 
     # vertex class colors
     if "vertices_semantic_class_color" in mesh_data:
-        vertex_data["semantic_class_red"] = mesh_data["vertices_semantic_class_color"][
-            :, 0
-        ]
-        vertex_data["semantic_class_green"] = mesh_data[
-            "vertices_semantic_class_color"
-        ][:, 1]
-        vertex_data["semantic_class_blue"] = mesh_data["vertices_semantic_class_color"][
-            :, 2
-        ]
+        vertex_data["semantic_class_red"] = mesh_data["vertices_semantic_class_color"][:, 0]
+        vertex_data["semantic_class_green"] = mesh_data["vertices_semantic_class_color"][:, 1]
+        vertex_data["semantic_class_blue"] = mesh_data["vertices_semantic_class_color"][:, 2]
 
     # vertex instance colors
     if "vertices_instance_color" in mesh_data:
@@ -1313,9 +1256,7 @@ def _store_labeled_mesh(file_path: str | Path, mesh_data: dict, **kwargs) -> Non
     ply_data.write(file_path)
 
 
-def _get_method(
-    fname: Path | str, format_type: str | None = None, load: bool = True
-) -> Callable:
+def _get_method(fname: Path | str, format_type: str | None = None, load: bool = True) -> Callable:
     """
     Returns a method for loading or storing data in a specific format.
 

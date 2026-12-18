@@ -19,7 +19,10 @@ from primus.backends.vision.mapanything.utils.wai.camera import (
     interpolate_extrinsics,
     interpolate_intrinsics,
 )
-from primus.backends.vision.mapanything.utils.wai.io import _get_method, _load_scene_meta
+from primus.backends.vision.mapanything.utils.wai.io import (
+    _get_method,
+    _load_scene_meta,
+)
 from primus.backends.vision.mapanything.utils.wai.ops import crop
 
 logger = logging.getLogger(__name__)
@@ -188,10 +191,7 @@ def get_frame_index(
         right = left + 1
 
         # The last frame or rounding errors
-        if (
-            left == distances.shape[0] - 1
-            or abs(distances[left]) < frame_index_threshold_sec
-        ):
+        if left == distances.shape[0] - 1 or abs(distances[left]) < frame_index_threshold_sec:
             return scene_meta["frame_names"][frame_names[int(left)]]
         if abs(distances[right]) < frame_index_threshold_sec:
             return scene_meta["frame_names"][frame_names[int(right)]]
@@ -259,9 +259,7 @@ def load_modality_data(
         # This timestamp is not available in any of the chunks
         if video_file is None:
             frame_name = frame["frame_name"]
-            logger.warning(
-                f"Modality {modality} ({modality_format}) is not available at time {frame_name}"
-            )
+            logger.warning(f"Modality {modality} ({modality_format}) is not available at time {frame_name}")
             return results
 
         # Load the modality from the video
@@ -339,16 +337,12 @@ def load_modality(
             logger.error(error_message)
             raise KeyError(error_message) from err
     if "format" in current_modality:
-        results = load_modality_data(
-            scene_root, results, current_modality, modality, frame, fmt=fmt
-        )
+        results = load_modality_data(scene_root, results, current_modality, modality, frame, fmt=fmt)
     else:
         # nested modality, return last by default
         logger.warning("Nested modality, returning last by default")
         key = next(reversed(current_modality.keys()))
-        results = load_modality_data(
-            scene_root, results, current_modality[key], modality, frame, fmt=fmt
-        )
+        results = load_modality_data(scene_root, results, current_modality[key], modality, frame, fmt=fmt)
     return results
 
 
@@ -424,13 +418,9 @@ def load_frame(
             if any(char in modality for char in ".|*+?()[]{}^$\\"):
                 # This is a regex pattern
                 pattern = re.compile(modality)
-                matching_modalities = [
-                    m for m in scene_meta["frame_modalities"] if pattern.match(m)
-                ]
+                matching_modalities = [m for m in scene_meta["frame_modalities"] if pattern.match(m)]
                 if not matching_modalities:
-                    raise ValueError(
-                        f"No modalities match the pattern: {modality} in scene: {scene_root}"
-                    )
+                    raise ValueError(f"No modalities match the pattern: {modality} in scene: {scene_root}")
                 # Use the first matching modality
                 modality = matching_modalities[0]
             current_modalities = load_modality(

@@ -39,9 +39,7 @@ class BatchedRandomSampler:
     This sampler ensures that each series of `batch_size` indices has the same `feat_idx`.
     """
 
-    def __init__(
-        self, dataset, batch_size, pool_size, world_size=1, rank=0, drop_last=True
-    ):
+    def __init__(self, dataset, batch_size, pool_size, world_size=1, rank=0, drop_last=True):
         """
         Args:
             dataset: Dataset to sample from
@@ -56,9 +54,7 @@ class BatchedRandomSampler:
 
         self.len_dataset = N = len(dataset)
         self.total_size = round_by(N, batch_size * world_size) if drop_last else N
-        assert world_size == 1 or drop_last, (
-            "must drop the last batch in distributed mode"
-        )
+        assert world_size == 1 or drop_last, "must drop the last batch in distributed mode"
 
         # Distributed sampler
         self.world_size = world_size
@@ -97,9 +93,7 @@ class BatchedRandomSampler:
         """
         # Prepare RNG
         if self.epoch is None:
-            assert self.world_size == 1 and self.rank == 0, (
-                "use set_epoch() if distributed mode is used"
-            )
+            assert self.world_size == 1 and self.rank == 0, "use set_epoch() if distributed mode is used"
             seed = int(torch.empty((), dtype=torch.int64).random_().item())
         else:
             seed = self.epoch + 777
@@ -121,8 +115,7 @@ class BatchedRandomSampler:
         # Distributed sampler: we select a subset of batches
         # Make sure the slice for each node is aligned with batch_size
         size_per_proc = self.batch_size * (
-            (self.total_size + self.world_size * self.batch_size - 1)
-            // (self.world_size * self.batch_size)
+            (self.total_size + self.world_size * self.batch_size - 1) // (self.world_size * self.batch_size)
         )
         idxs = idxs[self.rank * size_per_proc : (self.rank + 1) * size_per_proc]
 
@@ -140,9 +133,7 @@ class BatchedMultiFeatureRandomSampler:
     This sampler ensures that each series of `batch_size` indices has the same feature indices.
     """
 
-    def __init__(
-        self, dataset, batch_size, pool_sizes, world_size=1, rank=0, drop_last=True
-    ):
+    def __init__(self, dataset, batch_size, pool_sizes, world_size=1, rank=0, drop_last=True):
         """
         Args:
             dataset: Dataset to sample from
@@ -157,9 +148,7 @@ class BatchedMultiFeatureRandomSampler:
 
         self.len_dataset = N = len(dataset)
         self.total_size = round_by(N, batch_size * world_size) if drop_last else N
-        assert world_size == 1 or drop_last, (
-            "must drop the last batch in distributed mode"
-        )
+        assert world_size == 1 or drop_last, "must drop the last batch in distributed mode"
 
         # Distributed sampler
         self.world_size = world_size
@@ -198,9 +187,7 @@ class BatchedMultiFeatureRandomSampler:
         """
         # Prepare RNG
         if self.epoch is None:
-            assert self.world_size == 1 and self.rank == 0, (
-                "use set_epoch() if distributed mode is used"
-            )
+            assert self.world_size == 1 and self.rank == 0, "use set_epoch() if distributed mode is used"
             seed = int(torch.empty((), dtype=torch.int64).random_().item())
         else:
             seed = self.epoch + 777
@@ -217,22 +204,17 @@ class BatchedMultiFeatureRandomSampler:
         all_feat_idxs = []
         for pool_size in self.pool_sizes:
             feat_idxs = rng.integers(pool_size, size=n_batches)
-            feat_idxs = np.broadcast_to(
-                feat_idxs[:, None], (n_batches, self.batch_size)
-            )
+            feat_idxs = np.broadcast_to(feat_idxs[:, None], (n_batches, self.batch_size))
             feat_idxs = feat_idxs.ravel()[: self.total_size]
             all_feat_idxs.append(feat_idxs)
 
         # Put them together
-        idxs = np.column_stack(
-            [sample_idxs] + all_feat_idxs
-        )  # shape = (total_size, 1 + len(pool_sizes))
+        idxs = np.column_stack([sample_idxs] + all_feat_idxs)  # shape = (total_size, 1 + len(pool_sizes))
 
         # Distributed sampler: we select a subset of batches
         # Make sure the slice for each node is aligned with batch_size
         size_per_proc = self.batch_size * (
-            (self.total_size + self.world_size * self.batch_size - 1)
-            // (self.world_size * self.batch_size)
+            (self.total_size + self.world_size * self.batch_size - 1) // (self.world_size * self.batch_size)
         )
         idxs = idxs[self.rank * size_per_proc : (self.rank + 1) * size_per_proc]
 
@@ -284,17 +266,13 @@ class DynamicBatchedMultiFeatureRandomSampler:
 
         # Ensure scaling_feature_idx is valid
         if scaling_feature_idx < 0 or scaling_feature_idx >= len(self.pool_sizes):
-            raise ValueError(
-                f"scaling_feature_idx must be between 0 and {len(self.pool_sizes) - 1}"
-            )
+            raise ValueError(f"scaling_feature_idx must be between 0 and {len(self.pool_sizes) - 1}")
 
         # Set up mapping from feature values to batch sizes
         self.feature_to_batch_size_map = feature_to_batch_size_map
         if self.feature_to_batch_size_map is None:
             # Default: batch size of 1 for all feature values
-            self.feature_to_batch_size_map = {
-                i: 1 for i in range(self.pool_sizes[scaling_feature_idx])
-            }
+            self.feature_to_batch_size_map = {i: 1 for i in range(self.pool_sizes[scaling_feature_idx])}
 
         self.len_dataset = N = len(dataset)
 
@@ -322,8 +300,7 @@ class DynamicBatchedMultiFeatureRandomSampler:
         if callable(self.feature_to_batch_size_map):
             # If it's a function, sample some values to find the maximum
             batch_sizes = [
-                self.feature_to_batch_size_map(i)
-                for i in range(self.pool_sizes[self.scaling_feature_idx])
+                self.feature_to_batch_size_map(i) for i in range(self.pool_sizes[self.scaling_feature_idx])
             ]
             max_batch_size = max(batch_sizes)
         else:
@@ -369,9 +346,7 @@ class DynamicBatchedMultiFeatureRandomSampler:
         """
         # Prepare RNG
         if self.epoch is None:
-            assert self.world_size == 1 and self.rank == 0, (
-                "use set_epoch() if distributed mode is used"
-            )
+            assert self.world_size == 1 and self.rank == 0, "use set_epoch() if distributed mode is used"
             seed = int(torch.empty((), dtype=torch.int64).random_().item())
         else:
             seed = self.epoch + 777
@@ -388,9 +363,7 @@ class DynamicBatchedMultiFeatureRandomSampler:
         # Process indices in batches with dynamic sizing
         idx = 0
         batch_idx = 0  # Track batch index for even distribution
-        while idx < len(sample_idxs) and (
-            batches_yielded_for_process < target_batches_for_process
-        ):
+        while idx < len(sample_idxs) and (batches_yielded_for_process < target_batches_for_process):
             # Randomly select feature indices for this batch
             feat_idxs = [rng.integers(pool_size) for pool_size in self.pool_sizes]
 

@@ -26,9 +26,7 @@ from primus.backends.vision.mapanything.models.mapanything import (
 # Suppress DINOv2 warnings
 logging.getLogger("dinov2").setLevel(logging.WARNING)
 warnings.filterwarnings("ignore", message="xFormers is available", category=UserWarning)
-warnings.filterwarnings(
-    "ignore", message="xFormers is not available", category=UserWarning
-)
+warnings.filterwarnings("ignore", message="xFormers is not available", category=UserWarning)
 
 
 def resolve_special_float(value):
@@ -40,9 +38,7 @@ def resolve_special_float(value):
         raise ValueError(f"Unknown special float value: {value}")
 
 
-def init_model(
-    model_str: str, model_config: DictConfig, torch_hub_force_reload: bool = False
-):
+def init_model(model_str: str, model_config: DictConfig, torch_hub_force_reload: bool = False):
     """
     Initialize a model using OmegaConf configuration.
 
@@ -54,9 +50,7 @@ def init_model(
     if not OmegaConf.has_resolver("special_float"):
         OmegaConf.register_new_resolver("special_float", resolve_special_float)
     model_dict = OmegaConf.to_container(model_config, resolve=True)
-    model = model_factory(
-        model_str, torch_hub_force_reload=torch_hub_force_reload, **model_dict
-    )
+    model = model_factory(model_str, torch_hub_force_reload=torch_hub_force_reload, **model_dict)
 
     return model
 
@@ -231,9 +225,7 @@ def model_factory(model_str: str, **kwargs):
        nn.Module: An instance of the specified model.
     """
     if model_str not in MODEL_CONFIGS:
-        raise ValueError(
-            f"Unknown model: {model_str}. Valid options are: {', '.join(MODEL_CONFIGS.keys())}"
-        )
+        raise ValueError(f"Unknown model: {model_str}. Valid options are: {', '.join(MODEL_CONFIGS.keys())}")
 
     model_config = MODEL_CONFIGS[model_str]
 
@@ -257,9 +249,7 @@ def model_factory(model_str: str, **kwargs):
             module = importlib.import_module(module_path)
             model_class = getattr(module, class_name)
         except (ImportError, AttributeError) as e:
-            raise ImportError(
-                f"Failed to import {class_name} from {module_path}: {str(e)}"
-            )
+            raise ImportError(f"Failed to import {class_name} from {module_path}: {str(e)}")
     else:
         raise ValueError(f"Invalid model configuration for {model_str}")
 

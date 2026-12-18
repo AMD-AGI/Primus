@@ -34,9 +34,7 @@ def apply_id_to_color_mapping(
 
     # Create palette containing the id->color mappings of the input data IDs
     unique_indices = np.unique(data_id).tolist()
-    color_palette = {
-        index: semantic_color_mapping[index, :].tolist() for index in unique_indices
-    }
+    color_palette = {index: semantic_color_mapping[index, :].tolist() for index in unique_indices}
 
     data_colors = semantic_color_mapping[data_id]
 

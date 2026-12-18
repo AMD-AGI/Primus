@@ -30,9 +30,12 @@ try:
 except ImportError:
     heif_support_enabled = False
 
-from primus.backends.vision.mapanything.utils.cropping import crop_resize_if_necessary
-from primus.backends.vision.mapanything.utils.geometry import recover_pinhole_intrinsics_from_ray_directions
 from uniception.models.encoders.image_normalizations import IMAGE_NORMALIZATION_DICT
+
+from primus.backends.vision.mapanything.utils.cropping import crop_resize_if_necessary
+from primus.backends.vision.mapanything.utils.geometry import (
+    recover_pinhole_intrinsics_from_ray_directions,
+)
 
 # Fixed resolution mappings with precomputed aspect ratios as keys
 RESOLUTION_MAPPINGS = {
@@ -175,9 +178,7 @@ def load_images(
     # Validate resize_mode and size parameter requirements
     valid_resize_modes = ["fixed_mapping", "longest_side", "square", "fixed_size"]
     if resize_mode not in valid_resize_modes:
-        raise ValueError(
-            f"Resize_mode must be one of {valid_resize_modes}, got '{resize_mode}'"
-        )
+        raise ValueError(f"Resize_mode must be one of {valid_resize_modes}, got '{resize_mode}'")
 
     if resize_mode in ["longest_side", "square", "fixed_size"] and size is None:
         raise ValueError(f"Size parameter is required for resize_mode='{resize_mode}'")
@@ -185,18 +186,14 @@ def load_images(
     # Validate size type based on resize mode
     if resize_mode in ["longest_side", "square"]:
         if not isinstance(size, int):
-            raise ValueError(
-                f"Size must be an int for resize_mode='{resize_mode}', got {type(size)}"
-            )
+            raise ValueError(f"Size must be an int for resize_mode='{resize_mode}', got {type(size)}")
     elif resize_mode == "fixed_size":
         if not isinstance(size, (tuple, list)) or len(size) != 2:
             raise ValueError(
                 f"Size must be a tuple/list of (width, height) for resize_mode='fixed_size', got {size}"
             )
         if not all(isinstance(x, int) for x in size):
-            raise ValueError(
-                f"Size values must be integers for resize_mode='fixed_size', got {size}"
-            )
+            raise ValueError(f"Size values must be integers for resize_mode='fixed_size', got {size}")
 
     # Get list of image paths
     if isinstance(folder_or_list, str):
@@ -240,9 +237,7 @@ def load_images(
                 img = exif_transpose(img).convert("RGB")
             else:
                 # Otherwise, read the image normally
-                img = exif_transpose(PIL.Image.open(os.path.join(root, path))).convert(
-                    "RGB"
-                )
+                img = exif_transpose(PIL.Image.open(os.path.join(root, path))).convert("RGB")
 
             W1, H1 = img.size
             aspect_ratios.append(W1 / H1)
@@ -260,17 +255,13 @@ def load_images(
     # Calculate average aspect ratio and determine target size
     average_aspect_ratio = sum(aspect_ratios) / len(aspect_ratios)
     if verbose:
-        print(
-            f"Calculated average aspect ratio: {average_aspect_ratio:.3f} from {len(aspect_ratios)} images"
-        )
+        print(f"Calculated average aspect ratio: {average_aspect_ratio:.3f} from {len(aspect_ratios)} images")
 
     # Determine target size for all images based on resize mode
     if resize_mode == "fixed_mapping":
         # Resolution mappings are already compatible with their respective patch sizes
         # 518 mappings are divisible by 14, 512 mappings are divisible by 16
-        target_width, target_height = find_closest_aspect_ratio(
-            average_aspect_ratio, resolution_set
-        )
+        target_width, target_height = find_closest_aspect_ratio(average_aspect_ratio, resolution_set)
         target_size = (target_width, target_height)
     elif resize_mode == "square":
         target_size = (
@@ -300,16 +291,12 @@ def load_images(
         )
 
     if verbose:
-        print(
-            f"Using target resolution {target_size[0]}x{target_size[1]} (W x H) for all images"
-        )
+        print(f"Using target resolution {target_size[0]}x{target_size[1]} (W x H) for all images")
 
     # Get the image normalization function based on the norm_type
     if norm_type in IMAGE_NORMALIZATION_DICT.keys():
         img_norm = IMAGE_NORMALIZATION_DICT[norm_type]
-        ImgNorm = tvf.Compose(
-            [tvf.ToTensor(), tvf.Normalize(mean=img_norm.mean, std=img_norm.std)]
-        )
+        ImgNorm = tvf.Compose([tvf.ToTensor(), tvf.Normalize(mean=img_norm.mean, std=img_norm.std)])
     else:
         raise ValueError(
             f"Unknown image normalization type: {norm_type}. Available options: {list(IMAGE_NORMALIZATION_DICT.keys())}"
@@ -381,9 +368,7 @@ def preprocess_inputs(
     # Validate resize_mode and size parameter requirements
     valid_resize_modes = ["fixed_mapping", "longest_side", "square", "fixed_size"]
     if resize_mode not in valid_resize_modes:
-        raise ValueError(
-            f"Resize_mode must be one of {valid_resize_modes}, got '{resize_mode}'"
-        )
+        raise ValueError(f"Resize_mode must be one of {valid_resize_modes}, got '{resize_mode}'")
 
     if resize_mode in ["longest_side", "square", "fixed_size"] and size is None:
         raise ValueError(f"Size parameter is required for resize_mode='{resize_mode}'")
@@ -391,18 +376,14 @@ def preprocess_inputs(
     # Validate size type based on resize mode
     if resize_mode in ["longest_side", "square"]:
         if not isinstance(size, int):
-            raise ValueError(
-                f"Size must be an int for resize_mode='{resize_mode}', got {type(size)}"
-            )
+            raise ValueError(f"Size must be an int for resize_mode='{resize_mode}', got {type(size)}")
     elif resize_mode == "fixed_size":
         if not isinstance(size, (tuple, list)) or len(size) != 2:
             raise ValueError(
                 f"Size must be a tuple/list of (width, height) for resize_mode='fixed_size', got {size}"
             )
         if not all(isinstance(x, int) for x in size):
-            raise ValueError(
-                f"Size values must be integers for resize_mode='fixed_size', got {size}"
-            )
+            raise ValueError(f"Size values must be integers for resize_mode='fixed_size', got {size}")
 
     if not input_views:
         raise ValueError("input_views cannot be empty")
@@ -412,9 +393,7 @@ def preprocess_inputs(
     for view_idx, view in enumerate(input_views):
         if "img" not in view:
             if verbose:
-                print(
-                    f"Warning: View {view_idx} has no 'img' key, skipping for aspect ratio calculation"
-                )
+                print(f"Warning: View {view_idx} has no 'img' key, skipping for aspect ratio calculation")
             continue
 
         img = view["img"]
@@ -449,16 +428,12 @@ def preprocess_inputs(
     # Calculate average aspect ratio and determine target size
     average_aspect_ratio = sum(aspect_ratios) / len(aspect_ratios)
     if verbose:
-        print(
-            f"Calculated average aspect ratio: {average_aspect_ratio:.3f} from {len(aspect_ratios)} images"
-        )
+        print(f"Calculated average aspect ratio: {average_aspect_ratio:.3f} from {len(aspect_ratios)} images")
 
     # Determine target size for all images based on resize mode
     if resize_mode == "fixed_mapping":
         # Resolution mappings are already compatible with their respective patch sizes
-        target_width, target_height = find_closest_aspect_ratio(
-            average_aspect_ratio, resolution_set
-        )
+        target_width, target_height = find_closest_aspect_ratio(average_aspect_ratio, resolution_set)
         target_size = (target_width, target_height)
     elif resize_mode == "square":
         target_size = (
@@ -485,16 +460,12 @@ def preprocess_inputs(
         )
 
     if verbose:
-        print(
-            f"Using target resolution {target_size[0]}x{target_size[1]} (W x H) for all views"
-        )
+        print(f"Using target resolution {target_size[0]}x{target_size[1]} (W x H) for all views")
 
     # Get the image normalization function based on the norm_type
     if norm_type in IMAGE_NORMALIZATION_DICT.keys():
         img_norm = IMAGE_NORMALIZATION_DICT[norm_type]
-        ImgNorm = tvf.Compose(
-            [tvf.ToTensor(), tvf.Normalize(mean=img_norm.mean, std=img_norm.std)]
-        )
+        ImgNorm = tvf.Compose([tvf.ToTensor(), tvf.Normalize(mean=img_norm.mean, std=img_norm.std)])
     else:
         raise ValueError(
             f"Unknown image normalization type: {norm_type}. Available options: {list(IMAGE_NORMALIZATION_DICT.keys())}"
@@ -536,9 +507,7 @@ def preprocess_inputs(
             data = data.cpu().numpy()
 
         if not isinstance(data, np.ndarray):
-            raise ValueError(
-                f"Expected tensor or array for {name} in view {view_idx}, got {type(data)}"
-            )
+            raise ValueError(f"Expected tensor or array for {name} in view {view_idx}, got {type(data)}")
 
         if data.shape != expected_shape and expected_shape is not None:
             raise ValueError(
@@ -584,9 +553,7 @@ def preprocess_inputs(
 
         # Handle ray_directions by recovering intrinsics from them
         if has_ray_directions:
-            ray_dirs = to_numpy(
-                view["ray_directions"], None, "ray_directions", view_idx
-            )
+            ray_dirs = to_numpy(view["ray_directions"], None, "ray_directions", view_idx)
             if ray_dirs.ndim != 3 or ray_dirs.shape[2] != 3:
                 raise ValueError(
                     f"Expected shape (H, W, 3) for ray_directions in view {view_idx}, got {ray_dirs.shape}"
@@ -596,9 +563,7 @@ def preprocess_inputs(
             ray_dirs_torch = torch.from_numpy(ray_dirs)
 
             # Recover intrinsics from ray directions
-            recovered_intrinsics = recover_pinhole_intrinsics_from_ray_directions(
-                ray_dirs_torch
-            )
+            recovered_intrinsics = recover_pinhole_intrinsics_from_ray_directions(ray_dirs_torch)
             recovered_intrinsics = recovered_intrinsics.cpu().numpy()
             intrinsics = recovered_intrinsics
 
@@ -616,9 +581,7 @@ def preprocess_inputs(
 
         # Image is always first - normalize it after resizing
         resized_img = results[result_idx]
-        processed_view["img"] = ImgNorm(resized_img)[
-            None
-        ]  # Add batch dimension like load_images
+        processed_view["img"] = ImgNorm(resized_img)[None]  # Add batch dimension like load_images
         processed_view["data_norm_type"] = [norm_type]  # Add normalization type
         result_idx += 1
 
@@ -656,9 +619,7 @@ def preprocess_inputs(
                 if isinstance(camera_poses, torch.Tensor):
                     processed_view["camera_poses"] = camera_poses[None]
                 elif isinstance(camera_poses, np.ndarray):
-                    processed_view["camera_poses"] = torch.from_numpy(camera_poses)[
-                        None
-                    ]
+                    processed_view["camera_poses"] = torch.from_numpy(camera_poses)[None]
                 else:
                     raise ValueError(
                         f"Unsupported camera_poses format: {type(camera_poses)}. Expected tuple (quats, trans) or matrix (tensor/array)."

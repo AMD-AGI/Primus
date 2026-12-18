@@ -7,9 +7,15 @@ from typing import Any
 import torch
 from box import Box
 
-from primus.backends.vision.mapanything.utils.wai.core import get_frame_index, load_data, load_frame
+from primus.backends.vision.mapanything.utils.wai.core import (
+    get_frame_index,
+    load_data,
+    load_frame,
+)
 from primus.backends.vision.mapanything.utils.wai.ops import stack
-from primus.backends.vision.mapanything.utils.wai.scene_frame import get_scene_frame_names
+from primus.backends.vision.mapanything.utils.wai.scene_frame import (
+    get_scene_frame_names,
+)
 
 
 class BasicSceneframeDataset(torch.utils.data.Dataset):
@@ -76,9 +82,7 @@ class BasicSceneframeDataset(torch.utils.data.Dataset):
 
         return scene_data
 
-    def _load_scene_frame(
-        self, scene_name: str, frame_name: str | float
-    ) -> dict[str, Any]:
+    def _load_scene_frame(self, scene_name: str, frame_name: str | float) -> dict[str, Any]:
         """
         Load data for a specific frame from a specific scene.
 

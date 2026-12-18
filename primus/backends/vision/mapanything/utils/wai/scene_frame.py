@@ -40,9 +40,7 @@ def get_scene_frame_names(
     Returns:
         A dictionary mapping scene names to their respective frame names.
     """
-    scene_frames_fn = (
-        cfg.get("scene_frames_fn") if scene_frames_fn is None else scene_frames_fn
-    )
+    scene_frames_fn = cfg.get("scene_frames_fn") if scene_frames_fn is None else scene_frames_fn
     scene_frame_names = None
     if scene_frames_fn is not None:
         # load scene_frames based on scene_frame file
@@ -51,9 +49,7 @@ def get_scene_frame_names(
     scene_names = get_scene_names(
         cfg,
         root=root,
-        scene_names=(
-            list(scene_frame_names.keys()) if scene_frame_names is not None else None
-        ),
+        scene_names=(list(scene_frame_names.keys()) if scene_frame_names is not None else None),
     )
     scene_frame_names = _resolve_scene_frame_names(
         cfg,
@@ -108,9 +104,7 @@ def get_scene_names(
             scene_names = scene_filters[0]
         else:
             # List all subdirectories in the root as scenes
-            scene_names = sorted(
-                [entry.name for entry in os.scandir(root) if entry.is_dir()]
-            )
+            scene_names = sorted([entry.name for entry in os.scandir(root) if entry.is_dir()])
     # Filter scenes based on scene_filters
     scene_names = _filter_scenes(root, scene_names, cfg.get("scene_filters"))
 
@@ -146,9 +140,7 @@ def _filter_scenes(
                     scene_names = scene_names[scene_filter[0] : scene_filter[1]]
                 elif len(scene_filter) == 3:
                     # start/end/step
-                    scene_names = scene_names[
-                        scene_filter[0] : scene_filter[1] : scene_filter[2]
-                    ]
+                    scene_names = scene_names[scene_filter[0] : scene_filter[1] : scene_filter[2]]
                 else:
                     # omegaconf conversion issue (converts strings to integers whenever possible)
                     if str(scene_filter[0]) in scene_names:
@@ -163,29 +155,21 @@ def _filter_scenes(
                 if set(scene_filter).issubset(set(scene_names)):
                     scene_names = list(scene_filter)
                 else:
-                    logger.warning(
-                        f"Scene(s) not available: {set(scene_filter) - set(scene_names)}"
-                    )
+                    logger.warning(f"Scene(s) not available: {set(scene_filter) - set(scene_names)}")
                     scene_names = list(set(scene_names) & set(scene_filter))
             else:
-                raise TypeError(
-                    f"Scene filter type not supported: {type(scene_filter)}"
-                )
+                raise TypeError(f"Scene filter type not supported: {type(scene_filter)}")
 
         elif isinstance(scene_filter, dict):
             # reserved key words
             if modality := scene_filter.get("exists"):
                 scene_names = [
-                    scene_name
-                    for scene_name in scene_names
-                    if Path(root, scene_name, modality).exists()
+                    scene_name for scene_name in scene_names if Path(root, scene_name, modality).exists()
                 ]
 
             elif modality := scene_filter.get("exists_not"):
                 scene_names = [
-                    scene_name
-                    for scene_name in scene_names
-                    if not Path(root, scene_name, modality).exists()
+                    scene_name for scene_name in scene_names if not Path(root, scene_name, modality).exists()
                 ]
 
             elif process_filter := scene_filter.get("process_state"):
@@ -233,11 +217,7 @@ def _filter_scenes(
 
         elif isinstance(scene_filter, str):
             # regex
-            scene_names = [
-                scene_name
-                for scene_name in scene_names
-                if re.fullmatch(scene_filter, scene_name)
-            ]
+            scene_names = [scene_name for scene_name in scene_names if re.fullmatch(scene_filter, scene_name)]
         else:
             raise ValueError(f"Scene filter not supported: {scene_filter}")
 
@@ -254,14 +234,8 @@ def _resolve_scene_frames_fn(scene_frames_fn: str) -> dict[str, list[str] | None
     if isinstance(scene_frames_list, (list, tuple)):
         for entry in scene_frames_list:
             if isinstance(entry, (tuple, list)):
-                if (
-                    (len(entry) != 2)
-                    or (not isinstance(entry[0], str))
-                    or (not isinstance(entry[1], list))
-                ):
-                    raise NotImplementedError(
-                        "Only supports lists of [<scene_name>, [frame_names]]"
-                    )
+                if (len(entry) != 2) or (not isinstance(entry[0], str)) or (not isinstance(entry[1], list)):
+                    raise NotImplementedError("Only supports lists of [<scene_name>, [frame_names]]")
                 scene_frame_names[entry[0]] = entry[1]
             elif isinstance(entry, str):
                 scene_frame_names[entry] = None
@@ -302,16 +276,12 @@ def _resolve_scene_frame_names(
     root = cfg.get("root") if root is None else root
     if scene_frame_names is not None:
         # restrict to the additional scene-level prefiltering
-        scene_frame_names = {
-            scene_name: scene_frame_names[scene_name] for scene_name in scene_names
-        }
+        scene_frame_names = {scene_name: scene_frame_names[scene_name] for scene_name in scene_names}
         # dict already loaded, apply additional filters
         for scene_name, frame_names in scene_frame_names.items():
             if frame_names is None:
                 scene_meta = _load_scene_meta(
-                    Path(
-                        root, scene_name, cfg.get("scene_meta_path", "scene_meta.json")
-                    )
+                    Path(root, scene_name, cfg.get("scene_meta_path", "scene_meta.json"))
                 )
                 frame_names = [frame["frame_name"] for frame in scene_meta["frames"]]
                 # TODO: add some logic for video keyframes
@@ -331,9 +301,7 @@ def _resolve_scene_frame_names(
                     keyframes = True
             if keyframes:
                 frame_names = [frame["frame_name"] for frame in scene_meta["frames"]]
-            frame_names = _filter_frame_names(
-                root, frame_names, scene_name, cfg.get("frame_filters")
-            )
+            frame_names = _filter_frame_names(root, frame_names, scene_name, cfg.get("frame_filters"))
             scene_frame_names[scene_name] = frame_names
     return scene_frame_names
 
@@ -365,18 +333,14 @@ def _filter_frame_names(
 
                 elif len(frame_filter) == 3:
                     # start/end/step
-                    frame_names = frame_names[
-                        frame_filter[0] : frame_filter[1] : frame_filter[2]
-                    ]
+                    frame_names = frame_names[frame_filter[0] : frame_filter[1] : frame_filter[2]]
 
                 else:
                     raise ValueError(
                         "frame_filter format [start_idx, end_idx] or [start_idx, end_idx,step_size]"
                     )
             else:
-                raise TypeError(
-                    f"frame_filter[0] type not supported: {type(frame_filter[0])}"
-                )
+                raise TypeError(f"frame_filter[0] type not supported: {type(frame_filter[0])}")
 
         elif isinstance(frame_filter, str):
             # reserved key words
@@ -397,11 +361,7 @@ def _filter_frame_names(
                 ]
 
             else:  # general regex
-                frame_names = [
-                    frame_name
-                    for frame_name in frame_names
-                    if re.match(frame_filter, frame_name)
-                ]
+                frame_names = [frame_name for frame_name in frame_names if re.match(frame_filter, frame_name)]
 
         else:
             raise ValueError(f"frame_filter type not supported: {type(frame_filter)}")

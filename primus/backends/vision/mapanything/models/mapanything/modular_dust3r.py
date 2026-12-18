@@ -9,8 +9,7 @@ from typing import Callable, Dict
 
 import torch
 import torch.nn as nn
-
-from uniception.models.encoders import encoder_factory, ViTEncoderInput
+from uniception.models.encoders import ViTEncoderInput, encoder_factory
 from uniception.models.info_sharing.alternating_attention_transformer import (
     MultiViewAlternatingAttentionTransformer,
     MultiViewAlternatingAttentionTransformerIFR,
@@ -35,9 +34,7 @@ from uniception.models.prediction_heads.dpt import DPTFeature, DPTRegressionProc
 from uniception.models.prediction_heads.linear import LinearFeature
 
 # Enable TF32 precision if supported (for GPU >= Ampere and PyTorch >= 1.12)
-if hasattr(torch.backends.cuda, "matmul") and hasattr(
-    torch.backends.cuda.matmul, "allow_tf32"
-):
+if hasattr(torch.backends.cuda, "matmul") and hasattr(torch.backends.cuda.matmul, "allow_tf32"):
     torch.backends.cuda.matmul.allow_tf32 = True
 
 
@@ -118,9 +115,7 @@ class ModularDUSt3R(nn.Module):
                     print(f"RoPE frequency: {rope_freq}")
                     self.custom_positional_encoding = RoPE2D(freq=rope_freq)
                 else:
-                    raise ValueError(
-                        f"Invalid custom_positional_encoding: {custom_positional_encoding}."
-                    )
+                    raise ValueError(f"Invalid custom_positional_encoding: {custom_positional_encoding}.")
             elif isinstance(custom_positional_encoding, Callable):
                 print(
                     "Using callable function as custom positional encoding for multi-view cross attention transformer."
@@ -130,25 +125,17 @@ class ModularDUSt3R(nn.Module):
             self.custom_positional_encoding = None
 
         # Add dependencies to info_sharing_config
-        info_sharing_config["module_args"]["input_embed_dim"] = (
-            self.encoder.enc_embed_dim
-        )
-        info_sharing_config["module_args"]["custom_positional_encoding"] = (
-            self.custom_positional_encoding
-        )
+        info_sharing_config["module_args"]["input_embed_dim"] = self.encoder.enc_embed_dim
+        info_sharing_config["module_args"]["custom_positional_encoding"] = self.custom_positional_encoding
 
         # Initialize Multi-View Transformer
         if self.info_sharing_return_type == "no_intermediate_features":
             # Returns only normalized last layer features
             # Initialize multi-view transformer based on type
             if self.info_sharing_type == "cross_attention":
-                self.info_sharing = MultiViewCrossAttentionTransformer(
-                    **info_sharing_config["module_args"]
-                )
+                self.info_sharing = MultiViewCrossAttentionTransformer(**info_sharing_config["module_args"])
             elif self.info_sharing_type == "global_attention":
-                self.info_sharing = MultiViewGlobalAttentionTransformer(
-                    **info_sharing_config["module_args"]
-                )
+                self.info_sharing = MultiViewGlobalAttentionTransformer(**info_sharing_config["module_args"])
             elif self.info_sharing_type == "alternating_attention":
                 self.info_sharing = MultiViewAlternatingAttentionTransformer(
                     **info_sharing_config["module_args"]
@@ -193,21 +180,17 @@ class ModularDUSt3R(nn.Module):
         # Add dependencies to prediction head config
         pred_head_config["feature_head"]["patch_size"] = self.encoder.patch_size
         if self.pred_head_type == "linear":
-            pred_head_config["feature_head"]["input_feature_dim"] = (
-                self.info_sharing.dim
-            )
+            pred_head_config["feature_head"]["input_feature_dim"] = self.info_sharing.dim
         elif self.pred_head_type == "dpt":
             if self.use_encoder_features_for_dpt:
-                pred_head_config["feature_head"]["input_feature_dims"] = [
-                    self.encoder.enc_embed_dim
-                ] + [self.info_sharing.dim] * 3
-            else:
-                pred_head_config["feature_head"]["input_feature_dims"] = [
+                pred_head_config["feature_head"]["input_feature_dims"] = [self.encoder.enc_embed_dim] + [
                     self.info_sharing.dim
-                ] * 4
-            pred_head_config["regressor_head"]["input_feature_dim"] = pred_head_config[
-                "feature_head"
-            ]["feature_dim"]
+                ] * 3
+            else:
+                pred_head_config["feature_head"]["input_feature_dims"] = [self.info_sharing.dim] * 4
+            pred_head_config["regressor_head"]["input_feature_dim"] = pred_head_config["feature_head"][
+                "feature_dim"
+            ]
         else:
             raise ValueError(
                 f"Invalid pred_head_type: {self.pred_head_type}. Valid options: ['linear', 'dpt']"
@@ -222,15 +205,11 @@ class ModularDUSt3R(nn.Module):
         elif self.pred_head_type == "dpt":
             # Initialize Prediction Head 1
             self.dpt_feature_head1 = DPTFeature(**pred_head_config["feature_head"])
-            self.dpt_regressor_head1 = DPTRegressionProcessor(
-                **pred_head_config["regressor_head"]
-            )
+            self.dpt_regressor_head1 = DPTRegressionProcessor(**pred_head_config["regressor_head"])
             self.head1 = nn.Sequential(self.dpt_feature_head1, self.dpt_regressor_head1)
             # Initialize Prediction Head 2
             self.dpt_feature_head2 = DPTFeature(**pred_head_config["feature_head"])
-            self.dpt_regressor_head2 = DPTRegressionProcessor(
-                **pred_head_config["regressor_head"]
-            )
+            self.dpt_regressor_head2 = DPTRegressionProcessor(**pred_head_config["regressor_head"])
             self.head2 = nn.Sequential(self.dpt_feature_head2, self.dpt_regressor_head2)
         else:
             raise ValueError(
@@ -249,9 +228,7 @@ class ModularDUSt3R(nn.Module):
         # Load pretrained weights
         if self.pretrained_checkpoint_path is not None:
             if not self.load_specific_pretrained_submodules:
-                print(
-                    f"Loading pretrained weights from {self.pretrained_checkpoint_path} ..."
-                )
+                print(f"Loading pretrained weights from {self.pretrained_checkpoint_path} ...")
                 ckpt = torch.load(self.pretrained_checkpoint_path, weights_only=False)
                 print(self.load_state_dict(ckpt["model"]))
             else:
@@ -299,9 +276,7 @@ class ModularDUSt3R(nn.Module):
             raise ValueError(
                 f"Invalid data_norm_type: {view1['data_norm_type']}. Should be either a list with all same values or a string."
             )
-        feat1, feat2 = self._encode_image_pairs(
-            img1, img2, data_norm_type=data_norm_type
-        )
+        feat1, feat2 = self._encode_image_pairs(img1, img2, data_norm_type=data_norm_type)
 
         return feat1, feat2
 
@@ -373,49 +348,29 @@ class ModularDUSt3R(nn.Module):
                 info_sharing_outputs = {
                     "1": [
                         feat1.float(),
-                        intermediate_info_sharing_multi_view_feat[0]
-                        .features[0]
-                        .float(),
-                        intermediate_info_sharing_multi_view_feat[1]
-                        .features[0]
-                        .float(),
+                        intermediate_info_sharing_multi_view_feat[0].features[0].float(),
+                        intermediate_info_sharing_multi_view_feat[1].features[0].float(),
                         final_info_sharing_multi_view_feat.features[0].float(),
                     ],
                     "2": [
                         feat2.float(),
-                        intermediate_info_sharing_multi_view_feat[0]
-                        .features[1]
-                        .float(),
-                        intermediate_info_sharing_multi_view_feat[1]
-                        .features[1]
-                        .float(),
+                        intermediate_info_sharing_multi_view_feat[0].features[1].float(),
+                        intermediate_info_sharing_multi_view_feat[1].features[1].float(),
                         final_info_sharing_multi_view_feat.features[1].float(),
                     ],
                 }
             else:
                 info_sharing_outputs = {
                     "1": [
-                        intermediate_info_sharing_multi_view_feat[0]
-                        .features[0]
-                        .float(),
-                        intermediate_info_sharing_multi_view_feat[1]
-                        .features[0]
-                        .float(),
-                        intermediate_info_sharing_multi_view_feat[2]
-                        .features[0]
-                        .float(),
+                        intermediate_info_sharing_multi_view_feat[0].features[0].float(),
+                        intermediate_info_sharing_multi_view_feat[1].features[0].float(),
+                        intermediate_info_sharing_multi_view_feat[2].features[0].float(),
                         final_info_sharing_multi_view_feat.features[0].float(),
                     ],
                     "2": [
-                        intermediate_info_sharing_multi_view_feat[0]
-                        .features[1]
-                        .float(),
-                        intermediate_info_sharing_multi_view_feat[1]
-                        .features[1]
-                        .float(),
-                        intermediate_info_sharing_multi_view_feat[2]
-                        .features[1]
-                        .float(),
+                        intermediate_info_sharing_multi_view_feat[0].features[1].float(),
+                        intermediate_info_sharing_multi_view_feat[1].features[1].float(),
+                        intermediate_info_sharing_multi_view_feat[2].features[1].float(),
                         final_info_sharing_multi_view_feat.features[1].float(),
                     ],
                 }
@@ -452,12 +407,8 @@ class ModularDUSt3R(nn.Module):
                 raise ValueError(f"Invalid scene_rep_type: {self.scene_rep_type}.")
 
             # Reshape confidence to (B, H, W, 1)
-            output_conf1 = (
-                final_output1.confidence.permute(0, 2, 3, 1).squeeze(-1).contiguous()
-            )
-            output_conf2 = (
-                final_output2.confidence.permute(0, 2, 3, 1).squeeze(-1).contiguous()
-            )
+            output_conf1 = final_output1.confidence.permute(0, 2, 3, 1).squeeze(-1).contiguous()
+            output_conf2 = final_output2.confidence.permute(0, 2, 3, 1).squeeze(-1).contiguous()
 
             # Convert outputs to dictionary
             res1 = {

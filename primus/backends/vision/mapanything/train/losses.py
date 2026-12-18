@@ -28,9 +28,7 @@ from primus.backends.vision.mapanything.utils.geometry import (
 )
 
 
-def get_loss_terms_and_details(
-    losses_dict, valid_masks, self_name, n_views, flatten_across_image_only
-):
+def get_loss_terms_and_details(losses_dict, valid_masks, self_name, n_views, flatten_across_image_only):
     """
     Helper function to generate loss terms and details for different loss types.
 
@@ -75,15 +73,11 @@ def get_loss_terms_and_details(
                 if values_after_masking.numel() > 0:
                     view_loss_detail = float(values_after_masking.mean())
                     if view_loss_detail > 0:
-                        details[f"{self_name}_{loss_type}_view{i + 1}"] = (
-                            view_loss_detail
-                        )
+                        details[f"{self_name}_{loss_type}_view{i + 1}"] = view_loss_detail
                         view_loss_details.append(view_loss_detail)
             # Add average across views
             if len(view_loss_details) > 0:
-                details[f"{self_name}_{loss_type}_avg"] = sum(view_loss_details) / len(
-                    view_loss_details
-                )
+                details[f"{self_name}_{loss_type}_avg"] = sum(view_loss_details) / len(view_loss_details)
         else:
             # Handle single tensor losses
             if values is not None:
@@ -136,16 +130,10 @@ def compute_normal_loss(points, gt_points, mask):
         gt_points[..., 1:, :-1, :],
         gt_points[..., 1:, 1:, :],
     )
-    gt_upxleft = torch.cross(
-        gt_rightup - gt_rightdown, gt_leftdown - gt_rightdown, dim=-1
-    )
-    gt_leftxdown = torch.cross(
-        gt_leftup - gt_rightup, gt_rightdown - gt_rightup, dim=-1
-    )
+    gt_upxleft = torch.cross(gt_rightup - gt_rightdown, gt_leftdown - gt_rightdown, dim=-1)
+    gt_leftxdown = torch.cross(gt_leftup - gt_rightup, gt_rightdown - gt_rightup, dim=-1)
     gt_downxright = torch.cross(gt_leftdown - gt_leftup, gt_rightup - gt_leftup, dim=-1)
-    gt_rightxup = torch.cross(
-        gt_rightdown - gt_leftdown, gt_leftup - gt_leftdown, dim=-1
-    )
+    gt_rightxup = torch.cross(gt_rightdown - gt_leftdown, gt_leftup - gt_leftdown, dim=-1)
 
     mask_leftup, mask_rightup, mask_leftdown, mask_rightdown = (
         mask[..., :-1, :-1],
@@ -308,9 +296,7 @@ class LLoss(BaseCriterion):
     "L-norm loss"
 
     def forward(self, a, b, **kwargs):
-        assert a.shape == b.shape and a.ndim >= 2 and 1 <= a.shape[-1] <= 4, (
-            f"Bad shape = {a.shape}"
-        )
+        assert a.shape == b.shape and a.ndim >= 2 and 1 <= a.shape[-1] <= 4, f"Bad shape = {a.shape}"
         dist = self.distance(a, b, **kwargs)
         assert dist.ndim == a.ndim - 1  # one dimension less
         if self.reduction == "none":
@@ -350,9 +336,7 @@ class GenericLLoss(LLoss):
             # Euclidean (L2 norm) distance
             return torch.norm(a - b, dim=-1)
         else:
-            raise ValueError(
-                f"Unsupported loss type: {loss_type}. Supported types are 'l1' and 'l2'."
-            )
+            raise ValueError(f"Unsupported loss type: {loss_type}. Supported types are 'l1' and 'l2'.")
 
 
 class FactoredLLoss(LLoss):
@@ -464,9 +448,7 @@ class Criterion(nn.Module):
 
     def __init__(self, criterion=None):
         super().__init__()
-        assert isinstance(criterion, BaseCriterion), (
-            f"{criterion} is not a proper criterion!"
-        )
+        assert isinstance(criterion, BaseCriterion), f"{criterion} is not a proper criterion!"
         self.criterion = copy(criterion)
 
     def get_name(self):
@@ -753,9 +735,7 @@ class ConfLoss(MultiLoss):
                 and self.pixel_loss.flatten_across_image_only
             ):
                 # Reshape confidence to match the flattened dimensions
-                conf_reshaped = preds[view_idx]["conf"].view(
-                    preds[view_idx]["conf"].shape[0], -1
-                )
+                conf_reshaped = preds[view_idx]["conf"].view(preds[view_idx]["conf"].shape[0], -1)
                 conf, log_conf = self.get_conf_log(conf_reshaped[msk])
                 loss = loss[msk]
             else:
@@ -770,27 +750,16 @@ class ConfLoss(MultiLoss):
                 total_loss = total_loss + conf_loss
 
                 # Store details
-                conf_loss_details[
-                    f"{self_name}_{rep_type}_conf_loss_view{view_idx + 1}"
-                ] = float(conf_loss)
+                conf_loss_details[f"{self_name}_{rep_type}_conf_loss_view{view_idx + 1}"] = float(conf_loss)
 
                 # Initialize or update running average directly
                 avg_key = f"{self_name}_{rep_type}_conf_loss_avg"
                 if avg_key not in conf_loss_details:
                     conf_loss_details[avg_key] = float(conf_loss)
-                    running_avg_dict[
-                        f"{self_name}_{rep_type}_conf_loss_valid_views"
-                    ] = 1
+                    running_avg_dict[f"{self_name}_{rep_type}_conf_loss_valid_views"] = 1
                 else:
-                    valid_views = (
-                        running_avg_dict[
-                            f"{self_name}_{rep_type}_conf_loss_valid_views"
-                        ]
-                        + 1
-                    )
-                    running_avg_dict[
-                        f"{self_name}_{rep_type}_conf_loss_valid_views"
-                    ] = valid_views
+                    valid_views = running_avg_dict[f"{self_name}_{rep_type}_conf_loss_valid_views"] + 1
+                    running_avg_dict[f"{self_name}_{rep_type}_conf_loss_valid_views"] = valid_views
                     conf_loss_details[avg_key] += (
                         float(conf_loss) - conf_loss_details[avg_key]
                     ) / valid_views
@@ -866,14 +835,10 @@ class ExcludeTopNPercentPixelLoss(MultiLoss):
         num_keep = (num_valid * bottom_n_percent / 100).long()
 
         # Create a mask for the bottom n% elements
-        keep_mask = torch.arange(N, device=tensor.device).unsqueeze(
-            0
-        ) < num_keep.unsqueeze(1)
+        keep_mask = torch.arange(N, device=tensor.device).unsqueeze(0) < num_keep.unsqueeze(1)
 
         # Create a tensor with inf where mask is False
-        masked_tensor = torch.where(
-            mask, tensor, torch.tensor(float("inf"), device=tensor.device)
-        )
+        masked_tensor = torch.where(mask, tensor, torch.tensor(float("inf"), device=tensor.device))
 
         # Sort the masked tensor along the N dimension
         sorted_tensor, _ = torch.sort(masked_tensor, dim=1, descending=False)
@@ -955,22 +920,16 @@ class ExcludeTopNPercentPixelLoss(MultiLoss):
                 avg_key = f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_loss_avg"
                 if avg_key not in loss_details:
                     loss_details[avg_key] = float(view_loss)
-                    running_avg_dict[
-                        f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"
-                    ] = 1
+                    running_avg_dict[f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"] = 1
                 else:
                     valid_views = (
-                        running_avg_dict[
-                            f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"
-                        ]
+                        running_avg_dict[f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"]
                         + 1
                     )
-                    running_avg_dict[
-                        f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"
-                    ] = valid_views
-                    loss_details[avg_key] += (
-                        float(view_loss) - loss_details[avg_key]
-                    ) / valid_views
+                    running_avg_dict[f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"] = (
+                        valid_views
+                    )
+                    loss_details[avg_key] += (float(view_loss) - loss_details[avg_key]) / valid_views
 
         # Add unmodified losses for sets not in selected_losses
         for idx, (loss, msk, rep_type) in enumerate(losses):
@@ -1024,12 +983,8 @@ class ConfAndExcludeTopNPercentPixelLoss(MultiLoss):
         self.top_n_percent = top_n_percent
         self.bottom_n_percent = 100 - top_n_percent
         self.apply_to_real_data_only = apply_to_real_data_only
-        self.conf_loss_set_indices = (
-            [0] if conf_loss_set_indices is None else conf_loss_set_indices
-        )
-        self.exclude_loss_set_indices = (
-            [1] if exclude_loss_set_indices is None else exclude_loss_set_indices
-        )
+        self.conf_loss_set_indices = [0] if conf_loss_set_indices is None else conf_loss_set_indices
+        self.exclude_loss_set_indices = [1] if exclude_loss_set_indices is None else exclude_loss_set_indices
 
     def get_name(self):
         return f"ConfAndExcludeTopNPercentPixelLoss({self.pixel_loss})"
@@ -1050,14 +1005,10 @@ class ConfAndExcludeTopNPercentPixelLoss(MultiLoss):
         num_keep = (num_valid * bottom_n_percent / 100).long()
 
         # Create a mask for the bottom n% elements
-        keep_mask = torch.arange(N, device=tensor.device).unsqueeze(
-            0
-        ) < num_keep.unsqueeze(1)
+        keep_mask = torch.arange(N, device=tensor.device).unsqueeze(0) < num_keep.unsqueeze(1)
 
         # Create a tensor with inf where mask is False
-        masked_tensor = torch.where(
-            mask, tensor, torch.tensor(float("inf"), device=tensor.device)
-        )
+        masked_tensor = torch.where(mask, tensor, torch.tensor(float("inf"), device=tensor.device))
 
         # Sort the masked tensor along the N dimension
         sorted_tensor, _ = torch.sort(masked_tensor, dim=1, descending=False)
@@ -1110,9 +1061,7 @@ class ConfAndExcludeTopNPercentPixelLoss(MultiLoss):
                 and self.pixel_loss.flatten_across_image_only
             ):
                 # Reshape confidence to match the flattened dimensions
-                conf_reshaped = preds[view_idx]["conf"].view(
-                    preds[view_idx]["conf"].shape[0], -1
-                )
+                conf_reshaped = preds[view_idx]["conf"].view(preds[view_idx]["conf"].shape[0], -1)
                 conf, log_conf = self.get_conf_log(conf_reshaped[msk])
                 loss = loss[msk]
             else:
@@ -1127,30 +1076,17 @@ class ConfAndExcludeTopNPercentPixelLoss(MultiLoss):
                 total_loss = total_loss + conf_loss
 
                 # Store details
-                loss_details[f"{self_name}_{rep_type}_conf_loss_view{view_idx + 1}"] = (
-                    float(conf_loss)
-                )
+                loss_details[f"{self_name}_{rep_type}_conf_loss_view{view_idx + 1}"] = float(conf_loss)
 
                 # Initialize or update running average directly
                 avg_key = f"{self_name}_{rep_type}_conf_loss_avg"
                 if avg_key not in loss_details:
                     loss_details[avg_key] = float(conf_loss)
-                    running_avg_dict[
-                        f"{self_name}_{rep_type}_conf_loss_valid_views"
-                    ] = 1
+                    running_avg_dict[f"{self_name}_{rep_type}_conf_loss_valid_views"] = 1
                 else:
-                    valid_views = (
-                        running_avg_dict[
-                            f"{self_name}_{rep_type}_conf_loss_valid_views"
-                        ]
-                        + 1
-                    )
-                    running_avg_dict[
-                        f"{self_name}_{rep_type}_conf_loss_valid_views"
-                    ] = valid_views
-                    loss_details[avg_key] += (
-                        float(conf_loss) - loss_details[avg_key]
-                    ) / valid_views
+                    valid_views = running_avg_dict[f"{self_name}_{rep_type}_conf_loss_valid_views"] + 1
+                    running_avg_dict[f"{self_name}_{rep_type}_conf_loss_valid_views"] = valid_views
+                    loss_details[avg_key] += (float(conf_loss) - loss_details[avg_key]) / valid_views
 
         # Process selected losses with top N percent exclusion
         for loss_idx, (loss, msk, rep_type) in enumerate(exclude_selected_losses):
@@ -1204,22 +1140,16 @@ class ConfAndExcludeTopNPercentPixelLoss(MultiLoss):
                 avg_key = f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_loss_avg"
                 if avg_key not in loss_details:
                     loss_details[avg_key] = float(view_loss)
-                    running_avg_dict[
-                        f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"
-                    ] = 1
+                    running_avg_dict[f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"] = 1
                 else:
                     valid_views = (
-                        running_avg_dict[
-                            f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"
-                        ]
+                        running_avg_dict[f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"]
                         + 1
                     )
-                    running_avg_dict[
-                        f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"
-                    ] = valid_views
-                    loss_details[avg_key] += (
-                        float(view_loss) - loss_details[avg_key]
-                    ) / valid_views
+                    running_avg_dict[f"{self_name}_{rep_type}_bot{self.bottom_n_percent}%_valid_views"] = (
+                        valid_views
+                    )
+                    loss_details[avg_key] += (float(view_loss) - loss_details[avg_key]) / valid_views
 
         # Add unmodified losses for sets not processed with either confidence or exclusion
         all_processed_indices = conf_processed_indices.union(exclude_processed_indices)
@@ -1302,9 +1232,7 @@ class Regr3D(Criterion, MultiLoss):
 
         # Process ground truth points and valid masks
         for view_idx in range(n_views):
-            no_norm_gt_pts.append(
-                geotrf(in_camera0, batch[view_idx]["pts3d"])
-            )  # B,H,W,3
+            no_norm_gt_pts.append(geotrf(in_camera0, batch[view_idx]["pts3d"]))  # B,H,W,3
             valid_masks.append(batch[view_idx]["valid_mask"].clone())
 
         if dist_clip is not None:
@@ -1334,9 +1262,7 @@ class Regr3D(Criterion, MultiLoss):
                 # Update metric scale flags
                 metric_scale_mask = batch[0]["is_metric_scale"]
                 for dist in dists_to_cam1:
-                    metric_scale_mask = metric_scale_mask & (
-                        dist.max(dim=-1).values < self.max_metric_scale
-                    )
+                    metric_scale_mask = metric_scale_mask & (dist.max(dim=-1).values < self.max_metric_scale)
 
                 for view_idx in range(n_views):
                     batch[view_idx]["is_metric_scale"] = metric_scale_mask
@@ -1360,9 +1286,7 @@ class Regr3D(Criterion, MultiLoss):
                 pr_pts[i][non_metric_scale_mask] = normalized_pr_pts[i]
         elif non_metric_scale_mask.any():
             for i in range(n_views):
-                pr_pts[i][non_metric_scale_mask] = no_norm_pr_pts[i][
-                    non_metric_scale_mask
-                ]
+                pr_pts[i][non_metric_scale_mask] = no_norm_pr_pts[i][non_metric_scale_mask]
 
         if self.norm_mode and not self.gt_scale:
             gt_normalization_output = normalize_multiple_pointclouds(
@@ -1373,15 +1297,12 @@ class Regr3D(Criterion, MultiLoss):
             for i in range(n_views):
                 gt_pts[i] = normalized_gt_pts[i]
                 pr_pts[i][~non_metric_scale_mask] = (
-                    no_norm_pr_pts[i][~non_metric_scale_mask]
-                    / norm_factor[~non_metric_scale_mask]
+                    no_norm_pr_pts[i][~non_metric_scale_mask] / norm_factor[~non_metric_scale_mask]
                 )
         elif ~non_metric_scale_mask.any():
             for i in range(n_views):
                 gt_pts[i] = no_norm_gt_pts[i]
-                pr_pts[i][~non_metric_scale_mask] = no_norm_pr_pts[i][
-                    ~non_metric_scale_mask
-                ]
+                pr_pts[i][~non_metric_scale_mask] = no_norm_pr_pts[i][~non_metric_scale_mask]
         else:
             for i in range(n_views):
                 gt_pts[i] = no_norm_gt_pts[i]
@@ -1389,22 +1310,16 @@ class Regr3D(Criterion, MultiLoss):
         # Get ambiguous masks
         ambiguous_masks = []
         for view_idx in range(n_views):
-            ambiguous_masks.append(
-                (~batch[view_idx]["non_ambiguous_mask"]) & (~valid_masks[view_idx])
-            )
+            ambiguous_masks.append((~batch[view_idx]["non_ambiguous_mask"]) & (~valid_masks[view_idx]))
 
         return gt_pts, pr_pts, valid_masks, ambiguous_masks, {}
 
     def compute_loss(self, batch, preds, **kw):
-        gt_pts, pred_pts, masks, ambiguous_masks, monitoring = self.get_all_info(
-            batch, preds, **kw
-        )
+        gt_pts, pred_pts, masks, ambiguous_masks, monitoring = self.get_all_info(batch, preds, **kw)
         n_views = len(batch)
 
         if self.ambiguous_loss_value > 0:
-            assert self.criterion.reduction == "none", (
-                "ambiguous_loss_value should be 0 if no conf loss"
-            )
+            assert self.criterion.reduction == "none", "ambiguous_loss_value should be 0 if no conf loss"
             # Add the ambiguous pixels as "valid" pixels
             masks = [mask | amb_mask for mask, amb_mask in zip(masks, ambiguous_masks)]
 
@@ -1441,9 +1356,7 @@ class Regr3D(Criterion, MultiLoss):
                         details[avg_key] = loss_mean
                         running_avg_dict[f"{self_name}_pts3d_valid_views"] = 1
                     else:
-                        valid_views = (
-                            running_avg_dict[f"{self_name}_pts3d_valid_views"] + 1
-                        )
+                        valid_views = running_avg_dict[f"{self_name}_pts3d_valid_views"] + 1
                         running_avg_dict[f"{self_name}_pts3d_valid_views"] = valid_views
                         details[avg_key] += (loss_mean - details[avg_key]) / valid_views
         else:
@@ -1475,9 +1388,7 @@ class Regr3D(Criterion, MultiLoss):
                         details[avg_key] = loss_mean
                         running_avg_dict[f"{self_name}_pts3d_valid_views"] = 1
                     else:
-                        valid_views = (
-                            running_avg_dict[f"{self_name}_pts3d_valid_views"] + 1
-                        )
+                        valid_views = running_avg_dict[f"{self_name}_pts3d_valid_views"] + 1
                         running_avg_dict[f"{self_name}_pts3d_valid_views"] = valid_views
                         details[avg_key] += (loss_mean - details[avg_key]) / valid_views
 
@@ -1554,9 +1465,9 @@ class PointsPlusScaleRegr3D(Criterion, MultiLoss):
             if "metric_scaling_factor" in preds[i].keys():
                 # Divide by the predicted metric scaling factor to get the raw predicted points, depth_along_ray, and pose_trans
                 # This detaches the predicted metric scaling factor from the geometry based loss
-                curr_view_no_norm_pr_pts = preds[i]["pts3d"] / preds[i][
-                    "metric_scaling_factor"
-                ].unsqueeze(-1).unsqueeze(-1)
+                curr_view_no_norm_pr_pts = preds[i]["pts3d"] / preds[i]["metric_scaling_factor"].unsqueeze(
+                    -1
+                ).unsqueeze(-1)
             else:
                 curr_view_no_norm_pr_pts = preds[i]["pts3d"]
             no_norm_pr_pts.append(curr_view_no_norm_pr_pts)
@@ -1564,17 +1475,12 @@ class PointsPlusScaleRegr3D(Criterion, MultiLoss):
             # Get the predicted metric scale points
             if "metric_scaling_factor" in preds[i].keys():
                 # Detach the raw predicted points so that the scale loss is only applied to the scaling factor
-                curr_view_metric_pr_pts_to_compute_scale = (
-                    curr_view_no_norm_pr_pts.detach()
-                    * preds[i]["metric_scaling_factor"].unsqueeze(-1).unsqueeze(-1)
-                )
+                curr_view_metric_pr_pts_to_compute_scale = curr_view_no_norm_pr_pts.detach() * preds[i][
+                    "metric_scaling_factor"
+                ].unsqueeze(-1).unsqueeze(-1)
             else:
-                curr_view_metric_pr_pts_to_compute_scale = (
-                    curr_view_no_norm_pr_pts.clone()
-                )
-            metric_pr_pts_to_compute_scale.append(
-                curr_view_metric_pr_pts_to_compute_scale
-            )
+                curr_view_metric_pr_pts_to_compute_scale = curr_view_no_norm_pr_pts.clone()
+            metric_pr_pts_to_compute_scale.append(curr_view_metric_pr_pts_to_compute_scale)
 
         if dist_clip is not None:
             # Points that are too far-away == invalid
@@ -1639,9 +1545,7 @@ class PointsPlusScaleRegr3D(Criterion, MultiLoss):
         # Get ambiguous masks
         ambiguous_masks = []
         for i in range(n_views):
-            ambiguous_masks.append(
-                (~batch[i]["non_ambiguous_mask"]) & (~valid_masks[i])
-            )
+            ambiguous_masks.append((~batch[i]["non_ambiguous_mask"]) & (~valid_masks[i]))
 
         # Pack into info dicts
         gt_info = []
@@ -1679,14 +1583,9 @@ class PointsPlusScaleRegr3D(Criterion, MultiLoss):
         n_views = len(batch)
 
         if self.ambiguous_loss_value > 0:
-            assert self.criterion.reduction == "none", (
-                "ambiguous_loss_value should be 0 if no conf loss"
-            )
+            assert self.criterion.reduction == "none", "ambiguous_loss_value should be 0 if no conf loss"
             # Add the ambiguous pixel as "valid" pixels...
-            valid_masks = [
-                mask | ambig_mask
-                for mask, ambig_mask in zip(valid_masks, ambiguous_masks)
-            ]
+            valid_masks = [mask | ambig_mask for mask, ambig_mask in zip(valid_masks, ambiguous_masks)]
 
         pts3d_losses = []
 
@@ -1734,9 +1633,7 @@ class PointsPlusScaleRegr3D(Criterion, MultiLoss):
                 gt_metric_norm_factor = apply_log_to_norm(gt_metric_norm_factor)
                 pr_metric_norm_factor = apply_log_to_norm(pr_metric_norm_factor)
             scale_loss = (
-                self.criterion(
-                    pr_metric_norm_factor, gt_metric_norm_factor, factor="scale"
-                )
+                self.criterion(pr_metric_norm_factor, gt_metric_norm_factor, factor="scale")
                 * self.scale_loss_weight
             )
         else:
@@ -1795,9 +1692,7 @@ class NormalGMLoss(MultiLoss):
         super().__init__()
         self.norm_predictions = norm_predictions
         self.norm_mode = norm_mode
-        self.apply_normal_and_gm_loss_to_synthetic_data_only = (
-            apply_normal_and_gm_loss_to_synthetic_data_only
-        )
+        self.apply_normal_and_gm_loss_to_synthetic_data_only = apply_normal_and_gm_loss_to_synthetic_data_only
 
     def get_all_info(self, batch, preds, dist_clip=None):
         """
@@ -1805,9 +1700,7 @@ class NormalGMLoss(MultiLoss):
         Returns all quantities normalized.
         """
         n_views = len(batch)
-        assert n_views == 1, (
-            "Normal & Gradient Matching Loss Class only supports 1 view"
-        )
+        assert n_views == 1, "Normal & Gradient Matching Loss Class only supports 1 view"
 
         # Everything is normalized w.r.t. camera of view1
         in_camera1 = closed_form_pose_inverse(batch[0]["camera_pose"])
@@ -1827,9 +1720,9 @@ class NormalGMLoss(MultiLoss):
             if "metric_scaling_factor" in preds[i].keys():
                 # Divide by the predicted metric scaling factor to get the raw predicted points
                 # This detaches the predicted metric scaling factor from the geometry based loss
-                curr_view_no_norm_pr_pts = preds[i]["pts3d"] / preds[i][
-                    "metric_scaling_factor"
-                ].unsqueeze(-1).unsqueeze(-1)
+                curr_view_no_norm_pr_pts = preds[i]["pts3d"] / preds[i]["metric_scaling_factor"].unsqueeze(
+                    -1
+                ).unsqueeze(-1)
             else:
                 curr_view_no_norm_pr_pts = preds[i]["pts3d"]
             no_norm_pr_pts.append(curr_view_no_norm_pr_pts)
@@ -1875,9 +1768,7 @@ class NormalGMLoss(MultiLoss):
     def compute_loss(self, batch, preds, **kw):
         gt_pts, pred_pts, valid_masks = self.get_all_info(batch, preds, **kw)
         n_views = len(batch)
-        assert n_views == 1, (
-            "Normal & Gradient Matching Loss Class only supports 1 view"
-        )
+        assert n_views == 1, "Normal & Gradient Matching Loss Class only supports 1 view"
 
         normal_losses = []
         gradient_matching_losses = []
@@ -1902,9 +1793,7 @@ class NormalGMLoss(MultiLoss):
                 synthetic_mask = synthetic_mask.expand(
                     -1, pred_depth_z.shape[1], pred_depth_z.shape[2]
                 )  # (B, H, W)
-                valid_mask_for_normal_gm_loss = (
-                    valid_mask_for_normal_gm_loss & synthetic_mask
-                )
+                valid_mask_for_normal_gm_loss = valid_mask_for_normal_gm_loss & synthetic_mask
 
             # Compute the normal loss
             normal_loss = compute_normal_loss(
@@ -1928,21 +1817,15 @@ class NormalGMLoss(MultiLoss):
                     details[normal_avg_key] = float(normal_losses[i])
                     running_avg_dict[f"{self_name}_normal_valid_views"] = 1
                 else:
-                    normal_valid_views = (
-                        running_avg_dict[f"{self_name}_normal_valid_views"] + 1
-                    )
-                    running_avg_dict[f"{self_name}_normal_valid_views"] = (
-                        normal_valid_views
-                    )
+                    normal_valid_views = running_avg_dict[f"{self_name}_normal_valid_views"] + 1
+                    running_avg_dict[f"{self_name}_normal_valid_views"] = normal_valid_views
                     details[normal_avg_key] += (
                         float(normal_losses[i]) - details[normal_avg_key]
                     ) / normal_valid_views
 
             # Gradient Matching loss details
             if float(gradient_matching_loss) > 0:
-                details[f"{self_name}_gradient_matching_view{i + 1}"] = float(
-                    gradient_matching_loss
-                )
+                details[f"{self_name}_gradient_matching_view{i + 1}"] = float(gradient_matching_loss)
                 # For gradient matching loss
                 gm_avg_key = f"{self_name}_gradient_matching_avg"
                 if gm_avg_key not in details:
@@ -2078,14 +1961,10 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
         # Predicted quantities
         if self.convert_predictions_to_view0_frame:
             # Get the camera transform to convert quantities to view0 frame
-            pred_camera0 = torch.eye(4, device=preds[0]["cam_quats"].device).unsqueeze(
-                0
-            )
+            pred_camera0 = torch.eye(4, device=preds[0]["cam_quats"].device).unsqueeze(0)
             batch_size = preds[0]["cam_quats"].shape[0]
             pred_camera0 = pred_camera0.repeat(batch_size, 1, 1)
-            pred_camera0_rot = quaternion_to_rotation_matrix(
-                preds[0]["cam_quats"].clone()
-            )
+            pred_camera0_rot = quaternion_to_rotation_matrix(preds[0]["cam_quats"].clone())
             pred_camera0[..., :3, :3] = pred_camera0_rot
             pred_camera0[..., :3, 3] = preds[0]["cam_trans"].clone()
             pred_in_camera0 = closed_form_pose_inverse(pred_camera0)
@@ -2154,13 +2033,11 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
             if self.convert_predictions_to_view0_frame:
                 # Convert predictions to view0 frame
                 pr_pts3d_in_view0 = geotrf(pred_in_camera0, preds[i]["pts3d"])
-                pr_pose_quats_in_view0, pr_pose_trans_in_view0 = (
-                    transform_pose_using_quats_and_trans_2_to_1(
-                        preds[0]["cam_quats"],
-                        preds[0]["cam_trans"],
-                        preds[i]["cam_quats"],
-                        preds[i]["cam_trans"],
-                    )
+                pr_pose_quats_in_view0, pr_pose_trans_in_view0 = transform_pose_using_quats_and_trans_2_to_1(
+                    preds[0]["cam_quats"],
+                    preds[0]["cam_trans"],
+                    preds[i]["cam_quats"],
+                    preds[i]["cam_trans"],
                 )
                 no_norm_pr_pts.append(pr_pts3d_in_view0)
                 no_norm_pr_pose_trans.append(pr_pose_trans_in_view0)
@@ -2184,16 +2061,12 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 dists_to_cam1 = []
                 for i in range(n_views):
                     dists_to_cam1.append(
-                        torch.where(
-                            valid_masks[i], torch.norm(no_norm_gt_pts[i], dim=-1), 0
-                        ).view(B, -1)
+                        torch.where(valid_masks[i], torch.norm(no_norm_gt_pts[i], dim=-1), 0).view(B, -1)
                     )
 
                 batch[0]["is_metric_scale"] = batch[0]["is_metric_scale"]
                 for dist in dists_to_cam1:
-                    batch[0]["is_metric_scale"] &= (
-                        dist.max(dim=-1).values < self.max_metric_scale
-                    )
+                    batch[0]["is_metric_scale"] &= dist.max(dim=-1).values < self.max_metric_scale
 
                 for i in range(1, n_views):
                     batch[i]["is_metric_scale"] = batch[0]["is_metric_scale"]
@@ -2233,24 +2106,15 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                     no_norm_pr_depth[i][non_metric_scale_mask] / pr_norm_factor
                 )
                 pr_pose_trans[i][non_metric_scale_mask] = (
-                    no_norm_pr_pose_trans[i][non_metric_scale_mask]
-                    / pr_norm_factor[:, :, 0, 0]
+                    no_norm_pr_pose_trans[i][non_metric_scale_mask] / pr_norm_factor[:, :, 0, 0]
                 )
 
         elif non_metric_scale_mask.any():
             for i in range(n_views):
-                pr_pts[i][non_metric_scale_mask] = no_norm_pr_pts[i][
-                    non_metric_scale_mask
-                ]
-                pr_pts_cam[i][non_metric_scale_mask] = no_norm_pr_pts_cam[i][
-                    non_metric_scale_mask
-                ]
-                pr_depth[i][non_metric_scale_mask] = no_norm_pr_depth[i][
-                    non_metric_scale_mask
-                ]
-                pr_pose_trans[i][non_metric_scale_mask] = no_norm_pr_pose_trans[i][
-                    non_metric_scale_mask
-                ]
+                pr_pts[i][non_metric_scale_mask] = no_norm_pr_pts[i][non_metric_scale_mask]
+                pr_pts_cam[i][non_metric_scale_mask] = no_norm_pr_pts_cam[i][non_metric_scale_mask]
+                pr_depth[i][non_metric_scale_mask] = no_norm_pr_depth[i][non_metric_scale_mask]
+                pr_pose_trans[i][non_metric_scale_mask] = no_norm_pr_pose_trans[i][non_metric_scale_mask]
 
         if self.norm_mode and not self.gt_scale:
             gt_normalization_output = normalize_multiple_pointclouds(
@@ -2266,16 +2130,13 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 gt_pose_trans[i] = no_norm_gt_pose_trans[i] / norm_factor[:, :, 0, 0]
 
                 pr_pts[i][~non_metric_scale_mask] = (
-                    no_norm_pr_pts[i][~non_metric_scale_mask]
-                    / norm_factor[~non_metric_scale_mask]
+                    no_norm_pr_pts[i][~non_metric_scale_mask] / norm_factor[~non_metric_scale_mask]
                 )
                 pr_pts_cam[i][~non_metric_scale_mask] = (
-                    no_norm_pr_pts_cam[i][~non_metric_scale_mask]
-                    / norm_factor[~non_metric_scale_mask]
+                    no_norm_pr_pts_cam[i][~non_metric_scale_mask] / norm_factor[~non_metric_scale_mask]
                 )
                 pr_depth[i][~non_metric_scale_mask] = (
-                    no_norm_pr_depth[i][~non_metric_scale_mask]
-                    / norm_factor[~non_metric_scale_mask]
+                    no_norm_pr_depth[i][~non_metric_scale_mask] / norm_factor[~non_metric_scale_mask]
                 )
                 pr_pose_trans[i][~non_metric_scale_mask] = (
                     no_norm_pr_pose_trans[i][~non_metric_scale_mask]
@@ -2288,18 +2149,10 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 gt_pts_cam[i] = no_norm_gt_pts_cam[i]
                 gt_depth[i] = no_norm_gt_depth[i]
                 gt_pose_trans[i] = no_norm_gt_pose_trans[i]
-                pr_pts[i][~non_metric_scale_mask] = no_norm_pr_pts[i][
-                    ~non_metric_scale_mask
-                ]
-                pr_pts_cam[i][~non_metric_scale_mask] = no_norm_pr_pts_cam[i][
-                    ~non_metric_scale_mask
-                ]
-                pr_depth[i][~non_metric_scale_mask] = no_norm_pr_depth[i][
-                    ~non_metric_scale_mask
-                ]
-                pr_pose_trans[i][~non_metric_scale_mask] = no_norm_pr_pose_trans[i][
-                    ~non_metric_scale_mask
-                ]
+                pr_pts[i][~non_metric_scale_mask] = no_norm_pr_pts[i][~non_metric_scale_mask]
+                pr_pts_cam[i][~non_metric_scale_mask] = no_norm_pr_pts_cam[i][~non_metric_scale_mask]
+                pr_depth[i][~non_metric_scale_mask] = no_norm_pr_depth[i][~non_metric_scale_mask]
+                pr_pose_trans[i][~non_metric_scale_mask] = no_norm_pr_pose_trans[i][~non_metric_scale_mask]
         else:
             for i in range(n_views):
                 gt_pts[i] = no_norm_gt_pts[i]
@@ -2310,9 +2163,7 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
         # Get ambiguous masks
         ambiguous_masks = []
         for i in range(n_views):
-            ambiguous_masks.append(
-                (~batch[i]["non_ambiguous_mask"]) & (~valid_masks[i])
-            )
+            ambiguous_masks.append((~batch[i]["non_ambiguous_mask"]) & (~valid_masks[i]))
 
         # Pack into info dicts
         gt_info = []
@@ -2342,25 +2193,16 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
         return gt_info, pred_info, valid_masks, ambiguous_masks
 
     def compute_loss(self, batch, preds, **kw):
-        gt_info, pred_info, valid_masks, ambiguous_masks = self.get_all_info(
-            batch, preds, **kw
-        )
+        gt_info, pred_info, valid_masks, ambiguous_masks = self.get_all_info(batch, preds, **kw)
         n_views = len(batch)
 
         # Mask out samples in the batch where the gt depth validity mask is entirely zero
-        valid_norm_factor_masks = [
-            mask.sum(dim=(1, 2)) > 0 for mask in valid_masks
-        ]  # List of (B,)
+        valid_norm_factor_masks = [mask.sum(dim=(1, 2)) > 0 for mask in valid_masks]  # List of (B,)
 
         if self.ambiguous_loss_value > 0:
-            assert self.criterion.reduction == "none", (
-                "ambiguous_loss_value should be 0 if no conf loss"
-            )
+            assert self.criterion.reduction == "none", "ambiguous_loss_value should be 0 if no conf loss"
             # Add the ambiguous pixel as "valid" pixels...
-            valid_masks = [
-                mask | ambig_mask
-                for mask, ambig_mask in zip(valid_masks, ambiguous_masks)
-            ]
+            valid_masks = [mask | ambig_mask for mask, ambig_mask in zip(valid_masks, ambiguous_masks)]
 
         pose_trans_losses = []
         pose_quats_losses = []
@@ -2386,24 +2228,14 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
             else:
                 # Flatten the H x W dimensions to H*W
                 batch_size, _, _, direction_dim = gt_info[i]["ray_directions"].shape
-                gt_ray_directions = gt_info[i]["ray_directions"].view(
-                    batch_size, -1, direction_dim
-                )
-                pred_ray_directions = pred_info[i]["ray_directions"].view(
-                    batch_size, -1, direction_dim
-                )
+                gt_ray_directions = gt_info[i]["ray_directions"].view(batch_size, -1, direction_dim)
+                pred_ray_directions = pred_info[i]["ray_directions"].view(batch_size, -1, direction_dim)
                 depth_dim = gt_info[i][self.depth_type_for_loss].shape[-1]
-                gt_depth = gt_info[i][self.depth_type_for_loss].view(
-                    batch_size, -1, depth_dim
-                )
-                pred_depth = pred_info[i][self.depth_type_for_loss].view(
-                    batch_size, -1, depth_dim
-                )
+                gt_depth = gt_info[i][self.depth_type_for_loss].view(batch_size, -1, depth_dim)
+                pred_depth = pred_info[i][self.depth_type_for_loss].view(batch_size, -1, depth_dim)
                 cam_pts_dim = gt_info[i]["pts3d_cam"].shape[-1]
                 gt_cam_pts3d = gt_info[i]["pts3d_cam"].view(batch_size, -1, cam_pts_dim)
-                pred_cam_pts3d = pred_info[i]["pts3d_cam"].view(
-                    batch_size, -1, cam_pts_dim
-                )
+                pred_cam_pts3d = pred_info[i]["pts3d_cam"].view(batch_size, -1, cam_pts_dim)
                 if self.compute_world_frame_points_loss:
                     pts_dim = gt_info[i]["pts3d"].shape[-1]
                     gt_pts3d = gt_info[i]["pts3d"].view(batch_size, -1, pts_dim)
@@ -2421,10 +2253,7 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                     pred_pts3d = apply_log_to_norm(pred_pts3d)
 
             # Compute pose loss
-            if (
-                self.compute_absolute_pose_loss
-                and self.compute_pairwise_relative_pose_loss
-            ):
+            if self.compute_absolute_pose_loss and self.compute_pairwise_relative_pose_loss:
                 # Compute the absolute pose loss
                 # Get the pose info for the current view
                 pred_pose_trans = pred_info[i]["pose_trans"][valid_norm_factor_masks[i]]
@@ -2433,29 +2262,21 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 gt_pose_quats = gt_info[i]["pose_quats"]
 
                 # Compute pose translation loss
-                abs_pose_trans_loss = self.criterion(
-                    pred_pose_trans, gt_pose_trans, factor="pose_trans"
-                )
+                abs_pose_trans_loss = self.criterion(pred_pose_trans, gt_pose_trans, factor="pose_trans")
                 abs_pose_trans_loss = abs_pose_trans_loss * self.pose_trans_loss_weight
 
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 abs_pose_quats_loss = torch.minimum(
                     self.criterion(pred_pose_quats, gt_pose_quats, factor="pose_quats"),
-                    self.criterion(
-                        pred_pose_quats, -gt_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_pose_quats, -gt_pose_quats, factor="pose_quats"),
                 )
                 abs_pose_quats_loss = abs_pose_quats_loss * self.pose_quats_loss_weight
 
                 # Compute the pairwise relative pose loss
                 # Get the inverse of current view predicted pose
-                pred_inv_curr_view_pose_quats = quaternion_inverse(
-                    pred_info[i]["pose_quats"]
-                )
-                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    pred_inv_curr_view_pose_quats
-                )
+                pred_inv_curr_view_pose_quats = quaternion_inverse(pred_info[i]["pose_quats"])
+                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(pred_inv_curr_view_pose_quats)
                 pred_inv_curr_view_pose_trans = -1 * ein.einsum(
                     pred_inv_curr_view_pose_rot_mat,
                     pred_info[i]["pose_trans"],
@@ -2463,12 +2284,8 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 )
 
                 # Get the inverse of the current view GT pose
-                gt_inv_curr_view_pose_quats = quaternion_inverse(
-                    gt_info[i]["pose_quats"]
-                )
-                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    gt_inv_curr_view_pose_quats
-                )
+                gt_inv_curr_view_pose_quats = quaternion_inverse(gt_info[i]["pose_quats"])
+                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(gt_inv_curr_view_pose_quats)
                 gt_inv_curr_view_pose_trans = -1 * ein.einsum(
                     gt_inv_curr_view_pose_rot_mat,
                     gt_info[i]["pose_trans"],
@@ -2516,13 +2333,9 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
 
                     # Append the relative poses
                     pred_rel_pose_quats.append(pred_ov_rel_pose_quats)
-                    pred_rel_pose_trans.append(
-                        pred_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    pred_rel_pose_trans.append(pred_ov_rel_pose_trans[overall_valid_mask_for_trans])
                     gt_rel_pose_quats.append(gt_ov_rel_pose_quats)
-                    gt_rel_pose_trans.append(
-                        gt_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    gt_rel_pose_trans.append(gt_ov_rel_pose_trans[overall_valid_mask_for_trans])
 
                 # Cat the N-1 relative poses along the batch dimension
                 pred_rel_pose_quats = torch.cat(pred_rel_pose_quats, dim=0)
@@ -2539,22 +2352,14 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 rel_pose_quats_loss = torch.minimum(
-                    self.criterion(
-                        pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"
-                    ),
-                    self.criterion(
-                        pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"),
+                    self.criterion(pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"),
                 )
                 rel_pose_quats_loss = rel_pose_quats_loss * self.pose_quats_loss_weight
 
                 # Concatenate the absolute and relative pose losses together
-                pose_trans_loss = torch.cat(
-                    [abs_pose_trans_loss, rel_pose_trans_loss], dim=0
-                )
-                pose_quats_loss = torch.cat(
-                    [abs_pose_quats_loss, rel_pose_quats_loss], dim=0
-                )
+                pose_trans_loss = torch.cat([abs_pose_trans_loss, rel_pose_trans_loss], dim=0)
+                pose_quats_loss = torch.cat([abs_pose_quats_loss, rel_pose_quats_loss], dim=0)
                 pose_trans_losses.append(pose_trans_loss)
                 pose_quats_losses.append(pose_quats_loss)
             elif self.compute_absolute_pose_loss:
@@ -2565,9 +2370,7 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 gt_pose_quats = gt_info[i]["pose_quats"]
 
                 # Compute pose translation loss
-                pose_trans_loss = self.criterion(
-                    pred_pose_trans, gt_pose_trans, factor="pose_trans"
-                )
+                pose_trans_loss = self.criterion(pred_pose_trans, gt_pose_trans, factor="pose_trans")
                 pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
                 pose_trans_losses.append(pose_trans_loss)
 
@@ -2575,20 +2378,14 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 # Handle quaternion two-to-one mapping
                 pose_quats_loss = torch.minimum(
                     self.criterion(pred_pose_quats, gt_pose_quats, factor="pose_quats"),
-                    self.criterion(
-                        pred_pose_quats, -gt_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_pose_quats, -gt_pose_quats, factor="pose_quats"),
                 )
                 pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
                 pose_quats_losses.append(pose_quats_loss)
             elif self.compute_pairwise_relative_pose_loss:
                 # Get the inverse of current view predicted pose
-                pred_inv_curr_view_pose_quats = quaternion_inverse(
-                    pred_info[i]["pose_quats"]
-                )
-                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    pred_inv_curr_view_pose_quats
-                )
+                pred_inv_curr_view_pose_quats = quaternion_inverse(pred_info[i]["pose_quats"])
+                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(pred_inv_curr_view_pose_quats)
                 pred_inv_curr_view_pose_trans = -1 * ein.einsum(
                     pred_inv_curr_view_pose_rot_mat,
                     pred_info[i]["pose_trans"],
@@ -2596,12 +2393,8 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 )
 
                 # Get the inverse of the current view GT pose
-                gt_inv_curr_view_pose_quats = quaternion_inverse(
-                    gt_info[i]["pose_quats"]
-                )
-                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    gt_inv_curr_view_pose_quats
-                )
+                gt_inv_curr_view_pose_quats = quaternion_inverse(gt_info[i]["pose_quats"])
+                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(gt_inv_curr_view_pose_quats)
                 gt_inv_curr_view_pose_trans = -1 * ein.einsum(
                     gt_inv_curr_view_pose_rot_mat,
                     gt_info[i]["pose_trans"],
@@ -2649,13 +2442,9 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
 
                     # Append the relative poses
                     pred_rel_pose_quats.append(pred_ov_rel_pose_quats)
-                    pred_rel_pose_trans.append(
-                        pred_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    pred_rel_pose_trans.append(pred_ov_rel_pose_trans[overall_valid_mask_for_trans])
                     gt_rel_pose_quats.append(gt_ov_rel_pose_quats)
-                    gt_rel_pose_trans.append(
-                        gt_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    gt_rel_pose_trans.append(gt_ov_rel_pose_trans[overall_valid_mask_for_trans])
 
                 # Cat the N-1 relative poses along the batch dimension
                 pred_rel_pose_quats = torch.cat(pred_rel_pose_quats, dim=0)
@@ -2664,21 +2453,15 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
                 gt_rel_pose_trans = torch.cat(gt_rel_pose_trans, dim=0)
 
                 # Compute pose translation loss
-                pose_trans_loss = self.criterion(
-                    pred_rel_pose_trans, gt_rel_pose_trans, factor="pose_trans"
-                )
+                pose_trans_loss = self.criterion(pred_rel_pose_trans, gt_rel_pose_trans, factor="pose_trans")
                 pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
                 pose_trans_losses.append(pose_trans_loss)
 
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 pose_quats_loss = torch.minimum(
-                    self.criterion(
-                        pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"
-                    ),
-                    self.criterion(
-                        pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"),
+                    self.criterion(pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"),
                 )
                 pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
                 pose_quats_losses.append(pose_quats_loss)
@@ -2701,9 +2484,7 @@ class FactoredGeometryRegr3D(Criterion, MultiLoss):
             depth_losses.append(depth_loss)
 
             # Compute camera frame point loss
-            cam_pts3d_loss = self.criterion(
-                pred_cam_pts3d, gt_cam_pts3d, factor="points"
-            )
+            cam_pts3d_loss = self.criterion(pred_cam_pts3d, gt_cam_pts3d, factor="points")
             cam_pts3d_loss = cam_pts3d_loss * self.cam_frame_points_loss_weight
             cam_pts3d_losses.append(cam_pts3d_loss)
 
@@ -2890,32 +2671,21 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
             compute_world_frame_points_loss=compute_world_frame_points_loss,
             world_frame_points_loss_weight=world_frame_points_loss_weight,
         )
-        self.apply_normal_and_gm_loss_to_synthetic_data_only = (
-            apply_normal_and_gm_loss_to_synthetic_data_only
-        )
+        self.apply_normal_and_gm_loss_to_synthetic_data_only = apply_normal_and_gm_loss_to_synthetic_data_only
         self.normal_loss_weight = normal_loss_weight
         self.gm_loss_weight = gm_loss_weight
 
     def compute_loss(self, batch, preds, **kw):
-        gt_info, pred_info, valid_masks, ambiguous_masks = self.get_all_info(
-            batch, preds, **kw
-        )
+        gt_info, pred_info, valid_masks, ambiguous_masks = self.get_all_info(batch, preds, **kw)
         n_views = len(batch)
 
         # Mask out samples in the batch where the gt depth validity mask is entirely zero
-        valid_norm_factor_masks = [
-            mask.sum(dim=(1, 2)) > 0 for mask in valid_masks
-        ]  # List of (B,)
+        valid_norm_factor_masks = [mask.sum(dim=(1, 2)) > 0 for mask in valid_masks]  # List of (B,)
 
         if self.ambiguous_loss_value > 0:
-            assert self.criterion.reduction == "none", (
-                "ambiguous_loss_value should be 0 if no conf loss"
-            )
+            assert self.criterion.reduction == "none", "ambiguous_loss_value should be 0 if no conf loss"
             # Add the ambiguous pixel as "valid" pixels...
-            valid_masks = [
-                mask | ambig_mask
-                for mask, ambig_mask in zip(valid_masks, ambiguous_masks)
-            ]
+            valid_masks = [mask | ambig_mask for mask, ambig_mask in zip(valid_masks, ambiguous_masks)]
 
         normal_losses = []
         gradient_matching_losses = []
@@ -2944,9 +2714,7 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
                 synthetic_mask = synthetic_mask.expand(
                     -1, pred_depth_z.shape[1], pred_depth_z.shape[2]
                 )  # (B, H, W)
-                valid_mask_for_normal_gm_loss = (
-                    valid_mask_for_normal_gm_loss & synthetic_mask
-                )
+                valid_mask_for_normal_gm_loss = valid_mask_for_normal_gm_loss & synthetic_mask
 
             # Compute the normal loss
             normal_loss = compute_normal_loss(
@@ -2977,24 +2745,14 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
             else:
                 # Flatten the H x W dimensions to H*W
                 batch_size, _, _, direction_dim = gt_info[i]["ray_directions"].shape
-                gt_ray_directions = gt_info[i]["ray_directions"].view(
-                    batch_size, -1, direction_dim
-                )
-                pred_ray_directions = pred_info[i]["ray_directions"].view(
-                    batch_size, -1, direction_dim
-                )
+                gt_ray_directions = gt_info[i]["ray_directions"].view(batch_size, -1, direction_dim)
+                pred_ray_directions = pred_info[i]["ray_directions"].view(batch_size, -1, direction_dim)
                 depth_dim = gt_info[i][self.depth_type_for_loss].shape[-1]
-                gt_depth = gt_info[i][self.depth_type_for_loss].view(
-                    batch_size, -1, depth_dim
-                )
-                pred_depth = pred_info[i][self.depth_type_for_loss].view(
-                    batch_size, -1, depth_dim
-                )
+                gt_depth = gt_info[i][self.depth_type_for_loss].view(batch_size, -1, depth_dim)
+                pred_depth = pred_info[i][self.depth_type_for_loss].view(batch_size, -1, depth_dim)
                 cam_pts_dim = gt_info[i]["pts3d_cam"].shape[-1]
                 gt_cam_pts3d = gt_info[i]["pts3d_cam"].view(batch_size, -1, cam_pts_dim)
-                pred_cam_pts3d = pred_info[i]["pts3d_cam"].view(
-                    batch_size, -1, cam_pts_dim
-                )
+                pred_cam_pts3d = pred_info[i]["pts3d_cam"].view(batch_size, -1, cam_pts_dim)
                 if self.compute_world_frame_points_loss:
                     pts_dim = gt_info[i]["pts3d"].shape[-1]
                     gt_pts3d = gt_info[i]["pts3d"].view(batch_size, -1, pts_dim)
@@ -3012,10 +2770,7 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
                     pred_pts3d = apply_log_to_norm(pred_pts3d)
 
             # Compute pose loss
-            if (
-                self.compute_absolute_pose_loss
-                and self.compute_pairwise_relative_pose_loss
-            ):
+            if self.compute_absolute_pose_loss and self.compute_pairwise_relative_pose_loss:
                 # Compute the absolute pose loss
                 # Get the pose info for the current view
                 pred_pose_trans = pred_info[i]["pose_trans"][valid_norm_factor_masks[i]]
@@ -3024,29 +2779,21 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
                 gt_pose_quats = gt_info[i]["pose_quats"]
 
                 # Compute pose translation loss
-                abs_pose_trans_loss = self.criterion(
-                    pred_pose_trans, gt_pose_trans, factor="pose_trans"
-                )
+                abs_pose_trans_loss = self.criterion(pred_pose_trans, gt_pose_trans, factor="pose_trans")
                 abs_pose_trans_loss = abs_pose_trans_loss * self.pose_trans_loss_weight
 
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 abs_pose_quats_loss = torch.minimum(
                     self.criterion(pred_pose_quats, gt_pose_quats, factor="pose_quats"),
-                    self.criterion(
-                        pred_pose_quats, -gt_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_pose_quats, -gt_pose_quats, factor="pose_quats"),
                 )
                 abs_pose_quats_loss = abs_pose_quats_loss * self.pose_quats_loss_weight
 
                 # Compute the pairwise relative pose loss
                 # Get the inverse of current view predicted pose
-                pred_inv_curr_view_pose_quats = quaternion_inverse(
-                    pred_info[i]["pose_quats"]
-                )
-                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    pred_inv_curr_view_pose_quats
-                )
+                pred_inv_curr_view_pose_quats = quaternion_inverse(pred_info[i]["pose_quats"])
+                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(pred_inv_curr_view_pose_quats)
                 pred_inv_curr_view_pose_trans = -1 * ein.einsum(
                     pred_inv_curr_view_pose_rot_mat,
                     pred_info[i]["pose_trans"],
@@ -3054,12 +2801,8 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
                 )
 
                 # Get the inverse of the current view GT pose
-                gt_inv_curr_view_pose_quats = quaternion_inverse(
-                    gt_info[i]["pose_quats"]
-                )
-                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    gt_inv_curr_view_pose_quats
-                )
+                gt_inv_curr_view_pose_quats = quaternion_inverse(gt_info[i]["pose_quats"])
+                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(gt_inv_curr_view_pose_quats)
                 gt_inv_curr_view_pose_trans = -1 * ein.einsum(
                     gt_inv_curr_view_pose_rot_mat,
                     gt_info[i]["pose_trans"],
@@ -3107,13 +2850,9 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
 
                     # Append the relative poses
                     pred_rel_pose_quats.append(pred_ov_rel_pose_quats)
-                    pred_rel_pose_trans.append(
-                        pred_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    pred_rel_pose_trans.append(pred_ov_rel_pose_trans[overall_valid_mask_for_trans])
                     gt_rel_pose_quats.append(gt_ov_rel_pose_quats)
-                    gt_rel_pose_trans.append(
-                        gt_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    gt_rel_pose_trans.append(gt_ov_rel_pose_trans[overall_valid_mask_for_trans])
 
                 # Cat the N-1 relative poses along the batch dimension
                 pred_rel_pose_quats = torch.cat(pred_rel_pose_quats, dim=0)
@@ -3130,22 +2869,14 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 rel_pose_quats_loss = torch.minimum(
-                    self.criterion(
-                        pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"
-                    ),
-                    self.criterion(
-                        pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"),
+                    self.criterion(pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"),
                 )
                 rel_pose_quats_loss = rel_pose_quats_loss * self.pose_quats_loss_weight
 
                 # Concatenate the absolute and relative pose losses together
-                pose_trans_loss = torch.cat(
-                    [abs_pose_trans_loss, rel_pose_trans_loss], dim=0
-                )
-                pose_quats_loss = torch.cat(
-                    [abs_pose_quats_loss, rel_pose_quats_loss], dim=0
-                )
+                pose_trans_loss = torch.cat([abs_pose_trans_loss, rel_pose_trans_loss], dim=0)
+                pose_quats_loss = torch.cat([abs_pose_quats_loss, rel_pose_quats_loss], dim=0)
                 pose_trans_losses.append(pose_trans_loss)
                 pose_quats_losses.append(pose_quats_loss)
             elif self.compute_absolute_pose_loss:
@@ -3156,9 +2887,7 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
                 gt_pose_quats = gt_info[i]["pose_quats"]
 
                 # Compute pose translation loss
-                pose_trans_loss = self.criterion(
-                    pred_pose_trans, gt_pose_trans, factor="pose_trans"
-                )
+                pose_trans_loss = self.criterion(pred_pose_trans, gt_pose_trans, factor="pose_trans")
                 pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
                 pose_trans_losses.append(pose_trans_loss)
 
@@ -3166,20 +2895,14 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
                 # Handle quaternion two-to-one mapping
                 pose_quats_loss = torch.minimum(
                     self.criterion(pred_pose_quats, gt_pose_quats, factor="pose_quats"),
-                    self.criterion(
-                        pred_pose_quats, -gt_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_pose_quats, -gt_pose_quats, factor="pose_quats"),
                 )
                 pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
                 pose_quats_losses.append(pose_quats_loss)
             elif self.compute_pairwise_relative_pose_loss:
                 # Get the inverse of current view predicted pose
-                pred_inv_curr_view_pose_quats = quaternion_inverse(
-                    pred_info[i]["pose_quats"]
-                )
-                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    pred_inv_curr_view_pose_quats
-                )
+                pred_inv_curr_view_pose_quats = quaternion_inverse(pred_info[i]["pose_quats"])
+                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(pred_inv_curr_view_pose_quats)
                 pred_inv_curr_view_pose_trans = -1 * ein.einsum(
                     pred_inv_curr_view_pose_rot_mat,
                     pred_info[i]["pose_trans"],
@@ -3187,12 +2910,8 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
                 )
 
                 # Get the inverse of the current view GT pose
-                gt_inv_curr_view_pose_quats = quaternion_inverse(
-                    gt_info[i]["pose_quats"]
-                )
-                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    gt_inv_curr_view_pose_quats
-                )
+                gt_inv_curr_view_pose_quats = quaternion_inverse(gt_info[i]["pose_quats"])
+                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(gt_inv_curr_view_pose_quats)
                 gt_inv_curr_view_pose_trans = -1 * ein.einsum(
                     gt_inv_curr_view_pose_rot_mat,
                     gt_info[i]["pose_trans"],
@@ -3240,13 +2959,9 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
 
                     # Append the relative poses
                     pred_rel_pose_quats.append(pred_ov_rel_pose_quats)
-                    pred_rel_pose_trans.append(
-                        pred_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    pred_rel_pose_trans.append(pred_ov_rel_pose_trans[overall_valid_mask_for_trans])
                     gt_rel_pose_quats.append(gt_ov_rel_pose_quats)
-                    gt_rel_pose_trans.append(
-                        gt_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    gt_rel_pose_trans.append(gt_ov_rel_pose_trans[overall_valid_mask_for_trans])
 
                 # Cat the N-1 relative poses along the batch dimension
                 pred_rel_pose_quats = torch.cat(pred_rel_pose_quats, dim=0)
@@ -3255,21 +2970,15 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
                 gt_rel_pose_trans = torch.cat(gt_rel_pose_trans, dim=0)
 
                 # Compute pose translation loss
-                pose_trans_loss = self.criterion(
-                    pred_rel_pose_trans, gt_rel_pose_trans, factor="pose_trans"
-                )
+                pose_trans_loss = self.criterion(pred_rel_pose_trans, gt_rel_pose_trans, factor="pose_trans")
                 pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
                 pose_trans_losses.append(pose_trans_loss)
 
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 pose_quats_loss = torch.minimum(
-                    self.criterion(
-                        pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"
-                    ),
-                    self.criterion(
-                        pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"),
+                    self.criterion(pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"),
                 )
                 pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
                 pose_quats_losses.append(pose_quats_loss)
@@ -3292,9 +3001,7 @@ class FactoredGeometryRegr3DPlusNormalGMLoss(FactoredGeometryRegr3D):
             depth_losses.append(depth_loss)
 
             # Compute camera frame point loss
-            cam_pts3d_loss = self.criterion(
-                pred_cam_pts3d, gt_cam_pts3d, factor="points"
-            )
+            cam_pts3d_loss = self.criterion(pred_cam_pts3d, gt_cam_pts3d, factor="points")
             cam_pts3d_loss = cam_pts3d_loss * self.cam_frame_points_loss_weight
             cam_pts3d_losses.append(cam_pts3d_loss)
 
@@ -3509,14 +3216,10 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
         # Predicted quantities
         if self.convert_predictions_to_view0_frame:
             # Get the camera transform to convert quantities to view0 frame
-            pred_camera0 = torch.eye(4, device=preds[0]["cam_quats"].device).unsqueeze(
-                0
-            )
+            pred_camera0 = torch.eye(4, device=preds[0]["cam_quats"].device).unsqueeze(0)
             batch_size = preds[0]["cam_quats"].shape[0]
             pred_camera0 = pred_camera0.repeat(batch_size, 1, 1)
-            pred_camera0_rot = quaternion_to_rotation_matrix(
-                preds[0]["cam_quats"].clone()
-            )
+            pred_camera0_rot = quaternion_to_rotation_matrix(preds[0]["cam_quats"].clone())
             pred_camera0[..., :3, :3] = pred_camera0_rot
             pred_camera0[..., :3, 3] = preds[0]["cam_trans"].clone()
             pred_in_camera0 = closed_form_pose_inverse(pred_camera0)
@@ -3578,13 +3281,11 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
             if self.convert_predictions_to_view0_frame:
                 # Convert predictions to view0 frame
                 pr_pts3d_in_view0 = geotrf(pred_in_camera0, preds[i]["pts3d"])
-                pr_pose_quats_in_view0, pr_pose_trans_in_view0 = (
-                    transform_pose_using_quats_and_trans_2_to_1(
-                        preds[0]["cam_quats"],
-                        preds[0]["cam_trans"],
-                        preds[i]["cam_quats"],
-                        preds[i]["cam_trans"],
-                    )
+                pr_pose_quats_in_view0, pr_pose_trans_in_view0 = transform_pose_using_quats_and_trans_2_to_1(
+                    preds[0]["cam_quats"],
+                    preds[0]["cam_trans"],
+                    preds[i]["cam_quats"],
+                    preds[i]["cam_trans"],
                 )
             else:
                 # Predictions are already in view0 frame
@@ -3600,18 +3301,16 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
             if "metric_scaling_factor" in preds[i].keys():
                 # Divide by the predicted metric scaling factor to get the raw predicted points, depth_along_ray, and pose_trans
                 # This detaches the predicted metric scaling factor from the geometry based loss
-                curr_view_no_norm_pr_pts = pr_pts3d_in_view0 / preds[i][
-                    "metric_scaling_factor"
-                ].unsqueeze(-1).unsqueeze(-1)
+                curr_view_no_norm_pr_pts = pr_pts3d_in_view0 / preds[i]["metric_scaling_factor"].unsqueeze(
+                    -1
+                ).unsqueeze(-1)
                 curr_view_no_norm_pr_pts_cam = preds[i]["pts3d_cam"] / preds[i][
                     "metric_scaling_factor"
                 ].unsqueeze(-1).unsqueeze(-1)
                 curr_view_no_norm_depth = curr_view_no_norm_depth / preds[i][
                     "metric_scaling_factor"
                 ].unsqueeze(-1).unsqueeze(-1)
-                curr_view_no_norm_pr_pose_trans = (
-                    pr_pose_trans_in_view0 / preds[i]["metric_scaling_factor"]
-                )
+                curr_view_no_norm_pr_pose_trans = pr_pose_trans_in_view0 / preds[i]["metric_scaling_factor"]
             else:
                 curr_view_no_norm_pr_pts = pr_pts3d_in_view0
                 curr_view_no_norm_pr_pts_cam = preds[i]["pts3d_cam"]
@@ -3627,17 +3326,12 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
             # Get the predicted metric scale points
             if "metric_scaling_factor" in preds[i].keys():
                 # Detach the raw predicted points so that the scale loss is only applied to the scaling factor
-                curr_view_metric_pr_pts_to_compute_scale = (
-                    curr_view_no_norm_pr_pts.detach()
-                    * preds[i]["metric_scaling_factor"].unsqueeze(-1).unsqueeze(-1)
-                )
+                curr_view_metric_pr_pts_to_compute_scale = curr_view_no_norm_pr_pts.detach() * preds[i][
+                    "metric_scaling_factor"
+                ].unsqueeze(-1).unsqueeze(-1)
             else:
-                curr_view_metric_pr_pts_to_compute_scale = (
-                    curr_view_no_norm_pr_pts.clone()
-                )
-            metric_pr_pts_to_compute_scale.append(
-                curr_view_metric_pr_pts_to_compute_scale
-            )
+                curr_view_metric_pr_pts_to_compute_scale = curr_view_no_norm_pr_pts.clone()
+            metric_pr_pts_to_compute_scale.append(curr_view_metric_pr_pts_to_compute_scale)
 
         if dist_clip is not None:
             # Points that are too far-away == invalid
@@ -3719,9 +3413,7 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
         # Get ambiguous masks
         ambiguous_masks = []
         for i in range(n_views):
-            ambiguous_masks.append(
-                (~batch[i]["non_ambiguous_mask"]) & (~valid_masks[i])
-            )
+            ambiguous_masks.append((~batch[i]["non_ambiguous_mask"]) & (~valid_masks[i]))
 
         # Pack into info dicts
         gt_info = []
@@ -3769,19 +3461,12 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
         n_views = len(batch)
 
         # Mask out samples in the batch where the gt depth validity mask is entirely zero
-        valid_norm_factor_masks = [
-            mask.sum(dim=(1, 2)) > 0 for mask in valid_masks
-        ]  # List of (B,)
+        valid_norm_factor_masks = [mask.sum(dim=(1, 2)) > 0 for mask in valid_masks]  # List of (B,)
 
         if self.ambiguous_loss_value > 0:
-            assert self.criterion.reduction == "none", (
-                "ambiguous_loss_value should be 0 if no conf loss"
-            )
+            assert self.criterion.reduction == "none", "ambiguous_loss_value should be 0 if no conf loss"
             # Add the ambiguous pixel as "valid" pixels...
-            valid_masks = [
-                mask | ambig_mask
-                for mask, ambig_mask in zip(valid_masks, ambiguous_masks)
-            ]
+            valid_masks = [mask | ambig_mask for mask, ambig_mask in zip(valid_masks, ambiguous_masks)]
 
         pose_trans_losses = []
         pose_quats_losses = []
@@ -3807,24 +3492,14 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
             else:
                 # Flatten the H x W dimensions to H*W
                 batch_size, _, _, direction_dim = gt_info[i]["ray_directions"].shape
-                gt_ray_directions = gt_info[i]["ray_directions"].view(
-                    batch_size, -1, direction_dim
-                )
-                pred_ray_directions = pred_info[i]["ray_directions"].view(
-                    batch_size, -1, direction_dim
-                )
+                gt_ray_directions = gt_info[i]["ray_directions"].view(batch_size, -1, direction_dim)
+                pred_ray_directions = pred_info[i]["ray_directions"].view(batch_size, -1, direction_dim)
                 depth_dim = gt_info[i][self.depth_type_for_loss].shape[-1]
-                gt_depth = gt_info[i][self.depth_type_for_loss].view(
-                    batch_size, -1, depth_dim
-                )
-                pred_depth = pred_info[i][self.depth_type_for_loss].view(
-                    batch_size, -1, depth_dim
-                )
+                gt_depth = gt_info[i][self.depth_type_for_loss].view(batch_size, -1, depth_dim)
+                pred_depth = pred_info[i][self.depth_type_for_loss].view(batch_size, -1, depth_dim)
                 cam_pts_dim = gt_info[i]["pts3d_cam"].shape[-1]
                 gt_cam_pts3d = gt_info[i]["pts3d_cam"].view(batch_size, -1, cam_pts_dim)
-                pred_cam_pts3d = pred_info[i]["pts3d_cam"].view(
-                    batch_size, -1, cam_pts_dim
-                )
+                pred_cam_pts3d = pred_info[i]["pts3d_cam"].view(batch_size, -1, cam_pts_dim)
                 if self.compute_world_frame_points_loss:
                     pts_dim = gt_info[i]["pts3d"].shape[-1]
                     gt_pts3d = gt_info[i]["pts3d"].view(batch_size, -1, pts_dim)
@@ -3842,10 +3517,7 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                     pred_pts3d = apply_log_to_norm(pred_pts3d)
 
             # Compute pose loss
-            if (
-                self.compute_absolute_pose_loss
-                and self.compute_pairwise_relative_pose_loss
-            ):
+            if self.compute_absolute_pose_loss and self.compute_pairwise_relative_pose_loss:
                 # Compute the absolute pose loss
                 # Get the pose info for the current view
                 pred_pose_trans = pred_info[i]["pose_trans"][valid_norm_factor_masks[i]]
@@ -3854,29 +3526,21 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 gt_pose_quats = gt_info[i]["pose_quats"]
 
                 # Compute pose translation loss
-                abs_pose_trans_loss = self.criterion(
-                    pred_pose_trans, gt_pose_trans, factor="pose_trans"
-                )
+                abs_pose_trans_loss = self.criterion(pred_pose_trans, gt_pose_trans, factor="pose_trans")
                 abs_pose_trans_loss = abs_pose_trans_loss * self.pose_trans_loss_weight
 
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 abs_pose_quats_loss = torch.minimum(
                     self.criterion(pred_pose_quats, gt_pose_quats, factor="pose_quats"),
-                    self.criterion(
-                        pred_pose_quats, -gt_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_pose_quats, -gt_pose_quats, factor="pose_quats"),
                 )
                 abs_pose_quats_loss = abs_pose_quats_loss * self.pose_quats_loss_weight
 
                 # Compute the pairwise relative pose loss
                 # Get the inverse of current view predicted pose
-                pred_inv_curr_view_pose_quats = quaternion_inverse(
-                    pred_info[i]["pose_quats"]
-                )
-                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    pred_inv_curr_view_pose_quats
-                )
+                pred_inv_curr_view_pose_quats = quaternion_inverse(pred_info[i]["pose_quats"])
+                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(pred_inv_curr_view_pose_quats)
                 pred_inv_curr_view_pose_trans = -1 * ein.einsum(
                     pred_inv_curr_view_pose_rot_mat,
                     pred_info[i]["pose_trans"],
@@ -3884,12 +3548,8 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 )
 
                 # Get the inverse of the current view GT pose
-                gt_inv_curr_view_pose_quats = quaternion_inverse(
-                    gt_info[i]["pose_quats"]
-                )
-                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    gt_inv_curr_view_pose_quats
-                )
+                gt_inv_curr_view_pose_quats = quaternion_inverse(gt_info[i]["pose_quats"])
+                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(gt_inv_curr_view_pose_quats)
                 gt_inv_curr_view_pose_trans = -1 * ein.einsum(
                     gt_inv_curr_view_pose_rot_mat,
                     gt_info[i]["pose_trans"],
@@ -3937,13 +3597,9 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
 
                     # Append the relative poses
                     pred_rel_pose_quats.append(pred_ov_rel_pose_quats)
-                    pred_rel_pose_trans.append(
-                        pred_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    pred_rel_pose_trans.append(pred_ov_rel_pose_trans[overall_valid_mask_for_trans])
                     gt_rel_pose_quats.append(gt_ov_rel_pose_quats)
-                    gt_rel_pose_trans.append(
-                        gt_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    gt_rel_pose_trans.append(gt_ov_rel_pose_trans[overall_valid_mask_for_trans])
 
                 # Cat the N-1 relative poses along the batch dimension
                 pred_rel_pose_quats = torch.cat(pred_rel_pose_quats, dim=0)
@@ -3960,22 +3616,14 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 rel_pose_quats_loss = torch.minimum(
-                    self.criterion(
-                        pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"
-                    ),
-                    self.criterion(
-                        pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"),
+                    self.criterion(pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"),
                 )
                 rel_pose_quats_loss = rel_pose_quats_loss * self.pose_quats_loss_weight
 
                 # Concatenate the absolute and relative pose losses together
-                pose_trans_loss = torch.cat(
-                    [abs_pose_trans_loss, rel_pose_trans_loss], dim=0
-                )
-                pose_quats_loss = torch.cat(
-                    [abs_pose_quats_loss, rel_pose_quats_loss], dim=0
-                )
+                pose_trans_loss = torch.cat([abs_pose_trans_loss, rel_pose_trans_loss], dim=0)
+                pose_quats_loss = torch.cat([abs_pose_quats_loss, rel_pose_quats_loss], dim=0)
                 pose_trans_losses.append(pose_trans_loss)
                 pose_quats_losses.append(pose_quats_loss)
             elif self.compute_absolute_pose_loss:
@@ -3986,9 +3634,7 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 gt_pose_quats = gt_info[i]["pose_quats"]
 
                 # Compute pose translation loss
-                pose_trans_loss = self.criterion(
-                    pred_pose_trans, gt_pose_trans, factor="pose_trans"
-                )
+                pose_trans_loss = self.criterion(pred_pose_trans, gt_pose_trans, factor="pose_trans")
                 pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
                 pose_trans_losses.append(pose_trans_loss)
 
@@ -3996,20 +3642,14 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 # Handle quaternion two-to-one mapping
                 pose_quats_loss = torch.minimum(
                     self.criterion(pred_pose_quats, gt_pose_quats, factor="pose_quats"),
-                    self.criterion(
-                        pred_pose_quats, -gt_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_pose_quats, -gt_pose_quats, factor="pose_quats"),
                 )
                 pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
                 pose_quats_losses.append(pose_quats_loss)
             elif self.compute_pairwise_relative_pose_loss:
                 # Get the inverse of current view predicted pose
-                pred_inv_curr_view_pose_quats = quaternion_inverse(
-                    pred_info[i]["pose_quats"]
-                )
-                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    pred_inv_curr_view_pose_quats
-                )
+                pred_inv_curr_view_pose_quats = quaternion_inverse(pred_info[i]["pose_quats"])
+                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(pred_inv_curr_view_pose_quats)
                 pred_inv_curr_view_pose_trans = -1 * ein.einsum(
                     pred_inv_curr_view_pose_rot_mat,
                     pred_info[i]["pose_trans"],
@@ -4017,12 +3657,8 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 )
 
                 # Get the inverse of the current view GT pose
-                gt_inv_curr_view_pose_quats = quaternion_inverse(
-                    gt_info[i]["pose_quats"]
-                )
-                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    gt_inv_curr_view_pose_quats
-                )
+                gt_inv_curr_view_pose_quats = quaternion_inverse(gt_info[i]["pose_quats"])
+                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(gt_inv_curr_view_pose_quats)
                 gt_inv_curr_view_pose_trans = -1 * ein.einsum(
                     gt_inv_curr_view_pose_rot_mat,
                     gt_info[i]["pose_trans"],
@@ -4070,13 +3706,9 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
 
                     # Append the relative poses
                     pred_rel_pose_quats.append(pred_ov_rel_pose_quats)
-                    pred_rel_pose_trans.append(
-                        pred_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    pred_rel_pose_trans.append(pred_ov_rel_pose_trans[overall_valid_mask_for_trans])
                     gt_rel_pose_quats.append(gt_ov_rel_pose_quats)
-                    gt_rel_pose_trans.append(
-                        gt_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    gt_rel_pose_trans.append(gt_ov_rel_pose_trans[overall_valid_mask_for_trans])
 
                 # Cat the N-1 relative poses along the batch dimension
                 pred_rel_pose_quats = torch.cat(pred_rel_pose_quats, dim=0)
@@ -4085,21 +3717,15 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 gt_rel_pose_trans = torch.cat(gt_rel_pose_trans, dim=0)
 
                 # Compute pose translation loss
-                pose_trans_loss = self.criterion(
-                    pred_rel_pose_trans, gt_rel_pose_trans, factor="pose_trans"
-                )
+                pose_trans_loss = self.criterion(pred_rel_pose_trans, gt_rel_pose_trans, factor="pose_trans")
                 pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
                 pose_trans_losses.append(pose_trans_loss)
 
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 pose_quats_loss = torch.minimum(
-                    self.criterion(
-                        pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"
-                    ),
-                    self.criterion(
-                        pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"),
+                    self.criterion(pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"),
                 )
                 pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
                 pose_quats_losses.append(pose_quats_loss)
@@ -4122,9 +3748,7 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
             depth_losses.append(depth_loss)
 
             # Compute camera frame point loss
-            cam_pts3d_loss = self.criterion(
-                pred_cam_pts3d, gt_cam_pts3d, factor="points"
-            )
+            cam_pts3d_loss = self.criterion(pred_cam_pts3d, gt_cam_pts3d, factor="points")
             cam_pts3d_loss = cam_pts3d_loss * self.cam_frame_points_loss_weight
             cam_pts3d_losses.append(cam_pts3d_loss)
 
@@ -4177,9 +3801,7 @@ class FactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 gt_metric_norm_factor = apply_log_to_norm(gt_metric_norm_factor)
                 pr_metric_norm_factor = apply_log_to_norm(pr_metric_norm_factor)
             scale_loss = (
-                self.criterion(
-                    pr_metric_norm_factor, gt_metric_norm_factor, factor="scale"
-                )
+                self.criterion(pr_metric_norm_factor, gt_metric_norm_factor, factor="scale")
                 * self.scale_loss_weight
             )
         else:
@@ -4327,9 +3949,7 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
             compute_world_frame_points_loss=compute_world_frame_points_loss,
             world_frame_points_loss_weight=world_frame_points_loss_weight,
         )
-        self.apply_normal_and_gm_loss_to_synthetic_data_only = (
-            apply_normal_and_gm_loss_to_synthetic_data_only
-        )
+        self.apply_normal_and_gm_loss_to_synthetic_data_only = apply_normal_and_gm_loss_to_synthetic_data_only
         self.normal_loss_weight = normal_loss_weight
         self.gm_loss_weight = gm_loss_weight
 
@@ -4345,19 +3965,12 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
         n_views = len(batch)
 
         # Mask out samples in the batch where the gt depth validity mask is entirely zero
-        valid_norm_factor_masks = [
-            mask.sum(dim=(1, 2)) > 0 for mask in valid_masks
-        ]  # List of (B,)
+        valid_norm_factor_masks = [mask.sum(dim=(1, 2)) > 0 for mask in valid_masks]  # List of (B,)
 
         if self.ambiguous_loss_value > 0:
-            assert self.criterion.reduction == "none", (
-                "ambiguous_loss_value should be 0 if no conf loss"
-            )
+            assert self.criterion.reduction == "none", "ambiguous_loss_value should be 0 if no conf loss"
             # Add the ambiguous pixel as "valid" pixels...
-            valid_masks = [
-                mask | ambig_mask
-                for mask, ambig_mask in zip(valid_masks, ambiguous_masks)
-            ]
+            valid_masks = [mask | ambig_mask for mask, ambig_mask in zip(valid_masks, ambiguous_masks)]
 
         normal_losses = []
         gradient_matching_losses = []
@@ -4386,9 +3999,7 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                 synthetic_mask = synthetic_mask.expand(
                     -1, pred_depth_z.shape[1], pred_depth_z.shape[2]
                 )  # (B, H, W)
-                valid_mask_for_normal_gm_loss = (
-                    valid_mask_for_normal_gm_loss & synthetic_mask
-                )
+                valid_mask_for_normal_gm_loss = valid_mask_for_normal_gm_loss & synthetic_mask
 
             # Compute the normal loss
             normal_loss = compute_normal_loss(
@@ -4419,24 +4030,14 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
             else:
                 # Flatten the H x W dimensions to H*W and compute the metrics
                 batch_size, _, _, direction_dim = gt_info[i]["ray_directions"].shape
-                gt_ray_directions = gt_info[i]["ray_directions"].view(
-                    batch_size, -1, direction_dim
-                )
-                pred_ray_directions = pred_info[i]["ray_directions"].view(
-                    batch_size, -1, direction_dim
-                )
+                gt_ray_directions = gt_info[i]["ray_directions"].view(batch_size, -1, direction_dim)
+                pred_ray_directions = pred_info[i]["ray_directions"].view(batch_size, -1, direction_dim)
                 depth_dim = gt_info[i][self.depth_type_for_loss].shape[-1]
-                gt_depth = gt_info[i][self.depth_type_for_loss].view(
-                    batch_size, -1, depth_dim
-                )
-                pred_depth = pred_info[i][self.depth_type_for_loss].view(
-                    batch_size, -1, depth_dim
-                )
+                gt_depth = gt_info[i][self.depth_type_for_loss].view(batch_size, -1, depth_dim)
+                pred_depth = pred_info[i][self.depth_type_for_loss].view(batch_size, -1, depth_dim)
                 cam_pts_dim = gt_info[i]["pts3d_cam"].shape[-1]
                 gt_cam_pts3d = gt_info[i]["pts3d_cam"].view(batch_size, -1, cam_pts_dim)
-                pred_cam_pts3d = pred_info[i]["pts3d_cam"].view(
-                    batch_size, -1, cam_pts_dim
-                )
+                pred_cam_pts3d = pred_info[i]["pts3d_cam"].view(batch_size, -1, cam_pts_dim)
                 if self.compute_world_frame_points_loss:
                     pts_dim = gt_info[i]["pts3d"].shape[-1]
                     gt_pts3d = gt_info[i]["pts3d"].view(batch_size, -1, pts_dim)
@@ -4454,10 +4055,7 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                     pred_pts3d = apply_log_to_norm(pred_pts3d)
 
             # Compute pose loss
-            if (
-                self.compute_absolute_pose_loss
-                and self.compute_pairwise_relative_pose_loss
-            ):
+            if self.compute_absolute_pose_loss and self.compute_pairwise_relative_pose_loss:
                 # Compute the absolute pose loss
                 # Get the pose info for the current view
                 pred_pose_trans = pred_info[i]["pose_trans"][valid_norm_factor_masks[i]]
@@ -4466,29 +4064,21 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                 gt_pose_quats = gt_info[i]["pose_quats"]
 
                 # Compute pose translation loss
-                abs_pose_trans_loss = self.criterion(
-                    pred_pose_trans, gt_pose_trans, factor="pose_trans"
-                )
+                abs_pose_trans_loss = self.criterion(pred_pose_trans, gt_pose_trans, factor="pose_trans")
                 abs_pose_trans_loss = abs_pose_trans_loss * self.pose_trans_loss_weight
 
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 abs_pose_quats_loss = torch.minimum(
                     self.criterion(pred_pose_quats, gt_pose_quats, factor="pose_quats"),
-                    self.criterion(
-                        pred_pose_quats, -gt_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_pose_quats, -gt_pose_quats, factor="pose_quats"),
                 )
                 abs_pose_quats_loss = abs_pose_quats_loss * self.pose_quats_loss_weight
 
                 # Compute the pairwise relative pose loss
                 # Get the inverse of current view predicted pose
-                pred_inv_curr_view_pose_quats = quaternion_inverse(
-                    pred_info[i]["pose_quats"]
-                )
-                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    pred_inv_curr_view_pose_quats
-                )
+                pred_inv_curr_view_pose_quats = quaternion_inverse(pred_info[i]["pose_quats"])
+                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(pred_inv_curr_view_pose_quats)
                 pred_inv_curr_view_pose_trans = -1 * ein.einsum(
                     pred_inv_curr_view_pose_rot_mat,
                     pred_info[i]["pose_trans"],
@@ -4496,12 +4086,8 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                 )
 
                 # Get the inverse of the current view GT pose
-                gt_inv_curr_view_pose_quats = quaternion_inverse(
-                    gt_info[i]["pose_quats"]
-                )
-                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    gt_inv_curr_view_pose_quats
-                )
+                gt_inv_curr_view_pose_quats = quaternion_inverse(gt_info[i]["pose_quats"])
+                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(gt_inv_curr_view_pose_quats)
                 gt_inv_curr_view_pose_trans = -1 * ein.einsum(
                     gt_inv_curr_view_pose_rot_mat,
                     gt_info[i]["pose_trans"],
@@ -4549,13 +4135,9 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
 
                     # Append the relative poses
                     pred_rel_pose_quats.append(pred_ov_rel_pose_quats)
-                    pred_rel_pose_trans.append(
-                        pred_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    pred_rel_pose_trans.append(pred_ov_rel_pose_trans[overall_valid_mask_for_trans])
                     gt_rel_pose_quats.append(gt_ov_rel_pose_quats)
-                    gt_rel_pose_trans.append(
-                        gt_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    gt_rel_pose_trans.append(gt_ov_rel_pose_trans[overall_valid_mask_for_trans])
 
                 # Cat the N-1 relative poses along the batch dimension
                 pred_rel_pose_quats = torch.cat(pred_rel_pose_quats, dim=0)
@@ -4572,22 +4154,14 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 rel_pose_quats_loss = torch.minimum(
-                    self.criterion(
-                        pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"
-                    ),
-                    self.criterion(
-                        pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"),
+                    self.criterion(pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"),
                 )
                 rel_pose_quats_loss = rel_pose_quats_loss * self.pose_quats_loss_weight
 
                 # Concatenate the absolute and relative pose losses together
-                pose_trans_loss = torch.cat(
-                    [abs_pose_trans_loss, rel_pose_trans_loss], dim=0
-                )
-                pose_quats_loss = torch.cat(
-                    [abs_pose_quats_loss, rel_pose_quats_loss], dim=0
-                )
+                pose_trans_loss = torch.cat([abs_pose_trans_loss, rel_pose_trans_loss], dim=0)
+                pose_quats_loss = torch.cat([abs_pose_quats_loss, rel_pose_quats_loss], dim=0)
                 pose_trans_losses.append(pose_trans_loss)
                 pose_quats_losses.append(pose_quats_loss)
             elif self.compute_absolute_pose_loss:
@@ -4598,9 +4172,7 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                 gt_pose_quats = gt_info[i]["pose_quats"]
 
                 # Compute pose translation loss
-                pose_trans_loss = self.criterion(
-                    pred_pose_trans, gt_pose_trans, factor="pose_trans"
-                )
+                pose_trans_loss = self.criterion(pred_pose_trans, gt_pose_trans, factor="pose_trans")
                 pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
                 pose_trans_losses.append(pose_trans_loss)
 
@@ -4608,20 +4180,14 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                 # Handle quaternion two-to-one mapping
                 pose_quats_loss = torch.minimum(
                     self.criterion(pred_pose_quats, gt_pose_quats, factor="pose_quats"),
-                    self.criterion(
-                        pred_pose_quats, -gt_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_pose_quats, -gt_pose_quats, factor="pose_quats"),
                 )
                 pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
                 pose_quats_losses.append(pose_quats_loss)
             elif self.compute_pairwise_relative_pose_loss:
                 # Get the inverse of current view predicted pose
-                pred_inv_curr_view_pose_quats = quaternion_inverse(
-                    pred_info[i]["pose_quats"]
-                )
-                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    pred_inv_curr_view_pose_quats
-                )
+                pred_inv_curr_view_pose_quats = quaternion_inverse(pred_info[i]["pose_quats"])
+                pred_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(pred_inv_curr_view_pose_quats)
                 pred_inv_curr_view_pose_trans = -1 * ein.einsum(
                     pred_inv_curr_view_pose_rot_mat,
                     pred_info[i]["pose_trans"],
@@ -4629,12 +4195,8 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                 )
 
                 # Get the inverse of the current view GT pose
-                gt_inv_curr_view_pose_quats = quaternion_inverse(
-                    gt_info[i]["pose_quats"]
-                )
-                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(
-                    gt_inv_curr_view_pose_quats
-                )
+                gt_inv_curr_view_pose_quats = quaternion_inverse(gt_info[i]["pose_quats"])
+                gt_inv_curr_view_pose_rot_mat = quaternion_to_rotation_matrix(gt_inv_curr_view_pose_quats)
                 gt_inv_curr_view_pose_trans = -1 * ein.einsum(
                     gt_inv_curr_view_pose_rot_mat,
                     gt_info[i]["pose_trans"],
@@ -4682,13 +4244,9 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
 
                     # Append the relative poses
                     pred_rel_pose_quats.append(pred_ov_rel_pose_quats)
-                    pred_rel_pose_trans.append(
-                        pred_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    pred_rel_pose_trans.append(pred_ov_rel_pose_trans[overall_valid_mask_for_trans])
                     gt_rel_pose_quats.append(gt_ov_rel_pose_quats)
-                    gt_rel_pose_trans.append(
-                        gt_ov_rel_pose_trans[overall_valid_mask_for_trans]
-                    )
+                    gt_rel_pose_trans.append(gt_ov_rel_pose_trans[overall_valid_mask_for_trans])
 
                 # Cat the N-1 relative poses along the batch dimension
                 pred_rel_pose_quats = torch.cat(pred_rel_pose_quats, dim=0)
@@ -4697,21 +4255,15 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                 gt_rel_pose_trans = torch.cat(gt_rel_pose_trans, dim=0)
 
                 # Compute pose translation loss
-                pose_trans_loss = self.criterion(
-                    pred_rel_pose_trans, gt_rel_pose_trans, factor="pose_trans"
-                )
+                pose_trans_loss = self.criterion(pred_rel_pose_trans, gt_rel_pose_trans, factor="pose_trans")
                 pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
                 pose_trans_losses.append(pose_trans_loss)
 
                 # Compute pose rotation loss
                 # Handle quaternion two-to-one mapping
                 pose_quats_loss = torch.minimum(
-                    self.criterion(
-                        pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"
-                    ),
-                    self.criterion(
-                        pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"
-                    ),
+                    self.criterion(pred_rel_pose_quats, gt_rel_pose_quats, factor="pose_quats"),
+                    self.criterion(pred_rel_pose_quats, -gt_rel_pose_quats, factor="pose_quats"),
                 )
                 pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
                 pose_quats_losses.append(pose_quats_loss)
@@ -4734,9 +4286,7 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
             depth_losses.append(depth_loss)
 
             # Compute camera frame point loss
-            cam_pts3d_loss = self.criterion(
-                pred_cam_pts3d, gt_cam_pts3d, factor="points"
-            )
+            cam_pts3d_loss = self.criterion(pred_cam_pts3d, gt_cam_pts3d, factor="points")
             cam_pts3d_loss = cam_pts3d_loss * self.cam_frame_points_loss_weight
             cam_pts3d_losses.append(cam_pts3d_loss)
 
@@ -4789,9 +4339,7 @@ class FactoredGeometryScaleRegr3DPlusNormalGMLoss(FactoredGeometryScaleRegr3D):
                 gt_metric_norm_factor = apply_log_to_norm(gt_metric_norm_factor)
                 pr_metric_norm_factor = apply_log_to_norm(pr_metric_norm_factor)
             scale_loss = (
-                self.criterion(
-                    pr_metric_norm_factor, gt_metric_norm_factor, factor="scale"
-                )
+                self.criterion(pr_metric_norm_factor, gt_metric_norm_factor, factor="scale")
                 * self.scale_loss_weight
             )
         else:
@@ -5009,18 +4557,16 @@ class DisentangledFactoredGeometryScaleRegr3D(Criterion, MultiLoss):
             if "metric_scaling_factor" in preds[i].keys():
                 # Divide by the predicted metric scaling factor to get the raw predicted points, depth_along_ray, and pose_trans
                 # This detaches the predicted metric scaling factor from the geometry based loss
-                curr_view_no_norm_pr_pts = preds[i]["pts3d"] / preds[i][
-                    "metric_scaling_factor"
-                ].unsqueeze(-1).unsqueeze(-1)
+                curr_view_no_norm_pr_pts = preds[i]["pts3d"] / preds[i]["metric_scaling_factor"].unsqueeze(
+                    -1
+                ).unsqueeze(-1)
                 curr_view_no_norm_pr_pts_cam = preds[i]["pts3d_cam"] / preds[i][
                     "metric_scaling_factor"
                 ].unsqueeze(-1).unsqueeze(-1)
                 curr_view_no_norm_depth = curr_view_no_norm_depth / preds[i][
                     "metric_scaling_factor"
                 ].unsqueeze(-1).unsqueeze(-1)
-                curr_view_no_norm_pr_pose_trans = (
-                    preds[i]["cam_trans"] / preds[i]["metric_scaling_factor"]
-                )
+                curr_view_no_norm_pr_pose_trans = preds[i]["cam_trans"] / preds[i]["metric_scaling_factor"]
             else:
                 curr_view_no_norm_pr_pts = preds[i]["pts3d"]
                 curr_view_no_norm_pr_pts_cam = preds[i]["pts3d_cam"]
@@ -5036,17 +4582,12 @@ class DisentangledFactoredGeometryScaleRegr3D(Criterion, MultiLoss):
             # Get the predicted metric scale points
             if "metric_scaling_factor" in preds[i].keys():
                 # Detach the raw predicted points so that the scale loss is only applied to the scaling factor
-                curr_view_metric_pr_pts_to_compute_scale = (
-                    curr_view_no_norm_pr_pts.detach()
-                    * preds[i]["metric_scaling_factor"].unsqueeze(-1).unsqueeze(-1)
-                )
+                curr_view_metric_pr_pts_to_compute_scale = curr_view_no_norm_pr_pts.detach() * preds[i][
+                    "metric_scaling_factor"
+                ].unsqueeze(-1).unsqueeze(-1)
             else:
-                curr_view_metric_pr_pts_to_compute_scale = (
-                    curr_view_no_norm_pr_pts.clone()
-                )
-            metric_pr_pts_to_compute_scale.append(
-                curr_view_metric_pr_pts_to_compute_scale
-            )
+                curr_view_metric_pr_pts_to_compute_scale = curr_view_no_norm_pr_pts.clone()
+            metric_pr_pts_to_compute_scale.append(curr_view_metric_pr_pts_to_compute_scale)
 
         if dist_clip is not None:
             # Points that are too far-away == invalid
@@ -5128,9 +4669,7 @@ class DisentangledFactoredGeometryScaleRegr3D(Criterion, MultiLoss):
         # Get ambiguous masks
         ambiguous_masks = []
         for i in range(n_views):
-            ambiguous_masks.append(
-                (~batch[i]["non_ambiguous_mask"]) & (~valid_masks[i])
-            )
+            ambiguous_masks.append((~batch[i]["non_ambiguous_mask"]) & (~valid_masks[i]))
 
         # Pack into info dicts
         gt_info = []
@@ -5198,37 +4737,29 @@ class DisentangledFactoredGeometryScaleRegr3D(Criterion, MultiLoss):
 
             # Get the predicted world-frame pointmaps using the different factors
             if self.depth_type_for_loss == "depth_along_ray":
-                pred_ray_directions_pts3d = (
-                    convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
-                        pred_ray_directions,
-                        gt_depth,
-                        gt_pose_trans,
-                        gt_pose_quats,
-                    )
+                pred_ray_directions_pts3d = convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
+                    pred_ray_directions,
+                    gt_depth,
+                    gt_pose_trans,
+                    gt_pose_quats,
                 )
-                pred_depth_pts3d = (
-                    convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
-                        gt_ray_directions,
-                        pred_depth,
-                        gt_pose_trans,
-                        gt_pose_quats,
-                    )
+                pred_depth_pts3d = convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
+                    gt_ray_directions,
+                    pred_depth,
+                    gt_pose_trans,
+                    gt_pose_quats,
                 )
-                pred_pose_trans_pts3d = (
-                    convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
-                        gt_ray_directions,
-                        gt_depth,
-                        pred_pose_trans,
-                        gt_pose_quats,
-                    )
+                pred_pose_trans_pts3d = convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
+                    gt_ray_directions,
+                    gt_depth,
+                    pred_pose_trans,
+                    gt_pose_quats,
                 )
-                pred_pose_quats_pts3d = (
-                    convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
-                        gt_ray_directions,
-                        gt_depth,
-                        gt_pose_trans,
-                        pred_pose_quats,
-                    )
+                pred_pose_quats_pts3d = convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
+                    gt_ray_directions,
+                    gt_depth,
+                    gt_pose_trans,
+                    pred_pose_quats,
                 )
             else:
                 raise NotImplementedError
@@ -5244,16 +4775,10 @@ class DisentangledFactoredGeometryScaleRegr3D(Criterion, MultiLoss):
             else:
                 # Flatten the H x W dimensions to H*W
                 batch_size, _, _, pts_dim = gt_pts3d.shape
-                pred_ray_directions_pts3d = pred_ray_directions_pts3d.view(
-                    batch_size, -1, pts_dim
-                )
+                pred_ray_directions_pts3d = pred_ray_directions_pts3d.view(batch_size, -1, pts_dim)
                 pred_depth_pts3d = pred_depth_pts3d.view(batch_size, -1, pts_dim)
-                pred_pose_trans_pts3d = pred_pose_trans_pts3d.view(
-                    batch_size, -1, pts_dim
-                )
-                pred_pose_quats_pts3d = pred_pose_quats_pts3d.view(
-                    batch_size, -1, pts_dim
-                )
+                pred_pose_trans_pts3d = pred_pose_trans_pts3d.view(batch_size, -1, pts_dim)
+                pred_pose_quats_pts3d = pred_pose_quats_pts3d.view(batch_size, -1, pts_dim)
                 gt_pts3d = gt_pts3d.view(batch_size, -1, pts_dim)
                 valid_masks[i] = valid_masks[i].view(batch_size, -1)
 
@@ -5266,23 +4791,17 @@ class DisentangledFactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 pred_pose_quats_pts3d = apply_log_to_norm(pred_pose_quats_pts3d)
 
             # Compute pose translation loss
-            pose_trans_loss = self.criterion(
-                pred_pose_trans_pts3d, gt_pts3d, factor="pose_trans"
-            )
+            pose_trans_loss = self.criterion(pred_pose_trans_pts3d, gt_pts3d, factor="pose_trans")
             pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
             pose_trans_losses.append(pose_trans_loss)
 
             # Compute pose rotation loss
-            pose_quats_loss = self.criterion(
-                pred_pose_quats_pts3d, gt_pts3d, factor="pose_quats"
-            )
+            pose_quats_loss = self.criterion(pred_pose_quats_pts3d, gt_pts3d, factor="pose_quats")
             pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
             pose_quats_losses.append(pose_quats_loss)
 
             # Compute ray direction loss
-            ray_directions_loss = self.criterion(
-                pred_ray_directions_pts3d, gt_pts3d, factor="ray_directions"
-            )
+            ray_directions_loss = self.criterion(pred_ray_directions_pts3d, gt_pts3d, factor="ray_directions")
             ray_directions_loss = ray_directions_loss * self.ray_directions_loss_weight
             ray_directions_losses.append(ray_directions_loss)
 
@@ -5297,9 +4816,7 @@ class DisentangledFactoredGeometryScaleRegr3D(Criterion, MultiLoss):
                 gt_metric_norm_factor = apply_log_to_norm(gt_metric_norm_factor)
                 pr_metric_norm_factor = apply_log_to_norm(pr_metric_norm_factor)
             scale_loss = (
-                self.criterion(
-                    pr_metric_norm_factor, gt_metric_norm_factor, factor="scale"
-                )
+                self.criterion(pr_metric_norm_factor, gt_metric_norm_factor, factor="scale")
                 * self.scale_loss_weight
             )
         else:
@@ -5348,9 +4865,7 @@ class DisentangledFactoredGeometryScaleRegr3D(Criterion, MultiLoss):
         return losses, (details | {})
 
 
-class DisentangledFactoredGeometryScaleRegr3DPlusNormalGMLoss(
-    DisentangledFactoredGeometryScaleRegr3D
-):
+class DisentangledFactoredGeometryScaleRegr3DPlusNormalGMLoss(DisentangledFactoredGeometryScaleRegr3D):
     """
     Disentangled Regression, Normals & Gradient Matching Loss for Factored Geometry & Scale.
     """
@@ -5412,9 +4927,7 @@ class DisentangledFactoredGeometryScaleRegr3DPlusNormalGMLoss(
             pose_trans_loss_weight=pose_trans_loss_weight,
             scale_loss_weight=scale_loss_weight,
         )
-        self.apply_normal_and_gm_loss_to_synthetic_data_only = (
-            apply_normal_and_gm_loss_to_synthetic_data_only
-        )
+        self.apply_normal_and_gm_loss_to_synthetic_data_only = apply_normal_and_gm_loss_to_synthetic_data_only
         self.normal_loss_weight = normal_loss_weight
         self.gm_loss_weight = gm_loss_weight
 
@@ -5453,9 +4966,7 @@ class DisentangledFactoredGeometryScaleRegr3DPlusNormalGMLoss(
                 synthetic_mask = synthetic_mask.expand(
                     -1, pred_depth_z.shape[1], pred_depth_z.shape[2]
                 )  # (B, H, W)
-                valid_mask_for_normal_gm_loss = (
-                    valid_mask_for_normal_gm_loss & synthetic_mask
-                )
+                valid_mask_for_normal_gm_loss = valid_mask_for_normal_gm_loss & synthetic_mask
 
             # Compute the normal loss
             normal_loss = compute_normal_loss(
@@ -5486,37 +4997,29 @@ class DisentangledFactoredGeometryScaleRegr3DPlusNormalGMLoss(
 
             # Get the predicted world-frame pointmaps using the different factors
             if self.depth_type_for_loss == "depth_along_ray":
-                pred_ray_directions_pts3d = (
-                    convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
-                        pred_ray_directions,
-                        gt_depth,
-                        gt_pose_trans,
-                        gt_pose_quats,
-                    )
+                pred_ray_directions_pts3d = convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
+                    pred_ray_directions,
+                    gt_depth,
+                    gt_pose_trans,
+                    gt_pose_quats,
                 )
-                pred_depth_pts3d = (
-                    convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
-                        gt_ray_directions,
-                        pred_depth,
-                        gt_pose_trans,
-                        gt_pose_quats,
-                    )
+                pred_depth_pts3d = convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
+                    gt_ray_directions,
+                    pred_depth,
+                    gt_pose_trans,
+                    gt_pose_quats,
                 )
-                pred_pose_trans_pts3d = (
-                    convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
-                        gt_ray_directions,
-                        gt_depth,
-                        pred_pose_trans,
-                        gt_pose_quats,
-                    )
+                pred_pose_trans_pts3d = convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
+                    gt_ray_directions,
+                    gt_depth,
+                    pred_pose_trans,
+                    gt_pose_quats,
                 )
-                pred_pose_quats_pts3d = (
-                    convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
-                        gt_ray_directions,
-                        gt_depth,
-                        gt_pose_trans,
-                        pred_pose_quats,
-                    )
+                pred_pose_quats_pts3d = convert_ray_dirs_depth_along_ray_pose_trans_quats_to_pointmap(
+                    gt_ray_directions,
+                    gt_depth,
+                    gt_pose_trans,
+                    pred_pose_quats,
                 )
             else:
                 raise NotImplementedError
@@ -5532,16 +5035,10 @@ class DisentangledFactoredGeometryScaleRegr3DPlusNormalGMLoss(
             else:
                 # Flatten the H x W dimensions to H*W
                 batch_size, _, _, pts_dim = gt_pts3d.shape
-                pred_ray_directions_pts3d = pred_ray_directions_pts3d.view(
-                    batch_size, -1, pts_dim
-                )
+                pred_ray_directions_pts3d = pred_ray_directions_pts3d.view(batch_size, -1, pts_dim)
                 pred_depth_pts3d = pred_depth_pts3d.view(batch_size, -1, pts_dim)
-                pred_pose_trans_pts3d = pred_pose_trans_pts3d.view(
-                    batch_size, -1, pts_dim
-                )
-                pred_pose_quats_pts3d = pred_pose_quats_pts3d.view(
-                    batch_size, -1, pts_dim
-                )
+                pred_pose_trans_pts3d = pred_pose_trans_pts3d.view(batch_size, -1, pts_dim)
+                pred_pose_quats_pts3d = pred_pose_quats_pts3d.view(batch_size, -1, pts_dim)
                 gt_pts3d = gt_pts3d.view(batch_size, -1, pts_dim)
                 valid_masks[i] = valid_masks[i].view(batch_size, -1)
 
@@ -5554,23 +5051,17 @@ class DisentangledFactoredGeometryScaleRegr3DPlusNormalGMLoss(
                 pred_pose_quats_pts3d = apply_log_to_norm(pred_pose_quats_pts3d)
 
             # Compute pose translation loss
-            pose_trans_loss = self.criterion(
-                pred_pose_trans_pts3d, gt_pts3d, factor="pose_trans"
-            )
+            pose_trans_loss = self.criterion(pred_pose_trans_pts3d, gt_pts3d, factor="pose_trans")
             pose_trans_loss = pose_trans_loss * self.pose_trans_loss_weight
             pose_trans_losses.append(pose_trans_loss)
 
             # Compute pose rotation loss
-            pose_quats_loss = self.criterion(
-                pred_pose_quats_pts3d, gt_pts3d, factor="pose_quats"
-            )
+            pose_quats_loss = self.criterion(pred_pose_quats_pts3d, gt_pts3d, factor="pose_quats")
             pose_quats_loss = pose_quats_loss * self.pose_quats_loss_weight
             pose_quats_losses.append(pose_quats_loss)
 
             # Compute ray direction loss
-            ray_directions_loss = self.criterion(
-                pred_ray_directions_pts3d, gt_pts3d, factor="ray_directions"
-            )
+            ray_directions_loss = self.criterion(pred_ray_directions_pts3d, gt_pts3d, factor="ray_directions")
             ray_directions_loss = ray_directions_loss * self.ray_directions_loss_weight
             ray_directions_losses.append(ray_directions_loss)
 
@@ -5585,9 +5076,7 @@ class DisentangledFactoredGeometryScaleRegr3DPlusNormalGMLoss(
                 gt_metric_norm_factor = apply_log_to_norm(gt_metric_norm_factor)
                 pr_metric_norm_factor = apply_log_to_norm(pr_metric_norm_factor)
             scale_loss = (
-                self.criterion(
-                    pr_metric_norm_factor, gt_metric_norm_factor, factor="scale"
-                )
+                self.criterion(pr_metric_norm_factor, gt_metric_norm_factor, factor="scale")
                 * self.scale_loss_weight
             )
         else:

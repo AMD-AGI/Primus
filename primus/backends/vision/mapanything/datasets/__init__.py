@@ -7,27 +7,48 @@ MapAnything Datasets
 
 import torch
 
-from primus.backends.vision.mapanything.datasets.wai.aerialmegadepth import AerialMegaDepthWAI  # noqa
+from primus.backends.vision.mapanything.datasets.wai.aerialmegadepth import (  # noqa
+    AerialMegaDepthWAI,
+)
 from primus.backends.vision.mapanything.datasets.wai.ase import ASEWAI  # noqa
-from primus.backends.vision.mapanything.datasets.wai.blendedmvs import BlendedMVSWAI  # noqa
+from primus.backends.vision.mapanything.datasets.wai.blendedmvs import (  # noqa
+    BlendedMVSWAI,
+)
 from primus.backends.vision.mapanything.datasets.wai.dl3dv import DL3DVWAI  # noqa
-from primus.backends.vision.mapanything.datasets.wai.dynamicreplica import DynamicReplicaWAI  # noqa
+from primus.backends.vision.mapanything.datasets.wai.dynamicreplica import (  # noqa
+    DynamicReplicaWAI,
+)
 from primus.backends.vision.mapanything.datasets.wai.eth3d import ETH3DWAI  # noqa
-from primus.backends.vision.mapanything.datasets.wai.megadepth import MegaDepthWAI  # noqa
+from primus.backends.vision.mapanything.datasets.wai.megadepth import (  # noqa
+    MegaDepthWAI,
+)
 from primus.backends.vision.mapanything.datasets.wai.mpsd import MPSDWAI  # noqa
-from primus.backends.vision.mapanything.datasets.wai.mvs_synth import MVSSynthWAI  # noqa
-from primus.backends.vision.mapanything.datasets.wai.paralleldomain4d import ParallelDomain4DWAI  # noqa
-from primus.backends.vision.mapanything.datasets.wai.sailvos3d import SAILVOS3DWAI  # noqa
-from primus.backends.vision.mapanything.datasets.wai.scannetpp import ScanNetPPWAI  # noqa
+from primus.backends.vision.mapanything.datasets.wai.mvs_synth import (  # noqa
+    MVSSynthWAI,
+)
+from primus.backends.vision.mapanything.datasets.wai.paralleldomain4d import (  # noqa
+    ParallelDomain4DWAI,
+)
+from primus.backends.vision.mapanything.datasets.wai.sailvos3d import (  # noqa
+    SAILVOS3DWAI,
+)
+from primus.backends.vision.mapanything.datasets.wai.scannetpp import (  # noqa
+    ScanNetPPWAI,
+)
 from primus.backends.vision.mapanything.datasets.wai.spring import SpringWAI  # noqa
-from primus.backends.vision.mapanything.datasets.wai.tav2_wb import TartanAirV2WBWAI  # noqa
-from primus.backends.vision.mapanything.datasets.wai.unrealstereo4k import UnrealStereo4KWAI  # noqa
-from primus.backends.vision.mapanything.utils.train_tools import get_rank, get_world_size
+from primus.backends.vision.mapanything.datasets.wai.tav2_wb import (  # noqa
+    TartanAirV2WBWAI,
+)
+from primus.backends.vision.mapanything.datasets.wai.unrealstereo4k import (  # noqa
+    UnrealStereo4KWAI,
+)
+from primus.backends.vision.mapanything.utils.train_tools import (
+    get_rank,
+    get_world_size,
+)
 
 
-def get_test_data_loader(
-    dataset, batch_size, num_workers=8, shuffle=False, drop_last=False, pin_mem=True
-):
+def get_test_data_loader(dataset, batch_size, num_workers=8, shuffle=False, drop_last=False, pin_mem=True):
     "Get simple PyTorch dataloader corresponding to the testing dataset"
     # PyTorch dataset
     if isinstance(dataset, str):
@@ -61,9 +82,7 @@ def get_test_data_loader(
     return data_loader
 
 
-def get_test_many_ar_data_loader(
-    dataset, batch_size, num_workers=8, drop_last=False, pin_mem=True
-):
+def get_test_many_ar_data_loader(dataset, batch_size, num_workers=8, drop_last=False, pin_mem=True):
     "Get PyTorch dataloader corresponding to the testing dataset that supports many aspect ratios"
     # PyTorch dataset
     if isinstance(dataset, str):

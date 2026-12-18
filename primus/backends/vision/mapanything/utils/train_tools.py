@@ -152,9 +152,7 @@ class MetricLogger(object):
             return self.meters[attr]
         if attr in self.__dict__:
             return self.__dict__[attr]
-        raise AttributeError(
-            "'{}' object has no attribute '{}'".format(type(self).__name__, attr)
-        )
+        raise AttributeError("'{}' object has no attribute '{}'".format(type(self).__name__, attr))
 
     def __str__(self):
         """
@@ -264,11 +262,7 @@ class MetricLogger(object):
                 break
         total_time = time.time() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
-        print(
-            "{} Total time: {} ({:.4f} s / it)".format(
-                header, total_time_str, total_time / len_iterable
-            )
-        )
+        print("{} Total time: {} ({:.4f} s / it)".format(header, total_time_str, total_time / len_iterable))
 
 
 def setup_for_distributed(is_master):
@@ -386,9 +380,7 @@ def init_distributed_mode(args):
     torch.cuda.set_device(args.gpu)
     args.dist_backend = "nccl"
     print(
-        "| distributed init (rank {}): {}, gpu {}".format(
-            args.rank, args.dist_url, args.gpu
-        ),
+        "| distributed init (rank {}): {}, gpu {}".format(args.rank, args.dist_url, args.gpu),
         flush=True,
     )
     torch.distributed.init_process_group(
@@ -449,9 +441,7 @@ class NativeScalerWithGradNormCount:
                     optimizer
                 )  # unscale the gradients of optimizer's assigned params in-place
                 if isinstance(parameters, (list, tuple)):
-                    norm = [
-                        torch.nn.utils.clip_grad_norm_(p, clip_grad) for p in parameters
-                    ]
+                    norm = [torch.nn.utils.clip_grad_norm_(p, clip_grad) for p in parameters]
                 else:
                     norm = torch.nn.utils.clip_grad_norm_(parameters, clip_grad)
             else:
@@ -506,17 +496,10 @@ def get_grad_norm_(parameters, norm_type: float = 2.0) -> torch.Tensor:
             if len(params) > 0:
                 device = params[0].grad.device
                 if norm_type == inf:
-                    group_norm = max(
-                        p.grad.detach().abs().max().to(device) for p in params
-                    )
+                    group_norm = max(p.grad.detach().abs().max().to(device) for p in params)
                 else:
                     group_norm = torch.norm(
-                        torch.stack(
-                            [
-                                torch.norm(p.grad.detach(), norm_type).to(device)
-                                for p in params
-                            ]
-                        ),
+                        torch.stack([torch.norm(p.grad.detach(), norm_type).to(device) for p in params]),
                         norm_type,
                     )
             else:
@@ -536,17 +519,13 @@ def get_grad_norm_(parameters, norm_type: float = 2.0) -> torch.Tensor:
         total_norm = max(p.grad.detach().abs().max().to(device) for p in parameters)
     else:
         total_norm = torch.norm(
-            torch.stack(
-                [torch.norm(p.grad.detach(), norm_type).to(device) for p in parameters]
-            ),
+            torch.stack([torch.norm(p.grad.detach(), norm_type).to(device) for p in parameters]),
             norm_type,
         )
     return total_norm
 
 
-def save_model(
-    args, epoch, model_without_ddp, optimizer, loss_scaler, fname=None, best_so_far=None
-):
+def save_model(args, epoch, model_without_ddp, optimizer, loss_scaler, fname=None, best_so_far=None):
     """
     Save model checkpoint to disk.
 
@@ -604,9 +583,7 @@ def load_model(train_args, model_without_ddp, optimizer, loss_scaler):
                 train_args.resume_ckpt, map_location="cpu", check_hash=True
             )
         else:
-            checkpoint = torch.load(
-                train_args.resume_ckpt, map_location="cpu", weights_only=False
-            )
+            checkpoint = torch.load(train_args.resume_ckpt, map_location="cpu", weights_only=False)
         print("Resume checkpoint %s" % train_args.resume_ckpt)
         model_without_ddp.load_state_dict(checkpoint["model"], strict=False)
         train_args.start_epoch = checkpoint["epoch"] + 1
@@ -702,9 +679,7 @@ def filename(obj):
         obj = repr(obj)
     obj = str(obj).replace("()", "")
     obj = _replace(obj, "_,(*/\1\2", "-__x%/,", rm=" )'\"")
-    assert all(len(s) < 256 for s in obj.split(os.sep)), (
-        "filename too long (>256 characters):\n" + obj
-    )
+    assert all(len(s) < 256 for s in obj.split(os.sep)), "filename too long (>256 characters):\n" + obj
     return obj
 
 
@@ -730,9 +705,7 @@ def compute_effective_lrs(train_args):
     print("Effective batch size: %d" % eff_batch_size)
     # Compute the effective default learning rate
     if train_args.lr is None:  # only base_lr is specified
-        train_args.lr = train_args.blr * math.sqrt(
-            eff_batch_size / train_args.base_eff_batch_size
-        )
+        train_args.lr = train_args.blr * math.sqrt(eff_batch_size / train_args.base_eff_batch_size)
     print(
         f"Base default lr for effective batch size {eff_batch_size}: %.2e"
         % (train_args.lr * math.sqrt(train_args.base_eff_batch_size / eff_batch_size))
@@ -740,15 +713,10 @@ def compute_effective_lrs(train_args):
     print("Actual default lr: %.2e" % train_args.lr)
     for submodule, config in train_args.submodule_configs.items():
         if config.get("lr") is None:  # only base_lr is specified
-            config["lr"] = config["blr"] * math.sqrt(
-                eff_batch_size / train_args.base_eff_batch_size
-            )
+            config["lr"] = config["blr"] * math.sqrt(eff_batch_size / train_args.base_eff_batch_size)
         print(
             f"Submodule {submodule} base lr for effective batch size {eff_batch_size}: %.2e"
-            % (
-                config["lr"]
-                * math.sqrt(train_args.base_eff_batch_size / eff_batch_size)
-            )
+            % (config["lr"] * math.sqrt(train_args.base_eff_batch_size / eff_batch_size))
         )
         print(f"Submodule {submodule} actual lr: %.2e" % config["lr"])
 
@@ -846,13 +814,9 @@ def get_parameter_groups(
             }
             submodule_name_mapping = submodule_name if submodule_name else "default"
             if submodule_name_mapping not in parameter_group_name_to_idx_map:
-                parameter_group_name_to_idx_map[submodule_name_mapping] = [
-                    mapping_index
-                ]
+                parameter_group_name_to_idx_map[submodule_name_mapping] = [mapping_index]
             else:
-                parameter_group_name_to_idx_map[submodule_name_mapping].append(
-                    mapping_index
-                )
+                parameter_group_name_to_idx_map[submodule_name_mapping].append(mapping_index)
             parameter_group_idx_to_name_map[mapping_index] = submodule_name_mapping
             mapping_index += 1
 
@@ -921,12 +885,7 @@ def adjust_learning_rate(
                 lr = lr * epoch / warmup_epochs
             else:
                 lr = min_lr + (lr - min_lr) * 0.5 * (
-                    1.0
-                    + math.cos(
-                        math.pi
-                        * (epoch - warmup_epochs)
-                        / (train_args.epochs - warmup_epochs)
-                    )
+                    1.0 + math.cos(math.pi * (epoch - warmup_epochs) / (train_args.epochs - warmup_epochs))
                 )
         else:
             raise ValueError(f"Schedule type {schedule_type} not implemented")

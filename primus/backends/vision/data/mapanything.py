@@ -86,9 +86,7 @@ def _train_expression(dataset_config: dict[str, Any]) -> str:
         return str(configured)
     expr = _default_dataset_expression(dataset_config, split="train")
     if not expr:
-        raise ValueError(
-            "Set data.train_datasets or data.root_data_dir + data.metadata_dir for MapAnything."
-        )
+        raise ValueError("Set data.train_datasets or data.root_data_dir + data.metadata_dir for MapAnything.")
     return expr
 
 
@@ -144,7 +142,9 @@ def build_mapanything_eval_dataset(dataset_config: dict[str, Any], num_batches: 
 
     dataset = eval(expression, _dataset_namespace())  # noqa: S307 - same dataset expression as upstream
     num_views = max(int(dataset_config.get("num_views", _DEFAULT_NUM_VIEWS)), 1)
-    batch_size = max(int(dataset_config.get("val_batch_size") or (_max_images(dataset_config) // num_views)), 1)
+    batch_size = max(
+        int(dataset_config.get("val_batch_size") or (_max_images(dataset_config) // num_views)), 1
+    )
     workers = int(dataset_config.get("val_num_workers", min(int(dataset_config.get("num_workers", 4)), 4)))
     # Single unshuffled replica so every rank materializes the identical eval batch list.
     loader = DataLoader(

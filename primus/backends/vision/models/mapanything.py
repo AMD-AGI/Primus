@@ -321,7 +321,14 @@ def _prewarm_aiter_flash_attn() -> None:
             k = torch.zeros(1, 16, 2, 64, device=dev, dtype=torch.bfloat16, requires_grad=True)
             v = torch.zeros(1, 16, 2, 64, device=dev, dtype=torch.bfloat16, requires_grad=True)
             out = aiter.flash_attn_func(
-                q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, window_size=(-1, -1), return_lse=True
+                q,
+                k,
+                v,
+                dropout_p=0.0,
+                softmax_scale=None,
+                causal=False,
+                window_size=(-1, -1),
+                return_lse=True,
             )
             if isinstance(out, tuple):
                 out = out[0]
@@ -416,6 +423,7 @@ def _try_install_aiter_attention() -> None:
     try:
         import aiter
         import uniception.models.utils.transformer_blocks as uc_blocks
+
         from primus.backends.vision.attention import _FunctionalWithAttention
 
         if not hasattr(aiter, "flash_attn_func"):
@@ -428,7 +436,9 @@ def _try_install_aiter_attention() -> None:
         _prewarm_aiter_flash_attn()
         original_sdpa = uc_blocks.F.scaled_dot_product_attention
 
-        def wrapped_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs):
+        def wrapped_sdpa(
+            query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs
+        ):
             if (
                 attn_mask is None
                 and dropout_p == 0.0
@@ -586,7 +596,9 @@ class MapAnythingForTraining(VisionModelForTraining):
             warn_not_in_submodule=False,
         )
         if not groups:
-            raise RuntimeError("MapAnything has no trainable parameters. Check freeze_params / submodule_configs.")
+            raise RuntimeError(
+                "MapAnything has no trainable parameters. Check freeze_params / submodule_configs."
+            )
         return groups
 
     def export_state_dict(self) -> dict[str, torch.Tensor]:

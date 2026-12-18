@@ -104,14 +104,10 @@ def thresh_inliers(gt, pred, thresh=1.03, mask=None, output_scaling_factor=1.0):
         rel_1 = np.nan_to_num(
             gt_norm / pred_norm, nan=thresh + 1, posinf=thresh + 1, neginf=thresh + 1
         )  # pred=0 should be an outlier
-        rel_2 = np.nan_to_num(
-            pred_norm / gt_norm, nan=0, posinf=0, neginf=0
-        )  # gt=0 is masked out anyways
+        rel_2 = np.nan_to_num(pred_norm / gt_norm, nan=0, posinf=0, neginf=0)  # gt=0 is masked out anyways
 
     max_rel = np.maximum(rel_1, rel_2)
-    inliers = ((0 < max_rel) & (max_rel < thresh)).astype(
-        np.float32
-    )  # 1 for inliers, 0 for outliers
+    inliers = ((0 < max_rel) & (max_rel < thresh)).astype(np.float32)  # 1 for inliers, 0 for outliers
 
     inlier_ratio, valid = valid_mean(inliers, combined_mask)
 
@@ -253,9 +249,7 @@ def mat_to_quat(matrix: torch.Tensor) -> torch.Tensor:
         raise ValueError(f"Invalid rotation matrix shape {matrix.shape}.")
 
     batch_dim = matrix.shape[:-2]
-    m00, m01, m02, m10, m11, m12, m20, m21, m22 = torch.unbind(
-        matrix.reshape(batch_dim + (9,)), dim=-1
-    )
+    m00, m01, m02, m10, m11, m12, m20, m21, m22 = torch.unbind(matrix.reshape(batch_dim + (9,)), dim=-1)
 
     q_abs = _sqrt_positive_part(
         torch.stack(
@@ -295,9 +289,9 @@ def mat_to_quat(matrix: torch.Tensor) -> torch.Tensor:
 
     # if not for numerical problems, quat_candidates[i] should be same (up to a sign),
     # forall i; we pick the best-conditioned one (with the largest denominator)
-    out = quat_candidates[
-        F.one_hot(q_abs.argmax(dim=-1), num_classes=4) > 0.5, :
-    ].reshape(batch_dim + (4,))  # pylint: disable=not-callable
+    out = quat_candidates[F.one_hot(q_abs.argmax(dim=-1), num_classes=4) > 0.5, :].reshape(
+        batch_dim + (4,)
+    )  # pylint: disable=not-callable
 
     # Convert from rijk to ijkr
     out = out[..., [1, 2, 3, 0]]
@@ -489,19 +483,11 @@ def se3_to_relative_pose_error(pred_se3, gt_se3, num_frames):
 
     # Compute relative camera poses between pairs
     # We use closed_form_inverse to avoid potential numerical loss by torch.inverse()
-    relative_pose_gt = closed_form_inverse_se3(gt_se3[pair_idx_i1]).bmm(
-        gt_se3[pair_idx_i2]
-    )
-    relative_pose_pred = closed_form_inverse_se3(pred_se3[pair_idx_i1]).bmm(
-        pred_se3[pair_idx_i2]
-    )
+    relative_pose_gt = closed_form_inverse_se3(gt_se3[pair_idx_i1]).bmm(gt_se3[pair_idx_i2])
+    relative_pose_pred = closed_form_inverse_se3(pred_se3[pair_idx_i1]).bmm(pred_se3[pair_idx_i2])
 
     # Compute the difference in rotation and translation
-    rel_rangle_deg = rotation_angle(
-        relative_pose_gt[:, :3, :3], relative_pose_pred[:, :3, :3]
-    )
-    rel_tangle_deg = translation_angle(
-        relative_pose_gt[:, :3, 3], relative_pose_pred[:, :3, 3]
-    )
+    rel_rangle_deg = rotation_angle(relative_pose_gt[:, :3, :3], relative_pose_pred[:, :3, :3])
+    rel_tangle_deg = translation_angle(relative_pose_gt[:, :3, 3], relative_pose_pred[:, :3, 3])
 
     return rel_rangle_deg, rel_tangle_deg

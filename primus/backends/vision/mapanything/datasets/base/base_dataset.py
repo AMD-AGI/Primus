@@ -12,6 +12,7 @@ import PIL
 import torch
 import torchvision.transforms as tvf
 from scipy.spatial.transform import Rotation
+from uniception.models.encoders.image_normalizations import IMAGE_NORMALIZATION_DICT
 
 from primus.backends.vision.mapanything.datasets.base.easy_dataset import EasyDataset
 from primus.backends.vision.mapanything.utils.cropping import (
@@ -24,7 +25,6 @@ from primus.backends.vision.mapanything.utils.geometry import (
     depthmap_to_camera_coordinates,
     get_absolute_pointmaps_and_rays_info,
 )
-from uniception.models.encoders.image_normalizations import IMAGE_NORMALIZATION_DICT
 
 
 class BaseDataset(EasyDataset):
@@ -139,7 +139,9 @@ class BaseDataset(EasyDataset):
         self.max_num_retries = max_num_retries
 
         # Initialize the dataset type flags
-        self.is_metric_scale = False  # by default a dataset is not metric scale, subclasses can overwrite this
+        self.is_metric_scale = (
+            False  # by default a dataset is not metric scale, subclasses can overwrite this
+        )
         self.is_synthetic = False  # by default a dataset is not synthetic, subclasses can overwrite this
 
     def _load_data(self):
@@ -162,7 +164,9 @@ class BaseDataset(EasyDataset):
             {self.split=},
             {self.seed=},
             resolutions={resolutions_str},
-            {self.transform=})""".replace("self.", "")
+            {self.transform=})""".replace(
+                "self.", ""
+            )
             .replace("\n", "")
             .replace("   ", "")
         )
@@ -184,9 +188,9 @@ class BaseDataset(EasyDataset):
         elif isinstance(resolutions, tuple):
             resolutions = [resolutions]
         elif isinstance(resolutions, list):
-            assert all(isinstance(res, tuple) for res in resolutions), (
-                f"Bad type for {resolutions=}, should be int or tuple of ints or list of tuples of ints"
-            )
+            assert all(
+                isinstance(res, tuple) for res in resolutions
+            ), f"Bad type for {resolutions=}, should be int or tuple of ints or list of tuples of ints"
         else:
             raise ValueError(
                 f"Bad type for {resolutions=}, should be int or tuple of ints or list of tuples of ints"
@@ -198,12 +202,8 @@ class BaseDataset(EasyDataset):
                 width = height = resolution
             else:
                 width, height = resolution
-            assert isinstance(width, int), (
-                f"Bad type for {width=} {type(width)=}, should be int"
-            )
-            assert isinstance(height, int), (
-                f"Bad type for {height=} {type(height)=}, should be int"
-            )
+            assert isinstance(width, int), f"Bad type for {width=} {type(width)=}, should be int"
+            assert isinstance(height, int), f"Bad type for {height=} {type(height)=}, should be int"
             self._resolutions.append((width, height))
 
     def _crop_resize_if_necessary(
@@ -255,14 +255,12 @@ class BaseDataset(EasyDataset):
                 crop_width = right - left
                 crop_height = bottom - top
                 if crop_width > resolution[0] and crop_height > resolution[1]:
-                    image, depthmap, intrinsics, additional_quantities = (
-                        crop_image_and_other_optional_info(
-                            image=image,
-                            crop_bbox=crop_bbox,
-                            depthmap=depthmap,
-                            camera_intrinsics=intrinsics,
-                            additional_quantities=additional_quantities,
-                        )
+                    image, depthmap, intrinsics, additional_quantities = crop_image_and_other_optional_info(
+                        image=image,
+                        crop_bbox=crop_bbox,
+                        depthmap=depthmap,
+                        camera_intrinsics=intrinsics,
+                        additional_quantities=additional_quantities,
                     )
 
         # Get the target resolution for re-scaling
@@ -271,14 +269,12 @@ class BaseDataset(EasyDataset):
             target_rescale_resolution += self._rng.integers(0, self.aug_crop)
 
         # High-quality Lanczos down-scaling if necessary
-        image, depthmap, intrinsics, additional_quantities = (
-            rescale_image_and_other_optional_info(
-                image=image,
-                output_resolution=target_rescale_resolution,
-                depthmap=depthmap,
-                camera_intrinsics=intrinsics,
-                additional_quantities_to_be_resized_with_nearest=additional_quantities,
-            )
+        image, depthmap, intrinsics, additional_quantities = rescale_image_and_other_optional_info(
+            image=image,
+            output_resolution=target_rescale_resolution,
+            depthmap=depthmap,
+            camera_intrinsics=intrinsics,
+            additional_quantities_to_be_resized_with_nearest=additional_quantities,
         )
 
         # Actual cropping (if necessary)
@@ -293,14 +289,12 @@ class BaseDataset(EasyDataset):
             output_camera_matrix=new_intrinsics,
             output_resolution=resolution,
         )
-        image, depthmap, new_intrinsics, additional_quantities = (
-            crop_image_and_other_optional_info(
-                image=image,
-                crop_bbox=crop_bbox,
-                depthmap=depthmap,
-                camera_intrinsics=intrinsics,
-                additional_quantities=additional_quantities,
-            )
+        image, depthmap, new_intrinsics, additional_quantities = crop_image_and_other_optional_info(
+            image=image,
+            crop_bbox=crop_bbox,
+            depthmap=depthmap,
+            camera_intrinsics=intrinsics,
+            additional_quantities=additional_quantities,
         )
 
         # Return the output
@@ -361,22 +355,17 @@ class BaseDataset(EasyDataset):
                 if use_bidirectional_covis:
                     # Use bidirectional covisibility (slower for large memory-mapped arrays)
                     pairwise_covisibility = (
-                        scene_pairwise_covisibility[current, :]
-                        + scene_pairwise_covisibility[:, current].T
+                        scene_pairwise_covisibility[current, :] + scene_pairwise_covisibility[:, current].T
                     ) / 2
                 else:
                     # Use only row access (faster for large memory-mapped arrays)
                     pairwise_covisibility = scene_pairwise_covisibility[current, :]
                 # Normalize the covisibility using self covisibility
-                pairwise_covisibility = pairwise_covisibility / (
-                    pairwise_covisibility[current] + 1e-8
-                )
+                pairwise_covisibility = pairwise_covisibility / (pairwise_covisibility[current] + 1e-8)
                 # Assign overlap score of zero to self-pairs
                 pairwise_covisibility[current] = 0
                 # Threshold the covisibility to get adjacency list for the current node
-                adjacency_list_for_current = (
-                    pairwise_covisibility > self.covisibility_thres
-                ).astype(int)
+                adjacency_list_for_current = (pairwise_covisibility > self.covisibility_thres).astype(int)
                 adjacency_list_for_current = np.flatnonzero(adjacency_list_for_current)
                 # Get all unvisited neighbors
                 candidates = [
@@ -431,9 +420,7 @@ class BaseDataset(EasyDataset):
             view_indices = self._rng.permutation(num_views_in_scene)
         elif num_views_to_sample > num_views_in_scene:
             # Select all views in the scene and repeat them to get the desired number of views
-            view_indices = self._rng.choice(
-                num_views_in_scene, size=num_views_to_sample, replace=True
-            )
+            view_indices = self._rng.choice(num_views_in_scene, size=num_views_to_sample, replace=True)
         else:
             # Select a subset of single component connected views in the scene using random walk sampling
             view_indices = self._random_walk_sampling(
@@ -443,9 +430,7 @@ class BaseDataset(EasyDataset):
             )
             # If the required num of views can't be obtained even with 4 retries, repeat existing indices to get the desired number of views
             if len(view_indices) < num_views_to_sample:
-                view_indices = self._rng.choice(
-                    view_indices, size=num_views_to_sample, replace=True
-                )
+                view_indices = self._rng.choice(view_indices, size=num_views_to_sample, replace=True)
 
         return view_indices
 
@@ -493,24 +478,24 @@ class BaseDataset(EasyDataset):
             # Check the depth, intrinsics, and pose data (also other data if present)
             assert "camera_intrinsics" in view
             assert "camera_pose" in view
-            assert np.isfinite(view["camera_pose"]).all(), (
-                f"NaN or infinite values in camera pose for view {view_name(view)}"
-            )
-            assert np.isfinite(view["depthmap"]).all(), (
-                f"NaN or infinite values in depthmap for view {view_name(view)}"
-            )
+            assert np.isfinite(
+                view["camera_pose"]
+            ).all(), f"NaN or infinite values in camera pose for view {view_name(view)}"
+            assert np.isfinite(
+                view["depthmap"]
+            ).all(), f"NaN or infinite values in depthmap for view {view_name(view)}"
             assert "valid_mask" not in view
-            assert "pts3d" not in view, (
-                f"pts3d should not be there, they will be computed afterwards based on intrinsics+depthmap for view {view_name(view)}"
-            )
+            assert (
+                "pts3d" not in view
+            ), f"pts3d should not be there, they will be computed afterwards based on intrinsics+depthmap for view {view_name(view)}"
             if "prior_depth_z" in view:
-                assert np.isfinite(view["prior_depth_z"]).all(), (
-                    f"NaN or infinite values in prior_depth_z for view {view_name(view)}"
-                )
+                assert np.isfinite(
+                    view["prior_depth_z"]
+                ).all(), f"NaN or infinite values in prior_depth_z for view {view_name(view)}"
             if "non_ambiguous_mask" in view:
-                assert np.isfinite(view["non_ambiguous_mask"]).all(), (
-                    f"NaN or infinite values in non_ambiguous_mask for view {view_name(view)}"
-                )
+                assert np.isfinite(
+                    view["non_ambiguous_mask"]
+                ).all(), f"NaN or infinite values in non_ambiguous_mask for view {view_name(view)}"
 
             # Encode the image
             width, height = view["img"].size
@@ -545,15 +530,11 @@ class BaseDataset(EasyDataset):
 
             # Convert ambiguous mask dtype to match valid mask dtype
             if "non_ambiguous_mask" in view:
-                view["non_ambiguous_mask"] = view["non_ambiguous_mask"].astype(
-                    view["valid_mask"].dtype
-                )
+                view["non_ambiguous_mask"] = view["non_ambiguous_mask"].astype(view["valid_mask"].dtype)
             else:
                 ambiguous_mask = view["depthmap"] < 0
                 view["non_ambiguous_mask"] = ~ambiguous_mask
-                view["non_ambiguous_mask"] = view["non_ambiguous_mask"].astype(
-                    view["valid_mask"].dtype
-                )
+                view["non_ambiguous_mask"] = view["non_ambiguous_mask"].astype(view["valid_mask"].dtype)
 
             # Check all datatypes
             for key, val in view.items():
@@ -582,40 +563,30 @@ class BaseDataset(EasyDataset):
             # Notation is (x, y, z, w) for quaternions
             # This also ensures that the camera poses have a positive determinant (right-handed coordinate system)
             view["camera_pose_quats"] = (
-                Rotation.from_matrix(view["camera_pose"][:3, :3])
-                .as_quat()
-                .astype(view["camera_pose"].dtype)
+                Rotation.from_matrix(view["camera_pose"][:3, :3]).as_quat().astype(view["camera_pose"].dtype)
             )
-            view["camera_pose_trans"] = view["camera_pose"][:3, 3].astype(
-                view["camera_pose"].dtype
-            )
+            view["camera_pose_trans"] = view["camera_pose"][:3, 3].astype(view["camera_pose"].dtype)
 
             # Check the pointmaps, rays, depth along ray, and camera pose quaternions and translation to ensure they are finite
-            assert np.isfinite(view["pts3d"]).all(), (
-                f"NaN in pts3d for view {view_name(view)}"
-            )
-            assert np.isfinite(view["valid_mask"]).all(), (
-                f"NaN in valid_mask for view {view_name(view)}"
-            )
-            assert np.isfinite(view["depth_along_ray"]).all(), (
-                f"NaN in depth_along_ray for view {view_name(view)}"
-            )
-            assert np.isfinite(view["ray_directions_cam"]).all(), (
-                f"NaN in ray_directions_cam for view {view_name(view)}"
-            )
-            assert np.isfinite(view["pts3d_cam"]).all(), (
-                f"NaN in pts3d_cam for view {view_name(view)}"
-            )
-            assert np.isfinite(view["camera_pose_quats"]).all(), (
-                f"NaN in camera_pose_quats for view {view_name(view)}"
-            )
-            assert np.isfinite(view["camera_pose_trans"]).all(), (
-                f"NaN in camera_pose_trans for view {view_name(view)}"
-            )
+            assert np.isfinite(view["pts3d"]).all(), f"NaN in pts3d for view {view_name(view)}"
+            assert np.isfinite(view["valid_mask"]).all(), f"NaN in valid_mask for view {view_name(view)}"
+            assert np.isfinite(
+                view["depth_along_ray"]
+            ).all(), f"NaN in depth_along_ray for view {view_name(view)}"
+            assert np.isfinite(
+                view["ray_directions_cam"]
+            ).all(), f"NaN in ray_directions_cam for view {view_name(view)}"
+            assert np.isfinite(view["pts3d_cam"]).all(), f"NaN in pts3d_cam for view {view_name(view)}"
+            assert np.isfinite(
+                view["camera_pose_quats"]
+            ).all(), f"NaN in camera_pose_quats for view {view_name(view)}"
+            assert np.isfinite(
+                view["camera_pose_trans"]
+            ).all(), f"NaN in camera_pose_trans for view {view_name(view)}"
             if "prior_depth_along_ray" in view:
-                assert np.isfinite(view["prior_depth_along_ray"]).all(), (
-                    f"NaN in prior_depth_along_ray for view {view_name(view)}"
-                )
+                assert np.isfinite(
+                    view["prior_depth_along_ray"]
+                ).all(), f"NaN in prior_depth_along_ray for view {view_name(view)}"
 
         return views
 
@@ -629,14 +600,10 @@ class BaseDataset(EasyDataset):
                 return self._getitem_fn(idx)
             except Exception as e:
                 scene_idx = idx[0] if isinstance(idx, tuple) else idx
-                print(
-                    f"Error in {type(self).__name__}.__getitem__ for scene_idx={scene_idx}: {e}"
-                )
+                print(f"Error in {type(self).__name__}.__getitem__ for scene_idx={scene_idx}: {e}")
 
                 if num_retries >= self.max_num_retries:
-                    print(
-                        f"Max retries ({self.max_num_retries}) reached, raising the exception"
-                    )
+                    print(f"Max retries ({self.max_num_retries}) reached, raising the exception")
                     raise e
 
                 # Retry with a different scene index
@@ -650,9 +617,7 @@ class BaseDataset(EasyDataset):
                     # The scene index is idx
                     idx = np.random.randint(0, len(self))
                 scene_idx = idx[0] if isinstance(idx, tuple) else idx
-                print(
-                    f"Retrying with scene_idx={scene_idx} ({num_retries} of {self.max_num_retries})"
-                )
+                print(f"Retrying with scene_idx={scene_idx} ({num_retries} of {self.max_num_retries})")
 
 
 def is_good_type(v):

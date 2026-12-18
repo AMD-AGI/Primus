@@ -115,32 +115,22 @@ class EasyDataset:
             feature_pool_sizes = [num_of_aspect_ratios, num_of_num_views]
             scaling_feature_idx = 1  # Use num_views as scaling feature
         else:
-            raise ValueError(
-                f"Bad type for {self.num_views=}, should be int or list of ints"
-            )
+            raise ValueError(f"Bad type for {self.num_views=}, should be int or list of ints")
 
         if use_dynamic_sampler:
             if max_num_of_images_per_gpu is None:
-                raise ValueError(
-                    "max_num_of_images_per_gpu must be provided when using dynamic sampler"
-                )
+                raise ValueError("max_num_of_images_per_gpu must be provided when using dynamic sampler")
 
             # Create feature-to-batch-size mapping
             if isinstance(self.num_views, list):
                 # Map num_views_idx to batch size: max(1, max_num_of_images_per_gpu // (num_views_idx + dataset.num_views_min))
                 feature_to_batch_size_map = {}
                 for num_views_idx, num_views in enumerate(self.num_views):
-                    batch_size_for_multi_view_sets = max(
-                        1, max_num_of_images_per_gpu // num_views
-                    )
-                    feature_to_batch_size_map[num_views_idx] = (
-                        batch_size_for_multi_view_sets
-                    )
+                    batch_size_for_multi_view_sets = max(1, max_num_of_images_per_gpu // num_views)
+                    feature_to_batch_size_map[num_views_idx] = batch_size_for_multi_view_sets
             else:
                 # For fixed num_views, use a simple mapping
-                feature_to_batch_size_map = {
-                    0: max(1, max_num_of_images_per_gpu // self.num_views)
-                }
+                feature_to_batch_size_map = {0: max(1, max_num_of_images_per_gpu // self.num_views)}
 
             return DynamicBatchedMultiFeatureRandomSampler(
                 self,
@@ -153,9 +143,7 @@ class EasyDataset:
             )
         else:
             if batch_size is None:
-                raise ValueError(
-                    "batch_size must be provided when not using dynamic sampler"
-                )
+                raise ValueError("batch_size must be provided when not using dynamic sampler")
 
             return BatchedMultiFeatureRandomSampler(
                 self,
@@ -304,9 +292,7 @@ class ResizedDataset(EasyDataset):
 
         # Generate the seed offset for each repetition
         # This is needed to ensure we see unique samples when we repeat a scene
-        seed_offset_per_repetition = [
-            np.full(len(self.dataset), i) for i in range(num_repetitions)
-        ]
+        seed_offset_per_repetition = [np.full(len(self.dataset), i) for i in range(num_repetitions)]
         seed_offset_idxs = np.concatenate(seed_offset_per_repetition)
         self._idxs_seed_offset = seed_offset_idxs[: self.new_size]
 
@@ -326,9 +312,9 @@ class ResizedDataset(EasyDataset):
         Raises:
             AssertionError: If set_epoch has not been called
         """
-        assert hasattr(self, "_idxs_mapping"), (
-            "You need to call dataset.set_epoch() to use ResizedDataset.__getitem__()"
-        )
+        assert hasattr(
+            self, "_idxs_mapping"
+        ), "You need to call dataset.set_epoch() to use ResizedDataset.__getitem__()"
         if isinstance(idx, tuple):
             other = idx[1:]
             idx = idx[0]
@@ -452,9 +438,9 @@ class CatDataset(EasyDataset):
         """
         resolutions = self.datasets[0]._resolutions
         for dataset in self.datasets[1:]:
-            assert tuple(dataset._resolutions) == tuple(resolutions), (
-                "All datasets must have the same resolutions"
-            )
+            assert tuple(dataset._resolutions) == tuple(
+                resolutions
+            ), "All datasets must have the same resolutions"
         return resolutions
 
     @property
@@ -470,7 +456,7 @@ class CatDataset(EasyDataset):
         """
         num_views = self.datasets[0].num_views
         for dataset in self.datasets[1:]:
-            assert dataset.num_views == num_views, (
-                "All datasets must have the same num_views and variable_num_views parameters"
-            )
+            assert (
+                dataset.num_views == num_views
+            ), "All datasets must have the same num_views and variable_num_views parameters"
         return num_views

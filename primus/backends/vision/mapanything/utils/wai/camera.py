@@ -143,9 +143,7 @@ def interpolate_extrinsics(
         matrix1 = matrix1.numpy()
         matrix2 = matrix2.numpy()
     else:
-        raise ValueError(
-            "Only list, numpy array and torch tensors are supported as inputs."
-        )
+        raise ValueError("Only list, numpy array and torch tensors are supported as inputs.")
 
     R1 = matrix1[:3, :3]
     t1 = matrix1[:3, 3]
@@ -198,13 +196,8 @@ def convert_camera_coeffs_to_pinhole_matrix(
         raise ValueError("Only PINHOLE camera model supported")
 
     # Check for unsupported distortion coefficients
-    if any(
-        (frame.get(coeff, 0) != 0) or (scene_meta.get(coeff, 0) != 0)
-        for coeff in DISTORTION_PARAM_KEYS
-    ):
-        raise ValueError(
-            "Pinhole camera does not support radial/tangential distortion -> Undistort first"
-        )
+    if any((frame.get(coeff, 0) != 0) or (scene_meta.get(coeff, 0) != 0) for coeff in DISTORTION_PARAM_KEYS):
+        raise ValueError("Pinhole camera does not support radial/tangential distortion -> Undistort first")
 
     # Extract camera intrinsic parameters
     camera_coeffs = {}
@@ -245,9 +238,7 @@ def _gl_cv_cmat() -> np.ndarray:
     return cmat
 
 
-def _apply_transformation(
-    c2ws: torch.Tensor | np.ndarray, cmat: np.ndarray
-) -> torch.Tensor | np.ndarray:
+def _apply_transformation(c2ws: torch.Tensor | np.ndarray, cmat: np.ndarray) -> torch.Tensor | np.ndarray:
     """
     Convert camera poses using a provided conversion matrix.
 
@@ -263,22 +254,18 @@ def _apply_transformation(
         c2ws_transformed = c2ws.clone()
         # Apply the conversion matrix to the rotation part of the camera poses
         if len(c2ws.shape) == 3:
-            c2ws_transformed[:, :3, :3] = c2ws_transformed[
-                :, :3, :3
-            ] @ torch.from_numpy(cmat[:3, :3]).to(c2ws).unsqueeze(0)
+            c2ws_transformed[:, :3, :3] = c2ws_transformed[:, :3, :3] @ torch.from_numpy(cmat[:3, :3]).to(
+                c2ws
+            ).unsqueeze(0)
         else:
-            c2ws_transformed[:3, :3] = c2ws_transformed[:3, :3] @ torch.from_numpy(
-                cmat[:3, :3]
-            ).to(c2ws)
+            c2ws_transformed[:3, :3] = c2ws_transformed[:3, :3] @ torch.from_numpy(cmat[:3, :3]).to(c2ws)
 
     elif isinstance(c2ws, np.ndarray):
         # Clone the input array to avoid modifying it in-place
         c2ws_transformed = c2ws.copy()
         if len(c2ws.shape) == 3:  # batched
             # Apply the conversion matrix to the rotation part of the camera poses
-            c2ws_transformed[:, :3, :3] = np.einsum(
-                "ijk,lk->ijl", c2ws_transformed[:, :3, :3], cmat[:3, :3]
-            )
+            c2ws_transformed[:, :3, :3] = np.einsum("ijk,lk->ijl", c2ws_transformed[:, :3, :3], cmat[:3, :3])
         else:  # single 4x4 matrix
             # Apply the conversion matrix to the rotation part of the camera pose
             c2ws_transformed[:3, :3] = np.dot(c2ws_transformed[:3, :3], cmat[:3, :3])

@@ -138,17 +138,12 @@ def m_unproject(
                 for batch_idx, batch in enumerate(cam_pts):
                     batch_result = []
                     for view_idx, view in enumerate(batch):
-                        batch_result.append(
-                            torch.cat([view, img_feats[batch_idx][view_idx]], -1)
-                        )
+                        batch_result.append(torch.cat([view, img_feats[batch_idx][view_idx]], -1))
                     result.append(batch_result)
                 cam_pts = result
             else:
                 # Handle single list case
-                cam_pts = [
-                    torch.cat([pts, feats], -1)
-                    for pts, feats in zip(cam_pts, img_feats)
-                ]
+                cam_pts = [torch.cat([pts, feats], -1) for pts, feats in zip(cam_pts, img_feats)]
         else:
             # Handle tensor case
             cam_pts = torch.cat([cam_pts, img_feats], -1)
@@ -195,10 +190,8 @@ def m_project(
     depth_abs = cam_pts[..., 2].abs().clamp(min=1e-5)
     return torch.stack(
         [
-            expanded_intrinsic[..., 1, 1] * cam_pts[..., 1] / depth_abs
-            + expanded_intrinsic[..., 1, 2],
-            expanded_intrinsic[..., 0, 0] * cam_pts[..., 0] / depth_abs
-            + expanded_intrinsic[..., 0, 2],
+            expanded_intrinsic[..., 1, 1] * cam_pts[..., 1] / depth_abs + expanded_intrinsic[..., 1, 2],
+            expanded_intrinsic[..., 0, 0] * cam_pts[..., 0] / depth_abs + expanded_intrinsic[..., 0, 2],
             cam_pts[..., 2],
         ],
         -1,
@@ -227,11 +220,7 @@ def in_image(
     if is_list:
         return [in_image(pts, H, W, min_depth=min_depth) for pts in image_pts]
 
-    in_image_mask = (
-        torch.all(image_pts >= 0, -1)
-        & (image_pts[..., 0] < H)
-        & (image_pts[..., 1] < W)
-    )
+    in_image_mask = torch.all(image_pts >= 0, -1) & (image_pts[..., 0] < H) & (image_pts[..., 1] < W)
     if (min_depth is not None) and image_pts.shape[-1] == 3:
         in_image_mask &= image_pts[..., 2] > min_depth
     return in_image_mask

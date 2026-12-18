@@ -77,21 +77,15 @@ class UnrealStereo4KWAI(BaseDataset):
 
         # Get the metadata corresponding to the scene
         scene_root = os.path.join(self.ROOT, scene_name)
-        scene_meta = load_data(
-            os.path.join(scene_root, "scene_meta.json"), "scene_meta"
-        )
+        scene_meta = load_data(os.path.join(scene_root, "scene_meta.json"), "scene_meta")
         scene_file_names = list(scene_meta["frame_names"].keys())
         num_views_in_scene = len(scene_file_names)
 
         # Load the scene pairwise covisibility mmap
         covisibility_version_key = "v0"
-        covisibility_map_dir = os.path.join(
-            scene_root, "covisibility", covisibility_version_key
-        )
+        covisibility_map_dir = os.path.join(scene_root, "covisibility", covisibility_version_key)
         # Assumes only npy file in directory is covisibility map
-        covisibility_map_name = next(
-            f for f in os.listdir(covisibility_map_dir) if f.endswith(".npy")
-        )
+        covisibility_map_name = next(f for f in os.listdir(covisibility_map_dir) if f.endswith(".npy"))
         covisibility_map_path = os.path.join(
             scene_root, "covisibility", covisibility_version_key, covisibility_map_name
         )
@@ -134,14 +128,12 @@ class UnrealStereo4KWAI(BaseDataset):
 
             # Resize the data to match the desired resolution
             additional_quantities_to_resize = [non_ambiguous_mask]
-            image, depthmap, intrinsics, additional_quantities_to_resize = (
-                self._crop_resize_if_necessary(
-                    image=image,
-                    resolution=resolution,
-                    depthmap=depthmap,
-                    intrinsics=intrinsics,
-                    additional_quantities=additional_quantities_to_resize,
-                )
+            image, depthmap, intrinsics, additional_quantities_to_resize = self._crop_resize_if_necessary(
+                image=image,
+                resolution=resolution,
+                depthmap=depthmap,
+                intrinsics=intrinsics,
+                additional_quantities=additional_quantities_to_resize,
             )
             non_ambiguous_mask = additional_quantities_to_resize[0]
 
@@ -166,9 +158,7 @@ def get_parser():
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "-rd", "--root_dir", default="/ai4rl/fsx/xrtech/data/unrealstereo4k", type=str
-    )
+    parser.add_argument("-rd", "--root_dir", default="/ai4rl/fsx/xrtech/data/unrealstereo4k", type=str)
     parser.add_argument(
         "-dmd",
         "--dataset_metadata_dir",
@@ -195,9 +185,7 @@ if __name__ == "__main__":
     from primus.backends.vision.mapanything.utils.viz import script_add_rerun_args
 
     parser = get_parser()
-    script_add_rerun_args(
-        parser
-    )  # Options: --headless, --connect, --serve, --url, --save, --stdout
+    script_add_rerun_args(parser)  # Options: --headless, --connect, --serve, --url, --save, --stdout
     args = parser.parse_args()
 
     dataset = UnrealStereo4KWAI(
@@ -239,9 +227,7 @@ if __name__ == "__main__":
             sample_name += f" {view_name(views[view_idx])}"
         print(sample_name)
         for view_idx in range(args.num_of_views):
-            image = rgb(
-                views[view_idx]["img"], norm_type=views[view_idx]["data_norm_type"]
-            )
+            image = rgb(views[view_idx]["img"], norm_type=views[view_idx]["data_norm_type"])
             depthmap = views[view_idx]["depthmap"]
             pose = views[view_idx]["camera_pose"]
             intrinsics = views[view_idx]["camera_intrinsics"]

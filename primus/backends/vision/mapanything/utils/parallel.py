@@ -9,7 +9,8 @@ import os
 from multiprocessing.dummy import Pool as ThreadPool
 
 import torch
-from torch.multiprocessing import Pool as TorchPool, set_start_method
+from torch.multiprocessing import Pool as TorchPool
+from torch.multiprocessing import set_start_method
 from tqdm import tqdm
 
 
@@ -61,9 +62,7 @@ def parallel_threads(
             a = next(args)
         except StopIteration:
             return front  # end of the iterable
-        front.append(
-            function(*a) if star_args else function(**a) if kw_args else function(a)
-        )
+        front.append(function(*a) if star_args else function(**a) if kw_args else function(a))
 
     # Parallel execution using multiprocessing.dummy
     out = []
@@ -119,9 +118,7 @@ def cuda_parallel_threads(
             a = next(args)
         except StopIteration:
             return front  # End of the iterable
-        front.append(
-            function(*a) if star_args else function(**a) if kw_args else function(a)
-        )
+        front.append(function(*a) if star_args else function(**a) if kw_args else function(a))
 
     # Parallel execution using torch.multiprocessing
     out = []
