@@ -476,6 +476,8 @@ def check_flux_step(s2, calls, n_mx: int, ga: int):
     sch = {}
     for c in calls:
         k = lab[(bool(c["rows"]), bool(c["alt"]))]
+        if c.get("tile"):  # Scheme 4 (scheme2 TILE): Scheme 1 + tile sign in the GEMM main loop
+            k = "s4"
         sch[k] = sch.get(k, 0) + 1
     want = getattr(s2, "SCHEME", "") or "plain"
     if calls and set(sch) != {want}:

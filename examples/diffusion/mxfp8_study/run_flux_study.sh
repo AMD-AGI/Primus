@@ -77,6 +77,8 @@ case $arm in
   mxfp8)       AE="$MX" ;;
   mxfp8_s3)    AE="$MX NUMBUG_SCHEME=s3 NUMBUG_S3_FUSED=1" ;;
   mxfp8_s3ref) AE="$MX NUMBUG_SCHEME=s3" ;;
+  mxfp8_s1)    AE="$MX NUMBUG_SCHEME=s1" ;;   # Scheme 1 alone (reference path), v15/scheme1_only study
+  mxfp8_s4)    AE="$MX NUMBUG_SCHEME=s4" ;;   # Scheme 4 (tile sign in the GEMM main loop), v15/scheme4 study
   te_mxfp8)    AE="MLLOG_LOWEST_NUMERICAL_PRECISION_IN_LINEAR=fp8 FLUX_MXFP8=0 FLUX_TE_MXFP8=1 FLUX_MXFP8_MOD=bf16" ;;
   *) echo "bad arm $arm"; exit 2 ;;
 esac
