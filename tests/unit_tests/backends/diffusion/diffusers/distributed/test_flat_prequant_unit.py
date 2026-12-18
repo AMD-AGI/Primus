@@ -301,7 +301,9 @@ def test_an_a6w4_model_builds_a6w4_weight_buckets_with_four_planes_and_no_bf16_c
 def test_an_a6w4_weight_whose_k_is_not_a_multiple_of_1024_is_refused_naming_the_module(group):
     _load_a6w4()
     model = _a6w4_model(width=256)  # K = 256: a multiple of 256, not of 1024
-    with pytest.raises(ValueError, match=r"K=256 must be a multiple of 1024") as info:
+    with pytest.raises(
+        ValueError, match=r"K must be a multiple of 1024 for the A6W4 packers .*K=256"
+    ) as info:
         _apply(group, model, ops=fake.fake_ops())
     assert "blocks.0.big.weight" in str(info.value) and flat_of(model) is None
 
@@ -335,6 +337,13 @@ def test_a_turbo_without_the_a6w4_planes_is_refused_before_anything_is_allocated
     )
     with pytest.raises(RuntimeError, match=r"from_format_planes.*A6W4"):
         _apply(group, model, ops=no_ctor)
+    no_rule = SimpleNamespace(
+        PLANE_FORMATS=fake.FakeOps.PLANE_FORMATS,
+        MXFP6RangePacker=object,
+        MXFP6PrequantizedWeight=SimpleNamespace(from_planes=object, from_format_planes=object),
+    )
+    with pytest.raises(RuntimeError, match=r"mxfp6_range_unsupported.*A6W4"):
+        _apply(group, model, ops=no_rule)
     assert flat_of(model) is None
     assert before == {n: (p.dtype, p.shape, p.data_ptr()) for n, p in model.named_parameters()}
 

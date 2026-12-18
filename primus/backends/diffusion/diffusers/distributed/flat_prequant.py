@@ -79,8 +79,6 @@ _OPS = None
 _REQUIRED_OPS = ("PLANE_FORMATS", "MXFP6RangePacker", "MXFP6PrequantizedWeight")
 #: the Turbo plane format of each built weight kind
 FORMAT_OF_KIND = {"W6": "a6w6", "A6W4": "a6w4h16"}
-#: the contraction K of an A6W4 weight is a multiple of this (Turbo's A6W4 operand rule, ``precision.A6W4_IN_ALIGN``)
-A6W4_K_MULTIPLE = 1024
 
 
 def turbo_ops():
@@ -104,6 +102,8 @@ def require_ops(ops: Any, kinds: Sequence[str] = ()) -> Any:
             missing.append(f"PLANE_FORMATS[{FORMAT_OF_KIND['A6W4']!r}] (the A6W4 planes)")
         if not hasattr(ops.MXFP6PrequantizedWeight, "from_format_planes"):
             missing.append("MXFP6PrequantizedWeight.from_format_planes (the A6W4 weight)")
+        if not hasattr(ops, "mxfp6_range_unsupported"):
+            missing.append("mxfp6_range_unsupported (the A6W4 operand rule)")
     if missing:
         raise RuntimeError(
             f"{KEY} on sharding zero1_flat needs Primus-Turbo's plane API (primus_turbo.pytorch.ops.mxfp6_prequant: "
@@ -117,18 +117,18 @@ def enabled_from_options() -> bool:
     return options.flag(KEY, False)
 
 
-def unsupported(n: int, k: int, kind: str = "W6") -> Optional[str]:
-    """Why an ``[n, k]`` weight of ``kind`` cannot be a range-closed weight of a flat bucket, or ``None``."""
+def unsupported(n: int, k: int, kind: str = "W6", ops: Any = None) -> Optional[str]:
+    """Why an ``[n, k]`` weight of ``kind`` cannot be a range-closed weight of a flat bucket, or ``None``. The A6W4 forward's
+    own operand rule (K a multiple of 1024) is Turbo's: ``ops.mxfp6_range_unsupported``, asked here when ``ops`` has it (a
+    Turbo without it has no A6W4 planes either, and :func:`require_ops` refuses it before anything is allocated).
+    """
     if n <= 0 or k <= 0 or n % plan_mod.ALIGN_ROWS or k % 256:
         return (
             f"N={n} and K={k} must be positive multiples of {plan_mod.ALIGN_ROWS} (a flat bucket's rank shards cut a weight "
             "on 256-row edges, and the planes are tiled at 256 x 256)"
         )
-    if kind == "A6W4" and k % A6W4_K_MULTIPLE:
-        return (
-            f"K={k} must be a multiple of {A6W4_K_MULTIPLE} for the A6W4 forward (Turbo's A6W4 operand rule)"
-        )
-    return None
+    rule = getattr(ops, "mxfp6_range_unsupported", None) if kind == "A6W4" else None
+    return rule(n, k, FORMAT_OF_KIND[kind]) if rule is not None else None
 
 
 def kind_of(module: Any) -> str:
@@ -157,9 +157,10 @@ class _Entry:
         self.name, self.module, self.attr, self.n, self.k, self.kind = name, module, attr, n, k, kind
 
 
-def collect(base: Any, named: Sequence[Tuple[str, Any]], dp: int) -> Dict[str, _Entry]:
+def collect(base: Any, named: Sequence[Tuple[str, Any]], dp: int, ops: Any = None) -> Dict[str, _Entry]:
     """The weights that take the pre-quantized gather: the ``weight`` of every ``Float6Linear`` of the model's wrap units, by
-    parameter name. Raises ``ValueError`` when one of them cannot (naming the modules), or when there is none.
+    parameter name. Raises ``ValueError`` when one of them cannot (naming the modules), or when there is none. ``ops``: the Turbo
+    plane ops, which own the A6W4 operand rule (:func:`unsupported`).
     """
     from primus.backends.diffusion.diffusers.distributed.mx6_prequant_gather import (
         ineligible,
@@ -179,7 +180,9 @@ def collect(base: Any, named: Sequence[Tuple[str, Any]], dp: int) -> Dict[str, _
             continue
         name = f"{mname}.weight" if mname else "weight"
         kind = kind_of(module)
-        reason = ineligible(module, dp, lambda n, k, _world, _kind=kind: unsupported(n, k, _kind), flat=True)
+        reason = ineligible(
+            module, dp, lambda n, k, _world, _kind=kind: unsupported(n, k, _kind, ops), flat=True
+        )
         if reason is None and id(module.weight) not in by_id:
             reason = "weight is not a trainable parameter of the flat buckets"
         if reason is None and counts.get(id(module.weight), 0) > 1:
@@ -200,7 +203,7 @@ def collect(base: Any, named: Sequence[Tuple[str, Any]], dp: int) -> Dict[str, _
             f"{KEY} on sharding zero1_flat gathers every Float6Linear weight of the wrap units pre-quantized, and some "
             f"cannot ({detail}); it needs primus_diffusion_precision linear: mxfp6 with mxfp6_backward: mxfp4, "
             "mxfp6_backend: flydsl_hybrid (not for the A6W4 forward, mxfp6_fprop_weight: mxfp4), no bf16 eval and weights "
-            "that are multiples of 256 x 256 (K a multiple of 1024 for the A6W4 forward)"
+            "that are multiples of 256 x 256 (the A6W4 forward adds Turbo's operand rule on K, named above when it fires)"
         )
     if not entries:
         raise ValueError(
@@ -221,7 +224,7 @@ def prepare(
     if not enabled_from_options():
         return None
     ops = require_ops(ops if ops is not None else turbo_ops())
-    entries = collect(base, named, dp)
+    entries = collect(base, named, dp, ops)
     require_ops(ops, kinds={e.kind for e in entries.values()})
     return FlatPrequant(ops, entries, dp)
 

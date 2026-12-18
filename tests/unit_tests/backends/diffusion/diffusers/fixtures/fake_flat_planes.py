@@ -130,6 +130,16 @@ class FakeOps:
 
     PLANE_FORMATS = {"a6w6": _Format(FORMAT_DENSITY), "a6w4h16": _Format(FORMAT_DENSITY_A6W4)}
 
+    @staticmethod
+    def mxfp6_range_unsupported(rows, k, fmt="a6w6"):
+        """Turbo's ``mxfp6_range_unsupported`` (plain arithmetic; same texts): rows and K multiples of 256, K a multiple of 1024
+        for the A6W4 format."""
+        if rows <= 0 or k <= 0 or rows % 256 or k % 256:
+            return f"rows and K must be positive multiples of 256, got rows={rows} K={k}"
+        if fmt == "a6w4h16" and k % 1024:
+            return f"K must be a multiple of 1024 for the A6W4 packers (format {fmt!r}), got K={k}"
+        return None
+
     def __init__(self):
         self.packs = []  # (fmt, (rows, k)) of every call of a packer
         self.packers = []  # every packer made: (rows, k, fmt, dtype, device)

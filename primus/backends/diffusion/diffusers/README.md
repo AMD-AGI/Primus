@@ -855,7 +855,8 @@ refused (above), so an A6W4 step runs the unfused forward and backward on every 
 time is not comparable with a run that uses those keys; compare it with an A6W6 run that uses none of them. Memory: the A6W4 autograd
 function saves the bf16 weight for the backward (the A6W6 function saves its MXFP4 dgrad pack). With a bf16 parameter gather that is
 the live unsharded parameter and costs nothing; with float32 parameters and no bf16 gather, the bf16 copy made for the GEMM stays
-alive until that layer's backward.
+alive until that layer's backward. With `mxfp6_prequant_gather: true` on `zero1_flat` the saved weight is the plane-view weight
+(the persistent pre-quantized weight over the gathered planes): there is no bf16 copy, the backward reads the planes.
 
 `mxfp6_prequant_gather: true` (default false) changes what FSDP2 gathers for the `mxfp6` linears of the wrap units: each rank packs
 its own weight shard on the all-gather copy-in stream (Turbo's `ops.mxfp6_prequant`: the MXFP6 forward pack and the MXFP4 dgrad
