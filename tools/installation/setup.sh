@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # setup.sh — Reproduce the Primus training environment in a Python venv
 # (no sudo, no docker). Mirrors the pins of
-#   .github/workflows/docker-release/Dockerfile.primus-v26.10
+#   .github/workflows/docker-release/Dockerfile.primus-v26.11
 # adapted for:
-#   * Python 3.12, auto-provisioned with `uv` (the pinned torch nightly is
+#   * Python 3.12, auto-provisioned with `uv` (the pinned torch build is
 #     cp312-only on Linux; see README.md)
 #   * ROCm provided by the pip `rocm-sdk-devel` wheel (no system ROCm needed)
 #   * Transient build sources on the local /tmp disk (fast, and freed afterwards)
@@ -31,7 +31,7 @@ OPTIONAL_STAGES=(torchrec)
 
 usage() {
     cat <<EOF
-setup.sh — build the Primus v26.10 training environment in a venv.
+setup.sh — build the Primus v26.11 training environment in a venv.
 
 PRIMUS_BASE must be exported first; it has no default because the right location
 is site-specific. Point it at a writable dir on a disk with tens of GB free:
@@ -64,29 +64,30 @@ die()  { echo -e "\033[1;31m[setup][ERROR] $*\033[0m" >&2; exit 1; }
 # shellcheck disable=SC1091
 reload_env() { source "$SCRIPT_DIR/env.sh"; }
 
-# ---- pinned versions / commits (from Dockerfile.primus-v26.10) ----
-# ROCm core and the torch set live on separate nightly.repo.amd.com indexes, so
-# stage_torch passes one as --index-url and the other as --extra-index-url.
-ROCM_INDEX="https://nightly.repo.amd.com/rocm/core/whl-next/"
-TORCH_INDEX="https://nightly.repo.amd.com/rocm/pytorch/whl-next/"
-# The Dockerfile pins torch, torchaudio and torchvision exactly (the latter two
-# inline, as <version>+rocm${THE_ROCK_VERSION}) but installs apex unpinned,
-# leaving it to the resolver. APEX_VERSION is the version read out of the
-# rocm/primus:v26.10 image, i.e. what the Dockerfile resolved to on build day (a
-# later ROCm 10.3 nightly than the torch set's), so a later index cannot hand bare
-# metal another one.
-PYTORCH_VERSION="2.16.0a0+rocm10.3.0a20261111"
-ROCM_SDK_VERSION="10.3.0a20261111"
-TORCHAUDIO_VERSION="2.11.0a0+rocm10.3.0a20261111"
-TORCHVISION_VERSION="0.30.0a0+rocm10.3.0a20261111"
-APEX_VERSION="1.16.0a0+rocm10.3.0a20261123"
+# ---- pinned versions / commits (from Dockerfile.primus-v26.11) ----
+# ROCm core and the torch set live on separate rc.repo.amd.com indexes (the ROCm
+# 10.3 release candidate), so stage_torch passes one as --index-url and the other
+# as --extra-index-url.
+ROCM_INDEX="https://rc.repo.amd.com/rocm/core/whl-next"
+TORCH_INDEX="https://rc.repo.amd.com/rocm/pytorch/whl-next"
+# The Dockerfile pins torch, torchaudio and torchvision exactly (the latter two as
+# <version>+rocm${THE_ROCK_VERSION}, which stage_torch spells the same way) but
+# installs apex unpinned, leaving it to the resolver. APEX_VERSION is the version
+# read out of the rocm/primus:v26.11 image, i.e. what the Dockerfile resolved to
+# on build day (the same ROCm build as the torch set), so a later index cannot
+# hand bare metal another one.
+PYTORCH_VERSION="2.15.0+rocm10.3.0rc0"
+ROCM_SDK_VERSION="10.3.0rc0"
+TORCHAUDIO_VERSION="2.11.1"
+TORCHVISION_VERSION="0.29.2"
+APEX_VERSION="1.15.0+rocm10.3.0rc0"
 # TransformerEngine is built from source, as since v26.8 (v26.7 installed wheels). The
 # Dockerfile names the commit TE_VERSION; the same name is kept here. CK fused
 # attention is JIT-compiled at run time from an aiter tree that TE's QoLA tool
 # checks out at the commit its manifest pins; stage_te keeps that tree under
 # $WORKSPACE_DIR/deps/te-aiter, where the image keeps /workspace/deps/te-aiter.
 TE_REPO="https://github.com/ROCm/TransformerEngine.git"
-TE_VERSION="b5c00f43283086bf0751f3bf3a179f1e921bbe59"
+TE_VERSION="ce0c960184144a715a19bf1959823bf1570703d4"
 # Numerically validated gfx950 backward attention payload, assembled and dropped
 # into the te-aiter tree before TE is built. Only used on gfx950.
 BWD_ATTN_ASM_REPO="https://github.com/mawad-amd/bwd-attn-asm.git"
@@ -111,33 +112,38 @@ MAMBA_REPO="https://github.com/AndreasKaratzas/mamba.git"
 MAMBA_BRANCH="enable-primus-hybrid-models"
 TVM_FFI_VERSION="0.1.11"
 PRIMUS_REPO="https://github.com/AMD-AGI/Primus.git"
-# The commit Dockerfile.primus-v26.10 pins (2026-11-19, on `release/v26.10`). The
-# commit is used rather than the branch so the install keeps matching the image.
-# `release/v26.10` has moved since (a fix to tools/perf batch-size resolution and
-# log names); set PRIMUS_COMMIT=release/v26.10 here to take it.
-PRIMUS_COMMIT="b66e63e1e45ed27a6ff74119c26e96d5870c3df9"
+# The commit Dockerfile.primus-v26.11 pins (the `release/v26.11` tip of
+# 2026-12-10). The commit is used rather than the branch so the install keeps
+# matching the image. `release/v26.11` has moved since (an MLPerf launcher fix that
+# passes HF_TOKEN to the containers by name); set PRIMUS_COMMIT=release/v26.11 here
+# to take it.
+PRIMUS_COMMIT="a613be30db1bb30dca04eada3697862651f0249a"
 # The image clones Primus with `uv pip install --override` forcing filelock 4.2.1
 # (CVE fix) past multi-storage-client's filelock<4 cap; pip has no --override, so
 # stage_primus re-pins it with --no-deps after the requirements install.
 FILELOCK_VERSION="4.2.1"
 AITER_REPO="https://github.com/ROCm/aiter.git"
-AITER_COMMIT="a0c4b69c146d94e393984bbe553b704e8c89a5e4"
+AITER_COMMIT="42154d8ee0a79aebe95ca621e9dbeac515eb36d5"
 TURBO_REPO="https://github.com/AMD-AGI/Primus-Turbo.git"
-# The commit Dockerfile.primus-v26.10 pins; ships as primus-turbo 0.6.1.dev27.
-TURBO_COMMIT="9ad9d38d0317d0b8e5435f24aa2d9c746b5aebab"
-# The flydsl the rocm/primus:v26.10 image resolved through Primus-Turbo's
+# The commit Dockerfile.primus-v26.11 pins; ships as primus-turbo 0.8.1.dev5.
+TURBO_COMMIT="cbb354061c93073e26daba37179549cddaadf42a"
+# The flydsl the rocm/primus:v26.11 image resolved through Primus-Turbo's
 # requirements; it is spelled out here because Turbo is installed with --no-deps
-# (see stage_turbo). aiter only needs `flydsl.expr.vector` at runtime, which
-# survived until 0.3.0 removed it -- and with it aiter's whole CK/HIP JIT path
-# ("CK and HIP ops are disabled. Triton ops remain available."). The image ships
-# the same flydsl, so stage_turbo warns about this rather than stopping.
+# (see stage_turbo). aiter only needs `flydsl.expr.vector` at runtime, and without
+# it (0.3.0 removed it) aiter's whole CK/HIP JIT path is off ("CK and HIP ops are
+# disabled. Triton ops remain available."). The image ships the same flydsl, so
+# stage_turbo warns about a missing symbol rather than stopping.
 # Primus-Turbo's requirements.txt drags setuptools down to 69.5.1, which then
 # stays in the venv. The Dockerfile hits the same downgrade via FBGEMM's
 # requirements and re-pins immediately afterwards; do the same so the venv ends
 # where the image does. Observed on a full bare-metal run: 69.5.1 vs 80.10.2.
 SETUPTOOLS_VERSION="80.10.2"
-FLYDSL_VERSION="0.3.4.1"
+FLYDSL_VERSION="0.5.5"
 NVDISASM_VERSION="13.3.73"
+# Optional torchrec stage. The Dockerfile pinned it after torchrec 1.10.0 broke the
+# DLRMv4 evaluation in its nightly (get_auc_states() got max_num_candidates, which
+# Primus' gauc patch did not accept); bump together with the Dockerfile.
+TORCHREC_VERSION="1.9.2"
 
 PIP="python -m pip"
 
@@ -149,6 +155,11 @@ pipi() {
     $PIP install "${args[@]}" "$@"
 }
 
+# A clone only has the commits still on a branch, so every pinned SHA is fetched
+# before it is checked out, as Dockerfile.primus-v26.11 does: the pin still builds
+# after an upstream force-push, and fails if the SHA is gone. Branch pins
+# (grouped_gemm, mamba) are checked out as they are.
+#
 # Fresh clone helper: clone into transient SRC_DIR, build, then optionally clean.
 fresh_clone() {  # fresh_clone <url> <dir> [extra git clone args...]
     local url="$1"; local dir="$2"; shift 2
@@ -250,7 +261,7 @@ stage_venv() {
         have="$("$VENV_DIR/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo unknown)"
         [ "$have" = "$PRIMUS_PYTHON_VERSION" ] || die \
 "existing venv at $VENV_DIR is Python $have, but this environment is built on
-  Python $PRIMUS_PYTHON_VERSION, matching the v26.10 image. A venv cannot change its
+  Python $PRIMUS_PYTHON_VERSION, matching the v26.11 image. A venv cannot change its
   interpreter in place. Remove it and re-run:
       rm -rf '$VENV_DIR' && bash setup.sh"
     else
@@ -274,7 +285,7 @@ stage_torch() {
     reload_env
     log "Installing PyTorch ${PYTORCH_VERSION} + ROCm SDK ${ROCM_SDK_VERSION} (arch: $PYTORCH_ROCM_ARCH)"
     # Early pip deps (Dockerfile block before torch). apex declares cxxfilt and
-    # pytest requirements that the nightly index does not serve, so these have
+    # pytest requirements that the ROCm index does not serve, so these have
     # to land before the torch install or its resolve fails.
     $PIP install \
         cxxfilt==0.3.0 \
@@ -293,6 +304,11 @@ stage_torch() {
 
     $PIP uninstall -y torch || true
 
+    # torchaudio and torchvision carry the ROCm build as a local label, as the
+    # Dockerfile spells them: <version>+rocm${THE_ROCK_VERSION}.
+    local torchaudio_build="${TORCHAUDIO_VERSION}+rocm${ROCM_SDK_VERSION}"
+    local torchvision_build="${TORCHVISION_VERSION}+rocm${ROCM_SDK_VERSION}"
+
     # Per-arch device wheels, derived from PYTORCH_ROCM_ARCH (auto-detected in
     # env.sh, ";"-separated). Installs the matching gfx942 and/or gfx950 sets.
     local _arch arch_args=()
@@ -301,7 +317,7 @@ stage_torch() {
         _arch="${_arch// /}"; [ -z "$_arch" ] && continue
         arch_args+=( "amd-torch-device-${_arch}==${PYTORCH_VERSION}" \
                      "rocm-sdk-device-${_arch}==${ROCM_SDK_VERSION}" \
-                     "amd-torchvision-device-${_arch}==${TORCHVISION_VERSION}" )
+                     "amd-torchvision-device-${_arch}==${torchvision_build}" )
     done
     [ ${#arch_args[@]} -gt 0 ] || die "no GPU arch resolved; export PYTORCH_ROCM_ARCH (e.g. gfx942;gfx950)"
     log "Installing device wheels for: $PYTORCH_ROCM_ARCH"
@@ -316,14 +332,13 @@ stage_torch() {
         "rocm-sdk-devel==${ROCM_SDK_VERSION}" \
         "rocm-sdk-libraries==${ROCM_SDK_VERSION}" \
         "torch==${PYTORCH_VERSION}" \
-        "torchaudio==${TORCHAUDIO_VERSION}" \
-        "torchvision==${TORCHVISION_VERSION}" \
+        "torchaudio==${torchaudio_build}" \
+        "torchvision==${torchvision_build}" \
         "apex==${APEX_VERSION}" \
         "${arch_args[@]}"
 
     patch_apex_cxx20
     patch_torch_cpp_extension
-    restore_torch_jit_script
 
     log "Running rocm-sdk init"
     rocm-sdk init
@@ -338,7 +353,7 @@ stage_torch() {
 
 # apex JIT-compiles its fused wgrad kernel at run time through
 # apex/op_builder/builder.py, which hardcodes -std=c++17 and so hits a C++20
-# #error on the first fused-wgrad call. Same sed as Dockerfile.primus-v26.10,
+# #error on the first fused-wgrad call. Same sed as Dockerfile.primus-v26.11,
 # which also moves the from-source builds below to C++20.
 patch_apex_cxx20() {
     local f
@@ -359,8 +374,8 @@ PY
 
 # torch 2.16 (pytorch/pytorch#194641) added a ROCm hipify warning in CUDAExtension
 # that calls source.endswith(), which crashes on the pathlib.Path sources
-# Primus-Turbo passes. Same sed as Dockerfile.primus-v26.10; a no-op once upstream
-# fixes it.
+# Primus-Turbo passes. Same sed as Dockerfile.primus-v26.11; a no-op on torch 2.15
+# and once upstream fixes it.
 patch_torch_cpp_extension() {
     local f
     f="$(python - <<'PY'
@@ -377,32 +392,9 @@ PY
     log "Patched $f (Path sources in the hipify warning)"
 }
 
-# torch 2.16 nightlies drop the public torch.jit.script alias (torch.jit._script.script
-# remains), which Megatron-LM and modelopt call at import time. Same restore as
-# Dockerfile.primus-v26.10, including its check that the alias is callable afterwards;
-# a no-op on a torch that still exports it.
-restore_torch_jit_script() {
-    python -c "import sys, torch; sys.exit(not hasattr(torch.jit, 'script'))" && return 0
-    local f
-    f="$(python - <<'PY'
-import os, sysconfig
-for base in {sysconfig.get_paths()[k] for k in ("purelib", "platlib")}:
-    p = os.path.join(base, "torch", "jit", "__init__.py")
-    if os.path.exists(p):
-        print(p)
-        break
-PY
-)"
-    [ -n "$f" ] || die "torch/jit/__init__.py not found; did the torch wheel install?"
-    printf '\n# Restored public alias (dropped in torch 2.16 nightlies).\nfrom torch.jit._script import script  # noqa: E402\n' >> "$f"
-    python -c "import torch; assert callable(torch.jit.script)" \
-        || die "torch.jit.script is still missing after patching $f"
-    log "Restored torch.jit.script in $f"
-}
-
 # rocm-sdk-core and rocm-sdk-devel both ship libamd_comgr.so.3 as separate
 # inodes, causing duplicate LLVM static constructor registration (SIGABRT).
-# Same workaround as Dockerfile.primus-v26.10 (AIMA-248).
+# Same workaround as Dockerfile.primus-v26.11 (AIMA-248).
 relink_comgr() {
     python - <<'PY' || true
 import os, pathlib
@@ -442,6 +434,7 @@ stage_flash_attn() {
     log "Building flash-attention @ $FA_REF (ROCm fork, CK-tile; arch: $PYTORCH_ROCM_ARCH)"
     fresh_clone "$FA_REPO" flash-attention --recursive
     ( cd "$SRC_DIR/flash-attention" \
+        && git fetch origin "$FA_REF" \
         && git checkout "$FA_REF" \
         && git submodule update --init --recursive \
         && FLASH_ATTENTION_FORCE_BUILD=TRUE \
@@ -504,6 +497,7 @@ build_bwd_attn_payload() {  # build_bwd_attn_payload <te_aiter_dir>
     log "Assembling the gfx950 backward attention payload @ $BWD_ATTN_ASM_REF"
     fresh_clone "$BWD_ATTN_ASM_REPO" bwd-attn-asm
     ( cd "$SRC_DIR/bwd-attn-asm" \
+        && git fetch origin "$BWD_ATTN_ASM_REF" \
         && git checkout "$BWD_ATTN_ASM_REF" \
         && sed "s/${BWD_ATTN_SOURCE_SYMBOL}/${BWD_ATTN_SYMBOL}/g" \
                kernels/bwd_d64_v3_causal_opt_16x32.s > "$SRC_DIR/bwd_attn.s" \
@@ -515,11 +509,14 @@ build_bwd_attn_payload() {  # build_bwd_attn_payload <te_aiter_dir>
     rm -rf "$SRC_DIR/bwd-attn-asm" "$SRC_DIR/bwd_attn.s" "$SRC_DIR/bwd_attn.co"
 }
 
-# TransformerEngine from source, as Dockerfile.primus-v26.10 builds it: QoLA
+# TransformerEngine from source, as Dockerfile.primus-v26.11 builds it: QoLA
 # checks out the aiter commit TE's manifest pins, the gfx950 payload is dropped
-# into that tree, and four source patches are applied before the build:
+# into that tree, and five source patches are applied before the build:
 #   * QoLA's export script: drop the quoted typeinfo patterns, which ROCm LLVM 24
 #     lld (>= a20261004) treats as literals and rejects when they match nothing;
+#   * comm.cpp: guard the legacy c10d/ProcessGroupNCCL.hpp include and its one use,
+#     since newer torch builds no longer ship that header (pytorch#205374). The file
+#     is absent from TE's 2.20.x release tree, so the patch is skipped there;
 #   * cdna3 kittens: cast away hipFuncSetAttribute's unused return value;
 #   * cdna4 kittens: stub the blockwise FP8 backend, as the image does;
 #   * userbuffers-host.cpp: drop the dead cuda_nvml.h include, which hipify turns
@@ -539,10 +536,15 @@ stage_te() {
     mkdir -p "$(dirname "$aiter_dir")"
     fresh_clone "$TE_REPO" TransformerEngine --recursive
     ( cd "$SRC_DIR/TransformerEngine" \
+        && git fetch origin "$TE_VERSION" \
         && git checkout "$TE_VERSION" \
         && git submodule update --init --recursive \
         && sed -i '/"typeinfo for qola::\*";/d; /"typeinfo name for qola::\*";/d' \
                3rdparty/QoLA/qola/cpp_itfs/qola_exports.lds \
+        && { [ ! -f transformer_engine/pytorch/csrc/extensions/comm.cpp ] || sed -i \
+               -e 's|^#include <torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>$|#if __has_include(<torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>)\n#include <torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>\n#define NVTE_HAS_LEGACY_NCCL_PG 1\n#endif|' \
+               -e '/dynamic_cast<c10d::ProcessGroupNCCL\*>(backend.get())/{i #ifdef NVTE_HAS_LEGACY_NCCL_PG' -e 'n;n;a #endif' -e '}' \
+               transformer_engine/pytorch/csrc/extensions/comm.cpp ; } \
         && PYTHONPATH="$PWD/3rdparty/QoLA:${PYTHONPATH:-}" \
            python -m qola.cli checkout \
                --manifest transformer_engine/common/ck_fused_attn/qola_manifest.toml \
@@ -588,6 +590,7 @@ stage_torchtune() {
     # to build without Rust. The image capped it in its Flux stage until v26.10
     # dropped that stage; its resolve still lands below 2 (huggingface-hub 1.33.0).
     ( cd "$SRC_DIR/torchtune" \
+        && git fetch origin "$TORCHTUNE_BRANCH" \
         && git checkout "$TORCHTUNE_BRANCH" \
         && sed -i 's/use_grouped_mm = True/use_grouped_mm = False/g' torchtune/modules/moe/utils.py \
         && pipi . "huggingface-hub<2" ) || die "torchtune install failed"
@@ -599,6 +602,7 @@ stage_torchao() {
     log "Building torchao @ $TORCHAO_BRANCH (with pad_inner_dim + swizzle patches)"
     fresh_clone "$TORCHAO_REPO" ao
     ( cd "$SRC_DIR/ao" \
+        && git fetch origin "$TORCHAO_BRANCH" \
         && git checkout "$TORCHAO_BRANCH" \
         && sed -i 's/pad_inner_dim: bool = False/pad_inner_dim: bool = True/g' torchao/float8/config.py \
         && sed -i 's/if defined(HIPBLASLT_VEC_EXT)/if false/g' torchao/csrc/rocm/swizzle/swizzle.cpp \
@@ -663,6 +667,7 @@ stage_causal_conv1d() {
     log "Building causal-conv1d @ $CAUSAL_CONV1D_BRANCH"
     fresh_clone "$CAUSAL_CONV1D_REPO" causal-conv1d
     ( cd "$SRC_DIR/causal-conv1d" \
+        && git fetch origin "$CAUSAL_CONV1D_BRANCH" \
         && git checkout "$CAUSAL_CONV1D_BRANCH" \
         && sed -i 's/-std=c++17/-std=c++20/g' setup.py \
         && pipi --no-build-isolation . ) || die "causal-conv1d build failed"
@@ -766,6 +771,7 @@ stage_primus() {
     # The image appends nvidia-modelopt==0.48.0 to requirements.txt before this
     # install; passing it alongside resolves the same set without editing the clone.
     ( cd "$WORKSPACE_DIR/Primus" \
+        && git fetch origin "$PRIMUS_COMMIT" \
         && git checkout "$PRIMUS_COMMIT" \
         && git submodule update --init --recursive \
         && pipi -r requirements.txt nvidia-modelopt==0.48.0 ) || die "Primus install failed"
@@ -788,6 +794,7 @@ stage_aiter() {
     rm -rf "$WORKSPACE_DIR/aiter"
     git clone --recursive "$AITER_REPO" "$WORKSPACE_DIR/aiter" || die "aiter clone failed"
     ( cd "$WORKSPACE_DIR/aiter" \
+        && git fetch origin "$AITER_COMMIT" \
         && git checkout "$AITER_COMMIT" \
         && git submodule update --init --recursive \
         && PREBUILD_KERNELS=3 GPU_ARCHS="$PYTORCH_ROCM_ARCH" \
@@ -805,7 +812,7 @@ stage_turbo() {
     # statically linked LLVM, so importing it segfaults inside LLVM's static
     # initialisers -- taking down torch._dynamo, aiter, torchao and mamba_ssm.
     # Since v26.8 it asks for `triton>=3.7.0`, which ROCm's
-    # 3.9.0+git...rocm10.3.0a20261111 satisfies, but the install stays --no-deps: it is the
+    # 3.9.0+git...rocm10.3.0rc0 satisfies, but the install stays --no-deps: it is the
     # tested path, and it keeps a future re-pin from undoing the fix. The real
     # runtime requirements (scipy, flydsl) are supplied explicitly.
     #
@@ -825,6 +832,7 @@ stage_turbo() {
     fi
     fresh_clone "$TURBO_REPO" Primus-Turbo --recursive
     ( cd "$SRC_DIR/Primus-Turbo" \
+        && git fetch origin "$TURBO_COMMIT" \
         && git checkout "$TURBO_COMMIT" \
         && git submodule update --init --recursive \
         && { [ ! -f primus_turbo/triton/attention/attention_kernel.py ] \
@@ -841,7 +849,7 @@ stage_turbo() {
     # aiter silently downgrades itself to Triton-only ops if this symbol is gone,
     # so say so here rather than losing the CK/HIP kernels unnoticed at training time.
     # A check the Dockerfile does not make warns, never stops (the image ships the same
-    # flydsl, 0.3.4.1 since v26.9, whose aiter 0.1.27 wanted 0.4.0).
+    # flydsl).
     python -c "from flydsl.expr import vector" 2>/dev/null \
         || log "WARNING: flydsl ${FLYDSL_VERSION} has no flydsl.expr.vector, so aiter's CK/HIP
   ops are disabled (its Triton ops remain), as in the image built from the same Dockerfile."
@@ -849,7 +857,7 @@ stage_turbo() {
 
 # fla 0.5.2 lists a stale "BT" autotune key on merge_fwd_bwd_kernel, which Triton
 # 3.9 rejects at import (fixed upstream in fla-org/flash-linear-attention#1330, not
-# yet released). Same guarded sed as Dockerfile.primus-v26.10.
+# yet released). Same guarded sed as Dockerfile.primus-v26.11.
 patch_fla_autotune_key() {
     local f
     f="$(python - <<'PY'
@@ -867,12 +875,15 @@ PY
 
 stage_boto() {
     reload_env
-    log "Installing boto3/botocore and CVE-fix pins from the v26.10 image"
+    log "Installing boto3/botocore and CVE-fix pins from the v26.11 image"
     pipi boto3==1.35.42 botocore==1.35.99
     pipi cryptography==50.0.0 diffusers==0.38.0 "jaraco.context==6.1.0" pyarrow==23.0.1 hydra-core==1.3.8
-    # mlflow caps cryptography<50; --no-deps keeps the 50.0.0 pin above. mlflow pins
-    # mlflow-skinny and mlflow-tracing to its own version, so they move with it.
-    $PIP install --no-deps mlflow==3.17.2 mlflow-skinny==3.17.2 mlflow-tracing==3.17.2
+    # --no-deps, as in the image, so the mlflow pin cannot re-resolve anything else
+    # (it keeps cryptography at the 50.0.0 above). mlflow pins mlflow-skinny and
+    # mlflow-tracing to its own version, so they move with it; mlflow-skinny requires
+    # python-multipart from 3.18.0 on, which nothing else installs.
+    $PIP install --no-deps mlflow==3.18.0 mlflow-skinny==3.18.0 mlflow-tracing==3.18.0 \
+        python-multipart==0.0.34
 }
 
 stage_cleanup() {
@@ -890,7 +901,7 @@ stage_manifest() {
     env > "$WORKSPACE_DIR/.manifest/env.txt"
     $PIP list > "$WORKSPACE_DIR/.manifest/requirements.txt"
     python --version > "$WORKSPACE_DIR/.manifest/python_version"
-    echo "Dockerfile.primus-v26.10" > "$WORKSPACE_DIR/.manifest/derived_from"
+    echo "Dockerfile.primus-v26.11" > "$WORKSPACE_DIR/.manifest/derived_from"
     cp "$SCRIPT_DIR/env.sh" "$WORKSPACE_DIR/.manifest/env.sh"
     [ -f "$PRIMUS_PIP_CONSTRAINTS" ] && cp "$PRIMUS_PIP_CONSTRAINTS" "$WORKSPACE_DIR/.manifest/"
     log "Environment ready. torch: $(python -c 'import torch; print(torch.__version__)' 2>/dev/null || echo '??')"
@@ -900,7 +911,7 @@ stage_manifest() {
 stage_torchrec() {
     reload_env
     log "Installing torchrec stack (optional)"
-    pipi --no-deps torchrec
+    pipi --no-deps "torchrec==${TORCHREC_VERSION}"
     pipi tensordict iopath torchmetrics==1.0.3 \
         "git+https://github.com/mlperf/logging.git" \
         --extra-index-url "$ROCM_INDEX" \

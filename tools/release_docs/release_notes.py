@@ -241,6 +241,12 @@ def render_image_block(snapshot, previous=None):
     lines.append("| --- | --- |")
     lines.append(f"| Image ID | `{snapshot['image_id']}` |")
     lines.append(f"| Built | {snapshot['built']} |")
+    if not snapshot.get("size"):
+        raise SystemExit(
+            f"ERROR: the {snapshot.get('family')} {snapshot.get('version')} snapshot has no image size "
+            f"(probed on a {snapshot.get('docker_store') or 'non-docker'} image store). Re-run probe_image.py on a "
+            "docker host with the containerd image store."
+        )
     lines.append(f"| Size | {snapshot['size']} |")
     lines.append(f"| Manifest | `{snapshot['manifest_version']}` |")
     dockerfile = C.dockerfile_for(family, snapshot["version"])
