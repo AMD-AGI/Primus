@@ -1560,10 +1560,22 @@ class PrimusTurboAttention(te.pytorch.DotProductAttention):
                     gptoss_sink_attn_fp8,
                     supported as fp8_supported,
                 )
-                if fp8_supported(*qkv, causal, window_size) is None:
+                why = fp8_supported(*qkv, causal, window_size)
+                if getattr(self, "_fp8_attn_state", None) is None:
+                    # first call of this layer: one log line, and no silent BF16 fallback (strict: a requested FP8
+                    # layer that the kernels refuse, e.g. a shape without a Scheme 1 / 4 kernel, stops the run)
+                    from primus_turbo.triton.attention import fp8_attn_signs as _fas
+
+                    log_rank_0(f"[fp8-attn] layer {self.layer_number} window {tuple(window_size)} "
+                               f"q {tuple(qkv[0].shape)} k {tuple(qkv[1].shape)}: "
+                               + ("FP8 gptoss_sink_attn_fp8 scheme " + _fas.SCHEME if why is None else "REFUSED: " + why))
+                    if why is not None:
+                        raise RuntimeError(f"PRIMUS_GPTOSS_FP8_ATTN={_GPTOSS_FP8_ATTN_MODE}: layer {self.layer_number} "
+                                           f"has no FP8 attention kernel ({why})")
+                if why is None:
                     if getattr(self, "_fp8_attn_state", None) is None:
-                        # this layer's delayed Q / dO / dS scales
-                        self._fp8_attn_state = Fp8AttnState()
+                        # this layer's delayed Q / dO / dS scales; the Scheme 1 / 4 seed key from the layer index
+                        self._fp8_attn_state = Fp8AttnState(layer=self.layer_number - 1)
                     sb = qkv_format == "sbhd"
                     o = gptoss_sink_attn_fp8(
                         *qkv, sink_tensor, self.softmax_scale, window_size, out_sbhd=sb, state=self._fp8_attn_state

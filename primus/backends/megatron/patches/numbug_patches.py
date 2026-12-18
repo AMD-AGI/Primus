@@ -82,8 +82,15 @@ def _manifest(s2, args):
             else:
                 kn = "_grouped_mxfp8_variable_k_gemm_kernel" if t == "wgrad" else "_grouped_mxfp8_persistent_gemm_kernel"
                 L.append(f"  {name:22s} {t:6s} MXFP8 Triton {kn} (FP8GroupedGemmMXFunc)  scheme {grp_s}")
-    L += ["  BF16 in all arms: router gate, core attention (FlyDSL / Triton sink, PRIMUS_GPTOSS_FP8_ATTN unset), output layer / lm_head (lm_head_fp8 patch off), embeddings", "",
-          "md5 of instrumented files:"]
+    fa8 = os.environ.get("PRIMUS_GPTOSS_FP8_ATTN", "0")
+    if fa8 in ("", "0"):
+        L += ["  BF16 in all arms: router gate, core attention (FlyDSL / Triton sink, PRIMUS_GPTOSS_FP8_ATTN unset), output layer / lm_head (lm_head_fp8 patch off), embeddings", ""]
+    else:  # FP8 core attention (primus_turbo/triton/attention/gptoss_sink_attn_fp8.py); scheme: fp8_attn_signs (A4_SCHEME, default the GEMM scheme)
+        from primus_turbo.triton.attention import fp8_attn_signs as fas
+        L += [f"  core attention FP8 e4m3 gptoss_sink_attn_fp8 layers={fa8} scheme {fas.SCHEME} "
+              f"(A4_SCHEME={os.environ.get('A4_SCHEME', '(GEMM scheme)')}) ds_row={int(fas.DS_ROW)} qk_sign={int(fas.QK_SIG)}",
+              "  BF16: router gate, output layer / lm_head (lm_head_fp8 patch off), embeddings", ""]
+    L += ["md5 of instrumented files:"]
     for f in INSTR_FILES:
         try:
             L.append(f"  {hashlib.md5(open(os.path.join(root, f), 'rb').read()).hexdigest()}  {f}")
@@ -108,7 +115,8 @@ PINNED = {"PRIMUS_OPTB_EMB_SUMSQ": "0", "PRIMUS_GRAD_NORM_FROM_NAN_CHECK": "0", 
           "PRIMUS_FUSE2_LOSS": "0", "PRIMUS_STATIC_BF16_LOSS_SCALE_CPU": "0", "PRIMUS_OVERLAP": "0"}
 ARM_VARS = {"PRIMUS_EXP_NAME", "PRIMUS_TURBO_FP8_PAD", "PRIMUS_TURBO_MXFP8_WGRAD_FUSE",
             "PRIMUS_TURBO_MXQ_AMAX_FLOOR", "PRIMUS_TURBO_GEMM_EVICT_SAFE",
-            "PRIMUS_TURBO_GEMM_TDM_VNOP", "PRIMUS_TURBO_GEMM_TDM_DUP"}  # e5s4 copy: Turbo knobs of the s4 tree (+ CWSR-safe TDM issue)
+            "PRIMUS_TURBO_GEMM_TDM_VNOP", "PRIMUS_TURBO_GEMM_TDM_DUP",
+            "PRIMUS_GPTOSS_FP8_ATTN"}  # FP8 core attention arm (needs PRIMUS_GPTOSS_SINK_ATTN=1, as in the reference)  # e5s4 copy: Turbo knobs of the s4 tree (+ CWSR-safe TDM issue)
 REF_ENV = os.environ.get("NUMBUG_REF_ENV", "/out2/scripts/ref_env_bf16.txt")
 
 
