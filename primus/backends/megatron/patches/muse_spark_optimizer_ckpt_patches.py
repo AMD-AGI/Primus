@@ -22,11 +22,27 @@ the shape of the saving layout and ``ChainedOptimizer.load_state_dict`` then fai
 ("Expected 2 entries in state dict, but got 3"). The second patch takes the param
 groups from the loading optimizer and the step from the checkpoint in that case.
 
-Both patches replace a method of a shared Megatron class for the rest of the process. The
+The distributed optimizer has the same problem in another form. Each of its param groups
+holds ``[*fp32 shards, *fp32 main copies of the bf16 shards]`` (all fp32 params first), but
+``model_param_group_index_map`` numbers the params in grad-buffer order (fp32 and bf16
+interleaved). Every checkpoint path of ``DistributedOptimizer`` looks a param's main copy and
+Adam moments up through that map, so with an fp32 param the save took another param's state
+(``sharded_param_state_dp_reshardable``: "AssertionError: (torch.Size([...]), 0, ...)") or, for
+two params of one size, saved and loaded swapped states silently. The training step does not
+use the map. The third patch rebuilds the map from the optimizer's own param order after the
+optimizer is built. An fp32 param's "main param" is a view of the model param itself (a leaf
+that requires grad), and ``load_parameter_state_from_dp_reshardable`` (unlike the
+fully-reshardable load) copies into it outside ``torch.no_grad``, so the load failed ("a view
+of a leaf Variable that requires grad is being used in an in-place operation"): the same patch
+runs that load under ``torch.no_grad`` for those optimizers.
+
+The patches replace a method of a shared Megatron class for the rest of the process. The
 replacement checks, each time it runs, that the optimizer holds a Muse Spark parameter
 (``model_types.mark_muse_spark_param``: the residual gates and the router weight); for any
 other model it calls upstream's method unchanged.
 """
+
+import torch
 
 from primus.backends.megatron.core.models.muse_spark.model_types import (
     fail_fast,
@@ -39,6 +55,7 @@ from primus.core.utils.module_utils import log_rank_0
 # the patch ids (registration, fail_fast label and log prefix)
 CHAINED_OPTIMIZER_RELAYOUT_LOAD_PATCH = "megatron.muse_spark.chained_optimizer_relayout_load"
 FP16_OPTIMIZER_FP32_PARAM_CKPT_PATCH = "megatron.muse_spark.fp16_optimizer_fp32_param_ckpt"
+DIST_OPTIMIZER_FP32_PARAM_INDEX_PATCH = "megatron.muse_spark.dist_optimizer_fp32_param_index"
 # set on a wrapped method: the double-patch guard
 PATCHED_ATTR = "_primus_muse_spark"
 
@@ -271,3 +288,80 @@ def patch_muse_spark_chained_optimizer_load(ctx: PatchContext):
 
     setattr(load_state_dict, PATCHED_ATTR, True)
     ChainedOptimizer.load_state_dict = load_state_dict
+
+
+def optimizer_order_group_index_map(optimizer):
+    """``DistributedOptimizer.model_param_group_index_map`` in the optimizer's real order:
+    ``{model_param: (group_index, position in optimizer.param_groups[group_index]["params"])}``,
+    each position found by identity from the model param's shard (the fp32 shard of an fp32
+    param, the fp32 main copy of a bf16 one; the bf16 shard with the precision-aware optimizer,
+    whose param groups hold those). Raises ValueError when a model param of the old map has no
+    shard in the optimizer's groups."""
+    precision_aware = getattr(optimizer.config, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False)
+    float16_shards = (
+        optimizer.shard_float16_groups if precision_aware else optimizer.shard_fp32_from_float16_groups
+    )
+    index = {}
+    for gi, group in enumerate(optimizer.optimizer.param_groups):
+        position = {id(p): j for j, p in enumerate(group["params"])}
+        pairs = list(zip(optimizer.model_fp32_groups[gi], optimizer.shard_fp32_groups[gi], strict=True))
+        pairs += list(zip(optimizer.model_float16_groups[gi], float16_shards[gi], strict=True))
+        for model_param, shard in pairs:
+            if shard is not None and id(shard) in position:
+                index[model_param] = (gi, position[id(shard)])
+    missing = [k for k in optimizer.model_param_group_index_map if k not in index]
+    if missing:
+        raise ValueError(
+            f"{len(missing)} model param(s) have no shard in the optimizer's param groups; the "
+            "distributed optimizer's checkpoint index cannot be rebuilt"
+        )
+    return index
+
+
+@register_patch(
+    DIST_OPTIMIZER_FP32_PARAM_INDEX_PATCH,
+    backend="megatron",
+    phase="before_train",
+    description=(
+        "Muse Spark: DistributedOptimizer.model_param_group_index_map follows the optimizer's param "
+        "order (fp32 params kept in a bf16 model come first in each group)."
+    ),
+    condition=is_muse_spark_model_type,
+)
+@fail_fast(DIST_OPTIMIZER_FP32_PARAM_INDEX_PATCH)
+def patch_muse_spark_dist_optimizer_index(ctx: PatchContext):
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    orig = DistributedOptimizer.__init__
+    if getattr(orig, PATCHED_ATTR, False):
+        return
+
+    def __init__(self, *args, **kwargs):
+        orig(self, *args, **kwargs)
+        if (
+            getattr(self, "is_stub_optimizer", False)
+            or not any(getattr(self, "model_fp32_groups", None) or [])
+            or not holds_muse_spark_params(self)
+        ):
+            return
+        index = optimizer_order_group_index_map(self)
+        moved = sum(1 for k, v in index.items() if self.model_param_group_index_map.get(k) != v)
+        self.model_param_group_index_map = index
+        setattr(self, PATCHED_ATTR, True)  # load_parameter_state_from_dp_reshardable runs under no_grad
+        log_rank_0(
+            f"[Patch:{DIST_OPTIMIZER_FP32_PARAM_INDEX_PATCH}] checkpoint index in optimizer order "
+            f"({moved} of {len(index)} params moved)"
+        )
+
+    orig_load = DistributedOptimizer.load_parameter_state_from_dp_reshardable
+
+    def load_parameter_state_from_dp_reshardable(self, state_dict):
+        if not getattr(self, PATCHED_ATTR, False):
+            return orig_load(self, state_dict)
+        # an fp32 param's main param is a view of the model param (a leaf requiring grad)
+        with torch.no_grad():
+            return orig_load(self, state_dict)
+
+    setattr(__init__, PATCHED_ATTR, True)
+    DistributedOptimizer.__init__ = __init__
+    DistributedOptimizer.load_parameter_state_from_dp_reshardable = load_parameter_state_from_dp_reshardable

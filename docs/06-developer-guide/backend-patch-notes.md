@@ -126,7 +126,7 @@ TorchTitan integration uses the same Primus configuration surface (CLI flags + Y
 
 ## JAX MaxText patch notes
 
-Primus integrates JAX MaxText as a backend for running LLaMA and related transformer models on AMD GPUs. The MaxText configuration surface (YAML + CLI) is used as-is, plus the ROCm `release/v26.10` additions below, which Primus layers onto any ROCm/maxtext `rocm-main` checkout as patches instead of requiring a forked MaxText.
+Primus integrates JAX MaxText as a backend for running LLaMA and related transformer models on AMD GPUs. The MaxText configuration surface (YAML + CLI) is used as-is, plus the ROCm `release/v26.11` additions below, which Primus layers onto any ROCm/maxtext `rocm-main` checkout as patches instead of requiring a forked MaxText.
 
 Use this section together with:
 
@@ -145,9 +145,9 @@ Use this section together with:
   - Mixtral-8x7B
   - Grok1
 
-### ROCm/maxtext release/v26.10 patches
+### ROCm/maxtext release/v26.11 patches
 
-The commits `38d321cff`..`2fb48f50e` of [ROCm/maxtext `release/v26.10`](https://github.com/ROCm/maxtext/commits/release/v26.10) are carried as Primus patches on top of `third_party/maxtext`, which pins an unmodified ROCm/maxtext `rocm-main` commit (`57de8f3d7`), so it trains the same way as `release/v26.10`. The patches apply to whichever MaxText Primus loads: the checkout in `MAXTEXT_PATH` when that is set (the `rocm/jax-training` images export it, pointing at their own MaxText), otherwise `third_party/maxtext`. All patches run in the `setup` phase. Each one first checks whether the installed MaxText already contains its change and skips if so (a no-op on `release/v26.10` itself). Source-rewrite patches match exact anchors in MaxText. If an anchor is missing or ambiguous, `MaxTextPretrainTrainer.init()` raises before training starts instead of training without the change.
+The commits `38d321cff`..`2fb48f50e` of [ROCm/maxtext `release/v26.11`](https://github.com/ROCm/maxtext/commits/release/v26.11) are carried as Primus patches on top of `third_party/maxtext`, which pins an unmodified ROCm/maxtext `rocm-main` commit (`57de8f3d7`), so it trains the same way as `release/v26.11`. The patches apply to whichever MaxText Primus loads: the checkout in `MAXTEXT_PATH` when that is set (the `rocm/jax-training` images export it, pointing at their own MaxText), otherwise `third_party/maxtext`. All patches run in the `setup` phase. Each one first checks whether the installed MaxText already contains its change and skips if so (a no-op on `release/v26.11` itself). Source-rewrite patches match exact anchors in MaxText. If an anchor is missing or ambiguous, `MaxTextPretrainTrainer.init()` raises before training starts instead of training without the change.
 
 New config keys (set them like any other MaxText key):
 
@@ -185,7 +185,7 @@ Patch registry. Every MaxText setup patch, the ROCm/maxtext commits it replaces,
 | -------- | ------------------- | -------- | -------- | ----------- |
 | `maxtext.config.primus_fields` | `38d321cff`, `6d3eab29e`, `a1efcbc98`..`2fb48f50e` | Config keys for the patches below | No | Each key goes with the patch that reads it |
 | `maxtext.moe.turbo_grouped_gemm` | `a1efcbc98`, `5f0be4640`, `6ef3e66f5`, `84734f14b`, `11628c4a8`, `2780b6c92`, `e1bd9de00`, `8eec68a4a`, `262f6e873`, `2fb48f50e` | AMD feature | No | Permanent |
-| `maxtext.moe.turbo_deepep` | idea of `1c5729088` (`feature/primus-turbo-gmm-deepep-integration`, not in `release/v26.10`), rewritten for `route()`/`_moe_body()` | AMD feature | No | Permanent |
+| `maxtext.moe.turbo_deepep` | idea of `1c5729088` (`feature/primus-turbo-gmm-deepep-integration`, not in `release/v26.11`), rewritten for `route()`/`_moe_body()` | AMD feature | No | Permanent |
 | `maxtext.moe.expert_balance` | `38d321cff` | Benchmark policy | No | Permanent |
 | `maxtext.remat.extra_saved_names` | Primus | AMD feature | No | Permanent |
 | `maxtext.train.sync_each_step` | `8d1d43c03` | Benchmark policy | No | Permanent |

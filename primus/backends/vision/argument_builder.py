@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from types import SimpleNamespace
 from typing import Any
 
@@ -37,8 +38,17 @@ _TRAINER_ARGS: dict[str, Any] = {
     "logging_steps": 1,
     "eval_steps": 0,
     "eval_batches": 2,
+    "eval_total_batches": None,
     "eval_at_start": True,
     "eval_seed": 1234,
+    "eval_condition_flags": None,
+    "target_metric": None,
+    "target_value": None,
+    "target_mode": "min",
+    "lr_schedule_steps": None,
+    "mlperf_logging": False,
+    "mlperf_log_file": None,
+    "mlperf_benchmark": None,
     "save_steps": 0,
     "save_total_limit": 3,
     "parallelism_mode": "ddp",
@@ -213,8 +223,16 @@ class VisionArgBuilder:
             "logging_steps": "logging_steps",
             "eval_steps": "eval_steps",
             "eval_batches": "eval_batches",
+            "eval_total_batches": "eval_total_batches",
             "eval_at_start": "eval_at_start",
             "eval_seed": "eval_seed",
+            "eval_condition_flags": "eval_condition_flags",
+            "target_metric": "target_metric",
+            "target_value": "target_value",
+            "target_mode": "target_mode",
+            "mlperf_logging": "mlperf_logging",
+            "mlperf_log_file": "mlperf_log_file",
+            "mlperf_benchmark": "mlperf_benchmark",
             "save_total_limit": "save_total_limit",
             "run_name": "run_name",
             "resume_from_checkpoint": "resume_from_checkpoint",
@@ -241,6 +259,10 @@ class VisionArgBuilder:
             "image_num_range",
             "aspect_ratios",
             "num_pixels_range",
+            "fixed_num_views",
+            "fixed_resolution",
+            "global_batch_size",
+            "samples_per_epoch",
             "train_datasets",
             "seed",
             "augment",
@@ -278,6 +300,7 @@ class VisionArgBuilder:
             ("lr_scheduler_type", "lr_scheduler_type"),
             ("warmup_steps", "warmup_steps"),
             ("eta_min_ratio", "eta_min_ratio"),
+            ("lr_schedule_steps", "lr_schedule_steps"),
         ):
             if lr_scheduler.get(source) is not None:
                 trainer_args[target] = lr_scheduler[source]
@@ -303,6 +326,38 @@ class VisionArgBuilder:
             trainer_args["logging_steps"] = metrics["log_freq"]
         if checkpoint.get("resume_from_checkpoint") is not None:
             trainer_args["resume_from_checkpoint"] = checkpoint["resume_from_checkpoint"]
+
+        if model_name == "worldmirror":
+            # global_batch_size = samples per GPU x GPUs x accumulation steps; the loader needs all three.
+            dataset_cfg["gradient_accumulation_steps"] = int(
+                trainer_args.get("gradient_accumulation_steps") or 1
+            )
+            # The data order follows the run seed unless data.seed (or DATA_SEED) sets its own.
+            if dataset_cfg.get("seed") is None and not os.environ.get("DATA_SEED"):
+                if trainer_args.get("seed") is not None:
+                    dataset_cfg["seed"] = int(trainer_args["seed"])
+
+        if trainer_args.get("target_metric"):
+            if trainer_args.get("target_value") in (None, ""):
+                raise ValueError("training.target_metric is set, so training.target_value is required.")
+            try:
+                trainer_args["target_value"] = float(trainer_args["target_value"])
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"training.target_value must be a number, got {trainer_args['target_value']!r}."
+                ) from None
+        flags = trainer_args.get("eval_condition_flags")
+        if flags is not None:
+            if not isinstance(flags, (list, tuple)) or len(flags) != 3 or any(f not in (0, 1) for f in flags):
+                raise ValueError(
+                    "training.eval_condition_flags must be three 0/1 values (depth, rays, camera), "
+                    f"got {flags!r}."
+                )
+            trainer_args["eval_condition_flags"] = [int(flag) for flag in flags]
+        if str(trainer_args.get("target_mode", "min")).strip().lower() not in {"min", "max"}:
+            raise ValueError(
+                f"training.target_mode must be 'min' or 'max', got {trainer_args['target_mode']!r}."
+            )
 
         mode = str(trainer_args.get("parallelism_mode", "ddp")).strip().lower()
         if mode not in {"ddp", "fsdp2"}:

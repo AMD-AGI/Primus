@@ -141,14 +141,27 @@ def missing_packages(dockerfile, script, allowed):
     return sorted(name for name in gap if name not in allowed)
 
 
-def stale_indexes(dockerfile, script):
+def expand_args(url, pins):
+    """Resolve `${ARG}` / `$ARG` in a Dockerfile URL to the ARG's default.
+
+    v26.11 moved the index URLs into ARGs (`--index-url ${ROCM_INDEX_URL}`), so
+    the literal text no longer names an index at all.
+    """
+    return re.sub(
+        r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?",
+        lambda m: pins.get(m.group(1), m.group(0)),
+        url,
+    ).rstrip("/")
+
+
+def stale_indexes(dockerfile, script, docker_pins=None):
     """Index URLs the script uses that the Dockerfile no longer mentions.
 
     Index URLs live inside RUN lines rather than ARG declarations, so they used to
     land in the informational 'unmapped' bucket. v26.7 moved every wheel index to
     stable.repo.amd.com and parity still reported clean.
     """
-    docker_urls = index_urls(dockerfile)
+    docker_urls = {expand_args(url, docker_pins or {}) for url in index_urls(dockerfile)}
     if not docker_urls:
         return []
     stale = []
@@ -209,7 +222,7 @@ def compare(family, release, rules):
         "documented_divergences": divergent,
         "unmapped": unmapped,
         "missing_packages": missing_packages(dockerfile_text, script_text, allowed),
-        "stale_indexes": stale_indexes(dockerfile_text, shell),
+        "stale_indexes": stale_indexes(dockerfile_text, shell, docker),
     }, None
 
 
