@@ -276,8 +276,8 @@ FP32 until the next linear's input cast, and an op rounds the gated residual (`x
 forward rounds `gate * attn` and then the sum. The difference is BF16 rounding, and the op rounds less. Confirm in a
 trace that the ops ran.
 
-With a quantized precision (`primus_diffusion_precision`): `linear: mxfp6` composes with `fused_qkv`, `fused_adaln_dual`
-and `fused_qk_norm_rope`. Their ops have no linear inside: they take the BF16
+With a quantized precision (`primus_diffusion_precision`): `linear: mxfp6` composes with `fused_qkv`, `fused_adaln_dual`,
+`fused_ln_modulate_bwd` and `fused_qk_norm_rope`. Their ops have no linear inside: they take the BF16
 outputs of the MXFP6 projections and hand a BF16 tensor to the next one (the q/k op adds the projection bias itself, after
 `Float6Linear.forward_without_bias`), and the concatenated `to_qkv` projection keeps every 32-element MXFP6 scale block,
 because the blocks run along the contraction dimension. Still refused at build, with a message that names the allowed keys:
@@ -307,6 +307,26 @@ to rounding (norm and RoPE in fp32, one rounding per output) but not bit for bit
 `dit_qk_norm_rope_*` ran (per attention one forward kernel, and one backward kernel plus a reducer for the norm-weight and
 bias gradients: `reduce_partials_kernel` behind the Triton backward, `colsum_kernel` behind the FlyDSL one). No kernels, no
 environment variables.
+
+`fused_ln_modulate_bwd` (Turbo `adaln_modulate_bsh_rows_alias`; Triton, so not gfx950-only) replaces the LayerNorm + adaLN
+modulation of the double blocks' `norm1` and `norm1_context` (and `norm2` / `norm2_context` unless `fused_adaln_dual` is on)
+and of the single block's `norm` with one op whose backward reads the gradient and the input once in chunks of 32 rows per
+program (the per-chunk column sums of the modulation gradients are reduced in a fixed order by a second small kernel). It has
+no `linear_gelu` and no linear inside: the blocks are diffusers' forwards with only the norms replaced, so the op itself does
+not depend on the type of the linears, and it composes with `linear: mxfp6` (see above). It is refused together with
+`fused_gelu` / `fused_adaln` (they bind the single block's whole forward). Per call it needs a BF16 CUDA contiguous
+`[B, S, H]` stream, an FP32 modulation operand and a stock norm; anything else keeps diffusers' forward, and the first such call
+of an eager run logs its reason once (a compiled run decides at trace time and logs nothing: confirm in a trace that the op
+ran). With `fused_adaln_dual` on, a call the dual op declines is served by this key's forward, which takes all four norms.
+`models/flux/fused_ops.py` lists which norm each key replaces. Its forward is the stock block's arithmetic (`1 + scale`
+formed in the dtype of `scale`, as diffusers forms it) except that the result is rounded to BF16 before the next linear, and
+its backward sums in another order than the unfused block. With `fused_single_mlp` the single block's modulated stream goes to
+its two consumers (the attention projections and `proj_mlp`) as two aliases of one tensor (Turbo `adaln_modulate_bsh_rows_split`),
+so the backward adds the two gradients in registers instead of the compiled graph summing them in a pass of its own. The single
+block's residual is likewise handed over as two views, the text rows and the image rows (Turbo `res_rows`), and the block's two
+outputs are each `residual part + projection part` (with `fused_gated_residual`, one `gated_bias_residual` call with `resid2`),
+so the gradients of the two outputs reach the backward as they are; one joined residual makes the compiled single block slower
+than without the op (`fused_single_mlp.LN_RESIDUAL_HALVES`). Off by default.
 
 `fused_mlp` (`models/flux/fused_mlp.py`, build hook `flux_fused_mlp`, order 210) runs the feed-forward of each double-block
 stream (`ff`, `ff_context`) as Turbo's `mlp_fp6`: fc1, tanh GELU and fc2 on MXFP6 GEMMs, with fc1's bias and the GELU
@@ -347,6 +367,60 @@ and `eval()` mode with `eval_precision: bf16` keep the stock expression. The dou
 trace that the op ran: the single block's `add_cat_gelu_quantize` and `gelu_backward_slice` kernels and its full-width
 (`K = 15360`) pack are gone, and the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD
 prologues) appear once per single block and pass.
+
+`fused_single_act_pack` (opt-in, default off; needs `fused_single_mlp`) also packs the attention output with the activation:
+Turbo's `mlp_proj_fp6(..., merged_act_pack=True)` replaces the single block's two forward packs, the plain dual pack of the
+attention output (before fc1) and the `BIAS_GELU` fused pack of fc1's output (after it), with one kernel that reads both once,
+after fc1, and writes the bytes of the two it replaces (same operands, same results, bit for bit; one launch and one read
+fewer per single block). It applies to the training forward; it needs `primus_diffusion_precision.mxfp6_backward: mxfp4` and
+`mxfp6_backend: flydsl_hybrid` (the MXFP6 tilescale rows and MXFP4 columns that kernel writes), and refuses, at build, a
+Primus-Turbo whose `mlp_proj_fp6` has no `merged_act_pack` and a linear config that is not that recipe; Turbo checks the token
+count on the first call (the 256-row tiles of the batch must be even in number and at least four). Confirm in a trace that it
+ran: the single block's `quantize_mxfp6_kernel` launch on the attention output is gone, and the activation's BIAS_GELU pack is
+replaced by one pair-pack kernel per single block.
+
+`fused_gated_residual` (`models/flux/fused_mlp.py`, `fused_single_mlp.py`; helpers in `fused_ops.py`, default off) ends each double-block
+feed-forward and each single block with Turbo's `gated_bias_residual` (`resid + gate * (y + bias)`): the projection's output is saved
+without the bias (fc2's bias in the double blocks, `proj_out`'s bias in the single blocks), and the backward is one Triton pass that reads
+the output gradient and the saved output once and writes the gradient of the output (`gate * dy`), of the gate and of the bias, with the
+single block's two outputs (text, image) handed to it as a pair, so they are not concatenated first. It needs `fused_adaln_dual`, `fused_mlp`
+and `fused_single_mlp` on (the three blocks whose forwards it ends) and refuses, at build, a missing one, Primus-Turbo without
+`gated_bias_residual`, and the keys' other refusals (LoRA, context / tensor / pipeline parallelism). Per call, a non-CUDA or non-BF16 activation,
+operands the op's `gated_bias_residual_shape_error` declines, and the calls `mlp_fp6` / `mlp_proj_fp6` do not take keep the stock expression.
+The single block with the key returns fresh outputs itself (the op's), so it does not clone them again for `prepare_for_compile`.
+`fused_bias_colsum` finishes fc1's bias gradient of `mlp_fp6` / `mlp_proj_fp6` with one Triton column sum of the packer's fp32 partials (their
+`triton_colsum` argument) instead of `.sum(0).to(bf16)`; it needs `fused_mlp` or `fused_single_mlp`. Neither key is bit-identical to the
+stock path (column sums regroup the fp32 partials; the saved activation has no bias rounding), so check the numerics before relying on them.
+The ops are opaque to the compiler: measure the whole compiled block, not the replaced kernels (a change in one block's graph can make
+Inductor fuse the LayerNorm backward around it differently).
+
+`joint_single_stream` (`models/flux/joint_single.py`, build hook `flux_joint_single_stream`, order 216, default off) keeps one joint text + image
+tensor from the first single block to the last. diffusers' single block concatenates its two input streams and returns two slices of its joint
+output; each slice has the joint tensor's batch stride, so in the backward AOTAutograd copies the two tangents of every compiled single block to a
+contiguous layout before running it (two `maybe_strided_chunk_copy` kernels per block under `CompiledFunctionBackward`, outside every compiled graph).
+With the key on the model concatenates once before the first single block and slices once after the last; `fused_single_mlp`'s forward takes the
+joint tensor as `hidden_states` with `encoder_hidden_states=None` and returns the joint tensor, so the block's output tangent is the contiguous
+joint gradient, the folded gated residual (`fused_gated_residual`) has no split, and every single block sees one stride layout. It runs diffusers' own
+`FluxTransformer2DModel.forward` with the block list swapped, for the call, for a one-item stand-in that is the joint loop (no copy of that forward);
+the forward's source is pinned by a digest (0.39.0 and 0.43.0 were read), so another source raises at build. It needs `fused_single_mlp` on, and
+refuses, at build, a single block that `fused_single_mlp` does not bind, an instance `forward` on the model, diffusers' `gradient_checkpointing`, LoRA,
+and context / tensor / pipeline parallelism; a call with `controlnet_single_block_samples` raises. Not bit-identical to the pair mode under
+`torch.compile` (Inductor fuses a different graph), so check the numerics before relying on it. Confirm in a trace that the single blocks' strided
+copies are gone (`maybe_strided_chunk_copy` under `CompiledFunctionBackward`: two per single block before, a few per step after, whatever the block count).
+
+`fused_attn_out_bias` (`models/flux/fused_forwards.py` `dual_block_forward`, `fused_qk_norm_rope.py` `pre_bias`; checks in `fused_ops.py`, default off) moves the
+two attention out-projection biases of each double block (`attn.to_out[0]`, `attn.to_add_out`) into Turbo's `gated_residual_adaln` (`bias_img`,
+`bias_txt`). The attention then returns the projections' outputs without the bias (`QKNormRopeAttnProcessor(pre_bias=True)`; for `Float6Linear` that is
+`forward_without_bias`, for a plain `nn.Linear` the GEMM alone), and the op adds the bias in its row pass, rounded to BF16 as a separate bias add rounds
+it, so the forward is bit-identical to the unfused add for an MXFP6 projection (a plain `nn.Linear` rounds the bias add separately from the GEMM, where
+the epilogue would round once). The two bias adds of the forward disappear, and the backward's bias gradient (the column sum of the projection output's
+gradient) is a fourth column sum of the op's backward kernel, finished by one small Triton launch instead of two separate reduction kernels. It needs
+`fused_adaln_dual` and `fused_qk_norm_rope` on (the op, and the Primus processor that takes `pre_bias`; diffusers' attention would drop a keyword argument
+that its processor does not take) and refuses, at build, Primus-Turbo whose `gated_residual_adaln` has no `bias_img`, an out-projection that is not a
+plain `nn.Linear` with a bias, hooks on it, a dropout with `p > 0`, and the keys' other refusals (LoRA, context / tensor / pipeline parallelism). A call
+the op declines (`gated_residual_adaln_shape_error`, `joint_attention_kwargs`) runs diffusers' forward, which adds the biases. The summation order of the
+bias gradient differs from Inductor's reduction, so it is not bit-identical in the backward; the op is opaque to the compiler, so measure the whole
+compiled block.
 
 Switching `fused_qkv` between runs: a fused checkpoint and an unfused run refuse each other at resume, in both
 directions. To change the key, take the diffusers-format directory the run wrote (`final/`, or `save_pretrained`; both use

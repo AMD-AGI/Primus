@@ -432,12 +432,32 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                         options.flag("primus_diffusion_flux.fused_qk_norm_rope", False),
                     ),
                     (
+                        "primus_diffusion_flux.fused_ln_modulate_bwd",
+                        options.flag("primus_diffusion_flux.fused_ln_modulate_bwd", False),
+                    ),
+                    (
                         "primus_diffusion_flux.fused_mlp",
                         options.flag("primus_diffusion_flux.fused_mlp", False),
                     ),
                     (
                         "primus_diffusion_flux.fused_single_mlp",
                         options.flag("primus_diffusion_flux.fused_single_mlp", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_gated_residual",
+                        options.flag("primus_diffusion_flux.fused_gated_residual", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_bias_colsum",
+                        options.flag("primus_diffusion_flux.fused_bias_colsum", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.joint_single_stream",
+                        options.flag("primus_diffusion_flux.joint_single_stream", False),
+                    ),
+                    (
+                        "primus_diffusion_flux.fused_attn_out_bias",
+                        options.flag("primus_diffusion_flux.fused_attn_out_bias", False),
                     ),
                 ):
                     if on:
@@ -458,8 +478,13 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             "primus_diffusion_flux.fused_adaln",
             "primus_diffusion_flux.fused_adaln_dual",
             "primus_diffusion_flux.fused_qk_norm_rope",
+            "primus_diffusion_flux.fused_ln_modulate_bwd",
             "primus_diffusion_flux.fused_mlp",
             "primus_diffusion_flux.fused_single_mlp",
+            "primus_diffusion_flux.fused_gated_residual",
+            "primus_diffusion_flux.fused_bias_colsum",
+            "primus_diffusion_flux.joint_single_stream",
+            "primus_diffusion_flux.fused_attn_out_bias",
         ):
             if not options.flag(fused_key, False):  # read by name: no Flux import for other models
                 continue
@@ -481,6 +506,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             from primus.backends.diffusion.diffusers.models.flux import fused_ops
 
             fused_ops.check_keys_at_setup()
+        # the two glue keys act through the MLP ops of the keys they need: without them no build hook applies and the key
+        # would be ignored, so the combination is checked here, whenever either key is on
+        if options.flag("primus_diffusion_flux.fused_gated_residual", False) or options.flag(
+            "primus_diffusion_flux.fused_bias_colsum", False
+        ):  # read by name: no Flux import otherwise
+            from primus.backends.diffusion.diffusers.models.flux import fused_ops
+
+            fused_ops.check_glue_keys()
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
