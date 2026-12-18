@@ -18,6 +18,14 @@ op, the packers and the GEMMs are Primus-Turbo's (``primus_turbo.pytorch.ops.mlp
 with no kernel and no autograd of its own. The MXFP6 / MXFP4 backward, the GEMM backend and the operand layout are the
 ``Float6QuantConfig`` of the linears, which the op takes as it takes it from ``gemm_fp6``.
 
+``fused_single_act_pack`` (opt-in, needs ``fused_single_mlp``) also packs the attention output ``o`` with the activation's
+pack: Turbo's ``mlp_proj_fp6(..., merged_act_pack=True)`` runs one kernel that reads ``o`` and fc1's output once and writes the
+bytes of the two packers it replaces (``quantize_mxfp6_dual`` of ``o`` and the ``BIAS_GELU`` fused packer), in the training
+forward. The operands and the results are bit for bit the same as without the key; one launch and one read fewer per single
+block. It needs the MXFP4 backward (``primus_diffusion_precision.mxfp6_backward: mxfp4``) and ``mxfp6_backend: flydsl_hybrid``,
+the layouts that kernel writes, and a token count whose 256-row tiles are even and at least four (Turbo checks the shape on the
+first call and raises).
+
 What is not bit-identical to the unfused block: the K split (two bf16-rounded GEMM outputs summed, not one accumulation over
 15360), the packer's GELU rounding (``2 / (1 + exp(-2u))``), fc1's bias gradient from the packer's column sums; so the
 precision gate applies before any default flip.
@@ -35,7 +43,9 @@ run without the key and every other model in the process keep diffusers' code. T
 ``proj_out`` as one op; it clones its outputs when ``PrimusFluxTransformer.prepare_for_compile`` asks for it, as the other
 bound single blocks do.
 
-A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_proj_fp6``, a diffusers
+A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_proj_fp6`` (or, with
+``fused_single_act_pack``, without its ``merged_act_pack`` argument, or a linear config that is not the MXFP4 backward on
+``flydsl_hybrid``), ``fused_single_act_pack`` without ``fused_single_mlp``, a diffusers
 single-block forward other than the pinned one, a block that is not ``proj_mlp`` -> tanh GELU -> concat -> ``proj_out``
 (whose attention and MLP widths are not multiples of 256, which the op's GEMMs need),
 a linear that is not a ``Float6Linear`` (precision other than ``mxfp6``), a ``Float6Linear`` with a forward-precision switch
@@ -56,9 +66,10 @@ key (210), before the LoRA slot (250), context parallelism, activation checkpoin
 
 from __future__ import annotations
 
+import inspect
 import logging
 import types
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Optional
 
 import torch
 from torch import nn
@@ -70,9 +81,15 @@ from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
     _FLAG as FUSED_OPS_FLAG,
 )
 from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
+    BIAS_COLSUM_KEY,
+    GATED_RESIDUAL_KEY,
+    LN_MODULATE_BWD_KEY,
     _with_fresh_outputs,
+    check_glue_keys,
+    fresh_pair,
     lora_active,
     report_after_first_forward,
+    require_colsum,
     turbo_ops,
 )
 from primus.backends.diffusion.diffusers.quantization.precision import MXFP6_ALIGN
@@ -80,6 +97,10 @@ from primus.backends.diffusion.diffusers.quantization.turbo import (
     Float6Linear,
     _compute,
     _pad_tokens,
+)
+from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
+    mlp_proj_wgrad_kwargs,
+    weight_in,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -90,8 +111,14 @@ options.declare(
     SECTION, "fused_single_mlp"
 )  # run the single-block MLP + proj_out as Turbo's mlp_proj_fp6 (false)
 
+PACK_KEY = f"{SECTION}.fused_single_act_pack"
+options.declare(
+    SECTION, "fused_single_act_pack"
+)  # also pack the attention output with the activation's pack, one kernel (false; needs fused_single_mlp)
+
 FUSED_SINGLE_MLP_HOOK_ORDER = 215
 _FLAG = "_primus_flux_fused_single_mlp"  # on every single block that was bound
+JOINT_FLAG = "_primus_flux_joint_capable"  # on a block whose forward takes the joint stream (``encoder_hidden_states=None``)
 
 #: how many times the fused op was called by an eager (not compiled) forward since :func:`reset_calls`, and how many
 #: calls the per-call guard sent to the stock expression instead; a compiled forward is traced once and not counted (the
@@ -100,9 +127,25 @@ _FLAG = "_primus_flux_fused_single_mlp"  # on every single block that was bound
 _CALLS = 0
 _FALLBACKS = 0
 
+#: with ``fused_ln_modulate_bwd`` the single block's modulated stream (two consumers: the attention projections and the MLP's
+#: ``proj_mlp``) is handed to them as two aliases (Turbo's ``adaln_modulate_bsh_rows_split``), so the op's backward sums the two gradients in
+#: registers; False: one stream, and the compiled graph sums the gradients in a kernel of its own before the op.
+LN_SPLIT_CONSUMERS = True
+
+#: with ``fused_ln_modulate_bwd`` the single block's residual is handed over as two aliases, the text rows and the image rows of
+#: the concatenated stream (Turbo's ``res_rows``), and the block's two outputs are each ``residual part + gated projection part``:
+#: the gradients of the two outputs reach the op's backward as they are, where one residual alias makes the compiled graph join
+#: them into one [B, S, H] tensor first (a bf16 activation written, then read by the op); False: one residual alias. On: measured on
+#: the compiled single block with ``fused_gated_residual`` on, the joined residual makes the block slower than without the op.
+LN_RESIDUAL_HALVES = True
+
 
 def option() -> bool:
     return options.flag(KEY, False)
+
+
+def pack_option() -> bool:
+    return options.flag(PACK_KEY, False)
 
 
 def log(message: str) -> None:
@@ -239,13 +282,23 @@ def check_block(where: str, block: nn.Module) -> None:
 # --- forward ---------------------------------------------------------------------------------
 
 
-def single_mlp_out(block: nn.Module, ops, norm_hidden_states, attn_output, gate) -> torch.Tensor:
-    """diffusers' ``gate * proj_out(cat([attn_output, act_mlp(proj_mlp(norm_hidden_states))], dim=2))`` with the MLP, the
-    concatenation and ``proj_out`` as ``ops.mlp_proj_fp6`` over the two halves of ``proj_out`` (``proj_out_attn`` and
-    ``proj_out_mlp``: :mod:`split_proj_out`). The calls the op does not take run the stock expression on the halves, which
-    is the K-split sum ``proj_out_attn(attn_output) + proj_out_mlp(act)`` through each half's own ``Float6Linear`` path.
+def _count_fallback() -> None:
+    """One call the per-call guard sent to the stock expression (eager only, like the op calls)."""
+    global _FALLBACKS
+    if not torch.compiler.is_compiling():
+        _FALLBACKS += 1
+
+
+def _proj_out(
+    block: nn.Module, ops, norm_hidden_states, attn_output, colsum: bool, merged_pack: bool = False
+):
+    """The ``ops.mlp_proj_fp6`` of the block's MLP and out-projection as ``(out [tokens, H], dtype)`` without ``proj_out``'s
+    bias (the caller adds it), or ``None`` when the op does not take the call: ``eval()`` mode with ``eval_precision: bf16``,
+    a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``; ``merged_pack``
+    (``fused_single_act_pack``) has the op pack ``o`` with the activation (each argument is passed only when on, so a Turbo
+    without it serves every other run).
     """
-    global _CALLS, _FALLBACKS
+    global _CALLS
     proj_mlp, attn_half, mlp_half = block.proj_mlp, block.proj_out_attn, block.proj_out_mlp
     x2d, w1, dtype = _compute(norm_hidden_states, proj_mlp)
     if (
@@ -253,66 +306,260 @@ def single_mlp_out(block: nn.Module, ops, norm_hidden_states, attn_output, gate)
         or not taken(norm_hidden_states, dtype)
         or x2d.shape[0] < proj_mlp.min_tokens
     ):
-        if not torch.compiler.is_compiling():
-            _FALLBACKS += 1
-        mlp_hidden_states = block.act_mlp(proj_mlp(norm_hidden_states))
-        return gate.unsqueeze(1) * (attn_half(attn_output) + mlp_half(mlp_hidden_states))
+        return None
     if not torch.compiler.is_compiling():
         _CALLS += 1
-    batch, seq, _ = norm_hidden_states.shape
     o2d = attn_output.reshape(-1, attn_output.shape[-1]).to(dtype).contiguous()
     padded_x, real = _pad_tokens(x2d, MXFP6_ALIGN)
     padded_o, _ = _pad_tokens(o2d, MXFP6_ALIGN)
-    # proj_out's bias (the attention half's) is added here, outside the op and after the slice, as ``Float6Linear`` adds it
+    # proj_out's bias (the attention half's) is the caller's, outside the op and after the slice, as ``Float6Linear`` adds it
     out = ops.mlp_proj_fp6(
         padded_x,
         w1,
         None if proj_mlp.bias is None else proj_mlp.bias.to(dtype),
         padded_o,
-        attn_half.weight.to(dtype),
-        mlp_half.weight.to(dtype),
+        weight_in(attn_half, dtype),
+        weight_in(mlp_half, dtype),
         None,
         config=proj_mlp.config,
+        **({"merged_act_pack": True} if merged_pack else {}),
+        **({"triton_colsum": True} if colsum else {}),
+        **mlp_proj_wgrad_kwargs(proj_mlp, attn_half, mlp_half),
     )
     if real != padded_x.shape[0]:
         out = out[:real]
+    return out, dtype
+
+
+def single_mlp_out(
+    block: nn.Module,
+    ops,
+    norm_hidden_states,
+    attn_output,
+    gate,
+    colsum: bool = False,
+    merged_pack: bool = False,
+) -> torch.Tensor:
+    """diffusers' ``gate * proj_out(cat([attn_output, act_mlp(proj_mlp(norm_hidden_states))], dim=2))`` with the MLP, the
+    concatenation and ``proj_out`` as ``ops.mlp_proj_fp6`` over the two halves of ``proj_out`` (``proj_out_attn`` and
+    ``proj_out_mlp``: :mod:`split_proj_out`). The calls the op does not take run the stock expression on the halves, which
+    is the K-split sum ``proj_out_attn(attn_output) + proj_out_mlp(act)`` through each half's own ``Float6Linear`` path.
+    """
+    fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack)
+    if fused is None:
+        _count_fallback()
+        mlp_hidden_states = block.act_mlp(block.proj_mlp(norm_hidden_states))
+        return gate.unsqueeze(1) * (block.proj_out_attn(attn_output) + block.proj_out_mlp(mlp_hidden_states))
+    out, dtype = fused
+    attn_half = block.proj_out_attn
+    batch, seq, _ = norm_hidden_states.shape
     if attn_half.bias is not None:
         out = out + attn_half.bias.to(dtype)
     return gate.unsqueeze(1) * out.view(batch, seq, attn_half.out_features)
 
 
-def single_block_forward(ops) -> Callable:
+def single_gated_outputs(
+    block: nn.Module,
+    ops,
+    gbr_ops,
+    norm_hidden_states,
+    attn_output,
+    gate,
+    residual,
+    text_seq_len: Optional[int],
+    colsum: bool = False,
+    merged_pack: bool = False,
+):
+    """The single block's two outputs ``(residual + gate * proj_out(...))[:, :text_seq_len]`` and ``[:, text_seq_len:]``, as
+    ``((text, image), fresh)``, with ``proj_out``'s bias and the gated residual as Turbo's ``gated_bias_residual``
+    (``fused_gated_residual``): the op saves the projection's output without the bias, takes the two output gradients as they
+    come (no concatenation), and its backward is one pass for the gradient of the projection, of the gate and of the bias.
+    ``fresh`` says the outputs are fresh contiguous tensors (the op's), which need no clone for ``prepare_for_compile``; a
+    call that ``mlp_proj_fp6`` or ``gated_bias_residual`` does not take is the stock expression (slices, ``fresh`` False).
+
+    ``residual`` is one ``[B, S, H]`` tensor, or the pair ``(text rows, image rows)`` (``fused_ln_modulate_bwd``'s ``res_rows``
+    views of the stream): the op then takes the two parts (``resid2``) and its backward returns the two output gradients as
+    the two residual gradients, with no concatenation; a call the op does not take concatenates the pair.
+    ``text_seq_len=None`` is the joint stream (``joint_single_stream``): ``residual`` is then one tensor and the result is the one
+    fresh joint tensor, not a pair.
+    """
+    pair = isinstance(residual, tuple)
+    fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack)
+    if fused is None:
+        if pair:
+            residual = torch.cat(residual, dim=1)
+        hidden_states = residual + single_mlp_out(
+            block, ops, norm_hidden_states, attn_output, gate, colsum, merged_pack
+        )
+    else:
+        out, dtype = fused
+        attn_half = block.proj_out_attn
+        batch, seq, _ = norm_hidden_states.shape
+        out = out.view(batch, seq, attn_half.out_features)
+        bias = None if attn_half.bias is None else attn_half.bias.to(dtype)
+        if pair:
+            error = fwd._shape_error(
+                gbr_ops,
+                "gated_bias_residual_shape_error",
+                residual[0],
+                out,
+                gate,
+                bias,
+                text_seq_len,
+                residual[1],
+            )
+            if error is None:
+                return (
+                    gbr_ops.gated_bias_residual(residual[0], out, gate, bias, text_seq_len, residual[1]),
+                    True,
+                )
+            residual = torch.cat(residual, dim=1)
+        else:
+            error = fwd._shape_error(
+                gbr_ops, "gated_bias_residual_shape_error", residual, out, gate, bias, text_seq_len
+            )
+            if error is None:
+                return gbr_ops.gated_bias_residual(residual, out, gate, bias, text_seq_len), True
+        hidden_states = residual + gate.unsqueeze(1) * (out if bias is None else out + bias)
+    if hidden_states.dtype == torch.float16:
+        hidden_states = hidden_states.clip(-65504, 65504)
+    if text_seq_len is None:
+        return hidden_states, True  # the sum is a fresh tensor
+    return (hidden_states[:, :text_seq_len], hidden_states[:, text_seq_len:]), False
+
+
+def single_block_forward(
+    ops, mod_ops=None, gbr_ops=None, colsum: bool = False, merged_pack: bool = False
+) -> Callable:
     """diffusers' ``FluxSingleTransformerBlock.forward`` with ``act_mlp(proj_mlp(x))``, the concatenation and ``proj_out`` as
-    one ``mlp_proj_fp6`` (:func:`single_mlp_out`).
+    one ``mlp_proj_fp6`` (:func:`single_mlp_out`). With ``mod_ops`` (``fused_ln_modulate_bwd`` is on) the block's LayerNorm +
+    modulation is Turbo's ``adaln_modulate_bsh_rows_alias`` as well (:func:`fused_forwards.ln_modulate`), the residual being
+    the op's alias of the concatenated stream; a block whose norm or streams the op does not take keeps ``self.norm``.
+
+    With ``gbr_ops`` (``fused_gated_residual``) the bias, the gate and the residual add are Turbo's ``gated_bias_residual``
+    (:func:`single_gated_outputs`); that forward returns its outputs fresh (the op's, or the clone :func:`fresh_pair` makes of
+    a fallback's slices), so it must not be wrapped in ``_with_fresh_outputs``. ``colsum`` is ``fused_bias_colsum``;
+    ``merged_pack`` is ``fused_single_act_pack`` (:func:`_proj_out`'s).
+
+    ``encoder_hidden_states=None`` is the joint stream (``joint_single_stream``, :mod:`joint_single`): ``hidden_states`` is
+    the whole text + image stream, there is no concatenation and no slicing, and the block returns the one joint tensor
+    (fresh) instead of the pair. The pair mode is unchanged.
     """
 
     def forward(
         self, hidden_states, encoder_hidden_states, temb, image_rotary_emb=None, joint_attention_kwargs=None
     ):
-        text_seq_len = encoder_hidden_states.shape[1]
-        hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
+        joint = encoder_hidden_states is None
+        text_seq_len = None
+        residual_img = None  # set with the residual halves (LN_RESIDUAL_HALVES, on by default; never in the joint stream)
+        if not joint:
+            text_seq_len = encoder_hidden_states.shape[1]
+            hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
 
-        residual = hidden_states
-        norm_hidden_states, gate = self.norm(hidden_states, emb=temb)
+        if mod_ops is not None and fwd.is_adaln_zero_single(self.norm) and fwd._bsh_ok(hidden_states):
+            norm = self.norm
+            shift_msa, scale_msa, gate = norm.linear(norm.silu(temb)).chunk(3, dim=1)
+            if (
+                isinstance(mod_ops, fwd.LnModulateBwdOps)
+                and LN_SPLIT_CONSUMERS
+                and LN_RESIDUAL_HALVES
+                and not joint  # the joint stream's residual is one tensor: no halves, no resid2
+                and 0 < text_seq_len < hidden_states.shape[1]
+            ):
+                # as below, with the residual as the text rows and the image rows (two outputs of the op)
+                norm_hidden_states, norm_hidden_mlp, residual, residual_img = fwd.ln_modulate_split(
+                    mod_ops, hidden_states, scale_msa, shift_msa, norm.norm.eps, res_rows=text_seq_len
+                )
+            elif isinstance(mod_ops, fwd.LnModulateBwdOps) and LN_SPLIT_CONSUMERS:
+                # one alias of the modulated stream per consumer: the op's backward sums the two gradients in registers
+                norm_hidden_states, norm_hidden_mlp, residual = fwd.ln_modulate_split(
+                    mod_ops, hidden_states, scale_msa, shift_msa, norm.norm.eps
+                )
+            else:
+                norm_hidden_states, residual = fwd.ln_modulate(
+                    mod_ops, hidden_states, scale_msa, shift_msa, norm.norm.eps
+                )
+                norm_hidden_mlp = norm_hidden_states
+        else:
+            residual = hidden_states
+            norm_hidden_states, gate = self.norm(hidden_states, emb=temb)
+            norm_hidden_mlp = norm_hidden_states
         joint_attention_kwargs = joint_attention_kwargs or {}
         attn_output = self.attn(
             hidden_states=norm_hidden_states,
             image_rotary_emb=image_rotary_emb,
             **joint_attention_kwargs,
         )
-        hidden_states = residual + single_mlp_out(self, ops, norm_hidden_states, attn_output, gate)
+        if gbr_ops is not None:
+            out, fresh = single_gated_outputs(
+                self,
+                ops,
+                gbr_ops,
+                norm_hidden_mlp,
+                attn_output,
+                gate,
+                residual if residual_img is None else (residual, residual_img),
+                text_seq_len,
+                colsum,
+                merged_pack,
+            )
+            if joint:
+                return out  # the one joint tensor (``single_gated_outputs`` with no text length)
+            text, image = out
+            return (text, image) if fresh else fresh_pair(self, text, image)
+        mlp_out = single_mlp_out(self, ops, norm_hidden_mlp, attn_output, gate, colsum, merged_pack)
+        if residual_img is not None:
+            text_out = residual + mlp_out[:, :text_seq_len]
+            image_out = residual_img + mlp_out[:, text_seq_len:]
+            if text_out.dtype == torch.float16:
+                text_out, image_out = text_out.clip(-65504, 65504), image_out.clip(-65504, 65504)
+            return text_out, image_out
+        hidden_states = residual + mlp_out
         if hidden_states.dtype == torch.float16:
             hidden_states = hidden_states.clip(-65504, 65504)
-
+        if joint:
+            return hidden_states
         return hidden_states[:, :text_seq_len], hidden_states[:, text_seq_len:]
 
     return forward
+
+
+def check_act_pack(ops, config: Any) -> None:
+    """Raise ``ValueError`` unless ``fused_single_act_pack`` can be honoured: this Primus-Turbo's ``mlp_proj_fp6`` takes
+    ``merged_act_pack`` and the linears' ``config`` is the one whose layouts the merged kernel writes (an MXFP4 weight-gradient
+    GEMM, so the activation's column pack is MXFP4, on the ``flydsl_hybrid`` backend, so the forward reads the tilescale
+    layout). Turbo checks the token count and the final plan at the first call."""
+    if "merged_act_pack" not in inspect.signature(ops.mlp_proj_fp6).parameters:
+        raise ValueError(
+            f"{PACK_KEY}: this Primus-Turbo's mlp_proj_fp6 has no merged_act_pack argument; it needs a version with "
+            "the merged single-block activation pack"
+        )
+    try:
+        from primus_turbo.pytorch.core.backend import BackendType
+        from primus_turbo.pytorch.core.low_precision import Format
+    except ImportError as exc:
+        raise ValueError(
+            f"{PACK_KEY}: Primus-Turbo's Float6QuantConfig enums are not importable ({exc})"
+        ) from exc
+    if getattr(config, "wgrad_format", None) != Format.E2M1_X2:
+        raise ValueError(
+            f"{PACK_KEY} needs the MXFP4 backward (primus_diffusion_precision.mxfp6_backward: mxfp4): the merged "
+            "kernel writes the activation's column pack as MXFP4"
+        )
+    if getattr(config, "default_backend", None) != BackendType.FLYDSL_HYBRID:
+        raise ValueError(
+            f"{PACK_KEY} needs primus_diffusion_precision.mxfp6_backend: flydsl_hybrid: the merged kernel writes the "
+            "tilescale layout, which only that backend reads"
+        )
 
 
 def _bind(module: nn.Module, fn: Callable) -> None:
     # bound: a deepcopy rebinds to the copy's own parameters (the function is stateless)
     module.forward = types.MethodType(fn, module)
     setattr(module, _FLAG, True)
+    setattr(
+        module, JOINT_FLAG, True
+    )  # ``encoder_hidden_states=None`` is the joint stream (joint_single_stream)
     # the block now has a fused forward that clones its outputs when ``prepare_for_compile`` asks for it
     setattr(module, FUSED_OPS_FLAG, True)
 
@@ -340,8 +587,31 @@ def enable(model: nn.Module) -> Dict[str, int]:
             f"{KEY}: {odd[0]} has another MXFP6 config than {ref_where} (a primus_diffusion_precision.groups "
             f"entry in another mode); the key is all {len(singles)} single blocks or none"
         )
+    check_glue_keys()
     ops = turbo_ops(KEY, "mlp_proj_fp6")
-    forward = _with_fresh_outputs(single_block_forward(ops))
+    merged_pack = pack_option()
+    if merged_pack:
+        check_act_pack(ops, ref_block.proj_mlp.config)
+    colsum = options.flag(BIAS_COLSUM_KEY, False)
+    if colsum:
+        require_colsum(ops.mlp_proj_fp6, "mlp_proj_fp6")
+    gbr_ops = (
+        turbo_ops(GATED_RESIDUAL_KEY, "gated_bias_residual", "gated_bias_residual_shape_error")
+        if options.flag(GATED_RESIDUAL_KEY, False)
+        else None
+    )
+    # ``fused_ln_modulate_bwd`` leaves the single block's forward to this key (fused_ops does not bind it then)
+    mod_ops = (
+        fwd.LnModulateBwdOps(
+            turbo_ops(LN_MODULATE_BWD_KEY, "adaln_modulate_bsh_rows_alias", "adaln_modulate_bsh_rows_split")
+        )
+        if options.flag(LN_MODULATE_BWD_KEY, False)
+        else None
+    )
+    inner = single_block_forward(ops, mod_ops, gbr_ops, colsum, merged_pack)
+    forward = (
+        inner if gbr_ops is not None else _with_fresh_outputs(inner)
+    )  # the folded forward returns fresh outputs
     for _, block in singles:
         split_proj_out.split_block(block, block.proj_mlp.out_features)
         _bind(block, forward)
@@ -352,6 +622,22 @@ def enable(model: nn.Module) -> Dict[str, int]:
         f"fused Flux single-block MLP: {len(singles)} single blocks run Turbo's mlp_proj_fp6 "
         f"(the MXFP6 linears' config); each proj_out is split into proj_out_attn and proj_out_mlp "
         f"({len(singles)} more MXFP6 linears than the swap counted)"
+        + (
+            "; its LayerNorm + modulation is Turbo's adaln_modulate_bsh_rows_alias (fused_ln_modulate_bwd)"
+            if mod_ops
+            else ""
+        )
+        + ("; fc1's bias gradient is one Triton column sum (fused_bias_colsum)" if colsum else "")
+        + (
+            "; the attention output is packed with the activation (fused_single_act_pack)"
+            if merged_pack
+            else ""
+        )
+        + (
+            "; proj_out's bias and the gated residual are Turbo's gated_bias_residual (fused_gated_residual)"
+            if gbr_ops
+            else ""
+        )
     )
     return {"single_block": len(singles)}
 
@@ -365,9 +651,11 @@ class FusedSingleMlpBuildHook:
     order = FUSED_SINGLE_MLP_HOOK_ORDER
 
     def applies(self, model: Any, config: Any) -> bool:
-        return option()
+        return option() or pack_option()  # the pack key alone is an error (apply), not a silent no-op
 
     def apply(self, model: Any, config: Any) -> Any:
+        if pack_option() and not option():
+            raise ValueError(f"{PACK_KEY} needs {KEY}: it is an option of the fused single block")
         if lora_active(config):
             raise ValueError(f"{KEY} is not supported with LoRA (primus_diffusion_lora.rank > 0)")
         enable(model)

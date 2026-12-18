@@ -224,8 +224,8 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             if isinstance(inner, _ContiguousOutputSingleBlock):
                 continue  # already swapped (also when wrapped afterwards)
             if getattr(inner, fused_ops._FLAG, False):
-                # a block with a fused forward (``primus_diffusion_flux.fused_gelu``): that forward replaces the class's
-                # and clones the outputs itself when asked
+                # a block with a fused forward (``primus_diffusion_flux.fused_gelu`` / ``fused_ln_modulate_bwd``): that
+                # forward replaces the class's and clones the outputs itself when asked
                 setattr(inner, fused_ops.CLONE_FLAG, True)
                 continue
             if type(inner) is not FluxSingleTransformerBlock:
@@ -356,13 +356,21 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         adaln: bool = False,
         adaln_dual: bool = False,
         qk_norm_rope: bool = False,
+        ln_modulate_bwd: bool = False,
     ) -> dict:
         """Bind Primus-Turbo's fused FLUX ops to the blocks (``primus_diffusion_flux.fused_gelu`` / ``fused_adaln`` /
-        ``fused_adaln_dual``; ``models/flux/fused_ops.py``) and, with ``qk_norm_rope``
+        ``fused_adaln_dual`` / ``fused_ln_modulate_bwd``; ``models/flux/fused_ops.py``) and, with ``qk_norm_rope``
         (``primus_diffusion_flux.fused_qk_norm_rope``; needs the fused projections), the fused q/k RMSNorm + RoPE
         attention processor (``models/flux/fused_qk_norm_rope.py``). Run before quantization, LoRA, AC and FSDP. Raises
         ``ValueError`` for what cannot be honoured. Returns ``{what: count}``."""
-        counts = fused_ops.enable(self, gelu=gelu, adaln=adaln, dual=adaln_dual, qk_norm_rope=qk_norm_rope)
+        counts = fused_ops.enable(
+            self,
+            gelu=gelu,
+            adaln=adaln,
+            dual=adaln_dual,
+            qk_norm_rope=qk_norm_rope,
+            ln_modulate_bwd=ln_modulate_bwd,
+        )
         self._primus_report_fused_calls = bool(
             counts
         )  # logged once after the first forward (see ``report_calls``)
