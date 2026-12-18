@@ -10,6 +10,10 @@ import pytest
 import torch
 import yaml
 
+from tests.utils import skip_if_no_cuda
+
+skip_if_no_cuda()
+
 import primus.backends.megatron.core.extensions.primus_turbo as pt  # noqa: E402  isort:skip
 
 _MANAGER = pt.PrimusTurboLowPrecisionGlobalStateManager
@@ -75,6 +79,23 @@ def test_cache_defaults_on_when_the_module_has_no_switch(fp8_microbatches):
     assert len(fp8_microbatches) == 1
 
 
+def test_cache_on_reuses_the_buffers_on_later_micro_batches(fp8_microbatches):
+    linear = _linear(cache_quantized_weights=True)
+
+    pt.PrimusTurboGroupedLinear.prepare_weights(linear, torch.zeros(4, 8))
+    buffers = (linear.quantized_weight_buffer, linear.quantized_weight_t_buffer)
+    for _ in range(3):
+        pt.PrimusTurboGroupedLinear.prepare_weights(linear, torch.zeros(4, 8))
+
+    assert len(fp8_microbatches) == 1
+    assert (linear.quantized_weight_buffer, linear.quantized_weight_t_buffer) == buffers
+
+    linear.is_first_microbatch = True
+    pt.PrimusTurboGroupedLinear.prepare_weights(linear, torch.zeros(4, 8))
+
+    assert len(fp8_microbatches) == 2
+
+
 def test_cache_off_hands_the_bf16_weights_to_the_op(fp8_microbatches):
     linear = _linear(cache_quantized_weights=False)
 
@@ -86,6 +107,17 @@ def test_cache_off_hands_the_bf16_weights_to_the_op(fp8_microbatches):
     assert weight is linear.weights
     assert fuse_pattern is None
     assert linear.is_first_microbatch is False
+
+
+def test_cache_off_hands_the_bf16_weights_on_every_micro_batch(fp8_microbatches):
+    linear = _linear(cache_quantized_weights=False)
+
+    for _ in range(4):
+        _, weight, _ = pt.PrimusTurboGroupedLinear.prepare_weights(linear, torch.zeros(4, 8))
+        assert weight is linear.weights
+
+    assert fp8_microbatches == []
+    assert linear.quantized_weight_buffer is None
 
 
 def test_cache_off_keeps_the_fused_wgrad_pattern(fp8_microbatches, monkeypatch):
