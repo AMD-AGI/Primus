@@ -839,8 +839,9 @@ The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` w
 numerics are Turbo's `gemm_fp6`). The recipe's backward is MXFP4 on the same Hadamard, so the key needs `mxfp6_backward: mxfp4`.
 Refused at setup, naming the key, rather than run in another recipe: `mxfp6_backward` other than `mxfp4`; `mxfp6_backend` other than
 `default` / `flydsl` (the A6W4 GEMMs are FlyDSL kernels); `primus_diffusion_flux.fused_mlp`, `fused_single_mlp` and
-`fused_single_act_pack` (Turbo's `mlp_fp6` / `mlp_proj_fp6` have no A6W4 forward yet); `mxfp6_prequant_gather` (no A6W4 planes in the
-pre-quantized gather yet); no `mxfp6` linear; a Primus-Turbo whose `Float6QuantConfig` has no `fprop_weight_format` field (a feature
+`fused_single_act_pack` (Turbo's `mlp_fp6` / `mlp_proj_fp6` have no A6W4 forward yet); `flat_fused_wgrad` (Turbo's A6W4 op returns the weight
+gradient and has no `main_grad` variant: refused at setup, naming the module); `mxfp6_prequant_gather` under FSDP2 (it gathers A6W6 planes
+there; on `sharding: zero1_flat` the key carries A6W4 planes, below); no `mxfp6` linear; a Primus-Turbo whose `Float6QuantConfig` has no `fprop_weight_format` field (a feature
 check on the dataclass, never on the version number). Turbo's A6W4 operand rules need `in_features` (the forward's K) a multiple of 1024 and
 `out_features` a multiple of 256: a linear the MXFP6 recipe takes (256-aligned) but A6W4 cannot is refused with its name, not left in A6W6. All
 Flux block linears fit (K is 3072, 12288 or 15360). Every `mxfp6` linear gets the A6W4 forward, text stream included; a group in another
@@ -849,8 +850,8 @@ another value warns; the state of a default run is unchanged. The MLPerf disclos
 not only from the MXFP4 backward the key requires.
 
 What an A6W4 run does not have yet: the fused MLP keys (`fused_mlp`, `fused_single_mlp`, `fused_single_act_pack`), the keys that need
-them (`joint_single_stream` needs `fused_single_mlp`; `fused_gated_residual` and `fused_bias_colsum` need an MLP key) and
-`mxfp6_prequant_gather` are refused (above), so an A6W4 step runs the unfused forward and backward on every `mxfp6` linear. Its step
+them (`joint_single_stream` needs `fused_single_mlp`; `fused_gated_residual` and `fused_bias_colsum` need an MLP key) are
+refused (above), so an A6W4 step runs the unfused forward and backward on every `mxfp6` linear. Its step
 time is not comparable with a run that uses those keys; compare it with an A6W6 run that uses none of them. Memory: the A6W4 autograd
 function saves the bf16 weight for the backward (the A6W6 function saves its MXFP4 dgrad pack). With a bf16 parameter gather that is
 the live unsharded parameter and costs nothing; with float32 parameters and no bf16 gather, the bf16 copy made for the GEMM stays
@@ -890,7 +891,12 @@ arrives raises in `finish_grad_sync` instead of training that weight on a zero g
 from the masters at the call (a collective, dropped at the next step), not the planes. Refused at setup, in addition to the
 recipe rules of the key: a weight whose out-features or in-features are not multiples of 256, a tied weight, a Turbo without the
 plane ops (`PLANE_FORMATS`, `MXFP6RangePacker`, `MXFP6PrequantizedWeight.from_planes`), and no eligible weight at all.
-Only the `a6w6` plane format is built. The global gradient norm sums the fp32 gradient store in the sub-bucket order, so it can
+The planes follow the forward recipe: with `mxfp6_fprop_weight: mxfp4` (the A6W4 forward) the weights are the `A6W4` kind of the planner, four planes of Turbo's
+`a6w4h16` format (the forward weight in the shuffled MXFP4 layout of the FlyDSL A6W4 GEMM and its scales, and the MXFP4 dgrad copy with its scales,
+`MXFP6PrequantizedWeight.from_format_planes("a6w4h16", ...)`), which the A6W4 forward and dgrad GEMMs read in place; the key needs no `flydsl_hybrid` backend for
+them (`default` or `flydsl`, the A6W4 rule), the weight's in-features must be a multiple of 1024, its weight takes no `main_grad` (`flat_fused_wgrad` is refused with
+A6W4), and a Turbo without the `a6w4h16` format or `from_format_planes` is refused at setup. FSDP2 does not have A6W4 planes: the key with `mxfp6_fprop_weight: mxfp4` under
+FSDP2 is refused. The `a6w6` and `a6w4h16` plane formats are built. The global gradient norm sums the fp32 gradient store in the sub-bucket order, so it can
 differ from a run without the key in the last bits (a summation order); the masters and losses are bitwise equal in the CPU
 test. With the other `zero1_flat` keys (`tests/.../test_flat_land_compose.py` compares every subset with the key alone, bit for bit, planes
 included): `flat_fused_wgrad` wires the pre-quantized weights too (the fresh `Parameter` of `rearm_grad_hooks` is wired again with `main_grad` = its

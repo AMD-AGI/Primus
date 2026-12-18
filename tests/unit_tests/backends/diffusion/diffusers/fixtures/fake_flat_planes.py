@@ -20,6 +20,10 @@ codes are the top 4 and the next 2 bits of the bf16 value (``c0``, ``c1``), the 
 ``cc`` is the dgrad copy (4 other bits). The weight reads ``c0`` and ``c1`` only: its dense value is the bf16 with those 6
 bits and zeros below. ``refill_ranges`` re-lays ``cc`` into a buffer of its own (the interim dgrad re-layout) and counts; like
 Turbo's it does nothing for a weight with one range (no cut inside).
+
+The planes of kind ``A6W4`` (format ``a6w4h16``: ``r4 rs cc cs``, elements per byte 2, 32, 2, 32) are made the same way: ``r4`` is the
+top 4 bits of the bf16 value (the forward weight, read by the A6W4 forward), ``cc`` the dgrad copy, ``rs`` / ``cs`` the scale folds.
+The A6W4 weight is built by ``from_format_planes("a6w4h16", planes, n, k, ...)`` and, like Turbo's, takes no ``main_grad``.
 """
 
 from __future__ import annotations
@@ -30,6 +34,9 @@ from torch.utils import _pytree as pytree
 DENSITY = {"c0": 2, "c1": 4, "rs": 32, "cc": 2, "cs": 32}
 #: ``PLANE_FORMATS["a6w6"].density`` of the real ops: ``((plane, elements per byte), ...)``
 FORMAT_DENSITY = tuple(DENSITY.items())
+#: the same for ``PLANE_FORMATS["a6w4h16"]``
+DENSITY_A6W4 = {"r4": 2, "rs": 32, "cc": 2, "cs": 32}
+FORMAT_DENSITY_A6W4 = tuple(DENSITY_A6W4.items())
 
 
 def _bits(x):
@@ -63,6 +70,40 @@ def pack_planes(w):
     }
 
 
+def pack_planes_a6w4(w):
+    """The ``a6w4h16`` planes of ``w`` (``[R, K]``, any float dtype: rounded to bf16 first) as 1-D uint8 tensors."""
+    u = _bits(w)
+    blocks = u.reshape(-1, 32)
+    fold = torch.zeros(blocks.shape[0], dtype=torch.int32)
+    total = torch.zeros(blocks.shape[0], dtype=torch.int32)
+    for i in range(32):
+        fold ^= blocks[:, i] & 0xFF
+        total += (blocks[:, i] >> 8) & 0xFF
+    return {
+        "r4": _pack_small((u >> 12) & 0xF, 4),
+        "rs": fold.to(torch.uint8),
+        "cc": _pack_small((u >> 8) & 0xF, 4),
+        "cs": (total & 0xFF).to(torch.uint8),
+    }
+
+
+def pack_planes_of(planes, w):
+    """The planes of ``w`` in the format of the plane names in ``planes`` (``r4`` is the A6W4 format)."""
+    return pack_planes_a6w4(w) if "r4" in planes else pack_planes(w)
+
+
+def dense_from_a6w4(r4, n, k):
+    """The bf16 weight the A6W4 forward plane ``r4`` stands for (the 4 top bits of each value)."""
+    a = r4.to(torch.int32)
+    hi = torch.stack([a & 0xF, (a >> 4) & 0xF], dim=-1).reshape(-1)
+    return (hi << 12).to(torch.int16).view(torch.bfloat16).reshape(n, k)
+
+
+def fake_quant_a6w4(w):
+    """What the A6W4 forward sees of a bf16 weight ``w`` (``[R, K]``)."""
+    return dense_from_a6w4(pack_planes_a6w4(w)["r4"], *w.shape)
+
+
 def dense_from_planes(c0, c1, n, k):
     """The bf16 weight the forward planes ``c0`` / ``c1`` stand for (the 6 top bits of each value)."""
     a = c0.to(torch.int32)
@@ -87,7 +128,7 @@ class _Format:
 class FakeOps:
     """Primus-Turbo's plane API with call records: ``PLANE_FORMATS``, ``MXFP6RangePacker``, ``MXFP6PrequantizedWeight.from_planes``."""
 
-    PLANE_FORMATS = {"a6w6": _Format(FORMAT_DENSITY)}
+    PLANE_FORMATS = {"a6w6": _Format(FORMAT_DENSITY), "a6w4h16": _Format(FORMAT_DENSITY_A6W4)}
 
     def __init__(self):
         self.packs = []  # (fmt, (rows, k)) of every call of a packer
@@ -100,7 +141,8 @@ class FakeOps:
             """``MXFP6RangePacker(rows, k, fmt, dtype, device)(x, planes)``: ``x`` is ``[rows, k]``, ``planes`` the byte ranges."""
 
             def __init__(self, rows, k, fmt, dtype, device):
-                assert fmt == "a6w6" and rows % 256 == 0 and k % 256 == 0, (rows, k, fmt)
+                assert fmt in ("a6w6", "a6w4h16") and rows % 256 == 0 and k % 256 == 0, (rows, k, fmt)
+                assert fmt != "a6w4h16" or k % 1024 == 0, (rows, k, fmt)
                 self.rows, self.k, self.fmt, self.dtype = rows, k, fmt, dtype
                 ops.packers.append((rows, k, fmt, dtype, device))
 
@@ -112,8 +154,8 @@ class FakeOps:
                     self.rows,
                     self.k,
                 )
-                packed = pack_planes(x)
-                assert set(planes) == set(DENSITY), sorted(planes)
+                packed = pack_planes(x) if self.fmt == "a6w6" else pack_planes_a6w4(x)
+                assert set(planes) == set(DENSITY if self.fmt == "a6w6" else DENSITY_A6W4), sorted(planes)
                 for name, view in planes.items():
                     assert view.dtype == torch.uint8 and view.dim() == 1, (name, view.dtype, view.shape)
                     assert view.numel() == packed[name].numel(), (name, view.shape, packed[name].shape)
@@ -152,6 +194,27 @@ class FakeOps:
                 ops.weights.append(w)
                 return w
 
+            @classmethod
+            def from_format_planes(
+                cls, fmt, planes, n, k, *, cuts=None, dtype=torch.bfloat16, requires_grad=False, **kw
+            ):
+                if fmt != "a6w4h16":
+                    raise NotImplementedError(fmt)
+                assert set(planes) == set(DENSITY_A6W4), sorted(planes)
+                if kw:  # Turbo's A6W4 weight takes no main_grad
+                    raise TypeError(f"unexpected arguments {sorted(kw)}")
+                cuts = [0, n] if cuts is None else list(cuts)
+                assert (
+                    cuts[0] == 0
+                    and cuts[-1] == n
+                    and all(b % 256 == 0 for b in cuts)
+                    and cuts == sorted(set(cuts))
+                ), cuts
+                assert k % 1024 == 0, k
+                w = cls(dict(planes), n, k, dtype, {"refills": 0, "relaid": None, "cuts": cuts})
+                ops.weights.append(w)
+                return w
+
         self.MXFP6RangePacker = _Packer
         self.MXFP6PrequantizedWeight = _Weight
 
@@ -165,7 +228,12 @@ class FakePlaneWeight(torch.Tensor):
     @staticmethod
     def __new__(cls, planes, n, k, dtype, state):
         return torch.Tensor._make_wrapper_subclass(
-            cls, (n, k), strides=(k, 1), dtype=dtype, device=planes["c0"].device, requires_grad=False
+            cls,
+            (n, k),
+            strides=(k, 1),
+            dtype=dtype,
+            device=next(iter(planes.values())).device,
+            requires_grad=False,
         )
 
     def __init__(self, planes, n, k, dtype, state):
@@ -182,7 +250,13 @@ class FakePlaneWeight(torch.Tensor):
         n, k, dtype, state = ctx
         return FakePlaneWeight(dict(inner_tensors), n, k, dtype, state)
 
+    @property
+    def plane_format(self):
+        return "a6w4h16" if "r4" in self._planes else "a6w6"
+
     def dense(self):
+        if "r4" in self._planes:
+            return dense_from_a6w4(self._planes["r4"], self._n, self._k)
         return dense_from_planes(self._planes["c0"], self._planes["c1"], self._n, self._k)
 
     def refill_ranges(self):
@@ -227,16 +301,16 @@ class _FakeQuantSTE(torch.autograd.Function):
     """The forward of a bf16 weight as the fake planes see it, straight-through gradient (the bf16-gather reference)."""
 
     @staticmethod
-    def forward(ctx, w):
-        return fake_quant(w)
+    def forward(ctx, w, a6w4):
+        return fake_quant_a6w4(w) if a6w4 else fake_quant(w)
 
     @staticmethod
     def backward(ctx, grad):
-        return grad
+        return grad, None
 
 
-def fake_quant_ste(w):
-    return _FakeQuantSTE.apply(w)
+def fake_quant_ste(w, a6w4=False):
+    return _FakeQuantSTE.apply(w, a6w4)
 
 
 def fake_ops():

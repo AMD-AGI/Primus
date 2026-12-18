@@ -139,6 +139,7 @@ def wire_fused_wgrad(base: Any, flat: Any) -> int:
     from primus.backends.diffusion.diffusers.quantization.turbo import (
         Float6Linear,
         MainGradLinear,
+        is_a6w4,
     )
     from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
         FUSED_WGRAD_FLAG,
@@ -152,6 +153,11 @@ def wire_fused_wgrad(base: Any, flat: Any) -> int:
     for name, module in base.named_modules():
         if not isinstance(module, (Float6Linear, MainGradLinear)):
             continue
+        if is_a6w4(module):
+            raise ValueError(
+                f"{KEY_FUSED_WGRAD}: {name} runs the A6W4 forward (primus_diffusion_precision.mxfp6_fprop_weight: mxfp4), whose "
+                "Turbo op returns the weight gradient and cannot write it into main_grad; turn the key off for an A6W4 run"
+            )
         info = info_of.get(id(module.weight))
         if info is None:
             raise ValueError(

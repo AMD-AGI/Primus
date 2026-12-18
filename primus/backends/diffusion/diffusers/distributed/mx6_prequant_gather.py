@@ -24,6 +24,8 @@ Refused at setup, never ignored (the quantization options' own checks are in ``q
 
 * no FSDP wrapping (single process, DDP / zero1 sharding): nothing is gathered;
 * ``bf16_all_gather: false``: the shard is packed from its bf16 rounding, the autocast dtype, as a bf16 gather casts it;
+* the A6W4 forward (``mxfp6_fprop_weight: mxfp4``): its planes are built on ``zero1_flat`` only (``flat_prequant``); under FSDP2
+  the key is refused with it, and an A6W4 linear is never converted here;
 * no weight eligible: the key would be a no-op.
 
 A weight is eligible when it is the trainable weight of a ``Float6Linear`` in a wrap unit whose ``Float6QuantConfig`` has the
@@ -95,9 +97,10 @@ def float6_unit_weights(model: Any):
         yield from members
 
 
-def ineligible(module: Any, world: int, unsupported) -> Optional[str]:
+def ineligible(module: Any, world: int, unsupported, flat: bool = False) -> Optional[str]:
     """Why ``module``'s weight keeps the bf16 gather, or ``None`` when it takes the pre-quantized one. ``unsupported``:
-    Turbo's ``mxfp6_prequant_unsupported(n, k, world)``."""
+    Turbo's ``mxfp6_prequant_unsupported(n, k, world)``. ``flat``: the check of the ``zero1_flat`` gather
+    (``flat_prequant``), which also carries A6W4 planes; the FSDP2 gather carries A6W6 planes only."""
     import torch
     from primus_turbo.pytorch.core.backend import BackendType
     from primus_turbo.pytorch.core.low_precision import Format
@@ -112,7 +115,11 @@ def ineligible(module: Any, world: int, unsupported) -> Optional[str]:
     config = module.config
     if config is None or config.dgrad_format != Format.E2M1_X2 or config.wgrad_format != Format.E2M1_X2:
         return "backward is not MXFP4"
-    if getattr(config, "default_backend", None) != BackendType.FLYDSL_HYBRID:
+    if getattr(config, "fprop_weight_format", None) == Format.E2M1_X2:
+        # the A6W4 forward runs FlyDSL kernels whatever the backend; its planes are built for zero1_flat only
+        if not flat:
+            return "A6W4 forward (the FSDP2 gather carries A6W6 planes; A6W4 planes are built on zero1_flat only)"
+    elif getattr(config, "default_backend", None) != BackendType.FLYDSL_HYBRID:
         return "backend is not FLYDSL_HYBRID"
     if module.eval_bf16:
         return "eval in bf16"
@@ -156,11 +163,21 @@ def convert_weights(model: Any, world: int) -> Tuple[int, Counter]:
 
 def validate_parallel_options(pmesh: Any) -> None:
     """The settings of the parallel section this gather needs (raised at setup)."""
+    from primus.backends.diffusion.diffusers.quantization.precision import (
+        SECTION,
+        Precision,
+    )
+
     if sharding_from_options() not in FSDP_SHARDINGS or pmesh is None or pmesh.mesh is None:
         raise ValueError(
             f"{KEY} packs each rank's FSDP shard and gathers the packs: it needs FSDP2 sharding over a device mesh "
             "(primus_diffusion_parallel), but the model is not wrapped in FSDP (single process, or DDP / zero1; "
             "zero1_flat has its own flat-bucket gather)"
+        )
+    if Precision.from_options().mxfp6_fprop_weight == "mxfp4":
+        raise ValueError(
+            f"{KEY} with {SECTION}.mxfp6_fprop_weight: mxfp4 (the A6W4 forward) gathers A6W4 planes, which are built "
+            "on sharding zero1_flat only: FSDP2 gathers A6W6 planes. Use zero1_flat or turn mxfp6_prequant_gather off"
         )
     if fsdp.bf16_gather_mode_from_options() == "off":
         raise ValueError(

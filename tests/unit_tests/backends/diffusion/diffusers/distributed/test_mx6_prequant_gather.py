@@ -126,6 +126,26 @@ def test_replicated_sharding_is_refused(sharding):
         gather.validate_parallel_options(MESH)
 
 
+A6W4_GOOD = {**GOOD, "mxfp6_backend": "flydsl", "mxfp6_fprop_weight": "mxfp4"}
+
+
+@pytest.mark.parametrize("sharding", ["zero3", "zero2"])
+def test_the_a6w4_forward_is_refused_under_fsdp2_where_only_a6w6_planes_are_gathered(sharding):
+    """The key is accepted with the A6W4 forward (the flat gather has A6W4 planes), but FSDP2 gathers A6W6 planes: the parallel rules
+    refuse the pair, naming both keys and the sharding that has the planes."""
+    _load(A6W4_GOOD, {"bf16_all_gather": True, "sharding": sharding})
+    assert prec.Precision.from_options().mxfp6_prequant_gather is True
+    with pytest.raises(ValueError, match=r"mxfp6_fprop_weight: mxfp4.*zero1_flat only") as info:
+        gather.validate_parallel_options(MESH)
+    assert "mxfp6_prequant_gather" in str(info.value)
+
+
+def test_the_a6w4_refusal_does_not_hide_the_not_wrapped_in_fsdp_one():
+    _load(A6W4_GOOD, {"bf16_all_gather": True, "sharding": "zero1_flat"})
+    with pytest.raises(ValueError, match="needs FSDP2 sharding"):
+        gather.validate_parallel_options(MESH)
+
+
 @pytest.mark.parametrize("value", [None, False, "off"])
 def test_an_fp32_gather_is_refused(value):
     _load(GOOD, {} if value is None else {"bf16_all_gather": value})
@@ -194,8 +214,11 @@ def fake_turbo(monkeypatch):
     fake.FakeUnitShardPacker.instances.clear()
 
 
-def _config(backward=_Format.E2M1_X2, backend=_BackendType.FLYDSL_HYBRID):
-    return SimpleNamespace(dgrad_format=backward, wgrad_format=backward, default_backend=backend)
+def _config(backward=_Format.E2M1_X2, backend=_BackendType.FLYDSL_HYBRID, a6w4=False):
+    cfg = SimpleNamespace(dgrad_format=backward, wgrad_format=backward, default_backend=backend)
+    if a6w4:
+        cfg.fprop_weight_format = _Format.E2M1_X2
+    return cfg
 
 
 def _float6(n_in, n_out, **config):
@@ -286,6 +309,25 @@ def test_a_weight_that_cannot_take_it_keeps_the_bf16_gather(fake_turbo, setup, r
     converted, skipped = gather.convert_weights(model, world=2)
     assert converted == 3 and dict(skipped) == {reason: 1}
     assert type(model.blocks[0].up.weight.data) is torch.Tensor
+
+
+def test_an_a6w4_weight_keeps_the_bf16_gather_under_fsdp2_and_takes_the_flat_one(fake_turbo):
+    model = _Model()
+    model.blocks[0].up.config = _config(backend=_BackendType.FLYDSL, a6w4=True)
+    reason = gather.ineligible(model.blocks[0].up, 2, lambda n, k, w: None)
+    assert reason is not None and "A6W4 forward" in reason and "zero1_flat only" in reason
+    converted, skipped = gather.convert_weights(model, world=2)
+    assert converted == 3 and sum(skipped.values()) == 1 and "A6W4" in next(iter(skipped))
+    assert type(model.blocks[0].up.weight.data) is torch.Tensor
+    # the flat gather's check: the A6W4 weight is eligible without FLYDSL_HYBRID
+    assert gather.ineligible(model.blocks[0].up, 2, lambda n, k, w: None, flat=True) is None
+    model.blocks[0].up.config = _config(
+        backend=_BackendType.AITER
+    )  # an A6W6 weight on another backend is refused either way
+    assert (
+        gather.ineligible(model.blocks[0].up, 2, lambda n, k, w: None, flat=True)
+        == "backend is not FLYDSL_HYBRID"
+    )
 
 
 def test_a_shape_that_does_not_split_keeps_the_bf16_gather(fake_turbo):

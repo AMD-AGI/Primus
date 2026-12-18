@@ -23,8 +23,9 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       needs a Primus-Turbo that has the field). The recipe's backward is MXFP4 on the same Hadamard, so it
                       needs ``mxfp6_backward: mxfp4``; Turbo's A6W4 GEMMs are FlyDSL kernels, so ``mxfp6_backend`` is
                       ``default`` or ``flydsl``. Refused, never ignored: ``primus_diffusion_flux.fused_mlp`` /
-                      ``fused_single_mlp`` / ``fused_single_act_pack`` (Turbo's fused MLP ops have no A6W4 variant yet) and
-                      ``mxfp6_prequant_gather`` (no A6W4 pre-quantized planes yet). Every ``mxfp6`` linear takes it; Turbo's
+                      ``fused_single_mlp`` / ``fused_single_act_pack`` (Turbo's fused MLP ops have no A6W4 variant yet).
+                      ``mxfp6_prequant_gather`` takes it on ``zero1_flat`` (A6W4 planes) and is refused with it under FSDP2
+                      (``distributed/mx6_prequant_gather.py``). Every ``mxfp6`` linear takes it; Turbo's
                       A6W4 operand rules need ``in_features`` a multiple of 1024 and ``out_features`` a multiple of 256 (a
                       256-aligned linear that is not is refused, not left in A6W6)
 ``mxfp6_backend``     ``default`` (Turbo's built-in MXFP6 backend) | ``flydsl`` | ``aiter`` | ``flydsl_hybrid``: the
@@ -45,9 +46,11 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       precision in tensorwise fp8 or bf16 (Turbo's per-pass ops, such as gemm_fp6, cover MX forwards only) and is refused
 ``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in ``eval()`` mode
 ``mxfp6_prequant_gather``  false (default): pack each FSDP2 shard of the ``mxfp6`` linears' weights on the all-gather stream and
-                      gather the MXFP6 / MXFP4 packs instead of the bf16 weight (``distributed/mx6_prequant_gather.py``). The
+                      gather the MXFP6 / MXFP4 packs instead of the bf16 weight (``distributed/mx6_prequant_gather.py``;
+                      on ``zero1_flat`` the same for the flat buckets, ``distributed/flat_prequant.py``). The
                       gathered packs are bit for bit those the forward packs from the bf16 weight. Needs ``linear: mxfp6`` with
-                      ``mxfp6_backward: mxfp4`` and ``mxfp6_backend: flydsl_hybrid`` (the two packs it carries), no
+                      ``mxfp6_backward: mxfp4`` and ``mxfp6_backend: flydsl_hybrid`` (the two packs it carries; the A6W4 forward,
+                      ``mxfp6_fprop_weight: mxfp4``, carries the forward and dgrad MXFP4 packs on ``default`` or ``flydsl``), no
                       ``eval_precision: bf16`` (the quantized weight has no bf16 copy), and, in ``primus_diffusion_parallel``,
                       FSDP2 with ``bf16_all_gather: blocks`` or ``true``
 
@@ -304,11 +307,6 @@ class Precision:
                 f"{key} cannot be combined with {', '.join(fused)}: Turbo's fused MLP ops (mlp_fp6, mlp_proj_fp6) have "
                 "no A6W4 forward yet; turn those keys off"
             )
-        if self.mxfp6_prequant_gather:
-            raise ValueError(
-                f"{key} cannot be combined with {SECTION}.mxfp6_prequant_gather: the pre-quantized gather carries "
-                "A6W6 planes, and Turbo has no A6W4 plane format yet; turn mxfp6_prequant_gather off"
-            )
 
     def _validate_prequant_gather(self) -> None:
         """``mxfp6_prequant_gather`` carries the forward MXFP6 pack and the MXFP4 dgrad pack in the tilescale layout, and the
@@ -324,7 +322,8 @@ class Precision:
                 f"{key} carries the MXFP4 dgrad pack of each weight: set {SECTION}.mxfp6_backward: mxfp4 (got "
                 f"{self.mxfp6_backward})"
             )
-        if self.mxfp6_backend != "flydsl_hybrid":
+        # the A6W4 forward is checked by ``_validate_a6w4`` (default or flydsl: its FlyDSL kernels read the A6W4 planes as they are)
+        if self.mxfp6_fprop_weight != "mxfp4" and self.mxfp6_backend != "flydsl_hybrid":
             raise ValueError(
                 f"{key} carries the tilescale layout, which only the FLYDSL_HYBRID GEMMs read: set "
                 f"{SECTION}.mxfp6_backend: flydsl_hybrid (got {self.mxfp6_backend})"

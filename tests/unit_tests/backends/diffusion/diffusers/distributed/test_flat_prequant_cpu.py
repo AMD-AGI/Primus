@@ -52,3 +52,10 @@ def test_the_export_reads_the_weights_from_the_masters():
 
 def test_the_planes_come_from_the_symmetric_pool_and_gather_on_the_twin_group():
     _spawn("sdma", 2)
+
+
+@pytest.mark.parametrize("max_runs", [None, 1])
+def test_the_a6w4_owner_pack_and_plane_gathers_reproduce_the_full_weight_pack_and_train_bit_equal(max_runs):
+    """The A6W4 forward (kind A6W4, format a6w4h16, four planes): bit-equal to the key-off run and to the pack of the full weight, and
+    every pre-quantized weight's gradient arrives in its bucket, finite and not zero, on every step."""
+    _spawn("a6w4", 2, max_runs)

@@ -14,9 +14,9 @@ gather of ``mx6_prequant_gather.py``, built on the range-closed layout of ``flat
   to the usual bf16 sub-bucket of the group's other parameters;
 * the weight sub-bucket has **no resident bf16 copy**: it owns one byte **plane** per GEMM operand (MXFP6 codes, scale slabs,
   the MXFP4 dgrad copy; Primus-Turbo defines them, :func:`turbo_ops`), and the module's ``weight`` becomes a persistent
-  pre-quantized weight (``MXFP6PrequantizedWeight.from_planes``) over views of the planes, which the GEMMs read in place of a
-  bf16 weight. Its gradient still goes to the sub-bucket's bf16 ``grad_buf`` view (the same hook and ``main_grad`` contract
-  as a bf16 weight);
+  pre-quantized weight (``MXFP6PrequantizedWeight.from_planes``; the A6W4 kind: ``from_format_planes("a6w4h16", ...)``) over
+  views of the planes, which the GEMMs read in place of a bf16 weight. Its gradient still goes to the sub-bucket's bf16
+  ``grad_buf`` view (the same hook and ``main_grad`` contract as a bf16 weight);
 * after a bucket's optimizer step (``FlatDataParallel.post_bucket``) the rank packs **the 256-row ranges it owns** from its fp32
   master shard straight into its slice of every plane (Turbo's owner-pack op: round to nearest, so every rank's pack of a
   range is the same bytes), and one all-gather per plane (coalesced on RCCL, or on the copy engines from the symmetric pool)
@@ -31,10 +31,15 @@ gather of ``mx6_prequant_gather.py``, built on the range-closed layout of ``flat
   ``wait_param_sync``'s export callers) gathers a bf16 copy of every weight sub-bucket and the modules' ``state_dict`` returns
   views of it; it is dropped at the next optimizer step.
 
+Two kinds are built. ``W6`` is the A6W6 forward: five planes (the MXFP6 codes and scales in the tilescale layout, the MXFP4
+dgrad copy), read by the ``FLYDSL_HYBRID`` GEMMs. ``A6W4`` is the A6W4 forward (``mxfp6_fprop_weight: mxfp4``, a ``Float6Linear``
+whose config has ``fprop_weight_format = E2M1_X2``): four planes (the forward weight in the shuffled MXFP4 layout of the FlyDSL
+A6W4 GEMM, its scales, and the MXFP4 dgrad copy with its scales), which the A6W4 forward and dgrad GEMMs read in place; its
+weight takes no ``main_grad`` (Turbo's A6W4 op returns the gradient).
+
 Refused at setup, never ignored: a ``Float6Linear`` of a wrap unit that cannot take it (frozen, not a plain tensor, backward
-not MXFP4, backend not ``FLYDSL_HYBRID``, ``eval_bf16``, a shape that is not 256 x 256 aligned), a tied weight, a Turbo
-without the plane ops, and no eligible weight at all. Only the ``W6`` kind is built; ``A6W4`` plans like it and
-raises at the runtime.
+not MXFP4, an A6W6 weight whose backend is not ``FLYDSL_HYBRID``, ``eval_bf16``, a shape that is not 256 x 256 aligned, an A6W4
+weight whose K is not a multiple of 1024), a tied weight, a Turbo without the plane ops, and no eligible weight at all.
 
 Import-light: no torch at module level.
 """
@@ -54,7 +59,7 @@ _LOG = logging.getLogger(__name__)
 
 KEY = "primus_diffusion_precision.mxfp6_prequant_gather"
 #: the kinds whose runtime exists
-BUILT_KINDS = ("W6",)
+BUILT_KINDS = ("W6", "A6W4")
 
 #: Primus-Turbo's plane API (``primus_turbo.pytorch.ops.mxfp6_prequant``; ``kernels/quantization/quantization_fp6_range.py``);
 #: a module attribute so a test can stand in for it (:func:`turbo_ops`). What the runtime needs of it:
@@ -64,15 +69,18 @@ BUILT_KINDS = ("W6",)
 #:   fp32 master rows are rounded to bf16 first, round to nearest) into ``planes`` (``{plane: 1-D uint8 view of the byte range
 #:   those rows occupy}``): a range-closed pack, so the forward planes equal the same bytes of the pack of the whole weight and
 #:   the dgrad planes are the range's own pack (re-laid by ``refill_ranges``);
+#: * ``MXFP6PrequantizedWeight.from_format_planes("a6w4h16", {r4, rs, cc, cs}, n, k, cuts=, dtype=)`` (the ``A6W4`` kind only): the
+#:   same for the A6W4 plane format (``PLANE_FORMATS["a6w4h16"]``: ``r4 rs cc cs``);
 #: * ``MXFP6PrequantizedWeight.from_planes(c0, c1, row_s, col_q, col_s, n, k, cuts=, dtype=)``: the persistent weight over the
 #:   planes of the whole weight (1-D uint8 views), a tensor subclass of shape ``[n, k]`` that ``gemm_fp6`` / ``mlp_fp6`` /
 #:   ``mlp_proj_fp6`` read; ``cuts``: the rows where the weight's pieces (one per owner) start and end; its
 #:   ``refill_ranges()`` writes the dgrad operand from the gathered pieces and is called after every gather.
 _OPS = None
 _REQUIRED_OPS = ("PLANE_FORMATS", "MXFP6RangePacker", "MXFP6PrequantizedWeight")
-#: the Turbo plane format of each built weight kind (``PLANE_FORMATS`` of the Turbo ops has ``a6w6`` only; ``A6W4``
-#: has no plane format yet)
-FORMAT_OF_KIND = {"W6": "a6w6"}
+#: the Turbo plane format of each built weight kind
+FORMAT_OF_KIND = {"W6": "a6w6", "A6W4": "a6w4h16"}
+#: the contraction K of an A6W4 weight is a multiple of this (Turbo's A6W4 operand rule, ``precision.A6W4_IN_ALIGN``)
+A6W4_K_MULTIPLE = 1024
 
 
 def turbo_ops():
@@ -85,15 +93,22 @@ def turbo_ops():
     return _OPS
 
 
-def require_ops(ops: Any) -> Any:
-    """``ops`` when it has the plane API, else a ``RuntimeError`` naming what is missing."""
+def require_ops(ops: Any, kinds: Sequence[str] = ()) -> Any:
+    """``ops`` when it has the plane API (and, for each of ``kinds`` that needs more, what that kind needs), else a ``RuntimeError``
+    naming what is missing."""
     missing = [name for name in _REQUIRED_OPS if not hasattr(ops, name)]
     if "MXFP6PrequantizedWeight" not in missing and not hasattr(ops.MXFP6PrequantizedWeight, "from_planes"):
         missing.append("MXFP6PrequantizedWeight.from_planes")
+    if "A6W4" in kinds and not missing:
+        if FORMAT_OF_KIND["A6W4"] not in getattr(ops, "PLANE_FORMATS", {}):
+            missing.append(f"PLANE_FORMATS[{FORMAT_OF_KIND['A6W4']!r}] (the A6W4 planes)")
+        if not hasattr(ops.MXFP6PrequantizedWeight, "from_format_planes"):
+            missing.append("MXFP6PrequantizedWeight.from_format_planes (the A6W4 weight)")
     if missing:
         raise RuntimeError(
             f"{KEY} on sharding zero1_flat needs Primus-Turbo's plane API (primus_turbo.pytorch.ops.mxfp6_prequant: "
             f"{', '.join(missing)} missing): this Turbo build predates the flat pre-quantized gather"
+            + (" of the A6W4 forward" if "A6W4" in kinds else "")
         )
     return ops
 
@@ -102,14 +117,25 @@ def enabled_from_options() -> bool:
     return options.flag(KEY, False)
 
 
-def unsupported(n: int, k: int) -> Optional[str]:
-    """Why an ``[n, k]`` weight cannot be a range-closed weight of a flat bucket, or ``None``."""
+def unsupported(n: int, k: int, kind: str = "W6") -> Optional[str]:
+    """Why an ``[n, k]`` weight of ``kind`` cannot be a range-closed weight of a flat bucket, or ``None``."""
     if n <= 0 or k <= 0 or n % plan_mod.ALIGN_ROWS or k % 256:
         return (
             f"N={n} and K={k} must be positive multiples of {plan_mod.ALIGN_ROWS} (a flat bucket's rank shards cut a weight "
             "on 256-row edges, and the planes are tiled at 256 x 256)"
         )
+    if kind == "A6W4" and k % A6W4_K_MULTIPLE:
+        return (
+            f"K={k} must be a multiple of {A6W4_K_MULTIPLE} for the A6W4 forward (Turbo's A6W4 operand rule)"
+        )
     return None
+
+
+def kind_of(module: Any) -> str:
+    """The weight kind of a ``Float6Linear``: ``A6W4`` when its config runs the A6W4 forward, else ``W6``."""
+    from primus.backends.diffusion.diffusers.quantization.turbo import is_a6w4
+
+    return "A6W4" if is_a6w4(module) else "W6"
 
 
 def validate_options() -> None:
@@ -152,7 +178,8 @@ def collect(base: Any, named: Sequence[Tuple[str, Any]], dp: int) -> Dict[str, _
         if type(module) is not Float6Linear or id(module) not in in_units:
             continue
         name = f"{mname}.weight" if mname else "weight"
-        reason = ineligible(module, dp, lambda n, k, _world: unsupported(n, k))
+        kind = kind_of(module)
+        reason = ineligible(module, dp, lambda n, k, _world, _kind=kind: unsupported(n, k, _kind), flat=True)
         if reason is None and id(module.weight) not in by_id:
             reason = "weight is not a trainable parameter of the flat buckets"
         if reason is None and counts.get(id(module.weight), 0) > 1:
@@ -163,7 +190,7 @@ def collect(base: Any, named: Sequence[Tuple[str, Any]], dp: int) -> Dict[str, _
             bad.setdefault(reason, []).append(name)
             continue
         n, k = module.weight.shape
-        entries[by_id[id(module.weight)]] = _Entry(by_id[id(module.weight)], module, "weight", n, k, "W6")
+        entries[by_id[id(module.weight)]] = _Entry(by_id[id(module.weight)], module, "weight", n, k, kind)
     if bad:
         detail = "; ".join(
             f"{why}: {', '.join(names[:3])}{' ...' if len(names) > 3 else ''} ({len(names)})"
@@ -172,7 +199,8 @@ def collect(base: Any, named: Sequence[Tuple[str, Any]], dp: int) -> Dict[str, _
         raise ValueError(
             f"{KEY} on sharding zero1_flat gathers every Float6Linear weight of the wrap units pre-quantized, and some "
             f"cannot ({detail}); it needs primus_diffusion_precision linear: mxfp6 with mxfp6_backward: mxfp4, "
-            "mxfp6_backend: flydsl_hybrid, no bf16 eval and weights that are multiples of 256 x 256"
+            "mxfp6_backend: flydsl_hybrid (not for the A6W4 forward, mxfp6_fprop_weight: mxfp4), no bf16 eval and weights "
+            "that are multiples of 256 x 256 (K a multiple of 1024 for the A6W4 forward)"
         )
     if not entries:
         raise ValueError(
@@ -180,7 +208,7 @@ def collect(base: Any, named: Sequence[Tuple[str, Any]], dp: int) -> Dict[str, _
             "linear: mxfp6 on trainable linears inside the wrap units"
         )
     unbuilt = sorted({e.kind for e in entries.values()} - set(BUILT_KINDS))
-    if unbuilt:  # pragma: no cover - W6 is the only kind assigned now
+    if unbuilt:  # pragma: no cover - W6 and A6W4 are the only kinds assigned now
         raise NotImplementedError(f"{KEY}: the weight kinds {unbuilt} are planned but not built")
     return entries
 
@@ -193,7 +221,9 @@ def prepare(
     if not enabled_from_options():
         return None
     ops = require_ops(ops if ops is not None else turbo_ops())
-    return FlatPrequant(ops, collect(base, named, dp), dp)
+    entries = collect(base, named, dp)
+    require_ops(ops, kinds={e.kind for e in entries.values()})
+    return FlatPrequant(ops, entries, dp)
 
 
 # ------------------------------------------------------------------------------------------------- the runtime
@@ -366,20 +396,36 @@ class FlatPrequant:
 
         e = self.entries[name]
         v = wb.views(offset, numel)
-        extra = {} if main_grad is None else {"main_grad": main_grad}
-        weight = self.ops.MXFP6PrequantizedWeight.from_planes(
-            v["c0"],
-            v["c1"],
-            v["rs"],
-            v["cc"],
-            v["cs"],
-            e.n,
-            e.k,
-            cuts=wb.cuts[name],
-            dtype=torch.bfloat16,
-            requires_grad=True,
-            **extra,
-        )
+        if e.kind == "A6W4":
+            # Turbo's A6W4 op returns the weight gradient, there is no main_grad variant (``flat_fused_wgrad`` refuses it at setup)
+            if main_grad is not None:
+                raise ValueError(
+                    f"{name}: the A6W4 pre-quantized weight takes no main_grad (Turbo's A6W4 op returns its gradient)"
+                )
+            weight = self.ops.MXFP6PrequantizedWeight.from_format_planes(
+                FORMAT_OF_KIND["A6W4"],
+                v,
+                e.n,
+                e.k,
+                cuts=wb.cuts[name],
+                dtype=torch.bfloat16,
+                requires_grad=True,
+            )
+        else:
+            extra = {} if main_grad is None else {"main_grad": main_grad}
+            weight = self.ops.MXFP6PrequantizedWeight.from_planes(
+                v["c0"],
+                v["c1"],
+                v["rs"],
+                v["cc"],
+                v["cs"],
+                e.n,
+                e.k,
+                cuts=wb.cuts[name],
+                dtype=torch.bfloat16,
+                requires_grad=True,
+                **extra,
+            )
         param = torch.nn.Parameter(weight, requires_grad=True)
         setattr(e.module, e.attr, param)
         wb.weights.append(param)

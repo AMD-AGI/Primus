@@ -207,18 +207,169 @@ def test_a_model_without_an_eligible_weight_is_refused_not_ignored(group):
         _apply(group, model, ops=fake.fake_ops())
 
 
-def test_the_planned_kinds_are_not_built_yet(group):
+def test_a_kind_that_is_not_built_is_refused(group):
     _load()
     model = _model()
     flat = _apply(group, model, ops=fake.fake_ops())
-    plan = SimpleNamespace(kind="A6W4", shard=256, padded=256, members=[], index=0)
-    with pytest.raises(NotImplementedError, match="A6W4"):
+    plan = SimpleNamespace(kind="W9", shard=256, padded=256, members=[], index=0)
+    with pytest.raises(NotImplementedError, match="W9"):
         flat._prequant.new_bucket(plan, 0, torch.device("cpu"))
-    assert flat_prequant.BUILT_KINDS == ("W6",)
+    assert flat_prequant.BUILT_KINDS == ("W6", "A6W4")
     assert set(flat_prequant_plan.KINDS) == {"W6", "A6W4"}
     # every built kind names a plane format that Turbo's ``PLANE_FORMATS`` has (the fake lists the real ones)
     assert set(flat_prequant.FORMAT_OF_KIND) == set(flat_prequant.BUILT_KINDS)
     assert set(flat_prequant.FORMAT_OF_KIND.values()) <= set(fake.FakeOps.PLANE_FORMATS)
+
+
+# ------------------------------------------------------------------------------------------------ the A6W4 forward
+def _a6w4_config(**over):
+    cfg = dict(
+        dgrad_format=_Format.E2M1_X2,
+        wgrad_format=_Format.E2M1_X2,
+        fprop_weight_format=_Format.E2M1_X2,
+        default_backend=_BackendType.FLYDSL,  # the A6W4 GEMMs are FlyDSL kernels: not FLYDSL_HYBRID
+    )
+    cfg.update(over)
+    return SimpleNamespace(**cfg)
+
+
+def _load_a6w4(prequant=True, **precision):
+    _load(prequant, mxfp6_backend="flydsl", mxfp6_fprop_weight="mxfp4", **precision)
+
+
+def _a6w4_model(blocks=3, width=worker.WIDTH_A6W4, **over):
+    from primus.backends.diffusion.diffusers.quantization.turbo import Float6Linear
+
+    return worker._model(Float6Linear, _a6w4_config(**over), blocks=blocks, width=width)
+
+
+def test_an_a6w4_linear_takes_the_a6w4_weight_kind_and_an_a6w6_linear_the_w6_kind():
+    from primus.backends.diffusion.diffusers.quantization.turbo import Float6Linear
+
+    a6w4, a6w6 = Float6Linear(8, 8), Float6Linear(8, 8)
+    a6w4.config, a6w6.config = _a6w4_config(), _config()
+    assert flat_prequant.kind_of(a6w4) == "A6W4" and flat_prequant.kind_of(a6w6) == "W6"
+    a6w4.config = _a6w4_config(fprop_weight_format=_Format.E2M3)  # the A6W6 forward spelled out
+    assert flat_prequant.kind_of(a6w4) == "W6"
+    assert flat_prequant.FORMAT_OF_KIND["A6W4"] == "a6w4h16" and "A6W4" in flat_prequant.BUILT_KINDS
+
+
+def test_the_a6w4_precision_with_the_prequantized_gather_is_accepted_not_refused(group):
+    _load_a6w4()
+    flat_prequant.validate_options()  # the recipe rules of the key: A6W4 needs no FLYDSL_HYBRID backend
+    from primus.backends.diffusion.diffusers.quantization.precision import Precision
+
+    p = Precision.from_options()
+    assert p.mxfp6_prequant_gather and p.mxfp6_fprop_weight == "mxfp4" and p.mxfp6_backend == "flydsl"
+
+
+def test_an_a6w4_model_builds_a6w4_weight_buckets_with_four_planes_and_no_bf16_copy(group):
+    _load_a6w4()
+    model = _a6w4_model()
+    olds = {n: p for n, p in model.named_parameters()}
+    shapes = {n: tuple(p.shape) for n, p in olds.items()}
+    ops = fake.fake_ops()
+    flat = _apply(group, model, ops=ops)
+    pq_buckets = [b for b in flat.buckets if b.pq is not None]
+    assert len(pq_buckets) == 3 and all(b.param_buf is None and b.kind == "A6W4" for b in pq_buckets)
+    assert all(set(b.pq.planes) == {"r4", "rs", "cc", "cs"} for b in pq_buckets)
+    assert flat.layout_signature()["prequant"] == [b.kind for b in flat.buckets]
+    weights = {i.name: i.param for b in pq_buckets for i in b.infos}
+    assert len(weights) == 6
+    for name, p in weights.items():
+        module = model.get_submodule(name.rsplit(".", 1)[0])
+        assert module.weight is p and isinstance(p, fake.FakePlaneWeight) and p.requires_grad
+        assert p.plane_format == "a6w4h16" and not hasattr(
+            p, "main_grad"
+        )  # Turbo's A6W4 weight takes no main_grad
+        assert tuple(p.shape) == shapes[name] and olds[name].numel() == 0, name
+    plane = sum(b.pq.nbytes() for b in pq_buckets)
+    assert (
+        abs(plane / sum(b.padded * 2 for b in pq_buckets) - 1.0625 / 2) < 1e-9
+    )  # r4 + cc 0.5 each, rs + cs 1/32 each
+    # the packer was made for the A6W4 format and the build's gather has been waited
+    assert {f for _r, _k, f, _d, _dev in ops.packers} == {"a6w4h16"}
+    assert all(b.ag_work is None and not b.pq_pending for b in flat.buckets) and all(
+        w.calls == 1 for w in ops.weights
+    )
+    masters = flat.full_masters()
+    for name, p in weights.items():
+        want = fake.pack_planes_a6w4(masters[name].to(torch.bfloat16))
+        assert set(p._planes) == set(want) and all(torch.equal(p._planes[k], want[k]) for k in want), name
+
+
+def test_an_a6w4_weight_whose_k_is_not_a_multiple_of_1024_is_refused_naming_the_module(group):
+    _load_a6w4()
+    model = _a6w4_model(width=256)  # K = 256: a multiple of 256, not of 1024
+    with pytest.raises(ValueError, match=r"K=256 must be a multiple of 1024") as info:
+        _apply(group, model, ops=fake.fake_ops())
+    assert "blocks.0.big.weight" in str(info.value) and flat_of(model) is None
+
+
+def test_the_a6w6_weight_still_needs_flydsl_hybrid_and_the_a6w4_weight_does_not(group):
+    _load()
+    model = _model()
+    _first_linear(model).config.default_backend = _BackendType.FLYDSL
+    with pytest.raises(ValueError, match="backend is not FLYDSL_HYBRID"):
+        _apply(group, model, ops=fake.fake_ops())
+    options.reset_for_tests()
+    _load_a6w4()
+    _apply(group, _a6w4_model(), ops=fake.fake_ops())  # a FlyDSL (not hybrid) backend: accepted
+
+
+def test_a_turbo_without_the_a6w4_planes_is_refused_before_anything_is_allocated(group):
+    _load_a6w4()
+    model = _a6w4_model()
+    before = {n: (p.dtype, p.shape, p.data_ptr()) for n, p in model.named_parameters()}
+    a6w6_only = SimpleNamespace(
+        PLANE_FORMATS={"a6w6": fake.FakeOps.PLANE_FORMATS["a6w6"]},
+        MXFP6RangePacker=object,
+        MXFP6PrequantizedWeight=SimpleNamespace(from_planes=object, from_format_planes=object),
+    )
+    with pytest.raises(RuntimeError, match=r"PLANE_FORMATS\['a6w4h16'\].*A6W4"):
+        _apply(group, model, ops=a6w6_only)
+    no_ctor = SimpleNamespace(
+        PLANE_FORMATS=fake.FakeOps.PLANE_FORMATS,
+        MXFP6RangePacker=object,
+        MXFP6PrequantizedWeight=SimpleNamespace(from_planes=object),
+    )
+    with pytest.raises(RuntimeError, match=r"from_format_planes.*A6W4"):
+        _apply(group, model, ops=no_ctor)
+    assert flat_of(model) is None
+    assert before == {n: (p.dtype, p.shape, p.data_ptr()) for n, p in model.named_parameters()}
+
+
+def test_the_a6w6_build_needs_neither_the_a6w4_planes_nor_from_format_planes(group):
+    _load()
+    ops = SimpleNamespace(
+        PLANE_FORMATS={"a6w6": fake.FakeOps.PLANE_FORMATS["a6w6"]},
+        MXFP6RangePacker=fake.FakeOps().MXFP6RangePacker,
+        MXFP6PrequantizedWeight=SimpleNamespace(
+            from_planes=fake.FakeOps().MXFP6PrequantizedWeight.from_planes
+        ),
+    )
+    _apply(group, _model(), ops=ops)  # a Turbo of the A6W6 era still builds the A6W6 gather
+
+
+def test_the_a6w4_weight_takes_no_main_grad_and_install_says_so(group):
+    _load_a6w4()
+    model = _a6w4_model()
+    flat = _apply(group, model, ops=fake.fake_ops())
+    b = next(b for b in flat.buckets if b.pq is not None)
+    name, offset, numel, _n, _k = b.pq.items[0]
+    with pytest.raises(ValueError, match="takes no main_grad"):
+        flat._prequant.install(b.pq, name, offset, numel, main_grad=torch.zeros(numel, dtype=torch.bfloat16))
+
+
+def test_flat_fused_wgrad_is_refused_for_an_a6w4_linear_at_setup(monkeypatch):
+    """Turbo's A6W4 op returns the weight gradient (no ``main_grad`` variant): ``flat_fused_wgrad`` names the module at setup instead
+    of failing in the first forward."""
+    from primus.backends.diffusion.diffusers.distributed import flat_wgrad
+
+    monkeypatch.setattr(flat_wgrad, "check_turbo", lambda: None)
+    model = _a6w4_model(blocks=1)
+    with pytest.raises(ValueError, match=r"blocks\.0\.big runs the A6W4 forward.*mxfp6_fprop_weight: mxfp4"):
+        flat_wgrad.wire_fused_wgrad(model, SimpleNamespace(params=[]))
 
 
 def test_the_options_helpers_follow_the_key():
