@@ -86,6 +86,7 @@ def _cmp(x, ref, head_dim=2):
     e = xf - rf
     rr = rf.pow(2).sum()
     d = dict(rel_rms=float((e.pow(2).sum() / rr).sqrt()) if rr > 0 else float("nan"),
+             err_energy=float(e.pow(2).sum() / rr) if rr > 0 else float("nan"),
              cos=float((xf * rf).sum() / (xf.pow(2).sum().sqrt() * rr.sqrt())) if rr > 0 else float("nan"),
              proj=float((e * rf).sum() / rr) if rr > 0 else float("nan"),
              ref_rms=float((rr / rf.numel()).sqrt()), ref_absmax=float(rf.abs().max()),
@@ -141,6 +142,40 @@ def _pow2_le(a):
     return torch.exp2(torch.floor(torch.log2(FP8_MAX / a.clamp_min(1e-30))))
 
 
+def _r(x, n=5):
+    return [float(f"{float(v):.{n}g}") for v in x]
+
+
+@torch.no_grad()
+def _mech_summary(mh, mk, dq_e, dk_e, rs, d3):
+    """per-head δ-mechanism stats (see _reference) + the all-head totals"""
+    n = mh["n"].clamp_min(1)
+    ns = mh["n_sharp"]
+    e_ratio = mh["e_imp"] / mh["t_true"].clamp_min(1e-300)
+    head = dict(pmax_mean=_r(mh["pm"] / n, 4), frac_pm90=_r(mh["pm90"] / n, 4), frac_pm99=_r(mh["pm99"] / n, 4),
+                a_mean=_r(mh["a"] / n), b_mean=_r(mh["b"] / n), frac_b_gt_a=_r(mh["b_gt_a"] / n, 4),
+                ds_imp_energy_ratio=_r(e_ratio), frac_rows_r_gt1=_r(mh["r_gt1"] / n, 4),
+                frac_sharp_rows_r_gt1=_r(mh["r_gt1_sharp"] / ns.clamp_min(1), 4),
+                dd_rms=_r((mh["dd2"] / n).sqrt()),
+                imp_proj=_r(mh["imp_dot_true"] / mh["t_true"].clamp_min(1e-300)),
+                dq_imp_rel=_r((mh["dq_imp"] / dq_e.clamp_min(1e-300)).sqrt()),
+                dk_imp_rel=_r((mk["dk_imp"] / dk_e.clamp_min(1e-300)).sqrt()))
+    sharp = (mh["pm"] / n) > 0.9
+    tot = dict(d3=d3, n_sharp_heads=int(sharp.sum()),
+               ds_imp_energy_ratio=float(mh["e_imp"].sum() / mh["t_true"].sum().clamp_min(1e-300)),
+               ds_imp_energy_ratio_sharp_heads=float(mh["e_imp"][sharp].sum() / mh["t_true"][sharp].sum().clamp_min(1e-300))
+               if bool(sharp.any()) else None,
+               ds_imp_energy_ratio_max=float(e_ratio.max()), ds_imp_energy_ratio_argmax=int(e_ratio.argmax()),
+               frac_rows_r_gt1=float(mh["r_gt1"].sum() / n.sum()),
+               frac_sharp_rows_r_gt1=float(mh["r_gt1_sharp"].sum() / ns.sum().clamp_min(1)),
+               frac_b_gt_a=float(mh["b_gt_a"].sum() / n.sum()),
+               dq_imp_rel=float((mh["dq_imp"].sum() / dq_e.sum().clamp_min(1e-300)).sqrt()),
+               dk_imp_rel=float((mk["dk_imp"].sum() / dk_e.sum().clamp_min(1e-300)).sqrt()),
+               sharp_row_r_quantiles=_r(torch.quantile(rs[::max(1, rs.numel() >> 23)].double(), torch.tensor([0.5, 0.9, 0.99], dtype=torch.float64)), 4)
+               if rs.numel() else None)
+    return dict(head=head, total=tot)
+
+
 @torch.no_grad()
 def _reference(rec):
     """FP32 attention fwd + bwd from rec's q / k / v / sink / do (explicit formulas) + P / dS statistics"""
@@ -165,6 +200,17 @@ def _reference(rec):
     ds_mul = float(rec["deq_pre"][2])
     acc = dict(p_n=0.0, p_under=0.0, p_sub=0.0, ds_amax=0.0, ds_sat_tensor=0.0, ds_under_row=0.0, ds_under_col=0.0,
                ds_under_tensor=0.0, lg_max=-1e30, lg_sd_sum=0.0, lg_sd_max=0.0, psink_mean=0.0, pmax_mean=0.0)
+    # δ-mechanism stats (needs the kernel's O and its dO scale sc[3]): the kernel's dS uses δ = rowsum(O dO) of the
+    # bf16 dO while dP = dO8 V^T uses the e4m3 dO8, so its dS carries P_ij (δ8 - δ)_i, δ8 = rowsum(O deq(dO8))
+    d3 = float(rec["sc"][3]) if rec.get("sc") is not None and rec.get("o_k") is not None else 0.0
+    mech = d3 > 0 and math.isfinite(d3)
+    if mech:
+        Z = lambda n: torch.zeros(n, dtype=torch.float64, device=dev)  # noqa: E731
+        mh = {kk: Z(H) for kk in ("n", "pm", "pm90", "pm99", "a", "b", "b_gt_a", "e_imp", "t_true", "r_gt1",
+                                  "n_sharp", "r_gt1_sharp", "dd2", "imp_dot_true", "dq_imp")}
+        mk = {"dk_imp": Z(HK)}
+        rs_all = []
+        o_k = rec["o_k"]
     for b in range(B):
         for j in range(HK):
             hs = slice(j * G, (j + 1) * G)
@@ -216,6 +262,28 @@ def _reference(rec):
             rc = _pow2_le(t.amax(-2))                           # per key row (dK product: dS^T)
             acc["ds_under_col"] += float(((t * rc[:, None, :] < 2.0 ** -10) & nzm).sum())
             del t, ads, nzm
+            if mech:
+                okg = o_k[b, :, hs].float().permute(1, 0, 2)          # kernel O [G, S, D]
+                d8 = (dog * (1.0 / d3)).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).float() * d3
+                dd = (okg * d8).sum(-1) - (okg * dog).sum(-1)       # δ8 - δ (fp32 row sums) [G, S]
+                pm, pt = s.max(-1)                                  # max P per row and its key
+                vt = vj.norm(dim=-1)[pt]                            # |V_t| at the argmax key
+                a_ = (1.0 - pm) * dog.norm(dim=-1) * vt             # true dS scale in a sharp row
+                b_ = (d8 - dog).norm(dim=-1) * vt                   # dO cast error through V_t
+                e_imp = dd.pow(2) * s.pow(2).sum(-1)                # |P_i. (δ8 - δ)_i|^2: implied dS error energy
+                t_true = dP.pow(2).sum(-1)                          # |dS_i.|^2 (true)
+                r = (e_imp / t_true.clamp_min(1e-30)).sqrt()
+                sh = pm > 0.9
+                for kk, x in (("n", torch.ones_like(pm)), ("pm", pm), ("pm90", sh), ("pm99", pm > 0.99), ("a", a_),
+                              ("b", b_), ("b_gt_a", b_ > a_), ("e_imp", e_imp), ("t_true", t_true), ("r_gt1", r > 1),
+                              ("n_sharp", sh), ("r_gt1_sharp", (r > 1) & sh), ("dd2", dd.pow(2)),
+                              ("imp_dot_true", dd * (dP * s).sum(-1))):
+                    mh[kk][hs] += x.double().sum(-1)
+                rs_all.append(r[sh].float().cpu())
+                pdd = s * dd[..., None]                             # implied dS error (up to sign)
+                mh["dq_imp"][hs] += torch.matmul(pdd, kj).mul_(sc).double().pow(2).sum((1, 2))
+                mk["dk_imp"][j] += torch.matmul(pdd.transpose(1, 2), qg).sum(0).mul_(sc).double().pow(2).sum()
+                del okg, d8, dd, pm, pt, vt, a_, b_, e_imp, t_true, r, sh, pdd
             dq[b, :, hs] = torch.matmul(dP, kj).mul_(sc).permute(1, 0, 2)
             dk[b, :, j] += torch.matmul(dP.transpose(1, 2), qg).sum(0).mul_(sc)
             dv[b, :, j] += torch.matmul(s.transpose(1, 2), dog).sum(0)
@@ -230,6 +298,9 @@ def _reference(rec):
         acc[kk] /= pn
     acc["ds_mul"] = ds_mul
     acc["valid_entries"] = pn
+    if mech:
+        acc["mech"] = _mech_summary(mh, mk, dq.double().pow(2).sum((0, 1, 3)), dk.double().pow(2).sum((0, 1, 3)),
+                                    torch.cat(rs_all) if rs_all else torch.zeros(0), d3)
     return dict(o=o, dq=dq, dk=dk, dv=dv, dsink=dsink), acc
 
 
@@ -374,6 +445,7 @@ def patch_l0x(ctx: PatchContext):
         out["quant"] = quant
         out["scales"] = dict(sc=scv[:4], deq_pre=dpre, deq_post=rec["deq_post"].tolist(),
                              word=int(rec["word"].item()) if rec["word"] is not None else None)
+        out["mech"] = acc.pop("mech", None)
         out["ref"] = acc
         out["chan"] = {"V": _chan(rec["v"]), "dO": _chan(rec["do"])}
         out["sink"] = dict(mean=float(rec["sink"].float().mean()), max=float(rec["sink"].float().max()),
