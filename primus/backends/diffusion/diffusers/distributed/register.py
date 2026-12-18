@@ -8,6 +8,7 @@
 
 from primus.backends.diffusion.diffusers.distributed import (
     ddp,
+    flat_buckets,
     fsdp,
     mx6_prequant_gather,
     projection_fusion,
@@ -23,6 +24,7 @@ for _hook in (
     mx6_prequant_gather.MXFP6PrequantGatherBuildHook(),
     fsdp.FsdpBuildHook(),
     ddp.DdpBuildHook(),
+    flat_buckets.FlatBuildHook(),
 ):
     if not any(h.name == _hook.name for h in extension_points.model_build_hooks):
         register_model_build_hook(_hook)

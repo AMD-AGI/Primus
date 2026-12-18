@@ -101,6 +101,7 @@ def test_hook_orders_and_discovery(fresh_options):
         ("mxfp6_prequant_gather", 350),
         ("fsdp", 400),
         ("ddp", 400),
+        ("zero1_flat", 400),
         ("compile", 500),
     ]
 

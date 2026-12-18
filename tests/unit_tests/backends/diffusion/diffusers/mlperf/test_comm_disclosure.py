@@ -26,10 +26,12 @@ def _declared(fresh_options):
     yield
 
 
-def _trainer(fsdp: bool):
+def _trainer(fsdp: bool, flat: bool = False):
     engine = types.SimpleNamespace(
-        module=torch.nn.Linear(2, 2),  # fp32 parameters
+        # fp32 parameters; the ``zero1_flat`` model's parameters are bf16 views of the flat buckets
+        module=torch.nn.Linear(2, 2).bfloat16() if flat else torch.nn.Linear(2, 2),
         _is_fsdp=lambda: fsdp,
+        _is_flat=lambda: flat,
     )
     return types.SimpleNamespace(engine=engine)
 
@@ -84,7 +86,7 @@ def test_mutation_inverted_fsdp_condition_is_caught(monkeypatch):
 MXFP6_RECIPE = {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_backend": "flydsl_hybrid"}
 
 
-def _comm_of(fsdp: bool, precision=None, parallel=None) -> str:
+def _comm_of(fsdp: bool, precision=None, parallel=None, flat: bool = False) -> str:
     options.load(
         {
             "primus_diffusion_precision": {**MXFP6_RECIPE, **(precision or {})},
@@ -92,7 +94,7 @@ def _comm_of(fsdp: bool, precision=None, parallel=None) -> str:
         }
     )
     cb = cbmod.MLPerfCallback.__new__(cbmod.MLPerfCallback)
-    return cb._precisions(_trainer(fsdp))["comm"]
+    return cb._precisions(_trainer(fsdp, flat))["comm"]
 
 
 def test_the_prequantized_gather_discloses_the_packs_on_the_wire_only_when_fsdp_gathers_them():
@@ -105,3 +107,11 @@ def test_the_prequantized_gather_discloses_the_packs_on_the_wire_only_when_fsdp_
 def test_a_bf16_reduce_scatter_is_disclosed_and_is_inert_without_fsdp():
     assert _comm_of(True, parallel={"reduce_dtype": "bfloat16"}) == "bfloat16"
     assert _comm_of(False, parallel={"reduce_dtype": "bfloat16"}) == "fp32"
+
+
+def test_a_zero1_flat_run_discloses_its_bf16_reduce_and_is_inert_at_one_rank():
+    flat = {"sharding": "zero1_flat", "reduce_dtype": "bfloat16"}
+    # the bf16 buckets and the bf16 reduce-scatter
+    assert _comm_of(False, None, flat, flat=True) == "bfloat16"
+    # one rank builds no buckets: nothing is gathered, the module's own fp32 parameters are the comm dtype
+    assert _comm_of(False, None, flat, flat=False) == "fp32"

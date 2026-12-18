@@ -101,6 +101,13 @@ def export_tensors(
     Not supported: PEFT ``modules_to_save`` (trained copies of whole modules) and tied weights (a tied tensor is
     exported under each of its names).
     """
+    from primus.backends.diffusion.diffusers.distributed.flat_buckets import flat_of
+
+    flat = flat_of(model)
+    if flat is not None:
+        # sharding zero1_flat: the weights are views of the flat buckets and the last step's all-gathers are waited by
+        # the next forward's pre-hooks; no forward runs before an export, so wait here (before the first read)
+        flat.wait_param_sync()
     peft = is_peft(model)
     if lora_only is None:
         lora_only = peft
