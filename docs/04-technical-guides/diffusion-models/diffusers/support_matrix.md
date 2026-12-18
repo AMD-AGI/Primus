@@ -24,8 +24,8 @@ ring, `parallelism.sp_size`), `tp` tensor parallelism, `ep` expert parallelism, 
 linears / attention, `mx` MXFP8 / MXFP4 linears, `mx_formats` the MX formats `mx` covers (`all` unless the model lists
 them: `mx` with `mx_formats=("mxfp8",)` is MXFP8 only), `lora` PEFT LoRA, `varlen` packed variable-length batches,
 `reference_objective_profiles` the `wan_reference` objective profile (Wan 2.1 T2V only). A column that is `-` in every row
-is a declared slot nobody fills yet. `tp` is experimental: it is validated on CPU and on tiny models on GPU only (see
-[tensor_parallel.md](tensor_parallel.md)).
+is a declared slot nobody fills yet. `tp` is experimental except for one supported configuration (see
+[tensor_parallel.md](tensor_parallel.md), "Support levels").
 
 ## Features every model has (not capability-gated)
 
