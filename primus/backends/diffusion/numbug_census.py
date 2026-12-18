@@ -25,6 +25,12 @@ computed from the exact input tensors of that call:
     (per-call scheme census vs the GEMM scheme, pooled z per product, errors; NUMBUG_ATTN_PROBE_STRICT=1 raises).
 Pure data movement (views, copies, cat, index, collectives, fills) is counted, not checked.
 
+Gain checks (numbug_gain.py, NUMBUG_CENSUS_GAIN=1, the default): M1 the end-to-end gain of every FP8 op (Turbo
+MXFP8 gemm_nt, FP8 attention O / dQ / dK / dV) vs the FP64 product of its BF16 inputs, split into the operand casts,
+the in-kernel casts and the accumulation; M2 the cast health of every FP8 cast site; M3 the attention invariants
+(normalizer, softmax-gradient identity, key-shift invariance); BF16 aten GEMMs / SDPA give the calibration.
+Records -> census_gain_step<N>.jsonl, summary "gain" in census_step<N>.json.
+
 Per call: rel_rms = rms(out - ref) / rms(ref); z = signed mean error / its standard error over the output elements,
 and z_blk over 64 contiguous blocks (block means as samples: robust to correlated errors); z_mag = the same for
 sign(ref) * (out - ref) (error sign relative to the reference's sign); frac_half = fraction of elements within 0.5 ulp of the output
@@ -47,6 +53,8 @@ from collections import defaultdict
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
+
+from primus.backends.diffusion import numbug_gain as _ng
 
 STEP = int(os.environ.get("NUMBUG_CENSUS_STEP", "0") or 0)
 ROWS = int(os.environ.get("NUMBUG_CENSUS_ROWS", "2048"))
@@ -382,6 +390,10 @@ class Census:
         self.t0 = 0.0
         self.attn_recs = []   # FP8 attention product records (flux_attn_fp8_probe)
         self.attn_calls = []  # FP8 attention per-call census
+        self.gain_recs = []   # numbug_gain M1 / M2 / M3 records
+        self.gsrc = {}        # (codes ptr, shape) -> BF16 source rows of an MXFP8 copy, until its GEMM
+        self.gbytes = 0       # GPU bytes in gsrc
+        self.attn_src = {}    # q8 ptr -> the forward's BF16 (q, k, v) batches [0, ATTN_B), until the backward
 
     # ---- tracker: forward = innermost module on the stack; backward = module whose output grad arrived last
     def _hooks(self):
@@ -436,6 +448,8 @@ class Census:
                 bwd = torch._C._current_autograd_node() is not None
                 role = "dY" if bwd else ("X" if census.qseen[0] == 0 else "W")
                 census.qseen[0] += 1
+                if _ng.ON:
+                    census._guard("gain::mx_quant_dual", lambda: census._gain_mxq(x, out, row, col, kw, role))
                 census._guard("turbo::mx_quant_dual", lambda: census._check_mxq(x, out, row, col, kw, role))
             return out
 
@@ -447,6 +461,8 @@ class Census:
                 census.depth -= 1
             if census.active and census.depth == 0:
                 census._guard("turbo::gemm_nt", lambda: census._check_mxg(a, b, a_packed, b_packed, res, accumulate, Q))
+                if _ng.ON:
+                    census._guard("gain::gemm_nt", lambda: census._gain_mxg(a, b, a_packed, b_packed, res, accumulate, Q))
             return res
 
         Q.mx_quant_dual, G.gemm_nt, S2.set_type = mx_quant_dual, gemm_nt, set_type
@@ -484,6 +500,66 @@ class Census:
         st["rows"] = int(ref.shape[0])
         st.update(_tile_stats(o, ref, idx, res.dtype))
         self._rec("mx_gemm", "turbo::gemm_nt", self.ptype[0], (M, N, K), st)
+
+    # ---- numbug_gain: MXFP8 sources (kept until the GEMM that takes the copy), cast health, GEMM gain
+    def _gstash(self, key, t):
+        t = t.detach()
+        nb = t.numel() * t.element_size()
+        if self.gbytes + nb <= _ng.GPU_BYTES:
+            self.gbytes += nb
+            self.gsrc[key] = (t.clone(), nb)
+        else:
+            self.gsrc[key] = (t.to("cpu", copy=True), 0)
+
+    def _gpop(self, t):
+        v = self.gsrc.pop((t.data_ptr(), tuple(t.shape)), None)
+        if v is None:
+            return None
+        self.gbytes -= v[1]
+        return v[0]
+
+    def _gain_mxq(self, x, out, row, col, kw, role):
+        if kw.get("pad_to") is not None or kw.get("nb") is not None:
+            self.failed["gain::mx_quant_dual(pad_to/nb)"] += 1
+            return
+        from primus_turbo.gluon.quantization.quant_mxfp8_dual_kernel import unpack_scales
+
+        qr, er, qt, et = out
+        M, N = x.shape
+        if row:
+            ia = _ng.sub(M)
+            self._gstash((qr.data_ptr(), tuple(qr.shape)), x if ia is None else x[ia])
+            self._grec("mx_cast", role + ".row", (M, N), _ng.mx_cast(x, qr, unpack_scales(er, M, N)))
+        if col:
+            jb = _ng.sub(N)
+            self._gstash((qt.data_ptr(), tuple(qt.shape)), (x if jb is None else x[:, jb]).t())
+            self._grec("mx_cast", role + ".col", (N, M), _ng.mx_cast(x.t().contiguous(), qt, unpack_scales(et, N, M)))
+
+    def _gain_mxg(self, a, b, ap, bp, res, accumulate, Q):
+        sa, sb = self._gpop(a), self._gpop(b)
+        if accumulate:
+            self.failed["gain::gemm_nt(accumulate)"] += 1
+            return
+        if sa is None or sb is None:
+            self.failed["gain::gemm_nt(no source)"] += 1
+            return
+        M, K = a.shape
+        N = b.shape[0]
+        ia, jb = _ng.sub(M), _ng.sub(N)
+        ea, eb = Q.unpack_scales(ap, M, K), Q.unpack_scales(bp, N, K)
+        au, bu = a.view(torch.uint8), b.view(torch.uint8)
+        a_q = _mx_deq_codes(au if ia is None else au[ia], ea if ia is None else ea[ia])
+        b_q = _mx_deq_codes(bu if jb is None else bu[jb], eb if jb is None else eb[jb])
+        y = res if ia is None else res[ia]
+        y = y if jb is None else y[:, jb]
+        st = _ng.gemm(sa, sb, a_q, b_q, y, ia, jb, TILE)
+        if not st["src_ok"]:
+            self.failed["gain::gemm_nt(source mismatch)"] += 1
+        self._grec("mx_gemm_gain", self.ptype[0], (M, N, K), st)
+
+    def _grec(self, kind, role, shape, st):
+        self.gain_recs.append(dict(i=len(self.gain_recs), kind=kind, role=role, label=self.label[0], shape=list(shape),
+                                   **st))
 
     # ---- TE MXFP8 hooks (GB300): quantize / general_gemm of mxfp8_te_linear
     def _te(self):
@@ -681,7 +757,14 @@ class Census:
             st = _stats(_local(out)[idx], ref, _local(out).dtype)
             st["rows"] = int(idx.numel())
             st.update(_tile_stats(_local(out)[idx], ref, idx, _local(out).dtype))
-            self._rec("gemm", name, "", tuple(_local(out).shape) + (ref_args[1 if base == "aten::mm" else 2].shape[0],), st)
+            shp = tuple(_local(out).shape) + (ref_args[1 if base == "aten::mm" else 2].shape[0],)
+            self._rec("gemm", name, "", shp, st)
+            if _ng.ON:  # M1 calibration: a BF16 GEMM vs the FP64 product of its own inputs
+                C = ref.shape[1]
+                gkey = (idx.to(ref.device)[:, None] // TILE[0]) * (1 << 24) + torch.arange(C, device=ref.device) // TILE[1]
+                self._guard("gain::aten_gemm", lambda: self._grec(
+                    "aten_gemm_gain", "bwd" if self.label[0].endswith("@bwd") else "fwd", shp,
+                    dict(tot=_ng.gain(_local(out)[idx], ref, gkey))))
             return
         rout = func(*ref_args, **ref_kw)
         acc = Acc()
@@ -766,6 +849,9 @@ class Census:
             del Q, Kk, V, O, lse, P
         for nm, acc in accs.items():
             self._rec("attention_bwd" if bwd else "attention_fwd", name, nm, tuple(q.shape), acc.result())
+        if _ng.ON:
+            self._guard("gain::sdpa", lambda: self._grec("sdpa_gain", "bwd" if bwd else "fwd", tuple(q.shape),
+                                                          _ng.sdpa(name, q, k, v, scale, out, d, bwd)))
 
     # ---- Primus-Turbo FP8 attention (flux_fp8::attn_fwd / attn_bwd custom ops)
     def _flux_attn(self, func, base, key, args, kwargs):
@@ -786,7 +872,35 @@ class Census:
         i = sum(1 for c in self.attn_calls if c["pass"] == pas)
         lab = self.label[0]
         self._guard(key, lambda: self._flux_attn_check(fa, pas, i, lab, func, args, kwargs, out, cap))
+        if _ng.ON:
+            self._guard("gain::" + base, lambda: self._gain_attn(fa, pas, func, args, kwargs, out, cap))
         return out
+
+    def _gain_attn(self, fa, pas, func, args, kwargs, out, cap):
+        from primus_turbo.triton.attention import flux_attn_fp8_probe as fp
+
+        d = _bind(func, args, kwargs)
+        sch = fa.SCH
+        qks = fa._qks(sch, None)
+        if pas == "fwd":
+            o, lse, q8, k8, v8, sc, sds = out
+            sm = 1.0 / math.sqrt(q8.shape[-1])
+            self.attn_src[q8.data_ptr()] = tuple(d[n][:_ng.ATTN_B].detach().clone() for n in ("q", "k", "v"))
+            rep = fp._fwd(q8[0:1], k8[0:1], v8[0:1], sc, sds if sch == 4 else None, sch, 0, qks, sm)
+            st = _ng.attn_fwd(d["q"], d["k"], d["v"], o, q8, k8, v8, sc, rep, sm)
+        else:
+            q8, k8, v8, sc, sds = d["q8"], d["k8"], d["v8"], d["sc"], d["sds"]
+            sm = 1.0 / math.sqrt(q8.shape[-1])
+            qkv = self.attn_src.pop(q8.data_ptr(), None)
+            if qkv is None:
+                self.failed["gain::flux_fp8::attn_bwd(no forward source)"] += 1
+                return
+            dq, dk, dv = out
+            rep = fp._bwd(q8[0:1], k8[0:1], v8[0:1], cap["do8"][0:1], cap["nl"][0:1].contiguous(),
+                          cap["nd"][0:1].contiguous(), cap["sc_bwd"], sds, sch, 0, 0, qks, sm)
+            st = _ng.attn_bwd(qkv, d["dout"], d["out"], dq, dk, dv, q8, k8, v8, sc, cap, rep, sm)
+        del rep
+        self._grec("attn_gain", pas, tuple(d["q8"].shape if pas == "bwd" else d["q"].shape), st)
 
     def _flux_attn_check(self, fa, pas, i, lab, func, args, kwargs, out, cap):
         from primus_turbo.triton.attention import flux_attn_fp8_probe as fp
@@ -876,6 +990,52 @@ class Census:
         return dict(calls=dict(n), per_call_scheme=dict(lab), want=want, products=prod,
                     qk_recompute_symmetric=all(x["ab_symmetric"] for x in qr) if qr else None, errors=errs)
 
+    def _gain_summary(self):
+        """pooled M1 gains per op class and error source (mean g, Stouffer z, calls over 4.5), M2 / M3 extremes."""
+        pool = defaultdict(list)
+        cast = defaultdict(list)
+        inv = defaultdict(list)
+        for r in self.gain_recs:
+            k = r["kind"]
+            if k in ("mx_gemm_gain", "aten_gemm_gain"):
+                for part in ("tot", "quant", "acc", "gA", "gB"):
+                    if "g" in r.get(part, {}):
+                        pool[f"{k}.{r['role']}.{part}"].append(r[part])
+            elif k in ("attn_gain", "sdpa_gain"):
+                for op, parts in r.get("M1", {}).items():
+                    for part, s_ in parts.items():
+                        if "g" in s_:
+                            pool[f"{k}.{op}.{part}"].append(s_)
+                for site, c in r.get("M2", {}).items():
+                    cast[f"{k}.{site}"].append(c)
+                m3 = r.get("M3", {})
+                if "normalizer" in m3:
+                    inv["normalizer_mean"].append(m3["normalizer"]["mean"])
+                for t, v in m3.get("identity", {}).items():
+                    inv[f"identity_{t}_mean"].append(v["mean"])
+                for t, v in m3.get("kinv", {}).items():
+                    if isinstance(v, float):
+                        inv[f"kinv_{k}_{t}"].append(v)
+            elif k == "mx_cast":
+                cast[f"mx_cast.{r['role']}"].append(r)
+        M1 = {}
+        for k, ss in sorted(pool.items()):
+            g = [s_["g"] for s_ in ss]
+            z = [s_["z_g"] for s_ in ss]
+            M1[k] = dict(calls=len(ss), mean_g=sum(g) / len(g), min_g=min(g), max_g=max(g),
+                         stouffer_z=sum(z) / math.sqrt(len(z)), n_abs_z_gt_4_5=sum(abs(x) > 4.5 for x in z),
+                         mean_rel=sum(s_.get("rel", 0.0) for s_ in ss) / len(ss),
+                         mean_bias_perp=sum(s_.get("bias_perp", 0.0) for s_ in ss) / len(ss))
+        M2 = {}
+        for k, cs in sorted(cast.items()):
+            f = lambda n: [c[n] for c in cs if isinstance(c.get(n), (int, float))]
+            M2[k] = dict(calls=len(cs), max_under=max(f("under"), default=None), mean_under=(sum(f("under")) / len(f("under"))) if f("under") else None,
+                         max_under_mass=max(f("under_mass"), default=None), max_sat=max(f("sat"), default=None),
+                         mean_g=(sum(f("g")) / len(f("g"))) if f("g") else None,
+                         lag_min=min(f("lag"), default=None), lag_max=max(f("lag"), default=None))
+        M3 = {k: dict(calls=len(v), mean=sum(v) / len(v), min=min(v), max=max(v)) for k, v in sorted(inv.items())}
+        return dict(M1=M1, M2=M2, M3=M3)
+
     # ---- kernel coverage: one profiled step before the census step (same kernels, no census overhead)
     def _prof_begin(self):
         from torch.profiler import ProfilerActivity, profile
@@ -955,6 +1115,9 @@ class Census:
         for mod, attr, fn in self.restore:
             setattr(mod, attr, fn)
         self.te_src.clear()
+        self.gsrc.clear()
+        self.attn_src.clear()
+        self.gbytes = 0
         self.write(step, time.time() - self.t0)
 
     def write(self, step, secs):
@@ -987,6 +1150,11 @@ class Census:
                     ops_seen=dict(self.counts), unchecked=dict(self.skipped), failed=dict(self.failed),
                     fail_msg=self.fail_msg, types=types, n_flags=len(flags), flags=flags,
                     n_z_rounding_only=len(rn_only), z_rounding_only=rn_only)
+        if self.gain_recs:
+            with open(os.path.join(self.out, f"census_gain_step{step}.jsonl"), "w") as f:
+                for r in self.gain_recs:
+                    f.write(json.dumps(r) + "\n")
+            summ["gain"] = self._gain_summary()
         attn = self._attn_summary()
         if attn is not None:
             summ["attn"] = attn
