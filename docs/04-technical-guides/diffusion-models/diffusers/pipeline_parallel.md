@@ -363,7 +363,7 @@ accumulation of bf16 weight gradients into the expert-parallel `DTensor` paramet
 masters with a bf16 compute dtype; the bf16 gathers above are not bitwise against 1F1B), and the memory the deferred tasks hold from the
 input backward to the `W` step.
 
-No timed GPU run of the V schedules is recorded here (the profiled diagnostic launches of "Stream priority and hardware queues" are the only GPU evidence for them). What a CPU run cannot show, and the GPU A/B has to: that the all-to-all runs on the process group's
+The timed GPU comparison of `dualpipev` with the threaded overlap against `zbv` and the interleaved 1F1B is the step-time row of the Evidence table below, and the placement of the queues is in "Stream priority and hardware queues". What a CPU run cannot show, and the GPU runs have to: that the all-to-all runs on the process group's
 stream and not on the compute stream (the earlier profile showed the synchronous call on the compute stream, so confirm it with a trace
 of the asynchronous one); that the waits are stream waits and not host waits; that the collective really overlaps the other thread's
 kernels (the collective starts after the event recorded before the hook's barrier, not after the other thread's kernels; confirm it
@@ -399,8 +399,8 @@ env:
   launches with 8 queues showed longer compute kernels).
 - It is a `DEBUG_` variable of the HIP runtime, not a supported interface, and its default has already changed once. After an image or ROCm
   change, check the placement again (below) before relying on it.
-- It is process-wide: it applies to every stream of the process, FSDP's and those of the other schedules included. It was only checked with
-  this schedule.
+- It is process-wide: it applies to every stream of the process, FSDP's and those of the other schedules included. On the same proxy it was
+  also run with `zbv` and the interleaved 1F1B, with loss and gradient norm in band; this guide recommends it only for the threaded `dualpipev`.
 - With `overlap: threaded` on a ROCm device and the variable unset or not `0`, the engine logs one warning on rank 0, at the first
   step. It is a warning, not a refusal: the run is correct either way, and `overlap: sequential` and the other schedules never log it.
 
@@ -409,11 +409,17 @@ two different queues). Read the `hsa_queue` argument of each GPU event of the tr
 device-to-host copy of the exchanged counts) on the compute kernels' queue, no count-read copy on a queue the pipeline's send and receive
 kernels use, and part of the all-to-all time running under compute kernels, on every pipeline rank.
 
-What was measured (diagnostic launches, one profiled step each, a PP 2 x EP 4 x FSDP 4 Nucleus-Image MoE proxy on 8 GPUs; no speed claim is made
-here): with the variable unset the all-to-all kernels of pipeline rank 0 ran on the compute queue and none of their time ran under compute
-kernels, at 2 queues and at 8; with the variable set to `0` they ran on queues of their own and part of their time ran under compute kernels
-on both pipeline ranks. One placement item still failed with the setting at 2 queues: on pipeline rank 0 the count-read copies were on a queue
+What the diagnostic launches showed (one profiled step each, a PP 2 x EP 4 x FSDP 4 Nucleus-Image MoE proxy on 8 GPUs): with the variable
+unset the all-to-all kernels of pipeline rank 0 ran on the compute queue and none of their time ran under compute kernels, at 2 queues and at
+8; with the variable set to `0` they ran on queues other than the compute queue (shared with the pipeline's send and receive) and part of
+their time ran under compute kernels on both pipeline ranks. One placement item still failed with the setting at 2 queues: on pipeline rank 0 the count-read copies were on a queue
 that some of the pipeline's send and receive kernels also use.
+
+Recommendation. On an 8-GPU Nucleus-Image MoE proxy (PP 2 x EP 4, `M >= 2 x pp_size`, `defer_wgrad: true`), `schedule: dualpipev` with
+`overlap: threaded` and `DEBUG_HIP_IGNORE_STREAM_PRIORITY: "0"` had the shortest step of the three schedules (`dualpipev`, `zbv` and the
+interleaved 1F1B), and it holds more peak memory than both. Without the setting the threaded DualPipeV was slower than both. So the setting
+is part of the recommendation: use it with the threaded `dualpipev`, and only for that schedule until the other schedules have been
+measured for it. What the comparison covers is in the Evidence table (one node, a proxy of the model, short runs, no convergence run).
 
 ## Refusals (at setup)
 
@@ -439,7 +445,8 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Zero-bubble V and DualPipeV (sequential and threaded overlap) against the one-chunk engine (tiny Wan pp 2 and 4; token-choice and expert-choice Nucleus, EP 2): action lists; step 0: losses, gradients and aux values bitwise; loads and bias bitwise at every step; later steps and the parameters within 1e-6 where the clip is active (the clip norm's partial sums regroup), bitwise at every step without a clip (the reported clip norm itself within 1e-6); threaded bitwise equal to sequential; forced interleave of the two threads (20 seeded delay patterns, bf16 autocast) | tested on CPU (gloo) |
 | Asynchronous all-to-alls of the threaded overlap: values bitwise equal to the sequential run (also with the deferred completion), no asynchronous call on the default path, each wait right after the next hook point, the count read waiting for its own exchange, the issue stream's call order (ready event before the barrier, copy, buffer and issue inside the stream that waits for it), the sync-free expert counts, the stale-state drop (call order with a stand-in accelerator) | tested on CPU (gloo); streams, events and real overlap: GPU validation pending |
 | The stream-priority warning of the threaded overlap: logged once per process, on rank 0, on a ROCm device with `DEBUG_HIP_IGNORE_STREAM_PRIORITY` unset or not `0`; never with `0`, off ROCm, with `overlap: sequential` or with another schedule | tested on CPU (the device check is a seam) |
-| Queue placement of the all-to-alls, the count reads and the compute kernels of a profiled threaded DualPipeV step, with the variable unset and set to `0` (Nucleus-Image MoE proxy, PP 2 x EP 4 x FSDP 4, 8 GPUs) | run on GPU (diagnostic launches, one profiled step each; no speed claim) |
+| Queue placement of the all-to-alls, the count reads and the compute kernels of a profiled threaded DualPipeV step, with the variable unset and set to `0` (Nucleus-Image MoE proxy, PP 2 x EP 4 x FSDP 4, 8 GPUs) | run on GPU (diagnostic launches, one profiled step each) |
+| Step time and peak memory of `dualpipev` with the threaded overlap against `zbv` and the interleaved 1F1B, with and without the setting (the same proxy, 8 GPUs, three launches per schedule, ten-step runs; loss and gradient norm of the first launch of each schedule in band against the interleaved 1F1B; the threaded DualPipeV without the setting is from an earlier revision of this branch) | run on GPU (timed A/B) |
 | Deferred expert weight gradients (`defer_wgrad`) with a stand-in of Turbo's grouped GEMM that carries its leaf check: bitwise equal to the immediate gradients (one-process `DTensor` test; pp 2 x EP 2 `zbv` and `dualpipev` against the one-chunk run), every task run (`pushed == ran + discarded`) at `REDUCE_GRAD`; the real Turbo grouped GEMM and bf16 accumulation into the expert-parallel parameters of FSDP2 are not covered | tested on CPU (gloo); GPU validation pending |
 | Resharded chunks under the V schedules (`reshard_after_forward: true`, `reshard_root_after_forward: true`; refused; tiny Wan pp 2, refusal switched off in the test): the gradient comparison against the one-chunk engine fails where the presence check passes | tested on CPU (gloo) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
