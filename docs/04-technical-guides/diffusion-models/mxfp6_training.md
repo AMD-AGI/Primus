@@ -13,31 +13,37 @@ Example recipe: `examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon
 
 - **Hardware:** gfx950 (MI355X). The layers check Turbo's `check_mxfp6_support()` when they are built.
 - **Primus-Turbo** with the MXFP6 op layer (`primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl`,
-  `primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl`, `check_mxfp6_support`) and the `FLYDSL_HYBRID`
-  backend: the `PRIMUS_TURBO_COMMIT` of `.github/workflows/ci.yaml`, or newer. A release image that predates it has
-  none of these: the module still imports there, and building an MXFP6 layer raises with the import error.
+  `primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl`, `check_mxfp6_support`): the
+  `PRIMUS_TURBO_COMMIT` of `.github/workflows/ci.yaml`, or newer. A release image that predates it has none of
+  these: the module still imports there, and building an MXFP6 layer raises with the import error. The
+  `FLYDSL_HYBRID` backend is needed only for `mxfp6_default_backend: flydsl_hybrid` (see below); a Primus-Turbo
+  without it raises when a layer is built with that value, and runs everything else.
 - **Model settings:** `transformer_impl: local`, `tensor_model_parallel_size: 1`, `sequence_parallel: false`.
   Every GEMM dimension (M, N, K of each linear) must be a multiple of 256: N and K are checked when a layer is
   built, M (the token count) by Turbo at the first forward.
 
 ## Keys
 
-All keys are `BaseDiffusionConfig` fields (model overrides) and default to off. Every key below other than `fp6`
-needs `fp6: mxfp6`; the config raises at start-up otherwise.
+The keys in the tables of this section and of the per-direction precision section are `BaseDiffusionConfig` fields
+(model overrides). The heal keys in the last table are training arguments, which `BaseDiffusionConfig` never sees.
+Defaults are as listed: `false` or `null` (off) for the switches, `default` for `mxfp6_default_backend` and `all` for
+`mxfp6_fwd_fp4_joint_mlp_parts`. Setting any switch, or a `mxfp6_default_backend` other than `default`, without
+`fp6: mxfp6` makes the config raise at start-up.
 
 | key | default | what it does |
 |---|---|---|
 | `fp6` | `null` | `mxfp6` selects the MXFP6 local spec provider. Cannot be combined with `fp4` or `fp8` (`sensitive_layer_precision: tw_fp8` still works for the sensitive layers). |
 | `mxfp6_fused_wgrad_accum` | `false` | The MXFP6 linears write their weight gradient into `main_grad` themselves: a beta=0 store when the step has a single contribution (one microbatch, first use of the weight, contiguous bf16 `main_grad`, no CUDA graphs), otherwise an add (also for a `main_grad` that is not 16-byte aligned, when the GEMM is not on AITER's layout). With `PRIMUS_TURBO_GRAD_OWNERSHIP=1` the grad-buffer clear skips the overwritten slices. Megatron's `gradient_accumulation_fusion` has the same effect on these linears. Needs Megatron DDP: building an MXFP6 linear with either set raises under Megatron-FSDP (`use_megatron_fsdp`), which would copy the layer's placeholder gradient into `main_grad`. |
-| `mxfp6_default_backend` | `default` | Turbo's MXFP6 GEMM backend the linears try first (`Float6QuantConfig.default_backend`): `default` (Turbo's native `FLYDSL` kernel), `flydsl_hybrid` (opt in to the generated-asm GEMMs and the tilescale layout), `flydsl`, `aiter`. Needs `fp6: mxfp6`. Each GEMM returns the same bits on either kernel (same codes, scales and fp32 sums), so the opt-in changes which kernels run, not the results. Process-wide: see below. |
+| `mxfp6_default_backend` | `default` | Turbo's MXFP6 GEMM backend the linears try first (`Float6QuantConfig.default_backend`): `default` (Turbo's native `FLYDSL` kernel), `flydsl_hybrid` (opt in to the generated-asm GEMMs and the tilescale layout), `flydsl`, `aiter`. A value other than `default` needs `fp6: mxfp6`. `default` leaves Turbo's own default in place (today the native `FLYDSL` kernel); `flydsl` names that kernel explicitly. The backends use the same codes, scales and fp32 sums, so `flydsl_hybrid` returns the bits of the default kernel, and so does `aiter` except for a forward with a bias on an aiter without a bias epilogue (it adds the bias in a second bf16 pass). Process-wide: see below. |
 | `mxfp6_fused_mlp` | `false` | Builds MLPs as `MXFP6FusedMLP`: fc1, bias + GELU(tanh), fc2 as one op, with the activation applied in the MXFP6 packer. Raises at build time for an MLP it cannot fuse (another activation, a gated linear unit, ...). |
 
-## GEMM backends, layouts and the opt-outs
+## GEMM backends, layouts and the opt-in
 
 Primus-Turbo runs the MXFP6 GEMMs on three backends: the native `FLYDSL` kernel (the default: no inline assembly,
 AITER's operand layout), `FLYDSL_HYBRID` (FlyDSL kernels whose hot loop is a generated asm block; **opt-in**) and
-`AITER`. Per GEMM, the native kernel and the hybrid return the same bits. A GEMM the default cannot take runs on
-another backend with a warning (an error under `PRIMUS_TURBO_STRICT_DISPATCH=1`).
+`AITER`. `mxfp6_default_backend` takes the three names and `default`, which leaves Turbo's own default (the native
+kernel) in place. Per GEMM, the native kernel and the hybrid return the same bits. A GEMM the default cannot take runs
+on another backend with a warning (an error under `PRIMUS_TURBO_STRICT_DISPATCH=1`).
 
 Each GEMM of a layer (forward, dgrad, wgrad; six in the fused MLP) packs its operands in the layout Primus-Turbo
 plans for it (`mxfp6_linear_plan`, the plan `gemm_fp6` makes): Turbo first resolves its dispatcher's backend for the

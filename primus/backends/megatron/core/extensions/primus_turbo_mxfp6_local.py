@@ -39,14 +39,21 @@ where FlyDSL's epilogue rounds once.
 Compared with the MXFP4 sibling (``primus_turbo_mxfp4_local``) there is no configuration
 surface to thread through: the 32-point Hadamard rotation is part of the packer, scales
 are per 1x32 block along the contraction axis, and the GEMM layout is planned per shape,
-so the Functions take only the tensors and three primitives.
+so the Functions take only the tensors and a few plain flags (the weight-gradient mode, whether
+grad is enabled, the operand-layout policy and the precision bits: four for the linear, five for
+the fused MLP, which has a mode per weight).
 
 What the layers add over calling ``primus_turbo.pytorch.ops.gemm_fp6``:
 
-- **Bias through the GEMM, bias gradient from the packer.** The bias goes into
-  ``gemm_fp6_impl`` and its gradient comes from the column sums the fused packer
-  computes while packing ``grad_output``, so there is no separate reduction pass.
-- **No column packs in a no-grad forward.** Only the backward reads them.
+- **Bias through the GEMM, bias gradient from the packer** (the column linear). The bias goes
+  into ``gemm_fp6_impl`` and its gradient comes from the column sums the fused packer
+  computes while packing ``grad_output``, so there is no separate reduction pass. The row
+  linear never gets the bias: Megatron's ``RowParallelLinear.forward`` passes ``bias=None`` to
+  ``_forward_impl`` and adds (or returns, under ``skip_bias_add``) its bias itself after the reduce.
+- **No column packs in a no-grad forward.** Only the backward reads them, so the linear packs
+  rows only. The exception is the fused MLP's activation: the fused packer has no row-only mode,
+  so a no-grad forward (evaluation, inference) still writes its column pack and drops it. A
+  row-only mode would be a Primus-Turbo change.
 - **Weight gradient straight into ``main_grad``** (``mxfp6_fused_wgrad_accum``, or
   Megatron's ``gradient_accumulation_fusion``). Per weight and per step the forward picks
   one of three modes (``_select_wgrad_mode``):
@@ -487,8 +494,9 @@ def _pack_grad(grad_2d: torch.Tensor, want_col_sum: bool, row_layout: str = AITE
 def _forward_gemm(a_row, a_row_s, b_row, b_row_s, m, n, k, out_dtype, bias, layout=AITER):
     """``out[M, N] = A[M, K] @ B[N, K]^T (+ bias)`` on the row packs: every forward GEMM here.
 
-    ``layout``: ``TILESCALE`` when the row packs are tilescale (A as ``"ts_a"``, B as
-    ``"ts_b"``), ``AITER`` for blobs (Turbo's plan, ``_linear_layouts``).
+    ``layout``: the forward layout of Turbo's plan (``_linear_layouts``): ``AITER`` for blobs,
+    ``TILESCALE`` when the row packs are tilescale (A as ``"ts_a"``, B as ``"ts_b"``), or ``FP4``
+    for MXFP4 row packs (a forward the ``mxfp6_fwd_fp4_*`` keys moved to MXFP4).
     """
     return gemm_fp6_impl(
         a_row,
