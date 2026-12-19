@@ -22,9 +22,13 @@ and the gradient-norm all-reduce over it (``replay``: the recorded global norm o
 (``record_pipeline`` there, ``{step}`` in both paths), so every step it has a recording for equals the real stage's; a step without a
 recording is an error.
 
+``timing: replay`` adds the idle gaps of the real pipeline before the stage's receives (:mod:`slice_runner`): the first
+``record_warmup_steps`` steps (default 1, the real run's own warm-up) run without gaps and are not measured, the next step runs without
+gaps and measures the per-action costs, and the steps after it wait the simulator's gap before each receive. The gaps change no value.
+
 Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay`` or ``synthetic``
-(``synthetic`` only for the rank that owns stage 0), ``timing: free``, no context or tensor parallelism, no hybrid sharding, ``dp_replicas:
-1``, activation checkpointing off or full, expert parallelism off or token-choice.
+(``synthetic`` only for the rank that owns stage 0), ``timing: free`` or ``replay``, no context or tensor parallelism, no hybrid sharding,
+``dp_replicas: 1``, activation checkpointing off or full, expert parallelism off or token-choice.
 """
 
 from __future__ import annotations
@@ -59,6 +63,7 @@ from primus.backends.diffusion.diffusers.distributed.pp import (
 from primus.backends.diffusion.diffusers.distributed.slice_runner import (
     VIRTUAL_KEY,
     Recording,
+    ReplayTiming,
     SliceConfig,
     SliceRunner,
     chunk_named_parameters,
@@ -130,8 +135,6 @@ def validate_slice(
         refuse(
             f"neighbours: synthetic for rank {cfg.rank} (it needs the carry shapes of a recording; use neighbours: replay)"
         )
-    if cfg.timing != "free":
-        refuse(f"timing: {cfg.timing}")
     if cfg.cp != 1 or cp > 1:
         refuse(f"context parallelism (virtual cp {cfg.cp}, parallelism.sp_size {cp})")
     if tp > 1:
@@ -253,6 +256,8 @@ class SliceEngine(PipelineEngine):
     """``PipelineEngine`` for a slice run: the loop, the loss closure, the first-stage and per-micro-batch inputs, the autocast, the aux
     scale and the optimizer step are the pipeline engine's; the schedule is :class:`slice_runner.SliceRunner` over the stage's chunks, with
     no pipeline communication. See the module docstring."""
+
+    _gap_note_logged = False  #: ``timing: replay``: the first replayed step has been said in the log
 
     def __init__(self, model, config=None, extension_points=None, sampler=None):
         super().__init__(model, config, extension_points, sampler)
@@ -382,6 +387,14 @@ class SliceEngine(PipelineEngine):
     # ------------------------------------------------------------------ the step
     def _build_runner(self, recording: Optional[Recording]) -> SliceRunner:
         cfg = self.slice_config
+        replay = None
+        if cfg.timing == "replay":
+            from primus.backends.diffusion.diffusers.distributed.action_record import (
+                RecordConfig,
+            )
+
+            # the costs are measured after the real run's own warm-up: step 1 of a GPU run carries lazy initialisation and first launches
+            replay = ReplayTiming(warmup_steps=RecordConfig.from_options().warmup_steps)
         return SliceRunner(
             cfg,
             self.module,
@@ -390,6 +403,7 @@ class SliceEngine(PipelineEngine):
             group=_one_rank_group(),
             recording=recording,
             chunks=getattr(self.module, CHUNKS_ATTR),
+            replay=replay,
         )
 
     def _run_schedule(self, micros) -> Dict[str, Any]:
@@ -418,6 +432,12 @@ class SliceEngine(PipelineEngine):
             kwarg_mbs = [{"shape": shape, **self._stage_extra(m)} for m in micros]
             with self._autocast():
                 result = self._runner.step(arg_mbs, kwarg_mbs)
+            if cfg.timing == "replay" and result.replayed and not self._gap_note_logged:
+                self._gap_note_logged = True
+                _log_rank_0(
+                    f"slice run (timing: replay): {len(result.gaps)} idle gaps of {sum(g for _, g, _ in result.gaps):.4f} s in total "
+                    "before this stage's receives, from the simulator and the action costs of the step after the warm-up"
+                )
             if self._records is not None:
                 self._records.end_schedule(result.times)
             if not self.owns_last_stage:

@@ -124,7 +124,7 @@ The trainer runs it for one configuration (see "The trainer's slice run" below);
           schedule: interleaved  # interleaved | zbv (zbv: V = 2) | 1f1b (V = 1)
           microbatches: 8
           neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (not supported yet: raises)
-          timing: free           # free | replay (not supported yet: raises)
+          timing: free           # free | replay (idle gaps from the schedule simulator before each receive)
           cp: 1                  # context-parallel degree: the carry is the CP-local shape
           dp_replicas: 1         # only 1 (a larger value raises: the replica emulation is not built yet)
 ```
@@ -140,6 +140,38 @@ The runner and the recorder call and patch members of torch's private `torch.dis
 parameters the runner passes; a torch that lacks one is refused with the member named. After a torch bump run the slice tests
 (`tests/unit_tests/backends/diffusion/diffusers/distributed/test_slice_*.py`), which compare the slice bitwise with a real pipeline.
 
+### `timing: replay` (the idle gaps of the real pipeline)
+
+`timing: free` runs the actions back to back, so an action that waits for a neighbour in the real pipeline starts at once. `timing:
+replay` puts the real pipeline's idle time back: before each action that receives (the forward of a stage whose previous stage is on
+another rank, the `I` or `B` of a stage whose next stage is) the stage waits the gap that the schedule simulator
+(`slice_runner.simulate_schedule`) gives for that action. The simulator runs torch's action lists of all `pp` ranks against each other with
+a cost for each `F`, `I`, `W` or `B` of each stage: a rank runs its actions in order and an action starts when the rank is free and its
+input has been sent (plus `p2p` seconds between ranks; the V turn inside a rank is immediate). Sends take no rank time and receives do not
+block, as in the real runtime. With uniform costs it gives the closed forms of `1f1b` (`(p - 1) / (M + p - 1)`) and of the interleaved
+schedule (`(p - 1) / V` of a stage's time on top of `M`), and with `lockstep=True` (one unit step per action, sends and receives included)
+it puts every action of every schedule, ZBV included, at the step of torch's own `_simulate_comms_compute`.
+
+Where the costs come from: the first `primus_diffusion_pp.record_warmup_steps` steps of the run (default 1: the steps the real run's
+records skip as well, because on a GPU the first step carries lazy initialisation and first launches) run without gaps and are not
+measured; the next step runs without gaps too and records the time of every action; the median per kind and stage (a stage this rank
+does not run costs the mean of the ones it does) is the cost table, and the steps after it wait the gaps. Pass
+`replay=ReplayTiming(costs=..., p2p=..., jitter=..., seed=..., warmup_steps=..., calibration_steps=...)` from code to give the costs of
+every stage, a message latency, a seeded spread or the number of steps to skip and to measure (`warmup_steps` is 0 there; the trainer
+passes `record_warmup_steps`). `SliceResult.gaps` lists the gap asked for and the time the wait took, per receiving action, and
+`SliceRunner.simulation` is the simulator's run. The gaps change no value (the numerics of `free` and `replay` are the same bits).
+
+On a CUDA device the gap is a busy wait on the current stream (`DeviceWaiter`: torch's own sleep op, `torch.cuda._sleep`, calibrated to
+cycles per second once per run with CUDA events), because the real stage idles in a receive that keeps the stream busy; a host sleep would
+only delay the next launch. On the CPU it is a host sleep (`HostWaiter`). The gap is placed before the receive. With the interleaved and
+ZBV schedules, whose action lists carry the gather as an action of its own, the stage's gather for the next action has been issued before
+the gap, so the all-gather overlaps the idle time as it does in the real pipeline. With `1f1b`, the only schedule the trainer's slice
+runs, FSDP gathers inside `F` and `B` (its hooks), after the gap: no gather overlaps the idle time, and the all-gather time is inside the
+action's own record.
+
+Tested on CPU (gloo) only: `DeviceWaiter` (the sleep op, its calibration and the wait on a stream) has run with fakes and has not run on a
+GPU, so it is not known that the device wait lasts the time asked for.
+
 ### The trainer's slice run
 
 With `parallelism.pp_size: 1` and `primus_diffusion_pp.virtual` set, the trainer plays pipeline rank `rank` of the emulated pipeline on
@@ -151,7 +183,7 @@ reads the samples and draws the noise rank `(k, s)` of the real run does. What i
 does not own the last stage logs `loss=nan` (no loss, not zero), and the global gradient norm is the recorded one of the step
 (`neighbours: replay`) or the stage's local norm (`neighbours: synthetic`, said once in the log).
 
-Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` for rank 0, `timing: free`, `cp: 1`, no tensor parallelism, no
+Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` for rank 0, `timing: free` or `replay`, `cp: 1`, no tensor parallelism, no
 hybrid sharding, `dp_replicas: 1`, activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
 export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.final_save`). `microbatches` must equal
 `training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".

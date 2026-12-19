@@ -100,12 +100,6 @@ def test_traffic_neighbours_are_not_supported_yet():
         sr.TrafficNeighbours()
 
 
-def test_timing_replay_refuses_for_now():
-    cfg = _cfg(timing="replay")
-    with pytest.raises(NotImplementedError, match="timing: replay"):
-        sr.SliceRunner(cfg, torch.nn.Module())
-
-
 def test_neighbours_traffic_refuses_at_the_runner():
     with pytest.raises(NotImplementedError, match="not supported yet"):
         sr.SliceRunner(_cfg(neighbours="traffic"), torch.nn.Module())
