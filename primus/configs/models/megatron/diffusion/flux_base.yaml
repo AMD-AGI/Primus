@@ -110,8 +110,11 @@ guidance_embed: false      # Set true to enable CFG embedding
 #     gradients into that backward (needs adaln_ln_modulate_single_pass_bwd and torch.compile; use_triton_ops
 #     must be false, and torch_compile.strategy must not be double_stack with transformer_engine, which does
 #     not compile the single blocks). Bit-identical to the separate add.
-#   The keys are refused with adaln_plain_ops: true and with torch_compile.fused_ln_modulate: false (when
-#   torch.compile is enabled), which run the plain ops.
+#   The keys are refused with adaln_plain_ops: true (the plain ops) and with torch_compile.fused_ln_modulate:
+#   false (when torch.compile is enabled; Primus's Triton modulate kernels): neither calls the fused op.
+#   AdaLN's fused LayerNorm + modulate is that Turbo op even with every key off: without it (the released
+#   rocm/primus v26.9 to v26.11 images ship a Turbo without it) AdaLN raises unless adaln_plain_ops: true runs
+#   the plain ops.
 adaln_ln_modulate_strided: false
 adaln_ln_modulate_single_pass_bwd: false
 adaln_ln_modulate_bwd_fused_sum: false

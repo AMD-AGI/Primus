@@ -254,7 +254,7 @@ class FluxConfig(BaseDiffusionConfig):
     torch_compile_replace_qk_rmsnorm: bool = False
     torch_compile_disable_inductor_cudagraphs: bool = True
     torch_compile_emulate_precision_casts: bool = True  # Preserve eager BF16 precision in Triton kernels
-    torch_compile_fused_ln_modulate: bool = True  # Use fused LN+modulate Triton kernel in AdaLN
+    torch_compile_fused_ln_modulate: bool = True  # Use Primus-Turbo's fused LN+modulate kernel in AdaLN
 
     def __post_init__(self):
         """Post-initialization processing."""
