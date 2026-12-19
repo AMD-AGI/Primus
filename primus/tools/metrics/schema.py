@@ -44,6 +44,9 @@ __all__ = [
     "PERF_TPS_TOKENS_PER_SEC_PER_GPU",
     "PERF_SAMPLES_PER_SEC_PER_GPU",
     "PERF_MAX_MEMORY_ALLOCATED_GB",
+    "PERF_PREFIX",
+    "SERIES_PREFIX",
+    "series_name",
     "METRIC_SCHEMA",
     "canonical_metrics",
 ]
@@ -57,6 +60,33 @@ PERF_THROUGHPUT_TFLOPS_PER_GPU = "perf/throughput_tflops_per_gpu"
 PERF_TPS_TOKENS_PER_SEC_PER_GPU = "perf/tps_tokens_per_sec_per_gpu"
 PERF_SAMPLES_PER_SEC_PER_GPU = "perf/samples_per_sec_per_gpu"
 PERF_MAX_MEMORY_ALLOCATED_GB = "perf/max_memory_allocated_gb"
+
+# Two namespaces, one meaning each: perf/* is a run's summary -- one point per
+# key, the number a benchmark table quotes -- and train/* is the per-step series
+# a live run emits. Keeping them apart is what lets a reader ask for a run's
+# headline figure and get a scalar rather than whichever step landed last.
+#
+# Note perf/ is NOT exclusively a summary prefix elsewhere in Primus: the
+# diffusion trainers and DLRM both publish per-step values under it. That is
+# precisely why the series here does not join it.
+PERF_PREFIX = "perf/"
+SERIES_PREFIX = "train/"
+
+
+def series_name(perf_name):
+    """The per-step series key matching a canonical ``perf/*`` summary key.
+
+    Derived rather than a second hand-written list, so the two namespaces cannot
+    drift apart or collide: a metric added to ``PERF_*`` gets its series name for
+    free, and every series key provably starts with ``SERIES_PREFIX``.
+
+    Only for quantities that exist in both forms. Training signals with no
+    summary counterpart -- loss, lr, grad norm -- are plain ``train/*`` names at
+    the point of use, matching what the other diffusion trainers already emit.
+    """
+    if not perf_name.startswith(PERF_PREFIX):
+        raise ValueError(f"not a canonical perf metric name: {perf_name!r}")
+    return SERIES_PREFIX + perf_name[len(PERF_PREFIX) :]
 
 
 # Per-backend record key -> canonical perf/* name. Consumers map through this table so
