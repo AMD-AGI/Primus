@@ -24,9 +24,9 @@ ring, `parallelism.sp_size`), `tp` tensor parallelism, `ep` expert parallelism, 
 linears / attention, `mx` MXFP8 / MXFP4 linears, `lora` PEFT LoRA, `varlen` packed variable-length batches,
 `reference_objective_profiles` the `wan_reference` objective profile (Wan 2.1 T2V only). A column with no `yes` row is a
 declared slot nobody fills yet. A `yes` in the `tp` column means the model declares a tensor-parallel plan, not that every use
-is supported: one TP configuration is supported and every other is experimental (see [tensor_parallel.md](tensor_parallel.md),
-"Support levels", for the rows, the opt-ins compile and sequence parallelism, and the refusals, which include `mx` linears
-under TP).
+is supported: TP 2 is supported for Wan 2.2 A14B, Flux and Qwen-Image in the configurations listed in
+[tensor_parallel.md](tensor_parallel.md), "Support levels", and every other TP use is experimental (that section also has the
+opt-ins compile and sequence parallelism, and the refusals, which include `mx` linears under TP).
 
 ## Features every model has (not capability-gated)
 
