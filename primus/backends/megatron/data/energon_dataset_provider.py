@@ -129,7 +129,11 @@ class EnergonDatasetProvider(DatasetProvider):
             )
             return None, None, None
 
-        require_restore = self._require_dataloader_restore(args)
+        # Under skip_train no training loader is built, so there is no loader
+        # position to restore and the restore key is not read: an evaluation-only
+        # run can reuse a training config that sets it.
+        skip_train = bool(getattr(args, "skip_train", False))
+        require_restore = False if skip_train else self._require_dataloader_restore(args)
         mp_context = getattr(args, "dataloader_mp_context", None)
         if mp_context is not None and mp_context != "fork":
             from primus.backends.megatron.patches.energon_fork_patches import (
@@ -167,7 +171,7 @@ class EnergonDatasetProvider(DatasetProvider):
         # Megatron drops the train iterator under --skip-train, so building one
         # is wasted work, and fatal for a dataset that holds only a validation
         # split, which is a legitimate shape for an evaluation-only run.
-        if getattr(args, "skip_train", False):
+        if skip_train:
             train_dataloader = None
             log_rank_0("skip_train is set: not creating a training dataset")
         else:
@@ -254,6 +258,11 @@ class EnergonDatasetProvider(DatasetProvider):
                 ]
                 log_rank_0(f"Created {len(valid_dataloaders)} validation dataloaders")
             except Exception as e:
+                # An evaluation-only run has nothing else to do, and a recipe that sized the
+                # evaluation in samples asked for that evaluation: for either, a broken
+                # validation split is an error, not a reason to finish having done nothing.
+                if skip_train or getattr(args, "eval_budget_samples", None) is not None:
+                    raise
                 log_rank_0("=" * 80)
                 log_rank_0("WARNING: Could not create validation dataloaders")
                 log_rank_0(f"Reason: {e}")

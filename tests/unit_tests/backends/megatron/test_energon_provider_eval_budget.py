@@ -12,6 +12,10 @@ check inside that block would turn a refused run into one that evaluates
 nothing and exits 0. The guards run ahead of it, and ahead of the rank gate:
 a refusal only some ranks raise leaves the rest waiting in a collective.
 
+A validation split that cannot be built degrades to "evaluation disabled" only
+for a training run that did not size its evaluation in samples; an
+evaluation-only run, or one that set ``eval_budget_samples``, fails.
+
 The last tests build the real validation loaders over a small Energon dataset,
 one simulated data-parallel rank at a time, and count which samples an
 evaluation actually reads.
@@ -94,6 +98,18 @@ def recording_energon(monkeypatch, stub_provider):
     return build
 
 
+@pytest.fixture
+def stub_training_loader(monkeypatch):
+    """The training side of create_dataloaders, for tests that run it with skip_train off."""
+    monkeypatch.setattr(provider_module, "get_train_dataset", lambda *args, **kwargs: "train_ds")
+    monkeypatch.setattr(provider_module, "get_savable_loader", lambda dataset, **kwargs: dataset)
+    monkeypatch.setattr(provider_module, "MegatronDataloaderWrapper", lambda loader, **kwargs: loader)
+
+
+def _no_validation_split(*args, **kwargs):
+    raise RuntimeError("no val split")
+
+
 class TestValidationSizing:
     def test_sized_from_the_evaluation_batch_shape(self, recording_energon):
         """The evaluation shape differs from the training one: 4 microbatches of 2 per rank."""
@@ -115,6 +131,23 @@ class TestValidationSizing:
         assert train is None
         assert valid is not None
 
+    def test_skip_train_does_not_require_a_dataloader_restore(self, recording_energon):
+        """The restore key concerns a training loader that is never built here."""
+        args = _args(skip_train=True, require_dataloader_restore=True, dataloader_save=None)
+
+        train, valid, _ = recording_energon(args)
+
+        assert train is None
+        assert valid is not None
+
+    def test_a_training_run_still_requires_dataloader_save_for_the_restore_key(
+        self, recording_energon, stub_training_loader
+    ):
+        args = _args(skip_train=False, require_dataloader_restore=True, dataloader_save=None)
+
+        with pytest.raises(RuntimeError, match="needs dataloader_save"):
+            recording_energon(args)
+
 
 class TestGuardsRunAheadOfTheSwallow:
     def test_a_worker_count_that_under_reads_is_refused_before_construction(self, recording_energon):
@@ -134,19 +167,38 @@ class TestGuardsRunAheadOfTheSwallow:
 
         assert recording_energon.calls["val"] == []
 
-    def test_a_construction_failure_is_still_swallowed(self, recording_energon, monkeypatch):
+    def test_a_construction_failure_is_still_swallowed(
+        self, recording_energon, stub_training_loader, monkeypatch
+    ):
         """A dataset with no validation split degrades rather than aborts, as before."""
-
-        def no_val_split(*args, **kwargs):
-            raise RuntimeError("no val split")
-
-        monkeypatch.setattr(provider_module, "get_val_datasets", no_val_split)
-        args = _args()
+        monkeypatch.setattr(provider_module, "get_val_datasets", _no_validation_split)
+        args = _args(skip_train=False)
 
         _, valid, _ = recording_energon(args)
 
         assert valid is None
         assert args.eval_iters == 0
+
+    def test_an_evaluation_only_run_fails_on_a_broken_validation_split(self, recording_energon, monkeypatch):
+        """Nothing else would run, so disabling evaluation would end a successful run that did nothing."""
+        monkeypatch.setattr(provider_module, "get_val_datasets", _no_validation_split)
+        args = _args(skip_train=True)
+
+        with pytest.raises(RuntimeError, match="no val split"):
+            recording_energon(args)
+
+        assert args.eval_iters == 3
+
+    def test_a_run_that_sizes_its_evaluation_in_samples_fails_on_a_broken_validation_split(
+        self, recording_energon, stub_training_loader, monkeypatch
+    ):
+        monkeypatch.setattr(provider_module, "get_val_datasets", _no_validation_split)
+        args = _args(skip_train=False, eval_budget_samples=24, eval_iters=3)
+
+        with pytest.raises(RuntimeError, match="no val split"):
+            recording_energon(args)
+
+        assert args.eval_iters == 3
 
 
 class TestGuardsRunOnEveryRank:
