@@ -219,6 +219,16 @@ grad_accum_group: 0
 # bit against add_ on the first use. No memory cost. Alone or together with grad_accum_group.
 grad_accum_batch_small: false
 
+# ===== FP8 output layer =====
+# Run the GPT output layer (LM head) in FP8 with fp8_recipe: tensorwise, as Megatron's
+# fp8_output_proj does for mxfp8: the head is built as TELMHeadColumnParallelLinear and its
+# forward, dgrad and wgrad GEMMs use per-tensor current scaling (TE 2.2 or later). Refused at start
+# unless: fp8 with fp8_recipe tensorwise, model_type gpt, untied embedding and output weights, and
+# none of defer_embedding_wgrad_compute, mtp_detach_heads, first_last_layers_bf16,
+# enable_fused_linear_ce.
+# Changes the numerics of the head: its output (the logits) and its dgrad and wgrad.
+fp8_output_proj_tensorwise: false
+
 # ===== MXFP4 Weight De-oscillation =====
 # Snap weight elements whose MXFP4-quantized value oscillates while the fp32
 # master barely moves (improves MXFP4 training convergence). Requires
