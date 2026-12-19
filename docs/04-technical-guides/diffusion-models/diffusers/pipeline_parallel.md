@@ -17,7 +17,7 @@ modules:
       training:
         gradient_accumulation_steps: 8   # the pipeline micro-batches M
       primus_diffusion_pp:
-        schedule: 1f1b          # 1f1b (default) | gpipe
+        schedule: 1f1b          # 1f1b (default) | gpipe | zbv | dualpipev (zbv and dualpipev need virtual_stages: 2)
         split: [10, 10, 10, 10] # blocks per stage; default: as even as possible
         stage_metadata: static  # static (default) | dynamic
 ```
@@ -39,7 +39,9 @@ the default rule, unchanged.
 | `prologue_cost` | `auto` or a number >= 0 | `auto` | With `balance: cost`: weight of the stage-0 embedders in block-equivalents (the mean block is 1). `auto` takes the model's own count. |
 | `epilogue_cost` | `auto` or a number >= 0 | `auto` | The same for the output layers on the last stage. |
 | `build` | `auto`, `meta`, `full` | `auto` | How a rank builds its model. `meta` (and `auto`, when the model and checkpoint allow it): the model is built on the `meta` device, the build hooks and the pipeline trim run on it, and only the stage's own parameters are allocated and filled afterwards, so a rank never holds the whole model (host or device). Random init is seeded per module name (and per global expert), so the weights are the same for every pipeline degree, split and expert-parallel degree; a pretrained load reads only the owned tensors of a local safetensors directory (and, for expert weights, the rank's rows and columns). A hub id that is in the local Hugging Face cache counts as a local directory. `auto` builds in full (with a warning) for any other hub id or a `.bin` checkpoint, `meta` refuses them. `full` is the whole-model build followed by the trim. Without pipeline parallelism the default build is unchanged (Nucleus keeps its legacy random init); an explicit `build: meta` at `pp_size: 1` opts into the same seeded per-module init, so a `pp_size: 1` run and a `pp_size: N` run can start from identical weights. Wan takes `model.config.arch` + `seed` for a random-init model; the Wan 2.2 A14B class builds in full. |
-| `virtual_stages` | `1`, `2` | `1` | Model chunks per rank. `1` is one stage per rank (the engine above). `2` cuts the blocks into `2 x pp_size` stages placed looped (stage `s` on rank `s % pp_size`, so every rank holds two chunks) and runs torch's interleaved 1F1B (see "Two chunks per rank"). Any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
+| `virtual_stages` | `1`, `2` | `1` | Model chunks per rank. `1` is one stage per rank (the engine above). `2` cuts the blocks into `2 x pp_size` stages: with `schedule: 1f1b` they are placed looped (stage `s` on rank `s % pp_size`, so every rank holds two chunks) and run under torch's interleaved 1F1B (see "Two chunks per rank"); with `schedule: zbv` or `dualpipev` they are placed as a V (see "Zero-bubble V and DualPipeV"). Any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
+| `schedule` | `1f1b`, `gpipe`, `zbv`, `dualpipev` | `1f1b` | The pipeline schedule. `zbv` (torch's `ScheduleZBVZeroBubble`) and `dualpipev` (torch's `ScheduleDualPipeV`) need `virtual_stages: 2`; with `virtual_stages: 2`, `1f1b` is the interleaved 1F1B and `gpipe` is refused. |
+| `overlap` | `sequential`, `threaded` | `sequential` | Only with `schedule: dualpipev`: how its overlapped forward-and-backward actions run. `sequential` is torch's own execution (the forward, then the backward). `threaded` runs the forward on the schedule thread and the backward on a second thread, with hooks around the expert-parallel all-to-alls that keep at most one thread inside a collective (see "Zero-bubble V and DualPipeV"). Setting it with another schedule is refused. |
 
 ```yaml
       parallelism:
@@ -220,7 +222,7 @@ export (`save_steps`, a final save, `primus_diffusion_export`), resuming from a 
 `training.output_dir` holds a complete `step_N`: set `checkpoint.resume: false` or use an empty directory), the recording keys (`record_pipeline`, `record_actions`,
 `record_warmup_steps`: the interleaved schedule does not attach the recorder yet) and an explicit
 `primus_diffusion_parallel.no_reshard_units` (its indices would apply to each chunk's own units, not to the model's; the perf
-policy's default is kept). A zero-bubble (ZBV) schedule is not a `schedule` value.
+policy's default is kept). The zero-bubble V and DualPipeV are `schedule` values of their own (next section).
 Every refusal of the one-chunk pipeline (context and tensor parallelism, `ddp` / `zero1`, quantized linears, LoRA, `dpo`,
 compile, validation sampling, `keep_*`, online data, `drop_last: false`) holds unchanged.
 
@@ -235,12 +237,75 @@ chunks that exchange with the same neighbour rank is what gloo cannot show. The 
 MI355X GPUs (the four `pp_size` 2 cases on 4 GPUs, the three `pp_size` 4 cases on 8 GPUs; no case runs on fewer than 4); the cases with the
 Nucleus-Image MoE, with ZeRO-2 and without a clip (`--cases all` beyond the GPU smoke) have not been run on a GPU.
 
+## Zero-bubble V and DualPipeV (`schedule: zbv`, `schedule: dualpipev`)
+
+Both schedules take `virtual_stages: 2` and place the `2 x pp_size` stages as a V: rank `r` holds stages `r` and
+`2 x pp_size - 1 - r` (torch's `style="v"` mapping), so rank 0 holds the first **and** the last stage and the two middle stages
+sit next to each other on the last rank (their activations are handed over inside the rank, without a send). The loss is computed
+on rank 0 and the step's outputs are broadcast from rank 0 (with the looped placement it is the last pipeline rank). The chunks,
+the FSDP2 roots, the static stage metadata and the setup line are those of "Two chunks per rank"; the identity line names the
+schedule (`zero-bubble V`, `DualPipeV, overlap sequential|threaded`).
+
+- `zbv` is torch's `ScheduleZBVZeroBubble`: each backward is split into an input-gradient half and a weight-gradient half, and the
+  weight halves fill the bubbles. It takes every `M >= 1` (tested at `M = 2` on `pp_size` 2, below `2 x pp_size`, and at `2 x pp_size`
+  and 8).
+- `dualpipev` is torch's `ScheduleDualPipeV`: the same V placement with a forward and a backward of two different stages overlapped
+  in one `OVERLAP_F_B` action. It needs `M >= 2 x pp_size`. With `overlap: sequential` torch runs the two halves of such an action one
+  after the other. With `overlap: threaded` the forward runs on the schedule thread (the engine's autocast and grad mode are
+  thread-local) and the backward on a second thread that is given the same autocast state, device and stream; the expert-parallel
+  modules bracket their dispatch and combine all-to-alls with four hook points (`A` before the counts exchange, `B` after the dispatch,
+  `C` before the combine, `D` after it; the expert-choice router has the same four around its two all-to-alls), and a barrier at each
+  hook pairs the forward's all-to-all with the backward's compute and the other way round, so at most one thread is inside a collective
+  and every expert-parallel rank issues its collectives in the same order whatever the relative speed of the threads. The coordination covers the smaller of the
+  two stages' MoE layer counts; a stage without an expert-parallel layer is not coordinated. The hooks are identities that exist in the
+  autograd graph only while the threaded step runs. The hook design follows TorchTitan's `dual_pipe_v.py` (BSD-3-Clause, attribution
+  in `pp_overlap.py`). The port differs from it in several places, all listed in the header of `pp_overlap.py`: the hooks are placed by
+  the expert-parallel modules and are in the graph only while the step runs; the backward thread keeps its own flag for "first hook"
+  (TorchTitan reads the forward thread's layer count, which a slow forward thread has not advanced yet); a failure on either thread is
+  re-raised on the schedule thread and releases the other; the FSDP unshard waits of both stages happen on the schedule thread; the
+  backward thread is given the schedule thread's autocast state and grad mode, and its device and stream; and a test-only delay seam.
+
+The setup report's `micro-batches in flight` column is the 1F1B bound (the number of stages minus the stage index); it is not computed for the V
+schedules, which hold a different number per stage.
+
+Each stage's weight gradients land in micro-batch order, as in the 1F1B (the test asserts it from torch's action lists, so a torch
+change fails loudly), which is what lets the gradients be bitwise equal to the one-chunk run's.
+
+Both schedules refuse, at setup: everything "Two chunks per rank" refuses, `virtual_stages` other than 2, activation checkpointing
+(TorchTitan refuses it with expert parallelism and DualPipeV; the zero-bubble V is held to the same rule in this version),
+`primus_diffusion_moe.expert_backend: grouped_mm` (the grouped GEMM's backward computes the input and the weight gradient in one
+call, so torch's input / weight split would run it twice; use `loop`), `dualpipev` with `M < 2 x pp_size`, `overlap` with any other
+schedule, and `primus_diffusion_parallel.reshard_after_forward: true` or `primus_diffusion_parallel.reshard_root_after_forward: true`
+in every `overlap` mode (torch's input / weight backward split reads a stage's parameters before FSDP2 re-gathers them, so the weight
+half of a resharded unit, or of a chunk root, which each chunk is, runs on sharded parameters and their gradients are lost or wrong:
+`zbv` leaves a stage without gradients, `dualpipev` gives every parameter a wrong one; the interleaved 1F1B, whose backward is whole,
+takes both; setup sees an explicit true, a value the policy resolves to true is refused when the schedule is built, an unset root value
+follows `reshard_after_forward` and `zero2` never reshards). Compile, context and tensor parallelism, quantized linears, LoRA, checkpoints and exports and the recording
+keys are refused as for two chunks.
+
+CPU evidence (gloo, fp32, `test_pp_dualpipev_unit.py`, `test_pp_dualpipev_cpu.py`): against the one-chunk 1F1B engine on the same
+seeded model and data, tiny Wan (`pp_size` 2 and 4) and tiny Nucleus with the token-choice and expert-choice routers (EP 2, a MoE
+block on every stage, and a layout with a dense-only stage), FSDP2 zero3 shard 2, `M` of `2 x pp_size` and 8 (and `M = 2` for `zbv` on
+`pp_size` 2): the executed action list of every rank equals the list torch lowered for the schedule; at step 0 the loss, the
+micro-batch losses, every gradient shard and the aux values are bitwise equal, and the token-choice loads and the bias are bitwise
+equal at every step; the clip norm and the parameters after three AdamW steps agree to within 1e-6 (the V placement groups the
+clip norm's squared-norm partial sums differently, so where the clip is active later steps agree to within rel 4.7e-8 for the
+loss and 1.3e-7 for the aux values, not bitwise); without a clip, or while it is inactive, every value but the reported clip norm itself is bitwise equal at every step
+(tested with the clip off for Wan and for token-choice Nucleus with a MoE block on every stage); the threaded run equals the
+sequential one bit for bit on every step; and under bf16 autocast with seeded delays at
+random hook points of either thread (20 patterns) the expert-parallel collective logs of the peers are equal, nothing hangs and the
+values are the sequential run's. With the engine's refusal of resharded chunks switched off in a test-only path (`wan_pp2_reshard_units`,
+`wan_pp2_reshard_root`), `dualpipev` still gives every parameter a gradient, so the presence check passes, but a wrong one (relative error up to
+0.87 against the one-chunk run with `reshard_after_forward: true`, 0.41 in the chunk root's own parameters with only
+`reshard_root_after_forward: true`) and the gradient comparison fails; `zbv` loses gradients. No GPU run is recorded here: the backward
+thread's device and stream adoption is not exercised on CPU.
+
 ## Refusals (at setup)
 
 A model without the `pp` capability, context parallelism, tensor parallelism, `sharding: ddp` or `zero1`, quantized linears or the
 fp8 attention backend, LoRA, the `dpo` objective, explicit `primus_diffusion_compile.enable: true`, in-loop validation sampling,
 explicit sync-free or folded clipping, `keep_*` selective activation checkpointing,
-`data.source: online`, `primus_diffusion_data.drop_last: false`, `1f1b` with fewer micro-batches than stages, an impossible layout (see above), and what `virtual_stages: 2` does not take (see "Two chunks per rank"). The loop needs
+`data.source: online`, `primus_diffusion_data.drop_last: false`, `1f1b` with fewer micro-batches than stages, an impossible layout (see above), and what `virtual_stages: 2` and the `zbv` / `dualpipev` schedules do not take (see "Two chunks per rank" and "Zero-bubble V and DualPipeV"). The loop needs
 one latent shape per run (the stage metadata is fixed at the first step). Sampling, RL and frozen roles are not available under
 PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-parallel size.
 
@@ -258,4 +323,6 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | The two-chunk worker cases beyond the Wan GPU smoke (the Nucleus-Image MoE, ZeRO-2 and no-clip cases) | not run on a GPU at this revision |
 | Slice runner with replayed neighbours against a real PP4 x V2 pipeline (interleaved and ZBV; tiny Wan and token-choice Nucleus MoE): action order, parameter gradients, losses and gate statistics bitwise equal on every virtual rank | tested on CPU (gloo) |
 | The trainer's slice run (`primus_diffusion_pp.virtual`, pp 2 x shard 2 real pipeline, tiny Wan and token-choice Nucleus MoE at EP 1 and 2, with and without activation checkpointing): gradient shards, losses, token-choice statistics, bias and every parameter after the optimizer step bitwise equal to the real rank's at every step of a 3-step run (each step replays the real step with its number); per-action records of both | tested on CPU (gloo) |
+| Zero-bubble V and DualPipeV (sequential and threaded overlap) against the one-chunk engine (tiny Wan pp 2 and 4; token-choice and expert-choice Nucleus, EP 2): action lists; step 0: losses, gradients and aux values bitwise; loads and bias bitwise at every step; later steps and the parameters within 1e-6 where the clip is active (the clip norm's partial sums regroup), bitwise at every step without a clip (the reported clip norm itself within 1e-6); threaded bitwise equal to sequential; forced interleave of the two threads (20 seeded delay patterns, bf16 autocast) | tested on CPU (gloo) |
+| Resharded chunks under the V schedules (`reshard_after_forward: true`, `reshard_root_after_forward: true`; refused; tiny Wan pp 2, refusal switched off in the test): the gradient comparison against the one-chunk engine fails where the presence check passes | tested on CPU (gloo) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
