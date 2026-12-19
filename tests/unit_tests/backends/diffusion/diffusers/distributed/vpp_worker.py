@@ -28,8 +28,15 @@ compared with the one-process gradient accumulation of ``pp_worker._reference`` 
 ``python -m ...vpp_worker --device cuda [CASE ...]`` runs the cases on NCCL / RCCL, fp32 with TF32 off, one GPU per rank (a case needs as
 many GPUs as its ``world``; one that needs more is skipped and named). ``--cases gpu-smoke`` (the default) is the Wan cases, ``all`` every
 case. Meant for GPU; not run at this revision (the unit tests run it on gloo / CPU only).
+
+The ``*_compile_*`` cases run both engines with ``primus_diffusion_compile`` (``fullgraph: true``; ``compile`` names the backend): the same
+comparison, between two compiled runs (each run starts from a fresh dynamo state). Each run also records dynamo's graph count after every
+step, its graph breaks and the graph delta of the metadata dry run: the one-chunk and the two-chunk run hold one graph per block class
+(both chunks of a rank share one cache), flat over the steps, no break, and the dry run adds none. ``bwd_thread`` runs every backward (and,
+with activation checkpointing, the recompute of the blocks) on a fresh thread, as the autograd device thread does on a GPU.
 """
 
+import contextlib
 import json
 import os
 import sys
@@ -41,6 +48,9 @@ import torch
 import torch.distributed as dist
 
 from tests.unit_tests.backends.diffusion.diffusers.distributed import ep_worker as ew
+from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+    pp_compile_worker as pcw,
+)
 from tests.unit_tests.backends.diffusion.diffusers.distributed import pp_worker as pw
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
 
@@ -81,6 +91,18 @@ CASES = {
     "nuc_ec_pp2": dict(model="nucleus", world=4, pp=2, ep=2, M=8, router="expert_choice"),
     # the smallest M the interleaved schedule takes: no one-chunk reference, compared with the one-process run
     "wan_pp2_m1": dict(model="wan", world=4, pp=2, M=1, single=True),
+    # per-block compile in both engines: the same comparison between two compiled runs, and one graph per block class
+    "wan_pp2_compile_aot": dict(model="wan", world=4, pp=2, M=8, compile="aot_eager"),
+    "wan_pp2_compile_inductor": dict(model="wan", world=4, pp=2, M=8, compile="inductor"),
+    "wan_pp4_compile_aot": dict(model="wan", world=8, pp=4, M=8, layers=8, compile="aot_eager"),
+    "wan_pp2_compile_noclip": dict(model="wan", world=4, pp=2, M=8, compile="aot_eager", noclip=True),
+    # activation checkpointing with every backward on a fresh thread: no recompile
+    "wan_pp2_ac_thread_compile_aot": dict(
+        model="wan", world=4, pp=2, M=8, compile="aot_eager", ac=True, bwd_thread=True
+    ),
+    "wan_pp2_ac_thread_compile_inductor": dict(
+        model="wan", world=4, pp=2, M=8, compile="inductor", ac=True, bwd_thread=True
+    ),
 }
 _DEVICE = "cpu"  #: set per worker process by ``run`` ("cpu": gloo, "cuda": nccl / RCCL)
 #: what ``--device cuda`` runs by default: the Wan cases (pp 2 on 4 GPUs, pp 4 on 8)
@@ -174,6 +196,8 @@ def _load_options(spec, virtual):
         "primus_diffusion_attention": {"backend": "sdpa"},
         "primus_diffusion_pp": pp_opts,
     }
+    if spec.get("compile"):
+        sections["primus_diffusion_compile"] = {"enable": True, "backend": spec["compile"], "fullgraph": True}
     nucleus = spec["model"] == "nucleus"
     if nucleus:
         sections["primus_diffusion_moe"] = {
@@ -257,6 +281,9 @@ def _arm(spec, pm, virtual, trace=False):
         FlowMatchingObjective,
     )
 
+    compiled = bool(spec.get("compile"))
+    if compiled:
+        pcw._fresh_dynamo()  # each run counts its own graphs
     set_parallel_mesh(pm)
     _load_options(spec, virtual)
     cls = engine_class(PpConfig.from_options())
@@ -264,6 +291,21 @@ def _arm(spec, pm, virtual, trace=False):
         _module(spec), EngineConfig(lr=LR, max_grad_norm=_clip(spec), device=_DEVICE, optimizer_impl="torch")
     )
     eng.initialize()
+    dry = []
+    if compiled:
+        units = pcw._compiled_units(eng)
+        assert units and all(
+            getattr(u, "_compiled_call_impl", None) is not None for u in units
+        ), "the compile hook did not run"
+        real_meta = eng._static_chunk_metadata if virtual > 1 else eng._static_metadata
+
+        def spy(*args, **kwargs):  # the graph delta of the metadata dry run
+            before = pcw._graph_state()[0]
+            out = real_meta(*args, **kwargs)
+            dry.append(pcw._graph_state()[0] - before)
+            return out
+
+        setattr(eng, "_static_chunk_metadata" if virtual > 1 else "_static_metadata", spy)
     M, dp = spec["M"], pm.dp_size
     tc = spec["model"] == "nucleus" and spec["router"] == "token_choice"
     gates = _gates(eng.module) if tc else {}
@@ -275,8 +317,11 @@ def _arm(spec, pm, virtual, trace=False):
     gen = torch.Generator().manual_seed(SEED + pm.dp_rank)
     eng.bind_pipeline(obj, gen, M)
     rec = dict(loss=[], norm=[], micro0=None, grads0=None, loads=[], bias=[], actions=None, expected=None)
+    rec.update(graphs=[], dry=dry, breaks={})
     tracer = _Trace() if trace else None
+    bwd = pcw.backward_on_a_worker_thread() if spec.get("bwd_thread") else contextlib.nullcontext()
     try:
+        bwd.__enter__()
         if tracer:
             tracer.__enter__()
         for step in range(STEPS):
@@ -321,9 +366,14 @@ def _arm(spec, pm, virtual, trace=False):
                     }
                 )
             rec["loss"].append(total)
+            if compiled:
+                rec["graphs"].append(pcw._graph_state()[0])
     finally:
         if tracer:
             tracer.__exit__(None, None, None)
+        bwd.__exit__(None, None, None)
+    if compiled:
+        rec["breaks"] = pcw._graph_state()[1]
     stage_rank = dist.get_rank() % pm.dims.stage_size
     rec["params"] = {(_name(n), stage_rank): _local(p) for n, p in eng.module.named_parameters()}
     if trace:
@@ -453,6 +503,17 @@ def _compare(v1, v2, tc, noclip=False):
             if set(b1) != set(b2) or any(not torch.equal(b1[k], b2[k]) for k in b1):
                 found.append(("bias", f"step {step}", 0.0))
         stats["loads_gates"] = len({k[0] for k in l1})
+    # compile: one graph per block class (both chunks of a rank share one cache), flat over the steps, no graph break, and the metadata
+    # dry run compiles nothing, in the one-chunk and the two-chunk run alike
+    for name, recs in (("one-chunk", v1), ("two-chunk", v2)):
+        for r in recs:
+            if r["graphs"] and r["graphs"] != [pcw.BLOCK_CLASSES] * STEPS:
+                found.append(("graphs", f"{name} graphs after each step {r['graphs']}", 0.0))
+            if r["breaks"]:
+                found.append(("graph_break", f"{name} {r['breaks']}", 0.0))
+            if r["graphs"] and r["dry"] != [0]:
+                found.append(("dry_run", f"{name} compiled {r['dry']} graph(s)", 0.0))
+    stats["graphs"] = v2[0]["graphs"]
     # the action lists
     ok_lowered, ok_bare, n_actions = True, True, 0
     for r in v2:
