@@ -126,7 +126,7 @@ The trainer runs it for one configuration (see "The trainer's slice run" below);
           neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (real-size point-to-point between the two ranks of a pair)
           timing: free           # free | replay (idle gaps from the schedule simulator before each receive)
           cp: 1                  # context-parallel degree: the carry is the CP-local shape
-          dp_replicas: 1         # only 1 (a larger value raises: the replica emulation is not built yet)
+          dp_replicas: 1         # R > 1: all-reduce the replicate buffers of hybrid sharding at the end of each step (nothing held between steps)
 ```
 
 `synthetic` hands the stage a seeded carry of the exact shape and a seeded gradient and drops what it sends; `replay` uses the
@@ -193,6 +193,39 @@ action's own record.
 Tested on CPU (gloo) only: `DeviceWaiter` (the sleep op, its calibration and the wait on a stream) has run with fakes and has not run on a
 GPU, so it is not known that the device wait lasts the time asked for.
 
+### `dp_replicas` (the data-parallel replicas of hybrid sharding)
+
+A slice has one data-parallel replica; the real run, with hybrid sharding (`parallelism.dp_replicate: R`), has R. FSDP2 reduce-scatters
+the gradient of each of its parameter groups over the shard group and then all-reduces the scattered gradient over the replicate group,
+**in place** on the reduce-scatter output: the group's padded shard in the reduce dtype (`float32` by default), the tensor that backs the
+sharded gradients (each `.grad` is a view of it when the reduce dtype is the gradient's dtype). So a real HSDP rank holds no buffer beside
+its gradients, and at the same shard size it holds what the slice holds at `dp_replicas: 1`. A group whose parameters got no gradient does
+not reduce.
+
+With `dp_replicas: R` (R > 1) the slice, at the end of every step, all-reduces what the replicate group would all-reduce: one buffer per
+FSDP2 parameter group that has a parameter with a gradient, with that group's padded-shard size and reduce dtype, over the slice's world
+(the stage's world in the trainer; `replicate_group=` of `SliceRunner` from code). The all-reduces run one after the other through **one
+scratch tensor** of the largest group's bytes, allocated inside the call and freed at its end: **nothing is held between steps**, the same
+operations and bytes cross the links as in the real run, and the memory after a step equals the memory at `dp_replicas: 1`. No gradient,
+loss or parameter changes (bitwise equal to `dp_replicas: 1`). `SliceResult.replicate` gives `groups` (the all-reduces), `ops`, `bytes` (the
+payload of the step), `scratch_bytes` (the transient peak), `resident_bytes` (0: what the call leaves allocated; on a CUDA device the
+allocator's own count of it) and `seconds` of the all-reduces (CUDA events on a device), and the trainer logs the first step once. The payload
+does not depend on R: a ring all-reduce over R ranks moves `2 (R - 1) / R` of it per rank and the emulation's ring is over the slice's world,
+so the difference to the real replicate group's time (for example one over the NIC) is added by the projection, not measured. The
+all-reduces are issued after the last action, so they are not overlapped with the stage's compute as a real replicate all-reduce is (which
+starts when a stage's last backward ends).
+
+Refused, because the slice would report less than a real rank holds or counts: a group whose reduce dtype is not its gradient's dtype
+(`reduce_dtype: bfloat16` with float32 master parameters: a real rank keeps the bfloat16 reduce output until the backward ends, next to the
+gradient), and a chunk that has trainable parameters and ran a backward but got no gradient in any of its groups (the gradient went missing, so a
+count of its all-reduce would be short; the message names the stage). Every chunk must be an FSDP2 root; the trainer's slice already is. It is not hybrid sharding itself:
+`parallelism.dp_replicate > 1` is still refused for a slice.
+
+Tested on CPU (gloo) only: the all-reduce on RCCL and the CUDA allocator's count of the memory (`resident_bytes`) have not run on a GPU.
+The ZBV test cases shard with `reshard_after_forward: false` (with `true` the slice runner refuses the schedule when it is made, see the
+`zbv` note above; the test makes one with `true` and checks the refusal) and compare every parameter's gradient of the slice with the real
+rank's.
+
 ### The trainer's slice run
 
 With `parallelism.pp_size: 1` and `primus_diffusion_pp.virtual` set, the trainer plays pipeline rank `rank` of the emulated pipeline on
@@ -205,7 +238,7 @@ does not own the last stage logs `loss=nan` (no loss, not zero), and the global 
 (`neighbours: replay`) or the stage's local norm (`neighbours: synthetic`, said once in the log).
 
 Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` or `traffic` for rank 0, `timing: free` or `replay`, `cp: 1`, no tensor parallelism, no
-hybrid sharding, `dp_replicas: 1`, activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
+hybrid sharding (`dp_replicas` emulates it), activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
 export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.final_save`). `microbatches` must equal
 `training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".
 
