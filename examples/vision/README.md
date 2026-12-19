@@ -56,9 +56,10 @@ python3 examples/vision/convert_vggt_to_worldmirror.py \
 ```
 
 Point `PRETRAINED_PATH` at the converted file. The trainer prints
-`loaded N/M WorldMirror tensors` at start-up. Without `PRETRAINED_PATH`, stage 1
-starts from the published `tencent/HunyuanWorld-Mirror` weights instead, which
-is a fine-tune of the final model rather than the paper recipe.
+`loaded N/M WorldMirror tensors` at start-up. `PRETRAINED_PATH` has no default: the
+published `tencent/HunyuanWorld-Mirror` weights are already fully trained, so a run from them
+(a fine-tune of the final model, not the paper recipe) must name them, and `random` starts from
+random weights.
 
 ```bash
 PRETRAINED_PATH=/path/to/vggt_as_worldmirror.safetensors \
@@ -196,7 +197,7 @@ python3 examples/vision/convert_vggt_to_worldmirror.py \
 **Step 3. Check the whole flow with a short run** (20 steps per stage):
 
 ```bash
-SEED=1 STAGE1_STEPS=20 STAGE2_STEPS=20 \
+STAGE1_STEPS=20 STAGE2_STEPS=20 \
 HYPERSIM_TRAIN_DIR=/data/hypersim_sub20/split/train \
 HYPERSIM_VAL_DIR=/data/hypersim_sub20/split/val \
 PRETRAINED_PATH=/data/vggt_as_worldmirror.safetensors \
@@ -206,7 +207,7 @@ bash examples/vision/benchmark/run_worldmirror_benchmark.sh
 ```
 
 **Step 4. Run the benchmark** with the same command and without `STAGE1_STEPS`
-and `STAGE2_STEPS` (defaults 1500 and 400). Change `SEED` and `OUT` for each seed.
+and `STAGE2_STEPS` (defaults 1500 and 400). Each run draws a random seed; change `OUT` for each run.
 
 **What the run script does:**
 

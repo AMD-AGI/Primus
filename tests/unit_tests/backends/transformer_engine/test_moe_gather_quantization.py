@@ -18,7 +18,6 @@ moe_gather = pytest.importorskip(
 )
 
 __import__("transformer_engine.pytorch")  # Register the TE binary extension first.
-from primus_turbo.flydsl.quantization import mxfp4_quant_kernel
 from primus_turbo.pytorch.core.low_precision import Float4QuantConfig
 from primus_turbo.pytorch.ops.grouped_mlp_fp4 import grouped_mlp_fp4
 
@@ -26,6 +25,33 @@ from primus.backends.transformer_engine.pytorch.permutation import (
     moe_permute_with_probs,
     moe_unpermute,
 )
+
+# Primus-Turbo #750 moved the MXFP4 stochastic-rounding counter from the FlyDSL module's
+# Python list `_SR_COUNTER` into the C++ extension (`set_sr_seed` / `sr_next_seed`).
+# Primus CI pins a Turbo commit from before that change while newer images ship the new
+# API, so support both.
+try:
+    from primus_turbo.pytorch.ops.quantization import set_sr_seed
+except ImportError:
+    from primus_turbo.flydsl.quantization import mxfp4_quant_kernel
+
+    def set_sr_seed(seed):
+        mxfp4_quant_kernel._SR_COUNTER[0] = seed
+
+    def sr_next_seed():
+        return mxfp4_quant_kernel._SR_COUNTER[0]
+
+    def sr_saved_seed():
+        return mxfp4_quant_kernel._SR_COUNTER[0]
+
+else:
+
+    def sr_next_seed():
+        return int(torch.ops.primus_turbo_cpp_extension.sr_next_seed())
+
+    def sr_saved_seed():
+        # The C++ counter has no getter for the base seed; 0 resets it.
+        return 0
 
 
 class Identity(torch.autograd.Function):
@@ -73,10 +99,10 @@ def test_gather_fusions_preserve_outputs_and_all_gradients(monkeypatch, tokens, 
     data[1][1::11] = -0.0
     upstream = torch.randn(tokens, 2880, dtype=torch.bfloat16, device="cuda") * 0.1
     reference = None
-    saved_counter = mxfp4_quant_kernel._SR_COUNTER[0]
+    saved_seed = sr_saved_seed()
     try:
         for forward, backward in [(0, 0), (1, 0), (1, 1)]:
-            mxfp4_quant_kernel._SR_COUNTER[0] = 9555
+            set_sr_seed(9555)
             gathers.clear()
             x, probs, w1, w2 = [value.detach().clone().requires_grad_() for value in data]
             packed, pp, rowmap = moe_permute_with_probs(
@@ -108,7 +134,7 @@ def test_gather_fusions_preserve_outputs_and_all_gradients(monkeypatch, tokens, 
             actual = [restored.detach().clone()] + [
                 value.grad.detach().clone() for value in (x, probs, w1, w2)
             ]
-            counter = mxfp4_quant_kernel._SR_COUNTER[0]
+            counter = sr_next_seed()
             if reference is None:
                 reference = (actual, counter)
             else:
@@ -122,7 +148,7 @@ def test_gather_fusions_preserve_outputs_and_all_gradients(monkeypatch, tokens, 
                 assert gathers["materialized"] == 0
             del x, probs, w1, w2, packed, pp, rowmap, out, restored, actual
     finally:
-        mxfp4_quant_kernel._SR_COUNTER[0] = saved_counter
+        set_sr_seed(saved_seed)
         gc.collect()
         torch.cuda.empty_cache()
 
