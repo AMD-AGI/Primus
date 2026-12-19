@@ -252,17 +252,18 @@ def _select_wgrad_mode(fuse_wgrad: bool, overwrite_allowed: bool, weight: torch.
     weight.grad_added_to_main_grad = True
     if not overwrite_allowed or not _one_microbatch_per_step():
         return WGRAD_ACCUMULATE
+    if main_grad.dtype != torch.bfloat16 or not main_grad.is_contiguous():
+        return WGRAD_ACCUMULATE
     if already_claimed:
         # One microbatch, yet the weight already contributed this step: it is used twice
         # (shared weight). The earlier use was already given the beta=0 store, which would
-        # run last in the backward and erase this use's gradient.
+        # run last in the backward and erase this use's gradient. Only a use that would get
+        # the beta=0 store raises: a main_grad that is accumulated into takes both uses.
         raise RuntimeError(
             "An MXFP6 linear weight was used twice in one training step with "
             "mxfp6_fused_wgrad_accum / gradient_accumulation_fusion. Its beta=0 weight-gradient "
             "store would overwrite the other use's gradient; turn the fusion off for this model."
         )
-    if main_grad.dtype != torch.bfloat16 or not main_grad.is_contiguous():
-        return WGRAD_ACCUMULATE
     return WGRAD_OVERWRITE
 
 
@@ -469,12 +470,14 @@ def _pack(x: torch.Tensor, grad_enabled: bool, row_layout: str = AITER, col_layo
 
 
 def _pack_grad(grad_2d: torch.Tensor, want_col_sum: bool, row_layout: str = AITER, col_layout: str = AITER):
-    """Dual pack of a gradient, plus its column sums (a bias gradient) when asked.
+    """Dual pack of a gradient, plus its column sums (a bias gradient) when asked: always
+    ``(row, row_scale, col, col_scale, col_sum)``, with ``col_sum`` None when not asked.
 
     The fused packer with the identity prologue writes the same packs as the dual packer.
     """
     if not want_col_sum:
-        return (*quantize_mxfp6_dual(grad_2d, row_layout, col_layout), None)
+        row, row_s, col, col_s = quantize_mxfp6_dual(grad_2d, row_layout, col_layout)
+        return row, row_s, col, col_s, None
     row, row_s, col, col_s, col_sum = quantize_mxfp6_fused_dual(
         grad_2d, None, None, MXFP6Prologue.IDENTITY, True, row_layout, col_layout
     )
