@@ -26,8 +26,12 @@ recording is an error.
 ``record_warmup_steps`` steps (default 1, the real run's own warm-up) run without gaps and are not measured, the next step runs without
 gaps and measures the per-action costs, and the steps after it wait the simulator's gap before each receive. The gaps change no value.
 
-Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay`` or ``synthetic``
-(``synthetic`` only for the rank that owns stage 0), ``timing: free`` or ``replay``, no context or tensor parallelism, no hybrid sharding,
+``neighbours: traffic`` is ``synthetic`` plus the real point-to-point traffic of the pipeline's messages between the ranks of a pair
+(ranks ``2j`` and ``2j + 1`` of the slice's world, a communicator of its own): the same bytes, dtypes and counts the real rank sends and
+receives, and the same values as ``synthetic``.
+
+Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay``, ``synthetic`` or
+``traffic`` (``synthetic`` and ``traffic`` only for the rank that owns stage 0; ``traffic`` needs an even world), ``timing: free`` or ``replay``, no context or tensor parallelism, no hybrid sharding,
 ``dp_replicas: 1``, activation checkpointing off or full, expert parallelism off or token-choice.
 """
 
@@ -119,8 +123,6 @@ def validate_slice(
         refuse(f"V: {cfg.V} (more than one chunk per rank)")
     if cfg.schedule != "1f1b":
         refuse(f"schedule: {cfg.schedule} (the trainer runs the 1f1b schedule)")
-    if cfg.neighbours == "traffic":
-        refuse("neighbours: traffic")
     if cfg.neighbours == "replay":
         if cfg.replay_path is None:
             raise ValueError(
@@ -131,9 +133,9 @@ def validate_slice(
                 f"{where}.neighbours.path {cfg.replay_path!r} needs {{step}}: the slice replays the recording of the real run's "
                 "own step at every step (the real run's record_pipeline path has it too)"
             )
-    if cfg.neighbours == "synthetic" and cfg.rank != 0:
+    if cfg.neighbours in ("synthetic", "traffic") and cfg.rank != 0:
         refuse(
-            f"neighbours: synthetic for rank {cfg.rank} (it needs the carry shapes of a recording; use neighbours: replay)"
+            f"neighbours: {cfg.neighbours} for rank {cfg.rank} (it needs the carry shapes of a recording; use neighbours: replay)"
         )
     if cfg.cp != 1 or cp > 1:
         refuse(f"context parallelism (virtual cp {cfg.cp}, parallelism.sp_size {cp})")
@@ -238,6 +240,24 @@ class SliceShardBuildHook:
 
 
 # --------------------------------------------------------------------------------------------- the engine
+
+
+def _pair_group():
+    """The process group of this rank's pair: ranks ``2j`` and ``2j + 1`` of the world (collective: every rank makes every pair's group)."""
+    import torch.distributed as dist
+
+    world = dist.get_world_size()
+    if world % 2:
+        raise ValueError(
+            f"{SECTION}.{VIRTUAL_KEY}.neighbours: traffic pairs the ranks of the slice's world (2j with 2j + 1), which needs an "
+            f"even number of ranks, got {world}"
+        )
+    mine = None
+    for first in range(0, world, 2):
+        group = dist.new_group([first, first + 1])
+        if dist.get_rank() in (first, first + 1):
+            mine = group
+    return mine
 
 
 def _one_rank_group():
@@ -404,6 +424,7 @@ class SliceEngine(PipelineEngine):
             recording=recording,
             chunks=getattr(self.module, CHUNKS_ATTR),
             replay=replay,
+            traffic_group=_pair_group() if cfg.neighbours == "traffic" else None,
         )
 
     def _run_schedule(self, micros) -> Dict[str, Any]:
@@ -464,7 +485,7 @@ class SliceEngine(PipelineEngine):
         if not self._norm_note_logged:
             self._norm_note_logged = True
             _log_rank_0(
-                "slice run (neighbours: synthetic): the gradient clip uses this stage's local gradient norm; the real pipeline's "
-                "global norm is not available (neighbours: replay clips with the recorded one)"
+                f"slice run (neighbours: {self.slice_config.neighbours}): the gradient clip uses this stage's local gradient norm; the "
+                "real pipeline's global norm is not available (neighbours: replay clips with the recorded one)"
             )
         return sq
