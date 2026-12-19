@@ -98,6 +98,7 @@ options.declare(
     "stage_metadata",  # "static" (default: shapes from a no-grad dry run) | "dynamic" (torch infers them at the first step)
     "virtual_stages",  # model chunks per rank: 1 (default) or 2 (torch's interleaved 1F1B, zbv or dualpipev, see pp_virtual.py)
     "overlap",  # schedule: dualpipev only. "sequential" (default: torch's own OVERLAP_F_B, forward then backward) | "threaded" (a forward and a backward thread, see pp_overlap.py)
+    "defer_wgrad",  # false (default) | true: zbv / dualpipev with expert_backend: grouped_mm: the experts' weight gradient is computed in the W step (see wgrad_store.py)
     "first_stage_blocks",  # blocks on stage 0 (the rest is balanced over the other stages)
     "last_stage_blocks",  # blocks on the last stage
     "balance",  # "even" (default) | "cost" (balance the forward FLOPs of the stages)
@@ -114,6 +115,7 @@ LAYOUT_KEYS = (
     "split",
     "virtual_stages",
     "overlap",
+    "defer_wgrad",
     "first_stage_blocks",
     "last_stage_blocks",
     "balance",
@@ -157,6 +159,9 @@ class PpConfig:
     overlap: str = (
         "sequential"  #: ``dualpipev``'s OVERLAP_F_B: torch's sequential run or the threaded callback (``pp_overlap.py``)
     )
+    defer_wgrad: bool = (
+        False  #: the grouped GEMM experts' weight gradients are computed in the W step (``wgrad_store.py``)
+    )
 
     @classmethod
     def from_options(cls) -> "PpConfig":
@@ -196,6 +201,7 @@ class PpConfig:
         overlap = options.string(f"{SECTION}.overlap", "sequential").lower()
         if overlap not in OVERLAPS:
             raise ValueError(f"{SECTION}.overlap must be one of {OVERLAPS}, got {overlap!r}")
+        defer_wgrad = options.flag(f"{SECTION}.defer_wgrad", False)
         return cls(
             schedule,
             split,
@@ -207,6 +213,7 @@ class PpConfig:
             costs[0],
             costs[1],
             overlap,
+            defer_wgrad,
         )
 
 
@@ -399,6 +406,11 @@ def validate_pp(
         raise ValueError(
             f"{SECTION}.overlap is the OVERLAP_F_B of {SECTION}.schedule: dualpipev (the other schedules have no overlapped "
             f"forward and backward), got schedule {cfg.schedule}"
+        )
+    if cfg.defer_wgrad and cfg.schedule not in V_SCHEDULES:
+        raise ValueError(
+            f"{SECTION}.defer_wgrad: true needs {SECTION}.schedule: zbv or dualpipev (the schedules with a stage backward that "
+            f"computes the weight gradient apart from the input gradient), got schedule {cfg.schedule}"
         )
     if cp > 1:
         raise ValueError(
@@ -621,6 +633,8 @@ def pipeline_identity_line(pp: int, cfg: PpConfig, world: Optional[int] = None) 
         cfg.schedule,
         "interleaved 1f1b" if cfg.virtual_stages > 1 and cfg.schedule == "1f1b" else cfg.schedule,
     )
+    if cfg.defer_wgrad:
+        schedule += ", expert weight gradients in the W step"
     world_part = "" if world is None else f" world {world}"
     return (
         f"pipeline identity: pp_size {pp} virtual_stages {cfg.virtual_stages} stages {pp * cfg.virtual_stages} "
