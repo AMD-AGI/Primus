@@ -236,10 +236,14 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
         "off",
         bf16_gather_mode,
         pin_reason=(
-            "a quantized linear / fp8 attention backend reads the parameters directly: the bf16 gather is not "
-            "validated with it"
-            if facts.quantized
-            else None
+            "primus_diffusion_precision.autocast_dtype is fp32: there is no autocast dtype to gather in"
+            if options.string("primus_diffusion_precision.autocast_dtype", "bf16").lower() == "fp32"
+            else (
+                "a quantized linear / fp8 attention backend reads the parameters directly: the bf16 gather is not "
+                "validated with it"
+                if facts.quantized
+                else None
+            )
         ),
     )
     knob(K_ROOT, False, LEGACY[K_ROOT], lambda v: options.flag(K_ROOT))
