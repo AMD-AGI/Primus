@@ -121,6 +121,12 @@ CASES = {
     "nuc_ec_pp2_force": dict(
         model="nucleus", world=4, pp=2, ep=2, M=8, layers=8, router="expert_choice", force=True
     ),
+    # the deferred expert weight gradients: ``expert_backend: grouped_mm`` (a stand-in of Turbo's grouped_gemm with its wgrad_sink contract, fake_turbo_wgrad) in every
+    # variant, ``defer_wgrad: true`` in the V variants (zbv, sequential and threaded DualPipeV), the one-chunk 1F1B without deferral as the
+    # reference, bf16 autocast (the grouped GEMM takes bf16): the expert gradients are computed in the W step
+    "nuc_tc_pp2_defer": dict(
+        model="nucleus", world=4, pp=2, ep=2, M=4, layers=8, router="token_choice", defer=True
+    ),
 }
 _DEVICE = "cpu"
 _BACKWARD = None  # the backward thread's name (set in run)
@@ -139,6 +145,12 @@ def run(rank, world, port, case, result_dir, device="cpu"):
         )
 
         components.load_all()
+        if CASES[case].get("defer"):
+            from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+                fake_turbo_wgrad,
+            )
+
+            fake_turbo_wgrad.install_permanently()  # Turbo does not import on the CPU: the stand-in is where the wrapper imports it from
         try:
             _case(rank, world, CASES[case], case, result_dir)
         except BaseException:
@@ -168,6 +180,9 @@ def _load_options(spec, mode):
         pp_opts["virtual_stages"] = virtual
     if overlap is not None:
         pp_opts["overlap"] = overlap
+    # the one-chunk reference computes the weight gradients where autograd does
+    if spec.get("defer") and mode != "v1":
+        pp_opts["defer_wgrad"] = True
     parallel = {"sharding": "zero3"}
     if spec.get("reshard") == "units":  # test-only: an explicit true, which the policy leaves alone
         parallel["reshard_after_forward"] = True
@@ -189,7 +204,7 @@ def _load_options(spec, mode):
                     "aux_loss_coeff": AUX,
                     "bias_update_factor": BIAS,
                     "metrics": "brief",
-                    "expert_backend": "loop",
+                    "expert_backend": "grouped_mm" if spec.get("defer") else "loop",
                 }
                 if spec["router"] == "token_choice"
                 else {}
@@ -629,6 +644,12 @@ def _arm(spec, pm, mode, instrument=None, autocast=False):
             )
         rec["loss"].append(total)
     rec["params"] = {(vw._name(n), stage_rank): vw._local(p) for n, p in eng.module.named_parameters()}
+    stores = getattr(eng, "_wgrad_stores", None)
+    rec["wgrad"] = (
+        None
+        if stores is None
+        else [(st.label, st.pushed, st.ran, st.discarded, dict(st.checks)) for st in stores]
+    )
     if instrument is not None:
         sch = eng._schedule
         rec["steps"] = instrument.steps
@@ -1050,7 +1071,7 @@ def _case(rank, world, spec, case, result_dir):
     for mode in ("v1", "zbv", "seq", "thr", "thrz"):
         instrument = _Instrument(lazy=mode == "thrz") if mode != "v1" else None
         with instrument if instrument is not None else contextlib.nullcontext():
-            recs[mode] = _all(_arm(spec, pm, mode, instrument), world)
+            recs[mode] = _all(_arm(spec, pm, mode, instrument, autocast=bool(spec.get("defer"))), world)
     found, stats = [], {}
     # 0. every parameter of every chunk got a gradient, in every variant (also the one-chunk reference)
     unused = _unused_parameters(spec, pm)
@@ -1060,6 +1081,11 @@ def _case(rank, world, spec, case, result_dir):
         mode: _coverage_stats(recs[mode]) for mode in ("v1", "zbv", "seq", "thr", "thrz")
     }
     stats["unused_parameters"] = sorted(unused)
+    # 0b. the deferred weight gradients are really pushed, run and accounted for (no deferral in the one-chunk reference)
+    found += _defer_findings(recs, spec)
+    stats["wgrad"] = {
+        mode: [r["wgrad"] for r in recs[mode]] for mode in recs if spec.get("defer") and mode != "v1"
+    }
     # 1. the executed actions
     for mode in ("zbv", "seq", "thr", "thrz"):
         for r in recs[mode]:
@@ -1118,6 +1144,47 @@ def _case(rank, world, spec, case, result_dir):
             json.dump(record, f, default=str)
         print("DPV_RESULT " + json.dumps(record, default=str), flush=True)
     assert not found, (case, "V schedules differ from the one-chunk 1F1B or from each other", found[:8])
+
+
+def _defer_findings(recs, spec):
+    """``defer_wgrad``: every V variant of a ``defer`` case built a store per chunk, every task pushed (two per grouped GEMM layer and
+    micro-batch) was run and none discarded (``pushed == ran + discarded`` with ``discarded == 0``), the store's check passed at every
+    REDUCE_GRAD (one per stage and step) and at the end of every schedule, and the reference variant has none; no case without ``defer``
+    has any."""
+    found = []
+    for mode, rank_recs in recs.items():
+        # non-vacuous: every expert parameter has a gradient other than zero (summed over the expert-parallel ranks)
+        if spec.get("defer"):
+            live = {}
+            for r in rank_recs:
+                for (name, _), g in r["grads"][0].items():
+                    if "gate_up_proj" in name or "down_proj" in name:
+                        live[name] = live.get(name, False) or (g.numel() > 0 and float(g.abs().max()) > 0)
+            if not live or not all(live.values()):
+                found.append(
+                    (f"{mode}:wgrad", f"expert gradients missing or all zero: {sorted(live)[:3]}", 0.0)
+                )
+        for r in rank_recs:
+            stores = r["wgrad"]
+            if not spec.get("defer") or mode == "v1":
+                if stores is not None:
+                    found.append((f"{mode}:wgrad", "a store exists where defer_wgrad is off", 0.0))
+                continue
+            if not stores:
+                found.append((f"{mode}:wgrad", "defer_wgrad did not reach the engine (no store)", 0.0))
+                continue
+            for label, pushed, ran, discarded, checks in stores:
+                if pushed == 0 or pushed != ran + discarded or discarded or pushed % (2 * spec["M"] * STEPS):
+                    found.append(
+                        (
+                            f"{mode}:wgrad",
+                            f"{label}: {pushed} tasks pushed, {ran} run, {discarded} discarded",
+                            0.0,
+                        )
+                    )
+                if checks.get("REDUCE_GRAD", 0) != STEPS or checks.get("the end of the schedule", 0) != STEPS:
+                    found.append((f"{mode}:wgrad", f"{label}: store checks {checks}", 0.0))
+    return found
 
 
 def _zbv_case(rank, world, spec, case, pm, tc, result_dir):
