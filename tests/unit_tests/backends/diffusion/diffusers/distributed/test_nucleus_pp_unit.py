@@ -169,6 +169,99 @@ def test_the_rotary_tables_are_built_once_per_image_shapes_text_length_and_devic
     assert _rotary_for(_CountingRope(), shapes, 7, torch.device("cpu")) is not first  # one cache per module
 
 
+class _Recording(torch.Tensor):
+    """A tensor that records the streams it is told about (``record_stream`` needs a CUDA tensor, which a CPU test does not have)."""
+
+    streams = None
+
+    def record_stream(self, stream):
+        type(self).streams.append(stream)
+
+
+class _FakeStream:
+    def __init__(self, name):
+        self.name = name
+        self.waited = []
+
+    def wait_event(self, event):
+        self.waited.append(event)
+
+
+class _FakeEvent:
+    stream = None
+
+    def record(self, stream):
+        self.stream = stream
+
+
+class _FakeCuda:
+    """The part of ``torch.cuda`` that ``_rotary_for`` uses: a settable current stream and events that remember their stream."""
+
+    def __init__(self):
+        self.current = _FakeStream("a")
+        self.events = []
+
+    def current_stream(self, device):
+        return self.current
+
+    def Event(self):
+        self.events.append(_FakeEvent())
+        return self.events[-1]
+
+
+class _RecordingRope(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def forward(self, video_fhw, device=None, max_txt_seq_len=None):
+        self.calls += 1
+        return torch.zeros(2).as_subclass(_Recording), (torch.zeros(3).as_subclass(_Recording),)
+
+
+def test_the_cached_rotary_tables_are_ordered_after_their_build_from_every_stream(monkeypatch):
+    """CPU-only check of the event and stream bookkeeping with a fake ``torch.cuda`` (the real wait is for a GPU launch to show)."""
+    from primus.backends.diffusion.diffusers.models.nucleus_image import model as nm
+
+    fake = _FakeCuda()
+    monkeypatch.setattr(nm, "_cuda_for", lambda device: fake)
+    _Recording.streams = []
+    rope = _RecordingRope()
+    producer, other = fake.current, _FakeStream("b")
+    cpu = torch.device("cpu")
+    first = nm._rotary_for(rope, [(1, 4, 4)], 7, cpu)
+    assert rope.calls == 1 and len(fake.events) == 1 and fake.events[0].stream is producer
+    assert producer.waited == [] and _Recording.streams == []  # a miss waits for nothing and records nothing
+    again = nm._rotary_for(rope, [(1, 4, 4)], 7, cpu)
+    assert again is first and producer.waited == [
+        fake.events[0]
+    ]  # a hit on the producing stream: ordered, no allocator call
+    assert _Recording.streams == []
+    fake.current = other
+    again = nm._rotary_for(rope, [(1, 4, 4)], 7, cpu)
+    assert (
+        again is first and rope.calls == 1 and other.waited == [fake.events[0]]
+    )  # the other stream waits for the same event
+    assert _Recording.streams == [
+        other,
+        other,
+    ]  # and every table tensor, nested ones included, is recorded on it
+    nm._rotary_for(
+        rope, [(1, 4, 8)], 7, cpu
+    )  # a new key is a new build with its own event, recorded on the current stream
+    assert rope.calls == 2 and len(fake.events) == 2 and fake.events[1].stream is other
+
+
+def test_off_an_accelerator_the_rotary_cache_touches_no_stream(monkeypatch):
+    from primus.backends.diffusion.diffusers.models.nucleus_image import model as nm
+
+    assert nm._cuda_for(torch.device("cpu")) is None and nm._cuda_for(torch.device("meta")) is None
+    rope = _CountingRope()
+    nm._rotary_for(rope, [(1, 4, 4)], 7, torch.device("cpu"))
+    nm._rotary_for(rope, [(1, 4, 4)], 7, torch.device("cpu"))
+    assert rope.calls == 1
+
+
 def test_the_rotary_cache_is_bounded_and_an_unhashable_input_takes_the_uncached_call():
     from primus.backends.diffusion.diffusers.models.nucleus_image import model as nm
 
