@@ -587,6 +587,16 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             }
         )
 
+        # LN-modulate options on Primus-Turbo's ln_modulate op (opt-in; read by AdaLN).
+        config_params.update(
+            {
+                "adaln_ln_modulate_strided": getattr(params, "adaln_ln_modulate_strided", False),
+                "adaln_ln_modulate_single_pass_bwd": getattr(
+                    params, "adaln_ln_modulate_single_pass_bwd", False
+                ),
+            }
+        )
+
         # Sensitive layer configuration
         config_params.update(
             {
@@ -766,7 +776,13 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "hidden_dropout",
                 "bias_dropout_fusion",
             ],
-            "Normalization & Activation": ["activation_func", "layernorm_epsilon", "normalization"],
+            "Normalization & Activation": [
+                "activation_func",
+                "layernorm_epsilon",
+                "normalization",
+                "adaln_ln_modulate_strided",
+                "adaln_ln_modulate_single_pass_bwd",
+            ],
             "Precision & Optimization": [
                 "bf16",
                 "fp16",
