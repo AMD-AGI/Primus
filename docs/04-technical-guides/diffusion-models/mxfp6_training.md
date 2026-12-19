@@ -46,3 +46,16 @@ turbo_gemm_backend: fp6:aiter          # or: PRIMUS_TURBO_GEMM_BACKEND=fp6:aiter
 ```
 
 The layers read the policy once, when they are built.
+
+## Per-direction precision: MXFP4 backward
+
+These keys run some GEMMs of the MXFP6 linears in MXFP4 (A4W4, every operand rounded to nearest). The forward's
+packers write the MXFP4 directions next to the MXFP6 rows from the same read. They need a Primus-Turbo with MXFP4
+directions in its MXFP6 packers (`gemm_fp6_impl(layout="fp4")`, `mxfp6_fp4_gemm_supported`); on an older Turbo,
+building a layer with one of them set raises. A GEMM whose shape Turbo does not serve in MXFP4 runs MXFP6 and is
+reported once per direction and shape by a warning (from an eager forward; not while torch.compile traces).
+
+| key | default | what it does |
+|---|---|---|
+| `mxfp6_bwd_fp4_dgrad` | `false` | Every MXFP6 linear's dgrad in MXFP4. |
+| `mxfp6_bwd_fp4_wgrad` | `false` | Every MXFP6 linear's wgrad in MXFP4 (into `main_grad` under `mxfp6_fused_wgrad_accum` as before). |
