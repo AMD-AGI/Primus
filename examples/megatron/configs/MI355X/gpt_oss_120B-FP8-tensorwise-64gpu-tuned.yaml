@@ -1,0 +1,26 @@
+# GPT-OSS-120B FP8 tensorwise on 64 MI355X, tuned: the benchmark config plus
+# - this change's two options: the deferred output-layer weight gradient and the 8-bit expert gather;
+# - two queue pairs per connection in the collective library;
+# - four settings Primus already has, each measured against the config above it at 64 GPUs:
+#   the expert weight gradient accumulated inside the grouped GEMM (-1.6 % step), no host
+#   synchronizations around the gradient reduction and the optimizer (-0.65 %), the deferred
+#   cross-entropy gradient on the last stage (-0.7 %), and the residual add fused into the
+#   pre-MLP RMSNorm (-0.4 %).
+# Trade-offs of the host-sync settings: no per-bucket NaN check of the gradients
+# (check_for_nan_in_loss_and_grad false) and no logged gradient norm (PRIMUS_FUSED_ADAM_CLIP).
+extends:
+  - gpt_oss_120B-FP8-tensorwise-64gpu-benchmark.yaml
+env:
+  NCCL_IB_QPS_PER_CONNECTION: "2"
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
+  PRIMUS_FUSED_RESIDUAL_NORM: "1"
+modules:
+  pre_trainer:
+    overrides:
+      defer_output_wgrad_compute: true
+      expert_fp8_param_gather: true
+      turbo_grouped_gemm_wgrad_accum_fusion: true
+      check_for_nan_in_loss_and_grad: false
+      deferred_cross_entropy: true
