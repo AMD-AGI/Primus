@@ -30,7 +30,7 @@ except ImportError:
         return 0.5 * x * (1.0 + torch.erf(x / 1.4142135623730951))
 
 
-__all__ = ["FluxConfig", "openai_gelu_no_jit", "erf_gelu"]
+__all__ = ["FluxConfig", "openai_gelu_no_jit", "erf_gelu", "uses_mx_format"]
 
 
 # Custom non-JIT compiled openai_gelu to avoid ROCm bugs
@@ -42,6 +42,14 @@ def openai_gelu_no_jit(x):
     We use a non-JIT version to avoid ROCm compilation bugs that cause NaN values.
     """
     return 0.5 * x * (1.0 + torch.tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x)))
+
+
+def uses_mx_format(config) -> bool:
+    """Whether the config runs the linears in an MX format (MXFP6, MXFP4 or MXFP8), whose weight-gradient GEMMs
+    quantize the token axis in blocks of 32."""
+    if getattr(config, "fp6", None) or getattr(config, "fp4", None):
+        return True
+    return bool(getattr(config, "fp8", None)) and getattr(config, "fp8_recipe", None) == "mxfp8"
 
 
 # BaseDiffusionConfig keys that option AdaLN's fused LayerNorm + modulate op (Primus-Turbo's ln_modulate).
@@ -88,6 +96,16 @@ class FluxConfig(BaseDiffusionConfig):
         single_block_bias: Whether to add bias to single block linear layers (default: True)
         hetereogenous_dist_checkpoint: Keep joint and single blocks in distinct
             per-layer distributed-checkpoint namespaces (required, always True)
+        flux_last_block_image_only: Run the last single block's MLP, out-projection, gate and residual on the
+            image rows only (default: False). This is dead-code elimination: the model discards the last
+            single block's text-row output downstream, so the block's text rows are not computed (they are
+            returned as the incoming ones, detached). The loss and the image rows are mathematically
+            equivalent. The image rows' forward is bitwise equal to the full block's and the gradients differ
+            only in reduction order, when the token-axis blocks of the block's GEMMs line up: the MX
+            weight-gradient packs (and the MXFP4 Hadamard along M) take 32 tokens per block, so
+            ``text_len x micro_batch`` must be a multiple of 32 under an MX format (the model raises
+            otherwise). Tensor-wise FP8 on the last layer takes its amax over fewer rows, so its scales, and
+            the block's values, differ slightly. Opt-in.
         activation_func: Activation function (default: openai_gelu_no_jit)
         use_te_rng_tracker: Whether to use Transformer Engine RNG tracker (default: False)
     """
@@ -143,6 +161,14 @@ class FluxConfig(BaseDiffusionConfig):
 
     # Single block configuration
     single_block_bias: bool = True  # Whether to add bias to single block linear layers
+    # Opt-in, default False. The model keeps only the image tokens of the last single block, so that block's MLP,
+    # out-projection, gate and residual can run on the image rows alone; its attention still reads every token's
+    # keys and values, and its text rows return as the incoming ones, detached. This is dead-code elimination:
+    # the block's text-row output is discarded downstream, and the image rows are the same computation on fewer
+    # rows. Forward bitwise and gradients in another reduction order when the token-axis blocks line up (MX
+    # weight-gradient packs take 32 tokens per block: text_len x micro_batch must be a multiple of 32 under an MX
+    # format, else the model raises); tensor-wise FP8 on that layer takes its amax over fewer rows.
+    flux_last_block_image_only: bool = False
 
     # Default: non-JIT tanh GELU (ROCm-safe). Override via YAML activation_func:
     # "openai_gelu" -> fused F.gelu(approximate="tanh"); "erf_gelu" -> erf-based GELU.
