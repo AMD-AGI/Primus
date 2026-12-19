@@ -110,6 +110,8 @@ including 1. `top_k` and `shared_expert` are read by `to_token_choice()` only, s
 * `expert_backend: grouped_mm` runs the expert GEMMs through Primus-Turbo's `grouped_gemm`; it is refused at setup without Turbo,
   casts activations to the autocast dtype and refuses fp32 with autocast off. With one local expert that receives no row,
   the Primus-Turbo pull request `AMD-AGI/Primus-Turbo#764` (a dense hipBLASLt path that aborts on M = 0) is needed and `grouped_mm` raises a clear error.
+  The zero-bubble V and DualPipeV schedules take it only with `primus_diffusion_pp.defer_wgrad: true` (the experts' weight gradient is
+  computed in the pipeline's W step; see "Deferred expert weight gradients" in the pipeline-parallel guide).
 * Under activation checkpointing the routing of a block is saved in its own checkpoint frame and replayed by the recompute; the
   recompute neither counts loads nor repeats the aux loss. The recompute re-issues the count all-to-all and its `.tolist()`.
 * Refused at any `ep_size`: objectives other than `flow_matching`, compile, selective AC. The performance policy pins sync-free,

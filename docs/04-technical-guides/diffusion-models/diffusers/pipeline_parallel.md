@@ -42,6 +42,7 @@ the default rule, unchanged.
 | `virtual_stages` | `1`, `2` | `1` | Model chunks per rank. `1` is one stage per rank (the engine above). `2` cuts the blocks into `2 x pp_size` stages: with `schedule: 1f1b` they are placed looped (stage `s` on rank `s % pp_size`, so every rank holds two chunks) and run under torch's interleaved 1F1B (see "Two chunks per rank"); with `schedule: zbv` or `dualpipev` they are placed as a V (see "Zero-bubble V and DualPipeV"). Any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
 | `schedule` | `1f1b`, `gpipe`, `zbv`, `dualpipev` | `1f1b` | The pipeline schedule. `zbv` (torch's `ScheduleZBVZeroBubble`) and `dualpipev` (torch's `ScheduleDualPipeV`) need `virtual_stages: 2`; with `virtual_stages: 2`, `1f1b` is the interleaved 1F1B and `gpipe` is refused. |
 | `overlap` | `sequential`, `threaded` | `sequential` | Only with `schedule: dualpipev`: how its overlapped forward-and-backward actions run. `sequential` is torch's own execution (the forward, then the backward). `threaded` runs the forward on the schedule thread and the backward on a second thread, with hooks around the expert-parallel all-to-alls that keep at most one thread inside a collective (see "Zero-bubble V and DualPipeV"). Setting it with another schedule is refused. |
+| `defer_wgrad` | `false`, `true` | `false` | Only with `schedule: zbv` or `dualpipev` and `primus_diffusion_moe.expert_backend: grouped_mm`: the experts' weight gradient is computed in the `W` step instead of inside the grouped GEMM's backward (see "Deferred expert weight gradients"). With it off the V schedules refuse `grouped_mm`. Refused without `grouped_mm`, with another schedule, and without pipeline parallelism. |
 
 ```yaml
       parallelism:
@@ -294,8 +295,9 @@ change fails loudly), which is what lets the gradients be bitwise equal to the o
 
 Both schedules refuse, at setup: everything "Two chunks per rank" refuses, `virtual_stages` other than 2, activation checkpointing
 (TorchTitan refuses it with expert parallelism and DualPipeV; the zero-bubble V is held to the same rule in this version),
-`primus_diffusion_moe.expert_backend: grouped_mm` (the grouped GEMM's backward computes the input and the weight gradient in one
-call, so torch's input / weight split would run it twice; use `loop`), `dualpipev` with `M < 2 x pp_size`, `overlap` with any other
+`primus_diffusion_moe.expert_backend: grouped_mm` unless `primus_diffusion_pp.defer_wgrad: true` is set (the grouped GEMM's backward
+computes the input and the weight gradient in one call, so torch's input / weight split would run it twice; use `loop`, or see
+"Deferred expert weight gradients" below), `defer_wgrad: true` without `grouped_mm` or with another schedule, `dualpipev` with `M < 2 x pp_size`, `overlap` with any other
 schedule, and `primus_diffusion_parallel.reshard_after_forward: true` or `primus_diffusion_parallel.reshard_root_after_forward: true`
 in every `overlap` mode (torch's input / weight backward split reads a stage's parameters before FSDP2 re-gathers them, so the weight
 half of a resharded unit, or of a chunk root, which each chunk is, runs on sharded parameters and their gradients are lost or wrong:
@@ -323,6 +325,45 @@ sequential run, the sequential and zero-bubble runs issue no asynchronous collec
 asynchronous, and per thread each in-flight collective is followed by exactly one hook point and then by its wait; a second threaded
 variant completes every asynchronous collective only at its `wait()` (its result is poison until then), so a tensor read before its
 wait would differ from the sequential run.
+
+### Deferred expert weight gradients (`primus_diffusion_pp.defer_wgrad: true`)
+
+`defer_wgrad` (default `false`; `zbv` and `dualpipev` only, and only with `primus_diffusion_moe.expert_backend: grouped_mm`) lifts the
+refusal above. The two grouped GEMMs of each expert layer are called with Primus-Turbo's `wgrad_sink`: their backward computes the input
+gradient only and hands a task to a per-stage store (`wgrad_store.py`), and the weight gradient is computed in the stage's `W` action (in
+`dualpipev`'s whole backward, right after the backward). Turbo takes a leaf weight; the weight the backend passes is the cast of the local
+shard of an expert-parallel `DTensor` parameter, not a leaf, so the call is made on a throwaway leaf (`w.detach().requires_grad_(True)`) and
+the store keeps the gradient edge of the real `w` (`get_gradient_edge(w)`, not `w` itself: the edge is all the `W` step needs; Turbo's task
+still keeps its alias, which shares the storage of `w`, until the task is dropped after the `W` step, so with fp32 gathers the bf16 cast of the
+local experts is held from the input backward to the `W` step, and freeing it earlier would need a task that does not keep its `params`; under
+`bf16_all_gather` the cast is a no-op and there is no copy): the `W` step feeds each result to its edge, one `torch.autograd.backward` per micro-batch, so the
+cast back to the parameter's dtype, `from_local` and the parameter's own accumulator and hooks run once per parameter and micro-batch as in
+the immediate path. Primus-Turbo is not changed and keeps its guard. With the key on, torch's stage backward is a whole backward for
+everything but the expert weights (the dense layers' weight gradients are no longer split from their input gradients); the pipeline stage
+(`PipelineStage` with the store as its `dw_builder`) checks that the store is empty before every backward. At `REDUCE_GRAD` (the stage) and at
+the end of the schedule (the engine) every pushed task must have run: the store is empty, no list of tasks taken for a `W` action is still
+waiting, and `pushed == ran + discarded`; the check raises otherwise (a weight gradient that arrives after the stage's gradient reduction
+would be lost silently). A failed step releases the pending tasks, the taken ones included, and counts them as discarded. The sink is a
+module attribute (autograd's device thread and DualPipeV's backward thread see it; thread-local state would not). `defer_wgrad` does not
+reach the slice runner, which builds plain stages; it is ignored there, not refused.
+
+With `bf16_all_gather: blocks` or `all` the expert unsharded parameters are bf16, and two `W` steps of one stage with no backward between
+them sum their weight gradients in bf16 in the unsharded parameter's `.grad` before FSDP2 upcasts it for the reduction, while 1F1B upcasts
+after every micro-batch. The result is then not bitwise against 1F1B (the same holds for torch's own `W` split with the loop backend), and
+the bitwise statements in this section hold for fp32 gathers only (the CPU runs).
+
+CPU evidence (gloo, `test_pp_dualpipev_wgrad_unit.py`, `test_pp_dualpipev_cpu.py`): a stand-in of Turbo's grouped GEMM carries its exact leaf
+check, so passing the non-leaf weight with a sink raises and the alias is what the contract needs; with an expert-parallel `DTensor` parameter
+(a one-rank mesh) under bf16 autocast, after the input backward the parameter has no gradient and the store holds one task per GEMM, and after
+the executor `param.grad` is a `DTensor` with the parameter's placements, bitwise equal to the immediate path's, the post-accumulate hook fired
+once and the alias has none (also with the backward on another thread); `nuc_tc_pp2_defer` (pp 2 x EP 2, FSDP2 zero3, M 4, bf16 autocast, the
+stand-in as the grouped GEMM) compares `zbv`, sequential and threaded `dualpipev` with deferral on against the one-chunk 1F1B without it: every
+expert gradient shard of step 0 is bitwise equal and non-zero, the threaded run equals the sequential one on every step, and every store pushed
+and ran its tasks (`pushed == ran + discarded`, none discarded) and its check passed at every `REDUCE_GRAD` and at the end of every schedule. Not
+run on a CPU, and what the 2-GPU deferred-versus-immediate gate has to show: the real Turbo grouped GEMM (its task and its stream wait), the
+accumulation of bf16 weight gradients into the expert-parallel `DTensor` parameters of FSDP2 outside the backward (the CPU runs are fp32
+masters with a bf16 compute dtype; the bf16 gathers above are not bitwise against 1F1B), and the memory the deferred tasks hold from the
+input backward to the `W` step.
 
 No GPU run is recorded here. What a CPU run cannot show, and the GPU A/B has to: that the all-to-all runs on the process group's
 stream and not on the compute stream (the earlier profile showed the synchronous call on the compute stream, so confirm it with a trace
@@ -362,6 +403,7 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Slice runner with replayed neighbours against a real PP4 x V2 pipeline (interleaved and ZBV; tiny Wan and token-choice Nucleus MoE): action order, parameter gradients, losses and gate statistics bitwise equal on every virtual rank | tested on CPU (gloo) |
 | The trainer's slice run (`primus_diffusion_pp.virtual`, pp 2 x shard 2 real pipeline, tiny Wan and token-choice Nucleus MoE at EP 1 and 2, with and without activation checkpointing): gradient shards, losses, token-choice statistics, bias and every parameter after the optimizer step bitwise equal to the real rank's at every step of a 3-step run (each step replays the real step with its number); per-action records of both | tested on CPU (gloo) |
 | Zero-bubble V and DualPipeV (sequential and threaded overlap) against the one-chunk engine (tiny Wan pp 2 and 4; token-choice and expert-choice Nucleus, EP 2): action lists; step 0: losses, gradients and aux values bitwise; loads and bias bitwise at every step; later steps and the parameters within 1e-6 where the clip is active (the clip norm's partial sums regroup), bitwise at every step without a clip (the reported clip norm itself within 1e-6); threaded bitwise equal to sequential; forced interleave of the two threads (20 seeded delay patterns, bf16 autocast) | tested on CPU (gloo) |
-| Asynchronous all-to-alls of the threaded overlap: values bitwise equal to the sequential run (also with the deferred completion), no asynchronous call on the default path, each wait right after the next hook point, the count read waiting for its own exchange (call order with a stand-in accelerator) | tested on CPU (gloo); streams, events and real overlap: GPU validation pending |
+| Asynchronous all-to-alls of the threaded overlap: values bitwise equal to the sequential run (also with the deferred completion), no asynchronous call on the default path, each wait right after the next hook point, the count read waiting for its own exchange, the issue stream's call order (ready event before the barrier, copy, buffer and issue inside the stream that waits for it), the sync-free expert counts, the stale-state drop (call order with a stand-in accelerator) | tested on CPU (gloo); streams, events and real overlap: GPU validation pending |
+| Deferred expert weight gradients (`defer_wgrad`) with a stand-in of Turbo's grouped GEMM that carries its leaf check: bitwise equal to the immediate gradients (one-process `DTensor` test; pp 2 x EP 2 `zbv` and `dualpipev` against the one-chunk run), every task run (`pushed == ran + discarded`) at `REDUCE_GRAD`; the real Turbo grouped GEMM and bf16 accumulation into the expert-parallel parameters of FSDP2 are not covered | tested on CPU (gloo); GPU validation pending |
 | Resharded chunks under the V schedules (`reshard_after_forward: true`, `reshard_root_after_forward: true`; refused; tiny Wan pp 2, refusal switched off in the test): the gradient comparison against the one-chunk engine fails where the presence check passes | tested on CPU (gloo) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
