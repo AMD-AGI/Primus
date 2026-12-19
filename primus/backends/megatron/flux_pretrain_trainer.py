@@ -601,6 +601,9 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             }
         )
 
+        # Run the last single block on its image rows only (opt-in; see FluxConfig).
+        config_params["flux_last_block_image_only"] = getattr(params, "flux_last_block_image_only", False)
+
         # Sensitive layer configuration
         config_params.update(
             {
@@ -776,6 +779,7 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             "Attention & Layers": [
                 "add_qkv_bias",
                 "single_block_bias",
+                "flux_last_block_image_only",
                 "attention_dropout",
                 "hidden_dropout",
                 "bias_dropout_fusion",
