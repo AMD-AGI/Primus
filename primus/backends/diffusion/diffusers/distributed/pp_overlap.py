@@ -89,6 +89,11 @@ for that exchange alone, on a side stream. Everything that is not under the coor
 path unchanged: the overlapped autograd functions are separate classes that only the hooked call sites select.
 What a CPU run cannot show (streams, events, whether the collective really overlaps) is listed in the guide.
 
+Stream priority. The overlap needs the collectives' streams and the compute stream on different hardware queues, and the HIP runtime only keeps a queue
+pool per priority when ``DEBUG_HIP_IGNORE_STREAM_PRIORITY`` is ``0`` (its default is ``1`` from HIP 7.17 on: every stream then draws from one
+pool, and the compute stream can land on the queue a high-priority stream holds). The setting belongs in the run YAML's ``env:`` block;
+:func:`warn_if_stream_priority_ignored` only reads the variable, once per process, and warns when it is not ``0``.
+
 Why the forward stays on the schedule thread: the engine's autocast state is thread-local, and so is the grad mode; the forward needs
 the engine's. The backward thread is given the same state (the autocast of the schedule thread's device type and its grad mode, and
 the schedule thread's device and stream): autograd replays the dtypes the forward recorded, but the backward ops that autograd
@@ -105,12 +110,15 @@ every graph; the barrier is a no-op while no action has enabled it.
 from __future__ import annotations
 
 import contextlib
+import logging
+import os
 import threading
 from typing import Any, Callable, Dict, Optional
 
 import torch
 
 BACKWARD_THREAD_NAME = "primus-dualpipev-backward"
+_LOG = logging.getLogger(__name__)
 
 
 class _ThreadState:
@@ -429,6 +437,52 @@ def read_after(work: Any, device: torch.device, make: Callable[[], torch.Tensor]
         host = make().tolist()
     work.wait()
     return host
+
+
+# --------------------------------------------------------------------------------------------- stream priority
+
+#: the HIP runtime variable that decides whether stream priorities are honoured (``0``) or ignored (``1``). An existing runtime variable, read
+#: here only to warn: the setting itself comes from the run YAML's ``env:`` block, which the runtime exports before any device work
+PRIORITY_ENV = "DEBUG_HIP_IGNORE_STREAM_PRIORITY"
+_PRIORITY_WARNED = False  #: the warning has been logged in this process
+
+
+def _on_hip() -> bool:
+    """Whether this process runs on a ROCm device (a seam: the CPU test makes it true)."""
+    return bool(getattr(torch.version, "hip", None)) and torch.cuda.is_available()
+
+
+def _warn_rank_0(message: str) -> None:
+    """A warning on rank 0 through the Primus logger; the module's logger when that is not available (never both, never a failure)."""
+    try:
+        from primus.core.utils.module_utils import warning_rank_0
+
+        warning_rank_0(f"[Primus:Diffusion] {message}")
+    except Exception:  # logging must never fail a step
+        _LOG.warning(message)
+
+
+def warn_if_stream_priority_ignored() -> bool:
+    """Log, once per process and on rank 0, that the threaded overlap is running with the HIP stream priority ignored; ``True`` when it
+    logged. The condition is the one the runtime's variable gives: a ROCm device and ``DEBUG_HIP_IGNORE_STREAM_PRIORITY`` unset or anything
+    but ``0`` (from HIP 7.17 on the runtime ignores priorities unless it is ``0``). A warning, not a refusal: the run is correct either way
+    and the sequential path does not care; only the overlap is lost. Called where the threaded step is entered, so the sequential
+    overlap and every other schedule never reach it."""
+    global _PRIORITY_WARNED
+    if _PRIORITY_WARNED or not _on_hip():
+        return False
+    value = os.environ.get(PRIORITY_ENV)
+    if value is not None and value.strip() == "0":
+        return False
+    _PRIORITY_WARNED = True
+    now = "unset" if value is None else f"{value!r}"
+    _warn_rank_0(
+        f"primus_diffusion_pp.overlap: threaded needs the HIP runtime to honour stream priorities, so that the expert-parallel all-to-all "
+        f"streams stay off the compute stream's hardware queue, and {PRIORITY_ENV} is {now} here (HIP 7.17 and later ignore stream priorities "
+        f"unless it is 0): the all-to-alls may then run on the compute queue and not overlap it. Set it in the run YAML: "
+        f'env: {{{PRIORITY_ENV}: "0"}} (see the pipeline-parallel guide).'
+    )
+    return True
 
 
 # --------------------------------------------------------------------------------------------- the OVERLAP_F_B callback
