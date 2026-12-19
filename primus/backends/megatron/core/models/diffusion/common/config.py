@@ -112,7 +112,8 @@ class BaseDiffusionConfig(TransformerConfig):
     mxfp6_bwd_fp4_dgrad: bool = False
     mxfp6_bwd_fp4_wgrad: bool = False
     # The forward in MXFP4 for the Flux joint blocks' stream MLP GEMMs named by _parts ("all" or a comma
-    # list of img_fc1, img_fc2, txt_fc1, txt_fc2) and for the text stream's attention out-projection.
+    # list of img_fc1, img_fc2, txt_fc1, txt_fc2) and for the text stream's attention out-projection,
+    # until mxfp6_fwd_fp4_heal_iter (a training argument, see mxfp6_fwd_fp4_heal_patches).
     mxfp6_fwd_fp4_joint_mlp: bool = False
     mxfp6_fwd_fp4_joint_mlp_parts: str = "all"
     mxfp6_fwd_fp4_joint_txt_proj: bool = False

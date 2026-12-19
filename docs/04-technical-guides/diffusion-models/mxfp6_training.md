@@ -62,3 +62,16 @@ reported once per direction and shape by a warning (from an eager forward; not w
 | `mxfp6_fwd_fp4_joint_mlp` | `false` | The forward of the Flux joint blocks' MLP linears in MXFP4, for the parts below. The last joint block has no text MLP. |
 | `mxfp6_fwd_fp4_joint_mlp_parts` | `all` | `all`, or a comma list of `img_fc1`, `img_fc2`, `txt_fc1`, `txt_fc2`. |
 | `mxfp6_fwd_fp4_joint_txt_proj` | `false` | The forward of the joint blocks' text-stream attention out-projection in MXFP4. |
+
+Forward healing moves the MXFP4 forwards back to MXFP6 at a preset iteration. These are training arguments
+(`primus/configs/modules/megatron/primus_megatron_module.yaml`), handled by
+`primus/backends/megatron/patches/mxfp6_fwd_fp4_heal_patches.py`:
+
+| key | default | what it does |
+|---|---|---|
+| `mxfp6_fwd_fp4_heal_iter` | `0` | From this iteration the marked forwards run MXFP6. `0` never switches. |
+| `mxfp6_fwd_fp4_heal_layers_per_iter` | `0` | Transformer layers switched per iteration; `0` switches all at once. |
+| `mxfp6_fwd_fp4_heal_order` | `deep_to_shallow` | Order of a gradual switch: `deep_to_shallow` or `shallow_to_deep`. |
+
+The healed set is a function of the iteration only, so every rank switches the same layers at the same step and a
+resumed run lands in the same state. The first step after a switch recompiles the healed variant of each block.
