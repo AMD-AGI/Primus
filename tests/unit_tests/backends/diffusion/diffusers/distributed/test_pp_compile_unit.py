@@ -288,3 +288,59 @@ def test_the_pp_compile_default_stays_pinned_off_for_what_the_pipeline_refuses(
     """With the constant flipped the policy must not inject a compile that setup would then refuse."""
     item = _resolved_compile(monkeypatch, True, pp_section=pp_section, compile_section=compile_section)
     assert item.value is False and item.source == "pinned" and why in item.note, item
+
+
+# ---------------------------------------------------------------- the graph-count log line
+
+
+def _engine_and_log(monkeypatch):
+    """A pipeline engine without a process group or a model, and the lines it logs."""
+    from primus.backends.diffusion.diffusers.distributed import pp
+    from primus.backends.diffusion.diffusers.distributed.pp import PipelineEngine
+
+    lines = []
+    monkeypatch.setattr(pp, "_log_rank_0", lines.append)
+    return PipelineEngine.__new__(PipelineEngine), lines
+
+
+def _graphs_counter(value, breaks=0):
+    from torch._dynamo.utils import counters
+
+    counters.clear()
+    counters["stats"]["unique_graphs"] = value
+    if breaks:
+        counters["graph_break"]["a break"] = breaks
+
+
+def test_rank_zero_logs_the_graph_counts_once_after_the_second_step_with_compile_on(
+    fresh_options, monkeypatch
+):
+    from types import SimpleNamespace
+
+    fresh_options.load({"primus_diffusion_compile": {"enable": True}})
+    eng, lines = _engine_and_log(monkeypatch)
+    pm = SimpleNamespace(rank=0)
+    _graphs_counter(1)
+    eng._note_compile_graphs(pm)
+    assert lines == []  # step 1 only remembers its count
+    _graphs_counter(2, breaks=3)  # a recompile and three breaks between the two steps
+    eng._note_compile_graphs(pm)
+    assert len(lines) == 1
+    assert "1 dynamo graph(s) after step 1, 2 after step 2, 3 graph break(s)" in lines[0]
+    eng._note_compile_graphs(pm)
+    eng._note_compile_graphs(pm)
+    assert len(lines) == 1  # once per run
+
+
+def test_another_rank_than_zero_and_a_run_without_compile_log_nothing(fresh_options, monkeypatch):
+    from types import SimpleNamespace
+
+    fresh_options.load({"primus_diffusion_compile": {"enable": True}})
+    eng, lines = _engine_and_log(monkeypatch)
+    for _ in range(3):
+        eng._note_compile_graphs(SimpleNamespace(rank=1))
+    fresh_options.load({})
+    eng, lines2 = _engine_and_log(monkeypatch)
+    for _ in range(3):
+        eng._note_compile_graphs(SimpleNamespace(rank=0))
+    assert lines == [] and lines2 == []
