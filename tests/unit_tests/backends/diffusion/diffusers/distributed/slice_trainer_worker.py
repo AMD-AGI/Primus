@@ -38,7 +38,8 @@ The ``p2*`` cases (three steps on both sides) add the per-action records: only t
 sequence as the real stage's, the memory fields present (``null`` on the CPU), and the stages of the slice keep no state of the
 previous step. ``p2_missing``: a slice run longer than the recording is refused at the first step without one. ``syn`` (rank 0,
 synthetic neighbours): the slice runs and clips with its local norm. ``traffic`` (rank 0, ``neighbours: traffic``): the same, and the
-pair of the slice's world moved the real rank's tensors at every step.
+pair of the slice's world moved the real rank's tensors at every step. ``p2_dp2*`` (``dp_replicas`` 2 and 4): the replicate buffers are
+all-reduced at every step through a scratch that is not kept (nothing resident), and every value is still bitwise the real pipeline's.
 """
 
 import json
@@ -82,6 +83,9 @@ CASES = {
     # timing: replay (step 1 is the warm-up, step 2 measures the costs, step 3 waits the simulator's gaps): the same bits as the real pipeline
     "p2_timing": dict(model="wan", reshard=False, steps=3, timing="replay"),
     "p2_timing_nuc_ep2": dict(model="nucleus", ep=2, reshard=True, steps=3, timing="replay"),
+    # dp_replicas: the end-of-step replicate all-reduce next to the replayed step: the same bits as the real pipeline
+    "p2_dp2": dict(model="wan", reshard=False, steps=3, dp_replicas=2),
+    "p2_dp2_nuc_ep2": dict(model="nucleus", ep=2, reshard=True, steps=3, dp_replicas=4),
     # a slice run longer than the recording: refused at the step that has none
     "p2_missing": dict(
         model="wan",
@@ -159,6 +163,7 @@ def _args(spec, root, phase, k=None):
                 microbatches=M,
                 neighbours=neighbours,
                 timing=spec.get("timing", "free"),
+                dp_replicas=spec.get("dp_replicas", 1),
             ),
             record_actions=os.path.join(root, "slice_actions_pp{pp_rank}_dp{dp_rank}.jsonl"),
             record_warmup_steps=1,
@@ -701,6 +706,34 @@ def _slice(rank, world, root, spec, k):
             assert t.loop.step == spec["steps"]
         _after(engine, t, store, True)
         owns_last = k == 1
+        if spec.get("dp_replicas", 1) > 1:
+            replicate = engine._runner._replicate
+            reports = [r.replicate for r in store["results"]]
+            if (
+                replicate is None
+                or replicate.replicas != spec["dp_replicas"]
+                or len(reports) != spec["steps"]
+            ):
+                problems.append(
+                    "dp_replicas: the runner does not all-reduce the replicate buffers at every step"
+                )
+            elif not all(
+                r["groups"] > 0 and r["bytes"] > 0 and r["replicas"] == spec["dp_replicas"] for r in reports
+            ):
+                problems.append(f"dp_replicas: vacuous or wrong replicate records {reports}")
+            elif any(r["resident_bytes"] != 0 or r["scratch_bytes"] <= 0 for r in reports):
+                problems.append(f"dp_replicas: the all-reduce holds memory between steps: {reports}")
+            elif len(
+                {(r["groups"], r["ops"], r["bytes"], r["scratch_bytes"]) for r in reports}
+            ) != 1 or replicate.moved != {
+                "ops": sum(r["ops"] for r in reports),
+                "bytes": sum(r["bytes"] for r in reports),
+            }:
+                problems.append(
+                    f"dp_replicas: the steps all-reduced different payloads {reports}, moved {replicate.moved}"
+                )
+            if not engine._replicate_note_logged:
+                problems.append("dp_replicas: the first step was not said in the log")
         if spec.get("synthetic"):
             if not engine._norm_note_logged:
                 problems.append("the synthetic slice did not say that it clips with the local norm")
