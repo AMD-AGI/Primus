@@ -243,7 +243,6 @@ def test_the_refusals_every_pipeline_has_hold_with_two_chunks(fresh_options, kw,
 @pytest.mark.parametrize(
     "section,match",
     [
-        ({"primus_diffusion_compile": {"enable": True}}, "compile"),
         ({"primus_diffusion_validation": {"every_n_steps": 10}}, "validation sampling"),
         ({"primus_diffusion_data": {"drop_last": False}}, "drop_last: false"),
         (

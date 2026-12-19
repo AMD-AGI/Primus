@@ -5,9 +5,9 @@
 ###############################################################################
 
 """``torch.compile`` under pipeline parallelism, single process: the scope of the stage-metadata dry runs, the refusals that stay
-(CUDA-graph modes, ``zbv`` / ``dualpipev``, the slice run, quantized linears) and the pass for ``1f1b``, ``gpipe`` and the interleaved
-1F1B, the performance policy's compile default under PP and the graph-count log line. The multi-process cases are
-``test_pp_compile_cpu.py``."""
+(CUDA-graph modes and backend, dynamic stage metadata, ``zbv`` / ``dualpipev``, the slice run, quantized linears) and the pass for
+``1f1b``, ``gpipe`` and the interleaved 1F1B, the performance policy's compile default under PP and the graph-count log line. The
+multi-process cases are ``test_pp_compile_cpu.py``."""
 
 import pytest
 
@@ -74,3 +74,217 @@ def test_a_run_without_compile_gets_no_scope(fresh_options):
         _compiled_block()
     )  # a block compiled by hand: only the compile option decides what the dry run does
     assert _graphs(block, x, _eager_dry_run()) == 1
+
+
+# ---------------------------------------------------------------- setup: what compile accepts and refuses under PP
+
+
+def _validate(pp_section=None, compile_section=None, pp=2, grad_accum=2, **kw):
+    """``validate_pp`` with the components' options declared and the given sections loaded."""
+    from primus.backends.diffusion.diffusers import components
+    from primus.backends.diffusion.diffusers.distributed.pp import validate_pp
+
+    components.load_all()
+    sections = {"primus_diffusion_compile": {"enable": True, **(compile_section or {})}}
+    if pp_section is not None:
+        sections["primus_diffusion_pp"] = pp_section
+    from primus.backends.diffusion.diffusers import options
+
+    options.load(sections)
+    base = dict(
+        sharding="zero3",
+        cp=1,
+        tp=1,
+        lora=False,
+        quantized=False,
+        grad_accum=grad_accum,
+        objective="flow_matching",
+    )
+    base.update(kw)
+    return validate_pp(pp, **base)
+
+
+@pytest.mark.parametrize(
+    "pp_section,grad_accum",
+    [
+        (None, 2),
+        ({"schedule": "1f1b"}, 2),
+        ({"schedule": "gpipe"}, 2),
+        ({"schedule": "1f1b", "virtual_stages": 2}, 8),
+    ],
+    ids=["default", "1f1b", "gpipe", "interleaved_1f1b"],
+)
+def test_compile_passes_setup_with_one_chunk_1f1b_gpipe_and_the_interleaved_1f1b(
+    fresh_options, pp_section, grad_accum
+):
+    _validate(pp_section, grad_accum=grad_accum)
+
+
+@pytest.mark.parametrize("mode", [None, "default", "max-autotune-no-cudagraphs"])
+def test_the_modes_without_cuda_graphs_pass_setup(fresh_options, mode):
+    _validate(compile_section={} if mode is None else {"mode": mode})
+
+
+@pytest.mark.parametrize("mode", ["reduce-overhead", "max-autotune"])
+@pytest.mark.parametrize(
+    "pp_section,grad_accum",
+    [({"schedule": "1f1b"}, 2), ({"schedule": "1f1b", "virtual_stages": 2}, 8)],
+    ids=["1f1b", "interleaved_1f1b"],
+)
+def test_a_cuda_graph_mode_is_refused_under_pp(fresh_options, mode, pp_section, grad_accum):
+    with pytest.raises(
+        ValueError, match=rf"primus_diffusion_compile.mode: {mode} is refused with parallelism.pp_size > 1"
+    ) as e:
+        _validate(pp_section, compile_section={"mode": mode}, grad_accum=grad_accum)
+    assert "max-autotune-no-cudagraphs" in str(e.value) and "output pool" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "pp_section,grad_accum",
+    [({"schedule": "1f1b"}, 2), ({"schedule": "1f1b", "virtual_stages": 2}, 8)],
+    ids=["1f1b", "interleaved_1f1b"],
+)
+def test_the_cudagraphs_backend_is_refused_under_pp(fresh_options, pp_section, grad_accum):
+    with pytest.raises(
+        ValueError,
+        match=r"primus_diffusion_compile.backend: cudagraphs is refused with parallelism.pp_size > 1",
+    ) as e:
+        _validate(pp_section, compile_section={"backend": "cudagraphs"}, grad_accum=grad_accum)
+    assert "max-autotune-no-cudagraphs" in str(e.value) and "output pool" in str(e.value)
+
+
+def test_a_cuda_graph_mode_without_compile_enabled_is_not_a_pipeline_matter(fresh_options):
+    _validate(compile_section={"enable": False, "mode": "reduce-overhead"})
+    _validate(compile_section={"enable": False, "backend": "cudagraphs"})
+
+
+@pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
+def test_the_v_schedules_still_refuse_compile(fresh_options, schedule):
+    with pytest.raises(
+        ValueError,
+        match=rf"primus_diffusion_pp.schedule: {schedule} is refused with primus_diffusion_compile.enable: true: "
+        r"a compiled block's backward is one autograd node that torch's input / weight backward split cannot divide",
+    ):
+        _validate({"schedule": schedule, "virtual_stages": 2}, grad_accum=8)
+
+
+def test_dynamic_stage_metadata_refuses_compile(fresh_options):
+    with pytest.raises(
+        ValueError,
+        match=r"primus_diffusion_pp.stage_metadata: dynamic is refused with primus_diffusion_compile.enable: true",
+    ):
+        _validate({"schedule": "1f1b", "stage_metadata": "dynamic"})
+
+
+def test_quantized_linears_still_refuse_compile_under_pp_with_the_old_message(fresh_options):
+    with pytest.raises(ValueError, match="refused with a low-precision linear or attention backend"):
+        _validate(quantized=True)
+
+
+def test_the_slice_run_still_refuses_compile_with_the_old_message(fresh_options):
+    from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.distributed.pp import validate_pp
+
+    options.load(
+        {
+            "primus_diffusion_compile": {"enable": True},
+            "primus_diffusion_pp": {
+                "virtual": dict(
+                    pp=2,
+                    V=1,
+                    rank=1,
+                    schedule="1f1b",
+                    microbatches=4,
+                    neighbours={"mode": "replay", "path": "rec_{pp_rank}_{dp_rank}_s{step}.pt"},
+                )
+            },
+        }
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"primus_diffusion_pp.virtual is refused with primus_diffusion_compile.enable: true: per-block compile was "
+        r"gated on the stock forward only",
+    ):
+        validate_pp(1, "zero3", 1, 1, False, False, 4)
+
+
+# ---------------------------------------------------------------- the performance policy's compile default under PP
+
+
+def _resolved_compile(monkeypatch=None, default_on=None, pp=2, pp_section=None, compile_section=None):
+    """The compile item the ``performance`` policy resolves for a pipeline run."""
+    from primus.backends.diffusion.diffusers import components, options
+    from primus.backends.diffusion.diffusers.perf import policy as pol
+
+    components.load_all()
+    if default_on is not None:
+        monkeypatch.setattr(pol, "COMPILE_PP_DEFAULT_ON", default_on)
+    sections = {
+        "primus_diffusion_perf": {"policy": "performance"},
+        "primus_diffusion_parallel": {"sharding": "zero3"},
+    }
+    if pp_section is not None:
+        sections["primus_diffusion_pp"] = pp_section
+    if compile_section is not None:
+        sections["primus_diffusion_compile"] = compile_section
+    options.load(sections)
+    return pol.resolve(pol.Facts(fsdp=True, pp=pp, has_wrap_units=True), {}).items[pol.K_COMPILE]
+
+
+def test_the_compile_default_under_pp_is_off_behind_a_constant(fresh_options):
+    from primus.backends.diffusion.diffusers.perf import policy as pol
+
+    assert pol.COMPILE_PP_DEFAULT_ON is False
+    item = _resolved_compile()
+    assert item.value is False and item.source == "pinned"
+    assert "opt-in" in item.note and "COMPILE_PP_DEFAULT_ON" in item.note and "enable: true" in item.note
+
+
+def test_an_explicit_compile_enable_under_pp_is_honoured_by_the_policy(fresh_options):
+    item = _resolved_compile(compile_section={"enable": True})
+    assert item.value is True and item.source == "explicit"
+
+
+def test_flipping_the_constant_turns_the_default_on_for_one_chunk_and_interleaved_1f1b(
+    fresh_options, monkeypatch
+):
+    for pp_section in (None, {"schedule": "gpipe"}, {"schedule": "1f1b", "virtual_stages": 2}):
+        item = _resolved_compile(monkeypatch, True, pp_section=pp_section)
+        assert item.value is True and item.source == "policy", (pp_section, item)
+    assert (
+        _resolved_compile(monkeypatch, True, pp=1).value is True
+    )  # PP off: the generic default, untouched by the constant
+
+
+@pytest.mark.parametrize(
+    "pp_section,compile_section,why",
+    [
+        ({"schedule": "zbv", "virtual_stages": 2}, None, "schedule: zbv"),
+        ({"schedule": "dualpipev", "virtual_stages": 2}, None, "schedule: dualpipev"),
+        (None, {"mode": "reduce-overhead"}, "mode: reduce-overhead"),
+        (None, {"mode": "max-autotune"}, "mode: max-autotune"),
+        (None, {"backend": "cudagraphs"}, "backend: cudagraphs"),
+        ({"stage_metadata": "dynamic"}, None, "stage_metadata: dynamic"),
+        (
+            {
+                "virtual": dict(
+                    pp=2,
+                    V=1,
+                    rank=1,
+                    schedule="1f1b",
+                    microbatches=4,
+                    neighbours="synthetic",
+                )
+            },
+            None,
+            "slice run",
+        ),
+    ],
+    ids=["zbv", "dualpipev", "reduce-overhead", "max-autotune", "cudagraphs", "dynamic_metadata", "slice"],
+)
+def test_the_pp_compile_default_stays_pinned_off_for_what_the_pipeline_refuses(
+    fresh_options, monkeypatch, pp_section, compile_section, why
+):
+    """With the constant flipped the policy must not inject a compile that setup would then refuse."""
+    item = _resolved_compile(monkeypatch, True, pp_section=pp_section, compile_section=compile_section)
+    assert item.value is False and item.source == "pinned" and why in item.note, item

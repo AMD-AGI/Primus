@@ -21,6 +21,9 @@ knob                                   ``performance``
 ``optimizer.impl``                     ``auto``: ``local_shard`` under FSDP2, else ``fused``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
 ``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
+                                       under PP (``COMPILE_PP_DEFAULT_ON`` is False: compile under ``1f1b`` / interleaved PP is opt-in, an
+                                       explicit ``true`` is honoured; ``zbv`` / ``dualpipev``, ``stage_metadata: dynamic``, a CUDA-graph
+                                       ``mode`` / ``backend`` and the slice run refuse it),
                                        under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
                                        when ``keep_ffn_up_outputs`` is set (selective AC cannot see a compiled GEMM) or a quantized linear / fp8 attention
                                        is active (never run under fullgraph; explicit ``true`` still honoured)
@@ -70,6 +73,13 @@ DEFAULT_POLICY = "conservative"
 #: The ``performance`` compile default (per-block compile for CP = 1 under FSDP). It assumes that the model's blocks
 #: compile without graph breaks or recompiles. ``False`` makes ``performance`` resolve ``compile.enable`` to false.
 COMPILE_DEFAULT_ON = True
+
+#: The ``performance`` compile default under pipeline parallelism (``parallelism.pp_size > 1``). An explicit
+#: ``compile.enable: true`` works with ``1f1b``, ``gpipe`` and the interleaved 1F1B (CPU-tested on tiny Wan, gloo); the policy default
+#: stays off under PP until a step-time check says compile is not slower. Flipping it is the one-line change that lands with that
+#: check; ``zbv`` / ``dualpipev``, ``pp.stage_metadata: dynamic``, a CUDA-graph ``compile.mode`` or ``compile.backend`` and the slice run
+#: stay pinned off whatever its value.
+COMPILE_PP_DEFAULT_ON = False
 
 #: The ``performance`` sync-free default. It assumes that a run without a failed safety condition (see
 #: ``_resolve_sync_free``) can keep its step metrics on the device and read them a step late. The default is pinned off while
@@ -340,11 +350,8 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
         reason = None
         if facts.cp > 1:
             reason = f"parallelism.sp_size {facts.cp} > 1: compile is refused with context parallelism"
-        elif facts.pp > 1:
-            reason = (
-                f"parallelism.pp_size {facts.pp} > 1: pp: per-block compile was gated on the stock forward only (an "
-                "explicit primus_diffusion_compile.enable: true is refused at setup)"
-            )
+        elif facts.pp > 1 and (pp_reason := _pp_compile_pin(facts)) is not None:
+            reason = pp_reason
         elif facts.tp > 1:
             reason = (
                 f"parallelism.tp_size {facts.tp} > 1: tp: not validated (per-block compile of DTensor parameters has "
@@ -393,6 +400,51 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
                 "pipeline parallelism: resharding after every micro-batch forward would all-gather the stage again M times",
             )
     return res
+
+
+def _pp_compile_pin(facts: Facts) -> Optional[str]:
+    """Why the compile default stays off under pipeline parallelism, or ``None`` when it may apply (``COMPILE_PP_DEFAULT_ON`` set and
+    the run is one a compiled pipeline supports: an explicit ``compile.enable: true`` there is refused at setup, a default must not
+    be)."""
+    from primus.backends.diffusion.diffusers.compile.config import (
+        CUDAGRAPH_BACKEND,
+        CUDAGRAPH_MODES,
+    )
+    from primus.backends.diffusion.diffusers.distributed.pp import V_SCHEDULES
+
+    if options.explicit("primus_diffusion_pp.virtual"):
+        return (
+            f"parallelism.pp_size {facts.pp} > 1: the slice run (primus_diffusion_pp.virtual) refuses "
+            "primus_diffusion_compile.enable: true"
+        )
+    schedule = options.string("primus_diffusion_pp.schedule", "1f1b").lower()
+    if schedule in V_SCHEDULES:
+        return (
+            f"primus_diffusion_pp.schedule: {schedule}: compile with the zero-bubble V and DualPipeV is not validated "
+            "(an explicit primus_diffusion_compile.enable: true is refused at setup)"
+        )
+    if options.string("primus_diffusion_pp.stage_metadata", "static").lower() == "dynamic":
+        return (
+            "primus_diffusion_pp.stage_metadata: dynamic refuses compile (torch would compile the blocks inside the metadata "
+            "exchange; an explicit primus_diffusion_compile.enable: true is refused at setup)"
+        )
+    mode = options.string("primus_diffusion_compile.mode", "")
+    if mode in CUDAGRAPH_MODES:
+        return (
+            f"primus_diffusion_compile.mode: {mode} captures CUDA graphs, which the pipeline refuses (an explicit "
+            "primus_diffusion_compile.enable: true is refused at setup)"
+        )
+    if options.string("primus_diffusion_compile.backend", "") == CUDAGRAPH_BACKEND:
+        return (
+            f"primus_diffusion_compile.backend: {CUDAGRAPH_BACKEND} captures CUDA graphs, which the pipeline refuses (an explicit "
+            "primus_diffusion_compile.enable: true is refused at setup)"
+        )
+    if not COMPILE_PP_DEFAULT_ON:
+        return (
+            f"parallelism.pp_size {facts.pp} > 1: compile under pipeline parallelism is opt-in until a step-time check "
+            "(perf.policy.COMPILE_PP_DEFAULT_ON is False); set primus_diffusion_compile.enable: true to compile"
+        )
+    return None
 
 
 def _keep_ffn_up_requested() -> bool:

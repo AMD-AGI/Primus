@@ -50,8 +50,10 @@ experts' weight gradient in the W step, see ``wgrad_store.py``, and is refused w
 ``reshard_root_after_forward: true`` in every ``overlap`` mode (torch's I / W split reads a stage's parameters before FSDP2 re-gathers
 them, so the weight half of a resharded unit, or of a chunk root, which each chunk is, runs on sharded parameters and the gradients are
 lost or wrong; a value the perf policy resolved is refused when the engine builds the schedule).
-Context and tensor parallelism, compile, quantization, LoRA and the other refusals of ``pp.validate_pp`` hold as they do for
-one stage per rank.
+Compile works with the interleaved 1F1B (``schedule: 1f1b``): the schedule runs one full backward per micro-batch, so a compiled
+block's backward runs once, and the chunks share one compile cache per block class. ``zbv`` and ``dualpipev`` refuse compile (their
+input / weight backward split would run a compiled block's backward node twice). Context and tensor parallelism, quantization, LoRA
+and the other refusals of ``pp.validate_pp`` hold as they do for one stage per rank.
 """
 
 from __future__ import annotations
@@ -228,6 +230,16 @@ def _validate_v_schedule(pp: int, cfg: PpConfig, grad_accum: int) -> None:
         raise ValueError(
             f"{what} is refused with {AC_KEY}: true (TorchTitan refuses expert parallelism with DualPipeV and activation "
             "checkpointing; the zero-bubble V is held to the same rule in this version): leave activation checkpointing off"
+        )
+    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    if CompileConfig.from_options().enable:
+        raise ValueError(
+            f"{what} is refused with {COMPILE}.enable: true: a compiled block's backward is one autograd node that torch's "
+            "input / weight backward split cannot divide (it would run the whole backward twice), and compile with the "
+            f"zero-bubble V and DualPipeV is not validated yet (use {SECTION}.schedule: 1f1b, with or without "
+            f"{SECTION}.virtual_stages: 2, or leave compile off)"
         )
     grouped = options.string(EXPERT_BACKEND_KEY, "").lower() == "grouped_mm"
     if grouped and not cfg.defer_wgrad:
