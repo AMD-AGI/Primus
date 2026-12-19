@@ -75,10 +75,9 @@ Qwen-Image and Flux: the plan is diffusers 0.43.0's ``_tp_plan`` read as data (`
 diffusers' ``apply_tensor_parallel`` is never called); ``attn.heads`` stays the full count (their processors derive the
 head dim from it); the Flux single-block ``proj_out`` is ``TpPackedRowLinear``.
 
-**Status: experimental; no speedup is claimed.** The CPU tests pass; on GPU only tiny random-initialised
-models were run (a 2-rank diagnostic and 20-step trainer smokes, compile off); compile under TP is CPU-tested only; GPU
-validation at real sizes is pending. See docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md for what was
-and was not tested.
+**Status:** TP 2 is supported in the configurations listed under "Support levels" in
+docs/04-technical-guides/diffusion-models/diffusers/tensor_parallel.md (Wan 2.2 A14B, Flux, Qwen-Image); every other use is
+experimental. No speedup is claimed. That page lists what was and was not tested.
 
 Full activation checkpointing, ``keep_self_attention_outputs``, FSDP2 (zero2 / zero3, HSDP), ``optimizer.impl``
 ``auto`` (DTensor -> ``local_shard``), gradient clipping, DCP checkpoints and export compose and are covered by the CPU
