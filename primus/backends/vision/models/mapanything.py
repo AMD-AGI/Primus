@@ -23,6 +23,7 @@ import torch
 import torch.distributed as dist
 
 from primus.backends.vision.models.interface import VisionModelForTraining
+from primus.core.utils.module_utils import log_rank_0
 
 _PRETRAINED_SKIP = {"", "none", "null", "random"}
 
@@ -336,10 +337,16 @@ def _prewarm_aiter_flash_attn() -> None:
 
         if dist.is_available() and dist.is_initialized():
             if dist.get_rank() == 0:
-                _warmup_one()
+                try:
+                    _warmup_one()
+                except Exception as exc:
+                    log_rank_0(f"[Primus:Vision] aiter prewarm failed: {exc}")
             dist.barrier()
         else:
-            _warmup_one()
+            try:
+                _warmup_one()
+            except Exception as exc:
+                log_rank_0(f"[Primus:Vision] aiter prewarm failed: {exc}")
     except Exception:
         pass
 
