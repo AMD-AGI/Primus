@@ -649,6 +649,13 @@ def pack_gemm_log(monkeypatch):
     return log
 
 
+# The per-direction precision (MXFP4 forward and backward GEMMs) needs a Primus-Turbo with MXFP4 directions in its
+# MXFP6 packers.
+needs_fp4_turbo = pytest.mark.skipif(
+    mx.mxfp6_fp4_gemm_supported is None,
+    reason="needs a Primus-Turbo with MXFP4 directions in the MXFP6 packers",
+)
+
 # The layout plan is Primus-Turbo's: these tests need its MXFP6 op layer (not a GPU).
 needs_turbo_mxfp6 = pytest.mark.skipif(
     mx._TURBO_MXFP6_ERROR is not None, reason="needs a Primus-Turbo with the MXFP6 op layer"
@@ -1508,6 +1515,73 @@ class TestModulesGPU:
             )
             assert isinstance(mlp, mx.MXFP6FusedMLP)
             assert isinstance(mlp.linear_fc1, mx.MXFP6ColumnParallelLinear)
+
+    @staticmethod
+    def _joint_layers(**overrides):
+        """The joint (MMDiT) layers of a small Flux block on the MXFP6 local spec, with the recipe's text-stream MXFP4
+        forward keys on, built the way ``Flux`` builds its transformer."""
+        from primus.backends.megatron.core.models.diffusion.flux.config import (
+            FluxConfig,
+        )
+        from primus.backends.megatron.core.models.diffusion.flux.layer_spec import (
+            get_flux_layer_spec,
+        )
+        from primus.backends.megatron.core.transformer.diffusion_transformer_block import (
+            DiffusionTransformerBlock,
+        )
+
+        config = FluxConfig.flux_535m(
+            transformer_impl="local",
+            fp6="mxfp6",
+            num_joint_layers=3,
+            num_single_layers=1,
+            params_dtype=torch.bfloat16,
+            mxfp6_fwd_fp4_joint_mlp=True,
+            mxfp6_fwd_fp4_joint_mlp_parts="txt_fc1,txt_fc2",
+            mxfp6_fwd_fp4_joint_txt_proj=True,
+            **overrides,
+        )
+        block = DiffusionTransformerBlock(
+            config=config,
+            spec=get_flux_layer_spec(config, backend=None),
+            post_layer_norm=False,
+            pre_process=True,
+            post_process=True,
+        )
+        return block.layers[: config.num_joint_layers]
+
+    @staticmethod
+    def _fp4_forward_flags(layer):
+        """Which of a joint layer's linears carry the MXFP4 forward marking (False for a linear that is not MXFP6)."""
+        linears = {
+            "img_fc1": layer.mlp.linear_fc1,
+            "img_fc2": layer.mlp.linear_fc2,
+            "txt_fc1": layer.context_mlp.linear_fc1,
+            "txt_fc2": layer.context_mlp.linear_fc2,
+            "txt_proj": layer.self_attention.added_linear_proj,
+        }
+        return {name: getattr(linear, "_mxfp6_fwd_fp4", False) for name, linear in linears.items()}
+
+    TEXT_STREAM_FP4 = dict(img_fc1=False, img_fc2=False, txt_fc1=True, txt_fc2=True, txt_proj=True)
+
+    @needs_fp4_turbo
+    def test_joint_layers_mark_the_text_stream_for_the_mxfp4_forward(self):
+        """``MMDiTLayer`` marks the text stream's MLP and out-projection (the image stream stays MXFP6): without the
+        marking the recipe's text stream silently runs the MXFP6 forward."""
+        layers = self._joint_layers()
+        assert [self._fp4_forward_flags(layer) for layer in layers] == [self.TEXT_STREAM_FP4] * 3
+
+    @needs_fp4_turbo
+    def test_a_sensitive_first_layer_keeps_its_precision_and_the_others_are_marked(self):
+        """A sensitive joint block is built on the bf16 provider: it builds, its linears are not MXFP6 and are not
+        marked, and the joint blocks after it get the text-stream MXFP4 forward."""
+        layers = self._joint_layers(
+            sensitive_layers_enabled=True, sensitive_layers_start=1, sensitive_layers_end=0
+        )
+        assert not isinstance(layers[0].mlp.linear_fc1, mx.MXFP6ColumnParallelLinear)
+        assert isinstance(layers[1].mlp.linear_fc1, mx.MXFP6ColumnParallelLinear)
+        assert self._fp4_forward_flags(layers[0]) == dict.fromkeys(self.TEXT_STREAM_FP4, False)
+        assert [self._fp4_forward_flags(layer) for layer in layers[1:]] == [self.TEXT_STREAM_FP4] * 2
 
     def test_fused_mlp_module_rejects_an_unfusable_activation(self):
         from megatron.core.transformer.mlp import MLPSubmodules

@@ -305,10 +305,26 @@ class TestModuleFlags:
         )
         assert fm.mark_joint_fp4_forwards(img, None, None, cfg) == [img.linear_fc1, img.linear_fc2]
 
-    def test_rejects_a_non_mxfp6_linear(self):
-        cfg = SimpleNamespace(mxfp6_fwd_fp4_joint_mlp=False, mxfp6_fwd_fp4_joint_txt_proj=True)
-        with pytest.raises(ValueError, match="not an MXFP6 linear"):
-            fm.mark_joint_fp4_forwards(None, None, torch.nn.Linear(4, 4), cfg)
+    def test_leaves_a_non_mxfp6_linear_alone(self):
+        """A sensitive layer's joint block is built on the bf16 / tw_fp8 provider: its linears keep their precision
+        and the MXFP6 linears of the other blocks are still marked."""
+        cfg = SimpleNamespace(
+            mxfp6_fwd_fp4_joint_mlp=True,
+            mxfp6_fwd_fp4_joint_mlp_parts="all",
+            mxfp6_fwd_fp4_joint_txt_proj=True,
+        )
+        plain = lambda: SimpleNamespace(
+            linear_fc1=torch.nn.Linear(4, 4), linear_fc2=torch.nn.Linear(4, 4)
+        )  # noqa: E731
+        sensitive_proj = torch.nn.Linear(4, 4)
+        assert fm.mark_joint_fp4_forwards(plain(), plain(), sensitive_proj, cfg) == []
+        assert not hasattr(sensitive_proj, "_mxfp6_fwd_fp4")
+
+        img, txt, proj = self._block()
+        mixed = SimpleNamespace(linear_fc1=torch.nn.Linear(4, 4), linear_fc2=txt.linear_fc2)
+        marked = fm.mark_joint_fp4_forwards(img, mixed, proj, cfg)
+        assert marked == [img.linear_fc1, img.linear_fc2, txt.linear_fc2, proj]
+        assert not hasattr(mixed.linear_fc1, "_mxfp6_fwd_fp4")
 
 
 def _diffusion_config(**overrides):
