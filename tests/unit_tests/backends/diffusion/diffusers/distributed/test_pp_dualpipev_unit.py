@@ -543,6 +543,106 @@ def test_the_schedule_scope_installs_the_hooks_only_for_the_threaded_overlap():
     assert not po.COORDINATOR.installed
 
 
+@pytest.fixture
+def priority_warnings(monkeypatch):
+    """A ROCm device pretended, the variable unset, the once-per-process flag reset, rank 0's logger recorded."""
+    seen = []
+    monkeypatch.setattr(po, "_on_hip", lambda: True)
+    monkeypatch.setattr(po, "_PRIORITY_WARNED", False)
+    monkeypatch.setattr(po, "_warn_rank_0", seen.append)
+    monkeypatch.delenv(po.PRIORITY_ENV, raising=False)
+    return seen
+
+
+def _enter_threaded_steps(n):
+    eng = _engine("dualpipev", "threaded")
+    for _ in range(n):
+        with eng._schedule_scope():
+            pass
+
+
+@pytest.mark.parametrize("value", [None, "1", "", "false"])
+def test_the_threaded_overlap_warns_once_when_the_stream_priority_is_not_honoured(
+    priority_warnings, monkeypatch, value
+):
+    if value is not None:
+        monkeypatch.setenv(po.PRIORITY_ENV, value)
+    _enter_threaded_steps(3)  # three steps, one warning
+    assert len(priority_warnings) == 1
+    message = priority_warnings[0]
+    assert po.PRIORITY_ENV in message and 'env: {DEBUG_HIP_IGNORE_STREAM_PRIORITY: "0"}' in message
+    assert ("unset" if value is None else repr(value)) in message
+    assert po.warn_if_stream_priority_ignored() is False, "once per process: a later call logs nothing"
+    assert len(priority_warnings) == 1
+
+
+@pytest.mark.parametrize("value", ["0", " 0 "])
+def test_the_threaded_overlap_does_not_warn_when_the_stream_priority_is_honoured(
+    priority_warnings, monkeypatch, value
+):
+    monkeypatch.setenv(po.PRIORITY_ENV, value)
+    _enter_threaded_steps(2)
+    assert po.warn_if_stream_priority_ignored() is False
+    assert priority_warnings == []
+    assert po._PRIORITY_WARNED is False, "nothing was said, so nothing is remembered"
+
+
+@pytest.mark.parametrize("value", [None, "1", "0"])
+def test_no_other_schedule_and_no_sequential_overlap_reaches_the_stream_priority_warning(
+    priority_warnings, monkeypatch, value
+):
+    if value is not None:
+        monkeypatch.setenv(po.PRIORITY_ENV, value)
+    for eng in (
+        _engine("1f1b"),
+        _engine("zbv"),
+        _engine("zbv", "threaded"),
+        _engine("dualpipev", "sequential"),
+    ):
+        with eng._schedule_scope():
+            pass
+    assert priority_warnings == []
+    assert po._PRIORITY_WARNED is False
+
+
+def test_the_stream_priority_warning_needs_a_rocm_device(monkeypatch):
+    seen = []
+    monkeypatch.setattr(po, "_PRIORITY_WARNED", False)
+    monkeypatch.setattr(po, "_warn_rank_0", seen.append)
+    monkeypatch.delenv(po.PRIORITY_ENV, raising=False)
+    for hip, available, want in (
+        ("7.1.0", True, True),  # a ROCm build with a device
+        ("7.1.0", False, False),  # a ROCm build, no device (a CPU run)
+        (None, True, False),  # a CUDA build: the HIP variable means nothing there
+        (None, False, False),
+    ):
+        monkeypatch.setattr(torch.version, "hip", hip, raising=False)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda available=available: available)
+        assert po._on_hip() is want
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    _enter_threaded_steps(2)  # the CPU test process itself: no ROCm device, no warning, nothing remembered
+    assert seen == [] and po._PRIORITY_WARNED is False
+
+
+def test_the_stream_priority_warning_goes_through_the_rank_zero_logger_and_falls_back_to_the_module_logger(
+    monkeypatch, caplog
+):
+    import primus.core.utils.module_utils as module_utils
+
+    got = []
+    monkeypatch.setattr(module_utils, "warning_rank_0", got.append)
+    po._warn_rank_0("one")
+    assert got == ["[Primus:Diffusion] one"]
+
+    def broken(message):
+        raise RuntimeError("no logger")
+
+    monkeypatch.setattr(module_utils, "warning_rank_0", broken)
+    with caplog.at_level("WARNING", logger=po.__name__):
+        po._warn_rank_0("two")
+    assert [r.getMessage() for r in caplog.records if r.name == po.__name__] == ["two"]
+
+
 def test_the_identity_line_names_the_schedule():
     zbv = pipeline_identity_line(2, PpConfig(schedule="zbv", virtual_stages=2), 8)
     seq = pipeline_identity_line(2, PpConfig(schedule="dualpipev", virtual_stages=2), 8)
