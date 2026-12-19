@@ -45,7 +45,11 @@ def openai_gelu_no_jit(x):
 
 
 # BaseDiffusionConfig keys that option AdaLN's fused LayerNorm + modulate op (Primus-Turbo's ln_modulate).
-LN_MODULATE_KEYS = ("adaln_ln_modulate_strided", "adaln_ln_modulate_single_pass_bwd")
+LN_MODULATE_KEYS = (
+    "adaln_ln_modulate_strided",
+    "adaln_ln_modulate_single_pass_bwd",
+    "adaln_ln_modulate_bwd_fused_sum",
+)
 
 
 @dataclass
@@ -256,23 +260,48 @@ class FluxConfig(BaseDiffusionConfig):
 
         The ``adaln_ln_modulate_*`` keys option AdaLN's fused LayerNorm + modulate op. ``adaln_plain_ops`` and,
         under torch.compile, ``torch_compile_fused_ln_modulate: false`` run AdaLN's plain ops instead, which
-        read none of them. (With torch.compile off ``torch_compile_fused_ln_modulate`` is not read.)
+        read none of them (with torch.compile off ``torch_compile_fused_ln_modulate`` is not read).
+        ``adaln_ln_modulate_bwd_fused_sum`` is an Inductor pass on the opaque ``ln_modulate_backward`` op: the
+        Flux compile step installs it, so it needs torch.compile, and it does not match the ``triton_op`` pair
+        that ``use_triton_ops`` selects, which Inductor traces through. It is for the single blocks, whose norm
+        output feeds attention and MLP, and the ``double_stack`` strategy of the transformer_engine spec compiles
+        the double blocks only.
         """
         keys = [k for k in LN_MODULATE_KEYS if getattr(self, k)]
         if not keys:
             return
+        off = fix = None
         if self.adaln_plain_ops:
-            off = "adaln_plain_ops: true"
-            fix = "adaln_plain_ops: false"
+            off, fix = "adaln_plain_ops: true", "adaln_plain_ops: false"
         elif self.enable_torch_compile and not self.torch_compile_fused_ln_modulate:
-            off = "torch_compile.fused_ln_modulate: false"
-            fix = "torch_compile.fused_ln_modulate: true"
-        else:
-            return
-        raise ValueError(
-            f"{', '.join(keys)} option AdaLN's fused LayerNorm + modulate, which {off} turns off, so they "
-            f"would do nothing. Unset them or set {fix}."
-        )
+            off, fix = "torch_compile.fused_ln_modulate: false", "torch_compile.fused_ln_modulate: true"
+        if off:
+            raise ValueError(
+                f"{', '.join(keys)} option AdaLN's fused LayerNorm + modulate, which {off} turns off, so they "
+                f"would do nothing. Unset them or set {fix}."
+            )
+        if self.adaln_ln_modulate_bwd_fused_sum:
+            if not self.enable_torch_compile:
+                raise ValueError(
+                    "adaln_ln_modulate_bwd_fused_sum is an Inductor pass that the compile step installs, so "
+                    "without torch.compile it does nothing. Enable torch_compile or unset the key."
+                )
+            if self.use_triton_ops:
+                raise ValueError(
+                    "adaln_ln_modulate_bwd_fused_sum rewrites the opaque ln_modulate_backward op; with "
+                    "use_triton_ops: true Inductor traces through the triton_op pair instead, which the pass "
+                    "does not match, so the key would do nothing. Set use_triton_ops: false or unset the key."
+                )
+            # The local spec runs double_stack as per_block (model.py), which compiles the single blocks.
+            if (
+                self.transformer_impl == "transformer_engine"
+                and self.torch_compile_strategy == "double_stack"
+            ):
+                raise ValueError(
+                    "adaln_ln_modulate_bwd_fused_sum rewrites the backward of the single blocks, and "
+                    "torch_compile_strategy: double_stack compiles the double blocks only, so the key would do "
+                    "nothing. Use per_block, whole_model, single_stack, stack or full_dit, or unset the key."
+                )
 
     def validate(self):
         """

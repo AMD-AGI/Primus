@@ -6,15 +6,17 @@
 
 """
 LN-modulate options of the diffusion AdaLN on Primus-Turbo's ``ln_modulate`` op:
-``adaln_ln_modulate_strided`` and ``adaln_ln_modulate_single_pass_bwd``.
+``adaln_ln_modulate_strided``, ``adaln_ln_modulate_single_pass_bwd`` and ``adaln_ln_modulate_bwd_fused_sum``.
 
-CPU: both keys are off by default, they need no ``fp6``, the trainer passes them to the model config, the option
-bits AdaLN derives from the config, the error on a Primus-Turbo without the op, and the Flux config refusing
-the keys where AdaLN's plain ops would ignore them.
+CPU: the keys are off by default, they need no ``fp6``, the trainer passes them to the model config, the option
+bits AdaLN derives from the config, the errors on a Primus-Turbo without the op, the Flux config refusing the
+keys where they would do nothing, the other-pass fallback of the sum pass and the post-grad pass on a traced
+graph.
 
 GPU: AdaLN's fused LN-modulate with the options against the same op without them (strided chunks bit for bit the
 contiguous copies; the single-pass backward's dx bit for bit the two-kernel backward, dscale and dshift within one
-bf16 rounding of their regrouped fp32 sums). The kernels themselves are tested in Primus-Turbo.
+bf16 rounding of their regrouped fp32 sums) and the compiled pass rewriting the add with the same gradients. The
+kernels themselves are tested in Primus-Turbo.
 """
 
 import inspect
@@ -36,7 +38,14 @@ needs_ln_ops = pytest.mark.skipif(
 )
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-KEYS = ("adaln_ln_modulate_strided", "adaln_ln_modulate_single_pass_bwd")
+KEYS = ("adaln_ln_modulate_strided", "adaln_ln_modulate_single_pass_bwd", "adaln_ln_modulate_bwd_fused_sum")
+OPT_KEYS = KEYS[:2]  # the keys that become option bits of the op; the third is an Inductor pass on the second
+# what each key needs besides itself (the config refuses the sum key without the single-pass backward)
+WITH = {
+    "adaln_ln_modulate_strided": {},
+    "adaln_ln_modulate_single_pass_bwd": {},
+    "adaln_ln_modulate_bwd_fused_sum": {"adaln_ln_modulate_single_pass_bwd": True},
+}
 
 
 def _diffusion_config(**overrides):
@@ -72,9 +81,17 @@ class TestConfig:
 
     def test_keys_need_no_fp6(self):
         cfg = _diffusion_config(
-            fp6=None, adaln_ln_modulate_strided=True, adaln_ln_modulate_single_pass_bwd=True
+            fp6=None,
+            adaln_ln_modulate_strided=True,
+            adaln_ln_modulate_single_pass_bwd=True,
+            adaln_ln_modulate_bwd_fused_sum=True,
         )
-        assert cfg.fp6 is None and cfg.adaln_ln_modulate_strided and cfg.adaln_ln_modulate_single_pass_bwd
+        assert cfg.fp6 is None and all(getattr(cfg, k) for k in KEYS)
+
+    def test_fused_sum_needs_the_single_pass(self):
+        with pytest.raises(ValueError, match="adaln_ln_modulate_single_pass_bwd"):
+            _diffusion_config(adaln_ln_modulate_bwd_fused_sum=True)
+        assert _diffusion_config(adaln_ln_modulate_bwd_fused_sum=True, adaln_ln_modulate_single_pass_bwd=True)
 
     def test_absent_keys_are_off(self):
         assert nm.ln_modulate_opts(SimpleNamespace()) == 0
@@ -92,9 +109,14 @@ class TestWithoutTurboOp:
 
     def test_the_keys_raise(self, monkeypatch):
         monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
-        for key in KEYS:
+        for key in OPT_KEYS:
             with pytest.raises(RuntimeError, match=r"Primus-Turbo.*ln_modulate.*unset these keys"):
                 nm.ln_modulate_opts(SimpleNamespace(**{key: True}))
+
+    def test_the_sum_pass_raises(self, monkeypatch):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        with pytest.raises(RuntimeError, match=r"adaln_ln_modulate_bwd_fused_sum.*ln_modulate"):
+            nm.install_ln_bwd_sum_pass()
 
     def test_no_key_no_error(self, monkeypatch, recwarn):
         monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
@@ -210,28 +232,147 @@ class TestFluxRefusals:
 
     @pytest.mark.parametrize("key", KEYS)
     def test_the_fused_path_takes_the_keys(self, key):
-        assert getattr(_flux_config(**{key: True}), key)
-        assert getattr(_flux_config(**{key: True, "enable_torch_compile": True}), key)
+        assert getattr(_flux_config(**{key: True, **WITH[key], "enable_torch_compile": True}), key)
 
     @pytest.mark.parametrize("key", KEYS)
     def test_plain_ops_refuse_the_key(self, key):
         with pytest.raises(ValueError, match=rf"{key}.*adaln_plain_ops: true.*would do nothing"):
-            _flux_config(**{key: True, "adaln_plain_ops": True})
+            _flux_config(**{key: True, **WITH[key], "adaln_plain_ops": True, "enable_torch_compile": True})
 
     @pytest.mark.parametrize("key", KEYS)
     def test_the_compile_switch_refuses_the_key(self, key):
         with pytest.raises(ValueError, match=rf"{key}.*torch_compile.fused_ln_modulate: false"):
             _flux_config(
-                **{key: True, "enable_torch_compile": True, "torch_compile_fused_ln_modulate": False}
+                **{
+                    key: True,
+                    **WITH[key],
+                    "enable_torch_compile": True,
+                    "torch_compile_fused_ln_modulate": False,
+                }
             )
 
     def test_the_compile_switch_is_not_read_without_compile(self):
         cfg = _flux_config(adaln_ln_modulate_strided=True, torch_compile_fused_ln_modulate=False)
         assert cfg.adaln_ln_modulate_strided
 
+    def test_the_sum_key_needs_the_single_pass(self):
+        with pytest.raises(ValueError, match="adaln_ln_modulate_single_pass_bwd"):
+            _flux_config(adaln_ln_modulate_bwd_fused_sum=True, enable_torch_compile=True)
+
+    def test_the_sum_key_needs_torch_compile(self):
+        on = dict(adaln_ln_modulate_single_pass_bwd=True, adaln_ln_modulate_bwd_fused_sum=True)
+        with pytest.raises(ValueError, match=r"adaln_ln_modulate_bwd_fused_sum.*without torch.compile"):
+            _flux_config(**on)
+        assert _flux_config(enable_torch_compile=True, **on).adaln_ln_modulate_bwd_fused_sum
+
+    def test_the_sum_key_refuses_triton_ops(self):
+        on = dict(
+            adaln_ln_modulate_single_pass_bwd=True,
+            adaln_ln_modulate_bwd_fused_sum=True,
+            enable_torch_compile=True,
+        )
+        with pytest.raises(ValueError, match=r"adaln_ln_modulate_bwd_fused_sum.*use_triton_ops: true"):
+            _flux_config(use_triton_ops=True, **on)
+        assert _flux_config(use_triton_ops=False, **on).adaln_ln_modulate_bwd_fused_sum
+
+    def test_the_sum_key_refuses_double_stack_with_transformer_engine(self):
+        on = dict(
+            adaln_ln_modulate_single_pass_bwd=True,
+            adaln_ln_modulate_bwd_fused_sum=True,
+            enable_torch_compile=True,
+        )
+        te = dict(transformer_impl="transformer_engine", **on)
+        with pytest.raises(
+            ValueError, match=r"adaln_ln_modulate_bwd_fused_sum.*double_stack.*double blocks only"
+        ):
+            _flux_config(torch_compile_strategy="double_stack", **te)
+        # every other strategy compiles the single blocks, and the local spec runs double_stack as per_block
+        for strategy in ("per_block", "whole_model", "single_stack", "stack", "full_dit"):
+            assert _flux_config(
+                torch_compile_strategy=strategy, **te
+            ).adaln_ln_modulate_bwd_fused_sum, strategy
+        assert _flux_config(torch_compile_strategy="double_stack", **on).adaln_ln_modulate_bwd_fused_sum
+
+    def test_double_stack_needs_no_refusal_without_the_sum_key(self):
+        cfg = _flux_config(
+            transformer_impl="transformer_engine",
+            torch_compile_strategy="double_stack",
+            enable_torch_compile=True,
+            adaln_ln_modulate_single_pass_bwd=True,
+        )
+        assert cfg.adaln_ln_modulate_single_pass_bwd
+
     def test_no_key_no_refusal(self):
         _flux_config(adaln_plain_ops=True)
         _flux_config(enable_torch_compile=True, torch_compile_fused_ln_modulate=False)
+
+
+class TestOtherPostGradPass:
+    def test_another_post_grad_pass_is_kept(self, monkeypatch):
+        import torch._inductor.config as inductor_config
+
+        monkeypatch.setattr(
+            nm, "_turbo_ln_mod_error", None
+        )  # the op check passes; the other pass is the case
+        other = object()
+        monkeypatch.setattr(inductor_config, "post_grad_custom_post_pass", other)
+        with pytest.warns(UserWarning, match="not replacing it"):
+            nm.install_ln_bwd_sum_pass()
+        assert inductor_config.post_grad_custom_post_pass is other
+
+
+@needs_ln_ops
+class TestSumPass:
+    def _graph(self, opts, extra_user=False, dtype=torch.float32, x_dtype=torch.float32, b_dtype=None):
+        """A post-grad-like graph: backward(add(a, b), x, mean, rstd, scale, opts); the add and a are ``dtype``,
+        b is ``b_dtype`` (``dtype``), x is ``x_dtype``."""
+        import torch.fx as fx
+
+        g = fx.Graph()
+        a, b, x, mean, rstd, scale = (g.placeholder(n) for n in ("a", "b", "x", "mean", "rstd", "scale"))
+        dtypes = dict(a=dtype, b=b_dtype or dtype, x=x_dtype)
+        for n in (a, b, x):
+            n.meta["val"] = torch.empty(4, 2, 8, dtype=dtypes[n.name])
+        add = g.call_function(torch.ops.aten.add.Tensor, (a, b))
+        add.meta["val"] = torch.empty(4, 2, 8, dtype=dtype)
+        bwd = g.call_function(
+            torch.ops.primus_turbo.ln_modulate_backward.default, (add, x, mean, rstd, scale, opts)
+        )
+        outs = [bwd]
+        if extra_user:
+            outs.append(g.call_function(torch.ops.aten.neg.default, (add,)))
+        g.output(tuple(outs))
+        return g
+
+    def test_rewrites_the_single_pass_backward(self):
+        g = self._graph(nm.LN_MOD_SINGLE_PASS)
+        assert nm._ln_bwd_sum_pass_impl(g) == 1
+        targets = [n.target for n in g.nodes if n.op == "call_function"]
+        assert torch.ops.primus_turbo.ln_modulate_backward2.default in targets
+        assert torch.ops.aten.add.Tensor not in targets
+
+    def test_leaves_the_two_kernel_backward(self):
+        assert nm._ln_bwd_sum_pass_impl(self._graph(0)) == 0
+
+    def test_leaves_an_add_with_another_user(self):
+        assert nm._ln_bwd_sum_pass_impl(self._graph(nm.LN_MOD_SINGLE_PASS, extra_user=True)) == 0
+
+    def test_rewrites_a_bf16_sum_into_a_bf16_x(self):
+        g = self._graph(nm.LN_MOD_SINGLE_PASS, dtype=torch.bfloat16, x_dtype=torch.bfloat16)
+        assert nm._ln_bwd_sum_pass_impl(g) == 1
+
+    def test_leaves_a_sum_that_is_not_in_the_dtype_of_x(self):
+        # fp32 gradients into a bf16 x: the separate add stays fp32, the kernel would round the sum to bf16, so the
+        # gradients would not be bit-identical
+        g = self._graph(nm.LN_MOD_SINGLE_PASS, dtype=torch.float32, x_dtype=torch.bfloat16)
+        assert nm._ln_bwd_sum_pass_impl(g) == 0
+        assert torch.ops.aten.add.Tensor in [n.target for n in g.nodes if n.op == "call_function"]
+
+    def test_leaves_operands_that_are_not_in_the_dtype_of_the_sum(self):
+        g = self._graph(
+            nm.LN_MOD_SINGLE_PASS, dtype=torch.float32, x_dtype=torch.float32, b_dtype=torch.bfloat16
+        )
+        assert nm._ln_bwd_sum_pass_impl(g) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -276,3 +417,47 @@ class TestLnModulateGPU:
                 torch.testing.assert_close(a.float(), b.float(), rtol=1e-2, atol=1e-2)
             else:
                 assert torch.equal(a, b), name
+
+    @pytest.mark.parametrize("triton_ops", [False, True], ids=["opaque_ops", "triton_ops"])
+    def test_compiled_pass_rewrites_with_the_same_gradients(self, monkeypatch, triton_ops):
+        """With the opaque ops the pass rewrites the add once; with ``use_triton_ops`` Inductor traces through the
+        ``triton_op`` pair, the pass finds no ``ln_modulate_backward`` to rewrite (the config refuses the key
+        there) and the gradients stay what they were."""
+        import torch._inductor.config as inductor_config
+
+        # Both compiles for real: Inductor's FX-graph cache could serve the second from an earlier process (the
+        # pass's uuid is a hash of normalization.py), and the pass would then never run.
+        monkeypatch.setattr(inductor_config, "force_disable_caches", True)
+        opts = nm.LN_MOD_STRIDED | nm.LN_MOD_SINGLE_PASS
+        x0 = _rnd(512, B, H, seed=30)
+        mod0 = _rnd(B, 3 * H, seed=31, scale=0.3)
+        # Two consumers whose input gradients are bf16 GEMM outputs, as the single block's attention and MLP.
+        w1, w2 = _rnd(H, 64, seed=32, scale=H**-0.5), _rnd(H, 64, seed=33, scale=H**-0.5)
+        ga, gb = _rnd(512, B, 64, seed=34), _rnd(512, B, 64, seed=35)
+
+        def f(x, mod):
+            parts = mod.chunk(3, dim=-1)
+            y = nm._fused_eager_ln_modulate(SimpleNamespace(eps=EPS), x, parts[1], parts[0], triton_ops, opts)
+            return y @ w1, y @ w2
+
+        def run():
+            torch._dynamo.reset()
+            x, mod = x0.clone().requires_grad_(True), mod0.clone().requires_grad_(True)
+            a, b = torch.compile(f)(x, mod)
+            torch.autograd.backward([a, b], [ga, gb])
+            return x.grad, mod.grad
+
+        want = run()
+        counts = []
+        impl = nm._ln_bwd_sum_pass_impl
+        monkeypatch.setattr(nm, "_ln_bwd_sum_pass_impl", lambda g: counts.append(impl(g)) or counts[-1])
+        monkeypatch.setattr(inductor_config, "post_grad_custom_post_pass", None)
+        nm.install_ln_bwd_sum_pass()
+        try:
+            got = run()
+        finally:
+            inductor_config.post_grad_custom_post_pass = None
+            torch._dynamo.reset()
+        assert counts and sum(counts) == (0 if triton_ops else 1)
+        for a, b in zip(got, want):
+            assert torch.equal(a, b)

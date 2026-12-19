@@ -594,6 +594,7 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "adaln_ln_modulate_single_pass_bwd": getattr(
                     params, "adaln_ln_modulate_single_pass_bwd", False
                 ),
+                "adaln_ln_modulate_bwd_fused_sum": getattr(params, "adaln_ln_modulate_bwd_fused_sum", False),
             }
         )
 
@@ -782,6 +783,7 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "normalization",
                 "adaln_ln_modulate_strided",
                 "adaln_ln_modulate_single_pass_bwd",
+                "adaln_ln_modulate_bwd_fused_sum",
             ],
             "Precision & Optimization": [
                 "bf16",

@@ -50,6 +50,8 @@ class BaseDiffusionConfig(TransformerConfig):
         adaln_ln_modulate_strided: AdaLN's fused LN-modulate reads the scale / shift chunks in place, no contiguous
             copies (default: False)
         adaln_ln_modulate_single_pass_bwd: single-pass LN-modulate backward (default: False)
+        adaln_ln_modulate_bwd_fused_sum: the LN-modulate backward sums its two incoming gradients while loading
+            (an Inductor post-grad pass; default: False)
         sensitive_layers_enabled: Enable sensitive layer configuration (default: False)
         sensitive_layers_start: Number of sensitive layers at start (default: 0)
         sensitive_layers_end: Number of sensitive layers at end (default: 0)
@@ -135,9 +137,12 @@ class BaseDiffusionConfig(TransformerConfig):
     # LN-modulate options (opt-in), on Primus-Turbo's ln_modulate op; they change speed only and need no fp6.
     # adaln_ln_modulate_strided: the fused LN-modulate reads AdaLN's scale / shift chunks in place.
     # adaln_ln_modulate_single_pass_bwd: the LN-modulate backward as one pass over grad_output and x (dx, dscale,
-    # dshift from one read; 16 sequence slices).
+    # dshift from one read; 16 sequence slices), and
+    # adaln_ln_modulate_bwd_fused_sum an Inductor post-grad pass that folds the sum of the norm output's two
+    # incoming gradients (Flux single blocks: attention and MLP) into that pass.
     adaln_ln_modulate_strided: bool = False
     adaln_ln_modulate_single_pass_bwd: bool = False
+    adaln_ln_modulate_bwd_fused_sum: bool = False
 
     # Sensitive layer configuration (clean naming, maps to Megatron internals)
     sensitive_layers_enabled: bool = False
@@ -179,6 +184,7 @@ class BaseDiffusionConfig(TransformerConfig):
             self.num_layers_at_end_in_bf16 = self.sensitive_layers_end
 
         self._validate_fp6()
+        self._validate_adaln_options()
 
         if self.sensitive_layers_enabled and self.sensitive_layer_precision == "tw_fp8":
             _deferred_fp8 = "e4m3" if self.fp8 is None else None
@@ -262,6 +268,13 @@ class BaseDiffusionConfig(TransformerConfig):
             raise ValueError(
                 f"fp6 needs transformer_impl='local' (the MXFP6 linears are local-spec modules), "
                 f"got {self.transformer_impl!r}."
+            )
+
+    def _validate_adaln_options(self):
+        """Cross-checks of the AdaLN options (they need no fp6)."""
+        if self.adaln_ln_modulate_bwd_fused_sum and not self.adaln_ln_modulate_single_pass_bwd:
+            raise ValueError(
+                "adaln_ln_modulate_bwd_fused_sum applies to adaln_ln_modulate_single_pass_bwd; set it."
             )
 
     def validate(self):

@@ -175,22 +175,29 @@ Complete configuration class for Flux models, inheriting from `BaseDiffusionConf
 | `attention_dropout` | float | 0.0 | Attention dropout rate |
 | `adaln_ln_modulate_strided` | bool | False | AdaLN's fused LayerNorm + modulate reads the scale / shift chunks in place. Opt-in, see [AdaLN options](#adaln-options) |
 | `adaln_ln_modulate_single_pass_bwd` | bool | False | The LayerNorm + modulate backward as one pass over the gradient and x. Opt-in, see [AdaLN options](#adaln-options) |
+| `adaln_ln_modulate_bwd_fused_sum` | bool | False | An Inductor pass folds the sum of the norm output's two incoming gradients into that backward. Opt-in, see [AdaLN options](#adaln-options) |
 
 #### AdaLN options
 
 AdaLN's fused LayerNorm + modulate runs on Primus-Turbo's `ln_modulate` op
-(`primus_turbo.pytorch.ops.normalization`). Two keys pick its options. They change speed only and need neither
-`fp6` nor a particular precision recipe. Both are `BaseDiffusionConfig` fields, default to off and are set under the
+(`primus_turbo.pytorch.ops.normalization`). Three keys pick its options. They change speed only and need neither
+`fp6` nor a particular precision recipe. They are `BaseDiffusionConfig` fields, default to off and are set under the
 model overrides.
 
 | Key | Default | What it does |
 |-----|---------|--------------|
 | `adaln_ln_modulate_strided` | `false` | The fused LN-modulate reads the scale / shift chunks of the modulation output in place instead of copying them. Same values. |
 | `adaln_ln_modulate_single_pass_bwd` | `false` | The LN-modulate backward as one pass over the gradient and x, over 16 sequence slices. dx is bit-identical to the two-kernel backward; dscale and dshift are regrouped fp32 sums. |
+| `adaln_ln_modulate_bwd_fused_sum` | `false` | Needs `adaln_ln_modulate_single_pass_bwd` and torch.compile. An Inductor post-grad pass folds the sum of the norm output's two incoming gradients (a single block's attention and MLP) into that pass (`ln_modulate_backward2`, bit-identical to the separate add). |
 
 The keys option the fused op, so the config refuses them with `adaln_plain_ops: true` and, when torch.compile is
-enabled, with `torch_compile.fused_ln_modulate: false`, which run the plain ops. On a Primus-Turbo without
-`ln_modulate`, AdaLN raises when it is built with either key set.
+enabled, with `torch_compile.fused_ln_modulate: false`, which run the plain ops. It also refuses
+`adaln_ln_modulate_bwd_fused_sum` without torch.compile (the compile step installs the pass), with
+`use_triton_ops: true` (Inductor traces through the `triton_op` pair, so the pass finds nothing to rewrite) and, on
+`transformer_impl: transformer_engine`, with `torch_compile.strategy: double_stack` (it compiles the double blocks
+only; the pass is for the single blocks). On a Primus-Turbo without `ln_modulate`, AdaLN raises when it is built with a
+key set. `adaln_ln_modulate_bwd_fused_sum` warns and leaves Inductor's `post_grad_custom_post_pass` alone when another
+pass is already installed.
 
 #### Configuration examples
 

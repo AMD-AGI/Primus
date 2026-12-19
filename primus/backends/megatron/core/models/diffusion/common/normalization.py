@@ -19,6 +19,7 @@ Reference:
     - Flux Paper: "Flux: A Scalable Diffusion Model"
 """
 
+import warnings
 from typing import Optional, Tuple
 
 import torch
@@ -886,6 +887,8 @@ _triton_fused_ln_modulate.register_autograd(
 #   LN_MOD_SINGLE_PASS  (adaln_ln_modulate_single_pass_bwd)  the backward as one pass over grad_output and x.
 #                        dx is bit-identical to the two-kernel path; dscale and dshift are fp32 sums
 #                        regrouped over 16 sequence slices.
+#   adaln_ln_modulate_bwd_fused_sum: an Inductor pass rewrites add(a, b) -> backward into backward2(a, b),
+#                        which sums while loading (install_ln_bwd_sum_pass).
 # ---------------------------------------------------------------------------
 
 # Primus-Turbo's option bits of its ``ln_modulate`` op (compared with its own constants when it is first imported).
@@ -950,6 +953,100 @@ def ln_modulate_opts(config) -> int:
             "adaln_ln_modulate_strided / adaln_ln_modulate_single_pass_bwd", "unset these keys"
         )
     return opts
+
+
+def _ln_bwd_sum_pass_impl(graph) -> int:
+    """Post-grad FX pass: ``ln_mod_bwd(add(a, b), *rest)`` -> ``ln_mod_bwd2(a, b, *rest)``.
+
+    Applies only when the backward runs single-pass (``LN_MOD_SINGLE_PASS`` in its ``opts``), the
+    add's sole user is the backward, both operands match its shape and dtype and that dtype is x's (the
+    kernel rounds the sum to x's dtype, which is the add's own rounding only then), so the rewrite never
+    changes what anything else reads or the gradients. Returns the number of rewrites, for tests.
+    """
+    from torch.fx.operator_schemas import normalize_function
+
+    aten = torch.ops.aten
+    target = torch.ops.primus_turbo.ln_modulate_backward.default
+    rewritten = 0
+    for node in list(graph.nodes):
+        if node.op != "call_function" or node.target is not target:
+            continue
+        # Arguments may arrive positionally or by name; resolve them against the schema.
+        norm = normalize_function(target, node.args, node.kwargs, normalize_to_only_use_kwargs=True)
+        if norm is None:
+            continue
+        kw = dict(norm.kwargs)
+        opts = kw.get("opts", 0)
+        if not isinstance(opts, int) or not opts & LN_MOD_SINGLE_PASS:
+            continue
+        add = kw.get("grad_output")
+        if not (
+            hasattr(add, "op")
+            and add.op == "call_function"
+            and add.target is aten.add.Tensor
+            and len(add.users) == 1
+            and len(add.args) == 2
+            and not add.kwargs
+            and all(hasattr(t, "op") for t in add.args)
+        ):
+            continue
+        vals = [t.meta.get("val") for t in (*add.args, add)]
+        x_val = getattr(kw["x"], "meta", {}).get("val")
+        if any(v is None for v in (*vals, x_val)) or any(
+            v.shape != vals[-1].shape or v.dtype != vals[-1].dtype for v in vals[:2]
+        ):
+            continue
+        if vals[-1].dtype != x_val.dtype:
+            continue
+        with graph.inserting_before(node):
+            fused = graph.call_function(
+                torch.ops.primus_turbo.ln_modulate_backward2.default,
+                (add.args[0], add.args[1], kw["x"], kw["mean"], kw["rstd"], kw["scale"], opts),
+            )
+        # Not a wholesale copy: node.meta["eager_input_vals"] holds the *old* op's fake
+        # inputs, which Inductor would try to normalise against this op's schema. Without it
+        # Inductor treats the node as pass-inserted, which it is.
+        fused.meta = {k: v for k, v in node.meta.items() if k != "eager_input_vals"}
+        node.replace_all_uses_with(fused)
+        graph.erase_node(node)
+        graph.erase_node(add)
+        rewritten += 1
+    return rewritten
+
+
+def install_ln_bwd_sum_pass() -> None:
+    """Register ``_ln_bwd_sum_pass_impl`` as Inductor's post-grad custom pass.
+
+    Called by the Flux compile step when ``adaln_ln_modulate_bwd_fused_sum`` is set (it needs torch.compile
+    and the opaque ``ln_modulate`` ops, not ``use_triton_ops``: ``FluxConfig`` refuses the key otherwise).
+    Being a CustomGraphPass with a uuid keeps Inductor's FX-graph cache keyed on this code. Raises on a
+    Primus-Turbo without ``ln_modulate``, whose backward the pass rewrites to.
+    """
+    require_turbo_ln_modulate("adaln_ln_modulate_bwd_fused_sum", "unset this key")
+    import torch._inductor.config as inductor_config
+    from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_files
+
+    existing = inductor_config.post_grad_custom_post_pass
+    if existing is not None:
+        if getattr(existing, "_primus_ln_bwd_sum", False):
+            return
+        # A speed-only key: keep the other pass and the unfused add (same gradients).
+        warnings.warn(
+            f"adaln_ln_modulate_bwd_fused_sum: Inductor's post_grad_custom_post_pass is already {existing!r}; "
+            "not replacing it, so the LN-modulate backward keeps its separate gradient add."
+        )
+        return
+
+    class _LnBwdSumPass(CustomGraphPass):
+        _primus_ln_bwd_sum = True
+
+        def __call__(self, graph):
+            _ln_bwd_sum_pass_impl(graph)
+
+        def uuid(self):
+            return get_hash_for_files((__file__,))
+
+    inductor_config.post_grad_custom_post_pass = _LnBwdSumPass()
 
 
 def _fused_eager_ln_modulate(
