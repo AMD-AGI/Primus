@@ -30,9 +30,14 @@ gaps and measures the per-action costs, and the steps after it wait the simulato
 (ranks ``2j`` and ``2j + 1`` of the slice's world, a communicator of its own): the same bytes, dtypes and counts the real rank sends and
 receives, and the same values as ``synthetic``.
 
+``dp_replicas: R`` (R > 1) stands for the other replicas of hybrid sharding: at the end of every step the slice all-reduces what FSDP2's
+replicate all-reduce works on (the padded gradient shard of every parameter group, in the reduce dtype) over the stage's world, one group
+after the other through a scratch tensor that it frees at once, so it holds nothing between steps (real HSDP all-reduces the gradients in
+place); no gradient changes (:class:`slice_runner.ReplicateBuffers`).
+
 Supported (everything else is refused at setup with a message): ``V: 1``, ``schedule: 1f1b``, ``neighbours: replay``, ``synthetic`` or
-``traffic`` (``synthetic`` and ``traffic`` only for the rank that owns stage 0; ``traffic`` needs an even world), ``timing: free`` or ``replay``, no context or tensor parallelism, no hybrid sharding,
-``dp_replicas: 1``, activation checkpointing off or full, expert parallelism off or token-choice.
+``traffic`` (``synthetic`` and ``traffic`` only for the rank that owns stage 0; ``traffic`` needs an even world), ``timing: free`` or ``replay``, no context or tensor parallelism, no hybrid sharding
+(``parallelism.dp_replicate``; ``dp_replicas`` is its emulation), activation checkpointing off or full, expert parallelism off or token-choice.
 """
 
 from __future__ import annotations
@@ -143,8 +148,6 @@ def validate_slice(
         refuse(f"tensor parallelism (parallelism.tp_size {tp})")
     if dp_replicate > 1:
         refuse(f"hybrid sharding (parallelism.dp_replicate {dp_replicate})")
-    if cfg.dp_replicas != 1:
-        refuse(f"dp_replicas: {cfg.dp_replicas}")
     if checkpoints:
         refuse("a checkpoint or export (training.save_steps, training.output_dir with checkpoint.final_save)")
     checkpointed = options.flag("primus_diffusion_parallel.activation_checkpointing", False)
@@ -278,6 +281,9 @@ class SliceEngine(PipelineEngine):
     no pipeline communication. See the module docstring."""
 
     _gap_note_logged = False  #: ``timing: replay``: the first replayed step has been said in the log
+    _replicate_note_logged = (
+        False  #: ``dp_replicas > 1``: the first step's all-reduce has been said in the log
+    )
 
     def __init__(self, model, config=None, extension_points=None, sampler=None):
         super().__init__(model, config, extension_points, sampler)
@@ -458,6 +464,14 @@ class SliceEngine(PipelineEngine):
                 _log_rank_0(
                     f"slice run (timing: replay): {len(result.gaps)} idle gaps of {sum(g for _, g, _ in result.gaps):.4f} s in total "
                     "before this stage's receives, from the simulator and the action costs of the step after the warm-up"
+                )
+            if cfg.dp_replicas > 1 and not self._replicate_note_logged:
+                self._replicate_note_logged = True
+                rep = result.replicate
+                _log_rank_0(
+                    f"slice run (dp_replicas: {cfg.dp_replicas}): the end of every step all-reduces {rep['groups']} replicate buffers of "
+                    f"{rep['bytes']} bytes in total over this stage's world, through a scratch of {rep['scratch_bytes']} bytes that is freed "
+                    "after each step (nothing is held between steps; no gradient changes)"
                 )
             if self._records is not None:
                 self._records.end_schedule(result.times)

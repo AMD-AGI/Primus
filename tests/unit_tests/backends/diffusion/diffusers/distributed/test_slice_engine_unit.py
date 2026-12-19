@@ -81,6 +81,8 @@ def test_the_supported_combinations_pass_setup(extra):
     _validate()
     _load({"neighbours": "traffic", "rank": 0})
     _validate()
+    _load({"dp_replicas": 4})
+    _validate()
 
 
 # ------------------------------------------------------------------------------------------------ what is refused, one test each
@@ -102,7 +104,6 @@ def test_the_supported_combinations_pass_setup(extra):
         ({}, {"cp": 2}, r"context parallelism .* is not supported yet"),
         ({}, {"tp": 2}, r"tensor parallelism .* is not supported yet"),
         ({}, {"dp_replicate": 2}, r"hybrid sharding .* is not supported yet"),
-        ({"dp_replicas": 2}, {}, r"dp_replicas: 2 is not supported yet"),
         ({}, {"checkpoints": True}, r"a checkpoint or export .* is not supported yet"),
     ],
 )

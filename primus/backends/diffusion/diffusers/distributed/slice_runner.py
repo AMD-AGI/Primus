@@ -24,7 +24,7 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
         neighbours: synthetic    # synthetic | replay | traffic (synthetic + real p2p between a pair); replay may be {mode: replay, path: <file>}
         timing: free             # free | replay (the idle gaps of the real pipeline before each receive)
         cp: 1                    # context-parallel degree of the emulated pipeline (the carry between stages is CP-local)
-        dp_replicas: 1           # only 1 is supported: the replica emulation is not built yet
+        dp_replicas: 1           # R > 1: the end-of-step replicate all-reduce of hybrid sharding at R, through a scratch (FSDP2 chunks)
 
 * **Build.** :func:`pp.build_virtual_stage` keeps only the chunks of virtual rank ``k`` of a meta-built model (the prologue
   only if ``k`` owns stage 0, the epilogue only if it owns the last stage); the seeded init gives every parameter the value it has
@@ -76,6 +76,21 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
   record; on a CUDA device it is a busy wait on the current stream (:class:`DeviceWaiter`, torch's sleep op calibrated once per run: the
   real stage spins in its receive, so a host sleep would not idle the stream), on the CPU a host sleep (:class:`HostWaiter`). It changes
   no value.
+* **Data-parallel replicas.** ``dp_replicas: R`` with R > 1 stands for the other R - 1 replicas of hybrid sharding (HSDP), which one
+  slice does not have: FSDP2 reduce-scatters the gradient of every parameter group over the shard group and then all-reduces the
+  scattered gradient over the replicate group, **in place** on the reduce-scatter output (the group's padded shard, ``padded_sharded_param_size``
+  of the parameters that got a gradient, in the reduce dtype). That output backs the sharded ``.grad`` (each ``.grad`` is a view of it when
+  the reduce dtype is the gradient's dtype), so HSDP holds no buffer beyond the gradients: at the same shard size a real HSDP rank holds
+  what the slice holds at ``dp_replicas: 1``. At the end of every step the slice therefore makes **no resident buffer**: it all-reduces one
+  buffer per such parameter group over ``replicate_group`` (default: the default group, the slice's world), one after the other through one
+  scratch tensor of the largest group's bytes that is allocated inside the call and freed at its end (:class:`ReplicateBuffers`), so the same
+  number of operations and bytes cross the links and the memory after the step equals the one of ``dp_replicas: 1``. The gradients are
+  untouched and equal ``dp_replicas: 1`` bit for bit. The payload does not depend on R (a ring over R ranks moves ``2 (R - 1) / R`` of it per
+  rank; the emulation's ring is over the slice's world: the projection adds that difference). Two cases are refused, because the slice would
+  report less than a real rank holds or counts: a group whose reduce dtype is not its gradient's dtype (real HSDP keeps the reduce-dtype output
+  until the backward ends; ``reduce_dtype: bfloat16`` with float32 master parameters), and a chunk that ran a backward, has trainable
+  parameters and got no gradient in any of its groups (its replicate all-reduce would be left out of the counts). The chunks must be FSDP2
+  roots.
 
 Requirements: the carry between stages has one shape and dtype signature (every boundary of a block stack that keeps the hidden
 shape does; checked at the first forward of every stage). With ``cp > 1`` it is the **CP-local** signature: the sequence axes the
@@ -92,7 +107,17 @@ import inspect
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import torch
 from torch import nn
@@ -1586,6 +1611,159 @@ class ReplayTiming:
     warmup_steps: int = 0
 
 
+def _fsdp_param_groups(module: Any) -> List[Any]:
+    """The FSDP2 parameter groups of the unit ``module`` (``fully_shard`` makes one per unit and mesh; torch versions keep them as a
+    list or as one attribute)."""
+    state = module._get_fsdp_state()
+    groups = getattr(state, "_fsdp_param_groups", None)
+    if groups is None:
+        one = getattr(state, "_fsdp_param_group", None)
+        groups = [] if one is None else [one]
+    return [g for g in groups if g is not None]
+
+
+def _reduce_dtype_of(group: Any, fp: Any) -> torch.dtype:
+    """The dtype FSDP2 reduces ``group``'s gradient in: the policy's own (``group._reduce_dtype``); with none, the dtype the gradient has
+    after the backward, which is the gather's compute dtype (``param_dtype``) or else the parameter's own dtype (``orig_dtype``).
+    """
+    return getattr(group, "_reduce_dtype", None) or fp.param_dtype or fp.orig_dtype
+
+
+def _group_entry(label: str, group: Any) -> Optional[Tuple[str, int, torch.dtype]]:
+    """``(label, elements, dtype)`` of the replicate all-reduce of one FSDP2 parameter group, or ``None`` when none of its parameters got a
+    gradient (such a group does not reduce). Refuses a group that reduces in another dtype than its gradient has.
+    """
+    params = [fp for fp in group.fsdp_params if fp.sharded_param.grad is not None]
+    if not params:
+        return None
+    dtype = _reduce_dtype_of(group, params[0])
+    grad_dtype = params[0].sharded_param.grad.dtype
+    if dtype != grad_dtype:
+        raise ValueError(
+            f"dp_replicas > 1: the FSDP2 parameter group {label} reduces in {dtype} but its gradient is {grad_dtype}. A real hybrid-sharded "
+            f"rank then keeps the {dtype} output of the reduce-scatter until the end of the backward, next to the gradient (a gradient of the "
+            "reduce dtype is a view of that output and holds nothing extra), and the slice holds no such buffer, so it would report less memory "
+            "than a real rank. Use primus_diffusion_parallel.reduce_dtype: float32 with float32 parameters, or dp_replicas: 1"
+        )
+    return label, sum(fp.padded_sharded_param_size.numel() for fp in params), dtype
+
+
+def _refuse_chunk_without_gradient(
+    chunk: Any, entries: int, backward_stages: Optional[Collection[int]]
+) -> None:
+    """A chunk that has trainable parameters and ran a backward in the step but has no parameter group with a gradient would leave its
+    replicate all-reduce out of the payload: refused, with the stage in the message."""
+    if backward_stages is None or entries or chunk.stage not in backward_stages:
+        return
+    if any(p.requires_grad for p in chunk.parameters()):
+        raise ValueError(
+            f"dp_replicas > 1: stage {chunk.stage} has trainable parameters and ran a backward in this step, but none of its FSDP2 parameter "
+            "groups got a gradient (the step lost the gradients of this stage; for example the zero-bubble V schedule drops the weight "
+            "gradients of a unit that resharded after its forward), so the replicate all-reduce of this stage would be left out of the counts"
+        )
+
+
+def replicate_payload(
+    chunks: Sequence[nn.Module], backward_stages: Optional[Collection[int]] = None
+) -> List[Tuple[str, int, torch.dtype]]:
+    """``(label, elements, dtype)`` of the all-reduce the replicate group of hybrid sharding runs, one per FSDP2 parameter group of the
+    chunks that has a parameter with a gradient: the group's gradient after the reduce-scatter, i.e. the padded shard of each such parameter
+    (``FSDPParam.padded_sharded_param_size``) in the group's reduce dtype (:func:`_reduce_dtype_of`). Call it after the step's gradient
+    reduction (the sharded parameters' ``.grad`` are what FSDP2 reduced; a parameter without one is not reduced). Every chunk must be an
+    FSDP2 root. ``backward_stages``: the stages that ran a backward in the step; a chunk of those with trainable parameters and no group with
+    a gradient is refused (``None``: the step has not run, no such check)."""
+    from torch.distributed.fsdp import FSDPModule
+
+    out: List[Tuple[str, int, torch.dtype]] = []
+    seen = set()
+    for chunk in chunks:
+        if not isinstance(chunk, FSDPModule):
+            raise ValueError(
+                "dp_replicas > 1 emulates the all-reduce of hybrid sharding over the gradient shards of FSDP2: every chunk must be an "
+                "FSDP2 root (pass fsdp= or sharded chunks=)"
+            )
+        found = 0
+        for name, module in chunk.named_modules():
+            if not isinstance(module, FSDPModule):
+                continue
+            for group in _fsdp_param_groups(module):
+                if id(group) in seen:
+                    continue
+                seen.add(id(group))
+                entry = _group_entry(f"stage{getattr(chunk, 'stage', '?')}.{name or 'root'}", group)
+                if entry is not None:
+                    out.append(entry)
+                    found += 1
+        _refuse_chunk_without_gradient(chunk, found, backward_stages)
+    return out
+
+
+class ReplicateBuffers:
+    """The data-parallel replicas of ``dp_replicas: R`` (see the module docstring). :meth:`reduce` takes a payload (:func:`replicate_payload`)
+    and all-reduces one buffer per entry over ``group``, one after the other (each waited before the next), through **one scratch tensor** of
+    the largest entry's bytes that it allocates (zero-filled) and frees inside the call. Nothing is held between steps: a real hybrid-sharded
+    rank all-reduces the reduce-scatter output in place, and that output is the gradient, so it holds no extra buffer. ``moved`` counts the
+    all-reduce operations and payload bytes issued since the object was made."""
+
+    def __init__(
+        self,
+        replicas: int,
+        group: Any = None,
+        device: Any = "cpu",
+        clock: Callable[[], float] = time.perf_counter,
+        event: Any = None,
+    ):
+        import torch.distributed as dist
+
+        if replicas < 2:
+            raise ValueError(f"ReplicateBuffers stands for dp_replicas >= 2, got {replicas}")
+        if not (dist.is_available() and dist.is_initialized()):
+            raise ValueError(
+                "dp_replicas > 1 runs an all-reduce over the slice's data-parallel group: initialise torch.distributed first"
+            )
+        self.replicas = replicas
+        self.group = group if group is not None else dist.group.WORLD
+        self.device = torch.device(device)
+        self._clock, self._event = clock, event
+        self.moved: Dict[str, int] = {"ops": 0, "bytes": 0}
+
+    def reduce(self, payload: Sequence[Tuple[str, int, torch.dtype]]) -> Dict[str, Any]:
+        """All-reduce the buffers of ``payload``. Returns ``replicas``, ``groups`` (the buffers, one all-reduce each), ``ops`` and ``bytes``
+        (payload of this call), ``scratch_bytes`` (the transient peak: the scratch, freed before the call returns), ``resident_bytes`` (what
+        the call leaves allocated: 0 by construction, and on a CUDA device the allocator's own count of it) and ``seconds`` (``perf_counter``
+        on the CPU, CUDA events on a device)."""
+        import torch.distributed as dist
+
+        entries = [(n, d) for _, n, d in payload if n > 0]
+        scratch_bytes = max((n * d.itemsize for n, d in entries), default=0)
+        cuda = self.device.type == "cuda"
+        before = torch.cuda.memory_allocated(self.device) if cuda else None
+        timer = ActionTimer(self.device, self._clock, self._event)
+        action: Action = ("DP_ALL_REDUCE", -1, None)
+        moved = 0
+        scratch = torch.zeros(scratch_bytes, dtype=torch.uint8, device=self.device)
+        timer.start()
+        for n, d in entries:
+            buffer = scratch[: n * d.itemsize].view(d)
+            dist.all_reduce(buffer, group=self.group, async_op=True).wait()
+            moved += n * d.itemsize
+            del buffer
+        timer.stop(action)
+        del scratch
+        self.moved["ops"] += len(entries)
+        self.moved["bytes"] += moved
+        resident = torch.cuda.memory_allocated(self.device) - before if cuda else 0
+        return dict(
+            replicas=self.replicas,
+            groups=len(entries),
+            ops=len(entries),
+            bytes=moved,
+            scratch_bytes=scratch_bytes,
+            resident_bytes=resident,
+            seconds=timer.seconds()[0][1],
+        )
+
+
 @dataclass
 class SliceResult:
     #: micro-batch -> loss as ``loss_fn`` returned it (detached); only on the last-stage owner
@@ -1605,6 +1783,8 @@ class SliceResult:
     p2p: Dict[Tuple[str, str, int, int], Tuple[Tuple[torch.dtype, Tuple[int, ...]], ...]] = field(
         default_factory=dict
     )
+    #: ``dp_replicas > 1``: what the end-of-step all-reduce did (:meth:`ReplicateBuffers.reduce`); empty for ``dp_replicas: 1``
+    replicate: Dict[str, Any] = field(default_factory=dict)
 
 
 class SliceRunner:
@@ -1618,7 +1798,8 @@ class SliceRunner:
     ``chunks`` (instead of ``fsdp``) are the chunks of ``model`` the caller has already made and sharded, with the same policy the
     real stage gets (the trainer's build hooks): the mesh checks of ``fsdp=`` are then the caller's. ``replay`` (:class:`ReplayTiming`) and
     ``waiter`` (:class:`HostWaiter` / :class:`DeviceWaiter`, chosen by the device when not given) are for ``timing: replay``.
-    ``traffic_group`` (a process group of the two ranks of a pair) is for ``neighbours: traffic``.
+    ``traffic_group`` (a process group of the two ranks of a pair) is for ``neighbours: traffic``. ``replicate_group`` (default: the default
+    group) is the group the all-reduce of ``dp_replicas > 1`` runs over.
     """
 
     def __init__(
@@ -1637,6 +1818,7 @@ class SliceRunner:
         replay: Optional[ReplayTiming] = None,
         waiter: Any = None,
         traffic_group: Any = None,
+        replicate_group: Any = None,
     ):
         require_torch_pipelining()
         if cfg.timing != "replay" and (replay is not None or waiter is not None):
@@ -1649,11 +1831,8 @@ class SliceRunner:
         if cfg.neighbours != "traffic" and traffic_group is not None:
             raise ValueError("traffic_group= is for neighbours: traffic")
         self.traffic_group = traffic_group
-        if cfg.dp_replicas > 1:
-            raise NotImplementedError(
-                f"{SECTION}.{VIRTUAL_KEY}.dp_replicas: {cfg.dp_replicas} (the replicate buffers and the end-of-step all-reduce) "
-                "is not supported yet; use dp_replicas: 1, otherwise the data-parallel memory and traffic would be silently left out"
-            )
+        if cfg.dp_replicas == 1 and replicate_group is not None:
+            raise ValueError("replicate_group= is for dp_replicas > 1")
         if cfg.cp > 1 and cp_split_dims is None and carry_meta is None and recording is None:
             cp_local_signature((), cfg.cp, None)  # raises: the signature of the dry run needs the split axes
         from torch.distributed.fsdp import FSDPModule
@@ -1722,6 +1901,11 @@ class SliceRunner:
             chunk.bind_parameters()
         self.chunks = {c.stage: c for c in chunks}
         _refuse_split_backward_with_resharding(chunks, self.actions)
+        #: the end-of-step replicate all-reduce of ``dp_replicas > 1`` (None for ``dp_replicas: 1``)
+        self._replicate: Optional[ReplicateBuffers] = None
+        if cfg.dp_replicas > 1:
+            replicate_payload(self.chunks.values())  # refuses a chunk that is not an FSDP2 root, at set-up
+            self._replicate = ReplicateBuffers(cfg.dp_replicas, replicate_group, self.device)
         self._carry_meta = None if carry_meta is None else tuple(carry_meta)
         self.cp_split_dims = (
             cp_split_dims if cp_split_dims is None or callable(cp_split_dims) else tuple(cp_split_dims)
@@ -2075,9 +2259,13 @@ class SliceRunner:
         self._reshard_all()  # at rest: every FSDP2 unit sharded (a no-op when the schedule already released it)
         for chunk in self.chunks.values():
             chunk.bind_parameters()
+        replicate = {}
+        if self._replicate is not None:
+            backward_stages = {sid for kind, sid, _ in trace if kind in ("B", "I", "W")}
+            replicate = self._replicate.reduce(replicate_payload(self.chunks.values(), backward_stages))
         times = timer.seconds()
         if self.replay is None:
-            return SliceResult(losses, trace, times, executed, p2p=p2p)
+            return SliceResult(losses, trace, times, executed, p2p=p2p, replicate=replicate)
         measured = gap_timer.seconds() if gap_timer is not None else []
         self._after_step_replay(times)
         return SliceResult(
@@ -2088,6 +2276,7 @@ class SliceRunner:
             [(a, want, got) for (a, want), (_, got) in zip(asked, measured)],
             gap_timer is not None,
             p2p,
+            replicate,
         )
 
     def _gap_clock(self) -> Dict[str, Any]:
