@@ -31,6 +31,9 @@ import glob
 import json
 import math
 import os
+import threading
+import weakref
+from collections import OrderedDict
 
 import torch
 from diffusers import NucleusMoEImageTransformer2DModel
@@ -218,21 +221,60 @@ def _active_experts_per_token(layer) -> float:
     return float(getattr(cfg, "top_k", 1) or 1)
 
 
+#: the rotary tables of a ``pos_embed`` module, per (image shapes, text length, device), oldest first (``_rotary_for``)
+_ROTARY_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_ROTARY_LOCK = threading.Lock()
+#: a run has one latent shape and a few text lengths; the bound keeps a bucketed run from growing the cache without end
+_ROTARY_ENTRIES = 8
+
+
+def _hashable(value):
+    return tuple(_hashable(v) for v in value) if isinstance(value, (list, tuple)) else value
+
+
+def _rotary_for(pos_embed, img_shapes, text_seq_len, device):
+    """``pos_embed(img_shapes, max_txt_seq_len=text_seq_len, device=device)``, computed once per distinct (image shapes, text
+    length, device) and returned as it is afterwards.
+
+    The diffusers rotary module makes two int64 scalars from Python numbers with ``torch.tensor(..., device=device)`` and uploads its
+    position table on every call. Each scalar is a blocking host-to-device copy that waits for everything queued on the compute
+    stream, and a pipeline stage calls the module at the start of every micro-batch forward: under the threaded DualPipeV overlap
+    the forward thread then waits for the backward thread's queued kernels, twice per forward, before it can issue its own. The
+    tables are constants of those three inputs (the module has no parameter, the tables carry no gradient), so a repeat call returns
+    the first call's tensors, bit for bit. Shapes that cannot be hashed take the uncached call."""
+    try:
+        key = (_hashable(img_shapes), int(text_seq_len), str(device))
+        hash(key)
+    except TypeError:
+        return pos_embed(img_shapes, max_txt_seq_len=text_seq_len, device=device)
+    with _ROTARY_LOCK:
+        entries = _ROTARY_CACHE.setdefault(pos_embed, OrderedDict())
+        hit = entries.get(key)
+    if hit is not None:
+        return hit
+    tables = pos_embed(img_shapes, max_txt_seq_len=text_seq_len, device=device)
+    with _ROTARY_LOCK:
+        entries[key] = tables
+        while len(entries) > _ROTARY_ENTRIES:
+            entries.popitem(last=False)
+    return tables
+
+
 def nucleus_stage_forward(
     model, blocks, carry, shape, first, last, *, img_shapes, encoder_hidden_states_mask=None
 ):
     """One pipeline stage of ``NucleusMoEImageTransformer2DModel.forward`` (``distributed/pp.py`` installs it).
 
     The model's own non-block glue, in the stock order and with the stock arithmetic, around the ``blocks`` this stage owns:
-    the first stage runs the prologue (``img_in``, ``txt_norm``, the timestep embedding), every stage rebuilds the rotary table
-    and the joint attention mask locally, the last stage runs the epilogue (``norm_out``, ``proj_out``). The block, attention
-    and router code is not copied; the glue is adapted from diffusers (the stock forward, diffusers 0.43). ``carry`` is
-    ``(latents, timestep, text)`` for the first stage and the previous stage's ``(hidden_states, encoder_hidden_states, temb)``
-    otherwise (``encoder_hidden_states`` is the normalised text, which a block reads but does not update, and the MoE gate
-    reads ``temb``); a non-last stage returns that 3-tuple, the last stage the prediction. ``img_shapes`` and the text mask
-    arrive as the plan's ``stage_kwargs`` (they are the micro-batch's conditioning, not carried; the packed ``shape`` does not
-    give the image height and width). The stage-glue test compares the composed stages with the stock forward bit for bit, so a
-    diffusers change to the glue fails there.
+    the first stage runs the prologue (``img_in``, ``txt_norm``, the timestep embedding), every stage gets the rotary table (built
+    once per shape, ``_rotary_for``) and rebuilds the joint attention mask locally, the last stage runs the epilogue (``norm_out``,
+    ``proj_out``). The block, attention and router code is not copied; the glue is adapted from diffusers (the stock forward,
+    diffusers 0.43). ``carry`` is ``(latents, timestep, text)`` for the first stage and the previous stage's
+    ``(hidden_states, encoder_hidden_states, temb)`` otherwise (``encoder_hidden_states`` is the normalised text, which a block
+    reads but does not update, and the MoE gate reads ``temb``); a non-last stage returns that 3-tuple, the last stage the
+    prediction. ``img_shapes`` and the text mask arrive as the plan's ``stage_kwargs`` (they are the micro-batch's conditioning,
+    not carried; the packed ``shape`` does not give the image height and width). The stage-glue test compares the composed stages
+    with the stock forward bit for bit, so a diffusers change to the glue fails there.
     """
     # a private diffusers helper: imported here so that a diffusers release without it fails this stage glue, not the import
     # of every model in this file
@@ -251,7 +293,7 @@ def nucleus_stage_forward(
     text_seq_len, _, encoder_hidden_states_mask = _compute_text_seq_len_from_mask(
         encoder_hidden_states, encoder_hidden_states_mask
     )
-    image_rotary_emb = model.pos_embed(img_shapes, max_txt_seq_len=text_seq_len, device=hidden_states.device)
+    image_rotary_emb = _rotary_for(model.pos_embed, img_shapes, text_seq_len, hidden_states.device)
     block_attention_kwargs = {}
     if encoder_hidden_states_mask is not None:
         batch_size, image_seq_len = hidden_states.shape[:2]
