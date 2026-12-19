@@ -1078,12 +1078,13 @@ class PipelineEngine(DiffusersEngine):
         """``input_args`` / ``output_args`` / ``input_grads`` / ``output_grads`` of this stage, from one no-grad dry run of
         the real stages under the engine's autocast: stage 0 runs on the first micro-batch and sends its output tuple
         (shapes and dtypes first, then the tensors) to stage 1, and so on. Torch 2.14 takes the gradient metadata of a
-        static stage from the user, and a non-first stage's carried inputs must be declared grad-requiring.
+        static stage from the user, and a non-first stage's carried inputs must be declared grad-requiring. With compile on the
+        blocks run eagerly in the dry run (:func:`_eager_dry_run`).
         """
         dist = torch.distributed
         k, n = pm.pp_rank, pm.dims.pp
         shape = tuple(micro.xt.shape)
-        with torch.no_grad(), self._autocast():
+        with torch.no_grad(), self._autocast(), _eager_dry_run():
             if k == 0:
                 carry = self._first_args(micro)
             else:
@@ -1284,6 +1285,22 @@ def require_fsdp_root(module: torch.nn.Module) -> None:
             "stage to be the FSDP2 root (primus_diffusion_parallel.sharding zero2/zero3); a wrapper around it would "
             "make FSDP reduce every micro-batch"
         )
+
+
+def _eager_dry_run() -> contextlib.AbstractContextManager:
+    """The scope of a stage-metadata dry run (``_static_metadata``, ``pp_virtual._static_chunk_metadata``). The dry run needs the shapes
+    and dtypes of the carried tensors only, so with per-block compile on it runs the blocks eagerly (``torch.compiler.set_stance``
+    ``"force_eager"``): no no-grad cache entry per block class, and the stages do not compile one after the other (stage ``k`` waits
+    for stage ``k - 1``'s output) inside the collective timeout. A run without compile gets no scope: its path is unchanged.
+
+    Call it only as a ``with`` item: torch's ``set_stance`` takes effect when it is constructed (not when it is entered), and the stance is
+    process-global, so a scope built and not entered would leave the process eager.
+    """
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    if not CompileConfig.from_options().enable:
+        return contextlib.nullcontext()
+    return torch.compiler.set_stance("force_eager")
 
 
 def _reshard(module: torch.nn.Module) -> None:
