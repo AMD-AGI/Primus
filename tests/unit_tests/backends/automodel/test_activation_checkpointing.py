@@ -535,5 +535,85 @@ class TestSelectiveKeepsAttention:
         assert helpers._SELECTIVE_AC_MUST_SAVE_OPS == before
 
 
+def test_recompute_context_carries_compile_config_overrides():
+    """The keep policy's recompute runs on autograd's thread; it must see the training thread's compile config
+    overrides, or a guard that reads one (e.g. ``compile_on_one_rank`` when tracing a collective) recompiles there.
+    """
+    import contextlib
+    import threading
+
+    torch = pytest.importorskip("torch")
+    from torch.utils._config_module import _UNSET_SENTINEL
+
+    from primus.backends.automodel.distributed import activation_checkpointing as ac
+
+    var = torch.compiler.config._config["compile_on_one_rank"].user_override
+    token = var.set(False)
+    try:
+        overrides = ac._compile_config_overrides()
+        assert (var, False) in overrides
+        seen = {}
+
+        def worker():
+            seen["before"] = var.get()
+            with ac._with_config_overrides(contextlib.nullcontext(), overrides):
+                seen["inside"] = var.get()
+            seen["after"] = var.get()
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+        assert seen == {"before": _UNSET_SENTINEL, "inside": False, "after": _UNSET_SENTINEL}
+    finally:
+        var.reset(token)
+
+
+def test_runtime_kernel_tuning_runs_outside_dispatch_modes():
+    """Inductor's runtime tuning must not reach a selective-checkpoint dispatch mode (its scratch ops would make the
+    recompute disagree with the forward)."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch._inductor.runtime.triton_heuristics")
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from primus.backends.automodel.distributed import activation_checkpointing as ac
+
+    class Recorder(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            self.seen.append(func)
+            return func(*args, **(kwargs or {}))
+
+    original = CachingAutotuner.coordinate_descent_tuning
+    try:
+        CachingAutotuner.coordinate_descent_tuning = lambda self, x: x.clone().zero_()
+        ac.install_tuning_outside_checkpoint()
+        x = torch.ones(4)
+        with Recorder() as rec:
+            CachingAutotuner.coordinate_descent_tuning(object.__new__(CachingAutotuner), x)
+            x.add(1)  # an op outside tuning is still seen
+        assert torch.ops.aten.zero_.default not in rec.seen and torch.ops.aten.clone.default not in rec.seen
+        assert torch.ops.aten.add.Tensor in rec.seen
+    finally:
+        CachingAutotuner.coordinate_descent_tuning = original
+
+
+def test_matmul_shape_padding_switched_off():
+    """Under context parallelism the keep policy switches off Inductor's matmul shape padding, so a recompile in the
+    recompute cannot pad a kept matmul differently from the forward."""
+    pytest.importorskip("torch")
+    import torch._inductor.config as inductor_config
+
+    from primus.backends.automodel.distributed import activation_checkpointing as ac
+
+    with inductor_config.patch(shape_padding=True):
+        assert ac.disable_matmul_shape_padding() is True
+        assert inductor_config.shape_padding is False
+        assert ac.disable_matmul_shape_padding() is False
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
