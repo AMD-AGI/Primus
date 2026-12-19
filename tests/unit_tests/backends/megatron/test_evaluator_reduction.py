@@ -16,6 +16,7 @@ being papered over with the count the configuration intended.
 """
 
 import gc
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -199,7 +200,11 @@ class TestObservedSampleCount:
 
 
 class TestConsumedValidSamples:
-    """The accounting that turns a short read into a failure instead of a log line."""
+    """The accounting that turns a short read into a failure instead of a log line.
+
+    The counter itself always advances by the configured count, on every rank;
+    the observed count only checks it.
+    """
 
     @staticmethod
     def _args(consumed=0):
@@ -213,7 +218,7 @@ class TestConsumedValidSamples:
         ):
             _record_consumed_valid_samples(args, observed, eval_iters, eval_batch_size)
 
-    def test_full_coverage_accumulates_the_observed_count(self):
+    def test_full_coverage_advances_by_the_configured_count(self):
         args = self._args()
         self._record(args, observed=29696)
 
@@ -236,6 +241,22 @@ class TestConsumedValidSamples:
         with pytest.raises(RuntimeError, match="val_num_workers"):
             self._record(args, observed=27776)
 
+    def test_under_read_still_advances_by_the_configured_count(self):
+        """Ranks that cannot see the observed count advance by the configured one."""
+        args = self._args()
+        with pytest.raises(RuntimeError):
+            self._record(args, observed=27776)
+
+        assert args.consumed_valid_samples == 29696
+
+    def test_every_rank_advances_identically_whether_or_not_it_sees_the_count(self):
+        """The loss stage and the other pipeline stages must not drift apart."""
+        loss_stage, other_stage = self._args(consumed=100), self._args(consumed=100)
+        self._record(loss_stage, observed=29696)
+        self._record(other_stage, observed=None)
+
+        assert loss_stage.consumed_valid_samples == other_stage.consumed_valid_samples == 100 + 29696
+
     def test_over_read_is_also_an_error(self):
         """Double-counting is as wrong as under-counting, and just as silent."""
         args = self._args()
@@ -245,18 +266,30 @@ class TestConsumedValidSamples:
     def test_context_parallelism_counts_each_sample_once(self):
         """Every CP rank of a sample reports it, so the reduced count is cp_size times too large."""
         args = self._args()
-        self._record(args, observed=2 * 29696, cp_size=2)
+        with patch("primus.backends.megatron.training.evaluator.log_rank_0") as log:
+            self._record(args, observed=2 * 29696, cp_size=2)
 
         assert args.consumed_valid_samples == 29696
+        assert "covered 29696 samples" in log.call_args[0][0]
 
     def test_context_parallelism_logs_a_mismatch_instead_of_raising(self):
         args = self._args()
         with patch("primus.backends.megatron.training.evaluator.log_rank_0") as log:
             self._record(args, observed=2 * 27776, cp_size=2)
 
-        assert args.consumed_valid_samples == 27776
+        assert args.consumed_valid_samples == 29696
         assert "read 27776 samples" in log.call_args[0][0]
         assert "context_parallel_size=2" in log.call_args[0][0]
+
+    def test_context_parallelism_logs_a_remainder_instead_of_flooring_it_silently(self):
+        """A reduced count cp_size does not divide cannot be whole samples; say so."""
+        args = self._args()
+        with patch("primus.backends.megatron.training.evaluator.log_rank_0") as log:
+            self._record(args, observed=2 * 29696 + 1, cp_size=2)
+
+        messages = [call[0][0] for call in log.call_args_list]
+        assert any("59393 is not a multiple of context_parallel_size=2" in m for m in messages)
+        assert args.consumed_valid_samples == 29696
 
     def test_no_observation_falls_back_to_the_configured_budget(self):
         """Stages with no loss still have to advance the counter."""
@@ -314,7 +347,7 @@ class TestPrimusEvaluate:
         base.update(overrides)
         return SimpleNamespace(**base)
 
-    def _evaluate(self, args, process_group, microbatch_dicts):
+    def _evaluate(self, args, process_group, microbatch_dicts, *, start_times=None, expect_timed_out=False):
         calls = []
 
         def forward_backward_func(**kwargs):
@@ -335,6 +368,8 @@ class TestPrimusEvaluate:
         ), patch(
             f"{EVALUATOR}.parallel_state.get_context_parallel_world_size", return_value=1
         ), patch(
+            f"{EVALUATOR}.get_train_start_time", side_effect=start_times
+        ), patch(
             f"{EVALUATOR}.log_rank_0"
         ):
             losses, _, timed_out = primus_evaluate(
@@ -344,10 +379,10 @@ class TestPrimusEvaluate:
                 process_non_loss_data_func=None,
                 config=SimpleNamespace(timers=None),
             )
-        assert not timed_out
+        assert timed_out == expect_timed_out
         return losses, calls
 
-    def test_diffusion_samples_are_counted_as_observed(self, process_group):
+    def test_diffusion_samples_are_checked_against_the_observed_count(self, process_group):
         """Three iterations of two microbatches of 4 samples each: 24 samples."""
         args = self._args()
 
@@ -363,6 +398,33 @@ class TestPrimusEvaluate:
         assert [c["num_microbatches"] for c in calls] == [2, 2, 2]
         assert losses[VAL_LOSS_KEY].item() == pytest.approx(0.5)
         assert args.consumed_valid_samples == 24
+
+    def test_a_time_limit_exit_counts_the_iterations_already_evaluated(self, process_group, monkeypatch):
+        """Two of three iterations run before the time limit: 2 x 8 samples are consumed.
+
+        A time-limited job checkpoints on this exit, and the counter is part of
+        what it saves.
+        """
+        args = self._args(exit_duration_in_mins=1)
+        # The time-limit flag is built on the GPU; the gloo group here is CPU only.
+        real_tensor = torch.tensor
+        monkeypatch.setattr(torch, "tensor", lambda *a, device=None, **k: real_tensor(*a, **k))
+
+        def per_microbatch(kwargs):
+            return [{VAL_LOSS_KEY: (torch.tensor(1.0), torch.tensor(4.0))} for _ in range(2)]
+
+        # Within the limit after the first iteration, past it after the second.
+        losses, calls = self._evaluate(
+            args,
+            process_group,
+            per_microbatch,
+            start_times=[time.time(), 0],
+            expect_timed_out=True,
+        )
+
+        assert len(calls) == 2
+        assert losses is None
+        assert args.consumed_valid_samples == 2 * 8
 
     def test_a_short_read_fails_the_evaluation(self, process_group):
         args = self._args()

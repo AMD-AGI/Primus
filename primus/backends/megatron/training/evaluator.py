@@ -34,20 +34,21 @@ VAL_LOSS_KEY = "loss"
 
 
 def _record_consumed_valid_samples(args, observed_samples, eval_iters, eval_batch_size):
-    """Account for the samples the evaluation actually read, and say so.
+    """Advance ``consumed_valid_samples`` by the configured budget; check it against what was read.
 
-    Adding ``eval_batch_size`` per iteration regardless of how wide the batches
-    really were counts a short batch as a full one, so the logged sample count
-    can exceed the count evaluated. Reporting the intended number is worse than
-    reporting nothing, because it is indistinguishable from a correct run.
+    The counter advances by ``eval_iters x eval_batch_size`` on every rank. Only
+    the loss stage of a pipeline sees ``observed_samples``, so a counter that
+    followed the observed count would differ between ranks. The observed count
+    is the check on the configured one, and is logged: a short read counted as
+    a full one would otherwise be indistinguishable from a correct run.
     """
     expected = eval_iters * eval_batch_size
+    args.consumed_valid_samples += expected
 
     if observed_samples is None:
         # No loss-bearing stage on this rank, or a metric that carries token or
-        # microbatch counts rather than sample counts (the LLM path). Keep the
-        # configured budget, as before.
-        args.consumed_valid_samples += expected
+        # microbatch counts rather than sample counts (the LLM path). Nothing to
+        # check the configured budget against.
         return
 
     # The count is reduced over the data-parallel-with-context-parallel group, and
@@ -55,9 +56,13 @@ def _record_consumed_valid_samples(args, observed_samples, eval_iters, eval_batc
     # the number of samples read.
     cp_size = parallel_state.get_context_parallel_world_size()
     if cp_size > 1:
+        if observed_samples % cp_size != 0:
+            log_rank_0(
+                f"[eval] reduced sample count {observed_samples} is not a multiple of "
+                f"context_parallel_size={cp_size}; comparing {observed_samples // cp_size} whole samples"
+            )
         observed_samples //= cp_size
 
-    args.consumed_valid_samples += observed_samples
     if observed_samples == expected:
         log_rank_0(
             f"[eval] covered {observed_samples} samples "
@@ -281,6 +286,9 @@ def primus_evaluate(
                 torch.distributed.all_reduce(done_cuda, op=torch.distributed.ReduceOp.MAX)
                 done = done_cuda.item()
                 if done:
+                    # The iterations completed so far were evaluated, so they count; a
+                    # time-limited job checkpoints on this exit.
+                    args.consumed_valid_samples += iteration * eval_batch_size
                     rerun_state_machine.set_mode(rerun_mode)
                     log_rank_0("Exiting during evaluation, timelimit reached")
                     return None, None, True
