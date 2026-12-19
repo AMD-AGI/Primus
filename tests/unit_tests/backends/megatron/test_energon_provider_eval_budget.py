@@ -246,6 +246,13 @@ def energon_dataset(tmp_path_factory):
     """A validation split of 24 text samples over three shards."""
     webdataset = pytest.importorskip("webdataset")
     energon = pytest.importorskip("megatron.energon")
+    # Energon checks isinstance(dataset, SavableDataset) against the copy it was imported with. A
+    # second copy, left by a test that dropped megatron.energon from sys.modules, makes it iterate the
+    # dataset while building a wrapper and then fail on an empty one.
+    assert energon.RepeatDataset is provider_module.RepeatDataset, (
+        "megatron.energon was imported again after the provider bound it; "
+        "an earlier test dropped it from sys.modules without putting it back"
+    )
 
     root = tmp_path_factory.mktemp("energon_val")
     shards = []

@@ -15,6 +15,7 @@ Import is deferred into a fixture (like test_config_utils.py) so the package's
 torch-pulling __init__ doesn't run at collection time under the coverage C tracer.
 """
 
+import contextlib
 import sys
 
 import pytest
@@ -27,6 +28,43 @@ def adapter():
     return m
 
 
+@contextlib.contextmanager
+def _isolated_modules(prefixes):
+    """Hide every module under ``prefixes`` from ``sys.modules``, then put the originals back.
+
+    Restoring matters as much as hiding. A module imported again after it was
+    dropped is a second copy of the package, and the modules that bound names
+    from the first copy at import time (the Energon provider does, for
+    ``RepeatDataset`` and the other wrappers) no longer share class identity
+    with it. Energon then fails its ``isinstance`` checks on every dataset a
+    later test builds in the same worker process.
+    """
+
+    def under(key):
+        return any(key == p or key.startswith(p + ".") for p in prefixes)
+
+    def parent_namespace(key):
+        return getattr(sys.modules.get(key.rpartition(".")[0]), "__dict__", None)
+
+    saved = {key: module for key, module in sys.modules.items() if under(key)}
+    for key in saved:
+        del sys.modules[key]
+    try:
+        yield
+    finally:
+        for key in [key for key in sys.modules if under(key)]:
+            module = sys.modules.pop(key)
+            namespace = parent_namespace(key)
+            child = key.rpartition(".")[2]
+            if namespace is not None and namespace.get(child) is module:
+                del namespace[child]
+        sys.modules.update(saved)
+        for key, module in saved.items():
+            namespace = parent_namespace(key)
+            if namespace is not None and module is not None:
+                namespace[key.rpartition(".")[2]] = module
+
+
 @pytest.fixture
 def sys_modules_guard(adapter):
     """Isolate stub-eligible modules for the duration of a test.
@@ -37,18 +75,59 @@ def sys_modules_guard(adapter):
     ``sys.modules`` from elsewhere in the session. If left in place, the stub
     installer's ``if pkg_name in sys.modules: continue`` fast-path would skip
     them, bypassing a test's forced-missing ``import_module`` mock and breaking
-    assertions that expect every package to be stubbed.
+    assertions that expect every package to be stubbed. Afterwards the original
+    modules are put back (see ``_isolated_modules``); everything under the
+    prefixes is the guard's to clean up, so a test assigns into ``sys.modules``
+    directly rather than through ``monkeypatch``, whose undo would otherwise
+    delete the restored originals.
     """
-    prefixes = ("modelopt",) + adapter._BRIDGE_OPTIONAL_PACKAGES
+    with _isolated_modules(("modelopt",) + adapter._BRIDGE_OPTIONAL_PACKAGES):
+        yield
 
-    def _drop():
-        for key in list(sys.modules):
-            if any(key == p or key.startswith(p + ".") for p in prefixes):
-                sys.modules.pop(key, None)
 
-    _drop()
-    yield
-    _drop()
+def test_isolated_modules_hands_the_original_modules_back():
+    """The guard may not leave a second copy of a package behind for the tests that run after it.
+
+    ``isolation_pkg.dep`` stands for ``megatron.energon``: a package under the guard's
+    prefixes whose parent is not, and whose parent holds an attribute pointing at it.
+    """
+    import types
+
+    parent = types.ModuleType("isolation_pkg")
+    dep = types.ModuleType("isolation_pkg.dep")
+    dep_sub = types.ModuleType("isolation_pkg.dep.sub")
+    bystander = types.ModuleType("isolation_pkg.bystander")
+    parent.dep, parent.bystander, dep.sub = dep, bystander, dep_sub
+    originals = {
+        "isolation_pkg": parent,
+        "isolation_pkg.dep": dep,
+        "isolation_pkg.dep.sub": dep_sub,
+        "isolation_pkg.bystander": bystander,
+    }
+    sys.modules.update(originals)
+    try:
+        with _isolated_modules(("isolation_pkg.dep", "isolation_pkg.stubbed")):
+            assert "isolation_pkg.dep" not in sys.modules
+            assert "isolation_pkg.dep.sub" not in sys.modules
+            assert sys.modules["isolation_pkg.bystander"] is bystander
+
+            # What a fresh import, or the stub installer, does inside the block.
+            fresh = types.ModuleType("isolation_pkg.dep")
+            stub = types.ModuleType("isolation_pkg.stubbed")
+            sys.modules["isolation_pkg.dep"] = fresh
+            sys.modules["isolation_pkg.stubbed"] = stub
+            parent.dep, parent.stubbed = fresh, stub
+
+        assert sys.modules["isolation_pkg.dep"] is dep
+        assert sys.modules["isolation_pkg.dep.sub"] is dep_sub
+        assert parent.dep is dep
+        assert dep.sub is dep_sub
+        assert sys.modules["isolation_pkg.bystander"] is bystander
+        assert "isolation_pkg.stubbed" not in sys.modules
+        assert not hasattr(parent, "stubbed")
+    finally:
+        for name in [*originals, "isolation_pkg.stubbed"]:
+            sys.modules.pop(name, None)
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +318,7 @@ def test_install_modelopt_stub_fills_partial_modelopt(adapter, monkeypatch, sys_
         "modelopt.torch.opt.plugins",
     ):
         mods[path] = types.ModuleType(path)
-        monkeypatch.setitem(sys.modules, path, mods[path])
+        sys.modules[path] = mods[path]  # sys_modules_guard clears it again
         if "." in path:
             parent, child = path.rsplit(".", 1)
             setattr(mods[parent], child, mods[path])
