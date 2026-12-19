@@ -79,6 +79,8 @@ def test_the_supported_combinations_pass_setup(extra):
     _validate()
     _load({"timing": "replay"})
     _validate()
+    _load({"neighbours": "traffic", "rank": 0})
+    _validate()
 
 
 # ------------------------------------------------------------------------------------------------ what is refused, one test each
@@ -90,7 +92,7 @@ def test_the_supported_combinations_pass_setup(extra):
         ({"V": 2, "schedule": "interleaved"}, {}, r"virtual: V: 2 .* is not supported yet"),
         ({"schedule": "interleaved"}, {}, r"schedule: interleaved .* is not supported yet"),
         ({"schedule": "zbv", "V": 2}, {}, r"V: 2 .* is not supported yet"),
-        ({"neighbours": "traffic"}, {}, r"neighbours: traffic is not supported yet"),
+        ({"neighbours": "traffic", "rank": 1}, {}, r"neighbours: traffic for rank 1 .* is not supported yet"),
         (
             {"neighbours": "synthetic", "rank": 1},
             {},

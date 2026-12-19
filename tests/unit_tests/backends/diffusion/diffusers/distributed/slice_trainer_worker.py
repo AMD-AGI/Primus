@@ -37,7 +37,8 @@ Criteria, fixed before the build (every step; each is a bitwise comparison of wh
 The ``p2*`` cases (three steps on both sides) add the per-action records: only the steps after the warm-up, every step the same action
 sequence as the real stage's, the memory fields present (``null`` on the CPU), and the stages of the slice keep no state of the
 previous step. ``p2_missing``: a slice run longer than the recording is refused at the first step without one. ``syn`` (rank 0,
-synthetic neighbours): the slice runs and clips with its local norm.
+synthetic neighbours): the slice runs and clips with its local norm. ``traffic`` (rank 0, ``neighbours: traffic``): the same, and the
+pair of the slice's world moved the real rank's tensors at every step.
 """
 
 import json
@@ -94,6 +95,8 @@ CASES = {
     "default": dict(model="wan", reshard=False, real_only=True, no_records=True),
     # synthetic neighbours (rank 0 only)
     "syn": dict(model="wan", reshard=False, synthetic=True, steps=2, slice_ranks=(0,)),
+    # neighbours: traffic (rank 0 only, as synthetic): the pair of the slice's world exchanges the pipeline's messages for real
+    "traffic": dict(model="wan", reshard=False, synthetic=True, traffic=True, steps=2, slice_ranks=(0,)),
 }
 
 
@@ -143,7 +146,7 @@ def _args(spec, root, phase, k=None):
         parallelism = {"pp_size": 2, "ep_size": spec["ep"]}
     else:
         neighbours = (
-            "synthetic"
+            ("traffic" if spec.get("traffic") else "synthetic")
             if spec.get("synthetic")
             else {"mode": "replay", "path": os.path.join(root, "rec_pp{pp_rank}_dp{dp_rank}_s{step}.pt")}
         )
@@ -708,6 +711,15 @@ def _slice(rank, world, root, spec, k):
                     problems.append(f"step {i}: synthetic neighbours: the clip did not use the local norm")
             if len(store["losses"]) != spec["steps"] or not all(v != v for v in store["losses"]):
                 problems.append(f"a slice of rank 0 logged a loss: {store['losses']}")
+            if spec.get("traffic"):
+                # the pair moved the real rank's messages at every step: M activations forward, M gradients back, a tensor per carry slot
+                nb = engine._runner.neighbours
+                slots = len(engine._runner._carry_meta)
+                want = spec["steps"] * M * slots
+                if [nb.moved["send"][0], nb.moved["recv"][0]] != [want, want]:
+                    problems.append(f"traffic: the rank moved {nb.moved}, want {want} tensors each way")
+                if nb.moved["send"][1] != nb.moved["recv"][1] or nb.moved["send"][1] == 0:
+                    problems.append(f"traffic: unequal or no bytes {nb.moved}")
             return dict(problems=problems)
         ref = torch.load(os.path.join(root, f"ref_pp{k}_dp{s}.pt"), weights_only=False)
         _compare(store, ref, k, owns_last, spec, problems, steps_run)
