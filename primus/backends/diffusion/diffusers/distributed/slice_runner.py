@@ -21,7 +21,7 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
         rank: 1                  # the virtual rank this process plays
         schedule: interleaved    # interleaved (chunk c is stage c * pp + rank) | zbv (V placement, V == 2) | 1f1b (V == 1)
         microbatches: 8
-        neighbours: synthetic    # synthetic | replay | traffic; replay may be {mode: replay, path: <file>}
+        neighbours: synthetic    # synthetic | replay | traffic (synthetic + real p2p between a pair); replay may be {mode: replay, path: <file>}
         timing: free             # free | replay (the idle gaps of the real pipeline before each receive)
         cp: 1                    # context-parallel degree of the emulated pipeline (the carry between stages is CP-local)
         dp_replicas: 1           # only 1 is supported: the replica emulation is not built yet
@@ -49,8 +49,10 @@ YAML (``primus_diffusion_pp.virtual``, no environment variables)::
   run before the optimizer exists) passes them as ``chunks=``.
 * **Neighbours.** ``synthetic``: a seeded carry of the exact shape and dtype for every RECV_F and a seeded gradient for every
   RECV_B (the per-micro-batch side inputs are the ``kwarg_mbs`` the caller passes, as for a real stage). ``replay``: the tensors a
-  :class:`PipelineRecorder` took from a real run of the same layout. ``traffic`` (real p2p between GPU pairs) is not supported yet
-  and raises ``NotImplementedError``.
+  :class:`PipelineRecorder` took from a real run of the same layout. ``traffic``: ``synthetic`` plus the real point-to-point traffic of the
+  pipeline between the two ranks of a pair of the slice's world (:class:`TrafficNeighbours`, ``traffic_group=``): every send and receive
+  the real rank makes is made, with the same dtypes, shapes and count, on a communicator of the pair's own; the stage computes on the
+  synthetic carry, so the values equal ``synthetic``'s.
 * **Loss and aux.** The rank that owns the last stage computes the real loss (the caller's ``loss_fn(output, index)``, the
   closure the engine uses); every other rank seeds its backward from the received gradient. The MoE aux loss and the
   token-choice routing statistics come from the real modules and stay stage-local.
@@ -1221,14 +1223,123 @@ class ReplayNeighbours(Neighbours):
         return self._get(self.recording.backward, "backward", stage, mb)
 
 
-class TrafficNeighbours(Neighbours):
-    """Synthetic neighbours plus real p2p of the same bytes between GPU pairs. Not supported yet."""
+class TrafficNeighbours(SyntheticNeighbours):
+    """:class:`SyntheticNeighbours` plus the real point-to-point traffic of the pipeline between the two ranks of a pair of the slice's
+    world (``neighbours: traffic``). What the stage computes on is the synthetic carry (values and shapes exactly as ``synthetic``:
+    the traffic carries no numerics); next to it every send and receive the real pipeline's rank makes is made for real, with the same
+    tensors' dtype, shape and count, on ``group`` (a communicator of its own, the pair's): the real pipeline sends the stage's output
+    (activations forward, the input gradients backward, a missing gradient is not sent) and receives into buffers of the carry's
+    signature.
 
-    def __init__(self, *args: Any, **kwargs: Any):
-        raise NotImplementedError(
-            "neighbours: traffic (a real isend / irecv of the schedule's bytes between GPU pairs on a separate "
-            "communicator) is not supported yet; use synthetic or replay"
-        )
+    The pair is symmetric: both ranks run the same stage and the same schedule, so they reach the same send and receive points together.
+    The rank with pair rank 0 plays the real pipeline's rank (it sends at the send points and receives at the receive points); pair rank 1
+    plays the neighbour's side of each message (it receives what the other sends and sends what the other receives). Every message has
+    a sender and a receiver at the same point of both schedules, in the same order, so the two ranks' operation sequences complement
+    each other and cannot deadlock. A rank sends at the points where the real one sends and receives where it receives (or the
+    reverse), so a rank moves as many bytes as the real rank does; its received data is scratch and is dropped.
+
+    A receive is done in :meth:`recv_forward` / :meth:`recv_backward` (before the action's timer starts, as the carry's own receive is);
+    a send is queued by :meth:`send_forward` / :meth:`send_backward` and posted by :meth:`post_sends`, which the runner calls after the
+    action's record is closed (the real pipeline's sends are separate actions, outside the stage's forward and backward). :meth:`finish`
+    waits for every send at the end of the step. ``log`` is the step's ``(direction, kind, stage, micro-batch) -> ((dtype, shape), ...)``
+    of the messages of the real role, the same key and value :class:`PipelineRecorder` writes in ``p2p`` for a real pipeline.
+
+    The receive of the made-up carry is the synthetic one (a CPU draw and a blocking copy): while that stays, traffic is for checking the
+    traffic and not for timing a stage on a GPU.
+    """
+
+    def __init__(self, carry_meta, seed: int = 0, device: Any = "cpu", group: Any = None):
+        super().__init__(carry_meta, seed, device)
+        import torch.distributed as dist
+
+        if group is None:
+            raise ValueError("neighbours: traffic needs the pair's process group (two ranks)")
+        if dist.get_world_size(group) != 2:
+            raise ValueError(
+                f"neighbours: traffic runs between the two ranks of a pair, its process group has {dist.get_world_size(group)}"
+            )
+        self.group = group
+        me = dist.get_rank(group)
+        self.mirror = me == 1  #: plays the neighbour's side of every message
+        self.peer = dist.get_global_rank(group, 1 - me)
+        self._tagged = dist.get_backend(group) == "gloo"  # NCCL / RCCL match by order and ignore the tag
+        self.log: Dict[Tuple[str, str, int, int], Tuple[Tuple[torch.dtype, Tuple[int, ...]], ...]] = {}
+        #: operations and bytes this rank moved since it was made: ``{"send": [ops, bytes], "recv": [ops, bytes]}``
+        self.moved: Dict[str, List[int]] = {"send": [0, 0], "recv": [0, 0]}
+        self._outbox: List[Tuple[str, int, int, Sequence[Optional[torch.Tensor]]]] = []
+        self._pending: List[Any] = []
+        self._index = 0
+
+    def _message(self, direction: str, kind: str, stage: int, mb: int, tensors) -> None:
+        """One message of the real role (``direction`` ``send`` or ``recv``): this rank sends it when its role is the sender's."""
+        import torch.distributed as dist
+
+        tensors = [t for t in tensors if t is not None]
+        self.log[(direction, kind, stage, mb)] = tuple((t.dtype, tuple(t.shape)) for t in tensors)
+        sending = (direction == "send") != self.mirror
+        waits = []
+        for t in tensors:
+            tag = self._index if self._tagged else 0
+            self._index += 1
+            nbytes = t.numel() * t.element_size()
+            if sending:
+                self._pending.append(
+                    dist.isend(t.detach().contiguous(), self.peer, group=self.group, tag=tag)
+                )
+                self.moved["send"][0] += 1
+                self.moved["send"][1] += nbytes
+            else:
+                scratch = torch.empty_like(t.detach())
+                waits.append((dist.irecv(scratch, self.peer, group=self.group, tag=tag), scratch))
+                self.moved["recv"][0] += 1
+                self.moved["recv"][1] += nbytes
+        for work, _ in waits:
+            work.wait()  # the data is there before the action that uses the receive (a stream wait on a GPU)
+
+    def recv_forward(self, stage: int, mb: int) -> Carry:
+        carry = super().recv_forward(stage, mb)
+        self._message("recv", "F", stage, mb, carry)
+        return carry
+
+    def recv_backward(self, stage: int, mb: int) -> Carry:
+        carry = super().recv_backward(stage, mb)
+        self._message("recv", "B", stage, mb, carry)
+        return carry
+
+    def send_forward(self, stage: int, mb: int, outputs: Carry) -> None:
+        self._outbox.append(("F", stage, mb, outputs))
+
+    def send_backward(self, stage: int, mb: int, grads: Sequence[Optional[torch.Tensor]]) -> None:
+        self._outbox.append(("B", stage, mb, grads))
+
+    def post_sends(self) -> None:
+        """Post the sends the action that has just ended queued."""
+        outbox, self._outbox = self._outbox, []
+        for kind, stage, mb, tensors in outbox:
+            self._message("send", kind, stage, mb, tensors)
+
+    def finish(self) -> Dict[Tuple[str, str, int, int], Tuple[Tuple[torch.dtype, Tuple[int, ...]], ...]]:
+        """Wait for every send of the step; return the step's message log and start a new one."""
+        self.post_sends()
+        for work in self._pending:
+            work.wait()
+        self._pending, self._index = [], 0
+        log, self.log = self.log, {}
+        return log
+
+
+def p2p_bytes(log) -> Dict[str, List[int]]:
+    """``{"send": [messages' tensors, bytes], "recv": [...]}`` of a message log (:attr:`TrafficNeighbours.log`,
+    :attr:`PipelineRecorder.p2p`, :attr:`SliceResult.p2p`)."""
+    out = {"send": [0, 0], "recv": [0, 0]}
+    for (direction, _, _, _), sig in log.items():
+        for dtype, shape in sig:
+            n = 1
+            for d in shape:
+                n *= d
+            out[direction][0] += 1
+            out[direction][1] += n * torch.empty((), dtype=dtype).element_size()
+    return out
 
 
 # --------------------------------------------------------------------------------------------- recorder
@@ -1244,6 +1355,10 @@ class PipelineRecorder:
         require_torch_pipelining()
         self.rec = Recording(pp, V, rank, schedule, microbatches)
         self.trace: List[Action] = []
+        #: the point-to-point messages the stage made, ``(direction, kind, stage, micro-batch) -> ((dtype, shape), ...)``: ``direction``
+        #: ``send`` or ``recv``, ``kind`` ``F`` (activations) or ``B`` (gradients), one entry per tensor of the message (a step's
+        #: entries replace the previous step's); what ``neighbours: traffic`` is compared to (:attr:`TrafficNeighbours.log`)
+        self.p2p: Dict[Tuple[str, str, int, int], Tuple[Tuple[torch.dtype, Tuple[int, ...]], ...]] = {}
         #: while False the wrappers keep the trace but copy no tensor (a trainer records the steps after its warm-up)
         self.active = True
 
@@ -1299,6 +1414,29 @@ class PipelineRecorder:
         def wait_for_gradient_reduction(grad_scale_factor):
             trace.append(("WAIT_REDUCE_GRAD", idx, None))
             return wait(grad_scale_factor)
+
+        # the stage's point-to-point operations (only the cross-rank messages reach them): what the stage sends and receives per action
+        p2p = self.p2p
+
+        def log_ops(direction, kind, fn):
+            def ops_of(chunk_id, *args, **kwargs):
+                ops = fn(chunk_id, *args, **kwargs)
+                if ops:
+                    p2p[(direction, kind, idx, int(chunk_id))] = tuple(
+                        (op.tensor.dtype, tuple(op.tensor.shape)) for op in ops
+                    )
+                return ops
+
+            return ops_of
+
+        for name, direction, kind in (
+            ("get_fwd_recv_ops", "recv", "F"),
+            ("get_fwd_send_ops", "send", "F"),
+            ("get_bwd_recv_ops", "recv", "B"),
+            ("get_bwd_send_ops", "send", "B"),
+        ):
+            if hasattr(st, name):
+                setattr(st, name, log_ops(direction, kind, getattr(st, name)))
 
         st.forward_one_chunk = forward_one_chunk
         st.backward_one_chunk = backward_one_chunk
@@ -1462,6 +1600,11 @@ class SliceResult:
     gaps: List[Tuple[Action, float, float]] = field(default_factory=list)
     #: whether the step ran with the idle gaps of the simulator
     replayed: bool = False
+    #: ``neighbours: traffic``: the step's messages, ``(direction, kind, stage, micro-batch) -> ((dtype, shape), ...)`` (the key and value
+    #: of :attr:`PipelineRecorder.p2p`); empty for the other neighbours
+    p2p: Dict[Tuple[str, str, int, int], Tuple[Tuple[torch.dtype, Tuple[int, ...]], ...]] = field(
+        default_factory=dict
+    )
 
 
 class SliceRunner:
@@ -1475,6 +1618,7 @@ class SliceRunner:
     ``chunks`` (instead of ``fsdp``) are the chunks of ``model`` the caller has already made and sharded, with the same policy the
     real stage gets (the trainer's build hooks): the mesh checks of ``fsdp=`` are then the caller's. ``replay`` (:class:`ReplayTiming`) and
     ``waiter`` (:class:`HostWaiter` / :class:`DeviceWaiter`, chosen by the device when not given) are for ``timing: replay``.
+    ``traffic_group`` (a process group of the two ranks of a pair) is for ``neighbours: traffic``.
     """
 
     def __init__(
@@ -1492,12 +1636,19 @@ class SliceRunner:
         chunks: Optional[Sequence[StageChunk]] = None,
         replay: Optional[ReplayTiming] = None,
         waiter: Any = None,
+        traffic_group: Any = None,
     ):
         require_torch_pipelining()
         if cfg.timing != "replay" and (replay is not None or waiter is not None):
             raise ValueError("replay= and waiter= are for timing: replay")
-        if cfg.neighbours == "traffic":
-            TrafficNeighbours()
+        if cfg.neighbours == "traffic" and traffic_group is None:
+            raise ValueError(
+                "neighbours: traffic needs traffic_group=, the process group of the two ranks of the pair that exchange the "
+                "pipeline's messages (a communicator of its own)"
+            )
+        if cfg.neighbours != "traffic" and traffic_group is not None:
+            raise ValueError("traffic_group= is for neighbours: traffic")
+        self.traffic_group = traffic_group
         if cfg.dp_replicas > 1:
             raise NotImplementedError(
                 f"{SECTION}.{VIRTUAL_KEY}.dp_replicas: {cfg.dp_replicas} (the replicate buffers and the end-of-step all-reduce) "
@@ -1693,6 +1844,8 @@ class SliceRunner:
             self.neighbours = SyntheticNeighbours(meta, self.seed, self.device)
         elif cfg.neighbours == "replay":
             self.neighbours = ReplayNeighbours(self._recording, self.device)
+        elif cfg.neighbours == "traffic":
+            self.neighbours = TrafficNeighbours(meta, self.seed, self.device, self.traffic_group)
         out_meta = None
         if owns_last:
             # the prediction's shape: one no-grad forward of the last chunk on a made-up carry (values do not matter)
@@ -1789,6 +1942,7 @@ class SliceRunner:
         trace: List[Action] = []
         executed: List[Action] = []
         timer = ActionTimer(self.device)
+        traffic = cfg.neighbours == "traffic"
         # ``timing: replay``: the idle gap before each receiving action (None while the costs are measured: that step runs without gaps)
         gaps = self._plan
         gap_timer = None if gaps is None else ActionTimer(self.device, **self._gap_clock())
@@ -1911,16 +2065,19 @@ class SliceRunner:
                 counter[s] = counter.get(s, 0) + 1
                 stage.backward_weight_one_chunk(mb, last_backward=counter[s] == M)
             timer.stop(action)
+            if traffic:
+                nb.post_sends()  # the real pipeline's sends are actions of their own, outside the stage's call and its record
             trace.append(action)
             executed.append(action)
         if unshard_ops:
             raise AssertionError(f"unused unshard operations of stages {sorted(unshard_ops)}")
+        p2p = nb.finish() if traffic else {}  # every send of the step has been received by the pair
         self._reshard_all()  # at rest: every FSDP2 unit sharded (a no-op when the schedule already released it)
         for chunk in self.chunks.values():
             chunk.bind_parameters()
         times = timer.seconds()
         if self.replay is None:
-            return SliceResult(losses, trace, times, executed)
+            return SliceResult(losses, trace, times, executed, p2p=p2p)
         measured = gap_timer.seconds() if gap_timer is not None else []
         self._after_step_replay(times)
         return SliceResult(
@@ -1930,6 +2087,7 @@ class SliceRunner:
             executed,
             [(a, want, got) for (a, want), (_, got) in zip(asked, measured)],
             gap_timer is not None,
+            p2p,
         )
 
     def _gap_clock(self) -> Dict[str, Any]:

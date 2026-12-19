@@ -95,14 +95,13 @@ def test_cp_is_a_validated_key_with_default_one():
 # ------------------------------------------------------------------------------------------------ stubs that refuse
 
 
-def test_traffic_neighbours_are_not_supported_yet():
-    with pytest.raises(NotImplementedError, match="not supported yet"):
-        sr.TrafficNeighbours()
-
-
-def test_neighbours_traffic_refuses_at_the_runner():
-    with pytest.raises(NotImplementedError, match="not supported yet"):
+def test_neighbours_traffic_needs_the_pairs_group_and_only_traffic_takes_one():
+    with pytest.raises(ValueError, match="needs traffic_group="):
         sr.SliceRunner(_cfg(neighbours="traffic"), torch.nn.Module())
+    with pytest.raises(ValueError, match="is for neighbours: traffic"):
+        sr.SliceRunner(_cfg(), torch.nn.Module(), traffic_group=object())
+    with pytest.raises(ValueError, match="needs the pair's process group"):
+        sr.TrafficNeighbours([((2, 3), torch.float32)])
 
 
 # ------------------------------------------------------------------------------------------------ torch's pipelining members

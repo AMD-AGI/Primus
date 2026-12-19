@@ -123,7 +123,7 @@ The trainer runs it for one configuration (see "The trainer's slice run" below);
           rank: 1                # the virtual rank this process plays
           schedule: interleaved  # interleaved | zbv (zbv: V = 2) | 1f1b (V = 1)
           microbatches: 8
-          neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (not supported yet: raises)
+          neighbours: synthetic  # synthetic | replay ({mode: replay, path: file}) | traffic (real-size point-to-point between the two ranks of a pair)
           timing: free           # free | replay (idle gaps from the schedule simulator before each receive)
           cp: 1                  # context-parallel degree: the carry is the CP-local shape
           dp_replicas: 1         # only 1 (a larger value raises: the replica emulation is not built yet)
@@ -139,6 +139,27 @@ The runner and the recorder call and patch members of torch's private `torch.dis
 `_ComputationType`, `_add_reduce_grad` and `_add_unshard_reshard`). Building a runner or a recorder checks that each exists with the
 parameters the runner passes; a torch that lacks one is refused with the member named. After a torch bump run the slice tests
 (`tests/unit_tests/backends/diffusion/diffusers/distributed/test_slice_*.py`), which compare the slice bitwise with a real pipeline.
+
+### `neighbours: traffic` (the pipeline's point-to-point at real size)
+
+`synthetic` makes the neighbours up and sends nothing. `traffic` keeps the made-up carry (so the stage computes on the same values and
+every gradient is bitwise the `synthetic` one) and makes the real pipeline's sends and receives of rank `k` as well, with the dtype, shape
+and count of the tensors the real `get_{fwd,bwd}_{send,recv}_ops` build for each action: a forward send per stage whose next stage is on
+another rank, the input gradients as the backward send (a missing gradient is not sent), the receives into buffers of the carry's
+signature. The slice's world is split into pairs of ranks (`2j` with `2j + 1`, so it needs an even number of ranks; each pair has a
+process group of its own, passed to `SliceRunner` as `traffic_group`). Pair rank 0 plays the real rank (it sends where the real rank sends
+and receives where it receives); pair rank 1 plays the neighbour side of each message, so both sides run the same schedule, reach the
+same points together and cannot deadlock. The received data is scratch and is dropped. A send is posted after the action's timer has
+stopped (the real pipeline's sends are actions of their own, outside the stage's forward and backward) and the step waits for all of
+them at its end. `SliceResult.p2p` is the step's message log, `(direction, kind, stage, micro-batch) -> ((dtype, shape), ...)` (the key and
+value of `PipelineRecorder.p2p`); the counts come from `slice_runner.p2p_bytes(result.p2p)`, which gives `{"send": [tensors, bytes],
+"recv": [tensors, bytes]}` of the step. On CPU/gloo every message has its own tag; NCCL and RCCL match by order.
+
+It keeps `synthetic`'s receive (a CPU draw and a blocking copy of the made-up carry), so `traffic` is for checking and sizing the traffic
+and not for timing a stage on a GPU; the trainer takes it for rank 0 only (a rank that is not 0 needs a recording to know the carry's
+shapes), like `synthetic`.
+
+Tested on CPU (gloo) only: the traffic over RCCL, which matches messages by order and not by tag, has not run on a GPU.
 
 ### `timing: replay` (the idle gaps of the real pipeline)
 
@@ -183,7 +204,7 @@ reads the samples and draws the noise rank `(k, s)` of the real run does. What i
 does not own the last stage logs `loss=nan` (no loss, not zero), and the global gradient norm is the recorded one of the step
 (`neighbours: replay`) or the stage's local norm (`neighbours: synthetic`, said once in the log).
 
-Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` for rank 0, `timing: free` or `replay`, `cp: 1`, no tensor parallelism, no
+Supported: `V: 1`, `schedule: 1f1b`, `neighbours: replay`, or `synthetic` or `traffic` for rank 0, `timing: free` or `replay`, `cp: 1`, no tensor parallelism, no
 hybrid sharding, `dp_replicas: 1`, activation checkpointing off or full (`activation_checkpointing_skip_last_blocks` is refused), expert parallelism off or token-choice, and no checkpoint or
 export (`training.save_steps` unset, no `training.output_dir` with `checkpoint.final_save`). `microbatches` must equal
 `training.gradient_accumulation_steps`. Everything else is refused at setup with a message that names the key and says "not supported yet".
