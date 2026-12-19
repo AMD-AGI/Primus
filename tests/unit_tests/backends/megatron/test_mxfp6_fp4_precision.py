@@ -5,14 +5,14 @@
 ###############################################################################
 
 """
-Per-GEMM precision of the MXFP6 local-spec layers and the MXFP4 backward keys (``mxfp6_bwd_fp4_*``).
+Per-direction precision of the MXFP6 local-spec layers (``mxfp6_bwd_fp4_*``, ``mxfp6_fwd_fp4_*``).
 
-CPU: the per-GEMM plan (which GEMM runs MXFP4, which layout every pack is written in), the module flags, config
-validation.
+CPU: the per-GEMM plan (which GEMM runs MXFP4, which layout every pack is written in), the module flags, which
+joint-block linears the keys mark, config validation.
 
 gfx950 (``requires_mxfp6``): the layers equal the composition of Turbo's packers and GEMMs on that plan bit for
-bit, stay close to BF16 at MXFP4's resolution, write ``main_grad`` in place with an MXFP4 wgrad, and compile
-without a graph break.
+bit, stay close to BF16 at MXFP4's resolution, write ``main_grad`` in place with an MXFP4 wgrad, compile without a
+graph break, and the forward flag moves a marked linear to the MXFP4 forward.
 """
 
 import functools
@@ -24,6 +24,11 @@ import torch
 import torch.nn.functional as F
 
 import primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local as mx
+import primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions as fm
+from primus.backends.megatron.core.extensions.mxfp6_precision import (
+    JOINT_MLP_PARTS,
+    joint_mlp_parts,
+)
 from tests.unit_tests.backends.megatron.conftest import requires_mxfp6
 
 grad_ownership = pytest.importorskip("primus_turbo.pytorch.core.grad_ownership")
@@ -204,14 +209,14 @@ class TestPacksFollowThePlan:
 
 
 # ---------------------------------------------------------------------------
-# Module flags, config (CPU)
+# Module flags, marking, config (CPU)
 # ---------------------------------------------------------------------------
 
 
 def _bare_linear(cls=None, bwd=0):
     lin = object.__new__(cls or mx.MXFP6ColumnParallelLinear)
     torch.nn.Module.__init__(lin)
-    lin._mxfp6_bwd_precision = bwd
+    lin._mxfp6_bwd_precision, lin._mxfp6_fwd_fp4 = bwd, False
     return lin
 
 
@@ -220,17 +225,57 @@ class TestModuleFlags:
     def test_precision_reads_the_flags(self):
         lin = _bare_linear(bwd=BWD)
         assert mx._precision(lin) == BWD
-        lin._mxfp6_bwd_precision = mx.DGRAD_FP4
-        assert mx._precision(lin) == mx.DGRAD_FP4
+        lin._mxfp6_fwd_fp4 = True
+        assert mx._precision(lin) == ALL
 
     def test_mlp_precision_packs_fc2_above_fc1(self):
-        fc1, fc2 = _bare_linear(bwd=mx.DGRAD_FP4), _bare_linear(mx.MXFP6RowParallelLinear, bwd=BWD)
-        assert mx._mlp_precision(fc1, fc2) == mx.DGRAD_FP4 | (BWD << 3)
+        fc1, fc2 = _bare_linear(bwd=BWD), _bare_linear(mx.MXFP6RowParallelLinear, bwd=BWD)
+        fc2._mxfp6_fwd_fp4 = True
+        assert mx._mlp_precision(fc1, fc2) == BWD | (ALL << 3)
 
     def test_backward_bits_from_the_config(self):
         cfg = SimpleNamespace(mxfp6_bwd_fp4_dgrad=True, mxfp6_bwd_fp4_wgrad=False)
         assert mx._backward_precision(cfg) == mx.DGRAD_FP4
         assert mx._backward_precision(SimpleNamespace()) == 0
+
+    def test_parts(self):
+        assert joint_mlp_parts("all") == frozenset(JOINT_MLP_PARTS)
+        assert joint_mlp_parts("txt_fc1, txt_fc2") == {"txt_fc1", "txt_fc2"}
+        for bad in ("txt_fc3", "", " , "):
+            with pytest.raises(ValueError, match="mxfp6_fwd_fp4_joint_mlp_parts"):
+                joint_mlp_parts(bad)
+
+    def _block(self):
+        mlp = lambda: SimpleNamespace(  # noqa: E731
+            linear_fc1=_bare_linear(), linear_fc2=_bare_linear(mx.MXFP6RowParallelLinear)
+        )
+        return mlp(), mlp(), _bare_linear(mx.MXFP6RowParallelLinear)
+
+    def test_marks_the_recipe_text_stream(self):
+        img, txt, proj = self._block()
+        cfg = SimpleNamespace(
+            mxfp6_fwd_fp4_joint_mlp=True,
+            mxfp6_fwd_fp4_joint_mlp_parts="txt_fc1,txt_fc2",
+            mxfp6_fwd_fp4_joint_txt_proj=True,
+        )
+        marked = fm.mark_joint_fp4_forwards(img, txt, proj, cfg)
+        assert marked == [txt.linear_fc1, txt.linear_fc2, proj]
+        assert not img.linear_fc1._mxfp6_fwd_fp4 and not img.linear_fc2._mxfp6_fwd_fp4
+        assert all(lin._mxfp6_fwd_fp4 for lin in marked)
+
+    def test_last_joint_block_has_no_text_mlp_or_projection(self):
+        img, _, _ = self._block()
+        cfg = SimpleNamespace(
+            mxfp6_fwd_fp4_joint_mlp=True,
+            mxfp6_fwd_fp4_joint_mlp_parts="all",
+            mxfp6_fwd_fp4_joint_txt_proj=True,
+        )
+        assert fm.mark_joint_fp4_forwards(img, None, None, cfg) == [img.linear_fc1, img.linear_fc2]
+
+    def test_rejects_a_non_mxfp6_linear(self):
+        cfg = SimpleNamespace(mxfp6_fwd_fp4_joint_mlp=False, mxfp6_fwd_fp4_joint_txt_proj=True)
+        with pytest.raises(ValueError, match="not an MXFP6 linear"):
+            fm.mark_joint_fp4_forwards(None, None, torch.nn.Linear(4, 4), cfg)
 
 
 def _diffusion_config(**overrides):
@@ -253,15 +298,34 @@ def _diffusion_config(**overrides):
 class TestConfig:
     def test_defaults_off(self):
         cfg = _diffusion_config()
-        assert not (cfg.mxfp6_bwd_fp4_dgrad or cfg.mxfp6_bwd_fp4_wgrad)
+        assert not (cfg.mxfp6_bwd_fp4_dgrad or cfg.mxfp6_bwd_fp4_wgrad or cfg.mxfp6_fwd_fp4_joint_mlp)
+        assert cfg.mxfp6_fwd_fp4_joint_mlp_parts == "all" and not cfg.mxfp6_fwd_fp4_joint_txt_proj
 
     def test_recipe_keys(self):
-        _diffusion_config(mxfp6_bwd_fp4_dgrad=True, mxfp6_bwd_fp4_wgrad=True)
+        _diffusion_config(
+            mxfp6_bwd_fp4_dgrad=True,
+            mxfp6_bwd_fp4_wgrad=True,
+            mxfp6_fwd_fp4_joint_mlp=True,
+            mxfp6_fwd_fp4_joint_mlp_parts="txt_fc1,txt_fc2",
+            mxfp6_fwd_fp4_joint_txt_proj=True,
+        )
 
-    @pytest.mark.parametrize("key", ["mxfp6_bwd_fp4_dgrad", "mxfp6_bwd_fp4_wgrad"])
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "mxfp6_bwd_fp4_dgrad",
+            "mxfp6_bwd_fp4_wgrad",
+            "mxfp6_fwd_fp4_joint_mlp",
+            "mxfp6_fwd_fp4_joint_txt_proj",
+        ],
+    )
     def test_keys_need_fp6(self, key):
         with pytest.raises(ValueError, match=f"{key}=True needs fp6"):
             _diffusion_config(fp6=None, **{key: True})
+
+    def test_unknown_part(self):
+        with pytest.raises(ValueError, match="mxfp6_fwd_fp4_joint_mlp_parts"):
+            _diffusion_config(mxfp6_fwd_fp4_joint_mlp=True, mxfp6_fwd_fp4_joint_mlp_parts="txt_fc9")
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +466,7 @@ class TestModulesFP4GPU:
     def setup_parallel(self, init_parallel_state):
         pass
 
-    def test_backward_keys_set_the_precision(self):
+    def test_flag_switches_the_forward(self):
         config = _diffusion_config(
             hidden_size=K,
             ffn_hidden_size=1024,
@@ -423,5 +487,7 @@ class TestModulesFP4GPU:
         ).cuda()
         assert lin._mxfp6_bwd_precision == BWD and mx._precision(lin) == BWD
         x = _x(M, K, seed=30)
-        out, _ = lin(x)
-        assert out.shape == (M, N)
+        fp6_out, _ = lin(x)
+        lin._mxfp6_fwd_fp4 = True
+        fp4_out, _ = lin(x)
+        assert not torch.equal(fp4_out, fp6_out)

@@ -69,11 +69,14 @@ What the layers add over calling ``primus_turbo.pytorch.ops.gemm_fp6``:
 linear's dgrad / wgrad in MXFP4 (A4W4): the packers that write the MXFP6 forward operands write
 the backward's directions as MXFP4 (``"fp4_a"`` / ``"fp4_b"``: tilescale MXFP4 with the 32-point
 Hadamard along the contraction axis) from the same read, the gradient is packed MXFP4 both ways,
-and the GEMM runs on Turbo's ``gemm_fp6_impl(layout="fp4")``. The Functions take the precision of
-their GEMMs as ``*_FP4`` bits, one per GEMM (forward, dgrad, wgrad); the backward's formats are fixed
-by the forward that packed for it. These are the keys and numerics of the MXFP6 / MXFP4 Flux recipe
-(MXFP6 forward, MXFP4 dgrad and wgrad rounded to nearest): MXFP4 GEMMs bit for bit as its A4W4 ones
-on the same packs.
+and the GEMM runs on Turbo's ``gemm_fp6_impl(layout="fp4")``. A linear can also run its forward in
+MXFP4: the Flux joint blocks mark the linears that ``mxfp6_fwd_fp4_joint_mlp`` (``_parts``) and
+``mxfp6_fwd_fp4_joint_txt_proj`` name (``diffusion/flux/mxfp6_fusions.mark_joint_fp4_forwards``).
+A linear carries its forward choice on the module (``_mxfp6_fwd_fp4``), read in the forward, so a
+compiled block guards it; the backward's formats are fixed by the forward that packed for it.
+These are the keys and numerics of the MXFP6 / MXFP4 Flux recipe (MXFP6 forward, MXFP4 dgrad and
+wgrad rounded to nearest, the joint blocks' text stream forward in MXFP4): MXFP4 GEMMs bit for bit
+as its A4W4 ones on the same packs.
 
 Shape contract: M, N and K of every linear must be multiples of 256 (each is an output
 dimension of one of the three GEMMs). N and K are checked when the layer is built, M by
@@ -543,6 +546,8 @@ def _init_mxfp6_linear(module) -> None:
     _publish_turbo_gemm_backend()
     module._mxfp6_operand_layout = _operand_layout()
     module._mxfp6_bwd_precision = _backward_precision(config, name)
+    # The forward in MXFP4: mark_joint_fp4_forwards sets it on the linears the mxfp6_fwd_fp4_* keys name.
+    module._mxfp6_fwd_fp4 = False
 
 
 def _backward_precision(config, name: str = "MXFP6 linear") -> int:
@@ -564,8 +569,9 @@ def _require_fp4_turbo(name: str) -> None:
 
 
 def _precision(module) -> int:
-    """The ``*_FP4`` bits of a linear's GEMMs for this forward, from the module's flags."""
-    return module._mxfp6_bwd_precision
+    """The ``*_FP4`` bits of a linear's GEMMs for this forward. Read in the forward, so a compiled
+    block guards the module's flags."""
+    return module._mxfp6_bwd_precision | (FWD_FP4 if module._mxfp6_fwd_fp4 else 0)
 
 
 def _mxfp6_linear_forward(module, input, weight, bias):
