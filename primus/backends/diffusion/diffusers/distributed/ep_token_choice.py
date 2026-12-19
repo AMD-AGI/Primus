@@ -363,7 +363,7 @@ def turbo_grouped_gemm() -> Callable[..., torch.Tensor]:
     an exception when Turbo or the op is missing (tests replace this function with a reference)."""
     from primus_turbo.pytorch.ops import grouped_gemm  # noqa: PLC0415
 
-    def run(a, b, group_lens, group_offs):
+    def run(a, b, group_lens, group_offs, wgrad_store=None):
         dtype = autocast_dtype(a.device)
         if dtype is not None:  # what ``torch.matmul`` does under autocast: fp32 masters, bf16 / fp16 compute
             a = a.to(dtype)
@@ -372,7 +372,14 @@ def turbo_grouped_gemm() -> Callable[..., torch.Tensor]:
                 f"expert_backend: grouped_mm needs bf16 / fp16 expert inputs (Turbo grouped_gemm), got {a.dtype} with autocast off; "
                 "run under autocast / bf16 or use expert_backend: loop"
             )
-        return grouped_gemm(a, b.to(a.dtype), group_lens, group_offs, trans_b=False)
+        w = b.to(a.dtype)
+        if wgrad_store is None:
+            return grouped_gemm(a, w, group_lens, group_offs, trans_b=False)
+        # ``primus_diffusion_pp.defer_wgrad`` (wgrad_store.py): Turbo defers the weight gradient only of a leaf weight, and ``w`` (the cast
+        # of the local shard of the parameter) is none. The call gets a throwaway leaf; the store keeps the gradient edge of ``w``, which
+        # the W step feeds the result to, so the parameter's chain (cast, to_local, accumulator) runs there as it would in this backward.
+        alias = w.detach().requires_grad_(True) if torch.is_grad_enabled() and w.requires_grad else w
+        return grouped_gemm(a, alias, group_lens, group_offs, trans_b=False, wgrad_sink=wgrad_store.target(w))
 
     return run
 
@@ -394,10 +401,13 @@ def experts_grouped_mm(
     w_up: torch.Tensor,
     w_down: torch.Tensor,
     lens: Optional[torch.Tensor] = None,
+    wgrad_store: Any = None,
 ) -> torch.Tensor:
-    """Same contract as ``experts_loop`` with two Turbo grouped GEMMs (up, then down after the SwiGLU). ``lens`` is the device int64
-    ``group_lens`` (built from the device counts by the caller: no host copy); ``counts`` (host list) is only used to build it when
-    the caller has none. An empty group is a zero-length group (the gradient of its weight is then Turbo's to produce; not validated on a GPU here).
+    """Same contract as ``experts_loop`` with two Turbo grouped GEMMs (up, then down after the SwiGLU). ``wgrad_store`` (a
+    ``wgrad_store.DeferredWgradStore``, set by ``primus_diffusion_pp.defer_wgrad``) defers both weight gradients to the pipeline's W
+    step. ``lens`` is the device int64 ``group_lens`` (built from the device counts by the caller: no host copy); ``counts`` (host
+    list) is only used to build it when the caller has none. An empty group is a zero-length group (the gradient of its weight is then
+    Turbo's to produce; not validated on a GPU here).
     Refuses one local expert with no row (``AMD-AGI/Primus-Turbo#764``, see the module docstring)."""
     if w_up.shape[0] == 1 and x.shape[0] == 0:
         raise RuntimeError(
@@ -410,8 +420,9 @@ def experts_grouped_mm(
     if lens is None:
         lens = torch.tensor(counts, dtype=torch.int64, device=x.device)
     offs = torch.cat([lens.new_zeros(1), torch.cumsum(lens, 0)])
-    gate, up = gg(x, w_up, lens, offs).chunk(2, dim=-1)
-    return gg(F.silu(gate) * up, w_down, lens, offs)
+    sink = {} if wgrad_store is None else {"wgrad_store": wgrad_store}
+    gate, up = gg(x, w_up, lens, offs, **sink).chunk(2, dim=-1)
+    return gg(F.silu(gate) * up, w_down, lens, offs, **sink)
 
 
 #: the backend seam: ``name -> fn(x_expert_major, counts_host | None, w_up, w_down, lens_device)``. A backend listed in ``HOST_FREE_BACKENDS``
@@ -570,6 +581,10 @@ class TokenChoiceExperts(nn.Module):
     #: waited for by the next hook and the count read waiting for its own exchange only
     overlap_hooks = True
 
+    #: the deferred weight gradients' sink of this module's stage (``wgrad_store.attach_wgrad_store``; ``None``: not deferred). A class
+    #: attribute: the nucleus conversion turns a module into this class in place, without ``__init__``
+    wgrad_store: Any = None
+
     def __init__(self, num_experts: int, hidden: int, inter: int, backend: str = "loop") -> None:
         super().__init__()
         if backend not in EXPERT_COMPUTE:
@@ -609,9 +624,14 @@ class TokenChoiceExperts(nn.Module):
         counts = _token_counts(flat_expert, minlength=experts)
         w_up, w_down = self._local_weights()
         compute = EXPERT_COMPUTE[self.backend]
+        sink = (
+            {"wgrad_store": self.wgrad_store}
+            if self.wgrad_store is not None and self.backend == "grouped_mm"
+            else {}
+        )
         if self._ep_group is None or ep == 1:
             host = counts.tolist() if self.backend not in HOST_FREE_BACKENDS else None
-            out = compute(rows, host, w_up, w_down, counts)
+            out = compute(rows, host, w_up, w_down, counts, **sink)
         else:
             rows = sync_hook(rows, "A")  # overlap hook points A..D: see pp_overlap
             send, recv, matrix, local_lens = exchange_counts(counts, self._ep_group, ep, overlapped=True)
@@ -629,6 +649,7 @@ class TokenChoiceExperts(nn.Module):
                 w_up,
                 w_down,
                 local_lens,
+                **sink,
             )
             pieces = out_e.split([matrix[s][j] for j in range(local) for s in range(ep)], dim=0)
             back = torch.cat(

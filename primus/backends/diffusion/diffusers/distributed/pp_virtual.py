@@ -45,7 +45,8 @@ explicit ``primus_diffusion_parallel.no_reshard_units`` (it would apply to each 
 (``checkpoint.resume`` on and a complete ``step_N`` in ``training.output_dir``; the engine's ``load_checkpoint`` raises
 ``NotImplementedError`` as the backstop). ZBV and DualPipeV also refuse
 activation checkpointing, ``primus_diffusion_moe.expert_backend: grouped_mm`` (the grouped GEMM's backward computes the input and the
-weight gradient in one call, so the I / W split would run it twice) and ``reshard_after_forward: true`` or
+weight gradient in one call, so the I / W split would run it twice; ``primus_diffusion_pp.defer_wgrad: true`` accepts it and computes the
+experts' weight gradient in the W step, see ``wgrad_store.py``, and is refused without ``grouped_mm``) and ``reshard_after_forward: true`` or
 ``reshard_root_after_forward: true`` in every ``overlap`` mode (torch's I / W split reads a stage's parameters before FSDP2 re-gathers
 them, so the weight half of a resharded unit, or of a chunk root, which each chunk is, runs on sharded parameters and the gradients are
 lost or wrong; a value the perf policy resolved is refused when the engine builds the schedule).
@@ -226,10 +227,17 @@ def _validate_v_schedule(pp: int, cfg: PpConfig, grad_accum: int) -> None:
             f"{what} is refused with {AC_KEY}: true (TorchTitan refuses expert parallelism with DualPipeV and activation "
             "checkpointing; the zero-bubble V is held to the same rule in this version): leave activation checkpointing off"
         )
-    if options.string(EXPERT_BACKEND_KEY, "").lower() == "grouped_mm":
+    grouped = options.string(EXPERT_BACKEND_KEY, "").lower() == "grouped_mm"
+    if grouped and not cfg.defer_wgrad:
         raise ValueError(
             f"{what} is refused with {EXPERT_BACKEND_KEY}: grouped_mm: the grouped GEMM's backward computes the input and the "
-            "weight gradient in one call, so torch's input / weight backward split would run it twice (use expert_backend: loop)"
+            "weight gradient in one call, so torch's input / weight backward split would run it twice (use expert_backend: loop, "
+            f"or {SECTION}.defer_wgrad: true, which computes the experts' weight gradient in the W step)"
+        )
+    if cfg.defer_wgrad and not grouped:
+        raise ValueError(
+            f"{SECTION}.defer_wgrad: true defers the weight gradient of the grouped GEMM experts and needs {EXPERT_BACKEND_KEY}: "
+            "grouped_mm (the loop and batched backends have nothing to defer)"
         )
     if cfg.schedule == "dualpipev" and not dualpipev_accepts(pp, grad_accum):
         raise ValueError(
@@ -360,7 +368,14 @@ class VirtualPipelineEngine(PipelineEngine):
     # ------------------------------------------------------------------ the step
     def _run_schedule(self, micros) -> Dict[str, Any]:
         try:
-            return super()._run_schedule(micros)
+            result = super()._run_schedule(micros)
+            for store in getattr(self, "_wgrad_stores", ()):
+                store.assert_all_run("the end of the schedule")
+            return result
+        except BaseException:
+            for store in getattr(self, "_wgrad_stores", ()):
+                store.discard()  # a failed step: nothing pending is accumulated
+            raise
         finally:
             for chunk in self.chunks:  # at rest the model's bare parameters are the shards again
                 chunk.bind_parameters()
@@ -397,9 +412,23 @@ class VirtualPipelineEngine(PipelineEngine):
         device = torch.device(self.config.device)
         n = pm.dims.pp * self.pp_config.virtual_stages
         meta = self._static_chunk_metadata(micro, pm, ranks, device, n)
-        stages = [
-            PipelineStage(c, c.stage, n, device, group=pm.pp_group, **meta[c.stage]) for c in self.chunks
-        ]
+        if self.pp_config.defer_wgrad:
+            # the experts' weight gradient is computed in the W step: one store per chunk, the stage takes its tasks (``wgrad_store.py``)
+            from primus.backends.diffusion.diffusers.distributed.wgrad_store import (
+                attach_wgrad_store,
+                wgrad_stage_class,
+            )
+
+            stage_cls = wgrad_stage_class()
+            self._wgrad_stores = [attach_wgrad_store(c, f"stage {c.stage}") for c in self.chunks]
+            stages = [
+                stage_cls(c, c.stage, n, device, group=pm.pp_group, store=store, **meta[c.stage])
+                for c, store in zip(self.chunks, self._wgrad_stores)
+            ]
+        else:
+            stages = [
+                PipelineStage(c, c.stage, n, device, group=pm.pp_group, **meta[c.stage]) for c in self.chunks
+            ]
         # torch's own defaults for the FSDP look-ahead (max_active_stages 3), the reduce-grad placement and the send budget
         schedule = self._schedule_class()(
             stages, self._microbatches, loss_fn=self._loss_closure, scale_grads=True
