@@ -263,7 +263,28 @@ schedule (`zero-bubble V`, `DualPipeV, overlap sequential|threaded`).
   the expert-parallel modules and are in the graph only while the step runs; the backward thread keeps its own flag for "first hook"
   (TorchTitan reads the forward thread's layer count, which a slow forward thread has not advanced yet); a failure on either thread is
   re-raised on the schedule thread and releases the other; the FSDP unshard waits of both stages happen on the schedule thread; the
-  backward thread is given the schedule thread's autocast state and grad mode, and its device and stream; and a test-only delay seam.
+  backward thread is given the schedule thread's autocast state and grad mode, and its device and stream.
+
+With `overlap: threaded` the expert-parallel all-to-alls are also **asynchronous**. Under torch's sequential execution (and in
+every non-threaded path) the dispatch and the combine are synchronous calls on the compute stream, and the token-choice count read
+(`.tolist()`) waits for that whole stream. Inside a threaded step the dispatch and the combine, forward and backward, are issued with
+`async_op=True` and the issuing thread waits for each one right after the **next** hook point it passes, once the other thread's
+compute of that window has been enqueued: forward `A [issue dispatch] B wait ... C [issue combine] D wait`, backward
+`D' [issue combine backward] C' wait ... B' [issue dispatch backward] A' wait`. On an accelerator each hook point first records an
+event on the compute stream, before its barrier, and the collective is issued on a stream of its own that waits for that event only
+(the contiguous copy of its input and its output buffer are made there too; a non-contiguous input is recorded on the issue stream,
+whose copy kernel reads it, the copy is recorded on the compute stream as well, because it is released after the compute stream's wait
+(c10d lets go of the inputs it stashes at the wait, and the wait orders the compute stream only), and the buffer is recorded on the
+compute stream, which reads it after the wait; so the issue stream's next allocation cannot reuse their blocks before the compute stream
+is past that wait): c10d makes the process group's stream wait for the
+issuing thread's current stream, and on the shared compute stream that would include every kernel the other thread has queued by then.
+The count exchange of the token-choice router is issued the same way, and its host read waits for that exchange alone (the wait, the
+small reduction and the copy run on a side stream of its own, so the host does not wait for the other thread's kernels on the shared
+compute stream). Under the coordinator the expert counts are a scatter-add into a fixed-size tensor, not `torch.bincount`, which would
+read the maximum on the host (integers: the same values). A call that no hook follows
+stays synchronous, and so does everything outside the threaded step, including the static-metadata dry run: the options are
+unchanged and the default path (`overlap: sequential`, no pipeline) issues exactly the calls it issued before. Every thread's waits
+are placed by its own hook points, so a step that ends with a collective in flight fails.
 
 The setup report's `micro-batches in flight` column is the 1F1B bound (the number of stages minus the stage index); it is not computed for the V
 schedules, which hold a different number per stage.
@@ -297,8 +318,25 @@ random hook points of either thread (20 patterns) the expert-parallel collective
 values are the sequential run's. With the engine's refusal of resharded chunks switched off in a test-only path (`wan_pp2_reshard_units`,
 `wan_pp2_reshard_root`), `dualpipev` still gives every parameter a gradient, so the presence check passes, but a wrong one (relative error up to
 0.87 against the one-chunk run with `reshard_after_forward: true`, 0.41 in the chunk root's own parameters with only
-`reshard_root_after_forward: true`) and the gradient comparison fails; `zbv` loses gradients. No GPU run is recorded here: the backward
-thread's device and stream adoption is not exercised on CPU.
+`reshard_root_after_forward: true`) and the gradient comparison fails; `zbv` loses gradients. The cases of the paragraph above also hold with the asynchronous all-to-alls: the threaded run is bitwise equal to the
+sequential run, the sequential and zero-bubble runs issue no asynchronous collective, every collective of the threaded step is
+asynchronous, and per thread each in-flight collective is followed by exactly one hook point and then by its wait; a second threaded
+variant completes every asynchronous collective only at its `wait()` (its result is poison until then), so a tensor read before its
+wait would differ from the sequential run.
+
+No GPU run is recorded here. What a CPU run cannot show, and the GPU A/B has to: that the all-to-all runs on the process group's
+stream and not on the compute stream (the earlier profile showed the synchronous call on the compute stream, so confirm it with a trace
+of the asynchronous one); that the waits are stream waits and not host waits; that the collective really overlaps the other thread's
+kernels (the collective starts after the event recorded before the hook's barrier, not after the other thread's kernels; confirm it
+from the trace: the collective's start must not wait for the same window's expert compute); that the issue stream, the side stream and
+the process groups' streams are different streams (the issue and side streams come from the high-priority pool and c10d takes the
+process groups' streams from the default-priority pool, but the high-priority pool is shared too: FSDP2 takes three streams per root from
+it, and c10d does under `TORCH_NCCL_HIGH_PRIORITY=1`; each pool has 32 streams per priority, handed out round-robin, so a collision takes
+more than 32 high-priority streams on the device, about 8 here, and the trace's stream ids show it; torch has no private stream that is
+not a pool member); that the count read's side stream and its wait on the exchange's own
+end event order correctly against the count produced on the compute stream; allocator behaviour with tensors allocated on the issue
+stream and used on the compute stream (`record_stream`) and with the inputs the process group stashes; that the sync-free count
+leaves no host synchronisation before the hook `A`; and the backward thread's device and stream adoption.
 
 ## Refusals (at setup)
 
@@ -324,5 +362,6 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Slice runner with replayed neighbours against a real PP4 x V2 pipeline (interleaved and ZBV; tiny Wan and token-choice Nucleus MoE): action order, parameter gradients, losses and gate statistics bitwise equal on every virtual rank | tested on CPU (gloo) |
 | The trainer's slice run (`primus_diffusion_pp.virtual`, pp 2 x shard 2 real pipeline, tiny Wan and token-choice Nucleus MoE at EP 1 and 2, with and without activation checkpointing): gradient shards, losses, token-choice statistics, bias and every parameter after the optimizer step bitwise equal to the real rank's at every step of a 3-step run (each step replays the real step with its number); per-action records of both | tested on CPU (gloo) |
 | Zero-bubble V and DualPipeV (sequential and threaded overlap) against the one-chunk engine (tiny Wan pp 2 and 4; token-choice and expert-choice Nucleus, EP 2): action lists; step 0: losses, gradients and aux values bitwise; loads and bias bitwise at every step; later steps and the parameters within 1e-6 where the clip is active (the clip norm's partial sums regroup), bitwise at every step without a clip (the reported clip norm itself within 1e-6); threaded bitwise equal to sequential; forced interleave of the two threads (20 seeded delay patterns, bf16 autocast) | tested on CPU (gloo) |
+| Asynchronous all-to-alls of the threaded overlap: values bitwise equal to the sequential run (also with the deferred completion), no asynchronous call on the default path, each wait right after the next hook point, the count read waiting for its own exchange (call order with a stand-in accelerator) | tested on CPU (gloo); streams, events and real overlap: GPU validation pending |
 | Resharded chunks under the V schedules (`reshard_after_forward: true`, `reshard_root_after_forward: true`; refused; tiny Wan pp 2, refusal switched off in the test): the gradient comparison against the one-chunk engine fails where the presence check passes | tested on CPU (gloo) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
