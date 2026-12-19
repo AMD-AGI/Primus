@@ -24,7 +24,7 @@ which the MLPerf logging patch uses as the validation loss (``target_val_loss``)
 Keys (``sft_trainer.yaml``): ``sft_eval_loss``, ``sft_eval_loss_samples``, ``sft_eval_generation``, ``sft_eval_generation_samples`` (0: every
 row), ``sft_eval_max_new_tokens``, ``sft_eval_micro_batch_size`` (0: the training
 micro-batch size), ``sft_eval_predictions_dir`` (per-rank predictions as JSONL,
-null: none).
+null: none), ``sft_eval_kv_cache`` (decode with a key / value cache).
 """
 
 import os
@@ -137,6 +137,7 @@ def patch_image_qa_generation_eval(ctx: PatchContext):
             micro_batch_size=mbs,
             vocab_size=len(state["dataset"].processor.tokenizer),
             predictions_path=os.path.join(out_dir, f"iter{iteration:07d}") if out_dir else None,
+            kv_cache=bool(getattr(args, "sft_eval_kv_cache", False)),
         )
         for chunk in model:
             chunk.train()
@@ -145,7 +146,8 @@ def patch_image_qa_generation_eval(ctx: PatchContext):
         log_rank_0(
             f"[image_qa eval] iteration {iteration}: TextVQA accuracy {res['accuracy']:.4f} over "
             f"{res['samples']} samples ({res['steps']} decoding steps, {res['micro_batches']} forward "
-            f"micro-batches per rank, {time.perf_counter() - t0:.1f} s)"
+            f"micro-batches per rank{', KV cache' if getattr(args, 'sft_eval_kv_cache', False) else ''}, "
+            f"{time.perf_counter() - t0:.1f} s)"
         )
         return result
 

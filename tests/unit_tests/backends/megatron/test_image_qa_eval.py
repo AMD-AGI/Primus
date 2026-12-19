@@ -202,6 +202,48 @@ def test_the_tower_runs_once_per_row_not_at_every_step(monkeypatch, stage):
         assert model[0].module.tower_calls == 2 and model[0].module.forwards == 6
 
 
+def test_with_the_kv_cache_the_prompt_runs_once_then_one_token_per_row(monkeypatch):
+    from primus.backends.megatron.sft import image_qa_kv_cache as kv
+
+    class _Recording(kv.DecodeCache):
+        current = None
+
+        def __enter__(self):
+            _Recording.current = self
+            return super().__enter__()
+
+    class _CachedModel(_Model):
+        """Decoding steps: [1, rows], row j is slot cache.slots[j] (the row, on one rank) at
+        position position_ids[0, j]; the answer as _Model's."""
+
+        def forward(self, tokens, position_ids, attention_mask, **images):
+            cache = _Recording.current
+            if cache.mode != "decode":
+                return super().forward(tokens, position_ids, attention_mask)
+            logits = torch.full((1, tokens.shape[1], 32), -10.0)
+            logits[..., 30:] = 100.0
+            for j, r in enumerate(cache.slots):
+                generated = int(position_ids[0, j]) - 1  # tokens after the 2-token prompt
+                logits[0, j, 11 if generated < r + 1 else EOT] = 1.0
+            return logits
+
+    monkeypatch.setattr(kv, "DecodeCache", _Recording)
+    calls = []
+    _one_rank(monkeypatch, calls)
+    kw = dict(limit=0, max_new_tokens=8, seq_length=64, micro_batch_size=2, vocab_size=30)
+    res = ev.generate_and_score([_CachedModel()], _Dataset(3), kv_cache=True, **kw)
+    assert {k: res[k] for k in ("accuracy", "samples", "steps")} == {
+        "accuracy": 1.0,
+        "samples": 3,
+        "steps": 4,
+    }
+    # the prefill (2 micro-batches of whole rows, length 4), then one micro-batch of a token per
+    # unfinished row: rows 0-2, rows 1-2, row 2
+    assert calls == [(2, 4), (1, 3), (1, 2), (1, 1)] and res["micro_batches"] == 5
+    assert _Recording.current.mode is None  # left
+    assert res["accuracy"] == ev.generate_and_score([_Model()], _Dataset(3), **kw)["accuracy"]
+
+
 def test_a_step_runs_the_unfinished_rows_then_repeats():
     dec = ev._Decoder(_Dataset(3), [0, 1, 2, -1], seq_length=64, micro_batch_size=2, device="cpu")
     assert dec.unfinished() == [0, 1, 2]  # the padding row is never decoded
@@ -211,13 +253,16 @@ def test_a_step_runs_the_unfinished_rows_then_repeats():
     assert dec.slots(1) == [0, 2] and dec.slots(2) == [0, 2, 0, 0]
     dec.done[0] = dec.done[2] = True
     assert dec.slots(1) == [0, 0]  # nothing left here, while other ranks still decode
-    batch = next(dec.micro_batches([2, 0], 8))
-    assert batch["tokens"][:, :3].tolist() == [[22, 21, 11], [20, 21, 11]] and batch["last"].tolist() == [
-        2,
-        2,
-    ]
+    batch = next(dec.micro_batches([2, 0], 8, n_real=1))
+    assert batch["tokens"][:, :3].tolist() == [[22, 21, 11], [20, 21, 11]]
+    assert batch["last"].tolist() == [2, 2] and batch["lengths"] == [3, 3]
+    assert batch["slots"] == [2, -1]  # for the KV cache: the second row is a filler
     assert batch["pixel_values"][::4, 0].tolist() == [2.0, 0.0] and "image_features" not in batch
-    assert set(next(dec.micro_batches([2, 0], 8, images=False))) == {"tokens", "position_ids", "last"}
+    no_images = next(dec.micro_batches([2, 0], 8, images=False))
+    assert not {"pixel_values", "image_grid_thw", "image_features"} & set(no_images)
+    # a decoding step with the KV cache: each row's last token at its position, the rows as the sequence
+    step = dec.decode_batch([2, 0, -1])
+    assert step["tokens"].tolist() == [[11, 11, PAD]] and step["positions"] == [2, 2, 0]
 
 
 def test_the_textvqa_accuracy_and_the_training_answer():
