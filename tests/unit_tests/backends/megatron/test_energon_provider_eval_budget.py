@@ -9,7 +9,8 @@
 The provider wraps validation-dataloader construction in an
 ``except Exception`` that logs, sets ``eval_iters = 0`` and carries on, so a
 check inside that block would turn a refused run into one that evaluates
-nothing and exits 0. The guards run ahead of it.
+nothing and exits 0. The guards run ahead of it, and ahead of the rank gate:
+a refusal only some ranks raise leaves the rest waiting in a collective.
 
 The last tests build the real validation loaders over a small Energon dataset,
 one simulated data-parallel rank at a time, and count which samples an
@@ -21,9 +22,6 @@ from types import SimpleNamespace
 import pytest
 
 import primus.backends.megatron.data.energon_dataset_provider as provider_module
-from primus.backends.megatron.data.energon_dataset_provider import (
-    EnergonDatasetProvider,
-)
 from primus.backends.megatron.training.eval_budget import EvalCoverageError
 
 DATA_PARALLEL_SIZE = 2
@@ -52,9 +50,11 @@ def stub_provider(monkeypatch):
     """Rank plumbing for create_dataloaders; the budget handling is the real code."""
     import megatron.training
 
-    def install(args, rank=0):
+    def install(args, rank=0, dataloader_rank=True):
         monkeypatch.setattr(megatron.training, "get_args", lambda: args)
-        monkeypatch.setattr(EnergonDatasetProvider, "_is_dataloader_rank", lambda self: True)
+        monkeypatch.setattr(
+            provider_module.EnergonDatasetProvider, "_is_dataloader_rank", lambda self: dataloader_rank
+        )
         monkeypatch.setattr(provider_module.parallel_state, "get_data_parallel_rank", lambda: rank)
         monkeypatch.setattr(
             provider_module.parallel_state, "get_data_parallel_world_size", lambda: DATA_PARALLEL_SIZE
@@ -81,11 +81,13 @@ def recording_energon(monkeypatch, stub_provider):
     monkeypatch.setattr(provider_module, "RepeatDataset", lambda dataset, worker_config: dataset)
     monkeypatch.setattr(provider_module, "LimitDataset", limit_dataset)
     monkeypatch.setattr(provider_module, "get_loader", lambda dataset, **kwargs: [dataset])
-    monkeypatch.setattr(EnergonDatasetProvider, "_get_data_path", lambda self, args: "dataset")
+    monkeypatch.setattr(
+        provider_module.EnergonDatasetProvider, "_get_data_path", lambda self, args: "dataset"
+    )
 
-    def build(args):
-        stub_provider(args)
-        provider = EnergonDatasetProvider(task_encoder_factory=lambda: object())
+    def build(args, dataloader_rank=True):
+        stub_provider(args, dataloader_rank=dataloader_rank)
+        provider = provider_module.EnergonDatasetProvider(task_encoder_factory=object)
         return provider.create_dataloaders(trainer_config=None, train_val_test_num_samples=[0, 0, 0])
 
     build.calls = calls
@@ -147,6 +149,39 @@ class TestGuardsRunAheadOfTheSwallow:
         assert args.eval_iters == 0
 
 
+class TestGuardsRunOnEveryRank:
+    """Ranks that build no dataloader still refuse a bad shape.
+
+    Only the first tensor-parallel rank of the first and last pipeline stage
+    builds loaders. A guard behind that gate would stop those ranks alone and
+    leave the others in the next collective until it times out.
+    """
+
+    def test_a_rank_without_a_dataloader_refuses_a_worker_count_that_under_reads(self, recording_energon):
+        with pytest.raises(EvalCoverageError, match="silently read fewer"):
+            recording_energon(_args(val_num_workers=2), dataloader_rank=False)
+
+    def test_a_rank_without_a_dataloader_refuses_an_unapplied_eval_budget_samples(self, recording_energon):
+        with pytest.raises(EvalCoverageError, match="did not take effect"):
+            recording_energon(_args(eval_budget_samples=48, eval_iters=32), dataloader_rank=False)
+
+    def test_a_rank_without_a_dataloader_names_an_indivisible_budget(self, recording_energon):
+        args = _args(eval_budget_samples=50, eval_iters=32)
+
+        with pytest.raises(EvalCoverageError, match="not divisible by eval_global_batch_size"):
+            recording_energon(args, dataloader_rank=False)
+
+    def test_a_rank_without_a_dataloader_returns_nothing_for_a_valid_shape(self, recording_energon):
+        assert recording_energon(_args(val_num_workers=1), dataloader_rank=False) == (None, None, None)
+        assert recording_energon.calls["val"] == []
+
+    def test_the_worker_check_is_skipped_when_evaluation_is_off(self, recording_energon):
+        """No loader is built with eval_iters 0, so val_num_workers decides nothing."""
+        _, valid, _ = recording_energon(_args(eval_iters=0, val_num_workers=2))
+
+        assert valid is None
+
+
 # ---------------------------------------------------------------------------
 # Real Energon loaders: which samples does an evaluation read?
 # ---------------------------------------------------------------------------
@@ -194,7 +229,7 @@ def _keys_read(energon_dataset, stub_provider, args):
     keys = []
     for rank in range(DATA_PARALLEL_SIZE):
         stub_provider(args, rank=rank)
-        provider = EnergonDatasetProvider(task_encoder_factory=DefaultTaskEncoder)
+        provider = provider_module.EnergonDatasetProvider(task_encoder_factory=DefaultTaskEncoder)
         _, valid, _ = provider.create_dataloaders(trainer_config=None, train_val_test_num_samples=[0, 0, 0])
         loader = valid[0]
         for _ in range(args.eval_iters * 1):
@@ -218,7 +253,7 @@ def test_the_guarded_worker_count_really_under_reads(energon_dataset, stub_provi
     loop runs to completion, but short batches leave part of the split unread.
     The evaluator's observed-sample check is the second line of defence.
     """
-    monkeypatch.setattr(provider_module, "assert_val_worker_divisibility", lambda args, samples: None)
+    monkeypatch.setattr(provider_module, "assert_val_worker_divisibility", lambda args: None)
     args = _args(eval_budget_samples=VAL_SAMPLES, eval_iters=3, val_num_workers=2)
 
     keys = _keys_read(energon_dataset, stub_provider, args)

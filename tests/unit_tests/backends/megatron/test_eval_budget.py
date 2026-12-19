@@ -8,9 +8,9 @@
 Tests for the shared evaluation budget derivation.
 
 The worked shape is a 29,696-sample validation split (the Flux text-to-image
-one) at global batch 512, micro batch 64, data parallel 8. Energon reads
-all of it with 0, 1, 2, 29 or 58 validation workers per rank, and silently
-reads 27,776 samples with 16 workers and 28,928 with 8.
+one) at global batch 512, micro batch 64, data parallel 8: 58 batches per
+rank. Energon reads all of it with 0, 1, 2, 29 or 58 validation workers per
+rank, and silently reads 27,776 samples with 16 workers and 28,928 with 8.
 """
 
 from types import SimpleNamespace
@@ -26,7 +26,6 @@ from primus.backends.megatron.training.eval_budget import (
     EvalCoverageError,
     assert_eval_budget_samples_applied,
     assert_val_worker_divisibility,
-    get_data_parallel_size,
     get_val_num_workers,
     resolve_eval_iters,
 )
@@ -64,7 +63,7 @@ class TestValNumWorkers:
 class TestWorkerDivisibility:
     @pytest.mark.parametrize("workers", [0, 1, 2, 29, 58])
     def test_accepts_the_shapes_that_cover_the_set(self, workers):
-        assert_val_worker_divisibility(_args(val_num_workers=workers), SPLIT_SAMPLES)
+        assert_val_worker_divisibility(_args(val_num_workers=workers))
 
     @pytest.mark.parametrize(
         "workers, observed",
@@ -75,16 +74,61 @@ class TestWorkerDivisibility:
     )
     def test_rejects_worker_counts_that_under_read(self, workers, observed):
         with pytest.raises(EvalCoverageError, match="silently read fewer") as excinfo:
-            assert_val_worker_divisibility(_args(val_num_workers=workers), SPLIT_SAMPLES)
+            assert_val_worker_divisibility(_args(val_num_workers=workers))
 
         message = str(excinfo.value)
-        assert f"val_num_workers     = {workers}" in message
+        assert f"val_num_workers       = {workers}" in message
+        assert "batches per rank      = 58" in message
         # The error must offer a way out, not just refuse.
         assert "Valid val_num_workers for this shape: [0, 1, 2, 29, 58]" in message
 
     def test_default_worker_count_does_not_divide_by_zero(self):
         """max(1, val_num_workers) is what keeps the default of 0 usable."""
-        assert_val_worker_divisibility(_args(val_num_workers=0), SPLIT_SAMPLES)
+        assert_val_worker_divisibility(_args(val_num_workers=0))
+
+    def test_the_gtp_axis_shrinks_the_per_rank_quota(self):
+        """Every GTP peer reads its own microbatch, so a rank runs fewer of them.
+
+        Data parallel 2, GTP 2, micro batch 1, global batch 8: one iteration is
+        2 microbatches per rank, and 4 workers cannot split 2 batches. A check
+        that left the GTP width out would see 4 and pass.
+        """
+        args = _args(
+            data_parallel_size=2,
+            gtp_weight_remat_size=2,
+            micro_batch_size=1,
+            global_batch_size=8,
+            eval_iters=1,
+            val_num_workers=4,
+        )
+
+        with pytest.raises(EvalCoverageError, match="silently read fewer than 8 samples") as excinfo:
+            assert_val_worker_divisibility(args)
+
+        message = str(excinfo.value)
+        assert "microbatches per rank = 2 per iteration" in message
+        assert "batches per rank      = 2" in message
+        assert "Valid val_num_workers for this shape: [0, 1, 2]" in message
+
+    @pytest.mark.parametrize("workers", [0, 1, 2])
+    def test_the_gtp_axis_accepts_the_workers_that_split_the_quota(self, workers):
+        assert_val_worker_divisibility(
+            _args(
+                data_parallel_size=2,
+                gtp_weight_remat_size=2,
+                micro_batch_size=1,
+                global_batch_size=8,
+                eval_iters=1,
+                val_num_workers=workers,
+            )
+        )
+
+    def test_the_quota_is_eval_iters_times_the_microbatches_of_an_iteration(self):
+        """3 iterations x 4 microbatches = 12 batches: 4 workers split it, 5 do not."""
+        shape = dict(data_parallel_size=2, micro_batch_size=1, global_batch_size=8, eval_iters=3)
+        assert_val_worker_divisibility(_args(val_num_workers=4, **shape))
+        with pytest.raises(EvalCoverageError, match="batches per rank      = 12"):
+            assert_val_worker_divisibility(_args(val_num_workers=5, **shape))
 
 
 class TestResolveEvalIters:
@@ -124,11 +168,15 @@ class TestResolveEvalIters:
         with pytest.raises(EvalCoverageError, match="must be positive"):
             resolve_eval_iters(_args(eval_budget_samples=0, eval_iters=0))
 
-    def test_derivation_also_enforces_coverage(self):
-        """Deriving a correct iteration count is not enough if workers under-read."""
+    def test_derivation_does_not_check_the_worker_count(self):
+        """Only the Energon provider reads val_num_workers, and only it checks them.
+
+        The derivation also runs for datasets that have no Energon workers, and
+        in the build_args phase, before Megatron has computed the data-parallel
+        layout the check needs.
+        """
         args = _args(eval_budget_samples=SPLIT_SAMPLES, eval_iters=0, val_num_workers=8)
-        with pytest.raises(EvalCoverageError, match="silently read fewer"):
-            resolve_eval_iters(args)
+        assert resolve_eval_iters(args) == 58
 
     def test_derivation_tracks_global_batch_size(self):
         """The point of eval_budget_samples: the same coverage at a different batch size."""
@@ -154,7 +202,7 @@ class TestBudgetReconstruction:
             eval_iters
             * get_eval_num_microbatches(args)
             * get_eval_micro_batch_size(args)
-            * get_data_parallel_size(args)
+            * args.data_parallel_size
         )
 
     @pytest.mark.parametrize(
@@ -173,12 +221,10 @@ class TestBudgetReconstruction:
         assert self._reconstruct(args) == SPLIT_SAMPLES
 
     def test_wider_eval_width_is_not_rejected(self):
-        """128 covers the split exactly; only the understated count made it fail.
+        """128 covers the split exactly: 29 whole microbatches per rank, 29 workers.
 
-        29696 / (8 x 1 x 128) is 29 whole microbatches per rank. Reconstructing the
-        budget from a training micro_batch_size of 32 instead gave 7424, which leaves
-        a remainder of 256 against that same divisor and raised EvalCoverageError on
-        a shape that reads every sample.
+        The worker check works from the evaluation width, not the training
+        micro_batch_size of 32, which would have given 116 batches per rank.
         """
         args = _args(
             micro_batch_size=32,
@@ -186,47 +232,11 @@ class TestBudgetReconstruction:
             eval_budget_samples=SPLIT_SAMPLES,
             eval_micro_batch_size=128,
             eval_global_batch_size=1024,
+            val_num_workers=29,
         )
+        args.eval_iters = resolve_eval_iters(args)
 
-        assert_val_worker_divisibility(args, self._reconstruct(args))
-
-
-class TestDataParallelSizeBeforeProcessGroups:
-    """build_args runs before Megatron sets data_parallel_size."""
-
-    def test_uses_the_value_when_megatron_has_set_it(self):
-        assert get_data_parallel_size(_args(data_parallel_size=4)) == 4
-
-    def test_derives_it_from_world_size_and_model_parallel_sizes(self):
-        args = SimpleNamespace(
-            world_size=64,
-            tensor_model_parallel_size=2,
-            pipeline_model_parallel_size=2,
-            context_parallel_size=2,
-        )
-        assert get_data_parallel_size(args) == 8
-
-    def test_does_not_guess_from_the_environment(self, monkeypatch):
-        monkeypatch.setenv("WORLD_SIZE", "16")
-        with pytest.raises(EvalCoverageError, match="Cannot size the evaluation"):
-            get_data_parallel_size(SimpleNamespace(tensor_model_parallel_size=4))
-
-    def test_divides_out_the_gtp_weight_remat_axis(self):
-        """Megatron's data_parallel_size excludes the GTP axis (world / (tp x pp x cp x gtp))."""
-        args = SimpleNamespace(world_size=64, tensor_model_parallel_size=2, gtp_weight_remat_size=4)
-        assert get_data_parallel_size(args) == 8
-
-    def test_derives_gtp_from_the_weight_shards_before_megatron_does(self):
-        """At build_args only the user-facing tensor_parallel_num_weight_shards is set."""
-        args = SimpleNamespace(
-            world_size=64, tensor_model_parallel_size=2, tensor_parallel_num_weight_shards=8
-        )
-        assert get_data_parallel_size(args) == 8
-
-    def test_refuses_an_indivisible_layout(self):
-        args = SimpleNamespace(world_size=6, tensor_model_parallel_size=4)
-        with pytest.raises(EvalCoverageError, match="not divisible"):
-            get_data_parallel_size(args)
+        assert_val_worker_divisibility(args)
 
 
 class TestEvalSamplesApplied:
@@ -244,6 +254,27 @@ class TestEvalSamplesApplied:
             assert_eval_budget_samples_applied(
                 _args(eval_budget_samples=SPLIT_SAMPLES, eval_iters=eval_iters)
             )
+
+    def test_an_indivisible_budget_is_refused_with_its_own_reason(self):
+        """The derivation failed because the budget cannot be reached, not because it did not run.
+
+        A patch failure is only logged, so this guard is where the run stops;
+        saying "did not take effect" here would send the reader to a log line
+        that holds the real reason.
+        """
+        args = _args(eval_budget_samples=SPLIT_SAMPLES, eval_iters=32, global_batch_size=768)
+
+        with pytest.raises(EvalCoverageError, match="not divisible by eval_global_batch_size") as excinfo:
+            assert_eval_budget_samples_applied(args)
+
+        assert "did not take effect" not in str(excinfo.value)
+        assert "29184" in str(excinfo.value) and "29952" in str(excinfo.value)
+
+    @pytest.mark.parametrize("eval_iters", [0, 32])
+    def test_a_non_positive_budget_is_refused_with_its_own_reason(self, eval_iters):
+        """Including a budget of 0 next to eval_iters 0, which would otherwise agree."""
+        with pytest.raises(EvalCoverageError, match="must be positive"):
+            assert_eval_budget_samples_applied(_args(eval_budget_samples=0, eval_iters=eval_iters))
 
     def test_uses_the_evaluation_global_batch(self):
         args = _args(eval_budget_samples=SPLIT_SAMPLES, eval_iters=29, eval_global_batch_size=1024)

@@ -115,6 +115,12 @@ class EnergonDatasetProvider(DatasetProvider):
 
         args = get_args()
 
+        # The evaluation guards depend on the arguments alone, so every rank runs
+        # them, ahead of the rank gate: a refusal that only the dataloader ranks
+        # raise leaves the other ranks waiting in the next collective until it
+        # times out, instead of failing the run.
+        self._check_evaluation_config(args)
+
         # Check if we should create dataloaders on this rank
         # (Only first TP rank and first/last PP stage)
         if not self._is_dataloader_rank():
@@ -209,19 +215,13 @@ class EnergonDatasetProvider(DatasetProvider):
             self._restore_train_dataloader_state(args, train_dataloader, dp_rank)
             log_rank_0("Created training dataloader")
 
-        assert_eval_budget_samples_applied(args)
-
         # Create validation dataloaders if evaluation is enabled
         valid_dataloaders = None
         if args.eval_iters > 0:
-            # Refuse a shape whose workers cannot read every sample before anything
-            # is built, and outside the block below that turns construction errors
-            # into "evaluation disabled".
-            eval_budget_samples = args.eval_iters * get_eval_global_batch_size(args)
-            assert_val_worker_divisibility(args, eval_budget_samples)
             log_rank_0(
                 f"Validation budget: {args.eval_iters} iterations x {get_eval_num_microbatches(args)} "
-                f"microbatches x {get_eval_micro_batch_size(args)} per rank = {eval_budget_samples} samples, "
+                f"microbatches x {get_eval_micro_batch_size(args)} per rank, "
+                f"{args.eval_iters * get_eval_global_batch_size(args)} samples across data-parallel ranks, "
                 f"val_num_workers={get_val_num_workers(args)}"
             )
 
@@ -274,6 +274,19 @@ class EnergonDatasetProvider(DatasetProvider):
         test_dataloader = None
 
         return train_dataloader, valid_dataloaders, test_dataloader
+
+    @staticmethod
+    def _check_evaluation_config(args: Any) -> None:
+        """Refuse an evaluation shape that would not read what it reports.
+
+        Both checks are pure functions of the arguments, and both run before
+        anything is built and outside the block in ``create_dataloaders`` that
+        turns validation construction errors into "evaluation disabled". The
+        worker check is skipped when evaluation is off, as no loader is built.
+        """
+        assert_eval_budget_samples_applied(args)
+        if args.eval_iters > 0:
+            assert_val_worker_divisibility(args)
 
     @staticmethod
     def _require_dataloader_restore(args: Any) -> bool:

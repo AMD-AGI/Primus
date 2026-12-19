@@ -14,6 +14,10 @@ changes. ``eval_budget_samples`` says what the evaluation is actually meant to m
 This runs in the ``build_args`` phase, before ``pretrain()`` builds the
 validation dataloader, so both the provider and the evaluation loop observe the
 derived ``eval_iters``. Runs that leave ``eval_budget_samples`` unset are untouched.
+
+Only the derivation happens here. The validation worker count is checked where
+the Energon validation loaders are built, because it matters only to them and
+needs the data-parallel layout Megatron has not computed yet in this phase.
 """
 
 from primus.backends.megatron.training.eval_batch import get_eval_global_batch_size
@@ -24,8 +28,9 @@ from primus.core.utils.module_utils import log_kv_rank_0
 # Keys Megatron's parser does not define. MegatronArgBuilder drops anything
 # absent from that parser, and the runtime merges the leftover Primus-only
 # params into backend_args only *after* the build_args phase. So this patch
-# cannot read them off backend_args yet and takes them from the module config.
-PRIMUS_ONLY_EVAL_KEYS = ("eval_budget_samples", "val_num_workers")
+# cannot read eval_budget_samples off backend_args yet and takes it from the
+# module config.
+PRIMUS_ONLY_EVAL_KEYS = ("eval_budget_samples",)
 
 
 def _eval_budget_samples_set(ctx: PatchContext) -> bool:
@@ -47,7 +52,7 @@ def _hydrate_primus_only_keys(args, module_config):
     "megatron.args.eval_budget_samples",
     backend="megatron",
     phase="build_args",
-    description="Derive eval_iters from eval_budget_samples and check the validation workers can read them all",
+    description="Derive eval_iters from eval_budget_samples",
     condition=_eval_budget_samples_set,
 )
 def patch_eval_budget_samples(ctx: PatchContext):

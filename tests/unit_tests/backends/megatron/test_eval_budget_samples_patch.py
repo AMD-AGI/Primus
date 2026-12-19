@@ -6,11 +6,11 @@
 
 """Tests for the build_args patch that derives eval_iters from eval_budget_samples.
 
-``eval_budget_samples`` and ``val_num_workers`` are not Megatron arguments, and
-MegatronArgBuilder drops every key Megatron's parser does not define. The
-runtime merges the leftover Primus-only params into backend_args only *after*
-the build_args phase, so a patch that read them straight off args would see
-them as unset and silently leave eval_iters alone.
+``eval_budget_samples`` is not a Megatron argument, and MegatronArgBuilder
+drops every key Megatron's parser does not define. The runtime merges the
+leftover Primus-only params into backend_args only *after* the build_args
+phase, so a patch that read it straight off args would see it as unset and
+silently leave eval_iters alone.
 """
 
 from types import SimpleNamespace
@@ -71,21 +71,30 @@ class TestPrimusOnlyKeysReachThePatch:
     def test_eval_budget_samples_from_module_config_derives_eval_iters(self):
         args = _megatron_args()
 
-        patch_eval_budget_samples(_ctx(args, eval_budget_samples=SPLIT_SAMPLES, val_num_workers=0))
+        patch_eval_budget_samples(_ctx(args, eval_budget_samples=SPLIT_SAMPLES))
 
         assert args.eval_iters == 58
 
-    def test_val_num_workers_from_module_config_is_enforced(self):
-        """A worker count that cannot read the whole set must still be caught."""
+    def test_a_budget_that_cannot_be_reached_is_refused(self):
+        args = _megatron_args(global_batch_size=768)
+
+        with pytest.raises(EvalCoverageError, match="not divisible by eval_global_batch_size"):
+            patch_eval_budget_samples(_ctx(args, eval_budget_samples=SPLIT_SAMPLES))
+
+        assert args.eval_iters == 32
+
+    def test_the_validation_worker_count_is_left_to_the_dataloader_provider(self):
+        """The patch only derives eval_iters; val_num_workers is checked where Energon loaders are built."""
         args = _megatron_args()
 
-        with pytest.raises(EvalCoverageError):
-            patch_eval_budget_samples(_ctx(args, eval_budget_samples=SPLIT_SAMPLES, val_num_workers=8))
+        patch_eval_budget_samples(_ctx(args, eval_budget_samples=SPLIT_SAMPLES, val_num_workers=8))
+
+        assert args.eval_iters == 58
 
     def test_args_value_wins_over_module_config(self):
-        args = _megatron_args(eval_budget_samples=SPLIT_SAMPLES, val_num_workers=0)
+        args = _megatron_args(eval_budget_samples=SPLIT_SAMPLES)
 
-        patch_eval_budget_samples(_ctx(args, eval_budget_samples=512, val_num_workers=0))
+        patch_eval_budget_samples(_ctx(args, eval_budget_samples=512))
 
         assert args.eval_budget_samples == SPLIT_SAMPLES
         assert args.eval_iters == 58
@@ -93,7 +102,7 @@ class TestPrimusOnlyKeysReachThePatch:
     def test_counts_in_evaluation_global_batches(self):
         args = _megatron_args(eval_global_batch_size=1024, eval_micro_batch_size=128)
 
-        patch_eval_budget_samples(_ctx(args, eval_budget_samples=SPLIT_SAMPLES, val_num_workers=0))
+        patch_eval_budget_samples(_ctx(args, eval_budget_samples=SPLIT_SAMPLES))
 
         assert args.eval_iters == 29
 
