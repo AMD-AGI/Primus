@@ -114,6 +114,10 @@ class OnlineEncodingSource(BatchSource):
     def _cuda(self) -> bool:
         return self.device is not None and torch.device(self.device).type == "cuda"
 
+    @property
+    def device_batches(self) -> bool:
+        return self._cuda  # encoded on the GPU: the batch is born there
+
     def _thread_init(self) -> None:
         if self._cuda:
             torch.cuda.set_device(torch.device(self.device))
