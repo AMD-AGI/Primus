@@ -31,8 +31,16 @@ Pieces (one file; ``pp_size == 1`` imports none of it):
 * ``get_per_tensor_param`` yields every stage's tensors on global rank 0 (point to point), so the unchanged
   ``write_export`` writes one file; ``save_pretrained`` gathers the same way.
 
+Compile (``primus_diffusion_compile``) works with ``schedule: 1f1b`` and ``gpipe`` and with the interleaved 1F1B (``virtual_stages: 2``).
+The stage forward calls the same block modules as the stock forward, so the per-block compile (hook order 500, after FSDP2) is in place
+on each stage's blocks, and these schedules run one full backward per micro-batch. The metadata dry run runs the blocks eagerly
+(:func:`_eager_dry_run`). The performance policy keeps the compile default off under PP (``perf.policy.COMPILE_PP_DEFAULT_ON``): a run
+compiles with an explicit ``primus_diffusion_compile.enable: true``. Compile is refused with a CUDA-graph mode (``reduce-overhead``,
+``max-autotune``) or ``backend: cudagraphs``, with ``stage_metadata: dynamic`` (torch would compile the blocks inside the metadata
+exchange), with ``schedule: zbv`` / ``dualpipev`` and in the slice run.
+
 Refusals (``validate_pp``, at setup, one test per pair): a model without ``Capabilities.pp``, context parallelism, tensor
-parallelism, explicit compile, quantization, LoRA, ``ddp`` / ``zero1`` sharding, the ``dpo`` objective, in-loop
+parallelism, the compile refusals above, quantization, LoRA, ``ddp`` / ``zero1`` sharding, the ``dpo`` objective, in-loop
 validation sampling, explicit sync-free / folded clip, ``keep_*`` selective AC, ``gradient_accumulation_steps <
 pp_size`` with ``1f1b``, ``data.source: online`` (every stage would run the encoders), ``primus_diffusion_data.drop_last:
 false`` (a short last batch changes the stage metadata), conflicting or bad layout keys (``check_layout_keys``: ``split``
@@ -265,9 +273,16 @@ def _refuse_meta_at_pp1(sharding: str, cp: int, tp: int, lora: bool, quantized: 
 
 
 def _refuse_unsupported_runs(
-    where: str, sharding: str, quantized: bool, lora: bool, objective: str, data_source: str
+    where: str,
+    sharding: str,
+    quantized: bool,
+    lora: bool,
+    objective: str,
+    data_source: str,
+    allow_compile: bool = False,
 ) -> None:
-    """The refusals a pipeline stage and a slice share (``where`` names the key that asks for the stage)."""
+    """The refusals a pipeline stage and a slice share (``where`` names the key that asks for the stage). ``allow_compile``: a
+    pipeline stage compiles (a CUDA-graph mode still refuses); the slice run does not."""
     if sharding in ("ddp", "zero1"):
         raise ValueError(
             f"{where} is refused with primus_diffusion_parallel.sharding: {sharding}: every pipeline stage is an "
@@ -282,13 +297,30 @@ def _refuse_unsupported_runs(
         raise ValueError(f"{where} is refused with LoRA (primus_diffusion_lora.rank > 0): not validated")
     if objective == "dpo":
         raise ValueError(f"{where} is refused with the dpo objective (several forwards before one backward)")
+    from primus.backends.diffusion.diffusers.compile.config import (
+        CUDAGRAPH_BACKEND,
+        CUDAGRAPH_MODES,
+    )
     from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
     from primus.backends.diffusion.diffusers.compile.config import CompileConfig
 
-    if CompileConfig.from_options().enable:
+    compile_cfg = CompileConfig.from_options()
+    if compile_cfg.enable and not allow_compile:
         raise ValueError(
             f"{where} is refused with {COMPILE}.enable: true: per-block compile was gated on the stock forward "
             "only (leave compile off; the performance default is pinned off with PP)"
+        )
+    if compile_cfg.enable and compile_cfg.mode in CUDAGRAPH_MODES:
+        raise ValueError(
+            f"{COMPILE}.mode: {compile_cfg.mode} is refused with parallelism.pp_size > 1: CUDA-graph replays reuse an output "
+            "pool, and the pipeline still holds the outputs of earlier micro-batches when the next one replays "
+            "(use mode: default or max-autotune-no-cudagraphs)"
+        )
+    if compile_cfg.enable and compile_cfg.backend == CUDAGRAPH_BACKEND:
+        raise ValueError(
+            f"{COMPILE}.backend: {compile_cfg.backend} is refused with parallelism.pp_size > 1: CUDA-graph replays reuse an output "
+            "pool, and the pipeline still holds the outputs of earlier micro-batches when the next one replays "
+            "(use backend: inductor with mode: default or max-autotune-no-cudagraphs)"
         )
     if (options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0:
         raise ValueError(
@@ -422,7 +454,19 @@ def validate_pp(
             f"{where} is refused with tensor parallelism (parallelism.tp_size {tp}): not validated (PP x TP is a "
             "follow-up once a 4-process test passes)"
         )
-    _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source)
+    _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source, allow_compile=True)
+    if cfg.stage_metadata == "dynamic":
+        from primus.backends.diffusion.diffusers.compile.config import (
+            SECTION as COMPILE,
+        )
+        from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+        if CompileConfig.from_options().enable:
+            raise ValueError(
+                f"{SECTION}.stage_metadata: dynamic is refused with {COMPILE}.enable: true: torch infers dynamic metadata "
+                "by running the compiled stage forward and backward at the first step, which is not validated (use "
+                "stage_metadata: static, the default, whose dry run runs the blocks eagerly)"
+            )
     if grad_accum < 1:
         raise ValueError(f"{where}: training.gradient_accumulation_steps must be >= 1")
     if cfg.virtual_stages > 1 or cfg.schedule in V_SCHEDULES:
