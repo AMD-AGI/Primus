@@ -23,8 +23,10 @@ Column meaning (`primus/backends/diffusion/diffusers/interface.py`, `Capabilitie
 ring, `parallelism.sp_size`), `tp` tensor parallelism, `ep` expert parallelism, `pp` pipeline parallelism, `fp8` FP8
 linears / attention, `mx` MXFP8 / MXFP4 linears, `lora` PEFT LoRA, `varlen` packed variable-length batches,
 `reference_objective_profiles` the `wan_reference` objective profile (Wan 2.1 T2V only). A column with no `yes` row is a
-declared slot nobody fills yet. `tp` is experimental except for one supported configuration (see
-[tensor_parallel.md](tensor_parallel.md), "Support levels").
+declared slot nobody fills yet. A `yes` in the `tp` column means the model declares a tensor-parallel plan, not that every use
+is supported: one TP configuration is supported and every other is experimental (see [tensor_parallel.md](tensor_parallel.md),
+"Support levels", for the rows, the opt-ins compile and sequence parallelism, and the refusals, which include `mx` linears
+under TP).
 
 ## Features every model has (not capability-gated)
 
