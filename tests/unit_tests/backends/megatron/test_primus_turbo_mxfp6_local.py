@@ -7,10 +7,12 @@
 """
 Unit tests for the MXFP6 local-spec layers (``primus_turbo_mxfp6_local``).
 
-CPU (no GPU, no MXFP6 kernel needed): the weight-gradient mode rules and their fallbacks,
-the ``main_grad`` ownership bookkeeping against the grad-buffer ownership patch over several
-steps (one and two microbatches, an accumulating neighbour), the fused-MLP eligibility
-rules, the 256-alignment check, config validation, the spec provider and the recipe.
+No MXFP6 kernel needed (they run on any host where Primus-Turbo imports; Primus-Turbo's own
+import queries the GPU, so on a host without one this module is skipped): the weight-gradient
+mode rules and their fallbacks, the ``main_grad`` ownership bookkeeping against the grad-buffer
+ownership patch over several steps (one and two microbatches, an accumulating neighbour), the
+fused-MLP eligibility rules, the 256-alignment check, config validation, the spec provider and
+the recipe.
 
 gfx950 (``requires_mxfp6``): bit-identity with Primus-Turbo's ``gemm_fp6`` autograd op,
 accuracy against BF16, bias and bias gradient, the three wgrad modes on real buffers, the
@@ -28,8 +30,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-# Imports without Primus-Turbo's MXFP6 op layer too, so the CPU tests run on any Turbo.
-import primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local as mx
+# Imports with a Primus-Turbo that lacks the MXFP6 op layer too, so the tests that need no MXFP6 kernel run on any
+# Turbo. Primus-Turbo's own import queries the device and raises RuntimeError on a host without a GPU: skip there.
+try:
+    import primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local as mx
+except RuntimeError as exc:
+    if torch.cuda.is_available():  # a GPU is present: this is an import regression, not a missing device
+        raise
+    pytest.skip(f"Primus-Turbo does not import on a host without a GPU: {exc}", allow_module_level=True)
 from tests.unit_tests.backends.megatron.conftest import requires_mxfp6
 
 gbo = pytest.importorskip("primus.backends.megatron.patches.turbo.grad_buffer_ownership_patches")
@@ -609,7 +617,7 @@ def pack_gemm_log(monkeypatch):
     return log
 
 
-# The layout plan is Primus-Turbo's: these CPU tests need its MXFP6 op layer (not a GPU).
+# The layout plan is Primus-Turbo's: these tests need its MXFP6 op layer (not a GPU).
 needs_turbo_mxfp6 = pytest.mark.skipif(
     mx._TURBO_MXFP6_ERROR is not None, reason="needs a Primus-Turbo with the MXFP6 op layer"
 )
