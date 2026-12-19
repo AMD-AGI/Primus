@@ -173,6 +173,38 @@ class TestWgradModeSelection:
         with pytest.raises(RuntimeError, match="used twice"):
             mx._select_wgrad_mode(True, True, weight)
 
+    @pytest.mark.parametrize("kind", ["fp32", "non_contiguous"])
+    def test_shared_weight_with_an_accumulated_main_grad_takes_both_uses(self, monkeypatch, kind):
+        """A second use raises only where it would get the beta=0 store: a main_grad that is added into takes
+        both uses of a shared weight."""
+        _microbatches(monkeypatch, 1)
+        if kind == "fp32":
+            weight = _param(main_grad_dtype=torch.float32)
+        else:
+            weight = _param(buffer=torch.zeros(K, N, dtype=torch.bfloat16).t())
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_ACCUMULATE
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_ACCUMULATE
+        assert weight.grad_added_to_main_grad is True
+
+    def test_reentrant_recompute_claims_main_grad_once_in_the_backward(self, monkeypatch):
+        """Megatron's activation recompute (``tensor_parallel.checkpoint``) is reentrant: its first forward runs
+        without grad and leaves the weight unclaimed, the forward the backward reruns is the step's only claim.
+        """
+        from torch.utils.checkpoint import checkpoint
+
+        _microbatches(monkeypatch, 1)
+        weight = _param()
+        modes = []
+
+        def block(x):
+            modes.append((torch.is_grad_enabled(), mx._select_wgrad_mode(True, True, weight)))
+            return x * x
+
+        x = torch.ones(2, requires_grad=True)
+        checkpoint(block, x, use_reentrant=True).sum().backward()
+        assert modes == [(False, mx.WGRAD_RETURN), (True, mx.WGRAD_OVERWRITE)]
+        assert weight.grad_added_to_main_grad is True
+
     @pytest.mark.parametrize(
         "config, expected",
         [
@@ -621,6 +653,21 @@ def pack_gemm_log(monkeypatch):
 needs_turbo_mxfp6 = pytest.mark.skipif(
     mx._TURBO_MXFP6_ERROR is not None, reason="needs a Primus-Turbo with the MXFP6 op layer"
 )
+
+
+@needs_turbo_mxfp6
+class TestPackGrad:
+    def test_returns_five_values_with_and_without_the_column_sum(self, monkeypatch):
+        monkeypatch.setattr(
+            mx, "quantize_mxfp6_dual", lambda x, row_layout, col_layout: ("r", "rs", "c", "cs")
+        )
+        monkeypatch.setattr(
+            mx, "quantize_mxfp6_fused_dual", lambda *args: ("r", "rs", "c", "cs", torch.ones(2, 3))
+        )
+        grad = torch.zeros(4, 4)
+        assert mx._pack_grad(grad, False) == ("r", "rs", "c", "cs", None)
+        packed = mx._pack_grad(grad, True)
+        assert packed[:4] == ("r", "rs", "c", "cs") and packed[4].tolist() == [2.0, 2.0, 2.0]
 
 
 class TestBackendKey:
