@@ -276,7 +276,7 @@ class FsdpBuildHook:
     def applies(self, model: Any, config: Any) -> bool:
         if sharding_from_options() not in FSDP_SHARDINGS:  # ddp / zero1: the DDP hook (distributed/ddp.py)
             return False
-        if is_slice_stage(model):  # the slice's chunks are the FSDP2 roots, not the model
+        if is_slice_stage(model):  # the chunks are the FSDP2 roots, not the model (slice_engine's shard hook)
             return False
         pmesh = get_parallel_mesh()
         applies = pmesh is not None and pmesh.mesh is not None
@@ -298,8 +298,9 @@ class FsdpBuildHook:
 
 
 def is_slice_stage(model: Any) -> bool:
-    """The model is the stage of a slice runner (``pp.build_virtual_stage``: ``pp_stages``): its chunks, not the model, are the
-    FSDP2 roots, and the slice's own build hook shards them."""
+    """The model keeps the chunks of a virtual rank (``pp.build_virtual_stage``: ``pp_stages``; a slice runner's, or one of a pipeline with
+    two chunks per rank): its chunks, not the model, are the FSDP2 roots, and ``slice_engine.SliceShardBuildHook`` shards them.
+    """
     return getattr(model, "pp_stages", None) is not None
 
 

@@ -37,7 +37,8 @@ validation sampling, explicit sync-free / folded clip, ``keep_*`` selective AC, 
 pp_size`` with ``1f1b``, ``data.source: online`` (every stage would run the encoders), ``primus_diffusion_data.drop_last:
 false`` (a short last batch changes the stage metadata), conflicting or bad layout keys (``check_layout_keys``: ``split``
 with ``first_stage_blocks`` / ``last_stage_blocks`` / ``balance`` / ``prologue_cost`` / ``epilogue_cost``, ``prologue_cost`` /
-``epilogue_cost`` without ``balance: cost``, ``virtual_stages`` other than 1) and any layout key without ``pp_size > 1``. At
+``epilogue_cost`` without ``balance: cost``, ``virtual_stages`` other than 1 or 2; two chunks per rank have refusals of their own,
+see ``pp_virtual.py``) and any layout key without ``pp_size > 1``. At
 build / run time: fewer blocks than stages, a layout that needs the block count (a ``split`` that does not sum to it, a stage
 left without a block), ``balance: cost`` on blocks whose FLOPs the default count cannot see (expert weights) without a
 model ``pp_block_costs``, an RL sampler, a data source whose index lists more than one latent shape
@@ -94,7 +95,7 @@ options.declare(
     "schedule",  # "1f1b" (default) | "gpipe"
     "split",  # blocks per stage, e.g. [15, 15]; unset: as even as possible, the remainder on the middle stages
     "stage_metadata",  # "static" (default: shapes from a no-grad dry run) | "dynamic" (torch infers them at the first step)
-    "virtual_stages",  # model chunks per rank (only 1 for now; interleaved schedules are not supported yet)
+    "virtual_stages",  # model chunks per rank: 1 (default) or 2 (torch's interleaved 1F1B, see pp_virtual.py)
     "first_stage_blocks",  # blocks on stage 0 (the rest is balanced over the other stages)
     "last_stage_blocks",  # blocks on the last stage
     "balance",  # "even" (default) | "cost" (balance the forward FLOPs of the stages)
@@ -392,7 +393,13 @@ def validate_pp(
     _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source)
     if grad_accum < 1:
         raise ValueError(f"{where}: training.gradient_accumulation_steps must be >= 1")
-    if cfg.schedule == "1f1b" and grad_accum < pp:
+    if cfg.virtual_stages > 1:
+        from primus.backends.diffusion.diffusers.distributed.pp_virtual import (
+            validate_virtual,
+        )
+
+        validate_virtual(pp, cfg, grad_accum, dp_replicate, checkpoints)
+    elif cfg.schedule == "1f1b" and grad_accum < pp:
         raise ValueError(
             f"{where} with schedule 1f1b needs training.gradient_accumulation_steps >= pp_size (the micro-batches of "
             f"the accumulation are the pipeline micro-batches): got {grad_accum}; raise "
@@ -585,6 +592,16 @@ def trim_to_stages(
     return model
 
 
+def pipeline_identity_line(pp: int, cfg: PpConfig, world: Optional[int] = None) -> str:
+    """The setup log line that names the pipeline setup: one line, the same format for one and for two chunks per rank."""
+    schedule = "interleaved 1f1b" if cfg.virtual_stages > 1 and cfg.schedule == "1f1b" else cfg.schedule
+    world_part = "" if world is None else f" world {world}"
+    return (
+        f"pipeline identity: pp_size {pp} virtual_stages {cfg.virtual_stages} stages {pp * cfg.virtual_stages} "
+        f"schedule {cfg.schedule} ({schedule}){world_part}"
+    )
+
+
 class PpBuildHook:
     name = "pipeline_parallel"
     order = PP_HOOK_ORDER
@@ -605,16 +622,26 @@ class PpBuildHook:
         )
         # expert weights are sharded over the expert-parallel size x ep_shard (= the expert fold), not over dp_shard alone
         ep = pm.dims.ep_fold_size if pm.dims.ep > 1 else None
-        model = trim_to_stage(
-            model,
-            pm.pp_rank,
-            pm.dims.pp,
-            cfg=cfg,
-            shard=pm.dims.dp_shard,
-            reshard_after_forward=reshard,
-            expert_shard=ep,
-        )
+        if (
+            cfg.virtual_stages > 1
+        ):  # two chunks per rank: the chunks are made here and sharded by the slice's shard hook
+            from primus.backends.diffusion.diffusers.distributed.pp_virtual import (
+                build_virtual_rank,
+            )
+
+            model = build_virtual_rank(model, pm, cfg)
+        else:
+            model = trim_to_stage(
+                model,
+                pm.pp_rank,
+                pm.dims.pp,
+                cfg=cfg,
+                shard=pm.dims.dp_shard,
+                reshard_after_forward=reshard,
+                expert_shard=ep,
+            )
         if pm.rank == 0:
+            _log_rank_0(pipeline_identity_line(pm.dims.pp, cfg, torch.distributed.get_world_size()))
             for line in model.pp_layout_report:
                 _log_rank_0(line)
         return model
