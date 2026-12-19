@@ -21,6 +21,7 @@ from primus.backends.diffusion.diffusers.args import (
 from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
     config as _data_config,
 )
+from primus.backends.diffusion.diffusers.data import lookahead
 from primus.backends.diffusion.diffusers.interface import (
     FLAG_REQUESTS,
     as_degree,
@@ -538,6 +539,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping
+        # device_lookahead together with prefetch_to_device or a device-resident source
+        lookahead.validate_options(args.sections["data"])
+        lookahead.warn_prefetch_only()  # prefetch_to_device behind the copy-engine gathers, the key off
         if args.sections["data"].get("rejected_path") and not provides_pairs(
             args.sections["data"].get("source", "unset")
         ):
@@ -706,6 +710,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 "device": device,  # where the engine runs: a source that places tensors follows it
             },
         )
+        lookahead.check_source(data)  # device_lookahead needs a source that stages host batches
         ckpt = sections.get("checkpoint") or {}
         retention = resilience_config.ResilienceConfig.from_options()
         self.loop = TrainerLoop(
@@ -726,6 +731,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             ),
             sync_free=self.engine.config.sync_free,
             metrics_interval=options.integer("primus_diffusion_metrics.log_interval", 1) or 1,
+            device_lookahead=lookahead.enabled(),
         )
         self.loop.run_config = {"model": dict(args.model or {}), "stage": args.stage, **sections}
         self._resume = bool(ckpt.get("resume", True))

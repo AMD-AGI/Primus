@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 import torch
 
+from primus.backends.diffusion.diffusers.data.source import lookahead_refusal
 from primus.backends.diffusion.diffusers.engine import DiffusersEngine, objective_loss
 from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
 
@@ -89,6 +90,7 @@ class TrainerLoop:
         metrics_interval: int = 1,
         census: Optional[Any] = None,
         lagged_event: Optional[Callable[[], Any]] = None,
+        device_lookahead: bool = False,
     ):
         self.engine = engine
         self.objective = objective
@@ -148,6 +150,14 @@ class TrainerLoop:
             if blockers:
                 raise ValueError("sync_free: " + "; ".join(blockers))
             engine.config.sync_free = True
+        # ``primus_diffusion_data.device_lookahead``: the data stream copies the next step's first micro-batch to the device
+        # right before the optimizer step (``data/lookahead.py``)
+        self.device_lookahead = bool(device_lookahead)
+        self._lookahead_device = (
+            getattr(getattr(engine, "config", None), "device", None) if self.device_lookahead else None
+        )
+        if self.device_lookahead and not self._lookahead_device:
+            raise ValueError("device_lookahead needs the engine's device (engine.config.device)")
         self._register("rng", _RngState(self.generator))
         if hasattr(data, "state_dict") and hasattr(data, "load_state_dict"):
             self._register("data", _DataState(data))
@@ -500,6 +510,31 @@ class TrainerLoop:
             return new_it
         return None
 
+    # ------------------------------------------------------------------ device look-ahead
+    def _check_lookahead(self, it) -> None:
+        """Refuse the key before the first step when the data cannot serve it (the trainer checks the built source at setup;
+        this is the check for an API caller)."""
+        if not self.device_lookahead:
+            return
+        if not callable(getattr(it, "stage_next", None)):
+            raise ValueError(
+                f"device_lookahead needs a data stream with stage_next (a BatchSource: latents, flux_precomputed); "
+                f"{type(self.data).__name__} yields {type(it).__name__}, which cannot stage a batch ahead"
+            )
+        why = lookahead_refusal(getattr(it, "src", None))
+        if why:
+            raise ValueError(f"device_lookahead cannot be used with this data source: {why}")
+
+    def _stage_next_batch(self, it) -> None:
+        """Stage the next step's first micro-batch on the device (``_Stream.stage_next``). The wait for the loader and the
+        host work of the copies count as this step's data wait. A rolled-back or replaced stream takes its staged batch
+        with it, and the data position does not move until the batch is handed out."""
+        t_wait = time.perf_counter()
+        try:
+            it.stage_next(self._lookahead_device)
+        finally:
+            self.last_data_wait_s += time.perf_counter() - t_wait
+
     # ------------------------------------------------------------------ loop
     def run(self, resume: bool = True) -> List[Dict[str, float]]:
         try:
@@ -544,6 +579,7 @@ class TrainerLoop:
         # the iterator (and its prefetch thread) starts after on_train_begin: callbacks there time INIT_STOP /
         # RUN_START (MLPerf warm-up) and no data may be read before them
         it = iter(self.data)
+        self._check_lookahead(it)
         while True:
             if self.step >= self.steps:
                 if not sf:
@@ -625,6 +661,10 @@ class TrainerLoop:
                         continue
                     _LOG.warning("rollback is not possible here: skipping the step instead")
                     action = "skip"
+                if self.device_lookahead and self.step + 1 < self.steps:
+                    # after the stop and rollback branches: the batch of the next step goes to the device before the
+                    # optimizer step queues its all-gathers, so the copies are not queued behind them
+                    self._stage_next_batch(it)
                 grad_norm = ok = None
                 if action == "skip":
                     self.engine.skip_step()
