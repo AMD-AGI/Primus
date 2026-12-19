@@ -780,6 +780,9 @@ class PipelineEngine(DiffusersEngine):
 
     #: each stage's optimizer has its own parameter list: DCP keys the param-group entries by parameter name, not by group index
     _flatten_optim_state = True
+    #: schedule steps run so far, and dynamo's graph count after the first one (the compile log line of step 2)
+    _schedule_steps = 0
+    _graphs_after_step_1: Optional[int] = None
 
     def __init__(self, model, config=None, extension_points=None, sampler=None):
         if sampler is not None:
@@ -1087,7 +1090,32 @@ class PipelineEngine(DiffusersEngine):
             payload = box[0]
         finally:
             self._micros = []
+        self._note_compile_graphs(pm)
         return {"loss": self._dp_sum(payload["losses"]), "metrics": payload["metrics"]}
+
+    def _note_compile_graphs(self, pm) -> None:
+        """With compile on, rank 0 logs once, after schedule step 2, the dynamo graph count of its process after step 1 and step 2 and its
+        graph-break count. Expected: one graph per compiled block class after step 1, the same count after step 2 (a rise is a recompile)
+        and no graph break."""
+        self._schedule_steps += 1
+        if self._schedule_steps > 2:
+            return
+        from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+        if not CompileConfig.from_options().enable:
+            return
+        from torch._dynamo.utils import counters
+
+        graphs = counters["stats"]["unique_graphs"]
+        if self._schedule_steps == 1:
+            self._graphs_after_step_1 = graphs
+        elif pm.rank == 0:
+            breaks = sum(counters["graph_break"].values())
+            _log_rank_0(
+                f"compile under pipeline parallelism (rank 0): {self._graphs_after_step_1} dynamo graph(s) after step 1, "
+                f"{graphs} after step 2, {breaks} graph break(s); expected: one graph per compiled block class, no change "
+                "from step 1 (a rise is a recompile) and no graph break"
+            )
 
     def _dp_sum(self, losses: List[float]) -> float:
         """The sum over micro-batches of each micro-batch's data-parallel mean loss (the loop divides by ``M``)."""
