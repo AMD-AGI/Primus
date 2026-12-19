@@ -20,6 +20,7 @@ shape outside the dgrad's envelope with only its dgrad on torch, the
 ``AdaLN`` module end to end, and ``torch.compile`` without graph breaks and with the eager bits.
 """
 
+import re
 import warnings
 from types import SimpleNamespace
 
@@ -110,6 +111,19 @@ class TestConfig:
         with pytest.raises(ValueError, match="adaln_gemm_backend"):
             _diffusion_config(adaln_gemm_backend="aiter")
 
+    def test_the_backends_are_defined_once(self):
+        from primus.backends.megatron.core.models.diffusion.common import (
+            config as common_config,
+        )
+
+        assert al.ADALN_GEMM_BACKENDS is common_config.ADALN_GEMM_BACKENDS == ("hipblaslt", "turbo")
+        # the config and the plan reject an unknown backend with the same list
+        listed = re.escape(str(list(al.ADALN_GEMM_BACKENDS)))
+        with pytest.raises(ValueError, match=rf"adaln_gemm_backend must be one of {listed}, got 'aiter'"):
+            _diffusion_config(adaln_gemm_backend="aiter")
+        with pytest.raises(ValueError, match=rf"adaln_gemm_backend must be one of {listed}, got 'aiter'"):
+            al.adaln_linear_plan(SimpleNamespace(adaln_gemm_backend="aiter"))
+
 
 def _cfg(**kw):
     base = dict(
@@ -186,8 +200,11 @@ class TestMegatronFSDP:
     @pytest.mark.parametrize("flag", ["use_megatron_fsdp", "use_custom_fsdp"])
     def test_wgrad_main_grad_is_refused(self, monkeypatch, flag):
         self._args(monkeypatch, **{flag: True})
-        with pytest.raises(ValueError, match="needs Megatron DDP"):
+        with pytest.raises(
+            ValueError, match=r"main_grad \(adaln_wgrad_main_grad\).*needs Megatron DDP"
+        ) as err:
             al.adaln_linear_plan(_cfg(adaln_wgrad_main_grad=True))
+        assert "mxfp6" not in str(err.value) and "Turn it off" in str(err.value)
 
     def test_the_backend_alone_is_not_refused(self, monkeypatch):
         # the Turbo GEMMs return the weight gradient to autograd without the key: nothing is written into main_grad
@@ -212,6 +229,40 @@ class TestMegatronFSDP:
 
         monkeypatch.setattr(global_vars, "get_args", no_args)
         assert al.adaln_linear_plan(_cfg(adaln_wgrad_main_grad=True)) == (True, False, True, True)
+
+
+class TestSharedWgradHelpers:
+    """The MXFP6 linears' ``_select_wgrad_mode`` and ``_refuse_megatron_fsdp`` serve AdaLN's linear: their errors
+    name AdaLN's key, and with no key text given they still word the MXFP6 linears' keys."""
+
+    def test_a_weight_claimed_twice_names_the_adaln_key(self, one_microbatch):
+        x, w, b, _ = _operands(256, 4, k=128)
+        linear = SimpleNamespace(weight=w.clone().requires_grad_(True), bias=b.clone().requires_grad_(True))
+        linear.weight.main_grad = torch.zeros(256, 128, dtype=torch.bfloat16)
+        al.adaln_linear_forward(x.unsqueeze(1), linear, False, True, True)
+        with pytest.raises(
+            RuntimeError, match=r"AdaLN modulation linear weight was used twice.*adaln_wgrad_main_grad"
+        ) as err:
+            al.adaln_linear_forward(x.unsqueeze(1), linear, False, True, True)
+        assert "mxfp6" not in str(err.value) and "gradient_accumulation_fusion" not in str(err.value)
+
+    def test_the_mxfp6_errors_keep_their_wording(self, one_microbatch):
+        from primus.backends.megatron.core.extensions import (
+            primus_turbo_mxfp6_local as mx,
+        )
+
+        weight = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+        weight.main_grad = torch.zeros(4, 4, dtype=torch.bfloat16)
+        assert mx._select_wgrad_mode(True, True, weight) == mx.WGRAD_OVERWRITE
+        with pytest.raises(RuntimeError) as err:
+            mx._select_wgrad_mode(True, True, weight)
+        assert "An MXFP6 linear weight was used twice" in str(err.value)
+        assert "with mxfp6_fused_wgrad_accum / gradient_accumulation_fusion." in str(err.value)
+        with pytest.raises(ValueError) as err:
+            mx._refuse_megatron_fsdp("SomeLinear", SimpleNamespace(use_megatron_fsdp=True))
+        assert str(err.value).startswith("SomeLinear: the weight gradient is written into main_grad")
+        assert "(mxfp6_fused_wgrad_accum or gradient_accumulation_fusion)" in str(err.value)
+        assert "Turn both off to train with Megatron-FSDP." in str(err.value)
 
 
 class TestServes:
@@ -267,6 +318,31 @@ class TestTorchPath:
         assert out.shape == (32, 1, 256) and linear.weight.grad_added_to_main_grad
         out.backward(g.unsqueeze(1))
         assert torch.equal(linear.weight.main_grad, _megatron_linear(x, w, b, g)[2])
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_the_forward_records_the_autocast_state_for_the_backward(self, enabled):
+        # torch.amp.custom_fwd / custom_bwd, as Megatron's linear has: the backward runs in the forward's autocast
+        # state (this host has no GPU to autocast on; the GPU test below runs the difference)
+        x, w, b, _ = _operands(256, 5, k=128)
+        previous = torch.is_autocast_enabled("cuda")
+        torch.set_autocast_enabled("cuda", enabled)
+        try:
+            out = al.AdaLNLinearFunction.apply(x.clone().requires_grad_(True), w, b, False, al.WGRAD_RETURN)
+        finally:
+            torch.set_autocast_enabled("cuda", previous)
+        assert out.grad_fn._fwd_used_autocast is enabled
+
+    def test_the_function_traces_without_graph_breaks(self):
+        torch._dynamo.reset()
+        x, w, b, _ = _operands(256, 6, k=128)
+
+        def fn(x, w, b):
+            return al.AdaLNLinearFunction.apply(x, w, b, False, al.WGRAD_RETURN)
+
+        explanation = torch._dynamo.explain(fn)(
+            x.requires_grad_(True), w.requires_grad_(True), b.requires_grad_(True)
+        )
+        assert explanation.graph_break_count == 0, explanation.break_reasons
 
 
 class TestOwnershipPatch:
@@ -487,6 +563,73 @@ class TestTurboPathGPU:
 
         for eager, compiled in zip(run(fn), run(torch.compile(fn))):
             assert torch.equal(eager.view(torch.int16), compiled.view(torch.int16))
+
+
+needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+
+@needs_gpu
+class TestAutocastGPU:
+    """Flux runs the model under ``torch.autocast`` and calls ``backward`` outside it. Megatron's linear wraps its
+    forward and backward in ``custom_fwd`` / ``custom_bwd`` so the backward runs in the forward's autocast state;
+    the AdaLN function does the same. On torch (``adaln_gemm_backend: hipblaslt``) its values are Megatron's
+    linear's: output, dgrad, the weight gradient (into ``main_grad`` here, ``.grad`` there) and the bias gradient.
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup_parallel(self, init_parallel_state):
+        pass
+
+    @pytest.mark.parametrize("c_dtype", [torch.bfloat16, torch.float32], ids=["bf16_input", "fp32_input"])
+    def test_matches_megatrons_linear_under_autocast(self, c_dtype, one_microbatch):
+        from primus.backends.megatron.core.models.diffusion.common.normalization import (
+            AdaLN,
+        )
+
+        if getattr(AdaLN, "_jit_fuser_applied", False):
+            pytest.skip("AdaLN's methods were jit-fused by an earlier test; this one compares eager bits")
+        ours = _diffusion_config(hidden_size=K, num_attention_heads=24, adaln_wgrad_main_grad=True)
+        plain = _diffusion_config(hidden_size=K, num_attention_heads=24)
+        for cfg in (ours, plain):
+            cfg.enable_torch_compile = (
+                True  # keeps AdaLN eager here (no jit_fuser), as under per-block compile
+            )
+        torch.manual_seed(0)
+        mod = AdaLN(ours, n_adaln_chunks=3, modulation_bias=True, init_method=torch.nn.init.normal_).cuda()
+        ref = AdaLN(plain, n_adaln_chunks=3, modulation_bias=True).cuda()
+        ref.load_state_dict(mod.state_dict())
+        lin, ref_lin = mod.adaLN_modulation[-1], ref.adaLN_modulation[-1]
+        assert type(lin) is al.AdaLNModulationLinear and type(ref_lin) is not al.AdaLNModulationLinear
+        assert not lin.use_turbo and lin.fuse_wgrad
+        lin.weight.main_grad = torch.zeros_like(lin.weight)
+        lin.weight.grad_added_to_main_grad = False
+        g = _x(32, 3 * K, seed=41, scale=0.01, device="cuda")
+
+        def run(module):
+            c = _x(32, K, seed=40, device="cuda").to(c_dtype).requires_grad_(True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):  # the forward only, as the training step
+                out = torch.cat(module(c), dim=-1)
+            out.backward(g)
+            return out.detach(), c.grad
+
+        got, want = run(mod), run(ref)
+        for a, b in zip(got, want):
+            assert torch.equal(a, b)
+        assert torch.equal(lin.weight.main_grad, ref_lin.weight.grad)
+        assert torch.equal(lin.bias.grad, ref_lin.bias.grad)
+
+    def test_traces_without_graph_breaks_under_autocast(self):
+        torch._dynamo.reset()
+        x, w, b, _ = _operands(18432, 16, device="cuda")
+
+        def fn(x, w, b):
+            return al.AdaLNLinearFunction.apply(x, w, b, False, al.WGRAD_RETURN)
+
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            explanation = torch._dynamo.explain(fn)(
+                x.requires_grad_(True), w.requires_grad_(True), b.requires_grad_(True)
+            )
+        assert explanation.graph_break_count == 0, explanation.break_reasons
 
 
 @requires_adaln
