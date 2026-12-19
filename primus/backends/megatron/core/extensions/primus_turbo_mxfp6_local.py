@@ -116,8 +116,7 @@ from megatron.core.transformer.mlp import MLP
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity
 
-from primus.backends.megatron.core.extensions.mxfp6_precision import (  # noqa: F401  (the names are re-exported)
-    MXFP6_DEFAULT_BACKEND_NAMES,
+from primus.backends.megatron.core.extensions.mxfp6_precision import (
     check_default_backend_name,
 )
 
