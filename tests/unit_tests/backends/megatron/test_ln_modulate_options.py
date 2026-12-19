@@ -9,8 +9,9 @@ LN-modulate options of the diffusion AdaLN on Primus-Turbo's ``ln_modulate`` op:
 ``adaln_ln_modulate_strided``, ``adaln_ln_modulate_single_pass_bwd`` and ``adaln_ln_modulate_bwd_fused_sum``.
 
 CPU: the keys are off by default, they need no ``fp6``, the trainer passes them to the model config, the option
-bits AdaLN derives from the config, the errors on a Primus-Turbo without the op, the Flux config refusing the
-keys where they would do nothing, the other-pass fallback of the sum pass and the post-grad pass on a traced
+bits AdaLN derives from the config, the errors on a Primus-Turbo without the op (the keys, the default fused path and the
+sum pass raise; the plain-ops settings still build), the Flux config refusing the keys where they would do
+nothing, the other-pass fallback of the sum pass and the post-grad pass on a traced
 graph.
 
 GPU: AdaLN's fused LN-modulate with the options against the same op without them (strided chunks bit for bit the
@@ -123,6 +124,34 @@ class TestWithoutTurboOp:
         assert nm.ln_modulate_opts(SimpleNamespace()) == 0
         assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
 
+    def test_the_default_fused_path_raises_and_names_the_plain_ops(self, monkeypatch):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        with pytest.raises(RuntimeError) as err:
+            nm.fused_ln_modulate_enabled(SimpleNamespace())
+        msg = str(err.value)
+        assert "Primus-Turbo" in msg and "ln_modulate" in msg and "no op" in msg
+        # the compile switch runs Primus's Triton modulate kernels, not the plain ops: it is not the remedy offered
+        assert "adaln_plain_ops: true" in msg and "fused_ln_modulate: false" not in msg
+
+    def test_the_plain_ops_settings_need_no_op(self, monkeypatch, recwarn):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        assert nm.fused_ln_modulate_enabled(SimpleNamespace(adaln_plain_ops=True)) is False
+        off_under_compile = SimpleNamespace(enable_torch_compile=True, torch_compile_fused_ln_modulate=False)
+        assert nm.fused_ln_modulate_enabled(off_under_compile) is False
+        assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
+
+    def test_the_compile_switch_is_not_read_without_compile(self, monkeypatch):
+        # fused_ln_modulate: false does nothing with torch.compile off, so the fused path is still asked for
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        with pytest.raises(RuntimeError, match="ln_modulate"):
+            nm.fused_ln_modulate_enabled(SimpleNamespace(torch_compile_fused_ln_modulate=False))
+
+    def test_with_the_op_the_default_is_fused(self, monkeypatch, recwarn):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", None)
+        assert nm.fused_ln_modulate_enabled(SimpleNamespace()) is True
+        assert nm.fused_ln_modulate_enabled(SimpleNamespace(adaln_plain_ops=True)) is False
+        assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
+
 
 # Primus-Turbo's import raises RuntimeError on a host without a GPU; this finder stands in for that.
 _TURBO_IMPORT_RAISES = """
@@ -166,6 +195,13 @@ except RuntimeError as err:
     assert "Unable to detect a ROCm GPU architecture" in str(err) and "unset these keys" in str(err)
 else:
     raise AssertionError("the key did not raise")
+assert nm.fused_ln_modulate_enabled(SimpleNamespace(adaln_plain_ops=True)) is False
+try:
+    nm.fused_ln_modulate_enabled(SimpleNamespace())
+except RuntimeError as err:
+    assert "Unable to detect a ROCm GPU architecture" in str(err) and "adaln_plain_ops: true" in str(err)
+else:
+    raise AssertionError("the fused path did not raise")
 print("OK")
 """
         )
@@ -209,6 +245,46 @@ print("OK")
         else:
             with pytest.raises(RuntimeError, match="option bits"):
                 nm.require_turbo_ln_modulate("a setting", "do without")
+
+
+class TestAdaLNWithoutTurboOp:
+    """The modules raise when they are built, before any forward."""
+
+    @pytest.fixture(autouse=True)
+    def setup_parallel(self, init_parallel_state):
+        pass
+
+    @staticmethod
+    def _config(**attrs):
+        cfg = _diffusion_config(use_cpu_initialization=True)
+        for k, v in attrs.items():  # FluxConfig fields that BaseDiffusionConfig does not have
+            setattr(cfg, k, v)
+        return cfg
+
+    def test_adaln_raises(self, monkeypatch):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        with pytest.raises(RuntimeError, match="adaln_plain_ops: true"):
+            nm.AdaLN(self._config(), n_adaln_chunks=3)
+
+    def test_adaln_continuous_raises(self, monkeypatch):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        with pytest.raises(RuntimeError, match="adaln_plain_ops: true"):
+            nm.AdaLNContinuous(self._config(), conditioning_embedding_dim=256)
+
+    def test_plain_ops_build_and_stay_plain(self, monkeypatch):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        cfg = self._config(adaln_plain_ops=True)
+        assert nm.AdaLN(cfg, n_adaln_chunks=3).use_fused_ln_modulate is False
+        assert nm.AdaLNContinuous(cfg, conditioning_embedding_dim=256).use_fused_ln_modulate is False
+
+    def test_the_compile_switch_builds_plain(self, monkeypatch):
+        monkeypatch.setattr(nm, "_turbo_ln_mod_error", ImportError("no op"))
+        cfg = self._config(enable_torch_compile=True, torch_compile_fused_ln_modulate=False)
+        assert nm.AdaLN(cfg, n_adaln_chunks=3).use_fused_ln_modulate is False
+
+    @needs_ln_ops
+    def test_with_the_op_adaln_is_fused(self):
+        assert nm.AdaLN(self._config(), n_adaln_chunks=3).use_fused_ln_modulate is True
 
 
 def _flux_config(**overrides):
