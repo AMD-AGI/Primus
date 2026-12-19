@@ -26,10 +26,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-al = pytest.importorskip(
-    "primus.backends.megatron.core.models.diffusion.common.adaln_linear",
-    reason="needs a Primus-Turbo with the MXFP6 op layer",
-)
+# Primus-Turbo's own import queries the device and raises RuntimeError on a host without a GPU: skip there.
+try:
+    import primus.backends.megatron.core.models.diffusion.common.adaln_linear as al
+except RuntimeError as exc:
+    if torch.cuda.is_available():  # a GPU is present: this is an import regression, not a missing device
+        raise
+    pytest.skip(f"Primus-Turbo does not import on a host without a GPU: {exc}", allow_module_level=True)
 grad_ownership = pytest.importorskip("primus_turbo.pytorch.core.grad_ownership")
 
 K = 3072
