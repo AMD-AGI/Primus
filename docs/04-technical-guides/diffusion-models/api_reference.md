@@ -176,13 +176,16 @@ Complete configuration class for Flux models, inheriting from `BaseDiffusionConf
 | `adaln_ln_modulate_strided` | bool | False | AdaLN's fused LayerNorm + modulate reads the scale / shift chunks in place. Opt-in, see [AdaLN options](#adaln-options) |
 | `adaln_ln_modulate_single_pass_bwd` | bool | False | The LayerNorm + modulate backward as one pass over the gradient and x. Opt-in, see [AdaLN options](#adaln-options) |
 | `adaln_ln_modulate_bwd_fused_sum` | bool | False | An Inductor pass folds the sum of the norm output's two incoming gradients into that backward. Opt-in, see [AdaLN options](#adaln-options) |
+| `adaln_gemm_backend` | str | `hipblaslt` | `turbo` runs the AdaLN modulation linear's GEMMs on Primus-Turbo's AdaLN GEMMs where they serve the shape. Opt-in, see [AdaLN options](#adaln-options) |
+| `adaln_wgrad_main_grad` | bool | False | The AdaLN modulation linear's weight gradient goes into `main_grad`. Opt-in, see [AdaLN options](#adaln-options) |
 
 #### AdaLN options
 
-AdaLN's fused LayerNorm + modulate runs on Primus-Turbo's `ln_modulate` op
-(`primus_turbo.pytorch.ops.normalization`). Three keys pick its options. They change speed only and need neither
-`fp6` nor a particular precision recipe. They are `BaseDiffusionConfig` fields, default to off and are set under the
-model overrides.
+Opt-in speed options of the AdaLN modules, in two groups. They are `BaseDiffusionConfig` fields, default to off, are
+set under the model overrides and need neither `fp6` nor a particular precision recipe.
+
+**Fused LayerNorm + modulate.** AdaLN's fused LayerNorm + modulate runs on Primus-Turbo's `ln_modulate` op
+(`primus_turbo.pytorch.ops.normalization`). Three keys pick its options; they change speed only.
 
 | Key | Default | What it does |
 |-----|---------|--------------|
@@ -198,6 +201,19 @@ enabled, with `torch_compile.fused_ln_modulate: false`, which run the plain ops.
 only; the pass is for the single blocks). On a Primus-Turbo without `ln_modulate`, AdaLN raises when it is built with a
 key set. `adaln_ln_modulate_bwd_fused_sum` warns and leaves Inductor's `post_grad_custom_post_pass` alone when another
 pass is already installed.
+
+**Modulation linear.** The linear at the end of AdaLN's modulation network is bf16; the keys carry no `mxfp6_`
+prefix.
+
+| Key | Default | What it does |
+|-----|---------|--------------|
+| `adaln_gemm_backend` | `hipblaslt` | `turbo` runs the linear's forward (bias in the epilogue), dgrad and wgrad on Primus-Turbo's AdaLN GEMMs (`primus_turbo.pytorch.kernels.gemm.adaln_gemm_impl`, FlyDSL, gfx950) where they serve the shape, decided per pass (M up to 64; the dgrad up to 32); every other pass, shape, a GPU without them or a Turbo without the ops (with a warning) runs on torch. |
+| `adaln_wgrad_main_grad` | `false` | The linear's weight gradient into `main_grad` under the MXFP6 linears' rules (a beta=0 overwrite recorded for the grad-buffer ownership patch when it is the step's single contribution, else an add). The ownership patch trusts the overwrite only with `adaln_gemm_backend: turbo`; on torch the gradient is added. Needs Megatron DDP: the key is refused under Megatron-FSDP (`use_megatron_fsdp`), which would copy the layer's placeholder gradient into `main_grad`. |
+
+With either key set, the modulation linear is built as a `ColumnParallelLinear` subclass with the same parameters and
+state-dict keys, and AdaLN calls it as a module, so Megatron's forward pre-hooks (the parameter all-gather wait under
+`overlap_param_gather`) run before its GEMM. Both keys need `tensor_model_parallel_size: 1` and no sequence
+parallelism on the linear; otherwise the linear is Megatron's own (with a warning).
 
 #### Configuration examples
 

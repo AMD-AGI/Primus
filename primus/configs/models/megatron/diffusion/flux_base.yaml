@@ -99,9 +99,11 @@ guidance_embed: false      # Set true to enable CFG embedding
 
 # These defaults are compatible with Primus training conventions
 
-# Opt-in AdaLN options (speed only, they need no fp6; defaults are off)
+# Opt-in AdaLN options: speed only, they need no fp6, all default to off.
+#
+# Fused LayerNorm + modulate (Primus-Turbo's ln_modulate op, so they need a Primus-Turbo with it):
 #   adaln_ln_modulate_strided: AdaLN's fused LayerNorm + modulate reads the scale / shift chunks of the
-#     modulation output in place instead of copying them (Primus-Turbo's ln_modulate op). Same values.
+#     modulation output in place instead of copying them. Same values.
 #   adaln_ln_modulate_single_pass_bwd: the LayerNorm + modulate backward as one pass over the gradient
 #     and x. dx is bit-identical; dscale and dshift are regrouped fp32 sums.
 #   adaln_ln_modulate_bwd_fused_sum: an Inductor pass folds the sum of the norm output's two incoming
@@ -109,10 +111,20 @@ guidance_embed: false      # Set true to enable CFG embedding
 #     must be false, and torch_compile.strategy must not be double_stack with transformer_engine, which does
 #     not compile the single blocks). Bit-identical to the separate add.
 #   The keys are refused with adaln_plain_ops: true and with torch_compile.fused_ln_modulate: false (when
-#   torch.compile is enabled), which run the plain ops. They need a Primus-Turbo with ln_modulate.
+#   torch.compile is enabled), which run the plain ops.
 adaln_ln_modulate_strided: false
 adaln_ln_modulate_single_pass_bwd: false
 adaln_ln_modulate_bwd_fused_sum: false
+
+# Modulation linear (needs tensor_model_parallel_size: 1 and no sequence parallelism):
+#   adaln_gemm_backend: "hipblaslt" | "turbo". "turbo" runs the linear's forward (bias in the epilogue), dgrad
+#     and wgrad on Primus-Turbo's AdaLN GEMMs where they serve the shape (gfx950; M up to 64, the dgrad up to
+#     32); every other call runs on torch.
+#   adaln_wgrad_main_grad: the linear's weight gradient goes into main_grad (a beta=0 store when it is the
+#     step's single contribution and the GEMM is Turbo's, else an add). Needs Megatron DDP: refused under
+#     Megatron-FSDP.
+adaln_gemm_backend: hipblaslt
+adaln_wgrad_main_grad: false
 
 # ==============================================================================
 # Notes
