@@ -99,30 +99,37 @@ guidance_embed: false      # Set true to enable CFG embedding
 
 # These defaults are compatible with Primus training conventions
 
-# Opt-in AdaLN options: speed only, they need no fp6, all default to off.
+# Opt-in AdaLN options: speed options (one of them is not bit-identical, see below), they need no fp6, all default to
+# off.
 #
 # Fused LayerNorm + modulate (Primus-Turbo's ln_modulate op, so they need a Primus-Turbo with it):
 #   adaln_ln_modulate_strided: AdaLN's fused LayerNorm + modulate reads the scale / shift chunks of the
 #     modulation output in place instead of copying them. Same values.
 #   adaln_ln_modulate_single_pass_bwd: the LayerNorm + modulate backward as one pass over the gradient
-#     and x. dx is bit-identical; dscale and dshift are regrouped fp32 sums.
+#     and x. dx is bit-identical; dscale and dshift are regrouped fp32 sums, so the option is not bit-identical.
 #   adaln_ln_modulate_bwd_fused_sum: an Inductor pass folds the sum of the norm output's two incoming
 #     gradients into that backward (needs adaln_ln_modulate_single_pass_bwd and torch.compile; use_triton_ops
 #     must be false, and torch_compile.strategy must not be double_stack with transformer_engine, which does
 #     not compile the single blocks). Bit-identical to the separate add.
 #   The keys are refused with adaln_plain_ops: true (the plain ops) and with torch_compile.fused_ln_modulate:
-#   false (when torch.compile is enabled; Primus's Triton modulate kernels): neither calls the fused op.
+#   false: with torch.compile on, that switch builds AdaLN without the fused op (AdaLN runs LayerNorm and its
+#   modulate, AdaLNContinuous LayerNorm and Primus's Triton modulate kernel); with torch.compile off it is not
+#   read. None of these calls the fused op.
 #   AdaLN's fused LayerNorm + modulate is that Turbo op even with every key off: without it (the released
 #   rocm/primus v26.9 to v26.11 images ship a Turbo without it) AdaLN raises unless adaln_plain_ops: true runs
 #   the plain ops.
 adaln_ln_modulate_strided: false
 adaln_ln_modulate_single_pass_bwd: false
 adaln_ln_modulate_bwd_fused_sum: false
+# adaln_plain_ops: AdaLN runs its plain LayerNorm and modulate ops, not Primus-Turbo's ln_modulate op. Set it to
+# true on a Primus-Turbo without that op; the three keys above are refused with it.
+adaln_plain_ops: false
 
-# Modulation linear (needs tensor_model_parallel_size: 1 and no sequence parallelism):
-#   adaln_gemm_backend: "hipblaslt" | "turbo". "turbo" runs the linear's forward (bias in the epilogue), dgrad
-#     and wgrad on Primus-Turbo's AdaLN GEMMs where they serve the shape (gfx950; M up to 64, the dgrad up to
-#     32); every other call runs on torch.
+# Modulation linear of AdaLN, in every joint and single block; AdaLNContinuous keeps its nn.Linear (needs
+# tensor_model_parallel_size: 1 and no sequence parallelism):
+#   adaln_gemm_backend: "hipblaslt" | "turbo". "hipblaslt" is torch's matmul (hipBLASLt). "turbo" runs the
+#     linear's forward (bias in the epilogue), dgrad and wgrad on Primus-Turbo's AdaLN GEMMs where they serve the
+#     shape (gfx950; M up to 64, the dgrad up to 32); every other call runs on torch.
 #   adaln_wgrad_main_grad: the linear's weight gradient goes into main_grad (a beta=0 store when it is the
 #     step's single contribution and the GEMM is Turbo's, else an add). Needs Megatron DDP: refused under
 #     Megatron-FSDP.

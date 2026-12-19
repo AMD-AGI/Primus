@@ -126,6 +126,19 @@ class TestConfig:
     def test_absent_keys_are_off(self):
         assert nm.ln_modulate_opts(SimpleNamespace()) == 0
 
+    def test_the_reference_yaml_declares_the_adaln_keys_off(self):
+        import pathlib
+
+        import yaml
+
+        import primus
+
+        path = pathlib.Path(primus.__file__).parent / "configs/models/megatron/diffusion/flux_base.yaml"
+        declared = yaml.safe_load(path.read_text())
+        off = {**dict.fromkeys(KEYS, False), "adaln_plain_ops": False, "adaln_wgrad_main_grad": False}
+        for key, value in {**off, "adaln_gemm_backend": "hipblaslt"}.items():
+            assert key in declared and declared[key] == value and type(declared[key]) is type(value), key
+
 
 class TestWithoutTurboOp:
     """The keys run on Primus-Turbo's ln_modulate op only: without it they raise, they do not fall back."""

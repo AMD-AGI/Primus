@@ -177,16 +177,24 @@ Complete configuration class for Flux models, inheriting from `BaseDiffusionConf
 | `adaln_ln_modulate_strided` | bool | False | AdaLN's fused LayerNorm + modulate reads the scale / shift chunks in place. Opt-in, see [AdaLN options](#adaln-options) |
 | `adaln_ln_modulate_single_pass_bwd` | bool | False | The LayerNorm + modulate backward as one pass over the gradient and x. Opt-in, see [AdaLN options](#adaln-options) |
 | `adaln_ln_modulate_bwd_fused_sum` | bool | False | An Inductor pass folds the sum of the norm output's two incoming gradients into that backward. Opt-in, see [AdaLN options](#adaln-options) |
-| `adaln_gemm_backend` | str | `hipblaslt` | `turbo` runs the AdaLN modulation linear's GEMMs on Primus-Turbo's AdaLN GEMMs where they serve the shape. Opt-in, see [AdaLN options](#adaln-options) |
+| `adaln_gemm_backend` | str | `hipblaslt` | `hipblaslt` is torch's matmul (hipBLASLt); `turbo` runs the AdaLN modulation linear's GEMMs on Primus-Turbo's AdaLN GEMMs where they serve the shape. Opt-in, see [AdaLN options](#adaln-options) |
 | `adaln_wgrad_main_grad` | bool | False | The AdaLN modulation linear's weight gradient goes into `main_grad`. Opt-in, see [AdaLN options](#adaln-options) |
+| `adaln_plain_ops` | bool | False | AdaLN runs its plain LayerNorm and modulate ops instead of Primus-Turbo's fused `ln_modulate` op. Needed on a Primus-Turbo without that op (the released `rocm/primus` images v26.9 to v26.11); the LN-modulate keys are refused with it. See [AdaLN options](#adaln-options) |
 
 #### AdaLN options
 
 Opt-in speed options of the AdaLN modules, in two groups. They are `BaseDiffusionConfig` fields, default to off, are
 set under the model overrides and need neither `fp6` nor a particular precision recipe.
 
-**Fused LayerNorm + modulate.** AdaLN's fused LayerNorm + modulate runs on Primus-Turbo's `ln_modulate` op
-(`primus_turbo.pytorch.ops.normalization`). Three keys pick its options; they change speed only.
+**Requirement.** Flux's AdaLN runs its fused LayerNorm + modulate on Primus-Turbo's `ln_modulate` op whether or not a key
+is set, so a Flux model needs a Primus-Turbo that has it. The Primus-Turbo that Primus's CI builds has it; the released
+`rocm/primus` images v26.9 to v26.11 ship one without it, and there AdaLN raises when it is built. On such a Primus-Turbo
+set `adaln_plain_ops: true`, which runs AdaLN's plain LayerNorm and modulate ops (there is no fallback). The AdaLN GEMMs of
+`adaln_gemm_backend: turbo` come from Primus-Turbo too; without them it warns and runs torch.
+
+**Fused LayerNorm + modulate.** AdaLN's fused LayerNorm + modulate runs on Primus-Turbo's `ln_modulate`
+op (`primus_turbo.pytorch.ops.normalization`). Three speed keys pick its options; one of them is not bit-identical
+(`adaln_ln_modulate_single_pass_bwd` regroups the `dscale` and `dshift` sums).
 
 | Key | Default | What it does |
 |-----|---------|--------------|
@@ -195,8 +203,9 @@ set under the model overrides and need neither `fp6` nor a particular precision 
 | `adaln_ln_modulate_bwd_fused_sum` | `false` | Needs `adaln_ln_modulate_single_pass_bwd` and torch.compile. An Inductor post-grad pass folds the sum of the norm output's two incoming gradients (a single block's attention and MLP) into that pass (`ln_modulate_backward2`, bit-identical to the separate add). |
 
 The keys option the fused op, so the config refuses them with `adaln_plain_ops: true` (AdaLN's plain ops) and, when
-torch.compile is enabled, with `torch_compile.fused_ln_modulate: false` (Primus's Triton modulate kernels); neither
-calls the fused op. It also refuses
+torch.compile is enabled, with `torch_compile.fused_ln_modulate: false`: with torch.compile on, that switch builds AdaLN
+and AdaLNContinuous without the fused op (AdaLN runs LayerNorm and its modulate, AdaLNContinuous LayerNorm and Primus's
+Triton modulate kernel); with torch.compile off it is not read. None of these calls the fused op. It also refuses
 `adaln_ln_modulate_bwd_fused_sum` without torch.compile (the compile step installs the pass), with
 `use_triton_ops: true` (Inductor traces through the `triton_op` pair, so the pass finds nothing to rewrite) and, on
 `transformer_impl: transformer_engine`, with `torch_compile.strategy: double_stack` (it compiles the double blocks
@@ -204,18 +213,16 @@ only; the pass is for the single blocks).
 `adaln_ln_modulate_bwd_fused_sum` warns and leaves Inductor's `post_grad_custom_post_pass` alone when another pass is
 already installed.
 
-AdaLN's fused LayerNorm + modulate is Primus-Turbo's `ln_modulate` op whether or not a key is set, so a Flux model needs
-a Primus-Turbo that has it (and `adaln_gemm_backend: turbo` needs the AdaLN GEMMs, below; without them it warns and runs
-torch). The released `rocm/primus` images v26.9 to v26.11 ship a Primus-Turbo without `ln_modulate`. On such a
-Primus-Turbo AdaLN raises when it is built, and the message names the setting that runs AdaLN's plain LayerNorm and
-modulate ops instead, `adaln_plain_ops: true`. There is no fallback.
+On a Primus-Turbo without `ln_modulate`, AdaLN raises when it is built and the message names the setting that runs
+AdaLN's plain LayerNorm and modulate ops instead, `adaln_plain_ops: true` (see the requirement above).
 
 **Modulation linear.** The linear at the end of AdaLN's modulation network is bf16; the keys carry no `mxfp6_`
-prefix.
+prefix. They act on the `ColumnParallelLinear` of every `AdaLN` (all joint and single blocks); `AdaLNContinuous` (the
+final norm and the context norm of a pre-only block) keeps its `nn.Linear`.
 
 | Key | Default | What it does |
 |-----|---------|--------------|
-| `adaln_gemm_backend` | `hipblaslt` | `turbo` runs the linear's forward (bias in the epilogue), dgrad and wgrad on Primus-Turbo's AdaLN GEMMs (`primus_turbo.pytorch.kernels.gemm.adaln_gemm_impl`, FlyDSL, gfx950) where they serve the shape, decided per pass (M up to 64; the dgrad up to 32); every other pass, shape, a GPU without them or a Turbo without the ops (with a warning) runs on torch. |
+| `adaln_gemm_backend` | `hipblaslt` | `hipblaslt` is torch's matmul (hipBLASLt). `turbo` runs the linear's forward (bias in the epilogue), dgrad and wgrad on Primus-Turbo's AdaLN GEMMs (`primus_turbo.pytorch.kernels.gemm.adaln_gemm_impl`, FlyDSL, gfx950) where they serve the shape, decided per pass (M up to 64; the dgrad up to 32); every other pass, shape, a GPU without them or a Turbo without the ops (with a warning) runs on torch. |
 | `adaln_wgrad_main_grad` | `false` | The linear's weight gradient into `main_grad` under the MXFP6 linears' rules (a beta=0 overwrite recorded for the grad-buffer ownership patch when it is the step's single contribution, else an add). The ownership patch trusts the overwrite only with `adaln_gemm_backend: turbo`; on torch the gradient is added. Needs Megatron DDP: the key is refused under Megatron-FSDP (`use_megatron_fsdp`), which would copy the layer's placeholder gradient into `main_grad`. |
 
 With either key set, the modulation linear is built as a `ColumnParallelLinear` subclass with the same parameters and

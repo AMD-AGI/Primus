@@ -482,11 +482,12 @@ def require_turbo_ln_modulate(what: str, remedy: str) -> None:
 def fused_ln_modulate_enabled(config) -> bool:
     """Whether AdaLN / AdaLNContinuous run the fused LayerNorm + modulate (Primus-Turbo's ``ln_modulate`` op).
 
-    It is the default. ``adaln_plain_ops`` turns it off for the plain LayerNorm and modulate ops. So does
-    ``torch_compile_fused_ln_modulate: false`` when torch.compile is enabled (the compile step is the only
-    reader of that switch), but for Primus's own Triton modulate kernels, which are not the plain ops. When it
-    is on and this Primus-Turbo has no ``ln_modulate`` this raises, naming ``adaln_plain_ops: true``, the setting
-    that runs the plain ops; it does not fall back.
+    It is the default. ``adaln_plain_ops`` turns it off: both modules run the plain LayerNorm and modulate ops.
+    With torch.compile enabled, ``torch_compile_fused_ln_modulate: false`` builds them without the fused op too
+    (the switch is not read with torch.compile off): AdaLN then runs LayerNorm and its ``modulate``, and
+    AdaLNContinuous LayerNorm and Primus's Triton modulate kernel, which is not the plain op. When it is on and
+    this Primus-Turbo has no ``ln_modulate`` this raises, naming ``adaln_plain_ops: true``, the setting that runs
+    the plain ops; it does not fall back.
     """
     if getattr(config, "adaln_plain_ops", False):
         return False
