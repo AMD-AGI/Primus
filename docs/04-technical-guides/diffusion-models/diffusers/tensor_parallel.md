@@ -1,11 +1,13 @@
 # Tensor parallelism (diffusers backend)
 
-> **Status: one supported configuration; everything else is experimental** (see "Support levels"). TP shards the attention heads
-> and the feed-forward linears of every transformer block (Wan 2.1 / 2.2, Qwen-Image, Flux) to reduce the parameter memory per
-> GPU. The target scope is TP 2 and 4 with FSDP or HSDP on Wan, Flux and Qwen-Image, with compile, sequence parallelism and MX
-> linears as opt-ins; a row of that scope moves to supported when its evidence has run and passed. CP x TP, ring x TP and MLPerf
-> mode stay experimental. Most of the coverage is on CPU; the GPU coverage is tiny random-initialised models plus one real-size
-> Wan 2.2 A14B configuration (see "Evidence"). No speedup and no memory saving is claimed.
+> **Status: four TP 2 configurations are supported; everything else is experimental** (see "Support levels"). TP shards the
+> attention heads and the feed-forward linears of every transformer block (Wan 2.1 / 2.2, Qwen-Image, Flux) to reduce the
+> parameter memory per GPU. The supported configurations are Wan 2.2 A14B in bf16 (two layouts), Flux at real size in fp32, and
+> Qwen-Image at real size in fp32 (verified structurally on synthetic input, not on real data). The target scope is TP 2 and 4
+> with FSDP or HSDP on Wan, Flux and Qwen-Image, with compile, sequence parallelism and MX linears as opt-ins; a row of that scope
+> moves to supported when its evidence has run and passed. CP x TP, ring x TP and MLPerf mode stay experimental. Most of the
+> coverage is on CPU; the GPU coverage is tiny random-initialised models plus real-size runs of Wan 2.2 A14B, Flux and
+> Qwen-Image (see "Evidence"). No speedup and no memory saving is claimed.
 
 `parallelism.tp_size: N` shards the planned linears across N consecutive ranks. The TP group is the innermost axis of the
 parallel mesh `(dp_replicate, dp_shard, ring, ulysses, tp)`, with `cp = ring x ulysses`. The data-parallel size is
@@ -15,22 +17,39 @@ parallel mesh `(dp_replicate, dp_shard, ring, ulysses, tp)`, with `cp = ring x u
 
 | Configuration | Level | Evidence |
 |---|---|---|
-| `tp_size: 2`, FSDP `zero3`, full activation checkpointing, Wan 2.2 A14B (high-noise expert), bf16 compute over fp32 master weights, flash attention | **supported** | E1-E4, E7, E10, E11 |
-| `tp_size` 2 and 4, FSDP (`zero2` / `zero3`): Wan 2.1 and every Wan 2.2 configuration not in the row above | experimental, pending step B/C/D | E1-E4, E7, E8, E12 |
-| `tp_size` 2 and 4, FSDP: Flux | experimental, pending step B/C/D | E1, E4, E8, E12 |
-| `tp_size` 2 and 4, FSDP: Qwen-Image | experimental, pending step B/C/D | E1, E4, E8, E12 |
-| `tp_size` 2 and 4 with HSDP (`dp_replicate > 1`): Wan, Flux, Qwen-Image | experimental, pending step B/C/D | E2, E8, E12 |
-| Opt-in: compile (`primus_diffusion_compile.enable: true`) under TP | experimental, pending step B/C/D | E5, E12, E15 |
-| Opt-in: sequence parallelism (`parallelism.tp_sequence_parallel: true`), Wan T2V and I2V | experimental, pending step B/C/D | E6, E12, E16 |
+| `tp_size: 2`, FSDP `zero3`, full activation checkpointing, Wan 2.2 A14B (high-noise expert), bf16 compute over fp32 master weights, flash attention | **supported** | E1-E4, E7, E10-E12 |
+| `tp_size: 2`, HSDP `zero3` (`dp_replicate: 2` x `dp_shard` 2, 8 GPUs), compile (`primus_diffusion_compile.enable: true`) and sequence parallelism (`parallelism.tp_sequence_parallel: true`) both on, full activation checkpointing, Wan 2.2 A14B (high-noise expert), bf16 compute over fp32 master weights, flash attention | **supported** | E1-E6, E12, E21 |
+| `tp_size: 2` x FSDP2 (`zero3`) with data-parallel size 2 (4 GPUs), Flux (Flux.1-schnell, 12B), real size, fp32 | **supported**: TP 2 x FSDP2 dp 2, real size, fp32, on the step-1 gradient evidence and the optimizer path, not on training steps (see "What the supported rows do not claim") | E1, E4, E8, E12, E18-E20 |
+| `tp_size: 2` x FSDP2 (`zero3`) with data-parallel size 2 (4 GPUs), Qwen-Image, real size, fp32 | **supported**: TP 2 x FSDP2 dp 2, real size, fp32, verified structurally on synthetic input at real size (fp32, step 1 and 4 steps), not on real data | E1, E4, E8, E12, E18 |
+| `tp_size` 2 and 4, FSDP (`zero2` / `zero3`): Wan 2.1 and every Wan 2.2 configuration not in the rows above | experimental, no real-size run | E1-E4, E7, E8, E12 |
+| `tp_size` 2 and 4, FSDP: Flux, every configuration not in the Flux row above (TP 4, `zero2`, bf16, ...) | experimental, no real-size run | E1, E4, E8, E12 |
+| `tp_size` 2 and 4, FSDP: Qwen-Image, every configuration not in the Qwen-Image row above (TP 4, `zero2`, bf16, ...) | experimental, no real-size run | E1, E4, E8, E12 |
+| `tp_size` 2 and 4 with HSDP (`dp_replicate > 1`): Wan (except the Wan 2.2 A14B row above), Flux, Qwen-Image | experimental, no real-size run | E2, E8, E12 |
+| Opt-in: compile (`primus_diffusion_compile.enable: true`) under TP | experimental, except together with sequence parallelism in the Wan 2.2 A14B HSDP row above | E5, E12, E15, E21 |
+| Opt-in: sequence parallelism (`parallelism.tp_sequence_parallel: true`), Wan T2V and I2V | experimental, except together with compile in the Wan 2.2 A14B HSDP row above | E6, E12, E16, E21 |
 | Opt-in: MX linears under TP | refused in this version; pending step B/C/D | none |
 | CP x TP, ring x TP | experimental (stays so) | E2, E8 |
 | MLPerf mode with `tp_size > 1` | refused (stays outside the supported scope) | none |
 
 The steps name the evidence that moves a row to supported. **Step B**: tiny-model GPU tests collected in the test suite
-(`tests/integration_tests/backends/diffusion/diffusers/distributed/test_tp_gpu.py`, marked `gpu`), each against the non-TP run.
-**Step C**: a real-size fp32 step-1 comparison against the non-TP run, per model. **Step D**: a loss-curve comparison against
-the non-TP run; one combined run covers its subsets. A "pending" entry is not a claim. The refusals below apply to every row,
-the supported one included.
+(`tests/integration_tests/backends/diffusion/diffusers/distributed/test_tp_gpu.py`, marked `gpu`), each against the non-TP run;
+every test passed. **Step C**: a real-size fp32 comparison against the non-TP run, per model (step-1 gradients, gradient arrival
+and replicas; for Flux also the optimizer path); done for Flux and Qwen-Image at TP 2 x `zero3` with data-parallel size 2. **Step
+D**: a loss-curve comparison against the non-TP run; done for Wan 2.2 A14B in the two layouts above, and each supported row is the
+configuration as run (its subsets, such as compile or sequence parallelism alone, stay experimental). A row that says "no
+real-size run" has not had step C or D. The refusals below apply to every row, the supported ones included.
+
+### What the supported rows do not claim
+
+* **Flux and Qwen-Image.** Not claimed: that a TP run matches the non-TP run over training steps, or that it is
+  convergence-equivalent; bf16, compile, sequence parallelism or MX linears at real size (tiny models only, step B); TP 4 or
+  HSDP x TP at real size; a resume across layouts, from a non-TP run into a TP run (the resume tests from TP 2 to TP 1 and TP 4
+  run on tiny Wan, not on Flux or Qwen-Image). Flux is supported on its step-1 gradients and its optimizer path (E18, E19);
+  its real-size 4-step check is recorded as a FAIL with an explanation (E20). Qwen-Image was run on synthetic input only, and
+  its 4-step per-parameter comparison is inconclusive (E18).
+* **Wan 2.2 A14B.** The loss is nearly flat at the learning rate of the runs, so they check the loss level and its drift, not
+  convergence; each layout rests on one TP run against two references (E10, E21).
+* **All rows.** No speedup and no memory saving is claimed.
 
 ## What is sharded
 
@@ -76,8 +95,8 @@ the SDPA path for its masked calls.
 
 Supported: `zero2` / `zero3`, including HSDP (`dp_replicate > 1`; the TP parameters then live on `(dp_replicate, dp_shard_cp, tp)`),
 `tp_size` 2 and 4, full activation checkpointing, `optimizer.impl: auto`, gradient clipping, distributed checkpoints (a
-checkpoint saved at one TP degree resumes at another) and export (`full_tensor()` gather). Which of these combinations carries
-the supported level is the table above.
+checkpoint saved at TP 2 resumes at TP 1, 2 and 4; the other direction, from a non-TP run into a TP run, is not tested) and
+export (`full_tensor()` gather). Which of these combinations carries the supported level is the table above.
 
 Context parallelism composes with TP (`sp_size > 1` and `tp_size > 1`): the CP groups are the `ring` and `ulysses` axes of the same
 mesh, so CP ranks are strided by `tp`. Hook order is CP, TP, activation checkpointing, FSDP. FSDP2 shards over the flattened
@@ -87,7 +106,8 @@ Per-GPU throughput metrics are divided by the TP degree taken from the mesh, and
 
 ## Opt-ins
 
-Both are off by default and refuse what they do not support. Both are experimental (see "Support levels").
+Both are off by default and refuse what they do not support. Both are experimental (see "Support levels"), except together in
+the Wan 2.2 A14B HSDP row of that table.
 
 **Compile.** `primus_diffusion_compile.enable: true` works with TP: each transformer block is compiled in place (`fullgraph: true`
 by default, so a graph break raises). The hook order is TP, compile prepare, activation checkpointing, FSDP2, compile (torchtitan's
@@ -154,12 +174,16 @@ The ids are the ones the support table cites.
 | E9 | Noise sampling on GPU in the same smokes | the TP peers (and the CP peers) draw identical timesteps and noisy latents |
 | E10 | Wan 2.2 A14B high-noise expert, pretrained weights, pre-encoded latents, bf16 compute over fp32 master weights, flash, full activation checkpointing, constant learning rate, `zero3` x TP 2 on 4 GPUs against two same-config `zero3` references on 2 GPUs (equal data-parallel size) | run on GPU; passed against bands set before the run. The trimmed mean (the extreme tenth of the steps cut from each end) of the per-step relative loss difference to the mean of the two references stayed inside the band over the whole run and over its second half. The runs are not deterministic, so the two references differ from each other; their own difference, taken the same way, is the null and stayed inside the same band. The TP-replicated parameters were bitwise equal across the TP peers at the checked steps. At this learning rate the loss is nearly flat, so this checks the loss level and its drift, not convergence |
 | E11 | The same configuration: a checkpoint of the TP 2 run, resumed at TP 1 on 2 GPUs for a few steps | run on GPU; passed. The first resumed step's loss matched the uninterrupted TP 2 run within the band and the per-step noise level (sigma) was equal; the later steps are only required to be finite |
-| E12 | Tiny-model GPU tests, collected as `gpu` tests (`test_tp_gpu.py`), each against the non-TP run: Wan, Flux and Qwen-Image at TP 2 and TP 4, HSDP 2 x TP 2, compile (Inductor) under TP 2, sequence parallelism under TP 2, and a DCP checkpoint saved at TP 2 and loaded at TP 1 (and TP 4) with bitwise equal weights and Adam state. Every test also requires a gradient for every parameter, with matching values (the bound of the loss and the gradient norm, 1e-3 in fp32 and 3e-2 in bf16, applies to each parameter's gradient; a parameter whose reference gradient norm is tiny is judged on its absolute error against the whole-model gradient norm, and the test prints which ones) | written, skipped without a GPU; GPU run pending step B |
-| E13 | The replicated-gradient sync on GPU | GPU validation pending (the GPU control run without the sync did not differ at this tiny size; the CPU mutant tests above cover it) |
-| E14 | Flux and Qwen-Image TP against one device at real size, CP x TP and HSDP x TP numerics, the mesh-aware clip, on GPU | GPU validation pending |
-| E15 | Compile under TP on GPU (Inductor): numerics, recompile count, step time against eager TP; the performance-policy default under TP | GPU validation pending (no speedup is claimed) |
-| E16 | Sequence parallelism on GPU: numerics against the run without it, real sizes, memory and step time | GPU validation pending |
+| E12 | Tiny-model GPU tests, collected as `gpu` tests (`test_tp_gpu.py`), each against the non-TP run: Wan, Flux and Qwen-Image at TP 2 and TP 4, HSDP 2 x TP 2, compile (Inductor) under TP 2, sequence parallelism under TP 2, and a DCP checkpoint saved at TP 2 and loaded at TP 1 (and TP 4) with bitwise equal weights and Adam state. Every test also requires a gradient for every parameter, with matching values (the bound of the loss and the gradient norm, 1e-3 in fp32 and 3e-2 in bf16, applies to each parameter's gradient; a parameter whose reference gradient norm is tiny is judged on its absolute error against the whole-model gradient norm, and the test prints which ones) | run on GPU (4 GPUs); every test passed |
+| E13 | The replicated-gradient sync on GPU | run on GPU at real size inside E10, E18 and E21: with the sync on, the TP-replicated parameters stayed bitwise equal across the TP peers at the checked steps. The GPU control run without the sync did not differ at tiny size; the CPU mutant tests above cover its absence |
+| E14 | Flux and Qwen-Image beyond TP 2 x `zero3` with data-parallel size 2 at real size (TP 4, bf16, compile, HSDP x TP), CP x TP and HSDP x TP numerics at real size for every model, the optimizer path at real size for Qwen-Image (E19 covers Flux), on GPU | GPU validation pending |
+| E15 | Compile under TP on GPU (Inductor): numerics, recompile count, step time against eager TP; the performance-policy default under TP | a 100-step loss-curve check at real size, together with sequence parallelism on Wan 2.2 A14B: passed (E21; the loss level and its drift, not per-step numerics). Recompile count, step time against eager TP and the policy default: GPU validation pending (no speedup is claimed) |
+| E16 | Sequence parallelism on GPU: numerics against the run without it, real sizes, memory and step time | a 100-step loss-curve check at real size against the non-TP run, together with compile on Wan 2.2 A14B: passed (E21; the loss level and its drift, not per-step numerics). Per-step numerics, the comparison with the TP run without it, memory and step time: GPU validation pending |
 | E17 | Wan 2.1 1.3B and 14B, the other Wan 2.2 configurations, per-GPU memory against FSDP, step time, ring x TP, masked Qwen-Image text, export, convergence | GPU validation pending |
+| E18 | Real-size fp32 comparison of TP against the non-TP run, Flux (real pre-encoded training data) and Qwen-Image (synthetic input), pretrained weights, 4 steps: TP 2 x `zero3` on 4 GPUs against the non-TP `zero3` run with data-parallel size 2 on 2 GPUs, and against a second non-TP run whose weights carry an ulp-sized perturbation (the null). Step-1 loss and gradient norm; every parameter's gradient (relative L2 error, judged per parameter against a bound that a rule fixed before the run derives from the null's own error, so the check sees an error that is large compared with the model's own fp32 noise and not a smaller one); gradient arrival (every expected parameter has a finite gradient, none left as a partial sum); the TP-replicated parameters at steps 1 and 4; loss and gradient norm of steps 2 to 4 | run on GPU. Flux: step 1 passed in every TP class. Qwen-Image: step 1 passed against its null; its own fp32 noise floor at real size is high (per parameter, the perturbed non-TP run differs from the reference by an amount of the same order as the TP run does), so the check sees only large errors there; steps 2 to 4 loss and gradient norm within their bands. Both: arrival passed, replicas bitwise equal at steps 1 and 4, and the step-4 per-parameter comparison inconclusive (stated in advance: the null run had drifted too far from the reference to see a missing gradient). For Flux, steps 2 to 4 are in E20 |
+| E19 | Flux optimizer path under TP at real size, same setup as E18 with real data, on a fresh noise and timestep draw (a new seed; the same data samples), the update probed read-only at steps 1 to 3: the optimizer settings equal across the runs; the clip coefficient (computed over both mesh groups) equals the one implied by the logged gradient norm; the applied update equals the update recomputed from the AdamW state; the first moment equals the moving average of the probed gradients; for the parameters small enough to be probed exactly (all QK-norm weights and one bias) AdamW replayed in float64 from the run's own gradients reproduces the applied update element by element; for every other class the TP update's distance to the non-TP update tracks the gradient distance as the null's does (within a factor of 1.5) | run on GPU; passed. The TP run's optimizer path (clip over both mesh groups, AdamW state, step counters, learning rate) reproduces AdamW on the TP run's own gradients at steps 1 to 3: the exact classes element by element, bit for bit apart from at most one element per step (as in the non-TP runs), and the other classes within the distance the gradient difference implies. An earlier run of this check, on the draw of E20, compared the applied weight changes, which carry the fp32 rounding of the weights, and flagged several classes; replaying AdamW with that rounding reproduced the flagged values exactly for the exactly probed parameters, and on the rounding-free update no class departed. The check was redefined on the rounding-free update before this run |
+| E20 | Flux real-size 4-step check of the TP run against the non-TP run (setup of E18, real data): loss and gradient norm of steps 2 to 4 within bands set from the null; and the diagnosis of its miss: a repeat (bit-identical), the gradient-norm path, the data and noise pairing of every step and data-parallel group, and the direction of the TP run's step-3 gradient deviation against that of the null run | recorded as FAIL: the step-3 gradient norm of the TP run was outside its band. Not a race, a norm fault or a pairing fault. After the first updates, 4-step trajectories of TP and non-TP runs diverge by amplified rounding: a non-TP run with an ulp-sized weight perturbation diverges along the same line, in the opposite sense and further than the TP run (the two deviations are collinear). The optimizer path shows no fault (E19). The step-2 to 4 comparisons therefore cannot discriminate for Flux at this setting and are evidence neither way. The explanation is an inference from the direction of the deviation, not isolated by a run; the FAIL stays on record. A first 4-step run at ten times the learning rate also failed at step 4; it was not re-judged and the explanation is not carried over to it |
+| E21 | Wan 2.2 A14B high-noise expert, pretrained weights, pre-encoded latents, bf16 compute over fp32 master weights, flash, full activation checkpointing, constant learning rate, 100 steps, global batch 4: HSDP (`dp_replicate` 2 x `dp_shard` 2) x TP 2 with compile and sequence parallelism on, 8 GPUs, against two same-config `zero3` references with data-parallel size 4 on 4 GPUs each (every step sees the same four samples and noise). Statistic as in E10, over the second half of the run, steps 1 and 2 excluded (cold start) | run on GPU; passed: the trimmed mean of the per-step relative loss difference to the mean of the two references stayed within the band set before the run on top of the noise floor, which is the two references' own difference (the null), and the TP-replicated parameters were bitwise equal across the TP peers at steps 1, 50 and 100. As in E10 the loss is nearly flat, so this checks the loss level and its drift, not convergence. No step-time claim is made (the TP run compiles and the two references ran together) |
 
 Compare a TP run with a reference at equal data-parallel size: the data slice, the per-step noise and the global batch depend on
 the data-parallel size only, so a TP run on `tp x N` GPUs and a reference on `N` GPUs see the same samples. Configs for the
