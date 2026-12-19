@@ -86,6 +86,20 @@ early_expert_param_gather: false
 # Run this many PP0 decoder layers of microbatch 2 before the first gradient exchange.
 # Requires two non-interleaved stages and activation memory for the additional prefix.
 pipeline_forward_prefix_layers: 0
+# Reduce-scatter the expert gradients in 8 bits: for each expert bucket every rank quantizes its
+# (already scaled) gradient per destination chunk to FP8 with one FP32 scale per block of
+# expert_grad_reduce_fp8_block elements, the FP8 bytes and scales go through one all-to-all over the
+# expert data-parallel group, and each rank dequantizes and sums its 8-bit chunks in FP32 into its
+# shard. About half the bytes of the reduce-scatter with grad_reduce_in_bf16 (a quarter with FP32
+# gradient buffers); the result differs from it by FP8 rounding. Dense buckets, and expert
+# data-parallel groups of one rank, are unchanged. Requires experts and the distributed optimizer with one
+# instance; refused with ddp_reduce_scatter_with_fp32_accumulation and FSDP. With
+# MEGATRON_GRAD_REDUCE_BACKEND=rccl_sdma only the dense buckets take the copy engine. The quantize, the
+# all-to-all and the sum run on side streams; adds one send and one receive buffer of the largest
+# expert bucket in FP8 (about its BFloat16 size together), kept for the training.
+expert_grad_reduce_fp8: false
+expert_grad_reduce_fp8_format: e4m3 # e4m3 (OCP e4m3fn, max 448) or e5m2 (max 57344)
+expert_grad_reduce_fp8_block: 1024  # elements per FP32 scale: a power of two, at least 16
 
 # MoE comm & comp Overlap
 patch_moe_overlap: false

@@ -247,6 +247,9 @@ models:
 | `overlap_moe_expert_parallel_comm` | `false` | Overlap MoE expert-parallel communication. |
 | `decoder_pipeline_manual_split_list` | `null` | *Primus:* manual PP split points for decoder (list of ints). |
 | `patch_moe_overlap` | `false` | *Primus:* patch MoE compute/comm overlap. |
+| `expert_grad_reduce_fp8` | `false` | *Primus:* reduce-scatter the expert gradients in 8 bits: each rank quantizes its expert bucket gradient per destination chunk to FP8 (one FP32 scale per `expert_grad_reduce_fp8_block` elements), one all-to-all over the expert data-parallel group moves the bytes and scales, and each rank sums its received chunks in FP32 into its shard. About half the bytes of the reduce-scatter with `grad_reduce_in_bf16: true`, a quarter with FP32 gradient buffers; the gradient differs from it by FP8 rounding (not bit-identical). Dense buckets, and expert data-parallel groups of one rank, unchanged. Requires experts, `use_distributed_optimizer` with one optimizer instance; refused with `ddp_reduce_scatter_with_fp32_accumulation` and FSDP; with `MEGATRON_GRAD_REDUCE_BACKEND=rccl_sdma` only the dense buckets take the copy engine. Runs on side streams; adds one send and one receive buffer of the largest expert bucket in FP8, kept for the training. |
+| `expert_grad_reduce_fp8_format` | `e4m3` | *Primus:* the wire format of `expert_grad_reduce_fp8`: `e4m3` (OCP e4m3fn, max 448) or `e5m2` (max 57344). |
+| `expert_grad_reduce_fp8_block` | `1024` | *Primus:* elements per FP32 scale of `expert_grad_reduce_fp8`: a power of two, at least 16. |
 
 ### 5.2 Model parallelism (model preset)
 
