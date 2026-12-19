@@ -5,14 +5,15 @@
 ###############################################################################
 
 """
-Per-direction precision of the MXFP6 local-spec layers (``mxfp6_bwd_fp4_*``, ``mxfp6_fwd_fp4_*``).
+Per-direction precision of the MXFP6 local-spec layers (``mxfp6_bwd_fp4_*``, ``mxfp6_fwd_fp4_*``) and the forward
+heal switch (``mxfp6_fwd_fp4_heal_patches``).
 
 CPU: the per-GEMM plan (which GEMM runs MXFP4, which layout every pack is written in), the module flags, which
-joint-block linears the keys mark, config validation.
+joint-block linears the keys mark, config validation, the heal plan and schedule.
 
 gfx950 (``requires_mxfp6``): the layers equal the composition of Turbo's packers and GEMMs on that plan bit for
 bit, stay close to BF16 at MXFP4's resolution, write ``main_grad`` in place with an MXFP4 wgrad, compile without a
-graph break, and the forward flag moves a marked linear to the MXFP4 forward.
+graph break, and the heal flag moves a marked linear back to the MXFP6 forward exactly.
 """
 
 import functools
@@ -25,6 +26,7 @@ import torch.nn.functional as F
 
 import primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local as mx
 import primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions as fm
+import primus.backends.megatron.patches.mxfp6_fwd_fp4_heal_patches as heal
 from primus.backends.megatron.core.extensions.mxfp6_precision import (
     JOINT_MLP_PARTS,
     joint_mlp_parts,
@@ -216,7 +218,7 @@ class TestPacksFollowThePlan:
 def _bare_linear(cls=None, bwd=0):
     lin = object.__new__(cls or mx.MXFP6ColumnParallelLinear)
     torch.nn.Module.__init__(lin)
-    lin._mxfp6_bwd_precision, lin._mxfp6_fwd_fp4 = bwd, False
+    lin._mxfp6_bwd_precision, lin._mxfp6_fwd_fp4, lin._mxfp6_fwd_fp4_healed = bwd, False, False
     return lin
 
 
@@ -227,6 +229,8 @@ class TestModuleFlags:
         assert mx._precision(lin) == BWD
         lin._mxfp6_fwd_fp4 = True
         assert mx._precision(lin) == ALL
+        lin._mxfp6_fwd_fp4_healed = True
+        assert mx._precision(lin) == BWD
 
     def test_mlp_precision_packs_fc2_above_fc1(self):
         fc1, fc2 = _bare_linear(bwd=BWD), _bare_linear(mx.MXFP6RowParallelLinear, bwd=BWD)
@@ -326,6 +330,80 @@ class TestConfig:
     def test_unknown_part(self):
         with pytest.raises(ValueError, match="mxfp6_fwd_fp4_joint_mlp_parts"):
             _diffusion_config(mxfp6_fwd_fp4_joint_mlp=True, mxfp6_fwd_fp4_joint_mlp_parts="txt_fc9")
+
+
+# ---------------------------------------------------------------------------
+# Heal plan and schedule (CPU)
+# ---------------------------------------------------------------------------
+
+
+class _Flagged(torch.nn.Module):
+    def __init__(self, fp4):
+        super().__init__()
+        self._mxfp6_fwd_fp4, self._mxfp6_fwd_fp4_healed = fp4, False
+
+
+def _model(n_layers=4):
+    model = torch.nn.Module()
+    model.transformer = torch.nn.Module()
+    layers = torch.nn.ModuleList()
+    for i in range(n_layers):
+        layer = torch.nn.Module()
+        layer.context_mlp = torch.nn.Module()
+        layer.context_mlp.linear_fc1 = _Flagged(i < n_layers - 1)  # the last joint block has no text MLP
+        layer.mlp = _Flagged(False)
+        layers.append(layer)
+    model.transformer.layers = layers
+    return model
+
+
+class TestHeal:
+    def test_plan_groups_by_layer_in_order(self):
+        model = _model()
+        plan = heal.build_heal_plan([model])
+        assert [idx for idx, _ in plan] == [2, 1, 0]
+        assert [idx for idx, _ in heal.build_heal_plan([model], "shallow_to_deep")] == [0, 1, 2]
+        with pytest.raises(ValueError, match="mxfp6_fwd_fp4_heal_order"):
+            heal.build_heal_plan([model], "random")
+
+    def test_schedule_is_a_pure_function_of_the_iteration(self):
+        assert heal.target_layer_count(None, 10, 0, 3) == 0
+        assert heal.target_layer_count(9, 10, 0, 3) == 0
+        assert heal.target_layer_count(10, 10, 0, 3) == 3
+        assert [heal.target_layer_count(i, 10, 2, 3) for i in (10, 11, 12)] == [2, 3, 3]
+        assert heal.target_layer_count(50, 0, 0, 3) == 0
+
+    def test_set_heal_is_absolute(self):
+        model = _model()
+        plan = heal.build_heal_plan([model])
+        heal.set_heal(plan, 2)
+        flags = [model.transformer.layers[i].context_mlp.linear_fc1._mxfp6_fwd_fp4_healed for i in range(3)]
+        assert flags == [False, True, True]  # deep to shallow: layers 2 and 1
+        heal.set_heal(plan, 2)
+        heal.set_heal(plan, 0)
+        assert not any(
+            model.transformer.layers[i].context_mlp.linear_fc1._mxfp6_fwd_fp4_healed for i in range(3)
+        )
+
+    def test_patch_wraps_train_step(self, monkeypatch):
+        import megatron.training.training as megatron_training
+
+        from primus.backends.megatron.patches import _patch_guard
+
+        calls = []
+        monkeypatch.setattr(megatron_training, "train_step", lambda *a, **k: calls.append(k.get("iteration")))
+        monkeypatch.setattr(_patch_guard, "is_patched", lambda *a: False)
+        monkeypatch.setattr(_patch_guard, "mark_patched", lambda *a: None)
+        args = SimpleNamespace(mxfp6_fwd_fp4_heal_iter=5, train_iters=100)
+        monkeypatch.setattr(heal, "get_args", lambda ctx: args)
+        heal.patch_mxfp6_fwd_fp4_heal(None)
+        model = _model()
+        step = megatron_training.train_step
+        for it in (3, 4, 5, 6):
+            step(None, None, [model], iteration=it)
+            healed = model.transformer.layers[0].context_mlp.linear_fc1._mxfp6_fwd_fp4_healed
+            assert healed == (it >= 5)
+        assert calls == [3, 4, 5, 6]
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +544,7 @@ class TestModulesFP4GPU:
     def setup_parallel(self, init_parallel_state):
         pass
 
-    def test_flag_switches_the_forward(self):
+    def test_flags_and_heal_switch_the_forward(self):
         config = _diffusion_config(
             hidden_size=K,
             ffn_hidden_size=1024,
@@ -491,3 +569,6 @@ class TestModulesFP4GPU:
         lin._mxfp6_fwd_fp4 = True
         fp4_out, _ = lin(x)
         assert not torch.equal(fp4_out, fp6_out)
+        lin._mxfp6_fwd_fp4_healed = True
+        healed_out, _ = lin(x)
+        assert torch.equal(healed_out, fp6_out)
