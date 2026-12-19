@@ -27,6 +27,10 @@ options.declare(
 
 STRATEGIES = ("per_block",)
 MODES = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
+#: the modes that capture CUDA graphs (inductor's ``triton.cudagraphs``)
+CUDAGRAPH_MODES = ("reduce-overhead", "max-autotune")
+#: the ``backend`` value that captures CUDA graphs (dynamo's cudagraph trees), the same hazard through another key
+CUDAGRAPH_BACKEND = "cudagraphs"
 
 
 @dataclass(frozen=True)
