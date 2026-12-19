@@ -221,7 +221,8 @@ def _active_experts_per_token(layer) -> float:
     return float(getattr(cfg, "top_k", 1) or 1)
 
 
-#: the rotary tables of a ``pos_embed`` module, per (image shapes, text length, device), oldest first (``_rotary_for``)
+#: the rotary tables of a ``pos_embed`` module, per (image shapes, text length, device), oldest first: ``(tables, ready event,
+#: producing stream)`` (``_rotary_for``; the event and the stream are ``None`` off an accelerator)
 _ROTARY_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _ROTARY_LOCK = threading.Lock()
 #: a run has one latent shape and a few text lengths; the bound keeps a bucketed run from growing the cache without end
@@ -230,6 +231,20 @@ _ROTARY_ENTRIES = 8
 
 def _hashable(value):
     return tuple(_hashable(v) for v in value) if isinstance(value, (list, tuple)) else value
+
+
+def _tensors(value):
+    """The tensors in ``value``, a tensor or a (nested) tuple or list of them."""
+    if torch.is_tensor(value):
+        yield value
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _tensors(v)
+
+
+def _cuda_for(device):
+    """``torch.cuda`` for a CUDA (or ROCm) device, else ``None``: the streams and events only exist there (a seam for the CPU test)."""
+    return torch.cuda if device.type == "cuda" else None
 
 
 def _rotary_for(pos_embed, img_shapes, text_seq_len, device):
@@ -241,20 +256,39 @@ def _rotary_for(pos_embed, img_shapes, text_seq_len, device):
     stream, and a pipeline stage calls the module at the start of every micro-batch forward: under the threaded DualPipeV overlap
     the forward thread then waits for the backward thread's queued kernels, twice per forward, before it can issue its own. The
     tables are constants of those three inputs (the module has no parameter, the tables carry no gradient), so a repeat call returns
-    the first call's tensors, bit for bit. Shapes that cannot be hashed take the uncached call."""
+    the first call's tensors, bit for bit. Shapes that cannot be hashed take the uncached call.
+
+    The returned tensors are shared by every caller, the threads of the overlap and both stages of a rank included: read them, never
+    modify them in place. On an accelerator a caller on another stream than the one that built them is ordered after the build (the
+    caller's stream waits on an event recorded at the build; the host does not block) and tells the caching allocator it uses them
+    (``record_stream``), so a dropped cache entry cannot give their memory to a kernel queued ahead of that stream's reads.
+    """
     try:
         key = (_hashable(img_shapes), int(text_seq_len), str(device))
         hash(key)
     except TypeError:
         return pos_embed(img_shapes, max_txt_seq_len=text_seq_len, device=device)
+    cuda = _cuda_for(device)
     with _ROTARY_LOCK:
         entries = _ROTARY_CACHE.setdefault(pos_embed, OrderedDict())
         hit = entries.get(key)
     if hit is not None:
-        return hit
+        tables, ready, producer = hit
+        if cuda is not None:
+            current = cuda.current_stream(device)
+            current.wait_event(ready)
+            if current != producer:
+                for tensor in _tensors(tables):
+                    tensor.record_stream(current)
+        return tables
     tables = pos_embed(img_shapes, max_txt_seq_len=text_seq_len, device=device)
+    ready = producer = None
+    if cuda is not None:
+        producer = cuda.current_stream(device)
+        ready = cuda.Event()
+        ready.record(producer)
     with _ROTARY_LOCK:
-        entries[key] = tables
+        entries[key] = (tables, ready, producer)
         while len(entries) > _ROTARY_ENTRIES:
             entries.popitem(last=False)
     return tables
