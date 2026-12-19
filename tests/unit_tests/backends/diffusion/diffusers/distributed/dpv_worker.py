@@ -1,0 +1,1121 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Zero-bubble V (``schedule: zbv``) and DualPipeV (``schedule: dualpipev``, ``overlap: sequential`` and ``threaded``) against the
+one-chunk 1F1B engine, on gloo / CPU / fp32: tiny Wan and tiny token-choice or expert-choice Nucleus with expert parallelism, FSDP2
+ZeRO-3 over a shard group of 2, activation checkpointing off, ``expert_backend: loop``.
+
+Each case builds a pipeline mesh and runs the same seeded model, data and noise in the same processes once per variant: ``v1`` (the engine
+of one stage per rank with ``schedule: 1f1b``), ``zbv``, ``seq`` (DualPipeV, torch's sequential ``OVERLAP_F_B``) and ``thr`` (DualPipeV
+with the threaded callback). Every variant runs ``STEPS`` AdamW steps with the clip active (the ``noclip`` cases run none). The pass rule,
+line by line:
+
+1. the executed actions of every rank equal torch's lowered list for the schedule: the action sequence torch dispatched (FSDP actions
+   included) and, per action, the stage calls made (``forward_one_chunk`` / ``backward_one_chunk`` / ``backward_weight_one_chunk`` of the
+   expected stage and micro-batch; the two sub-actions of an ``OVERLAP_F_B`` as a set, they run on two threads in the threaded variant);
+   and each stage's weight gradients land in micro-batch order (from the action list, so a torch change fails loudly);
+2. every parameter of every chunk of every rank has a ``.grad`` after every step in every variant (``v1`` included; a missing one is a
+   failure, not a difference of name sets) unless no forward of the plain model reaches it, and the non-empty gradient shards of step 0
+   are non-zero; and against ``v1``: the loss of step 0, the micro-batch losses, every parameter-gradient shard of step 0, the token-choice loads, the
+   aux values and the selection bias after every step are **bitwise** equal; the clip norm, the later-step losses and the parameters
+   after the last step are within ``REL`` (the two layouts group each rank's squared-norm partial sums differently);
+3. ``thr`` against ``seq``: everything above, of every step, plus the clip norms and the parameters, bitwise (same layout, same
+   grouping); ``zbv`` against ``seq`` is reported and not part of the pass rule;
+4. the forced interleave (``*_force`` cases): ``PATTERNS`` seeded patterns of test-only delays at random hook points of either thread
+   (``COORDINATOR.perturb``), each EP rank logs its expert-parallel collectives (op, shapes, splits, thread, phase). PASS iff the logs
+   of the EP peers agree (the same ops, phases and threads in the same order, equal shapes for the equal-split ops, and the split
+   sizes of every all-to-all match between peers: what a rank sends to a peer is what the peer receives from it) and equal the
+   undelayed threaded run's log of the same rank, every value is bitwise equal to ``seq``, nothing hangs (the spawn deadline), the log
+   shows the threads alternating at every MoE pair (per coordinated ``OVERLAP_F_B`` action at least ``4 m`` runs of one thread, ``m`` the
+   coordinated layers: a run is a stretch of collectives of one thread) and the autocast state inside every forward sub-action is the schedule thread's (the cases run under bf16
+   autocast, so the state is not the default one);
+5. the refused configurations (``*_reshard_*`` cases, the engine's refusal of resharded chunks switched off by ``_refusal_off``):
+   ``reshard_after_forward: true`` and ``reshard_root_after_forward: true`` leave the stage's parameters sharded when torch's I / W split
+   reads them, so the weight half runs on sharded parameters. The case passes iff the gradient comparison against ``v1`` FAILS for
+   sequential DualPipeV, where the presence check of line 2 passes (every parameter has a ``.grad``, a wrong one): the comparison is
+   what catches the problem.
+
+The result is one ``DPV_RESULT`` JSON line (rank 0) and the process exit code (an unmet condition raises).
+"""
+
+import contextlib
+import json
+import os
+import random
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+
+import torch
+import torch.distributed as dist
+
+from tests.unit_tests.backends.diffusion.diffusers.distributed import ep_worker as ew
+from tests.unit_tests.backends.diffusion.diffusers.distributed import pp_worker as pw
+from tests.unit_tests.backends.diffusion.diffusers.distributed import vpp_worker as vw
+
+STEPS = 3
+LR = vw.LR
+SEED = vw.SEED
+REL = vw.REL  #: clip norm, later-step losses and final parameters against the one-chunk run
+PATTERNS = 20  #: seeded delay patterns of the forced-interleave cases
+SPAWN_TIMEOUT_S = 1500
+TOP_K, AUX, BIAS = vw.TOP_K, vw.AUX, vw.BIAS
+
+#: variant -> (schedule, virtual_stages, overlap)
+VARIANTS = {
+    "v1": ("1f1b", 1, None),
+    "zbv": ("zbv", 2, None),
+    "seq": ("dualpipev", 2, "sequential"),
+    "thr": ("dualpipev", 2, "threaded"),
+}
+
+CASES = {
+    # tiny Wan, FSDP shard 2: pp 2 (world 4) and pp 4 (world 8); M = 2 pp and 8
+    "wan_pp2_m4": dict(model="wan", world=4, pp=2, M=4),
+    "wan_pp2_m8": dict(model="wan", world=4, pp=2, M=8),
+    "wan_pp4_m8": dict(model="wan", world=8, pp=4, M=8, layers=8),
+    "wan_pp2_noclip": dict(model="wan", world=4, pp=2, M=8, noclip=True),
+    # token choice with a MoE block on every stage and no clip: steps 1 and 2 are bitwise too (the clip regroup is the only difference)
+    "nuc_tc_pp2_noclip": dict(
+        model="nucleus", world=4, pp=2, ep=2, M=8, layers=8, router="token_choice", noclip=True
+    ),
+    # ZBV takes every micro-batch count (DualPipeV needs 2 pp): fewer micro-batches than 2 pp, ``v1`` and ``zbv`` only
+    "wan_pp2_zbv_m2": dict(model="wan", world=4, pp=2, M=2, zbv_only=True),
+    # test-only, the refused configurations (the engine's refusal is switched off in the worker): FSDP2 reshards the parameters after the
+    # forward, which torch's input / weight backward split does not expect (it reads the stage's parameters before FSDP2 re-gathers
+    # them). ``refused``: ``v1`` against ``zbv`` and sequential DualPipeV; ``units``: ``reshard_after_forward: true``, ``root``: only
+    # ``reshard_root_after_forward: true``
+    "wan_pp2_reshard_units": dict(model="wan", world=4, pp=2, M=4, reshard="units", refused=True),
+    "wan_pp2_reshard_root": dict(model="wan", world=4, pp=2, M=4, reshard="root", refused=True),
+    # tiny Nucleus, EP 2 inside the shard group of 2. 8 blocks: block 0 is dense, a MoE block on every one of the 4 stages (2 blocks each)
+    "nuc_tc_pp2_m4": dict(model="nucleus", world=4, pp=2, ep=2, M=4, layers=8, router="token_choice"),
+    "nuc_tc_pp2_m8": dict(model="nucleus", world=4, pp=2, ep=2, M=8, layers=8, router="token_choice"),
+    "nuc_ec_pp2_m4": dict(model="nucleus", world=4, pp=2, ep=2, M=4, layers=8, router="expert_choice"),
+    "nuc_ec_pp2_m8": dict(model="nucleus", world=4, pp=2, ep=2, M=8, layers=8, router="expert_choice"),
+    # 4 blocks: stage 0 is the dense block alone (a dense-only stage: rank 0's overlapped pairs have nothing to coordinate)
+    "nuc_tc_pp2_dense": dict(model="nucleus", world=4, pp=2, ep=2, M=8, router="token_choice"),
+    "nuc_ec_pp2_dense": dict(model="nucleus", world=4, pp=2, ep=2, M=8, router="expert_choice"),
+    # forced interleave: bf16 autocast, ``seq`` then the undelayed ``thr`` then PATTERNS delay patterns of ``thr``
+    "nuc_tc_pp2_force": dict(
+        model="nucleus", world=4, pp=2, ep=2, M=8, layers=8, router="token_choice", force=True
+    ),
+    "nuc_ec_pp2_force": dict(
+        model="nucleus", world=4, pp=2, ep=2, M=8, layers=8, router="expert_choice", force=True
+    ),
+}
+_DEVICE = "cpu"
+_BACKWARD = None  # the backward thread's name (set in run)
+
+
+# ------------------------------------------------------------------------------------------------ harness
+
+
+def run(rank, world, port, case, result_dir, device="cpu"):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    try:
+        from primus.backends.diffusion.diffusers import components
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            set_parallel_mesh,
+        )
+
+        components.load_all()
+        try:
+            _case(rank, world, CASES[case], case, result_dir)
+        except BaseException:
+            import traceback
+
+            print(
+                f"[dpv_worker] rank {rank} case {case!r} failed:\n{traceback.format_exc()}",
+                file=sys.stderr,
+                flush=True,
+            )
+            os._exit(1)
+        finally:
+            set_parallel_mesh(None)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _load_options(spec, mode):
+    from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.perf import policy
+
+    schedule, virtual, overlap = VARIANTS[mode]
+    pp, ep = spec["pp"], spec.get("ep", 1)
+    pp_opts = {"schedule": schedule, "stage_metadata": "static"}
+    if virtual > 1:
+        pp_opts["virtual_stages"] = virtual
+    if overlap is not None:
+        pp_opts["overlap"] = overlap
+    parallel = {"sharding": "zero3"}
+    if spec.get("reshard") == "units":  # test-only: an explicit true, which the policy leaves alone
+        parallel["reshard_after_forward"] = True
+    elif spec.get("reshard") == "root":
+        parallel["reshard_root_after_forward"] = True
+    sections = {
+        "primus_diffusion_parallel": parallel,
+        "primus_diffusion_attention": {"backend": "sdpa"},
+        "primus_diffusion_pp": pp_opts,
+    }
+    nucleus = spec["model"] == "nucleus"
+    if nucleus:
+        sections["primus_diffusion_moe"] = {
+            "router": spec["router"],
+            **(
+                {
+                    "router_dtype": "float32",
+                    "top_k": TOP_K,
+                    "aux_loss_coeff": AUX,
+                    "bias_update_factor": BIAS,
+                    "metrics": "brief",
+                    "expert_backend": "loop",
+                }
+                if spec["router"] == "token_choice"
+                else {}
+            ),
+        }
+    options.load(sections)
+    res = policy.resolve(
+        policy.Facts(
+            fsdp=True,
+            pp=pp,
+            ep=ep,
+            has_wrap_units=True,
+            moe_router=nucleus,
+            token_choice=nucleus and spec["router"] == "token_choice",
+        ),
+        {},
+    )
+    policy.apply(res)  # pp > 1: reshard_after_forward false unless the user set it
+
+
+class _Instrument:
+    """Test-only instrumentation of one variant: the actions torch dispatches and the stage calls each makes (per rank, per step), the EP
+    collectives with the thread that issued them, the coordinator's enable / overlap boundaries, and the autocast state of every
+    forward. ``perturb`` is an optional ``(role, hook, index) -> None`` delay function for ``COORDINATOR.perturb``.
+    """
+
+    def __init__(self, perturb=None):
+        import torch.distributed.pipelining.schedules as sched
+        from torch.distributed.pipelining import stage as stage_mod
+
+        from primus.backends.diffusion.diffusers.distributed import pp_overlap
+
+        self.sched, self.stage_cls, self.po, self.coord = (
+            sched,
+            stage_mod._PipelineStageBase,
+            pp_overlap,
+            pp_overlap.COORDINATOR,
+        )
+        self.steps, self.log, self.autocast = [], [], []
+        self.phase = {"forward": None, "backward": None}
+        self._lock = threading.Lock()
+        self._perturb = perturb
+        self._saved = {}
+
+    # -- thread role
+    @staticmethod
+    def role():
+        return "backward" if threading.current_thread().name == _BACKWARD else "forward"
+
+    def new_step(self):
+        self.steps.append([])
+
+    def _emit(self, entry):
+        with self._lock:
+            self.log.append(entry)
+
+    def __enter__(self):
+        sched, cls, po, coord = self.sched, self.stage_cls, self.po, self.coord
+        self._saved = dict(
+            name=sched._get_profiler_function_name,
+            fwd=cls.forward_one_chunk,
+            bwd=cls.backward_one_chunk,
+            wgt=cls.backward_weight_one_chunk,
+            a2a=dist.all_to_all_single,
+            cb=po.overlap_callback,
+            enable=coord.enable,
+            fwd_hook=coord.forward_hook,
+            bwd_hook=coord.backward_hook,
+            perturb=coord.perturb,
+        )
+        me, saved = self, self._saved
+
+        def traced_name(action):
+            me.steps[-1].append([repr(action), []])
+            return saved["name"](action)
+
+        def record(kind, stage, mb):
+            with me._lock:
+                if me.steps and me.steps[-1]:
+                    me.steps[-1][-1][1].append((kind, stage, mb))
+                if kind == "F":
+                    me.autocast.append(
+                        (
+                            me.role(),
+                            bool(torch.is_autocast_enabled("cpu")),
+                            str(torch.get_autocast_dtype("cpu")),
+                        )
+                    )
+
+        def forward_one_chunk(stage, fwd_chunk_id, *args, **kwargs):
+            record("F", stage.stage_index, fwd_chunk_id)
+            return saved["fwd"](stage, fwd_chunk_id, *args, **kwargs)
+
+        def backward_one_chunk(stage, bwd_chunk_id, *args, **kwargs):
+            full = kwargs.get("full_backward", args[1] if len(args) > 1 else True)
+            record("B" if full else "I", stage.stage_index, bwd_chunk_id)
+            return saved["bwd"](stage, bwd_chunk_id, *args, **kwargs)
+
+        def backward_weight_one_chunk(stage, bwd_chunk_id, *args, **kwargs):
+            record("W", stage.stage_index, bwd_chunk_id)
+            return saved["wgt"](stage, bwd_chunk_id, *args, **kwargs)
+
+        cls.forward_one_chunk = forward_one_chunk
+        cls.backward_one_chunk = backward_one_chunk
+        cls.backward_weight_one_chunk = backward_weight_one_chunk
+        sched._get_profiler_function_name = traced_name
+
+        def a2a(output, input, output_split_sizes=None, input_split_sizes=None, group=None, async_op=False):
+            me._emit(
+                (
+                    "a2a",
+                    tuple(input.shape),
+                    tuple(output.shape),
+                    tuple(input_split_sizes or ()),
+                    tuple(output_split_sizes or ()),
+                    me.role(),
+                    me.phase[me.role()],
+                )
+            )
+            return saved["a2a"](
+                output,
+                input,
+                output_split_sizes=output_split_sizes,
+                input_split_sizes=input_split_sizes,
+                group=group,
+                async_op=async_op,
+            )
+
+        dist.all_to_all_single = a2a
+
+        def callback(action, ctx):
+            me._emit(("begin", repr(action)))
+            me.phase = {"forward": None, "backward": None}
+            try:
+                return saved["cb"](action, ctx)
+            finally:
+                me._emit(("end", repr(action)))
+
+        po.overlap_callback = callback
+
+        def enable(num_layers):
+            me._emit(("enable", int(num_layers)))
+            return saved["enable"](num_layers)
+
+        coord.enable = enable
+
+        # the phase of a collective is the last hook its thread passed, whether or not the coordinator is enabled at that moment
+        # (a thread's hooks and collectives are in program order; the coordinator's own seam is called only while it coordinates, and
+        # the end of the coordination of an unbalanced pair is a race against the other thread's next hook)
+        def forward_hook(hook):
+            me.phase[me.role()] = hook
+            return saved["fwd_hook"](hook)
+
+        def backward_hook(hook):
+            me.phase[me.role()] = hook
+            return saved["bwd_hook"](hook)
+
+        coord.forward_hook = forward_hook
+        coord.backward_hook = backward_hook
+        if me._perturb is not None:
+            coord.perturb = me._perturb
+        return self
+
+    def __exit__(self, *exc):
+        sched, cls, po, coord, saved = self.sched, self.stage_cls, self.po, self.coord, self._saved
+        sched._get_profiler_function_name = saved["name"]
+        cls.forward_one_chunk, cls.backward_one_chunk, cls.backward_weight_one_chunk = (
+            saved["fwd"],
+            saved["bwd"],
+            saved["wgt"],
+        )
+        dist.all_to_all_single = saved["a2a"]
+        po.overlap_callback = saved["cb"]
+        for name in ("enable", "forward_hook", "backward_hook"):
+            coord.__dict__.pop(name, None)
+        coord.perturb = saved["perturb"]
+
+
+def _delay_pattern(index, rank):
+    """The ``index``-th seeded delay pattern of global rank ``rank``: ``perturb(role, hook, i)`` sleeps at random hook points. The
+    patterns differ by which thread is slowed (the forward thread, the backward thread, both, a heavy tail) and by the seed, which
+    includes the rank, so the EP peers see different relative speed."""
+    rngs = {
+        r: random.Random(index * 7919 + rank * 104729 + (13 if r == "forward" else 29))
+        for r in ("forward", "backward")
+    }
+    kind = index % 4
+
+    def perturb(role, hook, i):
+        rng = rngs[role]
+        slow = {0: role == "forward", 1: role == "backward", 2: True, 3: True}[kind]
+        if slow and rng.random() < 0.6:
+            delay = rng.random() * (0.05 if kind == 3 and rng.random() < 0.2 else 0.012)
+            time.sleep(delay)
+
+    return perturb
+
+
+def _coverage(eng, stage):
+    """After a step: per chunk of this rank ``(stage, parameters with a ``.grad``, parameters, parameters whose gradient shard is not
+    all zero, parameters whose gradient shard is not empty)``. The one-chunk engine has one group (``stage``, its pipeline rank).
+    """
+    from primus.backends.diffusion.diffusers.distributed.slice_engine import CHUNKS_ATTR
+
+    chunks = getattr(eng.module, CHUNKS_ATTR, None)
+    groups = (
+        [(c.stage, list(c.parameters())) for c in chunks]
+        if chunks
+        else [(stage, list(eng.module.parameters()))]
+    )
+    names = {id(p): vw._name(n) for n, p in eng.module.named_parameters()}
+    out = []
+    for st, params in groups:
+        grads = [vw._local(p.grad) for p in params if p.grad is not None]
+        filled = [g for g in grads if g.numel()]
+        lacking = [
+            f"{names.get(id(p), '?')}{'' if p.requires_grad else ' (requires_grad False)'}"
+            for p in params
+            if p.grad is None
+        ]
+        out.append(
+            (
+                st,
+                len(grads),
+                len(params),
+                sum(1 for g in filled if float(g.abs().max()) > 0),
+                len(filled),
+                lacking,
+            )
+        )
+    return out
+
+
+def _unused_parameters(spec, pm):
+    """Names of the parameters no forward of the model reaches: ``.grad`` is ``None`` after a plain, unpipelined forward and backward
+    of the same model on the first micro-batch (the diffusers Nucleus attention builds a ``norm_added_q`` that its processor never
+    applies). No engine can give such a parameter a gradient; every other parameter must have one."""
+    from primus.backends.diffusion.diffusers.objectives.flow_matching import (
+        FlowMatchingObjective,
+    )
+
+    module = vw._module(spec)
+    batch = vw._batch(spec, pw._index(0, 0, 0, spec["M"], pm.dp_size))
+    result = FlowMatchingObjective().compute_loss(
+        module, batch, generator=torch.Generator().manual_seed(SEED)
+    )
+    result.loss.backward()
+    return {vw._name(n) for n, p in module.named_parameters() if p.grad is None}
+
+
+def _coverage_findings(label, recs, unused):
+    """Every parameter of every chunk of every rank has a ``.grad`` after every step unless it is one no forward reaches (a missing
+    one is a failure, whatever the other run did), and at step 0 every non-empty gradient shard is non-zero (the tiny models have no
+    zero-initialised weight)."""
+    found = []
+    for rank, r in enumerate(recs):
+        for step, groups in enumerate(r["coverage"]):
+            for st, with_grad, total, nonzero, filled, lacking in groups:
+                names = {x.split(" ")[0] for x in lacking}
+                if with_grad + len(lacking) != total or not names <= unused:
+                    found.append(
+                        (
+                            "grad_missing",
+                            f"{label} rank {rank} step {step} stage {st}: {with_grad}/{total} parameters have a .grad, "
+                            f"lacking {sorted(names - unused)[:6]}",
+                            1.0,
+                        )
+                    )
+                elif step == 0 and nonzero != filled:
+                    found.append(
+                        (
+                            "grad_zero",
+                            f"{label} rank {rank} step 0 stage {st}: {nonzero}/{filled} non-empty gradient shards are non-zero",
+                            1.0,
+                        )
+                    )
+    return found
+
+
+def _coverage_stats(recs):
+    """``[[stage, parameters with a grad, parameters, parameters no forward reaches]]`` per rank, from step 0 (the table's evidence)."""
+    return [[[st, wg, tot, len(lack)] for st, wg, tot, _, _, lack in r["coverage"][0]] for r in recs]
+
+
+def _arm(spec, pm, mode, instrument=None, autocast=False):
+    """One run: the engine of ``mode`` (a ``VARIANTS`` key), ``STEPS`` steps. Returns this rank's record."""
+    from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
+        TokenChoiceCallback,
+    )
+    from primus.backends.diffusion.diffusers.distributed.pp import PpConfig
+    from primus.backends.diffusion.diffusers.distributed.pp_virtual import engine_class
+    from primus.backends.diffusion.diffusers.distributed.state import set_parallel_mesh
+    from primus.backends.diffusion.diffusers.engine import EngineConfig
+    from primus.backends.diffusion.diffusers.engine.engine import objective_loss
+    from primus.backends.diffusion.diffusers.objectives.flow_matching import (
+        FlowMatchingObjective,
+    )
+
+    set_parallel_mesh(pm)
+    _load_options(spec, mode)
+    cls = engine_class(PpConfig.from_options())
+    eng = cls(
+        vw._module(spec),
+        EngineConfig(
+            lr=LR,
+            max_grad_norm=vw._clip(spec),
+            device=_DEVICE,
+            optimizer_impl="torch",
+            autocast_dtype=torch.bfloat16 if autocast else None,
+        ),
+    )
+    eng.initialize()
+    M, dp = spec["M"], pm.dp_size
+    tc = spec["model"] == "nucleus" and spec["router"] == "token_choice"
+    gates = vw._gates(eng.module) if tc else {}
+    cb = TokenChoiceCallback()
+    trainer = SimpleNamespace(engine=eng, grad_accum=M, sync_free=False)
+    if tc:
+        cb.on_train_begin(trainer)
+    obj = FlowMatchingObjective()
+    gen = torch.Generator().manual_seed(SEED + pm.dp_rank)
+    eng.bind_pipeline(obj, gen, M)
+    stage_rank = dist.get_rank() % pm.dims.stage_size
+    holds_loss = pm.pp_rank == eng._loss_pp_rank(pm)
+    rec = dict(loss=[], norm=[], micro=[], grads=[], loads=[], bias=[], aux=[], coverage=[], mode=mode)
+    for step in range(STEPS):
+        if tc:
+            cb.on_step_begin(trainer, step)
+        eng.optimizer_zero_grad()
+        total = 0.0
+        for j in range(M):
+            if instrument is not None and j == M - 1:
+                instrument.new_step()  # the M-th call runs the schedule
+            out = eng.forward_backward_batch(
+                vw._batch(spec, pw._index(step, j, pm.dp_rank, M, dp)),
+                objective_loss(obj, gen),
+                loss_scale=1.0 / M,
+            )
+            total += out["loss"] / M
+        rec["coverage"].append(_coverage(eng, pm.pp_rank))
+        rec["grads"].append(
+            {
+                (vw._name(n), stage_rank): vw._local(p.grad)
+                for n, p in eng.module.named_parameters()
+                if p.grad is not None
+            }
+        )
+        rec["micro"].append([float(eng._unscaled[i]) for i in range(M)] if holds_loss else None)
+        if tc:  # the aux statistics of the step's micro-batches, before the callback takes (clears) them
+            rec["aux"].append(
+                {
+                    (n, stage_rank): (
+                        None if g._aux_sum is None else g._aux_sum.detach().clone(),
+                        g._aux_n,
+                        None if g.last_aux_loss is None else g.last_aux_loss.detach().clone(),
+                    )
+                    for n, g in gates.items()
+                }
+            )
+        rec["norm"].append(eng.optimizer_step())
+        eng.lr_scheduler_step()
+        if tc:
+            cb.on_optimizer_step(trainer, step + 1)
+            cb.on_step_end(trainer, step + 1, {})
+            rec["loads"].append({(n, stage_rank): cb.last_loads[i].clone() for i, n in enumerate(gates)})
+            rec["bias"].append(
+                {(n, stage_rank): g.e_score_correction_bias.detach().clone() for n, g in gates.items()}
+            )
+        rec["loss"].append(total)
+    rec["params"] = {(vw._name(n), stage_rank): vw._local(p) for n, p in eng.module.named_parameters()}
+    if instrument is not None:
+        sch = eng._schedule
+        rec["steps"] = instrument.steps
+        rec["expected"] = [repr(a) for a in sch.pipeline_order_with_comms[pm.pp_rank]]
+        rec["a2a"] = list(instrument.log)
+        rec["autocast"] = list(instrument.autocast)
+        rec["schedule_class"] = type(sch).__name__
+        rec["threaded_registered"] = bool(sch._comp_type_to_function_map)
+    return rec
+
+
+# ------------------------------------------------------------------------------------------------ the pass rule
+
+
+def _action_calls(action):
+    """From a torch ``_Action``: its compute calls."""
+    from torch.distributed.pipelining.schedules import OVERLAP_F_B
+
+    subs = action.sub_actions if action.computation_type == OVERLAP_F_B else (action,)
+    kinds = {"FORWARD": "F", "FULL_BACKWARD": "B", "BACKWARD_INPUT": "I", "BACKWARD_WEIGHT": "W"}
+    out = []
+    for a in subs:
+        kind = kinds.get(a.computation_type.name)
+        if kind is not None:
+            out.append((kind, a.stage_index, a.microbatch_index))
+    return out
+
+
+def dw_order_violations(calls_in_order):
+    """Stages whose weight gradients (the full backward ``B`` and the weight half ``W``) do not land in micro-batch order, from a
+    flat list of ``(kind, stage, microbatch)``; ``{}`` when each stage's dW sequence is the micro-batches in increasing order.
+    """
+    seq = {}
+    for kind, stage, mb in calls_in_order:
+        if kind in ("B", "W"):
+            seq.setdefault(stage, []).append(mb)
+    return {s: o for s, o in seq.items() if o != sorted(o) or len(set(o)) != len(o)}
+
+
+def _actions_findings(v, spec, M, rank_pp):
+    """Pass line 1 for one rank's record ``v`` (a variant with the instrument): the dispatched actions and the calls per action."""
+    from torch.distributed.pipelining.schedules import _Action
+
+    found = []
+    expected_text = v["expected"]
+    actions = [_Action.from_str(t) for t in expected_text]
+    if len(v["steps"]) != STEPS:
+        found.append(("actions", f"{len(v['steps'])} steps recorded", 0.0))
+    for si, step in enumerate(v["steps"]):
+        if [a for a, _ in step] != expected_text:
+            found.append(("actions", f"step {si}: dispatched != lowered list", 0.0))
+            continue
+        for (text, calls), action in zip(step, actions):
+            want = sorted(_action_calls(action))
+            if sorted(tuple(c) for c in calls) != want:
+                found.append(
+                    ("actions", f"step {si}: {text} made {sorted(map(tuple, calls))}, expected {want}", 0.0)
+                )
+                break
+    flat = [c for a in actions for c in _action_calls(a)]
+    bad = dw_order_violations(flat)
+    if bad:
+        found.append(("dw_order", f"lowered list: {bad}", 0.0))
+    return found
+
+
+def _equal(a, b):
+    return a.shape == b.shape and torch.equal(a, b)
+
+
+def _bitwise_dicts(d1, d2):
+    return set(d1) == set(d2) and all(_equal(d1[k], d2[k]) for k in d1)
+
+
+def _aux_equal(a1, a2):
+    if set(a1) != set(a2):
+        return False
+    for k in a1:
+        (s1, n1, l1), (s2, n2, l2) = a1[k], a2[k]
+        if n1 != n2 or (s1 is None) != (s2 is None) or (l1 is None) != (l2 is None):
+            return False
+        if s1 is not None and not _equal(s1, s2):
+            return False
+        if l1 is not None and not _equal(l1, l2):
+            return False
+    return True
+
+
+def _aux_rel(a1, a2):
+    """Largest relative difference of the aux statistics of two steps (``inf`` when the counts or the gates differ)."""
+    if set(a1) != set(a2):
+        return float("inf")
+    worst = 0.0
+    for k in a1:
+        (s1, n1, l1), (s2, n2, l2) = a1[k], a2[k]
+        if n1 != n2 or (s1 is None) != (s2 is None) or (l1 is None) != (l2 is None):
+            return float("inf")
+        for x, y in ((s1, s2), (l1, l2)):
+            if x is not None:
+                worst = max(worst, vw._rel(y, x))
+    return worst
+
+
+def _merge_steps(recs, key):
+    """Per step, the union over ranks of the per-rank dicts ``rec[key][step]``."""
+    out = []
+    for step in range(len(recs[0][key])):
+        d = {}
+        for r in recs:
+            d.update(r[key][step])
+        out.append(d)
+    return out
+
+
+def _micro(recs):
+    """Per step, the micro-batch losses of the ranks that hold the loss (one list per data-parallel rank, in rank order)."""
+    return [
+        [r["micro"][step] for r in recs if r["micro"][step] is not None]
+        for step in range(len(recs[0]["micro"]))
+    ]
+
+
+def _compare(a, b, tc, noclip, strict):
+    """The findings of variant ``b`` against reference variant ``a`` (each: every rank's record). ``strict``: everything bitwise (``thr`` against
+    ``seq``); otherwise the pass line 2 against the one-chunk run. Returns ``(found, stats)``."""
+    found, stats = [], {}
+    for name, recs in (("a", a), ("b", b)):
+        for key in ("loss", "norm"):
+            if any(r[key] != recs[0][key] for r in recs):
+                found.append(("rank_disagreement", f"{name} {key}", 0.0))
+    la, lb = a[0]["loss"], b[0]["loss"]
+    stats["loss_bitwise"] = [x == y for x, y in zip(la, lb)]
+    stats["loss_rel"] = [abs(y - x) / max(abs(x), 1e-30) for x, y in zip(la, lb)]
+    stats["norm_bitwise"] = [x == y for x, y in zip(a[0]["norm"], b[0]["norm"])]
+    stats["norm_rel"] = [abs(y - x) / max(abs(x), 1e-30) for x, y in zip(a[0]["norm"], b[0]["norm"])]
+    ma, mb = _micro(a), _micro(b)
+    stats["micro_bitwise"] = [bool(x) and x == y for x, y in zip(ma, mb)]
+    ga, gb = _merge_steps(a, "grads"), _merge_steps(b, "grads")
+    steps = range(STEPS) if strict else range(1)
+    stats["grad_shards"] = len(ga[0])
+    stats["grad_bitwise"] = [_bitwise_dicts(ga[s], gb[s]) for s in range(STEPS)]
+    filled = [t for t in ga[0].values() if t.numel()]
+    stats["grad_nonzero_fraction"] = sum(float(t.abs().max()) > 0 for t in filled) / max(1, len(filled))
+    for s in steps:
+        if not stats["micro_bitwise"][s]:
+            found.append(("micro_loss", f"step {s}", 0.0))
+        if not stats["grad_bitwise"][s]:
+            bad = [k for k in ga[s] if k in gb[s] and not _equal(ga[s][k], gb[s][k])]
+            found.append(
+                (
+                    "grad",
+                    f"step {s}: {len(bad)} shards (+{len(set(ga[s]) ^ set(gb[s]))} names) first {bad[:1]}",
+                    1.0,
+                )
+            )
+    if not (len(ga[0]) > 0 and stats["grad_nonzero_fraction"] >= 0.5):
+        found.append(("vacuous", "gradients", stats["grad_nonzero_fraction"]))
+    pa, pb = vw._merge(a, "params"), vw._merge(b, "params")
+    stats["params_bitwise"] = _bitwise_dicts(pa, pb)
+    stats["param_rel_l2_max"] = max((vw._rel_l2(pb[k], pa[k]) for k in pa if k in pb), default=float("inf"))
+    if set(pa) != set(pb):
+        found.append(("params", "names", 1.0))
+    if strict:
+        if not all(stats["loss_bitwise"]):
+            found.append(("loss", "bitwise, every step", max(stats["loss_rel"])))
+        if not all(stats["norm_bitwise"]):
+            found.append(("norm", "bitwise, every step", max(stats["norm_rel"])))
+        if not stats["params_bitwise"]:
+            found.append(("params", "bitwise", stats["param_rel_l2_max"]))
+    else:
+        if not stats["loss_bitwise"][0]:
+            found.append(("loss", "step 0 bitwise", stats["loss_rel"][0]))
+        for s in range(1, STEPS):
+            if stats["loss_rel"][s] > REL:
+                found.append(("loss", f"step {s}", stats["loss_rel"][s]))
+        for s, rel in enumerate(stats["norm_rel"]):
+            if rel > REL:
+                found.append(("norm", f"step {s}", rel))
+        if stats["param_rel_l2_max"] > REL:
+            found.append(("params", "after the last step", stats["param_rel_l2_max"]))
+        if noclip:  # nothing regroups a sum: every loss and parameter is bitwise
+            if not all(stats["loss_bitwise"]) or not stats["params_bitwise"]:
+                found.append(("noclip", "loss / params not bitwise", max(stats["loss_rel"])))
+    if tc:
+        for key, label in (("loads", "loads"), ("bias", "bias")):
+            ka, kb = _merge_steps(a, key), _merge_steps(b, key)
+            for s in range(STEPS):
+                if not _bitwise_dicts(ka[s], kb[s]):
+                    found.append((label, f"step {s}", 0.0))
+        aa, ab = _merge_steps(a, "aux"), _merge_steps(b, "aux")
+        stats["aux_bitwise"] = [_aux_equal(aa[s], ab[s]) for s in range(STEPS)]
+        stats["aux_rel"] = [_aux_rel(aa[s], ab[s]) for s in range(STEPS)]
+        for s in range(STEPS):
+            # the aux values are continuous outputs of the model: bitwise where the parameters are (step 0, or the same layout), and within REL
+            # of the one-chunk run later (the clip regrouping moves the parameters by ~1e-7)
+            if (strict or s == 0) and not stats["aux_bitwise"][s]:
+                found.append(("aux", f"step {s}", stats["aux_rel"][s]))
+            elif stats["aux_rel"][s] > REL:
+                found.append(("aux", f"step {s}", stats["aux_rel"][s]))
+        stats["gates"] = len({k[0] for k in ka[0]})
+    return found, stats
+
+
+# ------------------------------------------------------------------------------------------------ EP collective logs
+
+
+def _ep_peers(recs, pm_dims):
+    """``{pp_rank: [records of the ranks of that stage, in shard order]}`` (the EP peers of a stage: its ranks)."""
+    out = {}
+    stage = pm_dims.stage_size
+    for rank, r in enumerate(recs):
+        out.setdefault(rank // stage, []).append(r)
+    return out
+
+
+def _a2a_entries(rec):
+    return [e for e in rec["a2a"] if e[0] == "a2a"]
+
+
+def _log_findings(recs, pm_dims):
+    """Pass line 4 on one variant's logs: the EP peers' logs agree (see the module docstring)."""
+    found = []
+    for pp_rank, peers in _ep_peers(recs, pm_dims).items():
+        logs = [_a2a_entries(r) for r in peers]
+        if len({len(x) for x in logs}) != 1:
+            found.append(("ep_log", f"pp rank {pp_rank}: lengths {[len(x) for x in logs]}", 0.0))
+            continue
+        n = len(peers)
+        for i, entries in enumerate(zip(*logs)):
+            ops = {(e[5], e[6]) for e in entries}  # thread and phase
+            if len(ops) != 1:
+                found.append(
+                    ("ep_log", f"pp rank {pp_rank}: collective {i} differs in thread / phase {ops}", 0.0)
+                )
+                break
+            equal_split = all(not e[3] and not e[4] for e in entries)
+            if equal_split:
+                if len({(e[1], e[2]) for e in entries}) != 1:
+                    found.append(
+                        ("ep_log", f"pp rank {pp_rank}: collective {i} equal-split shapes differ", 0.0)
+                    )
+                    break
+            else:
+                # what peer r sends to peer j is what peer j receives from r
+                if any(entries[r][3][j] != entries[j][4][r] for r in range(n) for j in range(n)):
+                    found.append(
+                        (
+                            "ep_log",
+                            f"pp rank {pp_rank}: collective {i} split sizes do not match between peers",
+                            0.0,
+                        )
+                    )
+                    break
+    return found
+
+
+def _alternation(rec):
+    """Per coordinated ``OVERLAP_F_B`` action of one rank: ``(layers m, runs of one thread, expected 4 m)``; the actions with
+    ``m == 0`` are returned with their (zero) runs."""
+    out, i, log = [], 0, rec["a2a"]
+    while i < len(log):
+        if log[i][0] == "begin":
+            m, roles, i = 0, [], i + 1
+            while log[i][0] != "end":
+                if log[i][0] == "enable":
+                    m = log[i][1]
+                elif log[i][0] == "a2a":
+                    roles.append(log[i][5])
+                i += 1
+            runs = sum(1 for k, r in enumerate(roles) if k == 0 or r != roles[k - 1])
+            out.append((m, runs))
+        i += 1
+    return out
+
+
+def _alternation_findings(recs):
+    found, coordinated = [], 0
+    for rank, r in enumerate(recs):
+        for m, runs in _alternation(r):
+            if m > 0:
+                coordinated += 1
+                if (
+                    runs < 4 * m
+                ):  # an unbalanced pair adds runs of the stage that has more layers after the coordination ended
+                    found.append(
+                        (
+                            "alternation",
+                            f"rank {rank}: m {m}, {runs} runs of one thread, expected at least {4 * m}",
+                            0.0,
+                        )
+                    )
+    if coordinated == 0:
+        found.append(("vacuous", "no coordinated OVERLAP_F_B action in the log", 0.0))
+    return found
+
+
+def _autocast_findings(rec, expect_on):
+    found = []
+    states = rec["autocast"]
+    if not states:
+        return [("vacuous", "no forward recorded", 0.0)]
+    want = (True, str(torch.bfloat16)) if expect_on else (False, str(torch.float32))
+    bad = [s for s in states if s[0] != "forward" or (s[1], s[2]) != want]
+    if bad:
+        found.append(
+            (
+                "autocast",
+                f"{len(bad)} forward sub-actions off the schedule thread / autocast state, e.g. {bad[0]}",
+                0.0,
+            )
+        )
+    return found
+
+
+# ------------------------------------------------------------------------------------------------ the cases
+
+
+def _all(rec, world):
+    out = [None] * world
+    dist.all_gather_object(out, rec)
+    return out
+
+
+def _case(rank, world, spec, case, result_dir):
+    from primus.backends.diffusion.diffusers.distributed.mesh import (
+        build_mesh,
+        resolve_dims,
+    )
+
+    global _BACKWARD
+    from primus.backends.diffusion.diffusers.distributed import pp_overlap
+
+    _BACKWARD = pp_overlap.BACKWARD_THREAD_NAME
+    pp, ep = spec["pp"], spec.get("ep", 1)
+    pm = build_mesh(resolve_dims(world, pp=pp, ep=ep), _DEVICE)
+    assert pm.dims.stage_size == 2 and pm.dp_size == 2, (pm.dims.stage_size, pm.dp_size)
+    tc = spec["model"] == "nucleus" and spec["router"] == "token_choice"
+    if spec.get("force"):
+        return _force_case(rank, world, spec, case, pm, tc, result_dir)
+    if spec.get("refused"):
+        return _refused_case(rank, world, spec, case, pm, tc, result_dir)
+    if spec.get("zbv_only"):
+        return _zbv_case(rank, world, spec, case, pm, tc, result_dir)
+    noclip = bool(spec.get("noclip"))
+    recs = {}
+    for mode in ("v1", "zbv", "seq", "thr"):
+        instrument = _Instrument() if mode != "v1" else None
+        with instrument if instrument is not None else contextlib.nullcontext():
+            recs[mode] = _all(_arm(spec, pm, mode, instrument), world)
+    found, stats = [], {}
+    # 0. every parameter of every chunk got a gradient, in every variant (also the one-chunk reference)
+    unused = _unused_parameters(spec, pm)
+    for mode in ("v1", "zbv", "seq", "thr"):
+        found += [(f"{mode}:{x[0]}", x[1], x[2]) for x in _coverage_findings(mode, recs[mode], unused)]
+    stats["grad_coverage"] = {mode: _coverage_stats(recs[mode]) for mode in ("v1", "zbv", "seq", "thr")}
+    stats["unused_parameters"] = sorted(unused)
+    # 1. the executed actions
+    for mode in ("zbv", "seq", "thr"):
+        for r in recs[mode]:
+            for f in _actions_findings(r, spec, spec["M"], pm.pp_rank):
+                found.append((f"{mode}:{f[0]}", f[1], f[2]))
+    for mode, cls_name in (
+        ("zbv", "ScheduleZBVZeroBubble"),
+        ("seq", "ScheduleDualPipeV"),
+        ("thr", "ScheduleDualPipeV"),
+    ):
+        if any(r["schedule_class"] != cls_name for r in recs[mode]):
+            found.append((f"{mode}:schedule_class", f"not {cls_name}", 0.0))
+    if any(r["threaded_registered"] for r in recs["seq"] + recs["zbv"]) or not all(
+        r["threaded_registered"] for r in recs["thr"]
+    ):
+        found.append(("overlap", "the OVERLAP_F_B callback is registered in the wrong variant", 0.0))
+    # 2. every V variant against the one-chunk 1F1B
+    for mode in ("zbv", "seq", "thr"):
+        f, st = _compare(recs["v1"], recs[mode], tc, noclip, strict=False)
+        found += [(f"{mode}_vs_v1:{x[0]}", x[1], x[2]) for x in f]
+        stats[f"{mode}_vs_v1"] = {k: v for k, v in st.items() if k != "gates"}
+        if "gates" in st:
+            stats["gates"] = st["gates"]
+    # 3. threaded against sequential, bitwise
+    f, st = _compare(recs["seq"], recs["thr"], tc, noclip, strict=True)
+    found += [(f"thr_vs_seq:{x[0]}", x[1], x[2]) for x in f]
+    stats["thr_vs_seq"] = {k: v for k, v in st.items() if k != "gates"}
+    # informational: ZBV against sequential DualPipeV (the same layout)
+    f, st = _compare(recs["seq"], recs["zbv"], tc, noclip, strict=True)
+    stats["zbv_vs_seq_bitwise"] = not f
+    # which overlapped actions the threaded variant coordinated
+    stats["coordinated"] = [[m, runs] for r in recs["thr"] for m, runs in _alternation(r)]
+    stats["actions_per_step"] = {m: len(recs[m][0]["expected"]) for m in ("zbv", "seq", "thr")}
+    if rank == 0:
+        record = dict(case=case, spec=spec, found=[list(f) for f in found], **stats)
+        with open(os.path.join(result_dir, "result.json"), "w") as f:
+            json.dump(record, f, default=str)
+        print("DPV_RESULT " + json.dumps(record, default=str), flush=True)
+    assert not found, (case, "V schedules differ from the one-chunk 1F1B or from each other", found[:8])
+
+
+def _zbv_case(rank, world, spec, case, pm, tc, result_dir):
+    """``zbv`` with fewer micro-batches than ``2 pp`` (``v1`` and ``zbv`` only: DualPipeV takes none of these counts): pass lines 1 and 2."""
+    noclip = bool(spec.get("noclip"))
+    recs = {}
+    for mode in ("v1", "zbv"):
+        instrument = _Instrument() if mode != "v1" else None
+        with instrument if instrument is not None else contextlib.nullcontext():
+            recs[mode] = _all(_arm(spec, pm, mode, instrument), world)
+    found, stats = [], {}
+    unused = _unused_parameters(spec, pm)
+    for mode in recs:
+        found += [(f"{mode}:{x[0]}", x[1], x[2]) for x in _coverage_findings(mode, recs[mode], unused)]
+    stats["grad_coverage"] = {mode: _coverage_stats(recs[mode]) for mode in recs}
+    stats["unused_parameters"] = sorted(unused)
+    for r in recs["zbv"]:
+        for f in _actions_findings(r, spec, spec["M"], pm.pp_rank):
+            found.append((f"zbv:{f[0]}", f[1], f[2]))
+    if any(r["schedule_class"] != "ScheduleZBVZeroBubble" for r in recs["zbv"]):
+        found.append(("zbv:schedule_class", "not ScheduleZBVZeroBubble", 0.0))
+    f, st = _compare(recs["v1"], recs["zbv"], tc, noclip, strict=False)
+    found += [(f"zbv_vs_v1:{x[0]}", x[1], x[2]) for x in f]
+    stats["zbv_vs_v1"] = {k: v for k, v in st.items() if k != "gates"}
+    stats["actions_per_step"] = {"zbv": len(recs["zbv"][0]["expected"])}
+    stats["coordinated"] = []
+    if rank == 0:
+        record = dict(case=case, spec=spec, found=[list(f) for f in found], **stats)
+        with open(os.path.join(result_dir, "result.json"), "w") as f:
+            json.dump(record, f, default=str)
+        print("DPV_RESULT " + json.dumps(record, default=str), flush=True)
+    assert not found, (case, "zbv differs from the one-chunk 1F1B", found[:8])
+
+
+@contextlib.contextmanager
+def _refusal_off():
+    """Test-only: the engine's refusal of resharded chunks switched off, so that the comparison runs on a refused configuration."""
+    from primus.backends.diffusion.diffusers.distributed import pp_virtual
+
+    real = pp_virtual.refuse_resharded_v_chunks
+    pp_virtual.refuse_resharded_v_chunks = lambda schedule: None
+    try:
+        yield
+    finally:
+        pp_virtual.refuse_resharded_v_chunks = real
+
+
+def _refused_case(rank, world, spec, case, pm, tc, result_dir):
+    """The gradient comparison against the one-chunk run on a configuration the engine refuses (it is switched off here): per variant
+    the comparison's findings, the presence check's findings and the gradients' relative error per parameter group.
+    """
+    recs = {}
+    with _refusal_off():
+        for mode in ("v1", "zbv", "seq"):
+            recs[mode] = _all(_arm(spec, pm, mode, None), world)
+    unused = _unused_parameters(spec, pm)
+    out, ga = {}, _merge_steps(recs["v1"], "grads")[0]
+    found = []
+    for mode in ("zbv", "seq"):
+        diff, _ = _compare(recs["v1"], recs[mode], tc, False, strict=False)
+        gb = _merge_steps(recs[mode], "grads")[0]
+        rel = {k: vw._rel_l2(gb[k], ga[k]) for k in ga if k in gb}
+        out[mode] = dict(
+            compare=[f[0] for f in diff],
+            presence=[f[0] for f in _coverage_findings(mode, recs[mode], unused)],
+            grad_names_only_in_one=len(set(ga) ^ set(gb)),
+            rel_wrong=sorted(k[0] for k, v in rel.items() if v > 1e-5),
+            rel_max=max(rel.values(), default=float("nan")),
+            rel_blocks_max=max(
+                (v for k, v in rel.items() if k[0].startswith("blocks.")), default=float("nan")
+            ),
+            rel_other_max=max(
+                (v for k, v in rel.items() if not k[0].startswith("blocks.")), default=float("nan")
+            ),
+        )
+    # the point of the case: the comparison catches what the presence check does not
+    if "grad" not in out["seq"]["compare"]:
+        found.append(
+            ("refused", "the gradient comparison did not fail on the resharded sequential DualPipeV run", 0.0)
+        )
+    if rank == 0:
+        record = dict(case=case, spec=spec, refused=out, found=[list(f) for f in found])
+        with open(os.path.join(result_dir, "result.json"), "w") as f:
+            json.dump(record, f, default=str)
+        print("DPV_RESULT " + json.dumps(record, default=str), flush=True)
+    assert not found, (case, found)
+
+
+def _force_case(rank, world, spec, case, pm, tc, result_dir):
+    """Pass line 4: ``seq``, the undelayed ``thr`` and ``PATTERNS`` delayed ``thr`` runs under bf16 autocast."""
+    noclip = False
+    found, stats = [], {}
+    with _Instrument() as ins:
+        seq = _all(_arm(spec, pm, "seq", ins, autocast=True), world)
+    with _Instrument() as ins:
+        base = _all(_arm(spec, pm, "thr", ins, autocast=True), world)
+    f, _ = _compare(seq, base, tc, noclip, strict=True)
+    found += [("thr0_vs_seq:" + x[0], x[1], x[2]) for x in f]
+    unused = _unused_parameters(spec, pm)
+    found += [("seq:" + x[0], x[1], x[2]) for x in _coverage_findings("seq", seq, unused)]
+    found += [("thr0:" + x[0], x[1], x[2]) for x in _coverage_findings("thr0", base, unused)]
+    stats["grad_coverage"] = {"seq": _coverage_stats(seq), "thr0": _coverage_stats(base)}
+    for r in base:
+        found += [("thr0:" + x[0], x[1], x[2]) for x in _actions_findings(r, spec, spec["M"], pm.pp_rank)]
+        found += [("thr0:" + x[0], x[1], x[2]) for x in _autocast_findings(r, True)]
+    found += [("thr0:" + x[0], x[1], x[2]) for x in _log_findings(base, pm.dims)]
+    found += [("thr0:" + x[0], x[1], x[2]) for x in _alternation_findings(base)]
+    base_logs = [_a2a_entries(r) for r in base]
+    stats["collectives_per_rank"] = [len(x) for x in base_logs]
+    stats["coordinated"] = [[m, runs] for r in base for m, runs in _alternation(r)]
+    n_diff = 0
+    for pattern in range(PATTERNS):
+        with _Instrument(_delay_pattern(pattern, dist.get_rank())) as ins:
+            rec = _all(_arm(spec, pm, "thr", ins, autocast=True), world)
+        f, _ = _compare(seq, rec, tc, noclip, strict=True)
+        found += [(f"pattern{pattern}:" + x[0], x[1], x[2]) for x in f]
+        found += [
+            (f"pattern{pattern}:" + x[0], x[1], x[2])
+            for x in _coverage_findings(f"pattern{pattern}", rec, unused)
+        ]
+        found += [(f"pattern{pattern}:" + x[0], x[1], x[2]) for x in _log_findings(rec, pm.dims)]
+        found += [(f"pattern{pattern}:" + x[0], x[1], x[2]) for x in _alternation_findings(rec)]
+        for r in rec:
+            found += [(f"pattern{pattern}:" + x[0], x[1], x[2]) for x in _autocast_findings(r, True)]
+            found += [
+                (f"pattern{pattern}:" + x[0], x[1], x[2])
+                for x in _actions_findings(r, spec, spec["M"], pm.pp_rank)
+            ]
+        for rr, (b, r) in enumerate(zip(base_logs, rec)):
+            if b != _a2a_entries(r):
+                found.append(
+                    (f"pattern{pattern}:ep_log", f"rank {rr}: log differs from the undelayed run's", 0.0)
+                )
+        n_diff += 1
+    stats["patterns"] = n_diff
+    if rank == 0:
+        record = dict(case=case, spec=spec, found=[list(f) for f in found], **stats)
+        with open(os.path.join(result_dir, "result.json"), "w") as f:
+            json.dump(record, f, default=str)
+        print("DPV_RESULT " + json.dumps(record, default=str), flush=True)
+    assert not found, (case, "forced interleave", found[:8])
+
+
+# ------------------------------------------------------------------------------------------------ driver
+
+
+def spawn_case(case, root=None, timeout_s=SPAWN_TIMEOUT_S):
+    """Run one case on its ranks with a deadline (a deadlocked pipeline fails with ``TimeoutError``, it does not hang)."""
+    import torch.multiprocessing as mp
+
+    if root is None:
+        with tempfile.TemporaryDirectory() as d:
+            return spawn_case(case, d, timeout_s)
+    world = CASES[case]["world"]
+    ctx = mp.spawn(run, args=(world, ew._free_port(), case, root, "cpu"), nprocs=world, join=False)
+    deadline = time.monotonic() + timeout_s
+    try:
+        while not ctx.join(timeout=2.0):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"case {case!r} did not finish in {timeout_s} s (deadlock?)")
+    finally:
+        for proc in ctx.processes:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+    path = os.path.join(root, "result.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    return None
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("case", choices=sorted(CASES))
+    spawn_case(ap.parse_args().case)

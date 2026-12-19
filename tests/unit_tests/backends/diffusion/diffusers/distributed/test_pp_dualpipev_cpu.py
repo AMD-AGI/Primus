@@ -1,0 +1,140 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The zero-bubble V and DualPipeV schedules (``primus_diffusion_pp.schedule: zbv`` / ``dualpipev``) on CPU: gloo runs of the tiny
+Wan (pp 2 and pp 4) and the tiny Nucleus with token-choice and expert-choice expert parallelism (EP 2), FSDP2 zero3 shard 2. Each
+case runs the one-chunk 1F1B engine, ``zbv``, DualPipeV with torch's sequential ``OVERLAP_F_B`` and DualPipeV with the threaded
+callback on the same seeded model and data in the same processes (see ``dpv_worker.py`` for the pass rule): the executed actions equal
+torch's lowered list, the step-0 loss, micro-batch losses and every gradient shard bitwise equal to the one-chunk run's, the clip norm
+and parameters within 1e-6 after three AdamW steps, the threaded run bitwise equal to the sequential one on every step, and, in the
+forced-interleave cases, 20 seeded delay patterns at random hook points of either thread with the expert-parallel collective logs of
+the peers equal."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa: E402
+    dpv_worker,
+)
+
+SPAWN_TIMEOUT_S = (
+    dpv_worker.SPAWN_TIMEOUT_S
+)  # joined with a deadline: a deadlocked pipeline fails, it does not hang
+
+
+def _spawn(case):
+    result = dpv_worker.spawn_case(case, timeout_s=SPAWN_TIMEOUT_S)
+    assert result is not None and result["found"] == [], result
+    # every parameter of every chunk of every rank has a gradient in every variant, but the ones no forward reaches
+    assert all(n.endswith("attn.norm_added_q.weight") for n in result.get("unused_parameters", [])), result
+    for variant, ranks in result["grad_coverage"].items():
+        for chunks in ranks:
+            assert chunks and all(with_grad + unused == total for _, with_grad, total, unused in chunks), (
+                variant,
+                chunks,
+            )
+    return result
+
+
+@pytest.mark.parametrize("case", ["wan_pp2_m4", "wan_pp2_m8", "wan_pp4_m8"])
+def test_wan_v_schedules_equal_the_one_chunk_run(case):
+    result = _spawn(case)
+    assert (
+        result["thr_vs_seq"]["grad_bitwise"] == [True] * 3 and result["thr_vs_seq"]["params_bitwise"]
+    ), result
+    assert result["seq_vs_v1"]["grad_bitwise"][0] and result["seq_vs_v1"]["loss_bitwise"][0], result
+
+
+@pytest.mark.parametrize("case", ["wan_pp2_noclip", "nuc_tc_pp2_noclip"])
+def test_without_a_clip_every_loss_gradient_and_parameter_is_bitwise_equal(case):
+    """Nothing regroups a sum: steps 1 and 2 are bitwise too, loads, bias and aux values included (token choice with a MoE block on
+    every stage is the second case)."""
+    result = _spawn(case)
+    for pair in ("zbv_vs_v1", "seq_vs_v1", "thr_vs_v1"):
+        r = result[pair]
+        assert all(r["loss_bitwise"]) and r["params_bitwise"] and r["grad_bitwise"] == [True] * 3, (pair, r)
+        assert all(r.get("aux_bitwise", [True])), (pair, r)
+    assert result["coordinated"] or case == "wan_pp2_noclip"
+
+
+def test_the_zero_bubble_v_takes_fewer_micro_batches_than_two_per_stage():
+    """``zbv`` takes every ``M >= 1`` (DualPipeV needs ``2 x pp_size``): M = 2 on pp 2, against the one-chunk engine."""
+    result = _spawn("wan_pp2_zbv_m2")
+    assert result["zbv_vs_v1"]["grad_bitwise"][0] and result["zbv_vs_v1"]["loss_bitwise"][0], result
+    assert set(result["actions_per_step"]) == {"zbv"}
+
+
+@pytest.mark.parametrize("case", ["wan_pp2_reshard_units", "wan_pp2_reshard_root"])
+def test_the_gradient_comparison_catches_the_resharded_chunks_the_engine_refuses(case):
+    """With the engine's refusal switched off, ``reshard_after_forward: true`` (``units``) or ``reshard_root_after_forward: true``
+    (``root``) leaves the stage's parameters sharded when torch's I / W split reads them. Sequential DualPipeV still gives every
+    parameter a ``.grad`` (the presence check passes) but a wrong one: the comparison against the one-chunk run is what fails. ``zbv``
+    loses gradients as well."""
+    result = dpv_worker.spawn_case(case, timeout_s=SPAWN_TIMEOUT_S)
+    assert result is not None and result["found"] == [], result
+    seq, zbv = result["refused"]["seq"], result["refused"]["zbv"]
+    assert "grad" in seq["compare"] and seq["presence"] == [] and seq["grad_names_only_in_one"] == 0, result
+    assert "grad" in zbv["compare"] and zbv["presence"], result
+    if case.endswith("root"):  # only the chunk root's own parameters, not the units' (the blocks')
+        assert seq["rel_wrong"] and not any(n.startswith("blocks.") for n in seq["rel_wrong"]), result
+        assert seq["rel_blocks_max"] == 0.0, result
+    else:
+        assert any(n.startswith("blocks.") for n in seq["rel_wrong"]), result
+
+
+@pytest.mark.parametrize("case", ["nuc_tc_pp2_m4", "nuc_tc_pp2_m8", "nuc_ec_pp2_m4", "nuc_ec_pp2_m8"])
+def test_nucleus_v_schedules_equal_the_one_chunk_run(case):
+    """A MoE block on every stage: the overlapped pairs are coordinated at every layer; loads, bias and aux values included (the
+    token-choice router has them, the expert-choice router has no aux statistics)."""
+    result = _spawn(case)
+    assert result["coordinated"], "the vacuity check: some overlapped action was coordinated"
+    assert result["thr_vs_seq"]["grad_bitwise"] == [True] * 3 and all(
+        result["thr_vs_seq"].get("aux_bitwise", [True])
+    ), result
+    assert ("aux_bitwise" in result["thr_vs_seq"]) == (
+        "_tc_" in case
+    ), "the token-choice cases report their aux values"
+
+
+@pytest.mark.parametrize("case", ["nuc_tc_pp2_dense", "nuc_ec_pp2_dense"])
+def test_a_dense_only_stage_is_not_coordinated_and_changes_nothing(case):
+    """Stage 0 is the dense block alone: the overlapped pairs it takes part in have nothing to coordinate."""
+    result = _spawn(case)
+    assert result["thr_vs_seq"]["grad_bitwise"] == [True] * 3, result
+
+
+@pytest.mark.parametrize("case", ["nuc_tc_pp2_force", "nuc_ec_pp2_force"])
+def test_a_forced_interleave_of_the_two_threads_keeps_the_collectives_in_order(case):
+    """Seeded delays at random hook points of either thread, 20 patterns, bf16 autocast: the peers' collective logs are equal, the
+    values are the sequential run's bit for bit and nothing hangs."""
+    result = _spawn(case)
+    assert result["patterns"] == dpv_worker.PATTERNS and result["coordinated"]
+
+
+def test_a_chunk_without_a_gradient_is_a_failure_and_a_parameter_no_forward_reaches_is_not():
+    """The CPU worker's check of the gradients' arrival: a missing ``.grad`` fails whatever the reference run did (the two runs
+    would agree on a name set that lacks it), a parameter that a plain forward and backward does not reach is not a failure.
+    """
+    from tests.unit_tests.backends.diffusion.diffusers.distributed import dpv_worker
+
+    unused = {"blocks.0.attn.norm_added_q.weight"}
+    # (stage, with a grad, parameters, non-zero shards, non-empty shards, names without a grad)
+    ok = {
+        "coverage": [[(3, 29, 30, 29, 29, ["blocks.0.attn.norm_added_q.weight"])], [(3, 29, 30, 29, 29, [])]]
+    }
+    assert dpv_worker._coverage_findings("zbv", [{"coverage": ok["coverage"][:1]}], unused) == []
+    # the last stage chunk ends the step with a gradient on none of its parameters
+    none = [{"coverage": [[(3, 0, 30, 0, 0, [f"blocks.{i}.w" for i in range(30)])]]}]
+    found = dpv_worker._coverage_findings("zbv", none, unused)
+    assert found and found[0][0] == "grad_missing" and "0/30" in found[0][1], found
+    # one parameter short, and it is not the unused one
+    one = [{"coverage": [[(0, 29, 30, 29, 29, ["blocks.1.w"])]]}]
+    assert dpv_worker._coverage_findings("zbv", one, unused)[0][0] == "grad_missing"
+    # a gradient of zeros at step 0 is a failure too
+    zeros = [{"coverage": [[(0, 30, 30, 10, 30, [])]]}]
+    assert dpv_worker._coverage_findings("zbv", zeros, unused)[0][0] == "grad_zero"
