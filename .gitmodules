@@ -34,3 +34,6 @@
 	path = third_party/HunyuanWorld-Mirror-rocm
 	url = https://github.com/Tencent-Hunyuan/HunyuanWorld-Mirror.git
 	branch = main
+[submodule "third_party/DeepSpeed"]
+	path = third_party/DeepSpeed
+	url = https://github.com/deepspeedai/DeepSpeed.git
