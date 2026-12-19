@@ -540,11 +540,15 @@ class TestLinearFP4GPU:
         assert torch.equal(out_b, out + b)
 
     def test_compiled_matches_eager_without_graph_breaks(self):
-        torch._dynamo.reset()
         x, w = _x(M, K, seed=17), _x(N, K, seed=18, scale=K**-0.5)
         fn = functools.partial(mx.MXFP6LinearFunction.apply)
-        explanation = torch._dynamo.explain(fn)(x, w, None, mx.WGRAD_RETURN, True, "auto", ALL)
-        assert explanation.graph_break_count == 0, explanation.break_reasons
+        # Inputs without grad (an inference forward) and inputs that need grad (training: the autograd function's
+        # forward and backward are both traced).
+        for requires_grad in (False, True):
+            torch._dynamo.reset()
+            xx, ww = x.clone().requires_grad_(requires_grad), w.clone().requires_grad_(requires_grad)
+            explanation = torch._dynamo.explain(fn)(xx, ww, None, mx.WGRAD_RETURN, True, "auto", ALL)
+            assert explanation.graph_break_count == 0, (requires_grad, explanation.break_reasons)
 
         def run(f):
             xx, ww = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
@@ -621,3 +625,45 @@ class TestModulesFP4GPU:
         lin._mxfp6_fwd_fp4_healed = True
         healed_out, _ = lin(x)
         assert torch.equal(healed_out, fp6_out)
+
+    def test_backward_is_the_same_before_and_after_the_heal(self):
+        """The heal moves only the forward GEMM: with one upstream gradient, dgrad and wgrad equal bit for bit across
+        the MXFP6 forward, the MXFP4 forward and the healed forward, and the healed output equals the MXFP6 one.
+        """
+        config = _diffusion_config(
+            hidden_size=K,
+            ffn_hidden_size=1024,
+            add_bias_linear=True,
+            mxfp6_bwd_fp4_dgrad=True,
+            mxfp6_bwd_fp4_wgrad=True,
+            activation_func=functools.partial(F.gelu, approximate="tanh"),
+        )
+        lin = mx.MXFP6RowParallelLinear(
+            input_size=K,
+            output_size=N,
+            config=config,
+            init_method=torch.nn.init.xavier_uniform_,
+            bias=True,
+            input_is_parallel=True,
+            skip_bias_add=True,
+            is_expert=False,
+        ).cuda()
+        x, g = _x(M, K, seed=31), _x(M, N, seed=32)
+
+        def forward_backward():
+            xx = x.clone().requires_grad_(True)
+            lin.weight.grad = None
+            out, _ = lin(xx)
+            out.backward(g)
+            return out.detach(), xx.grad, lin.weight.grad.clone()
+
+        fp6_out, fp6_dgrad, fp6_wgrad = forward_backward()
+        lin._mxfp6_fwd_fp4 = True
+        fp4_out, fp4_dgrad, fp4_wgrad = forward_backward()
+        lin._mxfp6_fwd_fp4_healed = True
+        healed_out, healed_dgrad, healed_wgrad = forward_backward()
+
+        assert not torch.equal(fp4_out, fp6_out)  # the MXFP4 forward is a different forward
+        assert torch.equal(healed_out, fp6_out)
+        assert torch.equal(fp4_dgrad, fp6_dgrad) and torch.equal(healed_dgrad, fp6_dgrad)
+        assert torch.equal(fp4_wgrad, fp6_wgrad) and torch.equal(healed_wgrad, fp6_wgrad)

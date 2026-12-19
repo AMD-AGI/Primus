@@ -511,6 +511,29 @@ class TestFusedMLPForwardPreHooks:
         assert not any("hook" in event for event in events)
 
 
+class TestUnsupportedParallelism:
+    """The MXFP6 linears hold the whole weight on one device: tensor and sequence parallelism are refused when the
+    layer is built, before anything asks Primus-Turbo about the device."""
+
+    @staticmethod
+    def _module(monkeypatch, tensor_model_parallel_size=1, sequence_parallel=False):
+        monkeypatch.setattr(
+            mx, "check_mxfp6_support", lambda *args, **kwargs: pytest.fail("the device was queried")
+        )
+        return SimpleNamespace(
+            config=SimpleNamespace(tensor_model_parallel_size=tensor_model_parallel_size),
+            sequence_parallel=sequence_parallel,
+        )
+
+    def test_tensor_parallelism_is_refused(self, monkeypatch):
+        with pytest.raises(ValueError, match="requires tensor_model_parallel_size=1. Got 2"):
+            mx._init_mxfp6_linear(self._module(monkeypatch, tensor_model_parallel_size=2))
+
+    def test_sequence_parallelism_is_refused(self, monkeypatch):
+        with pytest.raises(ValueError, match="requires sequence_parallel=False"):
+            mx._init_mxfp6_linear(self._module(monkeypatch, sequence_parallel=True))
+
+
 class TestMegatronFSDP:
     """The fused main_grad paths need Megatron DDP: Megatron-FSDP resets ``grad_added_to_main_grad`` when it
     unshards a weight and then copies the placeholder gradient into ``main_grad``."""
@@ -1459,7 +1482,7 @@ class TestModulesGPU:
         _apply_linear(x, reference).backward(g)
         assert torch.equal(column.weight.main_grad, reference.grad)
 
-    def test_rejects_unaligned_features_and_tp(self):
+    def test_rejects_unaligned_features(self):
         with pytest.raises(ValueError, match="multiple of 256"):
             mx.MXFP6ColumnParallelLinear(
                 input_size=K,
