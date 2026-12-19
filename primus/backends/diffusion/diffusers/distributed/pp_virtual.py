@@ -447,8 +447,10 @@ class VirtualPipelineEngine(PipelineEngine):
             return super()._schedule_scope()
         from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
             COORDINATOR,
+            warn_if_stream_priority_ignored,
         )
 
+        warn_if_stream_priority_ignored()  # once per process: the overlap only overlaps where the HIP runtime honours stream priorities
         return COORDINATOR.install()
 
     def _static_chunk_metadata(self, micro, pm, ranks, device, n_stages: int) -> Dict[int, Dict[str, Any]]:
