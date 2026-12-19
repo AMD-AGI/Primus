@@ -134,9 +134,10 @@ def test_each_unwired_combination_with_two_chunks_is_a_setup_error(fresh_options
         _validate(pp_section=section)
 
 
-def test_zero_bubble_and_the_interleaved_name_are_not_schedule_values(fresh_options):
-    """Two chunks per rank are chosen by ``virtual_stages``; ``schedule`` stays ``1f1b`` or ``gpipe`` (no zbv / interleaved value)."""
-    for name in ("zbv", "interleaved", "zero_bubble", "interleaved_1f1b"):
+def test_the_interleaved_name_is_not_a_schedule_value(fresh_options):
+    """The interleaved 1F1B is ``schedule: 1f1b`` with ``virtual_stages: 2`` (no ``interleaved`` value); ``zbv`` and ``dualpipev`` are
+    schedule values (``test_pp_dualpipev_unit.py``)."""
+    for name in ("interleaved", "zero_bubble", "interleaved_1f1b"):
         options.load({"primus_diffusion_pp": {"virtual_stages": 2, "schedule": name}})
         with pytest.raises(ValueError, match="schedule must be one of"):
             PpConfig.from_options()

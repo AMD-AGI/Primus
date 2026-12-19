@@ -209,7 +209,7 @@ def check_layout_keys(cfg: Any, explicit_balance: bool = False) -> None:
     if _check_int("virtual_stages", 1 if vstages is None else vstages) not in VIRTUAL_STAGES:
         raise ValueError(
             f"{SECTION}.virtual_stages: {vstages} is not supported yet: {VIRTUAL_STAGES[0]} (one stage per rank) and "
-            f"{VIRTUAL_STAGES[1]} (interleaved 1F1B, two stages per rank) are accepted"
+            f"{VIRTUAL_STAGES[1]} (two stages per rank: interleaved 1F1B, zero-bubble V, DualPipeV) are accepted"
         )
     if balance not in BALANCE:
         raise ValueError(f"{SECTION}.balance must be one of {BALANCE}, got {balance!r}")
