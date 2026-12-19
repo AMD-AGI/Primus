@@ -13,6 +13,7 @@ from primus.backends.megatron.patches.args.rocm_arg_validation import (
     ALLOC_CONF_ENVS,
     validate_cross_entropy_exclusivity,
     validate_turbo_attention_backend,
+    validate_turbo_deepep_fp8_dispatch,
     validate_turbo_fp8_permute,
     validate_turbo_grouped_gemm_with_muon,
     validate_turbo_grouped_gemm_without_padding,
@@ -249,3 +250,57 @@ def test_expandable_segments_false_still_warns(captured_warnings, monkeypatch):
 def test_no_turbo_grouped_gemm_does_not_warn(captured_warnings, args):
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     assert captured_warnings == []
+
+
+def _fp8_dispatch_args(**overrides):
+    values = dict(
+        turbo_deepep_fp8_dispatch=True,
+        enable_primus_turbo=True,
+        use_turbo_deepep=True,
+        use_turbo_grouped_gemm=True,
+        turbo_grouped_gemm_without_padding=True,
+        turbo_fused_grouped_gemm=False,
+        turbo_fp8_permute=False,
+        fp8="hybrid",
+        fp8_recipe="tensorwise",
+    )
+    return SimpleNamespace(**{**values, **overrides})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"turbo_grouped_gemm_without_padding": False, "turbo_fused_grouped_gemm": True},
+        {"fine_grained_activation_offloading": True, "offload_modules": ["moe_act"]},
+        {"recompute_granularity": "selective", "recompute_modules": ["mlp"]},
+    ],
+)
+def test_turbo_deepep_fp8_dispatch_accepts_unpadded_or_fused_experts(overrides):
+    validate_turbo_deepep_fp8_dispatch(_fp8_dispatch_args(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"use_turbo_deepep": False}, "requires use_turbo_deepep"),
+        ({"use_turbo_grouped_gemm": False}, "requires use_turbo_grouped_gemm"),
+        ({"turbo_grouped_gemm_without_padding": False}, "Fp8Padding"),
+        ({"turbo_fp8_permute": True}, "turbo_fp8_permute=False"),
+        ({"fp8": None}, "requires fp8"),
+        ({"fp8_recipe": "blockwise"}, "fp8_recipe=tensorwise"),
+        ({"fp8_recipe": "mxfp8"}, "fp8_recipe=tensorwise"),
+        ({"fp8_recipe": "delayed"}, "fp8_recipe=tensorwise"),
+        ({"enable_primus_turbo": False}, "requires enable_primus_turbo"),
+        ({"recompute_granularity": "selective", "recompute_modules": ["moe_act"]}, "recompute of moe_act"),
+        ({"moe_router_padding_for_quantization": True}, "moe_router_padding_for_quantization"),
+        ({"moe_apply_probs_on_input": True}, "moe_apply_probs_on_input"),
+        (
+            {"fine_grained_activation_offloading": True, "offload_modules": ["expert_fc1"]},
+            "offload of expert_fc1",
+        ),
+    ],
+)
+def test_turbo_deepep_fp8_dispatch_rejects_unsupported_config(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        validate_turbo_deepep_fp8_dispatch(_fp8_dispatch_args(**overrides))

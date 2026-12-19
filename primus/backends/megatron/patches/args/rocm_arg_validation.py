@@ -233,6 +233,53 @@ def validate_turbo_attention_backend(args) -> None:
             raise ValueError(f"turbo_attention_backend=xattention requires {required}=True.")
 
 
+def validate_turbo_deepep_fp8_dispatch(args) -> None:
+    """The FP8 dispatch hands the experts a grouped FP8 tensor: only Turbo's FP8 grouped GEMM
+    (unpadded) or fused grouped MLP take it, and only under one tensorwise scale. Whatever else
+    would read or rewrite the experts' input as a BF16 tensor is refused."""
+    option = "turbo_deepep_fp8_dispatch"
+    if not getattr(args, option, False):
+        return
+    for required in ("enable_primus_turbo", "use_turbo_deepep", "use_turbo_grouped_gemm"):
+        if not getattr(args, required, False):
+            raise ValueError(f"{option}=True requires {required}=True.")
+    # Without FP8 tensorwise the dispatcher would keep the BF16 dispatch and say nothing.
+    if not getattr(args, "fp8", None):
+        raise ValueError(f"{option}=True requires fp8 (with fp8_recipe=tensorwise).")
+    if getattr(args, "fp8_recipe", None) != "tensorwise":
+        raise ValueError(
+            f"{option}=True requires fp8_recipe=tensorwise, got {getattr(args, 'fp8_recipe', None)!r}."
+        )
+    if not (
+        getattr(args, "turbo_grouped_gemm_without_padding", False)
+        or getattr(args, "turbo_fused_grouped_gemm", False)
+    ):
+        raise ValueError(
+            f"{option}=True requires turbo_grouped_gemm_without_padding=True or turbo_fused_grouped_gemm=True "
+            "(TE's Fp8Padding cannot pad FP8 rows)."
+        )
+    if getattr(args, "turbo_fp8_permute", False):
+        raise ValueError(f"{option}=True replaces turbo_fp8_permute's forward; set turbo_fp8_permute=False.")
+    # Padded expert groups (pad_multiple > 0) take a permute path no GPU test covers yet; the
+    # sync-free MoE stages turn this on with FP8.
+    if getattr(args, "moe_router_padding_for_quantization", False):
+        raise ValueError(
+            f"{option}=True does not support moe_router_padding_for_quantization (padded expert groups), "
+            "which turbo_sync_free_moe_stage >= 1 turns on with FP8."
+        )
+    # These multiply or offload the experts' input as a BF16 tensor; it is an FP8 QuantizedTensor here.
+    if getattr(args, "moe_apply_probs_on_input", False):
+        raise ValueError(f"{option}=True does not support moe_apply_probs_on_input.")
+    if getattr(args, "fine_grained_activation_offloading", False) and "expert_fc1" in (
+        getattr(args, "offload_modules", None) or []
+    ):
+        raise ValueError(f"{option}=True does not support offload of expert_fc1.")
+    # As for turbo_fp8_permute: the experts' activation recompute (CheckpointWithoutOutput) has not run with it.
+    recompute_modules = getattr(args, "recompute_modules", None) or []
+    if getattr(args, "recompute_granularity", None) == "selective" and "moe_act" in recompute_modules:
+        raise ValueError(f"{option}=True does not support recompute of moe_act.")
+
+
 def validate_mxfp8_on_gfx1250(args) -> None:
     """MXFP8 on gfx1250 runs through Primus-Turbo only: TransformerEngine's MXFP8 recipe does not run there, so
     Primus keeps its autocast off (``fp8_utils.get_fp8_context``). Refuses the cases that are wrong from the
@@ -422,6 +469,7 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
     validate_turbo_attention_backend(args)
+    validate_turbo_deepep_fp8_dispatch(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
     validate_mxfp8_on_gfx1250(args)
