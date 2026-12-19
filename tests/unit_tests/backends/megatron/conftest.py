@@ -90,9 +90,7 @@ def _is_mxfp6_supported():
     if not torch.cuda.is_available():
         return False
     try:
-        from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
-            check_mxfp6_support,
-        )
+        from primus_turbo.pytorch.core.low_precision import check_mxfp6_support
 
         supported, _ = check_mxfp6_support()
         return supported

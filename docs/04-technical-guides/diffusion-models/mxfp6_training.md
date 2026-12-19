@@ -13,8 +13,9 @@ Example recipe: `examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon
 
 - **Hardware:** gfx950 (MI355X). The layers check Turbo's `check_mxfp6_support()` when they are built.
 - **Primus-Turbo** with the MXFP6 op layer (`primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl`,
-  `primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl`). On an older Turbo the module still imports,
-  and building an MXFP6 layer raises with the import error.
+  `primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl`, `check_mxfp6_support`) and the `FLYDSL_HYBRID`
+  backend: the `PRIMUS_TURBO_COMMIT` of `.github/workflows/ci.yaml`, or newer. A release image that predates it has
+  none of these: the module still imports there, and building an MXFP6 layer raises with the import error.
 - **Model settings:** `transformer_impl: local`, `tensor_model_parallel_size: 1`, `sequence_parallel: false`.
   Every GEMM dimension (M, N, K of each linear) must be a multiple of 256: N and K are checked when a layer is
   built, M (the token count) by Turbo at the first forward.

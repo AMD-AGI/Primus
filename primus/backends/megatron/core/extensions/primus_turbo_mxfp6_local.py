@@ -108,7 +108,11 @@ from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity
 
 try:  # Primus-Turbo's MXFP6 op layer
-    from primus_turbo.pytorch.core.low_precision import Float6QuantConfig, Format
+    from primus_turbo.pytorch.core.low_precision import (
+        Float6QuantConfig,
+        Format,
+        check_mxfp6_support,
+    )
     from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
         gemm_fp6_impl,
         gemm_fp6_out_impl,
@@ -117,7 +121,6 @@ try:  # Primus-Turbo's MXFP6 op layer
     )
     from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
         MXFP6Prologue,
-        check_mxfp6_support,
         quantize_mxfp6_dual,
         quantize_mxfp6_fused_dual,
         quantize_mxfp6_row,
