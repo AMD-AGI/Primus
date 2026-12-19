@@ -41,7 +41,7 @@ the default rule, unchanged.
 | `build` | `auto`, `meta`, `full` | `auto` | How a rank builds its model. `meta` (and `auto`, when the model and checkpoint allow it): the model is built on the `meta` device, the build hooks and the pipeline trim run on it, and only the stage's own parameters are allocated and filled afterwards, so a rank never holds the whole model (host or device). Random init is seeded per module name (and per global expert), so the weights are the same for every pipeline degree, split and expert-parallel degree; a pretrained load reads only the owned tensors of a local safetensors directory (and, for expert weights, the rank's rows and columns). A hub id that is in the local Hugging Face cache counts as a local directory. `auto` builds in full (with a warning) for any other hub id or a `.bin` checkpoint, `meta` refuses them. `full` is the whole-model build followed by the trim. Without pipeline parallelism the default build is unchanged (Nucleus keeps its legacy random init); an explicit `build: meta` at `pp_size: 1` opts into the same seeded per-module init, so a `pp_size: 1` run and a `pp_size: N` run can start from identical weights. Wan takes `model.config.arch` + `seed` for a random-init model; the Wan 2.2 A14B class builds in full. |
 | `virtual_stages` | `1`, `2` | `1` | Model chunks per rank. `1` is one stage per rank (the engine above). `2` cuts the blocks into `2 x pp_size` stages: with `schedule: 1f1b` they are placed looped (stage `s` on rank `s % pp_size`, so every rank holds two chunks) and run under torch's interleaved 1F1B (see "Two chunks per rank"); with `schedule: zbv` or `dualpipev` they are placed as a V (see "Zero-bubble V and DualPipeV"). Any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
 | `schedule` | `1f1b`, `gpipe`, `zbv`, `dualpipev` | `1f1b` | The pipeline schedule. `zbv` (torch's `ScheduleZBVZeroBubble`) and `dualpipev` (torch's `ScheduleDualPipeV`) need `virtual_stages: 2`; with `virtual_stages: 2`, `1f1b` is the interleaved 1F1B and `gpipe` is refused. |
-| `overlap` | `sequential`, `threaded` | `sequential` | Only with `schedule: dualpipev`: how its overlapped forward-and-backward actions run. `sequential` is torch's own execution (the forward, then the backward). `threaded` runs the forward on the schedule thread and the backward on a second thread, with hooks around the expert-parallel all-to-alls that keep at most one thread inside a collective (see "Zero-bubble V and DualPipeV"). Setting it with another schedule is refused. |
+| `overlap` | `sequential`, `threaded` | `sequential` | Only with `schedule: dualpipev`: how its overlapped forward-and-backward actions run. `sequential` is torch's own execution (the forward, then the backward). `threaded` runs the forward on the schedule thread and the backward on a second thread, with hooks around the expert-parallel all-to-alls that keep at most one thread inside a collective (see "Zero-bubble V and DualPipeV"). On a GPU it needs the HIP runtime to honour stream priorities (see "Stream priority and hardware queues"). Setting it with another schedule is refused. |
 | `defer_wgrad` | `false`, `true` | `false` | Only with `schedule: zbv` or `dualpipev` and `primus_diffusion_moe.expert_backend: grouped_mm`: the experts' weight gradient is computed in the `W` step instead of inside the grouped GEMM's backward (see "Deferred expert weight gradients"). With it off the V schedules refuse `grouped_mm`. Refused without `grouped_mm`, with another schedule, and without pipeline parallelism. |
 
 ```yaml
@@ -365,7 +365,7 @@ accumulation of bf16 weight gradients into the expert-parallel `DTensor` paramet
 masters with a bf16 compute dtype; the bf16 gathers above are not bitwise against 1F1B), and the memory the deferred tasks hold from the
 input backward to the `W` step.
 
-No GPU run is recorded here. What a CPU run cannot show, and the GPU A/B has to: that the all-to-all runs on the process group's
+No timed GPU run of the V schedules is recorded here (the profiled diagnostic launches of "Stream priority and hardware queues" are the only GPU evidence for them). What a CPU run cannot show, and the GPU A/B has to: that the all-to-all runs on the process group's
 stream and not on the compute stream (the earlier profile showed the synchronous call on the compute stream, so confirm it with a trace
 of the asynchronous one); that the waits are stream waits and not host waits; that the collective really overlaps the other thread's
 kernels (the collective starts after the event recorded before the hook's barrier, not after the other thread's kernels; confirm it
@@ -373,11 +373,49 @@ from the trace: the collective's start must not wait for the same window's exper
 the process groups' streams are different streams (the issue and side streams come from the high-priority pool and c10d takes the
 process groups' streams from the default-priority pool, but the high-priority pool is shared too: FSDP2 takes three streams per root from
 it, and c10d does under `TORCH_NCCL_HIGH_PRIORITY=1`; each pool has 32 streams per priority, handed out round-robin, so a collision takes
-more than 32 high-priority streams on the device, about 8 here, and the trace's stream ids show it; torch has no private stream that is
-not a pool member); that the count read's side stream and its wait on the exchange's own
+more than 32 high-priority streams on the device, about 8 here, and the trace shows it, by the hardware queue of each GPU event and not by the
+stream id alone (see "Stream priority and hardware queues"); torch has no private stream that is not a pool member); that the count read's side stream and its wait on the exchange's own
 end event order correctly against the count produced on the compute stream; allocator behaviour with tensors allocated on the issue
 stream and used on the compute stream (`record_stream`) and with the inputs the process group stashes; that the sync-free count
 leaves no host synchronisation before the hook `A`; and the backward thread's device and stream adoption.
+
+### Stream priority and hardware queues (`overlap: threaded` on a GPU)
+
+The threaded overlap overlaps only if the compute stream and the streams of the expert-parallel all-to-alls (and of the pipeline's send and
+receive) run on different hardware queues. That is decided by the HIP runtime, not by this backend. The Primus runner exports
+`TORCH_NCCL_HIGH_PRIORITY=1` and `GPU_MAX_HW_QUEUES=2`. The HIP runtime variable `DEBUG_HIP_IGNORE_STREAM_PRIORITY` decides whether stream
+priorities count: its default changed in HIP 7.17 from honouring them to ignoring them, so every stream then draws from one pool of
+`GPU_MAX_HW_QUEUES` queues, and the compute stream can end up on the queue that a high-priority stream (the all-to-all's) holds. With the
+variable set to `0` the runtime keeps a queue pool per priority.
+
+So with `overlap: threaded`, set it in the run YAML's top-level `env:` block (the Primus runtime exports that block before any backend or
+device work). It is an existing HIP variable, not a Primus option, and Primus adds no option for it:
+
+```yaml
+env:
+  DEBUG_HIP_IGNORE_STREAM_PRIORITY: "0"
+```
+
+- Keep the runner's default of 2 hardware queues: do not set `GPU_MAX_HW_QUEUES` for this. In the diagnostic launches below the priority
+  setting alone took the all-to-all kernels off the compute queue; a larger count is not needed for that, and 8 is not recommended (the
+  launches with 8 queues showed longer compute kernels).
+- It is a `DEBUG_` variable of the HIP runtime, not a supported interface, and its default has already changed once. After an image or ROCm
+  change, check the placement again (below) before relying on it.
+- It is process-wide: it applies to every stream of the process, FSDP's and those of the other schedules included. It was only checked with
+  this schedule.
+- With `overlap: threaded` on a ROCm device and the variable unset or not `0`, the engine logs one warning on rank 0, at the first
+  step. It is a warning, not a refusal: the run is correct either way, and `overlap: sequential` and the other schedules never log it.
+
+Reading the placement. A profiled step shows it, but the stream id is only a label (with the setting, the kernels of one stream id ran on
+two different queues). Read the `hsa_queue` argument of each GPU event of the trace (kernels and memory copies): no all-to-all kernel and no token-choice count-read copy (the small
+device-to-host copy of the exchanged counts) on the compute kernels' queue, no count-read copy on a queue the pipeline's send and receive
+kernels use, and part of the all-to-all time running under compute kernels, on every pipeline rank.
+
+What was measured (diagnostic launches, one profiled step each, a PP 2 x EP 4 x FSDP 4 Nucleus-Image MoE proxy on 8 GPUs; no speed claim is made
+here): with the variable unset the all-to-all kernels of pipeline rank 0 ran on the compute queue and none of their time ran under compute
+kernels, at 2 queues and at 8; with the variable set to `0` they ran on queues of their own and part of their time ran under compute kernels
+on both pipeline ranks. One placement item still failed with the setting at 2 queues: on pipeline rank 0 the count-read copies were on a queue
+that some of the pipeline's send and receive kernels also use.
 
 ## Refusals (at setup)
 
@@ -404,6 +442,8 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | The trainer's slice run (`primus_diffusion_pp.virtual`, pp 2 x shard 2 real pipeline, tiny Wan and token-choice Nucleus MoE at EP 1 and 2, with and without activation checkpointing): gradient shards, losses, token-choice statistics, bias and every parameter after the optimizer step bitwise equal to the real rank's at every step of a 3-step run (each step replays the real step with its number); per-action records of both | tested on CPU (gloo) |
 | Zero-bubble V and DualPipeV (sequential and threaded overlap) against the one-chunk engine (tiny Wan pp 2 and 4; token-choice and expert-choice Nucleus, EP 2): action lists; step 0: losses, gradients and aux values bitwise; loads and bias bitwise at every step; later steps and the parameters within 1e-6 where the clip is active (the clip norm's partial sums regroup), bitwise at every step without a clip (the reported clip norm itself within 1e-6); threaded bitwise equal to sequential; forced interleave of the two threads (20 seeded delay patterns, bf16 autocast) | tested on CPU (gloo) |
 | Asynchronous all-to-alls of the threaded overlap: values bitwise equal to the sequential run (also with the deferred completion), no asynchronous call on the default path, each wait right after the next hook point, the count read waiting for its own exchange, the issue stream's call order (ready event before the barrier, copy, buffer and issue inside the stream that waits for it), the sync-free expert counts, the stale-state drop (call order with a stand-in accelerator) | tested on CPU (gloo); streams, events and real overlap: GPU validation pending |
+| The stream-priority warning of the threaded overlap: logged once per process, on rank 0, on a ROCm device with `DEBUG_HIP_IGNORE_STREAM_PRIORITY` unset or not `0`; never with `0`, off ROCm, with `overlap: sequential` or with another schedule | tested on CPU (the device check is a seam) |
+| Queue placement of the all-to-alls, the count reads and the compute kernels of a profiled threaded DualPipeV step, with the variable unset and set to `0` (Nucleus-Image MoE proxy, PP 2 x EP 4 x FSDP 4, 8 GPUs) | run on GPU (diagnostic launches, one profiled step each; no speed claim) |
 | Deferred expert weight gradients (`defer_wgrad`) with a stand-in of Turbo's grouped GEMM that carries its leaf check: bitwise equal to the immediate gradients (one-process `DTensor` test; pp 2 x EP 2 `zbv` and `dualpipev` against the one-chunk run), every task run (`pushed == ran + discarded`) at `REDUCE_GRAD`; the real Turbo grouped GEMM and bf16 accumulation into the expert-parallel parameters of FSDP2 are not covered | tested on CPU (gloo); GPU validation pending |
 | Resharded chunks under the V schedules (`reshard_after_forward: true`, `reshard_root_after_forward: true`; refused; tiny Wan pp 2, refusal switched off in the test): the gradient comparison against the one-chunk engine fails where the presence check passes | tested on CPU (gloo) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
