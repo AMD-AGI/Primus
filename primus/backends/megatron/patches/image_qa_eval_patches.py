@@ -28,6 +28,7 @@ null: none).
 """
 
 import os
+import time
 
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
@@ -126,6 +127,7 @@ def patch_image_qa_generation_eval(ctx: PatchContext):
                 chunk.train()
             return result
         out_dir = getattr(args, "sft_eval_predictions_dir", None)
+        t0 = time.perf_counter()
         res = generate_and_score(
             model,
             state["dataset"],
@@ -142,7 +144,8 @@ def patch_image_qa_generation_eval(ctx: PatchContext):
         state["accuracy"] = res["accuracy"]
         log_rank_0(
             f"[image_qa eval] iteration {iteration}: TextVQA accuracy {res['accuracy']:.4f} over "
-            f"{res['samples']} samples ({res['steps']} decoding steps)"
+            f"{res['samples']} samples ({res['steps']} decoding steps, {res['micro_batches']} forward "
+            f"micro-batches per rank, {time.perf_counter() - t0:.1f} s)"
         )
         return result
 
