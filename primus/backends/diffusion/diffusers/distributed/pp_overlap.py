@@ -11,8 +11,10 @@
 # schedule thread and unblocks the other one (TorchTitan's backward thread loses its exception); the hooks are in the graph only
 # while the engine's step has installed them; the backward thread's skip of its first hook is a flag of its own (a race of TorchTitan's
 # layer count, found by the forced-interleave test); the FSDP unshard waits of both stages happen before the backward thread starts;
-# a test-only perturbation seam (``HookCoordinator.perturb``), the device and stream selection of the backward thread and its autocast
-# state and grad mode (copied from the schedule thread) are added.
+# the device and stream selection of the backward thread and its autocast state and grad mode (copied from the schedule thread) are
+# added, and so are the asynchronous all-to-alls of the expert-parallel dispatch, issued on a stream of their own that waits only for the
+# point before the hook's barrier, with their waits at the next hook point and the side-stream host read of the token-choice count
+# exchange (TorchTitan relies on its collectives being asynchronous already).
 #
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
@@ -64,6 +66,29 @@ releases one thread to communicate and the other to compute. At most one thread 
 so every expert-parallel rank issues its collectives in the same order whatever the relative speed of the threads. The coordination covers the
 smaller of the two stages' MoE layer counts and then switches itself off; a stage without a MoE layer is not coordinated at all.
 
+Asynchronous all-to-alls. Under the coordinator (the hooks are in the graph) the dispatch and the combine all-to-alls, in
+the forward and in the backward, are issued with ``async_op=True`` (:class:`ep._OverlappedEqualSplitAllToAll`,
+:class:`ep_token_choice._OverlappedSplitAllToAll`) and recorded with :meth:`HookCoordinator.submit`; the thread waits for them
+(:meth:`HookCoordinator.wait_pending`) right after the **next** hook it passes, that is, after the barrier of that hook, once the other thread's
+compute of the same window has been enqueued::
+
+    forward   A  [issue dispatch]  B  wait  [experts]  C  [issue combine]  D  wait
+    backward  D' [issue combine backward]  C' wait  [experts backward]  B' [issue dispatch backward]  A' wait
+
+so on an accelerator the collective runs on the process group's own stream while the other thread's kernels run on the compute stream,
+and the compute stream waits for the collective only where the data is first needed (``Work.wait`` blocks the thread's current stream,
+not the host). Which stream the collective waits for at its start matters as much: c10d makes the group's stream wait for an event
+recorded on the *issuing thread's current stream*, which is the compute stream both threads share, so a collective issued on it could
+not start before every kernel queued there at the moment of the issue, the other thread's kernels of the same window included. So
+every hook point records an event on the compute stream **before** its barrier (:meth:`HookCoordinator.mark_ready`: the other thread
+has queued nothing of the new window yet, only what both threads queued before it), and the collective is issued on a stream of its
+own (:meth:`HookCoordinator.issue_scope`) that waits only for that event; the contiguous copy of the input and the output buffer are
+made there too (the buffer is recorded on the compute stream, which reads it later). The input of a hooked collective is the hook's own
+output, produced before the event. The token-choice count exchange is issued the same way and its host read (:func:`read_after`) waits
+for that exchange alone, on a side stream. Everything that is not under the coordinator (no overlap, ``overlap: sequential``, a forward outside a threaded step) takes the synchronous
+path unchanged: the overlapped autograd functions are separate classes that only the hooked call sites select.
+What a CPU run cannot show (streams, events, whether the collective really overlaps) is listed in the guide.
+
 Why the forward stays on the schedule thread: the engine's autocast state is thread-local, and so is the grad mode; the forward needs
 the engine's. The backward thread is given the same state (the autocast of the schedule thread's device type and its grad mode, and
 the schedule thread's device and stream): autograd replays the dtypes the forward recorded, but the backward ops that autograd
@@ -88,6 +113,49 @@ import torch
 BACKWARD_THREAD_NAME = "primus-dualpipev-backward"
 
 
+class _ThreadState:
+    """What the coordinator keeps for one thread: its in-flight asynchronous collectives and the event of its last hook point."""
+
+    __slots__ = ("items", "ready")
+
+    def __init__(self) -> None:
+        self.items: list = []  #: ``[(work, kept tensors)]``, oldest first
+        self.ready: Any = None  #: the event ``mark_ready`` recorded before the thread's last barrier
+
+
+class _IssueScope:
+    """What :meth:`HookCoordinator.issue_scope` yields: the copy of a collective's input and the allocation of its output buffer on the
+    issue stream."""
+
+    def __init__(self, compute: Any, issue: Any = None) -> None:
+        self.compute = compute  #: the compute stream that reads the buffer after the collective's wait (``None`` on the CPU)
+        self.issue = issue  #: the issue stream the copy runs on (``None`` on the CPU)
+
+    def contiguous(self, x: torch.Tensor) -> torch.Tensor:
+        """``x.contiguous()``. A copy is a kernel on the issue stream that reads a tensor the compute stream allocated: the use is
+        recorded on the issue stream, so that the allocator does not hand the block to a compute kernel (once ``x`` is released) before
+        the copy has run. The copy itself is allocated on the issue stream and released after the compute stream's wait for the
+        collective (c10d lets go of its stash at ``Work.wait``, which orders the compute stream only), so it is recorded on the compute
+        stream too: the issue stream's next allocation, the other thread's copy of the next window included, cannot reuse the block
+        before the compute stream is past that wait. A contiguous ``x`` is passed to the collective as it is (c10d keeps it until the wait).
+        """
+        if self.issue is not None and not x.is_contiguous():
+            _record_stream(x, self.issue)
+        y = x.contiguous()
+        if y is not x and self.compute is not None:
+            _record_stream(y, self.compute)
+        return y
+
+    def empty(self, shape: Any, like: torch.Tensor) -> torch.Tensor:
+        """``torch.empty(shape)`` of ``like``'s dtype and device. On an accelerator it is allocated on the issue stream, whose pool no
+        kernel of the other thread is queued against, and recorded on the compute stream, so that the allocator keeps the block from
+        the issue stream's next use until the compute stream's kernels that read it have run."""
+        out = torch.empty(shape, dtype=like.dtype, device=like.device)
+        if self.compute is not None:
+            _record_stream(out, self.compute)
+        return out
+
+
 class HookCoordinator:
     """The hook points' shared state. One process-wide instance, :data:`COORDINATOR`."""
 
@@ -100,31 +168,43 @@ class HookCoordinator:
         self._backward_started = (
             False  #: the backward thread has passed its first (unpaired) hook (backward thread only)
         )
-        #: test-only seam: ``perturb(role, hook, index)`` is called at every hook of either thread (``role`` is ``"forward"`` or
-        #: ``"backward"``, ``hook`` is ``"A"``..``"D"``, ``index`` the ordinal of the hook on its thread in the action) before the
-        #: barrier; a test uses it to delay one thread at a seeded set of points. ``None`` in production.
-        self.perturb: Optional[Callable[[str, str, int], None]] = None
-        self._seen: Dict[str, int] = {"forward": 0, "backward": 0}
+        self._local = threading.local()  #: each thread's :class:`_ThreadState`
+        self._states: list = []  #: ``(thread, state)``; all empty at the start and at the end of a step
+        self._in_flight = 0  #: all threads' in-flight asynchronous collectives (a step must end with none)
+        self._flight_lock = threading.Lock()
 
     # ------------------------------------------------------------------ the step
     @contextlib.contextmanager
     def install(self):
-        """Put the hooks in the graph for the duration of the block (a schedule step)."""
+        """Put the hooks in the graph for the duration of the block (a schedule step). The in-flight state of every thread is dropped on
+        entry (what a failed earlier step left on a thread that outlives it, such as autograd's device thread) and on exit.
+        """
         if self.installed:
             raise RuntimeError("the DualPipeV overlap hooks are already installed")
         self.installed = True
+        self._drop_state()
         try:
             yield self
+            self.assert_no_pending()
         finally:
+            self._drop_state()
             self.disable()
             self.installed = False
+
+    def _drop_state(self) -> None:
+        """Forget the in-flight collectives and the ready events of every thread (not waited for: only a failed step leaves any)."""
+        with self._flight_lock:
+            for _, state in self._states:
+                state.items.clear()
+                state.ready = None
+            self._states[:] = [(t, state) for t, state in self._states if t.is_alive()]
+            self._in_flight = 0
 
     # ------------------------------------------------------------------ one OVERLAP_F_B action
     def enable(self, num_layers: int) -> None:
         """Coordinate the two threads of one action over ``num_layers`` MoE layers (nothing to coordinate for ``num_layers <= 0``)."""
         self._cycle_count = 0
         self._backward_started = False
-        self._seen = {"forward": 0, "backward": 0}
         if num_layers <= 0:
             self._enabled = False
             return
@@ -142,6 +222,82 @@ class HookCoordinator:
     def enabled(self) -> bool:
         return self._enabled
 
+    # ------------------------------------------------------------------ asynchronous collectives
+    def _state(self) -> "_ThreadState":
+        state = getattr(self._local, "state", None)
+        if state is None:
+            state = self._local.state = _ThreadState()
+            with self._flight_lock:
+                self._states.append((threading.current_thread(), state))
+        return state
+
+    def pending(self) -> list:
+        """The calling thread's in-flight asynchronous collectives, ``[(work, kept tensors)]``, oldest first."""
+        return self._state().items
+
+    def mark_ready(self, device: torch.device) -> None:
+        """On an accelerator: record an event on the calling thread's current stream, the point the collectives this thread issues after
+        the hook point it is passing have to wait for (:meth:`issue_scope`). Called **before** the hook's barrier: the other thread has
+        queued nothing of the new window yet, so the collective does not wait for it. Nothing on the CPU (no streams).
+        """
+        if not _on_accelerator(device):
+            return
+        module = _accelerator(device)
+        event = module.Event()
+        event.record(module.current_stream(device))
+        self._state().ready = event
+
+    @contextlib.contextmanager
+    def issue_scope(self, device: torch.device):
+        """The block in which an overlapped collective is issued: on an accelerator the calling thread's current stream is a stream of
+        its own (:func:`_own_stream`) that first waits for the event :meth:`mark_ready` recorded before the thread's last barrier, and
+        for nothing else. c10d makes the process group's stream wait for an event recorded on the issuing thread's current stream, and
+        on the compute stream that includes every kernel the other thread has queued by then (its whole expert compute of the same
+        window, for the token-choice dispatch). Issue the ``.contiguous()`` copy (:meth:`_IssueScope.contiguous`), the output allocation (:meth:`_IssueScope.empty`) and
+        the collective inside. A thread that has passed no hook point yet gets an event now (correct, and as serial as the compute
+        stream). On the CPU there are no streams: nothing changes."""
+        if not _on_accelerator(device):
+            yield _IssueScope(None)
+            return
+        module = _accelerator(device)
+        compute = module.current_stream(device)
+        state = self._state()
+        ready = state.ready
+        if ready is None:
+            ready = module.Event()
+            ready.record(compute)
+        issue = _own_stream(module, device, "issue")
+        with module.stream(issue):
+            issue.wait_event(ready)
+            yield _IssueScope(compute, issue)
+
+    def submit(self, work: Any, *keep: torch.Tensor) -> None:
+        """Record ``work`` (a collective the calling thread has just issued with ``async_op=True``) as in flight. The next hook point
+        this thread passes waits for it (:meth:`wait_pending`), after its barrier. ``keep`` are the tensors the collective reads and
+        writes: they are held until then, whatever the process group does with them."""
+        self.pending().append((work, keep))
+        with self._flight_lock:
+            self._in_flight += 1
+
+    def wait_pending(self) -> None:
+        """Wait for every collective the calling thread has in flight (``Work.wait``: on an accelerator the thread's current stream waits
+        for the collective's end event, the host does not block)."""
+        items = self.pending()
+        while items:
+            work, keep = items.pop(0)
+            with self._flight_lock:
+                self._in_flight -= 1
+            work.wait()
+            del keep
+
+    def assert_no_pending(self) -> None:
+        """A step ends with no collective in flight on any thread: an un-waited one would hand its result to the next reader unfinished."""
+        if self._in_flight:
+            raise RuntimeError(
+                f"{self._in_flight} asynchronous all-to-all(s) were not waited for by a hook point: every overlapped "
+                "all-to-all must be followed by a sync_hook"
+            )
+
     def _wait(self) -> None:
         if not self._enabled:
             return
@@ -151,12 +307,6 @@ class HookCoordinator:
             pass  # the coordination ended (the smaller stage has no more layers) or the other thread failed
 
     # ------------------------------------------------------------------ the two sides of a hook
-    def _note(self, role: str, hook: str) -> None:
-        if self.perturb is not None and self._enabled:
-            index = self._seen[role]
-            self._seen[role] = index + 1
-            self.perturb(role, hook, index)
-
     def forward_hook(self, hook: str) -> None:
         if self._enabled and hook == "D":
             # the end of a MoE layer's forward: the last one of the coordinated layers is not paired (nothing follows it)
@@ -164,7 +314,6 @@ class HookCoordinator:
             if self._cycle_count >= self._num_layers:
                 self.disable()
                 return
-        self._note("forward", hook)
         self._wait()
 
     def backward_hook(self, hook: str) -> None:
@@ -176,7 +325,6 @@ class HookCoordinator:
             self._backward_started = True
             return
         self._backward_started = True
-        self._note("backward", hook)
         self._wait()
 
 
@@ -190,14 +338,19 @@ class _SyncHook(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, hook: str) -> torch.Tensor:
         ctx.hook = hook
+        # before the barrier: the point the collectives issued after it wait for (and no later)
+        COORDINATOR.mark_ready(x.device)
         COORDINATOR.forward_hook(hook)
+        COORDINATOR.wait_pending()  # the all-to-all this thread issued before this hook: waited for after the hook, not before it
         # not ``x`` itself: autograd would return a view of it, and FSDP2 warns about a wrapped module that returns a view
         # (the experts are FSDP units); the detached alias shares the storage and the version counter
         return x.detach()
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
+        COORDINATOR.mark_ready(grad_output.device)
         COORDINATOR.backward_hook(ctx.hook)
+        COORDINATOR.wait_pending()
         return grad_output, None
 
 
@@ -219,6 +372,63 @@ def count_hooked_layers(module: torch.nn.Module) -> int:
         and getattr(m, "_ep_group", None) is not None
         and getattr(m, "_ep_size", 1) > 1
     )
+
+
+# --------------------------------------------------------------------------------------------- the host read of the count exchange
+
+_OWN_STREAMS: Dict[Any, Any] = {}
+_OWN_LOCK = threading.Lock()
+
+
+def _on_accelerator(device: torch.device) -> bool:
+    """Whether ``device`` has streams (a seam: the CPU test of the call sequence makes a CPU tensor an accelerator one)."""
+    return device.type != "cpu"
+
+
+def _accelerator(device: torch.device) -> Any:
+    """``torch.cuda`` (also on ROCm) for an accelerator device; a seam for the CPU test of the call sequence."""
+    return getattr(torch, device.type)
+
+
+def _record_stream(tensor: torch.Tensor, stream: Any) -> None:
+    """``tensor.record_stream(stream)`` (a seam for the CPU test of the call sequence)."""
+    tensor.record_stream(stream)
+
+
+def _own_stream(module: Any, device: torch.device, role: str) -> Any:
+    """The stream of ``role`` (``"issue"``: the overlapped collectives' ready-event wait and copies; ``"side"``: the count exchange's
+    host reads) on ``device``, one per device and role, shared by both threads. High priority: torch's default-priority stream pool is
+    the one c10d takes the process groups' streams from (round-robin), so a default-priority stream could be the very stream of a
+    collective; torch has no API for a stream that is no pool member. The high-priority pool is shared too: FSDP2 takes three streams
+    per root from it, and c10d does under ``TORCH_NCCL_HIGH_PRIORITY=1``. Each pool has 32 streams per priority, handed out round-robin,
+    so a collision takes more than 32 high-priority streams on the device (about 8 here; the GPU check compares the stream ids).
+    """
+    key = (role, device.type, device.index)
+    with _OWN_LOCK:
+        stream = _OWN_STREAMS.get(key)
+        if stream is None:
+            stream = _OWN_STREAMS[key] = module.Stream(device=device, priority=-1)
+        return stream
+
+
+def read_after(work: Any, device: torch.device, make: Callable[[], torch.Tensor]) -> list:
+    """``make()``, a tensor computed from what ``work`` (an ``async_op=True`` collective) produces, as a host list, waiting for ``work``
+    alone. The ``.tolist()`` of a device tensor synchronises the stream it is issued on: on the shared compute stream that is the
+    other thread's kernels as well, and the overlap this module exists for is lost. So on an accelerator the wait, ``make()`` and the
+    host copy run on a side stream: ``Work.wait`` makes the side stream wait for the collective's own end event, which the process group
+    ordered after the collective's input; the host then blocks on the side stream only. Afterwards the thread's own stream waits for
+    the collective too (already complete: the host read has finished), so what it computes from the collective's output is ordered
+    after it. On the CPU there are no streams: wait, then read."""
+    if not _on_accelerator(device):
+        work.wait()
+        return make().tolist()
+    module = _accelerator(device)
+    side = _own_stream(module, device, "side")
+    with module.stream(side):
+        work.wait()
+        host = make().tolist()
+    work.wait()
+    return host
 
 
 # --------------------------------------------------------------------------------------------- the OVERLAP_F_B callback

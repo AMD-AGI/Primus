@@ -104,7 +104,11 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
-from primus.backends.diffusion.diffusers.distributed.pp_overlap import sync_hook
+from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
+    COORDINATOR,
+    read_after,
+    sync_hook,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -254,7 +258,7 @@ class TokenChoiceGate(nn.Module):
         load = None
         counting = cfg.bias_update_factor > 0 or self.record_stats
         if counting or cfg.aux_loss_coeff > 0:
-            load = torch.bincount(indices.flatten(), minlength=cfg.num_experts)
+            load = _token_counts(indices.flatten(), minlength=cfg.num_experts)
         # a forward without autograd is not a training forward of the step: the pipeline engine's no-grad dry run (stage metadata) must
         # not add a micro-batch to the counts or the aux values
         step_forward = self.training and not recompute and torch.is_grad_enabled()
@@ -448,14 +452,90 @@ class _SplitAllToAll(torch.autograd.Function):
         return out, None, None, None
 
 
+class _OverlappedSplitAllToAll(torch.autograd.Function):
+    """:class:`_SplitAllToAll` issued with ``async_op=True`` (the threaded DualPipeV overlap, ``pp_overlap``): the collective is recorded
+    with ``COORDINATOR.submit`` and the next ``sync_hook`` of the thread waits for it, in the forward and in the backward alike; it is
+    issued inside ``COORDINATOR.issue_scope`` (on an accelerator a stream of its own that waits for the point before the hook's barrier
+    only, with the copy and the output buffer). Only a call that is followed by a hook may select it
+    (``split_all_to_all(..., overlapped=True)``)."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, group: Any, in_splits: List[int], out_splits: List[int]
+    ) -> torch.Tensor:
+        ctx.group, ctx.in_splits, ctx.out_splits = group, in_splits, out_splits
+        with COORDINATOR.issue_scope(x.device) as scope:  # the copy, the buffer and the issue: see pp_overlap
+            x = scope.contiguous(x)
+            out = scope.empty((sum(out_splits),) + tuple(x.shape[1:]), x)
+            work = dist.all_to_all_single(
+                out, x, output_split_sizes=out_splits, input_split_sizes=in_splits, group=group, async_op=True
+            )
+        COORDINATOR.submit(work, x, out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        with COORDINATOR.issue_scope(grad.device) as scope:
+            grad = scope.contiguous(grad)
+            out = scope.empty((sum(ctx.in_splits),) + tuple(grad.shape[1:]), grad)
+            work = dist.all_to_all_single(
+                out,
+                grad,
+                output_split_sizes=ctx.in_splits,
+                input_split_sizes=ctx.out_splits,
+                group=ctx.group,
+                async_op=True,
+            )
+        COORDINATOR.submit(work, grad, out)
+        return out, None, None, None
+
+
 def split_all_to_all(
-    x: torch.Tensor, group: Any, in_splits: List[int], out_splits: List[int]
+    x: torch.Tensor, group: Any, in_splits: List[int], out_splits: List[int], overlapped: bool = False
 ) -> torch.Tensor:
+    """Variable-split all-to-all along dim 0. ``overlapped=True`` (a caller whose result is next met by a ``sync_hook``) makes the
+    exchange asynchronous while the threaded DualPipeV overlap is installed; otherwise, and always by default, it is the synchronous
+    exchange."""
+    if overlapped and COORDINATOR.installed:
+        return _OverlappedSplitAllToAll.apply(x, group, list(in_splits), list(out_splits))
     return _SplitAllToAll.apply(x, group, list(in_splits), list(out_splits))
 
 
+def _exchange_counts_overlapped(
+    counts: torch.Tensor, group: Any, ep: int, local: int
+) -> Tuple[List[int], List[int], List[List[int]], torch.Tensor]:
+    """:func:`exchange_counts` with the count all-to-all asynchronous and its host read waiting for that exchange alone
+    (``pp_overlap.read_after``): the synchronous read waits for the thread's whole stream, which is shared with the other thread.
+    """
+    with COORDINATOR.issue_scope(counts.device) as scope:
+        send_buffer = scope.contiguous(counts)
+        recv = scope.empty(counts.shape, counts)
+        work = dist.all_to_all_single(recv, send_buffer, group=group, async_op=True)
+    host = read_after(
+        work,
+        counts.device,
+        lambda: torch.cat([counts.view(ep, local).sum(dim=1), recv.view(ep, local).flatten()]),
+    )
+    send = host[:ep]
+    matrix = [host[ep + s * local : ep + (s + 1) * local] for s in range(ep)]
+    return send, [sum(row) for row in matrix], matrix, recv.view(ep, local).sum(dim=0)
+
+
+def _token_counts(index: torch.Tensor, minlength: int) -> torch.Tensor:
+    """``torch.bincount(index, minlength=minlength)`` for an ``index`` in ``[0, minlength)``. While the threaded DualPipeV overlap's
+    coordinator is installed it is a scatter-add into a tensor of the fixed size instead: ``bincount`` sizes its output from the data,
+    which reads the maximum on the host and so drains the stream the two threads share (twice per layer forward, before the hook A);
+    the scatter-add does not. Integer counts, so the two are bitwise equal."""
+    if COORDINATOR.installed:
+        index = index.to(torch.long)
+        return torch.zeros(minlength, dtype=torch.long, device=index.device).scatter_add_(
+            0, index, torch.ones_like(index)
+        )
+    return torch.bincount(index, minlength=minlength)
+
+
 def exchange_counts(
-    counts: torch.Tensor, group: Any, ep: int
+    counts: torch.Tensor, group: Any, ep: int, overlapped: bool = False
 ) -> Tuple[List[int], List[int], List[List[int]], torch.Tensor]:
     """``counts [E]`` (this rank's tokens per global expert). One small ``all_to_all_single`` gives, for every source rank, its counts
     for this rank's ``E/ep`` experts; then the **one host sync** of the token-choice path (``.tolist()``) turns the counts into split
@@ -463,6 +543,8 @@ def exchange_counts(
     is the device int64 tensor of rows per local expert (the ``group_lens`` of a grouped GEMM, no host copy).
     """
     local = counts.numel() // ep
+    if overlapped and COORDINATOR.installed:
+        return _exchange_counts_overlapped(counts, group, ep, local)
     recv = torch.empty_like(counts)
     dist.all_to_all_single(recv, counts.contiguous(), group=group)  # equal splits of ``local`` entries
     packed = torch.cat([counts.view(ep, local).sum(dim=1), recv.view(ep, local).flatten()])
@@ -483,7 +565,9 @@ class TokenChoiceExperts(nn.Module):
     independent of it: a dense per-token loop). ``apply_token_choice_ep`` wraps the weights as ``Shard(0)`` DTensors.
     """
 
-    #: the dispatch and the combine are bracketed with ``pp_overlap.sync_hook`` (the threaded DualPipeV overlap meets here; identity otherwise)
+    #: the dispatch and the combine are bracketed with ``pp_overlap.sync_hook`` (the threaded DualPipeV overlap meets here; identity
+    #: otherwise); under that overlap the count exchange, the dispatch and the combine are asynchronous, the dispatch and the combine
+    #: waited for by the next hook and the count read waiting for its own exchange only
     overlap_hooks = True
 
     def __init__(self, num_experts: int, hidden: int, inter: int, backend: str = "loop") -> None:
@@ -522,7 +606,7 @@ class TokenChoiceExperts(nn.Module):
             rows = rows.to(
                 dtype
             )  # dispatch in the compute dtype (a matmul would cast anyway): half the all-to-all bytes of fp32
-        counts = torch.bincount(flat_expert, minlength=experts)
+        counts = _token_counts(flat_expert, minlength=experts)
         w_up, w_down = self._local_weights()
         compute = EXPERT_COMPUTE[self.backend]
         if self._ep_group is None or ep == 1:
@@ -530,9 +614,9 @@ class TokenChoiceExperts(nn.Module):
             out = compute(rows, host, w_up, w_down, counts)
         else:
             rows = sync_hook(rows, "A")  # overlap hook points A..D: see pp_overlap
-            send, recv, matrix, local_lens = exchange_counts(counts, self._ep_group, ep)
+            send, recv, matrix, local_lens = exchange_counts(counts, self._ep_group, ep, overlapped=True)
             got = split_all_to_all(
-                rows, self._ep_group, send, recv
+                rows, self._ep_group, send, recv, overlapped=True
             )  # [sum recv, H]: source-major, expert-major inside
             got = sync_hook(got, "B")
             # regroup by local expert: expert j = the j-th chunk of every source
@@ -551,7 +635,9 @@ class TokenChoiceExperts(nn.Module):
                 [pieces[j * ep + s] for s in range(ep) for j in range(local)], dim=0
             )  # (source, expert) order
             back = sync_hook(back, "C")
-            out = split_all_to_all(back, self._ep_group, recv, send)  # reverse: swapped splits
+            out = split_all_to_all(
+                back, self._ep_group, recv, send, overlapped=True
+            )  # reverse: swapped splits
             out = sync_hook(out, "D")
         # the k expert outputs of a token are summed in fp32 (the weights are fp32), then cast to the input dtype
         weighted = out.float() * weights.reshape(-1)[order].unsqueeze(-1).float()
