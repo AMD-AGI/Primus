@@ -14,6 +14,10 @@ from typing import Optional
 from megatron.core.enums import Fp8Recipe
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+# The values of adaln_gemm_backend (diffusion/common/adaln_linear.py): torch's matmul (hipBLASLt) or Primus-Turbo's
+# AdaLN GEMMs.
+ADALN_GEMM_BACKENDS = ("hipblaslt", "turbo")
+
 
 @dataclass
 class BaseDiffusionConfig(TransformerConfig):
@@ -286,9 +290,9 @@ class BaseDiffusionConfig(TransformerConfig):
             raise ValueError(
                 "adaln_ln_modulate_bwd_fused_sum applies to adaln_ln_modulate_single_pass_bwd; set it."
             )
-        if self.adaln_gemm_backend not in ("hipblaslt", "turbo"):
+        if self.adaln_gemm_backend not in ADALN_GEMM_BACKENDS:
             raise ValueError(
-                f"adaln_gemm_backend must be 'hipblaslt' or 'turbo', got {self.adaln_gemm_backend!r}."
+                f"adaln_gemm_backend must be one of {list(ADALN_GEMM_BACKENDS)}, got {self.adaln_gemm_backend!r}."
             )
 
     def validate(self):

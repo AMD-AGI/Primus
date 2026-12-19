@@ -198,6 +198,10 @@ WGRAD_RETURN = 0
 WGRAD_ACCUMULATE = 1
 WGRAD_OVERWRITE = 2
 
+# The settings that route an MXFP6 linear's weight gradient into main_grad (named in the errors of
+# ``_select_wgrad_mode`` and ``_refuse_megatron_fsdp``).
+_MXFP6_WGRAD_KEYS = ("mxfp6_fused_wgrad_accum", "gradient_accumulation_fusion")
+
 # GEMM layouts (``gemm_fp6_impl(layout=...)``): AITER's A6W6 blob, Turbo's tilescale kernels, or
 # MXFP4 (A4W4) on MXFP4 directions of the same packers.
 AITER = "aiter"
@@ -240,7 +244,13 @@ def _uses_cuda_graphs(config) -> bool:
     return impl is not None and str(impl).lower() not in ("", "none", "false")
 
 
-def _select_wgrad_mode(fuse_wgrad: bool, overwrite_allowed: bool, weight: torch.Tensor) -> int:
+def _select_wgrad_mode(
+    fuse_wgrad: bool,
+    overwrite_allowed: bool,
+    weight: torch.Tensor,
+    name: str = "An MXFP6 linear",
+    keys: tuple[str, ...] = _MXFP6_WGRAD_KEYS,
+) -> int:
     """Where this forward's weight gradient goes, and claim ``main_grad`` if it is written here.
 
     Called from the forward because the backward cannot touch the parameter object's
@@ -248,6 +258,9 @@ def _select_wgrad_mode(fuse_wgrad: bool, overwrite_allowed: bool, weight: torch.
     around every linear). Setting ``grad_added_to_main_grad`` before the store is safe:
     Megatron's DDP hook that reads it runs after the backward has stored, and
     ``zero_grad_buffer`` clears it at the start of every step.
+
+    ``name`` and ``keys`` only word the shared-weight error: the layer and the settings that route its weight
+    gradient into ``main_grad`` (another layer that routes it by these rules passes its own).
     """
     if not fuse_wgrad or not torch.is_grad_enabled():
         return WGRAD_RETURN
@@ -267,9 +280,8 @@ def _select_wgrad_mode(fuse_wgrad: bool, overwrite_allowed: bool, weight: torch.
         # run last in the backward and erase this use's gradient. Only a use that would get
         # the beta=0 store raises: a main_grad that is accumulated into takes both uses.
         raise RuntimeError(
-            "An MXFP6 linear weight was used twice in one training step with "
-            "mxfp6_fused_wgrad_accum / gradient_accumulation_fusion. Its beta=0 weight-gradient "
-            "store would overwrite the other use's gradient; turn the fusion off for this model."
+            f"{name} weight was used twice in one training step with {' / '.join(keys)}. Its beta=0 "
+            "weight-gradient store would overwrite the other use's gradient; turn the fusion off for this model."
         )
     return WGRAD_OVERWRITE
 
@@ -656,22 +668,24 @@ def _compiled_without_padded_grad_buffer(config, args) -> bool:
     return compiled and not padded
 
 
-def _refuse_megatron_fsdp(name: str, args) -> None:
+def _refuse_megatron_fsdp(name: str, args, keys: tuple[str, ...] = _MXFP6_WGRAD_KEYS) -> None:
     """Raise when the weight gradient would go into ``main_grad`` under Megatron-FSDP.
 
     The fused paths set ``grad_added_to_main_grad`` in the forward, which is Megatron DDP's contract (its hook then
     drops the placeholder gradient the layer returns). Megatron-FSDP resets that flag when it unshards the weight and
     then copies ``param.grad``, the uninitialised placeholder, into ``main_grad``: garbage weight gradients.
-    ``args``: Megatron's arguments, None outside a Megatron training run (nothing to check).
+    ``args``: Megatron's arguments, None outside a Megatron training run (nothing to check). ``keys``: the settings
+    that route the weight gradient into ``main_grad``, named in the error (another layer that routes it by these
+    rules passes its own).
     """
     if args is None:
         return
     if getattr(args, "use_megatron_fsdp", False) or getattr(args, "use_custom_fsdp", False):
         raise ValueError(
-            f"{name}: the weight gradient is written into main_grad (mxfp6_fused_wgrad_accum or "
-            "gradient_accumulation_fusion), which needs Megatron DDP; Megatron-FSDP (use_megatron_fsdp) resets "
-            "the layer's grad_added_to_main_grad flag and then copies its placeholder gradient into main_grad. "
-            "Turn both off to train with Megatron-FSDP."
+            f"{name}: the weight gradient is written into main_grad ({' or '.join(keys)}), which needs Megatron "
+            "DDP; Megatron-FSDP (use_megatron_fsdp) resets the layer's grad_added_to_main_grad flag and then "
+            f"copies its placeholder gradient into main_grad. Turn {'both' if len(keys) > 1 else 'it'} off to "
+            "train with Megatron-FSDP."
         )
 
 

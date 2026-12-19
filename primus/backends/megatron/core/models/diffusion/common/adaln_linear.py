@@ -54,11 +54,17 @@ from primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local import (
     WGRAD_OVERWRITE,
     WGRAD_RETURN,
     _megatron_args,
+    _refuse_megatron_fsdp,
     _select_wgrad_mode,
     _uses_cuda_graphs,
 )
+from primus.backends.megatron.core.models.diffusion.common.config import (
+    ADALN_GEMM_BACKENDS,
+)
 
-ADALN_GEMM_BACKENDS = ("hipblaslt", "turbo")
+# How the shared MXFP6 helpers word their errors for this layer.
+_LAYER = "The AdaLN modulation linear"
+_WGRAD_KEYS = ("adaln_wgrad_main_grad",)
 
 try:  # a Primus-Turbo with the AdaLN ops (registers torch.ops.primus_turbo.adaln_gemm_*)
     from primus_turbo.pytorch.kernels.gemm.adaln_gemm_impl import (
@@ -85,9 +91,14 @@ def _turbo_serves(use_turbo: bool, x: torch.Tensor, weight: torch.Tensor, bias, 
 class AdaLNLinearFunction(torch.autograd.Function):
     """``y = x @ W^T + b`` (x 2-D) with each GEMM on Turbo (``use_turbo`` and its pass served) and the weight
     gradient routed by ``wgrad_mode`` (``WGRAD_*`` of the MXFP6 linears). Torch's ops otherwise, as Megatron's
-    linear at TP=1 (``x @ W^T``, ``+ b``; ``g @ W``; ``g^T @ x``; ``g.sum(0)``)."""
+    linear at TP=1 (``x @ W^T``, ``+ b``; ``g @ W``; ``g^T @ x``; ``g.sum(0)``).
+
+    ``forward`` and ``backward`` are wrapped in ``torch.amp.custom_fwd`` / ``custom_bwd``, as Megatron's linear is, so
+    the backward runs under the autocast state of the forward (Flux runs the model under ``torch.autocast``) and its
+    torch ops are autocast there as they are in Megatron's linear."""
 
     @staticmethod
+    @torch.amp.custom_fwd(device_type="cuda")
     def forward(ctx, x, weight, bias, use_turbo, wgrad_mode):
         turbo = _turbo_serves(use_turbo, x, weight, bias, "fwd")
         ctx.turbo_dgrad = _turbo_serves(use_turbo, x, weight, bias, "dgrad")
@@ -103,6 +114,7 @@ class AdaLNLinearFunction(torch.autograd.Function):
         return out
 
     @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx, grad_output):
         x, weight = ctx.saved_tensors
         go = grad_output.contiguous()
@@ -129,22 +141,6 @@ class AdaLNLinearFunction(torch.autograd.Function):
         return grad_input, grad_weight, grad_bias, None, None
 
 
-def _refuse_megatron_fsdp() -> None:
-    """Raise when ``adaln_wgrad_main_grad`` is set under Megatron-FSDP (``use_megatron_fsdp`` / ``use_custom_fsdp``).
-
-    Outside a Megatron training run there are no arguments to read, and nothing is refused."""
-    args = _megatron_args()
-    if args is None:
-        return
-    if getattr(args, "use_megatron_fsdp", False) or getattr(args, "use_custom_fsdp", False):
-        raise ValueError(
-            "adaln_wgrad_main_grad writes the AdaLN modulation weight gradient into main_grad, which needs Megatron "
-            "DDP; Megatron-FSDP (use_megatron_fsdp) resets the weight's grad_added_to_main_grad flag and then copies "
-            "the placeholder gradient the layer returns into main_grad. Set adaln_wgrad_main_grad: false to train "
-            "with Megatron-FSDP."
-        )
-
-
 class AdaLNPlan(NamedTuple):
     """What the AdaLN modulation linear does, from the config keys (``adaln_linear_plan``)."""
 
@@ -166,7 +162,7 @@ def adaln_linear_plan(config) -> AdaLNPlan:
     if not (use_turbo or fuse_wgrad):
         return AdaLNPlan(False, False, False, False)
     if fuse_wgrad:
-        _refuse_megatron_fsdp()
+        _refuse_megatron_fsdp(_LAYER, _megatron_args(), _WGRAD_KEYS)
     if getattr(config, "tensor_model_parallel_size", 1) != 1 or getattr(config, "sequence_parallel", False):
         warnings.warn(
             "adaln_*: the AdaLN modulation linear is tensor- or sequence-parallel; Megatron's path."
@@ -190,7 +186,7 @@ def adaln_linear_plan(config) -> AdaLNPlan:
 def adaln_linear_forward(x, linear, use_turbo: bool, fuse_wgrad: bool, overwrite_allowed: bool):
     """The modulation linear's output (bias included) for ``x[..., K]`` through ``AdaLNLinearFunction``."""
     weight = linear.weight
-    mode = _select_wgrad_mode(fuse_wgrad, overwrite_allowed, weight)
+    mode = _select_wgrad_mode(fuse_wgrad, overwrite_allowed, weight, _LAYER, _WGRAD_KEYS)
     x2 = x.reshape(-1, x.shape[-1])
     out = AdaLNLinearFunction.apply(x2, weight, linear.bias, use_turbo, mode)
     return out.reshape(*x.shape[:-1], out.shape[-1])
