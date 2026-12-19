@@ -417,10 +417,11 @@ class Flux(DiffusionModule):
             log("  Installed the LN-modulate backward gradient-sum pass (adaln_ln_modulate_bwd_fused_sum)")
 
         if not self.config.torch_compile_fused_ln_modulate:
-            for m in self.modules():
-                if hasattr(m, "use_fused_ln_modulate") and not getattr(m, "_adaln_plain_ops", False):
-                    m.use_fused_ln_modulate = False
-            log("  Disabled fused LN+modulate Triton kernels (using separate opaque ops)")
+            # Nothing to switch here: AdaLN and AdaLNContinuous read this setting when they are built
+            # (fused_ln_modulate_enabled) and came without the fused op, torch.compile being on.
+            log(
+                "  Fused LN-modulate off (torch_compile.fused_ln_modulate: false), built without Primus-Turbo's op"
+            )
 
         if strategy == "whole_model":
             self._compile_whole_model(compile_kwargs, log)

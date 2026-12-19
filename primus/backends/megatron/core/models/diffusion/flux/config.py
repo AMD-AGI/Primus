@@ -302,9 +302,11 @@ class FluxConfig(BaseDiffusionConfig):
     def _validate_ln_modulate_options(self):
         """Refuse LN-modulate keys that would do nothing.
 
-        The ``adaln_ln_modulate_*`` keys option AdaLN's fused LayerNorm + modulate op. ``adaln_plain_ops`` and,
-        under torch.compile, ``torch_compile_fused_ln_modulate: false`` run AdaLN's plain ops instead, which
-        read none of them (with torch.compile off ``torch_compile_fused_ln_modulate`` is not read).
+        The ``adaln_ln_modulate_*`` keys option AdaLN's fused LayerNorm + modulate op. ``adaln_plain_ops`` runs the
+        plain ops instead. Under torch.compile, ``torch_compile_fused_ln_modulate: false`` builds AdaLN and
+        AdaLNContinuous without the fused op as well (AdaLN runs LayerNorm and its ``modulate``, AdaLNContinuous
+        LayerNorm and Primus's Triton modulate kernel); with torch.compile off that switch is not read. None of
+        these paths reads the keys.
         ``adaln_ln_modulate_bwd_fused_sum`` is an Inductor pass on the opaque ``ln_modulate_backward`` op: the
         Flux compile step installs it, so it needs torch.compile, and it does not match the ``triton_op`` pair
         that ``use_triton_ops`` selects, which Inductor traces through. It is for the single blocks, whose norm
