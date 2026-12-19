@@ -7,11 +7,12 @@
 """The zero-bubble V and DualPipeV schedules (``primus_diffusion_pp.schedule: zbv`` / ``dualpipev``) on CPU: gloo runs of the tiny
 Wan (pp 2 and pp 4) and the tiny Nucleus with token-choice and expert-choice expert parallelism (EP 2), FSDP2 zero3 shard 2. Each
 case runs the one-chunk 1F1B engine, ``zbv``, DualPipeV with torch's sequential ``OVERLAP_F_B`` and DualPipeV with the threaded
-callback on the same seeded model and data in the same processes (see ``dpv_worker.py`` for the pass rule): the executed actions equal
+callback (whose expert-parallel all-to-alls are asynchronous, waited for at the next hook point) and with the deferred completion of
+every asynchronous collective, on the same seeded model and data in the same processes (see ``dpv_worker.py`` for the pass rule): the executed actions equal
 torch's lowered list, the step-0 loss, micro-batch losses and every gradient shard bitwise equal to the one-chunk run's, the clip norm
 and parameters within 1e-6 after three AdamW steps, the threaded run bitwise equal to the sequential one on every step, and, in the
-forced-interleave cases, 20 seeded delay patterns at random hook points of either thread with the expert-parallel collective logs of
-the peers equal."""
+forced-interleave cases, 20 seeded delay patterns at random hook points of either thread (and five more runs with the deferred
+completion) with the expert-parallel collective logs of the peers equal."""
 
 import pytest
 
@@ -48,6 +49,9 @@ def test_wan_v_schedules_equal_the_one_chunk_run(case):
         result["thr_vs_seq"]["grad_bitwise"] == [True] * 3 and result["thr_vs_seq"]["params_bitwise"]
     ), result
     assert result["seq_vs_v1"]["grad_bitwise"][0] and result["seq_vs_v1"]["loss_bitwise"][0], result
+    assert (
+        result["thrz_vs_seq"]["grad_bitwise"] == [True] * 3 and result["thrz_vs_seq"]["params_bitwise"]
+    ), result
 
 
 @pytest.mark.parametrize("case", ["wan_pp2_noclip", "nuc_tc_pp2_noclip"])
@@ -93,6 +97,14 @@ def test_nucleus_v_schedules_equal_the_one_chunk_run(case):
     token-choice router has them, the expert-choice router has no aux statistics)."""
     result = _spawn(case)
     assert result["coordinated"], "the vacuity check: some overlapped action was coordinated"
+    # the asynchronous all-to-alls: the default paths issue nothing asynchronous, the threaded step issues asynchronous collectives on every rank
+    assert not any(result["async_collectives"]["seq"] + result["async_collectives"]["zbv"]), result
+    assert all(
+        n > 0 for n in result["async_collectives"]["thr"] + result["async_collectives"]["thrz"]
+    ), result
+    assert (
+        result["thrz_vs_seq"]["grad_bitwise"] == [True] * 3 and result["thrz_vs_seq"]["params_bitwise"]
+    ), result
     assert result["thr_vs_seq"]["grad_bitwise"] == [True] * 3 and all(
         result["thr_vs_seq"].get("aux_bitwise", [True])
     ), result
@@ -114,6 +126,8 @@ def test_a_forced_interleave_of_the_two_threads_keeps_the_collectives_in_order(c
     values are the sequential run's bit for bit and nothing hangs."""
     result = _spawn(case)
     assert result["patterns"] == dpv_worker.PATTERNS and result["coordinated"]
+    assert result["deferred_completion_runs"] == dpv_worker.LAZY_PATTERNS + 1, result
+    assert all(n > 0 for n in result["async_collectives_per_rank"]), result
 
 
 def test_a_chunk_without_a_gradient_is_a_failure_and_a_parameter_no_forward_reaches_is_not():
