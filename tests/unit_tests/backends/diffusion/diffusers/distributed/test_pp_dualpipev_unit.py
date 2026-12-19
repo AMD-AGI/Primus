@@ -506,9 +506,7 @@ def test_the_identity_line_names_the_schedule():
 
 
 def test_the_hooks_are_the_tensor_itself_outside_the_threaded_step():
-    assert (
-        not po.COORDINATOR.installed and po.COORDINATOR.perturb is None
-    ), "the test seam is off in production"
+    assert not po.COORDINATOR.installed and not po.COORDINATOR.enabled, "the hooks are off outside a step"
     x = torch.randn(4, 3, requires_grad=True)
     for name in "ABCD":
         assert po.sync_hook(x, name) is x

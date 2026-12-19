@@ -9,8 +9,9 @@ one-chunk 1F1B engine, on gloo / CPU / fp32: tiny Wan and tiny token-choice or e
 ZeRO-3 over a shard group of 2, activation checkpointing off, ``expert_backend: loop``.
 
 Each case builds a pipeline mesh and runs the same seeded model, data and noise in the same processes once per variant: ``v1`` (the engine
-of one stage per rank with ``schedule: 1f1b``), ``zbv``, ``seq`` (DualPipeV, torch's sequential ``OVERLAP_F_B``) and ``thr`` (DualPipeV
-with the threaded callback). Every variant runs ``STEPS`` AdamW steps with the clip active (the ``noclip`` cases run none). The pass rule,
+of one stage per rank with ``schedule: 1f1b``), ``zbv``, ``seq`` (DualPipeV, torch's sequential ``OVERLAP_F_B``), ``thr`` (DualPipeV
+with the threaded callback, whose expert-parallel all-to-alls are asynchronous and waited for at the next hook point) and ``thrz`` (``thr``
+with the deferred completion of every asynchronous collective: its result is poison until its ``wait()``). Every variant runs ``STEPS`` AdamW steps with the clip active (the ``noclip`` cases run none). The pass rule,
 line by line:
 
 1. the executed actions of every rank equal torch's lowered list for the schedule: the action sequence torch dispatched (FSDP actions
@@ -22,13 +23,18 @@ line by line:
    are non-zero; and against ``v1``: the loss of step 0, the micro-batch losses, every parameter-gradient shard of step 0, the token-choice loads, the
    aux values and the selection bias after every step are **bitwise** equal; the clip norm, the later-step losses and the parameters
    after the last step are within ``REL`` (the two layouts group each rank's squared-norm partial sums differently);
-3. ``thr`` against ``seq``: everything above, of every step, plus the clip norms and the parameters, bitwise (same layout, same
-   grouping); ``zbv`` against ``seq`` is reported and not part of the pass rule;
+3. ``thr`` and ``thrz`` against ``seq``: everything above, of every step, plus the clip norms and the parameters, bitwise (same layout,
+   same grouping); ``zbv`` against ``seq`` is reported and not part of the pass rule. The asynchronous all-to-alls are
+   judged by these lines, plus ``_overlap_findings``: ``zbv`` and ``seq`` (no coordinator) issue no collective with ``async_op`` and record
+   none in flight; ``thr`` and ``thrz`` issue every all-to-all (count exchange included) with ``async_op``, and per thread every
+   in-flight record is followed by exactly one hook point and then by the wait for it. ``thrz`` shows that no tensor is read before its
+   wait (a read sees the poison, so the run could not equal ``seq``);
 4. the forced interleave (``*_force`` cases): ``PATTERNS`` seeded patterns of test-only delays at random hook points of either thread
-   (``COORDINATOR.perturb``), each EP rank logs its expert-parallel collectives (op, shapes, splits, thread, phase). PASS iff the logs
+   (injected by the worker's own hook wrappers, ``_Instrument``), each EP rank logs its expert-parallel collectives (op, shapes, splits, thread, phase). PASS iff the logs
    of the EP peers agree (the same ops, phases and threads in the same order, equal shapes for the equal-split ops, and the split
    sizes of every all-to-all match between peers: what a rank sends to a peer is what the peer receives from it) and equal the
-   undelayed threaded run's log of the same rank, every value is bitwise equal to ``seq``, nothing hangs (the spawn deadline), the log
+   undelayed threaded run's log of the same rank, every value is bitwise equal to ``seq`` (also in ``LAZY_PATTERNS`` + 1 runs with
+   the deferred completion: undelayed and with the first delay patterns), nothing hangs (the spawn deadline), the log
    shows the threads alternating at every MoE pair (per coordinated ``OVERLAP_F_B`` action at least ``4 m`` runs of one thread, ``m`` the
    coordinated layers: a run is a stretch of collectives of one thread) and the autocast state inside every forward sub-action is the schedule thread's (the cases run under bf16
    autocast, so the state is not the default one);
@@ -63,6 +69,9 @@ LR = vw.LR
 SEED = vw.SEED
 REL = vw.REL  #: clip norm, later-step losses and final parameters against the one-chunk run
 PATTERNS = 20  #: seeded delay patterns of the forced-interleave cases
+LAZY_PATTERNS = (
+    4  #: of them, the first delay patterns once more with the deferred completion of every collective
+)
 SPAWN_TIMEOUT_S = 1500
 TOP_K, AUX, BIAS = vw.TOP_K, vw.AUX, vw.BIAS
 
@@ -72,6 +81,11 @@ VARIANTS = {
     "zbv": ("zbv", 2, None),
     "seq": ("dualpipev", 2, "sequential"),
     "thr": ("dualpipev", 2, "threaded"),
+    "thrz": (
+        "dualpipev",
+        2,
+        "threaded",
+    ),  # ``thr`` with deferred completion of every asynchronous collective (see _DeferredWork)
 }
 
 CASES = {
@@ -196,13 +210,32 @@ def _load_options(spec, mode):
     policy.apply(res)  # pp > 1: reshard_after_forward false unless the user set it
 
 
+class _DeferredWork:
+    """Test-only stand-in for the ``Work`` of an ``async_op=True`` collective whose result is **not there until ``wait()``**: the
+    exchange itself has been done (synchronously, into ``stage``, so every rank keeps issuing in the same order), ``output`` holds a
+    poison value (NaN, or -7 for an integer tensor) and ``wait()`` copies the result in. A tensor that is read before its wait is
+    read as poison, so it cannot be bitwise equal to the sequential run: this is the check that no tensor is read before its wait.
+    """
+
+    def __init__(self, output, stage):
+        self.output, self.stage, self.done = output, stage, False
+        output.fill_(float("nan") if output.is_floating_point() else -7)
+
+    def wait(self, *args, **kwargs):
+        if not self.done:
+            self.output.copy_(self.stage)
+            self.done = True
+        return True
+
+
 class _Instrument:
     """Test-only instrumentation of one variant: the actions torch dispatches and the stage calls each makes (per rank, per step), the EP
     collectives with the thread that issued them, the coordinator's enable / overlap boundaries, and the autocast state of every
-    forward. ``perturb`` is an optional ``(role, hook, index) -> None`` delay function for ``COORDINATOR.perturb``.
+    forward. ``perturb`` is an optional ``(role, hook, index) -> None`` delay function: the hook wrappers below call it, while an action
+    is coordinated, before the barrier of every hook of either thread (``index`` the ordinal of the hook on its thread in the action).
     """
 
-    def __init__(self, perturb=None):
+    def __init__(self, perturb=None, lazy=False):
         import torch.distributed.pipelining.schedules as sched
         from torch.distributed.pipelining import stage as stage_mod
 
@@ -215,9 +248,14 @@ class _Instrument:
             pp_overlap.COORDINATOR,
         )
         self.steps, self.log, self.autocast = [], [], []
+        #: per thread, in program order: ``(thread id, "H", hook)`` a hook point returned (its barrier passed), ``(id, "I", n)`` an
+        #: asynchronous collective was recorded as in flight, ``(id, "W", n)`` the thread waited for its ``n`` in-flight collectives
+        self.trace = []
         self.phase = {"forward": None, "backward": None}
         self._lock = threading.Lock()
         self._perturb = perturb
+        self._seen = {"forward": 0, "backward": 0}  #: hooks passed per thread role since the last ``enable``
+        self._lazy = lazy  #: every asynchronous collective completes at its ``wait()`` (``_DeferredWork``)
         self._saved = {}
 
     # -- thread role
@@ -232,6 +270,10 @@ class _Instrument:
         with self._lock:
             self.log.append(entry)
 
+    def _trace(self, kind, detail):
+        with self._lock:
+            self.trace.append((threading.get_ident(), kind, detail))
+
     def __enter__(self):
         sched, cls, po, coord = self.sched, self.stage_cls, self.po, self.coord
         self._saved = dict(
@@ -244,7 +286,8 @@ class _Instrument:
             enable=coord.enable,
             fwd_hook=coord.forward_hook,
             bwd_hook=coord.backward_hook,
-            perturb=coord.perturb,
+            submit=coord.submit,
+            wait_pending=coord.wait_pending,
         )
         me, saved = self, self._saved
 
@@ -293,8 +336,21 @@ class _Instrument:
                     tuple(output_split_sizes or ()),
                     me.role(),
                     me.phase[me.role()],
+                    bool(async_op),
+                    bool(coord.installed),
                 )
             )
+            if async_op and me._lazy:
+                stage = torch.empty_like(output)
+                saved["a2a"](
+                    stage,
+                    input,
+                    output_split_sizes=output_split_sizes,
+                    input_split_sizes=input_split_sizes,
+                    group=group,
+                    async_op=False,
+                )
+                return _DeferredWork(output, stage)
             return saved["a2a"](
                 output,
                 input,
@@ -318,6 +374,7 @@ class _Instrument:
 
         def enable(num_layers):
             me._emit(("enable", int(num_layers)))
+            me._seen = {"forward": 0, "backward": 0}
             return saved["enable"](num_layers)
 
         coord.enable = enable
@@ -327,17 +384,44 @@ class _Instrument:
         # the end of the coordination of an unbalanced pair is a race against the other thread's next hook)
         def forward_hook(hook):
             me.phase[me.role()] = hook
-            return saved["fwd_hook"](hook)
+            me._delay("forward", hook)
+            try:
+                return saved["fwd_hook"](hook)
+            finally:
+                me._trace("H", hook)
 
         def backward_hook(hook):
             me.phase[me.role()] = hook
-            return saved["bwd_hook"](hook)
+            me._delay("backward", hook)
+            try:
+                return saved["bwd_hook"](hook)
+            finally:
+                me._trace("H", hook)
+
+        def submit(work, *keep):
+            saved["submit"](work, *keep)
+            me._trace("I", len(coord.pending()))
+
+        def wait_pending():
+            n = len(coord.pending())
+            saved["wait_pending"]()
+            if n:
+                me._trace("W", n)
 
         coord.forward_hook = forward_hook
         coord.backward_hook = backward_hook
-        if me._perturb is not None:
-            coord.perturb = me._perturb
+        coord.submit = submit
+        coord.wait_pending = wait_pending
         return self
+
+    def _delay(self, role, hook):
+        """The seeded delay of the hook ``hook`` of thread ``role``, before its barrier (only while an action is coordinated)."""
+        if self._perturb is None or not self.coord.enabled:
+            return
+        with self._lock:
+            index = self._seen[role]
+            self._seen[role] = index + 1
+        self._perturb(role, hook, index)
 
     def __exit__(self, *exc):
         sched, cls, po, coord, saved = self.sched, self.stage_cls, self.po, self.coord, self._saved
@@ -349,9 +433,8 @@ class _Instrument:
         )
         dist.all_to_all_single = saved["a2a"]
         po.overlap_callback = saved["cb"]
-        for name in ("enable", "forward_hook", "backward_hook"):
+        for name in ("enable", "forward_hook", "backward_hook", "submit", "wait_pending"):
             coord.__dict__.pop(name, None)
-        coord.perturb = saved["perturb"]
 
 
 def _delay_pattern(index, rank):
@@ -551,6 +634,7 @@ def _arm(spec, pm, mode, instrument=None, autocast=False):
         rec["steps"] = instrument.steps
         rec["expected"] = [repr(a) for a in sch.pipeline_order_with_comms[pm.pp_rank]]
         rec["a2a"] = list(instrument.log)
+        rec["trace"] = list(instrument.trace)
         rec["autocast"] = list(instrument.autocast)
         rec["schedule_class"] = type(sch).__name__
         rec["threaded_registered"] = bool(sch._comp_type_to_function_map)
@@ -860,6 +944,78 @@ def _autocast_findings(rec, expect_on):
     return found
 
 
+def _overlap_findings(rec, expect_async, ep):
+    """The asynchronous all-to-alls of one run on one rank.
+
+    Without the coordinator (``expect_async`` false: ``zbv``, ``seq``) the default path is unchanged: no collective was issued with
+    ``async_op`` and none was recorded as in flight. Under the coordinator (``thr``, ``thrz``, the forced patterns): every all-to-all
+    issued while the coordinator is installed (the schedule step; the static-metadata dry run before it is not), the count exchange
+    included, was issued with ``async_op``, and none issued outside it; and per thread every in-flight record is followed by exactly one hook
+    point that returned (its barrier passed) and then by the wait for it, so each wait sits after the next hook, never before it and
+    never later than it. With ``ep`` the run must have recorded some (not vacuous). ``thrz`` adds that no tensor is read before its
+    wait (a read would see the poison of ``_DeferredWork``: the run would differ from ``seq``)."""
+    found = []
+    entries = _a2a_entries(rec)
+    flags = [e[7] for e in entries]
+    kinds = [k for _, k, _ in rec["trace"]]
+    if not expect_async:
+        if any(flags):
+            found.append(
+                (
+                    "async_default",
+                    f"{sum(flags)} of {len(flags)} collectives async without the coordinator",
+                    0.0,
+                )
+            )
+        if "I" in kinds or "W" in kinds:
+            found.append(("async_default", "an in-flight record without the coordinator", 0.0))
+        return found
+    # the static-metadata dry run is a forward outside the installed step: it keeps the synchronous path
+    bad = [e for e in entries if e[7] != e[8]]
+    if bad:
+        found.append(
+            (
+                "async_mismatch",
+                f"{len(bad)} of {len(entries)} collectives whose async_op differs from the coordinator being installed, e.g. {bad[0]}",
+                0.0,
+            )
+        )
+    by_thread = {}
+    for tid, kind, detail in rec["trace"]:
+        by_thread.setdefault(tid, []).append((kind, detail))
+    issued = waited = 0
+    for events in by_thread.values():
+        for i, (kind, detail) in enumerate(events):
+            after = events[i + 1 : i + 3]
+            if kind == "I":
+                issued += 1
+                if detail != 1 or [k for k, _ in after] != ["H", "W"] or after[1][1] != 1:
+                    found.append(
+                        (
+                            "wait_placement",
+                            f"an in-flight record without one hook and its wait: {events[i : i + 3]}",
+                            0.0,
+                        )
+                    )
+                    break
+            elif kind == "W":
+                waited += 1
+                if i < 2 or events[i - 1][0] != "H" or events[i - 2][0] != "I":
+                    found.append(
+                        (
+                            "wait_placement",
+                            f"a wait not directly after a hook after a record: {events[max(0, i - 2) : i + 1]}",
+                            0.0,
+                        )
+                    )
+                    break
+    if issued != waited:
+        found.append(("wait_placement", f"{issued} in-flight records, {waited} waits", 0.0))
+    if ep and not (issued and any(e[8] for e in entries)):
+        found.append(("vacuous", "no asynchronous all-to-all recorded", 0.0))
+    return found
+
+
 # ------------------------------------------------------------------------------------------------ the cases
 
 
@@ -891,19 +1047,21 @@ def _case(rank, world, spec, case, result_dir):
         return _zbv_case(rank, world, spec, case, pm, tc, result_dir)
     noclip = bool(spec.get("noclip"))
     recs = {}
-    for mode in ("v1", "zbv", "seq", "thr"):
-        instrument = _Instrument() if mode != "v1" else None
+    for mode in ("v1", "zbv", "seq", "thr", "thrz"):
+        instrument = _Instrument(lazy=mode == "thrz") if mode != "v1" else None
         with instrument if instrument is not None else contextlib.nullcontext():
             recs[mode] = _all(_arm(spec, pm, mode, instrument), world)
     found, stats = [], {}
     # 0. every parameter of every chunk got a gradient, in every variant (also the one-chunk reference)
     unused = _unused_parameters(spec, pm)
-    for mode in ("v1", "zbv", "seq", "thr"):
+    for mode in ("v1", "zbv", "seq", "thr", "thrz"):
         found += [(f"{mode}:{x[0]}", x[1], x[2]) for x in _coverage_findings(mode, recs[mode], unused)]
-    stats["grad_coverage"] = {mode: _coverage_stats(recs[mode]) for mode in ("v1", "zbv", "seq", "thr")}
+    stats["grad_coverage"] = {
+        mode: _coverage_stats(recs[mode]) for mode in ("v1", "zbv", "seq", "thr", "thrz")
+    }
     stats["unused_parameters"] = sorted(unused)
     # 1. the executed actions
-    for mode in ("zbv", "seq", "thr"):
+    for mode in ("zbv", "seq", "thr", "thrz"):
         for r in recs[mode]:
             for f in _actions_findings(r, spec, spec["M"], pm.pp_rank):
                 found.append((f"{mode}:{f[0]}", f[1], f[2]))
@@ -911,11 +1069,12 @@ def _case(rank, world, spec, case, result_dir):
         ("zbv", "ScheduleZBVZeroBubble"),
         ("seq", "ScheduleDualPipeV"),
         ("thr", "ScheduleDualPipeV"),
+        ("thrz", "ScheduleDualPipeV"),
     ):
         if any(r["schedule_class"] != cls_name for r in recs[mode]):
             found.append((f"{mode}:schedule_class", f"not {cls_name}", 0.0))
     if any(r["threaded_registered"] for r in recs["seq"] + recs["zbv"]) or not all(
-        r["threaded_registered"] for r in recs["thr"]
+        r["threaded_registered"] for r in recs["thr"] + recs["thrz"]
     ):
         found.append(("overlap", "the OVERLAP_F_B callback is registered in the wrong variant", 0.0))
     # 2. every V variant against the one-chunk 1F1B
@@ -925,10 +1084,28 @@ def _case(rank, world, spec, case, result_dir):
         stats[f"{mode}_vs_v1"] = {k: v for k, v in st.items() if k != "gates"}
         if "gates" in st:
             stats["gates"] = st["gates"]
-    # 3. threaded against sequential, bitwise
+    # 3. threaded against sequential, bitwise (``thr``: the asynchronous all-to-alls; ``thrz``: the same with deferred completion)
     f, st = _compare(recs["seq"], recs["thr"], tc, noclip, strict=True)
     found += [(f"thr_vs_seq:{x[0]}", x[1], x[2]) for x in f]
     stats["thr_vs_seq"] = {k: v for k, v in st.items() if k != "gates"}
+    f, st = _compare(recs["seq"], recs["thrz"], tc, noclip, strict=True)
+    found += [(f"thrz_vs_seq:{x[0]}", x[1], x[2]) for x in f]
+    stats["thrz_vs_seq"] = {k: v for k, v in st.items() if k != "gates"}
+    # 3b. the asynchronous all-to-alls: the default path issues no asynchronous collective; under the coordinator every collective is asynchronous and
+    # each wait sits after the next hook point
+    ep_on = spec.get("ep", 1) > 1
+    for mode in ("zbv", "seq", "thr", "thrz"):
+        for r in recs[mode]:
+            found += [
+                (f"{mode}:{x[0]}", x[1], x[2]) for x in _overlap_findings(r, mode in ("thr", "thrz"), ep_on)
+            ]
+    stats["async_collectives"] = {
+        mode: [sum(1 for e in r["a2a"] if e[0] == "a2a" and e[7]) for r in recs[mode]]
+        for mode in ("zbv", "seq", "thr", "thrz")
+    }
+    stats["in_flight_records"] = {
+        mode: [sum(1 for t in r["trace"] if t[1] == "I") for r in recs[mode]] for mode in ("thr", "thrz")
+    }
     # informational: ZBV against sequential DualPipeV (the same layout)
     f, st = _compare(recs["seq"], recs["zbv"], tc, noclip, strict=True)
     stats["zbv_vs_seq_bitwise"] = not f
@@ -1029,8 +1206,31 @@ def _refused_case(rank, world, spec, case, pm, tc, result_dir):
     assert not found, (case, found)
 
 
+def _threaded_findings(label, rec, seq, base_logs, spec, pm, tc, unused):
+    """What every threaded run of a forced case must satisfy: everything bitwise equal to ``seq``, a gradient on every parameter, the EP
+    peers' logs agree and equal the undelayed run's log of the same rank, the threads alternate, the forward sub-actions run under the
+    schedule thread's autocast state, the executed actions are torch's, and the asynchronous all-to-alls are waited for at the next hook.
+    """
+    found = []
+    f, _ = _compare(seq, rec, tc, False, strict=True)
+    found += [(f"{label}:" + x[0], x[1], x[2]) for x in f]
+    found += [(f"{label}:" + x[0], x[1], x[2]) for x in _coverage_findings(label, rec, unused)]
+    found += [(f"{label}:" + x[0], x[1], x[2]) for x in _log_findings(rec, pm.dims)]
+    found += [(f"{label}:" + x[0], x[1], x[2]) for x in _alternation_findings(rec)]
+    for r in rec:
+        found += [(f"{label}:" + x[0], x[1], x[2]) for x in _autocast_findings(r, True)]
+        found += [(f"{label}:" + x[0], x[1], x[2]) for x in _actions_findings(r, spec, spec["M"], pm.pp_rank)]
+        found += [(f"{label}:" + x[0], x[1], x[2]) for x in _overlap_findings(r, True, True)]
+    for rr, (b, r) in enumerate(zip(base_logs, rec)):
+        if b != _a2a_entries(r):
+            found.append((f"{label}:ep_log", f"rank {rr}: log differs from the undelayed run's", 0.0))
+    return found
+
+
 def _force_case(rank, world, spec, case, pm, tc, result_dir):
-    """Pass line 4: ``seq``, the undelayed ``thr`` and ``PATTERNS`` delayed ``thr`` runs under bf16 autocast."""
+    """Pass line 4: ``seq``, the undelayed ``thr`` and ``PATTERNS`` delayed ``thr`` runs under bf16 autocast; then the same with the
+    deferred completion of every asynchronous collective (``thrz``): undelayed and ``LAZY_PATTERNS`` delayed.
+    """
     noclip = False
     found, stats = [], {}
     with _Instrument() as ins:
@@ -1043,39 +1243,35 @@ def _force_case(rank, world, spec, case, pm, tc, result_dir):
     found += [("seq:" + x[0], x[1], x[2]) for x in _coverage_findings("seq", seq, unused)]
     found += [("thr0:" + x[0], x[1], x[2]) for x in _coverage_findings("thr0", base, unused)]
     stats["grad_coverage"] = {"seq": _coverage_stats(seq), "thr0": _coverage_stats(base)}
+    for r in seq:
+        found += [("seq:" + x[0], x[1], x[2]) for x in _overlap_findings(r, False, True)]
     for r in base:
         found += [("thr0:" + x[0], x[1], x[2]) for x in _actions_findings(r, spec, spec["M"], pm.pp_rank)]
         found += [("thr0:" + x[0], x[1], x[2]) for x in _autocast_findings(r, True)]
+        found += [("thr0:" + x[0], x[1], x[2]) for x in _overlap_findings(r, True, True)]
     found += [("thr0:" + x[0], x[1], x[2]) for x in _log_findings(base, pm.dims)]
     found += [("thr0:" + x[0], x[1], x[2]) for x in _alternation_findings(base)]
     base_logs = [_a2a_entries(r) for r in base]
     stats["collectives_per_rank"] = [len(x) for x in base_logs]
+    stats["async_collectives_per_rank"] = [sum(1 for e in x if e[7]) for x in base_logs]
+    stats["in_flight_records_per_rank"] = [sum(1 for t in r["trace"] if t[1] == "I") for r in base]
     stats["coordinated"] = [[m, runs] for r in base for m, runs in _alternation(r)]
     n_diff = 0
     for pattern in range(PATTERNS):
         with _Instrument(_delay_pattern(pattern, dist.get_rank())) as ins:
             rec = _all(_arm(spec, pm, "thr", ins, autocast=True), world)
-        f, _ = _compare(seq, rec, tc, noclip, strict=True)
-        found += [(f"pattern{pattern}:" + x[0], x[1], x[2]) for x in f]
-        found += [
-            (f"pattern{pattern}:" + x[0], x[1], x[2])
-            for x in _coverage_findings(f"pattern{pattern}", rec, unused)
-        ]
-        found += [(f"pattern{pattern}:" + x[0], x[1], x[2]) for x in _log_findings(rec, pm.dims)]
-        found += [(f"pattern{pattern}:" + x[0], x[1], x[2]) for x in _alternation_findings(rec)]
-        for r in rec:
-            found += [(f"pattern{pattern}:" + x[0], x[1], x[2]) for x in _autocast_findings(r, True)]
-            found += [
-                (f"pattern{pattern}:" + x[0], x[1], x[2])
-                for x in _actions_findings(r, spec, spec["M"], pm.pp_rank)
-            ]
-        for rr, (b, r) in enumerate(zip(base_logs, rec)):
-            if b != _a2a_entries(r):
-                found.append(
-                    (f"pattern{pattern}:ep_log", f"rank {rr}: log differs from the undelayed run's", 0.0)
-                )
+        found += _threaded_findings(f"pattern{pattern}", rec, seq, base_logs, spec, pm, tc, unused)
         n_diff += 1
     stats["patterns"] = n_diff
+    lazy = 0
+    for pattern in [None] + list(range(LAZY_PATTERNS)):
+        label = "thrz0" if pattern is None else f"lazy{pattern}"
+        perturb = None if pattern is None else _delay_pattern(pattern, dist.get_rank())
+        with _Instrument(perturb, lazy=True) as ins:
+            rec = _all(_arm(spec, pm, "thrz", ins, autocast=True), world)
+        found += _threaded_findings(label, rec, seq, base_logs, spec, pm, tc, unused)
+        lazy += 1
+    stats["deferred_completion_runs"] = lazy
     if rank == 0:
         record = dict(case=case, spec=spec, found=[list(f) for f in found], **stats)
         with open(os.path.join(result_dir, "result.json"), "w") as f:
