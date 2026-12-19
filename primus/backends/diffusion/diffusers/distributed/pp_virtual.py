@@ -66,6 +66,7 @@ from primus.backends.diffusion.diffusers.distributed.pp import (
     V_SCHEDULES,
     PipelineEngine,
     PpConfig,
+    _eager_dry_run,
     _meta_of,
     _recv_objects,
     _reshard,
@@ -533,7 +534,8 @@ class VirtualPipelineEngine(PipelineEngine):
         the real chunks under the engine's autocast. The run follows the stages in order: stage ``s`` receives the output tuple of stage
         ``s - 1`` (shapes and dtypes first, then the tensors) from the rank that holds it, runs, and sends its own output on; where the
         placement puts stage ``s - 1`` (or ``s + 1``) on this very rank (the V's turn at the last rank) the tuple is handed over without a
-        send. Every rank walks the stages in the same order and takes part only in its own, so the chain cannot deadlock.
+        send. Every rank walks the stages in the same order and takes part only in its own, so the chain cannot deadlock. With compile on
+        the blocks run eagerly in the dry run (:func:`pp._eager_dry_run`).
         """
         dist = torch.distributed
         k, p = pm.pp_rank, pm.dims.pp
@@ -549,7 +551,7 @@ class VirtualPipelineEngine(PipelineEngine):
             if stage_rank(s, p, place) != k:
                 continue
             chunk = by_stage[s]
-            with torch.no_grad(), self._autocast():
+            with torch.no_grad(), self._autocast(), _eager_dry_run():
                 if s == 0:
                     carry = self._first_args(micro)
                 elif stage_rank(s - 1, p, place) == k:
