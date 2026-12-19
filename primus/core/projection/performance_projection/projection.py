@@ -5194,6 +5194,12 @@ def _launch_projection(args, overrides):
             module_cfg.use_turbo_deepep = True
         cli_overrides_applied.append("use_turbo_deepep=True")
 
+    cli_mega_post_norm = getattr(args, "mega_moe_post_norm", None)
+    if cli_mega_post_norm:
+        module_cfg.use_turbo_mega_moe = True
+        module_cfg.mega_moe_post_norm = cli_mega_post_norm
+        cli_overrides_applied.append(f"use_turbo_mega_moe=True, mega_moe_post_norm={cli_mega_post_norm}")
+
     cli_sync_free_stage = getattr(args, "sync_free_stage", 0) or 0
     if cli_sync_free_stage > 0:
         module_cfg.turbo_sync_free_moe_stage = cli_sync_free_stage

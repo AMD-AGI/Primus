@@ -21,7 +21,7 @@ from .attention import AttentionProfiler
 from .collective_args import get_default_args
 from .dense_mlp import DenseMLPProfiler
 from .layer_norm import LayerNormProfiler
-from .moe_mlp import MoEMLPProfiler
+from .moe_mlp import MoEMLPProfiler, mega_moe_mode, moe_a2a_parts_ms
 from .residual_add import ResidualAddProfiler
 from .router import RouterProfiler
 from .utils import (
@@ -150,47 +150,13 @@ def _estimate_moe_a2a_time_ms(config, batch_size: int, seq_len: int, gemm_backen
     overhead (token permutation) is kept separate and not included here. The
     analytical model provides the base communication time for scaling purposes.
 
-    Returns 0.0 when EP <= 1 (all experts are local, no A2A needed).
+    Returns 0.0 when EP <= 1 (all experts are local, no A2A needed), and under
+    MegaMoE, whose dispatch / combine run inside the MoE profiler's stages.
     """
-    ep = getattr(config.model_parallel_config, "expert_model_parallel_size", 1) or 1
-    if ep <= 1:
+    if mega_moe_mode(config.model_config) is not None:
         return 0.0
-
-    tp = config.model_parallel_config.tensor_model_parallel_size
-    pp = config.model_parallel_config.pipeline_model_parallel_size
-    cp = getattr(config.model_parallel_config, "context_parallel_size", 1) or 1
-    hidden_size = config.model_config.hidden_size
-    moe_router_topk = getattr(config.model_config, "moe_router_topk", 2)
-
-    # A2A message size: each rank sends/receives all routed tokens.
-    # #11: dispatch moves FP8 tokens (quantized expert inputs) under FP8
-    # training; combine moves BF16 (reduced expert outputs).  The two directions
-    # therefore use different element sizes -- matching the permute model, which
-    # already dispatches fp8 -- so the old flat BF16 (*2) over-counted dispatch.
-    tokens_per_batch = batch_size * seq_len
-    disp_bpe = 1 if getattr(config.model_config, "fp8", None) else 2
-    dispatch_size_bytes = tokens_per_batch * hidden_size * moe_router_topk * disp_bpe
-    combine_size_bytes = tokens_per_batch * hidden_size * moe_router_topk * 2
-
-    # Setup collective communication args
-    gpus_per_node = int(os.environ.get("GPUS_PER_NODE", "8"))
-    num_nodes = int(os.environ.get("NNODES", "1"))
-
-    coll_args = get_default_args(
-        num_nodes=num_nodes,
-        gpus_per_node=gpus_per_node,
-        tp=tp,
-        pp=pp,
-        ep=ep,
-        cp=cp,
-    )
-
-    # Analytical A2A communication time (base model only)
-    a2a_dispatch_us = cm.alltoall(coll_args, dispatch_size_bytes, ep, groups=["ep"])
-    a2a_combine_us = cm.alltoall(coll_args, combine_size_bytes, ep, groups=["ep"])
-    a2a_ms = (a2a_dispatch_us + a2a_combine_us) / 1000.0
-
-    return a2a_ms
+    dispatch_ms, combine_ms = moe_a2a_parts_ms(config, batch_size, seq_len)
+    return dispatch_ms + combine_ms
 
 
 def _deepep_overlap_efficiency(config) -> float:
