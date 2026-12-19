@@ -1006,6 +1006,29 @@ jobs:
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_671b \
             --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_16b_fp8 \
             --junitxml="${GITHUB_WORKSPACE}/test-reports/torchtitan-e2e.xml"
+      - name: Run Primus diffusers integration tests
+        timeout-minutes: ${{ env.PRIMUS_CI_FULL == '1' && 90 || 45 }}
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          set -e
+          export HSA_NO_SCRATCH_RECLAIM=1 TORCH_DISABLE_NATIVE_JIT=1
+          # Keep the torchrun children out of the E2E coverage hook.
+          unset COVERAGE_PROCESS_START
+          # The golden-value cases and the other gpu tests of the diffusers path. --require-gpu: a gpu test that
+          # finds no GPU, gfx950 device, Primus-Turbo or diffusers fails instead of skipping.
+          TIER_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || TIER_ARGS=(-m "not weekly")
+          MAXFAIL_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          # timeout-minutes stops only the runner side of a step: the pytest on the workload would keep the GPUs and
+          # never write its junit. Stop pytest with SIGINT a few minutes before that limit instead (45 or 90).
+          LIMIT=87
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || LIMIT=42
+          timeout --signal=INT --kill-after=120 "${LIMIT}m" \
+            pytest "${MAXFAIL_ARGS[@]}" -s ./tests/integration_tests/backends/diffusion/diffusers "${TIER_ARGS[@]}" --require-gpu \
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/diffusers-integration.xml"
       - name: Run Primus CLI tool smoke (benchmark / preflight, E2E coverage)
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
         continue-on-error: true
