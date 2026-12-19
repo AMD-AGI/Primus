@@ -257,6 +257,19 @@ class TestModuleFlags:
             with pytest.raises(ValueError, match="mxfp6_fwd_fp4_joint_mlp_parts"):
                 joint_mlp_parts(bad)
 
+    @pytest.mark.parametrize("value", ["ALL", " all ", "All", "all "])
+    def test_parts_all_ignores_case_and_blanks(self, value):
+        assert joint_mlp_parts(value) == frozenset(JOINT_MLP_PARTS)
+
+    def test_parts_list_ignores_blanks_but_not_case(self):
+        assert joint_mlp_parts(" txt_fc1 , txt_fc2 ") == {"txt_fc1", "txt_fc2"}
+        with pytest.raises(ValueError, match=r"unknown: \['TXT_FC1'\]"):
+            joint_mlp_parts("TXT_FC1")
+
+    def test_parts_error_names_the_unknown_parts(self):
+        with pytest.raises(ValueError, match=r"unknown: \['bogus'\]"):
+            joint_mlp_parts("txt_fc1,bogus")
+
     def _block(self):
         mlp = lambda: SimpleNamespace(  # noqa: E731
             linear_fc1=_bare_linear(), linear_fc2=_bare_linear(mx.MXFP6RowParallelLinear)
@@ -338,6 +351,10 @@ class TestConfig:
     def test_unknown_part(self):
         with pytest.raises(ValueError, match="mxfp6_fwd_fp4_joint_mlp_parts"):
             _diffusion_config(mxfp6_fwd_fp4_joint_mlp=True, mxfp6_fwd_fp4_joint_mlp_parts="txt_fc9")
+
+    @pytest.mark.parametrize("value", ["ALL", " all ", " txt_fc1 , txt_fc2"])
+    def test_parts_value_is_normalised(self, value):
+        _diffusion_config(mxfp6_fwd_fp4_joint_mlp=True, mxfp6_fwd_fp4_joint_mlp_parts=value)
 
 
 # ---------------------------------------------------------------------------
