@@ -78,6 +78,9 @@ CASES = {
     "p2_ac_r1": dict(model="wan", reshard=True, ac=True, steps=3),
     "p2_nuc_ep2": dict(model="nucleus", ep=2, reshard=False, steps=3),
     "p2_nuc_ep2_ac": dict(model="nucleus", ep=2, reshard=True, ac=True, steps=3),
+    # timing: replay (step 1 is the warm-up, step 2 measures the costs, step 3 waits the simulator's gaps): the same bits as the real pipeline
+    "p2_timing": dict(model="wan", reshard=False, steps=3, timing="replay"),
+    "p2_timing_nuc_ep2": dict(model="nucleus", ep=2, reshard=True, steps=3, timing="replay"),
     # a slice run longer than the recording: refused at the step that has none
     "p2_missing": dict(
         model="wan",
@@ -146,7 +149,13 @@ def _args(spec, root, phase, k=None):
         )
         pp_section.update(
             virtual=dict(
-                pp=2, V=1, rank=k, schedule="1f1b", microbatches=M, neighbours=neighbours, timing="free"
+                pp=2,
+                V=1,
+                rank=k,
+                schedule="1f1b",
+                microbatches=M,
+                neighbours=neighbours,
+                timing=spec.get("timing", "free"),
             ),
             record_actions=os.path.join(root, "slice_actions_pp{pp_rank}_dp{dp_rank}.jsonl"),
             record_warmup_steps=1,
@@ -350,6 +359,23 @@ def _install(engine, store, sliced, loop):
         return gn
 
     engine.optimizer_step = wrapped
+    if sliced:
+        # every step's SliceResult (the runner is made at the first step): the idle gaps of ``timing: replay`` and the like
+        store["results"] = []
+        build = engine._build_runner
+
+        def building(recording):
+            runner = build(recording)
+            step = runner.step
+
+            def stepping(*args, **kwargs):
+                store["results"].append(step(*args, **kwargs))
+                return store["results"][-1]
+
+            runner.step = stepping
+            return runner
+
+        engine._build_runner = building
 
 
 def _after(engine, t, store, sliced):
@@ -609,6 +635,26 @@ def _compare_records(engine, store, real_header, real_steps, spec, problems):
     for key in ("pp", "pp_rank", "dp_rank", "schedule", "microbatches", "warmup_steps"):
         if header[key] != real_header[key]:
             problems.append(f"header {key}: slice {header[key]} vs real {real_header[key]}")
+    # timing: replay really ran: step 1 (the warm-up) and step 2 (the costs) ran without gaps; every later step waited a gap before a
+    # receive, and each wait lasted at least the time the simulator asked for
+    if spec.get("timing") == "replay":
+        results = store["results"]
+        if engine._runner.replay is None or engine._runner.replay.warmup_steps != 1:
+            problems.append("timing: replay: the runner was not given the real run's warm-up")
+        if [r.replayed for r in results] != [False, False] + [True] * (spec["steps"] - 2):
+            problems.append(f"timing: replay: steps replayed {[r.replayed for r in results]}")
+        for i, r in enumerate(results, start=1):
+            if not r.replayed and r.gaps:
+                problems.append(f"step {i}: gaps recorded before the costs were measured")
+            if r.replayed and not r.gaps:
+                problems.append(f"step {i}: timing: replay waited no idle gap")
+            for action, want, got in r.gaps:
+                if not want > 0 or got + 1e-4 < want:
+                    problems.append(
+                        f"step {i}: {action}: asked for a wait of {want} s, the wait took {got} s"
+                    )
+        if not engine._gap_note_logged:
+            problems.append("no step of the run replayed the gaps")
     # no state of a previous step stays in the stages
     for s_idx, stage in engine._runner.stages.items():
         if len(stage.output_chunks) > M:
