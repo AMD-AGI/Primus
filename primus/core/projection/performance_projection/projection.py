@@ -203,6 +203,17 @@ def _save_profiling_results(profiling_results, reduction_info, save_path):
         "profiling_results": serializable,
         "memory_results": memory_results,
     }
+    # JSON turns every dict key into a string.  The layer indices at the top
+    # level are restored by the loader; nested blocks looked up by number (the
+    # TP all-reduce measurements, keyed by group size) are named here so the
+    # loader can restore those too.
+    from primus.core.projection.performance_projection.bench_cache import (
+        int_keyed_paths,
+    )
+
+    nested = int_keyed_paths(serializable)
+    if nested:
+        payload["int_keyed"] = nested
 
     with open(save_path, "w") as f:
         json.dump(payload, f, indent=2)
@@ -252,6 +263,7 @@ def _load_profiling_results(load_path):
             profiling_results[int_key] = value
         except ValueError:
             profiling_results[key] = value
+    _restore_nested_int_keys(profiling_results, payload.get("int_keyed"))
 
     # Re-inject memory_results as a `_memory_benchmark` entry so any
     # consumer that previously read it from profiling_results keeps working.
@@ -260,6 +272,39 @@ def _load_profiling_results(load_path):
         profiling_results["_memory_benchmark"] = mem
 
     return profiling_results, payload.get("metadata", {})
+
+
+# Blocks keyed by number in artifacts written before the artifact named them.
+_INT_KEYED_BLOCKS = ("_tp_allreduce_benchmark",)
+
+
+def _restore_nested_int_keys(profiling_results: Dict[Any, Any], paths) -> None:
+    """Give nested blocks that are looked up by number their int keys back.
+
+    Without this a loaded artifact silently loses those measurements: the TP
+    all-reduce timings are keyed by group size, ``.get(2)`` on the reloaded
+    block finds nothing under ``"2"``, and the projection falls back to the
+    analytical collective model while reporting no error.
+
+    *paths* is what the artifact recorded when it was saved.  An artifact
+    from before that carries none, so the blocks known to be keyed by number
+    are restored when every one of their keys reads as an int.
+    """
+    from primus.core.projection.performance_projection.bench_cache import (
+        restore_int_keys,
+    )
+
+    if paths is None:
+        paths = []
+        for name in _INT_KEYED_BLOCKS:
+            block = profiling_results.get(name)
+            if (
+                isinstance(block, dict)
+                and block
+                and all(isinstance(k, str) and k.lstrip("-").isdigit() for k in block)
+            ):
+                paths.append([name])
+    restore_int_keys(profiling_results, [list(p) for p in paths])
 
 
 def _load_artifact(load_path):
@@ -3567,35 +3612,8 @@ def _benchmark_optimizer_step(trainer, rank, num_warmup=2, num_iters=5):
         return None
 
 
-def _run_layer_benchmark(primus_config, unknown_overrides, reduction_info=None, args=None):
-    module_config = primus_config.get_module_config("pre_trainer")
-    _limit_layers_for_projection(module_config)
-    rescale_info = _rescale_expert_parallelism(module_config)
-    training_config = convert_primus_config_to_projection_config(primus_config)
-    # Surface the bench-shaped training config to the caller so it can be
-    # persisted in the artifact (used by the memory extrapolator's load
-    # path).  This is a no-op when reduction_info is None.
-    if reduction_info is not None:
-        reduction_info["bench_training_config_summary"] = _summarize_bench_training_config(training_config)
-
-    rank = int(os.getenv("RANK", "0"))
-    world_size = int(os.getenv("WORLD_SIZE", "1"))
-
-    # Runs before the first memory snapshot: the GPU is idle, has memory to
-    # spare, and the calibration's buffers are freed (and peak stats reset)
-    # before the recorder starts tracking the high-water mark.
-    hw_calibration = _run_hardware_calibration(training_config, framework_of(module_config), rank, args)
-
-    # Memory benchmark recorder: snapshots per-rank GPU memory at key phases
-    # so the memory-projection extrapolator can predict target-cluster peak.
-    # Snapshots are rank-0-only (see MemoryBenchmarkRecorder).
-    mem_recorder = MemoryBenchmarkRecorder(rank=rank)
-    mem_recorder.snapshot("pre_trainer_init")
-
-    print("[Primus:Performance Projection] Preparing benchmark model build...")
-    cfg = primus_config.get_module_config("pre_trainer")
-    framework = framework_of(cfg)
-
+def _apply_benchmark_overrides(cfg):
+    """Set the switches the layer benchmark always runs with, whatever the YAML says."""
     # Disable overlap features and FSDP2 for profiling (they add complexity without benefiting isolated layer benchmarking)
     # FSDP2 uses DTensor which causes issues with benchmarking inputs
     cfg.overlap_grad_reduce = False
@@ -3625,6 +3643,130 @@ def _run_layer_benchmark(primus_config, unknown_overrides, reduction_info=None, 
             if not getattr(cfg, flag, False):
                 setattr(cfg, flag, True)
                 print(f"[Primus:Performance Projection] Auto-enabled {flag} for profiling accuracy")
+
+
+def _shape_config_for_benchmark(primus_config):
+    """Give *primus_config* the shape ``_run_layer_benchmark`` measures, without measuring.
+
+    The same edits, in the same order, that the benchmark makes before it
+    builds the model.  Returns the bench-shaped training config.
+    """
+    module_config = primus_config.get_module_config("pre_trainer")
+    with contextlib.redirect_stdout(io.StringIO()):
+        _limit_layers_for_projection(module_config)
+        _rescale_expert_parallelism(module_config)
+        training_config = convert_primus_config_to_projection_config(primus_config)
+        _apply_benchmark_overrides(module_config)
+    return training_config
+
+
+def _run_layer_benchmark_cached(primus_config, unknown_overrides, reduction_info=None, args=None):
+    """``_run_layer_benchmark``, or its stored result if this benchmark was measured before.
+
+    Returns what ``_run_layer_benchmark`` would and leaves *primus_config*,
+    *reduction_info* and the calibrated HBM bandwidth as it would; see
+    ``bench_cache`` for what makes two benchmarks the same.
+    """
+    from primus.core.projection.performance_projection import bench_cache
+
+    rank = int(os.getenv("RANK", "0"))
+    session = bench_cache.open_session(args, rank)
+    if session is None:
+        return _run_layer_benchmark(primus_config, unknown_overrides, reduction_info, args=args)
+
+    def load_results(path):
+        return _load_profiling_results(path)[0]
+
+    key = None
+    entry = None
+    cached = None
+    if rank == 0:
+        # Whatever goes wrong here, the other ranks are waiting to be told what to do.
+        try:
+            shaped = copy.deepcopy(primus_config)
+            _shape_config_for_benchmark(shaped)
+            key = bench_cache.build_key(shaped, unknown_overrides, args, _ARTIFACT_SCHEMA_VERSION)
+            if session.mode == bench_cache.REFRESH:
+                print(f"{bench_cache.TAG} Measuring again, as asked (--bench-cache refresh).")
+            else:
+                entry, _, why = bench_cache.lookup(session.cache_dir, key)
+                if entry is not None:
+                    cached = bench_cache.load(entry, load_results)
+                else:
+                    print(f"{bench_cache.TAG} Measuring: {why}.")
+        except Exception as exc:
+            print(f"{bench_cache.TAG} Not used for this run ({type(exc).__name__}: {exc}); measuring.")
+            key = entry = cached = None
+        session.publish(entry)
+    else:
+        entry = session.follow()
+        if entry is not None:
+            cached = bench_cache.load(entry, load_results)
+
+    if cached is not None:
+        profiling_results, block = cached
+        training_config = _shape_config_for_benchmark(primus_config)
+        if reduction_info is not None:
+            reduction_info["bench_training_config_summary"] = _summarize_bench_training_config(
+                training_config
+            )
+        if rank == 0:
+            print("\n".join(bench_cache.describe_hit(entry, block)))
+        _apply_loaded_calibration(profiling_results.get("_hardware_calibration"), args, rank == 0)
+        return profiling_results
+
+    started = time.perf_counter()
+    profiling_results = _run_layer_benchmark(primus_config, unknown_overrides, reduction_info, args=args)
+    seconds = time.perf_counter() - started
+    if rank == 0 and key is not None:
+        try:
+            stored, why_not = bench_cache.store(
+                session.cache_dir,
+                key,
+                profiling_results,
+                seconds,
+                lambda path: _save_profiling_results(profiling_results, reduction_info or {}, path),
+                load_results,
+            )
+        except Exception as exc:
+            stored, why_not = None, f"{type(exc).__name__}: {exc}"
+        if stored is not None:
+            print(f"{bench_cache.TAG} Kept this measurement ({seconds:.0f} s) for later runs: {stored}")
+        else:
+            print(f"{bench_cache.TAG} This measurement was not kept: {why_not}.")
+    return profiling_results
+
+
+def _run_layer_benchmark(primus_config, unknown_overrides, reduction_info=None, args=None):
+    module_config = primus_config.get_module_config("pre_trainer")
+    _limit_layers_for_projection(module_config)
+    rescale_info = _rescale_expert_parallelism(module_config)
+    training_config = convert_primus_config_to_projection_config(primus_config)
+    # Surface the bench-shaped training config to the caller so it can be
+    # persisted in the artifact (used by the memory extrapolator's load
+    # path).  This is a no-op when reduction_info is None.
+    if reduction_info is not None:
+        reduction_info["bench_training_config_summary"] = _summarize_bench_training_config(training_config)
+
+    rank = int(os.getenv("RANK", "0"))
+    world_size = int(os.getenv("WORLD_SIZE", "1"))
+
+    # Runs before the first memory snapshot: the GPU is idle, has memory to
+    # spare, and the calibration's buffers are freed (and peak stats reset)
+    # before the recorder starts tracking the high-water mark.
+    hw_calibration = _run_hardware_calibration(training_config, framework_of(module_config), rank, args)
+
+    # Memory benchmark recorder: snapshots per-rank GPU memory at key phases
+    # so the memory-projection extrapolator can predict target-cluster peak.
+    # Snapshots are rank-0-only (see MemoryBenchmarkRecorder).
+    mem_recorder = MemoryBenchmarkRecorder(rank=rank)
+    mem_recorder.snapshot("pre_trainer_init")
+
+    print("[Primus:Performance Projection] Preparing benchmark model build...")
+    cfg = primus_config.get_module_config("pre_trainer")
+    framework = framework_of(cfg)
+
+    _apply_benchmark_overrides(cfg)
 
     print("[Primus:Performance Projection] Config (with profiling overrides):")
     print(f"  overlap_grad_reduce: {cfg.overlap_grad_reduce}")
@@ -5405,7 +5547,9 @@ def _launch_projection(args, overrides):
         # downstream pipeline simulation / multinode projection, but print
         # a side-by-side comparison.
         sim_results = _run_layer_simulation(copy.deepcopy(primus_config), args)
-        bench_results = _run_layer_benchmark(primus_config, unknown_overrides, reduction_info, args=args)
+        bench_results = _run_layer_benchmark_cached(
+            primus_config, unknown_overrides, reduction_info, args=args
+        )
 
         is_rank_0 = int(os.getenv("RANK", "0")) == 0
         if is_rank_0:
@@ -5435,7 +5579,9 @@ def _launch_projection(args, overrides):
         profiling_results = bench_results
     else:
         # Default: actual GPU benchmark
-        profiling_results = _run_layer_benchmark(primus_config, unknown_overrides, reduction_info, args=args)
+        profiling_results = _run_layer_benchmark_cached(
+            primus_config, unknown_overrides, reduction_info, args=args
+        )
 
     # ── Save bench artifact if requested ──
     # ``--save-benchmark`` (preferred) and ``--save-profiling`` (deprecated)

@@ -369,3 +369,29 @@ def test_fused_tiles_on_the_real_backend_grow_with_waves():
     tiles = [(64, 128, 128), (64, 128, 64)]
     one, four = sim.simulate_fused_tiles(tiles, n_cu), sim.simulate_fused_tiles(tiles, 4 * n_cu)
     assert 0 < one < four < 4 * one
+
+
+def test_coverage_yaml_reads_as_safe_load_does():
+    """The coverage check reads its YAML through libyaml; the documents must not differ."""
+    import yaml
+
+    root = Path(coverage.__file__).resolve().parents[3]
+    files = sorted((root / "configs").rglob("*.yaml")) + sorted(
+        (root / "core" / "projection").rglob("*.yaml")
+    )
+    assert len(files) > 20
+    for path in files:
+        text = path.read_text()
+        try:
+            want = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            with pytest.raises(type(exc)) as got:
+                coverage._yaml_load(text)
+            assert str(got.value) == str(exc), path
+            continue
+        assert repr(coverage._yaml_load(text)) == repr(want), path
+    with pytest.raises(yaml.YAMLError) as bad:
+        coverage._yaml_load("a: [1, 2\nb: {")
+    with pytest.raises(yaml.YAMLError) as ref:
+        yaml.safe_load("a: [1, 2\nb: {")
+    assert str(bad.value) == str(ref.value)

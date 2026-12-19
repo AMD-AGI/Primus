@@ -246,6 +246,17 @@ def _switches_on(key: str, val: Any) -> bool:
     return False
 
 
+def _yaml_load(text: str) -> Any:
+    """``yaml.safe_load``, through libyaml when PyYAML was built with it."""
+    fast = getattr(yaml, "CSafeLoader", None)
+    if fast is not None:
+        try:
+            return yaml.load(text, Loader=fast)
+        except yaml.YAMLError:
+            pass  # let the reference loader raise, so the message is unchanged
+    return yaml.safe_load(text)
+
+
 def yaml_chain(
     path: Path, *, strict: bool = True, seen: Optional[set] = None
 ) -> List[Tuple[Path, str, dict]]:
@@ -262,7 +273,7 @@ def yaml_chain(
     seen.add(path)
     text = path.read_text()
     try:
-        data = yaml.safe_load(text) or {}
+        data = _yaml_load(text) or {}
     except Exception:
         if strict:
             raise
@@ -299,7 +310,7 @@ def _acknowledged() -> Dict[str, str]:
         if not path.is_file():
             continue
         try:
-            for k, v in (yaml.safe_load(path.read_text()) or {}).items():
+            for k, v in (_yaml_load(path.read_text()) or {}).items():
                 out[str(k)] = str(v)
         except Exception as exc:
             warnings.warn(f"ignoring unreadable {path}: {exc}", stacklevel=2)
