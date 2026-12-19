@@ -530,6 +530,10 @@ class FluxPrecomputedSource(BatchSource):
     def _cuda(self) -> bool:
         return self.device is not None and torch.device(self.device).type == "cuda"
 
+    @property
+    def device_batches(self) -> bool:
+        return self._cuda  # prefetch_to_device: the prefetch thread already copied the batch
+
     def _thread_init(self) -> None:
         if self._cuda:
             torch.cuda.set_device(torch.device(self.device))
