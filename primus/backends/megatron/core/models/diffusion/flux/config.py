@@ -44,6 +44,10 @@ def openai_gelu_no_jit(x):
     return 0.5 * x * (1.0 + torch.tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x)))
 
 
+# BaseDiffusionConfig keys that option AdaLN's fused LayerNorm + modulate op (Primus-Turbo's ln_modulate).
+LN_MODULATE_KEYS = ("adaln_ln_modulate_strided", "adaln_ln_modulate_single_pass_bwd")
+
+
 @dataclass
 class FluxConfig(BaseDiffusionConfig):
     """
@@ -237,6 +241,8 @@ class FluxConfig(BaseDiffusionConfig):
                 "and single transformer blocks have different checkpoint schemas"
             )
 
+        self._validate_ln_modulate_options()
+
         # Xavier uniform for Megatron parallel linear layers (common Flux reference default).
         self.init_method = nn.init.xavier_uniform_
         self.output_layer_init_method = nn.init.xavier_uniform_
@@ -244,6 +250,29 @@ class FluxConfig(BaseDiffusionConfig):
         # Ensure axes_dim is a tuple
         if isinstance(self.axes_dim, list):
             self.axes_dim = tuple(self.axes_dim)
+
+    def _validate_ln_modulate_options(self):
+        """Refuse LN-modulate keys that would do nothing.
+
+        The ``adaln_ln_modulate_*`` keys option AdaLN's fused LayerNorm + modulate op. ``adaln_plain_ops`` and,
+        under torch.compile, ``torch_compile_fused_ln_modulate: false`` run AdaLN's plain ops instead, which
+        read none of them. (With torch.compile off ``torch_compile_fused_ln_modulate`` is not read.)
+        """
+        keys = [k for k in LN_MODULATE_KEYS if getattr(self, k)]
+        if not keys:
+            return
+        if self.adaln_plain_ops:
+            off = "adaln_plain_ops: true"
+            fix = "adaln_plain_ops: false"
+        elif self.enable_torch_compile and not self.torch_compile_fused_ln_modulate:
+            off = "torch_compile.fused_ln_modulate: false"
+            fix = "torch_compile.fused_ln_modulate: true"
+        else:
+            return
+        raise ValueError(
+            f"{', '.join(keys)} option AdaLN's fused LayerNorm + modulate, which {off} turns off, so they "
+            f"would do nothing. Unset them or set {fix}."
+        )
 
     def validate(self):
         """

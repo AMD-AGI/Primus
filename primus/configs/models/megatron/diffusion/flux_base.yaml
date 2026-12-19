@@ -99,6 +99,16 @@ guidance_embed: false      # Set true to enable CFG embedding
 
 # These defaults are compatible with Primus training conventions
 
+# Opt-in AdaLN options (speed only, they need no fp6; defaults are off)
+#   adaln_ln_modulate_strided: AdaLN's fused LayerNorm + modulate reads the scale / shift chunks of the
+#     modulation output in place instead of copying them (Primus-Turbo's ln_modulate op). Same values.
+#   adaln_ln_modulate_single_pass_bwd: the LayerNorm + modulate backward as one pass over the gradient
+#     and x. dx is bit-identical; dscale and dshift are regrouped fp32 sums.
+#   Both are refused with adaln_plain_ops: true and with torch_compile.fused_ln_modulate: false (when
+#   torch.compile is enabled), which run the plain ops. They need a Primus-Turbo with ln_modulate.
+adaln_ln_modulate_strided: false
+adaln_ln_modulate_single_pass_bwd: false
+
 # ==============================================================================
 # Notes
 # ==============================================================================

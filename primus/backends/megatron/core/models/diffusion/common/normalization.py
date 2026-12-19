@@ -19,7 +19,7 @@ Reference:
     - Flux Paper: "Flux: A Scalable Diffusion Model"
 """
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -875,19 +875,104 @@ _triton_fused_ln_modulate.register_autograd(
 )
 
 
+# ---------------------------------------------------------------------------
+# LN-modulate options (opt-in) on Primus-Turbo's ``primus_turbo::ln_modulate*`` ops (``ln_modulate`` in
+# ``primus_turbo.pytorch.ops.normalization``, the Megatron [S, B, H] layout of ``adaln_modulate`` /
+# ``gated_residual_adaln``). ``opts`` is an int (so it traces), set per AdaLN from its config by
+# ``ln_modulate_opts``; 0 runs the kernels of this module unchanged.
+#   LN_MOD_STRIDED      (adaln_ln_modulate_strided)  read scale / shift where they are -- AdaLN hands over
+#                        chunks of its modulation output, rows 6H (or 3H / 2H) apart -- instead of
+#                        copying them contiguous first. Same values: the kernels take the row stride.
+#   LN_MOD_SINGLE_PASS  (adaln_ln_modulate_single_pass_bwd)  the backward as one pass over grad_output and x.
+#                        dx is bit-identical to the two-kernel path; dscale and dshift are fp32 sums
+#                        regrouped over 16 sequence slices.
+# ---------------------------------------------------------------------------
+
+# Primus-Turbo's option bits of its ``ln_modulate`` op (compared with its own constants when it is first imported).
+LN_MOD_STRIDED, LN_MOD_SINGLE_PASS = 1, 2
+
+# Why Primus-Turbo's ``ln_modulate`` op cannot be used (None: it can); found by ``turbo_ln_modulate_error`` the first
+# time it is asked for.
+_UNCHECKED = object()
+_turbo_ln_mod_error = _UNCHECKED
+
+
+def turbo_ln_modulate_error() -> Optional[BaseException]:
+    """Why Primus-Turbo's ``ln_modulate`` op is not usable, or None when it is.
+
+    Primus-Turbo is imported here, on the first call, and not when this module is imported: its import
+    initialises a GPU and raises RuntimeError on a host without one, and the diffusion configs import this module.
+    The result is kept, so the import runs once. An import error (no ``ln_modulate`` in this Turbo) and a
+    RuntimeError are both kept to be named by ``require_turbo_ln_modulate``.
+    """
+    global _turbo_ln_mod_error
+    if _turbo_ln_mod_error is _UNCHECKED:
+        try:  # a Primus-Turbo with ``ln_modulate`` (registers torch.ops.primus_turbo.ln_modulate*)
+            from primus_turbo.pytorch.ops.normalization import (
+                LN_MODULATE_SINGLE_PASS,
+                LN_MODULATE_STRIDED,
+            )
+        except Exception as exc:  # no ln_modulate in this Turbo, or its import fails on this host
+            _turbo_ln_mod_error = exc
+        else:
+            _turbo_ln_mod_error = None
+            if (LN_MODULATE_STRIDED, LN_MODULATE_SINGLE_PASS) != (LN_MOD_STRIDED, LN_MOD_SINGLE_PASS):
+                _turbo_ln_mod_error = RuntimeError(
+                    f"its option bits are ({LN_MODULATE_STRIDED}, {LN_MODULATE_SINGLE_PASS}), this module "
+                    f"passes ({LN_MOD_STRIDED}, {LN_MOD_SINGLE_PASS})"
+                )
+    return _turbo_ln_mod_error
+
+
+def require_turbo_ln_modulate(what: str, remedy: str) -> None:
+    """Raise unless Primus-Turbo's ``ln_modulate`` op is importable. ``what`` names the setting that asks for
+    it, ``remedy`` how to run without it."""
+    error = turbo_ln_modulate_error()
+    if error is not None:
+        raise RuntimeError(
+            f"{what} runs on Primus-Turbo's ln_modulate op, which is not available from this Primus-Turbo "
+            f"({error}). Install a Primus-Turbo with ln_modulate (primus_turbo.pytorch.ops."
+            f"normalization) or {remedy}."
+        ) from error
+
+
+def ln_modulate_opts(config) -> int:
+    """The ``opts`` bits of the fused LN-modulate ops from ``config`` (the keys above; absent keys are off).
+
+    Any bit set needs Primus-Turbo's ``ln_modulate`` op: without it this raises rather than run the key's
+    path on other kernels.
+    """
+    opts = (LN_MOD_STRIDED if getattr(config, "adaln_ln_modulate_strided", False) else 0) | (
+        LN_MOD_SINGLE_PASS if getattr(config, "adaln_ln_modulate_single_pass_bwd", False) else 0
+    )
+    if opts:
+        require_turbo_ln_modulate(
+            "adaln_ln_modulate_strided / adaln_ln_modulate_single_pass_bwd", "unset these keys"
+        )
+    return opts
+
+
 def _fused_eager_ln_modulate(
     norm_module: nn.Module,
     x: Tensor,
     scale: Tensor,
     shift: Tensor,
     use_triton_ops: bool = False,
+    opts: int = 0,
 ) -> Tensor:
     """Fused LayerNorm + modulate via a single Triton kernel.
 
     Computes norm(x) * (1 + scale) + shift in one pass, avoiding the
     intermediate ln_out write/read to DRAM.  Only valid for
     elementwise_affine=False norms (no learnable weight/bias).
+    ``opts``: the ``LN_MOD_*`` bits (``ln_modulate_opts``); 0 calls the ops as before, any other value
+    Primus-Turbo's ``ln_modulate`` ops.
     """
+    if opts:
+        ops = torch.ops.primus_turbo
+        _turbo_fn = ops.ln_modulate_v2 if use_triton_ops else ops.ln_modulate
+        out, _mean, _rstd = _turbo_fn(x, scale, shift, norm_module.eps, opts)
+        return out
     _ln_mod_fn = _triton_fused_ln_modulate if use_triton_ops else _opaque_fused_ln_modulate
     out, _mean, _rstd = _ln_mod_fn(
         x,
@@ -1013,6 +1098,7 @@ class AdaLN(MegatronModule):
 
         self._adaln_plain_ops = getattr(config, "adaln_plain_ops", False)
         self._use_triton_ops = getattr(config, "use_triton_ops", False)
+        self._ln_mod_opts = ln_modulate_opts(config)
 
         if self._adaln_plain_ops:
             self.use_fused_ln_modulate = False
@@ -1102,7 +1188,9 @@ class AdaLN(MegatronModule):
             return self.modulate(input_layernorm_output, shift, scale)
 
         if self.use_fused_ln_modulate:
-            return _fused_eager_ln_modulate(layernorm, x, scale, shift, self._use_triton_ops)
+            return _fused_eager_ln_modulate(
+                layernorm, x, scale, shift, self._use_triton_ops, self._ln_mod_opts
+            )
 
         input_layernorm_output = layernorm(x).type_as(x)
         return self.modulate(input_layernorm_output, shift, scale)
@@ -1195,6 +1283,7 @@ class AdaLNContinuous(MegatronModule):
             self.use_fused_ln_modulate = True
 
         self._use_triton_ops = getattr(config, "use_triton_ops", False)
+        self._ln_mod_opts = ln_modulate_opts(config)
 
     def forward(self, x: Tensor, conditioning_embedding: Tensor) -> Tensor:
         """
@@ -1219,7 +1308,9 @@ class AdaLNContinuous(MegatronModule):
             return x
 
         if self.use_fused_ln_modulate:
-            return _fused_eager_ln_modulate(self.norm, x, scale, shift, self._use_triton_ops)
+            return _fused_eager_ln_modulate(
+                self.norm, x, scale, shift, self._use_triton_ops, self._ln_mod_opts
+            )
 
         ln_out = self.norm(x)
         _mod_fn = _triton_modulate if self._use_triton_ops else _opaque_modulate

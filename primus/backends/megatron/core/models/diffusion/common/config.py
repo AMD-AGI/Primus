@@ -47,6 +47,9 @@ class BaseDiffusionConfig(TransformerConfig):
             (default: False)
         mxfp6_fwd_fp4_joint_mlp / _parts / mxfp6_fwd_fp4_joint_txt_proj: Flux joint blocks'
             linears that run the MXFP4 forward (default: off / 'all' / off)
+        adaln_ln_modulate_strided: AdaLN's fused LN-modulate reads the scale / shift chunks in place, no contiguous
+            copies (default: False)
+        adaln_ln_modulate_single_pass_bwd: single-pass LN-modulate backward (default: False)
         sensitive_layers_enabled: Enable sensitive layer configuration (default: False)
         sensitive_layers_start: Number of sensitive layers at start (default: 0)
         sensitive_layers_end: Number of sensitive layers at end (default: 0)
@@ -128,6 +131,13 @@ class BaseDiffusionConfig(TransformerConfig):
     mxfp6_fwd_fp4_joint_mlp: bool = False
     mxfp6_fwd_fp4_joint_mlp_parts: str = "all"
     mxfp6_fwd_fp4_joint_txt_proj: bool = False
+
+    # LN-modulate options (opt-in), on Primus-Turbo's ln_modulate op; they change speed only and need no fp6.
+    # adaln_ln_modulate_strided: the fused LN-modulate reads AdaLN's scale / shift chunks in place.
+    # adaln_ln_modulate_single_pass_bwd: the LN-modulate backward as one pass over grad_output and x (dx, dscale,
+    # dshift from one read; 16 sequence slices).
+    adaln_ln_modulate_strided: bool = False
+    adaln_ln_modulate_single_pass_bwd: bool = False
 
     # Sensitive layer configuration (clean naming, maps to Megatron internals)
     sensitive_layers_enabled: bool = False
