@@ -39,6 +39,8 @@ class BaseDiffusionConfig(TransformerConfig):
         mxfp6_fused_wgrad_accum: MXFP6 linears write their weight gradient into main_grad
             (default: False)
         mxfp6_fused_mlp: MXFP6 MLPs fold the bias + GELU into the packer (default: False)
+        mxfp6_bwd_fp4_dgrad / mxfp6_bwd_fp4_wgrad: MXFP6 linears run dgrad / wgrad in MXFP4
+            (default: False)
         sensitive_layers_enabled: Enable sensitive layer configuration (default: False)
         sensitive_layers_start: Number of sensitive layers at start (default: 0)
         sensitive_layers_end: Number of sensitive layers at end (default: 0)
@@ -101,6 +103,12 @@ class BaseDiffusionConfig(TransformerConfig):
     # activation applied inside the MXFP6 packer. Raises at build time if an MLP cannot be
     # fused (activation other than tanh GELU, gated linear unit, ...).
     mxfp6_fused_mlp: bool = False
+
+    # Per-direction precision of the MXFP6 linears (the keys of the MXFP6 / MXFP4 Flux recipe: MXFP6
+    # forward, MXFP4 backward). The backward GEMMs in MXFP4 (A4W4), every operand rounded to nearest,
+    # from MXFP4 directions of the same packs.
+    mxfp6_bwd_fp4_dgrad: bool = False
+    mxfp6_bwd_fp4_wgrad: bool = False
 
     # Sensitive layer configuration (clean naming, maps to Megatron internals)
     sensitive_layers_enabled: bool = False
@@ -191,7 +199,12 @@ class BaseDiffusionConfig(TransformerConfig):
     def _validate_fp6(self):
         """Cross-checks for the Primus-owned MXFP6 fields (before the deferred FP8 settings)."""
         if self.fp6 is None:
-            for key in ("mxfp6_fused_wgrad_accum", "mxfp6_fused_mlp"):
+            for key in (
+                "mxfp6_fused_wgrad_accum",
+                "mxfp6_fused_mlp",
+                "mxfp6_bwd_fp4_dgrad",
+                "mxfp6_bwd_fp4_wgrad",
+            ):
                 if getattr(self, key):
                     raise ValueError(f"{key}=True needs fp6='mxfp6'.")
             return
