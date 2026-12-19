@@ -47,10 +47,13 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
 * CI: the CI image carries the pins. `.github/workflows/docker/Dockerfile` installs diffusers, torchao and peft at the versions
   of `requirements.txt` on top of `BASE_IMAGE` (a temporary block, to be deleted once the base image ships them). So
   `tests/unit_tests/backends/diffusion/diffusers` is collected by the core unit steps like every other backend, with no
-  diffusers-specific step in `ci.yaml`, and runs in full. The unit conftest skips each module marked `# requires-diffusers`
-  when an installed package does not satisfy `requirements.txt`; that is what happens on an image without the pins, such as
-  the stock `rocm/primus:v26.8` image (the trainer, engine, loop, model, objective, sampler, export, MLPerf, most
-  resilience and sync-free tests are skipped there).
+  diffusers-specific unit step in `ci.yaml`, and runs in full. The gfx950 job also runs the integration directory in a step of
+  its own, which needs the pins (`--require-gpu`). The CLI test on the stock Wan directory
+  (`test_generate_cli_on_the_stock_wan_directory`) needs the stock Wan2.1-T2V-1.3B-Diffusers checkpoint; `ci.yaml` mounts no
+  model directory, so it skips in CI, and `--require-gpu` does not turn that skip into a failure. The unit conftest skips each
+  module marked `# requires-diffusers` when an installed package does not satisfy `requirements.txt`; that is what happens on an
+  image without the pins, such as the stock `rocm/primus:v26.8` image (the trainer, engine, loop, model, objective, sampler,
+  export, MLPerf, most resilience and sync-free tests are skipped there).
 * Locally: `pip install -r primus/backends/diffusion/diffusers/requirements.txt` into a scratch environment or
   `pip install --no-deps --target <dir>` with `PYTHONPATH=<dir> pytest ...`, to keep the image's torch and triton.
 
@@ -73,5 +76,5 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
 ## Ownership
 
 There is no CODEOWNERS line for `/primus/backends/diffusion/diffusers/`, so only the default `*` owners apply. No
-CODEOWNERS or `ci.yaml` change is part of this stack; lines for the paths it adds (the backend package, its tests, docs
-and smoke configs) are for the repository owners to propose.
+CODEOWNERS change is part of this stack; lines for the paths it adds (the backend package, its tests, docs and smoke
+configs) are for the repository owners to propose.
