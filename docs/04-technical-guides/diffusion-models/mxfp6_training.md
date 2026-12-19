@@ -47,7 +47,7 @@ turbo_gemm_backend: fp6:aiter          # or: PRIMUS_TURBO_GEMM_BACKEND=fp6:aiter
 
 The layers read the policy once, when they are built.
 
-## Per-direction precision: MXFP4 backward
+## Per-direction precision: MXFP4 backward and forward
 
 These keys run some GEMMs of the MXFP6 linears in MXFP4 (A4W4, every operand rounded to nearest). The forward's
 packers write the MXFP4 directions next to the MXFP6 rows from the same read. They need a Primus-Turbo with MXFP4
@@ -59,3 +59,6 @@ reported once per direction and shape by a warning (from an eager forward; not w
 |---|---|---|
 | `mxfp6_bwd_fp4_dgrad` | `false` | Every MXFP6 linear's dgrad in MXFP4. |
 | `mxfp6_bwd_fp4_wgrad` | `false` | Every MXFP6 linear's wgrad in MXFP4 (into `main_grad` under `mxfp6_fused_wgrad_accum` as before). |
+| `mxfp6_fwd_fp4_joint_mlp` | `false` | The forward of the Flux joint blocks' MLP linears in MXFP4, for the parts below. The last joint block has no text MLP. |
+| `mxfp6_fwd_fp4_joint_mlp_parts` | `all` | `all`, or a comma list of `img_fc1`, `img_fc2`, `txt_fc1`, `txt_fc2`. |
+| `mxfp6_fwd_fp4_joint_txt_proj` | `false` | The forward of the joint blocks' text-stream attention out-projection in MXFP4. |

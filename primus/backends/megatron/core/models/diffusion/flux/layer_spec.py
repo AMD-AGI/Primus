@@ -205,6 +205,24 @@ class MMDiTLayer(TransformerLayer):
         else:
             self.context_mlp = None
 
+        # MXFP6 local spec: the joint block's linears that mxfp6_fwd_fp4_joint_mlp (_parts) /
+        # mxfp6_fwd_fp4_joint_txt_proj move to the MXFP4 forward (the text stream in the MXFP6 /
+        # MXFP4 Flux recipe).
+        if getattr(config, "fp6", None) is not None and (
+            getattr(config, "mxfp6_fwd_fp4_joint_mlp", False)
+            or getattr(config, "mxfp6_fwd_fp4_joint_txt_proj", False)
+        ):
+            from primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions import (
+                mark_joint_fp4_forwards,
+            )
+
+            mark_joint_fp4_forwards(
+                self.mlp,
+                self.context_mlp,
+                getattr(self.self_attention, "added_linear_proj", None),
+                config,
+            )
+
     def forward(
         self,
         hidden_states: Tensor,
