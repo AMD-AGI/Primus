@@ -42,9 +42,12 @@ labels, which is float32 under bf16 autocast (``exp`` runs in float32 there; fp3
 asks ``sample_labels`` on empty slices, so it follows the same rule. Every value is bit for bit the key-off value.
 
 The key moves the noise copies only. It helps when the batch is already on the device (``primus_diffusion_data.synthetic.device_resident:
-true``, or ``primus_diffusion_data.prefetch_to_device: true``): otherwise the engine issues the batch's own pinned copies at the start
-of ``forward_backward_batch``, after the optimizer step, and they queue behind the same gathers. ``noise_ahead_record()`` reports the
-early draws made, used and dropped (``run_summary.json``, ``noise_ahead``): a key whose draws are all dropped is a key-off run.
+true``, or ``primus_diffusion_data.device_lookahead: true``, which copies the next batch before the optimizer step): otherwise the
+engine issues the batch's own pinned copies at the start of ``forward_backward_batch``, after the optimizer step, and they queue behind
+the same gathers. ``primus_diffusion_data.prefetch_to_device: true`` does not avoid this: its prefetch thread copies the batch and then
+waits on the host for that copy (``ev.synchronize()``), behind the same gathers, so the wait moves to the host and the training thread
+still waits for its batch. ``noise_ahead_record()`` reports the early draws made, used and dropped (``run_summary.json``,
+``noise_ahead``): a key whose draws are all dropped is a key-off run.
 """
 
 from __future__ import annotations
