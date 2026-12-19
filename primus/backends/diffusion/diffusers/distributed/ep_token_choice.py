@@ -104,6 +104,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from primus.backends.diffusion.diffusers.distributed.pp_overlap import sync_hook
+
 _LOG = logging.getLogger(__name__)
 
 SCORE_FUNCS = ("softmax", "sigmoid")
@@ -481,6 +483,9 @@ class TokenChoiceExperts(nn.Module):
     independent of it: a dense per-token loop). ``apply_token_choice_ep`` wraps the weights as ``Shard(0)`` DTensors.
     """
 
+    #: the dispatch and the combine are bracketed with ``pp_overlap.sync_hook`` (the threaded DualPipeV overlap meets here; identity otherwise)
+    overlap_hooks = True
+
     def __init__(self, num_experts: int, hidden: int, inter: int, backend: str = "loop") -> None:
         super().__init__()
         if backend not in EXPERT_COMPUTE:
@@ -524,10 +529,12 @@ class TokenChoiceExperts(nn.Module):
             host = counts.tolist() if self.backend not in HOST_FREE_BACKENDS else None
             out = compute(rows, host, w_up, w_down, counts)
         else:
+            rows = sync_hook(rows, "A")  # overlap hook points A..D: see pp_overlap
             send, recv, matrix, local_lens = exchange_counts(counts, self._ep_group, ep)
             got = split_all_to_all(
                 rows, self._ep_group, send, recv
             )  # [sum recv, H]: source-major, expert-major inside
+            got = sync_hook(got, "B")
             # regroup by local expert: expert j = the j-th chunk of every source
             sizes = [c for row in matrix for c in row]  # (source, expert) chunks of ``got``
             chunks = got.split(sizes, dim=0)
@@ -543,7 +550,9 @@ class TokenChoiceExperts(nn.Module):
             back = torch.cat(
                 [pieces[j * ep + s] for s in range(ep) for j in range(local)], dim=0
             )  # (source, expert) order
+            back = sync_hook(back, "C")
             out = split_all_to_all(back, self._ep_group, recv, send)  # reverse: swapped splits
+            out = sync_hook(out, "D")
         # the k expert outputs of a token are summed in fp32 (the weights are fp32), then cast to the input dtype
         weighted = out.float() * weights.reshape(-1)[order].unsqueeze(-1).float()
         y = torch.zeros(n_tokens, hidden, dtype=torch.float32, device=x.device)

@@ -127,6 +127,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.distributed.pp_overlap import sync_hook
 from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
 
 _LOG = logging.getLogger(__name__)
@@ -468,6 +469,9 @@ class PrimusEpExperts(nn.Module):
 
     # set by ``apply_ep``: ``_ep_group``, ``_ep_size``, ``_shape_agreed``, ``_agreed_rows``
 
+    #: the dispatch and the combine are bracketed with ``pp_overlap.sync_hook`` (the threaded DualPipeV overlap meets here; identity otherwise)
+    overlap_hooks = True
+
     def forward(self, x: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
         ep, experts = self._ep_size, self.num_experts
         local = experts // ep
@@ -486,8 +490,8 @@ class PrimusEpExperts(nn.Module):
             )
         n, hidden = x.shape[0] // experts, x.shape[-1]
         # chunk g of the send buffer: the experts of EP rank g (expert-major layout)
-        send = x.reshape(ep, local, n, hidden)
-        recv = all_to_all(send, self._ep_group)  # [source, local experts, n, H]
+        send = sync_hook(x.reshape(ep, local, n, hidden), "A")  # overlap hook points A..D: see pp_overlap
+        recv = sync_hook(all_to_all(send, self._ep_group), "B")  # [source, local experts, n, H]
         batch = recv.permute(1, 0, 2, 3).reshape(local, ep * n, hidden)
         w_up, w_down = self.gate_up_proj.to_local(), self.down_proj.to_local()
         gate_up = torch.bmm(batch, w_up)
@@ -495,7 +499,7 @@ class PrimusEpExperts(nn.Module):
         out = torch.bmm(F.silu(gate) * up, w_down)
         back = out.reshape(local, ep, n, hidden).permute(1, 0, 2, 3)
         # [owner, local experts, n, H] = experts in global order, received flat as [E * n, H] (not a view)
-        result = all_to_all(back, self._ep_group, (experts * n, hidden))
+        result = sync_hook(all_to_all(sync_hook(back, "C"), self._ep_group, (experts * n, hidden)), "D")
         return result.type_as(x)
 
     def _agree_on_shape(self, rows: int, device: Any) -> None:

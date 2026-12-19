@@ -4,13 +4,17 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``primus_diffusion_pp.virtual_stages: 2``: the pipeline engine with two model chunks per rank, run by torch's interleaved 1F1B.
+"""``primus_diffusion_pp.virtual_stages: 2``: the pipeline engine with two model chunks per rank, run by torch's interleaved 1F1B,
+zero-bubble V (``schedule: zbv``) or DualPipeV (``schedule: dualpipev``).
 
-A pipeline of ``pp_size`` ranks with ``virtual_stages: 2`` has ``2 * pp_size`` stages. Rank ``r`` holds stages ``r`` and ``r +
-pp_size`` (the looped placement: stage ``s`` lives on rank ``s % pp_size``), so every stage's neighbours are on the adjacent rank
-(rank ``pp_size - 1`` hands over to rank 0 for the second lap). The layout is the one of ``pp_layout.resolve_layout`` for
-``2 * pp_size`` stages; the keys that fix or weigh a stage (``split``, ``first_stage_blocks``, ``last_stage_blocks``, ``balance:
-cost``) are not supported yet with two chunks per rank.
+A pipeline of ``pp_size`` ranks with ``virtual_stages: 2`` has ``2 * pp_size`` stages. With ``schedule: 1f1b`` rank ``r`` holds stages
+``r`` and ``r + pp_size`` (the looped placement: stage ``s`` lives on rank ``s % pp_size``), so every stage's neighbours are on the
+adjacent rank (rank ``pp_size - 1`` hands over to rank 0 for the second lap). With ``schedule: zbv`` or ``dualpipev`` the placement is the
+V: rank ``r`` holds stages ``r`` and ``2 * pp_size - 1 - r``, the stages go down the ranks and back up, the last rank holds two adjacent
+stages (it hands one to the other without a send) and rank 0 holds the first **and the last** stage, so the loss, and the broadcast of
+the step's losses, are on rank 0 (``_loss_pp_rank``). The layout is the one of ``pp_layout.resolve_layout`` for ``2 * pp_size`` stages;
+the keys that fix or weigh a stage (``split``, ``first_stage_blocks``, ``last_stage_blocks``, ``balance: cost``) are not supported yet
+with two chunks per rank.
 
 What is the same as the one-stage engine (``pp.PipelineEngine``, which this subclass extends): the micro-batch buffering, the noise
 and loss replay, the loss closure, the autocast, the aux-loss scale, the global gradient norm and clip, and the stage forward of the
@@ -20,19 +24,31 @@ model's ``pp_plan()`` (every chunk is that forward over its own blocks). What di
   (the slice runner's chunk class, built by :func:`build_virtual_rank`); each chunk is its own FSDP2 root (``fsdp.apply_fsdp`` with
   the policy of ``fsdp.fsdp_kwargs``, applied by the slice's ``slice_engine.SliceShardBuildHook``, which shards the chunks of any
   model that has them), which torch's runtime needs to unshard, reshard and reduce one stage at a time;
-* the schedule is ``ScheduleInterleaved1F1B`` over one ``PipelineStage`` per chunk, with torch's own defaults for the FSDP
-  look-ahead and the reduce-grad placement; the executed action list is torch's lowered list;
-* the static stage metadata is made by one no-grad dry run that follows the stages in order across the ranks.
+* the schedule is ``ScheduleInterleaved1F1B``, ``ScheduleZBVZeroBubble`` or ``ScheduleDualPipeV`` over one ``PipelineStage`` per chunk,
+  with torch's own defaults for the FSDP look-ahead and the reduce-grad placement; the executed action list is torch's lowered list.
+  ZBV and DualPipeV split the backward of some micro-batches into an input half (``I``) and a weight half (``W``); each stage's weight
+  gradients still land in micro-batch order, so the accumulated gradients equal the one-chunk 1F1B's bit for bit (tests assert that order
+  from the action list first). DualPipeV's ``OVERLAP_F_B`` action runs its forward and backward one after the other
+  (``primus_diffusion_pp.overlap: sequential``, torch's own execution) or on two threads that meet at the expert-parallel all-to-alls
+  (``overlap: threaded``, ``pp_overlap.py``);
+* the static stage metadata is made by one no-grad dry run that follows the stages in order across the ranks (the stage-to-rank map of
+  the placement; two adjacent stages of one rank pass the activation directly).
 
-Supported: Wan and token-choice or expert-choice Nucleus with ``sharding: zero2 / zero3``, plain activation checkpointing, expert
-parallelism, ``stage_metadata: static`` and ``schedule: 1f1b``. Refused at setup, each with its message: more than two chunks per rank,
-``schedule: gpipe``, ``stage_metadata: dynamic``, the layout keys above, a number of micro-batches that torch's interleaved
-schedule does not take (a multiple of ``max(1, M // pp_size)`` is needed), hybrid sharding (``dp_replicate``), a checkpoint or
+Supported: Wan and token-choice or expert-choice Nucleus with ``sharding: zero2 / zero3``, plain activation checkpointing (interleaved
+1F1B), expert parallelism, ``stage_metadata: static`` and ``schedule: 1f1b / zbv / dualpipev``. Refused at setup, each with its message:
+more than two chunks per rank, ``schedule: zbv`` or ``dualpipev`` without ``virtual_stages: 2``, ``schedule: gpipe``,
+``stage_metadata: dynamic``, the layout keys above, a number of micro-batches that torch's interleaved schedule does not take (a multiple
+of ``max(1, M // pp_size)`` is needed) or, for DualPipeV, fewer than ``2 * pp_size``, hybrid sharding (``dp_replicate``), a checkpoint or
 export (the chunks are not the model's FSDP root, so the model's state-dict paths do not apply yet), the recording keys
 (``record_pipeline``, ``record_actions``, ``record_warmup_steps``: the schedule built here does not attach the recorder) and an
 explicit ``primus_diffusion_parallel.no_reshard_units`` (it would apply to each chunk, not to the model) and resuming from a checkpoint
 (``checkpoint.resume`` on and a complete ``step_N`` in ``training.output_dir``; the engine's ``load_checkpoint`` raises
-``NotImplementedError`` as the backstop).
+``NotImplementedError`` as the backstop). ZBV and DualPipeV also refuse
+activation checkpointing, ``primus_diffusion_moe.expert_backend: grouped_mm`` (the grouped GEMM's backward computes the input and the
+weight gradient in one call, so the I / W split would run it twice) and ``reshard_after_forward: true`` or
+``reshard_root_after_forward: true`` in every ``overlap`` mode (torch's I / W split reads a stage's parameters before FSDP2 re-gathers
+them, so the weight half of a resharded unit, or of a chunk root, which each chunk is, runs on sharded parameters and the gradients are
+lost or wrong; a value the perf policy resolved is refused when the engine builds the schedule).
 Context and tensor parallelism, compile, quantization, LoRA and the other refusals of ``pp.validate_pp`` hold as they do for
 one stage per rank.
 """
@@ -46,6 +62,7 @@ import torch
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.distributed.pp import (
     SECTION,
+    V_SCHEDULES,
     PipelineEngine,
     PpConfig,
     _meta_of,
@@ -65,9 +82,33 @@ from primus.backends.diffusion.diffusers.distributed.slice_runner import (
 from primus.backends.diffusion.diffusers.engine.engine import DiffusersEngine
 
 NO_RESHARD_KEY = "primus_diffusion_parallel.no_reshard_units"
-PLACEMENT = "looped"  #: stage ``s`` lives on rank ``s % pp_size`` (torch's default stage-to-rank mapping)
+RESHARD_KEY = "primus_diffusion_parallel.reshard_after_forward"
+ROOT_KEY = "primus_diffusion_parallel.reshard_root_after_forward"  #: unset: the root follows ``reshard_after_forward``
+AC_KEY = "primus_diffusion_parallel.activation_checkpointing"
+EXPERT_BACKEND_KEY = "primus_diffusion_moe.expert_backend"
+PLACEMENT = "looped"  #: stage ``s`` lives on rank ``s % pp_size`` (torch's default stage-to-rank mapping): ``schedule: 1f1b``
+V_PLACEMENT = "v"  #: stages ``r`` and ``2 * pp_size - 1 - r`` on rank ``r`` (torch's ``style="v"``): ``schedule: zbv / dualpipev``
 #: the layout keys that fix or weigh a stage: not supported yet with two chunks per rank
 FIXED_LAYOUT_KEYS = ("split", "first_stage_blocks", "last_stage_blocks", "prologue_cost", "epilogue_cost")
+
+
+# --------------------------------------------------------------------------------------------- placement
+
+
+def placement(schedule: str) -> str:
+    """The stage placement of a schedule: the V for ``zbv`` and ``dualpipev``, the looped one for the interleaved ``1f1b``."""
+    return V_PLACEMENT if schedule in V_SCHEDULES else PLACEMENT
+
+
+def stage_rank(stage: int, pp: int, place: str) -> int:
+    """The pipeline rank that holds ``stage`` of the ``2 * pp`` stages (torch's ``generate_stage_to_rank_mapping``)."""
+    if not 0 <= stage < 2 * pp:
+        raise ValueError(f"stage {stage} does not exist in a pipeline of {pp} ranks x 2 chunks")
+    if place == PLACEMENT:
+        return stage % pp
+    if place == V_PLACEMENT:
+        return stage if stage < pp else 2 * pp - 1 - stage
+    raise ValueError(f"virtual stage placement must be {PLACEMENT!r} or {V_PLACEMENT!r}, got {place!r}")
 
 
 # --------------------------------------------------------------------------------------------- refusals
@@ -83,6 +124,11 @@ def interleaved_accepts(pp: int, microbatches: int) -> bool:
     return microbatches >= 1 and microbatches % interleaved_rounds(pp, microbatches) == 0
 
 
+def dualpipev_accepts(pp: int, microbatches: int) -> bool:
+    """Torch's rule for the micro-batch count of ``ScheduleDualPipeV``: at least as many micro-batches as stages (``2 * pp``)."""
+    return microbatches >= 2 * pp
+
+
 def validate_virtual(
     pp: int,
     cfg: PpConfig,
@@ -91,19 +137,26 @@ def validate_virtual(
     checkpoints: bool = False,
     resume_from: Optional[str] = None,
 ) -> None:
-    """The refusals of ``virtual_stages > 1``, at setup (``pp > 1``; the refusals every pipeline has are ``pp.validate_pp``'s).
-    ``resume_from`` is the complete checkpoint the loop would resume from (the newest ``step_N`` of ``training.output_dir`` while
-    ``checkpoint.resume`` is on; every rank sees the same directory, as the resume needs), else ``None``."""
-    if cfg.virtual_stages <= 1:
+    """The refusals of two chunks per rank (``virtual_stages > 1`` or a V schedule), at setup (``pp > 1``; the refusals every pipeline
+    has are ``pp.validate_pp``'s). ``resume_from`` is the complete checkpoint the loop would resume from (the newest ``step_N`` of
+    ``training.output_dir`` while ``checkpoint.resume`` is on; every rank sees the same directory, as the resume needs), else ``None``."""
+    v_schedule = cfg.schedule in V_SCHEDULES
+    if cfg.virtual_stages <= 1 and not v_schedule:
         return
     where = f"{SECTION}.virtual_stages: {cfg.virtual_stages}"
 
     def refuse(what: str) -> None:
         raise ValueError(f"{where} is not supported yet with {what}")
 
-    if cfg.schedule != "1f1b":
+    if v_schedule and cfg.virtual_stages != 2:
+        raise ValueError(
+            f"{SECTION}.schedule: {cfg.schedule} needs {SECTION}.virtual_stages: 2 (the V placement has exactly two chunks per rank), "
+            f"got {cfg.virtual_stages}"
+        )
+    if cfg.schedule == "gpipe":
         refuse(
-            f"{SECTION}.schedule: {cfg.schedule} (virtual_stages: 2 runs torch's interleaved 1F1B; set {SECTION}.schedule: 1f1b)"
+            f"{SECTION}.schedule: {cfg.schedule} (virtual_stages: 2 runs torch's interleaved 1F1B, zero-bubble V or DualPipeV; "
+            f"set {SECTION}.schedule: 1f1b, zbv or dualpipev)"
         )
     if cfg.stage_metadata != "static":
         refuse(f"{SECTION}.stage_metadata: {cfg.stage_metadata} (use static)")
@@ -150,7 +203,9 @@ def validate_virtual(
             f"resuming from a checkpoint ({resume_from} is complete and checkpoint.resume is on; set checkpoint.resume: false "
             "or use an empty training.output_dir)"
         )
-    if not interleaved_accepts(pp, grad_accum):
+    if v_schedule:
+        _validate_v_schedule(pp, cfg, grad_accum)
+    elif not interleaved_accepts(pp, grad_accum):
         rounds = interleaved_rounds(pp, grad_accum)
         valid = [m for m in range(1, grad_accum + 2 * pp + 1) if interleaved_accepts(pp, m)]
         below = [m for m in valid if m < grad_accum]
@@ -161,6 +216,65 @@ def validate_virtual(
             f"training.gradient_accumulation_steps (the micro-batches) to be a multiple of its number of rounds "
             f"max(1, M // pp_size): got M = {grad_accum}, {rounds} rounds; use {near} (the nearest values it takes)"
         )
+
+
+def _validate_v_schedule(pp: int, cfg: PpConfig, grad_accum: int) -> None:
+    """What ``schedule: zbv`` and ``schedule: dualpipev`` refuse beyond the other two-chunk schedules."""
+    what = f"{SECTION}.schedule: {cfg.schedule}"
+    if options.flag(AC_KEY, False):
+        raise ValueError(
+            f"{what} is refused with {AC_KEY}: true (TorchTitan refuses expert parallelism with DualPipeV and activation "
+            "checkpointing; the zero-bubble V is held to the same rule in this version): leave activation checkpointing off"
+        )
+    if options.string(EXPERT_BACKEND_KEY, "").lower() == "grouped_mm":
+        raise ValueError(
+            f"{what} is refused with {EXPERT_BACKEND_KEY}: grouped_mm: the grouped GEMM's backward computes the input and the "
+            "weight gradient in one call, so torch's input / weight backward split would run it twice (use expert_backend: loop)"
+        )
+    if cfg.schedule == "dualpipev" and not dualpipev_accepts(pp, grad_accum):
+        raise ValueError(
+            f"{what} with parallelism.pp_size: {pp} needs training.gradient_accumulation_steps (the micro-batches) >= "
+            f"{2 * pp} (torch's DualPipeV takes at least as many micro-batches as stages), got M = {grad_accum}"
+        )
+    key = _resharded_key(explicit_only=True)
+    if key:
+        raise ValueError(_resharded(what, key))
+
+
+def _resharded(what: str, key: str) -> str:
+    return (
+        f"{what} is refused with {key}: true: torch's input / weight backward split reads a stage's parameters before FSDP2 "
+        f"re-gathers them, so the weight half finds them still sharded and their gradients are lost or wrong (use {key}: false, "
+        "the pipeline default)"
+    )
+
+
+def _resharded_key(explicit_only: bool) -> Optional[str]:
+    """The key that makes FSDP2 reshard a chunk's parameters after the forward, or ``None``. ``explicit_only``: what the config sets
+    (setup; a blank value is unset); otherwise the values the FSDP policy will apply, a perf policy's resolved ones included.
+    ``zero2`` never reshards after the forward, unit or root; an unset root value follows the unit value, which is checked on its own.
+    """
+    from primus.backends.diffusion.diffusers.distributed.ddp import (
+        sharding_from_options,
+    )
+
+    if sharding_from_options() == "zero2":
+        return None
+    for key, default in ((RESHARD_KEY, True), (ROOT_KEY, None)):
+        if explicit_only and not options.explicit(key):
+            continue
+        if options.flag(key, False if explicit_only else default):
+            return key
+    return None
+
+
+def refuse_resharded_v_chunks(schedule: str) -> None:
+    """The engine-time half of the refusal of ``reshard_after_forward: true`` and ``reshard_root_after_forward: true`` for
+    ``zbv`` and ``dualpipev``: setup sees only an explicit true, a value the perf policy resolved to true is refused here.
+    """
+    key = _resharded_key(explicit_only=False)
+    if key:
+        raise ValueError(_resharded(f"{SECTION}.schedule: {schedule}", key))
 
 
 # --------------------------------------------------------------------------------------------- chunks
@@ -178,11 +292,11 @@ def build_virtual_rank(model: Any, pm: Any, cfg: PpConfig) -> Any:
         cfg.virtual_stages,
         pm.pp_rank,
         cfg=cfg,
-        schedule=PLACEMENT,
+        schedule=placement(cfg.schedule),
         shard=pm.dims.dp_shard,
         expert_shard=ep,
     )
-    stages = virtual_stage_ids(pm.dims.pp, cfg.virtual_stages, pm.pp_rank, PLACEMENT)
+    stages = virtual_stage_ids(pm.dims.pp, cfg.virtual_stages, pm.pp_rank, placement(cfg.schedule))
     setattr(model, CHUNKS_ATTR, chunks_of_stages(model, stages, pm.dims.pp * cfg.virtual_stages, "this rank"))
     return model
 
@@ -191,8 +305,12 @@ def build_virtual_rank(model: Any, pm: Any, cfg: PpConfig) -> Any:
 
 
 class VirtualPipelineEngine(PipelineEngine):
-    """``PipelineEngine`` for ``virtual_stages: 2``: the chunks of this rank run under torch's ``ScheduleInterleaved1F1B``. See the module
-    docstring."""
+    """``PipelineEngine`` for ``virtual_stages: 2``: the chunks of this rank run under torch's ``ScheduleInterleaved1F1B``,
+    ``ScheduleZBVZeroBubble`` or ``ScheduleDualPipeV``. See the module docstring."""
+
+    @property
+    def _placement(self) -> str:
+        return placement(self.pp_config.schedule)
 
     # ------------------------------------------------------------------ build
     def initialize(self) -> None:
@@ -220,6 +338,19 @@ class VirtualPipelineEngine(PipelineEngine):
     def chunks(self) -> List[StageChunk]:
         return getattr(self.module, CHUNKS_ATTR)
 
+    # ------------------------------------------------------------------ where the loss is
+    def _loss_pp_rank(self, pm) -> int:
+        """The rank of the last stage: ``pp - 1`` of the looped placement, rank 0 of the V placement."""
+        return stage_rank(2 * pm.dims.pp - 1, pm.dims.pp, self._placement)
+
+    def is_mp_src_rank_with_outputs(self) -> bool:
+        pm = self._pmesh()
+        if pm is None or self._placement == PLACEMENT:
+            return super().is_mp_src_rank_with_outputs()
+        # the V puts the last stage, hence the loss, on the first pipeline rank: the rank that holds the step's outputs is the one that
+        # is the model-parallel source (the first stage's CP / TP source rank)
+        return pm.dims.is_mp_src(pm.rank)
+
     def _is_fsdp(self) -> bool:
         from torch.distributed.fsdp import FSDPModule
 
@@ -234,13 +365,33 @@ class VirtualPipelineEngine(PipelineEngine):
             for chunk in self.chunks:  # at rest the model's bare parameters are the shards again
                 chunk.bind_parameters()
 
+    def _schedule_class(self):
+        from torch.distributed.pipelining import (
+            ScheduleDualPipeV,
+            ScheduleInterleaved1F1B,
+            ScheduleZBVZeroBubble,
+        )
+
+        return {
+            "1f1b": ScheduleInterleaved1F1B,
+            "zbv": ScheduleZBVZeroBubble,
+            "dualpipev": ScheduleDualPipeV,
+        }[self.pp_config.schedule]
+
+    def _threaded(self) -> bool:
+        """The DualPipeV step runs its ``OVERLAP_F_B`` actions on two threads (``primus_diffusion_pp.overlap: threaded``)."""
+        return self.pp_config.schedule == "dualpipev" and self.pp_config.overlap == "threaded"
+
     def _build_schedule(self, micro, pm, ranks):
-        from torch.distributed.pipelining import PipelineStage, ScheduleInterleaved1F1B
+        from torch.distributed.pipelining import PipelineStage
+        from torch.distributed.pipelining.schedules import OVERLAP_F_B
 
         if self.pp_config.stage_metadata != "static":
             raise ValueError(
                 f"{SECTION}.stage_metadata: {self.pp_config.stage_metadata} is not supported yet with virtual_stages"
             )
+        if self.pp_config.schedule in V_SCHEDULES:
+            refuse_resharded_v_chunks(self.pp_config.schedule)
         for chunk in self.chunks:
             require_fsdp_root(chunk)
         device = torch.device(self.config.device)
@@ -250,32 +401,55 @@ class VirtualPipelineEngine(PipelineEngine):
             PipelineStage(c, c.stage, n, device, group=pm.pp_group, **meta[c.stage]) for c in self.chunks
         ]
         # torch's own defaults for the FSDP look-ahead (max_active_stages 3), the reduce-grad placement and the send budget
-        return ScheduleInterleaved1F1B(
+        schedule = self._schedule_class()(
             stages, self._microbatches, loss_fn=self._loss_closure, scale_grads=True
         )
+        if self._threaded():
+            from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
+                overlap_callback,
+            )
+
+            schedule.register_custom_function(OVERLAP_F_B, overlap_callback)
+        return schedule
+
+    def _schedule_scope(self):
+        """The threaded overlap's hooks are in the graph for the duration of the schedule step only."""
+        if not self._threaded():
+            return super()._schedule_scope()
+        from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
+            COORDINATOR,
+        )
+
+        return COORDINATOR.install()
 
     def _static_chunk_metadata(self, micro, pm, ranks, device, n_stages: int) -> Dict[int, Dict[str, Any]]:
         """``input_args`` / ``output_args`` / ``input_grads`` / ``output_grads`` of each chunk of this rank, from one no-grad dry run of
         the real chunks under the engine's autocast. The run follows the stages in order: stage ``s`` receives the output tuple of stage
-        ``s - 1`` (shapes and dtypes first, then the tensors) from the rank that holds it, runs, and sends its own output on. Every rank
-        walks the stages in the same order and takes part only in its own, so the chain cannot deadlock."""
+        ``s - 1`` (shapes and dtypes first, then the tensors) from the rank that holds it, runs, and sends its own output on; where the
+        placement puts stage ``s - 1`` (or ``s + 1``) on this very rank (the V's turn at the last rank) the tuple is handed over without a
+        send. Every rank walks the stages in the same order and takes part only in its own, so the chain cannot deadlock.
+        """
         dist = torch.distributed
         k, p = pm.pp_rank, pm.dims.pp
+        place = self._placement
         by_stage = {c.stage: c for c in self.chunks}
         shape = tuple(micro.xt.shape)
         like = lambda t, grad=False: torch.empty(  # noqa: E731
             t.shape, dtype=t.dtype, device=device
         ).requires_grad_(grad)
         out_meta: Dict[int, Dict[str, Any]] = {}
+        handed: Optional[tuple] = None  # the output of the previous stage when it ran on this rank
         for s in range(n_stages):
-            if s % p != k:
+            if stage_rank(s, p, place) != k:
                 continue
             chunk = by_stage[s]
             with torch.no_grad(), self._autocast():
                 if s == 0:
                     carry = self._first_args(micro)
+                elif stage_rank(s - 1, p, place) == k:
+                    carry = handed
                 else:
-                    src = ranks[(s - 1) % p]
+                    src = ranks[stage_rank(s - 1, p, place)]
                     (metas,) = _recv_objects(src, pm.pp_group)
                     carry = tuple(torch.empty(sh, dtype=dt, device=device) for sh, dt in metas)
                     for t in carry:
@@ -283,10 +457,13 @@ class VirtualPipelineEngine(PipelineEngine):
                 out = chunk(*carry, shape=shape, **self._stage_extra(micro))
                 if s < n_stages - 1:
                     outs = tuple(out)
-                    dst = ranks[(s + 1) % p]
-                    _send_objects([[_meta_of(t) for t in outs]], dst, pm.pp_group)
-                    for t in outs:
-                        dist.send(t.contiguous(), dst=dst, group=pm.pp_group)
+                    dst = stage_rank(s + 1, p, place)
+                    if dst == k:
+                        handed = outs
+                    else:
+                        _send_objects([[_meta_of(t) for t in outs]], ranks[dst], pm.pp_group)
+                        for t in outs:
+                            dist.send(t.contiguous(), dst=ranks[dst], group=pm.pp_group)
             _reshard(chunk)
             kw: Dict[str, Any] = {
                 "input_args": tuple(like(t, grad=s > 0) for t in carry),
