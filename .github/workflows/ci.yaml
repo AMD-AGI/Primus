@@ -49,8 +49,10 @@ env:
   # MegaMoE at GPT-OSS's 2880-wide experts with per-expert biases (#571), the
   # FlyDSL dense GEMM race fixes on gfx950 (#570), and the fused collective GEMMs with
   # the Ulysses GQA / MLA ops on them that MegaUlysses runs (#669, #671, #673, #674,
-  # #677, #678, #679).
-  PRIMUS_TURBO_COMMIT: b78982056c2423c2bd9212950b2a682bb316ef8b
+  # #677, #678, #679), the FlyDSL GEMM pipeline ordering fixes (dense bf16, FP8 and MXFP8
+  # NT, grouped FP8 NT: #706, #713, #716, #722, #724), the MXFP4 quantize fixes (#750),
+  # and the fused DiT block ops the Wan options call (#745).
+  PRIMUS_TURBO_COMMIT: eadfa6f8b15557baa181b46fdbf7adca77ea968d
   PRIMUS_TURBO_AITER_COMMIT: 04896172e283ecc389f0dfff6479c3379ed63fa1 # AITER v0.1.24.post1 (tag commit) — required by Primus-Turbo main aiter_utils.py
   #ROCSHMEM_COMMIT: 17ff985c026f9f97f85068647e863ab541dd5645 # Update version to 3.2.0 for 7.2.0 rocm release (#351) (#355)
   UCCL_COMMIT: 5afb4117893c58cc0c8557d9286336141a301053 # [EP]: fix fp8 error of internode_ll on amd gfx950 arch. (#710)
