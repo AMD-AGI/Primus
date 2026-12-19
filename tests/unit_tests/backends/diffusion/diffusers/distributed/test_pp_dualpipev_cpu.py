@@ -73,6 +73,27 @@ def test_the_zero_bubble_v_takes_fewer_micro_batches_than_two_per_stage():
     assert set(result["actions_per_step"]) == {"zbv"}
 
 
+def test_the_deferred_expert_weight_gradients_equal_the_immediate_ones():
+    """``expert_backend: grouped_mm`` (a stand-in of Turbo's ``grouped_gemm`` with its ``wgrad_sink`` contract) and
+    ``defer_wgrad: true`` on the V schedules, M = 4, against the one-chunk 1F1B without deferral: every expert gradient shard of step 0
+    is bitwise equal (and non-zero), the threaded run equals the sequential one on every step, and every stage's store pushed and ran its
+    tasks and was empty at every REDUCE_GRAD and at the end of every schedule (``found`` is empty only then).
+    """
+    result = _spawn("nuc_tc_pp2_defer")
+    for pair in ("zbv_vs_v1", "seq_vs_v1", "thr_vs_v1"):
+        r = result[pair]
+        assert r["grad_bitwise"][0] and r["loss_bitwise"][0] and r["grad_nonzero_fraction"] > 0.5, (pair, r)
+    for pair in ("thr_vs_seq", "thrz_vs_seq"):
+        r = result[pair]
+        assert r["grad_bitwise"] == [True] * 3 and r["params_bitwise"], (pair, r)
+    assert set(result["wgrad"]) == {"zbv", "seq", "thr", "thrz"}
+    for mode, ranks in result["wgrad"].items():
+        pushed_and_ran = all(
+            stores and all(s[1] > 0 and s[1] == s[2] + s[3] and s[3] == 0 for s in stores) for stores in ranks
+        )
+        assert pushed_and_ran, (mode, ranks)
+
+
 @pytest.mark.parametrize("case", ["wan_pp2_reshard_units", "wan_pp2_reshard_root"])
 def test_the_gradient_comparison_catches_the_resharded_chunks_the_engine_refuses(case):
     """With the engine's refusal switched off, ``reshard_after_forward: true`` (``units``) or ``reshard_root_after_forward: true``

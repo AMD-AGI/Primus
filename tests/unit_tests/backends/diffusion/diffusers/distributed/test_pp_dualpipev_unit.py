@@ -260,10 +260,62 @@ def test_activation_checkpointing_is_refused(fresh_options, schedule):
 
 
 @pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
-def test_the_grouped_gemm_is_refused_and_the_loop_is_not(fresh_options, schedule):
-    with pytest.raises(ValueError, match="expert_backend: grouped_mm"):
+def test_the_grouped_gemm_is_refused_without_defer_wgrad_and_the_loop_is_not(fresh_options, schedule):
+    # the message names the way out
+    with pytest.raises(ValueError, match=r"expert_backend: grouped_mm.*defer_wgrad: true"):
         _check(schedule, {"primus_diffusion_moe": {"expert_backend": "grouped_mm"}})
     _check(schedule, {"primus_diffusion_moe": {"expert_backend": "loop"}})
+
+
+GROUPED = {"primus_diffusion_moe": {"expert_backend": "grouped_mm"}}
+
+
+def test_the_defer_wgrad_key_defaults_to_off_and_is_read(fresh_options):
+    options.load({"primus_diffusion_pp": {"virtual_stages": 2, "schedule": "zbv"}})
+    assert PpConfig.from_options().defer_wgrad is False
+    options.load({"primus_diffusion_pp": {"virtual_stages": 2, "schedule": "zbv", "defer_wgrad": True}})
+    assert PpConfig.from_options().defer_wgrad is True
+    options.load({"primus_diffusion_pp": {"virtual_stages": 2, "schedule": "zbv", "defer_wgrad": "maybe"}})
+    with pytest.raises(ValueError, match="defer_wgrad must be true or false"):
+        PpConfig.from_options()
+
+
+@pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
+@pytest.mark.parametrize("overlap", [None, "threaded"])
+def test_defer_wgrad_lifts_the_grouped_gemm_refusal_on_the_v_schedules(fresh_options, schedule, overlap):
+    section = {"defer_wgrad": True, **({"overlap": overlap} if overlap and schedule == "dualpipev" else {})}
+    # accepted: the key is on and the backend is the grouped GEMM
+    _check(schedule, GROUPED, pp_section=section)
+    # the same configuration with the key off (explicitly)
+    with pytest.raises(ValueError, match="expert_backend: grouped_mm"):
+        _check(schedule, GROUPED, pp_section={**section, "defer_wgrad": False})
+
+
+@pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
+@pytest.mark.parametrize("backend", ["loop", "bmm", None])
+def test_defer_wgrad_without_the_grouped_gemm_is_refused(fresh_options, schedule, backend):
+    sections = {} if backend is None else {"primus_diffusion_moe": {"expert_backend": backend}}
+    with pytest.raises(ValueError, match=r"defer_wgrad: true defers .* needs .*expert_backend: grouped_mm"):
+        _check(schedule, sections, pp_section={"defer_wgrad": True})
+
+
+@pytest.mark.parametrize("schedule, virtual", [("1f1b", 2), ("1f1b", 1), ("gpipe", 1)])
+def test_defer_wgrad_needs_a_v_schedule(fresh_options, schedule, virtual):
+    with pytest.raises(ValueError, match=r"defer_wgrad: true needs .*schedule: zbv or dualpipev"):
+        _check(schedule, GROUPED, pp_section={"defer_wgrad": True, "virtual_stages": virtual})
+
+
+def test_defer_wgrad_without_pipeline_parallelism_is_refused(fresh_options):
+    with pytest.raises(ValueError, match="defer_wgrad set without pipeline parallelism"):
+        _check("zbv", GROUPED, pp=1, pp_section={"defer_wgrad": True})
+
+
+def test_the_identity_line_names_the_deferred_weight_gradients(fresh_options):
+    options.load({"primus_diffusion_pp": {"virtual_stages": 2, "schedule": "zbv"}})
+    plain = pipeline_identity_line(2, PpConfig.from_options(), 8)
+    options.load({"primus_diffusion_pp": {"virtual_stages": 2, "schedule": "zbv", "defer_wgrad": True}})
+    line = pipeline_identity_line(2, PpConfig.from_options(), 8)
+    assert "W step" not in plain and "expert weight gradients in the W step" in line
 
 
 @pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
