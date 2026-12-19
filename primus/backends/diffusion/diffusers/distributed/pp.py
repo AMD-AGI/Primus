@@ -38,7 +38,8 @@ pp_size`` with ``1f1b``, ``data.source: online`` (every stage would run the enco
 false`` (a short last batch changes the stage metadata), conflicting or bad layout keys (``check_layout_keys``: ``split``
 with ``first_stage_blocks`` / ``last_stage_blocks`` / ``balance`` / ``prologue_cost`` / ``epilogue_cost``, ``prologue_cost`` /
 ``epilogue_cost`` without ``balance: cost``, ``virtual_stages`` other than 1 or 2; two chunks per rank have refusals of their own,
-see ``pp_virtual.py``) and any layout key without ``pp_size > 1``. At
+see ``pp_virtual.py``, which also runs ``schedule: zbv`` and ``schedule: dualpipev``: both need ``virtual_stages: 2``) and any layout
+key without ``pp_size > 1``. At
 build / run time: fewer blocks than stages, a layout that needs the block count (a ``split`` that does not sum to it, a stage
 left without a block), ``balance: cost`` on blocks whose FLOPs the default count cannot see (expert weights) without a
 model ``pp_block_costs``, an RL sampler, a data source whose index lists more than one latent shape
@@ -92,10 +93,11 @@ PP_LAYOUT_KEY = (
 SECTION = "primus_diffusion_pp"
 options.declare(
     SECTION,
-    "schedule",  # "1f1b" (default) | "gpipe"
+    "schedule",  # "1f1b" (default) | "gpipe" | "zbv" | "dualpipev" (the last two need virtual_stages: 2, see pp_virtual.py)
     "split",  # blocks per stage, e.g. [15, 15]; unset: as even as possible, the remainder on the middle stages
     "stage_metadata",  # "static" (default: shapes from a no-grad dry run) | "dynamic" (torch infers them at the first step)
-    "virtual_stages",  # model chunks per rank: 1 (default) or 2 (torch's interleaved 1F1B, see pp_virtual.py)
+    "virtual_stages",  # model chunks per rank: 1 (default) or 2 (torch's interleaved 1F1B, zbv or dualpipev, see pp_virtual.py)
+    "overlap",  # schedule: dualpipev only. "sequential" (default: torch's own OVERLAP_F_B, forward then backward) | "threaded" (a forward and a backward thread, see pp_overlap.py)
     "first_stage_blocks",  # blocks on stage 0 (the rest is balanced over the other stages)
     "last_stage_blocks",  # blocks on the last stage
     "balance",  # "even" (default) | "cost" (balance the forward FLOPs of the stages)
@@ -111,6 +113,7 @@ options.declare(
 LAYOUT_KEYS = (
     "split",
     "virtual_stages",
+    "overlap",
     "first_stage_blocks",
     "last_stage_blocks",
     "balance",
@@ -120,8 +123,11 @@ LAYOUT_KEYS = (
 BUILDS = ("auto", "meta", "full")
 RECORD_KEYS = ("record_actions", "record_warmup_steps", "record_pipeline")
 
-SCHEDULES = ("1f1b", "gpipe")
+SCHEDULES = ("1f1b", "gpipe", "zbv", "dualpipev")
+#: the schedules over the V placement (two chunks per rank: stages ``r`` and ``2 * pp - 1 - r``), run by ``pp_virtual.VirtualPipelineEngine``
+V_SCHEDULES = ("zbv", "dualpipev")
 STAGE_METADATA = ("static", "dynamic")
+OVERLAPS = ("sequential", "threaded")
 
 
 def pp_degree(parallelism) -> int:
@@ -148,6 +154,9 @@ class PpConfig:
     balance: str = "even"
     prologue_cost: Optional[float] = None  #: None = auto (the cost model's own prologue weight)
     epilogue_cost: Optional[float] = None
+    overlap: str = (
+        "sequential"  #: ``dualpipev``'s OVERLAP_F_B: torch's sequential run or the threaded callback (``pp_overlap.py``)
+    )
 
     @classmethod
     def from_options(cls) -> "PpConfig":
@@ -184,6 +193,9 @@ class PpConfig:
             ints[key] = options.integer(f"{SECTION}.{key}", None)
             if ints[key] is not None and ints[key] < low:
                 raise ValueError(f"{SECTION}.{key} must be >= {low}, got {ints[key]}")
+        overlap = options.string(f"{SECTION}.overlap", "sequential").lower()
+        if overlap not in OVERLAPS:
+            raise ValueError(f"{SECTION}.overlap must be one of {OVERLAPS}, got {overlap!r}")
         return cls(
             schedule,
             split,
@@ -194,6 +206,7 @@ class PpConfig:
             balance,
             costs[0],
             costs[1],
+            overlap,
         )
 
 
@@ -382,6 +395,11 @@ def validate_pp(
             "torch's own metadata inference can run a stage forward with autograd on, and the token-choice gates would "
             f"count that forward as a training step (use {SECTION}.stage_metadata: static)"
         )
+    if options.explicit(f"{SECTION}.overlap") and cfg.schedule != "dualpipev":
+        raise ValueError(
+            f"{SECTION}.overlap is the OVERLAP_F_B of {SECTION}.schedule: dualpipev (the other schedules have no overlapped "
+            f"forward and backward), got schedule {cfg.schedule}"
+        )
     if cp > 1:
         raise ValueError(
             f"{where} is refused with context parallelism (parallelism.sp_size {cp}): diffusers' CP plan hooks the "
@@ -395,7 +413,7 @@ def validate_pp(
     _refuse_unsupported_runs(where, sharding, quantized, lora, objective, data_source)
     if grad_accum < 1:
         raise ValueError(f"{where}: training.gradient_accumulation_steps must be >= 1")
-    if cfg.virtual_stages > 1:
+    if cfg.virtual_stages > 1 or cfg.schedule in V_SCHEDULES:
         from primus.backends.diffusion.diffusers.distributed.pp_virtual import (
             validate_virtual,
         )
@@ -596,7 +614,13 @@ def trim_to_stages(
 
 def pipeline_identity_line(pp: int, cfg: PpConfig, world: Optional[int] = None) -> str:
     """The setup log line that names the pipeline setup: one line, the same format for one and for two chunks per rank."""
-    schedule = "interleaved 1f1b" if cfg.virtual_stages > 1 and cfg.schedule == "1f1b" else cfg.schedule
+    schedule = {
+        "zbv": "zero-bubble V",
+        "dualpipev": f"DualPipeV, overlap {cfg.overlap}",
+    }.get(
+        cfg.schedule,
+        "interleaved 1f1b" if cfg.virtual_stages > 1 and cfg.schedule == "1f1b" else cfg.schedule,
+    )
     world_part = "" if world is None else f" world {world}"
     return (
         f"pipeline identity: pp_size {pp} virtual_stages {cfg.virtual_stages} stages {pp * cfg.virtual_stages} "
@@ -788,6 +812,15 @@ class PipelineEngine(DiffusersEngine):
         pm = self._pmesh()
         return pm is None or pm.dims.is_loss_holder(pm.rank)
 
+    def _loss_pp_rank(self, pm) -> int:
+        """The pipeline rank that holds the last stage, hence the loss: the last rank (rank ``pp - 1`` of the looped placement; the
+        V placement puts the last stage on rank 0, see ``pp_virtual``)."""
+        return pm.dims.pp - 1
+
+    def _schedule_scope(self):
+        """What the schedule step runs inside (besides the autocast): nothing here; the threaded DualPipeV overlap installs its hooks."""
+        return contextlib.nullcontext()
+
     @contextlib.contextmanager
     def _flat_optim_state(self) -> Iterator[None]:
         """Run the base save / load with the optimizer state keyed by parameter name.
@@ -962,7 +995,7 @@ class PipelineEngine(DiffusersEngine):
     def _run_schedule(self, micros: List[_Micro]) -> Dict[str, Any]:
         pm, ranks = self._pp()
         M = len(micros)
-        first, last = pm.is_first_stage, pm.is_last_stage
+        first, last = pm.is_first_stage, pm.pp_rank == self._loss_pp_rank(pm)
         self._micros, self._mb_metrics, self.loss_calls, self._unscaled = micros, {}, 0, {}
         self._factor = micros[-1].loss_scale * M
         if abs(self._factor - 1.0) < 1e-12:
@@ -977,7 +1010,7 @@ class PipelineEngine(DiffusersEngine):
             kwarg_mbs = [{"shape": shape, **self._stage_extra(m)} for m in micros]
             target_mbs = [torch.tensor(i) for i in range(M)]
             losses: List[torch.Tensor] = []
-            with self._autocast():
+            with self._autocast(), self._schedule_scope():
                 self._schedule.step(
                     arg_mbs=arg_mbs, kwarg_mbs=kwarg_mbs, target_mbs=target_mbs, losses=losses
                 )
@@ -992,7 +1025,7 @@ class PipelineEngine(DiffusersEngine):
                     "metrics": {k: float(v) for k, v in self._mb_metrics.get(M - 1, {}).items()},
                 }
             box = [payload]
-            torch.distributed.broadcast_object_list(box, src=ranks[-1], group=pm.pp_group)
+            torch.distributed.broadcast_object_list(box, src=ranks[self._loss_pp_rank(pm)], group=pm.pp_group)
             payload = box[0]
         finally:
             self._micros = []
