@@ -30,7 +30,7 @@ except ImportError:
         return 0.5 * x * (1.0 + torch.erf(x / 1.4142135623730951))
 
 
-__all__ = ["FluxConfig", "openai_gelu_no_jit", "erf_gelu", "uses_mx_format"]
+__all__ = ["FluxConfig", "openai_gelu_no_jit", "erf_gelu", "token_block_size"]
 
 
 # Custom non-JIT compiled openai_gelu to avoid ROCm bugs
@@ -44,12 +44,29 @@ def openai_gelu_no_jit(x):
     return 0.5 * x * (1.0 + torch.tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x)))
 
 
-def uses_mx_format(config) -> bool:
-    """Whether the config runs the linears in an MX format (MXFP6, MXFP4 or MXFP8), whose weight-gradient GEMMs
-    quantize the token axis in blocks of 32."""
+# Tokens per scale block along the token axis of a linear's weight-gradient GEMM (the activation and the output
+# gradient are quantized in blocks of that many tokens). The MX formats take 32. FP8 blockwise takes the recipe's
+# block size, fp8_utils.SCALING_BLOCK_SIZE, which Primus-Turbo's blockwise GEMM quantizes the token axis in; it is a
+# literal here because this module imports without Primus-Turbo.
+MX_TOKEN_BLOCK = 32
+FP8_BLOCKWISE_TOKEN_BLOCK = 128
+
+
+def token_block_size(config) -> Optional[int]:
+    """Tokens per scale block of the linears' weight-gradient GEMMs, or None where they have none.
+
+    32 under an MX format (MXFP6, MXFP4 or MXFP8), 128 under FP8 with the blockwise recipe; tensor-wise and delayed
+    FP8 and bf16 scale the token axis as one block.
+    """
     if getattr(config, "fp6", None) or getattr(config, "fp4", None):
-        return True
-    return bool(getattr(config, "fp8", None)) and getattr(config, "fp8_recipe", None) == "mxfp8"
+        return MX_TOKEN_BLOCK
+    if getattr(config, "fp8", None):
+        recipe = getattr(config, "fp8_recipe", None)
+        if recipe == "mxfp8":
+            return MX_TOKEN_BLOCK
+        if recipe == "blockwise":
+            return FP8_BLOCKWISE_TOKEN_BLOCK
+    return None
 
 
 # BaseDiffusionConfig keys that option AdaLN's fused LayerNorm + modulate op (Primus-Turbo's ln_modulate).
@@ -101,11 +118,11 @@ class FluxConfig(BaseDiffusionConfig):
             single block's text-row output downstream, so the block's text rows are not computed (they are
             returned as the incoming ones, detached). The loss and the image rows are mathematically
             equivalent. The image rows' forward is bitwise equal to the full block's and the gradients differ
-            only in reduction order, when the token-axis blocks of the block's GEMMs line up: the MX
-            weight-gradient packs (and the MXFP4 Hadamard along M) take 32 tokens per block, so
-            ``text_len x micro_batch`` must be a multiple of 32 under an MX format (the model raises
-            otherwise). Tensor-wise FP8 on the last layer takes its amax over fewer rows, so its scales, and
-            the block's values, differ slightly. Opt-in.
+            only in reduction order, when the token-axis blocks of the block's GEMMs line up: the weight-gradient
+            GEMMs scale the token axis in blocks (the MX formats, with the MXFP4 Hadamard along M, take 32
+            tokens per block; FP8 with the blockwise recipe takes 128), so ``text_len x micro_batch`` must be a
+            multiple of that block under such a format (the model raises otherwise). Tensor-wise FP8 on the last
+            layer takes its amax over fewer rows, so its scales, and the block's values, differ slightly. Opt-in.
         activation_func: Activation function (default: openai_gelu_no_jit)
         use_te_rng_tracker: Whether to use Transformer Engine RNG tracker (default: False)
     """
@@ -165,9 +182,10 @@ class FluxConfig(BaseDiffusionConfig):
     # out-projection, gate and residual can run on the image rows alone; its attention still reads every token's
     # keys and values, and its text rows return as the incoming ones, detached. This is dead-code elimination:
     # the block's text-row output is discarded downstream, and the image rows are the same computation on fewer
-    # rows. Forward bitwise and gradients in another reduction order when the token-axis blocks line up (MX
-    # weight-gradient packs take 32 tokens per block: text_len x micro_batch must be a multiple of 32 under an MX
-    # format, else the model raises); tensor-wise FP8 on that layer takes its amax over fewer rows.
+    # rows. Forward bitwise and gradients in another reduction order when the token-axis blocks line up (the
+    # weight-gradient GEMMs scale the token axis in blocks of 32 tokens under an MX format and 128 under FP8
+    # blockwise: text_len x micro_batch must be a multiple of that block, else the model raises); tensor-wise FP8
+    # on that layer takes its amax over fewer rows.
     flux_last_block_image_only: bool = False
 
     # Default: non-JIT tanh GELU (ROCm-safe). Override via YAML activation_func:

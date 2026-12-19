@@ -53,7 +53,7 @@ from primus.backends.megatron.core.models.diffusion.common.normalization import 
 )
 from primus.backends.megatron.core.models.diffusion.flux.config import (
     FluxConfig,
-    uses_mx_format,
+    token_block_size,
 )
 from primus.backends.megatron.core.models.diffusion.flux.layer_spec import (
     get_flux_layer_spec,
@@ -230,13 +230,11 @@ class Flux(DiffusionModule):
         # flux_last_block_image_only: every output path below keeps only the image rows of the last single block,
         # so that block may compute its MLP, out-projection, gate and residual on them alone (its text rows come
         # back as its input's, detached). This is dead-code elimination: the text-row output is discarded
-        # downstream (``hidden_states[:, txt_len:]``). The block reads the text length from
+        # downstream (``hidden_states[txt_len:]``, the layout is [S, B, H]). The block reads the text length from
         # ``image_only_txt_rows``, set per forward by ``_mark_last_block_image_only``. Only the flag is kept
         # here: the block itself stays reachable through ``self.transformer`` alone, so it is one submodule and
         # appears once in ``state_dict()`` and ``sharded_state_dict()``.
-        self._last_block_image_only = bool(
-            getattr(config, "flux_last_block_image_only", False) and config.num_single_layers > 0
-        )
+        self._last_block_image_only = bool(getattr(config, "flux_last_block_image_only", False))
 
         # Stack runner references (replaced with compiled versions by compile_model)
         self._double_block_stack_runner = self._run_double_block_stack
@@ -708,16 +706,19 @@ class Flux(DiffusionModule):
     def _mark_last_block_image_only(self, txt_len: int, batch: int) -> None:
         """Give the last single block the text length it skips (``flux_last_block_image_only``).
 
-        Under an MX format the block's weight-gradient GEMMs quantize the token axis in blocks of 32, so the
-        image rows only fall into the same blocks as in the full block when ``txt_len * batch`` is a multiple of
-        32 (the token axis is ``[S, B]`` flattened, the text rows first). Otherwise the image-only block would
-        group different rows under one scale: not the same values, so the key is refused there. (The check goes
-        by the config's format, so a last layer that ``sensitive_layers_end`` keeps in bf16 is refused too.)
+        The block's weight-gradient GEMMs quantize the token axis in blocks (``token_block_size``: 32 tokens under
+        an MX format, 128 under FP8 blockwise), so the image rows only fall into the same blocks as in the full
+        block when ``txt_len * batch`` is a multiple of the block (the token axis is ``[S, B]`` flattened, the text
+        rows first). Otherwise the image-only block would group different rows under one scale: not the same
+        values, so the key is refused there. (The check goes by the config's format, so a last layer that
+        ``sensitive_layers_end`` keeps in bf16 is refused too.)
         """
-        if (txt_len * batch) % 32 and uses_mx_format(self.config):
+        block = token_block_size(self.config)
+        if block and (txt_len * batch) % block:
             raise ValueError(
-                f"flux_last_block_image_only needs text_len x micro_batch to be a multiple of 32 under an MX "
-                f"format (fp6 / fp4 / mxfp8: their weight-gradient packs take 32 tokens per block); got "
+                f"flux_last_block_image_only needs text_len x micro_batch to be a multiple of {block} here: the "
+                f"weight-gradient GEMMs quantize the token axis in blocks of {block} tokens (32 under an MX "
+                f"format: fp6 / fp4 / mxfp8; 128 under fp8 with the blockwise recipe); got "
                 f"text_len={txt_len}, micro_batch={batch}. Set the key to false."
             )
         self.transformer.layers[-1].image_only_txt_rows = txt_len

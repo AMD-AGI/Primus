@@ -134,10 +134,11 @@ adaln_wgrad_main_grad: false
 #   (the output head keeps only those; its attention still reads every token).
 #   Dead-code elimination: the block's text-row output is discarded downstream. The image rows' forward is
 #   bitwise equal to the full block's and the gradients differ only in reduction order, when the token-axis
-#   blocks of the block's GEMMs line up: the MX weight-gradient packs (and the MXFP4 Hadamard along M) take 32
-#   tokens per block, so text_len x micro_batch must be a multiple of 32 under an MX format (the model raises
-#   otherwise). Tensor-wise FP8 on the last layer takes its amax over fewer rows, so its scales, and the
-#   block's values, differ slightly.
+#   blocks of the block's GEMMs line up: the weight-gradient GEMMs scale the token axis in blocks (the MX formats,
+#   with the MXFP4 Hadamard along M, take 32 tokens per block; FP8 with the blockwise recipe takes 128 tokens), so
+#   text_len x micro_batch must be a multiple of that block under such a format (the model raises otherwise).
+#   Tensor-wise FP8 on the last layer takes its amax over fewer rows, so its scales, and the block's values,
+#   differ slightly.
 #   Default: false. Set to true in a recipe to enable it.
 flux_last_block_image_only: false
 
