@@ -231,19 +231,17 @@ class BaseDiffusionConfig(TransformerConfig):
             if self.mxfp6_default_backend != "default":
                 raise ValueError(f"mxfp6_default_backend={self.mxfp6_default_backend!r} needs fp6='mxfp6'.")
             return
-        from primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local import (
-            parse_default_backend,
-        )
-
-        parse_default_backend(self.mxfp6_default_backend)  # raises on an unknown backend name
-        if self.mxfp6_fwd_fp4_joint_mlp:
-            from primus.backends.megatron.core.extensions.mxfp6_precision import (
-                joint_mlp_parts,
-            )
-
-            joint_mlp_parts(self.mxfp6_fwd_fp4_joint_mlp_parts)  # raises on an unknown part
         if self.fp6 != "mxfp6":
             raise ValueError(f"fp6 must be None or 'mxfp6', got {self.fp6!r}.")
+        # Primus-Turbo-free helpers: importing Primus-Turbo initialises a GPU, and this runs on any host.
+        from primus.backends.megatron.core.extensions.mxfp6_precision import (
+            check_default_backend_name,
+            joint_mlp_parts,
+        )
+
+        check_default_backend_name(self.mxfp6_default_backend)  # raises on an unknown backend name
+        if self.mxfp6_fwd_fp4_joint_mlp:
+            joint_mlp_parts(self.mxfp6_fwd_fp4_joint_mlp_parts)  # raises on an unknown part
         if self.fp4 is not None:
             raise ValueError("fp6 and fp4 cannot both be set.")
         if self.fp8 is not None:

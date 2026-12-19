@@ -99,6 +99,7 @@ Requires tensor_model_parallel_size=1 and sequence_parallel=False, as the MXFP4 
 import functools
 import warnings
 
+import primus_turbo
 import torch
 import torch.nn.functional as F
 from megatron.core import num_microbatches_calculator
@@ -106,6 +107,11 @@ from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParall
 from megatron.core.transformer.mlp import MLP
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity
+
+from primus.backends.megatron.core.extensions.mxfp6_precision import (  # noqa: F401  (the names are re-exported)
+    MXFP6_DEFAULT_BACKEND_NAMES,
+    check_default_backend_name,
+)
 
 try:  # Primus-Turbo's MXFP6 op layer
     from primus_turbo.pytorch.core.low_precision import (
@@ -146,25 +152,19 @@ _GRAN_VALUE = ScalingGranularity.MX_BLOCKWISE.value
 # A default, not a pin: where the backend cannot take a GEMM Turbo's dispatcher falls back (a warning, a FALLBACK row
 # in the dispatch report, an error under PRIMUS_TURBO_STRICT_DISPATCH) -- unlike ``turbo_gemm_backend: fp6:...``.
 _DEFAULT_BACKEND = None
-# ``mxfp6_default_backend`` values: Turbo's MXFP6 backends by name; "default" is Turbo's own default (off).
-MXFP6_DEFAULT_BACKEND_NAMES = ("default", "flydsl", "aiter", "flydsl_hybrid")
 
 
 def parse_default_backend(name):
-    """The ``BackendType`` an ``mxfp6_default_backend`` value names, or None for ``"default"`` (and None)."""
+    """The ``BackendType`` an ``mxfp6_default_backend`` value names, or None for ``"default"`` (and None). The name
+    check is ``mxfp6_precision.check_default_backend_name``; whether the installed Primus-Turbo has the backend is
+    checked here."""
+    check_default_backend_name(name)
     if name is None or name == "default":
         return None
-    if name not in MXFP6_DEFAULT_BACKEND_NAMES:
-        raise ValueError(f"mxfp6_default_backend must be one of {MXFP6_DEFAULT_BACKEND_NAMES}, got {name!r}")
     try:
         return BackendType[name.upper()]
     except KeyError:
-        try:
-            import primus_turbo
-
-            version = getattr(primus_turbo, "__version__", "unknown")
-        except ImportError:
-            version = "not installed"
+        version = getattr(primus_turbo, "__version__", "unknown")
         raise ValueError(
             f"mxfp6_default_backend: {name!r} names BackendType.{name.upper()}, which the installed Primus-Turbo "
             f"(version {version}) does not have; use a Primus-Turbo with the FLYDSL_HYBRID MXFP6 backend or set "

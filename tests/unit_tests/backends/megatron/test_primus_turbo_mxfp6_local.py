@@ -21,6 +21,7 @@ Every GEMM shape keeps M, N and K multiples of 256 (MXFP6's training contract).
 
 import functools
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -950,6 +951,24 @@ class TestConfigValidation:
         with pytest.raises(ValueError, match="mxfp6_default_backend='flydsl_hybrid' needs fp6"):
             _diffusion_config(fp6=None, mxfp6_default_backend="flydsl_hybrid")
         _diffusion_config(fp6=None)  # off without fp6 is fine
+
+    def test_validates_without_importing_the_layer_module(self, monkeypatch):
+        """The config checks need no Primus-Turbo: importing the layer module (which imports Turbo, and that
+        initialises a GPU) is blocked here, and the config still builds and still rejects an unknown name."""
+        monkeypatch.setitem(
+            sys.modules, "primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local", None
+        )
+        config = _diffusion_config(mxfp6_default_backend="flydsl_hybrid", mxfp6_fwd_fp4_joint_mlp=True)
+        assert config.mxfp6_default_backend == "flydsl_hybrid"
+        with pytest.raises(ValueError, match="mxfp6_default_backend must be one of"):
+            _diffusion_config(mxfp6_default_backend="hipblaslt")
+
+    def test_unknown_format_is_reported_before_anything_else(self, monkeypatch):
+        monkeypatch.setitem(
+            sys.modules, "primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local", None
+        )
+        with pytest.raises(ValueError, match="fp6 must be None or 'mxfp6'"):
+            _diffusion_config(fp6="MXFP6", mxfp6_default_backend="hipblaslt")
 
 
 def _mlp_class(mlp_spec):
