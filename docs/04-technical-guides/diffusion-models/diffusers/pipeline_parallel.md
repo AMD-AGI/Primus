@@ -39,7 +39,7 @@ the default rule, unchanged.
 | `prologue_cost` | `auto` or a number >= 0 | `auto` | With `balance: cost`: weight of the stage-0 embedders in block-equivalents (the mean block is 1). `auto` takes the model's own count. |
 | `epilogue_cost` | `auto` or a number >= 0 | `auto` | The same for the output layers on the last stage. |
 | `build` | `auto`, `meta`, `full` | `auto` | How a rank builds its model. `meta` (and `auto`, when the model and checkpoint allow it): the model is built on the `meta` device, the build hooks and the pipeline trim run on it, and only the stage's own parameters are allocated and filled afterwards, so a rank never holds the whole model (host or device). Random init is seeded per module name (and per global expert), so the weights are the same for every pipeline degree, split and expert-parallel degree; a pretrained load reads only the owned tensors of a local safetensors directory (and, for expert weights, the rank's rows and columns). A hub id that is in the local Hugging Face cache counts as a local directory. `auto` builds in full (with a warning) for any other hub id or a `.bin` checkpoint, `meta` refuses them. `full` is the whole-model build followed by the trim. Without pipeline parallelism the default build is unchanged (Nucleus keeps its legacy random init); an explicit `build: meta` at `pp_size: 1` opts into the same seeded per-module init, so a `pp_size: 1` run and a `pp_size: N` run can start from identical weights. Wan takes `model.config.arch` + `seed` for a random-init model; the Wan 2.2 A14B class builds in full. |
-| `virtual_stages` | `1` | `1` | Model chunks per rank (interleaved / virtual pipeline). Only 1 is accepted; any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
+| `virtual_stages` | `1`, `2` | `1` | Model chunks per rank. `1` is one stage per rank (the engine above). `2` cuts the blocks into `2 x pp_size` stages placed looped (stage `s` on rank `s % pp_size`, so every rank holds two chunks) and runs torch's interleaved 1F1B (see "Two chunks per rank"). Any other value is refused (not supported yet). `parallelism.virtual_pipeline_*` keys point here in their error message. |
 
 ```yaml
       parallelism:
@@ -198,12 +198,44 @@ step `{"step", "actions": [[type, stage, micro-batch, seconds], ...], "peak_allo
 on the CPU). The real engine times the stage's own forward, backward and gradient-reduction calls, the slice the same actions of its
 list; the pipeline's sends and receives are outside both, and the last stage's loss is inside its `F`.
 
+## Two chunks per rank (`virtual_stages: 2`)
+
+With `primus_diffusion_pp.virtual_stages: 2` the blocks are cut into `2 x pp_size` stages and rank `r` holds stages `r` and
+`r + pp_size` (looped placement); the schedule is torch's `ScheduleInterleaved1F1B` with its defaults, and it is the only schedule
+this setting takes. Each chunk is a `StageChunk` (the slice runner's chunk class) over the model's own blocks (the embedders go to the first chunk, the
+output layers and the loss to the last) and its own FSDP2 root, because torch's runtime shards, unshards, reshards and reduces
+each stage separately. The model's bare parameters (Wan's `scale_shift_table`) are owned by their chunk and re-bound on the
+model after every sharding, forward and step. Parameter names stay the full-model names. At setup rank 0 logs
+`pipeline identity: pp_size N virtual_stages V stages S schedule ... world W` for both values of the option.
+
+Micro-batches are `training.gradient_accumulation_steps` as before. Torch's interleaved schedule takes `M` only when `M` is a
+multiple of its number of rounds `max(1, M // pp_size)`: with `pp_size: 2` it refuses 5, 7, 9 and 11, with `pp_size: 4` 9 and 11
+(it also takes `M` below `pp_size`, which the one-chunk `1f1b` refuses). A refused `M` fails at setup and the message names the
+nearest values that work.
+
+Two chunks refuse, at setup and with a message that says so: `schedule: gpipe`, `stage_metadata: dynamic`, the layout keys
+(`split`, `first_stage_blocks`, `last_stage_blocks`, `balance: cost`, `prologue_cost`, `epilogue_cost`: the layout is the even
+split of the blocks over the `2 x pp_size` stages), hybrid sharding (`dp_replicate > 1`), anything that writes a checkpoint or an
+export (`save_steps`, a final save, `primus_diffusion_export`), the recording keys (`record_pipeline`, `record_actions`,
+`record_warmup_steps`: the interleaved schedule does not attach the recorder yet) and an explicit
+`primus_diffusion_parallel.no_reshard_units` (its indices would apply to each chunk's own units, not to the model's; the perf
+policy's default is kept). A zero-bubble (ZBV) schedule is not a `schedule` value.
+Every refusal of the one-chunk pipeline (context and tensor parallelism, `ddp` / `zero1`, quantized linears, LoRA, `dpo`,
+compile, validation sampling, `keep_*`, online data, `drop_last: false`) holds unchanged.
+
+CPU evidence (gloo, fp32, `tests/unit_tests/backends/diffusion/diffusers/distributed/test_pp_virtual_cpu.py`): against the
+one-chunk engine on the same seeded model and data, tiny Wan and tiny Nucleus with the token-choice router (EP 2) and the
+expert-choice router, FSDP2 zero3 shard 2, `pp_size` 2 and 4, activation checkpointing on and off, `M` 8 and the smallest `M`
+each takes: the step-0 loss and every gradient shard are bitwise equal; the clip norm and the parameters after three AdamW steps
+agree to within the regrouping of the squared-norm sum; with no clip every loss and parameter is bitwise equal; the executed
+action list of every rank equals the list torch lowered. No GPU run of this setting is recorded here.
+
 ## Refusals (at setup)
 
 A model without the `pp` capability, context parallelism, tensor parallelism, `sharding: ddp` or `zero1`, quantized linears or the
 fp8 attention backend, LoRA, the `dpo` objective, explicit `primus_diffusion_compile.enable: true`, in-loop validation sampling,
 explicit sync-free or folded clipping, `keep_*` selective activation checkpointing,
-`data.source: online`, `primus_diffusion_data.drop_last: false`, `1f1b` with fewer micro-batches than stages, and an impossible layout (see above). The loop needs
+`data.source: online`, `primus_diffusion_data.drop_last: false`, `1f1b` with fewer micro-batches than stages, an impossible layout (see above), and what `virtual_stages: 2` does not take (see "Two chunks per rank"). The loop needs
 one latent shape per run (the stage metadata is fixed at the first step). Sampling, RL and frozen roles are not available under
 PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-parallel size.
 

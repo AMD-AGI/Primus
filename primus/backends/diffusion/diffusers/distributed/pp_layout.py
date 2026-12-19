@@ -43,6 +43,10 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 SECTION = "primus_diffusion_pp"
 BALANCE = ("even", "cost")
+VIRTUAL_STAGES = (
+    1,
+    2,
+)  #: the accepted ``virtual_stages``: 1 = one stage per rank, 2 = interleaved 1F1B with two
 _INF = float("inf")
 
 #: bytes per parameter of the sharded training state (fp32 master + fp32 grad + AdamW m, v)
@@ -202,10 +206,10 @@ def check_layout_keys(cfg: Any, explicit_balance: bool = False) -> None:
         "epilogue_cost", get("epilogue_cost")
     )
     vstages = get("virtual_stages", 1)
-    if _check_int("virtual_stages", 1 if vstages is None else vstages) != 1:
+    if _check_int("virtual_stages", 1 if vstages is None else vstages) not in VIRTUAL_STAGES:
         raise ValueError(
-            f"{SECTION}.virtual_stages: {vstages} is not supported yet: interleaved (virtual) pipeline stages are "
-            "not available; only 1 is accepted"
+            f"{SECTION}.virtual_stages: {vstages} is not supported yet: {VIRTUAL_STAGES[0]} (one stage per rank) and "
+            f"{VIRTUAL_STAGES[1]} (interleaved 1F1B, two stages per rank) are accepted"
         )
     if balance not in BALANCE:
         raise ValueError(f"{SECTION}.balance must be one of {BALANCE}, got {balance!r}")
