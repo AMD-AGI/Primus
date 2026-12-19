@@ -122,12 +122,20 @@ class _PackGemmLog:
         assert got == _ROLES[layout], (m, n, k, layout, got)
         self.gemms.append(((m, n, k), layout))
 
-    def gemm(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None, layout="aiter"):
+    def gemm(self, a, a_s, b, b_s, m, n, k, out_dtype, gran, bias=None, layout="aiter", default_backend=None):
         self._check(a, b, m, n, k, layout)
         return torch.zeros(m, n, dtype=out_dtype)
 
-    def gemm_out(self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False, layout="aiter"):
+    def gemm_out(
+        self, a, a_s, b, b_s, out, m, n, k, gran, bias=None, record_ownership=False, layout="aiter",
+        default_backend=None,
+    ):  # fmt: skip
         self._check(a, b, m, n, k, layout)
+
+
+@pytest.fixture(autouse=True)
+def _hybrid_plan(hybrid_plan):
+    """The recipe's opt-in: tilescale is planned where Turbo's FLYDSL_HYBRID backend is the resolved one."""
 
 
 @pytest.fixture
