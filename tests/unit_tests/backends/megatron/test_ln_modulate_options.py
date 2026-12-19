@@ -20,7 +20,9 @@ bf16 rounding of their regrouped fp32 sums) and the compiled pass rewriting the 
 kernels themselves are tested in Primus-Turbo.
 """
 
+import importlib
 import inspect
+import os
 import re
 import subprocess
 import sys
@@ -29,15 +31,44 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-nm = pytest.importorskip(
-    "primus.backends.megatron.core.models.diffusion.common.normalization",
-    reason="needs triton",
-)
+# Only a missing triton skips; a broken Megatron or Primus import is a failure, not a missing dependency.
+pytest.importorskip("triton", reason="needs triton")
+import primus.backends.megatron.core.models.diffusion.common.normalization as nm  # noqa: E402
 
 needs_ln_ops = pytest.mark.skipif(
     nm.turbo_ln_modulate_error() is not None, reason="needs Primus-Turbo's ln_modulate op"
 )
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+
+def _import_error_without_gpu(*modules):
+    """The RuntimeError that importing one of ``modules`` raises on a host without a GPU (apex, through aiter,
+    queries the device at import), else None. Probed once, at collection. None on a host with a GPU: a failing
+    import there is a regression, and the tests run and fail."""
+    if torch.cuda.is_available():
+        return None
+    for name in modules:
+        try:
+            importlib.import_module(name)
+        except RuntimeError as exc:
+            return exc
+    return None
+
+
+# FluxConfig validation imports the diffusion transformer block (apex); the parallel-state fixture imports
+# megatron.training (apex).
+_FLUX_VALIDATION_ERROR = _import_error_without_gpu(
+    "primus.backends.megatron.core.transformer.diffusion_transformer_block"
+)
+_PARALLEL_STATE_ERROR = _import_error_without_gpu("megatron.training.global_vars")
+needs_flux_validation = pytest.mark.skipif(
+    _FLUX_VALIDATION_ERROR is not None,
+    reason=f"FluxConfig validation imports apex, which needs a GPU: {_FLUX_VALIDATION_ERROR}",
+)
+needs_parallel_state = pytest.mark.skipif(
+    _PARALLEL_STATE_ERROR is not None,
+    reason=f"the parallel-state fixture imports apex, which needs a GPU: {_PARALLEL_STATE_ERROR}",
+)
 
 KEYS = ("adaln_ln_modulate_strided", "adaln_ln_modulate_single_pass_bwd", "adaln_ln_modulate_bwd_fused_sum")
 OPT_KEYS = KEYS[:2]  # the keys that become option bits of the op; the third is an Inductor pass on the second
@@ -205,8 +236,10 @@ else:
 print("OK")
 """
         )
+        # the child finds Megatron-LM where this process does (the unit-test conftest adds it to sys.path)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
         done = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, timeout=600, check=False
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=600, check=False
         )
         assert done.returncode == 0 and "OK" in done.stdout, done.stderr[-3000:]
 
@@ -247,6 +280,7 @@ print("OK")
                 nm.require_turbo_ln_modulate("a setting", "do without")
 
 
+@needs_parallel_state
 class TestAdaLNWithoutTurboOp:
     """The modules raise when they are built, before any forward."""
 
@@ -303,6 +337,7 @@ def _flux_config(**overrides):
     return FluxConfig(**defaults)
 
 
+@needs_flux_validation
 class TestFluxRefusals:
     """Keys on a path that never reads them are refused: they would do nothing."""
 

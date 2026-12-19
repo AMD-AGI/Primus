@@ -36,6 +36,15 @@ import torch.nn.functional as F
 
 from tests.unit_tests.backends.megatron.conftest import requires_mxfp6
 
+# The hybrid_plan fixture imports Primus-Turbo, whose own import queries the device and raises RuntimeError on a
+# host without a GPU: skip there.
+try:
+    import primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local  # noqa: F401
+except RuntimeError as exc:
+    if torch.cuda.is_available():  # a GPU is present: this is an import regression, not a missing device
+        raise
+    pytest.skip(f"Primus-Turbo does not import on a host without a GPU: {exc}", allow_module_level=True)
+
 
 @pytest.fixture(autouse=True)
 def _hybrid_plan(hybrid_plan):
