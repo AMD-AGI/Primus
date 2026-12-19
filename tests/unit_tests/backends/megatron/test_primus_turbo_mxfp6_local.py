@@ -686,6 +686,89 @@ needs_turbo_mxfp6 = pytest.mark.skipif(
 
 
 @needs_turbo_mxfp6
+class TestOverwriteUnderCompile:
+    """A compiled layer cannot read ``main_grad``'s address, so the beta=0 store is only allowed where Megatron's grad
+    buffer is padded (the distributed optimizer): on an unaligned view Turbo's non-AITER GEMM raises. Without the
+    padding a compiled model adds every step."""
+
+    RECIPE = "examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon_schnell_resample_local_spec_mxfp6.yaml"
+
+    @staticmethod
+    def _build(monkeypatch, args, **config):
+        monkeypatch.setattr(mx, "check_mxfp6_support", lambda *a, **k: (True, ""))
+        monkeypatch.setattr(mx, "_publish_turbo_gemm_backend", lambda: None)
+        monkeypatch.setattr(mx, "_DEFAULT_BACKEND", None)
+        monkeypatch.setattr(mx, "_megatron_args", lambda: args)
+        base = dict(tensor_model_parallel_size=1, mxfp6_fused_wgrad_accum=True)
+        base.update(config)
+        module = SimpleNamespace(
+            config=SimpleNamespace(**base),
+            sequence_parallel=False,
+            weight=torch.empty(N, K),
+            gradient_accumulation_fusion=False,
+        )
+        mx._init_mxfp6_linear(module)
+        return module
+
+    @staticmethod
+    def _mode(module):
+        return mx._select_wgrad_mode(True, module._mxfp6_overwrite_allowed, _param())
+
+    @pytest.mark.parametrize("compiled_by", ["config", "args"])
+    def test_compiled_without_the_distributed_optimizer_always_adds(self, monkeypatch, compiled_by):
+        _microbatches(monkeypatch, 1)
+        args = SimpleNamespace(
+            use_distributed_optimizer=False, torch_compile=SimpleNamespace(enable=compiled_by == "args")
+        )
+        module = self._build(monkeypatch, args, enable_torch_compile=compiled_by == "config")
+        assert module._mxfp6_fuse_wgrad and not module._mxfp6_overwrite_allowed
+        assert self._mode(module) == mx.WGRAD_ACCUMULATE
+
+    def test_compiled_with_the_distributed_optimizer_still_overwrites(self, monkeypatch):
+        _microbatches(monkeypatch, 1)
+        args = SimpleNamespace(use_distributed_optimizer=True, torch_compile=SimpleNamespace(enable=True))
+        module = self._build(monkeypatch, args, enable_torch_compile=True)
+        assert module._mxfp6_overwrite_allowed
+        assert self._mode(module) == mx.WGRAD_OVERWRITE
+
+    @pytest.mark.parametrize("distributed_optimizer", [False, True])
+    def test_not_compiled_is_unchanged(self, monkeypatch, distributed_optimizer):
+        _microbatches(monkeypatch, 1)
+        args = SimpleNamespace(
+            use_distributed_optimizer=distributed_optimizer, torch_compile=SimpleNamespace(enable=False)
+        )
+        module = self._build(monkeypatch, args, enable_torch_compile=False)
+        assert module._mxfp6_overwrite_allowed
+        assert self._mode(module) == mx.WGRAD_OVERWRITE
+
+    def test_outside_a_megatron_run_a_compiled_layer_adds(self, monkeypatch):
+        module = self._build(monkeypatch, None, enable_torch_compile=True)
+        assert not module._mxfp6_overwrite_allowed
+
+    def test_cuda_graphs_still_turn_the_overwrite_off(self, monkeypatch):
+        args = SimpleNamespace(use_distributed_optimizer=True, torch_compile=SimpleNamespace(enable=False))
+        assert not self._build(monkeypatch, args, enable_cuda_graph=True)._mxfp6_overwrite_allowed
+
+    def test_the_flux_recipe_keeps_the_overwrite(self, monkeypatch):
+        """The recipe compiles (``torch_compile.enable``) and uses the distributed optimizer: nothing changes for it."""
+        from pathlib import Path
+
+        from primus.core.config.primus_config import load_primus_config
+        from primus.core.utils import file_utils
+
+        monkeypatch.setattr(file_utils, "create_path_if_not_exists", lambda *a, **kw: None)
+        cfg = load_primus_config(Path(__file__).resolve().parents[4] / self.RECIPE, None)
+        (pre_trainer,) = [m for m in cfg.modules if m.name == "pre_trainer"]
+        args = pre_trainer.params
+        assert args.torch_compile.enable and args.use_distributed_optimizer
+        _microbatches(monkeypatch, 1)
+        # FluxConfig.enable_torch_compile is torch_compile.enable (flux_pretrain_trainer)
+        module = self._build(monkeypatch, args, enable_torch_compile=bool(args.torch_compile.enable))
+        assert module._mxfp6_overwrite_allowed
+        assert self._mode(module) == mx.WGRAD_OVERWRITE
+
+
+@needs_turbo_mxfp6
 class TestPackGrad:
     def test_returns_five_values_with_and_without_the_column_sum(self, monkeypatch):
         monkeypatch.setattr(

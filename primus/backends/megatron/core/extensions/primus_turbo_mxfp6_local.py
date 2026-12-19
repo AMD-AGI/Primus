@@ -66,10 +66,11 @@ What the layers add over calling ``primus_turbo.pytorch.ops.gemm_fp6``:
     in the step, a contiguous bf16 ``main_grad``, no CUDA graphs.
   * ``WGRAD_ACCUMULATE``: the gradient is added into ``main_grad`` (``add_``) and nothing
     is recorded, so the ownership patch clears the slice as usual. This is the fallback
-    for several microbatches per step, an fp32 ``main_grad`` or CUDA graphs, and, decided in
+    for several microbatches per step, an fp32 ``main_grad``, CUDA graphs or a compiled model
+    without the distributed optimizer (``_compiled_without_padded_grad_buffer``), and, decided in
     ``_wgrad`` where the GEMM layout is known, for a ``main_grad`` at an address that is
     not 16-byte aligned when the GEMM is not AITER's (eager only: under torch.compile the
-    address is not visible and it is assumed aligned).
+    address is not visible and it is assumed aligned, which the rule above makes true).
   * ``WGRAD_RETURN``: the gradient goes back to autograd (no fusion requested, or no
     ``main_grad``, e.g. outside Megatron DDP).
 
@@ -280,8 +281,10 @@ def _main_grad_16b_aligned(main_grad: torch.Tensor) -> bool:
     Eager reads the address. Under torch.compile the tensors are fake and have no address, and the view's offset
     into its storage cannot stand in for it: it is a different number for every weight, so the compiled block
     would guard on it and recompile once per block (then run eagerly past the recompile limit). The address is
-    therefore taken as aligned there, as Megatron's grad buffer is with the distributed optimizer (it pads every
-    parameter to 64 elements); on one that is not, Turbo's GEMM refuses the unaligned output and raises.
+    therefore taken as aligned there. That holds because a compiled layer is only allowed the beta=0 store when
+    Megatron's grad buffer is padded (the distributed optimizer pads every parameter to 64 elements):
+    ``_init_mxfp6_linear`` turns the overwrite off for a compiled model without it
+    (``_compiled_without_padded_grad_buffer``), and the add path needs no alignment.
     """
     return torch.compiler.is_compiling() or main_grad.data_ptr() % 16 == 0
 
@@ -625,18 +628,44 @@ def _check_alignment(name: str, **dims) -> None:
         )
 
 
-def _refuse_megatron_fsdp(name: str) -> None:
+def _megatron_args():
+    """Megatron's parsed arguments, or None outside a Megatron training run."""
+    try:
+        from megatron.training.global_vars import get_args
+
+        return get_args()
+    except (AssertionError, ImportError):
+        return None
+
+
+def _compiled_without_padded_grad_buffer(config, args) -> bool:
+    """Whether the model is compiled and Megatron's grad buffer is not padded (no distributed optimizer).
+
+    ``torch.compile`` is read as the Flux model reads it (``config.enable_torch_compile``, from ``torch_compile.enable``)
+    or from the Megatron arguments' ``torch_compile.enable``. The distributed optimizer pads every parameter in the grad
+    buffer to 64 elements, so each ``main_grad`` view is 16-byte aligned; without it a view can start at any element.
+    Outside a Megatron run (``args`` None) the padding is unknown: not padded.
+    """
+    compiled = bool(getattr(config, "enable_torch_compile", False)) or (
+        args is not None
+        and bool(
+            getattr(args, "enable_torch_compile", False)
+            or getattr(getattr(args, "torch_compile", None), "enable", False)
+        )
+    )
+    padded = args is not None and bool(getattr(args, "use_distributed_optimizer", False))
+    return compiled and not padded
+
+
+def _refuse_megatron_fsdp(name: str, args) -> None:
     """Raise when the weight gradient would go into ``main_grad`` under Megatron-FSDP.
 
     The fused paths set ``grad_added_to_main_grad`` in the forward, which is Megatron DDP's contract (its hook then
     drops the placeholder gradient the layer returns). Megatron-FSDP resets that flag when it unshards the weight and
     then copies ``param.grad``, the uninitialised placeholder, into ``main_grad``: garbage weight gradients.
+    ``args``: Megatron's arguments, None outside a Megatron training run (nothing to check).
     """
-    try:
-        from megatron.training.global_vars import get_args
-
-        args = get_args()
-    except (AssertionError, ImportError):  # outside a Megatron training run: nothing to check
+    if args is None:
         return
     if getattr(args, "use_megatron_fsdp", False) or getattr(args, "use_custom_fsdp", False):
         raise ValueError(
@@ -673,9 +702,14 @@ def _init_mxfp6_linear(module) -> None:
     module._mxfp6_fuse_wgrad = bool(module.gradient_accumulation_fusion) or bool(
         getattr(config, "mxfp6_fused_wgrad_accum", False)
     )
-    if module._mxfp6_fuse_wgrad:
-        _refuse_megatron_fsdp(name)
     module._mxfp6_overwrite_allowed = not _uses_cuda_graphs(config)
+    if module._mxfp6_fuse_wgrad:
+        args = _megatron_args()
+        _refuse_megatron_fsdp(name, args)
+        # Under torch.compile the layer cannot read main_grad's address (``_main_grad_16b_aligned``), so the beta=0
+        # store is only used where the grad buffer is padded; otherwise every step adds.
+        if _compiled_without_padded_grad_buffer(config, args):
+            module._mxfp6_overwrite_allowed = False
     _publish_turbo_gemm_backend()
     set_default_backend(parse_default_backend(getattr(config, "mxfp6_default_backend", "default")))
     module._mxfp6_operand_layout = _operand_layout()
