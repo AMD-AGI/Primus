@@ -1,0 +1,37 @@
+###############################################################################
+# Qwen4-35B-A3B text backbone (HF Qwen4MoeForConditionalGeneration, text model_type
+# qwen4_moe_text).
+#
+# 40 layers: GDN on every layer except 3, 7, ..., 39 (QSA full attention); every layer
+# 256-expert top-8 MoE with one gated shared expert; PLE on layer index 1. The checkpoint's
+# MTP layer is not built.
+###############################################################################
+
+extends:
+  - qwen4_moe_base.yaml
+
+num_layers: ${QWEN4_NUM_LAYERS:40}
+full_attention_interval: 4
+hidden_size: 2048
+ffn_hidden_size: 512
+num_attention_heads: 16
+num_query_groups: 2
+kv_channels: 256
+
+linear_num_key_heads: 16
+linear_num_value_heads: 32
+
+num_experts: 256
+moe_router_topk: 8
+moe_ffn_hidden_size: 512
+moe_shared_expert_intermediate_size: 512
+
+seq_length: 4096
+max_position_embeddings: 1048576
+vocab_size: 248320
+make_vocab_size_divisible_by: 64
+
+tokenizer_model: ${QWEN4_TOKENIZER:Qwen/Qwen4-35B-A3B}
+trust_remote_code: true
+
+init_method_std: 0.02
