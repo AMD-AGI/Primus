@@ -587,7 +587,8 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             }
         )
 
-        # LN-modulate options on Primus-Turbo's ln_modulate op (opt-in; read by AdaLN).
+        # AdaLN options (opt-in): the LN-modulate options on Primus-Turbo's ln_modulate op and the modulation
+        # linear on its AdaLN GEMMs.
         config_params.update(
             {
                 "adaln_ln_modulate_strided": getattr(params, "adaln_ln_modulate_strided", False),
@@ -595,6 +596,8 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                     params, "adaln_ln_modulate_single_pass_bwd", False
                 ),
                 "adaln_ln_modulate_bwd_fused_sum": getattr(params, "adaln_ln_modulate_bwd_fused_sum", False),
+                "adaln_gemm_backend": getattr(params, "adaln_gemm_backend", "hipblaslt"),
+                "adaln_wgrad_main_grad": getattr(params, "adaln_wgrad_main_grad", False),
             }
         )
 
@@ -784,6 +787,8 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
                 "adaln_ln_modulate_strided",
                 "adaln_ln_modulate_single_pass_bwd",
                 "adaln_ln_modulate_bwd_fused_sum",
+                "adaln_gemm_backend",
+                "adaln_wgrad_main_grad",
             ],
             "Precision & Optimization": [
                 "bf16",

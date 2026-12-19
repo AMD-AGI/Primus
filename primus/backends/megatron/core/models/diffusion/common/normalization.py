@@ -1173,16 +1173,37 @@ class AdaLN(MegatronModule):
 
         self.n_adaln_chunks = n_adaln_chunks
 
+        # adaln_gemm_backend / adaln_wgrad_main_grad: the modulation linear is built as AdaLNModulationLinear
+        # (same parameters and state-dict keys, forward through AdaLNLinearFunction: Primus-Turbo's AdaLN
+        # GEMMs, wgrad into main_grad), see adaln_linear. It is called as a module like the plain linear.
+        linear_cls, linear_kwargs = ColumnParallelLinear, {}
+        if getattr(config, "adaln_gemm_backend", "hipblaslt") != "hipblaslt" or getattr(
+            config, "adaln_wgrad_main_grad", False
+        ):
+            from primus.backends.megatron.core.models.diffusion.common import (
+                adaln_linear,
+            )
+
+            plan = adaln_linear.adaln_linear_plan(config)
+            if plan.use_function:
+                linear_cls = adaln_linear.AdaLNModulationLinear
+                linear_kwargs = dict(
+                    use_turbo=plan.use_turbo,
+                    fuse_wgrad=plan.fuse_wgrad,
+                    overwrite_allowed=plan.overwrite_allowed,
+                )
+
         # Modulation network: conditioning -> (scale, shift, gate, ...)
         self.adaLN_modulation = nn.Sequential(
             nn.SiLU(),
-            ColumnParallelLinear(
+            linear_cls(
                 config.hidden_size,
                 n_adaln_chunks * config.hidden_size,
                 config=config,
                 init_method=init_method,
                 bias=modulation_bias,
                 gather_output=True,
+                **linear_kwargs,
             ),
         )
 
