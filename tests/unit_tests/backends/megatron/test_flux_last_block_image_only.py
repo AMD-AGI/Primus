@@ -8,15 +8,17 @@
 image rows only (the model reads only those), its attention still over every token. This is dead-code
 elimination of the block's text-row output, which the model discards downstream; the loss and the image rows are
 mathematically equivalent. The image rows' forward is bitwise equal and the gradients differ only in reduction
-order, when the token-axis blocks of the block's GEMMs line up (an MX wgrad packs 32 tokens per block, so
-``text_len x micro_batch`` must be a multiple of 32 under an MX format, which the model enforces).
+order, when the token-axis blocks of the block's GEMMs line up (the weight-gradient GEMMs scale 32 tokens per block
+under an MX format and 128 under FP8 blockwise, so ``text_len x micro_batch`` must be a multiple of that block,
+which the model enforces).
 
 CPU: the key is off by default (the config field and the reference yaml), a block without the marker runs the
 full path and never reaches the image-only one (same outputs and gradients as before the key existed), with
 the marker set the image rows equal the full block's and the text rows come back as the input's (stand-in
 modules; the real block needs a GPU), the model holds the last block as one submodule only (``state_dict()`` and
-``sharded_state_dict()`` keys the same with the key on and off) and refuses a text length that breaks the
-32-token blocks under an MX format.
+``sharded_state_dict()`` keys the same with the key on and off), refuses a text length that breaks the token
+blocks of the format (32 under an MX format, 128 under FP8 blockwise) and the config refuses the key without a
+single block.
 
 GPU (MXFP6 linears, MXFP4 backward): one single block at the Flux hidden size and micro-batch, the image-only
 path against the full block with a zero gradient on the text rows (what the model's output slice sends back):
@@ -174,7 +176,8 @@ class TestModelHoldsTheBlockOnce:
 
 
 class TestAlignmentUnderMxFormats:
-    """The MX wgrad packs take 32 tokens per block: ``text_len x micro_batch`` must be a multiple of 32."""
+    """The weight-gradient GEMMs scale the token axis in blocks, 32 tokens under an MX format and 128 under FP8
+    blockwise: ``text_len x micro_batch`` must be a multiple of that block."""
 
     @staticmethod
     def _model(**cfg):
@@ -209,30 +212,84 @@ class TestAlignmentUnderMxFormats:
         assert model.transformer.layers[-1].image_only_txt_rows == txt
         assert model.transformer.layers[0].image_only_txt_rows == 0
 
+    @pytest.mark.parametrize("txt,batch", [(32, 1), (64, 1), (16, 2), (96, 1), (255, 1), (7, 3)])
+    def test_blockwise_fp8_takes_128_token_blocks(self, txt, batch):
+        model, mark = self._model(fp8="e4m3", fp8_recipe="blockwise")
+        with pytest.raises(ValueError, match=rf"multiple of 128.*text_len={txt}, micro_batch={batch}"):
+            mark(model, txt, batch)
+        assert model.transformer.layers[-1].image_only_txt_rows == 0
+
+    @pytest.mark.parametrize("txt,batch", [(128, 1), (256, 1), (64, 2), (16, 8), (4, 32), (512, 32)])
+    def test_blockwise_fp8_aligned_text_length_is_marked(self, txt, batch):
+        model, mark = self._model(fp8="e4m3", fp8_recipe="blockwise")
+        mark(model, txt, batch)
+        assert model.transformer.layers[-1].image_only_txt_rows == txt
+
     @pytest.mark.parametrize(
         "cfg",
         [
             dict(),
             dict(fp6=None, fp4=None),
             dict(fp8="e4m3", fp8_recipe="tensorwise"),
+            dict(fp8="e4m3", fp8_recipe="delayed"),
             dict(fp8=None, fp8_recipe="mxfp8"),
+            dict(fp8=None, fp8_recipe="blockwise"),
         ],
     )
-    def test_without_an_mx_format_any_text_length_is_marked(self, cfg):
+    def test_without_a_blocked_format_any_text_length_is_marked(self, cfg):
         model, mark = self._model(**cfg)
         mark(model, 7, 3)
         assert model.transformer.layers[-1].image_only_txt_rows == 7
 
-    def test_uses_mx_format(self):
+    def test_token_block_size(self):
+        from megatron.core.enums import Fp8Recipe
+
         from primus.backends.megatron.core.models.diffusion.flux.config import (
-            uses_mx_format,
+            token_block_size,
         )
 
-        assert uses_mx_format(SimpleNamespace(fp6="mxfp6"))
-        assert uses_mx_format(SimpleNamespace(fp4="e2m1"))
-        assert uses_mx_format(SimpleNamespace(fp8="e4m3", fp8_recipe="mxfp8"))
-        assert not uses_mx_format(SimpleNamespace())
-        assert not uses_mx_format(SimpleNamespace(fp8="e4m3", fp8_recipe="tensorwise"))
+        assert token_block_size(SimpleNamespace(fp6="mxfp6")) == 32
+        assert token_block_size(SimpleNamespace(fp4="e2m1")) == 32
+        assert token_block_size(SimpleNamespace(fp8="e4m3", fp8_recipe="mxfp8")) == 32
+        assert token_block_size(SimpleNamespace(fp8="e4m3", fp8_recipe="blockwise")) == 128
+        # Megatron's recipe enum compares equal to its string
+        assert token_block_size(SimpleNamespace(fp8="e4m3", fp8_recipe=Fp8Recipe.mxfp8)) == 32
+        assert token_block_size(SimpleNamespace(fp8="e4m3", fp8_recipe=Fp8Recipe.blockwise)) == 128
+        for cfg in (
+            SimpleNamespace(),
+            SimpleNamespace(fp8="e4m3", fp8_recipe="tensorwise"),
+            SimpleNamespace(fp8="e4m3", fp8_recipe="delayed"),
+            SimpleNamespace(fp8=None, fp8_recipe="blockwise"),
+        ):
+            assert token_block_size(cfg) is None
+
+    def test_the_block_matches_the_recipes_scaling_block(self):
+        # the config module imports without Primus-Turbo, so it holds the recipe's block size as a literal; fp8_utils
+        # needs a GPU to import, so its constant is read from the source
+        import ast
+        import pathlib
+
+        import primus
+        from primus.backends.megatron.core.models.diffusion.flux.config import (
+            FP8_BLOCKWISE_TOKEN_BLOCK,
+        )
+
+        source = (pathlib.Path(primus.__file__).parent / "backends/megatron/core/fp8_utils.py").read_text()
+        values = [
+            ast.literal_eval(node.value)
+            for node in ast.parse(source).body
+            if isinstance(node, ast.Assign)
+            and any(getattr(t, "id", None) == "SCALING_BLOCK_SIZE" for t in node.targets)
+        ]
+        assert values == [FP8_BLOCKWISE_TOKEN_BLOCK]
+
+
+class TestNeedsASingleBlock:
+    def test_the_key_with_no_single_layer_is_refused(self):
+        # the last single block is the one the key acts on; Flux's config refuses a model without one
+        with pytest.raises(ValueError, match="num_single_layers must be positive"):
+            _tiny_flux_config(num_single_layers=0, flux_last_block_image_only=True)
+        assert _tiny_flux_config(num_single_layers=1, flux_last_block_image_only=True)
 
 
 class _AdaLN:
