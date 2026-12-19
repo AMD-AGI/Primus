@@ -17,8 +17,8 @@
 * With virtual pipeline stages and ``align_param_gather``, the interleaved schedule's ``param_sync_func`` after
   the early dispatch: Megatron's bucket ``start_param_sync`` asserts; the patched one skips the outstanding
   gathers, which the forward pre-hook then waits (CPU, mocked collectives).
-* The Flux recipe that enables ``optimizer_head_first`` (MXFP6 local spec) loads through the real config stack
-  and passes its prerequisite checks; no other shipped recipe enables it (CPU).
+* Every shipped recipe that enables ``optimizer_head_first`` (the Flux MXFP6 local-spec recipe is one) loads through
+  the real config stack and passes its prerequisite checks (CPU).
 * On one GPU, a DDP model with the distributed (precision-aware) optimizer trains to bitwise identical
   parameters with the ramp, the after-optimizer gathers and head-first stepping on as with all of them off.
 """
@@ -251,29 +251,35 @@ def test_patch_null_ramp_uses_the_default(monkeypatch):
     P.patch_ddp_head_bucket(_ramp_ctx(None))  # a null YAML value must not raise
 
 
-# The recipe that turns the head-first step on (the configuration it was measured on): DDP + distributed
-# precision-aware optimizer + overlap_param_gather, gathers after the optimizer step.
-_HEAD_FIRST_RECIPES = [
-    "examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon_schnell_resample_local_spec_mxfp6.yaml",
-]
-
-
 def _repo_root():
     from pathlib import Path
 
     return Path(__file__).resolve().parents[4]
 
 
-def test_only_the_mxfp6_flux_recipe_enables_head_first():
+def _head_first_recipes():
+    """Every shipped recipe that turns the head-first step on (``optimizer_head_first`` set to 1 or more)."""
     import re
 
     root = _repo_root()
-    on = sorted(
+    return sorted(
         p.relative_to(root).as_posix()
         for p in (root / "examples").rglob("*.yaml")
         if re.search(r"^\s*optimizer_head_first:\s*[1-9]", p.read_text(), re.M)
     )
-    assert on == sorted(_HEAD_FIRST_RECIPES)
+
+
+# The recipes that turn the head-first step on (the configuration it was measured on): DDP + distributed
+# precision-aware optimizer + overlap_param_gather, gathers after the optimizer step. Found by scanning the shipped
+# recipes, so a recipe that enables it is checked below instead of rejected.
+_HEAD_FIRST_RECIPES = _head_first_recipes()
+_MXFP6_FLUX_RECIPE = (
+    "examples/megatron/configs/MI355X/diffusion/flux_12b_ddp_energon_schnell_resample_local_spec_mxfp6.yaml"
+)
+
+
+def test_the_mxfp6_flux_recipe_enables_head_first():
+    assert _MXFP6_FLUX_RECIPE in _HEAD_FIRST_RECIPES
 
 
 @pytest.mark.parametrize("rel_path", _HEAD_FIRST_RECIPES)
@@ -287,7 +293,7 @@ def test_flux_recipe_head_first_prerequisites(rel_path, monkeypatch):
     args = module.params
 
     n = int(args.optimizer_head_first)
-    assert n == 2
+    assert n >= 1
     # The checks the patch runs at registration: gathers after the step on, -1 or >= N, overlap_param_gather,
     # not with overlap_param_gather_with_optimizer_step, no MLPerf warmup steps.
     assert P._gather_after_optimizer_enabled(SimpleNamespace(extra={"module_config": module}))
