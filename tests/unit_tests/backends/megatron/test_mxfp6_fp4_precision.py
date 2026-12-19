@@ -8,8 +8,10 @@
 Per-direction precision of the MXFP6 local-spec layers (``mxfp6_bwd_fp4_*``, ``mxfp6_fwd_fp4_*``) and the forward
 heal switch (``mxfp6_fwd_fp4_heal_patches``).
 
-CPU: the per-GEMM plan (which GEMM runs MXFP4, which layout every pack is written in), the module flags, which
-joint-block linears the keys mark, config validation, the heal plan and schedule.
+No MXFP6 kernel needed (they run on any host where Primus-Turbo imports; Primus-Turbo's own import queries the
+GPU, so on a host without one this module is skipped): the per-GEMM plan (which GEMM runs MXFP4, which layout every
+pack is written in), the module flags, which joint-block linears the keys mark, config validation, the heal plan
+and schedule.
 
 gfx950 (``requires_mxfp6``): the layers equal the composition of Turbo's packers and GEMMs on that plan bit for
 bit, stay close to BF16 at MXFP4's resolution, write ``main_grad`` in place with an MXFP4 wgrad, compile without a
@@ -24,7 +26,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local as mx
+# Primus-Turbo's own import queries the device and raises RuntimeError on a host without a GPU: skip there.
+try:
+    import primus.backends.megatron.core.extensions.primus_turbo_mxfp6_local as mx
+except RuntimeError as exc:
+    if torch.cuda.is_available():  # a GPU is present: this is an import regression, not a missing device
+        raise
+    pytest.skip(f"Primus-Turbo does not import on a host without a GPU: {exc}", allow_module_level=True)
 import primus.backends.megatron.core.models.diffusion.flux.mxfp6_fusions as fm
 import primus.backends.megatron.patches.mxfp6_fwd_fp4_heal_patches as heal
 from primus.backends.megatron.core.extensions.mxfp6_precision import (
