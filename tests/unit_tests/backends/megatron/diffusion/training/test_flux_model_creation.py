@@ -245,6 +245,67 @@ class TestFluxModelCreation:
         assert config.fp8_dot_product_attention is False
         assert config.fp8_multi_head_attention is False
 
+    # The opt-in AdaLN and last-block keys, each with what FluxConfig requires beside it: the sum pass needs the
+    # single-pass backward and torch.compile.
+    _OPT_IN_KEYS = {
+        "adaln_ln_modulate_strided": (True, {}),
+        "adaln_ln_modulate_single_pass_bwd": (True, {}),
+        "adaln_ln_modulate_bwd_fused_sum": (
+            True,
+            {"adaln_ln_modulate_single_pass_bwd": True, "torch_compile": SimpleNamespace(enable=True)},
+        ),
+        "adaln_gemm_backend": ("turbo", {}),
+        "adaln_wgrad_main_grad": (True, {}),
+        "flux_last_block_image_only": (True, {}),
+    }
+    _OPT_IN_DEFAULTS = {
+        "adaln_ln_modulate_strided": False,
+        "adaln_ln_modulate_single_pass_bwd": False,
+        "adaln_ln_modulate_bwd_fused_sum": False,
+        "adaln_gemm_backend": "hipblaslt",
+        "adaln_wgrad_main_grad": False,
+        "flux_last_block_image_only": False,
+    }
+
+    def test_build_flux_config_from_yaml_opt_in_keys_default_off(self, monkeypatch: pytest.MonkeyPatch):
+        """With the keys absent from backend_args the FluxConfig has them off (the AdaLN GEMM backend torch's)."""
+        trainer = _build_flux_trainer(monkeypatch, SimpleNamespace(mock_data=True))
+
+        config = trainer._build_flux_config_from_yaml()
+
+        for key, default in self._OPT_IN_DEFAULTS.items():
+            assert getattr(config, key) == default, key
+
+    def test_build_flux_config_from_yaml_carries_every_opt_in_key(self, monkeypatch: pytest.MonkeyPatch):
+        """All six keys set in backend_args reach the FluxConfig."""
+        backend_args = SimpleNamespace(
+            mock_data=True,
+            torch_compile=SimpleNamespace(enable=True),
+            **{key: value for key, (value, _) in self._OPT_IN_KEYS.items()},
+        )
+        trainer = _build_flux_trainer(monkeypatch, backend_args)
+
+        config = trainer._build_flux_config_from_yaml()
+
+        for key, (value, _) in self._OPT_IN_KEYS.items():
+            assert getattr(config, key) == value, key
+
+    @pytest.mark.parametrize("key", sorted(_OPT_IN_KEYS))
+    def test_build_flux_config_from_yaml_carries_each_opt_in_key_alone(
+        self, monkeypatch: pytest.MonkeyPatch, key: str
+    ):
+        """One key set (with what it needs) reaches the FluxConfig under its own name, and no other key changes."""
+        value, needs = self._OPT_IN_KEYS[key]
+        backend_args = SimpleNamespace(mock_data=True, **{key: value}, **needs)
+        trainer = _build_flux_trainer(monkeypatch, backend_args)
+
+        config = trainer._build_flux_config_from_yaml()
+
+        companions = {k for k in needs if k in self._OPT_IN_DEFAULTS}
+        for name, default in self._OPT_IN_DEFAULTS.items():
+            expected = value if name == key else needs[name] if name in companions else default
+            assert getattr(config, name) == expected, name
+
     def test_create_model_does_not_overwrite_existing_torch_compile_attrs(
         self, monkeypatch: pytest.MonkeyPatch
     ):

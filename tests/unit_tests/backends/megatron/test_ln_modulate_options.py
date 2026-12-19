@@ -8,11 +8,11 @@
 LN-modulate options of the diffusion AdaLN on Primus-Turbo's ``ln_modulate`` op:
 ``adaln_ln_modulate_strided``, ``adaln_ln_modulate_single_pass_bwd`` and ``adaln_ln_modulate_bwd_fused_sum``.
 
-CPU: the keys are off by default, they need no ``fp6``, the trainer passes them to the model config, the option
-bits AdaLN derives from the config, the errors on a Primus-Turbo without the op (the keys, the default fused path and the
-sum pass raise; the plain-ops settings still build), the Flux config refusing the keys where they would do
-nothing, the other-pass fallback of the sum pass and the post-grad pass on a traced
-graph.
+CPU: the keys are off by default, they need no ``fp6``, the option bits AdaLN derives from the config, the errors
+on a Primus-Turbo without the op (the keys, the default fused path and the sum pass raise; the plain-ops
+settings still build), the Flux config refusing the keys where they would do nothing, the other-pass fallback of
+the sum pass and the post-grad pass on a traced graph. The trainer passing the keys to the model config is tested
+in ``diffusion/training/test_flux_model_creation.py``.
 
 GPU: AdaLN's fused LN-modulate with the options against the same op without them (strided chunks bit for bit the
 contiguous copies; the single-pass backward's dx bit for bit the two-kernel backward, dscale and dshift within one
@@ -21,9 +21,7 @@ kernels themselves are tested in Primus-Turbo.
 """
 
 import importlib
-import inspect
 import os
-import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -127,13 +125,6 @@ class TestConfig:
 
     def test_absent_keys_are_off(self):
         assert nm.ln_modulate_opts(SimpleNamespace()) == 0
-
-    def test_trainer_passes_the_keys(self):
-        from primus.backends.megatron import flux_pretrain_trainer
-
-        src = inspect.getsource(flux_pretrain_trainer)
-        for key in KEYS:
-            assert re.search(rf'"{key}":\s*getattr\(\s*params,\s*"{key}",\s*False,?\s*\)', src), key
 
 
 class TestWithoutTurboOp:

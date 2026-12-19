@@ -72,18 +72,6 @@ def test_reference_yaml_is_off():
     assert yaml.safe_load(path.read_text())["flux_last_block_image_only"] is False
 
 
-def test_trainer_forwards_the_key_with_default_off():
-    import inspect
-
-    from primus.backends.megatron import flux_pretrain_trainer
-
-    src = inspect.getsource(flux_pretrain_trainer)
-    assert (
-        'config_params["flux_last_block_image_only"] = getattr(params, "flux_last_block_image_only", False)'
-        in src
-    )
-
-
 def _tiny_flux_config(**overrides):
     from primus.backends.megatron.core.models.diffusion.flux.config import FluxConfig
 
