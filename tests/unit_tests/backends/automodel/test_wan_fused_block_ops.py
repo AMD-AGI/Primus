@@ -223,6 +223,8 @@ WAN_TURBO_OPS = (
     "ln_gated_residual_bsh",
     "gelu_tanh_backward_bias",
     "ffn_down_gated_residual",
+    "quantize_fp8",
+    "gemm_fp8",
 )
 
 
