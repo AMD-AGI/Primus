@@ -104,12 +104,20 @@ def _clone_state(model):
 
 
 def _run_training_loop(model, inputs, n_steps, lr=1e-3):
+    # Regress onto fixed, seeded targets (one per input) with an MSE loss. The
+    # objective is bounded below, so both specs settle near the same finite
+    # loss and the final-loss comparison measures attention agreement. The
+    # previous ``out.sum()`` had no minimum: runs drifted off to ~-1e8 and the
+    # final relative difference only measured accumulated BF16 rounding.
+    S, B, D = inputs[0].shape
+    targets = _make_sbhd_inputs(len(inputs), S, D, B, seed=7)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     losses = []
     for step in range(n_steps):
         optimizer.zero_grad()
-        out = model(inputs[step % len(inputs)])
-        loss = out.sum()
+        idx = step % len(inputs)
+        out = model(inputs[idx])
+        loss = nn.functional.mse_loss(out.float(), targets[idx].float())
         loss.backward()
         optimizer.step()
         losses.append(loss.item())

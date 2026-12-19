@@ -9,6 +9,12 @@
 The posttrain conversion hook imports this module for the Muse Spark family (registered
 in ``native_families/muse_spark.py``). The
 implementation is in ``native_loader_muse_spark``; this module only names the API.
+
+``muse_spark_text`` is the checkpoint's text model_type, but the module converts the whole
+released checkpoint (``MuseSparkForConditionalGeneration``), its vision tower included when
+asked. The image hooks (``image_features``, ``logits_with_images``, ``vision_tower_states``)
+are named here because the parity harnesses reach the converter by this model_type
+(ADR 0061); they need a model built with the vision tower and raise on one without it.
 """
 
 from primus.backends.megatron.checkpoint.native_loader_muse_spark import (
@@ -24,6 +30,9 @@ from primus.backends.megatron.checkpoint.native_loader_muse_spark import (
     hook_dtype_from_config,
     hook_prepare,
     hook_wait,
+    image_features,
+    logits_with_images,
+    vision_tower_states,
     vocab_size_with_padding,
     wait_for_hook_conversion,
 )
@@ -41,6 +50,9 @@ __all__ = [
     "hook_dtype_from_config",
     "hook_prepare",
     "hook_wait",
+    "image_features",
+    "logits_with_images",
+    "vision_tower_states",
     "vocab_size_with_padding",
     "wait_for_hook_conversion",
 ]
