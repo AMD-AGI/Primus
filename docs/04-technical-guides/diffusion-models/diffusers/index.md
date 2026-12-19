@@ -45,7 +45,11 @@ The configs are in `examples/diffusion/configs/smoke/` (`tiny_wan_diffusers-smok
   carries the diffusers pins (`.github/workflows/docker/Dockerfile` installs them on top of `BASE_IMAGE`; see
   `dependencies.md`), so every module runs. On an image without the pins, such as the stock `rocm/primus:v26.8` image, every
   module marked `# requires-diffusers` is skipped when the pins are not met (trainer, engine, loop, models, objectives,
-  samplers and most resilience and sync-free tests). The GPU integration tests are not in CI.
+  samplers and most resilience and sync-free tests). The gfx950 GPU job also runs
+  `tests/integration_tests/backends/diffusion/diffusers/` in a step of its own (`-m "not weekly"`, all tests in the full tier;
+  `--require-gpu`); that step needs the pins in the image. The CLI test on the stock Wan directory
+  (`test_generate_cli_on_the_stock_wan_directory`) needs the stock Wan2.1-T2V-1.3B-Diffusers checkpoint; `ci.yaml` mounts no
+  model directory, so it skips in CI, and `--require-gpu` does not turn that skip into a failure.
 
 ## Per-area docs
 
