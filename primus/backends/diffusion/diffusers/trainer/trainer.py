@@ -31,7 +31,7 @@ from primus.backends.diffusion.diffusers.distributed.ep import (
 from primus.backends.diffusion.diffusers.distributed.ep import (
     validate_router as ep_validate_router,
 )
-from primus.backends.diffusion.diffusers.distributed.pp import pp_degree
+from primus.backends.diffusion.diffusers.distributed.pp import PpConfig, pp_degree
 from primus.backends.diffusion.diffusers.distributed.pp import (
     validate_pp as pp_validate,
 )
@@ -439,6 +439,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             or (
                 bool(args.sections["training"].get("output_dir"))
                 and self._final_save(args.sections.get("checkpoint"))
+            )
+            or (  # two chunks per rank (not the slice run) also refuse an export section
+                "primus_diffusion_export" in options.loaded_sections()
+                and PpConfig.from_options().virtual_stages > 1
             ),
         )
 
@@ -682,11 +686,11 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
 
             self.engine = SliceEngine(model, cfg)
         elif self.pmesh.dims.pp > 1:
-            from primus.backends.diffusion.diffusers.distributed.pp import (
-                PipelineEngine,
+            from primus.backends.diffusion.diffusers.distributed.pp_virtual import (
+                engine_class,
             )
 
-            self.engine = PipelineEngine(model, cfg)
+            self.engine = engine_class(PpConfig.from_options())(model, cfg)
         else:
             self.engine = DiffusersEngine(model, cfg)
         self.engine.initialize()

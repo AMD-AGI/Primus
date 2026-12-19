@@ -106,10 +106,16 @@ def test_first_and_last_stage_blocks_are_fixed_and_the_rest_is_even(n, pp, first
 # ---------------------------------------------------------------- refusals (one pair each: accept / refuse)
 
 
-def test_virtual_stages_other_than_one_is_not_supported_yet():
+def test_virtual_stages_other_than_one_or_two_is_not_supported_yet():
     assert sizes(resolve_layout(8, 2, cfg(virtual_stages=1))) == [4, 4]
+    assert sizes(resolve_layout(8, 4, cfg(virtual_stages=2))) == [
+        2,
+        2,
+        2,
+        2,
+    ]  # the layout of the 2 x 2 stages
     with pytest.raises(ValueError, match="not supported yet"):
-        resolve_layout(8, 2, cfg(virtual_stages=2))
+        resolve_layout(8, 2, cfg(virtual_stages=3))
     with pytest.raises(ValueError, match="virtual_stages must be"):
         resolve_layout(8, 2, cfg(virtual_stages=0))
     with pytest.raises(ValueError, match="virtual_stages must be"):
@@ -545,7 +551,7 @@ def test_the_keys_parse_and_default_to_the_old_behaviour(fresh_options):
 @pytest.mark.parametrize(
     "section,match",
     [
-        ({"virtual_stages": 2}, "not supported yet"),
+        ({"virtual_stages": 3}, "not supported yet"),
         ({"balance": "memory"}, "balance must be one of"),
         ({"first_stage_blocks": 0}, "first_stage_blocks must be >= 1"),
         ({"prologue_cost": -1}, "prologue_cost must be"),
