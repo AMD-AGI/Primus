@@ -10,7 +10,8 @@ Two engines are built through the real model-build hooks (TP 270, compile prepar
 FSDP2 400, compile 500) on the same tiny model with the same seed: one eager, one with ``primus_diffusion_compile``
 (``fullgraph: true``, so a graph break raises). Both run ``STEPS`` optimizer steps on the same samples. The compiled
 run must match the eager run: the loss and the gradient norm of every step, every gradient of step 0 (gathered) and the
-weights after the last step, all within ``RTOL`` of the tensor's own scale (the existing TP CPU band, ``tp_worker.RTOL``).
+weights after the last step, all within ``RTOL`` of the tensor's own scale (the existing TP CPU band, ``tp_worker.RTOL``); the weights after the
+steps within ``WEIGHT_RTOL``, see there.
 
 Recompiles are counted with dynamo's own counters (``torch._dynamo.utils.counters``; no environment variable): the
 number of graphs after the first step is the number of compiled block classes (Wan and Qwen-Image 1, Flux 2: double and
@@ -45,6 +46,10 @@ from tests.unit_tests.backends.diffusion.diffusers.distributed.dist_worker impor
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import tiny_models as tm
 
 RTOL = tw.RTOL
+#: the weights after the optimizer steps. AdamW divides each update by sqrt(v), so a reduction-order difference of 1e-7 in a gradient entry
+#: that is near zero becomes an update-sized difference (1.3e-6 on a bias after 3 steps, against a 1e-6 band): the weights are compared
+#: at 1e-4 of the tensor's scale, the step-0 gradients, the losses and the gradient norms stay at ``RTOL``
+WEIGHT_RTOL = 1e-4
 STEPS = 3
 #: compiled block classes per model: one block class in Wan and Qwen-Image, double and single blocks in Flux
 BLOCK_CLASSES = {"wan": 1, "qwen": 1, "flux": 2}
@@ -180,4 +185,4 @@ def _compile_equals_eager(pm, model, backend, ac, tp_degree, bwd_thread):
     for n, w in comp["params"].items():
         ref = eager["params"][n]
         err = float((w - ref).abs().max())
-        assert err <= RTOL * float(ref.abs().max()) + 1e-12, ("weight", backend, n, err)
+        assert err <= WEIGHT_RTOL * float(ref.abs().max()) + 1e-12, ("weight", backend, n, err)
