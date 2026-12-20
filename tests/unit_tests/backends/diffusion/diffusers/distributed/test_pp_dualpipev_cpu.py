@@ -151,6 +151,103 @@ def test_a_forced_interleave_of_the_two_threads_keeps_the_collectives_in_order(c
     assert all(n > 0 for n in result["async_collectives_per_rank"]), result
 
 
+# ---------------------------------------------------------------- per-block compile with the V schedules
+
+
+def _compiled(result):
+    """What every compile case shows besides ``found`` being empty: the graph counts are flat per rank and variant, the threaded
+    variants' first step is sequential (no ``OVERLAP_F_B`` callback in schedule step 0, calls in every later step), the sequential
+    variants have none."""
+    for mode, ranks in result["compile"].items():
+        for graphs in ranks["graphs"]:
+            assert len(set(graphs)) == 1 and graphs[0] > 0, (mode, graphs)
+    for mode, ranks in result["callback_steps"].items():
+        for steps in ranks:
+            if mode in ("thr", "thrz"):
+                assert steps and 0 not in steps and set(steps) == {1, 2}, (mode, steps)
+            else:
+                assert steps == [], (mode, steps)
+    assert (
+        result["thr_vs_seq"]["grad_bitwise"] == [True] * 3 and result["thr_vs_seq"]["params_bitwise"]
+    ), result
+    assert (
+        result["thr_vs_seq"]["loss_bitwise"] == [True] * 3
+        and result["thr_vs_seq"]["norm_bitwise"] == [True] * 3
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["wan_pp2_m4_compile_aot", "wan_pp2_m4_compile_inductor", "wan_pp4_m8_compile_aot"]
+)
+def test_compiled_wan_v_schedules_equal_the_compiled_one_chunk_run(case):
+    """Per-block compile in every variant (fullgraph: true, one graph per rank, no graph break, none from the metadata dry run): the
+    step-0 loss and every gradient shard of sequential and threaded DualPipeV equal the compiled one-chunk 1F1B's bit for bit, the
+    threaded run equals the sequential one on every step, and the first step of the threaded run is sequential.
+    """
+    result = _spawn(case)
+    assert set(result["compile"]) == {"v1", "seq", "thr"}, result["compile"].keys()
+    for pair in ("seq_vs_v1", "thr_vs_v1"):
+        r = result[pair]
+        assert r["grad_bitwise"][0] and r["loss_bitwise"][0] and r["micro_bitwise"][0], (pair, r)
+    _compiled(result)
+
+
+def test_each_compiled_backward_graph_runs_once_per_micro_batch():
+    """A test-only backend (``aot_eager`` with a counting backward compiler): with the V schedules' deferred-weight-gradient stage every
+    compiled backward graph runs blocks x M times per step in every variant, torch's input / weight split would run it twice (the
+    findings compare the counts of every rank, step and variant, the one-chunk reference included)."""
+    result = _spawn("wan_pp2_m4_compile_count")
+    counts = [bw for ranks in result["compile"].values() for bw in ranks["bw"]]
+    assert counts and all(bw == [8] * 3 for bw in counts), counts  # 2 blocks per rank x M = 4
+    _compiled(result)
+
+
+@pytest.mark.parametrize(
+    "case", ["nuc_tc_pp2_m4_compile_aot", "nuc_ec_pp2_m4_compile_aot", "nuc_tc_pp2_m4_compile_inductor"]
+)
+def test_compiled_nucleus_v_schedules_equal_the_compiled_one_chunk_run(case):
+    """Token-choice and expert-choice MoE blocks with the MoE layer run eagerly (two graphs per MoE block, one graph break, flat): the
+    overlapped pairs are coordinated from step 2 on, loads, bias and aux values included."""
+    result = _spawn(case)
+    assert result["coordinated"], "the vacuity check: some overlapped action was coordinated (steps 2 and 3)"
+    for pair in ("seq_vs_v1", "thr_vs_v1"):
+        r = result[pair]
+        assert r["grad_bitwise"][0] and r["loss_bitwise"][0], (pair, r)
+    assert not any(result["async_collectives"]["seq"]), result
+    assert all(n > 0 for n in result["async_collectives"]["thr"]), result
+    _compiled(result)
+
+
+def test_the_deferred_expert_weight_gradients_run_once_under_compile():
+    """``zbv``, sequential and threaded DualPipeV with ``defer_wgrad: true`` and compiled blocks: every task pushed was run, the store
+    checks passed at every REDUCE_GRAD, every compiled backward graph runs once per micro-batch (the counting backend), the expert
+    gradients of step 0 are the one-chunk run's bit for bit."""
+    result = _spawn("nuc_tc_pp2_defer_compile_aot")
+    assert set(result["wgrad"]) == {"zbv", "seq", "thr"}, result["wgrad"].keys()
+    for mode, ranks in result["wgrad"].items():
+        assert all(
+            stores and all(s[1] > 0 and s[1] == s[2] and s[3] == 0 for s in stores) for stores in ranks
+        ), (
+            mode,
+            ranks,
+        )
+    for pair in ("zbv_vs_v1", "seq_vs_v1", "thr_vs_v1"):
+        r = result[pair]
+        assert r["grad_bitwise"][0] and r["loss_bitwise"][0] and r["grad_nonzero_fraction"] > 0.5, (pair, r)
+    assert set(result["compile"]) == {"v1", "zbv", "seq", "thr"}
+    _compiled(result)
+
+
+def test_a_forced_interleave_of_the_two_threads_with_compile_keeps_the_collectives_in_order():
+    """Five seeded delay patterns (and two with the deferred completion) at random hook points of either thread, compiled blocks, bf16
+    autocast: the peers' collective logs are equal, the values are the sequential run's bit for bit, the graph counts stay flat and
+    nothing hangs."""
+    result = _spawn("nuc_tc_pp2_force_compile")
+    assert result["patterns"] == 5 and result["coordinated"], result
+    assert result["deferred_completion_runs"] == 3, result
+    assert all(n > 0 for n in result["async_collectives_per_rank"]), result
+
+
 def test_a_chunk_without_a_gradient_is_a_failure_and_a_parameter_no_forward_reaches_is_not():
     """The CPU worker's check of the gradients' arrival: a missing ``.grad`` fails whatever the reference run did (the two runs
     would agree on a name set that lacks it), a parameter that a plain forward and backward does not reach is not a failure.

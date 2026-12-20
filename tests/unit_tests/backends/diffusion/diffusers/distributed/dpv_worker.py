@@ -45,6 +45,16 @@ line by line:
    sequential DualPipeV, where the presence check of line 2 passes (every parameter has a ``.grad``, a wrong one): the comparison is
    what catches the problem.
 
+6. the ``*_compile_*`` cases run every variant, the one-chunk reference included, with ``primus_diffusion_compile`` (each run starts from a
+   fresh dynamo state; ``compile`` names the backend, ``primus_test_counting_aot`` is ``aot_eager`` with a counting backward compiler) and
+   add: the same lines 1 to 3 between compiled runs (the V schedules build the deferred-weight-gradient stage under compile, so every backward
+   is one full backward and a compiled block's backward node runs once); each rank holds the same number of dynamo graphs in every variant,
+   flat over the steps (Wan: one per rank; Nucleus: the MoE blocks' two graphs around the eager layer, plus the dense block on pipeline
+   rank 0), the metadata dry run adds none, and the graph breaks are the disabled MoE layer alone; no 2x: with the counting backend each
+   compiled backward graph runs ``blocks x M`` times per step in every variant (torch's input / weight split would run it twice); the
+   threaded variants' first step is sequential (no ``OVERLAP_F_B`` callback in step 0, one per overlapped action afterwards), and ``thr``
+   equals ``seq`` bitwise at every step.
+
 The result is one ``DPV_RESULT`` JSON line (rank 0) and the process exit code (an unmet condition raises).
 """
 
@@ -62,6 +72,9 @@ import torch
 import torch.distributed as dist
 
 from tests.unit_tests.backends.diffusion.diffusers.distributed import ep_worker as ew
+from tests.unit_tests.backends.diffusion.diffusers.distributed import (
+    pp_compile_worker as pcw,
+)
 from tests.unit_tests.backends.diffusion.diffusers.distributed import pp_worker as pw
 from tests.unit_tests.backends.diffusion.diffusers.distributed import vpp_worker as vw
 
@@ -127,6 +140,51 @@ CASES = {
     # reference, bf16 autocast (the grouped GEMM takes bf16): the expert gradients are computed in the W step
     "nuc_tc_pp2_defer": dict(
         model="nucleus", world=4, pp=2, ep=2, M=4, layers=8, router="token_choice", defer=True
+    ),
+    # per-block compile in every variant (the one-chunk reference too): the V schedules build the deferred-weight-gradient stage, and the
+    # first step of the threaded DualPipeV runs sequentially (every compile on the schedule thread)
+    "wan_pp2_m4_compile_aot": dict(model="wan", world=4, pp=2, M=4, compile="aot_eager"),
+    "wan_pp2_m4_compile_inductor": dict(model="wan", world=4, pp=2, M=4, compile="inductor"),
+    "wan_pp4_m8_compile_aot": dict(model="wan", world=8, pp=4, M=8, layers=8, compile="aot_eager"),
+    # the counting backward compiler: each compiled backward graph runs blocks x M times per step in every variant
+    "wan_pp2_m4_compile_count": dict(
+        model="wan", world=4, pp=2, M=4, compile="primus_test_counting_aot", count_bw=True
+    ),
+    "nuc_tc_pp2_m4_compile_aot": dict(
+        model="nucleus", world=4, pp=2, ep=2, M=4, layers=8, router="token_choice", compile="aot_eager"
+    ),
+    "nuc_ec_pp2_m4_compile_aot": dict(
+        model="nucleus", world=4, pp=2, ep=2, M=4, layers=8, router="expert_choice", compile="aot_eager"
+    ),
+    "nuc_tc_pp2_m4_compile_inductor": dict(
+        model="nucleus", world=4, pp=2, ep=2, M=4, layers=8, router="token_choice", compile="inductor"
+    ),
+    # the deferred expert weight gradients under compile: the grouped GEMM and its sink stay in the eager MoE layer, pushed == ran
+    "nuc_tc_pp2_defer_compile_aot": dict(
+        model="nucleus",
+        world=4,
+        pp=2,
+        ep=2,
+        M=4,
+        layers=8,
+        router="token_choice",
+        defer=True,
+        compile="primus_test_counting_aot",
+        count_bw=True,
+    ),
+    # forced interleave of the two threads with compile: 5 seeded delay patterns (and 2 with the deferred completion), bf16 autocast
+    "nuc_tc_pp2_force_compile": dict(
+        model="nucleus",
+        world=4,
+        pp=2,
+        ep=2,
+        M=8,
+        layers=8,
+        router="token_choice",
+        force=True,
+        compile="aot_eager",
+        patterns=5,
+        lazy=2,
     ),
 }
 _DEVICE = "cpu"
@@ -196,6 +254,13 @@ def _load_options(spec, mode):
         "primus_diffusion_attention": {"backend": "sdpa"},
         "primus_diffusion_pp": pp_opts,
     }
+    if spec.get("compile"):
+        # Wan: an explicit fullgraph true (a graph break raises); Nucleus: unset, the MoE mode takes false
+        sections["primus_diffusion_compile"] = {
+            "enable": True,
+            "backend": spec["compile"],
+            **({"fullgraph": True} if spec["model"] == "wan" else {}),
+        }
     nucleus = spec["model"] == "nucleus"
     if nucleus:
         sections["primus_diffusion_moe"] = {
@@ -266,6 +331,8 @@ class _Instrument:
             pp_overlap.COORDINATOR,
         )
         self.steps, self.log, self.autocast = [], [], []
+        #: the schedule step (0-based) of every ``OVERLAP_F_B`` callback call: with compile the first step runs the pairs sequentially
+        self.callback_steps = []
         #: per thread, in program order: ``(thread id, "H", hook)`` a hook point returned (its barrier passed), ``(id, "I", n)`` an
         #: asynchronous collective was recorded as in flight, ``(id, "W", n)`` the thread waited for its ``n`` in-flight collectives
         self.trace = []
@@ -407,6 +474,7 @@ class _Instrument:
         dist.all_to_all_single = a2a
 
         def callback(action, ctx):
+            me.callback_steps.append(len(me.steps) - 1)
             me._emit(("begin", repr(action)))
             me.phase = {"forward": None, "backward": None}
             try:
@@ -588,6 +656,35 @@ def _coverage_stats(recs):
     return [[[st, wg, tot, len(lack)] for st, wg, tot, _, _, lack in r["coverage"][0]] for r in recs]
 
 
+_BW_RUNS = [0]  #: executions of a compiled backward graph in this process (the counting backend)
+_BW_LOCK = threading.Lock()  #: the schedule thread and the backward thread both run backward graphs
+
+
+def _register_counting_backend():
+    """Test-only dynamo backend ``primus_test_counting_aot``: ``aot_eager`` whose backward compiler counts every execution of a compiled
+    backward graph (``_BW_RUNS``)."""
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._dynamo.backends.registry import list_backends, register_backend
+
+    if "primus_test_counting_aot" in list_backends(None):
+        return  # once per process (a backend name registers once)
+
+    def bw_compiler(gm, example_inputs):
+        fn = gm.forward
+
+        def run(*args):
+            with _BW_LOCK:
+                _BW_RUNS[0] += 1
+            return fn(*args)
+
+        return run
+
+    register_backend(
+        compiler_fn=aot_autograd(fw_compiler=lambda gm, example_inputs: gm.forward, bw_compiler=bw_compiler),
+        name="primus_test_counting_aot",
+    )
+
+
 def _arm(spec, pm, mode, instrument=None, autocast=False):
     """One run: the engine of ``mode`` (a ``VARIANTS`` key), ``STEPS`` steps. Returns this rank's record."""
     from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
@@ -602,6 +699,11 @@ def _arm(spec, pm, mode, instrument=None, autocast=False):
         FlowMatchingObjective,
     )
 
+    compiled = bool(spec.get("compile"))
+    if compiled:
+        pcw._fresh_dynamo()  # each run counts its own graphs
+        if spec.get("count_bw"):
+            _register_counting_backend()
     set_parallel_mesh(pm)
     _load_options(spec, mode)
     cls = engine_class(PpConfig.from_options())
@@ -616,6 +718,22 @@ def _arm(spec, pm, mode, instrument=None, autocast=False):
         ),
     )
     eng.initialize()
+    dry = []
+    if compiled:
+        units = pcw._compiled_units(eng)
+        assert units and all(
+            getattr(u, "_compiled_call_impl", None) is not None for u in units
+        ), "the compile hook did not run"
+        name = "_static_chunk_metadata" if VARIANTS[mode][1] > 1 else "_static_metadata"
+        real_meta = getattr(eng, name)
+
+        def spy(*args, **kwargs):  # the graph delta of the metadata dry run
+            before = pcw._graph_state()[0]
+            out = real_meta(*args, **kwargs)
+            dry.append(pcw._graph_state()[0] - before)
+            return out
+
+        setattr(eng, name, spy)
     M, dp = spec["M"], pm.dp_size
     tc = spec["model"] == "nucleus" and spec["router"] == "token_choice"
     gates = vw._gates(eng.module) if tc else {}
@@ -629,7 +747,9 @@ def _arm(spec, pm, mode, instrument=None, autocast=False):
     stage_rank = dist.get_rank() % pm.dims.stage_size
     holds_loss = pm.pp_rank == eng._loss_pp_rank(pm)
     rec = dict(loss=[], norm=[], micro=[], grads=[], loads=[], bias=[], aux=[], coverage=[], mode=mode)
+    rec.update(pp_rank=pm.pp_rank, graphs=[], breaks=[], bw=[], dry=dry)
     for step in range(STEPS):
+        bw_before = _BW_RUNS[0]
         if tc:
             cb.on_step_begin(trainer, step)
         eng.optimizer_zero_grad()
@@ -673,6 +793,11 @@ def _arm(spec, pm, mode, instrument=None, autocast=False):
                 {(n, stage_rank): g.e_score_correction_bias.detach().clone() for n, g in gates.items()}
             )
         rec["loss"].append(total)
+        if compiled:
+            state = pcw._graph_state()
+            rec["graphs"].append(state[0])
+            rec["breaks"].append(dict(state[1]))
+            rec["bw"].append(_BW_RUNS[0] - bw_before)
     rec["params"] = {(vw._name(n), stage_rank): vw._local(p) for n, p in eng.module.named_parameters()}
     stores = getattr(eng, "_wgrad_stores", None)
     rec["wgrad"] = (
@@ -690,6 +815,7 @@ def _arm(spec, pm, mode, instrument=None, autocast=False):
         rec["autocast"] = list(instrument.autocast)
         rec["schedule_class"] = type(sch).__name__
         rec["threaded_registered"] = bool(sch._comp_type_to_function_map)
+        rec["callback_steps"] = list(instrument.callback_steps)
     return rec
 
 
@@ -1075,6 +1201,103 @@ def _overlap_findings(rec, expect_async, ep):
 # ------------------------------------------------------------------------------------------------ the cases
 
 
+def _modes(spec):
+    """The variants of a case. With compile the zero-bubble V runs only with ``defer`` (setup refuses it without), and the
+    deferred-completion variant is left to the forced-interleave case."""
+    if not spec.get("compile"):
+        return ("v1", "zbv", "seq", "thr", "thrz")
+    return ("v1", "zbv", "seq", "thr") if spec.get("defer") else ("v1", "seq", "thr")
+
+
+def _bw_per_micro_batch(spec, pp_rank):
+    """Compiled backward graphs one micro-batch runs through on a rank (the counting backend): a Wan block is one graph; a tiny Nucleus
+    MoE block is two (before and after the eager layer), the dense block 0 (on pipeline rank 0) one."""
+    per_rank = spec.get("layers", pw.LAYERS) // spec["pp"]
+    if spec["model"] == "wan":
+        return per_rank
+    return 2 * per_rank - (1 if pp_rank == 0 else 0)
+
+
+def _compile_findings(label, rank_recs, spec):
+    """The compile lines of the module docstring (item 6) for one variant's records (every rank): the dynamo graph count is the
+    block classes' (Wan one; Nucleus the MoE block's two, plus the dense block on pipeline rank 0) after the first step and flat over the
+    steps, the metadata dry run adds none, the graph breaks are the disabled MoE layer alone (none for Wan) and none are added after the
+    first step, and with the counting backend each compiled backward graph runs once per micro-batch (no 2x of torch's input / weight
+    split)."""
+    found, nucleus = [], spec["model"] == "nucleus"
+    for rank, r in enumerate(rank_recs):
+        want = (2 + (1 if r["pp_rank"] == 0 else 0)) if nucleus else 1
+        if r["graphs"] != [want] * STEPS:
+            found.append(
+                (
+                    f"{label}:graphs",
+                    f"rank {rank}: after each step {r['graphs']}, expected {[want] * STEPS}",
+                    0.0,
+                )
+            )
+        if r["dry"] != [0]:
+            found.append(
+                (f"{label}:dry_run", f"rank {rank}: the metadata dry run compiled {r['dry']} graph(s)", 0.0)
+            )
+        last = r["breaks"][-1]
+        reasons = list(last)
+        if nucleus:
+            if len(reasons) != 1 or "torch.compiler.disable" not in reasons[0] or last[reasons[0]] != 1:
+                found.append(
+                    (
+                        f"{label}:breaks",
+                        f"rank {rank}: expected the disabled MoE layer alone, once: {last}",
+                        0.0,
+                    )
+                )
+        elif last:
+            found.append((f"{label}:breaks", f"rank {rank}: a graph break in a fullgraph model: {last}", 0.0))
+        if any(b != r["breaks"][0] for b in r["breaks"]):
+            found.append(
+                (f"{label}:breaks", f"rank {rank}: a graph break appeared after the first step", 0.0)
+            )
+        if spec.get("count_bw"):
+            want_bw = [_bw_per_micro_batch(spec, r["pp_rank"]) * spec["M"]] * STEPS
+            if r["bw"] != want_bw:
+                found.append(
+                    (
+                        f"{label}:no_2x",
+                        f"rank {rank}: compiled backward runs per step {r['bw']}, expected {want_bw}",
+                        0.0,
+                    )
+                )
+    return found
+
+
+def _callback_findings(label, rank_recs, spec, threaded):
+    """The ``OVERLAP_F_B`` callback calls per schedule step of a variant with the instrument: none for ``zbv`` and sequential DualPipeV; for
+    the threaded variants one per overlapped action and step, except that with compile the first step is sequential (none in step 0).
+    """
+    from torch.distributed.pipelining.schedules import OVERLAP_F_B, _Action
+
+    found = []
+    for rank, r in enumerate(rank_recs):
+        n = sum(1 for t in r["expected"] if _Action.from_str(t).computation_type == OVERLAP_F_B)
+        if not threaded:
+            want = []
+        else:
+            first = 1 if spec.get("compile") else 0
+            want = [step for step in range(first, STEPS) for _ in range(n)]
+            if n == 0:
+                found.append(
+                    (f"{label}:callbacks", f"rank {rank}: no overlapped action in the schedule", 0.0)
+                )
+        if sorted(r["callback_steps"]) != want:
+            found.append(
+                (
+                    f"{label}:callbacks",
+                    f"rank {rank}: callback calls by step {sorted(r['callback_steps'])}, expected {want}",
+                    0.0,
+                )
+            )
+    return found
+
+
 def _all(rec, world):
     out = [None] * world
     dist.all_gather_object(out, rec)
@@ -1102,27 +1325,39 @@ def _case(rank, world, spec, case, result_dir):
     if spec.get("zbv_only"):
         return _zbv_case(rank, world, spec, case, pm, tc, result_dir)
     noclip = bool(spec.get("noclip"))
+    compiled = bool(spec.get("compile"))
+    modes = _modes(spec)
+    v_modes = tuple(m for m in modes if m != "v1")
     recs = {}
-    for mode in ("v1", "zbv", "seq", "thr", "thrz"):
+    for mode in modes:
         instrument = _Instrument(lazy=mode == "thrz") if mode != "v1" else None
         with instrument if instrument is not None else contextlib.nullcontext():
             recs[mode] = _all(_arm(spec, pm, mode, instrument, autocast=bool(spec.get("defer"))), world)
     found, stats = [], {}
     # 0. every parameter of every chunk got a gradient, in every variant (also the one-chunk reference)
     unused = _unused_parameters(spec, pm)
-    for mode in ("v1", "zbv", "seq", "thr", "thrz"):
+    for mode in modes:
         found += [(f"{mode}:{x[0]}", x[1], x[2]) for x in _coverage_findings(mode, recs[mode], unused)]
-    stats["grad_coverage"] = {
-        mode: _coverage_stats(recs[mode]) for mode in ("v1", "zbv", "seq", "thr", "thrz")
-    }
+    stats["grad_coverage"] = {mode: _coverage_stats(recs[mode]) for mode in modes}
     stats["unused_parameters"] = sorted(unused)
     # 0b. the deferred weight gradients are really pushed, run and accounted for (no deferral in the one-chunk reference)
     found += _defer_findings(recs, spec)
     stats["wgrad"] = {
         mode: [r["wgrad"] for r in recs[mode]] for mode in recs if spec.get("defer") and mode != "v1"
     }
+    # 0c. compile: graph counts, breaks, no 2x, the callbacks of the sequential first step
+    if compiled:
+        for mode in modes:
+            found += _compile_findings(mode, recs[mode], spec)
+        stats["compile"] = {
+            mode: dict(graphs=[r["graphs"] for r in recs[mode]], bw=[r["bw"] for r in recs[mode]])
+            for mode in modes
+        }
+    for mode in v_modes:
+        found += _callback_findings(mode, recs[mode], spec, threaded=mode in ("thr", "thrz"))
+    stats["callback_steps"] = {mode: [r["callback_steps"] for r in recs[mode]] for mode in v_modes}
     # 1. the executed actions
-    for mode in ("zbv", "seq", "thr", "thrz"):
+    for mode in v_modes:
         for r in recs[mode]:
             for f in _actions_findings(r, spec, spec["M"], pm.pp_rank):
                 found.append((f"{mode}:{f[0]}", f[1], f[2]))
@@ -1132,47 +1367,52 @@ def _case(rank, world, spec, case, result_dir):
         ("thr", "ScheduleDualPipeV"),
         ("thrz", "ScheduleDualPipeV"),
     ):
-        if any(r["schedule_class"] != cls_name for r in recs[mode]):
+        if mode in recs and any(r["schedule_class"] != cls_name for r in recs[mode]):
             found.append((f"{mode}:schedule_class", f"not {cls_name}", 0.0))
-    if any(r["threaded_registered"] for r in recs["seq"] + recs["zbv"]) or not all(
-        r["threaded_registered"] for r in recs["thr"] + recs["thrz"]
+    threaded_recs = [r for m in ("thr", "thrz") if m in recs for r in recs[m]]
+    if any(r["threaded_registered"] for m in ("seq", "zbv") if m in recs for r in recs[m]) or not all(
+        r["threaded_registered"] for r in threaded_recs
     ):
         found.append(("overlap", "the OVERLAP_F_B callback is registered in the wrong variant", 0.0))
     # 2. every V variant against the one-chunk 1F1B
-    for mode in ("zbv", "seq", "thr"):
+    for mode in v_modes:
+        if mode == "thrz":
+            continue
         f, st = _compare(recs["v1"], recs[mode], tc, noclip, strict=False)
         found += [(f"{mode}_vs_v1:{x[0]}", x[1], x[2]) for x in f]
         stats[f"{mode}_vs_v1"] = {k: v for k, v in st.items() if k != "gates"}
         if "gates" in st:
             stats["gates"] = st["gates"]
     # 3. threaded against sequential, bitwise (``thr``: the asynchronous all-to-alls; ``thrz``: the same with deferred completion)
-    f, st = _compare(recs["seq"], recs["thr"], tc, noclip, strict=True)
-    found += [(f"thr_vs_seq:{x[0]}", x[1], x[2]) for x in f]
-    stats["thr_vs_seq"] = {k: v for k, v in st.items() if k != "gates"}
-    f, st = _compare(recs["seq"], recs["thrz"], tc, noclip, strict=True)
-    found += [(f"thrz_vs_seq:{x[0]}", x[1], x[2]) for x in f]
-    stats["thrz_vs_seq"] = {k: v for k, v in st.items() if k != "gates"}
+    for mode in ("thr", "thrz"):
+        if mode not in recs:
+            continue
+        f, st = _compare(recs["seq"], recs[mode], tc, noclip, strict=True)
+        found += [(f"{mode}_vs_seq:{x[0]}", x[1], x[2]) for x in f]
+        stats[f"{mode}_vs_seq"] = {k: v for k, v in st.items() if k != "gates"}
     # 3b. the asynchronous all-to-alls: the default path issues no asynchronous collective; under the coordinator every collective is asynchronous and
-    # each wait sits after the next hook point
+    # each wait sits after the next hook point (with compile the first step of the threaded variants has no coordinator)
     ep_on = spec.get("ep", 1) > 1
-    for mode in ("zbv", "seq", "thr", "thrz"):
+    for mode in v_modes:
         for r in recs[mode]:
             found += [
                 (f"{mode}:{x[0]}", x[1], x[2]) for x in _overlap_findings(r, mode in ("thr", "thrz"), ep_on)
             ]
     stats["async_collectives"] = {
-        mode: [sum(1 for e in r["a2a"] if e[0] == "a2a" and e[7]) for r in recs[mode]]
-        for mode in ("zbv", "seq", "thr", "thrz")
+        mode: [sum(1 for e in r["a2a"] if e[0] == "a2a" and e[7]) for r in recs[mode]] for mode in v_modes
     }
     stats["in_flight_records"] = {
-        mode: [sum(1 for t in r["trace"] if t[1] == "I") for r in recs[mode]] for mode in ("thr", "thrz")
+        mode: [sum(1 for t in r["trace"] if t[1] == "I") for r in recs[mode]]
+        for mode in ("thr", "thrz")
+        if mode in recs
     }
     # informational: ZBV against sequential DualPipeV (the same layout)
-    f, st = _compare(recs["seq"], recs["zbv"], tc, noclip, strict=True)
-    stats["zbv_vs_seq_bitwise"] = not f
+    if "zbv" in recs:
+        f, st = _compare(recs["seq"], recs["zbv"], tc, noclip, strict=True)
+        stats["zbv_vs_seq_bitwise"] = not f
     # which overlapped actions the threaded variant coordinated
     stats["coordinated"] = [[m, runs] for r in recs["thr"] for m, runs in _alternation(r)]
-    stats["actions_per_step"] = {m: len(recs[m][0]["expected"]) for m in ("zbv", "seq", "thr")}
+    stats["actions_per_step"] = {m: len(recs[m][0]["expected"]) for m in ("zbv", "seq", "thr") if m in recs}
     if rank == 0:
         record = dict(case=case, spec=spec, found=[list(f) for f in found], **stats)
         with open(os.path.join(result_dir, "result.json"), "w") as f:
@@ -1202,7 +1442,17 @@ def _defer_findings(recs, spec):
         for r in rank_recs:
             stores = r["wgrad"]
             if not spec.get("defer") or mode == "v1":
-                if stores is not None:
+                if spec.get("compile") and mode != "v1":
+                    # compile builds the deferred-weight-gradient stage for every V schedule: the stores exist, hold nothing, and the
+                    # checks at REDUCE_GRAD and the end of the schedule ran every step
+                    if not stores or any(
+                        (pushed, ran, discarded) != (0, 0, 0)
+                        or checks.get("REDUCE_GRAD", 0) != STEPS
+                        or checks.get("the end of the schedule", 0) != STEPS
+                        for _, pushed, ran, discarded, checks in stores
+                    ):
+                        found.append((f"{mode}:wgrad", f"compile without defer_wgrad: stores {stores}", 0.0))
+                elif stores is not None:
                     found.append((f"{mode}:wgrad", "a store exists where defer_wgrad is off", 0.0))
                 continue
             if not stores:
@@ -1317,6 +1567,9 @@ def _threaded_findings(label, rec, seq, base_logs, spec, pm, tc, unused):
     f, _ = _compare(seq, rec, tc, False, strict=True)
     found += [(f"{label}:" + x[0], x[1], x[2]) for x in f]
     found += [(f"{label}:" + x[0], x[1], x[2]) for x in _coverage_findings(label, rec, unused)]
+    if spec.get("compile"):
+        found += _compile_findings(label, rec, spec)
+    found += _callback_findings(label, rec, spec, threaded=True)
     found += [(f"{label}:" + x[0], x[1], x[2]) for x in _log_findings(rec, pm.dims)]
     found += [(f"{label}:" + x[0], x[1], x[2]) for x in _alternation_findings(rec)]
     for r in rec:
@@ -1345,6 +1598,11 @@ def _force_case(rank, world, spec, case, pm, tc, result_dir):
     found += [("seq:" + x[0], x[1], x[2]) for x in _coverage_findings("seq", seq, unused)]
     found += [("thr0:" + x[0], x[1], x[2]) for x in _coverage_findings("thr0", base, unused)]
     stats["grad_coverage"] = {"seq": _coverage_stats(seq), "thr0": _coverage_stats(base)}
+    if spec.get("compile"):
+        for label, recs_ in (("seq", seq), ("thr0", base)):
+            found += _compile_findings(label, recs_, spec)
+    found += _callback_findings("seq", seq, spec, threaded=False)
+    found += _callback_findings("thr0", base, spec, threaded=True)
     for r in seq:
         found += [("seq:" + x[0], x[1], x[2]) for x in _overlap_findings(r, False, True)]
     for r in base:
@@ -1359,14 +1617,14 @@ def _force_case(rank, world, spec, case, pm, tc, result_dir):
     stats["in_flight_records_per_rank"] = [sum(1 for t in r["trace"] if t[1] == "I") for r in base]
     stats["coordinated"] = [[m, runs] for r in base for m, runs in _alternation(r)]
     n_diff = 0
-    for pattern in range(PATTERNS):
+    for pattern in range(spec.get("patterns", PATTERNS)):
         with _Instrument(_delay_pattern(pattern, dist.get_rank())) as ins:
             rec = _all(_arm(spec, pm, "thr", ins, autocast=True), world)
         found += _threaded_findings(f"pattern{pattern}", rec, seq, base_logs, spec, pm, tc, unused)
         n_diff += 1
     stats["patterns"] = n_diff
     lazy = 0
-    for pattern in [None] + list(range(LAZY_PATTERNS)):
+    for pattern in [None] + list(range(spec.get("lazy", LAZY_PATTERNS))):
         label = "thrz0" if pattern is None else f"lazy{pattern}"
         perturb = None if pattern is None else _delay_pattern(pattern, dist.get_rank())
         with _Instrument(perturb, lazy=True) as ins:
