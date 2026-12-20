@@ -417,7 +417,7 @@ def test_the_hook_applies_only_with_tp_and_a_mesh(monkeypatch):
 def test_policy_pins_compile_off_under_tp_with_a_reason():
     options.load({"primus_diffusion_perf": {"policy": "performance"}})
     options.validate()
-    assert pp.COMPILE_TP_DEFAULT_ON is False  # flips after the GPU smoke
+    assert pp.COMPILE_TP_DEFAULT_ON is False  # flips after the real-size compile checks
     item = pp.resolve(pp.Facts(fsdp=True, tp=2), {}).items[pp.K_COMPILE]
     assert item.value is False and item.source == "pinned" and "COMPILE_TP_DEFAULT_ON" in item.note
 
