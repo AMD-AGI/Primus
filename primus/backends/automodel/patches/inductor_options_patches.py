@@ -30,17 +30,22 @@ from primus.backends.automodel import options
 from primus.core.patches import PatchContext, register_patch
 from primus.core.utils.module_utils import log_rank_all
 
-# Inductor options that a primus_perf.inductor_<option> key turns on, in the order the log line names them.
-INDUCTOR_OPTIONS = ("combo_kernels", "coordinate_descent_tuning")
-KEY_PREFIX = "primus_perf.inductor_"
+# Inductor options that a primus_perf.inductor_<option> key turns on, in the order the log line names them,
+# with their keys. The keys are written out in full, so that the settings test, which finds the keys the
+# code reads by their string literals, sees each one read and declared.
+KEYS = {
+    "combo_kernels": "primus_perf.inductor_combo_kernels",
+    "coordinate_descent_tuning": "primus_perf.inductor_coordinate_descent_tuning",
+}
+INDUCTOR_OPTIONS = tuple(KEYS)
 LOG_PREFIX = "[PrimusInductorOptions]"
 
-options.declare("primus_perf", *(KEY_PREFIX.split(".", 1)[1] + name for name in INDUCTOR_OPTIONS))
+options.declare("primus_perf", "inductor_combo_kernels", "inductor_coordinate_descent_tuning")
 
 
 def requested() -> list:
     """The Inductor options whose key is true. Raises on a value that is neither true nor false."""
-    return [name for name in INDUCTOR_OPTIONS if options.flag(KEY_PREFIX + name)]
+    return [name for name in INDUCTOR_OPTIONS if options.flag(KEYS[name])]
 
 
 def _inductor_config():

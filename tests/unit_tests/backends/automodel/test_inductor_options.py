@@ -25,7 +25,7 @@ from primus.backends.automodel.patches import (  # noqa: E402
 from primus.core.patches import PatchContext  # noqa: E402
 from primus.core.patches.patch_registry import PatchRegistry  # noqa: E402
 
-KEYS = {name: P.KEY_PREFIX + name for name in P.INDUCTOR_OPTIONS}
+KEYS = P.KEYS
 
 
 @pytest.fixture
