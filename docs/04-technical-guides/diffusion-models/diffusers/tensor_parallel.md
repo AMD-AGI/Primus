@@ -56,8 +56,8 @@ the SDPA path for its masked calls.
 
 Refused at setup: `sharding: ddp` or `zero1`, quantized linears, the fp8 attention backend, LoRA, validation sampling
 (`primus_diffusion_validation.every_n_steps > 0`), `keep_ffn_up_outputs`, and models without the `tp` capability.
-`primus_diffusion_compile.enable: true` with `sp_size > 1` (TP x CP x compile) is refused by context parallelism's own rule,
-as it is without TP.
+`parallelism.tp_sequence_parallel: true` adds its own refusals (below). `primus_diffusion_compile.enable: true` with `sp_size > 1`
+(TP x CP x compile) is refused by context parallelism's own rule, as it is without TP.
 
 Supported: `zero2` / `zero3`, including HSDP (`dp_replicate > 1`; the TP parameters then live on `(dp_replicate, dp_shard_cp, tp)`),
 `tp_size` 2 and 4, full activation checkpointing, `optimizer.impl: auto`, gradient clipping, distributed checkpoints (a
@@ -78,8 +78,6 @@ step-time check have passed. Check the recompile count
 of a compiled TP run with `TORCH_LOGS=recompiles` (a torch logging variable, not a Primus option): every block class should compile once. With activation checkpointing under TP, step 1 compiles each block class once more (a torch guard on a
 thread-local config, `torch.compiler.config.compile_on_one_rank`, fails on the autograd thread that recomputes the block); steady state is unaffected.
 
-Per-GPU throughput metrics are divided by the TP degree taken from the mesh, and the run disclosure records the TP degree that actually ran.
-
 **Sequence parallelism (opt-in, Wan T2V and I2V).** `parallelism.tp_sequence_parallel: true` (default `false`; it is not the
 context-parallel degree, which is `sp_size`) is torchtitan's TP + SP layout. The residual stream between the blocks is sharded on
 the sequence over the TP group, so the norms, the modulation, the gates and the residual adds run on `S / tp` tokens; the input
@@ -90,10 +88,12 @@ rank's tokens, so their gradients are partial sums and are summed over the TP gr
 weights); results equal the run without it. It saves block-input activation memory and elementwise work; **no speedup is
 claimed** (GPU validation pending). Refused: `tp_size` 1 (nothing to shard), context parallelism (`sp_size > 1`), a token count
 `tp_size` does not divide (at the first forward; the tiny-model count is 8), Wan 2.2 TI2V per-token timesteps, and every
-model other than Wan. Validation sampling is refused with it, as with any TP run. Composes with activation checkpointing, FSDP2 /
-HSDP and the TP replica check. At setup, a parameter in a
-block that sees only this rank's tokens and is not in the plan's summed list raises (a model change that adds one would
-otherwise train with that gradient scaled by `1 / tp`).
+model other than Wan. Validation sampling is refused with it, as with any TP run. Composes with compile (`fullgraph`, one graph per block class; with activation checkpointing step 1
+recompiles each block class once, for the reason given above, and steady state is unaffected), activation checkpointing,
+FSDP2 / HSDP and the TP replica check. At setup, a parameter in a block that sees only this rank's tokens and is not in the
+plan's summed list raises (a model change that adds one would otherwise train with that gradient scaled by `1 / tp`).
+
+Per-GPU throughput metrics are divided by the TP degree taken from the mesh, and the run disclosure records the TP degree that actually ran.
 
 ## Support levels
 
@@ -114,9 +114,9 @@ attention backend, LoRA, `keep_ffn_up_outputs`, and MLPerf mode.
 | DCP save at TP 2, resume at TP 1, 2, 4; export | tested on CPU |
 | Each sharded-dimension check, the strict plan check, each refusal above, mutants of the replicated-gradient sync | tested on CPU |
 | Compiled TP blocks against eager TP blocks, fp32, gloo: loss, gradient norm, per-parameter gradients and weights after three steps (tiny Wan, Qwen-Image, Flux; `aot_eager` and `inductor`, `fullgraph`; Wan and Flux with activation checkpointing; dp 2 x tp 2); one graph per block class and no recompile | tested on CPU |
+| Sequence parallelism (opt-in) against one process and against the same TP run without it, fp32, gloo: output, loss, per-step gradient norm, every step-0 gradient, weights (tiny Wan, tp 2 / 4, dp 2 x tp 2, HSDP 2 x tp 2, I2V attention); blocks hold `S / tp` tokens; one all-gather and one reduce-scatter per TP region; compiled (`aot_eager`, `inductor`, `fullgraph`) with one graph, no break, no recompile, and with activation checkpointing under inductor the one step-1 recompile when the backward runs on another thread; the TP replica check; every refusal | tested on CPU |
+| Sequence parallelism on GPU (tiny Wan, tp 2, compile on, 20 steps against the run without it), real sizes, memory and step time | GPU validation pending |
 | Tiny Wan (4 blocks), 2 ranks, GPU (`tp_gpu_diag.py`): TP 2 against one device, fp32 and bf16 | run on GPU; within the test's tolerance bands |
-| Sequence parallelism (opt-in) against one process and against the same TP run without it, fp32, gloo: output, loss, per-step gradient norm, every step-0 gradient, weights (tiny Wan, tp 2 / 4, dp 2 x tp 2, HSDP 2 x tp 2, I2V attention); blocks hold `S / tp` tokens; one all-gather and one reduce-scatter per TP region; with activation checkpointing; the TP replica check; every refusal | tested on CPU |
-| Sequence parallelism on GPU (tiny Wan, tp 2, 20 steps against the run without it), real sizes, memory and step time | GPU validation pending |
 | 20-step trainer smokes on GPU, tiny random-initialised models, synthetic latents: TP 2 for Wan, Qwen-Image and Flux; Wan with the flash attention backend; CP 2 x TP 2; TP 4; dp_shard 2 x TP 2; HSDP 2 x TP 2 | run on GPU; every run completed with finite losses, TP-sharded parameters on every rank, and the TP-replicated parameters equal across the TP peers at steps 1, 10 and 20 |
 | Noise sampling on GPU in the same smokes | the TP peers (and the CP peers) draw identical timesteps and noisy latents (first 5 steps checked) |
 | The replicated-gradient sync on GPU | GPU validation pending (the GPU control run without the sync did not differ at this tiny size; the CPU mutant tests above cover it) |
