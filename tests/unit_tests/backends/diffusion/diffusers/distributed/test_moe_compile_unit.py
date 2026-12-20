@@ -357,26 +357,67 @@ def _trainer_validate(monkeypatch, parallelism, model_name="nucleus_moe"):
     trainer._validate_ep(args)
 
 
-@pytest.mark.parametrize(
-    "parallelism, moe, refused",
-    [
-        ({"ep_size": 2}, {}, True),  # expert parallelism
-        ({}, TC, True),  # token choice at ep_size 1
-        ({}, {}, True),  # expert choice at ep_size 1: its layer runs eagerly too
-    ],
-)
-def test_the_trainer_refuses_an_explicit_fullgraph_true_for_a_moe_model(
-    fresh_options, monkeypatch, parallelism, moe, refused
+class _PastTheModelCheck(Exception):
+    """Raised by the stand-in for the first step of ``init()`` after the model is built and the fullgraph check has passed."""
+
+
+def _trainer_init_until_the_model_check(monkeypatch, model):
+    """``DiffusersTrainer.init()`` with ``model`` as the loaded model, up to the step after the ``fullgraph`` check: it raises the check's
+    ``ValueError`` or :class:`_PastTheModelCheck`."""
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    def past(*_a, **_k):
+        raise _PastTheModelCheck
+
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    trainer.backend_args = SimpleNamespace(
+        sections={"training": {}}, model={"name": "nucleus_moe", "config": {}}
+    )
+    trainer.pmesh = SimpleNamespace(ep_mesh=None)
+    trainer.device_type = "cpu"  # setup() chooses it with the mesh
+    trainer.registration = SimpleNamespace(primus_cls=SimpleNamespace(load=lambda *_a, **_k: model))
+    monkeypatch.setattr(trainer, "_meta_build_mode", lambda: None)
+    monkeypatch.setattr(trainer, "_apply_profile_to_model", past)
+    trainer.init()
+
+
+@pytest.mark.parametrize("router", ["expert_choice", "token_choice"])
+def test_the_trainer_refuses_an_explicit_fullgraph_true_for_a_built_model_with_moe_layers(
+    fresh_options, monkeypatch, router
 ):
     _load(
         primus_diffusion_compile={"enable": True, "fullgraph": True},
-        **({"primus_diffusion_moe": moe} if moe else {}),
+        **({"primus_diffusion_moe": TC} if router == "token_choice" else {}),
     )
-    if refused:
-        with pytest.raises(ValueError, match="fullgraph: true is refused for a model with MoE layers"):
-            _trainer_validate(monkeypatch, parallelism)
-    else:
-        _trainer_validate(monkeypatch, parallelism)
+    with pytest.raises(ValueError, match="fullgraph: true is refused for a model with MoE layers"):
+        _trainer_init_until_the_model_check(monkeypatch, _model(router))
+
+
+def test_a_nucleus_built_without_moe_layers_is_not_refused_for_fullgraph_true(fresh_options, monkeypatch):
+    """The refusal follows the built model's ``ep_plan()`` as the compile hook does, not the class capability: a Nucleus with
+    ``moe_enabled: false`` has no MoE layer to run eagerly."""
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer,
+    )
+
+    _load(primus_diffusion_compile={"enable": True, "fullgraph": True})
+    model = PrimusNucleusMoEImageTransformer.load(
+        {"arch": dict(ep_worker.ARCH, moe_enabled=False), "seed": 0}
+    )
+    assert chook.moe_layers(model) == []
+    with pytest.raises(_PastTheModelCheck):
+        _trainer_init_until_the_model_check(monkeypatch, model)
+
+
+def test_setup_leaves_the_fullgraph_refusal_to_the_built_model(fresh_options, monkeypatch):
+    """Setup cannot see the model's layers, so it no longer refuses on the class capability: the refusal comes with the built model
+    (``init()``) and again from the compile hook."""
+    _load(primus_diffusion_compile={"enable": True, "fullgraph": True})
+    _trainer_validate(monkeypatch, {"ep_size": 2})
+    with pytest.raises(ValueError, match="fullgraph: true is refused for a model with MoE layers"):
+        chook.apply_compile(_model(), CompileConfig.from_options())
 
 
 # ---------------------------------------------------------------- the performance policy keeps the default off

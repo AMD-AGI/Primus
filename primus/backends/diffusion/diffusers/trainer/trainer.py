@@ -473,9 +473,6 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         if model:  # the fp32 router applies to every model with an ep_plan(), at any ep_size
             has_moe = bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).ep)
             ep_validate_router(has_moe)
-            compile_check_moe_fullgraph(
-                has_moe
-            )  # an explicit compile.fullgraph: true is refused for a model with MoE layers
         tp, pp = tp_degree(parallelism), pp_degree(parallelism)
         world = self._world_size()
         ep_validate(
@@ -654,6 +651,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
     def init(self):
         import torch
 
+        from primus.backends.diffusion.diffusers.compile.hook import (
+            moe_layers as compile_moe_layers,
+        )
         from primus.backends.diffusion.diffusers.engine import (
             DiffusersEngine,
             EngineConfig,
@@ -682,6 +682,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             torch_dtype=torch.float32,  # fp32 masters
             **load_kwargs,
         )
+        # an explicit compile.fullgraph: true is refused for a model that has MoE layers: decided on the built model's ep_plan(), as the
+        # compile hook does (the class capability would also refuse a Nucleus built without MoE layers); before FSDP and the hooks run
+        compile_check_moe_fullgraph(bool(compile_moe_layers(model)))
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
         cfg = EngineConfig.from_sections(sections, device=device)
