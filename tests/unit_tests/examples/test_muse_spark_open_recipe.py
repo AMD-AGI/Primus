@@ -62,6 +62,7 @@ def test_the_experiment_resolves_for_the_single_node_cut(monkeypatch):
     assert o["num_layers"] == 4 and o["seed"] == 7
     assert o["muse_spark_vision"] is True and o["muse_spark_vision_trainable"] is True
     assert o["sft_conversation_format"] == "image_qa" and o["sft_eval_generation"] is True
+    assert o["sft_eval_kv_cache"] is True
     assert o["sft_dataset_name"] == "/data/textvqa/train.jsonl"
     assert o["sft_valid_dataset_name"] == "/data/textvqa/validation.jsonl"
     assert o["tokenizer_model"] == o["sft_image_processor_path"] == "/data/Muse-Spark-Open-816B-A42B-cut4"
@@ -104,6 +105,7 @@ def test_the_full_model_config_uses_the_memory_checked_layout(monkeypatch):
     )
     assert o["sequence_parallel"] is True and o["num_layers"] == 62 and o["global_batch_size"] == 128
     assert o["sft_eval_generation_samples"] == 0  # the whole validation set
+    assert o["sft_eval_kv_cache"] is True
     assert o["distributed_timeout_minutes"] == 20  # a dead node stops the run in minutes
 
 

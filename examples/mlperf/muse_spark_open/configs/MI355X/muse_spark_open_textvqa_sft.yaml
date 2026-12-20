@@ -87,6 +87,7 @@ modules:
       sft_eval_generation: true
       sft_eval_generation_samples: ${PRIMUS_EVAL_SAMPLES:0}
       sft_eval_max_new_tokens: 16
+      sft_eval_kv_cache: ${PRIMUS_EVAL_KV_CACHE:true}    # decode with a key / value cache
       # predictions per eval as JSONL: EXTRA_ARGS "--sft_eval_predictions_dir <dir>"
 
       # MLPerf logging (mlperf_logging_patches.py): :::MLLOG lines, the accuracy target

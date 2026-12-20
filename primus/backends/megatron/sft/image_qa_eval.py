@@ -17,7 +17,7 @@ pipeline schedule (so any TP / PP / EP / DP layout the training uses works), the
 accuracy (:mod:`vqa_metric`) against each row's human ``answers``.
 
 Each decoding step runs the prompt plus the tokens generated so far of the samples not finished
-yet (no KV cache: the answers are a few tokens, most rows end after 2-4 steps), padded to the
+yet (without ``kv_cache``, below; most rows end after 2-4 steps), padded to the
 longest such sequence over all ranks rounded up to a multiple of :data:`LENGTH_MULTIPLE` (at most
 ``seq_length``): every rank of a step uses that one length, which the pipeline's stage-to-stage
 shapes need. The last pipeline stage gathers the vocab-parallel logits of each sample's last

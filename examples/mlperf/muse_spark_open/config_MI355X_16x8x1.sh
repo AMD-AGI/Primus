@@ -34,6 +34,7 @@ export PRIMUS_LR_WARMUP_ITERS=${PRIMUS_LR_WARMUP_ITERS:-10}
 export PRIMUS_EVAL_INTERVAL=${PRIMUS_EVAL_INTERVAL:-54}
 export PRIMUS_EVAL_ITERS=${PRIMUS_EVAL_ITERS:-1}
 export PRIMUS_EVAL_SAMPLES=${PRIMUS_EVAL_SAMPLES:-0}   # the whole validation set (5,000)
+export PRIMUS_EVAL_KV_CACHE=${PRIMUS_EVAL_KV_CACHE:-true}  # generation with a key / value cache
 export TARGET_ACCURACY=${TARGET_ACCURACY:-1.0}        # set after the pilots
 
 # the quality metric and a schedule in samples (README.md, "Quality metric"; run_and_time.sh applies
