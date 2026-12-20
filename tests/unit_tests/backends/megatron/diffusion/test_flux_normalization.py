@@ -104,7 +104,7 @@ class TestAdaLN(PrimusUT):
 
 @pytest.mark.skipif(
     not torch.cuda.is_available(),
-    reason="AdaLNContinuous forward dispatches to primus::fused_ln_modulate, "
+    reason="AdaLNContinuous forward dispatches to primus_turbo::ln_modulate, "
     "which has no CPU kernel registered.",
 )
 class TestAdaLNContinuous(PrimusUT):
@@ -164,7 +164,7 @@ class TestAdaLNContinuous(PrimusUT):
 
     def test_fused_forward_backward_reaches_input_and_conditioning(self):
         """Gradients must flow to both x and cond through the fused CUDA custom op
-        (primus::fused_ln_modulate), not just the CPU plain-ops branch."""
+        (primus_turbo::ln_modulate), not just the CPU plain-ops branch."""
         config = TransformerConfig(
             hidden_size=HIDDEN_DIM_FLUX,
             num_attention_heads=NUM_ATTENTION_HEADS_FLUX,
@@ -189,7 +189,7 @@ class TestAdaLNContinuousForwardPlainOps(PrimusUT):
 
     These construct AdaLNContinuous with config.adaln_plain_ops=True, which
     routes forward() through the plain `self.norm(x) * (1 + scale) + shift`
-    branch instead of the primus::fused_ln_modulate custom op (registered
+    branch instead of the primus_turbo::ln_modulate custom op (registered
     only for device_types="cuda"). AdaLNContinuous itself only uses
     nn.Linear/nn.LayerNorm (no tensor-parallel layers), so no CUDA or
     Megatron parallel state is required for this path.

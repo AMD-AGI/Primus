@@ -587,6 +587,23 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             }
         )
 
+        # AdaLN options (opt-in): the LN-modulate options on Primus-Turbo's ln_modulate op and the modulation
+        # linear on its AdaLN GEMMs.
+        config_params.update(
+            {
+                "adaln_ln_modulate_strided": getattr(params, "adaln_ln_modulate_strided", False),
+                "adaln_ln_modulate_single_pass_bwd": getattr(
+                    params, "adaln_ln_modulate_single_pass_bwd", False
+                ),
+                "adaln_ln_modulate_bwd_fused_sum": getattr(params, "adaln_ln_modulate_bwd_fused_sum", False),
+                "adaln_gemm_backend": getattr(params, "adaln_gemm_backend", "hipblaslt"),
+                "adaln_wgrad_main_grad": getattr(params, "adaln_wgrad_main_grad", False),
+            }
+        )
+
+        # Run the last single block on its image rows only (opt-in; see FluxConfig).
+        config_params["flux_last_block_image_only"] = getattr(params, "flux_last_block_image_only", False)
+
         # Sensitive layer configuration
         config_params.update(
             {
@@ -762,11 +779,21 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
             "Attention & Layers": [
                 "add_qkv_bias",
                 "single_block_bias",
+                "flux_last_block_image_only",
                 "attention_dropout",
                 "hidden_dropout",
                 "bias_dropout_fusion",
             ],
-            "Normalization & Activation": ["activation_func", "layernorm_epsilon", "normalization"],
+            "Normalization & Activation": [
+                "activation_func",
+                "layernorm_epsilon",
+                "normalization",
+                "adaln_ln_modulate_strided",
+                "adaln_ln_modulate_single_pass_bwd",
+                "adaln_ln_modulate_bwd_fused_sum",
+                "adaln_gemm_backend",
+                "adaln_wgrad_main_grad",
+            ],
             "Precision & Optimization": [
                 "bf16",
                 "fp16",

@@ -51,7 +51,10 @@ from primus.backends.megatron.core.models.diffusion.common.embeddings import (
 from primus.backends.megatron.core.models.diffusion.common.normalization import (
     AdaLNContinuous,
 )
-from primus.backends.megatron.core.models.diffusion.flux.config import FluxConfig
+from primus.backends.megatron.core.models.diffusion.flux.config import (
+    FluxConfig,
+    token_block_size,
+)
 from primus.backends.megatron.core.models.diffusion.flux.layer_spec import (
     get_flux_layer_spec,
 )
@@ -223,6 +226,15 @@ class Flux(DiffusionModule):
         # NOTE: torch.compile is NOT applied here. It must be applied AFTER
         # distributed wrapping (FSDP/DDP). The training framework will call
         # compile_model() at the appropriate time.
+
+        # flux_last_block_image_only: every output path below keeps only the image rows of the last single block,
+        # so that block may compute its MLP, out-projection, gate and residual on them alone (its text rows come
+        # back as its input's, detached). This is dead-code elimination: the text-row output is discarded
+        # downstream (``hidden_states[txt_len:]``, the layout is [S, B, H]). The block reads the text length from
+        # ``image_only_txt_rows``, set per forward by ``_mark_last_block_image_only``. Only the flag is kept
+        # here: the block itself stays reachable through ``self.transformer`` alone, so it is one submodule and
+        # appears once in ``state_dict()`` and ``sharded_state_dict()``.
+        self._last_block_image_only = bool(getattr(config, "flux_last_block_image_only", False))
 
         # Stack runner references (replaced with compiled versions by compile_model)
         self._double_block_stack_runner = self._run_double_block_stack
@@ -396,11 +408,20 @@ class Flux(DiffusionModule):
                 "(preserves eager BF16 precision semantics in fused Triton kernels)"
             )
 
+        if getattr(self.config, "adaln_ln_modulate_bwd_fused_sum", False):
+            from primus.backends.megatron.core.models.diffusion.common.normalization import (
+                install_ln_bwd_sum_pass,
+            )
+
+            install_ln_bwd_sum_pass()
+            log("  Installed the LN-modulate backward gradient-sum pass (adaln_ln_modulate_bwd_fused_sum)")
+
         if not self.config.torch_compile_fused_ln_modulate:
-            for m in self.modules():
-                if hasattr(m, "use_fused_ln_modulate") and not getattr(m, "_adaln_plain_ops", False):
-                    m.use_fused_ln_modulate = False
-            log("  Disabled fused LN+modulate Triton kernels (using separate opaque ops)")
+            # Nothing to switch here: AdaLN and AdaLNContinuous read this setting when they are built
+            # (fused_ln_modulate_enabled) and came without the fused op, torch.compile being on.
+            log(
+                "  Fused LN-modulate off (torch_compile.fused_ln_modulate: false), built without Primus-Turbo's op"
+            )
 
         if strategy == "whole_model":
             self._compile_whole_model(compile_kwargs, log)
@@ -683,6 +704,26 @@ class Flux(DiffusionModule):
 
         return nullcontext()
 
+    def _mark_last_block_image_only(self, txt_len: int, batch: int) -> None:
+        """Give the last single block the text length it skips (``flux_last_block_image_only``).
+
+        The block's weight-gradient GEMMs quantize the token axis in blocks (``token_block_size``: 32 tokens under
+        an MX format, 128 under FP8 blockwise), so the image rows only fall into the same blocks as in the full
+        block when ``txt_len * batch`` is a multiple of the block (the token axis is ``[S, B]`` flattened, the text
+        rows first). Otherwise the image-only block would group different rows under one scale: not the same
+        values, so the key is refused there. (The check goes by the config's format, so a last layer that
+        ``sensitive_layers_end`` keeps in bf16 is refused too.)
+        """
+        block = token_block_size(self.config)
+        if block and (txt_len * batch) % block:
+            raise ValueError(
+                f"flux_last_block_image_only needs text_len x micro_batch to be a multiple of {block} here: the "
+                f"weight-gradient GEMMs quantize the token axis in blocks of {block} tokens (32 under an MX "
+                f"format: fp6 / fp4 / mxfp8; 128 under fp8 with the blockwise recipe); got "
+                f"text_len={txt_len}, micro_batch={batch}. Set the key to false."
+            )
+        self.transformer.layers[-1].image_only_txt_rows = txt_len
+
     def forward(
         self,
         img: Tensor,
@@ -717,6 +758,9 @@ class Flux(DiffusionModule):
         hidden_states, encoder_hidden_states, vec_emb, rotary_pos_emb, txt_seq_len = self._compute_embeddings(
             img, txt, timesteps, img_ids, txt_ids, guidance, y
         )
+
+        if self._last_block_image_only:
+            self._mark_last_block_image_only(int(txt_seq_len), hidden_states.shape[1])
 
         strategy = self.config.torch_compile_strategy
 
