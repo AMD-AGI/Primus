@@ -140,20 +140,11 @@ def _discard_ownership_for_step(args) -> bool:
         return True
 
 
-def _keep_first_write_for_step(args) -> bool:
-    """Whether a discarding step still owns the first-write producers' slices:
-    a real iteration whose schedule is known to have several microbatches."""
-    if getattr(args, "curr_iteration", None) == -1:
-        return False
-    try:
-        return _get_num_microbatches() > 1
-    except Exception:  # noqa: BLE001 -- any uncertainty must fail closed.
-        return False
-
-
 def _writes_per_step(args) -> int:
     """The wgrads each ``main_grad`` gets in this step: the microbatches of a real
-    iteration, and 1 (nothing is held back for a merged write) when unknown."""
+    iteration, and 1 when unknown. Only above 1 is a write held back for a merged
+    one, and only then does a discarding step still own the first-write
+    producers' slices."""
     if getattr(args, "curr_iteration", None) == -1:
         return 1
     try:
@@ -344,11 +335,12 @@ def patch_grad_buffer_ownership(ctx: PatchContext) -> None:
         seen = _state["seen"]
         if id(self) in seen or not seen:
             grad_first_write.start_step()
+            writes = _writes_per_step(args)
             _state["owned"] = _rotate_ownership(
                 grad_ownership,
                 discard=_discard_ownership_for_step(args),
-                keep_first_write=_keep_first_write_for_step(args),
-                writes_per_step=_writes_per_step(args),
+                keep_first_write=writes > 1,
+                writes_per_step=writes,
             )
             seen.clear()
         seen.add(id(self))
@@ -359,10 +351,11 @@ def patch_grad_buffer_ownership(ctx: PatchContext) -> None:
             original_reset(self)
 
     def start_grad_sync(self, *args, **kwargs):
-        _flush_held_writes(self, grad_ownership)
         # The first-batch duplicate-dispatch call is a native no-op; do not
-        # validate unrelated later buckets after communication already began.
+        # write to or validate a bucket group after its communication began
+        # (the call that began it ran what was held).
         if not (self.is_first_batch and self.grad_reduce_handle is not None):
+            _flush_held_writes(self, grad_ownership)
             _validate_bucket_group_overwrites(self, grad_ownership)
         return original_start_grad_sync(self, *args, **kwargs)
 

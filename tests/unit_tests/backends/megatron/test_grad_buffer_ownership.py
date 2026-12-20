@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from primus.backends.megatron.core.fusions import grad_first_write
 from primus.backends.megatron.patches.turbo import grad_buffer_ownership_patches as gbo
 
 grad_ownership = pytest.importorskip(
@@ -44,6 +45,8 @@ def _reset():
     grad_ownership._step_begun = False
     grad_ownership._held = {}
     grad_ownership._writes_per_step = 1
+    grad_first_write._ownership = None
+    grad_first_write.start_step()
 
 
 @pytest.fixture(autouse=True)
@@ -245,6 +248,8 @@ class TestResetComplement:
         gbo._reset_complement(buffer)
 
         assert _slice_of(main_grad) in grad_ownership._skipped
+        # ... and with the Primus-side writers that only add: they clear such a slice first
+        assert grad_first_write._left == {_slice_of(main_grad)}
 
     def test_poison_mode_fills_owned_slices_with_nan_instead_of_preserving_them(self):
         gbo._POISON = True
@@ -522,25 +527,30 @@ class TestCurrentStepEligibility:
         monkeypatch.setattr(gbo, "_get_num_microbatches", unavailable)
 
         assert gbo._discard_ownership_for_step(SimpleNamespace(curr_iteration=3)) is True
-        assert gbo._keep_first_write_for_step(SimpleNamespace(curr_iteration=3)) is False
+        assert gbo._writes_per_step(SimpleNamespace(curr_iteration=3)) == 1
 
-    @pytest.mark.parametrize("num_microbatches, kept", [(0, False), (1, False), (2, True), (8, True)])
-    def test_keeps_first_write_slices_only_for_a_multi_microbatch_step(
-        self, monkeypatch, num_microbatches, kept
-    ):
-        monkeypatch.setattr(gbo, "_get_num_microbatches", lambda: num_microbatches)
-
-        assert gbo._keep_first_write_for_step(SimpleNamespace(curr_iteration=3)) is kept
-
-    def test_pipeline_warmup_keeps_no_first_write_slices(self, monkeypatch):
-        monkeypatch.setattr(gbo, "_get_num_microbatches", lambda: 2)
-
-        assert gbo._keep_first_write_for_step(SimpleNamespace(curr_iteration=-1)) is False
-
-    @pytest.mark.parametrize("curr_iteration, num_microbatches, writes", [(3, 2, 2), (3, 0, 1), (-1, 2, 1)])
+    @pytest.mark.parametrize(
+        "curr_iteration, num_microbatches, writes", [(3, 2, 2), (3, 8, 8), (3, 1, 1), (3, 0, 1), (-1, 2, 1)]
+    )
     def test_writes_per_step_is_the_microbatch_count_of_a_real_iteration(
         self, monkeypatch, curr_iteration, num_microbatches, writes
     ):
         monkeypatch.setattr(gbo, "_get_num_microbatches", lambda: num_microbatches)
 
         assert gbo._writes_per_step(SimpleNamespace(curr_iteration=curr_iteration)) == writes
+
+
+class TestFirstWriteSwitch:
+    def test_stays_off_with_a_turbo_without_first_write_producers(self, monkeypatch):
+        import primus_turbo.pytorch.core as core
+
+        older_turbo = SimpleNamespace(begin_step=frozenset, record_overwrite=None)
+        monkeypatch.setattr(core, "grad_ownership", older_turbo)
+
+        assert grad_first_write.enable() is False
+        assert not grad_first_write.enabled()
+
+    @needs_first_write
+    def test_turns_on_with_first_write_producers(self):
+        assert grad_first_write.enable() is True
+        assert grad_first_write.enabled()
