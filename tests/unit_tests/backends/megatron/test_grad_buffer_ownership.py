@@ -45,6 +45,8 @@ def _clean_state():
     grad_ownership._first_write = set()
     grad_ownership._previous_first_write = frozenset()
     grad_ownership._step_begun = False
+    grad_ownership._held = {}
+    grad_ownership._writes_per_step = 1
     yield
     gbo._state = {"owned": frozenset(), "seen": set(), "logged": False}
     gbo._POISON = False
@@ -55,12 +57,21 @@ def _clean_state():
     grad_ownership._first_write = set()
     grad_ownership._previous_first_write = frozenset()
     grad_ownership._step_begun = False
+    grad_ownership._held = {}
+    grad_ownership._writes_per_step = 1
 
 
 # Producers that replace main_grad on the first write of a step only (several microbatches).
 needs_first_write = pytest.mark.skipif(
     not hasattr(grad_ownership, "first_write_slices"),
     reason="this Primus-Turbo has no first-write producers",
+)
+
+
+# Producers that run several microbatches' wgrads as one (PRIMUS_TURBO_WGRAD_ACCUM_MERGE).
+needs_merged_writes = pytest.mark.skipif(
+    not hasattr(grad_ownership, "merge_writes"),
+    reason="this Primus-Turbo has no merged wgrad",
 )
 
 
@@ -293,6 +304,26 @@ class TestPreCollectiveValidation:
 
         gbo._validate_bucket_group_overwrites(bucket_group, grad_ownership)
 
+    @needs_merged_writes
+    def test_runs_the_writes_held_for_this_bucket_group_only(self):
+        mine, other, ran = torch.empty(8), torch.empty(8), []
+        bucket_group = SimpleNamespace(buckets=[SimpleNamespace(params_list=[_fake_param(mine)])])
+        gbo._rotate_ownership(grad_ownership, discard=False, writes_per_step=2)
+        for main_grad in (mine, other):
+            held = grad_ownership.merge_writes(main_grad, ("mb0",), lambda g, due: ran.append((g, due)), 2)
+            assert held is None  # held back for the second microbatch
+
+        gbo._flush_held_writes(bucket_group, grad_ownership)
+
+        assert ran == [(mine, [("mb0",)])]
+        # the other slice's write still merges with its second microbatch
+        assert grad_ownership.merge_writes(other, ("mb1",), None, 2) == [("mb0",), ("mb1",)]
+
+    def test_flush_is_a_no_op_for_a_turbo_without_merged_writes(self):
+        bucket_group = SimpleNamespace(buckets=[SimpleNamespace(params_list=[_fake_param(torch.empty(8))])])
+
+        gbo._flush_held_writes(bucket_group, SimpleNamespace())
+
 
 class TestIsEnabled:
     def test_disabled_short_circuits_before_reading_args(self, monkeypatch):
@@ -432,6 +463,17 @@ class TestOwnershipRotation:
 
         assert gbo._rotate_ownership(older_turbo, discard=True, keep_first_write=True) == frozenset()
 
+    def test_announces_the_microbatch_count_only_to_a_turbo_that_merges_writes(self):
+        calls = []
+        merging = SimpleNamespace(begin_step=lambda **kw: calls.append(kw) or frozenset(), merge_writes=None)
+        older_turbo = SimpleNamespace(begin_step=lambda: frozenset())
+
+        gbo._rotate_ownership(merging, discard=False, writes_per_step=2)
+        gbo._rotate_ownership(merging, discard=False, writes_per_step=1)
+        gbo._rotate_ownership(older_turbo, discard=False, writes_per_step=2)
+
+        assert calls == [{"writes_per_step": 2}, {}]
+
     @needs_first_write
     def test_a_first_write_is_due_once_per_begun_step(self):
         grad = torch.empty(8)
@@ -488,3 +530,11 @@ class TestCurrentStepEligibility:
         monkeypatch.setattr(gbo, "_get_num_microbatches", lambda: 2)
 
         assert gbo._keep_first_write_for_step(SimpleNamespace(curr_iteration=-1)) is False
+
+    @pytest.mark.parametrize("curr_iteration, num_microbatches, writes", [(3, 2, 2), (3, 0, 1), (-1, 2, 1)])
+    def test_writes_per_step_is_the_microbatch_count_of_a_real_iteration(
+        self, monkeypatch, curr_iteration, num_microbatches, writes
+    ):
+        monkeypatch.setattr(gbo, "_get_num_microbatches", lambda: num_microbatches)
+
+        assert gbo._writes_per_step(SimpleNamespace(curr_iteration=curr_iteration)) == writes

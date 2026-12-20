@@ -17,15 +17,17 @@ The patch wraps three Megatron methods and modifies none:
 
 ``DistributedDataParallel.zero_grad_buffer``
     Rotates :mod:`primus_turbo.pytorch.core.grad_ownership`'s log once per
-    iteration. A reset abandoned before backward/communication (for example,
-    synthetic-warmup cleanup) is discarded by the next rotation.
+    iteration and tells it how many microbatches the iteration has. A reset
+    abandoned before backward/communication (for example, synthetic-warmup
+    cleanup) is discarded by the next rotation.
 
 ``_ParamAndGradBuffer.reset``
     Zeroes the complement of the owned slices instead of the whole buffer.
 
 ``_ParamAndGradBucketGroup.start_grad_sync``
-    Rejects any skipped slice that the current iteration did not overwrite,
-    before its reduce-scatter can consume stale data.
+    Runs the wgrads a producer still holds back for the bucket group's slices,
+    then rejects any skipped slice that the current iteration did not
+    overwrite, before its reduce-scatter can consume stale data.
 
 What makes the skip safe:
 
@@ -41,6 +43,12 @@ What makes the skip safe:
   (gfx1250's MXFP8 expert wgrad). The slices of a producer that replaces
   ``main_grad`` on every write are discarded unless the schedule has exactly one
   microbatch, and so are all of them with a Primus-Turbo that has no such list.
+- A producer may hold a slice's wgrads back to run several microbatches' as
+  one (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``, ``grad_ownership.merge_writes``). It
+  does so only up to the microbatch count this patch announces for a real
+  iteration, which makes the iteration's last write run whatever is held, and
+  ``start_grad_sync`` runs what a bucket group's slices still hold before the
+  collective reads them (``grad_ownership.flush_held``).
 - CUDA-graph configurations do not install this consumer: Python ownership
   recording is not replayed with captured backward kernels.
 - A claim is honoured only when the parameter's ``main_grad`` is exactly the
@@ -78,7 +86,9 @@ _POISON = os.environ.get("PRIMUS_TURBO_GRAD_OWNERSHIP_POISON", "0") == "1"
 _state: dict[str, object] = {"owned": frozenset(), "seen": set(), "logged": False}
 
 
-def _rotate_ownership(grad_ownership, *, discard: bool, keep_first_write: bool = False) -> frozenset[Slice]:
+def _rotate_ownership(
+    grad_ownership, *, discard: bool, keep_first_write: bool = False, writes_per_step: int = 1
+) -> frozenset[Slice]:
     """Start a producer epoch, optionally discarding the completed epoch.
 
     Pipeline warmup runs with ``args.curr_iteration == -1``. Its beta=0 writes
@@ -89,8 +99,15 @@ def _rotate_ownership(grad_ownership, *, discard: bool, keep_first_write: bool =
     ``keep_first_write`` exempts from a discard the slices whose producer
     replaced them on its first write only: it accumulates the later writes of a
     step, so they stay owned whatever the number of microbatches.
+
+    ``writes_per_step`` is the number of wgrads each ``main_grad`` gets before
+    the step's collectives read it: a Primus-Turbo that can run several of them
+    as one holds no more than that many back.
     """
-    owned = grad_ownership.begin_step()
+    if writes_per_step > 1 and hasattr(grad_ownership, "merge_writes"):
+        owned = grad_ownership.begin_step(writes_per_step=writes_per_step)
+    else:
+        owned = grad_ownership.begin_step()
     if not discard:
         return owned
     first_write_slices = getattr(grad_ownership, "first_write_slices", None)
@@ -127,6 +144,17 @@ def _keep_first_write_for_step(args) -> bool:
         return _get_num_microbatches() > 1
     except Exception:  # noqa: BLE001 -- any uncertainty must fail closed.
         return False
+
+
+def _writes_per_step(args) -> int:
+    """The wgrads each ``main_grad`` gets in this step: the microbatches of a real
+    iteration, and 1 (nothing is held back for a merged write) when unknown."""
+    if getattr(args, "curr_iteration", None) == -1:
+        return 1
+    try:
+        return max(int(_get_num_microbatches()), 1)
+    except Exception:  # noqa: BLE001 -- any uncertainty must fail closed.
+        return 1
 
 
 # A claim is only ever recorded by a wgrad fused into ``main_grad``: with the framework's
@@ -253,8 +281,8 @@ def _reset_complement(buffer) -> bool:
     return True
 
 
-def _validate_bucket_group_overwrites(bucket_group, grad_ownership) -> None:
-    """Validate this bucket group's skipped slices before its collective reads them."""
+def _bucket_group_slices(bucket_group) -> list[Slice]:
+    """The producers' keys of the ``main_grad`` slices this bucket group's collective reads."""
     slices = []
     for bucket in bucket_group.buckets:
         params = getattr(bucket, "params_list", getattr(bucket, "params", ()))
@@ -262,7 +290,19 @@ def _validate_bucket_group_overwrites(bucket_group, grad_ownership) -> None:
             main_grad = getattr(param, "main_grad", None)
             if main_grad is not None:
                 slices.append((main_grad.data_ptr(), main_grad.numel(), main_grad.dtype))
-    grad_ownership.validate_overwritten(slices)
+    return slices
+
+
+def _flush_held_writes(bucket_group, grad_ownership) -> None:
+    """Run the wgrads still held back for a merged write of this bucket group's slices."""
+    flush_held = getattr(grad_ownership, "flush_held", None)
+    if flush_held is not None:
+        flush_held(_bucket_group_slices(bucket_group))
+
+
+def _validate_bucket_group_overwrites(bucket_group, grad_ownership) -> None:
+    """Validate this bucket group's skipped slices before its collective reads them."""
+    grad_ownership.validate_overwritten(_bucket_group_slices(bucket_group))
 
 
 @register_patch(
@@ -298,6 +338,7 @@ def patch_grad_buffer_ownership(ctx: PatchContext) -> None:
                 grad_ownership,
                 discard=_discard_ownership_for_step(args),
                 keep_first_write=_keep_first_write_for_step(args),
+                writes_per_step=_writes_per_step(args),
             )
             seen.clear()
         seen.add(id(self))
@@ -308,6 +349,7 @@ def patch_grad_buffer_ownership(ctx: PatchContext) -> None:
             original_reset(self)
 
     def start_grad_sync(self, *args, **kwargs):
+        _flush_held_writes(self, grad_ownership)
         # The first-batch duplicate-dispatch call is a native no-op; do not
         # validate unrelated later buckets after communication already began.
         if not (self.is_first_batch and self.grad_reduce_handle is not None):
