@@ -547,6 +547,68 @@ class TestContextParallel:
         assert warned is not with_usp
 
 
+class TestWarmBackendCache:
+    """Primus-Turbo parses PRIMUS_TURBO_ATTN_BACKEND on the first attention call, which would otherwise
+    happen inside torch.compile's trace and make it run every block eagerly; installing parses it first."""
+
+    @pytest.fixture
+    def turbo_backend(self, monkeypatch):
+        """A fake ``primus_turbo.pytorch.core.backend`` that records what the override reads."""
+        calls = []
+
+        class PrecisionType:
+            BF16_FP16_FP32 = "bf16"
+
+        class GlobalBackendManager:
+            @classmethod
+            def get_attn_backend(cls, precision):
+                calls.append(precision)
+
+        module = types.ModuleType("primus_turbo.pytorch.core.backend")
+        module.GlobalBackendManager = GlobalBackendManager
+        module.PrecisionType = PrecisionType
+        monkeypatch.setitem(sys.modules, "primus_turbo.pytorch.core.backend", module)
+        ops = types.ModuleType("primus_turbo.pytorch.ops")
+        ops.flash_attn_func = lambda *args, **kwargs: None
+        monkeypatch.setitem(sys.modules, "primus_turbo.pytorch.ops", ops)
+        return module, calls
+
+    @staticmethod
+    def install_with_probe_only(monkeypatch):
+        from primus.backends.automodel.attention import nondeterministic
+
+        def install_override(**kwargs):
+            kwargs["probe"]()
+            return True
+
+        monkeypatch.setattr(nondeterministic._backend_registry, "install_override", install_override)
+        return nondeterministic
+
+    def test_install_reads_the_bf16_attention_backend(self, monkeypatch, turbo_backend):
+        _, calls = turbo_backend
+        assert self.install_with_probe_only(monkeypatch).install("flash") is True
+        assert calls == ["bf16"]
+
+    def test_a_turbo_without_the_manager_logs_and_continues(self, monkeypatch, turbo_backend, caplog):
+        module, calls = turbo_backend
+        del module.GlobalBackendManager
+        with caplog.at_level("INFO"):
+            assert self.install_with_probe_only(monkeypatch).install("flash") is True
+        assert calls == []
+        assert any("could not warm" in r.getMessage() for r in caplog.records)
+
+    def test_an_unknown_backend_name_fails_the_install(self, monkeypatch, turbo_backend):
+        """The same KeyError the first attention call would raise, before anything is rebound."""
+        module, _ = turbo_backend
+
+        def get_attn_backend(precision):
+            raise KeyError("NOPE")
+
+        module.GlobalBackendManager.get_attn_backend = staticmethod(get_attn_backend)
+        with pytest.raises(KeyError):
+            self.install_with_probe_only(monkeypatch).install("flash")
+
+
 class TestXAttention:
     """The xAttention override: what it turns away, and what has to hold before it rebinds anything."""
 
