@@ -31,6 +31,7 @@ export PRIMUS_EVAL_INTERVAL=${PRIMUS_EVAL_INTERVAL:-50}
 export PRIMUS_EVAL_ITERS=${PRIMUS_EVAL_ITERS:-1}
 export PRIMUS_EVAL_SAMPLES=${PRIMUS_EVAL_SAMPLES:-512}
 export MLPERF_EVAL_SAMPLES=${PRIMUS_EVAL_SAMPLES}
+export PRIMUS_EVAL_KV_CACHE=${PRIMUS_EVAL_KV_CACHE:-true}  # generation with a key / value cache
 export TARGET_ACCURACY=${TARGET_ACCURACY:-1.0}   # not reachable by a cut: the run goes to train_iters
 
 # the quality metric and a schedule in samples (README.md, "Quality metric"; run_and_time.sh applies

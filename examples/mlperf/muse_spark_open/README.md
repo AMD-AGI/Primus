@@ -137,6 +137,7 @@ Useful overrides (environment, read by the config scripts):
 |---|---|
 | `PRIMUS_TRAIN_ITERS`, `PRIMUS_GLOBAL_BATCH_SIZE`, `PRIMUS_LR`, `PRIMUS_MIN_LR`, `PRIMUS_LR_WARMUP_ITERS` | schedule |
 | `PRIMUS_EVAL_INTERVAL`, `PRIMUS_EVAL_SAMPLES` (0: all 5,000) | evaluation cadence and size |
+| `PRIMUS_EVAL_KV_CACHE` | `true` (default): the generation decodes with a key / value cache; `false`: every step runs each unfinished row whole |
 | `TARGET_ACCURACY` | the quality target (the run stops at the first evaluation that reaches it) |
 | `PRIMUS_TP`, `PRIMUS_PP`, `PRIMUS_EP`, `PRIMUS_SP` | layout |
 | `PRIMUS_PRETRAINED_CHECKPOINT` | a Megatron conversion made beforehand (`config_MI355X_16x8x1.sh` sets it; empty: the posttrain hook converts `MUSE_SPARK_HF_PATH` first). The hook reads it from the experiment file, so a `--pretrained_checkpoint` in `EXTRA_ARGS` does not stop the conversion |
@@ -246,7 +247,7 @@ evaluation loss in the same way. It is logged as `eval_accuracy`, with `target_a
 | `EVAL_INTERVAL_SAMPLES` | `eval_interval` = that many samples, to the nearest step (3,456: 27 steps at GBS 128, 54 at 64, 14 at 256) |
 
 `QUALITY_METRIC=val_loss` turns the generation off. The loss on 5,000 questions takes about 2.3 min on 16
-nodes, against 6 min for the accuracy on 1,000. Unset switches keep the step-based schedule and the
+nodes, against 40 s for the accuracy on 1,000 (with the KV cache; 6 min before it, see "Evaluation time"). Unset switches keep the step-based schedule and the
 accuracy target.
 
 On 16 x 8 MI355X: one epoch, LR 1.25e-6 x √(GBS / 128), 10 warmup steps, the fp32 tower, evaluated
@@ -369,8 +370,22 @@ checkpoint converted once with the vision tower:
   round trip back to Megatron exact in all 33,162 tensors, the fp32 residual gates kept fp32):
   HF `transformers` on the export scores 87.60 % on the first 500 questions (Primus 87.24 %),
   the same answer on 490 of 500.
-- **Time**: about 10 s per step; evaluation of 1,000 questions about 6.5 min (eval micro-batch
-  4), of 5,000 about 28 min; checkpoint load 3 min, save without optimizer states 54 s.
+- **Time**: about 10 s per step; evaluation of 1,000 questions 40 s (eval micro-batch 4, KV cache;
+  "Evaluation time" below); checkpoint load 3 min, save without optimizer states 54 s.
+
+**Evaluation time.** The greedy decoding of the first 1,000 validation questions, zero-shot, 16 x 8
+MI355X (TP 8 PP 2 EP 64, generation micro-batch 4); most answers end after 1-4 tokens (a row takes
+2.8 tokens on average, 7 of 1,000 reach the 16-token limit):
+
+| Generation | Time | Forward micro-batches per rank | Accuracy | Answers as the row above |
+|---|---|---|---|---|
+| Every row at every step, the vision tower at every step (before) | 341 s | 512 | 79.24 % | |
+| Only the unfinished rows, the tower once per row | 64 s | 137 | 79.24 % | 999 / 1,000 |
+| And the KV cache (`PRIMUS_EVAL_KV_CACHE`, default) | 40 s | 47 | 79.24 % | 995 / 1,000 |
+
+The first token is the same on every row; the answers that differ are bf16 near ties ("3" / "3 km",
+"Paulistânia" / "Paulistania"). Before, generation was 46 % of a one-epoch run with an evaluation every
+27 steps (5.6 min per evaluation against 4.7 min of training).
 
 `--save` is routed to `$PRIMUS_WORKSPACE/<team>/<user>/<exp>/checkpoints`: on several nodes
 point `PRIMUS_WORKSPACE` at storage every node shares, or each node keeps only its own shards.
