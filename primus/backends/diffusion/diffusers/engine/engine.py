@@ -216,6 +216,8 @@ class DiffusersEngine:
     #: debug callable ``(engine, stage)`` at ``optimizer_step`` ('pre_sync' / 'post_sync': before / after the TP-replica
     #: gradient average; before the norm and the clip). Set by the gradient debugging tool (tools/diffusion/grad_probe.py).
     grad_probe: Optional[Any] = None
+    #: the dynamo graph-break counter is read once, at the first optimizer step (:meth:`_check_compile_breaks_once`)
+    _compile_breaks_checked: bool = False
 
     def __init__(
         self,
@@ -535,7 +537,25 @@ class DiffusersEngine:
             return 0
         return sync_tp_replicated_grads(self.module, group)
 
+    def _check_compile_breaks_once(self) -> None:
+        """Rank 0 warns, once, at the first optimizer step of a compiled run (every compile of the first step has happened), when dynamo
+        counted a graph break other than a MoE layer run eagerly. The pipeline engine does the same after its second schedule step.
+        """
+        if self._compile_breaks_checked:
+            return
+        self._compile_breaks_checked = True
+        from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        if CompileConfig.from_options().enable and rank == 0:
+            from primus.backends.diffusion.diffusers.compile.hook import (
+                warn_unexpected_graph_breaks,
+            )
+
+            warn_unexpected_graph_breaks()
+
     def optimizer_step(self) -> float:
+        self._check_compile_breaks_once()
         if self.grad_probe is not None:
             self.grad_probe(self, "pre_sync")
         self.sync_tp_replicated_grads()
