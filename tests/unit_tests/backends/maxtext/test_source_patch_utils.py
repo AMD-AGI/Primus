@@ -101,6 +101,7 @@ def test_maxtext_patch_modules_import_without_maxtext():
         "maxtext.attention.synthetic_causal_mask",
         "maxtext.attention.packed_synthetic_thd",
         "maxtext.attention.packed_unfused_dense_mask",
+        "maxtext.attention.turbo_flydsl_packed",
         "maxtext.models.query_pre_attn_scalar",
         "maxtext.lora.set_mesh_unbox",
     ):
