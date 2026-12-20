@@ -51,10 +51,13 @@ def test_kernels_are_bitwise_the_compiled_region(require_bitwise, rows, width):
 
 
 def test_check_accepts_the_kernels_and_rejects_a_mismatch(require_bitwise):
-    x = _x(64, 1024)
-    require_bitwise(sk.matches_compiled(x, compiled(swiglu_math)), "muse_spark_triton_swiglu 64x1024")
+    reference = compiled(swiglu_math)
+    # too few rows for every bf16 bit pattern: nothing is decided
+    assert not sk.matches_compiled(_x(64, 1024), reference) and not bitwise_check._results
+    require_bitwise(sk.matches_compiled(_x(128, 1024), reference), "muse_spark_triton_swiglu 128x1024")
+    assert sk.matches_compiled(_x(64, 1024), reference)  # decided: a small input takes the kernels too
     # another width is another case; a wrong reference is refused
-    assert not sk.matches_compiled(_x(64, 512), lambda t: compiled(swiglu_math)(t) * 2)
+    assert not sk.matches_compiled(_x(256, 512), lambda t: reference(t) * 2)
 
 
 def test_usable_refuses_what_the_kernels_do_not_cover():

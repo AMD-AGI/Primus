@@ -118,20 +118,23 @@ def swiglu(x: torch.Tensor) -> torch.Tensor:
 def matches_compiled(x: torch.Tensor, reference) -> bool:
     """Whether :func:`swiglu` is bit-identical to ``reference`` (the compiled region), forward and gradient, in
     this process; decided once per ``(half, dtype)`` on a copy of ``x`` itself (so the compiled region keeps its
-    static shape) whose leading rows hold every bf16 bit pattern as ``a``."""
+    static shape) whose leading rows hold every bf16 bit pattern as ``a``. An ``x`` with too few rows for them
+    decides nothing: False until a larger one has passed."""
     half = x.shape[-1] // 2
+    n = -(-65536 // half)  # rows that hold every pattern
+    enough = x.numel() // (2 * half) >= n
 
-    def probe():
+    def outputs_and_grads(fn):
+        if not enough:
+            return []  # nothing to compare
         p = x.detach().clone()
-        rows = p.view(-1, 2 * half)
-        n = min(rows.shape[0], 65536 // half)
         patterns = torch.arange(n * half, dtype=torch.int32, device=x.device).to(torch.int16)
-        rows[:n, :half] = patterns.view(torch.bfloat16).view(n, half)
-        return (p,)
+        p.view(-1, 2 * half)[:n, :half] = patterns.view(torch.bfloat16).view(n, half)
+        return bitwise_check.outputs_and_grads(fn, p)
 
     return bitwise_check.passed(
         "muse_spark_triton_swiglu",
-        lambda: bitwise_check.outputs_and_grads(swiglu, *probe()),
-        lambda: bitwise_check.outputs_and_grads(reference, *probe()),
+        lambda: outputs_and_grads(swiglu),
+        lambda: outputs_and_grads(reference),
         key=(half, x.dtype),
     )
