@@ -86,13 +86,12 @@ def test_sequence_parallel_run_equals_the_run_without_it_tp4():
 
 
 # ------------------------------------------------------------------ against the single-process engine run
-def test_sequence_parallel_tp2_equals_the_single_process_run():
-    _single_process("tp2_sp", 2)
-
-
-def test_sequence_parallel_dp2_x_tp2_equals_the_single_process_run():
-    _single_process("dp2_tp2_sp", 4)
-
-
-def test_sequence_parallel_tp4_equals_the_single_process_run():
-    _single_process("tp4_sp", 4)
+@pytest.mark.parametrize(
+    "case,world",
+    [("tp2_sp", 2), ("dp2_tp2_sp", 4), ("hsdp2_tp2_sp", 4), ("tp4_sp", 4)],
+    ids=["tp2", "dp2_tp2", "hsdp2_tp2", "tp4"],
+)
+def test_sequence_parallel_equals_the_single_process_run(case, world):
+    """Loss, gradients of step 0, weights and export of ten engine steps; ``hsdp2_tp2`` is dp_replicate 2 x tp 2 (the
+    TP parameters on a 3-D mesh)."""
+    _single_process(case, world)
