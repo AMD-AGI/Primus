@@ -1,0 +1,317 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""``torch.compile`` of MoE blocks, single process: the MoE layers that run eagerly (which layers, the deliberate graph break, the
+``fullgraph`` rule and its refusal), the compile refusals that expert parallelism and token choice no longer have, and the performance
+policy's compile default for them (still off). The multi-process cases are ``test_moe_compile_cpu.py``."""
+
+import copy
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from primus.backends.diffusion.diffusers.compile import hook as chook  # noqa: E402
+from primus.backends.diffusion.diffusers.compile.config import (  # noqa: E402
+    CompileConfig,
+    check_moe_fullgraph,
+)
+from primus.backends.diffusion.diffusers.distributed import ep  # noqa: E402
+from primus.backends.diffusion.diffusers.perf import policy as pol  # noqa: E402
+from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa: E402
+    ep_worker,
+)
+
+TC = {"router": "token_choice"}
+ENABLE = {"primus_diffusion_compile": {"enable": True}}
+
+
+def _load(**sections):
+    from primus.backends.diffusion.diffusers import components, options
+
+    components.load_all()
+    options.load(sections)
+    options.validate()
+
+
+def _model(router="expert_choice"):
+    from primus.backends.diffusion.diffusers.models.nucleus_image.model import (
+        PrimusNucleusMoEImageTransformer,
+    )
+
+    model = PrimusNucleusMoEImageTransformer.load({"arch": dict(ep_worker.ARCH), "seed": 0})
+    if router == "token_choice":
+        model.to_token_choice()
+    return model
+
+
+def _validate_ep(**kw):
+    base = dict(ep=2, sharding="zero3", dp_replicate=1, cp=1, lora=False, quantized=False)
+    base.update(kw)
+    ep.validate_ep(**base)
+
+
+# ---------------------------------------------------------------- which layers
+
+
+def test_every_layer_of_the_ep_plan_is_a_moe_layer_whatever_the_router(fresh_options):
+    _load()
+    expert_choice = _model()
+    assert chook.moe_layers(expert_choice) == expert_choice.ep_plan()
+    token_choice = _model("token_choice")
+    assert chook.moe_layers(token_choice) == token_choice.ep_plan()
+    assert len(chook.moe_layers(token_choice)) == ep_worker.LAYERS - 1  # block 0 is dense
+
+
+def test_a_model_without_moe_layers_has_none(fresh_options):
+    _load()
+
+    class Dense(torch.nn.Module):
+        def fsdp_wrap_units(self):
+            return []
+
+    class Planless(Dense):
+        def ep_plan(self):
+            return None
+
+    assert chook.moe_layers(Dense()) == [] and chook.moe_layers(Planless()) == []
+
+
+# ---------------------------------------------------------------- the deliberate graph break
+
+
+class _Layer(torch.nn.Module):
+    """A MoE-like layer: its output shape depends on a value the host reads (``.tolist()``), so a graph over it needs a break."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = torch.nn.Linear(4, 4)
+
+    def forward(self, x):
+        counts = (x.sum(dim=-1) > 0).long().tolist()
+        return self.proj(x) * (1 + sum(counts) * 0.0)
+
+
+class _Block(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.pre = torch.nn.Linear(4, 4)
+        self.img_mlp = _Layer()
+
+    def forward(self, x):
+        return x + self.img_mlp(torch.relu(self.pre(x)))
+
+
+class _Model(torch.nn.Module):
+    def __init__(self, n=2):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList(_Block() for _ in range(n))
+
+    def forward(self, x):
+        for b in self.blocks:
+            x = b(x)
+        return x
+
+    def fsdp_wrap_units(self):
+        return list(self.blocks)
+
+    def ep_plan(self):
+        return [b.img_mlp for b in self.blocks]
+
+
+def _fresh_dynamo():
+    from torch._dynamo.utils import counters
+
+    torch._dynamo.reset()
+    counters.clear()
+    return counters
+
+
+def test_run_eagerly_is_one_graph_break_and_leaves_the_values_alone(fresh_options):
+    _load()
+    counters = _fresh_dynamo()
+    model = _Model()
+    x = torch.randn(
+        3, 4, requires_grad=True
+    )  # as a block's input in a model: it needs grad, so the blocks share one cache entry
+    ref = model(x)
+    chook.apply_compile(
+        model, CompileConfig(enable=True, backend="eager")
+    )  # fullgraph left at the default: true
+    torch.testing.assert_close(model(x), ref)
+    reasons = list(counters["graph_break"])
+    assert len(reasons) == 1 and "torch.compiler.disable" in reasons[0], reasons
+    # two graphs per block code object (before and after the layer): flat over a new input
+    graphs = counters["stats"]["unique_graphs"]
+    model(torch.randn(3, 4, requires_grad=True))
+    assert counters["stats"]["unique_graphs"] == graphs == 2
+
+
+def test_a_token_choice_layer_cannot_be_traced_which_is_why_it_runs_eagerly(fresh_options):
+    """What the mode is for: with ``fullgraph: true`` over the layer itself dynamo raises (the router's recompute detection and the
+    dispatch are not traceable)."""
+    _load(primus_diffusion_moe=TC)
+    _fresh_dynamo()
+    layer = _model("token_choice").transformer_blocks[1].img_mlp
+    hidden = ep_worker.ARCH["num_attention_heads"] * ep_worker.ARCH["attention_head_dim"]
+    x, temb = torch.randn(1, 4, hidden), torch.randn(1, hidden)
+    traced = torch.compile(layer, backend="eager", fullgraph=True)
+    with pytest.raises(Exception, match="(?i)unsupported|graph break|not supported"):
+        traced(x, x, temb)
+
+
+def test_an_explicit_fullgraph_false_is_accepted_and_true_is_refused(fresh_options):
+    _load(primus_diffusion_compile={"enable": True, "fullgraph": False})
+    chook.apply_compile(_Model(), CompileConfig.from_options())
+    _load(primus_diffusion_compile={"enable": True, "fullgraph": True})
+    with pytest.raises(ValueError, match=r"fullgraph: true is refused for a model with MoE layers"):
+        chook.apply_compile(_Model(), CompileConfig.from_options())
+
+
+def test_a_model_without_moe_layers_keeps_fullgraph_true(fresh_options):
+    """No MoE layer to run eagerly: the config is applied as it is (a dense model)."""
+    _load()
+    model = _Model()
+    model.ep_plan = lambda: None
+    kwargs = []
+    real = torch.nn.Module.compile
+
+    def spy(self, *args, **kw):
+        kwargs.append(kw)
+        return real(self, *args, **kw)
+
+    torch.nn.Module.compile = spy
+    try:
+        chook.apply_compile(model, CompileConfig(enable=True, backend="eager"))
+    finally:
+        torch.nn.Module.compile = real
+    assert kwargs and all(k["fullgraph"] is True for k in kwargs)
+    assert not any(getattr(b.img_mlp.forward, "_primus_run_eagerly", False) for b in model.blocks)
+
+
+def test_run_eagerly_is_idempotent_and_a_copy_keeps_its_own_layer(fresh_options):
+    _load()
+    layer = _Layer()
+    chook.run_eagerly(layer)
+    first = layer.forward
+    chook.run_eagerly(layer)
+    assert layer.forward is first and layer.forward._primus_run_eagerly
+    twin = copy.deepcopy(layer)
+    assert (
+        twin.forward.__self__ is twin
+    )  # the copy's forward runs on the copy's parameters, not on the original's
+    x = torch.randn(2, 4)
+    with torch.no_grad():
+        twin.proj.weight.mul_(2)
+    assert not torch.equal(twin(x), layer(x))
+
+
+# ---------------------------------------------------------------- setup: the refusals that are gone, the one that is new
+
+
+def test_expert_parallel_setup_accepts_compile(fresh_options):
+    _load(**ENABLE)
+    _validate_ep()
+
+
+def test_token_choice_setup_accepts_compile_at_ep_size_1(fresh_options):
+    _load(primus_diffusion_moe=TC, **ENABLE)
+    _validate_ep(ep=1)
+
+
+def test_the_other_refusals_of_expert_parallelism_still_hold_with_compile(fresh_options):
+    _load(**ENABLE)
+    with pytest.raises(ValueError, match="LoRA"):
+        _validate_ep(lora=True)
+    with pytest.raises(ValueError, match="'dpo' objective"):
+        _validate_ep(objective="dpo")
+
+
+@pytest.mark.parametrize(
+    "sections, moe, refused",
+    [
+        ({"primus_diffusion_compile": {"enable": True, "fullgraph": True}}, True, True),
+        ({"primus_diffusion_compile": {"enable": True, "fullgraph": False}}, True, False),
+        ({"primus_diffusion_compile": {"enable": True}}, True, False),  # unset: the mode picks false
+        ({"primus_diffusion_compile": {"enable": True, "fullgraph": True}}, False, False),  # no MoE layer
+        ({"primus_diffusion_compile": {"enable": False, "fullgraph": True}}, True, False),  # compile off
+        ({}, True, False),
+    ],
+)
+def test_an_explicit_fullgraph_true_is_refused_for_a_model_with_moe_layers(
+    fresh_options, sections, moe, refused
+):
+    _load(**sections)
+    if refused:
+        with pytest.raises(
+            ValueError,
+            match=r"primus_diffusion_compile\.fullgraph: true is refused for a model with MoE layers",
+        ):
+            check_moe_fullgraph(moe)
+    else:
+        check_moe_fullgraph(moe)
+
+
+def _trainer_validate(monkeypatch, parallelism, model_name="nucleus_moe"):
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    monkeypatch.setenv("WORLD_SIZE", str(parallelism.get("ep_size", 1)))
+    trainer = DiffusersTrainer.__new__(DiffusersTrainer)
+    args = SimpleNamespace(sections={"parallelism": parallelism, "optimizer": {}}, model={"name": model_name})
+    trainer._validate_ep(args)
+
+
+@pytest.mark.parametrize(
+    "parallelism, moe, refused",
+    [
+        ({"ep_size": 2}, {}, True),  # expert parallelism
+        ({}, TC, True),  # token choice at ep_size 1
+        ({}, {}, True),  # expert choice at ep_size 1: its layer runs eagerly too
+    ],
+)
+def test_the_trainer_refuses_an_explicit_fullgraph_true_for_a_moe_model(
+    fresh_options, monkeypatch, parallelism, moe, refused
+):
+    _load(
+        primus_diffusion_compile={"enable": True, "fullgraph": True},
+        **({"primus_diffusion_moe": moe} if moe else {}),
+    )
+    if refused:
+        with pytest.raises(ValueError, match="fullgraph: true is refused for a model with MoE layers"):
+            _trainer_validate(monkeypatch, parallelism)
+    else:
+        _trainer_validate(monkeypatch, parallelism)
+
+
+# ---------------------------------------------------------------- the performance policy keeps the default off
+
+
+def test_the_policy_keeps_compile_off_for_expert_parallelism_and_token_choice_and_honours_an_explicit_true(
+    fresh_options,
+):
+    _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
+    for facts in (
+        pol.Facts(fsdp=True, ep=2, moe_router=True),
+        pol.Facts(fsdp=True, token_choice=True, moe_router=True),
+    ):
+        item = pol.resolve(facts, {}).items[pol.K_COMPILE]
+        assert item.value is False and item.source == "pinned" and "opt-in" in item.note, item
+        assert "refused at setup" not in item.note  # the refusal is gone: an explicit enable compiles
+    _load(
+        primus_diffusion_perf={"policy": "performance"},
+        primus_diffusion_parallel={"sharding": "zero3"},
+        **ENABLE,
+    )
+    assert pol.resolve(pol.Facts(fsdp=True, ep=2, moe_router=True), {}).value(pol.K_COMPILE) is True
+
+
+def test_the_policy_default_for_expert_choice_at_ep_size_1_is_unchanged(fresh_options):
+    """No pin for expert choice at ep_size 1, as before the MoE mode (the value of the default does not change; the layer now runs eagerly)."""
+    _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
+    assert pol.resolve(pol.Facts(fsdp=True, ep=1, moe_router=True), {}).value(pol.K_COMPILE) is True
