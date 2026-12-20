@@ -55,6 +55,36 @@ def one_microbatch(monkeypatch):
     monkeypatch.setattr(nmc, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", SimpleNamespace(get=lambda: 1))
 
 
+_JIT_FUSED_ADALN_METHODS = (
+    "forward",
+    "modulate",
+    "scale_add",
+    "modulated_layernorm",
+    "scaled_modulated_layernorm",
+)
+
+
+@pytest.fixture
+def plain_adaln_methods(monkeypatch):
+    """Run the test with AdaLN's methods eager, whatever an earlier test built.
+
+    Building an AdaLN without torch.compile swaps five of its methods for jit_fuser (torch.compile) wrappers at class
+    level for the rest of the process; the bitwise checks compare eager bits. Undo an earlier swap through
+    ``__wrapped__`` and turn the swap off; monkeypatch puts the class back as it was after the test. The same fixture
+    as ``_plain_adaln_methods`` in ``diffusion/test_flux_single_block_graph.py``, local to this file and not autouse.
+    """
+    from primus.backends.megatron.core.models.diffusion.common.normalization import (
+        AdaLN,
+    )
+
+    if getattr(AdaLN, "_jit_fuser_applied", False):
+        for name in _JIT_FUSED_ADALN_METHODS:
+            method = AdaLN.__dict__[name]
+            monkeypatch.setattr(AdaLN, name, getattr(method, "__wrapped__", method))
+        monkeypatch.setattr(AdaLN, "_jit_fuser_applied", False)
+    monkeypatch.setattr(AdaLN, "_apply_jit_fuser", classmethod(lambda cls: None))
+
+
 def _diffusion_config(**overrides):
     from primus.backends.megatron.core.models.diffusion.common.config import (
         BaseDiffusionConfig,
@@ -581,13 +611,11 @@ class TestAutocastGPU:
         pass
 
     @pytest.mark.parametrize("c_dtype", [torch.bfloat16, torch.float32], ids=["bf16_input", "fp32_input"])
-    def test_matches_megatrons_linear_under_autocast(self, c_dtype, one_microbatch):
+    def test_matches_megatrons_linear_under_autocast(self, c_dtype, one_microbatch, plain_adaln_methods):
         from primus.backends.megatron.core.models.diffusion.common.normalization import (
             AdaLN,
         )
 
-        if getattr(AdaLN, "_jit_fuser_applied", False):
-            pytest.skip("AdaLN's methods were jit-fused by an earlier test; this one compares eager bits")
         ours = _diffusion_config(hidden_size=K, num_attention_heads=24, adaln_wgrad_main_grad=True)
         plain = _diffusion_config(hidden_size=K, num_attention_heads=24)
         for cfg in (ours, plain):
@@ -639,13 +667,11 @@ class TestAdaLNModuleGPU:
         pass
 
     @pytest.mark.parametrize("chunks", [6, 3])
-    def test_module_routes_and_matches_the_function(self, chunks, one_microbatch):
+    def test_module_routes_and_matches_the_function(self, chunks, one_microbatch, plain_adaln_methods):
         from primus.backends.megatron.core.models.diffusion.common.normalization import (
             AdaLN,
         )
 
-        if getattr(AdaLN, "_jit_fuser_applied", False):
-            pytest.skip("AdaLN's methods were jit-fused by an earlier test; this one compares eager bits")
         config = _diffusion_config(
             hidden_size=K,
             num_attention_heads=24,
