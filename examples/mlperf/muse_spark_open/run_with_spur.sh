@@ -1,9 +1,19 @@
 #!/bin/bash
-# One task and one ROCm container per node. See LORA.md for the sbatch arguments.
+# One task and one ROCm container per node. See LORA.md and CONVERGENCE.md.
 set -euo pipefail
 umask 077
 recipe=examples/mlperf/muse_spark_open
 system=MI355X_16x8x1_lora
+if [[ ${1:-} == --config ]]; then
+    system=${2:?Missing config name}
+    shift 2
+fi
+case "$system" in
+    MI355X_16x8x1_lora) nodes=16 ;;
+    MI355X_16x8x1_sft_curve) nodes=16 ;;
+    MI355X_4x8x1_lora_curve) nodes=4 ;;
+    *) echo "Unsupported SPUR config $system" >&2; exit 2 ;;
+esac
 
 inside() {
     export PATH=/opt/venv/bin:/opt/rocm/bin:/usr/local/bin:/usr/bin:/bin
@@ -16,6 +26,7 @@ inside() {
     cd "$PRIMUS_PATH"
     export PYTHONPATH="/workspace/logging:$PRIMUS_PATH:$PRIMUS_PATH/third_party/Megatron-LM:$PRIMUS_PATH/third_party/Megatron-Bridge/src:${PYTHONPATH:-}"
     source "$recipe/config_${system}.sh"
+    [[ "$NNODES" == "$nodes" ]] || { echo "Node count mismatch for $system" >&2; exit 2; }
     export EXTRA_ARGS="--sft_eval_predictions_dir /results/predictions $EXTRA_ARGS"
     # Warm the per-node AITER cache before the eight workers start together.
     python - <<'PY'
@@ -44,7 +55,7 @@ wait_for_nodes() {
     local prefix=$1 files i
     for ((i=0; i<240; i++)); do
         files=("$prefix".*)
-        if ((${#files[@]} == 16)); then return; fi
+        if ((${#files[@]} == nodes)); then return; fi
         if compgen -G "${prefix%/*}/failed.*" >/dev/null; then break; fi
         sleep 5
     done
@@ -57,7 +68,7 @@ node() {
     shift 8
     local rank=${SLURM_PROCID:-${SPUR_PROCID:?}} topo=/etc/crusoe/rccl_topo/mi355x-288gb-ib.xml
     local run="$out/node-$rank" nic port addr hca entry
-    [[ $rank =~ ^([0-9]|1[0-5])$ ]]
+    [[ $rank =~ ^[0-9]+$ ]] && ((10#$rank < nodes)) || return 2
     mkdir -p "$run/data"
     exec > >(tee "$run/console.log") 2>&1
     # Use the intersection of active RoCE rails across hosts.
@@ -75,7 +86,7 @@ node() {
     done > "$run/ports"
     mv "$run/ports" "$out/ready/ports.$rank"
     wait_for_nodes "$out/ready/ports"
-    hca=$(sort "$out"/ready/ports.* | uniq -c | awk '$1==16 {print $2}' | paste -sd,)
+    hca=$(sort "$out"/ready/ports.* | uniq -c | awk -v n="$nodes" '$1==n {print $2}' | paste -sd,)
     test -n "$hca" && test -s "$out/master" && test -r "$topo" || return 1
     # A local image or a staged archive avoids concurrent registry pulls.
     if [[ -s "$out/archive" ]] && ! docker image inspect rocm/primus:v26.9 >/dev/null 2>&1; then
@@ -86,11 +97,11 @@ node() {
     for entry in "$@"; do env_args+=(-e "$entry"); done
     printf 'root:x:0:0:root:/root:/bin/bash\n%s:x:%s:%s::/results/home:/bin/bash\n' \
         "$(id -un)" "$(id -u)" "$(id -g)" > "$run/passwd"
-    docker run --rm --init --label "spur_job_id=$job" --name "muse-lora-$job-$rank" \
+    docker run --rm --init --label "spur_job_id=$job" --name "muse-$job-$rank" \
         --network=host --ipc=host --device=/dev/kfd --device=/dev/dri --device=/dev/infiniband \
         --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g "${renders[0]}")" \
         --ulimit memlock=-1 --ulimit stack=67108864 --ulimit nofile=1048576:1048576 \
-        -e RUN_UID="$(id -u)" -e RUN_GID="$(id -g)" -e USER="$(id -un)" -e SEED="$seed" \
+        -e RUN_UID="$(id -u)" -e RUN_GID="$(id -g)" -e USER="$(id -un)" -e SEED="$seed" -e DGXSYSTEM="$system" \
         -e NODE_RANK="$rank" -e MASTER_ADDR="$(cat "$out/master")" -e MASTER_PORT=29512 \
         -e NCCL_SOCKET_IFNAME=ens3 -e GLOO_SOCKET_IFNAME=ens3 -e NCCL_IB_GID_INDEX=1 \
         -e NCCL_IB_HCA="$hca" -e NCCL_TOPO_FILE="$topo" -v "$topo:$topo:ro" \
@@ -108,7 +119,7 @@ node() {
                 transformers==5.20.0 tokenizers==0.23.3 huggingface-hub==1.31.0 \
                 safetensors==0.8.0 regex==2026.12.10
             exec setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --keep-groups \
-                bash /workspace/Primus/examples/mlperf/muse_spark_open/run_with_spur.sh --inside
+                bash /workspace/Primus/examples/mlperf/muse_spark_open/run_with_spur.sh --config "$DGXSYSTEM" --inside
         '
 }
 
@@ -136,6 +147,10 @@ for file in "$root/primus-cli" "$root/third_party/Megatron-LM/megatron/core/__in
 done
 [[ "$logs" = /* ]] || { echo "Supply an absolute output directory" >&2; exit 2; }
 for entry in "$@"; do
+    if [[ "$system" == *_curve && "$entry" != PRIMUS_LR=* && "$entry" != PRIMUS_MIN_LR=* ]]; then
+        echo "Curve configs only accept PRIMUS_LR and PRIMUS_MIN_LR overrides" >&2
+        exit 2
+    fi
     case "$entry" in
         PRIMUS_TRAIN_ITERS=*|PRIMUS_LR=*|PRIMUS_MIN_LR=*|PRIMUS_LR_WARMUP_ITERS=*|PRIMUS_EVAL_INTERVAL=*|PRIMUS_EVAL_SAMPLES=*|TARGET_ACCURACY=*) ;;
         *) echo "Unsupported override $entry" >&2; exit 2 ;;
@@ -150,8 +165,11 @@ if [[ -n "${MUSE_IMAGE_ARCHIVE:-}" ]]; then
     echo "$MUSE_IMAGE_ARCHIVE" > "$out/archive"
 fi
 scontrol show hostnames "${SPUR_JOB_NODELIST:-${SLURM_JOB_NODELIST:?}}" > "$out/hosts"
-[[ $(sort -u "$out/hosts" | wc -l) -eq 16 ]] || { echo "Expected 16 nodes" >&2; exit 2; }
+[[ $(sort -u "$out/hosts" | wc -l) -eq "$nodes" ]] || { echo "Expected $nodes nodes" >&2; exit 2; }
+if [[ "$system" == *_curve ]]; then SEED=${SEED:-56842545}; fi
 seed=${SEED:-$(((RANDOM << 15) | RANDOM))}
+echo "$system" > "$out/config"
 echo "$seed" > "$out/seed"
-srun -N16 -n16 --ntasks-per-node=1 --cpu-bind=none bash "$root/$recipe/run_with_spur.sh" \
+srun -N"$nodes" -n"$nodes" --ntasks-per-node=1 --cpu-bind=none bash "$root/$recipe/run_with_spur.sh" \
+    --config "$system" \
     --node "$root" "$model" "$ckpt" "$data" "$logging" "$out" "$job" "$seed" "$@"

@@ -1,5 +1,8 @@
 # Muse Spark Open LoRA on 16 MI355X nodes
 
+For four-node LoRA with paired validation loss and accuracy at global batch 64,
+see the [matched SFT and LoRA recipes](CONVERGENCE.md).
+
 Use `DGXSYSTEM=MI355X_16x8x1_lora` with [the Slurm launcher](README.md#several-nodes-slurm)
 or use the SPUR example below. This is a TextVQA training recipe. The 16-node layout
 has been checked with simulated launcher tasks. The original GPU smoke test used eight

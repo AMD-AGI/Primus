@@ -5,6 +5,8 @@ Reference implementation of the proposed MLPerf Training benchmark: supervised f
 native Megatron backend.
 
 For parameter-efficient training on 16 × 8 MI355X, see the [LoRA recipe](LORA.md).
+For matched loss and accuracy curves at global batch 64, see the
+[16-node SFT and 4-node LoRA recipes](CONVERGENCE.md).
 The table below describes full fine-tuning.
 
 | | |
