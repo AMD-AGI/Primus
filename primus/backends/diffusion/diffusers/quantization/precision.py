@@ -57,6 +57,9 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       recipe: every call casts its activation and its weight with the scale the previous call measured and writes the next
                       (one ``DelayedScalingStateOnUse`` per linear, no amax before the cast); ``dynamic`` measures each operand first.
                       Refused unless an A6W4 linear switches (it would be ignored)
+                      With ``mxfp6_prequant_gather: true`` the weights' FSDP2 gather changes with the switch: A6W4 payloads before it, FP8 payloads
+                      (the weight's current global amax as the scale, whatever ``fprop_switch_scaling`` says) after it
+                      (``distributed/mx6_prequant_switch.py``)
 ``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in evaluation mode.
                       After the A6W4 switch with delayed scales, ``same`` evaluates in FP8 with the scales updating through the pass, and
                       the pass puts them back when it ends (validation sampling and the MLPerf evaluation; ``quantization/schedule.py``)
@@ -73,7 +76,7 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       The bytes are those of the bf16 payloads. A Turbo or torch with no way to install it keeps the bf16 payloads
                       (and warns) when the key is left at its default, and refuses an explicit true; false keeps them everywhere.
                       Refused unless ``mxfp6_prequant_gather: true`` and ``mxfp6_fprop_weight: mxfp4`` are on (an explicit value
-                      would be ignored)
+                      would be ignored). Refused false with the A6W4 -> FP8 switch: the FP8 gather has no bf16 payloads
 
 Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8``, ``mxfp6`` and ``mxfp4`` -> ``mx``.
 
@@ -380,11 +383,11 @@ class Precision:
                 f"{key} with the A6W4 forward switches to Turbo's tensorwise FP8 forward with an MXFP4 backward: set "
                 f"{SECTION}.fprop_after_switch: fp8 (got {self.fprop_after_switch}; there is no bf16 forward with an MXFP4 backward)"
             )
-        if self.mxfp6_prequant_gather:
+        if self.mxfp6_prequant_gather and not self.mxfp6_prequant_gather_one_pass_copy_out:
             raise ValueError(
-                f"{key} cannot be combined with {SECTION}.mxfp6_prequant_gather: true: the FP8 forward casts the bf16 weight, "
-                "and the pre-quantized gather carries the A6W4 packs of the weight (there is no FP8 gather yet), before the "
-                "switch and after it; turn the gather off for a switch run"
+                f"{key} with {SECTION}.mxfp6_prequant_gather: true gathers the weights as A6W4 payloads before the switch and as FP8 payloads "
+                f"after it, and the FP8 payloads exist only as the uint8 ones of Turbo's one-pass copy-out: {ONE_PASS_KEY}: false is refused "
+                "(leave it at its default, true)"
             )
 
     @property
