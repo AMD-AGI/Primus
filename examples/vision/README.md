@@ -251,13 +251,12 @@ Config: `examples/vision/configs/MI355X/mapanything-posttrain.yaml`.
 - A Primus container for MI355X (`gfx950`) with the vision dependencies installed,
   on one node with 8 GPUs. The example was run with `GPUS_PER_NODE=8` and DDP.
 - The posttrain install hook (`runner/helpers/hooks/train/posttrain/vision/00_install_requirements.sh`)
-  installs `requirements-vision.txt` and `requirements-mapanything.txt` (which pins
-  `opencv-python==4.10.0.84` for OpenEXR depth support and adds `uniception==0.1.7`,
-  `python-box`, `trimesh`, `plyfile`, and `orjson`). Set `PRIMUS_SKIP_PIP=1` to skip
-  this when the packages are already installed.
-- Reading and writing EXR depth files needs OpenCV with OpenEXR support (dropped in
-  OpenCV 5.x), which is why `opencv-python==4.10.0.84` is pinned in
-  `requirements-mapanything.txt`. The data builder sets `OPENCV_IO_ENABLE_OPENEXR=1`.
+  installs `requirements-vision.txt`, which adds `uniception==0.1.7`, `python-box`,
+  `trimesh`, `plyfile` and `orjson`. Set `PRIMUS_SKIP_PIP=1` to skip this when the
+  packages are already installed.
+- Writing EXR depth files needs OpenCV with EXR support. OpenCV 5.x dropped the EXR
+  writer, so pin `opencv-python-headless==4.10.0.84` if writing fails. The pin is not
+  in `requirements-vision.txt`. The data builder sets `OPENCV_IO_ENABLE_OPENEXR=1`.
 - The first run downloads `facebook/map-anything-apache` from Hugging Face and the
   DINOv2 ViT-g/14 encoder from torch hub (GitHub). Set `HF_TOKEN` to avoid anonymous
   rate limits. Set `TORCH_HOME` to a persistent cache so the encoder is not fetched again.

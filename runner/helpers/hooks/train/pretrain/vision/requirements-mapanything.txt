@@ -1,7 +1,0 @@
-# MapAnything dependencies
-opencv-python==4.10.0.84
-uniception==0.1.7
-python-box
-trimesh
-plyfile
-orjson

@@ -37,14 +37,12 @@ PIP_CACHE_DIR="${PIP_CACHE_DIR:-${DATA_PATH}/pip_cache}"
 echo "[INFO] Using pip cache: ${PIP_CACHE_DIR}"
 mkdir -p "${PIP_CACHE_DIR}"
 
-for req_name in requirements-vision.txt requirements-mapanything.txt; do
-  REQ_FILE="${SCRIPT_DIR}/${req_name}"
-  if [[ -f "${REQ_FILE}" ]] && grep -qE '^[[:space:]]*[^#[:space:]]' "${REQ_FILE}"; then
-    echo "[+] Installing dependencies from ${req_name}..."
-    pip install --cache-dir="${PIP_CACHE_DIR}" -r "${REQ_FILE}"
-    echo "[OK] ${req_name} installed"
-  fi
-done
+REQ_FILE="${SCRIPT_DIR}/requirements-vision.txt"
+if [[ -f "${REQ_FILE}" ]] && grep -qE '^[[:space:]]*[^#[:space:]]' "${REQ_FILE}"; then
+  echo "[+] Installing vision dependencies..."
+  pip install --cache-dir="${PIP_CACHE_DIR}" -r "${REQ_FILE}"
+  echo "[OK] vision dependencies installed"
+fi
 
 if [[ "${VISION_BUILD_GSPLAT:-0}" == "1" ]]; then
   echo "[+] Building gsplat when it is not already installed..."
