@@ -21,7 +21,7 @@ knob                                   ``performance``
 ``optimizer.impl``                     ``auto``: ``local_shard`` under FSDP2, else ``fused``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
 ``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
-                                       under TP (``COMPILE_TP_DEFAULT_ON`` is False until the GPU smoke; an explicit ``true`` is honoured),
+                                       under TP (``COMPILE_TP_DEFAULT_ON`` is False until the real-size compile checks; an explicit ``true`` is honoured),
                                        under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
                                        when ``keep_ffn_up_outputs`` is set (selective AC cannot see a compiled GEMM) or a quantized linear / fp8 attention
                                        is active (never run under fullgraph; explicit ``true`` still honoured)
@@ -72,11 +72,11 @@ DEFAULT_POLICY = "conservative"
 #: compile without graph breaks or recompiles. ``False`` makes ``performance`` resolve ``compile.enable`` to false.
 COMPILE_DEFAULT_ON = True
 
-#: The ``performance`` compile default under TP (``parallelism.tp_size > 1``). An explicit ``compile.enable: true`` works
-#: with TP (CPU-tested on gloo: tiny Wan, Qwen-Image and Flux, aot_eager and inductor; Wan and Flux also with activation
-#: checkpointing); the policy default stays pinned off. Flipping it needs two checks first: the 2-GPU smoke (compile on and
-#: off, tiny Wan and Flux, tp 2) with an activation-checkpointing case, and a compile on/off step-time check at a real size
-#: (the smoke checks correctness, not speed). The flip is then a one-line change.
+#: The performance compile default under TP (parallelism.tp_size > 1). An explicit compile.enable: true works with TP (tested
+#: on CPU with aot_eager and inductor, with and without activation checkpointing, and on GPU with tiny models and in one
+#: real-size Wan 2.2 A14B configuration; see the evidence table of the TP guide); the policy default stays pinned off. Flipping
+#: it needs the checks the guide lists as pending: the recompile count and a compile on/off step-time check at a real size. The
+#: flip is then a one-line change.
 COMPILE_TP_DEFAULT_ON = False
 
 #: The ``performance`` sync-free default. It assumes that a run without a failed safety condition (see
@@ -308,9 +308,9 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             reason = f"parallelism.sp_size {facts.cp} > 1: compile is refused with context parallelism"
         elif facts.tp > 1 and not COMPILE_TP_DEFAULT_ON:
             reason = (
-                f"parallelism.tp_size {facts.tp} > 1: compile under TP is CPU-tested only (no GPU evidence yet: "
-                "perf.policy.COMPILE_TP_DEFAULT_ON is False); set primus_diffusion_compile.enable: true explicitly "
-                "to compile"
+                f"parallelism.tp_size {facts.tp} > 1: the compile default stays off under TP "
+                "(perf.policy.COMPILE_TP_DEFAULT_ON is False: the recompile count and the step time at a real size "
+                "are not checked yet); set primus_diffusion_compile.enable: true explicitly to compile"
             )
         elif facts.sharding in ("ddp", "zero1"):
             reason = (

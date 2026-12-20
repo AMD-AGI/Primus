@@ -43,9 +43,9 @@ head sharding         ``heads % tp != 0`` and, with Ulysses, ``(heads / tp) % ul
                       refused (TP peers share one RNG stream); fused QKV projections refused; a QK norm that is not a
                       plain ``nn.RMSNorm`` (a fused across-heads kernel op normalises the local slice only: silently
                       wrong) refused
-compile               allowed with an explicit ``compile.enable: true`` (per-block, ``fullgraph``; CPU-tested on gloo: the
-                      compiled blocks equal eager for Wan, Qwen-Image and Flux); refused with context parallelism
-                      (``sp_size > 1``), as without TP; the policy default stays pinned off until the 2-GPU smoke
+compile               allowed with an explicit ``compile.enable: true`` (per-block, ``fullgraph``; the compiled blocks equal
+                      eager on CPU for Wan, Qwen-Image and Flux, and the non-TP run on GPU with tiny models); refused with
+                      context parallelism (``sp_size > 1``), as without TP; the policy default stays pinned off
                       (``perf.policy.COMPILE_TP_DEFAULT_ON``)
 keep_ffn_up_outputs   refused: the selective-AC GEMM count sees DTensor dispatch (not validated)
 model without tp      refused by the capability check (``Capabilities.tp``)
