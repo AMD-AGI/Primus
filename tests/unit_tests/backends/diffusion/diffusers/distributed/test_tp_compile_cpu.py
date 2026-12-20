@@ -24,6 +24,16 @@ from tests.unit_tests.backends.diffusion.diffusers.distributed import (  # noqa:
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_inductor_cache(tmp_path, monkeypatch):
+    """A spawned worker is a fresh interpreter: it inherits the environment and reads the on-disk inductor cache that the whole pytest session
+    shares. In the order of a full run (``distributed/test_kept_qkv.py`` before the TP files) three Wan inductor cases of this file differ from eager in
+    the post-step weights by 1.3e-6 where they pass alone, and they pass in that order with the caches off. Each test gets a cache directory
+    of its own and no cache reads; ``monkeypatch`` restores the environment."""
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    monkeypatch.setenv("TORCHINDUCTOR_FORCE_DISABLE_CACHES", "1")
+
+
 def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
