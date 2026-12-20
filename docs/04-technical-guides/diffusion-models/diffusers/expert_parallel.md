@@ -52,8 +52,10 @@ Example configs for a reduced Nucleus-Image MoE (random init, synthetic latents,
 
 ## Compile
 
-`primus_diffusion_compile.enable: true` is accepted with expert parallelism and with token-choice routing (an opt-in: the performance
-policy keeps the compile default off for `ep_size > 1` and for token choice). The transformer blocks compile in place as without EP,
+`primus_diffusion_compile.enable: true` is accepted for a model with MoE layers: with expert parallelism, with token-choice routing and
+with expert choice at `ep_size: 1`. It is an opt-in: the performance policy keeps the compile default off for every model with MoE layers
+(any router, any `ep_size`). That is a changed default: `perf.policy: performance` used to compile Nucleus with the expert-choice router
+at `ep_size: 1` by default, and no longer does; set `primus_diffusion_compile.enable: true` to compile. The transformer blocks compile in place as without EP,
 but the MoE layer of each block (router, dispatch, experts and combine) runs eagerly behind one deliberate graph break, because its
 dispatch reads the expert token counts on the host. A MoE block therefore compiles in two graphs (the part before the layer and the part
 after it) and the block is compiled with `fullgraph: false`; leave `primus_diffusion_compile.fullgraph` unset (it then takes `false`

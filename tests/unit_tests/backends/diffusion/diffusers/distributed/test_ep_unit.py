@@ -384,7 +384,7 @@ def test_policy_pins_bf16_gather_for_the_fp32_router_at_ep_size_1(fresh_options)
     _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
     res = pol.resolve(pol.Facts(fsdp=True, ep=1, moe_router=True), {})
     assert res.items[pol.K_BF16].value == "off" and res.items[pol.K_BF16].source == "pinned"
-    assert res.items[pol.K_COMPILE].source != "pinned" or "ep_size" not in res.items[pol.K_COMPILE].note
+    assert res.items[pol.K_COMPILE].source == "pinned" and "MoE layers" in res.items[pol.K_COMPILE].note
 
 
 def test_policy_keeps_bf16_gather_with_the_model_router(fresh_options):
