@@ -5,8 +5,9 @@
 ###############################################################################
 
 """``torch.compile`` under pipeline parallelism, single process: the scope of the stage-metadata dry runs, the refusals that stay
-(CUDA-graph modes and backend, dynamic stage metadata, ``zbv`` / ``dualpipev``, the slice run, quantized linears) and the pass for
-``1f1b``, ``gpipe`` and the interleaved 1F1B, the performance policy's compile default under PP and the graph-count log line. The
+(CUDA-graph modes and backend, dynamic stage metadata, ``zbv`` without ``defer_wgrad``, the slice run, quantized linears) and the pass for
+``1f1b``, ``gpipe``, the interleaved 1F1B, ``dualpipev`` and ``zbv`` with ``defer_wgrad``, the performance policy's compile default under PP,
+the sequential first step of a compiled DualPipeV and the graph-count log line. The
 multi-process cases are ``test_pp_compile_cpu.py``."""
 
 import pytest
@@ -79,7 +80,7 @@ def test_a_run_without_compile_gets_no_scope(fresh_options):
 # ---------------------------------------------------------------- setup: what compile accepts and refuses under PP
 
 
-def _validate(pp_section=None, compile_section=None, pp=2, grad_accum=2, **kw):
+def _validate(pp_section=None, compile_section=None, pp=2, grad_accum=2, moe_backend=None, **kw):
     """``validate_pp`` with the components' options declared and the given sections loaded."""
     from primus.backends.diffusion.diffusers import components
     from primus.backends.diffusion.diffusers.distributed.pp import validate_pp
@@ -88,6 +89,8 @@ def _validate(pp_section=None, compile_section=None, pp=2, grad_accum=2, **kw):
     sections = {"primus_diffusion_compile": {"enable": True, **(compile_section or {})}}
     if pp_section is not None:
         sections["primus_diffusion_pp"] = pp_section
+    if moe_backend is not None:
+        sections["primus_diffusion_moe"] = {"expert_backend": moe_backend}
     from primus.backends.diffusion.diffusers import options
 
     options.load(sections)
@@ -158,14 +161,51 @@ def test_a_cuda_graph_mode_without_compile_enabled_is_not_a_pipeline_matter(fres
     _validate(compile_section={"enable": False, "backend": "cudagraphs"})
 
 
-@pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
-def test_the_v_schedules_still_refuse_compile(fresh_options, schedule):
-    with pytest.raises(
-        ValueError,
-        match=rf"primus_diffusion_pp.schedule: {schedule} is refused with primus_diffusion_compile.enable: true: "
-        r"a compiled block's backward is one autograd node that torch's input / weight backward split cannot divide",
-    ):
-        _validate({"schedule": schedule, "virtual_stages": 2}, grad_accum=8)
+ZBV_COMPILE_REFUSAL = (
+    r"primus_diffusion_pp.schedule: zbv is refused with primus_diffusion_compile.enable: true without "
+    r"primus_diffusion_pp.defer_wgrad: true: a compiled block's backward is one autograd node that torch's input / weight split "
+    r"cannot divide, so every weight gradient is computed in the input step and the W steps would be empty"
+)
+
+
+def _validate_v(schedule, pp_section=None, moe=None, **kw):
+    """``_validate`` of a two-chunk V schedule, with the expert backend ``moe`` when given."""
+    section = {"schedule": schedule, "virtual_stages": 2, **(pp_section or {})}
+    return _validate(section, grad_accum=8, moe_backend=moe, **kw)
+
+
+def test_zbv_without_defer_wgrad_refuses_compile_with_the_way_out(fresh_options):
+    with pytest.raises(ValueError, match=ZBV_COMPILE_REFUSAL) as e:
+        _validate_v("zbv")
+    msg = str(e.value)
+    assert "the zero-bubble V would keep its bubbles" in msg
+    assert "Use schedule: dualpipev or schedule: 1f1b with virtual_stages: 2, or leave compile off" in msg
+
+
+def test_zbv_with_a_grouped_gemm_and_no_defer_wgrad_gets_the_compile_refusal_first(fresh_options):
+    with pytest.raises(ValueError, match=ZBV_COMPILE_REFUSAL):
+        _validate_v("zbv", moe="grouped_mm")
+
+
+def test_zbv_with_defer_wgrad_passes_compile_setup(fresh_options):
+    _validate_v("zbv", {"defer_wgrad": True}, moe="grouped_mm")
+
+
+def test_zbv_with_defer_wgrad_and_no_grouped_gemm_keeps_the_defer_refusal(fresh_options):
+    with pytest.raises(ValueError, match=r"defer_wgrad: true defers .* needs .*expert_backend: grouped_mm"):
+        _validate_v("zbv", {"defer_wgrad": True}, moe="loop")
+
+
+@pytest.mark.parametrize("overlap", [None, "sequential", "threaded"])
+def test_dualpipev_passes_compile_setup_with_and_without_defer_wgrad(fresh_options, overlap):
+    section = {} if overlap is None else {"overlap": overlap}
+    _validate_v("dualpipev", section)
+    _validate_v("dualpipev", {**section, "defer_wgrad": True}, moe="grouped_mm")
+    _validate_v("dualpipev", section, moe="loop")
+
+
+def test_a_zbv_run_without_compile_is_not_refused_for_it(fresh_options):
+    _validate_v("zbv", compile_section={"enable": False})
 
 
 def test_dynamic_stage_metadata_refuses_compile(fresh_options):
@@ -245,10 +285,14 @@ def test_an_explicit_compile_enable_under_pp_is_honoured_by_the_policy(fresh_opt
     assert item.value is True and item.source == "explicit"
 
 
-def test_flipping_the_constant_turns_the_default_on_for_one_chunk_and_interleaved_1f1b(
-    fresh_options, monkeypatch
-):
-    for pp_section in (None, {"schedule": "gpipe"}, {"schedule": "1f1b", "virtual_stages": 2}):
+def test_flipping_the_constant_turns_the_default_on_for_what_compiles_under_pp(fresh_options, monkeypatch):
+    for pp_section in (
+        None,
+        {"schedule": "gpipe"},
+        {"schedule": "1f1b", "virtual_stages": 2},
+        {"schedule": "dualpipev", "virtual_stages": 2},
+        {"schedule": "zbv", "virtual_stages": 2, "defer_wgrad": True},
+    ):
         item = _resolved_compile(monkeypatch, True, pp_section=pp_section)
         assert item.value is True and item.source == "policy", (pp_section, item)
     assert (
@@ -259,8 +303,11 @@ def test_flipping_the_constant_turns_the_default_on_for_one_chunk_and_interleave
 @pytest.mark.parametrize(
     "pp_section,compile_section,why",
     [
-        ({"schedule": "zbv", "virtual_stages": 2}, None, "schedule: zbv"),
-        ({"schedule": "dualpipev", "virtual_stages": 2}, None, "schedule: dualpipev"),
+        (
+            {"schedule": "zbv", "virtual_stages": 2},
+            None,
+            "schedule: zbv without primus_diffusion_pp.defer_wgrad",
+        ),
         (None, {"mode": "reduce-overhead"}, "mode: reduce-overhead"),
         (None, {"mode": "max-autotune"}, "mode: max-autotune"),
         (None, {"backend": "cudagraphs"}, "backend: cudagraphs"),
@@ -280,7 +327,7 @@ def test_flipping_the_constant_turns_the_default_on_for_one_chunk_and_interleave
             "slice run",
         ),
     ],
-    ids=["zbv", "dualpipev", "reduce-overhead", "max-autotune", "cudagraphs", "dynamic_metadata", "slice"],
+    ids=["zbv", "reduce-overhead", "max-autotune", "cudagraphs", "dynamic_metadata", "slice"],
 )
 def test_the_pp_compile_default_stays_pinned_off_for_what_the_pipeline_refuses(
     fresh_options, monkeypatch, pp_section, compile_section, why
@@ -344,3 +391,85 @@ def test_another_rank_than_zero_and_a_run_without_compile_log_nothing(fresh_opti
     for _ in range(3):
         eng._note_compile_graphs(SimpleNamespace(rank=0))
     assert lines == [] and lines2 == []
+
+
+# ---------------------------------------------------------------- the sequential first step of a compiled DualPipeV
+
+
+def _virtual_engine(fresh_options, compile_on, overlap="threaded", schedule="dualpipev", steps=0):
+    """A virtual-stage engine without a process group, a model or a schedule: only its options and step counter."""
+    from primus.backends.diffusion.diffusers import components
+    from primus.backends.diffusion.diffusers.distributed.pp import PpConfig
+    from primus.backends.diffusion.diffusers.distributed.pp_virtual import (
+        VirtualPipelineEngine,
+    )
+
+    components.load_all()
+    fresh_options.load(
+        {
+            "primus_diffusion_compile": {"enable": compile_on},
+            "primus_diffusion_pp": {"schedule": schedule, "virtual_stages": 2, "overlap": overlap},
+        }
+    )
+    eng = VirtualPipelineEngine.__new__(VirtualPipelineEngine)
+    eng.pp_config = PpConfig.from_options()
+    eng._schedule_steps = steps
+    return eng
+
+
+class _FakeSchedule:
+    def __init__(self):
+        self.registered = []
+
+    def register_custom_function(self, comp_type, fn):
+        self.registered.append((comp_type, fn))
+
+
+def test_a_compiled_threaded_dualpipev_runs_its_first_step_sequentially(fresh_options):
+    eng = _virtual_engine(fresh_options, True)
+    assert eng._threaded() and eng._first_step_sequential()
+    schedule = _FakeSchedule()
+    eng._register_overlap(schedule)
+    assert (
+        schedule.registered == [] and not eng._overlap_registered
+    )  # step 1: torch's own sequential OVERLAP_F_B
+    assert type(eng._schedule_scope()).__name__ == "nullcontext"  # and no overlap hooks in the graph
+    eng._schedule_steps = 1  # a step ended
+    assert not eng._first_step_sequential()
+    eng._register_overlap(schedule)
+    eng._register_overlap(schedule)  # once
+    assert len(schedule.registered) == 1 and eng._overlap_registered
+    from torch.distributed.pipelining.schedules import OVERLAP_F_B
+
+    from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
+        overlap_callback,
+    )
+
+    assert schedule.registered[0] == (OVERLAP_F_B, overlap_callback)
+
+
+def test_a_failed_first_step_is_followed_by_another_sequential_one(fresh_options):
+    eng = _virtual_engine(fresh_options, True)
+    schedule = _FakeSchedule()
+    eng._register_overlap(schedule)  # the step raised before the counter moved: still step 1
+    eng._register_overlap(schedule)
+    assert schedule.registered == [] and eng._first_step_sequential()
+
+
+def test_without_compile_the_threaded_overlap_registers_at_once(fresh_options):
+    eng = _virtual_engine(fresh_options, False)
+    assert eng._threaded() and not eng._first_step_sequential()
+    schedule = _FakeSchedule()
+    eng._register_overlap(schedule)
+    assert len(schedule.registered) == 1
+
+
+@pytest.mark.parametrize(
+    "overlap,schedule", [("sequential", "dualpipev"), (None, "zbv")], ids=["sequential_dualpipev", "zbv"]
+)
+def test_only_the_threaded_overlap_has_a_first_step_rule(fresh_options, overlap, schedule):
+    eng = _virtual_engine(fresh_options, True, overlap=overlap or "sequential", schedule=schedule)
+    assert not eng._threaded() and not eng._first_step_sequential()
+    other = _FakeSchedule()
+    eng._register_overlap(other)
+    assert other.registered == []  # nothing registered: torch's default is the sequential execution

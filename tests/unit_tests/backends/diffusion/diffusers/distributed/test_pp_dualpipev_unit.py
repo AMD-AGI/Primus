@@ -375,10 +375,7 @@ def test_the_refusals_every_pipeline_has_hold_with_a_v_schedule(fresh_options, s
 @pytest.mark.parametrize("schedule", ["zbv", "dualpipev"])
 @pytest.mark.parametrize(
     "section,match",
-    [
-        ({"primus_diffusion_compile": {"enable": True}}, "compile"),
-        ({"primus_diffusion_validation": {"every_n_steps": 10}}, "validation sampling"),
-    ],
+    [({"primus_diffusion_validation": {"every_n_steps": 10}}, "validation sampling")],
 )
 def test_the_option_driven_refusals_hold_with_a_v_schedule(fresh_options, schedule, section, match):
     with pytest.raises(ValueError, match=match):
