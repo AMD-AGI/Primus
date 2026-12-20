@@ -7,7 +7,7 @@
 """Add the gradients of several micro-batches, or of many small parameters, into ``main_grad`` in one pass.
 
 Opt-in: ``grad_accum_group: K`` (0 or 1 = off, the default; capped at 8) and / or
-``grad_accum_batch_small: true`` (off by default).
+``grad_accum_batch_small: true`` (off by default); with K, ``grad_accum_first_write: true`` (off by default).
 
 ``grad_accum_batch_small``: the hook also holds the gradient of a small parameter (norm weights,
 residual gates: at most ``MAX_SMALL`` elements, BF16 or FP32 gradient), and every small
@@ -45,6 +45,17 @@ capture, a layout the kernel covers. Megatron's hook still runs for everything e
 saying "do not add this one". Every other case flushes the parameter's held gradients and
 runs Megatron's hook unchanged.
 
+``grad_accum_first_write`` (with K, under Primus-Turbo's gradient-buffer ownership contract,
+``PRIMUS_TURBO_GRAD_OWNERSHIP=1``): the step's first pass over a parameter of at least 2**20 elements
+stores its sum instead of adding it to ``main_grad``, and the ownership patch leaves that slice
+uncleared from the next step on: no clear and no read of the buffer for it, the same bits
+(``core/fusions/grad_first_write.py``, ``grouped_grad_accum.py``). The hook sees every micro-batch of a
+parameter, so a slice that got any addition this hook does not make (a fused writer's, or Megatron's
+``add_``) is added to for the rest of the step, and a slice left uncleared is cleared before such an
+addition. A fused writer outside Primus that only adds, on a parameter whose gradient came through
+this hook in the step before, is caught by the ownership patch's check before the reduction (an
+error, not a wrong gradient): the reason this stays opt-in.
+
 A held gradient is autograd's tensor, not a copy. A Function that returns a reused buffer as a
 weight gradient would overwrite a held one, so the hook raises when a new gradient shares its
 storage address with a held one.
@@ -52,6 +63,7 @@ storage address with a held one.
 
 import torch
 
+from primus.backends.megatron.core.fusions import grad_first_write
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
@@ -74,6 +86,23 @@ def group_size(args) -> int:
 
 def batch_small(args) -> bool:
     return bool(getattr(args, "grad_accum_batch_small", False))
+
+
+def first_write(args) -> bool:
+    return bool(getattr(args, "grad_accum_first_write", False))
+
+
+def _other_write(param, grad) -> None:
+    """``param.main_grad`` gets an addition this hook does not make: a fused writer's, already in
+    (``grad_added_to_main_grad``), or Megatron's ``add_``, which follows. For ``grad_accum_first_write``: a
+    slice the ownership patch left uncleared is cleared before Megatron's ``add_``, and no later pass of
+    this step replaces the slice."""
+    main = getattr(param, "main_grad", None)
+    if grad is None or main is None or not grad_first_write.enabled():
+        return
+    if not param.grad_added_to_main_grad or getattr(param, "zero_out_wgrad", False):
+        grad_first_write.clear_if_left(main)
+    grad_first_write.note_added(main)
 
 
 def flush_due() -> None:
@@ -154,6 +183,7 @@ def make_hook_factory(original_factory, group: int, is_graph_capturing, small: b
                 and not getattr(param, "zero_out_wgrad", False)
             )
             if not plain and not held:
+                _other_write(param, grad)
                 return original_hook(*unused)
             # Imported here: only a run with the switch on needs Triton.
             from primus.backends.megatron.core.fusions.grouped_grad_accum import (
@@ -168,8 +198,13 @@ def make_hook_factory(original_factory, group: int, is_graph_capturing, small: b
             new = grad.data if plain else None
             batched = plain and small and can_batch(param.main_grad, (held or []) + [new])
             if not batched and not (plain and group >= 2 and can_fuse(param.main_grad, new)):
-                # this addition goes Megatron's way: the held ones come first
+                # this addition goes Megatron's way: the held ones come first (behind a fused
+                # writer's addition of this micro-batch, which they must not replace)
+                if not plain:
+                    _other_write(param, grad)
                 flush_held(param)
+                if plain:
+                    _other_write(param, grad)
                 return original_hook(*unused)
             if held is None:
                 held = pending[param] = []
@@ -294,3 +329,19 @@ def patch_grouped_grad_accum(ctx: PatchContext) -> None:
             f"[Patch:{_PATCH_KEY}] gradients of parameters of up to {MAX_SMALL} elements added into "
             "main_grad with one launch per backward pass"
         )
+    if group and first_write(args):
+        from primus.backends.megatron.core.fusions.grouped_grad_accum import (
+            FIRST_WRITE_MIN,
+        )
+
+        if grad_first_write.enable():
+            log_rank_0(
+                f"[Patch:{_PATCH_KEY}] the step's first pass over a parameter of at least {FIRST_WRITE_MIN} "
+                "elements replaces main_grad where the gradient-buffer ownership patch runs "
+                "(PRIMUS_TURBO_GRAD_OWNERSHIP=1)"
+            )
+        else:
+            warning_rank_0(
+                f"[Patch:{_PATCH_KEY}] grad_accum_first_write needs a Primus-Turbo whose gradient-buffer "
+                "ownership log has first-write producers; every pass adds"
+            )

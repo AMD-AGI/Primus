@@ -27,6 +27,12 @@ rest through ``accumulate_``. For norm weights and residual gates that is one la
 one ``add_`` per parameter (``grad_accum_batch_small``). The table kernel has its own
 ``bitwise_check`` against the ``add_`` loop.
 
+``grad_accum_first_write`` (``grad_first_write.py``): under Primus-Turbo's gradient-buffer ownership contract the
+step's first pass over a parameter of at least ``FIRST_WRITE_MIN`` elements starts from +0.0 instead of reading
+``main``: the same bits as the pass over a cleared buffer (``+0.0 + g`` is ``g`` but for ``-0.0``, which becomes
+``+0.0`` either way), with ``main`` neither cleared before nor read (``2k + 4`` bytes per element for an FP32
+buffer and no 4-byte clear). It has its own ``bitwise_check``, against the ``add_`` loop on a cleared buffer.
+
 What the caller that holds gradients (``grouped_grad_accum_patches.py``) assumes beyond that:
 a held gradient is not a tensor that a later backward node of the same micro-batch overwrites in
 place (the hook's ``data_ptr`` guard only sees a storage that comes back in a later micro-batch;
@@ -44,7 +50,7 @@ import torch
 import triton
 import triton.language as tl
 
-from primus.backends.megatron.core.fusions import bitwise_check
+from primus.backends.megatron.core.fusions import bitwise_check, grad_first_write
 
 MAX_GRADS = 8
 _BLOCK = 4096
@@ -56,6 +62,9 @@ MAX_ELEMS = 2**30
 # Attribute of a parameter: the list of its gradients held for a later pass (the DDP hook of
 # grouped_grad_accum_patches.py owns it).
 HELD = "_primus_held_grads"
+# Smallest parameter (elements) whose first pass of a step may replace main_grad (grad_accum_first_write): the
+# small ones are added by the table kernel or by fused kernels of their own, which only add.
+FIRST_WRITE_MIN = 2**20
 
 
 @triton.jit
@@ -65,11 +74,16 @@ def _add1(acc, G, off, m, out_ty: tl.constexpr):
 
 
 @triton.jit
-def _accum(MAIN, G0, G1, G2, G3, G4, G5, G6, G7, n, K: tl.constexpr, BLOCK: tl.constexpr):
+def _accum(
+    MAIN, G0, G1, G2, G3, G4, G5, G6, G7, n, K: tl.constexpr, FIRST: tl.constexpr, BLOCK: tl.constexpr
+):
     off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     m = off < n
     ty: tl.constexpr = MAIN.dtype.element_ty
-    acc = tl.load(MAIN + off, mask=m, other=0.0).to(tl.float32)
+    if FIRST:
+        acc = tl.zeros([BLOCK], dtype=tl.float32)  # a cleared buffer, not read
+    else:
+        acc = tl.load(MAIN + off, mask=m, other=0.0).to(tl.float32)
     acc = _add1(acc, G0, off, m, ty)
     if K > 1:
         acc = _add1(acc, G1, off, m, ty)
@@ -102,7 +116,7 @@ def can_fuse(main: torch.Tensor, grad: torch.Tensor) -> bool:
     )
 
 
-def _kernel(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
+def _kernel(main: torch.Tensor, grads: Sequence[torch.Tensor], first: bool = False) -> None:
     k = len(grads)
     flat = main.view(-1)
     flat_grads = [g.view(-1) for g in grads]
@@ -111,12 +125,17 @@ def _kernel(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
         n = part.numel()
         ptrs = [g[start : start + MAX_ELEMS] for g in flat_grads]
         ptrs = ptrs + [ptrs[0]] * (MAX_GRADS - k)
-        _accum[(triton.cdiv(n, _BLOCK),)](part, *ptrs, n, K=k, BLOCK=_BLOCK, num_warps=4)
+        _accum[(triton.cdiv(n, _BLOCK),)](part, *ptrs, n, K=k, FIRST=first, BLOCK=_BLOCK, num_warps=4)
 
 
 def _add_loop(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
     for g in grads:
         main.add_(g)  # the DDP hook's statement
+
+
+def _clear_add_loop(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
+    main.zero_()  # the framework's clear of the buffer
+    _add_loop(main, grads)
 
 
 def _probe(k: int, main_dtype, device):
@@ -145,12 +164,21 @@ def _probe(k: int, main_dtype, device):
     return main, grads
 
 
-def _checked(k: int, main_dtype, device) -> bool:
+def _checked(k: int, main_dtype, device, first: bool = False) -> bool:
     def run(fn):
-        main, grads = _probe(k, main_dtype, device)
+        main, grads = _probe(
+            k, main_dtype, device
+        )  # for a first pass, main is what an uncleared buffer holds
         fn(main, grads)
         return [main]
 
+    if first:
+        return bitwise_check.passed(
+            "grouped_grad_accum_first_write",
+            lambda: run(lambda main, grads: _kernel(main, grads, first=True)),
+            lambda: run(_clear_add_loop),
+            key=(k, str(main_dtype)),
+        )
     return bitwise_check.passed(
         "grouped_grad_accum", lambda: run(_kernel), lambda: run(_add_loop), key=(k, str(main_dtype))
     )
@@ -158,14 +186,25 @@ def _checked(k: int, main_dtype, device) -> bool:
 
 def accumulate_(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
     """``for g in grads: main.add_(g)``, in one pass per ``MAX_GRADS`` gradients where every
-    pair passes ``can_fuse`` and the kernel has matched the loop for that count."""
+    pair passes ``can_fuse`` and the kernel has matched the loop for that count. Under the gradient-buffer
+    ownership contract (``grad_first_write``) the step's first pass over a large ``main`` replaces it."""
     grads = list(grads)
+    # the step's first write of a slice the consumer may have left uncleared
+    first = bool(grads) and main.numel() >= FIRST_WRITE_MIN and grad_first_write.due(main)
     while grads:
         chunk, grads = grads[:MAX_GRADS], grads[MAX_GRADS:]
-        if all(can_fuse(main, g) for g in chunk) and _checked(len(chunk), main.dtype, main.device):
-            _kernel(main, chunk)
+        fused = all(can_fuse(main, g) for g in chunk) and _checked(len(chunk), main.dtype, main.device)
+        if first and fused and _checked(len(chunk), main.dtype, main.device, first=True):
+            _kernel(main, chunk, first=True)
+            grad_first_write.record(main)
         else:
-            _add_loop(main, chunk)
+            if first:
+                grad_first_write.clear_if_left(main)  # this pass only adds
+            if fused:
+                _kernel(main, chunk)
+            else:
+                _add_loop(main, chunk)
+        first = False
 
 
 def flush_held(param: torch.Tensor) -> None:

@@ -152,6 +152,13 @@ modules:
       muse_spark_norm_wgrad_accum: true
       grad_accum_batch_small: true
       muse_spark_router_bf16x3_gemm: true
+      # two micro-batches' gradients of a parameter added into main_grad in one pass (the dense weights, the LM
+      # head and the word embedding; the same additions and roundings in the same order), holding one more BF16
+      # gradient of them. With the gradient-buffer ownership switch (env above) the pass stores its sum, so
+      # those slices are neither cleared nor read. One GPU only: grad_accum_group is checked bit for bit at
+      # DP = EP = 1.
+      grad_accum_group: 2
+      grad_accum_first_write: true
 
       # Primus-Turbo: grouped GEMM experts and FlyDSL sliding-window attention; DeepEP has
       # nothing to dispatch at EP 1. turbo_sync_free_moe_stage stays 0 (the fused router

@@ -72,6 +72,7 @@ from __future__ import annotations
 import os
 from itertools import pairwise
 
+from primus.backends.megatron.core.fusions import grad_first_write
 from primus.backends.megatron.patches.turbo.utils import is_primus_turbo_can_patch
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
@@ -269,6 +270,8 @@ def _reset_complement(buffer) -> bool:
     from primus_turbo.pytorch.core import grad_ownership
 
     grad_ownership.note_skipped(key for _start, _end, key in slices)
+    # Primus-side writers that only add clear a slice left here before their first addition
+    grad_first_write.note_left(key for _start, _end, key in slices)
 
     if not _state["logged"]:
         skipped = sum(end - start for start, end, _key in slices)
@@ -334,6 +337,7 @@ def patch_grad_buffer_ownership(ctx: PatchContext) -> None:
     def zero_grad_buffer(self):
         seen = _state["seen"]
         if id(self) in seen or not seen:
+            grad_first_write.start_step()
             _state["owned"] = _rotate_ownership(
                 grad_ownership,
                 discard=_discard_ownership_for_step(args),

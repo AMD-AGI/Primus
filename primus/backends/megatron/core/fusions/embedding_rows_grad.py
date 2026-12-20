@@ -39,7 +39,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from primus.backends.megatron.core.fusions import bitwise_check
+from primus.backends.megatron.core.fusions import bitwise_check, grad_first_write
 
 _BLOCK = 1024
 
@@ -115,6 +115,9 @@ class _RowsGradEmbedding(torch.autograd.Function):
             )
 
             flush_held(weight)
+        # the rows are added: a buffer slice the ownership patch left uncleared (the dense gradient
+        # replaced it in the step before, grad_accum_first_write) is cleared first
+        grad_first_write.clear_if_left(weight.main_grad)
         add_embedding_grad_(weight.main_grad.view(weight.shape), grad_output.contiguous(), ids)
         weight.grad_added_to_main_grad = True
         # Megatron's convention for a gradient already in main_grad (TE's fused wgrad
