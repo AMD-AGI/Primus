@@ -37,7 +37,8 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     blocking copy for its zero accumulators, then the loss read). After each wait the host
 #     launches the following kernels onto an idle GPU. With the three settings the dispatcher
 #     skips that wait and training_log runs one step late from asynchronous copies: the same
-#     loss values, each step's log line one step later. MXFP8 sibling: 152.0 -> 143.9 ms.
+#     loss values, each step's log line one step later: ~175 -> 173 ms (the MXFP8 sibling:
+#     ~152 -> 144 ms).
 #   - turbo_grouped_gemm_wgrad_accum_fusion: true: the expert wgrads add straight into the
 #     fp32 main_grad (FlyDSL beta = 1 epilogue; needs a Primus-Turbo build that has it):
 #     ~252 -> 247 ms. gradient_accumulation_fusion stays false, so the dense / head wgrads
