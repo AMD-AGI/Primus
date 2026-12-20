@@ -36,6 +36,15 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     ~252 -> 247 ms. gradient_accumulation_fusion stays false, so the dense / head wgrads
 #     keep the separate add: hipBLASLt's bf16 -> fp32 wgrad on gfx1250 is ~3.5x slower than
 #     its bf16 -> bf16 one (+45 ms per step with it on).
+#   - env PRIMUS_TURBO_GRAD_OWNERSHIP, PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT and
+#     PRIMUS_TURBO_WGRAD_ACCUM_MERGE: 2: one expert wgrad per layer and step instead of one per
+#     micro-batch. The operands of the first micro-batch are held (~1.3 GiB per layer, ~1.0 GiB
+#     with MXFP8) and contracted together with the second one's; that write stores the fp32
+#     main_grad instead of adding to it, and the slices it replaces are not cleared before the
+#     step: about -9 ms per step (MXFP8 sibling: about -10 ms). The two micro-batches are
+#     summed inside one GEMM, so the loss differs in its last digits from the per-micro-batch
+#     sum. Needs a Primus-Turbo with the merged wgrad and the gfx1250 first-write stores; an
+#     older one ignores the three switches.
 #
 # Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
@@ -45,6 +54,9 @@ env:
   PRIMUS_FUSED_ADAM_CLIP: "1"
   PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
   PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
+  PRIMUS_TURBO_GRAD_OWNERSHIP: "1"
+  PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: "1"
+  PRIMUS_TURBO_WGRAD_ACCUM_MERGE: "2"
 
 modules:
   pre_trainer:
