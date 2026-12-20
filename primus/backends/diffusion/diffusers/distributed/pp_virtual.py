@@ -50,10 +50,15 @@ experts' weight gradient in the W step, see ``wgrad_store.py``, and is refused w
 ``reshard_root_after_forward: true`` in every ``overlap`` mode (torch's I / W split reads a stage's parameters before FSDP2 re-gathers
 them, so the weight half of a resharded unit, or of a chunk root, which each chunk is, runs on sharded parameters and the gradients are
 lost or wrong; a value the perf policy resolved is refused when the engine builds the schedule).
-Compile works with the interleaved 1F1B (``schedule: 1f1b``): the schedule runs one full backward per micro-batch, so a compiled
-block's backward runs once, and the chunks share one compile cache per block class. ``zbv`` and ``dualpipev`` refuse compile (their
-input / weight backward split would run a compiled block's backward node twice). Context and tensor parallelism, quantization, LoRA
-and the other refusals of ``pp.validate_pp`` hold as they do for one stage per rank.
+Compile works with all three schedules. The interleaved 1F1B (``schedule: 1f1b``) runs one full backward per micro-batch, so a
+compiled block's backward runs once, and the chunks share one compile cache per block class. ``zbv`` and ``dualpipev`` would run a
+compiled block's backward node twice with torch's input / weight backward split, so with compile their stages are always built with the
+deferred-weight-gradient stage of ``wgrad_store.py`` (the store is empty without ``defer_wgrad``): every backward is one full backward and
+the W action runs only the deferred tasks. ``zbv`` with compile needs ``defer_wgrad: true`` (without it every W step would be empty and the
+zero-bubble V would keep its bubbles: refused at setup); ``dualpipev`` needs nothing, the overlap is its gain. A compiled
+``overlap: threaded`` DualPipeV runs its first schedule step with the sequential ``OVERLAP_F_B`` so every compile (dynamo on the first
+forward, AOTAutograd on the first backward) happens on the schedule thread; the threaded overlap applies from step 2. Context and tensor
+parallelism, quantization, LoRA and the other refusals of ``pp.validate_pp`` hold as they do for one stage per rank.
 """
 
 from __future__ import annotations
@@ -94,6 +99,13 @@ PLACEMENT = "looped"  #: stage ``s`` lives on rank ``s % pp_size`` (torch's defa
 V_PLACEMENT = "v"  #: stages ``r`` and ``2 * pp_size - 1 - r`` on rank ``r`` (torch's ``style="v"``): ``schedule: zbv / dualpipev``
 #: the layout keys that fix or weigh a stage: not supported yet with two chunks per rank
 FIXED_LAYOUT_KEYS = ("split", "first_stage_blocks", "last_stage_blocks", "prologue_cost", "epilogue_cost")
+
+
+def compile_enabled() -> bool:
+    """Per-block compile is on for this run (``primus_diffusion_compile.enable``, as resolved)."""
+    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+
+    return CompileConfig.from_options().enable
 
 
 # --------------------------------------------------------------------------------------------- placement
@@ -231,15 +243,16 @@ def _validate_v_schedule(pp: int, cfg: PpConfig, grad_accum: int) -> None:
             f"{what} is refused with {AC_KEY}: true (TorchTitan refuses expert parallelism with DualPipeV and activation "
             "checkpointing; the zero-bubble V is held to the same rule in this version): leave activation checkpointing off"
         )
-    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
-    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
+    if cfg.schedule == "zbv" and not cfg.defer_wgrad and compile_enabled():
+        from primus.backends.diffusion.diffusers.compile.config import (
+            SECTION as COMPILE,
+        )
 
-    if CompileConfig.from_options().enable:
         raise ValueError(
-            f"{what} is refused with {COMPILE}.enable: true: a compiled block's backward is one autograd node that torch's "
-            "input / weight backward split cannot divide (it would run the whole backward twice), and compile with the "
-            f"zero-bubble V and DualPipeV is not validated yet (use {SECTION}.schedule: 1f1b, with or without "
-            f"{SECTION}.virtual_stages: 2, or leave compile off)"
+            f"{what} is refused with {COMPILE}.enable: true without {SECTION}.defer_wgrad: true: a compiled block's backward is "
+            "one autograd node that torch's input / weight split cannot divide, so every weight gradient is computed in the input "
+            "step and the W steps would be empty (the zero-bubble V would keep its bubbles). Use schedule: dualpipev or "
+            "schedule: 1f1b with virtual_stages: 2, or leave compile off"
         )
     grouped = options.string(EXPERT_BACKEND_KEY, "").lower() == "grouped_mm"
     if grouped and not cfg.defer_wgrad:
@@ -402,6 +415,8 @@ class VirtualPipelineEngine(PipelineEngine):
     """``PipelineEngine`` for ``virtual_stages: 2``: the chunks of this rank run under torch's ``ScheduleInterleaved1F1B``,
     ``ScheduleZBVZeroBubble`` or ``ScheduleDualPipeV``. See the module docstring."""
 
+    _overlap_registered = False  #: the threaded ``OVERLAP_F_B`` callback is registered on the schedule
+
     @property
     def _placement(self) -> str:
         return placement(self.pp_config.schedule)
@@ -453,6 +468,10 @@ class VirtualPipelineEngine(PipelineEngine):
 
     # ------------------------------------------------------------------ the step
     def _run_schedule(self, micros) -> Dict[str, Any]:
+        if self._schedule is not None:
+            self._register_overlap(
+                self._schedule
+            )  # a compiled run's second step: the threaded overlap starts here
         try:
             result = super()._run_schedule(micros)
             for store in getattr(self, "_wgrad_stores", ()):
@@ -483,9 +502,29 @@ class VirtualPipelineEngine(PipelineEngine):
         """The DualPipeV step runs its ``OVERLAP_F_B`` actions on two threads (``primus_diffusion_pp.overlap: threaded``)."""
         return self.pp_config.schedule == "dualpipev" and self.pp_config.overlap == "threaded"
 
+    def _first_step_sequential(self) -> bool:
+        """The first schedule step of a compiled threaded DualPipeV runs its ``OVERLAP_F_B`` actions one after the other, as
+        ``overlap: sequential`` does. Dynamo compiles a block on its first forward and AOTAutograd compiles its backward lazily, on the
+        first backward, and neither compile is made safe for a second thread running the other half of an overlapped pair (the lazy
+        backward compile takes no lock). Every compile therefore happens on the schedule thread; the threaded overlap applies from step 2.
+        """
+        return self._threaded() and self._schedule_steps == 0 and compile_enabled()
+
+    def _register_overlap(self, schedule) -> None:
+        """Register the threaded ``OVERLAP_F_B`` callback (once), except while the first compiled step must run sequentially."""
+        if self._overlap_registered or not self._threaded() or self._first_step_sequential():
+            return
+        from torch.distributed.pipelining.schedules import OVERLAP_F_B
+
+        from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
+            overlap_callback,
+        )
+
+        schedule.register_custom_function(OVERLAP_F_B, overlap_callback)
+        self._overlap_registered = True
+
     def _build_schedule(self, micro, pm, ranks):
         from torch.distributed.pipelining import PipelineStage
-        from torch.distributed.pipelining.schedules import OVERLAP_F_B
 
         if self.pp_config.stage_metadata != "static":
             raise ValueError(
@@ -498,8 +537,10 @@ class VirtualPipelineEngine(PipelineEngine):
         device = torch.device(self.config.device)
         n = pm.dims.pp * self.pp_config.virtual_stages
         meta = self._static_chunk_metadata(micro, pm, ranks, device, n)
-        if self.pp_config.defer_wgrad:
-            # the experts' weight gradient is computed in the W step: one store per chunk, the stage takes its tasks (``wgrad_store.py``)
+        if self.pp_config.defer_wgrad or (self.pp_config.schedule in V_SCHEDULES and compile_enabled()):
+            # the experts' weight gradient is computed in the W step: one store per chunk, the stage takes its tasks (``wgrad_store.py``).
+            # With compile the stage is built for every V schedule, with or without deferred experts: its ``dw_builder`` makes every
+            # backward one full backward (a compiled block's backward node runs once) and the store of a run without grouped_mm is empty
             from primus.backends.diffusion.diffusers.distributed.wgrad_store import (
                 attach_wgrad_store,
                 wgrad_stage_class,
@@ -521,17 +562,13 @@ class VirtualPipelineEngine(PipelineEngine):
         schedule = self._schedule_class()(
             stages, self._microbatches, loss_fn=self._loss_closure, scale_grads=True
         )
-        if self._threaded():
-            from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
-                overlap_callback,
-            )
-
-            schedule.register_custom_function(OVERLAP_F_B, overlap_callback)
+        self._register_overlap(schedule)
         return schedule
 
     def _schedule_scope(self):
-        """The threaded overlap's hooks are in the graph for the duration of the schedule step only."""
-        if not self._threaded():
+        """The threaded overlap's hooks are in the graph for the duration of the schedule step only (not in a compiled run's first,
+        sequential step)."""
+        if not self._threaded() or self._first_step_sequential():
             return super()._schedule_scope()
         from primus.backends.diffusion.diffusers.distributed.pp_overlap import (
             COORDINATOR,
