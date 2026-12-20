@@ -152,10 +152,10 @@ def test_ep_accepts_the_plain_request(fresh_options):
     _validate()
 
 
-def test_ep_refuses_explicit_compile(fresh_options):
+def test_ep_accepts_explicit_compile(fresh_options):
+    """Compile with the MoE layers run eagerly (``test_moe_compile_unit.py``): the setup refusal is gone."""
     _load(primus_diffusion_compile={"enable": True})
-    with pytest.raises(ValueError, match="compile"):
-        _validate()
+    _validate()
 
 
 def test_ep_refuses_validation_sampling(fresh_options):

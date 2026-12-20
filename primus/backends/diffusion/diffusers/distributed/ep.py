@@ -80,7 +80,7 @@ FSDP hook wraps each experts module as its own FSDP unit over ``ep_shard`` befor
 
 Refusals (``validate_ep``, at setup, one test each): a model without ``Capabilities.ep`` (the registry), context
 parallelism (expert-choice only), HSDP (``dp_replicate > 1``), ``ddp`` / ``zero1`` sharding, quantization, LoRA, any objective but ``flow_matching``,
-explicit compile, in-loop validation sampling (sampling runs the whole model on one rank, and the experts need every EP
+in-loop validation sampling (sampling runs the whole model on one rank, and the experts need every EP
 rank), ``keep_*`` selective AC, ``optimizer.impl: fused`` (DTensor parameters),
 an explicit folded clip, ``drop_last: false`` and a data index with several latent shapes (the equal-split contract: every EP
 rank runs the same local batch shape; a first-call check agrees on it as the belt), ``expert_backend`` other than ``bmm`` with expert-choice routing.
@@ -102,11 +102,17 @@ a model that declares ``Capabilities(ep_routers=("token_choice",))`` (the regist
 ``ep_size``). All refusals above apply to it unchanged. ``aux_loss_coeff`` / ``bias_update_factor`` / ``expert_backend: loop`` are
 refused with ``router: expert_choice``; ``expert_backend`` defaults to ``loop`` with it and ``bmm`` is refused. Its one host sync (the
 per-layer counts) is confined to that mode. At ``ep_size`` 1 ``validate_token_choice`` refuses what is not validated (non-flow_matching
-objectives, compile, selective AC) and the perf policy pins sync-free / compile / the folded clip off (``Facts.token_choice``).
+objectives, selective AC) and the perf policy pins sync-free / compile / the folded clip off (``Facts.token_choice``).
 **Notes:** the local safetensors fast path bypasses diffusers' key conversions and ``_keep_in_fp32_modules`` (strict
 key / shape check), and ``local_experts`` patches ``SwiGLUExperts.__init__`` class-wide (not thread-safe); the AC recompute of a token-choice
 block re-issues its count all-to-all and ``.tolist()`` (correct, symmetric; replaying the split lists is a possible optimisation, needs a
 GPU collective count).
+
+**Compile.** An explicit ``primus_diffusion_compile.enable: true`` is accepted (the performance policy keeps the default off for ``ep_size > 1`` and
+token choice). Each MoE layer of the model's ``ep_plan()`` runs eagerly behind one deliberate graph break (``compile/hook.py``: ``run_eagerly``): its
+dispatch reads the expert token counts on the host, which a graph must not see; the blocks compile with ``fullgraph: false`` and an explicit
+``fullgraph: true`` is refused at setup. The all-to-alls, the hook points of the threaded DualPipeV overlap and the deferred expert weight gradient all
+sit inside the eager layer.
 
 **Grouped GEMM experts.** ``primus_diffusion_moe.expert_backend: grouped_mm`` (token-choice only, any ``ep_size`` including 1) runs the
 expert GEMMs through Primus-Turbo's public ``grouped_gemm`` (``ep_token_choice.experts_grouped_mm``). ``validate_expert_backend`` refuses it at
@@ -316,14 +322,6 @@ def validate_ep(
             f"{where} is refused with the {objective!r} objective: only flow_matching is validated with the expert "
             "all-to-all (dpo runs several forwards before one backward; others are not validated)"
         )
-    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
-    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
-
-    if CompileConfig.from_options().enable:
-        raise ValueError(
-            f"{where} is refused with {COMPILE}.enable: true: the expert all-to-all and DTensor weights are not "
-            "validated under compile (the performance default is pinned off with EP)"
-        )
     if (options.integer("primus_diffusion_validation.every_n_steps", 0) or 0) > 0:
         raise ValueError(
             f"{where} is refused with in-loop validation sampling (primus_diffusion_validation.every_n_steps): "
@@ -362,20 +360,12 @@ def validate_token_choice(objective: str = "flow_matching") -> None:
     """The refusals of ``primus_diffusion_moe.router: token_choice`` that do not depend on ``ep_size`` (``validate_ep`` covers the rest at
     ``ep_size > 1``; it calls nothing here). Token-choice at ``ep_size`` 1 has the same data-dependent dispatch (a ``.tolist()`` per layer
     for the ``loop`` backend), the router replay under activation checkpointing and the ``_current_graph_task_id`` recompute detection,
-    none of which is validated with compile, a multi-forward objective or selective AC (the sync-free loop is refused by the perf
+    none of which is validated with a multi-forward objective or selective AC (the sync-free loop is refused by the perf
     policy: ``perf.policy.Facts.token_choice``)."""
     where = f"{SECTION}.router: token_choice"
     if objective != "flow_matching":
         raise ValueError(
             f"{where} is refused with the {objective!r} objective: only flow_matching (one forward per backward) is validated"
-        )
-    from primus.backends.diffusion.diffusers.compile.config import SECTION as COMPILE
-    from primus.backends.diffusion.diffusers.compile.config import CompileConfig
-
-    if CompileConfig.from_options().enable:
-        raise ValueError(
-            f"{where} is refused with {COMPILE}.enable: true: the dispatch (.tolist(), the recompute detection) is not "
-            "validated under compile"
         )
     from primus.backends.diffusion.diffusers.distributed import selective_ac
 
