@@ -108,25 +108,27 @@ stage as its root. The global gradient norm is the all-reduce over the PP group 
 micro-batch; this costs memory (the stage's unsharded parameters and fp32 gradients stay resident through the step).
 Activation checkpointing is expected to be needed for Wan 14B.
 
-**Compile.** `primus_diffusion_compile.enable: true` is accepted with `schedule: 1f1b`, `gpipe` and the interleaved 1F1B
-(`virtual_stages: 2`; CPU-tested on the tiny Wan only; a model with MoE layers, such as Nucleus with the expert-choice router at
-`ep_size: 1`, is accepted but untested under compile, with or without PP): each transformer block of a stage (of a chunk, with two
-chunks per rank) is compiled in place after FSDP2 wraps it, as without PP, and `fullgraph: true` stays the default, so a graph break
-raises. The dry run that fixes the stage metadata of the first step (`stage_metadata: static`) runs eagerly
-(`torch.compiler.set_stance("force_eager")`), so it builds no graph of its own. Rank 0 logs the dynamo graph count after step 1 and
-after step 2 with the number of graph breaks: one graph per compiled block class is expected, and a rise between the two is a
-recompile. The first step compiles the stages one after the other (a stage waits in point-to-point for the previous stage's compile,
-and the first backwards wait in reverse order), so it is slow, and with `max-autotune-no-cudagraphs` at a real size it can reach the
-collective timeout: raise it for that step if it does. **The performance policy still pins the compile default off under PP**
-(`perf.policy.COMPILE_PP_DEFAULT_ON` is `False`): a pipeline run compiles only with an explicit
-`primus_diffusion_compile.enable: true`, and the default stays off until a compile on/off step-time check at a real size has passed.
-What stays refused with compile on: a CUDA-graph mode or backend (`primus_diffusion_compile.mode: reduce-overhead` or
+**Compile.** `primus_diffusion_compile.enable: true` is accepted with `schedule: 1f1b`, `gpipe`, the interleaved 1F1B
+(`virtual_stages: 2`), `dualpipev` and `zbv` with `defer_wgrad: true` (CPU-tested on the tiny Wan and the tiny Nucleus; see "Zero-bubble V
+and DualPipeV" for the last two): each transformer block of a stage (of a chunk, with two chunks per rank) is compiled in place after
+FSDP2 wraps it, as without PP, and `fullgraph: true` stays the default for a dense model, so a graph break raises. A model with MoE layers
+(Nucleus with token-choice or expert-choice routing, with or without expert parallelism) compiles with each MoE layer run eagerly: its
+dispatch reads the expert token counts on the host, so each MoE block is two graphs around one deliberate graph break, and
+`fullgraph: true` is refused for such a model (see the expert-parallel guide). The dry run that fixes the stage metadata of the first step
+(`stage_metadata: static`) runs eagerly (`torch.compiler.set_stance("force_eager")`), so it builds no graph of its own. Rank 0 logs the
+dynamo graph count after step 1 and after step 2 with the number of graph breaks: one graph per compiled block class is expected (a MoE
+block's two, one break), and a rise between the two is a recompile. The first step compiles the stages one after the other (a stage waits in
+point-to-point for the previous stage's compile, and the first backwards wait in reverse order), so it is slow, and with
+`max-autotune-no-cudagraphs` at a real size it can reach the collective timeout: raise it for that step if it does. **The performance
+policy still pins the compile default off under PP** (`perf.policy.COMPILE_PP_DEFAULT_ON` is `False`): a pipeline run compiles only with an
+explicit `primus_diffusion_compile.enable: true`, and the default stays off until a compile on/off step-time check at a real size has
+passed. What stays refused with compile on: a CUDA-graph mode or backend (`primus_diffusion_compile.mode: reduce-overhead` or
 `max-autotune`, or `backend: cudagraphs`; use `default` or `max-autotune-no-cudagraphs` with the `inductor` backend, because a replay
 reuses an output pool while the pipeline still holds the outputs of earlier micro-batches), `stage_metadata: dynamic` (torch would
-compile every block inside the first step's metadata exchange, which is not validated; the default `static` runs it eagerly), the
-`zbv` and `dualpipev` schedules (torch's input / weight backward split cannot divide the one autograd node of a compiled block's
-backward, and compile with those schedules is not validated), the slice run, quantized linears and the fp8 attention backend, and the
-refusals the compile option already has without PP (context parallelism among them). A model with MoE layers compiles with each MoE layer run eagerly (see the expert-parallel guide).
+compile every block inside the first step's metadata exchange, which is not validated; the default `static` runs it eagerly), `zbv`
+without `primus_diffusion_pp.defer_wgrad: true` (torch's input / weight backward split cannot divide the one autograd node of a compiled
+block's backward, so every weight gradient would be computed in the input step and the W steps would be empty), the slice run, quantized
+linears and the fp8 attention backend, and the refusals the compile option already has without PP (context parallelism among them).
 
 ## The slice runner (one virtual rank on one node)
 
@@ -322,8 +324,14 @@ in every `overlap` mode (torch's input / weight backward split reads a stage's p
 half of a resharded unit, or of a chunk root, which each chunk is, runs on sharded parameters and their gradients are lost or wrong:
 `zbv` leaves a stage without gradients, `dualpipev` gives every parameter a wrong one; the interleaved 1F1B, whose backward is whole,
 takes both; setup sees an explicit true, a value the policy resolves to true is refused when the schedule is built, an unset root value
-follows `reshard_after_forward` and `zero2` never reshards). Compile (`primus_diffusion_compile.enable: true`), context and tensor parallelism, quantized linears, LoRA, checkpoints and exports and the recording
-keys are refused as for two chunks (compile is refused because torch's input / weight split would run a compiled block's backward node twice).
+follows `reshard_after_forward` and `zero2` never reshards). Context and tensor parallelism, quantized linears, LoRA, checkpoints and exports and the recording keys are refused as for two chunks.
+Compile (`primus_diffusion_compile.enable: true`) is accepted for `dualpipev`, and for `zbv` only with `defer_wgrad: true`. Torch's input /
+weight split would run a compiled block's backward node twice, so with compile both schedules build each stage with the deferred-weight-gradient
+stage (the store is empty without `defer_wgrad`): every backward is one full backward, a compiled backward graph runs once per micro-batch, and the
+W action runs only the deferred expert tasks. `zbv` without `defer_wgrad` is refused (every W step would be empty: the zero-bubble V would keep
+its bubbles); use `dualpipev` (the overlap is its gain), or the interleaved 1F1B, or leave compile off. With `overlap: threaded` the first
+schedule step runs its `OVERLAP_F_B` actions sequentially, so every compile (dynamo on the first forward, AOTAutograd on the first backward)
+happens on the schedule thread; the threaded overlap applies from step 2.
 
 CPU evidence (gloo, fp32, `test_pp_dualpipev_unit.py`, `test_pp_dualpipev_cpu.py`): against the one-chunk 1F1B engine on the same
 seeded model and data, tiny Wan (`pp_size` 2 and 4) and tiny Nucleus with the token-choice and expert-choice routers (EP 2, a MoE
@@ -448,7 +456,7 @@ measured for it. What the comparison covers is in the Evidence table (one node, 
 ## Refusals (at setup)
 
 A model without the `pp` capability, context parallelism, tensor parallelism, `sharding: ddp` or `zero1`, quantized linears or the
-fp8 attention backend, LoRA, the `dpo` objective, explicit `primus_diffusion_compile.enable: true` with the `zbv` / `dualpipev` schedules, the slice run or a CUDA-graph `primus_diffusion_compile.mode` or `backend: cudagraphs`, or `stage_metadata: dynamic` (the other compile runs are allowed: see "What a stage is"), in-loop validation sampling,
+fp8 attention backend, LoRA, the `dpo` objective, explicit `primus_diffusion_compile.enable: true` with `schedule: zbv` and no `defer_wgrad: true`, the slice run or a CUDA-graph `primus_diffusion_compile.mode` or `backend: cudagraphs`, or `stage_metadata: dynamic` (the other compile runs are allowed: see "What a stage is"), in-loop validation sampling,
 explicit sync-free or folded clipping, `keep_*` selective activation checkpointing,
 `data.source: online`, `primus_diffusion_data.drop_last: false`, `1f1b` with fewer micro-batches than stages, an impossible layout (see above), and what `virtual_stages: 2` and the `zbv` / `dualpipev` schedules do not take (see "Two chunks per rank" and "Zero-bubble V and DualPipeV"). The loop needs
 one latent shape per run (the stage metadata is fixed at the first step). Sampling, RL and frozen roles are not available under
@@ -476,6 +484,7 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Compiled pipeline against the compiled one-process gradient accumulation (tiny Wan; `aot_eager` and `inductor`, `fullgraph`, pp 2 and 4, GPipe, pp 2 x dp 2, a meta-device build, with and without a clip): step-0 loss and every gradient bitwise; clip norm, later losses and the parameters after three steps within 1e-6 (every loss and parameter bitwise without a clip; within 1e-5 of the tensor's scale with data parallel 2); one dynamo graph per block class in the pipeline and in the reference, flat over the steps, none from the stage-metadata dry run, no graph break | tested on CPU (gloo) |
 | Compiled interleaved 1F1B (`virtual_stages: 2`) against the compiled one-chunk engine (tiny Wan pp 2 and 4; `aot_eager` and `inductor`): action lists, step-0 loss and gradients bitwise, clip norm and parameters within 1e-6 (bitwise without a clip), one graph per block class in each run, flat, none from the dry run | tested on CPU (gloo) |
 | Compile with activation checkpointing when the backward runs on another thread (as the autograd engine's device thread does on a GPU), one-chunk and two-chunk engines: the graph count stays at one per block class | tested on CPU (gloo) |
-| Each compile refusal above with its message (`zbv` / `dualpipev`, a CUDA-graph mode or backend, dynamic stage metadata, the slice run, quantized linears), compile passing setup for `1f1b`, `gpipe` and the interleaved 1F1B, the policy pin with `COMPILE_PP_DEFAULT_ON` off and on | tested on CPU |
+| Compiled `dualpipev` (sequential and threaded; first threaded step sequential) and `zbv` with `defer_wgrad` against the compiled one-chunk engine (tiny Wan pp 2 and 4, `aot_eager` and `inductor`; tiny Nucleus token-choice and expert-choice EP 2, MoE layer eager): step-0 loss and every gradient bitwise, threaded equals sequential on every step, one graph per block class (a MoE block's two, one break), flat, none from the dry run; each compiled backward graph runs once per micro-batch (counting backend); deferred expert gradients pushed == ran; five seeded interleavings of the two threads with compile | tested on CPU (gloo) |
+| Each compile refusal above with its message (`zbv` without `defer_wgrad`, a CUDA-graph mode or backend, dynamic stage metadata, the slice run, quantized linears), compile passing setup for `1f1b`, `gpipe`, the interleaved 1F1B, `dualpipev` and `zbv` with `defer_wgrad`, the policy pin with `COMPILE_PP_DEFAULT_ON` off and on, the sequential first step | tested on CPU |
 | Compile under PP on GPU (Inductor): numerics against eager PP, recompile count with and without activation checkpointing, the interleaved schedule, step time; the performance-policy default under PP | GPU validation pending (no speedup is claimed) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
