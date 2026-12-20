@@ -16,11 +16,17 @@ host once per MoE layer until the GPU has run everything launched before it. The
 of the GPU, and the launch time of the kernels after each wait becomes GPU idle time.
 
 This patch wraps the installed ``_maybe_dtoh_and_synchronize``. At the D2H point it compares the dispatcher's
-attributes before and after the call: a copy is an attribute that held a device tensor and holds something else
-afterwards, or one newly set to a host tensor or numpy array; a returned ``tokens_per_expert`` that left the device
-counts too. A later sync point of the same dispatch skips ``d2h_event.synchronize()`` only when the D2H point copied
-nothing. Any copy -- EP or TP > 1, token dropping, router padding, an unfused permute, ``tokens_per_expert`` on the
-host -- keeps the wait. No tensor or kernel changes.
+attributes before and after the call: the D2H point copied nothing when every attribute is the object it was (the
+event it records aside), no tensor among them was written in place, and ``tokens_per_expert`` comes back as the
+object that went in. The next sync point skips ``d2h_event.synchronize()`` only then, and only once: a D2H point
+that copied and has not been waited for, or a sync point without a D2H point before it, keeps the wait. So does any
+copy -- EP or TP > 1, token dropping, router padding, an unfused permute, ``tokens_per_expert`` on the host. No
+tensor or kernel changes.
+
+The comparison sees what the D2H point leaves on the dispatcher, which is how Megatron's method and the one Primus
+installs for PrimusTurbo's grouped GEMM copy; ``test_moe_skip_idle_dtoh_sync.py`` runs both for every copy they
+make. A copy that leaves no such trace (into a container that is mutated in place, a numpy buffer, a module
+global) is not seen.
 
 Opt-in (default off):
 
@@ -29,40 +35,47 @@ Opt-in (default off):
 
 from __future__ import annotations
 
+import torch
+
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
 _PATCH_KEY = "megatron.moe_alltoall_skip_idle_dtoh_sync"
 _MISSING = object()
+_EVENT = "d2h_event"  # the D2H point records a new one in every dispatch
+# Set at a D2H point (did it, or an earlier one not yet waited for, copy?) and consumed by the next sync point.
+_COPIES = "_primus_dtoh_host_copies"
 
 
 def _enabled(ctx: PatchContext) -> bool:
     return bool(getattr(get_args(ctx), "moe_skip_idle_dtoh_sync", False))
 
 
-def _on_device(x) -> bool:
-    """A device tensor (anything with ``is_cuda`` True)."""
-    return getattr(x, "is_cuda", False) is True
+def _version(x):
+    """The in-place version counter of a tensor, None for anything else. A tensor without one (inference
+    mode) gets a value that equals nothing, so it counts as written."""
+    if not isinstance(x, torch.Tensor):
+        return None
+    try:
+        return x._version
+    except RuntimeError:
+        return object()
 
 
-def _on_host(x) -> bool:
-    """Host-side data a device copy could have produced: a CPU tensor (``is_cuda`` False) or a numpy array."""
-    return getattr(x, "is_cuda", None) is False or (
-        type(x).__name__ == "ndarray" and type(x).__module__ == "numpy"
-    )
+def snapshot(dispatcher) -> dict:
+    """Every attribute of the dispatcher with its in-place version, for ``copied_to_host``."""
+    return {name: (value, _version(value)) for name, value in vars(dispatcher).items()}
 
 
 def copied_to_host(before: dict, after: dict) -> bool:
-    """Whether the attribute snapshots ``before`` / ``after`` (``vars`` of the dispatcher around the D2H point)
-    show a device-to-host copy: a device tensor replaced by anything else, or an attribute newly set to host data.
-    """
+    """Whether the D2H point may have copied to the host: ``before`` is the ``snapshot`` taken before it, ``after``
+    the dispatcher's ``vars`` after it. Any attribute that is new, is another object than before or is a tensor
+    written in place counts; only the event the D2H point records may change."""
     for name, new in after.items():
-        old = before.get(name, _MISSING)
-        if new is old:
+        if name == _EVENT:
             continue
-        if _on_device(old) and not _on_device(new):
-            return True
-        if _on_host(new):
+        old, version = before.get(name, (_MISSING, None))
+        if new is not old or _version(new) != version:
             return True
     return False
 
@@ -76,16 +89,18 @@ def wrap_maybe_dtoh_and_synchronize(original):
     def _maybe_dtoh_and_synchronize(self, point, tokens_per_expert=None):
         if self.drop_and_pad:  # Megatron does neither copies nor a wait here
             return original(self, point, tokens_per_expert)
+        state = vars(self)
         if point == self.cuda_dtoh_point:
-            before = dict(vars(self))
+            before = snapshot(self)
             out = original(self, point, tokens_per_expert)
-            # When the sync point is this same point, the original has already waited (if it had to); a later
-            # sync point of this dispatch reads the flag below.
-            self._primus_dtoh_host_copies = copied_to_host(before, vars(self)) or (
-                _on_device(tokens_per_expert) and not _on_device(out)
-            )
+            copied = copied_to_host(before, state) or out is not tokens_per_expert
+            # The copies of an earlier D2H point that no sync point has waited for still need the wait.
+            state[_COPIES] = copied or state.get(_COPIES, False)
+            if point == self.cuda_sync_point:  # the original has waited already
+                del state[_COPIES]
             return out
-        if point == self.cuda_sync_point and getattr(self, "_primus_dtoh_host_copies", True) is False:
+        # One verdict serves one sync point: without a D2H point since the last one, wait.
+        if point == self.cuda_sync_point and state.pop(_COPIES, True) is False:
             if not _maybe_dtoh_and_synchronize.skipped:
                 log_rank_0(
                     f"[Patch:{_PATCH_KEY}] first skipped D2H event wait at {point}: nothing was copied "

@@ -206,12 +206,24 @@ def test_host_copies_keep_the_wait(primus_dtoh, kw, point):
     assert any(isinstance(v, tuple) and v[0] == "host" for v in state(wrapped).values())
 
 
-def _copying(attr, value_of):
-    """A D2H point that copies one more attribute than today's Megatron, then records the event."""
+@pytest.mark.parametrize("kw", [dict(ep_tp=True), dict(permute_fusion=False), dict(dropping=True)])
+@pytest.mark.parametrize("impl", ["megatron", "primus"])
+def test_every_copy_of_both_d2h_methods_is_seen(request, impl, kw):
+    """The detection reads what the D2H point leaves on the dispatcher: a method that copies in another way
+    (in place, into a container) fails here."""
+    method = UPSTREAM if impl == "megatron" else request.getfixturevalue("primus_dtoh")
+    d = dispatcher(**kw)
+    before = skip.snapshot(d)
+    method(d, d.cuda_dtoh_point, None)  # no tokens_per_expert: the attributes alone show the copy
+    assert skip.copied_to_host(before, vars(d))
+
+
+def _copying(copy):
+    """A D2H point that copies in another way than today's Megatron, then records the event."""
 
     def method(self, point, tokens_per_expert=None):
         if point == self.cuda_dtoh_point:
-            setattr(self, attr, value_of(self))
+            copy(self)
             self.d2h_event = self.cuda_dtoh_stream.record_event()
         if point == self.cuda_sync_point:
             self.d2h_event.synchronize()
@@ -221,33 +233,40 @@ def _copying(attr, value_of):
 
 
 @pytest.mark.parametrize(
-    "attr,value_of",
+    "copy",
     [
-        ("routing_map", lambda d: Host(d.routing_map)),  # a device attribute replaced by its host copy
-        (
-            "expert_offsets_cpu",
-            lambda d: np.zeros(4, dtype=np.int64),
-        ),  # a new attribute holding a numpy array
-        ("splits_host", lambda d: torch.zeros(4)),  # a new attribute holding a CPU tensor
+        lambda d: setattr(d, "routing_map", Host(d.routing_map)),
+        lambda d: setattr(d, "expert_offsets_cpu", np.zeros(4, dtype=np.int64)),
+        lambda d: setattr(d, "splits_host", [torch.zeros(4)]),
+        lambda d: d.host_buf.copy_(torch.ones(4)),
+        lambda d: d.host_buf.__setitem__(0, 42),
+    ],
+    ids=[
+        "host-copy-of-a-device-attribute",
+        "new-numpy-array",
+        "new-list",
+        "copy-into-a-buffer",
+        "one-element",
     ],
 )
-def test_any_new_host_copy_keeps_the_wait(attr, value_of):
-    """Detection is over every dispatcher attribute, not a list of today's names."""
-    _, waits = run_dispatch(dispatcher(), skip.wrap_maybe_dtoh_and_synchronize(_copying(attr, value_of)))
+def test_any_trace_of_a_copy_keeps_the_wait(copy):
+    """Detection is over every dispatcher attribute, not a list of today's names, and sees a write into a
+    preallocated host tensor."""
+    d = dispatcher()
+    d.host_buf = torch.zeros(4)
+    _, waits = run_dispatch(d, skip.wrap_maybe_dtoh_and_synchronize(_copying(copy)))
     assert waits == 1
 
 
-def test_copied_to_host_snapshot_rules():
-    dev, cpu = Dev("x"), torch.zeros(2)
-    assert not skip.copied_to_host(
-        {"a": dev, "e": object()}, {"a": dev, "e": object()}
-    )  # new non-data object
-    assert not skip.copied_to_host({"a": dev}, {"a": Dev("y")})  # device -> device
-    assert not skip.copied_to_host({"n": 3}, {"n": 3, "m": None})
-    assert skip.copied_to_host({"a": dev}, {"a": 7})  # device -> anything else
-    assert skip.copied_to_host({"a": None}, {"a": cpu})
-    assert skip.copied_to_host({}, {"a": np.arange(3)})
-    assert not skip.copied_to_host({"a": cpu}, {"a": cpu})  # unchanged host data
+def test_copied_to_host_rules():
+    d = SimpleNamespace(a=Dev("x"), n=3, host=torch.zeros(2), d2h_event=object())
+    before = skip.snapshot(d)
+    d.d2h_event = object()
+    assert not skip.copied_to_host(before, vars(d))  # only the recorded event changed
+    for change in (dict(a=Dev("y")), dict(a=7), dict(n=4), dict(m=None)):  # rebound or new: anything counts
+        assert skip.copied_to_host(before, {**vars(d), **change})
+    d.host[0] = 42
+    assert skip.copied_to_host(before, vars(d))  # a tensor written in place
 
 
 def test_drop_and_pad_passes_through(primus_dtoh):
@@ -269,12 +288,30 @@ def test_flag_is_per_dispatch(primus_dtoh):
     assert run_dispatch(d, method)[1] == 0
 
 
+def test_copies_keep_the_wait_until_a_sync_point_has_waited(primus_dtoh):
+    """Two dispatches interleaved on one dispatcher: the copies of the first D2H point are not forgotten when
+    the second one copies nothing."""
+    method = skip.wrap_maybe_dtoh_and_synchronize(primus_dtoh)
+    d, tpe = dispatcher(), Dev("tokens_per_expert")
+    d.config.moe_permute_fusion = False  # this D2H point copies the per-expert counts
+    method(d, d.cuda_dtoh_point, tpe)
+    d.config.moe_permute_fusion = True  # ... and this one nothing
+    method(d, d.cuda_dtoh_point, tpe)
+    method(d, d.cuda_sync_point, tpe)
+    assert d.cuda_dtoh_stream.event.waits == 1
+
+
 def test_sync_point_without_a_dtoh_record_waits(primus_dtoh):
-    """No flag yet (sync point reached without the D2H point of this object): Megatron's behaviour."""
+    """No verdict (a sync point reached without the D2H point before it, also right after a skipped wait):
+    Megatron's behaviour."""
+    method = skip.wrap_maybe_dtoh_and_synchronize(primus_dtoh)
     d = dispatcher()
     d.d2h_event = d.cuda_dtoh_stream.record_event()
-    skip.wrap_maybe_dtoh_and_synchronize(primus_dtoh)(d, "before_finish", Dev("t"))
+    method(d, "before_finish", Dev("t"))
     assert d.cuda_dtoh_stream.event.waits == 1
+    assert run_dispatch(d, method)[1] == 1  # an idle dispatch: its wait is skipped ...
+    method(d, "before_finish", Dev("t"))  # ... and its verdict is used up
+    assert d.cuda_dtoh_stream.event.waits == 2
 
 
 def test_patch_wraps_the_installed_method_once(primus_dtoh):
