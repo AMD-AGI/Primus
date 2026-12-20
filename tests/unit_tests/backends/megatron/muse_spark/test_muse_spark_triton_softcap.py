@@ -45,10 +45,14 @@ def _logits(rows, vocab, seed=0):
 
 
 def _softcap_grad_formula(x, g):
-    """The eager soft-cap's gradient, each autograd step rounded to bf16 (aten.tanh_backward rounds 1 - t^2)."""
+    """The eager soft-cap's gradient, each autograd step rounded to bf16 (1 - t^2 too where the installed
+    aten.tanh_backward rounds it)."""
     r = lambda t: t.bfloat16().float()  # noqa: E731
     t3 = r(torch.tanh(r(r(x.float() * MULT) / CAP)))
-    g2 = r(r(g.float() * CAP) * r(1 - t3 * t3))
+    sech2 = 1 - t3 * t3
+    if sk.tanh_backward_rounds_sech2(DEV):
+        sech2 = r(sech2)
+    g2 = r(r(g.float() * CAP) * sech2)
     return r(r(g2 / CAP) * MULT).bfloat16()
 
 
@@ -72,6 +76,16 @@ def test_fused_softcap_is_bitwise_the_eager_ops(vocab):
         # eager autograd only where its tanh_backward is right (see sk.CHECK_BLOCK)
         zb.backward(g)
         assert torch.equal(a.grad, b.grad)
+
+
+@pytest.mark.parametrize("rounds", [False, True])
+def test_fused_softcap_backward_follows_either_tanh_backward_rounding(monkeypatch, rounds):
+    monkeypatch.setattr(sk, "_ROUND_SECH2", rounds)
+    x = _logits(64, 5000)
+    a = x.clone().requires_grad_()
+    g = torch.randn_like(x.float()).bfloat16()
+    sk.fused_softcap(a, MULT, CAP).backward(g)
+    assert torch.equal(a.grad, _softcap_grad_formula(x, g))
 
 
 @pytest.mark.parametrize("round_once", [False, True])
