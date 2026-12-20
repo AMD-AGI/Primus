@@ -13,9 +13,9 @@ import torch
 
 pytest.importorskip("triton")
 
+from primus.backends.megatron.core.fusions import bitwise_check  # noqa: E402
+from primus.backends.megatron.core.fusions import grad_first_write as gfw  # noqa: E402
 from primus.backends.megatron.core.fusions import (  # noqa: E402
-    bitwise_check,
-    grad_first_write as gfw,
     grouped_grad_accum as gga,
 )
 
@@ -124,9 +124,7 @@ def test_clear_if_left_only_touches_a_left_slice_nothing_replaced(ownership):
 
 
 def test_hook_reports_additions_it_does_not_make(ownership):
-    from primus.backends.megatron.patches.grouped_grad_accum_patches import (
-        _other_write,
-    )
+    from primus.backends.megatron.patches.grouped_grad_accum_patches import _other_write
 
     def param(grad_added):
         p = SimpleNamespace(main_grad=_stale(torch.float32), grad_added_to_main_grad=grad_added)
