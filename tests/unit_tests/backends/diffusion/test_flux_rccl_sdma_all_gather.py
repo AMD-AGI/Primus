@@ -210,6 +210,7 @@ def test_rccl_all_gather_runs_on_its_own_group(monkeypatch):
     monkeypatch.setattr(_fsdp_collectives, "SymmMemAllGather", FakeSymmMemAllGather, raising=False)
     # The cache lives in the common module that the trainer imports these names from.
     monkeypatch.setattr(copy_engine_gather, "_RCCL_SDMA_ALL_GATHER_CLS", None)
+    monkeypatch.setattr(copy_engine_gather, "_on_default_stream", lambda: False)
     comm = fsdp2._rccl_sdma_all_gather("twin")
     comm("out", "in", "fsdp-mesh-group", True)
     assert calls == [("twin", True)]
@@ -310,3 +311,73 @@ def test_sdma_fallback_warns_once_per_reason(monkeypatch):
         "SDMA all-gather is using torch.distributed.all_gather_into_tensor: no symmetric memory",
         "SDMA all-gather is using torch.distributed.all_gather_into_tensor: no group name",
     ]
+
+
+class _Stream:
+    def __init__(self, handle):
+        self.cuda_stream = handle
+
+
+@pytest.mark.parametrize("handle,expected", [(0, True), (94_000_000, False)])
+def test_default_stream_is_the_null_stream(monkeypatch, handle, expected):
+    monkeypatch.setattr(copy_engine_gather.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(copy_engine_gather.torch.cuda, "current_stream", lambda: _Stream(handle))
+    assert copy_engine_gather._on_default_stream() is expected
+
+
+def test_no_gpu_is_not_the_default_stream(monkeypatch):
+    monkeypatch.setattr(copy_engine_gather.torch.cuda, "is_available", lambda: False)
+    assert copy_engine_gather._on_default_stream() is False
+
+
+@pytest.mark.parametrize("impl", ["symm", "copy"])
+def test_gather_on_the_default_stream_falls_back_to_the_standard_all_gather_and_logs_once(
+    monkeypatch, caplog, impl
+):
+    standard, copy_calls, symm_calls = [], [], []
+
+    class FakeSymmMemAllGather:
+        def __init__(self, group, backend):
+            self._group = group
+
+        def __call__(self, output_tensor, input_tensor, group, async_op=False):
+            symm_calls.append((group, async_op))
+
+    class FakeHandle:
+        def wait(self):
+            pass
+
+    monkeypatch.setattr(_fsdp_collectives, "SymmMemAllGather", FakeSymmMemAllGather, raising=False)
+    monkeypatch.setattr(copy_engine_gather, "_RCCL_SDMA_ALL_GATHER_CLS", None)
+    monkeypatch.setattr(copy_engine_gather, "_DEFAULT_STREAM_FALLBACK_LOGGED", False)
+    monkeypatch.setattr(
+        copy_engine_gather,
+        "_sdma_all_gather",
+        lambda: lambda *args, **kwargs: copy_calls.append(kwargs) or FakeHandle(),
+    )
+    monkeypatch.setattr(
+        dist,
+        "all_gather_into_tensor",
+        lambda out, inp, group=None, async_op=False: standard.append((out, inp, group, async_op)) or "work",
+    )
+    comm = (
+        fsdp2._rccl_sdma_all_gather("twin") if impl == "symm" else copy_engine_gather._CopyEngineAllGather()
+    )
+
+    monkeypatch.setattr(copy_engine_gather, "_on_default_stream", lambda: True)
+    with caplog.at_level("WARNING", logger=copy_engine_gather.logger.name):
+        assert comm("out", "in", "fsdp-mesh-group", True) == "work"
+        assert comm("out2", "in2", "fsdp-mesh-group", True) == "work"
+    # The ordinary collective ran on FSDP's own group; the copy-engine path did not run.
+    assert standard == [
+        ("out", "in", "fsdp-mesh-group", True),
+        ("out2", "in2", "fsdp-mesh-group", True),
+    ]
+    assert symm_calls == [] and copy_calls == []
+    assert len([r for r in caplog.records if "default stream" in r.getMessage()]) == 1
+
+    # On any other stream the copy-engine path runs.
+    monkeypatch.setattr(copy_engine_gather, "_on_default_stream", lambda: False)
+    comm("out3", "in3", "fsdp-mesh-group", True)
+    assert len(standard) == 2
+    assert len(symm_calls) + len(copy_calls) == 1

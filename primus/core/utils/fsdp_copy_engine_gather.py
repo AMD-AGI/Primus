@@ -22,8 +22,12 @@ backend packages.
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.distributed as dist
+
+logger = logging.getLogger(__name__)
 
 try:
     from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
@@ -33,6 +37,34 @@ except ImportError:
     AllGather = None
 
 _SDMA_PARAM_GATHER = None
+_DEFAULT_STREAM_FALLBACK_LOGGED = False
+
+
+def _on_default_stream() -> bool:
+    """Whether the calling thread's current CUDA/HIP stream is the default (null) stream."""
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.current_stream().cuda_stream == 0
+
+
+def _standard_all_gather_on_default_stream(output_tensor, input_tensor, group, async_op):
+    """The ordinary all-gather, for a call issued on the default stream, or None for any other stream.
+
+    FSDP2 gathers on a stream of its own. A direct ``unshard()`` outside a forward gathers on the current
+    stream instead, which can be the default stream, and the copy-engine gathers crash every rank there. The
+    ordinary collective is correct on any stream, so the call falls back to it, and the first fallback is
+    logged.
+    """
+    global _DEFAULT_STREAM_FALLBACK_LOGGED
+    if not _on_default_stream():
+        return None
+    if not _DEFAULT_STREAM_FALLBACK_LOGGED:
+        _DEFAULT_STREAM_FALLBACK_LOGGED = True
+        logger.warning(
+            "A copy-engine FSDP all-gather was issued on the default stream, where it is unsafe: using "
+            "torch.distributed.all_gather_into_tensor instead (logged once)."
+        )
+    return (dist.all_gather_into_tensor(output_tensor, input_tensor, group=group, async_op=async_op),)
 
 
 def _sdma_param_gather_module():
@@ -69,7 +101,9 @@ if AllGather is not None:
             return torch.empty(*size, dtype=dtype, device=device)
 
         def __call__(self, output_tensor, input_tensor, group, async_op=False):
-            del async_op
+            fallback = _standard_all_gather_on_default_stream(output_tensor, input_tensor, group, async_op)
+            if fallback is not None:
+                return fallback[0]
             handle = _sdma_all_gather()(output_tensor, input_tensor, group=group, async_op=True)
             # Queue the stream dependency. FSDP only waits on a dist.Work, so the
             # completion event recorded on this stream is what overlaps the copies.
@@ -236,6 +270,11 @@ def _rccl_sdma_all_gather(group: dist.ProcessGroup):
                 return ring[slot]
 
             def __call__(self, output_tensor, input_tensor, group, async_op=False):
+                fallback = _standard_all_gather_on_default_stream(
+                    output_tensor, input_tensor, group, async_op
+                )
+                if fallback is not None:
+                    return fallback[0]
                 # FSDP passes its mesh group; self._group has the same ranks in the same order.
                 del group
                 return super().__call__(output_tensor, input_tensor, self._group, async_op)
