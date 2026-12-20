@@ -57,7 +57,8 @@ deferred-weight-gradient stage of ``wgrad_store.py`` (the store is empty without
 the W action runs only the deferred tasks. ``zbv`` with compile needs ``defer_wgrad: true`` (without it every W step would be empty and the
 zero-bubble V would keep its bubbles: refused at setup); ``dualpipev`` needs nothing, the overlap is its gain. A compiled
 ``overlap: threaded`` DualPipeV runs its first schedule step with the sequential ``OVERLAP_F_B`` so every compile (dynamo on the first
-forward, AOTAutograd on the first backward) happens on the schedule thread; the threaded overlap applies from step 2. Context and tensor
+forward, AOTAutograd on the first backward) runs while nothing else runs; the threaded overlap applies from step 2. A recompile after step 1
+compiles while the other thread runs: not validated. Context and tensor
 parallelism, quantization, LoRA and the other refusals of ``pp.validate_pp`` hold as they do for one stage per rank.
 """
 
@@ -506,7 +507,9 @@ class VirtualPipelineEngine(PipelineEngine):
         """The first schedule step of a compiled threaded DualPipeV runs its ``OVERLAP_F_B`` actions one after the other, as
         ``overlap: sequential`` does. Dynamo compiles a block on its first forward and AOTAutograd compiles its backward lazily, on the
         first backward, and neither compile is made safe for a second thread running the other half of an overlapped pair (the lazy
-        backward compile takes no lock). Every compile therefore happens on the schedule thread; the threaded overlap applies from step 2.
+        backward compile takes no lock). Every compile therefore runs while nothing else runs (on a GPU the lazy backward compile runs inside
+        the autograd engine's device thread while the schedule thread waits in ``backward()``); the threaded overlap applies from step 2. A
+        recompile after step 1 (a rise in the graph count that rank 0 logs) compiles while the other thread runs: not validated.
         """
         return self._threaded() and self._schedule_steps == 0 and compile_enabled()
 
