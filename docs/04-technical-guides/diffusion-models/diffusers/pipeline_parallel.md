@@ -126,7 +126,7 @@ reuses an output pool while the pipeline still holds the outputs of earlier micr
 compile every block inside the first step's metadata exchange, which is not validated; the default `static` runs it eagerly), the
 `zbv` and `dualpipev` schedules (torch's input / weight backward split cannot divide the one autograd node of a compiled block's
 backward, and compile with those schedules is not validated), the slice run, quantized linears and the fp8 attention backend, and the
-refusals the compile option already has without PP (context parallelism, expert parallelism and token-choice routing among them).
+refusals the compile option already has without PP (context parallelism among them). A model with MoE layers compiles with each MoE layer run eagerly (see the expert-parallel guide).
 
 ## The slice runner (one virtual rank on one node)
 
