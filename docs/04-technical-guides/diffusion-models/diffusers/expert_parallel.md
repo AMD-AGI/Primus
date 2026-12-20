@@ -27,11 +27,12 @@ refusals), `distributed/ep_token_choice.py` (token-choice routing) and `models/n
   performance policy pins that off. The key applies to the expert-choice router only: a token-choice gate always computes
   its logits in fp32 from its own weight, so `router_dtype` changes nothing for it and `bf16_all_gather` is not refused with
   `router: token_choice` (the gate then reads the weight as gathered in bf16, and computes the logits from it in fp32).
-* Output dtype (Nucleus-Image, both routers): under `torch.autocast` the block's pre-MLP `LayerNorm` runs in fp32, so the MoE layer is
-  called with fp32 inputs. The layer returns the autocast compute dtype (bf16), as the dense FFN does, so the residual stream of a MoE block
-  stays bf16 and a pipeline stage sends bf16 activations. The stock diffusers layer returns fp32, which turned the residual stream fp32 from
-  the first MoE block on; this changes the numerics of a bf16-autocast run: the layer's output (still summed over its experts in fp32) is
-  rounded to bf16 before the residual add, as a dense block's FFN output is. Without autocast it is the identity
+* Output dtype (Nucleus-Image, both routers): under GPU (CUDA or ROCm) bf16 autocast the block's pre-MLP `LayerNorm` runs in fp32 (CPU
+  autocast keeps it in bf16), so the MoE layer is called with fp32 inputs. The layer returns the autocast compute dtype (bf16), as the dense
+  FFN does, so the residual stream of a MoE block stays bf16, its gradient is bf16 as well, and a pipeline stage sends bf16 activations. The
+  stock diffusers layer returns fp32, which turned the residual stream (and its gradient) fp32 from the first MoE block on; this changes the
+  numerics of a bf16-autocast run: the layer's output (still summed over its experts in fp32) is rounded to bf16 before the residual add, as
+  a dense block's FFN output is. Without autocast it is the identity
   (`models/nucleus_image/moe_dtype.py`; the stock expert-choice layers are swapped in place by the model's `load`, parameters, names and
   checkpoint keys unchanged).
 * Init and load: under EP each rank builds only its local expert slice (meta device, then real `[E/ep, ...]` tensors). Expert
@@ -60,8 +61,8 @@ Example configs for a reduced Nucleus-Image MoE (random init, synthetic latents,
 ## Compile
 
 `primus_diffusion_compile.enable: true` is accepted for a model with MoE layers: with expert parallelism, with token-choice routing and
-with expert choice at `ep_size: 1`. It is an opt-in: the performance policy keeps the compile default off for every model with MoE layers
-(any router, any `ep_size`). That is a changed default: `perf.policy: performance` used to compile Nucleus with the expert-choice router
+with expert choice at `ep_size: 1`. It is an opt-in: the performance policy keeps the compile default off for every model that declares MoE layers
+(any router, any `ep_size`; the pin follows the model class, so a Nucleus built without MoE layers is pinned too). That is a changed default: `perf.policy: performance` used to compile Nucleus with the expert-choice router
 at `ep_size: 1` by default, and no longer does; set `primus_diffusion_compile.enable: true` to compile. The transformer blocks compile in place as without EP,
 but the MoE layer of each block (router, dispatch, experts and combine) runs eagerly behind one deliberate graph break, because its
 dispatch reads the expert token counts on the host. A MoE block therefore compiles in two graphs (the part before the layer and the part
@@ -79,10 +80,11 @@ CPU-tested on the tiny Nucleus (gloo, fp32; token choice and expert choice, `ep_
 `inductor`, with and without activation checkpointing): loss, clip norm and step-0 gradients within 1e-5 of the eager run, and a flat
 graph count over steps with a new routing draw and a different text mask at every micro-batch. Validated locally on an AMD GPU
 container on a tiny token-choice Nucleus (expert parallelism 2 without pipeline parallelism, and pipeline parallelism 2 x expert
-parallelism 2 with the threaded DualPipeV and the zero-bubble V with `defer_wgrad`, and the interleaved 1F1B): compile on against off
-within the smoke bands, a flat graph count after the first step, the eager MoE layer as the only graph break. Pending: expert choice
-on a GPU, the Turbo flash attention backend under compile, activation checkpointing with MoE blocks on a GPU, real sizes, step time and
-memory (no speedup is claimed).
+parallelism 2 with the threaded DualPipeV and the zero-bubble V with `defer_wgrad`, and the interleaved 1F1B) and on a tiny expert-choice
+Nucleus (expert parallelism 2 without pipeline parallelism): compile on against off within the smoke bands, a flat graph count after the
+first step, the eager MoE layer as the only graph break. Pending: expert choice at `ep_size: 1` and under pipeline parallelism on a GPU,
+the Turbo flash attention backend under compile, activation checkpointing with MoE blocks on a GPU, real sizes, step time and memory (no
+speedup is claimed).
 
 **Changes for existing configs.** (1) With compile on, a model with MoE layers now compiles each block with `fullgraph: false` and the
 MoE layer eager; before, compile was refused for `ep_size > 1` and for token choice, and expert choice at `ep_size: 1` compiled the
