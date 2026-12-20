@@ -34,10 +34,11 @@ Pieces (one file; ``pp_size == 1`` imports none of it):
 Compile (``primus_diffusion_compile``) works with ``schedule: 1f1b`` and ``gpipe`` and with the interleaved 1F1B (``virtual_stages: 2``).
 The stage forward calls the same block modules as the stock forward, so the per-block compile (hook order 500, after FSDP2) is in place
 on each stage's blocks, and these schedules run one full backward per micro-batch. The metadata dry run runs the blocks eagerly
-(:func:`_eager_dry_run`). The performance policy keeps the compile default off under PP (``perf.policy.COMPILE_PP_DEFAULT_ON``): a run
-compiles with an explicit ``primus_diffusion_compile.enable: true``. Compile is refused with a CUDA-graph mode (``reduce-overhead``,
-``max-autotune``) or ``backend: cudagraphs``, with ``stage_metadata: dynamic`` (torch would compile the blocks inside the metadata
-exchange), with ``schedule: zbv`` / ``dualpipev`` and in the slice run.
+(:func:`_eager_dry_run`). The performance policy turns the compile default on under PP for ``schedule: 1f1b`` and for ``dualpipev`` with
+``defer_wgrad`` (``perf.policy.COMPILE_PP_DEFAULT_ON``, ``COMPILE_PP_DEFAULT_SCHEDULES``); the other schedules compile with an explicit
+``primus_diffusion_compile.enable: true``. Compile is refused with a CUDA-graph mode (``reduce-overhead``, ``max-autotune``) or
+``backend: cudagraphs``, with ``stage_metadata: dynamic`` (torch would compile the blocks inside the metadata exchange), with
+``schedule: zbv`` without ``defer_wgrad`` and in the slice run.
 
 Refusals (``validate_pp``, at setup, one test per pair): a model without ``Capabilities.pp``, context parallelism, tensor
 parallelism, the compile refusals above, quantization, LoRA, ``ddp`` / ``zero1`` sharding, the ``dpo`` objective, in-loop
@@ -308,7 +309,7 @@ def _refuse_unsupported_runs(
     if compile_cfg.enable and not allow_compile:
         raise ValueError(
             f"{where} is refused with {COMPILE}.enable: true: per-block compile was gated on the stock forward "
-            "only (leave compile off; the performance default is pinned off with PP)"
+            "only (leave compile off; the performance default is pinned off in the slice run)"
         )
     if compile_cfg.enable and compile_cfg.mode in CUDAGRAPH_MODES:
         raise ValueError(

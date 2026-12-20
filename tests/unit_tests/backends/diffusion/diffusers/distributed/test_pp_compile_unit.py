@@ -251,8 +251,16 @@ def test_the_slice_run_still_refuses_compile_with_the_old_message(fresh_options)
 # ---------------------------------------------------------------- the performance policy's compile default under PP
 
 
-def _resolved_compile(monkeypatch=None, default_on=None, pp=2, pp_section=None, compile_section=None):
-    """The compile item the ``performance`` policy resolves for a pipeline run."""
+def _resolved_compile(
+    monkeypatch=None,
+    default_on=None,
+    pp=2,
+    pp_section=None,
+    compile_section=None,
+    policy="performance",
+    **facts,
+):
+    """The compile item a policy resolves for a pipeline run (``facts``: more ``Facts`` fields, e.g. a MoE router)."""
     from primus.backends.diffusion.diffusers import components, options
     from primus.backends.diffusion.diffusers.perf import policy as pol
 
@@ -260,7 +268,7 @@ def _resolved_compile(monkeypatch=None, default_on=None, pp=2, pp_section=None, 
     if default_on is not None:
         monkeypatch.setattr(pol, "COMPILE_PP_DEFAULT_ON", default_on)
     sections = {
-        "primus_diffusion_perf": {"policy": "performance"},
+        "primus_diffusion_perf": {"policy": policy},
         "primus_diffusion_parallel": {"sharding": "zero3"},
     }
     if pp_section is not None:
@@ -268,36 +276,101 @@ def _resolved_compile(monkeypatch=None, default_on=None, pp=2, pp_section=None, 
     if compile_section is not None:
         sections["primus_diffusion_compile"] = compile_section
     options.load(sections)
-    return pol.resolve(pol.Facts(fsdp=True, pp=pp, has_wrap_units=True), {}).items[pol.K_COMPILE]
+    return pol.resolve(pol.Facts(fsdp=True, pp=pp, has_wrap_units=True, **facts), {}).items[pol.K_COMPILE]
 
 
-def test_the_compile_default_under_pp_is_off_behind_a_constant(fresh_options):
+# a dense model: the schedules the default is on for, and the ones that stay opt-in
+ON_SCHEDULES = [
+    pytest.param(None, id="default_1f1b"),
+    pytest.param({"schedule": "1f1b"}, id="1f1b"),
+    pytest.param({"schedule": "1f1b", "virtual_stages": 2}, id="interleaved_1f1b"),
+    pytest.param({"schedule": "dualpipev", "virtual_stages": 2, "defer_wgrad": True}, id="dualpipev_defer"),
+    pytest.param(
+        {"schedule": "dualpipev", "virtual_stages": 2, "defer_wgrad": True, "overlap": "threaded"},
+        id="dualpipev_defer_threaded",
+    ),
+]
+OPT_IN_SCHEDULES = [
+    pytest.param({"schedule": "gpipe"}, "schedule: gpipe", id="gpipe"),
+    pytest.param(
+        {"schedule": "dualpipev", "virtual_stages": 2},
+        "schedule: dualpipev and no defer_wgrad: true",
+        id="dualpipev_without_defer",
+    ),
+    pytest.param(
+        {"schedule": "zbv", "virtual_stages": 2, "defer_wgrad": True}, "schedule: zbv", id="zbv_defer"
+    ),
+]
+
+
+def test_the_compile_default_under_pp_is_named_by_two_constants(fresh_options):
     from primus.backends.diffusion.diffusers.perf import policy as pol
 
-    assert pol.COMPILE_PP_DEFAULT_ON is False
-    item = _resolved_compile()
+    assert pol.COMPILE_PP_DEFAULT_ON is True
+    assert pol.COMPILE_PP_DEFAULT_SCHEDULES == ("1f1b", "dualpipev")
+
+
+@pytest.mark.parametrize("pp_section", ON_SCHEDULES)
+def test_the_performance_policy_turns_compile_on_under_pp_for_1f1b_and_dualpipev_with_defer_wgrad(
+    fresh_options, pp_section
+):
+    item = _resolved_compile(pp_section=pp_section)
+    assert item.value is True and item.source == "policy", (pp_section, item)
+
+
+@pytest.mark.parametrize("pp_section,why", OPT_IN_SCHEDULES)
+def test_the_performance_policy_keeps_compile_opt_in_under_pp_for_the_other_schedules(
+    fresh_options, pp_section, why
+):
+    item = _resolved_compile(pp_section=pp_section)
+    assert item.value is False and item.source == "pinned", (pp_section, item)
+    assert why in item.note and "opt-in" in item.note and "enable: true" in item.note, item
+    # an explicit enable is honoured for each of them
+    assert _resolved_compile(pp_section=pp_section, compile_section={"enable": True}).value is True
+
+
+def test_the_pp_compile_default_has_a_switch_and_pp_off_is_untouched(fresh_options, monkeypatch):
+    item = _resolved_compile(monkeypatch, False)
     assert item.value is False and item.source == "pinned"
     assert "opt-in" in item.note and "COMPILE_PP_DEFAULT_ON" in item.note and "enable: true" in item.note
+    # PP off: the generic default, whatever the constant says
+    assert _resolved_compile(monkeypatch, False, pp=1).value is True
+
+
+@pytest.mark.parametrize("pp_section", ON_SCHEDULES + [p.values[0] for p in OPT_IN_SCHEDULES])
+def test_an_explicit_compile_enable_false_wins_under_pp_and_the_conservative_policy_is_unchanged(
+    fresh_options, pp_section
+):
+    item = _resolved_compile(pp_section=pp_section, compile_section={"enable": False})
+    assert item.value is False and item.source == "explicit", item
+    item = _resolved_compile(pp_section=pp_section, policy="conservative")
+    assert item.value is False and item.source == "default", item
+
+
+@pytest.mark.parametrize("key", ["record_pipeline", "record_actions"])
+def test_a_recording_pipeline_run_keeps_the_compile_default_off_and_an_explicit_true_wins(fresh_options, key):
+    """The slice replays a recording bitwise only against an eager rank: a run that records keeps the default off, whatever the schedule."""
+    path = (
+        "/rec/{pp_rank}_{dp_rank}_s{step}.pt"
+        if key == "record_pipeline"
+        else "/rec/a_{pp_rank}_{dp_rank}.jsonl"
+    )
+    for pp_section in (
+        {key: path},
+        {key: path, "schedule": "dualpipev", "virtual_stages": 2, "defer_wgrad": True},
+    ):
+        item = _resolved_compile(pp_section=pp_section)
+        assert item.value is False and item.source == "pinned", (pp_section, item)
+        assert key in item.note and "eager" in item.note and "enable: true" in item.note, item
+        assert _resolved_compile(pp_section=pp_section, compile_section={"enable": True}).value is True
+    # a warm-up count alone records nothing
+    item = _resolved_compile(pp_section={"record_warmup_steps": 2})
+    assert item.value is True and item.source == "policy", item
 
 
 def test_an_explicit_compile_enable_under_pp_is_honoured_by_the_policy(fresh_options):
     item = _resolved_compile(compile_section={"enable": True})
     assert item.value is True and item.source == "explicit"
-
-
-def test_flipping_the_constant_turns_the_default_on_for_what_compiles_under_pp(fresh_options, monkeypatch):
-    for pp_section in (
-        None,
-        {"schedule": "gpipe"},
-        {"schedule": "1f1b", "virtual_stages": 2},
-        {"schedule": "dualpipev", "virtual_stages": 2},
-        {"schedule": "zbv", "virtual_stages": 2, "defer_wgrad": True},
-    ):
-        item = _resolved_compile(monkeypatch, True, pp_section=pp_section)
-        assert item.value is True and item.source == "policy", (pp_section, item)
-    assert (
-        _resolved_compile(monkeypatch, True, pp=1).value is True
-    )  # PP off: the generic default, untouched by the constant
 
 
 @pytest.mark.parametrize(
@@ -332,7 +405,7 @@ def test_flipping_the_constant_turns_the_default_on_for_what_compiles_under_pp(f
 def test_the_pp_compile_default_stays_pinned_off_for_what_the_pipeline_refuses(
     fresh_options, monkeypatch, pp_section, compile_section, why
 ):
-    """With the constant flipped the policy must not inject a compile that setup would then refuse."""
+    """The default never injects a compile that setup would refuse: these pins come ahead of the schedule rule, whatever the schedule."""
     item = _resolved_compile(monkeypatch, True, pp_section=pp_section, compile_section=compile_section)
     assert item.value is False and item.source == "pinned" and why in item.note, item
 
