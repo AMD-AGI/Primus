@@ -41,10 +41,12 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     micro-batch. The operands of the first micro-batch are held (~1.3 GiB per layer, ~1.0 GiB
 #     with MXFP8) and contracted together with the second one's; that write stores the fp32
 #     main_grad instead of adding to it, and the slices it replaces are not cleared before the
-#     step: about -9 ms per step (MXFP8 sibling: about -10 ms). The two micro-batches are
+#     step: about -10 ms per step (the MXFP8 sibling too). The two micro-batches are
 #     summed inside one GEMM, so the loss differs in its last digits from the per-micro-batch
 #     sum. Needs a Primus-Turbo with the merged wgrad and the gfx1250 first-write stores; an
-#     older one ignores the three switches.
+#     older one ignores the three switches. A step of more micro-batches merges them in groups
+#     of this limit: a larger one saves more (12 micro-batches per step, MXFP8: 4 instead of 2
+#     is 3-4% faster) and holds one more set of operands per layer for each extra micro-batch.
 #
 # Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
