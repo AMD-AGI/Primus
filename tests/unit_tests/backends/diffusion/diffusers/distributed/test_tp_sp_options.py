@@ -207,6 +207,14 @@ def test_every_tp_refusal_still_applies_with_sequence_parallelism(sections, matc
         _trainer()._validate_tp(_args(tp_size=2, tp_sequence_parallel=True))
 
 
+def test_tp_x_cp_x_compile_is_refused_with_or_without_sequence_parallelism():
+    _load(primus_diffusion_compile={"enable": True})
+    for sp in (False, True):
+        with pytest.raises(ValueError, match="context parallelism"):
+            _trainer()._validate_tp(_args(tp_size=2, sp_size=2, tp_sequence_parallel=sp))
+    _trainer()._validate_tp(_args(tp_size=2, tp_sequence_parallel=True))  # TP x SP x compile is allowed
+
+
 # ------------------------------------------------------------------ the Wan plan
 def test_the_wan_plan_replaces_the_row_parallel_styles_and_adds_the_gathers():
     from torch.distributed.tensor import Replicate, Shard
