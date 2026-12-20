@@ -58,10 +58,13 @@ with expert choice at `ep_size: 1`. It is an opt-in: the performance policy keep
 at `ep_size: 1` by default, and no longer does; set `primus_diffusion_compile.enable: true` to compile. The transformer blocks compile in place as without EP,
 but the MoE layer of each block (router, dispatch, experts and combine) runs eagerly behind one deliberate graph break, because its
 dispatch reads the expert token counts on the host. A MoE block therefore compiles in two graphs (the part before the layer and the part
-after it) and the block is compiled with `fullgraph: false`; leave `primus_diffusion_compile.fullgraph` unset (it then takes `false`
-for a model with MoE layers) or set it to `false`: an explicit `fullgraph: true` is refused at setup. Expert token counts never enter a
-graph, so a new routing draw does not recompile. Because `fullgraph: false` falls back to eager silently at the recompile limit, check
-the logged graph counts. CPU-tested on the tiny Nucleus (gloo, fp32; token choice and expert choice, `ep_size` 1 and 2, `aot_eager` and
+after it) per input dtype (under bf16 autocast the MoE layer returns fp32, so the blocks after the first MoE block see an fp32 residual
+and compile a second variant in the first step) and the block is compiled with `fullgraph: false`; leave
+`primus_diffusion_compile.fullgraph` unset (it then takes `false` for a model with MoE layers) or set it to `false`: an explicit
+`fullgraph: true` is refused at setup. Expert token counts never enter a graph, so a new routing draw does not recompile. Because
+`fullgraph: false` falls back to eager silently at the recompile limit, check `TORCH_LOGS=recompiles`: the warm-up entries appear in the
+first step and name the block kind or the `hidden_states` dtype; a `Recompiling` line after the first step is a recompile (under
+pipeline parallelism rank 0 also logs the graph counts after steps 1 and 2). CPU-tested on the tiny Nucleus (gloo, fp32; token choice and expert choice, `ep_size` 1 and 2, `aot_eager` and
 `inductor`, with and without activation checkpointing): loss, clip norm and step-0 gradients within 1e-5 of the eager run, and a flat
 graph count over steps with a new routing draw and a different text mask at every micro-batch. GPU validation is pending (no speedup is
 claimed).

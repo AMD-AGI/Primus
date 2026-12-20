@@ -116,8 +116,11 @@ FSDP2 wraps it, as without PP, and `fullgraph: true` stays the default for a den
 dispatch reads the expert token counts on the host, so each MoE block is two graphs around one deliberate graph break, and
 `fullgraph: true` is refused for such a model (see the expert-parallel guide). The dry run that fixes the stage metadata of the first step
 (`stage_metadata: static`) runs eagerly (`torch.compiler.set_stance("force_eager")`), so it builds no graph of its own. Rank 0 logs the
-dynamo graph count after step 1 and after step 2 with the number of graph breaks: one graph per compiled block class is expected (a MoE
-block's two, one break), and a rise between the two is a recompile. The first step compiles the stages one after the other (a stage waits in
+dynamo graph count after step 1 and after step 2 with the number of graph breaks. A dense model has one graph per compiled block class and
+no graph break; a model with MoE layers has more, all created in step 1: its dense and MoE blocks are separate entries of one block
+class, each MoE block is two graphs around its break, and under bf16 autocast each dtype of a block's input is an entry of its own (in
+Nucleus the residual stream is bf16 up to the first MoE block and fp32 after it, because autocast runs the pre-MLP norm in fp32 and
+the MoE layer returns fp32). A rise between the two logged counts is a recompile. The first step compiles the stages one after the other (a stage waits in
 point-to-point for the previous stage's compile, and the first backwards wait in reverse order), so it is slow, and with
 `max-autotune-no-cudagraphs` at a real size it can reach the collective timeout: raise it for that step if it does. **The performance
 policy still pins the compile default off under PP** (`perf.policy.COMPILE_PP_DEFAULT_ON` is `False`): a pipeline run compiles only with an
