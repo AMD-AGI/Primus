@@ -73,6 +73,10 @@ import os
 from itertools import pairwise
 
 from primus.backends.megatron.core.fusions import grad_first_write
+from primus.backends.megatron.patches.grouped_grad_accum_patches import (
+    first_write,
+    group_size,
+)
 from primus.backends.megatron.patches.turbo.utils import is_primus_turbo_can_patch
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
@@ -168,16 +172,6 @@ _WGRAD_ACCUM_FUSION_SWITCHES = (
 )
 
 
-def _first_write_pass(args) -> bool:
-    """``grad_accum_first_write`` under ``grad_accum_group``: the grouped hook accumulate stores its
-    first pass of a step."""
-    try:
-        group = int(getattr(args, "grad_accum_group", 0) or 0)
-    except (TypeError, ValueError):
-        return False
-    return group >= 2 and bool(getattr(args, "grad_accum_first_write", False))
-
-
 def _is_enabled(ctx: PatchContext) -> bool:
     if _DISABLED:
         return False
@@ -212,7 +206,7 @@ def _is_enabled(ctx: PatchContext) -> bool:
 
     # The claim this patch trusts is only ever recorded by one of those writers.
     fused = any(bool(getattr(args, switch, False)) for switch in _WGRAD_ACCUM_FUSION_SWITCHES)
-    if not (fused or _first_write_pass(args)):
+    if not (fused or (group_size(args) and first_write(args))):
         return False
     return is_primus_turbo_can_patch(ctx)
 

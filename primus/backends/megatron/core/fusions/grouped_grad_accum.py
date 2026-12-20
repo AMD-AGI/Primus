@@ -44,6 +44,7 @@ held gradients added after that write unless the fused path flushes them first, 
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 import torch
@@ -166,21 +167,15 @@ def _probe(k: int, main_dtype, device):
 
 def _checked(k: int, main_dtype, device, first: bool = False) -> bool:
     def run(fn):
-        main, grads = _probe(
-            k, main_dtype, device
-        )  # for a first pass, main is what an uncleared buffer holds
+        main, grads = _probe(k, main_dtype, device)  # main: for a first pass, what an uncleared buffer holds
         fn(main, grads)
         return [main]
 
+    name, loop = "grouped_grad_accum", _add_loop
     if first:
-        return bitwise_check.passed(
-            "grouped_grad_accum_first_write",
-            lambda: run(lambda main, grads: _kernel(main, grads, first=True)),
-            lambda: run(_clear_add_loop),
-            key=(k, str(main_dtype)),
-        )
+        name, loop = name + "_first_write", _clear_add_loop
     return bitwise_check.passed(
-        "grouped_grad_accum", lambda: run(_kernel), lambda: run(_add_loop), key=(k, str(main_dtype))
+        name, lambda: run(partial(_kernel, first=first)), lambda: run(loop), key=(k, str(main_dtype))
     )
 
 

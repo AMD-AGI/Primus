@@ -296,6 +296,7 @@ def patch_grouped_grad_accum(ctx: PatchContext) -> None:
     from megatron.core.transformer.cuda_graphs import is_graph_capturing
 
     from primus.backends.megatron.core.fusions.grouped_grad_accum import (
+        FIRST_WRITE_MIN,
         MAX_GRADS,
         MAX_SMALL,
     )
@@ -332,10 +333,6 @@ def patch_grouped_grad_accum(ctx: PatchContext) -> None:
             "main_grad with one launch per backward pass"
         )
     if group and first_write(args):
-        from primus.backends.megatron.core.fusions.grouped_grad_accum import (
-            FIRST_WRITE_MIN,
-        )
-
         if grad_first_write.enable():
             log_rank_0(
                 f"[Patch:{_PATCH_KEY}] the step's first pass over a parameter of at least {FIRST_WRITE_MIN} "

@@ -32,33 +32,27 @@ grad_ownership = pytest.importorskip(
 )
 
 
+def _reset():
+    gbo._state = {"owned": frozenset(), "seen": set(), "logged": False}
+    gbo._POISON = False
+    grad_ownership._written = set()
+    grad_ownership._skipped = set()
+    grad_ownership._previous = frozenset()
+    grad_ownership._ever_recorded = False
+    grad_ownership._first_write = set()
+    grad_ownership._previous_first_write = frozenset()
+    grad_ownership._step_begun = False
+    grad_ownership._held = {}
+    grad_ownership._writes_per_step = 1
+
+
 @pytest.fixture(autouse=True)
 def _clean_state():
     """Reset both this module's and grad_ownership's module-level state
     around every test."""
-    gbo._state = {"owned": frozenset(), "seen": set(), "logged": False}
-    gbo._POISON = False
-    grad_ownership._written = set()
-    grad_ownership._skipped = set()
-    grad_ownership._previous = frozenset()
-    grad_ownership._ever_recorded = False
-    grad_ownership._first_write = set()
-    grad_ownership._previous_first_write = frozenset()
-    grad_ownership._step_begun = False
-    grad_ownership._held = {}
-    grad_ownership._writes_per_step = 1
+    _reset()
     yield
-    gbo._state = {"owned": frozenset(), "seen": set(), "logged": False}
-    gbo._POISON = False
-    grad_ownership._written = set()
-    grad_ownership._skipped = set()
-    grad_ownership._previous = frozenset()
-    grad_ownership._ever_recorded = False
-    grad_ownership._first_write = set()
-    grad_ownership._previous_first_write = frozenset()
-    grad_ownership._step_begun = False
-    grad_ownership._held = {}
-    grad_ownership._writes_per_step = 1
+    _reset()
 
 
 # Producers that replace main_grad on the first write of a step only (several microbatches).

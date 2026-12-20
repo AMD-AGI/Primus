@@ -87,7 +87,7 @@ def test_first_pass_replaces_and_later_passes_add(require_bitwise, ownership, ma
     require_bitwise(torch.equal(_bits(main), _bits(_add_loop(main_dtype, grads))), "first write, then add")
 
 
-def test_a_pass_that_is_not_due_adds(ownership):
+def test_a_pass_that_is_not_due_adds(monkeypatch, ownership):
     grads = _grads(2)
     small = torch.ones(512, device="cuda")  # below FIRST_WRITE_MIN
     gga.accumulate_(small, [g[:512] for g in grads])
@@ -95,7 +95,7 @@ def test_a_pass_that_is_not_due_adds(ownership):
     gfw.note_added(added)  # another writer's addition is already in
     gga.accumulate_(added, grads)
     off = torch.ones(N, device="cuda")
-    gfw._ownership = None  # grad_accum_first_write off
+    monkeypatch.setattr(gfw, "_ownership", None)  # grad_accum_first_write off
     gga.accumulate_(off, grads)
     want = torch.ones(N, device="cuda").add_(grads[0]).add_(grads[1])
     assert torch.equal(small, want[:512]) and torch.equal(added, want) and torch.equal(off, want)
