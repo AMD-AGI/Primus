@@ -50,9 +50,23 @@ All options flow from the YAML (no environment variables).
 Example configs for a reduced Nucleus-Image MoE (random init, synthetic latents, one node, dp 8) at EP 1, 2, 4 and 8 are
 `examples/diffusion/configs/MI355X/nucleus_moe_reduced_diffusers-ep{1,2,4,8}_dp8.yaml`.
 
+## Compile
+
+`primus_diffusion_compile.enable: true` is accepted with expert parallelism and with token-choice routing (an opt-in: the performance
+policy keeps the compile default off for `ep_size > 1` and for token choice). The transformer blocks compile in place as without EP,
+but the MoE layer of each block (router, dispatch, experts and combine) runs eagerly behind one deliberate graph break, because its
+dispatch reads the expert token counts on the host. A MoE block therefore compiles in two graphs (the part before the layer and the part
+after it) and the block is compiled with `fullgraph: false`; leave `primus_diffusion_compile.fullgraph` unset (it then takes `false`
+for a model with MoE layers) or set it to `false`: an explicit `fullgraph: true` is refused at setup. Expert token counts never enter a
+graph, so a new routing draw does not recompile. Because `fullgraph: false` falls back to eager silently at the recompile limit, check
+the logged graph counts. CPU-tested on the tiny Nucleus (gloo, fp32; token choice and expert choice, `ep_size` 1 and 2, `aot_eager` and
+`inductor`, with and without activation checkpointing): loss, clip norm and step-0 gradients within 1e-5 of the eager run, and a flat
+graph count over steps with a new routing draw and a different text mask at every micro-batch. GPU validation is pending (no speedup is
+claimed).
+
 ## Refusals (at setup)
 
-Expert-parallel runs are refused with: HSDP (`dp_replicate > 1`), `ddp` / `zero1` sharding, quantization, LoRA, compile,
+Expert-parallel runs are refused with: HSDP (`dp_replicate > 1`), `ddp` / `zero1` sharding, quantization, LoRA,
 in-loop validation sampling, selective AC (`keep_*`), `optimizer.impl: fused`, an explicit folded clip, any objective but
 `flow_matching`, `drop_last: false`, and a data index with several latent shapes (the equal-split contract: every
 expert-parallel rank runs the same local batch shape). Context parallelism is refused with expert-choice routing (it picks the
@@ -114,7 +128,7 @@ including 1. `top_k` and `shared_expert` are read by `to_token_choice()` only, s
   computed in the pipeline's W step; see "Deferred expert weight gradients" in the pipeline-parallel guide).
 * Under activation checkpointing the routing of a block is saved in its own checkpoint frame and replayed by the recompute; the
   recompute neither counts loads nor repeats the aux loss. The recompute re-issues the count all-to-all and its `.tolist()`.
-* Refused at any `ep_size`: objectives other than `flow_matching`, compile, selective AC. The performance policy pins sync-free,
+* Refused at any `ep_size`: objectives other than `flow_matching`, selective AC. The performance policy pins sync-free,
   compile and the folded clip off, and the metrics callback refuses the sync-free loop.
 * Metrics (`moe/...`): `brief` logs the worst-layer imbalance, the coefficient of variation, the dead-expert fraction, the aux
   value and the bias magnitude; `detailed` adds per-layer statistics and the busiest and least busy experts, with a bounded number
