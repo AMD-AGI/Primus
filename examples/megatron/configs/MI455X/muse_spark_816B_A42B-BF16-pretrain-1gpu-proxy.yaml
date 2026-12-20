@@ -42,7 +42,7 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     blocking copy for its zero accumulators, then the loss read). After each wait the host
 #     launches the following kernels onto an idle GPU. With the three settings the dispatcher
 #     skips that wait and training_log runs one step late from asynchronous copies: the same
-#     loss values, each step's log line one step later. MXFP8 sibling: 151.7 -> 143.8 ms.
+#     loss values, each step's log line one step later. MXFP8 sibling: 152.0 -> 143.9 ms.
 #
 # Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
