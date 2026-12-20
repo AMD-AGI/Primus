@@ -9,7 +9,7 @@ keeps the residual stream in the dtype of a dense block's.
 
 CPU autocast keeps ``layer_norm`` in bf16, so the fp32 pre-MLP norm of a GPU run does not appear on CPU. ``GpuLikeAutocast`` adds the two CUDA
 autocast rules that decide the residual dtype (``layer_norm`` on the fp32 list, ``scatter_add`` on the promote list; the torch autocast
-reference) to CPU bf16 autocast. The first test is the control: it must reproduce the fp32 residual of the GPU smoke on the stock layers
+reference) to CPU bf16 autocast. The first test is the control: it must reproduce the fp32 residual of a GPU (CUDA or ROCm) bf16-autocast run on the stock layers
 (blocks after the first MoE block receive fp32), otherwise the emulation proves nothing."""
 
 import contextlib
@@ -101,7 +101,7 @@ def _block_dtypes(model, gpu_like=True):
 
 
 def test_control_the_stock_layers_turn_the_residual_fp32_under_gpu_like_autocast():
-    """The mechanism of the GPU smoke: block 0 (dense) keeps bf16, the first MoE block returns fp32, the stream stays fp32 after it."""
+    """The mechanism of a GPU bf16-autocast run: block 0 (dense) keeps bf16, the first MoE block returns fp32, the stream stays fp32 after it."""
     blocks, out = _block_dtypes(_model(load=False))
     assert blocks == [BF16, FP32, FP32, FP32], blocks
 
