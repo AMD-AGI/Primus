@@ -151,6 +151,96 @@ def test_run_eagerly_is_one_graph_break_and_leaves_the_values_alone(fresh_option
     assert counters["stats"]["unique_graphs"] == graphs == 2
 
 
+class _BreakingBlock(_Block):
+    """A block with a graph break of its own besides its MoE layer."""
+
+    def forward(self, x):
+        y = torch.relu(self.pre(x))
+        torch._dynamo.graph_break()
+        return x + self.img_mlp(y)
+
+
+def _breaking_model(n=2):
+    model = _Model(n)
+    model.blocks = torch.nn.ModuleList(_BreakingBlock() for _ in range(n))
+    return model
+
+
+def test_only_the_deliberate_break_of_a_moe_layer_raises_no_warning(fresh_options, caplog):
+    _load()
+    _fresh_dynamo()
+    model = _Model()
+    x = torch.randn(3, 4, requires_grad=True)
+    chook.apply_compile(model, CompileConfig(enable=True, backend="eager"))
+    model(x)
+    assert chook.unexpected_graph_breaks() == []
+    with caplog.at_level("WARNING"):
+        assert chook.warn_unexpected_graph_breaks() == []
+    assert not [r for r in caplog.records if "graph break" in r.getMessage()]
+
+
+def test_a_graph_break_besides_the_moe_layer_is_reported_by_its_first_line(fresh_options, caplog):
+    """A MoE model compiles every block with ``fullgraph: false``, so a new break is silent without this check."""
+    _load()
+    _fresh_dynamo()
+    model = _breaking_model()
+    x = torch.randn(3, 4, requires_grad=True)
+    chook.apply_compile(model, CompileConfig(enable=True, backend="eager"))
+    model(x)
+    reasons = chook.unexpected_graph_breaks()
+    assert len(reasons) == 1 and reasons[0].startswith("Call to `torch._dynamo.graph_break()`"), reasons
+    assert "\n" not in reasons[0]  # the first line only: no address, no hint
+    with caplog.at_level("WARNING"):
+        chook.warn_unexpected_graph_breaks()
+    warned = [
+        r.getMessage()
+        for r in caplog.records
+        if "graph break(s) other than a MoE layer run eagerly" in r.getMessage()
+    ]
+    assert len(warned) == 1 and "graph_break()" in warned[0] and "TORCH_LOGS=graph_breaks" in warned[0]
+
+
+def _engine_without_a_model():
+    from primus.backends.diffusion.diffusers.engine.engine import DiffusersEngine
+
+    return DiffusersEngine.__new__(DiffusersEngine)
+
+
+def _count_unexpected_break():
+    from torch._dynamo.utils import counters
+
+    counters.clear()
+    counters["graph_break"][
+        "Call to `torch._dynamo.graph_break()`\n  Explanation: User-inserted graph break."
+    ] = 1
+
+
+@pytest.mark.parametrize(
+    "sections, rank, warns",
+    [
+        (ENABLE, 0, True),
+        (ENABLE, 1, False),  # rank 0 only
+        (ENABLE, None, True),  # no process group: the single process is rank 0
+        ({}, 0, False),  # compile off
+    ],
+)
+def test_the_engine_warns_once_on_rank_zero_at_the_first_optimizer_step(
+    fresh_options, monkeypatch, caplog, sections, rank, warns
+):
+    _load(**sections)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: rank is not None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **k: rank)
+    _count_unexpected_break()
+    eng = _engine_without_a_model()
+    with caplog.at_level("WARNING"):
+        eng._check_compile_breaks_once()
+        eng._check_compile_breaks_once()  # once per engine: the second call reads nothing
+    warned = [
+        r for r in caplog.records if "graph break(s) other than a MoE layer run eagerly" in r.getMessage()
+    ]
+    assert len(warned) == (1 if warns else 0)
+
+
 def test_a_token_choice_layer_cannot_be_traced_which_is_why_it_runs_eagerly(fresh_options):
     """What the mode is for: with ``fullgraph: true`` over the layer itself dynamo raises (the router's recompute detection and the
     dispatch are not traceable)."""
