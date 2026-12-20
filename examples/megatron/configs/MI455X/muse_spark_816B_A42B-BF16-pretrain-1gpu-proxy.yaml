@@ -31,11 +31,6 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     more often in a process's first few hundred calls); "default" uses the Triton one.
 #   - check_for_nan_in_loss_and_grad: false (benchmark only): its per-bucket host sync in the
 #     backward pass idles the GPU: ~262 -> 250 ms. Keep it on for real training runs.
-#   - turbo_grouped_gemm_wgrad_accum_fusion: true: the expert wgrads add straight into the
-#     fp32 main_grad (FlyDSL beta = 1 epilogue; needs a Primus-Turbo build that has it):
-#     ~252 -> 247 ms. gradient_accumulation_fusion stays false, so the dense / head wgrads
-#     keep the separate add: hipBLASLt's bf16 -> fp32 wgrad on gfx1250 is ~3.5x slower than
-#     its bf16 -> bf16 one (+45 ms per step with it on).
 #   - moe_skip_idle_dtoh_sync, light_log_sync, light_log_sync_events: no host wait at the layer
 #     and step boundaries. At EP 1 the all-to-all dispatcher copies nothing to the host, yet
 #     waits for its D2H event once per MoE layer; training_log stops the host every step (a
@@ -43,6 +38,11 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     launches the following kernels onto an idle GPU. With the three settings the dispatcher
 #     skips that wait and training_log runs one step late from asynchronous copies: the same
 #     loss values, each step's log line one step later. MXFP8 sibling: 152.0 -> 143.9 ms.
+#   - turbo_grouped_gemm_wgrad_accum_fusion: true: the expert wgrads add straight into the
+#     fp32 main_grad (FlyDSL beta = 1 epilogue; needs a Primus-Turbo build that has it):
+#     ~252 -> 247 ms. gradient_accumulation_fusion stays false, so the dense / head wgrads
+#     keep the separate add: hipBLASLt's bf16 -> fp32 wgrad on gfx1250 is ~3.5x slower than
+#     its bf16 -> bf16 one (+45 ms per step with it on).
 #
 # Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
