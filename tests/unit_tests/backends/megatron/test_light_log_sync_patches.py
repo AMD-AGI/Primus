@@ -249,10 +249,20 @@ def test_refuses_trackers_the_next_step_refills(kw):
         dict(moe_router_load_balancing_type="seq_aux_loss"),
         dict(moe_router_load_balancing_type="global_aux_loss"),
         dict(moe_router_load_balancing_type=["none", "seq_aux_loss"]),
+        dict(moe_router_load_balancing_type=None),  # counts as unset: Megatron's default, aux_loss
         dict(moe_router_load_balancing_type="none", moe_z_loss_coeff=1e-3),
+        # Primus losses recorded in the same tracker and reported with it
+        dict(
+            moe_router_load_balancing_type="none", model_type="deepseek_v4", v4_indexer_distill_loss_coeff=0.1
+        ),
+        dict(
+            moe_router_load_balancing_type="none",
+            minimax_sparse_attention=True,
+            sparse_indexer_loss_coeff=0.01,
+        ),
     ],
 )
-def test_refuses_moe_routers_that_record_a_metric(kw):
+def test_refuses_moe_models_that_record_a_metric(kw):
     with pytest.raises(ValueError, match="MoE metrics tracker"):
         _enabled(_ctx(num_experts=8, **kw))
 
@@ -263,10 +273,52 @@ def test_refuses_moe_routers_that_record_a_metric(kw):
         dict(moe_router_load_balancing_type="none"),
         dict(moe_router_load_balancing_type=["none"]),
         dict(moe_router_load_balancing_type="sinkhorn", moe_z_loss_coeff=None),
+        dict(
+            moe_router_load_balancing_type="none", model_type="deepseek_v4", v4_indexer_distill_loss_coeff=0.0
+        ),
+        dict(
+            moe_router_load_balancing_type="none",
+            minimax_sparse_attention=True,
+            sparse_indexer_loss_coeff=0.0,
+        ),
     ],
 )
-def test_moe_routers_that_record_nothing_are_deferred(kw):
+def test_moe_models_that_record_nothing_are_deferred(kw):
     assert _enabled(_ctx(num_experts=8, **kw)) is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="megatron.training needs a GPU to import")
+def test_patched_training_log_checks_megatrons_moe_tracker(monkeypatch):
+    """With MoE the patched training_log looks into Megatron's tracker before every call."""
+    MT = pytest.importorskip("megatron.training.training")
+    from megatron.core import timers as T
+    from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+
+    from primus.backends.megatron.patches.light_log_sync_events_patches import (
+        patch_light_log_sync_events,
+    )
+
+    calls = []
+    monkeypatch.setattr(MT, "training_log", lambda *a, **k: calls.append(a))
+    # Everything else the patch replaces is restored by monkeypatch at the end of the test.
+    for target, name in (
+        (MT, "checkpoint_and_decide_exit"),
+        (MT, "train"),
+        (T.Timer, "start"),
+        (T.Timer, "stop"),
+    ):
+        monkeypatch.setattr(target, name, getattr(target, name))
+    monkeypatch.setattr(MT, "_primus_applied_patch_keys", set(), raising=False)
+    tracker = get_moe_metrics_tracker()
+    monkeypatch.setattr(tracker, "_metrics", {})
+    patch_light_log_sync_events(_ctx(num_experts=8, moe_router_load_balancing_type="none"))
+
+    MT.training_log("a call that does not bind")  # nothing recorded: it runs (synchronously)
+    assert calls == [("a call that does not bind",)]
+    tracker.record("z_loss", torch.ones(()), layer_number=1, num_layers=2)
+    with pytest.raises(ValueError, match="z_loss"):
+        MT.training_log("a call that does not bind")
+    assert len(calls) == 1
 
 
 def test_a_metric_in_the_moe_tracker_stops_the_deferred_log():
