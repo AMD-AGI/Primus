@@ -725,6 +725,9 @@ class VisionFSDP2Trainer:
         has_nvs = hasattr(module, "nvs_metrics_enabled")
         if has_nvs:
             module.nvs_metrics_enabled = True
+        has_eval_mode = hasattr(module, "eval_mode")
+        if has_eval_mode:
+            module.eval_mode = True
         fixed_flags = self.args.get("eval_condition_flags")
         has_flags = fixed_flags is not None and hasattr(module, "eval_condition_flags")
         if has_flags:
@@ -753,6 +756,8 @@ class VisionFSDP2Trainer:
         finally:
             if has_nvs:
                 module.nvs_metrics_enabled = False
+            if has_eval_mode:
+                module.eval_mode = False
             if has_flags:
                 module.eval_condition_flags = None
             random.setstate(python_state)
@@ -896,7 +901,12 @@ class VisionFSDP2Trainer:
             for key, value in incoming.items()
             if key in current and tuple(current[key].shape) == tuple(value.shape)
         }
-        inner = getattr(module, "vggt", None) or getattr(module, "wm", None) or module
+        inner = (
+            getattr(module, "vggt", None)
+            or getattr(module, "wm", None)
+            or getattr(module, "mapanything", None)
+            or module
+        )
         inner.load_state_dict(matched, strict=False)
         if "optimizer" in checkpoint and self.optimizer is not None:
             try:
