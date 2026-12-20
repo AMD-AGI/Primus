@@ -8,14 +8,34 @@
 # Operating point: a latent of 32 by 32, 256 text tokens, micro-batch 32 on 8 GPUs, a global batch of 256
 # with no gradient accumulation. Activation checkpointing is off and compilation is on.
 #
-# The `env:` block fixes the settings that never change for this recipe: FlyDSL as the GEMM library,
-# autotuning off so that repeated runs agree, and strict dispatch so that a GEMM FlyDSL cannot run is an
-# error, not a silent fallback. A value in the block wins over the shell's, so the report path, which differs
-# per run, goes on the launch line.
+# Speed settings for one node of 8 MI355X GPUs. Fused QKV projections feed the fused q/k
+# RMSNorm + RoPE op, which also adds the QKV bias and takes BF16 rotary tables (primus_perf.flux_*).
+# Attention runs the AITER backend with its non-deterministic backward, so two runs differ in the last
+# digits. The optimizer is Primus's Triton AdamW, with the gradient clip folded into its step
+# (primus_train.clip_in_adam), and the Inductor coordinate-descent tuning is turned on. FSDP2's weight
+# all-gathers run on the GPU copy engines through RCCL's symmetric-memory path. The per-step host reads are
+# off: no termination-signal poll, and the loss is logged to the remote loggers every 20 steps. Fused GELU
+# and the single-stream adaLN need stock BF16 linears, which the converted layers are not, so they stay off.
+#
+# The `env:` block fixes the settings that never change for this recipe. A value in the block wins over
+# the shell's, so the report path, which differs per run, goes on the launch line. Why each line is there:
+#   PRIMUS_TURBO_GEMM_BACKEND, PRIMUS_TURBO_AUTO_TUNE, PRIMUS_TURBO_STRICT_DISPATCH: FlyDSL as the GEMM
+#     library, autotuning off so that repeated runs agree, and strict dispatch so that a GEMM FlyDSL cannot
+#     run is an error, not a silent fallback.
+#   PRIMUS_TURBO_ATTN_BACKEND: the AITER attention kernels, which the non-deterministic backward uses.
+#   NCCL_MAX_CTAS, NCCL_MIN_CTAS: cap RCCL's collectives at 64 workgroups, so that they take fewer compute
+#     units from the GEMMs they overlap with.
+#   NCCL_CUMEM_ENABLE, NCCL_LOCAL_REGISTER, TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK, NCCL_DMABUF_ENABLE,
+#   NCCL_SYM_GIN_KERNELS_ENABLE: the memory-registration settings that RCCL's copy-engine all-gather needs
+#     (primus_perf.flux_fsdp_copy_engine_gather: symm), and its symmetric-memory kernels off.
+#   TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE: Inductor tunes the generated pointwise kernels; the first compile
+#     takes longer and is cached.
+#   GPU_MAX_HW_QUEUES: 4, the value the speed settings were tuned with. It overrides the 6 that the
+#     README's launch line exports.
 #
 # Launch (inside the Primus container, 8 GPUs). PRIMUS_TURBO_DISPATCH_REPORT writes, per rank, the library
 # that served each GEMM shape and why:
-#   USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 GPU_MAX_HW_QUEUES=6 \
+#   USE_HIPBLASLT=1 TORCH_BLAS_PREFER_HIPBLASLT=1 HIP_FORCE_DEV_KERNARG=1 \
 #   GPUS_PER_NODE=8 PRIMUS_TURBO_DISPATCH_REPORT=./output/dispatch-{rank}.json \
 #   bash ./runner/primus-cli direct -- train pretrain \
 #       --config examples/automodel/configs/MI355X/diffusion/flux_1_schnell-sq256-mxfp8-mxfp4.yaml
@@ -31,6 +51,16 @@ env:
   PRIMUS_TURBO_GEMM_BACKEND: "fp8:flydsl,fp4:flydsl"
   PRIMUS_TURBO_AUTO_TUNE: "0"
   PRIMUS_TURBO_STRICT_DISPATCH: "1"
+  PRIMUS_TURBO_ATTN_BACKEND: "AITER"
+  NCCL_MAX_CTAS: "64"
+  NCCL_MIN_CTAS: "64"
+  NCCL_CUMEM_ENABLE: "1"
+  NCCL_LOCAL_REGISTER: "0"
+  TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK: "true"
+  NCCL_DMABUF_ENABLE: "1"
+  NCCL_SYM_GIN_KERNELS_ENABLE: "0"
+  TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE: "1"
+  GPU_MAX_HW_QUEUES: "4"
 
 modules:
   pre_trainer:
@@ -39,10 +69,21 @@ modules:
     model: flux_1_schnell.yaml
 
     overrides:
+      model:
+        # The q/k RMSNorm + RoPE op reads the fused QKV projection's output.
+        fuse_qkv_projections: true
+        compact_fused_qkv_projections: true
       step_scheduler:
         max_steps: 25
         local_batch_size: 32
         global_batch_size: 256
+        # No termination-signal poll, and the remote loggers every 20th step: both cost a host read per
+        # step. YAML null is None here. A launch-line override spells it None, because the launch-line
+        # parser leaves the text null as a string, which AutoModel rejects as an unknown signal name.
+        preemption_signal: null
+        log_remote_every_steps: 20
+      optimizer:
+        _target_: primus.backends.torchtitan.components.optimizer.triton_adamw.TritonFusedAdamW
       data:
         dataloader:
           # The latent is the resolution divided by 8.
@@ -58,16 +99,21 @@ modules:
           use_guidance_embeds: false
       primus_turbo:
         mx_linear: true
+        nondeterministic_attention: true
       primus_train:
         defer_host_sync: true
         fast_grad_clip: true
-      # Off: the fused GELU and the fused q/k norm with RoPE compute from stock BF16 linears or from fused
-      # q, k and v, which the converted layers are not, and the single-stream adaLN fusion needs the fused
-      # GELU.
+        clip_in_adam: true
+      # Off: the fused GELU computes from stock BF16 linears, and the single-stream adaLN fusion needs the
+      # fused GELU. The fused q/k norm with RoPE is on: it reads the fused QKV projections.
       primus_perf:
         flux_single_block_fresh_outputs: true
         flux_fused_gelu: false
         flux_fused_adaln: false
-        flux_fused_qk_norm_rope: false
+        flux_fused_qk_norm_rope: true
+        flux_qkv_bias_in_op: true
+        flux_qk_rope_bf16_tables: true
+        flux_fsdp_copy_engine_gather: symm
+        inductor_coordinate_descent_tuning: true
         # On: it acts on the gated residual and the norms, which the converted layers leave in BF16.
         flux_fused_adaln_dual: true
