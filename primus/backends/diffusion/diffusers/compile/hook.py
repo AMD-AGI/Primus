@@ -33,12 +33,17 @@ blocks return slices of a joint tensor, which would otherwise be a second entry 
 from __future__ import annotations
 
 import logging
+import types
 from typing import Any, List
+
+import torch
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.compile.config import (
+    SECTION,
     CompileConfig,
     check_context_parallel,
+    moe_fullgraph_error,
 )
 
 COMPILE_PREPARE_HOOK_ORDER = 290
@@ -69,21 +74,53 @@ def compile_units(model: Any) -> List[Any]:
     return [getattr(u, "_checkpoint_wrapped_module", u) for u in model.fsdp_wrap_units()]
 
 
+def moe_layers(model: Any) -> List[Any]:
+    """The mixture-of-experts layers of the model (its ``ep_plan()``, token-choice layers included); empty for a model without one."""
+    plan = getattr(model, "ep_plan", None)
+    return list(plan() or ()) if callable(plan) else []
+
+
+def run_eagerly(layer: Any) -> None:
+    """Make ``layer``'s forward a deliberate graph break of the compiled block around it: ``torch.compiler.disable`` on the layer's class
+    function, set on the instance as a bound method (a ``deepcopy`` of the layer rebinds it to the copy). The layer's router, dispatch,
+    experts and combine then run eagerly and no routing value (the expert token counts are read on the host) enters a compiled graph; the
+    block's compiled parts see the layer's ``[B, S, D]`` output only. Idempotent."""
+    if getattr(layer.forward, "_primus_run_eagerly", False):
+        return
+    disabled = torch.compiler.disable(type(layer).forward)
+    disabled._primus_run_eagerly = True
+    layer.forward = types.MethodType(disabled, layer)
+
+
 def apply_compile(model: Any, cfg: CompileConfig) -> Any:
     kwargs = cfg.compile_kwargs()
+    layers = moe_layers(model)
+    if layers:
+        # a MoE block has one deliberate graph break, at its MoE layer: the block compiles with ``fullgraph=False``
+        if options.explicit(f"{SECTION}.fullgraph") and cfg.fullgraph:
+            raise ValueError(moe_fullgraph_error())
+        kwargs["fullgraph"] = False
     _warn_recompile_budget_once()
     if not hasattr(model, "fsdp_wrap_units"):
         raise ValueError("primus_diffusion_compile.enable is set but the model has no fsdp_wrap_units()")
     prepare = getattr(model, "prepare_for_compile", None)
     if prepare is not None:
         prepare()  # model-specific input stabilisation (e.g. Flux single blocks: contiguous outputs)
+    for layer in layers:
+        run_eagerly(layer)
     n = 0
     for unit in compile_units(model):
         unit.compile(**kwargs)
         n += 1
     if n == 0:
         raise ValueError("primus_diffusion_compile.enable is set but the model has no fsdp_wrap_units()")
-    _LOG.info("[compile] compiled %d wrap units (strategy=%s, %s)", n, cfg.strategy, kwargs)
+    _LOG.info(
+        "[compile] compiled %d wrap units (strategy=%s, %s)%s",
+        n,
+        cfg.strategy,
+        kwargs,
+        f"; {len(layers)} MoE layers run eagerly (one graph break each)" if layers else "",
+    )
     return model
 
 

@@ -24,6 +24,8 @@ knob                                   ``performance``
                                        under PP (``COMPILE_PP_DEFAULT_ON`` is False: compile under ``1f1b`` / interleaved PP is opt-in, an
                                        explicit ``true`` is honoured; ``zbv`` / ``dualpipev``, ``stage_metadata: dynamic``, a CUDA-graph
                                        ``mode`` / ``backend`` and the slice run refuse it),
+                                       with ``ep_size > 1`` or ``router: token_choice`` (opt-in: an explicit ``true`` compiles the blocks
+                                       with each MoE layer run eagerly),
                                        under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
                                        when ``keep_ffn_up_outputs`` is set (selective AC cannot see a compiled GEMM) or a quantized linear / fp8 attention
                                        is active (never run under fullgraph; explicit ``true`` still honoured)
@@ -359,8 +361,9 @@ def resolve(facts: Facts, public_sections: Optional[Dict[str, Any]] = None) -> R
             )
         elif facts.moe_dispatch:
             reason = (
-                f"parallelism.ep_size {facts.ep} > 1 / router: token_choice: ep: the expert all-to-all and DTensor expert weights are not "
-                "validated under compile (an explicit primus_diffusion_compile.enable: true is refused at setup)"
+                f"parallelism.ep_size {facts.ep} > 1 / router: token_choice: ep: compile of the expert dispatch is opt-in until a "
+                "step-time check; set primus_diffusion_compile.enable: true to compile the blocks with each MoE layer run eagerly "
+                "(one graph break per MoE block)"
             )
         elif facts.sharding in ("ddp", "zero1"):
             reason = (
