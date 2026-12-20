@@ -63,8 +63,9 @@ MAX_ELEMS = 2**30
 # Attribute of a parameter: the list of its gradients held for a later pass (the DDP hook of
 # grouped_grad_accum_patches.py owns it).
 HELD = "_primus_held_grads"
-# Smallest parameter (elements) whose first pass of a step may replace main_grad (grad_accum_first_write): the
-# small ones are added by the table kernel or by fused kernels of their own, which only add.
+# Smallest parameter (elements) whose first pass of a step may replace main_grad (grad_accum_first_write). A
+# smaller one is always added to: the clear and the read a store saves are nothing for it, and its other
+# writers (the table kernel, fused kernels of its own) only add.
 FIRST_WRITE_MIN = 2**20
 
 

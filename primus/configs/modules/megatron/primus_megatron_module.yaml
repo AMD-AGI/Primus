@@ -213,9 +213,10 @@ embedding_rows_grad: false
 # whose gradient is accumulated by the GEMM itself (gradient_accumulation_fusion). Checked bit for
 # bit on one GPU only (DP = EP = 1); keep 0 for multi-GPU runs until it is checked there.
 grad_accum_group: 0
-# With grad_accum_group and Primus-Turbo's gradient-buffer ownership (PRIMUS_TURBO_GRAD_OWNERSHIP=1): the
-# step's first pass over a parameter of at least 2**20 elements stores its sum instead of adding it into
-# main_grad, and that slice is no longer cleared: the same bits, no clear and no read of the buffer for it.
+# With grad_accum_group >= 2 and Primus-Turbo's gradient-buffer ownership (PRIMUS_TURBO_GRAD_OWNERSHIP=1,
+# whose patch then runs also without a fused wgrad): the step's first pass over a parameter of at least
+# 2**20 elements stores its sum instead of adding it into main_grad, and that slice is no longer cleared:
+# the same bits, no clear and no read of the buffer for it. One GPU only so far, like grad_accum_group.
 # Off by default: a fused writer outside Primus that only adds into a parameter whose gradient came through
 # the DDP hook in the step before fails the ownership check (an error before the reduction), and so does a
 # parameter that gets no gradient in a step after one in which it got one.

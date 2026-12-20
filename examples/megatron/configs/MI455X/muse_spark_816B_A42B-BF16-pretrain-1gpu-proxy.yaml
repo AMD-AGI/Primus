@@ -47,6 +47,8 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #     older one ignores the three switches. A step of more micro-batches merges them in groups
 #     of this limit: a larger one saves more (12 micro-batches per step, MXFP8: 4 instead of 2
 #     is 3-4% faster) and holds one more set of operands per layer for each extra micro-batch.
+#     A slice that is left uncleared must be replaced in every step: one that is not (a
+#     parameter without a gradient in that step) stops the run before the gradient reduction.
 #
 # Run (one GPU, e.g. ROCR_VISIBLE_DEVICES=3 in the container):
 #   GPUS_PER_NODE=1 bash ./runner/primus-cli direct -- train pretrain \
