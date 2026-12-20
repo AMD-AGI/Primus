@@ -391,13 +391,16 @@ def new_delayed_scaling():
     return DelayedScaling()
 
 
-def make_fp8_state(recipe, linear: nn.Linear):
+def make_fp8_state(recipe, linear: nn.Linear, *, weight_prequantized: bool = False):
     """A new forward scaling state of ``recipe`` for the FP8 GEMM of ``linear`` (its ``fp8_config``), on the device of its weight: the
     operands of the GEMM are on that device, and Turbo's op refuses a state on another one. It holds the scales of the activation and
-    of the weight, the two operands the forward casts (``make_forward_state``)."""
+    of the weight, the two operands the forward casts (``make_forward_state``). ``weight_prequantized``: the weight arrives as an
+    ``FP8H16PrequantizedWeight`` from the FSDP2 gather (``mxfp6_prequant_gather``) and carries its own scale, so the state is Turbo's
+    activation-only one (``operands=("input",)``), and Turbo's op refuses it with any other weight."""
     from primus_turbo.pytorch.core import make_forward_state
 
-    return make_forward_state(recipe, linear.fp8_config, device=linear.weight.device)
+    operands = ("input",) if weight_prequantized else ("input", "weight")
+    return make_forward_state(recipe, linear.fp8_config, device=linear.weight.device, operands=operands)
 
 
 def preserve_recipe(recipe):
@@ -575,6 +578,50 @@ def _require_fp8_switch(lp) -> None:
         raise RuntimeError(f"{key}: Turbo rejects the FP8 switch config: {exc}") from exc
 
 
+def _require_fp8_gather() -> None:
+    """Raise unless Primus-Turbo has the FP8 pre-quantized gather (``ops.fp8_prequant``), the FSDP2 gather reset (``dist``) and
+    ``make_forward_state(operands=)`` (the activation-only state of a weight that arrives with its own scale) that the A6W4 -> FP8 switch
+    needs with ``mxfp6_prequant_gather: true``. Feature detection on public names, never on a version number.
+    """
+    import importlib
+
+    import primus_turbo
+
+    from primus.backends.diffusion.diffusers.distributed.mx6_prequant_gather import (
+        require_fp8_ops,
+    )
+
+    modules = []
+    for name in ("primus_turbo.pytorch.ops.fp8_prequant", "primus_turbo.pytorch.dist"):
+        try:
+            modules.append(importlib.import_module(name))
+        except ImportError as exc:
+            raise RuntimeError(
+                f"{SECTION}.fprop_switch_step with {SECTION}.mxfp6_prequant_gather: true needs a Primus-Turbo with the FP8 pre-quantized gather "
+                f"and the FSDP2 gather reset; installed primus_turbo {getattr(primus_turbo, '__version__', 'unknown')} has no {name} ({exc})"
+            ) from exc
+    try:
+        require_fp8_ops(*modules)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"installed primus_turbo {getattr(primus_turbo, '__version__', 'unknown')}: {exc}"
+        ) from exc
+    import inspect
+
+    from primus_turbo.pytorch.core import make_forward_state
+
+    try:
+        has_operands = "operands" in inspect.signature(make_forward_state).parameters
+    except (TypeError, ValueError):
+        has_operands = False
+    if not has_operands:
+        raise RuntimeError(
+            f"{SECTION}.fprop_switch_step with {SECTION}.mxfp6_prequant_gather: true needs make_forward_state(operands=): the gathered FP8 "
+            "weight carries its own scale, so its linear's state is the activation-only one; installed primus_turbo "
+            f"{getattr(primus_turbo, '__version__', 'unknown')} lacks it"
+        )
+
+
 def _preflight_fp8_switch(p: Precision) -> None:
     """Run Turbo's FP8 forward with the A6W4 MXFP4 backward twice, eagerly, at setup (forward and backward of one 256 x 256 output
     tile, K 1024, constants), with a recipe step in between: the first call casts both operands dynamically and records their amaxes,
@@ -665,6 +712,8 @@ class TurboBackend:
             _preflight_gemm(p)
         if p.a6w4_fp8_switch:  # also when the A6W4 linears are a group, not ``linear``
             _require_fp8_switch(lp)
+            if p.mxfp6_prequant_gather:
+                _require_fp8_gather()
             _preflight_fp8_switch(p)
 
     def fp6(self, p: Precision) -> Convert:
