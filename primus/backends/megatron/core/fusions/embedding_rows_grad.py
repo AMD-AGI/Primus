@@ -116,8 +116,10 @@ class _RowsGradEmbedding(torch.autograd.Function):
 
             flush_held(weight)
         # the rows are added: a buffer slice the ownership patch left uncleared (the dense gradient
-        # replaced it in the step before, grad_accum_first_write) is cleared first
+        # replaced it in the step before, grad_accum_first_write) is cleared first, and no later pass of
+        # the step replaces the slice
         grad_first_write.clear_if_left(weight.main_grad)
+        grad_first_write.note_added(weight.main_grad)
         add_embedding_grad_(weight.main_grad.view(weight.shape), grad_output.contiguous(), ids)
         weight.grad_added_to_main_grad = True
         # Megatron's convention for a gradient already in main_grad (TE's fused wgrad

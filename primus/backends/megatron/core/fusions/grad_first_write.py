@@ -15,10 +15,11 @@ uncleared when its producer replaced it on the first write of the previous step
 * A writer that only adds (Megatron's ``add_`` in the DDP hook, the row-wise embedding gradient) calls
   :func:`clear_if_left` first: a slice whose writer changed between two steps is cleared there instead of being
   added onto the previous step's values, and is no first-write slice any more.
-* The DDP hook reports every addition it does not make itself with :func:`note_added` (it runs once per
-  micro-batch for every parameter, also behind a fused writer), and the grouped hook accumulate a first pass of
-  its own that only adds: such a slice is no longer due in this step, so a later pass adds to it instead of
-  replacing what is already there.
+* Every addition that no producer records is reported with :func:`note_added`: by the DDP hook for the ones it
+  does not make itself (it runs once per micro-batch for every parameter, also behind a fused writer), by the
+  row-wise embedding gradient, and by the grouped hook accumulate for a first pass of its own that only adds.
+  Such a slice is no longer due in this step, so a later pass adds to it instead of replacing what is already
+  there, and it is not cleared any more either.
 
 Everything here is a no-op (never due, nothing left) until :func:`enable` succeeds, and without the consumer patch:
 Primus-Turbo then never reports a first write as due.
@@ -89,10 +90,13 @@ def record(main_grad: torch.Tensor) -> None:
 
 def clear_if_left(main_grad: torch.Tensor) -> None:
     """Before a write that only adds: clear ``main_grad`` when the consumer left it uncleared and nothing has
-    replaced it in this step. Recorded as a plain overwrite, not a first write: in a step of several micro-batches
-    the consumer clears the slice itself again (with one per step it stays left, and is cleared here)."""
+    replaced it or been added to it in this step (clearing after an unrecorded addition would drop it: the
+    slice stays unrecorded, and the consumer's check stops the step). Recorded as a plain overwrite, not a first
+    write: in a step of several micro-batches the consumer clears the slice itself again (with one per step it
+    stays left, and is cleared here)."""
     if _ownership is None or not _left:
         return
-    if _key(main_grad) in _left and _ownership.first_write_due(main_grad):
+    key = _key(main_grad)
+    if key in _left and key not in _added and _ownership.first_write_due(main_grad):
         main_grad.zero_()
         _ownership.record_overwrite(main_grad)

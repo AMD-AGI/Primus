@@ -98,13 +98,16 @@ def _other_write(param, grad) -> None:
     (``grad_added_to_main_grad``), or Megatron's ``add_``, which follows. For ``grad_accum_first_write``: a
     slice the ownership patch left uncleared is cleared before Megatron's ``add_``, and no later pass of
     this step replaces the slice. Behind a fused writer nothing is cleared, also where Megatron adds as well
-    (a shared weight, ``zero_out_wgrad``): its addition is in the slice already."""
+    (a shared weight, ``zero_out_wgrad``): its addition is in the slice already, whatever ``param.grad``
+    holds."""
     main = getattr(param, "main_grad", None)
-    if grad is None or main is None or not grad_first_write.enabled():
+    if main is None or not grad_first_write.enabled():
         return
-    if not param.grad_added_to_main_grad:
+    if param.grad_added_to_main_grad:
+        grad_first_write.note_added(main)
+    elif grad is not None:
         grad_first_write.clear_if_left(main)
-    grad_first_write.note_added(main)
+        grad_first_write.note_added(main)
 
 
 def flush_due() -> None:
