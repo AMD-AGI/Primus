@@ -597,6 +597,19 @@ class PrimusNucleusMoEImageTransformer(PrimusDiffusionModel, NucleusMoEImageTran
 
     @classmethod
     def load(cls, config, torch_dtype=None, ep_slice=None, meta=False) -> "PrimusNucleusMoEImageTransformer":
+        """``_load`` (below), then the stock expert-choice layers swapped to ``NucleusExpertChoiceMoE``: their output keeps the dtype a dense
+        FFN returns under autocast (``moe_dtype.py``). One place for every build path (random init, checkpoint, local slice, meta build).
+        """
+        from primus.backends.diffusion.diffusers.models.nucleus_image.moe_dtype import (
+            swap_expert_choice_layers,
+        )
+
+        model = cls._load(config, torch_dtype, ep_slice, meta)
+        swap_expert_choice_layers(model)
+        return model
+
+    @classmethod
+    def _load(cls, config, torch_dtype=None, ep_slice=None, meta=False) -> "PrimusNucleusMoEImageTransformer":
         """Build the model from ``model.config``.
 
         * ``load_from_pretrained_path`` set: ``from_pretrained`` on a diffusers-format directory or hub id (``arch`` and
