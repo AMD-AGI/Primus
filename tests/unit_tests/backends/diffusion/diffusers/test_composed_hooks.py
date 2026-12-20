@@ -104,8 +104,10 @@ def test_hook_orders_and_discovery(fresh_options):
         ("compile_prepare", 290),
         ("activation_checkpointing", 300),
         ("pipeline_parallel", 350),
+        ("pipeline_slice", 350),
         ("expert_parallel_fsdp", 390),
         ("fsdp", 400),
+        ("pipeline_slice_fsdp", 400),  # registered between the FSDP and DDP hooks (distributed/register.py)
         ("ddp", 400),
         # a meta-built stage is allocated and filled last: after the pipeline trim and the FSDP / DDP wrapping (4xx) that run on the meta
         # model, before compile (500), which wants real parameters
