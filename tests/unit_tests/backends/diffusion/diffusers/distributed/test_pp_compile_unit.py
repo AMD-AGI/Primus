@@ -350,13 +350,21 @@ def _engine_and_log(monkeypatch):
     return PipelineEngine.__new__(PipelineEngine), lines
 
 
-def _graphs_counter(value, breaks=0):
+def _graphs_counter(value, breaks=0, reason=None):
+    """``reason``: the text of the break reasons' key (default: the deliberate break of a MoE layer run eagerly, with the address and
+    the explanation dynamo appends after its first line)."""
     from torch._dynamo.utils import counters
+
+    from primus.backends.diffusion.diffusers.compile.hook import DELIBERATE_BREAK
 
     counters.clear()
     counters["stats"]["unique_graphs"] = value
     if breaks:
-        counters["graph_break"]["a break"] = breaks
+        key = (
+            reason
+            or f"{DELIBERATE_BREAK}\n  Explanation: Skip calling function `<function F.forward at 0x7f>`"
+        )
+        counters["graph_break"][key] = breaks
 
 
 def test_rank_zero_logs_the_graph_counts_once_after_the_second_step_with_compile_on(
@@ -382,6 +390,59 @@ def test_rank_zero_logs_the_graph_counts_once_after_the_second_step_with_compile
     eng._note_compile_graphs(pm)
     eng._note_compile_graphs(pm)
     assert len(lines) == 1  # once per run
+
+
+def _break_warnings(caplog):
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if "graph break(s) other than a MoE layer run eagerly" in r.getMessage()
+    ]
+
+
+def test_rank_zero_warns_once_about_a_graph_break_other_than_the_moe_layer(
+    fresh_options, monkeypatch, caplog
+):
+    from types import SimpleNamespace
+
+    fresh_options.load({"primus_diffusion_compile": {"enable": True}})
+    eng, lines = _engine_and_log(monkeypatch)
+    pm = SimpleNamespace(rank=0)
+    with caplog.at_level("WARNING"):
+        _graphs_counter(1)
+        eng._note_compile_graphs(pm)
+        _graphs_counter(
+            1,
+            breaks=2,
+            reason="Call to `torch._dynamo.graph_break()`\n  Explanation: User-inserted graph break.",
+        )
+        eng._note_compile_graphs(pm)
+        eng._note_compile_graphs(pm)
+        eng._note_compile_graphs(pm)
+    warned = _break_warnings(caplog)
+    assert len(warned) == 1 and "Call to `torch._dynamo.graph_break()`" in warned[0], warned
+    assert len(lines) == 1 and "2 graph break(s)" in lines[0]  # the count line is logged as before
+
+
+def test_the_deliberate_break_and_other_ranks_raise_no_graph_break_warning(
+    fresh_options, monkeypatch, caplog
+):
+    from types import SimpleNamespace
+
+    fresh_options.load({"primus_diffusion_compile": {"enable": True}})
+    eng, _ = _engine_and_log(monkeypatch)
+    with caplog.at_level("WARNING"):
+        _graphs_counter(1)
+        eng._note_compile_graphs(SimpleNamespace(rank=0))
+        _graphs_counter(1, breaks=3)  # the default reason is the deliberate one
+        eng._note_compile_graphs(SimpleNamespace(rank=0))
+    assert _break_warnings(caplog) == []
+    eng2, _ = _engine_and_log(monkeypatch)
+    with caplog.at_level("WARNING"):
+        for _ in range(2):
+            _graphs_counter(1, breaks=1, reason="Call to `torch._dynamo.graph_break()`\n  x")
+            eng2._note_compile_graphs(SimpleNamespace(rank=1))
+    assert _break_warnings(caplog) == []  # rank 0 only
 
 
 def test_another_rank_than_zero_and_a_run_without_compile_log_nothing(fresh_options, monkeypatch):

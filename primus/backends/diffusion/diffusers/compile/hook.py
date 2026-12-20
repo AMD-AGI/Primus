@@ -92,6 +92,36 @@ def run_eagerly(layer: Any) -> None:
     layer.forward = types.MethodType(disabled, layer)
 
 
+#: the first line of the graph-break reason dynamo counts for a function wrapped by ``torch.compiler.disable``: the deliberate break of a
+#: MoE layer run eagerly (:func:`run_eagerly`)
+DELIBERATE_BREAK = "Skip calling `torch.compiler.disable()`d function"
+
+
+def unexpected_graph_breaks() -> List[str]:
+    """The first lines of the graph-break reasons dynamo has counted in this process other than the deliberate break of a MoE layer run
+    eagerly. A MoE model compiles with ``fullgraph: false`` for every block, so a new break anywhere (an attention part, the dense block)
+    would otherwise run part of a compiled block eagerly without a word. A break of another ``torch.compiler.disable``d function counts
+    as the deliberate one (same first line)."""
+    from torch._dynamo.utils import counters
+
+    reasons = {str(key).split("\n", 1)[0] for key in counters["graph_break"]}
+    reasons.discard(DELIBERATE_BREAK)
+    return sorted(reasons)
+
+
+def warn_unexpected_graph_breaks() -> List[str]:
+    """Log one warning (the caller decides which rank and when: once, after the first compiled step) when
+    :func:`unexpected_graph_breaks` is not empty; returns the reasons."""
+    reasons = unexpected_graph_breaks()
+    if reasons:
+        _LOG.warning(
+            "[compile] graph break(s) other than a MoE layer run eagerly: %s. Part of a compiled block runs eagerly and the graph is split "
+            "(more cache entries); find the cause with TORCH_LOGS=graph_breaks.",
+            "; ".join(reasons),
+        )
+    return reasons
+
+
 def apply_compile(model: Any, cfg: CompileConfig) -> Any:
     kwargs = cfg.compile_kwargs()
     layers = moe_layers(model)
