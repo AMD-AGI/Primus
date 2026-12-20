@@ -102,15 +102,18 @@ a model that declares ``Capabilities(ep_routers=("token_choice",))`` (the regist
 ``ep_size``). All refusals above apply to it unchanged. ``aux_loss_coeff`` / ``bias_update_factor`` / ``expert_backend: loop`` are
 refused with ``router: expert_choice``; ``expert_backend`` defaults to ``loop`` with it and ``bmm`` is refused. Its one host sync (the
 per-layer counts) is confined to that mode. At ``ep_size`` 1 ``validate_token_choice`` refuses what is not validated (non-flow_matching
-objectives, selective AC) and the perf policy pins sync-free / the folded clip off, and compile off except under pipeline parallelism with ``1f1b`` or ``dualpipev``
-with ``defer_wgrad`` (``Facts.token_choice``).
+objectives, selective AC) and the perf policy pins sync-free / the folded clip off (``Facts.token_choice``) and compile off, except that
+compile is on by default under pipeline parallelism with ``1f1b`` or ``dualpipev`` with ``defer_wgrad``, and without pipeline parallelism only at
+``ep_size`` 4 with ``expert_backend: grouped_mm`` (see "Compile").
 **Notes:** the local safetensors fast path bypasses diffusers' key conversions and ``_keep_in_fp32_modules`` (strict
 key / shape check), and ``local_experts`` patches ``SwiGLUExperts.__init__`` class-wide (not thread-safe); the AC recompute of a token-choice
 block re-issues its count all-to-all and ``.tolist()`` (correct, symmetric; replaying the split lists is a possible optimisation, needs a
 GPU collective count).
 
-**Compile.** An explicit ``primus_diffusion_compile.enable: true`` is accepted (the performance policy keeps the default off for every model with MoE
-layers, except token choice under pipeline parallelism with ``1f1b`` or ``dualpipev`` with ``defer_wgrad``). Each MoE layer of the model's ``ep_plan()`` runs eagerly behind one deliberate graph break (``compile/hook.py``: ``run_eagerly``): its
+**Compile.** An explicit ``primus_diffusion_compile.enable: true`` is accepted (the performance policy turns it on by default under pipeline
+parallelism for token choice with ``1f1b`` or ``dualpipev`` with ``defer_wgrad``, and without pipeline parallelism for what a step-time check timed:
+token choice with ``expert_backend: grouped_mm`` at ``ep_size`` 4 and expert choice with the model's own experts at ``ep_size`` 1, with no activation
+checkpointing and ``fullgraph`` unset or false; other runs stay opt-in). Each MoE layer of the model's ``ep_plan()`` runs eagerly behind one deliberate graph break (``compile/hook.py``: ``run_eagerly``): its
 dispatch reads the expert token counts on the host, which a graph must not see; the blocks compile with ``fullgraph: false`` and an explicit
 ``fullgraph: true`` is refused at setup. The all-to-alls, the hook points of the threaded DualPipeV overlap and the deferred expert weight gradient all
 sit inside the eager layer.
