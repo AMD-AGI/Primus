@@ -271,8 +271,13 @@ def test_patched_forward_keeps_megatron_where_it_must():
         assert uses_original(m)
     hooked = _FakeEmbedding(100, 32)
     setattr(hooked, _UNTIED, True)
-    hooked.register_forward_pre_hook(lambda mod, args: None)
+    hooked.register_forward_hook(lambda mod, args, output: None)
     assert uses_original(hooked)
+    # a forward pre-hook (overlap_param_gather's) runs before the lookup: the row-wise route stays
+    pre_hooked = _FakeEmbedding(100, 32)
+    setattr(pre_hooked, _UNTIED, True)
+    pre_hooked.register_forward_pre_hook(lambda mod, args: None)
+    assert not uses_original(pre_hooked)
     no_buffer = _FakeEmbedding(100, 32)
     setattr(no_buffer, _UNTIED, True)
     del no_buffer.weight.main_grad

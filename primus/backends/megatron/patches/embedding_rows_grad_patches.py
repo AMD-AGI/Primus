@@ -18,10 +18,12 @@ That protocol drops every other gradient of the parameter, so the path is taken 
 embeddings of a ``GPTModel`` built without ``share_embeddings_and_output_weights`` and without
 multi-token prediction (whose layers look the embedding up again: autograd would sum those
 lookups' gradients before the hook's single ``add_``, the rows would be added one by one). Tensor
-parallelism, GTP rematerialisation, ``deterministic_mode``, ``reduce_scatter_embeddings``, module
-hooks and every case ``embedding_rows_grad.eligible`` does not cover keep Megatron's forward;
-the route may change between micro-batches of a step (the dense route clears the flag in its
-backward, see ``_dense_forward``).
+parallelism, GTP rematerialisation, ``deterministic_mode``, ``reduce_scatter_embeddings``, forward
+and backward module hooks and every case ``embedding_rows_grad.eligible`` does not cover keep
+Megatron's forward; the route may change between micro-batches of a step (the dense route clears
+the flag in its backward, see ``_dense_forward``). Forward pre-hooks do not change the route: they
+run before the lookup and see only its input (the DDP's ``overlap_param_gather`` hook, which
+finishes the weight's all-gather, is one).
 """
 
 from primus.core.patches import PatchContext, get_args, register_patch
@@ -32,12 +34,8 @@ _UNTIED = "_primus_embedding_weight_untied"
 
 
 def _has_hooks(module) -> bool:
-    return bool(
-        module._forward_hooks
-        or module._forward_pre_hooks
-        or module._backward_hooks
-        or module._backward_pre_hooks
-    )
+    """Hooks that see the lookup's output or its gradients (forward pre-hooks see neither)."""
+    return bool(module._forward_hooks or module._backward_hooks or module._backward_pre_hooks)
 
 
 def _dense_forward(original_forward, module, input_):
@@ -83,7 +81,7 @@ def make_forward(original_forward):
         if self.reduce_scatter_embeddings:
             return dense(self, input_, "reduce_scatter_embeddings")
         if _has_hooks(self):
-            return dense(self, input_, "module hooks (such as overlap_param_gather's)")
+            return dense(self, input_, "forward or backward module hooks")
         # Imported here: only a run with the switch on needs Triton.
         from primus.backends.megatron.core.fusions import embedding_rows_grad as erg
 
