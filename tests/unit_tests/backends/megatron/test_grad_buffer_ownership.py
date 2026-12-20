@@ -370,6 +370,46 @@ class TestIsEnabled:
         assert gbo._is_enabled(ctx=None) is True
 
 
+class TestIsEnabledMXFP6FusedWgrad:
+    """``mxfp6_fused_wgrad_accum`` is a second fused-wgrad producer the patch may trust."""
+
+    def test_true_with_mxfp6_fused_wgrad_and_no_megatron_fusion(self, monkeypatch):
+        monkeypatch.setattr(gbo, "_DISABLED", False)
+        monkeypatch.setattr(
+            gbo,
+            "get_args",
+            lambda ctx: SimpleNamespace(gradient_accumulation_fusion=False, mxfp6_fused_wgrad_accum=True),
+        )
+        monkeypatch.setattr(gbo, "is_primus_turbo_can_patch", lambda ctx: True)
+
+        assert gbo._is_enabled(ctx=None) is True
+
+    def test_false_when_neither_fused_wgrad_path_is_on(self, monkeypatch):
+        monkeypatch.setattr(gbo, "_DISABLED", False)
+        monkeypatch.setattr(
+            gbo,
+            "get_args",
+            lambda ctx: SimpleNamespace(gradient_accumulation_fusion=False, mxfp6_fused_wgrad_accum=False),
+        )
+        monkeypatch.setattr(
+            gbo, "is_primus_turbo_can_patch", lambda ctx: pytest.fail("must short-circuit before this")
+        )
+
+        assert gbo._is_enabled(ctx=None) is False
+
+    def test_cuda_graphs_still_block_the_mxfp6_path(self, monkeypatch):
+        monkeypatch.setattr(gbo, "_DISABLED", False)
+        args = SimpleNamespace(
+            gradient_accumulation_fusion=False, mxfp6_fused_wgrad_accum=True, enable_cuda_graph=True
+        )
+        monkeypatch.setattr(gbo, "get_args", lambda ctx: args)
+        monkeypatch.setattr(
+            gbo, "is_primus_turbo_can_patch", lambda ctx: pytest.fail("must short-circuit before this")
+        )
+
+        assert gbo._is_enabled(ctx=None) is False
+
+
 class TestOwnershipRotation:
     def test_pipeline_warmup_writes_are_discarded_before_iteration_zero(self):
         warmup_grad = torch.empty(8)

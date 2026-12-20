@@ -52,6 +52,11 @@ common:
   - key: stderr_sink_level
     reason: Primus logging level, declared by primus/configs/modules/module_base.yaml.
     consumer: primus/core/base_module.py
+  - key: env
+    reason: >-
+      Top-level per-config environment overrides, applied to os.environ before the
+      runtime starts and never forwarded to the backend.
+    consumer: primus/core/runtime/train_runtime.py
 
 torchtitan:
   - key: model.*

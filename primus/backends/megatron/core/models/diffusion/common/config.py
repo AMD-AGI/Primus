@@ -35,6 +35,18 @@ class BaseDiffusionConfig(TransformerConfig):
         mxfp4_backward_precision: MXFP4 backward precision, 'mxfp4' or 'fp8' (default: 'mxfp4')
         mxfp4_forward_precision: MXFP4 forward precision, 'mxfp4' or 'bf16' (default: 'mxfp4')
         mxfp4_gradient_stochastic_rounding: Stochastic rounding on gradients (default: False)
+        fp6: MXFP6 (E2M3) linear layers in the local spec, 'mxfp6' or None (default: None)
+        mxfp6_fused_wgrad_accum: MXFP6 linears write their weight gradient into main_grad
+            (default: False)
+        mxfp6_fused_mlp: MXFP6 MLPs fold the bias + GELU into the packer (default: False)
+        mxfp6_default_backend: Primus-Turbo's MXFP6 GEMM backend the linears try first
+            (``Float6QuantConfig.default_backend``): 'default' (Turbo's own: the native FLYDSL kernel), 'flydsl_hybrid'
+            (opt in to the generated-asm GEMMs and the tilescale operand layout; falls back through Turbo's
+            dispatcher where it cannot take a GEMM), 'flydsl' or 'aiter' (default: 'default')
+        mxfp6_bwd_fp4_dgrad / mxfp6_bwd_fp4_wgrad: MXFP6 linears run dgrad / wgrad in MXFP4
+            (default: False)
+        mxfp6_fwd_fp4_joint_mlp / _parts / mxfp6_fwd_fp4_joint_txt_proj: Flux joint blocks'
+            linears that run the MXFP4 forward (default: off / 'all' / off)
         sensitive_layers_enabled: Enable sensitive layer configuration (default: False)
         sensitive_layers_start: Number of sensitive layers at start (default: 0)
         sensitive_layers_end: Number of sensitive layers at end (default: 0)
@@ -82,6 +94,41 @@ class BaseDiffusionConfig(TransformerConfig):
     # Stochastic rounding on MXFP4 gradients (paper Section 4.4)
     mxfp4_gradient_stochastic_rounding: bool = False
 
+    # MXFP6 (E2M3) linear layers of the local spec (PrimusTurboMXFP6LocalSpecProvider).
+    # A field of its own rather than an fp4 value: Megatron validates fp4 against fp8 and
+    # has no MXFP6, so the cross-checks live in __post_init__.
+    fp6: Optional[str] = None
+
+    # MXFP6 linears write their weight gradient into main_grad themselves -- with a beta=0
+    # store that the grad-buffer ownership patch may skip clearing when the step has a single
+    # contribution, otherwise added. Megatron's gradient_accumulation_fusion does the same for
+    # the MXFP6 linears but also moves every other linear onto its fused kernel.
+    mxfp6_fused_wgrad_accum: bool = False
+
+    # Build MLPs as MXFP6FusedMLP: fc1 -> bias + GELU(tanh) -> fc2 as one op, with the
+    # activation applied inside the MXFP6 packer. Raises at build time if an MLP cannot be
+    # fused (activation other than tanh GELU, gated linear unit, ...).
+    mxfp6_fused_mlp: bool = False
+
+    # Primus-Turbo's MXFP6 GEMM backend, as Float6QuantConfig.default_backend: "default" leaves Turbo's own (the
+    # native FLYDSL kernel, AITER's operand layout); "flydsl_hybrid" opts in to the generated-asm GEMMs (and the
+    # tilescale layout where they take the shape). A default, not a pin: where the backend cannot take a GEMM
+    # Turbo's dispatcher falls back (a warning; an error under PRIMUS_TURBO_STRICT_DISPATCH), unlike
+    # turbo_gemm_backend: fp6:... .
+    mxfp6_default_backend: str = "default"
+
+    # Per-direction precision of the MXFP6 linears (the keys of the MXFP6 / MXFP4 Flux recipe: MXFP6
+    # forward, MXFP4 backward). The backward GEMMs in MXFP4 (A4W4), every operand rounded to nearest,
+    # from MXFP4 directions of the same packs.
+    mxfp6_bwd_fp4_dgrad: bool = False
+    mxfp6_bwd_fp4_wgrad: bool = False
+    # The forward in MXFP4 for the Flux joint blocks' stream MLP GEMMs named by _parts ("all" or a comma
+    # list of img_fc1, img_fc2, txt_fc1, txt_fc2) and for the text stream's attention out-projection,
+    # until mxfp6_fwd_fp4_heal_iter (a training argument, see mxfp6_fwd_fp4_heal_patches).
+    mxfp6_fwd_fp4_joint_mlp: bool = False
+    mxfp6_fwd_fp4_joint_mlp_parts: str = "all"
+    mxfp6_fwd_fp4_joint_txt_proj: bool = False
+
     # Sensitive layer configuration (clean naming, maps to Megatron internals)
     sensitive_layers_enabled: bool = False
     sensitive_layers_start: int = 0
@@ -120,6 +167,8 @@ class BaseDiffusionConfig(TransformerConfig):
             self.first_last_layers_bf16 = True
             self.num_layers_at_start_in_bf16 = self.sensitive_layers_start
             self.num_layers_at_end_in_bf16 = self.sensitive_layers_end
+
+        self._validate_fp6()
 
         if self.sensitive_layers_enabled and self.sensitive_layer_precision == "tw_fp8":
             _deferred_fp8 = "e4m3" if self.fp8 is None else None
@@ -165,6 +214,45 @@ class BaseDiffusionConfig(TransformerConfig):
         # Run configuration validation on construction. (Subclass fields used by
         # validate() are plain dataclass fields, so they are already populated.)
         self.validate()
+
+    def _validate_fp6(self):
+        """Cross-checks for the Primus-owned MXFP6 fields (before the deferred FP8 settings)."""
+        if self.fp6 is None:
+            for key in (
+                "mxfp6_fused_wgrad_accum",
+                "mxfp6_fused_mlp",
+                "mxfp6_bwd_fp4_dgrad",
+                "mxfp6_bwd_fp4_wgrad",
+                "mxfp6_fwd_fp4_joint_mlp",
+                "mxfp6_fwd_fp4_joint_txt_proj",
+            ):
+                if getattr(self, key):
+                    raise ValueError(f"{key}=True needs fp6='mxfp6'.")
+            if self.mxfp6_default_backend != "default":
+                raise ValueError(f"mxfp6_default_backend={self.mxfp6_default_backend!r} needs fp6='mxfp6'.")
+            return
+        if self.fp6 != "mxfp6":
+            raise ValueError(f"fp6 must be None or 'mxfp6', got {self.fp6!r}.")
+        # Primus-Turbo-free helpers: importing Primus-Turbo initialises a GPU, and this runs on any host.
+        from primus.backends.megatron.core.extensions.mxfp6_precision import (
+            check_default_backend_name,
+            joint_mlp_parts,
+        )
+
+        check_default_backend_name(self.mxfp6_default_backend)  # raises on an unknown backend name
+        if self.mxfp6_fwd_fp4_joint_mlp:
+            joint_mlp_parts(self.mxfp6_fwd_fp4_joint_mlp_parts)  # raises on an unknown part
+        if self.fp4 is not None:
+            raise ValueError("fp6 and fp4 cannot both be set.")
+        if self.fp8 is not None:
+            raise ValueError(
+                "fp6 and fp8 cannot both be set (sensitive_layer_precision may still be tw_fp8)."
+            )
+        if self.transformer_impl != "local":
+            raise ValueError(
+                f"fp6 needs transformer_impl='local' (the MXFP6 linears are local-spec modules), "
+                f"got {self.transformer_impl!r}."
+            )
 
     def validate(self):
         """
