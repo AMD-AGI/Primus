@@ -21,7 +21,8 @@ layers no longer match the expert-choice model's). ``primus_diffusion_moe.top_k`
 (``TokenChoiceBackendHook``). Routing is dropless: every token reaches ``top_k`` experts, no capacity.
 
 The block calls ``img_mlp(img_modulated, img_normed, timestep=temb)`` and takes one tensor back, which this layer returns (the aux loss
-joins the backward pass through ``AuxLossAutoScaler`` and is not a return value).
+joins the backward pass through ``AuxLossAutoScaler`` and is not a return value). Under autocast the tensor is in the compute dtype, as the
+dense FFN's (``moe_dtype.py``), so the residual stream of a MoE block keeps the dtype of a dense block's.
 """
 
 from __future__ import annotations
@@ -36,6 +37,9 @@ from primus.backends.diffusion.diffusers.distributed.ep_token_choice import (
     TokenChoiceExperts,
     TokenChoiceGate,
     TokenChoiceMoE,
+)
+from primus.backends.diffusion.diffusers.models.nucleus_image.moe_dtype import (
+    to_compute_dtype,
 )
 
 #: the DeepSeek-V3-style router preset (everything the YAML does not set)
@@ -64,7 +68,8 @@ class NucleusTokenChoiceMoE(TokenChoiceMoE):
         out = self.experts(hidden_states.reshape(bs * slen, dim), weights, indices)
         if self.shared_expert is not None:
             out = out + self.shared_expert(hidden_states).reshape(bs * slen, dim)
-        return out.reshape(bs, slen, dim)
+        # under autocast the inputs are fp32 (the pre-MLP LayerNorm) and so is ``out``; return the dtype the dense FFN returns (moe_dtype.py)
+        return to_compute_dtype(out).reshape(bs, slen, dim)
 
 
 def retarget_layer(layer: nn.Module, top_k: Optional[int], shared_expert: Optional[bool]) -> None:
