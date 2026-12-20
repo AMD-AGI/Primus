@@ -436,7 +436,7 @@ def test_the_policy_keeps_compile_off_for_every_model_with_moe_layers_and_honour
     ):
         item = pol.resolve(facts, {}).items[pol.K_COMPILE]
         assert item.value is False and item.source == "pinned" and "opt-in" in item.note, item
-        assert "a model with MoE layers" in item.note, item
+        assert "a model that declares MoE layers" in item.note, item
         assert "refused at setup" not in item.note  # the refusal is gone: an explicit enable compiles
     _load(
         primus_diffusion_perf={"policy": "performance"},
