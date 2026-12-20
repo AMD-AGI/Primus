@@ -217,7 +217,8 @@ grad_accum_group: 0
 # step's first pass over a parameter of at least 2**20 elements stores its sum instead of adding it into
 # main_grad, and that slice is no longer cleared: the same bits, no clear and no read of the buffer for it.
 # Off by default: a fused writer outside Primus that only adds into a parameter whose gradient came through
-# the DDP hook in the step before fails the ownership check (an error before the reduction).
+# the DDP hook in the step before fails the ownership check (an error before the reduction), and so does a
+# parameter that gets no gradient in a step after one in which it got one.
 grad_accum_first_write: false
 # Same patch: hold the gradients of small parameters (norm weights, residual gates: up to 64K
 # elements) and add them into main_grad with one launch per backward pass (or before a bucket's

@@ -126,15 +126,18 @@ def test_clear_if_left_only_touches_a_left_slice_nothing_replaced(ownership):
 def test_hook_reports_additions_it_does_not_make(ownership):
     from primus.backends.megatron.patches.grouped_grad_accum_patches import _other_write
 
-    def param(grad_added):
-        p = SimpleNamespace(main_grad=_stale(torch.float32), grad_added_to_main_grad=grad_added)
+    def param(grad_added, **more):
+        p = SimpleNamespace(main_grad=_stale(torch.float32), grad_added_to_main_grad=grad_added, **more)
         gfw.note_left([gfw._key(p.main_grad)])
         return p
 
-    megatron, fused, none = param(False), param(True), param(False)
+    megatron, fused, none, shared = param(False), param(True), param(False), param(True, zero_out_wgrad=True)
     grad = torch.zeros(N, device="cuda")
     _other_write(megatron, grad)  # Megatron's add_ follows: the left slice is cleared first
     _other_write(fused, grad)  # a fused writer's addition is in: nothing to clear here
+    _other_write(shared, grad)  # ... also where Megatron adds too: the ownership check fails the step
     _other_write(none, None)  # no gradient in this micro-batch
-    assert not megatron.main_grad.any() and fused.main_grad.isnan().all() and none.main_grad.isnan().all()
+    assert not megatron.main_grad.any() and none.main_grad.isnan().all()
+    assert fused.main_grad.isnan().all() and shared.main_grad.isnan().all()
+    assert ownership.written == {gfw._key(megatron.main_grad): False}  # the one clear, a plain overwrite
     assert not gfw.due(megatron.main_grad) and not gfw.due(fused.main_grad) and gfw.due(none.main_grad)

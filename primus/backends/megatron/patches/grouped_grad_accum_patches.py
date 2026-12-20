@@ -54,7 +54,8 @@ parameter, so a slice that got any addition this hook does not make (a fused wri
 ``add_``) is added to for the rest of the step, and a slice left uncleared is cleared before such an
 addition. A fused writer outside Primus that only adds, on a parameter whose gradient came through
 this hook in the step before, is caught by the ownership patch's check before the reduction (an
-error, not a wrong gradient): the reason this stays opt-in.
+error, not a wrong gradient), and so is a parameter that gets no gradient in a step after one in
+which it got one: the reason this stays opt-in.
 
 A held gradient is autograd's tensor, not a copy. A Function that returns a reused buffer as a
 weight gradient would overwrite a held one, so the hook raises when a new gradient shares its
@@ -96,11 +97,12 @@ def _other_write(param, grad) -> None:
     """``param.main_grad`` gets an addition this hook does not make: a fused writer's, already in
     (``grad_added_to_main_grad``), or Megatron's ``add_``, which follows. For ``grad_accum_first_write``: a
     slice the ownership patch left uncleared is cleared before Megatron's ``add_``, and no later pass of
-    this step replaces the slice."""
+    this step replaces the slice. Behind a fused writer nothing is cleared, also where Megatron adds as well
+    (a shared weight, ``zero_out_wgrad``): its addition is in the slice already."""
     main = getattr(param, "main_grad", None)
     if grad is None or main is None or not grad_first_write.enabled():
         return
-    if not param.grad_added_to_main_grad or getattr(param, "zero_out_wgrad", False):
+    if not param.grad_added_to_main_grad:
         grad_first_write.clear_if_left(main)
     grad_first_write.note_added(main)
 

@@ -424,6 +424,16 @@ class TestIsEnabled:
 
         assert gbo._is_enabled(ctx=None) is True
 
+    def test_true_with_only_the_grouped_first_write_pass(self, monkeypatch):
+        monkeypatch.setattr(gbo, "_DISABLED", False)
+        args = SimpleNamespace(grad_accum_group=2, grad_accum_first_write=True)
+        monkeypatch.setattr(gbo, "get_args", lambda ctx: args)
+        monkeypatch.setattr(gbo, "is_primus_turbo_can_patch", lambda ctx: True)
+
+        assert gbo._is_enabled(ctx=None) is True
+        args.grad_accum_group = 0  # no grouped pass: nothing records a claim
+        assert gbo._is_enabled(ctx=None) is False
+
 
 class TestOwnershipRotation:
     def test_pipeline_warmup_writes_are_discarded_before_iteration_zero(self):

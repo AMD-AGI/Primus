@@ -14,7 +14,7 @@ uncleared when its producer replaced it on the first write of the previous step
   its write and calls :func:`record` once it has stored: the slice then stays uncleared in the next step.
 * A writer that only adds (Megatron's ``add_`` in the DDP hook, the row-wise embedding gradient) calls
   :func:`clear_if_left` first: a slice whose writer changed between two steps is cleared there instead of being
-  added onto the previous step's values, and goes back to the framework's clear from the next step on.
+  added onto the previous step's values, and is no first-write slice any more.
 * The DDP hook reports every addition it does not make itself with :func:`note_added` (it runs once per
   micro-batch for every parameter, also behind a fused writer): such a slice is no longer due in this step, so a
   later pass adds to it instead of replacing what is already there.
@@ -88,8 +88,8 @@ def record(main_grad: torch.Tensor) -> None:
 
 def clear_if_left(main_grad: torch.Tensor) -> None:
     """Before a write that only adds: clear ``main_grad`` when the consumer left it uncleared and nothing has
-    replaced it in this step. Recorded as a plain overwrite, so the consumer clears the slice itself again from the
-    next step on."""
+    replaced it in this step. Recorded as a plain overwrite, not a first write: in a step of several micro-batches
+    the consumer clears the slice itself again (with one per step it stays left, and is cleared here)."""
     if _ownership is None or not _left:
         return
     if _key(main_grad) in _left and _ownership.first_write_due(main_grad):

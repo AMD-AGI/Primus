@@ -158,13 +158,24 @@ def _writes_per_step(args) -> int:
         return 1
 
 
-# A claim is only ever recorded by a wgrad fused into ``main_grad``: with the framework's
-# switch, or with the ones Primus-Turbo's grouped (expert) and quantized dense GEMMs follow.
+# A claim is recorded by a wgrad fused into ``main_grad`` (with the framework's switch, or with
+# the ones Primus-Turbo's grouped (expert) and quantized dense GEMMs follow) or by the first pass
+# of the grouped hook accumulate.
 _WGRAD_ACCUM_FUSION_SWITCHES = (
     "gradient_accumulation_fusion",
     "turbo_grouped_gemm_wgrad_accum_fusion",
     "turbo_gemm_wgrad_accum_fusion",
 )
+
+
+def _first_write_pass(args) -> bool:
+    """``grad_accum_first_write`` under ``grad_accum_group``: the grouped hook accumulate stores its
+    first pass of a step."""
+    try:
+        group = int(getattr(args, "grad_accum_group", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    return group >= 2 and bool(getattr(args, "grad_accum_first_write", False))
 
 
 def _is_enabled(ctx: PatchContext) -> bool:
@@ -199,8 +210,9 @@ def _is_enabled(ctx: PatchContext) -> bool:
         }:
             return False
 
-    # The claim this patch trusts is only ever recorded by the fused wgrad path.
-    if not any(bool(getattr(args, switch, False)) for switch in _WGRAD_ACCUM_FUSION_SWITCHES):
+    # The claim this patch trusts is only ever recorded by one of those writers.
+    fused = any(bool(getattr(args, switch, False)) for switch in _WGRAD_ACCUM_FUSION_SWITCHES)
+    if not (fused or _first_write_pass(args)):
         return False
     return is_primus_turbo_can_patch(ctx)
 

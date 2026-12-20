@@ -105,10 +105,10 @@ modules:
       # off: the dense / head wgrads keep the separate add (see the header)
       gradient_accumulation_fusion: false
       # two micro-batches' gradients of a parameter added into main_grad in one pass (the dense weights, the LM
-      # head and the word embedding; the same additions and roundings in the same order), holding one more BF16
-      # gradient of them. With the gradient-buffer ownership switch (env above) the pass stores its sum, so
-      # those slices are neither cleared nor read. One GPU only: grad_accum_group is checked bit for bit at
-      # DP = EP = 1.
+      # head and a dense word-embedding gradient; the same additions and roundings in the same order), holding
+      # one more BF16 gradient of them. With the gradient-buffer ownership switch (env above) the pass stores
+      # its sum, so those slices are neither cleared nor read. One GPU only: grad_accum_group is checked bit
+      # for bit at DP = EP = 1.
       grad_accum_group: 2
       grad_accum_first_write: true
 
