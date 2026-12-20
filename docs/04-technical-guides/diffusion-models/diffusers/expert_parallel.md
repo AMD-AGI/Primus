@@ -27,6 +27,13 @@ refusals), `distributed/ep_token_choice.py` (token-choice routing) and `models/n
   performance policy pins that off. The key applies to the expert-choice router only: a token-choice gate always computes
   its logits in fp32 from its own weight, so `router_dtype` changes nothing for it and `bf16_all_gather` is not refused with
   `router: token_choice` (the gate then reads the weight as gathered in bf16, and computes the logits from it in fp32).
+* Output dtype (Nucleus-Image, both routers): under `torch.autocast` the block's pre-MLP `LayerNorm` runs in fp32, so the MoE layer is
+  called with fp32 inputs. The layer returns the autocast compute dtype (bf16), as the dense FFN does, so the residual stream of a MoE block
+  stays bf16 and a pipeline stage sends bf16 activations. The stock diffusers layer returns fp32, which turned the residual stream fp32 from
+  the first MoE block on; this changes the numerics of a bf16-autocast run: the layer's output (still summed over its experts in fp32) is
+  rounded to bf16 before the residual add, as a dense block's FFN output is. Without autocast it is the identity
+  (`models/nucleus_image/moe_dtype.py`; the stock expert-choice layers are swapped in place by the model's `load`, parameters, names and
+  checkpoint keys unchanged).
 * Init and load: under EP each rank builds only its local expert slice (meta device, then real `[E/ep, ...]` tensors). Expert
   init draws one generator per global expert, so a slice equals the same rows of the full-model init at any `ep_size`. A
   local safetensors checkpoint reads only the local expert rows; a hub id or `.bin` file falls back to the full build, which is
@@ -58,13 +65,12 @@ with expert choice at `ep_size: 1`. It is an opt-in: the performance policy keep
 at `ep_size: 1` by default, and no longer does; set `primus_diffusion_compile.enable: true` to compile. The transformer blocks compile in place as without EP,
 but the MoE layer of each block (router, dispatch, experts and combine) runs eagerly behind one deliberate graph break, because its
 dispatch reads the expert token counts on the host. A MoE block therefore compiles in two graphs (the part before the layer and the part
-after it) per input dtype (under bf16 autocast the MoE layer returns fp32, so the blocks after the first MoE block see an fp32 residual
-and compile a second variant in the first step) and the block is compiled with `fullgraph: false`; leave
+after it; the dense block of a Nucleus model is one more entry of the same block class) and the block is compiled with `fullgraph: false`; leave
 `primus_diffusion_compile.fullgraph` unset (it then takes `false` for a model with MoE layers) or set it to `false`: an explicit
 `fullgraph: true` is refused when the model is built (before FSDP and compile; it follows the built model's MoE layers, so a Nucleus
 built without MoE layers keeps `fullgraph: true`). Expert token counts never enter a graph, so a new routing draw does not recompile. Because
 `fullgraph: false` falls back to eager silently at the recompile limit, check `TORCH_LOGS=recompiles`: the warm-up entries appear in the
-first step and name the block kind or the `hidden_states` dtype; a `Recompiling` line after the first step is a recompile (under
+first step and name the block kind (dense or MoE); a `Recompiling` line after the first step is a recompile (under
 pipeline parallelism rank 0 also logs the graph counts after steps 1 and 2). Because every block of a MoE model compiles with
 `fullgraph: false`, rank 0 also warns once (at the first optimizer step, or after the second schedule step under pipeline parallelism)
 when dynamo counted a graph break other than the MoE layer; `TORCH_LOGS=graph_breaks` names its cause.
