@@ -34,8 +34,13 @@ What makes the skip safe:
   producer selects and logs the beta=0 writer in actual backward order, so
   activation recompute and staged forwards cannot leave a forward-time claim.
 - An empty log means "zero everything". Iteration 0 has nothing logged, as do
-  configurations where no overwrite-capable producer runs. The previous log
-  is also discarded unless the current schedule has exactly one microbatch.
+  configurations where no overwrite-capable producer runs.
+- A step of several microbatches keeps only the slices of first-write producers
+  (``grad_ownership.first_write_slices``): they replace ``main_grad`` on the
+  first write after this patch's ``begin_step`` and accumulate the later ones
+  (gfx1250's MXFP8 expert wgrad). The slices of a producer that replaces
+  ``main_grad`` on every write are discarded unless the schedule has exactly one
+  microbatch, and so are all of them with a Primus-Turbo that has no such list.
 - CUDA-graph configurations do not install this consumer: Python ownership
   recording is not replayed with captured backward kernels.
 - A claim is honoured only when the parameter's ``main_grad`` is exactly the
@@ -73,16 +78,25 @@ _POISON = os.environ.get("PRIMUS_TURBO_GRAD_OWNERSHIP_POISON", "0") == "1"
 _state: dict[str, object] = {"owned": frozenset(), "seen": set(), "logged": False}
 
 
-def _rotate_ownership(grad_ownership, *, discard: bool) -> frozenset[Slice]:
+def _rotate_ownership(grad_ownership, *, discard: bool, keep_first_write: bool = False) -> frozenset[Slice]:
     """Start a producer epoch, optionally discarding the completed epoch.
 
     Pipeline warmup runs with ``args.curr_iteration == -1``. Its beta=0 writes
     exercise kernels but must never authorize skipped clearing in iteration 0.
     Rotating and discarding here clears the producer log without carrying those
     synthetic writes into real training.
+
+    ``keep_first_write`` exempts from a discard the slices whose producer
+    replaced them on its first write only: it accumulates the later writes of a
+    step, so they stay owned whatever the number of microbatches.
     """
     owned = grad_ownership.begin_step()
-    return frozenset() if discard else owned
+    if not discard:
+        return owned
+    first_write_slices = getattr(grad_ownership, "first_write_slices", None)
+    if keep_first_write and first_write_slices is not None:
+        return owned & first_write_slices()
+    return frozenset()
 
 
 def _get_num_microbatches() -> int:
@@ -102,6 +116,26 @@ def _discard_ownership_for_step(args) -> bool:
         # If the calculator is unavailable or not initialized, ownership for
         # the current schedule is not proven. Fail closed with a full clear.
         return True
+
+
+def _keep_first_write_for_step(args) -> bool:
+    """Whether a discarding step still owns the first-write producers' slices:
+    a real iteration whose schedule is known to have several microbatches."""
+    if getattr(args, "curr_iteration", None) == -1:
+        return False
+    try:
+        return _get_num_microbatches() > 1
+    except Exception:  # noqa: BLE001 -- any uncertainty must fail closed.
+        return False
+
+
+# A claim is only ever recorded by a wgrad fused into ``main_grad``: with the framework's
+# switch, or with the ones Primus-Turbo's grouped (expert) and quantized dense GEMMs follow.
+_WGRAD_ACCUM_FUSION_SWITCHES = (
+    "gradient_accumulation_fusion",
+    "turbo_grouped_gemm_wgrad_accum_fusion",
+    "turbo_gemm_wgrad_accum_fusion",
+)
 
 
 def _is_enabled(ctx: PatchContext) -> bool:
@@ -137,7 +171,7 @@ def _is_enabled(ctx: PatchContext) -> bool:
             return False
 
     # The claim this patch trusts is only ever recorded by the fused wgrad path.
-    if not bool(getattr(args, "gradient_accumulation_fusion", False)):
+    if not any(bool(getattr(args, switch, False)) for switch in _WGRAD_ACCUM_FUSION_SWITCHES):
         return False
     return is_primus_turbo_can_patch(ctx)
 
@@ -263,6 +297,7 @@ def patch_grad_buffer_ownership(ctx: PatchContext) -> None:
             _state["owned"] = _rotate_ownership(
                 grad_ownership,
                 discard=_discard_ownership_for_step(args),
+                keep_first_write=_keep_first_write_for_step(args),
             )
             seen.clear()
         seen.add(id(self))

@@ -42,6 +42,9 @@ def _clean_state():
     grad_ownership._skipped = set()
     grad_ownership._previous = frozenset()
     grad_ownership._ever_recorded = False
+    grad_ownership._first_write = set()
+    grad_ownership._previous_first_write = frozenset()
+    grad_ownership._step_begun = False
     yield
     gbo._state = {"owned": frozenset(), "seen": set(), "logged": False}
     gbo._POISON = False
@@ -49,6 +52,16 @@ def _clean_state():
     grad_ownership._skipped = set()
     grad_ownership._previous = frozenset()
     grad_ownership._ever_recorded = False
+    grad_ownership._first_write = set()
+    grad_ownership._previous_first_write = frozenset()
+    grad_ownership._step_begun = False
+
+
+# Producers that replace main_grad on the first write of a step only (several microbatches).
+needs_first_write = pytest.mark.skipif(
+    not hasattr(grad_ownership, "first_write_slices"),
+    reason="this Primus-Turbo has no first-write producers",
+)
 
 
 def _slice_of(tensor: torch.Tensor):
@@ -369,6 +382,17 @@ class TestIsEnabled:
 
         assert gbo._is_enabled(ctx=None) is True
 
+    @pytest.mark.parametrize(
+        "switch", ["turbo_grouped_gemm_wgrad_accum_fusion", "turbo_gemm_wgrad_accum_fusion"]
+    )
+    def test_true_with_only_a_turbo_wgrad_accum_fusion_switch(self, monkeypatch, switch):
+        monkeypatch.setattr(gbo, "_DISABLED", False)
+        args = SimpleNamespace(gradient_accumulation_fusion=False, **{switch: True})
+        monkeypatch.setattr(gbo, "get_args", lambda ctx: args)
+        monkeypatch.setattr(gbo, "is_primus_turbo_can_patch", lambda ctx: True)
+
+        assert gbo._is_enabled(ctx=None) is True
+
 
 class TestOwnershipRotation:
     def test_pipeline_warmup_writes_are_discarded_before_iteration_zero(self):
@@ -385,6 +409,39 @@ class TestOwnershipRotation:
         grad_ownership.record_overwrite(grad)
 
         assert gbo._rotate_ownership(grad_ownership, discard=False) == frozenset({_slice_of(grad)})
+
+    @needs_first_write
+    def test_discard_keeps_first_write_slices_when_asked(self):
+        every_write, first_write = torch.empty(8), torch.empty(8)
+        grad_ownership.record_overwrite(every_write)
+        grad_ownership.record_overwrite(first_write, first_write=True)
+
+        owned = gbo._rotate_ownership(grad_ownership, discard=True, keep_first_write=True)
+
+        assert owned == frozenset({_slice_of(first_write)})
+
+    @needs_first_write
+    def test_discard_drops_first_write_slices_unless_asked(self):
+        grad = torch.empty(8)
+        grad_ownership.record_overwrite(grad, first_write=True)
+
+        assert gbo._rotate_ownership(grad_ownership, discard=True) == frozenset()
+
+    def test_discard_drops_everything_from_a_turbo_without_first_write_slices(self):
+        older_turbo = SimpleNamespace(begin_step=lambda: frozenset({(4096, 8, torch.float32)}))
+
+        assert gbo._rotate_ownership(older_turbo, discard=True, keep_first_write=True) == frozenset()
+
+    @needs_first_write
+    def test_a_first_write_is_due_once_per_begun_step(self):
+        grad = torch.empty(8)
+        assert not grad_ownership.first_write_due(grad)  # no consumer has begun a step
+
+        for _step in range(2):
+            gbo._rotate_ownership(grad_ownership, discard=False)
+            assert grad_ownership.first_write_due(grad)
+            grad_ownership.record_overwrite(grad, first_write=True)
+            assert not grad_ownership.first_write_due(grad)  # later microbatches accumulate
 
 
 class TestCurrentStepEligibility:
@@ -417,3 +474,17 @@ class TestCurrentStepEligibility:
         monkeypatch.setattr(gbo, "_get_num_microbatches", unavailable)
 
         assert gbo._discard_ownership_for_step(SimpleNamespace(curr_iteration=3)) is True
+        assert gbo._keep_first_write_for_step(SimpleNamespace(curr_iteration=3)) is False
+
+    @pytest.mark.parametrize("num_microbatches, kept", [(0, False), (1, False), (2, True), (8, True)])
+    def test_keeps_first_write_slices_only_for_a_multi_microbatch_step(
+        self, monkeypatch, num_microbatches, kept
+    ):
+        monkeypatch.setattr(gbo, "_get_num_microbatches", lambda: num_microbatches)
+
+        assert gbo._keep_first_write_for_step(SimpleNamespace(curr_iteration=3)) is kept
+
+    def test_pipeline_warmup_keeps_no_first_write_slices(self, monkeypatch):
+        monkeypatch.setattr(gbo, "_get_num_microbatches", lambda: 2)
+
+        assert gbo._keep_first_write_for_step(SimpleNamespace(curr_iteration=-1)) is False
