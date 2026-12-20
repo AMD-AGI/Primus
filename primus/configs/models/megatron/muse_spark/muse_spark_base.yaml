@@ -91,6 +91,8 @@ muse_spark_router_bf16x3_gemm: false
 muse_spark_fused_qk_norm_rope: false
 # the logit soft-cap as Triton kernels (bitwise eager); inside the cross entropy with deferred_cross_entropy
 muse_spark_triton_softcap: false
+# with compile_norms: the expert SwiGLU as Triton kernels (bitwise the compiled region, half the backward's work)
+muse_spark_triton_swiglu: false
 
 mtp_num_layers: null
 expert_model_parallel_size: 1

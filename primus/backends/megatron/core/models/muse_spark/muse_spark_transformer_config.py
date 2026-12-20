@@ -120,6 +120,11 @@ class MuseSparkTransformerConfig(TransformerConfig):
     With the deferred TE cross entropy (``deferred_cross_entropy``) the soft-cap runs inside the cross entropy:
     the soft-capped logits are never written. Each path checks itself once against the eager one and keeps the
     eager one on a mismatch. Parsed strictly (``bool_flag``)."""
+    muse_spark_triton_swiglu: bool = False
+    """With ``muse_spark_compile_norms``: run the expert SwiGLU as two Triton kernels, bitwise the compiled region
+    (``transformer/muse_spark/swiglu_kernels.py``); the backward evaluates each half's expression once per element
+    pair instead of both for every element. Checked once against the compiled region, which stays on a mismatch
+    and for inputs the kernels do not cover. Parsed strictly (``bool_flag``)."""
     residual_gate_init_value: float = -0.9
     """Initial value of every residual gate ``g`` for a run from random weights (a checkpoint
     load overwrites it). HF initialises ``g ~ N(0, 0.02)`` (beta = 0.5, alpha = 0.87): the
@@ -169,6 +174,7 @@ class MuseSparkTransformerConfig(TransformerConfig):
             "muse_spark_router_bf16x3_gemm",
             "muse_spark_fused_qk_norm_rope",
             "muse_spark_triton_softcap",
+            "muse_spark_triton_swiglu",
             "embedding_norm",
             "window_size_is_hf_sliding_window",
         ):

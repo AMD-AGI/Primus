@@ -256,6 +256,16 @@ class _PostExpertNormMixin:
             and c.activation_func_clamp_value is None
             and not c.glu_linear_offset
         ):
+            if config_flag(c, "muse_spark_triton_swiglu", False):
+                # Imported here: only a run with the switch on needs Triton.
+                from primus.backends.megatron.core.transformer.muse_spark import (
+                    swiglu_kernels,
+                )
+
+                if swiglu_kernels.usable(intermediate_parallel) and swiglu_kernels.matches_compiled(
+                    intermediate_parallel, compiled(swiglu_math)
+                ):
+                    return swiglu_kernels.swiglu(intermediate_parallel)
             return compiled(swiglu_math)(intermediate_parallel)
         return super().bias_act_func(intermediate_parallel, bias_parallel, permuted_probs)
 
