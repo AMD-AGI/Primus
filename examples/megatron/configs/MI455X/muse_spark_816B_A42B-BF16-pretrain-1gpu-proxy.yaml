@@ -140,6 +140,9 @@ modules:
       muse_spark_norm_wgrad_accum: true
       grad_accum_batch_small: true
       muse_spark_router_bf16x3_gemm: true
+      # the word-embedding gradient added into main_grad for the rows the batch touches (bitwise the
+      # dense [vocab, hidden] gradient + add): no 3.3 GB gradient filled and no 16.5 GB add per micro-batch
+      embedding_rows_grad: true
 
       # Primus-Turbo: grouped GEMM experts and FlyDSL sliding-window attention; DeepEP has
       # nothing to dispatch at EP 1. turbo_sync_free_moe_stage stays 0 (the fused router
