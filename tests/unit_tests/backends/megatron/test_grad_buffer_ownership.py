@@ -427,6 +427,8 @@ class TestIsEnabled:
         assert gbo._is_enabled(ctx=None) is True
         args.grad_accum_group = 0  # no grouped pass: nothing records a claim
         assert gbo._is_enabled(ctx=None) is False
+        args.grad_accum_group, args.grad_accum_first_write = 2, False  # a grouped pass that only adds
+        assert gbo._is_enabled(ctx=None) is False
 
 
 class TestOwnershipRotation:
