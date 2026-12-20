@@ -46,14 +46,16 @@ def _default_dataset_expression(dataset_config: dict[str, Any], *, split: str) -
 
     dataset_cls = str(dataset_config.get("dataset_class") or "BlendedMVSWAI").strip()
     num_views = int(dataset_config.get("num_views", _DEFAULT_NUM_VIEWS))
-    variable_num_views = bool(dataset_config.get("variable_num_views", split == "train"))
+    variable_num_views = split == "train" and bool(dataset_config.get("variable_num_views", True))
     resolution = dataset_config.get("resolution") or _DEFAULT_RESOLUTION
     if isinstance(resolution, list) and len(resolution) == 2 and all(isinstance(x, int) for x in resolution):
         resolution = tuple(resolution)
     data_norm_type = str(dataset_config.get("data_norm_type", "dinov2"))
-    aug_crop = int(dataset_config.get("aug_crop", 16 if split == "train" else 0))
-    transform = str(
-        dataset_config.get("transform", "colorjitter+grayscale+gaublur" if split == "train" else "imgnorm")
+    aug_crop = int(dataset_config.get("aug_crop", 16)) if split == "train" else 0
+    transform = (
+        str(dataset_config.get("transform", "colorjitter+grayscale+gaublur"))
+        if split == "train"
+        else "imgnorm"
     )
     covisibility_thres = float(dataset_config.get("covisibility_thres", 0.25))
     # Fixed per-sample seed: without it view sampling and augmentation depend on torch.initial_seed()
