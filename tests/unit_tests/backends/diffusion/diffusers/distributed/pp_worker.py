@@ -1073,7 +1073,9 @@ def _trainer_case(rank, world, result_dir, multi_shape=False):
         assert t.pmesh.dims.pp == 2 and t.pmesh.dp_rank == 0 and t.pmesh.dp_size == 1
         pv = t.perf
         assert pv.value(policy.K_FOLD) is False and pv.value(policy.K_SYNC) is False
-        assert pv.value(policy.K_COMPILE) is False and pv.items[policy.K_COMPILE].source == "pinned"
+        assert (
+            pv.value(policy.K_COMPILE) is True and pv.items[policy.K_COMPILE].source == "policy"
+        )  # 1f1b: on by default
         assert pv.value(policy.K_RESHARD) is False
         assert options.flag("primus_diffusion_parallel.reshard_after_forward", True) is False
         if multi_shape:  # Mismatched shapes: refused at init on every rank alike, before any step

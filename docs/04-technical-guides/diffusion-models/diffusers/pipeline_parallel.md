@@ -124,10 +124,20 @@ class, and each MoE block is two graphs around its break (under bf16 autocast th
 layer returns the autocast compute dtype, as the dense FFN does, so the residual stream stays bf16 through the MoE blocks and a stage sends
 bf16 activations). A rise between the two logged counts is a recompile. The first step compiles the stages one after the other (a stage waits in
 point-to-point for the previous stage's compile, and the first backwards wait in reverse order), so it is slow, and with
-`max-autotune-no-cudagraphs` at a real size it can reach the collective timeout: raise it for that step if it does. **The performance
-policy still pins the compile default off under PP** (`perf.policy.COMPILE_PP_DEFAULT_ON` is `False`): a pipeline run compiles only with an
-explicit `primus_diffusion_compile.enable: true`, and the default stays off until a compile on/off step-time check at a real size has
-passed. What stays refused with compile on: a CUDA-graph mode or backend (`primus_diffusion_compile.mode: reduce-overhead` or
+`max-autotune-no-cudagraphs` at a real size it can reach the collective timeout: raise it for that step if it does. **Default.** The
+performance policy turns the compile default on under PP for `schedule: 1f1b` (one chunk or the interleaved 1F1B) and for `dualpipev` with
+`defer_wgrad: true` (`perf.policy.COMPILE_PP_DEFAULT_ON`, `COMPILE_PP_DEFAULT_SCHEDULES`; this is a changed default: the policy used to keep it
+off under PP), and, for a model with MoE layers, only with `router: token_choice`. Of the dense models only Wan runs under PP, and `dualpipev`
+with `defer_wgrad` needs the token-choice experts' `grouped_mm` backend, so for a dense model the default covers Wan under `1f1b` (one chunk or
+interleaved). `gpipe`, `zbv` with `defer_wgrad` and `dualpipev` without `defer_wgrad` stay opt-in (no step-time check), and so does expert
+choice under PP (not validated on a GPU): an explicit `primus_diffusion_compile.enable: true` compiles them. An explicit `enable: false` and
+`perf.policy: conservative` keep compile off, and the refusals below still pin the default off, as does a run that records its pipeline
+(`record_pipeline` or `record_actions`: the slice replay is bitwise only against an eager rank) and a token-choice model with an explicit
+`fullgraph: true` (refused once compile is on). The default rests on a compile on / off step-time check on a reduced token-choice Nucleus
+(`dualpipev` with the threaded overlap and `defer_wgrad`, and the interleaved 1F1B) and on the tiny-model GPU smokes. It also covers,
+without a step-time check: the one-chunk 1F1B, the sequential overlap of `dualpipev` (the default overlap), an `ep_size` other than 4, the `loop` expert backend
+(the token-choice default), activation checkpointing with MoE blocks, and any dense model (no dense real-size check yet). What stays refused
+with compile on: a CUDA-graph mode or backend (`primus_diffusion_compile.mode: reduce-overhead` or
 `max-autotune`, or `backend: cudagraphs`; use `default` or `max-autotune-no-cudagraphs` with the `inductor` backend, because a replay
 reuses an output pool while the pipeline still holds the outputs of earlier micro-batches), `stage_metadata: dynamic` (torch would
 compile every block inside the first step's metadata exchange, which is not validated; the default `static` runs it eagerly), `zbv`
@@ -221,7 +231,9 @@ each step replays the real step with the same number. It reads each step's file 
 action, and on a GPU it page-locks the tensors there: a replayed receive is an asynchronous copy on the current stream (no host wait, no
 CPU copy), as the real stage's receive is a stream wait, and a pageable source is refused. With `timing: free` the actions run back to back,
 without the real pipeline's idle gaps. A recording holds the activations and gradients of `microbatches` micro-batches per step and rank. It is copied inside the step's `F`
-and `B` calls, so `record_pipeline` and `record_actions` are refused together: record the replay in one real run and the times in another.
+and `B` calls, so `record_pipeline` and `record_actions` are refused together: record the replay in one real run and the times in another. A run that sets `record_pipeline` or
+`record_actions` keeps the performance policy's compile default off (the slice replays a recording bitwise only against an eager rank); an
+explicit `primus_diffusion_compile.enable: true` records a compiled pipeline.
 
 The per-action record is JSON lines: a header (`source` is `engine` or `slice`, the layout, `microbatches`, `warmup_steps`), then per
 step `{"step", "actions": [[type, stage, micro-batch, seconds], ...], "peak_allocated", "peak_reserved"}` (peaks since the step began, `null`
@@ -494,7 +506,8 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Compiled interleaved 1F1B (`virtual_stages: 2`) against the compiled one-chunk engine (tiny Wan pp 2 and 4; `aot_eager` and `inductor`): action lists, step-0 loss and gradients bitwise, clip norm and parameters within 1e-6 (bitwise without a clip), one graph per block class in each run, flat, none from the dry run | tested on CPU (gloo) |
 | Compile with activation checkpointing when the backward runs on another thread (as the autograd engine's device thread does on a GPU), one-chunk and two-chunk engines: the graph count stays at one per block class | tested on CPU (gloo) |
 | Compiled `dualpipev` (sequential and threaded; first threaded step sequential) and `zbv` with `defer_wgrad` against the compiled one-chunk engine (tiny Wan pp 2 and 4, `aot_eager` and `inductor`; tiny Nucleus token-choice and expert-choice EP 2, MoE layer eager): step-0 loss and every gradient bitwise, threaded equals sequential on every step, graph count per rank flat (Wan one per block class; Nucleus two per MoE block class and one more for the dense block of pipeline rank 0; no dtype variants), the only graph break the eager MoE layer, none from the dry run; each compiled backward graph runs once per micro-batch (counting backend); deferred expert gradients pushed == ran; five seeded interleavings of the two threads with compile | tested on CPU (gloo) |
-| Each compile refusal above with its message (`zbv` without `defer_wgrad`, a CUDA-graph mode or backend, dynamic stage metadata, the slice run, quantized linears), compile passing setup for `1f1b`, `gpipe`, the interleaved 1F1B, `dualpipev` and `zbv` with `defer_wgrad`, the policy pin with `COMPILE_PP_DEFAULT_ON` off and on, the sequential first step | tested on CPU |
+| Each compile refusal above with its message (`zbv` without `defer_wgrad`, a CUDA-graph mode or backend, dynamic stage metadata, the slice run, quantized linears), compile passing setup for `1f1b`, `gpipe`, the interleaved 1F1B, `dualpipev` and `zbv` with `defer_wgrad`, the policy's resolution per schedule (on for `1f1b`, the interleaved 1F1B and `dualpipev` with `defer_wgrad`; opt-in for `gpipe`, `zbv` with `defer_wgrad` and `dualpipev` without it; the token-choice and expert-choice Nucleus cases; the recording keys `record_pipeline` and `record_actions`, and an explicit `fullgraph: true` with token choice, which keep it opt-in; an explicit false and the conservative policy), the pin with `COMPILE_PP_DEFAULT_ON` off, the sequential first step | tested on CPU |
 | Tiny-model GPU smokes of compile under PP, compile on against off within the smoke bands, a flat graph count after the first step: tiny dense Wan (1F1B, 1F1B with activation checkpointing, the interleaved 1F1B) and tiny token-choice Nucleus (PP 2 x EP 2: the threaded DualPipeV and the zero-bubble V with `defer_wgrad`, the interleaved 1F1B; the eager MoE layer is the only graph break, every deferred task runs) | validated locally on an AMD GPU container (tiny models) |
-| Compile under PP on GPU at real sizes: step time and memory, expert choice, the Turbo flash attention backend, activation checkpointing with MoE blocks, compiled `dualpipev` without `defer_wgrad`; the performance-policy default under PP | GPU validation pending (no speedup is claimed) |
+| Step time of compile on against off under PP on a reduced token-choice Nucleus (PP 2 x EP 4, FSDP2 `zero3`, bf16 autocast, no activation checkpointing; `dualpipev` with the threaded overlap and `defer_wgrad`, and the interleaved 1F1B): compile faster than eager on both schedules, loss and gradient norm within the bands, one graph break per rank (the eager MoE layer); the basis of the performance-policy default under PP | measured locally on one AMD GPU node (reduced model) |
+| Compile under PP on GPU at real sizes: step time and memory of a dense model and of a full-size Nucleus, expert choice, the Turbo flash attention backend, activation checkpointing with MoE blocks, compiled `dualpipev` without `defer_wgrad`, `gpipe` and `zbv` (the policy default stays opt-in for the last three) | GPU validation pending (no speedup at real sizes is claimed) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |

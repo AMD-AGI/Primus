@@ -573,12 +573,13 @@ def test_only_wan_21_a14b_and_nucleus_declare_pp():
         registry.validate_requests(tm.TinyQwenImage, {"pp": 2})
 
 
-def test_policy_pins_compile_fold_sync_free_and_reshard_under_pp(fresh_options):
+def test_policy_compiles_by_default_and_pins_fold_sync_free_and_reshard_under_pp(fresh_options):
     from primus.backends.diffusion.diffusers.perf import policy as pol
 
     _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
     res = pol.resolve(pol.Facts(fsdp=True, pp=2), {})
-    assert res.items[pol.K_COMPILE].value is False and "pp" in res.items[pol.K_COMPILE].note
+    # the default schedule is 1f1b: the compile default is on (the schedule table is in test_pp_compile_unit.py)
+    assert res.items[pol.K_COMPILE].value is True and res.items[pol.K_COMPILE].source == "policy"
     assert res.items[pol.K_FOLD].value is False and "pp_size" in res.items[pol.K_FOLD].note
     assert res.items[pol.K_RESHARD].value is False and res.items[pol.K_RESHARD].source == "policy"
     assert res.items[pol.K_SYNC].value is False and "pp_size" in res.items[pol.K_SYNC].note

@@ -454,3 +454,112 @@ def test_the_policy_still_compiles_a_model_without_moe_layers_by_default(fresh_o
     """The pin is keyed on the MoE layers, not on the performance policy: a dense model at ep_size 1 keeps the default."""
     _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
     assert pol.resolve(pol.Facts(fsdp=True), {}).value(pol.K_COMPILE) is True
+
+
+# ---------------------------------------------------------------- the MoE pin under pipeline parallelism
+
+
+def _moe_under_pp(pp_section=None, policy="performance", compile_section=None, **facts):
+    """The compile item a policy resolves for a model with MoE layers under pipeline parallelism (``facts``: the router and the rest)."""
+    sections = {
+        "primus_diffusion_perf": {"policy": policy},
+        "primus_diffusion_parallel": {"sharding": "zero3"},
+    }
+    if pp_section is not None:
+        sections["primus_diffusion_pp"] = pp_section
+    if compile_section is not None:
+        sections["primus_diffusion_compile"] = compile_section
+    _load(**sections)
+    kw = dict(fsdp=True, pp=2, has_wrap_units=True, moe_router=True)
+    kw.update(facts)
+    return pol.resolve(pol.Facts(**kw), {}).items[pol.K_COMPILE]
+
+
+PP_ON = [
+    pytest.param(None, id="default_1f1b"),
+    pytest.param({"schedule": "1f1b", "virtual_stages": 2}, id="interleaved_1f1b"),
+    pytest.param({"schedule": "dualpipev", "virtual_stages": 2, "defer_wgrad": True}, id="dualpipev_defer"),
+]
+PP_OPT_IN = [
+    pytest.param({"schedule": "gpipe"}, id="gpipe"),
+    pytest.param({"schedule": "dualpipev", "virtual_stages": 2}, id="dualpipev_without_defer"),
+    pytest.param({"schedule": "zbv", "virtual_stages": 2, "defer_wgrad": True}, id="zbv_defer"),
+]
+
+
+@pytest.mark.parametrize("ep", [1, 2], ids=["ep1", "ep2"])
+@pytest.mark.parametrize("pp_section", PP_ON)
+def test_the_policy_compiles_token_choice_under_pp_with_a_default_on_schedule(fresh_options, pp_section, ep):
+    item = _moe_under_pp(pp_section, token_choice=True, ep=ep)
+    assert item.value is True and item.source == "policy", item
+
+
+@pytest.mark.parametrize("pp_section", PP_OPT_IN)
+def test_the_policy_keeps_token_choice_under_pp_opt_in_for_the_other_schedules(fresh_options, pp_section):
+    item = _moe_under_pp(pp_section, token_choice=True, ep=2)
+    assert item.value is False and item.source == "pinned", item
+    assert (
+        "opt-in" in item.note and "compile under pipeline parallelism is on by default only" in item.note
+    ), item
+    assert _moe_under_pp(pp_section, token_choice=True, ep=2, compile_section={"enable": True}).value is True
+
+
+@pytest.mark.parametrize("ep", [1, 2], ids=["ep1", "ep2"])
+@pytest.mark.parametrize("pp_section", PP_ON)
+def test_the_policy_keeps_expert_choice_under_pp_opt_in(fresh_options, pp_section, ep):
+    item = _moe_under_pp(pp_section, token_choice=False, ep=ep)
+    assert item.value is False and item.source == "pinned", item
+    assert "a model that declares MoE layers" in item.note and "opt-in" in item.note, item
+    assert "only for router: token_choice under pipeline parallelism" in item.note, item
+    assert (
+        _moe_under_pp(pp_section, token_choice=False, ep=ep, compile_section={"enable": True}).value is True
+    )
+
+
+def test_the_policy_keeps_token_choice_without_pp_opt_in(fresh_options):
+    """No step-time check without pipeline parallelism: the pin stays for token choice at any ep_size."""
+    for ep in (1, 2):
+        item = _moe_under_pp(None, pp=1, token_choice=True, ep=ep)
+        assert item.value is False and item.source == "pinned", item
+        assert "a model that declares MoE layers" in item.note and "opt-in" in item.note, item
+
+
+def test_the_other_pins_still_come_before_the_token_choice_default_under_pp(fresh_options):
+    """The lifted MoE pin leaves every later pin in place: quantized linears, DDP / ZeRO-1, CP, and a refusal of the pipeline."""
+    for facts, why in (
+        (dict(quantized=True), "quantized"),
+        (dict(sharding="ddp"), "sharding ddp"),
+        (dict(cp=2), "context parallelism"),
+    ):
+        item = _moe_under_pp(None, token_choice=True, ep=2, **facts)
+        assert item.value is False and item.source == "pinned" and why in item.note, (facts, item)
+    item = _moe_under_pp({"stage_metadata": "dynamic"}, token_choice=True, ep=2)
+    assert item.value is False and "stage_metadata: dynamic" in item.note, item
+
+
+def test_an_explicit_false_and_the_conservative_policy_win_over_the_token_choice_default_under_pp(
+    fresh_options,
+):
+    item = _moe_under_pp(None, token_choice=True, ep=2, compile_section={"enable": False})
+    assert item.value is False and item.source == "explicit", item
+    item = _moe_under_pp(None, token_choice=True, ep=2, policy="conservative")
+    assert item.value is False and item.source == "default", item
+
+
+def test_the_policy_does_not_turn_compile_on_where_an_explicit_fullgraph_true_is_then_refused(fresh_options):
+    """A token-choice model with an explicit ``fullgraph: true`` and no ``enable`` used to run eagerly; setup refuses that fullgraph once
+    compile is on, so the default stays off for it (an explicit enable still gets the refusal, unchanged)."""
+    item = _moe_under_pp(None, token_choice=True, ep=2, compile_section={"fullgraph": True})
+    assert item.value is False and item.source == "pinned", item
+    assert "fullgraph: true" in item.note and "refused for a model with MoE layers" in item.note, item
+    # fullgraph: false is what a MoE model compiles with, so the default stays on
+    for compile_section in ({"fullgraph": False}, {}):
+        item = _moe_under_pp(None, token_choice=True, ep=2, compile_section=compile_section)
+        assert item.value is True and item.source == "policy", (compile_section, item)
+    # a dense model keeps fullgraph: true as its own default, explicit or not
+    item = _moe_under_pp(None, moe_router=False, compile_section={"fullgraph": True})
+    assert item.value is True and item.source == "policy", item
+    # the refusal itself is unchanged: an explicit enable with an explicit fullgraph: true is refused for a model with MoE layers
+    _load(primus_diffusion_compile={"enable": True, "fullgraph": True})
+    with pytest.raises(ValueError, match="fullgraph: true is refused for a model with MoE layers"):
+        check_moe_fullgraph(True)
