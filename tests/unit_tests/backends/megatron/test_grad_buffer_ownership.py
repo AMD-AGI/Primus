@@ -472,7 +472,7 @@ class TestOwnershipRotation:
     def test_announces_the_microbatch_count_only_to_a_turbo_that_merges_writes(self):
         calls = []
         merging = SimpleNamespace(begin_step=lambda **kw: calls.append(kw) or frozenset(), merge_writes=None)
-        older_turbo = SimpleNamespace(begin_step=lambda: frozenset())
+        older_turbo = SimpleNamespace(begin_step=frozenset)  # takes no writes_per_step
 
         gbo._rotate_ownership(merging, discard=False, writes_per_step=2)
         gbo._rotate_ownership(merging, discard=False, writes_per_step=1)
