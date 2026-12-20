@@ -61,13 +61,28 @@ dispatch reads the expert token counts on the host. A MoE block therefore compil
 after it) per input dtype (under bf16 autocast the MoE layer returns fp32, so the blocks after the first MoE block see an fp32 residual
 and compile a second variant in the first step) and the block is compiled with `fullgraph: false`; leave
 `primus_diffusion_compile.fullgraph` unset (it then takes `false` for a model with MoE layers) or set it to `false`: an explicit
-`fullgraph: true` is refused at setup. Expert token counts never enter a graph, so a new routing draw does not recompile. Because
+`fullgraph: true` is refused when the model is built (before FSDP and compile; it follows the built model's MoE layers, so a Nucleus
+built without MoE layers keeps `fullgraph: true`). Expert token counts never enter a graph, so a new routing draw does not recompile. Because
 `fullgraph: false` falls back to eager silently at the recompile limit, check `TORCH_LOGS=recompiles`: the warm-up entries appear in the
 first step and name the block kind or the `hidden_states` dtype; a `Recompiling` line after the first step is a recompile (under
-pipeline parallelism rank 0 also logs the graph counts after steps 1 and 2). CPU-tested on the tiny Nucleus (gloo, fp32; token choice and expert choice, `ep_size` 1 and 2, `aot_eager` and
+pipeline parallelism rank 0 also logs the graph counts after steps 1 and 2). Because every block of a MoE model compiles with
+`fullgraph: false`, rank 0 also warns once (at the first optimizer step, or after the second schedule step under pipeline parallelism)
+when dynamo counted a graph break other than the MoE layer; `TORCH_LOGS=graph_breaks` names its cause.
+
+CPU-tested on the tiny Nucleus (gloo, fp32; token choice and expert choice, `ep_size` 1 and 2, `aot_eager` and
 `inductor`, with and without activation checkpointing): loss, clip norm and step-0 gradients within 1e-5 of the eager run, and a flat
-graph count over steps with a new routing draw and a different text mask at every micro-batch. GPU validation is pending (no speedup is
-claimed).
+graph count over steps with a new routing draw and a different text mask at every micro-batch. Validated locally on an AMD GPU
+container on a tiny token-choice Nucleus (expert parallelism 2 without pipeline parallelism, and pipeline parallelism 2 x expert
+parallelism 2 with the threaded DualPipeV and the zero-bubble V with `defer_wgrad`, and the interleaved 1F1B): compile on against off
+within the smoke bands, a flat graph count after the first step, the eager MoE layer as the only graph break. Pending: expert choice
+on a GPU, the Turbo flash attention backend under compile, activation checkpointing with MoE blocks on a GPU, real sizes, step time and
+memory (no speedup is claimed).
+
+**Changes for existing configs.** (1) With compile on, a model with MoE layers now compiles each block with `fullgraph: false` and the
+MoE layer eager; before, compile was refused for `ep_size > 1` and for token choice, and expert choice at `ep_size: 1` compiled the
+whole block. (2) An explicit `fullgraph: true` is refused for such a model; it was accepted for expert choice at `ep_size: 1`. (3) The
+performance policy no longer turns compile on for Nucleus with expert choice at `ep_size: 1` (see above). Why: the whole-block compile of
+an expert-choice MoE block failed in Inductor's generated code on CPU (unbacked per-expert sizes); it was not run on a GPU.
 
 ## Refusals (at setup)
 
