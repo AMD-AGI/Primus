@@ -6,7 +6,7 @@
 
 """``torch.compile`` of MoE blocks, single process: the MoE layers that run eagerly (which layers, the deliberate graph break, the
 ``fullgraph`` rule and its refusal), the compile refusals that expert parallelism and token choice no longer have, and the performance
-policy's compile default for them (off for every model with MoE layers). The multi-process cases are ``test_moe_compile_cpu.py``."""
+policy's compile default for them (on for what the step-time check timed, without pipeline parallelism). The multi-process cases are ``test_moe_compile_cpu.py``."""
 
 import copy
 
@@ -420,34 +420,207 @@ def test_setup_leaves_the_fullgraph_refusal_to_the_built_model(fresh_options, mo
         chook.apply_compile(_model(), CompileConfig.from_options())
 
 
-# ---------------------------------------------------------------- the performance policy keeps the default off
+# ---------------------------------------------------------------- the performance policy's compile default for a model with MoE layers
+
+#: The two runs the step-time check timed, without pipeline parallelism: token choice with ``grouped_mm`` experts at ep_size 4, and the stock
+#: expert choice at ep_size 1.
+TIMED = {
+    "token_choice_ep4": dict(
+        facts=dict(token_choice=True, ep=4), moe={"router": "token_choice", "expert_backend": "grouped_mm"}
+    ),
+    "expert_choice_ep1": dict(facts=dict(token_choice=False, ep=1), moe={"router": "expert_choice"}),
+}
+TIMED_IDS = list(TIMED)
 
 
-def test_the_policy_keeps_compile_off_for_every_model_with_moe_layers_and_honours_an_explicit_true(
-    fresh_options,
+def _moe_resolve(
+    case,
+    policy="performance",
+    compile_section=None,
+    parallel=None,
+    moe=None,
+    perf=None,
+    public=None,
+    pp_section=None,
+    **facts,
 ):
-    _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
-    for facts in (
-        pol.Facts(fsdp=True, ep=2, moe_router=True),
-        pol.Facts(fsdp=True, token_choice=True, moe_router=True),
-        pol.Facts(
-            fsdp=True, ep=1, moe_router=True
-        ),  # expert choice at ep_size 1: the old default compiled it
+    """What the policy resolves for ``TIMED[case]`` without pipeline parallelism (``pp`` and ``pp_section`` in the facts and the options put it
+    under one), with the given changes: ``moe`` / ``perf`` / ``parallel`` / ``compile_section`` replace the keys of those option sections (a
+    ``None`` value drops the key), ``public`` the public sections (``optimizer.impl``), ``facts`` the facts.
+    """
+    base = TIMED[case]
+
+    def merged(section, extra):
+        out = dict(section)
+        for key, value in (extra or {}).items():
+            if value is None:
+                out.pop(key, None)
+            else:
+                out[key] = value
+        return out
+
+    sections = {
+        "primus_diffusion_perf": dict({"policy": policy}, **merged(base.get("perf", {}), perf)),
+        "primus_diffusion_parallel": dict({"sharding": "zero3"}, **(parallel or {})),
+        "primus_diffusion_moe": merged(base["moe"], moe),
+    }
+    if compile_section is not None:
+        sections["primus_diffusion_compile"] = compile_section
+    if pp_section is not None:
+        sections["primus_diffusion_pp"] = pp_section
+    _load(**sections)
+    kw = dict(fsdp=True, has_wrap_units=True, moe_router=True)
+    kw.update(base["facts"])
+    kw.update(facts)
+    return pol.resolve(pol.Facts(**kw), public or {})
+
+
+def _moe_item(case, **kwargs):
+    """The compile item of :func:`_moe_resolve`."""
+    return _moe_resolve(case, **kwargs).items[pol.K_COMPILE]
+
+
+def _pinned(item, *words):
+    assert item.value is False and item.source == "pinned", item
+    assert "enable: true" in item.note, item  # every pin names the opt-in
+    for word in words:
+        assert word in item.note, (word, item)
+
+
+@pytest.mark.parametrize("case", TIMED_IDS)
+def test_the_policy_compiles_what_the_step_time_check_timed_without_pp(fresh_options, case):
+    item = _moe_item(case)
+    assert item.value is True and item.source == "policy", item
+    # fullgraph false is the mode a MoE model compiles with: it does not pin
+    item = _moe_item(case, compile_section={"fullgraph": False})
+    assert item.value is True and item.source == "policy", item
+    item = _moe_item(case, parallel={"activation_checkpointing": False})
+    assert item.value is True and item.source == "policy", item
+
+
+def test_the_expert_choice_default_does_not_depend_on_the_loop_paths_the_policy_turns_on(fresh_options):
+    """The check ran the sync loop and the explicit clip; expert choice at ep_size 1 gets sync-free and the folded clip from the policy (token
+    choice pins them off), and the default stays on with them: they act outside the compiled blocks, so no pin follows them.
+    """
+    res = _moe_resolve("expert_choice_ep1")
+    assert res.items[pol.K_COMPILE].value is True and res.items[pol.K_COMPILE].source == "policy", res.items
+    assert res.items[pol.K_SYNC].value is True and res.items[pol.K_SYNC].source == "policy", res.items
+    assert res.items[pol.K_FOLD].value is True and res.items[pol.K_FOLD].source == "policy", res.items
+    res = _moe_resolve("token_choice_ep4")  # token choice pins both off: the timed loop, and compile is on
+    assert res.items[pol.K_COMPILE].value is True and res.items[pol.K_COMPILE].source == "policy", res.items
+    assert res.items[pol.K_SYNC].value is False and res.items[pol.K_FOLD].value is False, res.items
+    # explicit loop options and the foreach AdamW leave the compile default alone, in either direction
+    for perf in ({"sync_free": True, "fold_grad_clip": True}, {"sync_free": False, "fold_grad_clip": False}):
+        res = _moe_resolve("expert_choice_ep1", perf=perf)
+        assert (
+            res.items[pol.K_COMPILE].value is True and res.items[pol.K_COMPILE].source == "policy"
+        ), res.items
+    item = _moe_item("expert_choice_ep1", public={"optimizer": {"impl": "torch"}})
+    assert item.value is True and item.source == "policy", item
+    item = _moe_item("expert_choice_ep1", compile_section={"enable": True})  # an explicit enable wins
+    assert item.value is True and item.source == "explicit", item
+
+
+@pytest.mark.parametrize("case", TIMED_IDS)
+def test_activation_checkpointing_keeps_the_default_off(fresh_options, case):
+    item = _moe_item(case, parallel={"activation_checkpointing": True})
+    _pinned(item, "activation_checkpointing", "no GPU run")
+
+
+@pytest.mark.parametrize("case", TIMED_IDS)
+def test_an_explicit_fullgraph_true_keeps_the_default_off(fresh_options, case):
+    """Refused for a model with MoE layers once compile is on, and such a run used to stay eager: the default must not turn on what setup refuses."""
+    item = _moe_item(case, compile_section={"fullgraph": True})
+    _pinned(item, "fullgraph: true", "refused for a model with MoE layers")
+    item = _moe_item(case, compile_section={"enable": True, "fullgraph": True})
+    assert item.value is True and item.source == "explicit", item  # the refusal is the model build's
+
+
+@pytest.mark.parametrize("ep", [1, 2, 8])
+def test_token_choice_off_the_timed_ep_size_stays_opt_in(fresh_options, ep):
+    item = _moe_item("token_choice_ep4", ep=ep)
+    _pinned(item, f"ep_size {ep}", "router: token_choice", "ep_size 4")
+
+
+@pytest.mark.parametrize("ep", [2, 4])
+def test_expert_choice_off_the_timed_ep_size_stays_opt_in(fresh_options, ep):
+    item = _moe_item("expert_choice_ep1", ep=ep)
+    _pinned(item, f"ep_size {ep}", "router: expert_choice", "ep_size 1")
+
+
+def test_token_choice_with_another_expert_backend_stays_opt_in(fresh_options):
+    for moe in (
+        {"expert_backend": "loop"},
+        {"expert_backend": None},
+    ):  # the explicit loop, and the unset key (loop, the token-choice default)
+        item = _moe_item("token_choice_ep4", moe=moe)
+        _pinned(item, "expert_backend is", "loop", "grouped_mm")
+    assert "unset" in _moe_item("token_choice_ep4", moe={"expert_backend": None}).note
+
+
+def test_expert_choice_with_an_explicit_expert_backend_stays_opt_in(fresh_options):
+    """The check ran the model's own experts (the key unset); an explicit ``bmm`` at ep_size 1 swaps the experts class."""
+    item = _moe_item("expert_choice_ep1", moe={"expert_backend": "bmm"})
+    _pinned(item, "expert_backend: bmm", "router: expert_choice")
+
+
+@pytest.mark.parametrize("case", TIMED_IDS)
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(parallel={"activation_checkpointing": True}),
+        dict(compile_section={"fullgraph": True}),
+        dict(ep=2),
+        dict(moe={"expert_backend": "loop"}),
+    ],
+    ids=["ac", "fullgraph", "ep", "backend"],
+)
+def test_an_explicit_enable_true_compiles_where_the_default_is_pinned(fresh_options, case, change):
+    """Every pin is opt-in: an explicit ``enable: true`` is honoured (the fullgraph refusal is the model build's, tested above)."""
+    change = dict(change, compile_section=dict(change.get("compile_section", {}), enable=True))
+    item = _moe_item(case, **change)
+    assert item.value is True and item.source == "explicit", item
+
+
+@pytest.mark.parametrize("case", TIMED_IDS)
+def test_an_explicit_false_and_the_conservative_policy_keep_compile_off_for_a_model_with_moe_layers(
+    fresh_options, case
+):
+    item = _moe_item(case, compile_section={"enable": False})
+    assert item.value is False and item.source == "explicit", item
+    item = _moe_item(case, policy="conservative")
+    assert item.value is False and item.source == "default", item
+
+
+def test_the_moe_compile_default_has_a_switch(fresh_options, monkeypatch):
+    assert pol.COMPILE_MOE_DEFAULT_ON is True
+    assert pol.COMPILE_MOE_TIMED_EP == {"token_choice": 4, "expert_choice": 1}
+    monkeypatch.setattr(pol, "COMPILE_MOE_DEFAULT_ON", False)
+    for case in TIMED_IDS:
+        item = _moe_item(case)
+        _pinned(item, "a model that declares MoE layers", "COMPILE_MOE_DEFAULT_ON is False", "opt-in")
+    # a dense model does not read it
+    assert _moe_item("expert_choice_ep1", moe_router=False).value is True
+
+
+def test_the_other_pins_still_come_before_the_moe_default(fresh_options):
+    """The MoE default is one pin among the others: DDP / ZeRO-1, CP, a quantized backend, keep_ffn_up_outputs, no wrap units and no
+    FSDP each keep it off, and so does a pipeline schedule the default is not on for (the pipeline pin decides first).
+    """
+    for kwargs, why in (
+        (dict(sharding="ddp"), "sharding ddp"),
+        (dict(cp=2), "context parallelism"),
+        (dict(quantized=True), "quantized"),
+        (dict(has_wrap_units=False), "fsdp_wrap_units"),
+        (dict(fsdp=False), "single process"),
+        (dict(pp=2, pp_section={"schedule": "gpipe"}), "primus_diffusion_pp.schedule: gpipe"),
     ):
-        item = pol.resolve(facts, {}).items[pol.K_COMPILE]
-        assert item.value is False and item.source == "pinned" and "opt-in" in item.note, item
-        assert "a model that declares MoE layers" in item.note, item
-        assert "refused at setup" not in item.note  # the refusal is gone: an explicit enable compiles
-    _load(
-        primus_diffusion_perf={"policy": "performance"},
-        primus_diffusion_parallel={"sharding": "zero3"},
-        **ENABLE,
+        item = _moe_item("token_choice_ep4", **kwargs)
+        assert item.value is False and item.source == "pinned" and why in item.note, (kwargs, item)
+    item = _moe_item(
+        "token_choice_ep4", parallel={"keep_ffn_up_outputs": True, "activation_checkpointing": False}
     )
-    for facts in (
-        pol.Facts(fsdp=True, ep=2, moe_router=True),
-        pol.Facts(fsdp=True, ep=1, moe_router=True),
-    ):
-        assert pol.resolve(facts, {}).value(pol.K_COMPILE) is True
+    assert item.value is False and item.source == "pinned", item
 
 
 def test_the_policy_still_compiles_a_model_without_moe_layers_by_default(fresh_options):
@@ -516,12 +689,38 @@ def test_the_policy_keeps_expert_choice_under_pp_opt_in(fresh_options, pp_sectio
     )
 
 
-def test_the_policy_keeps_token_choice_without_pp_opt_in(fresh_options):
-    """No step-time check without pipeline parallelism: the pin stays for token choice at any ep_size."""
-    for ep in (1, 2):
+def test_the_policy_keeps_token_choice_without_pp_opt_in_off_the_timed_run(fresh_options):
+    """Without pipeline parallelism token choice compiles by default only at the timed ``ep_size`` with ``grouped_mm`` (the tests above): at
+    another ``ep_size``, or with the ``loop`` backend (the unset key), the pin stays, and it names the opt-in.
+    """
+    for ep in (1, 2, 8):
         item = _moe_under_pp(None, pp=1, token_choice=True, ep=ep)
         assert item.value is False and item.source == "pinned", item
-        assert "a model that declares MoE layers" in item.note and "opt-in" in item.note, item
+        assert f"ep_size {ep}" in item.note and "enable: true" in item.note, item
+
+
+def test_the_no_pp_pins_and_switch_do_not_reach_a_pipeline_run(fresh_options, monkeypatch):
+    """Under a default-on schedule the pipeline rule decides for a model with MoE layers: token choice compiles at any ``ep_size``, with any
+    expert backend and with activation checkpointing, and ``COMPILE_MOE_DEFAULT_ON`` (the no-PP switch) changes neither it nor the
+    expert-choice pin."""
+    for moe_default in (True, False):
+        monkeypatch.setattr(pol, "COMPILE_MOE_DEFAULT_ON", moe_default)
+        for ep in (1, 2, 4):
+            item = _moe_under_pp(None, token_choice=True, ep=ep)
+            assert item.value is True and item.source == "policy", (moe_default, ep, item)
+        item = _moe_under_pp(None, token_choice=False, ep=1)
+        assert item.value is False and item.source == "pinned", (moe_default, item)
+        assert "only for router: token_choice under pipeline parallelism" in item.note, item
+    sections = dict(
+        primus_diffusion_perf={"policy": "performance"},
+        primus_diffusion_parallel={"sharding": "zero3", "activation_checkpointing": True},
+        primus_diffusion_moe={"router": "token_choice", "expert_backend": "loop"},
+    )
+    _load(**sections)
+    item = pol.resolve(pol.Facts(fsdp=True, pp=2, ep=2, moe_router=True, token_choice=True), {}).items[
+        pol.K_COMPILE
+    ]
+    assert item.value is True and item.source == "policy", item
 
 
 def test_the_other_pins_still_come_before_the_token_choice_default_under_pp(fresh_options):
