@@ -89,6 +89,24 @@ def _unwrap(model: torch.nn.Module) -> torch.nn.Module:
 _as_bool = mlperf_log.as_bool
 
 
+def _matmul_precision() -> tuple[str, str, str]:
+    """The legacy fp32 matmul precision, then the CUDA and oneDNN ones."""
+    cuda, mkldnn = torch.backends.cuda.matmul, torch.backends.mkldnn.matmul
+    backends = (cuda.fp32_precision, mkldnn.fp32_precision)
+    # The legacy getter raises while the backends disagree with it; "ieee" never does.
+    cuda.fp32_precision = mkldnn.fp32_precision = "ieee"
+    legacy = torch.get_float32_matmul_precision()
+    cuda.fp32_precision, mkldnn.fp32_precision = backends
+    return (legacy, *backends)
+
+
+def _set_matmul_precision(legacy: str, cuda: str, mkldnn: str) -> None:
+    # The legacy setter also overwrites both backends.
+    torch.set_float32_matmul_precision(legacy)
+    torch.backends.cuda.matmul.fp32_precision = cuda
+    torch.backends.mkldnn.matmul.fp32_precision = mkldnn
+
+
 def _read_metrics(module: torch.nn.Module) -> dict[str, float]:
     """Scalar entries of ``module.last_metrics`` as plain floats."""
     metrics: dict[str, float] = {}
@@ -170,14 +188,20 @@ class VisionFSDP2Trainer:
         self._block_open = False
 
     def train(self) -> None:
+        saved = _matmul_precision()
+        if self._device().type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = bool(self.args.get("allow_tf32", True))
+        try:
+            self._train()
+        finally:
+            _set_matmul_precision(*saved)
+
+    def _train(self) -> None:
         args = self.args
         device = self._device()
         # Seeding happens once in VisionPretrainTrainer.init(), before the model is built,
         # with the same seed on every rank. Reseeding here would change the random draws
         # the data workers see.
-        if device.type == "cuda":
-            torch.backends.cuda.matmul.allow_tf32 = bool(args.get("allow_tf32", True))
-
         model = self.model.to(device)
         if bool(args.get("gradient_checkpointing", False)):
             self._checkpoint_blocks(model)
