@@ -84,7 +84,9 @@ def moe_fullgraph_error() -> str:
 
 
 def check_moe_fullgraph(has_moe_layers: bool) -> None:
-    """Setup check: an explicit ``fullgraph: true`` with compile on is refused for a model that has MoE layers (``Capabilities.ep``)."""
+    """An explicit ``fullgraph: true`` with compile on is refused for a model that has MoE layers: the layers the compile hook runs eagerly,
+    i.e. a non-empty ``ep_plan()`` of the built model (the class capability ``Capabilities.ep`` only says that the model *can* have them).
+    """
     if (
         has_moe_layers
         and options.flag(f"{SECTION}.enable", False)
