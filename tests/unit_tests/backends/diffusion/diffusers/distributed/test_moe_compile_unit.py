@@ -6,7 +6,7 @@
 
 """``torch.compile`` of MoE blocks, single process: the MoE layers that run eagerly (which layers, the deliberate graph break, the
 ``fullgraph`` rule and its refusal), the compile refusals that expert parallelism and token choice no longer have, and the performance
-policy's compile default for them (still off). The multi-process cases are ``test_moe_compile_cpu.py``."""
+policy's compile default for them (off for every model with MoE layers). The multi-process cases are ``test_moe_compile_cpu.py``."""
 
 import copy
 
@@ -292,26 +292,34 @@ def test_the_trainer_refuses_an_explicit_fullgraph_true_for_a_moe_model(
 # ---------------------------------------------------------------- the performance policy keeps the default off
 
 
-def test_the_policy_keeps_compile_off_for_expert_parallelism_and_token_choice_and_honours_an_explicit_true(
+def test_the_policy_keeps_compile_off_for_every_model_with_moe_layers_and_honours_an_explicit_true(
     fresh_options,
 ):
     _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
     for facts in (
         pol.Facts(fsdp=True, ep=2, moe_router=True),
         pol.Facts(fsdp=True, token_choice=True, moe_router=True),
+        pol.Facts(
+            fsdp=True, ep=1, moe_router=True
+        ),  # expert choice at ep_size 1: the old default compiled it
     ):
         item = pol.resolve(facts, {}).items[pol.K_COMPILE]
         assert item.value is False and item.source == "pinned" and "opt-in" in item.note, item
+        assert "a model with MoE layers" in item.note, item
         assert "refused at setup" not in item.note  # the refusal is gone: an explicit enable compiles
     _load(
         primus_diffusion_perf={"policy": "performance"},
         primus_diffusion_parallel={"sharding": "zero3"},
         **ENABLE,
     )
-    assert pol.resolve(pol.Facts(fsdp=True, ep=2, moe_router=True), {}).value(pol.K_COMPILE) is True
+    for facts in (
+        pol.Facts(fsdp=True, ep=2, moe_router=True),
+        pol.Facts(fsdp=True, ep=1, moe_router=True),
+    ):
+        assert pol.resolve(facts, {}).value(pol.K_COMPILE) is True
 
 
-def test_the_policy_default_for_expert_choice_at_ep_size_1_is_unchanged(fresh_options):
-    """No pin for expert choice at ep_size 1, as before the MoE mode (the value of the default does not change; the layer now runs eagerly)."""
+def test_the_policy_still_compiles_a_model_without_moe_layers_by_default(fresh_options):
+    """The pin is keyed on the MoE layers, not on the performance policy: a dense model at ep_size 1 keeps the default."""
     _load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_parallel={"sharding": "zero3"})
-    assert pol.resolve(pol.Facts(fsdp=True, ep=1, moe_router=True), {}).value(pol.K_COMPILE) is True
+    assert pol.resolve(pol.Facts(fsdp=True), {}).value(pol.K_COMPILE) is True
