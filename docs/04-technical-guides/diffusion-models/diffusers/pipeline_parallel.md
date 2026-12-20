@@ -109,8 +109,10 @@ micro-batch; this costs memory (the stage's unsharded parameters and fp32 gradie
 Activation checkpointing is expected to be needed for Wan 14B.
 
 **Compile.** `primus_diffusion_compile.enable: true` is accepted with `schedule: 1f1b`, `gpipe`, the interleaved 1F1B
-(`virtual_stages: 2`), `dualpipev` and `zbv` with `defer_wgrad: true` (CPU-tested on the tiny Wan and the tiny Nucleus; see "Zero-bubble V
-and DualPipeV" for the last two): each transformer block of a stage (of a chunk, with two chunks per rank) is compiled in place after
+(`virtual_stages: 2`), `dualpipev` and `zbv` with `defer_wgrad: true` (CPU-tested on the tiny Wan with `1f1b`, `gpipe`, the interleaved
+1F1B and `dualpipev`, and on the tiny Nucleus with `dualpipev` and `zbv` against the one-chunk 1F1B reference; Nucleus compile with
+`gpipe` or the interleaved 1F1B has no CPU case, the interleaved one is only in the GPU smoke; see "Zero-bubble V and DualPipeV" for the
+V schedules): each transformer block of a stage (of a chunk, with two chunks per rank) is compiled in place after
 FSDP2 wraps it, as without PP, and `fullgraph: true` stays the default for a dense model, so a graph break raises. A model with MoE layers
 (Nucleus with token-choice or expert-choice routing, with or without expert parallelism) compiles with each MoE layer run eagerly: its
 dispatch reads the expert token counts on the host, so each MoE block is two graphs around one deliberate graph break, and
@@ -335,8 +337,12 @@ weight split would run a compiled block's backward node twice, so with compile b
 stage (the store is empty without `defer_wgrad`): every backward is one full backward, a compiled backward graph runs once per micro-batch, and the
 W action runs only the deferred expert tasks. `zbv` without `defer_wgrad` is refused (every W step would be empty: the zero-bubble V would keep
 its bubbles); use `dualpipev` (the overlap is its gain), or the interleaved 1F1B, or leave compile off. With `overlap: threaded` the first
-schedule step runs its `OVERLAP_F_B` actions sequentially, so every compile (dynamo on the first forward, AOTAutograd on the first backward)
-happens on the schedule thread; the threaded overlap applies from step 2.
+schedule step runs its `OVERLAP_F_B` actions sequentially, so every compile (dynamo on the first forward, AOTAutograd on the first
+backward) runs while nothing else runs; the threaded overlap applies from step 2. A recompile after step 1 (rank 0 logs a rise in the
+graph count) compiles while the other thread runs, which is not validated: keep the shapes and the presence of the text mask fixed.
+Memory: a stage built with the deferred-weight-gradient stage makes torch keep every non-last stage output alive until its backward
+instead of releasing it after the send, so a compiled `dualpipev` without `defer_wgrad` can hold more activation memory than the
+uncompiled one (not measured yet).
 
 CPU evidence (gloo, fp32, `test_pp_dualpipev_unit.py`, `test_pp_dualpipev_cpu.py`): against the one-chunk 1F1B engine on the same
 seeded model and data, tiny Wan (`pp_size` 2 and 4) and tiny Nucleus with the token-choice and expert-choice routers (EP 2, a MoE
@@ -491,7 +497,8 @@ PP. A PP checkpoint resumes only under the same `pp_size`, block split and data-
 | Compiled pipeline against the compiled one-process gradient accumulation (tiny Wan; `aot_eager` and `inductor`, `fullgraph`, pp 2 and 4, GPipe, pp 2 x dp 2, a meta-device build, with and without a clip): step-0 loss and every gradient bitwise; clip norm, later losses and the parameters after three steps within 1e-6 (every loss and parameter bitwise without a clip; within 1e-5 of the tensor's scale with data parallel 2); one dynamo graph per block class in the pipeline and in the reference, flat over the steps, none from the stage-metadata dry run, no graph break | tested on CPU (gloo) |
 | Compiled interleaved 1F1B (`virtual_stages: 2`) against the compiled one-chunk engine (tiny Wan pp 2 and 4; `aot_eager` and `inductor`): action lists, step-0 loss and gradients bitwise, clip norm and parameters within 1e-6 (bitwise without a clip), one graph per block class in each run, flat, none from the dry run | tested on CPU (gloo) |
 | Compile with activation checkpointing when the backward runs on another thread (as the autograd engine's device thread does on a GPU), one-chunk and two-chunk engines: the graph count stays at one per block class | tested on CPU (gloo) |
-| Compiled `dualpipev` (sequential and threaded; first threaded step sequential) and `zbv` with `defer_wgrad` against the compiled one-chunk engine (tiny Wan pp 2 and 4, `aot_eager` and `inductor`; tiny Nucleus token-choice and expert-choice EP 2, MoE layer eager): step-0 loss and every gradient bitwise, threaded equals sequential on every step, one graph per block class (a MoE block's two, one break), flat, none from the dry run; each compiled backward graph runs once per micro-batch (counting backend); deferred expert gradients pushed == ran; five seeded interleavings of the two threads with compile | tested on CPU (gloo) |
+| Compiled `dualpipev` (sequential and threaded; first threaded step sequential) and `zbv` with `defer_wgrad` against the compiled one-chunk engine (tiny Wan pp 2 and 4, `aot_eager` and `inductor`; tiny Nucleus token-choice and expert-choice EP 2, MoE layer eager): step-0 loss and every gradient bitwise, threaded equals sequential on every step, graph count per rank flat (Wan one per block class; Nucleus two per MoE block class and one more for the dense block of pipeline rank 0; fp32 has no dtype variants), the only graph break the eager MoE layer, none from the dry run; each compiled backward graph runs once per micro-batch (counting backend); deferred expert gradients pushed == ran; five seeded interleavings of the two threads with compile | tested on CPU (gloo) |
 | Each compile refusal above with its message (`zbv` without `defer_wgrad`, a CUDA-graph mode or backend, dynamic stage metadata, the slice run, quantized linears), compile passing setup for `1f1b`, `gpipe`, the interleaved 1F1B, `dualpipev` and `zbv` with `defer_wgrad`, the policy pin with `COMPILE_PP_DEFAULT_ON` off and on, the sequential first step | tested on CPU |
-| Compile under PP on GPU (Inductor): numerics against eager PP, recompile count with and without activation checkpointing, the interleaved schedule, step time; the performance-policy default under PP | GPU validation pending (no speedup is claimed) |
+| Tiny-model GPU smokes of compile under PP, compile on against off within the smoke bands, a flat graph count after the first step: tiny dense Wan (1F1B, 1F1B with activation checkpointing, the interleaved 1F1B) and tiny token-choice Nucleus (PP 2 x EP 2: the threaded DualPipeV and the zero-bubble V with `defer_wgrad`, the interleaved 1F1B; the eager MoE layer is the only graph break, every deferred task runs) | validated locally on an AMD GPU container (tiny models) |
+| Compile under PP on GPU at real sizes: step time and memory, expert choice, the Turbo flash attention backend, activation checkpointing with MoE blocks, compiled `dualpipev` without `defer_wgrad`; the performance-policy default under PP | GPU validation pending (no speedup is claimed) |
 | Real Wan sizes, memory, step time, convergence, the example configs in this guide | GPU validation pending |
