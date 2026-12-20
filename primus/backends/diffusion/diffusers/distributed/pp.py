@@ -1097,8 +1097,9 @@ class PipelineEngine(DiffusersEngine):
         """With compile on, rank 0 logs once, after schedule step 2, the dynamo graph count of its process after step 1 and step 2 and its
         graph-break count. Expected: no change from step 1 to step 2 (a rise is a recompile). A dense block class is one graph with no
         break; a model with MoE layers has more graphs, all created in step 1: a MoE block is two graphs around one break (its eager MoE
-        layer), and each block kind (dense or MoE) and, under bf16 autocast, each dtype of a block's input is an entry of its own in the
-        cache of the block class (see the pipeline-parallel guide)."""
+        layer), and each block kind (dense or MoE) is an entry of its own in the cache of the block class (a MoE layer returns the dtype a
+        dense FFN does, so the input dtype of a Nucleus block does not change under autocast; see the pipeline-parallel guide).
+        """
         self._schedule_steps += 1
         if self._schedule_steps > 2:
             return
@@ -1122,7 +1123,7 @@ class PipelineEngine(DiffusersEngine):
                 f"compile under pipeline parallelism (rank 0): {self._graphs_after_step_1} dynamo graph(s) after step 1, "
                 f"{graphs} after step 2, {breaks} graph break(s); expected: no change from step 1 (a rise is a recompile); "
                 "a dense block class is one graph with no break, a MoE block two graphs around one break (its eager MoE layer), "
-                "and each block kind or input dtype of one class is an entry of its own (see the pipeline-parallel guide)"
+                "and each block kind of one class is an entry of its own (see the pipeline-parallel guide)"
             )
 
     def _dp_sum(self, losses: List[float]) -> float:
