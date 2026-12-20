@@ -152,11 +152,16 @@ def test_a_clean_token_choice_setup_passes_at_ep1(fresh_options):
     _validate_tc()
 
 
+def test_token_choice_accepts_compile_at_ep1(fresh_options):
+    """Compile with the MoE layers run eagerly (``test_moe_compile_unit.py``): the setup refusal is gone."""
+    _load(primus_diffusion_moe=TC, primus_diffusion_compile={"enable": True})
+    _validate_tc()
+
+
 @pytest.mark.parametrize(
     "kw, sections, match",
     [
         (dict(objective="dpo"), {}, "'dpo' objective"),
-        ({}, {"primus_diffusion_compile": {"enable": True}}, "compile"),
         (
             {},
             {

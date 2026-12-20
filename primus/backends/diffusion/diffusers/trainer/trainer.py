@@ -18,6 +18,9 @@ from primus.backends.diffusion.diffusers.args import (
     normalize_backend_args,
     validate_public_keys,
 )
+from primus.backends.diffusion.diffusers.compile.config import (
+    check_moe_fullgraph as compile_check_moe_fullgraph,
+)
 from primus.backends.diffusion.diffusers.data import (  # noqa: F401  (declares its options)
     config as _data_config,
 )
@@ -468,9 +471,11 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         model = getattr(args, "model", None)
         ep_validate_expert_backend()
         if model:  # the fp32 router applies to every model with an ep_plan(), at any ep_size
-            ep_validate_router(
-                bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).ep)
-            )
+            has_moe = bool(registry.capabilities_of(registry.get_by_name(model["name"]).primus_cls).ep)
+            ep_validate_router(has_moe)
+            compile_check_moe_fullgraph(
+                has_moe
+            )  # an explicit compile.fullgraph: true is refused for a model with MoE layers
         tp, pp = tp_degree(parallelism), pp_degree(parallelism)
         world = self._world_size()
         ep_validate(
