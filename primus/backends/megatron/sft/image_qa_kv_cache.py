@@ -21,8 +21,9 @@ micro-batches), so the cache lives beside the model, for the duration of one gen
   (``[1, rows]``: sequence parallelism splits the rows, the MoE, the norms, the pipeline's
   stage-to-stage shapes and the head work unchanged). RoPE turns each row's token at that
   row's own position, and the core attention is a masked softmax of each row's query over its
-  cached keys and its own (grouped-query, ``softmax_scale`` of the config), the new key and
-  value appended to the row's cache.
+  cached keys and its own (grouped-query, ``softmax_scale`` of the config), within the layer's
+  sliding window (its core attention's ``window_size``, as TE stores it: ``(left, 0)``, -1 for
+  none), the new key and value appended to the row's cache.
 
 Rows that fill a micro-batch up without being decoded (``slot -1``) write to a scratch row and
 attend only to themselves. The attention modules are the decoder's (``core_attention`` and
@@ -115,9 +116,10 @@ class DecodeCache:
                 [s if s >= 0 else self.n_slots for s in self.slots], dtype=torch.long, device=key.device
             )
             return decode_attention(
-                query, key, value, keys, values, rows, self.positions, self.span, _scale(attn)
+                query, key, value, keys, values, rows, self.positions, self.span, _scale(attn), window
             )
 
+        window = _left_window(attn.core_attention)
         return cached
 
     def _rope(self, forward):
@@ -130,16 +132,25 @@ class DecodeCache:
         return at_positions
 
 
+def _left_window(core) -> int:
+    """The keys before the query a sliding-window layer sees (TE's ``window_size[0]``), -1 for none."""
+    ws = getattr(core, "window_size", None)
+    return -1 if ws is None or ws[0] is None else int(ws[0])
+
+
 def _scale(attn) -> float:
     scale = getattr(attn.config, "softmax_scale", None)
     return float(scale) if scale is not None else attn.hidden_size_per_attention_head ** -0.5
 
 
-def decode_attention(query, key, value, keys, values, rows, positions, span: int, scale: float):
+def decode_attention(
+    query, key, value, keys, values, rows, positions, span: int, scale: float, window: int = -1
+):
     """One decoding step's core attention, the rows laid out as the sequence: ``query``
     ``[rows, 1, heads, d]``, ``key`` / ``value`` ``[rows, 1, groups, d]`` (after RoPE) are written to
     ``keys`` / ``values`` ``[slots, max_len, groups, d]`` at ``(rows[j], positions[j])``; each row's
-    query attends to its slot's positions ``0 .. positions[j]`` (``span``: the largest plus one).
+    query attends to its slot's positions ``0 .. positions[j]`` (``span``: the largest plus one), the
+    last ``window + 1`` of them with a sliding window (``window`` keys before the query; -1: none).
     Returns ``[rows, 1, heads * d]`` (the core attention's output layout); the softmax in fp32."""
     n, _, heads, d = query.shape
     groups = key.shape[-2]
@@ -149,7 +160,10 @@ def decode_attention(query, key, value, keys, values, rows, positions, span: int
     v = values[rows, :span].float()
     q = query[:, 0].float().view(n, groups, heads // groups, d)  # consecutive heads share a group
     scores = torch.einsum("ngqd,nsgd->ngqs", q, k) * scale
-    valid = torch.arange(span, device=query.device)[None, :] <= positions[:, None]  # [rows, span]
+    at = torch.arange(span, device=query.device)[None, :]
+    valid = at <= positions[:, None]  # [rows, span]
+    if window >= 0:
+        valid &= at >= positions[:, None] - window
     scores = scores.masked_fill(~valid[:, None, None, :], float("-inf"))
     out = torch.einsum("ngqs,nsgd->ngqd", torch.softmax(scores, dim=-1), v)
     return out.reshape(n, 1, heads * d).to(query.dtype)

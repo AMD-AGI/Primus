@@ -19,21 +19,27 @@ from primus.backends.megatron.sft import image_qa_kv_cache as kv  # noqa: E402
 HEADS, GROUPS, D, HIDDEN = 4, 2, 8, 16
 
 
-def _causal(q, k, v, scale):
+def _causal(q, k, v, scale, window=-1):
     """Reference attention ``[s, b, heads, d]`` (grouped keys / values ``[s, b, groups, d]``),
-    causal: ``[s, b, heads * d]``."""
+    causal, with a sliding window of ``window`` keys before the query (-1: none):
+    ``[s, b, heads * d]``."""
     s, b, h, d = q.shape
     rep = h // k.shape[2]
     k, v = k.repeat_interleave(rep, dim=2), v.repeat_interleave(rep, dim=2)
     scores = torch.einsum("sbhd,tbhd->bhst", q, k) * scale
-    scores = scores.masked_fill(torch.ones(s, s, dtype=torch.bool).triu(1), float("-inf"))
+    i = torch.arange(s)
+    hidden = i[None, :] > i[:, None]
+    if window >= 0:
+        hidden |= i[None, :] < i[:, None] - window
+    scores = scores.masked_fill(hidden, float("-inf"))
     return torch.einsum("bhst,tbhd->sbhd", torch.softmax(scores, -1), v).reshape(s, b, h * d)
 
 
-def test_a_decoding_step_attends_to_its_rows_cache_and_itself():
+@pytest.mark.parametrize("window", [-1, 2])
+def test_a_decoding_step_attends_to_its_rows_cache_and_itself(window):
     g = torch.Generator().manual_seed(0)
     q, k, v = (torch.randn(7, 2, n, D, generator=g) for n in (HEADS, GROUPS, GROUPS))
-    ref = _causal(q, k, v, 0.3)
+    ref = _causal(q, k, v, 0.3, window)
     keys, values = torch.zeros(3, 9, GROUPS, D), torch.zeros(3, 9, GROUPS, D)
     keys[0, :6], values[0, :6] = k[:6, 0], v[:6, 0]  # row 0 cached up to position 5
     keys[1, :3], values[1, :3] = k[:3, 1], v[:3, 1]  # row 1 up to 2 (shorter, right-padded)
@@ -48,6 +54,7 @@ def test_a_decoding_step_attends_to_its_rows_cache_and_itself():
         positions,
         7,
         0.3,
+        window,
     )
     torch.testing.assert_close(out[:, 0], torch.stack([ref[6, 0], ref[3, 1]]))
     assert torch.equal(keys[0, 6], k[6, 0]) and torch.equal(values[1, 3], v[3, 1])  # appended
@@ -60,17 +67,23 @@ def _rope(t, freqs):
 
 
 class _Core(torch.nn.Module):
+    """Causal attention, with TE's ``window_size`` attribute: ``(left, 0)``, -1 for no window."""
+
+    def __init__(self, window=-1):
+        super().__init__()
+        self.window_size = (window, 0)
+
     def forward(self, query, key, value, attention_mask, attn_mask_type=None, **kw):
-        return _causal(query, key, value, 0.25)
+        return _causal(query, key, value, 0.25, self.window_size[0])
 
 
 class _Attention(torch.nn.Module):
     """Megatron's order: QKV, RoPE with the model's frequencies, the core attention."""
 
-    def __init__(self):
+    def __init__(self, window=-1):
         super().__init__()
         self.linear_qkv = torch.nn.Linear(HIDDEN, (HEADS + 2 * GROUPS) * D, bias=False)
-        self.core_attention = _Core()
+        self.core_attention = _Core(window)
         self.config = type("C", (), {"softmax_scale": 0.25})()
         self.hidden_size_per_attention_head = D
 
@@ -94,9 +107,11 @@ def _rope_module():
 
 
 class _Model(torch.nn.Module):
+    """A sliding-window layer (2 keys before the query) and a full one, as Muse Spark's pattern."""
+
     def __init__(self):
         super().__init__()
-        self.decoder = torch.nn.ModuleList([_Attention(), _Attention()])
+        self.decoder = torch.nn.ModuleList([_Attention(window=2), _Attention()])
         self.rotary_pos_emb = _rope_module()
 
     def forward(self, x):  # [s, b, hidden]
