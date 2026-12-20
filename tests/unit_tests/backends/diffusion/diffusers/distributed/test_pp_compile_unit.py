@@ -382,10 +382,10 @@ def test_rank_zero_logs_the_graph_counts_once_after_the_second_step_with_compile
     eng._note_compile_graphs(pm)
     assert len(lines) == 1
     assert "1 dynamo graph(s) after step 1, 2 after step 2, 3 graph break(s)" in lines[0]
-    # the expectation: no change from step 1; a dense class one graph, a MoE block two around one break, entries per kind and dtype
+    # the expectation: no change from step 1; a dense class one graph, a MoE block two around one break, one entry per block kind
     assert "expected: no change from step 1 (a rise is a recompile)" in lines[0]
     assert "a MoE block two graphs around one break (its eager MoE layer)" in lines[0]
-    assert "each block kind or input dtype of one class is an entry of its own" in lines[0]
+    assert "each block kind of one class is an entry of its own" in lines[0]
     assert "one graph per compiled block class" not in lines[0]
     eng._note_compile_graphs(pm)
     eng._note_compile_graphs(pm)
