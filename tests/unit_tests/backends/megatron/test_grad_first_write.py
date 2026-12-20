@@ -112,6 +112,13 @@ def test_a_failed_check_clears_a_left_slice_and_adds(monkeypatch, ownership):
     assert ownership.written == {gfw._key(main): False}  # the framework clears it again from the next step on
 
 
+def test_a_first_pass_that_only_adds_ends_the_first_write(ownership):
+    main = torch.zeros(N)  # a cleared slice that no kernel takes (it is on the CPU): its first pass adds
+    gga.accumulate_(main, [torch.ones(N).bfloat16()] * 2)
+    assert torch.equal(main, torch.full((N,), 2.0)) and ownership.written == {}
+    assert not gfw.due(main)  # a later pass of the step adds to this sum instead of replacing it
+
+
 def test_clear_if_left_only_touches_a_left_slice_nothing_replaced(ownership):
     left, cleared, replaced = (_stale(torch.float32) for _ in range(3))
     gfw.note_left([gfw._key(left), gfw._key(replaced)])

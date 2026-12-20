@@ -16,8 +16,9 @@ uncleared when its producer replaced it on the first write of the previous step
   :func:`clear_if_left` first: a slice whose writer changed between two steps is cleared there instead of being
   added onto the previous step's values, and is no first-write slice any more.
 * The DDP hook reports every addition it does not make itself with :func:`note_added` (it runs once per
-  micro-batch for every parameter, also behind a fused writer): such a slice is no longer due in this step, so a
-  later pass adds to it instead of replacing what is already there.
+  micro-batch for every parameter, also behind a fused writer), and the grouped hook accumulate a first pass of
+  its own that only adds: such a slice is no longer due in this step, so a later pass adds to it instead of
+  replacing what is already there.
 
 Everything here is a no-op (never due, nothing left) until :func:`enable` succeeds, and without the consumer patch:
 Primus-Turbo then never reports a first write as due.

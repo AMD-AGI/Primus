@@ -194,7 +194,8 @@ def accumulate_(main: torch.Tensor, grads: Sequence[torch.Tensor]) -> None:
             grad_first_write.record(main)
         else:
             if first:
-                grad_first_write.clear_if_left(main)  # this pass only adds
+                grad_first_write.clear_if_left(main)  # this pass only adds ...
+                grad_first_write.note_added(main)  # ... so no later pass of the step replaces its sum
             if fused:
                 _kernel(main, chunk)
             else:
