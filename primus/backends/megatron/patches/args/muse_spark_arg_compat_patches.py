@@ -20,6 +20,12 @@ in the merged view, so a fused-router key in either place stops the run. The
 CP check also reads the merged view; its ``cp_comm_type`` rewrite goes to every namespace
 that has the key (``MergedArgs`` writes), so ``backend_args`` and ``params`` agree.
 
+* a sliding window that covers every sequence (``window_size`` keys, incl. the query, at
+  least ``seq_length``, e.g. the released 2048 at seq 2048): ``window_size`` is set to None
+  with a warning. The window masks no key, so every layer computes the same causal attention,
+  and the sliding layers take the full layers' attention kernels: TE's windowed backward
+  (CK-tile ``FmhaBwdDQDKDVKernel`` with a generic mask) is about 35 times slower on MI355X
+  in rocm/primus:v26.11 than in v26.9 (+18 % step time on 16 nodes at seq 2048).
 * context parallel with sliding-window attention: TE's p2p CP has no SWA backend.
   Megatron's default (``['p2p']``, and ``p2p`` in Primus's language_model.yaml) is
   rewritten to ``all_gather`` with a warning, per entry of the list; ``a2a+p2p`` is
@@ -65,6 +71,7 @@ from primus.core.patches import PatchContext, register_patch
 from primus.core.utils.module_utils import warning_rank_0
 
 # the patch ids (registration, fail_fast label and log prefix)
+COVERING_WINDOW_PATCH = "megatron.args.muse_spark_covering_window"
 CP_COMM_PATCH = "megatron.args.muse_spark_cp_comm"
 DEEPEP_GROUP_SIZE_PATCH = "megatron.args.muse_spark_deepep_group_size"
 MFSDP_TURBO_GROUPED_GEMM_PATCH = "megatron.args.muse_spark_mfsdp_turbo_grouped_gemm"
@@ -214,6 +221,44 @@ def patch_muse_spark_mfsdp_turbo_grouped_gemm(ctx: PatchContext):
         f"[Patch:{MFSDP_TURBO_GROUPED_GEMM_PATCH}] use_megatron_fsdp with "
         "use_turbo_grouped_gemm: Turbo's grouped linear registers its per-expert weight views "
         "after FSDP wrapping, which Megatron FSDP cannot track; using the TE grouped GEMM"
+    )
+
+
+def window_covers_sequence(args) -> bool:
+    """Whether ``args.window_size`` is a sliding window that masks no key of a sequence of at
+    most ``args.seq_length`` tokens: a query sees ``window`` keys including itself
+    (:func:`muse_spark_flops_patches.sliding_window_keys`, either convention), and position
+    ``seq_length - 1`` has ``seq_length`` keys."""
+    from primus.backends.megatron.patches.muse_spark_flops_patches import (
+        sliding_window_keys,
+    )
+
+    keys = sliding_window_keys(args)
+    raw = getattr(args, "seq_length", None)
+    if keys is None or raw is None:
+        return False
+    return 0 < parse_int(raw, f"seq_length must be an integer, got {raw!r}") <= keys
+
+
+@register_patch(
+    COVERING_WINDOW_PATCH,
+    backend="megatron",
+    phase="build_args",
+    condition=is_muse_spark_model_type,
+    description="Muse Spark: no sliding window when it covers seq_length (the same attention, faster kernels)",
+    priority=40,  # before the CP check, which then sees no window
+)
+@fail_fast(COVERING_WINDOW_PATCH)
+def patch_muse_spark_covering_window(ctx: PatchContext):
+    args = merged_args_of(ctx)
+    if not window_covers_sequence(args):
+        return
+    old = args.window_size
+    args.window_size = None
+    warning_rank_0(
+        f"[Patch:{COVERING_WINDOW_PATCH}] window_size {old!r} -> None: the sliding window covers "
+        f"seq_length {args.seq_length}, so it masks no key; every layer runs causal attention (the same "
+        "attention, the full layers' kernels)"
     )
 
 
