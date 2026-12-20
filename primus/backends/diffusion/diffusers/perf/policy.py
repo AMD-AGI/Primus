@@ -22,8 +22,8 @@ knob                                   ``performance``
 ``perf.fold_grad_clip``                ``true``: the clip coefficient is the fused step's ``grad_scale``
 ``compile.enable``                     ``true`` for CP = 1 and FSDP (``COMPILE_DEFAULT_ON``); pinned off
                                        under PP (``COMPILE_PP_DEFAULT_ON`` is False: compile under ``1f1b`` / interleaved PP is opt-in, an
-                                       explicit ``true`` is honoured; ``zbv`` / ``dualpipev``, ``stage_metadata: dynamic``, a CUDA-graph
-                                       ``mode`` / ``backend`` and the slice run refuse it),
+                                       explicit ``true`` is honoured; ``zbv`` without ``defer_wgrad``, ``stage_metadata: dynamic``, a
+                                       CUDA-graph ``mode`` / ``backend`` and the slice run refuse it),
                                        with ``ep_size > 1`` or ``router: token_choice`` (opt-in: an explicit ``true`` compiles the blocks
                                        with each MoE layer run eagerly),
                                        under ``parallel.sharding`` ``ddp`` / ``zero1`` (an explicit ``true`` is refused),
@@ -77,10 +77,10 @@ DEFAULT_POLICY = "conservative"
 COMPILE_DEFAULT_ON = True
 
 #: The ``performance`` compile default under pipeline parallelism (``parallelism.pp_size > 1``). An explicit
-#: ``compile.enable: true`` works with ``1f1b``, ``gpipe`` and the interleaved 1F1B (CPU-tested on tiny Wan, gloo); the policy default
-#: stays off under PP until a step-time check says compile is not slower. Flipping it is the one-line change that lands with that
-#: check; ``zbv`` / ``dualpipev``, ``pp.stage_metadata: dynamic``, a CUDA-graph ``compile.mode`` or ``compile.backend`` and the slice run
-#: stay pinned off whatever its value.
+#: ``compile.enable: true`` works with ``1f1b``, ``gpipe``, the interleaved 1F1B, ``dualpipev`` and ``zbv`` with ``defer_wgrad`` (CPU-tested
+#: on tiny Wan and Nucleus, gloo); the policy default stays off under PP until a step-time check says compile is not slower. Flipping it
+#: is the one-line change that lands with that check; ``zbv`` without ``defer_wgrad``, ``pp.stage_metadata: dynamic``, a CUDA-graph
+#: ``compile.mode`` or ``compile.backend`` and the slice run stay pinned off whatever its value.
 COMPILE_PP_DEFAULT_ON = False
 
 #: The ``performance`` sync-free default. It assumes that a run without a failed safety condition (see
@@ -413,7 +413,6 @@ def _pp_compile_pin(facts: Facts) -> Optional[str]:
         CUDAGRAPH_BACKEND,
         CUDAGRAPH_MODES,
     )
-    from primus.backends.diffusion.diffusers.distributed.pp import V_SCHEDULES
 
     if options.explicit("primus_diffusion_pp.virtual"):
         return (
@@ -421,10 +420,11 @@ def _pp_compile_pin(facts: Facts) -> Optional[str]:
             "primus_diffusion_compile.enable: true"
         )
     schedule = options.string("primus_diffusion_pp.schedule", "1f1b").lower()
-    if schedule in V_SCHEDULES:
+    if schedule == "zbv" and not options.flag("primus_diffusion_pp.defer_wgrad", False):
         return (
-            f"primus_diffusion_pp.schedule: {schedule}: compile with the zero-bubble V and DualPipeV is not validated "
-            "(an explicit primus_diffusion_compile.enable: true is refused at setup)"
+            "primus_diffusion_pp.schedule: zbv without primus_diffusion_pp.defer_wgrad: true: a compiled block's backward cannot be "
+            "split into an input and a weight step, so the W steps would be empty (an explicit "
+            "primus_diffusion_compile.enable: true is refused at setup)"
         )
     if options.string("primus_diffusion_pp.stage_metadata", "static").lower() == "dynamic":
         return (
