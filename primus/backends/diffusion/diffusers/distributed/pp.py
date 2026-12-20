@@ -1112,7 +1112,12 @@ class PipelineEngine(DiffusersEngine):
         if self._schedule_steps == 1:
             self._graphs_after_step_1 = graphs
         elif pm.rank == 0:
+            from primus.backends.diffusion.diffusers.compile.hook import (
+                warn_unexpected_graph_breaks,
+            )
+
             breaks = sum(counters["graph_break"].values())
+            warn_unexpected_graph_breaks()  # once: this branch runs only after schedule step 2
             _log_rank_0(
                 f"compile under pipeline parallelism (rank 0): {self._graphs_after_step_1} dynamo graph(s) after step 1, "
                 f"{graphs} after step 2, {breaks} graph break(s); expected: no change from step 1 (a rise is a recompile); "
