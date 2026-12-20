@@ -115,11 +115,12 @@ TP, AC, compile, FSDP order; `nn.Module.compile` reads the FSDP hooks at call ti
 (outside DTensor) are functional collectives, so they are part of the compiled graph: the sum of squares of the Wan QK norm
 (`TpAcrossHeadsRMSNorm`) and the output of the Flux packed single-block `proj_out` (`TpPackedRowLinear`, identity backward).
 **The performance policy still pins the compile default off under TP** (`perf.policy.COMPILE_TP_DEFAULT_ON` is `False`): a TP run
-compiles only with an explicit `primus_diffusion_compile.enable: true`, and the pin is lifted by one line once the 2-GPU smoke
-(with an activation-checkpointing case) and a real-size compile on/off step-time check have passed. Check the recompile count of
-a compiled TP run with `TORCH_LOGS=recompiles` (a torch logging variable, not a Primus option): every block class should compile
-once. With activation checkpointing under TP, step 1 compiles each block class once more (a torch guard on a thread-local config,
-`torch.compiler.config.compile_on_one_rank`, fails on the autograd thread that recomputes the block); steady state is unaffected.
+compiles only with an explicit `primus_diffusion_compile.enable: true`, and the pin is lifted by one line once the recompile count
+and a compile on/off step-time check at a real size have passed (the tiny-model GPU compile test, E12, already has). Check the
+recompile count of a compiled TP run with `TORCH_LOGS=recompiles` (a torch logging variable, not a Primus option): every block
+class should compile once. With activation checkpointing under TP, step 1 compiles each block class once more (a torch guard on a
+thread-local config, `torch.compiler.config.compile_on_one_rank`, fails on the autograd thread that recomputes the block); steady
+state is unaffected.
 
 **Sequence parallelism (Wan T2V and I2V).** `parallelism.tp_sequence_parallel: true` (default `false`; it is not the
 context-parallel degree, which is `sp_size`) is torchtitan's TP + SP layout. The residual stream between the blocks is sharded on
