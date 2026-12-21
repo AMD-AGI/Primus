@@ -15,6 +15,7 @@ so every Primus-only MaxText config key is added here. From ROCm/maxtext release
 - ``moe_weights_on_activation`` (Primus, ``moe_routing_patches.py``)
 - ``use_turbo_grouped_gemm`` / ``turbo_grouped_gemm_backend`` / ``turbo_grouped_gemm_quant``
   plus their validation (a1efcbc98 .. 2fb48f50e)
+- ``use_turbo_attention`` (Primus-Turbo FlyDSL packed attention, see ``maxtext.attention.turbo_flydsl_packed``)
 - ``use_turbo_deepep_dispatch`` / ``turbo_deepep_num_cu`` / ``turbo_deepep_fp8_dispatch`` /
   ``turbo_deepep_fused_permute`` (Primus-Turbo DeepEP, see ``maxtext.moe.turbo_deepep``) plus their validation
 
@@ -74,6 +75,16 @@ def _new_fields(Field):
                 description="Dropless MoE with unsharded experts (no expert or tensor parallelism): apply the routing "
                 "weights on each token copy's activation before the wo GEMM instead of on its wo output, so the "
                 "backward keeps no wo output for the weights' gradient (Primus patch maxtext.moe.weights_on_activation).",
+            ),
+        ),
+        "use_turbo_attention": (
+            bool,
+            Field(
+                False,
+                description="With packing: true, run packed (THD) causal training attention on the Primus-Turbo "
+                "FlyDSL varlen kernels (gfx950, bf16, head dim 64/128, power-of-two GQA group) instead of "
+                "Transformer Engine (Primus patch maxtext.attention.turbo_flydsl_packed). Other attention "
+                "(sliding window, sinks, context parallelism, unsupported shapes) stays on Transformer Engine.",
             ),
         ),
         "use_turbo_deepep_dispatch": (
