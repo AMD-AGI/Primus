@@ -16,9 +16,11 @@ import torch.distributed as dist
 from primus.backends.vision.registry import (
     get_dataset_builder,
     get_eval_dataset_builder,
+    get_mlperf_batch_events,
     get_model_builder,
     get_trainer_builder,
 )
+from primus.backends.vision.trainers import mlperf_log
 from primus.core.trainer.base_trainer import BaseTrainer
 from primus.core.utils.module_utils import log_rank_0
 from primus.core.utils.yaml_utils import nested_namespace_to_dict
@@ -28,6 +30,68 @@ def _as_dict(value: Any) -> dict:
     if isinstance(value, dict):
         return value
     return nested_namespace_to_dict(value)
+
+
+def _eval_total_batches(trainer_args: dict) -> int:
+    """Eval batches over all ranks. ``eval_batches`` (per rank) is the older setting and scales with the GPU count."""
+    total = trainer_args.get("eval_total_batches")
+    if total not in (None, "", 0):
+        return int(total)
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    per_rank = int(trainer_args.get("eval_batches", 2))
+    log_rank_0(
+        f"[Primus:Vision] eval_total_batches is not set; using eval_batches={per_rank} x {world} ranks. "
+        "Set eval_total_batches so the eval set does not depend on the GPU count."
+    )
+    return per_rank * world
+
+
+def _cache_cleared() -> bool:
+    """Whether the launcher dropped the page cache before this run (``MLPERF_CACHE_CLEARED``).
+
+    The trainer cannot do it itself: it needs root on the host, before any data is read.
+    """
+    return mlperf_log.as_bool(os.environ.get("MLPERF_CACHE_CLEARED", ""))
+
+
+def _log_submission(
+    mllogger, trainer_args: dict, dataset_name: str, dataset_config: dict, eval_total: int
+) -> None:
+    c = mllogger.constants
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    accum = int(trainer_args.get("gradient_accumulation_steps", 1))
+    mllogger.event(c.SUBMISSION_BENCHMARK, trainer_args.get("mlperf_benchmark") or dataset_name)
+    mllogger.event(c.SUBMISSION_ORG, os.environ.get("MLPERF_SUBMISSION_ORG", "reference_implementation"))
+    mllogger.event(c.SUBMISSION_DIVISION, os.environ.get("MLPERF_DIVISION", c.CLOSED))
+    mllogger.event(c.SUBMISSION_STATUS, os.environ.get("MLPERF_STATUS", c.ONPREM))
+    mllogger.event(c.SUBMISSION_PLATFORM, os.environ.get("MLPERF_PLATFORM", f"{world}xGPU"))
+    mllogger.event(c.SEED, trainer_args.get("seed"))
+    batch_events = get_mlperf_batch_events(dataset_name)
+    if batch_events is None:
+        log_rank_0(
+            f"[Primus:Vision] dataset {dataset_name!r} does not describe its batches to the MLPerf log"
+        )
+    else:
+        for key, value, metadata in batch_events(dataset_config, world, accum):
+            mllogger.event(key, value, metadata=metadata)
+    mllogger.event(c.GRADIENT_ACCUMULATION_STEPS, accum)
+    # The optimizer settings (name, rates, weight decay, betas, epsilon) come from the built optimizer:
+    # the trainer logs them before init_stop, because the model can set them per parameter group.
+    mllogger.event(c.OPT_LR_WARMUP_STEPS, int(trainer_args.get("warmup_steps", 0)))
+    mllogger.event(c.OPT_GRADIENT_CLIP_NORM, float(trainer_args.get("max_grad_norm", 1.0)))
+    mllogger.event(
+        "opt_lr_schedule_steps", int(trainer_args.get("lr_schedule_steps") or trainer_args["max_steps"])
+    )
+    mllogger.event("eval_total_batches", eval_total)
+    if trainer_args.get("target_metric"):
+        mllogger.event(
+            "target_quality",
+            float(trainer_args["target_value"]),
+            metadata={
+                "metric": trainer_args["target_metric"],
+                "mode": trainer_args.get("target_mode", "min"),
+            },
+        )
 
 
 def _seed_everything(seed: int) -> None:
@@ -84,11 +148,19 @@ class VisionPretrainTrainer(BaseTrainer):
         dataset_cfg = _as_dict(self.backend_args.dataset)
         trainer_cfg = _as_dict(self.backend_args.trainer)
         trainer_args = trainer_cfg["args"]
+        mllogger = mlperf_log.configure(trainer_args)
+        if mllogger.enabled:
+            mllogger.event(mllogger.constants.CACHE_CLEAR, _cache_cleared())
+            mllogger.start(mllogger.constants.INIT_START)
         seed = trainer_args.get("seed")
         if seed is not None:
             _seed_everything(int(seed))
 
         ensure_distributed(self.local_rank)
+        evaluating = int(trainer_args.get("eval_steps", 0) or 0) > 0
+        eval_total = _eval_total_batches(trainer_args) if evaluating else 0
+        if mllogger.enabled:
+            _log_submission(mllogger, trainer_args, dataset_cfg["name"], dataset_cfg["config"], eval_total)
         # WorldMirror's logger reads Lightning's rank. Primus does not start a Lightning Trainer.
         from lightning_utilities.core.rank_zero import rank_zero_only
 
@@ -103,12 +175,12 @@ class VisionPretrainTrainer(BaseTrainer):
         model = get_model_builder(model_name)(model_cfg["config"])
         dataset, processor = get_dataset_builder(dataset_name)(dataset_cfg["config"])
         eval_dataset = None
-        if int(trainer_args.get("eval_steps", 0) or 0) > 0:
+        if evaluating:
             eval_builder = get_eval_dataset_builder(dataset_name)
             if eval_builder is None:
                 log_rank_0(f"[Primus:Vision] dataset {dataset_name!r} has no eval data builder")
             else:
-                eval_dataset = eval_builder(dataset_cfg["config"], int(trainer_args.get("eval_batches", 2)))
+                eval_dataset = eval_builder(dataset_cfg["config"], eval_total)
                 if eval_dataset is None:
                     log_rank_0("[Primus:Vision] eval_steps is set but no validation data is configured")
         self.vision_trainer = get_trainer_builder(trainer_name)(

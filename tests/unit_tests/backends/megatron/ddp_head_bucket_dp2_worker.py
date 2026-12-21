@@ -30,6 +30,12 @@ from types import SimpleNamespace
 
 import torch
 
+from primus.core.utils.torch_compat import ensure_torch_jit_script
+
+# This worker runs under torchrun, outside the pytest process, so tests/__init__.py's shim never runs here:
+# restore torch.jit.script before megatron.core (megatron/core/jit.py) is imported.
+ensure_torch_jit_script()
+
 
 def _snapshot():
     from megatron.core.distributed import param_and_grad_buffer as pgb
