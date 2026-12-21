@@ -297,8 +297,8 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
 
     def save_pretrained(self, save_directory, *args, **kwargs):
         """Stock ``save_pretrained`` plus the ``primus_flux.json`` sidecar (QK-norm epsilon). A model with fused
-        q/k/v projections (``primus_diffusion_flux.fused_qkv``) or a split ``proj_out`` (``fused_single_mlp``) is saved
-        through an unfused meta copy, so the files carry the stock diffusers names."""
+        q/k/v projections (``primus_diffusion_flux.fused_qkv``) or a split ``proj_out`` (``fused_single_mlp`` on the MXFP6
+        forward) is saved through an unfused meta copy, so the files carry the stock diffusers names."""
         if self.has_stock_layout_changes():
             state = self.state_dict()  # a fresh dict: stock_state_dict consumes it
             if any(fused_qkv._is_dtensor(t) for t in state.values()):
@@ -384,8 +384,9 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
 
     def export_merges(self):
         """``{stock name: (dim, [(live name, offset, size), ...])}`` while the single blocks' ``proj_out`` is split into two
-        parameters (``primus_diffusion_flux.fused_single_mlp``), else ``None``: the stock tensor is the live ones
-        concatenated along ``dim`` (the reverse of :meth:`export_splits`; ``models/flux/split_proj_out.py``).
+        parameters (``primus_diffusion_flux.fused_single_mlp`` on the MXFP6 forward), else ``None``: the stock tensor is the
+        live ones concatenated along ``dim`` (the reverse of :meth:`export_splits`; ``models/flux/split_proj_out.py``). The
+        A6W4 forward (``mxfp6_fprop_weight: mxfp4``) keeps ``proj_out`` whole, so there is nothing to merge.
         """
         if not getattr(self, "_primus_split_proj_out", False):
             return None
@@ -457,9 +458,10 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         now = bool(getattr(self, "_primus_split_proj_out", False))
         if was != now:
             raise ValueError(
-                f"the checkpoint was written with primus_diffusion_flux.fused_single_mlp={str(was).lower()}, this run "
-                f"has {str(now).lower()}: set it to match (the key splits each single block's proj_out into two "
-                "parameters, so resume needs the same parameter names)"
+                f"the checkpoint holds each single block's proj_out {'split into proj_out_attn and proj_out_mlp' if was else 'whole'}"
+                f", this run has it {'split' if now else 'whole'}: resume needs the same parameter names. The split is made by "
+                "primus_diffusion_flux.fused_single_mlp on the MXFP6 forward; with the key off, or with the A6W4 forward "
+                "(primus_diffusion_precision.mxfp6_fprop_weight: mxfp4), proj_out stays whole"
             )
 
     def init_weights(self, seed: Optional[int] = None) -> None:

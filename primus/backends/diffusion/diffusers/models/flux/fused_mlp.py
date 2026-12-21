@@ -15,6 +15,20 @@ to HBM. The op, the packers and the GEMMs are Primus-Turbo's (``primus_turbo.pyt
 wires them, with no kernel and no autograd of its own. The MXFP6 / MXFP4 backward, the GEMM backend and the operand
 layout are the ``Float6QuantConfig`` of the linears, which the op takes as it takes it from ``gemm_fp6``.
 
+With the A6W4 forward (``primus_diffusion_precision.mxfp6_fprop_weight: mxfp4``, ``Float6QuantConfig.fprop_weight_format =
+E2M1_X2``) the same call runs the A6W4 branch of ``mlp_fp6``: the config alone chooses the recipe, so the operands are
+passed exactly as above (tokens padded to 256, which that branch needs and does not do itself). That branch returns the
+weight gradients and does not write ``main_grad``;
+``fused_bias_colsum``'s ``triton_colsum`` is accepted and changes nothing there (its backward pack already finishes fc1's bias
+gradient). Its numerics are Turbo's, documented on ``mlp_fp6``: the GELU starts from the float32 GEMM sum rather than the
+bf16-rounded biased pre-activation (one rounding, so the activation can differ from the unfused A6W4 chain in the last bf16
+place), and fc1's bias gradient is summed with float32 atomics, so a fused A6W4 run is not bitwise reproducible from run to run.
+
+With ``primus_diffusion_precision.mxfp6_prequant_gather: true`` the linears' weights are Turbo's pre-quantized A6W4 weights (the packs of
+the FSDP2 gather, no bf16 copy). ``weight_in`` hands such a weight to ``mlp_fp6`` as the object it is,
+with no cast, so the op packs no weight and reads the gathered packs; both ``w1`` and ``w2`` must be pre-quantized (Turbo refuses a mix
+with a weight that kept the bf16 gather, naming the op). Without the key the weights are cast to the compute dtype as before.
+
 The forward is bound to the ``FeedForward`` *instances* (``module.forward = MethodType(...)``), as ``fused_ops`` does, so
 a run without the key and every other model in the process keep diffusers' code.
 
@@ -72,6 +86,7 @@ from primus.backends.diffusion.diffusers.quantization.turbo import (
     Float6Linear,
     _compute,
     _pad_tokens,
+    is_a6w4,
 )
 from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
     mlp_wgrad_kwargs,
@@ -356,7 +371,9 @@ def enable(model: nn.Module) -> Dict[str, int]:
     reset_calls()
     report_after_first_forward(model, report_calls)
     log(
-        f"fused Flux MLP: {len(streams)} double-block feed-forwards run Turbo's mlp_fp6 (the MXFP6 linears' config)"
+        f"fused Flux MLP: {len(streams)} double-block feed-forwards run Turbo's mlp_fp6 (the MXFP6 linears' config"
+        + ("; A6W4 forward" if is_a6w4(ref_ff.net[0].proj.config) else "")
+        + ")"
         + ("; fc1's bias gradient is one Triton column sum (fused_bias_colsum)" if colsum else "")
         + (
             "; fc2's bias and the gated residual are Turbo's gated_bias_residual (fused_gated_residual)"

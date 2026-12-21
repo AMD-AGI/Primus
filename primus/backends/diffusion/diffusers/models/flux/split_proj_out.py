@@ -25,7 +25,11 @@ before this one, still says what the swap converted (the live ``Float6Linear`` c
 Checkpoints: weight exports and diffusers checkpoints (``save_pretrained``) write the stock ``proj_out.weight`` /
 ``proj_out.bias`` back, the halves concatenated along the columns (:func:`merge_table`, applied by ``export_tensors`` and
 ``PrimusFluxTransformer.stock_state_dict``); a DCP resume checkpoint keeps the split names and must be resumed with the same
-setting (``PrimusFluxTransformer.check_resume_state``), as for ``fused_qkv``.
+layout (``PrimusFluxTransformer.check_resume_state``), as for ``fused_qkv``.
+
+Only the MXFP6 (A6W6) forward splits. The A6W4 forward (``primus_diffusion_precision.mxfp6_fprop_weight: mxfp4``) contracts
+``proj_out`` in one GEMM over ``[attention | MLP]``, so ``fused_single_mlp`` leaves ``proj_out`` whole there and never calls
+:func:`split_block`: the block, the model's ``_primus_split_proj_out`` flag, the exports and the resume record stay the stock ones.
 """
 
 from __future__ import annotations
