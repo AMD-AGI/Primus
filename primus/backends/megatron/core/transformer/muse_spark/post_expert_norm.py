@@ -10,7 +10,7 @@ The latent MoE applies, to every expert output row ``y`` (all local experts in o
 grouped GEMM output, ``[T, H]``; one norm weight ``w`` shared by the experts), and then
 the routing prob ``p`` of the row (HF ``MuseSparkTextExperts`` order and rounding)::
 
-    s   = round(y.float() * (1 + w.float()))          # InputScaledRMSNorm: scale, round
+    s   = round(y.float() * (1 + w))                  # InputScaledRMSNorm: 1 + w in w's dtype (HF), scale, round
     n   = round(s.float() * rsqrt(mean(s.float()**2) + eps))
     out = round(n.float() * p.float())                # then the routing weight
 
@@ -58,7 +58,7 @@ MAX_FUSED_HIDDEN = 16384
 
 def post_expert_norm_probs_reference(y, weight, probs, eps):
     """The eager path (``MuseSparkInputScaledRMSNorm`` then the prob), HF rounding order."""
-    s = (y.float() * (1.0 + weight.float())).type_as(y)
+    s = (y.float() * (weight + 1.0).float()).type_as(y)  # 1 + w in w's dtype, as HF
     sf = s.float()
     n = (sf * torch.pow(sf.pow(2).mean(-1, keepdim=True) + eps, -0.5)).type_as(y)
     if probs is None:  # unit probs: n * 1 rounds to n
@@ -91,7 +91,11 @@ if triton is not None:
         mask = cols < H
         dt = Y.dtype.element_ty
         y = tl.load(Y + row * stride_y + cols, mask=mask, other=0.0).to(tl.float32)
-        wp1 = 1.0 + tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
+        wp1 = (
+            (1.0 + tl.load(W + cols, mask=mask, other=0.0).to(tl.float32))
+            .to(W.dtype.element_ty)
+            .to(tl.float32)
+        )  # 1 + w in w's dtype (HF)
         s = (y * wp1).to(dt).to(tl.float32)
         ms = tl.sum(s * s, axis=0) / H
         r = tl.math.div_rn(1.0, tl.sqrt_rn(ms + eps))
@@ -131,7 +135,11 @@ if triton is not None:
         cols = tl.arange(0, BLOCK_H)
         cmask = cols < H
         dt = Y.dtype.element_ty
-        wp1 = 1.0 + tl.load(W + cols, mask=cmask, other=0.0).to(tl.float32)
+        wp1 = (
+            (1.0 + tl.load(W + cols, mask=cmask, other=0.0).to(tl.float32))
+            .to(W.dtype.element_ty)
+            .to(tl.float32)
+        )
         acc = tl.zeros([BLOCK_H], dtype=tl.float32)
         first = pid.to(tl.int64) * tiles_per_prog * BLOCK_T
         offs_t = tl.arange(0, BLOCK_T).to(tl.int64)
