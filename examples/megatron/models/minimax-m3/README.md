@@ -1191,8 +1191,9 @@ same model and data on different arithmetic, the spread MXFP8's difference is ju
 - With the indexer's projections in MXFP8 and Megatron's eager activation, on the kernels of PR
   #1619 before its merge and image tas-20261201, MXFP8 read 5.4486, 4.8300 and 4.6054, and the two
   BF16 runs 4.5900 and 4.5704 at iteration 1500.
-- Not run on more than one GPU. There the launcher turns MegaMoE on, so this experiment would run
-  the linears in MXFP8 and the routed experts in BF16.
+- On more than one GPU the launcher turns MegaMoE on, so this experiment runs the linears in MXFP8
+  and the routed experts in BF16. HIP Adam on M3.1-Flash has EP4 runs of it on mock data; no
+  convergence run was made there.
 
 ## HIP Adam on M3.1-Flash
 
@@ -1226,8 +1227,34 @@ block and three with it, alternating, one run at a time.
   Megatron logs no grad norm.
 - The third MXFP8 run without the block left the loss sequence of the other two at iteration 3; the
   cause is not known.
-- Not run on more than one GPU, and not on real data. `PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE`, which
-  the Kimi K3.1 Pro config adds for its expert-parallel ranks, is not set.
+- Not run on real data.
+
+Four GPUs, the same image, measured the same way: 8 layers, EP4 on MegaMoE with BF16 experts, MBS 2,
+GBS 32 (32,768 tokens per GPU and step), mock data, 50 iterations. `dev/mi455x_v10` without the block
+against this tree with it, alternating; the BF16 side with the block ran once.
+
+| Precision | Adam | ms/iter | Tokens/s/GPU | Memory/GPU | lm loss, iteration 50 |
+| --- | --- | --- | --- | --- | --- |
+| MXFP8 | TE's, Megatron's clip | 499.2, 498.2, 500.7 | 65,620 | 204.6 GB | 0.3389699 in all three |
+| MXFP8 | HIP Adam | 495.2, 497.7, 495.9 | 66,030 | 224.8 GB | 0.3392088 in all three |
+| BF16 | TE's, Megatron's clip | 592.1, 590.9, 589.6 | 55,460 | 199.8 GB | 0.3290630, 0.3290630, 0.3290713 |
+| BF16 | HIP Adam | 585.6 | 55,960 | 218.6 GB | 0.3290723 |
+
+- The HIP Adam takes 3.1 ms (0.6%) off the MXFP8 step and 5.3 ms (0.9%) off the BF16 step, the
+  latter from its one run. The three runs of either MXFP8 side spread over 2.5 ms, so that gain is
+  near the run-to-run spread.
+- It needs 20.2 GB more per GPU in MXFP8 and 18.8 GB in BF16. Memory is that of the one rank the
+  log prints.
+- 0 NaN iterations. The loss at iteration 50 moves by 0.07% in MXFP8 and 0.003% in BF16.
+  `PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE`, which the Kimi K3.1 Pro config adds for its
+  expert-parallel ranks, is not set.
+- The third BF16 run without the block left the loss sequence of the other two at iteration 20; the
+  cause is not known.
+- With the MegaMoE experts in MXFP8 too (`--turbo_mega_moe_precision mxfp8`, on the branch of
+  Primus-Turbo PR #840), two runs with the block took 428.3 and 428.6 ms/iter (76,480
+  tokens/s/GPU) and 244.6 GB, with 0 NaN iterations and one loss sequence. They were not alternated
+  with runs without the block.
+- Not run at GPU counts other than 1 and 4.
 
 ## How the defaults were chosen
 
@@ -1381,7 +1408,8 @@ Do not run:
 - Pipeline parallel. The launcher allows `PRIMUS_PP`, but no PP run has been done. Tensor parallel
   and context parallel are not implemented for MSA.
 - EP8 and more than one node.
-- MXFP8 on more than one GPU, and MXFP8 experts in MegaMoE (see MXFP8 on M3.1-Flash).
+- MXFP8 on more than one GPU beyond the EP4 runs on mock data in HIP Adam on M3.1-Flash, and MXFP8
+  experts in MegaMoE beyond the two runs there.
 - DeepEP beyond one run per model at EP4 on 64 CUs (tas-20261109 image), and MegaMoE at EP8, where
   the launcher turns it on as well. At EP2 it is measured on 4 layers only (MegaMoE section).
 - `moe_router_triton_gemm` on the 3-dense-layer M3 experiment, at EP4 and at EP2.
