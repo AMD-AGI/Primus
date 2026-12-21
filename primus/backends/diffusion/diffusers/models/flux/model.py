@@ -330,21 +330,34 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             )
         from primus.backends.diffusion.diffusers.quantization import precision as prec
 
-        if prec.Precision.from_options().enabled:
+        # ``linear: mxfp6`` is allowed: its scales are per 32-element block along the contraction dimension, so
+        # concatenating the three projections along the output dimension keeps every block and the scale granularity; only
+        # the quantized linear count changes (the quantization hook, order 200, runs after this one, order 150, and converts
+        # the concatenated ``to_qkv`` / ``to_added_qkv``). Another quantized precision is refused.
+        if prec.Precision.from_options().modes_in_use() not in ((), ("mxfp6",)):
             raise ValueError(
-                f"{fused_qkv.KEY} is not supported with a quantized precision (primus_diffusion_precision): fusing "
-                "q/k/v changes the tensorwise scale granularity and the quantized linear count, which no test covers yet"
+                f"{fused_qkv.KEY} is not supported with a quantized precision (primus_diffusion_precision) other than "
+                "linear: mxfp6: fusing q/k/v changes the tensorwise scale granularity and the quantized linear count, "
+                "which no test covers yet"
             )
         count = fused_qkv.fuse_model(self)
         self._primus_fused_qkv = True
         fused_qkv.log(f"fused qkv: {count} attentions (to_qkv, and to_added_qkv in the double blocks)")
         return count
 
-    def use_fused_ops(self, gelu: bool = False, adaln: bool = False, adaln_dual: bool = False) -> dict:
+    def use_fused_ops(
+        self,
+        gelu: bool = False,
+        adaln: bool = False,
+        adaln_dual: bool = False,
+        qk_norm_rope: bool = False,
+    ) -> dict:
         """Bind Primus-Turbo's fused FLUX ops to the blocks (``primus_diffusion_flux.fused_gelu`` / ``fused_adaln`` /
-        ``fused_adaln_dual``; ``models/flux/fused_ops.py``). Run before quantization, LoRA, AC and FSDP. Raises
+        ``fused_adaln_dual``; ``models/flux/fused_ops.py``) and, with ``qk_norm_rope``
+        (``primus_diffusion_flux.fused_qk_norm_rope``; needs the fused projections), the fused q/k RMSNorm + RoPE
+        attention processor (``models/flux/fused_qk_norm_rope.py``). Run before quantization, LoRA, AC and FSDP. Raises
         ``ValueError`` for what cannot be honoured. Returns ``{what: count}``."""
-        counts = fused_ops.enable(self, gelu=gelu, adaln=adaln, dual=adaln_dual)
+        counts = fused_ops.enable(self, gelu=gelu, adaln=adaln, dual=adaln_dual, qk_norm_rope=qk_norm_rope)
         self._primus_report_fused_calls = bool(
             counts
         )  # logged once after the first forward (see ``report_calls``)
