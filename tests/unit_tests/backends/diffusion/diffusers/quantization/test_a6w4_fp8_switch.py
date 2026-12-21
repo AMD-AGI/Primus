@@ -275,6 +275,29 @@ def test_refusals_name_the_key(opts, match):
     assert f"{SECTION}.fprop_" in str(exc.value) or f"{SECTION}.mxfp6" in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    "keys",
+    [("fused_mlp",), ("fused_single_mlp",), ("fused_mlp", "fused_single_mlp")],
+    ids=["fused_mlp", "fused_single_mlp", "both"],
+)
+def test_the_switch_is_refused_with_the_fused_mlp_keys(keys):
+    """The fused ops run the A6W4 recipe only, so they would not follow the switch to the FP8 forward: refused, naming each key."""
+    from primus.backends.diffusion.diffusers import options
+
+    options.load({SECTION: SWITCH, "primus_diffusion_flux": {k: True for k in keys}})
+    with pytest.raises(ValueError, match="fused ops run the A6W4 recipe only") as exc:
+        prec.Precision.from_options()
+    message = str(exc.value)
+    assert f"{SECTION}.fprop_switch_step=3" in message
+    assert all(f"primus_diffusion_flux.{k}" in message for k in keys)
+    assert f"{SECTION}.fprop_switch_step at 0" in message
+    # the keys without the switch, and the switch without the keys, are both accepted
+    options.load({SECTION: A6W4, "primus_diffusion_flux": {k: True for k in keys}})
+    assert prec.Precision.from_options().a6w4_forward
+    options.load({SECTION: SWITCH})
+    assert prec.Precision.from_options().a6w4_fp8_switch
+
+
 def test_a6w4_forward_rules_still_apply_with_the_switch():
     mx.load(linear="mxfp6", mxfp6_fprop_weight="mxfp4", fprop_switch_step=3)  # no MXFP4 backward
     with pytest.raises(ValueError, match=r"mxfp6_backward: mxfp4 \(got mxfp6\)"):

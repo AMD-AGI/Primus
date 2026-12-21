@@ -26,8 +26,9 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       Hadamard along K), expressed as ``fprop_weight_format=E2M1_X2`` on Turbo's ``Float6QuantConfig`` (it
                       needs a Primus-Turbo that has the field). The recipe's backward is MXFP4 on the same Hadamard, so it
                       needs ``mxfp6_backward: mxfp4``; Turbo's A6W4 GEMMs are FlyDSL kernels, so ``mxfp6_backend`` is
-                      ``default`` or ``flydsl``. Refused, never ignored: ``primus_diffusion_flux.fused_mlp`` /
-                      ``fused_single_mlp`` / ``fused_single_act_pack`` (Turbo's fused MLP ops have no A6W4 variant yet).
+                      ``default`` or ``flydsl``. The Flux fused MLP keys (``primus_diffusion_flux.fused_mlp`` /
+                      ``fused_single_mlp`` / ``fused_single_act_pack``, and the keys that ride on them) run Turbo's A6W4
+                      branches of ``mlp_fp6`` / ``mlp_proj_fp6`` under it; the single block keeps ``proj_out`` whole there.
                       ``mxfp6_prequant_gather`` takes it under FSDP2 (A6W4 shard packs,
                       ``distributed/mx6_prequant_gather.py``); ``primus_diffusion_parallel.sharding: zero1_flat`` is refused
                       with it (the zero1_flat buckets have no A6W4 weight kind, and Turbo's A6W4 ops write no weight
@@ -97,6 +98,8 @@ ONE_PASS_FIELD = "mxfp6_prequant_gather_one_pass_copy_out"
 ONE_PASS_KEY = f"{SECTION}.{ONE_PASS_FIELD}"
 #: read by name: the parallel section is not imported from here
 SHARDING_KEY = "primus_diffusion_parallel.sharding"
+#: the Flux fused-op keys (read by name: the Flux section is not imported from here), refused with the A6W4 FP8 switch
+FUSED_OP_KEYS = ("primus_diffusion_flux.fused_mlp", "primus_diffusion_flux.fused_single_mlp")
 options.declare(
     SECTION,
     "linear",
@@ -150,12 +153,6 @@ MXFP6_ALIGN = 256
 #: The A6W4 forward (``mxfp6_fprop_weight: mxfp4``) needs ``in_features`` (the contraction K) a multiple of 1024 and
 #: ``out_features`` (N) a multiple of 256 (Turbo's ``gemm_fp6`` A6W4 operand rules); M (tokens) is padded to 256 by the linear
 A6W4_IN_ALIGN = 1024
-#: The mlp_fp6 / mlp_proj_fp6 enables of the Flux fused-MLP keys (``models/flux/fused_mlp.py``, ``fused_single_mlp.py``)
-A6W4_REFUSED_FUSED_KEYS = (
-    "primus_diffusion_flux.fused_mlp",
-    "primus_diffusion_flux.fused_single_mlp",
-    "primus_diffusion_flux.fused_single_act_pack",
-)
 #: MXFP4 packs two values per byte: HIPBLASLT needs 128, AITER needs the contraction dim a multiple of 256.
 FP4_ALIGN = 128
 AITER_K_MULTIPLE = 256
@@ -355,12 +352,6 @@ class Precision:
                 f"{key}: Turbo's A6W4 GEMMs are FlyDSL kernels, so {SECTION}.mxfp6_backend must be default or flydsl "
                 f"(got {self.mxfp6_backend})"
             )
-        fused = [k for k in A6W4_REFUSED_FUSED_KEYS if options.flag(k, False)]
-        if fused:
-            raise ValueError(
-                f"{key} cannot be combined with {', '.join(fused)}: Turbo's fused MLP ops (mlp_fp6, mlp_proj_fp6) have "
-                "no A6W4 forward yet; turn those keys off"
-            )
         # the one refusal of the A6W4 forward on zero1_flat (its buckets have no A6W4 kind, Turbo's A6W4 ops no main_grad)
         if options.string(SHARDING_KEY, "zero3").lower() == "zero1_flat":
             raise ValueError(
@@ -386,6 +377,13 @@ class Precision:
                 f"{key} cannot be combined with {SECTION}.mxfp6_prequant_gather: true: the FP8 forward casts the bf16 weight, "
                 "and the pre-quantized gather carries the A6W4 packs of the weight (there is no FP8 gather yet), before the "
                 "switch and after it; turn the gather off for a switch run"
+            )
+        fused = [k for k in FUSED_OP_KEYS if options.flag(k, False)]
+        if fused:
+            raise ValueError(
+                f"{key} with {' and '.join(fused)}: true is not supported: Turbo's fused ops run the A6W4 recipe only, and the "
+                "linears switch to the tensorwise FP8 forward at the switch step, which these ops do not follow. Turn the fused keys "
+                f"off, or leave {SECTION}.fprop_switch_step at 0"
             )
 
     @property

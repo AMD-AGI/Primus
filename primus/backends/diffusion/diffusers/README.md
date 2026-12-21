@@ -348,14 +348,19 @@ before relying on it. Confirm in a trace that the op ran: the GELU kernels of th
 the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD prologues) appear once per
 feed-forward and pass.
 
+With the A6W4 forward (`mxfp6_fprop_weight: mxfp4`) the same call runs the A6W4 branch of `mlp_fp6`: the linears' config chooses
+the recipe and the operands are the same (tokens padded to 256). The trace of an A6W4 run does not show those A6W6 kernels. It shows,
+per feed-forward and step, one `gemm_a6w4` for fc1 with the GELU-dual epilogue (the activation packer after a plain GEMM where
+the kernel declines the store for a shape) and the dGELU pack with the column sum (`dual_bias_dgelu`) in the backward.
+
 `fused_single_mlp` (`models/flux/fused_single_mlp.py`, build hook `flux_fused_single_mlp`, order 215) runs the MLP and the
 out-projection of every single-stream block as Turbo's `mlp_proj_fp6`: `proj_out` contracts over `[attention output | tanh
 GELU(proj_mlp(x))]`, so its weight splits by columns and the projection is the sum of an attention-half GEMM and an
 activation-half GEMM on MXFP6 operands (the composition Megatron's local MXFP6 single block uses). `proj_mlp`'s bias and the
 GELU (forward), and the GELU's gradient with `proj_mlp`'s bias gradient (backward), are applied inside the MXFP6 packers, so
 the activation, its gradient and the `[tokens, 15360]` concatenation never reach HBM. It is not bit-identical to the
-unfused block (the K split sums two bf16-rounded GEMM outputs; the packer's GELU rounding differs by a few packed codes per
-million), so check the numerics before relying on it. At build it splits each `proj_out` into two parameters (the reverse
+unfused block (the MXFP6 forward: the K split sums two bf16-rounded GEMM outputs; the packer's GELU rounding differs by a few
+packed codes per million), so check the numerics before relying on it. At build it splits each `proj_out` into two parameters (the reverse
 of `fused_qkv`; `models/flux/split_proj_out.py`): `proj_out_attn` (`weight [H, Ko]`, the bias) and `proj_out_mlp` (`weight
 [H, F]`), both `Float6Linear`s of `proj_out`'s config and bitwise copies of its columns, so the op reads the halves in place
 (no copy of a weight half per forward, no concatenation of the weight gradient per backward) and the live `Float6Linear`
@@ -371,6 +376,20 @@ trace that the op ran: the single block's `add_cat_gelu_quantize` and `gelu_back
 (`K = 15360`) pack are gone, and the fused packers (`quantize_mxfp6_kernel` with the BIAS_GELU and BIAS_GELU_BACKWARD
 prologues) appear once per single block and pass.
 
+With the A6W4 forward (`mxfp6_fprop_weight: mxfp4`) the key runs the A6W4 branch of `mlp_proj_fp6`, which contracts `proj_out` in
+one GEMM over `[attention | MLP]` (the unfused block's layout) instead of the sum of two, so **`proj_out` is not split**: the block
+keeps its `proj_out` (`weight [H, Ko + F]`), the op takes that weight whole and returns the gradient of the whole weight, the
+model's split flag is not set, exports, `save_pretrained` and the resume record are the stock ones (a checkpoint of an A6W4 run
+with the key resumes with the key off, and the other way round; one written with a split `proj_out` by an A6W6 run does not
+resume under A6W4, and `check_resume_state` says so), and a call the op does not take runs diffusers' expression, `proj_out` over
+the concatenation. The live `Float6Linear` count equals the swap's census line. Turbo's operand rules for the A6W4 op are checked
+at build: the contraction of each part of `proj_out`, the attention width and the MLP width, must be a multiple of 1024 (the A6W6
+split needs 256). The op does not write `main_grad`. It returns the
+gradient of the attention output as a column view of the projection's input gradient (row stride `Ko + F`), not a copy. A trace of
+an A6W4 run shows, per single block and step, one legs pack of `[attention output | activation]` and one `gemm_a6w4` with
+`K = Ko + F` for `proj_out` (and no split linears), and `dual_bias_dgelu` in the backward; the A6W6 kernels named in the
+paragraph above are not there.
+
 `fused_single_act_pack` (opt-in, default off; needs `fused_single_mlp`) also packs the attention output with the activation:
 Turbo's `mlp_proj_fp6(..., merged_act_pack=True)` replaces the single block's two forward packs, the plain dual pack of the
 attention output (before fc1) and the `BIAS_GELU` fused pack of fc1's output (after it), with one kernel that reads both once,
@@ -381,7 +400,12 @@ Primus-Turbo whose `mlp_proj_fp6` has no `merged_act_pack` and a linear config t
 token count whose 256-row tiles are even in number and at least four (for Flux, B x (text + image tokens) padded to 256); any
 other count keeps the two separate packs, which write the same bytes (one launch and one read more), so the key does not raise
 on a shape. Confirm in a trace, at a token count the kernel takes, that it ran: the single block's `quantize_mxfp6_kernel` launch on the attention output is gone, and the activation's BIAS_GELU pack is
-replaced by one pair-pack kernel per single block.
+replaced by one pair-pack kernel per single block. With the A6W4 forward the argument selects the A6W4 recipe's one-launch pack of
+`[attention output | activation]` (off: one launch per leg, the same bytes): that recipe has no `flydsl_hybrid` backend and an MXFP4
+backward by construction, and Turbo never refuses the argument for the token count, so the build checks only that `mlp_proj_fp6`
+takes it. The key means the same in both recipes and the A6W4 forward does not imply it: the A6W4 launch config sets
+`fused_single_act_pack: true` to get the one-launch pack, and an explicit `false` keeps one launch per leg. In an A6W4 trace the
+key shows as one merged legs-pack launch per single block instead of two.
 
 `fused_gated_residual` (`models/flux/fused_mlp.py`, `fused_single_mlp.py`; helpers in `fused_ops.py`, default off) ends each double-block
 feed-forward and each single block with Turbo's `gated_bias_residual` (`resid + gate * (y + bias)`): the projection's output is saved
@@ -840,8 +864,7 @@ The MLPerf disclosure lists `mxfp6` as the lowest linear precision, or `mxfp4` w
 numerics are Turbo's `gemm_fp6`). The recipe's backward is MXFP4 on the same Hadamard, so the key needs `mxfp6_backward: mxfp4`. The key is experimental, like
 Primus-Turbo's `fprop_weight_format` field it sets: both may change.
 Refused at setup, naming the key, rather than run in another recipe: `mxfp6_backward` other than `mxfp4`; `mxfp6_backend` other than
-`default` / `flydsl` (the A6W4 GEMMs are FlyDSL kernels); `primus_diffusion_flux.fused_mlp`, `fused_single_mlp` and
-`fused_single_act_pack` (Turbo's `mlp_fp6` / `mlp_proj_fp6` have no A6W4 forward yet); `primus_diffusion_parallel.sharding: zero1_flat`
+`default` / `flydsl` (the A6W4 GEMMs are FlyDSL kernels); `primus_diffusion_parallel.sharding: zero1_flat`
 (the zero1_flat buckets have no A6W4 weight kind, and Turbo's A6W4 ops write no weight gradient into `main_grad`); no `mxfp6` linear; a Primus-Turbo whose `Float6QuantConfig` has no `fprop_weight_format` field (a feature
 check on the dataclass, never on the version number). Turbo's A6W4 operand rules need `in_features` (the forward's K) a multiple of 1024 and
 `out_features` a multiple of 256: a linear the MXFP6 recipe takes (256-aligned) but A6W4 cannot is refused with its name, not left in A6W6. All
@@ -854,13 +877,28 @@ not only from the MXFP4 backward the key requires.
 Turbo's tensorwise FP8 forward with the same MXFP4 backward. Its keys, refusals, limits, evaluation behaviour and the match against the native recipe's settings are
 in "A6W4 forward switch to FP8" at the end of this section.
 
-What an A6W4 run does not have yet: the fused MLP keys (`fused_mlp`, `fused_single_mlp`, `fused_single_act_pack`), the keys that need
-them (`joint_single_stream` needs `fused_single_mlp`; `fused_gated_residual` and `fused_bias_colsum` need an MLP key) are
-refused (above), so an A6W4 step runs the unfused forward and backward on every `mxfp6` linear. Its step
-time is not comparable with a run that uses those keys; compare it with an A6W6 run that uses none of them. Memory: the A6W4 autograd
-function saves the bf16 weight for the backward (the A6W6 function saves its MXFP4 dgrad pack). With a bf16 parameter gather that is
-the live unsharded parameter and costs nothing; with float32 parameters and no bf16 gather, the bf16 copy made for the GEMM stays
-alive until that layer's backward.
+The Flux fused MLP keys work with the A6W4 forward, on a Primus-Turbo whose `mlp_fp6` and `mlp_proj_fp6` have the A6W4 branches: `fused_mlp`
+(the double blocks' feed-forwards as `mlp_fp6`), `fused_single_mlp` (the single blocks as `mlp_proj_fp6`, with `proj_out` kept whole; see
+its section), `fused_single_act_pack`, and the keys that ride on them (`joint_single_stream`, `fused_gated_residual`, `fused_bias_colsum`).
+An older Turbo is not refused at build: `mlp_fp6` raises through its plan at the first call, naming `fprop_weight_format`, and
+`mlp_proj_fp6` fails there with an `AttributeError` on `w_2=None` (it reads `w_2.ndim`), so a run needs a Turbo with the A6W4
+branches of both ops. `fused_bias_colsum` changes nothing with the A6W4 forward (Turbo's backward pack finishes fc1's bias gradient
+itself). The fused A6W4 blocks are not bit-identical to the unfused A6W4 chain (Turbo documents the differences on the ops): in a double block the GELU
+starts from the float32 GEMM sum and not from the bf16-rounded biased pre-activation (one rounding, so the activation can differ in
+the last bf16 place); in a single block the packer's GELU can differ from torch's in the last bf16 place on near-tie values (there
+is no K split: one GEMM over Ko + F, as in the unfused A6W4 block); and in both, fc1's bias gradient is summed with float32 atomics, so a
+fused A6W4 run is not bitwise reproducible from run to run. The fused ops do not follow the FP8 forward switch, so `fused_mlp` and
+`fused_single_mlp` are refused with `fprop_switch_step`.
+Memory: the A6W4 autograd function saves the bf16 weight for the backward (the A6W6 function saves its MXFP4 dgrad pack). With a
+bf16 parameter gather that is the live unsharded parameter and costs nothing; with float32 parameters and no bf16 gather, the bf16
+copy made for the GEMM stays alive until that layer's backward. With `mxfp6_prequant_gather: true` the saved weight is the
+pre-quantized weight over the gathered planes: there is no bf16 copy, the backward reads the planes.
+The fused keys take `mxfp6_prequant_gather: true` with the A6W4 forward under FSDP2, on a Primus-Turbo whose `mlp_fp6`
+and `mlp_proj_fp6` take pre-quantized A6W4 weights (older ones refuse them at the first call): the precision swap marks each `mxfp6` linear
+with the weight class, and `fused_mlp` / `fused_single_mlp` (and the unfused linears) hand the gathered weight to the Turbo op as the
+object it is, with no cast and no bf16 copy, so the ops pack no weight and use the gathered packs for the forward and the backward. The
+weights of one op are both pre-quantized or both not: a weight that kept the bf16 gather (the build line of the gather names how many) next to
+a pre-quantized one is refused by Turbo at the first call.
 
 `mxfp6_prequant_gather: true` (default false) changes what FSDP2 gathers for the `mxfp6` linears of the wrap units: each rank packs
 its own weight shard on the all-gather copy-in stream (Turbo's `ops.mxfp6_prequant`: the MXFP6 forward pack and the MXFP4 dgrad
@@ -997,8 +1035,9 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
 | `fprop_switch_scaling` without an A6W4 forward | option validation | the key would be ignored |
 | `fprop_switch_step` with neither an `mxfp4` linear nor the A6W4 forward | option validation | nothing to switch |
 | `fprop_after_switch: bf16` with the A6W4 forward | option validation | no bf16 forward with an MXFP4 backward exists; use `fp8` |
+| `fprop_switch_step` with the A6W4 forward and `primus_diffusion_flux.fused_mlp` or `fused_single_mlp` | option validation | the fused ops run the A6W4 recipe only and do not follow the switch to FP8; turn the keys off, or leave the switch off |
 | `mxfp6_prequant_gather: true` | option validation | the gather carries the A6W4 packs of the weight and the FP8 forward casts the bf16 weight; there is no FP8 gather, before or after the switch |
-| an A6W4 rule broken (`mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `default` / `flydsl`, the fused MLP keys, a linear Turbo cannot tile) | option validation, model build | the switch starts from the A6W4 recipe, see above |
+| an A6W4 rule broken (`mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `default` / `flydsl`, a linear Turbo cannot tile) | option validation, model build | the switch starts from the A6W4 recipe, see above |
 | `parallel.sharding` other than `zero3` / `zero2` | setup | the scale states are per rank; the replicated layouts have not run them |
 | `parallelism.sp_size` > 1 | setup | context parallelism: each rank's delayed activation scale would come from its own sequence shard, and nothing has checked that |
 | `fp8_format` other than `e4m3`, when no `groups` entry runs `fp8` | setup | the switched forward is always E4M3; the key would be ignored |
