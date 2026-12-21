@@ -32,13 +32,21 @@ _LOG = logging.getLogger(__name__)
 #: The component packages that must always load: ``load_all`` raises if one fails to import.
 CORE_PACKAGES = frozenset(
     {
+        "compile",
         "data",
+        "distributed",
         "export",
         "objectives",
     }
 )
 #: Component packages whose import failure is only a warning (declared optional, e.g. needs an extra). Empty today.
 OPTIONAL_PACKAGES: frozenset = frozenset()
+
+
+def _hook_names():
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    return {h.name for h in extension_points.model_build_hooks}
 
 
 def _sources():
@@ -56,6 +64,8 @@ def _export_options():
 #: What each core package must have registered once its ``register`` module ran: ``package -> [(what, lookup, names)]``.
 #: A register module that imports but registers nothing (an edit that dropped a call) is as bad as a missing one.
 REQUIRES = {
+    "compile": [("model build hook", _hook_names, {"compile"})],
+    "distributed": [("model build hooks", _hook_names, {"activation_checkpointing", "fsdp"})],
     "data": [("data sources", _sources, {"latents", "online"})],
     "export": [("options", _export_options, {"dtype"})],
 }
