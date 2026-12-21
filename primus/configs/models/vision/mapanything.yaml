@@ -1,0 +1,25 @@
+# MapAnything: universal feed-forward metric 3D reconstruction (DINOv2-L + 24-layer AAT + DPT/Pose/Scale heads).
+# Pretrained weights can be a Hugging Face repo id (e.g. facebook/map-anything or
+# facebook/map-anything-apache), a local checkpoint (.pth/.pt/.safetensors), or 'random'.
+model:
+  name: mapanything
+  config:
+    pretrained: ${PRETRAINED_PATH:facebook/map-anything-apache}
+    base_lr: 1.0e-4
+    weight_decay: 0.05
+    scale_loss_by_views: true
+    freeze_params: []
+    submodule_configs:
+      encoder:
+        lr: 5.0e-6
+        weight_decay: 0.05
+    geometric_input_config:
+      overall_prob: 0.9
+      dropout_prob: 0.05
+      ray_dirs_prob: 0.5
+      depth_prob: 0.5
+      cam_prob: 0.5
+      sparse_depth_prob: 0.5
+      sparsification_removal_percent: 0.9
+      depth_scale_norm_all_prob: 0.05
+      pose_scale_norm_all_prob: 0.05

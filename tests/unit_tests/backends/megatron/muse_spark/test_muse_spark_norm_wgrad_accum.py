@@ -19,6 +19,9 @@ import torch
 
 from primus.backends.megatron.core.transformer.muse_spark import compiled_norms as cn
 from primus.backends.megatron.core.transformer.muse_spark import norm_wgrad_accum as nwa
+from primus.backends.megatron.core.transformer.muse_spark.centered_norm import (
+    centered_gain,
+)
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -38,9 +41,10 @@ def test_centered_norm_backward_math_matches_autograd(dtype, tol):
     x = torch.randn(2, 37, 96, generator=gen).to(dtype).requires_grad_()
     w = (torch.randn(96, generator=gen) * 0.1).to(dtype).requires_grad_()
     g = torch.randn(2, 37, 96, generator=gen).to(dtype)
-    dx_ref, dw_ref = torch.autograd.grad(cn.centered_norm_math(x, w, 1e-5), (x, w), g)
+    gain = (w + 1.0).float()  # centered_gain: 1 + w in the weight's dtype, as HF
+    dx_ref, dw_ref = torch.autograd.grad(cn.centered_norm_math(x, gain, 1e-5), (x, w), g)
     main = torch.full((96,), 0.25)
-    dx = cn.centered_norm_bwd_accum_math(x.detach(), w.detach(), g, 1e-5, main)
+    dx = cn.centered_norm_bwd_accum_math(x.detach(), gain.detach(), g, 1e-5, main, w.dtype)
     assert dx.dtype == dtype
     _close(dx, dx_ref, tol)
     _close(main - 0.25, dw_ref.float(), tol)
@@ -59,7 +63,8 @@ def test_gated_residual_backward_math_matches_autograd(dtype, tol, with_post_wei
         (torch.randn(h, generator=gen) * 0.1).to(dtype).requires_grad_() if with_post_weight else None
     )
     g = torch.randn(t, h, generator=gen).to(dtype)
-    out = cn.gated_residual_math(branch, residual, gate, post_weight, temperature, 1e-6)
+    post_gain = (post_weight + 1.0).float() if with_post_weight else None  # centered_gain
+    out = cn.gated_residual_math(branch, residual, gate, post_gain, temperature, 1e-6)
     inputs = (branch, residual, gate) + ((post_weight,) if with_post_weight else ())
     want = torch.autograd.grad(out, inputs, g)
     gate_main = torch.zeros(h)
@@ -68,12 +73,13 @@ def test_gated_residual_backward_math_matches_autograd(dtype, tol, with_post_wei
         branch.detach(),
         residual.detach(),
         gate.detach(),
-        post_weight.detach() if with_post_weight else None,
+        post_gain.detach() if with_post_weight else None,
         g,
         temperature,
         1e-6,
         gate_main,
         post_main,
+        post_weight.dtype if with_post_weight else None,
     )
     _close(d_branch, want[0], tol)
     _close(d_residual, want[1], tol)
@@ -214,7 +220,7 @@ def test_centered_norm_accum_against_the_compiled_region():
     g = torch.randn(3, 300, 1024, device="cuda", generator=gen).bfloat16()
     w = _param((1024,), device="cuda")
     w.data.copy_(torch.randn(1024, device="cuda", generator=gen) * 0.1)
-    out_ref = cn.compiled(cn.centered_norm_math)(x, w, 1e-5)
+    out_ref = cn.compiled(cn.centered_norm_math)(x, centered_gain(w), 1e-5)
     dx_ref, dw_ref = torch.autograd.grad(out_ref, (x, w), g)
     runs = []
     for _ in range(2):
@@ -247,15 +253,20 @@ def test_gated_residual_accum_against_the_compiled_region(with_post_weight):
         post = _param((h,), device="cuda")
         post.data.copy_(torch.randn(h, device="cuda", generator=gen) * 0.1)
     params = (gate,) + ((post,) if with_post_weight else ())
-    out_ref = cn.compiled(cn.gated_residual_math)(branch, residual, gate, post, temperature, 1e-6)
+    post_gain = None if post is None else centered_gain(post)
+    out_ref = cn.compiled(cn.gated_residual_math)(branch, residual, gate, post_gain, temperature, 1e-6)
     want = torch.autograd.grad(out_ref, (branch, residual) + params, g)
+    with torch.no_grad():  # the forward as the autograd.Function runs it: no grad, the gain an fp32 input
+        out_fwd = cn.compiled(cn.gated_residual_math)(
+            branch, residual, gate, None if post is None else centered_gain(post), temperature, 1e-6
+        )
     runs = []
     for _ in range(2):
         for p in params:
             p.main_grad.zero_()
             p.grad_added_to_main_grad = False
         out = nwa.gated_residual_accum(branch, residual, gate, post, temperature, 1e-6)
-        assert torch.equal(out, out_ref)
+        assert torch.equal(out, out_fwd)
         d_branch, d_residual = torch.autograd.grad(out, (branch, residual), g)
         assert all(p.grad_added_to_main_grad is True for p in params)
         runs.append([d_branch, d_residual] + [p.main_grad.clone() for p in params])

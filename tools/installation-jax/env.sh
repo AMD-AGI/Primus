@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# env.sh — Primus JAX/MaxText venv environment (v26.10).
-# Derived from .github/workflows/docker-release/Dockerfile.jax-v26.10
+# env.sh — Primus JAX/MaxText venv environment (v26.11).
+# Derived from .github/workflows/docker-release/Dockerfile.jax-v26.11
 # Source this both during the build (setup.sh does it) and every time you
 # want to USE the environment:   source env.sh
 #
-# This mirrors the v26.10 JAX training Dockerfile, adapted for a no-docker /
+# This mirrors the v26.11 JAX training Dockerfile, adapted for a no-docker /
 # no-sudo bare-metal install. ROCm is delivered as pip TheRock wheels
-# (`rocm-sdk-devel` 10.3.0a20261109), same as the image. No system ROCm is
+# (`rocm-sdk-devel` 10.3.0rc0), same as the image. No system ROCm is
 # required.
 #
 # NOTE: PRIMUS_JAX_BASE is REQUIRED (no default) — export it to a big-disk dir
@@ -41,6 +41,12 @@ export SRC_DIR="${SRC_DIR:-$PRIMUS_JAX_BASE/build}"
 # point it at the checkout we actually installed the deps for.
 export MAXTEXT_DIR="${MAXTEXT_DIR:-$WORKSPACE_DIR/maxtext}"
 export MAXTEXT_PATH="${MAXTEXT_PATH:-$MAXTEXT_DIR}"
+
+# UCX + OpenMPI (the ucx/openmpi stages), as the image's UCX_INSTALL_DIR and
+# MPI_HOME. Set unconditionally: an MPI_HOME inherited from the host (e.g. an
+# environment module) would build Primus-Turbo's rocSHMEM against another MPI.
+export UCX_INSTALL_DIR="$PRIMUS_JAX_BASE/ucx/install"
+export MPI_HOME="$PRIMUS_JAX_BASE/ompi/install"
 
 # Python interpreter used to CREATE the venv. MaxText needs >= 3.12.
 # 3.12 is PREFERRED: it is the version the reference image (ubuntu:24.04) uses,
@@ -218,6 +224,10 @@ if [ -n "${_ROCM_SDK:-}" ]; then
     export PATH="$ROCM_PATH/bin:$HIP_CLANG_PATH:$PATH"
     export LIBRARY_PATH="$HIP_LIB_PATH:$ROCM_PATH/lib:$ROCM_PATH/lib64"
     export CPATH="$HIP_INCLUDE_PATH"
+    # hipcub in ROCm >= 10.3.0a20261125 needs libhipcxx, which rocm-sdk-devel
+    # ships under include/hipccl but not on the default include path (the image
+    # sets this too; Primus-Turbo's build fails without it).
+    export CPLUS_INCLUDE_PATH="$ROCM_PATH/include/hipccl"
     export PKG_CONFIG_PATH="$ROCM_PATH/lib/pkgconfig"
     # The image blanks LD_LIBRARY_PATH at runtime so TE + JAX resolve ROCm via
     # RPATH instead of loading a mismatched HIP copy from rocm-sdk-devel

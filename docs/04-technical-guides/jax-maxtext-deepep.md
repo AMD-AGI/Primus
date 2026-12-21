@@ -48,8 +48,10 @@ set your cluster's RCCL network variables (`NCCL_IB_HCA`, `NCCL_IB_GID_INDEX`, `
   MoE permute/unpermute, the named dispatch handle and, for the fp8 recipes, `moe_dispatch_fp8`. Images built before these
   landed fail at startup (import error, or `requires a primus_turbo package that provides it`). Use a newer image, or
   rebuild Primus-Turbo in the container (`REBUILD_PRIMUS_TURBO=1`).
-- MaxText with `route()` / `_moe_body()` in `RoutedMoE`: the `third_party/maxtext` pinned by Primus. The MaxText fork in
-  `rocm/jax-training` images lacks them, so leave `MAXTEXT_PATH` unset or point it at `third_party/maxtext`.
+- MaxText with `route()` / `_moe_body()` in `RoutedMoE`: the `third_party/maxtext` pinned by Primus.
+  `rocm/jax-training:maxtext-v26.11` carries that commit (`57de8f3d`) at `/workspace/maxtext`. The MaxText fork in
+  earlier `rocm/jax-training` images lacks them, so with those leave `MAXTEXT_PATH` unset or point it at
+  `third_party/maxtext`.
 
 ## 3. Configuration keys
 
@@ -73,7 +75,8 @@ set your cluster's RCCL network variables (`NCCL_IB_HCA`, `NCCL_IB_GID_INDEX`, `
 - **RCCL protocol on MI325X.** With `rocm/jax-training:maxtext-v26.10`, multi-node MaxText training hangs in its first step
   with RCCL's LL/LL128 protocols over GPU-direct RDMA. The MI325X recipes set `NCCL_PROTO: "Simple"`.
 - **DeepEP across nodes (EP16, EP32), experimental.** DeepEP can also span nodes over RDMA (rocSHMEM), but:
-  - it needs a Primus-Turbo built with rocSHMEM (`ROCSHMEM_HOME`, `MPI_HOME`; the released images compile it out);
+  - it needs a Primus-Turbo built with rocSHMEM (`ROCSHMEM_HOME`, `MPI_HOME`); `rocm/jax-training:maxtext-v26.11` has one,
+    earlier released images compile it out;
   - rocSHMEM's GPU-direct backend works on mlx5 NICs (`ROCSHMEM_GDA_PROVIDER=mlx5`), but not with the ionic and bnxt_re
     drivers we tested;
   - its kernels must stay at <= 32 CUs.
