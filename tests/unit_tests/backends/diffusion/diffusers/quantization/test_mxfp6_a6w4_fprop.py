@@ -328,9 +328,9 @@ def test_converter_hands_every_linear_the_a6w4_config(fresh_options, monkeypatch
     assert isinstance(lin.config, lp.Float6QuantConfig)
 
 
-class _Prequantized(torch.Tensor):
-    """Stands in for Turbo's ``MXFP6A6W4PrequantizedWeight``: a tensor subclass (the gathered packs, no bf16 copy) on which a cast is not
-    defined. Every other op returns a plain tensor, so an activation computed from it is not one."""
+class _NoCast(torch.Tensor):
+    """A tensor subclass (the gathered packs, no bf16 copy) on which a cast is not defined. Every other op returns a plain tensor, so an
+    activation computed from it is not one."""
 
     @staticmethod
     def __new__(cls, data):
@@ -345,6 +345,23 @@ class _Prequantized(torch.Tensor):
         with torch._C.DisableTorchFunctionSubclass():
             out = func(*args, **(kwargs or {}))
         return out.as_subclass(cls) if func is torch.Tensor.detach else out
+
+
+class _Prequantized(_NoCast):
+    """Stands in for Turbo's ``MXFP6A6W4PrequantizedWeight``."""
+
+
+class _FP8Prequantized(_NoCast):
+    """Stands in for Turbo's ``FP8H16PrequantizedWeight`` (the gather's weight from the switch step on)."""
+
+
+def _fake_fp8_prequant_module(monkeypatch, with_class=True):
+    """``primus_turbo.pytorch.ops.fp8_prequant`` of the fake Turbo, with (or without) the FP8 pre-quantized weight class."""
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+    mod = types.ModuleType("primus_turbo.pytorch.ops.fp8_prequant")
+    if with_class:
+        mod.FP8H16PrequantizedWeight = _FP8Prequantized
+    monkeypatch.setattr(ops, "fp8_prequant", mod, raising=False)
 
 
 def _fake_prequant_module(monkeypatch, with_class=True):
@@ -386,6 +403,56 @@ def test_the_swap_marks_a_linear_with_the_prequantized_class_only_for_the_a6w4_g
     assert (
         turbo.Float6Linear.prequantized_weights == ()
     )  # the class default: no run without the key marks anything
+
+
+@pytest.mark.parametrize(
+    "switch_step, fp8_module, fp8_class, want",
+    [
+        (
+            3,
+            True,
+            True,
+            (_Prequantized, _FP8Prequantized),
+        ),  # the switch on the gather: the FP8 weight of the flip is passed on too
+        (
+            3,
+            True,
+            False,
+            (_Prequantized,),
+        ),  # a Turbo whose FP8 module has no class (the switch's preflight refuses it)
+        (3, False, False, (_Prequantized,)),  # a Turbo with no FP8 module
+        (0, True, True, (_Prequantized,)),  # no switch: key-off, the A6W4 class alone as before
+    ],
+    ids=["switch", "switch-old-fp8-module", "switch-no-fp8-module", "no-switch"],
+)
+def test_the_swap_adds_the_fp8_prequantized_class_only_with_the_switch(
+    fresh_options, monkeypatch, switch_step, fp8_module, fp8_class, want
+):
+    _install(monkeypatch)
+    _fake_prequant_module(monkeypatch)
+    if fp8_module:
+        _fake_fp8_prequant_module(monkeypatch, fp8_class)
+    else:
+        monkeypatch.delattr(sys.modules["primus_turbo.pytorch.ops"], "fp8_prequant", raising=False)
+        monkeypatch.setitem(
+            sys.modules, "primus_turbo.pytorch.ops.fp8_prequant", None
+        )  # an import finds nothing
+    monkeypatch.setattr(
+        turbo, "fp8_switch_config", lambda p: object()
+    )  # the config of the FP8 forward is not what is looked at here
+    lin = nn.Linear(1024, 256)
+    turbo.TurboBackend().fp6(mx.precision(**A6W4, mxfp6_prequant_gather=True, fprop_switch_step=switch_step))(
+        lin
+    )
+    assert lin.prequantized_weights == want
+    if len(want) == 2:  # and weight_in passes the FP8 weight on as it is, in any compute dtype
+        lin.weight = nn.Parameter(_FP8Prequantized(torch.zeros(256, 1024)))
+        for dtype in (torch.float32, torch.bfloat16):
+            assert turbo.weight_in(lin, dtype) is lin.weight
+    else:  # the control: without the class a cast is attempted, and the stand-in refuses it
+        lin.weight = nn.Parameter(_FP8Prequantized(torch.zeros(256, 1024)))
+        with pytest.raises(NotImplementedError):
+            turbo.weight_in(lin, torch.float32)
 
 
 def test_weight_in_passes_a_prequantized_weight_as_the_object_it_is(fresh_options, monkeypatch):

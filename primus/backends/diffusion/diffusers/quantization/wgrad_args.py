@@ -39,9 +39,10 @@ def weight_in(linear, dtype):
     dtype is passed as the Parameter itself. In eager ``.to`` of a same-dtype tensor is that tensor, but the compiler traces it as a new
     tensor without the Parameter's ``main_grad`` and ``grad_added_to_main_grad``, which Turbo's ops read from the weight they are given.
 
-    A pre-quantized weight (``mxfp6_prequant_gather`` with the A6W4 forward: ``linear.prequantized_weights`` names its class) is passed as
-    the object it is, with no cast and no bf16 copy: it holds the packs of the gathered weight, which Turbo's ``gemm_fp6``, ``mlp_fp6``,
-    ``mlp_proj_fp6`` and ``linear_act_fp6`` read in place (a cast to another dtype is not defined on it).
+    A pre-quantized weight (``mxfp6_prequant_gather`` with the A6W4 forward: ``linear.prequantized_weights`` names its class, and with the
+    A6W4 -> FP8 switch the FP8 one the gather hands over from the switch step on) is passed as the object it is, with no cast and no bf16
+    copy: it holds the packs of the gathered weight, which Turbo's ``gemm_fp6``, ``gemm_fp8``, ``mlp_fp6``, ``mlp_proj_fp6`` and
+    ``linear_act_fp6`` read in place (a cast to another dtype is not defined on it).
     """
     weight = linear.weight
     prequantized = getattr(linear, "prequantized_weights", ())
