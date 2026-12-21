@@ -40,6 +40,7 @@ from primus.backends.megatron.peft.utils import (
     ParallelLinearAdapter,
     get_adapter_attributes_from_linear,
     is_expert_linear,
+    wildcard_match,
 )
 
 logger = logging.getLogger(__name__)
@@ -83,11 +84,16 @@ class LoRA(PEFT, ModuleMatcher):
         lora_A_init_method (str): Initialization method for the low-rank matrix A. Defaults to "xavier".
         lora_B_init_method (str): Initialization method for the low-rank matrix B. Defaults to "zero".
         lora_dtype (torch.dtype): Parameter data type for LoRA weights. Default None (will use model's dtype).
+        trainable_modules (List[str], optional): Full module names (wildcards allowed) that are trained
+            in full beside the adapters: every parameter of a matching module and of its submodules keeps
+            requires_grad after the freeze. For example ['vision.vision_projection'] trains a
+            vision-language projector while the language model gets adapters. Defaults to none.
     """
 
     target_modules: List[str] = field(
         default_factory=lambda: ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"]
     )
+    trainable_modules: List[str] = field(default_factory=list)
     dim: int = 32
     alpha: int = 32
     dropout: float = 0.0
@@ -96,6 +102,23 @@ class LoRA(PEFT, ModuleMatcher):
     lora_B_init_method: str = "zero"
     a2a_experimental: bool = False
     lora_dtype: torch.dtype = None
+
+    def freeze_model(self, model, training: bool = True) -> None:
+        super().freeze_model(model, training=training)
+        if training and self.trainable_modules:
+            self._unfreeze_trainable_modules(model)
+
+    def _unfreeze_trainable_modules(self, model) -> None:
+        unfrozen = 0
+        for chunk in model if isinstance(model, list) else [model]:
+            for name, module in unwrap_model(chunk).named_modules():
+                if not any(wildcard_match(pattern, name) for pattern in self.trainable_modules):
+                    continue
+                for param in module.parameters():
+                    if not param.requires_grad:
+                        param.requires_grad = True
+                        unfrozen += param.numel()
+        logger.info(f"Trained in full beside the adapters ({self.trainable_modules}): {unfrozen:,} parameters")
 
     def transform(
         self, module: nn.Module, name: Optional[str] = None, prefix: Optional[str] = None

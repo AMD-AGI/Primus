@@ -168,7 +168,9 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
     """Sigmoid top-k router; logits = linear * ``moe_router_output_multiplier``, computed in
     fp32 (fp64 when ``moe_router_dtype == 'fp64'``; bf16 / unset run fp32, like HF).
 
-    The router weight is stored fp32 through Float16Module (HF keeps ``mlp.gate.weight`` fp32).
+    The router weight and ``expert_bias`` are stored fp32, from the build and through
+    Float16Module (HF keeps ``mlp.gate.weight`` and ``e_score_correction_bias`` fp32), so a
+    checkpoint loads exactly before or after the cast.
     Under FSDP2 the fp32 weight is its own parameter group (muse_spark/fsdp2_islands.py).
     """
 
@@ -177,15 +179,17 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
     def __init__(self, config, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
         self.output_multiplier = float(config.moe_router_output_multiplier)
+        if self.weight.dtype in (torch.bfloat16, torch.float16):
+            self.weight.data = self.weight.data.float()
         mark_muse_spark_param(self.weight)
 
     def _apply(self, fn, *args, **kwargs):
-        # Keep the router weight fp32 through Float16Module's blanket ``.bfloat16()``
-        # (HF keeps ``mlp.gate.weight`` fp32). Only a cast to bf16 / fp16 snapshots the
-        # fp32 value and restores it (lossless; a bf16-built weight is promoted). Float16Module
-        # casts before DDP / the distributed optimizer wrap the model, so no grad buffer
-        # exists yet. ``.to(device)`` / ``.cuda()`` / fp32 casts do not clone.
-        return apply_keeping_fp32(self, "weight", fn, super()._apply, *args, **kwargs)
+        # Keep the router weight and ``expert_bias`` fp32 through Float16Module's blanket
+        # ``.bfloat16()`` (HF keeps ``mlp.gate`` fp32). Only a cast to bf16 / fp16 snapshots
+        # the fp32 values and restores them (lossless; a bf16-built weight is promoted).
+        # Float16Module casts before DDP / the distributed optimizer wrap the model, so no
+        # grad buffer exists yet. ``.to(device)`` / ``.cuda()`` / fp32 casts do not clone.
+        return apply_keeping_fp32(self, ("weight", "expert_bias"), fn, super()._apply, *args, **kwargs)
 
     def routing(self, logits: torch.Tensor, **kwargs):
         # PrimusTopKRouter.routing under Primus's args (training); upstream routing when the

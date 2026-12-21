@@ -1,0 +1,40 @@
+exp_name: ${PRIMUS_EXP_NAME:muse_spark_open_textvqa_lora}
+
+# TextVQA SFT of Muse-Spark-Open-816B-A42B with LoRA on NVIDIA GPUs. The model, data, loss,
+# evaluation and logging are the MLPerf Training reference's
+# (../MI355X/muse_spark_open_textvqa_sft.yaml), without Primus-Turbo and the kernels that need
+# it. Rank-16 adapters on the text decoder's attention projections (linear_qkv, linear_proj),
+# the vision projector trained in full, the vision tower and every other language-model weight
+# frozen.
+
+extends:
+  - ../MI355X/muse_spark_open_textvqa_sft.yaml
+
+modules:
+  post_trainer:
+    overrides:
+      use_rocm_mem_info: false
+      use_rocm_mem_info_iters: []
+
+      enable_primus_turbo: false
+      use_turbo_attention: false
+      use_turbo_grouped_gemm: false
+      use_turbo_deepep: false
+      moe_permute_fusion: false
+      cross_entropy_loss_fusion: false
+
+      lora:
+        enabled: true
+        dim: ${PRIMUS_LORA_DIM:16}
+        alpha: ${PRIMUS_LORA_ALPHA:32}
+        dropout: ${PRIMUS_LORA_DROPOUT:0.1}
+        target_modules:
+          - decoder.layers.*.self_attention.linear_qkv
+          - decoder.layers.*.self_attention.linear_proj
+        trainable_modules:
+          - vision.vision_projection
+
+      muse_spark_skip_memory_check: true
+
+      lr: ${PRIMUS_LR:1.0e-4}
+      min_lr: ${PRIMUS_MIN_LR:0.0}

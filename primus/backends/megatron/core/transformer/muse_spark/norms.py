@@ -73,20 +73,25 @@ def casts_to_half(fn) -> bool:
     return isinstance(out, torch.Tensor) and out.dtype in _HALF
 
 
-def apply_keeping_fp32(module, name, fn, super_apply, *args, **kwargs):
-    """``super()._apply`` that keeps the fp32 parameter ``name`` fp32 through a half cast.
+def apply_keeping_fp32(module, names, fn, super_apply, *args, **kwargs):
+    """``super()._apply`` that keeps the fp32 tensors ``names`` fp32 through a half cast.
 
-    Only a cast to bf16 / fp16 (Float16Module's blanket ``.bfloat16()``) snapshots the
-    fp32 value first and restores it after (lossless). Pure device moves and fp32 / fp64
-    casts go straight to ``super_apply`` with no clone; a param that is not fp32 yet
-    (built in bf16) is promoted on the next half cast.
+    ``names`` is one attribute name or several (parameters or buffers). Only a cast to
+    bf16 / fp16 (Float16Module's blanket ``.bfloat16()``) snapshots the fp32 values first
+    and restores them after (lossless). Pure device moves and fp32 / fp64 casts go straight
+    to ``super_apply`` with no clone; a tensor that is not fp32 yet (built in bf16) is
+    promoted on the next half cast.
     """
-    p = getattr(module, name, None)
-    keep = p.detach().float().clone() if p is not None and casts_to_half(fn) else None
+    names = (names,) if isinstance(names, str) else names
+    present = [n for n in names if getattr(module, n, None) is not None]
+    keep = {}
+    if present and casts_to_half(fn):
+        keep = {n: getattr(module, n).detach().float().clone() for n in present}
     out = super_apply(fn, *args, **kwargs)
-    p = getattr(module, name, None)
-    if keep is not None and p is not None and p.dtype != torch.float32:
-        p.data = keep.to(device=p.device)
+    for n, value in keep.items():
+        p = getattr(module, n, None)
+        if p is not None and p.dtype != torch.float32:
+            p.data = value.to(device=p.device)
     return out
 
 

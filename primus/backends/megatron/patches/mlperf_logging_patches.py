@@ -211,6 +211,11 @@ class FluxMLPerfLogger:
             key="opt_adamw_weight_decay",
             value=getattr(args, "weight_decay", 0.1),
         )
+        lora = getattr(args, "lora", None)
+        lora = lora if lora is None or isinstance(lora, dict) else vars(lora)
+        if lora and lora.get("enabled"):
+            self._event(key=getattr(self._constants, "LORA_RANK", "lora_rank"), value=lora.get("dim"))
+            self._event(key=getattr(self._constants, "LORA_ALPHA", "lora_alpha"), value=lora.get("alpha"))
 
     def log_init_stop_run_start(self):
         # the throughput clock starts with the run, on every rank (with pipeline parallelism rank 0,

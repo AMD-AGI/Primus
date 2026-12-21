@@ -195,6 +195,7 @@ lora:
     - linear_proj
     - linear_fc1
     - linear_fc2
+  trainable_modules: []            # Full module names trained in full beside the adapters
 
 # Note: ckpt_format and fully_parallel_save are already declared at the top of
 # this file (lines 41-42). Duplicate declarations were removed here to satisfy
