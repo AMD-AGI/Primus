@@ -77,7 +77,10 @@ perf_mlperf_dgxsystem() {
     for cfg in "$PRIMUS_PATH/examples/mlperf/${1:-}/config_$base"*.sh; do
         [ -f "$cfg" ] || continue
         cfg="${cfg##*/config_}"
-        echo "${cfg%.sh}"
+        cfg="${cfg%.sh}"
+        # config_<system>_<recipe>.sh (the diffusers recipes) is another recipe of the same node count, not the benchmark's default
+        case "${cfg#"$base"}" in *[!0-9]*) continue ;; esac
+        echo "$cfg"
         return
     done
     echo "${base}1"

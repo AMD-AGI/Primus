@@ -68,13 +68,34 @@ def test_catalog_entry_is_the_yaml_its_recipe_runs(entry):
     assert exp == entry
 
 
-def test_flux1_system_config_and_batch():
+def _locale_available(name: str) -> bool:
+    """Whether ``locale -a`` lists ``name`` (it prints ``en_US.utf8`` for ``en_US.UTF-8``)."""
+    if shutil.which("locale") is None:
+        return False
+    listed = subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False).stdout.split()
+
+    def norm(s: str) -> str:
+        return s.lower().replace("-", "")
+
+    return norm(name) in {norm(x) for x in listed}
+
+
+@pytest.mark.parametrize("locale", ["C.UTF-8", "en_US.UTF-8"])
+def test_flux1_system_config_and_batch(locale):
     """flux1 runs config_MI355X_1x8x32.sh; its YAML takes the batch from the
-    environment, so MBS/GBS come from that config, not the YAML's fallback."""
+    environment, so MBS/GBS come from that config, not the YAML's fallback.
+
+    The glob that finds the config sorts by the locale's collation: under en_US
+    config_MI355X_1x8x32_diffusers_a6w6.sh (another recipe of the same node
+    count) sorts before config_MI355X_1x8x32.sh, so the answer must not depend on it.
+    """
+    if not _locale_available(locale):
+        pytest.skip(f"locale {locale} is not installed")
     out = bash(
         "MBS=1 GBS=8 FRAMEWORK=diffusion\n"
         'perf_mlperf_fields "$PRIMUS_PATH/examples/mlperf/flux1/flux.1_schnell_t2i-pretrain.yaml"\n'
-        'echo "$(perf_mlperf_dgxsystem flux1) $MODEL $MBS $GBS"'
+        'echo "$(perf_mlperf_dgxsystem flux1) $MODEL $MBS $GBS"',
+        LC_ALL=locale,
     )
     assert out.split() == ["MI355X_1x8x32", "flux1", "32", "512"]
 
