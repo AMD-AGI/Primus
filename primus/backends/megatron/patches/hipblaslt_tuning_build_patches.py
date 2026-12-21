@@ -34,6 +34,22 @@ _TAG = f"[Patch:{_KEY}]"
 _ENV = "HIPBLASLT_TUNING_OVERRIDE_FILE"
 _FILE = re.compile(r"(?P<stem>.+-gfx1250-hipblaslt_)(?P<build>[0-9a-f]+)-.+\.txt")
 _TWEAK = re.compile(r'^#define\s+HIPBLASLT_VERSION_TWEAK\s+"?([0-9a-f]+)', re.MULTILINE)
+_SPELLINGS = {
+    **dict.fromkeys(("true", "1", "on", "yes"), True),
+    **dict.fromkeys(("false", "0", "off", "no"), False),
+}
+
+
+def match_build_option(value) -> bool:
+    """``hipblaslt_tuning_match_build`` as True or False; None (not set) is the default, True. A
+    quoted YAML value or a CLI override can arrive as a string or an int (``"false"``, ``0``,
+    ``"off"``); anything that is not a spelling of the two is refused."""
+    if value is None or isinstance(value, bool):
+        return value is not False
+    try:
+        return _SPELLINGS[str(value).strip().lower()]
+    except KeyError:
+        raise ValueError(f"hipblaslt_tuning_match_build must be true or false, got {value!r}") from None
 
 
 def hipblaslt_build() -> str:
@@ -62,8 +78,9 @@ def file_of_build(path: str, build: str) -> Optional[str]:
 def _file_to_use(ctx: PatchContext) -> Optional[str]:
     """The file to point the variable at, or None when the variable stays as it is. The GPU is
     asked last, only when there is a file to switch to."""
+    wanted = match_build_option(getattr(get_args(ctx), "hipblaslt_tuning_match_build", None))
     path = os.environ.get(_ENV)
-    if not path or getattr(get_args(ctx), "hipblaslt_tuning_match_build", True) is False:
+    if not wanted or not path:
         return None
     mine = file_of_build(path, hipblaslt_build())
     if mine is None:

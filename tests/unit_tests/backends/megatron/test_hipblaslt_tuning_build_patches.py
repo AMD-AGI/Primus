@@ -90,10 +90,29 @@ def test_patch_sets_the_variable_on_gfx1250_only(tuning_dir, monkeypatch, name, 
 
 @pytest.mark.parametrize(
     ("option", "value", "applies"),
-    [(True, _A, True), (None, _A, True), (False, _A, False), (True, "", False), (True, None, False)],
+    [
+        (True, _A, True),
+        (None, _A, True),
+        (False, _A, False),
+        (True, "", False),
+        (True, None, False),
+        # a quoted YAML value or a CLI override arrives as a string or an int
+        ("true", _A, True),
+        (1, _A, True),
+        ("False", _A, False),
+        (0, _A, False),
+        ("off", _A, False),
+    ],
 )
 def test_patch_condition(tuning_dir, monkeypatch, option, value, applies):
     monkeypatch.delenv(_ENV, raising=False)
     if value is not None:
         monkeypatch.setenv(_ENV, value and str(tuning_dir / value))
     assert PatchRegistry.get(patch._KEY).applies_to(_ctx(hipblaslt_tuning_match_build=option)) is applies
+
+
+@pytest.mark.parametrize("option", ["flase", 2, ""])
+def test_other_option_values_are_refused(monkeypatch, option):
+    monkeypatch.delenv(_ENV, raising=False)
+    with pytest.raises(ValueError, match="hipblaslt_tuning_match_build must be true or false"):
+        PatchRegistry.get(patch._KEY).applies_to(_ctx(hipblaslt_tuning_match_build=option))
