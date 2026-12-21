@@ -274,7 +274,7 @@ def test_the_whole_set_of_keys_passes_validation_together(fresh_options):
 
 def test_the_hook_chain_with_every_key_is_in_order(fresh_options):
     """Quantization 200 < the double blocks' feed-forward < the single blocks' < the joint stream < LoRA 250 < checkpointing
-    300 < the pre-quantized gather 350 < FSDP 400 < compile 500."""
+    300 < the pre-quantized gather 350 < FSDP 400 < the A6W4 copy-out 450 < compile 500."""
     components.load_all()
     models.load_all(strict=True)
     order = {h.name: h.order for h in extension_points.model_build_hooks}
@@ -286,6 +286,7 @@ def test_the_hook_chain_with_every_key_is_in_order(fresh_options):
         "activation_checkpointing",
         "mxfp6_prequant_gather",
         "fsdp",
+        "mxfp6_a6w4_copy_out",
         "compile",
     ]
     assert all(name in order for name in chain), [n for n in chain if n not in order]

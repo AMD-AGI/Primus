@@ -31,7 +31,7 @@ padding is exact: the weight gradient is a sum over tokens.
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -318,6 +318,19 @@ def _hybrid_tensorwise_fp8():
 FP6_BACKWARD_FIELDS = ("dgrad_format", "wgrad_format")
 #: the Float6QuantConfig field of the A6W4 forward (``mxfp6_fprop_weight: mxfp4``)
 FP6_FPROP_WEIGHT_FIELD = "fprop_weight_format"
+
+
+def is_a6w4(linear_or_config: Any) -> bool:
+    """Whether a ``Float6Linear`` (or its ``Float6QuantConfig``) runs the A6W4 forward: ``fprop_weight_format`` is ``E2M1_X2``. A
+    config without the field, or with it unset, is the A6W6 forward; Turbo is imported only when the field is set.
+    """
+    config = getattr(linear_or_config, "config", linear_or_config)
+    fmt = getattr(config, FP6_FPROP_WEIGHT_FIELD, None)
+    if fmt is None:
+        return False
+    from primus_turbo.pytorch.core.low_precision import Format
+
+    return fmt == Format.E2M1_X2
 
 
 def _require_fp6(lp, p: Precision) -> None:
