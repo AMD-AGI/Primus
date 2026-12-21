@@ -32,13 +32,33 @@ _LOG = logging.getLogger(__name__)
 #: The component packages that must always load: ``load_all`` raises if one fails to import.
 CORE_PACKAGES = frozenset(
     {
+        "attention",
         "data",
         "export",
         "objectives",
+        "quantization",
     }
 )
 #: Component packages whose import failure is only a warning (declared optional, e.g. needs an extra). Empty today.
 OPTIONAL_PACKAGES: frozenset = frozenset()
+
+
+def _hook_names():
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    return {h.name for h in extension_points.model_build_hooks}
+
+
+def _callback_kinds():
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    return {type(c).__name__ for c in extension_points.step_callbacks}
+
+
+def _providers():
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    return set(extension_points.state_providers)
 
 
 def _sources():
@@ -56,6 +76,12 @@ def _export_options():
 #: What each core package must have registered once its ``register`` module ran: ``package -> [(what, lookup, names)]``.
 #: A register module that imports but registers nothing (an edit that dropped a call) is as bad as a missing one.
 REQUIRES = {
+    "attention": [("model build hooks", _hook_names, {"attention", "context_parallel"})],
+    "quantization": [
+        ("model build hook", _hook_names, {"quantization"}),
+        ("state provider", _providers, {"precision"}),
+        ("step callback", _callback_kinds, {"FpropSwitchSchedule"}),
+    ],
     "data": [("data sources", _sources, {"latents", "online"})],
     "export": [("options", _export_options, {"dtype"})],
 }

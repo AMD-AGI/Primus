@@ -1,0 +1,18 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Registers the attention components with the trainer (imported by ``components.load_all``)."""
+
+from primus.backends.diffusion.diffusers.attention import cp, turbo
+from primus.backends.diffusion.diffusers.protocols import (
+    extension_points,
+    register_model_build_hook,
+)
+
+turbo.register_processors()
+for _hook in (turbo.AttentionBuildHook(), cp.ContextParallelBuildHook()):
+    if not any(h.name == _hook.name for h in extension_points.model_build_hooks):
+        register_model_build_hook(_hook)
