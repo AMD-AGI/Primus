@@ -11,13 +11,14 @@ import pytest
 
 from primus.backends.megatron.patches import hipblaslt_tuning_build_patches as patch
 from primus.core.patches import PatchContext, PatchRegistry
-from primus.core.utils import gpu_arch
 
 _ENV = "HIPBLASLT_TUNING_OVERRIDE_FILE"
-# the tuning files of one model for two hipBLASLt builds, and the same names for another architecture
+# the tuning files of one model for two hipBLASLt builds, a second one of the newer build that
+# sorts before the first, and the same names for another model and another architecture
 _A = "model-gfx1250-hipblaslt_e1e7fdcab9-rocm_10.2.0a20261011.txt"
 _B = "model-gfx1250-hipblaslt_702906f4c-rocm_10.4.0a20261215.txt"
 _A950, _B950 = _A.replace("gfx1250", "gfx950"), _B.replace("gfx1250", "gfx950")
+_FILES = (_A, _B, _B.replace("20261215", "20261101"), "other-" + _B, _A950, _B950)
 # the header of a build that defines the commit as a token and, for C++, as a string
 _HEADER = (
     "#define HIPBLASLT_VERSION_PATCH     1\n#ifndef __cplusplus\n#define HIPBLASLT_VERSION_TWEAK     {0}\n"
@@ -27,13 +28,12 @@ _HEADER = (
 
 @pytest.fixture
 def tuning_dir(tmp_path, monkeypatch):
-    """A directory with the tuning files of two builds, in an environment whose hipBLASLt is the newer one."""
+    """A directory with these tuning files, in an environment whose hipBLASLt is the newer build."""
     header = tmp_path / "rocm/include/hipblaslt/hipblaslt-version.h"
     header.parent.mkdir(parents=True)
     header.write_text(_HEADER.format("702906f4c"))
     monkeypatch.setenv("ROCM_PATH", str(tmp_path / "rocm"))
-    monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: True)
-    for name in (_A, _B, "other-" + _B, _A950, _B950):
+    for name in _FILES:
         (tmp_path / name).write_text("")
     return tmp_path
 
@@ -46,46 +46,43 @@ def _ctx(**params):
     )
 
 
+def _run(**params) -> bool:
+    """What the patch runner does: apply the patch when its condition holds."""
+    registered, ctx = PatchRegistry.get(patch._KEY), _ctx(**params)
+    applies = registered.applies_to(ctx)
+    if applies:
+        registered.apply(ctx)
+    return applies
+
+
 def test_build_is_read_from_the_version_header(tuning_dir, monkeypatch):
     assert patch.hipblaslt_build() == "702906f4c"
     header = tuning_dir / "rocm/include/hipblaslt/hipblaslt-version.h"
-    header.write_text('#define HIPBLASLT_VERSION_TWEAK "e1e7fdcab9"\n')
+    header.write_text('#define HIPBLASLT_VERSION_TWEAK "e1e7fdcab9-dirty"\n')  # a build of a modified tree
     assert patch.hipblaslt_build() == "e1e7fdcab9"
     monkeypatch.setenv("ROCM_PATH", str(tuning_dir / "missing"))
     assert patch.hipblaslt_build() == ""
 
 
 @pytest.mark.parametrize(
-    ("name", "build", "expected"),
+    ("name", "build", "expected", "logged"),
     [
-        (_A, "702906f4c", _B),  # another build's file, and this build has one
-        (_B, "702906f4c", None),  # already this build's file
-        (_A, "0123abc", None),  # no file of this build
-        (_A, "", None),  # build unknown
-        (_A950, "702906f4c", None),  # not a gfx1250 file
-        ("tune_hipblas_gemm_results.txt", "702906f4c", None),  # not named after a build
+        (_A, "702906f4c", _B, "the file of hipBLASLt build 702906f4c, in place of"),
+        (_A, "0123abc", _A, "build e1e7fdcab9, the installed build is 0123abc and has no file next to it"),
+        (_A, "", _A, "build e1e7fdcab9, the installed build is unknown"),
+        (_B, "702906f4c", _B, None),  # already the installed build's file
+        (_A950, "702906f4c", _A950, None),  # not a gfx1250 file
+        ("own.txt", "702906f4c", "own.txt", None),  # not named after a build
     ],
 )
-def test_file_of_build(tuning_dir, name, build, expected):
-    found = patch.file_of_build(str(tuning_dir / name), build)
-    assert found == (expected and str(tuning_dir / expected))
-
-
-def _never():
-    raise AssertionError("the GPU is asked only when there is a file to switch to")
-
-
-@pytest.mark.parametrize(
-    ("name", "gfx1250", "expected"),
-    [(_A, lambda: True, _B), (_A, lambda: False, _A), (_B, _never, _B), ("own.txt", _never, "own.txt")],
-)
-def test_patch_sets_the_variable_on_gfx1250_only(tuning_dir, monkeypatch, name, gfx1250, expected):
-    monkeypatch.setattr(gpu_arch, "is_gfx1250", gfx1250)
+def test_patch_switches_the_file_or_logs_why_not(tuning_dir, monkeypatch, name, build, expected, logged):
+    (tuning_dir / "rocm/include/hipblaslt/hipblaslt-version.h").write_text(_HEADER.format(build))
     monkeypatch.setenv(_ENV, str(tuning_dir / name))
-    registered = PatchRegistry.get(patch._KEY)
-    assert registered.applies_to(_ctx()) is (expected != name)
-    registered.apply(_ctx())
+    lines = []
+    monkeypatch.setattr(patch, "log_rank_0", lines.append)
+    assert _run() is (logged is not None)
     assert os.environ[_ENV] == str(tuning_dir / expected)
+    assert len(lines) == (1 if logged else 0) and all(logged in line for line in lines)
 
 
 @pytest.mark.parametrize(

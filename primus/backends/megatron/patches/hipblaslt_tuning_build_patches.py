@@ -4,19 +4,23 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Use the hipBLASLt tuning file of the running hipBLASLt build on gfx1250 (``hipblaslt_tuning_match_build``).
+"""Use the gfx1250 hipBLASLt tuning file of the installed hipBLASLt build (``hipblaslt_tuning_match_build``).
 
 A tuning file (``HIPBLASLT_TUNING_OVERRIDE_FILE``) names kernels by their solution index in one
 hipBLASLt build. Another build drops the rows whose index no longer names the same kernel and
 says nothing, so a run on a new image loses the tuning. The gfx1250 examples keep one file per
-build, ``<name>-gfx1250-hipblaslt_<build>-rocm_<version>.txt``, and their launch scripts and
-recipes point the variable at one of them.
+build, ``<name>-gfx1250-hipblaslt_<build>-rocm_<version>.txt`` with ``<build>`` spelled as in the
+build's header (``HIPBLASLT_VERSION_TWEAK`` in
+``$ROCM_PATH/include/hipblaslt/hipblaslt-version.h``), and their launch scripts and recipes point
+the variable at one of them.
 
-When the variable names such a file, its build is not the installed one
-(``HIPBLASLT_VERSION_TWEAK`` in ``$ROCM_PATH/include/hipblaslt/hipblaslt-version.h``), the same
-directory has the file of the installed build and the GPU is a gfx1250, this patch points the
-variable at that file. In every other case the patch does not apply and the variable is left
-as it is. hipBLASLt reads the variable at its first call, which comes after this phase.
+When the variable, however it was set, names such a file of another build than the installed
+one, this patch points it at the installed build's file in the same directory. Without such a
+file, or when the header gives no build, the variable stays and the log says why. Any other
+value is left as it is, without a log line. No GPU is asked: the file name says gfx1250.
+The header is taken for the build of the hipBLASLt library the run loads; where the two can
+differ, turn the option off. hipBLASLt reads the variable at its first call, which comes after
+this phase.
 
 ``hipblaslt_tuning_match_build``: ``true`` (default) on, ``false`` off.
 """
@@ -52,11 +56,15 @@ def match_build_option(value) -> bool:
         raise ValueError(f"hipblaslt_tuning_match_build must be true or false, got {value!r}") from None
 
 
+def version_header() -> str:
+    return os.path.join(os.environ.get("ROCM_PATH") or "/opt/rocm", "include/hipblaslt/hipblaslt-version.h")
+
+
 def hipblaslt_build() -> str:
-    """The commit of the installed hipBLASLt, as its version header gives it; "" when unknown."""
-    header = os.path.join(os.environ.get("ROCM_PATH") or "/opt/rocm", "include/hipblaslt/hipblaslt-version.h")
+    """The commit of the installed hipBLASLt as its version header spells it, also when the build
+    is of a modified tree (``<commit>-dirty``); "" when unknown."""
     try:
-        with open(header) as f:
+        with open(version_header()) as f:
             found = _TWEAK.search(f.read())
     except (OSError, UnicodeError):
         return ""
@@ -64,42 +72,42 @@ def hipblaslt_build() -> str:
 
 
 def file_of_build(path: str, build: str) -> Optional[str]:
-    """The tuning file of ``build`` next to ``path``, or None when ``path`` is to be kept: it is
-    not a gfx1250 file named after its build, it is the file of ``build``, or ``build`` (the
-    installed one, "" when unknown) has none."""
-    name = _FILE.fullmatch(os.path.basename(path))
-    if not name or name["build"] == build:
-        return None
-    pattern = f"{glob.escape(name['stem'])}{build}-*.txt"
-    found = glob.glob(os.path.join(glob.escape(os.path.dirname(path)), pattern))
-    return max(found) if found else None
+    """The file of ``build`` next to the gfx1250 tuning file ``path``: the last in name order if
+    there are several, which all fit the build; None if there is none or ``build`` is unknown."""
+    stem = _FILE.fullmatch(os.path.basename(path))["stem"]
+    pattern = os.path.join(glob.escape(os.path.dirname(path)), f"{glob.escape(stem)}{build}-*.txt")
+    return max(glob.glob(pattern), default=None) if build else None
 
 
-def _file_to_use(ctx: PatchContext) -> Optional[str]:
-    """The file to point the variable at, or None when the variable stays as it is. The GPU is
-    asked last, only when there is a file to switch to."""
-    wanted = match_build_option(getattr(get_args(ctx), "hipblaslt_tuning_match_build", None))
-    path = os.environ.get(_ENV)
-    if not wanted or not path:
-        return None
-    mine = file_of_build(path, hipblaslt_build())
-    if mine is None:
-        return None
-    from primus.core.utils.gpu_arch import is_gfx1250
-
-    return mine if is_gfx1250() else None
+def _names_another_build(ctx: PatchContext) -> bool:
+    """Whether the variable names a gfx1250 tuning file of another build than the installed one."""
+    if not match_build_option(getattr(get_args(ctx), "hipblaslt_tuning_match_build", None)):
+        return False
+    name = _FILE.fullmatch(os.path.basename(os.environ.get(_ENV) or ""))
+    return name is not None and name["build"] != hipblaslt_build()
 
 
 @register_patch(
     _KEY,
     backend="megatron",
     phase="build_args",
-    description="Use the hipBLASLt tuning file of the running hipBLASLt build on gfx1250",
-    condition=lambda ctx: _file_to_use(ctx) is not None,
+    description="Use the gfx1250 hipBLASLt tuning file of the installed hipBLASLt build",
+    condition=_names_another_build,
 )
 def patch_hipblaslt_tuning_match_build(ctx: PatchContext) -> None:
-    path, mine = os.environ.get(_ENV), _file_to_use(ctx)
-    if mine is None:
+    path, build = os.environ[_ENV], hipblaslt_build()
+    mine = file_of_build(path, build)
+    if mine is not None:
+        os.environ[_ENV] = mine
+        log_rank_0(f"{_TAG} {_ENV}={mine}: the file of hipBLASLt build {build}, in place of {path}")
         return
-    os.environ[_ENV] = mine
-    log_rank_0(f"{_TAG} {_ENV}={mine}: the file of this hipBLASLt build, in place of {path}")
+    name = _FILE.fullmatch(os.path.basename(path))
+    installed = (
+        f"{build} and has no file next to it ({name['stem']}{build}-*.txt)"
+        if build
+        else f"unknown (no build in {version_header()})"
+    )
+    log_rank_0(
+        f"{_TAG} {_ENV}={path} is the file of hipBLASLt build {name['build']}, the installed build is "
+        f"{installed}: hipBLASLt uses a row only while its solution index still names the same kernel"
+    )
