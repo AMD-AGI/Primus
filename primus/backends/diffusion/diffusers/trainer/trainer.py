@@ -218,11 +218,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         )
 
         sharding = sharding_from_options()
+        fp8_attention = attention_turbo.installed_backend() == "fp8"
         facts = perf_policy.Facts(
             fsdp=self._world_size() > 1 and sharding in FSDP_SHARDINGS,
             sharding=sharding if self._world_size() > 1 else "zero3",
             cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
-            quantized=precision != "bf16" or attention_turbo.installed_backend() == "fp8",
+            quantized=precision != "bf16" or fp8_attention,
+            quant_modes=perf_policy.quant_modes_from_options(),
+            fp8_attention=fp8_attention,
             # every model subclasses PrimusDiffusionModel, whose fsdp_wrap_units raises: it is implemented if overridden
             has_wrap_units=registration.primus_cls.fsdp_wrap_units
             is not PrimusDiffusionModel.fsdp_wrap_units,
