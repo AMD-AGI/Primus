@@ -25,18 +25,46 @@ forward. The operands and the results are bit for bit the same as without the ke
 block. It needs the MXFP4 backward (``primus_diffusion_precision.mxfp6_backward: mxfp4``) and ``mxfp6_backend: flydsl_hybrid``,
 the layouts that kernel writes. The kernel takes a token count (padded to 256) whose tiles are even and at least four
 (:func:`merged_pack_takes`); the call passes ``merged_act_pack`` only then, and any other count keeps the two separate packs (the
-same bytes, one launch and one read more), so the key never raises on a shape.
+same bytes, one launch and one read more), so the key never raises on a shape (this paragraph is the A6W6 form). With the A6W4
+forward the argument selects the one-launch pack of ``[attention | activation]`` of the A6W4 recipe instead (below): one launch
+for both legs; off is one launch per leg; the bytes are the same. That recipe has no hybrid backend and has the MXFP4 backward by
+construction, and Turbo never refuses the argument for the token count, so the call passes it whatever the count and only the
+argument is checked (:func:`check_act_pack`). The key means the same in both recipes and the A6W4 forward does not imply it: a run
+that wants the one-launch pack under A6W4 sets ``fused_single_act_pack: true`` (the A6W4 launch config does); an explicit ``false``
+stays one launch per leg.
 
-What is not bit-identical to the unfused block: the K split (two bf16-rounded GEMM outputs summed, not one accumulation over
-15360), the packer's GELU rounding (``2 / (1 + exp(-2u))``), fc1's bias gradient from the packer's column sums; so the
-precision gate applies before any default flip.
+**The A6W4 forward** (``primus_diffusion_precision.mxfp6_fprop_weight: mxfp4``, ``Float6QuantConfig.fprop_weight_format =
+E2M1_X2``) runs the A6W4 branch of ``mlp_proj_fp6``, which contracts ``proj_out`` in ONE GEMM over ``[attention | MLP]`` (the
+layout of the unfused block, and of the native Flux single block's ``linear2``) instead of the sum of two. ``proj_out`` is
+therefore **not split** there: the block keeps its ``proj_out`` (one ``Float6Linear``, ``weight [H, Ko + F]``), the op gets that
+weight whole (``w_2=None``: ``w_o`` is the full ``[H, Ko + F]`` weight, Turbo's general form for a projection over the
+concatenation) and returns the gradient of the whole weight, ``model._primus_split_proj_out`` is not set (so exports,
+``save_pretrained`` and the resume record see the stock layout), and the per-call fallback is the stock expression
+``proj_out(cat([attention, activation]))``. ``proj_out``'s bias is added outside the op, as for the split. The op returns the
+weight gradients (it does not write ``main_grad``), and
+accepts ``triton_colsum`` without effect (its backward pack already finishes ``proj_mlp``'s bias gradient). Its operand rules
+are Turbo's: bf16 contiguous operands, M and H multiples of 256 (M is padded here), K, F and Ko multiples of 1024 (checked at
+build, :func:`check_block`). The gradient of the attention output comes back as a column view of the projection's input
+gradient (row stride Ko + F), not a copy; nothing in this module needs it contiguous. With ``primus_diffusion_precision.mxfp6_prequant_gather:
+true`` the weights of ``proj_mlp`` and ``proj_out`` are Turbo's pre-quantized A6W4 weights (the packs of the FSDP2 gather,
+no bf16 copy): ``weight_in`` hands them to ``mlp_proj_fp6`` as the objects they are, with no cast, so the op
+packs no weight; both ``w1`` and ``w_o`` must be pre-quantized (Turbo refuses a mix with a weight that kept the bf16 gather, naming
+the op).
 
-``proj_out`` is split into two parameters at build (``models/flux/split_proj_out.py``, the reverse of ``fused_qkv``):
-``proj_out_attn`` (``weight [H, Ko]``, the bias) and ``proj_out_mlp`` (``weight [H, F]``), both ``Float6Linear``s of
-``proj_out``'s config, bitwise copies of its columns. The op reads them in place, so there is no copy of a weight half per
-forward and no concatenation of the weight gradient per backward (the packers read a contiguous row-major operand, which a
-column slice of one ``[H, Ko + F]`` parameter is not). Exports and ``save_pretrained`` write the stock ``proj_out`` back; a DCP
-resume checkpoint keeps the split names and must be resumed with the same setting (``check_resume_state``).
+What is not bit-identical to the unfused block, MXFP6 (A6W6) forward: the K split (two bf16-rounded GEMM outputs summed, not one
+accumulation over 15360), the packer's GELU rounding (``2 / (1 + exp(-2u))``), fc1's bias gradient from the packer's column sums;
+so the precision gate applies before any default flip. With the A6W4 forward there is no K split (one GEMM over Ko + F, as in the
+unfused A6W4 block); what differs from the unfused A6W4 chain is the packer's GELU, which can differ from torch's in the last bf16
+place on near-tie values, and fc1's bias gradient, which is the dGELU pack's column sum accumulated with float32 atomics, so a fused
+A6W4 run is not bitwise reproducible from run to run (Turbo documents both on ``mlp_proj_fp6``).
+
+With the MXFP6 (A6W6) forward ``proj_out`` is split into two parameters at build (``models/flux/split_proj_out.py``, the reverse
+of ``fused_qkv``): ``proj_out_attn`` (``weight [H, Ko]``, the bias) and ``proj_out_mlp`` (``weight [H, F]``), both
+``Float6Linear``s of ``proj_out``'s config, bitwise copies of its columns. The op reads them in place, so there is no copy of a
+weight half per forward and no concatenation of the weight gradient per backward (the packers read a contiguous row-major
+operand, which a column slice of one ``[H, Ko + F]`` parameter is not). Exports and ``save_pretrained`` write the stock
+``proj_out`` back; a DCP resume checkpoint keeps the split names and must be resumed with the same layout
+(``check_resume_state``). The A6W4 forward does not split (above).
 
 The forward is bound to the single-block *instances* (``module.forward = MethodType(...)``), as ``fused_ops`` does, so a
 run without the key and every other model in the process keep diffusers' code. The bound forward is the pinned
@@ -46,9 +74,10 @@ bound single blocks do.
 
 A request that cannot be honoured **raises** at model build: Primus-Turbo without ``mlp_proj_fp6`` (or, with
 ``fused_single_act_pack``, without its ``merged_act_pack`` argument, or a linear config that is not the MXFP4 backward on
-``flydsl_hybrid``), ``fused_single_act_pack`` without ``fused_single_mlp``, a diffusers
-single-block forward other than the pinned one, a block that is not ``proj_mlp`` -> tanh GELU -> concat -> ``proj_out``
-(whose attention and MLP widths are not multiples of 256, which the op's GEMMs need),
+``flydsl_hybrid``; under the A6W4 forward the hybrid backend is not needed, the MXFP4 backward is), ``fused_single_act_pack``
+without ``fused_single_mlp``, a diffusers single-block forward other than the pinned one, a block that is not
+``proj_mlp`` -> tanh GELU -> concat -> ``proj_out`` (whose attention and MLP widths are not multiples of 256, which the op's
+GEMMs need; of 1024 with the A6W4 forward),
 a linear that is not a ``Float6Linear`` (precision other than ``mxfp6``), a ``Float6Linear`` with a forward-precision switch
 (``heal_config`` / ``fprop_override``, which the fused forward would not follow), blocks whose
 ``Float6Linear`` configs differ (a group of ``primus_diffusion_precision.groups`` in another mode: all single blocks share one
@@ -93,11 +122,15 @@ from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
     require_colsum,
     turbo_ops,
 )
-from primus.backends.diffusion.diffusers.quantization.precision import MXFP6_ALIGN
+from primus.backends.diffusion.diffusers.quantization.precision import (
+    A6W4_IN_ALIGN,
+    MXFP6_ALIGN,
+)
 from primus.backends.diffusion.diffusers.quantization.turbo import (
     Float6Linear,
     _compute,
     _pad_tokens,
+    is_a6w4,
 )
 from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
     mlp_proj_wgrad_kwargs,
@@ -212,7 +245,9 @@ def _is_dtensor(t: Any) -> bool:
 def check_block(where: str, block: nn.Module) -> None:
     """Raise ``ValueError`` unless the single block ``block`` (named ``where``) is ``proj_mlp`` -> tanh GELU -> concat with
     the attention output -> ``proj_out``, with both linears ``Float6Linear``s of one config, trainable, hook-free and not
-    sharded."""
+    sharded. With the A6W4 forward (``is_a6w4`` of the config) ``proj_out`` is one GEMM over the whole width, and Turbo's
+    A6W4 operand rules need the contraction of each part of it (the attention width Ko and the MLP width F) to be a multiple
+    of 1024."""
     if "forward" in vars(block):
         raise ValueError(
             f"{KEY}: {where} already has an instance forward (a fused op or a diffusers hook); replacing it would "
@@ -265,14 +300,21 @@ def check_block(where: str, block: nn.Module) -> None:
             f"{proj_mlp.in_features} wide"
         )
     attention_width = proj_out.in_features - proj_mlp.out_features
+    whole = is_a6w4(proj_mlp.config)
+    align = A6W4_IN_ALIGN if whole else MXFP6_ALIGN
     for what, width in (
         ("the attention output", attention_width),
         ("the MLP activation", proj_mlp.out_features),
     ):
-        if width % MXFP6_ALIGN:
+        if width % align:
             raise ValueError(
-                f"{KEY}: {where}.proj_out is split into one GEMM over {what} ({width} features), which must be a "
-                f"multiple of {MXFP6_ALIGN}"
+                f"{KEY}: {where}.proj_out is "
+                + (
+                    f"one GEMM over [attention | MLP] in the A6W4 forward, the part over {what}"
+                    if whole
+                    else f"split into one GEMM over {what}"
+                )
+                + f" ({width} features), which must be a multiple of {align}"
             )
     if proj_mlp.config != proj_out.config:
         raise ValueError(
@@ -304,17 +346,31 @@ def merged_pack_takes(rows: int) -> bool:
     return rest == 0 and tiles >= MERGED_PACK_MIN_TILES and tiles % 2 == 0
 
 
+def out_projection(block: nn.Module, whole: bool = False) -> nn.Module:
+    """The linear that carries ``proj_out``'s bias and output width: the block's ``proj_out`` when it is whole (the A6W4
+    forward), else its attention half ``proj_out_attn`` (the split)."""
+    return block.proj_out if whole else block.proj_out_attn
+
+
 def _proj_out(
-    block: nn.Module, ops, norm_hidden_states, attn_output, colsum: bool, merged_pack: bool = False
+    block: nn.Module,
+    ops,
+    norm_hidden_states,
+    attn_output,
+    colsum: bool,
+    merged_pack: bool = False,
+    whole: bool = False,
 ):
     """The ``ops.mlp_proj_fp6`` of the block's MLP and out-projection as ``(out [tokens, H], dtype)`` without ``proj_out``'s
     bias (the caller adds it), or ``None`` when the op does not take the call: ``eval()`` mode with ``eval_precision: bf16``,
     a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``; ``merged_pack``
-    (``fused_single_act_pack``) has the op pack ``o`` with the activation, when the padded token count qualifies
-    (:func:`merged_pack_takes`) (each argument is passed only when on, so a Turbo without it serves every other run).
+    (``fused_single_act_pack``) has the op pack ``o`` with the activation: in the A6W6 forward when the padded token count qualifies
+    (:func:`merged_pack_takes`), in the A6W4 forward whatever the count (each argument is passed only when on, so a Turbo without it
+    serves every other run). ``whole`` (the A6W4 forward) hands the op ``proj_out``'s whole ``[H, Ko + F]`` weight as ``w_o`` and
+    ``None`` as ``w_2``; otherwise the two halves.
     """
     global _CALLS
-    proj_mlp, attn_half, mlp_half = block.proj_mlp, block.proj_out_attn, block.proj_out_mlp
+    proj_mlp = block.proj_mlp
     x2d, w1, dtype = _compute(norm_hidden_states, proj_mlp)
     if (
         (proj_mlp.eval_bf16 and not block.training)
@@ -327,19 +383,33 @@ def _proj_out(
     o2d = attn_output.reshape(-1, attn_output.shape[-1]).to(dtype).contiguous()
     padded_x, real = _pad_tokens(x2d, MXFP6_ALIGN)
     padded_o, _ = _pad_tokens(o2d, MXFP6_ALIGN)
+    if whole:
+        proj_out = block.proj_out
+        w_o, w_2 = weight_in(proj_out, dtype), None
+        wgrad = mlp_proj_wgrad_kwargs(
+            proj_mlp, proj_out, proj_out
+        )  # Turbo's A6W4 branch refuses these, naming the argument
+    else:
+        attn_half, mlp_half = block.proj_out_attn, block.proj_out_mlp
+        w_o, w_2 = weight_in(attn_half, dtype), weight_in(mlp_half, dtype)
+        wgrad = mlp_proj_wgrad_kwargs(proj_mlp, attn_half, mlp_half)
     # proj_out's bias (the attention half's) is the caller's, outside the op and after the slice, as ``Float6Linear`` adds it
     out = ops.mlp_proj_fp6(
         padded_x,
         w1,
         None if proj_mlp.bias is None else proj_mlp.bias.to(dtype),
         padded_o,
-        weight_in(attn_half, dtype),
-        weight_in(mlp_half, dtype),
+        w_o,
+        w_2,
         None,
         config=proj_mlp.config,
-        **({"merged_act_pack": True} if merged_pack and merged_pack_takes(padded_x.shape[0]) else {}),
+        **(
+            {"merged_act_pack": True}
+            if merged_pack and (whole or merged_pack_takes(padded_x.shape[0]))
+            else {}
+        ),
         **({"triton_colsum": True} if colsum else {}),
-        **mlp_proj_wgrad_kwargs(proj_mlp, attn_half, mlp_half),
+        **wgrad,
     )
     if real != padded_x.shape[0]:
         out = out[:real]
@@ -354,23 +424,28 @@ def single_mlp_out(
     gate,
     colsum: bool = False,
     merged_pack: bool = False,
+    whole: bool = False,
 ) -> torch.Tensor:
     """diffusers' ``gate * proj_out(cat([attn_output, act_mlp(proj_mlp(norm_hidden_states))], dim=2))`` with the MLP, the
     concatenation and ``proj_out`` as ``ops.mlp_proj_fp6`` over the two halves of ``proj_out`` (``proj_out_attn`` and
     ``proj_out_mlp``: :mod:`split_proj_out`). The calls the op does not take run the stock expression on the halves, which
     is the K-split sum ``proj_out_attn(attn_output) + proj_out_mlp(act)`` through each half's own ``Float6Linear`` path.
+    With ``whole`` (the A6W4 forward) ``proj_out`` is not split: the op gets its whole weight and the fallback is diffusers'
+    expression, ``proj_out`` over the concatenation.
     """
-    fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack)
+    fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack, whole)
     if fused is None:
         _count_fallback()
         mlp_hidden_states = block.act_mlp(block.proj_mlp(norm_hidden_states))
+        if whole:
+            return gate.unsqueeze(1) * block.proj_out(torch.cat([attn_output, mlp_hidden_states], dim=2))
         return gate.unsqueeze(1) * (block.proj_out_attn(attn_output) + block.proj_out_mlp(mlp_hidden_states))
     out, dtype = fused
-    attn_half = block.proj_out_attn
+    projection = out_projection(block, whole)
     batch, seq, _ = norm_hidden_states.shape
-    if attn_half.bias is not None:
-        out = out + attn_half.bias.to(dtype)
-    return gate.unsqueeze(1) * out.view(batch, seq, attn_half.out_features)
+    if projection.bias is not None:
+        out = out + projection.bias.to(dtype)
+    return gate.unsqueeze(1) * out.view(batch, seq, projection.out_features)
 
 
 def single_gated_outputs(
@@ -384,6 +459,7 @@ def single_gated_outputs(
     text_seq_len: Optional[int],
     colsum: bool = False,
     merged_pack: bool = False,
+    whole: bool = False,
 ):
     """The single block's two outputs ``(residual + gate * proj_out(...))[:, :text_seq_len]`` and ``[:, text_seq_len:]``, as
     ``((text, image), fresh)``, with ``proj_out``'s bias and the gated residual as Turbo's ``gated_bias_residual``
@@ -396,22 +472,23 @@ def single_gated_outputs(
     views of the stream): the op then takes the two parts (``resid2``) and its backward returns the two output gradients as
     the two residual gradients, with no concatenation; a call the op does not take concatenates the pair.
     ``text_seq_len=None`` is the joint stream (``joint_single_stream``): ``residual`` is then one tensor and the result is the one
-    fresh joint tensor, not a pair.
+    fresh joint tensor, not a pair. ``whole`` is the A6W4 forward's unsplit ``proj_out`` (:func:`_proj_out`): its bias is the
+    bias of the block's ``proj_out``.
     """
     pair = isinstance(residual, tuple)
-    fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack)
+    fused = _proj_out(block, ops, norm_hidden_states, attn_output, colsum, merged_pack, whole)
     if fused is None:
         if pair:
             residual = torch.cat(residual, dim=1)
         hidden_states = residual + single_mlp_out(
-            block, ops, norm_hidden_states, attn_output, gate, colsum, merged_pack
+            block, ops, norm_hidden_states, attn_output, gate, colsum, merged_pack, whole
         )
     else:
         out, dtype = fused
-        attn_half = block.proj_out_attn
+        projection = out_projection(block, whole)
         batch, seq, _ = norm_hidden_states.shape
-        out = out.view(batch, seq, attn_half.out_features)
-        bias = None if attn_half.bias is None else attn_half.bias.to(dtype)
+        out = out.view(batch, seq, projection.out_features)
+        bias = None if projection.bias is None else projection.bias.to(dtype)
         if pair:
             error = fwd._shape_error(
                 gbr_ops,
@@ -454,7 +531,7 @@ def _norm_decline(norm, hidden_states: torch.Tensor) -> str:
 
 
 def single_block_forward(
-    ops, mod_ops=None, gbr_ops=None, colsum: bool = False, merged_pack: bool = False
+    ops, mod_ops=None, gbr_ops=None, colsum: bool = False, merged_pack: bool = False, whole: bool = False
 ) -> Callable:
     """diffusers' ``FluxSingleTransformerBlock.forward`` with ``act_mlp(proj_mlp(x))``, the concatenation and ``proj_out`` as
     one ``mlp_proj_fp6`` (:func:`single_mlp_out`). With ``mod_ops`` (``fused_ln_modulate_bwd`` is on) the block's LayerNorm +
@@ -464,7 +541,8 @@ def single_block_forward(
     With ``gbr_ops`` (``fused_gated_residual``) the bias, the gate and the residual add are Turbo's ``gated_bias_residual``
     (:func:`single_gated_outputs`); that forward returns its outputs fresh (the op's, or the clone :func:`fresh_pair` makes of
     a fallback's slices), so it must not be wrapped in ``_with_fresh_outputs``. ``colsum`` is ``fused_bias_colsum``;
-    ``merged_pack`` is ``fused_single_act_pack`` (:func:`_proj_out`'s).
+    ``merged_pack`` is ``fused_single_act_pack`` (:func:`_proj_out`'s); ``whole`` says the blocks keep ``proj_out`` whole (the
+    A6W4 forward: :func:`_proj_out`'s), and is a build-time constant of the forward.
 
     ``encoder_hidden_states=None`` is the joint stream (``joint_single_stream``, :mod:`joint_single`): ``hidden_states`` is
     the whole text + image stream, there is no concatenation and no slicing, and the block returns the one joint tensor
@@ -529,12 +607,13 @@ def single_block_forward(
                 text_seq_len,
                 colsum,
                 merged_pack,
+                whole,
             )
             if joint:
                 return out  # the one joint tensor (``single_gated_outputs`` with no text length)
             text, image = out
             return (text, image) if fresh else fresh_pair(self, text, image)
-        mlp_out = single_mlp_out(self, ops, norm_hidden_mlp, attn_output, gate, colsum, merged_pack)
+        mlp_out = single_mlp_out(self, ops, norm_hidden_mlp, attn_output, gate, colsum, merged_pack, whole)
         if residual_img is not None:
             text_out = residual + mlp_out[:, :text_seq_len]
             image_out = residual_img + mlp_out[:, text_seq_len:]
@@ -555,7 +634,11 @@ def check_act_pack(ops, config: Any) -> None:
     """Raise ``ValueError`` unless ``fused_single_act_pack`` can be honoured: this Primus-Turbo's ``mlp_proj_fp6`` takes
     ``merged_act_pack`` and the linears' ``config`` is the one whose layouts the merged kernel writes (an MXFP4 weight-gradient
     GEMM, so the activation's column pack is MXFP4, on the ``flydsl_hybrid`` backend, so the forward reads the tilescale
-    layout). Turbo checks the token count and the final plan at the first call."""
+    layout). With the A6W4 forward the argument selects the A6W4 recipe's one-launch pack of ``[attention | activation]`` (``False``
+    is one launch per leg, the same bytes), which has no tilescale layout and no hybrid backend (the A6W4 GEMMs are FlyDSL kernels;
+    ``primus_diffusion_precision`` refuses the other backends first), so the backend is not required, the MXFP4 backward is (Turbo's
+    A6W4 config has it by construction) and Turbo never refuses the argument for the token count. Otherwise Turbo checks the token
+    count and the final plan at the first call."""
     if "merged_act_pack" not in inspect.signature(ops.mlp_proj_fp6).parameters:
         raise ValueError(
             f"{PACK_KEY}: this Primus-Turbo's mlp_proj_fp6 has no merged_act_pack argument; it needs a version with "
@@ -573,6 +656,8 @@ def check_act_pack(ops, config: Any) -> None:
             f"{PACK_KEY} needs the MXFP4 backward (primus_diffusion_precision.mxfp6_backward: mxfp4): the merged "
             "kernel writes the activation's column pack as MXFP4"
         )
+    if is_a6w4(config):
+        return
     if getattr(config, "default_backend", None) != BackendType.FLYDSL_HYBRID:
         raise ValueError(
             f"{PACK_KEY} needs primus_diffusion_precision.mxfp6_backend: flydsl_hybrid: the merged kernel writes the "
@@ -616,6 +701,9 @@ def enable(model: nn.Module) -> Dict[str, int]:
         )
     check_glue_keys()
     ops = turbo_ops(KEY, "mlp_proj_fp6")
+    whole = is_a6w4(
+        ref_block.proj_mlp.config
+    )  # the A6W4 forward contracts proj_out in one GEMM: it is not split
     merged_pack = pack_option()
     if merged_pack:
         check_act_pack(ops, ref_block.proj_mlp.config)
@@ -635,20 +723,26 @@ def enable(model: nn.Module) -> Dict[str, int]:
         if options.flag(LN_MODULATE_BWD_KEY, False)
         else None
     )
-    inner = single_block_forward(ops, mod_ops, gbr_ops, colsum, merged_pack)
+    inner = single_block_forward(ops, mod_ops, gbr_ops, colsum, merged_pack, whole)
     forward = (
         inner if gbr_ops is not None else _with_fresh_outputs(inner)
     )  # the folded forward returns fresh outputs
     for _, block in singles:
-        split_proj_out.split_block(block, block.proj_mlp.out_features)
+        if not whole:
+            split_proj_out.split_block(block, block.proj_mlp.out_features)
         _bind(block, forward)
-    model._primus_split_proj_out = True  # the model's export, save_pretrained and resume guard read it
+    if not whole:
+        model._primus_split_proj_out = True  # the model's export, save_pretrained and resume guard read it
     reset_calls()
     report_after_first_forward(model, report_calls)
     log(
         f"fused Flux single-block MLP: {len(singles)} single blocks run Turbo's mlp_proj_fp6 "
-        f"(the MXFP6 linears' config); each proj_out is split into proj_out_attn and proj_out_mlp "
-        f"({len(singles)} more MXFP6 linears than the swap counted)"
+        + (
+            "(the MXFP6 linears' config; A6W4 forward: proj_out stays whole, one GEMM over [attention | MLP])"
+            if whole
+            else f"(the MXFP6 linears' config); each proj_out is split into proj_out_attn and proj_out_mlp "
+            f"({len(singles)} more MXFP6 linears than the swap counted)"
+        )
         + (
             "; its LayerNorm + modulation is Turbo's adaln_modulate_bsh_rows_alias (fused_ln_modulate_bwd)"
             if mod_ops

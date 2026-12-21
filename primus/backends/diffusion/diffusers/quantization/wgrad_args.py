@@ -38,8 +38,15 @@ def weight_in(linear, dtype):
     """``linear.weight`` in ``dtype``: ``weight.to(dtype)``, except that a fused weight (``flat_fused_wgrad``) that already has the
     dtype is passed as the Parameter itself. In eager ``.to`` of a same-dtype tensor is that tensor, but the compiler traces it as a new
     tensor without the Parameter's ``main_grad`` and ``grad_added_to_main_grad``, which Turbo's ops read from the weight they are given.
+
+    A pre-quantized weight (``mxfp6_prequant_gather`` with the A6W4 forward: ``linear.prequantized_weights`` names its class) is passed as
+    the object it is, with no cast and no bf16 copy: it holds the packs of the gathered weight, which Turbo's ``gemm_fp6``, ``mlp_fp6``,
+    ``mlp_proj_fp6`` read in place (a cast to another dtype is not defined on it).
     """
     weight = linear.weight
+    prequantized = getattr(linear, "prequantized_weights", ())
+    if prequantized and isinstance(weight, prequantized):
+        return weight
     if weight.dtype == dtype and getattr(linear, FUSED_WGRAD_FLAG, False):
         return weight
     return weight.to(dtype)
