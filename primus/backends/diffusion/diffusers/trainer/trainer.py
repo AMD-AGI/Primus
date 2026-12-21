@@ -356,6 +356,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 if loaded.get(section) and not (sampling and section == "primus_diffusion_sampler"):
                     log_rank_0(f"[diffusers] warning: {section} has no consumer in this run: {why}")
                     _LOG.warning("%s has no consumer in this run: %s", section, why)
+        from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+        fsdp_options.param_dtype_from_options()  # raises on a value other than float32 | bfloat16
         lora_on = (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0
         parallelism = args.sections["parallelism"]
         ring = parallelism.get("ring_degree", 1)
@@ -462,13 +465,22 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         device = "cuda" if torch.cuda.is_available() else "cpu"
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
+        from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+        param_dtype = fsdp_options.param_dtype_from_options()
         model = self.registration.primus_cls.load(
-            args.model["config"], torch_dtype=torch.float32
-        )  # fp32 masters
+            args.model["config"], torch_dtype=getattr(torch, param_dtype)
+        )  # fp32 masters unless primus_diffusion_parallel.param_dtype: bfloat16
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
         cfg = EngineConfig.from_sections(sections, device=device)
-        cfg.autocast_dtype = torch.bfloat16  # bf16 compute over fp32 master weights
+        # bf16 compute over fp32 master weights; with bf16 storage there is nothing to cast (no autocast, as AutoModel)
+        cfg.autocast_dtype = torch.bfloat16 if param_dtype == "float32" else None
+        if param_dtype != "float32":
+            log_rank_0(
+                "[diffusers] param_dtype bfloat16: parameters, gradients and optimizer state are bf16 (no master weights, "
+                "no autocast); a throughput / parity setting, not for convergence runs"
+            )
         cfg.optimizer_impl = self.perf.value(
             perf_policy.K_IMPL
         )  # explicit optimizer.impl or the policy's (auto)
