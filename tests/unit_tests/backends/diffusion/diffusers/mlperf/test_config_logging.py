@@ -183,6 +183,22 @@ def test_the_keys_of_the_fsdp_recipes_are_accounted_for():
     )
 
 
+def test_the_keys_of_the_zero1_flat_recipe_are_accounted_for():
+    ml.check_understood(
+        {
+            "primus_diffusion_parallel": {
+                "sharding": "zero1_flat",
+                "reduce_dtype": "bfloat16",
+                "param_dtype": "float32",
+                "flat_fused_wgrad": True,
+                "flat_optimizer": "fused",
+                "flat_small_grad_bytes": 1048576,
+            },
+            "primus_diffusion_precision": {"linear": "mxfp6", "mxfp6_prequant_gather": True},
+        }
+    )
+
+
 def test_an_unknown_parameter_dtype_is_refused_not_guessed():
     with pytest.raises(ValueError, match="no known disclosure value"):
         ml.derived_precisions("bf16", "flash", False, "float16")
