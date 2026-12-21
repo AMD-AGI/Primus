@@ -7,7 +7,7 @@
 
 """``primus_diffusion_parallel.flat_fused_wgrad`` without spawning: the option rules and the setup refusals, the
 ``MainGradLinear`` swap, the call-site keyword arguments, and the manager on a one-rank gloo group with a fake Primus-Turbo
-that has the ``main_grad`` ops (``fixtures/fake_wgrad_turbo.py``): the wiring, the hook that drops the placeholder, the
+that has the ``main_grad`` ops (``fixtures/fake_fp6_turbo.py``): the wiring, the hook that drops the placeholder, the
 ownership log, the validation before the reduce-scatter, and the refusals that need a built manager. The 2-process runs with
 the tiny Flux are in ``test_flat_fused_cpu.py``; the real ops run on a GPU."""
 
@@ -38,7 +38,7 @@ from primus.backends.diffusion.diffusers.quantization import (  # noqa: E402
     wgrad_args,
 )
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
-    fake_wgrad_turbo as fake,
+    fake_fp6_turbo as fake,
 )
 
 PARALLEL = "primus_diffusion_parallel"
