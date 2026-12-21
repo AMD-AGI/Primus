@@ -222,7 +222,7 @@ class SpecForgePretrainTrainer(BaseTrainer):
             os.chdir(self.workdir)
 
         if specforge_mode(self.backend_args) == "capture":
-            log_rank_0("Starting offline capture (SpecForge preparation with Primus plugin transport).")
+            log_rank_0("Starting offline capture (SpecForge client with Primus-managed servers).")
             completed = subprocess.run(self.argv, check=False)
             if completed.returncode != 0:
                 raise SystemExit(completed.returncode)

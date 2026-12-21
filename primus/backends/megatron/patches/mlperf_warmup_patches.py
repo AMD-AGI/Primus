@@ -17,6 +17,15 @@ touched.
 Priority 95 ensures this hook is the outermost wrapper around the full
 train_step chain (FP8 cache, delayed scaling, wall-clock timer, etc.).
 Self-removal restores the inner chain intact.
+
+A resumed run (Megatron restored ``args.iteration > 0``) skips the warmup,
+because its epilogue zeroes the optimizer step counters and
+``consumed_train_samples`` that the checkpoint just loaded. The skip still
+refreshes the FSDP2 FP8 all-gather cache, which is filled at wrap time,
+before the checkpoint loads, and would otherwise hold FP8 copies of the
+pre-load weights for the first resumed step. After a real warmup the
+diffusion forward-step counter that seeds per-step RNG is rewound to the
+current iteration; a forward step without a rewind hook logs a warning.
 """
 
 import logging
@@ -25,7 +34,7 @@ import torch
 import torch.distributed
 
 from primus.core.patches import PatchContext, get_args, register_patch
-from primus.core.utils.module_utils import log_rank_0
+from primus.core.utils.module_utils import log_rank_0, warning_rank_0
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +46,54 @@ def _log(msg):
 def _warmup_enabled(ctx: PatchContext) -> bool:
     args = get_args(ctx)
     return args is not None and getattr(args, "warmup_train_steps", 0) > 0
+
+
+def _is_resumed_training(args) -> bool:
+    """Return whether Megatron has restored a positive training iteration."""
+    iteration = getattr(args, "iteration", 0)
+    return isinstance(iteration, int) and not isinstance(iteration, bool) and iteration > 0
+
+
+def _refresh_fsdp2_fp8_cache(models, megatron_args, fatal=False):
+    """Recompute the FSDP2 FP8 all-gather scales and data cache from current weights.
+
+    ``precompute_fp8_scales_for_fsdp`` runs once at FSDP wrap time, before
+    ``load_checkpoint``, and ``fsdp_pre_all_gather`` returns the cached FP8
+    data until the per-step refresh runs after the first train step. Call this
+    whenever the weights changed behind that cache (warmup restore, resume).
+    A failure is logged as a warning and swallowed, unless ``fatal`` is set, in
+    which case it is re-raised (the resume path: a stale cache would make the
+    first resumed step all-gather the pre-load weights).
+    """
+    try:
+        from primus.backends.megatron.core.distributed.fsdp2_fp8_all_gather import (
+            precompute_fp8_scales_for_fsdp,
+        )
+
+        precompute_fp8_scales_for_fsdp(
+            models[0],
+            cache_data=getattr(megatron_args, "fp8_precompute_data_cache", True),
+            use_cpp_quantize=getattr(megatron_args, "use_cpp_fp8_quantize", False),
+            stochastic_rounding=getattr(megatron_args, "fp8_all_gather_stochastic_rounding", False),
+        )
+        _log("Recomputed FSDP2 FP8 all-gather scales")
+    except Exception as e:
+        if fatal:
+            raise
+        warning_rank_0(f"[MLPerf_WARMUP] FSDP2 FP8 recompute failed (non-fatal): {e}")
+
+
+def _rewind_forward_step_counter(forward_step_func, iteration):
+    """Rewind the diffusion forward-step RNG counter to ``iteration``, or warn if it cannot."""
+    reset_forward_counter = getattr(forward_step_func, "reset_forward_step_count", None)
+    if callable(reset_forward_counter):
+        reset_forward_counter(iteration)
+        _log("Reset diffusion forward-step RNG counter after warmup")
+    else:
+        warning_rank_0(
+            "[MLPerf_WARMUP] forward_step_func has no reset_forward_step_count; "
+            "per-step RNG counter not rewound"
+        )
 
 
 def _reset_fp8_te_spec(models):
@@ -285,11 +342,38 @@ def patch_mlperf_warmup(ctx: PatchContext):
                 **train_kwargs,
             )
 
-        _lazy_init()
-
         from megatron.training import get_args as megatron_get_args
 
         megatron_args = megatron_get_args()
+        if _is_resumed_training(megatron_args):
+            # The warmup ends by zeroing the optimizer step counters and
+            # consumed_train_samples, which is right for a fresh run and wrong
+            # for one that has just loaded them from a checkpoint. Its job,
+            # compiling and autotuning before the measured run, is not needed
+            # to continue training, so a resumed run skips it.
+            _warmup_done[0] = True
+            mt.train_step = _wrapped_chain
+            _log(f"Skipping synthetic warmup for resumed training at iteration={megatron_args.iteration}")
+            # The FSDP2 FP8 all-gather cache was filled at wrap time, before
+            # the checkpoint loaded; refresh it from the loaded weights.
+            if getattr(megatron_args, "use_fsdp2_fp8_all_gather", False):
+                _refresh_fsdp2_fp8_cache(
+                    model if isinstance(model, (list, tuple)) else [model], megatron_args, fatal=True
+                )
+            return _wrapped_chain(
+                forward_step_func,
+                data_iterator,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                config,
+                forward_backward_func,
+                iteration=iteration,
+                **train_kwargs,
+            )
+
+        _lazy_init()
+
         models = model if isinstance(model, (list, tuple)) else [model]
         synthetic_iter = _lazy_state["synthetic_iter"]
 
@@ -330,6 +414,12 @@ def patch_mlperf_warmup(ctx: PatchContext):
             )
         _log(f"Completed {warmup_steps} warmup steps")
 
+        # The warmup's forward steps advanced the diffusion forward-step
+        # counter, which seeds per-step RNG. Rewind it so the first real step
+        # draws what an uninterrupted run without warmup, or a resumed run
+        # (which skips the warmup), draws at the same iteration.
+        _rewind_forward_step_counter(forward_step_func, megatron_args.iteration)
+
         # ---- 5. Restore optimizer ----
         _restore_optimizer(optimizer, saved_opt)
         _reset_optimizer_state(optimizer)
@@ -355,23 +445,7 @@ def patch_mlperf_warmup(ctx: PatchContext):
 
         # ---- 8. FSDP2 FP8 all-gather recompute ----
         if _lazy_state["use_fsdp2_fp8"]:
-            try:
-                from primus.backends.megatron.core.distributed.fsdp2_fp8_all_gather import (
-                    precompute_fp8_scales_for_fsdp,
-                )
-
-                cache_data = getattr(megatron_args, "fp8_precompute_data_cache", True)
-                use_cpp = getattr(megatron_args, "use_cpp_fp8_quantize", False)
-                sr = getattr(megatron_args, "fp8_all_gather_stochastic_rounding", False)
-                precompute_fp8_scales_for_fsdp(
-                    models[0],
-                    cache_data=cache_data,
-                    use_cpp_quantize=use_cpp,
-                    stochastic_rounding=sr,
-                )
-                _log("Recomputed FSDP2 FP8 all-gather scales")
-            except Exception as e:
-                _log(f"FSDP2 FP8 recompute failed (non-fatal): {e}")
+            _refresh_fsdp2_fp8_cache(models, megatron_args)
 
         # ---- 9. Reload model params in optimizer (FSDP2 BF16 master weight) ----
         if hasattr(optimizer, "reload_model_params"):

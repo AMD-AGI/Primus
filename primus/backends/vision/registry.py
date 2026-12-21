@@ -23,6 +23,12 @@ def _build_worldmirror_model(model_config: dict):
     return build_worldmirror_model(model_config)
 
 
+def _build_mapanything_model(model_config: dict):
+    from primus.backends.vision.models.mapanything import build_mapanything_model
+
+    return build_mapanything_model(model_config)
+
+
 def _build_synthetic_model(model_config: dict):
     from primus.backends.vision.models.synthetic import build_synthetic_model
 
@@ -39,6 +45,12 @@ def _build_worldmirror_dataset(dataset_config: dict):
     from primus.backends.vision.data.worldmirror import build_worldmirror_dataset
 
     return build_worldmirror_dataset(dataset_config)
+
+
+def _build_mapanything_dataset(dataset_config: dict):
+    from primus.backends.vision.data.mapanything import build_mapanything_dataset
+
+    return build_mapanything_dataset(dataset_config)
 
 
 def _build_synthetic_dataset(dataset_config: dict):
@@ -71,11 +83,13 @@ def _build_fsdp2_trainer(
 MODEL_BUILDERS: dict[str, Callable[[dict], Any]] = {
     "vggt": _build_vggt_model,
     "worldmirror": _build_worldmirror_model,
+    "mapanything": _build_mapanything_model,
     "synthetic": _build_synthetic_model,
 }
 DATASET_BUILDERS: dict[str, Callable[[dict], tuple]] = {
     "vggt": _build_vggt_dataset,
     "worldmirror": _build_worldmirror_dataset,
+    "mapanything": _build_mapanything_dataset,
     "synthetic": _build_synthetic_dataset,
 }
 TRAINER_BUILDERS: dict[str, Callable[..., Any]] = {
@@ -89,15 +103,45 @@ def _build_worldmirror_eval_dataset(dataset_config: dict, num_batches: int):
     return build_worldmirror_eval_dataset(dataset_config, num_batches)
 
 
+def _build_mapanything_eval_dataset(dataset_config: dict, num_batches: int):
+    from primus.backends.vision.data.mapanything import build_mapanything_eval_dataset
+
+    return build_mapanything_eval_dataset(dataset_config, num_batches)
+
+
 # Optional: datasets that can provide a fixed list of held-out batches for in-training eval.
 # Each builder takes (dataset_config, num_batches) and returns a list of batches, or None.
 EVAL_DATASET_BUILDERS: dict[str, Callable[[dict, int], Any]] = {
     "worldmirror": _build_worldmirror_eval_dataset,
+    "mapanything": _build_mapanything_eval_dataset,
 }
 
 
 def get_eval_dataset_builder(name: str) -> Callable[[dict, int], Any] | None:
     return EVAL_DATASET_BUILDERS.get(name)
+
+
+def _worldmirror_mlperf_batch_events(dataset_config: dict, world: int, accum: int) -> list:
+    from primus.backends.vision.data.worldmirror import mlperf_batch_events
+
+    return mlperf_batch_events(dataset_config, world, accum)
+
+
+def _mapanything_mlperf_batch_events(dataset_config: dict, world: int, accum: int) -> list:
+    from primus.backends.vision.data.mapanything import mlperf_batch_events
+
+    return mlperf_batch_events(dataset_config, world, accum)
+
+
+# MLPerf log events that describe a dataset's batches, as (key, value, metadata) tuples.
+MLPERF_BATCH_EVENTS: dict[str, Callable[[dict, int, int], list]] = {
+    "worldmirror": _worldmirror_mlperf_batch_events,
+    "mapanything": _mapanything_mlperf_batch_events,
+}
+
+
+def get_mlperf_batch_events(name: str) -> Callable[[dict, int, int], list] | None:
+    return MLPERF_BATCH_EVENTS.get(name)
 
 
 def get_model_builder(name: str) -> Callable[[dict], Any]:

@@ -266,6 +266,43 @@ def test_cp_comm_rejected(comm, reason):
         rc.resolve_cp_comm_type(comm)
 
 
+@pytest.mark.parametrize(
+    "window, hf, seq, covers",
+    [
+        ((2048, 0), None, 2048, True),  # the released window at the recipe's seq 2048
+        ((2048, 0), None, 2049, False),
+        ((2048, 0), True, 4096, False),
+        ((2047, 0), False, 2048, True),  # TE's convention: 2047 keys before the query
+        ((2047, 0), False, 2049, False),
+        ("(2048, 0)", "true", "2048", True),  # env-driven yaml / CLI strings
+        ((-1, 0), None, 2048, False),  # no limit: no sliding window to drop
+        (None, None, 2048, False),
+        ((2048, 0), None, None, False),
+    ],
+)
+def test_a_window_covers_the_sequence(window, hf, seq, covers):
+    args = SimpleNamespace(window_size=window, seq_length=seq)
+    if hf is not None:
+        args.window_size_is_hf_sliding_window = hf
+    assert rc.window_covers_sequence(args) is covers
+
+
+def test_a_window_that_covers_the_sequence_is_dropped(monkeypatch):
+    msgs = []
+    monkeypatch.setattr(rc, "warning_rank_0", msgs.append)
+    ctx = _ctx(window_size=(2048, 0), seq_length=4096, context_parallel_size=2, cp_comm_type=["p2p"])
+    rc.patch_muse_spark_covering_window(ctx)  # a window shorter than the sequence stays
+    assert ctx.extra["backend_args"].window_size == (2048, 0) and msgs == []
+    ctx = _ctx(window_size=(2048, 0), seq_length=2048, context_parallel_size=2, cp_comm_type=["p2p"])
+    rc.patch_muse_spark_covering_window(ctx)
+    assert ctx.extra["backend_args"].window_size is None
+    assert len(msgs) == 1 and "covers seq_length 2048" in msgs[0]
+    rc.patch_muse_spark_cp_comm(ctx)  # runs after it: no window, so p2p context parallelism stays
+    assert ctx.extra["backend_args"].cp_comm_type == ["p2p"] and len(msgs) == 1
+    with pytest.raises(ValueError, match="seq_length"):
+        rc.patch_muse_spark_covering_window.__wrapped__(_ctx(window_size=(2048, 0), seq_length="long"))
+
+
 def test_cp_comm_patch_only_with_window_and_cp(monkeypatch):
     msgs = []
     monkeypatch.setattr(rc, "warning_rank_0", msgs.append)

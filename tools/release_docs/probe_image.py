@@ -146,14 +146,22 @@ def split_sections(stdout):
 
 
 def inspect_image(image):
-    """Short image id, build date, size and repo digests, as the release-notes
-    tables show them.
+    """Short image id, build date, sizes, repo digests and the docker image store,
+    as the release-notes tables show them.
 
-    Size comes from `docker images`, not `docker image inspect`. Inspect only
-    exposes the content (compressed) size -- 14.3 GB for rocm/primus:v26.6 --
-    while the release notes quote on-disk usage, 54.0 GB. Verified against the
-    committed v26.4-v26.6 tables for both families. The row is matched by image
-    ID rather than by name, so a digest reference or a CI tag finds it too.
+    The size the release notes quote is the on-disk usage, from `docker images`
+    (54.0 GB for rocm/primus:v26.6), not `docker image inspect`, which on the
+    containerd image store gives the content (compressed) size (14.3 GB). Both
+    depend on how the host's docker stores images, so the probe records which
+    store it ran on and only trusts the containerd image store: on a classic
+    graphdriver store (e.g. overlay2) `docker images` reported 36.2 GB for
+    rocm/jax-training:maxtext-v26.11 where a containerd host reports 53.0 GB, and
+    the image ID is the config digest instead of the manifest digest the image is
+    pulled by. There the on-disk size is not recorded (as under podman) and the
+    image ID is taken from the repo digest. The compressed size comes from the
+    registry (`docker manifest inspect`), which is the same on every host.
+    The row is matched by image ID rather than by name, so a digest reference or
+    a CI tag finds it too.
     """
     result = run(["docker", "image", "inspect", image, "--format", "{{json .}}"])
     if result.returncode != 0:
@@ -164,8 +172,18 @@ def inspect_image(image):
     image_id = hex_id[:12]
     created = (data.get("Created") or "")[:10]
     content_size = data.get("Size") or 0
+    digests = sorted(data.get("RepoDigests") or [])
+    compressed = registry_compressed_size(image)
+    info = {
+        "image_id": image_id,
+        "created": created,
+        "content_size": content_size,
+        "size_display": None,
+        "digests": digests,
+        "compressed_size": compressed,
+        "store": None,
+    }
 
-    size_display = None
     if is_podman():
         # podman counts the image's storage differently (v26.10 jax: 39.4 GB vs docker's 56.2 GB), so its
         # number is not comparable with the published tables: no size; probe on a docker host for it.
@@ -173,7 +191,36 @@ def inspect_image(image):
             "WARNING: docker is podman here: the image size is not recorded (probe on a docker host)",
             file=sys.stderr,
         )
-        return image_id, created, content_size, size_display, sorted(data.get("RepoDigests") or [])
+        info["store"] = "podman"
+        return info
+    info["store"] = store = docker_store()
+    if store != "containerd":
+        print(
+            f"WARNING: docker's image store here is {store}, not the containerd image store: the on-disk "
+            "size is not recorded (it is not comparable with the release tables: rocm/jax-training:maxtext-v26.11 "
+            "showed 36.2 GB on a graphdriver host, 53.0 GB on a containerd host). Probe on a docker host with the "
+            "containerd image store for it.",
+            file=sys.stderr,
+        )
+        manifest_id = manifest_digest(image, digests)
+        if manifest_id:
+            info["image_id"] = manifest_id[:12]
+        else:
+            # The local ID may be the config digest, not the digest the image is pulled by: record none.
+            print(
+                f"WARNING: no repo digest of {image} gives its manifest digest ({', '.join(digests) or 'none'}): "
+                "the image ID is not recorded",
+                file=sys.stderr,
+            )
+            info["image_id"] = None
+        info["content_size"] = compressed  # inspect's Size is not the compressed size here; None if unknown
+        return info
+    if compressed and abs(content_size - compressed) > 0.01 * compressed:
+        print(
+            f"WARNING: docker image inspect reports {content_size} bytes, the registry {compressed} (compressed): "
+            "check the host's image store before trusting the size",
+            file=sys.stderr,
+        )
     disk = run(["docker", "images", "--no-trunc", "--format", "{{.ID}} {{.Size}}"])
     for line in disk.stdout.splitlines():
         fields = line.split(None, 1)
@@ -182,9 +229,57 @@ def inspect_image(image):
         match = re.match(r"([\d.]+)\s*([KMGT]?B)", fields[1].strip())
         if match:
             value, unit = float(match.group(1)), match.group(2)
-            size_display = f"{value:.1f} {unit}"
+            info["size_display"] = f"{value:.1f} {unit}"
         break
-    return image_id, created, content_size, size_display, sorted(data.get("RepoDigests") or [])
+    return info
+
+
+def docker_store():
+    """'containerd' when docker keeps images in the containerd image store (the
+    snapshotter), 'graphdriver:<driver>' (e.g. graphdriver:overlay2) for a classic
+    store, 'unknown' when `docker info` fails."""
+    out = run(["docker", "info", "--format", "{{.Driver}}|{{json .DriverStatus}}"])
+    if out.returncode != 0 or "|" not in out.stdout:
+        print(f"WARNING: `docker info` failed: {(out.stderr or out.stdout).strip()}", file=sys.stderr)
+        return "unknown"
+    driver, _, status = out.stdout.strip().partition("|")
+    if "io.containerd.snapshotter" in status:
+        return "containerd"
+    return f"graphdriver:{driver or 'unknown'}"
+
+
+def registry_compressed_size(image, arch="amd64"):
+    """The image's compressed size, the sum of its layer sizes in the registry
+    (`docker manifest inspect -v`, the linux/<arch> manifest of a list); None when
+    the registry cannot be read (no login, offline)."""
+    out = run(["docker", "manifest", "inspect", "-v", image])
+    if out.returncode != 0 or not out.stdout.strip():
+        return None
+    try:
+        data = json.loads(out.stdout)
+    except json.JSONDecodeError:
+        return None
+    for entry in data if isinstance(data, list) else [data]:
+        platform = (entry.get("Descriptor") or {}).get("platform") or {}
+        if platform and platform.get("architecture") not in (arch, None):
+            continue
+        manifest = entry.get("OCIManifest") or entry.get("SchemaV2Manifest") or {}
+        layers = manifest.get("layers") or []
+        if layers:
+            return sum(layer.get("size", 0) for layer in layers)
+    return None
+
+
+def manifest_digest(image, digests):
+    """The manifest digest the image is pulled by (its repo digest for the probed
+    repository, else the only one), or None."""
+    name = image.split("@", 1)[0]
+    repo = (
+        name.rsplit(":", 1)[0] if ":" in name.rsplit("/", 1)[-1] else name
+    )  # drop a tag, not a registry port
+    mine = [d for d in digests if d.split("@", 1)[0] == repo]
+    pick = mine or (digests if len(digests) == 1 else [])
+    return digest_of(pick[0]).split(":", 1)[-1] if pick else None
 
 
 def is_podman():
@@ -264,7 +359,18 @@ def verify_dockerfile(family, version, in_image_text, in_image_name):
 
 
 def build_snapshot(
-    image, version, family, sections, image_id, created, content_size, size_display, probed=None, digests=None
+    image,
+    version,
+    family,
+    sections,
+    image_id,
+    created,
+    content_size,
+    size_display,
+    probed=None,
+    digests=None,
+    compressed_size=None,
+    store=None,
 ):
     # The build-time manifest is not always what ships. rocm/jax-training:maxtext-v26.6
     # records transformers 5.14.1 in /workspace/.manifest/requirements.txt, but the
@@ -314,6 +420,8 @@ def build_snapshot(
         "built": created,
         "size": size_display,
         "content_size_bytes": content_size,
+        "compressed_size_bytes": compressed_size,  # from the registry: the same on every host
+        "docker_store": store,  # where `size` was measured: containerd, graphdriver:*, podman
         "manifest_version": sections.get("manifest_version", "").strip() or None,
         "build_commit": build_commit,
         "build_commit_short": build_commit[:8] if build_commit else None,
@@ -393,7 +501,14 @@ def main():
         print(f"NOTE: {published} is not the family convention {C.image_for(family, args.version)}")
     print(f"Probing {image} as {published} (family={family}, version={args.version})")
 
-    image_id, created, content_size, size_display, digests = inspect_image(image)
+    info = inspect_image(image)
+    image_id, created, content_size, size_display, digests = (
+        info["image_id"],
+        info["created"],
+        info["content_size"],
+        info["size_display"],
+        info["digests"],
+    )
     if args.expect_digest:
         want = digest_of(args.expect_digest)
         if want not in {digest_of(d) for d in digests}:
@@ -420,6 +535,8 @@ def main():
         size_display,
         probed=image,
         digests=digests,
+        compressed_size=info["compressed_size"],
+        store=info["store"],
     )
     if args.dockerfile_version:
         snapshot["dockerfile"] = verify_dockerfile(
@@ -434,7 +551,12 @@ def main():
     if snapshot["pip_manifest_divergences"]:
         names = ", ".join(sorted(snapshot["pip_manifest_divergences"]))
         print(f"  post-manifest  {len(snapshot['pip_manifest_divergences'])} changed after capture: {names}")
-    print(f"  id / built     {snapshot['image_id']} / {snapshot['built']} / {snapshot['size']}")
+    compressed = snapshot["compressed_size_bytes"]
+    print(
+        f"  id / built     {snapshot['image_id']} / {snapshot['built']} / {snapshot['size']} on disk"
+        + (f", {compressed / 1e9:.1f} GB compressed" if compressed else "")
+        + f" ({snapshot['docker_store']} store)"
+    )
     print(f"  python         {snapshot['python']}")
     print(f"  native         {snapshot['native']}")
     print(f"  build commit   {snapshot['build_commit_short']}")

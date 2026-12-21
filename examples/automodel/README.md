@@ -14,6 +14,7 @@ Experiments live in [`configs/MI355X/diffusion/`](./configs/MI355X/diffusion/):
 | Wan 2.1 T2V 14B | `wan2_1_t2v_14b_480p29f-{BF16,FP8}-pretrain.yaml` (synthetic 480x832 clips; FP8 with the traceable FP8 linear) |
 | FLUX.1-dev / schnell | `flux_1_dev-pretrain.yaml`, `flux_1_dev-synthetic.yaml`, `flux_1_schnell-synthetic.yaml`, `flux_1_schnell_sq256-{BF16,FP8}-pretrain.yaml` (256x256 encoded cache, BF16 with the FLUX fused ops or FP8 linears), `flux_1_schnell_sq256_synthetic-{BF16,FP8}-pretrain.yaml` (the same two recipes on synthetic data, so they need no dataset staged; half the batch), with `flux_1_schnell_sq256_bs64_synthetic-{BF16,FP8}-pretrain.yaml` siblings at the cache recipes' batch. These four set their environment in a top-level `env:` block, which overrides the `GPU_MAX_HW_QUEUES=6` of the launch line below |
 | FLUX.3 Image Klein base | `flux_3_klein_base-synthetic.yaml` (synthetic, text-to-image) |
+| Qwen-Image-2.1 | `qwen_image_21-synthetic.yaml` (synthetic, text-to-image) |
 | Ideogram-4 | `ideogram4-pretrain.yaml` (synthetic), `ideogram4-pretrain-cache.yaml` (encoded cache), `ideogram4-pretrain-ddp.yaml` (DDP + ZeRO-1), `ideogram4-pretrain-ddp-cache.yaml` (DDP + ZeRO-1, encoded cache) |
 
 The `<model>-<PRECISION>-pretrain.yaml` names are the ones QA (Constellation) and the
@@ -65,7 +66,7 @@ FLUX.3 and Qwen-Image-2.1 recipes import classes first released in 0.42.0, and
 older diffusers upgrades it, and installs torchao 0.18.0 from PyPI in place of
 the image's ROCm build (its Python API is what diffusers uses; its compiled
 extensions do not load on ROCm). These examples are verified with diffusers 0.42.1,
-and FLUX.3 Image Klein's GPU runs with 0.43.0; its CPU tests pass with both.
+and FLUX.3 Image Klein's and Qwen-Image-2.1's GPU runs with 0.43.0; their CPU tests pass with both.
 Published Primus images may ship no AutoModel or an older one, so
 initialise the submodule before the first launch:
 
@@ -111,12 +112,12 @@ Context parallelism, LoRA, `fsdp.cpu_offload`, Dion-family optimizers and
 `fsdp.overlap_param_gather: false` below ZeRO-3 are refused. FSDP2-only keys such
 as `fsdp.reshard_after_forward` are dropped with a log line. Unlike FSDP2,
 activation checkpointing stays off unless `fsdp.activation_checkpointing: true`
-turns it on, and then covers FLUX.1, FLUX.3 and Ideogram-4 only: Primus checkpoints
+turns it on, and then covers FLUX.1, FLUX.3, Qwen-Image-2.1 and Ideogram-4 only: Primus checkpoints
 their blocks itself, and AutoModel skips its own checkpointing on Megatron-FSDP,
 so any other model stops after wrapping. `selective` is refused. Checkpoint
 saving is untested on this path. Runs so far are on one MI355X node with
-synthetic data: FLUX.1-schnell and Ideogram-4 on ZeRO-1. FLUX.3 has not been run
-on this path yet. ZeRO-1 keeps a full copy
+synthetic data: FLUX.1-schnell and Ideogram-4 on ZeRO-1. FLUX.3 and Qwen-Image-2.1
+have not been run on this path yet. ZeRO-1 keeps a full copy
 of the parameters and gradients on every rank, and a run that does not fit can
 fail on one rank with a hipBLAS allocation error while the others wait in a
 collective until the timeout, which looks like a hang.
@@ -243,3 +244,38 @@ DDP would need `find_unused_parameters`, and context parallelism is not availabl
 (`fsdp.cp_size` must stay 1). FLUX.3 has not been run on Megatron-FSDP
 (`fsdp.backend: megatron_fsdp`). The step-distilled checkpoint (`flow_map`)
 cannot be trained with this adapter, and the tool refuses it.
+
+## Qwen-Image-2.1 setup
+
+The transformer is randomly initialised from a weightless config directory. The
+tool writes the released transformer config from values it holds itself, with no
+Hub access, so a run works offline and reads nothing from the model repository;
+given the repo id instead, Primus fetches only the repository's JSON config
+files. As for FLUX.3, run the prepare hook once on a fresh image so the
+Qwen-Image-2.1 diffusers is installed:
+
+```bash
+PYTHONPATH=. python3 runner/helpers/hooks/train/pretrain/automodel/prepare.py \
+    --primus_path . --data_path ./data \
+    --config examples/automodel/configs/MI355X/diffusion/qwen_image_21-synthetic.yaml
+python tools/automodel/make_qwen_image_21_config_dir.py --out <config_dir>
+```
+
+Then launch with `model.pretrained_model_name_or_path=<config_dir>`. Training uses
+AutoModel's `qwen_image_21` adapter unchanged, on synthetic latents and
+right-padded text features with a mask. `--overrides '{"num_layers": 4}'` writes
+a smaller model for a single-GPU smoke run. An override of `context_in_dim` or
+`in_channels` also needs `data.dataloader.text_dim` or `data.dataloader.in_channels`
+set to match, or the run fails at its first forward.
+
+The adapter runs one transformer call per sample, trimmed to that sample's
+prompt, so a step makes `local_batch_size` forward calls per block, and with
+`fsdp.reshard_after_forward: true` each call all-gathers every block again. With
+activation checkpointing on and `local_batch_size` above 1, that setting does not
+lower peak memory either; it does at `local_batch_size` 1.
+`data.dataloader.min_text_seq_len` gives the synthetic prompts varying lengths.
+Setting it together with `fsdp.enable_compile: true` and whole-block
+checkpointing fails at the first backward, so keep it unset when compiling. Attention runs on PyTorch SDPA:
+diffusers' block-causal attention dispatches with no backend in training, so
+`model.attention_backend` and the Primus-Turbo attention settings do not apply.
+Context parallelism is not available (`fsdp.cp_size` must stay 1).
