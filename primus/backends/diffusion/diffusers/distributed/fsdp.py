@@ -20,9 +20,10 @@ gather; ``true`` = every unit including the root) and gradients reduce in fp32. 
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.distributed import sdma_all_gather
 from primus.backends.diffusion.diffusers.distributed.ddp import (
     FSDP_SHARDINGS,
     sharding_from_options,
@@ -163,12 +164,19 @@ def apply_fsdp(
     reduce_dtype: str = "float32",
     reshard_root_after_forward: Optional[bool] = None,
     no_reshard_units: frozenset = frozenset(),
+    all_gather_backend: str = "nccl",
+    sdma_modules: Sequence[str] = (),
 ) -> Any:
-    """``fully_shard`` each wrap unit, then the root, over ``pmesh.fsdp_mesh`` (HSDP when dp_replicate > 1)."""
+    """``fully_shard`` each wrap unit, then the root, over ``pmesh.fsdp_mesh`` (HSDP when dp_replicate > 1).
+
+    ``all_gather_backend="rccl_sdma"`` gives the wrap units named by ``sdma_modules`` (module-path prefixes under the
+    model) the copy-engine all-gather (``distributed/sdma_all_gather.py``); the root and the other units keep the kernel
+    gather. The default ``nccl`` leaves the FSDP calls unchanged."""
     import torch
     from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 
     mode = bf16_gather_mode(bf16_all_gather)
+    sdma_all_gather.validate_options(all_gather_backend, tuple(sdma_modules))
 
     def make_policy(bf16: bool):
         return MixedPrecisionPolicy(
@@ -200,6 +208,7 @@ def apply_fsdp(
             if id(inner) in kept:
                 kept.discard(id(inner))
                 kept.add(id(module))
+    sharded_units = []
     for module in reversed(list(model.modules())):  # children first, so a nested unit keeps its own params
         if id(module) in wrapped:
             fully_shard(
@@ -208,6 +217,7 @@ def apply_fsdp(
                 mp_policy=block_policy,
                 reshard_after_forward=False if id(module) in kept else reshard_after_forward,
             )
+            sharded_units.append(module)
     # the root is the base model: a PEFT wrapper forwards ``predict`` to it, bypassing the wrapper's own hooks
     root = model.get_base_model() if hasattr(model, "get_base_model") else model
     fully_shard(
@@ -218,6 +228,12 @@ def apply_fsdp(
             reshard_after_forward if reshard_root_after_forward is None else reshard_root_after_forward
         ),
     )
+    if all_gather_backend == "rccl_sdma":
+        # after every fully_shard (a unit's parameter groups exist), before the first forward; the names are the
+        # units' dotted names under the root, in model order (the same on every rank: the twin groups are collective)
+        ids = {id(m) for m in sharded_units}
+        named_units = [(n, m) for n, m in root.named_modules() if id(m) in ids]
+        sdma_all_gather.attach(sdma_all_gather.select_units(named_units, tuple(sdma_modules)))
     if pmesh.dims.cp > 1:
         # the reduce group includes the CP ranks, whose gradients are partial sums over sequence shards:
         # sum over them, mean over data-parallel ranks, i.e. divide by the data-parallel size only. Without
@@ -252,7 +268,13 @@ class FsdpBuildHook:
         if not applies:
             ignored = [
                 k
-                for k in ("reduce_dtype", "reshard_root_after_forward", "no_reshard_units")
+                for k in (
+                    "reduce_dtype",
+                    "reshard_root_after_forward",
+                    "no_reshard_units",
+                    "all_gather_backend",
+                    "sdma_modules",
+                )
                 if options.explicit(f"primus_diffusion_parallel.{k}")
             ]
             if ignored:
@@ -289,4 +311,6 @@ class FsdpBuildHook:
                 False if zero2 else options.flag("primus_diffusion_parallel.reshard_root_after_forward", None)
             ),
             no_reshard_units=no_reshard,
+            all_gather_backend=sdma_all_gather.all_gather_backend_from_options(),
+            sdma_modules=sdma_all_gather.sdma_modules_from_options(),
         )

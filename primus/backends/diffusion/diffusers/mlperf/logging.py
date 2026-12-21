@@ -16,9 +16,12 @@ linears, the attention and the communication is **derived** from the run's optio
 * linear: ``primus_diffusion_precision.linear`` (``bf16`` -> ``bfloat16``, ``fp8`` and ``mxfp8`` -> ``fp8``,
   ``mxfp4`` -> ``mxfp4``);
 * attention: ``fp8`` for ``primus_diffusion_attention.backend: fp8``, else ``bfloat16``;
-* communication: the lower of the parameter all-gather dtype (bfloat16 with ``primus_diffusion_parallel.bf16_all_gather``,
-  else the module's own parameter dtype) and the gradient reduce dtype (float32). Options the derivation does not know
-  are refused (:func:`check_understood`).
+* communication: the lowest of the parameter all-gather dtype (bfloat16 with ``primus_diffusion_parallel.bf16_all_gather``,
+  else the module's own parameter dtype), the gradient reduce dtype (``primus_diffusion_parallel.reduce_dtype``, float32 by
+  default) and, with ``primus_diffusion_precision.mxfp6_prequant_gather``, the payload of the pre-quantized gather: the
+  gathered weights are the MXFP6 forward packs and the MXFP4 gradient packs (the key needs ``mxfp6_backward: mxfp4``), so
+  the lowest precision on the wire is ``mxfp4``. Options the derivation does not know are refused
+  (:func:`check_understood`).
 """
 
 from __future__ import annotations
@@ -45,16 +48,22 @@ UNDERSTOOD_KEYS = {
     "primus_diffusion_parallel": {
         "activation_checkpointing", "reshard_after_forward", "bf16_all_gather",
         "reshard_root_after_forward", "no_reshard_units",
+        # transport of the same parameter bytes (RCCL copy-engine all-gather): no value is rounded differently
+        "all_gather_backend", "sdma_modules",
+        # which tensors are replicated or partitioned, not their dtype: the gather and reduce dtypes are derived below
+        "sharding",
+        # the gradient reduce-scatter dtype, read by the derivation
+        "reduce_dtype",
     },
     "primus_diffusion_precision": {
         "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp6_backward", "mxfp6_backend", "mxfp4_gradient_sr", "mxfp4_preshuffle",
         "mxfp4_sensitive_layers", "mxfp4_sensitive_start", "mxfp4_sensitive_end", "mxfp4_sensitive_precision",
+        # the weights are gathered as MXFP6 / MXFP4 packs: accounted for in the ``comm`` derivation
+        "mxfp6_prequant_gather",
     },
     "primus_diffusion_attention": {"backend", "deterministic"},
 }  # fmt: skip
-_RANK = {"fp32": 1, "bfloat16": 0}  # lower = lower precision
-#: gradients are reduce-scattered in float32 (``distributed/fsdp.py``: ``reduce_dtype=torch.float32``, not an option)
-REDUCE_DTYPE = "fp32"
+_RANK = {"fp32": 3, "bfloat16": 2, "mxfp6": 1, "mxfp4": 0}  # lower = lower precision
 
 
 def check_understood(sections: Mapping[str, Mapping[str, Any]]) -> None:
@@ -75,19 +84,33 @@ def derived_precisions(
     bf16_all_gather: bool,
     param_dtype: str = "float32",
     mxfp6_backward: str = "mxfp6",
+    mxfp6_prequant_gather: bool = False,
+    reduce_dtype: str = "float32",
 ) -> Dict[str, str]:
     """``{"linear", "attn", "comm"}`` lowest numerical precisions (see the module docstring); checked against the enum.
 
-    ``comm`` is the lower of the parameter all-gather dtype (bfloat16 with ``bf16_all_gather`` true or ``blocks``, else the module's own
-    parameter dtype ``param_dtype``) and the gradient reduce dtype. An ``mxfp6`` linear with ``mxfp6_backward: mxfp4``
-    runs MXFP4 GEMMs in its backward, so its lowest linear precision is ``mxfp4``."""
+    ``comm`` is the lowest of the parameter all-gather dtype (bfloat16 with ``bf16_all_gather`` true or ``blocks``, else the module's own
+    parameter dtype ``param_dtype``), the gradient reduce dtype ``reduce_dtype`` and, with ``mxfp6_prequant_gather``, the
+    payload of the pre-quantized gather (``mxfp4``: it carries the MXFP4 gradient pack). An ``mxfp6`` linear with
+    ``mxfp6_backward: mxfp4`` runs MXFP4 GEMMs in its backward, so its lowest linear precision is ``mxfp4``.
+    """
     if precision_linear not in _LINEAR:
         raise ValueError(f"unknown primus_diffusion_precision.linear {precision_linear!r}")
     if param_dtype not in _DTYPE:
         raise ValueError(
             f"the parameter dtype {param_dtype!r} has no known disclosure value ({sorted(_DTYPE)})"
         )
-    gather = "bfloat16" if bf16_all_gather else _DTYPE[param_dtype]
+    if reduce_dtype not in _DTYPE:
+        raise ValueError(
+            f"the reduce dtype {reduce_dtype!r} has no known disclosure value ({sorted(_DTYPE)})"
+        )
+    if mxfp6_prequant_gather and precision_linear != "mxfp6":
+        raise ValueError(
+            "mxfp6_prequant_gather gathers MXFP6 packs: it needs primus_diffusion_precision.linear: mxfp6"
+        )
+    wire = ["bfloat16" if bf16_all_gather else _DTYPE[param_dtype], _DTYPE[reduce_dtype]]
+    if mxfp6_prequant_gather:
+        wire.append("mxfp4")
     out = {
         "linear": (
             "mxfp4"
@@ -95,7 +118,7 @@ def derived_precisions(
             else _LINEAR[precision_linear]
         ),
         "attn": "fp8" if attention_backend == "fp8" else "bfloat16",
-        "comm": min((gather, REDUCE_DTYPE), key=_RANK.__getitem__),
+        "comm": min(wire, key=_RANK.__getitem__),
     }
     bad = {k: v for k, v in out.items() if v not in ALLOWED_NUMERICAL_PRECISIONS}
     if bad:
