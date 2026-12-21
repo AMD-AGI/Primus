@@ -19,8 +19,9 @@ linears, the attention and the communication is **derived** from the run's optio
 * communication: the lowest of the parameter all-gather dtype (bfloat16 with ``primus_diffusion_parallel.bf16_all_gather``,
   else the module's own parameter dtype), the gradient reduce dtype (``primus_diffusion_parallel.reduce_dtype``, float32 by
   default) and, with ``primus_diffusion_precision.mxfp6_prequant_gather``, the payload of the pre-quantized gather: the
-  gathered weights are the MXFP6 forward packs and the MXFP4 gradient packs (the key needs ``mxfp6_backward: mxfp4``), so
-  the lowest precision on the wire is ``mxfp4``. Options the derivation does not know are refused
+  gathered weights are the MXFP6 forward packs and the MXFP4 gradient packs (the key needs ``mxfp6_backward: mxfp4``), or,
+  with ``mxfp6_fprop_weight: mxfp4``, the MXFP4 forward packs and the MXFP4 gradient packs, so the lowest precision on the wire
+  is ``mxfp4`` either way. Options the derivation does not know are refused
   (:func:`check_understood`).
 """
 
@@ -62,6 +63,8 @@ UNDERSTOOD_KEYS = {
         "mxfp4_sensitive_layers", "mxfp4_sensitive_start", "mxfp4_sensitive_end", "mxfp4_sensitive_precision",
         # the weights are gathered as MXFP6 / MXFP4 packs: accounted for in the ``comm`` derivation
         "mxfp6_prequant_gather",
+        # the A6W4 gather's payload format (uint8 views or bf16 views of the same shard bits): no value is rounded differently
+        "mxfp6_prequant_gather_one_pass_copy_out",
     },
     "primus_diffusion_attention": {"backend", "deterministic"},
 }  # fmt: skip
