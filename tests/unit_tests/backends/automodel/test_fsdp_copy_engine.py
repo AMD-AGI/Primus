@@ -11,9 +11,11 @@ WHAT THESE ARE DEFENDING:
   The copy-engine all-gather and reduce-scatter must refuse to install without the kernel and the
   environment RCCL reads at start-up, and read their module prefixes as written. Both hook FSDP2's
   internals, so their patches must also decline on runs that shard with DDP or Megatron-FSDP, where
-  they would do nothing while logging that they are installed. Where a symmetric-memory rendezvous
-  fails (torch 2.14 on ROCm), they must leave every unit on RCCL's kernels rather than fail at the
-  first all-gather. The collectives themselves need several GPUs and are not run here.
+  they would do nothing while logging that they are installed. They must refuse torch 2.14, where
+  FSDP2's backward all-gathers hang. Where a symmetric-memory rendezvous fails (torch's legacy
+  ProcessGroupNCCL on ROCm), they must leave every unit on RCCL's kernels rather than fail at the
+  first all-gather, and name the engine that works. The collectives themselves need several GPUs
+  and are not run here.
 """
 
 import importlib
@@ -96,6 +98,44 @@ class TestCopyEngineHelpers:
 
         monkeypatch.setattr(ce_all_gather.platform, "release", lambda: release)
         assert ce_all_gather.kernel_supported() is ok
+
+    @pytest.mark.parametrize(
+        "version,ok",
+        [
+            ("2.14.0+rocm10.1.0", False),
+            ("2.15.0a0+git1234567", False),
+            ("2.15.0+rocm10.3.0rc0", True),
+            ("2.16.0a0+rocm10.3.0a20261111", True),
+        ],
+    )
+    def test_torch_supported(self, monkeypatch, version, ok):
+        import torch
+
+        from primus.backends.automodel.distributed import ce_all_gather
+
+        monkeypatch.setattr(torch, "__version__", version)
+        assert ce_all_gather.torch_supported() is ok
+
+    @pytest.mark.parametrize("engine,names_fix", [("ProcessGroupNCCL", True), ("ProcessGroupNCCL2", False)])
+    def test_legacy_engine_hint(self, engine, names_fix):
+        from primus.backends.automodel.distributed import ce_all_gather
+
+        group = SimpleNamespace(_get_backend=lambda device: type(engine, (), {})())
+        assert ("TORCH_DIST_USE_NCCL2=1" in ce_all_gather.legacy_engine_hint(group)) is names_fix
+        assert ce_all_gather.legacy_engine_hint(_Group()) == ""
+
+
+class TestCopyEngineInstall:
+    @pytest.mark.parametrize("module_name", ["ce_all_gather", "ce_reduce_scatter"])
+    def test_declines_on_torch_2_14(self, module_name, monkeypatch):
+        import torch
+
+        from primus.backends.automodel.distributed import ce_all_gather
+
+        module = importlib.import_module(f"primus.backends.automodel.distributed.{module_name}")
+        monkeypatch.setattr(ce_all_gather, "kernel_supported", lambda: True)
+        monkeypatch.setattr(torch, "__version__", "2.14.0+rocm10.1.0")
+        assert module.install() is False
 
 
 class _Group:

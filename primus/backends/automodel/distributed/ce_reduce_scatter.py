@@ -32,12 +32,13 @@ WHAT:
   and logs the largest relative difference, to validate the path on a new system or RCCL version.
 
 REQUIRES:
-  The same as ``distributed/ce_all_gather.py``: Linux >= 6.8, an RCCL with copy-engine collectives and
-  ``NCCL_CTA_POLICY=2`` and ``NCCL_CUMEM_ENABLE=1`` in every rank's environment before NCCL
-  initializes, and a torch whose NCCL symmetric memory can rendezvous on ROCm (checked at the
-  first forward); without them the patch is not applied. RCCL's copy-engine path segfaults when it
-  is called on the default stream; FSDP2 issues its reduce-scatters on its own stream. Memory:
-  the staging buffer, the size of the largest unit's gradients.
+  The same as ``distributed/ce_all_gather.py``: Linux >= 6.8, torch >= 2.15, an RCCL with copy-engine
+  collectives, ``NCCL_CTA_POLICY=2`` and ``NCCL_CUMEM_ENABLE=1`` in every rank's environment before
+  NCCL initializes, and a process-group engine whose communicator NCCL symmetric memory can find
+  (``TORCH_DIST_USE_NCCL2=1`` on torch 2.15; checked at the first forward); without them the patch
+  is not applied. RCCL's copy-engine path segfaults when it is called on the default stream;
+  FSDP2 issues its reduce-scatters on its own stream. Memory: the staging buffer, the size of the
+  largest unit's gradients.
 
 NUMERICS:
   The mean adds the copies in FP32 and rounds to BF16 once, where RCCL's ring rounds after each
@@ -155,10 +156,10 @@ def _attach(root_state, prefixes: list[str]) -> None:
         error = ce_all_gather.rendezvous_error(group)
         if error:
             logger.warning(
-                "[PrimusCEReduceScatter] NCCL symmetric memory cannot rendezvous on group %s with this torch "
-                "(%s); not applied.",
+                "[PrimusCEReduceScatter] NCCL symmetric memory cannot rendezvous on group %s (%s); not applied.%s",
                 group.group_name,
                 error,
+                ce_all_gather.legacy_engine_hint(group),
             )
             return
     for _, module, group in units:
@@ -181,6 +182,15 @@ def install() -> bool:
         logger.warning(
             "[PrimusCEReduceScatter] Linux %s: RCCL's copy-engine path needs kernel 6.8 or newer; not applied.",
             platform.release(),
+        )
+        return False
+    if not ce_all_gather.torch_supported():
+        import torch
+
+        logger.warning(
+            "[PrimusCEReduceScatter] torch %s: needs torch %s or newer; not applied.",
+            torch.__version__,
+            ".".join(map(str, ce_all_gather.MIN_TORCH)),
         )
         return False
     wrong = ce_all_gather.missing_env()

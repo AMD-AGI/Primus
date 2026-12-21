@@ -19,14 +19,16 @@ WHAT:
   exit, because destroying them after the communicators aborts the process.
 
 REQUIRES:
-  Linux >= 6.8 (RCCL's cuMem path hangs on older kernels), an RCCL with copy-engine collectives,
-  and ``NCCL_CTA_POLICY=2`` and ``NCCL_CUMEM_ENABLE=1`` in every rank's environment before NCCL
-  initializes (Primus's runner exports them with ``FSDP_ALL_GATHER_BACKEND=rccl_sdma``); without
-  them the patch is not applied. RCCL's copy-engine path segfaults when it is called on the
-  default stream; FSDP2 issues its all-gathers on its own stream. It also needs a torch whose
-  NCCL symmetric memory can rendezvous on ROCm, which torch 2.14's cannot (its ProcessGroupNCCL
-  publishes no communicator for it there); one rendezvous at the first forward checks, and the
-  patch is not applied when it fails.
+  Linux >= 6.8 (RCCL's cuMem path hangs on older kernels), torch >= 2.15 (on 2.14, FSDP2's
+  backward all-gathers hang in the symmetric-memory rendezvous), an RCCL with copy-engine
+  collectives, and ``NCCL_CTA_POLICY=2`` and ``NCCL_CUMEM_ENABLE=1`` in every rank's environment
+  before NCCL initializes (Primus's runner exports them with ``FSDP_ALL_GATHER_BACKEND=rccl_sdma``);
+  without them the patch is not applied. RCCL's copy-engine path segfaults when it is called on
+  the default stream; FSDP2 issues its all-gathers on its own stream. NCCL symmetric memory must
+  also find the group's communicator: torch's nccl2 engine publishes it, but the legacy
+  ProcessGroupNCCL does not on ROCm in torch 2.15, so there ``TORCH_DIST_USE_NCCL2=1`` is needed
+  (the Primus images set 0). One rendezvous at the first forward checks, and the patch is not
+  applied when it fails.
 
 NUMERICS:
   An all-gather copies bytes, so results are unchanged bit for bit.
@@ -53,6 +55,7 @@ _SECTION = "primus_perf"
 _ATTACHED_ATTR = "_primus_ce_all_gather"
 # Read once at install; set by the runner before NCCL initializes, not settings.
 REQUIRED_ENV = {"NCCL_CTA_POLICY": "2", "NCCL_CUMEM_ENABLE": "1"}
+MIN_TORCH = (2, 15)
 _installed = False
 # The checks' buffers stay allocated: the pool would otherwise hand their blocks out again.
 _check_buffers: list = []
@@ -66,6 +69,14 @@ def kernel_supported() -> bool:
     """Whether the Linux kernel is new enough for RCCL's copy-engine path."""
     m = re.match(r"(\d+)\.(\d+)", platform.release())
     return bool(m) and (int(m.group(1)), int(m.group(2))) >= (6, 8)
+
+
+def torch_supported() -> bool:
+    """Whether torch is new enough: on 2.14, FSDP2's backward all-gathers hang in the rendezvous."""
+    import torch
+    from torch.torch_version import TorchVersion
+
+    return TorchVersion(torch.__version__) >= MIN_TORCH
 
 
 def missing_env() -> list[str]:
@@ -84,8 +95,9 @@ def pin_symm_mem_pools() -> None:
 def rendezvous_error(group) -> str | None:
     """Why a buffer from the NCCL symmetric-memory pool cannot be rendezvoused on ``group``, or None.
 
-    Call after ``symm_mem.set_backend("NCCL")`` and a collective on ``group``, on every rank: torch
-    2.14 on ROCm fails the communicator lookup on every rank alike, before exchanging anything.
+    Call after ``symm_mem.set_backend("NCCL")`` and a collective on ``group``, on every rank: a
+    communicator the engine never published fails the lookup on every rank alike, before
+    exchanging anything.
     """
     import torch
     from torch.distributed import _symmetric_memory as symm_mem
@@ -99,6 +111,23 @@ def rendezvous_error(group) -> str | None:
         return str(exc).strip().splitlines()[0]
     _check_buffers.append(buf)
     return None
+
+
+def legacy_engine_hint(group) -> str:
+    """What to change when ``group`` runs on torch's legacy ProcessGroupNCCL, for the decline message."""
+    import torch
+
+    try:
+        engine = type(group._get_backend(torch.device("cuda"))).__name__
+    except (AttributeError, RuntimeError):
+        return ""
+    if engine != "ProcessGroupNCCL":
+        return ""
+    return (
+        " The group runs on torch's legacy ProcessGroupNCCL, which publishes no communicator to NCCL"
+        " symmetric memory on ROCm in torch 2.15; TORCH_DIST_USE_NCCL2=1 selects torch's nccl2 engine,"
+        " which does."
+    )
 
 
 def module_prefixes(value: str) -> list[str]:
@@ -131,10 +160,10 @@ def _attach(root_state, prefixes: list[str]) -> None:
         error = rendezvous_error(group)
         if error:
             logger.warning(
-                "[PrimusCEAllGather] NCCL symmetric memory cannot rendezvous on group %s with this torch (%s); "
-                "not applied.",
+                "[PrimusCEAllGather] NCCL symmetric memory cannot rendezvous on group %s (%s); not applied.%s",
                 group.group_name,
                 error,
+                legacy_engine_hint(group),
             )
             return
     for _, module, group in units:
@@ -157,6 +186,15 @@ def install() -> bool:
         logger.warning(
             "[PrimusCEAllGather] Linux %s: RCCL's copy-engine path needs kernel 6.8 or newer; not applied.",
             platform.release(),
+        )
+        return False
+    if not torch_supported():
+        import torch
+
+        logger.warning(
+            "[PrimusCEAllGather] torch %s: needs torch %s or newer; not applied.",
+            torch.__version__,
+            ".".join(map(str, MIN_TORCH)),
         )
         return False
     wrong = missing_env()
