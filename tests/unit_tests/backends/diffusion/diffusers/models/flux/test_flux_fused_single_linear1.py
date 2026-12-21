@@ -1,0 +1,648 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+# requires-diffusers
+
+"""``primus_diffusion_flux.fused_linear1``: each single block's ``to_qkv`` and ``proj_mlp`` as ONE ``linear1`` parameter run by one Turbo
+``linear_act_fp6``, CPU, tiny 256-aligned Flux, a fake Primus-Turbo (``fixtures/fake_fp6_turbo.py``: contract-level ``linear_act_fp6``
+and the pending form of ``mlp_proj_fp6``, an exact ``gemm_fp6``) and the reference ``dit_qk_norm_rope`` of
+``test_flux_fused_qk_norm_rope``.
+
+Defended: the key is declared and off by default; every refusal (keys it needs, recipe, LoRA, parallelism axes) with its message; which blocks are bound, that ``linear1`` holds exactly the rows of ``to_qkv`` then
+``proj_mlp`` (bitwise) and that ``proj_out`` stays whole; the export (``export_splits`` maps ``linear1`` back to the stock names, the
+state dict round-trips bitwise) and the resume guard; that the bound model equals the unfused ``fused_single_mlp`` model in output and
+every gradient; that the op gets the right operands (padded tokens, ONE weight, the MLP bias as the activation's, the q/k/v columns read
+in place by the rope op with ITS bias, the ``main_grad`` arguments only when the flags are set); the per-call fallbacks (one ``linear1``
+call, split); and the compositions with ``fused_single_act_pack``, ``fused_bias_colsum``, ``fused_ln_modulate_bwd``,
+``joint_single_stream`` and ``fused_gated_residual``. The real kernels are checked on a GPU, not here.
+"""
+
+import sys
+import types
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("diffusers")
+
+from primus.backends.diffusion.diffusers import (  # noqa: E402
+    components,
+    models,
+    options,
+)
+from primus.backends.diffusion.diffusers.models.flux import (  # noqa: E402
+    fused_forwards,
+    fused_linear1,
+    fused_qkv,
+    fused_single_mlp,
+)
+from primus.backends.diffusion.diffusers.protocols import extension_points  # noqa: E402
+from primus.backends.diffusion.diffusers.quantization import turbo  # noqa: E402
+from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
+    fake_fp6_turbo as fw,
+)
+from tests.unit_tests.backends.diffusion.diffusers.fixtures.trainer_args import (  # noqa: E402
+    _trainer_args,
+)
+from tests.unit_tests.backends.diffusion.diffusers.models.flux.test_flux_fused_ln_modulate_bwd import (  # noqa: E402
+    OP,
+    SPLIT_OP,
+    install_rows_ops,
+)
+from tests.unit_tests.backends.diffusion.diffusers.models.flux.test_flux_fused_qk_norm_rope import (  # noqa: E402
+    RefOp,
+)
+from tests.unit_tests.backends.diffusion.diffusers.models.flux.test_flux_fused_single_mlp import (  # noqa: E402
+    DIM,
+    FLUX,
+    MLP,
+    MXFP6,
+    PREC,
+    SINGLE,
+    flux,
+    run,
+    singles,
+    stock_named,
+)
+
+KEY = fused_linear1.KEY
+HOOKS = ("projection_fusion", "flux_fused_ops", "quantization", "flux_fused_mlp", "flux_fused_single_mlp")
+BASE = {FLUX: {"fused_qkv": True, "fused_qk_norm_rope": True, "fused_single_mlp": True}}
+ON = {FLUX: {**BASE[FLUX], "fused_linear1": True}}
+ON_PACK = {FLUX: {**ON[FLUX], "fused_single_act_pack": True}}
+ON_COLSUM = {FLUX: {**ON[FLUX], "fused_bias_colsum": True}}
+# the file name sorts after test_flux_fused_ops.py on purpose: the trainer-setup tests below import the trainer, which imports the
+# real Primus-Turbo, and test_flux_fused_ops::test_turbo_shape_predicate_is_used_only_when_exported_publicly must not see it
+QKV = 3 * DIM  # the tiny model's attention width is DIM: to_qkv is [3 * 256, 256]
+N1 = QKV + MLP  # linear1 is [N1, DIM]
+
+
+@pytest.fixture
+def l1_fake(monkeypatch):
+    """The fake Primus-Turbo of ``fake_fp6_turbo`` (exact ``gemm_fp6`` / ``mlp_fp6``, ``mlp_proj_fp6`` with the pending form,
+    ``linear_act_fp6``, ``core.grad_ownership``) plus the reference ``dit_qk_norm_rope``; the per-call CUDA / BF16 guards are
+    lifted. Returns ``(fake module, ops module, rope op)``."""
+    module = fw.install(monkeypatch)
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+    rope = RefOp()
+    ops.dit_qk_norm_rope = rope
+    fused_single_mlp.reset_calls()
+    return module, ops, rope
+
+
+def build(model, **sections):
+    """The five build hooks the key touches, in order (what the trainer runs)."""
+    options.load(sections)
+    models.load_all(strict=True)
+    components.load_all()
+    hooks = sorted((h for h in extension_points.model_build_hooks if h.name in HOOKS), key=lambda h: h.order)
+    assert [h.name for h in hooks] == list(HOOKS)
+    for h in hooks:
+        if h.applies(model, None):
+            h.apply(model, None)
+    return model
+
+
+def unfused(seed):
+    """The same weights with ``fused_single_mlp`` and the q/k/v keys but not ``fused_linear1`` (the reference)."""
+    options.reset_for_tests()
+    return build(flux(seed=seed), **MXFP6, **BASE)
+
+
+def stock_all(model, tensors):
+    """``tensors`` (parameters or gradients by the model's own names) under the stock diffusers names: the halves of a split
+    ``proj_out`` concatenated, the rows of a fused ``to_qkv`` or ``linear1`` split (``export_splits``)."""
+    splits = model.export_splits() or {}
+    out = {}
+    for name, t in stock_named(model, tensors).items():
+        pieces = splits.get(name)
+        if pieces is None:
+            out[name] = t
+        else:
+            out.update(dict(fused_qkv.split_rows(t, pieces)))
+    return out
+
+
+def assert_stock_close(model, got, ref_model, ref, rtol=1e-3, atol=1e-5):
+    stock_m, stock_r = stock_all(model, got), stock_all(ref_model, ref)
+    assert stock_m.keys() == stock_r.keys()
+    for name, g in stock_m.items():
+        torch.testing.assert_close(g, stock_r[name], rtol=rtol, atol=atol, msg=name)
+
+
+# ---- registration, default off -----------------------------------------------------------------------------------------
+
+
+def test_the_key_is_declared_default_off(fresh_options):
+    models.load_all(strict=True)
+    components.load_all()
+    assert fused_linear1.option() is False
+    options.load(ON)
+    assert fused_linear1.option() is True
+    options.validate()  # declared: no "unknown option" failure
+    assert fused_linear1.KEY == "primus_diffusion_flux.fused_linear1"
+
+
+def test_without_the_key_nothing_is_fused_and_proj_out_is_split(fresh_options, l1_fake):
+    fake, _ops, _rope = l1_fake
+    model = build(flux(seed=1), **MXFP6, **BASE)
+    assert not any(fused_linear1.is_bound(b) for b in singles(model))
+    assert all(hasattr(b, "proj_out_attn") and not hasattr(b, "proj_out") for b in singles(model))
+    assert all(hasattr(b, "proj_mlp") and not hasattr(b, "linear1") for b in singles(model))
+    assert not getattr(model, fused_linear1.MODEL_FLAG, False) and model._primus_split_proj_out
+    run(model)
+    assert fake.LINEAR_ACT_CALLS == [] and fake.PROJ_PENDING_CALLS == []
+    assert "flux_fused_linear1" not in model.runtime_state()
+    assert not any("linear1" in name for name in (model.export_splits() or {}))
+
+
+# ---- what the key does -------------------------------------------------------------------------------------------------
+
+
+def test_the_build_holds_the_rows_of_to_qkv_then_proj_mlp_as_one_parameter_in_proj_mlps_slot(
+    fresh_options, l1_fake, monkeypatch
+):
+    ref = unfused(seed=2)
+    options.reset_for_tests()
+    messages = []
+    monkeypatch.setattr(fused_single_mlp, "log", messages.append)
+    model = build(flux(seed=2), **MXFP6, **ON)
+    assert len(messages) == 1 and "fused_linear1" in messages[0] and f"{SINGLE} single blocks" in messages[0]
+    for block, rblock in zip(singles(model), singles(ref)):
+        assert fused_linear1.is_bound(block) and fused_single_mlp.is_bound(block)
+        assert fused_linear1.sizes_of(block) == (QKV, MLP)
+        assert type(block.linear1) is turbo.Float6Linear and type(block.proj_out) is turbo.Float6Linear
+        assert not hasattr(block, "proj_mlp") and not hasattr(block.attn, "to_qkv")
+        assert not hasattr(block, "proj_out_attn")  # proj_out is whole: no split
+        assert block.linear1.weight.shape == (N1, DIM) and block.linear1.bias.shape == (N1,)
+        assert block.proj_out.weight.shape == (DIM, DIM + MLP)
+        # the rows are to_qkv's, then proj_mlp's, bit for bit (the build moves bytes); the class settings are proj_mlp's
+        torch.testing.assert_close(block.linear1.weight[:QKV], rblock.attn.to_qkv.weight, rtol=0, atol=0)
+        torch.testing.assert_close(block.linear1.weight[QKV:], rblock.proj_mlp.weight, rtol=0, atol=0)
+        torch.testing.assert_close(block.linear1.bias[:QKV], rblock.attn.to_qkv.bias, rtol=0, atol=0)
+        torch.testing.assert_close(block.linear1.bias[QKV:], rblock.proj_mlp.bias, rtol=0, atol=0)
+        assert (
+            block.linear1.config is rblock.proj_mlp.config or block.linear1.config == rblock.proj_mlp.config
+        )
+        assert block.linear1.min_tokens == rblock.proj_mlp.min_tokens and block.linear1.eval_bf16 is False
+        # "same place": linear1 takes proj_mlp's slot of the block, ahead of proj_out and the attention
+        names = list(block._modules)
+        assert names.index("linear1") < names.index("proj_out") < names.index("attn")
+    assert getattr(model, fused_linear1.MODEL_FLAG) and not getattr(model, "_primus_split_proj_out", False)
+    assert model.export_merges() is None  # no stock tensor is the concatenation of live ones
+    assert model.runtime_state()["flux_fused_linear1"] is True
+    assert model.has_stock_layout_changes()
+
+
+def test_the_export_maps_linear1_back_to_the_stock_names_and_the_state_round_trips_bitwise(
+    fresh_options, l1_fake
+):
+    ref = unfused(seed=3)
+    ref_state = {k: v.clone() for k, v in ref.stock_state_dict(dict(ref.state_dict())).items()}
+    options.reset_for_tests()
+    model = build(flux(seed=3), **MXFP6, **ON)
+    splits = model.export_splits()
+    for i in range(SINGLE):
+        base = f"single_transformer_blocks.{i}"
+        for kind in ("weight", "bias"):
+            pieces = splits[f"{base}.linear1.{kind}"]
+            assert pieces == [
+                (f"{base}.attn.to_q.{kind}", 0, DIM),
+                (f"{base}.attn.to_k.{kind}", DIM, DIM),
+                (f"{base}.attn.to_v.{kind}", 2 * DIM, DIM),
+                (f"{base}.proj_mlp.{kind}", QKV, MLP),
+            ]
+        assert f"{base}.attn.to_qkv.weight" not in splits  # the folded projection has no entry of its own
+    assert (
+        "transformer_blocks.0.attn.to_qkv.weight" in splits
+    )  # the double blocks' fused projections still do
+    state = model.state_dict()
+    assert "single_transformer_blocks.0.linear1.weight" in state
+    assert not any(".proj_mlp." in k or "single_transformer_blocks.0.attn.to_qkv" in k for k in state)
+    stock = model.stock_state_dict(dict(state))
+    assert stock.keys() == ref_state.keys()
+    assert (
+        "single_transformer_blocks.0.proj_mlp.weight" in stock
+        and "single_transformer_blocks.1.attn.to_k.bias" in stock
+    )
+    for name, value in stock.items():
+        torch.testing.assert_close(value, ref_state[name], rtol=0, atol=0, msg=name)
+
+
+def test_the_bound_model_equals_the_unfused_one_in_output_and_every_gradient(fresh_options, l1_fake):
+    fake, _ops, _rope = l1_fake
+    ref = unfused(seed=4)
+    out_r, grads_r = run(ref)
+    fake.reset()
+    options.reset_for_tests()
+    model = build(flux(seed=4), **MXFP6, **ON)
+    out_m, grads_m = run(model)
+    torch.testing.assert_close(out_m, out_r, rtol=1e-4, atol=1e-5)
+    assert_stock_close(model, grads_m, ref, grads_r)
+    for i in range(
+        SINGLE
+    ):  # linear1's rows and bias all receive a gradient (zero-init hides it in other models)
+        g = grads_m[f"single_transformer_blocks.{i}.linear1.weight"]
+        assert g.shape == (N1, DIM) and g[:QKV].abs().sum() > 0 and g[QKV:].abs().sum() > 0, i
+        bias_g = grads_m[f"single_transformer_blocks.{i}.linear1.bias"]
+        assert (
+            bias_g[:QKV].abs().sum() > 0 and bias_g[QKV:].abs().sum() > 0
+        ), i  # the rope op's and the activation's
+        assert grads_m[f"single_transformer_blocks.{i}.proj_out.weight"].abs().sum() > 0
+    assert grads_m["single_transformer_blocks.0.proj_out.weight"].shape == (DIM, DIM + MLP)
+
+
+def test_the_ops_get_padded_tokens_one_weight_in_place_and_the_activation_pending(fresh_options, l1_fake):
+    fake, _ops, rope = l1_fake
+    model = build(flux(seed=5), **MXFP6, **ON)
+    run(model)
+    block = model.single_transformer_blocks[0]
+    assert (
+        len(fake.LINEAR_ACT_CALLS) == len(fake.PROJ_PENDING_CALLS) == fused_single_mlp.call_count() == SINGLE
+    )
+    first = fake.LINEAR_ACT_CALLS[0]
+    assert first["x"] == (256, DIM) and first["act_features"] == MLP  # 2 x 22 tokens padded to the tile
+    assert first["weight"] == (N1, DIM)  # ONE weight, no concatenation made per call
+    assert first["w_ptr"] == block.linear1.weight.data_ptr()
+    assert first["bias"] == (MLP,)  # the MLP's bias is the activation's; the qkv bias is the rope op's
+    assert (
+        first["config"] is block.linear1.config and first["wgrad_overwrite"] is None and first["fuse"] is None
+    )
+    proj = fake.PROJ_PENDING_CALLS[0]
+    assert proj["x"] == (256, MLP) and proj["o"] == (256, DIM) and proj["w_o"] == (DIM, DIM + MLP)
+    assert proj["w_o_ptr"] == block.proj_out.weight.data_ptr() and proj["b_out"] is None
+    assert proj["config"] is block.linear1.config and proj["merged_act_pack"] is False
+    # the rope op read the q/k/v columns in place: a view with a row stride of the whole width, and linear1's qkv bias
+    single_calls = [c for c in rope.calls if c["txt_qkv"] is None]
+    assert len(single_calls) == SINGLE
+    qkv = single_calls[0]["qkv"]
+    assert qkv.shape == (2, 22, QKV) and qkv.stride() == (22 * N1, N1, 1)
+    bias = single_calls[0]["bias"]
+    assert bias is not None and bias.shape == (QKV,)
+    torch.testing.assert_close(bias, block.linear1.bias[:QKV].detach(), rtol=0, atol=0)
+
+
+def test_the_single_blocks_have_no_gemm_of_their_own_widths_left(fresh_options, l1_fake):
+    """Identity of the call: the only ``gemm_fp6`` calls the key removes are the single blocks' ``to_qkv`` ones (the double blocks'
+    two projections per block keep theirs); the first-linear op is called once per single block."""
+    fake, ops, _rope = l1_fake
+    inner = ops.gemm_fp6
+
+    def counted(seen):
+        def spy(a, b, *args, **kwargs):
+            seen.append(tuple(b.shape))
+            return inner(a, b, *args, **kwargs)
+
+        return spy
+
+    before, after = [], []
+    ops.gemm_fp6 = counted(before)
+    run(unfused(seed=6))
+    options.reset_for_tests()
+    ops.gemm_fp6 = counted(after)
+    run(build(flux(seed=6), **MXFP6, **ON))
+    assert before.count((QKV, DIM)) - after.count((QKV, DIM)) == SINGLE
+    assert len(before) - len(after) == SINGLE  # nothing else changed in the stock GEMM calls
+    assert len(fake.LINEAR_ACT_CALLS) == SINGLE
+
+
+def test_a_call_the_op_does_not_take_is_one_linear1_call_split_and_equals_the_unfused_model(
+    fresh_options, l1_fake, monkeypatch
+):
+    fake, _ops, rope = l1_fake
+    ref = unfused(seed=7)
+    out_r, grads_r = run(ref)
+    fake.reset()
+    rope.calls.clear()  # the unfused reference's calls (to_qkv's bias) are not the fused model's
+    options.reset_for_tests()
+    model = build(flux(seed=7), **MXFP6, **ON)
+    monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: False)
+    out_m, grads_m = run(model)
+    assert fake.LINEAR_ACT_CALLS == [] and fake.PROJ_PENDING_CALLS == []
+    # the rope op got the q/k/v columns of the one linear1 call, bias included (it adds none itself)
+    single_calls = [c for c in rope.calls if c["txt_qkv"] is None]
+    assert len(single_calls) == SINGLE and all(c["bias"] is None for c in single_calls)
+    torch.testing.assert_close(out_m, out_r, rtol=1e-4, atol=1e-5)
+    assert_stock_close(model, grads_m, ref, grads_r)
+
+
+@pytest.mark.parametrize("why", ["not_bf16_cuda", "few_tokens", "eval_bf16"])
+def test_a_call_the_op_does_not_take_says_which_condition_and_carries_the_activation(
+    fresh_options, l1_fake, monkeypatch, why
+):
+    _fake, ops, _rope = l1_fake
+    block = singles(build(flux(seed=8), **MXFP6, **ON))[0]
+    x = torch.randn(2, 22, DIM)
+    if why == "not_bf16_cuda":
+        monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: False)
+    elif why == "few_tokens":
+        block.linear1.min_tokens = 10**6
+    else:
+        block.linear1.eval_bf16, block.training = True, False
+    first = fused_single_mlp._linear1_first(block, ops, x, False)
+    assert first.pending is None and first.qkv_bias is None and first.real == 44
+    assert first.qkv.shape == (2, 22, QKV) and first.act.shape == (2, 22, MLP)
+    with torch.no_grad():
+        y = block.linear1(x)
+        torch.testing.assert_close(first.qkv, y[..., :QKV], rtol=0, atol=0)
+        torch.testing.assert_close(first.act, torch.nn.functional.gelu(y[..., QKV:], approximate="tanh"))
+    assert fused_single_mlp._linear1_proj_out(block, ops, first, torch.randn(2, 22, DIM)) is None
+
+
+def test_the_act_pack_key_reaches_the_consumer_and_the_colsum_key_the_producer(fresh_options, l1_fake):
+    fake, _ops, _rope = l1_fake
+    run(build(flux(seed=9), **MXFP6, **ON_PACK))
+    assert fake.PROJ_PENDING_CALLS and all(c["merged_act_pack"] is True for c in fake.PROJ_PENDING_CALLS)
+
+    fake.reset()
+    options.reset_for_tests()
+    run(build(flux(seed=9), **MXFP6, **ON_COLSUM))
+    assert fake.LINEAR_ACT_CALLS and all(c["triton_colsum"] is True for c in fake.LINEAR_ACT_CALLS)
+    assert all(
+        c["triton_colsum"] is False for c in fake.PROJ_PENDING_CALLS
+    )  # fc1's bias gradient is the producer's
+
+
+# ---- main_grad arguments (flat_fused_wgrad) -----------------------------------------------------------------------------------------
+
+
+def test_the_wgrad_arguments_of_the_two_call_sites_are_none_without_the_flag_and_flags_per_tensor_with_it():
+    from types import SimpleNamespace
+
+    from primus.backends.diffusion.diffusers.quantization import wgrad_args
+
+    def mod(bias=True, fused=True):
+        m = SimpleNamespace(bias=object() if bias else None)
+        setattr(m, wgrad_args.FUSED_WGRAD_FLAG, fused)
+        return m
+
+    assert wgrad_args.linear_act_wgrad_kwargs(mod()) == {
+        "fuse_bgrad_accum_pattern": "megatron",
+        "wgrad_overwrite": (True, False),
+        "bgrad_into_main_grad": False,
+    }
+    assert wgrad_args.linear_act_wgrad_kwargs(mod(bias=False))["wgrad_overwrite"] == (True,)
+    assert (
+        wgrad_args.linear_act_wgrad_kwargs(mod(fused=False)) == {}
+    )  # a recipe with no main_grad path passes none
+    assert wgrad_args.mlp_proj_pending_wgrad_kwargs(mod()) == {
+        "fuse_bgrad_accum_pattern": "megatron",
+        "wgrad_overwrite": (False, False, True, False),
+        "bgrad_into_main_grad": False,
+    }
+    assert wgrad_args.mlp_proj_pending_wgrad_kwargs(mod(fused=False)) == {}
+
+
+# ---- refusals ----------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("missing", ["fused_single_mlp", "fused_qkv", "fused_qk_norm_rope"])
+def test_a_missing_required_key_is_refused_naming_it(fresh_options, missing):
+    flux_keys = {**ON[FLUX], missing: False}
+    options.load({**MXFP6, FLUX: flux_keys})
+    with pytest.raises(ValueError, match=rf"{KEY} needs {FLUX}\.{missing} .*also turn on {FLUX}\.{missing}"):
+        fused_linear1.check_options()
+
+
+def test_the_precision_must_be_mxfp6(fresh_options):
+    options.load(ON)  # no primus_diffusion_precision section: bf16
+    with pytest.raises(ValueError, match=rf"{KEY} needs {PREC}\.linear: mxfp6 \(got bf16\)"):
+        fused_linear1.check_options()
+    options.reset_for_tests()
+    options.load({**MXFP6, **ON})
+    fused_linear1.check_options()  # the complete set passes, with no gather and with either recipe: the config is the precision's
+    options.reset_for_tests()
+    options.load({PREC: {**MXFP6[PREC], "mxfp6_prequant_gather": True}, **ON})
+    fused_linear1.check_options()
+
+
+def _until_single(model):
+    """The hooks before the single-block one (options already loaded)."""
+    models.load_all(strict=True)
+    components.load_all()
+    for h in sorted(
+        (h for h in extension_points.model_build_hooks if h.name in HOOKS[:-1]), key=lambda h: h.order
+    ):
+        if h.applies(model, None):
+            h.apply(model, None)
+    return model
+
+
+def test_a_block_with_mixed_configs_or_a_to_qkv_that_is_not_an_mxfp6_linear_is_refused(
+    fresh_options, l1_fake
+):
+    from tests.unit_tests.backends.diffusion.diffusers.quantization import (
+        test_mxfp6_precision as mx,
+    )
+
+    options.load({**MXFP6, **ON})
+    model = _until_single(flux(seed=11))
+    block = model.single_transformer_blocks[0]
+    fused_linear1.check_block(
+        "single_transformer_blocks[0]", block
+    )  # the unbuilt block of a good model passes
+    qkv = block.attn.to_qkv
+    other = types.SimpleNamespace(**vars(block.proj_mlp.config), fprop_weight_format=mx.Format.E2M1_X2)
+    qkv.config = other
+    with pytest.raises(ValueError, match="different MXFP6 configs"):
+        fused_linear1.check_block("single_transformer_blocks[0]", block)
+    qkv.config = block.proj_mlp.config
+    block.attn.to_qkv = torch.nn.Linear(DIM, QKV)
+    with pytest.raises(ValueError, match="to_qkv is Linear, not an MXFP6 linear"):
+        fused_linear1.check_block("blk", block)
+    block.attn.to_qkv = qkv
+    qkv.weight.requires_grad_(False)
+    with pytest.raises(ValueError, match="to_qkv is frozen"):
+        fused_linear1.check_block("blk", block)
+    qkv.weight.requires_grad_(True)
+    qkv.bias = None
+    with pytest.raises(ValueError, match="differ in having a bias"):
+        fused_linear1.check_block("blk", block)
+
+
+def test_lora_is_refused_by_the_hook_and_by_trainer_setup(fresh_options, l1_fake):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    options.load({**MXFP6, **ON})
+    model = _until_single(flux(seed=12))
+    options.reset_for_tests()
+    options.load({**MXFP6, **ON, "primus_diffusion_lora": {"rank": 4}})
+    with pytest.raises(ValueError, match=f"{KEY} is not supported with LoRA"):
+        fused_single_mlp.FusedSingleMlpBuildHook().apply(model, None)
+    options.reset_for_tests()
+    options.load({FLUX: {"fused_linear1": True}, "primus_diffusion_lora": {"rank": 4}})
+    with pytest.raises(ValueError, match=f"{KEY} is not supported with LoRA"):
+        DiffusersTrainer._validate_run_options(_trainer_args())
+
+
+def test_trainer_setup_refuses_context_tensor_pipeline_parallelism_and_checks_the_key_set(fresh_options):
+    from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
+
+    options.load({FLUX: {"fused_linear1": True}})  # alone, so that this key's own refusal is the one raised
+    with pytest.raises(ValueError, match=f"{KEY} is not supported with context parallelism"):
+        DiffusersTrainer._validate_run_options(_trainer_args(sp_size=2))
+    for axis, name in (("tp_size", "tensor"), ("pp_size", "pipeline")):
+        with pytest.raises(ValueError, match=f"{KEY} is not supported with {name} parallelism"):
+            DiffusersTrainer._validate_run_options(_trainer_args(**{axis: 2}))
+    options.reset_for_tests()
+    options.load({**MXFP6, **ON})
+    DiffusersTrainer._validate_run_options(_trainer_args())  # the complete key set passes the default layout
+    options.reset_for_tests()
+    options.load({FLUX: {"fused_linear1": True}})  # nothing it needs
+    with pytest.raises(ValueError, match=f"{KEY} needs {FLUX}.fused_single_mlp"):
+        DiffusersTrainer._validate_run_options(_trainer_args())
+
+
+def test_the_build_hook_alone_with_the_key_is_an_error_not_a_silent_no_op(fresh_options):
+    options.load({**MXFP6, FLUX: {"fused_linear1": True}})
+    assert fused_single_mlp.FusedSingleMlpBuildHook().applies(None, None) is True
+    with pytest.raises(ValueError, match=f"{KEY} needs {FLUX}.fused_single_mlp"):
+        fused_single_mlp.FusedSingleMlpBuildHook().apply(None, None)
+
+
+# ---- resume guard --------------------------------------------------------------------------------------------------------
+
+
+def test_resume_across_the_key_is_refused_both_ways_and_names_it(fresh_options, l1_fake):
+    on = build(flux(seed=13), **MXFP6, **ON)
+    saved_on = dict(on.runtime_state())
+    options.reset_for_tests()
+    off = build(flux(seed=13), **MXFP6, **BASE)
+    saved_off = dict(off.runtime_state())
+    assert "flux_fused_linear1" in saved_on and "flux_fused_linear1" not in saved_off
+    on.check_resume_state(saved_on)
+    off.check_resume_state(saved_off)
+    with pytest.raises(ValueError, match="fused_linear1=false, this run has true") as err:
+        on.check_resume_state(saved_off)
+    assert "parameter names" in str(err.value)
+    with pytest.raises(ValueError, match="fused_linear1=true, this run has false"):
+        off.check_resume_state(saved_on)
+
+
+# ---- compositions ------------------------------------------------------------------------------------------------------
+
+LN_HOOKS = HOOKS  # flux_fused_ops binds the double blocks' norms and the q/k norm and RoPE processors
+ON_LN = {FLUX: {**ON[FLUX], "fused_ln_modulate_bwd": True}}
+BASE_LN = {FLUX: {**BASE[FLUX], "fused_ln_modulate_bwd": True}}
+DUAL = 2  # double blocks of the tiny model
+
+
+@pytest.fixture
+def ln_stack(monkeypatch, l1_fake):
+    """``l1_fake`` plus the fake ``adaln_modulate_bsh_rows_alias`` / ``adaln_modulate_bsh_rows_split`` of ``fused_ln_modulate_bwd``'s
+    tests. Returns ``(fake, ops, rope, calls)``.
+    """
+    from collections import Counter
+
+    fake, ops, rope = l1_fake
+    monkeypatch.setattr(fused_forwards, "_bf16_cuda", lambda x: True)
+    calls = Counter()
+    install_rows_ops(monkeypatch, calls)
+    return fake, ops, rope, calls
+
+
+def test_fused_ln_modulate_bwd_gives_the_single_block_one_alias(fresh_options, ln_stack):
+    """One consumer of the modulated stream: no ``adaln_modulate_bsh_rows_split`` for the single blocks (the double blocks' norms
+    are the alias op's anyway); the model equals the unfused one."""
+    fake, _ops, _rope, calls = ln_stack
+    ref = build(flux(seed=12), **MXFP6, **BASE_LN)
+    out_r, grads_r = run(ref)
+    assert calls[SPLIT_OP] == SINGLE  # without linear1 the single blocks take the two-alias split
+    calls.clear()
+    options.reset_for_tests()
+    model = build(flux(seed=12), **MXFP6, **ON_LN)
+    out_m, grads_m = run(model)
+    assert calls[SPLIT_OP] == 0
+    assert calls[OP] == 4 * DUAL + SINGLE  # the double blocks' four norms each, one per single block
+    assert len(fake.LINEAR_ACT_CALLS) == SINGLE
+    torch.testing.assert_close(out_m, out_r, rtol=1e-4, atol=1e-5)
+    assert_stock_close(model, grads_m, ref, grads_r)
+
+
+JOINT_HOOKS = HOOKS + ("flux_joint_single_stream",)
+
+
+def test_joint_single_stream_composes_with_the_fused_first_linear(fresh_options, l1_fake):
+    """``joint_single_stream`` (a mode of the same bound forward: ``encoder_hidden_states=None``) with the key on equals the same stream
+    without it, and every single block still ran the producer / consumer pair."""
+    fake, _ops, _rope = l1_fake
+    joint = {FLUX: {**BASE[FLUX], "joint_single_stream": True}}
+    joint_on = {FLUX: {**joint[FLUX], "fused_linear1": True}}
+
+    def build_joint(model, **sections):
+        options.load(sections)
+        models.load_all(strict=True)
+        components.load_all()
+        for h in sorted(
+            (h for h in extension_points.model_build_hooks if h.name in JOINT_HOOKS), key=lambda h: h.order
+        ):
+            if h.applies(model, None):
+                h.apply(model, None)
+        return model
+
+    ref = build_joint(flux(seed=13), **MXFP6, **joint)
+    out_r, grads_r = run(ref)
+    fake.reset()
+    options.reset_for_tests()
+    model = build_joint(flux(seed=13), **MXFP6, **joint_on)
+    out_m, grads_m = run(model)
+    assert len(fake.LINEAR_ACT_CALLS) == SINGLE and len(fake.PROJ_PENDING_CALLS) == SINGLE
+    torch.testing.assert_close(out_m, out_r, rtol=1e-4, atol=1e-5)
+    assert_stock_close(model, grads_m, ref, grads_r)
+
+
+def _fake_gbr():
+    """Turbo's ``gated_bias_residual`` as the glue tests' fake: ``resid + gate * (y + bias)``, the residual possibly as two parts."""
+    import types as _types
+
+    seen = []
+
+    def gated_bias_residual(resid, y, gate, bias=None, split=None, resid2=None):
+        seen.append(
+            dict(bias=None if bias is None else tuple(bias.shape), split=split, pair=resid2 is not None)
+        )
+        if resid2 is not None:
+            resid = torch.cat((resid, resid2), dim=1)
+        out = resid + gate.unsqueeze(1) * (y if bias is None else y + bias)
+        return out if split is None else (out[:, :split].clone(), out[:, split:].clone())
+
+    return (
+        _types.SimpleNamespace(
+            gated_bias_residual=gated_bias_residual, gated_bias_residual_shape_error=lambda *a: None
+        ),
+        seen,
+    )
+
+
+@pytest.mark.parametrize("mode", ["pair", "pair_halves", "joint"])
+def test_the_gated_residual_takes_the_whole_proj_outs_output_and_its_bias(fresh_options, l1_fake, mode):
+    """``fused_gated_residual`` on a linear1 block: the op gets the whole ``proj_out``'s output without the bias and the whole
+    ``proj_out``'s bias (there is no ``proj_out_attn``); the result is the stock expression's."""
+    fake, ops, _rope = l1_fake
+    model = build(flux(seed=14), **MXFP6, **ON)
+    block = model.single_transformer_blocks[0]
+    gbr, seen = _fake_gbr()
+    g = torch.Generator().manual_seed(1)
+    b, text, s = 2, 6, 22
+    x = torch.randn(b, s, DIM, generator=g)
+    attn = torch.randn(b, s, DIM, generator=g, requires_grad=True)
+    gate = torch.randn(b, DIM, generator=g)
+    resid = torch.randn(b, s, DIM, generator=g)
+    first = fused_single_mlp._linear1_first(block, ops, x, False)
+    assert first.pending is not None
+    residual = (resid[:, :text], resid[:, text:]) if mode == "pair_halves" else resid
+    text_len = None if mode == "joint" else text
+    out, fresh = fused_single_mlp.single_gated_outputs(
+        block, ops, gbr, x, attn, gate, residual, text_len, False, False, first, True
+    )
+    with torch.no_grad():
+        act = torch.nn.functional.gelu(block.linear1(x)[..., QKV:], approximate="tanh")
+        expect = resid + gate.unsqueeze(1) * block.proj_out(torch.cat([attn, act], dim=2))
+    got = out if mode == "joint" else torch.cat(out, dim=1)
+    torch.testing.assert_close(got, expect, rtol=1e-4, atol=1e-5)
+    assert fresh is True and seen[0]["bias"] == (DIM,)  # proj_out's own bias, whole
+    assert seen[0]["pair"] is (mode == "pair_halves")
+    (got if mode == "joint" else got).sum().backward()
+    assert attn.grad is not None
