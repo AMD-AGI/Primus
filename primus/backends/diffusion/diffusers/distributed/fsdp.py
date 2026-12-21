@@ -46,6 +46,7 @@ options.declare(
     "keep_self_attention_outputs",  # with activation_checkpointing: save each self-attention output (default false)
     "keep_ffn_up_outputs",  # with activation_checkpointing: save each FFN up-projection output (default false)
     "activation_checkpointing_skip_last_blocks",  # with activation_checkpointing: the last N units run without it (0)
+    "param_dtype",  # parameter storage dtype: "float32" (default: fp32 master weights, bf16 autocast) | "bfloat16"
 )
 
 SKIP_LAST_KEY = "primus_diffusion_parallel.activation_checkpointing_skip_last_blocks"
@@ -69,6 +70,21 @@ def reduce_dtype_from_options() -> str:
     if value not in _REDUCE_DTYPES:
         raise ValueError(
             f"primus_diffusion_parallel.reduce_dtype must be one of {_REDUCE_DTYPES}, got {value!r}"
+        )
+    return value
+
+
+_PARAM_DTYPES = ("float32", "bfloat16")
+
+
+def param_dtype_from_options() -> str:
+    """``primus_diffusion_parallel.param_dtype`` (default ``float32``). ``bfloat16`` stores the parameters, the gradients and
+    the AdamW state in bf16 and runs without autocast (the NeMo AutoModel recipes' ``torch_dtype == compute_dtype`` setup);
+    ``float32`` keeps fp32 master weights under bf16 autocast, bit for bit as before the key existed."""
+    value = options.string("primus_diffusion_parallel.param_dtype", "float32").lower()
+    if value not in _PARAM_DTYPES:
+        raise ValueError(
+            f"primus_diffusion_parallel.param_dtype must be one of {_PARAM_DTYPES}, got {value!r}"
         )
     return value
 
