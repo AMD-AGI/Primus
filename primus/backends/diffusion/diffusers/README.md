@@ -244,8 +244,8 @@ All opt-in, default off, no kernels and no environment variables (`models/flux/f
 `to_added_qkv` (originals deleted; the build hook is `distributed/projection_fusion.py`, order 150: after the attention backend,
 before quantization, LoRA, CP, AC and FSDP; `save_pretrained` and the weight export write the stock diffusers names, the
 fused rows are split back; a DCP resume checkpoint keeps the fused names, so a resume needs the same value, and a mismatch
-is refused at resume; refused with LoRA, a quantized precision, DTensor or non-plain projections, `primus_diffusion_precision.groups`, context,
-tensor and pipeline parallelism). `fused_gelu` (Turbo `linear_gelu`: MLP
+is refused at resume; refused with LoRA, DTensor or non-plain projections, `primus_diffusion_precision.groups`, context,
+tensor and pipeline parallelism, and a quantized precision other than `linear: mxfp6`, see below). `fused_gelu` (Turbo `linear_gelu`: MLP
 up-projection + tanh GELU of both block types, and the single-stream concat), `fused_adaln` (`adaln_modulate`, needs
 `fused_gelu`, gfx950 only) and `fused_adaln_dual` (`gated_residual_adaln`, gfx950 only) bind the AutoModel backend's
 fused block forwards to the block instances of the model (build hook `flux_fused_ops`, order 160), so no diffusers class
@@ -263,7 +263,36 @@ of this. The three op keys are not bit-identical to the unfused forward under au
 LayerNorm output (`norm(x) * (1 + scale) + shift`) to BF16 once, inside the kernel, where the unfused forward keeps it in
 FP32 until the next linear's input cast, and an op rounds the gated residual (`x + gate * attn`) once, where the unfused
 forward rounds `gate * attn` and then the sum. The difference is BF16 rounding, and the op rounds less. Confirm in a
-trace that the ops ran. The fused q/k RMSNorm + RoPE op is not wired by these keys.
+trace that the ops ran.
+
+With a quantized precision (`primus_diffusion_precision`): `linear: mxfp6` composes with `fused_qkv`, `fused_adaln_dual`
+and `fused_qk_norm_rope`. Their ops have no linear inside: they take the BF16
+outputs of the MXFP6 projections and hand a BF16 tensor to the next one (the q/k op adds the projection bias itself, after
+`Float6Linear.forward_without_bias`), and the concatenated `to_qkv` projection keeps every 32-element MXFP6 scale block,
+because the blocks run along the contraction dimension. Still refused at build, with a message that names the allowed keys:
+`fused_gelu` and `fused_adaln` with any quantized precision (Turbo's `linear_gelu` needs a stock BF16 `nn.Linear`, and a
+quantized linear is a subclass, so the call would fall back silently), every quantized mode other than `mxfp6` (also as a
+`groups` entry), and `primus_diffusion_precision.groups` together with `fused_qkv` (the groups name the stock q/k/v linears
+that fusing replaces).
+
+`fused_qk_norm_rope` (Turbo `dit_qk_norm_rope`, `models/flux/fused_qk_norm_rope.py`; the same build hook, order 160) replaces
+every attention's processor with one that hands the fused q/k/v projection output to the op: one kernel per direction adds
+the projection bias, RMS-normalizes and rotates q and k (interleaved RoPE from the fp32 tables diffusers builds), copies v
+and writes `[B, S_txt + S_img, H, D]` (a double block passes both streams in one call, text first); the backward writes
+`d(qkv)` and the norm-weight and bias gradients. It needs `fused_qkv`, Primus-Turbo with the op, the stock
+`FluxAttnProcessor` of the pinned diffusers 0.43.0 source, weighted `nn.RMSNorm` q/k norms of one eps over the head
+dimension (a power of two in [16, 256]), and plain `nn.Linear` projections (or the MXFP6 `Float6Linear`, where a build hook
+lets `linear: mxfp6` through); anything else raises at build. A norm weight or bias whose dtype differs from the activation
+dtype is cast to it under autocast in that dtype (FP32 master weights, the default precision; the cast is differentiable, so
+the gradient returns to the master) and raises per call without autocast (run with BF16 parameters). Refused with LoRA,
+context, tensor and pipeline parallelism.
+`fused_qk_norm_rope_tables` (`float32` default: diffusers' own tables, exact; `bfloat16`: Megatron's convention, the only
+case that can use Turbo's FlyDSL backward) picks the cos / sin dtype the op reads. Rank 0 logs
+`fused qk_norm_rope: N attentions (a double, b single), cos/sin tables <dtype>`; the arithmetic is the unfused path's up
+to rounding (norm and RoPE in fp32, one rounding per output) but not bit for bit. Confirm in a trace that
+`dit_qk_norm_rope_*` ran (per attention one forward kernel, and one backward kernel plus a reducer for the norm-weight and
+bias gradients: `reduce_partials_kernel` behind the Triton backward, `colsum_kernel` behind the FlyDSL one). No kernels, no
+environment variables.
 
 Switching `fused_qkv` between runs: a fused checkpoint and an unfused run refuse each other at resume, in both
 directions. To change the key, take the diffusers-format directory the run wrote (`final/`, or `save_pretrained`; both use

@@ -165,22 +165,22 @@ def _fp8_linear(x, linear: nn.Linear, config, token_align: int, min_tokens: int 
     return out.view(*x.shape[:-1], linear.out_features)
 
 
-def _fp6_linear(x, linear: nn.Linear, config, min_tokens: int = 2):
-    """The MXFP6 forward of ``linear`` (``config``), bias outside the GEMM. Tokens are zero-padded to 256: ``gemm_fp6``
-    needs M, N and K multiples of 256 (wgrad contracts over the tokens, and zero rows add nothing to it)."""
+def _fp6_linear(x, linear: nn.Linear, config, min_tokens: int = 2, add_bias: bool = True):
+    """The MXFP6 forward of ``linear`` (``config``), bias outside the GEMM (``add_bias=False``: not added, for a caller
+    that adds it itself). Tokens are zero-padded to 256: ``gemm_fp6`` needs M, N and K multiples of 256 (wgrad contracts
+    over the tokens, and zero rows add nothing to it)."""
     from primus_turbo.pytorch.ops import gemm_fp6
 
     x2d, weight, dtype = _compute(x, linear)
+    bias = linear.bias if add_bias else None
     if x2d.shape[0] < min_tokens:
-        out = torch.nn.functional.linear(
-            x2d, weight, linear.bias.to(dtype) if linear.bias is not None else None
-        )
+        out = torch.nn.functional.linear(x2d, weight, bias.to(dtype) if bias is not None else None)
         return out.view(*x.shape[:-1], linear.out_features)
     padded, real = _pad_tokens(x2d, MXFP6_ALIGN)
     out = gemm_fp6(padded, weight, trans_a=False, trans_b=True, out_dtype=dtype, config=config)
     out = out[:real]
-    if linear.bias is not None:
-        out = out + linear.bias.to(dtype)
+    if bias is not None:
+        out = out + bias.to(dtype)
     return out.view(*x.shape[:-1], linear.out_features)
 
 
@@ -198,6 +198,13 @@ class Float6Linear(nn.Linear):
         if self.eval_bf16 and not self.training:
             return nn.Linear.forward(self, x)
         return _fp6_linear(x, self, self.config, self.min_tokens)
+
+    def forward_without_bias(self, x):
+        """``forward`` without the bias add, for a caller that applies ``self.bias`` itself
+        (``primus_diffusion_flux.fused_qk_norm_rope``: Turbo's ``dit_qk_norm_rope`` adds the QKV bias)."""
+        if self.eval_bf16 and not self.training:
+            return torch.nn.functional.linear(x, self.weight)
+        return _fp6_linear(x, self, self.config, self.min_tokens, add_bias=False)
 
     def extra_repr(self):
         return f"{super().extra_repr()}, config={self.config}"

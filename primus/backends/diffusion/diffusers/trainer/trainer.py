@@ -411,16 +411,29 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                         "primus_diffusion_flux.fused_adaln_dual",
                         options.flag("primus_diffusion_flux.fused_adaln_dual", False),
                     ),
+                    (
+                        "primus_diffusion_flux.fused_qk_norm_rope",
+                        options.flag("primus_diffusion_flux.fused_qk_norm_rope", False),
+                    ),
                 ):
                     if on:
                         raise ValueError(
                             f"{key} is not supported with {name} parallelism (parallelism.{axis} > 1) yet: {why}"
                         )
+        if options.string("primus_diffusion_flux.fused_qk_norm_rope_tables", "") and not options.flag(
+            "primus_diffusion_flux.fused_qk_norm_rope", False
+        ):  # read by name, like the keys below; only the main key reads the table dtype, so it would be ignored
+            raise ValueError(
+                "primus_diffusion_flux.fused_qk_norm_rope_tables is set but primus_diffusion_flux.fused_qk_norm_rope "
+                "is off: the table dtype is only read with the key on (turn fused_qk_norm_rope on, or remove "
+                "fused_qk_norm_rope_tables)"
+            )
         for fused_key in (
             "primus_diffusion_flux.fused_qkv",
             "primus_diffusion_flux.fused_gelu",
             "primus_diffusion_flux.fused_adaln",
             "primus_diffusion_flux.fused_adaln_dual",
+            "primus_diffusion_flux.fused_qk_norm_rope",
         ):
             if not options.flag(fused_key, False):  # read by name: no Flux import for other models
                 continue

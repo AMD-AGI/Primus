@@ -22,8 +22,11 @@ key                    Turbo op                           replaces
 ``fused_adaln_dual``   ``gated_residual_adaln``           dual-stream gated residual + second adaLN (gfx950)
 =====================  =================================  ====================================================
 
-``fused_adaln`` re-implements the single-stream forward of ``fused_gelu``, so it needs ``fused_gelu``. The fused q/k
-RMSNorm + RoPE op (``dit_qk_norm_rope``) is not wired by these keys.
+``fused_adaln`` re-implements the single-stream forward of ``fused_gelu``, so it needs ``fused_gelu``.
+
+``fused_qk_norm_rope`` (Turbo ``dit_qk_norm_rope``: the q/k RMSNorms, the bias add and RoPE of every attention) is wired
+through the attention processor, not a block forward (``fused_qk_norm_rope.py``); it needs ``fused_qkv`` and is
+independent of the three keys above.
 
 Where the options differ from the AutoModel patches: a request that cannot be honoured **raises** at model build
 (missing Turbo op, not gfx950 for the adaLN ops, diffusers forward not the pinned one, a block that is quantized, LoRA'd
@@ -56,12 +59,18 @@ from torch import nn
 
 from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.models.flux import fused_forwards as fwd
+from primus.backends.diffusion.diffusers.models.flux import fused_qk_norm_rope as qk
 
 _LOG = logging.getLogger(__name__)
 
 SECTION, GELU_KEY, ADALN_KEY, ADALN_DUAL_KEY = fwd.SECTION, fwd.GELU_KEY, fwd.ADALN_KEY, fwd.ADALN_DUAL_KEY
 options.declare(SECTION, "fused_gelu", "fused_adaln", "fused_adaln_dual")  # all false
 
+_KEY_NAMES = (
+    (GELU_KEY, "gelu"),
+    (ADALN_KEY, "adaln"),
+    (ADALN_DUAL_KEY, "adaln_dual"),
+)
 FUSED_OPS_HOOK_ORDER = 160
 _FLAG = "_primus_flux_fused_ops"  # on every block / FeedForward that was bound
 CLONE_FLAG = "_primus_clone_outputs"  # set by ``PrimusFluxTransformer.prepare_for_compile`` on single blocks
@@ -76,7 +85,8 @@ def requested() -> Dict[str, bool]:
 
 
 def any_requested() -> bool:
-    return any(requested().values())
+    """Whether any key of this hook is on: the block keys or ``fused_qk_norm_rope``."""
+    return any(requested().values()) or qk.option()
 
 
 def log(message: str) -> None:
@@ -246,19 +256,34 @@ def _bind(module: nn.Module, fn: Callable) -> None:
     setattr(module, _FLAG, True)
 
 
-def enable(model: nn.Module, gelu: bool, adaln: bool, dual: bool) -> Dict[str, int]:
-    """Bind the requested fused forwards to the blocks of ``model``; returns ``{what: count}``. Raises ``ValueError``
-    for what cannot be honoured (see the module docstring); never half-applies (everything is checked first).
+def enable(
+    model: nn.Module,
+    gelu: bool,
+    adaln: bool,
+    dual: bool,
+    qk_norm_rope: bool = False,
+) -> Dict[str, int]:
+    """Bind the requested fused forwards to the blocks of ``model`` (and, for ``qk_norm_rope``, the fused attention
+    processors); returns ``{what: count}``. Raises ``ValueError`` for what cannot be honoured (see the module
+    docstring); never half-applies (everything is checked first).
     """
     if adaln and not gelu:
         raise ValueError(
             f"{ADALN_KEY} re-implements the single-stream forward of {GELU_KEY}: turn {GELU_KEY} on too"
         )
-    if not (gelu or adaln or dual):
+    if not (gelu or adaln or dual or qk_norm_rope):
         return {}
-    _check_pinned(gelu, adaln, dual)
+    blocks = gelu or adaln or dual  # the block forwards; qk_norm_rope replaces attention processors only
     fwd.reset_counts()
-    check_model(model, gelu, adaln, dual)
+    qk_ops = None
+    if qk_norm_rope:
+        qk_ops = turbo_ops(qk.KEY, "dit_qk_norm_rope")
+        qk.check_pinned()
+        qk.check_model(model)
+        qk.table_dtype_name()  # a malformed table dtype fails here, before anything is bound
+    if blocks:
+        _check_pinned(gelu, adaln, dual)
+        check_model(model, gelu, adaln, dual)
     gelu_ops = turbo_ops(GELU_KEY, "linear_gelu") if gelu else None
     adaln_ops = turbo_ops(ADALN_KEY, "adaln_modulate", "linear_gelu", gfx950_only=True) if adaln else None
     dual_ops = turbo_ops(ADALN_DUAL_KEY, "gated_residual_adaln", gfx950_only=True) if dual else None
@@ -290,12 +315,20 @@ def enable(model: nn.Module, gelu: bool, adaln: bool, dual: bool) -> Dict[str, i
         for block in model.transformer_blocks:
             _bind(block, dual_forward)
             counts["dual_block"] += 1
-    log(
-        "fused Flux ops: "
-        + ", ".join(f"{n} {k}" for k, n in counts.items() if n)
-        + f" (gelu={gelu}, adaln={adaln}, adaln_dual={dual})"
-    )
-    return {k: v for k, v in counts.items() if v}
+    # the line of the block forwards is absent when only qk_norm_rope is asked for
+    if blocks:
+        log(
+            "fused Flux ops: "
+            + ", ".join(f"{n} {k}" for k, n in counts.items() if n)
+            + f" (gelu={gelu}, adaln={adaln}, adaln_dual={dual})"
+        )
+    result = {k: v for k, v in counts.items() if v}
+    if qk_norm_rope:
+        table_dtype = qk.table_dtype_name()
+        replaced = qk.enable(model, qk_ops.dit_qk_norm_rope, table_dtype)
+        qk.log_enabled(replaced, table_dtype)
+        result["attention"] = sum(replaced.values())
+    return result
 
 
 def report_calls() -> None:
@@ -321,21 +354,36 @@ class FusedOpsBuildHook:
         return any_requested()
 
     def apply(self, model: Any, config: Any) -> Any:
-        keys = [k for k, on in ((GELU_KEY, requested()["gelu"]), (ADALN_KEY, requested()["adaln"]),
-                                (ADALN_DUAL_KEY, requested()["adaln_dual"])) if on]  # fmt: skip
+        req = requested()
+        keys = [key for key, name in _KEY_NAMES if req[name]]
+        if qk.option():
+            keys.append(qk.KEY)
         if lora_active(config):
             raise ValueError(f"{', '.join(keys)} is not supported with LoRA (primus_diffusion_lora.rank > 0)")
         from primus.backends.diffusion.diffusers.quantization import precision as prec
 
+        # ``linear: mxfp6`` composes with the keys whose ops have no linear inside (``fused_adaln_dual``,
+        # ``fused_qk_norm_rope``): they take the BF16 outputs of the MXFP6
+        # projections and hand a BF16 tensor to the next one, and the q/k op adds the bias itself after
+        # ``Float6Linear.forward_without_bias``. ``fused_gelu`` and ``fused_adaln`` need Turbo's ``linear_gelu`` on a stock
+        # BF16 ``nn.Linear``; a quantized linear is a subclass, so they would silently fall back per call: refused with any
+        # quantized precision. So is every quantized mode other than ``mxfp6``, a ``groups`` entry in another mode included
+        # (``modes_in_use``). ``groups`` that use only ``mxfp6`` / ``bf16`` pass this hook: the ops allowed here have no
+        # linear inside. ``fused_qkv`` refuses ``groups`` itself (``PrimusFluxTransformer.fuse_qkv_for_training``).
+        wants_linear_op = req["gelu"] or req["adaln"]
         if prec.Precision.from_options().enabled:
-            raise ValueError(
-                f"{', '.join(keys)} is not supported with a quantized precision (primus_diffusion_precision): the "
-                "fused ops take stock BF16 nn.Linear modules"
-            )
+            mode = prec.Precision.from_options().modes_in_use()
+            if wants_linear_op or mode != ("mxfp6",):
+                raise ValueError(
+                    f"{', '.join(keys)} is not supported with a quantized precision (primus_diffusion_precision) other "
+                    "than linear: mxfp6, and with linear: mxfp6 only the keys without a linear inside "
+                    "(fused_adaln_dual, fused_qk_norm_rope) are allowed: "
+                    "fused_gelu and fused_adaln take stock BF16 nn.Linear modules"
+                )
         use = getattr(model, "use_fused_ops", None)
         if use is None:
             raise ValueError(f"{', '.join(keys)}: {type(model).__name__} has no use_fused_ops()")
-        use(**requested())
+        use(**requested(), qk_norm_rope=qk.option())
         return model
 
 
