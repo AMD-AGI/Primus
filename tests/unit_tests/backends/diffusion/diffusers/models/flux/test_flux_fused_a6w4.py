@@ -684,9 +684,9 @@ def test_the_bound_single_block_traces_with_dynamo_in_both_modes(fresh_options, 
 A6W4_GATHER = {PREC: {**A6W4[PREC], "mxfp6_prequant_gather": True}}
 
 
-class Prequantized(torch.Tensor):
-    """Stands in for Turbo's ``MXFP6A6W4PrequantizedWeight`` (the packs of a gather, no bf16 copy): a tensor subclass on which a cast is
-    not defined. Every other op returns a plain tensor, so an activation computed from the weight is not one.
+class _NoCast(torch.Tensor):
+    """The packs of a gather, no bf16 copy: a tensor subclass on which a cast is not defined. Every other op returns a plain tensor, so an
+    activation computed from the weight is not one.
     """
 
     @staticmethod
@@ -696,12 +696,18 @@ class Prequantized(torch.Tensor):
     @classmethod
     def __torch_function__(cls, func, types_, args=(), kwargs=None):
         if func is torch.Tensor.to:
-            raise NotImplementedError(
-                "a pre-quantized A6W4 weight is only valid in the dtype it was gathered to"
-            )
+            raise NotImplementedError("a pre-quantized weight is only valid in the dtype it was gathered to")
         with torch._C.DisableTorchFunctionSubclass():
             out = func(*args, **(kwargs or {}))
         return out.as_subclass(cls) if func is torch.Tensor.detach else out
+
+
+class Prequantized(_NoCast):
+    """Stands in for Turbo's ``MXFP6A6W4PrequantizedWeight`` (the A6W4 gather's weight)."""
+
+
+class FP8Prequantized(_NoCast):
+    """Stands in for Turbo's ``FP8H16PrequantizedWeight`` (the weight the gather hands over from the switch step on)."""
 
 
 @pytest.fixture
@@ -783,6 +789,58 @@ def test_the_fused_ops_get_the_prequantized_weight_objects_unchanged(fresh_optio
     for b in model.transformer_blocks:
         for ff in (b.ff, b.ff_context):
             assert any(w1 is ff.net[0].proj.weight and w2 is ff.net[2].weight for w1, w2 in by_op["mlp_fp6"])
+    assert_same(out, grads, ref_out, ref_grads)
+
+
+def test_the_fp8_prequantized_weights_of_the_switch_are_never_cast_by_the_fused_blocks_or_the_fp8_forward(
+    fresh_options, prequant_fake, monkeypatch
+):
+    """With the pre-quantized gather the linears hold the FP8 weight object from the switch step on. Both ways into the FP8 forward meet it
+    without a cast: the unfused linears (``_compute`` of the FP8 forward) and the fused blocks, which decline a switched call before they read the
+    weight and leave it to those linears. A cast is not defined on it, so a ``weight_in`` that does not pass it on raises.
+    """
+    seen = []
+
+    def fp8_exact(x, linear, add_bias=True):
+        x2d, weight, _ = turbo._compute(x, linear)  # the cast-or-pass-through the real FP8 forward makes
+        seen.append((linear, weight))
+        out = F.linear(x2d, weight, linear.bias if add_bias else None)
+        return out.view(*x.shape[:-1], linear.out_features)
+
+    monkeypatch.setattr(turbo, "_fp8_switch_linear", fp8_exact)
+    ref = build(flux(seed=14), **A6W4)
+    switch(ref, "fp8")
+    ref_out, ref_grads = run(ref)
+    options.reset_for_tests()
+    seen.clear()
+
+    model = build(flux(seed=14), **A6W4_GATHER, **ALL_KEYS)
+    mods = prequantize(model)
+    for (
+        m
+    ) in (
+        mods
+    ):  # the swap with the switch on marks both classes (test_mxfp6_a6w4_fprop); the A6W4 one is the swap's here
+        m.prequantized_weights = (Prequantized,)
+        m.weight = torch.nn.Parameter(
+            FP8Prequantized(m.weight.data)
+        )  # what the gather hands over after the flip
+    switch(model, "fp8")
+    with pytest.raises(
+        NotImplementedError, match="only valid in the dtype"
+    ):  # a weight_in that did not know the class would cast it
+        run(model)
+    for m in mods:
+        m.prequantized_weights = (Prequantized, FP8Prequantized)
+    model.zero_grad(set_to_none=True)
+    prequant_fake.mlp.clear()
+    prequant_fake.proj.clear()
+    seen.clear()
+    out, grads = run(model)
+    assert prequant_fake.mlp == [] and prequant_fake.proj == []  # no fused op took a call
+    assert seen and all(
+        w is linear.weight for linear, w in seen if linear in mods
+    )  # the module's objects, no cast
     assert_same(out, grads, ref_out, ref_grads)
 
 

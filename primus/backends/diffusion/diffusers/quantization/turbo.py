@@ -58,16 +58,27 @@ from primus.backends.diffusion.diffusers.quantization.wgrad_args import weight_i
 Convert = Callable[[nn.Linear], None]
 
 
-def prequantized_weight_types() -> tuple:
+def prequantized_weight_types(fp8_switch: bool = False) -> tuple:
     """The classes of Turbo's pre-quantized A6W4 weight (``MXFP6A6W4PrequantizedWeight`` in ``primus_turbo.pytorch.ops.mxfp6_prequant``: the
-    packs an FSDP2 gather hands the linear, with no bf16 copy), or ``()`` when this Turbo has none. Imports
-    Turbo, so it is called at setup, never in a forward."""
+    packs an FSDP2 gather hands the linear, with no bf16 copy), or ``()`` when this Turbo has none. With ``fp8_switch`` (the A6W4 -> FP8
+    switch on the pre-quantized gather) the class of the weight the gather hands the linear from the switch step on is added
+    (``FP8H16PrequantizedWeight`` in ``primus_turbo.pytorch.ops.fp8_prequant``): ``gemm_fp8`` reads its packs in place, so the FP8
+    forward passes it on as it is too. Imports Turbo, so it is called at setup, never in a forward."""
     try:
         from primus_turbo.pytorch.ops import mxfp6_prequant
     except ImportError:
         return ()
     cls = getattr(mxfp6_prequant, "MXFP6A6W4PrequantizedWeight", None)
-    return () if cls is None else (cls,)
+    if cls is None:
+        return ()
+    if not fp8_switch:
+        return (cls,)
+    try:
+        from primus_turbo.pytorch.ops import fp8_prequant
+    except ImportError:
+        return (cls,)  # the switch's own preflight refuses a Turbo without the FP8 gather
+    fp8_cls = getattr(fp8_prequant, "FP8H16PrequantizedWeight", None)
+    return (cls,) if fp8_cls is None else (cls, fp8_cls)
 
 
 # Primus-Turbo could provide this: token padding inside the Turbo ops (MXFP8 to 32, MXFP4/AITER to 256)
@@ -304,8 +315,9 @@ class Float6Linear(nn.Linear):
     fp8_config = None
     #: the ``DelayedScalingStateOnUse`` of this linear's FP8 GEMM (``fprop_switch_scaling: delayed``), made by the schedule
     fp8_state = None
-    #: the classes of Turbo's pre-quantized weights ``weight`` may be, which ``weight_in`` passes on as they are. Set by the precision swap
-    #: when ``mxfp6_prequant_gather`` and the A6W4 forward are on, ``()`` in every other run. Static: read by the forward at trace time.
+    #: the classes of Turbo's pre-quantized weights ``weight`` may be (the A6W4 one, and with the switch the FP8 one), which ``weight_in``
+    #: passes on as they are. Set by the precision swap when ``mxfp6_prequant_gather`` and the A6W4 forward are on, ``()`` in every other
+    #: run. Static: read by the forward at trace time.
     prequantized_weights = ()
 
     def forward(self, x):
@@ -758,9 +770,12 @@ class TurboBackend:
         cfg = fp6_config(p)
         # the config of the A6W4 -> FP8 switch rides on the linear; a run without the switch sets nothing more than before
         switch_cfg = fp8_switch_config(p) if p.a6w4_fp8_switch else None
-        # the A6W4 gather hands a linear Turbo's pre-quantized weight, which the forward must pass on as it is (``weight_in``)
+        # the A6W4 gather hands a linear Turbo's pre-quantized weight, which the forward must pass on as it is (``weight_in``); with the
+        # switch the same gather hands it the FP8 one from the switch step on, which the FP8 forward and the fused ops' ``_compute`` meet
         prequantized = (
-            prequantized_weight_types() if p.mxfp6_prequant_gather and p.mxfp6_fprop_weight == "mxfp4" else ()
+            prequantized_weight_types(p.a6w4_fp8_switch)
+            if p.mxfp6_prequant_gather and p.mxfp6_fprop_weight == "mxfp4"
+            else ()
         )
 
         def convert(lin: nn.Linear) -> None:
