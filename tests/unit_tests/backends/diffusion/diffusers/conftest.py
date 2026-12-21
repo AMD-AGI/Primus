@@ -7,6 +7,7 @@
 """Shared pytest fixtures for the diffusers-path unit tests."""
 
 import importlib.util
+import logging
 import re
 import warnings
 from importlib import metadata
@@ -129,3 +130,28 @@ def _no_parallel_mesh_leaks():
     set_parallel_mesh(None)
     yield
     set_parallel_mesh(None)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process_logging(monkeypatch):
+    """Each test sees the logging of a fresh process, whatever ran earlier on the same xdist worker.
+
+    Tests elsewhere configure the Primus logger and never undo it (the session ``setup_logger`` fixture in
+    ``tests/unit_tests/backends/megatron/conftest.py``, ``tests/utils.py``'s ``PrimusUT``). After that,
+    ``log_rank_0`` goes to a loguru sink instead of stdout, and the root logger is at NOTSET with Primus's
+    intercept handler, so INFO records reach ``caplog``. Both are undone for the test and put back after."""
+    from primus.core.utils import logger as primus_logger
+
+    monkeypatch.setattr(primus_logger, "_logger", None)
+    root = logging.getLogger()
+    level = root.level
+    primus_handlers = [h for h in root.handlers if type(h).__module__ == primus_logger.__name__]
+    for handler in primus_handlers:
+        root.removeHandler(handler)
+    root.setLevel(logging.WARNING)
+    yield
+    for handler in [h for h in root.handlers if type(h).__module__ == primus_logger.__name__]:
+        root.removeHandler(handler)
+    for handler in primus_handlers:
+        root.addHandler(handler)
+    root.setLevel(level)
