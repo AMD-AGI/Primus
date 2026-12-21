@@ -42,12 +42,7 @@ def _gfx950():
 
 
 def _axes(op):
-    from maxtext.common.common_types import (
-        ATTN_LENGTH,
-        KV_BATCH,
-        KV_HEAD,
-        KV_HEAD_DIM,
-    )
+    from maxtext.common.common_types import ATTN_LENGTH, KV_BATCH, KV_HEAD, KV_HEAD_DIM
 
     # The sharding attentions.py gives query/key/value before the attention op (query_axis_names).
     return (
