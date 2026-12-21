@@ -1,0 +1,243 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The ``primus_diffusion_precision`` options: which linear precision to run and how.
+
+Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo is touched.
+
+``linear``            ``bf16`` (default, no swap) | ``fp8`` | ``mxfp8`` | ``mxfp4``
+``fp8_granularity``   ``tensorwise`` (the only one; rowwise/blockwise were removed)
+``fp8_format``        ``e4m3`` (default) | ``e5m2`` | ``hybrid``                    (``fp8`` only)
+``mxfp4_backward``    ``mxfp4`` (default) | ``fp8`` | ``bf16``: precision of both backward GEMMs
+``mxfp4_gradient_sr`` false: stochastic rounding of the backward gradient quantization
+``mxfp4_preshuffle``  true: preshuffled layout; selects AITER (needs 256-aligned features) over HIPBLASLT (128)
+``mxfp4_sensitive_layers``   false: keep a band of blocks above MXFP4
+``mxfp4_sensitive_start`` / ``_end``  2 / 8: leading / trailing blocks of each ``*blocks`` list in the band
+``mxfp4_sensitive_precision``  ``tw_fp8`` (default) | ``bf16``: what the band runs in (tw_fp8 also needs the
+                              model's ``fp8`` capability)
+
+``groups``            ``{group: mode}`` (mapping, first listed group wins): run the named groups of the model's linears
+                      (``model.precision_groups()``, FQN globs) in ``mode`` (``fp8`` | ``mxfp8`` | ``mxfp4`` | ``bf16``)
+                      instead of ``linear``; unlisted eligible linears keep ``linear``. ``linear`` must not be bf16 then.
+``fprop_switch_step`` 0 (off): the step from which the MXFP4 linears run their forward in ``fprop_after_switch``
+``fprop_after_switch`` ``fp8`` (default) | ``bf16``. Only today's Turbo ops exist for this, so it must equal
+                      ``mxfp4_backward``: a forward-only switch with an MXFP4 backward needs one op with per-pass
+                      precision (not in Primus-Turbo yet) and is refused
+``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in ``eval()`` mode
+
+Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8`` and ``mxfp4`` -> ``mx``.
+
+Which linears are eligible is the model's call (``quant_filters()``); the alignment each GEMM needs is
+checked on top of that (:meth:`Precision.feature_multiple`).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
+
+from primus.backends.diffusion.diffusers import options
+
+SECTION = "primus_diffusion_precision"
+options.declare(
+    SECTION,
+    "linear",
+    "fp8_granularity",
+    "fp8_format",
+    "mxfp4_backward",
+    "mxfp4_gradient_sr",
+    "mxfp4_preshuffle",
+    "mxfp4_sensitive_layers",
+    "mxfp4_sensitive_start",
+    "mxfp4_sensitive_end",
+    "mxfp4_sensitive_precision",
+    "groups",
+    "fprop_switch_step",
+    "fprop_after_switch",
+    "eval_precision",
+)
+
+_REMOVED = (
+    "fp8_granularity=rowwise/blockwise, fp8_block_size and fp8_rowwise_experimental were removed: Primus-Turbo's "
+    "rowwise FP8 GEMM can fault with an illegal memory access for small K or a single token, and blockwise FP8 "
+    "was never validated on this path. Use fp8_granularity: tensorwise, or linear: mxfp8 / mxfp4."
+)
+for _key in ("fp8_block_size", "fp8_rowwise_experimental"):
+    options.declare_removed(SECTION, _key, _REMOVED)
+
+MODES = ("bf16", "fp8", "mxfp8", "mxfp4")
+FP8_GRANULARITIES = ("tensorwise",)
+FP8_FORMATS = ("e4m3", "e5m2", "hybrid")
+BACKWARD_PRECISIONS = ("mxfp4", "fp8", "bf16")
+BAND_PRECISIONS = ("tw_fp8", "bf16")
+GROUP_MODES = MODES  #: what a group may run in
+AFTER_SWITCH = ("fp8", "bf16")
+EVAL_PRECISIONS = ("same", "bf16")
+
+#: Every Turbo FP8 GEMM works on multiples of 16 (the MFMA tile); MXFP8 scales blocks of 32 along K.
+FP8_ALIGN = 16
+MXFP8_ALIGN = 32
+#: MXFP4 packs two values per byte: HIPBLASLT needs 128, AITER needs the contraction dim a multiple of 256.
+FP4_ALIGN = 128
+AITER_K_MULTIPLE = 256
+
+# ``blocks.N.`` and prefixed forms such as ``transformer_blocks.N.``
+_BLOCK_RE = re.compile(r"(?:^|\.)((?:\w+_)*blocks)\.(\d+)(?:\.|$)")
+
+
+def _choice(key: str, default: str, allowed: Tuple[str, ...]) -> str:
+    """Raise on a value outside ``allowed``: a typo must not silently train in another precision."""
+    value = options.string(f"{SECTION}.{key}", default).lower()
+    if key == "fp8_granularity" and value in ("rowwise", "blockwise"):
+        raise ValueError(f"{SECTION}.fp8_granularity={value}: {_REMOVED}")
+    if value not in allowed:
+        raise ValueError(f"{SECTION}.{key}={value!r} invalid; expected one of {', '.join(allowed)}")
+    return value
+
+
+def _count(key: str, default: int) -> int:
+    value = options.integer(f"{SECTION}.{key}", default)
+    if value < 0:
+        raise ValueError(f"{SECTION}.{key}={value} invalid; expected 0 or a positive number")
+    return value
+
+
+def _groups() -> Tuple[Tuple[str, str], ...]:
+    """``groups`` as ordered ``(group, mode)`` pairs; a non-mapping or an unknown mode raises."""
+    raw = options.get(f"{SECTION}.groups")
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ValueError(f"{SECTION}.groups must be a mapping of group name to mode, got {raw!r}")
+    out = []
+    for name, mode in raw.items():
+        mode = str(mode).strip().lower()
+        if mode not in GROUP_MODES:
+            raise ValueError(
+                f"{SECTION}.groups.{name}={mode!r} invalid; expected one of {', '.join(GROUP_MODES)}"
+            )
+        out.append((str(name), mode))
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class Precision:
+    """The resolved ``primus_diffusion_precision`` settings."""
+
+    linear: str = "bf16"
+    fp8_granularity: str = "tensorwise"
+    fp8_format: str = "e4m3"
+    mxfp4_backward: str = "mxfp4"
+    mxfp4_gradient_sr: bool = False
+    mxfp4_preshuffle: bool = True
+    band: bool = False
+    band_start: int = 2
+    band_end: int = 8
+    band_precision: str = "tw_fp8"
+    groups: Tuple[Tuple[str, str], ...] = ()
+    fprop_switch_step: int = 0
+    fprop_after_switch: str = "fp8"
+    eval_precision: str = "same"
+
+    @classmethod
+    def from_options(cls) -> "Precision":
+        p = cls(
+            linear=_choice("linear", "bf16", MODES),
+            fp8_granularity=_choice("fp8_granularity", "tensorwise", FP8_GRANULARITIES),
+            fp8_format=_choice("fp8_format", "e4m3", FP8_FORMATS),
+            mxfp4_backward=_choice("mxfp4_backward", "mxfp4", BACKWARD_PRECISIONS),
+            mxfp4_gradient_sr=options.flag(f"{SECTION}.mxfp4_gradient_sr"),
+            mxfp4_preshuffle=options.flag(f"{SECTION}.mxfp4_preshuffle", True),
+            band=options.flag(f"{SECTION}.mxfp4_sensitive_layers"),
+            band_start=_count("mxfp4_sensitive_start", 2),
+            band_end=_count("mxfp4_sensitive_end", 8),
+            band_precision=_choice("mxfp4_sensitive_precision", "tw_fp8", BAND_PRECISIONS),
+            groups=_groups(),
+            fprop_switch_step=_count("fprop_switch_step", 0),
+            fprop_after_switch=_choice("fprop_after_switch", "fp8", AFTER_SWITCH),
+            eval_precision=_choice("eval_precision", "same", EVAL_PRECISIONS),
+        )
+        p.validate_recipe()
+        return p
+
+    def validate_recipe(self) -> None:
+        """Combinations that cannot run on today's Turbo ops fail here, before any model is touched."""
+        if self.groups and self.linear == "bf16":
+            raise ValueError(
+                f"{SECTION}.groups needs {SECTION}.linear to be the default mode of the unlisted linears "
+                "(fp8, mxfp8 or mxfp4); list a group as bf16 to keep it in high precision"
+            )
+        if self.fprop_switch_step == 0:
+            if options.get(f"{SECTION}.fprop_after_switch") is not None:
+                raise ValueError(f"{SECTION}.fprop_after_switch is set but fprop_switch_step is 0 (off)")
+            return
+        if "mxfp4" not in self.modes_in_use():
+            raise ValueError(f"{SECTION}.fprop_switch_step switches MXFP4 forwards, but no linear runs mxfp4")
+        if self.fprop_after_switch != self.mxfp4_backward:
+            raise ValueError(
+                f"{SECTION}.fprop_after_switch={self.fprop_after_switch} with mxfp4_backward="
+                f"{self.mxfp4_backward}: switching only the forward of an MXFP4 linear (keeping an MXFP4 "
+                "backward) needs a Turbo op with per-pass precision, which does not exist yet. Today's "
+                "ops switch forward and backward together: set mxfp4_backward to the same value."
+            )
+
+    @property
+    def enabled(self) -> bool:
+        return self.linear != "bf16"
+
+    def modes_in_use(self) -> Tuple[str, ...]:
+        """The modes some linear may run in: ``linear`` and the group modes (``bf16`` omitted)."""
+        modes = [self.linear] + [m for _, m in self.groups]
+        return tuple(dict.fromkeys(m for m in modes if m != "bf16"))
+
+    def required_capability(self) -> Optional[str]:
+        """The ``Capabilities`` field a model must set for this mode (``None`` for bf16)."""
+        return {"bf16": None, "fp8": "fp8", "mxfp8": "mx", "mxfp4": "mx"}[self.linear]
+
+    def capability_requests(self) -> Dict[str, bool]:
+        """``registry.validate_requests`` entries for this mode: every capability it needs is requested.
+
+        ``mxfp4`` with a tw_fp8 sensitive band also runs FP8 kernels (the band), so it needs ``fp8`` too."""
+        modes = self.modes_in_use()
+        band_fp8 = "mxfp4" in modes and self.band and self.band_precision == "tw_fp8"
+        switch_fp8 = self.fprop_switch_step > 0 and self.fprop_after_switch == "fp8"
+        return {
+            "fp8": "fp8" in modes or band_fp8 or switch_fp8,
+            "mx": "mxfp8" in modes or "mxfp4" in modes,
+        }
+
+    def feature_multiple(self) -> int:
+        """Multiple ``in_features`` and ``out_features`` must have for the main GEMM of this mode."""
+        if self.linear == "mxfp4":
+            return AITER_K_MULTIPLE if self.mxfp4_preshuffle else FP4_ALIGN
+        if self.linear == "mxfp8":
+            return MXFP8_ALIGN
+        return FP8_ALIGN
+
+
+def block_index(name: str) -> Tuple[Optional[str], Optional[int]]:
+    """``blocks.7.attn.to_q`` -> ``("blocks", 7)``; ``proj_out`` -> ``(None, None)``."""
+    match = _BLOCK_RE.search(name)
+    return (match.group(1), int(match.group(2))) if match else (None, None)
+
+
+def count_blocks(names) -> Dict[str, int]:
+    """Block count of each ``*blocks`` list that ``names`` (module names) reach into."""
+    counts: Dict[str, int] = {}
+    for name in names:
+        list_name, idx = block_index(name)
+        if list_name is not None:
+            counts[list_name] = max(counts.get(list_name, 0), idx + 1)
+    return counts
+
+
+def in_band(name: str, counts: Dict[str, int], start: int, end: int) -> bool:
+    """Whether ``name`` is in the first ``start`` or last ``end`` blocks of its block list."""
+    list_name, idx = block_index(name)
+    if list_name is None:
+        return False
+    return idx < start or idx >= counts[list_name] - end
