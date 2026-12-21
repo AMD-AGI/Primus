@@ -3,15 +3,9 @@
 A diffusers-based training path next to the native diffusion backend. The native path
 (including the MLPerf Flux recipe and its Python environment) is untouched and stays the default.
 
-* `model.impl: diffusers` is routed to this package, but the trainer is a placeholder: the prepare hook refuses the run
-  (before `convert_config`, before any diffusers-specific install or download, before `env.PREPARED`) and the trainer
-  raises `DiffusersPathNotAvailable`, until the trainer change lands. What ships here is the contract (model interface,
-  registries, protocols, option declaration, argument builder) and the engine, training loop, data sources and the
-  Wan 2.1 and Qwen-Image models, which nothing calls at run time yet.
 * Inside this package `import diffusers` is still the external library; only the full path
   `primus.backends.diffusion.diffusers` names this package. Run Python from the repository root.
-* Pinned environment: `requirements.txt` holds the pins for this path. Nothing installs it yet; the existing diffusion
-  install hook still installs the native `requirements-diffusion.txt`.
+* Pinned environment: `requirements.txt` (installed by the diffusion prepare hook only for this impl).
 * Everything is imported through registries and protocols, so a package never edits another one.
 
 ## Options
@@ -39,10 +33,10 @@ is to call it; the argument builder does not).
 | `objectives/` | the flow-matching objective and the timestep sampler |
 | `resilience/` | checkpoint retention and its options |
 | `sync_free/` | device-resident step metrics for the sync-free loop |
-| `trainer/` | the training loop and the data-source registry (the trainer entry point is a placeholder) |
-| `models/<name>/` | model classes: Wan 2.1 and Qwen-Image |
+| `trainer/` | the trainer, the training loop and the data-source registry |
+| `models/<name>/` | model classes: Wan 2.1, Wan 2.2 A14B and Qwen-Image |
 
-The quantization, samplers and perf packages are added by the changes that implement them.
+The quantization and samplers packages are added by the changes that implement them.
 
 ## Add a model
 

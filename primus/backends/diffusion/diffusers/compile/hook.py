@@ -1,0 +1,130 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""``torch.compile`` of each wrap unit, as a model-build hook that runs after FSDP.
+
+Order convention (``protocols.ExtensionPoints``): attention 100 < quantization 200 < LoRA 250 < context parallelism
+260 < compile prepare 290 < activation checkpointing 300 < FSDP wrapping 400 < compile 500.
+
+``prepare_for_compile()`` runs twice: first by the ``compile_prepare`` hook (order 290, before activation
+checkpointing and FSDP change the block classes, so it can swap them) and again at 500 from ``apply_compile``, where
+it only verifies (a model that cannot be prepared raises).
+
+Native (``trainers/fsdp2.py``) compiles the blocks in place with ``block.compile(...)`` before ``fully_shard``; here
+the hook runs after it and does the same call. ``nn.Module.compile`` compiles the module's ``_call_impl`` and reads
+its hooks at call time, so the order makes no difference to the result: FSDP's pre/post-forward hooks are part of
+that call, and dynamo does not trace them (``skip_fsdp_hooks``), so they run eagerly. A checkpoint-wrapped unit is
+compiled inside its wrapper (native compiles the wrapper): same maths, a different graph.
+
+Recompile budget: ``nn.Module.compile`` makes each block class its own compile unit (one code object per class: a Flux
+model has two, the double block and the single block), and every code object has its own cache of
+``torch._dynamo.config.recompile_limit`` (default 8) entries. The budget is therefore per block class, not shared
+across them. Each distinct input shape, stride layout and grad mode (train / eval) is one entry. What happens at the
+limit depends on ``fullgraph``: with ``fullgraph=True`` (the default) hitting it always raises
+(``FailOnRecompileLimitHit``, "Hard failure due to fullgraph=True"); only with ``fullgraph=False`` does dynamo fall back
+to eager silently. The hook warns once at build; watch ``TORCH_LOGS=recompiles`` for the entries. A model can implement
+``prepare_for_compile()`` (called before compiling) to keep its block inputs shape- and stride-stable: Flux's single
+blocks return slices of a joint tensor, which would otherwise be a second entry per mode (see ``models/flux/model.py``).
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, List
+
+from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.compile.config import (
+    CompileConfig,
+    check_context_parallel,
+)
+
+COMPILE_PREPARE_HOOK_ORDER = 290
+COMPILE_HOOK_ORDER = 500
+
+_LOG = logging.getLogger(__name__)
+
+_RECOMPILE_NOTE = (
+    "[compile] each compiled block class (a Flux model has two: double and single) has its own cache of 8 entries "
+    "(dynamo's recompile limit); every distinct input shape, stride layout and grad mode (train / eval) is one entry. "
+    "Reaching the limit raises with fullgraph=True and silently runs the block eagerly with fullgraph=False. Check "
+    "TORCH_LOGS=recompiles; keep shapes static (MLPerf warm-up with the real shapes, no compile after the timed run "
+    "starts)."
+)
+_warned = False
+
+
+def _warn_recompile_budget_once() -> None:
+    global _warned
+    if not _warned:
+        _warned = True
+        _LOG.warning(_RECOMPILE_NOTE)
+
+
+def compile_units(model: Any) -> List[Any]:
+    """The modules to compile: the model's ``fsdp_wrap_units()`` (after wrapping these are the FSDP modules or the
+    checkpoint wrappers), each looked through a checkpoint wrapper to the block itself."""
+    return [getattr(u, "_checkpoint_wrapped_module", u) for u in model.fsdp_wrap_units()]
+
+
+def apply_compile(model: Any, cfg: CompileConfig) -> Any:
+    kwargs = cfg.compile_kwargs()
+    _warn_recompile_budget_once()
+    if not hasattr(model, "fsdp_wrap_units"):
+        raise ValueError("primus_diffusion_compile.enable is set but the model has no fsdp_wrap_units()")
+    prepare = getattr(model, "prepare_for_compile", None)
+    if prepare is not None:
+        prepare()  # model-specific input stabilisation (e.g. Flux single blocks: contiguous outputs)
+    n = 0
+    for unit in compile_units(model):
+        unit.compile(**kwargs)
+        n += 1
+    if n == 0:
+        raise ValueError("primus_diffusion_compile.enable is set but the model has no fsdp_wrap_units()")
+    _LOG.info("[compile] compiled %d wrap units (strategy=%s, %s)", n, cfg.strategy, kwargs)
+    return model
+
+
+class CompileBuildHook:
+    name = "compile"
+    order = COMPILE_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        return CompileConfig.from_options().enable  # also validates the section
+
+    def apply(self, model: Any, config: Any) -> Any:
+        from primus.backends.diffusion.diffusers.distributed.state import (
+            get_parallel_mesh,
+        )
+
+        pmesh = get_parallel_mesh()
+        check_context_parallel(pmesh.dims.cp if pmesh is not None else 1)
+        if not options.explicit("primus_diffusion_compile.enable") and not (
+            hasattr(model, "fsdp_wrap_units") and compile_units(model)
+        ):
+            # enabled by the perf policy, not by the user: a model without wrap units runs eagerly (logged)
+            _LOG.warning("perf policy: compile left off: the model has no fsdp_wrap_units()")
+            return model
+        return apply_compile(model, CompileConfig.from_options())
+
+
+class CompilePrepareBuildHook:
+    """Runs the model's ``prepare_for_compile()`` before activation checkpointing (300) and FSDP (400) wrap the blocks.
+    Applies exactly when the compile hook does (the model has ``prepare_for_compile``)."""
+
+    name = "compile_prepare"
+    order = COMPILE_PREPARE_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        if getattr(model, "prepare_for_compile", None) is None or not CompileConfig.from_options().enable:
+            return False
+        # enabled by the perf policy, not by the user: a model without wrap units is left eager by the compile hook
+        return options.explicit("primus_diffusion_compile.enable") or bool(
+            hasattr(model, "fsdp_wrap_units") and compile_units(model)
+        )
+
+    def apply(self, model: Any, config: Any) -> Any:
+        model.prepare_for_compile()
+        return model

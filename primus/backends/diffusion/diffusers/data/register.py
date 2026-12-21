@@ -49,7 +49,12 @@ def build_synthetic_latents(model: Any = None, config: Optional[Mapping[str, Any
     cfg = DataConfig.from_options()
     dp_rank, dp_size = dp_slice(config or {})
     return SyntheticLatentsSource(
-        SyntheticConfig.from_options(), cfg, dp_rank, dp_size, adapter=_adapter(model, cfg)
+        SyntheticConfig.from_options(),
+        cfg,
+        dp_rank,
+        dp_size,
+        adapter=_adapter(model, cfg),
+        device=(config or {}).get("device"),
     )
 
 
@@ -64,12 +69,14 @@ def build_online(model: Any = None, config: Optional[Mapping[str, Any]] = None):
     missing = [k for k in ("reader", "vae", "text_encoder") if not getattr(cfg, k)]
     if missing:
         raise ValueError("the online data source needs primus_diffusion_data." + ", ".join(missing))
-    try:
-        import torch
+    device = config.get("device")  # the trainer's device (a gloo run on a GPU node is on the CPU)
+    if device is None:
+        try:
+            import torch
 
-        device = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
-    except Exception:  # noqa: BLE001
-        device = "cpu"
+            device = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
+        except Exception:  # noqa: BLE001
+            device = "cpu"
     dp_rank, dp_size = dp_slice(config)
     parts = {
         k: load_callable(getattr(cfg, k))(config=config, device=device)
