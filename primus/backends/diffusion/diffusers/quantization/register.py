@@ -1,0 +1,73 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Registers the quantization hook with the trainer (imported by ``components.load_all``).
+
+Importing this module needs no GPU and no Primus-Turbo; Turbo is imported when the hook applies.
+"""
+
+import logging
+
+from primus.backends.diffusion.diffusers.protocols import (
+    extension_points,
+    register_model_build_hook,
+    register_state_provider,
+    register_step_callback,
+)
+from primus.backends.diffusion.diffusers.quantization import (  # noqa: F401  (declares the options)
+    precision,
+)
+from primus.backends.diffusion.diffusers.quantization.hook import QuantizationBuildHook
+from primus.backends.diffusion.diffusers.quantization.schedule import (
+    FpropSwitchSchedule,
+)
+
+_hook = QuantizationBuildHook()
+if not any(h.name == _hook.name for h in extension_points.model_build_hooks):
+    register_model_build_hook(_hook)
+
+
+_LOG = logging.getLogger(__name__)
+
+
+_schedule = next((c for c in extension_points.step_callbacks if isinstance(c, FpropSwitchSchedule)), None)
+if _schedule is None:
+    _schedule = register_step_callback(FpropSwitchSchedule())
+
+
+class PrecisionStateProvider:
+    """Records the precision mode in the checkpoint's trainer state and warns when a resume changes it.
+
+    The weights are the same whatever the mode (the swap keeps the ``state_dict``), so a resume under another
+    precision loads; the warning says the continuation is not the run that was saved."""
+
+    name = "precision"
+
+    def state_dict(self):
+        p = precision.Precision.from_options()
+        return {"linear": p.linear, "fp8_granularity": p.fp8_granularity, "fp8_format": p.fp8_format,
+                "mxfp4_backward": p.mxfp4_backward,
+                "groups": dict(p.groups), "fprop_switch_step": p.fprop_switch_step,
+                "fprop_after_switch": p.fprop_after_switch, "eval_precision": p.eval_precision,
+                "fprop_switched": _schedule.switched_next}  # fmt: skip
+
+    def load_state_dict(self, state):
+        state = dict(state)
+        # the schedule follows the step and only warns when this flag disagrees (see schedule.py)
+        _schedule.saved_switched = state.pop("fprop_switched", None)
+        now = self.state_dict()
+        now.pop("fprop_switched")
+        diff = {k: (v, now.get(k)) for k, v in state.items() if now.get(k) != v}
+        if diff:
+            _LOG.warning(
+                "[precision] resuming under a different precision than the checkpoint was saved with "
+                "(saved, now): %s",
+                diff,
+            )
+
+
+if "precision" not in extension_points.state_providers:
+    register_state_provider(PrecisionStateProvider())
