@@ -14,8 +14,9 @@ WHAT THESE ARE DEFENDING:
   they would do nothing while logging that they are installed. They must refuse torch 2.14, where
   FSDP2's backward all-gathers hang. Where a symmetric-memory rendezvous fails (torch's legacy
   ProcessGroupNCCL on ROCm), they must leave every unit on RCCL's kernels rather than fail at the
-  first all-gather, and name the engine that works. The collectives themselves need several GPUs
-  and are not run here.
+  first all-gather, and name the engine that works. They must still install, with a warning, when
+  HIP has fewer than 4 hardware queues, where their stream can share one with compute. The
+  collectives themselves need several GPUs and are not run here.
 """
 
 import importlib
@@ -124,6 +125,16 @@ class TestCopyEngineHelpers:
         assert ("TORCH_DIST_USE_NCCL2=1" in ce_all_gather.legacy_engine_hint(group)) is names_fix
         assert ce_all_gather.legacy_engine_hint(_Group()) == ""
 
+    @pytest.mark.parametrize("value,few", [(None, None), ("2", 2), ("4", None), ("8", None), ("x", None)])
+    def test_few_hw_queues(self, monkeypatch, value, few):
+        from primus.backends.automodel.distributed import ce_all_gather
+
+        if value is None:
+            monkeypatch.delenv("GPU_MAX_HW_QUEUES", raising=False)
+        else:
+            monkeypatch.setenv("GPU_MAX_HW_QUEUES", value)
+        assert ce_all_gather.few_hw_queues() == few
+
 
 class TestCopyEngineInstall:
     @pytest.mark.parametrize("module_name", ["ce_all_gather", "ce_reduce_scatter"])
@@ -136,6 +147,31 @@ class TestCopyEngineInstall:
         monkeypatch.setattr(ce_all_gather, "kernel_supported", lambda: True)
         monkeypatch.setattr(torch, "__version__", "2.14.0+rocm10.1.0")
         assert module.install() is False
+
+    @pytest.mark.parametrize("module_name", ["ce_all_gather", "ce_reduce_scatter"])
+    @pytest.mark.parametrize("queues,warns", [("2", True), ("4", False), (None, False)])
+    def test_installs_and_warns_below_four_hw_queues(self, module_name, queues, warns, monkeypatch, caplog):
+        import torch
+        from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
+
+        from primus.backends.automodel.distributed import ce_all_gather
+
+        module = importlib.import_module(f"primus.backends.automodel.distributed.{module_name}")
+        # install() patches FSDP2 and registers an exit hook; put both back afterwards.
+        monkeypatch.setattr(module, "_installed", False)
+        monkeypatch.setattr(FSDPState, "_lazy_init", FSDPState._lazy_init)
+        monkeypatch.setattr(ce_all_gather.atexit, "register", lambda fn: fn)
+        monkeypatch.setattr(ce_all_gather, "kernel_supported", lambda: True)
+        monkeypatch.setattr(torch, "__version__", "2.15.0+rocm10.3.0rc0")
+        for name, value in ce_all_gather.REQUIRED_ENV.items():
+            monkeypatch.setenv(name, value)
+        if queues is None:
+            monkeypatch.delenv("GPU_MAX_HW_QUEUES", raising=False)
+        else:
+            monkeypatch.setenv("GPU_MAX_HW_QUEUES", queues)
+        with caplog.at_level("WARNING"):
+            assert module.install() is True
+        assert any("GPU_MAX_HW_QUEUES" in r.getMessage() for r in caplog.records) is warns
 
 
 class _Group:

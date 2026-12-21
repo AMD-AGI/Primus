@@ -28,7 +28,10 @@ REQUIRES:
   also find the group's communicator: torch's nccl2 engine publishes it, but the legacy
   ProcessGroupNCCL does not on ROCm in torch 2.15, so there ``TORCH_DIST_USE_NCCL2=1`` is needed
   (the Primus images set 0). One rendezvous at the first forward checks, and the patch is not
-  applied when it fails.
+  applied when it fails. HIP needs at least 4 hardware queues per GPU (``GPU_MAX_HW_QUEUES``:
+  HIP's default; Primus's launcher sets 2). With fewer, the all-gathers' stream can share a queue
+  with the compute stream, whose kernels then wait behind the copy engines' waits for the other
+  ranks; the patch still applies, with a warning.
 
 NUMERICS:
   An all-gather copies bytes, so results are unchanged bit for bit.
@@ -56,6 +59,7 @@ _ATTACHED_ATTR = "_primus_ce_all_gather"
 # Read once at install; set by the runner before NCCL initializes, not settings.
 REQUIRED_ENV = {"NCCL_CTA_POLICY": "2", "NCCL_CUMEM_ENABLE": "1"}
 MIN_TORCH = (2, 15)
+MIN_HW_QUEUES = 4
 _installed = False
 # The checks' buffers stay allocated: the pool would otherwise hand their blocks out again.
 _check_buffers: list = []
@@ -82,6 +86,15 @@ def torch_supported() -> bool:
 def missing_env() -> list[str]:
     """``REQUIRED_ENV`` entries this process does not have, as ``NAME=value-it-has``."""
     return [f"{k}={os.environ.get(k)}" for k, v in REQUIRED_ENV.items() if os.environ.get(k) != v]
+
+
+def few_hw_queues() -> int | None:
+    """``GPU_MAX_HW_QUEUES`` when it is set below ``MIN_HW_QUEUES``, else None (unset: HIP's default, 4)."""
+    try:
+        queues = int(os.environ.get("GPU_MAX_HW_QUEUES", ""))
+    except ValueError:
+        return None
+    return queues if queues < MIN_HW_QUEUES else None
 
 
 def pin_symm_mem_pools() -> None:
@@ -205,6 +218,15 @@ def install() -> bool:
             " ".join(wrong),
         )
         return False
+    queues = few_hw_queues()
+    if queues is not None:
+        logger.warning(
+            "[PrimusCEAllGather] GPU_MAX_HW_QUEUES=%d: with fewer than %d hardware queues the all-gathers can "
+            "share one with the compute stream, which then waits behind them; launch with GPU_MAX_HW_QUEUES=%d.",
+            queues,
+            MIN_HW_QUEUES,
+            MIN_HW_QUEUES,
+        )
 
     from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
 

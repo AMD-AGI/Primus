@@ -37,8 +37,9 @@ REQUIRES:
   NCCL initializes, and a process-group engine whose communicator NCCL symmetric memory can find
   (``TORCH_DIST_USE_NCCL2=1`` on torch 2.15; checked at the first forward); without them the patch
   is not applied. RCCL's copy-engine path segfaults when it is called on the default stream;
-  FSDP2 issues its reduce-scatters on its own stream. Memory: the staging buffer, the size of the
-  largest unit's gradients.
+  FSDP2 issues its reduce-scatters on its own stream. At least 4 hardware queues per GPU
+  (``GPU_MAX_HW_QUEUES``), as for the all-gathers: with fewer the patch still applies, with a
+  warning. Memory: the staging buffer, the size of the largest unit's gradients.
 
 NUMERICS:
   The mean adds the copies in FP32 and rounds to BF16 once, where RCCL's ring rounds after each
@@ -201,6 +202,16 @@ def install() -> bool:
             " ".join(wrong),
         )
         return False
+    queues = ce_all_gather.few_hw_queues()
+    if queues is not None:
+        logger.warning(
+            "[PrimusCEReduceScatter] GPU_MAX_HW_QUEUES=%d: with fewer than %d hardware queues the "
+            "reduce-scatters can share one with the compute stream, which then waits behind them; launch with "
+            "GPU_MAX_HW_QUEUES=%d.",
+            queues,
+            ce_all_gather.MIN_HW_QUEUES,
+            ce_all_gather.MIN_HW_QUEUES,
+        )
 
     from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
 
