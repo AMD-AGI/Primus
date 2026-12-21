@@ -1,0 +1,145 @@
+# FLUX.1-schnell MLPerf recipe "A6W4" on the diffusers path of the diffusion backend (model: flux.1_schnell_diffusers.yaml).
+# It follows the native FLUX.1 MLPerf v6.1 submission (flux.1_schnell_t2i-pretrain.yaml + config_common.sh in this directory;
+# native path of the diffusion backend, TorchTitan model), which ran on 4 nodes.
+#
+# Recipe:  A6W4 forward (MXFP6 E2M3 activation x MXFP4 E2M1 weight, 16-point Hadamard), MXFP4 backward (16-point Hadamard,
+#          round to nearest) on every block linear (228), bf16 attention / norms / RoPE / GELU / AdaLN / embedders.
+#          FSDP2 (HSDP at 8 nodes), fp32 master weights, bf16 reduce-scatter, FSDP2 pre-quantized weight gather (one-pass
+#          copy-out), the Flux fused ops, `fused_linear1`, torch.compile per block.
+#          From `FLUX_FPROP_SWITCH_STEP` (4 nodes 7325, 8 nodes 4150, 1 node never) the forward runs in delayed tensorwise FP8
+#          and the fused ops of the A6W4 forward are turned off; the fused keys below are those of the steps before the switch.
+# Nodes:   config_MI355X_{1,4,8}x8x32_diffusers_a6w4.sh (batch, LR, warm-up, switch step, dp_replicate). The values below are the
+#          4-node ones; every per-node value is an environment variable of the existing launchers.
+# Attention: `flash` (Primus-Turbo flash_attn_func on aiter FMHA v3, the "a16" kernels). The native submission ran its FlyDSL
+#          attention; this recipe does not select it. Both kernels are bf16.
+#
+# Status: this recipe has not run on a GPU yet, and FSDP2 has not run on more than one node with the A6W4 forward.
+#
+# No checkpoint is written (the native recipe keeps none either): training.output_dir is unset.
+
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:flux.1_schnell_t2i_diffusers-a6w4-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: flux.1_schnell_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:30000}
+        gradient_accumulation_steps: ${GRADIENT_ACCUMULATION_STEPS:1}
+        save_steps: 0
+        seed: ${SEED:10007}
+
+      checkpoint:
+        resume: false
+        final_save: false
+
+      # The MLPerf Flux arrow layout: cc12m_preprocessed (train), coco_preprocessed (eval), empty_encodings.
+      data:
+        source: flux_precomputed
+        path: ${DATASET_PATH:}
+
+      primus_diffusion_data:
+        batch_size: ${LOCAL_BATCH_SIZE:32}
+        sharding: contiguous
+        eval_path: ${EVAL_DATASET_PATH:}
+        empty_encodings_path: ${EMPTY_ENCODINGS_PATH:}
+        prompt_dropout: ${PROMPT_DROPOUT_PROB:0.1}
+        mlperf_counts: true
+
+      # AdamW on the local shards (the optimizer `auto` resolves to local_shard under FSDP2); eps 1e-8 and clip 1.0 are the defaults.
+      optimizer:
+        lr: ${LR:2.5e-4}
+        weight_decay: 0.1
+        betas: [0.9, 0.95]
+
+      # Linear warm-up, then constant: min(1, (step + 1) / warmup_steps). 0 = no warm-up.
+      lr_scheduler:
+        type: linear_warmup
+        warmup_steps: ${WARMUP_STEPS:1600}
+
+      parallelism:
+        sp_size: 1
+        dp_replicate: ${DP_REPLICATE:1}  # 8 nodes: 2 (HSDP 2 x 32)
+
+      primus_diffusion_objective:
+        name: flux_mlperf
+
+      primus_diffusion_attention:
+        backend: flash
+
+      primus_diffusion_perf:
+        policy: performance
+        sync_free: true
+
+      # The two Inductor settings are the environment variables TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=1 and
+      # TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE=1 as compile options.
+      primus_diffusion_compile:
+        enable: true
+        options:
+          combo_kernels: true
+          coordinate_descent_tuning: true
+          max_autotune_pointwise: true
+
+      primus_diffusion_parallel:
+        sharding: zero3  # FSDP2; parallelism.dp_replicate > 1 is HSDP
+        activation_checkpointing: false  # also required with the delayed FP8 scales
+        reshard_after_forward: false
+        reduce_dtype: bfloat16
+        bf16_all_gather: true
+        # Copy-engine parameter all-gather; the native recipe attaches `single_blocks` only, both stacks are attached here.
+        all_gather_backend: rccl_sdma
+        sdma_modules:
+          - single_transformer_blocks
+          - transformer_blocks
+
+      primus_diffusion_precision:
+        linear: mxfp6
+        mxfp6_backward: mxfp4
+        mxfp6_backend: default
+        mxfp6_fprop_weight: mxfp4  # A6W4 forward
+        mxfp6_prequant_gather: true  # A6W4 row packs and MXFP4 column packs gathered pre-quantized
+        mxfp6_prequant_gather_one_pass_copy_out: true
+        # The FP8 forward switch step (0 = off, as on 1 node). The scaling stays at its default, `delayed`: setting
+        # fprop_switch_scaling with a switch step of 0 is refused, so it is not written here.
+        fprop_switch_step: ${FLUX_FPROP_SWITCH_STEP:0}
+
+      # The A6W4 fused ops and the fused single-block linear1.
+      primus_diffusion_flux:
+        fused_qkv: true
+        fused_adaln_dual: true
+        fused_qk_norm_rope: true
+        fused_qk_norm_rope_tables: bfloat16
+        fused_mlp: true
+        fused_single_mlp: true
+        fused_single_act_pack: true
+        fused_gated_residual: true
+        fused_bias_colsum: true
+        joint_single_stream: true
+        fused_ln_modulate_bwd: true
+        fused_attn_out_bias: true
+        fused_linear1: true
+
+      # The log states what the launcher did: MLPERF_CACHE_CLEARED is set by run_with_docker*.sh / run_and_time.sh.
+      primus_diffusion_mlperf:
+        enable: true
+        clear_caches: ${MLPERF_CACHE_CLEARED:false}
+        config_filename: ${MLLOG_CONFIG_FILENAME:config_MI355X_4x8x32_diffusers_a6w4.sh}
+        output_file: ${MLLOG_OUTPUT_FILE:/results/mlperf_logging.out}
+        target_eval_loss: ${TARGET_ACCURACY:0.586}
+        eval_interval_samples: ${VAL_CHECK_INTERVAL:262144}
+        eval_batch_size: ${EVAL_BATCH_SIZE:32}
+        warmup_train_steps: ${MLPERF_WARMUP_TRAIN_STEPS:2}
+        warmup_val_steps: ${MLPERF_WARMUP_VALIDATION_STEPS:2}
+        submission_division: closed
+        submission_org: ${MLLOG_SUBMISSION_ORG:AMD}
+        submission_platform: ${MLLOG_SUBMISSION_PLATFORM:MI355X}
+        submission_status: onprem
