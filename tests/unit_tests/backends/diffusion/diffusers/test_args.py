@@ -197,6 +197,49 @@ def test_every_key_the_trainer_reads_is_accepted(clean_options):
     assert args.sections["parallelism"]["ring_degree"] == 2
 
 
+def test_every_hf_example_and_preset_config_validates(clean_options):
+    """Each example under examples/diffusion and each model preset of the diffusers path goes through the
+    argument builder (the Primus runtime's YAML merge is replaced by a plain merge of the module/model files).
+    """
+    yaml = pytest.importorskip("yaml")
+    import os
+    import re
+
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
+    examples = os.path.join(root, "examples", "diffusion", "configs")
+    models = os.path.join(root, "primus", "configs", "models", "diffusion")
+
+    def load(path):
+        text = re.sub(r"\$\{[A-Za-z_0-9]+:([^}]*)\}", r"\1", open(path).read())  # ${VAR:default} -> default
+        return yaml.safe_load(text)
+
+    checked = 0
+    stages = set()
+    for dirpath, _, files in os.walk(examples):
+        for f in sorted(files):
+            if not f.endswith(".yaml"):
+                continue
+            for mod in (load(os.path.join(dirpath, f)).get("modules") or {}).values():
+                preset = os.path.join(models, str((mod or {}).get("model", "")))
+                if not os.path.isfile(preset) or (load(preset).get("model") or {}).get("impl") != "diffusers":
+                    continue  # a native-backend example
+                params = {**load(preset), **(mod.get("overrides") or {})}
+                module_cfg = os.path.join(
+                    root, "primus", "configs", "modules", "diffusion", str(mod["config"])
+                )
+                params["stage"] = load(module_cfg)["stage"]  # pre_trainer: pretrain, post_trainer: posttrain
+                _validated(params)
+                checked += 1
+                stages.add(params["stage"])
+    for f in sorted(os.listdir(models)):
+        model = load(os.path.join(models, f))
+        if (model.get("model") or {}).get("impl") == "diffusers":
+            _validated(model)  # a preset alone must be buildable
+            checked += 1
+    assert stages == {"pretrain", "posttrain"}  # the DPO example is among them
+    assert checked >= 8  # 4 examples + 4 presets at the time of writing: a vanished glob must not pass
+
+
 def test_component_declared_public_keys_are_accepted_through_the_real_adapter_to_setup_order(
     clean_options, tmp_path
 ):
@@ -215,6 +258,35 @@ def test_component_declared_public_keys_are_accepted_through_the_real_adapter_to
         args_mod.validate_public_keys(args.sections)
     finally:
         args_mod.PUBLIC_KEYS["data"].discard("my_new_key")
+
+
+def _flux_preset_params(example):
+    """A real Flux example through the real Primus config parser (the path the launcher takes)."""
+    from pathlib import Path
+
+    from primus.core.config.primus_config import get_module_config, load_primus_config
+
+    root = Path(__file__).resolve().parents[5]
+    path = root / "examples/diffusion/configs/MI355X" / example
+    return get_module_config(load_primus_config(path), "pre_trainer").params
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        "flux.1_schnell_t2i_diffusers-synthetic-pretrain.yaml",
+        "flux.1_schnell_t2i_diffusers-pretrain-bench.yaml",
+    ],
+)
+def test_flux_preset_seeds_torchtitan_init_from_training_seed(example, clean_options, tmp_path, monkeypatch):
+    pytest.importorskip("yaml")
+    monkeypatch.setenv("PRIMUS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "run"))
+    params = _flux_preset_params(example)
+    assert params.model.config.init == "torchtitan"
+    args = _build(params)
+    assert args.sections["training"]["seed"] is not None
+    assert args.model["config"]["seed"] == args.sections["training"]["seed"]
 
 
 def test_explicit_model_seed_wins_over_training_seed(clean_options):
@@ -261,3 +333,45 @@ def test_other_models_never_get_a_seed(name, clean_options):
 def test_no_training_seed_leaves_the_model_error_as_guard(clean_options):
     args = _flux({"init": "torchtitan"})
     assert "seed" not in args.model["config"]
+
+
+WAN_DIFFUSERS_PRESETS = [
+    "wan2.1_t2v_1.3b_diffusers-pretrain.yaml",
+    "wan2.1_t2v_1.3b_diffusers-dpo-posttrain.yaml",
+    "wan2.1_t2v_14b_diffusers-pretrain.yaml",
+    "wan2.1_t2v_14b_diffusers-synthetic-12480tok-pretrain.yaml",
+    "wan2.1_t2v_14b_diffusers-synthetic-37440tok-pretrain.yaml",
+    "wan2.2_t2v_a14b_diffusers-pretrain.yaml",
+    "wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain.yaml",
+]
+
+
+def _preset_params(example, stage):
+    from pathlib import Path
+
+    from primus.core.config.primus_config import get_module_config, load_primus_config
+
+    root = Path(__file__).resolve().parents[5]
+    path = root / "examples/diffusion/configs/MI355X" / example
+    return get_module_config(load_primus_config(path), stage).params
+
+
+@pytest.mark.parametrize("example", WAN_DIFFUSERS_PRESETS)
+def test_wan_diffusers_presets_select_turbo_flash_attention(example, clean_options, tmp_path, monkeypatch):
+    """Without this key the default is sdpa: the Turbo hook is not applied and Wan runs torch SDPA.
+    Same key and value as the Flux examples."""
+    pytest.importorskip("yaml")
+    monkeypatch.setenv("PRIMUS_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "run"))
+    stage = "post_trainer" if "posttrain" in example else "pre_trainer"
+    args = _validated(_preset_params(example, stage))
+    assert args.model["name"] == ("wan2_2_a14b" if "wan2.2" in example else "wan")
+    assert options.string("primus_diffusion_attention.backend", "sdpa") == "flash"
+
+
+def test_every_diffusers_wan_example_is_covered_by_the_flash_test():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[5]
+    found = sorted(p.name for p in (root / "examples/diffusion/configs").glob("*/wan*_diffusers-*.yaml"))
+    assert found == sorted(WAN_DIFFUSERS_PRESETS)  # a new Wan diffusers preset must set the attention backend

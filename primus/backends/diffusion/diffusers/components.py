@@ -39,6 +39,7 @@ CORE_PACKAGES = frozenset(
         "export",
         "generate",
         "metrics",
+        "mlperf",
         "objectives",
         "quantization",
         "resilience",
@@ -113,6 +114,10 @@ REQUIRES = {
         ("step guard", _guards, {"_SpikeGuardAdapter"}),
     ],
     "metrics": [("step callback", _callback_kinds, {"MetricsCallback"})],
+    "mlperf": [
+        ("step callback", _callback_kinds, {"MLPerfCallback"}),
+        ("step guard", _guards, {"MLPerfStopGuard"}),
+    ],
     "data": [("data sources", _sources, {"latents", "online"})],
     "objectives": [("objective", _objectives, {"dpo"})],
     "samplers": [("sampler", _samplers, {"flow_match"})],
