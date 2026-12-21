@@ -27,7 +27,9 @@ Turbo's ops, with no kernel and no autograd of its own. ``linear_act_fp6`` takes
 it (a bf16 or fp32 master cast to bf16, or the pre-quantized weight the ``mxfp6_prequant_gather`` of FSDP2 builds; the ``zero1_flat``
 form comes with that sharding's change). The call passes the ``main_grad`` arguments of ``quantization/wgrad_args.py`` once a weight
 carries ``FUSED_WGRAD_FLAG``, which ``flat_fused_wgrad`` (a later change) sets; in this change nothing sets it, so the call passes none,
-and a recipe with no weight gradient into ``main_grad`` (A6W4, also a later change) passes none either.
+and the A6W4 recipe, which has no weight gradient into ``main_grad``, passes none either. The A6W4 forward runs it as Turbo's A6W4 branch of
+``linear_act_fp6`` (the bias in the GEMM epilogue, padded from the MLP's ``[F]`` to ``[N]`` by Turbo), on FSDP2 with
+``mxfp6_prequant_gather`` (``linear1`` is one more ``Float6Linear`` of the wrap unit: its ``[3Ko + F, H]`` weight is one A6W4 shard weight).
 
 Requires (each a ``ValueError`` naming the missing key, at setup and again at build): ``fused_single_mlp`` (the key replaces the call
 that key's forward makes), ``fused_qkv`` and ``fused_qk_norm_rope`` (the attention reads the projection output in place) and
