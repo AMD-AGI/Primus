@@ -18,10 +18,10 @@ linears, the attention and the communication is **derived** from the run's optio
 * attention: ``fp8`` for ``primus_diffusion_attention.backend: fp8``, else ``bfloat16``;
 * communication: the lowest of the parameter all-gather dtype (bfloat16 with ``primus_diffusion_parallel.bf16_all_gather``,
   else the module's own parameter dtype), the gradient reduce dtype (``primus_diffusion_parallel.reduce_dtype``, float32 by
-  default) and, with ``primus_diffusion_precision.mxfp6_prequant_gather``, the payload of the pre-quantized gather: the
-  gathered weights are the MXFP6 forward packs and the MXFP4 gradient packs (the key needs ``mxfp6_backward: mxfp4``), so
-  the lowest precision on the wire is ``mxfp4``. Options the derivation does not know are refused
-  (:func:`check_understood`).
+  default) and, with ``primus_diffusion_precision.mxfp6_prequant_gather``, the payload of the pre-quantized gather (FSDP2 or
+  ``sharding: zero1_flat``): the gathered weights are the MXFP6 forward packs and the MXFP4 gradient packs (the key needs
+  ``mxfp6_backward: mxfp4``), so the lowest precision on the wire is ``mxfp4``. Options the derivation does not know are
+  refused (:func:`check_understood`).
 """
 
 from __future__ import annotations
@@ -59,6 +59,8 @@ UNDERSTOOD_KEYS = {
         # where the same bf16 gradients are written (the flat buffer's ``main_grad``) and how the sharded masters are stepped (stock,
         # overlapped or fused): no gather or reduce dtype changes
         "flat_fused_wgrad", "flat_optimizer",
+        # the parameter storage dtype: read from the module by the derivation, so no option changes what it reports
+        "param_dtype",
     },
     "primus_diffusion_precision": {
         "linear", "fp8_granularity", "fp8_format", "mxfp4_backward", "mxfp6_backward", "mxfp6_backend", "mxfp4_gradient_sr", "mxfp4_preshuffle",
