@@ -62,6 +62,7 @@ def test_hook_orders_and_discovery(fresh_options):
         FSDP_HOOK_ORDER,
     )
     from primus.backends.diffusion.diffusers.distributed.mx6_prequant_gather import (
+        COPY_OUT_HOOK_ORDER,
         PREQUANT_HOOK_ORDER,
     )
     from primus.backends.diffusion.diffusers.engine.engine import LORA_ORDER
@@ -79,10 +80,11 @@ def test_hook_orders_and_discovery(fresh_options):
         AC_HOOK_ORDER,
         PREQUANT_HOOK_ORDER,  # the pre-quantized FSDP2 all-gather wraps the weights FSDP is about to shard
         FSDP_HOOK_ORDER,
+        COPY_OUT_HOOK_ORDER,  # the one-pass copy-out goes onto the param groups FSDP just made
     ]
 
     chain.append(COMPILE_HOOK_ORDER)  # compile runs after FSDP wrapping
-    assert chain == [100, 150, 200, 250, 260, 290, 300, 350, 400, 500] and chain == sorted(chain)
+    assert chain == [100, 150, 200, 250, 260, 290, 300, 350, 400, 450, 500] and chain == sorted(chain)
     # the registered hooks, strictly, in a fresh interpreter (other tests in this process swap the registry's contents)
     code = (
         "from primus.backends.diffusion.diffusers import components\n"
@@ -101,6 +103,7 @@ def test_hook_orders_and_discovery(fresh_options):
         ("mxfp6_prequant_gather", 350),
         ("fsdp", 400),
         ("ddp", 400),
+        ("mxfp6_a6w4_copy_out", 450),
         ("compile", 500),
     ]
 

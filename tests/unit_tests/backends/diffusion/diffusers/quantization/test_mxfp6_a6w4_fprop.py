@@ -9,8 +9,10 @@
 ``Float6QuantConfig.fprop_weight_format = E2M1_X2``.
 
 Covered: the option rules (default ``mxfp6``, the default recipe byte for byte unchanged), the mapping, each refusal
-(no MXFP4 backward, the fused MLP keys, the pre-quantized gather, a backend the A6W4 GEMMs do not run on, no mxfp6 linear,
-a Turbo without the field), the swap selection of the Flux layouts, the setup check, and the checkpoint state.
+(no MXFP4 backward, the fused MLP keys, a backend the A6W4 GEMMs do not run on, no mxfp6 linear, a Turbo without the field),
+the pre-quantized gather (accepted with the A6W4 forward on ``default`` / ``flydsl``; refused with bf16 eval), the A6W4 forward
+on ``zero1_flat`` (refused once, naming both keys), the swap selection of the Flux layouts, the setup check, and the checkpoint
+state.
 
 Primus-Turbo is replaced by the fake ``primus_turbo`` package of ``test_mxfp6_precision``; nothing here computes a GEMM.
 """
@@ -137,7 +139,6 @@ def test_refusals(fresh_options, opts, match):
         {"linear": "mxfp6", "mxfp6_fprop_weight": "mxfp4"},
         {"linear": "bf16", "mxfp6_fprop_weight": "mxfp4"},
         {**A6W4, "mxfp6_backend": "aiter"},
-        {**A6W4, "mxfp6_prequant_gather": True},
     ],
 )
 def test_the_refusal_names_the_key(fresh_options, opts):
@@ -159,17 +160,66 @@ def test_refused_with_each_fused_mlp_key_until_turbo_has_the_a6w4_variants(fresh
     assert prec.Precision.from_options().mxfp6_fprop_weight == "mxfp6"
 
 
-def test_refused_with_the_prequantized_gather_until_turbo_has_the_a6w4_planes(fresh_options):
-    mx.load(**A6W4, mxfp6_prequant_gather=True)
-    with pytest.raises(
-        ValueError, match=r"mxfp6_prequant_gather: the pre-quantized gather carries A6W6 planes"
-    ):
-        prec.Precision.from_options()
-    # the A6W6 recipe keeps its gather
+@pytest.mark.parametrize("backend", ["default", "flydsl"])
+def test_the_prequantized_gather_is_accepted_with_the_a6w4_forward(fresh_options, backend):
+    """The key is not refused with ``mxfp6_fprop_weight: mxfp4`` (the FSDP2 gather carries A6W4 shard packs), and its FLYDSL_HYBRID
+    rule (the tilescale layout of the A6W6 planes) does not apply, since the A6W4 GEMMs are FlyDSL kernels.
+    """
+    p = mx.precision(**A6W4, mxfp6_backend=backend, mxfp6_prequant_gather=True)
+    assert p.mxfp6_prequant_gather and p.mxfp6_fprop_weight == "mxfp4" and p.mxfp6_backend == backend
+    # the A6W6 recipe keeps its rules
     p = mx.precision(
         linear="mxfp6", mxfp6_backward="mxfp4", mxfp6_backend="flydsl_hybrid", mxfp6_prequant_gather=True
     )
     assert p.mxfp6_prequant_gather and p.mxfp6_fprop_weight == "mxfp6"
+    mx.load(linear="mxfp6", mxfp6_backward="mxfp4", mxfp6_backend="flydsl", mxfp6_prequant_gather=True)
+    with pytest.raises(ValueError, match="flydsl_hybrid"):
+        prec.Precision.from_options()
+
+
+@pytest.mark.parametrize("gather", [False, True])
+def test_the_a6w4_forward_is_refused_on_zero1_flat_naming_both_keys_and_what_is_missing(
+    fresh_options, gather
+):
+    """One refusal, in the precision validation: A6W4 with ``sharding: zero1_flat`` (its buckets have no A6W4 weight kind and
+    Turbo's A6W4 ops write no ``main_grad``), with or without the pre-quantized gather; every other sharding is accepted.
+    """
+    from primus.backends.diffusion.diffusers import options
+
+    recipe = dict(A6W4, mxfp6_backend="flydsl", **({"mxfp6_prequant_gather": True} if gather else {}))
+    options.load({SECTION: recipe, "primus_diffusion_parallel": {"sharding": "zero1_flat"}})
+    with pytest.raises(ValueError) as err:
+        prec.Precision.from_options()
+    message = str(err.value)
+    assert (
+        "mxfp6_fprop_weight=mxfp4" in message and "primus_diffusion_parallel.sharding: zero1_flat" in message
+    )
+    assert "zero1_flat buckets have no A6W4 weight kind" in message
+    assert "A6W4 ops write no weight gradient into main_grad" in message
+    for sharding in (None, "zero3", "zero2", "zero1", "ddp"):
+        options.load(
+            {SECTION: recipe, "primus_diffusion_parallel": {} if sharding is None else {"sharding": sharding}}
+        )
+        assert prec.Precision.from_options().mxfp6_fprop_weight == "mxfp4"
+    # the A6W6 forward on zero1_flat is the supported recipe
+    options.load(
+        {
+            SECTION: dict(linear="mxfp6", mxfp6_backward="mxfp4"),
+            "primus_diffusion_parallel": {"sharding": "zero1_flat"},
+        }
+    )
+    assert prec.Precision.from_options().mxfp6_fprop_weight == "mxfp6"
+
+
+def test_the_prequantized_gather_with_the_a6w4_forward_keeps_the_other_recipe_rules(fresh_options):
+    # the weight has no bf16 copy: no bf16 eval
+    mx.load(**A6W4, mxfp6_prequant_gather=True, eval_precision="bf16")
+    with pytest.raises(ValueError, match="no bf16 copy"):
+        prec.Precision.from_options()
+    # the A6W4 rules themselves still apply with the key on: a backend the A6W4 GEMMs do not run on
+    mx.load(**A6W4, mxfp6_prequant_gather=True, mxfp6_backend="flydsl_hybrid")
+    with pytest.raises(ValueError, match=r"mxfp6_backend must be default or flydsl \(got flydsl_hybrid\)"):
+        prec.Precision.from_options()
 
 
 # ---------------------------------------------------------------- the config handed to Turbo

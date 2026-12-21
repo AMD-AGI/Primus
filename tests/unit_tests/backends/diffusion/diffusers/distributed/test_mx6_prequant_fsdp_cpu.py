@@ -32,3 +32,46 @@ def _free_port():
 @pytest.mark.parametrize("reshard", [True, False], ids=["reshard_after_forward", "no_reshard"])
 def test_prequantized_shards_train_to_the_single_process_result(reshard, grouped):
     mp.spawn(mx6_prequant_worker.run, args=(2, _free_port(), reshard, grouped), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("a6w4", ["k_major", "rank_major"])
+@pytest.mark.parametrize("reshard", [True, False], ids=["reshard_after_forward", "no_reshard"])
+def test_a6w4_prequantized_shards_train_to_the_single_process_result(reshard, a6w4):
+    """The A6W4 gather: four payloads, the dgrad slabs gathered K-major by FSDP2's ``AllGatherInput(dim=1)`` copy-out or
+    rank-major and regrouped by the weight (a torch without the records). The fake weight checks the dgrad planes against its
+    forward planes at every use."""
+    from primus.backends.diffusion.diffusers.distributed import (
+        mx6_prequant_shard as shard_mod,
+    )
+
+    if a6w4 == "k_major" and shard_mod.AllGatherInput is None:
+        pytest.skip("this torch has no FSDP2 AllGatherInput records")
+    mp.spawn(mx6_prequant_worker.run, args=(2, _free_port(), reshard, False, a6w4), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("hsdp", [False, True], ids=["fsdp2", "hsdp"])
+@pytest.mark.parametrize("reshard", [True, False], ids=["reshard_after_forward", "no_reshard"])
+def test_a6w4_one_pass_copy_out_trains_to_the_single_process_result(reshard, hsdp):
+    """The A6W4 gather with uint8 payloads and the one-pass copy-out installed on the real FSDP2 param groups (Turbo's install helper faked,
+    its function writing torch's bytes and counting its calls): the masters equal the single-process reference, the function ran on every
+    gather of the A6W4 groups and fell back on none. HSDP: 2 replicas x 2 shards, the shard group is the mesh's last dimension.
+    """
+    from primus.backends.diffusion.diffusers.distributed import (
+        mx6_prequant_shard as shard_mod,
+    )
+
+    try:
+        from torch.distributed.fsdp._fully_shard._fsdp_collectives import (  # noqa: F401
+            _default_all_gather_output_fn,
+        )
+    except ImportError:
+        pytest.skip("this torch has no FSDP2 all-gather output function")
+    if shard_mod.AllGatherInput is None:
+        pytest.skip("this torch has no FSDP2 AllGatherInput records")
+    world = 4 if hsdp else 2
+    mp.spawn(
+        mx6_prequant_worker.run,
+        args=(world, _free_port(), reshard, False, "k_major", True, hsdp),
+        nprocs=world,
+        join=True,
+    )
