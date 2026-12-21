@@ -237,6 +237,40 @@ checkpoint time (`DiffusersEngine._init_unstepped_optimizer_state`), or a checkp
 * Data sources read `dp_rank` / `dp_size` from their config (`data_source.dp_slice`); one that ignores them
   feeds every data-parallel rank the same samples.
 
+## Flux fused projections and Turbo ops (`primus_diffusion_flux.*`)
+
+All opt-in, default off, no kernels and no environment variables (`models/flux/fused_qkv.py`, `models/flux/fused_ops.py`).
+`fused_qkv` fuses every attention's `to_q/to_k/to_v` into `to_qkv` and a double block's text-stream `add_q/k/v_proj` into
+`to_added_qkv` (originals deleted; the build hook is `distributed/projection_fusion.py`, order 150: after the attention backend,
+before quantization, LoRA, CP, AC and FSDP; `save_pretrained` and the weight export write the stock diffusers names, the
+fused rows are split back; a DCP resume checkpoint keeps the fused names, so a resume needs the same value, and a mismatch
+is refused at resume; refused with LoRA, a quantized precision, DTensor or non-plain projections, `primus_diffusion_precision.groups`, context,
+tensor and pipeline parallelism). `fused_gelu` (Turbo `linear_gelu`: MLP
+up-projection + tanh GELU of both block types, and the single-stream concat), `fused_adaln` (`adaln_modulate`, needs
+`fused_gelu`, gfx950 only) and `fused_adaln_dual` (`gated_residual_adaln`, gfx950 only) bind the AutoModel backend's
+fused block forwards to the block instances of the model (build hook `flux_fused_ops`, order 160), so no diffusers class
+is patched. A request that cannot be honoured raises at build: Primus-Turbo missing an op, not gfx950, a diffusers
+forward other than 0.38.0's to 0.43.0's, a quantized, frozen, LoRA-wrapped or DTensor linear, an existing instance
+`forward`. Per call, a non-CUDA activation or a block with a hook or another norm keeps diffusers' forward; a shape limit of
+the op (token counts, hidden size) is left to the op, which raises. The Turbo ops take BF16 operands only and are not
+autocast-aware, so the op forwards hand their operands over per call: under the trainer's default precision
+(FP32 master weights under BF16 autocast) the FP32 parameters and the
+FP32 outputs of autocast's LayerNorm are cast to BF16 with a differentiable cast (as autocast does for a linear; the
+gradient reaches the FP32 master), BF16 parameters (`bf16_all_gather`) are used as they are,
+and a call whose operands are not BF16 without BF16 autocast, or that runs under autocast in another dtype, raises with
+the key and the operand named, instead of running diffusers' forward unfused. `fused_qkv` is plain PyTorch and needs none
+of this. The three op keys are not bit-identical to the unfused forward under autocast: an op rounds the modulated
+LayerNorm output (`norm(x) * (1 + scale) + shift`) to BF16 once, inside the kernel, where the unfused forward keeps it in
+FP32 until the next linear's input cast, and an op rounds the gated residual (`x + gate * attn`) once, where the unfused
+forward rounds `gate * attn` and then the sum. The difference is BF16 rounding, and the op rounds less. Confirm in a
+trace that the ops ran. The fused q/k RMSNorm + RoPE op is not wired by these keys.
+
+Switching `fused_qkv` between runs: a fused checkpoint and an unfused run refuse each other at resume, in both
+directions. To change the key, take the diffusers-format directory the run wrote (`final/`, or `save_pretrained`; both use
+the stock names) and start a new run with the other value and `model.config.load_from_pretrained_path` set to that
+directory; the optimizer state and the data position are not carried over. The three op keys do not change the checkpoint
+layout.
+
 ## Wan 2.2 A14B (two timestep experts)
 
 `models/wan/a14b.py`, model name `wan2_2_a14b` (T2V; subclass of the Wan 2.1 model, same VAE, UMT5 conditioning, FSDP
