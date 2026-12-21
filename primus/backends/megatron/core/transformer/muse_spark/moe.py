@@ -197,6 +197,10 @@ class MuseSparkTopKRouter(_FSDP2LayoutBase, _RouterBase):
             use_primus = _primus_router_args_present()
             if use_primus is not None:
                 self.__dict__["_use_primus_routing"] = use_primus
+        # The top-k sigmoid weights are normalized by Megatron's topk_routing_with_score_function:
+        # s / (sum + 1e-20). HF (norm_topk_prob_eps) and torchtitan's 816B flavor add 1e-15. In fp32
+        # the two agree bit for bit unless the selected scores sum to less than about 5e-8 (every
+        # selected logit below about -17), so the difference is not reproduced.
         if PrimusTopKRouter is not None and not use_primus:
             # skip PrimusTopKRouter in the MRO: the upstream TopKRouter.routing
             return super(PrimusTopKRouter, self).routing(logits, **kwargs)

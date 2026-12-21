@@ -3,7 +3,7 @@
 This guide explains how to build the **full Primus training software stack directly on a host machine**, without using the AMD published training Docker image. It is intended for users who, for policy or operational reasons, cannot run containers and need to reproduce the same environment on bare metal.
 
 It is derived from the official training Dockerfile — currently
-[`Dockerfile.primus-v26.10`](https://github.com/AMD-AGI/Primus/blob/main/.github/workflows/docker-release/Dockerfile.primus-v26.10) — and installs the same components and versions. Wherever possible, everything is installed **inside a Python virtual environment and without `sudo`**. The only steps that require root are a small set of OS-level system libraries (installed with `apt`), and a couple of optional networking packages used for multi-node training.
+[`Dockerfile.primus-v26.11`](https://github.com/AMD-AGI/Primus/blob/main/.github/workflows/docker-release/Dockerfile.primus-v26.11) — and installs the same components and versions. Wherever possible, everything is installed **inside a Python virtual environment and without `sudo`**. The only steps that require root are a small set of OS-level system libraries (installed with `apt`), and a couple of optional networking packages used for multi-node training.
 
 > **Important**: This is a long, build-heavy process. A full from-source build (TransformerEngine, Flash Attention, aiter, Primus-Turbo) can take **several hours** and needs a machine with many CPU cores, plenty of RAM, and tens of GB of free disk. The Docker image remains the recommended and best-supported path. Use this guide only when containers are not an option.
 
@@ -15,7 +15,7 @@ It is derived from the official training Dockerfile — currently
 
 ## 0. The key idea: ROCm comes from pip, not from a system install
 
-The most important thing to understand is that this stack **does not require a system-wide ROCm installation**. ROCm is delivered as Python wheels (AMD "TheRock" multi-arch wheels; in v26.10 the ROCm nightly `10.3.0a20261111`):
+The most important thing to understand is that this stack **does not require a system-wide ROCm installation**. ROCm is delivered as Python wheels (AMD "TheRock" multi-arch wheels; in v26.11 the ROCm 10.3 release candidate `10.3.0rc0`):
 
 - `rocm-sdk-devel`, `rocm-sdk-device-gfx942`, `rocm-sdk-device-gfx950` provide the ROCm toolchain (HIP, hipBLASLt, compilers, headers, libraries) **inside the virtual environment**.
 - `torch`, `torchvision`, `torchaudio` and the `amd-*-device-gfx*` packages provide a ROCm-enabled PyTorch built against those wheels.
@@ -117,7 +117,7 @@ Use `primus-cli direct` (not `container`), since you are running on bare metal w
 A handful of places diverge on purpose, because copying the Dockerfile exactly produces an environment that does not work outside the container — several of its floating (unpinned) dependencies have since drifted to versions that break. The short list:
 
 - **`apex` is pinned** to the exact build the image resolved, because the Dockerfile installs it unpinned.
-- **`flydsl` is pinned to the version the image resolves** (0.3.4.1 in v26.10), restated because Primus-Turbo is installed with `--no-deps`. Releases from 0.3.0 on drop the symbol AITER's CK/HIP kernels need, so `setup.sh` warns that AITER runs Triton-only, as it does in the image.
+- **`flydsl` is pinned to the version the image resolves** (0.5.5 in v26.11), restated because Primus-Turbo is installed with `--no-deps`. `setup.sh` then checks for the symbol AITER's CK/HIP kernels need (`flydsl.expr.vector`, which 0.3.0 removed) and, if it is missing, warns that AITER runs Triton-only rather than stopping: the image ships the same flydsl.
 - **`filelock==4.2.1` is re-pinned with `--no-deps` after Primus' requirements**, which cap it below 4; the image forces the same version with `uv pip install --override`, which pip lacks.
 - **The CUDA-only `nvidia-cutlass-dsl` / `quack-kernels` that mamba pulls in are uninstalled.** Their MLIR bindings share a process-wide registry with FlyDSL's, so whichever loads second aborts ([#955](https://github.com/AMD-AGI/Primus/issues/955)); no ROCm path can run those kernels anyway.
 - **torchtune is installed with `huggingface-hub<2`.** The image capped it in its Flux stage until v26.10 removed that stage, and its resolve still lands below 2; without the cap pip backtracks `tokenizers` to an sdist that cannot build without Rust.
@@ -267,30 +267,30 @@ pip install \
     matplotlib==3.10.9 pandas==2.3.3 py-cpuinfo==9.0.0 build==1.5.0 \
     filelock==4.2.1 sympy==1.14.0 networkx==3.6.1 jinja2==3.1.6 fsspec==2026.6.0
 
-# One coherent ROCm nightly build, pinned as the image pins it. ROCm core and the
-# torch set live on two separate nightly.repo.amd.com indexes.
-ROCM_SDK="10.3.0a20261111"
+# One coherent ROCm build, pinned as the image pins it: the ROCm 10.3 release
+# candidate. ROCm core and the torch set live on two separate rc.repo.amd.com indexes.
+ROCM_SDK="10.3.0rc0"
 ROCM_BUILD="rocm${ROCM_SDK}"
 
 python -m pip uninstall -y torch
 python -m pip install \
-    --index-url https://nightly.repo.amd.com/rocm/core/whl-next/ \
-    --extra-index-url https://nightly.repo.amd.com/rocm/pytorch/whl-next/ --pre \
+    --index-url https://rc.repo.amd.com/rocm/core/whl-next \
+    --extra-index-url https://rc.repo.amd.com/rocm/pytorch/whl-next --pre \
     rocm==${ROCM_SDK} \
     rocm-bootstrap \
     rocm-sdk-core==${ROCM_SDK} \
     rocm-sdk-devel==${ROCM_SDK} \
     rocm-sdk-libraries==${ROCM_SDK} \
-    torch==2.16.0a0+${ROCM_BUILD} \
-    amd-torch-device-gfx942==2.16.0a0+${ROCM_BUILD} \
-    amd-torch-device-gfx950==2.16.0a0+${ROCM_BUILD} \
+    torch==2.15.0+${ROCM_BUILD} \
+    amd-torch-device-gfx942==2.15.0+${ROCM_BUILD} \
+    amd-torch-device-gfx950==2.15.0+${ROCM_BUILD} \
     rocm-sdk-device-gfx942==${ROCM_SDK} \
     rocm-sdk-device-gfx950==${ROCM_SDK} \
-    torchaudio==2.11.0a0+${ROCM_BUILD} \
-    torchvision==0.30.0a0+${ROCM_BUILD} \
-    amd-torchvision-device-gfx942==0.30.0a0+${ROCM_BUILD} \
-    amd-torchvision-device-gfx950==0.30.0a0+${ROCM_BUILD} \
-    apex==1.16.0a0+rocm10.3.0a20261123   # unpinned in the Dockerfile; the build the image resolved
+    torchaudio==2.11.1+${ROCM_BUILD} \
+    torchvision==0.29.2+${ROCM_BUILD} \
+    amd-torchvision-device-gfx942==0.29.2+${ROCM_BUILD} \
+    amd-torchvision-device-gfx950==0.29.2+${ROCM_BUILD} \
+    apex==1.15.0+${ROCM_BUILD}   # unpinned in the Dockerfile; the build the image resolved
 
 # apex JIT-compiles its fused wgrad kernel at run time with a hardcoded
 # -std=c++17, which hits a C++20 #error; the image flips it to C++20.
@@ -298,21 +298,15 @@ sed -i 's/-std=c++17/-std=c++20/g' \
     "$(python -c 'import os, sysconfig; print(os.path.join(sysconfig.get_paths()["purelib"], "apex/op_builder/builder.py"))')"
 
 # torch 2.16's ROCm hipify warning calls source.endswith(), which crashes on the
-# pathlib.Path sources Primus-Turbo passes; the image coerces them to str.
+# pathlib.Path sources Primus-Turbo passes; the image coerces them to str. A no-op
+# on torch 2.15, kept because the image applies it.
 sed -i 's/if source\.endswith((/if str(source).endswith((/' \
     "$(python -c 'import os, sysconfig; print(os.path.join(sysconfig.get_paths()["purelib"], "torch/utils/cpp_extension.py"))')"
-
-# torch 2.16 nightlies drop the public torch.jit.script alias, which Megatron-LM
-# and modelopt call at import time; the image restores it in torch itself.
-python -c "import sys, torch; sys.exit(not hasattr(torch.jit, 'script'))" \
-    || { printf '\n# Restored public alias (dropped in torch 2.16 nightlies).\nfrom torch.jit._script import script  # noqa: E402\n' \
-             >> "$(python -c 'import os, sysconfig; print(os.path.join(sysconfig.get_paths()["purelib"], "torch/jit/__init__.py"))')" \
-         && python -c "import torch; assert callable(torch.jit.script)"; }
 ```
 
 > Install only the `*-gfx942` **or** `*-gfx950` device packages matching your hardware for a smaller install.
 >
-> torchvision must match torch's minor (`0.30` ↔ torch `2.16`), or `torchvision::nms` fails to register at runtime. If a pin stops resolving, replace the set as a whole—`torch`, `amd-torch-device-*`, `rocm-sdk-*`, `torchaudio`, `torchvision`, and `amd-torchvision-device-*` must all target the same ROCm build. `apex` is the exception the image itself makes: unpinned, it resolved to a later ROCm 10.3 nightly build than the torch set.
+> torchvision must match torch's minor (`0.29` ↔ torch `2.15`), or `torchvision::nms` fails to register at runtime. If a pin stops resolving, replace the set as a whole—`torch`, `amd-torch-device-*`, `rocm-sdk-*`, `torchaudio`, `torchvision`, and `amd-torchvision-device-*` must all target the same ROCm build. `apex` is the one package the image leaves unpinned; in v26.11 it resolved to the same ROCm build.
 
 ### 4.4 Initialize the ROCm SDK and export ROCm paths
 
@@ -323,6 +317,9 @@ rocm-sdk init
 
 export ROCM_PATH=$(python -c 'import _rocm_sdk_devel, os; print(os.path.dirname(_rocm_sdk_devel.__file__))')
 export ROCM_HOME=$ROCM_PATH          # Primus uses ROCM_HOME; set both
+# hipcub in this ROCm requires libhipcxx, which rocm-sdk-devel ships off the default
+# include path; without it Primus-Turbo fails with "libhipcxx could not be found".
+export CPLUS_INCLUDE_PATH=$ROCM_PATH/include/hipccl
 export HIP_PLATFORM=amd
 export HIP_PATH=$ROCM_PATH
 export HIP_CLANG_PATH=$ROCM_PATH/llvm/bin
@@ -354,36 +351,45 @@ export GPU_ARCHS="${PYTORCH_ROCM_ARCH}"   # cross-compile during builds; see Sec
 mkdir -p ~/primus-build && cd ~/primus-build
 ```
 
+For every pin below that is a commit, run `git fetch origin <commit>` before `git checkout <commit>`, as the image does: a clone only has the commits still on a branch, so this keeps a pin buildable after an upstream force-push.
+
 | Component | Repository | Pin | Install command | Notes |
 |---|---|---|---|---|
 | Flash Attention | `ROCm/flash-attention` | `5301a359f59ef8fa10f211618d9f7a69716a8898` (tag `v2.8.4.1-cktile`) | `FLASH_ATTENTION_FORCE_BUILD=TRUE pip install --no-build-isolation .` | clone `--recursive`. Built from the fork since v26.8: PyPI `flash-attn` compiles the full CK-tile instance set, which OOM-kills a translation unit |
 | grouped_gemm | `caaatch22/grouped_gemm` | branch `rocm` | `pip install --no-build-isolation .` | MoE models; first `sed -i 's/-std=c++17/-std=c++20/g' setup.py` |
 | causal-conv1d | `Dao-AILab/causal-conv1d` | `e940ead2fd962c56854455017541384909ca669f` | `pip install --no-build-isolation .` | needs `CAUSAL_CONV1D_FORCE_BUILD=TRUE`, `HIP_ARCHITECTURES=gfx942,gfx950`; same C++20 `sed` on `setup.py` |
 | mamba | `AndreasKaratzas/mamba` | branch `enable-primus-hybrid-models` | `pip install --no-build-isolation .` | see note below |
-| aiter | `ROCm/aiter` | `a0c4b69c146d94e393984bbe553b704e8c89a5e4` | `PREBUILD_KERNELS=3 pip install --no-cache-dir --use-pep517 .` | clone `--recursive`; `pip uninstall aiter amd-aiter` first |
-| Primus-Turbo | `AMD-AGI/Primus-Turbo` | `9ad9d38d0317d0b8e5435f24aa2d9c746b5aebab` | `pip install -r requirements.txt` then `PRIMUS_TURBO_FRAMEWORK=PYTORCH pip install --no-build-isolation --no-deps . -v` | needs `HCC_AMDGPU_TARGET="gfx942,gfx950"`; see the following note |
+| aiter | `ROCm/aiter` | `42154d8ee0a79aebe95ca621e9dbeac515eb36d5` | `PREBUILD_KERNELS=3 pip install --no-cache-dir --use-pep517 .` | clone `--recursive`; `pip uninstall aiter amd-aiter` first |
+| Primus-Turbo | `AMD-AGI/Primus-Turbo` | `cbb354061c93073e26daba37179549cddaadf42a` | `pip install -r requirements.txt` then `PRIMUS_TURBO_FRAMEWORK=PYTORCH pip install --no-build-isolation --no-deps . -v` | needs `HCC_AMDGPU_TARGET="gfx942,gfx950"`; see the following note |
 | torchtune | `pytorch/torchtune` | `b4c98ac2a37f0397d64c22579aed415ce7264db6` | `pip install . "huggingface-hub<2"` | patch first: `sed -i 's/use_grouped_mm = True/use_grouped_mm = False/g' torchtune/modules/moe/utils.py`. The hub cap keeps pip from backtracking `tokenizers` to an sdist that needs Rust |
 | torchao | `pytorch/ao` | `e9c7bead90b840b280f97374308255957108ce47` | `pip install --no-build-isolation .` | two patches: `pad_inner_dim` → `True` in `torchao/float8/config.py`, and `if defined(HIPBLASLT_VEC_EXT)` → `if false` in `torchao/csrc/rocm/swizzle/swizzle.cpp` |
 
 **mamba.** Install with `pip`, **not** `python setup.py install`: the legacy `easy_install` path ignores pip-installed packages and re-fetches the newest release of every unpinned dependency as `.egg`s, which clobbers the pins. Pin `apache-tvm-ffi==0.1.11` and `nvidia-cuda-nvdisasm==13.3.73` beforehand. Before building, apply the image's source edits: the `uninitialized_copy.cuh` CUDA-namespace fixes, `-std=c++20` in `setup.py`, and removal of the complex-valued `selective_scan` backward kernels—the ROCm/TheRock LLVM crashes (`Cannot select: f32 = Constant<-1>`) when LTO-linking them, and real-valued Mamba/Mamba-2 do not use them. The exact `sed` lines are in `stage_mamba` in `tools/installation/setup.sh`. Afterward, uninstall the CUDA-only `nvidia-cutlass-dsl*` / `quack-kernels` that come along, which break `import mamba_ssm`. `mamba_ssm` also pulls in `tilelang`, which the image uninstalls again once everything is built.
 
-**Primus-Turbo.** Up to v26.7 its `setup.py` hard-pinned upstream `triton==3.7.0`, which conflicts with the ROCm `triton` that `torch` requires; installing it replaces the ROCm build and then segfaults on import, because the ROCm HIP runtime already loads its own LLVM. Since v26.8 it asks for `triton>=3.7.0`, but installing with `--no-deps` and supplying `scipy` and `flydsl==0.3.4.1` (the version the image resolves) yourself remains the tested path. Before installing, apply the image's guarded edit for Triton 3.9, which rejects autotune keys that are not kernel arguments: delete the `"BLOCK_DMODEL",` line from `primus_turbo/triton/attention/attention_kernel.py`. After installing, the same applies to fla's stale `'BT'` key in `fla/ops/cp/chunk_delta_h.py` (see `patch_fla_autotune_key` in `tools/installation/setup.sh`). Primus-Turbo also probes for rocSHMEM and mistakes the pip ROCm SDK for one; set `ROCSHMEM_HOME` to a non-existent path to make the probe fail cleanly and disable internode DeepEP.
+**Primus-Turbo.** Up to v26.7 its `setup.py` hard-pinned upstream `triton==3.7.0`, which conflicts with the ROCm `triton` that `torch` requires; installing it replaces the ROCm build and then segfaults on import, because the ROCm HIP runtime already loads its own LLVM. Since v26.8 it asks for `triton>=3.7.0`, but installing with `--no-deps` and supplying `scipy` and `flydsl==0.5.5` (the version the image resolves) yourself remains the tested path. Before installing, apply the image's guarded edit for Triton 3.9, which rejects autotune keys that are not kernel arguments: delete the `"BLOCK_DMODEL",` line from `primus_turbo/triton/attention/attention_kernel.py`. After installing, the same applies to fla's stale `'BT'` key in `fla/ops/cp/chunk_delta_h.py` (see `patch_fla_autotune_key` in `tools/installation/setup.sh`). Primus-Turbo also probes for rocSHMEM and mistakes the pip ROCm SDK for one; set `ROCSHMEM_HOME` to a non-existent path to make the probe fail cleanly and disable internode DeepEP.
 
 ### 4.6 TransformerEngine
 
-v26.10 builds TE from source at commit `b5c00f43283086bf0751f3bf3a179f1e921bbe59` of `ROCm/TransformerEngine` (it reports itself as `2.21.0.dev0+b5c00f432`). TE's QoLA tool first checks out the AITER commit pinned in TE's manifest into a separate tree; CK fused attention is then JIT-compiled from it at runtime. Keep that tree—the image keeps it at `/workspace/deps/te-aiter`—and point `NVTE_AITER_SOURCE_DIR` at it.
+v26.11 builds TE from source at commit `ce0c960184144a715a19bf1959823bf1570703d4` of `ROCm/TransformerEngine` (it reports itself as `2.21.0.dev0+ce0c96018`). TE's QoLA tool first checks out the AITER commit pinned in TE's manifest into a separate tree; CK fused attention is then JIT-compiled from it at runtime. Keep that tree—the image keeps it at `/workspace/deps/te-aiter`—and point `NVTE_AITER_SOURCE_DIR` at it.
 
 ```bash
 pip install psutil
 TE_AITER=~/primus-build/deps/te-aiter
 git clone --recursive https://github.com/ROCm/TransformerEngine.git
 cd TransformerEngine
-git checkout b5c00f43283086bf0751f3bf3a179f1e921bbe59
+git fetch origin ce0c960184144a715a19bf1959823bf1570703d4
+git checkout ce0c960184144a715a19bf1959823bf1570703d4
 git submodule update --init --recursive
 # ROCm LLVM 24 lld (>= a20261004) rejects the quoted typeinfo patterns in QoLA's
 # export script when they match nothing; dropping them keeps the exports identical.
 sed -i '/"typeinfo for qola::\*";/d; /"typeinfo name for qola::\*";/d' \
     3rdparty/QoLA/qola/cpp_itfs/qola_exports.lds
+# Newer torch builds no longer ship the legacy c10d/ProcessGroupNCCL.hpp; guard its
+# include and its one use in comm.cpp (skipped where the file does not exist).
+[ ! -f transformer_engine/pytorch/csrc/extensions/comm.cpp ] || sed -i \
+    -e 's|^#include <torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>$|#if __has_include(<torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>)\n#include <torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp>\n#define NVTE_HAS_LEGACY_NCCL_PG 1\n#endif|' \
+    -e '/dynamic_cast<c10d::ProcessGroupNCCL\*>(backend.get())/{i #ifdef NVTE_HAS_LEGACY_NCCL_PG' -e 'n;n;a #endif' -e '}' \
+    transformer_engine/pytorch/csrc/extensions/comm.cpp
 PYTHONPATH="$PWD/3rdparty/QoLA:$PYTHONPATH" python -m qola.cli checkout \
     --manifest transformer_engine/common/ck_fused_attn/qola_manifest.toml \
     --aiter-root "$TE_AITER"
@@ -431,7 +437,8 @@ pip install decord==0.6.0
 # AWS SDK (used by some data pipelines)
 pip install boto3==1.35.42 botocore==1.35.99
 pip install cryptography==50.0.0 diffusers==0.38.0 jaraco.context==6.1.0 pyarrow==23.0.1 hydra-core==1.3.8
-pip install --no-deps mlflow==3.17.2 mlflow-skinny==3.17.2 mlflow-tracing==3.17.2
+pip install --no-deps mlflow==3.18.0 mlflow-skinny==3.18.0 mlflow-tracing==3.18.0 \
+    python-multipart==0.0.34
 ```
 
 The image installs these CVE pins after Primus (Section 4.8) and Primus-Turbo; run them last if you follow its order exactly.
@@ -447,7 +454,11 @@ export PRIMUS_FLA_MLA_ATTN=1
 
 git clone --recurse-submodules https://github.com/AMD-AGI/Primus.git
 cd Primus
-git checkout b66e63e1e45ed27a6ff74119c26e96d5870c3df9   # the commit Dockerfile.primus-v26.10 pins (on release/v26.10)
+# The commit Dockerfile.primus-v26.11 pins (the release/v26.11 tip of 2026-12-10).
+# release/v26.11 has one newer commit, an MLPerf launcher fix that passes HF_TOKEN
+# to the containers by name; `git checkout release/v26.11` instead to take it.
+git fetch origin a613be30db1bb30dca04eada3697862651f0249a
+git checkout a613be30db1bb30dca04eada3697862651f0249a
 git submodule update --init --recursive
 # The image appends nvidia-modelopt==0.48.0 to requirements.txt; pass it alongside instead.
 pip install -r requirements.txt nvidia-modelopt==0.48.0
@@ -468,17 +479,18 @@ If you already have a local Primus checkout, run the same `pip install -r requir
 ### 4.9 Optional: torchrec + FBGEMM (DLRM / recommendation workloads)
 
 ```bash
-pip install --no-deps torchrec
+pip install --no-deps torchrec==1.9.2   # pinned as the image pins it
 pip install tensordict iopath torchmetrics==1.0.3 \
     git+https://github.com/mlperf/logging.git \
-    --extra-index-url https://nightly.repo.amd.com/rocm/core/whl-next/ \
-    --extra-index-url https://nightly.repo.amd.com/rocm/pytorch/whl-next/
+    --extra-index-url https://rc.repo.amd.com/rocm/core/whl-next \
+    --extra-index-url https://rc.repo.amd.com/rocm/pytorch/whl-next
 
 # FBGEMM (GPU) — needs apt libtbb-dev
 export BUILD_ROCM_VERSION='7.15'
 
 git clone https://github.com/pytorch/FBGEMM.git
 cd FBGEMM
+git fetch origin 80bd3c077dc41b55cd16ed4dcad15cf7c1c1d76a
 git checkout 80bd3c077dc41b55cd16ed4dcad15cf7c1c1d76a
 cd fbgemm_gpu
 git clean -dfx && git submodule sync && git submodule update --init --recursive
@@ -490,7 +502,9 @@ sed -i 's/-Wno-error=attributes)/-Wno-error=attributes\n    -Wno-error=unused-va
 sed -i 's/-Wno-unused-result)/-Wno-unused-result\n    -Wno-unused-value)/' ../cmake/modules/RocmSetup.cmake
 sed -i 's/cub::CTA_SYNC()/__syncthreads()/g' src/sparse_ops/sparse_async_batched_cumsum.cu
 pip install -r requirements.txt
-pip install setuptools==80.10.2
+# scikit-build 1.0 no longer accepts the -D options below; the image pins the last
+# version this build worked with.
+pip install setuptools==80.10.2 scikit-build==0.19.1
 python setup.py install \
     --build-variant=rocm \
     --build-target=default \
@@ -571,6 +585,7 @@ export TORCH_DIST_USE_NCCL2=0
 
 export ROCM_PATH=$(python -c 'import _rocm_sdk_devel, os; print(os.path.dirname(_rocm_sdk_devel.__file__))')
 export ROCM_HOME=$ROCM_PATH
+export CPLUS_INCLUDE_PATH=$ROCM_PATH/include/hipccl   # libhipcxx for hipcub (Section 4.4)
 export HIP_PLATFORM=amd
 export HIP_PATH=$ROCM_PATH
 export HIP_CLANG_PATH=$ROCM_PATH/llvm/bin
@@ -657,7 +672,7 @@ Use `primus-cli direct` (not `container`) since you are running on bare metal wi
 - **Disk and time**: source builds of TransformerEngine, Flash Attention, aiter, Primus-Turbo and FBGEMM are large and slow. Reserve plenty of disk and expect a multi-hour first build. Lower `MAX_JOBS` if the build runs out of memory.
 - **`ccache`**: installed in [Section 3.1](#31-build-toolchain-and-core-libraries); it dramatically speeds up rebuilds, with no extra configuration needed for a basic speedup.
 - **Architecture pinning**: building for only your actual GPU arch (e.g. `gfx942` for MI300X/MI325X, `gfx950` for MI350X/MI355X) significantly reduces build time and binary size versus building both. The scripts already do this automatically; it only needs stating explicitly for a manual build.
-- **Version drift is the main hazard.** The nightly wheels and source commits are a tested combination; several of the Dockerfile's *unpinned* transitive dependencies have since released versions that break the build or silently disable kernels. The scripts pin those explicitly — see [Section 1.6](#16-where-the-scripts-deliberately-differ-from-the-dockerfile). Treat the reference `Dockerfile` as the source of truth for versions, and the scripts as the source of truth for the workarounds.
+- **Version drift is the main hazard.** The ROCm wheels and source commits are a tested combination; several of the Dockerfile's *unpinned* transitive dependencies have since released versions that break the build or silently disable kernels. The scripts pin those explicitly — see [Section 1.6](#16-where-the-scripts-deliberately-differ-from-the-dockerfile). Treat the reference `Dockerfile` as the source of truth for versions, and the scripts as the source of truth for the workarounds.
 
 ---
 
