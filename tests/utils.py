@@ -5,9 +5,11 @@
 ###############################################################################
 
 
+import contextlib
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -142,6 +144,32 @@ def install_aiter_deepbind_hook() -> None:
     _install_deepbind_import_hook()
 
 
+_GFX_TO_PLATFORM = {
+    "gfx942": "MI300X",
+    "gfx950": "MI355X",
+}
+
+
+def detect_gpu_platform() -> str:
+    """Map hardware GFX arch to platform config directory: gfx942 → MI300X, gfx950 → MI355X.
+
+    Skips the calling test module when CUDA is unavailable, like ``skip_if_no_cuda``.
+    """
+    skip_if_no_cuda("requires a ROCm GPU (gfx942/gfx950)")
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            props = torch.cuda.get_device_properties(0)
+            arch_raw = getattr(props, "gcnArchName", "") or ""
+            arch = arch_raw.split(":")[0].strip()
+            if arch in _GFX_TO_PLATFORM:
+                return _GFX_TO_PLATFORM[arch]
+    except Exception:
+        pass
+    raise RuntimeError(f"Unable to detect GPU platform. Ensure ROCm GPU (gfx942/gfx950) is available.")
+
+
 class PrimusUT(unittest.TestCase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -208,14 +236,18 @@ def run_training_script(
     try:
         logger.info(f"[{tag}] Begin run...")
         start = time.time()
-        subprocess.run(
-            cmd,
-            check=True,
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-            text=True,
-            env=env,
-        )
+        with subprocess.Popen(
+            cmd, stdout=sys.stdout, stderr=sys.stderr, text=True, env=env, start_new_session=True
+        ) as proc:
+            try:
+                returncode = proc.wait()
+            except BaseException:
+                # A test timeout interrupts the wait; the launcher's workers would keep the GPUs and its port.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+        if returncode:
+            raise subprocess.CalledProcessError(returncode, cmd)
         logger.info(f"[{tag}] End run, time={time.time() - start:.3f} s")
         logger.info(f"[{tag}] Training log: {train_log_path}")
 

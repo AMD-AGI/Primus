@@ -15,7 +15,10 @@ MSA is not Primus-Turbo attention. `msa_backend=flydsl` (the default) runs the k
 On gfx1250 they are the wave32 WMMA kernels (`*_w32.py`); a tree without that port fails at compile
 with `Cannot select: permlane32.swap`. `PRIMUS_MSA_BACKEND=eager` is the plain-PyTorch reference and
 does not need those kernels. The experts use Primus-Turbo's grouped GEMM and RMSNorm uses
-Primus-Turbo. DeepEP stays off by default (see Known issues).
+Primus-Turbo. DeepEP stays off by default (see Known issues). From two expert-parallel ranks on, the
+launcher runs the MoE layers on Primus-Turbo's MegaMoE with gradient accumulation fusion (see MegaMoE
+and gradient accumulation fusion). On one GPU it turns the fusion on by itself where Primus-Turbo's FlyDSL
+grouped GEMM accumulates, from Primus-Turbo 0.7.1 (see Gradient accumulation fusion on one GPU).
 
 The default image is `amdprimus/amdprimus:tas-20261109`,
 `amdprimus/amdprimus@sha256:5e287acb708c936ae3a29771c92ceeb2f17c03d686e9a6cb254a0d974a5346cb`. It is
@@ -36,7 +39,9 @@ except the FlyDSL attention runs, which used a Primus-Turbo checkout through `TU
 that section up to tas-20261109 image used the 4c74631 image. Every run
 outside hipBLASLt tuning before that section used hipBLASLt's own kernels, which
 `HIPBLASLT_TUNING_OVERRIDE_FILE=` restores, and every run before Expert grouped GEMM on FlyDSL used
-Primus-Turbo's Triton grouped GEMM, which `TURBO_GROUPED_GEMM_BACKEND=default` restores.
+Primus-Turbo's Triton grouped GEMM, which `TURBO_GROUPED_GEMM_BACKEND=default` restores. Every
+multi-GPU run before MegaMoE and gradient accumulation fusion used Megatron's all-to-all dispatch
+without the fusion, which `USE_TURBO_MEGA_MOE=False GRADIENT_ACCUMULATION_FUSION=False` restores.
 
 ## Run
 
@@ -47,11 +52,19 @@ HIP_VISIBLE_DEVICES=1 bash examples/megatron/models/minimax-m3/run_minimax_m3_mi
 # The baseline: 4 GPUs, 8 layers, EP4, GBS 32
 GPUS_PER_NODE=4 PRIMUS_TOTAL_LAYERS=8 GBS=32 bash examples/megatron/models/minimax-m3/run_minimax_m3_mi455x.sh
 
+# The same with two samples per micro-batch, the fastest 4-GPU setting measured
+GPUS_PER_NODE=4 PRIMUS_TOTAL_LAYERS=8 GBS=32 MBS=2 bash examples/megatron/models/minimax-m3/run_minimax_m3_mi455x.sh
+
 # Inside a container
 PRIMUS_LAUNCHER=direct bash examples/megatron/models/minimax-m3/run_minimax_m3_mi455x.sh
 
-# MiniMax-M3.1-Flash (MSA in every layer, see MiniMax-M3.1-Flash), the baseline shape
-EXP=examples/megatron/configs/MI455X/minimax_m3_1_flash-BF16-pretrain.yaml GPUS_PER_NODE=4 PRIMUS_TOTAL_LAYERS=8 GBS=32 \
+# MiniMax-M3.1-Flash (MSA in every layer, see MiniMax-M3.1-Flash), the baseline shape at MBS 2
+EXP=examples/megatron/configs/MI455X/minimax_m3_1_flash-BF16-pretrain.yaml GPUS_PER_NODE=4 PRIMUS_TOTAL_LAYERS=8 GBS=32 MBS=2 \
+    bash examples/megatron/models/minimax-m3/run_minimax_m3_mi455x.sh
+
+# MiniMax-M3.1-Flash with MXFP8 linears and experts on 1 GPU (see MXFP8 on M3.1-Flash)
+EXP=examples/megatron/configs/MI455X/minimax_m3_1_flash-MXFP8-pretrain.yaml GBS=8 MBS=2 \
+    DOCKER_IMAGE=amdprimus/amdprimus:tas-20261208 PRIMUS_SKIP_PIP=1 \
     bash examples/megatron/models/minimax-m3/run_minimax_m3_mi455x.sh
 ```
 
@@ -59,7 +72,7 @@ Two runs at once on one node need different `MASTER_PORT`s.
 
 **FlyDSL attention for the dense layers.** The launcher runs the three dense layers on Primus-Turbo's
 FlyDSL attention when the Primus-Turbo in use has its gfx1250 kernels for head dim 128
-(`primus_turbo/flydsl/attention/gfx1250/`, Primus-Turbo PR #580). The default image's Primus-Turbo
+(Primus-Turbo PR #580). The default image's Primus-Turbo
 has them. That of `DOCKER_IMAGE=amdprimus/amdprimus:tas-20261019` predates them; to use them with that
 image, build a Primus-Turbo checkout in place for it once (gfx1250 only, OpenMPI off the paths so
 rocSHMEM is not linked) and pass it as `TURBO_DIR`; the launcher puts it first on `PYTHONPATH`:
@@ -95,14 +108,25 @@ has; with a FlyDSL that lacks them, building an MSA layer stops with an `ImportE
   on M3.1-Flash, whose recomputation cost 2.7 ms a step on one GPU, where memory is not the limit.
 - MSA: `PRIMUS_MSA_BACKEND`, `flydsl` (default) or `eager`.
 - Experts: `USE_TURBO_GROUPED_GEMM` (default `True`; `False` is TE's grouped GEMM, one hipBLASLt GEMM
-  per expert) and `TURBO_GROUPED_GEMM_BACKEND` (default `bf16:flydsl`; `default` is Triton here, and
-  `--gradient_accumulation_fusion True` needs it). See Expert grouped GEMM on FlyDSL.
+  per expert) and `TURBO_GROUPED_GEMM_BACKEND` (`default` is Triton here; gradient accumulation fusion
+  needs it with a Primus-Turbo before 0.7.1, such as the default image's. Unset, it is `default` with
+  the fusion under MegaMoE or with such a Primus-Turbo, and `bf16:flydsl` otherwise). See Expert
+  grouped GEMM on FlyDSL.
+- MegaMoE and the fusion: `USE_TURBO_MEGA_MOE` (`True`, `False`; default `auto`: on with 2 to
+  8 expert-parallel ranks when the Primus-Turbo in use has `primus_turbo/flydsl/mega/gfx1250/`, as
+  the default image's does) and `GRADIENT_ACCUMULATION_FUSION` (`True`, `False`; default `auto`: on
+  with MegaMoE, unless `TURBO_GROUPED_GEMM_BACKEND` names FlyDSL, and on one GPU when the experts run
+  on a FlyDSL grouped GEMM that accumulates, from Primus-Turbo 0.7.1). `--use_turbo_mega_moe` and
+  `--gradient_accumulation_fusion` after the script name override them, and the launcher prints what
+  `auto` became. With the default image both stay off on one GPU. See MegaMoE and gradient
+  accumulation fusion, and Gradient accumulation fusion on one GPU.
 - `TURBO_DIR` (default unset: the image's Primus-Turbo): a Primus-Turbo checkout built in place for
   the image, see above. A relative path is taken from the current directory.
 - Dense layers: `USE_TURBO_ATTENTION` runs Primus-Turbo attention in the three dense layers, with
   `PRIMUS_TURBO_ATTN_BACKEND`, `flydsl` or `triton`. They default to `True` and `flydsl` when the
-  Primus-Turbo in use (`TURBO_DIR`, else the image's) has `primus_turbo/flydsl/attention/gfx1250/`,
-  as the default image's does, and to `False` and `triton` otherwise. Asking for `flydsl` without
+  Primus-Turbo in use (`TURBO_DIR`, else the image's) has the gfx1250 FlyDSL attention kernels for
+  head dim 128 (`attention.flydsl.mha` in `primus_turbo.capabilities`; a Primus-Turbo that predates
+  that module is asked the old way), as the default image's does, and to `False` and `triton` otherwise. Asking for `flydsl` without
   those kernels stops the launcher before training. Primus-Turbo's own default backend fails with
   `invalid argument for fmha_bwd` here. MSA layers are unaffected.
 - Optimizer: the MI455X configs keep BF16 gradients and Adam moments
@@ -137,9 +161,9 @@ and the experts), `fused_probs_mul` (the experts' routing-probs multiply), `defe
 scale of the BF16 gradients, which TE's `multi_tensor_scale_tensor` runs at a fifth of the memory
 bandwidth), `embedding_rows_grad` (the word-embedding gradient is added into the gradient buffer for
 the rows the micro-batch touches, not as a dense vocabulary-sized tensor), and around the MSA attention
-`msa_fused_qk_norm_rope`, `msa_fused_indexer_loss` and `msa_fused_select_plan`, and inside the gfx1250
-MSA kernels `msa_shared_tile_staging` (the forward and dQ kernels run 4 / 2 adjacent tokens per
-workgroup and stage a K/V tile they share once), and two launch cuts, `msa_shared_rope_tables` (the
+`msa_fused_qk_norm_rope`, `msa_fused_indexer_loss` and `msa_fused_select_plan`, and inside the
+gfx1250 MSA kernels `msa_shared_tile_staging` (the forward and dQ kernels run 4 / 2 adjacent tokens
+per workgroup and stage a K/V tile they share once), and two launch cuts, `msa_shared_rope_tables` (the
 cos / sin RoPE tables are kept per rotary `freqs` tensor, not recomputed in every layer call) and
 `msa_fused_indexer_loss_scatter` (the indexer-loss backward writes the block-score gradient from
 its last kernel, without the zero fill, clamp and `scatter_add_`; rows of up to 64 blocks, i.e.
@@ -149,7 +173,11 @@ separate `weight + 1` launches) and `msa_fused_indexer_input_norm` (the indexer'
 FP32 `rms_norm` of the residual stream cast back to BF16, as one Triton launch in ATen's reduction
 order instead of five launches). Each one compares
 itself with the path it replaces on its first call and keeps that path, with a warning in the log,
-if the bits differ (for example after a torch, Triton, Primus-Turbo or TE upgrade).
+if the bits differ (for example after a torch, Triton, Primus-Turbo or TE upgrade). On gfx1250,
+`msa_fused_indexer_loss` and `msa_shared_tile_staging` also bring in kernel paths that sum the same
+terms in another order (`msa_indexer_loss_one_pass` and `msa_aligned_block_walk`, below), so there
+no setting reproduces the bits of the reference FlyDSL kernels; the unit tests compare every path
+with the one it replaces.
 `grad_accum_group` is off in the yaml (0). Set to 4, the gradient buffer takes the gradients of four
 micro-batches in one pass, with the same additions and roundings in the same order, and holds up to
 three extra BF16 gradients per parameter of the rank: on the 4-layer proxy at GBS 8, 358.4 -> 343.4 ms
@@ -164,8 +192,87 @@ parameter all-gather under `overlap_param_gather` (`embedding_rows_grad` logs wh
 the embedding up again. `turbo_rmsnorm_bwd_config: [4, 2]` pins the kernel config of
 Primus-Turbo's RMSNorm backward, whose step-1 autotune otherwise decides the gradient bits (delete
 that line from the yaml to go back to the autotune). Pass `--<switch> False` to turn one of the others
-off; apart from `msa_shared_tile_staging` the FlyDSL MSA kernels have no switch other than
-`PRIMUS_MSA_BACKEND=eager`.
+off; apart from `msa_shared_tile_staging` and `msa_bwd_store_ds` (below) the FlyDSL MSA kernels
+have no switch other than `PRIMUS_MSA_BACKEND=eager`.
+
+**gfx1250 MSA kernel paths.** On gfx1250 the FlyDSL backend takes the following paths wherever a
+shape is eligible (other GPUs never take them); each is decided before any work and named in the
+log as below. All but two are compared with the path they replace on their first call for a shape,
+and the run keeps that path on a mismatch: the bit-identical ones (and the aligned walk's table)
+bit for bit, on that call's tensors; `msa_dq_from_ds`, `msa_indexer_loss_one_pass` and
+`msa_index_dk_scatter`, which sum in another order, within stated tolerances and over two
+identical runs, on seeded probe inputs of the call's shape, so that every rank and a resumed run
+decide alike (running out of memory in one of these checks stops the run instead of turning the
+path off). `msa_bounded_plan_chunks` (an integer rule for the plan's chunk sizes) and
+`msa_ds_chunk_store` (a store inside `msa_dq_from_ds`'s comparison) rely on the unit tests. All
+are deterministic: no atomics, fixed summation orders. Only `msa_bwd_store_ds` has a switch.
+
+Bit-identical to the path they replace: `msa_lean_masks` (the forward, dQ and dK/dV kernels and the
+indexer's scoring kernel skip the per-key causal compare and select on steps whose keys are all
+visible, which is every step outside a token's own block, and the indexer's dK kernel reads the
+zeros of its WMMA's unused half from a pad instead of selecting them per element; the skipped
+selects would return their input); on the scoring kernel with `msa_lean_masks`, `msa_index_tile_major`
+(a block's scores are formed tile by tile for all index heads instead of head by head, so the
+tile's K operands die after use: the kernel takes 256 instead of 496 VGPRs and loses the
+`s_set_vgpr_msb` mode switches that registers above v255 cost on gfx1250); with `msa_fused_select_plan`, `msa_select_plan_wide` (the
+fused selection for more than 64 blocks, i.e. above 8k tokens) and `msa_select_skip_fill` (no fill
+launches before the indexer's scoring kernel); with `msa_shared_tile_staging`, `msa_owner_carry`
+(the forward keeps each step's tile owner in its loop state instead of re-reading the table) and
+`msa_two_tile_slots` (the forward keeps one K and one V tile slot per wave instead of two of each:
+a step's V tile is copied while the step works on K, the next step's K tile while it works on V;
+a workgroup then takes 68 KB instead of 140 KB of LDS and four instead of two fit a compute unit);
+`msa_walk_one_wave` (the aligned walk's Triton kernel with one wave per program, which removes the
+workgroup barriers of its cross-wave reductions; the table it writes is the same integers); and
+`msa_dkdv_two_token_steps` (the backward's dK/dV kernel with two tokens per step instead of four,
+block size 128); and, on that kernel with `msa_lean_masks`, `msa_dkdv_direct_lse` (each lane loads
+the LSE and delta values of its eight heads straight from their buffers instead of every thread
+staging one value in an LDS table that every lane reads back: 80 instead of 88 LDS loads and no
+LDS store per step, the dK/dV kernel is 8 to 10 % faster; the first call for a shape
+compares every bit of the FP32 chunk partials and of the stored dS with the kernel without it and
+keeps that one on a mismatch), and `msa_dkdv_k_in_regs` (the
+same kernel keeps two of each wave's four K fragments in registers instead of re-reading them
+from LDS every step: 76 instead of 80 LDS loads per step, the dK/dV kernel is about 4 % faster;
+checked the same way).
+
+The same terms summed in another order, so the last bits differ from the path they replace (same
+error against an FP32 reference): with `msa_shared_tile_staging`, `msa_aligned_block_walk` (the
+forward and dQ kernels walk each token's selected blocks in an order aligned with the token's
+neighbours: groups of four consecutive tokens, a block that an earlier token of the group selected
+is visited at that token's step, so the tokens of a workgroup meet a common block at the same step
+and `msa_shared_tile_staging` copies its K/V tiles once; the block selection and the terms of every
+sum are unchanged, the order of the sums over a token's blocks is not, so `o`, the attention mass
+per slot and `dq` differ in their last bits); with `msa_fused_indexer_loss`,
+`msa_indexer_loss_one_pass` (the slot mass and the sparse indexer KL of a layer in one Triton kernel
+and their backward in one more, instead of about 15 small launches forward and 6 backward;
+the same block-level KL, with the row sums, `exp` and `log` taken by Triton and, under
+`msa_aligned_block_walk`, in walk order; its check requires the loss within 5e-7, the gradient
+within 2e-5 and two identical runs); `msa_index_dk_scatter` (the indexer backward's dK
+chunk kernel, a one-hot masked WMMA product over all 128 keys of a block, becomes a scatter: each
+plan entry's `g * q` row is added in fp32 to its one winning key row, in plan order, one wave per
+chunk, and the same fixed-order reduce follows; only for an index dimension of 128 and a
+power-of-two top-k, the form that was compiled and run on the device, other shapes keep the WMMA
+kernel); and `msa_bounded_plan_chunks` (the backward's block plan in chunks of 256 to 384 entries:
+other groups of the same FP32 terms in dk, dv and d index k).
+
+`msa_bwd_store_ds` (default true) stores the backward's `dS` instead of recomputing it
+(`msa_dq_from_ds`): the dK/dV kernel already forms `dS = P * (dO V^T - delta)` for every token and
+selected block as a BF16 operand, so it also writes it to a transient workspace (4 KB per token, KV
+head and selected block: 1.1 GB per layer call at 4k, 8.6 GB at 32k; shapes above 16 GiB keep the
+recomputing kernel and say so once in the log) and a slim dQ kernel forms `dQ = scale * dS K` from
+it, without staging V or computing `S` and `dS` a second time; it runs four adjacent tokens per
+workgroup wherever S allows, whatever `msa_shared_tile_staging` says. The terms are the same; `dS`
+is the dK/dV kernel's instead of the dQ kernel's own and `delta` is summed in another order, so
+`dq`, `dk` and `dv` differ in their last bits. Two bit-identical paths come with it:
+`msa_ds_chunk_store` (the dK/dV kernel writes `dS` through one buffer descriptor per workgroup
+instead of one per record, while a (batch, KV head) slice of the workspace is under 2 GiB, i.e.
+below S 32768 at top-k 16) and `msa_dq_early_issue` (the slim dQ kernel issues the copies of the
+next step before it waits for those of the current one, so two steps' copies are in flight). The
+first call for a shape also runs the checks of the kernel paths: at S 32768 (MBS 1) one MSA layer
+call (selection, forward and backward) then peaks 25.2 GiB above its inputs, against 10.8 GiB on
+later calls. `--msa_bwd_store_ds False` keeps
+the dQ kernel that recomputes `S` and `dS`, with no workspace; on the M3.1-Flash 1-GPU proxy (S
+4096, MBS 1, GBS 8) the step then takes 356.8 ms instead of 351.4 ms with the same peak memory, and
+one MSA layer at S 32768 (selection, forward and backward) 12.31 ms instead of 10.37 ms.
 
 **Output.** The console log is written to `output/<team>/<user>/<exp>/train.log`. From the host,
 training runs as root in the new container, so the files it creates are owned by root. Inside a
@@ -417,9 +524,13 @@ End to end, one GPU, 4 layers, GBS 8, FlyDSL dense attention, alternating:
 
 The launcher sets `HIPBLASLT_TUNING_OVERRIDE_FILE` to
 `hipblaslt_tuning/minimax_m3-gfx1250-hipblaslt_e1e7fdcab9-rocm_10.2.0a20261011.txt` (empty: hipBLASLt's
-own choice). It has one row for each of the 45 hipBLASLt GEMM shapes of a one-GPU run at MBS 1 and
-sequence 4096, with and without `gradient_accumulation_fusion`: the dense layers, the attention and
-indexer projections, the shared experts, the router and the output layer. The experts' grouped GEMM is
+own choice). It has one row for each of 88 hipBLASLt GEMM shapes: the 45 of a one-GPU run at MBS 1 and
+sequence 4096, with and without `gradient_accumulation_fusion` into the FP32 `main_grad` of the time, and
+43 added since: the 33 of MBS 2 (8192 tokens per micro-batch) with the fusion, the 9 MBS 1
+weight-gradient GEMMs that the fusion runs with BF16 output and beta 1 now that `main_grad` is BF16, and
+the output layer's weight gradient at MBS 2 without the fusion (6144 x 200192 x 8192, BF16, beta 0),
+the only GEMM of the one-GPU default at MBS 2 that the others did not cover. They cover the dense layers,
+the attention and indexer projections, the shared experts, the router and the output layer. The experts' grouped GEMM is
 Primus-Turbo's and not in it. With TP 1 every rank of an EP run has the same shapes. hipBLASLt uses a row
 only while its solution index still names the kernel it was tuned with (the file name gives the
 hipBLASLt commit and ROCm version), so other builds and shapes fall back to its default. With Primus's
@@ -445,6 +556,74 @@ the runs alternated in the order of the rows, then the first two rows again:
   the best kernel hipBLASLt has for them (for 6144 x 24576 x 4096 into fp32 with beta 1, about 590
   TFLOP/s against about 2300 for the bf16 output).
 - On the EP4 baseline it saves 29 ms per step, 2.8% (Baseline with the current defaults).
+
+The 42 rows for the fusion were logged and searched the same way from one-GPU runs at MBS 1 and 2 with
+`GRADIENT_ACCUMULATION_FUSION=True`, which gives one GPU the hipBLASLt GEMMs of an EP run with MegaMoE;
+the last row came from a run at MBS 2 without it. One GPU, 4 layers, MBS 2, GBS 8, that setting, with
+the MSA kernels of #1552, with the 45 rows and with the first 87:
+
+| Model | Rows | ms/iter | lm loss, iteration 10 |
+| --- | --- | --- | --- |
+| M3.1-Flash | 45 | 342.5, 342.4 | 10.46539, 10.46539 |
+| M3.1-Flash | 87 | 316.4 | 10.46537 |
+| M3 | 45 | 372.8 | 10.00650 |
+| M3 | 87 | 348.2 | 10.00634 |
+
+- 26 ms per step on M3.1-Flash (7.6%) and 25 ms on M3 (6.6%). The new rows' GEMMs run at 2.8–3.2
+  PFLOP/s forward and 2.1–2.7 PFLOP/s for the weight gradients with beta 1.
+- At EP4 all 88 rows take 40.2 ms (6.5%) off the M3.1-Flash step and 36.4 ms (5.9%) off the M3 step
+  (EP4 with the MBS 2 tuning rows, the norm switch and the dK/dV paths).
+
+M3.1-Flash on the same tree, image tas-20261109, one GPU, 4 layers, GBS 8, the file given by
+`HIPBLASLT_TUNING_OVERRIDE_FILE`, one run each:
+
+| MBS | `GRADIENT_ACCUMULATION_FUSION` | 45 rows | 88 rows | lm loss, iteration 10 (45 / 88 rows) |
+| --- | --- | --- | --- | --- |
+| 2 | True | 343.5 ms | 315.9 ms | 10.46539 / 10.46537 |
+| 2 | False (the one-GPU default) | 327.9 ms | 301.4 ms | 10.46510 / 10.46543 |
+| 1 | True | 383.1 ms | 383.4 ms | 10.47190 / 10.47190 |
+
+- At MBS 2 the rows take 27.6 ms (8.0%) off the step with the fusion and 26.5 ms (8.1%) without it.
+- At MBS 1 with the fusion they change neither the time nor a bit of the loss: on this base the 9
+  MBS 1 rows end up on the kernels hipBLASLt picks without them (whether they are not matched or name
+  the same kernels was not checked).
+- Without the fusion the MBS 2 step is 14.5 ms shorter than with it (301.4 against 315.9 ms).
+
+With image tas-20261201 (Primus-Turbo 0.7.1, `PRIMUS_SKIP_PIP=1`) the one-GPU default has the fusion on,
+the experts included (Gradient accumulation fusion on one GPU). One GPU, 4 layers, GBS 8, the launcher's
+defaults, the file given by `HIPBLASLT_TUNING_OVERRIDE_FILE`, ms/iter the mean of the last 8 of 12
+iterations, one run each:
+
+| Model | MBS | 45 rows | 88 rows | lm loss, iteration 12 (45 / 88 rows) |
+| --- | --- | --- | --- | --- |
+| M3.1-Flash | 2 | 312.7 ms | 287.5 ms | 9.89989 / 9.90030 |
+| M3 | 2 | 313.3 ms | 288.9 ms | 9.38259 / 9.38259 |
+| M3.1-Flash | 1 | 329.8 ms | 329.2 ms | 9.89953 / 9.89953 |
+
+- At MBS 2 the rows take 25.2 ms (8.1%) off the M3.1-Flash step and 24.4 ms (7.8%) off the M3 step.
+- At MBS 1 the loss is the same to the last digit in all 12 iterations, as with the older image.
+
+## Turbo RMSNorm in front of the QKV and dense fc1 GEMMs
+
+The yaml sets `use_turbo_norm_te_linear`, as the M3.1-Flash yaml already did: the input norms of the
+four QKV and three dense fc1 GEMMs run on Primus-Turbo's RMSNorm in front of TE's linear instead of
+TE's fused LayerNormLinear. At hidden 6144 TE's backward of that norm is `rmsnorm_bwd_general_kernel`,
+1.55 ms per call at MBS 2: 28 calls and 43.0 ms per profiled step. With the switch no TE normalization
+kernel is left, and Primus-Turbo's RMSNorm kernels take 2.6 ms per profiled step for all 36 norms.
+
+One GPU, 4 layers, MBS 2, GBS 8, `GRADIENT_ACCUMULATION_FUSION=False`, image
+`amdprimus/amdprimus:tas-20261201`, 12 iterations, alternating:
+
+| `use_turbo_norm_te_linear` | ms/iter (iterations 5–12) | Memory/GPU | lm loss, iteration 12 |
+| --- | --- | --- | --- |
+| False | 327.9, 327.7, 327.6 | 159.3 GB | 9.38227, 9.38233, 9.38226 |
+| True | 295.6, 295.3, 295.7 | 159.3 GB | 9.38264, 9.38238, 9.38248 |
+
+- 32 ms per step, 9.8%.
+- A different norm kernel, so the loss is not bit-identical to TE's. The repeats of each setting
+  already differ in the fifth decimal; the two settings differ by about 2e-4.
+- At EP4 (8 layers, MBS 2, GBS 32) the switch takes 9.5 ms (1.6%) off the step: TE's backward kernel
+  takes 0.26 ms per call there (EP4 with the MBS 2 tuning rows, the norm switch and the dK/dV paths).
 
 ## MSA forward: fewer kernel launches
 
@@ -475,7 +654,8 @@ stopped at the first backward. Primus-Turbo's comment there gives 64 as a measur
 says the gfx1250 kernel was measured correct up to 160. The `megatron.turbo.flydsl_grouped_gemm_max_groups`
 patch (`primus/backends/megatron/patches/turbo/flydsl_grouped_gemm_patches.py`) raises the cap to the
 local expert count on gfx1250, up to 160, when the backend is FlyDSL. From EP2 on there are at most 64
-local experts and it changes nothing.
+local experts and it changes nothing. A Primus-Turbo that carries the gfx1250 cap itself
+(`GroupedGEMMVariableKFlyDSLBackend.MAX_G_GFX1250`) needs no patch, and the patch then does nothing.
 
 One MoE layer's fc1 (6144 to 6144) and fc2 (3072 to 6144), forward and backward, through
 `primus_turbo.pytorch.ops.grouped_gemm` with balanced routing; CUDA events, one GPU, twice each:
@@ -503,9 +683,10 @@ End to end, one GPU, 4 layers, GBS 8, the launcher's defaults on 105e9f33 plus t
 - With TE's dense attention the run has no atomics, and its loss is the same to the last logged digit
   with either kernel.
 - FlyDSL compiles its kernels in iterations 1 and 2, which take about 6 and 3 s longer.
-- `--gradient_accumulation_fusion True` needs `TURBO_GROUPED_GEMM_BACKEND=default`: FlyDSL's
-  weight-gradient GEMM has no beta=1 epilogue, and Primus-Turbo would raise at the first backward. The
-  launcher stops before training instead.
+- `--gradient_accumulation_fusion True` needs `TURBO_GROUPED_GEMM_BACKEND=default` with this
+  Primus-Turbo: its FlyDSL weight-gradient GEMM has no beta=1 epilogue, and Primus-Turbo would raise at
+  the first backward. The launcher stops before training instead. From Primus-Turbo 0.7.1 it has one
+  (Gradient accumulation fusion on one GPU).
 - On the EP4 baseline it saves 75 ms per step, 7.3% (Baseline with the current defaults), about the
   80 ms the operator timing gives (2.0 ms per MoE layer and micro-batch, five layers, 8
   micro-batches). Expert GEMM kernel time there fell from 215 to 116 ms per profiled step.
@@ -689,6 +870,301 @@ step 1301 ms instead of 1106.
 - RCCL and stream memory time differ by rank as on M3 (RCCL 91–138 ms); they include waiting for the
   other ranks.
 
+## MegaMoE and gradient accumulation fusion
+
+From two expert-parallel ranks on, the launcher turns on Primus-Turbo's MegaMoE
+(`--use_turbo_mega_moe True`, `docs/04-technical-guides/mega-moe.md`) and
+`--gradient_accumulation_fusion True` with it:
+
+- MegaMoE replaces Megatron's all-to-all dispatcher and the grouped GEMM in the MoE layers with FlyDSL
+  kernels that move the tokens between the ranks themselves: dispatch + fc1, the activation, and fc2 +
+  combine. It takes 2 to 8 expert-parallel ranks, BF16, and a Primus-Turbo with
+  `primus_turbo/flydsl/mega/gfx1250/`; `USE_TURBO_MEGA_MOE=auto` checks the first and the last, so one
+  GPU and older images run as before.
+- With the fusion each weight-gradient GEMM adds into `main_grad` instead of a separate `+=`.
+  MegaMoE's weight-gradient kernel accumulates, which the FlyDSL grouped GEMM's does only from
+  Primus-Turbo 0.7.1 (Gradient accumulation fusion on one GPU), and `main_grad` is BF16 in the MI455X
+  configs (Settings), so hipBLASLt keeps its BF16 kernels with beta 1.
+  `GRADIENT_ACCUMULATION_FUSION=auto` follows MegaMoE;
+  `TURBO_GROUPED_GEMM_BACKEND`, which MegaMoE does not use for the experts, then defaults to
+  `default`, and naming FlyDSL there keeps the fusion off (that pair with MegaMoE was not run).
+
+`MBS` stays 1 by default; the fastest setting measured adds `MBS=2` (see Run).
+
+M3.1-Flash and M3 at the baseline shape (EP4, 8 layers, GBS 32) on the four GPUs of a
+fourth shared 4x MI455X node, image tas-20261109 and its Primus-Turbo, inside a container, one run at
+a time on the four otherwise idle GPUs. "Before" is 81e2ed8e0, the tree before this section, with the
+launcher's defaults of the time (all-to-all dispatch, FlyDSL grouped GEMM, no fusion). Every run
+finished 10 iterations with 0 NaN.
+
+| Model | Tree | MBS | MoE layers | ms/iter | Tokens/s/GPU | TFLOP/s/GPU | Memory/GPU | lm loss, iteration 10 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| M3.1-Flash | before | 1 | all-to-all, FlyDSL grouped GEMM | 734.4, 733.2 | 44,618, 44,691 | 1178.4, 1180.3 | 199.72 GB | 8.89776, 8.89776 |
+| M3.1-Flash | before | 2 | all-to-all, FlyDSL grouped GEMM | 672.5 | 48,722 | 1286.8 | 210.11 GB | 8.85600 |
+| M3.1-Flash | this | 1 | `USE_TURBO_MEGA_MOE=False GRADIENT_ACCUMULATION_FUSION=False` | 732.5 | 44,734 | 1181.5 | 199.72 GB | 8.89776 |
+| M3.1-Flash | this | 1 | MegaMoE and fusion (the default) | 667.5 | 49,094 | 1296.6 | 193.67 GB | 8.89757 |
+| M3.1-Flash | this | 2 | MegaMoE and fusion (the default) | 619.9, 620.1 | 52,864, 52,844 | 1396.1, 1395.6 | 199.50 GB | 8.85583, 8.85585 |
+| M3.1-Flash | this | 2 | MegaMoE, fusion and `moe_router_triton_gemm` (now the yaml default) | 601.8, 603.4 | 54,453, 54,306 | 1438.1, 1434.3 | 199.50 GB | 8.85597, 8.85573 |
+| M3.1-Flash | this | 2 | the yaml defaults alone (1bb730cb5, no flag on the command line) | 603.2 | 54,319 | 1434.5 | 199.50 GB | 8.85600 |
+| M3.1-Flash | this | 2 | MegaMoE and fusion, both overlaps (`overlap_grad_reduce`, `overlap_param_gather`) | 667.9 | 49,060 | 1295.7 | 200.52 GB | 8.85585 |
+| M3.1-Flash | this | 1 | `USE_TURBO_MEGA_MOE=False GRADIENT_ACCUMULATION_FUSION=False`, router Triton GEMM | 720.6 | 45,470 | 1200.9 | 199.72 GB | 8.89765 |
+| M3 | before | 1 | all-to-all, FlyDSL grouped GEMM | 738.0 | 44,404 | 1177.4 | 199.82 GB | 8.19548 |
+| M3 | this | 1 | MegaMoE and fusion (the default) | 671.8 | 48,776 | 1293.4 | 193.70 GB | 8.19543 |
+
+- MegaMoE and the fusion take 9.1% off the step at MBS 1 (667.5 against 734.4 ms, with 6 GB less
+  memory) and 7.8% at MBS 2 (619.9 against 672.5 ms, 10.6 GB less); M3 gains 9.0% (671.8 against
+  738.0 ms). At MBS 2 with them the step is 15.6% under the MBS 1 step before: 18.5% more tokens/s
+  per GPU in the same memory.
+- With both switched off this tree repeats the tree before it: the same loss and grad norm at
+  iteration 10 (8.897763, 6.864), at 732.5 ms.
+- MegaMoE's loss differs from all-to-all's in the fourth decimal, and its runs differ from each other
+  as much: the MBS 2 rows end at 8.85573 to 8.85597.
+- `moe_router_triton_gemm` (the FP32 router GEMMs on Primus's Triton kernels, as in the DeepSeek-V3
+  recipe) is now in the MI455X MiniMax-M3 yaml, and so in the M3.1-Flash yaml that extends it. On
+  the MBS 2 default it takes 602.6 ms against 620.0 (two runs each, -2.8%; 603.2 ms when the yaml alone sets it). With MegaMoE and the
+  fusion off, it changes the loss in the fifth decimal (8.897654 against 8.897763) and takes 720.6
+  against 732.5 ms at MBS 1. It was measured on M3.1-Flash only.
+- Two expert-parallel ranks (EP2, 2 GPUs, 4 layers, GBS 16, MBS 1, the baseline shape at half the
+  ranks): 352.5 ms with MegaMoE and the fusion (92,969 tokens/s/GPU, 130.6 GB) against 370.7 ms
+  before (88,401 tokens/s/GPU, 133.4 GB), -4.9%. The lm loss at iteration 10 is 9.964003 against
+  9.963620.
+
+Where the step goes on M3.1-Flash: GPU kernel time of profiled iteration 7 on all four ranks, in ms,
+the mean of the ranks. Profiling makes the three steps 988, 727 and 661 ms.
+
+| Kernels | before, MBS 1 | before, MBS 2 | MegaMoE and fusion, MBS 2 |
+| --- | --- | --- | --- |
+| MSA kernels, q/k norm and RoPE, indexer | 91.6 | 89.5 | 85.2 |
+| hipBLASLt GEMMs | 287.7 | 306.9 | 315.1 |
+| expert GEMMs: FlyDSL grouped GEMM, or MegaMoE's dispatch + fc1, activation and fc2 + combine kernels | 90.1 | 111.5 | 143.6 |
+| router, permute and sort, MegaMoE's dispatch prologue | 79.1 | 37.0 | 19.9 |
+| RCCL all-to-all of the MoE layers | 100.7 | 55.3 | – |
+| RCCL gradient reduce-scatter and parameter all-gather | 16.8 | 16.5 | 16.4 |
+| gradient `+=` into `main_grad` | 42.7 | 22.9 | 0.5 |
+| the rest: optimizer, cross entropy, norms, embedding | 52.6 | 48.6 | 48.2 |
+| total kernel time | 761.2 | 688.1 | 628.9 |
+| kernel launches | 14,565 | 6,173 | 4,753 |
+
+- Under the MoE layers' experts (GEMMs, dispatch and combine, all-to-all, permute) the kernel time
+  goes from 254.3 ms to 193.7 with MBS 2 and to 153.4 with MegaMoE. MegaMoE's GEMM kernels include the
+  transfer between the ranks and the wait for the other ranks, so their 143.6 ms is not GEMM time
+  alone: 222.7 TFLOP in them is 1551 TFLOP/s, against 2472 for the FlyDSL grouped GEMM alone at MBS 1
+  and 1996 at MBS 2.
+- The fusion removes the `+=` kernels (22.9 ms at MBS 2) for 5 ms more in hipBLASLt's backward GEMMs
+  (203.8 against 198.6 ms).
+- MBS 2 halves the launches and the all-to-all time. Its hipBLASLt forward GEMMs are slower, 2087
+  TFLOP/s against 2597 at MBS 1 (about 20 ms a step): the tuning file (hipBLASLt tuning) holds the
+  shapes of a 4096-token micro-batch only, so the 8192-token GEMMs run hipBLASLt's own choice. Not
+  tuned here.
+- The MSA kernels (forward, dK/dV, dQ) take 63.4 ms for 38.8 TFLOP, 612 TFLOP/s, as before.
+
+**Gradient reduce overlap.** With `--overlap_grad_reduce True`, MegaMoE used to stop the training on
+gfx1250 within the first steps, all four GPUs busy and no progress: a rank whose reduce-scatter kernel
+and MegaMoE backward kernel had started in the opposite order to its peers' waited for them and they
+for it. Each MegaMoE backward stage now first finishes the reduce-scatters issued before it
+(`megatron.turbo.mega_moe_grad_reduce_order`, `turbo_mega_moe_ordered_grad_reduce`, on by default on
+gfx1250; see the guide above). With it, `--overlap_grad_reduce True --overlap_param_gather True` ran
+M3.1-Flash at 752.6 ms at MBS 1 for 10 iterations (loss 8.89763), against 667.5 ms without them, and
+667.9 ms at MBS 2, against 620.0. The yaml keeps both off. The runs of the overlap rows were
+run with a debug patch in the container that makes MegaMoE's cross-rank flag wait give up after one
+timeout (500 M cycles) instead of spinning forever, so a hang could not hold the GPUs; a give-up would
+void the run. No wait gave up in these runs (no timeout message in the logs).
+
+## Gradient accumulation fusion on one GPU
+
+One GPU has no MegaMoE, so the experts' weight gradients come from Primus-Turbo's FlyDSL grouped GEMM
+(`bf16:flydsl`). From Primus-Turbo 0.7.1 its variable-K weight-gradient kernel adds into a BF16 `out`
+(`grouped_gemm_bf16_variable_k_accum_supported` takes `out_dtype`), and Primus hands it the expert
+`main_grad` where that gate admits it (`_flydsl_bf16_wgrad_can_accumulate`); elsewhere the experts keep
+DDP's separate `+=`. `GRADIENT_ACCUMULATION_FUSION=auto` is on for one GPU when the experts run on
+that grouped GEMM; with an older Primus-Turbo, such as the default image's, the fusion stays off and
+`--gradient_accumulation_fusion True` with FlyDSL still stops before training.
+
+M3.1-Flash, image tas-20261201 (Primus-Turbo 0.7.1) with `PRIMUS_SKIP_PIP=1` (its requirements step
+otherwise replaces the image's ROCm torch with a PyPI build), one GPU, 6 layers (three dense, three MoE),
+MBS 2, GBS 8, the launcher's other defaults. ms/iter is the mean of the last 8 of 12 iterations; the
+settings alternated, one run at a time, three runs each.
+
+| Setting | ms/iter | Memory | lm loss, iteration 12 |
+| --- | --- | --- | --- |
+| `GRADIENT_ACCUMULATION_FUSION=False` | 449.7, 448.4, 448.7 | 301.3 GB | 9.404860 in all three |
+| the default with this image (fusion on, the experts too) | 432.8, 432.8, 434.1 | 302.5 GB | 9.404891 in all three |
+
+- The fusion takes 15.7 ms (3.5%) off the step for 1.2 GB more memory.
+- For the experts, fusing the accumulation into the kernel replaces an overwriting weight-gradient
+  GEMM plus a `+=` over all 128 experts' weights. The rest is the dense layers' and the output layer's.
+- Each setting repeats its loss to the last digit. The fused accumulation rounds once instead of
+  twice, so the loss moves in the fifth decimal.
+- The variable-K kernel's tile pick for these shapes is not the fastest for a BF16 `out`: with
+  `(128, 256, 64, 2, 2, 3)` the step ran at 430.7, 429.7 and 429.4 ms in the same alternation, the same
+  loss to the last digit. It is a Primus-Turbo change, not made here.
+
+## EP4 with the MBS 2 tuning rows, the norm switch and the dK/dV paths
+
+The changes that the sections above measure on one GPU, at the baseline shape (EP4, 8 layers, GBS 32)
+on the four GPUs of node A: the 43 tuning rows added to the 45 (hipBLASLt tuning),
+`use_turbo_norm_te_linear` in the M3 yaml (Turbo RMSNorm in front of the QKV and dense fc1 GEMMs), and
+the MSA paths `msa_dkdv_direct_lse`, `msa_dkdv_k_in_regs` and `msa_index_tile_major`. Image
+tas-20261201 (Primus-Turbo 0.7.1) with `PRIMUS_SKIP_PIP=1`, inside a container, the launcher's
+defaults (MegaMoE, the fusion and `moe_router_triton_gemm` on both trees), one run at a time on the
+four otherwise idle GPUs, the trees alternating. "Before" is 46c6f66ab, the tree before these changes;
+"this" is that tree with them. ms/iter is the mean of iterations 3–10. Every run finished its 10 iterations with
+0 NaN.
+
+| Model | MBS | Tree | ms/iter | Tokens/s/GPU | TFLOP/s/GPU | Memory/GPU | lm loss, iteration 10 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| M3.1-Flash | 2 | before | 623.0, 624.5, 627.4 | 52,596, 52,474, 52,235 | 1389.1, 1385.8, 1379.5 | 199.53 GB | 8.855727 in all three |
+| M3.1-Flash | 2 | this, with the 45 rows (`HIPBLASLT_TUNING_OVERRIDE_FILE`) | 621.4, 620.9 | 52,739, 52,780 | 1392.8, 1393.9 | 199.53, 199.37 GB | 8.855727 in both |
+| M3.1-Flash | 2 | this | 580.2, 581.8, 580.8 | 56,473, 56,324, 56,416 | 1491.5, 1487.5, 1490.0 | 199.41, 199.38, 199.38 GB | 8.855812 in all three |
+| M3.1-Flash | 1 | before | 666.1, 665.4 | 49,194, 49,249 | 1299.2, 1300.7 | 193.73, 193.71 GB | 8.897882 in both |
+| M3.1-Flash | 1 | this | 666.9, 662.0 | 49,147, 49,501 | 1298.0, 1307.3 | 193.71 GB | 8.897882 in both |
+| M3 | 2 | before | 631.6, 631.0, 632.6 | 51,883, 51,928, 51,804 | 1375.8, 1377.0, 1373.7 | 199.82 GB | 8.141586, 8.141558, 8.141696 |
+| M3 | 2 | this, with the 45 rows | 619.9, 617.4 | 52,867, 53,080 | 1401.8, 1407.5 | 199.82 GB | 8.141760, 8.141736 |
+| M3 | 2 | this, `--use_turbo_norm_te_linear False` | 592.0, 591.5 | 55,351, 55,401 | 1467.7, 1469.1 | 199.83 GB | 8.141604, 8.141615 |
+| M3 | 2 | this | 582.9, 580.6, 583.1 | 56,218, 56,434, 56,206 | 1490.7, 1496.4, 1490.4 | 199.82 GB | 8.141839, 8.141950, 8.141864 |
+
+- M3.1-Flash at MBS 2: 580.9 against 625.0 ms, 7.0% off the step and 7.6% more tokens/s per GPU in the
+  same memory. The 43 rows take 40.2 ms of it (621.1 against 580.9 ms), the three MSA paths 3.8 ms.
+- With the 45 rows this tree repeats the tree before it: the same lm loss, indexer loss and grad norm
+  to the last printed digit at each of the 10 iterations. So the three MSA paths change no bit end to
+  end. Rank 0 logs each of them as bit-identical to the path it replaces in every run, and the profiles
+  below show the new kernels on all four ranks.
+- The 43 rows move the lm loss by at most 2.3e-5 (relative) within the 10 iterations. Over 50
+  iterations (629.9 against 587.9 ms for iterations 3–50, one run each) the two trees differ by at
+  most 4.1e-4 and end at 0.329061 and 0.329063.
+- At MBS 1 the rows change neither the time nor a bit of the loss, as on one GPU.
+- M3 at MBS 2: 582.2 against 631.7 ms, 7.8%. The rows take 36.4 ms (618.6 against 582.2 ms) and
+  `use_turbo_norm_te_linear` 9.5 ms (591.8 against 582.2 ms), 1.6% against the 9.8% of one GPU. Without
+  the switch TE's normalization kernels take 17.8 ms of a profiled step here (132 calls;
+  `rmsnorm_bwd_general_kernel` 0.26 ms per call, against 1.55 ms in the one-GPU profile), with it
+  Primus-Turbo's take 4.9 ms for the same 11 norms. Why that kernel is six times slower per call in
+  the one-GPU run was not looked into.
+- M3's runs differ from each other in the fifth decimal (the dQ atomics of FlyDSL dense attention).
+  Without the switch its loss stays in the range of the tree before; the switch moves it by about
+  2.5e-4 at iteration 10.
+- On both trees the step grows by about 1% over the first 15 iterations and then stays: the median of
+  iterations 21–50 is 630.5 ms before and 587.7 ms with this tree.
+- These numbers are not comparable with MegaMoE and gradient accumulation fusion's 602.6 ms: another
+  node and image tas-20261109. The tree before, with the same defaults, takes 625.0 ms on node A with
+  tas-20261201; how much of the difference is the node and how much the image was not measured.
+
+Where the step goes: GPU kernel time of profiled iteration 7 on all four ranks, in ms, the mean of
+the ranks, at MBS 2. Profiling makes the three steps 664, 626 and 622 ms.
+
+| Kernels | M3.1-Flash, before | M3.1-Flash, this | M3, this |
+| --- | --- | --- | --- |
+| MSA kernels, q/k norm and RoPE, indexer, projection norms | 90.5 | 84.4 | 53.1 |
+| of which the dK/dV kernel | 41.9 | 35.7 | 22.6 |
+| Primus-Turbo FlyDSL dense attention with its q/k norm, RoPE and projection norms | – | – | 31.8 |
+| hipBLASLt GEMMs | 287.0 | 250.0 | 249.0 |
+| MegaMoE's dispatch + fc1, activation and fc2 + combine kernels | 153.6 | 151.6 | 151.0 |
+| router, MegaMoE's dispatch prologue and copies | 25.7 | 24.9 | 25.4 |
+| RCCL gradient reduce-scatter and parameter all-gather | 16.1 | 16.3 | 16.3 |
+| the rest: optimizer, cross entropy, norms, embedding | 46.1 | 46.0 | 46.3 |
+| total kernel time | 618.9 | 573.2 | 573.0 |
+| kernel launches | 4,733 | 4,733 | 4,490 |
+
+- The rows take 37.0 ms off hipBLASLt's GEMMs. Output layer, attention projections, dense FFN and
+  shared expert (599 TFLOP a step) go from 2164 to 2440 TFLOP/s: forward 2280 to 2801, backward 2110
+  to 2292. The indexer projections take 4.3 ms instead of 10.0.
+- The dK/dV kernel takes 1.12 ms per layer call instead of 1.31 (14.7% less; on one GPU 0.91 against
+  1.06 ms). The MSA kernels (forward, dK/dV, dQ) take 63.9 ms for 38.8 TFLOP, 606 TFLOP/s, against
+  70.0 ms before. The indexer's scoring kernel is 1.09 against 1.13 ms a step at this sequence length.
+- MegaMoE's kernels, the router, RCCL and the optimizer do not change. The GPUs are idle for 54 ms of
+  the profiled step, against 47 ms before.
+
+## MXFP8 on M3.1-Flash
+
+`examples/megatron/configs/MI455X/minimax_m3_1_flash-MXFP8-pretrain.yaml` is the BF16 M3.1-Flash
+experiment with `fp8: e4m3`, `fp8_recipe: mxfp8`, `use_turbo_gemm: true` and
+`turbo_grouped_gemm_without_padding: true` (see Run). MXFP8 is E4M3 data with one E8M0 scale per 32
+values. Primus-Turbo quantizes the inputs and weights of the linears and runs them on its gfx1250
+MXFP8 GEMMs. Transformer Engine's MXFP8 does not run on gfx1250, so its FP8 autocast stays off and
+the rest of the model is BF16:
+
+- MXFP8: the attention, dense-MLP and shared-expert linears, and the routed experts on the grouped
+  GEMM (one GPU, or MegaMoE off).
+- BF16: the indexer's two projections, the LM head, the embedding, the router, the norms and the MSA
+  kernels, and under MegaMoE (EP 2 to 8) the routed experts too. `turbo_mega_moe_precision: mxfp8`
+  needs a Primus-Turbo whose gfx1250 MXFP8 MegaMoE computes this model's `swigluoai` activation; the
+  images used here have none.
+- The indexer's projections pick the blocks each query reads, so their error changes the selection
+  instead of perturbing a value, and at their width (512 and 128 outputs) quantizing the input costs
+  more than the GEMM saves. In this recipe on gfx1250 they stay Transformer Engine's linear, as in
+  the BF16 run. Their input is detached, and TE's backward leaves out the input-gradient GEMM that
+  Primus-Turbo's linear computes anyway.
+- The dense and shared-expert MLPs keep the `fused_clamped_geglu` kernel of the BF16 run: with TE's
+  autocast off, `linear_fc1` hands the activation a BF16 tensor.
+
+The experiment needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs. The tas-20261201 and tas-20261208
+images have one; the default image was not run.
+
+One GPU, image tas-20261208 (Primus-Turbo 0.7.1.dev70) with `PRIMUS_SKIP_PIP=1`, 4 layers, GBS 8,
+mock data, the launcher's other defaults, 30 iterations. ms/iter is the mean of the last 8; the two
+precisions alternated, one run at a time.
+
+| MBS | Precision | ms/iter | Tokens/s/GPU | Memory | lm loss, iteration 30 |
+| --- | --- | --- | --- | --- | --- |
+| 2 | BF16 | 289.3, 289.9 | 113,252, 113,027 | 159.4 GB | 4.531038 in both |
+| 2 | MXFP8 | 235.0, 234.9 | 139,468, 139,505 | 206.2 GB | 4.617343 in both |
+| 1 | BF16 | 330.4 | 99,184 | 156.5 GB | 4.536699 |
+| 1 | MXFP8 | 277.5 | 118,094 | 203.0 GB | 4.623917 |
+
+- MXFP8 takes 54.7 ms (18.9%) off the step at MBS 2 and 52.9 ms (16.0%) at MBS 1: 23.3% and 19.1%
+  more tokens/s, for 46.8 and 46.5 GB more memory.
+- Each precision repeats its loss to the last digit. After 30 iterations of mock data MXFP8's loss is
+  0.086 above BF16's; the convergence runs below compare the two on real data.
+- With Megatron's eager activation in the dense and shared-expert MLPs and the indexer's projections
+  in MXFP8, the MBS 2 step takes 249.8, 249.2 ms and 211.3 GB. The fused activation alone makes it
+  236.5, 236.8 ms and 206.3 GB, with the loss unchanged to the last digit (4.619335).
+- With the indexer's projections in BF16 on Primus-Turbo's linear, the MBS 2 step takes 236.9,
+  236.7 ms and 210.8 GB, and 278.9 ms at MBS 1, with the losses of the table: of their 4.0 ms a
+  step there, 1.9 ms are the input-gradient GEMMs. On TE's linear they take 2.0 ms, as in the BF16
+  run (2.1 ms); in MXFP8 they took 3.6 ms with their quantization.
+
+Where the step goes: GPU kernel time of one profiled iteration at MBS 2, in ms. The unprofiled
+iterations of the two profiling runs took 286 and 231 ms. BF16's profile is a day older, on the same
+image and on this tree before the two MXFP8 changes above, which a BF16 run does not take.
+
+| Kernels | BF16 | MXFP8 |
+| --- | --- | --- |
+| hipBLASLt GEMMs | 176.1 | 82.8 |
+| Primus-Turbo MXFP8 dense GEMMs | – | 36.1 |
+| expert grouped GEMM (FlyDSL) | 26.9 | 19.9 |
+| MXFP8 quantization | – | 6.4 |
+| torch elementwise kernels, copies and fills | 8.2 | 7.9 |
+| FlyDSL MSA and indexer | 32.5 | 31.1 |
+| optimizer | 17.8 | 17.6 |
+| the other Primus-Turbo and TE kernels | 17.6 | 17.1 |
+| total kernel time | 279.1 | 219.0 |
+
+- The 82.8 ms left on hipBLASLt are the LM head's three GEMMs (80.8 ms) and the indexer's
+  projections (2.0 ms). The other linears' 90.0 ms become 36.1 ms of MXFP8 GEMMs.
+- The experts' forward and input-gradient GEMMs take 5.5 ms instead of 12.3. Their weight-gradient
+  GEMM, which accumulates into the BF16 `main_grad`, takes 14.3 ms instead of 14.6.
+- Quantization costs 6.4 ms in 162 launches; the torch kernels are BF16's 822 launches. The GPU is
+  idle for 31.7 ms of the profiled step against 19.2.
+
+Convergence on real data: fineweb-edu tokenized with the model's tokenizer, real routing, learning
+rate 1.5e-4 with warmup and cosine decay, gradient clipping 1.0, 1500 iterations, 4 layers, MBS 2,
+GBS 8, validation over 16 iterations. The second BF16 run has gradient accumulation fusion off: the
+same model and data on different arithmetic, the spread MXFP8's difference is judged against.
+
+| Validation loss at iteration | 500 | 1000 | 1500 |
+| --- | --- | --- | --- |
+| BF16 | 5.4508 | 4.8357 | 4.5901 |
+| MXFP8 | 5.4478 | 4.8252 | 4.6040 |
+| BF16, gradient accumulation fusion off | 5.4288 | 4.8013 | 4.5705 |
+
+- MXFP8 ends 0.014 above BF16, and the two BF16 runs end 0.020 apart.
+- The MXFP8 run had the indexer's BF16 projections on Primus-Turbo's linear. On TE's linear the
+  30-iteration losses of the table above are the same to the last digit, so it was not repeated.
+- With the indexer's projections in MXFP8 and Megatron's eager activation, on the kernels of PR
+  #1619 before its merge and image tas-20261201, MXFP8 read 5.4486, 4.8300 and 4.6054, and the two
+  BF16 runs 4.5900 and 4.5704 at iteration 1500.
+- Not run on more than one GPU. There the launcher turns MegaMoE on, so this experiment would run
+  the linears in MXFP8 and the routed experts in BF16.
+
 ## How the defaults were chosen
 
 On the older bases dad0a081 and a624bb95 (Megatron-LM d3528a21), one GPU unless noted, with TE's
@@ -793,8 +1269,9 @@ The defaults ran at 157.7 ms again during this sweep, so differences under 1% ar
 - `--use_turbo_norm_te_linear True` was noise on those bases. With the tas-20261109 image's TE, the
   RMSNorm backward of TE's fused LayerNormLinear (`rmsnorm_bwd_general_kernel`) takes 0.9 ms per call
   at hidden 6144 against about 0.03 ms for Primus-Turbo's: 6.3 ms a step on the 4-layer M3.1-Flash
-  proxy (four qkv and three dense fc1 input norms), so the M3.1-Flash experiment sets it. Not
-  re-measured on M3. A different norm kernel, so the loss is not bit-identical to TE's.
+  proxy (four qkv and three dense fc1 input norms), so the M3.1-Flash experiment sets it. On M3 at
+  MBS 2 it saves 32 ms a step and the M3 yaml sets it too (see Turbo RMSNorm in front of the QKV and
+  dense fc1 GEMMs). A different norm kernel, so the loss is not bit-identical to TE's.
 - FP8: with the default `delayed` recipe only TE's dense linears run FP8, and Primus-Turbo logs
   `Primus-Turbo FP8 delayed not work since Primus-Turbo not support delayed scaling`, so the experts
   stay BF16. With `tensorwise` that warning is gone and Primus-Turbo's FP8 path covers the experts too.
@@ -817,11 +1294,14 @@ Do not run:
 
 - `--turbo_fused_grouped_gemm True` and `--use_turbo_fused_act_with_probs True` assert
   `glu_linear_offset == 0`; M3's `swigluoai` uses 1.0. The second also rules out sync-free stage 3.
-- `--gradient_accumulation_fusion True` with `TURBO_GROUPED_GEMM_BACKEND=bf16:flydsl` (the default):
-  the launcher stops; see Expert grouped GEMM on FlyDSL.
-- `--fp8 e4m3 --fp8_recipe blockwise` and `--fp8_recipe mxfp8` stop at TE's arch check (`Device arch
-  gfx94x or gfx95x is required for FP8 block scaling execution.`, `Device arch gfx95x or newer is
-  required for MXFP8 execution.`). TE 2.19.0.dev0 leaves gfx1250 as a TODO until its GEMM is available.
+- `--gradient_accumulation_fusion True` with `TURBO_GROUPED_GEMM_BACKEND=bf16:flydsl` and a
+  Primus-Turbo before 0.7.1, such as the default image's: the launcher stops; see Gradient
+  accumulation fusion on one GPU.
+- `--fp8 e4m3 --fp8_recipe blockwise` and `--fp8_recipe mxfp8` on their own stopped at TE's arch
+  check when this was measured (`Device arch gfx94x or gfx95x is required for FP8 block scaling
+  execution.`, `Device arch gfx95x or newer is required for MXFP8 execution.`). TE 2.19.0.dev0 leaves
+  gfx1250 as a TODO until its GEMM is available. For MXFP8 use the MXFP8 experiment, which runs the
+  linears on Primus-Turbo's GEMMs (see MXFP8 on M3.1-Flash).
 - `--use_turbo_deepep True` and sync-free stages 2 and 3: Known issues.
 - Primus-Turbo attention with its default backend: `invalid argument for fmha_bwd`, so the launcher
   always sets `PRIMUS_TURBO_ATTN_BACKEND`.
@@ -837,7 +1317,10 @@ Do not run:
 - Pipeline parallel. The launcher allows `PRIMUS_PP`, but no PP run has been done. Tensor parallel
   and context parallel are not implemented for MSA.
 - EP8 and more than one node.
-- MegaMoE (see Known issues), and DeepEP beyond one run per model at EP4 on 64 CUs (tas-20261109 image).
+- MXFP8 on more than one GPU, and MXFP8 experts in MegaMoE (see MXFP8 on M3.1-Flash).
+- DeepEP beyond one run per model at EP4 on 64 CUs (tas-20261109 image), and MegaMoE at EP8, where
+  the launcher turns it on as well. At EP2 it is measured on 4 layers only (MegaMoE section).
+- `moe_router_triton_gemm` on the 3-dense-layer M3 experiment, at EP4 and at EP2.
 - A real dataset and real routing. These runs are mock data with uniform routing.
 - The full 60-layer model. From the proxy's ~18 bytes/parameter (BF16 weights, FP32 gradients and
   Adam state), a training step at MBS 1, seq 4096 wants on the order of 40 MI455X GPUs (EP8 x PP5).
@@ -876,8 +1359,10 @@ Do not run:
 - **MegaMoE.** `--use_turbo_mega_moe True` takes effect only at EP 2 to 8. With tas-20261019's
   Primus-Turbo, its FlyDSL `dispatch_prologue_kernel` does not build for gfx1250 at EP2 (`lld
   invocation failed`, then `All autotune configs failed`) in the first forward. The Primus-Turbo of
-  the 4c74631 image and of the default image has the gfx1250 BF16 MegaMoE kernels (Primus-Turbo #582);
-  they have not been run with M3.
+  the 4c74631 image and of the default image has the gfx1250 BF16 MegaMoE kernels (Primus-Turbo #582),
+  and the launcher uses them from EP2 on (MegaMoE and gradient accumulation fusion). With
+  `overlap_grad_reduce` they need the `megatron.turbo.mega_moe_grad_reduce_order` patch, on by default
+  on gfx1250; without it the training stops making progress within the first steps.
 - **gfx1250 MSA kernels.** `msa_backend=flydsl` on gfx1250 needs the wave32 WMMA port. It does not
   use `v_permlane32_swap`, MFMA, or `ds_read_tr16`. gfx950 still uses the original kernels; only the
   dispatch changed. The kernels address buffers with 32-bit offsets, so each tensor must stay under

@@ -61,6 +61,10 @@ MI355X:
     - examples/maxtext/configs/MI355X/mixtral_8x7B-fp8-pretrain.yaml
     - examples/maxtext/configs/MI355X/qwen3_14B-bf16-pretrain.yaml
     - examples/maxtext/configs/MI355X/qwen3_14B-fp8-pretrain.yaml
+    - examples/maxtext/configs/MI355X/deepseek_v2_16B-bf16-pretrain.yaml
+    - examples/maxtext/configs/MI355X/deepseek_v2_16B-fp8-pretrain.yaml
+    - examples/maxtext/configs/MI355X/qwen3_30B_A3B-bf16-pretrain.yaml
+    - examples/maxtext/configs/MI355X/qwen3_30B_A3B-fp8-pretrain.yaml
 
 MI325X:
   torchtitan:
@@ -91,6 +95,10 @@ MI325X:
     - examples/maxtext/configs/MI325X/mixtral_8x7B-nanoo_fp8-pretrain.yaml
     - examples/maxtext/configs/MI325X/qwen3_14B-bf16-pretrain.yaml
     - examples/maxtext/configs/MI325X/qwen3_14B-nanoo_fp8-pretrain.yaml
+    - examples/maxtext/configs/MI325X/deepseek_v2_16B-bf16-pretrain.yaml
+    - examples/maxtext/configs/MI325X/deepseek_v2_16B-nanoo_fp8-pretrain.yaml
+    - examples/maxtext/configs/MI325X/qwen3_30B_A3B-bf16-pretrain.yaml
+    - examples/maxtext/configs/MI325X/qwen3_30B_A3B-nanoo_fp8-pretrain.yaml
 
 MI300X:
   torchtitan:
@@ -120,3 +128,7 @@ MI300X:
     - examples/maxtext/configs/MI300X/mixtral_8x7B-nanoo_fp8-pretrain.yaml
     - examples/maxtext/configs/MI300X/qwen3_14B-bf16-pretrain.yaml
     - examples/maxtext/configs/MI300X/qwen3_14B-nanoo_fp8-pretrain.yaml
+    - examples/maxtext/configs/MI300X/deepseek_v2_16B-bf16-pretrain.yaml
+    - examples/maxtext/configs/MI300X/deepseek_v2_16B-nanoo_fp8-pretrain.yaml
+    - examples/maxtext/configs/MI300X/qwen3_30B_A3B-bf16-pretrain.yaml
+    - examples/maxtext/configs/MI300X/qwen3_30B_A3B-nanoo_fp8-pretrain.yaml

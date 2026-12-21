@@ -235,6 +235,8 @@ PERF_MULTINODE=1
 source "$SCRIPT_DIR/lib/run.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/control.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/lib/mlperf.sh"
 
 # Absolute from here on. The batch later does `cd "$PRIMUS_PATH"`, so a
 # relative RESULT_DIR would put the summary and the per-run logs in two
@@ -305,7 +307,7 @@ shopt -s nullglob
 # Select the configs to run: catalog (default, filtered by GPU/BACKEND) or a
 # directory of YAMLs (CONFIG_DIR). EXTRA_ENV, missing paths and duplicates are
 # all reported here, before anything launches.
-if ! check_batch_inputs || ! perf_check_run_limits || ! perf_prepare_data_path; then
+if ! check_batch_inputs || ! perf_check_run_limits || ! perf_prepare_data_path || ! perf_mlperf_prepare; then
     exit "$PERF_EXIT_REFUSED"
 fi
 if [ "$PERF_RUN_DIFFUSION_DLRM" = 1 ]; then
@@ -321,6 +323,11 @@ fi
 # The DLRMv4 benchmark config (recommendation) is validated on one node only.
 if perf_batch_has_framework recommendation; then
     echo "[ERROR] the recommendation (DLRMv4) configs are single-node benchmarks; use run_batch.sh for them." >&2
+    exit "$PERF_EXIT_REFUSED"
+fi
+# The automodel configs fix their global batch at 8 GPUs (local batch x dp8).
+if perf_batch_has_framework automodel; then
+    echo "[ERROR] the automodel configs are single-node benchmarks; use run_batch.sh for them." >&2
     exit "$PERF_EXIT_REFUSED"
 fi
 

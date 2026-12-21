@@ -15,6 +15,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ def _load():
 
 def _eager(y, w, p, eps):
     # independent of the module: scale, round, normalize in fp32, round, prob, round
-    s = (y.double() * (1 + w.double())).to(y.dtype).double()
+    s = (y.double() * (w.double() + 1).to(w.dtype).double()).to(y.dtype).double()  # 1 + w in w's dtype (HF)
     n = (s / torch.sqrt((s * s).mean(-1, keepdim=True) + eps)).to(y.dtype).double()
     return (n * p.double()[:, None]).to(y.dtype)
 
@@ -223,6 +224,51 @@ def test_fused_kernel_matches_eager_on_the_gpu(dtype, tol, t, h, probs_2d):
         assert a.dtype == b.dtype, name
         err = float((a.float() - b.float()).abs().max() / b.float().abs().max().clamp_min(1e-30))
         assert err <= tol, (name, dtype, t, h, err)
+
+
+def _gain_signature(a, ref, w):
+    """How much of ``a - ref`` follows the gap between an fp32 ``1 + w`` and HF's ``1 + w`` formed in
+    w's dtype: per channel, the regression of ``a - ref`` on ``ref`` over the rows, correlated with
+    that gap. About 1 when ``a`` used the fp32 gain and ``ref`` HF's; near 0 for rounding noise alone;
+    0 when ``a`` equals ``ref``."""
+    gap = (w.float() + 1.0) / (w + 1.0).float() - 1.0
+    a, ref = a.float(), ref.float()
+    k = ((a - ref) * ref).sum(0) / (ref * ref).sum(0).clamp_min(1e-30)
+    if not k.any():
+        return 0.0
+    return float(torch.corrcoef(torch.stack([k, gap]))[0, 1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_fused_kernels_form_hfs_gain_in_the_weights_dtype():
+    # HF's gain (1.0 + w).float() rounds 1 + w to bf16 for a bf16 weight. An fp32 1 + w differs by up
+    # to half a bf16 step per channel, which the max-error tolerance above cannot see; its per-channel
+    # signature can (about 0.97 for the fp32 gain, about 0 for HF's), forward (out) and backward (dy).
+    m = _load()
+    if m.triton is None:
+        pytest.skip("triton is not installed")
+    g = torch.Generator(device="cuda").manual_seed(0)
+    t, h = 512, 4096
+    y = (torch.randn(t, h, generator=g, device="cuda") * 3).to(torch.bfloat16).requires_grad_()
+    w = (torch.randn(h, generator=g, device="cuda") * 0.3).to(torch.bfloat16).requires_grad_()
+    p = torch.rand(t, generator=g, device="cuda")
+    go = torch.randn(t, h, generator=g, device="cuda").to(torch.bfloat16)
+
+    def eager(gain):
+        yy = y.detach().clone().requires_grad_()
+        s = (yy.float() * gain).to(yy.dtype).float()
+        n = (s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + 1e-8)).to(yy.dtype)
+        o = (n.float() * p[:, None]).to(yy.dtype)
+        return o, torch.autograd.grad(o, (yy,), go)[0]
+
+    wd = w.detach()
+    hf = eager((wd + 1.0).float())
+    fp32 = eager(wd.float() + 1.0)
+    assert min(_gain_signature(a, b, wd) for a, b in zip(fp32, hf)) > 0.9  # the data shows the gap
+    out = m.post_expert_norm_probs(y, w, p, 1e-8)
+    (dy,) = torch.autograd.grad(out, (y,), go)
+    for name, a, b in (("out", out, hf[0]), ("dy", dy, hf[1])):
+        assert _gain_signature(a, b, wd) < 0.3, name
 
 
 def _spy_fused_kernel(monkeypatch, norms):
@@ -539,6 +585,51 @@ def test_the_kernel_skips_dw_for_a_constant_weight(monkeypatch):
     assert launches == [False, True]
     assert returned[0] is None and returned[1] is not None
     assert torch.equal(ya.grad, yb.grad) and w_grad.grad is not None
+
+
+class _DeferredGatherGrad(torch.Tensor):
+    """Stands in for Primus-Turbo's deferred un-permute gradient: ``_gather_state`` names the un-permuted gradient
+    (``source``) and the permute's ``dest2src`` map; the kernel reads only those."""
+
+
+def _deferred(like, source, d2s):
+    plan = types.SimpleNamespace(d2s=d2s, validate=lambda: None)
+    state = types.SimpleNamespace(source=source, plan=plan, materialized=None, validate_source=lambda: None)
+    out = like.as_subclass(_DeferredGatherGrad)
+    out._gather_state = state
+    return out
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("with_probs", [False, True])
+def test_backward_reads_the_deferred_unpermute_gradient_through_dest2src(with_probs):
+    """moe_backward_permute_quant_fusion hands the experts' output gradient over as rows of the un-permuted gradient;
+    the backward kernel gathers them through dest2src (out of range: a zero row) and gives the same dy / dw / dp as
+    the materialized permuted gradient, bitwise."""
+    m = _load()
+    if not m.fused_rms_norm_available(torch.empty(1, 1024, device="cuda", dtype=torch.bfloat16)):
+        pytest.skip("no fused kernel here")
+    torch.manual_seed(0)
+    tokens, rows, h = 96, 96 * 4, 1024
+    y = torch.randn(rows, h, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = (torch.randn(h, device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(True)
+    p = torch.rand(rows, device="cuda", requires_grad=True) if with_probs else None
+    d2s = torch.randint(0, tokens, (rows,), device="cuda", dtype=torch.int32)
+    d2s[::13] = -1
+    d2s[5] = tokens + 3
+    source = torch.randn(tokens, h, device="cuda", dtype=torch.bfloat16)
+    ok = (d2s >= 0) & (d2s < tokens)
+    dense = torch.where(
+        ok[:, None],
+        source[d2s.clamp(0, tokens - 1).long()],
+        torch.zeros((), dtype=source.dtype, device="cuda"),
+    )
+    inputs = (y, w) + ((p,) if with_probs else ())
+    out = m.post_expert_norm_probs(y, w, p, 1e-6)
+    want = torch.autograd.grad(out, inputs, dense, retain_graph=True)
+    got = torch.autograd.grad(out, inputs, _deferred(dense, source, d2s))
+    for a, b, name in zip(got, want, ("dy", "dw", "dp")):
+        assert torch.equal(a, b), f"{name} differs"
 
 
 def test_reference_takes_probs_as_t_or_t_by_1():

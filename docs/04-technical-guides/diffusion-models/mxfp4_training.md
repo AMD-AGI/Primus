@@ -94,7 +94,7 @@ gradient_accumulation_fusion: false
 
 ## Primus-Turbo backend selection
 
-The FP4 GEMM call is routed by `GEMMFP4KernelDispatcher` in `Primus-Turbo/primus_turbo/pytorch/kernels/gemm/gemm_fp4_impl.py`. Backends are selected with the precision-scoped env var `PRIMUS_TURBO_GEMM_BACKEND` (declared in `Primus-Turbo/primus_turbo/common/constants.py`):
+The FP4 GEMM call is routed by `GEMMFP4KernelDispatcher` in `Primus-Turbo/primus_turbo/pytorch/kernels/gemm/gemm_fp4_impl.py`. Backends are selected with the precision-scoped env var `PRIMUS_TURBO_GEMM_BACKEND` (declared in `Primus-Turbo/primus_turbo/common/envs.py`; `constants.py` before [Primus-Turbo #605](https://github.com/AMD-AGI/Primus-Turbo/pull/605)):
 
 ```bash
 # Single backend for every precision:
@@ -115,6 +115,8 @@ When **all** of the following are true, MXFP4 GEMMs take the preshuffled fast pa
 
 - `PRIMUS_TURBO_GEMM_BACKEND=FP4:AITER` (or `AITER`) is set.
 - `PRIMUS_TURBO_AUTO_TUNE` is unset or `0`.
+
+Without these conditions the MXFP4 layers still build and train on the configured FP4 backend with canonical (non-preshuffled) operands; rank 0 logs once that the AITER preshuffle fast path is off.
 
 The `_enable_preshuffle()` helper in `primus/backends/megatron/core/extensions/primus_turbo_mxfp4_local.py` returns `True` under these conditions (FP4 backend pinned to AITER and auto-tune off), and the call becomes `aiter.gemm_a4w4(..., bpreshuffle=True)`. This helper reproduces the upstream `enable_preshuffle()` that Primus-Turbo removed in PR #383 ("refactor preshuffle ..."), which moved per-call preshuffle control onto `Float4QuantConfig.use_preshuffle`; Primus keeps the runtime probe locally because `MXFP4LinearFunction` passes a plain `bool` into its custom ops.
 
@@ -200,7 +202,7 @@ Formal A/B benchmarks vs BF16 and FP8 (delayed and tensorwise) are pending and w
 - MXFP4 linear-layer autograd / fwd-bwd: [`primus/backends/megatron/core/extensions/primus_turbo_mxfp4_local.py`](https://github.com/AMD-AGI/Primus/blob/main/primus/backends/megatron/core/extensions/primus_turbo_mxfp4_local.py).
 - Config schema defaults: [`primus/configs/modules/megatron/trainer_base.yaml`](https://github.com/AMD-AGI/Primus/blob/main/primus/configs/modules/megatron/trainer_base.yaml).
 - Dataclass field `mxfp4_backward_precision`: [`primus/backends/megatron/core/models/diffusion/common/config.py`](https://github.com/AMD-AGI/Primus/blob/main/primus/backends/megatron/core/models/diffusion/common/config.py).
-- FP4 backend selection (Primus-Turbo): `primus_turbo/common/constants.py`, `primus_turbo/pytorch/core/backend.py`, `primus_turbo/pytorch/kernels/gemm/gemm_fp4_impl.py`.
+- FP4 backend selection (Primus-Turbo): `primus_turbo/common/envs.py` (`constants.py` before [Primus-Turbo #605](https://github.com/AMD-AGI/Primus-Turbo/pull/605)), `primus_turbo/pytorch/core/backend.py`, `primus_turbo/pytorch/kernels/gemm/gemm_fp4_impl.py`.
 - AITER tuned-config loader: `aiter/jit/core.py` (`AITER_CONFIG_GEMM_A4W4`).
 - AITER A4W4 dispatch + hit/miss logging: `aiter/ops/gemm_op_a4w4.py`.
 

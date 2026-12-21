@@ -150,6 +150,15 @@ _FLAGS: Tuple[str, ...] = (
     "-Rpass-analysis=kernel-resource-usage",
 )
 _CACHE_ROOT: str = "/tmp/dlrm_hstu_fp8_l11"
+# rocm/primus:v26.10 (AMD clang 24, HIP 7.18): with _FLAGS the E5 instantiation of the L11-VD source ends at 256 VGPR
+# + 3 VGPR spilled (16 B/lane scratch), so the 0-spill gate below latched L11 off -- and DO8 / MX6 / the NIB keep mask
+# with it: about -6% DLRMv4 train throughput against v26.9, whose clang 24 builds the same source at 255 VGPR, 0 spill.
+# MachineSink's -sink-insts-to-avoid-spills (DO8's _TOOLCHAIN_FLAGS_PREDIET, same reason) keeps the iterative-ilp
+# schedule and builds it at 249 VGPR, 0 spill, 0 scratch. Used ONLY when the _FLAGS build fails the gate on a VGPR
+# spill: a toolchain that builds clean (v26.9, ROCm 7.2) keeps its command, code object and cache entry. The fallback
+# build passes the same gate and the same prebuild self-check. DLRM_HSTU_FP8_BWD_OUTPROJ_LNMD_FUSED_SPILL_FALLBACK=0: off.
+SPILL_FALLBACK_FLAGS: Tuple[str, ...] = ("-mllvm", "-sink-insts-to-avoid-spills")
+SPILL_FALLBACK_KNOB: str = KNOB + "_SPILL_FALLBACK"
 # ROCm 10.2 (T14b): the consumer's in-lane row sums (c1 = sum(xhat * wdy), c2 = sum(wdy) over a lane's 8 columns, before
 # the DPP tree) follow the Triton that compiles v2 / v3, the kernels L11 and DO8 reproduce bit for bit (the prebuild
 # self-check and ops/tests/l11_outproj_lnmd_test.py gate it). Triton 3.6 sums them sequentially; Triton >= 3.9 lowers
@@ -464,6 +473,10 @@ def build(source: Optional[Path] = None) -> Tuple[Path, Dict[str, Any]]:
     if so.is_file() and meta.is_file():
         summary = json.loads(meta.read_text())
         check_resources(summary["kernels_raw"])
+        # the fallback is not in the cache key: with the knob off, a cached fallback build is refused like a fresh one
+        if summary.get("spill_fallback") and os.environ.get(SPILL_FALLBACK_KNOB, "1").strip() == "0":
+            raise RuntimeError(f"cached build used the spill fallback ({SPILL_FALLBACK_KNOB}=0): "
+                               f"{summary['spill_fallback']}")
         return so, summary
     so.parent.mkdir(parents=True, exist_ok=True)
     # Up to 8 ranks may race here: each compiles to its own file, then renames it into place atomically (identical
@@ -475,14 +488,25 @@ def build(source: Optional[Path] = None) -> Tuple[Path, Dict[str, Any]]:
     work = so.parent / f"{tag}-build"
     src = source.read_bytes()
     cmd = [_hipcc(), str(source.resolve()), *_flags(src), "-o", str(tmp.resolve())]
-    try:
+
+    def compile_and_check(cmd: List[str]) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
         work.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_BUILD_TIMEOUT_S, cwd=str(work))
         log = (proc.stderr or "") + (proc.stdout or "")
         if proc.returncode != 0 or not tmp.is_file():
             raise RuntimeError(f"hipcc rc={proc.returncode}: {' '.join(cmd)}: {log.strip()[-1200:]}")
         kernels = parse_resource_remarks(log)
-        summary = check_resources(kernels)
+        return kernels, check_resources(kernels)
+
+    try:
+        try:
+            kernels, summary = compile_and_check(cmd)
+        except RuntimeError as error:
+            if "VGPR spill" not in str(error) or os.environ.get(SPILL_FALLBACK_KNOB, "1").strip() == "0":
+                raise
+            # see SPILL_FALLBACK_FLAGS: the same source, scheduled to avoid the spill; the gate applies again
+            kernels, summary = compile_and_check(cmd[:-2] + list(SPILL_FALLBACK_FLAGS) + cmd[-2:])
+            summary["spill_fallback"] = f"{' '.join(SPILL_FALLBACK_FLAGS)} (the default build: {error})"
         summary["kernels_raw"] = kernels
         summary["src_sha256"] = hashlib.sha256(src).hexdigest()
         tmp_meta.write_text(json.dumps(summary))
@@ -1087,6 +1111,8 @@ def prebuild(
         f"armed OK: L11 prebuild before run_start: built+loaded+self-check OK {time.perf_counter() - t0:.1f}s "
         f"(VGPR {_resources.get('vgpr')}, spill {_resources.get('vgpr_spill')}, scratch {_resources.get('scratch')}; "
         f"e5 VGPR {_resources.get('e5_vgpr')}, spill {_resources.get('e5_vgpr_spill')}, scratch "
-        f"{_resources.get('e5_scratch')}; so {so_key}; {detail})"
+        f"{_resources.get('e5_scratch')}; so {so_key}"
+        + (f"; spill fallback {' '.join(SPILL_FALLBACK_FLAGS)}" if _resources.get("spill_fallback") else "")
+        + f"; {detail})"
     )
     return True

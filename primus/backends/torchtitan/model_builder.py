@@ -58,11 +58,31 @@ def build_model_only(job_config: Any) -> Tuple[List[Any], Any, Any]:
     if getattr(parallelism, "pipeline_parallel_degree", 1) > 1:
         raise NotImplementedError(_PIPELINE_UNSUPPORTED.format(pp=parallelism.pipeline_parallel_degree))
 
+    # TorchTitan's Trainer binds each rank to its GPU before init; without it every
+    # rank allocates on GPU 0.
+    import os
+
+    if torch.cuda.is_available():
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     world_size = dist_utils.init_distributed(
         job_config.comm,
         enable_cpu_backend=job_config.training.enable_cpu_offload,
         base_folder=job_config.job.dump_folder,
     )
+    # The bench override pins dp_shard = dp_replicate = 1, but the projection still
+    # launches a full node; ParallelDims needs the degrees to multiply to world_size.
+    # Give the remainder to FSDP, as the shipped configs do (dp_shard = -1).
+    fixed = (
+        parallelism.tensor_parallel_degree
+        * parallelism.context_parallel_degree
+        * parallelism.pipeline_parallel_degree
+    )
+    if (
+        parallelism.data_parallel_shard_degree * parallelism.data_parallel_replicate_degree * fixed
+        != world_size
+    ):
+        parallelism.data_parallel_shard_degree = world_size // fixed
+        parallelism.data_parallel_replicate_degree = 1
     parallel_dims = ParallelDims(
         dp_shard=parallelism.data_parallel_shard_degree,
         dp_replicate=parallelism.data_parallel_replicate_degree,
@@ -106,11 +126,42 @@ def build_model_only(job_config: Any) -> Tuple[List[Any], Any, Any]:
     model.train()
 
     model_parts = [model]
+    # Projection normalization writes a flat optimizer="adamw" onto the namespace,
+    # clobbering TorchTitan's nested optimizer section; rebuild a default one.
+    if isinstance(job_config.optimizer, str):
+        import dataclasses
+
+        field = {f.name: f for f in dataclasses.fields(job_config)}["optimizer"]
+        opt_cfg = field.default_factory()
+        opt_cfg.name = {"adam": "Adam", "adamw": "AdamW"}.get(job_config.optimizer.lower(), opt_cfg.name)
+        job_config.optimizer = opt_cfg
     optimizers = train_spec.build_optimizers_fn(model_parts, job_config.optimizer, parallel_dims)
     optimizers.register_step_post_hook(
         lambda *args, **kwargs: model_converters.post_optimizer_hook(model_parts)
     )
 
+    # The benchmark calls attention/MLP submodules directly, bypassing the FSDP hooks
+    # on their parent blocks. Initialize the root (comm streams are set up lazily on
+    # its first forward) and keep every parameter group unsharded so submodules see
+    # full weights; FSDP communication is modeled analytically, not measured here.
+    # That includes the gradient reduce-scatter: left on, every benchmarked backward
+    # waits for it, while training overlaps it with the next block's backward.
+    from torch.distributed.fsdp import FSDPModule
+
+    no_grad_sync = os.environ.get("PRIMUS_BENCH_FSDP_GRAD_SYNC", "0") != "1"
+    for part in model_parts:
+        if isinstance(part, FSDPModule):
+            part._get_fsdp_state()._lazy_init()
+        for m in part.modules():
+            if isinstance(m, FSDPModule):
+                for setter in (m.set_reshard_after_forward, m.set_reshard_after_backward):
+                    try:
+                        setter(False, recurse=False)
+                    except TypeError:
+                        setter(False)
+                if no_grad_sync:
+                    m.set_requires_gradient_sync(False, recurse=False)
+                m.unshard()
     return model_parts, optimizers, parallel_dims
 
 
@@ -118,6 +169,46 @@ def _device_type() -> str:
     from torchtitan.tools.utils import device_type
 
     return device_type
+
+
+def _get(obj: Any, key: str) -> Any:
+    """Read *key* off a dict or an attribute-style namespace."""
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _flatten(prefix: str, value: Any, out: dict) -> None:
+    """Flatten nested dicts / namespaces into dotted paths (``moe_args.num_experts``)."""
+    if isinstance(value, dict):
+        items = value.items()
+    elif hasattr(value, "__dict__") and not isinstance(value, type):
+        items = vars(value).items()
+    else:
+        out[prefix] = value
+        return
+    for k, v in items:
+        _flatten(f"{prefix}.{k}" if prefix else str(k), v, out)
+
+
+def _staged_model_args_overrides(job_config: Any) -> dict:
+    """Return the projection's staged ``ModelArgs`` overrides as ``{dotted_path: value}``.
+
+    ``primus_projection`` is not a TorchTitan ``JobConfig`` field, so
+    :func:`primus.backends.torchtitan.config_utils.dict_to_dataclass` attaches it
+    as a plain ``dict``, not a namespace.  Reading it with ``getattr`` alone
+    returned ``None`` for every real run, so the overrides were never applied and
+    the bench built the full-depth model (and unsharded all of it on every rank),
+    which ran out of memory on the large flavors (Llama 3.1 405B, DeepSeek V3
+    671B, Llama 4).  Accept either shape, and either dotted keys or nested
+    sections for the override paths.
+    """
+    staged = _get(_get(job_config, "primus_projection"), "model_args_overrides")
+    if not staged:
+        return {}
+    flat: dict = {}
+    _flatten("", staged, flat)
+    return flat
 
 
 def _apply_model_args_overrides(model_args: Any, job_config: Any) -> List[str]:
@@ -139,12 +230,12 @@ def _apply_model_args_overrides(model_args: Any, job_config: Any) -> List[str]:
 
     Returns the paths actually applied, for logging.
     """
-    overrides = getattr(getattr(job_config, "primus_projection", None), "model_args_overrides", None)
+    overrides = _staged_model_args_overrides(job_config)
     if not overrides:
         return []
 
     applied = []
-    for path, value in dict(overrides).items():
+    for path, value in overrides.items():
         target = model_args
         *parents, leaf = path.split(".")
         for part in parents:

@@ -303,6 +303,14 @@ class FluxSingleTransformerBlock(TransformerLayer):
         (hidden_states [S, B, H], timestep_emb [B, H]) -> (hidden_states, None)
     """
 
+    # DiffusionTransformerBlock concatenates [context, hidden] before the first single block in its
+    # non-recompute loop, so there all single blocks see context=None and share one compiled graph
+    # under per-block torch.compile. Under recompute_granularity=full
+    # (_checkpointed_forward_with_conditioning) the first single block still receives context and
+    # concatenates it itself, as before. forward() handles a context for those cases and for direct
+    # callers.
+    concat_context_input = True
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -352,8 +360,10 @@ class FluxSingleTransformerBlock(TransformerLayer):
         **kwargs,
     ) -> Tuple[Tensor, None]:
         """
-        Single-stream block: first single layer may receive separate image and text streams
-        (concatenates them); later layers see one concatenated stream with context=None.
+        Single-stream block: the in-layer concatenation of text and image streams runs when the
+        caller passes ``context`` (direct callers and the full-recompute path).
+        DiffusionTransformerBlock otherwise pre-concatenates them before the first single block, so
+        every single block then sees one concatenated stream with context=None.
 
         Args:
             hidden_states: Image tokens [seq_img, B, H] or concatenated [seq_total, B, H]
@@ -370,7 +380,7 @@ class FluxSingleTransformerBlock(TransformerLayer):
 
         # TRANSITION HANDLING: Concatenate if this is first single block
         if context is not None:
-            # This is layer 19 - concatenate text and image
+            # First single block - concatenate text and image
             hidden_states = torch.cat([context, hidden_states], dim=0)
 
         residual = hidden_states

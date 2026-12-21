@@ -215,17 +215,24 @@ class X2LBGpuTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         importlib.import_module("triton")  # a missing toolchain on gfx950 is an error, not a skip
+        from generative_recommenders.ops import blas_solution_pins as PINS
         from generative_recommenders.ops import preproc_fp8_l2 as L2
         from generative_recommenders.ops.flydsl import ln_bwd as LB
         from generative_recommenders.ops.hip import preproc_l2_x2lb as X
         from generative_recommenders.ops.triton import triton_fp8 as TF8
         from generative_recommenders.ops.triton import triton_layer_norm as TLN
 
-        cls.L2, cls.LB, cls.X, cls.TF8, cls.TLN = L2, LB, X, TF8, TLN
+        cls.L2, cls.LB, cls.X, cls.TF8, cls.TLN, cls.PINS = L2, LB, X, TF8, TLN, PINS
+        # As the trainer runs it (yambda_5b.gin): the in-order pin of the shipped L2 dgrad (since ROCm 10.2 the
+        # heuristic's solution rotates each tile's K loop, which X2L-B cannot match: phase 2 fails closed without it)
+        # and Triton 3.9's FP contraction back on (its default is off; the shipped kernels were tuned with it on).
         cls.env = mock.patch.dict(os.environ, {ENV: "1", "DLRM_HSTU_FP8_PREPROC_L2": "1",
-                                               "DLRM_HSTU_FP8_WLN_FWD_V2": "1", "DLRM_HSTU_FP8_WLN_BWD_FLYDSL": "1"})
+                                               "DLRM_HSTU_FP8_WLN_FWD_V2": "1", "DLRM_HSTU_FP8_WLN_BWD_FLYDSL": "1",
+                                               PINS.ENV_VAR: "preproc_l2_dgrad_fp8", "TRITON_DEFAULT_FP_FUSION": "1"})
         cls.env.start()
         cls.addClassCleanup(cls.env.stop)
+        PINS._state = None  # decided again under this env (and again after the class)
+        cls.addClassCleanup(setattr, PINS, "_state", None)
         for k in (X.MLPS_ENV_VAR, X.FIN_ENV_VAR):
             os.environ.pop(k, None)
         L2.reset_for_testing()
@@ -330,6 +337,23 @@ class X2LBGpuTest(unittest.TestCase):
     def torch_da1(self, d):
         return self.TF8._scaled_mm(d["dh8"], d["w8t"].t(), d["sa"], d["sb"], out_dtype=BF)
 
+    def pin_of(self, d):
+        """The stack's in-order ScaledGemm pin the shipped dgrad runs on d (ROCm 10.2+ tables), or None (ROCm 7.2:
+        hipBLASLt's heuristic, solutions A / B of CONTRACT_dgrad)."""
+        return self.PINS._scaled_mm_pin(d["dh8"], d["w8t"].t(), d["sa"], d["sb"], BF)
+
+    @staticmethod
+    def tensile_kernel(fn):
+        """The Tensile kernel one call of fn launches (kineto): dpref.kernel_name, also matching the Custom_Cijk_
+        kernels the ROCm 10.2 pin runs."""
+        from torch.profiler import profile, ProfilerActivity
+
+        with profile(activities=[ProfilerActivity.CUDA]) as p:
+            fn()
+            torch.cuda.synchronize()
+        names = [e.key for e in p.key_averages() if "Cijk_" in e.key]
+        return names[0] if names else None
+
     def chain(self, d, dy):
         """The shipped pair-0 backward: TLN's dispatch to PR #7 (asserting PR #7 owns the call)."""
         TLN = self.TLN
@@ -368,12 +392,19 @@ class X2LBGpuTest(unittest.TestCase):
         _say("G-e", phase1=info, phase2=p2, peak_alloc=self.peak_alloc, reserved=(self.reserved0, self.reserved1))
         # hipBLASLt solution A at M_DP / M_A, B at M_B (open question 3), on the phase-2 data
         dpref = _load_dpref()
+        # (ROCm 10.2+: the stack's pinned in-order solution at all three)
         for M, want in ((X.M_DP, "256x256x128"), (X.M_A, "256x256x128"), (X.M_B, "256x240x128")):
             live = X._Live()
             d = X.cancel_data(M, self.dev, live)
-            kn = dpref.kernel_name(torch, lambda d=d: self.torch_da1(d))
-            _say("G-e kernel", M=M, kernel=kn)
-            self.assertTrue(dpref.contract_kernel(kn) and dpref.tile_of(kn) == want, f"M {M}: {kn}")
+            kn = self.tensile_kernel(lambda d=d: self.torch_da1(d))
+            pin = self.pin_of(d)
+            _say("G-e kernel", M=M, kernel=kn, pin=None if pin is None else f"{pin.name} = solution {pin.solution}")
+            if pin is None:
+                self.assertTrue(dpref.contract_kernel(kn) and dpref.tile_of(kn) == want, f"M {M}: {kn}")
+            else:
+                kp = self.tensile_kernel(
+                    lambda d=d: self.PINS._run_scaled_mm_pin(pin, d["dh8"], d["w8t"].t(), d["sa"], d["sb"]))
+                self.assertTrue(kn is not None and kn == kp, f"M {M}: {kn} is not the pin's {kp}")
             del d, live
 
     def test_ge_g3_kperm_refused(self):
@@ -420,6 +451,16 @@ class X2LBGpuTest(unittest.TestCase):
         dx_p = self.pr7(d, da1_x[:M])[0]
         self.assertEqual(int(nbad_rows(dh1_x[:M], dx_p).sum()), 0, f"{rec}: dh1 != PR #7(own da1)")
         del dx_p
+        pin = self.pin_of(d)
+        if pin is not None:
+            # ROCm 10.2+: the shipped dgrad runs the stack's pinned in-order, data-parallel solution at every M, so
+            # every point is a data-parallel one: da1 and dh1 bitwise on all rows (no split rows, no dp32 needed)
+            rec.update(cls=f"dp (pin {pin.name} = solution {pin.solution}; {cls} point)")
+            self.assertEqual(int(nbad_rows(da1_x[:M], da1_t).sum()), 0, f"{rec}: da1 != torch (all rows)")
+            self.assertEqual(int(nbad_rows(dh1, self.chain(d, da1_t)[0]).sum()), 0, f"{rec}: dh1 != chain (all rows)")
+            rec["result"] = "all rows bitwise"
+            _say("G-a", **rec)
+            return
         ref = None
         if self.dp is not None:
             ref, dinfo = self.dp.dp32(d["dh8"], d["w8t"], d["sa"], d["sb"])

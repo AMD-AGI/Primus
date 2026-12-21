@@ -57,7 +57,8 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
     float lr,
     float decay,
     const float* __restrict__ grad_norm,
-    float max_norm) {
+    float max_norm,
+    float grad_prescale) {
   const int global_chunk = blockIdx.x;
   if (global_chunk >= total_chunks) return;
 
@@ -82,11 +83,16 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
   if (model_param != nullptr) model_param += elem_offset;
   const int n_this = static_cast<int>(
       min(sizes[tensor_idx] - elem_offset, static_cast<int64_t>(chunk_size)));
+  // Optimizer shards can be views at any element offset of a flat buffer; the 16-byte vector path needs every
+  // operand 16-byte aligned (as TE's kernels check), else this chunk takes the per-element path.
+  const bool aligned = ((reinterpret_cast<uintptr_t>(grad) | reinterpret_cast<uintptr_t>(param) |
+                         reinterpret_cast<uintptr_t>(exp_avg) | reinterpret_cast<uintptr_t>(exp_avg_sq)) &
+                        15) == 0;
   __shared__ float grad_scale_shared;
   if (threadIdx.x == 0) {
     const float clip_coeff = max_norm / (*grad_norm + 1.0e-6f);
     // Match Python's min(1.0, coeff), including its NaN behavior.
-    grad_scale_shared = clip_coeff < 1.0f ? clip_coeff : 1.0f;
+    grad_scale_shared = grad_prescale * (clip_coeff < 1.0f ? clip_coeff : 1.0f);
   }
   __syncthreads();
   const float grad_scale = grad_scale_shared;
@@ -97,7 +103,7 @@ __global__ __launch_bounds__(kBlockSize) void fused_adam_clip_kernel(
     float p[kIlp] = {};
     float m[kIlp] = {};
     float v[kIlp] = {};
-    const bool vectorized = i + kIlp <= n_this;
+    const bool vectorized = aligned && i + kIlp <= n_this;
 
     if (vectorized) {
       const float4 p0 = *reinterpret_cast<const float4*>(param + i);
@@ -206,7 +212,8 @@ void fused_adam_clip(
     int moment_dtype,
     int grad_dtype,
     torch::Tensor grad_norm,
-    double max_norm) {
+    double max_norm,
+    double grad_prescale) {
   TORCH_CHECK(addresses.is_cuda() && sizes.is_cuda() &&
               block_to_tensor.is_cuda() && chunk_offsets.is_cuda(),
               "fused_adam_clip metadata must be on GPU");
@@ -244,7 +251,7 @@ void fused_adam_clip(
       static_cast<float>(beta1), static_cast<float>(beta2), step_size, \
       beta2_corr_inv, static_cast<float>(epsilon), static_cast<float>(lr), \
       static_cast<float>(weight_decay), grad_norm.data_ptr<float>(), \
-      static_cast<float>(max_norm))
+      static_cast<float>(max_norm), static_cast<float>(grad_prescale))
   if (mode == 1 && moment_dtype == 0 && grad_dtype == 0) {
     LAUNCH(true, float, float);
   } else if (mode == 1 && moment_dtype == 0) {

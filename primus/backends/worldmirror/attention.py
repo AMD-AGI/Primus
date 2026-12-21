@@ -80,7 +80,7 @@ def _aiter_attention(q, k, v):
 
 def install_aiter_attention() -> None:
     """Patch World Mirror's attention module. Import World Mirror first."""
-    backend = os.environ.get("WORLD_MIRROR_ATTN_BACKEND", "sdpa").strip().lower()
+    backend = os.environ.get("WORLD_MIRROR_ATTN_BACKEND", "aiter").strip().lower()
     if backend != "aiter":
         return
 

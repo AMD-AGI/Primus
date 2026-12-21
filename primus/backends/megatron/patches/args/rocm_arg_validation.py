@@ -124,6 +124,33 @@ def validate_turbo_grouped_gemm_without_padding(args) -> None:
         raise ValueError(f"{option}=True requires moe_router_padding_for_quantization=False.")
 
 
+def validate_eval_micro_batch_size(args) -> None:
+    """Reject an evaluation microbatch size that init-time buffers cannot follow.
+
+    Evaluation swaps ``args.micro_batch_size`` to ``eval_micro_batch_size`` (so the
+    tensor-parallel batch broadcast agrees), but buffers sized from the training
+    microbatch at init are not rebuilt: Turbo sync-free MoE stages 2 and 3, TP
+    communication overlap and per-layer CUDA graphs.
+    """
+    eval_size = getattr(args, "eval_micro_batch_size", None)
+    if eval_size is None or eval_size == args.micro_batch_size:
+        return
+    conflicts = []
+    if (getattr(args, "turbo_sync_free_moe_stage", 0) or 0) >= 2:
+        conflicts.append("turbo_sync_free_moe_stage >= 2")
+    if getattr(args, "tp_comm_overlap", False):
+        conflicts.append("tp_comm_overlap=True")
+    if getattr(args, "cuda_graph_impl", "none") in ("local", "transformer_engine"):
+        conflicts.append(f"cuda_graph_impl={args.cuda_graph_impl}")
+    if conflicts:
+        raise ValueError(
+            f"eval_micro_batch_size={eval_size} differs from micro_batch_size={args.micro_batch_size}, "
+            f"which is incompatible with {', '.join(conflicts)}: their buffers are sized from the "
+            "training microbatch at init. Set eval_micro_batch_size to null (or equal to "
+            "micro_batch_size), or turn the option off."
+        )
+
+
 def _primus_turbo_installed() -> bool:
     return importlib.util.find_spec("primus_turbo") is not None
 
@@ -180,6 +207,71 @@ def validate_turbo_fp8_permute(args) -> None:
         raise ValueError(f"{option}=True does not support recompute of moe_act.")
 
 
+def validate_turbo_attention_backend(args) -> None:
+    """``turbo_attention_backend: xattention`` is served by PrimusTurboAttention itself: without the Turbo
+    attention the run would train with another attention and say nothing. It is one backend for the whole
+    run, with the precision ``enable_turbo_attention_float8`` selects, so it has no per-precision form.
+
+    ``use_xattention`` and ``xattention_precision`` selected xAttention while this backend was in review.
+    They are no longer read, and a run that still passes them would train on another attention."""
+    for removed in ("use_xattention", "xattention_precision"):
+        if getattr(args, removed, None) is not None:
+            raise ValueError(
+                f"{removed} has been removed; set turbo_attention_backend=xattention, with "
+                "enable_turbo_attention_float8=true for fp8 and false for bf16."
+            )
+    backend = str(getattr(args, "turbo_attention_backend", None) or "default").strip().lower()
+    if "xattention" not in backend:
+        return
+    if backend != "xattention":
+        raise ValueError(
+            f"turbo_attention_backend={backend}: xattention cannot be combined with other backends; "
+            "set turbo_attention_backend=xattention."
+        )
+    for required in ("enable_primus_turbo", "use_turbo_attention"):
+        if not getattr(args, required, False):
+            raise ValueError(f"turbo_attention_backend=xattention requires {required}=True.")
+
+
+def validate_mxfp8_on_gfx1250(args) -> None:
+    """MXFP8 on gfx1250 runs through Primus-Turbo only: TransformerEngine's MXFP8 recipe does not run there, so
+    Primus keeps its autocast off (``fp8_utils.get_fp8_context``). Refuses the cases that are wrong from the
+    start: an FP8 format other than E4M3 (the only one Primus-Turbo's gfx1250 MXFP8 GEMMs take), no Primus-Turbo
+    GEMM switched on (nothing would quantize), ``--fp8-param-gather`` (TransformerEngine would build MXFP8
+    primary weights; here the parameters stay BF16), and a Primus-Turbo without the gfx1250 MXFP8 GEMMs (its
+    MXFP8 GEMM would fall back to a backend that is wrong there). A run in which only some modules quantize
+    passes; ``get_fp8_context`` says once which ones do."""
+    if not (getattr(args, "fp8", None) and getattr(args, "fp8_recipe", None) == "mxfp8"):
+        return
+    from primus.backends.megatron.patches.turbo.utils import turbo_quantizes_mxfp8
+    from primus.core.utils.gpu_arch import is_gfx1250
+
+    if not is_gfx1250():
+        return
+    if args.fp8 != "e4m3":
+        raise ValueError(
+            f"fp8_recipe=mxfp8 on gfx1250 needs fp8='e4m3', the format Primus-Turbo's MXFP8 GEMMs take there; "
+            f"got fp8={args.fp8!r}."
+        )
+    if not turbo_quantizes_mxfp8(args):
+        raise ValueError(
+            "fp8_recipe=mxfp8 on gfx1250 quantizes only in Primus-Turbo's GEMMs: set enable_primus_turbo=True "
+            "with use_turbo_gemm=True and/or use_turbo_grouped_gemm=True, or train without fp8."
+        )
+    if getattr(args, "fp8_param_gather", False):
+        raise ValueError(
+            "fp8_recipe=mxfp8 on gfx1250 does not take --fp8-param-gather: Primus-Turbo quantizes inside its "
+            "GEMMs and the parameters stay BF16; TransformerEngine's MXFP8 primary weights do not run there."
+        )
+    try:
+        from primus_turbo.pytorch.ops import mx_wgrad_accum_supported  # noqa: F401
+    except ImportError:
+        raise ValueError(
+            "fp8_recipe=mxfp8 on gfx1250 needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs; the installed one "
+            "has none (no primus_turbo.pytorch.ops.mx_wgrad_accum_supported)."
+        ) from None
+
+
 def expandable_segments_requested() -> bool:
     """Return True if any allocator config env var sets ``expandable_segments:True``."""
     for env in ALLOC_CONF_ENVS:
@@ -209,6 +301,15 @@ def warn_turbo_grouped_gemm_without_expandable_segments(args) -> None:
 
 
 def validate_args_on_rocm(args):
+    if getattr(args, "early_expert_param_gather", False) or getattr(
+        args, "pipeline_forward_prefix_layers", 0
+    ):
+        from primus.backends.megatron.patches.parallelism.forward_prefix_patches import (
+            validate_pipeline_prefetch,
+        )
+
+        validate_pipeline_prefetch(args)
+
     # Primus-Turbo auto-tuning
     use_turbo_autotune = getattr(args, "use_turbo_autotune", False)
     if use_turbo_autotune:
@@ -239,6 +340,7 @@ def validate_args_on_rocm(args):
 
     validate_fsdp2_optimizer_exclusivity(args)
     validate_cross_entropy_exclusivity(args)
+    validate_eval_micro_batch_size(args)
 
     use_turbo_gemm = getattr(args, "use_turbo_gemm", False)
     # Turbo FP8 linear check
@@ -319,8 +421,10 @@ def validate_args_on_rocm(args):
     validate_turbo_grouped_gemm_without_padding(args)
     validate_turbo_grouped_gemm_with_muon(args)
     validate_turbo_fp8_permute(args)
+    validate_turbo_attention_backend(args)
     # After sync-free MoE, which may auto-enable use_turbo_grouped_gemm.
     warn_turbo_grouped_gemm_without_expandable_segments(args)
+    validate_mxfp8_on_gfx1250(args)
 
     # turbo deepep
     if args.use_turbo_deepep:

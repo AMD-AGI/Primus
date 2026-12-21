@@ -47,7 +47,7 @@ def mega_moe():
                 package.__path__ = []
                 mp.setitem(sys.modules, name, package)
         ops = ModuleType("primus_turbo.pytorch.ops.moe.fused_mega_moe")
-        ops.GLUActivation = object
+        ops.GLUActivation = dict  # records the fields the experts pass
         ops.fused_mega_moe_stage1 = ops.fused_mega_moe_stage2 = None
         fp8_ops = ModuleType("primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8")
         fp8_ops.fused_mega_moe_fp8_stage1 = fp8_ops.fused_mega_moe_fp8_stage2 = None
@@ -95,7 +95,7 @@ def _stub_shared_experts(record):
     return build
 
 
-def _config(shared_expert=True):
+def _config(shared_expert=True, **overrides):
     return TransformerConfig(
         num_layers=1,
         hidden_size=32,
@@ -110,6 +110,7 @@ def _config(shared_expert=True):
         params_dtype=torch.bfloat16,
         bf16=True,
         use_cpu_initialization=True,
+        **overrides,
     )
 
 
@@ -219,6 +220,79 @@ def test_router_gets_only_the_routing_inputs_it_is_given(mega_moe, args):
     assert router_kwargs["packed_seq_params"] is packed_seq_params
 
 
+class _StubTELinear(torch.nn.Linear):
+    """``TELinear`` as the latent projections call it, on the CPU; records its arguments."""
+
+    built = []
+
+    def __init__(self, input_size, output_size, **kwargs):
+        super().__init__(input_size, output_size, bias=kwargs["bias"], dtype=torch.bfloat16)
+        self.built.append((input_size, output_size, kwargs))
+
+    def forward(self, x):
+        return super().forward(x), None
+
+
+@pytest.mark.parametrize("name", ["decoder.layers.3.mlp", None])
+def test_latent_layer_runs_the_experts_between_megatrons_projections(mega_moe, args, monkeypatch, name):
+    """With ``moe_latent_size`` the experts are built and run at that width, between the two duplicated
+    projections ``MoELayer`` builds (``moe_layer.py``); the router and shared experts stay at hidden_size."""
+    te = ModuleType("megatron.core.extensions.transformer_engine")
+    te.TELinear = _StubTELinear
+    monkeypatch.setitem(sys.modules, te.__name__, te)
+    monkeypatch.setattr(_StubTELinear, "built", [])
+    record = {}
+
+    def stage1(x, *args, **kwargs):
+        record["expert_input"] = x.shape
+        return x, None, None
+
+    monkeypatch.setattr(mega_moe, "fused_mega_moe_stage1", stage1)
+    monkeypatch.setattr(mega_moe, "fused_mega_moe_stage2", lambda l1_out, *args, **kwargs: l1_out)
+
+    class Router(torch.nn.Module):
+        topk = 2
+
+        def __init__(self, **kwargs):
+            super().__init__()
+
+        def forward(self, hidden_states, padding_mask=None, **kwargs):
+            record["router_width"] = hidden_states.shape[-1]
+            return torch.rand(hidden_states.shape[0] * hidden_states.shape[1], 4), None
+
+    config = _config(moe_latent_size=16)
+    submodules = MoESubmodules(experts=None, shared_experts=_stub_shared_experts(record), router=Router)
+    layer = _build(mega_moe, submodules, config, name=name)
+
+    assert layer.experts.fc1_weight.weight.shape == (4, 2 * 8, 16)  # [experts, 2 * ffn, latent]
+    assert layer.experts.fc2_weight.weight.shape == (4, 16, 8)
+    (fc1_in, fc1_out, fc1_kwargs), (fc2_in, fc2_out, fc2_kwargs) = _StubTELinear.built
+    assert (fc1_in, fc1_out, fc2_in, fc2_out) == (32, 16, 16, 32)
+    for kwargs, init_method, suffix in (
+        (fc1_kwargs, config.init_method, ".fc1_latent_proj"),
+        (fc2_kwargs, config.output_layer_init_method, ".fc2_latent_proj"),
+    ):
+        assert kwargs["parallel_mode"] == "duplicated" and kwargs["is_expert"] is False
+        assert kwargs["init_method"] is init_method
+        assert kwargs["name"] == (None if name is None else name + suffix)
+
+    hidden_states = torch.randn(5, 3, 32, dtype=torch.bfloat16)  # [seq, batch, hidden]
+    out, _ = layer(hidden_states)
+    assert record["router_width"] == 32
+    assert record["expert_input"] == (15, 16)  # the experts get the down-projected tokens
+    expected = layer.fc2_latent_proj(layer.fc1_latent_proj(hidden_states.reshape(15, 32))[0])[0]
+    torch.testing.assert_close(
+        out, expected.reshape(5, 3, 32) + hidden_states
+    )  # + the Identity shared experts
+
+
+def test_latent_layer_refuses_mxfp8_experts(mega_moe, args):
+    args.turbo_mega_moe_precision = "mxfp8"
+    submodules = MoESubmodules(experts=None, shared_experts=_stub_shared_experts({}), router=_stub_router({}))
+    with pytest.raises(NotImplementedError, match="moe_latent_size"):
+        _build(mega_moe, submodules, _config(moe_latent_size=16))
+
+
 @pytest.mark.parametrize(
     "flag, fusion, expected",
     [(None, False, False), (None, True, True), (True, False, True), (False, True, False)],
@@ -287,16 +361,64 @@ def test_experts_pass_the_wgrad_accum_pattern(mega_moe, args, monkeypatch, takes
     assert calls == [("stage1", pattern), ("stage2", pattern)]
 
 
-def test_mxfp8_experts_keep_ddp_wgrad_add(mega_moe, args, monkeypatch):
-    """The mxfp8 stages take no accumulation pattern: the experts must not claim one."""
+@pytest.mark.parametrize("takes", [True, False], ids=["turbo_takes_them", "older_turbo"])
+def test_mxfp8_experts_pass_the_pattern_and_stage1_the_activation(mega_moe, args, monkeypatch, takes):
+    """With the fusion on, the mxfp8 experts hand both of their stages ``fuse_wgrad_accum_pattern``, and stage1
+    the activation (it checks it before dispatching), when this Primus-Turbo's mxfp8 stages take them; an
+    older one is called as before and DDP adds the wgrads."""
     calls = []
-    stage1, stage2 = _stub_stages(calls, takes_pattern=True)
-    monkeypatch.setattr(mega_moe, "fused_mega_moe_stage1", stage1)
-    monkeypatch.setattr(mega_moe, "fused_mega_moe_stage2", stage2)
+    stage2 = _stub_stages(calls, takes)[1]
+    if takes:
+
+        def stage1(
+            x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern=None, *, activation="unset"
+        ):
+            calls.append(("stage1", fuse_wgrad_accum_pattern, activation))
+            return x, None, None, None
+
+    else:
+
+        def stage1(x, topk_idx, topk_weights, w1, group):
+            calls.append(("stage1", None, "unset"))
+            return x, None, None, None
+
+    monkeypatch.setattr(mega_moe, "fused_mega_moe_fp8_stage1", stage1)
+    monkeypatch.setattr(mega_moe, "fused_mega_moe_fp8_stage2", stage2)
     args.turbo_mega_moe_wgrad_accum_fusion = True
     mega_moe._turbo_stages_take_wgrad_accum.cache_clear()
     try:
         experts = mega_moe.MegaMoEFP8Experts(_config(), 4, 32, 8, _EPGroup())
+        x = torch.zeros(3, 32, dtype=torch.bfloat16)
+        experts(x, torch.zeros(3, 2, dtype=torch.long), torch.zeros(3, 2))
     finally:
         mega_moe._turbo_stages_take_wgrad_accum.cache_clear()
-    assert experts.wgrad_accum_pattern is None
+    pattern = "megatron" if takes else None
+    assert experts.wgrad_accum_pattern == pattern
+    assert calls == [("stage1", pattern, experts.activation if takes else "unset"), ("stage2", pattern)]
+
+
+@pytest.mark.parametrize(
+    "experts_cls, gfx1250, clamp, exact",
+    [
+        ("MegaMoEFP8Experts", True, None, True),  # DeepSeek-V3: plain SwiGLU, computed exactly
+        ("MegaMoEFP8Experts", True, 10.0, False),  # a clamp value keeps upstream's rule
+        ("MegaMoEFP8Experts", False, None, False),  # other archs keep it
+        ("MegaMoEExperts", True, None, False),  # and so do the bf16 experts
+    ],
+)
+def test_mxfp8_experts_on_gfx1250_get_exact_swiglu(
+    mega_moe, args, monkeypatch, experts_cls, gfx1250, clamp, exact
+):
+    """gfx1250's mxfp8 stages take no kernel default: a SiLU config without a clamp reaches them as unclamped
+    SwiGLU. Every other case keeps upstream's rule, None, the kernels' SiLU default."""
+    monkeypatch.setattr(mega_moe, "is_gfx1250", lambda: gfx1250)
+    experts = getattr(mega_moe, experts_cls)(_config(activation_func_clamp_value=clamp), 4, 32, 8, _EPGroup())
+    unclamped = dict(gate_clamp_lo=None, gate_clamp_hi=None, up_clamp=None)
+    assert experts.activation == (unclamped if exact else None)
+
+
+def test_mxfp8_experts_on_gfx1250_refuse_an_offset(mega_moe, args, monkeypatch):
+    """Those stages compute SwiGLU without an offset: a config with one is refused, not run without it."""
+    monkeypatch.setattr(mega_moe, "is_gfx1250", lambda: True)
+    with pytest.raises(ValueError, match="glu_linear_offset"):
+        mega_moe.MegaMoEFP8Experts(_config(glu_linear_offset=1.0), 4, 32, 8, _EPGroup())

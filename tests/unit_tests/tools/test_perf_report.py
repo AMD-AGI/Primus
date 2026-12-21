@@ -224,6 +224,57 @@ def test_baseline_prefers_the_same_config():
     ) == (None, None)
 
 
+def mlperf_run(**fields) -> dict:
+    """An mlperf row: a time to train, no throughput."""
+    row = run(
+        backend="mlperf",
+        model_name="llama2_70b_lora",
+        precision=None,
+        seq_len=None,
+        micro_batch_size=None,
+        global_batch_size=None,
+        hmean_tflops=None,
+        hmean_tps_per_gpu=None,
+        time_to_train_min=7.088,
+        mlperf_status="success",
+        mlperf_evals=5,
+        mlperf_last_eval=0.9245,
+        mlperf_seed=1234,
+        elapsed_sec=792,
+    )
+    row.update(fields)
+    return row
+
+
+def test_mlperf_time_to_train_is_averaged_and_compared():
+    runs = [
+        mlperf_run(repeat=1, time_to_train_min=7.0),
+        mlperf_run(repeat=2, time_to_train_min=8.0),
+        mlperf_run(repeat=3, status="failed", failure_reason="not_converged", time_to_train_min=None),
+    ]
+    (entry,) = report.aggregate(report.runs_frame(runs))
+    assert (entry["runs_ok"], entry["runs_total"]) == (2, 3)
+    assert entry["time_to_train"] == pytest.approx(7.5)
+    assert (entry["tflops"], entry["throughput"], entry["unit"]) == (None, None, None)
+    # No TFLOP/s or throughput: the spread is the time to train's.
+    assert entry["cv"] == pytest.approx(0.70711 / 7.5, rel=1e-4)
+    (plain,) = report.aggregate(report.runs_frame([run()]))
+    assert plain["time_to_train"] is None
+
+    baseline = report.aggregate(report.runs_frame([mlperf_run(time_to_train_min=7.5 / 1.1)]))
+    base, how = report.match_baseline(entry, baseline)
+    assert how == "same"
+    # Positive: it took longer, which is worse.
+    assert report._change(entry["time_to_train"], base["time_to_train"]) == pytest.approx(0.1)
+
+    # The Performance sheet has the columns only when a config has a time to train.
+    headers = [c["header"] for c in report.performance_columns(False, True, False, True)]
+    assert headers.index("Time to train (min)") == headers.index("Throughput, all GPUs") + 1
+    assert headers.index("Time to train change") == headers.index("Baseline config") - 1
+    assert not any("time to train" in c["header"].lower() for c in report.performance_columns(False, True))
+    assert "Time to train (min)" in [c["header"] for c in report.RUN_COLUMNS]
+
+
 SINGLE_NODE_SUMMARY = """\
 ################################################################################
 # System / Environment Snapshot
@@ -413,6 +464,47 @@ def test_report_is_written(tmp_path, monkeypatch):
     assert first["TFLOP/s change"] == pytest.approx(0.0)
     assert first["Baseline config"] == "same"
     assert not list(results.glob("*.tmp.xlsx"))
+
+    mlperf = tmp_path / "mlperf"
+    mlperf.mkdir()
+    (mlperf / "x.log").write_text("log\n")
+    (mlperf / "results.json").write_text(
+        json.dumps(
+            {"parser_version": report._extractor().PARSER_VERSION, "runs": [mlperf_run(), run(repeat=1)]}
+        )
+    )
+    slower = tmp_path / "slower"
+    slower.mkdir()
+    (slower / "x.log").write_text("log\n")
+    (slower / "results.json").write_text(
+        json.dumps(
+            {
+                "parser_version": report._extractor().PARSER_VERSION,
+                "runs": [mlperf_run(time_to_train_min=7.8)],
+            }
+        )
+    )
+    assert report.main([str(slower), "--baseline", str(mlperf)]) == report.EXIT_OK
+    wb = openpyxl.load_workbook(slower / "report.xlsx")
+    ws = wb["Performance"]
+    header = [c.value for c in ws[1]]
+    (row,) = [{h: c.value for h, c in zip(header, r)} for r in ws.iter_rows(min_row=2)]
+    assert row["Time to train (min)"] == pytest.approx(7.8)
+    assert row["Baseline time to train (min)"] == pytest.approx(7.088)
+    assert row["Time to train change"] == pytest.approx(7.8 / 7.088 - 1)
+    # Longer than the baseline by more than the threshold: red, not green.
+    col = header.index("Time to train change")
+    rules = [
+        (r.operator, r.formula[0])
+        for cf in ws.conditional_formatting
+        if str(cf.sqref).startswith(openpyxl.utils.get_column_letter(col + 1))
+        for r in cf.rules
+    ]
+    assert rules == [("greaterThan", "0.05"), ("lessThan", "-0.05")]
+    runs_ws = wb["Runs"]
+    runs_header = [c.value for c in runs_ws[1]]
+    assert runs_ws.cell(2, runs_header.index("Time to train (min)") + 1).value == pytest.approx(7.8)
+    assert runs_ws.cell(2, runs_header.index("MLPerf status") + 1).value == "success"
 
     other = tmp_path / "other"
     other.mkdir()

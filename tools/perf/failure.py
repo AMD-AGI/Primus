@@ -546,8 +546,9 @@ def classify_failure(
     footer_detail = footer_detail.strip() or None
 
     # "steps": the diffusion_dlrm run listing the diffusion_bench steps that
-    # failed; "not_run": a config the runner did not launch, and why.
-    if footer_cat in ("timeout", "idle", "interrupted", "steps", "not_run"):
+    # failed; "not_run": a config the runner did not launch, and why;
+    # "not_converged": an MLPerf trial whose run_stop status was not success.
+    if footer_cat in ("timeout", "idle", "interrupted", "steps", "not_run", "not_converged"):
         return footer_cat, footer_detail
     rank = scan_failure_text(rank_lines) if rank_lines else (None, None)
     output = scan_failure_text(run_lines)

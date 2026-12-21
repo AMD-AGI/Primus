@@ -108,6 +108,44 @@ def test_block_max_matches_pytorch(S, B, H, D):
     assert (argmax[~visible] == -1).all()
 
 
+def test_block_max_tables_past_2_gib():
+    """Tables of more than 2 GiB (B 2 at S 92800): each (batch, index head) slice has its own
+    buffer descriptor, so the records past byte 2**31 of the whole table are written where they
+    belong (one descriptor for the table dropped the two straddling it at 4 GiB, and its 32-bit
+    offsets wrap past that). Every bit equals one launch per batch, whose tables are half as big."""
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl.index_block_max import (
+        index_block_max,
+    )
+
+    S, B, H, D = 92800, 2, 4, 128
+    assert B * H * S * -(-S // BLOCK) * 4 > 2**31
+    q, k = _inputs(S, B, H, D)
+    block_max, argmax = index_block_max(q, k, BLOCK)
+    for b in range(B):
+        want_max, want_arg = index_block_max(q[:, b : b + 1], k[:, b : b + 1], BLOCK)
+        assert torch.equal(block_max[b : b + 1].view(torch.int32), want_max.view(torch.int32))
+        assert torch.equal(argmax[b : b + 1], want_arg)
+        del want_max, want_arg
+
+
+def test_block_max_refuses_a_2_gib_slice():
+    """A (batch, index head) slice of 2 GiB would hold a masked lane's parked offset 0x7FFFFFFF:
+    refused before anything is allocated or launched."""
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl.index_block_max import (
+        index_block_max,
+    )
+    from primus.backends.megatron.core.transformer.minimax_m3.flydsl.msa_token_fwd import (
+        MAX_BUFFER_BYTES,
+    )
+
+    S = 262144
+    assert S * (S // BLOCK) * 4 == MAX_BUFFER_BYTES
+    q = torch.empty(S, 1, 4, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.empty(S, 1, 128, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(AssertionError, match="32-bit"):
+        index_block_max(q, k, BLOCK)
+
+
 @pytest.mark.parametrize("S, B, H, topk", [(300, 1, 4, 16), (1000, 2, 4, 4), (2148, 1, 2, 16)])
 def test_fused_selection_matches_the_pytorch_path(S, B, H, topk):
     from primus.backends.megatron.core.transformer.minimax_m3.flydsl.index_select import (

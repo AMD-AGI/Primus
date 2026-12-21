@@ -2,9 +2,12 @@
 
 Batch-runs Primus training benchmarks across Megatron, Megatron-Bridge,
 TorchTitan, MaxText, MaxDiffusion, the in-tree diffusion backend (the
-AMDiffusionBenchmark workloads) and the recommendation backend (DLRMv4, the
-MLPerf `dlrmv4` model), plus the DLRM benchmarks of
-[`diffusion_bench/`](./diffusion_bench/), and extracts the results into
+AMDiffusionBenchmark workloads), the recommendation backend (DLRMv4, the
+MLPerf `dlrmv4` model) and the AutoModel backend (FLUX.1-schnell and Wan
+text-to-image / text-to-video pretraining), the DLRM benchmarks of
+[`diffusion_bench/`](./diffusion_bench/), and the MLPerf Training benchmarks
+of [`examples/mlperf/`](../../examples/mlperf/) to their quality target, and
+extracts the results into
 `results.csv` / `results.json`, which record not just the throughput but the
 settings that produced it and, for a run that failed, why.
 
@@ -335,6 +338,61 @@ RESULT_DIR=~/primus-bench/mi355x-v26.9 bash tools/perf/run_batch.sh
   The MLPerf benchmark itself (time to the AUC target, 1 to 4 nodes) is
   [examples/mlperf/dlrm_v4](../../examples/mlperf/dlrm_v4/README.md).
 
+### AutoModel (`automodel`)
+
+FLUX.1-schnell and Wan text-to-image / text-to-video pretraining on
+[AutoModel](../../examples/automodel/README.md)'s diffusion recipe, from the
+catalog's `automodel` entries (`examples/automodel/configs/MI355X/diffusion/`,
+MI355X only). Every config trains on synthetic data, so nothing needs staging:
+
+| Config | Model and data | Batch per GPU (global) | Steps |
+|---|---|---|---|
+| `flux_1_schnell_sq256_synthetic-{BF16,FP8}-pretrain.yaml` | FLUX.1-schnell, 256x256 images; BF16 with Primus-Turbo's fused FLUX ops, or FP8 linears | 32 (256) | 25 |
+| `wan2_1_t2v_14b_480p29f-{BF16,FP8}-pretrain.yaml` | Wan 2.1 T2V 14B, 480x832 clips of 29 frames; BF16, or FP8 linears | 2 (16) | 40 |
+| `wan2_2_t2v_a14b_480p29f-{BF16,FP8}-pretrain.yaml` | Wan 2.2 T2V A14B (one expert), the same clips | 2 (16) | 40 |
+
+```bash
+GPU=MI355X BACKEND=automodel DOCKER_IMAGE=rocm/primus:v26.10 \
+RESULT_DIR=~/primus-bench/mi355x-v26.10 bash tools/perf/run_batch.sh
+```
+
+- **AutoModel install.** The backend's prepare hook installs the
+  `third_party/Automodel` submodule into each run's container (images ship no
+  AutoModel, or another commit), with the diffusers, transformers and torchao
+  versions it needs, so it needs network access to PyPI; this takes about a
+  minute per run. Initialise the submodule first
+  (`git submodule update --init third_party/Automodel`): a batch with
+  `automodel` configs refuses to start without it, unless `EXTRA_ENV` sets
+  `AUTOMODEL_PATH` or `BACKEND_PATH` (another checkout), `AUTOMODEL_REINSTALL=0`
+  or `PRIMUS_SKIP_PIP=1` (the image's AutoModel)
+  (see [the examples' README](../../examples/automodel/README.md#the-automodel-pin)).
+- **Model downloads.** The transformers start from random weights, built from
+  the Hugging Face Hub repository's `transformer/config.json`. AutoModel would
+  download the whole repository for that (FLUX.1-schnell 54 GB, Wan 2.1 14B
+  75 GB, Wan 2.2 A14B 118 GB); the backend's `automodel.models.config_only_download`
+  patch has it download only the repository's JSON files instead, a few
+  hundred KB per model, into `<DATA_PATH>/huggingface/hub`. At the end of the
+  batch (also one that is interrupted) the runner removes the repositories the
+  batch downloaded, which belong to the container's root, so nothing stays
+  behind (whole repositories too, should a config need them, e.g. one that
+  loads the full pipeline); the summary lists them and the space freed.
+  Repositories the cache held before the batch are left alone, and so is a cache that `EXTRA_ENV`
+  moves (`HF_HOME`, `HF_HUB_CACHE`). On a `DATA_PATH` shared with other jobs,
+  a repository another job downloads during the batch is removed too (that job
+  then downloads it again). After Ctrl+C the removal still runs, for up to 3
+  minutes. `AUTOMODEL_KEEP_HF_CACHE=1` keeps the
+  downloads for the next batch. FLUX.1-schnell is a gated
+  repository: `HF_TOKEN` must have accepted its terms.
+- **Length.** The configs' `step_scheduler.max_steps`; `TRAIN_STEPS` is not
+  applied (the runs are short, and the first steps compile). The throughput
+  leaves out the steps up to 10 (see "Extracting results"). The environment of
+  each run is the config's `env:` block (Inductor tuning, hipBLASLt,
+  `GPU_MAX_HW_QUEUES`), which Primus sets in every rank.
+- **Results.** Samples (images or clips) per second per GPU and the peak
+  memory; AutoModel logs no TFLOP/s.
+- Single node only: `run_batch_multinode.sh` refuses the automodel configs,
+  whose global batch is the local batch times 8 GPUs.
+
 ### Diffusion and DLRM (`diffusion_dlrm`)
 
 `diffusion_dlrm` is a backend outside the catalog. Adding it to `BACKEND`
@@ -418,7 +476,7 @@ bash tools/perf/run_batch.sh
 | `CONFIG_FILE` | `tools/perf/configs.yaml` | Catalog to read. |
 | `CONFIG_DIR` | — | Switches to directory mode. |
 | `NUM_REPS` | `1` | Repetitions per config. |
-| `TRAIN_STEPS` | whatever the YAML says | Caps training length when set. Not applied to `megatron_bridge`, whose configs keep their own `train_iters` (their learning-rate warmup and decay are sized to it, and a run no longer than the warmup fails Megatron's `lr_warmup_steps < lr_decay_steps` check), nor to `diffusion`, whose `training.steps` is part of the benchmark, nor to `recommendation`, whose `num_train_batches` is part of the benchmark (its synthetic data is generated for it), nor to `diffusion_dlrm`, which keeps diffusion_bench's `num_iterations`. A Megatron config for which it is not longer than the warmup is not run (see "Before each run"). |
+| `TRAIN_STEPS` | whatever the YAML says | Caps training length when set. Not applied to `megatron_bridge`, whose configs keep their own `train_iters` (their learning-rate warmup and decay are sized to it, and a run no longer than the warmup fails Megatron's `lr_warmup_steps < lr_decay_steps` check), nor to `diffusion`, whose `training.steps` is part of the benchmark, nor to `recommendation`, whose `num_train_batches` is part of the benchmark (its synthetic data is generated for it), nor to `automodel`, whose `step_scheduler.max_steps` is part of the benchmark, nor to `diffusion_dlrm`, which keeps diffusion_bench's `num_iterations`. A Megatron config for which it is not longer than the warmup is not run (see "Before each run"). |
 | `CHECK_TRAIN_STEPS` | `1` | `0` runs a Megatron config even when `TRAIN_STEPS` is not longer than its warmup. |
 | `EXTRA_ENV` | — | Space-separated `KEY=VALUE` pairs forwarded into the container as `--env`. See below. |
 | `DATA_PATH` | `<checkout>/data` | Where Primus keeps its Hugging Face downloads (models, datasets). Set it to keep them out of the checkout; the runner creates it, mounts it and passes it into the container. See below. |
@@ -427,8 +485,73 @@ bash tools/perf/run_batch.sh
 | `PRIMUS_CLI_CONFIG` | `tools/perf/primus-cli.yaml` | primus-cli's configuration; empty for primus-cli's own (`~/.primus.yaml`, else `runner/.primus.yaml`). See "primus-cli's configuration". |
 | `PRIMUS_MODE` | `container` / `slurm srun` | Launcher mode. |
 | `DIFFUSION_HF_CACHE` | `$PRIMUS_HF_HOME`, else `<DATA_PATH>/huggingface_diffusion` | Where `diffusion` configs keep their model downloads (see "Diffusion"). |
+| `AUTOMODEL_KEEP_HF_CACHE` | `0` | `1` keeps the Hugging Face repositories the `automodel` configs download, instead of removing them at the end of the batch (see "AutoModel"). |
 | `DIFFUSION_DLRM_CONFIG` | `tools/perf/diffusion_bench/config.yaml` | diffusion_bench config for `diffusion_dlrm`. |
 | `DIFFUSION_DLRM_HF_CACHE` | `hf_cache_dir` of that config | Hugging Face cache for the diffusion models. |
+
+### MLPerf Training (`mlperf`)
+
+`BACKEND=mlperf` runs MLPerf Training benchmarks to their quality target, each
+through its recipe's own [`examples/mlperf/<benchmark>/run_with_docker.sh`](../../examples/mlperf/),
+one trial per repetition. The result is the **time to train** (MLLOG
+`run_start` to `run_stop`, minutes; lower is better) and whether the trial
+converged. The catalog lists them on MI355X, where the recipes are:
+
+```bash
+GPU=MI355X BACKEND=mlperf DOCKER_IMAGE=rocm/primus:v26.10 \
+MLPERF_DATA_ROOT=/mnt/nvme/mlperf RESULT_DIR=~/primus-bench/mi355x-mlperf \
+bash tools/perf/run_batch.sh
+```
+
+- **What runs.** Each catalog entry is the experiment YAML the recipe's
+  `config_<GPU>_1x8x<n>.sh` runs (its `EXP`; `<n>` is 1 for most recipes and
+  32 for `flux1`), so every benchmark has its own name
+  in the results; the runner checks the two match before anything launches.
+  To run another YAML of a recipe, change its config, not the catalog alone.
+- **How it runs.** The recipe as it is, with: `NEXP=1` and the seed
+  `MLPERF_SEED` (default 1234) for every trial; the checkout's Primus
+  (`PRIMUS_HOST`) rather than the image's; the image's own Primus-Turbo
+  and RCCL (`PRIMUS_TURBO_REF=""`, `PRIMUS_REBUILD_RCCL=0`); no host tuning
+  (`RUN_RUNTIME_TUNABLES=0`, `CLEAR_CACHES=0`); the batch's container label
+  under a container name of its own, so the runner's cleanup finds it and a
+  shared node's other containers are never touched; no `--privileged` unless
+  `MLPERF_PRIVILEGED=1` (some clusters' docker refuses it); and the MLPerf
+  compliance checker on the trial's log (`MLPERF_CHECK_COMPLIANCE=0` skips
+  it). `TRAIN_STEPS` does not apply. `HF_TOKEN` reaches the recipe through the
+  environment.
+- **Data** is staged beforehand under `MLPERF_DATA_ROOT` (default
+  `<DATA_PATH or checkout/data>/mlperf`); the datasets are 100 GB to 2.4 TB.
+  A missing dataset refuses the batch, except `flux1`'s, which the runner
+  fills once when asked to, and later batches reuse:
+  `MLPERF_FLUX1_SOURCE=<a complete copy>` (e.g. on shared storage) copies it
+  with the recipe's resumable `scripts/stage_dataset_local.sh`, and
+  `MLPERF_FLUX1_DOWNLOAD=1` downloads it from MLCommons with
+  `scripts/download_ref_data.sh`.
+
+  | Benchmark | Under `MLPERF_DATA_ROOT` |
+  |---|---|
+  | `llama3.1_8b`, `gpt_oss_20b` | `c4/data` (preprocessed C4) and `c4/model` (the Llama 3.1 tokenizer); see their README |
+  | `llama2_70b` | `llama2`: `train.npy`, `validation.npy`, `megatron_checkpoints/Llama-2-70b-hf/` |
+  | `dlrm_v4` | `dlrm_data`: Yambda-5b, e.g. staged by `examples/mlperf/dlrm_v4/data/stage_data_local.sh` (mounted read-only) |
+  | `flux1` | `flux1`: `cc12m_preprocessed`, `coco_preprocessed` (every Arrow shard) and `empty_encodings`, 2.4 TB; see its README |
+
+  Keep it on node-local NVMe: the trainers read it at random.
+- **Time limits.** `MLPERF_MAX_RUN_SECONDS` (default 14400) and
+  `MLPERF_MAX_IDLE_SECONDS` (default 3600) replace `MAX_RUN_SECONDS` and
+  `MAX_IDLE_SECONDS` for these runs: a trial runs for over an hour
+  (llama3.1_8b about 80 minutes on MI355X), and the recipes log little
+  between evaluations.
+- **Results.** The runner's log is
+  `mlperf-<yaml>-<hash>-MBS<m>-GBS<g>-rep<r>_<stamp>.log` like any other, with
+  the trial's MLPerf log in it (appended from the recipe's file when its
+  output has none, as for dlrm_v4) and the compliance checker's verdict. The
+  recipe's own files are in `$RESULT_DIR/mlperf/<yaml>-rep<r>_<stamp>/`. A
+  trial that exits 0 without a successful `run_stop` is failed:
+  `not_converged` (another status) or `no_metrics` (no `run_stop`). The
+  recipe's root-owned files in that folder and in its `examples/mlperf/`
+  folder are handed back to the user after each trial.
+- Catalog mode or `CONFIG_DIR`, single node only (`run_batch_multinode.sh`
+  refuses it), `PRIMUS_MODE=container`.
 
 ### Which backends go with which image
 
@@ -442,7 +565,7 @@ Training runs on one of two images, and each carries only one framework stack:
 So `BACKEND=megatron,torchtitan` and `BACKEND=maxtext,maxdiffusion` are the
 two valid groupings. Mixing across the split — `BACKEND=megatron,maxtext` —
 cannot work whichever image you pick, because half the runs have no framework
-to execute. `megatron_bridge`, `diffusion`, `recommendation` and `diffusion_dlrm` go with the PyTorch side,
+to execute. `megatron_bridge`, `diffusion`, `recommendation`, `automodel`, `diffusion_dlrm` and `mlperf` go with the PyTorch side,
 on an image that carries them, such as `rocm/primus:v26.8`.
 
 This is why `BACKEND` is required rather than defaulting to every backend
@@ -664,6 +787,8 @@ batch and leaves the remaining runs unstarted.
   `DIFFUSION_HF_CACHE` is created (so it belongs to you rather than to root)
   and the batch configuration records it with its free space
   (`# Diffusion HF : <path> (<free> free; mounted by the runner)`).
+- **AutoModel checkout present**, when an `automodel` config is selected
+  (checked before anything launches, also for `DRY_RUN=1`): see "AutoModel".
 - **diffusion_dlrm ready**, when selected. Its config is validated before
   anything else (exit 2 on a bad key or model name), the image must carry
   the benchmark repos it needs, and the Hugging Face cache must be writable.
@@ -977,6 +1102,7 @@ files keep working:
 | `hmean_nominal_tflops`, `throughput_note` | Megatron-Bridge post-training without packed sequences: its `MODEL_TFLOP/s/GPU` estimate, kept under this name instead of `hmean_tflops`, and why (see below). DLRMv4: its `tflops_algo` (every sample at the full sequence length), next to `hmean_tflops`. |
 | `failed_at` | For a training run that failed, was interrupted or is incomplete: `setup` when it logged no training step, otherwise `after step N`, the last step it logged, numbered as the backend numbers them (MaxText from 0). Empty for `no_metrics`, which finished. Empty for `diffusion_dlrm` runs and their `diffusion` / `dlrm` rows. |
 | `failing_rank`, `failing_host` | The rank torchrun named as the first to fail, and its node, when the log has its section (see "Time limits and failure reasons"). |
+| `time_to_train_min`, `mlperf_status`, `mlperf_samples`, `mlperf_evals`, `mlperf_last_eval`, `mlperf_seed`, `mlperf_benchmark`, `mlperf_compliance` | `mlperf` rows: the trial's time to train (MLLOG `run_start` to `run_stop`, minutes), `run_stop`'s status (`success` when it converged), the samples at `run_stop`, the number of evaluations and the last `eval_accuracy`, the seed and benchmark it logged, and the compliance checker's verdict. Throughput columns are empty for them. |
 
 Megatron-Bridge's `MODEL_TFLOP/s/GPU` is an estimate, not a measurement:
 global batch × `seq_length` × the FLOPs of one training token, divided by the
@@ -1013,6 +1139,17 @@ candidate each) per second per GPU, `hmean_tflops` the trainer's
 `tflops_real/gpu` and `hmean_nominal_tflops` its `tflops_algo/gpu`, which
 `throughput_note` explains (see "Recommendation"). No memory is logged;
 `tps_per_gpu` and `seq_len` stay empty.
+
+An `automodel` config is a row with backend `automodel`. AutoModel logs a
+`[TRAIN]` line on rank 0 every `step_scheduler.log_remote_every_steps` steps
+(2 for FLUX, 1 for Wan), covering the steps since the previous one:
+`hmean_samples_per_gpu` is the harmonic mean of their samples (images or
+clips) per second per GPU over the logged steps after the first 10 (at least
+three logged steps), which leaves out torch.compile and its autotuning, and
+the memory is the peak PyTorch allocated, the maximum over the ranks, in GiB.
+The precision is the config name's, else FP8 / MXFP4 when the config turns on
+Primus' FP8 / MXFP4 linears (or AutoModel's `transformer_engine_fp8`), else BF16 (every AutoModel model preset computes
+in bf16). `hmean_tflops`, `tps_per_gpu` and `seq_len` stay empty.
 
 A `diffusion_dlrm` log becomes one row per diffusion model and DLRM
 precision, with backend `diffusion` or `dlrm` (a diffusion row of this kind
@@ -1103,8 +1240,8 @@ than `results.csv`:
 | Sheet | Contents |
 |---|---|
 | Overview | One column per batch: outcome (with the errors of a refused batch), timing, image (tag, digest, ID), container ROCm/HIP and Torch, Primus commit and submodule pins, the platform (system description, GPU model, nodes and GPUs, server, BIOS, CPU, memory, GPU settings, host GPU driver, NICs, OS), host settings, run settings (reps, `TRAIN_STEPS`, limits, the `diffusion_dlrm` config), and run counts (planned, started, failed, not started). With `--baseline`, each baseline's image, commit and batches. |
-| Performance | One row per unique backend, model, precision, config hash, sequence length, MBS, GBS, nodes, GPUs and image ID, with runs ok / total and the means over the successful runs of TFLOP/s per GPU and throughput (per GPU, and for all GPUs), with its unit: tokens/s, samples/s, frames/s or recommendations/s. Megatron-Bridge post-training without packed sequences shows nominal TFLOP/s instead of TFLOP/s, in its own column (see "Extracting results"). Also the step counts run, run-to-run CV, GPU memory and minutes per run. |
-| Runs | Every run, with its status, failure reason, where it failed and the detail, throughput note, image, result directory and a link to its log: the table to build your own PivotTable on (Insert > PivotTable). |
+| Performance | One row per unique backend, model, precision, config hash, sequence length, MBS, GBS, nodes, GPUs and image ID, with runs ok / total and the means over the successful runs of TFLOP/s per GPU and throughput (per GPU, and for all GPUs), with its unit: tokens/s, samples/s, frames/s or recommendations/s. MLPerf Training benchmarks (`mlperf`) have the mean time to train instead, in its own column. Megatron-Bridge post-training without packed sequences shows nominal TFLOP/s instead of TFLOP/s, in its own column (see "Extracting results"). Also the step counts run, run-to-run CV, GPU memory and minutes per run. |
+| Runs | Every run, with its status, failure reason, where it failed and the detail, throughput note, for `mlperf` its time to train, `run_stop` status, evaluations, last `eval_accuracy`, seed and compliance verdict, image, result directory and a link to its log: the table to build your own PivotTable on (Insert > PivotTable). |
 | Chart | TFLOP/s per GPU for each config (and the baseline). |
 
 - **Averages.** A config's numbers are the arithmetic mean over its
@@ -1118,7 +1255,8 @@ than `results.csv`:
   when only retried multi-node attempts did.
 - **Baseline.** `--baseline DIR` (repeatable), e.g. the previous release,
   adds the baseline's TFLOP/s and throughput and the change, red or green
-  past `--threshold` percent (default 5). Configs are matched by backend,
+  past `--threshold` percent (default 5). For `mlperf`, the baseline's time
+  to train and the change: lower is better, so a longer time is red. Configs are matched by backend,
   model, precision and GPU count; the Baseline config column says whether
   the config file was the same.
 - **Inputs.** It reads each directory's `results.json` when that is current

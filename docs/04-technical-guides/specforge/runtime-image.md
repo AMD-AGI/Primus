@@ -69,21 +69,19 @@ source trees with `--no-deps` (SpecForge also uses `--ignore-requires-python`), 
 tensorboard dependencies, and runs the existing GPU-free smoke checks.
 Changing pins still requires rebuilding and validating the resulting runtime.
 
-On 2026-11-04, this image passed GPU-free build checks and a Primus Qwen3.5-4B
-DFlash online smoke test on MI355X: one capture GPU, one trainer GPU, 55 captured
-samples, and 20 training steps with finite losses. The server advertised the
-plugin backend, and the producer, consumer, and sidecars shut down successfully.
-Offline training also passed two steps using precomputed Qwen3.5-4B features.
-The temporary offline bridge below also passed fresh capture of four shards,
-resume without rewriting them, exact tensor parity between compressed and
-uncompressed output, and two training steps from the freshly captured features.
-This is functional validation; historical performance results predate the migration.
-The tested base-image digest was
-`sha256:4c9b1497e3793b2f5d216440688a53151ad67d656b8dcdc99311e79fbf734577`.
-Only MI355X has been validated with this pin; MI300X/MI325X are unvalidated.
-For another GPU architecture, select a compatible ROCm image with
-AITER and the plugin extension APIs. Stock older images that only support the
-capture patch are incompatible. Prefer an image digest when available.
+The image preloads `libgcc_s.so.1` to prevent a Mooncake TCP client abort
+during shutdown. It also adjusts two SpecForge kernel options at build time.
+For PyTorch before 2.11, it omits the redundant Triton backend selector that
+Inductor emits as an undefined constant. For split attention, it uses IEEE
+dot precision because ROCm Triton rejects TF32 on MI355X. The build checks
+the expected source patterns so upstream changes trigger a review.
+
+The December 15 images use SGLang 1.0.0 on ROCm 7.2.0 for MI30x and MI35x.
+The earlier MI35x build with SpecForge `c08d14d3` passed a single-node Qwen3.5-4B DFlash smoke test on two
+MI355X GPUs. Fresh offline capture retained all 48 examples, and the online
+producer captured 48 prompts without failures. Offline and online training each
+saved a step-2 checkpoint with finite draft weights. This check covers neither
+convergence nor multi-node operation. The MI30x build remains untested.
 
 Primus online mode enables `SPECFORGE_SPEC_CAPTURE=1` in each capture server and
 adds `specforge_spec_capture` to an existing `SGLANG_PLUGINS` allowlist. It sends
@@ -93,35 +91,23 @@ or `DISAGG_SERVER_CAPTURE=patch` setting before migrating. Primus owns the captu
 flags; remove legacy capture flags from `sglang_extra_args`.
 
 Preflight checks plugin capabilities and requires the SGLang version prefix
-`0.5.23`. `PRIMUS_SPECFORGE_PIN_SGLANG` can override that prefix (an empty value
-disables only the version check). Capability checks still apply to online mode.
-Offline training does not require the server capture plugin. Default offline
-capture uses it through the bridge below. The `0.5.23` version prefix alone
-is insufficient: stock `v0.5.23` lacks the forward-observer/deferred-response
-APIs from [SGLang PR #43450](https://github.com/sgl-project/sglang/pull/43450)
-that this pinned nightly includes.
+1.0.0 by default. PRIMUS_SPECFORGE_PIN_SGLANG can override that prefix.
+An empty value disables only the version check. Offline training from existing
+shards needs no capture plugin.
 
-## Temporary offline capture bridge
+## Offline capture
 
-The pinned SpecForge native offline
-adapter requires `parallel_state_wrapper.ParallelState`, which this nightly
-does not provide. Primus therefore defaults capture to
-`primus.backends.specforge.offline_capture`, which replaces the preparation
-script's target factory with its plugin client and Mooncake store. SpecForge
-still owns tokenization, capture layers, loss masks, vocabulary mapping, shard
-writing, compression, and resume. Only the worker's imported preparation module
-is adapted; the SpecForge and SGLang source trees are unchanged.
+Primus starts a loopback Mooncake master and plugin-enabled SGLang server
+for each local TP group. One CPU worker per group runs SpecForge's native
+prepare_hidden_states.py with the server URL and Mooncake environment.
+The server owns TP, so tp_size must divide nproc_per_node on each node.
+Primus closes both services on exit. A custom specforge_capture.script
+continues to bypass the launcher.
 
-Each local TP group owns a loopback SGLang server and Mooncake master. Capture
-reads host tensors, frees the store objects after each batch, and closes sidecars
-on success or failure. TP must fit within one node and divide `nproc_per_node`;
-data parallel capture can span nodes. ROCr allocation masks are preserved.
-An explicit `specforge_capture.script` continues to select a custom script.
-
-Once SpecForge ships native plugin-backed offline preparation, update
-`SPECFORGE_REF`, restore the upstream capture entry point in the argument builder,
-and remove `offline_capture.py` and its bridge tests/help smoke check. No capture
-YAML or shard-format migration should be needed.
+Use the canonical draft YAML preset in the capture and training recipes.
+Replace legacy strategy and draft_model_config capture fields with draft.
+Convert older training weights with SpecForge's scripts/convert_legacy_checkpoint.py
+before importing them through initialization.checkpoint.
 
 ## CI image publication
 
@@ -136,10 +122,42 @@ The matrix uses the same Dockerfile and SpecForge source pin for both variants.
 It streams the required files from the Primus checkout as the build context and
 requires a Linux Docker runner with BuildKit enabled. No GPU is needed to build.
 
-Relevant non-draft PRs and pushes to `main`, version-tag pushes, and manual
-dispatches trigger the workflow. Draft PRs wait until marked ready for review.
-The `ci:gpu` label does not gate image builds, matching the existing Primus image
-workflow. The build runs the Dockerfile's existing GPU-free checks.
+Build frequency:
+
+- Non-draft PRs build only for changes under `examples/specforge/` (including
+  Docker files and training recipes), `primus/backends/specforge/`, the image-build
+  workflow, or its `.github/scripts/specforge_image_changes.py` helper.
+  Draft PRs wait until marked ready for review.
+- Main is checked nightly at **06:23 UTC**. Both variants build only when tracked
+  image inputs differ from the last successful main publication of both variants.
+  Ordinary pushes to main do not trigger image builds.
+- Version-tag pushes (`v*`) and manual dispatches always build, even if inputs
+  are unchanged. Use manual dispatch when an immediate main image is needed.
+
+The nightly check covers the allowlisted build context (`primus/`, `runner/`,
+`examples/specforge/`, `primus_cli.py`, `pyproject.toml`, `LICENSE`, `README.md`)
+and `.gitattributes`, plus the workflow/change-check helper. It compares Git trees,
+so unrelated changes
+and fully reverted changes do not rebuild images. PR builds, skipped nights,
+failed runs, and partial/skipped publications cannot advance the reference.
+With no retained successful main publication, the first nightly bootstraps both
+variants. An unavailable published commit also triggers a recovery build, so a
+main history rewrite cannot leave every nightly failing on a missing object.
+Other Git comparison or GitHub API failures fail the check rather than silently
+skipping a build. Main publications are serialized; a nightly cannot cancel an
+active manual rebuild. Only PR runs cancel older in-progress runs.
+Mutable upstream dependencies changing without a
+tracked input change require a manual build or a pin update.
+
+The `ci:gpu` label does not gate image builds. The build runs the Dockerfile's
+existing GPU-free checks; the nightly decision runs on a lightweight hosted
+runner before allocating the Docker build runner.
+
+The main CPU CI runs the gate tests even for PRs outside the image path filters.
+Shared core/CLI changes intentionally wait for nightly image coverage unless a
+maintainer requests a manual image build. Reference lookup scans retained successful
+runs, including skipped nights, to find actual publication; this costs one job-list
+request per candidate run rather than maintaining separate writable checkpoint state.
 
 Main and version-tag builds publish the version-bearing tag described above.
 PR builds publish `pr-<number>-<version-bearing-tag>` so they cannot overwrite

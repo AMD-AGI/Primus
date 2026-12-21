@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from tests.utils import skip_if_no_cuda
 
@@ -217,3 +218,105 @@ class TestCFGDropoutDiscovery:
 
         with pytest.raises(FileNotFoundError, match="primus data diffusion-encoded"):
             _build_flux_trainer(monkeypatch, backend_args)
+
+
+class TestFluxCfgEmptyEncodingsResident:
+    """The CFG empty encodings are moved to the rank's device once, at set-up."""
+
+    @staticmethod
+    def _write_encodings(enc_dir, t5_seq_len=8, context_dim=16, vec_in_dim=12):
+        enc_dir.mkdir()
+        rng = np.random.default_rng(0)
+        t5 = rng.standard_normal((1, t5_seq_len, context_dim)).astype(np.float32)
+        clip = rng.standard_normal((1, vec_in_dim)).astype(np.float32)
+        np.save(enc_dir / "t5_empty.npy", t5)
+        np.save(enc_dir / "clip_empty.npy", clip)
+        return t5, clip
+
+    def test_loaded_encodings_land_on_the_local_rank_device_in_compute_dtype(self, monkeypatch, tmp_path):
+        import torch
+
+        t5, clip = self._write_encodings(tmp_path / "empty_encodings")
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        backend_args = SimpleNamespace(
+            cfg_dropout_prob=0.1,
+            empty_encodings_path=str(tmp_path / "empty_encodings"),
+            tensor_model_parallel_size=1,
+            bf16=True,
+        )
+        trainer = _build_flux_trainer(monkeypatch, backend_args)
+
+        assert trainer.empty_t5_encodings.device == torch.device("cuda", 0)
+        assert trainer.empty_clip_encodings.device == torch.device("cuda", 0)
+        assert trainer.empty_t5_encodings.dtype == torch.bfloat16
+        # Bit-identical to what forward_step's per-step .to("cuda", bf16) used to produce.
+        expected_t5 = torch.from_numpy(t5)[0].unsqueeze(1).to(device="cuda", dtype=torch.bfloat16)
+        expected_clip = torch.from_numpy(clip)[0].to(device="cuda", dtype=torch.bfloat16)
+        assert torch.equal(trainer.empty_t5_encodings, expected_t5)
+        assert torch.equal(trainer.empty_clip_encodings, expected_clip)
+        # So the per-step move is now an identity.
+        moved = trainer.empty_t5_encodings.to(device="cuda", dtype=torch.bfloat16, non_blocking=True)
+        assert moved is trainer.empty_t5_encodings
+
+    @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a second GPU for LOCAL_RANK=1")
+    def test_device_comes_from_local_rank_not_the_current_device(self, monkeypatch, tmp_path):
+        """Before Megatron's initialize, the current device is cuda:0 on every local rank."""
+        self._write_encodings(tmp_path / "empty_encodings")
+        monkeypatch.setenv("LOCAL_RANK", "1")
+
+        def current_device():
+            raise AssertionError("current_device() must not be consulted when LOCAL_RANK is set")
+
+        monkeypatch.setattr(torch.cuda, "current_device", current_device)
+        backend_args = SimpleNamespace(
+            cfg_dropout_prob=0.1,
+            empty_encodings_path=str(tmp_path / "empty_encodings"),
+            tensor_model_parallel_size=1,
+        )
+        trainer = _build_flux_trainer(monkeypatch, backend_args)
+        assert trainer.empty_t5_encodings.device == torch.device("cuda", 1)
+
+    def test_without_local_rank_the_current_device_is_used(self, monkeypatch, tmp_path):
+        import torch
+
+        self._write_encodings(tmp_path / "empty_encodings")
+        monkeypatch.delenv("LOCAL_RANK", raising=False)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        backend_args = SimpleNamespace(
+            cfg_dropout_prob=0.1,
+            empty_encodings_path=str(tmp_path / "empty_encodings"),
+            tensor_model_parallel_size=1,
+        )
+        trainer = _build_flux_trainer(monkeypatch, backend_args)
+        assert trainer.empty_t5_encodings.device == torch.device("cuda", 0)
+
+    @staticmethod
+    def _mock_args(**overrides):
+        args = dict(
+            cfg_dropout_prob=0.1,
+            mock_data=True,
+            tensor_model_parallel_size=1,
+            seq_length=512,
+            context_dim=16,
+            vec_in_dim=12,
+        )
+        args.update(overrides)
+        return SimpleNamespace(**args)
+
+    def test_unset_bf16_defaults_to_bf16_like_the_flux_config(self, monkeypatch):
+        """FluxConfig is built with bf16=True when the config does not set it."""
+        import torch
+
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        trainer = _build_flux_trainer(monkeypatch, self._mock_args())
+        assert trainer.empty_t5_encodings.is_cuda and trainer.empty_clip_encodings.is_cuda
+        assert trainer.empty_t5_encodings.dtype == torch.bfloat16
+        assert trainer.empty_clip_encodings.shape == (12,)
+
+    def test_mock_encodings_keep_fp32_with_bf16_and_fp16_off(self, monkeypatch):
+        import torch
+
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        trainer = _build_flux_trainer(monkeypatch, self._mock_args(bf16=False, fp16=False))
+        assert trainer.empty_t5_encodings.dtype == torch.float32
+        assert trainer.empty_clip_encodings.dtype == torch.float32

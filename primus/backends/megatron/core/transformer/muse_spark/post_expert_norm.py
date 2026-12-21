@@ -10,7 +10,7 @@ The latent MoE applies, to every expert output row ``y`` (all local experts in o
 grouped GEMM output, ``[T, H]``; one norm weight ``w`` shared by the experts), and then
 the routing prob ``p`` of the row (HF ``MuseSparkTextExperts`` order and rounding)::
 
-    s   = round(y.float() * (1 + w.float()))          # InputScaledRMSNorm: scale, round
+    s   = round(y.float() * (1 + w))                  # InputScaledRMSNorm: 1 + w in w's dtype (HF), scale, round
     n   = round(s.float() * rsqrt(mean(s.float()**2) + eps))
     out = round(n.float() * p.float())                # then the routing weight
 
@@ -58,7 +58,7 @@ MAX_FUSED_HIDDEN = 16384
 
 def post_expert_norm_probs_reference(y, weight, probs, eps):
     """The eager path (``MuseSparkInputScaledRMSNorm`` then the prob), HF rounding order."""
-    s = (y.float() * (1.0 + weight.float())).type_as(y)
+    s = (y.float() * (weight + 1.0).float()).type_as(y)  # 1 + w in w's dtype, as HF
     sf = s.float()
     n = (sf * torch.pow(sf.pow(2).mean(-1, keepdim=True) + eps, -0.5)).type_as(y)
     if probs is None:  # unit probs: n * 1 rounds to n
@@ -91,7 +91,11 @@ if triton is not None:
         mask = cols < H
         dt = Y.dtype.element_ty
         y = tl.load(Y + row * stride_y + cols, mask=mask, other=0.0).to(tl.float32)
-        wp1 = 1.0 + tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
+        wp1 = (
+            (1.0 + tl.load(W + cols, mask=mask, other=0.0).to(tl.float32))
+            .to(W.dtype.element_ty)
+            .to(tl.float32)
+        )  # 1 + w in w's dtype (HF)
         s = (y * wp1).to(dt).to(tl.float32)
         ms = tl.sum(s * s, axis=0) / H
         r = tl.math.div_rn(1.0, tl.sqrt_rn(ms + eps))
@@ -111,7 +115,9 @@ if triton is not None:
         DY,
         DP,
         DWP,
+        D2S,
         T,
+        T_SRC,
         H,
         tiles_per_prog,
         stride_y,
@@ -121,6 +127,7 @@ if triton is not None:
         BLOCK_H: tl.constexpr,
         HAS_P: tl.constexpr,
         HAS_DW: tl.constexpr,
+        GATHER: tl.constexpr,
     ):
         # each program walks ``tiles_per_prog`` tiles of BLOCK_T rows and keeps its own
         # fp32 partial of dw (one row of DWP); the host sums the partials
@@ -128,7 +135,11 @@ if triton is not None:
         cols = tl.arange(0, BLOCK_H)
         cmask = cols < H
         dt = Y.dtype.element_ty
-        wp1 = 1.0 + tl.load(W + cols, mask=cmask, other=0.0).to(tl.float32)
+        wp1 = (
+            (1.0 + tl.load(W + cols, mask=cmask, other=0.0).to(tl.float32))
+            .to(W.dtype.element_ty)
+            .to(tl.float32)
+        )
         acc = tl.zeros([BLOCK_H], dtype=tl.float32)
         first = pid.to(tl.int64) * tiles_per_prog * BLOCK_T
         offs_t = tl.arange(0, BLOCK_T).to(tl.int64)
@@ -137,7 +148,15 @@ if triton is not None:
             live = rows < T
             m = live[:, None] & cmask[None, :]
             y = tl.load(Y + rows[:, None] * stride_y + cols[None, :], mask=m, other=0.0).to(tl.float32)
-            g = tl.load(G + rows[:, None] * stride_g + cols[None, :], mask=m, other=0.0).to(tl.float32)
+            if GATHER:  # G is the un-permuted gradient: row d of ours is its row D2S[d] (out of range: 0)
+                src = tl.load(D2S + rows, mask=live, other=-1).to(tl.int64)
+                ok = live & (src >= 0) & (src < T_SRC)
+                g = tl.load(
+                    G + src[:, None] * stride_g + cols[None, :], mask=ok[:, None] & cmask[None, :], other=0.0
+                )
+                g = g.to(tl.float32)
+            else:
+                g = tl.load(G + rows[:, None] * stride_g + cols[None, :], mask=m, other=0.0).to(tl.float32)
             r = tl.load(RSTD + rows, mask=live, other=0.0)
             s = (y * wp1[None, :]).to(dt).to(tl.float32)
             if HAS_P:
@@ -159,6 +178,28 @@ if triton is not None:
         if HAS_DW:
             tl.store(DWP + pid.to(tl.int64) * H + cols, acc, mask=cmask)
 
+    @triton.jit
+    def _dw_accum_kernel(DWP, MAIN, n_prog, H, W_TY: tl.constexpr, BLOCK: tl.constexpr, ROWS: tl.constexpr):
+        # main_grad += round(sum of the backward programs' dw partials), ROWS partials per step in a
+        # fixed order (a serial walk over hundreds of partials is a long latency chain); round: to the
+        # weight's dtype, as the param.grad Megatron would add
+        cols = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = cols < H
+        rows = tl.arange(0, ROWS)
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        for r0 in range(0, n_prog, ROWS):
+            r = r0 + rows
+            tile = tl.load(
+                DWP + r.to(tl.int64)[:, None] * H + cols[None, :],
+                mask=(r < n_prog)[:, None] & m[None, :],
+                other=0.0,
+            )
+            acc += tl.sum(tile, axis=0)
+        main = tl.load(MAIN + cols, mask=m, other=0.0).to(tl.float32)
+        tl.store(MAIN + cols, (main + acc.to(W_TY).to(tl.float32)).to(MAIN.dtype.element_ty), mask=m)
+
+    _TL_DTYPE = {torch.float32: tl.float32, torch.bfloat16: tl.bfloat16, torch.float16: tl.float16}
+
 
 # Launch tuning (rows of width BLOCK_H):
 _MAX_BWD_ROWS = 4  # most rows one backward program loads per tile
@@ -167,6 +208,7 @@ _MAX_WARPS = 16  # num_warps cap (the hardware limit is 16 wavefronts per block)
 _COLS_PER_WARP = 256  # num_warps = BLOCK_H // this (256 columns per warp / wavefront)
 _BWD_PROGRAMS_PER_SM = 4  # backward grid: this many programs per SM / CU (dw partial sums)
 _FALLBACK_SMS = 4  # SM count when the device has none (the Triton interpreter on CPU)
+_ACCUM_BLOCK, _ACCUM_ROWS = 256, 32  # dw -> main_grad kernel: columns per program, partials per step
 
 
 def _launch_cfg(h):
@@ -186,7 +228,9 @@ def _bwd_programs(t, device):
 
 class _PostExpertNormProbs(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, y, weight, probs, eps):
+    def forward(ctx, y, weight, probs, eps, accum_main_grad=False):
+        # the parameter itself (weight.contiguous() below may be a copy): its main_grad
+        ctx.weight_param = weight if accum_main_grad else None
         y = y.contiguous()
         t, h = y.shape
         has_p = probs is not None
@@ -219,8 +263,20 @@ class _PostExpertNormProbs(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         y, weight, probs, rstd = ctx.saved_tensors
-        grad = grad.contiguous()
         t, h = y.shape
+        # Primus-Turbo's deferred un-permute gradient (moe_backward_permute_quant_fusion): a storage-less tensor
+        # whose rows are rows of the un-permuted gradient; read them through the permute's dest2src instead of
+        # materializing the permuted copy
+        state = getattr(grad, "_gather_state", None)
+        gather = state is not None and state.materialized is None and tuple(grad.shape) == (t, h)
+        if gather:
+            state.validate_source()
+            state.plan.validate()
+            grad, d2s = state.source, state.plan.d2s
+            t_src = grad.shape[0]
+        else:
+            grad = grad.contiguous()
+            d2s, t_src = rstd, 0
         dy = torch.empty_like(y)
         has_p = ctx.has_p
         dp = torch.empty_like(probs) if has_p else None
@@ -244,7 +300,9 @@ class _PostExpertNormProbs(torch.autograd.Function):
                 dy,
                 dp if has_p else rstd,
                 dwp if has_dw else rstd,  # not written without HAS_DW
+                d2s,  # (not read without GATHER)
                 t,
+                t_src,
                 h,
                 tiles,
                 y.stride(0),
@@ -254,20 +312,42 @@ class _PostExpertNormProbs(torch.autograd.Function):
                 BLOCK_H=block,
                 HAS_P=has_p,
                 HAS_DW=has_dw,
+                GATHER=gather,
                 num_warps=warps,
             )
-        dw = dwp.sum(0).to(weight.dtype) if has_dw else None
-        return dy, dw, dp.view(ctx.probs_shape) if has_p else None, None
+        main = None
+        if has_dw and ctx.weight_param is not None:
+            # imported here: the module also loads standalone (its unit tests, the Triton interpreter)
+            from primus.backends.megatron.core.transformer.muse_spark.norm_wgrad_accum import (
+                accum_target,
+                hand_over,
+            )
+
+            main = accum_target(ctx.weight_param)
+        if main is not None:
+            if t:
+                _dw_accum_kernel[(triton.cdiv(h, _ACCUM_BLOCK),)](
+                    dwp, main, n_prog, h, W_TY=_TL_DTYPE[weight.dtype], BLOCK=_ACCUM_BLOCK, ROWS=_ACCUM_ROWS
+                )
+            dw = hand_over(ctx.weight_param)
+        else:
+            dw = dwp.sum(0).to(weight.dtype) if has_dw else None
+        return dy, dw, dp.view(ctx.probs_shape) if has_p else None, None, None
 
 
-def post_expert_norm_probs(y, weight, probs, eps):
+def post_expert_norm_probs(y, weight, probs, eps, accum_main_grad=False):
     """``round(round(InputScaledRMSNorm(y)) * probs)`` per row: the fused kernel on GPU,
     the eager formula elsewhere (CPU, no Triton, width above ``MAX_FUSED_HIDDEN``).
 
     ``y``: ``[T, H]`` expert outputs; ``weight``: ``[H]``; ``probs``: ``[T]`` (or ``[T, 1]``) routing probs,
     or None for unit probs (the norm alone, ``round(InputScaledRMSNorm(y))``: the kernel
     neither loads probs nor computes their gradient).
+
+    ``accum_main_grad`` (``muse_spark_norm_wgrad_accum``): on the fused path, the backward adds the
+    weight gradient into ``weight.main_grad`` when it has one (``norm_wgrad_accum.py``).
     """
     if not fused_rms_norm_available(y):
         return post_expert_norm_probs_reference(y, weight, probs, eps)
+    if accum_main_grad:
+        return _PostExpertNormProbs.apply(y, weight, probs, eps, True)
     return _PostExpertNormProbs.apply(y, weight, probs, eps)

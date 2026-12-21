@@ -52,6 +52,53 @@ def test_router_weight_built_in_bf16_is_promoted():
     assert r.weight.dtype == torch.float32
 
 
+@pytest.mark.parametrize("use_turbo_gemm", [False, True])
+def test_latent_projection_class_follows_use_turbo_gemm(monkeypatch, use_turbo_gemm):
+    """The MoE latent projections are built on Primus-Turbo's linear when the dense linears are (use_turbo_gemm):
+    Megatron hard-codes TELinear for them, which stays BF16 where only Primus-Turbo quantizes (MXFP8 on gfx1250).
+    """
+    import megatron.training
+
+    from primus.backends.megatron.core.transformer.muse_spark import moe
+
+    monkeypatch.setattr(megatron.training, "get_args", lambda: SimpleNamespace(use_turbo_gemm=use_turbo_gemm))
+    if not use_turbo_gemm:
+        assert moe._turbo_latent_linear_cls() is None
+        return
+    pytest.importorskip("primus_turbo")
+    try:
+        cls = moe._turbo_latent_linear_cls()
+    except ImportError as e:  # the extension needs TransformerEngine / a GPU stack
+        pytest.skip(f"Primus-Turbo extension not importable: {e}")
+    assert cls.__name__ == "PrimusTurboLinear"
+
+
+def test_moe_layer_build_swaps_te_linear_only_while_it_builds(monkeypatch):
+    """MoELayer.__init__ sees the Turbo class for the latent projections; moe_layer.TELinear is restored after the
+    build, also when the build raises."""
+    import megatron.core.transformer.moe.moe_layer as moe_layer_module
+
+    from primus.backends.megatron.core.transformer.muse_spark import moe
+
+    class _Turbo:
+        pass
+
+    seen = []
+
+    def fake_init(self, *args, **kwargs):
+        seen.append(moe_layer_module.TELinear)
+        raise RuntimeError("stop after the latent projections")
+
+    te_linear = moe_layer_module.TELinear
+    monkeypatch.setattr(moe, "_turbo_latent_linear_cls", lambda: _Turbo)
+    monkeypatch.setattr(moe_layer_module.MoELayer, "__init__", fake_init)
+    layer = moe.MuseSparkMoELayer.__new__(moe.MuseSparkMoELayer)
+    with pytest.raises(RuntimeError, match="stop after"):
+        moe.MuseSparkMoELayer.__init__(layer, SimpleNamespace(moe_latent_size=4))
+    assert seen == [_Turbo]
+    assert moe_layer_module.TELinear is te_linear
+
+
 def _gated_residual(kind="attn", init=0.0):
     cfg = SimpleNamespace(
         hidden_size=8,
@@ -217,6 +264,43 @@ def test_cp_comm_resolution(comm, expected):
 def test_cp_comm_rejected(comm, reason):
     with pytest.raises(ValueError, match=reason):
         rc.resolve_cp_comm_type(comm)
+
+
+@pytest.mark.parametrize(
+    "window, hf, seq, covers",
+    [
+        ((2048, 0), None, 2048, True),  # the released window at the recipe's seq 2048
+        ((2048, 0), None, 2049, False),
+        ((2048, 0), True, 4096, False),
+        ((2047, 0), False, 2048, True),  # TE's convention: 2047 keys before the query
+        ((2047, 0), False, 2049, False),
+        ("(2048, 0)", "true", "2048", True),  # env-driven yaml / CLI strings
+        ((-1, 0), None, 2048, False),  # no limit: no sliding window to drop
+        (None, None, 2048, False),
+        ((2048, 0), None, None, False),
+    ],
+)
+def test_a_window_covers_the_sequence(window, hf, seq, covers):
+    args = SimpleNamespace(window_size=window, seq_length=seq)
+    if hf is not None:
+        args.window_size_is_hf_sliding_window = hf
+    assert rc.window_covers_sequence(args) is covers
+
+
+def test_a_window_that_covers_the_sequence_is_dropped(monkeypatch):
+    msgs = []
+    monkeypatch.setattr(rc, "warning_rank_0", msgs.append)
+    ctx = _ctx(window_size=(2048, 0), seq_length=4096, context_parallel_size=2, cp_comm_type=["p2p"])
+    rc.patch_muse_spark_covering_window(ctx)  # a window shorter than the sequence stays
+    assert ctx.extra["backend_args"].window_size == (2048, 0) and msgs == []
+    ctx = _ctx(window_size=(2048, 0), seq_length=2048, context_parallel_size=2, cp_comm_type=["p2p"])
+    rc.patch_muse_spark_covering_window(ctx)
+    assert ctx.extra["backend_args"].window_size is None
+    assert len(msgs) == 1 and "covers seq_length 2048" in msgs[0]
+    rc.patch_muse_spark_cp_comm(ctx)  # runs after it: no window, so p2p context parallelism stays
+    assert ctx.extra["backend_args"].cp_comm_type == ["p2p"] and len(msgs) == 1
+    with pytest.raises(ValueError, match="seq_length"):
+        rc.patch_muse_spark_covering_window.__wrapped__(_ctx(window_size=(2048, 0), seq_length="long"))
 
 
 def test_cp_comm_patch_only_with_window_and_cp(monkeypatch):

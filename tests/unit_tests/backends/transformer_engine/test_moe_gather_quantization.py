@@ -4,6 +4,8 @@
 """Paired Primus/Turbo GPU coverage for forward-only and bidirectional fusion."""
 
 import gc
+import importlib
+from collections import Counter
 
 import pytest
 import torch
@@ -16,7 +18,6 @@ moe_gather = pytest.importorskip(
 )
 
 __import__("transformer_engine.pytorch")  # Register the TE binary extension first.
-from primus_turbo.flydsl.quantization import mxfp4_quant_kernel
 from primus_turbo.pytorch.core.low_precision import Float4QuantConfig
 from primus_turbo.pytorch.ops.grouped_mlp_fp4 import grouped_mlp_fp4
 
@@ -24,6 +25,33 @@ from primus.backends.transformer_engine.pytorch.permutation import (
     moe_permute_with_probs,
     moe_unpermute,
 )
+
+# Primus-Turbo #750 moved the MXFP4 stochastic-rounding counter from the FlyDSL module's
+# Python list `_SR_COUNTER` into the C++ extension (`set_sr_seed` / `sr_next_seed`).
+# Primus CI pins a Turbo commit from before that change while newer images ship the new
+# API, so support both.
+try:
+    from primus_turbo.pytorch.ops.quantization import set_sr_seed
+except ImportError:
+    from primus_turbo.flydsl.quantization import mxfp4_quant_kernel
+
+    def set_sr_seed(seed):
+        mxfp4_quant_kernel._SR_COUNTER[0] = seed
+
+    def sr_next_seed():
+        return mxfp4_quant_kernel._SR_COUNTER[0]
+
+    def sr_saved_seed():
+        return mxfp4_quant_kernel._SR_COUNTER[0]
+
+else:
+
+    def sr_next_seed():
+        return int(torch.ops.primus_turbo_cpp_extension.sr_next_seed())
+
+    def sr_saved_seed():
+        # The C++ counter has no getter for the base seed; 0 resets it.
+        return 0
 
 
 class Identity(torch.autograd.Function):
@@ -42,7 +70,22 @@ def test_gather_fusions_preserve_outputs_and_all_gradients(monkeypatch, tokens, 
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     if (props.major, props.minor) != (9, 5):
         pytest.skip("Validated grouped MXFP4 path requires gfx950")
-    monkeypatch.setenv("GPTOSS_BACKWARD_GATHER_AUDIT", "1")
+    # Count the deferred backward gathers the fused MXFP4 path consumes and the ones it densifies.
+    gathers = Counter()
+    grouped_mlp_ops = importlib.import_module("primus_turbo.pytorch.ops.grouped_mlp_fp4")
+    resolve, dense = grouped_mlp_ops.resolve_backward_gather, moe_gather._BackwardGatherState.dense
+
+    def counting_resolve(grad, plan):
+        grad, kwargs = resolve(grad, plan)
+        gathers["consumed"] += bool(kwargs)
+        return grad, kwargs
+
+    def counting_dense(state):
+        gathers["materialized"] += state.materialized is None
+        return dense(state)
+
+    monkeypatch.setattr(grouped_mlp_ops, "resolve_backward_gather", counting_resolve)
+    monkeypatch.setattr(moe_gather._BackwardGatherState, "dense", counting_dense)
     torch.manual_seed(9555)
     selected = torch.rand(tokens, 8 if skew else 32, device="cuda").topk(4, dim=1).indices
     routing = torch.zeros(tokens, 32, dtype=torch.bool, device="cuda").scatter_(1, selected, True)
@@ -56,11 +99,11 @@ def test_gather_fusions_preserve_outputs_and_all_gradients(monkeypatch, tokens, 
     data[1][1::11] = -0.0
     upstream = torch.randn(tokens, 2880, dtype=torch.bfloat16, device="cuda") * 0.1
     reference = None
-    saved_counter = mxfp4_quant_kernel._SR_COUNTER[0]
+    saved_seed = sr_saved_seed()
     try:
         for forward, backward in [(0, 0), (1, 0), (1, 1)]:
-            mxfp4_quant_kernel._SR_COUNTER[0] = 9555
-            moe_gather._BACKWARD_GATHER_AUDIT.clear()
+            set_sr_seed(9555)
+            gathers.clear()
             x, probs, w1, w2 = [value.detach().clone().requires_grad_() for value in data]
             packed, pp, rowmap = moe_permute_with_probs(
                 x,
@@ -91,7 +134,7 @@ def test_gather_fusions_preserve_outputs_and_all_gradients(monkeypatch, tokens, 
             actual = [restored.detach().clone()] + [
                 value.grad.detach().clone() for value in (x, probs, w1, w2)
             ]
-            counter = mxfp4_quant_kernel._SR_COUNTER[0]
+            counter = sr_next_seed()
             if reference is None:
                 reference = (actual, counter)
             else:
@@ -101,11 +144,11 @@ def test_gather_fusions_preserve_outputs_and_all_gradients(monkeypatch, tokens, 
             assert not moe_gather._PERMUTED_ACTIVATION_SEAM_TABLE
             assert not moe_gather._BACKWARD_GATHER_OUTPUTS
             if backward:
-                assert moe_gather._BACKWARD_GATHER_AUDIT.get("consumed") == 1
-                assert moe_gather._BACKWARD_GATHER_AUDIT.get("materialized", 0) == 0
+                assert gathers["consumed"] == 1
+                assert gathers["materialized"] == 0
             del x, probs, w1, w2, packed, pp, rowmap, out, restored, actual
     finally:
-        mxfp4_quant_kernel._SR_COUNTER[0] = saved_counter
+        set_sr_seed(saved_seed)
         gc.collect()
         torch.cuda.empty_cache()
 

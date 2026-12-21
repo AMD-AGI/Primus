@@ -49,8 +49,24 @@ env:
   # MegaMoE at GPT-OSS's 2880-wide experts with per-expert biases (#571), the
   # FlyDSL dense GEMM race fixes on gfx950 (#570), and the fused collective GEMMs with
   # the Ulysses GQA / MLA ops on them that MegaUlysses runs (#669, #671, #673, #674,
-  # #677, #678, #679).
-  PRIMUS_TURBO_COMMIT: b78982056c2423c2bd9212950b2a682bb316ef8b
+  # #677, #678, #679), the FlyDSL FP8 / MXFP8 8-wave NT K-loop barrier fixes (#706,
+  # #713) and the grouped FP8 NT K-loop's LDS hand-off ordering (#716, #722), FlyDSL
+  # gfx950 attention at MLA head dims (#707: MLA-shaped attention on gfx950, bshd
+  # included, now runs on FlyDSL instead of aiter; deterministic and dropout cases
+  # fall back), fused all-gather-KV context-parallel attention (#696),
+  # ulysses_mega_attn (#708), an optional amax output on the tensorwise FP8 cast
+  # (#698), fused QK RMSNorm + RoPE allowed on gfx942 (#642), gfx1250 bf16 grouped
+  # GEMM tuning (#685), a changelog update (#726), and the correctness fixes on main
+  # since: MXFP8 dual-cast quantize at 2^30 elements or more (#763), 64-bit offsets in
+  # the MXFP4 quantizers (#833), CK blockwise FP8 declining a single K tile (#733),
+  # grouped GEMM partial last N tile (#644), gfx950 MegaMoE dW1 wgrad ordering (#757),
+  # FlyDSL K-loop drains (#693, #724, #717, #725, #831), Triton attention LSE / delta
+  # layout (#731, #732), the FP8 Triton sliding-window backward (#730), sparse-MLA
+  # buffers of 4 GiB and more (#756) and the MXFP4 scale-layout / stochastic-rounding
+  # seed fixes (#750); plus the fused DiT block ops (#745), MXFP6 (#749), flex
+  # attention (#564), Gluon attention backwards (#740, #746) and the opt-in bf16 v4
+  # attention forward (#759).
+  PRIMUS_TURBO_COMMIT: f7665ce8e4ecfbece8a447e906d46397edc290f3
   PRIMUS_TURBO_AITER_COMMIT: 04896172e283ecc389f0dfff6479c3379ed63fa1 # AITER v0.1.24.post1 (tag commit) — required by Primus-Turbo main aiter_utils.py
   #ROCSHMEM_COMMIT: 17ff985c026f9f97f85068647e863ab541dd5645 # Update version to 3.2.0 for 7.2.0 rocm release (#351) (#355)
   UCCL_COMMIT: 5afb4117893c58cc0c8557d9286336141a301053 # [EP]: fix fp8 error of internode_ll on amd gfx950 arch. (#710)
@@ -59,6 +75,16 @@ env:
   MAXTEXT_BASE_IMAGE: docker.io/rocm/jax-training:maxtext-v26.8
 
 jobs:
+  specforge-image-gate-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Test SpecForge image build decisions
+        run: python3 -m unittest discover -s tests/scripts -p test_specforge_image_changes.py
+
   code-lint:
     runs-on: ubuntu-latest
     strategy:
@@ -79,6 +105,13 @@ jobs:
       - name: Install pre-commit
         run: pip install pre-commit
       - name: Run pre-commit (all hooks, all files)
+        # gitleaks is skipped: it scans the *staged* diff, and there is none in
+        # CI, so it would check nothing while making every lint run build
+        # gitleaks from Go source. It guards the commit path via
+        # `pre-commit install`. A repo-wide sweep would be `gitleaks dir` as a
+        # step of its own.
+        env:
+          SKIP: gitleaks
         run: pre-commit run --all-files --show-diff-on-failure
       - name: Check version/commit pin consistency
         run: python tools/ci/check_version_consistency.py
@@ -316,6 +349,12 @@ jobs:
       # separates: the container is privileged and shares the host network and
       # /mnt/apps_proxy with every other run.
       UT_CONTAINER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'primus_ut_torch_fork' || 'primus_ut_torch' }}
+      # Steps in the container get TMPDIR (-e TMPDIR="${UT_TMPDIR}"): a directory of this job's own on the
+      # container's local disk, removed by the Clean step; nothing else empties /tmp in the reused
+      # container, and RUNNER_TEMP is on /mnt/apps_proxy. The inductor cache stays where it was
+      # (its default follows TMPDIR), so later jobs reuse it.
+      UT_TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_root
     needs: [build-docker]
     # PRs: ci:gpu label, not draft.
     if: >-
@@ -340,6 +379,13 @@ jobs:
           WS="${GITHUB_WORKSPACE}"
           CWS="$WS"; [[ "$WS" == /apps/* ]] && CWS="/mnt/apps_proxy${WS#/apps}"
           if [ ! -d "$CWS" ]; then echo "Workspace $CWS not present yet; nothing to clean."; exit 0; fi
+          # A cancelled run's processes stay in the reused containers (both mount this
+          # workspace) and keep files open, so checkout fails with EBUSY on .nfs files.
+          for c in primus_ut_torch primus_ut_torch_fork; do
+            if [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = "true" ]; then
+              docker restart -t 0 "$c" >/dev/null || true
+            fi
+          done
           owner="$(stat -c '%u:%g' "$CWS")"
           echo "Workspace=$CWS owner=$owner root-owned-before=$(find "$CWS" -user 0 2>/dev/null | wc -l)"
           FIX="find '$CWS' -user 0 -exec chown $owner {} + 2>/dev/null; true"
@@ -425,22 +471,25 @@ jobs:
           else
             echo "Recreating container ${UT_CONTAINER} (running=${running}, cur_id=${cur_id}, target_id=${target_id})."
             docker rm -f "${UT_CONTAINER}" >/dev/null 2>&1 || true
+            # Single-node tests: keep NCCL/Gloo on lo, not the NIC Primus picks from the host's first IP.
             docker run -d --name "${UT_CONTAINER}" \
               --network host --ipc host --privileged \
               --group-add video \
               --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
               --shm-size 128G \
               -e PYTHONDONTWRITEBYTECODE=1 \
+              -e NCCL_SOCKET_IFNAME=lo -e GLOO_SOCKET_IFNAME=lo \
               --device /dev/kfd --device /dev/dri --device /dev/infiniband \
               -v /mnt/apps_proxy:/mnt/apps_proxy \
               -w "${CWS}" \
               "${IMG}" sleep infinity
           fi
+          docker exec "${UT_CONTAINER}" mkdir -p "${UT_TMPDIR}"
           echo "Container ready:"
-          docker exec "${UT_CONTAINER}" bash -lc 'python3 --version; python3 -c "import triton; print('\''triton'\'', triton.__version__)" 2>/dev/null || true'
+          docker exec -e TMPDIR="${UT_TMPDIR}" "${UT_CONTAINER}" bash -lc 'python3 --version; python3 -c "import triton; print('\''triton'\'', triton.__version__)" 2>/dev/null || true'
       - name: Install Primus
         run: |
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           pip install -r requirements.txt
           IN
@@ -463,7 +512,7 @@ jobs:
           fi
       - name: Run CLI Shell and Runner Tests
         run: |
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           echo "Running Primus CLI shell tests..."
           bash ./tests/runner/run_all_tests.sh
@@ -482,6 +531,7 @@ jobs:
           docker exec -i \
             -e GITHUB_WORKSPACE="${CWS}" -e HSA_NO_SCRATCH_RECLAIM=1 -e PRIMUS_CI_FULL \
             -e NVTE_CK_IS_V3_ATOMIC_FP32 -e PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32 \
+            -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           echo "Running Primus Core tests..."
@@ -493,21 +543,29 @@ jobs:
           # The full run keeps going past a failure so one failure does not hide the rest.
           MAXFAIL_ARGS=()
           [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
-          pytest "${MAXFAIL_ARGS[@]}" -s ./tests/unit_tests/ "${TIER_ARGS[@]}" \
-            --cov=primus --cov-branch --cov-report=term-missing:skip-covered \
-            --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit.xml" \
-            --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_fp8_te_linear \
-            --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_te_linear \
-            --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward \
-            --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_capacity_forward_backward \
-            --deselect=tests/unit_tests/core/projection/test_performance_projection.py::test_limit_layers_moe_with_dense_keeps_two \
-            --deselect=tests/unit_tests/backends/megatron/diffusion/test_te_vs_local_spec_attention.py::TestTEvsLocalSpecAttention::test_single_pass_te_vs_local
+          # Single-process test modules run one per GPU, then the multi-process ones (tests/unit_tests/conftest.py).
+          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
+            --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_fp8_te_linear
+            --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_te_linear
+            --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward
+            --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_capacity_forward_backward
+            --deselect=tests/unit_tests/core/projection/test_performance_projection.py::test_limit_layers_moe_with_dense_keeps_two
+            --deselect=tests/unit_tests/backends/megatron/diffusion/test_te_vs_local_spec_attention.py::TestTEvsLocalSpecAttention::test_single_pass_te_vs_local)
+          rc=0
+          pytest -n 8 --dist loadfile "${ARGS[@]}" --cov-report= \
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit.xml" || rc=$?
+          # The slim tier stops at the first failure, as a single pytest run does.
+          if [[ ${rc} -eq 0 || "${PRIMUS_CI_FULL:-0}" == "1" ]]; then
+            pytest -s --dist-only --cov-append "${ARGS[@]}" --cov-report=term-missing:skip-covered \
+              --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit-dist.xml" || rc=$?
+          fi
+          exit "${rc}"
           IN
       - name: Snapshot unit-test coverage
         if: always()
         continue-on-error: true
         run: |
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set +e
           # .coverage_unit (not .coverage.unit) avoids coverage combine treating it as a .coverage.* shard.
           python -m coverage json -o coverage_unit.json 2>/dev/null || true
@@ -523,7 +581,7 @@ jobs:
           # points it at the rc and COVERAGE_FILE keeps E2E data separate from unit.
           # parallel=true -> one data file per rank; sigterm=true captures ranks
           # killed on teardown. These env vars are passed to the E2E steps via -e.
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           SP=$(python -c "import site; print(site.getsitepackages()[0])")
           echo "import coverage; coverage.process_startup()" > "$SP/primus_e2e_coverage.pth"
@@ -540,7 +598,7 @@ jobs:
           # diff failure). On PRs, narrow to the suites the changed files affect.
           # Computed inside the container (git + select_tests.py), result read back
           # on the runner to export RUN_*_E2E for the (host-side) skip guards.
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           M=1; T=1
           git config --global --add safe.directory "${GITHUB_WORKSPACE}" 2>/dev/null || true
@@ -576,7 +634,7 @@ jobs:
             -e GITHUB_WORKSPACE="${CWS}" -e UT_LOG_PATH -e HF_TOKEN \
             -e COVERAGE_PROCESS_START -e COVERAGE_FILE -e PRIMUS_CI_FULL \
             -e MASTER_PORT=10009 -e DATA_PATH=/mnt/apps_proxy/tas/0_public/data \
-            -e HSA_NO_SCRATCH_RECLAIM=1 \
+            -e HSA_NO_SCRATCH_RECLAIM=1 -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           # Detect the real GPU arch (gfx950 on MI355X, gfx942 on MI300X, ...) so the
@@ -610,7 +668,7 @@ jobs:
             -e GITHUB_WORKSPACE="${CWS}" -e UT_LOG_PATH -e HF_TOKEN \
             -e COVERAGE_PROCESS_START -e COVERAGE_FILE -e PRIMUS_CI_FULL \
             -e MASTER_PORT=10009 -e DATA_PATH=/mnt/apps_proxy/tas/0_public/data \
-            -e HSA_NO_SCRATCH_RECLAIM=1 \
+            -e HSA_NO_SCRATCH_RECLAIM=1 -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -e
           echo "Set UT_LOG_PATH: ${UT_LOG_PATH}"
@@ -643,7 +701,7 @@ jobs:
           # coverage injection. Never fails CI: coverage is kept up to any exit.
           docker exec -i \
             -e GITHUB_WORKSPACE="${CWS}" -e UT_LOG_PATH -e HSA_NO_SCRATCH_RECLAIM=1 \
-            -e COVERAGE_PROCESS_START -e COVERAGE_FILE \
+            -e COVERAGE_PROCESS_START -e COVERAGE_FILE -e TMPDIR="${UT_TMPDIR}" -e TORCHINDUCTOR_CACHE_DIR \
             -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set +e
           OUT="${UT_LOG_PATH}/cli_smoke"; mkdir -p "$OUT"
@@ -670,20 +728,20 @@ jobs:
       - name: Write test summary
         if: always()
         run: |
-          docker exec -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" \
+          docker exec -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" \
             bash -lc 'python tools/ci/junit_summary.py --title torch test-reports/*.xml' >> "$GITHUB_STEP_SUMMARY" || true
       - name: Write runtime summary
         if: always()
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          docker exec -e GITHUB_WORKSPACE="${CWS}" -e GITHUB_TOKEN -e RUNNER_TEMP -w "${CWS}" "${UT_CONTAINER}" \
+          docker exec -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -e GITHUB_TOKEN -e RUNNER_TEMP -w "${CWS}" "${UT_CONTAINER}" \
             bash -lc 'python tools/ci/runtime_summary.py --title torch' >> "$GITHUB_STEP_SUMMARY" || true
       - name: Build torch coverage json (unit + E2E)
         if: always()
         continue-on-error: true
         run: |
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e TMPDIR="${UT_TMPDIR}" -w "${CWS}" "${UT_CONTAINER}" bash -s <<'IN'
           set -euo pipefail
           cd "${GITHUB_WORKSPACE}"
           unset COVERAGE_PROCESS_START
@@ -738,8 +796,12 @@ jobs:
           # chown whatever root-owned files remain back to the runner user so the
           # next checkout can clean them. Artifacts have already been uploaded by the
           # preceding upload steps. The container is left running for reuse.
-          docker exec -i -e GITHUB_WORKSPACE="${CWS}" "${UT_CONTAINER}" bash -s <<'IN' || true
+          # Cancelling a step only ends `docker exec` here; the test keeps running in
+          # the container, holding the GPUs and files under ut_out/.
+          docker restart -t 0 "${UT_CONTAINER}" >/dev/null || true
+          docker exec -i -e GITHUB_WORKSPACE="${CWS}" -e UT_TMPDIR "${UT_CONTAINER}" bash -s <<'IN' || true
           set +e
+          rm -rf "${UT_TMPDIR}"
           cd "${GITHUB_WORKSPACE}" || exit 0
           rm -rf logs test-reports ut_out .pytest_cache .hypothesis \
                  .coverage .coverage.* .coverage_e2e* .coverage_unit .coverage_unit_lines* .coverage_all \
@@ -756,6 +818,310 @@ jobs:
           [ -n "$owner" ] && find "${GITHUB_WORKSPACE}" -user 0 -exec chown "$owner" {} + 2>/dev/null
           IN
 
+  gfx950-scope:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A PR that changes only docs, other workflows or MI300X/MI325X-only configs and envs skips the
+          # gfx950 jobs; anything else, or a failed lookup, runs it.
+          run=1
+          if [[ "${{ github.event_name }}" == "pull_request" ]] &&
+            files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') &&
+            [[ -n "${files}" ]] &&
+            ! grep -qvP '\.md$|^docs/|^\.github/(?!workflows/ci\.yaml$|workflows/docker/|scripts/)|(^|/)MI3(00|25)X(/|\.sh$)' <<< "${files}"; then
+            run=0
+          fi
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
+  run-unittest-torch-gfx950:
+    permissions:
+      contents: read
+      actions: read # let "Write runtime summary" list this job's own steps for auto-discovered timing
+    needs: [build-docker, gfx950-scope]
+    # Keep the test steps' tier args and deselects in sync with run-unittest-torch.
+    # PRs: ci:gpu label, not draft; fork PRs get neither the image nor the SaFE secrets and skip it.
+    if: >-
+      needs.gfx950-scope.outputs.run == '1' &&
+      (github.event_name != 'pull_request' ||
+       (!github.event.pull_request.draft &&
+        contains(github.event.pull_request.labels.*.name, 'ci:gpu') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    # A CPU-only runner runs the test steps on an MI355X workload it submits, over the SaFE SSH gateway.
+    runs-on: primus-safe-mi355
+    # Includes the wait for a GPU node.
+    timeout-minutes: 480
+    env:
+      # The SAFE_GPU_WORKSPACES repository variable: "workspace:priority ..." in the order the workload is
+      # queued in; priority 2 needs the workspace manager role.
+      GPU_WORKSPACES: ${{ vars.SAFE_GPU_WORKSPACES }}
+      QUEUE_MINUTES: 3
+      IMAGE: docker.io/tasimage/primus:${{ needs.build-docker.outputs.image_tag }}
+      PASS_ENV: PRIMUS_CI_FULL
+    steps:
+      - run: echo "🎉 Begin Primus Unit Test (gfx950)."
+      # No submodules: the workload checks out its own copy with them.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Decide E2E scope (torch)
+        run: |
+          # Fail-safe: default to running all E2E (push/release/dispatch, or any
+          # diff failure). On PRs, narrow to the suites the changed files affect.
+          M=1; T=1
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            git fetch --no-tags --depth=200 origin "${{ github.base_ref }}" 2>/dev/null || true
+            changed="$(git diff --name-only "${base}" HEAD 2>/dev/null || true)"
+            if [[ -n "${changed}" ]]; then
+              e2e="$(printf '%s\n' "${changed}" | python3 tools/ci/select_tests.py)"
+              echo "Selected torch E2E scope: ${e2e:-<none>}"
+              if [[ "${e2e}" != "all" ]]; then
+                echo "${e2e}" | grep -qw megatron   || M=0
+                echo "${e2e}" | grep -qw torchtitan || T=0
+              fi
+            fi
+          fi
+          echo "RUN_MEGATRON_E2E=${M}" >> "$GITHUB_ENV"
+          echo "RUN_TORCHTITAN_E2E=${T}" >> "$GITHUB_ENV"
+      # The GPU steps run in order on one MI355X workload, submitted by the first of them.
+      - name: Install Primus on an MI355X workload
+        id: gpu
+        shell: bash .github/scripts/safe_job.sh start {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+          SAFE_SSH_KEY: ${{ secrets.SAFE_SSH_KEY }}
+          IMAGE_PULL_USER: tasimage
+          IMAGE_PULL_TOKEN: ${{ secrets.PRIMUS_DOCKER_HUB_TOKEN }}
+        run: |
+          set -e
+          [[ $(rocminfo) == *gfx950* ]] || { echo "::error::No gfx950 GPU in the workload"; exit 1; }
+          # Triton and FlyDSL kernel caches shared by the MI355X workloads, one per image toolchain.
+          base='${{ env.BASE_IMAGE }}' turbo='${{ env.PRIMUS_TURBO_COMMIT }}' triton='${{ env.TRITON_COMMIT }}'
+          CACHE_DIR=/shared_nfs/github-runners/_cache-primus/${base##*:}-turbo-${turbo:0:12}-triton-${triton:0:12}-gfx950
+          mkdir -p "${CACHE_DIR}"
+          touch "${CACHE_DIR}"
+          find "$(dirname "${CACHE_DIR}")" -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} + || true
+          printf '%s\n' "TRITON_CACHE_DIR=${CACHE_DIR}/triton" "FLYDSL_RUNTIME_CACHE_DIR=${CACHE_DIR}/flydsl" >> "$SAFE_ENV"
+          # E2E tokenizers and HF assets, downloaded by the prepare hooks on first use.
+          printf '%s\n' "GITHUB_WORKSPACE=${PWD}" "UT_LOG_PATH=${PWD}/ut_out" \
+            "DATA_PATH=/shared_nfs/github-runners/_data-primus" >> "$SAFE_ENV"
+          pip install -r requirements.txt
+      - name: Run CLI Shell and Runner Tests
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          set -e
+          echo "Running Primus CLI shell tests..."
+          bash ./tests/runner/run_all_tests.sh
+          echo "Running Primus runner pytest tests..."
+          mkdir -p "${GITHUB_WORKSPACE}/test-reports"
+          pytest -q ./tests/runner/ --junitxml="${GITHUB_WORKSPACE}/test-reports/runner.xml"
+      - name: Run Primus Core Tests
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          set -e
+          export HSA_NO_SCRATCH_RECLAIM=1
+          # torch 2.14's native bmm outer-product kernel overflows its index at 2^32 elements.
+          export TORCH_DISABLE_NATIVE_JIT=1
+          mkdir -p "${GITHUB_WORKSPACE}/test-reports"
+          TIER_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] && TIER_ARGS=(--run-slow)
+          MAXFAIL_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          # Single-process test modules run one per GPU, then the multi-process ones (tests/unit_tests/conftest.py).
+          ARGS=("${MAXFAIL_ARGS[@]}" ./tests/unit_tests/ "${TIER_ARGS[@]}" --cov=primus --cov-branch
+            --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_fp8_te_linear
+            --deselect=tests/unit_tests/megatron/cco/test_tp_overlap.py::TPOverlapTestCase::test_te_linear
+            --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward
+            --deselect=tests/unit_tests/megatron/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_capacity_forward_backward
+            --deselect=tests/unit_tests/core/projection/test_performance_projection.py::test_limit_layers_moe_with_dense_keeps_two
+            --deselect=tests/unit_tests/backends/megatron/diffusion/test_te_vs_local_spec_attention.py::TestTEvsLocalSpecAttention::test_single_pass_te_vs_local)
+          rc=0
+          pytest -n 8 --dist loadfile "${ARGS[@]}" --cov-report= \
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit.xml" || rc=$?
+          # The slim tier stops at the first failure, as a single pytest run does.
+          if [[ ${rc} -eq 0 || "${PRIMUS_CI_FULL:-0}" == "1" ]]; then
+            pytest -s --dist-only --cov-append "${ARGS[@]}" --cov-report=term-missing:skip-covered \
+              --junitxml="${GITHUB_WORKSPACE}/test-reports/core-unit-dist.xml" || rc=$?
+          fi
+          exit "${rc}"
+      - name: Snapshot unit-test coverage
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          # .coverage_unit (not .coverage.unit) avoids coverage combine treating it as a .coverage.* shard.
+          python -m coverage json -o coverage_unit.json 2>/dev/null || true
+          cp .coverage .coverage_unit 2>/dev/null || true
+      - name: Setup E2E training coverage
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          # Record coverage of the training subprocesses (primus-cli -> torchrun -> python); see
+          # run-unittest-torch. No branch=true: it crashed all 8 ranks in test_memory_benchmark.
+          set -e
+          SP=$(python -c "import site; print(site.getsitepackages()[0])")
+          echo "import coverage; coverage.process_startup()" > "$SP/primus_e2e_coverage.pth"
+          printf '[run]\nparallel = true\nsource = primus\nsigterm = true\n' > .coveragerc_e2e
+          printf '%s\n' "COVERAGE_PROCESS_START=${PWD}/.coveragerc_e2e" "COVERAGE_FILE=${PWD}/.coverage_e2e" >> "$SAFE_ENV"
+      - name: Run Primus Model Tests -- Megatron-LM
+        if: env.RUN_MEGATRON_E2E == '1'
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          STEP_ENV: HF_TOKEN
+        run: |
+          set -e
+          export MASTER_PORT=10009 HSA_NO_SCRATCH_RECLAIM=1
+          export GPU_ARCHS="$(python3 -c 'import torch; print(torch.cuda.get_device_properties(0).gcnArchName.split(":")[0])')"
+          echo "Detected GPU_ARCHS=${GPU_ARCHS}"
+          rm -rf "${UT_LOG_PATH}"
+          mkdir -p "${UT_LOG_PATH}"
+          # Mamba / SSM tests: see run-unittest-torch.
+          TIER_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || TIER_ARGS=(-m "not weekly")
+          MAXFAIL_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          pytest "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_megatron_trainer.py "${TIER_ARGS[@]}" \
+            --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_130M_bridge_pretrain \
+            --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_mamba_370M \
+            --deselect tests/trainer/test_megatron_trainer.py::TestMegatronTrainer::test_zebra_mamba_1B_hybrid \
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/megatron-e2e.xml"
+      - name: Run Primus Model Tests -- TorchTitan
+        if: env.RUN_TORCHTITAN_E2E == '1'
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          STEP_ENV: HF_TOKEN
+        run: |
+          set -e
+          export MASTER_PORT=10009 HSA_NO_SCRATCH_RECLAIM=1
+          rm -rf "${UT_LOG_PATH}"
+          mkdir -p "${UT_LOG_PATH}"
+          # deepseek_v3_671b and deepseek_v3_16b_fp8: see run-unittest-torch.
+          TIER_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || TIER_ARGS=(-m "not weekly")
+          MAXFAIL_ARGS=()
+          [[ "${PRIMUS_CI_FULL:-0}" == "1" ]] || MAXFAIL_ARGS=(--maxfail=1)
+          pytest "${MAXFAIL_ARGS[@]}" -s ./tests/trainer/test_torchtitan_trainer.py "${TIER_ARGS[@]}" \
+            --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_671b \
+            --deselect tests/trainer/test_torchtitan_trainer.py::TestTorchTitanTrainer::test_deepseek_v3_16b_fp8 \
+            --junitxml="${GITHUB_WORKSPACE}/test-reports/torchtitan-e2e.xml"
+      - name: Run Primus CLI tool smoke (benchmark / preflight, E2E coverage)
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          # Best-effort, as in run-unittest-torch.
+          export HSA_NO_SCRATCH_RECLAIM=1
+          OUT="${UT_LOG_PATH}/cli_smoke"; mkdir -p "$OUT"
+          cli() { python -m primus.cli.main "$@" || true; }
+          cli benchmark gemm --M 512 --N 512 --K 512 --duration 2 --output-file "$OUT/gemm.md"
+          cli benchmark gemm-dense --seqlen 256 --hidden-size 512 --intermediate-size 512 --duration 2 --output-file "$OUT/gemm_dense.md"
+          cli benchmark gemm-deepseek --seqlen 256 --hidden-size 512 --intermediate-size 512 --moe-intermediate-size 512 --duration 2 --output-file "$OUT/gemm_deepseek.md"
+          cli benchmark attention --backend flash --mbs-list 1,2 --report-csv-path "$OUT/attn.csv"
+          cli preflight --host --gpu --dump-path "$OUT/preflight"
+          NGPU=$(python -c "import torch; print(torch.cuda.device_count())" 2>/dev/null || echo 1)
+          [ "$NGPU" -ge 2 ] && torchrun --nproc_per_node="$NGPU" -m primus.cli.main benchmark rccl --op all_reduce all_gather --min-bytes 1K --max-bytes 256K --num-sizes 2 --iters 3 --warmup 1 --output-file "$OUT/rccl.md" || true
+          [ "$NGPU" -ge 8 ] && torchrun --nproc_per_node=8 -m primus.cli.main benchmark strided-allgather --sizes-mb 8 --iters 3 --warmup 1 || true
+      - name: Build torch coverage json (unit + E2E)
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          set -euo pipefail
+          unset COVERAGE_PROCESS_START
+          shopt -s nullglob
+          e2e_shards=(.coverage_e2e.*)
+          if [ ${#e2e_shards[@]} -gt 0 ]; then
+            COVERAGE_FILE=.coverage_e2e python -m coverage combine
+          fi
+          if [ ! -s .coverage_unit ] && [ ! -s .coverage_e2e ]; then
+            echo "::warning::no torch coverage data to combine (neither unit nor E2E wrote a snapshot)"
+            exit 1
+          fi
+          if [ ! -s .coverage_e2e ]; then
+            echo "::warning::no torch E2E coverage data; skipping coverage_combined.json"
+            exit 0
+          fi
+          parts=(.coverage_e2e)
+          if [ -s .coverage_unit ]; then
+            # Branch and statement data do not combine: project .coverage_unit to lines first.
+            python -c "import coverage; src=coverage.CoverageData(basename='.coverage_unit'); src.read(); dst=coverage.CoverageData(basename='.coverage_unit_lines'); [dst.add_lines({f: src.lines(f)}) for f in src.measured_files()]; dst.write()"
+            parts=(.coverage_unit_lines .coverage_e2e)
+          fi
+          COVERAGE_FILE=.coverage_all python -m coverage combine --keep "${parts[@]}"
+          COVERAGE_FILE=.coverage_all python -m coverage json -o coverage_combined.json
+          test -s coverage_combined.json
+      - name: Fetch test reports and coverage
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh fetch test-reports coverage_unit.json coverage_combined.json
+      - name: Fetch UT logs
+        if: failure() && steps.gpu.outcome == 'success'
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh fetch ut_out
+      - name: Delete the GPU workload
+        if: always()
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh delete
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: torch-gfx950-test-reports
+          path: test-reports/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload UT logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: torch-gfx950-ut-logs
+          path: ut_out/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Write test summary
+        if: always()
+        run: python3 tools/ci/junit_summary.py --title "torch (gfx950)" test-reports/*.xml >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Write runtime summary
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/ci/runtime_summary.py --title "torch (gfx950)" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload torch coverage json
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: coverage-torch-gfx950
+          path: |
+            coverage_unit.json
+            coverage_combined.json
+          if-no-files-found: ignore
+
   run-unittest-jax:
     permissions:
       contents: read
@@ -763,6 +1129,10 @@ jobs:
     env:
       # PRIMUS_WORKDIR: /wekafs/primus-data/primus_safe_ci/jax
       PRIMUS_WORKDIR: /mnt/apps_proxy/tas/0_public/primus_docker_jax_ci/actions-runner
+      # Temporary files of this job go to a directory of its own on the runner container's local disk,
+      # removed by the Clean step; nothing else empties /tmp in this long-lived container, and
+      # RUNNER_TEMP is on /mnt/apps_proxy.
+      TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
     needs: [code-lint]
     # PRs: ci:gpu label, not draft.
     if: >-
@@ -771,47 +1141,8 @@ jobs:
        contains(github.event.pull_request.labels.*.name, 'ci:gpu'))
     runs-on: [primus-jax-tas-runner-v26.8] # docker container primus_jax_github_runner_v26.8 (maxtext-v26.8) on tas a16-31
     steps:
-      - run: echo "🎉 Begin Primus-Turbo Checkout."
-      - name: Clean stale Primus-Turbo checkout
-        run: rm -rf "${GITHUB_WORKSPACE}/Primus-Turbo"
-      - name: Set commit hash to env
-        run: echo "PRIMUS_TURBO_COMMIT=${PRIMUS_TURBO_COMMIT}" >> $GITHUB_ENV
-      - name: Checkout Repo Primus-Turbo
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          repository: AMD-AGI/Primus-Turbo
-          path: Primus-Turbo
-          ref: ${{ env.PRIMUS_TURBO_COMMIT }}
-      - name: Init Primus-Turbo submodules (shallow)
-        working-directory: Primus-Turbo
-        run: |
-          rm -rf 3rdparty/composable_kernel .git/modules/3rdparty/composable_kernel
-          git submodule sync --recursive
-          git submodule update --init --recursive --depth 1 --filter=blob:none
-      - run: echo "Begin Primus-Turbo Install."
-      - name: Install Primus-Turbo
-        run: |
-          rm -rf /tmp/Primus-Turbo || true
-          mv Primus-Turbo /tmp/
-          echo "Primus-Turbo dir: /tmp/Primus-Turbo"
-          git config --global --add safe.directory /tmp/Primus-Turbo
-          cd /tmp/Primus-Turbo
-          : > "$RUNNER_TEMP/runtime.tsv"  # reset the CI runtime log for this job
-          start_time=$(date +%s)
-          echo "✅ [Pip install requirements] started at: $(date)"
-          mkdir -p  ${PRIMUS_WORKDIR}/primus-cache
-          python3 -m pip install --upgrade pip setuptools
-          end_time=$(date +%s)
-          elapsed=$((end_time - start_time))
-          echo "✅ [Pip install requirements] ended at: $(date)"
-          echo "⏱️ [Pip install requirements] Total elapsed time: ${elapsed} seconds"
-          echo -e "pip install/upgrade\t${elapsed}" >> "$RUNNER_TEMP/runtime.tsv"
-          start_time=$(date +%s)
-          echo "✅ [build primus-turbo] started at: $(date)"
-          end_time=$(date +%s)
-          elapsed=$((end_time - start_time))
-          echo "✅ [build primus-turbo] ended at: $(date)"
-          echo "⏱️ [build primus-turbo] Torch installation causes segfault, so we skip it and actually not install turbo. Total elapsed time: ${elapsed} seconds"
+      - name: Create the job's temporary directory
+        run: mkdir -p "${TMPDIR}"
       - run: echo "🎉 Begin Primus Unit Test."
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -934,18 +1265,160 @@ jobs:
       - name: Clean
         if: always()
         run: |
-          rm -rf ${PRIMUS_WORKDIR}/Primus-Turbo
           rm -rf ${PRIMUS_WORKDIR}/Primus
           # Remove E2E coverage artifacts + the injection .pth (persistent runner).
           rm -f "${GITHUB_WORKSPACE}/.coverage_e2e"* "${GITHUB_WORKSPACE}/.coveragerc_e2e" coverage_maxtext_e2e.json || true
           SP=$(python -c "import site; print(site.getsitepackages()[0])" 2>/dev/null) && rm -f "$SP/primus_e2e_coverage.pth" || true
+          rm -rf "${TMPDIR}"
+
+  run-unittest-jax-gfx950:
+    permissions:
+      contents: read
+      actions: read # let "Write runtime summary" list this job's own steps for auto-discovered timing
+    needs: [code-lint, gfx950-scope]
+    # Keep the test step's scope and env in sync with run-unittest-jax.
+    # PRs: ci:gpu label, not draft; fork PRs get no SaFE secrets and skip it.
+    if: >-
+      needs.gfx950-scope.outputs.run == '1' &&
+      (github.event_name != 'pull_request' ||
+       (!github.event.pull_request.draft &&
+        contains(github.event.pull_request.labels.*.name, 'ci:gpu') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    # As run-unittest-torch-gfx950, on an MI355X workload started from the JAX image run-unittest-jax uses.
+    runs-on: primus-safe-mi355
+    # Includes the wait for a GPU node.
+    timeout-minutes: 480
+    env:
+      GPU_WORKSPACES: ${{ vars.SAFE_GPU_WORKSPACES }}
+      QUEUE_MINUTES: 3
+      IMAGE: harbor.global.primus-safe.amd.com/sync/rocm/jax-training:maxtext-v26.8
+      WORKLOAD_PREFIX: primus-ci-jax
+    steps:
+      - run: echo "🎉 Begin Primus JAX Unit Test (gfx950)."
+      # No submodules: the workload checks out its own copy with them.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Decide E2E scope (jax)
+        run: |
+          # As in run-unittest-jax, but decided before a workload is submitted: a PR that skips the
+          # MaxText E2E holds no GPU.
+          X=1
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            git fetch --no-tags --depth=200 origin "${{ github.base_ref }}" 2>/dev/null || true
+            changed="$(git diff --name-only "${base}" HEAD 2>/dev/null || true)"
+            if [[ -n "${changed}" ]]; then
+              e2e="$(printf '%s\n' "${changed}" | python3 tools/ci/select_tests.py)"
+              echo "Selected jax E2E scope: ${e2e:-<none>}"
+              if [[ "${e2e}" != "all" ]]; then
+                echo "${e2e}" | grep -qw maxtext || X=0
+              fi
+            fi
+          fi
+          echo "RUN_MAXTEXT_E2E=${X}" >> "$GITHUB_ENV"
+          [[ ${X} == 1 ]] || echo "Skipping MaxText E2E: no relevant changes."
+      # The GPU steps run in order on one MI355X workload, submitted by the first of them.
+      - name: Install Primus on an MI355X workload
+        id: gpu
+        if: env.RUN_MAXTEXT_E2E == '1'
+        shell: bash .github/scripts/safe_job.sh start {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+          SAFE_SSH_KEY: ${{ secrets.SAFE_SSH_KEY }}
+        run: |
+          set -e
+          [[ $(rocminfo) == *gfx950* ]] || { echo "::error::No gfx950 GPU in the workload"; exit 1; }
+          printf '%s\n' "GITHUB_WORKSPACE=${PWD}" "UT_LOG_PATH=${PWD}/ut_out" \
+            "DATA_PATH=/shared_nfs/github-runners/_data-primus" >> "$SAFE_ENV"
+          pip install -r requirements-jax.txt coverage
+      - name: Setup MaxText E2E coverage
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          # As in run-unittest-jax.
+          set -e
+          SP=$(python -c "import site; print(site.getsitepackages()[0])")
+          echo "import coverage; coverage.process_startup()" > "$SP/primus_e2e_coverage.pth"
+          printf '[run]\nparallel = true\nsource = primus\nsigterm = true\n' > .coveragerc_e2e
+          printf '%s\n' "COVERAGE_PROCESS_START=${PWD}/.coveragerc_e2e" "COVERAGE_FILE=${PWD}/.coverage_e2e" >> "$SAFE_ENV"
+      - name: Run Unit Tests
+        if: env.RUN_MAXTEXT_E2E == '1'
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          STEP_ENV: HF_TOKEN
+        run: |
+          set -e
+          rm -rf "${UT_LOG_PATH}"
+          mkdir -p "${UT_LOG_PATH}" "${GITHUB_WORKSPACE}/test-reports"
+          # JUnit report and JAX_SKIP_UT: see run-unittest-jax. The tests pick the MI355X recipes.
+          export PYTEST_ADDOPTS="--junitxml=${GITHUB_WORKSPACE}/test-reports/maxtext-e2e.xml"
+          MASTER_PORT=10009 JAX_SKIP_UT=1 python ./tests/run_unit_tests.py --jax
+      - name: Build jax coverage json (MaxText E2E)
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash .github/scripts/safe_job.sh {0}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: |
+          unset COVERAGE_PROCESS_START
+          python -m coverage combine 2>/dev/null || true
+          python -m coverage json -o coverage_maxtext_e2e.json 2>/dev/null || true
+      - name: Fetch test reports and coverage
+        if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh fetch test-reports coverage_maxtext_e2e.json
+      - name: Fetch UT logs
+        if: failure() && steps.gpu.outcome == 'success'
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh fetch ut_out
+      - name: Delete the GPU workload
+        if: always() && steps.gpu.outcome != 'skipped'
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        run: bash .github/scripts/safe_job.sh delete
+      - name: Upload test reports
+        if: always() && steps.gpu.outcome != 'skipped'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: jax-gfx950-test-reports
+          path: test-reports/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload UT logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: jax-gfx950-ut-logs
+          path: ut_out/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Write test summary
+        if: always()
+        run: python3 tools/ci/junit_summary.py --title "jax (gfx950)" test-reports/*.xml >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Write runtime summary
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/ci/runtime_summary.py --title "jax (gfx950)" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload jax coverage json
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: coverage-jax-gfx950
+          path: coverage_maxtext_e2e.json
+          if-no-files-found: ignore
 
   coverage-summary:
-    # Combine the torch and jax coverage JSON artifacts into one unit-vs-E2E
-    # table. Uses module-level JSON (not coverage data), so no cross-runner path
-    # mapping is needed: torch (megatron/torchtitan) and jax (maxtext) E2E cover
-    # near-disjoint modules and are merged per module by max covered lines.
-    needs: [run-unittest-torch, run-unittest-jax]
+    # Combine the torch and jax (MI300X and MI355X) coverage JSON artifacts into
+    # one unit-vs-E2E table, as the union of their executed lines per file.
+    needs: [run-unittest-torch, run-unittest-torch-gfx950, run-unittest-jax, run-unittest-jax-gfx950]
     # Same ci:gpu gate as GPU UT.
     if: >-
       always() &&
@@ -963,11 +1436,11 @@ jobs:
       - name: Render combined coverage summary
         continue-on-error: true
         run: |
-          unit=$(find cov-artifacts -name coverage_unit.json | head -1)
-          torch=$(find cov-artifacts -name coverage_combined.json | head -1)
-          jax=$(find cov-artifacts -name coverage_maxtext_e2e.json | head -1)
-          if [ -n "$unit" ]; then
-            python tools/ci/coverage_summary.py "$unit" "Unit vs Unit+E2E (torch + jax)" $torch $jax >> "$GITHUB_STEP_SUMMARY"
+          mapfile -t unit < <(find cov-artifacts -name coverage_unit.json)
+          mapfile -t e2e < <(find cov-artifacts -name coverage_combined.json -o -name coverage_maxtext_e2e.json)
+          if [ ${#unit[@]} -gt 0 ]; then
+            python tools/ci/coverage_summary.py "Unit vs Unit+E2E (torch and jax, MI300X + MI355X)" \
+              --unit "${unit[@]}" ${e2e[@]:+--e2e "${e2e[@]}"} >> "$GITHUB_STEP_SUMMARY"
           else
             echo "No unit coverage artifact found; skipping combined summary." >> "$GITHUB_STEP_SUMMARY"
           fi

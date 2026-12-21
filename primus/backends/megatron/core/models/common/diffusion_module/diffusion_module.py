@@ -100,6 +100,10 @@ class DiffusionModule(MegatronModule):
         backend, we set the other two to 0. If the user chooses local, we set
         all 3 TE env variables to 0.
 
+        On ROCm, the ``megatron.attention_backend.rocm_safe`` patch replaces this
+        method (as it does Megatron's) so the selected backend overrides the
+        image's baked ``NVTE_*_ATTN`` values instead of raising.
+
         Reference:
             LanguageModule._set_attention_backend() in Megatron-LM
         """

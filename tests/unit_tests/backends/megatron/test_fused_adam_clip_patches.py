@@ -12,9 +12,12 @@ from primus.backends.megatron.patches.te_patches.fused_adam_clip_patches import 
     _chained_step_with_device_clip,
     _clip_coeff,
     _copy_model_grads_to_decoupled,
+    _defer_expert_grad_scaling,
     _deferred_passthrough_reduce_max,
     _get_decoupled_grads_for_grad_norm,
     _get_grad_norm_tensor,
+    _grad_prescale,
+    _load_extension,
     _prepare_bf16_writeback,
     _uses_static_bf16_unity_scale,
 )
@@ -157,13 +160,14 @@ def test_deferred_reduce_max_takes_megatron_019_group():
     assert _deferred_passthrough_reduce_max(None, group=None) is None
 
 
-def _chained_optimizer(skip_threshold=float("inf"), grouped=False):
+def _chained_optimizer(skip_threshold=float("inf"), grouped=False, store_param_remainders=False):
     class FakeAdam:
         pass
 
     class FakeChildOptimizer:
         def __init__(self):
             self.optimizer = FakeAdam()
+            self.optimizer.store_param_remainders = store_param_remainders
             self.config = type("Config", (), {"clip_grad": 1.0, "grad_norm_skip_threshold": skip_threshold})()
 
         def get_parameters(self):
@@ -208,6 +212,17 @@ def test_chained_step_rejects_separate_grad_norm_group(monkeypatch):
     optimizer, adam_type = _chained_optimizer(grouped=True)
 
     with pytest.raises(RuntimeError, match="separate grad-norm group"):
+        _chained_step_with_device_clip(optimizer, adam_type)
+
+
+def test_chained_step_rejects_param_remainders(monkeypatch):
+    monkeypatch.setattr(
+        "primus.backends.megatron.patches.te_patches.fused_adam_clip_patches._get_grad_norm_tensor",
+        lambda optimizer: torch.tensor([3.0]),
+    )
+    optimizer, adam_type = _chained_optimizer(store_param_remainders=True)
+
+    with pytest.raises(RuntimeError, match="PRIMUS_FUSED_ADAM_MCORE_MASTER=1"):
         _chained_step_with_device_clip(optimizer, adam_type)
 
 
@@ -363,3 +378,206 @@ def test_prepare_bf16_writeback_maps_master_to_param_buffer(monkeypatch):
     destination = optimizer.optimizer._primus_bf16_writeback_by_param_ptr[main_param.data_ptr()]
     assert destination.data_ptr() == param_buffer[2:6].data_ptr()
     assert optimizer._primus_bf16_writeback_active
+
+
+def _grad_buffer(factor, params):
+    bucket = type("Bucket", (), {"gradient_scaling_factor": factor})()
+    return type("Buffer", (), {"gradient_scaling_factor": factor, "buckets": [bucket], "params": params})()
+
+
+def _model_optimizer(params):
+    return type(
+        "FakeDistributedOptimizer",
+        (),
+        {"model_float16_groups": [params], "model_fp32_groups": []},
+    )()
+
+
+def test_defer_expert_grad_scaling_moves_factor_to_params():
+    expert = torch.nn.Parameter(torch.zeros(2))
+    unscaled = torch.nn.Parameter(torch.zeros(2))
+    scaled_buffer = _grad_buffer(0.25, [expert])
+    unity_buffer = _grad_buffer(1.0, [unscaled])
+    ddp = type("FakeDDP", (), {"expert_parallel_buffers": [scaled_buffer, unity_buffer]})()
+
+    _defer_expert_grad_scaling(ddp)
+
+    assert scaled_buffer.gradient_scaling_factor == 1.0
+    assert scaled_buffer.buckets[0].gradient_scaling_factor == 1.0
+    assert expert._primus_deferred_grad_scale == 0.25
+    assert not hasattr(unscaled, "_primus_deferred_grad_scale")
+
+
+def test_grad_prescale_reads_deferred_factor(monkeypatch):
+    expert = torch.nn.Parameter(torch.zeros(2))
+    expert._primus_deferred_grad_scale = 0.25
+    dense = torch.nn.Parameter(torch.zeros(2))
+
+    assert _grad_prescale(_model_optimizer([expert])) == 1.0
+    monkeypatch.setenv("PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE", "1")
+    assert _grad_prescale(_model_optimizer([expert])) == 0.25
+    assert _grad_prescale(_model_optimizer([dense])) == 1.0
+    with pytest.raises(RuntimeError, match="several deferred gradient scales"):
+        _grad_prescale(_model_optimizer([expert, dense]))
+
+
+def test_grad_norm_weights_deferred_expert_scale(monkeypatch):
+    from megatron.core.optimizer import clip_grads
+
+    monkeypatch.setenv("PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE", "1")
+    expert = torch.nn.Parameter(torch.zeros(2))
+    expert._primus_deferred_grad_scale = 0.25
+
+    class FakeChild:
+        def __init__(self, params, grad):
+            self.model_float16_groups = [params]
+            self.model_fp32_groups = []
+            self.grad = grad
+
+        def get_grads_for_grad_norm(self):
+            return [self.grad]
+
+    dense_child = FakeChild([torch.nn.Parameter(torch.zeros(2))], torch.tensor([3.0, 0.0]))
+    expert_child = FakeChild([expert], torch.tensor([0.0, 16.0]))
+    chained = type(
+        "FakeChained",
+        (),
+        {
+            "chained_optimizers": [dense_child, expert_child],
+            "get_grad_stats_parallel_group": lambda self: None,
+        },
+    )()
+    monkeypatch.setattr(
+        clip_grads,
+        "multi_tensor_applier",
+        lambda impl, overflow, tensor_lists, per_parameter: (
+            torch.linalg.vector_norm(torch.cat(tensor_lists[0])).reshape(1),
+            None,
+        ),
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda value, op, group: None)
+
+    # sqrt(3^2 + (16 / 4)^2)
+    assert torch.allclose(_get_grad_norm_tensor(chained), torch.tensor([5.0]))
+
+
+def test_chained_step_forwards_deferred_scale_to_each_adam(monkeypatch):
+    monkeypatch.setenv("PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE", "1")
+    monkeypatch.setattr(
+        "primus.backends.megatron.patches.te_patches.fused_adam_clip_patches._get_grad_norm_tensor",
+        lambda optimizer: torch.tensor([3.0]),
+    )
+    optimizer, adam_type = _chained_optimizer()
+    child = optimizer.chained_optimizers[0]
+    expert = torch.nn.Parameter(torch.zeros(2))
+    expert._primus_deferred_grad_scale = 0.25
+    child.model_float16_groups = [[expert]]
+    child.model_fp32_groups = []
+
+    _chained_step_with_device_clip(optimizer, adam_type)
+
+    assert child.optimizer._primus_grad_prescale == 0.25
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernel_grad_prescale_matches_prescaled_grad():
+    extension = _load_extension()
+    torch.manual_seed(0)
+    n = 4099
+    grad = torch.randn(n, device="cuda")
+    param = torch.randn(n, device="cuda")
+    exp_avg = torch.randn(n, device="cuda").abs() * 1e-3
+    exp_avg_sq = torch.randn(n, device="cuda").abs() * 1e-6
+    norm = torch.tensor([2.0], device="cuda")
+
+    def step(g, prescale):
+        tensors = [g.clone(), param.clone(), exp_avg.clone(), exp_avg_sq.clone()]
+        metadata = _build_metadata(1024, [[t] for t in tensors])
+        extension.fused_adam_clip(
+            *metadata[:5], 1024, 1e-3, 0.9, 0.95, 1e-8, 3, 1, 1, 0.1, *metadata[5:], norm, 1.0, prescale
+        )
+        return tensors[1:]
+
+    for got, want in zip(step(grad, 0.25), step(grad * 0.25, 1.0)):
+        torch.testing.assert_close(got, want, rtol=1e-6, atol=1e-7)
+
+
+_ADAM = dict(lr=3e-4, beta1=0.9, beta2=0.95, eps=1e-8, step=7, mode=1, bias_correction=1, weight_decay=0.1)
+
+
+def _four_list_state(sizes, seed):
+    """BF16 grads and moments with FP32 params (TE's four-list path) for tensors of ``sizes``."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    lists = [[], [], [], []]
+    for n in sizes:
+        lists[0].append((1e-3 * torch.randn(n, generator=g)).to("cuda", torch.bfloat16))
+        lists[1].append((0.02 * torch.randn(n, generator=g)).cuda())
+        lists[2].append((1e-4 * torch.randn(n, generator=g)).to("cuda", torch.bfloat16))
+        lists[3].append((1e-8 * torch.rand(n, generator=g)).to("cuda", torch.bfloat16))
+    return lists
+
+
+def _te_step(lists):
+    # transformer_engine_torch is importable only once transformer_engine.pytorch has loaded it
+    pytest.importorskip("transformer_engine.pytorch")
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.optimizers import multi_tensor_applier
+
+    noop = torch.zeros(1, dtype=torch.int, device="cuda")
+    a = _ADAM
+    multi_tensor_applier(
+        tex.multi_tensor_adam, noop, lists, a["lr"], a["beta1"], a["beta2"], a["eps"], a["step"], a["mode"],
+        a["bias_correction"], a["weight_decay"],
+    )  # fmt: skip
+
+
+def _fused_step(lists, grad_norm, max_norm=1.0, chunk_size=2048 * 32):
+    metadata = _build_metadata(chunk_size, lists)
+    a = _ADAM
+    _load_extension().fused_adam_clip(
+        *metadata[:5], chunk_size, a["lr"], a["beta1"], a["beta2"], a["eps"], a["step"], a["mode"],
+        a["bias_correction"], a["weight_decay"], *metadata[5:],
+        torch.tensor([grad_norm], dtype=torch.float32, device="cuda"), max_norm, 1.0,
+    )  # fmt: skip
+
+
+def _clone(lists):
+    return [[t.clone() for t in tensors] for tensors in lists]
+
+
+def _assert_same_bits(ref, got):
+    for name, r, g in zip(("grad", "param", "exp_avg", "exp_avg_sq"), ref, got):
+        for i, (a, b) in enumerate(zip(r, g)):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"{name}[{i}] differs"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernel_matches_te_without_clipping():
+    """A norm below max_norm: coefficient 1, so every output must equal TE's ``multi_tensor_adam`` bit for bit;
+    sizes cover the 8-wide vector path, its tail and a tensor over one chunk."""
+    ref = _four_list_state([8, 13, 4096 + 5, 2048 * 32 + 24], seed=0)
+    got = _clone(ref)
+    _te_step(ref)
+    _fused_step(got, grad_norm=0.5)
+    _assert_same_bits(ref, got)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernel_matches_te_on_misaligned_shards():
+    """Distributed-optimizer shards are views at any element offset of a flat buffer: views 1 and 3 elements in
+    (2 and 6 bytes past a 16-byte boundary for BF16, 4 and 12 for FP32) must still match TE's
+    ``multi_tensor_adam`` bit for bit."""
+    sizes = [4096 + 7, 2048 * 32 + 3]
+    full = _four_list_state([n + 3 for n in sizes], seed=2)
+    ref = _clone(full)
+    got = _clone(full)
+
+    def views(lists, offset):
+        return [[t[offset : offset + n] for t, n in zip(tensors, sizes)] for tensors in lists]
+
+    for offset in (1, 3):
+        ref_v, got_v = views(ref, offset), views(got, offset)
+        assert all(t.data_ptr() % 16 for tensors in got_v for t in tensors)
+        _te_step(ref_v)
+        _fused_step(got_v, grad_norm=0.5)
+    _assert_same_bits(ref, got)

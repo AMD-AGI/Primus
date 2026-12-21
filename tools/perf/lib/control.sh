@@ -329,6 +329,8 @@ perf_batch_has_diffusion() {
 perf_batch_has_framework() {
     local f
     for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
+        # An MLPerf recipe's YAML runs in the recipe's own container (lib/mlperf.sh).
+        [ -n "$(perf_mlperf_benchmark "$f")" ] && continue
         [ "$(yq -r '.modules.pre_trainer.framework // .modules.post_trainer.framework // ""' "$f" 2>/dev/null)" = "$1" ] &&
             return 0
     done
@@ -400,6 +402,156 @@ perf_ensure_diffusion_cache() {
     free=$(timeout -k 5 10 df -Ph "$PERF_DIFFUSION_CACHE" 2>/dev/null | awk 'NR == 2 { print $4 }')
     PERF_DIFFUSION_CACHE_CHECK="$PERF_DIFFUSION_CACHE (${free:-?} free; $PERF_DIFFUSION_MOUNT)"
     perf_log "[INFO] Diffusion model cache: $PERF_DIFFUSION_CACHE_CHECK"
+}
+
+# ---------------------------------------------------------------------------
+# AutoModel checkout
+#
+# The automodel backend's prepare hook installs AutoModel into each run's
+# container from the third_party/Automodel submodule (images ship none, or
+# another commit), and stops the run when the checkout is missing. Every
+# automodel run of a batch would then fail the same way, so a missing checkout
+# refuses the batch instead. AUTOMODEL_PATH / BACKEND_PATH (another
+# checkout), AUTOMODEL_REINSTALL=0 or PRIMUS_SKIP_PIP=1 (keep the image's copy)
+# in the run's environment take the install out of the submodule's hands, and
+# skip the check.
+# ---------------------------------------------------------------------------
+
+PERF_AUTOMODEL_SUBMODULE="third_party/Automodel"
+
+# The value of variable $1 in the run's environment: EXTRA_ENV's (exported by
+# check_batch_inputs), or in direct mode this shell's. Returns 1 when the run
+# does not get it.
+perf_run_env_value() {
+    perf_extra_env_sets "$1" || ! perf_uses_containers || return 1
+    [ -n "${!1+x}" ] || return 1
+    printf '%s' "${!1}"
+}
+
+perf_check_automodel_checkout() {
+    local value
+    perf_batch_has_framework automodel || return 0
+    value=$(perf_run_env_value AUTOMODEL_PATH) && [ -n "$value" ] && return 0
+    value=$(perf_run_env_value BACKEND_PATH) && [ -n "$value" ] && return 0
+    [ "$(perf_run_env_value AUTOMODEL_REINSTALL)" = 0 ] && return 0
+    [ "$(perf_run_env_value PRIMUS_SKIP_PIP)" = 1 ] && return 0
+    [ -f "$PRIMUS_PATH/$PERF_AUTOMODEL_SUBMODULE/pyproject.toml" ] && return 0
+    echo "[ERROR] the automodel configs install AutoModel from $PERF_AUTOMODEL_SUBMODULE, which is not checked out:" >&2
+    echo "            git -C $PRIMUS_PATH submodule update --init $PERF_AUTOMODEL_SUBMODULE" >&2
+    echo "        (EXTRA_ENV=\"AUTOMODEL_REINSTALL=0\" uses an AutoModel the image already has instead.)" >&2
+    return 1
+}
+
+# The Hugging Face downloads of the automodel runs. A config's model
+# (pretrained_model_name_or_path) is downloaded into $DATA_PATH/huggingface/hub:
+# its JSON files when the backend initialises it randomly (the
+# automodel.models.config_only_download patch), the whole repository -- 54 to
+# 118 GB with the weights and encoders -- otherwise. At the end of the batch
+# (also an interrupted one) the runner removes the repositories that were not
+# in that cache before the batch, so none of it stays behind; a cache you
+# filled yourself is left alone. AUTOMODEL_KEEP_HF_CACHE=1 keeps them. They
+# belong to the container's root, so the removal (lib/hf_cache_prune.py) runs
+# in a container. A cache that the run's environment moves (HF_HOME,
+# HF_HUB_CACHE) is not touched. A repository that was absent at the start and
+# that another job on the same DATA_PATH downloaded meanwhile is removed too,
+# and that job downloads it again.
+AUTOMODEL_KEEP_HF_CACHE="${AUTOMODEL_KEEP_HF_CACHE:-0}"
+PERF_AUTOMODEL_HF_HUB=""
+PERF_AUTOMODEL_HF_REPOS=()
+PERF_AUTOMODEL_HF_PRUNE=()
+PERF_AUTOMODEL_HF_TEXT=""
+
+# The Hub ids of the batch's automodel models, one per line: the config's
+# model.pretrained_model_name_or_path, else its model preset's. Local paths
+# are left out.
+perf_automodel_model_ids() {
+    local f train_module id preset
+    for f in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
+        [ -n "$(perf_mlperf_benchmark "$f")" ] && continue
+        train_module=$(detect_train_module "$f")
+        [ "$(yq_or_na ".modules.$train_module.framework" "$f")" = automodel ] || continue
+        id=$(perf_config_value ".modules.$train_module.overrides.model.pretrained_model_name_or_path" "$f")
+        if [ "$id" = N/A ]; then
+            preset="$PRIMUS_PATH/primus/configs/models/automodel/$(yq_or_na ".modules.$train_module.model" "$f")"
+            [ -f "$preset" ] && id=$(yq_or_na '.model.pretrained_model_name_or_path' "$preset")
+        fi
+        [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$ ]] && echo "$id"
+    done | sort -u
+}
+
+# Sets PERF_AUTOMODEL_HF_HUB (the cache the containers use),
+# PERF_AUTOMODEL_HF_REPOS (the folder each model gets there) and
+# PERF_AUTOMODEL_HF_TEXT. No side effects.
+perf_automodel_hf_prepare() {
+    local id data name
+    PERF_AUTOMODEL_HF_HUB=""
+    PERF_AUTOMODEL_HF_REPOS=()
+    PERF_AUTOMODEL_HF_TEXT="not used (no automodel config in this batch)"
+    perf_batch_has_framework automodel || return 0
+    if [ "$AUTOMODEL_KEEP_HF_CACHE" = 1 ]; then
+        PERF_AUTOMODEL_HF_TEXT="kept (AUTOMODEL_KEEP_HF_CACHE=1)"
+        return 0
+    fi
+    for name in HF_HOME HF_HUB_CACHE; do
+        if perf_run_env_value "$name" >/dev/null; then
+            PERF_AUTOMODEL_HF_TEXT="kept (the run's environment sets $name)"
+            return 0
+        fi
+    done
+    data="$PERF_DATA_PATH"
+    [ -n "$data" ] || data=$(perf_extra_env_data_path) || data="$PRIMUS_PATH/data"
+    PERF_AUTOMODEL_HF_HUB="${data%/}/huggingface/hub"
+    while IFS= read -r id; do
+        [ -n "$id" ] && PERF_AUTOMODEL_HF_REPOS+=( "models--${id//\//--}" )
+    done < <(perf_automodel_model_ids)
+    PERF_AUTOMODEL_HF_TEXT="the ones the batch downloads are removed at its end, from $PERF_AUTOMODEL_HF_HUB (AUTOMODEL_KEEP_HF_CACHE=1 keeps them)"
+}
+
+# Before the first run: which of those folders the batch will download, i.e.
+# the ones the cache does not hold yet.
+perf_automodel_hf_record() {
+    local repo
+    PERF_AUTOMODEL_HF_PRUNE=()
+    for repo in ${PERF_AUTOMODEL_HF_REPOS[@]+"${PERF_AUTOMODEL_HF_REPOS[@]}"}; do
+        [ -e "$PERF_AUTOMODEL_HF_HUB/$repo" ] || PERF_AUTOMODEL_HF_PRUNE+=( "$repo" )
+    done
+}
+
+# At the end of the batch: remove what it downloaded. A removal that failed or
+# was cut short keeps its list, and the next call (the interrupt handler's)
+# runs it again in full: the prune finds a repository's shared files from their
+# .refs, also once its folder is gone. <seconds> bounds the removal (default
+# 600); the interrupt handler, where Ctrl+C no longer stops it, passes less.
+PERF_AUTOMODEL_HF_RETRY=0
+
+perf_automodel_hf_cleanup() {
+    local limit="${1:-600}" repo present=() script out rc=0
+    for repo in ${PERF_AUTOMODEL_HF_PRUNE[@]+"${PERF_AUTOMODEL_HF_PRUNE[@]}"}; do
+        if [ "$PERF_AUTOMODEL_HF_RETRY" = 1 ] || [ -e "$PERF_AUTOMODEL_HF_HUB/$repo" ]; then
+            present+=( "$repo" )
+        fi
+    done
+    [ "${#present[@]}" -gt 0 ] || return 0
+    script="$(dirname "${BASH_SOURCE[0]}")/hf_cache_prune.py"
+    perf_log "[INFO] automodel: removing the Hugging Face downloads of this batch from $PERF_AUTOMODEL_HF_HUB: ${present[*]}"
+    # Until it has succeeded: an interrupt here runs this again from the handler.
+    PERF_AUTOMODEL_HF_PRUNE=( "${present[@]}" )
+    PERF_AUTOMODEL_HF_RETRY=1
+    if perf_uses_containers; then
+        out=$(timeout -k 10 "$limit" docker run --rm -i --label "${PERF_LABEL_KEY}=${PERF_LABEL_VALUE}" \
+            --entrypoint python3 -v "$PERF_AUTOMODEL_HF_HUB:$PERF_AUTOMODEL_HF_HUB" "$DOCKER_IMAGE" \
+            - "$PERF_AUTOMODEL_HF_HUB" "${present[@]}" < "$script" 2>&1) || rc=$?
+    else
+        out=$(timeout -k 10 "$limit" python3 "$script" "$PERF_AUTOMODEL_HF_HUB" "${present[@]}" 2>&1) || rc=$?
+    fi
+    # shellcheck disable=SC2001  # indents every line of a multi-line value
+    sed 's/^/        /' <<< "$out" | perf_log_stream
+    if [ "$rc" = 0 ]; then
+        PERF_AUTOMODEL_HF_PRUNE=()
+        PERF_AUTOMODEL_HF_RETRY=0
+    else
+        perf_log "[WARN] automodel: the Hugging Face downloads were not all removed (exit $rc); they stay in $PERF_AUTOMODEL_HF_HUB."
+    fi
 }
 
 # Make sure every node has the image before the first run. Without this the
@@ -683,6 +835,7 @@ perf_preflight() {
     perf_log "[INFO] Pre-run checks: DATA_PATH, image, leftover containers, GPU memory, NCCL interface."
     perf_ensure_data_path || return 1
     perf_ensure_diffusion_cache || return 1
+    perf_automodel_hf_record
     if ! perf_ensure_image; then
         perf_log "[ERROR] the image check failed (see above)."
         return 1
@@ -705,7 +858,9 @@ perf_preflight() {
 # otherwise "<category>: <detail>" with category timeout, idle, fail_pattern,
 # signal or exit). When the run exits non-zero on its own and PERF_REASON_FN
 # names a function, that function gets the log path and may print a more
-# specific reason (diffusion_dlrm lists its failed steps this way).
+# specific reason (diffusion_dlrm lists its failed steps this way). When
+# PERF_SECTION_FN names a function, what it prints for the log goes between the
+# run output and the footer (the mlperf backend's MLPerf log, lib/mlperf.sh).
 # ---------------------------------------------------------------------------
 
 RUN_PID=""
@@ -714,6 +869,7 @@ CURRENT_RESULT_FILE=""
 CURRENT_RUN_START=0
 FAIL_PATTERN="${FAIL_PATTERN:-}"
 PERF_REASON_FN=""
+PERF_SECTION_FN=""
 
 perf_exit_reason() {
     local code="$1" sig
@@ -836,9 +992,13 @@ perf_launch_with_watchdog() {
     kill -TERM -- "-$group" 2>/dev/null
     RUN_PID=""
 
-    local section=""
+    local section="" extra=""
     if [ "$RUN_FAILURE_REASON" != "none" ]; then
         section=$(perf_failing_rank_section "$result_file" "$start")
+    fi
+    if [ -n "${PERF_SECTION_FN:-}" ]; then
+        extra=$("$PERF_SECTION_FN" "$result_file" 2>/dev/null)
+        [ -n "$extra" ] && section="${section:+$section$'\n\n'}$extra"
     fi
     print_per_run_footer "$result_file" "$RUN_EXIT_CODE" "$RUN_ELAPSED" "$RUN_FAILURE_REASON" "$section"
     CURRENT_RESULT_FILE=""
@@ -1038,6 +1198,13 @@ perf_on_interrupt() {
     if [ "${PERF_DD_ACTIVE:-0}" = 1 ] && declare -F perf_dd_finalize >/dev/null; then
         perf_dd_finalize "${PERF_DD_LOG:-}"
     fi
+    # The automodel runs' Hugging Face downloads (Ctrl+C is ignored from here on).
+    perf_automodel_hf_cleanup 180
+    # The same for an MLPerf trial's root-owned files (lib/mlperf.sh).
+    if [ -n "${PERF_MLPERF_ACTIVE:-}" ] && declare -F perf_mlperf_finalize >/dev/null; then
+        # shellcheck disable=SC2086  # "<config> <start>": two arguments
+        perf_mlperf_finalize "${CURRENT_RESULT_FILE:-/dev/null}" $PERF_MLPERF_ACTIVE
+    fi
 
     {
         echo ""
@@ -1074,6 +1241,9 @@ perf_print_plan() {
         prepare_config "$config_file"
         echo "[$n/${#CONFIG_FILES[@]}] ${FRAMEWORK}/${TRAIN_SUITE:-?} ${config_name} [${config_hash}]"
         echo "      MBS=${MBS} GBS=${GBS} seq=${SEQ_LEN} steps=${STEPS} reps=${NUM_REPS}"
+        if [ "$FRAMEWORK" = "$PERF_MLPERF_BACKEND" ]; then
+            echo "      $(perf_mlperf_dgxsystem "$MODEL"), seed $MLPERF_SEED, data $(perf_mlperf_data_dirs "$MODEL"); $(perf_mlperf_limits_text)"
+        fi
         if build_launch_argv "$config_file" "$FRAMEWORK" "$TRAIN_SUITE" 2>/dev/null; then
             echo "      log: $(run_log_name 1)"
             echo "      cmd: $(perf_display_argv "${LAUNCH_ARGV[@]}")"

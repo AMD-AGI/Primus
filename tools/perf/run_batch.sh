@@ -5,7 +5,7 @@
 #
 # Purpose:
 #   Run a batch of Primus training benchmarks (Megatron, Megatron Bridge,
-#   TorchTitan, MaxText, MaxDiffusion, diffusion, recommendation), and optionally the DLRM
+#   TorchTitan, MaxText, MaxDiffusion, diffusion, recommendation, automodel), and optionally the DLRM
 #   benchmarks of diffusion_bench/, and collect the results in a single
 #   directory with enough metadata that a reviewer can reproduce or audit each
 #   run from the logs alone.
@@ -55,6 +55,17 @@
 #   generates the data for the run's length once, under
 #   $DATA_PATH/dlrm_v4_synthetic (11 GB for 200 steps of 8 x 1024 samples), and
 #   later runs reuse it. TRAIN_STEPS is not applied.
+#
+# AutoModel (BACKEND=...,automodel, single node only):
+#   FLUX.1-schnell and Wan T2V pretraining on synthetic data through AutoModel's
+#   diffusion recipe, from the catalog's examples/automodel/configs/MI355X/
+#   diffusion/*.yaml. Each run installs the third_party/Automodel submodule into
+#   its container, so the submodule must be checked out (the batch refuses
+#   otherwise). The models' Hugging Face config files are downloaded into
+#   $DATA_PATH/huggingface/hub (the backend skips the weights of a model it
+#   initialises randomly); what the batch downloaded is removed at its end.
+#   TRAIN_STEPS is not applied.
+#   AUTOMODEL_KEEP_HF_CACHE=1     keep those downloads for the next batch
 #
 # Diffusion and DLRM (BACKEND=...,diffusion_dlrm, catalog mode only):
 #   Not a catalog backend. Adding it to BACKEND runs diffusion_bench/
@@ -147,6 +158,7 @@
 #   maxtext                    : --steps N
 #   maxdiffusion               : --max_train_steps N  (NOT --steps; ignored if used)
 #   recommendation             : none; TRAIN_STEPS is not applied
+#   automodel                  : none; TRAIN_STEPS is not applied
 #
 # Per-config behaviour:
 #   The script runs each config NUM_REPS times (default 1). For every run it
@@ -277,6 +289,8 @@ source "$SCRIPT_DIR/lib/run.sh"
 source "$SCRIPT_DIR/lib/control.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/lib/diffusion_dlrm.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/lib/mlperf.sh"
 
 # Absolute from here on. The batch later does `cd "$PRIMUS_PATH"`, so a
 # relative RESULT_DIR would put the summary and the per-run logs in two
@@ -329,7 +343,7 @@ shopt -s nullglob
 # directory of YAMLs (CONFIG_DIR). EXTRA_ENV, missing paths and duplicates are
 # all reported here, before anything launches.
 if ! check_batch_inputs || ! perf_check_run_limits || ! perf_prepare_data_path || ! perf_prepare_diffusion_cache ||
-    ! perf_dd_prepare; then
+    ! perf_check_automodel_checkout || ! perf_automodel_hf_prepare || ! perf_dd_prepare || ! perf_mlperf_prepare; then
     exit "$PERF_EXIT_REFUSED"
 fi
 
@@ -342,6 +356,12 @@ build_launch_argv() {
     local framework="$2"
     local suite="$3"
     local label_args=() framework_args=()
+
+    # An MLPerf benchmark runs through its recipe's launcher (lib/mlperf.sh).
+    if [ "$framework" = "$PERF_MLPERF_BACKEND" ]; then
+        perf_mlperf_launch_argv "$config_file" "${4:-1}"
+        return 0
+    fi
 
     if [ -z "$suite" ]; then
         echo "[ERROR] no modules.pre_trainer or modules.post_trainer found in: $config_file" >&2
@@ -434,6 +454,9 @@ perf_write_batch_snapshots "$RESULT_DIR" "$BATCH_TS" "${DOCKER_IMAGE:-}"
     if [ -n "$PERF_DIFFUSION_CACHE" ]; then
         echo "# Diffusion HF : $PERF_DIFFUSION_CACHE_CHECK"
     fi
+    if perf_batch_has_framework automodel; then
+        echo "# AutoModel HF : $PERF_AUTOMODEL_HF_TEXT"
+    fi
     if perf_uses_containers; then
         echo "# Label        : ${PERF_LABEL_KEY}=${PERF_LABEL_VALUE}"
     fi
@@ -448,6 +471,7 @@ perf_write_batch_snapshots "$RESULT_DIR" "$BATCH_TS" "${DOCKER_IMAGE:-}"
     if [ "$PERF_DD_RUNS" -gt 0 ]; then
         perf_dd_config_lines
     fi
+    perf_mlperf_config_lines
     echo "################################################################################"
     echo ""
 } | tee -a "$SUMMARY_FILE"
@@ -500,12 +524,32 @@ for config_file in ${CONFIG_FILES[@]+"${CONFIG_FILES[@]}"}; do
             | tee -a "$SUMMARY_FILE"
         echo "                    -> $result_file" | tee -a "$SUMMARY_FILE"
 
-        print_per_run_banner "$result_file" "$config_file" "$config_name" "$config_hash" \
-            "$FRAMEWORK" "$MODEL" "$MBS" "$GBS" "$SEQ_LEN" "$STEPS" "$rep" "$NUM_REPS" \
-            "$launcher_cmd" "$MODULE" "$TRAIN_SUITE"
+        if [ "$FRAMEWORK" = "$PERF_MLPERF_BACKEND" ]; then
+            # Each repetition is one trial with a results folder of its own.
+            build_launch_argv "$config_file" "$FRAMEWORK" "$TRAIN_SUITE" "$rep"
+            launcher_cmd=$(perf_display_argv "${LAUNCH_ARGV[@]}")
+            PERF_RUN_LIMITS_TEXT="$(perf_mlperf_limits_text)" \
+                print_per_run_banner "$result_file" "$config_file" "$config_name" "$config_hash" \
+                "$FRAMEWORK" "$MODEL" "$MBS" "$GBS" "$SEQ_LEN" "$STEPS" "$rep" "$NUM_REPS" \
+                "$launcher_cmd" "$MODULE" "$TRAIN_SUITE"
+            RUNS_STARTED=$((RUNS_STARTED + 1))
+            PERF_MLPERF_LOGDIR=$(perf_mlperf_logdir "$rep")
+            mlperf_start=$(date +%s)
+            # For the interrupt handler: <config> <start> (lib/control.sh).
+            PERF_MLPERF_ACTIVE="$config_file $mlperf_start"
+            MAX_RUN_SECONDS=$MLPERF_MAX_RUN_SECONDS MAX_IDLE_SECONDS=$MLPERF_MAX_IDLE_SECONDS \
+                PERF_REASON_FN=perf_mlperf_failure_reason PERF_SECTION_FN=perf_mlperf_section \
+                perf_launch_with_watchdog "$result_file" "$(( $(wc -l < "$result_file") + 1 ))"
+            perf_mlperf_finalize "$result_file" "$config_file" "$mlperf_start"
+            PERF_MLPERF_ACTIVE=""
+        else
+            print_per_run_banner "$result_file" "$config_file" "$config_name" "$config_hash" \
+                "$FRAMEWORK" "$MODEL" "$MBS" "$GBS" "$SEQ_LEN" "$STEPS" "$rep" "$NUM_REPS" \
+                "$launcher_cmd" "$MODULE" "$TRAIN_SUITE"
 
-        RUNS_STARTED=$((RUNS_STARTED + 1))
-        perf_launch_with_watchdog "$result_file" "$(( $(wc -l < "$result_file") + 1 ))"
+            RUNS_STARTED=$((RUNS_STARTED + 1))
+            perf_launch_with_watchdog "$result_file" "$(( $(wc -l < "$result_file") + 1 ))"
+        fi
 
         if [ "$RUN_FAILURE_REASON" != "none" ]; then
             RUNS_FAILED=$((RUNS_FAILED + 1))
@@ -571,6 +615,9 @@ if [ "$PERF_DD_RUNS" -gt 0 ]; then
         perf_dd_report_steps "$result_file"
     done
 fi
+
+# What the automodel runs downloaded into the Hugging Face cache (lib/control.sh).
+perf_automodel_hf_cleanup
 
 BATCH_END=$(date '+%Y-%m-%d %H:%M:%S %Z')
 BATCH_END_TS=$(date +%s)

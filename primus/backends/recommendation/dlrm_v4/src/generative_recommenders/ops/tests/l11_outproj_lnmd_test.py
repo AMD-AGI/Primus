@@ -32,13 +32,16 @@ import contextlib
 import io
 import os
 import re
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Optional, Tuple
 from unittest import mock
 
 import torch
 
+from generative_recommenders.ops import blas_solution_pins as pins
 from generative_recommenders.ops.hip import l11_outproj_lnmd as l11
 
 E4, E5, BF, F32, F64, I16 = (
@@ -229,6 +232,19 @@ def bits_ne(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return a.contiguous().view(I16) != b.contiguous().view(I16)
 
 
+def inorder_dgrad_solution() -> Optional[int]:
+    """The running stack's in-order FP8 dgrad solution: blas_solution_pins' preproc_l2_dgrad_fp8 row (K summed in order,
+    data-parallel grid, the order L11's dy follows) of the table whose validators match this process, or None (no
+    table for this stack, or one without ScaledGemm rows: ROCm 7.2). Read from the tables; nothing is enabled."""
+    import torch.cuda.tunable as tunable
+
+    live = dict(tunable.get_validators())
+    for st in pins._STACKS:
+        if all(live.get(k) == v for k, v in st.env.items()):
+            return next((p.solution for p in st.scaled_mm_pins if p.name == "preproc_l2_dgrad_fp8"), None)
+    return None
+
+
 def bits_ne_real(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """bit mismatches that are not NaN-vs-NaN (a NaN's sign/payload is not compared)."""
     both_nan = torch.isnan(a.float()) & torch.isnan(b.float())
@@ -312,7 +328,16 @@ def compare_case(case: Case, with_dy_debug: bool = True) -> Dict[str, object]:
     if with_dy_debug:
         dy_l = l11.dy_debug(case.G8, case.W8, case.sa, case.sb)
         m_dy = bits_ne(dy_l, dy_h)
-        res.update(dy_dp=int(m_dy[:tail].sum()), dy_tail=int(m_dy[tail:].sum()))
+        res.update(dy_dp=int(m_dy[:tail].sum()), dy_tail=int(m_dy[tail:].sum()),
+                   dy_dp_real=int(bits_ne_real(dy_l[:tail], dy_h[:tail]).sum()))
+        # the stack's in-order pin solution on the same operands (blas_solution_pins; None: no table / no pin)
+        sol = inorder_dgrad_solution()
+        if sol is not None:
+            pin = pins.ScaledMmPin("l11_dy_inorder", E5, E4, BF, case.G8.shape[1], case.W8.shape[0], sol, 1, 1 << 30)
+            dy_p = pins._run_scaled_mm_pin(pin, case.G8, case.W8.t(), case.sa, case.sb)
+            res.update(dy_inorder_solution=sol,
+                       dy_ne_inorder=-1 if dy_p is None else int(bits_ne_real(dy_l, dy_p).sum()))  # all rows
+            del dy_p
         rows_bad = torch.nonzero(m_dy.any(dim=1)).flatten()
         res["dy_first_mismatch_row"] = int(rows_bad[0]) if rows_bad.numel() else None
         del m_dy, rows_bad
@@ -494,6 +519,57 @@ class L11CpuTest(unittest.TestCase):
         self.assertEqual((got["vgpr"], got["e5_vgpr"], got["e5_vgpr_spill"], got["e5_scratch"]), (251, 255, 0, 0))
         with self.assertRaisesRegex(RuntimeError, "spill"):
             l11.check_resources([dict(both[0], **{"VGPRs Spill": "1"}), both[1]])
+
+    def test_spill_falls_back_to_the_sink_flags(self) -> None:
+        # rocm/primus:v26.10's clang spills the E5 instantiation with _FLAGS: build() rebuilds once with
+        # SPILL_FALLBACK_FLAGS (the same gate again) instead of latching L11 off; a clean build never adds them
+        def remarks(spill: int) -> str:
+            lines = []
+            for e5, vgpr in ((0, 245), (1, 256)):
+                name = f"_Z20l11_outproj_lnmd_bwdILi1ELi2ELi0ELi0ELi1ELi2ELi1ELi0ELi{e5}EEv8L11CArgs"
+                for key, value in (("Function Name", name), ("VGPRs", vgpr), ("TotalSGPRs", 106),
+                                   ("VGPRs Spill", spill if e5 else 0), ("SGPRs Spill", 20),
+                                   ("ScratchSize [bytes/lane]", 16 if (e5 and spill) else 0),
+                                   ("LDS Size [bytes/block]", 98304)):
+                    lines.append(f"remark: l11.cu:1:1: {key}: {value} [-Rpass-analysis=kernel-resource-usage]")
+            return "\n".join(lines)
+
+        def run_with(spilling_default: bool, cache: Optional[str] = None):
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"so")
+                sink = "-sink-insts-to-avoid-spills" in cmd
+                return SimpleNamespace(returncode=0, stdout="", stderr=remarks(3 if spilling_default and not sink else 0))
+            with tempfile.TemporaryDirectory() as d, \
+                    mock.patch.dict(os.environ, {l11.KNOB + "_CACHE": cache or d}), \
+                    mock.patch.object(l11, "_toolchain", return_value="AMD clang version 24.0.0git"), \
+                    mock.patch.object(l11.subprocess, "run", side_effect=fake_run):
+                _, summary = l11.build()
+            return calls, summary
+
+        calls, summary = run_with(spilling_default=True)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("-sink-insts-to-avoid-spills", calls[0])
+        self.assertEqual(calls[1][-2:], calls[0][-2:])                       # "-o <out>" stays last
+        self.assertEqual(calls[1][:-2], calls[0][:-2] + list(l11.SPILL_FALLBACK_FLAGS))
+        self.assertEqual((summary["e5_vgpr_spill"], summary["e5_scratch"]), (0, 0))
+        self.assertIn("VGPR spill 3", summary["spill_fallback"])
+        calls, summary = run_with(spilling_default=False)                   # clean build: one compile, no extra flags
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("spill_fallback", summary)
+        with mock.patch.dict(os.environ, {l11.SPILL_FALLBACK_KNOB: "0"}):  # knob off: the gate latches as before
+            with self.assertRaisesRegex(RuntimeError, "VGPR spill 3"):
+                run_with(spilling_default=True)
+        with tempfile.TemporaryDirectory() as cache:  # ... also when a fallback build is already cached (no compile)
+            run_with(spilling_default=True, cache=cache)
+            with mock.patch.dict(os.environ, {l11.SPILL_FALLBACK_KNOB: "0"}):
+                with self.assertRaisesRegex(RuntimeError, "cached build used the spill fallback .*VGPR spill 3"):
+                    run_with(spilling_default=True, cache=cache)
+            calls, summary = run_with(spilling_default=True, cache=cache)  # knob back on: the cached build, no compile
+            self.assertEqual(len(calls), 0)
+            self.assertIn("spill_fallback", summary)
 
     def test_lines_carry_rank_and_census_tokens(self) -> None:
         l11.set_requested_for_testing(True)
@@ -775,8 +851,11 @@ class L11GpuTest(unittest.TestCase):
     def setUp(self) -> None:
         # The reference chain must be the LN*U*dropout backward v2 that L11 replicates op for op; the flag is read per
         # call, so pin it here (a plain `pytest` env would otherwise fall back to the v1 kernel and report a false
-        # dx mismatch). Production is guarded by decline D7 and the prebuild self-check.
-        self._env = mock.patch.dict(os.environ, {"DLRM_HSTU_FP8_LNMD_BWD_V2": "1"})
+        # dx mismatch). Production is guarded by decline D7 and the prebuild self-check. Likewise Triton's FP
+        # contraction as the trainer sets it (yambda_5b.gin TRITON_DEFAULT_FP_FUSION=1): L11 reproduces v2's fused
+        # multiply-adds, and the Triton 3.9 of rocm/primus:v26.9 leaves them unfused by default (false du / dx
+        # mismatches at every M, the prebuild self-check included).
+        self._env = mock.patch.dict(os.environ, {"DLRM_HSTU_FP8_LNMD_BWD_V2": "1", "TRITON_DEFAULT_FP_FUSION": "1"})
         self._env.start()
         l11.set_requested_for_testing(True)
         l11.reset_for_testing(unload=False)
@@ -799,12 +878,22 @@ class L11GpuTest(unittest.TestCase):
                         self.assertEqual(r["dx_same_dy"], 0, r)
                     self.assertEqual(r["du_guard_changed"], 0, r)
                     self.assertEqual(r["du_unwritten"], 0, r)
-                    self.assertEqual(r["du_dp_real"], 0, r)
-                    self.assertEqual(r["dx_dp_real"], 0, r)
+                    # L11's dy sums K in order: bitwise the stack's in-order pin solution on every row (ROCm 10.2+
+                    # tables), the solution the X2L-B / projection-dgrad pins run. hipBLASLt's heuristic pick for this
+                    # dgrad may rotate K per tile (rocm/primus:v26.10 at M >= 32769 on heavy-tailed data, v26.9 too):
+                    # then dy differs from it, and the chain on that dy can only be compared where the dy agree; L11's
+                    # own math is held bitwise by the same-dy checks above.
+                    if "dy_ne_inorder" in r:
+                        self.assertEqual(r["dy_ne_inorder"], 0, r)
+                    if r["dy_dp_real"] == 0:
+                        self.assertEqual(r["du_dp_real"], 0, r)
+                        self.assertEqual(r["dx_dp_real"], 0, r)
+                    else:
+                        self.assertIn("dy_ne_inorder", r, "hipBLASLt's dy differs and this stack has no in-order pin")
                     if mode != "special":  # NaN/Inf data: NaN positions must match; payload bits are not compared
-                        self.assertEqual(r["dy_dp"], 0, r)
-                        self.assertEqual(r["du_dp"], 0, r)
-                        self.assertEqual(r["dx_dp"], 0, r)
+                        if r["dy_dp"] == 0:
+                            self.assertEqual(r["du_dp"], 0, r)
+                            self.assertEqual(r["dx_dp"], 0, r)
                         self.assertEqual(r["nonfinite_partials"], 0, r)
                         self.assertLessEqual(r["dw_bf16_ne_chain"], 2, r)
 

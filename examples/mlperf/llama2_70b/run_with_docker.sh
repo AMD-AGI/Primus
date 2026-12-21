@@ -47,6 +47,10 @@ PRIMUS_HOST="${PRIMUS_HOST:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
 : "${INTERACTIVE:=0}"
 : "${SUBMISSION_QUIET:=0}"
 : "${RUN_RUNTIME_TUNABLES:=0}"
+# 0 starts the container without --privileged (some clusters' docker refuses it).
+: "${PRIVILEGED:=1}"
+# A docker label (KEY=VALUE) on the container, e.g. for a batch runner's cleanup.
+: "${CONT_LABEL:=}"
 
 # Map DGXSYSTEM (e.g. MI355X_1x8x1) -> PRIMUS_GPU_MODEL for primus-env when rocm-smi is unavailable in Docker.
 if [[ -z "${PRIMUS_GPU_MODEL:-}" && "${DGXSYSTEM}" =~ ^(MI[0-9]+[A-Z]*) ]]; then
@@ -104,6 +108,7 @@ if [[ -z "${HF_TOKEN:-}" ]]; then
     echo "[ERROR] HF_TOKEN is required (meta-llama/Llama-2-70b-hf + MLPerf dataset)." >&2
     exit 1
 fi
+export HF_TOKEN
 
 if [[ ! -d "${PRIMUS_HOST}" ]]; then
     echo "[ERROR] Primus repo not found: ${PRIMUS_HOST} (set PRIMUS_HOST)" >&2
@@ -135,7 +140,7 @@ _extra_env=(
     "--env=VENV_ACTIVATE=/opt/venv/bin/activate"
     "--env=PRIMUS_AUTO_INSTALL=0"
     "--env=PRIMUS_GPU_MODEL=${PRIMUS_GPU_MODEL:-MI355X}"
-    "--env=HF_TOKEN=${HF_TOKEN}"
+    "--env=HF_TOKEN"   # by name: docker takes the (exported) value, never on a command line or in a log
     "--env=PRIMUS_PATH=${_primus_mount}"
     "--env=DATADIR=/data"
     "--env=DATA_PATH=/data"
@@ -189,6 +194,14 @@ echo "[INFO] Results mount:     ${LOGDIR} -> /results"
 echo "[INFO] Experiments:       ${NEXP}"
 echo "[INFO] Container name:    ${_cont_name}"
 
+_cont_opts=()
+if [[ "${PRIVILEGED}" == "1" ]]; then
+    _cont_opts+=(--privileged)
+fi
+if [[ -n "${CONT_LABEL}" ]]; then
+    _cont_opts+=("--label=${CONT_LABEL}")
+fi
+
 if [[ "${DGXSYSTEM}" == MI* ]]; then
     docker run --rm --init --detach \
         --net=host --uts=host --ipc=host \
@@ -196,7 +209,7 @@ if [[ "${DGXSYSTEM}" == MI* ]]; then
         --security-opt=seccomp=unconfined \
         --group-add=video \
         --cap-add=SYS_PTRACE \
-        --privileged \
+        ${_cont_opts[@]+"${_cont_opts[@]}"} \
         --shm-size=32g \
         --ulimit=memlock=-1 \
         --ulimit=stack=67108864 \

@@ -2743,3 +2743,390 @@ def test_multinode_runner_refuses_the_recommendation_configs(tmp_path, backend, 
         assert "recommendation (DLRMv4) configs are single-node benchmarks" in out.stderr
     else:
         assert "DRY RUN" in out.stdout
+
+
+# --------------------------------------------------------------------------
+# automodel configs (AutoModel's diffusion recipe) run through primus-cli
+# --------------------------------------------------------------------------
+
+AUTOMODEL_CONFIG = """\
+env:
+  GPU_MAX_HW_QUEUES: "6"
+modules:
+  pre_trainer:
+    framework: automodel
+    config: wan_synthetic_pre_trainer.yaml
+    model: wan2_1_t2v_14b.yaml
+    overrides:
+%s      step_scheduler:
+        max_steps: ${MAX_STEPS:40}
+        local_batch_size: 2
+        global_batch_size: 16
+      fsdp:
+        enable_compile: true
+"""
+AUTOMODEL_FP8 = "      primus_turbo:\n        fp8_linear: true\n"
+
+
+@pytest.mark.skipif(not _mikefarah_yq(), reason="needs mikefarah yq v4")
+@pytest.mark.parametrize(
+    "extra_env,expected",
+    [
+        pytest.param("", "2|16|40|N/A", id="defaults"),
+        pytest.param("MAX_STEPS=30", "2|16|30|N/A", id="extra-env"),
+    ],
+)
+def test_automodel_config_fields_are_the_values_the_run_uses(tmp_path, extra_env, expected):
+    config = tmp_path / "wan2_1_t2v_14b_480p29f-BF16-pretrain.yaml"
+    config.write_text(AUTOMODEL_CONFIG % "")
+    script = (
+        f"set -uo pipefail\nPRIMUS_PATH={REPO_ROOT}\nPRIMUS_MODE=container\nNNODES=1\nGPUS_PER_NODE=8\n"
+        f"TRAIN_STEPS=20\nEXTRA_ENV='{extra_env}'\n"
+        f"source {MODULE_PATH.parent}/lib/common.sh\nsource {MODULE_PATH.parent}/lib/run.sh\n"
+        f"source {MODULE_PATH.parent}/lib/control.sh\nperf_parse_extra_env || exit 9\n"
+        f'prepare_config {config}; echo "$MBS|$GBS|$YAML_STEPS|$SEQ_LEN|$FRAMEWORK|$TRAIN_SUITE|$STEPS"\n'
+        f'LAUNCH_ARGV=(); append_train_steps_override {config} "$FRAMEWORK"; echo "argv=${{LAUNCH_ARGV[*]}}"\n'
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert out.returncode == 0, out.stderr
+    fields, argv = out.stdout.strip().splitlines()
+    mbs, gbs, steps, seq, framework, suite, shown = fields.split("|")
+    assert "|".join((mbs, gbs, steps, seq)) == expected
+    assert (framework, suite) == ("automodel", "pretrain")
+    # TRAIN_STEPS does not apply: the run length is part of the benchmark.
+    assert shown == f"{steps} (TRAIN_STEPS=20 not applied to automodel)"
+    assert argv == "argv="
+
+
+def automodel_train(step: int, sps_per_gpu: float, mem: float = 101.5) -> str:
+    """A [TRAIN] line of AutoModel's diffusion recipe, as Primus logs it on rank 0."""
+    return (
+        f"[20261207 20:00:49][rank-0/8][INFO]     [---------------------root.py:1228] : [TRAIN] step={step} "
+        f"epoch=0 loss=1.774194 avg_loss=1.953475 lr=1.228e-05 grad_norm=0.382 step_time=0.724s "
+        f"samples_per_sec={sps_per_gpu * 8:.2f} samples_per_sec_per_gpu={sps_per_gpu} mem={mem}GB\n"
+    )
+
+
+def automodel_log(tmp_path, body: str, config_name: str, config_body: str, **kw) -> Path:
+    return write_log(
+        tmp_path,
+        body,
+        framework="automodel",
+        config_name=f"examples/automodel/configs/MI355X/diffusion/{config_name}",
+        config_body=config_body,
+        name=f"automodel-{config_name}-1a2b3c4d-MBS2-GBS16-rep1_20261207-195611.log",
+        **kw,
+    )
+
+
+def test_automodel_skips_the_compile_steps(tmp_path):
+    # Logged every second step, as the FLUX configs do: step 0 holds the
+    # compile, step 2 is still slow; the steps up to 10 are left out.
+    body = automodel_train(0, 0.21, mem=127.5) + automodel_train(2, 29.35)
+    body += "".join(automodel_train(step, 44.0) for step in (4, 6, 8, 10))
+    body += automodel_train(12, 40.0) + automodel_train(14, 60.0)
+    body += "[20261207 20:00:59][rank-0/8][INFO]     [---------------------root.py:1292] : [INFO] Training complete!\n"
+    result = extract.parse_log_file(
+        str(
+            automodel_log(
+                tmp_path, body, "flux_1_schnell_sq256_synthetic-BF16-pretrain", AUTOMODEL_CONFIG % ""
+            )
+        )
+    )
+    assert result["backend"] == "automodel"
+    assert (result["model_name"], result["precision"]) == ("flux_1_schnell_sq256_synthetic", "BF16")
+    assert result["status"] == "ok"
+    assert (result["num_iterations"], result["warmup_steps"], result["num_post_warmup"]) == (8, 10, 2)
+    assert result["hmean_samples_per_gpu"] == pytest.approx(48.0)
+    assert result["amean_memory_usage"] == pytest.approx(101.5)
+    assert result["hmean_tflops"] is None and result["hmean_tps_per_gpu"] is None
+
+
+@pytest.mark.parametrize(
+    "config_name,overrides,precision",
+    [
+        pytest.param("wan2_1_t2v_14b_480p29f-FP8-pretrain", "", "FP8", id="named"),
+        # No precision token in the name: precision comes from the config body.
+        pytest.param("wan2_1_t2v_14b_480p29f-pretrain", AUTOMODEL_FP8, "FP8", id="fp8-linear"),
+        pytest.param(
+            "wan2_1_t2v_14b_480p29f-pretrain",
+            "      model:\n        transformer_engine_fp8: true\n",
+            "FP8",
+            id="te-fp8",
+        ),
+        pytest.param("wan2_1_t2v_14b_480p29f-BF16-pretrain", "", "BF16", id="bf16"),
+    ],
+)
+def test_automodel_precision(tmp_path, config_name, overrides, precision):
+    body = "".join(automodel_train(step, 1.5) for step in range(1, 41))
+    result = extract.parse_log_file(
+        str(automodel_log(tmp_path, body, config_name, AUTOMODEL_CONFIG % overrides))
+    )
+    assert (result["model_name"], result["precision"]) == ("wan2_1_t2v_14b_480p29f", precision)
+    # Logged every step: steps 11-40.
+    assert (result["warmup_steps"], result["num_post_warmup"]) == (10, 30)
+    assert result["hmean_samples_per_gpu"] == pytest.approx(1.5)
+
+
+def test_automodel_run_without_train_lines_has_no_metrics(tmp_path):
+    body = "[20261207 20:00:12][rank-0/8][INFO] : [INFO] Starting T2V training with Flow Matching\n"
+    result = extract.parse_log_file(
+        str(automodel_log(tmp_path, body, "wan2_1_t2v_14b_480p29f-BF16-pretrain", AUTOMODEL_CONFIG % ""))
+    )
+    assert (result["status"], result["failure_reason"]) == ("failed", "no_metrics")
+
+
+def test_every_automodel_catalog_entry_parses_precision():
+    """Each AutoModel entry in the catalog is named `<model>-<PRECISION>-pretrain`.
+
+    Constellation's QA runner reads precision and mode from the same file name,
+    so a catalog entry without a BF16/FP8 token would be reported as BF16.
+    """
+    yaml = pytest.importorskip("yaml")
+    catalog = yaml.safe_load((REPO_ROOT / "tools" / "perf" / "configs.yaml").read_text()) or {}
+    paths = [p for backends in catalog.values() for p in (backends or {}).get("automodel") or []]
+    assert paths, "no automodel entries in tools/perf/configs.yaml"
+    for path in paths:
+        assert (REPO_ROOT / path).is_file(), f"catalog entry does not exist: {path}"
+        stem = Path(path).stem
+        model, precision = extract._split_model_precision(stem)
+        assert precision in ("BF16", "FP8"), f"{stem}: precision {precision!r}"
+        assert stem == f"{model}-{precision}-pretrain", f"{stem}: not <model>-<PRECISION>-pretrain"
+
+
+@pytest.mark.skipif(not _mikefarah_yq(), reason="needs mikefarah yq v4")
+@pytest.mark.parametrize(
+    "checked_out,extra_env,expected",
+    [
+        pytest.param(True, "", 0, id="checked-out"),
+        pytest.param(False, "", 1, id="missing"),
+        pytest.param(False, "AUTOMODEL_REINSTALL=0", 0, id="image-copy"),
+        pytest.param(False, "AUTOMODEL_PATH=/opt/Automodel", 0, id="other-checkout"),
+        pytest.param(False, "PRIMUS_SKIP_PIP=1", 0, id="skip-pip"),
+        # Values that still install from the submodule.
+        pytest.param(False, "AUTOMODEL_REINSTALL=1", 1, id="reinstall"),
+        pytest.param(False, "PRIMUS_SKIP_PIP=0", 1, id="no-skip-pip"),
+    ],
+)
+def test_automodel_batch_needs_the_automodel_checkout(tmp_path, checked_out, extra_env, expected):
+    primus = tmp_path / "primus"
+    (primus / "third_party" / "Automodel").mkdir(parents=True)
+    if checked_out:
+        (primus / "third_party" / "Automodel" / "pyproject.toml").write_text("")
+    config = tmp_path / "wan.yaml"
+    config.write_text(AUTOMODEL_CONFIG % "")
+    script = (
+        f"PRIMUS_PATH={primus}\nPRIMUS_MODE=container\nNNODES=1\nCONFIG_FILES=('{config}')\n"
+        f"EXTRA_ENV='{extra_env}'\n"
+        f"source {MODULE_PATH.parent}/lib/common.sh\nsource {MODULE_PATH.parent}/lib/control.sh\n"
+        "perf_parse_extra_env || exit 9\nperf_check_automodel_checkout; echo $?\n"
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == str(expected)
+    if expected:
+        assert "submodule update --init third_party/Automodel" in out.stderr
+
+
+def test_automodel_check_ignores_batches_without_automodel(tmp_path):
+    if not _mikefarah_yq():
+        pytest.skip("needs mikefarah yq v4")
+    config = tmp_path / "megatron.yaml"
+    config.write_text(MEGATRON_CONFIG)
+    script = (
+        f"PRIMUS_PATH={tmp_path}\nPRIMUS_MODE=container\nNNODES=1\nCONFIG_FILES=('{config}')\n"
+        f"source {MODULE_PATH.parent}/lib/common.sh\nsource {MODULE_PATH.parent}/lib/control.sh\n"
+        "perf_check_automodel_checkout; echo $?\n"
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+    assert out.stdout.strip().splitlines()[-1] == "0", out.stderr
+
+
+@pytest.mark.skipif(not _mikefarah_yq(), reason="needs mikefarah yq v4")
+def test_multinode_runner_refuses_the_automodel_configs(tmp_path):
+    env = {**os.environ, "DRY_RUN": "1", "NNODES": "2", "GPU": "MI355X", "BACKEND": "automodel"}
+    env["RESULT_DIR"] = str(tmp_path / "results")
+    for name in ("CONFIG_FILE", "CONFIG_DIR", "TRAIN_STEPS", "EXTRA_ENV"):
+        env.pop(name, None)
+    out = subprocess.run(
+        ["bash", str(MODULE_PATH.parent / "run_batch_multinode.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+        env=env,
+    )
+    assert out.returncode == 2, out.stderr
+    assert "automodel configs are single-node benchmarks" in out.stderr
+
+
+# --------------------------------------------------------------------------
+# mlperf runs (parser version 10): an MLPerf Training benchmark to its target
+# --------------------------------------------------------------------------
+
+
+def mllog(key: str, time_ms: int, value=None, **metadata) -> str:
+    import json
+
+    event = {"namespace": "", "time_ms": time_ms, "event_type": "POINT_IN_TIME", "key": key, "value": value}
+    event["metadata"] = {"file": "/workspace/Primus/x.py", "lineno": 1, **metadata}
+    return ":::MLLOG " + json.dumps(event) + "\n"
+
+
+# Trimmed from a llama3.1_8b trial on MI355X (seed 731542219): 73.86 min to train.
+MLPERF_LLAMA_START = (
+    mllog("init_start", 1794643857707)
+    + mllog("global_batch_size", 1794643929350, 32)
+    + mllog("seed", 1794643929350, 731542219)
+    + mllog("submission_benchmark", 1794643929351, "llama31_8b")
+    + mllog("run_start", 1794644198299)
+    + "[rank-0/8] some training output\n"
+    + mllog("eval_accuracy", 1794644493816, 5.742475509643555, samples_count=12288)
+    + mllog("eval_accuracy", 1794644789065, 4.505064487457275, samples_count=24576)
+)
+
+
+def mlperf_log(tmp_path, body, **kwargs):
+    kwargs.setdefault("framework", "mlperf")
+    kwargs.setdefault("config_name", "examples/mlperf/llama3.1_8b/configs/MI355X/llama3.1_8B-pretrain-FP4")
+    kwargs.setdefault("banner_extra", "# Model            : llama3.1_8b\n")
+    return write_log(tmp_path, body, **kwargs)
+
+
+def test_mlperf_converged_trial_reports_its_time_to_train(tmp_path):
+    body = (
+        MLPERF_LLAMA_START
+        + mllog("eval_accuracy", 1794648629898, 3.2889, samples_count=184320)
+        + mllog("run_stop", 1794648629899, status="success", samples_count=184320)
+        + "RESULT,LLAMA3.1_8B,,4825,AMD,2026-11-14 08:10:12 AM\n"
+    )
+    [row] = extract.parse_log(str(mlperf_log(tmp_path, body)))
+    assert row["backend"] == "mlperf" and row["status"] == "ok"
+    assert row["model_name"] == "llama3.1_8b"
+    assert row["mlperf_benchmark"] == "llama31_8b" and row["mlperf_seed"] == 731542219
+    assert row["time_to_train_min"] == pytest.approx(73.86, abs=0.01)
+    assert row["mlperf_status"] == "success" and row["mlperf_samples"] == 184320
+    assert row["mlperf_evals"] == 3 and row["mlperf_last_eval"] == pytest.approx(3.2889)
+    assert row["failure_reason"] is None
+
+
+def test_mlperf_trial_that_did_not_converge_failed(tmp_path):
+    body = MLPERF_LLAMA_START + mllog("run_stop", 1794648629899, status="aborted", samples_count=38400000)
+    [row] = extract.parse_log(str(mlperf_log(tmp_path, body)))
+    assert row["status"] == "failed" and row["failure_reason"] == "not_converged"
+    assert "run_stop status aborted" in row["failure_detail"]
+    assert row["failed_at"] == "after 2 evaluations"
+    assert row["time_to_train_min"] is not None
+
+
+def test_mlperf_trial_without_run_stop_has_no_metrics(tmp_path):
+    [row] = extract.parse_log(str(mlperf_log(tmp_path, MLPERF_LLAMA_START)))
+    assert row["status"] == "failed" and row["failure_reason"] == "no_metrics"
+    assert row["time_to_train_min"] is None
+
+
+def test_mlperf_runner_reason_is_kept(tmp_path):
+    body = MLPERF_LLAMA_START + mllog("run_stop", 1794648629899, status="aborted")
+    path = mlperf_log(tmp_path, body, exit_code=1, failure_reason="not_converged: run_stop status aborted")
+    [row] = extract.parse_log(str(path))
+    assert (row["status"], row["failure_reason"]) == ("failed", "not_converged")
+
+
+def test_mlperf_log_appended_after_the_run_output_is_read(tmp_path):
+    """dlrm_v4 writes its MLPerf log to a file; the runner appends it, and the
+    compliance verdict, between the run output and the footer."""
+    section = (
+        "############################ Begin MLPerf Log ##################################\n"
+        "# File: /results/mlperf_x_1.log\n"
+        + mllog("submission_benchmark", 1794643715608, "dlrmv4")
+        + mllog("seed", 1794643715613, 1234)
+        + mllog("run_start", 1794643800000)
+        + mllog("eval_accuracy", 1794644665948, 0.7560271620750427, samples_count=68812800)
+        + mllog("run_stop", 1794644665949, status="success", samples_count=68812800)
+        + "############################# End MLPerf Log ###################################\n"
+        "# MLPerf compliance (compliance_x_1.out): SUCCESS\n\n"
+    )
+    extract_footer = FOOTER_TEMPLATE.format(exit_code=0, failure_line="")
+    path = tmp_path / "dlrm.log"
+    path.write_text(
+        BANNER_TEMPLATE.format(
+            config_name="examples/mlperf/dlrm_v4/configs/MI355X/dlrm_v4-yambda5b-mlperf",
+            framework="mlperf",
+            nnodes=1,
+            world_size=8,
+            config_body="modules:\n  pre_trainer:\n    framework: recommendation\n",
+            body="training output\n",
+            footer=extract_footer.replace(
+                "############################### End Run Output #################################\n\n",
+                "############################### End Run Output #################################\n\n"
+                + section,
+            ),
+            banner_extra="# Model            : dlrm_v4\n",
+        )
+    )
+    [row] = extract.parse_log(str(path))
+    assert row["status"] == "ok" and row["model_name"] == "dlrm_v4"
+    assert row["mlperf_benchmark"] == "dlrmv4" and row["mlperf_seed"] == 1234
+    assert row["time_to_train_min"] == pytest.approx(14.432, abs=0.001)
+    assert row["mlperf_compliance"] == "SUCCESS"
+
+
+@pytest.mark.skipif(not _mikefarah_yq(), reason="needs mikefarah yq v4")
+@pytest.mark.parametrize("runner,exit_code", [("run_batch.sh", 0), ("run_batch_multinode.sh", 2)])
+def test_mlperf_backend_plans_single_node_only(tmp_path, runner, exit_code):
+    env = {**os.environ, "DRY_RUN": "1", "GPU": "MI355X", "BACKEND": "mlperf"}
+    env["RESULT_DIR"] = str(tmp_path / "results")
+    env["MLPERF_DATA_ROOT"] = str(tmp_path / "data")
+    if runner == "run_batch_multinode.sh":
+        env["NNODES"] = "2"
+    for name in ("CONFIG_FILE", "CONFIG_DIR", "TRAIN_STEPS", "EXTRA_ENV"):
+        env.pop(name, None)
+    out = subprocess.run(
+        ["bash", str(MODULE_PATH.parent / runner)],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+        env=env,
+    )
+    assert out.returncode == exit_code, out.stderr
+    if exit_code:
+        assert "mlperf: single node only" in out.stderr
+    else:
+        assert "5 configs, 5 runs." in out.stdout
+        assert "SEED=1234" in out.stdout and "NEXP=1" in out.stdout and "PRIVILEGED=0" in out.stdout
+        assert "PRIMUS_TURBO_REF= PRIMUS_REBUILD_RCCL=0" in out.stdout
+        # flux1: its 1x8x32 system config, EXP from config_common.sh, batch from the system config.
+        assert "DGXSYSTEM=MI355X_1x8x32" in out.stdout and "MBS=32 GBS=512" in out.stdout
+        assert "examples/mlperf/flux1/run_with_docker.sh" in out.stdout
+
+
+@pytest.mark.parametrize(
+    "requested,status,reason",
+    [
+        pytest.param("731542219", "ok", None, id="seed-as-requested"),
+        # A launcher that always passes $RANDOM (release/v26.9's llama2_70b).
+        pytest.param("1234", "failed", "seed_mismatch", id="recipe-ignored-SEED"),
+    ],
+)
+def test_mlperf_trial_must_log_the_requested_seed(tmp_path, requested, status, reason):
+    body = (
+        MLPERF_LLAMA_START
+        + mllog("run_stop", 1794648629899, status="success", samples_count=184320)
+        + "############################### End Run Output #################################\n\n"
+        + f"# MLPerf seed requested: {requested}\n"
+    )
+    path = mlperf_log(tmp_path, body)
+    text = path.read_text().replace(
+        "############################### End Run Output #################################\n\n"
+        f"# MLPerf seed requested: {requested}\n"
+        "############################### End Run Output #################################\n",
+        "############################### End Run Output #################################\n\n"
+        f"# MLPerf seed requested: {requested}\n",
+    )
+    path.write_text(text)
+    [row] = extract.parse_log(str(path))
+    assert (row["status"], row["failure_reason"]) == (status, reason)
+    assert row["mlperf_seed"] == 731542219
+    if reason:
+        assert "logged seed 731542219" in row["failure_detail"] and "asked for 1234" in row["failure_detail"]
