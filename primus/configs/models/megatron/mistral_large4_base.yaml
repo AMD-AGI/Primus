@@ -1,9 +1,10 @@
 ###############################################################################
 # Mistral Large 4 base (model_type mistral_large4: this architecture and later releases of it).
 #
-# MLA without Q-LoRA, YaRN + learned LeRoPE rope applied interleaved, SSMax query scaling,
-# DSA lightning indexer with index sharing, cross-layer latent KV sharing, softmax top-k MoE
-# with a shared expert, untied head with a tanh logit softcap.
+# MLA without Q-LoRA, YaRN + LeRoPE rope (alpha learned in pretraining, a frozen buffer here)
+# applied interleaved, SSMax query scaling, DSA lightning indexer with index sharing,
+# cross-layer latent KV sharing, softmax top-k MoE with a shared expert, untied head with a
+# tanh logit softcap.
 # Model code: primus/backends/megatron/core/models/mistral_large4/.
 # This base holds the architecture's fixed choices (norms, rope kind, router policy) and the
 # default kernel / training switches (fused_lerope, grouped GEMM, permute fusion,
@@ -26,18 +27,25 @@ multi_latent_attention: true
 apply_rope_fusion: false
 rotary_base: 10000
 rope_type: yarn
-# neutral YaRN scale (attention_factor 1.0): Megatron's get_mscale(f, 0) / get_mscale(f, 0) = 1
+# neutral YaRN scale: with mscale = mscale_all_dim = 0 each of Megatron's get_mscale(f, 0) terms is
+# 1, so the attention factor is 1.0 (the release's) and the MLA softmax scale gets no mscale^2 factor
 mscale: 0.0
 mscale_all_dim: 0.0
 # rope through the fused LeRoPE kernel (angles from YaRN x exp(alpha) computed in the kernel; alpha is
 # a frozen buffer loaded from lerope.alpha, not trained); false: the eager path with a precomputed table
 fused_lerope: true
+# FP8 training (fp8: e4m3 or hybrid, fp8_recipe tensorwise or blockwise): true puts only the routed
+# experts in Megatron's FP8 context (the experts-only selection); false, every linear of a layer
+# (attention projections, dense and shared-expert MLPs, routed experts). The router and the indexer
+# stay fp32 and the core attention bf16 either way. No effect without fp8
+fp8_experts_only: false
 
 # DSA indexer (eager reference path)
 index_norm_eps: 1.0e-06
 # the indexer is frozen (as in the reference: no gradient, no indexer loss), so with
 # seq_length > index_topk its top-k must come from a checkpoint; a run without one is refused unless
-# this is true (code-path tests only: the selection then stays random for the whole run)
+# this is true (code-path tests only: the indexer then keeps its initial weights, so its top-k is a
+# fixed but meaningless function of the input for the whole run)
 allow_untrained_indexer: false
 
 # MoE: softmax over all experts, top-k, renormalised (pre_softmax false), no expert bias

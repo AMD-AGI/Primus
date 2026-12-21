@@ -17,19 +17,23 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   Megatron reshards to this layout when it loads it.
 #   Defaults: the released model as-is: all 72 layers (num_layers from the preset), all
 #   parameters trainable, GBS 64, on NNODES=12.
-#   Layout: TP8 x PP3 x EP32 (sequence parallel on, CP1) = 96 GPUs on 12 nodes, token dispatch
+#   Layout: TP8, PP3, EP32 (sequence parallel on, CP1) on 96 GPUs (12 nodes; EP spans the TP x DP ranks), token dispatch
 #   by Megatron's alltoall (use_turbo_deepep false). Stages start at layers 0, 24, 48.
 #   Default global batch 64 (16 micro-batches of 1 per pipeline at data parallel 4), the MI355X
-#   layout; it was not measured at full scale on MI325X.
-#   If it does not fit (longer sequences): recompute_granularity full, or PRIMUS_PP=6 PRIMUS_GBS=96
+#   layout; it was not measured at full scale on MI325X, whose 256 GB leave less headroom (at
+#   EP32 the expert data-parallel size is 1, so the experts' optimizer state is not sharded).
+#   If it does not fit (longer sequences): recompute_granularity full with
+#   recompute_method uniform and recompute_num_layers 1, or PRIMUS_PP=6 PRIMUS_GBS=96
 #   on 24 nodes.
-#   EP8 with Primus-Turbo DeepEP inside a node (only a code-path check for this model: the
-#   weekly 4-layer trainer test, 3 iterations, finite losses and grad norms; not validated at scale):
+#   EP8 with Primus-Turbo DeepEP inside a node (exercised only on a reduced-layer model; not
+#   validated at scale):
 #   PRIMUS_EP=8 PRIMUS_TURBO_DEEPEP=true PRIMUS_PP=6 PRIMUS_GBS=96 PRIMUS_TURBO_DEEPEP_NUM_CU=64 on 24 nodes.
 #   EP above 8 with DeepEP needs an image whose Primus-Turbo is built with rocSHMEM, and
 #   turbo_deepep_num_cu <= 32 at EP >= 16. Every pipeline stage must start on a full-indexer
 #   layer (indexer_types), checked before the model is built: with an even split of the 72
-#   layers, PRIMUS_PP 1, 2, 3, 6, 9 or 18 (PP 4, 8, 12, 24, 36 are refused).
+#   layers, PRIMUS_PP 1, 2, 3, 6, 9 or 18 (PP 4, 8, 12, 24, 36, 72 are refused); the PP must also
+#   divide the GPU count / (TP x CP) and fit memory; EP must divide the 128 experts, and EP x ETP
+#   must divide TP x CP x DP.
 #   MoE with TP > 1 needs sequence_parallel: keep PRIMUS_SP true whenever PRIMUS_TP > 1.
 #   One-node reduced recipe (a 16-of-72-layer cut on 8 GPUs, routed experts frozen): its own file,
 #   mistral_Large_4_1T_A52B-BF16-sft-reduced.yaml beside this one (the full model does not fit one node).
@@ -55,7 +59,7 @@ modules:
 
       # hyper parameters
       train_iters: ${PRIMUS_TRAIN_ITERS:20}
-      micro_batch_size: 1
+      micro_batch_size: ${PRIMUS_MBS:1}
       # Rule for any layout: DP = GPUs / (TP x PP x CP) (EP does not change DP), and GBS must be a
       # multiple of MBS x DP. Set PRIMUS_GBS when PRIMUS_TP / PRIMUS_PP / PRIMUS_CP or the node count change.
       global_batch_size: ${PRIMUS_GBS:64}
@@ -74,8 +78,8 @@ modules:
       tensor_model_parallel_size: ${PRIMUS_TP:8}
       pipeline_model_parallel_size: ${PRIMUS_PP:3}
       expert_model_parallel_size: ${PRIMUS_EP:32}
-      expert_tensor_parallel_size: 1
-      context_parallel_size: 1
+      expert_tensor_parallel_size: ${PRIMUS_ETP:1}
+      context_parallel_size: ${PRIMUS_CP:1}
       sequence_parallel: ${PRIMUS_SP:true}
       use_distributed_optimizer: true
       overlap_grad_reduce: true
@@ -98,8 +102,9 @@ modules:
       no_save_rng: true
       disable_last_saving: true
       ckpt_format: torch_dist
-      # strict load: a model tensor the converted checkpoint does not hold fails the load instead of
-      # keeping its random init (checkpoint layers past num_layers are not read, so not raise_all)
+      # strict load: a model tensor the converted checkpoint does not hold ("unexpected" in Megatron's
+      # terms) fails the load instead of keeping its random init. Checkpoint tensors the model does
+      # not read ("missing") are allowed, so a converted checkpoint deeper than the model loads
       dist_ckpt_strictness: raise_unexpected
       auto_detect_ckpt_format: true
 

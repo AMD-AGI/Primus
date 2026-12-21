@@ -43,6 +43,21 @@ def softcap(logits: Tensor, cap: Optional[float]) -> Tensor:
     return torch.tanh(logits.float() / cap) * cap
 
 
+# GPTModel's defaults for the arguments this model does not take (and, for position_embedding_type,
+# the rope value a GPT provider passes for a rope model): a generic provider passes them
+_GPT_DEFAULTS = {
+    "position_embedding_type": "rope",
+    "rotary_percent": 1.0,
+    "rotary_base": 10000,
+    "rope_scaling": False,
+    "rope_scaling_factor": 8.0,
+    "scatter_embedding_sequence_parallel": True,
+    "seq_len_interpolation_factor": None,
+    "mtp_block_spec": None,
+}
+_NO_DEFAULT = object()
+
+
 class MistralLarge4Model(LanguageModule):
     """Mistral Large 4 text decoder (see the module docstring)."""
 
@@ -62,16 +77,29 @@ class MistralLarge4Model(LanguageModule):
         **unsupported,
     ) -> None:
         # GPTModel-style arguments this model does not take (rope settings live in the config,
-        # there is no MTP block): refused when given a value, rather than dropped
-        given = sorted(k for k, v in unsupported.items() if v is not None)
+        # there is no MTP block): accepted when None, equal to GPTModel's own default (what a
+        # generic caller passes), or position_embedding_type 'yarn' (this model's rope); any other
+        # value is refused rather than dropped
+        given = sorted(
+            k
+            for k, v in unsupported.items()
+            if v is not None
+            and _GPT_DEFAULTS.get(k, _NO_DEFAULT) != v
+            and not (k == "position_embedding_type" and v == "yarn")
+        )
         if given:
             raise TypeError(f"MistralLarge4Model does not take {given}")
+        if getattr(config, "defer_embedding_wgrad_compute", False):
+            # GPTModel hands its output layer the activation / grad buffers this flag needs; this
+            # model's output layer has none (Megatron's ColumnParallelLinear would append to None)
+            raise NotImplementedError("Mistral Large 4: defer_embedding_wgrad_compute is not supported")
         if fp16_lm_cross_entropy:
-            # softcap computes and returns fp32 logits (and Megatron's cross-entropy upcasts
-            # unsoftcapped logits); an fp16 loss path is not supported
-            raise NotImplementedError(
-                "Mistral Large 4: fp16_lm_cross_entropy is not supported (the loss is computed in fp32)"
-            )
+            # the loss path takes the logits as compute_language_model_loss gets them (fp32 from
+            # softcap when a cap is set); the fp16 cross-entropy path is neither wired nor tested
+            raise NotImplementedError("Mistral Large 4: fp16_lm_cross_entropy is not supported")
+        if int(getattr(config, "mtp_num_layers", 0) or 0):
+            # refused before any module or process-group setup, as the checks above
+            raise NotImplementedError("Mistral Large 4: the DSpark draft head (MTP) is not ported yet")
         super().__init__(config=config, pg_collection=pg_collection)
         self.transformer_layer_spec = transformer_layer_spec
         self.vocab_size = vocab_size
@@ -84,8 +112,6 @@ class MistralLarge4Model(LanguageModule):
         self.vp_stage = vp_stage
         self.model_type = ModelType.encoder_or_decoder
         self.position_embedding_type = "none"
-        if int(getattr(config, "mtp_num_layers", 0) or 0):
-            raise NotImplementedError("Mistral Large 4: the DSpark draft head (MTP) is not ported yet")
 
         if self.pre_process:
             self.embedding = LanguageModelEmbedding(
@@ -129,6 +155,7 @@ class MistralLarge4Model(LanguageModule):
         input_ids: Optional[Tensor],
         position_ids: Optional[Tensor],
         attention_mask: Optional[Tensor],
+        *,
         decoder_input: Optional[Tensor] = None,
         labels: Optional[Tensor] = None,
         loss_mask: Optional[Tensor] = None,
@@ -137,6 +164,8 @@ class MistralLarge4Model(LanguageModule):
         padding_mask: Optional[Tensor] = None,
         **kwargs,
     ):
+        # the parameters after attention_mask are keyword-only: GPTModel's positional order differs
+        # (inference_context, packed_seq_params), so a positional call cannot bind them wrongly
         given = sorted(k for k, v in kwargs.items() if v is not None)
         if given:
             # e.g. inference_context / inference_params: there is no KV-cache inference path, and a

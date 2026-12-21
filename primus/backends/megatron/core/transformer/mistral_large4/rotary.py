@@ -42,6 +42,8 @@ def yarn_inv_freq(
     pos_freqs = base**exps
     extra = 1.0 / pos_freqs
     inter = 1.0 / (factor * pos_freqs)
+    # round_to_int True: transformers' YaRN with truncate (its default, the release's); the
+    # converter refuses a config with truncate false
     low, high = _yarn_find_correction_range(beta_fast, beta_slow, dim, base, original_max, True)
     mask = 1.0 - _yarn_linear_ramp_mask(low, high, dim // 2, device=torch.device("cpu"))
     return inter * (1 - mask) + extra * mask
@@ -53,6 +55,8 @@ class MistralLarge4RotaryEmbedding(nn.Module):
     def __init__(self, config) -> None:
         super().__init__()
         self.dim = int(config.qk_pos_emb_head_dim)
+        if self.dim % 2:
+            raise ValueError(f"Mistral Large 4: qk_pos_emb_head_dim {self.dim} must be even (rotary pairs)")
         inv = yarn_inv_freq(
             self.dim,
             float(config.rotary_base),
@@ -62,23 +66,25 @@ class MistralLarge4RotaryEmbedding(nn.Module):
             float(config.beta_slow),
         )
         device = None if config.use_cpu_initialization else torch.cuda.current_device()
-        # a plain fp32 tensor (not a buffer): Float16Module's bf16 cast must not round it
-        self._inv_freq = inv
+        # a non-persistent buffer (not in the state dict; moved by .to() / .cuda()), kept fp32
+        # through Float16Module's cast by _apply below
+        self.register_buffer("_inv_freq", inv.to(device=device), persistent=False)
         # LeRoPE per-frequency log-multiplier, learned in pretraining and loaded from the checkpoint
         # (lerope.alpha); frozen here (persistent buffer, not trained; outside the optimizer and FSDP
         # sharding). 0 = plain YaRN.
         self.register_buffer("alpha", torch.zeros(self.dim // 2, dtype=torch.float32, device=device))
 
-    def _apply(self, fn, *args, **kwargs):  # keep alpha fp32 (unrounded) through Float16Module's cast
-        before = self.alpha
+    def _apply(self, fn, *args, **kwargs):
+        # keep alpha and the YaRN frequencies fp32 (unrounded) through Float16Module's cast
+        before = {"alpha": self.alpha, "_inv_freq": self._inv_freq}
         out = super()._apply(fn, *args, **kwargs)
-        if self.alpha.dtype != torch.float32:
-            self.alpha = before.to(device=self.alpha.device, dtype=torch.float32)
+        for name, old in before.items():
+            cur = getattr(self, name)
+            if cur.dtype != torch.float32:
+                setattr(self, name, old.to(device=cur.device, dtype=torch.float32))
         return out
 
     def scaled_inv_freq(self) -> torch.Tensor:
-        if self._inv_freq.device != self.alpha.device:
-            self._inv_freq = self._inv_freq.to(self.alpha.device)
         return self._inv_freq * self.alpha.float().exp()
 
     def freqs(self, positions: torch.Tensor, inv_freq: torch.Tensor = None) -> torch.Tensor:
@@ -91,17 +97,25 @@ class MistralLarge4RotaryEmbedding(nn.Module):
 
 
 def positions_for(sq: int, device, cp_group=None, packed_seq_params=None) -> torch.Tensor:
-    """Absolute positions [sq] of this rank's query rows: arange, CP zigzag slice, or per document (THD)."""
+    """Absolute positions [sq] of this rank's query rows: arange, CP zigzag slice, or per document (THD).
+
+    The data's ``position_ids`` are not read here: the model supports exactly these layouts.
+    ``reset_position_ids`` / ``reset_attention_mask`` without packed THD sequences are refused
+    before the model is built (``check_position_layout``), the decoder block refuses given
+    ``position_ids`` that differ from these (``_check_position_ids``), and KV-cache inference (a
+    position offset) is refused by the attention."""
     cp = cp_group.size() if cp_group is not None else 1
     if packed_seq_params is not None and getattr(packed_seq_params, "qkv_format", None) == "thd":
+        if cp > 1:
+            # the per-document positions feed both the rope table and SSMax
+            raise NotImplementedError(
+                "Mistral Large 4 positions (rope and SSMax) do not support packed (THD) sequences with "
+                f"context parallelism (cp={cp})"
+            )
         cu = packed_seq_params.cu_seqlens_q_padded
         if cu is None:
             cu = packed_seq_params.cu_seqlens_q
         cu = cu.to(device=device, dtype=torch.long)
-        if cp > 1:
-            raise NotImplementedError(
-                f"Mistral Large 4 SSMax does not support packed (THD) sequences with context parallelism (cp={cp})"
-            )
         idx = torch.arange(sq, device=device)
         doc = torch.searchsorted(cu[1:], idx, right=True)
         return idx - cu[doc]

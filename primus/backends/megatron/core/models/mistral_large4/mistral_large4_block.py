@@ -25,11 +25,13 @@ stage's specs, ``vp_stage`` aware) with the state Mistral Large 4 shares across 
 
 from __future__ import annotations
 
+import functools
 import logging
 from contextlib import nullcontext
 
 import torch
-from megatron.core import tensor_parallel
+from megatron.core import fp8_utils, tensor_parallel
+from megatron.core.enums import Fp8Recipe
 from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.utils import (
     get_pg_rank,
@@ -52,9 +54,129 @@ from primus.backends.megatron.core.transformer.mistral_large4.rotary import (
     positions_for,
 )
 
-__all__ = ["MistralLarge4TransformerBlock"]
+try:  # Megatron's precision-aware activation checkpoint (FP8 / FP4 under TE), as its recompute uses
+    from megatron.core.extensions.transformer_engine import te_checkpoint
+except ImportError:  # no Transformer Engine: FP8 cannot be on either
+    te_checkpoint = None
+
+__all__ = ["MistralLarge4TransformerBlock", "check_precision", "check_recompute"]
 
 logger = logging.getLogger(__name__)
+
+
+def check_precision(config) -> None:
+    """FP8 trains through Megatron's precision context (``fp8_utils.get_fp8_context``), entered per
+    layer as Megatron's own layer loop does; FP4 is refused. ``fp8_experts_only`` (the
+    experts-only selection) puts only the routed experts in that context: it needs FP8, a recipe
+    entered per layer (not ``delayed``, whose context covers the whole block) and no
+    ``fp8_param`` (which would build the dense linears in FP8)."""
+    if config.fp4:
+        raise NotImplementedError("Mistral Large 4: FP4 training is not supported (BF16 or FP8)")
+    if not getattr(config, "fp8_experts_only", False):
+        return
+    if not config.fp8:
+        raise ValueError("Mistral Large 4: fp8_experts_only needs fp8 (e4m3 or hybrid)")
+    if config.fp8_recipe == Fp8Recipe.delayed:
+        raise ValueError(
+            "Mistral Large 4: fp8_experts_only needs a per-layer FP8 recipe (tensorwise, blockwise or mxfp8): "
+            "delayed scaling enters one context for the whole block"
+        )
+    if getattr(config, "fp8_param", False):
+        raise ValueError(
+            "Mistral Large 4: fp8_experts_only keeps the dense linears in BF16; fp8_param is not supported"
+        )
+
+
+@functools.lru_cache(maxsize=None)
+def _fp8_state():
+    """``(save, restore)`` of the global FP8 state (Transformer Engine's autocast state and
+    Primus-Turbo's FP8 / FP4 flags), or ``(None, None)`` without Transformer Engine. Resolved once
+    per process (it depends only on the installed packages): ``_Scoped`` is built per layer per
+    micro-batch."""
+    try:
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager as te_state
+    except ImportError:
+        return None, None
+    get = getattr(te_state, "get_autocast_state", None) or getattr(te_state, "get_fp8_autocast_state", None)
+    put = getattr(te_state, "set_autocast_state", None) or getattr(te_state, "set_fp8_autocast_state", None)
+    try:
+        from primus.backends.megatron.core.extensions.primus_turbo import (
+            PrimusTurboLowPrecisionGlobalStateManager as turbo,
+        )
+    except Exception as exc:  # noqa: BLE001 - Primus-Turbo absent or unusable here (its import needs a GPU)
+        # only TE's state is saved and restored; the reason is logged once (the result is cached)
+        logger.debug("[Mistral-Large-4] Primus-Turbo FP8 state not tracked: %s: %s", type(exc).__name__, exc)
+        turbo = None
+    names = ("PRIMUS_TURBO_FP8_ENABLED", "PRIMUS_TURBO_FP4_ENABLED", "PRIMUS_TURBO_QUANT_CONFIG")
+
+    def save():
+        return (
+            get() if get is not None else None,
+            {n: getattr(turbo, n) for n in names} if turbo is not None else None,
+        )
+
+    def restore(state):
+        te, flags = state
+        if te is not None and put is not None:
+            put(te)
+        for n, v in (flags or {}).items():
+            setattr(turbo, n, v)
+
+    return save, restore
+
+
+class _Scoped:
+    """``context`` with the global FP8 state saved on entry and restored on exit: what is outside
+    the context (the next layer's attention under fp8_experts_only, the final norm and head) runs in
+    the precision it had before. Primus's FP8 context (``primus_turbo_fp8_autocast``) restores TE's
+    state through ``FP8GlobalStateManager.FP8_ENABLED`` and its sibling class attributes; TE 2.15+
+    keeps that state in ``FP8GlobalStateManager.quantization_state`` (read by ``is_fp8_enabled``),
+    so on such a TE the autocast would stay on after the context. The state is saved and restored
+    here with TE's own ``get_autocast_state`` / ``set_autocast_state`` (or the older
+    ``get_fp8_autocast_state`` / ``set_fp8_autocast_state``)."""
+
+    def __init__(self, context):
+        self.context = context
+        self.save, self.restore = _fp8_state()
+        self.state = None
+
+    def __enter__(self):
+        if self.save is not None:
+            self.state = self.save()
+        return self.context.__enter__()
+
+    def __exit__(self, *exc):
+        try:
+            return self.context.__exit__(*exc)
+        finally:
+            if self.restore is not None:
+                self.restore(self.state)
+
+
+def _forward_in_context(forward, context, *args, **kwargs):
+    """``forward(*args, **kwargs)`` inside ``context()`` (fp8_experts_only: the routed experts),
+    the FP8 state restored after it (``_Scoped``)."""
+    with _Scoped(context()):
+        return forward(*args, **kwargs)
+
+
+def check_recompute(config) -> None:
+    """Full recompute needs recompute_method uniform or block and an integer
+    ``recompute_num_layers >= 1``: a negative count gives no chunk at all for uniform (every layer
+    would be skipped) and no checkpointed layer for block, and 0 fails later inside
+    ``_chunks`` (uniform) or disables recompute (block). Megatron's config only refuses None."""
+    if config.recompute_granularity != "full":
+        return
+    if config.recompute_method not in ("uniform", "block"):
+        raise ValueError(
+            "recompute_granularity full needs recompute_method uniform or block, got "
+            f"{config.recompute_method!r}"
+        )
+    num = config.recompute_num_layers
+    if isinstance(num, bool) or not isinstance(num, int) or num < 1:
+        raise ValueError(
+            f"recompute_granularity full needs an integer recompute_num_layers >= 1, got {num!r}"
+        )
 
 
 class MistralLarge4TransformerBlock(TransformerBlock):
@@ -70,16 +192,10 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         pg_collection=None,
         vp_stage=None,
     ):
-        if config.fp8 or config.fp4:
-            raise NotImplementedError("Mistral Large 4: FP8 / FP4 training is not supported yet (BF16 only)")
+        check_precision(config)
         if config.cpu_offloading:
             raise NotImplementedError("Mistral Large 4: CPU activation offloading is not supported")
-        if config.recompute_granularity == "full" and config.recompute_method not in ("uniform", "block"):
-            raise ValueError(
-                f"recompute_granularity full needs recompute_method uniform or block, got {config.recompute_method!r}"
-            )
-        if config.recompute_granularity == "full" and not int(config.recompute_num_layers or 0):
-            raise ValueError("recompute_granularity full needs recompute_num_layers >= 1")
+        check_recompute(config)
         super().__init__(
             config,
             spec,
@@ -91,7 +207,7 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         )
         self.rotary = MistralLarge4RotaryEmbedding(config)
         self.layer_indices = [layer.layer_number - 1 for layer in self.layers]
-        self.carrier = kv_carrier_needed(
+        self.kv_carrier_needed = kv_carrier_needed(
             config.kv_source_layers,
             config.num_layers,
             config.pipeline_model_parallel_size,
@@ -108,12 +224,62 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         self._check_latent_reachable()
         first = self.layer_indices[0] if self.layer_indices else None
         self._stage_starts_on_shared = first is not None and config.indexer_types[first] == "shared"
+        if getattr(config, "fp8_experts_only", False):
+            self._experts_in_fp8_context()
+
+    # ---- FP8: Megatron's precision context, as TransformerBlock.forward enters it -----------------
+    def _fp8_mode(self):
+        """``(outer, per_layer)``: Megatron's split. Delayed scaling enters one context around the
+        whole layer loop (``outer``); every other recipe one per layer (``per_layer``), also inside
+        the recompute chunks. Both False without FP8, and ``per_layer`` False with
+        ``fp8_experts_only`` (the experts enter it themselves, ``_experts_in_fp8_context``)."""
+        cfg = self.config
+        if not getattr(cfg, "fp8", None):
+            return False, False
+        delayed = cfg.fp8_recipe == Fp8Recipe.delayed
+        return delayed, not delayed and not getattr(cfg, "fp8_experts_only", False)
+
+    def _layer_fp8_context(self, layer_number: int):
+        """Megatron's FP8 context of the layer with global 1-based ``layer_number``
+        (``get_fp8_context`` read at call time, so Primus's FP8 patch of it applies; it is a
+        no-op for a layer ``first_last_layers_bf16`` keeps in BF16)."""
+        return _Scoped(fp8_utils.get_fp8_context(self.config, layer_number - 1))
+
+    def _experts_in_fp8_context(self) -> None:
+        """fp8_experts_only: each MoE layer's routed experts (``mlp.experts``) run their forward
+        inside their layer's FP8 context; everything else of the layer (attention, dense and shared
+        expert MLPs, router, indexer) stays BF16 / FP32. The experts' own forward enters it, so a
+        recompute of the layer enters it again."""
+        for layer in self.layers:
+            experts = getattr(getattr(layer, "mlp", None), "experts", None)
+            if experts is None:
+                continue
+            context = functools.partial(self._layer_fp8_context, layer.layer_number)
+            experts.forward = functools.partial(_forward_in_context, experts.forward, context)
+
+    def _checkpoint(self, run, *args):
+        """Megatron's activation checkpoint of one recompute chunk: TE's under FP8 (it restores the
+        FP8 state for the recompute), ``tensor_parallel.checkpoint`` otherwise, as Megatron's
+        ``checkpointed_forward`` chooses."""
+        if getattr(self.config, "fp8", None):
+            if te_checkpoint is None:
+                raise RuntimeError("Mistral Large 4: FP8 full recompute needs Transformer Engine")
+            return te_checkpoint(
+                run,
+                self.config.distribute_saved_activations,
+                tensor_parallel.random.get_cuda_rng_tracker,
+                self.pg_collection.tp,
+                *args,
+            )
+        return tensor_parallel.checkpoint(run, self.config.distribute_saved_activations, *args)
 
     def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata=None):
         """TransformerBlock's sharded state dict, with the LeRoPE ``rotary.alpha`` marked as one
         tensor replicated over the pipeline (and virtual pipeline) stages.
 
-        Every stage's block holds the same ``alpha`` (one checkpoint tensor for the whole model).
+        Every stage's block holds the same ``alpha`` (one checkpoint tensor for the whole model): it
+        is a frozen buffer (loaded, never trained; ``MistralLarge4RotaryEmbedding``), so the stages'
+        copies cannot drift apart.
         Megatron's default makes it a main replica on each stage (replica id ``(0, tp, dp)``), so a
         torch_dist save with PP > 1 fails validation ("Invalid access pattern"). Only the first
         stage's copy is the main replica; the others are replicas (first replica-id element = the
@@ -122,7 +288,7 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         key = f"{prefix}rotary.alpha"
         sh = sharded.get(key)
         if sh is not None and hasattr(sh, "replica_id"):
-            pp = getattr(getattr(self, "pg_collection", None), "pp", None)
+            pp = self.pg_collection.pp
             pp_rank, pp_size = get_pg_rank(pp), get_pg_size(pp)
             stage = pp_rank + pp_size * int(self.vp_stage or 0)
             rid = tuple(sh.replica_id) if isinstance(sh.replica_id, tuple) else (sh.replica_id,)
@@ -148,7 +314,11 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         ``(0, v + 1)``), so the latent travels in the P2P tensor of every transfer after the source."""
         src = self.shared_kv_layer
         # stage-level facts: the source is in this stage, or the carrier brings its latent here
-        if src is None or src in self.layer_indices or (self.carrier and self._source_ran_before_stage):
+        if (
+            src is None
+            or src in self.layer_indices
+            or (self.kv_carrier_needed and self._source_ran_before_stage)
+        ):
             return
         consumer = next(
             (i for i in self.layer_indices if i > src and self.config.kv_source_layer(i) == src), None
@@ -182,23 +352,25 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         return flat.view(b, s, r).transpose(0, 1)
 
     def _expected_local_seq(self):
-        """The stage-local sequence rows of the P2P tensor: ``seq_length // cp`` (``// tp`` with
-        sequence parallelism), or None when the length is not fixed (``variable_seq_lengths``) or
+        """The stage-local sequence rows of the P2P tensor: ``pp_carrier_seq_length // cp``
+        (``// tp`` with sequence parallelism; the builder sets it to ``args.seq_length``), or None when the length is not fixed (``variable_seq_lengths``) or
         not known (``pp_carrier_seq_length`` unset)."""
         cfg = self.config
         seq = getattr(cfg, "pp_carrier_seq_length", None)
         if not seq or getattr(cfg, "variable_seq_lengths", False):
             return None
-        pgs = getattr(self, "pg_collection", None)
-        cp = pgs.cp.size() if pgs is not None else 1
-        tp = pgs.tp.size() if pgs is not None and getattr(cfg, "sequence_parallel", False) else 1
-        return int(seq) // (cp * tp)
+        return int(seq) // (self.pg_collection.cp.size() * self._sp_tp())
+
+    def _sp_tp(self) -> int:
+        """The TP size the sequence is split by: TP with sequence parallelism, else 1
+        (``pg_collection`` is set by ``TransformerBlock.__init__``)."""
+        return self.pg_collection.tp.size() if self.config.sequence_parallel else 1
 
     def _split_input(self, x):
         """(hidden, latent) from the received P2P tensor; latent None when the source layer has
         not run before this stage (the carrier's rows are then zeros). A stage that builds no
         layers forwards the received latent unchanged (zeros or the source's)."""
-        if not self.carrier or self.pre_process:
+        if not self.kv_carrier_needed or self.pre_process:
             return x, None
         total, h = x.size(0), x.size(-1)
         r = int(self.config.kv_lora_rank)
@@ -207,7 +379,7 @@ class MistralLarge4TransformerBlock(TransformerBlock):
             # no fixed sequence length (variable_seq_lengths, or a config built without args):
             # s + ceil(s * r / h) == total: s is the largest s with that sum (unique, as rows grow with s)
             s = (total * h) // (h + r)
-            while s + kv_carrier_rows(s, r, h) > total:
+            while s > 0 and s + kv_carrier_rows(s, r, h) > total:
                 s -= 1
         if s <= 0 or s + kv_carrier_rows(s, r, h) != total:
             raise RuntimeError(
@@ -222,7 +394,7 @@ class MistralLarge4TransformerBlock(TransformerBlock):
     def _join_output(self, h, latent):
         """The P2P tensor to send: hidden states, then the densely packed latent; zero rows while
         the source layer has not run yet; an error if it ran and the latent is missing."""
-        if not self.carrier or self.post_process:
+        if not self.kv_carrier_needed or self.post_process:
             return h
         if self._source_ran_by_stage_end and latent is None:
             raise RuntimeError(
@@ -300,13 +472,13 @@ class MistralLarge4TransformerBlock(TransformerBlock):
     def _context(self, hidden_states, packed_seq_params, position_ids=None, attention_mask=None):
         cfg = self.config
         s = hidden_states.size(0)
-        tp = self.pg_collection.tp.size() if cfg.sequence_parallel else 1
-        full = s * tp  # this CP rank's rows, after the SP gather
+        full = s * self._sp_tp()  # this CP rank's rows, after the SP gather
         cp = self.pg_collection.cp
-        pos = positions_for(full, hidden_states.device, cp if cp.size() > 1 else None, packed_seq_params)
+        cp_size = cp.size()
+        pos = positions_for(full, hidden_states.device, cp if cp_size > 1 else None, packed_seq_params)
         if (
             packed_seq_params is None
-            and cp.size() == 1
+            and cp_size == 1
             and position_ids is not None
             and not getattr(self, "_checked_positions", False)
         ):
@@ -321,13 +493,13 @@ class MistralLarge4TransformerBlock(TransformerBlock):
             inv_freq = self.rotary.scaled_inv_freq()
             if not (cfg.fused_lerope and fused_lerope_available(hidden_states)):
                 freqs = self.rotary.freqs(pos, inv_freq)
-        total = full * cp.size()
+        total = full * cp_size
         if packed_seq_params is not None and getattr(packed_seq_params, "max_seqlen_q", None):
             # THD: each document attends only to itself, so the longest document decides
             total = int(packed_seq_params.max_seqlen_q)
         sparse = total > int(cfg.index_topk)
         if sparse:
-            if cp.size() > 1:
+            if cp_size > 1:
                 raise NotImplementedError(
                     "Mistral Large 4 DSA sparse attention (sequence > index_topk) with context parallelism is "
                     "not supported; use context_parallel_size 1 or seq_length <= index_topk"
@@ -336,17 +508,17 @@ class MistralLarge4TransformerBlock(TransformerBlock):
             if attention_mask is not None and not getattr(self, "_checked_sparse_mask", False):
                 self._check_sparse_mask(attention_mask, full)
                 self._checked_sparse_mask = True
+            if self._stage_starts_on_shared:
+                raise RuntimeError(
+                    "Mistral Large 4: a pipeline stage starting on a 'shared' indexer layer cannot "
+                    "run sparse attention; start each stage on a full-indexer layer"
+                )
             if not getattr(self, "_logged_sparse", False):
                 self._logged_sparse = True
                 log_single_rank(
                     logger,
                     logging.INFO,
                     f"[Mistral-Large-4] DSA sparse attention: sequence {total} > index_topk {cfg.index_topk}",
-                )
-            if self._stage_starts_on_shared:
-                raise RuntimeError(
-                    "Mistral Large 4: a pipeline stage starting on a 'shared' indexer layer cannot "
-                    "run sparse attention; start each stage on a full-indexer layer"
                 )
         # log(pos + 1) in fp32 once per forward: every layer's and indexer's SSMax reads it
         log_pos = (pos.float() + 1.0).log()
@@ -365,15 +537,18 @@ class MistralLarge4TransformerBlock(TransformerBlock):
     def _run_layer(self, layer, h, latent, ctx, attention_mask, packed_seq_params, padding_mask):
         attn = layer.self_attention
         attn.set_forward_context(ctx, latent if attn.consumes_kv else None)
-        out, _ = layer(
-            hidden_states=h,
-            attention_mask=attention_mask,
-            packed_seq_params=packed_seq_params,
-            padding_mask=padding_mask,
-        )
-        new_latent = attn.latent_out if attn.stores_kv else None
-        attn.latent_out = None
-        attn.set_forward_context(None)
+        try:
+            out, _ = layer(
+                hidden_states=h,
+                attention_mask=attention_mask,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+            )
+            new_latent = attn.latent_out if attn.stores_kv else None
+        finally:
+            # also on an exception: no per-forward tensors stay attached to the module
+            attn.latent_out = None
+            attn.set_forward_context(None)
         return out, new_latent
 
     def _chunks(self):
@@ -454,7 +629,9 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         rng = (
             tensor_parallel.get_cuda_rng_tracker().fork() if self.config.sequence_parallel else nullcontext()
         )
-        with rng:
+        outer_fp8, per_layer_fp8 = self._fp8_mode()
+        outer = _Scoped(fp8_utils.get_fp8_context(self.config)) if outer_fp8 else nullcontext()
+        with rng, outer:
             for layers, recompute, consumes, stores, sources in self._plan():
                 # top-k of earlier chunks that this chunk's shared layers reuse: captured now, and
                 # restored when run() starts, so a full-recompute backward (chunks recomputed last
@@ -468,16 +645,20 @@ class MistralLarge4TransformerBlock(TransformerBlock):
                         ctx["keep"].clear()
                         ctx["topk"].update(_incoming)  # the keep mask is rebuilt from it
                     for layer in _layers:
-                        h, new_lat = self._run_layer(
-                            layer, h, lat, ctx, attention_mask, packed_seq_params, padding_mask
-                        )
+                        # per layer, as Megatron's layer loop and its recompute chunks enter it: run is
+                        # also what a recompute replays, so the recomputed layer is in it too
+                        fp8 = self._layer_fp8_context(layer.layer_number) if per_layer_fp8 else nullcontext()
+                        with fp8:
+                            h, new_lat = self._run_layer(
+                                layer, h, lat, ctx, attention_mask, packed_seq_params, padding_mask
+                            )
                         if new_lat is not None:  # a layer that stores its latent (_run_layer)
                             lat = new_lat
                     return (h, lat) if _stores else h
 
                 args = (hidden_states, latent) if consumes and latent is not None else (hidden_states,)
                 if recompute:
-                    out = tensor_parallel.checkpoint(run, self.config.distribute_saved_activations, *args)
+                    out = self._checkpoint(run, *args)
                 else:
                     out = run(*args)
                 if stores:
@@ -487,8 +668,14 @@ class MistralLarge4TransformerBlock(TransformerBlock):
         if self.final_layernorm is not None:
             hidden_states = self.final_layernorm(hidden_states)
         out = self._join_output(hidden_states, latent)
-        if not self.pre_process and len(self.layers) == 0 and self.final_layernorm is None:
-            # empty pass-through stage: do not return the received P2P buffer itself (the schedule
-            # reuses / frees it)
+        if (
+            out is hidden_states
+            and not self.pre_process
+            and len(self.layers) == 0
+            and self.final_layernorm is None
+        ):
+            # empty pass-through stage returning the received tensor itself (no carrier rows were
+            # joined, which make a new tensor): do not return the P2P buffer (the schedule reuses
+            # / frees it)
             out = out.clone()
         return make_viewless_tensor(inp=out, requires_grad=True, keep_graph=True)

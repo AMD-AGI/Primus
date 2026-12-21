@@ -6,19 +6,23 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 # Mistral Large 4 1T-A52B (text decoder) BF16 pretraining on MI325X.
 #   model: primus/configs/models/megatron/mistral_Large_4_1T_A52B.yaml
 #   Defaults are the full-scale layout.
-#   Layout: TP8 x PP3 x EP32 (sequence parallel on, CP1) = 96 GPUs on 12 nodes, token dispatch
+#   Layout: TP8, PP3, EP32 (sequence parallel on, CP1) on 96 GPUs (12 nodes; EP spans the TP x DP ranks), token dispatch
 #   by Megatron's alltoall (use_turbo_deepep false). Stages start at layers 0, 24, 48.
 #   Default global batch 64 (16 micro-batches of 1 per pipeline at data parallel 4), the MI355X
-#   layout; it was not measured at full scale on MI325X.
-#   If it does not fit (longer sequences): recompute_granularity full, or PRIMUS_PP=6 PRIMUS_GBS=96
+#   layout; it was not measured at full scale on MI325X, whose 256 GB leave less headroom (at
+#   EP32 the expert data-parallel size is 1, so the experts' optimizer state is not sharded).
+#   If it does not fit: recompute_granularity full with
+#   recompute_method uniform and recompute_num_layers 1, or PRIMUS_PP=6 PRIMUS_GBS=96
 #   on 24 nodes.
-#   EP8 with Primus-Turbo DeepEP inside a node (only a code-path check for this model: the
-#   weekly 4-layer trainer test, 3 iterations, finite losses and grad norms; not validated at scale):
+#   EP8 with Primus-Turbo DeepEP inside a node (exercised only on a reduced-layer model; not
+#   validated at scale):
 #   PRIMUS_EP=8 PRIMUS_TURBO_DEEPEP=true PRIMUS_PP=6 PRIMUS_GBS=96 PRIMUS_TURBO_DEEPEP_NUM_CU=64 on 24 nodes.
 #   EP above 8 with DeepEP needs an image whose Primus-Turbo is built with rocSHMEM, and
 #   turbo_deepep_num_cu <= 32 at EP >= 16. Every pipeline stage must start on a full-indexer
 #   layer (indexer_types), checked before the model is built: with an even split of the 72
-#   layers, PRIMUS_PP 1, 2, 3, 6, 9 or 18 (PP 4, 8, 12, 24, 36 are refused).
+#   layers, PRIMUS_PP 1, 2, 3, 6, 9 or 18 (PP 4, 8, 12, 24, 36, 72 are refused); the PP must also
+#   divide the GPU count / (TP x CP) and fit memory; EP must divide the 128 experts, and EP x ETP
+#   must divide TP x CP x DP.
 #   MoE with TP > 1 needs sequence_parallel: keep PRIMUS_SP true whenever PRIMUS_TP > 1.
 #   Depth-reduced runs on one node override the layout (see tests/trainer/test_megatron_trainer.py).
 
@@ -44,7 +48,9 @@ modules:
       # multiple of MBS x DP. Set PRIMUS_GBS when PRIMUS_TP / PRIMUS_PP / PRIMUS_CP or the node count change.
       global_batch_size: ${PRIMUS_GBS:64}
       # <= index_topk (2048): every causal key is selected, so attention is the dense causal
-      # kernel (Primus-Turbo's here; TE's when CP > 1), exact. Longer sequences (> index_topk) run the eager (unfused) DSA path.
+      # kernel (Primus-Turbo's here; TE's when CP > 1), exact. Longer sequences (> index_topk) run the eager (unfused) DSA path and
+      # need a trained indexer: they start from a checkpoint (load / pretrained_checkpoint), else
+      # the build refuses them (allow_untrained_indexer is for code-path tests only).
       seq_length: ${PRIMUS_SEQ_LENGTH:2048}
       lr: 1.0e-5
       min_lr: 0.0
@@ -62,6 +68,7 @@ modules:
       expert_model_parallel_size: ${PRIMUS_EP:32}
       expert_tensor_parallel_size: ${PRIMUS_ETP:1}
       sequence_parallel: ${PRIMUS_SP:true}
+      context_parallel_size: ${PRIMUS_CP:1}
       overlap_grad_reduce: true
       overlap_param_gather: true
       gradient_accumulation_fusion: false

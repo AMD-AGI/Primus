@@ -9,8 +9,11 @@
 Every layer is a Megatron ``TransformerLayer``: RMSNorm, ``MistralLarge4Attention`` (an
 ``MLASelfAttention``), RMSNorm, then a dense SwiGLU ``MLP`` on the first
 ``first_k_dense_replace`` layers and Megatron's ``MoELayer`` (TopKRouter, routed experts, one
-shared expert) on the others. With ``transformer_impl: transformer_engine`` (training) the norms
-and linears are TE's and the routed experts are grouped through Primus-Turbo or TE; with
+shared expert) on the others; the router is ``MistralLarge4TopKRouter`` (Megatron's routing,
+experts selected on the reference's fp32 softmax). With ``transformer_impl: transformer_engine`` (training) the norms
+and linears are TE's, and the routed experts follow ``moe_grouped_gemm``: on, a grouped GEMM
+(Primus-Turbo's with ``use_turbo_grouped_gemm``, else TE's); off, Megatron's ``SequentialMLP``
+of TE linears; with
 ``local`` (CPU tests, the converter's checks) the norms, MLP and experts are Megatron's local
 modules and the core attention is ``EagerCoreAttention``.
 """
@@ -49,6 +52,9 @@ from primus.backends.megatron.core.transformer.mistral_large4.attention import (
     EagerCoreAttention,
     MistralLarge4Attention,
     MistralLarge4Indexer,
+)
+from primus.backends.megatron.core.transformer.mistral_large4.router import (
+    MistralLarge4TopKRouter,
 )
 
 __all__ = ["get_mistral_large4_decoder_block_spec", "get_mistral_large4_layer_spec", "moe_layer_pattern"]
@@ -97,6 +103,15 @@ def get_mistral_large4_layer_spec(config, is_moe: bool, backend=None) -> ModuleS
         mlp = get_mlp_module_spec_for_backend(
             backend=backend, num_experts=config.num_moe_experts, moe_grouped_gemm=config.moe_grouped_gemm
         )
+        # the experts selected as the reference selects them (router.py)
+        submodules = mlp.keywords["submodules"]
+        if not hasattr(submodules, "router"):
+            # MoESubmodules without a router slot: MoELayer would build Megatron's stock router
+            raise RuntimeError(
+                f"Mistral Large 4: {type(submodules).__name__} has no router slot; the reference router "
+                "(MistralLarge4TopKRouter) cannot be installed"
+            )
+        submodules.router = MistralLarge4TopKRouter
     else:
         # dense SwiGLU with an explicit pre-MLP norm (not fused into fc1), like every other layer
         mlp = partial(
@@ -105,7 +120,8 @@ def get_mistral_large4_layer_spec(config, is_moe: bool, backend=None) -> ModuleS
                 linear_fc1=backend.column_parallel_linear(), linear_fc2=backend.row_parallel_linear()
             ),
         )
-    local = not hasattr(backend, "linear")
+    # the local backend (_backend's LocalSpecProvider) has no non-TP linear; TE's providers do
+    local = isinstance(backend, LocalSpecProvider)
     # TE: a duplicated (non-TP) TELinear for MLA's kv_a; local backend: ColumnParallelLinear
     kv_down = backend.column_parallel_linear() if local else backend.linear()
     attention = ModuleSpec(
@@ -148,8 +164,10 @@ def get_mistral_large4_decoder_block_spec(
     count = get_num_layers_to_build(config, vp_stage=vp_stage, pp_rank=pp_rank)
     pattern = moe_layer_pattern(config)
     # the spec depends only on dense / MoE (per-layer attention variants come from the layer number)
-    by_kind = {k: get_mistral_large4_layer_spec(config, is_moe=k, backend=backend) for k in (False, True)}
-    specs = [by_kind[pattern[i] == 1] for i in range(offset, offset + count)]
+    # only the kinds this stage builds (a dense-only config never builds the MoE spec)
+    kinds = [pattern[i] == 1 for i in range(offset, offset + count)]
+    by_kind = {k: get_mistral_large4_layer_spec(config, is_moe=k, backend=backend) for k in set(kinds)}
+    specs = [by_kind[k] for k in kinds]
     return TransformerBlockSubmodules(
         layer_specs=specs, layer_norm=backend.layer_norm(rms_norm=True, for_qk=False)
     )

@@ -21,12 +21,13 @@ import sys
 
 from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
     MODEL_TYPE,
+    RUN_MARK,
     is_mistral_large4_args,
     kv_carrier_needed,
     kv_carrier_rows,
 )
 from primus.core.patches import PatchContext, get_args, register_patch
-from primus.core.utils.flag_utils import bool_flag
+from primus.core.utils.flag_utils import bool_flag, config_flag
 from primus.core.utils.module_utils import log_rank_0
 
 # a model-neutral mark on the wrappers this patch installs (get_tensor_shapes and the interleaved
@@ -36,7 +37,8 @@ WIRE_OWNER_ATTR = "_primus_pp_wire_owner"
 # the values a wrapper of this patch was built with (and ``__wrapped__``, set by functools.wraps,
 # is the function it wraps): a second application with other values rebuilds the wrapper from
 # the unwrapped function when ours is the outermost wrapper; when ours sits under another
-# wrapper it cannot be rebuilt without dropping that wrapper, and the patch raises RuntimeError
+# wrapper it cannot be rebuilt without dropping that wrapper, so it is kept as is (it reads
+# kv_lora_rank / hidden_size / sequence_parallel at call time; the stored values are only fallbacks)
 WIRE_PARAMS_ATTR = "_primus_mistral_large4_wire_params"
 # attributes other models' PP shape patches set on their wrappers: Kimi K3's get_tensor_shapes
 # (kimi_k3_pp_shape_patches.py) and DeepSeek-V4's get_tensor_shapes / interleaved schedule
@@ -102,9 +104,9 @@ def _wire_params(fn):
 
 
 def _wants_mistral_large4_pp_shape_patch(ctx: PatchContext) -> bool:
-    # this model only (args.model_type), and only when the P2P tensor carries the shared KV latent
-    args = get_args(ctx)
-    return is_mistral_large4_args(args) and _carrier_needed_by_lists(args)
+    # this model only, by the call-time predicate (model_type or the builder's RUN_MARK), and only
+    # when the P2P tensor carries the shared KV latent
+    return _run_needs_carrier(get_args(ctx))
 
 
 def _carrier_needed_by_lists(args) -> bool:
@@ -117,18 +119,54 @@ def _carrier_needed_by_lists(args) -> bool:
     )
 
 
-def _current_run_needs_carrier() -> bool:
+def _run_needs_carrier(args) -> bool:
+    """The one rule, at install time and at call time: ``args`` (or a model config) are this
+    model's run (``model_type`` ``mistral_large4``, or the builder's ``RUN_MARK``) and its pipeline
+    and per-layer lists make the P2P tensor carry the shared KV latent."""
+    this_model = is_mistral_large4_args(args) or bool(getattr(args, RUN_MARK, False))
+    return this_model and _carrier_needed_by_lists(args)
+
+
+def _config_needs_carrier(config) -> bool:
+    """Without global args: whether the model ``config`` the schedule passes needs the rows. Only
+    this model's config (``MistralLarge4TransformerConfig``: it carries the per-layer lists) can;
+    any other config, or none, gives Megatron's own shapes."""
+    if config is None or not hasattr(config, "kv_source_layers"):
+        return False
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_transformer_config import (
+        MistralLarge4TransformerConfig,
+    )
+
+    if not isinstance(config, MistralLarge4TransformerConfig):
+        return False
+    return _carrier_needed_by_lists(config)
+
+
+def _current_run_needs_carrier(config=None) -> bool:
     """Whether the run calling a wrapper now needs the carrier rows, decided at call time from
     Megatron's global args (the same namespace as the Primus params: Megatron's parse_args returns
     them). The wrappers are module-level and stay installed after their run, so a later run in the
-    same process (a test session, a sweep) must decide from its own args.
+    same process (a test session, a sweep) must decide from its own args (``_run_needs_carrier``,
+    the install-time rule): another family's run gets Megatron's own shapes even if its args carry
+    lists of the same names; so does a run with PP 1 or without KV sharing.
 
-    ``model_type`` is not checked here: Megatron's ``get_model`` replaces it with a ``ModelType`` enum
-    before the first P2P call. The per-layer lists decide instead: only this model sets
-    ``kv_source_layers``, so another model's run (no lists) or a run with PP 1 gets Megatron's own
-    shapes. Without global args (none set up in this process) nothing is added."""
+    Without global args (unreachable in this process) the decision comes from the model ``config``
+    the schedule passes (``_config_needs_carrier``: only a Mistral Large 4 config with KV sharing
+    across PP > 1 adds rows); without such a config, Megatron's own shapes. Nothing is assumed
+    from the run that installed the wrappers."""
     args = _global_args()
-    return args is not None and _carrier_needed_by_lists(args)
+    if args is None:
+        return _config_needs_carrier(config)
+    return _run_needs_carrier(args)
+
+
+def _live_kv_lora_rank(fallback: int) -> int:
+    """``kv_lora_rank`` of the run calling a wrapper now (Megatron's global args, read at call
+    time like ``_current_run_needs_carrier``), so a later run with another rank in the same
+    process sizes its own rows; ``fallback`` (the installing run's) when the args have none."""
+    args = _global_args()
+    rank = getattr(args, "kv_lora_rank", None)
+    return int(rank) if rank is not None else int(fallback)
 
 
 def _global_args():
@@ -151,14 +189,15 @@ def make_get_tensor_shapes(original, kv_lora_rank: int):
     @functools.wraps(original)
     def get_tensor_shapes(*args, **kwargs):
         shapes = original(*args, **kwargs)
-        if not _current_run_needs_carrier():
+        if not _current_run_needs_carrier(kwargs.get("config")):
             return shapes
         # [()] with variable_seq_lengths: the sender transmits the real shape, nothing to change
+        rank = _live_kv_lora_rank(kv_lora_rank)
         return [
             (
                 shape
                 if len(shape) == 0
-                else (shape[0] + kv_carrier_rows(shape[0], kv_lora_rank, shape[2]),) + tuple(shape[1:])
+                else (shape[0] + kv_carrier_rows(shape[0], rank, shape[2]),) + tuple(shape[1:])
             )
             for shape in shapes
         ]
@@ -180,7 +219,7 @@ def make_interleaved_schedule(original, kv_lora_rank: int, hidden_size: int, seq
 
     @functools.wraps(original)
     def schedule(*args, **kwargs):
-        if not _current_run_needs_carrier():
+        if not _current_run_needs_carrier(_model_config(kwargs.get("model"))):
             return original(*args, **kwargs)
         if kwargs.get("seq_length") is None:
             raise TypeError(
@@ -194,7 +233,7 @@ def make_interleaved_schedule(original, kv_lora_rank: int, hidden_size: int, seq
         h = int(_config_value(config, "hidden_size", hidden_size))
         div = cp * (tp if sp else 1)
         s = int(kwargs["seq_length"]) // div
-        kwargs["seq_length"] = (s + kv_carrier_rows(s, kv_lora_rank, h)) * div
+        kwargs["seq_length"] = (s + kv_carrier_rows(s, _live_kv_lora_rank(kv_lora_rank), h)) * div
         return original(*args, **kwargs)
 
     setattr(schedule, WIRE_OWNER_ATTR, MODEL_TYPE)
@@ -221,7 +260,7 @@ def _model_config(model):
 
 def _config_value(config, name: str, default):
     """``config.<name>``; ``default`` when there is no config or it lacks (or leaves unset) ``name``."""
-    value = getattr(config, name, None) if config is not None else None
+    value = getattr(config, name, None)
     return default if value is None else value
 
 
@@ -250,7 +289,7 @@ def patch_mistral_large4_pp_tensor_shape(ctx: PatchContext):
 
     args = get_args(ctx)
     for flag in ("patch_zero_bubble", "patch_primus_pipeline"):
-        if bool_flag(getattr(args, flag, False), flag, False):
+        if config_flag(args, flag, False):
             raise NotImplementedError(
                 f"Mistral Large 4 KV sharing with pipeline parallelism does not support {flag}"
             )
@@ -271,9 +310,7 @@ def patch_mistral_large4_pp_tensor_shape(ctx: PatchContext):
         "forward_backward_pipelining_with_interleaving": {
             "kv_lora_rank": kv_lora_rank,
             "hidden_size": hidden_size,
-            "sequence_parallel": bool_flag(
-                getattr(args, "sequence_parallel", False), "sequence_parallel", False
-            ),
+            "sequence_parallel": config_flag(args, "sequence_parallel", False),
         },
     }
     makers = {
@@ -282,7 +319,8 @@ def patch_mistral_large4_pp_tensor_shape(ctx: PatchContext):
             fn, p["kv_lora_rank"], p["hidden_size"], p["sequence_parallel"]
         ),
     }
-    changed = False
+    # decide every function first, then set: no half-patched schedules module
+    plan = {}
     for n in names:
         fn = fns[n]
         if states[n] == "ours":
@@ -290,18 +328,23 @@ def patch_mistral_large4_pp_tensor_shape(ctx: PatchContext):
             if params == wanted[n]:
                 continue
             if not _is_our_wrapper(fn):
-                # ours is under another wrapper: it cannot be rebuilt without dropping that wrapper
-                raise RuntimeError(
-                    f"Mistral Large 4 PP wire: {n} was sized with {params} under another wrapper; "
-                    f"this run needs {wanted[n]}"
+                # ours is under another (benign) wrapper: kept as it is. The wrappers read
+                # kv_lora_rank (and the interleaved one hidden_size / sequence_parallel) at call
+                # time; the values baked in are fallbacks only, so the wire is this run's
+                log_rank_0(
+                    f"[Patch:megatron.mistral_large4.pp_tensor_shape] {n}: kept under another wrapper "
+                    f"(built with {params}; sized at call time from this run's {wanted[n]})"
                 )
+                continue
             fn = fn.__wrapped__  # rebuild from the unwrapped function with this run's values
-        setattr(schedules_module, n, makers[n](fn, wanted[n]))
-        changed = True
-    if not changed:
+        plan[n] = makers[n](fn, wanted[n])
+    for n, wrapped in plan.items():
+        setattr(schedules_module, n, wrapped)
+    if not plan:
         log_rank_0("[Patch:megatron.mistral_large4.pp_tensor_shape] PP wire already sized; skipping")
         return
     log_rank_0(
-        "[Patch:megatron.mistral_large4.pp_tensor_shape] PP wire seq_len + ceil(seq_len * "
-        f"{kv_lora_rank} / {hidden_size}) rows (hidden + shared KV latent)"
+        "[Patch:megatron.mistral_large4.pp_tensor_shape] PP wire: the stage-local s rows (seq_len / CP, "
+        "/ TP with SP) + ceil(s * kv_lora_rank / hidden_size) rows of the shared KV latent, read at call "
+        f"time (this run: kv_lora_rank {kv_lora_rank}, hidden_size {hidden_size})"
     )

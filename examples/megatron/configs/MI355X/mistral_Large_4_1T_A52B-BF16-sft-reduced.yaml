@@ -24,8 +24,9 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   whole checkpoint; Megatron's torch_dist load reads the first num_layers layers. Per GPU at 16
 #   layers: experts 217B / 8 = 27B (54 GB bf16, no gradient or optimizer state), the rest ~7B
 #   replicated (14 GB bf16 + 28 GB fp32 grads + 84 GB / 8 sharded Adam state) = ~107 GB of the
-#   MI355X's 288 GB. With all 72 layers on one node the routed experts alone are ~127B
-#   parameters per GPU at EP8: it does not fit.
+#   MI355X's 288 GB. With all 72 layers on one node the routed experts alone (71 MoE
+#   layers; the 16-layer cut has 15, after the dense layer 0) are ~129B parameters per GPU at
+#   EP8: it does not fit.
 
 modules:
   post_trainer:
@@ -48,7 +49,7 @@ modules:
 
       # hyper parameters
       train_iters: ${PRIMUS_TRAIN_ITERS:20}
-      micro_batch_size: 1
+      micro_batch_size: ${PRIMUS_MBS:1}
       # Rule for any layout: DP = GPUs / (TP x PP x CP) (EP does not change DP), and GBS must be a
       # multiple of MBS x DP. Set PRIMUS_GBS when PRIMUS_TP / PRIMUS_PP / PRIMUS_CP or the node count change.
       global_batch_size: ${PRIMUS_GBS:8}
@@ -67,8 +68,9 @@ modules:
       tensor_model_parallel_size: ${PRIMUS_TP:1}
       pipeline_model_parallel_size: ${PRIMUS_PP:1}
       expert_model_parallel_size: ${PRIMUS_EP:8}
-      expert_tensor_parallel_size: 1
-      context_parallel_size: 1
+      expert_tensor_parallel_size: ${PRIMUS_ETP:1}
+      context_parallel_size: ${PRIMUS_CP:1}
+      # MoE with TP > 1 needs sequence_parallel: set PRIMUS_SP true whenever PRIMUS_TP > 1
       sequence_parallel: ${PRIMUS_SP:false}
       use_distributed_optimizer: true
       overlap_grad_reduce: true
@@ -91,8 +93,9 @@ modules:
       no_save_rng: true
       disable_last_saving: true
       ckpt_format: torch_dist
-      # strict load: a model tensor the converted checkpoint does not hold fails the load instead of
-      # keeping its random init (checkpoint layers past num_layers are not read, so not raise_all)
+      # strict load: a model tensor the converted checkpoint does not hold ("unexpected" in Megatron's
+      # terms) fails the load instead of keeping its random init. Checkpoint tensors the model does
+      # not read ("missing") are allowed: PRIMUS_NUM_LAYERS may cut the depth below the converted one
       dist_ckpt_strictness: raise_unexpected
       auto_detect_ckpt_format: true
 
@@ -107,17 +110,20 @@ modules:
       # experiments use Primus-Turbo attention at CP1.
       use_turbo_attention: false
       use_turbo_grouped_gemm: true
+      # dense linears on Primus-Turbo's GEMM (TP 1 here): for an FP8 run (fp8 e4m3, fp8_recipe
+      # blockwise) this is the GEMM that has a blockwise kernel on gfx950; Transformer Engine's
+      # does not. PRIMUS_TURBO_GEMM=false keeps the dense linears on Transformer Engine
+      use_turbo_gemm: ${PRIMUS_TURBO_GEMM:true}
       use_turbo_rms_norm: true
       # fused cross-entropy over the 204,800-entry vocabulary (as in the pretrain configs)
       cross_entropy_loss_fusion: true
       cross_entropy_fusion_impl: "te"
-      # DeepEP off by default (Megatron's alltoall, the dispatcher this recipe was validated with:
-      # fine-tuning from the converted release, finite losses). DeepEP for this model is not
-      # validated yet; PRIMUS_TURBO_DEEPEP=true opts in (EP8 inside one node)
+      # DeepEP off by default (Megatron's alltoall). DeepEP for this model is not validated
+      # yet; PRIMUS_TURBO_DEEPEP=true opts in (EP8 inside one node)
       use_turbo_deepep: ${PRIMUS_TURBO_DEEPEP:false}
-      # one node (EP8, intra-node DeepEP, no rocm_arg_validation limit): 160 of MI355X's 256 CUs for
-      # dispatch / combine, as the other single-node MI355X MoE examples (deepseek_v2_lite pretrain)
-      turbo_deepep_num_cu: ${PRIMUS_TURBO_DEEPEP_NUM_CU:160}
+      # one node (EP8, intra-node DeepEP, no rocm_arg_validation limit): 64 CUs for dispatch /
+      # combine, as the EP8 DeepEP recipe of the multi-node pretrain / SFT examples
+      turbo_deepep_num_cu: ${PRIMUS_TURBO_DEEPEP_NUM_CU:64}
       # not set: use_turbo_fused_act_with_probs (needs a Primus-Turbo whose swiglu_with_probs
       # accepts clamp_limit, which PrimusGroupedMLP passes) and moe_use_fused_router_with_aux_score (the
       # release renormalises a softmax over all 128 experts on the top-4, which that op does not take).

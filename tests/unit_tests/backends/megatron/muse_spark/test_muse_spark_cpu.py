@@ -2567,12 +2567,15 @@ def test_the_muse_spark_bool_keys_share_one_parser(value, expected):
 
 
 def test_model_types_re_exports_the_flag_utils_names():
-    """model_types re-exports bool_flag from primus.core.utils.flag_utils."""
+    """model_types re-exports bool_flag and config_flag (in __all__, as on main) and TRUE_TEXT /
+    FALSE_TEXT (module attributes, as on main) from primus.core.utils.flag_utils."""
     from primus.backends.megatron.core.models.muse_spark import model_types
     from primus.core.utils import flag_utils
 
-    assert "bool_flag" in model_types.__all__
-    assert model_types.bool_flag is flag_utils.bool_flag
+    for name in ("bool_flag", "config_flag"):
+        assert name in model_types.__all__
+    for name in ("bool_flag", "config_flag", "TRUE_TEXT", "FALSE_TEXT"):
+        assert getattr(model_types, name) is getattr(flag_utils, name)
 
 
 @pytest.mark.parametrize("value", [None, "", "   "])

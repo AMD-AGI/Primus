@@ -5,14 +5,24 @@
 ###############################################################################
 
 """Helpers shared by the Muse Spark patches: the model-type condition, flag parsing
-(``config_flag``; ``bool_flag`` is re-exported from ``primus.core.utils.flag_utils``) and
-merged-args access."""
+(``bool_flag`` / ``config_flag``, re-exported from ``primus.core.utils.flag_utils`` for
+existing importers), merged-args access (``backend_args_of``, ``merged_args_of``), the
+``fail_fast`` patch decorator and the Muse Spark parameter mark (``mark_muse_spark_param`` /
+``has_muse_spark_param``, ``MUSE_SPARK_PARAM_ATTR``)."""
 
 import functools
 
 from primus.backends.megatron.core.models.muse_spark.layer_patterns import MODEL_TYPE
 from primus.core.patches import get_args
-from primus.core.utils.flag_utils import bool_flag  # noqa: F401 - re-exported
+
+# Backward-compatible aliases of primus.core.utils.flag_utils (bool_flag / config_flag in __all__,
+# TRUE_TEXT / FALSE_TEXT module attributes, not in __all__); new code imports from flag_utils
+from primus.core.utils.flag_utils import (  # noqa: F401
+    FALSE_TEXT,
+    TRUE_TEXT,
+    bool_flag,
+    config_flag,
+)
 from primus.core.utils.module_utils import error_rank_0
 
 __all__ = [
@@ -67,14 +77,6 @@ def fail_fast(patch_id):
         return wrapper
 
     return decorator
-
-
-def config_flag(config, key, default) -> bool:
-    """The boolean ``key`` of a model config, parsed with :func:`bool_flag`: ``default`` when
-    the config has no such attribute or it is unset (None / a blank string, e.g. YAML ``~`` or
-    an unset env value), so a default-on kernel is not turned off by an empty value;
-    ``"false"`` / ``"0"`` are False and a typo raises ValueError."""
-    return bool_flag(getattr(config, key, None), key, default)
 
 
 def backend_args_of(ctx):

@@ -31,6 +31,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
+# isort: split
+# the modules under test import Megatron-LM: skip (not error) where it is not installed
+pytest.importorskip("megatron.core")
+# isort: split
 import torch.nn.functional as F
 
 from primus.backends.megatron.checkpoint import (
@@ -229,8 +234,8 @@ class DictStore:
         return set(self.d)
 
 
-def build_config():
-    return MistralLarge4TransformerConfig(
+def build_config(**overrides):
+    kwargs = dict(
         num_layers=NL,
         hidden_size=H,
         ffn_hidden_size=FF,
@@ -284,6 +289,8 @@ def build_config():
         apply_rope_fusion=False,
         persist_layer_norm=False,
     )
+    kwargs.update(overrides)
+    return MistralLarge4TransformerConfig(**kwargs)
 
 
 requires_gpu = pytest.mark.skipif(
@@ -370,6 +377,88 @@ def test_config_per_layer_helpers():
     nope = cfg.layer_config(3)
     assert nope.qk_pos_emb_head_dim == 0 and nope.qk_head_dim == NOPE + ROPE
     assert cfg.layer_config(0) is cfg
+    # every NoPE layer gets the same NoPE config object, re-synced with the model config: an
+    # attribute set later on the model config reaches it; the model config keeps its own split
+    assert cfg.layer_config(5) is nope  # layer 5 is NoPE too
+    cfg.some_late_setting = 7
+    assert cfg.layer_config(3).some_late_setting == 7
+    # a copy builds its own NoPE config: the original's is not re-synced from the copy
+    import copy as _copy
+
+    twin = _copy.copy(cfg)
+    twin.some_late_setting = 8
+    assert twin.layer_config(3) is not nope and twin.layer_config(3).some_late_setting == 8
+    assert cfg.layer_config(3) is nope and nope.some_late_setting == 7
+    assert cfg.qk_pos_emb_head_dim == ROPE and cfg.qk_head_dim == NOPE
+    # the NoPE cache is no dataclass field: asdict / astuple (Megatron calls asdict on configs)
+    # work after layer_config, on the model config and on its NoPE copy
+    import dataclasses
+
+    for c in (cfg, nope, twin):
+        d = dataclasses.asdict(c)
+        assert "_nope_config" not in d and "_nope_owner" not in d
+        dataclasses.astuple(c)
+    # 0-based indices only: a negative index (an off-by-one from 1-based layer_number) is refused
+    for bad in (-1, NL):
+        with pytest.raises(IndexError, match="outside"):
+            cfg.index_source_layer(bad)
+        with pytest.raises(IndexError, match="outside"):
+            cfg.kv_source_layer(bad)
+
+
+def test_config_mscale_all_dim_parsed():
+    for zero in ("0", "0.0", 0, None, "  "):
+        assert build_config(mscale_all_dim=zero).mscale_all_dim == 0.0
+    with pytest.raises(ValueError, match="must be 0"):
+        build_config(mscale_all_dim="1.0")
+    with pytest.raises(ValueError, match="not a number"):
+        build_config(mscale_all_dim=False)
+
+
+def test_config_refuses_apply_rope_fusion():
+    """apply_rope_fusion is refused with this model's reason (not Megatron's 'only works with YARN')."""
+    with pytest.raises(ValueError, match="applies its own YaRN"):
+        build_config(apply_rope_fusion=True)
+    with pytest.raises(ValueError, match="applies its own YaRN"):
+        build_config(apply_rope_fusion="yes")
+    # an env-substituted off value is stored as False (Megatron's MLA reads it by truthiness)
+    for off in ("no", "false", "0", None):
+        assert build_config(apply_rope_fusion=off).apply_rope_fusion is False
+
+
+def test_config_final_logit_softcapping_checked():
+    import dataclasses
+
+    base = build_config()
+    fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(base) if f.init}
+    cfg = type(base)(**{**fields, "final_logit_softcapping": "30.0"})
+    assert cfg.final_logit_softcapping == 30.0 and isinstance(cfg.final_logit_softcapping, float)
+    for bad in (True, "inf", float("inf"), float("nan"), 0, -1.0, "x"):
+        with pytest.raises(ValueError, match="final_logit_softcapping"):
+            type(base)(**{**fields, "final_logit_softcapping": bad})
+    with pytest.warns(UserWarning, match="unset"):
+        assert type(base)(**{**fields, "final_logit_softcapping": " "}).final_logit_softcapping is None
+
+
+@pytest.mark.parametrize(
+    "k, err",
+    [
+        (-1, "must be >= 0"),
+        (NL + 1, "must be in"),
+        ("x", "not a whole number"),
+        (True, "not a whole number"),
+        (2.7, "not a whole number"),
+    ],
+)
+def test_config_first_k_dense_replace_checked(k, err):
+    import dataclasses
+
+    base = build_config()
+    fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(base) if f.init}
+    with pytest.raises(ValueError, match=err):
+        type(base)(**{**fields, "first_k_dense_replace": k})
+    cfg = type(base)(**{**fields, "first_k_dense_replace": "2"})
+    assert cfg.first_k_dense_replace == 2
 
 
 @requires_gpu
@@ -537,6 +626,27 @@ def test_mla_up_proj_recompute_matches(model_and_weights):
         torch.testing.assert_close(rec[k], plain[k], rtol=1e-5, atol=1e-6)
 
 
+@requires_gpu
+def test_mla_up_proj_recompute_is_wired_from_the_config(model_and_weights):
+    """recompute_granularity selective with recompute_modules [mla_up_proj] in the config turns on
+    recompute_up_proj on every layer's attention (Megatron's MLA reads the config); the default
+    config leaves it off. The test above then sets the flag directly."""
+    import dataclasses
+
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_builders import (
+        build_mistral_large4_model,
+    )
+
+    model, _ = model_and_weights
+    assert not any(layer.self_attention.recompute_up_proj for layer in model.decoder.layers)
+    base = build_config()
+    fields = {f.name: getattr(base, f.name) for f in dataclasses.fields(base) if f.init}
+    cfg = type(base)(**{**fields, "recompute_granularity": "selective", "recompute_modules": ["mla_up_proj"]})
+    cfg.use_cpu_initialization = False
+    selective = build_mistral_large4_model(cfg, vocab_size=VOCAB, max_sequence_length=4096)
+    assert all(layer.self_attention.recompute_up_proj for layer in selective.decoder.layers)
+
+
 def _parallel_state_for_cpu():
     """A one-rank gloo world and Megatron's parallel state (kept when a fixture already made them);
     returns a cleanup callable."""
@@ -579,11 +689,13 @@ def test_converted_checkpoint_loads_strictly(tmp_path):
     )
 
     mp = _te_test_env()
-    if not torch.cuda.is_available():  # Megatron's YarnRotaryEmbedding asks for the current CUDA device
-        mp.setattr(torch.cuda, "current_device", lambda: "cpu")
-        mp.setattr(torch.cuda, "synchronize", lambda *a, **k: None)  # the torch_dist writer's D2H sync
-    cleanup = _parallel_state_for_cpu()
+    cleanup = None
     try:
+        if not torch.cuda.is_available():  # Megatron's YarnRotaryEmbedding asks for the current CUDA device
+            mp.setattr(torch.cuda, "current_device", lambda: "cpu")
+            mp.setattr(torch.cuda, "synchronize", lambda *a, **k: None)  # the torch_dist writer's D2H sync
+        # inside the try: a failing setup still undoes the patches above
+        cleanup = _parallel_state_for_cpu()
         cfg = build_config()
         # allgather dispatcher: the alltoall one makes a CUDA stream when it is built; the weights and
         # their checkpoint keys do not depend on the dispatcher
@@ -612,6 +724,15 @@ def test_converted_checkpoint_loads_strictly(tmp_path):
         # outside the block the model's own sharded_state_dict is back (not the aliasing wrapper)
         assert "sharded_state_dict" not in vars(model)
 
+        # Megatron's load_tensors_metadata passes every TensorProperties field to torch.empty; a
+        # torch whose TensorProperties has ``strides`` then fails in the strict (RAISE_ALL) check,
+        # in Megatron, before any of the port's code runs. Drop that one key for meta tensors here.
+        _empty = torch.empty
+
+        def _empty_without_strides(*a, strides=None, **kw):
+            return _empty(*a, **kw)
+
+        mp.setattr(torch, "empty", _empty_without_strides)
         torch.manual_seed(1)  # a different random init: every value must come from the checkpoint
         fresh = build_mistral_large4_model(cfg, vocab_size=VOCAB, max_sequence_length=4096)
         before = {k: v.clone() for k, v in fresh.state_dict().items() if torch.is_tensor(v)}
@@ -630,7 +751,8 @@ def test_converted_checkpoint_loads_strictly(tmp_path):
         assert any(".self_attention.indexer." in k for k in changed)
 
     finally:
-        cleanup()
+        if cleanup is not None:
+            cleanup()
         mp.undo()
 
 
@@ -708,3 +830,322 @@ def test_fp32_tensors_stay_fp32_through_a_bf16_cast():
         got = getattr(indexer, name)
         assert got.dtype == torch.float32 and torch.equal(got, want), name
     assert indexer.wq_b.dtype == torch.bfloat16  # the other buffers follow the cast
+
+
+def test_lerope_alpha_is_a_frozen_buffer():
+    """The fused LeRoPE kernel (fused_lerope, the default) skips the frequency gradient when the
+    frequencies need none: that relies on alpha being a buffer, never a trained parameter. Guard
+    it on the CPU: alpha is in the state dict (loaded), not in parameters()."""
+    from primus.backends.megatron.core.transformer.mistral_large4.rotary import (
+        MistralLarge4RotaryEmbedding,
+    )
+
+    rotary = MistralLarge4RotaryEmbedding(build_config())
+    assert "alpha" in dict(rotary.named_buffers())
+    assert "alpha" in rotary.state_dict()
+    assert not list(rotary.parameters())
+    assert not rotary.alpha.requires_grad
+    assert not rotary.scaled_inv_freq().requires_grad
+
+
+def test_router_selects_experts_as_the_reference():
+    """MistralLarge4TopKRouter's selection (reference_topk) is the reference's: the top-k of the fp32
+    softmax over all experts; Megatron's routing then gives the softmax over the selected logits,
+    equal to the reference's renormalised probabilities."""
+    from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+
+    from primus.backends.megatron.core.transformer.mistral_large4.router import (
+        _ReferenceSelection,
+        reference_topk,
+    )
+
+    torch.manual_seed(0)
+    logits = torch.randn(64, 128) * 0.05
+    # a near-tie: two logits 1e-7 apart
+    logits[0, 35] = 0.042927
+    logits[0, 78] = 0.0429271
+    logits[0, :35] = logits[0, 36:78] = logits[0, 79:] = -1.0
+    # the reference (MistralLarge4TextTopkRouter, n_group 1)
+    scores = logits.float().softmax(-1)
+    ref_idx = torch.topk(scores, k=4, dim=-1, sorted=False)[1]
+    ref_w = scores.gather(1, ref_idx)
+    ref_w = ref_w / (ref_w.sum(-1, keepdim=True) + 1e-20)
+
+    _, idx = reference_topk(logits, 4)
+    assert torch.equal(idx.sort(-1).values, ref_idx.sort(-1).values)
+
+    # a near-tie that decides the 4th expert: three clear winners, then two logits one or a few
+    # ulps apart whose fp32 softmax values are equal (or swap). Find one where the reference's
+    # selection (top-k of the softmax) differs from the raw-logit top-k, then check that
+    # reference_topk follows the softmax, not the raw logits.
+    deciding = None
+    for ulps in range(1, 64):
+        hi = torch.tensor(0.0429271)
+        lo = hi.clone()
+        for _ in range(ulps):
+            lo = torch.nextafter(lo, torch.tensor(-1.0))
+        for i_hi, i_lo in ((78, 35), (35, 78)):
+            row = torch.full((1, 128), -1.0)
+            row[0, :3] = torch.tensor([2.0, 1.9, 1.8])
+            row[0, i_hi], row[0, i_lo] = hi, lo
+            soft = torch.topk(row.float().softmax(-1), k=4, dim=-1).indices.sort(-1).values
+            raw = torch.topk(row, k=4, dim=-1).indices.sort(-1).values
+            if not torch.equal(soft, raw):
+                deciding = (row, soft)
+                break
+        if deciding is not None:
+            break
+    assert deciding is not None, "no fp32 near-tie found where softmax and raw-logit top-k differ"
+    row, soft = deciding
+    assert torch.equal(reference_topk(row, 4)[1].sort(-1).values, soft)
+    probs, routing_map = topk_routing_with_score_function(
+        logits,
+        4,
+        use_pre_softmax=False,
+        scaling_factor=1.0,
+        score_function="softmax",
+        router_replay=_ReferenceSelection(),
+    )
+    ref_dense = torch.zeros_like(logits).scatter(1, ref_idx, ref_w)
+    assert torch.equal(routing_map, ref_dense > 0)
+    torch.testing.assert_close(probs, ref_dense, rtol=1e-6, atol=1e-7)
+
+
+def test_router_one_expert_group_keeps_the_reference_selection():
+    """num_groups / group_topk of 1 (the release's n_group) is a no-op: the selection stays the
+    reference's, never Megatron's raw-logit top-k."""
+    from primus.backends.megatron.core.transformer.mistral_large4.router import (
+        _ReferenceSelection,
+        reference_topk,
+    )
+
+    torch.manual_seed(0)
+    scores = torch.randn(8, 16)
+
+    def _not_called(*a, **k):
+        raise AssertionError("default_compute_topk must not be called")
+
+    got = _ReferenceSelection().get_replay_topk(
+        scores, 2, num_groups=1, group_topk=1, default_compute_topk=_not_called
+    )
+    want = reference_topk(scores, 2)
+    assert torch.equal(got[1], want[1]) and torch.equal(got[0], want[0])
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"moe_router_num_groups": 2},
+        {"moe_router_group_topk": 2},
+        {"moe_router_pre_softmax": True},
+        {"moe_router_score_function": "sigmoid"},
+        {"moe_router_fusion": True},
+        {"moe_router_dtype": None},  # bf16 logits: the fp32 selection would not match the reference
+        {"moe_router_dtype": "fp64"},
+        {"moe_router_enable_expert_bias": True},
+        {"moe_router_topk_scaling_factor": 2.5},
+        {"moe_router_topk_scaling_factor": 0.0},  # zeroes every weight: not read as 1
+        {"moe_router_force_load_balancing": True},
+        {"moe_router_force_biased": 0.5},
+    ],
+)
+def test_router_refuses_expert_groups_and_other_scoring(monkeypatch, overrides):
+    from types import SimpleNamespace
+
+    from primus.backends.megatron.core.transformer.mistral_large4 import router as r
+
+    base_inits = []
+    monkeypatch.setattr(r.TopKRouter, "__init__", lambda self, config, *a, **k: base_inits.append(1))
+    base = dict(
+        moe_router_score_function="softmax",
+        moe_router_pre_softmax=False,
+        moe_router_num_groups=None,
+        moe_router_group_topk=None,
+        moe_router_fusion=False,
+        moe_router_dtype="fp32",
+        moe_router_enable_expert_bias=False,
+        moe_router_topk_scaling_factor=1.0,  # the release's routed_scaling_factor
+        moe_router_force_load_balancing=False,
+        moe_router_force_biased=None,
+    )
+    obj = r.MistralLarge4TopKRouter.__new__(r.MistralLarge4TopKRouter)
+    torch.nn.Module.__init__(obj)
+    obj.router_replay = None
+    r.MistralLarge4TopKRouter.__init__(obj, SimpleNamespace(**base))  # the release's settings build
+    assert isinstance(obj.router_replay, r._ReferenceSelection)
+    obj2 = r.MistralLarge4TopKRouter.__new__(r.MistralLarge4TopKRouter)
+    torch.nn.Module.__init__(obj2)
+    obj2.router_replay = None
+    base_inits.clear()
+    with pytest.raises(ValueError, match="expert groups"):
+        r.MistralLarge4TopKRouter.__init__(obj2, SimpleNamespace(**{**base, **overrides}))
+    # refused before Megatron's TopKRouter builds anything (weight, global RouterReplay)
+    assert not base_inits
+
+
+def test_routing_replay_records_the_reference_selection():
+    """With moe_enable_routing_replay, Megatron's RouterReplay stays the hook; what it records (and
+    selects with no action) is the reference's top-k, not the raw-logit top-k."""
+    from megatron.core.transformer.moe.router_replay import (
+        RouterReplay,
+        RouterReplayAction,
+    )
+
+    from primus.backends.megatron.core.transformer.mistral_large4.router import (
+        _select_with_reference,
+        reference_topk,
+    )
+
+    torch.manual_seed(0)
+    scores = torch.randn(8, 16)
+    replay = RouterReplay()
+
+    def _not_called(*a, **k):
+        raise AssertionError("raw-logit top-k must not be used")
+
+    try:
+        _select_with_reference(replay)
+        want = reference_topk(scores, 2)
+        got = replay.get_replay_topk(scores, 2, None, None, default_compute_topk=_not_called)
+        assert torch.equal(got[1], want[1])
+        replay.set_router_replay_action(RouterReplayAction.RECORD)
+        got = replay.get_replay_topk(scores, 2, None, None, default_compute_topk=_not_called)
+        assert torch.equal(got[1], want[1]) and torch.equal(replay.recorded_topk_idx, want[1])
+        # pub-c6047a5c7f: idempotent, and a copy keeps the override with its own state
+        import copy
+
+        cls = type(replay)
+        _select_with_reference(replay)
+        assert type(replay) is cls and isinstance(replay, RouterReplay)
+        twin = copy.deepcopy(replay)
+        assert type(twin) is cls
+        twin.get_replay_topk(scores, 2, None, None, default_compute_topk=_not_called)
+        assert torch.equal(twin.recorded_topk_idx, want[1])
+    finally:
+        if replay in RouterReplay.global_router_replay_instances:
+            RouterReplay.global_router_replay_instances.remove(replay)
+
+
+def test_moe_layer_spec_uses_the_mistral_router():
+    from types import SimpleNamespace
+
+    from megatron.core.models.backends import LocalSpecProvider
+
+    from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layer_specs import (
+        get_mistral_large4_layer_spec,
+    )
+    from primus.backends.megatron.core.transformer.mistral_large4.router import (
+        MistralLarge4TopKRouter,
+    )
+
+    cfg = SimpleNamespace(num_moe_experts=8, moe_grouped_gemm=False)
+    spec = get_mistral_large4_layer_spec(cfg, is_moe=True, backend=LocalSpecProvider())
+    assert spec.submodules.mlp.keywords["submodules"].router is MistralLarge4TopKRouter
+
+
+def test_mistral_router_base_is_megatrons_topk_router():
+    """The base is Megatron's own TopKRouter (not PrimusTopKRouter, which the primus_topk_router
+    patch may bind to that name), and the patch's spec swap (TopKRouter by name) leaves it alone."""
+    from primus.backends.megatron.core.transformer.mistral_large4.router import (
+        MistralLarge4TopKRouter,
+    )
+
+    (base,) = MistralLarge4TopKRouter.__bases__
+    assert (base.__module__, base.__name__) == ("megatron.core.transformer.moe.router", "TopKRouter")
+    assert MistralLarge4TopKRouter.__name__ != "TopKRouter"
+
+
+def test_indexer_topk_follows_the_reference_op_order():
+    """indexer_scores_topk_reference scores as MistralLarge4TextIndexer does (relu(q.k * d^-0.5) per head, heads
+    reduced by a matmul with the weights) and selects the same keys; -1 where fewer keys are causal."""
+    from primus.backends.megatron.core.transformer.mistral_large4.attention import (
+        _causal_mask,
+        indexer_scores_topk_reference,
+    )
+
+    torch.manual_seed(0)
+    s, b, h, d, topk = 40, 2, 4, 16, 8
+    q, k, w = torch.randn(s, b, h, d), torch.randn(s, b, d), torch.randn(s, b, h) * h**-0.5
+    mask = _causal_mask(s, s, "cpu")
+    scores, idx = indexer_scores_topk_reference(q, k, w, topk, mask=mask, softmax_scale=d**-0.5)
+    # the reference's code, [B, S, H, D] layout
+    qr, kr, wr = (x.transpose(0, 1) for x in (q, k, w))
+    ref = F.relu(torch.matmul(qr, kr.transpose(-1, -2).unsqueeze(1)) * d**-0.5)
+    ref = torch.matmul(wr.unsqueeze(-2), ref).squeeze(-2) + mask
+    torch.testing.assert_close(scores, ref, rtol=0, atol=0)
+    top, ref_idx = ref.topk(topk, dim=-1)
+    assert torch.equal(idx, ref_idx.masked_fill(top == float("-inf"), -1))
+    assert int((idx[:, 0] == -1).sum()) == b * (topk - 1)  # query 0 sees one key
+
+
+def test_model_accepts_gpt_defaults_and_refuses_other_values():
+    """GPTModel-style arguments: GPTModel's own defaults (what a generic provider passes) are
+    accepted; any other value is refused before anything is built."""
+    from primus.backends.megatron.core.models.mistral_large4 import (
+        mistral_large4_model as mm,
+    )
+
+    def args_refused(**kw):
+        obj = mm.MistralLarge4Model.__new__(mm.MistralLarge4Model)
+        try:
+            # fp16_lm_cross_entropy=True stops right after the argument check when it passes
+            mm.MistralLarge4Model.__init__(
+                obj, SimpleNamespace(), None, 8, 8, fp16_lm_cross_entropy=True, **kw
+            )
+        except TypeError as e:
+            return str(e)
+        except NotImplementedError:
+            return None
+
+    assert (
+        args_refused(
+            position_embedding_type="rope",
+            rotary_percent=1.0,
+            rotary_base=10000,
+            rope_scaling=False,
+            rope_scaling_factor=8.0,
+            scatter_embedding_sequence_parallel=True,
+            seq_len_interpolation_factor=None,
+            mtp_block_spec=None,
+        )
+        is None
+    )
+    assert args_refused(position_embedding_type="yarn") is None
+    assert "rotary_base" in args_refused(rotary_base=500000)
+    assert "position_embedding_type" in args_refused(position_embedding_type="learned_absolute")
+    assert "mtp_block_spec" in args_refused(mtp_block_spec=object())
+    # defer_embedding_wgrad_compute is refused too (no output-layer buffers)
+    obj = mm.MistralLarge4Model.__new__(mm.MistralLarge4Model)
+    with pytest.raises(NotImplementedError, match="defer_embedding_wgrad_compute"):
+        mm.MistralLarge4Model.__init__(obj, SimpleNamespace(defer_embedding_wgrad_compute=True), None, 8, 8)
+
+
+def test_router_replay_hook_signatures_are_checked(monkeypatch):
+    """The private Megatron hooks the router plugs into are checked: the pinned Megatron passes;
+    a RouterReplay.get_replay_topk with another signature raises RuntimeError."""
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    from primus.backends.megatron.core.transformer.mistral_large4 import router as r
+
+    r._check_replay_hook.cache_clear()
+    r._check_replay_hook()  # the pinned Megatron
+
+    def other(self, scores, topk, compute=None):
+        return None
+
+    monkeypatch.setattr(RouterReplay, "get_replay_topk", other)
+    r._check_replay_hook.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="router replay hook changed"):
+            r._check_replay_hook()
+    finally:
+        r._check_replay_hook.cache_clear()
+
+
+def test_reference_topk_needs_2d_logits():
+    from primus.backends.megatron.core.transformer.mistral_large4.router import (
+        reference_topk,
+    )
+
+    with pytest.raises(ValueError, match="tokens, experts"):
+        reference_topk(torch.randn(2, 3, 8), 2)

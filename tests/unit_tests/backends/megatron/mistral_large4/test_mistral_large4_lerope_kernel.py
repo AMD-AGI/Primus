@@ -10,6 +10,11 @@
 import pytest
 import torch
 
+# isort: split
+# the modules under test import Megatron-LM: skip (not error) where it is not installed
+pytest.importorskip("megatron.core")
+# isort: split
+
 from primus.backends.megatron.core.transformer.mistral_large4.lerope_kernel import (
     fused_lerope_available,
     lerope_rotary,
@@ -69,6 +74,16 @@ def test_empty_sequence_returns_empty(device):
     assert y.shape == x.shape
 
 
+def test_bad_width_or_inv_freq_refused_on_every_path():
+    """An odd width or an inv_freq of the wrong length is refused before dispatch, so the eager
+    (CPU) path errors exactly like the kernel instead of rotating part of the slice."""
+    x, pos, alpha = _inputs(4, 1, 2, 8, torch.float32, "cpu")
+    with pytest.raises(ValueError, match="must be even"):
+        lerope_rotary(x[..., :7], pos, _inv(alpha)[:3])
+    with pytest.raises(ValueError, match="inverse frequencies"):
+        lerope_rotary(x, pos, _inv(alpha)[:3])
+
+
 def test_positions_must_match_the_rows():
     x, pos, alpha = _inputs(4, 1, 1, 8, torch.float32, "cpu")
     with pytest.raises(ValueError, match="positions"):
@@ -80,7 +95,23 @@ def test_positions_must_match_the_rows():
 @pytest.mark.parametrize("shape", [(64, 2, 16, 64), (37, 1, 33, 64), (1, 1, 1, 64), (19, 3, 1, 64)])
 # alpha frozen (the model's buffer: the kernel's NEED_DINV=False path, dx only) or trainable
 @pytest.mark.parametrize("alpha_grad", [False, True])
-def test_kernel_matches_reference_forward_and_backward(shape, dtype, tol, alpha_grad):
+def test_kernel_matches_reference_forward_and_backward(shape, dtype, tol, alpha_grad, monkeypatch):
+    from primus.backends.megatron.core.transformer.mistral_large4 import lerope_kernel
+
+    need_dinv = []  # NEED_DINV of every backward launch of the fused kernel
+    real_bwd = lerope_kernel._lerope_bwd_kernel
+
+    class _Spy:
+        def __getitem__(self, grid):
+            launch = real_bwd[grid]
+
+            def run(*a, **k):
+                need_dinv.append(k["NEED_DINV"])
+                return launch(*a, **k)
+
+            return run
+
+    monkeypatch.setattr(lerope_kernel, "_lerope_bwd_kernel", _Spy())
     s, b, h, dim = shape
     x, pos, alpha = _inputs(s, b, h, dim, dtype, "cuda", seed=s + h)
     # the comparison is only meaningful if lerope_rotary takes the fused kernel (Triton present)
@@ -102,6 +133,8 @@ def test_kernel_matches_reference_forward_and_backward(shape, dtype, tol, alpha_
     for got, ref in zip(outs[0], outs[1]):
         scale = ref.abs().max().clamp_min(1e-12)
         assert float((got - ref).abs().max() / scale) <= tol
+    # the fused backward ran once, with NEED_DINV only when alpha takes a gradient
+    assert need_dinv == [alpha_grad]
 
 
 @pytest.mark.skipif(not GPU, reason="the fused kernel runs on a GPU")
@@ -114,3 +147,53 @@ def test_kernel_backward_is_deterministic():
         lerope_rotary(x, pos, _inv(aa)).float().square().sum().backward()
         grads.append(aa.grad.clone())
     assert all(torch.equal(grads[0], g) for g in grads[1:])
+
+
+@pytest.mark.skipif(not GPU, reason="the fused kernel runs on a GPU")
+@pytest.mark.parametrize("layout", ["slice", "expand"])
+def test_kernel_on_mla_strided_inputs_at_nonzero_positions(layout):
+    """The inputs MLA passes: the strided rope slice q[..., nope:] of a wider head, and a k_pe
+    expanded over the heads; one row at a nonzero position (angle != 0), so a kernel that ignored
+    inv_freq or never wrote dinv would differ from the reference."""
+    g = torch.Generator(device="cpu").manual_seed(7)
+    s, b, h, nope, rope = 5, 2, 4, 64, 64
+    if layout == "slice":
+        full = torch.randn(s, b, h, nope + rope, generator=g).to("cuda")
+        x = full[..., nope:]  # not contiguous
+    else:
+        x = torch.randn(s, b, 1, rope, generator=g).to("cuda").expand(s, b, h, rope)
+    assert not x.is_contiguous()
+    pos = torch.tensor([3, 100, 511, 4095, 70000], device="cuda")
+    alpha = (torch.randn(rope // 2, generator=g) * 0.3).to("cuda")
+    grads, ys, dxs = [], [], []
+    for fn in (lerope_rotary, lerope_rotary_reference):
+        aa = alpha.clone().requires_grad_(True)
+        if layout == "slice":
+            # a fresh leaf of the full head width each time; the kernel gets its strided slice
+            # (pub-96a566701e: a clone would be contiguous and hide a row-stride bug)
+            leaf = full.detach().clone().requires_grad_(True)
+            xx = leaf[..., nope:]
+            assert not xx.is_contiguous()
+        else:
+            leaf = None
+            xx = x
+        y = fn(xx, pos, _inv(aa))
+        y.square().sum().backward()
+        ys.append(y)
+        grads.append(aa.grad)
+        dxs.append(None if leaf is None else leaf.grad)
+    torch.testing.assert_close(ys[0], ys[1], rtol=1e-5, atol=1e-5)
+    assert grads[1].abs().sum() > 0
+    torch.testing.assert_close(grads[0], grads[1], rtol=1e-4, atol=1e-4)
+    if layout == "slice":
+        # dx of the strided slice equals the reference's; the nope columns get no gradient
+        torch.testing.assert_close(dxs[0], dxs[1], rtol=1e-5, atol=1e-5)
+        assert dxs[0][..., :nope].abs().sum() == 0
+
+
+def test_one_dim_input_is_refused():
+    """A 1-D x of length 2F with 2F positions passes the width and position checks; it is refused
+    (the fused path would otherwise return an unwritten tensor)."""
+    alpha = torch.zeros(4)
+    with pytest.raises(ValueError, match="at least 2 dims"):
+        lerope_rotary(torch.randn(8), torch.arange(8), _inv(alpha))

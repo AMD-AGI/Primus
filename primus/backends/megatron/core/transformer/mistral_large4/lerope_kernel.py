@@ -136,50 +136,40 @@ def fused_lerope_available(x: torch.Tensor) -> bool:
     return HAVE_TRITON and x.is_cuda
 
 
-def _shape(x):
-    s, width = x.size(0), x.size(-1)
-    if width % 2:
-        raise ValueError(f"LeRoPE: the rope slice width must be even, got {width}")
-    return s, x.numel() // (s * width), width // 2
-
-
 class _LeRoPEFn(torch.autograd.Function):
-    # called only by lerope_rotary, which sends an empty input to the eager reference
+    # called only by lerope_rotary, which checks the width and inv_freq and sends an empty input
+    # to the eager reference
     @staticmethod
     def forward(ctx, x, positions, inv_freq):
-        s, rows, F = _shape(x)
-        if inv_freq.numel() != F:
-            raise ValueError(f"LeRoPE: {inv_freq.numel()} inverse frequencies for a rope width of {2 * F}")
+        s, width = x.size(0), x.size(-1)
+        rows, F = x.numel() // (s * width), width // 2
         xc = x.contiguous()
         pos = positions.to(device=x.device).contiguous()
         inv = inv_freq.to(device=x.device, dtype=torch.float32).contiguous()
         y = torch.empty_like(xc)
-        n_rb = triton.cdiv(rows, BLOCK_ROWS)
-        _lerope_fwd_kernel[(s, n_rb)](
-            xc, y, pos, inv, rows, F=F, BLOCK_F=triton.next_power_of_2(F), BLOCK_R=BLOCK_ROWS
-        )
+        n_rb, block_f = triton.cdiv(rows, BLOCK_ROWS), triton.next_power_of_2(F)
+        _lerope_fwd_kernel[(s, n_rb)](xc, y, pos, inv, rows, F=F, BLOCK_F=block_f, BLOCK_R=BLOCK_ROWS)
         # x itself is read in backward only for the gradient of inv_freq (NEED_DINV); the model's
         # alpha is a frozen buffer, so in training only the shape is kept, not a copy of x
         need_dinv = ctx.needs_input_grad[2]
         ctx.save_for_backward(xc if need_dinv else None, pos, inv)
         ctx.x_meta = (xc.shape, xc.dtype, xc.device)
-        ctx.dims = (s, rows, F)  # checked by _shape above
+        ctx.dims = (s, rows, F, n_rb, block_f)  # backward launches the same grid
         ctx.inv_dtype = inv_freq.dtype
         ctx.inv_device = inv_freq.device
         return y
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(ctx, dy):
         xc, pos, inv = ctx.saved_tensors
         shape, dtype, device = ctx.x_meta
         need_dinv = ctx.needs_input_grad[2]
         dyc = dy.contiguous()
         dx = torch.empty(shape, dtype=dtype, device=device)
-        s, rows, F = ctx.dims
+        s, rows, F, n_rb, block_f = ctx.dims
         if xc is None:  # not read by the kernel without NEED_DINV: any pointer of the right dtype
             xc = dyc
-        block_f = triton.next_power_of_2(F)
-        n_rb = triton.cdiv(rows, BLOCK_ROWS)
         # one partial row per program, summed in a fixed order below (no atomics: deterministic);
         # every program writes its row for f < F, and columns >= F are dropped by [:F]: no fill
         part = torch.empty((s * n_rb if need_dinv else 1, block_f), device=device, dtype=torch.float32)
@@ -207,10 +197,20 @@ def lerope_rotary(x: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tens
     """LeRoPE rotation of ``x`` ``[s, ..., 2F]`` at ``positions`` ``[s]`` with ``inv_freq`` ``[F]``
     (fp32, ``yarn_inv_freq * exp(alpha)``): the fused kernel on a GPU, the eager reference
     elsewhere. Both are differentiable in ``x`` and ``inv_freq``."""
+    if x.dim() < 2:
+        raise ValueError(f"LeRoPE: x {tuple(x.shape)} must be [s, ..., 2F] (at least 2 dims)")
     if positions.dim() != 1 or positions.numel() != x.size(0):
         raise ValueError(
             f"LeRoPE: positions {tuple(positions.shape)} do not match the rows of x {tuple(x.shape)}"
         )
+    # one check for both paths, and the only guard of the kernel (which takes F from x's width and
+    # does not check inv_freq's length): the eager reference would rotate only inv_freq's width
+    # and pass the rest through
+    width = x.size(-1)
+    if width % 2:
+        raise ValueError(f"LeRoPE: the rope slice width must be even, got {width}")
+    if inv_freq.dim() != 1 or inv_freq.numel() != width // 2:
+        raise ValueError(f"LeRoPE: {inv_freq.numel()} inverse frequencies for a rope width of {width}")
     if not fused_lerope_available(x) or x.numel() == 0:
         # an empty input (no rows) has nothing to rotate: the eager path returns it as it is
         return lerope_rotary_reference(x, positions, inv_freq)

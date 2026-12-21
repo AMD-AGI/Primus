@@ -10,8 +10,9 @@
 backend's TE column/row-parallel linears and its core attention is Megatron's (TE) core
 attention (selective recompute, CP and TP come from there; CP only on the dense path: the sparse
 DSA path, seq_length > index_topk, builds its masks on the local sequence and is refused with
-context_parallel_size > 1, at build by ``check_sparse_context_parallel`` and again at the first
-sparse forward). On top of MLA it adds:
+context_parallel_size > 1, at build by ``check_sparse_context_parallel`` (builders) and again by
+the decoder block at the first sparse forward (``MistralLarge4TransformerBlock._context``); this
+module itself runs inside that block only). On top of MLA it adds:
 
 * NoPE layers: built from ``config.layer_config(i)`` (``qk_pos_emb_head_dim = 0``,
   ``qk_head_dim = 128``), so ``linear_kv_down_proj`` is ``[512, h]`` and no rope is applied;
@@ -41,9 +42,6 @@ from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_e
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import AttnMaskType
-from megatron.core.transformer.experimental_attention_variant.dsa import (
-    fused_qk_topk_naive,
-)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.spec_utils import build_module
@@ -56,9 +54,30 @@ from primus.backends.megatron.core.transformer.mistral_large4.lerope_kernel impo
     lerope_rotary,
 )
 from primus.backends.megatron.core.transformer.mistral_large4.rotary import apply_ssmax
-from primus.core.utils.flag_utils import bool_flag
+from primus.core.utils.flag_utils import config_flag
 
 __all__ = ["EagerCoreAttention", "MistralLarge4Attention", "MistralLarge4Indexer"]
+
+
+def indexer_scores_topk_reference(q, k, weights, index_topk: int, mask=None, softmax_scale: float = 1.0):
+    """The indexer's scores and top-k, in the reference's order of operations
+    (``MistralLarge4TextIndexer``): ``relu((q @ k^T) * softmax_scale)`` per head, the heads reduced by
+    a matmul with ``weights``, then the additive causal ``mask`` and the top-k. q [s, b, h, d],
+    k [s, b, d], weights [s, b, h] (already times ``h^-0.5``), mask [s, s] (0 / -inf). Returns
+    (scores [b, s, s], indices [b, s, k], -1 where fewer keys are causal).
+
+    Megatron's ``fused_qk_topk_naive`` computes the same sum with the two scales folded into the
+    weights and an elementwise head sum. In fp32 that rounds differently, and past ``index_topk`` a
+    near-tie of the k-th score then selects another key than the reference."""
+    qb = q.transpose(0, 1)  # [b, s, h, d]
+    kb = k.permute(1, 2, 0).unsqueeze(1)  # [b, 1, d, s]
+    scores = F.relu(torch.matmul(qb, kb) * softmax_scale)  # [b, s, h, s]
+    scores = torch.matmul(weights.transpose(0, 1).unsqueeze(-2), scores).squeeze(-2)  # [b, s, s]
+    if mask is not None:
+        scores = scores + mask.to(scores.dtype)
+    n = min(int(index_topk), scores.size(-1))
+    top, idx = scores.topk(n, dim=-1)
+    return scores, idx.masked_fill(top == float("-inf"), -1)
 
 
 def _causal_mask(sq: int, sk: int, device) -> torch.Tensor:
@@ -110,7 +129,7 @@ class MistralLarge4Indexer(MegatronModule):
     ``k = LayerNorm(wk(x))``, interleaved rope on the first ``qk_pos_emb_head_dim`` dims of q and k
     on rope layers, no Hadamard rotation,
     ``score = sum_h relu(q_h . k) * index_head_dim^-0.5 * w_h * index_n_heads^-0.5`` with
-    ``w = weights_proj(x)`` in fp32, causal mask, top-k (Megatron's ``fused_qk_topk_naive``).
+    ``w = weights_proj(x)`` in fp32, causal mask, top-k (``indexer_scores_topk_reference``, in the reference's order).
     The release has ``index_n_heads`` 32, ``qk_pos_emb_head_dim`` 64, ``index_head_dim`` 128.
 
     The reference runs the indexer under ``no_grad`` and trains no indexer loss, so its weights
@@ -128,8 +147,9 @@ class MistralLarge4Indexer(MegatronModule):
         self.topk = int(config.index_topk)
         self.rope_dim = int(config.qk_pos_emb_head_dim) if use_rope else 0
         self.use_rope = bool(use_rope)
-        # n_heads**-0.5 (weights) x head_dim**-0.5 (score scale), applied once to the head weights
-        self.weight_scale = (self.n_heads * self.head_dim) ** -0.5
+        # head_dim**-0.5 on the scores (before relu), n_heads**-0.5 on the head weights (the reference's order)
+        self.softmax_scale = self.head_dim**-0.5
+        self.weight_scale = self.n_heads**-0.5
         self.eps = float(config.index_norm_eps)
         device = None if config.use_cpu_initialization else torch.cuda.current_device()
         dt = config.params_dtype
@@ -150,12 +170,12 @@ class MistralLarge4Indexer(MegatronModule):
                 t.fill_(1.0)
             elif name.endswith("bias") or name == "ssmax_s":
                 t.zero_()
+            elif config.perform_initialization:
+                config.init_method(t)
             else:
-                (
-                    config.init_method(t)
-                    if config.perform_initialization
-                    else t.normal_(0.0, config.init_method_std)
-                )
+                # buffers have no later init pass (Megatron initialises parameters only): a finite
+                # value instead of torch.empty's garbage until the checkpoint load fills them
+                t.normal_(0.0, config.init_method_std)
             self.register_buffer(name, t)
 
     def _apply(
@@ -204,13 +224,13 @@ class MistralLarge4Indexer(MegatronModule):
             k = torch.cat([_rope(k[..., :r], freqs, self.config, positions, inv_freq), k[..., r:]], dim=-1)
         k = k.reshape(s, b, self.head_dim)
         weights = F.linear(x.float(), self.weights_proj) * self.weight_scale
-        _, topk = fused_qk_topk_naive(
+        _, topk = indexer_scores_topk_reference(
             q.float(),
             k.float(),
             weights,
             self.topk,
             mask=causal if causal is not None else _causal_mask(s, s, x.device),
-            use_relu=True,
+            softmax_scale=self.softmax_scale,
         )
         return topk
 
@@ -272,7 +292,8 @@ class MistralLarge4Attention(MLASelfAttention):
             # the latent (and its norm) come from the source layer
             del self.linear_kv_down_proj
             self.kv_layernorm = None
-        else:
+        elif kv_layernorm is not None:
+            # rebuilt over the latent width of this layer's config (NoPE layers share the source's)
             self.kv_layernorm = build_module(
                 kv_layernorm, config=layer_cfg, hidden_size=self.kv_lora_rank, eps=layer_cfg.layernorm_epsilon
             )
@@ -378,30 +399,31 @@ class MistralLarge4Attention(MLASelfAttention):
         return ctx[key]
 
     def _build_keep(self, ctx, topk, source_idx):
-        """The ``[b, s, s]`` bool keep mask of ``topk``, stored as the stage's one live mask."""
+        """The ``[b, s, s]`` bool keep mask of ``topk``, stored as the context's one mask (autograd keeps earlier layers' masks for backward)."""
         s = topk.size(1)
         causal_keep = self._cached(
             ctx, "causal_keep", lambda: torch.ones(s, s, dtype=torch.bool, device=topk.device).tril_()
         ).to(topk.device)
         keep = topk_keep_mask(topk, s, causal_keep)
-        ctx["keep"].clear()  # one [b, s, s] mask alive per stage, not one per full layer
+        # the context holds one [b, s, s] mask per stage (the source layer's, reused by its shared
+        # layers); in training autograd still saves each full layer's mask for its backward
+        ctx["keep"].clear()
         ctx["keep"][source_idx] = keep
         return keep
 
     def _check_indexer_loaded(self):
         """First sparse forward: the frozen indexer must hold loaded weights, not its init values
         (a run from scratch, also one resumed from its own checkpoint, never trains it)."""
-        self._indexer_checked = True
-        allow = bool_flag(
-            getattr(self.config, "allow_untrained_indexer", False), "allow_untrained_indexer", False
-        )
+        allow = config_flag(self.config, "allow_untrained_indexer", False)
         if self.indexer.at_init() and not allow:
+            # the flag stays unset: a caller that catches this error is refused again next forward
             raise RuntimeError(
                 f"Mistral Large 4 layer {self.layer_idx}: sparse DSA attention (sequence > index_topk) with an "
                 "indexer that still has its initial weights. The indexer is frozen (as in the reference), so "
                 "it only selects keys well when loaded from the converted release. Load it, use "
                 "seq_length <= index_topk, or set allow_untrained_indexer: true for code-path tests."
             )
+        self._indexer_checked = True
 
     def _keep(self, hidden_states, ctx):
         """``[b, s, s]`` keep mask of this layer's top-k: a full-indexer layer runs its indexer;
@@ -447,20 +469,29 @@ class MistralLarge4Attention(MLASelfAttention):
         *,
         inference_params=None,
     ):
-        if inference_context is not None or inference_params is not None:
+        if inference_context is not None or inference_params is not None or sequence_len_offset is not None:
+            # a position offset would shift rope / SSMax positions, which the block computes as
+            # 0..s-1 (or per document with packed THD): refused, not ignored
             raise NotImplementedError("Mistral Large 4: KV-cache inference is not supported")
         if key_value_states is not None:
             raise NotImplementedError("Mistral Large 4 attention is self-attention only (key_value_states)")
+        if position_ids is not None:
+            # the positions are the decoder block's (ctx["positions"]: 0..s-1, or per document with
+            # packed THD; the model's position_ids are checked against them there): refused here
+            raise ValueError(
+                "Mistral Large 4 attention takes its positions from the decoder block, not position_ids"
+            )
         if any(t is not None for t in (rotary_pos_emb, rotary_pos_cos, rotary_pos_sin, rotary_pos_cos_sin)):
             raise ValueError("Mistral Large 4 applies its own YaRN + LeRoPE rope: no rotary_pos_* inputs")
         if attention_bias is not None:
             raise NotImplementedError("Mistral Large 4 attention takes no attention_bias")
         ctx = self._local_ctx(self._ctx, hidden_states.device)
+        if ctx["sparse"] and packed_seq_params is not None:
+            # refused before the projections (and the up-projection recompute checkpoint) run
+            raise NotImplementedError("Mistral Large 4 sparse attention with packed sequences")
         query, key, value = self._qkv(hidden_states, ctx)
         if ctx["sparse"]:
             # top-k sparse attention (the indexer binds only past index_topk keys)
-            if packed_seq_params is not None:
-                raise NotImplementedError("Mistral Large 4 sparse attention with packed sequences")
             keep = self._keep(hidden_states, ctx)
             if self.checkpoint_core_attention and self.training:
                 # selective recompute of core attention (recompute_modules core_attn), as the dense path
@@ -567,6 +598,8 @@ class EagerCoreAttention(MegatronModule):
         **_unused,
     ):
         super().__init__(config=config)
+        if attn_mask_type is not None and attn_mask_type != AttnMaskType.causal:
+            raise NotImplementedError(f"EagerCoreAttention: causal attention only, not {attn_mask_type}")
         self.softmax_scale = (
             softmax_scale if softmax_scale is not None else (k_channels or config.kv_channels) ** -0.5
         )
@@ -584,6 +617,12 @@ class EagerCoreAttention(MegatronModule):
     ):
         if packed_seq_params is not None:
             raise NotImplementedError("EagerCoreAttention: packed sequences")
+        if attn_mask_type is not None and attn_mask_type != AttnMaskType.causal:
+            raise NotImplementedError(f"EagerCoreAttention: causal attention only, not {attn_mask_type}")
+        if attention_bias is not None:
+            raise NotImplementedError("EagerCoreAttention: attention_bias")
+        # attention_mask: Megatron's causal mask for the batch (the decoder's only mask; padding is
+        # not masked in this model, as in the reference), applied here as the causal mask itself
         sq, sk = query.size(0), key.size(0)
         scores = torch.einsum("sbnd,tbnd->bnst", query.float(), key.float()) * self.softmax_scale
         scores = scores + _causal_mask(sq, sk, query.device)

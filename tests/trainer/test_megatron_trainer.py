@@ -1060,6 +1060,8 @@ class TestMegatronTrainer(PrimusUT):
 
     @pytest.mark.weekly
     def test_mistral_Large_4_1T_A52B(self):
+        # runs on the platform tests.utils.detect_gpu_platform maps ("gfx942": "MI300X", "gfx950": "MI355X");
+        # the experiment config exists for each (and for MI325X)
         # 4 layers with every per-layer kind of the release: layer 1 reuses layer 0's DSA top-k
         # ("shared"), layer 3 (NoPE) reuses layer 1's latent KV, layers 1 and 3 are NoPE; seq 4096 >
         # index_topk 2048 takes the sparse DSA path. TP2 + SP and EP4 with Primus-Turbo DeepEP on one
@@ -1121,11 +1123,13 @@ class TestMegatronTrainer(PrimusUT):
         # every iteration trained with a finite loss
         # any token after "lm loss:" (NAN / INF included, which float() parses), not only numbers
         losses = [float(x) for x in re.findall(r"lm loss: ([0-9A-Za-z.+-]+)", stdout)]
-        self.assertGreaterEqual(len(losses), 3, losses)
-        self.assertTrue(all(math.isfinite(x) for x in losses), losses)
+        # exactly one per iteration (train_iters 3, log_interval 1); a random-init model starts near
+        # ln(204800) = 12.2 (13.4 measured with the softcap): bounded by (0, 30)
+        self.assertEqual(len(losses), 3, losses)
+        self.assertTrue(all(math.isfinite(x) and 0.0 < x < 30.0 for x in losses), losses)
         # gradient flows: a finite, non-zero grad norm every iteration
         norms = [float(v) for v in re.findall(r"grad norm: (\S+?)(?=\s|\||$)", stdout)]
-        self.assertGreaterEqual(len(norms), 3, norms)
+        self.assertEqual(len(norms), 3, norms)
         self.assertTrue(all(math.isfinite(v) and v > 0.0 for v in norms), norms)
         # the per-layer kinds the model was built with (each list on its own)
         self.assertIn("[Patch:megatron.mistral_large4.moe_layer_freq] -moe_layer_freq:[0, 1, 1, 1]", stdout)
@@ -1137,8 +1141,11 @@ class TestMegatronTrainer(PrimusUT):
             self.assertIn(part, stdout)
         # the sparse DSA path ran (logged by the decoder block at its first sparse forward)
         self.assertIn("[Mistral-Large-4] DSA sparse attention: sequence 4096 > index_topk 2048", stdout)
-        # Primus-Turbo DeepEP was the token dispatcher the MoE layers used
-        self.assertIn("PrimusTurboDeepEPTokenDispatcher", stdout)
+        # Primus-Turbo DeepEP was the token dispatcher the MoE layers used (logged by the builder
+        # from the built layers' token_dispatcher)
+        self.assertIn(
+            "[Primus:Mistral-Large-4] MoE token dispatcher: PrimusTurboDeepEPTokenDispatcher", stdout
+        )
 
 
 @pytest.mark.weekly

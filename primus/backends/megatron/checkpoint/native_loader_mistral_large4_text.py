@@ -50,13 +50,15 @@ convert it on a host with at least that much RAM.
 
 import argparse
 import contextlib
-import errno
 import faulthandler
 import functools
 import json
 import logging
+import math
 import os
+import pickle
 import shutil
+import socket
 import struct
 import threading
 import time
@@ -71,8 +73,8 @@ from primus.backends.megatron.checkpoint.native_registry import dtype_name
 
 # the Megatron-free layout module: this loader imports before Megatron is on sys.path
 from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
-    DEFAULT_FIRST_K_DENSE_REPLACE,
     MODEL_TYPE,
+    first_k_dense_count,
     hf_layer_lists,
     moe_layer_freq_list,
     text_config,
@@ -84,41 +86,88 @@ from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout i
 SAVE_ATTEMPTS = 3
 
 
-# A full disk or quota: common's out-of-space texts without torch's bare "unexpected pos" (that
-# one is also the intermittent writer failure retried here, and check_free_space has already
-# refused a save that does not fit before the write started)
-_NO_SPACE_TEXT = tuple(t for t in common._OUT_OF_SPACE_TEXT if t != "unexpected pos")
+# Deterministic write failures: another full write would fail the same way, so they are never
+# retried. A full disk or quota, a permission or read-only volume, an object torch cannot
+# serialise. (torch also reports a full disk as "unexpected pos": that text alone is retried,
+# but only while the volume still holds the whole checkpoint, see _no_room_for_retry.)
+_DETERMINISTIC_TEXT = (
+    "No space left on device",
+    "Disk quota exceeded",
+    "Permission denied",
+    "Read-only file system",
+    "PicklingError",
+    "can't pickle",
+    "cannot pickle",
+)
+# the intermittent writer failures a retry can fix: torch's "[enforce fail at
+# inline_container.cc] unexpected pos" and Megatron's async writer RuntimeError('Worker failure')
+# torch's DCP writer text for a failed write position (a full disk or an intermittent writer error)
+_UNEXPECTED_POS = "unexpected pos"
+_RETRYABLE_TEXT = (_UNEXPECTED_POS, "Worker failure")
 
 
-def _exception_chain(e):
-    """``e`` and the exceptions it was raised from (``__cause__`` / ``__context__``):
-    ``common.load_validate_save`` re-raises a failed write as ``RuntimeError(...) from e``."""
-    seen = set()
-    while e is not None and id(e) not in seen:
-        seen.add(id(e))
-        yield e
-        e = e.__cause__ or e.__context__
-
-
-def _out_of_space(x) -> bool:
-    """``x`` itself is a full disk or quota (ENOSPC / EDQUOT or a ``_NO_SPACE_TEXT`` message)."""
-    if isinstance(x, OSError) and x.errno in (errno.ENOSPC, errno.EDQUOT):
-        return True
-    return any(text in str(x) for text in _NO_SPACE_TEXT)
+def _failure_chain(e):
+    """``e``, the exceptions it was raised from, and the per-rank errors a DCP
+    ``CheckpointException`` holds (``failures``), each once."""
+    seen, todo, out = set(), [e], []
+    while todo:
+        x = todo.pop()
+        if x is None or id(x) in seen:
+            continue
+        seen.add(id(x))
+        out.append(x)
+        todo.extend((x.__cause__, x.__context__))
+        if isinstance(x, CheckpointException):
+            for wrapped in (getattr(x, "failures", None) or {}).values():
+                todo.append(wrapped[0] if isinstance(wrapped, tuple) else wrapped)
+    return out
 
 
 def _retryable_write_failure(e) -> bool:
-    """True for the intermittent writer failures a retry can fix, anywhere in ``e``'s cause chain:
-    torch's ``CheckpointException`` or Megatron's async-writer ``RuntimeError('Worker failure
-    ...')``; False when the chain holds a full disk or quota (``_out_of_space``), which a rewrite
-    of the whole checkpoint would hit again."""
-    chain = list(_exception_chain(e))
-    if any(_out_of_space(x) for x in chain):
+    """True only for an intermittent writer failure (``_RETRYABLE_TEXT``) with nothing
+    deterministic anywhere in ``e``'s chain: no ``OSError`` (ENOSPC, EDQUOT, EACCES, EROFS, ...),
+    no pickling error, no ``_DETERMINISTIC_TEXT``. A bare ``CheckpointException`` whose rank
+    errors name neither text is not retried: a rewrite of the whole checkpoint would fail again."""
+
+    chain = _failure_chain(e)
+    messages = [str(x) for x in chain]
+    for x, message in zip(chain, messages):
+        if isinstance(x, (OSError, pickle.PicklingError)) or any(t in message for t in _DETERMINISTIC_TEXT):
+            return False
+    return any(t in message for message in messages for t in _RETRYABLE_TEXT)
+
+
+# a retry of an "unexpected pos" write failure needs this much more free space than the
+# checkpoint's size (another writer may share the volume; the estimate is per tensor)
+RETRY_SPACE_MARGIN = 1.10
+
+
+def _no_room_for_retry(model, save_dir, e) -> bool:
+    """For a write failure that names torch's "unexpected pos" (a full disk or an intermittent
+    writer error: torch reports both alike): True when ``save_dir`` now has less free space than
+    ``RETRY_SPACE_MARGIN`` times the checkpoint (``common.checkpoint_bytes``), i.e. the disk most
+    likely filled up during the write. Other failures, and a model that cannot be sized, give False."""
+    if not _names_unexpected_pos(e):
         return False
-    return any(
-        isinstance(x, CheckpointException) or (isinstance(x, RuntimeError) and "Worker failure" in str(x))
-        for x in chain
-    )
+    try:
+        need = common.checkpoint_bytes(model)
+        free = shutil.disk_usage(save_dir).free
+    except Exception:  # noqa: BLE001 - no estimate: keep the retry decision as it is
+        return False
+    return free < need * RETRY_SPACE_MARGIN
+
+
+def _names_unexpected_pos(e) -> bool:
+    """``e``, an exception in its cause chain, or a per-rank error of a DCP ``CheckpointException``
+    (``_failure_chain``, the same set ``_retryable_write_failure`` reads) names torch's
+    "unexpected pos"."""
+    return any(_UNEXPECTED_POS in str(x) for x in _failure_chain(e))
+
+
+def _is_torch_dist(margs) -> bool:
+    """The conversion writes Megatron's distributed checkpoint (``torch_dist``, the first of
+    ``common.CKPT_FORMATS``), not the legacy per-rank one (``torch``)."""
+    return margs.ckpt_format == common.CKPT_FORMATS[0]
 
 
 def _save_with_retry(model, sd, consumed, store, margs, save_dir, log):
@@ -138,15 +187,16 @@ def _save_with_retry(model, sd, consumed, store, margs, save_dir, log):
     ``release/`` without a tracker file is set aside first (``set_aside_interrupted_release``,
     as ``load_validate_save`` would), so every ``release/`` the attempts see is their own.
     """
-    if margs.ckpt_format == "torch_dist":
+    dist = _is_torch_dist(margs)
+    if dist:
         written = os.path.join(save_dir, "release")
     else:
         written = os.path.join(save_dir, f"iter_{int(margs.iteration):07d}")
     tracker = os.path.join(save_dir, common.TRACKER_FILENAME)
     earlier = common.tracked_ckpt_dir(save_dir)
-    if earlier is not None or (margs.ckpt_format != "torch_dist" and os.path.exists(written)):
+    if earlier is not None or (not dist and os.path.exists(written)):
         raise RuntimeError(f"{earlier or written} exists: refusing to overwrite an earlier conversion")
-    if margs.ckpt_format == "torch_dist":
+    if dist:
         # a leftover tracker-less release/ is moved aside before the first attempt: a failure of
         # the first write is then retried and its partial release/ removed like any other's
         common.set_aside_interrupted_release(save_dir, log)
@@ -165,6 +215,15 @@ def _save_with_retry(model, sd, consumed, store, margs, save_dir, log):
                 os.remove(tracker)
             if not _retryable_write_failure(e):
                 raise  # a deterministic error (no space, validation): another full write would fail too
+            if _no_room_for_retry(model, save_dir, e):
+                # torch reports a disk that filled during the write only as "unexpected pos": with
+                # the partial write removed, the volume must still hold the whole checkpoint with
+                # margin, or the failure is taken as a full disk (no further multi-TiB rewrite)
+                raise RuntimeError(
+                    f"{margs.ckpt_format} write to {save_dir} failed ({e!r}) and the volume has no room "
+                    f"for another full write ({common._free_space_text(save_dir)}); most likely the disk "
+                    "filled up. Set native_ckpt_out (or DATA_PATH) to a volume with room."
+                ) from e
             log(
                 f"{margs.ckpt_format} write failed (attempt {attempt} of {SAVE_ATTEMPTS}): {e!r}; "
                 f"{save_dir}: {common._free_space_text(save_dir)}"
@@ -280,7 +339,6 @@ class ConsolidatedStore(common.SafetensorsStore):
                 "(model.safetensors.index.json, HF tensor names) is not supported."
             )
         self.hf_dir = hf_dir
-        self._local = threading.local()  # per-thread safe_open handles (see _handle)
         self._lock = threading.Lock()
         self._headers = {}  # file -> (header, data_start)
         self._fds = {}  # file -> read-only descriptor
@@ -289,23 +347,28 @@ class ConsolidatedStore(common.SafetensorsStore):
         with open(index) as f:
             self._name_to_file = {k: os.path.join(hf_dir, v) for k, v in json.load(f)["weight_map"].items()}
 
-    def __del__(self):
-        for fd in getattr(self, "_fds", {}).values():
+    def close(self):
+        """Close every cached descriptor. Idempotent; a later read opens the file again."""
+        lock = getattr(self, "_lock", None)
+        if lock is None:  # __init__ refused the snapshot before the store was set up
+            return
+        with lock:
+            fds, self._fds = self._fds, {}
+            self._headers = {}
+        for fd in fds.values():
             with contextlib.suppress(OSError):
                 os.close(fd)
 
-    def _handle(self, filepath: str):
-        """One ``safe_open`` handle per file and per thread (kept for callers that want
-        safetensors' own API; the converter's reads go through ``get``)."""
-        handles = getattr(self._local, "handles", None)
-        if handles is None:
-            handles = self._local.handles = {}
-        h = handles.get(filepath)
-        if h is None:
-            from safetensors import safe_open
+    def __enter__(self):
+        return self
 
-            h = handles[filepath] = safe_open(filepath, framework="pt", device="cpu")
-        return h
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def __del__(self):
+        with contextlib.suppress(Exception):
+            self.close()
 
     def _file(self, path: str):
         """``(fd, header, data_start)`` of ``path``, opened and parsed once."""
@@ -410,6 +473,17 @@ def _rope_theta(t: dict, rope: dict) -> float:
     return float(in_rope if in_rope is not None else top)
 
 
+def _routed_scaling_factor(t: dict) -> float:
+    """``routed_scaling_factor``: the config's, or the HF config class default 1.0 when the key is
+    absent. An explicit null is refused (the reference would multiply the weights by None)."""
+    if "routed_scaling_factor" not in t:
+        return 1.0
+    v = t["routed_scaling_factor"]
+    if v is None or isinstance(v, bool):
+        raise ValueError(f"Mistral Large 4 config: routed_scaling_factor {v!r} is not a number")
+    return float(v)
+
+
 def yarn_attention_factor(rope: dict) -> float:
     """The cos / sin scale transformers' YaRN applies (``_compute_yarn_parameters``):
     ``attention_factor`` when the config gives it, else ``get_mscale(factor, mscale) /
@@ -418,11 +492,10 @@ def yarn_attention_factor(rope: dict) -> float:
 
     if rope.get("attention_factor") is not None:
         return float(rope["attention_factor"])
-    # Megatron's YaRN mscale (the formula its YaRN rotary embedding applies); imported only when the
-    # config gives no attention_factor, so the release's config is checked without Megatron
-    from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
-        _yarn_get_mscale as get_mscale,
-    )
+
+    def get_mscale(scale: float, mscale: float = 1.0) -> float:
+        # YaRN's mscale, the formula Megatron's YaRN rotary embedding applies (_yarn_get_mscale)
+        return 1.0 if scale <= 1 else 0.1 * mscale * math.log(scale) + 1.0
 
     factor = float(rope["factor"])
     if rope.get("mscale") and rope.get("mscale_all_dim"):
@@ -437,7 +510,8 @@ _YARN_FACTOR_TOL = 1e-12
 
 def _check_yarn_scaling(rope: dict) -> None:
     """The model applies YaRN frequencies with no cos / sin scale and a softmax scale of
-    ``qk_head_dim ** -0.5`` (the release: ``attention_factor`` 1.0, no ``mscale_all_dim``). A config
+    ``(qk_nope_head_dim + qk_rope_head_dim) ** -0.5`` (HF's ``qk_head_dim``, 128; the converter's
+    ``qk_head_dim`` field is the nope part only) (the release: ``attention_factor`` 1.0, no ``mscale_all_dim``). A config
     whose YaRN scale resolves to anything else (a missing ``attention_factor`` included: transformers
     then uses ``0.1 ln(factor) + 1``, ~1.76 for 2048) is refused instead of converting to a model
     with different attention logits."""
@@ -451,8 +525,9 @@ def _check_yarn_scaling(rope: dict) -> None:
 
 def _check_routing(t: dict) -> None:
     """The converter and model implement the release's routing: softmax over all experts, top-k,
-    renormalised, no expert bias, one expert group. Refuse a config that asks for other routing
-    instead of loading it with different semantics."""
+    renormalised, one expert group, and no expert bias or score correction. Refuse a config that
+    asks for other routing instead of loading it with different semantics (an expert bias in the
+    weights is refused by the weight mapping too: a tensor it does not map is an error)."""
     want = {"n_group": 1, "topk_group": 1}
     for key, value in want.items():
         if t.get(key) is not None and int(t[key]) != value:
@@ -470,6 +545,11 @@ def _check_routing(t: dict) -> None:
         )
     if t.get("topk_method") not in (None, "greedy"):
         raise ValueError(f"Mistral Large 4 converter: topk_method {t.get('topk_method')!r} is not supported")
+    for key in ("moe_router_enable_expert_bias", "use_expert_bias", "e_score_correction_bias"):
+        if t.get(key):
+            raise ValueError(
+                f"Mistral Large 4 converter: {key}={t[key]!r} (expert bias / score correction) is not supported"
+            )
 
 
 def derive_megatron_fields(hf_config):
@@ -483,7 +563,8 @@ def derive_megatron_fields(hf_config):
     rope_type = rope.get("rope_type", rope.get("type"))  # legacy rope_scaling dicts use "type"
     if rope_type != "yarn":
         raise ValueError(f"Mistral Large 4 converter expects YaRN rope, got {rope_type!r}")
-    missing = [k for k in ("factor", "original_max_position_embeddings") if k not in rope]
+    # absent or an explicit null: both lack the value
+    missing = [k for k in ("factor", "original_max_position_embeddings") if rope.get(k) is None]
     if missing:
         raise ValueError(f"Mistral Large 4 converter: YaRN rope parameters lack {missing}")
     _check_routing(t)
@@ -491,9 +572,19 @@ def derive_megatron_fields(hf_config):
         raise ValueError(
             "Mistral Large 4 converter: tied embeddings are not supported (the release has output.weight)"
         )
+    if t.get("q_lora_rank") is not None:
+        raise ValueError(
+            f"Mistral Large 4 converter: q_lora_rank {t['q_lora_rank']!r} is not supported (the release has no "
+            "Q-LoRA: q_proj maps the hidden size to the heads directly)"
+        )
     _check_yarn_scaling(rope)
-    first_k = t.get("first_k_dense_replace")
-    first_k = DEFAULT_FIRST_K_DENSE_REPLACE if first_k is None else int(first_k)
+    if rope.get("truncate", True) is False:
+        # transformers' YaRN rounds the correction range to whole dims unless truncate is false;
+        # the model's table (rotary.yarn_inv_freq) always rounds, as the release (truncate absent)
+        raise ValueError(
+            "Mistral Large 4 converter: YaRN truncate false (an unrounded correction range) is not supported"
+        )
+    first_k = first_k_dense_count(t.get("first_k_dense_replace"))
     # omitted per-layer lists take the HF default (as the training-side patch does)
     lists, defaulted = hf_layer_lists(t)
     if defaulted:
@@ -524,8 +615,9 @@ def derive_megatron_fields(hf_config):
         rotary_base=_rope_theta(t, rope),
         rotary_scaling_factor=float(rope["factor"]),
         original_max_position_embeddings=int(rope["original_max_position_embeddings"]),
-        beta_fast=float(rope.get("beta_fast", 32)),
-        beta_slow=float(rope.get("beta_slow", 1)),
+        # transformers' _compute_yarn_parameters defaults (``get("beta_fast") or 32``, ``or 1``)
+        beta_fast=float(rope.get("beta_fast") or 32),
+        beta_slow=float(rope.get("beta_slow") or 1),
         # neutral: Megatron's YaRN scale get_mscale(f, mscale) / get_mscale(f, mscale_all_dim) is
         # 1 / 1 with both 0, matching attention_factor 1.0 (_check_yarn_scaling); the model builds its
         # own YaRN + LeRoPE table and reads neither
@@ -536,7 +628,7 @@ def derive_megatron_fields(hf_config):
         moe_shared_expert_intermediate_size=moe_ffn * n_shared if n_shared else None,
         moe_router_topk=int(t["num_experts_per_tok"]),
         moe_layer_freq=moe_layer_freq_list(first_k, n, num_experts),
-        moe_router_topk_scaling_factor=float(t.get("routed_scaling_factor", 1.0)),
+        moe_router_topk_scaling_factor=_routed_scaling_factor(t),
         first_k_dense_replace=first_k,
         **lists,
         index_n_heads=int(t["index_n_heads"]),
@@ -764,7 +856,9 @@ def build_mcore_state_dict(model, store, margs, fields, log):
     plus the fp32 temporaries in flight: the embedding / head read and its vocab-padded copy (two
     ``[vocab, hidden]`` tensors); a dense or shared-expert MLP's ``w1``, ``w3`` and their ``fc1``
     concatenation (three); or, in a MoE layer, up to EXPERT_WORKERS experts at once, each with its
-    ``w1``, ``w3``, ``fc1`` concatenation and ``w2`` (four).
+    ``w1``, ``w3``, ``fc1`` concatenation and ``w2`` (four). Each FP8 read also holds, briefly, the
+    raw fp8 buffer, its fp32 copy and the dequantised fp32 result (``read_weight`` /
+    ``dequant_block_fp8``), so the transient peak per expert in flight is about twice those four.
     """
     own = model.state_dict()
     padded_vocab = own["embedding.word_embeddings.weight"].shape[0]
@@ -874,9 +968,12 @@ def build_mcore_state_dict(model, store, margs, fields, log):
 
 
 def _layer_of(name: str) -> int:
+    """The decoder layer of a release tensor name ``layers.<i>.*``; -1 for any other name (also
+    ``layers.<not a number>.*``, which the unconsumed-key check then reports)."""
     if not name.startswith("layers."):
         return -1
-    return int(name.split(".", 2)[1])
+    index = name.split(".", 2)[1]
+    return int(index) if index.isdigit() else -1
 
 
 # ---------------------------------------------------------------------------
@@ -916,7 +1013,9 @@ def parallel_torch_dist_writes(threads: int = SAVE_WRITER_THREADS):
     ``megatron.training.checkpointing.save_checkpoint`` builds its ``TorchDistSaveShardedStrategy``
     with the default ``thread_count=1`` for a synchronous save (a parallel write is only wired for
     async saves). The conversion's one process saves the whole model, so the block substitutes, in
-    that module only, a subclass whose default is ``threads``. The checkpoint holds the same tensors
+    that module only, a subclass whose default is ``threads``; the block is entered only around the
+    conversion's one save (no other save runs in that process), and a warning at exit says when the
+    save took its strategy another way (the subclass was never built). The checkpoint holds the same tensors
     in more ``.distcp`` files; its loading does not depend on the file count. The original class is
     restored when the block exits."""
     from megatron.core.dist_checkpointing.strategies.torch import (
@@ -924,10 +1023,13 @@ def parallel_torch_dist_writes(threads: int = SAVE_WRITER_THREADS):
     )
     from megatron.training import checkpointing
 
+    built = []
+
     class _ParallelWrites(TorchDistSaveShardedStrategy):
         def __init__(self, *args, **kwargs):
             kwargs.setdefault("thread_count", max(1, int(threads)))
             super().__init__(*args, **kwargs)
+            built.append(self)
 
     original = checkpointing.TorchDistSaveShardedStrategy
     checkpointing.TorchDistSaveShardedStrategy = _ParallelWrites
@@ -935,6 +1037,13 @@ def parallel_torch_dist_writes(threads: int = SAVE_WRITER_THREADS):
         yield
     finally:
         checkpointing.TorchDistSaveShardedStrategy = original
+        if not built:
+            # Megatron took its save strategy another way (e.g. get_default_save_sharded_strategy):
+            # the save ran, with its default single writer thread
+            logging.getLogger(__name__).warning(
+                "parallel_torch_dist_writes: the save did not build TorchDistSaveShardedStrategy through "
+                "megatron.training.checkpointing; it ran with Megatron's default writer threads"
+            )
 
 
 @contextlib.contextmanager
@@ -980,6 +1089,13 @@ def check_vocab(padded_vocab_size, fields, hf_dir):
         )
 
 
+def _free_port() -> int:
+    """A TCP port free on this host now (bound to port 0 and released)."""
+    with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def convert(
     hf_dir,
     save_dir,
@@ -991,7 +1107,7 @@ def convert(
     ckpt_format=common.DEFAULT_CKPT_FORMAT,
     seq_length=4096,
     make_vocab_size_divisible_by=128,
-    master_port=29562,
+    master_port=None,
     log=None,
 ):
     """Convert the Mistral Large 4 release to a Megatron checkpoint in one process (TP = PP = EP = 1).
@@ -1001,7 +1117,9 @@ def convert(
     unsharded and Megatron reshards it when it loads); legacy ``torch`` needs all three at 1.
     ``ckpt_format`` is ``"torch_dist"`` (default; Megatron reshards it to the training layout when
     it loads it) or ``"torch"`` (legacy, loads only at TP = PP = EP = 1); see
-    ``native_convert_common.CKPT_FORMATS``.
+    ``native_convert_common.CKPT_FORMATS``. ``master_port`` is the port of the single-process
+    ``torch.distributed`` init; None (default) takes a free port, so two conversions on one host do
+    not collide.
     """
     if log is None:
 
@@ -1023,30 +1141,32 @@ def convert(
         make_vocab_size_divisible_by=make_vocab_size_divisible_by,
     )
     fields = derive_megatron_fields(common.read_hf_config(hf_dir))
-    store = ConsolidatedStore(hf_dir)  # refuses a snapshot without the consolidated index before the build
-    log(
-        f"arch: L={fields['num_layers']} h={fields['hidden_size']} experts={fields['num_experts']} "
-        f"topk={fields['moe_router_topk']} kv_lora={fields['kv_lora_rank']}"
-    )
-    margs = build_margs(fields, args)
-    margs = common.init_megatron_single_process(margs, master_port, log=log)
-    check_vocab(margs.padded_vocab_size, fields, hf_dir)
-    common.assert_bridge_free("post-init")
-    # the training builder (model_type mistral_large4) through Primus's model provider
-    t0 = time.monotonic()
-    model = build_model(margs)
-    log(f"model built in {time.monotonic() - t0:.0f} s")
-    t0 = time.monotonic()
-    sd, consumed = build_mcore_state_dict(model, store, margs, fields, log)
-    log(f"weights mapped in {time.monotonic() - t0:.0f} s")
-    t0 = time.monotonic()
-    # torch_dist: one copy of the weights on the host, also while saving
-    torch_dist = margs.ckpt_format == "torch_dist"
-    with contextlib.ExitStack() as stack:
-        if torch_dist:
-            stack.enter_context(save_without_copies(model))
-            stack.enter_context(parallel_torch_dist_writes())
-        _save_with_retry(model, sd, consumed, store, margs, save_dir, log)
+    # refuses a snapshot without the consolidated index before the build; closes its descriptors on exit
+    with ConsolidatedStore(hf_dir) as store:
+        log(
+            f"arch: L={fields['num_layers']} h={fields['hidden_size']} experts={fields['num_experts']} "
+            f"topk={fields['moe_router_topk']} kv_lora={fields['kv_lora_rank']}"
+        )
+        margs = build_margs(fields, args)
+        port = _free_port() if master_port is None else int(master_port)
+        margs = common.init_megatron_single_process(margs, port, log=log)
+        check_vocab(margs.padded_vocab_size, fields, hf_dir)
+        common.assert_bridge_free("post-init")
+        # the training builder (model_type mistral_large4) through Primus's model provider
+        t0 = time.monotonic()
+        model = build_model(margs)
+        log(f"model built in {time.monotonic() - t0:.0f} s")
+        t0 = time.monotonic()
+        sd, consumed = build_mcore_state_dict(model, store, margs, fields, log)
+        log(f"weights mapped in {time.monotonic() - t0:.0f} s")
+        t0 = time.monotonic()
+        # torch_dist: one copy of the weights on the host, also while saving
+        torch_dist = _is_torch_dist(margs)
+        with contextlib.ExitStack() as stack:
+            if torch_dist:
+                stack.enter_context(save_without_copies(model))
+                stack.enter_context(parallel_torch_dist_writes())
+            _save_with_retry(model, sd, consumed, store, margs, save_dir, log)
     log(f"checkpoint saved in {time.monotonic() - t0:.0f} s")
     common.assert_bridge_free("post-save")
     return save_dir

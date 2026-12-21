@@ -16,19 +16,24 @@ workspace: ${PRIMUS_WORKSPACE:./output}
 #   consolidated names, block-FP8 dequantised) in one process to a torch_dist checkpoint, which
 #   Megatron reshards to this layout when it loads it.
 #   Defaults: the released model as-is: all 72 layers (num_layers from the preset), all
-#   parameters trainable, GBS 64, on NNODES=24.
-#   Layout: TP8 x PP6 x EP32 (sequence parallel on, CP1) = 192 GPUs on 24 nodes, token dispatch
+#   parameters trainable, GBS 96, on NNODES=24.
+#   Layout: TP8, PP6, EP32 (sequence parallel on, CP1) on 192 GPUs (24 nodes; EP spans the TP x DP ranks), token dispatch
 #   by Megatron's alltoall (use_turbo_deepep false). Stages start at layers 0, 12, 24, 36, 48, 60.
-#   Default global batch 64 (16 micro-batches of 1 per pipeline at data parallel 4). It differs
+#   Default global batch 96 (24 micro-batches of 1 per pipeline at data parallel 4, well above PP 6). It differs
 #   from MI325X / MI355X (PP3 on 12 nodes) because PP6 leaves memory headroom on the MI300X's
-#   192 GB. PP3 on the same 24 nodes: PRIMUS_PP=3 PRIMUS_GBS=128.
-#   EP8 with Primus-Turbo DeepEP inside a node (only a code-path check for this model: the
-#   weekly 4-layer trainer test, 3 iterations, finite losses and grad norms; not validated at scale):
+#   192 GB. PP3 on the same 24 nodes (PRIMUS_PP=3 PRIMUS_GBS=128) uses
+#   less pipeline bubble but leaves less headroom; not measured.
+#   EP8 with Primus-Turbo DeepEP inside a node (exercised only on a reduced-layer model; not
+#   validated at scale). Deeper than the same EP8 recipe on MI325X / MI355X (PP6 there, PP3 their
+#   default): EP8 keeps 16 experts per GPU instead of 4, and the MI300X's 192 GB holds fewer of
+#   them per stage:
 #   PRIMUS_EP=8 PRIMUS_TURBO_DEEPEP=true PRIMUS_PP=9 PRIMUS_GBS=144 PRIMUS_TURBO_DEEPEP_NUM_CU=64 on 36 nodes.
 #   EP above 8 with DeepEP needs an image whose Primus-Turbo is built with rocSHMEM, and
 #   turbo_deepep_num_cu <= 32 at EP >= 16. Every pipeline stage must start on a full-indexer
 #   layer (indexer_types), checked before the model is built: with an even split of the 72
-#   layers, PRIMUS_PP 1, 2, 3, 6, 9 or 18 (PP 4, 8, 12, 24, 36 are refused).
+#   layers, PRIMUS_PP 1, 2, 3, 6, 9 or 18 (PP 4, 8, 12, 24, 36, 72 are refused); the PP must also
+#   divide the GPU count / (TP x CP) and fit memory; EP must divide the 128 experts, and EP x ETP
+#   must divide TP x CP x DP.
 #   MoE with TP > 1 needs sequence_parallel: keep PRIMUS_SP true whenever PRIMUS_TP > 1.
 #   One-node reduced recipe (a 16-of-72-layer cut on 8 GPUs, routed experts frozen): its own file,
 #   mistral_Large_4_1T_A52B-BF16-sft-reduced.yaml beside this one (the full model does not fit one node).
@@ -54,10 +59,10 @@ modules:
 
       # hyper parameters
       train_iters: ${PRIMUS_TRAIN_ITERS:20}
-      micro_batch_size: 1
+      micro_batch_size: ${PRIMUS_MBS:1}
       # Rule for any layout: DP = GPUs / (TP x PP x CP) (EP does not change DP), and GBS must be a
       # multiple of MBS x DP. Set PRIMUS_GBS when PRIMUS_TP / PRIMUS_PP / PRIMUS_CP or the node count change.
-      global_batch_size: ${PRIMUS_GBS:64}
+      global_batch_size: ${PRIMUS_GBS:96}
       seq_length: ${PRIMUS_SEQ_LENGTH:2048}
       lr: 1.0e-5
       min_lr: 0.0
@@ -73,8 +78,8 @@ modules:
       tensor_model_parallel_size: ${PRIMUS_TP:8}
       pipeline_model_parallel_size: ${PRIMUS_PP:6}
       expert_model_parallel_size: ${PRIMUS_EP:32}
-      expert_tensor_parallel_size: 1
-      context_parallel_size: 1
+      expert_tensor_parallel_size: ${PRIMUS_ETP:1}
+      context_parallel_size: ${PRIMUS_CP:1}
       sequence_parallel: ${PRIMUS_SP:true}
       use_distributed_optimizer: true
       overlap_grad_reduce: true
@@ -97,8 +102,9 @@ modules:
       no_save_rng: true
       disable_last_saving: true
       ckpt_format: torch_dist
-      # strict load: a model tensor the converted checkpoint does not hold fails the load instead of
-      # keeping its random init (checkpoint layers past num_layers are not read, so not raise_all)
+      # strict load: a model tensor the converted checkpoint does not hold ("unexpected" in Megatron's
+      # terms) fails the load instead of keeping its random init. Checkpoint tensors the model does
+      # not read ("missing") are allowed, so a converted checkpoint deeper than the model loads
       dist_ckpt_strictness: raise_unexpected
       auto_detect_ckpt_format: true
 

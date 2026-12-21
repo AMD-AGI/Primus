@@ -4,7 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Mistral Large 4 (``mistral_large4_text``) builder and ``model_provider``."""
+"""Mistral Large 4 (``mistral_large4_text``) builder and ``model_provider``.
+
+The family registers its own builder (``registry.py``) instead of the shared builder's hooks:
+the model is a ``LanguageModule`` of its own (per-stage block with the KV-latent pipeline
+carrier), and its config must be built with MLA off and its YaRN rope set afterwards
+(``mistral_large4_config_from_args``)."""
 
 import copy
 
@@ -19,6 +24,7 @@ from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layer_sp
     get_mistral_large4_decoder_block_spec,
 )
 from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout import (
+    RUN_MARK,
     holds_megatron_checkpoint,
 )
 from primus.backends.megatron.core.models.mistral_large4.mistral_large4_model import (
@@ -27,7 +33,7 @@ from primus.backends.megatron.core.models.mistral_large4.mistral_large4_model im
 from primus.backends.megatron.core.models.mistral_large4.mistral_large4_transformer_config import (
     MistralLarge4TransformerConfig,
 )
-from primus.core.utils.flag_utils import bool_flag
+from primus.core.utils.flag_utils import config_flag
 
 __all__ = ["build_mistral_large4_model", "mistral_large4_builder", "model_provider"]
 
@@ -69,13 +75,12 @@ def mistral_large4_config_from_args(args) -> MistralLarge4TransformerConfig:
     ``rope_type``; ``__post_init__`` turns MLA back on and ``rope_type`` is set to ``yarn`` below.
     Nothing global is changed.
     """
-    # megatron.training imports are function-local: importing it initialises CUDA, and the
-    # model-provider registration (import_utils) imports this module on CPU-only hosts
+    # megatron.training imports are function-local: it pulls in optional GPU-probing packages
+    # (fla, mamba_ssm) that fail on a host without a GPU, and the model-provider registration
+    # (import_utils), the converter and the CPU tests import this module there
     from megatron.training.arguments import core_transformer_config_from_args
 
-    rope_type = getattr(args, "rope_type", None)
-    if rope_type not in (None, "yarn"):
-        raise ValueError(f"Mistral Large 4 uses YaRN rope (rope_type yarn), got {rope_type!r}")
+    _check_rope_type(getattr(args, "rope_type", None), allow_unset=True)
     local = copy.copy(args)
     local.multi_latent_attention = False
     local.rope_type = None
@@ -84,16 +89,57 @@ def mistral_large4_config_from_args(args) -> MistralLarge4TransformerConfig:
         raise TypeError(
             f"core_transformer_config_from_args built {type(config).__name__}, not MistralLarge4TransformerConfig"
         )
-    config.rope_type = "yarn"
-    # its reader (the decoder block's _expected_local_seq) treats an unset or 0 length as unknown
-    config.pp_carrier_seq_length = getattr(args, "seq_length", None)
+    config.rope_type = ROPE_TYPE
+    _finalize_config(config, args)
     return config
+
+
+# this model's rope (YaRN + LeRoPE)
+ROPE_TYPE = "yarn"
+
+
+def _check_rope_type(rope_type, allow_unset: bool = False) -> None:
+    if rope_type == ROPE_TYPE or (allow_unset and rope_type is None):
+        return
+    raise ValueError(f"Mistral Large 4 uses YaRN rope (rope_type {ROPE_TYPE}), got {rope_type!r}")
+
+
+def _finalize_config(config, args) -> None:
+    """The post-build setting of both config paths (rebuilt from args, or passed in): the
+    training sequence length for the PP carrier check, when the config has none (None or 0, which
+    its reader, the decoder block's _expected_local_seq, treats as unknown). Megatron's
+    pipeline schedules size every P2P buffer from ``args.seq_length`` (decoder_seq_length is for
+    encoder-decoder models); with ``variable_seq_lengths`` the block infers the length from the
+    received tensor instead (``_split_input``)."""
+    if not config.pp_carrier_seq_length:
+        config.pp_carrier_seq_length = getattr(args, "seq_length", None)
+
+
+def token_dispatcher_names(model) -> list:
+    """The class names of the token dispatchers the built MoE layers use (sorted, unique)."""
+    return sorted(
+        {
+            type(m.token_dispatcher).__name__
+            for m in model.modules()
+            if getattr(m, "token_dispatcher", None) is not None
+        }
+    )
 
 
 def mistral_large4_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_collection=None):
     from megatron.training import print_rank_0  # see mistral_large4_config_from_args
 
     print_rank_0("[Primus:Mistral-Large-4] building MistralLarge4Model...")
+    # the checks that read args only, before the config rebuild
+    if getattr(args, "use_legacy_models", False):
+        raise ValueError("Mistral Large 4 requires use_legacy_models=False (Mcore only).")
+    if getattr(args, "spec", None) is not None:
+        # the block spec carries the per-layer NoPE / indexer / KV-sharing layout: a generic layer spec
+        # would build another model
+        raise ValueError(
+            f"Mistral Large 4 builds its own decoder block spec; spec={args.spec!r} is not supported (unset it)"
+        )
+    check_position_layout(args)
     if not isinstance(config, MistralLarge4TransformerConfig):
         if config is not None:
             # Megatron's training loop passes the generic config it built from args; this model
@@ -101,25 +147,23 @@ def mistral_large4_builder(args, pre_process, post_process, vp_stage=None, confi
             print_rank_0(
                 f"[Primus:Mistral-Large-4] rebuilding {type(config).__name__} as MistralLarge4TransformerConfig"
             )
+        # the generic config holds nothing this model reads that args does not: Megatron builds it
+        # from the same args (core_transformer_config_from_args)
         config = mistral_large4_config_from_args(args)
-    print_rank_0(
-        "[Primus:Mistral-Large-4] per-layer layout: "
-        f"no_rope_layers={list(config.no_rope_layers)} indexer_types={list(config.indexer_types)} "
-        f"kv_source_layers={list(config.kv_source_layers)}"
-    )
-    assert not getattr(
-        args, "use_legacy_models", False
-    ), "Mistral Large 4 requires use_legacy_models=False (Mcore only)."
-    check_position_layout(args)
+    else:
+        # a config of this class built elsewhere: its rope must be this model's, then the same
+        # post-build settings
+        _check_rope_type(config.rope_type)
+        _finalize_config(config, args)
+    if not vp_stage:  # once per rank, not once per virtual pipeline stage
+        print_rank_0(
+            "[Primus:Mistral-Large-4] per-layer layout: "
+            f"no_rope_layers={list(config.no_rope_layers)} indexer_types={list(config.indexer_types)} "
+            f"kv_source_layers={list(config.kv_source_layers)}"
+        )
     check_sparse_context_parallel(args, config)
     check_indexer_source(args, config)
     check_stage_starts(args, config)
-    if getattr(args, "spec", None) is not None:
-        # the block spec carries the per-layer NoPE / indexer / KV-sharing layout: a generic layer spec
-        # would build another model
-        raise ValueError(
-            f"Mistral Large 4 builds its own decoder block spec; spec={args.spec!r} is not supported (unset it)"
-        )
     model = build_mistral_large4_model(
         config,
         vocab_size=args.padded_vocab_size,
@@ -131,10 +175,17 @@ def mistral_large4_builder(args, pre_process, post_process, vp_stage=None, confi
         pg_collection=pg_collection,
     )
     if _experts_on_expert_groups(args):
-        mark_experts_expert_parallel(model)
-    if bool_flag(getattr(args, "freeze_routed_experts", False), "freeze_routed_experts", False):
+        n = mark_experts_expert_parallel(model)
+        print_rank_0(f"[Primus:Mistral-Large-4] {n} routed-expert tensors marked expert-parallel")
+    dispatchers = token_dispatcher_names(model)
+    if dispatchers:
+        print_rank_0(f"[Primus:Mistral-Large-4] MoE token dispatcher: {', '.join(dispatchers)}")
+    if config_flag(args, "freeze_routed_experts", False):
         n = freeze_routed_experts(model)
         print_rank_0(f"[Primus:Mistral-Large-4] freeze_routed_experts: {n} routed-expert tensors frozen")
+    # training-time patches read this mark (get_model replaces args.model_type with an enum): set
+    # only after the model is built, so a refused or failed build leaves no mark on the global args
+    setattr(args, RUN_MARK, True)
     return model
 
 
@@ -261,19 +312,20 @@ def check_indexer_source(args, config) -> None:
         getattr(args, "pretrained_checkpoint", None)
     ):
         return
-    if getattr(args, "perform_initialization", True) is False:
+    no_init = not config_flag(args, "perform_initialization", True)
+    untrained_ok = config_flag(args, "allow_untrained_indexer", False)
+    if no_init or untrained_ok:
+        # one local import (as in mistral_large4_config_from_args) for the two logging branches
+        from megatron.training import print_rank_0
+    if no_init:
         # weights are filled after the build (the converter / a parity harness); the first sparse
         # forward still checks that the indexer was loaded (MistralLarge4Attention)
-        from megatron.training import print_rank_0
-
         print_rank_0(
             "[Primus:Mistral-Large-4] perform_initialization false: the DSA indexer must be loaded before "
             "sparse attention (checked at the first sparse forward)"
         )
         return
-    if bool_flag(getattr(args, "allow_untrained_indexer", False), "allow_untrained_indexer", False):
-        from megatron.training import print_rank_0
-
+    if untrained_ok:
         print_rank_0(
             "[Primus:Mistral-Large-4] WARNING: allow_untrained_indexer: sparse DSA attention selects keys "
             "with a random, frozen indexer (code-path test; the selection does not train)"
@@ -292,9 +344,9 @@ def check_indexer_source(args, config) -> None:
 def check_position_layout(args) -> None:
     """Rope / SSMax positions are the block's own (0..s-1, or per document with packed THD
     sequences); per-document positions or masks in an unpacked batch are not supported."""
-    packed = bool_flag(getattr(args, "use_packed_attention", None), "use_packed_attention", False)
+    packed = config_flag(args, "use_packed_attention", False)
     for flag in ("reset_position_ids", "reset_attention_mask"):
-        if bool_flag(getattr(args, flag, None), flag, False) and not packed:
+        if config_flag(args, flag, False) and not packed:
             raise NotImplementedError(
                 f"Mistral Large 4: {flag} without packed (THD) sequences is not supported; rope / SSMax "
                 "positions restart per document only with packed sequences"
@@ -310,7 +362,7 @@ def _experts_on_expert_groups(args) -> bool:
     EP1 and ETP == TP the expert data-parallel group is the data-parallel group: same
     reductions)."""
     return not any(
-        bool_flag(getattr(args, key, None), key, False)
+        config_flag(args, key, False)
         for key in ("use_distributed_optimizer", "use_megatron_fsdp", "use_torch_fsdp2")
     )
 

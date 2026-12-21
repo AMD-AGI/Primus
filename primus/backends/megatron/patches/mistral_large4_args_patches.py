@@ -7,7 +7,8 @@
 """Mistral Large 4 (``model_type: mistral_large4``) argument patches: the model_type check, the
 per-layer lists from the checkpoint or the preset, the post-training checkpoint check, the
 ``moe_layer_freq`` derivation, the DeepEP / Turbo attention (CP > 1) / Turbo grouped-GEMM fallbacks,
-TE attention and RMSNorm in deterministic mode, and the TE GEMM workspace.
+TE attention and RMSNorm in deterministic mode, the FP8 dense linears on Primus-Turbo's GEMM, and the
+TE GEMM workspace.
 
 The MoE layout is "the first ``first_k_dense_replace`` layers dense, the rest MoE". Megatron
 takes it as a per-layer ``moe_layer_freq`` list whose length must equal ``num_layers``, so a
@@ -15,8 +16,10 @@ fixed list in the preset breaks every depth-reduced run (``--num_layers 4``). Th
 derives the list from ``first_k_dense_replace`` and the run's ``num_layers``; the model's
 layer specs and the converter call the same function (``moe_layer_freq_list``).
 
-Every patch here applies to this model only: its condition checks ``model_type`` (``_is_mistral_large4``
-at build_args, ``is_mistral_large4_args`` on the Megatron args in the later phases).
+Every patch here is gated on ``model_type``: all but ``model_type_check`` run only for
+mistral_large4 (``_is_mistral_large4`` at build_args, ``is_mistral_large4_args`` later);
+``model_type_check`` runs for any other model_type whose config comes from this model's preset
+(its three per-layer lists and the base preset's ``fused_lerope`` key), and refuses it.
 """
 
 import ast
@@ -32,10 +35,13 @@ from primus.backends.megatron.core.models.mistral_large4.mistral_large4_layout i
     LAYER_LISTS,
     MODEL_TYPE,
     experts_on_turbo_grouped_gemm,
+    first_k_dense_count,
     hf_layer_lists,
     holds_megatron_checkpoint,
     is_mistral_large4_args,
+    is_unset,
     moe_layer_freq_list,
+    precision_format_set,
     text_config,
     turbo_enabled,
 )
@@ -47,8 +53,8 @@ from primus.backends.megatron.patches.te_patches.hipblaslt_workspace_patches imp
 )
 from primus.core.config.preset_loader import PresetLoader
 from primus.core.patches import PatchContext, get_args, register_patch
-from primus.core.utils.flag_utils import bool_flag
-from primus.core.utils.module_utils import log_kv_rank_0, log_rank_0, warning_rank_0
+from primus.core.utils.flag_utils import config_flag
+from primus.core.utils.module_utils import log_kv_rank_0, warning_rank_0
 
 
 def _param(ctx: PatchContext, name):
@@ -56,13 +62,14 @@ def _param(ctx: PatchContext, name):
     args = ctx.extra.get("backend_args", None)
     params = getattr(ctx.extra.get("module_config", None), "params", None)
     v = getattr(args, name, None)
-    return v if v not in (None, "") else getattr(params, name, None)
+    # the one unset rule (is_unset: None or blank text): a blank arg does not shadow the param
+    return getattr(params, name, None) if is_unset(v) else v
 
 
 def _flag(args, key: str) -> bool:
-    """A boolean arg parsed strictly (``bool_flag``): a yaml value substituted from the environment
+    """A boolean arg parsed strictly (``config_flag``): a yaml value substituted from the environment
     can stay a string ('off', 'no', '0' are off; a typo raises), unlike plain truthiness."""
-    return bool_flag(getattr(args, key, False), key, False)
+    return config_flag(args, key, False)
 
 
 def _is_mistral_large4(ctx: PatchContext) -> bool:
@@ -81,19 +88,36 @@ PRIORITY_NEEDS_CHECKPOINT = (
 )
 PRIORITY_LAYER_LISTS = 40
 PRIORITY_MOE_LAYER_FREQ = 45
+# the per-layer settings a preset gives: the layer lists and the dense-layer count
+PRESET_LAYER_KEYS = LAYER_LISTS + ("first_k_dense_replace",)
+
+# patch ids, and the log-line tag of each patch
+_LAYER_LISTS_PATCH_ID = "megatron.mistral_large4.layer_lists_from_checkpoint"
+_LAYER_LISTS_TAG = f"[Patch:{_LAYER_LISTS_PATCH_ID}]"
+_MOE_FREQ_PATCH_ID = "megatron.mistral_large4.moe_layer_freq"
+_MOE_FREQ_TAG = f"[Patch:{_MOE_FREQ_PATCH_ID}]"
+_DEEPEP_PATCH_ID = "megatron.mistral_large4.deepep_single_rank"
+_DEEPEP_TAG = f"[Patch:{_DEEPEP_PATCH_ID}]"
 
 
 def _given_layer_lists(ctx: PatchContext) -> set:
-    """The names in ``LAYER_LISTS`` the config gives a value (not None, empty text or empty list)."""
-    return {k for k in LAYER_LISTS if _param(ctx, k) not in (None, "", [])}
+    """The names in ``LAYER_LISTS`` the config gives a value: not None or blank text, the
+    layout helpers' one unset rule (``is_unset``); an empty list is a value (with 0 entries, which
+    the layout helpers then refuse)."""
+    return {k for k in LAYER_LISTS if not is_unset(_param(ctx, k))}
+
+
+# a key only this model's base preset (mistral_large4_base.yaml) sets: the marker that the config
+# comes from that preset, whatever model_type an override gives
+_PRESET_MARKER = "fused_lerope"
 
 
 def _has_mistral_large4_layout(ctx: PatchContext) -> bool:
-    """The config carries all of this model's per-layer lists (``LAYER_LISTS``: no_rope_layers,
-    indexer_types, kv_source_layers). One list alone is not taken as this model's layout: the
-    names are generic (``no_rope_layers`` is also an HF key of other families), but the three
-    together, with the KV-source list, are this architecture's."""
-    return len(_given_layer_lists(ctx)) == len(LAYER_LISTS)
+    """The config comes from this model's preset: it carries all of this model's per-layer lists
+    (``LAYER_LISTS``: no_rope_layers, indexer_types, kv_source_layers) and the key only
+    mistral_large4_base.yaml sets (``_PRESET_MARKER``). The list names alone are generic (other
+    families, e.g. DSA indexers or NoPE layouts, can use the same names), so they are not enough."""
+    return len(_given_layer_lists(ctx)) == len(LAYER_LISTS) and not is_unset(_param(ctx, _PRESET_MARKER))
 
 
 @register_patch(
@@ -119,8 +143,8 @@ def patch_mistral_large4_model_type_check(ctx: PatchContext):
 
 
 def _has_local_config(path) -> bool:
-    """Whether ``path`` is a local checkpoint directory with a ``config.json``."""
-    return bool(path) and os.path.isfile(os.path.join(str(path), "config.json"))
+    """Whether ``path`` is a local checkpoint directory with a ``config.json`` (``~`` expanded)."""
+    return bool(path) and os.path.isfile(os.path.join(os.path.expanduser(str(path)), "config.json"))
 
 
 def _hf_path(ctx: PatchContext):
@@ -129,26 +153,27 @@ def _hf_path(ctx: PatchContext):
 
 
 @register_patch(
-    "megatron.mistral_large4.layer_lists_from_checkpoint",
+    _LAYER_LISTS_PATCH_ID,
     backend="megatron",
     phase="build_args",
     priority=PRIORITY_LAYER_LISTS,  # before moe_layer_freq: first_k_dense_replace may come from the checkpoint
     description="Mistral Large 4: per-layer lists (NoPE / indexer sharing / KV sharing) from the checkpoint's "
-    "config.json when post-training from it (stage set, local hf_path)",
+    "config.json when post-training from it (stage sft or posttrain, local hf_path)",
     condition=lambda ctx: _is_mistral_large4(ctx) and _is_posttrain(ctx) and _has_local_config(_hf_path(ctx)),
 )
 def patch_mistral_large4_layer_lists_from_checkpoint(ctx: PatchContext):
     """A checkpoint's layers decide the per-layer layout, not the preset's: a depth-reduced cut of
     the release keeps chosen layers (e.g. 0..15 with layer 15 a KV consumer of 11), so its lists
-    are not the release's first entries. In a post-training run (``stage`` set: the run starts
-    from the checkpoint the posttrain hook converts from ``hf_path``), the lists and
+    are not the release's first entries. In a post-training run (``stage`` in ``POSTTRAIN_STAGES``:
+    the run starts from the checkpoint the posttrain hook converts from ``hf_path``), the lists and
     ``first_k_dense_replace`` are taken from its ``config.json``; ``num_layers`` may be smaller
     (the checkpoint's first layers), not larger. Pretraining keeps the preset's layout even with a
-    local ``hf_path`` (e.g. for the tokenizer): it does not load that checkpoint."""
+    local ``hf_path`` (e.g. for the tokenizer): it does not load that checkpoint; another stage
+    keeps it too, with a warning (``warn_unknown_stage``)."""
     args = ctx.extra["backend_args"]
     params = getattr(ctx.extra.get("module_config", None), "params", None)
-    path = _hf_path(ctx)
-    t = text_config(read_hf_config(str(path)))
+    path = os.path.expanduser(str(_hf_path(ctx)))  # as _has_local_config reads it
+    t = text_config(read_hf_config(path))
     n = int(args.num_layers)
     if t.get("num_hidden_layers") is None:
         raise ValueError(
@@ -163,7 +188,7 @@ def patch_mistral_large4_layer_lists_from_checkpoint(ctx: PatchContext):
         # a depth-reduced run of the checkpoint (its first n layers, as the converter maps them);
         # the lists are cut to n by the model config. Said loudly: the head trains on layer-n states
         warning_rank_0(
-            f"[Patch:megatron.mistral_large4.layer_lists_from_checkpoint] depth-reduced fine-tuning: "
+            f"{_LAYER_LISTS_TAG} depth-reduced fine-tuning: "
             f"num_layers {n} of the checkpoint's {hf_n}; the final norm and head see layer-{n} states, so "
             f"the loss is the cut's, not the full model's (set num_layers {hf_n} for the full model)"
         )
@@ -172,17 +197,16 @@ def patch_mistral_large4_layer_lists_from_checkpoint(ctx: PatchContext):
     values, defaulted = hf_layer_lists(dict(t, num_hidden_layers=hf_n))
     for k in defaulted:
         warning_rank_0(
-            f"[Patch:megatron.mistral_large4.layer_lists_from_checkpoint] {path}/config.json has no {k}; "
-            f"using the HF default {values[k][:n]}"
+            f"{_LAYER_LISTS_TAG} {path}/config.json has no {k}; " f"using the HF default {values[k][:n]}"
         )
     if t.get("first_k_dense_replace") is not None:
-        values["first_k_dense_replace"] = int(t["first_k_dense_replace"])
+        values["first_k_dense_replace"] = first_k_dense_count(t["first_k_dense_replace"])
     else:
         # the converter uses the model's default for it (DEFAULT_FIRST_K_DENSE_REPLACE): so does
         # training, rather than the preset's or the user's value
         values["first_k_dense_replace"] = DEFAULT_FIRST_K_DENSE_REPLACE
         warning_rank_0(
-            f"[Patch:megatron.mistral_large4.layer_lists_from_checkpoint] {path}/config.json has no "
+            f"{_LAYER_LISTS_TAG} {path}/config.json has no "
             f"first_k_dense_replace; using the default {DEFAULT_FIRST_K_DENSE_REPLACE}, as the converter does"
         )
     preset = _preset_values(params) or {}
@@ -191,9 +215,12 @@ def patch_mistral_large4_layer_lists_from_checkpoint(ctx: PatchContext):
         given_v, ckpt_v, preset_v = (_comparable(x, k, n) for x in (given, v, preset.get(k)))
         if given_v is not None and given_v != ckpt_v:
             if preset_v is not None and given_v == preset_v:
-                log_rank_0(
-                    f"[Patch:megatron.mistral_large4.layer_lists_from_checkpoint] {k}: the preset's {given_v} "
-                    f"replaced by the checkpoint's {ckpt_v}"
+                # equal to the preset's: taken as the preset's (a user value equal to it cannot be
+                # told apart here), so replaced, with a warning naming both values
+                warning_rank_0(
+                    f"{_LAYER_LISTS_TAG} {k}: {given_v} (the preset's "
+                    f"value) replaced by the checkpoint's {ckpt_v} ({path}/config.json); a layout is the "
+                    "checkpoint's own, set hf_path to a checkpoint with that layout to train it"
                 )
             else:
                 # set by the user (experiment override or CLI), not the preset's list; or the
@@ -207,18 +234,17 @@ def patch_mistral_large4_layer_lists_from_checkpoint(ctx: PatchContext):
         for target in (args, params):
             if target is not None:
                 setattr(target, k, v)
-        log_kv_rank_0(f"[Patch:megatron.mistral_large4.layer_lists_from_checkpoint] -{k}", f"{v}")
+        log_kv_rank_0(f"{_LAYER_LISTS_TAG} -{k}", f"{v}")
 
 
 def _comparable(value, name, n):
-    """``value`` as a list cut to ``n`` layers (or an int for first_k_dense_replace); None if unset."""
-    if value is None:
+    """``value`` as a list cut to ``n`` layers (or an int for first_k_dense_replace); None if unset
+    (None or blank text, ``is_unset``)."""
+    if is_unset(value):
         return None
     if name == "first_k_dense_replace":
-        try:
-            return int(value)
-        except (ValueError, TypeError) as e:
-            raise ValueError(f"Mistral Large 4: {name} {value!r} is not an integer") from e
+        # the model's one parser: "2" / 2.0 taken, 2.7 / "x" / bool refused (ValueError naming the key)
+        return first_k_dense_count(value)
     try:
         lst = value if isinstance(value, (list, tuple)) else ast.literal_eval(str(value))
     except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as e:
@@ -230,24 +256,31 @@ def _comparable(value, name, n):
 
 def _preset_values(params):
     """The model preset's own values of the per-layer keys (to tell a user override from them);
-    None when there is no model preset: no ``model``, or a name under the presets directory with no
-    preset file there. A path that leads outside primus/configs (an absolute path, or ``..`` past
-    the configs root) raises ValueError from ``PresetLoader.preset_path``, as ``PresetLoader.load``
-    does for it; other load errors (bad YAML, a missing ``extends`` target) are raised too."""
+    None when ``model`` is not a Megatron model preset: unset, a name with no preset file, or a
+    name that leaves primus/configs/models/megatron (another category through ``..``). The
+    caller then refuses any value that disagrees with the checkpoint. A path outside
+    primus/configs raises ValueError (``PresetLoader.preset_path``), as the launcher's
+    ``PresetLoader.load`` of the same ``model`` does; other load errors (bad YAML, a missing
+    ``extends`` target) are raised too."""
     model = getattr(params, "model", None)
     if not model:
         return None
-    # "not a Primus preset" is decided by the preset file's existence (PresetLoader.preset_path, the
-    # file PresetLoader.load reads; it raises ValueError for a path outside primus/configs), not by
-    # the load's error message: a missing ``extends`` target of an existing preset then raises from
-    # the load below as the broken preset it is
-    path = PresetLoader.preset_path(str(model), framework="megatron")
-    if not os.path.isfile(path):
-        # a model that is not a Primus preset: no defaults to tell a user value from, so the caller
-        # refuses any value that disagrees with the checkpoint
+    # two checks, two outcomes: a path outside primus/configs raises (as the launcher's load of the
+    # same model does); one inside primus/configs but outside its Megatron model presets is "not a
+    # preset" (None)
+    PresetLoader.preset_path(str(model), framework="megatron")
+    try:
+        path = PresetLoader.preset_path(str(model), framework="megatron", in_category=True)
+    except ValueError:
+        # another category through '..', or no file name: not a Megatron model preset
         return None
-    preset = PresetLoader.load(str(model), framework="megatron")
-    return {k: preset.get(k) for k in LAYER_LISTS + ("first_k_dense_replace",)}
+    # "not a Primus preset" is decided by the file's existence, not by the load's error message:
+    # a missing ``extends`` target of an existing preset then raises from the load below
+    if not os.path.isfile(path):
+        return None
+    # the loader's own read of the checked (resolved) file
+    preset = PresetLoader.load(str(model), framework="megatron", in_category=True)
+    return {k: preset.get(k) for k in PRESET_LAYER_KEYS}
 
 
 @register_patch(
@@ -269,8 +302,8 @@ def patch_mistral_large4_warn_preset_layer_lists(ctx: PatchContext):
     entries; the posttrain hook passes the local snapshot when it converts."""
     warning_rank_0(
         "[Patch:megatron.mistral_large4.warn_preset_layer_lists] hf_path "
-        f"{_hf_path(ctx)!r} is not a local directory with a config.json; using the preset's no_rope_layers / indexer_types / "
-        "kv_source_layers / first_k_dense_replace. Set hf_path to the local checkpoint directory to "
+        f"{_hf_path(ctx)!r} is not a local directory with a config.json; using the preset's {' / '.join(PRESET_LAYER_KEYS)}. "
+        "Set hf_path to the local checkpoint directory to "
         "take them from the checkpoint."
     )
 
@@ -279,6 +312,36 @@ def patch_mistral_large4_warn_preset_layer_lists(ctx: PatchContext):
 # other backends' post_trainer.yaml: posttrain); any other stage (pretrain, mlperf_pretrain, ...)
 # is not post-training
 POSTTRAIN_STAGES = ("sft", "posttrain")
+# the stages known to be pretraining: the preset's layout, no warning
+PRETRAIN_STAGES = ("pretrain", "mlperf_pretrain")
+
+
+def _unknown_stage(ctx: PatchContext) -> bool:
+    """``stage`` is set but neither a known post-training nor a pretraining stage."""
+    stage = _param(ctx, "stage")
+    if is_unset(stage):
+        return False
+    text = str(stage).strip().lower()
+    return text not in POSTTRAIN_STAGES and text not in PRETRAIN_STAGES
+
+
+@register_patch(
+    "megatron.mistral_large4.warn_unknown_stage",
+    backend="megatron",
+    phase="build_args",
+    priority=PRIORITY_LAYER_LISTS,
+    description="Mistral Large 4: an unknown stage keeps the preset's per-layer lists; say so",
+    condition=lambda ctx: _is_mistral_large4(ctx) and _unknown_stage(ctx),
+)
+def patch_mistral_large4_warn_unknown_stage(ctx: PatchContext):
+    """Only the post-training stages (``POSTTRAIN_STAGES``) read the per-layer lists from the
+    checkpoint's ``config.json``; a stage this model does not know keeps the preset's, with this
+    warning, so a depth-reduced or modified checkpoint is not trained with another layout unseen."""
+    warning_rank_0(
+        f"[Patch:megatron.mistral_large4.warn_unknown_stage] stage {_param(ctx, 'stage')!r} is neither a "
+        f"post-training stage {POSTTRAIN_STAGES} nor pretraining {PRETRAIN_STAGES}: the preset's "
+        f"{' / '.join(PRESET_LAYER_KEYS)} are used, not the checkpoint's (hf_path {_hf_path(ctx)!r})"
+    )
 
 
 def _is_posttrain(ctx: PatchContext) -> bool:
@@ -358,7 +421,7 @@ def patch_mistral_large4_posttrain_needs_checkpoint(ctx: PatchContext):
 
 
 @register_patch(
-    "megatron.mistral_large4.moe_layer_freq",
+    _MOE_FREQ_PATCH_ID,
     backend="megatron",
     phase="build_args",
     priority=PRIORITY_MOE_LAYER_FREQ,  # after layer_lists_from_checkpoint (first_k_dense_replace)
@@ -373,19 +436,26 @@ def patch_mistral_large4_moe_layer_freq(ctx: PatchContext):
     given = _as_freq_list(getattr(args, "moe_layer_freq", None))
     if given is not None and given != derived:
         raise ValueError(
-            f"Mistral Large 4: moe_layer_freq {given} disagrees with first_k_dense_replace={k} "
+            f"Mistral Large 4: moe_layer_freq {given} disagrees with first_k_dense_replace="
+            f"{first_k_dense_count(k)} "
             f"({derived}); the dense / MoE layout is set by first_k_dense_replace only"
         )
-    if int(experts or 0) and 1 not in derived:
+    if experts and 1 not in derived:
         # moe_layer_freq_list caps first_k_dense_replace at num_layers: every layer is dense, the
-        # MoE settings build nothing (a depth-reduced run shorter than the dense prefix)
+        # MoE settings build nothing (a depth-reduced run shorter than the dense prefix); the one
+        # warning for it
         warning_rank_0(
-            "[Patch:megatron.mistral_large4.moe_layer_freq] first_k_dense_replace="
-            f"{k if k is not None else 'default'} >= num_layers={int(args.num_layers)}: every layer is dense, "
+            f"{_MOE_FREQ_TAG} first_k_dense_replace="
+            f"{first_k_dense_count(k)} >= num_layers={int(args.num_layers)}: every layer is dense, "
             f"no MoE layer is built although num_experts={experts}"
         )
-    args.moe_layer_freq = derived
-    log_kv_rank_0("[Patch:megatron.mistral_large4.moe_layer_freq] -moe_layer_freq", f"{args.moe_layer_freq}")
+    # args and the module params, as the layer-lists patch writes both: a later reader of the
+    # params (or a re-merge into args) sees the same layout
+    params = getattr(ctx.extra.get("module_config", None), "params", None)
+    for target in (args, params):
+        if target is not None:
+            target.moe_layer_freq = derived
+    log_kv_rank_0(f"{_MOE_FREQ_TAG} -moe_layer_freq", f"{args.moe_layer_freq}")
 
 
 def _as_freq_list(value):
@@ -406,7 +476,7 @@ def _as_freq_list(value):
         try:
             # Megatron's pattern check allows no whitespace; "[0, 1, 1]" is a common YAML spelling
             value = moe_freq_type("".join(text.split()))
-        except (ValueError, SyntaxError, TypeError) as e:
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as e:
             raise ValueError(
                 f"Mistral Large 4: moe_layer_freq {text!r} is not 1, a list of 0 / 1, or a Megatron "
                 "list expression such as ([0]*1+[1]*3)"
@@ -421,7 +491,7 @@ def _as_freq_list(value):
     if isinstance(value, (list, tuple)) and all(
         isinstance(v, int) and not isinstance(v, bool) and v in (0, 1) for v in value
     ):
-        return [int(v) for v in value]
+        return list(value)
     raise ValueError(f"Mistral Large 4: moe_layer_freq {value!r} is not a list of 0 / 1")
 
 
@@ -443,7 +513,7 @@ def _deepep_unusable(ctx: PatchContext) -> bool:
 
 
 @register_patch(
-    "megatron.mistral_large4.deepep_single_rank",
+    _DEEPEP_PATCH_ID,
     backend="megatron",
     phase="setup",  # before the before_train phase selects megatron.turbo.moe_dispatcher
     description="Mistral Large 4: Primus-Turbo DeepEP needs expert-TP x EP > 1; use Megatron's alltoall otherwise",
@@ -452,21 +522,23 @@ def _deepep_unusable(ctx: PatchContext) -> bool:
 def patch_mistral_large4_deepep_single_rank(ctx: PatchContext):
     """The experiment enables Primus-Turbo DeepEP for its expert-parallel layouts; a one-rank
     expert layout (expert-TP x EP == 1, e.g. TP2 with ETP1 and EP1) cannot use it. Only a
-    ``flex`` dispatcher (which needs DeepEP) becomes Megatron's ``alltoall`` (and
-    ``moe_enable_deepep`` is turned off, as Muse Spark's ``patch_muse_spark_deepep_group_size`` does), which places tokens
-    the same way; any other value is left as it is (and to Megatron's own validation). Both changes
-    are logged."""
+    ``flex`` dispatcher (which needs DeepEP) becomes Megatron's ``alltoall``, which places tokens
+    the same way; any other dispatcher is left as it is. In such a run (``use_turbo_deepep`` on,
+    the patch's condition) ``moe_enable_deepep`` is turned off whatever the dispatcher (as Muse
+    Spark's ``patch_muse_spark_deepep_group_size`` does). A run without ``use_turbo_deepep`` is
+    not touched: Megatron's own DeepEP checks apply to it. Each change is logged."""
     args = get_args(ctx)
     args.use_turbo_deepep = False
-    log_kv_rank_0(
-        "[Patch:megatron.mistral_large4.deepep_single_rank] -use_turbo_deepep", "False (expert-TP x EP == 1)"
-    )
+    log_kv_rank_0(f"{_DEEPEP_TAG} -use_turbo_deepep", "False (expert-TP x EP == 1)")
     if getattr(args, "moe_token_dispatcher_type", None) == "flex":
         log_kv_rank_0(
-            "[Patch:megatron.mistral_large4.deepep_single_rank] -moe_token_dispatcher_type",
-            "alltoall (was 'flex', which needs DeepEP); moe_enable_deepep False",
+            f"{_DEEPEP_TAG} -moe_token_dispatcher_type",
+            "alltoall (was 'flex', which needs DeepEP)",
         )
         args.moe_token_dispatcher_type = "alltoall"
+    if _flag(args, "moe_enable_deepep"):
+        # DeepEP needs more than one expert rank, whatever the dispatcher
+        log_kv_rank_0(f"{_DEEPEP_TAG} -moe_enable_deepep", "False")
         args.moe_enable_deepep = False
 
 
@@ -528,7 +600,8 @@ def patch_mistral_large4_turbo_deterministic(ctx: PatchContext):
             setattr(args, key, False)
             log_kv_rank_0(
                 f"[Patch:megatron.mistral_large4.turbo_deterministic] -{key}",
-                "False (deterministic_mode: Transformer Engine's kernel, which is deterministic)",
+                "False (deterministic_mode: Transformer Engine's kernel, deterministic with "
+                "NVTE_ALLOW_NONDETERMINISTIC_ALGO=0, which Megatron's deterministic_mode requires)",
             )
 
 
@@ -578,10 +651,12 @@ def _turbo_grouped_gemm_unusable_reason(args):
     # fsdp_dtensor, and Megatron's other dist-checkpoint backends); unset is Megatron's default,
     # torch_dist
     ckpt_format = getattr(args, "ckpt_format", None) or "torch_dist"
+    # a save directory is written whatever it holds; a load / pretrained_checkpoint only counts when
+    # it holds a Megatron checkpoint (the "resume if it exists" setup names an empty directory)
     uses_ckpt = bool(
         getattr(args, "save", None)
-        or getattr(args, "load", None)
-        or getattr(args, "pretrained_checkpoint", None)
+        or holds_megatron_checkpoint(getattr(args, "load", None))
+        or holds_megatron_checkpoint(getattr(args, "pretrained_checkpoint", None))
     )
     if ckpt_format != "torch" and uses_ckpt and not _flag(args, "use_distributed_optimizer"):
         return (
@@ -618,13 +693,65 @@ def patch_mistral_large4_turbo_grouped_gemm_fallback(ctx: PatchContext):
     )
 
 
+_TURBO_FP8_GEMM_PATCH_ID = "megatron.mistral_large4.fp8_blockwise_te_check"
+
+
+def _blockwise_fp8_dense_linears_on_te(ctx: PatchContext) -> bool:
+    """A Mistral Large 4 run whose dense linears (attention projections, dense and shared-expert
+    MLPs) would run blockwise FP8 on Transformer Engine: ``fp8`` set with ``fp8_recipe:
+    blockwise``, every linear in FP8 (not ``fp8_experts_only``), and the dense linears not on
+    Primus-Turbo's GEMM (``use_turbo_gemm`` off, or Primus-Turbo not enabled / installed)."""
+    args = get_args(ctx)
+    return (
+        is_mistral_large4_args(args)
+        and precision_format_set(getattr(args, "fp8", None))
+        and str(getattr(args, "fp8_recipe", "") or "").strip().lower() == "blockwise"
+        and not _flag(args, "fp8_experts_only")
+        and not (turbo_enabled(args) and _flag(args, "use_turbo_gemm"))
+    )
+
+
+@register_patch(
+    _TURBO_FP8_GEMM_PATCH_ID,
+    backend="megatron",
+    phase="setup",  # before the layer specs read use_turbo_gemm
+    description="Mistral Large 4: warn when blockwise FP8 dense linears run on Transformer Engine",
+    condition=_blockwise_fp8_dense_linears_on_te,
+)
+def patch_mistral_large4_fp8_blockwise_te_check(ctx: PatchContext):
+    """``use_turbo_gemm`` is the user's switch and is never changed here. Transformer Engine's
+    blockwise FP8 GEMM does not run on the MI355X image this port is tested on
+    ("kittens_blockwise_fp8_gemm: not implemented for this GPU arch"), so a blockwise run with the
+    dense linears on TE gets a warning that names the fix: ``use_turbo_gemm: true`` (Primus-Turbo's
+    FP8 GEMM, which needs TP 1; the one-node ``*-sft-reduced.yaml`` examples set it), or
+    ``fp8_recipe: tensorwise``, or ``fp8_experts_only: true``. A TE built with that kernel runs as
+    configured."""
+    args = get_args(ctx)
+    tp = int(getattr(args, "tensor_model_parallel_size", 1) or 1)
+    fix = (
+        "set use_turbo_gemm: true (Primus-Turbo's FP8 GEMM)"
+        if tp == 1
+        else "Primus-Turbo's dense linears need TP 1, so use fp8_recipe: tensorwise or fp8_experts_only: true"
+    )
+    warning_rank_0(
+        f"[Patch:{_TURBO_FP8_GEMM_PATCH_ID}] fp8_recipe blockwise with the dense linears on Transformer Engine "
+        f"(use_turbo_gemm {getattr(args, 'use_turbo_gemm', None)!r}, enable_primus_turbo "
+        f"{getattr(args, 'enable_primus_turbo', None)!r}, TP {tp}): TE's blockwise FP8 GEMM has no kernel on "
+        f"gfx950 (MI355X); {fix}"
+    )
+
+
 def _experts_on_te_gemms(ctx: PatchContext) -> bool:
     """A Mistral Large 4 run (args.model_type) with routed experts (``num_experts`` > 0) that are
     not on Primus-Turbo's grouped GEMM (``experts_on_turbo_grouped_gemm``, the layer specs'
-    rule). A run without routed experts (a dense-only cut) has no expert GEMMs to protect."""
+    rule). A run without routed experts, or whose ``moe_layer_freq`` list builds no MoE layer (a
+    dense-only depth cut), has no expert GEMMs to protect."""
     args = get_args(ctx)
     if not is_mistral_large4_args(args) or not getattr(args, "num_experts", None):
         return False
+    freq = getattr(args, "moe_layer_freq", None)
+    if isinstance(freq, (list, tuple)) and not any(freq):
+        return False  # a dense-only cut (num_layers <= first_k_dense_replace): no MoE layer is built
     # In before_train the setup-phase turbo_grouped_gemm_fallback has already switched the flags;
     # its own condition is checked too, so the answer does not depend on the phase it is asked in
     return not experts_on_turbo_grouped_gemm(args) or _turbo_grouped_gemm_unusable_reason(args) is not None
@@ -641,8 +768,9 @@ _TE_WS_PATCH_ID = "megatron.mistral_large4.te_gemm_workspace"
     _TE_WS_PATCH_ID,
     backend="megatron",
     phase="before_train",  # the phase of the base patch megatron.te.hipblaslt_gemm_workspace
-    description=f"Mistral Large 4: enlarge TE's GEMM workspace when the experts run on TE GEMMs (not on "
-    f"Primus-Turbo's grouped GEMM): to {ENV_VAR} when set, else {TE_GEMM_WORKSPACE_MIB} MiB",
+    description=f"Mistral Large 4: enlarge TE's GEMM workspace to {TE_GEMM_WORKSPACE_MIB} MiB when the experts run "
+    f"on TE GEMMs (not on Primus-Turbo's grouped GEMM), unless {ENV_VAR} is set (then the base patch "
+    "megatron.te.hipblaslt_gemm_workspace applies it)",
     condition=_experts_on_te_gemms,
 )
 def patch_mistral_large4_te_gemm_workspace(ctx: PatchContext):
@@ -658,18 +786,22 @@ def patch_mistral_large4_te_gemm_workspace(ctx: PatchContext):
       TE's default workspace and is not tested with the larger one; a warning says so.
 
     The size is applied in process through ``enlarge_te_gemm_workspace``, the code of the base
-    patch ``megatron.te.hipblaslt_gemm_workspace``; the environment is not written.
+    patch ``megatron.te.hipblaslt_gemm_workspace``; the environment is not written. Memory: TE
+    allocates one workspace plus one per cuBLAS stream (``get_multi_stream_cublas_workspace``), so
+    ``TE_GEMM_WORKSPACE_MIB x (1 + streams)`` per GPU (more with userbuffers). This path is the
+    fallback for layouts Primus-Turbo's grouped linear does not support; the Turbo path allocates
+    none of it.
 
     * ``PRIMUS_TE_GEMM_WORKSPACE_MIB`` unset (or invalid: the base patch warns and ignores it):
-      ``TE_GEMM_WORKSPACE_MIB``.
-    * ``PRIMUS_TE_GEMM_WORKSPACE_MIB`` set to a valid value: that value replaces
-      ``TE_GEMM_WORKSPACE_MIB``, a smaller one included (with a warning that these GEMMs can then
-      fail with hipBLASLt error 6). The request goes through the base patch's grow-only rule: a
-      value at or below the current workspace changes nothing.
+      this patch asks for ``TE_GEMM_WORKSPACE_MIB``.
+    * ``PRIMUS_TE_GEMM_WORKSPACE_MIB`` set to a valid value: this patch asks for nothing; the base
+      patch ``megatron.te.hipblaslt_gemm_workspace`` (same phase) asks for that value instead of
+      ``TE_GEMM_WORKSPACE_MIB``, a smaller one included. For a value below
+      ``TE_GEMM_WORKSPACE_MIB`` this patch warns that these GEMMs can then fail with hipBLASLt
+      error 6; for a larger one it is silent.
 
-    With the variable set, the resize is left to the base patch ``megatron.te.hipblaslt_gemm_workspace``
-    (same phase), which asks for that value; this patch then only warns. With it unset, only this
-    patch resizes."""
+    Every request goes through the base patch's grow-only rule: a value at or below the current
+    workspace changes nothing."""
     if _flag(get_args(ctx), "moe_grouped_gemm"):  # here: without Primus-Turbo
         warning_rank_0(
             f"[Patch:{_TE_WS_PATCH_ID}] TE grouped GEMM experts "
@@ -679,19 +811,19 @@ def patch_mistral_large4_te_gemm_workspace(ctx: PatchContext):
         )
     # warn=False: the base patch's condition already warns about an invalid value
     requested = requested_workspace_mib(warn=False)
-    mib = TE_GEMM_WORKSPACE_MIB if requested is None else requested
-    if requested is not None and requested < TE_GEMM_WORKSPACE_MIB:
-        warning_rank_0(
-            f"[Patch:{_TE_WS_PATCH_ID}] {ENV_VAR}={requested} is below the {TE_GEMM_WORKSPACE_MIB} MiB "
-            f"this model uses by default for its TE expert GEMMs; {requested} MiB is used instead (the "
-            "workspace is only enlarged, so a value at or below the current workspace changes nothing; "
-            "these GEMMs can fail with 'HIPBLASLT Error: 6' on gfx950)"
-        )
     if requested is not None:
         # the base patch megatron.te.hipblaslt_gemm_workspace (same phase) asks for this same value
         # and reports a missing TE; asking again here would only repeat its log lines
+        if requested < TE_GEMM_WORKSPACE_MIB:
+            warning_rank_0(
+                f"[Patch:{_TE_WS_PATCH_ID}] {ENV_VAR}={requested} is below the {TE_GEMM_WORKSPACE_MIB} MiB "
+                f"this model uses by default for its TE expert GEMMs; the {TE_GEMM_WORKSPACE_MIB} MiB default is not applied and "
+                f"the base patch handles the request: it only enlarges, so the workspace becomes {requested} "
+                "MiB only if that is above TE's current one, and stays TE's default otherwise; "
+                "these GEMMs can fail with 'HIPBLASLT Error: 6' on gfx950"
+            )
         return
     source = f"{_TE_WS_PATCH_ID} (experts on TE GEMMs)"
     te_gemm = te_gemm_module(source)
     if te_gemm is not None:
-        enlarge_te_gemm_workspace(te_gemm, mib, source, _TE_WS_PATCH_ID)
+        enlarge_te_gemm_workspace(te_gemm, TE_GEMM_WORKSPACE_MIB, source, _TE_WS_PATCH_ID)

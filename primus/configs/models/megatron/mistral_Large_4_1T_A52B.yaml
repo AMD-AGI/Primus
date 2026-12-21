@@ -5,10 +5,10 @@
 # 4th layer, index sharing and KV sharing as the release's per-layer lists say. The vision
 # tower, projector and DSpark draft head are not built.
 #
-# MLA without Q-LoRA (64 nope + 64 rope qk, 128 v, latent 512), YaRN + learned LeRoPE rope
-# applied interleaved, SSMax query scaling, DSA lightning indexer (top-2048) with index
-# sharing, cross-layer latent KV sharing, softmax top-k MoE with a shared expert, untied head
-# with a tanh logit softcap. Model code: primus/backends/megatron/core/models/mistral_large4/.
+# MLA without Q-LoRA (64 nope + 64 rope qk, 128 v, latent 512), YaRN + LeRoPE rope (alpha
+# learned in the release's pretraining, a frozen buffer here) applied interleaved, SSMax query
+# scaling, DSA lightning indexer (top-2048) with index sharing, cross-layer latent KV sharing,
+# softmax top-k MoE with a shared expert, untied head with a tanh logit softcap. Model code: primus/backends/megatron/core/models/mistral_large4/.
 ###############################################################################
 
 extends:
@@ -20,7 +20,8 @@ tokenizer_model: mistralai/Mistral-Large-4-1T-A52B
 # mistralai/Mistral-Large-4-1T-A52B (a directory with its config.json): the posttrain hook
 # (01_convert_checkpoints.py) detects the native family from that file and converts it. A Hub id has
 # no local config.json, so the hook would take the Megatron-Bridge path, which does not support this
-# model. Pretraining needs no checkpoint.
+# model. Pretraining needs no checkpoint, but it does not learn LeRoPE: alpha stays 0 (plain YaRN
+# frequencies) for the whole run; fine-tuning loads the release's learned alpha.
 hf_path: null
 vocab_size: 204800
 

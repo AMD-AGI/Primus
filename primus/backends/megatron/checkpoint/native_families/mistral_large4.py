@@ -19,14 +19,17 @@ from primus.backends.megatron.checkpoint.native_registry import (
     register_native_family,
 )
 
+# the converter module, also the home of the dtype hook
+_LOADER = "primus.backends.megatron.checkpoint.native_loader_mistral_large4_text"
+
 register_native_family(
     NativeFamily(
         name="mistral_large4",
         label="Mistral Large 4 (text)",
-        converter="primus.backends.megatron.checkpoint.native_loader_mistral_large4_text",
+        converter=_LOADER,
         architectures=("MistralLarge4ForConditionalGeneration",),
         model_types=("mistral_large4", "mistral_large4_text"),
         model_type="mistral_large4",
-        dtype_from_config="primus.backends.megatron.checkpoint.native_loader_mistral_large4_text:hf_dtype",
+        dtype_from_config=f"{_LOADER}:hf_dtype",
     )
 )
