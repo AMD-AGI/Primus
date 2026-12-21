@@ -9,15 +9,18 @@
 ``Float6QuantConfig.fprop_weight_format = E2M1_X2``.
 
 Covered: the option rules (default ``mxfp6``, the default recipe byte for byte unchanged), the mapping, each refusal
-(no MXFP4 backward, the fused MLP keys, a backend the A6W4 GEMMs do not run on, no mxfp6 linear, a Turbo without the field),
-the pre-quantized gather (accepted with the A6W4 forward on ``default`` / ``flydsl``; refused with bf16 eval), the A6W4 forward
-on ``zero1_flat`` (refused once, naming both keys), the swap selection of the Flux layouts, the setup check, and the checkpoint
-state.
+(no MXFP4 backward, a backend the A6W4 GEMMs do not run on, no mxfp6 linear, a Turbo without the field), that the Flux fused MLP
+keys are accepted with the A6W4 forward (what they do with it is in ``models/flux/test_flux_fused_a6w4.py``), the pre-quantized
+gather (accepted with the A6W4 forward on ``default`` / ``flydsl``; refused with bf16 eval), the pre-quantized weight the swap marks
+(``weight_in`` passes it on as it is, and casts every other weight), the A6W4 forward on ``zero1_flat`` (refused once, naming both
+keys), the swap selection of the Flux layouts, the setup check, and the checkpoint state.
 
 Primus-Turbo is replaced by the fake ``primus_turbo`` package of ``test_mxfp6_precision``; nothing here computes a GEMM.
 """
 
 import dataclasses
+import sys
+import types
 
 import pytest
 
@@ -147,17 +150,44 @@ def test_the_refusal_names_the_key(fresh_options, opts):
         prec.Precision.from_options()
 
 
-@pytest.mark.parametrize("key", ["fused_mlp", "fused_single_mlp", "fused_single_act_pack"])
-def test_refused_with_each_fused_mlp_key_until_turbo_has_the_a6w4_variants(fresh_options, key):
-    _load(A6W4, **{key: True})
-    with pytest.raises(ValueError, match=rf"{key}.*no A6W4 forward yet") as exc:
-        prec.Precision.from_options()
-    assert f"{SECTION}.mxfp6_fprop_weight=mxfp4" in str(exc.value)
-    # the key off (explicitly) is not a refusal, and the fused keys stay legal for the A6W6 forward
-    _load(A6W4, **{key: False})
+FUSED_MLP_KEYS = (
+    "fused_mlp",
+    "fused_single_mlp",
+    "fused_single_act_pack",
+    "joint_single_stream",
+    "fused_gated_residual",
+    "fused_bias_colsum",
+)
+
+
+@pytest.mark.parametrize("key", FUSED_MLP_KEYS)
+def test_each_fused_mlp_key_is_accepted_with_the_a6w4_forward(fresh_options, key):
+    """The refusal of the fused MLP keys is lifted: Turbo's ``mlp_fp6`` / ``mlp_proj_fp6`` have the A6W4 branches the keys call."""
+    for value in (True, False):
+        _load(A6W4, **{key: value})
+        p = prec.Precision.from_options()
+        assert p.mxfp6_fprop_weight == "mxfp4" and p.mxfp6_backend == "default"
+
+
+def test_all_the_fused_mlp_keys_together_are_accepted_with_the_a6w4_forward(fresh_options):
+    _load(A6W4, **{k: True for k in FUSED_MLP_KEYS})
     assert prec.Precision.from_options().mxfp6_fprop_weight == "mxfp4"
-    _load(dict(linear="mxfp6", mxfp6_backward="mxfp4"), **{key: True})
-    assert prec.Precision.from_options().mxfp6_fprop_weight == "mxfp6"
+    # the recipe's other requirements are still refused with them on, each naming the key
+    _load({**A6W4, "mxfp6_backend": "aiter"}, **{k: True for k in FUSED_MLP_KEYS})
+    with pytest.raises(
+        ValueError, match=rf"{SECTION}.mxfp6_fprop_weight=mxfp4.*mxfp6_backend must be default or flydsl"
+    ):
+        prec.Precision.from_options()
+    _load(dict(linear="mxfp6", mxfp6_fprop_weight="mxfp4"), **{k: True for k in FUSED_MLP_KEYS})
+    with pytest.raises(ValueError, match=r"mxfp6_backward: mxfp4"):
+        prec.Precision.from_options()
+
+
+def test_the_removed_refusal_constant_is_gone():
+    # A tripwire for merges, not a behaviour test: it asserts that a symbol is absent. If a merge brings the fused-key refusal of
+    # the A6W4 forward (``A6W4_REFUSED_FUSED_KEYS``) back in, this fails, so whether the fused keys are refused is decided on
+    # purpose and not by whichever side wins a conflict.
+    assert not hasattr(prec, "A6W4_REFUSED_FUSED_KEYS")
 
 
 @pytest.mark.parametrize("backend", ["default", "flydsl"])
@@ -279,6 +309,101 @@ def test_converter_hands_every_linear_the_a6w4_config(fresh_options, monkeypatch
         mx.precision(**A6W4)
     )
     assert isinstance(lin.config, lp.Float6QuantConfig)
+
+
+class _Prequantized(torch.Tensor):
+    """Stands in for Turbo's ``MXFP6A6W4PrequantizedWeight``: a tensor subclass (the gathered packs, no bf16 copy) on which a cast is not
+    defined. Every other op returns a plain tensor, so an activation computed from it is not one."""
+
+    @staticmethod
+    def __new__(cls, data):
+        return torch.Tensor._make_subclass(cls, data.detach(), False)
+
+    @classmethod
+    def __torch_function__(cls, func, types_, args=(), kwargs=None):
+        if func is torch.Tensor.to:
+            raise NotImplementedError(
+                "a pre-quantized A6W4 weight is only valid in the dtype and on the device it was gathered to"
+            )
+        with torch._C.DisableTorchFunctionSubclass():
+            out = func(*args, **(kwargs or {}))
+        return out.as_subclass(cls) if func is torch.Tensor.detach else out
+
+
+def _fake_prequant_module(monkeypatch, with_class=True):
+    """``primus_turbo.pytorch.ops.mxfp6_prequant`` of the fake Turbo, with (or without) the A6W4 pre-quantized weight class."""
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+    mod = types.ModuleType("primus_turbo.pytorch.ops.mxfp6_prequant")
+    if with_class:
+        mod.MXFP6A6W4PrequantizedWeight = _Prequantized
+    monkeypatch.setattr(ops, "mxfp6_prequant", mod, raising=False)
+
+
+@pytest.mark.parametrize(
+    "opts, with_class, want",
+    [
+        (dict(A6W4, mxfp6_prequant_gather=True), True, (_Prequantized,)),
+        (dict(A6W4, mxfp6_prequant_gather=True), False, ()),  # a Turbo without the class
+        (dict(A6W4), True, ()),  # no gather: the weights are plain tensors
+        (  # the A6W6 gather: not what the fused A6W4 ops serve
+            dict(
+                linear="mxfp6",
+                mxfp6_backward="mxfp4",
+                mxfp6_backend="flydsl_hybrid",
+                mxfp6_prequant_gather=True,
+            ),
+            True,
+            (),
+        ),
+    ],
+    ids=["a6w4-gather", "a6w4-gather-old-turbo", "a6w4-no-gather", "a6w6-gather"],
+)
+def test_the_swap_marks_a_linear_with_the_prequantized_class_only_for_the_a6w4_gather(
+    fresh_options, monkeypatch, opts, with_class, want
+):
+    _install(monkeypatch)
+    _fake_prequant_module(monkeypatch, with_class)
+    lin = nn.Linear(1024, 256)
+    turbo.TurboBackend().fp6(mx.precision(**opts))(lin)
+    assert type(lin) is turbo.Float6Linear and lin.prequantized_weights == want
+    assert (
+        turbo.Float6Linear.prequantized_weights == ()
+    )  # the class default: no run without the key marks anything
+
+
+def test_weight_in_passes_a_prequantized_weight_as_the_object_it_is(fresh_options, monkeypatch):
+    _install(monkeypatch)
+    _fake_prequant_module(monkeypatch)
+    lin = nn.Linear(1024, 256)
+    turbo.TurboBackend().fp6(mx.precision(**A6W4, mxfp6_prequant_gather=True))(lin)
+    lin.weight = nn.Parameter(_Prequantized(torch.zeros(256, 1024)))
+    assert type(lin.weight) is _Prequantized
+    for dtype in (
+        torch.float32,
+        torch.bfloat16,
+    ):  # a cast is not defined on the weight: the compute dtype does not matter
+        assert turbo.weight_in(lin, dtype) is lin.weight
+    x2d, w, dtype = turbo._compute(torch.zeros(3, 1024, dtype=torch.bfloat16), lin)
+    assert w is lin.weight and dtype == torch.bfloat16
+
+
+def test_weight_in_still_casts_every_weight_that_is_not_prequantized(fresh_options, monkeypatch):
+    _install(monkeypatch)
+    _fake_prequant_module(monkeypatch)
+    # the gather is on, but this weight kept the bf16 gather (frozen, or a shape the packs do not split): a plain tensor, cast as before
+    marked = nn.Linear(1024, 256)
+    turbo.TurboBackend().fp6(mx.precision(**A6W4, mxfp6_prequant_gather=True))(marked)
+    assert (
+        turbo.weight_in(marked, torch.bfloat16).dtype == torch.bfloat16
+        and marked.weight.dtype == torch.float32
+    )
+    assert turbo.weight_in(marked, torch.float32) is marked.weight
+    # no gather: nothing is marked, and a plain linear of another mode has no attribute at all
+    plain = nn.Linear(1024, 256)
+    turbo.TurboBackend().fp6(mx.precision(**A6W4))(plain)
+    assert turbo.weight_in(plain, torch.bfloat16).dtype == torch.bfloat16
+    fp8 = nn.Linear(1024, 256)
+    assert turbo.weight_in(fp8, torch.bfloat16).dtype == torch.bfloat16
 
 
 def test_forward_calls_gemm_fp6_with_the_a6w4_config_and_256_padded_tokens(fresh_options, monkeypatch):
