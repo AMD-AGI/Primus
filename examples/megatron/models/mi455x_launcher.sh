@@ -99,7 +99,9 @@ _mi455x_matches() {
 #   PRIMUS_LAUNCHER=container  re-runs SCRIPT, with the forwarded variables that are exported and
 #                              PRIMUS_LAUNCHER=direct, in a new container of DOCKER_IMAGE; no return.
 #                              The repository is mounted, and what a forwarded TURBO_DIR and
-#                              HIPBLASLT_TUNING_OVERRIDE_FILE name (absolute paths only).
+#                              HIPBLASLT_TUNING_OVERRIDE_FILE name (absolute paths only). A
+#                              tuning file outside the repository is mounted alone, without the
+#                              files of other hipBLASLt builds next to it.
 mi455x_launch() {
     local name=$1 forward=() env_args docker_args v
     shift

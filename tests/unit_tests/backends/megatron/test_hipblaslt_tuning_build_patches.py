@@ -58,8 +58,10 @@ def _run(**params) -> bool:
 def test_build_is_read_from_the_version_header(tuning_dir, monkeypatch):
     assert patch.hipblaslt_build() == "702906f4c"
     header = tuning_dir / "rocm/include/hipblaslt/hipblaslt-version.h"
-    header.write_text('#define HIPBLASLT_VERSION_TWEAK "e1e7fdcab9-dirty"\n')  # a build of a modified tree
-    assert patch.hipblaslt_build() == "e1e7fdcab9"
+    # a build of a modified tree counts as its commit; a value that is not a commit is no build
+    for value, build in (('"e1e7fdcab9-dirty"', "e1e7fdcab9"), ("702906F4C", ""), ("1.2", "")):
+        header.write_text(f"#define HIPBLASLT_VERSION_TWEAK {value}\n")
+        assert patch.hipblaslt_build() == build
     monkeypatch.setenv("ROCM_PATH", str(tuning_dir / "missing"))
     assert patch.hipblaslt_build() == ""
 

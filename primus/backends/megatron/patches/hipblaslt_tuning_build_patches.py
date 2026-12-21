@@ -16,7 +16,7 @@ the variable at one of them.
 
 When the variable, however it was set, names such a file of another build than the installed
 one, this patch points it at the installed build's file in the same directory. Without such a
-file, or when the header gives no build, the variable stays and the log says why. Any other
+file, or when the header gives no commit, the variable stays and the log says why. Any other
 value is left as it is, without a log line. No GPU is asked: the file name says gfx1250.
 The header is taken for the build of the hipBLASLt library the run loads; where the two can
 differ, turn the option off. hipBLASLt reads the variable at its first call, which comes after
@@ -37,7 +37,9 @@ _KEY = "megatron.env.hipblaslt_tuning_match_build"
 _TAG = f"[Patch:{_KEY}]"
 _ENV = "HIPBLASLT_TUNING_OVERRIDE_FILE"
 _FILE = re.compile(r"(?P<stem>.+-gfx1250-hipblaslt_)(?P<build>[0-9a-f]+)-.+\.txt")
-_TWEAK = re.compile(r'^#define\s+HIPBLASLT_VERSION_TWEAK\s+"?([0-9a-f]+)', re.MULTILINE)
+_TWEAK = re.compile(
+    r'^#define[ \t]+HIPBLASLT_VERSION_TWEAK[ \t]+"?([0-9a-f]+)(?:-dirty)?"?[ \t]*$', re.MULTILINE
+)
 _SPELLINGS = {
     **dict.fromkeys(("true", "1", "on", "yes"), True),
     **dict.fromkeys(("false", "0", "off", "no"), False),
@@ -61,8 +63,8 @@ def version_header() -> str:
 
 
 def hipblaslt_build() -> str:
-    """The commit of the installed hipBLASLt as its version header spells it, also when the build
-    is of a modified tree (``<commit>-dirty``); "" when unknown."""
+    """The commit of the installed hipBLASLt as its version header spells it, also for a build of
+    a modified tree (``<commit>-dirty``); "" when the header is missing or gives no commit."""
     try:
         with open(version_header()) as f:
             found = _TWEAK.search(f.read())
@@ -105,7 +107,7 @@ def patch_hipblaslt_tuning_match_build(ctx: PatchContext) -> None:
     installed = (
         f"{build} and has no file next to it ({name['stem']}{build}-*.txt)"
         if build
-        else f"unknown (no build in {version_header()})"
+        else f"unknown (no commit in {version_header()})"
     )
     log_rank_0(
         f"{_TAG} {_ENV}={path} is the file of hipBLASLt build {name['build']}, the installed build is "
