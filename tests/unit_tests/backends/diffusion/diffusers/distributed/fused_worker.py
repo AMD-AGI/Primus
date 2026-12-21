@@ -5,7 +5,7 @@
 ###############################################################################
 
 """2-process gloo (CPU) runs of ``primus_diffusion_parallel.flat_fused_wgrad`` on a tiny 256-aligned Flux with the MXFP6
-recipe and a fake Primus-Turbo that has the ``main_grad`` ops (``fixtures/fake_wgrad_turbo.py``).
+recipe and a fake Primus-Turbo that has the ``main_grad`` ops (``fixtures/fake_fp6_turbo.py``).
 
 Cases (``run(case=...)``); rank 0 prints ``RES`` lines with the measured numbers:
 
@@ -35,7 +35,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from primus.backends.diffusion.diffusers.quantization.wgrad_args import FUSED_WGRAD_FLAG
 from tests.unit_tests.backends.diffusion.diffusers.distributed.dist_worker import _loss
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import (
-    fake_wgrad_turbo as fake,
+    fake_fp6_turbo as fake,
 )
 
 LR = 1e-3
