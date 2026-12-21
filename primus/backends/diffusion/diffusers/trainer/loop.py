@@ -185,6 +185,12 @@ class TrainerLoop:
         """
         return self.ext.eval_scope(self)
 
+    def precompile_scope(self):
+        """Context manager around one extra warm-up pass in the forward of the steps after the A6W4 -> FP8 switch
+        (``ExtensionPoints.precompile_scope``): yields ``True`` when a callback put the model in it, ``False`` when there is nothing to precompile.
+        """
+        return self.ext.precompile_scope(self)
+
     # ------------------------------------------------------------------ checkpoints
     def save(self) -> Optional[str]:
         """Save ``step_N``. With an async engine this returns once the state is staged; ``on_checkpoint`` then

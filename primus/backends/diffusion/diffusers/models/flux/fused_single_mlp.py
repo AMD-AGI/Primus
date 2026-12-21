@@ -138,7 +138,9 @@ from primus.backends.diffusion.diffusers.quantization.precision import (
 from primus.backends.diffusion.diffusers.quantization.turbo import (
     Float6Linear,
     _compute,
+    _compute_dtype,
     _pad_tokens,
+    forward_switched,
     is_a6w4,
     require_a6w4_fused_op,
 )
@@ -375,7 +377,8 @@ def _proj_out(
 ):
     """The ``ops.mlp_proj_fp6`` of the block's MLP and out-projection as ``(out [tokens, H], dtype)`` without ``proj_out``'s
     bias (the caller adds it), or ``None`` when the op does not take the call: ``eval()`` mode with ``eval_precision: bf16``,
-    a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``; ``merged_pack``
+    the forward of the A6W4 -> FP8 switch (``forward_switched``: the stock path runs the linears in FP8), a non-CUDA or non-BF16
+    activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``; ``merged_pack``
     (``fused_single_act_pack``) has the op pack ``o`` with the activation: in the A6W6 forward when the padded token count qualifies
     (:func:`merged_pack_takes`), in the A6W4 forward whatever the count (each argument is passed only when on, so a Turbo without it
     serves every other run). ``whole`` (the A6W4 forward) hands the op ``proj_out``'s whole ``[H, Ko + F]`` weight as ``w_o`` and
@@ -383,12 +386,11 @@ def _proj_out(
     """
     global _CALLS
     proj_mlp = block.proj_mlp
+    # the declines that need no operand come first: ``_compute`` copies the activation and reads the weight, dead work on a call the op does not take
+    if (proj_mlp.eval_bf16 and not block.training) or forward_switched(proj_mlp):
+        return None
     x2d, w1, dtype = _compute(norm_hidden_states, proj_mlp)
-    if (
-        (proj_mlp.eval_bf16 and not block.training)
-        or not taken(norm_hidden_states, dtype)
-        or x2d.shape[0] < proj_mlp.min_tokens
-    ):
+    if not taken(norm_hidden_states, dtype) or x2d.shape[0] < proj_mlp.min_tokens:
         return None
     if not torch.compiler.is_compiling():
         _CALLS += 1
@@ -443,26 +445,37 @@ class Linear1First(NamedTuple):
     real: int
 
 
+def _linear1_declined(
+    block: nn.Module, norm_hidden_states, qkv_rows: int, dtype: torch.dtype, rows: int
+) -> Linear1First:
+    """One call of ``block.linear1`` itself (its own ``Float6Linear`` path, with the bias), split into the q/k/v columns and the GELU of the MLP columns."""
+    y = block.linear1(norm_hidden_states)
+    return Linear1First(y[..., :qkv_rows], None, None, block.act_mlp(y[..., qkv_rows:]), dtype, rows)
+
+
 def _linear1_first(block: nn.Module, ops, norm_hidden_states, colsum: bool) -> Linear1First:
     """The first linear of the block under ``fused_linear1``: ``ops.linear_act_fp6`` over the block's ONE ``linear1`` weight (the
     weight a ``Float6Linear`` takes: ``fused_linear1`` module docstring), with the MLP's ``[F]`` bias as the activation's (the q/k/v
-    bias is the rope op's, :attr:`Linear1First.qkv_bias`). A call the op does not take (``eval()`` with ``eval_precision: bf16``, a
-    non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``) is one call of ``linear1`` (its own ``Float6Linear`` path, with
-    the bias) split into the q/k/v columns and the GELU of the MLP columns. ``colsum`` is ``fused_bias_colsum``, passed only when the
+    bias is the rope op's, :attr:`Linear1First.qkv_bias`). A call the op does not take (evaluation mode with ``eval_precision: bf16``, the
+    forward of the A6W4 -> FP8 switch (``forward_switched``), a non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``) is one
+    call of ``linear1`` (its own ``Float6Linear`` path, with the bias: the FP8 forward after the switch) split into the q/k/v columns
+    and the GELU of the MLP columns. ``colsum`` is ``fused_bias_colsum``, passed only when the
     op takes it."""
     global _CALLS
     linear1 = block.linear1
     qkv_rows, act_rows = fused_linear1.sizes_of(block)
-    x2d, weight, dtype = _compute(norm_hidden_states, linear1)
-    if (
-        (linear1.eval_bf16 and not block.training)
-        or not taken(norm_hidden_states, dtype)
-        or x2d.shape[0] < linear1.min_tokens
-    ):
-        y = linear1(norm_hidden_states)
-        return Linear1First(
-            y[..., :qkv_rows], None, None, block.act_mlp(y[..., qkv_rows:]), dtype, x2d.shape[0]
+    # the declines that need no operand come first: ``_compute`` copies the activation and reads the weight, dead work on a call the op does not take
+    if (linear1.eval_bf16 and not block.training) or forward_switched(linear1):
+        return _linear1_declined(
+            block,
+            norm_hidden_states,
+            qkv_rows,
+            _compute_dtype(norm_hidden_states),
+            norm_hidden_states.numel() // linear1.in_features,
         )
+    x2d, weight, dtype = _compute(norm_hidden_states, linear1)
+    if not taken(norm_hidden_states, dtype) or x2d.shape[0] < linear1.min_tokens:
+        return _linear1_declined(block, norm_hidden_states, qkv_rows, dtype, x2d.shape[0])
     if not torch.compiler.is_compiling():
         _CALLS += 1
     padded_x, real = _pad_tokens(x2d, MXFP6_ALIGN)

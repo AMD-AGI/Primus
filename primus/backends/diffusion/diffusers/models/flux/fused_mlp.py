@@ -87,6 +87,7 @@ from primus.backends.diffusion.diffusers.quantization.turbo import (
     Float6Linear,
     _compute,
     _pad_tokens,
+    forward_switched,
     is_a6w4,
     require_a6w4_fused_op,
 )
@@ -247,11 +248,12 @@ def _count_fallback() -> None:
 
 def _fused_out(self, ops, hidden_states: torch.Tensor, colsum: bool):
     """``ops.mlp_fp6`` of ``hidden_states`` through the feed-forward's linears, as ``(out [M, H], dtype)`` without fc2's bias
-    (the caller adds it), or ``None`` when the op does not take the call: ``eval()`` mode with ``eval_precision: bf16``, a
-    non-CUDA or non-BF16 activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``."""
+    (the caller adds it), or ``None`` when the op does not take the call: evaluation mode with ``eval_precision: bf16``, the
+    forward of the A6W4 -> FP8 switch (``forward_switched``: the stock path runs the linears in FP8), a non-CUDA or non-BF16
+    activation, fewer tokens than ``min_tokens``. ``colsum`` is ``fused_bias_colsum``."""
     global _CALLS
     fc1, fc2 = self.net[0].proj, self.net[2]
-    if fc1.eval_bf16 and not self.training:
+    if (fc1.eval_bf16 and not self.training) or forward_switched(fc1):
         _count_fallback()
         return None
     x2d, w1, dtype = _compute(hidden_states, fc1)

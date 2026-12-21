@@ -57,7 +57,10 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
 ``fprop_switch_scaling`` ``delayed`` (default) | ``dynamic``: the scale of the FP8 forward of the A6W4 switch. ``delayed`` is the native
                       recipe: every call casts its activation and its weight with the scale the previous call measured and writes the next
                       (one ``DelayedScalingStateOnUse`` per linear, no amax before the cast); ``dynamic`` measures each operand first.
-                      Refused unless an A6W4 linear switches (it would be ignored)
+                      Refused unless an A6W4 linear switches (it would be ignored).
+                      The Flux fused MLP keys (``fused_mlp``, ``fused_single_mlp``, ``fused_single_act_pack``, ``fused_linear1`` and the
+                      keys that ride on them) may be on with the A6W4 switch: they run Turbo's fused A6W4 ops for steps ``0 .. N-1`` and are
+                      off from step ``N`` on, where the blocks run the stock expression over the linears in FP8 (``turbo.forward_switched``).
                       With ``mxfp6_prequant_gather: true`` the weights' FSDP2 gather changes with the switch: A6W4 payloads before it, FP8 payloads
                       (the weight's current global amax as the scale, whatever ``fprop_switch_scaling`` says) after it
                       (``distributed/mx6_prequant_switch.py``)
@@ -100,12 +103,6 @@ ONE_PASS_FIELD = "mxfp6_prequant_gather_one_pass_copy_out"
 ONE_PASS_KEY = f"{SECTION}.{ONE_PASS_FIELD}"
 #: read by name: the parallel section is not imported from here
 SHARDING_KEY = "primus_diffusion_parallel.sharding"
-#: the Flux fused-op keys (read by name: the Flux section is not imported from here), refused with the A6W4 FP8 switch
-FUSED_OP_KEYS = (
-    "primus_diffusion_flux.fused_mlp",
-    "primus_diffusion_flux.fused_single_mlp",
-    "primus_diffusion_flux.fused_linear1",
-)
 options.declare(
     SECTION,
     "linear",
@@ -383,13 +380,6 @@ class Precision:
                 f"{key} with {SECTION}.mxfp6_prequant_gather: true gathers the weights as A6W4 payloads before the switch and as FP8 payloads "
                 f"after it, and the FP8 payloads exist only as the uint8 ones of Turbo's one-pass copy-out: {ONE_PASS_KEY}: false is refused "
                 "(leave it at its default, true)"
-            )
-        fused = [k for k in FUSED_OP_KEYS if options.flag(k, False)]
-        if fused:
-            raise ValueError(
-                f"{key} with {' and '.join(fused)}: true is not supported: Turbo's fused ops run the A6W4 recipe only, and the "
-                "linears switch to the tensorwise FP8 forward at the switch step, which these ops do not follow. Turn the fused keys "
-                f"off, or leave {SECTION}.fprop_switch_step at 0"
             )
 
     @property

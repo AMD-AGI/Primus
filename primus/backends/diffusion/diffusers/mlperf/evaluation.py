@@ -18,12 +18,18 @@ global RNG, which an evaluation therefore shifts).
 ``warmup`` runs the training and evaluation steps once (kernels, compile caches, allocator) on synthetic batches (it
 reads no sample of either dataset: the clock starts before any part of the system touches the data) and **undoes** them: gradients are dropped without an optimizer step, so weights, optimizer state and
 the LR schedule are untouched by construction, and the global RNGs are restored.
+
+With ``precompile`` (``TrainerLoop.precompile_scope``) the passes run once more inside the scope when a callback puts the model in the forward of
+later steps (the A6W4 -> FP8 switch: its FP8 forward and gather payloads), so the compiled graphs and kernels of those steps are built here, before the
+clock starts, and the switch step does not stall on them; the scope puts the model back when the second pass ends. The second pass trains at
+least twice when it trains at all: with delayed FP8 scales a compiled block has two FP8 training graphs (the first forward after a reset and every later
+one), so one training step would leave the second to be compiled in the timed run.
 """
 
 from __future__ import annotations
 
 import random
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
 import torch
@@ -126,10 +132,13 @@ def warmup(
     eval_tail: int = 0,
     text_len: int = 256,
     latent_size: int = 32,
+    precompile: Optional[Callable[[], Any]] = None,
 ) -> None:
     """``train_steps`` forward/backward passes (+ the gradient-norm clip, as native) at ``train_batch_size``,
     ``val_steps`` evaluation forwards at ``eval_batch_size`` plus one at ``eval_tail`` samples (a different last-batch
-    shape), all on synthetic batches; nothing is kept."""
+    shape), all on synthetic batches; nothing is kept. ``precompile``: a context manager factory that yields whether the model
+    is in the forward of later steps (see the module docstring); the passes then run again inside it, with at least two training
+    steps when ``train_steps`` is not 0."""
     if not (train_steps or val_steps):
         return
     py_state, cpu_state = random.getstate(), torch.random.get_rng_state()
@@ -143,10 +152,11 @@ def warmup(
 
     params = [p for g in engine.optimizer.param_groups for p in g["params"]]
     max_norm = engine.config.max_grad_norm if engine.config.max_grad_norm is not None else float("inf")
-    try:
+
+    def passes(n_train: int) -> None:
         with engine.train_mode():
-            train_batch = make(train_batch_size) if train_steps else None
-            for _ in range(train_steps):
+            train_batch = make(train_batch_size) if n_train else None
+            for _ in range(n_train):
                 engine.optimizer_zero_grad()
                 engine.forward_backward_batch(train_batch, loss_fn)
                 torch.nn.utils.clip_grad_norm_(params, max_norm)
@@ -156,6 +166,15 @@ def warmup(
                 engine.infer_batch(batch, loss_fn)
             if eval_tail and eval_tail != eval_batch_size:
                 engine.infer_batch(make(eval_tail), loss_fn)
+
+    try:
+        passes(train_steps)
+        if precompile is not None:
+            with precompile() as switched:
+                if switched:
+                    # delayed FP8 scales: Turbo's ``ready`` flags are Python bools, so a compiled block guards on them and has two FP8 training
+                    # graphs (the first forward after a reset, every later one); two forwards build both
+                    passes(max(train_steps, 2) if train_steps else 0)
         for module in model.modules():
             reset = getattr(module, "reset_fp8_meta_tensors", None)
             if callable(reset):

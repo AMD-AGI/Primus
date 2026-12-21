@@ -531,6 +531,67 @@ def test_every_key_together_equals_the_unfused_a6w4_model(fresh_options, a6w4_fa
     assert_same(out, grads, ref_out, ref_grads)
 
 
+def fp8_forward(monkeypatch):
+    """The FP8 forward of a ``Float6Linear`` on CPU: the exact linear. Returns the list of the linears that ran it."""
+    ran = []
+
+    def exact(x, linear, add_bias=True):
+        ran.append(linear)
+        return F.linear(x, linear.weight, linear.bias if add_bias else None)
+
+    monkeypatch.setattr(turbo, "_fp8_switch_linear", exact)
+    return ran
+
+
+def switch(model, value):
+    """What the schedule does at ``fprop_switch_step`` (and undoes): the forward override of every ``Float6Linear``."""
+    for module in model.modules():
+        if isinstance(module, turbo.Float6Linear):
+            module.fprop_override = value
+
+
+def test_the_fused_ops_do_not_take_the_forward_of_the_fp8_switch(fresh_options, a6w4_fake, monkeypatch):
+    """From the switch step the A6W4 -> FP8 MLP runs unfused: the ops of every fused key leave the call to the stock expression, whose
+    linears run the FP8 forward, and the model equals the unfused model under the same override in output and every gradient. Before
+    the step the ops take the calls, and they take them again when the override is cleared."""
+    ran = fp8_forward(monkeypatch)
+    ref = build(flux(seed=12), **A6W4)
+    switch(ref, "fp8")
+    ref_out, ref_grads = run(ref)
+    n_ref = len(ran)
+    options.reset_for_tests()
+    ran.clear()
+    for name in ("mlp", "proj", "gbr", "gemm", "grad_o"):
+        getattr(a6w4_fake, name).clear()
+    fused_single_mlp.reset_calls()
+    fused_mlp.reset_calls()
+
+    model = build(flux(seed=12), **A6W4, **ALL_KEYS)
+    run(model)
+    assert (
+        len(a6w4_fake.mlp) == 2 * DUAL and len(a6w4_fake.proj) == SINGLE and ran == []
+    )  # before the switch: the ops
+
+    model.zero_grad(set_to_none=True)
+    for name in ("mlp", "proj", "gemm"):
+        getattr(a6w4_fake, name).clear()
+    fused_single_mlp.reset_calls()
+    fused_mlp.reset_calls()
+    switch(model, "fp8")
+    out, grads = run(model)
+    assert a6w4_fake.mlp == [] and a6w4_fake.proj == [] and a6w4_fake.gemm == []  # after: no op takes a call
+    assert fused_mlp.call_count() == 0 and fused_single_mlp.call_count() == 0
+    assert len(ran) == n_ref  # every linear of the model ran the FP8 forward once, the MLP linears included
+    assert_same(out, grads, ref_out, ref_grads)
+
+    model.zero_grad(set_to_none=True)
+    switch(model, None)
+    run(model)
+    assert (
+        len(a6w4_fake.mlp) == 2 * DUAL and len(a6w4_fake.proj) == SINGLE
+    )  # cleared (a rollback): the ops again
+
+
 def test_the_pair_mode_glue_hands_the_op_the_whole_proj_out_bias_and_the_text_length(
     fresh_options, a6w4_fake
 ):

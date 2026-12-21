@@ -183,11 +183,28 @@ def test_all_the_fused_mlp_keys_together_are_accepted_with_the_a6w4_forward(fres
         prec.Precision.from_options()
 
 
+@pytest.mark.parametrize("key", FUSED_MLP_KEYS + ("fused_linear1",))
+def test_each_fused_mlp_key_is_accepted_with_the_fp8_forward_switch(fresh_options, key):
+    """``fprop_switch_step`` does not refuse the fused keys: they are on up to the switch step and off from it (the MLP runs unfused, in
+    FP8), what ``quantization/schedule.py`` logs and ``turbo.forward_switched`` makes the fused blocks do."""
+    for step in (1, 3, 1000):
+        _load(dict(A6W4, fprop_switch_step=step), **{key: True})
+        p = prec.Precision.from_options()
+        assert p.a6w4_fp8_switch and p.fprop_switch_step == step
+
+
+def test_all_the_fused_keys_together_are_accepted_with_the_fp8_forward_switch(fresh_options):
+    keys = FUSED_MLP_KEYS + ("fused_linear1",)
+    _load(dict(A6W4, fprop_switch_step=3), **{k: True for k in keys})
+    assert prec.Precision.from_options().a6w4_fp8_switch
+
+
 def test_the_removed_refusal_constant_is_gone():
     # A tripwire for merges, not a behaviour test: it asserts that a symbol is absent. If a merge brings the fused-key refusal of
     # the A6W4 forward (``A6W4_REFUSED_FUSED_KEYS``) back in, this fails, so whether the fused keys are refused is decided on
     # purpose and not by whichever side wins a conflict.
     assert not hasattr(prec, "A6W4_REFUSED_FUSED_KEYS")
+    assert not hasattr(prec, "FUSED_OP_KEYS")  # nor the one with ``fprop_switch_step``
 
 
 @pytest.mark.parametrize("backend", ["default", "flydsl"])

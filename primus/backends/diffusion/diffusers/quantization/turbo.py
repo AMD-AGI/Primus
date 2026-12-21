@@ -184,13 +184,18 @@ class Float4Linear(nn.Linear):
         return f"{super().extra_repr()}, mxfp4=True, backward={self.backward_precision}"
 
 
+def _compute_dtype(x: torch.Tensor) -> torch.dtype:
+    """The compute dtype of a call on ``x``: the autocast dtype if on, else ``x``'s."""
+    return torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
+
+
 def _compute(x: torch.Tensor, linear: nn.Linear):
     """``(x2d, weight, dtype)`` in the compute dtype: the autocast dtype if on, else ``x``'s.
 
     ``x2d`` is made contiguous (a view such as a chunk of a modulation output keeps its strides through ``.to``);
     Turbo's quantizers take row-major 2-D operands.
     """
-    dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
+    dtype = _compute_dtype(x)
     x2d = x.reshape(-1, linear.in_features).to(dtype).contiguous()
     return x2d, weight_in(linear, dtype), dtype
 
@@ -230,6 +235,16 @@ def _fp6_linear(x, linear: nn.Linear, config, min_tokens: int = 2, add_bias: boo
     if bias is not None:
         out = out + bias.to(dtype)
     return out.view(*x.shape[:-1], linear.out_features)
+
+
+def forward_switched(linear) -> bool:
+    """Whether ``linear`` runs the forward of the A6W4 -> FP8 switch: ``fprop_override`` is set from ``fprop_switch_step`` on
+    (``quantization/schedule.py``). The Flux fused MLP ops (Turbo's A6W4 ``mlp_fp6``, ``mlp_proj_fp6`` and ``linear_act_fp6``) read
+    it on every call and do not take the call then: the block runs the stock expression over its linears, which run the FP8 forward
+    (unfused FP8 after the switch). A plain attribute read, so a compiled block guards on it: the flip is one more compiled entry
+    per block class (two training entries with delayed FP8 scales), made before step 0 by the warm-up precompile of an MLPerf run.
+    """
+    return getattr(linear, "fprop_override", None) is not None
 
 
 def _fp8_switch_linear(x, linear: nn.Linear, add_bias: bool = True):
