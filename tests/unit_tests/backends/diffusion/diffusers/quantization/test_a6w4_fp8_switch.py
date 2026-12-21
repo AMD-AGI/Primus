@@ -277,8 +277,13 @@ def test_refusals_name_the_key(opts, match):
 
 @pytest.mark.parametrize(
     "keys",
-    [("fused_mlp",), ("fused_single_mlp",), ("fused_mlp", "fused_single_mlp")],
-    ids=["fused_mlp", "fused_single_mlp", "both"],
+    [
+        ("fused_mlp",),
+        ("fused_single_mlp",),
+        ("fused_linear1",),
+        ("fused_mlp", "fused_single_mlp", "fused_linear1"),
+    ],
+    ids=["fused_mlp", "fused_single_mlp", "fused_linear1", "all"],
 )
 def test_the_switch_is_refused_with_the_fused_mlp_keys(keys):
     """The fused ops run the A6W4 recipe only, so they would not follow the switch to the FP8 forward: refused, naming each key."""

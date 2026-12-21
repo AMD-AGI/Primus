@@ -262,20 +262,30 @@ class _ProjFn(torch.autograd.Function):
         act = F.gelu(h, approximate="tanh")
         ctx.save_for_backward(x, w1, b1, o, w_o, w_2, h, act)
         ctx.flags = flags
+        if w_2 is None:  # the A6W4 form: w_o is the whole [H, Ko + F] weight
+            ko = o.shape[1]
+            return torch.mm(o, w_o[:, :ko].t()) + torch.mm(act, w_o[:, ko:].t())
         return torch.mm(o, w_o.t()) + torch.mm(act, w_2.t())
 
     @staticmethod
     def backward(ctx, grad_out):
         x, w1, b1, o, w_o, w_2, h, act = ctx.saved_tensors
         g = grad_out.contiguous()
-        grad_o = torch.mm(g, w_o)
-        d_act = torch.mm(g, w_2)
-        d_h = torch.ops.aten.gelu_backward(d_act, h, approximate="tanh")
-        grad_x = torch.mm(d_h, w1)
         none = (False, None)
         f1, f_o, f_2 = ctx.flags if ctx.flags is not None else (none, none, none)
-        grad_w_2 = _wgrad(g, act, w_2, *f_2)
-        grad_w_o = _wgrad(g, o, w_o, *f_o)
+        if w_2 is None:  # the whole weight: one gradient, over [o | act]
+            ko = o.shape[1]
+            grad_o = torch.mm(g, w_o[:, :ko])
+            d_act = torch.mm(g, w_o[:, ko:])
+            grad_w_2 = None
+            grad_w_o = _wgrad(g, torch.cat([o, act], 1), w_o, *f_o)
+        else:
+            grad_o = torch.mm(g, w_o)
+            d_act = torch.mm(g, w_2)
+            grad_w_2 = _wgrad(g, act, w_2, *f_2)
+            grad_w_o = _wgrad(g, o, w_o, *f_o)
+        d_h = torch.ops.aten.gelu_backward(d_act, h, approximate="tanh")
+        grad_x = torch.mm(d_h, w1)
         grad_w1 = _wgrad(d_h, x, w1, *f1)
         grad_b1 = d_h.sum(0) if b1 is not None and ctx.needs_input_grad[2] else None
         return grad_x, grad_w1, grad_b1, grad_o, grad_w_o, grad_w_2, None
@@ -306,7 +316,7 @@ def mlp_proj_fp6(
     triples = None
     if fuse_bgrad_accum_pattern is not None and flags is not None and torch.is_grad_enabled():
         for name, param, flag in (("w1", w1, flags[0]), ("w_o", w_o, flags[2]), ("w_2", w_2, flags[3])):
-            if param.requires_grad:
+            if param is not None and param.requires_grad:
                 _claim(param, name, flag)
         triples = ((True, flags[0]), (True, flags[2]), (True, flags[3]))
     out = _ProjFn.apply(x, w1, b1, o, w_o, w_2, triples)
@@ -581,11 +591,12 @@ def reset():
     IN_OP[0] = False
 
 
-def install(monkeypatch, *, wgrad_api: bool = True):
+def install(monkeypatch, *, wgrad_api: bool = True, with_fprop_weight: bool = False):
     """The fake Primus-Turbo of ``test_mxfp6_precision.install_fake_turbo`` (the ``Float6QuantConfig`` and enums the
     quantization hook probes) with the ``main_grad`` ops and ``core.grad_ownership`` on top. ``wgrad_api=False``: the ops of
     an old Turbo (no ``wgrad_overwrite``) and no ``grad_ownership``. The per-call CUDA / BF16 guards of the fused MLP forwards
-    are lifted so the fake ops run on CPU."""
+    are lifted so the fake ops run on CPU. ``with_fprop_weight``: the ``Float6QuantConfig`` has ``fprop_weight_format`` (the A6W4
+    forward)."""
     from primus.backends.diffusion.diffusers.models.flux import (
         fused_mlp,
         fused_single_mlp,
@@ -594,7 +605,7 @@ def install(monkeypatch, *, wgrad_api: bool = True):
         test_mxfp6_precision as mx,
     )
 
-    mx.install_fake_turbo(monkeypatch)
+    mx.install_fake_turbo(monkeypatch, with_fprop_weight=with_fprop_weight)
     reset()
     ops = sys.modules["primus_turbo.pytorch.ops"]
     if wgrad_api:
