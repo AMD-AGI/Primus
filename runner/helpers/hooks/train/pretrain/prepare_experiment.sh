@@ -40,7 +40,7 @@ if [[ -n "${DATA_PATH:-}" && "${DATA_PATH}" != /* ]]; then
     DATA_PATH="${PWD}/${DATA_PATH}"
 fi
 DATA_PATH="${DATA_PATH:-./data/}"
-PATCH_ARGS="/tmp/primus_patch_args.txt"
+PATCH_ARGS=""
 BACKEND_PATH=""
 BACKEND_OVERRIDE=""
 EXTRA_ARGS=()
@@ -86,10 +86,15 @@ if [[ ! "$CONFIG_FILE" = /* ]]; then
     CONFIG_FILE="${PRIMUS_ROOT}/${CONFIG_FILE#./}"
 fi
 
-# Ensure patch args file exists (truncate if already there)
-PATCH_DIR="$(dirname "$PATCH_ARGS")"
-mkdir -p "$PATCH_DIR"
-: > "$PATCH_ARGS"
+# Ensure patch args file exists (truncate if already there). By default each
+# launch gets its own, since launches on one host run side by side.
+if [[ -z "$PATCH_ARGS" ]]; then
+    PATCH_ARGS="$(mktemp "${TMPDIR:-/tmp}/primus_patch_args.XXXXXX")"
+    trap 'rm -f "$PATCH_ARGS"' EXIT
+else
+    mkdir -p "$(dirname "$PATCH_ARGS")"
+    : > "$PATCH_ARGS"
+fi
 LOG_INFO "prepare_experiment.sh: patch args file: $PATCH_ARGS"
 
 # Route priority:
@@ -289,4 +294,4 @@ if [[ "$FRAMEWORK_DIR" == "megatron" ]]; then
     fi
 fi
 
-exec "${CMD[@]}"
+"${CMD[@]}"
