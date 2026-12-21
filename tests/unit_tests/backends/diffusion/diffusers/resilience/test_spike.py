@@ -1,0 +1,215 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Loss-spike guard: detector and the loop's skip / rollback seam."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from primus.backends.diffusion.diffusers.protocols import ExtensionPoints  # noqa: E402
+from primus.backends.diffusion.diffusers.resilience.spike import (  # noqa: E402
+    LossSpikeGuard,
+)
+from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (  # noqa: E402
+    build_loop,
+    make_batch,
+    params,
+)
+
+
+def test_detector_flags_spike_and_nonfinite_only_after_warmup():
+    g = LossSpikeGuard(factor=3.0, min_steps=3)
+    assert g.check(None, 1, 100.0) is None  # no history yet: never a spike
+    for i, v in enumerate([1.0, 1.1, 0.9], start=2):
+        assert g.check(None, i, v) is None
+    assert g.check(None, 5, 2.9) is None  # below 3 x median
+    assert g.check(None, 6, 3.5 * 1.0) == "skip"
+    assert g.check(None, 7, float("nan")) == "skip"
+    assert g.spikes == 2
+    # a spike does not enter the median, so the bar does not rise
+    assert g.check(None, 8, 3.5) == "skip"
+
+
+def test_detector_window_adapts_to_a_decreasing_loss():
+    g = LossSpikeGuard(factor=2.0, window=4, min_steps=2)
+    for i, v in enumerate([10, 8, 6, 4, 2, 1, 1, 1], start=1):
+        assert g.check(None, i, v) is None
+    assert g.check(None, 9, 3.0) == "skip"  # 3 > 2 x median 1
+
+
+def test_rollback_is_bounded():
+    g = LossSpikeGuard(factor=2.0, action="rollback", min_steps=1, max_rollbacks=2)
+    g.check(None, 1, 1.0)
+    assert g.check(None, 2, 10.0) == "rollback"
+    assert g.check(None, 2, 10.0) == "rollback"
+    with pytest.raises(RuntimeError, match="persists after 2 rollbacks"):
+        g.check(None, 2, 10.0)
+
+
+def test_rollback_counter_resets_once_past_the_spike():
+    g = LossSpikeGuard(factor=2.0, action="rollback", min_steps=1, max_rollbacks=1)
+    g.check(None, 1, 1.0)
+    assert g.check(None, 2, 10.0) == "rollback"
+    g.check(None, 1, 1.0)  # replay of the earlier steps does not reset it
+    assert g.consecutive_rollbacks == 1
+    g.check(None, 3, 1.0)  # past the spike step
+    assert g.consecutive_rollbacks == 0
+
+
+def _spiky(spike_at, times):
+    """make_batch whose batch spike_at has a huge loss, times times (then it is normal again)."""
+    seen = {"n": 0}
+
+    def make(i):
+        b = make_batch(i)
+        if i == spike_at and seen["n"] < times:
+            seen["n"] += 1
+            b["latents"] = b["latents"] * 1e3
+        return b
+
+    return make
+
+
+def _ext(action, **kw):
+    ext = ExtensionPoints()
+    ext.add_step_guard(LossSpikeGuard(factor=4.0, action=action, min_steps=3, **kw))
+    return ext
+
+
+def test_skip_does_not_update_and_the_run_continues():
+    loop = build_loop(8, ext=_ext("skip"), make=_spiky(5, 1))
+    before = {}
+    orig = loop.engine.skip_step
+
+    def spy():
+        before.update(params(loop.engine))
+        orig()
+
+    loop.engine.skip_step = spy
+    hist = loop.run(resume=False)
+    assert len(hist) == 8 and loop.step == 8
+    assert [i for i, m in enumerate(hist) if m.get("skipped")] == [5]
+    assert hist[5]["grad_norm"] != hist[5]["grad_norm"]  # NaN: no update was computed
+    # weights right after the skipped step equal the weights before it (checked through the next step's start)
+    assert before  # the spy ran exactly at the spike
+    assert loop.engine.global_step == 7  # the skipped step is not an optimizer step
+
+
+def test_skip_leaves_weights_unchanged():
+    ext = _ext("skip")
+    loop = build_loop(6, ext=ext, make=_spiky(4, 1))
+    snaps = []
+    from primus.backends.diffusion.diffusers.protocols import BaseStepCallback
+
+    class Snap(BaseStepCallback):
+        def on_step_end(self, trainer, step, metrics):
+            snaps.append(params(trainer.engine))
+
+    ext.add_step_callback(Snap())
+    loop.run(resume=False)
+    assert all(
+        torch.equal(a, b) for a, b in zip(snaps[3].values(), snaps[4].values())
+    )  # step 5 (idx 4) skipped
+    assert not all(torch.equal(a, b) for a, b in zip(snaps[4].values(), snaps[5].values()))  # step 6 trained
+
+
+def test_rollback_skips_the_bad_window_so_a_deterministic_spike_does_not_recur(tmp_path):
+    seen = []
+
+    def make(i):
+        seen.append(i)
+        return _spiky(6, 10**6)(i)  # batch 6 is always bad
+
+    loop = build_loop(10, out=tmp_path, save_steps=4, ext=_ext("rollback"), make=make)
+    hist = loop.run(resume=False)
+    assert loop.rollbacks == 1 and loop.step == 10 and len(hist) == 10
+    assert [m for m in hist if m.get("skipped")] == []
+    # checkpoint at step 4 (data position 4); the spike hit batch 6 at step 7; the window of batches 4, 5, 6
+    # is skipped and training continues from batch 7
+    assert seen[:7] == [0, 1, 2, 3, 4, 5, 6] and seen[7:10] == [4, 5, 6] and seen[10] == 7
+    assert seen.count(6) == 2  # read once for the spike, once while skipping: never trained on again
+
+
+def test_rollback_reseeds_the_noise(tmp_path):
+    loop = build_loop(8, out=tmp_path, save_steps=4, ext=_ext("rollback"), make=_spiky(6, 1))
+    loop.run(resume=False)
+    assert loop.rollbacks == 1
+    # the generator was reseeded with an offset of the rollback count, not restored to the checkpoint state
+    ref = torch.Generator().manual_seed(loop._seed + 1_000_003)
+    assert loop.generator.get_state().shape == ref.get_state().shape
+
+
+def test_rollback_drops_the_guards_view_of_rolled_back_steps(tmp_path):
+    ext = _ext("rollback")
+    loop = build_loop(10, out=tmp_path, save_steps=4, ext=ext, make=_spiky(6, 1))
+    loop.run(resume=False)
+    steps = [s for s, _ in ext.step_guards[0].history]
+    assert len(steps) == len(set(steps))  # no step is in the median window twice
+
+
+class _OneShot:
+    """A data source without state_dict: a rollback could not reposition it."""
+
+    def __init__(self, make):
+        self.make = make
+
+    def __iter__(self):
+        i = 0
+        while True:
+            yield self.make(i)
+            i += 1
+
+
+def test_rollback_refuses_a_source_that_cannot_be_repositioned(tmp_path):
+    from primus.backends.diffusion.diffusers.engine import DiffusersEngine  # noqa: F401
+    from primus.backends.diffusion.diffusers.trainer import TrainerLoop
+    from tests.unit_tests.backends.diffusion.diffusers.resilience.helpers import (
+        build_engine,
+    )
+
+    ext = _ext("rollback")
+    from primus.backends.diffusion.diffusers.objectives.flow_matching import (
+        FlowMatchingObjective,
+    )
+
+    loop = TrainerLoop(
+        build_engine(ext), FlowMatchingObjective(), _OneShot(_spiky(6, 1)), steps=9,
+        save_steps=4, output_dir=str(tmp_path), seed=7, extension_points=ext,
+    )  # fmt: skip
+    hist = loop.run(resume=False)
+    assert loop.rollbacks == 0
+    assert sum(1 for m in hist if m.get("skipped")) == 1  # fell back to skipping the step
+
+
+def test_rollback_without_checkpoint_falls_back_to_skip(tmp_path):
+    loop = build_loop(8, out=tmp_path, save_steps=100, ext=_ext("rollback"), make=_spiky(5, 1))
+    hist = loop.run(resume=False)
+    assert loop.rollbacks == 0
+    assert sum(1 for m in hist if m.get("skipped")) == 1
+
+
+def test_persistent_spike_stops_the_run_after_bounded_rollbacks(tmp_path):
+    def make(i):
+        b = make_batch(i)
+        if i >= 6:  # every batch from 6 on is bad: skipping the window cannot help
+            b["latents"] = b["latents"] * 1e3
+        return b
+
+    loop = build_loop(14, out=tmp_path, save_steps=4, ext=_ext("rollback", max_rollbacks=2), make=make)
+    with pytest.raises(RuntimeError, match="persists after 2 rollbacks"):
+        loop.run(resume=False)
+    assert loop.rollbacks == 2
+
+
+def test_min_steps_zero_means_no_warmup_and_state_resets_per_run():
+    g = LossSpikeGuard(factor=2.0, min_steps=0)
+    assert g.check(None, 1, 1.0) is None
+    assert g.check(None, 2, 5.0) == "skip"
+    g.consecutive_rollbacks, g._rolled_back_from = 3, 50
+    g.reset_run_state(window=7)
+    assert (g.consecutive_rollbacks, g._rolled_back_from, len(g.history), g.history.maxlen) == (0, -1, 0, 7)

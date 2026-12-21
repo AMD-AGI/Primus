@@ -32,11 +32,17 @@ _LOG = logging.getLogger(__name__)
 #: The component packages that must always load: ``load_all`` raises if one fails to import.
 CORE_PACKAGES = frozenset(
     {
+        "attention",
         "compile",
         "data",
         "distributed",
         "export",
+        "generate",
+        "metrics",
         "objectives",
+        "quantization",
+        "resilience",
+        "samplers",
     }
 )
 #: Component packages whose import failure is only a warning (declared optional, e.g. needs an extra). Empty today.
@@ -49,10 +55,40 @@ def _hook_names():
     return {h.name for h in extension_points.model_build_hooks}
 
 
+def _callback_kinds():
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    return {type(c).__name__ for c in extension_points.step_callbacks}
+
+
+def _providers():
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    return set(extension_points.state_providers)
+
+
 def _sources():
     from primus.backends.diffusion.diffusers.trainer import data_source
 
     return set(data_source._SOURCES)
+
+
+def _objectives():
+    from primus.backends.diffusion.diffusers.objectives import factory
+
+    return set(factory._OBJECTIVES)
+
+
+def _samplers():
+    from primus.backends.diffusion.diffusers.samplers import factory
+
+    return set(factory._SAMPLERS)
+
+
+def _guards():
+    from primus.backends.diffusion.diffusers.protocols import extension_points
+
+    return {type(g).__name__ for g in extension_points.step_guards}
 
 
 def _export_options():
@@ -64,9 +100,22 @@ def _export_options():
 #: What each core package must have registered once its ``register`` module ran: ``package -> [(what, lookup, names)]``.
 #: A register module that imports but registers nothing (an edit that dropped a call) is as bad as a missing one.
 REQUIRES = {
+    "attention": [("model build hooks", _hook_names, {"attention", "context_parallel"})],
     "compile": [("model build hook", _hook_names, {"compile"})],
     "distributed": [("model build hooks", _hook_names, {"activation_checkpointing", "fsdp"})],
+    "quantization": [
+        ("model build hook", _hook_names, {"quantization"}),
+        ("state provider", _providers, {"precision"}),
+        ("step callback", _callback_kinds, {"FpropSwitchSchedule"}),
+    ],
+    "resilience": [
+        ("step callback", _callback_kinds, {"ResilienceCallback"}),
+        ("step guard", _guards, {"_SpikeGuardAdapter"}),
+    ],
+    "metrics": [("step callback", _callback_kinds, {"MetricsCallback"})],
     "data": [("data sources", _sources, {"latents", "online"})],
+    "objectives": [("objective", _objectives, {"dpo"})],
+    "samplers": [("sampler", _samplers, {"flow_match"})],
     "export": [("options", _export_options, {"dtype"})],
 }
 
