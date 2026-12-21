@@ -128,17 +128,26 @@ def training_flops(forward_flops: float) -> float:
 #: values are the nominal 2x and 4x of it and APPROXIMATE (datasheet rounding differs by a few percent).
 PEAK_TFLOPS = {
     "gfx942": {"name": "MI300X", "bf16": 1307.4, "fp16": 1307.4, "fp8": 2614.9},
-    "gfx950": {"name": "MI355X", "bf16": 2516.6, "fp16": 2516.6, "fp8": 5033.2, "fp4": 10066.4},
+    "gfx950": {
+        "name": "MI355X",
+        "bf16": 2516.6,
+        "fp16": 2516.6,
+        "fp8": 5033.2,
+        "fp4": 10066.4,
+        "fp6": 10066.4,
+    },  # MXFP6 runs at the MXFP4 rate on MI355X
 }
 
 
 def precision_peak_dtype(linear: Optional[str]) -> str:
-    """Peak-table row for a linear-precision setting (``primus_diffusion_precision.linear``): fp8/mxfp8 -> fp8,
-    mxfp4/fp4/nvfp4 -> fp4, anything else bf16. Only the quantized linears run at that rate (attention stays
-    bf16), so MFU against the fp8/fp4 peak is conservative for a mixed model."""
+    """Peak-table row for a linear-precision setting (``primus_diffusion_precision.linear``): fp8/mxfp8 -> fp8, mxfp6 -> fp6 (the MI355X
+    MXFP6 matrix rate equals its MXFP4 rate), mxfp4/fp4/nvfp4 -> fp4, anything else bf16. Only the quantized linears run at that rate
+    (attention stays bf16), so MFU against the fp8/fp4 peak is conservative for a mixed model."""
     v = (linear or "").strip().lower()
     if "fp4" in v:
         return "fp4"
+    if "fp6" in v:
+        return "fp6"
     if "fp8" in v:
         return "fp8"
     return "bf16"

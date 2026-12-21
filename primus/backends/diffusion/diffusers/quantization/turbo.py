@@ -11,6 +11,7 @@ Only wiring: the numerics (quantization recipes, GEMMs, FP8/FP4 autograd) are Pr
 (``__class__`` assignment), so Parameter objects, names and state_dict keys are untouched.
 
 * :class:`Float8Linear` runs FP8 (tensorwise) and MXFP8.
+* :class:`Float6Linear` runs MXFP6, with an MXFP6 or MXFP4 backward (Turbo's ``gemm_fp6``, ``Float6QuantConfig``).
 * :class:`Float4Linear` runs MXFP4 (Turbo ships only the ``gemm_fp4`` op). With ``mxfp4_backward: fp8`` its
   backward is tensorwise FP8 with the output gradient in E5M2 and the weight and the activation in E4M3, the
   recipe of ``Format.HYBRID`` in the backward of ``gemm_fp8``, which is what runs after ``fprop_switch_step``.
@@ -37,11 +38,14 @@ import torch.nn as nn
 
 from primus.backends.diffusion.diffusers.quantization.precision import (
     AITER_K_MULTIPLE,
+    MXFP6_ALIGN,
     MXFP8_ALIGN,
+    SECTION,
     Precision,
 )
 
 Convert = Callable[[nn.Linear], None]
+SECTION = "primus_diffusion_precision"
 
 
 # Primus-Turbo could provide this: token padding inside the Turbo ops (MXFP8 to 32, MXFP4/AITER to 256)
@@ -187,6 +191,44 @@ def _fp8_linear(x, linear: nn.Linear, config, token_align: int, min_tokens: int 
     return out.view(*x.shape[:-1], linear.out_features)
 
 
+def _fp6_linear(x, linear: nn.Linear, config, min_tokens: int = 2):
+    """The MXFP6 forward of ``linear`` (``config``), bias outside the GEMM. Tokens are zero-padded to 256: ``gemm_fp6``
+    needs M, N and K multiples of 256 (wgrad contracts over the tokens, and zero rows add nothing to it)."""
+    from primus_turbo.pytorch.ops import gemm_fp6
+
+    x2d, weight, dtype = _compute(x, linear)
+    if x2d.shape[0] < min_tokens:
+        out = torch.nn.functional.linear(
+            x2d, weight, linear.bias.to(dtype) if linear.bias is not None else None
+        )
+        return out.view(*x.shape[:-1], linear.out_features)
+    padded, real = _pad_tokens(x2d, MXFP6_ALIGN)
+    out = gemm_fp6(padded, weight, trans_a=False, trans_b=True, out_dtype=dtype, config=config)
+    out = out[:real]
+    if linear.bias is not None:
+        out = out + linear.bias.to(dtype)
+    return out.view(*x.shape[:-1], linear.out_features)
+
+
+# Primus-Turbo could provide this: autocast-aware Turbo Float6Linear
+class Float6Linear(nn.Linear):
+    """Linear whose matmul runs in MXFP6 (``self.config``: MXFP6 or MXFP4 backward), bias outside the GEMM."""
+
+    config = None
+    min_tokens = (
+        2  # the single-token guard of Float8Linear (the timestep embedder at batch 1); unmeasured here
+    )
+    eval_bf16 = False
+
+    def forward(self, x):
+        if self.eval_bf16 and not self.training:
+            return nn.Linear.forward(self, x)
+        return _fp6_linear(x, self, self.config, self.min_tokens)
+
+    def extra_repr(self):
+        return f"{super().extra_repr()}, config={self.config}"
+
+
 # Primus-Turbo could provide this: autocast-aware Turbo Float8Linear
 class Float8Linear(nn.Linear):
     """Linear whose matmul runs in FP8 or MXFP8 (``self.config``), bias outside the GEMM."""
@@ -231,6 +273,20 @@ def fp8_config(p: Precision):
     return Float8QuantConfig(format=fmt, granularity=ScalingGranularity.TENSORWISE)
 
 
+def fp6_config(p: Precision):
+    """The ``Float6QuantConfig`` of ``linear: mxfp6``. The default recipe (MXFP6 backward, Turbo's backend) names no
+    optional field, so it builds on every Turbo that has ``Float6QuantConfig``."""
+    from primus_turbo.pytorch.core.backend import BackendType
+    from primus_turbo.pytorch.core.low_precision import Float6QuantConfig, Format
+
+    kwargs = {}
+    if p.mxfp6_backward == "mxfp4":
+        kwargs.update(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2)
+    if p.mxfp6_backend != "default":
+        kwargs["default_backend"] = getattr(BackendType, p.mxfp6_backend.upper())
+    return Float6QuantConfig(**kwargs)
+
+
 def fp4_config(p: Precision):
     from primus_turbo.pytorch.core.low_precision import Float4QuantConfig
 
@@ -247,6 +303,82 @@ def _hybrid_tensorwise_fp8():
     return Float8QuantConfig(format=Format.HYBRID, granularity=ScalingGranularity.TENSORWISE)
 
 
+#: Float6QuantConfig fields an MXFP4 backward / a backend choice of an MXFP6 linear needs (Turbo, public API)
+FP6_BACKWARD_FIELDS = ("dgrad_format", "wgrad_format")
+
+
+def _require_fp6(lp, p: Precision) -> None:
+    """Raise unless ``lp`` and ``primus_turbo.pytorch.ops`` can run ``linear: mxfp6`` as ``p`` asks. Feature
+    detection on public symbols (``gemm_fp6``, ``Float6QuantConfig`` and its fields, ``Format``, ``BackendType``),
+    never on a version number; the message names the installed version for the reader."""
+    import dataclasses
+    import importlib
+
+    import primus_turbo
+
+    key = f"{SECTION}.linear=mxfp6"
+    if torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.float16:
+        raise RuntimeError(
+            f"{key}: gemm_fp6 returns bf16 only, and the compute dtype under autocast is float16; use bf16 autocast"
+        )
+    missing = []
+    if getattr(importlib.import_module("primus_turbo.pytorch.ops"), "gemm_fp6", None) is None:
+        missing.append("ops.gemm_fp6")
+    cfg_cls = getattr(lp, "Float6QuantConfig", None)
+    if cfg_cls is None:
+        missing.append("Float6QuantConfig")
+    else:
+        have = {f.name for f in dataclasses.fields(cfg_cls)}
+        if p.mxfp6_backward == "mxfp4":
+            key = f"{SECTION}.mxfp6_backward=mxfp4"
+            missing += [f"Float6QuantConfig.{n}" for n in FP6_BACKWARD_FIELDS if n not in have]
+            if not hasattr(lp.Format, "E2M1_X2"):
+                missing.append("Format.E2M1_X2")
+        if p.mxfp6_backend != "default":
+            key = f"{SECTION}.mxfp6_backend={p.mxfp6_backend}"
+            if "default_backend" not in have:
+                missing.append("Float6QuantConfig.default_backend")
+            else:
+                from primus_turbo.pytorch.core.backend import BackendType
+
+                if not hasattr(BackendType, p.mxfp6_backend.upper()):
+                    missing.append(f"BackendType.{p.mxfp6_backend.upper()}")
+    if missing:
+        raise RuntimeError(
+            f"{key} needs a Primus-Turbo with an MXFP6 GEMM that takes it; installed primus_turbo "
+            f"{getattr(primus_turbo, '__version__', 'unknown')} lacks {', '.join(missing)}"
+        )
+    try:
+        fp6_config(p)  # Turbo validates the combination (for example a backend gemm_fp6 does not register)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(f"{key}: Turbo rejects the config: {exc}") from exc
+
+
+def _preflight_gemm(p: Precision) -> None:
+    """Run Turbo's public GEMM once, eagerly, at setup (forward and backward, one 256^3 tile of constants).
+
+    Turbo's lazy first-call work (the aiter import and its once-only version warning, kernel and packer loading,
+    the per-device support check) then happens here, outside any ``torch.compile`` region: under ``fullgraph`` a
+    ``logging.Logger`` call inside the first compiled forward is a hard error. It also refuses an unsupported GPU or
+    aiter at setup rather than at the first step. Public API only (``gemm_fp6``); no RNG is used. Only ``linear: mxfp6`` runs it:
+    the setup of the other modes is as it was.
+    """
+    n = MXFP6_ALIGN
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    from primus_turbo.pytorch.ops import gemm_fp6 as gemm
+
+    cfg = fp6_config(p)
+    try:
+        with torch.enable_grad(), torch.autocast(device_type=device, enabled=False):
+            a = torch.full((n, n), 0.5, dtype=torch.bfloat16, device=device, requires_grad=True)
+            b = torch.full((n, n), 0.5, dtype=torch.bfloat16, device=device, requires_grad=True)
+            out = gemm(a, b, trans_a=False, trans_b=True, out_dtype=torch.bfloat16, config=cfg)
+            out.float().sum().backward()
+    except Exception as exc:
+        # Turbo's reason (unsupported GPU, aiter missing / without the kernel) names the cause
+        raise RuntimeError(f"{SECTION}.linear={p.linear}: the setup GEMM check failed: {exc}") from exc
+
+
 class TurboBackend:
     """Builds the in-place converters from a :class:`Precision` (tests substitute a fake backend)."""
 
@@ -258,10 +390,27 @@ class TurboBackend:
             ok, reason = lp.check_mxfp4_support()
         elif p.linear == "mxfp8":
             ok, reason = lp.check_mxfp8_support()
+        elif p.linear == "mxfp6":
+            # Turbo's public MXFP6 check when it has one, else the gfx950 check of MXFP4 (a proxy: it does not see
+            # a missing MXFP6 packer; ``gemm_fp6`` raises the precise reason at the first forward)
+            check = getattr(lp, "check_mxfp6_support", None) or lp.check_mxfp4_support
+            ok, reason = check()
         else:
             ok, reason = lp.check_fp8_support()
         if not ok:
-            raise RuntimeError(f"primus_diffusion_precision.linear={p.linear}: {reason}")
+            raise RuntimeError(f"{SECTION}.linear={p.linear}: {reason}")
+        if p.linear == "mxfp6":
+            _require_fp6(lp, p)
+        if p.linear == "mxfp6":
+            _preflight_gemm(p)
+
+    def fp6(self, p: Precision) -> Convert:
+        cfg = fp6_config(p)
+
+        def convert(lin: nn.Linear) -> None:
+            lin.__class__, lin.config = Float6Linear, cfg
+
+        return convert
 
     def fp8(self, p: Precision) -> Convert:
         cfg = fp8_config(p)
