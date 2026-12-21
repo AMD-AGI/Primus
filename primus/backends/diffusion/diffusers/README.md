@@ -605,6 +605,7 @@ primus_diffusion_precision:
   fp8_granularity: tensorwise # fp8 only: tensorwise (the only one; rowwise and blockwise were removed)
   fp8_format: e4m3         # fp8 and mxfp8: e4m3 (default) | e5m2 | hybrid
   mxfp4_backward: fp8      # mxfp4: mxfp4 (default) | fp8 | bf16 (precision of both backward GEMMs)
+  mxfp8_backward: mxfp4    # mxfp8: mxfp8 (default) | mxfp4 (MXFP8 forward, MXFP4 backward; uses mxfp4_gradient_sr / mxfp4_preshuffle)
   mxfp6_backward: mxfp4    # mxfp6: mxfp6 (default) | mxfp4 (MXFP6 forward, MXFP4 backward)
   mxfp6_backend: default   # mxfp6: default | flydsl | aiter | flydsl_hybrid (Float6QuantConfig.default_backend)
   mxfp4_sensitive_layers: true   # optional band of first/last blocks kept above MXFP4
@@ -620,7 +621,17 @@ primus_diffusion_precision:
 (joint blocks): 114 / 114 / 114 / 190 of the 418 eligible linears (`qkv` overlaps `image` and `text`; list it first).
 `linear` stays the default mode of unlisted linears and must not be `bf16` when `groups` is set. The schedule is a
 step callback (`quantization/schedule.py`): a pure function of the step, so it survives resume; steps `0 .. N-1` run
-MXFP4. The MXFP6-forward / MXFP4-backward recipe is `linear: mxfp6` with `mxfp6_backward: mxfp4` below (needs a Turbo whose `Float6QuantConfig` has `dgrad_format` / `wgrad_format`). A forward-only switch of an MXFP4 linear (`fprop_switch_step`) is still refused: `gemm_fp6` gives an MXFP6 forward with an MXFP4 backward, but no Turbo op gives a tensorwise-fp8 or bf16 forward with one.
+MXFP4. The MXFP8-forward / MXFP4-backward recipe is `mxfp8_backward: mxfp4` below (needs a Turbo with backward formats); the MXFP6-forward / MXFP4-backward recipe is `linear: mxfp6` with `mxfp6_backward: mxfp4` below (needs a Turbo whose `Float6QuantConfig` has `dgrad_format` / `wgrad_format`). A forward-only switch of an MXFP4 linear (`fprop_switch_step`) is still refused: `gemm_fp6` gives an MXFP6 forward with an MXFP4 backward, but no Turbo op gives a tensorwise-fp8 or bf16 forward with one.
+
+`mxfp8_backward: mxfp4` (an `mxfp8` linear with an MXFP4 dgrad and wgrad) only builds a `Float8QuantConfig` with
+`dgrad_format` / `wgrad_format` = `E2M1_X2` and a `fp4_backward` config and hands it to Turbo's public `gemm_fp8`; the
+numerics are Turbo's. Limitation: it needs a Primus-Turbo with backward formats on `Float8QuantConfig`; `setup()` checks
+that (and MXFP4 support of the GPU) and raises, naming the key and the installed `primus_turbo` version, when it is missing.
+The FP4 backward sets the alignment: features (in and out) must be 256-aligned (128 with `mxfp4_preshuffle: false`) or the
+linear stays bf16, and tokens are zero-padded to 256 (the weight gradient contracts over tokens), as for an `mxfp4`
+linear; the default `mxfp8` stays at 32. A checkpoint saved before the key existed counts as `mxfp8` on resume (a
+different value warns). It is refused without an
+`mxfp8` linear in use and next to a tensorwise `fp8` linear. `mxfp8_backward: mxfp8` (the default) builds today's config.
 
 `linear: mxfp6` runs Turbo's `gemm_fp6` (MXFP6, E2M3, 32-point Hadamard) through a `Float6QuantConfig`; `mxfp6_backward: mxfp4`
 sets `dgrad_format` / `wgrad_format` = `E2M1_X2` (the MXFP4 operands come from Turbo's MXFP6 packers, round to nearest, so

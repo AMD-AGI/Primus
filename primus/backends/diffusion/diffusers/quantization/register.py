@@ -49,7 +49,7 @@ class PrecisionStateProvider:
     def state_dict(self):
         p = precision.Precision.from_options()
         return {"linear": p.linear, "fp8_granularity": p.fp8_granularity, "fp8_format": p.fp8_format,
-                "mxfp4_backward": p.mxfp4_backward,
+                "mxfp4_backward": p.mxfp4_backward, "mxfp8_backward": p.mxfp8_backward,
                 "mxfp6_backward": p.mxfp6_backward, "mxfp6_backend": p.mxfp6_backend,
                 "groups": dict(p.groups), "fprop_switch_step": p.fprop_switch_step,
                 "fprop_after_switch": p.fprop_after_switch, "eval_precision": p.eval_precision,
@@ -59,7 +59,8 @@ class PrecisionStateProvider:
         state = dict(state)
         # the schedule follows the step and only warns when this flag disagrees (see schedule.py)
         _schedule.saved_switched = state.pop("fprop_switched", None)
-        # a checkpoint saved before these keys existed ran the defaults
+        # a checkpoint saved before mxfp8_backward existed ran the default backward
+        state.setdefault("mxfp8_backward", precision.Precision.mxfp8_backward)
         state.setdefault("mxfp6_backward", precision.Precision.mxfp6_backward)
         state.setdefault("mxfp6_backend", precision.Precision.mxfp6_backend)
         now = self.state_dict()

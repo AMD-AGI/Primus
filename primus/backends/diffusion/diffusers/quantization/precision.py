@@ -12,6 +12,10 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
 ``fp8_granularity``   ``tensorwise`` (the only one; rowwise/blockwise were removed)
 ``fp8_format``        ``e4m3`` (default) | ``e5m2`` | ``hybrid``                    (``fp8`` only)
 ``mxfp4_backward``    ``mxfp4`` (default) | ``fp8`` | ``bf16``: precision of both backward GEMMs
+``mxfp8_backward``    ``mxfp8`` (default, MXFP8 in all three passes) | ``mxfp4``: format of both backward GEMMs of an
+                      ``mxfp8`` linear. ``mxfp4`` is the MXFP8-forward / MXFP4-backward recipe, expressed as backward formats
+                      on Turbo's ``Float8QuantConfig`` (it needs a Primus-Turbo that has them); it uses ``mxfp4_gradient_sr``
+                      and ``mxfp4_preshuffle`` for the FP4 backward
 ``mxfp6_backward``    ``mxfp6`` (default, MXFP6 in all three passes) | ``mxfp4``: format of both backward GEMMs of an
                       ``mxfp6`` linear. ``mxfp4`` is the MXFP6-forward / MXFP4-backward recipe, expressed as
                       ``dgrad_format`` / ``wgrad_format`` on Turbo's ``Float6QuantConfig`` (it needs a Primus-Turbo that has
@@ -56,6 +60,7 @@ options.declare(
     "fp8_granularity",
     "fp8_format",
     "mxfp4_backward",
+    "mxfp8_backward",
     "mxfp6_backward",
     "mxfp6_backend",
     "mxfp4_gradient_sr",
@@ -82,6 +87,7 @@ MODES = ("bf16", "fp8", "mxfp8", "mxfp6", "mxfp4")
 FP8_GRANULARITIES = ("tensorwise",)
 FP8_FORMATS = ("e4m3", "e5m2", "hybrid")
 BACKWARD_PRECISIONS = ("mxfp4", "fp8", "bf16")
+MXFP8_BACKWARD_FORMATS = ("mxfp8", "mxfp4")
 MXFP6_BACKWARD_FORMATS = ("mxfp6", "mxfp4")
 #: ``Float6QuantConfig.default_backend`` choices; ``default`` leaves it unset (Turbo's built-in backend)
 MXFP6_BACKENDS = ("default", "flydsl", "aiter", "flydsl_hybrid")
@@ -146,6 +152,7 @@ class Precision:
     fp8_granularity: str = "tensorwise"
     fp8_format: str = "e4m3"
     mxfp4_backward: str = "mxfp4"
+    mxfp8_backward: str = "mxfp8"
     mxfp6_backward: str = "mxfp6"
     mxfp6_backend: str = "default"
     mxfp4_gradient_sr: bool = False
@@ -166,6 +173,7 @@ class Precision:
             fp8_granularity=_choice("fp8_granularity", "tensorwise", FP8_GRANULARITIES),
             fp8_format=_choice("fp8_format", "e4m3", FP8_FORMATS),
             mxfp4_backward=_choice("mxfp4_backward", "mxfp4", BACKWARD_PRECISIONS),
+            mxfp8_backward=_choice("mxfp8_backward", "mxfp8", MXFP8_BACKWARD_FORMATS),
             mxfp6_backward=_choice("mxfp6_backward", "mxfp6", MXFP6_BACKWARD_FORMATS),
             mxfp6_backend=_choice("mxfp6_backend", "default", MXFP6_BACKENDS),
             mxfp4_gradient_sr=options.flag(f"{SECTION}.mxfp4_gradient_sr"),
@@ -189,6 +197,24 @@ class Precision:
                 f"{SECTION}.groups needs {SECTION}.linear to be the default mode of the unlisted linears "
                 "(fp8, mxfp8, mxfp6 or mxfp4); list a group as bf16 to keep it in high precision"
             )
+        if self.mxfp8_backward != "mxfp8":
+            if "mxfp8" not in self.modes_in_use():
+                raise ValueError(
+                    f"{SECTION}.mxfp8_backward={self.mxfp8_backward} but no linear runs mxfp8 (set linear: "
+                    "mxfp8 or a groups entry with mxfp8)"
+                )
+            if "fp8" in self.modes_in_use():
+                raise ValueError(
+                    f"{SECTION}.mxfp8_backward={self.mxfp8_backward} cannot be combined with a tensorwise fp8 "
+                    "linear (linear or a groups entry): that linear keeps its own backward format, so the "
+                    "key is refused rather than applied to only some of the linears"
+                )
+            if self.fp8_format == "hybrid":
+                raise ValueError(
+                    f"{SECTION}.fp8_format=hybrid cannot be combined with {SECTION}.mxfp8_backward="
+                    f"{self.mxfp8_backward}: the E5M2 gradients of hybrid would be ignored by the FP4 backward "
+                    "(Turbo rejects the combination); use fp8_format: e4m3"
+                )
         if self.mxfp6_backward != "mxfp6" and "mxfp6" not in self.modes_in_use():
             raise ValueError(
                 f"{SECTION}.mxfp6_backward={self.mxfp6_backward} but no linear runs mxfp6 (set linear: "
@@ -201,8 +227,8 @@ class Precision:
             )
         if self.mxfp6_backward == "mxfp4" and self.mxfp4_gradient_sr and not self._other_fp4_backward():
             raise ValueError(
-                f"{SECTION}.mxfp4_gradient_sr applies to the MXFP4 backward of mxfp4 linears; "
-                "the MXFP4 backward of an mxfp6 linear is written by Turbo's MXFP6 packers with "
+                f"{SECTION}.mxfp4_gradient_sr applies to the MXFP4 backward of mxfp4 and mxfp8_backward=mxfp4 "
+                "linears; the MXFP4 backward of an mxfp6 linear is written by Turbo's MXFP6 packers with "
                 "round-to-nearest, so no linear would use it"
             )
         modes = self.modes_in_use()
@@ -244,7 +270,8 @@ class Precision:
 
     def _other_fp4_backward(self) -> bool:
         """Whether a non-mxfp6 linear runs an MXFP4 backward (the ones ``mxfp4_gradient_sr`` applies to)."""
-        return "mxfp4" in self.modes_in_use()
+        modes = self.modes_in_use()
+        return "mxfp4" in modes or ("mxfp8" in modes and self.mxfp8_backward == "mxfp4")
 
     @property
     def enabled(self) -> bool:
@@ -273,7 +300,8 @@ class Precision:
 
     def feature_multiple(self) -> int:
         """Multiple ``in_features`` and ``out_features`` must have for the GEMMs of this mode (all three passes)."""
-        if self.linear == "mxfp4":
+        # an mxfp8 linear with an MXFP4 backward runs FP4 GEMMs over out_features (dgrad) and tokens (wgrad)
+        if self.linear == "mxfp4" or (self.linear == "mxfp8" and self.mxfp8_backward == "mxfp4"):
             return AITER_K_MULTIPLE if self.mxfp4_preshuffle else FP4_ALIGN
         if self.linear == "mxfp8":
             return MXFP8_ALIGN

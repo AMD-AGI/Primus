@@ -238,11 +238,20 @@ def fp8_config(p: Precision):
 
     fmt = getattr(Format, p.fp8_format.upper())
     if p.linear == "mxfp8":
+        kwargs = {}
+        if p.mxfp8_backward == "mxfp4":
+            # MXFP8 forward, MXFP4 dgrad and wgrad: Turbo's gemm_fp8 runs them (needs _require_backward_formats)
+            kwargs = dict(
+                dgrad_format=Format.E2M1_X2,
+                wgrad_format=Format.E2M1_X2,
+                fp4_backward=fp4_config(p),
+            )
         return Float8QuantConfig(
             format=fmt,
             granularity=ScalingGranularity.MX_BLOCKWISE,
             block_size=MXFP8_BLOCK_SIZE,
             scale_dtype=ScaleDtype.E8M0,
+            **kwargs,
         )
     return Float8QuantConfig(format=fmt, granularity=ScalingGranularity.TENSORWISE)
 
@@ -275,6 +284,29 @@ def _hybrid_tensorwise_fp8():
     )
 
     return Float8QuantConfig(format=Format.HYBRID, granularity=ScalingGranularity.TENSORWISE)
+
+
+#: Float8QuantConfig fields that carry the backward formats of an MXFP8 linear (Primus-Turbo, public API)
+BACKWARD_FORMAT_FIELDS = ("dgrad_format", "wgrad_format", "fp4_backward")
+
+
+def _require_backward_formats(lp) -> None:
+    """Raise unless ``lp`` (``primus_turbo.pytorch.core.low_precision``) can express an MXFP4 backward on
+    ``Float8QuantConfig``. Public symbols only: the dataclass fields and ``Format.E2M1_X2``."""
+    import dataclasses
+
+    import primus_turbo
+
+    have = {f.name for f in dataclasses.fields(lp.Float8QuantConfig)}
+    missing = [f"Float8QuantConfig.{n}" for n in BACKWARD_FORMAT_FIELDS if n not in have]
+    if not hasattr(lp.Format, "E2M1_X2"):
+        missing.append("Format.E2M1_X2")
+    if missing:
+        raise RuntimeError(
+            f"{SECTION}.mxfp8_backward=mxfp4 needs a Primus-Turbo with backward formats on Float8QuantConfig; "
+            f"installed primus_turbo {getattr(primus_turbo, '__version__', 'unknown')} lacks "
+            f"{', '.join(missing)}"
+        )
 
 
 #: Float6QuantConfig fields an MXFP4 backward / a backend choice of an MXFP6 linear needs (Turbo, public API)
@@ -373,6 +405,11 @@ class TurboBackend:
             ok, reason = lp.check_fp8_support()
         if not ok:
             raise RuntimeError(f"{SECTION}.linear={p.linear}: {reason}")
+        if p.linear == "mxfp8" and p.mxfp8_backward == "mxfp4":
+            _require_backward_formats(lp)
+            ok, reason = lp.check_mxfp4_support()  # the FP4 backward GEMMs, as Float4Linear's path checks
+            if not ok:
+                raise RuntimeError(f"{SECTION}.mxfp8_backward=mxfp4: {reason}")
         if p.linear == "mxfp6":
             _require_fp6(lp, p)
         if p.linear == "mxfp6":
@@ -388,7 +425,10 @@ class TurboBackend:
 
     def fp8(self, p: Precision) -> Convert:
         cfg = fp8_config(p)
-        align = MXFP8_ALIGN if p.linear == "mxfp8" else 1
+        align = 1
+        if p.linear == "mxfp8":
+            # the FP4 backward contracts over tokens (wgrad): pad them like Float4Linear does
+            align = AITER_K_MULTIPLE if p.mxfp8_backward == "mxfp4" else MXFP8_ALIGN
 
         def convert(lin: nn.Linear) -> None:
             lin.__class__, lin.config, lin.token_align = Float8Linear, cfg, align
