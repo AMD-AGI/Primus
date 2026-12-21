@@ -326,6 +326,70 @@ def test_warmup_leaves_every_state_bitwise_unchanged(train_ds, val_ds, fresh_opt
     )
 
 
+def _precompile_callback(events, active):
+    """A step callback with a ``precompile_scope`` that records when the warm-up passes run in it."""
+    import contextlib
+
+    from primus.backends.diffusion.diffusers.protocols import BaseStepCallback
+
+    class Scoped(BaseStepCallback):
+        @contextlib.contextmanager
+        def precompile_scope(self, trainer):
+            events.append("enter")
+            try:
+                yield active
+            finally:
+                events.append("exit")
+
+    return Scoped()
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_warmup_runs_its_passes_again_inside_the_precompile_scope_when_it_is_active(
+    train_ds, val_ds, fresh_options, active
+):
+    """The A6W4 -> FP8 switch's forward compiles in the warm-up, not at the switch step: the passes run a second time inside the scope that puts
+    the model in that forward (entered once, left after the second pass), and only when a callback yields that it did; the state stays bitwise
+    what it was."""
+    loop, cb, logger, train, val = build(
+        train_ds, val_ds, mlperf={"warmup_train_steps": 2, "warmup_val_steps": 2}
+    )
+    events, eng = [], loop.engine
+    loop.ext.add_step_callback(_precompile_callback(events, active))
+    fb, inf = eng.forward_backward_batch, eng.infer_batch
+    eng.forward_backward_batch = lambda *a, **k: (events.append("train"), fb(*a, **k))[1]
+    eng.infer_batch = lambda *a, **k: (events.append("infer"), inf(*a, **k))[1]
+    before = _snapshot(loop)
+    cb.on_train_begin(loop)
+    after = _snapshot(loop)
+    one_pass = ["train"] * 2 + ["infer"] * 3
+    assert events == one_pass + ["enter"] + (one_pass if active else []) + ["exit"]
+    for name, t in before["params"].items():
+        assert torch.equal(t, after["params"][name]), name
+    assert before["optim"] == after["optim"] and before["global_step"] == after["global_step"] == 0
+    assert before["py_rng"] == after["py_rng"] and all(after["grads"])
+
+
+@pytest.mark.parametrize("train_steps, second_pass", [(0, 0), (1, 2), (2, 2), (3, 3)])
+def test_the_second_warmup_pass_trains_at_least_twice_when_it_trains_at_all(
+    train_ds, val_ds, fresh_options, train_steps, second_pass
+):
+    """With delayed FP8 scales a compiled block has two FP8 training graphs (the first forward after a reset and every later one, Turbo's ``ready``
+    flags are guards): the pass inside the precompile scope trains at least twice, so one warm-up training step does not leave a graph to be compiled
+    in the timed run; a warm-up that trains nothing trains nothing there either."""
+    loop, cb, logger, train, val = build(
+        train_ds, val_ds, mlperf={"warmup_train_steps": train_steps, "warmup_val_steps": 2}
+    )
+    events, eng = [], loop.engine
+    loop.ext.add_step_callback(_precompile_callback(events, True))
+    fb, inf = eng.forward_backward_batch, eng.infer_batch
+    eng.forward_backward_batch = lambda *a, **k: (events.append("train"), fb(*a, **k))[1]
+    eng.infer_batch = lambda *a, **k: (events.append("infer"), inf(*a, **k))[1]
+    cb.on_train_begin(loop)
+    first = ["train"] * train_steps + ["infer"] * 3
+    assert events == first + ["enter"] + ["train"] * second_pass + ["infer"] * 3 + ["exit"]
+
+
 def test_warmup_with_a_real_optimizer_step_would_have_changed_the_weights(train_ds, val_ds, fresh_options):
     """Control for the test above: the same warm-up forward/backward followed by an update does move the weights."""
     loop, cb, logger, train, val = build(train_ds, val_ds)

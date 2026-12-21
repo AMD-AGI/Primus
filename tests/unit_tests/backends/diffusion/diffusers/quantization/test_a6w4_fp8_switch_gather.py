@@ -143,6 +143,38 @@ def test_the_gather_flips_at_the_switch_step_refreshes_every_fp8_step_and_is_res
     assert gather.events[-1] == "restore" and sched._gather is None
 
 
+def test_the_precompile_scope_gathers_fp8_payloads_inside_and_a6w4_again_after_it(
+    monkeypatch, gather_turbo, fake_gather
+):
+    """The warm-up pass of the switched steps gathers FP8 payloads (the flip measures the amax, FSDP2 builds the new layout) and puts the
+    A6W4 payloads back when it ends; the run then flips at the switch step as if the scope had not been."""
+    model = sw.swapped(monkeypatch, **GATHER)
+    sched, trainer = _run(model, [])
+    (gather,) = fake_gather
+    assert gather.events == ["check_reset"]
+    with sched.precompile_scope(trainer) as active:
+        assert active is True and gather.fp8 and gather.events[1:] == ["set_fp8(True)"]
+    assert not gather.fp8 and gather.events[1:] == ["set_fp8(True)", "set_fp8(False)"]
+    for step in (0, 1, 2):
+        sched.on_step_begin(trainer, step)
+    assert gather.events[3:] == []  # A6W4 payloads: nothing to do per step
+    sched.on_step_begin(trainer, 3)
+    assert gather.fp8 and gather.events[3:] == ["set_fp8(True)"]
+    sched.on_train_end(trainer)
+
+
+def test_the_precompile_scope_puts_the_gather_back_when_the_pass_raises(
+    monkeypatch, gather_turbo, fake_gather
+):
+    model = sw.swapped(monkeypatch, **GATHER)
+    sched, trainer = _run(model, [])
+    (gather,) = fake_gather
+    with pytest.raises(ValueError, match="in the pass"):
+        with sched.precompile_scope(trainer):
+            raise ValueError("in the pass")
+    assert not gather.fp8 and gather.events[-1] == "set_fp8(False)" and model.a.fprop_override is None
+
+
 @pytest.mark.parametrize("step", [3, 4, 9])
 def test_a_resume_at_or_after_the_switch_step_starts_in_fp8_without_a_check(
     monkeypatch, gather_turbo, fake_gather, step

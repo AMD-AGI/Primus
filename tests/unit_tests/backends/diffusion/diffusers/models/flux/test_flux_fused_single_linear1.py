@@ -331,7 +331,7 @@ def test_a_call_the_op_does_not_take_is_one_linear1_call_split_and_equals_the_un
     assert_stock_close(model, grads_m, ref, grads_r)
 
 
-@pytest.mark.parametrize("why", ["not_bf16_cuda", "few_tokens", "eval_bf16"])
+@pytest.mark.parametrize("why", ["not_bf16_cuda", "few_tokens", "eval_bf16", "fp8_switch"])
 def test_a_call_the_op_does_not_take_says_which_condition_and_carries_the_activation(
     fresh_options, l1_fake, monkeypatch, why
 ):
@@ -342,6 +342,17 @@ def test_a_call_the_op_does_not_take_says_which_condition_and_carries_the_activa
         monkeypatch.setattr(fused_single_mlp, "taken", lambda hidden_states, dtype: False)
     elif why == "few_tokens":
         block.linear1.min_tokens = 10**6
+    elif (
+        why == "fp8_switch"
+    ):  # the schedule's flip at fprop_switch_step: linear1 runs its own FP8 forward, still one call
+        calls = []
+
+        def fp8_linear(x, linear, add_bias=True):
+            calls.append(linear)
+            return torch.nn.functional.linear(x, linear.weight, linear.bias if add_bias else None)
+
+        monkeypatch.setattr(turbo, "_fp8_switch_linear", fp8_linear)
+        block.linear1.fprop_override = "fp8"
     else:
         block.linear1.eval_bf16, block.training = True, False
     first = fused_single_mlp._linear1_first(block, ops, x, False)
@@ -352,6 +363,8 @@ def test_a_call_the_op_does_not_take_says_which_condition_and_carries_the_activa
         torch.testing.assert_close(first.qkv, y[..., :QKV], rtol=0, atol=0)
         torch.testing.assert_close(first.act, torch.nn.functional.gelu(y[..., QKV:], approximate="tanh"))
     assert fused_single_mlp._linear1_proj_out(block, ops, first, torch.randn(2, 22, DIM)) is None
+    if why == "fp8_switch":
+        assert calls == [block.linear1] * 2  # the fallback's call and the control call: each one linear1 call
 
 
 def test_the_act_pack_key_reaches_the_consumer_and_the_colsum_key_the_producer(fresh_options, l1_fake):
@@ -809,6 +822,7 @@ A6W4_CFG = dict(
     guidance_embeds=False,
 )
 A6W4 = {PREC: {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_fprop_weight": "mxfp4"}}
+A6W4_SWITCH = {PREC: {**A6W4[PREC], "fprop_switch_step": 3}}
 
 
 def a6w4_flux(seed):
@@ -911,3 +925,32 @@ def _build_a6w4_linear1(prequantized, fake):
         module.MXFP6A6W4PrequantizedWeight = type("MXFP6A6W4PrequantizedWeight", (torch.Tensor,), {})
         sys.modules["primus_turbo.pytorch.ops"].mxfp6_prequant = module
     return build(a6w4_flux(seed=5), **precision, **ON)
+
+
+def test_linear1_of_the_a6w4_forward_can_switch_to_fp8(fresh_options, a6w4_l1_fake, monkeypatch):
+    """The A6W4 -> FP8 switch flips ``linear1`` of every single block: it carries the swap mark and an ``fp8_config`` (``split_proj_out.linear_like``
+    copies them from ``proj_mlp``), so ``FpropSwitchSchedule`` finds it, and it has the ``fprop_override`` the fused op reads; a ``linear1`` that did not
+    switch would keep running ``linear_act_fp6`` (A6W4) after the switch."""
+    from primus.backends.diffusion.diffusers.quantization.schedule import (
+        FpropSwitchSchedule,
+    )
+    from tests.unit_tests.backends.diffusion.diffusers.quantization import (
+        test_a6w4_fp8_switch as sw,
+    )
+
+    # the FP8 pieces of the switch (``Float8QuantConfig``, delayed scaling, ``gemm_fp8``) on the fake Turbo of this file
+    lp = sys.modules["primus_turbo.pytorch.core.low_precision"]
+    core, ops = sys.modules["primus_turbo.pytorch.core"], sys.modules["primus_turbo.pytorch.ops"]
+    monkeypatch.setattr(lp, "Float8QuantConfig", sw.Float8QuantConfig, raising=False)
+    monkeypatch.setattr(lp, "ScalingGranularity", sw.ScalingGranularity, raising=False)
+    monkeypatch.setattr(lp, "ScalingStrategy", sw.ScalingStrategy, raising=False)
+    monkeypatch.setattr(core, "DelayedScalingStateOnUse", sw.DelayedScalingStateOnUse, raising=False)
+    monkeypatch.setattr(core, "preserve_scaling_states", sw.preserve_scaling_states, raising=False)
+    monkeypatch.setattr(ops, "gemm_fp8", sw.gemm_fp8, raising=False)
+    model = build(a6w4_flux(seed=3), **A6W4_SWITCH, **ON)
+    switchable = dict(FpropSwitchSchedule._switchable(model))
+    for i in range(A6W4_CFG["num_single_layers"]):
+        linear1 = model.single_transformer_blocks[i].linear1
+        assert switchable.get(f"single_transformer_blocks.{i}.linear1") is linear1
+        assert linear1.fp8_config is not None and hasattr(linear1, "fprop_override")
+        assert not turbo.forward_switched(linear1)

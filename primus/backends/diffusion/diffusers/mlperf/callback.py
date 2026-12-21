@@ -374,6 +374,7 @@ class MLPerfCallback(BaseStepCallback):
             eval_tail=self.eval_source.tail_batch_size(),
             text_len=cfg.warmup_text_len,
             latent_size=cfg.warmup_latent_size,
+            precompile=trainer.precompile_scope,  # the FP8 forward of fprop_switch_step compiles here, not at the switch
         )
         _barrier()
         self._t0 = self._clock()
