@@ -123,6 +123,79 @@ srun --ntasks-per-node=1 bash examples/mlperf/flux1/run_with_docker_slurm.sh
 
 `run_with_docker_slurm.sh` starts one container per node. `torchrun` inside `primus-cli` creates the eight GPU workers. Rank 0 is the first host in the allocation. Set `FLUX_STAGE_LOCAL=0` to read `DATADIR` directly instead of the node-local copy.
 
+## Diffusers-backend recipe: A6W4
+
+This recipe runs the Flux model of the diffusers path of the in-tree diffusion backend (`framework: diffusion`,
+`model: flux.1_schnell_diffusers.yaml`, package `primus/backends/diffusion/diffusers`). The recipe above runs the native path of
+the same backend (`model: flux.1_schnell_t2i.yaml`) and is the one the v6.1 native submission ran. The A6W4 recipe copies the
+numbers of that submission: the MXFP6 activation x MXFP4 weight forward, the MXFP4 backward, FSDP2 with the pre-quantized weight
+gather and, from the switch step, the delayed tensorwise FP8 forward.
+
+> [!NOTE]
+> This recipe has not run on a GPU yet, and FSDP2 has not run on more than one node with the A6W4 forward. Do not quote a
+> time-to-train for it.
+
+Files (added):
+
+- `flux.1_schnell_t2i_diffusers-a6w4-pretrain.yaml` -- the recipe: precision, sharding, fused ops, compile, attention and the MLPerf harness
+- `config_MI355X_{1,4,8}x8x32_diffusers_a6w4.sh` -- node count, batch, LR, warm-up, step cap and the FP8 switch step
+- `config_common_diffusers.sh` -- the runtime settings the diffusers recipes share (paths, offline flags, MLLOG names, ROCm / RCCL tunables)
+
+`config_common.sh` is not sourced: it sets about 80 `FLUX_*` variables for the native backend, and Primus-Turbo reads some of
+them to select kernels. The launchers, `job.sh`, `runtime_tunables.sh`, `requirements.txt` and `scripts/` are the same ones the
+native recipe uses: `DGXSYSTEM` picks `config_${DGXSYSTEM}.sh`, which sets `EXP` to the YAML. The config scripts set only
+variables the launchers already read; the recipe is in the YAML.
+
+| Config | Nodes × GPUs | Local batch | Grad accum | Global batch | LR | Warm-up | Cap (steps) | Eval every | Forward switches to FP8 |
+|--------|-------------:|------------:|-----------:|-------------:|----|--------:|------------:|-----------:|------------------------:|
+| `config_MI355X_1x8x32_diffusers_a6w4.sh` | 1 × 8 | 32 | 2 | 512 | 0.0002 | 1600 | 30000 | 512 steps | never |
+| `config_MI355X_4x8x32_diffusers_a6w4.sh` | 4 × 8 | 32 | 1 | 1024 | 0.00025 | 1600 | 30000 | 256 steps | step 7325 |
+| `config_MI355X_8x8x32_diffusers_a6w4.sh` | 8 × 8 | 32 | 1 | 2048 | 0.00027 | 0 | 30000 | 128 steps | step 4150 (`DP_REPLICATE=2`) |
+
+These are the values of the native `config_MI355X_<n>x8x32.sh`. The 1-node row is the MLPerf Flux reference row for global
+batch 512 (LR 2.0e-4, warm-up 1600). **The 4- and 8-node LR and warm-up are not anchored to the MLPerf reference convergence
+points (RCPs):** they are the native configs' values, and the reference rows are LR 2.5e-4 with warm-up 800 at global batch
+1024 and LR 2.5e-4 with warm-up 0 at 2048 (the 4-node warm-up of 1600 and the 8-node LR of 2.7e-4 differ). The caps are
+not run lengths: the run stops at the target loss `0.586`. The eval interval is 262,144 samples (MLPerf closed division).
+
+| Forward | Backward | Sharding | Weight gather | Attention |
+|---------|----------|----------|---------------|-----------|
+| MXFP6 activation × MXFP4 weight; delayed FP8 from the switch step | MXFP4 | FSDP2 (HSDP at 8 nodes), fp32 master weights, bf16 reduce | pre-quantized, copy-engine | `flash` (Primus-Turbo `flash_attn_func` on aiter FMHA v3) |
+
+Differences from the native submission: the attention kernel and, for speed only, the copy-engine gather and the Inductor
+options. The native submission ran its FlyDSL attention; this recipe runs the Primus-Turbo `flash_attn_func` kernel (aiter
+FMHA v3). Both are bf16, so the disclosed attention precision is the same. This recipe attaches the copy-engine gather to both
+block stacks, where native attaches `single_blocks` only, and sets its own Inductor options (native sets
+`TORCH_COMPILE_MODE=max-autotune-no-cudagraphs`).
+
+Data: the same `DATADIR` layout, `scripts/download_ref_data.sh` and `scripts/stage_dataset_local.sh` as above.
+
+The image and the Primus / Primus-Turbo checkout must contain the diffusers backend and the Primus-Turbo ops this recipe calls;
+the `rocm/primus:v26.9` pin above is the native recipe's. `<IMAGE>` and `<PRIMUS_CHECKOUT>` below stand for them.
+
+```bash
+export CONT=<IMAGE>
+export DATADIR=/path/to/flux1/data
+export LOGDIR=/path/to/results
+export PRIMUS_HOST=<PRIMUS_CHECKOUT>
+
+# one node
+export DGXSYSTEM=MI355X_1x8x32_diffusers_a6w4
+export NEXP=1
+bash examples/mlperf/flux1/run_with_docker.sh
+
+# four nodes (eight nodes: source config_MI355X_8x8x32_diffusers_a6w4.sh)
+cd examples/mlperf/flux1
+source config_MI355X_4x8x32_diffusers_a6w4.sh
+sbatch --nodes=$NNODES job.sh
+```
+
+A short smoke run is `MAX_STEPS=6 NEXP=1`, as for the native recipe. The per-config values can be overridden the same way (`LR`,
+`WARMUP_STEPS`, `MAX_STEPS`, `DP_REPLICATE`, `FLUX_FPROP_SWITCH_STEP`); YAML keys can be overridden with `EXTRA_ARGS`.
+`FLUX_FPROP_SWITCH_STEP` keeps its native meaning (the step the forward switches to FP8; unset in the 1-node config) and feeds
+`primus_diffusion_precision.fprop_switch_step`. The banner of `run_and_time.sh` prints the native `FLUX_*` settings (GEMM,
+MXFP4), which mean nothing for this recipe except the `FP8 fwd` line; the recipe in force is the YAML named on the `Config:` line.
+
 ## Inside an existing container
 
 ```bash
