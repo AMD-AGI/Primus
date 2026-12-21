@@ -214,6 +214,29 @@ def test_quant_modes_are_read_from_linear_and_groups(precision, want):
     assert pp.quant_modes_from_options() == want
 
 
+def test_an_fp8_forward_switch_adds_fp8_and_pins_the_compile_default_off():
+    """``fprop_switch_step`` moves a forward to FP8 mid-run, a path with no compile run: ``fp8`` joins the modes (as in the
+    capability request), so the ``performance`` default pins compile off; an explicit ``enable: true`` is still honoured.
+    """
+    switch = {"linear": "mxfp6", "fprop_switch_step": 100, "mxfp6_fprop_weight": "mxfp4"}
+    load(primus_diffusion_precision=switch, primus_diffusion_perf={"policy": "performance"})
+    assert pp.quant_modes_from_options() == ("mxfp6", "fp8")
+    facts = pp.Facts(fsdp=True, quantized=True, quant_modes=pp.quant_modes_from_options())
+    item = pp.resolve(facts, {}).items[pp.K_COMPILE]
+    assert item.value is False and item.source == "pinned" and "quantized" in item.note
+    load(
+        primus_diffusion_precision=switch,
+        primus_diffusion_perf={"policy": "performance"},
+        primus_diffusion_compile={"enable": True},
+    )
+    assert pp.resolve(facts, {}).value(pp.K_COMPILE) is True
+    # off, or switching to bf16, adds nothing
+    load(primus_diffusion_precision={"linear": "mxfp6", "fprop_switch_step": 0})
+    assert pp.quant_modes_from_options() == ("mxfp6",)
+    load(primus_diffusion_precision={"linear": "mxfp6", "fprop_switch_step": 5, "fprop_after_switch": "bf16"})
+    assert pp.quant_modes_from_options() == ("mxfp6",)
+
+
 def test_compile_default_is_still_pinned_off_when_quantized_and_the_modes_are_unknown():
     """A caller that sets ``quantized`` without the modes (the pre-existing signature) keeps the old pin."""
     load(primus_diffusion_perf={"policy": "performance"})

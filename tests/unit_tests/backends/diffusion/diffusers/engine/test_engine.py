@@ -566,3 +566,15 @@ def test_cross_impl_resume_is_close_to_staying_in_one_impl(tmp_path, saved, load
     _, stay = run_loop(build(impl=saved), 8, out=None, save_steps=0, resume=False)
     for a, b in zip(tail, stay[4:]):
         assert a["loss"] == pytest.approx(b["loss"], rel=1e-4)
+
+
+def test_an_rl_sampler_refuses_the_forward_switch_instead_of_ignoring_it(fresh_options):
+    """``fprop_switch_step`` is a step callback of the trainer loop; an engine built with ``sampler=`` (an RL driver) does not run it."""
+    fresh_options.load({"primus_diffusion_precision": {"fprop_switch_step": 3}})
+    eng = DiffusersEngine(tm.tiny_wan(), EngineConfig(lr=1e-3), sampler=object())
+    with pytest.raises(ValueError, match=r"fprop_switch_step is refused with an RL sampler.*trainer loop"):
+        eng.initialize()
+    fresh_options.load({"primus_diffusion_precision": {"fprop_switch_step": 0}})
+    DiffusersEngine(
+        tm.tiny_wan(), EngineConfig(lr=1e-3), sampler=object()
+    ).initialize()  # the key off: the plain RL engine

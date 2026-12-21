@@ -239,6 +239,34 @@ def test_stop_ends_the_loop_after_the_evaluation_that_reached_the_target(
     assert [e["key"] for e in logger.events if e["kind"] == "end"][-1] == "run_stop"
 
 
+def test_every_evaluation_runs_inside_the_eval_scope_of_the_step_callbacks(
+    train_ds, val_ds, monkeypatch, fresh_options
+):
+    """A callback that keeps state an evaluation must not change (the A6W4 -> FP8 switch's delayed scales) joins each evaluation pass through
+    its optional ``eval_scope``: entered before ``evaluate``, left after it, once per evaluation."""
+    import contextlib
+
+    from primus.backends.diffusion.diffusers.protocols import BaseStepCallback
+
+    loop, cb, logger, *_ = build(train_ds, val_ds, steps=4)
+    events = []
+
+    class Scoped(BaseStepCallback):
+        @contextlib.contextmanager
+        def eval_scope(self, trainer):
+            assert trainer is loop
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+    loop.ext.add_step_callback(Scoped())
+    monkeypatch.setattr(evaluation, "evaluate", lambda *a, **k: (events.append("evaluate"), 9.0)[1])
+    loop.run(resume=False)
+    assert loop.step == 4 and events == ["enter", "evaluate", "exit"] * 2  # the evaluations of steps 2 and 4
+
+
 # ------------------------------------------------------------------------------------------ warm-up
 def _snapshot(loop):
     eng = loop.engine

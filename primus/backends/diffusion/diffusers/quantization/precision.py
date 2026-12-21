@@ -43,11 +43,20 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
 ``groups``            ``{group: mode}`` (mapping, first listed group wins): run the named groups of the model's linears
                       (``model.precision_groups()``, FQN globs) in ``mode`` (``fp8`` | ``mxfp8`` | ``mxfp6`` | ``mxfp4`` | ``bf16``)
                       instead of ``linear``; unlisted eligible linears keep ``linear``. ``linear`` must not be bf16 then.
-``fprop_switch_step`` 0 (off): the step from which the MXFP4 linears run their forward in ``fprop_after_switch``
-``fprop_after_switch`` ``fp8`` (default) | ``bf16``. Only today's Turbo ops exist for this, so it must equal
-                      ``mxfp4_backward``: a forward-only switch with an MXFP4 backward needs one op with per-pass
-                      precision in tensorwise fp8 or bf16 (Turbo's per-pass ops, such as gemm_fp6, cover MX forwards only) and is refused
-``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in ``eval()`` mode
+``fprop_switch_step`` 0 (off): the step from which the forwards of the MXFP4 linears and of the A6W4 linears (``mxfp6`` with
+                      ``mxfp6_fprop_weight: mxfp4``) run in ``fprop_after_switch``; steps ``0 .. N-1`` run the original forward
+``fprop_after_switch`` ``fp8`` (default) | ``bf16``. An MXFP4 linear keeps its backward, so it must equal ``mxfp4_backward`` (a
+                      forward-only switch with an MXFP4 backward needs one op with per-pass precision in tensorwise fp8 or bf16, and
+                      Turbo has none for an MXFP4 linear: refused). The A6W4 linears switch to Turbo's tensorwise FP8 forward with the
+                      same MXFP4 backward as the A6W4 one (``Float8QuantConfig(TENSORWISE, dgrad_format=wgrad_format=E2M1_X2)``, the
+                      native recipe), so for them only ``fp8`` exists; ``bf16`` is refused
+``fprop_switch_scaling`` ``delayed`` (default) | ``dynamic``: the scale of the FP8 forward of the A6W4 switch. ``delayed`` is the native
+                      recipe: every call casts its activation and its weight with the scale the previous call measured and writes the next
+                      (one ``DelayedScalingStateOnUse`` per linear, no amax before the cast); ``dynamic`` measures each operand first.
+                      Refused unless an A6W4 linear switches (it would be ignored)
+``eval_precision``    ``same`` (default) | ``bf16``: forward precision of the quantized linears in evaluation mode.
+                      After the A6W4 switch with delayed scales, ``same`` evaluates in FP8 with the scales updating through the pass, and
+                      the pass puts them back when it ends (validation sampling and the MLPerf evaluation; ``quantization/schedule.py``)
 ``mxfp6_prequant_gather``  false (default): pack each FSDP2 shard of the ``mxfp6`` linears' weights on the all-gather stream and
                       gather the MXFP6 / MXFP4 packs instead of the bf16 weight (``distributed/mx6_prequant_gather.py``). The
                       gathered packs are bit for bit those the forward packs from the bf16 weight. Needs ``linear: mxfp6`` with
@@ -88,6 +97,7 @@ options.declare(
     "groups",
     "fprop_switch_step",
     "fprop_after_switch",
+    "fprop_switch_scaling",
     "eval_precision",
     "mxfp6_prequant_gather",
 )
@@ -109,6 +119,8 @@ MXFP6_BACKENDS = ("default", "flydsl", "aiter", "flydsl_hybrid")
 BAND_PRECISIONS = ("tw_fp8", "bf16")
 GROUP_MODES = MODES  #: what a group may run in
 AFTER_SWITCH = ("fp8", "bf16")
+#: ``fprop_switch_scaling``: the scale of the A6W4 -> FP8 forward switch (Turbo's ``ScalingStrategy`` DELAYED / DYNAMIC)
+FPROP_SWITCH_SCALINGS = ("delayed", "dynamic")
 EVAL_PRECISIONS = ("same", "bf16")
 
 #: Every Turbo FP8 GEMM works on multiples of 16 (the MFMA tile); MXFP8 scales blocks of 32 along K.
@@ -188,6 +200,7 @@ class Precision:
     groups: Tuple[Tuple[str, str], ...] = ()
     fprop_switch_step: int = 0
     fprop_after_switch: str = "fp8"
+    fprop_switch_scaling: str = "delayed"
     eval_precision: str = "same"
     mxfp6_prequant_gather: bool = False
 
@@ -210,6 +223,7 @@ class Precision:
             groups=_groups(),
             fprop_switch_step=_count("fprop_switch_step", 0),
             fprop_after_switch=_choice("fprop_after_switch", "fp8", AFTER_SWITCH),
+            fprop_switch_scaling=_choice("fprop_switch_scaling", "delayed", FPROP_SWITCH_SCALINGS),
             eval_precision=_choice("eval_precision", "same", EVAL_PRECISIONS),
             mxfp6_prequant_gather=options.flag(f"{SECTION}.mxfp6_prequant_gather", False),
         )
@@ -269,18 +283,29 @@ class Precision:
                     "remove the key or add an mxfp4 group"
                 )
         if self.fprop_switch_step == 0:
-            if options.get(f"{SECTION}.fprop_after_switch") is not None:
-                raise ValueError(f"{SECTION}.fprop_after_switch is set but fprop_switch_step is 0 (off)")
+            for key in ("fprop_after_switch", "fprop_switch_scaling"):
+                if options.get(f"{SECTION}.{key}") is not None:
+                    raise ValueError(f"{SECTION}.{key} is set but fprop_switch_step is 0 (off)")
             return
-        if "mxfp4" not in self.modes_in_use():
-            raise ValueError(f"{SECTION}.fprop_switch_step switches MXFP4 forwards, but no linear runs mxfp4")
-        if self.fprop_after_switch != self.mxfp4_backward:
+        if "mxfp4" not in self.modes_in_use() and not self.a6w4_forward:
+            raise ValueError(
+                f"{SECTION}.fprop_switch_step switches MXFP4 forwards, but no linear runs mxfp4 (nor the A6W4 forward: "
+                "mxfp6 linears with mxfp6_fprop_weight: mxfp4)"
+            )
+        if "mxfp4" in self.modes_in_use() and self.fprop_after_switch != self.mxfp4_backward:
             raise ValueError(
                 f"{SECTION}.fprop_after_switch={self.fprop_after_switch} with mxfp4_backward="
                 f"{self.mxfp4_backward}: switching only the forward of an MXFP4 linear (keeping an MXFP4 "
                 "backward) needs a Turbo op that runs the forward in tensorwise fp8 or bf16 with an MXFP4 backward; "
                 "gemm_fp6 gives an MXFP6 forward with an MXFP4 backward, and no Turbo op gives this forward. Set "
                 "mxfp4_backward to the same value."
+            )
+        if self.a6w4_forward:
+            self._validate_a6w4_switch()
+        elif options.get(f"{SECTION}.fprop_switch_scaling") is not None:
+            raise ValueError(
+                f"{SECTION}.fprop_switch_scaling is the scale of the A6W4 -> FP8 forward switch, and no linear runs the "
+                "A6W4 forward (mxfp6 with mxfp6_fprop_weight: mxfp4), so it would be ignored: remove it"
             )
 
     def _validate_a6w4(self) -> None:
@@ -313,6 +338,34 @@ class Precision:
                 f"{key} cannot be combined with {SECTION}.mxfp6_prequant_gather: the pre-quantized gather carries "
                 "A6W6 planes, and Turbo has no A6W4 plane format yet; turn mxfp6_prequant_gather off"
             )
+
+    def _validate_a6w4_switch(self) -> None:
+        """``fprop_switch_step`` with the A6W4 forward: the linears switch to Turbo's tensorwise FP8 forward with the A6W4 MXFP4
+        backward. Every combination that op has no recipe for is refused here, naming the key (the switch must not quietly not
+        happen, or happen in another precision).
+        """
+        key = f"{SECTION}.fprop_switch_step={self.fprop_switch_step}"
+        if self.fprop_after_switch != "fp8":
+            raise ValueError(
+                f"{key} with the A6W4 forward switches to Turbo's tensorwise FP8 forward with an MXFP4 backward: set "
+                f"{SECTION}.fprop_after_switch: fp8 (got {self.fprop_after_switch}; there is no bf16 forward with an MXFP4 backward)"
+            )
+        if self.mxfp6_prequant_gather:
+            raise ValueError(
+                f"{key} cannot be combined with {SECTION}.mxfp6_prequant_gather: true: the FP8 forward casts the bf16 weight, "
+                "and the pre-quantized gather carries the A6W4 packs of the weight (there is no FP8 gather yet), before the "
+                "switch and after it; turn the gather off for a switch run"
+            )
+
+    @property
+    def a6w4_forward(self) -> bool:
+        """Whether some linear runs the A6W4 forward: ``mxfp6_fprop_weight: mxfp4`` acts on every ``mxfp6`` linear."""
+        return self.mxfp6_fprop_weight == "mxfp4" and "mxfp6" in self.modes_in_use()
+
+    @property
+    def a6w4_fp8_switch(self) -> bool:
+        """Whether the A6W4 linears switch to the FP8 forward at ``fprop_switch_step`` (validated to need ``fp8``)."""
+        return self.fprop_switch_step > 0 and self.a6w4_forward
 
     def _validate_prequant_gather(self) -> None:
         """``mxfp6_prequant_gather`` carries the forward MXFP6 pack and the MXFP4 dgrad pack in the tilescale layout, and the

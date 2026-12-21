@@ -179,6 +179,12 @@ class TrainerLoop:
             self.busy_depth -= 1
             self.touch()
 
+    def eval_scope(self):
+        """Context manager around ONE evaluation pass (the whole validation sampling, the whole MLPerf evaluation): the step callbacks
+        that keep state an evaluation must not change (``ExtensionPoints.eval_scope``) take it before the pass and restore it after.
+        """
+        return self.ext.eval_scope(self)
+
     # ------------------------------------------------------------------ checkpoints
     def save(self) -> Optional[str]:
         """Save ``step_N``. With an async engine this returns once the state is staged; ``on_checkpoint`` then
