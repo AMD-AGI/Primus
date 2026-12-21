@@ -1,0 +1,81 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The MLPerf comm-precision disclosure under the ``performance`` policy: ``bf16_all_gather: blocks`` is injected into the
+options, but the bf16 gather only happens when FSDP was built. At one rank (``_is_fsdp() is False``) nothing is gathered
+in bf16, so the callback must disclose fp32 params as the comm dtype, not ``bfloat16``."""
+
+import types
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from primus.backends.diffusion.diffusers import components, options  # noqa: E402
+from primus.backends.diffusion.diffusers.mlperf import callback as cbmod  # noqa: E402
+from primus.backends.diffusion.diffusers.perf import policy as pp  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _declared(fresh_options):
+    components.load_all()
+    yield
+
+
+def _trainer(fsdp: bool):
+    engine = types.SimpleNamespace(
+        module=torch.nn.Linear(2, 2),  # fp32 parameters
+        _is_fsdp=lambda: fsdp,
+    )
+    return types.SimpleNamespace(engine=engine)
+
+
+def _comm(fsdp: bool) -> str:
+    options.load({"primus_diffusion_perf": {"policy": "performance"}})
+    options.validate()
+    pp.validate()
+    pp.apply(pp.resolve(pp.Facts(fsdp=fsdp), {}))  # injects bf16_all_gather: blocks either way
+    cb = cbmod.MLPerfCallback.__new__(cbmod.MLPerfCallback)  # _precisions reads no instance state
+    return cb._precisions(_trainer(fsdp))["comm"]
+
+
+def test_performance_without_fsdp_discloses_fp32_comm():
+    assert _comm(False) == "fp32"
+
+
+def test_performance_with_fsdp_discloses_bfloat16_comm():
+    assert _comm(True) == "bfloat16"
+
+
+def test_mutation_drop_the_fsdp_condition_is_caught(monkeypatch):
+    """Mutation: the old code (``!= "off"`` only). The first test must fail under it."""
+    from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+    real = cbmod.MLPerfCallback._precisions
+
+    def dropped(self, trainer):  # the disclosure without ``and _is_fsdp()``
+        trainer.engine._is_fsdp = lambda: True
+        return real(self, trainer)
+
+    monkeypatch.setattr(cbmod.MLPerfCallback, "_precisions", dropped)
+    assert fsdp_options.bf16_gather_mode_from_options is not None
+    with pytest.raises(AssertionError):
+        test_performance_without_fsdp_discloses_fp32_comm()
+
+
+def test_mutation_inverted_fsdp_condition_is_caught(monkeypatch):
+    """Mutation: ``and not _is_fsdp()``. The second test must fail under it."""
+    real = cbmod.MLPerfCallback._precisions
+
+    def inverted(self, trainer):
+        fsdp = trainer.engine._is_fsdp()
+        trainer.engine._is_fsdp = lambda: not fsdp
+        return real(self, trainer)
+
+    monkeypatch.setattr(cbmod.MLPerfCallback, "_precisions", inverted)
+    with pytest.raises(AssertionError):
+        test_performance_with_fsdp_discloses_bfloat16_comm()
