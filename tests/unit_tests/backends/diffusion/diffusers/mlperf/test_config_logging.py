@@ -185,6 +185,36 @@ def test_the_keys_of_the_fsdp_recipes_are_accounted_for():
     )
 
 
+def test_the_a6w4_prequantized_gather_puts_mxfp4_on_the_wire_by_itself():
+    """The A6W4 gather carries the MXFP4 weight packs and the MXFP4 gradient packs: the comm precision is mxfp4 with the gather
+    on, whatever the gather and reduce dtypes, and the one-pass copy-out key is one the derivation accounts for.
+    """
+    for bf16_ag, reduce_dtype in ((True, "float32"), (False, "float32"), (False, "bfloat16")):
+        got = ml.derived_precisions(
+            "mxfp6",
+            "flash",
+            bf16_ag,
+            "float32",
+            "mxfp4",
+            "mxfp4",
+            mxfp6_prequant_gather=True,
+            reduce_dtype=reduce_dtype,
+        )
+        assert got["comm"] == "mxfp4" and got["linear"] == "mxfp4"
+    # without the gather the dtypes decide, as for A6W6
+    assert ml.derived_precisions("mxfp6", "flash", True, "float32", "mxfp4", "mxfp4")["comm"] == "bfloat16"
+    ml.check_understood(
+        {
+            "primus_diffusion_precision": {
+                "linear": "mxfp6",
+                "mxfp6_fprop_weight": "mxfp4",
+                "mxfp6_prequant_gather": True,
+                "mxfp6_prequant_gather_one_pass_copy_out": False,
+            }
+        }
+    )
+
+
 def test_each_mxfp4_option_alone_makes_mxfp4_the_lowest_linear_precision():
     """The forward weight format and the backward format each decide it: the disclosure does not lean on one option
     requiring the other."""

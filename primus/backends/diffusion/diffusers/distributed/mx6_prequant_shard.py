@@ -24,6 +24,19 @@ the gathered weight are Primus-Turbo's, ``primus_turbo.pytorch.ops.mxfp6_prequan
 Every other op unwraps to the shard, so the optimizer, the gradient reduce-scatter, the checkpoint and the sharding see an
 ordinary tensor. Pickling gives the plain shard (a distributed checkpoint stores a plain tensor).
 
+``MXFP6A6W4ShardWeight`` is the same wrapper for a linear of the A6W4 forward (``mxfp6_fprop_weight: mxfp4``), whose packs are
+the MXFP4 forward planes and the MXFP4 dgrad slabs (Turbo's ``A6W4ShardPacker``): four payloads, the forward planes 1-D (FSDP2
+concatenates the ranks' shards, which is the full forward pack) and the dgrad slabs ``[K, ns/4]`` / ``[K, ns/64]`` handed over
+as ``AllGatherInput(dim=1)`` records, which FSDP2's copy-out concatenates along dim 1 into the K-major dgrad pack the GEMM reads.
+A torch without the records gathers the slabs rank-major and Turbo's weight regroups them. Those weights pack on their own
+(no unit group: Turbo has no unit packer for them).
+
+The A6W4 payloads have two formats (Turbo's ``A6W4ShardPacker(..., one_pass_copy_out=)``): bf16 views of the bytes, which torch's default
+copy-out takes (shards of 64 rows), and uint8 payloads of shards of 32 rows, for a group whose all-gather output function is Turbo's
+one-pass ``A6W4CopyOut``, which ``distributed/mx6_prequant_gather.py`` installs after the FSDP wrapping. The format is a property of the weight's
+module (:func:`set_one_pass_copy_out`, set when the weight is converted and cleared by the install hook when a group cannot take the function),
+read when the weight's packer is built at its first all-gather: FSDP2 hands the hook the module that owns the parameter.
+
 The module imports torch, so it is imported only when the key is on (``mx6_prequant_gather.py``).
 """
 
@@ -37,6 +50,11 @@ import torch
 from torch.utils import _pytree as pytree
 
 _LOG = logging.getLogger(__name__)
+
+try:  # a torch whose FSDP2 gathers a payload along another dim than 0 (the K-major dgrad slabs of the A6W4 gather)
+    from torch.distributed.fsdp.experimental import AllGatherInput
+except ImportError:  # the slabs are then gathered rank-major and Turbo's weight regroups them
+    AllGatherInput = None
 
 #: the ops that keep the wrapper: FSDP2 builds the sharded parameter and its flat storage from the full one with them, and the
 #: optimizer's state tensors and a checkpoint's shard views are made with them
@@ -65,6 +83,32 @@ def turbo_ops():
 
         _TURBO = mxfp6_prequant
     return _TURBO
+
+
+#: the A6W4 modules whose payloads are the uint8 ones of the one-pass copy-out (the build hooks set and clear it; read when a packer is built). A
+#: module-level registry, like ``_UNIT_GROUPS``: FSDP2 makes new shard wrappers of the parameter (an attribute of one would be lost) and hands the
+#: pre-all-gather hook the module that owns the parameter. Two models in one process choose their payload formats on their own.
+_ONE_PASS_MODULES: "weakref.WeakSet" = weakref.WeakSet()
+
+
+def set_one_pass_copy_out(module, flag: bool) -> None:
+    """Choose the payload format of ``module``'s A6W4 weight for the packers built from now on: uint8 for Turbo's one-pass copy-out, else bf16
+    views."""
+    if flag:
+        _ONE_PASS_MODULES.add(module)
+    else:
+        _ONE_PASS_MODULES.discard(module)
+
+
+def one_pass_copy_out_of(module) -> bool:
+    """Whether ``module``'s A6W4 weight is packed as the uint8 payloads of the one-pass copy-out (``False`` for a module nobody marked)."""
+    return module is not None and module in _ONE_PASS_MODULES
+
+
+def is_a6w4_shard(local_shard) -> bool:
+    """Whether a sharded parameter, given as its local tensor, is an A6W4 pre-quantized weight (the predicate Turbo's
+    ``install_a6w4_copy_out`` takes)."""
+    return isinstance(local_shard, MXFP6A6W4ShardWeight)
 
 
 def _unwrap(cls, x):
@@ -104,6 +148,26 @@ class _AllGatherPlan:
         self.mesh, self.mp_policy = mesh, mp_policy
         self.packer = turbo_ops().MXFP6ShardPacker(n, k, world, shard.dtype, shard.device)
         self.metadata = (n, k, world)
+
+
+class _A6W4AllGatherPlan:
+    """The A6W4 counterpart of :class:`_AllGatherPlan`: Turbo's shard packer and the gather metadata ``(n, k, world, layout)``, where
+    ``layout`` says how the dgrad slabs are gathered (``k_major``: along dim 1 by FSDP2's copy-out; ``rank_major``: stacked).
+    """
+
+    __slots__ = ("mesh", "mp_policy", "packer", "metadata", "k_major", "one_pass_copy_out")
+
+    def __init__(self, shard: torch.Tensor, mesh, outer_size, mp_policy, module=None):
+        _check_param_dtype(shard, mp_policy)
+        n, k = outer_size
+        world = mesh.size()
+        self.mesh, self.mp_policy = mesh, mp_policy
+        self.one_pass_copy_out = one_pass_copy_out_of(module)
+        # the keyword is passed only when it is on: a Turbo that predates it has the bf16 payloads only
+        kwargs = {"one_pass_copy_out": True} if self.one_pass_copy_out else {}
+        self.packer = turbo_ops().A6W4ShardPacker(n, k, world, shard.dtype, shard.device, **kwargs)
+        self.k_major = AllGatherInput is not None
+        self.metadata = (n, k, world, "k_major" if self.k_major else "rank_major")
 
 
 #: the unit group of each registered module and the module's slot in it. A module-level registry, not an attribute of the
@@ -292,6 +356,41 @@ class MXFP6ShardWeight(torch.Tensor):
         return weight, tuple(weight.owned_buffers)
 
 
+class MXFP6A6W4ShardWeight(MXFP6ShardWeight):
+    """A linear's weight of the A6W4 forward whose FSDP2 all-gather carries the MXFP4 forward planes and dgrad slabs of each shard (see
+    the module docstring). Everything but the two all-gather hooks is :class:`MXFP6ShardWeight`'s."""
+
+    @staticmethod
+    def __tensor_unflatten__(inner_tensors, ctx, outer_size, outer_stride):
+        return MXFP6A6W4ShardWeight(inner_tensors["_tensor"])
+
+    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
+        plan = self._plan
+        if plan is None or plan.mesh is not mesh or plan.mp_policy is not mp_policy:
+            plan = self._plan = _A6W4AllGatherPlan(self._tensor, mesh, outer_size, mp_policy, module)
+        row_q, row_s, col_q, col_s = plan.packer(self._tensor)
+        if plan.k_major:
+            # [K, ns/4] and [K, ns/64] (uint8 [K, ns/2] and [K, ns/32] with the one-pass copy-out): FSDP2 concatenates every rank's
+            # payload along dim 1, which is the K-major [K, N/4] / [K, N/64] (uint8: [K, N/2] / [K, N/32])
+            return [row_q, row_s, AllGatherInput(col_q, dim=1), AllGatherInput(col_s, dim=1)], plan.metadata
+        return [row_q, row_s, col_q.view(-1), col_s.view(-1)], plan.metadata
+
+    def fsdp_post_all_gather(self, all_gather_outputs, metadata, param_dtype, *, out=None):
+        if out is not None:
+            # FSDP2 re-allocated the gathered buffers (and the regrouped planes of a rank-major gather): fill the planes again
+            out.refill(all_gather_outputs[2], all_gather_outputs[3])
+            return None
+        n, k, world, layout = metadata
+        weight = turbo_ops().MXFP6A6W4PrequantizedWeight.gather(
+            *all_gather_outputs, n, k, world, param_dtype, col_layout=layout
+        )
+        # the planes a rank-major weight regrouped are freed (and re-allocated) with the unsharded parameter, like FSDP2's own outputs
+        return weight, tuple(weight.owned_buffers)
+
+
 # FSDP2 takes the signature of the pre-all-gather hook on every all-gather of every parameter (to tell its one- and five-argument
 # forms apart); inspect.signature returns a signature the function carries without parsing the function again.
 MXFP6ShardWeight.fsdp_pre_all_gather.__signature__ = inspect.signature(MXFP6ShardWeight.fsdp_pre_all_gather)
+MXFP6A6W4ShardWeight.fsdp_pre_all_gather.__signature__ = inspect.signature(
+    MXFP6A6W4ShardWeight.fsdp_pre_all_gather
+)

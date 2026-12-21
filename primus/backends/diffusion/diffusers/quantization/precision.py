@@ -27,8 +27,11 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       needs a Primus-Turbo that has the field). The recipe's backward is MXFP4 on the same Hadamard, so it
                       needs ``mxfp6_backward: mxfp4``; Turbo's A6W4 GEMMs are FlyDSL kernels, so ``mxfp6_backend`` is
                       ``default`` or ``flydsl``. Refused, never ignored: ``primus_diffusion_flux.fused_mlp`` /
-                      ``fused_single_mlp`` / ``fused_single_act_pack`` (Turbo's fused MLP ops have no A6W4 variant yet) and
-                      ``mxfp6_prequant_gather`` (no A6W4 pre-quantized planes yet). Every ``mxfp6`` linear takes it; Turbo's
+                      ``fused_single_mlp`` / ``fused_single_act_pack`` (Turbo's fused MLP ops have no A6W4 variant yet).
+                      ``mxfp6_prequant_gather`` takes it under FSDP2 (A6W4 shard packs,
+                      ``distributed/mx6_prequant_gather.py``); ``primus_diffusion_parallel.sharding: zero1_flat`` is refused
+                      with it (the zero1_flat buckets have no A6W4 weight kind, and Turbo's A6W4 ops write no weight
+                      gradient into ``main_grad``). Every ``mxfp6`` linear takes it; Turbo's
                       A6W4 operand rules need ``in_features`` a multiple of 1024 and ``out_features`` a multiple of 256 (a
                       256-aligned linear that is not is refused, not left in A6W6)
 ``mxfp6_backend``     ``default`` (Turbo's built-in MXFP6 backend) | ``flydsl`` | ``aiter`` | ``flydsl_hybrid``: the
@@ -52,9 +55,17 @@ Torch-free, so the choices are validated (and a typo fails) before Primus-Turbo 
                       gather the MXFP6 / MXFP4 packs instead of the bf16 weight (``distributed/mx6_prequant_gather.py``). The
                       gathered packs are bit for bit those the forward packs from the bf16 weight (an eager run is bitwise the
                       same with and without the key; per-block ``torch.compile`` is equal to compile noise only). Needs ``linear: mxfp6`` with
-                      ``mxfp6_backward: mxfp4`` and ``mxfp6_backend: flydsl_hybrid`` (the two packs it carries), no
-                      ``eval_precision: bf16`` (the quantized weight has no bf16 copy), and, in ``primus_diffusion_parallel``,
+                      ``mxfp6_backward: mxfp4`` and ``mxfp6_backend: flydsl_hybrid`` (the two packs it carries; the A6W4
+                      forward, ``mxfp6_fprop_weight: mxfp4``, carries the forward and dgrad MXFP4 packs on ``default`` or
+                      ``flydsl``), no ``eval_precision: bf16`` (the quantized weight has no bf16 copy), and, in ``primus_diffusion_parallel``,
                       FSDP2 with ``bf16_all_gather: blocks`` or ``true``
+``mxfp6_prequant_gather_one_pass_copy_out``  true (default): the A6W4 FSDP2 gather (``mxfp6_fprop_weight: mxfp4``) hands FSDP2
+                      uint8 payloads that Primus-Turbo's one-pass all-gather output function copies out, installed after the
+                      FSDP wrapping (``distributed/mx6_prequant_gather.py``), and a weight needs shards of 32 rows instead of 64.
+                      The bytes are those of the bf16 payloads. A Turbo or torch with no way to install it keeps the bf16 payloads
+                      (and warns) when the key is left at its default, and refuses an explicit true; false keeps them everywhere.
+                      Refused unless ``mxfp6_prequant_gather: true`` and ``mxfp6_fprop_weight: mxfp4`` are on (an explicit value
+                      would be ignored)
 
 Capabilities a mode needs: ``fp8`` -> ``fp8``; ``mxfp8``, ``mxfp6`` and ``mxfp4`` -> ``mx``.
 
@@ -71,6 +82,12 @@ from typing import Dict, Optional, Tuple
 from primus.backends.diffusion.diffusers import options
 
 SECTION = "primus_diffusion_precision"
+#: the A6W4 FSDP2 gather's one-pass copy-out switch (a key of the ``mxfp6_prequant_gather`` family, default on): its name in the section, and
+#: the path ``options`` reads. The distributed modules import ``ONE_PASS_KEY``; this is its only definition.
+ONE_PASS_FIELD = "mxfp6_prequant_gather_one_pass_copy_out"
+ONE_PASS_KEY = f"{SECTION}.{ONE_PASS_FIELD}"
+#: read by name: the parallel section is not imported from here
+SHARDING_KEY = "primus_diffusion_parallel.sharding"
 options.declare(
     SECTION,
     "linear",
@@ -91,6 +108,7 @@ options.declare(
     "fprop_after_switch",
     "eval_precision",
     "mxfp6_prequant_gather",
+    ONE_PASS_FIELD,
 )
 
 _GRANULARITY_REFUSED = (
@@ -191,6 +209,7 @@ class Precision:
     fprop_after_switch: str = "fp8"
     eval_precision: str = "same"
     mxfp6_prequant_gather: bool = False
+    mxfp6_prequant_gather_one_pass_copy_out: bool = True
 
     @classmethod
     def from_options(cls) -> "Precision":
@@ -213,6 +232,7 @@ class Precision:
             fprop_after_switch=_choice("fprop_after_switch", "fp8", AFTER_SWITCH),
             eval_precision=_choice("eval_precision", "same", EVAL_PRECISIONS),
             mxfp6_prequant_gather=options.flag(f"{SECTION}.mxfp6_prequant_gather", False),
+            mxfp6_prequant_gather_one_pass_copy_out=options.flag(ONE_PASS_KEY, True),
         )
         p.validate_recipe()
         return p
@@ -243,6 +263,13 @@ class Precision:
             self._validate_a6w4()
         if self.mxfp6_prequant_gather:
             self._validate_prequant_gather()
+        if options.explicit(ONE_PASS_KEY) and not (
+            self.mxfp6_prequant_gather and self.mxfp6_fprop_weight == "mxfp4"
+        ):
+            raise ValueError(
+                f"{ONE_PASS_KEY} chooses the payload format of the A6W4 FSDP2 gather and would be ignored: it needs "
+                f"{SECTION}.mxfp6_prequant_gather: true and {SECTION}.mxfp6_fprop_weight: mxfp4"
+            )
         modes = self.modes_in_use()
         if self.mxfp4_gradient_sr and "mxfp6" in modes and not self._other_fp4_backward():
             raise ValueError(
@@ -309,10 +336,13 @@ class Precision:
                 f"{key} cannot be combined with {', '.join(fused)}: Turbo's fused MLP ops (mlp_fp6, mlp_proj_fp6) have "
                 "no A6W4 forward yet; turn those keys off"
             )
-        if self.mxfp6_prequant_gather:
+        # the one refusal of the A6W4 forward on zero1_flat (its buckets have no A6W4 kind, Turbo's A6W4 ops no main_grad)
+        if options.string(SHARDING_KEY, "zero3").lower() == "zero1_flat":
             raise ValueError(
-                f"{key} cannot be combined with {SECTION}.mxfp6_prequant_gather: the pre-quantized gather carries "
-                "A6W6 planes, and Turbo has no A6W4 plane format yet; turn mxfp6_prequant_gather off"
+                f"{key} with {SHARDING_KEY}: zero1_flat is not supported: the zero1_flat buckets have no A6W4 weight kind and "
+                "Turbo's A6W4 ops write no weight gradient into main_grad. Run the A6W4 forward on FSDP2 "
+                f"({SHARDING_KEY}: zero3 or zero2, with {SECTION}.mxfp6_prequant_gather: true), or "
+                f"{SECTION}.mxfp6_fprop_weight: mxfp6 on zero1_flat"
             )
 
     def _validate_prequant_gather(self) -> None:
@@ -329,7 +359,8 @@ class Precision:
                 f"{key} carries the MXFP4 dgrad pack of each weight: set {SECTION}.mxfp6_backward: mxfp4 (got "
                 f"{self.mxfp6_backward})"
             )
-        if self.mxfp6_backend != "flydsl_hybrid":
+        # the A6W4 forward is checked by ``_validate_a6w4`` (default or flydsl: its FlyDSL kernels read the A6W4 planes as they are)
+        if self.mxfp6_fprop_weight != "mxfp4" and self.mxfp6_backend != "flydsl_hybrid":
             raise ValueError(
                 f"{key} carries the tilescale layout, which only the FLYDSL_HYBRID GEMMs read: set "
                 f"{SECTION}.mxfp6_backend: flydsl_hybrid (got {self.mxfp6_backend})"

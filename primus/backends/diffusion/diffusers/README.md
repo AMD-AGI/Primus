@@ -811,6 +811,7 @@ primus_diffusion_precision:
   fprop_after_switch: fp8        # must equal mxfp4_backward (refused: a forward-only switch needs a tensorwise-fp8 or bf16 forward with an MXFP4 backward, which no Turbo op gives)
   eval_precision: same           # same | bf16: forward of the quantized linears in eval() mode
   mxfp6_prequant_gather: false   # mxfp6: gather the shards' MXFP6 / MXFP4 packs instead of the bf16 weight (see below)
+  mxfp6_prequant_gather_one_pass_copy_out: true  # A6W4 forward only: uint8 payloads and Turbo's one-pass all-gather copy-out, shards of 32 rows (see below)
 ```
 
 `groups` names come from the model's `precision_groups()` (FQN globs). Flux (`models/flux/quant.py`, unfused layout):
@@ -839,8 +840,8 @@ numerics are Turbo's `gemm_fp6`). The recipe's backward is MXFP4 on the same Had
 Primus-Turbo's `fprop_weight_format` field it sets: both may change.
 Refused at setup, naming the key, rather than run in another recipe: `mxfp6_backward` other than `mxfp4`; `mxfp6_backend` other than
 `default` / `flydsl` (the A6W4 GEMMs are FlyDSL kernels); `primus_diffusion_flux.fused_mlp`, `fused_single_mlp` and
-`fused_single_act_pack` (Turbo's `mlp_fp6` / `mlp_proj_fp6` have no A6W4 forward yet); `mxfp6_prequant_gather` (no A6W4 planes in the
-pre-quantized gather yet); no `mxfp6` linear; a Primus-Turbo whose `Float6QuantConfig` has no `fprop_weight_format` field (a feature
+`fused_single_act_pack` (Turbo's `mlp_fp6` / `mlp_proj_fp6` have no A6W4 forward yet); `primus_diffusion_parallel.sharding: zero1_flat`
+(the zero1_flat buckets have no A6W4 weight kind, and Turbo's A6W4 ops write no weight gradient into `main_grad`); no `mxfp6` linear; a Primus-Turbo whose `Float6QuantConfig` has no `fprop_weight_format` field (a feature
 check on the dataclass, never on the version number). Turbo's A6W4 operand rules need `in_features` (the forward's K) a multiple of 1024 and
 `out_features` a multiple of 256: a linear the MXFP6 recipe takes (256-aligned) but A6W4 cannot is refused with its name, not left in A6W6. All
 Flux block linears fit (K is 3072, 12288 or 15360). Every `mxfp6` linear gets the A6W4 forward, text stream included; a group in another
@@ -849,8 +850,8 @@ another value warns; the state of a default run is unchanged. The MLPerf disclos
 not only from the MXFP4 backward the key requires.
 
 What an A6W4 run does not have yet: the fused MLP keys (`fused_mlp`, `fused_single_mlp`, `fused_single_act_pack`), the keys that need
-them (`joint_single_stream` needs `fused_single_mlp`; `fused_gated_residual` and `fused_bias_colsum` need an MLP key) and
-`mxfp6_prequant_gather` are refused (above), so an A6W4 step runs the unfused forward and backward on every `mxfp6` linear. Its step
+them (`joint_single_stream` needs `fused_single_mlp`; `fused_gated_residual` and `fused_bias_colsum` need an MLP key) are
+refused (above), so an A6W4 step runs the unfused forward and backward on every `mxfp6` linear. Its step
 time is not comparable with a run that uses those keys; compare it with an A6W6 run that uses none of them. Memory: the A6W4 autograd
 function saves the bf16 weight for the backward (the A6W6 function saves its MXFP4 dgrad pack). With a bf16 parameter gather that is
 the live unsharded parameter and costs nothing; with float32 parameters and no bf16 gather, the bf16 copy made for the GEMM stays
@@ -870,9 +871,30 @@ it does not reproduce its tuned reduction kernels across graphs or across cold c
 independent of `all_gather_backend` (`rccl_sdma` or the RCCL kernels); `reshard_after_forward` is supported (the unsharded
 parameter is refilled in place).
 `distributed/mx6_prequant_gather.py` (the build hook, order 350) wraps the weights; `mx6_prequant_shard.py` is the FSDP2 extension
-tensor. Refused at setup: no `mxfp6` linear, `mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `flydsl_hybrid` (the
-tilescale layout, the only layout both packs share), `eval_precision: bf16` (there is no bf16 weight), FSDP not applied, and
-`parallel.bf16_all_gather: false`; also when no weight is eligible. A weight stays on the bf16 gather when it is frozen, wrapped
+tensor. With the A6W4 forward (`mxfp6_fprop_weight: mxfp4`) the linears take the A6W4 packs instead (`MXFP6A6W4ShardWeight`, Turbo's
+`A6W4ShardPacker`): each rank packs its `[N / world, K]` shard to the MXFP4 forward planes (the shards' planes concatenated are the full
+forward pack, which FSDP2's own gather produces) and to the MXFP4 dgrad slabs `[K, ns/4]` / `[K, ns/64]` (bf16 views of the bytes), which the
+hook returns as `torch.distributed.fsdp.experimental.AllGatherInput(dim=1)` records: FSDP2's copy-out concatenates them along dim 1 into the
+K-major dgrad pack, and the unsharded parameter is Turbo's `MXFP6A6W4PrequantizedWeight.gather` over the gathered bytes (`a6w4h16` planes,
+read in place). A torch without `AllGatherInput` gathers the slabs rank-major and Turbo regroups them into planes the weight owns (two
+copies, refilled after a reshard). The A6W4 weights pack one by one (no unit CUDA graph). A weight whose
+shard is not a multiple of 32 rows (whole MX blocks; 64 rows without the one-pass copy-out below: the bf16 payloads need an even number of scale-row
+bytes, which N = 3072 over 32 ranks does not give) or whose K is not a multiple of 1024 keeps the bf16 gather, and a Turbo without `A6W4ShardPacker` /
+`MXFP6A6W4PrequantizedWeight` / `mxfp6_a6w4_shard_unsupported` is refused at setup naming them; the backend needs no `flydsl_hybrid` (`default` or `flydsl`).
+`mxfp6_prequant_gather_one_pass_copy_out` (default true, A6W4 forward only: an explicit value without `mxfp6_prequant_gather: true` and
+`mxfp6_fprop_weight: mxfp4` is refused) hands FSDP2 uint8 payloads of those bytes, which Primus-Turbo's one-pass all-gather
+output function copies out in one pass over the data (torch's default copy-out makes two over the K-major slabs and copies uint8 payloads slower than the bf16
+ones), as native's A6W4 gather does. The `mxfp6_a6w4_copy_out` build hook (order 450, after the FSDP wrapping, FSDP2 and HSDP alike) installs it with Turbo's
+`install_a6w4_copy_out` on the param groups that hold A6W4 weights, from the YAML and with no environment variable; the shard rule is then 32 rows of the shard
+group (the last mesh dimension under HSDP). A Primus-Turbo without the function, or a torch whose FSDP2 takes no all-gather output function
+(`a6w4_copy_out_route()` is `none`), keeps the bf16 payloads, the 64-row rule and torch's copy-out when the key is left at its default, and a warning says so (the
+same config takes 32-row shards where the function installs); so does a function that cannot be installed on every A6W4 group, when every weight also takes the bf16
+payloads (else the build is refused, naming the key: set it false). A key set to `true` explicitly is refused in both cases instead of falling back. `false` keeps the bf16
+payloads everywhere. The bytes copied out are those of the bf16 payloads, so the numerics do not change; Turbo's function compares its bytes with torch's on the first
+gather of every layout and falls back, with a warning, on a mismatch.
+Refused at setup: no `mxfp6` linear, `mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `flydsl_hybrid` (the
+tilescale layout, the only layout both packs share; not for the A6W4 forward), `eval_precision: bf16` (there is no bf16 weight), FSDP not applied
+(single process, `sharding: ddp` / `zero1`), and `parallel.bf16_all_gather: false`; also when no weight is eligible. A weight stays on the bf16 gather when it is frozen, wrapped
 by tensor parallelism, or its out-features do not split into whole 32-row groups over the shard group (the log line says how many
 and why). A GEMM whose plan would need another pack (e.g. an MXFP4 dgrad that Turbo tiles other than 256 x 256 and runs in MXFP6)
 raises naming the pack. The sharded parameter keeps the bf16/fp32 master values (`state_dict` and the optimizer see a plain
