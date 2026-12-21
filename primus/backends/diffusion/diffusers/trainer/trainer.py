@@ -463,6 +463,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                         "primus_diffusion_flux.fused_attn_out_bias",
                         options.flag("primus_diffusion_flux.fused_attn_out_bias", False),
                     ),
+                    (
+                        "primus_diffusion_flux.fused_linear1",
+                        options.flag("primus_diffusion_flux.fused_linear1", False),
+                    ),
                 ):
                     if on:
                         raise ValueError(
@@ -489,6 +493,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             "primus_diffusion_flux.fused_bias_colsum",
             "primus_diffusion_flux.joint_single_stream",
             "primus_diffusion_flux.fused_attn_out_bias",
+            "primus_diffusion_flux.fused_linear1",
         ):
             if not options.flag(fused_key, False):  # read by name: no Flux import for other models
                 continue
@@ -518,6 +523,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             from primus.backends.diffusion.diffusers.models.flux import fused_ops
 
             fused_ops.check_glue_keys()
+        if options.flag(
+            "primus_diffusion_flux.fused_linear1", False
+        ):  # read by name: no Flux import otherwise
+            from primus.backends.diffusion.diffusers.models.flux import fused_linear1
+
+            fused_linear1.check_options()  # the keys it needs, the recipe it is wired for
         from primus.backends.diffusion.diffusers.data.synthetic import validate_for_run
 
         validate_for_run(args.sections["data"])  # the synthetic_latents shape, or a stray synthetic mapping

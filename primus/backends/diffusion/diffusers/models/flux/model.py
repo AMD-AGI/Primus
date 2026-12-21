@@ -45,6 +45,7 @@ from primus.backends.diffusion.diffusers.interface import (
 from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
 from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
 from primus.backends.diffusion.diffusers.models.flux import (
+    fused_linear1,
     fused_ops,
     fused_qkv,
     split_proj_out,
@@ -377,10 +378,15 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         return counts
 
     def export_splits(self):
-        """``{fused name: [(stock name, row offset, rows), ...]}`` while the projections are fused, else ``None``."""
+        """``{fused name: [(stock name, row offset, rows), ...]}`` while the projections are fused, else ``None``: the q/k/v
+        projections (``fused_qkv``) and, with ``fused_linear1``, each single block's ``linear1`` (its rows are the stock ``to_q`` /
+        ``to_k`` / ``to_v`` and ``proj_mlp``)."""
         if not getattr(self, "_primus_fused_qkv", False):
             return None
-        return fused_qkv.split_table(self)
+        table = fused_qkv.split_table(self)
+        if getattr(self, fused_linear1.MODEL_FLAG, False):
+            table.update(fused_linear1.split_table(self))
+        return table
 
     def export_merges(self):
         """``{stock name: (dim, [(live name, offset, size), ...])}`` while the single blocks' ``proj_out`` is split into two
@@ -392,10 +398,12 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
         return split_proj_out.merge_table(self)
 
     def has_stock_layout_changes(self) -> bool:
-        """Whether the live parameters differ from the stock diffusers ones (fused q/k/v, a split ``proj_out``): exports
-        and ``save_pretrained`` then go through :meth:`stock_state_dict`."""
+        """Whether the live parameters differ from the stock diffusers ones (fused q/k/v, a fused ``linear1``, a split
+        ``proj_out``): exports and ``save_pretrained`` then go through :meth:`stock_state_dict`."""
         return bool(
-            getattr(self, "_primus_fused_qkv", False) or getattr(self, "_primus_split_proj_out", False)
+            getattr(self, "_primus_fused_qkv", False)
+            or getattr(self, fused_linear1.MODEL_FLAG, False)
+            or getattr(self, "_primus_split_proj_out", False)
         )
 
     def stock_state_dict(self, state: Mapping[str, Any]) -> dict:
@@ -441,6 +449,10 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             )
         if getattr(self, "_primus_split_proj_out", False):
             state["flux_split_proj_out"] = True  # likewise
+        if getattr(self, "_primus_fused_linear1", False):
+            state["flux_fused_linear1"] = (
+                True  # likewise (to_qkv and proj_mlp are one linear1, proj_out is whole)
+            )
         return state
 
     def check_resume_state(self, saved) -> None:
@@ -452,6 +464,14 @@ class PrimusFluxTransformer(PrimusDiffusionModel, FluxTransformer2DModel):
             raise ValueError(
                 f"the checkpoint was written with primus_diffusion_flux.fused_qkv={str(was).lower()}, this run has "
                 f"{str(now).lower()}: set it to match (resume needs the same parameter names)"
+            )
+        was = bool(saved.get("flux_fused_linear1", False))
+        now = bool(getattr(self, "_primus_fused_linear1", False))
+        if was != now:
+            raise ValueError(
+                f"the checkpoint was written with primus_diffusion_flux.fused_linear1={str(was).lower()}, this run has "
+                f"{str(now).lower()}: set it to match (the key holds each single block's to_qkv and proj_mlp as one linear1 "
+                "parameter and keeps proj_out whole, so resume needs the same parameter names)"
             )
         was = bool(saved.get("flux_split_proj_out", False))
         now = bool(getattr(self, "_primus_split_proj_out", False))
