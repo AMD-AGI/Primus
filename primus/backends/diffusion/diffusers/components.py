@@ -34,7 +34,9 @@ CORE_PACKAGES = frozenset(
     {
         "data",
         "export",
+        "generate",
         "objectives",
+        "samplers",
     }
 )
 #: Component packages whose import failure is only a warning (declared optional, e.g. needs an extra). Empty today.
@@ -47,6 +49,18 @@ def _sources():
     return set(data_source._SOURCES)
 
 
+def _objectives():
+    from primus.backends.diffusion.diffusers.objectives import factory
+
+    return set(factory._OBJECTIVES)
+
+
+def _samplers():
+    from primus.backends.diffusion.diffusers.samplers import factory
+
+    return set(factory._SAMPLERS)
+
+
 def _export_options():
     from primus.backends.diffusion.diffusers import options
 
@@ -57,6 +71,8 @@ def _export_options():
 #: A register module that imports but registers nothing (an edit that dropped a call) is as bad as a missing one.
 REQUIRES = {
     "data": [("data sources", _sources, {"latents", "online"})],
+    "objectives": [("objective", _objectives, {"dpo"})],
+    "samplers": [("sampler", _samplers, {"flow_match"})],
     "export": [("options", _export_options, {"dtype"})],
 }
 
