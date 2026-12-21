@@ -658,7 +658,7 @@ def test_the_gated_residual_takes_the_whole_proj_outs_output_and_its_bias(fresh_
     residual = resid
     text_len = None if mode == "joint" else text
     out, fresh = fused_single_mlp.single_gated_outputs(
-        block, ops, gbr, x, attn, gate, residual, text_len, False, False, first, True
+        block, ops, gbr, x, attn, gate, residual, text_len, first=first, linear1=True
     )
     with torch.no_grad():
         act = torch.nn.functional.gelu(block.linear1(x)[..., QKV:], approximate="tanh")
@@ -751,7 +751,7 @@ def test_fp32_masters_under_bf16_autocast_give_the_ops_bf16_operands_and_the_gra
         autocast.setattr(torch, "get_autocast_dtype", lambda device=None: torch.bfloat16)
         first = fused_single_mlp._linear1_first(block, ops, x, False)
         assert first.pending is not None  # the op took the call
-        out = fused_single_mlp.single_mlp_out(block, ops, x, attn, gate, False, False, first, True)
+        out = fused_single_mlp.single_mlp_out(block, ops, x, attn, gate, first=first, linear1=True)
     assert fake.LINEAR_ACT_CALLS[-1]["dtype"] == torch.bfloat16 and len(fake.PROJ_PENDING_CALLS) == 1
     assert out.dtype == torch.bfloat16 and out.shape == x.shape
     out.float().pow(2).sum().backward()
@@ -791,3 +791,68 @@ def test_the_linear1_blocks_trace_under_fullgraph_per_block_compile(fresh_option
     assert_stock_close(model, grads_m, ref, grads_r, rtol=1e-4, atol=1e-6)
     run(model)
     assert len(graphs) == 2  # nothing compiles again
+
+
+# ---- the A6W4 forward ----------------------------------------------------------------------------------------------------------
+
+
+#: A6W4's operand rules need in-features a multiple of 1024: width 8 x 128 = 1024, MLP 4096, 2 single blocks
+A6W4_CFG = dict(
+    in_channels=64,
+    num_layers=1,
+    num_single_layers=2,
+    attention_head_dim=128,
+    num_attention_heads=8,
+    joint_attention_dim=256,
+    pooled_projection_dim=256,
+    axes_dims_rope=(16, 56, 56),
+    guidance_embeds=False,
+)
+A6W4 = {PREC: {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_fprop_weight": "mxfp4"}}
+
+
+def a6w4_flux(seed):
+    from primus.backends.diffusion.diffusers.models.flux.model import (
+        PrimusFluxTransformer,
+    )
+
+    torch.manual_seed(seed)
+    return PrimusFluxTransformer(**A6W4_CFG)
+
+
+@pytest.fixture
+def a6w4_l1_fake(monkeypatch):
+    """``l1_fake`` with a ``Float6QuantConfig`` that has ``fprop_weight_format`` (the A6W4 forward)."""
+    module = fw.install(monkeypatch, with_fprop_weight=True)
+    ops = sys.modules["primus_turbo.pytorch.ops"]
+    ops.dit_qk_norm_rope = RefOp()
+    fused_single_mlp.reset_calls()
+    return module
+
+
+def test_the_a6w4_forward_runs_linear1_on_the_whole_weight_without_main_grad_arguments(
+    fresh_options, a6w4_l1_fake
+):
+    """``fused_linear1`` with ``mxfp6_fprop_weight: mxfp4``: the op gets the one ``[3 * 1024 + 4096, 1024]`` weight, the A6W4 config
+    and no ``main_grad`` argument (the A6W4 ops write no weight gradient into ``main_grad``); the model equals the unfused A6W4 block
+    (``fused_single_mlp`` with ``proj_out`` whole) in output and every gradient."""
+    fake = a6w4_l1_fake
+    ref = build(a6w4_flux(seed=3), **A6W4, **BASE)
+    out_r, grads_r = run(ref)
+    fake.reset()
+    options.reset_for_tests()
+    model = build(a6w4_flux(seed=3), **A6W4, **ON)
+    out_m, grads_m = run(model)
+    assert len(fake.LINEAR_ACT_CALLS) == A6W4_CFG["num_single_layers"]
+    for call in fake.LINEAR_ACT_CALLS:
+        assert call["weight"] == (3 * 1024 + 4096, 1024) and call["bias"] == (4096,)
+        assert turbo.is_a6w4(call["config"])
+        assert (
+            call["fuse"] is None and call["wgrad_overwrite"] is None and call["bgrad_into_main_grad"] is True
+        )
+    assert len(fake.PROJ_PENDING_CALLS) == A6W4_CFG["num_single_layers"]
+    for call in fake.PROJ_PENDING_CALLS:  # proj_out whole, one GEMM over [attention | activation]
+        assert call["w_o"] == (1024, 1024 + 4096) and call["fuse"] is None and call["wgrad_overwrite"] is None
+        assert turbo.is_a6w4(call["config"])
+    torch.testing.assert_close(out_m, out_r, rtol=1e-4, atol=1e-5)
+    assert_stock_close(model, grads_m, ref, grads_r)

@@ -41,7 +41,7 @@ def weight_in(linear, dtype):
 
     A pre-quantized weight (``mxfp6_prequant_gather`` with the A6W4 forward: ``linear.prequantized_weights`` names its class) is passed as
     the object it is, with no cast and no bf16 copy: it holds the packs of the gathered weight, which Turbo's ``gemm_fp6``, ``mlp_fp6``,
-    ``mlp_proj_fp6`` read in place (a cast to another dtype is not defined on it).
+    ``mlp_proj_fp6`` and ``linear_act_fp6`` read in place (a cast to another dtype is not defined on it).
     """
     weight = linear.weight
     prequantized = getattr(linear, "prequantized_weights", ())

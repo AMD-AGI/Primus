@@ -449,10 +449,12 @@ activation, fewer rows than `min_tokens`, `eval_bf16`) is one call of `linear1` 
 exports and `save_pretrained` write the stock names back (`PrimusFluxTransformer.export_splits` maps the rows of `linear1` to `to_q`, `to_k`, `to_v` and `proj_mlp`), and a DCP
 resume across the key is refused (`check_resume_state` names it). The weights are built from the ones the model already holds, which the init draws on the fused
 shapes in native's order, so a `linear1` holds the values native's would. The key is recipe-neutral like `fused_mlp` and `fused_single_mlp`: the precision config
-alone picks the recipe, and no sharding is refused, since `linear1` is one parameter; the key needs `mxfp6_backend: flydsl_hybrid`, as `fused_single_act_pack` does. It composes with `mxfp6_prequant_gather` (the weight is the one pre-quantized weight a `Float6Linear`
-holds). The call-site arguments of every fused op that write a weight gradient into `main_grad` are in `quantization/wgrad_args.py`; nothing in this change sets the flag they read
-(`flat_fused_wgrad` does, in a later change), so here the call passes none, as a recipe without a weight gradient into `main_grad` (A6W4, a later change) does later. It refuses, as the other fused keys do, LoRA and tensor / pipeline /
-context parallelism, a missing `fused_single_mlp`, `fused_qkv`, `fused_qk_norm_rope`, `linear: mxfp6` or `mxfp6_backend: flydsl_hybrid`, a to_qkv that is not an MXFP6 `Float6Linear` of
+alone picks the recipe, and no sharding is refused, since `linear1` is one parameter; the A6W6 recipe needs `mxfp6_backend: flydsl_hybrid`, as `fused_single_act_pack` does (the A6W4 recipe has no `flydsl_hybrid` backend and runs on `default` or `flydsl`). It composes with `mxfp6_prequant_gather` (the weight is the one pre-quantized weight a `Float6Linear`
+holds: with the A6W4 forward, an A6W4 shard weight under FSDP2, one more `Float6Linear` of the wrap unit). The call-site arguments of every fused op that write a weight gradient into `main_grad` are in `quantization/wgrad_args.py`; nothing in this change sets the flag they read
+(`flat_fused_wgrad` does, in a later change), so here the call passes none; the A6W4 recipe has no weight gradient into `main_grad` and passes none either. The A6W4 forward runs Turbo's A6W4 branch of `linear_act_fp6`
+(the bias in the GEMM epilogue, padded from the MLP's `[F]` to `[N]` by Turbo); it is refused with `fprop_switch_step`, which switches to an FP8 forward the fused ops do not follow
+(see "A6W4 forward switch to FP8"). It refuses, as the other fused keys do, LoRA and tensor / pipeline /
+context parallelism, a missing `fused_single_mlp`, `fused_qkv`, `fused_qk_norm_rope` or `linear: mxfp6`, `mxfp6_backend` other than `flydsl_hybrid` with the A6W6 recipe, a to_qkv that is not an MXFP6 `Float6Linear` of
 `proj_mlp`'s config, and a Primus-Turbo without `linear_act_fp6`. It composes with `fused_single_act_pack`, `fused_gated_residual`, `fused_bias_colsum` (passed to
 the producer), `joint_single_stream` and `fused_ln_modulate_bwd` (the block's modulated stream has one consumer then,
 so it is handed over as one alias, not as `ln_modulate_split`'s two; the residual halves belong to the split, so the residual stays one joined tensor
@@ -1056,7 +1058,7 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
 | `fprop_switch_scaling` without an A6W4 forward | option validation | the key would be ignored |
 | `fprop_switch_step` with neither an `mxfp4` linear nor the A6W4 forward | option validation | nothing to switch |
 | `fprop_after_switch: bf16` with the A6W4 forward | option validation | no bf16 forward with an MXFP4 backward exists; use `fp8` |
-| `fprop_switch_step` with the A6W4 forward and `primus_diffusion_flux.fused_mlp` or `fused_single_mlp` | option validation | the fused ops run the A6W4 recipe only and do not follow the switch to FP8; turn the keys off, or leave the switch off |
+| `fprop_switch_step` with the A6W4 forward and `primus_diffusion_flux.fused_mlp`, `fused_single_mlp` or `fused_linear1` | option validation | the fused ops run the A6W4 recipe only and do not follow the switch to FP8; turn the keys off, or leave the switch off |
 | `mxfp6_prequant_gather: true` | option validation | the gather carries the A6W4 packs of the weight and the FP8 forward casts the bf16 weight; there is no FP8 gather, before or after the switch |
 | an A6W4 rule broken (`mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `default` / `flydsl`, a linear Turbo cannot tile) | option validation, model build | the switch starts from the A6W4 recipe, see above |
 | `parallel.sharding` other than `zero3` / `zero2` | setup | the scale states are per rank; the replicated layouts have not run them |

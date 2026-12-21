@@ -98,7 +98,11 @@ ONE_PASS_KEY = f"{SECTION}.{ONE_PASS_FIELD}"
 #: read by name: the parallel section is not imported from here
 SHARDING_KEY = "primus_diffusion_parallel.sharding"
 #: the Flux fused-op keys (read by name: the Flux section is not imported from here), refused with the A6W4 FP8 switch
-FUSED_OP_KEYS = ("primus_diffusion_flux.fused_mlp", "primus_diffusion_flux.fused_single_mlp")
+FUSED_OP_KEYS = (
+    "primus_diffusion_flux.fused_mlp",
+    "primus_diffusion_flux.fused_single_mlp",
+    "primus_diffusion_flux.fused_linear1",
+)
 options.declare(
     SECTION,
     "linear",
