@@ -198,12 +198,14 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         )
 
         sharding = sharding_from_options()
+        fp8_attention = options.string("primus_diffusion_attention.backend", "sdpa") == "fp8"
         facts = perf_policy.Facts(
             fsdp=self._world_size() > 1 and sharding in FSDP_SHARDINGS,
             sharding=sharding if self._world_size() > 1 else "zero3",
             cp=int(args.sections["parallelism"].get("sp_size", 1) or 1),
-            quantized=precision != "bf16"
-            or options.string("primus_diffusion_attention.backend", "sdpa") == "fp8",
+            quantized=precision != "bf16" or fp8_attention,
+            quant_modes=perf_policy.quant_modes_from_options(),
+            fp8_attention=fp8_attention,
             has_wrap_units=hasattr(registration.primus_cls, "fsdp_wrap_units"),
             spike_skip=(lambda c: c.spike_factor > 0 and c.spike_action == "skip")(
                 resilience_config.ResilienceConfig.from_options()

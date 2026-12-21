@@ -448,6 +448,7 @@ def test_peak_dtype_follows_the_precision_option():
     assert F.precision_peak_dtype("mxfp8") == "fp8" and F.precision_peak_dtype("fp8") == "fp8"
     assert F.precision_peak_dtype("mxfp4") == "fp4" and F.precision_peak_dtype(None) == "bf16"
     assert F.precision_peak_dtype("bf16") == "bf16"
+    assert F.precision_peak_dtype("mxfp6") == "fp6"
 
 
 def test_peak_is_chosen_from_precision_unless_overridden(fresh_options, monkeypatch):

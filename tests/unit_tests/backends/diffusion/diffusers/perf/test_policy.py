@@ -124,6 +124,103 @@ def test_compile_default_is_pinned_off_when_quantized_but_explicit_true_is_honou
     assert pp.resolve(pp.Facts(fsdp=True), {}).items[pp.K_COMPILE].value is True  # bf16 unchanged
 
 
+MXFP6 = pp.Facts(fsdp=True, quantized=True, quant_modes=("mxfp6",))
+
+
+def test_compile_default_is_on_for_an_mxfp6_linear():
+    """A Flux run with the MXFP6 linear (every block compiled, no recompile, no graph break) is the compile evidence for mxfp6."""
+    assert pp.COMPILE_EVIDENCE_MODES == {"mxfp6"}
+    load(primus_diffusion_perf={"policy": "performance"})
+    item = pp.resolve(MXFP6, {}).items[pp.K_COMPILE]
+    assert item.value is True and item.source == "policy" and not item.note
+    pp.apply(pp.resolve(MXFP6, {}))
+    assert options.get(pp.K_COMPILE) is True and not options.explicit(pp.K_COMPILE)  # injected, not explicit
+    # the explicit key keeps working and keeps its source
+    load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_compile={"enable": True})
+    assert pp.resolve(MXFP6, {}).items[pp.K_COMPILE].source == "explicit"
+    # an explicit false is honoured too
+    load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_compile={"enable": False})
+    assert pp.resolve(MXFP6, {}).items[pp.K_COMPILE].value is False
+
+
+def test_conservative_stays_off_for_an_mxfp6_linear():
+    load(primus_diffusion_perf={"policy": "conservative"})
+    assert pp.resolve(MXFP6, {}).items[pp.K_COMPILE].value is False
+    load()
+    assert pp.resolve(MXFP6, {}).items[pp.K_COMPILE].value is False
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [("fp8",), ("mxfp8",), ("mxfp4",), ("mxfp6", "mxfp4"), ("mxfp6", "fp8"), ("mxfp6", "mxfp8"), ("mxfp66",)],
+    ids=lambda m: "+".join(m),
+)
+def test_compile_default_stays_pinned_off_for_the_other_quantized_modes(modes):
+    """No compile run exists on this backend for fp8 / mxfp8 / mxfp4 (nor for mxfp6 mixed with one of them through
+    ``groups``, nor for an unknown mode): the pin stays, with the modes in the reason."""
+    load(primus_diffusion_perf={"policy": "performance"})
+    item = pp.resolve(pp.Facts(fsdp=True, quantized=True, quant_modes=modes), {}).items[pp.K_COMPILE]
+    assert item.value is False and item.source == "pinned" and "quantized" in item.note
+    assert str(list(modes)) in item.note and "mxfp6" in item.note
+    load(primus_diffusion_perf={"policy": "performance"}, primus_diffusion_compile={"enable": True})
+    assert pp.resolve(pp.Facts(fsdp=True, quantized=True, quant_modes=modes), {}).value(pp.K_COMPILE) is True
+
+
+def test_compile_default_stays_pinned_off_for_fp8_attention_with_mxfp6():
+    load(primus_diffusion_perf={"policy": "performance"})
+    facts = pp.Facts(fsdp=True, quantized=True, quant_modes=("mxfp6",), fp8_attention=True)
+    item = pp.resolve(facts, {}).items[pp.K_COMPILE]
+    assert item.value is False and item.source == "pinned" and "fp8 attention" in item.note
+    # fp8 attention alone (no linear mode) is pinned as before
+    item = pp.resolve(pp.Facts(fsdp=True, quantized=True, fp8_attention=True), {}).items[pp.K_COMPILE]
+    assert item.value is False and item.source == "pinned"
+
+
+def test_the_other_compile_pins_still_apply_to_an_mxfp6_linear():
+    load(primus_diffusion_perf={"policy": "performance"})
+    for facts, why in (
+        (pp.Facts(fsdp=True, quantized=True, quant_modes=("mxfp6",), cp=2), "sp_size 2"),
+        (pp.Facts(fsdp=True, quantized=True, quant_modes=("mxfp6",), sharding="ddp"), "ddp"),
+        (
+            pp.Facts(fsdp=True, quantized=True, quant_modes=("mxfp6",), has_wrap_units=False),
+            "fsdp_wrap_units",
+        ),
+        (pp.Facts(fsdp=False, quantized=True, quant_modes=("mxfp6",)), "single process"),
+    ):
+        item = pp.resolve(facts, {}).items[pp.K_COMPILE]
+        assert item.value is False and item.source == "pinned" and why in item.note
+
+
+def test_the_bf16_gather_pin_is_unchanged_for_an_mxfp6_linear():
+    """Only the compile pin moved: a quantized linear still pins the bf16 gather (a run sets it explicitly)."""
+    load(primus_diffusion_perf={"policy": "performance"})
+    item = pp.resolve(MXFP6, {}).items[pp.K_BF16]
+    assert item.value == "off" and item.source == "pinned" and "quantized" in item.note
+
+
+@pytest.mark.parametrize(
+    "precision,want",
+    [
+        ({}, ()),
+        ({"linear": "bf16"}, ()),
+        ({"linear": "MXFP6"}, ("mxfp6",)),
+        ({"linear": "mxfp6", "groups": {"qkv": "mxfp6", "text": "bf16"}}, ("mxfp6",)),
+        ({"linear": "mxfp6", "groups": {"qkv": "mxfp4", "text": "bf16"}}, ("mxfp6", "mxfp4")),
+        ({"linear": "fp8", "groups": {"a": "mxfp6"}}, ("fp8", "mxfp6")),
+    ],
+)
+def test_quant_modes_are_read_from_linear_and_groups(precision, want):
+    load(primus_diffusion_precision=precision) if precision else load()
+    assert pp.quant_modes_from_options() == want
+
+
+def test_compile_default_is_still_pinned_off_when_quantized_and_the_modes_are_unknown():
+    """A caller that sets ``quantized`` without the modes (the pre-existing signature) keeps the old pin."""
+    load(primus_diffusion_perf={"policy": "performance"})
+    assert not pp.Facts(fsdp=True, quantized=True).compile_evidence
+    assert pp.Facts(fsdp=True, quantized=True, quant_modes=("mxfp6",)).compile_evidence
+
+
 def test_explicit_compile_with_keep_ffn_up_is_still_refused():
     load(
         primus_diffusion_perf={"policy": "performance"},

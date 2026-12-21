@@ -303,3 +303,38 @@ def test_keep_ffn_up_with_the_performance_preset_pins_compile_off_without_refusa
     assert t.engine.perf_record["values"][pp.K_COMPILE] is False
     assert pp.K_COMPILE in t.engine.perf_record["pinned"]
     assert len(t.loop.history) == 6
+
+
+def test_the_trainer_hands_the_precision_modes_to_the_policy(
+    tmp_path, fresh_options, tiny_source, monkeypatch
+):
+    """``Facts`` carries the linear modes (``linear`` and the ``groups`` modes) and the fp8 attention flag, which the
+    compile default reads: mxfp6 alone is evidence, anything else keeps the pin."""
+    from primus.backends.diffusion.diffusers import components, models
+
+    seen = []
+    real = pp.resolve
+    monkeypatch.setattr(
+        trainer_mod.perf_policy,
+        "resolve",
+        lambda facts, sections: seen.append(facts) or real(facts, sections),
+    )
+    for precision, attention, modes, fp8_attention, evidence in (
+        ({}, {}, (), False, False),
+        ({"linear": "mxfp6"}, {}, ("mxfp6",), False, True),
+        ({"linear": "mxfp6", "groups": {"x": "mxfp4"}}, {}, ("mxfp6", "mxfp4"), False, False),
+        ({"linear": "mxfp6"}, {"backend": "fp8"}, ("mxfp6",), True, False),
+    ):
+        extra = {"primus_diffusion_perf": {"policy": "performance"}}
+        if precision:
+            extra["primus_diffusion_precision"] = precision
+        if attention:
+            extra["primus_diffusion_attention"] = attention
+        args = _args(tmp_path, **extra)
+        models.load_all()
+        components.load_all()
+        _trainer(args)._resolve_perf_policy(args)
+        facts = seen[-1]
+        assert (facts.quant_modes, facts.fp8_attention) == (modes, fp8_attention)
+        assert facts.quantized == bool(modes or fp8_attention)
+        assert facts.compile_evidence is evidence

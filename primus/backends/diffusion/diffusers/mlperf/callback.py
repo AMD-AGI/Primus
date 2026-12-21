@@ -182,6 +182,7 @@ class MLPerfCallback(BaseStepCallback):
             # rank the mode stays in the options but is inert (nothing is gathered), so the fp32 params are the comm dtype.
             fsdp_options.bf16_gather_mode_from_options() != "off" and bool(trainer.engine._is_fsdp()),
             param_dtype,
+            Precision.from_options().mxfp6_backward,
         )
 
     def _check_run(self, trainer: Any, cfg: MlperfConfig) -> None:
