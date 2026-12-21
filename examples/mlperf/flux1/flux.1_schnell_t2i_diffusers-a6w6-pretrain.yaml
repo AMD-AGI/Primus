@@ -1,0 +1,139 @@
+# FLUX.1-schnell MLPerf recipe "A6W6" on the diffusers path of the diffusion backend (model: flux.1_schnell_diffusers.yaml).
+# It follows the Primus Megatron backend's 4-node FLUX.1 MLPerf v6.1 submission (global batch 1024, lr 2.5e-4 after 800 warm-up
+# steps, MXFP6 forward, MXFP4 backward). The recipe of the native submission is flux.1_schnell_t2i-pretrain.yaml.
+#
+# Recipe:  MXFP6 forward (E2M3 x E2M3, 32-point Hadamard on both operands), MXFP4 backward (round to nearest, no stochastic
+#          rounding), bf16 attention / norms / embedders / AdaLN. `zero1_flat` (DDP with a distributed optimizer: fp32 master
+#          weights, bf16 flat gradients and reduce), weights gathered pre-quantized, the Flux fused ops, `fused_linear1`,
+#          device lookahead, a sync-free step boundary and torch.compile per block.
+# Difference from the Megatron submission: it runs the text stream of the joint blocks (MLP fc1 / fc2 and the attention
+#          out-projection) in MXFP4 until step 7325 and then in MXFP6; here every linear is MXFP6 throughout.
+# Nodes:   config_MI355X_{1,4}x8x32_diffusers_a6w6.sh. The values below are the 4-node ones (the Megatron submission's). One node is
+#          8 GPUs x local batch 32 x gradient accumulation 1 = global batch 256 with lr 2e-4 and warm-up 1600: the MLPerf Flux
+#          reference table has no row for global batch 256, so these two values (the global-batch-512 row's) are not RCP-anchored.
+# Attention: `flash` (Primus-Turbo flash_attn_func on aiter FMHA v3, the "a16" kernels), the Megatron submission's kernel.
+#
+# Status: this recipe has not run on a GPU yet, and `zero1_flat` has not run on more than one node.
+#
+# No checkpoint is written: training.output_dir is unset (MLPerf mode saves nothing).
+
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:flux.1_schnell_t2i_diffusers-a6w6-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    model: flux.1_schnell_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:20000}  # a cap: the run stops at the target loss
+        gradient_accumulation_steps: ${GRADIENT_ACCUMULATION_STEPS:1}
+        save_steps: 0
+        seed: ${SEED:10007}
+
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: flux_precomputed
+        path: ${DATASET_PATH:}
+
+      # device_lookahead copies the next batch to the device before the optimizer step.
+      primus_diffusion_data:
+        batch_size: ${LOCAL_BATCH_SIZE:32}
+        sharding: contiguous
+        device_lookahead: true
+        eval_path: ${EVAL_DATASET_PATH:}
+        empty_encodings_path: ${EMPTY_ENCODINGS_PATH:}
+        prompt_dropout: ${PROMPT_DROPOUT_PROB:0.1}
+        mlperf_counts: true
+
+      # Adam, constant lr after the warm-up, weight decay 0.1, betas 0.9 / 0.95, eps 1e-8, gradient clip 1.0.
+      optimizer:
+        lr: ${LR:2.5e-4}
+        weight_decay: 0.1
+        betas: [0.9, 0.95]
+
+      lr_scheduler:
+        type: linear_warmup
+        warmup_steps: ${WARMUP_STEPS:800}
+
+      parallelism:
+        sp_size: 1
+
+      primus_diffusion_objective:
+        name: flux_mlperf
+
+      primus_diffusion_attention:
+        backend: flash
+
+      primus_diffusion_perf:
+        policy: performance
+        sync_free: true
+
+      # The two Inductor settings are the environment variables TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=1 and
+      # TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE=1 as compile options.
+      primus_diffusion_compile:
+        enable: true
+        options:
+          combo_kernels: true
+          coordinate_descent_tuning: true
+          max_autotune_pointwise: true
+
+      primus_diffusion_parallel:
+        sharding: zero1_flat
+        flat_small_grad_bytes: 1048576
+        flat_fused_wgrad: true
+        flat_optimizer: fused
+        param_dtype: float32  # fp32 master weights, bf16 compute
+        activation_checkpointing: false
+        reduce_dtype: bfloat16
+        all_gather_backend: rccl_sdma  # the parameter all-gather on the copy engines (performance only)
+        sdma_modules:
+          - single_transformer_blocks
+          - transformer_blocks
+
+      primus_diffusion_precision:
+        linear: mxfp6
+        mxfp6_backward: mxfp4
+        mxfp6_backend: flydsl_hybrid
+        mxfp6_prequant_gather: true  # the flat gather carries the quantized weight planes
+
+      primus_diffusion_flux:
+        fused_qkv: true
+        fused_adaln_dual: true
+        fused_qk_norm_rope: true
+        fused_qk_norm_rope_tables: bfloat16
+        fused_mlp: true
+        fused_single_mlp: true
+        fused_single_act_pack: true
+        fused_gated_residual: true
+        fused_bias_colsum: true
+        joint_single_stream: true
+        fused_ln_modulate_bwd: true
+        fused_attn_out_bias: true
+        noise_ahead: true
+        fused_linear1: true
+
+      primus_diffusion_mlperf:
+        enable: true
+        clear_caches: ${MLPERF_CACHE_CLEARED:false}
+        config_filename: ${MLLOG_CONFIG_FILENAME:config_MI355X_4x8x32_diffusers_a6w6.sh}
+        output_file: ${MLLOG_OUTPUT_FILE:/results/mlperf_logging.out}
+        target_eval_loss: ${TARGET_ACCURACY:0.586}
+        eval_interval_samples: ${VAL_CHECK_INTERVAL:262144}
+        eval_batch_size: ${EVAL_BATCH_SIZE:32}
+        warmup_train_steps: ${MLPERF_WARMUP_TRAIN_STEPS:2}
+        warmup_val_steps: ${MLPERF_WARMUP_VALIDATION_STEPS:2}
+        submission_division: closed
+        submission_org: ${MLLOG_SUBMISSION_ORG:AMD}
+        submission_platform: ${MLLOG_SUBMISSION_PLATFORM:MI355X}
+        submission_status: onprem
