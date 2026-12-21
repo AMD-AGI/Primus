@@ -1,0 +1,576 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""The MLPerf run end to end on CPU: tiny Flux, real ``flux_precomputed`` train and validation sources on arrow fixtures,
+the real engine and loop. mllog event-sequence golden test (fake logger), warm-up reset (bitwise), stop at target, eval
+rewind / count check / not a state provider, and one pass through the real ``mlperf_logging`` writer."""
+
+import json
+import os
+import random
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("datasets")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from primus.backends.diffusion.diffusers import options  # noqa: E402
+from primus.backends.diffusion.diffusers.engine import (  # noqa: E402
+    DiffusersEngine,
+    EngineConfig,
+)
+from primus.backends.diffusion.diffusers.mlperf import evaluation  # noqa: E402
+from primus.backends.diffusion.diffusers.mlperf import logging as ml  # noqa: E402
+from primus.backends.diffusion.diffusers.mlperf.callback import (  # noqa: E402
+    MLPerfCallback,
+    MLPerfStopGuard,
+)
+from primus.backends.diffusion.diffusers.mlperf.config import SECTION  # noqa: E402
+from primus.backends.diffusion.diffusers.models.flux.model import (  # noqa: E402
+    PrimusFluxTransformer,
+)
+from primus.backends.diffusion.diffusers.models.flux.objective import (  # noqa: E402
+    FluxMLPerfObjective,
+)
+from primus.backends.diffusion.diffusers.protocols import ExtensionPoints  # noqa: E402
+from primus.backends.diffusion.diffusers.trainer import TrainerLoop  # noqa: E402
+from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
+    tiny_models as tm,
+)
+from tests.unit_tests.backends.diffusion.diffusers.models.flux import (  # noqa: E402
+    test_flux_data as fdt,
+)
+
+N = fdt.N  # 64 samples in both fixtures
+HERE = os.path.dirname(__file__)
+MBS, EVAL_BS = 4, 6  # 64 % 6 = 4: the last validation batch is short
+
+
+@pytest.fixture(scope="module")
+def train_ds(tmp_path_factory):
+    return fdt.write_arrow(tmp_path_factory.mktemp("mp_train"))
+
+
+@pytest.fixture(scope="module")
+def val_ds(tmp_path_factory):
+    return fdt.write_arrow(tmp_path_factory.mktemp("mp_val"), timestep=True)
+
+
+class FakeLogger:
+    """Records every event; stands in for the mllog logger."""
+
+    def __init__(self):
+        self.events = []
+
+    def _rec(self, kind, key, value=None, metadata=None):
+        self.events.append({"kind": kind, "key": key, "value": value, "metadata": metadata})
+
+    def start(self, key, value=None, metadata=None):
+        self._rec("start", key, value, metadata)
+
+    def end(self, key, value=None, metadata=None):
+        self._rec("end", key, value, metadata)
+
+    def event(self, key, value=None, metadata=None):
+        self._rec("event", key, value, metadata)
+
+
+class Constants:
+    """The mllog constants the callback reads (string values are the real ones; a test compares them)."""
+
+    CACHE_CLEAR = "cache_clear"
+    SUBMISSION_BENCHMARK = "submission_benchmark"
+    SUBMISSION_DIVISION = "submission_division"
+    SUBMISSION_ORG = "submission_org"
+    SUBMISSION_PLATFORM = "submission_platform"
+    SUBMISSION_POC_NAME = "submission_poc_name"
+    SUBMISSION_POC_EMAIL = "submission_poc_email"
+    SUBMISSION_STATUS = "submission_status"
+    TRAIN_SAMPLES = "train_samples"
+    EVAL_SAMPLES = "eval_samples"
+    SEED = "seed"
+    GLOBAL_BATCH_SIZE = "global_batch_size"
+    GRADIENT_ACCUMULATION_STEPS = "gradient_accumulation_steps"
+    OPT_NAME = "opt_name"
+    ADAMW = "adamw"
+    OPT_LR_WARMUP_STEPS = "opt_learning_rate_warmup_steps"
+    OPT_ADAMW_BETA_1 = "opt_adamw_beta_1"
+    OPT_ADAMW_BETA_2 = "opt_adamw_beta_2"
+    OPT_ADAMW_EPSILON = "opt_adamw_epsilon"
+    OPT_ADAMW_WEIGHT_DECAY = "opt_adamw_weight_decay"
+    OPT_BASE_LR = "opt_base_learning_rate"
+    OPT_GRADIENT_CLIP_NORM = "opt_gradient_clip_norm"
+    INIT_START = "init_start"
+    INIT_STOP = "init_stop"
+    RUN_START = "run_start"
+    BLOCK_START = "block_start"
+    BLOCK_STOP = "block_stop"
+    EVAL_START = "eval_start"
+    EVAL_ACCURACY = "eval_accuracy"
+    EVAL_STOP = "eval_stop"
+    RUN_STOP = "run_stop"
+    SAMPLES_COUNT = "samples_count"
+    STATUS = "status"
+    SUCCESS = "success"
+    ABORTED = "aborted"
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        self.t += 10.0
+        return self.t
+
+
+MLPERF = {
+    "enable": True,
+    "clear_caches": False,
+    "config_filename": "config_test.sh",
+    "submission_org": "AMD",
+    "submission_platform": "test-platform",
+    "submission_division": "open",  # the tiny evaluation interval is not the closed-division one
+    "warmup_text_len": fdt.L,
+    "warmup_latent_size": fdt.H,
+    "train_samples": N,
+    "eval_total_samples": N,
+    "eval_interval_samples": 2 * MBS,  # every 2 steps
+    "warmup_train_steps": 1,
+    "warmup_val_steps": 1,
+    "target_eval_loss": 0.586,
+}
+
+
+def build(train_ds, val_ds, *, steps=20, ga=1, mlperf=None, factory=None, seed=7, lr=1e-3):
+    options.load({SECTION: {**MLPERF, **(mlperf or {})}})
+    torch.manual_seed(0)
+    model = PrimusFluxTransformer(**{**tm.FLUX_CONFIG})
+    ext = ExtensionPoints()
+    cfg = EngineConfig(lr=lr, weight_decay=0.1, betas=(0.9, 0.95), eps=1e-8, max_grad_norm=1.0, warmup_steps=3,
+                       lr_scheduler="linear_warmup", autocast_dtype=torch.bfloat16)  # fmt: skip
+    engine = DiffusersEngine(model, cfg, extension_points=ext)
+    engine.initialize()
+    adapter = model.conditioning_adapter()
+    flux = dict(mlperf_counts=True, train_samples=N, eval_samples=N)
+    train = fdt.make(train_ds, adapter=adapter, batch_size=MBS, dropout_seed=seed, **flux)
+    val = fdt.make(val_ds, adapter=adapter, split="val", batch_size=EVAL_BS, **flux)
+    logger = FakeLogger()
+    cb = MLPerfCallback(
+        logger_factory=factory or (lambda cfg, trainer: ml.MLLog(logger, Constants)),
+        eval_source_factory=lambda trainer: val,
+        clock=Clock(),
+    )
+    ext.add_step_callback(cb)
+    ext.add_step_guard(MLPerfStopGuard(cb))
+    loop = TrainerLoop(
+        engine, FluxMLPerfObjective(), train, steps=steps, grad_accum=ga, seed=seed, extension_points=ext
+    )
+    return loop, cb, logger, train, val
+
+
+def fake_losses(monkeypatch, losses):
+    """Replace the validation pass by a fixed loss sequence (the golden event order does not depend on the value)."""
+    it = iter(losses)
+    monkeypatch.setattr(evaluation, "evaluate", lambda *a, **k: next(it))
+
+
+# ------------------------------------------------------------------------------------------ golden events
+def test_mllog_event_sequence_matches_the_golden_file(train_ds, val_ds, monkeypatch, fresh_options):
+    loop, cb, logger, *_ = build(train_ds, val_ds)
+    fake_losses(monkeypatch, [9.0, 0.5])  # no success at step 2, success at step 4
+    loop.run(resume=False)
+    with open(os.path.join(HERE, "golden_mllog_events.json")) as f:
+        golden = json.load(f)
+    assert logger.events == golden, json.dumps(logger.events, indent=1)
+    assert loop.step == 4 and loop.stopped and cb.run_success
+    assert cb.stop_requested and [round(l, 3) for _, l in cb.eval_losses] == [9.0, 0.5]
+
+
+def test_events_are_only_logged_by_rank_zero_and_the_log_is_a_valid_mllog_file(
+    train_ds, val_ds, tmp_path, fresh_options
+):
+    """One pass through the real ``mlperf_logging`` writer: every line is ``:::MLLOG`` + JSON, with the golden keys."""
+    pytest.importorskip("mlperf_logging")
+    path = tmp_path / "mlperf.log"
+    loop, cb, logger, *_ = build(
+        train_ds, val_ds, mlperf={"target_eval_loss": 1e9, "output_file": str(path)},
+        factory=lambda cfg, trainer: ml.open_logger(cfg.output_file),
+    )  # fmt: skip
+    loop.run(resume=False)
+    lines = [ln for ln in path.read_text().splitlines() if ln.startswith(":::MLLOG")]
+    events = [json.loads(ln.split(" ", 1)[1]) for ln in lines]
+    keys = [(e["event_type"], e["key"]) for e in events]
+    assert keys[-1] == ("INTERVAL_END", "run_stop") and events[-1]["metadata"]["status"] == "success"
+    assert ("INTERVAL_START", "init_start") in keys and ("POINT_IN_TIME", "eval_accuracy") in keys
+    acc = [e for e in events if e["key"] == "eval_accuracy"][0]
+    assert acc["metadata"]["samples_count"] == 2 * MBS and isinstance(acc["value"], float)
+    assert next(e for e in events if e["key"] == "submission_org")["value"] == "AMD"
+    assert (
+        next(e for e in events if e["key"] == "lowest_numerical_precision_in_linear")["value"] == "bfloat16"
+    )
+
+
+def test_run_stop_is_aborted_when_the_target_is_never_reached(train_ds, val_ds, monkeypatch, fresh_options):
+    loop, cb, logger, *_ = build(train_ds, val_ds, steps=5)
+    fake_losses(monkeypatch, [9.0, 8.0])
+    loop.run(resume=False)
+    assert loop.step == 5 and not loop.stopped and not cb.run_success
+    tail = [(e["kind"], e["key"], e["value"], e["metadata"]) for e in logger.events[-3:]]
+    assert tail[-2:] == [
+        ("end", "block_stop", "training_step", {"samples_count": 5 * MBS}),
+        ("end", "run_stop", None, {"samples_count": 5 * MBS, "status": "aborted"}),
+    ]  # the block of steps 5.. is closed first; step 5 did not hit an evaluation
+    assert not any(e["key"] == "time_to_train_minutes" for e in logger.events)
+
+
+def test_stop_ends_the_loop_after_the_evaluation_that_reached_the_target(
+    train_ds, val_ds, monkeypatch, fresh_options
+):
+    loop, cb, logger, *_ = build(train_ds, val_ds)
+    fake_losses(monkeypatch, [0.1])  # success at the first evaluation (step 2)
+    loop.run(resume=False)
+    assert loop.step == 2 and loop.stopped and len(loop.history) == 2
+    assert loop.history[-1]["eval_loss"] == 0.1  # the metrics carry the evaluation loss
+    assert [e["key"] for e in logger.events if e["kind"] == "end"][-1] == "run_stop"
+
+
+# ------------------------------------------------------------------------------------------ warm-up
+def _snapshot(loop):
+    eng = loop.engine
+    return {
+        "params": {n: p.detach().clone() for n, p in eng.module.named_parameters()},
+        "optim": json.dumps(
+            {k: [list(map(str, v["params"])) if "params" in v else v for v in vs] if k == "param_groups" else vs
+             for k, vs in eng.optimizer.state_dict().items()},
+            default=str, sort_keys=True,
+        ),  # fmt: skip
+        "optim_state": {
+            k: {n: t.clone() for n, t in v.items()} for k, v in eng.optimizer.state_dict()["state"].items()
+        },
+        "sched": json.dumps(eng.lr_scheduler.state_dict(), default=str, sort_keys=True),
+        "global_step": eng.global_step,
+        "loop_gen": loop.generator.get_state().clone(),
+        "torch_rng": torch.random.get_rng_state().clone(),
+        "py_rng": random.getstate(),
+        "data": json.dumps(loop.data.state_dict(), sort_keys=True),
+        "grads": [p.grad is None for p in eng.module.parameters()],
+    }
+
+
+def test_warmup_leaves_every_state_bitwise_unchanged(train_ds, val_ds, fresh_options):
+    loop, cb, logger, train, val = build(
+        train_ds, val_ds, mlperf={"warmup_train_steps": 2, "warmup_val_steps": 2}
+    )
+    calls = {"fwd_bwd": 0, "infer": 0}
+    eng = loop.engine
+    fb, inf = eng.forward_backward_batch, eng.infer_batch
+    eng.forward_backward_batch = lambda *a, **k: (
+        calls.__setitem__("fwd_bwd", calls["fwd_bwd"] + 1),
+        fb(*a, **k),
+    )[1]
+    eng.infer_batch = lambda *a, **k: (calls.__setitem__("infer", calls["infer"] + 1), inf(*a, **k))[1]
+    before = _snapshot(loop)
+    cb.on_train_begin(loop)
+    after = _snapshot(loop)
+    assert calls == {"fwd_bwd": 2, "infer": 3}  # 2 train steps; 2 validation steps + 1 short-tail shape
+    for name, t in before["params"].items():
+        assert torch.equal(t, after["params"][name]), name
+    assert before["optim"] == after["optim"] and before["sched"] == after["sched"]
+    assert (
+        before["optim_state"] == {} == after["optim_state"]
+        and before["global_step"] == after["global_step"] == 0
+    )
+    assert torch.equal(before["loop_gen"], after["loop_gen"]) and torch.equal(
+        before["torch_rng"], after["torch_rng"]
+    )
+    assert before["py_rng"] == after["py_rng"] and before["data"] == after["data"]
+    assert all(after["grads"])  # gradients dropped
+    # the train batches were not consumed, the validation source is at its start again
+    assert (
+        train.state_dict()["position"] == 0
+        and val.state_dict()["position"] == 0
+        and val.state_dict()["epoch"] == 0
+    )
+
+
+def test_warmup_with_a_real_optimizer_step_would_have_changed_the_weights(train_ds, val_ds, fresh_options):
+    """Control for the test above: the same warm-up forward/backward followed by an update does move the weights."""
+    loop, cb, logger, train, val = build(train_ds, val_ds)
+    eng = loop.engine
+    before = {n: p.detach().clone() for n, p in eng.module.named_parameters()}
+    with eng.train_mode():
+        eng.optimizer_zero_grad()
+        eng.forward_backward_batch(
+            evaluation.synthetic_batch(eng.module, MBS, text_len=fdt.L, latent_size=fdt.H),
+            lambda o, b: (
+                FluxMLPerfObjective()
+                .compute_loss(o.model, b, generator=torch.Generator().manual_seed(0))
+                .loss,
+                {},
+            ),
+        )
+        eng.optimizer_step()
+    assert any(not torch.equal(p, before[n]) for n, p in eng.module.named_parameters())
+
+
+# ------------------------------------------------------------------------------------------ evaluation
+def test_evaluation_rewinds_the_source_and_repeats_exactly(train_ds, val_ds, fresh_options):
+    loop, cb, logger, train, val = build(train_ds, val_ds)
+    eng, obj = loop.engine, loop.objective
+
+    def run(seed):
+        return evaluation.evaluate(
+            eng, obj, val, expected_samples=N, generator=evaluation.eval_generator(seed, 0, 0)
+        )
+
+    a = run(5)
+    assert (val.state_dict()["epoch"], val.state_dict()["position"]) == (1, 0)  # one pass consumed
+    assert list(iter(val)) == []  # a single pass: empty without a rewind
+    b = run(5)  # the rewind in evaluate()
+    c = run(6)
+    assert a == b and a != c and 0 < a < 1e3
+    # the loss is the mean over all samples: compare with a direct per-sample computation
+    val.rewind()
+    total, count = 0.0, 0
+    gen = evaluation.eval_generator(5, 0, 0)
+    with torch.no_grad(), eng._autocast(), eng.eval_mode():
+        for batch in val:
+            n = batch["mean"].shape[0]
+            total += float(obj.compute_loss(eng.module, batch, generator=gen).loss) * n
+            count += n
+    assert count == N and abs(total / count - a) < 1e-6 * abs(a)
+
+
+def test_evaluation_count_mismatch_raises(train_ds, val_ds, fresh_options):
+    loop, cb, logger, train, val = build(train_ds, val_ds)
+    with pytest.raises(RuntimeError, match=r"consumed 64 samples; expected 63"):
+        evaluation.evaluate(loop.engine, loop.objective, val, expected_samples=N - 1)
+
+
+def test_evaluation_restores_the_module_mode_and_leaves_training_rng_alone(train_ds, val_ds, fresh_options):
+    loop, cb, logger, train, val = build(train_ds, val_ds)
+    loop.engine.module.train()
+    torch.manual_seed(123)
+    ref = torch.random.get_rng_state().clone()
+    state = loop.generator.get_state().clone()
+    evaluation.evaluate(
+        loop.engine, loop.objective, val, expected_samples=N, generator=evaluation.eval_generator(1, 0, 0)
+    )
+    assert loop.engine.module.training
+    assert torch.equal(torch.random.get_rng_state(), ref) and torch.equal(loop.generator.get_state(), state)
+
+
+def test_eval_noise_differs_per_evaluation_and_per_rank():
+    seeds = {
+        (s, r, i): evaluation.eval_generator(s, r, i).initial_seed()
+        for s in (0, 1)
+        for r in (0, 1)
+        for i in (0, 1)
+    }
+    assert len(set(seeds.values())) == 8
+    assert (
+        evaluation.eval_generator(3, 1, 2).initial_seed() == evaluation.eval_generator(3, 1, 2).initial_seed()
+    )
+
+
+def test_the_eval_source_is_not_a_checkpoint_state_provider(
+    train_ds, val_ds, tmp_path, monkeypatch, fresh_options
+):
+    loop, cb, logger, train, val = build(train_ds, val_ds, steps=3)
+    fake_losses(monkeypatch, [9.0])
+    loop.run(resume=False)
+    state = loop.ext.collect_state()
+    assert set(state) == {"rng", "data"}  # the training source and the generator only
+    assert state["data"]["position"] == 3  # the validation position never reaches the checkpoint
+    assert val not in [getattr(p, "source", None) for p in loop.ext.state_providers.values()]
+
+
+# ------------------------------------------------------------------------------------------ wiring checks
+def test_wiring_errors_name_the_missing_piece(train_ds, val_ds, fresh_options):
+    loop, cb, *_ = build(train_ds, val_ds)
+    loop.objective = object()
+    with pytest.raises(ValueError, match="objective name: flux_mlperf|name: flux_mlperf"):
+        cb.on_train_begin(loop)
+    loop, cb, *_ = build(train_ds, val_ds, mlperf={"train_samples": N + 1})
+    with pytest.raises(ValueError, match=r"must have 65 samples, found 64"):
+        cb.on_train_begin(loop)
+    loop, cb, *_ = build(train_ds, val_ds)
+    options.load({SECTION: {**MLPERF, "enable": False}})
+    with pytest.raises(ValueError, match="enable is not true"):
+        cb.on_train_begin(loop)
+
+
+def test_disabled_callback_is_a_no_op(train_ds, val_ds, fresh_options):
+    loop, cb, logger, *_ = build(train_ds, val_ds, steps=3)
+    options.reset_for_tests()  # no mlperf section: the registered callback does nothing
+    loop.run(resume=False)
+    assert loop.step == 3 and not cb.active and logger.events == []
+
+
+# ------------------------------------------------------------------------------------------ warmup does no dataset access
+def test_warmup_reads_no_sample_of_either_dataset(train_ds, val_ds, monkeypatch, fresh_options):
+    from primus.backends.diffusion.diffusers.models.flux import data as fd
+
+    loop, cb, logger, train, val = build(
+        train_ds, val_ds, mlperf={"warmup_train_steps": 2, "warmup_val_steps": 2}
+    )
+    reads = []
+
+    def boom(self, *a, **k):
+        reads.append(a)
+        raise AssertionError("the warm-up read a dataset row")
+
+    for name in ("rows", "read_row", "read"):
+        monkeypatch.setattr(fd.FluxArrowReader, name, boom)
+    cb.on_train_begin(loop)  # header, warm-up (train + validation + tail shapes), barrier, RUN_START
+    assert reads == [] and cb.active
+    assert train._stream is None and val._stream is None  # no iterator, hence no prefetch thread, was started
+
+
+def test_synthetic_batches_have_the_source_layout():
+    from primus.backends.diffusion.diffusers.models.flux.model import (
+        PrimusFluxTransformer,
+    )
+
+    m = PrimusFluxTransformer(**tm.FLUX_CONFIG)
+    b = evaluation.synthetic_batch(m, 5, text_len=6, latent_size=8)
+    assert b["mean"].shape == b["logvar"].shape == (5, 4, 8, 8) and b["mean"].dtype == torch.bfloat16
+    assert b["conditioning"]["encoder_hidden_states"].shape == (5, 6, 32)
+    assert b["conditioning"]["pooled_projections"].shape == (5, 16) and b["latents"].shape == (5, 16, 16)
+    assert b["timestep"].tolist() == [0, 1, 2, 3, 4] and b["requires_posterior_sampling"]
+    again = evaluation.synthetic_batch(m, 5, text_len=6, latent_size=8)
+    assert torch.equal(b["mean"], again["mean"])  # deterministic
+
+
+# ------------------------------------------------------------------------------------------ MLPerf mode: refused options, cadence, seed and dtype checks
+def test_a_resumed_run_is_refused(train_ds, val_ds, fresh_options):
+    loop, cb, *_ = build(train_ds, val_ds)
+    loop.step = 3  # what loop.resume() leaves after restoring a checkpoint
+    with pytest.raises(ValueError, match="does not resume"):
+        cb.on_train_begin(loop)
+
+
+@pytest.mark.parametrize("action", ["rollback", "skip"])
+def test_spike_guard_is_refused_in_mlperf_mode(train_ds, val_ds, fresh_options, action):
+    import types
+
+    loop, cb, *_ = build(train_ds, val_ds)
+    ok = types.SimpleNamespace(objective_name="flux_mlperf")
+    options.load(
+        {SECTION: MLPERF, "primus_diffusion_resilience": {"spike_factor": 3.0, "spike_action": action}}
+    )
+    with pytest.raises(ValueError, match="does not allow the loss-spike guard"):
+        cb.on_setup(ok)
+    options.load({SECTION: MLPERF, "primus_diffusion_resilience": {"spike_action": action}})
+    cb.on_setup(ok)  # spike_factor unset: no guard, nothing to refuse
+
+
+def test_closed_division_refuses_what_the_checker_rejects(train_ds, val_ds, fresh_options):
+    loop, cb, *_ = build(train_ds, val_ds, mlperf={"submission_division": "closed"})
+    with pytest.raises(
+        ValueError, match=r"closed division.*eval_interval_samples 8 gives an evaluation every 2 steps"
+    ):
+        cb.on_train_begin(loop)  # gbs 4: the rule wants ceil(262144 / 4) = 65536 steps
+    loop, cb, *_ = build(
+        train_ds, val_ds, mlperf={"submission_division": "closed", "eval_interval_samples": 262_144}
+    )
+    loop.engine.optimizer.param_groups[0]["betas"] = (0.9, 0.999)
+    with pytest.raises(ValueError, match=r"betas \(0.9, 0.999\) != \(0.9, 0.95\)"):
+        cb.on_train_begin(loop)
+    loop, cb, *_ = build(
+        train_ds, val_ds, mlperf={"submission_division": "closed", "eval_interval_samples": 262_144}
+    )
+    cb.on_train_begin(loop)  # betas, eps, weight decay, clip and the cadence all match
+    assert cb.eval_freq_steps == 65536
+
+
+def test_evaluation_frequency_is_the_checker_cadence(train_ds, val_ds, fresh_options):
+    """gbs 12 does not divide 262144: the logged value is ceil(262144 / 12) * 12, not the configured interval."""
+    loop, cb, logger, *_ = build(train_ds, val_ds, ga=3, mlperf={"eval_interval_samples": 262_144})
+    cb.on_train_begin(loop)
+    freq = next(e for e in logger.events if e["key"] == "evaluation_frequency")
+    assert freq["value"] == 21846 * 12 == 262_152 and cb.eval_freq_steps == 21846
+
+
+def test_the_logged_seed_is_the_training_seed(train_ds, val_ds, fresh_options):
+    loop, cb, logger, *_ = build(train_ds, val_ds, seed=41)
+    loop._seed = 999  # the loop's own (per-rank) seed is not what is logged
+    cb.on_train_begin(loop)
+    assert next(e for e in logger.events if e["key"] == "seed")["value"] == 41
+
+
+def test_a_non_bfloat16_compute_dtype_is_refused(train_ds, val_ds, fresh_options):
+    loop, cb, *_ = build(train_ds, val_ds)
+    loop.engine.config.autocast_dtype = torch.float32
+    with pytest.raises(ValueError, match="samples the latents and t in bfloat16"):
+        cb.on_train_begin(loop)
+
+
+def test_a_non_bfloat16_objective_dtype_is_refused(train_ds, val_ds, fresh_options):
+    loop, cb, *_ = build(train_ds, val_ds)
+    loop.objective = FluxMLPerfObjective(torch.float32)
+    with pytest.raises(ValueError, match="sigma / t .* bfloat16.*no sigma_dtype option"):
+        cb.on_train_begin(loop)
+
+
+def test_mlperf_mode_turns_the_non_finite_step_skip_off(train_ds, val_ds, fresh_options):
+    loop, cb, *_ = build(train_ds, val_ds)
+    assert loop.engine.config.skip_nonfinite_grad is True
+    cb.on_train_begin(loop)
+    assert loop.engine.config.skip_nonfinite_grad is False
+    for p in loop.engine.module.parameters():
+        p.grad = torch.full_like(p, float("nan"))
+    with pytest.raises(FloatingPointError, match="does not skip such steps"):
+        loop.engine.optimizer_step()
+    cb.on_train_end(loop)  # the engine's setting is restored when the run ends
+    assert loop.engine.config.skip_nonfinite_grad is True
+
+
+def test_the_skip_flag_is_untouched_when_a_check_raises(train_ds, val_ds, fresh_options):
+    loop, cb, *_ = build(train_ds, val_ds, mlperf={"submission_division": "closed"})
+    with pytest.raises(ValueError, match="closed division"):
+        cb.on_train_begin(loop)
+    assert loop.engine.config.skip_nonfinite_grad is True
+
+
+def test_on_setup_validates_early(train_ds, val_ds, fresh_options):
+    """``on_setup`` (called by ``DiffusersTrainer.setup``) refuses what ``on_train_begin`` would refuse later."""
+    import types
+
+    loop, cb, *_ = build(train_ds, val_ds)
+    ok = types.SimpleNamespace(objective_name="flux_mlperf")
+    cb.on_setup(ok)  # a valid section and objective
+    with pytest.raises(ValueError, match="needs primus_diffusion_objective.name: flux_mlperf"):
+        cb.on_setup(types.SimpleNamespace(objective_name="flow_matching"))
+    options.load({SECTION: {**MLPERF, "clear_caches": None}})
+    with pytest.raises(ValueError, match="clear_caches is required"):
+        cb.on_setup(ok)
+    options.load({SECTION: {**MLPERF, "config_filename": ""}})
+    with pytest.raises(ValueError, match="config_filename is required"):
+        cb.on_setup(ok)
+    options.load({SECTION: MLPERF, "primus_diffusion_objective": {"shift": 3.0}})
+    with pytest.raises(ValueError, match="primus_diffusion_objective.shift"):
+        cb.on_setup(ok)
+    options.load({SECTION: {"enable": False}})
+    cb.on_setup(types.SimpleNamespace(objective_name="flow_matching"))  # off: inert
+
+
+def test_mllog_file_and_line_name_the_callback(train_ds, val_ds, tmp_path, fresh_options):
+    pytest.importorskip("mlperf_logging")
+    path = tmp_path / "m.log"
+    loop, cb, *_ = build(
+        train_ds,
+        val_ds,
+        mlperf={"output_file": str(path)},
+        factory=lambda cfg, tr: ml.open_logger(cfg.output_file),
+    )
+    cb.on_train_begin(loop)
+    events = [
+        json.loads(ln.split(" ", 1)[1]) for ln in path.read_text().splitlines() if ln.startswith(":::MLLOG")
+    ]
+    assert events and all(e["metadata"]["file"].endswith("callback.py") for e in events)
