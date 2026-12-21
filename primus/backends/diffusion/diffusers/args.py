@@ -19,7 +19,7 @@ Result fields:
 * ``sections``: the public sections (``training``, ``data``, ``parallelism``, ``optimizer``,
   ``lr_scheduler``, ``checkpoint``) as plain dicts. ``finalize()`` checks the structure (mappings, unsupported
   sections, TP/PP/EP keys); the key whitelist ``PUBLIC_KEYS`` (unknown key: did-you-mean) is checked by
-  ``validate_public_keys``, which the trainer is to call after the components declared theirs.
+  ``DiffusersTrainer.setup()`` after the components declared theirs (``validate_public_keys``).
 * ``primus``: the runtime's own ``primus`` section, passed through unchanged.
 * ``primus_diffusion``: the ``primus_diffusion_<area>`` sections, also loaded into ``options``.
 """
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import copy
 import difflib
+import logging
 import re
 from types import SimpleNamespace
 from typing import Any, Mapping
@@ -220,7 +221,7 @@ class DiffusersArgBuilder:
                     f"[Primus:Diffusion] model.config.seed not set: using training.seed={training_seed}"
                 )
             except Exception:  # logging must never fail config building
-                pass
+                logging.getLogger(__name__).debug("seed notice not logged", exc_info=True)
 
         stage = params.get("stage") or "pretrain"
         if stage not in STAGES:

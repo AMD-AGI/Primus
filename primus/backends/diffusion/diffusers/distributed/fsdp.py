@@ -1,0 +1,292 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""FSDP2 / HSDP wrapping and activation checkpointing as model-build hooks.
+
+Order convention (see ``protocols.ExtensionPoints``): attention 100 < quantization 200 < LoRA 250 <
+context parallelism 260 < activation checkpointing 300 < FSDP wrapping 400. Checkpointing wraps before FSDP so
+FSDP shards the checkpointed block; both come after CP, whose split/gather hooks attach to module instances.
+
+The units come from the model (``fsdp_wrap_units``, ``activation_checkpoint_units``), so a new model needs no
+wrapping code. FSDP2 keeps fp32 master shards; with bf16 autocast the all-gathered parameters can be cast to bf16
+(``bf16_all_gather``: ``false`` = off, the default; ``blocks`` = the wrap units only, the root keeps an fp32
+gather; ``true`` = every unit including the root) and gradients reduce in fp32. The perf policy
+(``primus_diffusion_perf``) resolves ``blocks`` and the root / last-unit no-reshard defaults; see ``perf/policy.py``.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Optional
+
+from primus.backends.diffusion.diffusers import options
+from primus.backends.diffusion.diffusers.distributed.ddp import (
+    FSDP_SHARDINGS,
+    sharding_from_options,
+)
+from primus.backends.diffusion.diffusers.distributed.state import get_parallel_mesh
+
+_LOG = logging.getLogger(__name__)
+
+AC_HOOK_ORDER = 300
+FSDP_HOOK_ORDER = 400
+
+options.declare(
+    "primus_diffusion_parallel",
+    "activation_checkpointing",
+    "reshard_after_forward",
+    "bf16_all_gather",  # false (default, off) | "blocks" (wrap units only; root fp32) | true (all units incl. the root)
+    "reduce_dtype",  # gradient reduce-scatter dtype: "float32" (default) | "bfloat16"
+    "reshard_root_after_forward",  # the root module's reshard_after_forward; unset: same as reshard_after_forward
+    "no_reshard_units",  # indices into the model's fsdp_wrap_units() kept unsharded after forward (list; -1 = the last
+    # unit); unset: none
+    "keep_self_attention_outputs",  # with activation_checkpointing: save each self-attention output (default false)
+    "keep_ffn_up_outputs",  # with activation_checkpointing: save each FFN up-projection output (default false)
+    "activation_checkpointing_skip_last_blocks",  # with activation_checkpointing: the last N units run without it (0)
+)
+
+SKIP_LAST_KEY = "primus_diffusion_parallel.activation_checkpointing_skip_last_blocks"
+
+
+def skip_last_blocks_from_options() -> int:
+    """``activation_checkpointing_skip_last_blocks`` (default 0): how many trailing units are left unchecked."""
+    value = options.integer(SKIP_LAST_KEY, 0)
+    if value is None:
+        return 0
+    if value < 0:
+        raise ValueError(f"{SKIP_LAST_KEY} must be >= 0, got {value}")
+    return value
+
+
+_REDUCE_DTYPES = ("float32", "bfloat16")
+
+
+def reduce_dtype_from_options() -> str:
+    value = options.string("primus_diffusion_parallel.reduce_dtype", "float32").lower()
+    if value not in _REDUCE_DTYPES:
+        raise ValueError(
+            f"primus_diffusion_parallel.reduce_dtype must be one of {_REDUCE_DTYPES}, got {value!r}"
+        )
+    return value
+
+
+BF16_GATHER_MODES = ("off", "blocks", "all")
+
+
+def bf16_gather_mode(value: Any) -> str:
+    """Normalise ``bf16_all_gather`` (unset / bool / ``"blocks"``) to ``off`` | ``blocks`` | ``all``."""
+    if value is None:
+        return "off"
+    if isinstance(value, bool):
+        return "all" if value else "off"
+    text = str(value).strip().lower()
+    if text in ("blocks", "block"):
+        return "blocks"
+    if text in ("1", "true", "yes", "on", "all"):
+        return "all"
+    if text in ("", "0", "false", "no", "off"):
+        return "off"
+    raise ValueError(
+        f"primus_diffusion_parallel.bf16_all_gather must be true, false or 'blocks' (wrap units only, the root "
+        f"keeps an fp32 gather), got {value!r}"
+    )
+
+
+def bf16_gather_mode_from_options() -> str:
+    return bf16_gather_mode(options.get("primus_diffusion_parallel.bf16_all_gather"))
+
+
+def no_reshard_units_from_options() -> frozenset:
+    value = options.get("primus_diffusion_parallel.no_reshard_units")
+    if value is None:
+        return frozenset()
+    items = value.split(",") if isinstance(value, str) else list(value)
+    try:
+        return frozenset(int(str(i).strip()) for i in items if str(i).strip() != "")
+    except ValueError as exc:
+        raise ValueError(
+            f"primus_diffusion_parallel.no_reshard_units must be a list of integers, got {value!r}"
+        ) from exc
+
+
+def _units(model: Any, name: str):
+    return list(getattr(model, name)())
+
+
+def apply_activation_checkpointing(model: Any) -> Any:
+    """Wrap each ``activation_checkpoint_units()`` module in place (non-reentrant checkpointing). With
+    ``keep_self_attention_outputs`` / ``keep_ffn_up_outputs`` the checkpoint is selective: see ``selective_ac``.
+    """
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        CheckpointImpl,
+        checkpoint_wrapper,
+    )
+
+    from primus.backends.diffusion.diffusers.distributed import selective_ac
+
+    keep_attention, keep_ffn_up = selective_ac.keep_options()
+    extra = {}
+    if keep_attention or keep_ffn_up:
+        extra["context_fn"] = selective_ac.prepare(model, keep_attention, keep_ffn_up)
+    all_units = _units(model, "activation_checkpoint_units")
+    skip = skip_last_blocks_from_options()
+    if skip > len(all_units):
+        raise ValueError(f"{SKIP_LAST_KEY}={skip} exceeds the {len(all_units)} checkpoint units of the model")
+    units = all_units[
+        : len(all_units) - skip
+    ]  # the last ``skip`` units stay unwrapped (no recompute, more memory)
+    unit_ids = {id(u) for u in units}
+    parents = [m for m in model.modules() if any(id(c) in unit_ids for c in m.children())]
+    for parent in parents:
+        for name, child in list(parent.named_children()):
+            if id(child) in unit_ids:
+                parent.register_module(
+                    name, checkpoint_wrapper(child, checkpoint_impl=CheckpointImpl.NO_REENTRANT, **extra)
+                )
+    if extra:
+        extra["context_fn"].blocks = len(units)
+        selective_ac.log_options(len(units), keep_attention, keep_ffn_up)
+    if skip:
+        selective_ac._log(f"AC: {skip} of {len(all_units)} blocks run without checkpointing")
+    return model
+
+
+def apply_fsdp(
+    model: Any,
+    pmesh: Any,
+    autocast_dtype: Optional[Any] = None,
+    reshard_after_forward: bool = True,
+    bf16_all_gather: Any = False,
+    reduce_dtype: str = "float32",
+    reshard_root_after_forward: Optional[bool] = None,
+    no_reshard_units: frozenset = frozenset(),
+) -> Any:
+    """``fully_shard`` each wrap unit, then the root, over ``pmesh.fsdp_mesh`` (HSDP when dp_replicate > 1)."""
+    import torch
+    from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+
+    mode = bf16_gather_mode(bf16_all_gather)
+
+    def make_policy(bf16: bool):
+        return MixedPrecisionPolicy(
+            # None (default): parameters are gathered in their own dtype and autocast casts per op, exactly as on one
+            # device. A bf16 gather halves the traffic but also rounds the modules diffusers keeps in fp32 (norms,
+            # scale_shift_table, time embedder) to bf16, so ``blocks`` keeps the root (embedders, final norm and
+            # projection) in fp32 and only the wrap units gather in bf16.
+            param_dtype=autocast_dtype if bf16 else None,
+            reduce_dtype=getattr(torch, reduce_dtype),
+            cast_forward_inputs=False,  # the timestep and conditioning keep the dtype the objective chose
+        )
+
+    block_policy, root_policy = make_policy(mode in ("blocks", "all")), make_policy(mode == "all")
+    mesh = pmesh.fsdp_mesh
+    # activation-checkpoint wrappers hide the unit; shard whatever module the block is now
+    unit_list = _units(model, "fsdp_wrap_units")
+    bad = sorted(i for i in no_reshard_units if not -len(unit_list) <= i < len(unit_list))
+    if bad:
+        raise ValueError(f"no_reshard_units {bad} out of range for {len(unit_list)} wrap units")
+    wrapped = {id(u) for u in unit_list}
+    kept = {
+        id(unit_list[i]) for i in no_reshard_units
+    }  # a negative index counts from the end (-1: the last unit)
+    for module in list(model.modules()):
+        inner = getattr(module, "_checkpoint_wrapped_module", None)
+        if inner is not None and id(inner) in wrapped:
+            wrapped.discard(id(inner))
+            wrapped.add(id(module))
+            if id(inner) in kept:
+                kept.discard(id(inner))
+                kept.add(id(module))
+    for module in reversed(list(model.modules())):  # children first, so a nested unit keeps its own params
+        if id(module) in wrapped:
+            fully_shard(
+                module,
+                mesh=mesh,
+                mp_policy=block_policy,
+                reshard_after_forward=False if id(module) in kept else reshard_after_forward,
+            )
+    # the root is the base model: a PEFT wrapper forwards ``predict`` to it, bypassing the wrapper's own hooks
+    root = model.get_base_model() if hasattr(model, "get_base_model") else model
+    fully_shard(
+        root,
+        mesh=mesh,
+        mp_policy=root_policy,
+        reshard_after_forward=(
+            reshard_after_forward if reshard_root_after_forward is None else reshard_root_after_forward
+        ),
+    )
+    if pmesh.dims.cp > 1:
+        # the reduce group includes the CP ranks, whose gradients are partial sums over sequence shards:
+        # sum over them, mean over data-parallel ranks, i.e. divide by the data-parallel size only. Without
+        # CP the default (divide by the reduce group's size) already is the data-parallel size.
+        # Each FSDP unit has its own reduce, so the factor is set on every one, not just the root.
+        for module in model.modules():
+            if isinstance(module, FSDPModule):
+                module.set_gradient_divide_factor(float(pmesh.dp_size))
+    return model
+
+
+class ActivationCheckpointBuildHook:
+    name = "activation_checkpointing"
+    order = AC_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        return options.flag("primus_diffusion_parallel.activation_checkpointing", False)
+
+    def apply(self, model: Any, config: Any) -> Any:
+        return apply_activation_checkpointing(model)
+
+
+class FsdpBuildHook:
+    name = "fsdp"
+    order = FSDP_HOOK_ORDER
+
+    def applies(self, model: Any, config: Any) -> bool:
+        if sharding_from_options() not in FSDP_SHARDINGS:  # ddp / zero1: the DDP hook (distributed/ddp.py)
+            return False
+        pmesh = get_parallel_mesh()
+        applies = pmesh is not None and pmesh.mesh is not None
+        if not applies:
+            ignored = [
+                k
+                for k in ("reduce_dtype", "reshard_root_after_forward", "no_reshard_units")
+                if options.explicit(f"primus_diffusion_parallel.{k}")
+            ]
+            if ignored:
+                _LOG.warning(
+                    "primus_diffusion_parallel.%s ignored: FSDP is not applied (no device mesh, single process)",
+                    ", ".join(ignored),
+                )
+        return applies
+
+    def apply(self, model: Any, config: Any) -> Any:
+        no_reshard = no_reshard_units_from_options()
+        if no_reshard and not options.explicit("primus_diffusion_parallel.no_reshard_units"):
+            if not _units(
+                model, "fsdp_wrap_units"
+            ):  # a policy default (the last unit) of a model without units
+                _LOG.warning(
+                    "perf policy: no_reshard_units (last unit) dropped: the model has no fsdp_wrap_units()"
+                )
+                no_reshard = frozenset()
+        zero2 = (
+            sharding_from_options() == "zero2"
+        )  # no reshard after forward: the unit and the root stay gathered
+        return apply_fsdp(
+            model,
+            get_parallel_mesh(),
+            autocast_dtype=getattr(config, "autocast_dtype", None),
+            reshard_after_forward=(
+                False if zero2 else options.flag("primus_diffusion_parallel.reshard_after_forward", True)
+            ),
+            bf16_all_gather=bf16_gather_mode_from_options(),
+            reduce_dtype=reduce_dtype_from_options(),
+            # a blank value is unset (same as reshard_after_forward), not an explicit False
+            reshard_root_after_forward=(
+                False if zero2 else options.flag("primus_diffusion_parallel.reshard_root_after_forward", None)
+            ),
+            no_reshard_units=no_reshard,
+        )

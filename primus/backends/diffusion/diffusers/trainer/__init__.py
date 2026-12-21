@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-from primus.backends.diffusion.diffusers import DiffusersPathNotAvailable
 from primus.backends.diffusion.diffusers.trainer.data_source import (  # noqa: F401
     CallableSource,
     DataSource,
@@ -21,10 +20,10 @@ from primus.backends.diffusion.diffusers.trainer.loop import (  # noqa: F401
 )
 
 
-class DiffusersTrainer:
-    """Placeholder; the trainer change replaces it with the real trainer."""
+def __getattr__(name: str):
+    # ``DiffusersTrainer`` pulls in Primus core; import it on first use so ``trainer.loop`` stays framework-free
+    if name == "DiffusersTrainer":
+        from primus.backends.diffusion.diffusers.trainer.trainer import DiffusersTrainer
 
-    def __init__(self, *args, **kwargs):
-        raise DiffusersPathNotAvailable(
-            "model.impl: diffusers is not available yet (the trainer has not landed yet)."
-        )
+        return DiffusersTrainer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

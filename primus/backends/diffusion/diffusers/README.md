@@ -3,15 +3,9 @@
 A diffusers-based training path next to the native diffusion backend. The native path
 (including the MLPerf Flux recipe and its Python environment) is untouched and stays the default.
 
-* `model.impl: diffusers` is routed to this package, but the trainer is a placeholder: the prepare hook refuses the run
-  (before `convert_config`, before any diffusers-specific install or download, before `env.PREPARED`) and the trainer
-  raises `DiffusersPathNotAvailable`, until the trainer change lands. Nothing calls `protocols`, `options`, `args` or
-  `distributed` at run time yet. What ships here is the contract: model interface,
-  registries, protocols, option declaration and the argument builder.
 * Inside this package `import diffusers` is still the external library; only the full path
   `primus.backends.diffusion.diffusers` names this package. Run Python from the repository root.
-* Pinned environment: `requirements.txt` holds the pins for this path. Nothing installs it yet; the existing diffusion
-  install hook still installs the native `requirements-diffusion.txt`.
+* Pinned environment: `requirements.txt` (installed by the diffusion prepare hook only for this impl).
 * Everything is imported through registries and protocols, so a package never edits another one.
 
 ## Options
@@ -30,7 +24,7 @@ is to call it; the argument builder does not).
 | `options.py`, `args.py` | declared `primus_diffusion_<area>` options and the argument builder |
 | `attention/` | attention processor base (SDPA default) |
 | `distributed/` | device-mesh state |
-| `trainer/` | placeholder trainer |
+| `trainer/`, `engine/`, `objectives/` | training loop, engine, flow matching |
 | `models/<name>/` | model classes |
 
 The data, engine, export, metrics, objectives, quantization, resilience and samplers packages are added by the changes

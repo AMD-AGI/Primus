@@ -23,10 +23,6 @@ IMPL_DIFFUSERS = "diffusers"
 VALID_IMPLS = (IMPL_NATIVE, IMPL_DIFFUSERS)
 
 
-class DiffusersPathNotAvailable(NotImplementedError):
-    """Raised by placeholders until the component is implemented."""
-
-
 def _model_section(params: Any) -> Mapping[str, Any]:
     if isinstance(params, Mapping):
         model = params.get("model")
