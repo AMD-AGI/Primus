@@ -8,7 +8,7 @@
 """The pre-quantized weight gather of ``zero1_flat`` (``mxfp6_prequant_gather``) together with the four follow-up keys
 (``test_flat2_compose.py``: ``flat_small_grad_bytes``, ``flat_fused_wgrad``, the copy-engine all-gather, ``flat_optimizer: fused``),
 on a one-rank gloo group (CPU) with the fake plane ops (``fixtures/fake_flat_planes.py``) and the fake ``main_grad`` Turbo
-(``fixtures/fake_wgrad_turbo.py``).
+(``fixtures/fake_fp6_turbo.py``).
 
 Every subset of the four keys builds and takes three steps (a gradient scale, a dropped step, a plain step) and ends bit-equal to the run
 with the pre-quantized gather alone: the loss, the gradient buckets, the reduce-scatter outputs, the masters, both Adam moments, the step counts and **the planes of every weight
@@ -52,7 +52,7 @@ from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E4
     fake_flat_planes as planes,
 )
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
-    fake_wgrad_turbo as fake,
+    fake_fp6_turbo as fake,
 )
 
 PARALLEL = "primus_diffusion_parallel"

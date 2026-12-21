@@ -398,6 +398,44 @@ def test_the_wgrad_arguments_of_the_two_call_sites_are_none_without_the_flag_and
     assert wgrad_args.mlp_proj_pending_wgrad_kwargs(mod(fused=False)) == {}
 
 
+def test_with_flat_fused_wgrad_the_weight_gradients_go_to_main_grad_and_the_arguments_are_one_weight_then_the_bias(
+    fresh_options, l1_fake
+):
+    """The flags the call sites pass: ``(True, False)`` for ``linear1``'s weight and its bias (the bias gradient comes back as
+    usual), ``(w1, b1, w_o, w_2) = (False, False, True, False)`` for the whole ``proj_out``; the ``linear1`` weight gradient lands in
+    its ``main_grad`` as ONE ``[N, K]`` buffer and equals the unfused model's two weight gradients stacked."""
+    from primus.backends.diffusion.diffusers.quantization import wgrad_args
+
+    fake, _ops, _rope = l1_fake
+    ref = unfused(seed=10)
+    _, grads_r = run(ref)
+    fake.reset()
+    options.reset_for_tests()
+    model = build(flux(seed=10), **MXFP6, **ON)
+    fused = []
+    for block in singles(model):
+        for linear in (block.linear1, block.proj_out):
+            weight = linear.weight
+            weight.main_grad = torch.zeros(weight.shape, dtype=torch.bfloat16)
+            weight.grad_added_to_main_grad = True
+            setattr(linear, wgrad_args.FUSED_WGRAD_FLAG, True)
+            fused.append(weight)
+    run(model)
+    first = fake.LINEAR_ACT_CALLS[0]
+    assert first["fuse"] == "megatron" and first["wgrad_overwrite"] == (True, False)
+    assert first["bgrad_into_main_grad"] is False
+    proj = fake.PROJ_PENDING_CALLS[0]
+    assert proj["fuse"] == "megatron" and proj["wgrad_overwrite"] == (False, False, True, False)
+    for i, block in enumerate(singles(model)):
+        want = torch.cat([grads_r[f"single_transformer_blocks.{i}.attn.to_qkv.weight"],
+                          grads_r[f"single_transformer_blocks.{i}.proj_mlp.weight"]], 0)  # fmt: skip
+        torch.testing.assert_close(block.linear1.weight.main_grad.float(), want, rtol=2e-2, atol=1e-3)
+        assert (
+            block.linear1.weight.grad is not None
+        )  # the placeholder autograd was handed; the gradient is in main_grad
+        assert block.linear1.bias.grad is not None  # the bias gradient is returned as usual
+
+
 # ---- refusals ----------------------------------------------------------------------------------------------------------
 
 

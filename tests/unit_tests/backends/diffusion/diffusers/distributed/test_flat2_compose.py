@@ -52,7 +52,7 @@ from tests.unit_tests.backends.diffusion.diffusers.distributed.test_flat_sdma im
     _FakeCuda,
 )
 from tests.unit_tests.backends.diffusion.diffusers.fixtures import (  # noqa: E402
-    fake_wgrad_turbo as fake,
+    fake_fp6_turbo as fake,
 )
 
 PARALLEL = "primus_diffusion_parallel"

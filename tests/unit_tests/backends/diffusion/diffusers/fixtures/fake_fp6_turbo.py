@@ -7,7 +7,8 @@
 """A fake Primus-Turbo for the fused MXFP6 ops of the Flux single blocks, with the ``main_grad`` API of the ops that
 ``primus_diffusion_parallel.flat_fused_wgrad`` calls.
 
-The schemas are Turbo's: ``gemm_fp6(..., fuse_bgrad_accum_pattern, wgrad_overwrite)``, ``mlp_fp6(..., fuse_bgrad_accum_pattern,
+The schemas are Turbo's (``test_the_fake_ops_have_the_signature_of_the_turbo_tree`` compares them with the Turbo tree when one is
+mounted at ``/turbo``): ``gemm_fp6(..., fuse_bgrad_accum_pattern, wgrad_overwrite)``, ``mlp_fp6(..., fuse_bgrad_accum_pattern,
 wgrad_overwrite=(w1, b1, w2), bgrad_into_main_grad)``, ``mlp_proj_fp6(..., wgrad_overwrite=(w1, b1, w_o, w_2), ...)``,
 ``linear_main_grad(x, weight, bias, fuse_bgrad_accum_pattern, wgrad_overwrite)``, the custom op that writes one weight
 gradient into one ``main_grad`` (``mutates_args=("main_grad",)``, a ``register_fake``) and ``core.grad_ownership``.
