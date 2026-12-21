@@ -1,0 +1,195 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Wan 2.1 T2V on the diffusers path: a subclass of ``WanTransformer3DModel`` with the Primus hooks.
+
+``predict`` takes the contract's ``timestep`` in ``[0, 1]`` and scales it by ``timestep_scale`` (default 1000, the
+range the sinusoidal embedding was trained with). The cross-attention
+context is zero-padded to ``text_len`` (512) as the Wan pipelines and the native backend do, so results match both.
+
+Wan 2.2 A14B (two timestep-expert transformers) is ``models/wan/a14b.py``, a subclass of this model that trains one
+expert per run.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Optional
+
+from diffusers import WanTransformer3DModel
+
+from primus.backends.diffusion.diffusers.interface import (
+    Capabilities,
+    PrimusDiffusionModel,
+    QuantFilters,
+)
+from primus.backends.diffusion.diffusers.metrics import flops as flops_lib
+from primus.backends.diffusion.diffusers.models._subfolder import resolve_subfolder
+from primus.backends.diffusion.diffusers.models.wan.conditioning import (
+    WanConditioningAdapter,
+    wan_latent_stats,
+)
+from primus.backends.diffusion.diffusers.registry import register_model
+
+#: sidecar next to ``save_pretrained`` output holding the Primus-only runtime settings (stock diffusers ignores it)
+SIDECAR = "primus_wan.json"
+
+#: The scale between the contract's sigma in [0, 1] and Wan's timestep embedding input.
+NUM_TRAIN_TIMESTEPS = 1000
+
+
+@register_model(WanTransformer3DModel, name="wan")
+class PrimusWanTransformer(PrimusDiffusionModel, WanTransformer3DModel):
+    INTERFACE_VERSION = 1
+    capabilities = Capabilities(
+        cp=True,
+        fp8=True,
+        mx=True,
+        lora=True,
+        reference_objective_profiles=True,
+    )
+    #: the model input is ``sigma * timestep_scale``; the trainer sets it from the objective profile. Saved in the
+    #: ``primus_wan.json`` sidecar.
+    timestep_scale: float = float(NUM_TRAIN_TIMESTEPS)
+    #: name of the objective profile the weights were trained under (informational; saved in the sidecar)
+    objective_profile: str = "generic"
+    #: the profile a loaded ``primus_wan.json`` recorded (None for a checkpoint without a sidecar)
+    sidecar_objective_profile: Optional[str] = None
+
+    def predict(self, latents, timestep, conditioning, guidance=None):
+        """``latents`` ``[B, C, F, H, W]``; ``timestep`` ``[B]`` in [0, 1] (or ``[B, seq]`` per token, for
+        TI2V's separated timestep); ``conditioning["encoder_hidden_states"]`` ``[B, L, text_dim]``."""
+        return self(
+            hidden_states=latents,
+            timestep=timestep * self.timestep_scale,
+            encoder_hidden_states=conditioning["encoder_hidden_states"],
+            encoder_hidden_states_image=conditioning.get("encoder_hidden_states_image"),
+            return_dict=False,
+        )[0]
+
+    def copy_runtime_settings(self, other: "PrimusWanTransformer") -> None:
+        """Copy the settings that live outside the diffusers config onto ``other`` (a model rebuilt from this one's
+        config, e.g. by the export path)."""
+        other.timestep_scale, other.objective_profile = self.timestep_scale, self.objective_profile
+
+    def save_pretrained(self, save_directory, *args, **kwargs):
+        """Stock ``save_pretrained`` plus the ``primus_wan.json`` sidecar (timestep scale, objective profile)."""
+        out = super().save_pretrained(save_directory, *args, **kwargs)
+        if kwargs.get("is_main_process", True):
+            with open(os.path.join(save_directory, SIDECAR), "w") as f:
+                json.dump(self._sidecar_payload(), f)
+        return out
+
+    def _sidecar_payload(self) -> dict:
+        """What ``primus_wan.json`` holds (subclasses add their own runtime settings)."""
+        return {"timestep_scale": self.timestep_scale, "objective_profile": self.objective_profile}
+
+    def _apply_sidecar(self, saved: dict) -> None:
+        """Restore the runtime settings a ``primus_wan.json`` recorded."""
+        self.timestep_scale = float(saved.get("timestep_scale", self.timestep_scale))
+        self.objective_profile = str(saved.get("objective_profile", self.objective_profile))
+        self.sidecar_objective_profile = saved.get("objective_profile")
+
+    def fsdp_wrap_units(self):
+        return list(self.blocks)
+
+    def ac_ffn_up_linears(self):
+        """Each block's FFN up-projection (``dim -> ffn_dim``), whose output selective AC can keep."""
+        return [block.ffn.net[0].proj for block in self.blocks]
+
+    def quant_filters(self) -> QuantFilters:
+        # The transformer-block linears; embeddings, modulation tables, norms and the output projection stay
+        # in high precision (the numerics recipe of the native backend and the Wan reference).
+        return QuantFilters(include=("blocks.*",), exclude=("*norm*",))
+
+    def _flops_rules(self, latents, conditioning):
+        """``(rules, default_tokens, ctx_img)``: how many positions each linear/conv layer of one sample runs on."""
+        c = self.config
+        _, _, f, h, w = latents.shape
+        pf, ph, pw = c.patch_size
+        img = (f // pf) * (h // ph) * (w // pw)
+        txt = conditioning["encoder_hidden_states"].shape[1]
+        image_ctx = conditioning.get("encoder_hidden_states_image")
+        ctx_img = 0 if image_ctx is None else image_ctx.shape[1]
+        rules = [  # first match wins; unlisted layers see the image tokens
+            ("blocks.*.attn2.to_k", txt),
+            ("blocks.*.attn2.to_v", txt),
+            ("blocks.*.attn2.add_k_proj", ctx_img),
+            ("blocks.*.attn2.add_v_proj", ctx_img),
+            ("condition_embedder.text_embedder", txt),
+            ("condition_embedder.image_embedder", ctx_img),
+            ("condition_embedder", 1),  # timestep embedder and projection: one position per sample
+        ]
+        return rules, img, txt, ctx_img
+
+    def flops_per_sample(self, latents, conditioning):
+        """Training FLOPs of one sample, for MFU (analytic; conventions as ``PrimusFluxTransformer``).
+
+        * Linear/conv layers: 2*in*out per position, 3x for training (forward + backward), 2x for a layer whose
+          weight is frozen (LoRA base layers). Positions: image tokens ``(F/pf)*(H/ph)*(W/pw)`` for the patch
+          embedding, the blocks' q/out/FFN and ``proj_out``; the context length for cross-attention ``to_k/to_v`` and
+          the text embedder; 1 for the timestep embedder and time projection. LoRA adapters follow the layer they wrap.
+        * Attention matmuls (QK^T and PV, ``4*q*kv*heads*head_dim`` per call): self-attention over the image
+          tokens and cross-attention from image to context tokens, in every block, 3x for training. Full attention
+          is counted (no causal halving) and the context at its padded length (``text_len`` 512 from the adapter),
+          since that is what runs. Softmax, norms, RoPE and other elementwise work are ignored.
+        * I2V checkpoints add image-context tokens (``encoder_hidden_states_image``): their embedder, the blocks'
+          ``add_k_proj/add_v_proj`` and the extra attention are counted. (Stock diffusers splits the concatenated
+          context at ``shape[1] - 512``, so the text context must be 512 tokens for this to describe the forward.)
+        * Not counted: activation-checkpoint recompute (MFU measures model work). The activation gradient of the
+          first layers (patch embedding, embedders: their inputs are data) is counted as if it ran (see
+          ``matmul_flops``). TI2V's per-token ``[B, seq]`` timestep runs the timestep embedder and projection on
+          ``seq`` positions instead of one, about 1-2% more than reported; the hook never sees the timestep, so it
+          cannot count that.
+        """
+        rules, img, txt, ctx_img = self._flops_rules(latents, conditioning)
+        c = self.config
+        layers = flops_lib.matmul_flops(self, rules, default_tokens=img, training=True)
+        heads, dim = c.num_attention_heads, c.attention_head_dim
+        per_block = flops_lib.attention_flops(img, img, heads, dim) + flops_lib.attention_flops(
+            img, txt, heads, dim
+        )
+        if ctx_img:
+            per_block += flops_lib.attention_flops(img, ctx_img, heads, dim)
+        return layers + flops_lib.training_flops(c.num_layers * per_block)
+
+    def normalize_latents(self, latents):
+        """Raw VAE posterior -> model space, ``(x - mean) / std`` per channel (Wan 2.1 VAE, 16 channels)."""
+        mean, std = wan_latent_stats(latents.shape[1], latents)
+        return ((latents.float() - mean) / std).to(latents.dtype)
+
+    def denormalize_latents(self, latents):
+        mean, std = wan_latent_stats(latents.shape[1], latents)
+        return (latents.float() * std + mean).to(latents.dtype)
+
+    def conditioning_adapter(self, normalize_latents: bool = False) -> WanConditioningAdapter:
+        """Encoded Wan datasets hold model-space latents; pass ``normalize_latents=True`` for a raw-posterior
+        dataset."""
+        return WanConditioningAdapter(
+            text_len=512,
+            text_dim=self.config.text_dim,
+            normalize_fn=self.normalize_latents if normalize_latents else None,
+        )
+
+    @classmethod
+    def load(cls, config, torch_dtype=None) -> "PrimusWanTransformer":
+        """``from_pretrained`` on a diffusers-format directory or hub id. ``subfolder``: see
+        :func:`resolve_subfolder` (an explicit value, ``''`` for none, wins)."""
+        import os
+
+        path = config.get("load_from_pretrained_path")
+        if not path:
+            raise ValueError("model.config.load_from_pretrained_path is required")
+        subfolder = resolve_subfolder(path, config.get("subfolder"))
+        kwargs = {"torch_dtype": torch_dtype} if torch_dtype is not None else {}
+        model = cls.from_pretrained(path, subfolder=subfolder, **kwargs)
+        sidecar = os.path.join(str(path), subfolder or "", SIDECAR)
+        if os.path.isfile(sidecar):  # a checkpoint saved by this path: restore the runtime settings
+            with open(sidecar) as f:
+                saved = json.load(f)
+            model._apply_sidecar(saved)
+        return model
