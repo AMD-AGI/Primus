@@ -1,0 +1,113 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Discovery of components that register themselves with the trainer.
+
+A package under ``diffusers/`` joins the trainer by providing a module named ``register`` that registers its
+build hooks, state providers, step callbacks or data sources at import time. ``load_all`` imports each
+one, so adding attention, quantization, wrapping, resilience or data support never edits the trainer.
+
+Strict loading: an import failure of a component raises ``ImportError`` with the package name. A silently
+skipped ``distributed`` would train unsynchronised replicas whose logged loss still looks healthy, and a skipped
+``resilience`` or ``metrics`` would drop checkpoint/watchdog/MFU support without a trace. Every component package
+is core. A package may be non-strict only by being listed in ``OPTIONAL_PACKAGES`` (a component that needs an
+extra such as Turbo and has a fallback); none is today. ``strict=True`` also raises for those (CI import check).
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import logging
+import pkgutil
+from typing import List
+
+import primus.backends.diffusion.diffusers as _hf
+
+_LOG = logging.getLogger(__name__)
+
+#: The component packages that must always load: ``load_all`` raises if one fails to import.
+CORE_PACKAGES = frozenset(
+    {
+        "data",
+        "export",
+        "objectives",
+    }
+)
+#: Component packages whose import failure is only a warning (declared optional, e.g. needs an extra). Empty today.
+OPTIONAL_PACKAGES: frozenset = frozenset()
+
+
+def _sources():
+    from primus.backends.diffusion.diffusers.trainer import data_source
+
+    return set(data_source._SOURCES)
+
+
+def _export_options():
+    from primus.backends.diffusion.diffusers import options
+
+    return set(options.snapshot_declarations().get("primus_diffusion_export", ()))
+
+
+#: What each core package must have registered once its ``register`` module ran: ``package -> [(what, lookup, names)]``.
+#: A register module that imports but registers nothing (an edit that dropped a call) is as bad as a missing one.
+REQUIRES = {
+    "data": [("data sources", _sources, {"latents", "online"})],
+    "export": [("options", _export_options, {"dtype"})],
+}
+
+
+def _check_registrations(loaded: List[str]) -> None:
+    for package in sorted(CORE_PACKAGES & set(loaded)):
+        for what, lookup, expected in REQUIRES.get(package, ()):
+            missing = expected - lookup()
+            if missing:
+                raise ImportError(
+                    f"core component package {package!r} imported but did not register its {what}: "
+                    f"{sorted(missing)} missing"
+                )
+
+
+def load_all(strict: bool = False) -> List[str]:
+    loaded: List[str] = []
+    for info in pkgutil.iter_modules(_hf.__path__):
+        if not info.ispkg or info.name in ("models",):
+            continue
+        name = f"{_hf.__name__}.{info.name}.register"
+        kind = "core component" if info.name in CORE_PACKAGES else "component"
+        try:
+            spec = importlib.util.find_spec(name)  # may import the package: a broken __init__ fails here
+        except ImportError as exc:
+            spec, error = None, exc
+        else:
+            error = None
+            if spec is not None:
+                try:
+                    importlib.import_module(name)
+                    loaded.append(info.name)
+                    continue
+                except ImportError as exc:
+                    error = exc
+        if spec is None and error is None:  # no register module
+            if info.name in CORE_PACKAGES:
+                raise ImportError(f"{kind} package {info.name!r} has no register module ({name})")
+            continue
+        if strict or info.name not in OPTIONAL_PACKAGES:
+            raise ImportError(
+                f"{kind} package {info.name!r} failed to import ({error}); refusing to continue without it "
+                f"(it provides hooks the run depends on, e.g. FSDP wrapping, checkpointing or metrics)",
+                name=getattr(error, "name", None),
+            ) from error
+        _LOG.warning("diffusers-path component %r not loaded: %s", info.name, error)
+    absent = CORE_PACKAGES - set(loaded)
+    if absent:
+        raise ImportError(
+            f"core component package(s) {sorted(absent)} not found under {_hf.__name__} "
+            "(missing or renamed directory); refusing to continue without them"
+        )
+    _check_registrations(loaded)
+    return loaded

@@ -1,0 +1,165 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Wan on the diffusers path: hooks, registry, conditioning (CPU, tiny); native parity is checked separately."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+# requires-diffusers: collected only when diffusers imports (see conftest.py)
+
+from primus.backends.diffusion.diffusers import registry  # noqa: E402
+from primus.backends.diffusion.diffusers.models.wan.conditioning import (  # noqa: E402
+    WanConditioningAdapter,
+)
+from primus.backends.diffusion.diffusers.models.wan.model import (  # noqa: E402
+    PrimusWanTransformer,
+)
+
+CFG = dict(
+    patch_size=(1, 2, 2),
+    num_attention_heads=2,
+    attention_head_dim=16,
+    in_channels=4,
+    out_channels=4,
+    text_dim=16,
+    freq_dim=16,
+    ffn_dim=32,
+    num_layers=2,
+)
+TEXT_LEN = 8
+
+
+def tiny(dtype=torch.float32, seed=0):
+    torch.manual_seed(seed)
+    return PrimusWanTransformer(**CFG).to(dtype)
+
+
+def inputs(dtype=torch.float32, b=2, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return (
+        torch.randn(b, 4, 2, 4, 4, generator=g).to(dtype),
+        torch.rand(b, generator=g),
+        torch.randn(b, 5, 16, generator=g).to(dtype),
+    )
+
+
+def test_registered_and_hooks():
+    assert registry.get_by_name("wan").primus_cls is PrimusWanTransformer
+    m = tiny()
+    assert len(m.fsdp_wrap_units()) == 2 and m.cp_plan() is not None
+    registry.validate_requests(m, {"cp": 2, "fp8": True, "mx": True, "lora": True})
+    flt = m.quant_filters()
+    names = [n for n, mod in m.named_modules() if isinstance(mod, torch.nn.Linear) and flt.matches(n)]
+    assert names and all(n.startswith("blocks.") and "norm" not in n for n in names)
+    assert not flt.matches("proj_out") and not flt.matches("condition_embedder.text_embedder.linear_1")
+
+
+def test_predict_shape_and_timestep_scaling():
+    m = tiny()
+    x, t, text = inputs()
+    cond = {"encoder_hidden_states": text}
+    out = m.predict(x, t, cond)
+    assert out.shape == x.shape
+    stock = m(hidden_states=x, timestep=t * 1000, encoder_hidden_states=text, return_dict=False)[0]
+    torch.testing.assert_close(out, stock)
+
+
+def test_conditioning_adapter_pads_and_masks():
+    ad = WanConditioningAdapter(text_len=8, text_dim=16)
+    x, _, text = inputs()
+    mask = torch.tensor([[1, 1, 1, 0, 0]] * 2)
+    lat, cond = ad.adapt({"latents": x, "text_embeds": text, "text_mask": mask})
+    assert lat is x and cond["encoder_hidden_states"].shape == (2, 8, 16)
+    assert cond["encoder_hidden_states"][:, 3:].abs().sum() == 0
+    with pytest.raises(ValueError, match="exceeds"):
+        ad.adapt({"latents": x, "text_embeds": torch.zeros(2, 9, 16)})
+    with pytest.raises(ValueError, match="width"):
+        ad.adapt({"latents": x, "text_embeds": torch.zeros(2, 3, 7)})
+    assert tiny().conditioning_adapter().text_len == 512
+
+
+def test_latent_normalization_hooks_and_adapter():
+    m = tiny()
+    z = torch.zeros(1, 16, 1, 2, 2)
+    n = m.normalize_latents(z)
+    assert n[0, 0, 0, 0, 0] == pytest.approx(0.7571 / 2.8184, rel=1e-3)
+    assert torch.allclose(m.denormalize_latents(n), z, atol=1e-6)
+    ad = m.conditioning_adapter(normalize_latents=True)
+    lat, _ = ad.adapt({"latents": z, "text_embeds": torch.zeros(1, 1, m.config.text_dim)})
+    assert torch.equal(lat, n)
+    assert m.normalize_latents(z)[0, 15, 0, 0, 0] == pytest.approx(
+        0.2921 / 1.9160, rel=1e-3
+    )  # AutoencoderKLWan
+    with pytest.raises(ValueError, match="no latent statistics"):
+        m.normalize_latents(torch.zeros(1, 48, 1, 2, 2))
+    assert m.conditioning_adapter().normalize_fn is None
+
+
+def test_checkpoint_loads_in_stock_diffusers(tmp_path):
+    from diffusers import WanTransformer3DModel
+
+    m = tiny()
+    m.save_pretrained(tmp_path)
+    stock = WanTransformer3DModel.from_pretrained(tmp_path)
+    x, t, text = inputs()
+    with torch.no_grad():
+        a = m.predict(x, t, {"encoder_hidden_states": text})
+        b = stock(hidden_states=x, timestep=t * 1000, encoder_hidden_states=text, return_dict=False)[0]
+    torch.testing.assert_close(a, b)
+    loaded = PrimusWanTransformer.load({"load_from_pretrained_path": str(tmp_path)})
+    with torch.no_grad():
+        torch.testing.assert_close(loaded.predict(x, t, {"encoder_hidden_states": text}), a)
+
+
+def test_load_uses_transformer_subfolder_for_pipeline_dirs(tmp_path):
+    m = tiny()
+    m.save_pretrained(tmp_path / "transformer")
+    (tmp_path / "model_index.json").write_text("{}")
+    loaded = PrimusWanTransformer.load({"load_from_pretrained_path": str(tmp_path)})
+    assert loaded.config.num_layers == 2
+    with pytest.raises(ValueError, match="required"):
+        PrimusWanTransformer.load({})
+
+
+def test_trains_through_the_engine():
+    from primus.backends.diffusion.diffusers.engine import (
+        DiffusersEngine,
+        EngineConfig,
+        objective_loss,
+    )
+    from primus.backends.diffusion.diffusers.objectives.flow_matching import (
+        FlowMatchingObjective,
+    )
+    from primus.backends.diffusion.diffusers.protocols import ExtensionPoints
+
+    eng = DiffusersEngine(tiny(), EngineConfig(lr=3e-3), extension_points=ExtensionPoints())
+    eng.initialize()
+    x, _, text = inputs()
+    lat, cond = eng.module.conditioning_adapter().adapt({"latents": x, "text_embeds": text})
+    batch = {"latents": lat, "conditioning": cond}
+    losses = [
+        eng.train_batch(batch, objective_loss(FlowMatchingObjective(), torch.Generator().manual_seed(0)))[
+            "loss"
+        ]
+        for _ in range(15)
+    ]
+    assert losses[-1] < 0.9 * losses[0]
+
+
+def test_raw_posterior_latents_option_is_removed():
+    from primus.backends.diffusion.diffusers import options
+    from primus.backends.diffusion.diffusers.data import (  # noqa: F401
+        config as _data_config,
+    )
+
+    options.reset_for_tests()
+    try:
+        options.load({"primus_diffusion_data": {"raw_posterior_latents": True}})
+        with pytest.raises(ValueError, match="raw_posterior_latents.*removed"):
+            options.validate()
+    finally:
+        options.reset_for_tests()

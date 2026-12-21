@@ -17,6 +17,7 @@ translating it, and every pretraining improvement reaches RL.
 
 from __future__ import annotations
 
+import logging
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import (
@@ -431,8 +432,8 @@ class ExtensionPoints:
             if handler is not None:
                 try:
                     handler(*args, **kwargs)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception:  # noqa: BLE001 - an abort handler must not mask the original error
+                    logging.getLogger(__name__).debug("%s.%s failed", type(cb).__name__, event, exc_info=True)
 
     def fire_if_present(self, event: str, *args: Any, **kwargs: Any) -> None:
         """Like ``fire`` for events a callback may not implement (``on_metrics``: the metrics of a step reached the host,

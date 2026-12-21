@@ -31,7 +31,7 @@ is to call it; the argument builder does not).
 | `attention/` | attention processor base (SDPA default) |
 | `distributed/` | device-mesh state |
 | `trainer/` | placeholder trainer |
-| `models/<name>/` | model classes (none yet; `models.load_all()` discovers subpackages) |
+| `models/<name>/` | model classes |
 
 The data, engine, export, metrics, objectives, quantization, resilience and samplers packages are added by the changes
 that implement them.
