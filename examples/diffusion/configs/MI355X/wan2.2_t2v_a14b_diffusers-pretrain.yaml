@@ -1,0 +1,72 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:wan2.2_t2v_a14b_diffusers-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    # Wan 2.2 T2V A14B on the diffusers path: ONE expert per run (see wan2.2_t2v_a14b_diffusers.yaml and the README's
+    # "Wan 2.2 A14B" section). This file trains the high-noise expert (`transformer`, sigma in [0.875, 1]); for the
+    # low-noise expert (`transformer_2`, sigma in [0, 0.875]) add, under overrides:
+    #   model:
+    #     config:
+    #       stage: low_noise
+    model: wan2.2_t2v_a14b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:50}
+        gradient_accumulation_steps: 1
+        output_dir: ${OUTPUT_DIR:./output/wan2.2_t2v_a14b_diffusers-pretrain}
+        save_steps: 0
+        seed: 10007
+
+      # Precomputed latents (Wan 2.1 VAE, 16 channels) + UMT5 embeddings, read by a registered data source.
+      data:
+        source: ${DATA_SOURCE:latents}
+        path: ${DATASET_PATH:/data/openvid_1m/encoded/wan2.1_t2v_480x832_81f}
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.01
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: ${SP_SIZE:1}
+
+      # Sampler of the AutoModel / PAM Wan 2.2 configs: shifted draw with flow shift 3.0, the model timestep
+      # sigma * 1000. No loss weighting here: PAM's wan2_2_t2v_a14b-480p29f.yaml has none, while upstream AutoModel's
+      # wan2_2_t2v_flow.yaml sets use_loss_weighting: true (1 + 3 * sigma), so the loss values differ from that one.
+      # The wan_reference profile is the Wan 2.1 recipe and is refused for this model. The draw is restricted to the
+      # expert's sigma window: truncated (default) or, as AutoModel / PAM, clamped. Loss curves only match PAM /
+      # AutoModel with `model.config.sigma_window_mode: clamp`.
+      primus_diffusion_objective:
+        name: flow_matching
+        profile: generic
+        timestep_scheme: shifted
+        shift: 3.0
+
+      # Primus-Turbo flash attention (bf16); needs Primus-Turbo, setup fails without it.
+      primus_diffusion_attention:
+        backend: flash
+
+      # Activation checkpointing ON (the unset default is off). AC is required for Wan 2.2 A14B on one 288 GB GPU at micro-batch 2 and 12,480 tokens/sample: with AC off
+      # peak memory does not fit; AC on fits at some step-time cost.
+      primus_diffusion_parallel:
+        activation_checkpointing: true
+
+      # Perf-safe defaults, as the Wan 2.1 14B preset: `conservative` restores the old behaviour, an option set below
+      # always wins over the policy. The policy also turns on per-block compile (CP = 1, FSDP); set
+      # `primus_diffusion_compile.enable: false` to opt out.
+      primus_diffusion_perf:
+        policy: performance
+        # Sync-free is pinned off here: sync-free + compile have never run together and sync-free never at real size.
+        # Remove this line once that screen passes.
+        sync_free: false

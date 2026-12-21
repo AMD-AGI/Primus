@@ -1,0 +1,84 @@
+work_group: ${PRIMUS_TEAM:local}
+user_name: ${PRIMUS_USER:local}
+exp_name: ${PRIMUS_EXP_NAME:wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain}
+workspace: ${PRIMUS_WORKSPACE:./output}
+
+platform:
+  config: platform_local.yaml
+
+modules:
+  pre_trainer:
+    framework: diffusion
+    config: pre_trainer.yaml
+
+    # Step-time / memory measurement of Wan 2.2 T2V A14B on the diffusers path, the counterpart of the AutoModel recipe
+    # examples/automodel/configs/MI355X/diffusion/wan2_2_t2v_a14b-480p29f.yaml: random latents of 480x832 x 29 frames
+    # (latent 16 x 8 x 60 x 104, 12,480 video tokens per sample), text 512 x 4096, 2 samples per GPU per step, FSDP2
+    # over 8 GPUs (global batch 16), activation checkpointing off, lr 1e-5 constant. It trains the high-noise expert
+    # (`transformer`); the low-noise expert has the same shape and cost (override model.config.stage: low_noise).
+    model: wan2.2_t2v_a14b_diffusers.yaml
+    overrides:
+      training:
+        steps: ${MAX_STEPS:40}
+        gradient_accumulation_steps: 1
+        # One directory per run: set OUTPUT_DIR to a unique path per run (the default under ./output is for a single local trial); run_summary.json and
+        # profile traces are written here.
+        output_dir: ${OUTPUT_DIR:./output/wan2.2_t2v_a14b_diffusers-synthetic-480p29f-pretrain}
+        save_steps: 0
+        seed: 10007
+
+      # Measurement runs write nothing but run_summary.json and never resume from an earlier run's checkpoint.
+      checkpoint:
+        resume: false
+        final_save: false
+
+      data:
+        source: synthetic_latents
+
+      optimizer:
+        lr: 1.0e-5
+        weight_decay: 0.0
+        betas: [0.9, 0.999]
+
+      lr_scheduler:
+        type: constant
+
+      parallelism:
+        sp_size: 1
+
+      # The AutoModel recipe's draw (uniform, flow shift 3.0, no loss weighting), restricted to the expert's window.
+      primus_diffusion_objective:
+        name: flow_matching
+        profile: generic
+        timestep_scheme: shifted
+        shift: 3.0
+
+      # Primus-Turbo flash attention (bf16); needs Primus-Turbo, setup fails without it.
+      primus_diffusion_attention:
+        backend: flash
+
+      primus_diffusion_data:
+        batch_size: 2
+        seed: 0
+        synthetic:
+          latent_c: 16
+          latent_t: 8
+          latent_h: 60
+          latent_w: 104
+          text_len: 512
+          text_dim: 4096
+          per_step: false
+          device_resident: true  # the batch lives on the GPU: no unpinned host copy per step
+
+      # Perf-safe defaults: the conservative measurement recipe (today's behaviour). The `performance` variant is this file with
+      # `policy: performance` (see the "Performance policy" section of the README).
+      primus_diffusion_perf:
+        policy: conservative
+
+      # Activation checkpointing ON. AC is required for Wan 2.2 A14B on one 288 GB GPU at micro-batch 2 and 12,480 tokens/sample: with AC off
+      # peak memory does not fit; AC on fits at some step-time cost.
+      primus_diffusion_parallel:
+        activation_checkpointing: true
+
+      primus_diffusion_metrics:
+        memory: true
