@@ -137,6 +137,52 @@ def test_an_mxfp4_backward_makes_mxfp4_the_lowest_linear_precision():
     assert {"mxfp6_backward", "mxfp6_backend"} <= ml.UNDERSTOOD_KEYS["primus_diffusion_precision"]
 
 
+@pytest.mark.parametrize(
+    "backward, prequant, bf16_ag, reduce_dtype, want",
+    [
+        ("mxfp4", True, True, "float32", "mxfp4"),  # the MXFP4 gradient packs are on the wire
+        (
+            "mxfp4",
+            False,
+            True,
+            "float32",
+            "bfloat16",
+        ),  # the bf16 gather is the lowest without the pre-quantized one
+        ("mxfp4", False, False, "float32", "fp32"),
+        ("mxfp4", False, False, "bfloat16", "bfloat16"),  # a bf16 reduce-scatter is the lowest
+    ],
+)
+def test_the_comm_precision_counts_the_reduce_dtype_and_the_prequantized_gather(
+    backward, prequant, bf16_ag, reduce_dtype, want
+):
+    got = ml.derived_precisions(
+        "mxfp6",
+        "flash",
+        bf16_ag,
+        "float32",
+        backward,
+        mxfp6_prequant_gather=prequant,
+        reduce_dtype=reduce_dtype,
+    )
+    assert got["comm"] == want and set(got.values()) <= ml.ALLOWED_NUMERICAL_PRECISIONS
+
+
+def test_the_prequantized_gather_needs_an_mxfp6_linear_and_the_reduce_dtype_must_be_known():
+    with pytest.raises(ValueError, match="needs primus_diffusion_precision.linear: mxfp6"):
+        ml.derived_precisions("bf16", "flash", True, "float32", mxfp6_prequant_gather=True)
+    with pytest.raises(ValueError, match="reduce dtype 'float16' has no known disclosure value"):
+        ml.derived_precisions("bf16", "flash", True, "float32", reduce_dtype="float16")
+
+
+def test_the_keys_of_the_fsdp_recipes_are_accounted_for():
+    ml.check_understood(
+        {
+            "primus_diffusion_parallel": {"sharding": "zero3", "reduce_dtype": "float32"},
+            "primus_diffusion_precision": {"linear": "mxfp6", "mxfp6_prequant_gather": True},
+        }
+    )
+
+
 def test_an_unknown_parameter_dtype_is_refused_not_guessed():
     with pytest.raises(ValueError, match="no known disclosure value"):
         ml.derived_precisions("bf16", "flash", False, "float16")
@@ -145,7 +191,6 @@ def test_an_unknown_parameter_dtype_is_refused_not_guessed():
 @pytest.mark.parametrize(
     "section, key",
     [
-        ("primus_diffusion_parallel", "reduce_dtype"),
         ("primus_diffusion_parallel", "param_all_gather"),
         ("primus_diffusion_precision", "fprop"),
         ("primus_diffusion_attention", "kernel"),

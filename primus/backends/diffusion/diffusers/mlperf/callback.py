@@ -179,14 +179,19 @@ class MLPerfCallback(BaseStepCallback):
 
         mllog_utils.check_understood(options.loaded_sections())
         param_dtype = str(next(trainer.engine.module.parameters()).dtype).replace("torch.", "")
+        fsdp = bool(trainer.engine._is_fsdp())
+        precision = Precision.from_options()
         return mllog_utils.derived_precisions(
-            Precision.from_options().linear,
+            precision.linear,
             attention_turbo.installed_backend(),
             # blocks or all: the lowest gather dtype is bf16. The bf16 gather only happens when FSDP was built: at one
             # rank the mode stays in the options but is inert (nothing is gathered), so the fp32 params are the comm dtype.
-            fsdp_options.bf16_gather_mode_from_options() != "off" and bool(trainer.engine._is_fsdp()),
+            fsdp_options.bf16_gather_mode_from_options() != "off" and fsdp,
             param_dtype,
-            Precision.from_options().mxfp6_backward,
+            precision.mxfp6_backward,
+            # the pre-quantized gather and the reduce dtype are FSDP2's: inert without it
+            mxfp6_prequant_gather=precision.mxfp6_prequant_gather and fsdp,
+            reduce_dtype=fsdp_options.reduce_dtype_from_options() if fsdp else "float32",
         )
 
     def _check_run(self, trainer: Any, cfg: MlperfConfig) -> None:
