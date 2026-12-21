@@ -427,24 +427,21 @@ def test_a_stream_with_another_config_is_refused_for_all_streams(fresh_options, 
     assert not any(fused_mlp.is_bound(ff) for ff in streams(model))  # never half-applied
 
 
-def test_a_linear_with_a_forward_precision_switch_is_refused(fresh_options, turbo_fake):
-    """A linear with a forward-precision switch carries ``heal_config`` (the config after ``fprop_override == "mxfp6"``); the fused
-    forward reads ``fc1.config`` only, so it would ignore the heal: refused, not silently bound."""
+def test_a_linear_with_a_forward_override_set_at_build_is_refused(fresh_options, turbo_fake):
+    """A linear whose ``fprop_override`` is already set when the fused MLP is built (what the schedule sets from the switch step on)
+    would run another forward than the one the fused op reads at build: refused, not silently bound. The switch that flips later is
+    followed per call (``forward_switched``), see ``test_flux_fused_a6w4``."""
     model = build(flux(), **MXFP6)
     fc1 = model.transformer_blocks[0].ff_context.net[0].proj
-    fc1.heal_config = SimpleNamespace(name="healed")
+    fc1.fprop_override = "fp8"
     with pytest.raises(
-        ValueError, match=r"transformer_blocks\[0\]\.ff_context\.net\.0\.proj has a forward-precision switch"
+        ValueError,
+        match=r"transformer_blocks\[0\]\.ff_context\.net\.0\.proj already holds a forward override",
     ):
         fused_mlp.enable(model)
     assert not any(fused_mlp.is_bound(ff) for ff in streams(model))
-
-    fc1.heal_config = None
-    fc1.fprop_override = "mxfp6"  # what the schedule sets after the switch step
-    with pytest.raises(ValueError, match="forward-precision switch"):
-        fused_mlp.enable(model)
     fc1.fprop_override = None
-    # an MXFP6 linear without the switch is bound
+    # an MXFP6 linear without an override is bound
     assert fused_mlp.enable(model) == {"feed_forward": 2 * DUAL}
 
 
@@ -520,13 +517,13 @@ def test_check_stream_refusals():
         fused_mlp.check_stream("ff", ff)
 
     ff = _linear_ff()
-    ff.net[2].heal_config = SimpleNamespace(name="healed")  # a heal config
-    with pytest.raises(ValueError, match=r"ff\.net\.2 has a forward-precision switch"):
+    ff.net[2].fprop_override = "fp8"
+    with pytest.raises(ValueError, match=r"ff\.net\.2 already holds a forward override"):
         fused_mlp.check_stream("ff", ff)
 
     ff = _linear_ff()
-    ff.net[0].proj.fprop_override = "mxfp6"
-    with pytest.raises(ValueError, match=r"ff\.net\.0\.proj has a forward-precision switch"):
+    ff.net[0].proj.fprop_override = "fp8"
+    with pytest.raises(ValueError, match=r"ff\.net\.0\.proj already holds a forward override"):
         fused_mlp.check_stream("ff", ff)
 
     ff = _linear_ff()

@@ -45,10 +45,20 @@ it gathers. At train begin, when nothing changes, it calls the reset once as a c
 its own scale, so the forward scaling state of its linear is Turbo's activation-only one (``operands=("input",)``, which Turbo's op requires for a
 pre-quantized weight and refuses for any other); a linear whose weight gathers as bf16 keeps the state of both operands.
 
-Under ``torch.compile`` the attribute flip is a guard change, i.e. one recompile of the blocks at the switch (native
-precompiles the FP8 forward; ``switch_precompile`` is not offered here); there is no compile run behind it, so the
-``performance`` policy keeps the compile default off (``perf.policy.quant_modes_from_options`` counts the switch as ``fp8``)
-and an explicit ``compile.enable: true`` is refused at setup.
+The Flux fused MLP keys (``FUSED_MLP_KEYS``: Turbo's A6W4 ``mlp_fp6``, ``mlp_proj_fp6`` and ``linear_act_fp6``) are on for the steps before
+the switch and off from it on: the fused blocks read ``fprop_override`` on every call (``turbo.forward_switched``) and then run the stock
+expression over their linears, which run the FP8 forward, so the MLP is unfused in FP8 after the switch. The schedule logs the two
+states, with the keys that are on, at train begin and at the flip.
+
+Under ``torch.compile`` the attribute flip is a guard change, i.e. one more compiled entry per block class at the switch. Turbo passes
+the readiness of each operand of a forward scaling state to ``gemm_fp8`` as Python bools, so a compiled block has two FP8 training graphs:
+the first forward after the states were made or reset (the operands cast dynamically) and every later one, after the first
+``recipe.step()``. An MLPerf run builds them in its warm-up: :meth:`precompile_scope` puts the model in the forward of the switched
+steps (the FP8 forward, the FP8 payloads of the weight gather, the weights' amax) for one more warm-up pass
+(``evaluation.warmup(precompile=...)``, at least two training steps, the recipe stepped after each by :meth:`on_warmup_step_end`),
+so the graphs and the kernels of the switched steps are built before step 0, and puts everything back, with the recipe reset, when the pass
+ends. Without that warm-up the entries are built at the switch step. The ``performance`` policy keeps the compile default off for a
+switch run (``perf.policy.quant_modes_from_options`` counts the switch as ``fp8``); an explicit ``compile.enable: true`` is honoured.
 The restore is in place, so an evaluation pass adds no recompile of its own.
 """
 
@@ -65,10 +75,30 @@ from primus.backends.diffusion.diffusers.quantization.swap import MARK
 
 _LOG = logging.getLogger(__name__)
 
+_ABSENT = object()  #: "the linear holds no ``fprop_override`` instance attribute" (``precompile_scope``)
+
+
+def _set_override(module: Any, value: Optional[str]) -> None:
+    """Set ``module.fprop_override`` to ``value``, or with ``None`` drop the instance attribute (the class attribute is ``None``).
+    Before the switch step a linear holds no instance attribute, and Dynamo guards the graphs of the steps before the switch on that
+    absence: writing ``None`` would create it and fail those guards (a recompile of every block class after a rollback or a run's
+    end), as ``precompile_scope`` avoids on exit."""
+    if value is None:
+        module.__dict__.pop("fprop_override", None)
+    else:
+        module.fprop_override = value
+
+
 #: the swap label of the linears whose forward can be switched
 SWITCHABLE_LABEL = "mxfp4"
 #: the swap label of the A6W4 linears (``Float6Linear``); one switches when the swap gave it an ``fp8_config``
 A6W4_LABEL = "mxfp6"
+#: the Flux keys that run Turbo's fused A6W4 MLP ops: active before the switch step, off from it on (``turbo.forward_switched``). The keys that ride on them
+#: (``fused_gated_residual``, ``fused_bias_colsum``) act through the fused MLP's outputs and stop with them
+FUSED_MLP_KEYS = tuple(
+    f"primus_diffusion_flux.{k}"
+    for k in ("fused_mlp", "fused_single_mlp", "fused_single_act_pack", "fused_linear1")
+)
 
 
 def _log(msg: str) -> None:
@@ -108,6 +138,11 @@ class FpropSwitchSchedule(BaseStepCallback):
             False  #: inside an evaluation pass that Turbo's ``preserve_delayed_scaling`` covers
         )
         self._eval_fp8 = True  #: whether evaluation runs the FP8 forward (``eval_precision`` is not ``bf16``)
+        self._warming = False  #: inside :meth:`precompile_scope`: the warm-up passes step the recipe (:meth:`on_warmup_step_end`)
+        self._a6w4 = False  #: the A6W4 -> FP8 switch is on (``Precision.a6w4_fp8_switch``)
+        self._fused_on: List[str] = (
+            []
+        )  #: the ``FUSED_MLP_KEYS`` that are on, by their key name, while an A6W4 switch is on
         self._gather: Optional[Any] = (
             None  #: ``FP8GatherSwitch`` when the weights are gathered pre-quantized (``mxfp6_prequant_gather``)
         )
@@ -116,11 +151,10 @@ class FpropSwitchSchedule(BaseStepCallback):
     def on_setup(self, trainer: Any) -> None:
         """Refuse at setup what the A6W4 -> FP8 switch is not validated with: only FSDP2 (``zero3`` / ``zero2``, HSDP through
         ``dp_replicate``; the delayed scale states are per rank, and the replicated layouts have not run them), context
-        parallelism (``parallelism.sp_size > 1``: each rank's delayed activation scale would come from its own sequence shard), an
-        explicit ``compile.enable: true`` (no compiled run covers the switch), a ``fp8_format`` other than the default when no
-        other linear runs fp8 (the switched forward is always E4M3, so the key would be ignored), activation checkpointing (no
-        run has checked that a recomputed forward folds into the recipe's maxima as the first one did) and the DPO objective (its
-        reference forward would fold its activations into the step's maxima).
+        parallelism (``parallelism.sp_size > 1``: each rank's delayed activation scale would come from its own sequence shard), a
+        ``fp8_format`` other than the default when no other linear runs fp8 (the switched forward is always E4M3, so the key would be
+        ignored), activation checkpointing (no run has checked that a recomputed forward folds into the recipe's maxima as the first
+        one did) and the DPO objective (its reference forward would fold its activations into the step's maxima).
         """
         p = prec.Precision.from_options()
         if not p.a6w4_fp8_switch:
@@ -163,21 +197,16 @@ class FpropSwitchSchedule(BaseStepCallback):
                 "through the same scaling states, so its activations would fold into the maxima the next scales come from, which is not "
                 "the native recipe"
             )
-        if options.explicit("primus_diffusion_compile.enable") and options.flag(
-            "primus_diffusion_compile.enable", False
-        ):
-            raise ValueError(
-                "primus_diffusion_compile.enable: true is refused with primus_diffusion_precision.fprop_switch_step and the A6W4 forward: "
-                "no compiled run covers the switch to FP8 (the flip recompiles the blocks, and a delayed scale state held by a module has "
-                "not been traced under fullgraph); leave compile.enable unset (the performance policy keeps it off) until the compiled "
-                "switch is validated"
-            )
 
     def on_train_begin(self, trainer: Any) -> None:
         p = prec.Precision.from_options()
         self._clear()  # a run that ended in an error never reached on_train_end
         self.last_step = None
         self.switch_step, self.after = p.fprop_switch_step, p.fprop_after_switch
+        self._a6w4 = p.a6w4_fp8_switch
+        self._fused_on = (
+            [k.rsplit(".", 1)[1] for k in FUSED_MLP_KEYS if options.flag(k, False)] if self._a6w4 else []
+        )
         if self.switch_step > 0:
             self._modules = self._switchable(trainer.engine.module)
             if not self._modules:
@@ -201,6 +230,8 @@ class FpropSwitchSchedule(BaseStepCallback):
         step = int(trainer.step)
         self._apply(step)
         self._apply_gather(step, train_begin=True)
+        if not self.switched:  # the flip of a run that starts switched is logged by ``_apply``
+            self._note_fused(step, False)
         # the checkpoint of step ``step`` was saved after step ``step - 1`` ended, so it recorded ``wanted(step)``
         if self.saved_switched is not None and self.saved_switched != self.wanted(step):
             _LOG.warning(
@@ -232,6 +263,14 @@ class FpropSwitchSchedule(BaseStepCallback):
         """
         if self._preserving:
             self.recipe.step()
+
+    def on_warmup_step_end(self, trainer: Any) -> None:
+        """After each training pass of the warm-up inside :meth:`precompile_scope`: step the recipe as ``on_step_end`` does after an
+        optimizer step, so the second pass casts with scales and the compiled block builds its second FP8 training graph.
+        """
+        if self._warming:
+            self.recipe.step()
+            self._stepped = True
 
     def on_train_end(self, trainer: Any) -> None:
         self._clear()
@@ -269,6 +308,45 @@ class FpropSwitchSchedule(BaseStepCallback):
                 yield
             finally:
                 self._preserving = False
+
+    @contextlib.contextmanager
+    def precompile_scope(self, trainer: Any) -> Iterator[bool]:
+        """One warm-up pass in the forward of the steps from the switch on (``evaluation.warmup(precompile=...)``, with at least two training
+        steps for the two FP8 training graphs, the recipe stepped after each by :meth:`on_warmup_step_end`): every switchable linear runs the FP8
+        forward and, with ``mxfp6_prequant_gather``, the weights gather FP8 payloads (the amax is measured, FSDP2 builds the new gather layout), so
+        the graphs and kernels of the switched steps are built before step 0 and the switch step does not stall on them. Yields ``True`` inside it,
+        and ``False`` (nothing changed) when no A6W4 switch is on or the model is already switched. On exit the forward (a linear that held no
+        ``fprop_override`` instance attribute holds none again), the payloads and the gather layout are back to the steps before the switch, and the
+        recipe is reset: the warm-up's scales never reach a training step (the switch makes its own). A collective on every rank with the FP8
+        gather (the amax), so every rank enters and leaves it at the same point.
+        """
+        if not self._a6w4 or self.switched or not self._modules:
+            yield False
+            return
+        before = []  # (module, the instance attribute it held, or _ABSENT)
+        try:
+            for _, m in self._modules:
+                before.append((m, m.__dict__.get("fprop_override", _ABSENT)))
+                m.fprop_override = self.after
+            if self._gather is not None:
+                self._gather.set_fp8(True)
+            self._warming = True
+            yield True
+        finally:
+            self._warming = False
+            # Back to what each linear held on entry. Before the switch step a linear has no instance attribute (``_apply`` writes none, the
+            # class attribute is ``None``), and Dynamo guards the graphs of the steps before the switch on that absence: writing ``None`` here
+            # would create it and fail those guards, so every block class would recompile at step 0.
+            for m, held in before:
+                if held is _ABSENT:
+                    m.__dict__.pop("fprop_override", None)
+                else:
+                    m.fprop_override = held
+            try:
+                if self._gather is not None:
+                    self._gather.set_fp8(False)
+            finally:
+                self.reset_states()
 
     # -- internals -----------------------------------------------------------------------------------
     @staticmethod
@@ -357,27 +435,41 @@ class FpropSwitchSchedule(BaseStepCallback):
         if self.switch_step == 0 or (want == self.switched and not (want and self._stale())):
             return
         for _, m in self._modules:
-            m.fprop_override = self.after if want else None
+            _set_override(m, self.after if want else None)
         if want != self.switched:
             _log(
                 f"[precision] step {step}: MXFP4 forward -> {self.after}"
                 if want
                 else f"[precision] step {step}: MXFP4 forward restored (the step is before the switch)"
             )
+            self._note_fused(step, want)
         self.switched = want
 
+    def _note_fused(self, step: int, switched: bool) -> None:
+        """Log which of the fused MLP keys are active: before the switch they run Turbo's fused A6W4 ops, from it on the MLP is unfused in FP8."""
+        if not self._fused_on:
+            return
+        keys = ", ".join(self._fused_on)
+        _log(
+            f"[precision] step {step}: fused MLP keys inactive ({keys}): the MLP runs unfused, in FP8"
+            if switched
+            else f"[precision] step {step}: fused MLP keys active ({keys}): they turn off at step {self.switch_step}, where the MLP runs unfused, in FP8"
+        )
+
     def _stale(self) -> bool:
-        return any(m.fprop_override != self.after for _, m in self._modules)
+        return any(getattr(m, "fprop_override", None) != self.after for _, m in self._modules)
 
     def _clear(self) -> None:
         gather, self._gather = self._gather, None
         if gather is not None:
             gather.restore()
         for _, m in self._modules:
-            m.fprop_override = None
+            _set_override(m, None)
             if getattr(m, "fp8_state", None) is not None:
                 m.fp8_state = None
         self.recipe = None
-        self._stepped = self._preserving = False
+        self._stepped = self._preserving = self._warming = False
         self.switched = False
+        self._a6w4 = False
+        self._fused_on = []
         self._modules = []

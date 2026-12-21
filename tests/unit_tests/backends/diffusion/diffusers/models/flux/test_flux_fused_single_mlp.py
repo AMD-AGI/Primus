@@ -611,13 +611,13 @@ def test_check_block_refusals():
         fused_single_mlp.check_block("block", block)
 
 
-@pytest.mark.parametrize("switch", [{"heal_config": object()}, {"fprop_override": "fp8"}])
-def test_a_forward_precision_switch_is_refused(switch):
-    """A heal / override config would not be followed by the fused forward: it reads the config only."""
+@pytest.mark.parametrize("linear", ["proj_mlp", "proj_out"])
+def test_a_forward_override_set_at_build_is_refused(linear):
+    """An ``fprop_override`` already set when the block is built is not followed by the fused forward (the A6W4 -> FP8 switch that
+    flips later is, per call): refused, on either linear."""
     block = _linear_block()
-    for name, value in switch.items():
-        setattr(block.proj_mlp, name, value)
-    with pytest.raises(ValueError, match="forward-precision switch"):
+    getattr(block, linear).fprop_override = "fp8"
+    with pytest.raises(ValueError, match=rf"{linear} already holds a forward override"):
         fused_single_mlp.check_block("block", block)
 
 

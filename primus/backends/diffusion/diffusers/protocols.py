@@ -459,6 +459,21 @@ class ExtensionPoints:
                     stack.enter_context(scope(trainer))
             yield
 
+    @contextlib.contextmanager
+    def precompile_scope(self, trainer: Any):
+        """One warm-up pass in the forward of later steps (the A6W4 -> FP8 forward switch): enter the ``precompile_scope(trainer)`` context
+        manager of every callback that has one (an optional member, like ``eval_scope``), in priority order, and leave them in the reverse order,
+        also when the pass raises. Each yields whether it put the model in that forward; the scope yields ``True`` when any did, and the warm-up
+        then runs its passes once more inside it, so the compiled graphs and kernels of those steps are built before the first step.
+        """
+        with contextlib.ExitStack() as stack:
+            active = False
+            for cb in self.step_callbacks:
+                scope = getattr(cb, "precompile_scope", None)
+                if scope is not None:
+                    active = bool(stack.enter_context(scope(trainer))) or active
+            yield active
+
     def validate_setup(self, trainer: Any) -> None:
         """Run ``on_setup(trainer)`` of every callback that has one; the trainer is to call it
         in ``setup()`` (before the model is built): a callback refuses a bad configuration here instead of at ``on_train_begin``. Errors propagate.
