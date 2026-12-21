@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Flux blocks that call Primus-Turbo's fused FLUX ops (``primus_diffusion_flux.fused_gelu`` / ``fused_adaln`` /
-``fused_adaln_dual``).
+``fused_adaln_dual`` / ``fused_ln_modulate``).
 
 The ops live in Primus-Turbo (``primus_turbo.pytorch.ops``); this module only wires them, with no kernel and no custom
 autograd of its own. The block forwards (``fused_forwards.py``, the wiring of the AutoModel backend's FLUX patches, copied so that this
@@ -13,14 +13,16 @@ backend does not import that package) are bound to the
 block *instances* of the model (``module.forward = MethodType(...)``) instead of patched onto the diffusers classes, so
 a run that does not ask for them, and every other model in the process, keeps diffusers' code.
 
-=====================  =================================  ====================================================
-key                    Turbo op                           replaces
-=====================  =================================  ====================================================
-``fused_gelu``         ``linear_gelu``                    MLP up-projection + tanh GELU (both block types) and,
-                                                          in a single-stream block, the concat for ``proj_out``
-``fused_adaln``        ``adaln_modulate``                 single-stream cat + LayerNorm + modulation (gfx950)
-``fused_adaln_dual``   ``gated_residual_adaln``           dual-stream gated residual + second adaLN (gfx950)
-=====================  =================================  ====================================================
+=========================  ===============================  ====================================================
+key                        Turbo op                         replaces
+=========================  ===============================  ====================================================
+``fused_gelu``             ``linear_gelu``                  MLP up-projection + tanh GELU (both block types) and,
+                                                            in a single-stream block, the concat for ``proj_out``
+``fused_adaln``            ``adaln_modulate``               single-stream cat + LayerNorm + modulation (gfx950)
+``fused_adaln_dual``       ``gated_residual_adaln``         dual-stream gated residual + second adaLN (gfx950)
+``fused_ln_modulate``      ``adaln_modulate_bsh_alias``     LayerNorm + modulation of every block norm (below), with a
+                                                            one-pass backward (Primus-Turbo #745)
+=========================  ===============================  ====================================================
 
 ``fused_adaln`` re-implements the single-stream forward of ``fused_gelu``, so it needs ``fused_gelu``.
 
@@ -28,12 +30,36 @@ key                    Turbo op                           replaces
 through the attention processor, not a block forward (``fused_qk_norm_rope.py``); it needs ``fused_qkv`` and is
 independent of the three keys above.
 
+``fused_ln_modulate`` (``ops/adaln_bsh.py``; any GPU the Triton kernels run on, BF16 ``[B, S, H]`` with ``H <= 8192``) is a
+separate key on purpose: it is another op (``adaln_modulate`` of ``fused_adaln`` is a gfx950 FlyDSL kernel with
+its own forward and a BF16 modulation), another arithmetic (FP32 ``1 + scale``, one rounding) and another scope (it has no
+``linear_gelu`` and no linear in it, so it composes with a quantized linear). It replaces the LayerNorm + modulation and its
+backward only; every linear stays a module call. What each key replaces:
+
+=========================  ==========================  ===========================  ===========================
+LayerNorm site             stock                       ``fused_ln_modulate``        with ``fused_adaln_dual``
+=========================  ==========================  ===========================  ===========================
+dual ``norm1``             Inductor                    ``adaln_modulate_bsh``       the same (not replaced by dual)
+dual ``norm1_context``     Inductor                    ``adaln_modulate_bsh``       the same
+dual ``norm2`` + gate      Inductor                    ``adaln_modulate_bsh``       ``gated_residual_adaln`` (the dual
+                                                                                    op takes it, forward and backward)
+dual ``norm2_context``     Inductor                    ``adaln_modulate_bsh``       ``gated_residual_adaln``
+single ``norm``            Inductor (cat + LN)         ``adaln_modulate_bsh``       the same
+=========================  ==========================  ===========================  ===========================
+
+(``adaln_modulate_bsh`` = ``adaln_modulate_bsh_alias`` in every site: it also returns its input, for the residual path.) So
+the two keys never replace the same norm: ``fused_adaln_dual`` keeps the second norm of each dual block (and the gated
+residual in front of it), ``fused_ln_modulate`` takes the first norm of each dual block and the single block's norm, and
+takes the second ones too when ``fused_adaln_dual`` is off. ``fused_ln_modulate`` and ``fused_adaln`` / ``fused_gelu`` are
+refused together: ``fused_gelu`` and ``fused_adaln`` bind the single block's whole forward (``linear_gelu``), this key binds
+its own.
+
 Where the options differ from the AutoModel patches: a request that cannot be honoured **raises** at model build
 (missing Turbo op, not gfx950 for the adaLN ops, diffusers forward not the pinned one, a block that is quantized, LoRA'd
 or tensor-parallel) instead of declining with a warning. What is decided per call stays a fallback to diffusers' forward,
-as in AutoModel, for what the op cannot serve: a non-CUDA activation, a block with a hook or another norm. A shape limit of
-the op (tile multiples of the token count and hidden size) is not checked here: the op raises, or runs its own unfused
-path.
+as in AutoModel, for what the op cannot serve: a non-CUDA activation, a block with a hook or another norm (the
+``fused_ln_modulate`` forwards log the reason of such a call once, in an eager run). A shape limit of the op (tile multiples
+of the token count and hidden size) is not checked here: the op raises, or runs its own unfused path.
 
 The ops are not autocast-aware, they take BF16 operands only, so every forward hands its operands over through
 ``fused_forwards.op_operands``, per call. Under BF16 autocast, the trainer's default over FP32 master weights, a floating operand that is not BF16 (an FP32 parameter, the FP32
@@ -64,14 +90,18 @@ from primus.backends.diffusion.diffusers.models.flux import fused_qk_norm_rope a
 _LOG = logging.getLogger(__name__)
 
 SECTION, GELU_KEY, ADALN_KEY, ADALN_DUAL_KEY = fwd.SECTION, fwd.GELU_KEY, fwd.ADALN_KEY, fwd.ADALN_DUAL_KEY
-options.declare(SECTION, "fused_gelu", "fused_adaln", "fused_adaln_dual")  # all false
+LN_MODULATE_KEY = f"{SECTION}.fused_ln_modulate"
+options.declare(SECTION, "fused_gelu", "fused_adaln", "fused_adaln_dual", "fused_ln_modulate")  # all false
 
 _KEY_NAMES = (
     (GELU_KEY, "gelu"),
     (ADALN_KEY, "adaln"),
     (ADALN_DUAL_KEY, "adaln_dual"),
+    (LN_MODULATE_KEY, "ln_modulate"),
 )
 FUSED_OPS_HOOK_ORDER = 160
+#: ``fused_single_mlp`` (``fused_single_mlp.py``) binds its own single-block forward; read by name (it imports this module)
+SINGLE_MLP_KEY = f"{SECTION}.fused_single_mlp"
 _FLAG = "_primus_flux_fused_ops"  # on every block / FeedForward that was bound
 CLONE_FLAG = "_primus_clone_outputs"  # set by ``PrimusFluxTransformer.prepare_for_compile`` on single blocks
 
@@ -81,6 +111,7 @@ def requested() -> Dict[str, bool]:
         "gelu": options.flag(GELU_KEY, False),
         "adaln": options.flag(ADALN_KEY, False),
         "adaln_dual": options.flag(ADALN_DUAL_KEY, False),
+        "ln_modulate": options.flag(LN_MODULATE_KEY, False),
     }
 
 
@@ -130,10 +161,11 @@ def turbo_ops(key: str, *names: str, gfx950_only: bool = False):
 # --- pinned diffusers forwards ---------------------------------------------------------------
 
 
-def _check_pinned(gelu: bool, adaln: bool, dual: bool) -> None:
+def _check_pinned(gelu: bool, adaln: bool, dual: bool, ln_modulate: bool = False) -> None:
     """The forwards below re-implement diffusers' (0.38.0 to 0.43.0); refuse any other source. Only the functions a
     requested key re-implements are checked: ``fused_gelu`` the single block, ``FeedForward`` and ``GELU`` forwards,
-    ``fused_adaln`` also the single block's adaLN, ``fused_adaln_dual`` the double block."""
+    ``fused_adaln`` also the single block's adaLN, ``fused_adaln_dual`` the double block, and ``fused_ln_modulate``
+    both block forwards and both adaLN forwards (``AdaLayerNormZero.forward`` only it re-implements)."""
     from diffusers.models.activations import GELU
     from diffusers.models.attention import FeedForward
     from diffusers.models.normalization import AdaLayerNormZeroSingle
@@ -143,24 +175,35 @@ def _check_pinned(gelu: bool, adaln: bool, dual: bool) -> None:
     )
 
     wanted = {}
-    if gelu:
+    if gelu or ln_modulate:
         wanted["FluxSingleTransformerBlock.forward"] = (
             FluxSingleTransformerBlock.forward,
             fwd.SINGLE_FORWARD_DIGEST,
         )
+    if gelu:
         wanted["FeedForward.forward"] = (FeedForward.forward, fwd.FEED_FORWARD_DIGEST)
         wanted["GELU.forward"] = (GELU.forward, fwd.GELU_FORWARD_DIGEST)
-    if adaln:
+    if adaln or ln_modulate:
         wanted["AdaLayerNormZeroSingle.forward"] = (
             AdaLayerNormZeroSingle.forward,
             fwd.ADA_NORM_FORWARD_DIGEST,
         )
-    if dual:
+    if dual or ln_modulate:
         wanted["FluxTransformerBlock.forward"] = (FluxTransformerBlock.forward, fwd.DUAL_FORWARD_DIGEST)
+    if ln_modulate:
+        from diffusers.models.normalization import AdaLayerNormZero
+
+        wanted["AdaLayerNormZero.forward"] = (AdaLayerNormZero.forward, fwd.ADA_NORM_ZERO_FORWARD_DIGEST)
+        from diffusers.models.normalization import AdaLayerNormZero
+
+        wanted["AdaLayerNormZero.forward"] = (AdaLayerNormZero.forward, fwd.ADA_NORM_ZERO_FORWARD_DIGEST)
     bad = [name for name, (fn, digest) in wanted.items() if fwd.digest(fn) != digest]
     if bad:
+        pinned = "0.38.0's to 0.43.0's"
+        if ln_modulate:
+            pinned += f" (AdaLayerNormZero.forward, which {LN_MODULATE_KEY} re-implements: 0.43.0's only)"
         raise ValueError(
-            f"{SECTION} fused ops re-implement diffusers 0.38.0's to 0.43.0's forwards; {', '.join(bad)} differ "
+            f"{SECTION} fused ops re-implement diffusers {pinned} forwards; {', '.join(bad)} differ "
             "(another diffusers version, or another patch wrapped them)"
         )
 
@@ -190,7 +233,7 @@ def _check_linear(where: str, mod: nn.Module) -> None:
         )
 
 
-def check_model(model: nn.Module, gelu: bool, adaln: bool, dual: bool) -> None:
+def check_model(model: nn.Module, gelu: bool, adaln: bool, dual: bool, ln_modulate: bool = False) -> None:
     for i, block in enumerate(model.transformer_blocks):
         if "forward" in vars(block) and not getattr(block, _FLAG, False):
             raise ValueError(
@@ -210,12 +253,19 @@ def check_model(model: nn.Module, gelu: bool, adaln: bool, dual: bool) -> None:
                         f"{SECTION}: transformer_blocks[{i}].{stream} is not Linear -> tanh GELU -> Dropout -> Linear"
                     )
                 _check_linear(f"transformer_blocks[{i}].{stream}.net.0.proj", net[0].proj)
-        if dual:
+        if dual or ln_modulate:
             for name in ("norm2", "norm2_context"):
                 n = getattr(block, name)
                 if type(n) is not nn.LayerNorm or n.weight is not None:
                     raise ValueError(
                         f"{SECTION}: transformer_blocks[{i}].{name} is not an affine-free nn.LayerNorm"
+                    )
+        if ln_modulate:
+            for name in ("norm1", "norm1_context"):
+                if not fwd.is_adaln_zero(getattr(block, name)):
+                    raise ValueError(
+                        f"{LN_MODULATE_KEY}: transformer_blocks[{i}].{name} is not a stock AdaLayerNormZero over an "
+                        "affine-free nn.LayerNorm (no timestep embedder, no hooks)"
                     )
     for i, block in enumerate(model.single_transformer_blocks):
         inner = getattr(block, "_checkpoint_wrapped_module", block)
@@ -228,6 +278,11 @@ def check_model(model: nn.Module, gelu: bool, adaln: bool, dual: bool) -> None:
             _check_linear(f"single_transformer_blocks[{i}].proj_mlp", inner.proj_mlp)
         if adaln and type(inner.norm.norm) is not nn.LayerNorm:
             raise ValueError(f"{SECTION}: single_transformer_blocks[{i}].norm.norm is not an nn.LayerNorm")
+        if ln_modulate and not fwd.is_adaln_zero_single(inner.norm):
+            raise ValueError(
+                f"{LN_MODULATE_KEY}: single_transformer_blocks[{i}].norm is not a stock AdaLayerNormZeroSingle over an "
+                "affine-free nn.LayerNorm (no hooks)"
+            )
 
 
 # --- forwards --------------------------------------------------------------------------------
@@ -261,6 +316,7 @@ def enable(
     gelu: bool,
     adaln: bool,
     dual: bool,
+    ln_modulate: bool = False,
     qk_norm_rope: bool = False,
 ) -> Dict[str, int]:
     """Bind the requested fused forwards to the blocks of ``model`` (and, for ``qk_norm_rope``, the fused attention
@@ -271,9 +327,15 @@ def enable(
         raise ValueError(
             f"{ADALN_KEY} re-implements the single-stream forward of {GELU_KEY}: turn {GELU_KEY} on too"
         )
-    if not (gelu or adaln or dual or qk_norm_rope):
+    if ln_modulate and (gelu or adaln):
+        raise ValueError(
+            f"{LN_MODULATE_KEY} is not supported together with {GELU_KEY} or {ADALN_KEY}: those keys bind the single "
+            f"block's whole forward (linear_gelu), {LN_MODULATE_KEY} binds its own, and no test covers the two together"
+        )
+    if not (gelu or adaln or dual or ln_modulate or qk_norm_rope):
         return {}
-    blocks = gelu or adaln or dual  # the block forwards; qk_norm_rope replaces attention processors only
+    # the block forwards; qk_norm_rope replaces attention processors only
+    blocks = gelu or adaln or dual or ln_modulate
     fwd.reset_counts()
     qk_ops = None
     if qk_norm_rope:
@@ -282,11 +344,12 @@ def enable(
         qk.check_model(model)
         qk.table_dtype_name()  # a malformed table dtype fails here, before anything is bound
     if blocks:
-        _check_pinned(gelu, adaln, dual)
-        check_model(model, gelu, adaln, dual)
+        _check_pinned(gelu, adaln, dual, ln_modulate)
+        check_model(model, gelu, adaln, dual, ln_modulate)
     gelu_ops = turbo_ops(GELU_KEY, "linear_gelu") if gelu else None
     adaln_ops = turbo_ops(ADALN_KEY, "adaln_modulate", "linear_gelu", gfx950_only=True) if adaln else None
     dual_ops = turbo_ops(ADALN_DUAL_KEY, "gated_residual_adaln", gfx950_only=True) if dual else None
+    modulate_ops = turbo_ops(LN_MODULATE_KEY, "adaln_modulate_bsh_alias") if ln_modulate else None
 
     from diffusers.models.attention import FeedForward
     from diffusers.models.transformers.transformer_flux import (
@@ -310,8 +373,24 @@ def enable(
             inner = getattr(block, "_checkpoint_wrapped_module", block)
             _bind(inner, single)
             counts["single_block"] += 1
-    if dual:
-        dual_forward = fwd.dual_block_forward(dual_ops, FluxTransformerBlock.forward)
+    if ln_modulate and not options.flag(SINGLE_MLP_KEY, False):
+        # the single block keeps diffusers' forward with only its norm replaced (no linear_gelu: a quantized linear composes).
+        # With ``fused_single_mlp`` on, that key's forward (order 215) is the single block's only one and takes the modulate
+        # norm itself (``fused_single_mlp.single_block_forward(mod_ops=...)``): two bound forwards cannot both stay.
+        single = _with_fresh_outputs(
+            fwd.modulate_single_block_forward(modulate_ops, FluxSingleTransformerBlock.forward)
+        )
+        for block in model.single_transformer_blocks:
+            _bind(getattr(block, "_checkpoint_wrapped_module", block), single)
+            counts["single_block"] += 1
+    if dual or ln_modulate:
+        # with both keys, gated_residual_adaln keeps norm2 / norm2_context and the modulate op takes norm1 / norm1_context
+        if dual:
+            dual_forward = fwd.dual_block_forward(
+                dual_ops, FluxTransformerBlock.forward, mod_ops=modulate_ops
+            )
+        else:
+            dual_forward = fwd.modulate_dual_block_forward(modulate_ops, FluxTransformerBlock.forward)
         for block in model.transformer_blocks:
             _bind(block, dual_forward)
             counts["dual_block"] += 1
@@ -320,7 +399,7 @@ def enable(
         log(
             "fused Flux ops: "
             + ", ".join(f"{n} {k}" for k, n in counts.items() if n)
-            + f" (gelu={gelu}, adaln={adaln}, adaln_dual={dual})"
+            + f" (gelu={gelu}, adaln={adaln}, adaln_dual={dual}{', ln_modulate=True' if ln_modulate else ''})"
         )
     result = {k: v for k, v in counts.items() if v}
     if qk_norm_rope:
@@ -363,7 +442,7 @@ class FusedOpsBuildHook:
         from primus.backends.diffusion.diffusers.quantization import precision as prec
 
         # ``linear: mxfp6`` composes with the keys whose ops have no linear inside (``fused_adaln_dual``,
-        # ``fused_qk_norm_rope``): they take the BF16 outputs of the MXFP6
+        # ``fused_ln_modulate``, ``fused_qk_norm_rope``): they take the BF16 outputs of the MXFP6
         # projections and hand a BF16 tensor to the next one, and the q/k op adds the bias itself after
         # ``Float6Linear.forward_without_bias``. ``fused_gelu`` and ``fused_adaln`` need Turbo's ``linear_gelu`` on a stock
         # BF16 ``nn.Linear``; a quantized linear is a subclass, so they would silently fall back per call: refused with any
@@ -377,7 +456,7 @@ class FusedOpsBuildHook:
                 raise ValueError(
                     f"{', '.join(keys)} is not supported with a quantized precision (primus_diffusion_precision) other "
                     "than linear: mxfp6, and with linear: mxfp6 only the keys without a linear inside "
-                    "(fused_adaln_dual, fused_qk_norm_rope) are allowed: "
+                    "(fused_adaln_dual, fused_ln_modulate, fused_qk_norm_rope) are allowed: "
                     "fused_gelu and fused_adaln take stock BF16 nn.Linear modules"
                 )
         use = getattr(model, "use_fused_ops", None)

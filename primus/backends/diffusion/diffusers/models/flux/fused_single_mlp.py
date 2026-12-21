@@ -70,6 +70,7 @@ from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
     _FLAG as FUSED_OPS_FLAG,
 )
 from primus.backends.diffusion.diffusers.models.flux.fused_ops import (
+    LN_MODULATE_KEY,
     _with_fresh_outputs,
     lora_active,
     turbo_ops,
@@ -262,9 +263,11 @@ def single_mlp_out(block: nn.Module, ops, norm_hidden_states, attn_output, gate)
     return gate.unsqueeze(1) * out.view(batch, seq, attn_half.out_features)
 
 
-def single_block_forward(ops) -> Callable:
+def single_block_forward(ops, mod_ops=None) -> Callable:
     """diffusers' ``FluxSingleTransformerBlock.forward`` with ``act_mlp(proj_mlp(x))``, the concatenation and ``proj_out`` as
-    one ``mlp_proj_fp6`` (:func:`single_mlp_out`).
+    one ``mlp_proj_fp6`` (:func:`single_mlp_out`). With ``mod_ops`` (``fused_ln_modulate`` is on) the block's LayerNorm +
+    modulation is Turbo's ``adaln_modulate_bsh_alias`` as well (:func:`fused_forwards.ln_modulate`), the residual being the
+    op's alias of the concatenated stream; a block whose norm or streams the op does not take keeps ``self.norm``.
     """
 
     def forward(
@@ -273,8 +276,15 @@ def single_block_forward(ops) -> Callable:
         text_seq_len = encoder_hidden_states.shape[1]
         hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)
 
-        residual = hidden_states
-        norm_hidden_states, gate = self.norm(hidden_states, emb=temb)
+        if mod_ops is not None and fwd.is_adaln_zero_single(self.norm) and fwd._bsh_ok(hidden_states):
+            norm = self.norm
+            shift_msa, scale_msa, gate = norm.linear(norm.silu(temb)).chunk(3, dim=1)
+            norm_hidden_states, residual = fwd.ln_modulate(
+                mod_ops, hidden_states, scale_msa, shift_msa, norm.norm.eps
+            )
+        else:
+            residual = hidden_states
+            norm_hidden_states, gate = self.norm(hidden_states, emb=temb)
         joint_attention_kwargs = joint_attention_kwargs or {}
         attn_output = self.attn(
             hidden_states=norm_hidden_states,
@@ -322,7 +332,13 @@ def enable(model: nn.Module) -> Dict[str, int]:
             f"entry in another mode); the key is all {len(singles)} single blocks or none"
         )
     ops = turbo_ops(KEY, "mlp_proj_fp6")
-    forward = _with_fresh_outputs(single_block_forward(ops))
+    # ``fused_ln_modulate`` leaves the single block's forward to this key (fused_ops does not bind it then)
+    mod_ops = (
+        turbo_ops(LN_MODULATE_KEY, "adaln_modulate_bsh_alias")
+        if options.flag(LN_MODULATE_KEY, False)
+        else None
+    )
+    forward = _with_fresh_outputs(single_block_forward(ops, mod_ops))
     for _, block in singles:
         split_proj_out.split_block(block, block.proj_mlp.out_features)
         _bind(block, forward)
@@ -332,6 +348,11 @@ def enable(model: nn.Module) -> Dict[str, int]:
         f"fused Flux single-block MLP: {len(singles)} single blocks run Turbo's mlp_proj_fp6 "
         f"(the MXFP6 linears' config); each proj_out is split into proj_out_attn and proj_out_mlp "
         f"({len(singles)} more MXFP6 linears than the swap counted)"
+        + (
+            "; its LayerNorm + modulation is Turbo's adaln_modulate_bsh_alias (fused_ln_modulate)"
+            if mod_ops
+            else ""
+        )
     )
     return {"single_block": len(singles)}
 

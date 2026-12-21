@@ -265,8 +265,8 @@ FP32 until the next linear's input cast, and an op rounds the gated residual (`x
 forward rounds `gate * attn` and then the sum. The difference is BF16 rounding, and the op rounds less. Confirm in a
 trace that the ops ran.
 
-With a quantized precision (`primus_diffusion_precision`): `linear: mxfp6` composes with `fused_qkv`, `fused_adaln_dual`
-and `fused_qk_norm_rope`. Their ops have no linear inside: they take the BF16
+With a quantized precision (`primus_diffusion_precision`): `linear: mxfp6` composes with `fused_qkv`, `fused_adaln_dual`,
+`fused_ln_modulate` and `fused_qk_norm_rope`. Their ops have no linear inside: they take the BF16
 outputs of the MXFP6 projections and hand a BF16 tensor to the next one (the q/k op adds the projection bias itself, after
 `Float6Linear.forward_without_bias`), and the concatenated `to_qkv` projection keeps every 32-element MXFP6 scale block,
 because the blocks run along the contraction dimension. Still refused at build, with a message that names the allowed keys:
@@ -293,6 +293,16 @@ to rounding (norm and RoPE in fp32, one rounding per output) but not bit for bit
 `dit_qk_norm_rope_*` ran (per attention one forward kernel, and one backward kernel plus a reducer for the norm-weight and
 bias gradients: `reduce_partials_kernel` behind the Triton backward, `colsum_kernel` behind the FlyDSL one). No kernels, no
 environment variables.
+
+`fused_ln_modulate` (Turbo `adaln_modulate_bsh_alias`, Primus-Turbo #745; Triton, so not gfx950-only) replaces the LayerNorm +
+adaLN modulation of the double blocks' `norm1` and `norm1_context` (and `norm2` / `norm2_context` unless `fused_adaln_dual` is
+on) and of the single block's `norm` with one op whose backward is a single pass over the gradient and the input. It has no
+`linear_gelu` and no linear inside: the blocks are diffusers' forwards with only the norms replaced, so the op itself does
+not depend on the type of the linears, and it composes with `linear: mxfp6` (see above). It is refused together with
+`fused_gelu` / `fused_adaln` (they bind the single block's whole forward). Per call it needs BF16 CUDA, contiguous `[B, S, H]` streams, and a stock norm; anything else keeps
+diffusers' forward, and the first such call of an eager run logs its reason once (a compiled run decides at trace time and logs
+nothing: confirm in a trace that the op ran). With `fused_adaln_dual` on, a call the dual op declines is served by this key's
+forward, which takes all four norms. `models/flux/fused_ops.py` lists which norm each key replaces.
 
 `fused_mlp` (`models/flux/fused_mlp.py`, build hook `flux_fused_mlp`, order 210) runs the feed-forward of each double-block
 stream (`ff`, `ff_context`) as Turbo's `mlp_fp6`: fc1, tanh GELU and fc2 on MXFP6 GEMMs, with fc1's bias and the GELU

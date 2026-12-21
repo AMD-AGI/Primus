@@ -171,11 +171,16 @@ def assert_matches(got, want, rtol=1e-4, atol=1e-6):
 
 def test_keys_declared_off_by_default_and_hook_registered(fresh_options, load):
     options.load({})
-    assert fused_ops.requested() == {"gelu": False, "adaln": False, "adaln_dual": False}
+    assert fused_ops.requested() == {
+        "gelu": False,
+        "adaln": False,
+        "adaln_dual": False,
+        "ln_modulate": False,
+    }
     assert fused_ops.any_requested() is False
     options.load({FLUX: ALL})
     options.validate()
-    assert fused_ops.requested() == {"gelu": True, "adaln": True, "adaln_dual": True}
+    assert fused_ops.requested() == {"gelu": True, "adaln": True, "adaln_dual": True, "ln_modulate": False}
     models.load_all(strict=True)
     hook = next(h for h in extension_points.model_build_hooks if h.name == "flux_fused_ops")
     from primus.backends.diffusion.diffusers.distributed.projection_fusion import (

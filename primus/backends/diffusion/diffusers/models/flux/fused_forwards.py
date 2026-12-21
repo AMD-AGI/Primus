@@ -22,6 +22,12 @@ floating operands that are not BF16 (an FP32 parameter, the FP32 output of autoc
 (``bf16_all_gather`` gathers them in BF16 under autocast) go through as they are. Without autocast every operand must
 already be BF16 (a model whose parameters and activations are all BF16 runs that way), and a call with any other operand
 raises instead of silently running diffusers' forward. Any autocast dtype but BF16 raises.
+
+The second family (``primus_diffusion_flux.fused_ln_modulate``) calls Turbo's ``adaln_modulate_bsh_alias`` (``ops/adaln_bsh.py``,
+Primus-Turbo #745): LayerNorm + adaLN modulation of one ``[B, S, H]`` tensor whose backward is one Triton pass over the
+gradient and ``x`` (``dx``, ``dscale`` and ``dshift`` together, the residual gradient added in registers). Unlike ``adaln_modulate``
+/ ``gated_residual_adaln`` it has no ``linear_gelu`` and no linear inside: the block forwards below are diffusers' forwards with only
+the norms replaced, and every linear is still called as a module, so a quantized linear (``Float6Linear``) composes.
 """
 
 from __future__ import annotations
@@ -48,6 +54,9 @@ FEED_FORWARD_DIGEST = "b8fcf08644813857eaa56f64664442582d7b8cd8296275efdb102301e
 GELU_FORWARD_DIGEST = "07f1ace97bbeb237f9347ced72bf8913564e21854df1464e77693b16898a1b38"
 ADA_NORM_FORWARD_DIGEST = "673055fd6685db65053d1dee96b78f098fc3d3d4b8e37a089f0c83100f4a7b5e"
 DUAL_FORWARD_DIGEST = "80d2db652a7562eb359529e84c6e8d58b561b0df5328dcabf95225f92954e4b3"
+#: ``AdaLayerNormZero.forward``, re-implemented by the ``fused_ln_modulate`` dual block (diffusers 0.43.0; the 0.38.0 digest
+#: was not checked: a version that differs raises at model build)
+ADA_NORM_ZERO_FORWARD_DIGEST = "b837ff45a4bffb34ede4d362efb51aa9d250de4a7e06eca64c3287790d772857"
 
 
 # --- pinned source -----------------------------------------------------------------------------
@@ -108,8 +117,32 @@ def call_counts() -> dict:
     return dict(_COUNTS)
 
 
+#: ``(site, reason)`` pairs of the ``fused_ln_modulate`` forwards that :func:`_declined` already reported; cleared with the counts
+_DECLINED: set = set()
+
+
 def reset_counts() -> None:
     _COUNTS.clear()
+    _DECLINED.clear()
+
+
+def _declined(site: str, reason: str) -> None:
+    """Say once per ``(site, reason)``, on rank 0, that a ``fused_ln_modulate`` forward did not take a call, and why (the call is
+    served by the forward without the op; the values are the same up to the op's arithmetic). Eager calls only: a compiled block
+    decides while it is traced and a logger call is not traceable under ``fullgraph=True``, so a compiled run shows what ran in a
+    profiler trace, not here."""
+    if torch.compiler.is_compiling() or (site, reason) in _DECLINED:
+        return
+    _DECLINED.add((site, reason))
+    try:
+        from primus.core.utils.module_utils import warning_rank_0
+
+        warning_rank_0(
+            f"[Primus:Diffusion] fused_ln_modulate, {site}: a call does not use the op ({reason}); "
+            "reported once, later calls are silent"
+        )
+    except Exception:  # logging must never fail a step
+        pass
 
 
 # --- plain-module checks -----------------------------------------------------------------------
@@ -244,11 +277,66 @@ def single_block_mlp_out(block, ops, norm_hidden_states, attn_output, gate) -> t
     return gate.unsqueeze(1) * block.proj_out(concat.view(batch, seq, -1))
 
 
-def _shape_ok(ops, name: str, *args) -> bool:
+def _shape_error(ops, name: str, *args) -> Optional[str]:
     """Turbo's own shape predicate, when Turbo exports it from its public ops (``<op>_shape_error`` returns None when the
-    op takes the shapes); without it every shape goes to the op."""
+    op takes the shapes, else the reason); without it every shape goes to the op."""
     predicate = getattr(ops, name, None)
-    return predicate is None or predicate(*args) is None
+    return None if predicate is None else predicate(*args)
+
+
+def _shape_ok(ops, name: str, *args) -> bool:
+    return _shape_error(ops, name, *args) is None
+
+
+# --- LayerNorm + modulation of one [B, S, H] tensor (``fused_ln_modulate``) ---------------------------------------
+
+
+def _bsh_ok(x: torch.Tensor) -> bool:
+    """Whether ``adaln_modulate_bsh_alias`` takes this stream: a contiguous BF16 CUDA ``[B, S, H]`` tensor. The hidden size
+    limit (H <= 8192) is left to the op, which raises."""
+    return _bf16_cuda(x) and x.dim() == 3 and x.is_contiguous()
+
+
+def is_adaln_zero(norm) -> bool:
+    """A stock ``AdaLayerNormZero`` (6 chunks) without a timestep embedder or hooks, over an affine-free LayerNorm."""
+    from diffusers.models.normalization import AdaLayerNormZero
+
+    return (
+        type(norm) is AdaLayerNormZero
+        and norm.emb is None
+        and has_no_hooks(norm)
+        and is_plain_layer_norm(norm.norm)
+    )
+
+
+def is_adaln_zero_single(norm) -> bool:
+    """A stock ``AdaLayerNormZeroSingle`` (3 chunks) without hooks, over an affine-free LayerNorm."""
+    from diffusers.models.normalization import AdaLayerNormZeroSingle
+
+    return type(norm) is AdaLayerNormZeroSingle and has_no_hooks(norm) and is_plain_layer_norm(norm.norm)
+
+
+def ln_modulate(ops, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float):
+    """``(LayerNorm(x) * (1 + scale[:, None]) + shift[:, None], x)`` as Turbo's ``adaln_modulate_bsh_alias``: ``scale`` and
+    ``shift`` are the ``[B, H]`` BF16 chunks of the adaLN linear's output, handed over as FP32 (the op's contract; ``1 + scale``
+    is formed in FP32, so the op rounds once, at the output). The second result is ``x`` itself, for the residual path:
+    its gradient is added to ``dx`` inside the op's backward kernel."""
+    _count("adaln_modulate_bsh_alias")
+    return ops.adaln_modulate_bsh_alias(x, scale.float() + 1.0, shift.float(), eps)
+
+
+def _ada_zero_chunks(norm, temb: torch.Tensor):
+    """The modulation linear of diffusers' ``AdaLayerNormZero.forward(x, emb=temb)``: ``(shift_msa, scale_msa, gate_msa,
+    shift_mlp, scale_mlp, gate_mlp)``, each ``[B, H]``."""
+    return norm.linear(norm.silu(temb)).chunk(6, dim=1)
+
+
+def _norm_zero(ops, norm, x: torch.Tensor, temb: torch.Tensor):
+    """diffusers' ``AdaLayerNormZero.forward(x, emb=temb)`` with its LayerNorm and modulation as :func:`ln_modulate`;
+    returns ``(modulated, x_alias, gate_msa, shift_mlp, scale_mlp, gate_mlp)``."""
+    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = _ada_zero_chunks(norm, temb)
+    y, residual = ln_modulate(ops, x, scale_msa, shift_msa, norm.norm.eps)
+    return y, residual, gate_msa, shift_mlp, scale_mlp, gate_mlp
 
 
 # --- forwards ----------------------------------------------------------------------------------
@@ -355,31 +443,88 @@ def adaln_single_forward(ops, orig: Callable) -> Callable:
     return forward
 
 
-def dual_block_forward(ops, orig: Callable) -> Callable:
+def _dual_decline(
+    block, hidden_states, encoder_hidden_states, joint_attention_kwargs, processor_type
+) -> Optional[str]:
+    """Why ``gated_residual_adaln`` does not take this call of a dual block (None: it does)."""
+    if joint_attention_kwargs:
+        return "joint_attention_kwargs were passed"
+    if not _on_cuda(hidden_states) or not _on_cuda(encoder_hidden_states):
+        return "a stream is not a CUDA tensor"
+    if not isinstance(block.attn.processor, processor_type):
+        return "the attention processor is not diffusers' FluxAttnProcessor"
+    if not (is_plain_layer_norm(block.norm2) and is_plain_layer_norm(block.norm2_context)):
+        return "norm2 / norm2_context is not a plain affine-free LayerNorm"
+    if block.norm2.eps != block.norm2_context.eps:
+        return "norm2 and norm2_context differ in eps"
+    return None
+
+
+def _modulate_streams_decline(
+    block, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor
+) -> Optional[str]:
+    """Why ``adaln_modulate_bsh_alias`` does not take the first norms of this dual-block call (None: it does): both streams
+    BF16 CUDA contiguous ``[B, S, H]``, both first norms stock."""
+    if not _bf16_cuda(hidden_states) or not _bf16_cuda(encoder_hidden_states):
+        return "a stream is not a BF16 CUDA tensor"
+    if not (_bsh_ok(hidden_states) and _bsh_ok(encoder_hidden_states)):
+        return "a stream is not a contiguous [B, S, H] tensor"
+    if not (is_adaln_zero(block.norm1) and is_adaln_zero(block.norm1_context)):
+        return "norm1 / norm1_context is not a stock AdaLayerNormZero over an affine-free LayerNorm"
+    return None
+
+
+def dual_block_forward(ops, orig: Callable, mod_ops=None) -> Callable:
     """diffusers' ``FluxTransformerBlock.forward`` with each stream's gated residual + second LayerNorm and
-    modulation as ``gated_residual_adaln``; ``orig`` serves the calls the op does not take."""
+    modulation as ``gated_residual_adaln``; ``orig`` serves the calls the op does not take. With ``mod_ops`` (Turbo's
+    ``adaln_modulate_bsh_alias``, ``primus_diffusion_flux.fused_ln_modulate``) the first LayerNorm + modulation of each
+    stream (``norm1``, ``norm1_context``) is that op too; ``gated_residual_adaln`` keeps the second one, so the two keys
+    replace disjoint norms.
+
+    With ``mod_ops`` each key's op is declined on its own: a call that ``gated_residual_adaln`` does not take (for example
+    ``joint_attention_kwargs``, or a shape its predicate refuses) is served by :func:`modulate_dual_block_forward`, which takes
+    all four norms, and a call whose first norms the LayerNorm op does not take keeps ``gated_residual_adaln``. Both
+    predicates are decided before any op runs, so a decline costs no op call (the adaLN linears are called again by the
+    forward that takes over)."""
     from diffusers.models.transformers.transformer_flux import FluxAttnProcessor
+
+    fallback = orig if mod_ops is None else modulate_dual_block_forward(mod_ops, orig)
+    dual_alone = None if mod_ops is None else dual_block_forward(ops, orig)
 
     @functools.wraps(orig)
     def forward(
         self, hidden_states, encoder_hidden_states, temb, image_rotary_emb=None, joint_attention_kwargs=None
     ):
-        if (
-            joint_attention_kwargs
-            or not _on_cuda(hidden_states)  # per call, both streams; their dtypes are op_operands' business
-            or not _on_cuda(encoder_hidden_states)
-            or not isinstance(self.attn.processor, FluxAttnProcessor)
-            or not (is_plain_layer_norm(self.norm2) and is_plain_layer_norm(self.norm2_context))
-            or self.norm2.eps != self.norm2_context.eps
-        ):
-            return orig(
+        reason = _dual_decline(
+            self, hidden_states, encoder_hidden_states, joint_attention_kwargs, FluxAttnProcessor
+        )
+        if reason is not None:
+            if mod_ops is not None:
+                _declined("dual block, gated_residual_adaln", reason)
+            return fallback(
                 self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
             )
-        norm_hidden_states, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.norm1(hidden_states, emb=temb)
-        norm_encoder_hidden_states, c_gate_msa, c_shift_mlp, c_scale_mlp, c_gate_mlp = self.norm1_context(
-            encoder_hidden_states, emb=temb
-        )
-        # the op's operands: BF16, cast under BF16 autocast, refused otherwise (op_operands)
+        if mod_ops is not None:
+            reason = _modulate_streams_decline(self, hidden_states, encoder_hidden_states)
+            if reason is not None:
+                _declined("dual block, ln_modulate", reason)
+                return dual_alone(
+                    self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
+                )
+            # the chunks first, the op calls after the predicate: the alias of each stream stands in for it below, so its
+            # gradient joins the LayerNorm's in one kernel
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = _ada_zero_chunks(
+                self.norm1, temb
+            )
+            c_shift_msa, c_scale_msa, c_gate_msa, c_shift_mlp, c_scale_mlp, c_gate_mlp = _ada_zero_chunks(
+                self.norm1_context, temb
+            )
+        else:
+            norm_hidden_states, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.norm1(hidden_states, emb=temb)
+            norm_encoder_hidden_states, c_gate_msa, c_shift_mlp, c_scale_mlp, c_gate_mlp = self.norm1_context(
+                encoder_hidden_states, emb=temb
+            )
+        # the op's operands: BF16; the streams are checked and never cast, the rest is cast under BF16 autocast
         x_i, x_t = stream_operands(
             ADALN_DUAL_KEY, hidden_states, x_img=hidden_states, x_txt=encoder_hidden_states
         )
@@ -394,12 +539,24 @@ def dual_block_forward(ops, orig: Callable) -> Callable:
             shift_txt=c_shift_mlp,
         )
         # the attention outputs have their streams' shape and dtype, so the streams stand in for them before it runs
-        if not _shape_ok(
+        error = _shape_error(
             ops, "gated_residual_adaln_shape_error", x_i, x_i, g_i, s_i, h_i, x_t, x_t, g_t, s_t, h_t
-        ):
-            return orig(
+        )
+        if error is not None:
+            if mod_ops is not None:
+                _declined("dual block, gated_residual_adaln", f"gated_residual_adaln_shape_error: {error}")
+            return fallback(
                 self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
             )
+        if mod_ops is not None:
+            norm_hidden_states, hidden_states = ln_modulate(
+                mod_ops, hidden_states, scale_msa, shift_msa, self.norm1.norm.eps
+            )
+            norm_encoder_hidden_states, encoder_hidden_states = ln_modulate(
+                mod_ops, encoder_hidden_states, c_scale_msa, c_shift_msa, self.norm1_context.norm.eps
+            )
+            # the aliases of the streams checked above, never cast
+            x_i, x_t = hidden_states, encoder_hidden_states
         attn_output, context_attn_output = self.attn(
             hidden_states=norm_hidden_states,
             encoder_hidden_states=norm_encoder_hidden_states,
@@ -415,5 +572,110 @@ def dual_block_forward(ops, orig: Callable) -> Callable:
         hidden_states = x1 + gate_mlp.unsqueeze(1) * self.ff(norm_hidden_states)
         encoder_hidden_states = c_x1 + c_gate_mlp.unsqueeze(1) * self.ff_context(norm_encoder_hidden_states)
         return encoder_hidden_states, hidden_states
+
+    return forward
+
+
+def modulate_dual_block_forward(ops, orig: Callable) -> Callable:
+    """diffusers' ``FluxTransformerBlock.forward`` with all four LayerNorm + modulations (``norm1``, ``norm1_context``,
+    ``norm2``, ``norm2_context``) as ``adaln_modulate_bsh_alias``; ``orig`` serves the calls the op does not take.
+
+    The gated residual in front of ``norm2`` stays plain torch (the compiler fuses it into the forward); the residual path of
+    ``norm2`` (``hidden_states + gate_mlp * ff(...)``) reads the op's alias of its input, so the gradient of the residual is
+    added to the LayerNorm's ``dx`` inside the op. With ``fused_adaln_dual`` on, :func:`dual_block_forward` is bound instead
+    (it takes ``mod_ops``) and ``gated_residual_adaln`` replaces the ``norm2`` pair. ``ln_gated_residual_bsh`` is not used:
+    its LayerNorm is affine and unmodulated (Wan's norm2), while Flux's ``norm2`` is affine-free and followed by the per-batch
+    modulation, which would then need a second op."""
+    from diffusers.models.transformers.transformer_flux import FluxAttnProcessor
+
+    @functools.wraps(orig)
+    def forward(
+        self, hidden_states, encoder_hidden_states, temb, image_rotary_emb=None, joint_attention_kwargs=None
+    ):
+        if joint_attention_kwargs:
+            reason = "joint_attention_kwargs were passed"
+        elif not isinstance(self.attn.processor, FluxAttnProcessor):
+            reason = "the attention processor is not diffusers' FluxAttnProcessor"
+        elif not (is_plain_layer_norm(self.norm2) and is_plain_layer_norm(self.norm2_context)):
+            reason = "norm2 / norm2_context is not a plain affine-free LayerNorm"
+        else:
+            reason = _modulate_streams_decline(self, hidden_states, encoder_hidden_states)
+        if reason is not None:
+            _declined("dual block, ln_modulate", reason)
+            return orig(
+                self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
+            )
+        norm_hidden_states, hidden_states, gate_msa, shift_mlp, scale_mlp, gate_mlp = _norm_zero(
+            ops, self.norm1, hidden_states, temb
+        )
+        (
+            norm_encoder_hidden_states,
+            encoder_hidden_states,
+            c_gate_msa,
+            c_shift_mlp,
+            c_scale_mlp,
+            c_gate_mlp,
+        ) = _norm_zero(ops, self.norm1_context, encoder_hidden_states, temb)
+        attn_output, context_attn_output = self.attn(
+            hidden_states=norm_hidden_states,
+            encoder_hidden_states=norm_encoder_hidden_states,
+            image_rotary_emb=image_rotary_emb,
+        )
+        hidden_states = hidden_states + gate_msa.unsqueeze(1) * attn_output
+        norm_hidden_states, hidden_states_residual = ln_modulate(
+            ops, hidden_states, scale_mlp, shift_mlp, self.norm2.eps
+        )
+        hidden_states = hidden_states_residual + gate_mlp.unsqueeze(1) * self.ff(norm_hidden_states)
+        encoder_hidden_states = encoder_hidden_states + c_gate_msa.unsqueeze(1) * context_attn_output
+        norm_encoder_hidden_states, encoder_residual = ln_modulate(
+            ops, encoder_hidden_states, c_scale_mlp, c_shift_mlp, self.norm2_context.eps
+        )
+        encoder_hidden_states = encoder_residual + c_gate_mlp.unsqueeze(1) * self.ff_context(
+            norm_encoder_hidden_states
+        )
+        return encoder_hidden_states, hidden_states
+
+    return forward
+
+
+def modulate_single_block_forward(ops, orig: Callable) -> Callable:
+    """diffusers' ``FluxSingleTransformerBlock.forward`` with its LayerNorm + modulation (``norm``) as
+    ``adaln_modulate_bsh_alias``; ``orig`` serves the calls the op does not take.
+
+    Everything else is diffusers' code: ``proj_mlp``, ``act_mlp``, the attention and ``proj_out`` are called as modules, so a
+    quantized linear (``Float6Linear``) is used as it is and the MLP is not fused (no ``linear_gelu``). The residual is the
+    op's alias of the concatenated stream."""
+
+    @functools.wraps(orig)
+    def forward(
+        self, hidden_states, encoder_hidden_states, temb, image_rotary_emb=None, joint_attention_kwargs=None
+    ):
+        if not is_adaln_zero_single(self.norm):
+            reason = "norm is not a stock AdaLayerNormZeroSingle over an affine-free LayerNorm"
+        elif not (_bf16_cuda(hidden_states) and _bf16_cuda(encoder_hidden_states)):
+            reason = "a stream is not a BF16 CUDA tensor"
+        else:
+            reason = None
+        if reason is not None:
+            _declined("single block, ln_modulate", reason)
+            return orig(
+                self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
+            )
+        text_seq_len = encoder_hidden_states.shape[1]
+        hidden_states = torch.cat([encoder_hidden_states, hidden_states], dim=1)  # contiguous [B, S, H]
+        norm = self.norm
+        emb = norm.linear(norm.silu(temb))
+        shift_msa, scale_msa, gate = emb.chunk(3, dim=1)
+        norm_hidden_states, residual = ln_modulate(ops, hidden_states, scale_msa, shift_msa, norm.norm.eps)
+        mlp_hidden_states = self.act_mlp(self.proj_mlp(norm_hidden_states))
+        attn_output = self.attn(
+            hidden_states=norm_hidden_states,
+            image_rotary_emb=image_rotary_emb,
+            **(joint_attention_kwargs or {}),
+        )
+        hidden_states = torch.cat([attn_output, mlp_hidden_states], dim=2)
+        hidden_states = gate.unsqueeze(1) * self.proj_out(hidden_states)
+        hidden_states = residual + hidden_states
+        return hidden_states[:, :text_seq_len], hidden_states[:, text_seq_len:]
 
     return forward

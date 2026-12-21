@@ -416,6 +416,10 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                         options.flag("primus_diffusion_flux.fused_qk_norm_rope", False),
                     ),
                     (
+                        "primus_diffusion_flux.fused_ln_modulate",
+                        options.flag("primus_diffusion_flux.fused_ln_modulate", False),
+                    ),
+                    (
                         "primus_diffusion_flux.fused_mlp",
                         options.flag("primus_diffusion_flux.fused_mlp", False),
                     ),
@@ -442,6 +446,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             "primus_diffusion_flux.fused_adaln",
             "primus_diffusion_flux.fused_adaln_dual",
             "primus_diffusion_flux.fused_qk_norm_rope",
+            "primus_diffusion_flux.fused_ln_modulate",
             "primus_diffusion_flux.fused_mlp",
             "primus_diffusion_flux.fused_single_mlp",
         ):

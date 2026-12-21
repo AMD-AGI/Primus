@@ -275,6 +275,7 @@ def test_keys_declared_off_by_default(fresh_options):
         "gelu": False,
         "adaln": False,
         "adaln_dual": False,
+        "ln_modulate": False,
     }  # the block keys, unchanged
     assert qk.option() is False and fused_ops.any_requested() is False
     options.load({FLUX: {"fused_qk_norm_rope": True, "fused_qk_norm_rope_tables": "bfloat16"}})
