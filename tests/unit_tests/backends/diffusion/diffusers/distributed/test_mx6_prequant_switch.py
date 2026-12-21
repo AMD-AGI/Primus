@@ -218,26 +218,32 @@ def test_a_torch_without_the_all_gather_records_is_refused_at_the_model_build_no
     assert all(type(b.up.weight.data) is torch.Tensor for b in model.blocks)
 
 
-def test_the_copy_engine_all_gather_is_refused_with_the_switch_at_the_model_build(switch_turbo, monkeypatch):
-    """``all_gather_backend: rccl_sdma`` has not been run with the FP8 payloads: refused at the build (nccl, or the key unset, is accepted)."""
+def test_the_copy_engine_all_gather_is_accepted_with_the_switch_at_the_model_build(switch_turbo, monkeypatch):
+    """``all_gather_backend: rccl_sdma`` builds with the switch's FP8 payloads like the kernel all-gather does (the hooks fill the all-gather's inputs and read
+    its outputs; the collective is not theirs): the build wraps the same weights whichever backend gathers them.
+    """
     parallel = {"bf16_all_gather": True, "all_gather_backend": "rccl_sdma", "sdma_modules": ["blocks"]}
     monkeypatch.setattr(
         gather, "get_parallel_mesh", lambda: SimpleNamespace(mesh="m", fsdp_mesh=g._Mesh((2,)))
     )
+
+    def converted(model):
+        return [type(b.up.weight.data) is MXFP6A6W4ShardWeight for b in model.blocks]
+
     g._load(SWITCH_GOOD, parallel)
     model = _SwitchModel()
-    with pytest.raises(
-        ValueError, match=r"A6W4 -> FP8 forward switch.*all_gather_backend: rccl_sdma has not been run"
-    ):
-        gather.MXFP6PrequantGatherBuildHook().apply(model, None)
-    assert all(type(b.up.weight.data) is torch.Tensor for b in model.blocks)
-    # without the switch the same backend is the A6W4 gather's business, as before
-    g._load(g.A6W4_GOOD, parallel)
-    gather.MXFP6PrequantGatherBuildHook().apply(_SwitchModel(), None)
-    # and the kernel all-gather, named or by default, builds with the switch
+    gather.MXFP6PrequantGatherBuildHook().apply(model, None)
+    assert converted(model) == [True, True]
+    # the same weights as with the kernel all-gather, named or by default, and as the A6W4 gather without the switch
     for backend in ({"all_gather_backend": "nccl"}, {}):
         g._load(SWITCH_GOOD, {"bf16_all_gather": True, **backend})
-        gather.MXFP6PrequantGatherBuildHook().apply(_SwitchModel(), None)
+        other = _SwitchModel()
+        gather.MXFP6PrequantGatherBuildHook().apply(other, None)
+        assert converted(other) == [True, True]
+    g._load(g.A6W4_GOOD, parallel)
+    other = _SwitchModel()
+    gather.MXFP6PrequantGatherBuildHook().apply(other, None)
+    assert converted(other) == [True, True]
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["default_key", "explicit_true"])
