@@ -23,12 +23,13 @@
 # (PRIMUS_FUSED_ADAM_MCORE_MASTER; the clip does not cover TE's
 # BF16-plus-remainder masters, and an FP32 shard takes 2 bytes a parameter more
 # than a remainder), and the loss scale logged from the host. The MXFP8 sibling
-# inherits the block. On one GPU (4 layers, MBS 2) the step is 1.3%
-# shorter in BF16 and 1.5% in MXFP8, for 20 and 23 GB more memory; on four
-# (EP4, 8 layers) 0.9% and 0.6%, for 19 and 20 GB more per GPU. Set
+# inherits the block. PRIMUS_FUSED_ADAM_EXPERT_GRAD_SCALE stays off: it saves
+# a pass over the expert gradients on expert-parallel ranks without changing
+# the update, and the measurements were made without it. Set
 # PRIMUS_FUSED_ADAM_CLIP to "0" for TE's Adam with Megatron's clip; these values
 # replace any set in the shell. examples/megatron/models/minimax-m3/README.md
-# (HIP Adam on M3.1-Flash) has the measurements.
+# (HIP Adam on M3.1-Flash) has the measurements: a slightly shorter step for
+# about 20 GB more memory per GPU.
 ###############################################################################
 
 extends:

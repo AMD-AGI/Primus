@@ -141,10 +141,14 @@ has; with a FlyDSL that lacks them, building an MSA layer stops with an `ImportE
   write the BF16 parameters and keep the loss scale on the host. Megatron then logs no grad norm. The
   HIP Adam steps separate FP32 master parameters, which the precision-aware optimizer does not keep
   (TE stores them as the BF16 parameter plus a 16-bit remainder), so `PRIMUS_FUSED_ADAM_CLIP=1` also
-  needs `PRIMUS_FUSED_ADAM_MCORE_MASTER=1`, which keeps Megatron's FP32 master shards, or
-  `--use_precision_aware_optimizer False`; the run stops at the first step otherwise. The
-  M3.1-Flash experiments set these switches in their `env:` block, which replaces values from the
-  shell (see HIP Adam on M3.1-Flash); the M3 experiment does not. At `0` the optimizer is Primus's
+  needs one of two settings, which exclude each other: `PRIMUS_FUSED_ADAM_MCORE_MASTER=1`, which
+  keeps Megatron's FP32 master shards under the precision-aware optimizer and stops the run when the
+  optimizer config is built if that optimizer is off, or `--use_precision_aware_optimizer False`
+  with `PRIMUS_FUSED_ADAM_MCORE_MASTER` unset. With neither, the run stops at the first step. The
+  M3.1-Flash experiments set these switches, `PRIMUS_FUSED_ADAM_MCORE_MASTER` among them, in their
+  `env:` block, which replaces values from the shell (see HIP Adam on M3.1-Flash), so
+  `--use_precision_aware_optimizer False` there also needs that line of the block changed; the M3
+  experiment has no block. At `0` the optimizer is Primus's
   `TritonFusedAdam` (`use_triton_fused_adam`, on by default), which runs TE's step when the Adam
   moments are BF16, as here, and `--use_triton_fused_adam False` keeps TE's FusedAdam.
 - `HIPBLASLT_TUNING_OVERRIDE_FILE` (default: the file in `hipblaslt_tuning/`; empty: hipBLASLt's own
@@ -539,7 +543,8 @@ weight-gradient GEMMs that the fusion runs with BF16 output and beta 1 now that 
 the output layer's weight gradient at MBS 2 without the fusion (6144 x 200192 x 8192, BF16, beta 0),
 the only GEMM of the one-GPU default at MBS 2 that the others did not cover. The other 9, the last in
 the file, are the output layer's GEMMs at the width it has with the model's tokenizer (200064; mock
-data gives it 200192), measured at the end of this section. The rows cover the dense layers,
+data gives it 200192): copies of the 200192 rows, not searched or timed at 200064 (the end of this
+section has the step time with them). The rows cover the dense layers,
 the attention and indexer projections, the shared experts, the router and the output layer. The experts' grouped GEMM is
 Primus-Turbo's and not in it. With TP 1 every rank of an EP run has the same shapes. hipBLASLt uses a row
 only while its solution index still names the kernel it was tuned with (the file name gives the
@@ -627,7 +632,8 @@ iterations, the two files alternated:
 | BF16 | 88 | 309.7 | 105,810 | 9.477986 / 6.819872 |
 | BF16 | 97 | 294.4 | 111,300 (+5.2%) | 9.478143 / 6.825130 |
 
-- The 9 rows take 14.9 ms off the step with the MXFP8 linears and 15.3 ms in BF16.
+- The 9 rows take 14.9 ms off the step with the MXFP8 linears and 15.3 ms in BF16. A search at
+  200064 may find faster kernels; none was run.
 - The loss moves with the other kernels' rounding: by 0.001% (MXFP8) and 0.002% (BF16) at iteration
   20, and by 0.3% and 0.08% at iteration 100. The three runs of each MXFP8 side agree in every digit.
 - No 1500-iteration run with these rows.
@@ -1206,7 +1212,10 @@ loss scale kept on the host, which that config does not set
 applies the gradient-clip coefficient, reads the BF16 gradient shards and writes the BF16
 parameters, so the step has no clip pass over the gradients, no host sync for the norm and no
 parameter copy. The block replaces values set in the shell; `PRIMUS_FUSED_ADAM_CLIP: "0"` in the
-file runs TE's Adam with Megatron's clip again.
+file runs TE's Adam with Megatron's clip again. In the MXFP8 experiment the patch
+`megatron.optimizer.precision_aware_turbo_mxfp8` leaves the master weights to TE, as in a BF16 run;
+with `PRIMUS_FUSED_ADAM_MCORE_MASTER` the HIP Adam's patch, which is applied after it, puts
+Megatron's FP32 master shards back, so both experiments step the same kind of master weights.
 
 One GPU, image tas-20261208 with `PRIMUS_SKIP_PIP=1`, 4 layers, GBS 8, MBS 2, mock data, the
 launcher's other defaults, 50 iterations. ms/iter is the mean of the last 8. Three runs without the
@@ -1221,8 +1230,9 @@ block and three with it, alternating, one run at a time.
 
 - The HIP Adam takes 3.7 ms (1.3%) off the BF16 step and 3.6 ms (1.5%) off the MXFP8 step.
 - It needs 20.3 GB more in BF16: `PRIMUS_FUSED_ADAM_MCORE_MASTER` keeps an FP32 master shard where
-  TE keeps a 16-bit remainder, 2 bytes more for each of the 10.9 B parameters. MXFP8 needs 23.4 GB
-  more; the other 3.1 GB were not traced.
+  TE keeps a 16-bit remainder, 2 bytes more for each of the 10.9 B parameters. That is 21.8e9
+  bytes, the 20.3 GB of the log, whose GB are 2^30 bytes. MXFP8 needs 23.4 GB more; the other
+  3.1 GB were not traced.
 - The loss at iteration 50 moves by 0.01% in BF16 and 0.05% in MXFP8. No convergence run was made.
   Megatron logs no grad norm.
 - The third MXFP8 run without the block left the loss sequence of the other two at iteration 3; the

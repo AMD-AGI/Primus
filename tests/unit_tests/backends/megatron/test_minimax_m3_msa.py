@@ -468,9 +468,9 @@ def test_patch_takes_the_index_projection_switch_from_the_args(monkeypatch, gfx1
     )  # the switch is set before the specs are wrapped
     monkeypatch.setattr(patches, "_BF16_INDEX_PROJECTIONS", not gfx1250)
     mxfp8 = dict(fp8="e4m3", fp8_recipe="mxfp8", enable_primus_turbo=True, use_turbo_gemm=True)
-    assert apply(**mxfp8) is gfx1250
-    assert apply(**{**mxfp8, "fp8_recipe": "blockwise"}) is False
-    assert apply() is False  # a BF16 run after an MXFP8 one in the same process
+    for other in ({**mxfp8, "fp8_recipe": "blockwise"}, {}):  # {}: a BF16 run
+        assert apply(**mxfp8) is gfx1250  # each of them follows an MXFP8 run in the same process
+        assert apply(**other) is False
 
 
 @pytest.mark.skipif(

@@ -16,6 +16,7 @@ import torch
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 
 import primus.backends.megatron.patches.moe_patches.permute_fusion_patches  # noqa: F401  registers its patch
+import primus.backends.megatron.patches.te_patches.fused_adam_clip_patches  # noqa: F401  registers its patch
 import primus.core.utils.gpu_arch as gpu_arch
 from primus.backends.megatron.patches import optimizer_patches
 from primus.backends.megatron.patches.args import rocm_arg_validation
@@ -24,6 +25,7 @@ from primus.core.patches import PatchContext
 from primus.core.patches.patch_registry import PatchRegistry
 
 _PAO_PATCH = "megatron.optimizer.precision_aware_turbo_mxfp8"
+_FUSED_ADAM_CLIP_PATCH = "megatron.optimizer.te_fused_adam_clip"
 _TURBO_MXFP8 = dict(
     fp8="e4m3",
     fp8_recipe="mxfp8",
@@ -137,6 +139,15 @@ def test_precision_aware_patch_keeps_te_master_weights(monkeypatch):
     optimizer_patches.patch_precision_aware_for_turbo_mxfp8(SimpleNamespace())
     assert te_master_weights("mxfp8") and te_master_weights(None)
     assert not te_master_weights("blockwise")
+
+
+def test_fused_adam_clip_patch_is_applied_after_the_precision_aware_patch():
+    """Both wrap ``OptimizerConfig.__post_init__``. With ``PRIMUS_FUSED_ADAM_MCORE_MASTER`` the fused Adam + clip
+    patch gives the master weights back to MCore, which needs its wrapper outside this patch's: applied later,
+    in the same phase. The M3.1-Flash MXFP8 experiment runs with both."""
+    pao, clip = PatchRegistry.get(_PAO_PATCH), PatchRegistry.get(_FUSED_ADAM_CLIP_PATCH)
+    assert pao.phase == clip.phase == "before_train"
+    assert pao.priority < clip.priority  # the runner applies lower numbers first
 
 
 def test_inert_by_default(monkeypatch):

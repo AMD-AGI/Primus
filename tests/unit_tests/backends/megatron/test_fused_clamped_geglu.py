@@ -253,11 +253,20 @@ def test_patch_takes_the_mxfp8_switch_from_the_args_each_time_it_is_applied(monk
     monkeypatch.setattr(gpu_arch, "is_gfx1250", lambda: gfx1250)
     monkeypatch.setattr(patches, "_install", lambda: None)  # MLP.forward stays as it is
     monkeypatch.setattr(patches, "_TURBO_MXFP8", not gfx1250)
-    mxfp8 = dict(fp8="e4m3", fp8_recipe="mxfp8", enable_primus_turbo=True, use_turbo_gemm=True)
-    assert apply(**mxfp8) is gfx1250
-    assert apply(**{**mxfp8, "fp8_recipe": "blockwise"}) is False
-    assert apply(**{**mxfp8, "use_turbo_gemm": False}) is False  # TransformerEngine would quantize
-    assert apply() is False  # a BF16 run after an MXFP8 one in the same process
+    mxfp8 = dict(
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        enable_primus_turbo=True,
+        use_turbo_gemm=True,
+        use_turbo_grouped_gemm=False,
+    )
+    for other in (
+        {**mxfp8, "fp8_recipe": "blockwise"},
+        {**mxfp8, "use_turbo_gemm": False},  # MXFP8 that no Primus-Turbo GEMM quantizes
+        {},  # a BF16 run
+    ):
+        assert apply(**mxfp8) is gfx1250  # each of them follows an MXFP8 run in the same process
+        assert apply(**other) is False
 
 
 class _Fc1Float(torch.nn.Module):
