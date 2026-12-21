@@ -13,9 +13,9 @@ twice. With it, the weights that Primus-Turbo's ops can write by themselves get 
 output (``wgrad_overwrite=True``: beta = 0, the buffer is not cleared first) and hands autograd a cached placeholder,
 which the gradient hook drops. The sites:
 
-* every ``Float6Linear`` (``gemm_fp6``, and so the weights Turbo's ``mlp_fp6`` / ``mlp_proj_fp6`` take: the double
-  blocks' feed-forwards, the single blocks' ``proj_mlp`` / ``proj_out_attn`` / ``proj_out_mlp``, the attention
-  projections);
+* every ``Float6Linear`` (``gemm_fp6``, and so the weights Turbo's ``mlp_fp6`` / ``mlp_proj_fp6`` / ``linear_act_fp6`` take: the
+  double blocks' feed-forwards, the single blocks' ``proj_mlp`` / ``proj_out_attn`` / ``proj_out_mlp`` or, with ``fused_linear1``,
+  ``linear1`` and ``proj_out``, the attention projections);
 * every ``MainGradLinear``: the bf16 adaLN modulation linears (``models/flux/main_grad_linear.py``), Turbo's
   ``linear_main_grad``.
 
@@ -46,6 +46,7 @@ import logging
 from collections import Counter
 from typing import Any, Dict, List, Tuple
 
+from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.distributed.flat_buckets import (
     KEY_FUSED_WGRAD,
     PARAM_ALIGN,
@@ -60,6 +61,12 @@ TURBO_API: Dict[str, Tuple[str, ...]] = {
     "mlp_proj_fp6": ("fuse_bgrad_accum_pattern", "wgrad_overwrite", "bgrad_into_main_grad"),
     "linear_main_grad": ("fuse_bgrad_accum_pattern", "wgrad_overwrite"),
 }
+#: the extra signature check with ``primus_diffusion_flux.fused_linear1`` (read by name: no Flux import otherwise): the producer of the
+#: fused first linear, whose one weight takes ``main_grad``
+FUSED_LINEAR1_API: Dict[str, Tuple[str, ...]] = {
+    "linear_act_fp6": ("fuse_bgrad_accum_pattern", "wgrad_overwrite", "bgrad_into_main_grad"),
+}
+FUSED_LINEAR1_KEY = "primus_diffusion_flux.fused_linear1"
 OWNERSHIP_API = ("begin_step", "note_skipped", "validate_overwritten")
 #: ``primus_diffusion_compile.mode`` values that run the compiled blocks in CUDA graphs
 CUDA_GRAPH_MODES = ("reduce-overhead", "max-autotune")
@@ -71,7 +78,8 @@ IN_PLACE_BACKENDS = ("inductor", "eager")
 
 def check_turbo() -> None:
     """Raise ``ValueError`` unless this Primus-Turbo has the ops that write ``main_grad`` and ``core.grad_ownership``: the
-    arguments of each are probed by signature, not by version."""
+    arguments of each are probed by signature, not by version. With ``fused_linear1`` on, ``linear_act_fp6`` is probed too.
+    """
     try:
         import primus_turbo.pytorch.ops as ops
     except ImportError as exc:
@@ -81,7 +89,8 @@ def check_turbo() -> None:
     except ImportError:
         grad_ownership = None
     missing: List[str] = []
-    for name, wanted in TURBO_API.items():
+    wanted_ops = {**TURBO_API, **(FUSED_LINEAR1_API if options.flag(FUSED_LINEAR1_KEY, False) else {})}
+    for name, wanted in wanted_ops.items():
         fn = getattr(ops, name, None)
         if fn is None:
             missing.append(f"ops.{name}")
