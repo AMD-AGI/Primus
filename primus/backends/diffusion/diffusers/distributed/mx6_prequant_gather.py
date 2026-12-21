@@ -17,7 +17,7 @@ The build hook (order 350: after LoRA, context parallelism and activation checkp
 of each eligible ``Float6Linear`` of the model's FSDP wrap units in :class:`~.mx6_prequant_shard.MXFP6ShardWeight`; FSDP2 then
 shards and gathers it through that class's hooks; the converted weights of one wrap unit are registered as a group, which Turbo packs
 with one call (a CUDA graph replay) per all-gather of the unit instead of one packer call per weight. It composes with both all-gather backends (RCCL kernels and the copy-engine
-``rccl_sdma``: the hooks fill the all-gather's inputs and read its outputs, the collective is not theirs; the FP8 payloads of the A6W4 -> FP8 switch refuse ``rccl_sdma``). Off by default: the
+``rccl_sdma``: the hooks fill the all-gather's inputs and read its outputs, the collective is not theirs, also for the FP8 payloads of the A6W4 -> FP8 switch). Off by default: the
 FSDP wrapping is then unchanged.
 
 Refused at setup, never ignored (the quantization options' own checks are in ``quantization/precision.py``):
@@ -242,22 +242,6 @@ def require_fp8_ops(ops: Any, reset_module: Any) -> None:
         )
 
 
-def require_kernel_all_gather() -> None:
-    """Raise when the copy-engine all-gather (``all_gather_backend: rccl_sdma``) is on next to the FP8 gather of the switch: the combination
-    has not been run (the FP8 payloads would go through its symmetric-memory buffers), so it is refused, not tried.
-    """
-    from primus.backends.diffusion.diffusers.distributed.sdma_all_gather import (
-        BACKEND_KEY,
-        all_gather_backend_from_options,
-    )
-
-    if all_gather_backend_from_options() != "nccl":
-        raise ValueError(
-            f"{KEY} with the A6W4 -> FP8 forward switch (fprop_switch_step) gathers its FP8 payloads with the RCCL kernel all-gather: "
-            f"{BACKEND_KEY}: rccl_sdma has not been run with them, so it is refused (use nccl, or leave the key unset)"
-        )
-
-
 def require_all_gather_input() -> None:
     """Raise unless this torch's FSDP2 can gather a payload along dim 1 (``AllGatherInput``): the FP8 weight has no rank-major layout, and the A6W4 payloads
     run without the records, so a torch without them would train to the switch step and fail there. Refused here, at the model build.
@@ -390,7 +374,6 @@ class MXFP6PrequantGatherBuildHook:
         if fp8_switch:
             require_fp8_ops(turbo_fp8_ops(), turbo_dist())
             require_all_gather_input()
-            require_kernel_all_gather()
         one_pass = has_a6w4 and resolve_one_pass_copy_out(turbo_ops(), required=fp8_switch)
         converted, skipped = convert_weights(model, world, one_pass_copy_out=one_pass, fp8_switch=fp8_switch)
         # what the copy-out hook (450) installs for is the A6W4 weights that were converted, which convert_weights marked
