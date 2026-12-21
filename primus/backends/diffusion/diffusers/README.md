@@ -1102,7 +1102,6 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
 | `mxfp6_prequant_gather: true` with `mxfp6_prequant_gather_one_pass_copy_out: false` | option validation | the FP8 payloads exist only as the uint8 ones of Turbo's one-pass copy-out |
 | `mxfp6_prequant_gather: true` and a Turbo or torch with no route for the one-pass copy-out, or a group it cannot be installed on | model build | there is no bf16-payload format for the FP8 gather to fall back to (without the switch the same config keeps the bf16 payloads, with a warning) |
 | `mxfp6_prequant_gather: true` and a Primus-Turbo without `ops.fp8_prequant` (`FP8H16ShardPacker`, `FP8H16PrequantizedWeight`, `fp8_h16_shard_unsupported`, `fp8_weight_amax`), `dist.reset_fsdp2_gather_layout` or `make_forward_state(operands=)`, or a torch whose FSDP2 has no `AllGatherInput` | model build | feature checks on the symbols, naming what is missing |
-| `mxfp6_prequant_gather: true` with `parallel.all_gather_backend: rccl_sdma` | model build | the FP8 payloads have not been run through the copy-engine all-gather; use `nccl` (the default) |
 | `mxfp6_prequant_gather: true` with a reset that does not reach every converted weight, or weights that are not sharded over one process group | train begin | the format of a weight cannot change: the check fails before the first step |
 | an A6W4 rule broken (`mxfp6_backward` other than `mxfp4`, `mxfp6_backend` other than `default` / `flydsl`, a linear Turbo cannot tile) | option validation, model build | the switch starts from the A6W4 recipe, see above |
 | `parallel.sharding` other than `zero3` / `zero2` | setup | the scale states are per rank; the replicated layouts have not run them |
@@ -1136,7 +1135,7 @@ setup when no `groups` entry runs `fp8` (the key would be ignored; with such a g
   (checked value by value). The forward output is bit-equal to native's where no code and no activation `scale_inv` differs (5 records), and within 2.4e-5 relative L2 elsewhere; against a float64
   product the ratio of the two errors is between 0.99 and 1.01 (about 3.6e-2 to 3.7e-2 relative L2 for both). Run on CPU through real FSDP2 (gloo, 2 ranks and HSDP 2 x 2, both reshard modes; a resume at and after the
   switch step, a rollback, an evaluation pass) with a fake Primus-Turbo whose bytes check the layouts. Not run: more than one node (world 32 or 64), the real model size, HSDP at the real size,
-  `all_gather_backend: rccl_sdma` (refused with the switch), `torch.compile`, the MLPerf mode, gradient accumulation above 1, `reshard_after_forward: false`, a rollback or a resume on a GPU, a whole-model comparison against native (the unfused layout has more
+  `all_gather_backend: rccl_sdma` with the FP8 payloads (accepted, not run on a GPU), `torch.compile`, the MLPerf mode, gradient accumulation above 1, `reshard_after_forward: false`, a rollback or a resume on a GPU, a whole-model comparison against native (the unfused layout has more
   GEMM sites than native's fused one), any speed or convergence measurement. A weight that is
   only A6W4-eligible is not converted (bf16 gather throughout); native gathers its A6W4 payloads before the switch, which changes the communication volume before the switch and nothing in the numerics.
   The gather is eager: no gather CUDA graph and no compile with it.
