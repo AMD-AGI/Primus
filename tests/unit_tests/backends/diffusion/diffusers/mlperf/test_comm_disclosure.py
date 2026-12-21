@@ -67,3 +67,29 @@ def test_the_attention_disclosure_follows_the_installed_backend_with_the_key_uns
     assert cb._precisions(_trainer(False))["attn"] == "bfloat16"
     monkeypatch.setattr(db, "check_turbo_attention", lambda fp8=False: None)  # a fake Turbo imports
     assert cb._precisions(_trainer(False))["attn"] == "fp8"
+
+
+MXFP6_RECIPE = {"linear": "mxfp6", "mxfp6_backward": "mxfp4", "mxfp6_backend": "flydsl_hybrid"}
+
+
+def _comm_of(fsdp: bool, precision=None, parallel=None) -> str:
+    options.load(
+        {
+            "primus_diffusion_precision": {**MXFP6_RECIPE, **(precision or {})},
+            "primus_diffusion_parallel": parallel or {},
+        }
+    )
+    cb = cbmod.MLPerfCallback.__new__(cbmod.MLPerfCallback)
+    return cb._precisions(_trainer(fsdp))["comm"]
+
+
+def test_the_prequantized_gather_discloses_the_packs_on_the_wire_only_when_fsdp_gathers_them():
+    gather = {"mxfp6_prequant_gather": True}
+    assert _comm_of(True, gather) == "mxfp4"
+    assert _comm_of(False, gather) == "fp32"  # no FSDP: nothing is gathered
+    assert _comm_of(True) == "fp32"  # the key off: the fp32 module gathers fp32 and reduces fp32
+
+
+def test_a_bf16_reduce_scatter_is_disclosed_and_is_inert_without_fsdp():
+    assert _comm_of(True, parallel={"reduce_dtype": "bfloat16"}) == "bfloat16"
+    assert _comm_of(False, parallel={"reduce_dtype": "bfloat16"}) == "fp32"
