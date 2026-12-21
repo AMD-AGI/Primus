@@ -265,34 +265,6 @@ def test_refusals_name_the_key(opts, match):
     assert f"{SECTION}.fprop_" in str(exc.value) or f"{SECTION}.mxfp6" in str(exc.value)
 
 
-@pytest.mark.parametrize(
-    "keys",
-    [
-        ("fused_mlp",),
-        ("fused_single_mlp",),
-        ("fused_linear1",),
-        ("fused_mlp", "fused_single_mlp", "fused_linear1"),
-    ],
-    ids=["fused_mlp", "fused_single_mlp", "fused_linear1", "all"],
-)
-def test_the_switch_is_refused_with_the_fused_mlp_keys(keys):
-    """The fused ops run the A6W4 recipe only, so they would not follow the switch to the FP8 forward: refused, naming each key."""
-    from primus.backends.diffusion.diffusers import options
-
-    options.load({SECTION: SWITCH, "primus_diffusion_flux": {k: True for k in keys}})
-    with pytest.raises(ValueError, match="fused ops run the A6W4 recipe only") as exc:
-        prec.Precision.from_options()
-    message = str(exc.value)
-    assert f"{SECTION}.fprop_switch_step=3" in message
-    assert all(f"primus_diffusion_flux.{k}" in message for k in keys)
-    assert f"{SECTION}.fprop_switch_step at 0" in message
-    # the keys without the switch, and the switch without the keys, are both accepted
-    options.load({SECTION: A6W4, "primus_diffusion_flux": {k: True for k in keys}})
-    assert prec.Precision.from_options().a6w4_forward
-    options.load({SECTION: SWITCH})
-    assert prec.Precision.from_options().a6w4_fp8_switch
-
-
 def test_a6w4_forward_rules_still_apply_with_the_switch():
     mx.load(linear="mxfp6", mxfp6_fprop_weight="mxfp4", fprop_switch_step=3)  # no MXFP4 backward
     with pytest.raises(ValueError, match=r"mxfp6_backward: mxfp4 \(got mxfp6\)"):
@@ -447,6 +419,56 @@ def test_switch_at_step_n_flips_only_the_a6w4_linears(monkeypatch):
     assert (
         model.a.fprop_override is None and model.a.fp8_state is None
     )  # the model leaves the run as it entered it
+
+
+def test_a_linear_that_is_not_switched_holds_no_override_attribute(monkeypatch):
+    """Before the switch step, after a rollback to it and after the run, a linear holds no ``fprop_override`` instance attribute (the
+    class attribute is ``None``): Dynamo guards the compiled graphs of those steps on the absence, and a written ``None`` would fail the
+    guards and recompile every block class (``precompile_scope`` restores it the same way). The recompile count under ``fullgraph``
+    on a GPU is not run here."""
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    linears = [model.a, model.b]
+
+    def held():
+        return ["fprop_override" in m.__dict__ for m in linears]
+
+    sched.on_train_begin(trainer)
+    assert held() == [False, False]
+    sched.on_step_begin(trainer, 3)
+    assert held() == [True, True] and sched.switched
+    sched.on_step_begin(trainer, 2)  # a rollback to before the switch
+    assert held() == [False, False] and not sched.switched
+    assert [m.fprop_override for m in linears] == [None, None]
+    sched.on_step_begin(trainer, 3)
+    sched.on_train_end(trainer)
+    assert held() == [False, False] and [m.fprop_override for m in linears] == [None, None]
+
+
+def test_a_compiled_graph_of_the_steps_before_the_switch_survives_a_rollback_to_them(monkeypatch):
+    """The guard of a compiled forward on the override holds again after the schedule clears it: one graph per forward (before and from
+    the switch), not a third one after a rollback (an eager-backend graph count; the compiled Flux blocks on a GPU are not run here).
+    """
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    linear, graphs = model.a, []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    @torch.compile(backend=backend, fullgraph=True)
+    def forward(x):
+        return x * 2 if linear.fprop_override == "fp8" else x + 1
+
+    torch._dynamo.reset()
+    x = torch.zeros(2)
+    sched.on_train_begin(trainer)
+    for step in (0, 1, 3, 4, 2, 0, 3):  # the run, a rollback to before the switch, and forward again
+        sched.on_step_begin(trainer, step)
+        forward(x)
+    assert len(graphs) == 2
+    torch._dynamo.reset()
 
 
 def test_one_recipe_and_one_state_per_site_on_the_weight_device_made_before_the_first_step(monkeypatch):
@@ -605,6 +627,184 @@ def test_reset_states_resets_the_recipe_in_place(monkeypatch):
     assert recipe.resets == 1
 
 
+FLUX = "primus_diffusion_flux"
+
+
+def _fused_options(**fused):
+    from primus.backends.diffusion.diffusers import options
+
+    options.load({SECTION: dict(SWITCH), FLUX: fused})
+
+
+def test_the_fused_mlp_keys_are_logged_active_before_the_switch_and_inactive_from_it(monkeypatch):
+    """The fused keys the run has on are named at train begin and at the flip: on up to the switch step, off from it (the MLP unfused, in FP8)."""
+    from primus.backends.diffusion.diffusers.quantization import schedule as sched_mod
+
+    logs = []
+    monkeypatch.setattr(sched_mod, "_log", logs.append)
+    model = swapped(monkeypatch, **SWITCH)
+    _fused_options(fused_mlp=True, fused_single_mlp=True, fused_linear1=True, fused_gated_residual=True)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    sched.on_train_begin(trainer)
+    active = [m for m in logs if "fused MLP keys" in m]
+    assert active == [
+        "[precision] step 0: fused MLP keys active (fused_mlp, fused_single_mlp, fused_linear1): they turn off at step 3, "
+        "where the MLP runs unfused, in FP8"
+    ]  # the riders are not listed: they stop with the fused MLP
+    for step in (0, 1, 2):
+        sched.on_step_begin(trainer, step)
+    assert len([m for m in logs if "fused MLP keys" in m]) == 1  # nothing to say while nothing changes
+    sched.on_step_begin(trainer, 3)
+    assert [m for m in logs if "fused MLP keys" in m][-1] == (
+        "[precision] step 3: fused MLP keys inactive (fused_mlp, fused_single_mlp, fused_linear1): the MLP runs unfused, in FP8"
+    )
+    sched.on_step_begin(trainer, 4)
+    assert len([m for m in logs if "fused MLP keys" in m]) == 2
+    sched.on_step_begin(trainer, 1)  # a rollback to before the switch: active again
+    assert "fused MLP keys active" in [m for m in logs if "fused MLP keys" in m][-1]
+    sched.on_train_end(trainer)
+
+
+def test_a_run_that_starts_switched_logs_the_fused_keys_inactive(monkeypatch):
+    from primus.backends.diffusion.diffusers.quantization import schedule as sched_mod
+
+    logs = []
+    monkeypatch.setattr(sched_mod, "_log", logs.append)
+    model = swapped(monkeypatch, **SWITCH)
+    _fused_options(fused_single_mlp=True)
+    FpropSwitchSchedule().on_train_begin(trainer_for(model, 5))
+    fused = [m for m in logs if "fused MLP keys" in m]
+    assert fused == [
+        "[precision] step 5: fused MLP keys inactive (fused_single_mlp): the MLP runs unfused, in FP8"
+    ]
+
+
+def test_no_fused_key_log_without_a_fused_key_or_without_the_a6w4_switch(monkeypatch):
+    from primus.backends.diffusion.diffusers.quantization import schedule as sched_mod
+
+    logs = []
+    monkeypatch.setattr(sched_mod, "_log", logs.append)
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    sched.on_train_begin(trainer)  # the key set has no fused MLP key
+    sched.on_step_begin(trainer, 3)
+    assert not [m for m in logs if "fused MLP keys" in m]
+    sched.on_train_end(trainer)
+    logs.clear()
+    from primus.backends.diffusion.diffusers import options
+
+    options.load(
+        {SECTION: dict(A6W4), FLUX: {"fused_mlp": True}}
+    )  # fused keys, no switch: they stay on for the whole run
+    sched.on_train_begin(trainer)
+    assert not [m for m in logs if "fused MLP keys" in m] and sched._fused_on == []
+
+
+def test_precompile_scope_runs_the_switched_forward_and_puts_everything_back(monkeypatch):
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    sched.on_train_begin(trainer)
+    sa, sb = model.a.fp8_state, model.b.fp8_state
+    fp8_calls.clear()  # the setup checks made their own
+    with sched.precompile_scope(trainer) as active:
+        assert active is True
+        assert (model.a.fprop_override, model.b.fprop_override) == ("fp8", "fp8")
+        assert model.small.__dict__.get("fprop_override") is None
+        assert not sched.switched  # the step state of the schedule is not the scope's
+        model.a(torch.zeros(4, 1024))
+        assert len(fp8_calls) == 1 and fp8_calls[0]["state"] is sa
+    assert (model.a.fprop_override, model.b.fprop_override) == (None, None)
+    assert (sa.resets, sb.resets) == (1, 1) and model.a.fp8_state is sa and model.b.fp8_state is sb
+    # the run goes on as if the scope had not been: the flip is at the switch step, as before
+    for step in range(3):
+        sched.on_step_begin(trainer, step)
+        assert model.a.fprop_override is None
+    sched.on_step_begin(trainer, 3)
+    assert model.a.fprop_override == "fp8" and sched.switched
+    sched.on_train_end(trainer)
+
+
+def test_precompile_scope_puts_everything_back_when_the_pass_raises(monkeypatch):
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    sched.on_train_begin(trainer)
+    state = model.a.fp8_state
+    with pytest.raises(ValueError, match="in the pass"):
+        with sched.precompile_scope(trainer):
+            raise ValueError("in the pass")
+    assert model.a.fprop_override is None and model.b.fprop_override is None and state.resets == 1
+
+
+def test_precompile_scope_does_nothing_without_the_switch_or_once_switched_or_before_the_run(monkeypatch):
+    # no switch: the schedule holds no module
+    model = swapped(monkeypatch, **A6W4)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    sched.on_train_begin(trainer)
+    with sched.precompile_scope(trainer) as active:
+        assert active is False
+    # a run that is already switched (a resume at or after the step): its graphs are the switched ones already
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model, 4)
+    sched.on_train_begin(trainer)
+    state = model.a.fp8_state
+    with sched.precompile_scope(trainer) as active:
+        assert active is False and model.a.fprop_override == "fp8"
+    assert model.a.fprop_override == "fp8" and state.resets == 0
+    # before train begin there is no model
+    with FpropSwitchSchedule().precompile_scope(None) as active:
+        assert active is False
+
+
+def test_the_warmup_hook_steps_the_recipe_only_inside_the_precompile_scope(monkeypatch):
+    """The warm-up passes do not run ``on_step_end``: inside the scope each training pass steps the recipe through
+    ``on_warmup_step_end``, so the second pass casts with scales (the second FP8 training graph of a compiled block); outside it
+    the hook does nothing, and the scope's end takes the recipe back to "no scale yet"."""
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    sched.on_train_begin(trainer)
+    recipe, state = sched.recipe, model.a.fp8_state
+    sched.on_warmup_step_end(trainer)  # not in the scope: a step callback outside the warm-up
+    assert recipe.steps == 0
+    x = torch.ones(4, 1024)
+    with sched.precompile_scope(trainer):
+        fds.casts.clear()
+        model.a(x)  # the first pass: no scale yet, the operands cast with their own maxima and record them
+        assert state.ready == [False, False]
+        sched.on_warmup_step_end(trainer)
+        assert recipe.steps == 1 and state.ready == [True, True]
+        model.a(x)  # the second pass casts with the scales of the first
+        sched.on_warmup_step_end(trainer)
+        assert recipe.steps == 2
+    assert recipe.resets == 1 and state.ready == [False, False] and not sched._stepped
+    sched.on_warmup_step_end(trainer)  # after the scope: nothing again
+    assert recipe.steps == 2
+    sched.on_train_end(trainer)
+
+
+def test_the_precompile_scope_does_not_change_what_the_first_training_step_sees(monkeypatch):
+    """The scale the warm-up passes made never reaches a training step: the first FP8 step casts dynamically, as it would without
+    the warm-up."""
+    model = swapped(monkeypatch, **SWITCH)
+    sched, trainer = FpropSwitchSchedule(), trainer_for(model)
+    sched.on_train_begin(trainer)
+    state = model.a.fp8_state
+    with sched.precompile_scope(trainer):
+        model.a(torch.full((4, 1024), 7.0))
+        sched.on_warmup_step_end(trainer)
+    assert state.ready == [False, False] and float(state.amax.sum()) == 0.0
+    warmed = sched.recipe.steps
+    for step in range(3):
+        sched.on_step_begin(trainer, step)
+        sched.on_step_end(trainer, step, {})
+    assert sched.recipe.steps == warmed  # no step before the switch
+    sched.on_step_begin(trainer, 3)
+    fds.casts.clear()
+    model.a(torch.ones(4, 1024))
+    first = [c for c in fds.casts if c[0] == id(state) and c[1] == "input"]
+    assert [c[2] for c in first] == [pytest.approx(448.0)]  # its own maximum (1.0), not the warm-up's 7
+    sched.on_train_end(trainer)
+
+
 def test_resume_and_rollback_apply_the_state_of_the_restored_step(monkeypatch):
     model = swapped(monkeypatch, **SWITCH)
     for step, switched in ((0, False), (2, False), (3, True), (9, True)):
@@ -699,23 +899,16 @@ def test_dpo_is_refused_with_the_switch():
     FpropSwitchSchedule().on_setup(None)
 
 
-def test_explicit_compile_is_refused_with_the_switch():
-    """No compiled run covers the switch to FP8: an explicit ``compile.enable: true`` is refused (the performance policy's own pin is not an
-    explicit value, and ``false`` or unset is the plain case)."""
+def test_explicit_compile_is_accepted_with_the_switch():
+    """A compiled run covers the switch (the flip is one more compiled entry per block class, made by the warm-up precompile): an
+    explicit ``compile.enable: true`` passes the setup check next to ``false`` and unset."""
     from primus.backends.diffusion.diffusers import options
 
-    options.load({SECTION: dict(SWITCH), "primus_diffusion_compile": {"enable": True}})
-    with pytest.raises(
-        ValueError, match=r"compile\.enable: true is refused with .*fprop_switch_step.*no compiled run"
-    ):
-        FpropSwitchSchedule().on_setup(None)
-    for compile_ in ({"enable": False}, {}):
+    for compile_ in ({"enable": True}, {"enable": False}, {}):
         options.load({SECTION: dict(SWITCH), "primus_diffusion_compile": compile_})
         FpropSwitchSchedule().on_setup(None)
     options.load({SECTION: dict(SWITCH)})
-    options.inject(
-        "primus_diffusion_compile.enable", True
-    )  # what the policy writes is not the user's setting
+    options.inject("primus_diffusion_compile.enable", True)  # what the policy writes
     FpropSwitchSchedule().on_setup(None)
 
 

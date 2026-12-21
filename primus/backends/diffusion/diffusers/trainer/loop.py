@@ -247,6 +247,18 @@ class TrainerLoop:
         evaluation batch (``on_eval_batch_end``, an optional member) do so. Runs inside ``eval_scope``."""
         self.ext.fire_if_present("on_eval_batch_end", self)
 
+    def warmup_step_end(self) -> None:
+        """After each training pass of the warm-up's precompile pass (``mlperf.evaluation.warmup``): the step callbacks that advance state
+        per training step (``on_warmup_step_end``, an optional member) do so, as ``on_step_end`` does after an optimizer step.
+        """
+        self.ext.fire_if_present("on_warmup_step_end", self)
+
+    def precompile_scope(self):
+        """Context manager around one extra warm-up pass in the forward of the steps after the A6W4 -> FP8 switch
+        (``ExtensionPoints.precompile_scope``): yields ``True`` when a callback put the model in it, ``False`` when there is nothing to precompile.
+        """
+        return self.ext.precompile_scope(self)
+
     # ------------------------------------------------------------------ checkpoints
     def save(self, resave: bool = False) -> Optional[str]:
         """Save ``step_N``. With an async engine this returns once the state is staged; ``on_checkpoint`` then
