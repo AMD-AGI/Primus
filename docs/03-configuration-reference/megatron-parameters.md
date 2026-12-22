@@ -696,13 +696,14 @@ models:
 | `pp_cost_b` | `null` | `zero-bubble-heuristic` only: backward cost per stage (scalar or list; `null` = default 1000). |
 | `pp_cost_w` | `null` | `zero-bubble-heuristic` only: weight-grad cost per stage (scalar or list; `null` = default 1000). |
 
-`pp_warmup`, `light_log_sync`, `light_log_sync_events` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
+`pp_warmup`, `light_log_sync`, `light_log_sync_events`, `nccl_lazy_init` and `dump_pp_data` are *Primus* helpers defined in `primus_megatron_module.yaml` (not `primus_pipeline.yaml`):
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `pp_warmup` | `false` | *Primus:* warm-up PP stages to reduce first-iteration latency. |
 | `light_log_sync` | `false` | *Primus:* per-step logging off the NCCL queue: the `interval-time` timer's barrier and the single-node log forwarding use a gloo group, that timer syncs the compute stream only, and `training_log`'s zero accumulators need no host copy. Other timers are untouched; logged loss, lr and grad norm are unchanged. Requires `enable_gloo_process_groups`. |
 | `light_log_sync_events` | `false` | *Primus:* requires `light_log_sync`. `training_log` is written one step late from asynchronous device-to-host copies; the interval time is the GPU time between CUDA events (rank-local). The logging itself adds no host sync, but Megatron's learning-rate reduction over the model-parallel group (`all_reduce` then `.item()`; skipped when TP=PP=1) and `train()`'s per-step `optimizer.get_loss_scale().item()` still do. Refused with MTP, the DSA indexer loss, RL steps, and an MoE model that records a metric in the MoE metrics tracker: a load-balancing auxiliary loss, the z-loss (`moe_z_loss_coeff` set, also to 0), the DeepSeek-V4 or MiniMax-M3 indexer loss. MoE without them (a `moe_router_load_balancing_type` without `aux_loss`, such as `none` or `sinkhorn`, and no `moe_z_loss_coeff`) is supported; a metric that shows up in the tracker anyway stops the run at the next `training_log`. |
+| `nccl_lazy_init` | `null` | *Primus:* the NCCL process groups Megatron creates through `parallel_state.create_group` get `pg_options.lazy_init`, so a group's communicator is created at its first collective instead of at group creation (PyTorch >= 2.17 creates it at creation; one RCCL communicator holds about 2.1 GiB of device memory on gfx1250). `null`: on for a single gfx1250 GPU only (world size 1); `true`: on for every GPU and world size; `false`: off. No effect on a PyTorch without `lazy_init`. Validated on one GPU only. |
 | `dump_pp_data` | `false` | *Primus:* dump PP tensors for debugging. |
 
 ### 11.5 Muse Spark (`models/megatron/muse_spark/muse_spark_base.yaml`)
