@@ -20,9 +20,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-if not torch.cuda.is_available():
-    pytest.skip("requires a GPU", allow_module_level=True)
-pytest.importorskip("primus_turbo")
+# The join-contract test below is pure CPU; the others need a GPU and Primus-Turbo.
+requires_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
 RTOL_L2 = 1e-2
 
@@ -47,6 +46,17 @@ class Node:
         d.requires_grad = t.requires_grad
         self.before_detached.append(t)
         return d
+
+
+def _teardown_single_rank():
+    """Leave no model-parallel state or process group for the tests after this module."""
+    import torch.distributed as dist
+    from megatron.core import parallel_state
+
+    if parallel_state.model_parallel_is_initialized():
+        parallel_state.destroy_model_parallel()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def init_single_rank():
@@ -183,6 +193,7 @@ def rel_l2(a, b):
 
 @pytest.fixture(scope="module")
 def patched():
+    pytest.importorskip("primus_turbo")
     """Install the patches for this module only; restore Megatron and Primus state afterwards."""
     from megatron.core.models.common import fine_grained_callables as common_callables
     from megatron.core.models.gpt import fine_grained_callables as gpt_callables
@@ -214,6 +225,7 @@ def patched():
         install_patches()
         yield
     finally:
+        _teardown_single_rank()
         for (owner, name), value in saved.items():
             if value is missing:
                 if name in vars(owner):
@@ -229,6 +241,7 @@ def patched():
             os.environ["PRIMUS_FUSED_RESIDUAL_NORM"] = saved_env
 
 
+@requires_gpu
 def test_fused_pre_dispatch_matches_today(patched):
     from primus.backends.megatron.core.extensions import router_grad_merge
 
@@ -253,6 +266,7 @@ def test_fused_pre_dispatch_matches_today(patched):
     assert not after["disabled"]
 
 
+@requires_gpu
 def test_layers_outside_the_guards_keep_megatron_callable(patched):
     from primus.backends.megatron.core.extensions import fused_residual_rmsnorm
 
@@ -266,6 +280,7 @@ def test_layers_outside_the_guards_keep_megatron_callable(patched):
 
 
 def test_join_allows_attention_only_local_graphs():
+    pytest.importorskip("megatron.core.transformer.enums")
     from megatron.core.transformer.enums import CudaGraphModule
 
     from primus.backends.megatron.core.extensions.router_grad_merge import _graphs_allow_join
@@ -280,3 +295,5 @@ def test_join_allows_attention_only_local_graphs():
     attn_te = SimpleNamespace(cuda_graph_impl="transformer_engine", cuda_graph_modules=[CudaGraphModule.attn])
     assert not _graphs_allow_join(attn_te, attn_graph_ok=True)
     assert _graphs_allow_join(SimpleNamespace(cuda_graph_impl="none", cuda_graph_modules=[]), False)
+    # a config without cuda_graph_modules (an older Megatron) is refused, not an AttributeError
+    assert not _graphs_allow_join(SimpleNamespace(cuda_graph_impl="local"), attn_graph_ok=True)

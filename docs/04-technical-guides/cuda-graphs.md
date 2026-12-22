@@ -222,7 +222,7 @@ In short:
 |---|---|---|
 | Pipeline forward-prefix prefetch (`pipeline_forward_prefix_layers`), early expert param gather (`early_expert_param_gather`) | **Error**: "Pipeline prefetches require eager, non-interleaved Megatron DDP training." | `primus/backends/megatron/patches/parallelism/forward_prefix_patches.py` |
 | Turbo grad-buffer ownership | Not applied (ownership recording is not replayed by graphs). | `patches/turbo/grad_buffer_ownership_patches.py` |
-| Router grad merge | Not applied when `cuda_graph_impl` is not `none`, except on the combined-1F1B layer callables (`overlap_moe_expert_parallel_comm`) with `cuda_graph_impl: local` and `cuda_graph_modules: [attn]`, where the router and the MoE layer run outside the graph. | `core/extensions/router_grad_merge.py` |
+| Router grad merge | Not applied when `cuda_graph_impl` is not `none`, except on the combined-1F1B layer callables (`overlap_moe_expert_parallel_comm`) with `cuda_graph_impl: local` and `cuda_graph_modules: [attn]`, where the router and the MoE layer run eagerly (those callables call attention directly, so no attention graph is captured on that path). | `core/extensions/router_grad_merge.py` |
 | Streamed `zero_grad_buffer` (installed by the delayed-FP8-scaling patches) | With `transformer_engine`, does not reset `param.grad_added_to_main_grad`. | `patches/delayed_fp8_scaling_patches.py` |
 | DDP overlap / grouped grad accumulation patches | Fall back to the upstream hook while a graph is being captured. | `patches/ddp_overlap_compile_patches.py`, `patches/grouped_grad_accum_patches.py` |
 | Deferred cross entropy | Uses TE cross entropy while capturing. | `patches/te_patches/cross_entropy_deferred_patches.py` |
