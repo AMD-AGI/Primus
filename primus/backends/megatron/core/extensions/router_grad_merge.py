@@ -301,6 +301,12 @@ def _moe_eligible(moe, x, intermediate_tensors, padding_mask, parent) -> bool:
         return False
     if getattr(cfg, "moe_router_dtype", None) != "fp32":
         return False
+    # Forced load balancing (moe_router_force_load_balancing, "uniform" or "even") is allowed: it changes
+    # which experts the forward routes to, not how the input gradient is formed. The router gating
+    # GEMM still runs on this input and its backward still receives the logits' gradient from autograd
+    # (through the straight-through random logits, or through the scores the even routing keeps); the
+    # join only moves that dX GEMM and adds it to the expert gradient with the same two roundings,
+    # which the first VERIFY_CALLS joins check bitwise.
     if set(moe.fwd_execution_map) != {"route", "expert_compute", "postprocess"}:
         return False
     if not all(
