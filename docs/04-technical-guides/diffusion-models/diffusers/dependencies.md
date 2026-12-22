@@ -6,7 +6,8 @@ Megatron, TorchTitan and native diffusion backends use.
 
 ## Pins
 
-Source of truth: `primus/backends/diffusion/diffusers/requirements.txt`. Keep the table below in step with it.
+Source of truth: `primus/backends/diffusion/diffusers/requirements.txt`. The table is checked against it by
+`tests/integration_tests/backends/diffusion/diffusers/e2e/test_dependencies_doc.py`.
 
 | Package | Pin | Why |
 |---|---|---|
@@ -63,7 +64,7 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
 
 ## Changing a pin (checklist)
 
-1. Edit `requirements.txt` (and the table above).
+1. Edit `requirements.txt` (and the table above; the doc test fails otherwise).
 2. Run the CPU suite in the image with the new isolated install, and `test_import_compat.py` in particular.
 3. Try the new pin against diffusers `main` in a scratch environment for upstream changes that the next bump will meet
    (there is no nightly canary job).
@@ -73,4 +74,4 @@ present) and its Turbo still lacks the `linear_nt` / gated-residual ops, as v26.
 
 There is no CODEOWNERS line for `/primus/backends/diffusion/diffusers/`, so only the default `*` owners apply. No
 CODEOWNERS or `ci.yaml` change is part of this stack; lines for the paths it adds (the backend package, its tests, docs
-and example configs) are for the repository owners to propose.
+and smoke configs) are for the repository owners to propose.
