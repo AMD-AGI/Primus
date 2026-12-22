@@ -126,6 +126,12 @@ def test_moonep_rejects_uneven_rows():
         plan_moonep(counts)
 
 
+def test_moonep_rejects_cap_below_mean():
+    counts = torch.full((2, 4), 5, dtype=torch.int64)
+    with pytest.raises(ValueError, match="cap 5 on 2 ranks is below the 40 routed rows"):
+        plan_moonep(counts, cap=5)
+
+
 @pytest.mark.parametrize("R,S,K,E,alpha", CASES)
 @pytest.mark.parametrize("slots,min_rows,block", [(2, 1, 1), (4, 64, 1), (4, 1, 32)])
 def test_ultraep_budget(R, S, K, E, alpha, slots, min_rows, block):

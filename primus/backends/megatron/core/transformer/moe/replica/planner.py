@@ -152,6 +152,8 @@ def _moonep_alloc(cnt: List[int], G: int, cap: int) -> Tuple[List[int], Dict[Tup
     the rows of each of their ``G * L`` experts, rank ``h`` owning ``[h * L, (h + 1) * L)``. Returns the rows left on
     each owner and the moved ``(expert, rank) -> rows``."""
     L = len(cnt) // G
+    if cap * G < sum(cnt):
+        raise ValueError(f"moonep: cap {cap} on {G} ranks is below the {sum(cnt)} routed rows")
     balance = [sum(cnt[h * L : (h + 1) * L]) - cap for h in range(G)]
     # each receiver is filled at once from the most overloaded home group (which may overshoot and receive later),
     # so a receiver's remote experts all come from one group and fit in L slots
