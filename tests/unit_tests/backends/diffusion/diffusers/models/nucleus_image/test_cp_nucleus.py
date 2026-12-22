@@ -5,8 +5,8 @@
 ###############################################################################
 
 """Nucleus-Image Ulysses context parallelism, single-process rungs (CPU, no weights): the plan and the capability (R0), the refusals
-(R0), the joint-key-order invariance of attention (R1), the CP-local carry signature helper (R4, static half), the
-nucleus32 preset at ``sp_size: 8`` (R6) and the pipeline x context-parallel refusal (R7). The multi-process rungs (R2-R5) are in
+(R0), the joint-key-order invariance of attention (R1), the CP-local carry signature helper (R4, static half), the moe100b and
+nucleus32 presets at ``sp_size: 8`` (R6) and the pipeline x context-parallel refusal (R7). The multi-process rungs (R2-R5) are in
 ``test_nucleus_cp.py``."""
 
 from pathlib import Path
@@ -269,6 +269,8 @@ def test_the_carry_meta_has_the_slice_runner_signature_format():
 
 P1 = "nucleus_moe_32b_diffusers-video_s32760_ep8_cp8.yaml"
 VIDEO_PRESETS = {
+    "nucleus_moe_100b_diffusers-video_s32760.yaml": 32_760,
+    "nucleus_moe_100b_diffusers-video_s75600.yaml": 75_600,
     P1: 32_760,
 }
 
