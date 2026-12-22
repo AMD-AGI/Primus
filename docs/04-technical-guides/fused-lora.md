@@ -66,7 +66,8 @@ The fused path cuts the graph at `S = dropout(X) A`, the only small (`T x r`) te
 For Llama 3.1 8B `linear_qkv` at 8192 tokens a byte-count model (no caches) puts the forward traffic of
 the side branch at about 839 MB for the stock path and 269 MB fused. The end-to-end gain is smaller
 because the frozen GEMMs are unchanged. The frozen GEMM itself stays in Transformer Engine or
-Primus-Turbo, so FP8 and MXFP4 base paths keep working; the price is one extra read and write of `Y`.
+Primus-Turbo, so this path does not change the FP8 or MXFP4 base GEMM; the price is one extra
+read and write of `Y`. Only FP8 was validated end to end.
 
 There is no multi-adapter scheduler (LoRAFusion's second half): Primus trains one adapter per job.
 
