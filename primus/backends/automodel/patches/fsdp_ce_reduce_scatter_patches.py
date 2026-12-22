@@ -17,7 +17,7 @@ options.declare(
     "primus_perf",
     "fsdp_ce_reduce_scatter",
     "fsdp_ce_reduce_scatter_modules",
-    "fsdp_ce_reduce_scatter_debug_check",
+    "fsdp_ce_reduce_scatter_debug_check_calls",
 )
 
 
