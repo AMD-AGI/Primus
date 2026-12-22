@@ -94,6 +94,11 @@ pipeline_forward_prefix_layers: 0
 
 # MoE comm & comp Overlap
 patch_moe_overlap: false
+# MoE all-to-all dispatcher: skip the D2H event wait of a dispatch whose D2H point
+# copied nothing to the host (EP = TP = 1, dropless, fused permute, and
+# tokens_per_expert kept on the device by use_turbo_grouped_gemm). Any host copy
+# keeps the wait. No numerical change.
+moe_skip_idle_dtoh_sync: false
 
 # perf
 pp_warmup: false # set to true to decrease iter-1 time when using pp
@@ -110,8 +115,10 @@ light_log_sync: false
 # (an all_reduce, then .item()) is a host sync unless TP=PP=1, where
 # skip_redundant_mp_sync removes it, and train() reads optimizer.get_loss_scale().item()
 # every step. Loss, lr and grad norm are unchanged; per-op timers (timing_log_level >= 1)
-# describe the latest step. Not supported with MoE, MTP, the DSA indexer loss or RL
-# (training_log reads their trackers).
+# describe the latest step. Not supported with MTP, the DSA indexer loss, RL, or an MoE
+# model that records a router auxiliary or z loss or a DeepSeek-V4 / MiniMax-M3 indexer
+# loss (training_log reads their trackers); MoE with moe_router_load_balancing_type none
+# and no moe_z_loss_coeff is supported.
 light_log_sync_events: false
 # DDP head buckets (all off by default).
 # ddp_head_bucket_size > 0: cut the first-forward parameters into DDP buckets of
@@ -224,6 +231,14 @@ embedding_rows_grad: false
 # whose gradient is accumulated by the GEMM itself (gradient_accumulation_fusion). Checked bit for
 # bit on one GPU only (DP = EP = 1); keep 0 for multi-GPU runs until it is checked there.
 grad_accum_group: 0
+# With grad_accum_group >= 2 and Primus-Turbo's gradient-buffer ownership (PRIMUS_TURBO_GRAD_OWNERSHIP=1,
+# whose patch then runs also without a fused wgrad): the step's first pass over a parameter of at least
+# 2**20 elements stores its sum instead of adding it into main_grad, and that slice is no longer cleared:
+# the same bits, no clear and no read of the buffer for it. One GPU only so far, like grad_accum_group.
+# Off by default: a fused writer outside Primus that only adds into a parameter whose gradient came through
+# the DDP hook in the step before fails the ownership check (an error before the reduction), and so does a
+# parameter that gets no gradient in a step after one in which it got one.
+grad_accum_first_write: false
 # Same patch: hold the gradients of small parameters (norm weights, residual gates: up to 64K
 # elements) and add them into main_grad with one launch per backward pass (or before a bucket's
 # reduction) instead of one add per parameter; the same additions and roundings, checked bit for

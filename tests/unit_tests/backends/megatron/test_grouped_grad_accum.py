@@ -647,4 +647,5 @@ def test_batch_small_defaults_to_off():
 
     root = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
     with open(os.path.join(root, "primus/configs/modules/megatron/primus_megatron_module.yaml")) as f:
-        assert yaml.safe_load(f)["grad_accum_batch_small"] is False
+        switches = yaml.safe_load(f)
+    assert switches["grad_accum_batch_small"] is False and switches["grad_accum_first_write"] is False
