@@ -38,6 +38,16 @@ Activation
   ``self_attention.linear_qkv.layer_norm_weight``. V1/V2 then fuse into
   those weights via ``rmsnorm_residual`` and skip the inner ``rmsnorm``.
 
+Combined 1F1B (``overlap_moe_expert_parallel_comm``)
+---------------------------------------------------
+Megatron then builds each layer from ``fine_grained_callables`` and never
+calls ``TransformerLayer.forward``. V1 also replaces the MoE layer's
+pre-dispatch callable (attention -> residual add -> pre-MLP RMSNorm -> router
+-> dispatch preprocess) with :func:`_fused_pre_dispatch`, which adds the
+attention residual inside the pre-MLP ``rmsnorm_residual`` and opens the
+router/expert gradient join around route + preprocess. Its outputs, and the
+residual it leaves in ``node.layer_state``, are those of Megatron's callable.
+
 Falls back silently to the original ``TransformerLayer.forward`` whenever
 any precondition fails (recompute paths, fp32 residual, inference fused TP,
 non-zero hidden_dropout, cross-attention layers, missing fused-LN gamma).
@@ -316,8 +326,102 @@ def install() -> bool:
         if _r3_enabled():
             _log("R3 RMSNorm→MXFP4 enabled (PRIMUS_FUSED_RMSNORM_MXFP4)")
 
+    # ----- 4. Combined-1F1B pre-dispatch callable (V1) ------------------------
+    _install_c1f1b_callables()
+
     _INSTALLED = True
     return True
+
+
+# ---------------------------------------------------------------------------
+# Combined 1F1B: fused pre-dispatch callable
+# ---------------------------------------------------------------------------
+def _install_c1f1b_callables() -> None:
+    try:
+        from megatron.core.models.common import fine_grained_callables as common_callables
+        from megatron.core.models.gpt import fine_grained_callables as gpt_callables
+    except ImportError as exc:
+        _log(f"combined-1F1B callables not importable: {exc}; that path stays unfused")
+        return
+    original = gpt_callables.build_transformer_layer_callables
+    if getattr(original, "_primus_fused_residual", False):
+        return
+
+    def build_transformer_layer_callables(layer):
+        forward_funcs, backward_dw = original(layer)
+        forward_funcs[0] = _fused_pre_dispatch_or(forward_funcs[0], layer)
+        return forward_funcs, backward_dw
+
+    build_transformer_layer_callables._primus_fused_residual = True
+    gpt_callables.build_transformer_layer_callables = build_transformer_layer_callables
+    common_callables.build_transformer_layer_callables = build_transformer_layer_callables
+    _log("patched build_transformer_layer_callables (combined-1F1B V1 pre-dispatch fusion active)")
+
+
+def _c1f1b_can_fuse(layer) -> bool:
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+
+    from primus.backends.megatron.core.extensions.primus_turbo import PrimusTurboRMSNorm
+
+    return (
+        isinstance(layer.mlp, MoELayer)
+        and isinstance(layer.pre_mlp_layernorm, PrimusTurboRMSNorm)
+        and not getattr(layer, "cuda_graphs", None)
+        and _is_identity(layer.pre_cross_attn_layernorm)
+        and _can_fuse(layer)
+    )
+
+
+def _fused_pre_dispatch_or(original, layer):
+    def pre_dispatch(node, hidden_states):
+        if not _c1f1b_can_fuse(layer):
+            return original(node, hidden_states)
+        return _fused_pre_dispatch(layer, node, hidden_states)
+
+    pre_dispatch.megatron_pre_dispatch = original
+    return pre_dispatch
+
+
+def _fused_pre_dispatch(layer, node, hidden_states):
+    """Megatron's ``submodule_pre_dispatch_forward`` for an MoE layer, with the
+    attention residual add fused into the pre-MLP RMSNorm and the router join."""
+    from primus.backends.megatron.core.extensions import router_grad_merge
+
+    chunk = node.chunk_state
+    input_layernorm_output = layer.input_layernorm(hidden_states)
+    if isinstance(input_layernorm_output, tuple):
+        input_layernorm_output, residual = input_layernorm_output
+    else:
+        residual = hidden_states
+    attn_out, attn_bias = layer.self_attention(
+        input_layernorm_output,
+        attention_mask=chunk.attention_mask,
+        rotary_pos_emb=chunk.rotary_pos_emb,
+        rotary_pos_cos=chunk.rotary_pos_cos,
+        rotary_pos_sin=chunk.rotary_pos_sin,
+        packed_seq_params=chunk.packed_seq_params,
+        sequence_len_offset=chunk.sequence_len_offset,
+    )
+    if attn_bias is not None:
+        attn_out = attn_out + attn_bias.to(attn_out.dtype)
+    # (norm(attn_out + residual), attn_out + residual) in one kernel
+    normalized, hidden_states = layer.pre_mlp_layernorm(attn_out, residual=residual)
+    node.layer_state.mlp_norm_manager = None
+
+    mlp = layer.mlp
+    normalized, join_token = router_grad_merge.open_route_join(layer, normalized, hidden_states)
+    try:
+        shared_expert_output = mlp.shared_experts_compute(normalized)
+        probs, routing_map = mlp.route(normalized)
+        local_tokens, probs = mlp.preprocess(normalized, probs, routing_map)
+    finally:
+        router_grad_merge.close_route_join(join_token)
+
+    # Detach here for mlp_bda residual connection
+    node.layer_state.residual = node.detach(hidden_states)
+    if mlp.use_shared_expert and not mlp.shared_expert_overlap:
+        node.layer_state.shared_expert_output = node.detach(shared_expert_output)
+    return local_tokens, probs
 
 
 # ---------------------------------------------------------------------------
