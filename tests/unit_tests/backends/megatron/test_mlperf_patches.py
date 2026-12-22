@@ -651,6 +651,104 @@ def test_repeated_evaluations_are_skipped_except_for_flux(monkeypatch, benchmark
     assert seen == [100] * calls
 
 
+def _flux_run_with_eval_loss(monkeypatch, loss, train_iters=5000):
+    """A Flux MLPerf run whose every evaluation reports ``loss``; returns (megatron, args, mllogger)."""
+    from primus.backends.megatron.patches.mlperf_logging_patches import (
+        patch_mlperf_logging,
+    )
+
+    mt, megatron_args, mllogger = _mlperf_with_fake_logger(monkeypatch)
+    mt.evaluate = lambda *a, **k: ({"loss": loss},)
+    mt.evaluate_and_print_results = lambda *a, **k: mt.evaluate(*a, **k)
+    megatron_args.train_iters = train_iters
+    patch_mlperf_logging(_make_ctx(mlperf_mode=True, target_val_loss=0.586))
+    return mt, megatron_args, mllogger
+
+
+def _evaluate_at(mt, iteration):
+    mt.evaluate_and_print_results(
+        f"iteration {iteration}", lambda: None, None, [MagicMock()], iteration, None, MagicMock()
+    )
+
+
+def _records(mllogger):
+    """Every MLLOG record emitted so far, as (call kind, key)."""
+    return [
+        (kind, call.kwargs.get("key"))
+        for kind, mock in (("start", mllogger.start), ("end", mllogger.end), ("event", mllogger.event))
+        for call in mock.call_args_list
+    ]
+
+
+class TestEvaluationAfterRunStop:
+    """The submission log ends at run_stop, and a converged run does not evaluate again.
+
+    Breaking out of the loop on convergence returns into pretrain(), which
+    validates once more whenever do_valid is set. That evaluation's records, and
+    a second run_stop if it also meets the target, would follow the run_stop that
+    ended the run.
+    """
+
+    def test_convergence_clears_do_valid(self, monkeypatch):
+        mt, megatron_args, _ = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        assert megatron_args.do_valid is True
+
+        _evaluate_at(mt, 512)
+
+        assert megatron_args.do_valid is False
+
+    def test_a_missed_target_leaves_do_valid_alone(self, monkeypatch):
+        """A run still in progress must keep evaluating."""
+        mt, megatron_args, _ = _flux_run_with_eval_loss(monkeypatch, 0.900)
+
+        _evaluate_at(mt, 512)
+
+        assert megatron_args.do_valid is True
+        assert megatron_args.train_iters == 5000
+
+    def test_an_evaluation_after_run_stop_emits_no_records(self, monkeypatch):
+        mt, _, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        _evaluate_at(mt, 512)
+        assert _run_stops(mllogger) == ["success"]
+        emitted = _records(mllogger)
+
+        _evaluate_at(mt, 512)
+
+        assert _records(mllogger) == emitted
+
+    def test_a_second_run_stop_is_never_emitted(self, monkeypatch):
+        """run_stop is EXACTLY_ONE, and the repeat evaluation also converges."""
+        mt, _, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.500)
+
+        _evaluate_at(mt, 512)
+        _evaluate_at(mt, 512)
+
+        assert _run_stops(mllogger) == ["success"]
+
+    def test_the_evaluation_itself_still_runs(self, monkeypatch):
+        """The guard withholds records, not the caller's evaluation."""
+        mt, _, _ = _flux_run_with_eval_loss(monkeypatch, 0.500)
+        _evaluate_at(mt, 512)
+
+        calls = []
+        mt.evaluate = lambda *a, **k: (calls.append(1), {"loss": 0.500})[1]
+        _evaluate_at(mt, 512)
+
+        assert calls == [1]
+
+    def test_an_aborted_run_also_closes_the_log(self, monkeypatch):
+        """``converged`` would miss this; the guard keys on run_stop having fired."""
+        mt, megatron_args, mllogger = _flux_run_with_eval_loss(monkeypatch, 0.900, train_iters=300)
+        megatron_args._eval_val_loss = 0.900  # the image-QA loss metric's last step ends the run
+        _evaluate_at(mt, 300)
+        assert _run_stops(mllogger) == ["aborted"]
+        emitted = _records(mllogger)
+
+        _evaluate_at(mt, 300)
+
+        assert _records(mllogger) == emitted
+
+
 # ============================================================================
 # Level 4: Helper function unit tests (CPU-only, no GPU required)
 # ============================================================================
