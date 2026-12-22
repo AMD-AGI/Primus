@@ -3588,15 +3588,20 @@ def _apply_profiling_overrides(cfg):
     }
     if getattr(cfg, "multi_latent_attention", False) or getattr(cfg, "use_turbo_deepep", False):
         wants_legacy_grouped = bool(getattr(cfg, "moe_use_legacy_grouped_gemm", False))
+        # LoRA cannot wrap Primus Turbo grouped linears (the experts' linear_fc1/fc2).
+        lora_enabled = bool(getattr(getattr(cfg, "lora", None), "enabled", False))
         for flag, val in _turbo_candidates.items():
             if not val:
                 continue
-            if flag == "use_turbo_grouped_gemm" and wants_legacy_grouped:
+            if flag == "use_turbo_grouped_gemm" and (wants_legacy_grouped or lora_enabled):
                 if not getattr(cfg, flag, False):
+                    reason = (
+                        "Respecting moe_use_legacy_grouped_gemm=true"
+                        if wants_legacy_grouped
+                        else "LoRA cannot wrap Turbo grouped linears"
+                    )
                     print(
-                        "[Primus:Performance Projection] Respecting "
-                        "moe_use_legacy_grouped_gemm=true: NOT auto-enabling "
-                        "use_turbo_grouped_gemm"
+                        f"[Primus:Performance Projection] {reason}: NOT auto-enabling use_turbo_grouped_gemm"
                     )
                 continue
             if not getattr(cfg, flag, False):

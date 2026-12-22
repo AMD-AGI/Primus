@@ -557,6 +557,15 @@ def test_profiling_overrides_build_the_bench_model_without_a_checkpoint():
     assert cfg.pretrained_checkpoint is None
 
 
+@pytest.mark.parametrize("lora", [False, True], ids=["full", "lora"])
+def test_profiling_overrides_leave_turbo_grouped_gemm_off_with_lora(lora):
+    cfg = SimpleNamespace(multi_latent_attention=True, num_experts=8, lora=SimpleNamespace(enabled=lora))
+    _apply_profiling_overrides(cfg)
+    assert cfg.enable_primus_turbo and cfg.use_turbo_gemm
+    # LoRA cannot wrap Primus Turbo's grouped expert linears.
+    assert getattr(cfg, "use_turbo_grouped_gemm", False) is not lora
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Communication-time estimators (use the analytical collective model)
 # ─────────────────────────────────────────────────────────────────────────────
