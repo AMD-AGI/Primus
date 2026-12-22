@@ -65,7 +65,8 @@ env:
   # buffers of 4 GiB and more (#756) and the MXFP4 scale-layout / stochastic-rounding
   # seed fixes (#750); plus the fused DiT block ops (#745), MXFP6 (#749), flex
   # attention (#564), Gluon attention backwards (#740, #746) and the opt-in bf16 v4
-  # attention forward (#759).
+  # attention forward (#759), and up to 4 weight segments in one grouped GEMM launch,
+  # each with its own main_grad, which MoE expert replication needs (#675).
   PRIMUS_TURBO_COMMIT: df19f30c173ec1096249bf955546b1d74198aaeb
   PRIMUS_TURBO_AITER_COMMIT: 04896172e283ecc389f0dfff6479c3379ed63fa1 # AITER v0.1.24.post1 (tag commit) — required by Primus-Turbo main aiter_utils.py
   #ROCSHMEM_COMMIT: 17ff985c026f9f97f85068647e863ab541dd5645 # Update version to 3.2.0 for 7.2.0 rocm release (#351) (#355)
