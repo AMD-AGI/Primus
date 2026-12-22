@@ -70,3 +70,5 @@ pipeline:
 #   vae_latent_mode: resample
 #   vae_scale: 0.3611
 #   vae_shift: 0.1159
+# The shipped MLPerf Flux recipes (examples/megatron/configs/MI355X/diffusion/*_fp8_mlperf.yaml)
+# set the first two.
