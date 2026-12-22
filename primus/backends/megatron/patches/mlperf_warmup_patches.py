@@ -228,6 +228,28 @@ def _restore_optimizer(optimizer, saved):
     _log("Restored optimizer parameters")
 
 
+def _restore_lr_scheduler(opt_param_scheduler, num_steps):
+    """Put the LR scheduler back at ``num_steps`` and rewrite the optimizer's lr and weight decay.
+
+    Each warmup ``train_step`` advances the scheduler, which writes that step's lr and weight
+    decay into every ``param_group``. ``_restore_optimizer`` puts the weight decay back but
+    does not touch ``lr``, and restoring ``num_steps`` alone leaves the warmup's lr in place, so
+    the first real step would run at the lr of the last warmup step. ``step(0)`` recomputes both
+    from the restored count without advancing it.
+    """
+    opt_param_scheduler.num_steps = num_steps
+    opt_param_scheduler.step(0)
+
+
+def _param_group_lrs(optimizer):
+    """The distinct lr values in the optimizer's param groups, in group order.
+
+    A decoupled lr gives some groups their own value, so the list can have more than one entry.
+    """
+    inner = getattr(optimizer, "optimizer", optimizer)
+    return list(dict.fromkeys(group.get("lr") for group in inner.param_groups))
+
+
 def _reset_optimizer_state(optimizer):
     """Zero per-parameter step counters so Adam acts as if no steps occurred.
 
@@ -469,10 +491,13 @@ def patch_mlperf_warmup(ctx: PatchContext):
         # ---- 12. Reset counters ----
         megatron_args.consumed_train_samples = 0
         megatron_args.skipped_train_samples = 0
-        opt_param_scheduler.num_steps = saved_lr_num_steps
+        _restore_lr_scheduler(opt_param_scheduler, saved_lr_num_steps)
+        # The lr the first real step runs at. Megatron's training_log reports the lr after that
+        # step's scheduler.step, which is the next step's, so this line is the only place it shows.
         _log(
             f"Reset consumed_train_samples=0, skipped_train_samples=0, "
-            f"lr_scheduler.num_steps={saved_lr_num_steps}"
+            f"lr_scheduler.num_steps={saved_lr_num_steps}, "
+            f"param_group_lr={_param_group_lrs(optimizer)} (the first real step's)"
         )
 
         # ---- 13. Restore training_log and eval ----
