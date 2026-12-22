@@ -717,8 +717,8 @@ class Evaluator:
 
         # memory cap enforcement
         #
-        # The memory projection already drops the attention activations for
-        # ``selective`` recompute, so its total is compared to the cap as-is.
+        # The memory projection already accounts for ``selective`` recompute,
+        # so its total is compared to the cap as-is.
         cap = self.cfg.optimization.hbm_capacity_gb * (1 - self.cfg.optimization.memory_safety_margin)
         mem = result.memory_per_gpu_gb
         result.memory_per_gpu_gb_adjusted = mem

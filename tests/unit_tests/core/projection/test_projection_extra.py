@@ -292,6 +292,29 @@ def test_moe_layer_params_include_router():
     )
 
 
+@pytest.mark.parametrize("moe", [False, True])
+@pytest.mark.parametrize("flash", [True, False])
+def test_selective_recompute_frees_only_core_attention_state(moe, flash):
+    """Q/K/V and the context stay saved; only the fp32 softmax stats (flash) or probs (unfused) go."""
+    b, s, heads = 2, 128, 8
+    act = {}
+    for recompute in (None, "selective"):
+        cfg = _config(moe=moe, recompute_granularity=recompute)
+        cfg.model_config.use_flash_attn = flash
+        subs = {
+            "layer_norm": LayerNormProfiler(cfg),
+            "self_attention": AttentionProfiler(cfg),
+            "residual_add": ResidualAddProfiler(cfg),
+            "mlp": MoEMLPProfiler(cfg) if moe else DenseMLPProfiler(cfg),
+        }
+        if moe:
+            subs["router"] = RouterProfiler(cfg)
+        layer_cls = MoETransformerLayerProfiler if moe else DenseTransformerLayerProfiler
+        act[recompute] = layer_cls(cfg, subs).estimated_activation_memory(b, s)
+    freed = b * heads * s * 4 if flash else b * heads * s * s * 2
+    assert act[None] - act["selective"] == freed
+
+
 def test_layer_profiler_specs_expose_expected_sub_profilers():
     dense = get_dense_transformer_layer_profiler_spec(_config())
     assert dense.profiler is DenseTransformerLayerProfiler

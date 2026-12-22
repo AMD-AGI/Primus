@@ -232,6 +232,25 @@ class AttentionProfiler(BaseModuleProfiler):
 
         return tokens_per_rank * (activation_width + ln_width) * bytes_per_value
 
+    def selective_recompute_freed_memory(self, batch_size: int, seq_len: int) -> int:
+        """Activation bytes that selective recompute (``core_attn``) does not keep.
+
+        Megatron checkpoints only the core-attention call: Q, K and V stay saved as
+        its inputs and the context as the input of ``linear_proj``. What is dropped
+        is the core attention's own saved state, the fp32 softmax statistics with
+        flash/fused attention or the ``[b, h, s, s]`` softmax probabilities without.
+        """
+        args = self.config.model_config
+        mp = self.config.model_parallel_config
+        tp_size = max(1, mp.tensor_model_parallel_size)
+        cp_size = max(1, mp.context_model_parallel_size)
+        heads_per_partition = max(1, args.num_attention_heads // tp_size)
+        seqlen_per_cp = max(1, (seq_len + cp_size - 1) // cp_size)
+        if getattr(args, "use_flash_attn", False):
+            return batch_size * heads_per_partition * seqlen_per_cp * 4
+        tokens_per_rank = batch_size * seq_len // tp_size // cp_size
+        return tokens_per_rank * heads_per_partition * seqlen_per_cp * 2
+
     def _simulate_mla_gemms(self, batch_tokens: int, dtype: str) -> tuple[float, float]:
         """Simulate MLA (Multi-Latent Attention) projection GEMMs.
 
