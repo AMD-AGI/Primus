@@ -748,6 +748,11 @@ The post-training hook `runner/helpers/hooks/train/posttrain/megatron/01_convert
 - Node 0 writes `<checkpoint>.started` (this launch's id) when it takes the lock. A node that starts waiting after node 0 already failed and removed its lock (for example in the convert-phase patches, before the converter runs) reads it and stops within 60 s instead of 1800 s. Any failure inside the converter's `convert()` writes `<checkpoint>.failed`.
 - The audio tower is not ported: its tensors (`model.audio_tower.*`) are logged with their count and not converted. Without `muse_spark_vision` the vision tensors (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`) are set aside the same way, and the checkpoint's `vision_config` is not read; with it they are converted (a cut tower converts its first `muse_spark_vision_num_layers` layers and sets the others aside). Any other HF tensor the converter does not map fails the conversion.
 
+### 11.7 hipBLASLt tuning file per build (`primus_megatron_module.yaml`)
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `hipblaslt_tuning_match_build` | `true` | *Primus:* gfx1250 tuning files only. A hipBLASLt tuning file names kernels by their solution index in one hipBLASLt build, and another build drops the rows whose index no longer names the same kernel, without a message. The gfx1250 files are named `<name>-gfx1250-hipblaslt_<build>-rocm_<version>.txt`, with `<build>` spelled as `HIPBLASLT_VERSION_TWEAK` in `$ROCM_PATH/include/hipblaslt/hipblaslt-version.h` (the commit; a `-dirty` suffix does not count). When `HIPBLASLT_TUNING_OVERRIDE_FILE` names such a file of another build than the installed one, whether a launch script, the shell or a recipe's `env:` set it, the run uses the installed build's file in the same directory (the last in name order if there are several) and logs the switch. If the directory has none, or the header gives no commit, the run keeps the file and the log says why. Any other value of the variable is left as it is, without a log line. The header has to be the one of the hipBLASLt library the run loads. `false`: off, the variable is used as set. |
 
 ---
 
