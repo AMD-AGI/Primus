@@ -5,13 +5,24 @@
 ###############################################################################
 
 """Helpers shared by the Muse Spark patches: the model-type condition, flag parsing
-(``bool_flag`` / ``config_flag``) and merged-args access."""
+(``bool_flag`` / ``config_flag``, re-exported from ``primus.core.utils.flag_utils`` for
+existing importers), merged-args access (``backend_args_of``, ``merged_args_of``), the
+``fail_fast`` patch decorator and the Muse Spark parameter mark (``mark_muse_spark_param`` /
+``has_muse_spark_param``, ``MUSE_SPARK_PARAM_ATTR``)."""
 
 import functools
-import numbers
 
 from primus.backends.megatron.core.models.muse_spark.layer_patterns import MODEL_TYPE
 from primus.core.patches import get_args
+
+# Backward-compatible aliases of primus.core.utils.flag_utils (bool_flag / config_flag in __all__,
+# TRUE_TEXT / FALSE_TEXT module attributes, not in __all__); new code imports from flag_utils
+from primus.core.utils.flag_utils import (  # noqa: F401
+    FALSE_TEXT,
+    TRUE_TEXT,
+    bool_flag,
+    config_flag,
+)
 from primus.core.utils.module_utils import error_rank_0
 
 __all__ = [
@@ -66,44 +77,6 @@ def fail_fast(patch_id):
         return wrapper
 
     return decorator
-
-
-TRUE_TEXT = ("1", "true", "yes", "on")
-FALSE_TEXT = ("0", "false", "no", "off")
-
-
-def bool_flag(value, key, default=False) -> bool:
-    """A Muse Spark boolean config key (``key``) as a bool. None (unset) or a blank string
-    (an unset env-substituted value) is ``default``, a bool is
-    used as is, the ints 0 / 1 are False / True, and a string (an env-driven yaml value) is
-    true for 1/true/yes/on and false for 0/false/no/off (any case; surrounding whitespace
-    is stripped); an empty value means ``default``. A numpy bool (``np.bool_``) is used as a bool.
-    Anything else (e.g. a typo such as ``"ture"``, ``2``, ``1.0``) raises ValueError naming
-    ``key``: a typo must not silently turn a feature on or off."""
-    if value is None or (isinstance(value, str) and not value.strip()):
-        # the default is parsed by the same rules (a string default "false" is False)
-        return bool_flag(default, key, False)
-    if isinstance(value, bool):
-        return value
-    if getattr(getattr(value, "dtype", None), "kind", None) == "b" and getattr(value, "ndim", None) == 0:
-        return bool(value)  # np.bool_ (not a numbers.Integral)
-    if isinstance(value, numbers.Integral) and int(value) in (0, 1):
-        return bool(int(value))
-    if isinstance(value, str):
-        text = value.strip().lower()
-        if text in TRUE_TEXT:
-            return True
-        if text in FALSE_TEXT:
-            return False
-    raise ValueError(f"{key}={value!r} is not a boolean: use true / false (also yes / no, on / off, 1 / 0)")
-
-
-def config_flag(config, key, default) -> bool:
-    """The boolean ``key`` of a model config, parsed with :func:`bool_flag`: ``default`` when
-    the config has no such attribute or it is unset (None / a blank string, e.g. YAML ``~`` or
-    an unset env value), so a default-on kernel is not turned off by an empty value;
-    ``"false"`` / ``"0"`` are False and a typo raises ValueError."""
-    return bool_flag(getattr(config, key, None), key, default)
 
 
 def backend_args_of(ctx):
