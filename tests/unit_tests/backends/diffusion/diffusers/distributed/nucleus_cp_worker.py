@@ -42,7 +42,6 @@ import argparse
 import contextlib
 import json
 import os
-import socket
 import sys
 import tempfile
 import time
@@ -999,12 +998,11 @@ def _ac(rank, pm, spec, measured):
     assert torch.equal(off["loads"], on["loads"])
 
 
-def run(rank, world, port, case, result_dir, device="cpu", seed_bump=0):
+def run(rank, world, init_file, case, result_dir, device="cpu", seed_bump=0):
     global DEVICE, SEED_BUMP
     DEVICE, SEED_BUMP = device, seed_bump
     spec = CASES[case]
     set_profile(spec.get("profile", "cpu"))
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     if device == "cuda":
         # one device per rank; fp32 without TF32, so a GPU run is held to the same tolerances as the gloo run
         torch.cuda.set_device(rank)
@@ -1012,13 +1010,19 @@ def run(rank, world, port, case, result_dir, device="cpu", seed_bump=0):
         torch.backends.cudnn.allow_tf32 = False
         torch.set_float32_matmul_precision("highest")
         torch.set_num_threads(8)
-        dist.init_process_group("nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank))
+        dist.init_process_group(
+            "nccl",
+            rank=rank,
+            world_size=world,
+            device_id=torch.device("cuda", rank),
+            init_method=f"file://{init_file}",
+        )
     else:
         torch.set_num_threads(1)
         torch.accelerator.device_count = (
             lambda: 1
         )  # CPU: diffusers' enable_parallelism picks a device index with it
-        dist.init_process_group("gloo", rank=rank, world_size=world)
+        dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     try:
         from primus.backends.diffusion.diffusers import components, models
         from primus.backends.diffusion.diffusers.distributed.state import (
@@ -1065,10 +1069,13 @@ def run(rank, world, port, case, result_dir, device="cpu", seed_bump=0):
             dist.destroy_process_group()
 
 
-def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _rendezvous_file():
+    """A fresh, empty file for ``init_method="file://..."``. The ranks meet through it, so no TCP port is chosen in
+    advance: a port taken with bind(0) and closed again can be claimed by a test running in parallel before rank 0
+    binds it."""
+    fd, path = tempfile.mkstemp(prefix="pg_rendezvous_")
+    os.close(fd)
+    return path
 
 
 def spawn_case(case, root=None, timeout_s=600, device="cpu", seed_bump=0):
@@ -1077,7 +1084,9 @@ def spawn_case(case, root=None, timeout_s=600, device="cpu", seed_bump=0):
     world = CASES[case]["world"]
     own = root is None
     root = tempfile.mkdtemp() if own else root
-    ctx = mp.spawn(run, args=(world, _free_port(), case, root, device, seed_bump), nprocs=world, join=False)
+    ctx = mp.spawn(
+        run, args=(world, _rendezvous_file(), case, root, device, seed_bump), nprocs=world, join=False
+    )
     deadline = time.monotonic() + timeout_s
     try:
         while not ctx.join(timeout=2.0):
