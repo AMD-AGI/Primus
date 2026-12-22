@@ -92,9 +92,10 @@ Primus integrates **third-party submodules** and Python packages; each carries i
 
 | Component | Notes (non-exhaustive) |
 |-----------|-------------------------|
-| Megatron-LM | MIT License; NVIDIA upstream. |
-| TorchTitan | Apache 2.0; PyTorch / Meta ecosystem. |
+| Megatron-LM | BSD 3-Clause License; NVIDIA upstream. |
+| TorchTitan | BSD 3-Clause License; PyTorch / Meta ecosystem. |
 | MaxText | Apache 2.0; Google upstream. |
+| DiffSynth-Studio | Apache 2.0; adapted flow-match scheduler (see LICENSE). |
 | Megatron-Bridge | NVIDIA NeMo ecosystem. |
 | Emerging-Optimizers | NVIDIA NeMo ecosystem. |
 | HummingbirdXT | AMD AGI ecosystem. |

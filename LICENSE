@@ -26,11 +26,12 @@ Third-Party Software and Licenses
 Primus uses or references the following third-party projects:
 
 1. torchtitan
-   - License: Apache License 2.0
-   - Repository: https://github.com/microsoft/torchtitan
+   - License: BSD 3-Clause License (Meta Platforms, Inc. and affiliates)
+   - Repository: https://github.com/pytorch/torchtitan
 
 2. Megatron-LM
-   - License: MIT License (NVIDIA)
+   - License: BSD 3-Clause License (NVIDIA CORPORATION); includes third-party components under
+     Apache-2.0, MIT and BSD, see the upstream LICENSE
    - Repository: https://github.com/NVIDIA/megatron-lm
 
 3. PyTorch
@@ -50,6 +51,13 @@ Primus uses or references the following third-party projects:
    - Repository: https://github.com/fla-org/flash-linear-attention
    - Note: the gfx1250 FlyDSL KDA kernels in primus/backends/megatron/core/transformer/kimi_k3/kda_kernels/_flydsl_gfx1250/
      (chunk.py and the bwd_*, fwd_* and cumsum kernels) follow fla's KDA and gated delta rule kernels (0.5.2).
+
+7. DiffSynth-Studio
+   - License: Apache License 2.0 (Copyright [2023] [Zhongjie Duan])
+   - Repository: https://github.com/modelscope/DiffSynth-Studio
+   - Note: primus/backends/diffusion/schedulers/flow_match.py is adapted from diffsynth/schedulers/flow_match.py (v1.1.8).
+
+The full text of the Apache License 2.0 is in LICENSES/Apache-2.0.txt in the source tree (primus/LICENSES/Apache-2.0.txt in the installed package).
 
 User must comply with the respective licenses of these third-party projects when using or distributing Primus.
 
