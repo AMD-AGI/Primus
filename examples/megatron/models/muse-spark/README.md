@@ -58,6 +58,10 @@ TransformerEngine's MXFP8 recipe does not run on gfx1250, so Primus-Turbo does a
 It needs a Primus-Turbo with the gfx1250 MXFP8 GEMMs and the fused grouped MXFP8 MLP that takes the permute handoff
 (`grouped_mlp_fp8.CONSUMES_PERMUTE_SEAM_MXFP8`).
 
+The 1-GPU proxies (BF16, MXFP8, FP8) run without host waits at the layer and step boundaries
+(`moe_skip_idle_dtoh_sync`, `light_log_sync`, `light_log_sync_events`; see the BF16 config's header): each step's log
+line is written one step later, with the same values.
+
 ## Notes (2026-11-26)
 
 - `deepep` (64 CUs) was the fastest of the three paths at MBS 1 and MBS 2, and is the yaml's default.
