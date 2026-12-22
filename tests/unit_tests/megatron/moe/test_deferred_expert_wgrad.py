@@ -193,15 +193,23 @@ def test_unarmed_backward_is_todays(pg_collection, monkeypatch):
     del keep
 
 
-def test_validate():
-    v = patch_mod.validate_turbo_fused_grouped_gemm_delay_wgrad
-    v(SimpleNamespace(turbo_fused_grouped_gemm_delay_wgrad=False))
-    v(
-        SimpleNamespace(
-            turbo_fused_grouped_gemm_delay_wgrad=True,
-            turbo_fused_grouped_gemm=True,
-            overlap_moe_expert_parallel_comm=True,
-        )
+def test_backward_without_backward_dw_raises(pg_collection, monkeypatch):
+    """A second armed backward while the first one's wgrad never ran is refused, not merged."""
+    config = _build_config("tensorwise")
+    reconfigure_num_microbatches_calculator(
+        rank=0, rampup_batch_size=None, global_batch_size=1, micro_batch_size=1, data_parallel_size=1
     )
-    with pytest.raises(ValueError, match="overlap_moe_expert_parallel_comm"):
-        v(SimpleNamespace(turbo_fused_grouped_gemm_delay_wgrad=True, turbo_fused_grouped_gemm=True))
+    new = _build(config, pg_collection, monkeypatch)
+    new.enable_wgrad_deferral()
+    keep = _attach_main_grad_and_hooks(new, [], new.wgrad_deferral)
+    node = _MlpNode(new)
+    x, probs, grad_out, tpe = _make_inputs(_GROUP_LENS["aligned"], seed=3)
+    with primus_turbo_fp8_autocast(enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")):
+        for attempt in range(2):
+            node.output, _ = new(x.clone().requires_grad_(True), tpe, probs.clone().requires_grad_(True))
+            if attempt == 0:
+                _NodeBackward(node, grad_out)
+            else:
+                with pytest.raises(RuntimeError, match="never run"):
+                    _NodeBackward(node, grad_out)
+    del keep
