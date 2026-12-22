@@ -150,6 +150,7 @@ models:
 | `lr_warmup_iters` | `0` (`40` in `pre_trainer.yaml`) | Linear warmup steps. |
 | `lr_warmup_samples` | `0` | Warmup in samples. |
 | `lr_warmup_init` | `0.0` | LR at the start of warmup. |
+| `reference_lr_warmup` | `false` | *Primus (Flux):* use the MLPerf Flux reference's warmup, `lr = peak * (step + 1) / lr_warmup_iters` for the 0-indexed step below `lr_warmup_iters` (the reference's torchtitan `LambdaLR`), instead of Megatron's `num_steps / lr_warmup_steps`, which runs the first step at LR 0 and lags the reference by one step. Refused at startup together with `nemo_aligned_lr_warmup`, which is a different formula, `(step + 1) / (warmup + 1)`, with `rampup_batch_size` (the factor assumes a fixed batch size) and with `lr_warmup_init` other than `0.0`. |
 | `min_lr` | `2.5e-5` (`0.0` in `pre_trainer.yaml`) | Minimum LR after decay. |
 | `lr_wsd_decay_style` | `exponential` | Weight-decay schedule style for WSD when used. |
 | `lr_wsd_decay_samples` | `null` | WSD decay window in samples. |

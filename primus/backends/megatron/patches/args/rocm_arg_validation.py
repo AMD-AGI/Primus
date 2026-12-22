@@ -151,6 +151,36 @@ def validate_eval_micro_batch_size(args) -> None:
         )
 
 
+def validate_reference_lr_warmup(args) -> None:
+    """Refuse the settings ``reference_lr_warmup`` does not reproduce the reference under.
+
+    The patch (``lr_schedule_patches``) installs ``peak * (step + 1) / warmup_steps``, which is
+    the MLPerf Flux reference's warmup only for a fixed batch size and a warmup that starts at
+    zero. Patch failures are only logged, so the checks have to stop the run here rather than in
+    the patch: a refusal raised there leaves the run training on a schedule the recipe did not ask
+    for.
+    """
+    if not getattr(args, "reference_lr_warmup", False):
+        return
+    if getattr(args, "nemo_aligned_lr_warmup", False):
+        raise ValueError(
+            "reference_lr_warmup and nemo_aligned_lr_warmup are mutually exclusive: they are two "
+            "different warmup formulas. Set only one."
+        )
+    if getattr(args, "rampup_batch_size", None):
+        raise ValueError(
+            "reference_lr_warmup does not support rampup_batch_size: the warmup factor assumes the "
+            "scheduler advances by the full global batch size every step, and the reference has no "
+            "batch-size ramp-up. Set rampup_batch_size to null."
+        )
+    lr_warmup_init = getattr(args, "lr_warmup_init", 0.0)
+    if lr_warmup_init:
+        raise ValueError(
+            f"reference_lr_warmup needs lr_warmup_init: 0.0 (got {lr_warmup_init}): the reference "
+            "warmup scales the peak lr from zero."
+        )
+
+
 def _primus_turbo_installed() -> bool:
     return importlib.util.find_spec("primus_turbo") is not None
 
@@ -341,6 +371,7 @@ def validate_args_on_rocm(args):
     validate_fsdp2_optimizer_exclusivity(args)
     validate_cross_entropy_exclusivity(args)
     validate_eval_micro_batch_size(args)
+    validate_reference_lr_warmup(args)
 
     use_turbo_gemm = getattr(args, "use_turbo_gemm", False)
     # Turbo FP8 linear check
