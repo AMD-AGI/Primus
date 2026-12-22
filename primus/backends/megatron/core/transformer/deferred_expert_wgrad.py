@@ -40,8 +40,8 @@ def _turbo():
 def _record_wgrad(*args, **kwargs):
     """Stands in for Turbo's ``_grouped_gemm_fp8_variable_k_impl_wrapper`` inside the deferred backward."""
     turbo = _turbo()
-    if not kwargs.get("inplace_add_to_out", False):
-        # A wgrad that autograd must receive as a tensor cannot wait.
+    if _CALLS[0] is None or not kwargs.get("inplace_add_to_out", False):
+        # Outside a deferred backward, or a wgrad that autograd must receive as a tensor: run it now.
         return turbo._grouped_gemm_fp8_variable_k_impl_wrapper(*args, **kwargs)
     _CALLS[0].append((args, kwargs))
     out = kwargs["out"]
@@ -49,25 +49,24 @@ def _record_wgrad(*args, **kwargs):
     return turbo._get_dummy_wgrad(out.shape, kwargs["out_dtype"])
 
 
-_DEFERRED_BACKWARD = None
-
-
 def _deferred_backward():
-    """Turbo's ``FP8GroupedMLPTensorFunc.backward``, its wgrad wrapper resolved to ``_record_wgrad``."""
-    global _DEFERRED_BACKWARD
-    if _DEFERRED_BACKWARD is None:
-        turbo = _turbo()
-        backward = turbo.FP8GroupedMLPTensorFunc.backward
-        assert "_grouped_gemm_fp8_variable_k_impl_wrapper" in backward.__code__.co_names, (
+    """Turbo's ``FP8GroupedMLPTensorFunc.backward``, its wgrad wrapper resolved to ``_record_wgrad``.
+
+    Built at each call from the module's current globals, so a name Turbo or a patch rebinds later is
+    seen here as on Turbo's own path; only the wgrad wrapper differs."""
+    turbo = _turbo()
+    backward = turbo.FP8GroupedMLPTensorFunc.backward
+    if "_grouped_gemm_fp8_variable_k_impl_wrapper" not in backward.__code__.co_names:
+        raise RuntimeError(
             "this Primus-Turbo's FP8GroupedMLPTensorFunc.backward does not call "
             "_grouped_gemm_fp8_variable_k_impl_wrapper; turbo_fused_grouped_gemm_delay_wgrad cannot defer its wgrad"
         )
-        scope = dict(backward.__globals__)
-        scope["_grouped_gemm_fp8_variable_k_impl_wrapper"] = _record_wgrad
-        _DEFERRED_BACKWARD = types.FunctionType(
-            backward.__code__, scope, backward.__name__, backward.__defaults__, backward.__closure__
-        )
-    return _DEFERRED_BACKWARD
+    scope = dict(backward.__globals__)
+    scope["_grouped_gemm_fp8_variable_k_impl_wrapper"] = _record_wgrad
+    fn = types.FunctionType(backward.__code__, scope, backward.__name__, backward.__defaults__, backward.__closure__)
+    fn.__kwdefaults__ = backward.__kwdefaults__
+    fn.__qualname__ = backward.__qualname__
+    return fn
 
 
 class ExpertWgradDeferral:
@@ -97,15 +96,19 @@ class ExpertWgradDeferral:
         calls, hooks = self.calls, self.hooks
         self.calls, self.hooks = [], []
         stream = torch.cuda.current_stream()
-        for args, kwargs in calls:
-            # Some operands (an FP8 grad_out handed over by the dispatcher) come from the
-            # communication stream; they are released after this stream reads them.
-            for t in args:
-                if isinstance(t, torch.Tensor):
-                    t.record_stream(stream)
-            wrapper(*args, **kwargs)
-        for hook, args in hooks:
-            hook(*args)
+        try:
+            for args, kwargs in calls:
+                # Some operands (an FP8 grad_out handed over by the dispatcher) come from the
+                # communication stream; they are released after this stream reads them.
+                for t in args:
+                    if isinstance(t, torch.Tensor):
+                        t.record_stream(stream)
+                wrapper(*args, **kwargs)
+        finally:
+            # Fire the held hooks even if a GEMM raised, so no gradient bucket waits forever; the
+            # exception still propagates.
+            for hook, args in hooks:
+                hook(*args)
 
 
 def _function_class():
@@ -130,6 +133,11 @@ def _function_class():
             _CALLS[0] = deferral.calls
             try:
                 grads = _deferred_backward()(ctx, grad_out)
+            except BaseException:
+                # A partly recorded wgrad (fc2 without fc1) must not be run later
+                deferral.calls.clear()
+                deferral.hooks.clear()
+                raise
             finally:
                 _CALLS[0] = None
             return (None,) + tuple(grads)

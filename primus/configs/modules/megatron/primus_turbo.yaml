@@ -107,8 +107,12 @@ turbo_fused_grouped_gemm: false
 turbo_grouped_gemm_wgrad_accum_fusion: null
 # Run the fused grouped MLP's two expert wgrad GEMMs (FP8 tensorwise, accumulating into main_grad) in the
 # combined-1F1B mlp node's backward_dw instead of its backward, so DeepEP's dispatch-backward starts after
-# the dgrad. Same GEMM calls, same order, same DDP hooks: bitwise-identical gradients. Requires
-# turbo_fused_grouped_gemm and overlap_moe_expert_parallel_comm; other recipes keep today's order.
+# the dgrad. The same GEMM calls in the same order: gradient values are bitwise identical; the experts' DDP
+# grad-ready hooks fire after the wgrad, so their bucket's reduce starts later, and the wgrad's FP8 operands
+# stay alive until backward_dw (more peak activation memory). Requires turbo_fused_grouped_gemm and
+# overlap_moe_expert_parallel_comm (refused otherwise, and with zero-bubble, the Primus pipeline schedule or
+# Megatron-FSDP); it has no effect unless the op runs Turbo FP8 tensorwise and accumulates its wgrad into
+# main_grad (turbo_grouped_gemm_wgrad_accum_fusion or gradient_accumulation_fusion).
 turbo_fused_grouped_gemm_delay_wgrad: false
 # Hand the fused grouped MLP its input and output gradient already in FP8 (tensorwise current
 # scaling only): the DeepEP dispatcher quantizes the dispatched tokens before permute, and the

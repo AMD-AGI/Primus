@@ -21,6 +21,8 @@ Two pieces:
   is pending is held and fired by the deferral after the wgrad, with the same arguments.
 """
 
+import torch
+
 from primus.core.patches import PatchContext, get_args, register_patch
 from primus.core.utils.module_utils import log_rank_0
 
@@ -36,8 +38,9 @@ def validate_turbo_fused_grouped_gemm_delay_wgrad(args) -> None:
     for required in ("turbo_fused_grouped_gemm", "overlap_moe_expert_parallel_comm"):
         if not getattr(args, required, False):
             raise ValueError(f"{option}=True requires {required}=True.")
-    # These schedules run the layer plan without mlp.backward_dw.
-    for refused in ("patch_zero_bubble", "patch_primus_pipeline"):
+    # These schedules run the layer plan without mlp.backward_dw; Megatron-FSDP's grad hooks are not
+    # the DDP hooks this option holds back.
+    for refused in ("patch_zero_bubble", "patch_primus_pipeline", "use_megatron_fsdp"):
         if getattr(args, refused, False):
             raise ValueError(f"{option}=True does not support {refused}=True.")
 
@@ -80,8 +83,6 @@ def wrap_node_backward_dw(original):
     def backward_dw(self):
         deferral = _experts_deferral(self)
         if deferral is not None and deferral.pending:
-            import torch
-
             # The stream the backward ran on; no event is recorded, so the dispatch-backward on the
             # communication stream waits for the dgrad only.
             with torch.cuda.stream(self.stream):
@@ -95,7 +96,16 @@ def _install() -> None:
     from megatron.core.distributed.distributed_data_parallel import (
         DistributedDataParallel as DDP,
     )
-    from megatron.core.models.common.utils import TransformerLayerNode
+    try:
+        from megatron.core.models.common.utils import TransformerLayerNode
+    except ImportError:
+        try:  # older Megatron keeps it with the GPT callables
+            from megatron.core.models.gpt.fine_grained_callables import TransformerLayerNode
+        except ImportError as exc:
+            raise ImportError(
+                "turbo_fused_grouped_gemm_delay_wgrad needs Megatron's combined-1F1B TransformerLayerNode, "
+                "which this Megatron does not have"
+            ) from exc
 
     if getattr(TransformerLayerNode, _PATCHED, False):
         return
