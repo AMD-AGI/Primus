@@ -3091,9 +3091,12 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         # Stage 2: the dispatched buffer has worst-case rows, the received ones first. Bound the permute's
         # FP8 cast and the unpermute (both passes) by the received-row count the permute preprocessing
         # keeps on the device. Stage 3 keeps Turbo's own path.
-        self.row_bounded_permute = args.turbo_sync_free_moe_stage == 2
+        self.use_row_bounded_moe = args.turbo_sync_free_moe_stage == 2
         # the permute preprocessing token_dispatch issued for the next dispatch_postprocess
         self._permute_preprocessed = None
+        # the device count of received rows dispatch_postprocess hands to combine_preprocess (one layer runs
+        # its forward dispatch, permute, experts and combine in that order for each micro-batch)
+        self._num_received = None
 
     def _fp8_permute_dtypes(self):
         """(input, grad) FP8 dtypes the fused grouped MLP expects, or (None, None).
@@ -3183,7 +3186,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             A tuple of dispatched tokens and probabilities.
         """
         dispatched_tokens, dispatched_probs = self.deepep_dispatcher._exec_dispatch(hidden_states, probs)
-        if self.row_bounded_permute and self.deepep_dispatcher.permute_max_token_num <= 0:
+        if self.use_row_bounded_moe:
             # Count the permuted rows now, on the stream the dispatch ran on (in combined 1F1B, the comm
             # stream), so that the permute waits for the dispatch only, not for the compute stream.
             from primus.backends.megatron.core.extensions._triton.moe_row_bound import (
@@ -3213,7 +3216,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             A tuple of permuted tokens, token counts per expert, and permuted probabilities.
         """
         quantize_dtype, _ = self._fp8_permute_dtypes()
-        if self.row_bounded_permute:
+        if self.use_row_bounded_moe:
             permuted_input, tokens_per_expert, permuted_probs = self._post_dispatch_row_bounded(
                 hidden_states, probs, quantize_dtype
             )
@@ -3236,7 +3239,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         by using the communication manager's restoration function.
         """
         _, grad_quantize_dtype = self._fp8_permute_dtypes()
-        if self.row_bounded_permute:
+        if self.use_row_bounded_moe:
             hidden_states = self._pre_combine_row_bounded(hidden_states, grad_quantize_dtype)
         elif grad_quantize_dtype is None:
             hidden_states = self.deepep_dispatcher._pre_combine(hidden_states)
@@ -3258,28 +3261,21 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         d = self.deepep_dispatcher
         assert d.tokens_per_expert.numel() == 0, "row-bounded permute needs DeepEP's worst-case mode"
         assert d.permute_backend is BackendType.TURBO and probs.dtype == torch.float32
-        num_permuted_tokens = -1
-        if d.permute_max_token_num > 0:
-            num_permuted_tokens = d.permute_max_token_num
-            if d.pad_multiple > 0:
-                num_permuted_tokens += d.num_local_experts * (d.pad_multiple - 1)
         preprocessed, self._permute_preprocessed = self._permute_preprocessed, None
         if preprocessed is not None and preprocessed.topk_indices is not d.dispatched_indices:
             preprocessed = None  # issued for another dispatch: count with Turbo's .item()
         d.hidden_shape_before_permute = hidden_states.shape
-        permuted, d.row_id_map, tokens_per_expert, self._received_rows, permuted_probs = row_bounded_permute(
+        permuted, d.row_id_map, tokens_per_expert, self._num_received, permuted_probs = row_bounded_permute(
             hidden_states,
             d.dispatched_indices,
             probs,
             num_local_experts=d.num_local_experts,
             num_topk=d.router_topk,
             pad_multiple=d.pad_multiple,
-            num_permuted_tokens=num_permuted_tokens,
+            num_permuted_tokens=-1,  # stage 2 sizes the permute by the counted rows (no permute_max_token_num)
             quantize_dtype=quantize_dtype,
             preprocessed=preprocessed,
         )
-        if not d.deepep_use_cuda_num_tokens_per_expert:
-            tokens_per_expert = tokens_per_expert.cpu()
         d.tokens_per_expert = None
         return permuted, tokens_per_expert, permuted_probs
 
@@ -3290,7 +3286,12 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         )
 
         d = self.deepep_dispatcher
-        bound, self._received_rows = self._received_rows, None
+        bound, self._num_received = self._num_received, None
+        if bound is None:
+            raise RuntimeError(
+                "turbo_sync_free_moe_stage 2: combine_preprocess without a row-bounded dispatch_postprocess "
+                "before it (no received-row count to bound the unpermute)"
+            )
         return row_bounded_unpermute(
             hidden_states,
             d.row_id_map,
