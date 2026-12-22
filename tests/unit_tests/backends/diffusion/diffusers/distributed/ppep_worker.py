@@ -58,18 +58,23 @@ GPU_SMOKE = [
 _DEVICE = "cpu"
 
 
-def run(rank, world, port, case, result_dir, device="cpu"):
+def run(rank, world, init_file, case, result_dir, device="cpu"):
     global _DEVICE
     _DEVICE = ew._DEVICE = pw._DEVICE = device
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     if device == "cuda":
         torch.cuda.set_device(rank)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         torch.set_float32_matmul_precision("highest")
-        dist.init_process_group("nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank))
+        dist.init_process_group(
+            "nccl",
+            rank=rank,
+            world_size=world,
+            device_id=torch.device("cuda", rank),
+            init_method=f"file://{init_file}",
+        )
     else:
-        dist.init_process_group("gloo", rank=rank, world_size=world)
+        dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     try:
         from primus.backends.diffusion.diffusers import components
         from primus.backends.diffusion.diffusers.distributed.state import (
@@ -501,7 +506,7 @@ def spawn_case(case, world, root=None, device="cpu", timeout_s=SPAWN_TIMEOUT_S):
     if root is None:
         with tempfile.TemporaryDirectory() as d:
             return spawn_case(case, world, d, device, timeout_s)
-    ctx = mp.spawn(run, args=(world, pw._free_port(), case, root, device), nprocs=world, join=False)
+    ctx = mp.spawn(run, args=(world, pw._rendezvous_file(), case, root, device), nprocs=world, join=False)
     deadline = time.monotonic() + timeout_s
     try:
         while not ctx.join(timeout=2.0):
