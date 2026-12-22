@@ -124,7 +124,7 @@ def test_all_rows_received():
 
 @pytest.mark.parametrize("fp8", [True, False])
 def test_preprocessed_ahead_bit_identical(fp8):
-    # the count from the side stream (no sync of the current stream) against the B1 path's .item()
+    # the count issued ahead on a side stream (no sync of the current stream) against the .item() path
     worst, recv = 1024, 389
     idx, probs, x, gy = _inputs(worst, recv, 0.0)
     ref = _chain(True, idx, probs, x, gy, fp8)
@@ -137,3 +137,10 @@ def test_preprocessed_ahead_bit_identical(fp8):
         assert torch.equal(new["permuted"]._scale_inv, ref["permuted"]._scale_inv)
     assert torch.equal(new["tpe"], ref["tpe"])
     assert _map_entries(new["rmap"], recv) == _map_entries(ref["rmap"], recv)
+
+
+@pytest.mark.parametrize("fp8", [True, False])
+def test_non_power_of_two_topk(fp8, monkeypatch):
+    # the probs gradient's top-k width is padded to a power of two inside the unpermute kernel
+    monkeypatch.setitem(globals(), "TOPK", 6)
+    test_bit_identical_on_received_rows(fp8, 0.0)
