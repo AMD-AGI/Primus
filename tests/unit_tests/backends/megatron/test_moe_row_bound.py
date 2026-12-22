@@ -19,6 +19,7 @@ from primus_turbo.pytorch.core.backend import BackendType  # noqa: E402  isort:s
 import primus_turbo.pytorch as turbo  # noqa: E402  isort:skip
 
 from primus.backends.megatron.core.extensions._triton.moe_row_bound import (  # noqa: E402  isort:skip
+    permute_preprocess_ahead,
     row_bounded_permute,
     row_bounded_unpermute,
 )
@@ -57,13 +58,21 @@ def _inputs(worst, recv, tail):
     return idx, probs, x, gy
 
 
-def _chain(bounded, idx, probs, x, gy, fp8, y_seed=2):
+def _ahead(idx):
+    # the count issued on a side stream, as token_dispatch does on the stream the dispatch ran on
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        return permute_preprocess_ahead(idx, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD)
+
+
+def _chain(bounded, idx, probs, x, gy, fp8, y_seed=2, ahead=False):
     q, gq = (torch.float8_e4m3fn, torch.float8_e5m2) if fp8 else (None, None)
     xi, pi = x.clone().requires_grad_(), probs.clone().requires_grad_()
     if bounded:
         permuted, rmap, tpe, bound, pprobs = row_bounded_permute(
             xi, idx, pi, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD, num_permuted_tokens=-1,
-            quantize_dtype=q)
+            quantize_dtype=q, preprocessed=_ahead(idx) if ahead else None)
     else:
         permuted, rmap, tpe, _, _, pprobs = turbo.ops.moe_permute(
             xi, topk_indices=idx, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD, num_permuted_tokens=-1,
@@ -111,3 +120,20 @@ def test_all_rows_received():
     ref, new = _chain(False, idx, probs, x, gy, True), _chain(True, idx, probs, x, gy, True)
     assert torch.equal(_bits(new["permuted"]), _bits(ref["permuted"]))
     assert torch.equal(_bits(new["gx"]), _bits(ref["gx"]))
+
+
+@pytest.mark.parametrize("fp8", [True, False])
+def test_preprocessed_ahead_bit_identical(fp8):
+    # the count from the side stream (no sync of the current stream) against the B1 path's .item()
+    worst, recv = 1024, 389
+    idx, probs, x, gy = _inputs(worst, recv, 0.0)
+    ref = _chain(True, idx, probs, x, gy, fp8)
+    new = _chain(True, idx, probs, x, gy, fp8, ahead=True)
+    for k in ("permuted", "gperm", "pprobs"):
+        assert torch.equal(_bits(new[k]), _bits(ref[k])), k
+    for k in ("out", "gx", "gp"):  # rows past the received ones are left unwritten
+        assert torch.equal(_bits(new[k][:recv]), _bits(ref[k][:recv])), k
+    if fp8:
+        assert torch.equal(new["permuted"]._scale_inv, ref["permuted"]._scale_inv)
+    assert torch.equal(new["tpe"], ref["tpe"])
+    assert _map_entries(new["rmap"], recv) == _map_entries(ref["rmap"], recv)
