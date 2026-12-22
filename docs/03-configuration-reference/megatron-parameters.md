@@ -661,6 +661,7 @@ models:
 | `turbo_deepep_num_cu` | `32` | DeepEP compute units / channels. |
 | `turbo_deepep_use_comm_stream` | `false` | Use a dedicated communication stream for DeepEP. |
 | `turbo_sync_free_moe_stage` | `0` | Stage selector for sync-free MoE. |
+| `turbo_sync_free_moe_row_bounded` | `false` | *Primus:* at `turbo_sync_free_moe_stage: 2`, bound the FP8 cast and the unpermute to the received rows of DeepEP's worst-case buffer and count the permuted rows without a host sync of the compute stream; bit-identical on the received rows. Needs DeepEP's worst-case mode, Turbo's permute backend and float32 routing probabilities. See [MoE training](../04-technical-guides/moe-training.md). |
 | `turbo_fused_grouped_gemm_delay_wgrad` | `false` | *Primus:* with `turbo_fused_grouped_gemm` and `overlap_moe_expert_parallel_comm`, run the fused FP8 (tensorwise) grouped MLP's two expert wgrad GEMMs in the combined-1F1B `mlp` node's `backward_dw` instead of its backward, so DeepEP's dispatch-backward starts after the dgrad. Gradient values are bitwise those of the undeferred path; the experts' DDP grad-ready hooks fire after the wgrad, and its FP8 operands live until `backward_dw`. No effect unless the wgrad accumulates into `main_grad`. Refused with zero-bubble, the Primus pipeline schedule and FSDP. See [MoE training](../04-technical-guides/moe-training.md). |
 | `use_turbo_fused_act_with_probs` | `false` | Fuse activation + probability tensors to remove redundant work. |
 | `use_turbo_rms_norm` | `false` | Turbo RMSNorm kernels. |

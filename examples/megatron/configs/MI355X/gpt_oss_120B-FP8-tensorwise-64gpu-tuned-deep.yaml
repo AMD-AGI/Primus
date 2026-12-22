@@ -11,7 +11,8 @@
 #   PP 1 (no pipeline), micro-batch 4, no recompute. The deferred output-layer weight gradient, the
 #   forward prefix and the early expert gather need two pipeline stages and are off; the 8-bit
 #   expert gather stays on. Combined-1F1B overlap of the expert-parallel dispatch and combine across
-#   micro-batches (overlap_moe_expert_parallel_comm), DeepEP on 64 CUs; sync-free MoE stage 2; BF16
+#   micro-batches (overlap_moe_expert_parallel_comm), DeepEP on 64 CUs; sync-free MoE stage 2 over the
+#   received rows (turbo_sync_free_moe_row_bounded); BF16
 #   router backward; no attention mask from the dataloader; local CUDA graphs limited to attention
 #   (cuda_graph_modules [attn], as measured; on the combined-1F1B path no attention graph is
 #   captured); the dense FP8 weight gradient accumulated in the GEMM epilogue; the router-gradient
@@ -62,3 +63,4 @@ modules:
       turbo_fused_grouped_gemm_delay_wgrad: true
       turbo_gemm_wgrad_accum_fusion: true
       turbo_sync_free_moe_stage: 2
+      turbo_sync_free_moe_row_bounded: true

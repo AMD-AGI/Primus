@@ -3088,10 +3088,13 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             args, "moe_router_force_load_balancing_type", "uniform"
         )
         self.turbo_fp8_permute = getattr(args, "turbo_fp8_permute", False)
-        # Stage 2: the dispatched buffer has worst-case rows, the received ones first. Bound the permute's
-        # FP8 cast and the unpermute (both passes) by the received-row count the permute preprocessing
-        # keeps on the device. Stage 3 keeps Turbo's own path.
-        self.use_row_bounded_moe = args.turbo_sync_free_moe_stage == 2
+        # Stage 2 with turbo_sync_free_moe_row_bounded (opt-in): the dispatched buffer has worst-case rows,
+        # the received ones first. Bound the permute's FP8 cast and the unpermute (both passes) by the
+        # received-row count the permute preprocessing keeps on the device. Without it, and at stage 3,
+        # Turbo's own path runs.
+        self.use_row_bounded_moe = getattr(args, "turbo_sync_free_moe_stage", 0) == 2 and bool(
+            getattr(args, "turbo_sync_free_moe_row_bounded", False)
+        )
         # the permute preprocessing token_dispatch issued for the next dispatch_postprocess
         self._permute_preprocessed = None
         # the device count of received rows dispatch_postprocess hands to combine_preprocess (one layer runs
@@ -3259,8 +3262,17 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
         )
 
         d = self.deepep_dispatcher
-        assert d.tokens_per_expert.numel() == 0, "row-bounded permute needs DeepEP's worst-case mode"
-        assert d.permute_backend is BackendType.TURBO and probs.dtype == torch.float32
+        needs = [
+            text
+            for bad, text in (
+                (d.tokens_per_expert.numel() != 0, "DeepEP's worst-case allocation mode"),
+                (getattr(d, "permute_backend", None) is not BackendType.TURBO, "Turbo's permute backend"),
+                (probs.dtype != torch.float32, "float32 routing probabilities"),
+            )
+            if bad
+        ]
+        if needs:
+            raise ValueError("turbo_sync_free_moe_row_bounded requires: " + "; ".join(needs) + ".")
         preprocessed, self._permute_preprocessed = self._permute_preprocessed, None
         if preprocessed is not None and preprocessed.topk_indices is not d.dispatched_indices:
             preprocessed = None  # issued for another dispatch: count with Turbo's .item()
