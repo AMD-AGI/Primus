@@ -11,7 +11,8 @@ What runs here (CPU, 2 gloo ranks): quantization swap (a fake linear stands in f
 swapped linears, activation checkpointing, FSDP2, checkpoint save + resume into a rebuilt chain.
 What is only ordering and config validation on CPU: the attention hook (it runs on every build and, on CPU, leaves
 sdpa in place and records it; the Turbo backends need CUDA and Primus-Turbo) and context parallelism (Ulysses needs
-the Turbo attention backend). Both run for real in a GPU test.
+the Turbo attention backend). Both run for real in the GPU test
+(tests/integration_tests/backends/diffusion/diffusers/test_composed_gpu.py).
 """
 
 import ast

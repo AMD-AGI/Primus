@@ -1,7 +1,9 @@
 # Diffusers path: support matrix
 
 What each model of the diffusers path (`model.impl: diffusers`) declares. The capability table below is generated from
-the model registry by `docs/04-technical-guides/diffusion-models/diffusers/gen_support_matrix.py`. Requests for a capability a model does not declare fail at config validation with a message,
+the model registry by `docs/04-technical-guides/diffusion-models/diffusers/gen_support_matrix.py`; a test
+(`tests/integration_tests/backends/diffusion/diffusers/e2e/test_support_matrix.py`) fails when it is stale, so the page
+cannot disagree with the code. Requests for a capability a model does not declare fail at config validation with a message,
 they are never ignored.
 
 ## Capabilities (generated)
@@ -46,4 +48,4 @@ This page does not restate measurements: they live in the PR descriptions and wo
 
 1. Add or change a model's `capabilities = Capabilities(...)` in its class (one field per line).
 2. Run `python docs/04-technical-guides/diffusion-models/diffusers/gen_support_matrix.py` from the repository root and commit the result.
-3. `python docs/04-technical-guides/diffusion-models/diffusers/gen_support_matrix.py --check` exits 1 when the committed table is stale.
+3. `python docs/04-technical-guides/diffusion-models/diffusers/gen_support_matrix.py --check` is what the test runs.
