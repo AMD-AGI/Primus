@@ -225,6 +225,7 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
             Tuple of (noise_pred, loss_func_callable)
         """
         from primus.backends.megatron.training.diffusion.forward_step import (
+            EQUIDISTANT_TIMESTEPS,
             flux_forward_step_func,
         )
 
@@ -253,6 +254,7 @@ class DiffusionPretrainTrainer(MegatronPretrainTrainer):
             vae_latent_mode=getattr(self, "vae_latent_mode", "presampled"),
             per_step_rng_reseed=getattr(self, "per_step_rng_reseed", False),
             step_count=self._forward_step_count,
+            eval_timestep_source=getattr(self, "eval_timestep_source", EQUIDISTANT_TIMESTEPS),
         )
 
         # Store values needed for loss computation (will be used by loss function)
