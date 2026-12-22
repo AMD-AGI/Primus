@@ -1,27 +1,42 @@
 # GPT-OSS-120B FP8 tensorwise on 64 MI355X (8 nodes): the tuned config with the settings an
-# automated performance campaign kept. Measured at 3,524 ms per step (61.4 % MFU against the
-# BF16 dense peak) against the tuned config's 4,136 ms (52.3 %), with the training loss within
-# the reference's seed-to-seed spread over 100 iterations at two seeds.
+# automated performance campaign kept. Measured at 3,524 ms per step (61.4 % MFU against the BF16
+# dense peak) against the tuned config's 4,136 ms (52.3 %), median of steps 3-100 over two seeds,
+# with the training loss within the reference's seed-to-seed spread in every window; peak memory
+# 246.4 GiB per GPU.
 #
-# It needs these Primus changes (each in its own pull request):
+# It needs these Primus changes; without them the keys they add are ignored and the run is not the
+# measured one:
 #   - expert_grad_reduce_fp8 (#1705) and expert_fp8_gather_release_u8 (#1706);
-#   - the sync-free MoE stage 2 over the received rows, the fused residual norm and router-gradient
-#     merge on the combined-1F1B path, and the deferred expert wgrad (see this PR's description).
+#   - turbo_sync_free_moe_stage 2 over the received rows (#PR_SF2);
+#   - the fused residual norm and router-gradient merge on the combined-1F1B path (#PR_C1F1B);
+#   - turbo_fused_grouped_gemm_delay_wgrad (#PR_DWGRAD).
+# turbo_gemm_wgrad_accum_fusion is on main (primus_turbo.yaml).
 #
 # What each setting does:
-#   PP 1 (no pipeline), micro-batch 4, no recompute; combined-1F1B overlap of the expert-parallel
-#   dispatch and combine across micro-batches (overlap_moe_expert_parallel_comm), DeepEP on 64 CUs;
-#   sync-free MoE stage 2; BF16 router backward; no attention mask from the dataloader; a CUDA graph
-#   of the attention block; the dense FP8 weight gradient accumulated in the GEMM epilogue; the
-#   router-gradient merge and the fused residual norm on the combined-1F1B path; the fused FP8
-#   grouped MLP's expert wgrad deferred to the schedule's backward_dw; the expert gradients
-#   reduce-scattered in FP8; the 8-bit expert gather buffers released between micro-batch 1 and the
-#   optimizer step; eight hardware queues and 16 collective CTAs and channels per communicator.
+#   PP 1 (no pipeline), micro-batch 4, no recompute. The deferred output-layer weight gradient, the
+#   forward prefix and the early expert gather need two pipeline stages and are off; the 8-bit
+#   expert gather stays on. Combined-1F1B overlap of the expert-parallel dispatch and combine across
+#   micro-batches (overlap_moe_expert_parallel_comm), DeepEP on 64 CUs; sync-free MoE stage 2; BF16
+#   router backward; no attention mask from the dataloader; local CUDA graphs limited to attention
+#   (cuda_graph_modules [attn], as measured; on the combined-1F1B path no attention graph is
+#   captured); the dense FP8 weight gradient accumulated in the GEMM epilogue; the router-gradient
+#   merge and the fused residual norm on the combined-1F1B path; the fused FP8 grouped MLP's expert
+#   wgrad deferred to the schedule's backward_dw; the expert gradients reduce-scattered in FP8; the
+#   8-bit expert gather buffers released between micro-batch 1 and the optimizer step; eight hardware
+#   queues and 16 collective CTAs and channels per communicator.
 #   The FP8 output layer (turbo_fp8_output_layer) is not used: it made the loss drift from the
 #   reference at two seeds.
+# The env block repeats the parents' (a config's env is not inherited through extends) and adds the
+# queue and collective settings: the measured runs had all of them.
 extends:
   - gpt_oss_120B-FP8-tensorwise-64gpu-tuned.yaml
 env:
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  NCCL_IB_QPS_PER_CONNECTION: "2"
+  PRIMUS_FUSED_ADAM_CLIP: "1"
+  PRIMUS_FUSED_ADAM_BF16_WRITEBACK: "1"
+  PRIMUS_STATIC_BF16_LOSS_SCALE_CPU: "1"
+  PRIMUS_FUSED_RESIDUAL_NORM: "1"
   GPU_MAX_HW_QUEUES: "8"
   NCCL_MAX_CTAS: "16"
   NCCL_MAX_NCHANNELS: "16"
