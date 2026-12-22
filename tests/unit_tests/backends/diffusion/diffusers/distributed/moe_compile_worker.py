@@ -82,9 +82,8 @@ CASES = {
 # ------------------------------------------------------------------------------------------------ harness
 
 
-def run(rank, world, port, case, result_dir):
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+def run(rank, world, init_file, case, result_dir):
+    dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     try:
         from primus.backends.diffusion.diffusers import components
         from primus.backends.diffusion.diffusers.distributed.state import (
@@ -406,7 +405,7 @@ def spawn_case(case, timeout_s=SPAWN_TIMEOUT_S):
 
     with tempfile.TemporaryDirectory() as root:
         world = CASES[case]["world"]
-        ctx = mp.spawn(run, args=(world, ew._free_port(), case, root), nprocs=world, join=False)
+        ctx = mp.spawn(run, args=(world, ew._rendezvous_file(), case, root), nprocs=world, join=False)
         deadline = time.monotonic() + timeout_s
         try:
             while not ctx.join(timeout=2.0):
