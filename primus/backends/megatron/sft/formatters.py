@@ -6,7 +6,8 @@
 
 """Megatron-local SFT conversation formatters and strategy selection."""
 
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from dataclasses import replace
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from primus.backends.megatron.sft.schema import (
     FormattedSFTSample,
@@ -32,6 +33,14 @@ class ConversationFormatter:
     """Base formatter that maps normalized SFT samples to formatted text."""
 
     supports_messages = False
+
+    def normalize(self, record: Mapping[str, Any]) -> SFTSample:
+        """Map a raw dataset record to an :class:`SFTSample`.
+
+        Formatters for datasets with their own field names override this, so
+        those aliases apply only when that formatter is selected.
+        """
+        return SFTSample.from_mapping(record)
 
     def format_sample(self, sample: SFTSample) -> FormattedSFTSample:
         """Format a normalized sample into supervision-aware segments."""
@@ -112,8 +121,11 @@ class XSumFormatter(ConversationFormatter):
     """XSum extreme-summarization format (``EdinburghNLP/xsum``).
 
     XSum records carry ``document`` (a BBC article) and ``summary`` (a single
-    sentence). There is no instruction field, so the task description is part
-    of the template and only the summary is supervised:
+    sentence). :meth:`normalize` maps them to ``input_text`` / ``response``;
+    that mapping applies only with this formatter, so other datasets that
+    happen to carry such fields are not affected. There is no instruction
+    field, so the task description is part of the template and only the
+    summary is supervised:
 
         ``Summarize the following article in one sentence.\\n\\n``
         ``Article: <document>\\n\\nSummary:`` | `` <summary>`` (supervised)
@@ -124,26 +136,43 @@ class XSumFormatter(ConversationFormatter):
     Long-tail articles: tokenization truncates from the *tail*, so an article
     that fills the context would push the summary out of the sequence and the
     sample would contribute zero loss. To keep the supervised summary
-    inside ``max_seq_length`` the article is capped at
-    ``MAX_DOCUMENT_CHARS`` characters (cut on a word boundary). 6000 chars is
-    ~1.5K Llama tokens, which fits seq_length=2048 together with the template
-    and a ~30-token summary; it only affects the longest few percent of
-    articles. Raise it for longer contexts.
+    inside ``max_seq_length`` the article is capped at ``max_document_chars``
+    characters (default ``MAX_DOCUMENT_CHARS``, cut on a word boundary). 6000
+    chars is ~1.5K Llama tokens, which fits seq_length=2048 together with the
+    template and a ~30-token summary; it only affects the longest few percent
+    of articles. Pass a larger cap for longer contexts.
     """
 
     PROMPT_PREFIX = "Summarize the following article in one sentence.\n\nArticle: "
     PROMPT_SUFFIX = "\n\nSummary:"
     MAX_DOCUMENT_CHARS = 6000
 
-    @classmethod
-    def _clip_document(cls, document: str) -> str:
+    def __init__(self, max_document_chars: Optional[int] = None):
+        self.max_document_chars = (
+            self.MAX_DOCUMENT_CHARS if max_document_chars is None else max_document_chars
+        )
+
+    def normalize(self, record: Mapping[str, Any]) -> SFTSample:
+        sample = SFTSample.from_mapping(record)
+        if sample.is_multi_turn:
+            return sample
+        input_text = sample.input_text
+        if input_text is None and record.get("document") is not None:
+            input_text = str(record["document"])
+        response = sample.response
+        if not response and record.get("summary") is not None:
+            response = str(record["summary"])
+        return replace(sample, input_text=input_text, response=response)
+
+    def _clip_document(self, document: str) -> str:
         document = document.strip()
-        if len(document) <= cls.MAX_DOCUMENT_CHARS:
+        cap = self.max_document_chars
+        if len(document) <= cap:
             return document
-        clipped = document[: cls.MAX_DOCUMENT_CHARS]
+        clipped = document[:cap]
         # Cut on a word boundary unless that would discard most of the cap.
         boundary = max(clipped.rfind(" "), clipped.rfind("\n"))
-        if boundary > cls.MAX_DOCUMENT_CHARS // 2:
+        if boundary > cap // 2:
             clipped = clipped[:boundary]
         return clipped.rstrip()
 

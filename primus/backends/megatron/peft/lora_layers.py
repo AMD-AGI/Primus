@@ -28,7 +28,6 @@ from primus.backends.megatron.peft.fused_lora import (
     FUSED_LORA_STATS,
     fused_lora_apply,
     fused_lora_path,
-    fused_lora_supported_at_runtime,
     fused_lora_unsupported_reason,
 )
 
@@ -80,9 +79,9 @@ class FusedLoRALinear(LoRALinear):
 
     State-dict layout, ``to_wrap`` / ``adapter`` attributes and merge behaviour
     are identical to :class:`LoRALinear`; only ``forward`` differs.  The adapter
-    output is accumulated in place into the base linear output (see
-    :mod:`primus.backends.megatron.peft.fused_lora`).  Any call the fused path
-    cannot serve (dtype mismatch, non-contiguous output, 'post' dropout, ...)
+    output is accumulated into the base linear output, in place when autograd
+    allows it (see :mod:`primus.backends.megatron.peft.fused_lora`).  Any call
+    the fused path cannot serve (dtype mismatch, non-contiguous output, ...)
     falls back to the stock :class:`LoRALinear` computation.
     """
 
@@ -94,9 +93,11 @@ class FusedLoRALinear(LoRALinear):
             return linear_output, bias
         reason = fused_lora_unsupported_reason(self.adapter, layernorm_output, linear_output)
         if reason is None:
-            FUSED_LORA_STATS.note(id(self), fused_lora_path(self.adapter, layernorm_output))
+            if FUSED_LORA_STATS.pending(self):
+                FUSED_LORA_STATS.note(self, fused_lora_path(self.adapter, layernorm_output))
             return fused_lora_apply(self.adapter, layernorm_output, linear_output), bias
-        FUSED_LORA_STATS.note(id(self), "fallback:" + reason)
+        if FUSED_LORA_STATS.pending(self):
+            FUSED_LORA_STATS.note(self, "fallback:" + reason)
         adapter_output = self.adapter(layernorm_output.contiguous())
         adapter_output = adapter_output.reshape(linear_output.shape)
         return linear_output + adapter_output, bias

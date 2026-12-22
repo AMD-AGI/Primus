@@ -84,10 +84,10 @@ class SFTSample:
               question -> instruction
               context  -> input_text
               answers.text[0] -> response
-          * XSum (EdinburghNLP/xsum): document / summary / id
-              document -> input_text
-              summary  -> response
           * Generic: prompt/response, question/answer
+
+        Dataset-specific fields (e.g. XSum's ``document`` / ``summary``) are
+        mapped by that dataset's formatter (``ConversationFormatter.normalize``).
         """
         raw_messages = sample.get("messages")
         if isinstance(raw_messages, Sequence) and not isinstance(raw_messages, (str, bytes)):
@@ -116,9 +116,6 @@ class SFTSample:
                     response = answer_texts[0] if len(answer_texts) > 0 else ""
             elif isinstance(answers, Sequence) and not isinstance(answers, (str, bytes)):
                 response = answers[0] if len(answers) > 0 else ""
-        if response is None:
-            # XSum-style summarization target (EdinburghNLP/xsum: ``summary``).
-            response = sample.get("summary")
 
         # SQuAD has `context` instead of `input`; fall back to it when `input`
         # is absent so the alpaca formatter renders context as the ``### Input``
@@ -126,9 +123,6 @@ class SFTSample:
         input_text = sample.get("input")
         if input_text is None:
             input_text = sample.get("context")
-        if input_text is None:
-            # XSum-style source article (EdinburghNLP/xsum: ``document``).
-            input_text = sample.get("document")
 
         return cls(
             instruction=_coerce_text(instruction),

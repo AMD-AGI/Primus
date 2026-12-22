@@ -177,12 +177,12 @@ lora:
   dropout_position: pre            # "pre" or "post"
   lora_A_init_method: xavier       # "xavier" or "kaiming"
   lora_B_init_method: zero         # "zero" (standard)
-  # Graph-split fused adapter path (LoRAFusion, EuroSys '26): accumulates the adapter output
-  # in place into the base GEMM output, folds the scale into rank-r tensors and (dropout > 0)
+  # Graph-split fused adapter path (LoRAFusion, EuroSys '26): adds the adapter output to the
+  # base GEMM output in one beta=1 GEMM, folds the scale into rank-r tensors and (dropout > 0)
   # fuses dropout into the skinny GEMMs with a seed-regenerated mask. Dense, non-expert, TP=1,
   # 'pre' dropout only; everything else uses the stock path. Set
-  # PRIMUS_FUSED_LORA_DROPOUT_GEMM=0 to keep dropout out of the GEMMs (A/B switch).
-  # See primus/backends/megatron/peft/fused_lora.py.
+  # PRIMUS_FUSED_LORA_DROPOUT_GEMM=0 (or false/off/no) to keep dropout out of the GEMMs.
+  # See docs/04-technical-guides/fused-lora.md.
   use_fused_lora: false
   target_modules:                  # Modules to apply LoRA
     - linear_qkv

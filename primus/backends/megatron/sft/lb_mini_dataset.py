@@ -118,7 +118,7 @@ def build_varlen_samples(
         log_rank_0(f"[LB-Mini] Tokenizing {len(raw)} samples (variable length, no packing)...")
         out: List[Dict[str, np.ndarray]] = []
         for i in range(len(raw)):
-            sample = pack_mod.normalize_sft_sample(raw[i])
+            sample = base.formatter.normalize(raw[i])
             formatted = base.formatter.format_sample(sample)
             tok = pack_mod._tokenize_no_pad(
                 formatted, tokenizer, max_seq_length, bridge_compat_inline_bos=bridge_compat_inline_bos

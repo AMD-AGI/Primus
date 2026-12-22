@@ -85,7 +85,7 @@ Deep technical topics for advanced users.
 - [Diffusion models](./04-technical-guides/diffusion-models/README.md): Flux diffusion architecture, data pipeline, and FP8 / MXFP4 training
 - [Recommendation models](./04-technical-guides/recommendation/README.md): DLRMv4 (HSTU on yambda-5b) MLPerf training
 - [Native SFT and LoRA](./04-technical-guides/native-sft-lora.md): Megatron-native SFT/LoRA runbook (BF16 / FP8 / FP4), no Megatron-Bridge dependency
-- [Fused LoRA](./04-technical-guides/fused-lora.md): opt-in fused LoRA kernel path, MI355X validation, A/B configs
+- [Fused LoRA](./04-technical-guides/fused-lora.md): opt-in fused LoRA kernels for Megatron SFT: enabling, fallbacks, MI355X numbers
 - [SpecForge](./04-technical-guides/specforge/introduction.md): speculative-decoding draft training — capture, offline train, and online train through `primus-cli`
 
 ### [Operations](./05-operations/)

@@ -49,6 +49,19 @@ from primus.backends.megatron.peft.utils import (
 
 logger = logging.getLogger(__name__)
 
+_FUSED_LORA_IGNORED_WARNED = False
+
+
+def _warn_fused_lora_ignored_once() -> None:
+    global _FUSED_LORA_IGNORED_WARNED
+    if not _FUSED_LORA_IGNORED_WARNED:
+        _FUSED_LORA_IGNORED_WARNED = True
+        logger.warning(
+            "lora.use_fused_lora is ignored for layers that use the Transformer Engine op fuser "
+            "(use_transformer_engine_op_fuser): they keep TEFusedLoRALinear."
+        )
+
+
 try:
     import bitsandbytes
 
@@ -89,11 +102,11 @@ class LoRA(PEFT, ModuleMatcher):
         lora_B_init_method (str): Initialization method for the low-rank matrix B. Defaults to "zero".
         lora_dtype (torch.dtype): Parameter data type for LoRA weights. Default None (will use model's dtype).
         use_fused_lora (bool): Opt in to the graph-split fused adapter path (LoRAFusion, EuroSys '26):
-            the adapter output is accumulated in place into the base GEMM output with a beta=1 epilogue,
+            the adapter output is accumulated into the base GEMM output with a beta=1 epilogue,
             dropout is regenerated from a seed in backward, and the scale is folded into rank-r tensors.
             Applies to dense, non-expert adapters at TP=1 with 'pre' dropout; every other adapter keeps the
-            stock path. Ignored when ``use_transformer_engine_op_fuser`` selects ``TEFusedLoRALinear``.
-            Defaults to False. See ``primus/backends/megatron/peft/fused_lora.py``.
+            stock path. Ignored (with a warning) when ``use_transformer_engine_op_fuser`` selects
+            ``TEFusedLoRALinear``. Defaults to False. See ``docs/04-technical-guides/fused-lora.md``.
     """
 
     target_modules: List[str] = field(
@@ -190,31 +203,28 @@ class LoRA(PEFT, ModuleMatcher):
             )
             if isinstance(module, TopKRouter):
                 return LoRATopKRouter(module, adapter)
-            audit_note = ""
             if enable_op_fuser:
-                wrapped = TEFusedLoRALinear(module, adapter)
                 if self.use_fused_lora:
-                    audit_note = " (static fallback: te_op_fuser)"
+                    _warn_fused_lora_ignored_once()
                     FUSED_LORA_STATS.register_static_fallback("te_op_fuser")
-            elif self.use_fused_lora:
-                static_reason = fused_lora_static_reason(
-                    adapter,
-                    is_expert=is_expert,
-                    tp_size=parallel_state.get_tensor_model_parallel_world_size(),
+                return TEFusedLoRALinear(module, adapter)
+            if not self.use_fused_lora:
+                return LoRALinear(module, adapter)
+            static_reason = fused_lora_static_reason(
+                adapter,
+                is_expert=is_expert,
+                tp_size=parallel_state.get_tensor_model_parallel_world_size(),
+            )
+            if static_reason is not None:
+                FUSED_LORA_STATS.register_static_fallback(static_reason)
+                logger.debug(
+                    f"[LoRA-AUDIT] {full_name}: stock LoRALinear (fused path unavailable: {static_reason})"
                 )
-                if static_reason is None:
-                    wrapped = FusedLoRALinear(module, adapter)
-                    FUSED_LORA_STATS.register(id(wrapped), full_name)
-                    audit_note = " (static-eligible; the runtime path is reported once after the first forward)"
-                else:
-                    wrapped = LoRALinear(module, adapter)
-                    audit_note = f" (static fallback: {static_reason})"
-                    FUSED_LORA_STATS.register_static_fallback(static_reason)
-            else:
-                wrapped = LoRALinear(module, adapter)
-            # Startup audit: one line per wrapped layer.  NOTE: for ``FusedLoRALinear`` this is the *static* decision only;
-            # the runtime fused/fallback breakdown is logged once after the first forward (see FusedLoRAStats).
-            logging.info(f"[LoRA-AUDIT] {full_name}{audit_note} -> {type(wrapped).__name__}")
+                return LoRALinear(module, adapter)
+            wrapped = FusedLoRALinear(module, adapter)
+            # Static decision only; the runtime breakdown is logged once after the first forward (FusedLoRAStats).
+            FUSED_LORA_STATS.register(wrapped, full_name)
+            logger.debug(f"[LoRA-AUDIT] {full_name}: FusedLoRALinear")
             return wrapped
         return module
 

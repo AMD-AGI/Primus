@@ -325,19 +325,29 @@ _XSUM_RECORD = {
 }
 
 
-def test_normalize_sft_sample_maps_xsum_document_and_summary():
-    sample = normalize_sft_sample(_XSUM_RECORD)
+def test_xsum_formatter_maps_document_and_summary():
+    sample = XSumFormatter().normalize(_XSUM_RECORD)
     assert sample.input_text == _XSUM_RECORD["document"]
     assert sample.response == _XSUM_RECORD["summary"]
     assert sample.instruction == ""
 
 
-def test_normalize_sft_sample_prefers_existing_fields_over_xsum_aliases():
-    sample = normalize_sft_sample(
+def test_xsum_formatter_prefers_standard_fields_over_xsum_fields():
+    sample = XSumFormatter().normalize(
         {"input": "in", "context": "ctx", "document": "doc", "output": "out", "summary": "sum"}
     )
     assert sample.input_text == "in"
     assert sample.response == "out"
+
+
+def test_xsum_fields_are_ignored_outside_the_xsum_formatter():
+    """``document`` / ``summary`` must not become inputs or targets of other datasets."""
+    record = {"prompt": "P", "summary": "S", "document": "D"}
+    for sample in (normalize_sft_sample(record), create_formatter("alpaca").normalize(record)):
+        assert sample.instruction == "P"
+        assert sample.response == ""
+        assert sample.input_text is None
+    assert normalize_sft_sample({"text": "T", "summary": "S"}).response == ""
 
 
 def test_create_formatter_registers_xsum():
@@ -345,7 +355,7 @@ def test_create_formatter_registers_xsum():
 
 
 def test_xsum_formatter_supervises_only_the_summary():
-    formatted = XSumFormatter().format_sample(normalize_sft_sample(_XSUM_RECORD))
+    formatted = XSumFormatter().format_sample(XSumFormatter().normalize(_XSUM_RECORD))
     assert formatted.text == (
         "Summarize the following article in one sentence.\n\n"
         "Article: The full cost of damage in Newton Stewart.\nSecond paragraph.\n\n"
@@ -359,8 +369,9 @@ def test_xsum_formatter_supervises_only_the_summary():
 
 def test_xsum_formatter_clips_long_articles_so_the_summary_survives_truncation():
     long_doc = " ".join(["word"] * 10000)  # ~50K chars, far beyond the cap
-    formatted = XSumFormatter().format_sample(
-        normalize_sft_sample({"document": long_doc, "summary": "Short summary."})
+    formatter = XSumFormatter()
+    formatted = formatter.format_sample(
+        formatter.normalize({"document": long_doc, "summary": "Short summary."})
     )
     overhead = len(XSumFormatter.PROMPT_PREFIX) + len(XSumFormatter.PROMPT_SUFFIX)
     assert len(formatted.segments[0].text) <= overhead + XSumFormatter.MAX_DOCUMENT_CHARS
@@ -375,6 +386,15 @@ def test_xsum_formatter_clips_long_articles_so_the_summary_survives_truncation()
 
 def test_xsum_formatter_leaves_short_articles_untouched():
     doc = "  padded article  "
-    formatted = XSumFormatter().format_sample(normalize_sft_sample({"document": doc, "summary": " s "}))
+    formatter = XSumFormatter()
+    formatted = formatter.format_sample(formatter.normalize({"document": doc, "summary": " s "}))
     assert "Article: padded article\n\nSummary:" in formatted.text
     assert formatted.segments[1].text == " s"
+
+
+def test_xsum_document_cap_is_configurable():
+    long_doc = " ".join(["word"] * 100)
+    formatter = XSumFormatter(max_document_chars=100)
+    formatted = formatter.format_sample(formatter.normalize({"document": long_doc, "summary": "s"}))
+    overhead = len(XSumFormatter.PROMPT_PREFIX) + len(XSumFormatter.PROMPT_SUFFIX)
+    assert len(formatted.segments[0].text) <= overhead + 100

@@ -1,29 +1,27 @@
 work_group: ${PRIMUS_TEAM:amd}
 user_name: ${PRIMUS_USER:root}
-exp_name: ${PRIMUS_EXP_NAME:llama3_8B-sft-packed}
+exp_name: ${PRIMUS_EXP_NAME:llama3_8B-lora-ab-fused}
 workspace: ${PRIMUS_WORKSPACE:./output}
 
 # =============================================================================
-# Llama-3 8B SFT — sequence packing experiment
+# Fused LoRA A/B: Llama-3 8B LoRA SFT on Alpaca, rank 32 -- fused LoRA, dropout 0.0
 # =============================================================================
-# Goal: validate the sequence-packing data path on a dense GQA model.
+# Four configs that differ only in lora.use_fused_lora and lora.dropout:
+#   ab_base.yaml        native LoRA, dropout 0.0
+#   ab_fused.yaml       fused LoRA,  dropout 0.0
+#   ab_base_do05.yaml   native LoRA, dropout 0.05
+#   ab_fused_do05.yaml  fused LoRA,  dropout 0.05
+# Each has its own exp_name, so the runs do not overwrite each other.
 #
-# Compared with the baseline llama3_8B-BF16-sft.yaml:
-#   * enable_packed_sequences: true  -> each training "sample" is a 2048-token
-#     concatenation of ~25 raw Alpaca samples (~80 tokens each).
-#   * use_packed_attention: false (default) -> attention runs in plain causal
-#     mode across the whole packed sequence (sub-samples can attend to each
-#     other). This is the "implicit multi-turn" packing regime used by
-#     LLaMA-Factory / TRL by default. Loss is still computed only on response
-#     tokens (loss_mask is correct), so the accuracy hit is small while
-#     throughput jumps ~20x.
+# Sequence packing is on with use_packed_attention: false: attention runs
+# causally across the whole packed sequence and the loss covers response
+# tokens only. The per-segment thd attention path stays off because TE's thd
+# kernel hangs on some ROCm + aiter images.
 #
-# Why not strict per-segment isolation (qkv_format='thd' + cu_seqlens)?
-#   On the current ROCm + aiter image, TransformerEngine's thd attention
-#   kernel hangs / SIGABRTs in the very first forward (rank-7 abort). Until
-#   that backend is fixed we ship the implicit-multi-turn variant; flip
-#   ``use_packed_attention: true`` to re-enable strict isolation once the
-#   backend supports it.
+# Run (single GPU shown; raise GPUS_PER_NODE for data parallel):
+#   GPUS_PER_NODE=1 bash runner/primus-cli direct -- train posttrain \
+#     --config examples/megatron/configs/fused_lora_ab/ab_fused.yaml
+# See docs/04-technical-guides/fused-lora.md.
 # =============================================================================
 
 modules:
