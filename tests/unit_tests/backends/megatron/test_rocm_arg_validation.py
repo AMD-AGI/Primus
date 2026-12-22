@@ -302,6 +302,22 @@ def test_moe_replica_slot_memory():
     assert rocm_arg_validation.moe_replica_slot_bytes(fp32_grads) == 58 * 4 * expert * (2 + 4)
 
 
+@pytest.mark.parametrize(
+    "freq,mtp,want",
+    [(1, 0, 4), ([0, 1, 1, 1], 1, 4), ([1, 1, 1, 0], 1, 3), ("([0]*1+[1]*3)", 0, 3), (None, 0, 4)],
+)
+def test_moe_replica_slot_memory_counts_moe_layers(freq, mtp, want):
+    args = SimpleNamespace(num_layers=4, moe_layer_freq=freq, mtp_num_layers=mtp)
+    assert rocm_arg_validation._num_moe_layers(args) == want
+
+
+@pytest.mark.parametrize("freq", [[1, 1, 1], 0, [1, 2, 1, 1]])
+def test_moe_replica_slot_memory_rejects_bad_layer_patterns(freq):
+    # the shared moe_layer_pattern rules: a list of num_layers 0/1 entries or an int >= 1
+    with pytest.raises(ValueError, match="moe_layer_freq"):
+        rocm_arg_validation._num_moe_layers(SimpleNamespace(num_layers=4, moe_layer_freq=freq))
+
+
 def test_moe_replica_memory_is_logged_without_touching_cuda(monkeypatch):
     def no_cuda(*args, **kwargs):
         raise AssertionError("validation runs before Megatron sets the device")
@@ -429,6 +445,8 @@ def test_moe_replica_accepts_supported(overrides):
         ({"delay_wgrad_compute": True}, "delay_wgrad_compute"),
         ({"use_torch_fsdp2": True}, "use_torch_fsdp2"),
         ({"moe_router_grad_merge": True}, "moe_router_grad_merge"),
+        ({"moe_token_dedup": True}, "moe_token_dedup"),
+        ({"moe_expert_placement": "placement.json"}, "moe_expert_placement"),
         ({"patch_zero_bubble": True}, "patch_zero_bubble"),
         ({"patch_primus_pipeline": True, "pp_algorithm": "v-half"}, "pp_algorithm=v-half"),
         (

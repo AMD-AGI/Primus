@@ -18,6 +18,7 @@ import sys
 
 import torch
 
+from primus.backends.megatron.core.models.muse_spark.layer_freq import moe_layer_pattern
 from primus.backends.megatron.core.transformer.moe.replica.planner import (
     PlanPolicy,
     check_policy,
@@ -294,13 +295,11 @@ def _bf16_grouped_gemm_backend(value) -> str:
 
 
 def _num_moe_layers(args) -> int:
-    freq = getattr(args, "moe_layer_freq", 1)
-    num_layers = getattr(args, "num_layers", 0) or 0
-    if isinstance(freq, int):
-        n = sum(1 for i in range(num_layers) if i % freq == 0) if freq > 0 else 0
-    else:
-        n = sum(1 for x in freq if x)
-    return n + (getattr(args, "mtp_num_layers", None) or 0)
+    """MoE layers as Megatron builds them: the shared ``moe_layer_pattern`` (int, list or pattern string) over
+    ``num_layers``, plus ``mtp_num_layers`` when the last layer is MoE."""
+    pattern = moe_layer_pattern(getattr(args, "moe_layer_freq", None), getattr(args, "num_layers", 0) or 0)
+    mtp = getattr(args, "mtp_num_layers", None) or 0
+    return sum(1 for x in pattern if x) + (mtp if pattern and pattern[-1] else 0)
 
 
 def moe_replica_slot_bytes(args) -> int:
@@ -447,6 +446,8 @@ def validate_moe_replica(args) -> None:
         "use_megatron_fsdp": "the replica gradients go into the owners' DDP main_grad",
         "use_torch_fsdp2": "the replica gradients go into the owners' DDP main_grad",
         "use_deprecated_20241209_moe_layer": "the replicas attach to Megatron's MoELayer",
+        "moe_token_dedup": "token deduplication replaces the alltoall dispatcher that holds the replicas",
+        "moe_expert_placement": "the replicas assume each rank owns a contiguous block of experts",
         "moe_router_grad_merge": "its input-gradient join is not tested with the replicas' end of step on the "
         "dispatcher input",
         "patch_zero_bubble": "Primus's zero-bubble runtime is not verified with the replicas (it did not run on the "
