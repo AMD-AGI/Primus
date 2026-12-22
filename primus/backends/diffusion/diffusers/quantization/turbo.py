@@ -41,7 +41,11 @@ from primus.backends.diffusion.diffusers.quantization.precision import (
     SECTION,
     Precision,
 )
-from primus.backends.diffusion.diffusers.quantization.wgrad_args import weight_in
+from primus.backends.diffusion.diffusers.quantization.wgrad_args import (
+    FUSED_WGRAD_FLAG,
+    gemm_wgrad_kwargs,
+    weight_in,
+)
 
 Convert = Callable[[nn.Linear], None]
 SECTION = "primus_diffusion_precision"
@@ -178,7 +182,15 @@ def _fp6_linear(x, linear: nn.Linear, config, min_tokens: int = 2, add_bias: boo
         out = torch.nn.functional.linear(x2d, weight, bias.to(dtype) if bias is not None else None)
         return out.view(*x.shape[:-1], linear.out_features)
     padded, real = _pad_tokens(x2d, MXFP6_ALIGN)
-    out = gemm_fp6(padded, weight, trans_a=False, trans_b=True, out_dtype=dtype, config=config)
+    out = gemm_fp6(
+        padded,
+        weight,
+        trans_a=False,
+        trans_b=True,
+        out_dtype=dtype,
+        config=config,
+        **gemm_wgrad_kwargs(linear),
+    )
     out = out[:real]
     if bias is not None:
         out = out + bias.to(dtype)
@@ -209,6 +221,26 @@ class Float6Linear(nn.Linear):
 
     def extra_repr(self):
         return f"{super().extra_repr()}, config={self.config}"
+
+
+class MainGradLinear(nn.Linear):
+    """A bf16 linear, left unquantized (a Flux adaLN modulation linear: M = 32 rows, not worth an MXFP6 GEMM), whose weight
+    gradient Turbo's ``linear_main_grad`` writes into ``weight.main_grad`` when ``sharding: zero1_flat`` with
+    ``flat_fused_wgrad`` has wired it (``FUSED_WGRAD_FLAG``). Until then, and in every run without the key, it is the stock
+    ``nn.Linear`` (the swap is by ``__class__`` assignment, ``models/flux/main_grad_linear.py``). The bias gradient is
+    returned as usual."""
+
+    def forward(self, x):
+        if not getattr(self, FUSED_WGRAD_FLAG, False):
+            return nn.Linear.forward(self, x)
+        from primus_turbo.pytorch.ops import linear_main_grad
+
+        # the resident weights are bf16 views of the flat buffer: under bf16 autocast the stock linear computes in bf16 too
+        if x.dtype != self.weight.dtype:
+            x = x.to(self.weight.dtype)
+        return linear_main_grad(
+            x, self.weight, self.bias, fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=True
+        )
 
 
 # Primus-Turbo could provide this: autocast-aware Turbo Float8Linear

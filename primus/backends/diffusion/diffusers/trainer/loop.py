@@ -353,6 +353,19 @@ class TrainerLoop:
             )
             self.metrics_interval = 1
 
+    def _metrics_group(self, world: int):
+        """The process group of the lagged metrics all-reduce: ``None`` (the default group) except under ``zero1_flat``, where it is
+        a communicator of its own. The post-step all-gathers of ``zero1_flat`` are still in flight when the next step starts (the
+        forward waits for them bucket by bucket); a synchronous collective on their communicator runs on the compute stream behind
+        all of them, so the whole forward would start only after the last all-gather (idle compute at the start of every
+        step). FSDP2 gathers inside the forward and has nothing in flight at that point, so it keeps the
+        default group."""
+        flat = getattr(self.engine, "_is_flat", None)
+        if world > 1 and flat is not None and flat():
+            # a collective: every rank builds it at the same point (the start of the run)
+            return torch.distributed.new_group(ranks=list(range(world)))
+        return None
+
     def _make_lagged(self):
         from primus.backends.diffusion.diffusers.sync_free import LaggedMetrics
 
@@ -365,6 +378,7 @@ class TrainerLoop:
             interval=self.metrics_interval,
             rank=rank,
             world=world,
+            group=self._metrics_group(world),
             is_source=bool(src()) if src is not None else True,
             **({"make_event": self._lagged_event} if self._lagged_event is not None else {}),
         )

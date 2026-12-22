@@ -95,6 +95,11 @@ def resolve_objective_name(stage: str, data_source_name: str) -> str:
     stages = objective_stages(name)
     if stage not in stages:
         raise ValueError(f"objective {name!r} needs stage: {' or '.join(stages)} (stage is {stage!r})")
+    if name != "flux_mlperf" and options.flag("primus_diffusion_flux.noise_ahead", False):
+        raise ValueError(
+            "primus_diffusion_flux.noise_ahead is read by the flux_mlperf objective only "
+            f"(the objective is {name!r}): turn it off or use primus_diffusion_objective.name: flux_mlperf"
+        )
     if name == "flow_matching":
         return name
     if name == "dpo":
@@ -121,15 +126,16 @@ def resolve_objective_name(stage: str, data_source_name: str) -> str:
 
 
 def assert_sharded(engine: Any, pmesh: Any) -> None:
-    """A multi-rank run must have an FSDP-wrapped (``sharding: zero2 | zero3``) or DDP-wrapped (``ddp | zero1``)
-    model: without it every rank trains its own unsynchronised replica while the logged loss (a data-parallel
-    mean) still looks healthy. There is no opt-out: nothing else in the engine synchronises gradients. Any engine
-    entry point other than this trainer must call it too."""
+    """A multi-rank run must have an FSDP-wrapped (``sharding: zero2 | zero3``), DDP-wrapped (``ddp | zero1``) or
+    flat-bucket (``zero1_flat``) model: without it every rank trains its own unsynchronised replica while the logged
+    loss (a data-parallel mean) still looks healthy. There is no opt-out: nothing else in the engine synchronises
+    gradients. Any engine entry point other than this trainer must call it too."""
     if pmesh is None or pmesh.mesh is None:  # one rank
         return
-    is_ddp = getattr(engine, "_is_ddp", None)
-    if is_ddp is not None and is_ddp():
-        return
+    for probe in ("_is_ddp", "_is_flat"):  # these models synchronise their own gradients
+        is_wrapped = getattr(engine, probe, None)
+        if is_wrapped is not None and is_wrapped():
+            return
     if not engine._is_fsdp():
         raise RuntimeError(
             f"world size {pmesh.dims.world_size} (dp_replicate={pmesh.dims.dp_replicate}, "
@@ -338,11 +344,12 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         if (
             getattr(self, "objective_name", None) == "dpo"
             and self._world_size() > 1
-            and ddp.sharding_from_options() in ddp.REPLICATED
+            and ddp.sharding_from_options() in (*ddp.REPLICATED, *ddp.FLAT_SHARDINGS)
         ):
             raise ValueError(
                 f"{ddp.KEY}: {ddp.sharding_from_options()} is refused with objective dpo (several forwards with "
-                "gradient before one backward do not work through the DDP wrapper); use sharding: zero2 or zero3"
+                "gradient before one backward do not work through the DDP wrapper or the flat buckets); use "
+                "sharding: zero2 or zero3"
             )
         ddp.validate_sharding(
             ddp.sharding_from_options(),
@@ -350,6 +357,7 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
             int(parallelism.get("dp_replicate", 1) or 1),
             int(parallelism.get("sp_size", 1) or 1),
             resilience_config.ResilienceConfig.from_options().async_checkpoint,
+            int((args.sections.get("training") or {}).get("gradient_accumulation_steps", 1) or 1),
         )
 
     @staticmethod
@@ -362,6 +370,9 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
                 if loaded.get(section) and not (sampling and section == "primus_diffusion_sampler"):
                     log_rank_0(f"[diffusers] warning: {section} has no consumer in this run: {why}")
                     _LOG.warning("%s has no consumer in this run: %s", section, why)
+        from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+        fsdp_options.param_dtype_from_options()  # raises on a value other than float32 | bfloat16
         lora_on = (options.integer("primus_diffusion_lora.rank", 0) or 0) > 0
         parallelism = args.sections["parallelism"]
         ring = parallelism.get("ring_degree", 1)
@@ -582,13 +593,22 @@ class DiffusersTrainer(BaseTrainer, BaseModule):
         device = "cuda" if torch.cuda.is_available() else "cpu"
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
+        from primus.backends.diffusion.diffusers.distributed import fsdp as fsdp_options
+
+        param_dtype = fsdp_options.param_dtype_from_options()
         model = self.registration.primus_cls.load(
-            args.model["config"], torch_dtype=torch.float32
-        )  # fp32 masters
+            args.model["config"], torch_dtype=getattr(torch, param_dtype)
+        )  # fp32 masters unless primus_diffusion_parallel.param_dtype: bfloat16
         self._apply_profile_to_model(model)
         self._apply_sigma_window(model)
         cfg = EngineConfig.from_sections(sections, device=device)
-        cfg.autocast_dtype = torch.bfloat16  # bf16 compute over fp32 master weights
+        # bf16 compute over fp32 master weights; with bf16 storage there is nothing to cast (no autocast, as AutoModel)
+        cfg.autocast_dtype = torch.bfloat16 if param_dtype == "float32" else None
+        if param_dtype != "float32":
+            log_rank_0(
+                "[diffusers] param_dtype bfloat16: parameters, gradients and optimizer state are bf16 (no master weights, "
+                "no autocast); a throughput / parity setting, not for convergence runs"
+            )
         cfg.optimizer_impl = self.perf.value(
             perf_policy.K_IMPL
         )  # explicit optimizer.impl or the policy's (auto)

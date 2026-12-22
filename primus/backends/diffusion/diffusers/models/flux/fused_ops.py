@@ -67,10 +67,10 @@ of the token count and hidden size) is not checked here: the op raises, or runs 
 The ops are not autocast-aware, they take BF16 operands only, so every forward hands its operands over through
 ``fused_forwards.op_operands``, per call. Under BF16 autocast, the trainer's default over FP32 master weights, a floating operand that is not BF16 (an FP32 parameter, the FP32
 output of autocast's LayerNorm) is cast with a differentiable ``.to(torch.bfloat16)``, as autocast does for a linear: the
-gradient reaches the FP32 master. BF16 parameters (``bf16_all_gather``) are used as they
-are. Without autocast every operand must be BF16, and under autocast in another dtype the call stops: both raise, naming
-the key and the operand, and never fall back to diffusers' forward silently. The first forward of an eager run logs how
-many fused calls ran (``call_counts``), and a compiled run shows them in a profiler trace.
+gradient reaches the FP32 master. BF16 parameters (``bf16_all_gather``, ``zero1_flat``, or ``param_dtype: bfloat16``) are
+used as they are. Without autocast every operand must be BF16, and under autocast in another dtype the call stops: both
+raise, naming the key and the operand, and never fall back to diffusers' forward silently. The first forward of an eager
+run logs how many fused calls ran (``call_counts``), and a compiled run shows them in a profiler trace.
 
 The build hook runs at order 160: after projection fusion (150), before quantization (200), the LoRA slot (250), context
 parallelism, activation checkpointing, compile preparation and FSDP.

@@ -24,14 +24,33 @@ data-parallel rank draws its own noise. With ``generator=None`` the global RNGs 
 device RNG for ``eps`` / ``noise``, the CPU RNG for ``t``). On CUDA the generator path draws on the CPU and moves the
 tensors, so the stream differs from native's device stream (statistically the same, not bitwise; on CPU both paths are
 bitwise equal to native for equal seeds, which ``test_flux_objective.py`` checks).
+
+``primus_diffusion_flux.noise_ahead`` (default off): with ``zero1_flat`` and ``all_gather_backend: rccl_sdma`` the host-to-device copies
+of a step's noise sit in the copy-engine queue behind the all-gathers the optimizer step launched, and the forward cannot start
+before its noise exists (an exposed gather at the start of the forward). With the key on, the draws of the **next** micro-batch are made, and their copies issued,
+at the end of this one's ``compute_loss`` (every forward kernel is already enqueued, and the optimizer step that launches the
+gathers comes later in host order), then used by the next call. The generator is not advanced by the early draw: the state is
+saved before it and put back after it, and the next call moves the generator to the saved after-state when it takes the draws,
+so at every point the loop or a checkpoint can observe, the generator holds the state the key-off run holds, and a draw is
+used only when the generator is still at the state it was made from and the batch has the shape it was made for (a resume, a
+rollback reseed, an evaluation, a ragged last batch all fall back to drawing in place). ``noise`` is drawn in the dtype of the
+labels, which is float32 under bf16 autocast (``exp`` runs in float32 there; fp32 master weights), bf16 without: the early draw
+asks ``sample_labels`` on empty slices, so it follows the same rule. Every value is bit for bit the key-off value.
+
+The key moves the noise copies only. It helps when the batch is already on the device (``primus_diffusion_data.synthetic.device_resident:
+true``, or ``primus_diffusion_data.prefetch_to_device: true``): otherwise the engine issues the batch's own pinned copies at the start
+of ``forward_backward_batch``, after the optimizer step, and they queue behind the same gathers. ``noise_ahead_record()`` reports the
+early draws made, used and dropped (``run_summary.json``, ``noise_ahead``): a key whose draws are all dropped is a key-off run.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, Optional, Tuple
 
 import torch
 
+from primus.backends.diffusion.diffusers import options
 from primus.backends.diffusion.diffusers.models.flux.model import (
     AUTOENCODER_SCALE,
     AUTOENCODER_SHIFT,
@@ -42,27 +61,70 @@ from primus.backends.diffusion.diffusers.protocols import Batch, LossOutput
 
 EVAL_TIMESTEP_LEVELS = 8  # evaluation timestep ids 0..7 give t = id / 8
 
+KEY_NOISE_AHEAD = "primus_diffusion_flux.noise_ahead"
+options.declare("primus_diffusion_flux", "noise_ahead")  # draw the next micro-batch's noise early (false)
+
+
+def noise_ahead_from_options() -> bool:
+    return options.flag(KEY_NOISE_AHEAD, False)
+
+
+def _randn(shape: Any, dtype: torch.dtype, device: Any, generator: torch.Generator) -> torch.Tensor:
+    """A normal draw on the generator's device, moved to ``device`` through pinned memory."""
+    # pinned + non_blocking: a pageable copy would synchronize the compute stream (same values, see objectives/h2d.py)
+    return to_device_async(
+        torch.randn(shape, generator=generator, device=generator.device, dtype=dtype), device
+    )
+
 
 def _randn_like(x: torch.Tensor, generator: Optional[torch.Generator]) -> torch.Tensor:
     if generator is None:
         return torch.randn_like(x)  # the global RNG of x's device, as native
-    # pinned + non_blocking: a pageable copy would synchronize the compute stream (same values, see objectives/h2d.py)
-    return to_device_async(
-        torch.randn(x.shape, generator=generator, device=generator.device, dtype=x.dtype), x.device
-    )
+    return _randn(x.shape, x.dtype, x.device, generator)
+
+
+def _train_t(bsz: int, device: Any, dtype: torch.dtype, generator: Optional[torch.Generator]) -> torch.Tensor:
+    """Training ``t`` ``[B]``: float32 on the CPU generator, then cast and moved (not drawn in bf16 there)."""
+    gdevice = generator.device if generator is not None else "cpu"
+    t = torch.rand((bsz,), generator=generator, device=gdevice, dtype=torch.float32)
+    return to_device_async(t, device, dtype)
+
+
+@dataclass
+class _Ahead:
+    """The draws of one micro-batch made early: ``eps``, ``noise`` and ``t`` on the device, the generator state
+    they were drawn from (``state``), the state they leave it in (``after``) and what they were drawn for."""
+
+    state: torch.Tensor
+    after: torch.Tensor
+    shape: Tuple[int, ...]  # the shape of ``mean`` and ``logvar`` (equal), from which the three draws follow
+    dtype: torch.dtype  # of ``noise``: the labels' (float32 under autocast)
+    device: torch.device
+    eps: torch.Tensor
+    noise: torch.Tensor
+    t: torch.Tensor
 
 
 class FluxMLPerfObjective:
-    def __init__(self, dtype: torch.dtype = torch.bfloat16):
+    def __init__(self, dtype: torch.dtype = torch.bfloat16, noise_ahead: bool = False):
         self.dtype = dtype
+        self.noise_ahead = bool(noise_ahead)  #: draw the next micro-batch's noise at the end of this one
+        self._ahead: Optional[_Ahead] = None
+        #: early draws made, used, and thrown away as stale (a resume, a reseed, an evaluation's generator, a new shape)
+        self.early_drawn = self.early_taken = self.early_dropped = 0
 
     # ------------------------------------------------------------------------------------------ pieces
     def sample_labels(
-        self, mean: torch.Tensor, logvar: torch.Tensor, generator: Optional[torch.Generator] = None
+        self,
+        mean: torch.Tensor,
+        logvar: torch.Tensor,
+        generator: Optional[torch.Generator] = None,
+        eps: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Posterior sample in model space, unpacked ``[B, C, H, W]``: steps 1 and 2 of the module docstring."""
+        """Posterior sample in model space, unpacked ``[B, C, H, W]``: steps 1 and 2 of the module docstring.
+        ``eps``: the posterior draw, already made (``noise_ahead``); otherwise it is drawn here."""
         mean, logvar = mean.to(self.dtype), logvar.to(self.dtype)
-        sample = mean + torch.exp(0.5 * logvar) * _randn_like(mean, generator)
+        sample = mean + torch.exp(0.5 * logvar) * (eps if eps is not None else _randn_like(mean, generator))
         return (sample - AUTOENCODER_SHIFT) * AUTOENCODER_SCALE
 
     def timesteps(
@@ -72,9 +134,7 @@ class FluxMLPerfObjective:
         bsz = like.shape[0]
         if training:
             # native: float32 on the CPU generator, then cast and moved (not drawn in bf16 on the device)
-            device = generator.device if generator is not None else "cpu"
-            t = torch.rand((bsz,), generator=generator, device=device, dtype=torch.float32)
-            return to_device_async(t, like.device, self.dtype)
+            return _train_t(bsz, like.device, self.dtype, generator)
         if "timestep" not in batch:
             raise ValueError("MLPerf FLUX evaluation requires per-sample integer `timestep` metadata.")
         # checked where the ids live (the data source's CPU tensor: a host op), before the move to the device: checking
@@ -97,9 +157,15 @@ class FluxMLPerfObjective:
                 f"the flux_mlperf objective samples the posterior itself and needs `mean` and `logvar` in the "
                 f"batch (data.source: flux_precomputed); missing {missing}"
             )
-        labels = self.sample_labels(batch["mean"], batch["logvar"], generator)
-        noise = _randn_like(labels, generator)
-        t = self.timesteps(batch, labels, bool(model.training), generator)
+        training = bool(model.training)
+        ahead = self._take_ahead(batch, generator) if self.noise_ahead and training else None
+        if ahead is None:
+            labels = self.sample_labels(batch["mean"], batch["logvar"], generator)
+            noise = _randn_like(labels, generator)
+            t = self.timesteps(batch, labels, training, generator)
+        else:
+            labels = self.sample_labels(batch["mean"], batch["logvar"], generator, eps=ahead.eps)
+            noise, t = ahead.noise, ahead.t
         s = t.view(-1, 1, 1, 1)
         noisy = (1 - s) * labels + s * noise
         target = noise - labels
@@ -109,11 +175,80 @@ class FluxMLPerfObjective:
         pred = model.predict(model.pack_latents(noisy), t, cond, batch.get("guidance"))
         target = model.pack_latents(target)
         loss = torch.nn.functional.mse_loss(pred.float(), target.float(), reduction="sum") / target.numel()
+        if self.noise_ahead and training and generator is not None:
+            # the forward is enqueued: the copies go out before the optimizer step launches the all-gathers
+            self._draw_ahead(batch, generator)
         return LossOutput(loss=loss)
+
+    # ------------------------------------------------------------------------------------------ noise_ahead
+    def _draw_ahead(self, batch: Batch, generator: torch.Generator) -> None:
+        """Draw ``eps``, ``noise`` and ``t`` of the next micro-batch, assumed to have this one's shapes, and leave
+        the generator where it was: the draws are a function of the generator state and the shapes only."""
+        mean, logvar = batch["mean"], batch["logvar"]
+        self._ahead = None
+        if mean.shape != logvar.shape:  # the noise would follow the broadcast of the two: draw in place
+            return
+        dtype = self._labels_dtype(batch)
+        state = generator.get_state()
+        try:
+            eps = _randn(mean.shape, self.dtype, mean.device, generator)
+            noise = _randn(mean.shape, dtype, mean.device, generator)  # in place: ``_randn_like(labels)``
+            t = _train_t(mean.shape[0], mean.device, self.dtype, generator)
+            after = generator.get_state()
+        finally:
+            # a checkpoint here sees the state a key-off run holds, also when a draw raises (an allocation failure):
+            # the generator is never left advanced, and nothing is stashed
+            generator.set_state(state)
+        self.early_drawn += 1
+        self._ahead = _Ahead(state, after, tuple(mean.shape), dtype, mean.device, eps, noise, t)
+
+    def noise_ahead_record(self) -> Optional[dict]:
+        """What the early draws did, for ``run_summary.json``: ``early_drawn`` (made), ``early_taken`` (used by the
+        next call) and ``early_dropped`` (stale: a resume, a reseed, another generator, a new shape or autocast state).
+        With the key on and working ``early_taken`` is ``early_drawn - 1`` (the run's last draw is never used) and
+        ``early_dropped`` is 0. ``None`` with the key off."""
+        if not self.noise_ahead:
+            return None
+        return {
+            "early_drawn": self.early_drawn,
+            "early_taken": self.early_taken,
+            "early_dropped": self.early_dropped,
+        }
+
+    def _labels_dtype(self, batch: Batch) -> torch.dtype:
+        """The dtype ``sample_labels`` returns now, which is the dtype of ``noise`` (``_randn_like(labels)``):
+        float32 under bf16 autocast (``exp`` runs in float32 there), ``self.dtype`` without. Found on empty
+        slices: no kernel, no draw."""
+        mean, logvar = batch["mean"][:0], batch["logvar"][:0]
+        return self.sample_labels(mean, logvar, None, eps=mean.to(self.dtype)).dtype
+
+    def _take_ahead(self, batch: Batch, generator: Optional[torch.Generator]) -> Optional[_Ahead]:
+        """The early draws, when they are exactly the draws this call would make: the generator is at the state
+        they were drawn from, and the batch has the shape (and the noise the dtype) they were drawn for. Then the
+        generator moves to the state after them (what drawing in place would leave). Otherwise ``None``, and the
+        call draws in place."""
+        ahead = self._ahead
+        if ahead is None or generator is None:
+            return None
+        mean, logvar = batch["mean"], batch["logvar"]
+        if (
+            tuple(mean.shape) != ahead.shape
+            or tuple(logvar.shape) != ahead.shape
+            or mean.device != ahead.device
+            or self._labels_dtype(batch) != ahead.dtype
+            or not torch.equal(generator.get_state(), ahead.state)
+        ):
+            self._ahead = None  # a resume, a reseed, another generator, a new shape or autocast state: stale
+            self.early_dropped += 1
+            return None
+        self._ahead = None
+        generator.set_state(ahead.after)
+        self.early_taken += 1
+        return ahead
 
 
 def build_flux_mlperf(**_unused: Any) -> FluxMLPerfObjective:
-    return FluxMLPerfObjective()
+    return FluxMLPerfObjective(noise_ahead=noise_ahead_from_options())
 
 
 register_objective("flux_mlperf", build_flux_mlperf, stages=("pretrain", "posttrain"))

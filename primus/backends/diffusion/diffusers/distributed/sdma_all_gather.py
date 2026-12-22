@@ -33,6 +33,13 @@ launcher's hook ``runner/helpers/hooks/06_enable_sdma_all_gather.sh`` export ``N
 ``NCCL_DMABUF_ENABLE=1`` and ``NCCL_HIER_CE_COLL_NUM_CTX=1`` come from the run command (``examples/mlperf/flux1/
 config_common.sh`` sets them for the native path).
 
+``sharding: zero1_flat`` takes the same two keys (``attach_flat`` below): there is no FSDP unit, so ``sdma_modules`` selects
+**flat buckets** (a bucket is selected when every parameter in it lies under one of the prefixes). A selected bucket's
+resident bf16 ``param_buf`` is allocated from torch's symmetric-memory pool and rendezvoused once at build, and its
+all-gather runs in place (the input is the rank's chunk of the output) on the zero-CTA twin of the data-parallel group,
+which RCCL serves with the copy engines. The pool follows ``primus/backends/megatron/core/distributed/
+rccl_sdma_param_gather.py`` (read only; the Megatron backend is not imported). The reduce-scatter keeps the RCCL kernels.
+
 Import-light: no torch at module level (``options.declare`` has to run when the FSDP module is imported).
 """
 
@@ -116,24 +123,71 @@ def select_units(named_units: Iterable[Tuple[str, Any]], prefixes: Sequence[str]
     return selected
 
 
-def require_runtime() -> None:
-    """Raise ``RuntimeError`` when this torch lacks a piece of the path (the refusal names it)."""
+def _under(name: str, prefix: str) -> bool:
+    return name == prefix or name.startswith(prefix + ".")
+
+
+def select_buckets(buckets: Iterable[Tuple[int, Sequence[str]]], prefixes: Sequence[str]) -> List[int]:
+    """The indices of the flat buckets that take the copy-engine gather: ``buckets`` are ``(index, parameter names)``
+    and a bucket is selected when **every** parameter name equals a prefix or lies below it. Raises when nothing is
+    selected (a misspelt prefix would otherwise leave every gather on the kernels while the run reads as SDMA), when a
+    prefix matches no parameter (a partial typo), and when a bucket holds parameters under a prefix and others outside
+    it (the whole bucket is one gather: lower ``flat_bucket_size_mb`` so the selected modules fill buckets of their own).
+    """
+    named = [(index, list(names)) for index, names in buckets]
+    unmatched = [p for p in prefixes if not any(_under(n, p) for _i, names in named for n in names)]
+    if unmatched:
+        known = sorted({n.split(".")[0] for _i, names in named for n in names})
+        raise ValueError(
+            f"{MODULES_KEY}: {unmatched} matches no parameter of any flat bucket; the top-level names are {known}"
+        )
+    selected, mixed = [], []
+    for index, names in named:
+        hits = [any(_under(n, p) for p in prefixes) for n in names]
+        if all(hits):
+            selected.append(index)
+        elif any(hits):
+            mixed.append(index)
+    if mixed:
+        raise ValueError(
+            f"{MODULES_KEY}: flat bucket(s) {mixed} hold parameters under {list(prefixes)} and others outside it, "
+            "and a bucket is gathered as one buffer; lower primus_diffusion_parallel.flat_bucket_size_mb until every "
+            "selected module is in buckets of its own"
+        )
+    if not selected:
+        raise ValueError(f"{MODULES_KEY}: {list(prefixes)} selects no flat bucket")
+    return selected
+
+
+def require_runtime(flat: bool = False) -> None:
+    """Raise ``RuntimeError`` when this torch lacks a piece of the path (the refusal names it). ``flat`` checks what
+    ``sharding: zero1_flat`` uses (the symmetric-memory pool) instead of the FSDP2 custom all-gather."""
     import torch
     import torch.distributed as dist
 
     missing = []
     if getattr(getattr(dist, "ProcessGroupNCCL", None), "NCCL_CTA_POLICY_ZERO", None) is None:
         missing.append("torch.distributed.ProcessGroupNCCL.NCCL_CTA_POLICY_ZERO")
-    try:
-        from torch.distributed.fsdp._fully_shard._fsdp_collectives import (  # noqa: F401
-            SymmMemAllGather,
-        )
-    except ImportError:
-        missing.append("torch.distributed.fsdp._fully_shard._fsdp_collectives.SymmMemAllGather")
-    from torch.distributed.fsdp import FSDPModule
+    if flat:
+        from torch.distributed import _symmetric_memory as symm_mem
 
-    if not hasattr(FSDPModule, "set_custom_all_gather"):
-        missing.append("FSDPModule.set_custom_all_gather")
+        for name in ("set_backend", "get_mem_pool", "rendezvous"):
+            if not hasattr(symm_mem, name):
+                missing.append(f"torch.distributed._symmetric_memory.{name}")
+        for name in ("MemPool", "use_mem_pool"):
+            if not hasattr(torch.cuda, name):
+                missing.append(f"torch.cuda.{name}")
+    else:
+        try:
+            from torch.distributed.fsdp._fully_shard._fsdp_collectives import (  # noqa: F401
+                SymmMemAllGather,
+            )
+        except ImportError:
+            missing.append("torch.distributed.fsdp._fully_shard._fsdp_collectives.SymmMemAllGather")
+        from torch.distributed.fsdp import FSDPModule
+
+        if not hasattr(FSDPModule, "set_custom_all_gather"):
+            missing.append("FSDPModule.set_custom_all_gather")
     if missing:
         raise RuntimeError(
             f"{BACKEND_KEY}: rccl_sdma needs {', '.join(missing)}, which torch {torch.__version__} does not provide"
@@ -252,6 +306,128 @@ def attach(units: Sequence[Tuple[str, Any]]) -> int:
         _LOG.info("FSDP2/SDMA: copy-engine all-gather (symm) attached to %d modules", attached)
         _log_rank_0(f"FSDP2/SDMA: copy-engine all-gather (symm) attached to {attached} modules")
     return attached
+
+
+# ------------------------------------------------------------------------------------------ zero1_flat buckets
+def open_pool(group: Any) -> None:
+    """Select the symmetric-memory backend and create the twin's communicator now: the pool's buffers are rendezvoused
+    against it, and a rendezvous that runs before the first collective would see an empty communicator. Collective.
+    """
+    import torch.distributed as dist
+    from torch.distributed import _symmetric_memory as symm_mem
+
+    symm_mem.set_backend("NCCL")
+    dist.barrier(group=group)
+
+
+def alloc_symm_buffer(numel: int, dtype: Any, device: Any) -> Any:
+    """A zeroed ``numel``-element buffer from torch's symmetric-memory pool of ``device`` (RCCL registers it for the
+    copy-engine all-gather). The pool serves only these allocations (``use_on_oom=False``, ``no_split=True``: one segment
+    per buffer), so allocate them once, early, in the same order on every rank."""
+    import torch
+    from torch.distributed import _symmetric_memory as symm_mem
+
+    pool = symm_mem.get_mem_pool(device)
+    try:
+        with torch.cuda.use_mem_pool(pool):
+            return torch.zeros(numel, dtype=dtype, device=device)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"{BACKEND_KEY}: rccl_sdma could not allocate a {numel * torch.empty((), dtype=dtype).element_size()} byte "
+            f"buffer from the symmetric-memory pool of {device}: {exc}"
+        ) from exc
+
+
+#: HIP/CUDA stream priority of the stream the flat manager launches its copy-engine gathers in (lower is higher; the
+#: priority FSDP2 gives its all-gather stream)
+GATHER_STREAM_PRIORITY = -1
+
+
+def gather_stream() -> Any:
+    """A new high-priority stream for the flat manager's copy-engine gathers, ``None`` without a GPU. Launched from the
+    compute stream, RCCL's copy-engine gather serialises with the compute kernels queued behind it (MEASURED with two
+    hardware queues; the trace shows the gather's batch memory operations on the compute stream; with four queues the
+    launch from the compute stream overlaps too); launched from a stream of its own it overlaps, as FSDP2's gathers do
+    from its all-gather stream."""
+    import torch
+
+    return torch.cuda.Stream(priority=GATHER_STREAM_PRIORITY) if torch.cuda.is_available() else None
+
+
+def rendezvous_buffer(tensor: Any, group: Any) -> Any:
+    """Register a pool-backed buffer with the twin group (a collective; once per buffer) and return the handle, which
+    the caller keeps alive for as long as the buffer is used."""
+    from torch.distributed import _symmetric_memory as symm_mem
+
+    return symm_mem.rendezvous(tensor, group=group.group_name)
+
+
+class FlatSdma:
+    """What ``apply_flat`` hands the flat manager when ``all_gather_backend`` is ``rccl_sdma``: the ``sdma_modules``
+    prefixes, the zero-CTA twin of the data-parallel group (``prepare_groups``) and the allocator of the symmetric
+    buffers. The manager asks it which buckets are selected, takes their ``param_buf`` from it and attaches at the end
+    of its build."""
+
+    def __init__(self, prefixes: Sequence[str], groups: Tuple[Any, bool]):
+        self.prefixes = tuple(prefixes)
+        self.groups = groups
+
+    def select(self, named_buckets: Iterable[Tuple[int, Sequence[str]]]) -> List[int]:
+        return select_buckets(named_buckets, self.prefixes)
+
+    def alloc(self, numel: int, dtype: Any, device: Any) -> Any:
+        return alloc_symm_buffer(numel, dtype, device)
+
+    def attach(self, flat: Any, bucket_ids: Iterable[int]) -> int:
+        return attach_flat(flat, self.groups, bucket_ids)
+
+
+def prepare_flat(dp_group: Any, prefixes: Sequence[str]) -> FlatSdma:
+    """The flat-bucket twin of the FSDP attach, up to the allocation: check the runtime, create the twin of the
+    data-parallel group and open the pool. Collective over all ranks (call it in the same place on every rank).
+    """
+    import torch.distributed as dist
+
+    require_runtime(flat=True)
+    warning = open_file_limit_warning()
+    if warning:
+        _LOG.warning(warning)
+        if dist.get_rank() == 0:
+            _log_rank_0("warning: " + warning)
+    groups = prepare_groups(dp_group)
+    open_pool(groups[0])
+    return FlatSdma(prefixes, groups)
+
+
+def attach_flat(flat: Any, groups: Tuple[Any, bool], bucket_ids: Iterable[int]) -> int:
+    """Give the buckets ``bucket_ids`` of ``flat`` (a ``FlatDataParallel`` whose ``param_buf`` for these buckets came
+    from the symmetric pool) the copy-engine all-gather: rendezvous each buffer once with the twin group of ``groups``
+    (what ``prepare_groups`` returned) and tell the manager to gather them on it, in place. Collective. Returns the
+    number of buckets attached; raises when there is none, never skips one silently."""
+    import atexit
+
+    import torch.distributed as dist
+
+    global _PIN_REGISTERED
+    group, _spans_nodes = groups
+    ids = sorted({int(i) for i in bucket_ids})
+    if not ids:
+        raise ValueError(f"{MODULES_KEY}: no flat bucket to attach the copy-engine all-gather to")
+    handles = [rendezvous_buffer(buf, group) for i in ids for buf in flat.symm_buffers(i)]
+    flat.use_sdma_gather(group, ids, handles, gather_stream())
+    if not _PIN_REGISTERED:
+        atexit.register(pin_symm_mem_pools)
+        _PIN_REGISTERED = True
+    gib = sum(buf.numel() * buf.element_size() for i in ids for buf in flat.symm_buffers(i)) / 2**30
+    message = (
+        f"zero1_flat/SDMA: copy-engine all-gather (symm) attached to {len(ids)} of {len(flat.buckets)} buckets "
+        f"({gib:.2f} GiB of symmetric param buffers on the zero-CTA twin group {group.group_name}); every bucket "
+        "gathers in place"
+    )
+    if dist.get_rank() == 0:
+        _LOG.info(message)
+        _log_rank_0(message)
+    return len(ids)
 
 
 def _log_rank_0(message: str) -> None:
