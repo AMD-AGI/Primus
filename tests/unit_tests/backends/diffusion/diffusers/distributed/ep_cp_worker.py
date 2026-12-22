@@ -24,7 +24,6 @@ rank-layout table of ``distributed/mesh.py``.
 import argparse
 import math
 import os
-import socket
 import sys
 import tempfile
 import time
@@ -441,10 +440,9 @@ def _apply_mutant_globals(spec):
         torch.topk = flaky_topk
 
 
-def run(rank, world, port, case, result_dir, device="cpu"):
+def run(rank, world, init_file, case, result_dir, device="cpu"):
     tcw.set_device(device)
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    tcw.init_process_group(rank, world, device)
+    tcw.init_process_group(rank, world, device, init_file)
     if CASES[case].get("mutant"):
         try:
             _case(rank, world, case)
@@ -539,10 +537,13 @@ def _wrap_fsdp(net, pm, spec):
 # ------------------------------------------------------------------------------------------------ spawn
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _rendezvous_file():
+    """A fresh, empty file for ``init_method="file://..."``. The ranks meet through it, so no TCP port is chosen in
+    advance: a port taken with bind(0) and closed again can be claimed by a test running in parallel before rank 0
+    binds it."""
+    fd, path = tempfile.mkstemp(prefix="pg_rendezvous_")
+    os.close(fd)
+    return path
 
 
 def spawn_case(case, root=None, timeout_s=400, device="cpu"):
@@ -552,7 +553,10 @@ def spawn_case(case, root=None, timeout_s=400, device="cpu"):
         with tempfile.TemporaryDirectory() as d:
             return spawn_case(case, d, timeout_s, device)
     ctx = mp.spawn(
-        run, args=(case_world(case), _free_port(), case, root, device), nprocs=case_world(case), join=False
+        run,
+        args=(case_world(case), _rendezvous_file(), case, root, device),
+        nprocs=case_world(case),
+        join=False,
     )
     deadline = time.monotonic() + timeout_s
     try:
