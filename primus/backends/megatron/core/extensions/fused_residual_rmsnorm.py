@@ -69,6 +69,7 @@ Safety
 """
 from __future__ import annotations
 
+import functools
 import os
 import sys
 from typing import Any
@@ -336,26 +337,39 @@ def install() -> bool:
 # ---------------------------------------------------------------------------
 # Combined 1F1B: fused pre-dispatch callable
 # ---------------------------------------------------------------------------
+_C1F1B_DISABLED = False  # set when the fused pre-dispatch raised: Megatron's callable from then on
+
+
 def _install_c1f1b_callables() -> None:
     try:
-        from megatron.core.models.common import fine_grained_callables as common_callables
         from megatron.core.models.gpt import fine_grained_callables as gpt_callables
     except ImportError as exc:
-        _log(f"combined-1F1B callables not importable: {exc}; that path stays unfused")
+        _log(f"WARNING: combined-1F1B callables not importable: {exc}; that path stays unfused")
         return
-    original = gpt_callables.build_transformer_layer_callables
+    original = getattr(gpt_callables, "build_transformer_layer_callables", None)
+    if original is None:
+        _log("WARNING: this Megatron has no build_transformer_layer_callables; the combined-1F1B path stays unfused")
+        return
     if getattr(original, "_primus_fused_residual", False):
         return
 
-    def build_transformer_layer_callables(layer):
-        forward_funcs, backward_dw = original(layer)
-        forward_funcs[0] = _fused_pre_dispatch_or(forward_funcs[0], layer)
+    @functools.wraps(original)
+    def build_transformer_layer_callables(layer, *args, **kwargs):
+        forward_funcs, backward_dw = original(layer, *args, **kwargs)
+        if isinstance(forward_funcs, list) and forward_funcs:
+            forward_funcs[0] = _fused_pre_dispatch_or(forward_funcs[0], layer)
         return forward_funcs, backward_dw
 
     build_transformer_layer_callables._primus_fused_residual = True
     gpt_callables.build_transformer_layer_callables = build_transformer_layer_callables
-    common_callables.build_transformer_layer_callables = build_transformer_layer_callables
-    _log("patched build_transformer_layer_callables (combined-1F1B V1 pre-dispatch fusion active)")
+    try:  # newer Megatron also re-exports it from the common module, which the MTP wrapper calls
+        from megatron.core.models.common import fine_grained_callables as common_callables
+
+        if hasattr(common_callables, "build_transformer_layer_callables"):
+            common_callables.build_transformer_layer_callables = build_transformer_layer_callables
+    except ImportError:
+        pass
+    _log("patched build_transformer_layer_callables (combined-1F1B pre-dispatch fusion active)")
 
 
 def _c1f1b_can_fuse(layer) -> bool:
@@ -374,9 +388,18 @@ def _c1f1b_can_fuse(layer) -> bool:
 
 def _fused_pre_dispatch_or(original, layer):
     def pre_dispatch(node, hidden_states):
-        if not _c1f1b_can_fuse(layer):
+        global _C1F1B_DISABLED
+        if _C1F1B_DISABLED or not _c1f1b_can_fuse(layer):
             return original(node, hidden_states)
-        return _fused_pre_dispatch(layer, node, hidden_states)
+        try:
+            return _fused_pre_dispatch(layer, node, hidden_states)
+        except Exception as exc:  # as the fused TransformerLayer.forward: revert for all layers
+            _log(
+                f"fused combined-1F1B pre-dispatch raised {type(exc).__name__}: {exc}; "
+                f"falling back to Megatron's callable for all layers"
+            )
+            _C1F1B_DISABLED = True
+            return original(node, hidden_states)
 
     pre_dispatch.megatron_pre_dispatch = original
     return pre_dispatch

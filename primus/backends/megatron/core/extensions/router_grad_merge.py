@@ -222,9 +222,14 @@ def _graphs_allow_join(cfg, attn_graph_ok: bool) -> bool:
     impl = getattr(cfg, "cuda_graph_impl", "none")
     if impl in (None, "none"):
         return True
-    from megatron.core.transformer.enums import CudaGraphModule
-
-    return attn_graph_ok and impl == "local" and list(cfg.cuda_graph_modules or []) == [CudaGraphModule.attn]
+    if not attn_graph_ok or impl != "local":
+        return False
+    try:
+        from megatron.core.transformer.enums import CudaGraphModule
+    except ImportError:
+        return False
+    modules = getattr(cfg, "cuda_graph_modules", None) or []
+    return set(modules) == {CudaGraphModule.attn}
 
 
 def _layer_eligible(layer, residual, inference_context, padding_mask, attn_graph_ok=False) -> bool:
