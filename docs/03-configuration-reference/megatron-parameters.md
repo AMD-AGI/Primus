@@ -544,6 +544,7 @@ models:
 | `init_method_std` | `0.02` | Standard deviation for weight init. |
 | `apply_query_key_layer_scaling` | `false` | Scale Q/K by layer index (deprecated GPT-3 trick). |
 | `attention_softmax_in_fp32` | `false` | Force softmax in FP32. |
+| `single_block_reference_init` | `false` | *Primus (Flux, `flux_base.yaml`):* initialize the single blocks' split linears (QKV, `fc1` and attention projection, `fc2`) from the Xavier bound of the reference's fused `linear1` / `linear2`; Megatron's per-piece Xavier bound is 1.10x to 1.73x wider. The draw is made in fp32 and copied into the weights (a draw straight into a bf16 tensor is biased). Refused at startup with `tensor_model_parallel_size` above 1. |
 
 ### 10.4 Kernel fusion flags
 

@@ -107,6 +107,17 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
         self.per_step_rng_reseed = getattr(params, "per_step_rng_reseed", False)
         self.nemo_chimera_init = getattr(params, "nemo_chimera_init", False)
 
+        # single_block_reference_init takes its Xavier bounds from the single blocks' weight
+        # shapes, which tensor parallelism shards. FluxConfig is never given the TP size, so the
+        # refusal has to be made here, from the argument.
+        if getattr(params, "single_block_reference_init", False):
+            tp_size = getattr(params, "tensor_model_parallel_size", 1)
+            if tp_size != 1:
+                raise ValueError(
+                    f"single_block_reference_init requires tensor_model_parallel_size=1 (got {tp_size}): "
+                    "the Xavier bounds come from the weight shapes, which tensor parallelism shards."
+                )
+
         # These come from the 'overrides' section in the YAML
         self.use_guidance_embed = getattr(params, "guidance_embed", False)
         self.guidance_scale = getattr(params, "guidance_scale", 3.5)
@@ -623,6 +634,11 @@ class FluxPretrainTrainer(DiffusionPretrainTrainer):
         config_params["adaln_always_jit_fuser"] = getattr(
             params,
             "adaln_always_jit_fuser",
+            False,
+        )
+        config_params["single_block_reference_init"] = getattr(
+            params,
+            "single_block_reference_init",
             False,
         )
         config_params["optimizer_foreach"] = getattr(
