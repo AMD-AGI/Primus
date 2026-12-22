@@ -16,7 +16,10 @@ import torch.nn.functional as F
 from diffusers.models.attention_dispatch import dispatch_attention_fn
 from diffusers.models.transformers.transformer_flux import FluxAttnProcessor
 
-from primus.backends.automodel.models.flux.plain_modules import is_plain_linear
+from primus.backends.automodel.models.flux.plain_modules import (
+    is_mx_linear,
+    is_plain_linear,
+)
 from primus.backends.automodel.models.flux.qk_norm_rope import fused_eps
 
 
@@ -25,6 +28,8 @@ class PrimusFluxAttnProcessor(FluxAttnProcessor):
 
     # Primus-Turbo's dit_qk_norm_rope, set by qk_norm_rope.install().
     dit_qk_norm_rope = None
+    # primus_perf.flux_qkv_bias_in_op, set by qk_norm_rope.install(): MX QKV projections run bias-free.
+    qkv_bias_in_op = False
 
     def __call__(
         self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, image_rotary_emb=None
@@ -45,7 +50,14 @@ class PrimusFluxAttnProcessor(FluxAttnProcessor):
             if dual:
                 txt_qkv = F.linear(encoder_hidden_states, attn.to_added_qkv.weight)
             biases = (attn.to_qkv.bias, attn.to_added_qkv.bias if dual else None)
+        elif self.qkv_bias_in_op and all(is_mx_linear(p) for p in projections):
+            # The MX GEMMs without their bias adds; the op adds the biases (in BF16 on the GEMM output, as the
+            # MX linear does) and returns their gradients, so each bias is applied once.
+            qkv = attn.to_qkv.forward_no_bias(hidden_states)
+            txt_qkv = attn.to_added_qkv.forward_no_bias(encoder_hidden_states) if dual else None
+            biases = (attn.to_qkv.bias, attn.to_added_qkv.bias if dual else None)
         else:
+            # Any other swapped linear runs its own forward, bias included, which the op must not add again.
             qkv = attn.to_qkv(hidden_states)
             txt_qkv = attn.to_added_qkv(encoder_hidden_states) if dual else None
             biases = (None, None)

@@ -42,8 +42,15 @@ NUMERICS:
   rounding: the outputs and gradients stay within the BF16 noise of diffusers' block, which the block tests
   check. The bias gradients sum the same BF16 values as autograd's column sum, in another order.
 
+  An ``MXLinear`` QKV projection (``model.fuse_qkv_projections`` before the MX swap) keeps its own
+  forward, bias included, unless ``flux_qkv_bias_in_op`` is set: the processor then calls its
+  ``forward_no_bias`` (the MX GEMM without the bias add) and passes the bias to the op, as for plain
+  linears, so the separate bias pass and the autograd column sum of the bias gradient go. The bias is then
+  added to the GEMM's BF16 output inside the op, which is what the MX linear's own add computes.
+
 Settings (module config, ``primus_perf:`` section):
     flux_fused_qk_norm_rope: false    apply this patch
+    flux_qkv_bias_in_op: false        MX QKV projections: the op adds their biases (needs the above)
 """
 from __future__ import annotations
 
@@ -64,6 +71,10 @@ _HEAD_DIM = 128
 
 def is_enabled() -> bool:
     return options.flag(f"{_SECTION}.flux_fused_qk_norm_rope")
+
+
+def bias_in_op_enabled() -> bool:
+    return options.flag(f"{_SECTION}.flux_qkv_bias_in_op")
 
 
 def _norm_eps(norms) -> Optional[float]:
@@ -129,12 +140,14 @@ def install() -> bool:
     )
 
     PrimusFluxAttnProcessor.dit_qk_norm_rope = staticmethod(ops.dit_qk_norm_rope)
+    PrimusFluxAttnProcessor.qkv_bias_in_op = bias_in_op_enabled()
     FluxAttention._default_processor_cls = PrimusFluxAttnProcessor
     if PrimusFluxAttnProcessor not in FluxAttention._available_processors:
         FluxAttention._available_processors = [*FluxAttention._available_processors, PrimusFluxAttnProcessor]
     setattr(FluxAttention, _PATCHED_ATTR, True)
     logger.info(
         "[PrimusFluxQkNormRope] FLUX attention's q/k RMSNorm, stream concat and RoPE run as Primus-Turbo's "
-        "dit_qk_norm_rope (fused QKV projections only; the op adds the QKV biases and returns their gradients)."
+        "dit_qk_norm_rope (fused QKV projections only; the op adds the QKV biases and returns their gradients)%s.",
+        "; MX QKV projections run bias-free, the op adds their biases" if PrimusFluxAttnProcessor.qkv_bias_in_op else "",
     )
     return True

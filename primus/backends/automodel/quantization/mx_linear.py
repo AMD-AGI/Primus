@@ -74,7 +74,8 @@ class MXLinear(nn.Linear):
         # Replaced by the full module path when the swap builds the layer, so an error names it.
         self.layer_name = type(self).__name__
 
-    def forward(self, x):
+    def _gemm_2d(self, x):
+        """The MX GEMM of ``x`` against the weight, without the bias, as ``[tokens, out_features]``."""
         if x.dtype != torch.bfloat16 or self.weight.dtype != torch.bfloat16 or x.device != self.weight.device:
             raise ValueError(
                 f"{self.layer_name}: the MX linear needs BF16 operands on one device, got "
@@ -82,16 +83,24 @@ class MXLinear(nn.Linear):
             )
         from primus_turbo.pytorch.ops import gemm_fp8
 
-        leading_shape = x.shape[:-1]
         # The operation raises on a non-contiguous operand instead of copying it.
         x_2d = x.reshape(-1, self.in_features).contiguous()
-        out = gemm_fp8(
+        return gemm_fp8(
             x_2d, self.weight, trans_a=False, trans_b=True, out_dtype=torch.bfloat16, config=self.gemm_config
         )
+
+    def forward_no_bias(self, x):
+        """The forward without its bias add, for callers that fuse the bias into the op that follows (the
+        fused FLUX GELU, the q/k norm + RoPE op) and then own the bias and its gradient."""
+        out = self._gemm_2d(x)
+        return out.view(*x.shape[:-1], self.out_features)
+
+    def forward(self, x):
+        out = self._gemm_2d(x)
         if self.bias is not None:
             # Outside the low-precision GEMM, in the compute dtype.
             out = out + self.bias
-        return out.view(*leading_shape, self.out_features)
+        return out.view(*x.shape[:-1], self.out_features)
 
     def extra_repr(self):
         return f"{super().extra_repr()}, forward={self.settings.forward}, backward={self.settings.backward}"

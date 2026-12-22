@@ -275,3 +275,157 @@ def test_swapped_qkv_projections(block_cls, patches, calls, gen):
     assert patches.qk_norm_rope.install()
     _compare(_run(_installed_processor(block), BF16, *args), ref32, ref16)
     assert calls["dit_qk_norm_rope"] == 1
+
+
+# --- MX QKV projections with the bias in the q/k op (primus_perf.flux_qkv_bias_in_op) ----------------------
+#
+# MX linears cannot be compared with an FP32 block, since their GEMMs are quantized. The fused block is
+# compared with the unfused block of the same MX linears, whose GEMMs are identical, with the biases made
+# large so that a bias that is dropped or added twice shows. The tests run once per forward format in
+# MX_FORWARDS: an entry names the probe that says whether the installed Primus-Turbo and GPU support it,
+# the GEMM backend string and the settings it needs. The test counts the layer's calls of ``gemm_fp8``.
+
+
+def _mxfp8_gpu() -> bool:
+    """MXFP8 and MXFP4 run on gfx950 and newer, and the layer needs Primus-Turbo's ``gemm_fp8``."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        import primus_turbo.pytorch.ops  # noqa: F401
+
+        from primus.backends.automodel.quantization import _mx_common
+
+        _mx_common.require_turbo()
+        return torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx95")
+    except Exception:  # noqa: BLE001  (RuntimeError: Primus-Turbo without #800 and #826)
+        return False
+
+
+MX_FORWARDS = {
+    "mxfp8": {
+        "supported": _mxfp8_gpu,
+        "reason": "needs a gfx950 GPU and a Primus-Turbo with gemm_fp8 and its MXFP4 backward configuration",
+        "backend": "fp8:flydsl,fp4:flydsl",
+        "options": {},
+    },
+}
+
+MX_OUT_TOL, MX_GRAD_TOL = 2e-2, 5e-2
+
+
+@pytest.fixture
+def mx_env(request, set_option):
+    """The MX linear recipe of the forward format ``request.param`` with the library fixed, as the training
+    runs it. Yields the format's MX_FORWARDS entry; skips where the format is not supported."""
+    import os
+
+    entry = MX_FORWARDS[request.param]
+    if not (torch.cuda.is_available() and entry["supported"]()):
+        pytest.skip(entry["reason"])
+
+    import primus_turbo.common.envs as envs
+    from primus_turbo.pytorch.core.backend import GlobalBackendManager
+
+    set_option("primus_turbo.mx_forward", request.param)
+    for key, value in entry["options"].items():
+        set_option(f"primus_turbo.{key}", value)
+    names = ("PRIMUS_TURBO_GEMM_BACKEND", "PRIMUS_TURBO_AUTO_TUNE", "PRIMUS_TURBO_STRICT_DISPATCH")
+    saved = {n: os.environ.get(n) for n in names}
+    for n, v in zip(names, (entry["backend"], "0", "1")):
+        envs.set_env(n, v)
+    GlobalBackendManager.reset()
+    yield entry
+    for n, v in saved.items():
+        envs.set_env(n, v)
+    GlobalBackendManager.reset()
+
+
+requires_mx_forward = pytest.mark.parametrize("mx_env", list(MX_FORWARDS), indirect=True)
+
+
+def _mx_qkv_block(cls):
+    """``_block(cls)`` in BF16 with the QKV projections replaced by ``MXLinear`` modules of the same
+    weights, and large biases on them. Returns the block and the number of projections swapped."""
+    from primus.backends.automodel.quantization.mx_linear import MXLinear
+
+    block = _block(cls).to(BF16)
+    swapped = 0
+    for name in ("to_qkv", "to_added_qkv"):
+        linear = getattr(block.attn, name, None)
+        if linear is None:
+            continue
+        mx = MXLinear(linear.in_features, linear.out_features, bias=True, device=DEV, dtype=BF16)
+        mx.load_state_dict(linear.state_dict())
+        with torch.no_grad():
+            mx.bias.normal_(0.0, 0.5)
+        setattr(block.attn, name, mx)
+        swapped += 1
+    return block, swapped
+
+
+def _compare_mx(got, ref):
+    for i, (g, r) in enumerate(zip(got[0], ref[0])):
+        assert _rel(g, r) <= MX_OUT_TOL, f"output {i}: {_rel(g, r):.2e}"
+    for name, g, r in zip(("hidden_states", "encoder_hidden_states", "temb"), got[1], ref[1]):
+        assert _rel(g, r) <= MX_GRAD_TOL, f"{name}.grad: {_rel(g, r):.2e}"
+    assert got[2].keys() == ref[2].keys()
+    for name, g in got[2].items():
+        assert _rel(g, ref[2][name]) <= MX_GRAD_TOL, f"{name}.grad: {_rel(g, ref[2][name]):.2e}"
+
+
+@requires_mx_forward
+def test_mx_linear_forward_no_bias_plus_the_bias_is_forward(mx_env, gen):
+    """The GEMM without its bias add, plus the bias, is the layer's forward: what the q/k op takes over."""
+    from primus.backends.automodel.quantization.mx_linear import MXLinear
+
+    mx = MXLinear(C, 3 * C, bias=True, device=DEV, dtype=BF16)
+    with torch.no_grad():
+        mx.bias.normal_(0.0, 0.5)
+    x = _randn(B, 256, C, gen=gen)
+    with torch.no_grad():
+        assert torch.equal(mx.forward_no_bias(x) + mx.bias, mx(x))
+
+
+@requires_mx_forward
+@pytest.mark.parametrize("bias_in_op", [False, True])
+@pytest.mark.parametrize("block_cls", ["FluxSingleTransformerBlock", "FluxTransformerBlock"])
+def test_mx_qkv_projections_with_the_bias_in_the_op(
+    block_cls, bias_in_op, patches, calls, mx_env, set_option, monkeypatch, gen
+):
+    """MX QKV projections with ``flux_qkv_bias_in_op`` off (each runs its own forward, bias included) and on
+    (the GEMMs run without the bias and the q/k op adds it and returns its gradient): outputs, input
+    gradients and every parameter gradient, the bias gradients among them, match the unfused block of the
+    same MX linears."""
+    import primus_turbo.pytorch.ops as turbo_ops
+
+    from primus.backends.automodel.models.flux.attn_processor import (
+        PrimusFluxAttnProcessor,
+    )
+    from primus.backends.automodel.quantization.mx_linear import MXLinear
+
+    block, swapped = _mx_qkv_block(getattr(transformer_flux, block_cls))
+    args = _inputs(256, gen)
+    ref = _run(block, BF16, *args)
+
+    seen = {"gemm_fp8": 0, "no_bias": 0}
+
+    def counted_gemm(*a, _real=turbo_ops.gemm_fp8, **k):
+        seen["gemm_fp8"] += 1
+        return _real(*a, **k)
+
+    def counted_no_bias(self, x, _real=MXLinear.forward_no_bias):
+        seen["no_bias"] += 1
+        return _real(self, x)
+
+    monkeypatch.setattr(turbo_ops, "gemm_fp8", counted_gemm)
+    monkeypatch.setattr(MXLinear, "forward_no_bias", counted_no_bias)
+    # install() sets the class attribute from the key; restore it afterwards.
+    monkeypatch.setattr(PrimusFluxAttnProcessor, "qkv_bias_in_op", PrimusFluxAttnProcessor.qkv_bias_in_op)
+    set_option("primus_perf.flux_qkv_bias_in_op", bias_in_op)
+    assert patches.qk_norm_rope.install()
+    assert PrimusFluxAttnProcessor.qkv_bias_in_op is bias_in_op
+    _compare_mx(_run(_installed_processor(block), BF16, *args), ref)
+    assert calls["dit_qk_norm_rope"] == 1
+    # One GEMM per projection either way; the bias-free forward runs only with the key on.
+    assert seen["gemm_fp8"] == swapped
+    assert seen["no_bias"] == (swapped if bias_in_op else 0)
