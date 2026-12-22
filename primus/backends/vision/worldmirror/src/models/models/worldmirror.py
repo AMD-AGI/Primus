@@ -266,12 +266,7 @@ class WorldMirror(nn.Module, PyTorchModelHubMixin):
             depth_h, depth_w = views["depthmap"].shape[-2:]
             depths = views["depthmap"]
             if depth_h != h or depth_w != w:  # Check if depth dimensions match target resolution
-                try:
-                    depths = F.interpolate(depths, size=(h, w), mode="bilinear", align_corners=False)
-                except:
-                    import pdb
-
-                    pdb.set_trace()
+                depths = F.interpolate(depths, size=(h, w), mode="bilinear", align_corners=False)
             depths = normalize_depth(depths)  # Shape: [B, S, H, W]
 
         # Extract ray directions

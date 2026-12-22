@@ -93,7 +93,8 @@ These arguments affect the internal architecture or layer implementations. They 
 | `moe_router_force_load_balancing`   | `false`       | Force token redistribution in MoE to achieve load balance across experts. | `megatron.core.transformer.moe.router.TopKRouter`                                                                                                                                                                                                                                                                               | Use to debug MoE imbalance issues.          |
 | `use_deprecated_20241209_moe_layer` | `false`       | Enable legacy MoE implementation for debugging/perf comparison.           | `megatron.core.transformer.moe.moe_layer.MoELayer`, `megatron.core.transformer.moe.moe_layer.MoESubmodules`, `megatron.core.transformer.moe.experts.GroupedMLP`, `megatron.core.transformer.moe.experts.SequentialMLP`, `megatron.core.transformer.moe.experts.TEGroupedMLP`, `megatron.core.transformer.moe.router.TopKRouter` | Deprecated, used for internal testing only. |
 | `moe_permute_fusion`   | `false`       | Permutation and unpermutation fusion. | `megatron.core.extensions.transformer_engine`, `megatron.core.transformer.moe.moe_utils`                                                                                                                                                                                                                                                                               | Fuse permutation and unpermutation in moe layer.         |
-| `moe_token_dedup`   | `false`       | One All-to-All row per unique (token, destination EP rank) in the all-to-all MoE dispatcher (ROCm/Megatron-LM PR #165 port). See [MoE token dedup](../features/moe_token_dedup.md). | `megatron.core.transformer.moe.moe_layer.MoEAlltoAllTokenDispatcher`, `megatron.core.transformer.moe.experts.TEGroupedMLP`, `megatron.core.transformer.moe.experts.SequentialMLP`
+| `moe_token_dedup`   | `false`       | One All-to-All row per unique (token, destination EP rank) in the all-to-all MoE dispatcher (ROCm/Megatron-LM PR #165 port). See [MoE token dedup and expert placement](../features/moe_token_dedup_expert_placement.md). | `megatron.core.transformer.moe.moe_layer.MoEAlltoAllTokenDispatcher`, `megatron.core.transformer.moe.experts.TEGroupedMLP`, `megatron.core.transformer.moe.experts.SequentialMLP`
+| `moe_expert_placement`   | `null`       | Path to a co-activation expert placement JSON that reorders which global expert lives on which EP rank (ROCm/Megatron-LM PR #166 port); built from a `CMOE_CAPTURE=1` route capture with `tools/moe_expert_placement/build_expert_placement.py`. | `megatron.core.transformer.moe.moe_layer.BaseMoELayer`, `megatron.core.transformer.moe.moe_layer.MoELayer`, `megatron.core.transformer.moe.experts.TEGroupedMLP.sharded_state_dict`, `megatron.core.transformer.moe.experts.SequentialMLP.sharded_state_dict`, `megatron.core.extensions.transformer_engine.TEGroupedLinear._sharded_state_dict_grouped`, `megatron.training.checkpointing.load_checkpoint`, `megatron.core.models.gpt.gpt_model.GPTModel.forward`, `megatron.core.transformer.moe.router.TopKRouter.forward`
 | `moe_use_fused_router_with_aux_score`   | `false`       | Fused router topk and calculation of moe aux loss score. Need Primus turbo backend | `megatron.core.transformer.moe.router.TopKRouter`                                                                                                                                                                                                                                                                               | Used to reduce launch overhead of the small kernels in router.         |
 
 ### 3. Primus-Turbo related options
@@ -126,7 +127,7 @@ TorchTitan integration uses the same Primus configuration surface (CLI flags + Y
 
 ## JAX MaxText patch notes
 
-Primus integrates JAX MaxText as a backend for running LLaMA and related transformer models on AMD GPUs. The MaxText configuration surface (YAML + CLI) is used as-is, plus the ROCm `release/v26.10` additions below, which Primus layers onto any ROCm/maxtext `rocm-main` checkout as patches instead of requiring a forked MaxText.
+Primus integrates JAX MaxText as a backend for running LLaMA and related transformer models on AMD GPUs. The MaxText configuration surface (YAML + CLI) is used as-is, plus the ROCm `release/v26.11` additions below, which Primus layers onto any ROCm/maxtext `rocm-main` checkout as patches instead of requiring a forked MaxText.
 
 Use this section together with:
 
@@ -145,9 +146,9 @@ Use this section together with:
   - Mixtral-8x7B
   - Grok1
 
-### ROCm/maxtext release/v26.10 patches
+### ROCm/maxtext release/v26.11 patches
 
-The commits `38d321cff`..`2fb48f50e` of [ROCm/maxtext `release/v26.10`](https://github.com/ROCm/maxtext/commits/release/v26.10) are carried as Primus patches on top of `third_party/maxtext`, which pins an unmodified ROCm/maxtext `rocm-main` commit (`57de8f3d7`), so it trains the same way as `release/v26.10`. The patches apply to whichever MaxText Primus loads: the checkout in `MAXTEXT_PATH` when that is set (the `rocm/jax-training` images export it, pointing at their own MaxText), otherwise `third_party/maxtext`. All patches run in the `setup` phase. Each one first checks whether the installed MaxText already contains its change and skips if so (a no-op on `release/v26.10` itself). Source-rewrite patches match exact anchors in MaxText. If an anchor is missing or ambiguous, `MaxTextPretrainTrainer.init()` raises before training starts instead of training without the change.
+The commits `38d321cff`..`2fb48f50e` of [ROCm/maxtext `release/v26.11`](https://github.com/ROCm/maxtext/commits/release/v26.11) are carried as Primus patches on top of `third_party/maxtext`, which pins an unmodified ROCm/maxtext `rocm-main` commit (`57de8f3d7`), so it trains the same way as `release/v26.11`. The patches apply to whichever MaxText Primus loads: the checkout in `MAXTEXT_PATH` when that is set (the `rocm/jax-training` images export it, pointing at their own MaxText), otherwise `third_party/maxtext`. All patches run in the `setup` phase. Each one first checks whether the installed MaxText already contains its change and skips if so (a no-op on `release/v26.11` itself). Source-rewrite patches match exact anchors in MaxText. If an anchor is missing or ambiguous, `MaxTextPretrainTrainer.init()` raises before training starts instead of training without the change.
 
 New config keys (set them like any other MaxText key):
 
@@ -174,8 +175,9 @@ Always-on behavior (no flag; leave the patch id out of `PRIMUS_PATCHES` to disab
 | `maxtext.train.sync_each_step` | `jax.block_until_ready` on the train state after every step. | `maxtext.trainers.pre_train.train.training_loop_iteration` |
 | `maxtext.train.device_info` | Logs every device and writes `<base_output_directory>/device_info.json`. | `maxtext.utils.max_utils.print_system_information`, `maxtext.trainers.pre_train.train.initialize` |
 | `maxtext.moe.routing_maps_remat` | Saves the router top-k ids (`moe_routing_maps`) across remat in the `minimal*` policies. | `maxtext.layers.moe.RoutedMoE.get_topk`, `maxtext.layers.nnx_decoders.NNXDecoder.minimal_policy` |
-| `maxtext.attention.synthetic_causal_mask` | `dataset_type: synthetic` uses a causal mask instead of building the S x S mask in TE attention. | `maxtext.layers.attention_op.AttentionOp.cudnn_flash_attention` |
-| `maxtext.attention.packed_unfused_dense_mask` | Packed real data with a `head_dim` TE's fused attention does not support (over 256, e.g. Gemma4's global layers) builds the dense causal segment mask TE's unfused fallback needs, instead of the THD sequence descriptor it rejects. | `maxtext.layers.attention_op.AttentionOp.cudnn_flash_attention` |
+| `maxtext.attention.synthetic_causal_mask` | `dataset_type: synthetic` with `packing: false` uses a causal mask instead of building the S x S mask in TE attention. Packed synthetic batches hold several segments per row, so they are left to the THD branch. | `maxtext.layers.attention_op.AttentionOp.cudnn_flash_attention` |
+| `maxtext.attention.packed_synthetic_thd` | Packed synthetic data takes TE's THD branch like packed real data. Upstream keeps it off THD (`dataset_type != "synthetic"`, from when synthetic data was single-segment), which sends it to the dense-mask branch, where TE fused attention keeps only the first segment of each row. | `maxtext.layers.attention_op.AttentionOp.cudnn_flash_attention` |
+| `maxtext.attention.packed_unfused_dense_mask` | Packed data with a `head_dim` TE's fused attention does not support (over 256, e.g. Gemma4's global layers) builds the dense causal segment mask TE's unfused fallback needs, instead of the THD sequence descriptor it rejects. | `maxtext.layers.attention_op.AttentionOp.cudnn_flash_attention` |
 | `maxtext.models.query_pre_attn_scalar` | `query_pre_attn_scalar=head_dim**-0.5` in the Gemma, Gemma2, Llama2, Mistral and Mixtral decoder layers. | `maxtext.models.{gemma,gemma2,llama2,mistral,mixtral}.*DecoderLayer.__init__` |
 | `maxtext.lora.set_mesh_unbox` | Unboxes restored LoRA params under `jax.set_mesh(mesh)` (flax 0.12.2). | `maxtext.utils.lora_utils.setup_initial_lora_state` |
 
@@ -185,12 +187,13 @@ Patch registry. Every MaxText setup patch, the ROCm/maxtext commits it replaces,
 | -------- | ------------------- | -------- | -------- | ----------- |
 | `maxtext.config.primus_fields` | `38d321cff`, `6d3eab29e`, `a1efcbc98`..`2fb48f50e` | Config keys for the patches below | No | Each key goes with the patch that reads it |
 | `maxtext.moe.turbo_grouped_gemm` | `a1efcbc98`, `5f0be4640`, `6ef3e66f5`, `84734f14b`, `11628c4a8`, `2780b6c92`, `e1bd9de00`, `8eec68a4a`, `262f6e873`, `2fb48f50e` | AMD feature | No | Permanent |
-| `maxtext.moe.turbo_deepep` | idea of `1c5729088` (`feature/primus-turbo-gmm-deepep-integration`, not in `release/v26.10`), rewritten for `route()`/`_moe_body()` | AMD feature | No | Permanent |
+| `maxtext.moe.turbo_deepep` | idea of `1c5729088` (`feature/primus-turbo-gmm-deepep-integration`, not in `release/v26.11`), rewritten for `route()`/`_moe_body()` | AMD feature | No | Permanent |
 | `maxtext.moe.expert_balance` | `38d321cff` | Benchmark policy | No | Permanent |
 | `maxtext.remat.extra_saved_names` | Primus | AMD feature | No | Permanent |
 | `maxtext.train.sync_each_step` | `8d1d43c03` | Benchmark policy | No | Permanent |
 | `maxtext.train.device_info` | `1c275c1e2` | Ops policy | No | Permanent |
 | `maxtext.attention.synthetic_causal_mask` | `0aaedc18c` | Benchmark policy | No | Permanent |
+| `maxtext.attention.packed_synthetic_thd` | Primus | General fix | No | MaxText has the change |
 | `maxtext.attention.packed_unfused_dense_mask` | Primus | General fix | No | MaxText/TE handle packed data on the unfused path |
 | `maxtext.train.sync_before_loop` | `dd8204b2d` | General fix | No | MaxText has the change |
 | `maxtext.distributed.heartbeat_timeout` | `6d3eab29e` | General fix | No | MaxText has the change |

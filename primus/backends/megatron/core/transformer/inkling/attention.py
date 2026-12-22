@@ -78,6 +78,23 @@ __all__ = [
 _FLEX = None
 _BLOCK_MASKS = {}
 
+# On ROCm, Triton's AMD backend fails in ``make_ttgir`` ("PassManager::run
+# failed") on the default bf16 tiling/pipelining of Inductor's FlexAttention
+# backward template with this score_mod/mask_mod. Use small, unpipelined tiles
+# (they divide the 128 block-mask size) so the kernel compiles.
+_ROCM_FLEX_KERNEL_OPTIONS = {
+    "BLOCK_M1": 32,
+    "BLOCK_N1": 32,
+    "BLOCK_M2": 32,
+    "BLOCK_N2": 32,
+    "num_warps": 4,
+    "num_stages": 1,
+}
+
+
+def _flex_kernel_options():
+    return dict(_ROCM_FLEX_KERNEL_OPTIONS) if torch.version.hip is not None else None
+
 
 def _compiled_flex_attention():
     global _FLEX
@@ -209,6 +226,9 @@ class InklingCoreAttention(MegatronModule):
         s, b, h, d = query.shape
         g = key.shape[2]
         q, rel_logits = self._rel_logits_and_query(query, rel_states, rel_proj)
+        # The bias is added to fp32 scores anyway; keep the captured buffer (and
+        # its gradient accumulation in the backward kernel) in fp32.
+        rel_logits = rel_logits.float()
         rel_extent = self.rel_extent
 
         # The bias gradient is a band of the score gradient: computed by its own
@@ -228,6 +248,7 @@ class InklingCoreAttention(MegatronModule):
             block_mask=_inkling_block_mask(s, b, self.window, query.device, attention_mask),
             scale=self.softmax_scale,
             enable_gqa=h != g,
+            kernel_options=_flex_kernel_options(),
         )
         if split_grad:
             if AuxRequest is not None:

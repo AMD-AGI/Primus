@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # env.sh — Primus venv environment (Python 3.12, ROCm via pip rocm-sdk-devel)
-# Derived from .github/workflows/docker-release/Dockerfile.primus-v26.10
+# Derived from .github/workflows/docker-release/Dockerfile.primus-v26.11
 #
 # Source this both during the build (setup.sh does it) and every time you
 # want to USE the environment:   source env.sh
@@ -181,6 +181,10 @@ fi
 if [ -n "${_ROCM_SDK:-}" ]; then
     export ROCM_PATH="$_ROCM_SDK"
     export ROCM_HOME="$_ROCM_SDK"   # Primus uses ROCM_HOME; set both
+    # hipcub in this ROCm requires libhipcxx, which rocm-sdk-devel ships under
+    # include/hipccl but not on the default include path (Primus-Turbo's
+    # moe_permute.hip fails with "libhipcxx could not be found"). Set as the image does.
+    export CPLUS_INCLUDE_PATH="$ROCM_PATH/include/hipccl"
     export HIP_PLATFORM=amd
     export HIP_PATH="$ROCM_PATH"
     export HIP_CLANG_PATH="$ROCM_PATH/llvm/bin"

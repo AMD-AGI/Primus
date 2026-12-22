@@ -44,6 +44,9 @@ def create_sft_datasets_provider() -> Callable:
 
         args = get_args()
         tokenizer = get_tokenizer()
+        from primus.backends.megatron.sft.forward_step import check_loss_average
+
+        log_rank_0(f"SFT loss average: {check_loss_average(args)}")
 
         dataset_name = getattr(args, "sft_dataset_name", "tatsu-lab/alpaca")
         conversation_format = getattr(args, "sft_conversation_format", "alpaca")
@@ -76,6 +79,27 @@ def create_sft_datasets_provider() -> Callable:
                 "each supervised segment will be wrapped with an inline BOS + trailing "
                 "EOS to mirror NeMo Megatron-Bridge's packed parquet. Iter-1 loss will "
                 "rise from ~0.15 to ~4.3 because the inline BOS is OOD for Llama-2."
+            )
+
+        if conversation_format == "image_qa":
+            from primus.backends.megatron.sft.image_qa_dataset import (
+                build_image_qa_datasets,
+            )
+
+            if enable_packed_sequences:
+                raise ValueError("sft_conversation_format: image_qa does not support enable_packed_sequences")
+            return build_image_qa_datasets(
+                dataset_name=dataset_name,
+                processor_path=getattr(args, "sft_image_processor_path", None)
+                or getattr(args, "tokenizer_model", None),
+                max_seq_length=args.seq_length,
+                train_val_test_num_samples=train_val_test_num_samples,
+                max_image_patches=int(getattr(args, "sft_max_image_patches", 16384) or 16384),
+                valid_dataset_name=getattr(args, "sft_valid_dataset_name", None),
+                chat_template_kwargs=getattr(args, "sft_chat_template_kwargs", None),
+                shuffle_seed=getattr(args, "seed", None),
+                max_image_tokens=getattr(args, "sft_image_max_tokens", None),
+                question_suffix=getattr(args, "sft_image_qa_question_suffix", None) or "",
             )
 
         return build_train_valid_test_datasets(
