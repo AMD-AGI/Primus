@@ -159,8 +159,16 @@ def registered_names() -> List[str]:
 
 
 def declared_capabilities(caps: Capabilities) -> List[str]:
-    """Names of the capabilities ``caps`` sets (every ``Capabilities`` field, so new fields show up here)."""
-    return [f.name for f in dataclasses.fields(caps) if getattr(caps, f.name)]
+    """Names of the capabilities ``caps`` sets (every ``Capabilities`` field, so new fields show up here).
+
+    ``ep_routers`` has a non-empty default, so it counts only for a model that declares ``ep``
+    (the support matrix does the same).
+    """
+    return [
+        f.name
+        for f in dataclasses.fields(caps)
+        if getattr(caps, f.name) and (f.name != "ep_routers" or caps.ep)
+    ]
 
 
 def _require_declared(primus_cls: type) -> None:
