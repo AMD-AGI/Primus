@@ -157,6 +157,7 @@ models:
 | `lr_wsd_decay_iters` | `null` | WSD decay window in iterations. |
 | `head_lr_mult` | `1.0` | LR multiplier for attention/head modules when supported. |
 | `weight_decay` | `0.01` (`0.0` in `pre_trainer.yaml`) | AdamW / L2-style weight decay. |
+| `reference_weight_decay` | `false` | *Primus:* apply weight decay to every parameter, as the MLPerf Flux reference's single AdamW group does. Megatron's standard optimizer overrides set `wd_mult = 0` for biases and 1-D parameters (for Flux: the linear, AdaLN-modulation and embedder biases and the QK-norm weights); this drops that skip and keeps every other override, such as `decoupled_lr`. `false` keeps Megatron's skip. No effect with the FSDP2 custom optimizers (`use_fsdp2_fp32_param_optimizer`, `use_fsdp2_bf16_master_weight_optimizer`): they do not read these overrides and, without a no-decay condition, already decay every parameter. |
 | `start_weight_decay` | `null` | Starting weight decay for schedules. |
 | `end_weight_decay` | `null` | Ending weight decay for schedules. |
 | `weight_decay_incr_style` | `constant` | How weight decay changes between start/end. |

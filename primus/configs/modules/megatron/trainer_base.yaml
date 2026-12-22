@@ -91,6 +91,12 @@ lr_wsd_decay_samples: null
 lr_wsd_decay_iters: null
 head_lr_mult: 1.0
 weight_decay: 0.01
+# MLPerf Flux reference weight decay (Primus patch): decay every parameter, as the reference's
+# single AdamW group does. Megatron's standard overrides skip biases and 1-D parameters (for
+# Flux: the linear, AdaLN-modulation and embedder biases and the QK-norm weights); this drops
+# that skip and keeps every other override (e.g. decoupled_lr). False keeps Megatron's skip.
+# No effect with the FSDP2 custom optimizers, which do not read those overrides.
+reference_weight_decay: false
 start_weight_decay: null
 end_weight_decay: null
 weight_decay_incr_style: constant
