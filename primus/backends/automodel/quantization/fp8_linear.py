@@ -47,8 +47,6 @@ Settings (module config, ``primus_turbo:`` section):
                                       _fp8_linear_traceable.py, no graph break, native GEMM layouts;
                                       mx_blockwise: _mx_linear_traceable.py)
   fp8_linear_mx_backward: mxfp8       traceable mx_blockwise only: mxfp8 | mxfp4, the backward GEMMs' format
-  fp8_linear_mx_chunk: auto           traceable mx_blockwise only: auto | quantize | gemm | off, row slices
-                                      that keep MX operands under 2^30 elements (see _mx_linear_traceable.py)
   fp8_linear_mx_backend: flydsl       traceable mx_blockwise only: the MXFP8 GEMMs' default Primus-Turbo backend
   fp8_linear_dgrad_layout: nn         traceable tensorwise only: nn | nt (input-gradient GEMM layout)
   fp8_linear_bf16_names: ""           regular expression: linears whose name inside the transformer it
@@ -177,7 +175,6 @@ TRACEABLE_ONLY_SETTINGS = {
 # Settings of the traceable MX linear (``_mx_linear_traceable``), and their defaults.
 MX_ONLY_SETTINGS = {
     "fp8_linear_mx_backward": "mxfp8",
-    "fp8_linear_mx_chunk": "auto",
     "fp8_linear_mx_backend": "flydsl",
 }
 
@@ -416,9 +413,8 @@ def _replace_linears_mx(module, module_name: str, cfg) -> int:
             "settings (the GEMM backend is fp8_linear_mx_backend); got "
             + ", ".join(f"primus_turbo.{key}" for key in refused)
         )
-    chunk = options.string("primus_turbo.fp8_linear_mx_chunk", "auto").lower()
     backward = options.string("primus_turbo.fp8_linear_mx_backward", "mxfp8").lower()
-    check_settings(chunk, backward)  # here as well, so a bad value raises even when no linear is swapped
+    check_settings(backward)  # here as well, so a bad value raises even when no linear is swapped
     backend_name = options.string("primus_turbo.fp8_linear_mx_backend", "flydsl").lower()
     try:
         backend = _fp8_delayed_scaling.gemm_backend_id(backend_name)
@@ -435,7 +431,6 @@ def _replace_linears_mx(module, module_name: str, cfg) -> int:
             bias=linear.bias is not None,
             fp8_format=cfg.format,
             gemm_backend=backend,
-            chunk=chunk,
             backward=backward,
             device=linear.weight.device,
             dtype=linear.weight.dtype,
@@ -451,14 +446,13 @@ def _replace_linears_mx(module, module_name: str, cfg) -> int:
     )
     logger.info(
         "%s replaced %d torch.nn.Linear with TraceableMXLinear in %s; skipped=%d (format=%s, backward=%s, "
-        "chunk=%s, backend=%s)",
+        "backend=%s)",
         _LOG_PREFIX,
         converted,
         module_name,
         skipped,
         getattr(cfg.format, "name", cfg.format),
         backward,
-        chunk,
         backend_name,
     )
     return converted

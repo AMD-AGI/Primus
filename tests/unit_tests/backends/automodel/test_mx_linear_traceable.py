@@ -3,44 +3,15 @@
 #
 # See LICENSE for license information.
 ###############################################################################
-"""TraceableMXLinear (``fp8_linear_impl: traceable`` with mx_blockwise): slicing arithmetic and the settings checks on
-CPU; on an MXFP8 GPU, bytes against Primus-Turbo's Float8Linear MX path, sliced against unsliced (also with the MXFP4
-backward), one compiled graph, and the MXFP4 backward."""
+"""TraceableMXLinear (``fp8_linear_impl: traceable`` with mx_blockwise): the settings checks on CPU; on an MXFP8 GPU,
+bytes against Primus-Turbo's Float8Linear MX path, one compiled graph, the MXFP4 backward, and one quantize call past
+2^30 elements."""
 import pytest
 import torch
 
 from primus.backends.automodel.quantization import _mx_linear_traceable as mx
 
-LIMIT = mx.LIMIT
-
-
-@pytest.mark.parametrize(
-    "m, width, mode, expect_sliced",
-    [
-        (4096, 4096, "auto", False),
-        (65536, 16256, "auto", False),  # just under 2^30
-        (65536, 16384, "auto", True),  # exactly 2^30: already sliced
-        (65536, 32768, "auto", True),
-        (65536, 16300, "auto", True),  # padded to 16384 columns: 2^30
-        (4096, 4096, "quantize", False),  # one slice of 2^29 elements already covers every row
-        (65536, 16256, "quantize", True),  # under the limit, but forced: two slices
-        (65536, 16256, "gemm", True),
-        (65536, 32768, "off", False),
-        (100, 32768, "quantize", False),  # one tile: nothing to slice
-    ],
-)
-def test_slice_rows(m, width, mode, expect_sliced):
-    rows = mx.slice_rows(m, width, mode)
-    assert bool(rows) == expect_sliced
-    if rows:
-        assert rows % mx.TILE == 0
-        assert rows * mx._ceil(width, mx.TILE) <= LIMIT // 2
-        assert rows < m
-
-
 def test_settings_validated():
-    with pytest.raises(ValueError, match="fp8_linear_mx_chunk"):
-        mx.TraceableMXLinear(64, 64, fp8_format=None, gemm_backend=0, chunk="sometimes")
     with pytest.raises(ValueError, match="fp8_linear_mx_backward"):
         mx.TraceableMXLinear(64, 64, fp8_format=None, gemm_backend=0, backward="mxfp2")
     with pytest.raises(ValueError, match="divisible by 32"):
@@ -63,7 +34,7 @@ _OK, _WHY = _mx_gpu()
 gpu = pytest.mark.skipif(not _OK, reason=f"needs an MXFP8 GPU and Primus-Turbo: {_WHY}")
 
 
-def _pair(k, n, chunk="off"):
+def _pair(k, n):
     from primus_turbo.pytorch.core.backend import BackendType
     from primus_turbo.pytorch.core.low_precision import (
         MXFP8_BLOCK_SIZE,
@@ -83,7 +54,7 @@ def _pair(k, n, chunk="off"):
     kw = dict(device="cuda", dtype=torch.bfloat16)
     ref = Float8Linear(k, n, bias=True, config=cfg, **kw)
     ours = mx.TraceableMXLinear(
-        k, n, bias=True, fp8_format=Format.E4M3, gemm_backend=BackendType.FLYDSL.value, chunk=chunk, **kw
+        k, n, bias=True, fp8_format=Format.E4M3, gemm_backend=BackendType.FLYDSL.value, **kw
     )
     with torch.no_grad():
         ours.weight.copy_(ref.weight)
@@ -108,50 +79,6 @@ def test_matches_float8linear_mx(m, k, n):
     a, b = _run(ref, x, g), _run(ours, x, g)
     for name, u, v in zip(("out", "grad x", "grad w", "grad bias"), a, b):
         assert torch.equal(u, v), f"{name} differs: {(u.float() - v.float()).abs().max()}"
-
-
-@gpu
-def test_quantize_slices_identical():
-    torch.manual_seed(1)
-    m, k, n = (
-        1280,
-        1024,
-        512,
-    )  # 10 tiles of rows; quantize mode slices 2^29 / 1024 rows -> forced small slices below
-    _, whole = _pair(k, n, chunk="off")
-    _, sliced = _pair(k, n, chunk="quantize")
-    sliced.load_state_dict(whole.state_dict())
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    g = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
-    rows = 256
-    orig = mx.slice_rows
-    mx.slice_rows = lambda mm, w, mode: 0 if mode == "off" else rows
-    try:
-        a, b = _run(whole, x, g), _run(sliced, x, g)
-    finally:
-        mx.slice_rows = orig
-    for name, u, v in zip(("out", "grad x", "grad w", "grad bias"), a, b):
-        assert torch.equal(u, v), f"{name} differs with sliced quantize"
-
-
-@gpu
-def test_gemm_slices_close():
-    torch.manual_seed(2)
-    m, k, n = 1280, 1024, 512
-    _, whole = _pair(k, n, chunk="off")
-    _, sliced = _pair(k, n, chunk="gemm")
-    sliced.load_state_dict(whole.state_dict())
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    g = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
-    orig = mx.slice_rows
-    mx.slice_rows = lambda mm, w, mode: 0 if mode == "off" else 256
-    try:
-        a, b = _run(whole, x, g), _run(sliced, x, g)
-    finally:
-        mx.slice_rows = orig
-    assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])  # independent output rows: same bytes
-    rel = ((a[2].float() - b[2].float()).norm() / a[2].float().norm()).item()
-    assert rel < 1e-2, rel  # the weight gradient is summed over slices in fp32: rounding only
 
 
 @gpu
@@ -210,57 +137,12 @@ def test_mxfp4_backward():
         assert rel < 0.25, f"{name}: relative error {rel:.3f} against bf16"
 
 
-@gpu
-def test_mxfp4_forward_quantize_is_sliced():
-    """With the MXFP4 backward, the forward's MXFP8 quantize follows fp8_linear_mx_chunk too: sliced output bytes equal
-    unsliced ones."""
-    from primus_turbo.pytorch.core.low_precision import check_mxfp4_support
-
-    ok, why = check_mxfp4_support()
-    if not ok:
-        pytest.skip(why)
-    torch.manual_seed(5)
-    m, k, n = 1280, 1024, 512
-    _, ref = _pair(k, n)
-    lins = []
-    for chunk in ("off", "quantize"):
-        lin = mx.TraceableMXLinear(
-            k,
-            n,
-            bias=True,
-            fp8_format=ref.fp8_format,
-            gemm_backend=ref._backend,
-            chunk=chunk,
-            backward="mxfp4",
-            device="cuda",
-            dtype=torch.bfloat16,
-        )
-        lin.load_state_dict(ref.state_dict())
-        lins.append(lin)
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    calls = []
-    orig = mx.slice_rows
-
-    def rows(mm, w, mode):
-        calls.append(mode)
-        return 0 if mode == "off" else 256
-
-    mx.slice_rows = rows
-    try:
-        with torch.no_grad():
-            whole, sliced = lins[0](x), lins[1](x)
-    finally:
-        mx.slice_rows = orig
-    assert calls == ["off", "quantize"]
-    assert torch.equal(whole, sliced)
-
-
-def test_the_mx_swap_rejects_an_unknown_chunk_mode_before_swapping(monkeypatch, set_option):
+def test_the_mx_swap_rejects_an_unknown_backward_format_before_swapping(monkeypatch, set_option):
     from primus.backends.automodel.quantization import fp8_linear
 
     _stub_turbo_modules(monkeypatch)
-    set_option("primus_turbo.fp8_linear_mx_chunk", "sometimes")
-    with pytest.raises(ValueError, match="fp8_linear_mx_chunk"):
+    set_option("primus_turbo.fp8_linear_mx_backward", "mxfp2")
+    with pytest.raises(ValueError, match="fp8_linear_mx_backward"):
         fp8_linear._replace_linears_mx(torch.nn.Module(), "transformer", cfg=None)
 
 
@@ -347,7 +229,6 @@ def test_the_mx_swap_rejects_every_tensorwise_only_setting(monkeypatch, set_opti
     "key, value",
     [
         ("fp8_linear_mx_backward", "mxfp4"),
-        ("fp8_linear_mx_chunk", "off"),
         ("fp8_linear_mx_backend", "hipblaslt"),
     ],
 )
@@ -376,27 +257,22 @@ def test_unused_mx_settings_are_reported(set_option, caplog):
 
 
 @gpu
-def test_the_large_input_slicing_is_still_needed():
-    """Canary for ``fp8_linear_mx_chunk``: the row slicing exists only because Primus-Turbo's MXFP8 dual-cast quantize
-    gives wrong results once its input has 2^30 elements or more (fixed by AMD-AGI/Primus-Turbo#763). While the pinned
-    Primus-Turbo has the fault, one call on such a tensor differs from the sliced quantize and this test passes. When it
-    starts failing, the pinned Primus-Turbo quantizes such tensors correctly: remove ``fp8_linear_mx_chunk`` and the
-    slicing (``slice_rows``, the ``rows`` arguments of the quantize and GEMM ops), and this test with them."""
+def test_a_quantize_past_2_30_elements_matches_its_halves():
+    """One MXFP8 dual quantize of a tensor with more than 2^30 elements gives the bytes of quantizing its two halves
+    (whole 128-row tiles) and concatenating them. Primus-Turbo's dual-cast quantize was wrong past 2^30 elements until
+    AMD-AGI/Primus-Turbo#763, and this linear quantizes such tensors in one call."""
     m, k = 133120, 8192  # 1040 tiles of 128 rows: a little over 2^30 elements, so elements past 2^30 are read
-    assert m * k > LIMIT
+    assert m * k > 2**30
     free, _ = torch.cuda.mem_get_info()
     if free < 12 * 2**30:
         pytest.skip("needs about 12 GiB of free GPU memory")
     torch.manual_seed(5)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    whole = mx._quantize_dual_once(x, torch.float8_e4m3fn, False)
-    sliced = mx._quantize_dual(x, torch.float8_e4m3fn, False, m // 2)  # two slices of 2^29.x elements each
-    same = all(torch.equal(u, v) for u, v in zip(whole, sliced))
-    del x, whole, sliced
+    whole = mx.quantize_mxfp8_dual(x, torch.float8_e4m3fn, False)
+    h = m // 2  # 520 tiles each
+    top, bottom = (mx.quantize_mxfp8_dual(x[s : s + h], torch.float8_e4m3fn, False) for s in (0, h))
+    halves = [torch.cat([u, v], 0 if i < 2 else 1) for i, (u, v) in enumerate(zip(top, bottom))]
+    diffs = [i for i, (u, v) in enumerate(zip(whole, halves)) if not torch.equal(u, v)]
+    del x, whole, top, bottom, halves
     torch.cuda.empty_cache()
-    if same:
-        pytest.fail(
-            "Primus-Turbo's MXFP8 dual-cast quantize is now correct at 2^30 elements or more "
-            "(AMD-AGI/Primus-Turbo#763 is in the pinned Primus-Turbo): remove fp8_linear_mx_chunk and the row slicing "
-            "of the traceable MX linear, and this test"
-        )
+    assert not diffs, f"outputs {diffs} of one quantize differ from quantizing the two halves"
