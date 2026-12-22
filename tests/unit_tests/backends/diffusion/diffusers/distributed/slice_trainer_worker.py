@@ -42,8 +42,8 @@ synthetic neighbours): the slice runs and clips with its local norm.
 
 import json
 import os
-import socket
 import sys
+import tempfile
 import time
 
 import torch
@@ -103,10 +103,13 @@ def _spec(case):
     return spec
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _rendezvous_file():
+    """A fresh, empty file for ``init_method="file://..."``. The ranks meet through it, so no TCP port is chosen in
+    advance: a port taken with bind(0) and closed again can be claimed by a test running in parallel before rank 0
+    binds it."""
+    fd, path = tempfile.mkstemp(prefix="pg_rendezvous_")
+    os.close(fd)
+    return path
 
 
 # ------------------------------------------------------------------------------------------------ the trainer
@@ -677,9 +680,8 @@ def _slice(rank, world, root, spec, k):
 # ------------------------------------------------------------------------------------------------ spawning
 
 
-def run(rank, world, port, phase, case, root, k):
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+def run(rank, world, init_file, phase, case, root, k):
+    dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     out = os.path.join(root, f"res_{phase}_k{k}_r{rank}.json")
     try:
         from primus.backends.diffusion.diffusers import components
@@ -720,7 +722,7 @@ def spawn(phase, case, root, k=0, timeout_s=600):
     import torch.multiprocessing as mp
 
     world = WORLD_SLICE if phase == "slice" else WORLD_REAL
-    ctx = mp.spawn(run, args=(world, _free_port(), phase, case, root, k), nprocs=world, join=False)
+    ctx = mp.spawn(run, args=(world, _rendezvous_file(), phase, case, root, k), nprocs=world, join=False)
     deadline = time.monotonic() + timeout_s
     try:
         while not ctx.join(timeout=2.0):
