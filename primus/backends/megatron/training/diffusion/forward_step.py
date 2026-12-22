@@ -40,6 +40,32 @@ from primus.backends.megatron.training.diffusion.timestep_sampling import (
 
 logger = logging.getLogger(__name__)
 
+# Validation seeds are offset past the training stream so the two can never
+# alias. Training seeds are (seed + 100 * dp_rank) * 10000 + step_count, which
+# stays below 2**31 for any plausible seed, world size and step count, so 2**40
+# leaves a wide margin while keeping the eval stream's own per-rank and
+# per-microbatch structure intact.
+EVAL_RNG_OFFSET = 1 << 40
+
+# Microbatch index stride within one evaluation. Must exceed the number of
+# microbatches any single evaluation runs so that consecutive evaluations
+# cannot collide; asserted where the index is built.
+EVAL_RNG_ITERATION_STRIDE = 1 << 20
+
+
+def per_step_cuda_seed(seed: int, dp_rank: int, step_count: int, eval_step_index=None) -> int:
+    """CUDA seed for one forward step under ``per_step_rng_reseed``.
+
+    Training steps seed from ``step_count``. Validation microbatches pass their
+    ``eval_step_index`` and seed from a stream offset by ``EVAL_RNG_OFFSET``, so
+    the two never alias and every microbatch of an evaluation draws afresh.
+    """
+    per_rank_seed = seed + 100 * dp_rank
+    if eval_step_index is None:
+        return (per_rank_seed * 10000 + step_count) % (2**63)
+    return (EVAL_RNG_OFFSET + per_rank_seed * 10000 + eval_step_index) % (2**63)
+
+
 # Where validation timesteps come from. See the block above the resolve call in
 # flux_forward_step_func for why inferring this from a missing data field is not
 # good enough.
@@ -251,6 +277,7 @@ def flux_forward_step_func(
     vae_latent_mode="presampled",
     per_step_rng_reseed=False,
     step_count=0,
+    eval_step_index=None,
     eval_timestep_source=EQUIDISTANT_TIMESTEPS,
 ):
     """
@@ -299,6 +326,9 @@ def flux_forward_step_func(
             call. Used to derive a unique per-step RNG seed. Managed by the
             caller (DiffusionPretrainTrainer) and reconstructed from checkpoint
             state on resume as iteration * num_microbatches.
+        eval_step_index: Index identifying this validation microbatch, used with
+            ``per_step_rng_reseed`` to seed validation from its own stream. None
+            (training, or no reseeding) seeds from ``step_count``.
         eval_timestep_source: Where validation timesteps come from (default:
             "equidistant"). "dataset" requires every validation batch to carry
             a per-sample "timestep" field and raises when it does not;
@@ -318,14 +348,20 @@ def flux_forward_step_func(
     # (noise, timesteps, CFG dropout) from model forward RNG consumption.
     # Required because TE fused attention advances the default generator even
     # with dropout=0 when the DPA prologue patch is active.
+    #
+    # Validation uses its own stream. The training counter is deliberately
+    # frozen during eval (see diffusion_trainer) so that eval passes do not
+    # shift the training seed sequence, but reusing the frozen value reseeds
+    # every validation microbatch identically, which repeats both the VAE
+    # reparameterization epsilon and the flow-matching noise across the whole
+    # evaluation. Both references draw both afresh per batch.
     if per_step_rng_reseed:
         from megatron.core import parallel_state as _ps
         from megatron.training import get_args as _get_args
 
-        _seed = _get_args().seed
-        _per_rank_seed = _seed + 100 * _ps.get_data_parallel_rank()
-        _step_seed = (_per_rank_seed * 10000 + step_count) % (2**63)
-        torch.cuda.manual_seed(_step_seed)
+        torch.cuda.manual_seed(
+            per_step_cuda_seed(_get_args().seed, _ps.get_data_parallel_rank(), step_count, eval_step_index)
+        )
 
     from megatron.core import tensor_parallel
     from megatron.core.parallel_state import (
