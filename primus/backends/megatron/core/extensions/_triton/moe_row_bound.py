@@ -138,8 +138,14 @@ def unpermute_rows(permuted: torch.Tensor, row_id_map: torch.Tensor, bound: torc
                    num_warps: int = _UNPERM_WARPS):
     """Turbo's TURBO-backend unpermute (``moe_unpermute_impl``, no merging probs) over the rows below the
     device count ``bound``; the output's rows from ``bound`` on are left unwritten, and the probs output,
-    when returned, is zero past ``bound``. ``max_k`` bounds a token's
-    destinations (the top-k it was dispatched with)."""
+    when returned, is zero past ``bound``. ``max_k`` bounds a token's destinations (the top-k it was
+    dispatched with).
+
+    The unwritten rows are never read: in forward the output goes to DeepEP's combine, and in backward
+    (as the token gradient) to DeepEP's dispatch backward, which is a combine; DeepEP's combine sends
+    only the received rows of each source rank (its sender loops over ``rank_prefix_matrix`` /
+    ``channel_prefix_matrix``, whose total is the received count). Writing them would cost a pass over
+    the worst-case buffer, the time this bounding saves."""
     permuted = permuted.contiguous()
     h = int(permuted.shape[-1])
     out = torch.empty((num_rows, h), dtype=permuted.dtype, device=permuted.device)
@@ -158,6 +164,10 @@ def unpermute_rows(permuted: torch.Tensor, row_id_map: torch.Tensor, bound: torc
             TOPK=max(probs_topk_stride, 1), TOPK_P=triton.next_power_of_2(max(probs_topk_stride, 1)),
             HAS_PROBS=has_probs, BLOCK_T=block_t, BLOCK_H=block_h,
             num_warps=num_warps)
+    elif num_rows > 0:
+        # No permuted rows means no token was routed here, so nothing is received either; zeros, as
+        # Turbo's, rather than an unwritten buffer (this case does not occur on the measured path).
+        out.zero_()
     return out, pout
 
 
