@@ -28,7 +28,7 @@ Arms B and C use `ultraep` with 4 slots per GPU, `per_step`, `moe_replica_min_ro
 | Component | Version |
 | --- | --- |
 | Primus | This checkout (the commit that contains this document), with its Megatron-LM submodule |
-| Primus-Turbo | [AMD-AGI/Primus-Turbo#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675) at `ab4e8e3d8b0f978bb73e48dfa136862e8432520d` (`git fetch origin pull/675/head`). This pin is updated when #675 merges. |
+| Primus-Turbo | [AMD-AGI/Primus-Turbo#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675), merged as `df19f30c173ec1096249bf955546b1d74198aaeb` on Primus-Turbo `main`. |
 | rocSHMEM | `ROCm/rocSHMEM` at `e856fbb0ebe519f8743e483a0c7a39548ab74e93` (`develop`, the commit that Primus-Turbo's install guide recommends) |
 | Image | `rocm/primus:v26.9`, with Open MPI in `/opt/openmpi` |
 
@@ -45,7 +45,7 @@ Build once, on one node, inside the image. Put everything under a directory that
    make -C third_party/Megatron-LM/megatron/core/datasets
    ```
 
-2. rocSHMEM with IBGDA, following [Primus-Turbo's install guide](https://github.com/AMD-AGI/Primus-Turbo/blob/ab4e8e3d8b0f978bb73e48dfa136862e8432520d/docs/install_dependencies.md). Use the build script for your NIC driver, `gda_ionic` or `gda_mlx5`; for `bnxt`, see [Limitations](#limitations). `ROCM_PATH` must point at the ROCm install that has `bin/hipcc`:
+2. rocSHMEM with IBGDA, following [Primus-Turbo's install guide](https://github.com/AMD-AGI/Primus-Turbo/blob/df19f30c173ec1096249bf955546b1d74198aaeb/docs/install_dependencies.md). Use the build script for your NIC driver, `gda_ionic` or `gda_mlx5`; for `bnxt`, see [Limitations](#limitations). `ROCM_PATH` must point at the ROCm install that has `bin/hipcc`:
 
    ```bash
    git clone https://github.com/ROCm/rocSHMEM "$WORK/rocSHMEM" && cd "$WORK/rocSHMEM"
@@ -60,7 +60,7 @@ Build once, on one node, inside the image. Put everything under a directory that
 
    ```bash
    git clone https://github.com/AMD-AGI/Primus-Turbo "$WORK/Primus-Turbo" && cd "$WORK/Primus-Turbo"
-   git fetch origin pull/675/head && git checkout ab4e8e3d8b0f978bb73e48dfa136862e8432520d
+   git fetch origin main && git checkout df19f30c173ec1096249bf955546b1d74198aaeb
    git submodule update --init --recursive
    pip install -r requirements.txt
    export GPU_ARCHS=gfx950 PRIMUS_TURBO_FRAMEWORK=PYTORCH
