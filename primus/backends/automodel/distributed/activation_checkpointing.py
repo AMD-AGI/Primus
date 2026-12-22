@@ -484,17 +484,23 @@ def apply_keeping_self_attention(
         )
     count = len(targets)
     logger.info(
-        "%s wrapped %s blocks with FULL activation checkpointing that keeps the self-attention outputs%s; %s",
+        "%s wrapped %s blocks with FULL activation checkpointing that keeps the self-attention outputs%s",
         log_prefix,
         count if wrap_blocks is None else f"{count} of {total}",
         f" and those of {', '.join(extra_ops)}" if extra_ops else "",
-        (
-            f"{', '.join(exposed)} not declared safe from buffer reuse, so these blocks compile with Inductor's "
-            "in-place and buffer reuse off, the process-wide config unchanged"
-            if exposed
-            else "Inductor's settings unchanged (every kept op is declared safe from buffer reuse)"
-        ),
     )
+    if extra_ops:
+        logger.info(
+            "%s %s",
+            log_prefix,
+            (
+                f"{', '.join(exposed)} not declared safe from buffer reuse, so the wrapped blocks compile with "
+                "Inductor's in-place and buffer reuse off, the process-wide config unchanged"
+                if exposed
+                else "Inductor's settings unchanged for the wrapped blocks (every kept op is declared safe from "
+                "buffer reuse)"
+            ),
+        )
     return MODE_KEEP_SELF_ATTENTION, count
 
 
