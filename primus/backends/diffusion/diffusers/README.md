@@ -303,7 +303,7 @@ GPU (no run with AC off has been made); it costs some step time.
 
 `models/flux/`: `PrimusFluxTransformer` (stock unfused `FluxTransformer2DModel` layout), `convert.py` (native <-> diffusers
 weights, both directions), `init.py` (TorchTitan init, bit-exact with the native one), preset
-`primus/configs/models/diffusion/flux.1_schnell_diffusers.yaml`.
+`primus/configs/models/diffusion/flux.1_schnell_diffusers.yaml`, parity harness `tools/diffusion_parity/flux.py` (outside the package; it imports the native backend, the package does not).
 
 * **MLPerf mode** (`primus_diffusion_mlperf.enable: true`, package `diffusers/mlperf/`): the `flux_mlperf` objective, validation,
   the MLPerf log and stop at the target. Not validated on a GPU yet (CPU tests only).
@@ -350,6 +350,24 @@ weights, both directions), `init.py` (TorchTitan init, bit-exact with the native
 * **QK-norm epsilon**: `qk_norm_eps: null` is the native `nn.RMSNorm(eps=None)` (aten uses its fp32 compute eps 1.19e-7, also
   for bf16); absent keeps the stock diffusers 1e-6. It is not part of the diffusers config: `save_pretrained` writes it to
   `primus_flux.json` next to the weights and `load` reads it back (stock diffusers ignores the file).
+* **Parity**: `tools/diffusion_parity/tests/test_flux_parity.py` (CPU, tiny) and `test_flux_gpu.py` (one GPU,
+  full size; run by hand on a GPU). fp32 is the correctness gate (rel < 1e-4); bf16 is judged against an fp32 reference
+  built from the same bf16-rounded weights, because two correct bf16 implementations differ by rounding noise.
+
+### Reporting a loss-trajectory comparison against native
+
+On a GPU the diffusers Flux objective draws its noise (`eps`, `noise`, `t`) on the **CPU** generator and moves it to the device;
+native draws `eps` / `noise` from the device RNG and `t` from the CPU RNG. The two are statistically equal, **not
+bitwise**, so a comparison of loss curves is a statistical one (compare distributions and the trend, not step-by-step
+values). **Each report must state which device each variant draws its random numbers on** (and the seeds).
+
+For a diagnostic where both variants must see the same random numbers, use the lockstep mode in `tools/diffusion_parity/flux.py`: wrap the
+objective in `GlobalRngObjective(objective)` (it calls the objective with `generator=None`, so it draws from the global
+RNGs as native does) and seed with `seed_global_rngs(seed, dp_rank)` (native re-seeds at its first `forward_step` with
+`seed + 100 * dp_rank`). Conditions: native's train warm-up advances the RNG while the diffusers MLPerf warm-up restores it (run the
+native variant without train warm-up, or re-seed after the same number of draws); native eval draws from the global RNG while diffusers
+eval has its own generator, so the streams diverge after the first evaluation in the window; the MLPerf callback refuses the
+wrapper, so lockstep is outside MLPerf mode only. The draws are not checkpointed.
 
 ## Data
 
@@ -653,7 +671,8 @@ No hook may use order 250: it is the engine's LoRA slot. The swapped linears kee
 and a resume rebuilds the swap through the hook. The precision mode is recorded in the checkpoint's provider state
 (`precision`); a resume under a different mode loads and logs a warning. Under autocast the Turbo attention backends cast fp32 q/k/v (the
 QK norms of an fp32-master model return fp32) to the autocast dtype, as SDPA does. The chain is tested together in
-`tests/unit_tests/backends/diffusion/diffusers/test_composed_hooks.py` (CPU, a fake linear stands in for Turbo).
+`tests/unit_tests/backends/diffusion/diffusers/test_composed_hooks.py` (CPU, a fake linear stands in for Turbo) and
+`tests/integration_tests/backends/diffusion/diffusers/distributed/test_composed_gpu.py` (GPU, real Turbo linears).
 Kernels live in Primus-Turbo; Primus-Turbo is imported by `quantization/turbo.py`, `attention/diffusers_backend.py` and `distributed/selective_ac.py` only.
 
 ## Tests
@@ -679,13 +698,34 @@ does not import is not hidden: those modules error. The import-compatibility che
 `tests/unit_tests/backends/diffusion/diffusers/test_import_compat.py`: it compares the installed diffusers and
 transformers with `requirements.txt` and imports every module under `diffusers/`.
 
+The parity tools (`tools/diffusion_parity`, outside the package and the wheel) compare the diffusers path with the
+native backend. Their CLIs need `tools/` on the path: `export PYTHONPATH=<repo>/tools:<repo>:$PYTHONPATH`, then
+`python -m diffusion_parity.<tool>`. Their tests: `pytest tools/diffusion_parity/tests -m "not gpu"` (CPU) and
+`pytest tools/diffusion_parity/tests -m gpu --require-gpu` (needs a GPU: the full-size Flux forward and the Wan block,
+census and trajectory checks). The CPU parity guard `test_parity_guard.py` (about 10 s) sits in the unit directory but is a
+`requires-diffusers` module, so the stock CI image skips it. `ci.yaml` does not run the tool suites.
+
+GPU tests live in `tests/integration_tests/backends/diffusion/diffusers/`. They carry the `gpu`, `gfx950` and
+`multi_gpu(n)` markers from that directory's `conftest.py` and skip when the hardware is missing, unless `--require-gpu` is given
+(see CI below), which turns a hardware skip of a `gpu` test into a failure: the skips tagged by `hardware.py` (`require_gpus(n)`, `require_turbo()`, `hardware_skip(...)`, and the collection-time no-GPU / gfx950 / no-diffusers skips). Other skips and xfails are left alone; the precision gate's `GATE_SKIP` probe counts as a hardware skip:
+
+```bash
+pytest tests/integration_tests/backends/diffusion/diffusers -q -rs            # everything the node can run
+pytest tests/integration_tests/backends/diffusion/diffusers -q -m "gpu and not multi_gpu"   # one GPU
+pytest tests/integration_tests/backends/diffusion/diffusers -q -m multi_gpu   # 2, 4 and 8 GPU torchrun cases
+```
+
+The multi-GPU tests start `torchrun` themselves; run them on an idle node (set `HIP_VISIBLE_DEVICES` to pick GPUs).
+
 CI: the unit directory is collected by the core unit steps of both torch jobs with no diffusers-specific `ci.yaml` step.
 The CI image carries the pins: `.github/workflows/docker/Dockerfile` installs diffusers, torchao and peft at the versions of
 `requirements.txt` on top of `BASE_IMAGE` (a temporary block until the base image ships them; see
 `docs/04-technical-guides/diffusion-models/diffusers/dependencies.md`), so those steps collect every module. On an image
 without the pins, such as the stock `rocm/primus:v26.8` image, the conftest skips every module marked `# requires-diffusers`
-(the trainer, engine, loop, model, objective, sampler, export, MLPerf and most resilience and sync-free tests). This change
-has no GPU integration tests.
+(the trainer, engine, loop, model, objective, sampler, export, MLPerf and most resilience and sync-free tests). The GPU
+integration tests are not part of CI. They need `--require-gpu` (an option defined in the integration conftest, so the
+directory must be on the command line) to fail instead of skipping when GPUs or Turbo are missing. The 8-GPU and hang cases
+carry the `weekly` marker; no CI step runs the integration directory.
 To install the pins locally without touching the image's torch: `pip install --no-deps --target <dir> -r
 primus/backends/diffusion/diffusers/requirements.txt` and `PYTHONPATH=<dir> pytest ...`.
 
