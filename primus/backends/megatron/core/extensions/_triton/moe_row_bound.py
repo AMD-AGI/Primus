@@ -38,8 +38,9 @@ from primus_turbo.pytorch.kernels.moe.moe_permute_impl import (
 
 # Turbo's grouped-GEMM operands are K-padded to this multiple (``_QUANT_PAD_ALIGN`` in Turbo's moe_permute).
 _K_ALIGN = 128
-# Launch configs: the fastest of a block/warp sweep on MI355X at the GPT-OSS-120B shapes (H 2880, top-k 4,
-# 16 local experts, 131072 worst-case rows with about 40 % received), timed per call with CUDA events.
+# Launch configs of the measured runs. Both were among the configs of a block/warp sweep on MI355X at the
+# GPT-OSS-120B shapes (H 2880, top-k 4, 16 local experts, 131072 and 262144 worst-case rows with about 42 %
+# received), each checked bitwise against Turbo and timed per call with CUDA events.
 _CAST_BLOCK_M, _CAST_BLOCK_K, _CAST_WARPS = 8, 2048, 2
 _UNPERM_BLOCK_T, _UNPERM_BLOCK_H, _UNPERM_WARPS = 8, 512, 2
 
