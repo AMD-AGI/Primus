@@ -96,6 +96,22 @@ def clean_options():
     options.restore_declarations(decls)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _in_tree_models_and_components_are_loaded():
+    """Import the in-tree models and components once per process, before the first test.
+
+    They register on first import only. Without this, whether a test finds ``nucleus_moe`` or the ``moe_router_fp32``
+    hook depends on which test ran before it on the same xdist worker, and a registry snapshot taken before the
+    first import drops the registration again on restore (the module stays imported, so ``load_all`` cannot redo it).
+    """
+    if _HAVE_DIFFUSERS and not _UNMET:
+        from primus.backends.diffusion.diffusers import components, models
+
+        models.load_all()
+        components.load_all()
+    yield
+
+
 @pytest.fixture
 def isolated_registry():
     """Registry snapshot restored after the test, for tests that register temporary models."""
