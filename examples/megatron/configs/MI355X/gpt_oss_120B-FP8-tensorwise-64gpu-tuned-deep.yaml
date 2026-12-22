@@ -7,9 +7,9 @@
 # It needs these Primus changes; without them the keys they add are ignored and the run is not the
 # measured one:
 #   - expert_grad_reduce_fp8 (#1705) and expert_fp8_gather_release_u8 (#1706);
-#   - turbo_sync_free_moe_stage 2 over the received rows (#PR_SF2);
-#   - the fused residual norm and router-gradient merge on the combined-1F1B path (#PR_C1F1B);
-#   - turbo_fused_grouped_gemm_delay_wgrad (#PR_DWGRAD).
+#   - turbo_sync_free_moe_stage 2 over the received rows (#1758);
+#   - the fused residual norm and router-gradient merge on the combined-1F1B path (#1759);
+#   - turbo_fused_grouped_gemm_delay_wgrad (#1761).
 # turbo_gemm_wgrad_accum_fusion is on main (primus_turbo.yaml).
 #
 # What each setting does:
