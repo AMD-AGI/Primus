@@ -8,10 +8,13 @@
 
 The fused-kernel path (``muse_spark_fused_*``) runs each RMSNorm as one Triton kernel but
 leaves the ops around it eager: the residual-gate coefficients and ``alpha * res + beta *
-branch``, the sigmoid output gate, the ``1 + w`` of the centered norms. Each function below
-is the eager formula of one whole region; compiled, Inductor emits one reduction + pointwise
-kernel per region forward and one per backward. The math and the roundings are those of the
+branch``, the sigmoid output gate. Each function below is the eager formula of one whole
+region; compiled, Inductor emits one reduction + pointwise kernel per region forward and one
+per backward. The math and the roundings are those of the
 eager modules in ``norms.py`` / ``attention.py`` (fp32 math, rounded once where they round).
+The centered norms take their gain ``centered_gain(w)`` as an fp32 input computed eagerly by
+the caller: ``1 + w`` is rounded in the weight's dtype as HF does, and inside a region
+Inductor would keep that bf16 sum in fp32.
 
 ``gated_residual_norm_math`` also folds the next sublayer's centered norm into the gated
 residual (``MuseSparkGatedResidual.gated`` hands the norm output to the next norm, see
@@ -44,14 +47,14 @@ def weightless_rms_math(x: torch.Tensor, eps: float) -> torch.Tensor:
     return _rms32(x.float(), eps).to(x.dtype)
 
 
-def centered_norm_math(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """``round(norm(x.float()) * (1 + w.float()))`` (``centered_rms_norm_reference``)."""
-    return (_rms32(x.float(), eps) * (1.0 + weight.float())).to(x.dtype)
+def centered_norm_math(x: torch.Tensor, gain: torch.Tensor, eps: float) -> torch.Tensor:
+    """``round(norm(x.float()) * gain)``, ``gain = centered_gain(w)`` (``centered_rms_norm_reference``)."""
+    return (_rms32(x.float(), eps) * gain).to(x.dtype)
 
 
-def input_scaled_norm_math(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """``norm(round(x * (1 + w)))`` (``MuseSparkInputScaledRMSNorm`` eager path)."""
-    u = (x.float() * (1.0 + weight.float())).to(x.dtype)
+def input_scaled_norm_math(x: torch.Tensor, gain: torch.Tensor, eps: float) -> torch.Tensor:
+    """``norm(round(x * gain))``, ``gain = centered_gain(w)`` (``MuseSparkInputScaledRMSNorm`` eager path)."""
+    u = (x.float() * gain).to(x.dtype)
     return weightless_rms_math(u, eps)
 
 
@@ -59,16 +62,16 @@ def gated_residual_math(
     branch: torch.Tensor,
     residual: torch.Tensor,
     gate: torch.Tensor,
-    post_weight,
+    post_gain,
     temperature: float,
     eps: float,
 ) -> torch.Tensor:
     """``MuseSparkGatedResidual.gated``: post-norm of the branch (weightless when
-    ``post_weight`` is None, input-scaled otherwise), then ``alpha * res + beta * branch``."""
-    if post_weight is None:
+    ``post_gain`` is None, input-scaled with that gain otherwise), then ``alpha * res + beta * branch``."""
+    if post_gain is None:
         post = weightless_rms_math(branch, eps)
     else:
-        post = input_scaled_norm_math(branch, post_weight, eps)
+        post = input_scaled_norm_math(branch, post_gain, eps)
     w = gate.float() / temperature
     beta = torch.sigmoid(w)
     alpha = torch.sqrt(torch.clamp(torch.sigmoid(-w) * (1.0 + beta), min=1e-3))
@@ -79,16 +82,16 @@ def gated_residual_norm_math(
     branch: torch.Tensor,
     residual: torch.Tensor,
     gate: torch.Tensor,
-    post_weight,
+    post_gain,
     temperature: float,
     eps: float,
-    norm_weight: torch.Tensor,
+    norm_gain: torch.Tensor,
     norm_eps: float,
 ) -> tuple:
     """The gated residual and the next sublayer's centered norm in one graph: returns the
     new residual ``h`` and ``centered_norm(h)``."""
-    h = gated_residual_math(branch, residual, gate, post_weight, temperature, eps)
-    return h, centered_norm_math(h, norm_weight, norm_eps)
+    h = gated_residual_math(branch, residual, gate, post_gain, temperature, eps)
+    return h, centered_norm_math(h, norm_gain, norm_eps)
 
 
 def swiglu_math(x: torch.Tensor) -> torch.Tensor:
@@ -120,36 +123,45 @@ def _add_into(main: torch.Tensor, grad32: torch.Tensor, param_dtype: torch.dtype
 
 
 def centered_norm_bwd_accum_math(
-    x: torch.Tensor, weight: torch.Tensor, g: torch.Tensor, eps: float, main: torch.Tensor
+    x: torch.Tensor,
+    gain: torch.Tensor,
+    g: torch.Tensor,
+    eps: float,
+    main: torch.Tensor,
+    param_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Backward of ``centered_norm_math``: returns dx and adds dw into ``main`` (the weight's
-    ``main_grad``) in place (``muse_spark_norm_wgrad_accum``)."""
+    """Backward of ``centered_norm_math`` (``gain = centered_gain(w)``): returns dx and adds dw
+    (rounded to ``param_dtype``, the weight's) into ``main`` (the weight's ``main_grad``) in place
+    (``muse_spark_norm_wgrad_accum``)."""
     x32 = x.float()
     r = torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)
     n32 = x32 * r
     g32 = g.float()
-    _add_into(main, _row_sum(g32 * n32), weight.dtype)
-    return _rms_bwd32(n32, r, g32 * (1.0 + weight.float())).to(x.dtype)
+    _add_into(main, _row_sum(g32 * n32), param_dtype)
+    return _rms_bwd32(n32, r, g32 * gain).to(x.dtype)
 
 
 def gated_residual_bwd_accum_math(
     branch: torch.Tensor,
     residual: torch.Tensor,
     gate: torch.Tensor,
-    post_weight,
+    post_gain,
     g: torch.Tensor,
     temperature: float,
     eps: float,
     gate_main: torch.Tensor,
     post_main,
+    post_dtype=None,
 ) -> tuple:
-    """Backward of ``gated_residual_math``: returns (d branch, d residual) and adds the gate's and
-    the post-norm weight's gradients into their ``main_grad`` in place (``muse_spark_norm_wgrad_accum``)."""
+    """Backward of ``gated_residual_math`` (``post_gain = centered_gain(post weight)``, None for a
+    weightless post norm): returns (d branch, d residual) and adds the gate's and the post-norm
+    weight's gradients (rounded to ``post_dtype``, the post-norm weight's) into their ``main_grad``
+    in place (``muse_spark_norm_wgrad_accum``)."""
     b32 = branch.float()
-    if post_weight is None:
+    if post_gain is None:
         u32 = b32
     else:
-        pw1 = 1.0 + post_weight.float()
+        pw1 = post_gain
         u32 = (b32 * pw1).to(branch.dtype).float()
     r = torch.rsqrt(u32.pow(2).mean(-1, keepdim=True) + eps)
     n32 = u32 * r
@@ -170,10 +182,10 @@ def gated_residual_bwd_accum_math(
     # the branch: through the post norm (rounded output, so its gradient is rounded too)
     d_post32 = (beta * g32).to(branch.dtype).float()
     d_u32 = _rms_bwd32(n32, r, d_post32)
-    if post_weight is None:
+    if post_gain is None:
         return d_u32.to(branch.dtype), d_residual
     d_u32 = d_u32.to(branch.dtype).float()
-    _add_into(post_main, _row_sum(d_u32 * b32), post_weight.dtype)
+    _add_into(post_main, _row_sum(d_u32 * b32), post_dtype)
     return (d_u32 * pw1).to(branch.dtype), d_residual
 
 

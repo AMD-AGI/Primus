@@ -8,7 +8,7 @@
 # ---------------------------------------------------------------------------
 # Default fallback owners (everything not matched by a more specific rule)
 # ---------------------------------------------------------------------------
-*                               @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm
+*                               @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
 
 # ---------------------------------------------------------------------------
 # CI/CD and automation — highest-risk, require explicit review
@@ -48,6 +48,25 @@
 /tests/                         @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm
 
 # ---------------------------------------------------------------------------
+# Diffusion (FLUX / DiT / Wan / MaxDiffusion): also request review from
+# @jasainio. Placed after /primus/backends/ and /tests/ because CODEOWNERS
+# uses the last matching pattern only.
+# ---------------------------------------------------------------------------
+/primus/backends/diffusion/                     @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/primus/backends/automodel/models/flux/         @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/primus/backends/automodel/models/flux3/        @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/primus/backends/automodel/models/wan/          @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/primus/backends/automodel/patches/flux*        @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/primus/backends/automodel/patches/wan*         @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/tests/unit_tests/backends/diffusion/           @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/tests/unit_tests/test_flux_port.py             @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/docs/04-technical-guides/diffusion-models/     @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/examples/diffusion/                            @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/examples/maxdiffusion/                         @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/examples/megatron/diffusion/                   @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+/examples/mlperf/flux1/                         @Xiaoming-AMD @wenxie-amd @vidushi8 @lorri-rao @GeneDer @amd-fuyuajin @JohnQin-llm @jasainio
+
+# ---------------------------------------------------------------------------
 # RCCL-SDMA (copy-engine collectives): a change here can silently put the
 # AllGather back on RCCL kernels, so these keep dedicated reviewers.
 # ---------------------------------------------------------------------------
@@ -63,5 +82,5 @@
 /tests/unit_tests/backends/test_rccl_sdma_param_gather.py                               @lorri-rao @Xiaoming-AMD @wenxie-amd
 /tests/unit_tests/backends/test_rccl_sdma_grad_reduce_scatter.py                        @lorri-rao @Xiaoming-AMD @wenxie-amd
 /tests/unit_tests/backends/torchtitan/test_sdma_symm_mem_collectives_patch.py           @lorri-rao @Xiaoming-AMD @wenxie-amd
-/tests/unit_tests/backends/diffusion/test_flux_rccl_sdma_all_gather.py                  @lorri-rao @Xiaoming-AMD @wenxie-amd
+/tests/unit_tests/backends/diffusion/test_flux_rccl_sdma_all_gather.py                  @lorri-rao @Xiaoming-AMD @wenxie-amd @jasainio
 /docs/04-technical-guides/rccl-sdma-torchtitan.md                                       @lorri-rao @Xiaoming-AMD @wenxie-amd
