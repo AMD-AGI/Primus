@@ -11,6 +11,7 @@ import torch
 
 from primus.backends.automodel.quantization import _mx_linear_traceable as mx
 
+
 def test_settings_validated():
     with pytest.raises(ValueError, match="fp8_linear_mx_backward"):
         mx.TraceableMXLinear(64, 64, fp8_format=None, gemm_backend=0, backward="mxfp2")
