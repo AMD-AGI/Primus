@@ -37,5 +37,7 @@ modules:
       tokenizer_type: DeepSeekV3Tokenizer
       tokenizer_model: deepseek-ai/DeepSeek-V3
       use_turbo_deepep: true
+      # the reference arm: no expert replication, whatever the default
+      moe_replica_planner: null
       # the Primus-Turbo build has rocSHMEM: keep DeepEP on for an expert group across nodes
       muse_spark_turbo_deepep_internode: true
