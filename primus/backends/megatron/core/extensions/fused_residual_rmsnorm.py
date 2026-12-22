@@ -337,9 +337,6 @@ def install() -> bool:
 # ---------------------------------------------------------------------------
 # Combined 1F1B: fused pre-dispatch callable
 # ---------------------------------------------------------------------------
-_C1F1B_DISABLED = False  # set when the fused pre-dispatch raised: Megatron's callable from then on
-
-
 def _install_c1f1b_callables() -> None:
     try:
         from megatron.core.models.gpt import fine_grained_callables as gpt_callables
@@ -388,18 +385,13 @@ def _c1f1b_can_fuse(layer) -> bool:
 
 def _fused_pre_dispatch_or(original, layer):
     def pre_dispatch(node, hidden_states):
-        global _C1F1B_DISABLED
-        if _C1F1B_DISABLED or not _c1f1b_can_fuse(layer):
+        # The guards send every unsupported layer to Megatron's callable before anything runs. An error
+        # inside the fused callable propagates: by then attention, the router and the dispatch
+        # preprocess may have run (RNG, FP8 amax history, aux losses, the router join), so re-running
+        # Megatron's callable would repeat them, and a per-rank fallback could split the ranks.
+        if not _c1f1b_can_fuse(layer):
             return original(node, hidden_states)
-        try:
-            return _fused_pre_dispatch(layer, node, hidden_states)
-        except Exception as exc:  # as the fused TransformerLayer.forward: revert for all layers
-            _log(
-                f"fused combined-1F1B pre-dispatch raised {type(exc).__name__}: {exc}; "
-                f"falling back to Megatron's callable for all layers"
-            )
-            _C1F1B_DISABLED = True
-            return original(node, hidden_states)
+        return _fused_pre_dispatch(layer, node, hidden_states)
 
     pre_dispatch.megatron_pre_dispatch = original
     return pre_dispatch
