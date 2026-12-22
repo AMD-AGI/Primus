@@ -32,7 +32,6 @@ runs on the calling thread, so without this the thread-dependent state of torch'
 import contextlib
 import json
 import os
-import socket
 import sys
 import tempfile
 import threading
@@ -101,9 +100,8 @@ def backward_on_a_worker_thread():
         torch.autograd.backward = orig
 
 
-def run(rank, world, port, case, result_dir):
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+def run(rank, world, init_file, case, result_dir):
+    dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     try:
         from primus.backends.diffusion.diffusers import components
         from primus.backends.diffusion.diffusers.distributed.state import (
@@ -400,10 +398,13 @@ def _case(rank, world, spec, case, result_dir):
 # ------------------------------------------------------------------------------------------------ driver
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _rendezvous_file():
+    """A fresh, empty file for ``init_method="file://..."``. The ranks meet through it, so no TCP port is chosen in
+    advance: a port taken with bind(0) and closed again can be claimed by a test running in parallel before rank 0
+    binds it."""
+    fd, path = tempfile.mkstemp(prefix="pg_rendezvous_")
+    os.close(fd)
+    return path
 
 
 def spawn_case(case, timeout_s=SPAWN_TIMEOUT_S):
@@ -412,7 +413,7 @@ def spawn_case(case, timeout_s=SPAWN_TIMEOUT_S):
 
     with tempfile.TemporaryDirectory() as root:
         world = CASES[case]["world"]
-        ctx = mp.spawn(run, args=(world, _free_port(), case, root), nprocs=world, join=False)
+        ctx = mp.spawn(run, args=(world, _rendezvous_file(), case, root), nprocs=world, join=False)
         deadline = time.monotonic() + timeout_s
         try:
             while not ctx.join(timeout=2.0):
