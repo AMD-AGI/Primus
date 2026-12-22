@@ -10,6 +10,7 @@ handed to the forward step. The two sources themselves are covered in
 ``diffusion/training/test_eval_timestep_source.py``.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -93,3 +94,25 @@ class TestForwardStepReceivesTheSource:
         del trainer.eval_timestep_source
 
         assert self._forward_step_kwargs(trainer, True)["eval_timestep_source"] == EQUIDISTANT_TIMESTEPS
+
+
+class TestShippedMlperfRecipes:
+    """Every Flux recipe that turns on mlperf_mode must be able to pass the mlperf_mode guard."""
+
+    RECIPES = sorted(
+        (Path(__file__).resolve().parents[4] / "examples/megatron/configs/MI355X/diffusion").glob(
+            "flux_*_mlperf.yaml"
+        )
+    )
+
+    def test_the_recipes_are_found(self):
+        assert self.RECIPES
+
+    @pytest.mark.parametrize("recipe", RECIPES, ids=lambda path: path.name)
+    def test_the_recipe_reads_the_dataset_timesteps(self, recipe):
+        import yaml
+
+        overrides = yaml.safe_load(recipe.read_text())["modules"]["pre_trainer"]["overrides"]
+
+        assert overrides["mlperf_mode"] is True
+        assert overrides["eval_timestep_source"] == DATASET_TIMESTEPS

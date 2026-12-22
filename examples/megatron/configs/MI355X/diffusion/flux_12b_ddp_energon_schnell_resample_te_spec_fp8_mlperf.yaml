@@ -89,6 +89,11 @@ modules:
       train_iters: 5000
       eval_interval: 512
       eval_iters: 10
+      # MLPerf assigns each val image one fixed timestep, carried in the Arrow
+      # 'timestep' column. Requires a val split ingested with that column (see
+      # primus/configs/data/megatron/diffusion/preprocessing/mlperf_flux1_val.yaml);
+      # mlperf_mode refuses to start under any other value.
+      eval_timestep_source: dataset
       log_interval: 10
       save_interval: 10000
 
