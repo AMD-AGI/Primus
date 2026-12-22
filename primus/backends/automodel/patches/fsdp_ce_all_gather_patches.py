@@ -5,8 +5,8 @@
 ###############################################################################
 """Register FSDP2 all-gathers on RCCL's copy engines.
 
-Gated on ``primus_perf.fsdp_ce_all_gather`` for runs that shard with FSDP2 (not DDP or
-Megatron-FSDP); see ``distributed/ce_all_gather.py``.
+Gated on ``primus_perf.fsdp_ce_all_gather`` for runs that shard with FSDP2; on DDP or
+Megatron-FSDP the setting warns and is not applied. See ``distributed/ce_all_gather.py``.
 """
 
 from primus.backends.automodel import options
@@ -17,9 +17,14 @@ options.declare("primus_perf", "fsdp_ce_all_gather", "fsdp_ce_all_gather_modules
 
 
 def _enabled(ctx: PatchContext) -> bool:
-    from primus.backends.automodel.distributed import ce_all_gather
+    from primus.backends.automodel.distributed import ce_all_gather, ce_common
 
-    return ce_all_gather.is_enabled() and shards_with_fsdp2(ctx)
+    if not ce_all_gather.is_enabled():
+        return False
+    if not shards_with_fsdp2(ctx):
+        ce_common.warn_without_fsdp2(ce_all_gather.SPEC)
+        return False
+    return True
 
 
 @register_patch(
