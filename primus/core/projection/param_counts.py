@@ -105,8 +105,6 @@ def lora_params(training_config) -> Optional[int]:
     shared = getattr(m, "moe_shared_expert_intermediate_size", 0) or 0
     pattern = list(m.moe_pattern or [0] * m.num_layers)
     layers = (m.num_layers + pp - 1) // pp
-    moe_layers = round(sum(1 for p in pattern if p == 1) * layers / max(1, m.num_layers))
-    dense_layers = layers - moe_layers
 
     def adapter(n_in, n_out, shard):
         return dim * (n_in + n_out) // max(1, shard)
@@ -122,7 +120,10 @@ def lora_params(training_config) -> Optional[int]:
         attn += adapter(heads * kv_ch, h, tp)
     local_experts = 1 if getattr(m, "moe_grouped_gemm", False) else (m.num_experts or 0) // max(1, ep)
     moe = local_experts * mlp(moe_ffn, etp) + (mlp(shared, tp) if shared else 0)
-    return int(layers * attn + dense_layers * mlp(ffn, tp) + moe_layers * moe)
+    per_layer = {False: attn + mlp(ffn, tp), True: attn + moe}
+    # Dense and MoE layers need not spread evenly over the stages (e.g. leading dense layers).
+    stages = [pattern[i : i + layers] for i in range(0, len(pattern), layers)]
+    return int(max(sum(per_layer[p == 1] for p in stage) for stage in stages))
 
 
 def param_optimizer_bytes(training_config, num_params, bytes_per_param: float) -> float:

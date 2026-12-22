@@ -137,6 +137,12 @@ _LORA_CASES = [
     pytest.param(2, 2, 1, 1, "0000", False, 160, 32768, id="dense-tp2-pp2"),
     pytest.param(1, 4, 1, 1, "01110111", False, 160, 183296, id="seq-pp4"),
     pytest.param(2, 1, 2, 1, "1111", False, 0, 159744, id="seq-no-shared"),
+    # Dense and MoE layers on different stages: the heavier stage counts.
+    pytest.param(1, 2, 1, 1, "0011", False, 160, 183296, id="seq-pp2-dense-stage-first"),
+    pytest.param(1, 2, 1, 1, "1100", False, 160, 183296, id="seq-pp2-dense-stage-last"),
+    pytest.param(1, 2, 1, 1, "0011", False, 0, 159744, id="seq-pp2-dense-stage-no-shared"),
+    # max(2 * (10240 + 22528), 2 * (10240 + 8704 + 11776)): the dense stage is heavier
+    pytest.param(1, 2, 1, 1, "0011", True, 160, 65536, id="grouped-pp2-dense-stage"),
     # 4 * (10240/2 + 8704/1 + 11776/2)
     pytest.param(2, 1, 2, 1, "1111", True, 160, 78848, id="grouped-tp2-etp1"),
     # 4 * (10240 + 8704 + 11776)
