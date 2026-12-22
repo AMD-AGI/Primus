@@ -562,6 +562,38 @@ def test_engine_lora_rank_alone_is_refused_by_the_hook(load):
     assert hasattr(model.blocks[0].attn1, "to_qkv")
 
 
+def test_each_projection_fusion_key_serves_only_its_own_model_family(load):
+    """A fusion key serves only its own model family; the hook refuses the other and names the right one."""
+    from primus.backends.diffusion.diffusers.distributed.projection_fusion import (
+        FLUX_KEY,
+        KEYS,
+        WAN_KEY,
+        active_key,
+    )
+
+    class FluxLike(torch.nn.Module):
+        projection_fusion_key = FLUX_KEY
+
+        def fuse_qkv_for_training(self):
+            raise AssertionError("a model of another family must not be fused")
+
+    assert KEYS == (FLUX_KEY, WAN_KEY) and WAN_KEY == fused_qkv.KEY
+    assert PrimusWanTransformer.projection_fusion_key == WAN_KEY
+    assert PrimusWan22A14BTransformer.projection_fusion_key == WAN_KEY
+    load(**{WAN: {"fused_qkv": True}})
+    assert active_key() == WAN_KEY and ProjectionFusionBuildHook().applies(wan(), None)
+    wan_on_flux = f"{WAN_KEY} is set but the model is FluxLike.*serves with {FLUX_KEY}"
+    with pytest.raises(ValueError, match=wan_on_flux):
+        ProjectionFusionBuildHook().apply(FluxLike(), None)
+    load(**{"primus_diffusion_flux": {"fused_qkv": True}})
+    model = wan()
+    assert active_key() == FLUX_KEY and ProjectionFusionBuildHook().applies(model, None)
+    flux_on_wan = f"{FLUX_KEY} is set but the model is PrimusWanTransformer.*serves with {WAN_KEY}"
+    with pytest.raises(ValueError, match=flux_on_wan):
+        ProjectionFusionBuildHook().apply(model, None)
+    assert not hasattr(model.blocks[0].attn1, "to_qkv")
+
+
 def test_diffusers_fuse_projections_model_is_refused_untouched():
     model = wan()
     model.blocks[1].attn1.fuse_projections()  # diffusers' own fusion keeps the originals
