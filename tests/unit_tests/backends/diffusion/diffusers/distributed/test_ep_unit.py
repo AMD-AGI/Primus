@@ -509,8 +509,10 @@ def test_the_router_hook_applies_to_every_ep_plan_model_at_ep_size_1(fresh_optio
 
 
 def test_the_router_hook_is_registered_before_the_ep_hook():
+    from primus.backends.diffusion.diffusers import components
     from primus.backends.diffusion.diffusers.protocols import extension_points
 
+    components.load_all()  # the hooks register on load; do not rely on an earlier test having loaded them
     names = {h.name: h.order for h in extension_points.model_build_hooks}
     assert names["moe_router_fp32"] < names["expert_parallel"]
 
