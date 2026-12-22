@@ -40,8 +40,8 @@ import gc
 import json
 import math
 import os
-import socket
 import sys
+import tempfile
 import time
 
 import torch
@@ -506,9 +506,8 @@ def _slice_mode(rank, world, spec, result_dir):
 # ------------------------------------------------------------------------------------------------ driver
 
 
-def run(rank, world, port, mode, case, result_dir):
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("gloo", rank=rank, world_size=world)
+def run(rank, world, init_file, mode, case, result_dir):
+    dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{init_file}")
     try:
         from primus.backends.diffusion.diffusers import components
         from primus.backends.diffusion.diffusers.distributed.state import (
@@ -541,17 +540,20 @@ def run(rank, world, port, mode, case, result_dir):
         dist.destroy_process_group()
 
 
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _rendezvous_file():
+    """A fresh, empty file for ``init_method="file://..."``. The ranks meet through it, so no TCP port is chosen in
+    advance: a port taken with bind(0) and closed again can be claimed by a test running in parallel before rank 0
+    binds it."""
+    fd, path = tempfile.mkstemp(prefix="pg_rendezvous_")
+    os.close(fd)
+    return path
 
 
 def spawn_case(mode, case, result_dir, timeout_s=1200):
     import torch.multiprocessing as mp
 
     world = world_of(case, mode)
-    ctx = mp.spawn(run, args=(world, _free_port(), mode, case, result_dir), nprocs=world, join=False)
+    ctx = mp.spawn(run, args=(world, _rendezvous_file(), mode, case, result_dir), nprocs=world, join=False)
     deadline = time.monotonic() + timeout_s
     try:
         while not ctx.join(timeout=2.0):
