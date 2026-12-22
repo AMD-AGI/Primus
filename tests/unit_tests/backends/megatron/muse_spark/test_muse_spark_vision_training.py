@@ -147,6 +147,30 @@ def test_images_without_placeholders_are_refused(_one_rank, monkeypatch):
         model._training_decoder_input(torch.tensor([[5, 6, 7], [8, 9, 4]]), px, GRID)
 
 
+def test_features_computed_beforehand_give_the_same_decoder_input(_one_rank, monkeypatch):
+    # greedy decoding runs the tower once per image (image_features_for_decoder) and merges the
+    # features at every step (forward(image_features=...))
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    hf, cfg = _hf_model()
+    model = _model(monkeypatch, vision_fields_from_hf(cfg.to_dict()), trainable=False)
+    model.embedding = _hf_embed(hf, cfg)
+    model.embedding.word_embeddings = torch.nn.Embedding(1, 1)  # the dtype the features merge in
+    model.eval()
+    px = torch.randn(int(GRID.prod(-1).sum()), 24, generator=torch.Generator().manual_seed(5))
+    feats = model.image_features_for_decoder(px, GRID)
+    assert [tuple(f.shape) for f in feats] == [(2, 32), (2, 32)]
+    want = model._training_decoder_input(IDS, px, GRID)
+    seen = {}
+    monkeypatch.setattr(GPTModel, "forward", lambda self, *a, **k: seen.update(k))
+    model(IDS, None, None, image_features=feats)
+    assert torch.equal(seen["decoder_input"], want)
+    with pytest.raises(ValueError, match="not both"):
+        model._training_decoder_input(IDS, px, GRID, image_features=feats)
+    model.embedding.word_embeddings.bfloat16()  # a bf16 model's embedding: the features rounded once
+    assert model.image_features_for_decoder(px, GRID)[0].dtype == torch.bfloat16
+
+
 @pytest.mark.parametrize("path", ["schedule_plan", "legacy"])
 def test_the_forward_step_refuses_images_on_paths_that_drop_them(monkeypatch, path):
     megatron_training = pytest.importorskip("megatron.training")
@@ -323,6 +347,31 @@ def test_the_image_qa_dataset_supervises_the_answer_and_the_end_of_turn(tmp_path
     assert proc.call_kwargs == {}  # no cap: the processor's own default
     ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", 16, 1, 10, max_image_tokens=1600).encode_prompt(0)
     assert proc.call_kwargs == {"max_image_tokens": 1600}
+
+
+def test_the_question_suffix_is_appended_in_training_and_generation(tmp_path, monkeypatch):
+    import transformers
+    from PIL import Image
+
+    from primus.backends.megatron.sft.image_qa_dataset import ImageQASFTDataset
+
+    Image.new("RGB", (8, 8)).save(tmp_path / "a.png")
+    (tmp_path / "d.jsonl").write_text('{"image": "a.png", "question": "q?", "answer": "ok"}\n')
+    proc = _FakeProcessor()
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", staticmethod(lambda p: proc))
+    tok = proc.tokenizer
+    # a yaml or shell value may carry the newline escaped: it is the same suffix
+    for suffix in ("\nOne word.", "\\nOne word."):
+        ds = ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", 32, 1, 10, question_suffix=suffix)
+        want = tok("U:")["input_ids"] + [IMAGE, IMAGE] + tok("q?\nOne word. A:")["input_ids"]
+        assert ds.encode_prompt(0)[0].tolist() == want
+        ids = ds[0]["input_ids"].tolist()
+        assert ids[: len(want)] == want and ids[len(want) : len(want) + 3] == tok("ok|")["input_ids"]
+    plain = ImageQASFTDataset(str(tmp_path / "d.jsonl"), "/hf", 32, 1, 10)
+    assert (
+        plain.encode_prompt(0)[0].tolist()
+        == tok("U:")["input_ids"] + [IMAGE, IMAGE] + tok("q? A:")["input_ids"]
+    )
 
 
 def test_the_training_order_is_a_seeded_permutation_per_epoch(tmp_path, monkeypatch):
