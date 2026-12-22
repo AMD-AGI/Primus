@@ -8,6 +8,7 @@
 
 The patch module is loaded by path (importing the patches package imports every patch module).
 """
+
 import ast
 import functools
 import importlib.util
@@ -279,15 +280,29 @@ def test_nothing_set_runs_nothing_through_the_runner(registry, monkeypatch):
     )  # the condition is false: not applied
 
 
+# Fields validate_args_on_rocm reads directly (with no getattr default) before the feature validators run;
+# a real Megatron args namespace always has them.
+ROCM_ARGS = dict(
+    deterministic_mode=False,
+    fp8=None,
+    fp4=None,
+    fp8_recipe=None,
+    dump_pp_data=False,
+    turbo_sync_free_moe_stage=0,
+)
+
+
 def test_argument_validation_refuses_too(monkeypatch):
     """The same validator runs from validate_args_on_rocm, beside the other options' checks:
     an exception there stops the run without any help from the patch runner."""
     rocm = pytest.importorskip("primus.backends.megatron.patches.args.rocm_arg_validation")
     with pytest.raises(ValueError, match="defer_output_wgrad_compute requires"):
-        rocm.validate_args_on_rocm(types.SimpleNamespace(**{**GOOD, **dict(pipeline_model_parallel_size=1)}))
+        rocm.validate_args_on_rocm(
+            types.SimpleNamespace(**{**ROCM_ARGS, **GOOD, **dict(pipeline_model_parallel_size=1)})
+        )
     with pytest.raises(ValueError, match="need defer_output_wgrad_compute"):
         rocm.validate_args_on_rocm(
             types.SimpleNamespace(
-                **{**GOOD, "defer_output_wgrad_compute": False, "defer_output_wgrad_check": 2}
+                **{**ROCM_ARGS, **GOOD, "defer_output_wgrad_compute": False, "defer_output_wgrad_check": 2}
             )
         )

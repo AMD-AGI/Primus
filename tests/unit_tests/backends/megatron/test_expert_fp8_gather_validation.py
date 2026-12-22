@@ -8,6 +8,7 @@
 
 The patch module is loaded by path (importing the patches package imports every patch module).
 """
+
 import importlib.util
 import os
 import sys
@@ -264,22 +265,41 @@ def test_nothing_set_runs_nothing_through_the_runner(registry, monkeypatch):
     )  # the condition is false: not applied
 
 
+# Fields validate_args_on_rocm reads directly (with no getattr default) before the feature validators run;
+# a real Megatron args namespace always has them.
+ROCM_ARGS = dict(
+    deterministic_mode=False,
+    fp8=None,
+    fp4=None,
+    fp8_recipe=None,
+    dump_pp_data=False,
+    turbo_sync_free_moe_stage=0,
+)
+
+
 def test_argument_validation_refuses_too(monkeypatch):
     """The same validator runs from validate_args_on_rocm, beside the other options' checks:
     an exception there stops the run without any help from the patch runner."""
     rocm = pytest.importorskip("primus.backends.megatron.patches.args.rocm_arg_validation")
     with pytest.raises(ValueError, match="expert_fp8_param_gather requires"):
-        rocm.validate_args_on_rocm(types.SimpleNamespace(**{**GOOD, **dict(overlap_param_gather=False)}))
+        rocm.validate_args_on_rocm(
+            types.SimpleNamespace(**{**ROCM_ARGS, **GOOD, **dict(overlap_param_gather=False)})
+        )
     with pytest.raises(ValueError, match="expert_fp8_param_gather_check needs expert_fp8_param_gather"):
         rocm.validate_args_on_rocm(
             types.SimpleNamespace(
-                **{**GOOD, "expert_fp8_param_gather": False, "expert_fp8_param_gather_check": 2}
+                **{**ROCM_ARGS, **GOOD, "expert_fp8_param_gather": False, "expert_fp8_param_gather_check": 2}
             )
         )
     with pytest.raises(ValueError, match="expert_fp8_gather_release_u8 needs expert_fp8_param_gather"):
         rocm.validate_args_on_rocm(
             types.SimpleNamespace(
-                **{**GOOD, "expert_fp8_param_gather": False, "expert_fp8_gather_release_u8": True}
+                **{
+                    **ROCM_ARGS,
+                    **GOOD,
+                    "expert_fp8_param_gather": False,
+                    "expert_fp8_gather_release_u8": True,
+                }
             )
         )
 
